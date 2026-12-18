@@ -287,8 +287,16 @@ impl Default for WorldSystemGraph {
             Engine(EngineRuntime::submit_physics),
         );
         add(
+            S::new("AnimationPostPhysics")
+                .after(&["PhysicalPose", "PhysicsSimulation"])
+                .reads(&["Poses", "PhysicsOutput"])
+                .writes(&["SkinPalette", "UafInstance"]),
+            Animation,
+            Engine(EngineRuntime::finalize_post_physics_animation),
+        );
+        add(
             S::new("BoneSockets")
-                .after(&["PhysicalPose"])
+                .after(&["AnimationPostPhysics"])
                 .reads(&["SkinPalette"])
                 .writes(&["Transforms", "Display"]),
             Animation,
@@ -357,6 +365,71 @@ impl WorldSystemGraph {
                 }),
             ),
         );
+    }
+
+    /// Registers a custom UE6-style `UafModule` event into `WorldSystemGraph` using its
+    /// declared `TickGroup` and `ModuleEventDependency` (`Before` / `After` World systems).
+    pub fn add_uaf_module_event(
+        &mut self,
+        name: &'static str,
+        module: &engine_uaf::UafModule,
+        event_name: &str,
+        reads: &'static [&'static str],
+        writes: &'static [&'static str],
+        f: impl FnMut(&World, SystemContext, &mut Commands) + Send + Sync + 'static,
+    ) -> Result<()> {
+        let idx = module
+            .event_index(event_name)
+            .with_context(|| format!("unknown UAF module event '{event_name}'"))?;
+        let compiled = &module.events()[idx];
+        let mut spec = SystemSpec::new(name).reads(reads).writes(writes);
+        // Apply default UE6 TickGroup anchoring before explicit dependency traits.
+        match compiled.kind.tick_group() {
+            engine_uaf::TickGroup::PrePhysics => {
+                spec = spec
+                    .after(&["CharacterQueries"])
+                    .before(&["PhysicsSimulation"]);
+            }
+            engine_uaf::TickGroup::StartPhysics => {
+                spec = spec.after(&["BoneQueries"]).before(&["PhysicsSimulation"]);
+            }
+            engine_uaf::TickGroup::DuringPhysics => {
+                spec = spec
+                    .after(&["PhysicsSimulation"])
+                    .before(&["ExtractSnapshot"]);
+            }
+            engine_uaf::TickGroup::EndPhysics | engine_uaf::TickGroup::PostPhysics => {
+                spec = spec.after(&["PhysicsSimulation"]).before(&["BoneSockets"]);
+            }
+        }
+        self.add(spec, f);
+        // Honor explicit `FRigVMTrait_ModuleEventDependency` edges targeting World systems.
+        for dep in &compiled.dependencies {
+            if let engine_uaf::DependencyTarget::WorldSystem { name: target } = &dep.target {
+                let target_name = self
+                    .graph
+                    .specs()
+                    .iter()
+                    .find(|s| s.name == target.as_ref())
+                    .map(|s| s.name)
+                    .with_context(|| {
+                        format!(
+                            "UAF event '{event_name}' references unknown World system '{target}'"
+                        )
+                    })?;
+                match dep.ordering {
+                    engine_uaf::EventDependencyOrdering::Before => {
+                        self.graph.constrain(target_name, name);
+                    }
+                    engine_uaf::EventDependencyOrdering::After => {
+                        self.graph.constrain(name, target_name);
+                    }
+                }
+            }
+        }
+        self.batches.take();
+        self.costs.clear();
+        Ok(())
     }
     /// Engine tasks and undeclared callbacks are fences. Within a run of
     /// declared scene jobs, schedule every job in its earliest legal wave,
@@ -686,7 +759,29 @@ mod tests {
         assert!(level("intent") < level("read intent"));
         assert!(level("read intent") < level("NpcMover"));
         assert!(level("EvaluateAnimation") < level("PhysicsSimulation"));
+        assert!(level("PhysicsSimulation") < level("AnimationPostPhysics"));
+        assert!(level("AnimationPostPhysics") < level("BoneSockets"));
         assert_eq!(view.edges.iter().filter(|e| e.next_frame).count(), 1);
+        let uaf_module = engine_uaf::UafModule::default_character();
+        graph.add_uaf_module_event(
+            "CustomPostPhysicsUaf",
+            &uaf_module,
+            "PostPhysics",
+            &["Poses"],
+            &["CustomUafOut"],
+            |_, _, _| {},
+        )?;
+        let view_with_uaf = graph.describe(&schedule)?;
+        let lvl = |name: &str| {
+            view_with_uaf
+                .nodes
+                .iter()
+                .find(|n| n.name == name)
+                .unwrap()
+                .level
+        };
+        assert!(lvl("PhysicsSimulation") < lvl("CustomPostPhysicsUaf"));
+        assert!(lvl("CustomPostPhysicsUaf") < lvl("BoneSockets"));
         graph.add(
             SystemSpec::new("invalid")
                 .after(&["PhysicalPose"])

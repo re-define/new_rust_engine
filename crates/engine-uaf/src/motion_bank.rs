@@ -24,28 +24,46 @@ pub struct SkeletonBankBinding {
     pub bind_trs: Vec<(Vec3, Vec3)>,
     /// Bind-pose leg segment lengths `[[r_upper, r_lower], [l_upper, l_lower]]` in meters.
     pub leg_bone_lengths: [[f32; 2]; 2],
+    /// UE6 AbstractSkeleton label binding resolved for this concrete skeleton.
+    pub label_binding: std::sync::Arc<crate::AbstractSkeletonLabelBinding>,
+    /// UE6 baked `AttributeSchema` for this concrete skeleton (LOD 0 = full, LOD 1 = active JointPlan when narrowed).
+    pub attribute_schema: std::sync::Arc<crate::AttributeSchema>,
+    /// Concrete skeleton set binding retained so `set_required_joints` can rebake LOD schemas.
+    pub(crate) set_binding: std::sync::Arc<crate::AbstractSkeletonSetBinding>,
 }
 
 impl SkeletonBankBinding {
     pub fn build(skeleton: &SkeletonAsset, bank: &MotionBank) -> Self {
-        let bank_bone_names = &bank.bone_names;
-        let mut name_to_idx: HashMap<&str, u16> = HashMap::with_capacity(bank_bone_names.len());
-        for (i, bname) in bank_bone_names.iter().enumerate() {
-            name_to_idx.insert(bname.as_str(), i as u16);
-        }
-        let joint_to_bank_bone: Vec<Option<u16>> = skeleton
-            .joint_names
-            .iter()
-            .map(|jn| name_to_idx.get(jn.as_str()).copied())
+        let skeleton_abs = crate::create_default_bindings(&skeleton.joint_names, None)
+            .expect("default abstract skeleton bindings for skeleton asset");
+        // Resolve concrete joints against bank bones: exact concrete name first, then
+        // UE6 AbstractSkeleton semantic label GUID fallback for cross-skeleton decoupling.
+        let bank_to_skel = bank.abstract_skeleton.label_binding.map_bones_from(
+            &skeleton.joint_names,
+            &skeleton_abs.label_binding,
+            &bank.bone_names,
+        );
+        let joint_to_bank_bone: Vec<Option<u16>> = bank_to_skel
+            .into_iter()
+            .map(|opt| opt.map(|i| i as u16))
             .collect();
-        let hip_joint_idx = skeleton
-            .joint_names
-            .iter()
-            .position(|jn| {
-                let l = jn.to_ascii_lowercase();
-                l.contains("hips") || l.contains("pelvis") || l.contains("root")
+        let hip_joint_idx = skeleton_abs
+            .label_binding
+            .resolve_bone_index("Pelvis", &skeleton.joint_names)
+            .or_else(|| {
+                skeleton.joint_names.iter().position(|jn| {
+                    let l = jn.to_ascii_lowercase();
+                    l.contains("hips") || l.contains("pelvis") || l.contains("root")
+                })
             })
             .or_else(|| (skeleton.joint_names.len() > 1).then_some(1));
+
+        let attribute_schema = std::sync::Arc::new(crate::AttributeSchema::bake(
+            &skeleton_abs.set_binding,
+            &skeleton.joint_names,
+            Some(&skeleton.parents),
+            &[],
+        ));
 
         // Compute global bind-pose joint positions to derive exact 2-Bone IK thigh/shin lengths!
         let n = skeleton.joint_names.len();
@@ -105,6 +123,9 @@ impl SkeletonBankBinding {
             hip_joint_idx,
             full_body,
             leg_bone_lengths,
+            label_binding: skeleton_abs.label_binding,
+            attribute_schema,
+            set_binding: skeleton_abs.set_binding,
         }
     }
 }
@@ -199,7 +220,9 @@ struct BankManifest {
 
 mod library;
 mod pose_search;
-pub use pose_search::{DatabaseId, DatabaseSet, PoseQuery};
+pub use pose_search::{
+    DatabaseId, DatabaseSet, PoseQuery, PoseSearchIndexMode, PoseSearchInterruptMode,
+};
 mod search;
 pub use search::{PcaKdTree, SearchHit};
 
@@ -264,6 +287,12 @@ pub struct MotionBank {
     pub kd_tree: Option<PcaKdTree>,
     pose_search: Option<Box<pose_search::PoseSearch>>,
     pub profile: Option<CharacterProfile>,
+    /// UE6 AbstractSkeleton label/set collections and concrete bindings for this bank.
+    pub abstract_skeleton: crate::DefaultAbstractSkeleton,
+    /// Baked UE6 `AttributeSchema` for this bank's bone & set layout.
+    pub attribute_schema: std::sync::Arc<crate::AttributeSchema>,
+    /// Optional bank-space parent indices for `BlendRotationSpace::MeshSpace` conversion.
+    pub bone_parents: Option<Vec<Option<u16>>>,
 }
 
 impl Asset for MotionBank {
@@ -282,12 +311,14 @@ impl MotionBank {
         json: &[u8],
         registry: &crate::TraitRegistry,
     ) -> Result<()> {
-        self.graph.evaluation = crate::EvaluationGraph::compile(
+        self.graph.evaluation = crate::EvaluationGraph::compile_with_abstract(
             json,
             &self.clips,
             &self.cycle_travel,
             &self.bone_names,
             registry,
+            &self.abstract_skeleton,
+            &self.attribute_schema,
         )?;
         Ok(())
     }
@@ -385,6 +416,25 @@ impl MotionBank {
         let leg_ik_bones = [r_thigh, r_knee, l_thigh, l_knee];
         let leg_ankle_bones = [r_ankle, l_ankle];
 
+        let abs_cfg_path = dir.join("abstract-skeleton.json");
+        let abs_cfg = match fs::read(&abs_cfg_path) {
+            Ok(bytes) => Some(
+                serde_json::from_slice::<crate::AbstractSkeletonConfig>(&bytes)
+                    .with_context(|| format!("parse {}", abs_cfg_path.display()))?,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(e).with_context(|| format!("read {}", abs_cfg_path.display()));
+            }
+        };
+        let abstract_skeleton = crate::create_default_bindings(&manifest.bones, abs_cfg.as_ref())?;
+        let attribute_schema = std::sync::Arc::new(crate::AttributeSchema::bake(
+            &abstract_skeleton.set_binding,
+            &manifest.bones,
+            None,
+            &[],
+        ));
+
         let graph = crate::AnimationGraph::load(
             dir,
             &manifest.bones,
@@ -393,7 +443,11 @@ impl MotionBank {
             &cycle_travel,
             fps,
             registry,
+            &abstract_skeleton,
+            &attribute_schema,
         )?;
+        let bone_parents =
+            infer_default_bone_parents(&abstract_skeleton.label_binding, &manifest.bones);
         let mut bank = Self {
             graph,
             clip_by_sample: vec![0; poses.len()],
@@ -413,6 +467,9 @@ impl MotionBank {
             kd_tree,
             pose_search: None,
             profile,
+            abstract_skeleton,
+            attribute_schema,
+            bone_parents,
         };
         // Compile the same prefix policy once, including low-motion fallback.
         let mut healthy = HashMap::new();
@@ -524,4 +581,65 @@ impl MotionBank {
         }
         (rk_max - rk_min) >= 20.0 && (lk_max - lk_min) >= 20.0
     }
+}
+
+/// Infer a topologically valid parent hierarchy (`parent < child`) for a `MotionBank`'s
+/// channels from its UE6 `AbstractSkeletonLabelBinding` when explicit parent indices were
+/// not authored in `bank.json`. Enables `BlendRotationSpace::MeshSpace` and hierarchical
+/// `BonePosition` pose-search features out-of-the-box.
+fn infer_default_bone_parents(
+    binding: &crate::AbstractSkeletonLabelBinding,
+    bone_names: &[String],
+) -> Option<Vec<Option<u16>>> {
+    if bone_names.is_empty() {
+        return None;
+    }
+    const CHAINS: &[(&str, &str)] = &[
+        ("Pelvis", "Root"),
+        ("Spine01", "Pelvis"),
+        ("Spine02", "Spine01"),
+        ("Spine03", "Spine02"),
+        ("Neck", "Spine03"),
+        ("Head", "Neck"),
+        ("LeftClavicle", "Spine03"),
+        ("LeftUpperArm", "LeftClavicle"),
+        ("LeftLowerArm", "LeftUpperArm"),
+        ("LeftHand", "LeftLowerArm"),
+        ("RightClavicle", "Spine03"),
+        ("RightUpperArm", "RightClavicle"),
+        ("RightLowerArm", "RightUpperArm"),
+        ("RightHand", "RightLowerArm"),
+        ("LeftThigh", "Pelvis"),
+        ("LeftCalf", "LeftThigh"),
+        ("LeftFoot", "LeftCalf"),
+        ("LeftBall", "LeftFoot"),
+        ("RightThigh", "Pelvis"),
+        ("RightCalf", "RightThigh"),
+        ("RightFoot", "RightCalf"),
+        ("RightBall", "RightFoot"),
+    ];
+    let mut parents = vec![None; bone_names.len()];
+    let mut linked = 0usize;
+    let resolve = |label: &str| binding.resolve_bone_index(label, bone_names);
+    for &(child_label, mut parent_label) in CHAINS {
+        let Some(child_idx) = resolve(child_label) else {
+            continue;
+        };
+        // Walk up the semantic chain to find the nearest existing ancestor with index < child_idx.
+        loop {
+            if let Some(p_idx) = resolve(parent_label)
+                && p_idx < child_idx
+            {
+                parents[child_idx] = Some(p_idx as u16);
+                linked += 1;
+                break;
+            }
+            if let Some(&(_, next_parent)) = CHAINS.iter().find(|&&(c, _)| c == parent_label) {
+                parent_label = next_parent;
+            } else {
+                break;
+            }
+        }
+    }
+    (linked > 0).then_some(parents)
 }

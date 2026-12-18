@@ -12,6 +12,8 @@ pub(super) struct Spec {
     #[serde(default)]
     pub additive: bool,
     #[serde(default)]
+    pub rotation_space: crate::BlendRotationSpace,
+    #[serde(default)]
     blend_in_s: f32,
     #[serde(default)]
     blend_out_s: f32,
@@ -25,6 +27,7 @@ pub(super) struct Action {
     pub graph: EvaluationGraph,
     pub mask: Mask,
     pub additive: bool,
+    pub rotation_space: crate::BlendRotationSpace,
     fade_in: f32,
     fade_out: f32,
     pub profile: blend::Profile,
@@ -37,6 +40,8 @@ impl Action {
         mask: Mask,
         graph: EvaluationGraph,
         bones: &[String],
+        abstract_skeleton: Option<&crate::DefaultAbstractSkeleton>,
+        schema: Option<&crate::AttributeSchema>,
     ) -> Result<Self> {
         ensure!(
             !name.trim().is_empty()
@@ -54,7 +59,7 @@ impl Action {
         }
         let profile = spec
             .blend
-            .compile(bones)
+            .compile(bones, abstract_skeleton, schema)
             .with_context(|| format!("action '{name}'"))?;
         Ok(Self {
             profile,
@@ -62,6 +67,7 @@ impl Action {
             graph,
             mask,
             additive: spec.additive,
+            rotation_space: spec.rotation_space,
             fade_in: spec.blend_in_s,
             fade_out: spec.blend_out_s,
             until,

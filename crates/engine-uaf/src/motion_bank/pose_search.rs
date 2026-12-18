@@ -1,14 +1,60 @@
-//! Configurable pose matching. Feature extraction is shared by indexing,
-//! runtime queries and diagnostics. Filtering never changes the query vector.
+//! Configurable pose matching following UE6 `PoseSearch` / `UAFPoseSearch`:
+//! shared feature extraction, per-database PCA KD-Tree / VP-Tree / BruteForce
+//! indexing, interrupt modes, transition-block / cost-modifier / event-tag
+//! annotations, and diagnostics. Filtering never changes the query vector.
 mod database;
 pub use database::{DatabaseId, DatabaseSet};
 mod features;
+mod index;
+pub use index::PoseSearchIndexMode;
+
 use super::{MotionBank, SearchHit};
 use crate::UafInstance;
 use anyhow::{Context, Result, ensure};
 use engine_core::motion::TrajectoryPrediction;
 use serde::Deserialize;
 use std::ops::Range;
+
+/// Interrupt behavior for Motion Matching queries, mirroring UE6 `EPoseSearchInterruptMode`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PoseSearchInterruptMode {
+    /// Normal cooldown/continuing-pose cadence.
+    #[default]
+    DoNotInterrupt,
+    /// Immediately re-search when the active database set changes, keeping continuing-pose bias if still valid.
+    InterruptOnDatabaseChange,
+    /// Immediately re-search on database change and invalidate the continuing pose (bias = 0, ignore continuing preference).
+    InterruptOnDatabaseChangeAndInvalidateContinuingPose,
+    /// Immediately force a search on the next tick regardless of cooldown, keeping continuing-pose evaluation.
+    ForceInterrupt,
+    /// Immediately force a search and invalidate the continuing pose completely.
+    ForceInterruptAndInvalidateContinuingPose,
+}
+
+impl PoseSearchInterruptMode {
+    #[inline]
+    pub fn forces_search(self) -> bool {
+        matches!(
+            self,
+            Self::ForceInterrupt | Self::ForceInterruptAndInvalidateContinuingPose
+        )
+    }
+
+    #[inline]
+    pub fn interrupts_on_database_change(self) -> bool {
+        !matches!(self, Self::DoNotInterrupt)
+    }
+
+    #[inline]
+    pub fn invalidates_continuing_pose(self) -> bool {
+        matches!(
+            self,
+            Self::InterruptOnDatabaseChangeAndInvalidateContinuingPose
+                | Self::ForceInterruptAndInvalidateContinuingPose
+        )
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,12 +63,15 @@ struct Config {
     databases: Option<Vec<database::Spec>>,
     #[serde(default)]
     normalize: bool,
+    #[serde(default)]
+    index: PoseSearchIndexMode,
 }
 
 pub(super) struct PoseSearch {
     databases: Vec<database::Database>,
     schema: features::Schema,
     matrix: Vec<f32>,
+    index_mode: PoseSearchIndexMode,
 }
 
 pub struct PoseQuery<'a> {
@@ -31,6 +80,11 @@ pub struct PoseQuery<'a> {
     pub continuing_bias: f32,
     pub allowed_range: Option<&'a Range<usize>>,
     pub exclude_near: Option<usize>,
+    /// Optional UE6 PoseSearch Event Tag filter (only searches samples tagged with this event).
+    pub event_tag: Option<&'a str>,
+    /// When true (from `PoseSearchInterruptMode::*InvalidateContinuingPose`), the
+    /// continuing pose receives no continuation bias and is treated as a fresh transition.
+    pub invalidate_continuing_pose: bool,
 }
 impl<'a> PoseQuery<'a> {
     pub fn new(actor: &'a UafInstance, trajectory: &'a TrajectoryPrediction) -> Self {
@@ -40,6 +94,8 @@ impl<'a> PoseQuery<'a> {
             continuing_bias: 0.,
             allowed_range: None,
             exclude_near: None,
+            event_tag: None,
+            invalidate_continuing_pose: false,
         }
     }
 }
@@ -49,17 +105,23 @@ impl MotionBank {
     pub fn set_pose_search(&mut self, json: &[u8]) -> Result<()> {
         let config: Config = serde_json::from_slice(json)?;
         let (schema, matrix) = features::Schema::compile(config.channels, config.normalize, self)?;
-        let databases = database::compile(self, config.databases)?;
+        let dims = schema.width();
+        let databases = database::compile(self, config.databases, config.index, &matrix, dims)?;
         self.pose_search = Some(Box::new(PoseSearch {
             schema,
             matrix,
             databases,
+            index_mode: config.index,
         }));
         Ok(())
     }
 
     pub fn pose_search_dimensions(&self) -> Option<usize> {
         self.pose_search.as_ref().map(|s| s.schema.width())
+    }
+
+    pub fn pose_search_index_mode(&self) -> Option<PoseSearchIndexMode> {
+        self.pose_search.as_ref().map(|s| s.index_mode)
     }
 
     pub fn matching_needs_feet(&self) -> bool {
@@ -87,22 +149,68 @@ impl MotionBank {
         if !q.continuing_bias.is_finite() || q.continuing_bias < 0. {
             return None;
         }
+        let dims = index.schema.width();
+        let continuing_bias = if q.invalidate_continuing_pose {
+            0.0
+        } else {
+            q.continuing_bias
+        };
         let mut result = Closest {
             bank: self,
             request: q,
+            continuing_bias,
             query,
             index,
             evaluated: 0,
             score: f64::INFINITY,
             best: None,
+            seeded: None,
         };
-        for db in &index.databases {
-            if database::selected(q.actor, db.id) {
-                for &sample in &db.samples {
-                    result.visit(db, sample);
+
+        // Seed the continuing pose first when valid so branch-and-bound indices
+        // start with a tight upper bound right at the root.
+        let current = q.actor.current_sample;
+        if !q.invalidate_continuing_pose && q.event_tag.is_none() {
+            for db in &index.databases {
+                if database::selected(q.actor, db.id) && db.samples.binary_search(&current).is_ok()
+                {
+                    result.visit(db, current);
+                    result.seeded = Some((db.id, current));
+                    break;
                 }
             }
         }
+
+        for db in &index.databases {
+            if !database::selected(q.actor, db.id) {
+                continue;
+            }
+            if let Some(tag) = q.event_tag {
+                if let Some(tagged) = db.event_tags.get(tag) {
+                    for &sample in tagged {
+                        result.visit(db, sample);
+                    }
+                }
+                continue;
+            }
+            let min_adj = db.min_possible_adjustment(continuing_bias);
+            let initial_best = result.score;
+            db.index.search(
+                query,
+                &db.samples,
+                &index.matrix,
+                dims,
+                min_adj,
+                initial_best,
+                |sample| {
+                    if result.seeded != Some((db.id, sample)) {
+                        result.visit(db, sample);
+                    }
+                    result.score
+                },
+            );
+        }
+
         result.best.map(|hit| SearchHit {
             evaluated: result.evaluated,
             ..hit
@@ -113,15 +221,24 @@ impl MotionBank {
 struct Closest<'a> {
     bank: &'a MotionBank,
     request: &'a PoseQuery<'a>,
+    continuing_bias: f32,
     query: &'a [f32],
     index: &'a PoseSearch,
     evaluated: usize,
     score: f64,
     best: Option<SearchHit>,
+    seeded: Option<(DatabaseId, usize)>,
 }
 impl Closest<'_> {
     fn visit(&mut self, db: &database::Database, i: usize) {
-        let Some(penalty) = self.request.adjustment(self.bank, i) else {
+        let is_continuing =
+            !self.request.invalidate_continuing_pose && self.request.actor.current_sample == i;
+        // UE6 `BlockTransition` windows permit staying on the continuing pose
+        // while preventing fresh transitions *into* the blocked window.
+        if !is_continuing && db.is_blocked(i) {
+            return;
+        }
+        let Some(penalty) = self.request.adjustment(self.bank, i, self.continuing_bias) else {
             return;
         };
         let start = i * self.query.len();
@@ -129,7 +246,7 @@ impl Closest<'_> {
             self.query,
             &self.index.matrix[start..start + self.query.len()],
         );
-        let adjustment = db.bias + penalty;
+        let adjustment = db.bias + db.sample_cost_bias(i) + penalty;
         let score = feature + adjustment as f64;
         self.evaluated += 1;
         if !score.is_finite() || feature > f32::MAX as f64 || score > f32::MAX as f64 {
@@ -168,7 +285,7 @@ fn query_values<'a>(
 }
 
 impl PoseQuery<'_> {
-    fn adjustment(&self, bank: &MotionBank, i: usize) -> Option<f32> {
+    fn adjustment(&self, bank: &MotionBank, i: usize, continuing_bias: f32) -> Option<f32> {
         // Adjacent numeric ranges can belong to unrelated clips.
         let nearby = |sample: usize, window: usize| {
             i.abs_diff(sample) <= window
@@ -180,15 +297,18 @@ impl PoseQuery<'_> {
         {
             return None;
         }
-        Some(if self.actor.current_sample == i {
-            -self.continuing_bias
-        } else if self.actor.reselect_history.iter().any(|&h| nearby(h, 10)) {
-            1.5
-        } else {
-            0.
-        })
+        Some(
+            if !self.invalidate_continuing_pose && self.actor.current_sample == i {
+                -continuing_bias
+            } else if self.actor.reselect_history.iter().any(|&h| nearby(h, 10)) {
+                1.5
+            } else {
+                0.
+            },
+        )
     }
 }
+
 fn distance(a: &[f32], b: &[f32]) -> f64 {
     a.iter()
         .zip(b)

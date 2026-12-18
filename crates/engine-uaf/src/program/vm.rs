@@ -12,7 +12,10 @@ enum Task {
     Traversal(TraversalSample),
     Modify(Modifier),
     Push,
-    Blend(f32, Mask, bool),
+    Blend(f32, Mask, bool, crate::BlendRotationSpace),
+    BranchRecord(usize),
+    BranchApplyCapture(usize),
+    CapturePoseHistory(usize),
     Layers(usize),
     Decorator(usize),
     Cache(usize),
@@ -25,6 +28,8 @@ pub(crate) struct EvaluationVm {
     nested: Option<Box<EvaluationVm>>,
     stack: Vec<CompactPose>,
     cache: Vec<CompactPose>,
+    mesh_a: Vec<glam::Quat>,
+    mesh_b: Vec<glam::Quat>,
 }
 enum Work {
     Visit(usize),
@@ -52,7 +57,7 @@ impl EvaluationVm {
                             depth += 1;
                             stats.blend_depth = stats.blend_depth.max(depth);
                         }
-                        Task::Blend(..) => depth -= 1,
+                        Task::Blend(..) | Task::BranchRecord(_) => depth -= 1,
                         Task::Operation(i) => depth -= graph.operations[i].inputs.len(),
                         _ => {}
                     }
@@ -113,7 +118,61 @@ impl EvaluationVm {
                         self.tasks.push(Task::Sequence(sample));
                     }
                 }
-                Op::Branch(_) if edges.is_empty() => self.tasks.push(Task::Reference),
+                Op::Branch(slot) => {
+                    let route = &inst.program.routes[slot];
+                    if edges.is_empty() {
+                        self.tasks.push(Task::Reference);
+                    } else if route.has_ready_capture() {
+                        self.pending.push(Work::Run(Task::BranchApplyCapture(slot)));
+                    } else if route.is_capturing_source() {
+                        let target_node = graph.branches[slot].inputs[route.blend.target];
+                        if edges.iter().any(|e| e.child == target_node) {
+                            let mut sum = 0.0f32;
+                            let mut sources = Vec::new();
+                            for (idx, (&child, &w)) in graph.branches[slot]
+                                .inputs
+                                .iter()
+                                .zip(&route.weights)
+                                .enumerate()
+                            {
+                                if idx != route.blend.target && w > 0. {
+                                    sum += w;
+                                    sources.push(walk::Edge {
+                                        child,
+                                        alpha: w / sum,
+                                        mask: Mask::FullBody,
+                                        additive: false,
+                                        rotation_space: route.blend.rotation_space,
+                                    });
+                                }
+                            }
+                            if let Some((first_src, rest_src)) = sources.split_first() {
+                                self.pending.push(Work::Run(Task::BranchRecord(slot)));
+                                self.pending.push(Work::Visit(target_node));
+                                self.pending.push(Work::Run(Task::Push));
+                                for layer in rest_src.iter().rev() {
+                                    self.pending.push(Work::Run(Task::Blend(
+                                        layer.alpha,
+                                        layer.mask,
+                                        layer.additive,
+                                        layer.rotation_space,
+                                    )));
+                                    self.pending.push(Work::Visit(layer.child));
+                                    self.pending.push(Work::Run(Task::Push));
+                                }
+                                self.pending.push(Work::Visit(first_src.child));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                Op::PoseHistory(_, hist_idx) => {
+                    if !graph.history_nodes[hist_idx].curve_channels.is_empty() {
+                        self.pending
+                            .push(Work::Run(Task::CapturePoseHistory(hist_idx)));
+                    }
+                }
+                Op::InteractionAlign(_, _) => {}
                 Op::Traversal(_) => {
                     if let Some(sample) = signals.traversal {
                         self.tasks.push(Task::Traversal(sample));
@@ -142,7 +201,7 @@ impl EvaluationVm {
                 {
                     self.pending.push(Work::Run(Task::Layers(slot)));
                 }
-                Op::Branch(_) | Op::Blend { .. } | Op::Decorate(_) => {}
+                Op::Blend { .. } | Op::Decorate(_) => {}
             }
             if let Some((first, layers)) = edges.split_first() {
                 for layer in layers.iter().rev() {
@@ -150,6 +209,7 @@ impl EvaluationVm {
                         layer.alpha,
                         layer.mask,
                         layer.additive,
+                        layer.rotation_space,
                     )));
                     self.pending.push(Work::Visit(layer.child));
                     self.pending.push(Work::Run(Task::Push));
@@ -268,11 +328,51 @@ impl EvaluationVm {
                     std::mem::swap(slot, &mut inst.current_pose);
                     depth += 1;
                 }
-                Task::Blend(w, mask, additive) => {
+                Task::Blend(w, mask, additive, rotation_space) => {
                     depth -= 1;
                     let a = &self.stack[depth];
                     let b = &mut inst.current_pose;
-                    combine(graph, ctx.bank, a, b, WeightMap::Uniform(w), mask, additive);
+                    combine(
+                        graph,
+                        ctx.bank,
+                        a,
+                        b,
+                        WeightMap::Uniform(w),
+                        mask,
+                        additive,
+                        rotation_space,
+                        &mut self.mesh_a,
+                        &mut self.mesh_b,
+                    );
+                }
+                Task::BranchRecord(slot) => {
+                    depth -= 1;
+                    let source = &self.stack[depth];
+                    let route = &mut inst.program.routes[slot];
+                    let time = route.capture_normalized_time();
+                    if let (Some(capture), Some(profile)) =
+                        (route.capture.as_mut(), route.capture_profile.as_ref())
+                    {
+                        capture.record(profile, time, source, &mut inst.current_pose);
+                    }
+                }
+                Task::BranchApplyCapture(slot) => {
+                    let route = &inst.program.routes[slot];
+                    let time = route.capture_normalized_time();
+                    if let (Some(capture), Some(profile)) =
+                        (route.capture.as_ref(), route.capture_profile.as_ref())
+                    {
+                        capture.apply(profile, time, &mut inst.current_pose);
+                    }
+                }
+                Task::CapturePoseHistory(hist_idx) => {
+                    let node = &graph.history_nodes[hist_idx];
+                    let pose = &inst.current_pose;
+                    inst.history.record_curves(
+                        node.curve_channels
+                            .iter()
+                            .filter_map(|(name, ch)| Some((name.clone(), ch.get(pose)?))),
+                    );
                 }
                 Task::Layers(slot) => {
                     let Some(layers) = inst.program.layers.as_mut() else {
@@ -312,6 +412,8 @@ impl EvaluationVm {
                             &inst.current_pose,
                             target,
                             base.first(),
+                            &mut self.mesh_a,
+                            &mut self.mesh_b,
                         );
                         std::mem::swap(&mut inst.current_pose, target);
                     }
@@ -329,6 +431,7 @@ impl EvaluationVm {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn composite(
     graph: &EvaluationGraph,
     bank: &crate::MotionBank,
@@ -337,6 +440,8 @@ fn composite(
     source: &CompactPose,
     target: &mut CompactPose,
     base: Option<&CompactPose>,
+    mesh_a: &mut Vec<glam::Quat>,
+    mesh_b: &mut Vec<glam::Quat>,
 ) {
     let profile = &spec.profile;
     let map = if profile.uniform() {
@@ -345,7 +450,18 @@ fn composite(
         WeightMap::Profile(profile, entry.ramp)
     };
     if entry.replacement.is_none() {
-        combine(graph, bank, source, target, map, spec.mask, spec.additive);
+        combine(
+            graph,
+            bank,
+            source,
+            target,
+            map,
+            spec.mask,
+            spec.additive,
+            spec.rotation_space,
+            mesh_a,
+            mesh_b,
+        );
         return;
     }
     let base = base.expect("replacement preserves the stack base");
@@ -357,9 +473,23 @@ fn composite(
         WeightMap::Uniform(1.),
         spec.mask,
         spec.additive,
+        spec.rotation_space,
+        mesh_a,
+        mesh_b,
     );
     let Some(capture) = &mut entry.capture else {
-        combine(graph, bank, source, target, map, Mask::FullBody, false);
+        combine(
+            graph,
+            bank,
+            source,
+            target,
+            map,
+            Mask::FullBody,
+            false,
+            crate::BlendRotationSpace::Local,
+            mesh_a,
+            mesh_b,
+        );
         return;
     };
     if capture.ready() {
@@ -379,12 +509,26 @@ fn composite(
                 WeightMap::Profile(profile, leave),
                 Mask::FullBody,
                 false,
+                crate::BlendRotationSpace::Local,
+                mesh_a,
+                mesh_b,
             );
         }
     } else if !entry.suspended {
         capture.record(profile, entry.ramp.enter, source, target);
     } else {
-        combine(graph, bank, source, target, map, Mask::FullBody, false);
+        combine(
+            graph,
+            bank,
+            source,
+            target,
+            map,
+            Mask::FullBody,
+            false,
+            crate::BlendRotationSpace::Local,
+            mesh_a,
+            mesh_b,
+        );
     }
 }
 
@@ -393,6 +537,7 @@ enum WeightMap<'a> {
     Profile(&'a blend::Profile, blend::Ramp),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn combine(
     graph: &EvaluationGraph,
     bank: &crate::MotionBank,
@@ -401,6 +546,9 @@ fn combine(
     map: WeightMap,
     mask: Mask,
     additive: bool,
+    rotation_space: crate::BlendRotationSpace,
+    mesh_a: &mut Vec<glam::Quat>,
+    mesh_b: &mut Vec<glam::Quat>,
 ) {
     let (hip, weights) = match mask {
         Mask::FullBody => (1., None),
@@ -424,6 +572,28 @@ fn combine(
     } else {
         a.hip.lerp(b.hip, w * hip)
     };
+    if rotation_space == crate::BlendRotationSpace::MeshSpace
+        && !additive
+        && let Some(parents) = bank.bone_parents.as_deref()
+        && parents.len() == a.rotations.len()
+        && parents.len() == b.rotations.len()
+    {
+        let n = a.rotations.len();
+        mesh_a.resize(n, glam::Quat::IDENTITY);
+        mesh_b.resize(n, glam::Quat::IDENTITY);
+        crate::BoneSpace::local_to_mesh_rotation(&a.rotations, parents, mesh_a);
+        crate::BoneSpace::local_to_mesh_rotation(&b.rotations, parents, mesh_b);
+        for (i, (from, to)) in mesh_a.iter().zip(mesh_b.iter_mut()).enumerate() {
+            let alpha = alpha(Some(i));
+            *to = if alpha <= 0. {
+                *from
+            } else {
+                from.slerp(*to, alpha)
+            };
+        }
+        crate::BoneSpace::mesh_rotation_to_local(mesh_b, parents, &mut b.rotations);
+        return;
+    }
     for (i, (from, to)) in a.rotations.iter().zip(&mut b.rotations).enumerate() {
         let alpha = alpha(Some(i));
         *to = if alpha <= 0. {

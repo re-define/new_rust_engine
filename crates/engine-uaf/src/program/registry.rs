@@ -34,16 +34,36 @@ pub trait PoseTrait: Send + Sync + 'static {
     fn evaluate(&self, ctx: &UafEvalContext<'_>, state: &[f32], pose: &mut CompactPose);
 }
 
+/// Context passed to custom UE6-style `StateTreeTask` implementations during
+/// `on_enter`, `on_tick`, and `on_exit`.
+pub struct StateTaskContext<'a, 'b> {
+    pub update: &'a TraitUpdate<'a, 'b>,
+    pub machine: &'a str,
+    pub state: &'a str,
+    pub elapsed_s: f32,
+    pub time_ignoring_reentry_s: f32,
+}
+
+/// Extensible task attached to a UE6 UAF `StateTree` state (mirroring `FStateTreeTaskBase` /
+/// `FUAFStateTreeTaskBase`). Registered via `TraitRegistry::register_state_task`.
+pub trait StateTreeTask: Send + Sync + 'static {
+    fn on_enter(&self, _ctx: &StateTaskContext<'_, '_>) {}
+    fn on_tick(&self, _ctx: &StateTaskContext<'_, '_>) {}
+    fn on_exit(&self, _ctx: &StateTaskContext<'_, '_>) {}
+}
+
 pub(super) enum Handler {
     Pose(Box<dyn PoseTrait>),
     General(Box<dyn Dispatch>),
 }
 type Factory = dyn Fn(Value, &[String]) -> Result<Handler> + Send + Sync;
+type StateTaskFactory = dyn Fn(Value) -> Result<Arc<dyn StateTreeTask>> + Send + Sync;
 
 #[derive(Default)]
 pub struct TraitRegistry {
     pub(super) operations: super::operation::Registry,
     factories: HashMap<String, Box<Factory>>,
+    state_tasks: HashMap<String, Box<StateTaskFactory>>,
 }
 impl TraitRegistry {
     pub fn register<P, T>(
@@ -73,6 +93,33 @@ impl TraitRegistry {
                 bones,
             )?)))
         })
+    }
+    /// Register a custom UE6-style `StateTreeTask` referenced by `{"kind": "custom", "name": "..."}`.
+    pub fn register_state_task<P: DeserializeOwned, T: StateTreeTask>(
+        &mut self,
+        name: &str,
+        compile: impl Fn(P) -> Result<T> + Send + Sync + 'static,
+    ) -> Result<()> {
+        ensure!(
+            !name.trim().is_empty() && !self.state_tasks.contains_key(name),
+            "empty or duplicate state tree task '{name}'"
+        );
+        self.state_tasks.insert(
+            name.to_owned(),
+            Box::new(move |params| Ok(Arc::new(compile(serde_json::from_value(params)?)?))),
+        );
+        Ok(())
+    }
+    pub(super) fn compile_state_task(
+        &self,
+        name: &str,
+        params: Value,
+    ) -> Result<Arc<dyn StateTreeTask>> {
+        let factory = self
+            .state_tasks
+            .get(name)
+            .with_context(|| format!("unknown state tree task '{name}'"))?;
+        factory(params).with_context(|| format!("compile state tree task '{name}'"))
     }
     fn insert(
         &mut self,

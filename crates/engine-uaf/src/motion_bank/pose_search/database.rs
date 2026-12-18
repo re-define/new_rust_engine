@@ -1,5 +1,8 @@
-//! Database membership and preference are orthogonal to feature layout.
+//! Database membership, annotations (block-transition, cost-modifier, event-tags),
+//! and per-database spatial acceleration index (`PCA KD-Tree` / `VP-Tree` / `BruteForce`).
+use super::index::{DatabaseIndex, PoseSearchIndexMode};
 use super::*;
+use std::collections::HashMap;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -19,6 +22,47 @@ impl DatabaseSet {
     }
 }
 
+/// Phase window on a named clip (matching UE6 PoseSearch notify-state annotations).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BlockWindowSpec {
+    clip: String,
+    #[serde(default)]
+    start_phase: f32,
+    #[serde(default = "one_f32")]
+    end_phase: f32,
+}
+
+/// Per-window additive cost modifier (matching UE6 `UAnimNotifyState_PoseSearchModifyCost`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CostModifierSpec {
+    clip: String,
+    #[serde(default)]
+    start_phase: f32,
+    #[serde(default = "one_f32")]
+    end_phase: f32,
+    cost_bias: f32,
+}
+
+/// Tagged pose event (matching UE6 `UAnimNotify_PoseSearchEvent` / Event-Tag search).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PoseEventSpec {
+    clip: String,
+    tag: String,
+    #[serde(default)]
+    phase: Option<f32>,
+    #[serde(default)]
+    start_phase: Option<f32>,
+    #[serde(default)]
+    end_phase: Option<f32>,
+}
+
+fn one_f32() -> f32 {
+    1.0
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Spec {
@@ -26,15 +70,85 @@ pub(super) struct Spec {
     clips: Vec<String>,
     #[serde(default)]
     bias: f32,
+    #[serde(default)]
+    index: Option<PoseSearchIndexMode>,
+    #[serde(default)]
+    block_transitions: Vec<BlockWindowSpec>,
+    #[serde(default)]
+    cost_modifiers: Vec<CostModifierSpec>,
+    #[serde(default)]
+    events: Vec<PoseEventSpec>,
 }
+
 pub(super) struct Database {
     pub id: DatabaseId,
     pub name: String,
     pub bias: f32,
     pub samples: Vec<usize>,
+    pub index: DatabaseIndex,
+    /// Per-bank-sample flag: true when transitions *into* this sample are blocked.
+    pub blocked: Vec<bool>,
+    /// Per-bank-sample additive cost modifier bias (0.0 by default).
+    pub cost_biases: Vec<f32>,
+    /// Minimum possible `cost_biases[s]` across `samples`, used for exact branch-and-bound pruning.
+    pub min_cost_bias: f32,
+    /// Tagged pose event index (`tag` -> sorted deduplicated sample indices in this DB).
+    pub event_tags: HashMap<String, Vec<usize>>,
 }
 
-pub(super) fn compile(bank: &MotionBank, specs: Option<Vec<Spec>>) -> Result<Vec<Database>> {
+impl Database {
+    #[inline]
+    pub fn is_blocked(&self, sample: usize) -> bool {
+        self.blocked.get(sample).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn sample_cost_bias(&self, sample: usize) -> f32 {
+        self.cost_biases.get(sample).copied().unwrap_or(0.0)
+    }
+
+    #[inline]
+    pub fn min_possible_adjustment(&self, continuing_bias: f32) -> f64 {
+        (self.bias as f64) + (self.min_cost_bias as f64) - (continuing_bias.max(0.0) as f64)
+    }
+}
+
+fn clip_phase_range(
+    bank: &MotionBank,
+    clip: &str,
+    start_phase: f32,
+    end_phase: f32,
+) -> Result<Range<usize>> {
+    ensure!(
+        start_phase.is_finite()
+            && end_phase.is_finite()
+            && (0.0..=1.0).contains(&start_phase)
+            && (0.0..=1.0).contains(&end_phase)
+            && start_phase <= end_phase,
+        "invalid pose search annotation phase range [{start_phase}, {end_phase}] on clip '{clip}'"
+    );
+    let (range, _) = bank
+        .clips
+        .iter()
+        .find(|(_, name)| name == clip)
+        .with_context(|| format!("unknown clip '{clip}' in pose search annotation"))?;
+    let len = range.len();
+    if len == 0 {
+        return Ok(range.start..range.start);
+    }
+    let last = len.saturating_sub(1) as f32;
+    let lo = range.start + (start_phase * last).floor() as usize;
+    let hi = (range.start + (end_phase * last).ceil() as usize + 1).min(range.end);
+    Ok(lo..hi)
+}
+
+pub(super) fn compile(
+    bank: &MotionBank,
+    specs: Option<Vec<Spec>>,
+    default_index: PoseSearchIndexMode,
+    matrix: &[f32],
+    dims: usize,
+) -> Result<Vec<Database>> {
     static GENERATION: AtomicU64 = AtomicU64::new(1);
     let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
     let specs = specs.unwrap_or_else(|| {
@@ -42,10 +156,15 @@ pub(super) fn compile(bank: &MotionBank, specs: Option<Vec<Spec>>) -> Result<Vec
             name: "default".into(),
             clips: vec!["*".into()],
             bias: 0.,
+            index: None,
+            block_transitions: Vec::new(),
+            cost_modifiers: Vec::new(),
+            events: Vec::new(),
         }]
     });
     ensure!(!specs.is_empty(), "no pose databases configured");
     let mut databases = Vec::<Database>::with_capacity(specs.len());
+    let total_poses = bank.poses.len();
     for (slot, spec) in specs.into_iter().enumerate() {
         let name = spec.name;
         ensure!(
@@ -77,11 +196,84 @@ pub(super) fn compile(bank: &MotionBank, specs: Option<Vec<Spec>>) -> Result<Vec
             .flat_map(|((range, _), _)| range.clone())
             .collect::<Vec<_>>();
         ensure!(!samples.is_empty(), "empty pose database '{name}'");
+
+        let mut in_db = vec![false; total_poses];
+        for &s in &samples {
+            in_db[s] = true;
+        }
+
+        let mut blocked = if spec.block_transitions.is_empty() {
+            Vec::new()
+        } else {
+            vec![false; total_poses]
+        };
+        for w in &spec.block_transitions {
+            let r = clip_phase_range(bank, &w.clip, w.start_phase, w.end_phase)?;
+            for s in r {
+                if in_db[s] {
+                    blocked[s] = true;
+                }
+            }
+        }
+
+        let mut cost_biases = if spec.cost_modifiers.is_empty() {
+            Vec::new()
+        } else {
+            vec![0.0f32; total_poses]
+        };
+        let mut min_cost_bias = 0.0f32;
+        for m in &spec.cost_modifiers {
+            ensure!(m.cost_bias.is_finite(), "invalid cost_bias in '{name}'");
+            let r = clip_phase_range(bank, &m.clip, m.start_phase, m.end_phase)?;
+            for s in r {
+                if in_db[s] {
+                    cost_biases[s] += m.cost_bias;
+                    min_cost_bias = min_cost_bias.min(cost_biases[s]);
+                }
+            }
+        }
+
+        let mut event_tags: HashMap<String, Vec<usize>> = HashMap::new();
+        for ev in &spec.events {
+            ensure!(
+                !ev.tag.trim().is_empty(),
+                "empty pose event tag in '{name}'"
+            );
+            let (lo, hi) = match (ev.phase, ev.start_phase, ev.end_phase) {
+                (Some(p), None, None) => (p, p),
+                (None, Some(s), Some(e)) => (s, e),
+                (Some(p), Some(s), Some(e)) => (s.min(p), e.max(p)),
+                _ => anyhow::bail!(
+                    "pose event '{}' in '{name}' needs either 'phase' or 'start_phase'+'end_phase'",
+                    ev.tag
+                ),
+            };
+            let r = clip_phase_range(bank, &ev.clip, lo, hi)?;
+            let entry = event_tags.entry(ev.tag.clone()).or_default();
+            for s in r {
+                if in_db[s] {
+                    entry.push(s);
+                }
+            }
+        }
+        for list in event_tags.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+
+        let mode = spec.index.unwrap_or(default_index);
+        let index = DatabaseIndex::build(mode, &samples, matrix, dims);
+
         databases.push(Database {
             id: DatabaseId { generation, slot },
             name,
             bias: spec.bias,
             samples,
+            index,
+            blocked,
+            cost_biases,
+            min_cost_bias,
+            event_tags,
         });
     }
     Ok(databases)

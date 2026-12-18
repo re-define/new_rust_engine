@@ -10,7 +10,7 @@ mod dynamic;
 pub use dynamic::{LayerId, LayerPhase, LayerView};
 mod slot;
 mod walk;
-pub use slot::SlotSelection;
+pub use slot::{ChooserSelectionMode, EvaluationFrequency, ProxyTable, SlotSelection};
 pub use walk::NodeSet;
 mod machine;
 mod mover;
@@ -18,7 +18,10 @@ mod operation;
 pub use operation::{AnimOp, NotifyOutput, OpBindings, OpSignature, SyncInputs};
 mod parameters;
 use branch::{Branch, Driver};
-pub use machine::{ActiveState, StateChange, StateChangeKind};
+pub use machine::{
+    ActiveState, SelectionBehavior, StateChange, StateChangeKind, TaskTrigger,
+    TransitionPayloadSpec, TransitionTrigger,
+};
 pub use parameters::{EventId, GraphInputs, Parameter, ParameterId};
 mod compiler;
 mod interfaces;
@@ -33,7 +36,7 @@ use crate::{
     UpperBodyOverlayTrait, graph::TraversalSample, traits::sample_pose,
 };
 use engine_core::motion::RootMotionDelta;
-pub use registry::{PoseTrait, TraitRegistry, TraitUpdate};
+pub use registry::{PoseTrait, StateTaskContext, StateTreeTask, TraitRegistry, TraitUpdate};
 use serde::Deserialize;
 use std::{ops::Range, sync::Arc};
 pub use timeline::{AnimationNotify, LoopMode, NotifyKind, SequenceState};
@@ -75,6 +78,7 @@ struct Layer {
     additive: bool,
     weight: Weight,
     mask: Mask,
+    rotation_space: crate::BlendRotationSpace,
 }
 #[derive(Clone, Copy, Debug)]
 enum Modifier {
@@ -83,6 +87,20 @@ enum Modifier {
     UpperBody,
     DoubleJump,
     Hit,
+}
+
+pub(super) struct PoseHistoryNode {
+    pub config: crate::PoseHistoryConfig,
+    pub curve_channels: Vec<(String, Channel<f32>)>,
+}
+
+pub(super) struct InteractionAlignNode {
+    pub blend_duration_s: f32,
+    pub curve: BlendCurve,
+    pub warp_translation: bool,
+    pub warp_rotation: bool,
+    pub max_translation_speed: f32,
+    pub max_rotation_speed_rad: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +115,8 @@ enum Op {
     Mover(usize),
     Operation(usize),
     Decorate(usize),
+    PoseHistory(usize, usize),
+    InteractionAlign(usize, usize),
     Blend {
         dynamic: Option<usize>,
         base: usize,
@@ -134,10 +154,32 @@ pub struct EvaluationGraph {
     slots: usize,
     has_inertialization: bool,
     footsteps: Option<(usize, [Arc<str>; 2])>,
+    history_nodes: Vec<PoseHistoryNode>,
+    align_nodes: Vec<InteractionAlignNode>,
     pub history: PoseStage,
     history_minimum: crate::HistoryScope,
 }
 impl EvaluationGraph {
+    /// Priming query for UE6 `FUAFStateAnimTaskIsValidCondition`: returns true if the
+    /// named node is a `Chooser` or `ProxyPlayer` with a valid non-fallback match.
+    pub(in crate::program) fn branch_primed_valid(
+        &self,
+        target: &str,
+        eval: &machine::ConditionEval<'_, '_>,
+    ) -> bool {
+        let Some(node) = self.nodes.iter().find(|n| n.name.as_ref() == target) else {
+            return false;
+        };
+        let Op::Branch(idx) = node.op else {
+            return true;
+        };
+        match &self.branches[idx].driver {
+            Driver::Chooser(c) => c.preview_valid(eval),
+            Driver::Proxy(p) => p.preview_valid(eval),
+            _ => true,
+        }
+    }
+
     /// Static reader requirements plus the optional runtime motion index.
     pub fn history_scope(&self, has_index: bool) -> crate::HistoryScope {
         if has_index && !self.matching.is_empty() {

@@ -9,6 +9,9 @@ use std::{collections::HashSet, path::PathBuf};
 pub(super) struct Library {
     namespace: String,
     path: PathBuf,
+    /// Enable UE6 AbstractSkeleton label-based bone remapping when bone names or order differ.
+    #[serde(default)]
+    retarget: bool,
 }
 
 pub(super) struct Linked {
@@ -44,7 +47,7 @@ impl Linked {
             poses: Vec::new(),
             primary_samples: 0,
         };
-        data.append(dir, main, None)?;
+        data.append(dir, main, None, None)?;
         data.primary_samples = data.poses.len();
         let mut namespaces = HashSet::new();
         for import in imports {
@@ -58,14 +61,48 @@ impl Linked {
             let path = dir.join(&import.path);
             let other = manifest(&path)?;
             ensure!(
-                data.manifest.fps == other.fps && data.manifest.bones == other.bones,
-                "incompatible frame rate or skeleton in library '{ns}'"
+                data.manifest.fps == other.fps,
+                "incompatible frame rate in library '{ns}'"
             );
             ensure!(
                 other.libraries.is_empty(),
                 "library '{ns}' must contain direct clips only"
             );
-            data.append(&path, other.clips, Some(ns))?;
+            let primary_abs_path = dir.join("abstract-skeleton.json");
+            let import_abs_path = path.join("abstract-skeleton.json");
+            let allow_retarget =
+                import.retarget || primary_abs_path.exists() || import_abs_path.exists();
+            let remap = if data.manifest.bones == other.bones {
+                None
+            } else {
+                ensure!(
+                    allow_retarget,
+                    "incompatible skeleton in library '{ns}' (enable retarget or provide abstract-skeleton.json)"
+                );
+                let load_cfg = |p: &Path| -> Result<Option<crate::AbstractSkeletonConfig>> {
+                    match fs::read(p) {
+                        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                        Err(e) => Err(e.into()),
+                    }
+                };
+                let p_cfg = load_cfg(&primary_abs_path)?;
+                let i_cfg = load_cfg(&import_abs_path)?;
+                let primary_abs =
+                    crate::create_default_bindings(&data.manifest.bones, p_cfg.as_ref())?;
+                let import_abs = crate::create_default_bindings(&other.bones, i_cfg.as_ref())?;
+                let map = primary_abs.label_binding.map_bones_from(
+                    &other.bones,
+                    &import_abs.label_binding,
+                    &data.manifest.bones,
+                );
+                ensure!(
+                    map.iter().any(Option::is_some),
+                    "incompatible skeleton in library '{ns}': no bones match by name or abstract label"
+                );
+                Some((other.bones.len(), map))
+            };
+            data.append(&path, other.clips, Some(ns), remap.as_ref())?;
         }
         let mut names = HashSet::new();
         for (_, name) in &data.clips {
@@ -79,6 +116,7 @@ impl Linked {
         dir: &Path,
         entries: Vec<BankClipEntry>,
         namespace: Option<&str>,
+        remap: Option<&(usize, Vec<Option<usize>>)>,
     ) -> Result<()> {
         let first = self.poses.len();
         let mut offset = first;
@@ -100,7 +138,8 @@ impl Linked {
         }
         let path = dir.join("poses.bin");
         let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        let width = 28 + 4 * self.manifest.bones.len();
+        let source_bones = remap.map_or(self.manifest.bones.len(), |(n, _)| *n);
+        let width = 28 + 4 * source_bones;
         let len = offset - first;
         ensure!(
             len.checked_mul(width * 4) == Some(bytes.len()),
@@ -123,15 +162,29 @@ impl Linked {
             let feet: [f32; 12] = f[12..24].try_into().unwrap();
             let heading = f[24];
             let hip = Vec3::new(f[25], f[26], f[27]);
-            let rotations: Vec<Quat> = f[28..]
-                .chunks_exact(4)
-                .map(|q| Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize())
-                .collect();
-            ensure!(
-                rotations.iter().all(|q| q.is_finite()),
-                "invalid rotation in {}",
-                path.display()
-            );
+            let rotations: Vec<Quat> = if let Some((_, map)) = remap {
+                let mut out = vec![Quat::IDENTITY; self.manifest.bones.len()];
+                for (src_idx, dst_opt) in map.iter().enumerate() {
+                    let b = 28 + src_idx * 4;
+                    let q = Quat::from_xyzw(f[b], f[b + 1], f[b + 2], f[b + 3]).normalize();
+                    ensure!(q.is_finite(), "invalid rotation in {}", path.display());
+                    if let Some(dst) = *dst_opt {
+                        out[dst] = q;
+                    }
+                }
+                out
+            } else {
+                let out: Vec<Quat> = f[28..]
+                    .chunks_exact(4)
+                    .map(|q| Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize())
+                    .collect();
+                ensure!(
+                    out.iter().all(|q| q.is_finite()),
+                    "invalid rotation in {}",
+                    path.display()
+                );
+                out
+            };
             let ground_velocity = Vec2::new(f[0], f[1]) / 0.2;
             let left_planted = feet[1] < 0.085
                 && (Vec2::new(feet[6], feet[8]) + ground_velocity).length_squared() < 0.32 * 0.32;

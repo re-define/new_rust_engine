@@ -6,6 +6,7 @@ mod machine;
 mod playback;
 mod search;
 mod simulation;
+mod uaf_ue6;
 mod values;
 use super::*;
 use crate::test_motion::bank;

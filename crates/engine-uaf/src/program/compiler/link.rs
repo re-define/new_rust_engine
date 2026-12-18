@@ -98,7 +98,9 @@ impl Definition {
             | Self::Traversal { input }
             | Self::DoubleJump { input }
             | Self::Hit { input }
-            | Self::TraitStack { input } => local(input),
+            | Self::TraitStack { input }
+            | Self::PoseHistory { input, .. }
+            | Self::InteractionAlign { input, .. } => local(input),
             Self::Blend { a, b, .. } => {
                 local(a);
                 local(b);
@@ -116,25 +118,38 @@ impl Definition {
                 states,
                 transitions,
                 ..
+            }
+            | Self::StateTree {
+                states,
+                transitions,
+                ..
             } => {
                 for edge in transitions {
-                    edge.when.scope(prefix);
+                    if let Some(when) = &mut edge.when {
+                        when.scope(prefix);
+                    }
                 }
                 for state in states {
+                    for cond in &mut state.enter_conditions {
+                        cond.scope(prefix);
+                    }
                     if let Some(input) = &mut state.input {
                         local(input);
                     }
                 }
             }
             Self::Subgraph { inputs, .. } => inputs.values_mut().for_each(local),
-            Self::Slot { fallback, options } => {
+            Self::Slot { fallback, options }
+            | Self::ProxyPlayer {
+                fallback, options, ..
+            } => {
                 local(fallback);
                 options.values_mut().for_each(local);
             }
             Self::Chooser { fallback, rows, .. } => {
                 local(fallback);
                 for row in rows {
-                    row.when.scope(prefix);
+                    row.scope(prefix);
                     local(&mut row.input);
                 }
             }

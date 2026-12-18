@@ -75,17 +75,81 @@ impl EvaluationGraph {
                     }
                 }
                 Op::Branch(slot) => {
+                    let mut effects = machine::GraphEffects::default();
+                    let interaction_target_dist = inst
+                        .interaction_align
+                        .filter(|t| t.active)
+                        .map(|t| ctx.world_pos.distance(t.target_pos) as f32);
+                    let eval = machine::ConditionEval {
+                        info: &info,
+                        elapsed_s: 0.0,
+                        time_ignoring_reentry_s: 0.0,
+                        graph: self,
+                        clocks: &inst.program.clocks,
+                        active_sequence: None,
+                        interaction_target_dist,
+                    };
                     let route = &mut inst.program.routes[slot];
-                    match &self.branches[slot].driver {
-                        Driver::Slot(slot) => slot.update(route, &info),
-                        Driver::Chooser(chooser) => chooser.update(route, &info),
+                    let branch = &self.branches[slot];
+                    match &branch.driver {
+                        Driver::Slot(slot_drv) => slot_drv.update(route, &info),
+                        Driver::Chooser(chooser) => {
+                            let seed = (inst.entity.index as u64)
+                                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                ^ stats.revision
+                                ^ (slot as u64);
+                            chooser.update(route, &branch.inputs, &eval, seed, &mut effects);
+                        }
+                        Driver::Proxy(proxy) => proxy.update(route, &branch.inputs, &eval),
                         Driver::Traits => route.queue(&inst.program.memory, indices, &info),
                         Driver::Machine(machine) => {
-                            machine.update(route, &info, &mut inst.program.changes)
+                            machine.update(route, &eval, &mut inst.program.changes, &mut effects)
                         }
                     }
-                    walk.mix(&self.branches[slot], route);
+                    walk.mix(branch, route);
+                    for (param, val) in effects.param_writes {
+                        if let Some(slot_val) = inst.program.inputs.values.get_mut(param) {
+                            *slot_val = val;
+                        }
+                    }
+                    for ev in effects.event_pulses {
+                        if let Some(flag) = inst.program.inputs.events.get_mut(ev) {
+                            *flag = true;
+                        }
+                    }
+                    for (node_name, notify_name) in effects.notifies {
+                        inst.program.clocks.emit(
+                            &node_name,
+                            &notify_name,
+                            NotifyKind::Instant,
+                            0.0,
+                        );
+                    }
+                    if !effects.sequence_rates.is_empty() {
+                        if inst.program.clocks.controls.len() < self.sequences.len() {
+                            inst.program
+                                .clocks
+                                .controls
+                                .resize(self.sequences.len(), Default::default());
+                        }
+                        for (seq_id, rate) in effects.sequence_rates {
+                            if let Some(ctrl) = inst.program.clocks.controls.get_mut(seq_id) {
+                                ctrl.rate = Some(rate);
+                            }
+                        }
+                    }
+                    if let Some(m) = effects.mirrored {
+                        inst.mirrored = m;
+                    }
                 }
+                Op::PoseHistory(i, hist_idx) => {
+                    let desired = &self.history_nodes[hist_idx].config;
+                    if inst.history.config() != desired {
+                        inst.history.configure(desired.clone());
+                    }
+                    walk.push(i);
+                }
+                Op::InteractionAlign(i, _) => walk.push(i),
                 Op::Mover(_) if signals.motion.is_some() => {}
                 Op::Traversal(_) if signals.traversal.is_some() => {}
                 Op::Modify(i, _) | Op::Mover(i) | Op::Traversal(i) | Op::Decorate(i) => {
@@ -240,6 +304,57 @@ impl EvaluationGraph {
             root = ctx.physics.motion_root.unwrap_or_default();
         } else if playing {
             root = stack.warping.warp_root_motion(ctx, inst, root);
+        }
+        // Apply active UE6 `FUAFPoseSearchInteractionAlignNode` root-motion alignment.
+        if !self.align_nodes.is_empty()
+            && let Some(target) = inst.interaction_align.as_mut()
+            && target.active
+        {
+            for (nid, node) in self.nodes.iter().enumerate() {
+                if let Op::InteractionAlign(_, align_idx) = node.op
+                    && inst.last_update.active.contains(nid)
+                {
+                    let cfg = &self.align_nodes[align_idx];
+                    let dt = ctx.dt.max(0.0);
+                    if dt > 0.0 {
+                        let rem = target.time_remaining_s.max(dt);
+                        let progress = if cfg.blend_duration_s > 0.0 {
+                            1.0 - (rem / cfg.blend_duration_s).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let alpha =
+                            (dt / rem).clamp(0.0, 1.0) * (0.25 + 0.75 * cfg.curve.sample(progress));
+                        if cfg.warp_translation {
+                            let delta = (target.target_pos - ctx.world_pos).as_vec3();
+                            let step = (delta * alpha.clamp(0.0, 1.0))
+                                .clamp_length_max(cfg.max_translation_speed * dt);
+                            root.translation += step;
+                        }
+                        if cfg.warp_rotation {
+                            let cur_fwd = ctx.world_rot * glam::Vec3::Z;
+                            let tgt_fwd = target.target_rot * glam::Vec3::Z;
+                            let cur_yaw = cur_fwd.x.atan2(cur_fwd.z);
+                            let tgt_yaw = tgt_fwd.x.atan2(tgt_fwd.z);
+                            let mut dyaw = tgt_yaw - cur_yaw;
+                            while dyaw > std::f32::consts::PI {
+                                dyaw -= std::f32::consts::TAU;
+                            }
+                            while dyaw < -std::f32::consts::PI {
+                                dyaw += std::f32::consts::TAU;
+                            }
+                            let max_dyaw = cfg.max_rotation_speed_rad * dt;
+                            root.yaw_delta +=
+                                (dyaw * alpha.clamp(0.0, 1.0)).clamp(-max_dyaw, max_dyaw);
+                        }
+                        target.time_remaining_s = (target.time_remaining_s - dt).max(0.0);
+                        if target.time_remaining_s <= 1e-5 {
+                            target.active = false;
+                        }
+                    }
+                    break;
+                }
+            }
         }
         inst.last_root_motion = root;
         signals.inertializing =

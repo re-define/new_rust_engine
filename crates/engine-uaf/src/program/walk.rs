@@ -70,6 +70,7 @@ pub(super) struct Edge {
     pub alpha: f32,
     pub mask: Mask,
     pub additive: bool,
+    pub rotation_space: crate::BlendRotationSpace,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -109,10 +110,12 @@ impl Walk {
             alpha: 1.,
             mask: Mask::FullBody,
             additive: false,
+            rotation_space: crate::BlendRotationSpace::Local,
         });
     }
     pub fn mix(&mut self, branch: &Branch, route: &Route) {
         let mut sum = 0.;
+        let space = route.blend.rotation_space;
         for (child, w) in branch.active(route) {
             sum += w;
             self.edges.push(Edge {
@@ -120,6 +123,7 @@ impl Walk {
                 alpha: w / sum,
                 mask: Mask::FullBody,
                 additive: false,
+                rotation_space: space,
             });
         }
     }
@@ -145,6 +149,7 @@ impl Walk {
                     alpha,
                     mask: l.mask,
                     additive: l.additive,
+                    rotation_space: l.rotation_space,
                 });
             }
         }

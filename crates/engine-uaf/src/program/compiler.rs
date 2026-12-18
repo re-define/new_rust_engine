@@ -32,6 +32,10 @@ struct MaskSpec {
     default: f32,
     hip: f32,
     bones: BTreeMap<String, f32>,
+    /// UE6 `UUAFAbstractBlendMask` set overrides (`"UpperBody": 1.0`, `"LeftArm": 0.5`).
+    sets: BTreeMap<String, f32>,
+    /// Explicit UE6 `AbstractSkeleton` semantic label overrides (`"RightHand": 1.0`).
+    labels: BTreeMap<String, f32>,
 }
 #[derive(Deserialize)]
 struct NamedNode {
@@ -49,6 +53,8 @@ struct LayerSpec {
     mask: Option<String>,
     #[serde(default)]
     additive: bool,
+    #[serde(default)]
+    rotation_space: crate::BlendRotationSpace,
 }
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -79,9 +85,63 @@ enum Definition {
         fallback: String,
         rows: Vec<slot::Row>,
         #[serde(default)]
+        frequency: slot::EvaluationFrequency,
+        #[serde(default)]
+        selection_mode: slot::ChooserSelectionMode,
+        #[serde(default)]
         blend_s: f32,
         #[serde(default)]
         curve: BlendCurve,
+        #[serde(default)]
+        method: BlendMethod,
+        #[serde(default)]
+        rotation_space: crate::BlendRotationSpace,
+    },
+    /// UE6 `FUAFProxyPlayerNode`: resolves an abstract key through the actor's `ProxyTable`.
+    ProxyPlayer {
+        key: String,
+        fallback: String,
+        options: BTreeMap<String, String>,
+        #[serde(default)]
+        frequency: slot::EvaluationFrequency,
+        #[serde(default)]
+        blend_s: f32,
+        #[serde(default)]
+        curve: BlendCurve,
+        #[serde(default)]
+        method: BlendMethod,
+        #[serde(default)]
+        rotation_space: crate::BlendRotationSpace,
+    },
+    /// UE6 `FUAFPoseHistoryNode`: configures ring capacity, sampling interval, and curve capture.
+    PoseHistory {
+        input: String,
+        #[serde(default = "default_history_poses")]
+        pose_count: usize,
+        #[serde(default)]
+        sampling_interval_s: f32,
+        #[serde(default)]
+        collected_bones: Vec<String>,
+        #[serde(default)]
+        collected_curves: Vec<String>,
+        #[serde(default)]
+        root_bone_recovery_time_s: f32,
+    },
+    /// UE6 `FUAFPoseSearchInteractionAlignNode`: aligns root motion toward an interaction target.
+    InteractionAlign {
+        input: String,
+        #[serde(default = "default_align_duration")]
+        blend_duration_s: f32,
+        #[serde(default)]
+        curve: BlendCurve,
+        #[serde(default = "default_true")]
+        warp_translation: bool,
+        #[serde(default = "default_true")]
+        warp_rotation: bool,
+        #[serde(default = "default_max_trans_speed")]
+        max_translation_speed: f32,
+        #[serde(default = "default_max_rot_speed")]
+        max_rotation_speed_rad: f32,
     },
     Mover {
         input: String,
@@ -126,6 +186,14 @@ enum Definition {
         #[serde(default)]
         transitions: Vec<machine::EdgeSpec>,
     },
+    /// UE6 `FUAFStateTreeNode`: hierarchical StateTree with enter conditions, tasks,
+    /// re-entry tracking, and transition blend payloads.
+    StateTree {
+        entry: String,
+        states: Vec<machine::StateSpec>,
+        #[serde(default)]
+        transitions: Vec<machine::EdgeSpec>,
+    },
     TraitNode {
         inputs: Vec<String>,
     },
@@ -139,6 +207,8 @@ enum Definition {
         mask: Option<String>,
         #[serde(default)]
         additive: bool,
+        #[serde(default)]
+        rotation_space: crate::BlendRotationSpace,
     },
     BlendStack {
         base: String,
@@ -151,14 +221,44 @@ enum Definition {
 fn unit_rate() -> f32 {
     1.
 }
+fn default_history_poses() -> usize {
+    crate::PoseHistory::CAPACITY
+}
+fn default_align_duration() -> f32 {
+    0.25
+}
+fn default_true() -> bool {
+    true
+}
+fn default_max_trans_speed() -> f32 {
+    6.0
+}
+fn default_max_rot_speed() -> f32 {
+    12.0
+}
 
 impl EvaluationGraph {
+    #[cfg(test)]
     pub(crate) fn compile(
         json: &[u8],
         clips: &[(Range<usize>, String)],
         cycles: &[Option<glam::Vec2>],
         bones: &[String],
         registry: &TraitRegistry,
+    ) -> Result<Self> {
+        let abs = crate::create_default_bindings(bones, None)?;
+        let schema = crate::AttributeSchema::bake(&abs.set_binding, bones, None, &[]);
+        Self::compile_with_abstract(json, clips, cycles, bones, registry, &abs, &schema)
+    }
+
+    pub(crate) fn compile_with_abstract(
+        json: &[u8],
+        clips: &[(Range<usize>, String)],
+        cycles: &[Option<glam::Vec2>],
+        bones: &[String],
+        registry: &TraitRegistry,
+        abstract_skeleton: &crate::DefaultAbstractSkeleton,
+        attribute_schema: &crate::AttributeSchema,
     ) -> Result<Self> {
         Self::compile_graph(
             serde_json::from_slice(json)?,
@@ -167,9 +267,12 @@ impl EvaluationGraph {
             bones,
             registry,
             None,
+            Some(abstract_skeleton),
+            Some(attribute_schema),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_graph(
         mut description: Description,
         clips: &[(Range<usize>, String)],
@@ -177,10 +280,13 @@ impl EvaluationGraph {
         bones: &[String],
         registry: &TraitRegistry,
         inherited: Option<&Arc<values::Schema>>,
+        abstract_skeleton: Option<&crate::DefaultAbstractSkeleton>,
+        attribute_schema: Option<&crate::AttributeSchema>,
     ) -> Result<Self> {
         link::expand(&mut description.nodes, &description.subgraphs)?;
         static NEXT_GRAPH: AtomicU64 = AtomicU64::new(1);
         let graph_id = NEXT_GRAPH.fetch_add(1, Ordering::Relaxed);
+        let label_binding = abstract_skeleton.map(|a| a.label_binding.as_ref());
         let schema = if let Some(parent) = inherited {
             ensure!(
                 description.channels.is_empty(),
@@ -188,7 +294,7 @@ impl EvaluationGraph {
             );
             parent.clone()
         } else {
-            values::Schema::compile(graph_id, description.channels, bones)?
+            values::Schema::compile(graph_id, description.channels, bones, label_binding)?
         };
         let n = description.nodes.len();
         ensure!(n > 0, "empty pose graph");
@@ -212,14 +318,39 @@ impl EvaluationGraph {
                 "invalid or reserved mask '{name}'"
             );
             ensure!(
-                unit(&spec.default) && unit(&spec.hip) && spec.bones.values().all(unit),
+                unit(&spec.default)
+                    && unit(&spec.hip)
+                    && spec.bones.values().all(unit)
+                    && spec.sets.values().all(unit)
+                    && spec.labels.values().all(unit),
                 "invalid mask weight in {name}"
             );
             let mut weights = vec![spec.default; bones.len()];
+            if !spec.sets.is_empty() {
+                let abs = abstract_skeleton
+                    .context("abstract skeleton required for set-based blend mask")?;
+                let attr_schema = attribute_schema
+                    .context("attribute schema required for set-based blend mask")?;
+                let overrides: HashMap<String, f32> = spec.sets.into_iter().collect();
+                let abstract_mask = crate::AbstractBlendMask::from_set_weights(
+                    abs.set_collection.clone(),
+                    spec.default,
+                    &overrides,
+                )?;
+                let mut bundle = crate::WeightValueBundle::new(bones.len(), spec.default);
+                abstract_mask.populate_weights_bundle(attr_schema, 0, &mut bundle);
+                weights = bundle.bone_weights;
+            }
+            for (label, w) in spec.labels {
+                let i = label_binding
+                    .and_then(|lb| lb.resolve_bone_index(&label, bones))
+                    .with_context(|| format!("unknown abstract label {label} in {name}"))?;
+                weights[i] = w;
+            }
             for (bone, w) in spec.bones {
-                let i = bones
-                    .iter()
-                    .position(|b| *b == bone)
+                let i = label_binding
+                    .and_then(|lb| lb.resolve_bone_index(&bone, bones))
+                    .or_else(|| bones.iter().position(|b| *b == bone))
                     .with_context(|| format!("unknown bone {bone} in {name}"))?;
                 weights[i] = w;
             }
@@ -269,6 +400,8 @@ impl EvaluationGraph {
         let mut slots = 0;
         let mut has_inertialization = false;
         let mut footsteps = None;
+        let mut history_nodes = Vec::new();
+        let mut align_nodes = Vec::new();
         for (index, node) in description.nodes.into_iter().enumerate() {
             let mut child = |name: &str| -> Result<usize> {
                 let id = *handles
@@ -289,7 +422,8 @@ impl EvaluationGraph {
             let layer = |input: usize,
                          weight: WeightSpec,
                          mask: Option<String>,
-                         additive: bool|
+                         additive: bool,
+                         rotation_space: crate::BlendRotationSpace|
              -> Result<Layer> {
                 let weight = match weight {
                     WeightSpec::Fixed(w) => Weight::Fixed(w),
@@ -311,6 +445,7 @@ impl EvaluationGraph {
                         weight
                     },
                     mask: mask.unwrap_or(Mask::FullBody),
+                    rotation_space,
                 })
             };
             use Definition::*;
@@ -356,20 +491,146 @@ impl EvaluationGraph {
                 Chooser {
                     fallback,
                     rows,
+                    frequency,
+                    selection_mode,
                     blend_s,
                     curve,
+                    method,
+                    rotation_space,
                 } => {
                     let mut inputs = vec![child(&fallback)?];
                     let driver = Driver::Chooser(slot::Chooser::compile(
                         rows,
+                        frequency,
+                        selection_mode,
                         blend_s,
                         curve,
+                        method,
+                        rotation_space,
+                        clips,
                         &mut layout,
                         child,
                         &mut inputs,
                     )?);
                     branches.push(Branch { inputs, driver });
                     Op::Branch(branches.len() - 1)
+                }
+                ProxyPlayer {
+                    key,
+                    fallback,
+                    options,
+                    frequency,
+                    blend_s,
+                    curve,
+                    method,
+                    rotation_space,
+                } => {
+                    ensure!(
+                        !key.trim().is_empty()
+                            && !options.is_empty()
+                            && blend_s.is_finite()
+                            && blend_s >= 0.,
+                        "invalid proxy_player {}",
+                        node.id
+                    );
+                    let mut inputs = vec![child(&fallback)?];
+                    let mut handles = BTreeMap::new();
+                    for (opt_key, input) in options {
+                        ensure!(!opt_key.trim().is_empty(), "empty proxy option");
+                        handles.insert(opt_key, inputs.len());
+                        inputs.push(child(&input)?);
+                    }
+                    let driver = Driver::Proxy(slot::ProxyPlayer {
+                        key,
+                        options: handles,
+                        frequency,
+                        blend_s,
+                        curve,
+                        method,
+                        rotation_space,
+                    });
+                    branches.push(Branch { inputs, driver });
+                    Op::Branch(branches.len() - 1)
+                }
+                PoseHistory {
+                    input,
+                    pose_count,
+                    sampling_interval_s,
+                    collected_bones,
+                    collected_curves,
+                    root_bone_recovery_time_s,
+                } => {
+                    ensure!(
+                        (2..=128).contains(&pose_count)
+                            && sampling_interval_s.is_finite()
+                            && sampling_interval_s >= 0.
+                            && root_bone_recovery_time_s.is_finite()
+                            && root_bone_recovery_time_s >= 0.,
+                        "invalid pose_history configuration on {}",
+                        node.id
+                    );
+                    let mut bone_indices = Vec::with_capacity(collected_bones.len());
+                    for b in &collected_bones {
+                        let i = label_binding
+                            .and_then(|lb| lb.resolve_bone_index(b, bones))
+                            .or_else(|| bones.iter().position(|n| n == b))
+                            .with_context(|| {
+                                format!("unknown bone or label '{b}' in pose_history {}", node.id)
+                            })?;
+                        bone_indices.push(i);
+                    }
+                    let mut curve_channels = Vec::with_capacity(collected_curves.len());
+                    for cname in &collected_curves {
+                        let ch = schema.channel::<f32>(cname).with_context(|| {
+                            format!(
+                                "pose_history {} collected_curves references unknown float channel '{cname}'",
+                                node.id
+                            )
+                        })?;
+                        curve_channels.push((cname.clone(), ch));
+                    }
+                    let idx = history_nodes.len();
+                    history_nodes.push(PoseHistoryNode {
+                        config: crate::PoseHistoryConfig {
+                            pose_count,
+                            sampling_interval_s,
+                            collected_bones: bone_indices,
+                            collected_curves,
+                            root_bone_recovery_time_s,
+                        },
+                        curve_channels,
+                    });
+                    Op::PoseHistory(child(&input)?, idx)
+                }
+                InteractionAlign {
+                    input,
+                    blend_duration_s,
+                    curve,
+                    warp_translation,
+                    warp_rotation,
+                    max_translation_speed,
+                    max_rotation_speed_rad,
+                } => {
+                    ensure!(
+                        blend_duration_s.is_finite()
+                            && blend_duration_s >= 0.
+                            && max_translation_speed.is_finite()
+                            && max_translation_speed >= 0.
+                            && max_rotation_speed_rad.is_finite()
+                            && max_rotation_speed_rad >= 0.,
+                        "invalid interaction_align settings on {}",
+                        node.id
+                    );
+                    let idx = align_nodes.len();
+                    align_nodes.push(InteractionAlignNode {
+                        blend_duration_s,
+                        curve,
+                        warp_translation,
+                        warp_rotation,
+                        max_translation_speed,
+                        max_rotation_speed_rad,
+                    });
+                    Op::InteractionAlign(child(&input)?, idx)
                 }
                 Mover { input } => Op::Mover(child(&input)?),
                 MotionMatch { footsteps: events } => {
@@ -428,6 +689,11 @@ impl EvaluationGraph {
                     entry,
                     states,
                     transitions,
+                }
+                | StateTree {
+                    entry,
+                    states,
+                    transitions,
                 } => {
                     branches.push(
                         machine::Machine::compile(
@@ -436,6 +702,7 @@ impl EvaluationGraph {
                             states,
                             transitions,
                             &mut layout,
+                            registry,
                             child,
                         )
                         .with_context(|| format!("state machine {}", node.id))?,
@@ -471,6 +738,7 @@ impl EvaluationGraph {
                     weight,
                     mask,
                     additive,
+                    rotation_space,
                 } => {
                     let base = child(&a)?;
                     let input = if a == b && !additive {
@@ -478,7 +746,7 @@ impl EvaluationGraph {
                     } else {
                         child(&b)?
                     };
-                    let item = layer(input, weight, mask, additive)?;
+                    let item = layer(input, weight, mask, additive, rotation_space)?;
                     if base == input && !additive {
                         Op::Decorate(base)
                     } else {
@@ -514,10 +782,19 @@ impl EvaluationGraph {
                                 bones,
                                 registry,
                                 Some(&schema),
+                                abstract_skeleton,
+                                attribute_schema,
                             )
                             .with_context(|| format!("stack {} action {name}", node.id))?;
-                            compiled
-                                .push(dynamic::Action::compile(name, spec, mask, graph, bones)?);
+                            compiled.push(dynamic::Action::compile(
+                                name,
+                                spec,
+                                mask,
+                                graph,
+                                bones,
+                                abstract_skeleton,
+                                attribute_schema,
+                            )?);
                         }
                         let slot = stacks.len();
                         stacks.push(dynamic::Stack {
@@ -528,7 +805,13 @@ impl EvaluationGraph {
                     };
                     let start = layers.len();
                     for l in items {
-                        layers.push(layer(child(&l.input)?, l.weight, l.mask, l.additive)?);
+                        layers.push(layer(
+                            child(&l.input)?,
+                            l.weight,
+                            l.mask,
+                            l.additive,
+                            l.rotation_space,
+                        )?);
                     }
                     Op::Blend {
                         dynamic,
@@ -576,7 +859,7 @@ impl EvaluationGraph {
         let groups = timeline::compile(&mut sequences)?;
         // A stage explicitly authored by the graph is itself a request to
         // expose every joint. Otherwise combine the declared readers once.
-        let history_minimum = if description.history.is_some() {
+        let history_minimum = if description.history.is_some() || !history_nodes.is_empty() {
             crate::HistoryScope::Full
         } else {
             bindings
@@ -615,6 +898,8 @@ impl EvaluationGraph {
             feet,
             has_inertialization,
             footsteps,
+            history_nodes,
+            align_nodes,
             history: description.history.unwrap_or_default(),
             history_minimum,
         })

@@ -85,6 +85,7 @@ pub struct GraphInputs {
     pub(super) events: Vec<bool>,
     pub(super) slots: Vec<super::slot::Request>,
     pub(super) finished: Vec<bool>,
+    pub(super) proxy_table: Option<std::sync::Arc<super::slot::ProxyTable>>,
 }
 impl GraphInputs {
     pub fn get(&self, id: ParameterId) -> Option<Parameter> {
@@ -103,6 +104,7 @@ impl GraphInputs {
             self.slots.resize(graph.slots, Default::default());
             self.events.clear();
             self.events.resize(graph.layout.events.len(), false);
+            self.proxy_table = None;
         }
     }
 }

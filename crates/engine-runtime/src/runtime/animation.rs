@@ -253,6 +253,18 @@ impl EngineRuntime {
                 });
             }
         }
+        // Game-thread PreExecute phase (`ExecuteBindings_GT`) runs before dispatching worker pose jobs.
+        for job in &mut jobs {
+            if let Some(module) = job.instance.module_instance_mut() {
+                module.begin_frame();
+                module.run_tick_group_phase(
+                    engine_uaf::TickGroup::PrePhysics,
+                    engine_uaf::ScriptEventPhase::PreExecute,
+                    dt,
+                    |_, _| {},
+                );
+            }
+        }
         if anim.rigs.entries.len() > 1 {
             jobs.sort_unstable_by_key(|job| job.skeleton as *const SkeletonAsset);
         }
@@ -262,6 +274,14 @@ impl EngineRuntime {
         // of allocation addresses, worker count, and ECS row migration.
         for job in jobs {
             let actor = job.instance;
+            if let Some(module) = actor.module_instance_mut() {
+                module.run_tick_group_phase(
+                    engine_uaf::TickGroup::PrePhysics,
+                    engine_uaf::ScriptEventPhase::Execute,
+                    dt,
+                    |_, _| {},
+                );
+            }
             anim.publication.stats.solved_joints += actor.solved_joints;
             anim.publication.stats.total_joints += actor.palette.len();
             if actor.simulation().is_some() {
@@ -282,6 +302,8 @@ impl EngineRuntime {
         frame.skins = skin_matrices;
         Ok(())
     }
+    /// PrePhysics pose publication: copies evaluated UAF palettes into `frame.skins`
+    /// and prepares kinematic bone targets / dynamic `JointDrive` motors before `PhysicsSimulation`.
     pub(super) fn publish_poses(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let anim = &mut self.animation;
         let phys_in = &mut frame.physics;
@@ -297,43 +319,20 @@ impl EngineRuntime {
                 let palette =
                     anim.publication
                         .copy_current(input.index, &uaf.palette, skin_matrices);
-                if let Some(state) = anim.physical.get_mut(&entity) {
-                    if let Some(rig) = anim.rigs.entries.get(&input.skeleton) {
-                        state.apply(
-                            &self.world,
-                            &rig.skeleton,
-                            palette,
-                            phys_in,
-                            crate::physical::PoseConstraints {
-                                rig: rig.binding.full_body.as_ref(),
-                                contacts: &uaf.contacts,
-                                reset: input.reset,
-                            },
-                        );
-                    } else if state.previous.len() == palette.len() {
-                        palette.copy_from_slice(&state.previous);
-                    }
-                }
-            }
-        }
-        let entity_skin_slices = &anim.publication.current;
-        if !anim.physical.is_empty() {
-            // Only physical overrides can differ from the already recorded post-IK pose.
-            for input in &anim.inputs {
-                let entity = self.agent_ids[input.index];
-                if anim.physical.contains_key(&entity)
+                if let Some(state) = anim.physical.get_mut(&entity)
                     && let Some(rig) = anim.rigs.entries.get(&input.skeleton)
-                    && rig.bank.graph.evaluation().history == engine_uaf::PoseStage::Published
-                    && let Some(&(first, len)) = entity_skin_slices.get(&entity)
-                    && let Some(inst) = self.world.component_mut::<UafInstance>(entity)
-                    && inst.simulation().is_none()
                 {
-                    inst.history.publish(
-                        &rig.binding,
-                        &skin_matrices[first as usize..(first + len) as usize],
+                    state.prepare_targets(
+                        &self.world,
+                        &rig.skeleton,
+                        palette,
+                        phys_in,
+                        input.reset,
                     );
                 }
             }
+        }
+        if !anim.physical.is_empty() {
             for &(id, pos, rot) in &phys_in.pose_targets {
                 if self.world.component::<crate::BoneCollider>(id).is_some() {
                     self.world.set_world_transform(id, pos, rot, None);
@@ -341,6 +340,67 @@ impl EngineRuntime {
             }
         }
         anim.publication.finish(&self.world);
+        Ok(())
+    }
+
+    /// PostPhysics / EndPhysics animation finalization:
+    /// 1. Blends synced physical bone poses into published palettes (consuming same-frame
+    ///    results on synchronous steps and latest synced results on async steps);
+    /// 2. Updates `PoseStage::Published` pose history;
+    /// 3. Runs `TickGroup::PostPhysics` UAF module events, triggers `EndTick` output variable
+    ///    publication, and flushes deferred game-thread `ModuleActionEvent`s.
+    pub(super) fn finalize_post_physics_animation(&mut self, frame: &mut Frame<'_>) -> Result<()> {
+        let dt = frame.ctx.dt();
+        let anim = &mut self.animation;
+        let skin_matrices = &mut frame.skins;
+        if !anim.physical.is_empty() {
+            let entity_skin_slices = &anim.publication.current;
+            for input in &anim.inputs {
+                let entity = self.agent_ids[input.index];
+                let Some(state) = anim.physical.get_mut(&entity) else {
+                    continue;
+                };
+                let Some(&(first, len)) = entity_skin_slices.get(&entity) else {
+                    continue;
+                };
+                let palette = &mut skin_matrices[first as usize..(first + len) as usize];
+                if let Some(rig) = anim.rigs.entries.get(&input.skeleton) {
+                    let contacts = self
+                        .world
+                        .component::<UafInstance>(entity)
+                        .map(|u| u.contacts)
+                        .unwrap_or_default();
+                    state.blend_physics(
+                        &self.world,
+                        &rig.skeleton,
+                        palette,
+                        crate::physical::PoseConstraints {
+                            rig: rig.binding.full_body.as_ref(),
+                            contacts: &contacts,
+                            reset: input.reset,
+                        },
+                    );
+                    if rig.bank.graph.evaluation().history == engine_uaf::PoseStage::Published
+                        && let Some(inst) = self.world.component_mut::<UafInstance>(entity)
+                        && inst.simulation().is_none()
+                    {
+                        inst.history.publish(&rig.binding, palette);
+                    }
+                } else if state.previous.len() == palette.len() {
+                    palette.copy_from_slice(&state.previous);
+                }
+            }
+        }
+        for input in &anim.inputs {
+            let entity = self.agent_ids[input.index];
+            if let Some(inst) = self.world.component_mut::<UafInstance>(entity)
+                && let Some(module) = inst.module_instance_mut()
+            {
+                module.run_tick_group(engine_uaf::TickGroup::EndPhysics, dt, |_, _| {});
+                module.run_tick_group(engine_uaf::TickGroup::PostPhysics, dt, |_, _| {});
+                module.flush_main_thread_actions();
+            }
+        }
         Ok(())
     }
     pub(super) fn attach_sockets(&mut self, frame: &mut Frame<'_>) -> Result<()> {

@@ -1,4 +1,5 @@
-//! Short, per-instance history of presented poses. All transforms are model space;
+//! Configurable per-instance history of presented poses and curves, mirroring UE6
+//! `FUAFPoseHistoryNode` / `FPoseHistory`. All transforms are model space;
 //! locomotion features are hip-relative in the character's Y-up movement frame.
 use crate::SkeletonBankBinding;
 use glam::{Mat4, Quat, Vec3};
@@ -24,11 +25,38 @@ pub enum HistoryScope {
     Full,
 }
 
+/// Configuration for `PoseHistory`, mirroring UE6 `FUAFPoseHistoryNode` settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PoseHistoryConfig {
+    /// Number of historical poses retained in the ring buffer (minimum 2, default 4).
+    pub pose_count: usize,
+    /// Minimum sampling interval in seconds (`0.0` records every frame).
+    pub sampling_interval_s: f32,
+    /// Optional subset of bank bone indices collected (empty = collect all in `Full` mode).
+    pub collected_bones: Vec<usize>,
+    /// Named float curves / `PoseValues` channels captured alongside each historical pose.
+    pub collected_curves: Vec<String>,
+    /// Root bone recovery duration in seconds for inertial root blending.
+    pub root_bone_recovery_time_s: f32,
+}
+
+impl Default for PoseHistoryConfig {
+    fn default() -> Self {
+        Self {
+            pose_count: PoseHistory::CAPACITY,
+            sampling_interval_s: 0.0,
+            collected_bones: Vec::new(),
+            collected_curves: Vec::new(),
+            root_bone_recovery_time_s: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 enum Samples {
     #[default]
     Disabled,
-    Feet(Box<[[Vec3; 3]; PoseHistory::CAPACITY]>),
+    Feet(Vec<[Vec3; 3]>),
     Full(Vec<Mat4>),
 }
 
@@ -36,18 +64,73 @@ enum Samples {
 pub struct PoseHistory {
     samples: Samples,
     requested: HistoryScope,
+    config: PoseHistoryConfig,
+    capacity: usize,
     joints: usize,
     len: usize,
     latest: usize,
     time: f64,
-    times: [f64; Self::CAPACITY],
+    sample_accum_s: f32,
+    times: Vec<f64>,
     foot_joints: Option<[usize; 3]>,
-    mounts: [Quat; Self::CAPACITY],
+    mounts: Vec<Quat>,
+    curves: Vec<Vec<(String, f32)>>,
+    pending_curves: Vec<(String, f32)>,
     stage: PoseStage,
 }
 
 impl PoseHistory {
     pub const CAPACITY: usize = 4;
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity.max(Self::CAPACITY)
+    }
+
+    pub fn config(&self) -> &PoseHistoryConfig {
+        &self.config
+    }
+
+    /// Reconfigure ring capacity, sampling interval, collected bones/curves, and root recovery.
+    /// Clears existing samples only if ring capacity changed.
+    pub fn configure(&mut self, mut config: PoseHistoryConfig) {
+        config.pose_count = config.pose_count.clamp(2, 128);
+        config.sampling_interval_s = if config.sampling_interval_s.is_finite() {
+            config.sampling_interval_s.max(0.0)
+        } else {
+            0.0
+        };
+        config.root_bone_recovery_time_s = if config.root_bone_recovery_time_s.is_finite() {
+            config.root_bone_recovery_time_s.max(0.0)
+        } else {
+            0.0
+        };
+        let new_cap = config.pose_count;
+        let cap_changed = self.capacity != new_cap;
+        self.config = config;
+        if cap_changed {
+            self.capacity = new_cap;
+            self.clear();
+            self.resize_buffers();
+        } else if !self.config.collected_curves.is_empty() && self.curves.len() != self.capacity() {
+            self.curves.resize_with(self.capacity(), Vec::new);
+        }
+    }
+
+    fn resize_buffers(&mut self) {
+        let cap = self.capacity();
+        self.times.resize(cap, 0.0);
+        self.mounts.resize(cap, Quat::IDENTITY);
+        if !self.config.collected_curves.is_empty() {
+            self.curves.resize_with(cap, Vec::new);
+        }
+        match &mut self.samples {
+            Samples::Disabled => {}
+            Samples::Feet(frames) => frames.resize(cap, [Vec3::ZERO; 3]),
+            Samples::Full(frames) => frames.resize(self.joints * cap, Mat4::IDENTITY),
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -58,6 +141,11 @@ impl PoseHistory {
         self.len = 0;
         self.latest = 0;
         self.time = 0.;
+        self.sample_accum_s = 0.;
+        for slot in &mut self.curves {
+            slot.clear();
+        }
+        self.pending_curves.clear();
     }
     pub fn stage(&self) -> PoseStage {
         self.stage
@@ -75,7 +163,8 @@ impl PoseHistory {
         }
     }
     fn index(&self, back: usize) -> Option<usize> {
-        (back < self.len).then(|| (self.latest + Self::CAPACITY - back) % Self::CAPACITY)
+        let cap = self.capacity();
+        (back < self.len).then(|| (self.latest + cap - back) % cap)
     }
     fn age(&self, index: usize) -> f32 {
         (self.time - self.times[index]) as f32
@@ -118,6 +207,66 @@ impl PoseHistory {
         }
         Some(newer)
     }
+
+    /// Record named curve samples captured during evaluation (`op: "pose_history"`).
+    /// Stored as pending for the upcoming `record()` slot and mirrored onto the active
+    /// ring slot if a pose has already been recorded.
+    pub fn record_curves(&mut self, values: impl IntoIterator<Item = (String, f32)>) {
+        let cap = self.capacity();
+        if self.curves.len() < cap {
+            self.curves.resize_with(cap, Vec::new);
+        }
+        if self.times.len() < cap {
+            self.times.resize(cap, 0.0);
+        }
+        if self.mounts.len() < cap {
+            self.mounts.resize(cap, Quat::IDENTITY);
+        }
+        self.pending_curves.clear();
+        for (name, v) in values {
+            if v.is_finite() {
+                self.pending_curves.push((name, v));
+            }
+        }
+        if self.len > 0 {
+            self.curves[self.latest].clone_from(&self.pending_curves);
+        }
+    }
+
+    /// Interpolated historical float curve value at `age` seconds in the past.
+    pub fn curve_value(&self, name: &str, age: f32) -> Option<f32> {
+        let find_at = |idx: usize| -> Option<f32> {
+            self.curves
+                .get(idx)?
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|&(_, v)| v)
+        };
+        if self.len == 0 {
+            return self
+                .pending_curves
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|&(_, v)| v);
+        }
+        let mut newer = find_at(self.index(0)?)?;
+        let mut t = 0.0f32;
+        for back in 1..self.len {
+            let idx = self.index(back)?;
+            let dt = self.age(idx);
+            let Some(val) = find_at(idx) else {
+                continue;
+            };
+            if age <= dt {
+                let u = ((age - t) / (dt - t).max(1e-6)).clamp(0.0, 1.0);
+                return Some(newer + (val - newer) * u);
+            }
+            newer = val;
+            t = dt;
+        }
+        Some(newer)
+    }
+
     /// XYZ per left/right ankle followed by their velocities, as in poses.bin.
     pub fn foot_features(&self, mirrored: bool) -> Option<[f32; 12]> {
         let now = self.index(0)?;
@@ -161,6 +310,9 @@ impl PoseHistory {
         binding: &SkeletonBankBinding,
         count: usize,
     ) {
+        if self.capacity == 0 {
+            self.capacity = self.config.pose_count.max(Self::CAPACITY);
+        }
         let mut scope = required.max(self.requested);
         let feet = match (binding.hip_joint_idx, binding.ankles_left_right) {
             (Some(hip), [Some(left), Some(right)])
@@ -177,6 +329,7 @@ impl PoseHistory {
             && self.stage == stage
             && self.foot_joints == feet
             && self.scope() == scope
+            && self.times.len() == self.capacity()
         {
             return;
         }
@@ -187,13 +340,11 @@ impl PoseHistory {
         if self.scope() != scope {
             self.samples = match scope {
                 HistoryScope::Disabled => Samples::Disabled,
-                HistoryScope::Feet => Samples::Feet(Box::default()),
+                HistoryScope::Feet => Samples::Feet(Vec::new()),
                 HistoryScope::Full => Samples::Full(Vec::new()),
             };
         }
-        if let Samples::Full(frames) = &mut self.samples {
-            frames.resize(count * Self::CAPACITY, Mat4::IDENTITY);
-        }
+        self.resize_buffers();
     }
 
     pub(crate) fn record(&mut self, dt: f32, mount: Quat, model: &[Mat4]) {
@@ -201,13 +352,34 @@ impl PoseHistory {
             return;
         }
         debug_assert_eq!(self.joints, model.len());
-        if dt > 0. || self.is_empty() {
+        let cap = self.capacity();
+        let interval = self.config.sampling_interval_s;
+        if self.is_empty() {
             self.time += dt.max(0.) as f64;
-            self.latest = (self.latest + 1) % Self::CAPACITY;
-            self.len = (self.len + 1).min(Self::CAPACITY);
+            self.latest = (self.latest + 1) % cap;
+            self.len = 1;
+            self.sample_accum_s = 0.0;
+        } else if dt > 0. {
+            self.time += dt as f64;
+            self.sample_accum_s += dt;
+            if interval <= 0.0 || self.sample_accum_s + 1e-6 >= interval {
+                self.latest = (self.latest + 1) % cap;
+                self.len = (self.len + 1).min(cap);
+                self.sample_accum_s = if interval > 0.0 {
+                    (self.sample_accum_s - interval).max(0.0)
+                } else {
+                    0.0
+                };
+            }
         }
         self.mounts[self.latest] = mount;
         self.times[self.latest] = self.time;
+        if !self.pending_curves.is_empty() {
+            if self.curves.len() < cap {
+                self.curves.resize_with(cap, Vec::new);
+            }
+            self.curves[self.latest].clone_from(&self.pending_curves);
+        }
         match &mut self.samples {
             Samples::Disabled => unreachable!(),
             Samples::Full(frames) => {
@@ -257,6 +429,13 @@ impl PoseHistory {
 mod tests {
     use super::*;
     fn test_binding() -> SkeletonBankBinding {
+        let abs = crate::create_default_bindings(&[], None).unwrap();
+        let schema = std::sync::Arc::new(crate::AttributeSchema::bake(
+            &abs.set_binding,
+            &[],
+            None,
+            &[],
+        ));
         SkeletonBankBinding {
             lod: None,
             hip_joint_idx: Some(0),
@@ -266,6 +445,9 @@ mod tests {
             full_body: None,
             leg_bone_lengths: [[0.4; 2]; 2],
             bind_model: vec![Mat4::IDENTITY; 3],
+            label_binding: abs.label_binding,
+            attribute_schema: schema,
+            set_binding: abs.set_binding,
         }
     }
     #[test]
@@ -368,5 +550,31 @@ mod tests {
         h.record(0., Quat::IDENTITY, &sample(4.));
         assert_eq!(h.len(), 1);
         assert!(h.foot_features(false).is_none());
+    }
+
+    #[test]
+    fn configurable_capacity_sampling_interval_and_curves() {
+        let binding = test_binding();
+        let mut h = PoseHistory::default();
+        h.configure(PoseHistoryConfig {
+            pose_count: 8,
+            sampling_interval_s: 0.05,
+            collected_bones: vec![0, 1],
+            collected_curves: vec!["speed".into()],
+            root_bone_recovery_time_s: 0.2,
+        });
+        h.prepare(PoseStage::PostIk, HistoryScope::Full, &binding, 3);
+        let pose = [Mat4::IDENTITY; 3];
+        for step in 0..12 {
+            h.record(0.025, Quat::IDENTITY, &pose);
+            h.record_curves([("speed".to_owned(), step as f32)]);
+        }
+        // 12 * 0.025 = 0.30s; initial + 5 interval crossings = 6 samples (< cap 8).
+        assert_eq!(h.capacity(), 8);
+        assert!(h.len() >= 5 && h.len() <= 8);
+        let latest_speed = h.curve_value("speed", 0.0).unwrap();
+        assert_eq!(latest_speed, 11.0);
+        let older_speed = h.curve_value("speed", 0.05).unwrap();
+        assert!(older_speed < latest_speed);
     }
 }

@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn inertial_offsets_preserve_relative_velocity_and_converge_to_a_moving_target() {
         let profile = super::super::blend::Spec::default()
-            .compile(&["arm".into()])
+            .compile(&["arm".into()], None, None)
             .unwrap();
         let mut c = Capture::new(BlendMethod::Inertial, Some(1.)).unwrap();
         let mut target = pose(0.);
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn dead_blend_moves_past_frozen_position_and_a_zero_delta_cannot_seed_velocity() {
         let profile = super::super::blend::Spec::default()
-            .compile(&["arm".into()])
+            .compile(&["arm".into()], None, None)
             .unwrap();
         let mut c = Capture::new(BlendMethod::DeadBlend, Some(1.)).unwrap();
         for _ in 0..2 {

@@ -146,29 +146,54 @@ impl MotionMatchingTrait {
         end: bool,
     ) {
         let bank = ctx.bank;
+        let mode = inst.interrupt_mode;
+        let event_tag = inst.pending_event_tag.take();
         let changed = std::mem::take(&mut inst.databases_changed);
         let active = bank.database_is_current(inst);
         let redirect = style.is_some_and(|r| !r.contains(&inst.current_sample));
+        let force_interrupt = mode.forces_search();
+        let db_interrupt = changed && mode.interrupts_on_database_change();
         let due = inst.search_cooldown_s <= 0.
             && (end || inst.time_since_last_jump_s >= self.pose_jump_threshold_time_s);
-        if !(initial || changed || due || (active && redirect)) {
+        if !(initial
+            || force_interrupt
+            || db_interrupt
+            || event_tag.is_some()
+            || due
+            || (active && redirect))
+        {
             return;
+        }
+        // Reset one-shot ForceInterrupt back to InterruptOnDatabaseChange after firing.
+        if force_interrupt {
+            inst.interrupt_mode = crate::PoseSearchInterruptMode::InterruptOnDatabaseChange;
         }
         inst.search_cooldown_s = self.search_interval_s.max(inst.cadence.interval * 4.);
         let before_query = inst.current_sample;
         if initial && let Some(range) = style {
             inst.current_sample = Self::spread_initial_sample(bank, range, inst.phase_offset);
         }
+        let invalidate_continuing = event_tag.is_some()
+            || (mode.invalidates_continuing_pose() && (force_interrupt || changed));
         let query = crate::PoseQuery {
             actor: inst,
             trajectory: &ctx.trajectory,
             allowed_range: style,
-            continuing_bias: if initial || changed || !active || redirect || end {
+            continuing_bias: if initial
+                || changed
+                || !active
+                || redirect
+                || end
+                || invalidate_continuing
+            {
                 0.
             } else {
                 self.continuing_pose_bias
             },
-            exclude_near: (end && !initial && !redirect && !changed).then_some(inst.current_sample),
+            exclude_near: (end && !initial && !redirect && !changed && event_tag.is_none())
+                .then_some(inst.current_sample),
+            event_tag: event_tag.as_deref(),
+            invalidate_continuing_pose: invalidate_continuing,
         };
         let Some(hit) = bank.match_pose(&query) else {
             inst.current_sample = before_query;
@@ -189,7 +214,7 @@ impl MotionMatchingTrait {
             let close = bank.clip_range_of(inst.current_sample).contains(&target)
                 && (inst.current_sample.abs_diff(target) as f32)
                     < self.pose_jump_threshold_time_s * bank.fps;
-            if !close || end || redirect {
+            if !close || end || redirect || invalidate_continuing {
                 inertialization.cut(bank, inst, target);
                 inst.decision.reason = if changed {
                     SelectionReason::DatabaseChange
@@ -200,6 +225,14 @@ impl MotionMatchingTrait {
                 } else {
                     SelectionReason::BetterCandidate
                 };
+            }
+        }
+        // Apply UE6 `WantedPlayRate` speed scaling when configured.
+        if let Some((min_rate, max_rate)) = inst.wanted_play_rate {
+            let pose_speed = bank.poses[inst.current_sample].ground_velocity.length();
+            let desired = ctx.trajectory.desired_speed;
+            if pose_speed > 0.05 && desired > 0.05 && min_rate <= max_rate {
+                inst.playback_speed = (desired / pose_speed).clamp(min_rate, max_rate);
             }
         }
     }

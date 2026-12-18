@@ -286,6 +286,10 @@ impl Clocks {
             }
         }
     }
+    pub fn has_open_window(&self, name: &str) -> bool {
+        self.windows.iter().any(|(_, _, _, w)| w.as_ref() == name)
+    }
+
     pub fn reset(&mut self) {
         self.close(None);
         self.states.clear();

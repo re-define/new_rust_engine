@@ -140,6 +140,7 @@ impl Schema {
         graph: u64,
         specs: BTreeMap<String, Spec>,
         bones: &[String],
+        label_binding: Option<&crate::AbstractSkeletonLabelBinding>,
     ) -> Result<Arc<Self>> {
         let mut layout = Self {
             graph,
@@ -156,10 +157,10 @@ impl Schema {
                 .bone
                 .as_ref()
                 .map(|key| {
-                    bones
-                        .iter()
-                        .position(|b| b == key)
-                        .with_context(|| format!("unknown channel bone {key}"))
+                    label_binding
+                        .and_then(|lb| lb.resolve_bone_index(key, bones))
+                        .or_else(|| bones.iter().position(|b| b == key))
+                        .with_context(|| format!("unknown channel bone or label {key}"))
                 })
                 .transpose()?;
             let index = layout.defaults.len();

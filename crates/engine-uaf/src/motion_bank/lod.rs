@@ -67,6 +67,12 @@ impl SkeletonBankBinding {
         }
         if keep.iter().all(|&k| k) {
             self.lod = None;
+            self.attribute_schema = Arc::new(crate::AttributeSchema::bake(
+                &self.set_binding,
+                &skeleton.joint_names,
+                Some(&skeleton.parents),
+                &[],
+            ));
             return Ok(());
         }
         let mut joints = Vec::new();
@@ -88,6 +94,13 @@ impl SkeletonBankBinding {
         }
         channels.sort_unstable();
         channels.dedup();
+        let full: Vec<usize> = (0..n).collect();
+        self.attribute_schema = Arc::new(crate::AttributeSchema::bake(
+            &self.set_binding,
+            &skeleton.joint_names,
+            Some(&skeleton.parents),
+            &[full.as_slice(), joints.as_slice()],
+        ));
         self.lod = Some(Arc::new(JointPlan {
             joints: joints.into(),
             channels: channels.into(),

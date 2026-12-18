@@ -1,5 +1,5 @@
 //! A single set of resolved child contributions drives relevance, sync and the VM.
-use super::{TraitUpdate, machine, registry};
+use super::{BlendCurve, BlendMethod, TraitUpdate, blend, machine, registry, transition};
 
 pub(super) struct Branch {
     pub inputs: Vec<usize>,
@@ -10,6 +10,7 @@ pub(super) enum Driver {
     Traits,
     Slot(super::slot::Slot),
     Chooser(super::slot::Chooser),
+    Proxy(super::slot::ProxyPlayer),
     Machine(machine::Machine),
 }
 
@@ -20,6 +21,13 @@ pub(super) struct Route {
     pub weights: Vec<f32>,
     pub blend: Transition,
     pub path: machine::ActivePath,
+    /// Optional on-demand capture state for `Freeze` / `Inertial` / `DeadBlend` branch transitions.
+    pub capture: Option<Box<transition::Capture>>,
+    pub capture_profile: Option<blend::Profile>,
+    /// Tracks whether `OnCreate` / `OnLoop` Chooser or ProxyPlayer has locked its current selection.
+    pub locked: bool,
+    /// Last observed loop count on the active sequence (for `EvaluationFrequency::OnLoop`).
+    pub last_loop_count: u64,
 }
 
 impl Branch {
@@ -40,19 +48,65 @@ impl Branch {
 }
 
 impl Route {
-    pub fn select(&mut self, target: usize, duration: f32, curve: super::BlendCurve) {
+    pub fn select_transition(
+        &mut self,
+        target: usize,
+        duration: f32,
+        curve: BlendCurve,
+        method: BlendMethod,
+        rotation_space: crate::BlendRotationSpace,
+    ) {
         if duration > 0. {
+            let has_other_source = self
+                .weights
+                .iter()
+                .enumerate()
+                .any(|(i, &w)| i != target && w > 0.);
             // Capture all current contributions, including an interrupted fade.
             self.blend.source.clone_from(&self.weights);
             self.blend.target = target;
             self.blend.elapsed = 0.;
             self.blend.duration = duration;
             self.blend.curve = curve;
+            self.blend.method = method;
+            self.blend.rotation_space = rotation_space;
+            if method != BlendMethod::Live && has_other_source {
+                self.capture = transition::Capture::new(method, Some(duration));
+                self.capture_profile = Some(blend::Profile::uniform_with_curve(method, curve));
+            } else {
+                self.capture = None;
+                self.capture_profile = None;
+            }
         } else {
             self.blend.duration = 0.;
+            self.blend.method = BlendMethod::Live;
+            self.blend.rotation_space = rotation_space;
+            self.capture = None;
+            self.capture_profile = None;
             self.weights.fill(0.);
-            self.weights[target] = 1.;
+            if let Some(slot) = self.weights.get_mut(target) {
+                *slot = 1.;
+            }
         }
+    }
+
+    #[inline]
+    pub fn capture_normalized_time(&self) -> f32 {
+        if self.blend.duration <= 0. {
+            1.
+        } else {
+            (self.blend.elapsed / self.blend.duration).clamp(0., 1.)
+        }
+    }
+
+    #[inline]
+    pub fn is_capturing_source(&self) -> bool {
+        self.blend.duration > 0. && self.capture.as_ref().is_some_and(|c| !c.ready())
+    }
+
+    #[inline]
+    pub fn has_ready_capture(&self) -> bool {
+        self.blend.duration > 0. && self.capture.as_ref().is_some_and(|c| c.ready())
     }
 
     pub fn advance(&mut self, dt: f32) {
@@ -63,7 +117,14 @@ impl Route {
         b.elapsed += dt;
         if b.elapsed >= b.duration {
             let target = b.target;
-            self.select(target, 0., Default::default());
+            let space = b.rotation_space;
+            self.select_transition(target, 0., Default::default(), BlendMethod::Live, space);
+            return;
+        }
+        if self.capture.as_ref().is_some_and(|c| c.ready()) {
+            // Source pose is captured; prune outgoing branch immediately.
+            self.weights.fill(0.);
+            self.weights[b.target] = 1.;
             return;
         }
         let t = b.elapsed / b.duration;
@@ -105,8 +166,10 @@ impl Route {
 #[derive(Default, Clone, Debug)]
 pub(super) struct Transition {
     source: Vec<f32>,
-    target: usize,
+    pub target: usize,
     elapsed: f32,
     duration: f32,
-    curve: super::BlendCurve,
+    curve: BlendCurve,
+    pub method: BlendMethod,
+    pub rotation_space: crate::BlendRotationSpace,
 }

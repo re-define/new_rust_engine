@@ -193,6 +193,7 @@ impl AnimationGraph {
         &self.evaluation
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn load(
         dir: &Path,
         bones: &[String],
@@ -201,6 +202,8 @@ impl AnimationGraph {
         cycles: &[Option<glam::Vec2>],
         fps: f32,
         registry: &crate::TraitRegistry,
+        abstract_skeleton: &crate::DefaultAbstractSkeleton,
+        attribute_schema: &crate::AttributeSchema,
     ) -> Result<Self> {
         let path = dir.join("pose-graphs/locomotion.json");
         let rules: Rules = if path.exists() {
@@ -265,8 +268,16 @@ impl AnimationGraph {
             }
             Err(e) => return Err(e.into()),
         };
-        let evaluation = crate::EvaluationGraph::compile(&json, clips, cycles, bones, registry)
-            .with_context(|| format!("compile {}", program_path.display()))?;
+        let evaluation = crate::EvaluationGraph::compile_with_abstract(
+            &json,
+            clips,
+            cycles,
+            bones,
+            registry,
+            abstract_skeleton,
+            attribute_schema,
+        )
+        .with_context(|| format!("compile {}", program_path.display()))?;
         let mut variants = Vec::new();
         if let Some(profile) = profile {
             let mut names = profile.actions.keys().collect::<Vec<_>>();
