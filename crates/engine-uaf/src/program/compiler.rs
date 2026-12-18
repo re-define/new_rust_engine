@@ -15,6 +15,8 @@ struct Description {
     #[serde(default)]
     masks: BTreeMap<String, MaskSpec>,
     #[serde(default)]
+    parameters: BTreeMap<String, Parameter>,
+    #[serde(default)]
     history: PoseStage,
 }
 #[derive(Default, Deserialize)]
@@ -71,6 +73,12 @@ enum Definition {
     },
     Hit {
         input: String,
+    },
+    StateMachine {
+        entry: String,
+        states: Vec<machine::StateSpec>,
+        #[serde(default)]
+        transitions: Vec<machine::EdgeSpec>,
     },
     TraitNode {
         inputs: Vec<String>,
@@ -158,6 +166,7 @@ impl EvaluationGraph {
         let mut parents = vec![0usize; n];
         let mut layers = Vec::new();
         let mut sequences = Vec::new();
+        let mut layout = parameters::Layout::compile(description.parameters)?;
         let mut branches = Vec::new();
         let mut bindings = Vec::new();
         let mut state_size = 0;
@@ -252,6 +261,24 @@ impl EvaluationGraph {
                 Traversal { input } => Op::Traversal(child(&input)?),
                 DoubleJump { input } => Op::Modify(child(&input)?, Modifier::DoubleJump),
                 Hit { input } => Op::Modify(child(&input)?, Modifier::Hit),
+                StateMachine {
+                    entry,
+                    states,
+                    transitions,
+                } => {
+                    branches.push(
+                        machine::Machine::compile(
+                            &node.id,
+                            &entry,
+                            states,
+                            transitions,
+                            &mut layout,
+                            child,
+                        )
+                        .with_context(|| format!("state machine {}", node.id))?,
+                    );
+                    Op::Branch(branches.len() - 1)
+                }
                 TraitNode { inputs } => {
                     ensure!(!node.traits.is_empty(), "empty trait node on {}", node.id);
                     let inputs = inputs
@@ -265,7 +292,10 @@ impl EvaluationGraph {
                                 .with_context(|| format!("inputs of {}", node.id))?;
                         }
                     }
-                    branches.push(Branch { inputs });
+                    branches.push(Branch {
+                        inputs,
+                        driver: Driver::Traits,
+                    });
                     Op::Branch(branches.len() - 1)
                 }
                 TraitStack { input } => {
@@ -354,6 +384,7 @@ impl EvaluationGraph {
             masks,
             sequences,
             groups,
+            layout,
             branches,
             bindings: bindings.into(),
             state_size,

@@ -4,8 +4,9 @@
 
 pub mod program;
 pub use program::{
-    AnimationNotify, AnimationTrait, EvaluationGraph, EvaluationStats, InterfaceQuery, NotifyKind,
-    PoseTrait, TraitRegistry, TraitUpdate, TraitView, UpdateStats,
+    ActiveState, AnimationNotify, AnimationTrait, EvaluationGraph, EvaluationStats, EventId,
+    GraphInputs, InterfaceQuery, NotifyKind, Parameter, ParameterId, PoseTrait, StateChange,
+    StateChangeKind, TraitRegistry, TraitUpdate, TraitView, UpdateStats,
 };
 mod history;
 pub use history::{PoseHistory, PoseStage};

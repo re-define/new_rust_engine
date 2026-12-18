@@ -12,6 +12,8 @@ pub struct TraitUpdate<'a, 'b> {
     pub weight: f32,
     pub newly_relevant: bool,
     pub lower: TraitView<'a>,
+    pub inputs: &'a super::GraphInputs,
+    pub motion: crate::AnimState,
 }
 
 /// One immutable object per authored decorator. Each actor gets a disjoint slice of

@@ -16,6 +16,13 @@ impl EvaluationGraph {
         for &id in &self.order {
             let weight = weights[id];
             if weight <= 0. {
+                if old & (1 << id) != 0
+                    && let Op::Branch(slot) = self.nodes[id].op
+                {
+                    inst.program.routes[slot]
+                        .path
+                        .truncate(0, &mut inst.program.changes);
+                }
                 continue;
             }
             active |= 1u64 << id;
@@ -26,6 +33,8 @@ impl EvaluationGraph {
                 weight,
                 newly_relevant: old & (1 << id) == 0,
                 lower: TraitView::default(),
+                inputs: &inst.program.inputs,
+                motion: inst.graph.state,
             };
             if !indices.is_empty() {
                 if info.newly_relevant {
@@ -44,23 +53,10 @@ impl EvaluationGraph {
                 Op::MotionMatch | Op::Previous | Op::Reference | Op::Sequence(_) => {}
                 Op::Branch(slot) => {
                     let route = &mut inst.program.routes[slot];
-                    route.fill(0.);
-                    if let Some(first) = route.first_mut() {
-                        *first = 1.;
-                    }
-                    inst.program.memory.queue(indices, &info, route);
-                    // A malformed plugin weight must not poison the graph. Sum in
-                    // f64 so even two f32::MAX inputs still resolve to a half blend.
-                    let mut total = 0.;
-                    for w in route.iter_mut() {
-                        if !w.is_finite() || *w < 0. {
-                            *w = 0.;
-                        }
-                        total += *w as f64;
-                    }
-                    if total > 0. {
-                        for w in route.iter_mut() {
-                            *w = (*w as f64 / total) as f32;
+                    match &self.branches[slot].driver {
+                        Driver::Traits => route.queue(&inst.program.memory, indices, &info),
+                        Driver::Machine(machine) => {
+                            machine.update(route, &info, &mut inst.program.changes)
                         }
                     }
                     for (input, w) in self.branches[slot].active(route) {
@@ -101,6 +97,8 @@ impl EvaluationGraph {
                     weight: weights[id],
                     newly_relevant: inst.last_update.newly_relevant & (1 << id) != 0,
                     lower: TraitView::default(),
+                    inputs: &inst.program.inputs,
+                    motion: inst.graph.state,
                 };
                 inst.program
                     .memory
@@ -117,15 +115,16 @@ impl EvaluationGraph {
     ) -> bool {
         let rebind = inst.program.graph_id != self.id;
         inst.program.clocks.events.clear();
+        inst.program.inputs.bind(self);
+        inst.program.changes.clear();
         if rebind {
+            for route in &mut inst.program.routes {
+                route.path.truncate(0, &mut inst.program.changes);
+            }
             inst.program.memory.exit(inst.last_update.active);
             inst.program.memory.bind(&self.bindings, self.state_size);
             inst.program.clocks.reset();
-            inst.program.routes = self
-                .branches
-                .iter()
-                .map(|b| vec![0.; b.inputs.len()])
-                .collect();
+            inst.program.routes = self.branches.iter().map(Branch::instantiate).collect();
             inst.program.graph_id = self.id;
             inst.history.clear();
             let count = ctx.bank.bone_names.len();
@@ -262,6 +261,7 @@ impl EvaluationGraph {
         }
         inst.last_update.notifies = inst.program.clocks.events.len();
         self.post_update(ctx, inst, &weights);
-        transition || rebind || old != active
+        inst.program.inputs.events.fill(false);
+        transition || rebind || old != active || !inst.program.changes.is_empty()
     }
 }

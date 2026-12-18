@@ -118,6 +118,7 @@ flowchart TD
 | `blend` | `a`、`b`、`weight`、可选 `mask` | 从 A 插值到 B。全身混合使用髋部线性插值和局部四元数球面插值。上身混合保留 A 的髋部 |
 | `hit` | `input` | 在当前姿态上施加随冲量衰减的胸部旋转。可与移动和翻越同时生效 |
 | `reference` | 无 | 髋部偏移为零，所有动画通道旋转为单位四元数 |
+| `state_machine` | `entry`、`states`、`transitions` | 层次状态路径选择子图，可中断交叉淡化 |
 | `trait_node` | `inputs`、`traits` | 将子图选择交给 Trait 栈。允许零输入的姿态源 |
 | `trait_stack` | `input`、`traits` | 在输入姿态上依次执行已注册的自定义处理。其他节点也能附加 `traits` |
 | `blend_stack` | `base`、`layers` | 按声明顺序从底到顶叠加。每层有 `input`、`weight` 和可选 `mask` |
@@ -267,6 +268,40 @@ fn attach(bank: &mut MotionBank) -> anyhow::Result<()> {
 - 默认图的 `motion_match.footsteps` 按右、左脚顺序命名。连续激活且在地面时，把本次走过的旧片段内的触地边沿转换为事件，镜像播放会交换左右脚。与序列事件一起按 `fraction` 排序，0 和 1 分别表示本次更新的开始和结束。
 - 单条序列最多声明 256 条通知。每个角色每次 Update 最多保留 1,024 个事件。`instance.notifies()` 返回本次结果，`dropped_notifies()` 为累计截断数。World 将其归并到 `AnimationEvents`，用 `frame_id` 和 `entries` 中的实体句柄消费。下一次发布会替换旧结果，需要跨帧保存时由接收系统复制。
 - 混合层按顺序叠加，权重为零或具名遮罩全部为零的层不参与。权重为 1 的完整全身层遮住其下方所有层时可跳过下层。具名遮罩由 `default`、`hip` 和精确骨骼名指定，不会沿骨骼树向下传播。拼错的骨骼名在编译时报告。
+
+### 场景自定义状态机
+
+内置 `GraphPlayer` 继续解释 Mover、落地和受击，保证动作相位、根轨迹和接触修正使用同一份反馈。场景可在任意子图上加 [state_machine](../crates/engine-uaf/src/program/machine.rs)，通过 `motion` 读取内置状态，也可以完全由图参数、事件和原始物理信号选动作。下面的警戒状态和巡逻状态都由场景命名。
+
+```json
+{
+  "root":"behaviour",
+  "parameters":{"armed":false},
+  "nodes":[
+    {"id":"locomotion","op":"motion_match"},
+    {"id":"look","op":"sequence","clip":"walk_41"},
+    {"id":"behaviour","op":"state_machine","entry":"normal",
+     "states":[
+       {"name":"normal","initial":"patrol"},
+       {"name":"patrol","parent":"normal","input":"locomotion"},
+       {"name":"alert","input":"look"}
+     ],
+     "transitions":[
+       {"from":"normal","to":"alert","blend_s":0.12,
+        "when":{"all":[{"event":"noise"},{"parameter":{"name":"armed","value":true}}]}},
+       {"from":"alert","to":"normal","blend_s":0.18,
+        "when":{"any":[{"after":0.8},{"signal":"airborne"}]}}
+     ]}
+  ]
+}
+```
+
+`let graph = bank.graph.evaluation()` 获取编译结果。加载时缓存 `graph.parameter("armed")` 与 `graph.event("noise")` 的句柄。更新前调用 `graph.set_parameter(&mut actor, armed, Parameter::Bool(true))` 和 `graph.trigger(&mut actor, noise)`。参数在同一图内保留，事件对同一次 Update 的所有活跃消费者可见，随后清空。相同事件在一轮内合并。替换图后旧句柄失效。布尔和浮点类型严格区分，拒绝非有限数。
+
+1. 指向组的目标沿 `initial` 进入直属子状态，直到找到带 `input` 的叶子。编译时验证父链、目标、时间和输入。进入从外到内，退出从内到外，兄弟切换保留公共父状态及其计时。
+2. 每轮最多接受一条转场。先看 `priority`，值越大越优先，同分由叶到根再到 `from: "*"`，同层按声明顺序。跳过当前叶指向自身的转场。`after` 看源状态已进入的秒数，全局边看当前叶。支持 `all`、`any`、`not`、`motion`、`signal`、`event`、`parameter` 与 `test`。[条件定义](../crates/engine-uaf/src/program/machine/condition.rs) 列出了可用物理量和比较运算。
+3. 逻辑切换立即反映在 `actor.active_states("behaviour")` 和 `actor.state_changes()`。画面按 `blend_s` 平滑混合。中断时保留上一轮各分支的实际贡献，再向新目标过渡。旧分支只要有权重仍会推进，归零时关闭时间线窗口、释放 Trait 状态。两个状态引用同一节点时共享时钟。希望重新起播可声明两个序列节点。
+4. 姿态降频时 Update 仍处理事件。状态改变会请求刷新姿态。机器整体失活或换图时发出退出记录，再激活从入口开始。这里没有实现 UE StateTree 的任意任务调度或编辑器。
 
 ### 姿态历史如何进入检索
 
