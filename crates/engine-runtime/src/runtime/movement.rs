@@ -170,7 +170,7 @@ impl EngineRuntime {
         let phys_in = &mut frame.physics;
         let anim = &mut self.animation;
         // Movement, AI and pose evaluation share the input frame but use separate activation bands.
-        anim.refresh_bindings(&self.assets);
+        anim.rigs.invalidate_changed(&self.assets);
         anim.events.clear();
         anim.inputs.clear();
         anim.warps.clear();
@@ -224,7 +224,7 @@ impl EngineRuntime {
                         .get(&skeleton)
                         .map(|s| &s.0)
                         .or(self.motion_bank.as_ref());
-                    anim.ensure_rig(&self.assets, skeleton, bank);
+                    anim.rigs.ensure(&self.assets, skeleton, bank);
                     self.world
                         .component::<AgentController>(id)
                         .map(|c| targets(&self.world, &mut anim.warps, c))
@@ -293,13 +293,12 @@ impl EngineRuntime {
                         jobs.len(),
                         FixedJob {
                             actor,
-                            rig: anim
-                                .rigs
-                                .get(&output.skeleton)
-                                .map(|rig| engine_uaf::StepRig {
+                            rig: anim.rigs.entries.get(&output.skeleton).map(|rig| {
+                                engine_uaf::StepRig {
                                     skeleton: &rig.skeleton,
                                     binding: &rig.binding,
-                                }),
+                                }
+                            }),
                             stack: self
                                 .locomotion_sets
                                 .get(&output.skeleton)

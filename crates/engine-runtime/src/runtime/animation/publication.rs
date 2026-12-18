@@ -198,7 +198,7 @@ impl AnimationScratch {
     ) -> Result<Vec<Mat4>> {
         let cache = &mut self.publication;
         if resize || cache.invalidate(world, ids.len(), foliage) {
-            cache.layout(world, ids, foliage, &self.inputs, &self.rigs)?;
+            cache.layout(world, ids, foliage, &self.inputs, &self.rigs.entries)?;
         }
         let (source, mut matrices) = recycled;
         let reusable =

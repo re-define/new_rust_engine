@@ -172,9 +172,7 @@ struct AnimationScratch {
     warps: Vec<WarpTarget>,
     children: Vec<EntityId>,
     publication: animation::PosePublication,
-    consumers: animation::RigConsumers,
-    rigs: HashMap<AssetId, RigBinding>,
-    revision: u64,
+    rigs: animation::RigCache,
 }
 
 fn pose_interval(projected_height: f32, critical: bool) -> f32 {

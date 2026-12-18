@@ -366,8 +366,15 @@ impl PoseWorker {
             alpha,
             lod,
         );
-        let mut anchors = inst.foot_lock_world;
-        let simulated = inst.simulation.is_some();
+        // Only simulated actors need a disposable copy at presentation.
+        // Ordinary jobs own the locks and can update them in place.
+        let mut display_locks;
+        let (locks, history) = if inst.simulation.is_some() {
+            display_locks = inst.foot_lock_world;
+            (&mut display_locks, None)
+        } else {
+            (&mut inst.foot_lock_world, Some(&mut inst.history))
+        };
         let model = &mut self.model;
         model.resize(count, Mat4::IDENTITY);
         let rig = crate::StepRig {
@@ -379,14 +386,11 @@ impl PoseWorker {
             rig,
             pose,
             lod,
-            locks: &mut anchors,
+            locks,
             blend: inst.foot_lock_blend,
-            history: (!simulated).then_some(&mut inst.history),
+            history,
         }
         .solve(model);
-        if !simulated {
-            inst.foot_lock_world = anchors;
-        }
         inst.palette.resize(count, Mat4::IDENTITY);
         skin_palette(task.skeleton, model, &mut inst.palette, lod);
         evaluations

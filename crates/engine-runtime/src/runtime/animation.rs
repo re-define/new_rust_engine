@@ -1,50 +1,55 @@
 use super::*;
 mod demand;
 mod publication;
-pub(super) use demand::RigConsumers;
+use demand::RigConsumers;
 pub(super) use publication::PosePublication;
 pub use publication::PosePublicationStats;
 
-impl AnimationScratch {
-    pub(super) fn refresh_bindings(&mut self, assets: &AssetRegistry) {
-        let anim = self;
-        if assets.revision() != anim.revision {
-            let (revision, delta) = assets.changes_since(anim.revision);
+#[derive(Default)]
+pub(super) struct RigCache {
+    pub(super) entries: HashMap<AssetId, RigBinding>,
+    consumers: RigConsumers,
+    revision: u64,
+}
+
+impl RigCache {
+    pub(super) fn invalidate_changed(&mut self, assets: &AssetRegistry) {
+        if assets.revision() != self.revision {
+            let (revision, delta) = assets.changes_since(self.revision);
             match delta {
                 Some(changes) => {
                     for change in changes {
                         if let Some(rig) = change.cast::<SkeletonAsset>() {
-                            anim.consumers.dirty |= anim.rigs.remove(&rig.id).is_some();
+                            self.consumers.dirty |= self.entries.remove(&rig.id).is_some();
                         } else if let Some(mesh) = change.cast::<engine_assets::MeshAsset>() {
-                            anim.consumers.invalidate_mesh(mesh.id);
+                            self.consumers.invalidate_mesh(mesh.id);
                         }
                     }
                 }
                 None => {
-                    anim.rigs.clear();
-                    anim.consumers = Default::default();
+                    self.entries.clear();
+                    self.consumers = Default::default();
                 }
             }
-            anim.revision = revision;
+            self.revision = revision;
         }
     }
-    pub(super) fn ensure_rig(
+    pub(super) fn ensure(
         &mut self,
         assets: &AssetRegistry,
         skeleton: AssetId,
         bank: Option<&Arc<MotionBank>>,
     ) {
-        let anim = self;
         if let Some(bank) = bank
             && skeleton.is_valid()
-            && anim
-                .rigs
+            && self
+                .entries
                 .get(&skeleton)
                 .is_none_or(|rig| !Arc::ptr_eq(&rig.bank, bank))
             && let Some(asset) = assets.get(AssetHandle::<SkeletonAsset>::new(skeleton))
         {
-            anim.consumers.dirty = true;
-            anim.rigs.insert(
+            self.consumers.dirty = true;
+            self.entries.insert(
                 skeleton,
                 RigBinding {
                     binding: SkeletonBankBinding::build(&asset, bank),
@@ -90,37 +95,44 @@ pub(super) fn set_gait(
     changed
 }
 
+fn same_skeleton(a: &ActorInput, b: &ActorInput) -> bool {
+    a.skeleton == b.skeleton
+}
+
 impl EngineRuntime {
     pub(super) fn evaluate_animation(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let camera = frame.camera;
         let dt = frame.ctx.dt();
         let anim = &mut self.animation;
-        anim.refresh_bindings(&self.assets);
+        anim.rigs.invalidate_changed(&self.assets);
         anim.selection.clear();
         let mut resize = false;
-        for i in 0..anim.inputs.len() {
-            let ActorInput {
-                index, skeleton, ..
-            } = anim.inputs[i];
-            anim.selection.push(self.agent_ids[index]);
+        // Neighbouring actors usually share a skeleton. Refresh the binding once
+        // per contiguous run, preserving selection order and all per-actor slots.
+        for group in anim.inputs.chunk_by(same_skeleton) {
+            let skeleton = group[0].skeleton;
             let bank = self
                 .locomotion_sets
                 .get(&skeleton)
                 .map(|s| &s.0)
                 .or(self.motion_bank.as_ref());
-            anim.ensure_rig(&self.assets, skeleton, bank);
-            if let Some(rig) = anim.rigs.get(&skeleton) {
-                resize |= anim
-                    .publication
-                    .size_changed(index, rig.skeleton.joint_names.len());
+            anim.rigs.ensure(&self.assets, skeleton, bank);
+            let rig = anim.rigs.entries.get(&skeleton);
+            for input in group {
+                anim.selection.push(self.agent_ids[input.index]);
+                if let Some(rig) = rig {
+                    resize |= anim
+                        .publication
+                        .size_changed(input.index, rig.skeleton.joint_names.len());
+                }
             }
         }
-        anim.consumers.refresh(
+        anim.rigs.consumers.refresh(
             &mut self.world,
             &self.assets,
             &self.agent_ids,
             self.shared_skeleton.map(|s| s.id),
-            &mut anim.rigs,
+            &mut anim.rigs.entries,
         )?;
         // Keep both foliage palettes at fixed offsets before character data.
         // Keep the actual wind pose, including the previous wind strength.
@@ -165,76 +177,83 @@ impl EngineRuntime {
         // workers overwrite the actors' persistent palettes. Sleepers alias the resident slice.
         let entity_prev_skin_slices = &mut anim.publication.previous;
         let mut jobs = Vec::with_capacity(anim.inputs.len());
-        let selected = self.world.select_mut::<UafInstance>(&anim.selection)?;
-        for (input, instance) in anim.inputs.iter().zip(selected) {
-            let Some(uaf) = instance else { continue };
-            let entity = self.agent_ids[input.index];
-            let Some(rig) = anim.rigs.get(&input.skeleton) else {
-                if let Some(&slice) = anim.publication.current.get(&entity) {
-                    entity_prev_skin_slices.insert(entity, slice);
-                }
-                continue;
-            };
-            let mut reset = input.reset;
-            if uaf.simulation().is_none() {
-                if input.reset || frame.ctx.time.resets_history() {
-                    uaf.history.clear();
-                }
-                if input.cold {
-                    if uaf.desired_clip_range.is_none() {
-                        uaf.desired_clip_range = rig.bank.sample_range_by_prefix("idle");
-                    }
-                } else {
-                    reset |= set_gait(uaf, &rig.bank, input.clip, input.physics.velocity);
-                }
-            }
-            // Pose cadence resets on state/clip changes. The last displayed
-            // palette is still the source of vertex motion on those frames.
-            if !frame.ctx.time.resets_history()
-                && !uaf.palette.is_empty()
-                && uaf.palette.len() == rig.skeleton.joint_names.len()
-            {
-                let slice = (skin_matrices.len() as u32, uaf.palette.len() as u32);
-                let previous = anim
-                    .physical
-                    .get(&entity)
-                    .map(|p| p.previous.as_slice())
-                    .filter(|p| p.len() == uaf.palette.len())
-                    .unwrap_or(&uaf.palette);
-                skin_matrices.extend_from_slice(previous);
-                entity_prev_skin_slices.insert(entity, slice);
-            } else if frame.ctx.time.resets_history() {
-                if let Some(&slice) = anim.publication.current.get(&entity) {
-                    entity_prev_skin_slices.insert(entity, slice);
-                }
-            } else {
-                entity_prev_skin_slices.remove(&entity);
-            }
+        let mut selected = self
+            .world
+            .select_mut::<UafInstance>(&anim.selection)?
+            .into_iter();
+        for group in anim.inputs.chunk_by(same_skeleton) {
+            let skeleton = group[0].skeleton;
+            let binding = anim.rigs.entries.get(&skeleton);
             let stack = self
                 .locomotion_sets
-                .get(&input.skeleton)
+                .get(&skeleton)
                 .map_or(&self.uaf_stack, |s| &s.1);
-            jobs.push(PoseJob {
-                instance: uaf,
-                skeleton: &rig.skeleton,
-                binding: &rig.binding,
-                stack,
-                interval: input.interval,
-                reset,
-                ctx: UafEvalContext {
-                    dt,
-                    world_pos: input.position,
-                    world_rot: input.rotation,
-                    mesh_to_world: input.mesh_rotation,
-                    trajectory: input.prediction,
-                    warp_targets: &anim.warps[input.targets.clone()],
-                    physics: input.physics,
-                    bank: &rig.bank,
-                    leg_bone_lengths: rig.binding.leg_bone_lengths,
-                },
-            });
+            for (input, instance) in group.iter().zip(&mut selected) {
+                let Some(uaf) = instance else { continue };
+                let entity = self.agent_ids[input.index];
+                let Some(rig) = binding else {
+                    if let Some(&slice) = anim.publication.current.get(&entity) {
+                        entity_prev_skin_slices.insert(entity, slice);
+                    }
+                    continue;
+                };
+                let mut reset = input.reset;
+                if uaf.simulation().is_none() {
+                    if input.reset || frame.ctx.time.resets_history() {
+                        uaf.history.clear();
+                    }
+                    if input.cold {
+                        if uaf.desired_clip_range.is_none() {
+                            uaf.desired_clip_range = rig.bank.sample_range_by_prefix("idle");
+                        }
+                    } else {
+                        reset |= set_gait(uaf, &rig.bank, input.clip, input.physics.velocity);
+                    }
+                }
+                // Pose cadence resets on state/clip changes. The last displayed
+                // palette is still the source of vertex motion on those frames.
+                if !frame.ctx.time.resets_history()
+                    && !uaf.palette.is_empty()
+                    && uaf.palette.len() == rig.skeleton.joint_names.len()
+                {
+                    let slice = (skin_matrices.len() as u32, uaf.palette.len() as u32);
+                    let previous = anim
+                        .physical
+                        .get(&entity)
+                        .map(|p| p.previous.as_slice())
+                        .filter(|p| p.len() == uaf.palette.len())
+                        .unwrap_or(&uaf.palette);
+                    skin_matrices.extend_from_slice(previous);
+                    entity_prev_skin_slices.insert(entity, slice);
+                } else if frame.ctx.time.resets_history() {
+                    if let Some(&slice) = anim.publication.current.get(&entity) {
+                        entity_prev_skin_slices.insert(entity, slice);
+                    }
+                } else {
+                    entity_prev_skin_slices.remove(&entity);
+                }
+                jobs.push(PoseJob {
+                    instance: uaf,
+                    skeleton: &rig.skeleton,
+                    binding: &rig.binding,
+                    stack,
+                    interval: input.interval,
+                    reset,
+                    ctx: UafEvalContext {
+                        dt,
+                        world_pos: input.position,
+                        world_rot: input.rotation,
+                        mesh_to_world: input.mesh_rotation,
+                        trajectory: input.prediction,
+                        warp_targets: &anim.warps[input.targets.clone()],
+                        physics: input.physics,
+                        bank: &rig.bank,
+                        leg_bone_lengths: rig.binding.leg_bone_lengths,
+                    },
+                });
+            }
         }
-        if anim.rigs.len() > 1 {
+        if anim.rigs.entries.len() > 1 {
             jobs.sort_unstable_by_key(|job| job.skeleton as *const SkeletonAsset);
         }
         self.evaluated_poses =
@@ -279,7 +298,7 @@ impl EngineRuntime {
                     anim.publication
                         .copy_current(input.index, &uaf.palette, skin_matrices);
                 if let Some(state) = anim.physical.get_mut(&entity) {
-                    if let Some(rig) = anim.rigs.get(&input.skeleton) {
+                    if let Some(rig) = anim.rigs.entries.get(&input.skeleton) {
                         state.apply(
                             &self.world,
                             &rig.skeleton,
@@ -303,7 +322,7 @@ impl EngineRuntime {
             for input in &anim.inputs {
                 let entity = self.agent_ids[input.index];
                 if anim.physical.contains_key(&entity)
-                    && let Some(rig) = anim.rigs.get(&input.skeleton)
+                    && let Some(rig) = anim.rigs.entries.get(&input.skeleton)
                     && rig.bank.graph.evaluation().history == engine_uaf::PoseStage::Published
                     && let Some(&(first, len)) = entity_skin_slices.get(&entity)
                     && let Some(inst) = self.world.component_mut::<UafInstance>(entity)
