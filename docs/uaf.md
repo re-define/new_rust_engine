@@ -99,7 +99,7 @@ flowchart TD
 
 加载入口是 `MotionBank::load_from_dir`。每个动作库持有一个 `AnimationGraph`。其内部共享 `EvaluationGraph`，每个角色独立持有 `GraphPlayer`、动作匹配游标、惯性化残差、脚部锁定、片段时钟、姿态缓冲和调度状态。
 循环片段的最后一帧与第一帧相邻。时间游标保留分数帧，姿态可跨接缝插值。根位移还须计入完整周期的累计行程，否则会在接缝处倒退。`looped` 默认关闭，单次动作仍需检查片尾余量。
-编译时先建立名称到整数索引的映射，再解析输入边和片段帧范围。允许向后引用。编译器从根开始检查环路与可达性，并为被多条边引用的子图分配缓存槽。图必须有 1 至 64 个节点。上限来自单个 `u64` 访问掩码，也限制了递归遍历深度。检查还覆盖重名、空名称、缺失输入、无效片段、非法权重、非正播放速率和多份 `foot_ik`。脚部锁定状态目前由每个角色唯一的一对脚共享。
+编译时先建立名称到整数索引的映射，再解析输入边和片段帧范围。允许向后引用。编译器从根开始检查环路与可达性，并为被多条边引用的子图分配缓存槽。图至少有一个节点。前 64 个节点使用内联位集，更大的图按需扩展。拓扑检查和求值遍历都使用显式工作栈。检查还覆盖重名、空名称、缺失输入、无效片段、非法权重、非正播放速率和多份 `foot_ik`。脚部锁定状态目前由每个角色唯一的一对脚共享。
 
 ### 节点速查
 
@@ -118,6 +118,9 @@ flowchart TD
 | `blend` | `a`、`b`、`weight`、可选 `mask` | 从 A 插值到 B。全身混合使用髋部线性插值和局部四元数球面插值。上身混合保留 A 的髋部 |
 | `hit` | `input` | 在当前姿态上施加随冲量衰减的胸部旋转。可与移动和翻越同时生效 |
 | `reference` | 无 | 髋部偏移为零，所有动画通道旋转为单位四元数 |
+| `subgraph` / `graph_input` | `graph`、`inputs` / `name` | 实例化模板并连接调用者输入 |
+| `slot` | `fallback`、`options` | 按角色注入已链接的动作或恢复默认分支 |
+| `chooser` | `fallback`、`rows`、`blend_s` | 按声明顺序选中首条满足条件的子图 |
 | `state_machine` | `entry`、`states`、`transitions` | 层次状态路径选择子图，可中断交叉淡化 |
 | `trait_node` | `inputs`、`traits` | 将子图选择交给 Trait 栈。允许零输入的姿态源 |
 | `trait_stack` | `input`、`traits` | 在输入姿态上依次执行已注册的自定义处理。其他节点也能附加 `traits` |
@@ -303,6 +306,36 @@ fn attach(bank: &mut MotionBank) -> anyhow::Result<()> {
 3. 逻辑切换立即反映在 `actor.active_states("behaviour")` 和 `actor.state_changes()`。画面按 `blend_s` 平滑混合。中断时保留上一轮各分支的实际贡献，再向新目标过渡。旧分支只要有权重仍会推进，归零时关闭时间线窗口、释放 Trait 状态。两个状态引用同一节点时共享时钟。希望重新起播可声明两个序列节点。
 4. 姿态降频时 Update 仍处理事件。状态改变会请求刷新姿态。机器整体失活或换图时发出退出记录，再激活从入口开始。这里没有实现 UE StateTree 的任意任务调度或编辑器。
 
+### 可复用子图、动作槽与 Chooser
+
+下例两次调用同一份上身动作模板，左手和右手各自拥有播放器、Trait 状态和同步组。它们借 `graph_input` 都读同一份移动姿态。切手时腿部仍来自步态，过渡期间两个动作同时跑到底层的共享节点时，VM 只采一次移动。为了可以直接运行示例，两个播放器都引用测试动作库的 `walk_41`。实际场景可把两者换成不同动作。
+
+```json
+{
+  "root":"hands",
+  "parameters":{"strength":1.0},
+  "subgraphs":{"hold":{"root":"layer","nodes":[
+    {"id":"body","op":"graph_input","name":"base"},
+    {"id":"arms","op":"sequence","clip":"walk_41","timeline":{
+      "group":"action","notifies":[{"name":"grip","phase":0.0,"end":0.75}]}},
+    {"id":"layer","op":"blend","a":"body","b":"arms","mask":"upper_body",
+     "weight":{"parameter":"strength"}}
+  ]}},
+  "nodes":[
+    {"id":"move","op":"motion_match"},
+    {"id":"left","op":"subgraph","graph":"hold","inputs":{"base":"move"}},
+    {"id":"right","op":"subgraph","graph":"hold","inputs":{"base":"move"}},
+    {"id":"hands","op":"slot","fallback":"move","options":{"L":"left","R":"right"}}
+  ]
+}
+```
+
+[链接器](../crates/engine-uaf/src/program/compiler/link.rs) 展开调用，内部节点名带调用路径，如 `left::arms`。参数和事件共享图的名字空间，内部节点、同步组和时钟按调用隔离。输入端口必须逐一绑定。递归模板、环路和悬空端口在加载时拒绝。
+
+- 缓存 `graph.slot("hands", Some("L"))` 返回的选择句柄，用 `graph.select_slot(&mut actor, selection, 0.15)` 请求切换。传入 `None` 解析默认分支。下一次 Update 生效，重复选择保持时钟。重入一个已彻底失活的槽会直接启动当前请求。
+- `chooser` 的每行包含 `input` 与 `when`。条件语法与状态机相同。适合由姿势、速度、装备等直接选择动作，持续时间或退出顺序很重要时用状态机。动作槽、Chooser 和状态机都用[同一套中断混合](../crates/engine-uaf/src/program/branch.rs)。
+- 浮点参数可直接绑定混合权重，超出范围的值按 0 到 1 限制。Update 把有效边和权重写入[本轮遍历结果](../crates/engine-uaf/src/program/walk.rs)。之后即使游戏侧改了参数，本轮 Evaluate 仍沿原来的边求值。用 `graph.contributions(&actor)` 可以看到实际起作用的节点及贡献。
+
 ### 姿态历史如何进入检索
 
 [PoseHistory](../crates/engine-uaf/src/history.rs) 保留最近四次显示姿态的模型空间关节矩阵、时刻和对应的安装旋转。它和用于显示插值的两份采样姿态、用于运动向量的上一帧蒙皮矩阵分别维护。图根级别的 `history` 选择采集位置。
@@ -317,7 +350,7 @@ fn attach(bank: &mut MotionBank) -> anyhow::Result<()> {
 
 ## 诊断与回归
 
-`instance.last_evaluation` 记录最近一次完成的姿态求值，降频跳过的帧保留上一份统计。比较 `revision` 可以判断结果是否更新。用 `bank.graph.evaluation().active_nodes(stats.active)` 将访问掩码转换成节点名。该迭代器按声明顺序返回名称。
+`instance.last_evaluation` 记录最近一次完成的姿态求值，降频跳过的帧保留上一份统计。比较 `revision` 可以判断结果是否更新。用 `bank.graph.evaluation().active_nodes(&stats.active)` 将访问掩码转换成节点名。该迭代器按声明顺序返回名称。
 
 `last_update.revision` 统计更新，`last_evaluation.revision` 统计姿态求值。降频时前者仍会增加。`last_update.deactivated` 是离开集合，`locomotion_background` 表示只推进隐藏走跑时钟，`notifies` 是当前实例本次交付的事件数。Studio 基准中的 `notifies` 是全程总数。
 
@@ -360,4 +393,4 @@ $exe = ".\target\release\citadel-studio.exe"
 
 ## 仍有差异的部分
 
-图的候选边和 Trait 类型在加载时确定。接口查询使用 Rust 类型，不读取 UE 的反射信息。RigVM 编辑器、曲线属性栈、运行时任意更换子图、动态 Pose Search 混合栈和骨架 LOD 尚未实现。这里的动画图处理使用本项目的骨架、动作库和时间线数据。
+图的候选边和 Trait 类型在加载时确定。接口查询使用 Rust 类型，不读取 UE 的反射信息。RigVM 编辑器、曲线属性栈、运行时加载任意未链接子图、动态 Pose Search 混合栈和骨架 LOD 尚未实现。这里的动画图处理使用本项目的骨架、动作库和时间线数据。

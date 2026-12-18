@@ -5,8 +5,9 @@
 pub mod program;
 pub use program::{
     ActiveState, AnimationNotify, AnimationTrait, EvaluationGraph, EvaluationStats, EventId,
-    GraphInputs, InterfaceQuery, NotifyKind, Parameter, ParameterId, PoseTrait, StateChange,
-    StateChangeKind, TraitRegistry, TraitUpdate, TraitView, UpdateStats,
+    GraphInputs, InterfaceQuery, NodeSet, NotifyKind, Parameter, ParameterId, PoseTrait,
+    SlotSelection, StateChange, StateChangeKind, TraitRegistry, TraitUpdate, TraitView,
+    UpdateStats,
 };
 mod history;
 pub use history::{PoseHistory, PoseStage};

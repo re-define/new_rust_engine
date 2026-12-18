@@ -18,101 +18,106 @@ enum Task {
 #[derive(Default)]
 pub(crate) struct EvaluationVm {
     tasks: Vec<Task>,
+    pending: Vec<Work>,
     stack: Vec<CompactPose>,
     cache: Vec<CompactPose>,
 }
-struct Traversal<'a> {
-    graph: &'a EvaluationGraph,
-    instance: &'a UafInstance,
-    tasks: &'a mut Vec<Task>,
-    stats: EvaluationStats,
+enum Work {
+    Visit(usize),
+    Run(Task),
 }
-impl Traversal<'_> {
-    fn emit(&mut self, id: usize, depth: usize) {
-        let node = &self.graph.nodes[id];
-        let bit = 1u64 << id;
-        if self.stats.active & bit != 0 {
-            self.tasks.push(Task::Restore(
-                node.cache.expect("shared node has a cache slot"),
-            ));
-            self.stats.cache_hits += 1;
-            return;
-        }
-        self.stats.active |= bit;
-        let signals = self.instance.program.signals;
-        match node.op {
-            Op::MotionMatch => self.tasks.push(Task::MotionMatch),
-            Op::Previous => self.tasks.push(Task::Previous),
-            Op::Reference => self.tasks.push(Task::Reference),
-            Op::Sequence(clock) => {
-                let seq = &self.graph.sequences[clock];
-                let t = self.instance.program.clocks.frames[clock];
-                let a = (t.floor() as usize).min(seq.len - 1);
-                self.tasks.push(Task::Sequence(
-                    seq.start + a,
-                    seq.start + (a + 1) % seq.len,
-                    t.fract() as f32,
+
+impl EvaluationVm {
+    fn lower(&mut self, graph: &EvaluationGraph, inst: &mut UafInstance) -> EvaluationStats {
+        let mut stats = EvaluationStats {
+            active: std::mem::take(&mut inst.last_evaluation.active),
+            newly_relevant: std::mem::take(&mut inst.last_evaluation.newly_relevant),
+            ..Default::default()
+        };
+        stats.active.clear(graph.nodes.len());
+        let signals = inst.program.signals;
+        let mut depth = 0;
+        self.tasks.clear();
+        self.pending.clear();
+        self.pending.push(Work::Visit(graph.root));
+        while let Some(work) = self.pending.pop() {
+            let id = match work {
+                Work::Run(task) => {
+                    match task {
+                        Task::Push => {
+                            depth += 1;
+                            stats.blend_depth = stats.blend_depth.max(depth);
+                        }
+                        Task::Blend(..) => depth -= 1,
+                        _ => {}
+                    }
+                    self.tasks.push(task);
+                    continue;
+                }
+                Work::Visit(id) => id,
+            };
+            let node = &graph.nodes[id];
+            if stats.active.contains(id) {
+                self.tasks.push(Task::Restore(
+                    node.cache.expect("shared node has a cache slot"),
                 ));
+                stats.cache_hits += 1;
+                continue;
             }
-            Op::Branch(slot) => {
-                let graph = self.graph;
-                let instance = self.instance;
-                let mut active = graph.branches[slot].active(&instance.program.routes[slot]);
-                if let Some((first, mut sum)) = active.next() {
-                    self.emit(first, depth);
-                    for (input, w) in active {
-                        self.tasks.push(Task::Push);
-                        self.stats.blend_depth = self.stats.blend_depth.max(depth + 1);
-                        self.emit(input, depth + 1);
-                        sum += w;
-                        self.tasks.push(Task::Blend(w / sum, Mask::FullBody));
+            stats.active.set(id, true);
+            if let Some(slot) = node.cache {
+                self.pending.push(Work::Run(Task::Cache(slot)));
+            }
+            for i in node.decorators.clone().rev() {
+                self.pending.push(Work::Run(Task::Decorator(i)));
+            }
+            let edges = inst.program.walk.children(id);
+            match node.op {
+                Op::MotionMatch => self.tasks.push(Task::MotionMatch),
+                Op::Previous => self.tasks.push(Task::Previous),
+                Op::Reference => self.tasks.push(Task::Reference),
+                Op::Sequence(clock) => {
+                    let seq = &graph.sequences[clock];
+                    let t = inst.program.clocks.frames[clock];
+                    let a = (t.floor() as usize).min(seq.len - 1);
+                    self.tasks.push(Task::Sequence(
+                        seq.start + a,
+                        seq.start + (a + 1) % seq.len,
+                        t.fract() as f32,
+                    ));
+                }
+                Op::Branch(_) if edges.is_empty() => self.tasks.push(Task::Reference),
+                Op::Traversal(_) => {
+                    if let Some(sample) = signals.traversal {
+                        self.tasks.push(Task::Traversal(sample));
                     }
-                } else {
-                    self.tasks.push(Task::Reference);
                 }
-            }
-            Op::Traversal(input) => {
-                if let Some(sample) = signals.traversal {
-                    self.tasks.push(Task::Traversal(sample));
-                } else {
-                    self.emit(input, depth);
-                }
-            }
-            Op::Blend { base, start, end } => {
-                let (input, layers) = signals.visible_layers(base, &self.graph.layers[start..end]);
-                self.emit(input, depth);
-                for layer in layers {
-                    let weight = signals.weight(layer.weight);
-                    if weight <= 0. {
-                        continue;
+                Op::Modify(_, modifier) => {
+                    let enabled = match modifier {
+                        Modifier::Inertialize => signals.inertializing,
+                        Modifier::FootIk => signals.grounded,
+                        Modifier::UpperBody => signals.overlay,
+                        Modifier::DoubleJump => inst.graph.state == AnimState::DoubleJump,
+                        Modifier::Hit => signals.hit > 0.,
+                    };
+                    if enabled {
+                        self.pending.push(Work::Run(Task::Modify(modifier)));
                     }
-                    self.tasks.push(Task::Push);
-                    self.stats.blend_depth = self.stats.blend_depth.max(depth + 1);
-                    self.emit(layer.input, depth + 1);
-                    self.tasks.push(Task::Blend(weight, layer.mask));
                 }
+                Op::Branch(_) | Op::Blend { .. } | Op::Decorate(_) => {}
             }
-            Op::Decorate(input) => self.emit(input, depth),
-            Op::Modify(input, modifier) => {
-                self.emit(input, depth);
-                let enabled = match modifier {
-                    Modifier::Inertialize => signals.inertializing,
-                    Modifier::FootIk => signals.grounded,
-                    Modifier::UpperBody => signals.overlay,
-                    Modifier::DoubleJump => self.instance.graph.state == AnimState::DoubleJump,
-                    Modifier::Hit => signals.hit > 0.,
-                };
-                if enabled {
-                    self.tasks.push(Task::Modify(modifier));
+            if let Some((first, layers)) = edges.split_first() {
+                for layer in layers.iter().rev() {
+                    self.pending
+                        .push(Work::Run(Task::Blend(layer.alpha, layer.mask)));
+                    self.pending.push(Work::Visit(layer.child));
+                    self.pending.push(Work::Run(Task::Push));
                 }
+                self.pending.push(Work::Visit(first.child));
             }
         }
-        for i in node.decorators.clone() {
-            self.tasks.push(Task::Decorator(i));
-        }
-        if let Some(slot) = node.cache {
-            self.tasks.push(Task::Cache(slot));
-        }
+        debug_assert_eq!(depth, 0);
+        stats
     }
 }
 
@@ -137,17 +142,11 @@ impl EvaluationVm {
         {
             return inst.last_root_motion;
         }
-        self.tasks.clear();
-        let mut traversal = Traversal {
-            graph,
-            instance: inst,
-            tasks: &mut self.tasks,
-            stats: EvaluationStats::default(),
-        };
-        traversal.emit(graph.root, 0);
-        let mut stats = traversal.stats;
+        let mut stats = self.lower(graph, inst);
         debug_assert_eq!(stats.active, inst.last_update.active);
-        stats.newly_relevant = inst.last_update.newly_relevant;
+        stats
+            .newly_relevant
+            .clone_from(&inst.last_update.newly_relevant);
         stats.revision = inst.last_evaluation.revision.wrapping_add(1);
         stats.task_count = self.tasks.len();
         inst.begin_pose(ctx.dt);

@@ -149,9 +149,9 @@ impl TraitMemory {
         self.values.clear();
         self.values.resize(size, 0.);
     }
-    pub fn exit(&mut self, mask: u64) {
+    pub fn exit(&mut self, mask: &super::NodeSet) {
         for (i, binding) in self.bindings.iter().enumerate().rev() {
-            if mask & (1u64 << binding.node) != 0 {
+            if mask.contains(binding.node) {
                 match &binding.implementation {
                     Handler::Pose(p) => p.on_exit(&mut self.values[binding.state.clone()]),
                     Handler::General(p) => p.exit(&mut self.states[i]),

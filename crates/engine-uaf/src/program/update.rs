@@ -3,35 +3,47 @@ use super::*;
 impl EvaluationGraph {
     /// Sum incoming contributions in parent-first order. No recursion through
     /// shared nodes, including diamonds with differently weighted parents.
-    fn contributions(
+    fn resolve_walk(
         &self,
         signals: Signals,
         ctx: &UafEvalContext,
         inst: &mut UafInstance,
-        old: u64,
-    ) -> ([f32; MAX_NODES], u64) {
-        let mut weights = [0f32; MAX_NODES];
-        weights[self.root] = 1.;
-        let mut active = 0;
+        rebind: bool,
+    ) {
+        let stats = &mut inst.last_update;
+        let count = self.nodes.len();
+        if rebind {
+            stats.active.clear(count);
+        }
+        stats.newly_relevant.clear(count);
+        stats.deactivated.clear(count);
+        let walk = &mut inst.program.walk;
+        walk.reset(count, self.root);
         for &id in &self.order {
-            let weight = weights[id];
+            let weight = walk.weights[id];
+            let old = stats.active.contains(id);
+            stats.active.set(id, weight > 0.);
             if weight <= 0. {
-                if old & (1 << id) != 0
-                    && let Op::Branch(slot) = self.nodes[id].op
-                {
-                    inst.program.routes[slot]
-                        .path
-                        .truncate(0, &mut inst.program.changes);
+                if old {
+                    stats.deactivated.set(id, true);
+                    if let Op::Branch(slot) = self.nodes[id].op {
+                        inst.program.routes[slot]
+                            .path
+                            .truncate(0, &mut inst.program.changes);
+                    }
                 }
                 continue;
             }
-            active |= 1u64 << id;
+            if !old {
+                stats.newly_relevant.set(id, true);
+            }
+            walk.begin(id);
             let indices = self.nodes[id].decorators.clone();
             let info = TraitUpdate {
                 ctx,
                 history: &inst.history,
                 weight,
-                newly_relevant: old & (1 << id) == 0,
+                newly_relevant: !old,
                 lower: TraitView::default(),
                 inputs: &inst.program.inputs,
                 motion: inst.graph.state,
@@ -46,45 +58,35 @@ impl EvaluationGraph {
                     .memory
                     .update(indices.clone(), &info, registry::Stage::Pre);
             }
-            let mut add = |i: usize, w: f32| {
-                weights[i] = (weights[i] + w.max(f32::MIN_POSITIVE)).min(1.);
-            };
             match self.nodes[id].op {
                 Op::MotionMatch | Op::Previous | Op::Reference | Op::Sequence(_) => {}
                 Op::Branch(slot) => {
                     let route = &mut inst.program.routes[slot];
                     match &self.branches[slot].driver {
+                        Driver::Slot(slot) => slot.update(route, &info),
+                        Driver::Chooser(chooser) => chooser.update(route, &info),
                         Driver::Traits => route.queue(&inst.program.memory, indices, &info),
                         Driver::Machine(machine) => {
                             machine.update(route, &info, &mut inst.program.changes)
                         }
                     }
-                    for (input, w) in self.branches[slot].active(route) {
-                        add(input, w * weight);
-                    }
+                    walk.mix(&self.branches[slot], route);
                 }
                 Op::Traversal(_) if signals.traversal.is_some() => {}
-                Op::Modify(i, _) | Op::Traversal(i) | Op::Decorate(i) => add(i, weight),
-                Op::Blend { base, start, end } => {
-                    let (input, layers) = signals.visible_layers(base, &self.layers[start..end]);
-                    let mut remaining = weight;
-                    for l in layers.iter().rev() {
-                        let w = signals.weight(l.weight);
-                        if w > 0. {
-                            add(l.input, remaining * w);
-                        }
-                        if l.mask == Mask::FullBody {
-                            remaining *= 1. - w;
-                        }
-                    }
-                    add(input, remaining);
-                }
+                Op::Modify(i, _) | Op::Traversal(i) | Op::Decorate(i) => walk.push(i),
+                Op::Blend { base, start, end } => walk.layers(
+                    base,
+                    &self.layers[start..end],
+                    &signals,
+                    &inst.program.inputs,
+                ),
             }
+            walk.finish(id);
         }
-        (weights, active)
     }
 
-    fn post_update(&self, ctx: &UafEvalContext, inst: &mut UafInstance, weights: &[f32]) {
+    fn post_update(&self, ctx: &UafEvalContext, inst: &mut UafInstance) {
+        let weights = &inst.program.walk.weights;
         if self.bindings.is_empty() {
             return;
         }
@@ -95,7 +97,7 @@ impl EvaluationGraph {
                     ctx,
                     history: &inst.history,
                     weight: weights[id],
-                    newly_relevant: inst.last_update.newly_relevant & (1 << id) != 0,
+                    newly_relevant: inst.last_update.newly_relevant.contains(id),
                     lower: TraitView::default(),
                     inputs: &inst.program.inputs,
                     motion: inst.graph.state,
@@ -121,7 +123,7 @@ impl EvaluationGraph {
             for route in &mut inst.program.routes {
                 route.path.truncate(0, &mut inst.program.changes);
             }
-            inst.program.memory.exit(inst.last_update.active);
+            inst.program.memory.exit(&inst.last_update.active);
             inst.program.memory.bind(&self.bindings, self.state_size);
             inst.program.clocks.reset();
             inst.program.routes = self.branches.iter().map(Branch::instantiate).collect();
@@ -150,7 +152,7 @@ impl EvaluationGraph {
                 .bank
                 .poses
                 .get(inst.current_sample)
-                .filter(|_| self.matching != 0)
+                .filter(|_| !self.matching.is_empty())
                 .map(|pose| {
                     let mut hip = pose.hip;
                     if inst.mirrored {
@@ -168,23 +170,17 @@ impl EvaluationGraph {
             traversal,
             inertializing: false,
         };
-        let old = if rebind { 0 } else { inst.last_update.active };
-        let (weights, active) = self.contributions(signals, ctx, inst, old);
-        let deactivated = old & !active;
-        if deactivated != 0 {
-            inst.program.memory.exit(deactivated);
+        self.resolve_walk(signals, ctx, inst, rebind);
+        let stats = &mut inst.last_update;
+        if !stats.deactivated.is_empty() {
+            inst.program.memory.exit(&stats.deactivated);
         }
-        inst.last_update = UpdateStats {
-            revision: inst.last_update.revision.wrapping_add(1),
-            active,
-            newly_relevant: active & !old,
-            deactivated,
-            locomotion_background: self.matching != 0 && (active & self.matching) == 0,
-            notifies: 0,
-        };
-        let playing = active & self.matching != 0;
+        stats.revision = stats.revision.wrapping_add(1);
+        let playing = self.matching.iter().any(|&id| stats.active.contains(id));
+        stats.locomotion_background = !self.matching.is_empty() && !playing;
+        let changed = !stats.newly_relevant.is_empty() || !stats.deactivated.is_empty();
         let (from, fraction) = (inst.current_sample, inst.sample_fraction);
-        let mut root = if self.matching != 0 {
+        let mut root = if !self.matching.is_empty() {
             stack
                 .matching
                 .advance(ctx, inst, &stack.inertialization, playing)
@@ -204,9 +200,11 @@ impl EvaluationGraph {
         signals.inertializing =
             self.has_inertialization && stack.inertialization.advance(ctx.dt, inst);
         inst.program.signals = signals;
-        inst.program
-            .clocks
-            .update(self, &weights, ctx.dt.max(0.) as f64 * ctx.bank.fps as f64);
+        inst.program.clocks.update(
+            self,
+            &inst.program.walk.weights,
+            ctx.dt.max(0.) as f64 * ctx.bank.fps as f64,
+        );
         let mut planted = ctx
             .bank
             .poses
@@ -216,7 +214,8 @@ impl EvaluationGraph {
             planted.swap(0, 1);
         }
         if let Some((i, names)) = &self.footsteps
-            && active & old & (1 << *i) != 0
+            && inst.last_update.active.contains(*i)
+            && !inst.last_update.newly_relevant.contains(*i)
             && signals.grounded
             && !ctx.bank.poses.is_empty()
         {
@@ -248,7 +247,9 @@ impl EvaluationGraph {
         inst.program.clocks.finish();
         if signals.grounded
             && playing
-            && self.feet & active != 0
+            && self
+                .feet
+                .is_some_and(|id| inst.last_update.active.contains(id))
             && matches!(
                 inst.graph.state,
                 crate::AnimState::Idle | crate::AnimState::Walk | crate::AnimState::Run
@@ -260,8 +261,8 @@ impl EvaluationGraph {
             inst.foot_lock_blend = [0.; 2];
         }
         inst.last_update.notifies = inst.program.clocks.events.len();
-        self.post_update(ctx, inst, &weights);
+        self.post_update(ctx, inst);
         inst.program.inputs.events.fill(false);
-        transition || rebind || old != active || !inst.program.changes.is_empty()
+        transition || rebind || changed || !inst.program.changes.is_empty()
     }
 }

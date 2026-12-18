@@ -73,6 +73,7 @@ pub struct GraphInputs {
     graph: u64,
     pub(super) values: Vec<Parameter>,
     pub(super) events: Vec<bool>,
+    pub(super) slots: Vec<super::slot::Request>,
 }
 impl GraphInputs {
     pub fn get(&self, id: ParameterId) -> Option<Parameter> {
@@ -85,6 +86,8 @@ impl GraphInputs {
         if self.graph != graph.id {
             self.graph = graph.id;
             self.values.clone_from(&graph.layout.defaults);
+            self.slots.clear();
+            self.slots.resize(graph.slots, Default::default());
             self.events.clear();
             self.events.resize(graph.layout.events.len(), false);
         }

@@ -8,11 +8,15 @@ pub(super) struct Branch {
 
 pub(super) enum Driver {
     Traits,
+    Slot(super::slot::Slot),
+    Chooser(super::slot::Chooser),
     Machine(machine::Machine),
 }
 
 #[derive(Default, Clone, Debug)]
 pub(super) struct Route {
+    pub selected: usize,
+    pub elapsed: f32,
     pub weights: Vec<f32>,
     pub blend: Transition,
     pub path: machine::ActivePath,

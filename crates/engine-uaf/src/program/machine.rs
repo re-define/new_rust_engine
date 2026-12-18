@@ -7,7 +7,7 @@ use super::{
     parameters::Layout,
 };
 use anyhow::{Context, Result, ensure};
-use condition::Condition;
+pub(super) use condition::Condition;
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
 
@@ -15,7 +15,7 @@ use std::{collections::HashMap, sync::Arc};
 #[serde(deny_unknown_fields)]
 pub(super) struct StateSpec {
     name: String,
-    input: Option<String>,
+    pub input: Option<String>,
     parent: Option<String>,
     initial: Option<String>,
 }

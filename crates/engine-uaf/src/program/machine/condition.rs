@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Condition<K> {
+pub(in crate::program) enum Condition<K> {
     All(Vec<Self>),
     Any(Vec<Self>),
     Not(Box<Self>),
@@ -27,7 +27,7 @@ pub(super) enum Condition<K> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Signal {
+pub(in crate::program) enum Signal {
     Grounded,
     Landed,
     Dashing,
@@ -38,7 +38,7 @@ pub(super) enum Signal {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Source {
+pub(in crate::program) enum Source {
     Speed,
     VerticalSpeed,
     Impact,
@@ -48,7 +48,7 @@ pub(super) enum Source {
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Compare {
+pub(in crate::program) enum Compare {
     #[default]
     Eq,
     Ne,

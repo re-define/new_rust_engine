@@ -1,5 +1,9 @@
 //! Shared graph, actor-local update state and worker-local, read-only-in-time pose VM.
 mod branch;
+mod slot;
+mod walk;
+pub use slot::SlotSelection;
+pub use walk::NodeSet;
 mod machine;
 mod parameters;
 use branch::{Branch, Driver};
@@ -23,10 +27,16 @@ use std::{ops::Range, sync::Arc};
 pub use timeline::{AnimationNotify, NotifyKind};
 pub(crate) use vm::EvaluationVm;
 
-const MAX_NODES: usize = u64::BITS as usize;
-#[derive(Clone, Copy, Deserialize)]
-#[serde(untagged)]
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum WeightSpec {
+    Fixed(f32),
+    Bound(Signal),
+    Pin { parameter: String },
+}
+#[derive(Clone, Copy)]
 enum Weight {
+    Pin(usize),
     Fixed(f32),
     Bound(Signal),
 }
@@ -98,35 +108,36 @@ pub struct EvaluationGraph {
     layout: parameters::Layout,
     bindings: Arc<[registry::Binding]>,
     state_size: usize,
-    matching: u64,
-    feet: u64,
+    matching: Vec<usize>,
+    feet: Option<usize>,
+    slots: usize,
     has_inertialization: bool,
     footsteps: Option<(usize, [Arc<str>; 2])>,
     pub history: PoseStage,
 }
 impl EvaluationGraph {
-    pub fn active_nodes(&self, mask: u64) -> impl Iterator<Item = &str> {
+    pub fn active_nodes<'a>(&'a self, mask: &'a NodeSet) -> impl Iterator<Item = &'a str> {
         self.nodes
             .iter()
             .enumerate()
-            .filter_map(move |(i, n)| (mask & (1 << i) != 0).then_some(n.name.as_ref()))
+            .filter_map(move |(i, n)| mask.contains(i).then_some(n.name.as_ref()))
     }
 }
 
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct UpdateStats {
     pub revision: u64,
-    pub active: u64,
-    pub newly_relevant: u64,
-    pub deactivated: u64,
+    pub active: NodeSet,
+    pub newly_relevant: NodeSet,
+    pub deactivated: NodeSet,
     pub locomotion_background: bool,
     pub notifies: usize,
 }
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct EvaluationStats {
     pub revision: u64,
-    pub active: u64,
-    pub newly_relevant: u64,
+    pub active: NodeSet,
+    pub newly_relevant: NodeSet,
     pub task_count: usize,
     pub samples: usize,
     pub cache_hits: usize,
@@ -143,8 +154,12 @@ struct Signals {
     inertializing: bool,
 }
 impl Signals {
-    fn weight(&self, w: Weight) -> f32 {
+    fn weight(&self, w: Weight, inputs: &GraphInputs) -> f32 {
         match w {
+            Weight::Pin(id) => match inputs.values[id] {
+                Parameter::Float(v) => v.clamp(0., 1.),
+                _ => unreachable!("validated weight"),
+            },
             Weight::Fixed(w) => w,
             Weight::Bound(Signal::Transition) => self.transition,
             Weight::Bound(Signal::Hit) => self.hit,
@@ -157,22 +172,12 @@ impl Signals {
             }
         }
     }
-    /// Every full-strength full-body layer hides everything below it.
-    fn visible_layers<'a>(&self, base: usize, layers: &'a [Layer]) -> (usize, &'a [Layer]) {
-        if let Some(i) = layers
-            .iter()
-            .rposition(|l| l.mask == Mask::FullBody && self.weight(l.weight) >= 1.)
-        {
-            (layers[i].input, &layers[i + 1..])
-        } else {
-            (base, layers)
-        }
-    }
 }
 
 #[derive(Default, Clone, Debug)]
 pub(crate) struct ProgramState {
     graph_id: u64,
+    walk: walk::Walk,
     evaluated: u64,
     signals: Signals,
     clocks: timeline::Clocks,

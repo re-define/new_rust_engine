@@ -1,4 +1,5 @@
 mod interfaces;
+mod link;
 mod machine;
 use super::*;
 use crate::test_motion::bank;
@@ -77,7 +78,11 @@ fn traversal_skips_locomotion_but_keeps_root_clock_and_transition_endpoints() {
     stack.tick(&ctx, &mut inst);
     assert!(inst.clip_time_s > time);
     let stats = inst.last_evaluation;
-    let nodes: Vec<_> = bank.graph.evaluation().active_nodes(stats.active).collect();
+    let nodes: Vec<_> = bank
+        .graph
+        .evaluation()
+        .active_nodes(&stats.active)
+        .collect();
     assert!(nodes.contains(&"action") && !nodes.contains(&"stride") && !nodes.contains(&"ground"));
     assert_eq!((stats.samples, stats.blend_depth), (1, 0));
     let mut expected = CompactPose::identity(bank.bone_names.len());
@@ -164,7 +169,7 @@ fn sequence_clocks_are_per_actor_and_restart_on_reactivation_or_rebind() {
     stack.tick(&ctx, &mut a);
     stack.tick(&ctx, &mut a);
     stack.tick(&ctx, &mut b);
-    assert_eq!(a.last_evaluation.newly_relevant, 0);
+    assert_eq!(a.last_evaluation.newly_relevant.word(0), 0);
     assert!(a.sequence_frame(0).unwrap() > 0.99);
     assert_eq!(b.sequence_frame(0).unwrap(), 0.);
     assert_eq!(b.current_pose.hip, bank.poses[start].hip);
@@ -176,7 +181,7 @@ fn sequence_clocks_are_per_actor_and_restart_on_reactivation_or_rebind() {
     assert_eq!(
         bank.graph
             .evaluation()
-            .active_nodes(a.last_evaluation.newly_relevant)
+            .active_nodes(&a.last_evaluation.newly_relevant)
             .collect::<Vec<_>>(),
         ["cycle"]
     );
@@ -605,8 +610,8 @@ fn uniform_masks_cull_only_fully_hidden_inputs_and_preserve_fractional_weight() 
         let mut a = actor(&bank, 0);
         stack.tick(&context(&bank), &mut a);
         assert_eq!(a.notifies().len(), usize::from(level > 0.));
-        assert_eq!(a.last_update.active & 1 != 0, level < 1.);
-        assert_eq!(a.last_update.active & 2 != 0, level > 0.);
+        assert_eq!(a.last_update.active.contains(0), level < 1.);
+        assert_eq!(a.last_update.active.contains(1), level > 0.);
         assert!(
             a.current_pose
                 .hip

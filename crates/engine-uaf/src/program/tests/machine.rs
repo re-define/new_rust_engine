@@ -75,7 +75,7 @@ fn hierarchy_interrupts_a_live_crossfade_and_prunes_outgoing_children() {
         [("run", Exit), ("normal", Exit), ("stagger", Enter)]
     );
     assert_eq!(a.program.routes[0].weights, [0.25, 0.25, 0.5]);
-    assert_eq!(a.last_evaluation.active, 0b11111);
+    assert_eq!(a.last_evaluation.active.word(0), 0b11111);
     assert_eq!(a.last_evaluation.blend_depth, 1);
     stack.update(&ctx, &mut a);
     assert_eq!(
@@ -83,7 +83,7 @@ fn hierarchy_interrupts_a_live_crossfade_and_prunes_outgoing_children() {
         [("stagger", Exit), ("normal", Enter), ("wait", Enter)]
     );
     assert_eq!(a.program.routes[0].weights, [1., 0., 0.]);
-    assert_eq!(a.last_update.deactivated, 0b01100);
+    assert_eq!(a.last_update.deactivated.word(0), 0b01100);
     stack.update(&ctx, &mut a);
     assert_eq!(a.active_states("mode")[1].state.as_ref(), "run");
     stack.tick(&ctx, &mut b);

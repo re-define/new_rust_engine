@@ -1,3 +1,4 @@
+mod link;
 use super::*;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -11,6 +12,8 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct Description {
     root: String,
+    #[serde(default)]
+    subgraphs: BTreeMap<String, link::Template>,
     nodes: Vec<NamedNode>,
     #[serde(default)]
     masks: BTreeMap<String, MaskSpec>,
@@ -38,12 +41,34 @@ struct NamedNode {
 #[serde(deny_unknown_fields)]
 struct LayerSpec {
     input: String,
-    weight: Weight,
+    weight: WeightSpec,
     mask: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Definition {
+    #[serde(skip)]
+    Alias {
+        input: String,
+    },
+    GraphInput {
+        name: String,
+    },
+    Subgraph {
+        graph: String,
+        #[serde(default)]
+        inputs: BTreeMap<String, String>,
+    },
+    Slot {
+        fallback: String,
+        options: BTreeMap<String, String>,
+    },
+    Chooser {
+        fallback: String,
+        rows: Vec<slot::Row>,
+        #[serde(default)]
+        blend_s: f32,
+    },
     MotionMatch {
         footsteps: Option<[Arc<str>; 2]>,
     },
@@ -89,7 +114,7 @@ enum Definition {
     Blend {
         a: String,
         b: String,
-        weight: Weight,
+        weight: WeightSpec,
         mask: Option<String>,
     },
     BlendStack {
@@ -108,12 +133,10 @@ impl EvaluationGraph {
         bones: &[String],
         registry: &TraitRegistry,
     ) -> Result<Self> {
-        let description: Description = serde_json::from_slice(json)?;
+        let mut description: Description = serde_json::from_slice(json)?;
+        link::expand(&mut description.nodes, &description.subgraphs)?;
         let n = description.nodes.len();
-        ensure!(
-            (1..=MAX_NODES).contains(&n),
-            "pose graph needs 1..={MAX_NODES} nodes"
-        );
+        ensure!(n > 0, "empty pose graph");
         let mut handles = HashMap::with_capacity(n);
         for (i, node) in description.nodes.iter().enumerate() {
             ensure!(
@@ -170,8 +193,9 @@ impl EvaluationGraph {
         let mut branches = Vec::new();
         let mut bindings = Vec::new();
         let mut state_size = 0;
-        let mut matching = 0u64;
-        let mut feet = 0u64;
+        let mut matching = Vec::new();
+        let mut feet = None;
+        let mut slots = 0;
         let mut has_inertialization = false;
         let mut footsteps = None;
         for (index, node) in description.nodes.into_iter().enumerate() {
@@ -191,7 +215,14 @@ impl EvaluationGraph {
                         .with_context(|| format!("node {}", node.id))?,
                 );
             }
-            let layer = |input: usize, weight: Weight, mask: Option<String>| -> Result<Layer> {
+            let layer = |input: usize, weight: WeightSpec, mask: Option<String>| -> Result<Layer> {
+                let weight = match weight {
+                    WeightSpec::Fixed(w) => Weight::Fixed(w),
+                    WeightSpec::Bound(s) => Weight::Bound(s),
+                    WeightSpec::Pin { parameter } => {
+                        Weight::Pin(layout.parameter(&parameter, Parameter::Float(0.))?)
+                    }
+                };
                 if let Weight::Fixed(w) = weight {
                     ensure!(unit(&w), "invalid blend weight for {}", node.id);
                 }
@@ -212,11 +243,47 @@ impl EvaluationGraph {
                     mask: mask.unwrap_or(Mask::FullBody),
                 })
             };
-            let bit = 1u64 << index;
             use Definition::*;
             let op = match node.op {
+                Alias { input } => Op::Decorate(child(&input)?),
+                GraphInput { .. } | Subgraph { .. } => {
+                    anyhow::bail!("unresolved graph input on {}", node.id)
+                }
+                Slot { fallback, options } => {
+                    ensure!(!options.is_empty(), "empty graph slot {}", node.id);
+                    let mut inputs = vec![child(&fallback)?];
+                    let mut handles = BTreeMap::new();
+                    for (key, input) in options {
+                        ensure!(!key.trim().is_empty(), "empty slot option");
+                        handles.insert(key, inputs.len());
+                        inputs.push(child(&input)?);
+                    }
+                    let driver = Driver::Slot(slot::Slot {
+                        request: slots,
+                        options: handles,
+                    });
+                    slots += 1;
+                    branches.push(Branch { inputs, driver });
+                    Op::Branch(branches.len() - 1)
+                }
+                Chooser {
+                    fallback,
+                    rows,
+                    blend_s,
+                } => {
+                    let mut inputs = vec![child(&fallback)?];
+                    let driver = Driver::Chooser(slot::Chooser::compile(
+                        rows,
+                        blend_s,
+                        &mut layout,
+                        child,
+                        &mut inputs,
+                    )?);
+                    branches.push(Branch { inputs, driver });
+                    Op::Branch(branches.len() - 1)
+                }
                 MotionMatch { footsteps: events } => {
-                    matching |= bit;
+                    matching.push(index);
                     if let Some(events) = events {
                         ensure!(
                             footsteps.is_none() && events.iter().all(|e| !e.trim().is_empty()),
@@ -253,8 +320,8 @@ impl EvaluationGraph {
                     Op::Modify(child(&input)?, Modifier::Inertialize)
                 }
                 FootIk { input } => {
-                    ensure!(feet == 0, "use one shared foot_ik node per actor");
-                    feet = bit;
+                    ensure!(feet.is_none(), "use one shared foot_ik node per actor");
+                    feet = Some(index);
                     Op::Modify(child(&input)?, Modifier::FootIk)
                 }
                 UpperBody { input } => Op::Modify(child(&input)?, Modifier::UpperBody),
@@ -321,10 +388,7 @@ impl EvaluationGraph {
                     base,
                     layers: items,
                 } => {
-                    ensure!(
-                        (1..=MAX_NODES).contains(&items.len()),
-                        "invalid blend stack size"
-                    );
+                    ensure!(!items.is_empty(), "invalid blend stack size");
                     let start = layers.len();
                     for l in items {
                         layers.push(layer(child(&l.input)?, l.weight, l.mask)?);
@@ -343,27 +407,25 @@ impl EvaluationGraph {
                 decorators: trait_start..bindings.len(),
             });
         }
-        fn visit(
-            i: usize,
-            nodes: &[Node],
-            edges: &[Vec<usize>],
-            state: &mut [u8],
-            order: &mut Vec<usize>,
-        ) -> Result<()> {
-            ensure!(state[i] != 1, "pose cycle at {}", nodes[i].name);
-            if state[i] == 0 {
-                state[i] = 1;
-                for &next in &edges[i] {
-                    visit(next, nodes, edges, state, order)?;
-                }
-                order.push(i);
-                state[i] = 2;
-            }
-            Ok(())
-        }
-        let mut state = vec![0; n];
+        // Explicit DFS frames avoid stack overflow on deep valid pipelines.
         let mut order = Vec::with_capacity(n);
-        visit(root, &nodes, &edges, &mut state, &mut order)?;
+        let mut state = vec![0; n];
+        let mut pending = vec![(root, 0)];
+        state[root] = 1;
+        while let Some((i, next)) = pending.last_mut() {
+            if let Some(&child) = edges[*i].get(*next) {
+                *next += 1;
+                ensure!(state[child] != 1, "pose cycle at {}", nodes[child].name);
+                if state[child] == 0 {
+                    state[child] = 1;
+                    pending.push((child, 0));
+                }
+            } else {
+                state[*i] = 2;
+                order.push(*i);
+                pending.pop();
+            }
+        }
         order.reverse();
         let mut next_cache = 0;
         for (i, node) in nodes.iter_mut().enumerate() {
@@ -389,6 +451,7 @@ impl EvaluationGraph {
             bindings: bindings.into(),
             state_size,
             matching,
+            slots,
             feet,
             has_inertialization,
             footsteps,
