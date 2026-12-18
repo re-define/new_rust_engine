@@ -1,7 +1,8 @@
 //! Gather typed columns in caller order. A sparse mover or
 //! pose work list must not scan inactive entities or borrow stale generations.
 use super::{
-    archetype::{Packed, Table, values_mut},
+    archetype::{Packed, Table, values, values_mut},
+    pages::RowMask,
     *,
 };
 
@@ -24,6 +25,8 @@ fn selected_column<'a, T: Component>(
     }
     values_mut(&mut *column.data).iter_mut()
 }
+
+type PairWith<'a, A, B, C> = Option<(&'a mut A, &'a mut B, Option<&'a mut C>)>;
 
 impl World {
     /// Reuse a typed page slice for sparse, read-only work lists. Every lookup
@@ -149,6 +152,98 @@ impl World {
         )?;
         Ok(out)
     }
+
+    /// Gather a required pair and borrow an optional third column only for
+    /// matching rows. Untouched optional rows retain their previous change tick.
+    pub fn select_pair_with_mut<A: Component, B: Component, C: Component>(
+        &mut self,
+        ids: &[EntityId],
+        include: impl Fn(&C) -> bool,
+    ) -> anyhow::Result<Vec<PairWith<'_, A, B, C>>> {
+        let keys = [TypeId::of::<A>(), TypeId::of::<B>(), TypeId::of::<C>()];
+        anyhow::ensure!(
+            keys[0] != keys[1] && keys[0] != keys[2] && keys[1] != keys[2],
+            "duplicate component in mutable selection"
+        );
+        let mut out = Vec::with_capacity(ids.len());
+        out.resize_with(ids.len(), || None);
+        self.visit_selected(ids, &keys, |page, rows, tick| {
+            let Some((a, b, c)) = page.cols.pair_with_mut::<A, B, C>() else {
+                return;
+            };
+            let mut a = selected_column::<A>(a, rows, tick);
+            let mut b = selected_column::<B>(b, rows, tick);
+            let mut active = RowMask::default();
+            let mut extra = c.map(|c| {
+                let items = values::<C>(&*c.data);
+                for r in rows {
+                    active.set(r.row, include(&items[r.row]));
+                }
+                c.write_active(tick, &active);
+                values_mut::<C>(&mut *c.data).iter_mut()
+            });
+            let mut start = 0;
+            for r in rows {
+                let skip = r.row - start;
+                let item = extra
+                    .as_mut()
+                    .and_then(|it| it.nth(skip))
+                    .filter(|_| active.has(r.row));
+                out[r.index] = a.nth(skip).zip(b.nth(skip)).map(|(a, b)| (a, b, item));
+                start = r.row + 1;
+            }
+        })?;
+        Ok(out)
+    }
+}
+
+#[test]
+fn optional_column_selection_marks_only_opted_in_rows() -> anyhow::Result<()> {
+    let mut world = World::new(Default::default(), 4)?;
+    let mut ids = Vec::new();
+    for i in 0..350_u32 {
+        let id = world.spawn(Default::default())?;
+        world.insert_bundle(id, (i, i as i64));
+        if i != 3 {
+            world.insert_component(id, i % 2 == 0);
+        }
+        ids.push(id);
+    }
+    world.remove_component::<i64>(ids[4]);
+    world.despawn(ids[8]);
+    let selected = [ids[302], ids[1], ids[3], ids[4], ids[8], ids[7], ids[2]];
+    let before = world.change_tick();
+    let mut extra = Vec::new();
+    let mut found = 0;
+    for (a, b, c) in world
+        .select_pair_with_mut::<u32, i64, bool>(&selected, |v| *v)?
+        .into_iter()
+        .flatten()
+    {
+        found += 1;
+        assert_eq!(*a as i64, *b);
+        if let Some(flag) = c {
+            extra.push(*a);
+            *flag = false;
+        }
+    }
+    assert_eq!(found, 5);
+    assert_eq!(extra, [302, 2]);
+    assert_eq!(world.query_changed::<bool>(before).count(), 2);
+    assert_eq!(world.query_changed::<i64>(before).count(), 5);
+    let before = world.change_tick();
+    assert!(
+        world
+            .select_pair_with_mut::<u32, i64, u32>(&selected, |_| true)
+            .is_err()
+    );
+    assert!(
+        world
+            .select_pair_with_mut::<u32, i64, bool>(&[ids[0], ids[0]], |_| true)
+            .is_err()
+    );
+    assert_eq!(world.query_changed::<bool>(before).count(), 0);
+    Ok(())
 }
 
 #[test]

@@ -127,6 +127,19 @@ impl Columns {
         let b = self.position(TypeId::of::<B>())?;
         self.data.get_disjoint_mut([a, b]).ok()
     }
+    pub fn pair_with_mut<A: Component, B: Component, C: Component>(
+        &mut self,
+    ) -> Option<(&mut Packed, &mut Packed, Option<&mut Packed>)> {
+        let a = self.position(TypeId::of::<A>())?;
+        let b = self.position(TypeId::of::<B>())?;
+        if let Some(c) = self.position(TypeId::of::<C>()) {
+            let [l, r, extra] = self.data.get_disjoint_mut([a, b, c]).ok()?;
+            Some((l, r, Some(extra)))
+        } else {
+            let [l, r] = self.data.get_disjoint_mut([a, b]).ok()?;
+            Some((l, r, None))
+        }
+    }
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (TypeId, &mut Packed)> {
         self.keys.iter().copied().zip(&mut self.data)
     }
