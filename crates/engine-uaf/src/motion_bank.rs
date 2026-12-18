@@ -273,8 +273,13 @@ impl MotionBank {
         json: &[u8],
         registry: &crate::TraitRegistry,
     ) -> Result<()> {
-        self.graph.evaluation =
-            crate::EvaluationGraph::compile(json, &self.clips, &self.bone_names, registry)?;
+        self.graph.evaluation = crate::EvaluationGraph::compile(
+            json,
+            &self.clips,
+            &self.cycle_travel,
+            &self.bone_names,
+            registry,
+        )?;
         Ok(())
     }
 
@@ -344,10 +349,19 @@ impl MotionBank {
             });
         }
 
-        let kd_tree = fs::read_to_string(dir.join("search.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<SearchJsonFile>(&s).ok())
-            .map(|sf| sf.tree);
+        let index_path = dir.join("search.json");
+        let kd_tree = match fs::read(&index_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("read {}", index_path.display())),
+            Ok(bytes) => {
+                let file: SearchJsonFile = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("parse {}", index_path.display()))?;
+                file.tree
+                    .validate(&features)
+                    .with_context(|| format!("validate {}", index_path.display()))?;
+                Some(file.tree)
+            }
+        };
 
         let profile_path = dir.join("character-profile.json");
         let profile = match fs::read(&profile_path) {
@@ -420,6 +434,7 @@ impl MotionBank {
             &manifest.bones,
             profile.as_ref(),
             &clips,
+            &cycle_travel,
             fps,
             registry,
         )?;

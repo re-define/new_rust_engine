@@ -162,6 +162,7 @@ fn malformed_machines_fail_during_compilation() {
                 spec.to_string().as_bytes(),
                 &[],
                 &[],
+                &[],
                 &TraitRegistry::default()
             )
             .is_err(),

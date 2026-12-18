@@ -24,7 +24,7 @@ pub(super) struct StateSpec {
 pub(super) struct EdgeSpec {
     from: String,
     to: String,
-    when: Condition<String>,
+    pub when: Condition<String>,
     #[serde(default)]
     priority: i32,
     #[serde(default)]

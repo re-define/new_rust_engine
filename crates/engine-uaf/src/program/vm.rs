@@ -89,11 +89,16 @@ impl EvaluationVm {
                 Op::Reference => self.tasks.push(Task::Reference),
                 Op::Sequence(clock) => {
                     let seq = &graph.sequences[clock];
-                    let t = inst.program.clocks.frames[clock];
+                    let t = inst.program.clocks.states[clock].frame;
                     let a = (t.floor() as usize).min(seq.len - 1);
                     self.tasks.push(Task::Sequence(mover::Sample {
                         a: seq.start + a,
-                        b: seq.start + (a + 1) % seq.len,
+                        b: seq.start
+                            + if seq.looping {
+                                (a + 1) % seq.len
+                            } else {
+                                (a + 1).min(seq.len - 1)
+                            },
                         t: t.fract() as f32,
                         mirrored: inst.mirrored,
                     }));
@@ -204,7 +209,7 @@ impl EvaluationVm {
                 }
                 Task::Tracks(clock) => {
                     let seq = &graph.sequences[clock];
-                    let phase = inst.program.clocks.frames[clock] / seq.len as f64;
+                    let phase = inst.program.clocks.states[clock].phase;
                     for track in &seq.tracks {
                         track.sample(phase, &mut inst.current_pose.values);
                     }

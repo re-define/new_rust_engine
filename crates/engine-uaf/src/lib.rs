@@ -5,10 +5,10 @@
 pub mod program;
 pub use program::{
     ActiveState, AnimOp, AnimationNotify, AnimationTrait, Channel, ChannelType, EvaluationGraph,
-    EvaluationStats, EventId, GraphInputs, InterfaceQuery, NodeSet, NotifyKind, NotifyOutput,
-    OpBindings, OpSignature, Parameter, ParameterId, PoseTrait, PoseValues, SlotSelection,
-    StateChange, StateChangeKind, SyncInputs, TraitRegistry, TraitUpdate, TraitView, UpdateStats,
-    Value,
+    EvaluationStats, EventId, GraphInputs, InterfaceQuery, LoopMode, NodeSet, NotifyKind,
+    NotifyOutput, OpBindings, OpSignature, Parameter, ParameterId, PoseTrait, PoseValues,
+    SequenceState, SlotSelection, StateChange, StateChangeKind, SyncInputs, TraitRegistry,
+    TraitUpdate, TraitView, UpdateStats, Value,
 };
 mod history;
 pub use history::{PoseHistory, PoseStage};
@@ -27,9 +27,9 @@ pub use motion_bank::{
     SkeletonBankBinding,
 };
 pub use traits::{
-    CompactPose, FootIkTrait, InertializationTrait, MotionMatchingTrait, PhysicsAnimFeedback,
-    PoseJob, TraitStack, UafEvalContext, UafInstance, UpperBodyOverlayTrait,
-    bake_skin_matrices_bound, evaluate_pose_jobs,
+    CompactPose, FootIkTrait, InertializationTrait, MotionDecision, MotionMatchingTrait,
+    PhysicsAnimFeedback, PoseJob, SearchOutcome, SelectionReason, TraitStack, UafEvalContext,
+    UafInstance, UpperBodyOverlayTrait, bake_skin_matrices_bound, evaluate_pose_jobs,
 };
 pub use warping::{MotionWarpingTrait, WarpMode, WarpTarget, WarpWindow};
 

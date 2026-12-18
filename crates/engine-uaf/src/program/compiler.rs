@@ -91,6 +91,8 @@ enum Definition {
     Reference,
     Sequence {
         clip: String,
+        #[serde(default)]
+        loop_mode: timeline::LoopMode,
         #[serde(default = "unit_rate")]
         rate: f32,
         #[serde(default)]
@@ -149,6 +151,7 @@ impl EvaluationGraph {
     pub(crate) fn compile(
         json: &[u8],
         clips: &[(Range<usize>, String)],
+        cycles: &[Option<glam::Vec2>],
         bones: &[String],
         registry: &TraitRegistry,
     ) -> Result<Self> {
@@ -212,6 +215,11 @@ impl EvaluationGraph {
         let mut layers = Vec::new();
         let mut sequences = Vec::new();
         let mut layout = parameters::Layout::compile(description.parameters)?;
+        for node in &description.nodes {
+            if matches!(node.op, Definition::Sequence { .. }) {
+                layout.add_sequence(&node.id);
+            }
+        }
         let mut operations = Vec::new();
         let mut branches = Vec::new();
         let mut bindings = Vec::new();
@@ -343,19 +351,23 @@ impl EvaluationGraph {
                 Reference => Op::Reference,
                 Sequence {
                     clip,
+                    loop_mode,
                     rate,
                     timeline,
                     tracks,
                 } => {
-                    let (range, _) = clips
+                    let (clip_id, (range, _)) = clips
                         .iter()
-                        .find(|(r, name)| *name == clip && !r.is_empty())
+                        .enumerate()
+                        .find(|(_, (r, name))| *name == clip && !r.is_empty())
                         .with_context(|| format!("{} references unknown clip {clip}", node.id))?;
                     let clock = sequences.len();
                     sequences.push(timeline::Sequence {
                         node: index,
                         start: range.start,
                         len: range.len(),
+                        looping: loop_mode
+                            .resolve(cycles.get(clip_id).is_some_and(Option::is_some)),
                         rate,
                         timeline,
                         tracks: values::Track::compile(tracks, &schema)?,

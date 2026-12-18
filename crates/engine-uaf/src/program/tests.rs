@@ -1,6 +1,7 @@
 mod interfaces;
 mod link;
 mod machine;
+mod playback;
 mod values;
 use super::*;
 use crate::test_motion::bank;
@@ -47,7 +48,8 @@ fn rejects_bad_links_cycles_unknown_fields_and_unreachable_nodes() {
     ] {
         let json = format!(r#"{{"root":"a","nodes":[{nodes}]}}"#);
         assert!(
-            EvaluationGraph::compile(json.as_bytes(), &[], &[], &TraitRegistry::default()).is_err(),
+            EvaluationGraph::compile(json.as_bytes(), &[], &[], &[], &TraitRegistry::default())
+                .is_err(),
             "{json}"
         );
     }

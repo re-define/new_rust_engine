@@ -112,7 +112,14 @@ impl Definition {
             Self::Operation { inputs, .. } | Self::TraitNode { inputs } => {
                 inputs.iter_mut().for_each(local)
             }
-            Self::StateMachine { states, .. } => {
+            Self::StateMachine {
+                states,
+                transitions,
+                ..
+            } => {
+                for edge in transitions {
+                    edge.when.scope(prefix);
+                }
                 for state in states {
                     if let Some(input) = &mut state.input {
                         local(input);
@@ -127,6 +134,7 @@ impl Definition {
             Self::Chooser { fallback, rows, .. } => {
                 local(fallback);
                 for row in rows {
+                    row.when.scope(prefix);
                     local(&mut row.input);
                 }
             }

@@ -1,4 +1,6 @@
 //! PCA candidate pruning and exact feature scoring shared by both motion queries.
+mod validation;
+const STACK_DEPTH: usize = 64;
 use super::{Feature24, Point6};
 use serde::Deserialize;
 use std::ops::Range;
@@ -34,10 +36,13 @@ pub struct PcaKdTree {
     order: Vec<usize>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SearchHit {
     pub sample_index: usize,
+    /// Final nonnegative score, including continuation bias or history penalty.
     pub cost: f32,
+    pub feature_cost: f32,
+    pub adjustment: f32,
     pub evaluated: usize,
 }
 
@@ -62,7 +67,7 @@ impl PcaKdTree {
         samples: &[Feature24],
         current_sample: usize,
         continuing_bias: f32,
-    ) -> SearchHit {
+    ) -> Option<SearchHit> {
         let seed = current_sample.min(samples.len().saturating_sub(1));
         self.search(
             query,
@@ -91,13 +96,9 @@ impl PcaKdTree {
         valid_runway: &[bool],
         reselect_history: &[usize],
         exclude_near: Option<usize>,
-    ) -> SearchHit {
+    ) -> Option<SearchHit> {
         if self.nodes.is_empty() || samples.is_empty() {
-            return SearchHit {
-                sample_index: current_sample.min(samples.len().saturating_sub(1)),
-                cost: 0.,
-                evaluated: 0,
-            };
+            return None;
         }
         let in_allowed = |idx: usize| {
             allowed_range.is_none_or(|range| range.contains(&idx))
@@ -134,8 +135,8 @@ impl PcaKdTree {
     }
 
     /// Bounds prune in six dimensions. The policy rejects a candidate with
-    /// None or adjusts its exact 24-dimensional score. A rejected seed is
-    /// retained only as a fallback when all leaves are filtered out.
+    /// None or adjusts its exact 24-dimensional score. A filtered seed can
+    /// never become a hit just because all other candidates were rejected.
     fn search(
         &self,
         query: &Feature24,
@@ -143,47 +144,61 @@ impl PcaKdTree {
         seed: usize,
         adjustment: impl Fn(usize) -> Option<f32>,
         initial: Option<f32>,
-    ) -> SearchHit {
+    ) -> Option<SearchHit> {
+        if self.nodes.is_empty() || samples.is_empty() || !query.iter().all(|x| x.is_finite()) {
+            return None;
+        }
         let mut best = SearchHit {
             sample_index: seed,
-            cost: 0.0,
+            cost: f32::INFINITY,
+            feature_cost: 0.,
+            adjustment: 0.,
             evaluated: 0,
         };
-        if self.nodes.is_empty() || samples.is_empty() {
-            return best;
+        if let Some(bias) = initial {
+            best.feature_cost = self.weighted_dist_sq(query, &samples[seed]);
+            best.adjustment = bias;
+            if best.feature_cost.is_finite() && bias.is_finite() {
+                best.cost = (best.feature_cost + bias).max(0.);
+                best.evaluated = 1;
+            }
         }
-        best.cost = initial.map_or(f32::MAX, |bias| {
-            (self.weighted_dist_sq(query, &samples[seed]) + bias).max(0.0)
-        });
-        best.evaluated = 1;
         let projected = self.project(query);
-        let mut stack = [0usize; 64];
+        let mut stack = [0usize; STACK_DEPTH];
         let mut len = 1;
+        let mut budget = self.nodes.len();
         while len > 0 {
+            budget = budget.checked_sub(1)?;
             len -= 1;
             let node = &self.nodes[stack[len]];
             if node.lower_bound_sq(&projected) >= best.cost {
                 continue;
             }
             if node.count > 0 {
-                let end = (node.first + node.count).min(self.order.len());
-                for &idx in &self.order[node.first..end] {
+                let end = node.first.checked_add(node.count)?;
+                for &idx in self.order.get(node.first..end)? {
                     let Some(sample) = samples.get(idx) else {
                         continue;
                     };
                     let Some(bias) = adjustment(idx) else {
                         continue;
                     };
-                    let cost = (self.weighted_dist_sq(query, sample) + bias).max(0.0);
+                    let feature_cost = self.weighted_dist_sq(query, sample);
+                    if !feature_cost.is_finite() || !bias.is_finite() {
+                        continue;
+                    }
+                    let cost = (feature_cost + bias).max(0.0);
                     best.evaluated += 1;
                     if cost < best.cost {
                         best.cost = cost;
+                        best.feature_cost = feature_cost;
+                        best.adjustment = bias;
                         best.sample_index = idx;
                     }
                 }
             } else {
                 let left = node.first;
-                let right = left + 1;
+                let right = left.checked_add(1)?;
                 if right >= self.nodes.len() {
                     continue;
                 }
@@ -196,14 +211,14 @@ impl PcaKdTree {
                     children.swap(0, 1);
                 }
                 for (child, distance) in children {
-                    if distance < best.cost && len < stack.len() {
-                        stack[len] = child;
+                    if distance < best.cost {
+                        *stack.get_mut(len)? = child;
                         len += 1;
                     }
                 }
             }
         }
-        best
+        best.cost.is_finite().then_some(best)
     }
 
     #[inline]
@@ -244,14 +259,23 @@ mod tests {
         samples[1][0] = 1.;
         samples[31][0] = -1.;
         let query = [0.; 24];
-        let hit = tree.query(&query, &samples, 0, 0.);
+        let hit = tree.query(&query, &samples, 0, 0.).unwrap();
         assert_eq!((hit.sample_index, hit.cost, hit.evaluated), (31, 1., 4));
-        let all = tree.query_filtered(&query, &samples, 0, 0., None, &[], &[], None);
+        let all = tree
+            .query_filtered(&query, &samples, 0, 0., None, &[], &[], None)
+            .unwrap();
         assert_eq!((all.sample_index, all.cost, all.evaluated), (31, 1., 4));
-        assert_eq!(tree.query(&query, &samples, 0, 3.5).sample_index, 0);
-        let recent = tree.query_filtered(&query, &samples, 0, 0., None, &[], &[31], None);
+        assert_eq!(
+            tree.query(&query, &samples, 0, 3.5).unwrap().sample_index,
+            0
+        );
+        let recent = tree
+            .query_filtered(&query, &samples, 0, 0., None, &[], &[31], None)
+            .unwrap();
         assert_eq!(recent.sample_index, 1);
-        let exclude = tree.query_filtered(&query, &samples, 0, 0., None, &[], &[], Some(1));
+        let exclude = tree
+            .query_filtered(&query, &samples, 0, 0., None, &[], &[], Some(1))
+            .unwrap();
         assert_eq!(exclude.sample_index, 31);
         let empty = tree.query_filtered(
             &query,
@@ -263,7 +287,7 @@ mod tests {
             &[],
             None,
         );
-        assert_eq!((empty.sample_index, empty.cost), (1, f32::MAX));
-        assert_eq!(tree.query(&query, &[], 999, 1.).evaluated, 0);
+        assert!(empty.is_none());
+        assert!(tree.query(&query, &[], 999, 1.).is_none());
     }
 }

@@ -12,6 +12,7 @@ pub(in crate::program) enum Condition<K> {
     Motion(AnimState),
     After(f32),
     Event(K),
+    Finished(K),
     Parameter {
         name: K,
         #[serde(default)]
@@ -92,6 +93,7 @@ impl Condition<String> {
                 ensure!(seconds >= 0. && seconds.is_finite(), "invalid state delay");
                 C::After(seconds)
             }
+            Self::Finished(name) => C::Finished(layout.sequence(&name)?),
             Self::Event(name) => C::Event(layout.event(name)?),
             Self::Parameter { name, op, value } => {
                 ensure!(
@@ -122,6 +124,7 @@ impl Condition<usize> {
             Self::Any(cs) => cs.iter().any(|c| c.matches(info, elapsed)),
             Self::Not(c) => !c.matches(info, elapsed),
             Self::After(seconds) => elapsed >= *seconds,
+            Self::Finished(id) => info.inputs.finished[*id],
             Self::Event(id) => info.inputs.events[*id],
             Self::Parameter { name, op, value } => match (info.inputs.values[*name], value) {
                 (Parameter::Bool(a), Parameter::Bool(b)) => op.apply(a, *b),
@@ -147,6 +150,17 @@ impl Condition<usize> {
                 },
                 *value,
             ),
+        }
+    }
+}
+
+impl Condition<String> {
+    pub fn scope(&mut self, prefix: &str) {
+        match self {
+            Self::Finished(key) => *key = format!("{prefix}::{key}"),
+            Self::All(list) | Self::Any(list) => list.iter_mut().for_each(|c| c.scope(prefix)),
+            Self::Not(inner) => inner.scope(prefix),
+            _ => {}
         }
     }
 }

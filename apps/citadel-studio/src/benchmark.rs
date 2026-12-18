@@ -470,7 +470,7 @@ pub(super) fn run_benchmark(
                 row
             };
             let (mask, revision) = &mut visited[row];
-            let stats = actor.uaf.last_evaluation;
+            let stats = &actor.uaf.last_evaluation;
             if stats.revision != *revision {
                 *revision = stats.revision;
                 tasks += stats.task_count as u64;

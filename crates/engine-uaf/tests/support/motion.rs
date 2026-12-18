@@ -74,7 +74,8 @@ pub fn directory() -> tempfile::TempDir {
         for variant in 41..44 {
             let name = format!("{style}_{variant}");
             let count = if style == "run" { 90 } else { 120 };
-            clips.push(json!({"name":name,"frames":count}));
+            // Periodic gait samples omit the duplicate endpoint. Starts are one-shots.
+            clips.push(json!({"name":name,"frames":count,"looped":style!="start"}));
             classes[name] = json!(if style == "idle" { "idle" } else { "steady" });
             for i in 0..count {
                 let phase = TAU * (i as f32 / 30. + (variant - 41) as f32 / 3.);
@@ -111,13 +112,13 @@ pub fn directory() -> tempfile::TempDir {
     let mid = order.len() / 2;
     let leaf = |first: usize, count: usize| {
         let mut low = [-1.; 6];
-        let mut high = [1.; 6];
+        let mut high = [2.; 6];
         low[1] = velocities[order[first]];
         high[1] = velocities[order[first + count - 1]];
         json!({"low":low,"high":high,"first":first,"count":count})
     };
     let nodes = [
-        json!({"low":vec![-1.;6],"high":vec![1.;6],"first":1,"count":0}),
+        json!({"low":vec![-1.;6],"high":vec![2.;6],"first":1,"count":0}),
         leaf(0, mid),
         leaf(mid, order.len() - mid),
     ];

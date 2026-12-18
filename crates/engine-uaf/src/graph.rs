@@ -198,6 +198,7 @@ impl AnimationGraph {
         bones: &[String],
         profile: Option<&crate::CharacterProfile>,
         clips: &[(std::ops::Range<usize>, String)],
+        cycles: &[Option<glam::Vec2>],
         fps: f32,
         registry: &crate::TraitRegistry,
     ) -> Result<Self> {
@@ -264,7 +265,7 @@ impl AnimationGraph {
             }
             Err(e) => return Err(e.into()),
         };
-        let evaluation = crate::EvaluationGraph::compile(&json, clips, bones, registry)
+        let evaluation = crate::EvaluationGraph::compile(&json, clips, cycles, bones, registry)
             .with_context(|| format!("compile {}", program_path.display()))?;
         let mut variants = Vec::new();
         if let Some(profile) = profile {

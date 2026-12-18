@@ -28,7 +28,7 @@ use engine_core::motion::RootMotionDelta;
 pub use registry::{PoseTrait, TraitRegistry, TraitUpdate};
 use serde::Deserialize;
 use std::{ops::Range, sync::Arc};
-pub use timeline::{AnimationNotify, NotifyKind};
+pub use timeline::{AnimationNotify, LoopMode, NotifyKind, SequenceState};
 pub use values::{Channel, ChannelType, PoseValues, Value};
 pub(crate) use vm::EvaluationVm;
 
@@ -209,6 +209,9 @@ impl UafInstance {
             && self.current_pose.rotations.len() == other.current_pose.rotations.len()
     }
 
+    pub fn notify_serial(&self) -> u64 {
+        self.program.clocks.serial
+    }
     /// Events belong to the last Update, including updates without pose evaluation.
     pub fn notifies(&self) -> &[AnimationNotify] {
         &self.program.clocks.events
@@ -217,9 +220,21 @@ impl UafInstance {
         self.program.clocks.dropped
     }
     pub fn sequence_frame(&self, clock: usize) -> Option<f64> {
-        self.program.clocks.frames.get(clock).copied()
+        self.sequence_state(clock).map(|s| s.frame)
+    }
+    pub fn sequence_state(&self, clock: usize) -> Option<SequenceState> {
+        self.program.clocks.states.get(clock).copied()
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+impl EvaluationGraph {
+    pub fn sequence(&self, actor: &UafInstance, name: &str) -> Option<SequenceState> {
+        if self.id != actor.program.graph_id {
+            return None;
+        }
+        actor.sequence_state(self.layout.sequence(name).ok()?)
+    }
+}

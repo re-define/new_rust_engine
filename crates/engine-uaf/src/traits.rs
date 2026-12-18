@@ -13,7 +13,9 @@ use engine_core::motion::{RootMotionDelta, TrajectoryPrediction};
 use glam::{DVec3, Mat4, Quat, Vec3};
 
 pub(crate) use matching::sample_pose;
-pub use matching::{InertializationTrait, MotionMatchingTrait};
+pub use matching::{
+    InertializationTrait, MotionDecision, MotionMatchingTrait, SearchOutcome, SelectionReason,
+};
 pub use modifiers::{FootIkTrait, UpperBodyOverlayTrait};
 use presentation::PoseCadence;
 pub use presentation::{PoseJob, bake_skin_matrices_bound, evaluate_pose_jobs};
@@ -113,8 +115,7 @@ pub struct UafInstance {
     pub foot_lock_blend: [f32; 2],
     pub last_root_motion: RootMotionDelta,
     pub contacts: crate::ContactReport,
-    pub last_search_cost: f32,
-    pub last_kd_evaluated: usize,
+    pub decision: MotionDecision,
     pub palette: Vec<Mat4>,
     pub last_evaluation: EvaluationStats,
     pub last_update: crate::UpdateStats,
@@ -158,8 +159,7 @@ impl UafInstance {
             foot_lock_blend: [0.0; 2],
             last_root_motion: RootMotionDelta::default(),
             contacts: Default::default(),
-            last_search_cost: 0.0,
-            last_kd_evaluated: 0,
+            decision: Default::default(),
             palette: Vec::new(),
             last_evaluation: EvaluationStats::default(),
             last_update: Default::default(),

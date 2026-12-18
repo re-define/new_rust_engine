@@ -218,6 +218,10 @@ impl EvaluationGraph {
                 .matching
                 .advance(ctx, inst, &stack.inertialization, playing)
         } else {
+            inst.decision = crate::MotionDecision {
+                revision: inst.last_update.revision,
+                ..Default::default()
+            };
             RootMotionDelta::default()
         };
         // Fixed-step Mover has already warped and resolved traversal motion.
@@ -244,6 +248,17 @@ impl EvaluationGraph {
             &inst.program.walk.weights,
             ctx.dt.max(0.) as f64 * ctx.bank.fps as f64,
         );
+        let mut endpoint = false;
+        for (flag, state) in inst
+            .program
+            .inputs
+            .finished
+            .iter_mut()
+            .zip(&inst.program.clocks.states)
+        {
+            *flag = state.finished;
+            endpoint |= state.just_finished;
+        }
         let mut planted = ctx
             .bank
             .poses
@@ -302,6 +317,6 @@ impl EvaluationGraph {
         }
         inst.last_update.notifies = inst.program.clocks.events.len();
         inst.program.inputs.events.fill(false);
-        transition || rebind || changed || !inst.program.changes.is_empty()
+        transition || rebind || changed || endpoint || !inst.program.changes.is_empty()
     }
 }

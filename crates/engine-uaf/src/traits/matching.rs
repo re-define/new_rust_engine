@@ -4,6 +4,38 @@ use engine_core::motion::RootMotionDelta;
 use glam::{Quat, Vec3};
 use std::ops::Range;
 
+/// Per-update diagnostics. A missing optional index and an exhausted filter
+/// are distinct from skipping a search and from accepting the current sample.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub enum SearchOutcome {
+    #[default]
+    Skipped,
+    NoIndex,
+    NoMatch,
+    Candidate(crate::SearchHit),
+}
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionReason {
+    #[default]
+    Inactive,
+    InitialStyle,
+    Continue,
+    Loop,
+    Background,
+    StyleChange,
+    ClipEnd,
+    HoldLast,
+    BetterCandidate,
+}
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct MotionDecision {
+    pub revision: u64,
+    pub from: usize,
+    pub current: usize,
+    pub reason: SelectionReason,
+    pub search: SearchOutcome,
+}
+
 /// Search policy for locomotion. On a hidden branch only the clip clock advances.
 pub struct MotionMatchingTrait {
     pub search_interval_s: f32,
@@ -88,11 +120,12 @@ impl MotionMatchingTrait {
                 &inst.reselect_history,
                 exclude_near,
             );
-            inst.last_search_cost = hit.cost;
-            inst.last_kd_evaluated = hit.evaluated;
-            if style.is_none_or(|range| range.contains(&hit.sample_index)) {
-                return hit.sample_index;
-            }
+            inst.decision.search = hit.map_or(SearchOutcome::NoMatch, SearchOutcome::Candidate);
+            return hit.map_or(current, |h| h.sample_index);
+        }
+        inst.decision.search = SearchOutcome::NoIndex;
+        if exclude_near.is_some() {
+            return current;
         }
         style.map_or(current, |range| {
             Self::spread_initial_sample(bank, range, inst.phase_offset)
@@ -107,53 +140,75 @@ impl MotionMatchingTrait {
         playing: bool,
     ) -> RootMotionDelta {
         let bank = ctx.bank;
+        inst.decision = MotionDecision {
+            revision: inst.last_update.revision,
+            from: inst.current_sample,
+            current: inst.current_sample,
+            ..Default::default()
+        };
         if bank.poses.is_empty() {
             return RootMotionDelta::default();
         }
         let first_tick = inst.clip_time_s == 0.;
         let clip = bank.clip_range_of(inst.current_sample);
         let frames = inst.playback_frames(ctx);
-        let style = inst.desired_clip_range.clone().filter(|r| !r.is_empty());
-
-        if playing {
-            inst.sample_fraction += frames;
-            let whole = inst.sample_fraction.floor() as usize;
-            inst.sample_fraction -= whole as f32;
-            let next = inst.current_sample.saturating_add(whole);
-            if next < clip.end {
-                inst.current_sample = next;
-            } else if bank.is_looped(inst.current_sample) {
-                // Keep sub-frame phase. A search cut at the end of every gait
-                // cycle can reverse a knee or place both feet below the floor.
-                inst.current_sample = clip.start + (next - clip.start) % clip.len();
-            } else {
-                let target = style.as_ref().map_or(clip.start, |range| {
-                    self.search(ctx, inst, Some(range), Some(inst.current_sample))
-                });
-                inertialization.cut(bank, inst, target);
-            }
+        let style = inst
+            .desired_clip_range
+            .clone()
+            .filter(|r| !r.is_empty() && r.end <= bank.poses.len());
+        let previous_fraction = inst.sample_fraction;
+        let advance = previous_fraction + frames;
+        let next = inst.current_sample.saturating_add(advance.floor() as usize);
+        let end = !bank.is_looped(inst.current_sample) && next >= clip.end - 1;
+        if end {
+            inst.current_sample = clip.end - 1;
+            inst.sample_fraction = 0.;
+            inst.decision.reason = SelectionReason::HoldLast;
         } else {
-            let t = (inst.current_sample - clip.start) as f32 + inst.sample_fraction + frames;
-            inst.current_sample = clip.start + (t.floor() as usize % clip.len());
-            inst.sample_fraction = t.fract();
+            inst.current_sample = clip.start + (next - clip.start) % clip.len();
+            inst.sample_fraction = advance.fract();
+            inst.decision.reason = if next >= clip.end {
+                SelectionReason::Loop
+            } else {
+                SelectionReason::Continue
+            };
         }
         inst.clip_time_s += ctx.dt;
         inst.search_cooldown_s -= ctx.dt;
         inst.time_since_last_jump_s += ctx.dt;
         if !playing {
+            inst.decision.current = inst.current_sample;
+            inst.decision.reason = SelectionReason::Background;
             return RootMotionDelta::default();
         }
 
         if let Some(range) = style {
             if first_tick {
                 inst.current_sample = Self::spread_initial_sample(bank, &range, inst.phase_offset);
-                inst.sample_fraction = (inst.phase_offset * 13.7).fract().abs();
-                inst.last_search_cost = 0.;
+                inst.sample_fraction = if !bank.is_looped(inst.current_sample)
+                    && inst.current_sample + 1 == bank.clip_range_of(inst.current_sample).end
+                {
+                    0.
+                } else {
+                    (inst.phase_offset * 13.7).fract().abs()
+                };
+                inst.decision.reason = SelectionReason::InitialStyle;
             } else if !range.contains(&inst.current_sample)
                 && inst.time_since_last_jump_s >= self.pose_jump_threshold_time_s * 0.5
             {
                 let target = self.search(ctx, inst, Some(&range), None);
-                inertialization.cut(bank, inst, target);
+                if target != inst.current_sample {
+                    inertialization.cut(bank, inst, target);
+                    inst.decision.reason = SelectionReason::StyleChange;
+                }
+            } else if end && inst.search_cooldown_s <= 0. && range.contains(&inst.current_sample) {
+                let target = self.search(ctx, inst, Some(&range), Some(inst.current_sample));
+                if target != inst.current_sample {
+                    inertialization.cut(bank, inst, target);
+                    inst.decision.reason = SelectionReason::ClipEnd;
+                } else {
+                    inst.search_cooldown_s = self.search_interval_s.max(inst.cadence.interval * 4.);
+                }
             }
         } else if inst.search_cooldown_s <= 0.
             && inst.time_since_last_jump_s >= self.pose_jump_threshold_time_s
@@ -162,9 +217,17 @@ impl MotionMatchingTrait {
             let target = self.search(ctx, inst, None, None);
             if !bank.clip_range_of(inst.current_sample).contains(&target) {
                 inertialization.cut(bank, inst, target);
+                inst.decision.reason = SelectionReason::BetterCandidate;
             }
         }
 
+        inst.decision.current = inst.current_sample;
+        let root_dt = if inst.decision.reason == SelectionReason::HoldLast && frames > 0. {
+            let remaining = (clip.end - 1 - inst.decision.from) as f32 - previous_fraction;
+            ctx.dt * (remaining / frames).clamp(0., 1.)
+        } else {
+            ctx.dt
+        };
         let velocity = bank.poses[inst.current_sample].ground_velocity;
         let x = if inst.mirrored {
             -velocity.x
@@ -172,7 +235,7 @@ impl MotionMatchingTrait {
             velocity.x
         };
         RootMotionDelta {
-            translation: ctx.world_rot * (Vec3::new(x, 0., velocity.y) * ctx.dt),
+            translation: ctx.world_rot * (Vec3::new(x, 0., velocity.y) * root_dt),
             yaw_delta: 0.,
         }
     }
@@ -198,8 +261,10 @@ impl UafInstance {
         let range = bank.clip_range_of(a);
         let b = if a + 1 < range.end {
             a + 1
-        } else {
+        } else if bank.is_looped(a) {
             range.start
+        } else {
+            a
         };
         sample_pose(
             bank,

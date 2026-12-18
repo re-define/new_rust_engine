@@ -1,6 +1,5 @@
 //! Marker-relative phase synchronization and event delivery in Update.
 //! One leader per group advances time and emits events, independent of pose cadence.
-use super::Node;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
@@ -14,6 +13,8 @@ pub enum NotifyKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnimationNotify {
+    /// Actor-local delivery order, assigned after sorting all sources.
+    pub serial: u64,
     pub node: Arc<str>,
     pub name: Arc<str>,
     pub kind: NotifyKind,
@@ -45,7 +46,38 @@ pub(super) struct Timeline {
     notifies: Vec<Notify>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopMode {
+    #[default]
+    Auto,
+    ForceLoop,
+    ForceNonLoop,
+}
+impl LoopMode {
+    pub(super) fn resolve(self, asset: bool) -> bool {
+        match self {
+            Self::Auto => asset,
+            Self::ForceLoop => true,
+            Self::ForceNonLoop => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SequenceState {
+    pub active: bool,
+    pub looping: bool,
+    pub leader: bool,
+    pub frame: f64,
+    pub phase: f64,
+    pub finished: bool,
+    pub just_finished: bool,
+    pub loops_this_update: u64,
+}
+
 pub(super) struct Sequence {
+    pub looping: bool,
     pub node: usize,
     pub start: usize,
     pub len: usize,
@@ -57,6 +89,13 @@ pub(super) struct Sequence {
 }
 
 impl Sequence {
+    fn span(&self) -> f64 {
+        if self.looping {
+            self.len as f64
+        } else {
+            (self.len - 1) as f64
+        }
+    }
     fn validate(&self) -> Result<()> {
         let t = &self.timeline;
         let valid = |phase: f64| (0.0..1.0).contains(&phase);
@@ -82,8 +121,9 @@ impl Sequence {
         for n in &t.notifies {
             ensure!(
                 !n.name.trim().is_empty()
-                    && valid(n.phase)
-                    && n.end.is_none_or(|e| valid(e) && e != n.phase),
+                    && (valid(n.phase) || (!self.looping && n.phase == 1. && n.end.is_none()))
+                    && n.end
+                        .is_none_or(|e| (valid(e) || (!self.looping && e == 1.)) && e != n.phase),
                 "invalid notify name or phase"
             );
         }
@@ -184,7 +224,8 @@ struct Cursor {
 #[derive(Default, Clone, Debug)]
 pub(super) struct Clocks {
     groups: Vec<Cursor>,
-    pub frames: Vec<f64>,
+    pub states: Vec<SequenceState>,
+    pub serial: u64,
     pub controls: Vec<super::operation::Control>,
     // Retain names independently of the graph to close windows even on a hot swap.
     windows: Vec<(usize, usize, Arc<str>, Arc<str>)>,
@@ -212,6 +253,7 @@ impl Clocks {
     ) {
         if self.events.len() < Self::MAX_EVENTS {
             self.events.push(AnimationNotify {
+                serial: 0,
                 node: node.clone(),
                 name: name.clone(),
                 kind,
@@ -231,7 +273,7 @@ impl Clocks {
     }
     pub fn reset(&mut self) {
         self.close(None);
-        self.frames.clear();
+        self.states.clear();
         self.groups.clear();
         self.controls.clear();
     }
@@ -266,31 +308,39 @@ impl Clocks {
             self.events
                 .sort_by(|a, b| a.fraction.total_cmp(&b.fraction));
         }
+        for event in &mut self.events {
+            self.serial = self.serial.wrapping_add(1);
+            event.serial = self.serial;
+        }
     }
+
     pub fn update(&mut self, graph: &super::EvaluationGraph, weights: &[f32], delta_frames: f64) {
         let sequences = &graph.sequences;
-        self.frames.resize(sequences.len(), 0.);
+        self.states
+            .resize(sequences.len(), SequenceState::default());
         self.groups.resize_with(graph.groups.len(), Cursor::default);
         for (g, group) in graph.groups.iter().enumerate() {
             let prev = self.groups[g].leader;
-            let mut leader = None::<usize>;
-            let priority = |i: usize| {
-                self.controls
+            let mut leader = None;
+            let rank = |i: usize| {
+                let s = &sequences[i];
+                let priority = self
+                    .controls
                     .get(i)
                     .and_then(|c| c.priority)
-                    .unwrap_or(sequences[i].timeline.priority)
+                    .unwrap_or(s.timeline.priority);
+                // A completed one-shot yields leadership to a running player.
+                (
+                    !self.states[i].finished,
+                    priority,
+                    weights[s.node],
+                    Some(i) == prev,
+                )
             };
             for &i in &group.members {
-                let s = &sequences[i];
-                if weights[s.node] == 0. {
-                    continue;
-                }
-                // Priority, contribution, incumbent, then stable declaration order.
-                if leader.is_none_or(|a| {
-                    let other = &sequences[a];
-                    (priority(i), weights[s.node], Some(i) == prev)
-                        > (priority(a), weights[other.node], Some(a) == prev)
-                }) {
+                if weights[sequences[i].node] > 0.
+                    && leader.is_none_or(|other| rank(i) > rank(other))
+                {
                     leader = Some(i);
                 }
             }
@@ -299,62 +349,115 @@ impl Clocks {
             }
             let Some(id) = leader else {
                 self.groups[g] = Cursor::default();
+                for &i in &group.members {
+                    self.states[i] = sequences[i].inactive();
+                }
                 continue;
             };
             let s = &sequences[id];
-            let old = prev.map_or(0., |p| {
+            let old = if self.states[id].active {
+                self.states[id].phase
+            } else if let Some(p) = prev {
                 sequences[p].map_to(s, self.groups[g].phase).rem_euclid(1.)
-            });
-            let advance = if prev.is_none() {
+            } else {
+                0.
+            };
+            let speed = self.controls.get(id).and_then(|c| c.rate).unwrap_or(s.rate);
+            let span = s.span();
+            let advance = if prev.is_none() || span == 0. {
                 0.
             } else {
-                delta_frames * self.controls.get(id).and_then(|c| c.rate).unwrap_or(s.rate) as f64
-                    / s.len as f64
+                delta_frames * speed as f64 / span
             };
-            let end = old + advance;
+            let end = if s.looping {
+                old + advance
+            } else if span == 0. {
+                1.
+            } else {
+                (old + advance).min(1.)
+            };
             for &member in &group.members {
                 let seq = &sequences[member];
-                if weights[seq.node] > 0. {
-                    self.frames[member] = s.map_to(seq, end).rem_euclid(1.) * seq.len as f64;
+                let previous = self.states[member];
+                if weights[seq.node] <= 0. {
+                    self.states[member] = seq.inactive();
+                    continue;
                 }
+                let mapped = if member == id {
+                    end
+                } else {
+                    // Map the interval before wrapping. A one-shot follower must
+                    // never restart just because its leader crossed a seam.
+                    let from = s.map_to(seq, old);
+                    let to = s.map_to(seq, end);
+                    let start = if previous.active {
+                        previous.phase
+                    } else {
+                        from.rem_euclid(1.)
+                    };
+                    start + (to - from).max(0.)
+                };
+                let finished = !seq.looping && (mapped >= 1. || previous.finished || seq.len == 1);
+                let phase = if finished { 1. } else { mapped.rem_euclid(1.) };
+                self.states[member] = SequenceState {
+                    active: true,
+                    looping: seq.looping,
+                    leader: member == id,
+                    frame: phase * seq.span(),
+                    phase,
+                    finished,
+                    just_finished: finished && !previous.finished,
+                    loops_this_update: if seq.looping {
+                        mapped.floor() as u64
+                    } else {
+                        0
+                    },
+                };
             }
             self.groups[g] = Cursor {
                 leader,
-                phase: end.rem_euclid(1.),
+                phase: self.states[id].phase,
+            };
+            let entry = match prev {
+                None => Entry::Start,
+                Some(p) if p != id => Entry::Handoff,
+                _ => Entry::Continuing,
             };
             self.deliver(
                 g,
-                &graph.nodes[s.node],
-                &s.timeline,
-                match prev {
-                    None => Entry::Start,
-                    Some(old) if old != id => Entry::Handoff,
-                    _ => Entry::Continuing,
+                &graph.nodes[s.node].name,
+                s,
+                Interval {
+                    entry,
+                    old,
+                    end,
+                    advance,
                 },
-                old,
-                end,
             );
         }
     }
 
-    fn deliver(
-        &mut self,
-        g: usize,
-        node: &Node,
-        track: &Timeline,
-        entry: Entry,
-        old: f64,
-        end: f64,
-    ) {
-        for (i, event) in track.notifies.iter().enumerate() {
-            let mut notify = |kind, fraction| {
-                self.emit(&node.name, &event.name, kind, fraction);
-            };
+    fn deliver(&mut self, g: usize, node: &Arc<str>, seq: &Sequence, interval: Interval) {
+        let Interval {
+            entry,
+            old,
+            end,
+            advance,
+        } = interval;
+        for (i, event) in seq.timeline.notifies.iter().enumerate() {
             if entry == Entry::Start && event.end.is_none() && old == event.phase {
-                notify(NotifyKind::Instant, 0.);
+                self.emit(node, &event.name, NotifyKind::Instant, 0.);
             }
+            // A wrapping window in a non-looping override closes at the end.
+            let until = event.end.map(|e| {
+                if !seq.looping && e < event.phase {
+                    1.
+                } else {
+                    e
+                }
+            });
             let inside = |t: f64| {
-                event.end.is_some_and(|e| {
+                until.is_some_and(|e| {
                     if e > event.phase {
                         t >= event.phase && t < e
                     } else {
@@ -363,47 +466,68 @@ impl Clocks {
                 })
             };
             if entry != Entry::Continuing && inside(old) {
-                notify(NotifyKind::Begin, 0.);
+                self.emit(node, &event.name, NotifyKind::Begin, 0.);
             }
-            // Half-open interval (old,end]. Loop over actual crossings, including
-            // multiple wraps. Bound work for malformed deltas and report overflow.
-            for (phase, kind) in [
-                (
-                    Some(event.phase),
-                    if event.end.is_some() {
-                        NotifyKind::Begin
-                    } else {
-                        NotifyKind::Instant
-                    },
-                ),
-                (event.end, NotifyKind::End),
-            ] {
-                let Some(phase) = phase else { continue };
+            let begin = if until.is_some() {
+                NotifyKind::Begin
+            } else {
+                NotifyKind::Instant
+            };
+            for (phase, kind) in [(Some(event.phase), begin), (until, NotifyKind::End)] {
+                let Some(phase) = phase else {
+                    continue;
+                };
+                if !seq.looping && phase <= old {
+                    continue;
+                }
                 let first = phase + f64::from(phase <= old);
                 if first > end {
                     continue;
                 }
-                let count = ((end - first).floor() + 1.) as usize;
+                let count = if seq.looping {
+                    ((end - first).floor() + 1.) as usize
+                } else {
+                    1
+                };
                 let available = Self::MAX_EVENTS - self.events.len();
                 for cycle in 0..count.min(available) {
-                    let fraction = ((first + cycle as f64 - old) / (end - old)) as f32;
-                    self.emit(&node.name, &event.name, kind, fraction);
+                    // Use the whole submitted interval, not the clipped portion.
+                    let fraction = if advance == 0. {
+                        0.
+                    } else {
+                        ((first + cycle as f64 - old) / advance).clamp(0., 1.) as f32
+                    };
+                    self.emit(node, &event.name, kind, fraction);
                 }
                 self.dropped = self
                     .dropped
                     .saturating_add(count.saturating_sub(available) as u64);
             }
-            if event.end.is_some() {
+            if until.is_some() {
                 let existing = self.windows.iter().position(|w| (w.0, w.1) == (g, i));
-                if inside(end.rem_euclid(1.)) {
+                if inside(if seq.looping { end.rem_euclid(1.) } else { end }) {
                     if existing.is_none() {
-                        self.windows
-                            .push((g, i, node.name.clone(), event.name.clone()));
+                        self.windows.push((g, i, node.clone(), event.name.clone()));
                     }
                 } else if let Some(index) = existing {
                     self.windows.swap_remove(index);
                 }
             }
+        }
+    }
+}
+
+struct Interval {
+    entry: Entry,
+    old: f64,
+    end: f64,
+    advance: f64,
+}
+impl Sequence {
+    fn inactive(&self) -> SequenceState {
+        SequenceState {
+            looping: self.looping,
+            ..Default::default()
         }
     }
 }

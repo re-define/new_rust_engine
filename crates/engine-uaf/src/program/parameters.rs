@@ -36,6 +36,7 @@ pub(super) struct Layout {
     parameters: BTreeMap<String, usize>,
     defaults: Vec<Parameter>,
     events: BTreeMap<String, usize>,
+    sequences: BTreeMap<String, usize>,
 }
 
 impl Layout {
@@ -61,6 +62,15 @@ impl Layout {
         );
         Ok(index)
     }
+    pub fn add_sequence(&mut self, name: &str) {
+        self.sequences.insert(name.to_owned(), self.sequences.len());
+    }
+    pub fn sequence(&self, name: &str) -> Result<usize> {
+        self.sequences
+            .get(name)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("unknown sequence '{name}'"))
+    }
     pub fn event(&mut self, name: String) -> Result<usize> {
         ensure!(!name.trim().is_empty(), "empty event name");
         let index = self.events.len();
@@ -74,6 +84,7 @@ pub struct GraphInputs {
     pub(super) values: Vec<Parameter>,
     pub(super) events: Vec<bool>,
     pub(super) slots: Vec<super::slot::Request>,
+    pub(super) finished: Vec<bool>,
 }
 impl GraphInputs {
     pub fn get(&self, id: ParameterId) -> Option<Parameter> {
@@ -86,6 +97,8 @@ impl GraphInputs {
         if self.graph != graph.id {
             self.graph = graph.id;
             self.values.clone_from(&graph.layout.defaults);
+            self.finished.clear();
+            self.finished.resize(graph.sequences.len(), false);
             self.slots.clear();
             self.slots.resize(graph.slots, Default::default());
             self.events.clear();
