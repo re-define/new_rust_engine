@@ -24,9 +24,9 @@ flowchart TD
     W --> B
     B --> Q[SceneQuery 同步更新查询树]
     Q --> P[PreMovement 场景可主动查询]
-    P --> M[NpcMover 按固定步探测和消耗根运动]
+    P --> M[NpcMover 执行固定步、可选的逐步动画图和碰撞]
     M --> C[CharacterQueries 发布角色胶囊]
-    C --> A[Animation 与 EvaluateAnimation 选状态、求姿态与 IK]
+    C --> A[Animation 与 EvaluateAnimation 更新显示图或插值模拟结果]
     A --> H[PhysicalPose 与 BoneQueries 写入骨骼目标]
     H --> S[PhysicsSimulation 提交本批]
     S --> D[异步 Rapier 求解]
@@ -42,7 +42,7 @@ flowchart TD
 2. `PhysicsFeedback` 将动态体最近一次完成的位姿写进查询树，也按角色归并接触。`PhysicsWriteback` 更新 World。这里的 `PostPhysics` 指领取之后，尚未提交本帧。
 3. 流送和场景固定逻辑先运行。`PhysicsBindings` 提交这一帧已知的形状、目标、传送与删除。`QueryWorld::sync_inputs` 在游戏线程更新增量空间索引。角色作业只借用 `QueryView`，共享读取期间不会有其他作业修改查询树。
 4. `NpcMover` 读取各自固定步的运动学目标。并行角色互相看见的是本批开始时的一致代理。`CharacterQueries` 才统一发布新胶囊，避免遍历顺序改变结果。`Animation` 阶段可以读到这些胶囊。
-5. 根运动片段的时间由 `MoverSyncState.mode_time` 驱动。完整图按相同片段标识和相位采样一次原地姿态。经骨盆、脊柱和四肢修正后，`PhysicalPose` 对自由骨骼混合模拟，`BoneQueries` 再同步骨骼代理。
+5. 翻越轨迹由 `MoverSyncState.mode_time` 驱动。显式动作有独立的片段游标。固定步图读取同一步的回执，常规显示图读取最近的移动输出。经骨盆、脊柱和四肢修正后，`PhysicalPose` 对自由骨骼混合模拟，`BoneQueries` 再同步骨骼代理。
 6. `PhysicsSimulation` 把同一批编辑和 `StepPlan` 移入物理线程。一般模式继续处理挂点和提取。按 N 单步会在返回前收回刚刚提交的动态结果，已经运行过的角色与动画不会倒回重跑。
 
 | 观察点 | 普通帧 N | 单步返回时 |
@@ -52,6 +52,16 @@ flowchart TD
 | `MoverComponent::last_step_id` | 实际运行的最近一步，休眠或等碰撞资产时可能停留 | 已激活且就绪的角色推进一步 |
 
 `QueryStamp` 标记整棵树最后一次接受本帧输入的时间。树内不同类型的代理仍有各自的数据来源，尤其不能用它推断动态刚体已经解算到本步。图导出入口见[系统图](system-graphs.md)。
+
+### 一帧里有多步，动画怎样保持一致
+
+游戏逻辑发出本帧的移动意图。选择固定步动画的角色由 [运行时适配器](../crates/engine-runtime/src/runtime/movement/animation.rs) 在每个被 Mover 接纳的步号上调用一次场景的 `animation_step`。这里可以换动作、写图参数。上一个接触反馈批次已经完成的冲击结果会交给下一次图更新，等待期间遇到零步帧仍会保留。多个子步不会重复触发同一批的冲击。
+
+假定角色正朝一堵墙走，图提出前进 3 厘米，碰撞只允许通过 1 厘米。
+
+- 跟随模式先扫掠，用最终的位置、速度和支撑更新动画图，再执行求值。步态会收到实际减速。
+- 根运动模式先更新图以获取位移，再由 Mover 与玩法速度混合、扫掠。随后求值姿态，把这 1 厘米和图的提议分开保存。位于碰撞前的更新节点可在下一步读到前一步的结果。腾空、翻越或显式动作接管时，这条路径退回跟随。
+- 显示阶段只需要最近一对模拟结果。若同帧还补了两步，最早一步的通知依旧可以通过 `step_id` 找回。可在步与步之间用 `AgentView::checkpoint` 连同节点状态保存，再提供相同的查询世界、命令和冲击反馈复演。这个快照不回滚其他刚体、网络或 AI。详见[固定步回放测试](../crates/engine-runtime/src/runtime/movement/animation/tests.rs)。
 
 ### 为什么状态已切换，画面还没跟上
 
@@ -169,7 +179,7 @@ UE 让组件指定开始运行的 Tick 组，必要时再添加前置依赖，�
 | 部分动画确实要每步运行怎么办 | `X/MoverAnimNext/Source/MoverAnimNext/Private/UAFMoverGraphStep.cpp:61–75, 103–162` 的 `RunGraphStepOnce` 以图 ID 和 `ServerFrame` 检查已算结果，向绑定事件提供步长和起始状态，有姿态输出时随步结果一起传递 |
 | 显示端怎样避免一次更新混读两个版本 | 同目录 `UAFMoverOutputCache.cpp:70–107` 每次执行开始清缓存，按需读取移动输出。`UAFMoverInterpolatedPoseNode.cpp:30–64` 从该缓存取得有效姿态供显示节点使用 |
 
-本引擎的实现保留两组时间戳。翻越选择和根轨迹采样运行在移动步内，完整姿态图与接触修正仍由显示侧运行。远景角色可按重要性降频。详见[UE 动画调用链](unreal-animation.md)与 [Chaos 数据传递](unreal-physics.md)。
+本引擎同样把模拟结果与显示插值分开。[UAF 逐步执行](../crates/engine-uaf/src/program/simulation.rs) 按角色、图代次和模拟步号管理节点状态，运行在游戏侧的 Mover 任务中。Rapier 继续在物理线程解算刚体。默认人群仍由显示作业更新动作图，可以按重要性降低姿态求值频率。详见[UE 动画调用链](unreal-animation.md)与 [Chaos 数据传递](unreal-physics.md)。
 
 ## 怎样判断延迟来自哪里
 
