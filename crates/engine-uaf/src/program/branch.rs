@@ -40,13 +40,14 @@ impl Branch {
 }
 
 impl Route {
-    pub fn select(&mut self, target: usize, duration: f32) {
+    pub fn select(&mut self, target: usize, duration: f32, curve: super::BlendCurve) {
         if duration > 0. {
             // Capture all current contributions, including an interrupted fade.
             self.blend.source.clone_from(&self.weights);
             self.blend.target = target;
             self.blend.elapsed = 0.;
             self.blend.duration = duration;
+            self.blend.curve = curve;
         } else {
             self.blend.duration = 0.;
             self.weights.fill(0.);
@@ -62,11 +63,11 @@ impl Route {
         b.elapsed += dt;
         if b.elapsed >= b.duration {
             let target = b.target;
-            self.select(target, 0.);
+            self.select(target, 0., Default::default());
             return;
         }
         let t = b.elapsed / b.duration;
-        let t = t * t * (3. - 2. * t);
+        let t = b.curve.sample(t);
         for (w, source) in self.weights.iter_mut().zip(&b.source) {
             *w = source * (1. - t);
         }
@@ -107,4 +108,5 @@ pub(super) struct Transition {
     target: usize,
     elapsed: f32,
     duration: f32,
+    curve: super::BlendCurve,
 }

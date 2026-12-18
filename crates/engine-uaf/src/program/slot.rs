@@ -19,6 +19,7 @@ pub struct SlotSelection {
 pub(super) struct Request {
     target: usize,
     blend_s: f32,
+    curve: super::BlendCurve,
 }
 
 pub(super) struct Slot {
@@ -36,11 +37,13 @@ pub(super) struct Row {
 pub(super) struct Chooser {
     rows: Vec<Condition<usize>>,
     blend_s: f32,
+    curve: super::BlendCurve,
 }
 impl Chooser {
     pub fn compile(
         rows: Vec<Row>,
         blend_s: f32,
+        curve: super::BlendCurve,
         layout: &mut Layout,
         mut child: impl FnMut(&str) -> Result<usize>,
         inputs: &mut Vec<usize>,
@@ -56,7 +59,11 @@ impl Chooser {
                 row.when.bind(layout)
             })
             .collect::<Result<_>>()?;
-        Ok(Self { rows, blend_s })
+        Ok(Self {
+            rows,
+            blend_s,
+            curve,
+        })
     }
     pub fn update(&self, route: &mut Route, info: &TraitUpdate) {
         let elapsed = if info.newly_relevant {
@@ -74,6 +81,7 @@ impl Chooser {
             Request {
                 target,
                 blend_s: self.blend_s,
+                curve: self.curve,
             },
         );
     }
@@ -96,6 +104,7 @@ impl Route {
                 } else {
                     request.blend_s
                 },
+                request.curve,
             );
         } else {
             self.elapsed += dt;
@@ -132,6 +141,15 @@ impl EvaluationGraph {
         selection: SlotSelection,
         blend_s: f32,
     ) -> Result<()> {
+        self.select_slot_with_curve(actor, selection, blend_s, super::BlendCurve::Smooth)
+    }
+    pub fn select_slot_with_curve(
+        &self,
+        actor: &mut UafInstance,
+        selection: SlotSelection,
+        blend_s: f32,
+        curve: super::BlendCurve,
+    ) -> Result<()> {
         ensure!(
             selection.graph == self.id && blend_s.is_finite() && blend_s >= 0.,
             "foreign slot or invalid blend time"
@@ -141,6 +159,7 @@ impl EvaluationGraph {
         inputs.slots[selection.request] = Request {
             target: selection.target,
             blend_s,
+            curve,
         };
         Ok(())
     }

@@ -292,3 +292,58 @@ fn cancel_and_snap_do_not_start_discarded_requests_or_leave_paused_sources() {
     assert_eq!(a.notifies().len(), 1);
     assert_eq!(a.notifies()[0].layer, Some(id));
 }
+
+#[test]
+fn per_bone_durations_apply_to_bound_channels_and_survive_an_early_stop() {
+    use glam::Vec3;
+    use serde_json::json;
+    let mut data = interruption_graph();
+    data["channels"]["wrist"] = json!({"bone":"wrist_r","role":"translation","default":[0,0,0]});
+    let action = &mut data["nodes"][1]["actions"]["brace"];
+    action["graph"]["nodes"][0]["tracks"]["wrist"] = json!([[0.0, [1, 0, 0]]]);
+    action["blend"] = json!({"curve":"ease_in","bones":{"wrist_r":2.0,"elbow_r":0.5}});
+    action["blend_in_s"] = json!(0.2);
+    let mut bank = bank();
+    bank.set_evaluation_graph(data.to_string().as_bytes())
+        .unwrap();
+    let graph = bank.graph.evaluation();
+    let wrist = graph.channel::<Vec3>("wrist").unwrap();
+    let grip = graph.channel::<f32>("grip").unwrap();
+    let mut a = actor(&bank, 1);
+    let stack = TraitStack::default();
+    let mut ctx = context(&bank);
+    ctx.dt = 0.1;
+    let id = graph.push_layer(&mut a, "body", "brace").unwrap();
+    stack.tick(&ctx, &mut a);
+    stack.tick(&ctx, &mut a);
+    assert_eq!(grip.get(&a.current_pose), Some(0.25));
+    assert_eq!(wrist.get(&a.current_pose), Some(Vec3::X * 0.0625));
+    let layer = graph.layers(&a).next().unwrap();
+    assert!(
+        layer.instance.current_pose.rotations[7].abs_diff_eq(a.current_pose.rotations[7], 1e-6)
+    );
+    stack.tick(&ctx, &mut a);
+    assert_eq!(graph.layers(&a).next().unwrap().phase, LayerPhase::Entering);
+    assert_eq!(wrist.get(&a.current_pose), Some(Vec3::X * 0.25));
+    assert!(graph.stop_layer(&mut a, id));
+    stack.tick(&ctx, &mut a);
+    stack.tick(&ctx, &mut a);
+    assert_eq!(grip.get(&a.current_pose), Some(0.));
+    assert_eq!(wrist.get(&a.current_pose), Some(Vec3::X * 0.1875));
+    for _ in 0..2 {
+        stack.tick(&ctx, &mut a);
+    }
+    assert_eq!(wrist.get(&a.current_pose), Some(Vec3::ZERO));
+    assert_eq!(graph.layers(&a).count(), 0);
+    for bad in [
+        json!({"bones":{"missing":0.5}}),
+        json!({"curve":"unknown"}),
+        json!({"hip":0.}),
+    ] {
+        data["nodes"][1]["actions"]["brace"]["blend"] = bad;
+        assert!(
+            bank.set_evaluation_graph(data.to_string().as_bytes())
+                .is_err()
+        );
+    }
+}

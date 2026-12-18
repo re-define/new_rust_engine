@@ -15,6 +15,8 @@ pub(super) struct Spec {
     blend_in_s: f32,
     #[serde(default)]
     blend_out_s: f32,
+    #[serde(default)]
+    blend: blend::Spec,
     until: Option<String>,
 }
 
@@ -25,10 +27,17 @@ pub(super) struct Action {
     pub additive: bool,
     fade_in: f32,
     fade_out: f32,
+    pub profile: blend::Profile,
     until: Option<usize>,
 }
 impl Action {
-    pub fn compile(name: String, spec: Spec, mask: Mask, graph: EvaluationGraph) -> Result<Self> {
+    pub fn compile(
+        name: String,
+        spec: Spec,
+        mask: Mask,
+        graph: EvaluationGraph,
+        bones: &[String],
+    ) -> Result<Self> {
         ensure!(
             !name.trim().is_empty()
                 && [spec.blend_in_s, spec.blend_out_s]
@@ -43,7 +52,12 @@ impl Action {
                 "action {name} cannot finish on a looping player"
             );
         }
+        let profile = spec
+            .blend
+            .compile(bones)
+            .with_context(|| format!("action '{name}'"))?;
         Ok(Self {
+            profile,
             name: name.into(),
             graph,
             mask,
@@ -104,7 +118,7 @@ pub(super) struct Playing {
     retire: bool,
     stop: bool,
     elapsed: f32,
-    from: f32,
+    pub ramp: blend::Ramp,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -215,7 +229,7 @@ impl EvaluationGraph {
             retire: false,
             stop: false,
             elapsed: 0.,
-            from: 0.,
+            ramp: Default::default(),
         });
         Ok(id)
     }
@@ -297,10 +311,9 @@ impl Playing {
 
     fn advance(&mut self, spec: &Action, dt: f32) -> bool {
         if self.stop && self.phase != LayerPhase::Leaving {
-            if self.phase == LayerPhase::Queued || spec.fade_out <= 0. || self.weight <= 0. {
+            if self.phase == LayerPhase::Queued || spec.fade_out <= 0. || self.ramp.enter <= 0. {
                 return false;
             }
-            self.from = self.weight;
             self.elapsed = 0.;
             self.phase = LayerPhase::Leaving;
         }
@@ -312,21 +325,24 @@ impl Playing {
         match self.phase {
             LayerPhase::Entering => {
                 let duration = self.replacement.unwrap_or(spec.fade_in);
-                if self.elapsed >= duration {
-                    self.phase = LayerPhase::Playing;
-                    self.weight = 1.;
+                self.ramp.enter = if duration <= 0. {
+                    spec.profile.longest
                 } else {
-                    self.weight = self.elapsed / duration;
+                    (self.elapsed / duration).min(spec.profile.longest)
+                };
+                if self.ramp.enter >= spec.profile.longest {
+                    self.phase = LayerPhase::Playing;
                 }
             }
             LayerPhase::Leaving => {
-                if self.elapsed >= spec.fade_out {
+                self.ramp.leave = self.elapsed / spec.fade_out;
+                if self.ramp.leave >= spec.profile.longest {
                     return false;
                 }
-                self.weight = self.from * (1. - self.elapsed / spec.fade_out);
             }
             _ => {}
         }
+        self.weight = spec.profile.alpha(self.ramp, 1.);
         true
     }
 }

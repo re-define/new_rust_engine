@@ -209,3 +209,38 @@ fn documented_state_graph_selects_sequence_and_returns_to_locomotion() {
     assert_eq!(a.active_states("behaviour")[1].state.as_ref(), "patrol");
     assert!(!a.last_update.locomotion_background);
 }
+
+#[test]
+fn transition_curves_share_endpoints_and_control_the_vm_inputs() {
+    use BlendCurve::*;
+    for curve in [Linear, Smooth, Smoother, EaseIn, EaseOut, Sine] {
+        assert_eq!(curve.sample(-0.1), 0.);
+        assert_eq!(curve.sample(1.1), 1.);
+        let mut previous = 0.;
+        for i in 0..101 {
+            let weight = curve.sample(i as f32 / 100.);
+            assert!(weight >= previous);
+            previous = weight;
+        }
+    }
+    let mut description = machine();
+    description["nodes"][4]["transitions"][0]["curve"] = serde_json::json!("ease_out");
+    let mut bank = bank();
+    bank.set_evaluation_graph(description.to_string().as_bytes())
+        .unwrap();
+    let graph = bank.graph.evaluation();
+    let stack = TraitStack::default();
+    let mut ctx = context(&bank);
+    ctx.dt = 0.5;
+    ctx.physics.velocity.x = 1.;
+    let mut a = actor(&bank, 3);
+    graph
+        .set_parameter(
+            &mut a,
+            graph.parameter("armed").unwrap(),
+            Parameter::Bool(true),
+        )
+        .unwrap();
+    stack.tick(&ctx, &mut a);
+    assert_eq!(a.program.routes[0].weights, [0.25, 0.75, 0.]);
+}

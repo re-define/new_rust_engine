@@ -262,8 +262,7 @@ impl PoseValues {
     pub(crate) fn interpolate(
         &mut self,
         from: &Self,
-        weight: f32,
-        mask: Option<&[f32]>,
+        weight: impl Fn(Option<usize>) -> f32,
         additive: bool,
     ) {
         let Some(layout) = self.layout.as_ref() else {
@@ -278,9 +277,7 @@ impl PoseValues {
         let layout = layout.clone();
         let a = from.read(&layout);
         for (i, b) in self.write().iter_mut().enumerate() {
-            let alpha = layout.masks[i]
-                .zip(mask)
-                .map_or(weight, |(joint, m)| weight * m[joint]);
+            let alpha = weight(layout.masks[i]);
             *b = if additive {
                 match (a[i], *b, layout.defaults[i]) {
                     (Value::Float(base), Value::Float(delta), Value::Float(reference)) => {

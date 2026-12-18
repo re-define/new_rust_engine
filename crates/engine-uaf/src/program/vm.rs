@@ -137,7 +137,7 @@ impl EvaluationVm {
                 } if inst.program.layers.as_ref().is_some_and(|s| {
                     s.entries
                         .iter()
-                        .any(|p| p.id.stack == slot && p.weight > 0.)
+                        .any(|p| p.id.stack == slot && p.ramp.enter > 0.)
                 }) =>
                 {
                     self.pending.push(Work::Run(Task::Layers(slot)));
@@ -272,7 +272,7 @@ impl EvaluationVm {
                     depth -= 1;
                     let a = &self.stack[depth];
                     let b = &mut inst.current_pose;
-                    combine(graph, ctx.bank, a, b, w, mask, additive);
+                    combine(graph, ctx.bank, a, b, WeightMap::Uniform(w), mask, additive);
                 }
                 Task::Layers(slot) => {
                     let Some(layers) = inst.program.layers.as_mut() else {
@@ -290,7 +290,7 @@ impl EvaluationVm {
                         pose_slot(&mut self.stack, depth + 1, bones).copy_from(&inst.current_pose);
                     }
                     for entry in &mut layers.entries {
-                        if entry.id.stack != slot || entry.weight <= 0. {
+                        if entry.id.stack != slot || entry.ramp.enter <= 0. {
                             continue;
                         }
                         let spec = &graph.stacks[slot].actions[entry.action];
@@ -309,7 +309,7 @@ impl EvaluationVm {
                                 ctx.bank,
                                 &base[0],
                                 &mut dst[depth],
-                                1.,
+                                WeightMap::Uniform(1.),
                                 spec.mask,
                                 spec.additive,
                             );
@@ -323,7 +323,11 @@ impl EvaluationVm {
                             ctx.bank,
                             &inst.current_pose,
                             target,
-                            entry.weight,
+                            if spec.profile.uniform() {
+                                WeightMap::Uniform(entry.weight)
+                            } else {
+                                WeightMap::Profile(&spec.profile, entry.ramp)
+                            },
                             mask,
                             additive,
                         );
@@ -343,12 +347,17 @@ impl EvaluationVm {
     }
 }
 
+enum WeightMap<'a> {
+    Uniform(f32),
+    Profile(&'a blend::Profile, blend::Ramp),
+}
+
 fn combine(
     graph: &EvaluationGraph,
     bank: &crate::MotionBank,
     a: &CompactPose,
     b: &mut CompactPose,
-    w: f32,
+    map: WeightMap,
     mask: Mask,
     additive: bool,
 ) {
@@ -357,15 +366,27 @@ fn combine(
         Mask::UpperBody => (0., Some(&bank.upper_body_mask.weights)),
         Mask::Named(i) => (graph.masks[i].hip, Some(&graph.masks[i].weights)),
     };
-    b.values
-        .interpolate(&a.values, w, weights.map(Vec::as_slice), additive);
+    let alpha = |bone: Option<usize>| {
+        let factor = match map {
+            WeightMap::Uniform(w) => w,
+            WeightMap::Profile(profile, time) => {
+                bone.map_or_else(|| profile.alpha(time, 1.), |i| profile.joint(time, i))
+            }
+        };
+        factor * bone.zip(weights).map_or(1., |(i, m)| m[i])
+    };
+    let w = match map {
+        WeightMap::Uniform(w) => w,
+        WeightMap::Profile(profile, time) => profile.hip(time),
+    };
+    b.values.interpolate(&a.values, alpha, additive);
     b.hip = if additive {
         a.hip + b.hip * (w * hip)
     } else {
         a.hip.lerp(b.hip, w * hip)
     };
     for (i, (from, to)) in a.rotations.iter().zip(&mut b.rotations).enumerate() {
-        let alpha = weights.map_or(w, |m| w * m[i]);
+        let alpha = alpha(Some(i));
         *to = if alpha <= 0. {
             *from
         } else if additive {

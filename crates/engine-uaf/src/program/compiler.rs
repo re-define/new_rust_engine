@@ -80,6 +80,8 @@ enum Definition {
         rows: Vec<slot::Row>,
         #[serde(default)]
         blend_s: f32,
+        #[serde(default)]
+        curve: BlendCurve,
     },
     Mover {
         input: String,
@@ -355,11 +357,13 @@ impl EvaluationGraph {
                     fallback,
                     rows,
                     blend_s,
+                    curve,
                 } => {
                     let mut inputs = vec![child(&fallback)?];
                     let driver = Driver::Chooser(slot::Chooser::compile(
                         rows,
                         blend_s,
+                        curve,
                         &mut layout,
                         child,
                         &mut inputs,
@@ -512,7 +516,8 @@ impl EvaluationGraph {
                                 Some(&schema),
                             )
                             .with_context(|| format!("stack {} action {name}", node.id))?;
-                            compiled.push(dynamic::Action::compile(name, spec, mask, graph)?);
+                            compiled
+                                .push(dynamic::Action::compile(name, spec, mask, graph, bones)?);
                         }
                         let slot = stacks.len();
                         stacks.push(dynamic::Stack {

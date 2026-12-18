@@ -221,7 +221,7 @@ fn display_pose<'a>(
         blended.values.clone_from(&current.values);
         blended
             .values
-            .interpolate(&previous.values, alpha, None, false);
+            .interpolate(&previous.values, |_| alpha, false);
         if let Some(plan) = lod {
             let from = &previous.rotations;
             let to = &current.rotations;

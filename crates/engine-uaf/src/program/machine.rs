@@ -29,12 +29,15 @@ pub(super) struct EdgeSpec {
     priority: i32,
     #[serde(default)]
     blend_s: f32,
+    #[serde(default)]
+    curve: super::BlendCurve,
 }
 struct Edge {
     target: usize,
     when: Condition<usize>,
     priority: i32,
     blend_s: f32,
+    curve: super::BlendCurve,
 }
 struct State {
     name: Arc<str>,
@@ -130,6 +133,7 @@ impl Machine {
                 when: e.when.bind(layout)?,
                 priority: e.priority,
                 blend_s: e.blend_s,
+                curve: e.curve,
             };
             if e.from == "*" {
                 global.push(edge);
@@ -180,7 +184,14 @@ impl Machine {
         winner
     }
 
-    fn enter(&self, route: &mut Route, target: usize, blend: f32, changes: &mut Vec<StateChange>) {
+    fn enter(
+        &self,
+        route: &mut Route,
+        target: usize,
+        blend: f32,
+        curve: super::BlendCurve,
+        changes: &mut Vec<StateChange>,
+    ) {
         let dest = &self.states[target];
         let path = &mut route.path;
         let shared = path
@@ -204,7 +215,7 @@ impl Machine {
                 elapsed_s: 0.,
             });
         }
-        route.select(dest.input.expect("resolved leaf"), blend);
+        route.select(dest.input.expect("resolved leaf"), blend, curve);
     }
 
     pub fn update(&self, route: &mut Route, info: &TraitUpdate, changes: &mut Vec<StateChange>) {
@@ -213,10 +224,10 @@ impl Machine {
             s.elapsed_s += dt;
         }
         if route.path.0.is_empty() {
-            self.enter(route, self.entry, 0., changes);
+            self.enter(route, self.entry, 0., Default::default(), changes);
         }
         if let Some(edge) = self.transition(&route.path.0, info) {
-            self.enter(route, edge.target, edge.blend_s, changes);
+            self.enter(route, edge.target, edge.blend_s, edge.curve, changes);
         }
         route.advance(dt);
     }

@@ -1,4 +1,6 @@
 //! Shared graph, actor-local update state and worker-local, read-only-in-time pose VM.
+mod blend;
+pub use blend::BlendCurve;
 mod branch;
 mod dynamic;
 pub use dynamic::{LayerId, LayerPhase, LayerView};
