@@ -60,13 +60,19 @@ def save(path, doc):
     path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf8")
 
 
-def stage(assets, output):
+def prepare(assets, output):
     source = assets / "afterlight/dispatch"
     target = output / "afterlight/dispatch"
-    if assets.resolve() == output.resolve() or target.resolve() == source.resolve():
+    if (
+        assets.resolve() in (output.resolve(), *output.resolve().parents)
+        or target.resolve() == source.resolve()
+        or source.resolve() in target.resolve().parents
+    ):
         raise ValueError("Choose a separate staged asset directory")
     if not output.exists():
         shutil.copytree(assets, output)
+    if not (target / "poses.bin").is_file():
+        raise ValueError("Choose a fresh path or an existing staged asset copy")
     # A new directory for the action library keeps the locomotion bytes intact.
     manifest = json.loads((source / "bank.json").read_text(encoding="utf8"))
     lib = target / "signals"
@@ -106,11 +112,24 @@ def stage(assets, output):
             ],
         },
     )
-    nodes = [
+    return target, manifest, names
+
+
+def locomotion():
+    return [
         {"id": "stride", "op": "motion_match", "footsteps": ["foot_r", "foot_l"]},
         {"id": "smooth", "op": "inertialize", "input": "stride"},
         {"id": "base", "op": "foot_ik", "input": "smooth"},
     ]
+
+
+def stage(assets, output):
+    if (output / "afterlight/dispatch/review.json").exists():
+        raise ValueError(
+            "Choose a preview directory separate from the performance demo"
+        )
+    target, _, names = prepare(assets, output)
+    nodes = locomotion()
     masks = {}
     for name in names:
         masks[name] = {"bones": dict.fromkeys(gesture(name, 0), 1)}

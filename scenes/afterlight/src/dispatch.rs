@@ -1,5 +1,7 @@
 //! Optional activity on the market pavement. The artist owns the clear
-//! corridors. The controller supplies intent, never animation or transforms.
+//! corridors. The default controller supplies intent. A staged review can
+//! also queue actions on an actor-local animation graph.
+mod review;
 use super::{Inventory, library, yup};
 use anyhow::{Context, Result, ensure};
 use engine_assets::ColliderShape;
@@ -119,6 +121,7 @@ pub(super) fn install(
         "motion bank differs from Pico skin"
     );
     builder.set_locomotion_for_skeleton(rig, bank.clone(), TraitStack::default());
+    let mut review = review::Review::load(root)?;
     for (i, route) in paths.iter().take(count).enumerate() {
         let a = yup(route.a).as_dvec3();
         let b = yup(route.b).as_dvec3();
@@ -130,7 +133,13 @@ pub(super) fn install(
         let yaw = Quat::from_rotation_y(delta.x.atan2(delta.z) as f32);
         pavement(builder, a, b, yaw)?;
         let phase = (0.28 + i as f64 * 0.61803398875).fract();
-        let home = a.lerp(b, 0.10 + 0.8 * phase);
+        let script = review.take();
+        let home = a.lerp(
+            b,
+            script
+                .as_ref()
+                .map_or(0.10 + 0.8 * phase, |recording| recording.start),
+        );
         let mut owner = None;
         for part in &model.parts {
             let row = EntitySpawnDesc {
@@ -167,7 +176,7 @@ pub(super) fn install(
         let mut mover = MoverComponent::new(entity, home, yaw);
         mover.capsule_radius = 0.34;
         mover.capsule_half_height = 0.45;
-        builder.add_agent(NpcAgent {
+        let mut agent = NpcAgent {
             entity,
             mover,
             mesh_root_rot: Quat::IDENTITY,
@@ -179,7 +188,11 @@ pub(super) fn install(
                 wait: 0.,
                 speed: 0.89 + 0.32 * phase as f32,
             }),
-        });
+        };
+        if let Some(review) = script {
+            review.install(&mut agent, &bank, yaw * Vec3::Z)?;
+        }
+        builder.add_agent(agent);
     }
     Ok(())
 }
