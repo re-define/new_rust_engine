@@ -3,6 +3,8 @@ mod transition;
 pub use transition::BlendMethod;
 mod blend;
 pub use blend::BlendCurve;
+mod simulation;
+pub use simulation::{GraphDrive, GraphResult, SimulationState, StepRig};
 mod branch;
 mod dynamic;
 pub use dynamic::{LayerId, LayerPhase, LayerView};
@@ -224,6 +226,7 @@ impl UafInstance {
     /// graph generation. Never splice handles from two graph layouts.
     pub fn can_restore(&self, other: &Self) -> bool {
         self.entity == other.entity
+            && self.simulation.is_some() == other.simulation.is_some()
             && self.program.graph_id == other.program.graph_id
             && self.current_pose.rotations.len() == other.current_pose.rotations.len()
     }
@@ -231,9 +234,11 @@ impl UafInstance {
     pub fn notify_serial(&self) -> u64 {
         self.program.clocks.serial
     }
-    /// Events belong to the last Update, including updates without pose evaluation.
+    /// Last Update in display mode, or all admitted steps in this simulation frame.
     pub fn notifies(&self) -> &[AnimationNotify] {
-        &self.program.clocks.events
+        self.simulation
+            .as_ref()
+            .map_or(&self.program.clocks.events, |s| &s.events)
     }
     pub fn dropped_notifies(&self) -> u64 {
         self.program.clocks.dropped

@@ -111,7 +111,7 @@ fn skin_palette(
 /// Pose updates can run at a lower frequency than presentation. Keep the real
 /// elapsed time and distribute the first deadline across the crowd.
 #[derive(Default, Clone, Debug)]
-pub(super) struct PoseCadence {
+pub(crate) struct PoseCadence {
     pub(super) interval: f32,
     elapsed: f32,
     sample_span: f32,
@@ -198,12 +198,7 @@ pub(super) fn evaluate(
 pub fn evaluate_pose_jobs(pool: &WorkerPool, jobs: &mut [PoseJob<'_>]) -> usize {
     let grain = jobs.len().div_ceil(pool.total_slots() * 2).max(4);
     pool.count_chunks_mut(jobs, grain, |batch| {
-        WORKER.with_borrow_mut(|worker| {
-            batch
-                .iter_mut()
-                .map(|job| usize::from(worker.run(job)))
-                .sum()
-        })
+        WORKER.with_borrow_mut(|worker| batch.iter_mut().map(|job| worker.run(job)).sum())
     })
 }
 
@@ -298,8 +293,7 @@ impl UafInstance {
 }
 
 impl PoseWorker {
-    /// Returns whether this frame required a new evaluated pose.
-    fn run(&mut self, task: &mut PoseJob<'_>) -> bool {
+    fn advance_display(&mut self, task: &mut PoseJob<'_>) -> (usize, f32) {
         let inst = &mut *task.instance;
         let count = task.skeleton.joint_names.len();
         let resized = inst.palette.len() != count;
@@ -340,6 +334,16 @@ impl PoseWorker {
             };
             self.vm.evaluate(task.stack, &eval, inst);
         }
+        (usize::from(step.is_some()), alpha)
+    }
+    fn run(&mut self, task: &mut PoseJob<'_>) -> usize {
+        let (evaluations, alpha) = if let Some(state) = task.instance.simulation() {
+            (state.steps_this_frame(), state.display_alpha())
+        } else {
+            self.advance_display(task)
+        };
+        let inst = &mut *task.instance;
+        let count = task.skeleton.joint_names.len();
         let plan = task
             .binding
             .lod
@@ -360,42 +364,123 @@ impl PoseWorker {
             alpha,
             lod,
         );
-        let global = &mut self.model;
-        global.resize(count, Mat4::IDENTITY);
-        inst.palette.resize(count, Mat4::IDENTITY);
-        forward_kinematics(task.skeleton, task.binding, pose, global, lod);
-        let mount = task.ctx.world_rot.inverse() * task.ctx.mesh_to_world;
-        if stage == PoseStage::Evaluated {
-            inst.history.record(task.ctx.dt, mount, global);
+        let mut anchors = inst.foot_lock_world;
+        let simulated = inst.simulation.is_some();
+        let model = &mut self.model;
+        model.resize(count, Mat4::IDENTITY);
+        let rig = crate::StepRig {
+            skeleton: task.skeleton,
+            binding: task.binding,
+        };
+        inst.contacts = PoseAssembly {
+            ctx: &task.ctx,
+            rig,
+            pose,
+            lod,
+            locks: &mut anchors,
+            blend: inst.foot_lock_blend,
+            history: (!simulated).then_some(&mut inst.history),
         }
-        let gates = pose.values.contact_weights();
-        let rig = lod.map_or(&task.binding.full_body, |p| &p.rig);
-        inst.contacts = match (&task.ctx.physics.traversal, rig) {
+        .solve(model);
+        if !simulated {
+            inst.foot_lock_world = anchors;
+        }
+        inst.palette.resize(count, Mat4::IDENTITY);
+        skin_palette(task.skeleton, model, &mut inst.palette, lod);
+        evaluations
+    }
+}
+
+/// One solve for the current simulation pose (when history/IK needs it) or
+/// for the interpolated display pose. Only the owner of time mutates anchors.
+struct PoseAssembly<'a> {
+    ctx: &'a UafEvalContext<'a>,
+    rig: crate::StepRig<'a>,
+    pose: &'a CompactPose,
+    lod: Option<&'a JointPlan>,
+    locks: &'a mut [Option<glam::DVec3>; 2],
+    blend: [f32; 2],
+    history: Option<&'a mut crate::PoseHistory>,
+}
+impl PoseAssembly<'_> {
+    fn solve(mut self, global: &mut [Mat4]) -> crate::ContactReport {
+        let ctx = self.ctx;
+        forward_kinematics(
+            self.rig.skeleton,
+            self.rig.binding,
+            self.pose,
+            global,
+            self.lod,
+        );
+        let mount = ctx.world_rot.inverse() * ctx.mesh_to_world;
+        let stage = ctx.bank.graph.evaluation().history;
+        if stage == PoseStage::Evaluated
+            && let Some(history) = self.history.as_mut()
+        {
+            history.record(ctx.dt, mount, global);
+        }
+        let gates = self.pose.values.contact_weights();
+        let rig = self.lod.map_or(&self.rig.binding.full_body, |p| &p.rig);
+        let contacts = match (&ctx.physics.traversal, rig) {
             (Some(action), Some(rig)) => {
-                let weights = task.ctx.bank.graph.contact_weights(action);
+                let weights = ctx.bank.graph.contact_weights(action);
                 rig.solve(
                     global,
                     action,
                     std::array::from_fn(|i| weights[i] * gates[i]),
                 )
             }
-            (None, Some(rig)) if inst.foot_lock_blend != [0.; 2] => {
+            (None, Some(rig)) if self.blend != [0.; 2] => {
                 rig.plant_feet(
                     global,
-                    task.ctx.world_pos,
-                    task.ctx.mesh_to_world,
-                    task.ctx.world_rot * glam::Vec3::Z,
-                    &mut inst.foot_lock_world,
-                    std::array::from_fn(|i| inst.foot_lock_blend[i] * gates[i + 2]),
+                    ctx.world_pos,
+                    ctx.mesh_to_world,
+                    ctx.world_rot * glam::Vec3::Z,
+                    self.locks,
+                    std::array::from_fn(|i| self.blend[i] * gates[i + 2]),
                 );
                 Default::default()
             }
             _ => Default::default(),
         };
-        if stage != PoseStage::Evaluated {
-            inst.history.record(task.ctx.dt, mount, global);
+        if stage != PoseStage::Evaluated
+            && let Some(history) = self.history
+        {
+            history.record(ctx.dt, mount, global);
         }
-        skin_palette(task.skeleton, global, &mut inst.palette, lod);
-        step.is_some()
+        contacts
     }
+}
+
+pub(crate) fn evaluate_simulation(
+    stack: &TraitStack,
+    ctx: &UafEvalContext,
+    inst: &mut UafInstance,
+    rig: Option<crate::StepRig>,
+) {
+    WORKER.with_borrow_mut(|worker| {
+        worker.vm.evaluate(stack, ctx, inst);
+        let Some(rig) = rig else {
+            return;
+        };
+        if inst.history.scope() == crate::HistoryScope::Disabled
+            && inst.foot_lock_blend == [0.; 2]
+            && ctx.physics.traversal.is_none()
+        {
+            return;
+        }
+        let model = &mut worker.model;
+        model.resize(rig.skeleton.joint_names.len(), Mat4::IDENTITY);
+        // Fixed history is independent of display LOD and consumer order.
+        inst.contacts = PoseAssembly {
+            ctx,
+            rig,
+            pose: &inst.current_pose,
+            lod: None,
+            locks: &mut inst.foot_lock_world,
+            blend: inst.foot_lock_blend,
+            history: Some(&mut inst.history),
+        }
+        .solve(model);
+    });
 }

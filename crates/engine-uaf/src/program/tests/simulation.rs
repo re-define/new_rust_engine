@@ -1,0 +1,190 @@
+use super::*;
+use engine_core::time::{EngineClock, FIXED_DT, FrameInput};
+use glam::Vec3;
+use serde_json::json;
+
+struct TickCount;
+impl AnimationTrait for TickCount {
+    type State = u32;
+    fn pre_update(&self, info: &TraitUpdate, ticks: &mut u32) {
+        assert_eq!(info.ctx.dt, FIXED_DT);
+        *ticks += 1;
+    }
+    fn evaluate(&self, _: &UafEvalContext, ticks: &u32, _: TraitView, pose: &mut CompactPose) {
+        pose.hip.x = *ticks as f32 * 0.001;
+    }
+}
+
+fn rigged_bank() -> MotionBank {
+    let mut bank = bank();
+    let mut registry = TraitRegistry::default();
+    registry
+        .register_node("count", |(): (), _| Ok(TickCount))
+        .unwrap();
+    let mut description = dynamic::interruption_graph();
+    description["nodes"][1]["traits"] = json!([{"name":"count"}]);
+    description["nodes"][1]["actions"]["brace"]["blend"] = json!({"method":"inertial"});
+    bank.set_graph_with_registry(description.to_string().as_bytes(), &registry)
+        .unwrap();
+    bank
+}
+
+#[test]
+fn display_cadence_cannot_advance_nodes_duplicate_events_or_change_fixed_history() {
+    let bank = rigged_bank();
+    let skeleton = lod::hierarchy(&bank);
+    let binding = SkeletonBankBinding::build(&skeleton, &bank);
+    let rig = Some(StepRig {
+        skeleton: &skeleton,
+        binding: &binding,
+    });
+    let pool = WorkerPool::new("step", 2);
+    let stack = TraitStack::default();
+    let graph = bank.graph.evaluation();
+    let run = |fps| {
+        let mut clock = EngineClock::default();
+        let mut a = actor(&bank, 12);
+        a.enable_simulation(GraphDrive::FollowMover);
+        let mut events = Vec::new();
+        let mut rows = Vec::new();
+        for _ in 0..fps {
+            let time = clock.advance(FrameInput::offline(fps).unwrap());
+            a.begin_simulation_frame(time.steps.alpha, false);
+            let mut ctx = context(&bank);
+            ctx.dt = 1. / fps as f32;
+            for id in time.steps.ids() {
+                match id {
+                    3 | 4 => {
+                        graph.push_layer(&mut a, "body", "lift").unwrap();
+                    }
+                    10 => {
+                        graph.transition_to(&mut a, "body", "reach", 0.4).unwrap();
+                    }
+                    16 => {
+                        graph.transition_to(&mut a, "body", "brace", 0.3).unwrap();
+                    }
+                    _ => {}
+                }
+                ctx.world_pos.z = id as f64 * 0.025;
+                let root = stack.update_step(id, &ctx, &mut a, rig).unwrap();
+                assert!(stack.update_step(id, &ctx, &mut a, rig).is_none());
+                assert!(root.translation.z > 0.);
+                let accepted = RootMotionDelta {
+                    translation: Vec3::Z * 0.025,
+                    yaw_delta: 0.,
+                };
+                assert!(!stack.evaluate_step(id + 1, &ctx, &mut a, rig, accepted));
+                assert!(stack.evaluate_step(id, &ctx, &mut a, rig, accepted));
+                assert!(!stack.evaluate_step(id, &ctx, &mut a, rig, accepted));
+                assert_eq!(a.current_pose.hip.x, id as f32 * 0.001);
+                assert_eq!(
+                    a.simulation()
+                        .unwrap()
+                        .latest()
+                        .unwrap()
+                        .accepted
+                        .translation,
+                    accepted.translation
+                );
+                assert_eq!(a.last_evaluation.revision, id);
+                assert!(stack.update_step(id, &ctx, &mut a, rig).is_none());
+                rows.push((
+                    a.current_pose.rotations.clone(),
+                    a.history.foot_features(false),
+                    a.decision,
+                    a.last_update.revision,
+                ));
+            }
+            let before = (
+                a.notify_serial(),
+                a.last_update.revision,
+                a.history.foot_features(false),
+            );
+            let mut jobs = [PoseJob {
+                instance: &mut a,
+                skeleton: &skeleton,
+                binding: &binding,
+                stack: &stack,
+                interval: 1. / 15.,
+                reset: false,
+                ctx,
+            }];
+            assert_eq!(
+                evaluate_pose_jobs(&pool, &mut jobs),
+                time.steps.count as usize
+            );
+            assert_eq!(
+                before,
+                (
+                    a.notify_serial(),
+                    a.last_update.revision,
+                    a.history.foot_features(false)
+                )
+            );
+            if time.steps.count == 0 {
+                assert!(a.notifies().is_empty());
+            }
+            events.extend_from_slice(a.notifies());
+            assert!(a.palette.iter().all(Mat4::is_finite));
+        }
+        assert_eq!(rows.len(), 60);
+        assert!(rows.last().unwrap().1.is_some());
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].step_id, Some(3));
+        assert_eq!(events[1].step_id, Some(4));
+        assert_eq!(events[2].step_id, Some(18));
+        assert!(events.windows(2).all(|e| e[0].serial + 1 == e[1].serial));
+        (events, rows)
+    };
+    let reference = run(60);
+    for fps in [10, 30, 120, 144] {
+        let other = run(fps);
+        assert_eq!(other.0, reference.0);
+        for (i, (a, b)) in reference.1.iter().zip(other.1).enumerate() {
+            assert_eq!(a, &b, "fps={fps} step={i}");
+        }
+    }
+}
+
+#[test]
+fn cloned_nodes_and_an_interrupted_stack_replay_without_rebuilding_the_graph() {
+    let bank = rigged_bank();
+    let stack = TraitStack::default();
+    let graph = bank.graph.evaluation();
+    let mut ctx = context(&bank);
+    ctx.dt = 0.5;
+    let step = |id: u64, a: &mut UafInstance| {
+        a.begin_simulation_frame(0.25, false);
+        let root = stack.update_step(id, &ctx, a, None).unwrap();
+        assert!(stack.evaluate_step(id, &ctx, a, None, root));
+    };
+    let mut a = actor(&bank, 7);
+    a.enable_simulation(GraphDrive::RootMotion {
+        mix: engine_core::motion::MotionMix::Override,
+        drive_facing: false,
+    });
+    graph.push_layer(&mut a, "body", "lift").unwrap();
+    step(1, &mut a);
+    graph.transition_to(&mut a, "body", "brace", 0.2).unwrap();
+    step(2, &mut a);
+    let mut restored = a.clone();
+    assert!(a.can_restore(&restored));
+    for id in 3..20 {
+        step(id, &mut a);
+        step(id, &mut restored);
+        assert_eq!(a.notifies(), restored.notifies());
+        assert_eq!(a.current_pose.hip, restored.current_pose.hip);
+        assert_eq!(a.current_pose.rotations, restored.current_pose.rotations);
+    }
+    assert_eq!(a.simulation().unwrap().display_alpha(), 0.25);
+    step(52, &mut a);
+    assert_eq!(a.simulation().unwrap().display_alpha(), 1.);
+    assert_eq!(a.current_pose.rotations, a.prev_pose.rotations);
+    stack.tick(&ctx, &mut a);
+    assert_eq!(a.last_update.revision, 20);
+    a.disable_simulation();
+    assert!(!a.can_restore(&restored));
+    ctx.dt = FIXED_DT;
+    stack.tick(&ctx, &mut a);
+    assert_eq!(a.last_update.revision, 21);
+}

@@ -15,6 +15,8 @@ pub enum NotifyKind {
 pub struct AnimationNotify {
     /// Actor-local delivery order, assigned after sorting all sources.
     pub serial: u64,
+    /// Fixed simulation tick, or None for a presentation-only graph.
+    pub step_id: Option<u64>,
     /// Outer owned layer, for disambiguating repeated graph instances.
     pub layer: Option<super::LayerId>,
     pub node: Arc<str>,
@@ -256,6 +258,7 @@ impl Clocks {
         if self.events.len() < Self::MAX_EVENTS {
             self.events.push(AnimationNotify {
                 serial: 0,
+                step_id: None,
                 layer: None,
                 node: node.clone(),
                 name: name.clone(),

@@ -1,7 +1,7 @@
 use super::*;
 use glam::Vec3;
 
-fn hierarchy(bank: &MotionBank) -> SkeletonAsset {
+pub(super) fn hierarchy(bank: &MotionBank) -> SkeletonAsset {
     // Root, torso/head, two arms and two legs. Deliberately omit the head and
     // toes from one skin. Contact chains must remain exact without the tips
     // appearing in the mesh weights.

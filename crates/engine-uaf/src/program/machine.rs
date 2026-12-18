@@ -268,7 +268,9 @@ impl ActivePath {
 impl UafInstance {
     /// Last update's enter/exit events, including deactivation and graph replacement.
     pub fn state_changes(&self) -> &[StateChange] {
-        &self.program.changes
+        self.simulation
+            .as_ref()
+            .map_or(&self.program.changes, |s| &s.changes)
     }
     /// Active hierarchy, from root to leaf. Empty if the machine is irrelevant.
     pub fn active_states(&self, machine: &str) -> &[ActiveState] {

@@ -1,7 +1,7 @@
 //! Per-actor state and policies shared by serial and parallel animation entry points.
 mod matching;
 mod modifiers;
-mod presentation;
+pub(crate) mod presentation;
 #[cfg(test)]
 mod tests;
 
@@ -125,7 +125,8 @@ pub struct UafInstance {
     pub last_update: crate::UpdateStats,
     pub history: crate::PoseHistory,
     pub(crate) program: crate::program::ProgramState,
-    cadence: PoseCadence,
+    pub(crate) simulation: Option<Box<crate::SimulationState>>,
+    pub(crate) cadence: PoseCadence,
 }
 
 impl UafInstance {
@@ -172,6 +173,7 @@ impl UafInstance {
             last_update: Default::default(),
             history: Default::default(),
             program: Default::default(),
+            simulation: None,
             cadence: PoseCadence::default(),
         }
     }
@@ -202,7 +204,7 @@ impl TraitStack {
 
     /// Advance state and events once per simulation frame, even at reduced pose rates.
     pub fn update(&self, ctx: &UafEvalContext, inst: &mut UafInstance) -> bool {
-        ctx.bank.graph.evaluation().update(self, ctx, inst)
+        inst.simulation.is_none() && ctx.bank.graph.evaluation().update(self, ctx, inst)
     }
 
     pub fn tick(&self, ctx: &UafEvalContext, inst: &mut UafInstance) -> RootMotionDelta {
@@ -212,6 +214,9 @@ impl TraitStack {
 
     /// Evaluate an updated instance. Repeated calls do not re-run graph transitions.
     pub fn evaluate(&self, ctx: &UafEvalContext, inst: &mut UafInstance) -> RootMotionDelta {
+        if inst.simulation.is_some() {
+            return inst.last_root_motion;
+        }
         presentation::evaluate(self, ctx, inst)
     }
 }

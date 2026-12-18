@@ -154,7 +154,7 @@ fn invalid_owned_players_and_channels_fail_during_linking() {
     }
 }
 
-fn interruption_graph() -> serde_json::Value {
+pub(super) fn interruption_graph() -> serde_json::Value {
     use serde_json::json;
     let mut value: serde_json::Value = serde_json::from_slice(LAYERS).unwrap();
     value["masks"]["left"] = json!({"bones":{"wrist_l":1.}});
