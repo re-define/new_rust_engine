@@ -122,7 +122,7 @@ fn main() -> Result<()> {
         Mode::Help | Mode::List => unreachable!(),
     };
     if let Some(path) = args.trace {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let stats = trace.export(std::io::BufWriter::new(std::fs::File::create(&path)?))?;
@@ -136,7 +136,7 @@ fn main() -> Result<()> {
     }
     if validation.enabled() {
         if let Some(path) = args.resource_report {
-            if let Some(parent) = path.parent() {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
             }
             validation.report(std::io::BufWriter::new(std::fs::File::create(&path)?))?;

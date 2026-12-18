@@ -37,11 +37,6 @@ impl World {
     pub fn resource_mut<R: Component>(&mut self) -> Option<&mut R> {
         self.resources.get_mut(&TypeId::of::<R>())?.downcast_mut()
     }
-    pub fn remove_resource<R: Component>(&mut self) -> Option<R> {
-        self.resources
-            .remove(&TypeId::of::<R>())
-            .map(|v| *v.downcast::<R>().unwrap())
-    }
 }
 
 impl World {

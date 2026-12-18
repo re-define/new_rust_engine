@@ -5,7 +5,7 @@ use crate::streaming::{ChunkBlueprint, ChunkResidency, StreamingConfig, Streamin
 use crate::streaming::{ChunkSource, StreamQueue, StreamSources, SystemActivity};
 use anyhow::Result;
 use engine_core::{AssetId, BlockId, EntityId, EntityTags, Transform, WorldMemoryArena};
-use glam::{DVec3, IVec3, Mat4, Quat, Vec3};
+use glam::{DVec3, IVec3, Quat, Vec3};
 use std::collections::{HashMap, HashSet};
 
 /// Arena blocks with this owner are replaced by streaming. Live actors use separate blocks.
@@ -178,10 +178,6 @@ impl World {
     #[inline]
     pub fn location(&self, id: EntityId) -> Option<&EntityLocation> {
         self.registry.location(id)
-    }
-    /// Activity bit shared by typed simulation queries and streamed body bindings.
-    pub fn is_sim_active(&self, id: EntityId) -> bool {
-        self.location(id).is_some_and(|loc| loc.activity.any())
     }
     pub fn config(&self) -> StreamingConfig {
         self.config
@@ -697,21 +693,12 @@ impl World {
         }
         (chunk.residency, chunk.blocks.len() as u32, total, rows)
     }
-
-    pub fn world_mat4(&self, id: EntityId) -> Option<Mat4> {
-        let pos = self.world_position(id)?;
-        let row = self.get_row(id)?;
-        Some(Mat4::from_scale_rotation_translation(
-            row.transform.scl(),
-            row.transform.rot(),
-            pos.as_vec3(),
-        ))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Mat4;
 
     #[test]
     fn despawn_or_reparent_clears_socket_without_reusing_parent() -> Result<()> {

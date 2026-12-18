@@ -30,21 +30,8 @@ pub struct PcgPlacement {
     pub variant: usize,
 }
 
-struct Rng(u64);
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed ^ 0x517c_c1b7_2722_0a95)
-    }
-    fn next_f32(&mut self) -> f32 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((self.0 >> 40) as u32) as f32 / ((1u32 << 24) as f32)
-    }
-    fn range(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * self.next_f32()
-    }
+fn biome_rng(seed: u64) -> crate::rng::Rng {
+    crate::rng::Rng::with_salt(seed, 0x517c_c1b7_2722_0a95)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -94,7 +81,7 @@ where
         size: chunk_size,
         seed,
     } = chunk;
-    let mut rng = Rng::new(seed);
+    let mut rng = biome_rng(seed);
     let mut out = Vec::new();
 
     for rule in rules {

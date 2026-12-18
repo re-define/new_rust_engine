@@ -27,9 +27,6 @@ impl EntityLocation {
     pub fn is_authored(&self) -> bool {
         self.authored
     }
-    pub fn simulation_active(&self) -> bool {
-        self.activity.any()
-    }
 }
 
 impl Default for EntityLocation {

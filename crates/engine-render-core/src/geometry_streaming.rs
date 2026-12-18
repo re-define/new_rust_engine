@@ -409,12 +409,12 @@ impl GeometryStreamingSystem {
     }
 
     /// Upload immutable metadata, then queue root pages for the next transfer batch.
-    /// Returns the runtime asset index, descriptor address and voxel support.
+    /// Returns the runtime asset index and descriptor address.
     pub fn register_asset(
         &mut self,
         mesh_name: &str,
         meta: PagedDagMetadata,
-    ) -> Result<Option<(u32, u64, bool)>> {
+    ) -> Result<Option<(u32, u64)>> {
         if self.free_asset_ids.is_empty() && self.assets.len() >= Self::MAX_REGISTERED_ASSETS {
             return Ok(None);
         }
@@ -537,7 +537,6 @@ impl GeometryStreamingSystem {
         self.stats.root_pages_resident += nr as u32;
 
         let asset_bda = asset_desc_buf.device_address;
-        let has_voxels = meta.has_voxel_bricks;
         self.generation += 1;
         let asset = RegisteredDagAsset {
             generation: self.generation,
@@ -571,7 +570,7 @@ impl GeometryStreamingSystem {
             self.assets.push(Some(asset));
         }
 
-        Ok(Some((runtime_asset_id, asset_bda, has_voxels)))
+        Ok(Some((runtime_asset_id, asset_bda)))
     }
 
     /// Release a whole asset, including pending roots and every descendant. No

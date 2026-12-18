@@ -1,4 +1,4 @@
-//! Non-blocking `gpui 0.2.2` Studio UI modeled after `render_lab/src/ui.rs` & `viewport.rs`.
+//! Non-blocking `gpui 0.2.2` Studio UI and native Vulkan viewport surface host.
 //! Communicates exclusively through lock-free `UiBridge` (InputRingBuffer + UiCommandQueue
 //! + TripleBuffered `TelemetrySnapshot`) so UI rendering never stalls GT, RT, or RHI threads.
 

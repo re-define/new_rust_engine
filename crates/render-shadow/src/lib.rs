@@ -163,12 +163,12 @@ impl RenderSystem for RayShadows {
             albedo: u32,
             _pad: u32,
         }
+        const _: () = assert!(std::mem::size_of::<RayShadowPush>() == 48);
         let targets = &env.gpu_scene.targets;
         let fb = env.frame_buffers();
         let normal = bb.gbuf_normal;
         let mask = bb.shadow_mask;
         let vis = rdg.track_buffer(targets.vis64_buf.handle);
-        let material = rdg.track_buffer(env.gpu_scene.material_table_buf.handle);
         let surface = rdg.track_buffer(targets.surface_buf.handle);
         let mut buffers = vec![
             (vis, RdgBufferUsage::ComputeStorageRead),
@@ -176,6 +176,7 @@ impl RenderSystem for RayShadows {
         ];
         let cutouts = env.shadow_reads(rdg, &mut buffers);
         if cutouts == 0 {
+            let material = rdg.track_buffer(env.gpu_scene.material_table_buf.handle);
             buffers.push((material, RdgBufferUsage::ComputeStorageRead));
         }
         let pc = RayShadowPush {
@@ -367,18 +368,12 @@ impl RenderSystem for Vsm {
             Cull | Check | Retry | CheckRetry => culling::resolve(self, env, rdg),
             ClearTiles | Merge => {
                 let vsm_pool_id = bb.vsm_pool;
-                let fb = env.frame_buffers();
                 let vsm_depth_buf = rdg.track_buffer(env.gpu_scene.vsm_depth_buf.handle);
                 let vsm_dirty_buf = rdg.track_buffer(env.gpu_scene.vsm_dirty_buf.handle);
                 let vsm_args_buf = rdg.track_buffer(env.gpu_scene.vsm_args_buf.handle);
-                let raster = VsmRaster {
-                    frame: fb.vsm_frame_buf.device_address,
-                    mapping: env.gpu_scene.vsm_mapping_buf.device_address,
-                    depth: env.gpu_scene.vsm_depth_buf.device_address,
-                };
                 let tiles = VsmTilePush {
                     dirty_bda: env.gpu_scene.vsm_dirty_buf.device_address,
-                    depth_bda: raster.depth,
+                    depth_bda: env.gpu_scene.vsm_depth_buf.device_address,
                     pool_slot: rdg.image_info(vsm_pool_id).storage_slot,
                     _pad: 0,
                 };

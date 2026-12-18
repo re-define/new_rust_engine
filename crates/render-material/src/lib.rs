@@ -164,7 +164,7 @@ impl RenderSystem for MaterialStage {
         let mut images = Vec::new();
         let mut buffers = Vec::new();
         if matches!(self, Count | Shade(_)) {
-            buffers.reserve_exact(16);
+            buffers.reserve(24);
             images.extend(
                 [bb.gbuf_albedo, bb.gbuf_normal, bb.motion_vectors]
                     .map(|id| RdgImageAccess::all(id, RdgUsage::ComputeStorageWrite)),

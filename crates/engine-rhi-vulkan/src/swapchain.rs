@@ -23,7 +23,6 @@ pub struct VulkanSwapchain {
     pub format: vk::Format,
     pub extent: vk::Extent2D,
     pub images: Vec<vk::Image>,
-    pub views: Vec<vk::ImageView>,
 }
 
 impl VulkanSwapchain {
@@ -68,7 +67,6 @@ impl VulkanSwapchain {
                 height: extent[1].max(1),
             },
             images: Vec::new(),
-            views: Vec::new(),
         };
         sc.recreate(extent)?;
         Ok(sc)
@@ -160,9 +158,6 @@ impl VulkanSwapchain {
         }
 
         let _ = self.device.wait_idle();
-        for view in self.views.drain(..) {
-            unsafe { self.device.device.destroy_image_view(view, None) };
-        }
         self.images.clear();
 
         let old = self.swapchain;
@@ -197,27 +192,11 @@ impl VulkanSwapchain {
         };
 
         let images = unsafe { self.swapchain_loader.get_swapchain_images(swapchain) }?;
-        let mut views = Vec::with_capacity(images.len());
-        for &img in &images {
-            let vinfo = vk::ImageViewCreateInfo::default()
-                .image(img)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(format)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
-            views.push(unsafe { self.device.device.create_image_view(&vinfo, None) }?);
-        }
 
         self.swapchain = swapchain;
         self.format = format;
         self.extent = extent;
         self.images = images;
-        self.views = views;
         Ok(true)
     }
 
@@ -264,9 +243,6 @@ impl VulkanSwapchain {
 impl Drop for VulkanSwapchain {
     fn drop(&mut self) {
         let _ = self.device.wait_idle();
-        for view in self.views.drain(..) {
-            unsafe { self.device.device.destroy_image_view(view, None) };
-        }
         if self.swapchain != vk::SwapchainKHR::null() {
             unsafe {
                 self.swapchain_loader

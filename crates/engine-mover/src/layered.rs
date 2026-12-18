@@ -57,32 +57,6 @@ impl LayeredMove for DashMove {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct KnockbackMove {
-    pub velocity: Vec3,
-    pub decay: f32,
-    pub remaining_s: f32,
-}
-
-impl LayeredMove for KnockbackMove {
-    fn mix_mode(&self) -> MixMode {
-        MixMode::Additive
-    }
-
-    fn generate_move(&mut self, _state: &MoverSyncState, dt: f32) -> (ProposedMove, bool) {
-        let cur = self.velocity;
-        self.velocity *= (-self.decay * dt).exp();
-        self.remaining_s -= dt;
-        (
-            ProposedMove {
-                linear_velocity: cur,
-                delta_yaw: 0.0,
-            },
-            self.remaining_s <= 0.0,
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

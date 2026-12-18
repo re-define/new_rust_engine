@@ -46,7 +46,7 @@ pub use dag_paging::{
     PagedDagMetadata, ParentFixup, PartFixup, ROOT_PAGE_BYTES, STREAMING_PAGE_BYTES,
     compute_paged_dag_hash, decode_streaming_page_blob, load_or_bake_paged_dag_metadata,
     pack_dag_into_pages, pack_group_count_and_page, pack_meshlet_flags, pack_page_cluster,
-    paged_dag_cache_filename, unpack_group_count_and_page, unpack_page_cluster,
+    paged_dag_cache_filename, unpack_group_count_and_page,
 };
 pub use foliage::{
     FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, evaluate_foliage_wind_palettes,
@@ -54,7 +54,7 @@ pub use foliage::{
     skin_foliage_mesh_in_bounds,
 };
 pub use gltf_loader::{GltfSceneData, load_gltf_scene, load_gltf_scene_with_options};
-pub use registry::{Asset, AssetRegistry, AssetState};
+pub use registry::{Asset, AssetRegistry};
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use types::{
     ColliderShape, GpuSkinVertex, GpuVertex, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags,

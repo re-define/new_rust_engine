@@ -89,24 +89,8 @@ pub struct GeneratedRockAsset {
     pub displacement_u16: Vec<u16>,
 }
 
-struct Rng(u64);
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed ^ 0xa076_1d64_78bd_642f)
-    }
-    fn next_f32(&mut self) -> f32 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((self.0 >> 40) as u32) as f32 / ((1u32 << 24) as f32)
-    }
-    fn unit_dir(&mut self) -> Vec3 {
-        let z = self.next_f32() * 2.0 - 1.0;
-        let a = self.next_f32() * TAU;
-        let r = (1.0 - z * z).max(0.0).sqrt();
-        Vec3::new(r * a.cos(), z, r * a.sin()).normalize()
-    }
+fn geology_rng(seed: u64) -> crate::rng::Rng {
+    crate::rng::Rng::with_salt(seed, 0xa076_1d64_78bd_642f)
 }
 
 fn hash3(ix: i32, iy: i32, iz: i32) -> f32 {
@@ -224,7 +208,7 @@ fn build_icosphere(subdiv: u32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
 
 /// Generate a high-precision fractured geological cliff, crimson ironstone crag, or alpine boulder!
 pub fn generate_high_precision_rock(recipe: &GeologyRecipe) -> GeneratedRockAsset {
-    let mut rng = Rng::new(recipe.seed);
+    let mut rng = geology_rng(recipe.seed);
     let (unit_verts, tris) = build_icosphere(recipe.subdivision);
 
     // 1. Sample 3D Voronoi brittle cleavage planes (carves razor-crisp natural flat shear faces!)

@@ -121,8 +121,6 @@ pub struct FrameRenderTargets {
     pub hiz_pyramid_buf: GpuBuffer,
     pub hiz_layout: HiZLayout,
     pub alias_regions: TargetAliasRegions,
-    pub transient_vram_physical_bytes: u64,
-    pub transient_vram_unaliased_bytes: u64,
     pub transient_vram_saved_bytes: u64,
     // Fixed bindless descriptor slots for every target
     pub slots: TargetBindlessSlots,
@@ -406,8 +404,6 @@ impl FrameRenderTargets {
                 [color("RawIndirect", full)?, color("VolFogIntegrated", fog)?],
             )?;
 
-        let transient_vram_physical_bytes = heaps.physical_bytes;
-        let transient_vram_unaliased_bytes = heaps.unaliased_bytes;
         let transient_vram_saved_bytes = heaps.unaliased_bytes.saturating_sub(heaps.physical_bytes);
         let alias_regions = TargetAliasRegions {
             gbuf_albedo: albedo_region,
@@ -650,8 +646,6 @@ impl FrameRenderTargets {
             hiz_pyramid_buf,
             hiz_layout,
             alias_regions,
-            transient_vram_physical_bytes,
-            transient_vram_unaliased_bytes,
             transient_vram_saved_bytes,
             slots,
         })

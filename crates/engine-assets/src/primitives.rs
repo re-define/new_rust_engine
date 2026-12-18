@@ -1,6 +1,6 @@
-//! Procedural primitive meshes and swatch lookup textures.
+//! Procedural primitive meshes.
 
-use crate::types::{MeshAsset, TextureAsset};
+use crate::types::MeshAsset;
 use std::f32::consts::{PI, TAU};
 
 pub fn unit_cube() -> MeshAsset {
@@ -96,37 +96,6 @@ pub fn uv_sphere(segments: u32, rings: u32) -> MeshAsset {
     };
     mesh.compute_bounds();
     mesh
-}
-
-/// Build a generic 2-row discrete surface lookup table texture (`MaterialFlags::UV_LUT`).
-/// - Row 0: sRGB-encoded linear albedo (`[r, g, b]`)
-/// - Row 1: `[255, roughness_u8, metallic_u8, 255]`
-///
-/// Sampled by integer swatch index encoded in `uv.x` (`0..swatches.len()`).
-pub fn build_uv_lut_texture(name: &str, swatches: &[([f32; 3], f32, f32)]) -> TextureAsset {
-    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let w = swatches.len().max(1);
-    let mut rgba8 = vec![255u8; w * 2 * 4];
-    for (i, &(rgb, r, m)) in swatches.iter().enumerate() {
-        let row0 = i * 4;
-        rgba8[row0] = crate::bcn::linear_to_srgb_u8(rgb[0]);
-        rgba8[row0 + 1] = crate::bcn::linear_to_srgb_u8(rgb[1]);
-        rgba8[row0 + 2] = crate::bcn::linear_to_srgb_u8(rgb[2]);
-        rgba8[row0 + 3] = 255;
-
-        let row1 = (w + i) * 4;
-        rgba8[row1] = 255;
-        rgba8[row1 + 1] = to_u8(r);
-        rgba8[row1 + 2] = to_u8(m);
-        rgba8[row1 + 3] = 255;
-    }
-    TextureAsset {
-        name: name.into(),
-        width: w as u32,
-        height: 2,
-        srgb: false,
-        rgba8,
-    }
 }
 
 #[cfg(test)]

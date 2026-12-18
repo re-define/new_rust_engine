@@ -204,23 +204,20 @@ impl World {
                 continue;
             }
             let bytes = self.spatial.arena.block_metadata_mut(bid);
-            for (&id, &tags) in block_soa::ids(bytes).iter().zip(block_soa::tags(bytes)) {
+            let (ids, tags_col) = block_soa::ids_and_tags_mut(bytes);
+            for (&id, tags) in ids.iter().zip(tags_col.iter_mut()) {
                 self.components
                     .set_active(&mut self.registry.locations[id.index as usize], activity);
-                let mut next = tags;
-                activity.apply(&mut next);
-                if tags.contains(EntityTags::PHYSICS_ACTIVE)
-                    != next.contains(EntityTags::PHYSICS_ACTIVE)
-                {
-                    if next.contains(EntityTags::PHYSICS_ACTIVE) {
+                let had_physics = tags.contains(EntityTags::PHYSICS_ACTIVE);
+                activity.apply(tags);
+                let has_physics = tags.contains(EntityTags::PHYSICS_ACTIVE);
+                if had_physics != has_physics {
+                    if has_physics {
                         self.activity.entered_active_physics.push(id)
                     } else {
                         self.activity.exited_active_physics.push(id)
                     }
                 }
-            }
-            for tags in block_soa::tags_mut(bytes) {
-                activity.apply(tags);
             }
         }
     }

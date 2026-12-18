@@ -21,7 +21,6 @@ use engine_render_core::{
 
 pub use cache::LightingCache;
 pub use direct::{DirectLighting, FilterLightVisibility};
-pub use engine_render_core::ScreenProbeSeeds;
 pub use gi::{Gi12, ScreenBrdf};
 pub use irradiance::IrradianceField;
 pub use radiance::{IrradianceCache, RadianceCache};

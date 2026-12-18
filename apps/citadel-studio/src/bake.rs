@@ -175,32 +175,24 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
     std::fs::write(&index, table)?;
     println!("Mesh inventory  {}", index.display());
 
-    let mut ndag_files = 0usize;
-    let mut ndag_bytes = 0u64;
-    if let Ok(rd) = std::fs::read_dir(&baked_dir) {
-        for entry in rd.flatten() {
-            if let Ok(meta) = entry.metadata()
-                && meta.is_file()
-                && entry.path().extension().and_then(|e| e.to_str()) == Some("ndag")
-            {
-                ndag_files += 1;
-                ndag_bytes += meta.len();
+    let count_ext = |dir: &Path, ext: &str| -> (usize, u64) {
+        let mut files = 0usize;
+        let mut bytes = 0u64;
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                if let Ok(meta) = entry.metadata()
+                    && meta.is_file()
+                    && entry.path().extension().and_then(|e| e.to_str()) == Some(ext)
+                {
+                    files += 1;
+                    bytes += meta.len();
+                }
             }
         }
-    }
-    let mut vtex_files = 0usize;
-    let mut vtex_bytes = 0u64;
-    if let Ok(rd) = std::fs::read_dir(&vtex_dir) {
-        for entry in rd.flatten() {
-            if let Ok(meta) = entry.metadata()
-                && meta.is_file()
-                && entry.path().extension().and_then(|e| e.to_str()) == Some("vtex")
-            {
-                vtex_files += 1;
-                vtex_bytes += meta.len();
-            }
-        }
-    }
+        (files, bytes)
+    };
+    let (ndag_files, ndag_bytes) = count_ext(&baked_dir, "ndag");
+    let (vtex_files, vtex_bytes) = count_ext(&vtex_dir, "vtex");
     println!(
         "=== Offline Bake Complete in {:.2}s | NDAG v12 Fresh: {} Hits: {} | VTEX Fresh: {} Hits: {} | SGGX: {} | Pages: {} root + {} stream ===",
         t_all.elapsed().as_secs_f32(),

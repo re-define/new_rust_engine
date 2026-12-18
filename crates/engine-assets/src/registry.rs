@@ -4,14 +4,6 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AssetState {
-    Unloaded,
-    Loading,
-    Resident,
-    Failed,
-}
-
 /// Any new asset category implements `Asset` and registers dynamically with `AssetRegistry`
 /// without altering core `Entity` structures.
 pub trait Asset: Send + Sync + 'static {
@@ -20,20 +12,16 @@ pub trait Asset: Send + Sync + 'static {
 
 trait ErasedStorage: Send + Sync {
     fn as_any(&self) -> &dyn Any;
-    fn state(&self, id: AssetId) -> AssetState;
-    fn count(&self) -> usize;
 }
 
 struct TypedStorage<T: Asset> {
     items: RwLock<HashMap<AssetId, Arc<T>>>,
-    states: RwLock<HashMap<AssetId, AssetState>>,
 }
 
 impl<T: Asset> Default for TypedStorage<T> {
     fn default() -> Self {
         Self {
             items: RwLock::new(HashMap::new()),
-            states: RwLock::new(HashMap::new()),
         }
     }
 }
@@ -41,19 +29,6 @@ impl<T: Asset> Default for TypedStorage<T> {
 impl<T: Asset> ErasedStorage for TypedStorage<T> {
     fn as_any(&self) -> &dyn Any {
         self
-    }
-
-    fn state(&self, id: AssetId) -> AssetState {
-        self.states
-            .read()
-            .unwrap()
-            .get(&id)
-            .copied()
-            .unwrap_or(AssetState::Unloaded)
-    }
-
-    fn count(&self) -> usize {
-        self.items.read().unwrap().len()
     }
 }
 
@@ -134,11 +109,6 @@ impl AssetRegistry {
             .downcast_ref::<TypedStorage<T>>()
             .unwrap();
         storage.items.write().unwrap().insert(id, Arc::new(asset));
-        storage
-            .states
-            .write()
-            .unwrap()
-            .insert(id, AssetState::Resident);
         let mut journal = self.journal.write().unwrap();
         if journal.len() == 4096 {
             journal.pop_front();
@@ -149,22 +119,6 @@ impl AssetRegistry {
         AssetHandle::new(id)
     }
 
-    pub fn mark_loading<T: Asset>(&self, handle: AssetHandle<T>) {
-        self.ensure_storage::<T>();
-        let map = self.storages.read().unwrap();
-        let storage = map
-            .get(&TypeId::of::<T>())
-            .unwrap()
-            .as_any()
-            .downcast_ref::<TypedStorage<T>>()
-            .unwrap();
-        storage
-            .states
-            .write()
-            .unwrap()
-            .insert(handle.id, AssetState::Loading);
-    }
-
     pub fn get<T: Asset>(&self, handle: AssetHandle<T>) -> Option<Arc<T>> {
         let map = self.storages.read().unwrap();
         let storage = map
@@ -172,18 +126,6 @@ impl AssetRegistry {
             .as_any()
             .downcast_ref::<TypedStorage<T>>()?;
         storage.items.read().unwrap().get(&handle.id).cloned()
-    }
-
-    pub fn state<T: Asset>(&self, handle: AssetHandle<T>) -> AssetState {
-        let map = self.storages.read().unwrap();
-        map.get(&TypeId::of::<T>())
-            .map(|s| s.state(handle.id))
-            .unwrap_or(AssetState::Unloaded)
-    }
-
-    pub fn count<T: Asset>(&self) -> usize {
-        let map = self.storages.read().unwrap();
-        map.get(&TypeId::of::<T>()).map_or(0, |s| s.count())
     }
 
     pub fn iter<T: Asset>(&self) -> Vec<(AssetHandle<T>, Arc<T>)> {

@@ -11,17 +11,11 @@ pub struct SceneQueries {
     pub(super) spatial: Arc<QueryWorld>,
 }
 impl SceneQueries {
-    pub fn source_frame(&self) -> Option<u64> {
-        self.source.map(|s| s.frame_id)
-    }
     pub fn stamp(&self) -> Option<QueryStamp> {
         self.source
     }
     pub fn spatial(&self) -> QueryView<'_> {
         self.spatial.view()
-    }
-    pub fn collider_count(&self) -> usize {
-        self.spatial.len()
     }
     fn writer(&mut self) -> &mut QueryWorld {
         Arc::get_mut(&mut self.spatial).expect("controller jobs must join before query edits")
@@ -37,11 +31,6 @@ pub struct PhysicsFeedback {
 impl PhysicsFeedback {
     pub fn stamp(&self) -> Option<PhysicsStamp> {
         self.source
-    }
-    /// Peak incoming hit. Ordinary support and self-driven limb contacts remain
-    /// available on PhysicsOutputBuffer without becoming animation signals.
-    pub fn impact(&self, id: EntityId) -> f32 {
-        self.samples(id).peak()
     }
     pub(super) fn samples(&self, id: EntityId) -> engine_physics::StepImpulses {
         self.impulses.get(&id).copied().unwrap_or_default()

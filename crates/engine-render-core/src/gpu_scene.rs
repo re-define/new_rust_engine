@@ -43,7 +43,6 @@ pub struct GpuMeshBuffers {
     pub mesh_idx: u32,
     pub bvh_depth: u32,
     pub dag_asset_id: Option<u32>,
-    pub has_voxel_bricks: bool,
 }
 
 struct MeshDrawInfo {
@@ -506,7 +505,7 @@ impl GpuSceneCache {
                 load_or_bake_paged_dag_metadata(&mesh, allow_voxels, self.dag_cache_dir.as_deref())
         {
             let bvh_depth = meta.bvh_depth.max(1);
-            if let Some((runtime_aid, ca_bda, has_voxel_bricks)) =
+            if let Some((runtime_aid, ca_bda)) =
                 self.geom_streaming.register_asset(&mesh.name, meta)?
             {
                 if cache_hit {
@@ -543,7 +542,6 @@ impl GpuSceneCache {
                         mesh_idx,
                         bvh_depth,
                         dag_asset_id: Some(runtime_aid),
-                        has_voxel_bricks,
                     },
                 );
                 return Ok(Some(self.meshes[&key].draw_info()));
@@ -722,7 +720,6 @@ impl GpuSceneCache {
                 mesh_idx,
                 bvh_depth: 1,
                 dag_asset_id: None,
-                has_voxel_bricks: false,
             },
         );
         Ok(Some(self.meshes[&key].draw_info()))

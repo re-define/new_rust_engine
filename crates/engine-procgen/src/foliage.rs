@@ -138,21 +138,8 @@ impl GeneratedFoliageAssembly {
     }
 }
 
-struct Rng(u64);
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed ^ 0x9e37_79b9_7f4a_7c15)
-    }
-    fn next_f32(&mut self) -> f32 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((self.0 >> 40) as u32) as f32 / ((1u32 << 24) as f32)
-    }
-    fn range(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * self.next_f32()
-    }
+fn foliage_rng(seed: u64) -> crate::rng::Rng {
+    crate::rng::Rng::with_salt(seed, 0x9e37_79b9_7f4a_7c15)
 }
 
 struct MeshAcc {
@@ -313,7 +300,7 @@ impl MeshAcc {
 /// boughs, true 3D needle sprays, 4-bone skeletal wind rigging, matching 3D Micro-Voxel proxy, and
 /// procedural seamless bark PBR maps (`Albedo`, `NormalGL`, `ORM`).
 pub fn generate_high_precision_tree(recipe: &FoliageRecipe) -> GeneratedFoliageAsset {
-    let mut rng = Rng::new(recipe.seed);
+    let mut rng = foliage_rng(recipe.seed);
     let h = recipe.height_m.max(2.0);
     let crown_r = recipe.crown_radius_m.max(0.8);
     let trunk_r = recipe.trunk_radius_m.max(0.08);
@@ -584,7 +571,7 @@ pub fn generate_bark_pbr_textures(
 /// Generate a UE 5.7-style modular **Nanite Assembly** conifer (1 unique trunk + 3 reusable 3D branch
 /// cluster parts micro-instanced across 45–65 golden-angle phyllotaxis placements bound to skeletal bones!).
 pub fn generate_conifer_assembly(recipe: &FoliageRecipe) -> GeneratedFoliageAssembly {
-    let mut rng = Rng::new(recipe.seed ^ 0xA55E_B107);
+    let mut rng = foliage_rng(recipe.seed ^ 0xA55E_B107);
     let h = recipe.height_m.max(2.0);
     let crown_r = recipe.crown_radius_m.max(0.8);
     let trunk_r = recipe.trunk_radius_m.max(0.08);

@@ -59,7 +59,6 @@ pub struct RhiThread {
     device: Arc<VulkanDevice>,
     tx: Sender<RhiMsg>,
     submit_order: std::sync::Mutex<()>,
-    completed_frame: Arc<AtomicU64>,
     last_stats: Arc<std::sync::Mutex<RhiStats>>,
     /// Wait-free coalesced desired viewport extent `(width << 32) | height` (eliminates resize deadlock!).
     desired_extent: Arc<AtomicU64>,
@@ -74,8 +73,6 @@ impl RhiThread {
         swapchain: Option<VulkanSwapchain>,
     ) -> Result<Self> {
         let (tx, rx) = bounded::<RhiMsg>(MAX_FRAMES_IN_FLIGHT + 4);
-        let completed_frame = Arc::new(AtomicU64::new(0));
-        let completed_clone = Arc::clone(&completed_frame);
         let last_stats = Arc::new(std::sync::Mutex::new(RhiStats::default()));
         let stats_clone = Arc::clone(&last_stats);
         let init_ext = swapchain
@@ -99,7 +96,6 @@ impl RhiThread {
                     deletion_queue,
                     swapchain,
                     rx,
-                    completed_clone,
                     stats_clone,
                     extent_clone,
                     output,
@@ -116,7 +112,6 @@ impl RhiThread {
             failure,
             device,
             tx,
-            completed_frame,
             last_stats,
             desired_extent,
             join: Some(join),
@@ -216,10 +211,6 @@ impl RhiThread {
             .store(pack_extent(extent), Ordering::Release);
         Ok(())
     }
-
-    pub fn completed_frame(&self) -> u64 {
-        self.completed_frame.load(Ordering::Acquire)
-    }
 }
 
 impl Drop for RhiThread {
@@ -238,7 +229,6 @@ fn rhi_thread_loop(
     deletion_queue: Arc<DeferredDeletionQueue>,
     mut swapchain: Option<VulkanSwapchain>,
     rx: Receiver<RhiMsg>,
-    completed_frame: Arc<AtomicU64>,
     last_stats: Arc<std::sync::Mutex<RhiStats>>,
     desired_extent: Arc<AtomicU64>,
     output: GpuProfiler,
@@ -853,11 +843,6 @@ fn rhi_thread_loop(
                             device.wait_timeline(device.compute_timeline, last_frame_compute_tl)?;
                         }
                         profile.resolve();
-                        completed_frame.store(packet.frame_index, Ordering::Release);
-                    } else if let Ok(done_tl) = device.completed_graphics_timeline()
-                        && done_tl > 0
-                    {
-                        completed_frame.store(done_tl, Ordering::Release);
                     }
 
                     let stats = RhiStats {

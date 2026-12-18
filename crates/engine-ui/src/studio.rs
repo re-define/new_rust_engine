@@ -132,19 +132,23 @@ impl StudioView {
         cx.notify();
     }
 
+    fn send_modifiers(&self, modifiers: gpui::Modifiers) {
+        let _ = self.bridge.input_tx.try_send(InputEvent::KeyState {
+            code: input_keys::KEY_SHIFT,
+            pressed: modifiers.shift,
+        });
+        let _ = self.bridge.input_tx.try_send(InputEvent::KeyState {
+            code: input_keys::KEY_CTRL,
+            pressed: modifiers.control,
+        });
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if event.is_held {
             return;
         }
         let key = event.keystroke.key.to_ascii_lowercase();
-        let _ = self.bridge.input_tx.try_send(InputEvent::KeyState {
-            code: input_keys::KEY_SHIFT,
-            pressed: event.keystroke.modifiers.shift,
-        });
-        let _ = self.bridge.input_tx.try_send(InputEvent::KeyState {
-            code: input_keys::KEY_CTRL,
-            pressed: event.keystroke.modifiers.control,
-        });
+        self.send_modifiers(event.keystroke.modifiers);
         if let Some(code) = map_key_name(&key) {
             if code == input_keys::KEY_TOGGLE_TOUR {
                 self.toggle_tour(cx);
@@ -159,14 +163,7 @@ impl StudioView {
 
     fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
         let key = event.keystroke.key.to_ascii_lowercase();
-        let _ = self.bridge.input_tx.try_send(InputEvent::KeyState {
-            code: input_keys::KEY_SHIFT,
-            pressed: event.keystroke.modifiers.shift,
-        });
-        let _ = self.bridge.input_tx.try_send(InputEvent::KeyState {
-            code: input_keys::KEY_CTRL,
-            pressed: event.keystroke.modifiers.control,
-        });
+        self.send_modifiers(event.keystroke.modifiers);
         if let Some(code) = map_key_name(&key)
             && code != input_keys::KEY_TOGGLE_TOUR
         {
@@ -183,14 +180,7 @@ impl StudioView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        let _ = self.bridge.input_tx.try_send(InputEvent::KeyState {
-            code: input_keys::KEY_SHIFT,
-            pressed: event.modifiers.shift,
-        });
-        let _ = self.bridge.input_tx.try_send(InputEvent::KeyState {
-            code: input_keys::KEY_CTRL,
-            pressed: event.modifiers.control,
-        });
+        self.send_modifiers(event.modifiers);
     }
 
     fn schedule_frame(entity: WeakEntity<Self>, window: &mut Window) {

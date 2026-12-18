@@ -74,11 +74,6 @@ impl World {
     pub fn change_tick(&self) -> u64 {
         self.components.changes.tick
     }
-    pub fn component_ticks<T: Component>(&self, id: EntityId) -> Option<ComponentTicks> {
-        let loc = self.location(id)?;
-        let col = self.components.page(loc)?.cols.get(TypeId::of::<T>())?;
-        Some(col.ticks[loc.table_row as usize])
-    }
     fn changed_rows<T: Component>(
         &self,
         since: u64,

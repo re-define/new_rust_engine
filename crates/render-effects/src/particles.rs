@@ -32,6 +32,7 @@ struct Push {
     mode: u32,
     hdr: u32,
 }
+const _: () = assert!(std::mem::size_of::<Push>() == 48);
 impl RenderSystem for WorldScatter {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.pcg != PcgMode::Off

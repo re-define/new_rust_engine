@@ -60,6 +60,17 @@ pub fn tags_mut(block: &mut [u8; CHUNK_BLOCK_BYTES]) -> &mut [EntityTags] {
     col_mut(block, OFF_TAGS, n)
 }
 #[inline]
+pub fn ids_and_tags_mut(block: &mut [u8; CHUNK_BLOCK_BYTES]) -> (&[EntityId], &mut [EntityTags]) {
+    let n = block_count(block);
+    let (head, tail) = block.split_at_mut(OFF_TAGS);
+    let id_bytes = n * std::mem::size_of::<EntityId>();
+    let tag_bytes = n * std::mem::size_of::<EntityTags>();
+    (
+        bytemuck::cast_slice(&head[OFF_IDS..OFF_IDS + id_bytes]),
+        bytemuck::cast_slice_mut(&mut tail[..tag_bytes]),
+    )
+}
+#[inline]
 pub fn transforms(block: &[u8; CHUNK_BLOCK_BYTES]) -> &[Transform] {
     col_ref(block, OFF_TRANSFORMS, block_count(block))
 }

@@ -4,7 +4,7 @@
 //!   zero alpha cards, automatic 12-bone hierarchical skeletal wind rigging, procedural PBR bark/needles).
 //! - `geology`: High-precision 3D Voronoi brittle-fracture & dipping-strata cliff/ironstone/boulder
 //!   generator with baked tangent Normal, Curvature, Cavity AO, and 16-bit Height/Displacement maps.
-//! - `baker`: Unified UE 5.7+ Mixed Tri+Voxel SGGX Cluster DAG (`NDAG` v1) + 64 KiB CRC32 `.pages`/`.index`
+//! - `baker`: Unified UE 5.7+ Mixed Tri+Voxel SGGX Cluster DAG (`.ndag` v12) + 64 KiB / 128 KiB CRC32
 //!   offline virtual geometry baker (directly unified onto `engine_assets::dag_bvh`).
 //! - `biome`: Declarative UE5-PCG-inspired ecological biome scatter evaluator (elevation, slope,
 //!   curvature, shoreline distance, and crown-competition exclusion radius).
@@ -13,6 +13,7 @@ pub mod baker;
 pub mod biome;
 pub mod foliage;
 pub mod geology;
+mod rng;
 
 pub use baker::{BakedVirtualGeometry, bake_cluster_lod_and_voxels};
 pub use biome::{

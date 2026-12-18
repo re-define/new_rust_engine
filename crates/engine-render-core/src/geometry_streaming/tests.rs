@@ -96,7 +96,7 @@ fn stalled_prefetch_keeps_the_low_error_parent_until_its_child_installs() -> Res
     let device = VulkanDevice::new(false)?;
     let mut system =
         GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
-    let (aid, _, _) = system.register_asset("projection/stalled", meta)?.unwrap();
+    let (aid, _) = system.register_asset("projection/stalled", meta)?.unwrap();
     let mut tiny = StagingRingBuffer::new(device.clone(), 128 << 10)?;
     let budgets = PageBudgets::default();
     let frame = GeometryStreamingSystem::PENDING_PAGE_MAX_AGE_FRAMES + 3;
@@ -132,8 +132,8 @@ fn prefetch_uses_dependency_budget_without_gpu_feedback() -> Result<()> {
     let device = VulkanDevice::new(false)?;
     let mut system =
         GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
-    let (far, _, _) = system.register_asset("distant", meta.clone())?.unwrap();
-    let (aid, _, _) = system.register_asset("close", meta)?.unwrap();
+    let (far, _) = system.register_asset("distant", meta.clone())?.unwrap();
+    let (aid, _) = system.register_asset("close", meta)?.unwrap();
     assert!(far < aid);
     let mut ring = StagingRingBuffer::new(device, 4 << 20)?;
     system.hint_view(far, 1.);
@@ -212,8 +212,8 @@ fn speculative_geometry_does_not_replace_a_visible_page_that_took_the_last_slot(
     let device = VulkanDevice::new(false)?;
     let mut system =
         GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
-    let (a, _, _) = system.register_asset("prediction", pack())?.unwrap();
-    let (b, _, _) = system.register_asset("visible", pack())?.unwrap();
+    let (a, _) = system.register_asset("prediction", pack())?.unwrap();
+    let (b, _) = system.register_asset("visible", pack())?.unwrap();
     system.free_stream_slots = vec![0];
     let first = system.assets[b as usize].as_ref().unwrap().num_root_pages;
     let budgets = PageBudgets::default();
@@ -262,7 +262,7 @@ fn deferred_child_cannot_evict_its_parent_or_publish_a_partial_cut() -> Result<(
     let device = VulkanDevice::new(false)?;
     let mut system =
         GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
-    let (aid, _, _) = system.register_asset("test/sphere", meta)?.unwrap();
+    let (aid, _) = system.register_asset("test/sphere", meta)?.unwrap();
     system.free_stream_slots = vec![0];
     let request = [(((aid << 16) | child) + 1, 32768)];
     let mut tiny = StagingRingBuffer::new(device.clone(), 128 << 10)?;
@@ -315,7 +315,7 @@ fn retired_dag_rejects_old_io_and_feedback_after_slot_reuse() -> Result<()> {
     let deletion = DeferredDeletionQueue::default();
     let budgets = PageBudgets::default();
     let mut staging = StagingRingBuffer::new(device, 4 << 20)?;
-    let (id, _, _) = system.register_asset("old", pack())?.unwrap();
+    let (id, _) = system.register_asset("old", pack())?.unwrap();
     let old = system.assets[id as usize].as_ref().unwrap();
     let first = old.num_root_pages;
     let stale = PageTarget {
@@ -376,8 +376,8 @@ fn insufficient_budget_for_eviction_does_not_publish_or_lose_the_old_slot() -> R
     let device = VulkanDevice::new(false)?;
     let mut system =
         GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
-    let (a, _, _) = system.register_asset("first", pack())?.unwrap();
-    let (b, _, _) = system.register_asset("second", pack())?.unwrap();
+    let (a, _) = system.register_asset("first", pack())?.unwrap();
+    let (b, _) = system.register_asset("second", pack())?.unwrap();
     system.free_stream_slots = vec![0];
     let first_stream = system.assets[a as usize].as_ref().unwrap().num_root_pages;
     let request = |id: u32| {

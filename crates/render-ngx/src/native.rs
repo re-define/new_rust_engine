@@ -193,14 +193,6 @@ impl Session {
             .iter()
             .map(|p| p.extension_name_as_c_str().map(|s| s.to_owned()))
             .collect::<Result<Vec<_>, _>>()?;
-        eprintln!(
-            "[NGX] {} extensions {names:?}",
-            if instance == vk::Instance::null() {
-                "instance"
-            } else {
-                "device"
-            }
-        );
         Ok(names)
     }
 

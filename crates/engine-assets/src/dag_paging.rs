@@ -82,15 +82,6 @@ pub const fn pack_page_cluster(is_root: bool, phys_page_slot: u32, local_cluster
 }
 
 #[inline]
-pub const fn unpack_page_cluster(packed: u32) -> (bool, u32, u32) {
-    (
-        (packed & PHYS_PAGE_ROOT_BIT) != 0,
-        (packed >> CLUSTER_INDEX_BITS) & 0x003F_FFFF,
-        packed & CLUSTER_INDEX_MASK,
-    )
-}
-
-#[inline]
 pub const fn pack_group_count_and_page(cluster_count: u32, resource_page_idx: u32) -> u32 {
     (cluster_count & 0xFFFF) | ((resource_page_idx & 0xFFFF) << 16)
 }

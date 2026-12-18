@@ -34,10 +34,9 @@ pub enum InputEvent {
     ToggleTour,
 }
 
-/// Async commands sent from `gpui` Inspector / Console -> Game Thread (zero World lock!).
+/// Async commands sent from `gpui` Inspector -> Game Thread (zero World lock!).
 #[derive(Clone, Debug)]
 pub enum UiCommand {
-    ExecuteConsole(String),
     SelectEntity(Option<EntityId>),
     /// Inspect entities inside spatial chunk `(gx, gz)` (or `None` to close chunk inspector).
     InspectChunk(Option<[i32; 2]>),
@@ -49,7 +48,6 @@ pub enum UiCommand {
     SetDenoiseEnabled(bool),
     SetTaaEnabled(bool),
     SetDayCycleEnabled(bool),
-    SetHourOfDay(f32),
     Shutdown,
 }
 
@@ -70,9 +68,7 @@ pub struct ChunkEntityEntry {
     pub name: String,
     pub tags_summary: String,
     pub world_pos: [f64; 3],
-    pub has_mesh: bool,
     pub has_physics: bool,
-    pub has_skeleton: bool,
     pub is_light: bool,
     pub is_proxy: bool,
 }
@@ -135,7 +131,6 @@ pub struct TelemetrySnapshot {
     pub inspected_chunk: Option<ChunkInspectorSnapshot>,
     pub selected_entity: Option<EntityId>,
     pub selected_details: Vec<String>,
-    pub console_log: Vec<String>,
 }
 
 /// Split endpoints connecting the `gpui` Main/UI Thread and the Engine Game Thread with zero locks.

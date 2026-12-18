@@ -113,15 +113,6 @@ impl LightComponent {
         }
     }
 
-    /// Isotropic flux spread over a sphere of 4π steradians.
-    pub fn point_lumens(color: [f32; 3], lumens: f32, range_m: f32, radius_m: f32) -> Self {
-        Self::point(
-            color,
-            lumens.max(0.) / (4. * std::f32::consts::PI),
-            range_m,
-            radius_m,
-        )
-    }
     #[inline]
     pub const fn with_casts_shadows(mut self, casts_shadows: bool) -> Self {
         self.casts_shadows = casts_shadows;

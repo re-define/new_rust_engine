@@ -36,10 +36,6 @@ impl EngineRuntime {
                         self.hour_override = None;
                     }
                 }
-                UiCommand::SetHourOfDay(h) => self.hour_override = Some(h.rem_euclid(24.0)),
-                UiCommand::ExecuteConsole(line) => {
-                    self.execute_console(&line);
-                }
                 UiCommand::SetViewportExtent(ext) => {
                     if ext[0] > 0 && ext[1] > 0 {
                         self.viewport_extent = ext;
@@ -49,40 +45,6 @@ impl EngineRuntime {
             }
         }
         true
-    }
-
-    fn execute_console(&mut self, line: &str) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        match parts.as_slice() {
-            ["denoise", "off"] => {
-                self.set_denoise(false);
-                self.console_log.push("denoise -> off".into());
-            }
-            ["denoise", "relax"] => {
-                self.set_denoise(true);
-                self.console_log.push("denoise -> relax".into());
-            }
-            ["shadows", "off"] => {
-                self.render_config.enable_shadows = false;
-                self.console_log.push("shadows -> off".into());
-            }
-            ["shadows", "on"] => {
-                self.render_config.enable_shadows = true;
-                self.console_log.push("shadows -> on".into());
-            }
-            ["time", h] => {
-                if let Ok(val) = h.parse::<f32>() {
-                    self.hour_override = Some(val.rem_euclid(24.0));
-                    self.console_log.push(format!("time of day -> {:.2}", val));
-                }
-            }
-            _ => {
-                self.console_log.push(format!("cmd: {line}"));
-            }
-        }
-        if self.console_log.len() > 24 {
-            self.console_log.remove(0);
-        }
     }
 
     pub(super) fn publish_telemetry(
@@ -166,7 +128,6 @@ impl EngineRuntime {
             inspected_chunk,
             selected_entity: self.selected_entity,
             selected_details: self.describe_selected_entity(),
-            console_log: self.console_log.clone(),
         };
         br.telemetry_tx.publish();
     }
@@ -224,21 +185,8 @@ impl EngineRuntime {
                 name,
                 tags_summary: self.format_tags_short(row.id, row.tags),
                 world_pos: wpos.to_array(),
-                has_mesh: self
-                    .world
-                    .component::<engine_world::MeshComponent>(row.id)
-                    .is_some()
-                    || self
-                        .world
-                        .component::<engine_world::AssemblyComponent>(row.id)
-                        .is_some(),
                 has_physics: row.tags.contains(EntityTags::PHYSICS_ACTIVE)
                     || row.tags.contains(EntityTags::PHYSICS_CAPABLE),
-                has_skeleton: self
-                    .world
-                    .component::<engine_world::SkeletonComponent>(row.id)
-                    .is_some()
-                    || row.tags.contains(EntityTags::WIND_ANIMATED),
                 is_light: row.tags.contains(EntityTags::LIGHT),
                 is_proxy: row.tags.contains(EntityTags::PROXY_LAYER),
             })

@@ -1,7 +1,7 @@
 //! Shared world-probe scheduler. Each instantiation owns a distinct GPU
 //! directory, history, scratch space and budget. A reflection can request
 //! the directional volume while the diffuse provider runs an irradiance field.
-use crate::{ScreenBrdf, ScreenProbeSeeds, dispatch::dispatch_64};
+use crate::{ScreenBrdf, dispatch::dispatch_64};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::layout::lighting_stride;
@@ -10,6 +10,7 @@ use engine_render_core::{
     DispatchSize::Groups,
     GpuSystemGraph, IndirectMode, LightingCacheFrame, RdgBufferUsage as Buffer,
     RdgImageAccess as Image, RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem,
+    ScreenProbeSeeds,
     layout::draw_flags::{
         FIELD_IRR_RES, FIELD_LEVELS, FIELD_MARK_STRIDE, FIELD_RES, FIELD_SIDE, PROBE_SPACING,
         RC_BASE_RES, RC_BUDGET, RC_CONTROL_WORDS, RC_COST_BUDGET, RC_LEVELS, RC_MAX_UPDATES,

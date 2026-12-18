@@ -365,7 +365,6 @@ pub struct EngineRuntime {
     pub hour_override: Option<f32>,
     pub viewport_extent: [u32; 2],
     pub camera_fly_speed: f32,
-    pub console_log: Vec<String>,
     last_frame_instant: Option<Instant>,
     smoothed_wall_ms: f32,
 }
@@ -482,7 +481,6 @@ impl EngineRuntime {
 
         let uaf_stack = TraitStack::default();
 
-        let gpu_name = render_thread.device_name.clone();
         Ok(Self {
             world,
             io,
@@ -533,7 +531,6 @@ impl EngineRuntime {
             hour_override: None,
             viewport_extent: [cfg.width, cfg.height],
             camera_fly_speed: 24.0,
-            console_log: vec![format!("Engine initialized on {gpu_name}")],
             last_frame_instant: None,
             smoothed_wall_ms: 16.6,
         })

@@ -283,7 +283,7 @@ pub(super) struct Report {
 impl Report {
     pub(super) fn start(path: &Path, world: &World) -> Result<Self> {
         println!("Streaming audit enabled. Per-frame catalog scans affect wall throughput.");
-        let mut out = BufWriter::new(File::create(path)?);
+        let mut out = crate::gpu_report::csv_writer(path)?;
         writeln!(
             out,
             "frame,logical_static,coincident_keys,added,removed,within_160m,within_320m,representation_changes,entity_changes,nearest_added_m,nearest_removed_m,cold_aggregates,live_entities,committed,deferred,pending_reads,physics_cells,animation_cells,mover_cells,ai_cells,nearest_representation_m,simplified_changes,nearest_simplified_m,max_visible_error_px,bounds_within_160m,bounds_within_320m,nearest_added_bound_m,nearest_removed_bound_m,eye_x,eye_y,eye_z,hlod_switches,video_frame,pts_s,luma,dark_pct,overlap_rows,clipped"

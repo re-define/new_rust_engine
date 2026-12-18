@@ -83,7 +83,9 @@ pub(super) fn record(
     let cam_bda = fb.camera_buf.device_address;
     let inst_bda = scene.instances_gpu_buf.device_address;
     let skin_bda = fb.skins_gpu_buf.device_address;
-    let dag_active = scene.device.supports_mesh_shader && scene.active_dag_instance_count > 0;
+    let dag_active = scene.device.supports_mesh_shader
+        && scene.active_dag_instance_count > 0
+        && scene.active_instance_count > 0;
     let depth_format = if virtual_pages {
         vk::Format::UNDEFINED
     } else {
