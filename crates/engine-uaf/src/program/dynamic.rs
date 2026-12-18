@@ -102,6 +102,8 @@ pub struct LayerView<'a> {
     pub phase: LayerPhase,
     pub suspended: bool,
     pub weight: f32,
+    pub method: BlendMethod,
+    pub captured: bool,
     pub graph: &'a EvaluationGraph,
     pub instance: &'a UafInstance,
 }
@@ -115,6 +117,7 @@ pub(super) struct Playing {
     pub suspended: bool,
     pub weight: f32,
     pub replacement: Option<f32>,
+    pub capture: Option<Box<transition::Capture>>,
     retire: bool,
     stop: bool,
     elapsed: f32,
@@ -226,6 +229,7 @@ impl EvaluationGraph {
             weight: 0.,
             suspended: false,
             replacement,
+            capture: transition::Capture::new(def.actions[index].profile.method, replacement),
             retire: false,
             stop: false,
             elapsed: 0.,
@@ -249,6 +253,8 @@ impl EvaluationGraph {
                     phase: p.phase,
                     suspended: p.suspended,
                     weight: p.weight,
+                    method: a.profile.method,
+                    captured: p.captured(),
                     graph: &a.graph,
                     instance: &p.instance,
                 }
@@ -296,6 +302,14 @@ impl EvaluationGraph {
 }
 
 impl Playing {
+    pub fn captured(&self) -> bool {
+        self.capture.as_ref().is_some_and(|capture| capture.ready())
+    }
+
+    pub fn needs_pose(&self) -> bool {
+        self.ramp.enter > 0. || self.capture.is_some()
+    }
+
     fn release(&mut self, parent: &mut timeline::Clocks) {
         let p = &mut self.instance.program;
         p.clocks.events.clear();
@@ -313,6 +327,9 @@ impl Playing {
         if self.stop && self.phase != LayerPhase::Leaving {
             if self.phase == LayerPhase::Queued || spec.fade_out <= 0. || self.ramp.enter <= 0. {
                 return false;
+            }
+            if !self.captured() {
+                self.capture = None;
             }
             self.elapsed = 0.;
             self.phase = LayerPhase::Leaving;
@@ -386,6 +403,9 @@ impl State {
                     if !p.retire && p.replacement.is_some() {
                         *transition = if p.phase == LayerPhase::Playing {
                             p.replacement = None;
+                            p.capture = None;
+                            Transition::Retire
+                        } else if p.captured() {
                             Transition::Retire
                         } else {
                             Transition::Freeze

@@ -137,7 +137,7 @@ impl EvaluationVm {
                 } if inst.program.layers.as_ref().is_some_and(|s| {
                     s.entries
                         .iter()
-                        .any(|p| p.id.stack == slot && p.ramp.enter > 0.)
+                        .any(|p| p.id.stack == slot && p.needs_pose())
                 }) =>
                 {
                     self.pending.push(Work::Run(Task::Layers(slot)));
@@ -290,7 +290,7 @@ impl EvaluationVm {
                         pose_slot(&mut self.stack, depth + 1, bones).copy_from(&inst.current_pose);
                     }
                     for entry in &mut layers.entries {
-                        if entry.id.stack != slot || entry.ramp.enter <= 0. {
+                        if entry.id.stack != slot || !entry.needs_pose() {
                             continue;
                         }
                         let spec = &graph.stacks[slot].actions[entry.action];
@@ -302,34 +302,16 @@ impl EvaluationVm {
                         stats.blend_depth = stats.blend_depth.max(depth + 1 + sub.blend_depth);
                         let target = pose_slot(&mut self.stack, depth, bones);
                         target.copy_from(&entry.instance.current_pose);
-                        let (mask, additive) = if entry.replacement.is_some() {
-                            let (dst, base) = self.stack.split_at_mut(depth + 1);
-                            combine(
-                                graph,
-                                ctx.bank,
-                                &base[0],
-                                &mut dst[depth],
-                                WeightMap::Uniform(1.),
-                                spec.mask,
-                                spec.additive,
-                            );
-                            (Mask::FullBody, false)
-                        } else {
-                            (spec.mask, spec.additive)
-                        };
-                        let target = &mut self.stack[depth];
-                        combine(
+                        let (scratch, base) = self.stack.split_at_mut(depth + 1);
+                        let target = &mut scratch[depth];
+                        composite(
                             graph,
                             ctx.bank,
+                            entry,
+                            spec,
                             &inst.current_pose,
                             target,
-                            if spec.profile.uniform() {
-                                WeightMap::Uniform(entry.weight)
-                            } else {
-                                WeightMap::Profile(&spec.profile, entry.ramp)
-                            },
-                            mask,
-                            additive,
+                            base.first(),
                         );
                         std::mem::swap(&mut inst.current_pose, target);
                     }
@@ -344,6 +326,65 @@ impl EvaluationVm {
         inst.last_evaluation = stats;
         inst.program.evaluated = inst.last_update.revision;
         inst.last_root_motion
+    }
+}
+
+fn composite(
+    graph: &EvaluationGraph,
+    bank: &crate::MotionBank,
+    entry: &mut dynamic::Playing,
+    spec: &dynamic::Action,
+    source: &CompactPose,
+    target: &mut CompactPose,
+    base: Option<&CompactPose>,
+) {
+    let profile = &spec.profile;
+    let map = if profile.uniform() {
+        WeightMap::Uniform(entry.weight)
+    } else {
+        WeightMap::Profile(profile, entry.ramp)
+    };
+    if entry.replacement.is_none() {
+        combine(graph, bank, source, target, map, spec.mask, spec.additive);
+        return;
+    }
+    let base = base.expect("replacement preserves the stack base");
+    combine(
+        graph,
+        bank,
+        base,
+        target,
+        WeightMap::Uniform(1.),
+        spec.mask,
+        spec.additive,
+    );
+    let Some(capture) = &mut entry.capture else {
+        combine(graph, bank, source, target, map, Mask::FullBody, false);
+        return;
+    };
+    if capture.ready() {
+        capture.apply(profile, entry.ramp.enter, target);
+        if entry.ramp.leave > 0. {
+            // Source clocks have already gone away. Release the whole
+            // captured contribution into today's base without resurrecting them.
+            let leave = blend::Ramp {
+                enter: profile.longest,
+                ..entry.ramp
+            };
+            combine(
+                graph,
+                bank,
+                base,
+                target,
+                WeightMap::Profile(profile, leave),
+                Mask::FullBody,
+                false,
+            );
+        }
+    } else if !entry.suspended {
+        capture.record(profile, entry.ramp.enter, source, target);
+    } else {
+        combine(graph, bank, source, target, map, Mask::FullBody, false);
     }
 }
 
@@ -369,9 +410,7 @@ fn combine(
     let alpha = |bone: Option<usize>| {
         let factor = match map {
             WeightMap::Uniform(w) => w,
-            WeightMap::Profile(profile, time) => {
-                bone.map_or_else(|| profile.alpha(time, 1.), |i| profile.joint(time, i))
-            }
+            WeightMap::Profile(profile, time) => profile.channel(time, bone),
         };
         factor * bone.zip(weights).map_or(1., |(i, m)| m[i])
     };

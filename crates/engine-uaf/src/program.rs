@@ -1,4 +1,6 @@
 //! Shared graph, actor-local update state and worker-local, read-only-in-time pose VM.
+mod transition;
+pub use transition::BlendMethod;
 mod blend;
 pub use blend::BlendCurve;
 mod branch;

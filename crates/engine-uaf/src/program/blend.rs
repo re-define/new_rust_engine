@@ -1,5 +1,6 @@
 //! Blend time is independent of the spatial mask. Time scales dilate a
 //! joint's ramp without changing the pose it eventually reaches.
+use super::BlendMethod;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -33,6 +34,7 @@ impl BlendCurve {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(super) struct Spec {
+    method: BlendMethod,
     curve: BlendCurve,
     hip: f32,
     bones: BTreeMap<String, f32>,
@@ -40,6 +42,7 @@ pub(super) struct Spec {
 impl Default for Spec {
     fn default() -> Self {
         Self {
+            method: BlendMethod::Live,
             curve: BlendCurve::Linear,
             hip: 1.,
             bones: BTreeMap::new(),
@@ -48,8 +51,9 @@ impl Default for Spec {
 }
 
 pub(super) struct Profile {
-    curve: BlendCurve,
-    hip: f32,
+    pub method: BlendMethod,
+    pub curve: BlendCurve,
+    pub hip: f32,
     scales: Box<[f32]>,
     pub longest: f32,
 }
@@ -76,6 +80,7 @@ impl Spec {
             longest = longest.max(scale);
         }
         Ok(Profile {
+            method: self.method,
             curve: self.curve,
             hip: self.hip,
             scales: scales.into_boxed_slice(),
@@ -96,7 +101,13 @@ impl Profile {
         self.curve.sample(time.enter / scale) * (1. - self.curve.sample(time.leave / scale))
     }
     pub fn joint(&self, time: Ramp, bone: usize) -> f32 {
-        self.alpha(time, self.scales.get(bone).copied().unwrap_or(1.))
+        self.alpha(time, self.scale(bone))
+    }
+    pub fn channel(&self, time: Ramp, bone: Option<usize>) -> f32 {
+        self.alpha(time, bone.map_or(1., |i| self.scale(i)))
+    }
+    pub fn scale(&self, bone: usize) -> f32 {
+        self.scales.get(bone).copied().unwrap_or(1.)
     }
     pub fn hip(&self, time: Ramp) -> f32 {
         self.alpha(time, self.hip)

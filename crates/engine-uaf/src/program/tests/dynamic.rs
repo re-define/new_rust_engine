@@ -347,3 +347,61 @@ fn per_bone_durations_apply_to_bound_channels_and_survive_an_early_stop() {
         );
     }
 }
+
+#[test]
+fn captured_transitions_follow_evaluations_release_old_windows_and_replay() {
+    use serde_json::json;
+    for (method, frames) in [("freeze", 1), ("inertial", 2), ("dead_blend", 2)] {
+        let mut data = interruption_graph();
+        data["nodes"][1]["actions"]["brace"]["blend"] = json!({
+            "method":method,"curve":"smooth","bones":{"wrist_r":1.5}
+        });
+        let mut bank = bank();
+        bank.set_evaluation_graph(data.to_string().as_bytes())
+            .unwrap();
+        let graph = bank.graph.evaluation();
+        let stack = TraitStack::default();
+        let mut ctx = context(&bank);
+        ctx.dt = 0.025;
+        let mut a = actor(&bank, 1);
+        let lift = graph.push_layer(&mut a, "body", "lift").unwrap();
+        stack.tick(&ctx, &mut a);
+        let next = graph.transition_to(&mut a, "body", "brace", 0.4).unwrap();
+        for _ in 0..3 {
+            stack.update(&ctx, &mut a);
+        }
+        assert!(!graph.layers(&a).last().unwrap().captured);
+        assert_eq!(graph.layers(&a).count(), 2);
+        for i in 0..frames {
+            stack.tick(&ctx, &mut a);
+            assert_eq!(graph.layers(&a).last().unwrap().captured, i + 1 == frames);
+        }
+        let mut replay = a.clone();
+        stack.tick(&ctx, &mut a);
+        stack.tick(&ctx, &mut replay);
+        assert_eq!(a.notifies().len(), 1);
+        assert_eq!(
+            (a.notifies()[0].layer, a.notifies()[0].kind),
+            (Some(lift), NotifyKind::End)
+        );
+        assert_eq!(a.last_evaluation.samples, 2);
+        assert_eq!(graph.layers(&a).map(|l| l.id).collect::<Vec<_>>(), [next]);
+        let mut cancelled = a.clone();
+        assert!(graph.stop_layer(&mut cancelled, next));
+        for _ in 0..25 {
+            stack.tick(&ctx, &mut a);
+            stack.tick(&ctx, &mut replay);
+            stack.tick(&ctx, &mut cancelled);
+            assert_eq!(a.current_pose.rotations, replay.current_pose.rotations);
+            assert!(a.current_pose.rotations.iter().all(|q| q.is_normalized()));
+            assert!(a.notifies().is_empty() && cancelled.notifies().is_empty());
+        }
+        assert_eq!(graph.layers(&cancelled).count(), 0);
+        let layer = graph.layers(&a).next().unwrap();
+        assert_eq!(layer.phase, LayerPhase::Playing);
+        assert!(!layer.captured);
+        assert!(
+            a.current_pose.rotations[8].abs_diff_eq(layer.instance.current_pose.rotations[8], 1e-6)
+        );
+    }
+}
