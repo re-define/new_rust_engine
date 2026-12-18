@@ -84,6 +84,23 @@ cargo run --release --locked -p citadel-studio -- --scene afterlight --assets ta
 
 每个模拟步在图执行前输出一条 `PICO` 记录，包含步号、上个姿态的步号、脚底位置、实际位移、动作库、姿势索引、局部旋转和混合层。录制时可在两种帧率下比较同一个步号，显示帧号无需相同。意图按每个输入帧第一步采样，所以比较跨帧率录制时，要让意图变化发生在两边都能收到输入的步号上。上身指令直接按固定步触发，不受这个限制。
 
+### 从干净工作目录复录
+
+在仓库根目录运行下面两条命令。需准备本地 Afterlight 运行资产、具备硬件光追的 Vulkan 设备和带 libass、libx264 的 FFmpeg。脚本默认从 PATH 找 FFmpeg，也接受 `--ffmpeg` 指向可执行文件的绝对路径。中文字幕使用微软雅黑。
+
+```powershell
+cargo build --release --locked -p citadel-studio
+python -B scenes/afterlight/review/pico_record.py
+```
+
+[录制脚本](../../scenes/afterlight/review/pico_record.py) 将副本放在 `target/pico-showcase/assets`。它在 30 fps 下记录脚底位置，平滑跟拍镜头，再用 60 fps 录制 1080p 画面。两次均运行 11 秒。它对比每条模拟步记录，检查支撑、回执、动作库顺序和打断时的权重，再生成以下文件。
+
+- `captures/Pico-Showcase-Clean.mp4` 是引擎直接录制的无字幕画面。
+- `captures/Pico-Showcase.mp4` 给同一段视频加上动作名称、顶部混合层的权重、数据库名称、速度和模拟步号。百分比表示当前层权重，不能当成片段播放进度。
+- `target/pico-showcase/scout.log` 和 `capture.log` 记录两次运行。用 `--labels-only` 复用日志和无字幕视频重新生成标注。修改过场景或动作后请完整复录，并用新的 `--work` 指定空目录。可通过 `--output` 分开保存各版视频。
+
+`STEP` 标明录制这帧时接纳的模拟步。稳定的 60 fps 录制恰好每帧一个固定步，插值系数为零，屏幕显示前一个端点。第一帧没有可用的上一姿态，会直接显示第一次求值结果。因此可以在 `STEP 0207` 读到防护的权重，在 `STEP 0208` 看见新动作。对比的是角色模拟，两个分辨率的光照和抗锯齿历史不要求逐像素相同。
+
 ## 可复现检查
 
 准备好 Vulkan 和场景导出资产后，固定时刻和镜头。先用 [花箱地砖](../../scenes/afterlight/cameras/neon-floor.json) 排除角色干扰，再用 [送货员镜头](../../scenes/afterlight/cameras/courier.json) 检查脚底和外壳。[树冠镜头](../../scenes/afterlight/cameras/canopy.json) 适合观察植被层级，[跨城镜头](../../scenes/afterlight/cameras/cross-city.json) 适合观察预取和卸载。不要把不同机位的耗时差当成单个开关的成本。
