@@ -1,51 +1,56 @@
-# engine-procgen · 用规则生成植被、岩体与放置
+# engine-procgen · 纯 Rust 程序化植被、岩石与生态位分布生成
 
-[模块索引](../modules.md) · [包清单](../../crates/engine-procgen/Cargo.toml) · [一帧的生命周期](../architecture.md) · [模块边界](../module-boundaries.md) · [场景接入](../scenes.md)
+[模块索引](../modules.md) · [包清单](../../crates/engine-procgen/Cargo.toml) · [引擎全景架构](../architecture.md)
 
-假设要在河岸种树。先决定哪里可以长树，再决定一棵树长什么样，最后决定哪些结果要交给场景。这个包提供前两步的 CPU 算法，并能把生成的网格交给资产烘焙器。当前工作区没有其他包直接依赖它。读完这里不会在潮汐港找到一条每帧调用它的系统。
+## 1. 模块作用与定位
 
-## 从一块河岸得到放置表
+`engine-procgen` 是完全运行在 CPU 端的确定性程序化资产与世界散布套件，直接产出标准 `engine-assets` 资源（`MeshAsset`、`TextureAsset`、`ColliderShape`、`AssemblyPartPlacement` 与 `.ndag` v12 `PagedDagMetadata`），不依赖 GPU 或特定场景：
+1. **3D 实体植被与 Nanite Assembly 生成**（无透明插片卡片，真实 3D 枝干/针叶簇 + 12 骨层次风动蒙皮 + 程序化树皮 PBR 贴图）；
+2. **高精度地质岩石生成**（3D Voronoi 脆性断裂 + 倾角岩层 + 切线法线/曲率/空腔 AO/16-bit 高度置换贴图）；
+3. **规则驱动生态位散布（PCG）**（按海拔、坡度、曲率、岸线距离与树冠排斥半径生成分块放置点）；
+4. **直连虚拟几何烘焙**（一键把程序化生成的网格烘焙为混合三角+SGGX 体素 `.ndag` v12 分页元数据）。
 
-[PcgChunk](../../crates/engine-procgen/src/biome.rs#L51)描述一块正方形的水平原点、边长和种子。调用方传入若干[分布规则](../../crates/engine-procgen/src/biome.rs#L9)，以及高度、地形法线、距水岸距离和排除区四种查询。
+> 当前工作区状态：`engine-procgen` 作为独立可复用资产生成套件维护并通过完整单测；当前默认演示场景 `scene-afterlight` 使用 Blender 导出的城市资产，暂未在运行时直接依赖 `engine-procgen`。
 
-1. [候选生成](../../crates/engine-procgen/src/biome.rs#L77)按候选数决定网格边长，在区块外围留边，按格枚举。候选数是试验次数，不能保证最后放下这么多树。
-2. [PointPattern](../../crates/engine-procgen/src/biome.rs#L59)只选择格内偏移。`Grid` 取格心，`Scatter` 用调用方提供的随机偏移。两者后续经历完全相同的地形筛选。
-3. 先剔除道路等禁放区域，再检查岸线距离与海拔，最后用法线的 Y 分量限制坡度。对单位法线，越接近竖直向上说明地面越平。海拔合适的悬崖仍可被这一步排除。
-4. [层内竞争](../../crates/engine-procgen/src/biome.rs#L101)比较当前候选与本层已经接受的水平点。启用间距限制时，距离过近就放弃。先被接受的点保留。每条规则重新建立列表，相邻区块也没有互相检查，层间与跨区最小距离要由调用方另行保证。
-5. 通过后才生成朝向和缩放，写出 [PcgPlacement](../../crates/engine-procgen/src/biome.rs#L25)。`variant` 记录候选序号，场景可以据此选模型。函数返回放置列表，实体创建和实例驻留仍由场景负责。
+---
 
-### 固定种子后为什么还会变
+## 2. 核心架构与文件布局
 
-同一个求值过程按顺序消费随机数。即使用格心布点，调用者也先准备了抖动值。若修改了禁放区，某个候选从接受变成拒绝，就不会再抽它的朝向与尺度，后续随机序列也可能错位。复现问题要一起固定种子、规则顺序、查询结果和候选遍历顺序。区块种子由调用者提供，若每块复用同一串种子，局部图案可能重复。
-
-[格心测试](../../crates/engine-procgen/src/biome.rs#L155)给了一个可以手算的例子。在以原点为中心的方形上放四个格心，禁止负 X 半区。最后只剩右侧两处，改用散布只改变格内位置，禁放区仍生效。
-
-## 从配方生成可复用几何
-
-| 输出 | 生成过程 | 使用时要看什么 |
+| 源码文件 | 核心类型与入口 | 职责说明 |
 | --- | --- | --- |
-| [整棵树](../../crates/engine-procgen/src/foliage.rs#L315) | 先沿弯曲主干做管状表面，再按树种冠形布主枝、侧枝和针叶，生成树皮贴图和蒙皮信息 | 可取统一网格或分离的木质与冠层，二者的材质和风动绑定要相容 |
-| [针叶树装配](../../crates/engine-procgen/src/foliage.rs#L586) | 建独立主干和可反复引用的枝簇，沿树干旋转、缩放和挂接枝簇 | 唯一部件的面数决定复用素材规模，放置后的有效面数还要乘各部件的出现次数 |
-| [岩体](../../crates/engine-procgen/src/geology.rs#L226) | 从细分球面出发，用切面、倾斜岩层与裂隙改变顶点，再重算法线与纹理坐标 | 使用生成后的界限确定放置和裁剪，防止沿用球体初始范围 |
+| [rng.rs](../../crates/engine-procgen/src/rng.rs) | `Rng` | 各生成器共用的确定性 64-bit LCG 随机数器（支持独立盐值 `with_salt`、`next_f32`、`range`、`unit_dir`） |
+| [foliage.rs](../../crates/engine-procgen/src/foliage.rs) | `TreeSpecies`、`FoliageRecipe`、`GeneratedFoliageAsset`、`GeneratedFoliageAssembly`、`generate_high_precision_tree`、`generate_conifer_assembly`、`generate_bark_pbr_textures` | 生成真实 3D 树干、多级分枝与叶簇网格，调用 `engine_assets::skin_foliage_mesh` 绑定 12 骨风动权重，或拆分为共享部件 + 实例变换的 `NaniteAssembly` |
+| [geology.rs](../../crates/engine-procgen/src/geology.rs) | `RockKind`、`GeologyRecipe`、`GeneratedRockAsset`、`generate_high_precision_rock`、`generate_rock_pbr_textures`、`ridged_fbm3` | 在细分球/柱基底上叠加 Voronoi 节理断裂与分层噪声，生成网格、凸包碰撞代理及 PBR + 16-bit 置换贴图 |
+| [biome.rs](../../crates/engine-procgen/src/biome.rs) | `BiomeLayerRule`、`PcgChunk`、`PcgPlacement`、`PointPattern`（`Scatter` / `Grid`）、`evaluate_pcg_chunk` | 按网格或随机分布评估地形高度场回调，过滤坡度/海拔/海岸线并按半径执行空间排斥 |
+| [baker.rs](../../crates/engine-procgen/src/baker.rs) | `BakedVirtualGeometry`、`bake_cluster_lod_and_voxels` | 衔接 `engine_assets::{bake_mesh_dag_bvh, pack_dag_into_pages}` 输出内存分页虚拟几何元数据 |
 
-[bake_cluster_lod_and_voxels](../../crates/engine-procgen/src/baker.rs#L23)把网格、体素许可和可选缓存目录交给[统一的分页几何构建](engine-assets.md)。成功时返回网格副本、分页元数据、内容键和缓存命中标记。命中缓存能节省构建工作，后续细节页是否驻留仍由渲染器决定。
+---
 
-## 接入场景时选择哪条路径
+## 3. 执行流程
 
-想让一棵树拥有稳定身份、碰撞和交互，可把生成结果注册为资产并在场景定义实体。只用作大片远景时可组织为静态放置，交给[表示管理](../streaming.md)选择原始页或聚合页。这两种都需要场景显式接入。
+```mermaid
+flowchart LR
+  R["FoliageRecipe / GeologyRecipe<br/>+ 确定性种子"] --> GEN["CPU 网格与 PBR 贴图生成<br/>共享 rng::Rng + 12 骨风动蒙皮"]
+  GEN --> BK["baker::bake_cluster_lod_and_voxels<br/>→ .ndag v12 PagedDagMetadata"]
+  HF["地形高度/法线回调 + BiomeLayerRule"] --> PCG["evaluate_pcg_chunk<br/>Scatter / Grid + 排斥过滤"]
+  PCG --> OUT["Vec<PcgPlacement><br/>供场景装配为 ChunkBlueprint 实体"]
+```
 
-现在的[潮汐港](scene-afterlight.md)使用 Blender 导出的放置。命令行 `--pcg grid` 或 `--pcg scatter` 切换的是[GPU 粒子发射点](render-effects.md)。若改了这个开关却看到建筑和行道树原地不动，这是预期的。
+---
 
-## 工作区依赖
+## 4. 工作区依赖与边界
 
 | 关系 | 包 |
 | --- | --- |
 | 直接依赖 | [engine-assets](engine-assets.md) |
+| 外部依赖 | `glam`、`serde` |
+| 上层使用者 | 当前无默认场景直接引入（可随时由新 `scene-*` 或离线工具接入） |
 
-## 验证
+---
 
-先验证固定输入下的点集，再用[生成与烘焙测试](../../crates/engine-procgen/src/biome.rs#L193)检查树、岩体和派生几何能否接起来。判断分布错误时先看候选和被拒的条件，判断轮廓错误时再看网格与烘焙产物。
+## 5. 验证命令
 
 ```powershell
 cargo test --locked -p engine-procgen
 ```
+验证植被树/装配体生成、岩石断裂与 PBR/置换贴图、PCG 生态位分布规则及虚拟几何直连烘焙。

@@ -1,105 +1,169 @@
-# 引擎架构与一帧的生命周期
+# 引擎全景架构与一帧的生命周期
 
-[项目首页](../README.md) · [模块手册](modules.md) · [扩展边界](module-boundaries.md) · [执行图](system-graphs.md) · [运行与排查](operations.md)
+[项目首页](../README.md) · [全部 23 个模块手册](modules.md) · [模块边界与扩展](module-boundaries.md) · [UAF 动画运行时](uaf.md) · [执行图](system-graphs.md) · [运行与排查](operations.md)
 
-把镜头停在 Afterlight 夜市。送货员走到路线尽头，转身，背后的列车仍在移动。地砖上既有招牌的倒影，也有车灯扫过的亮带。屏幕上这些变化在同一时刻出现，产生它们的计算却可能来自不同帧。
+理解实时引擎的一帧，核心只围绕三个不变量：**谁拥有当前状态、下一位读者在哪个边界看见变化、以及跨帧历史在何时合法重用或必须失效**。本文从启动装配、线程模型、时间体系、World 系统图、动画/物理双阶段交接、双 ECS 快照投影、RDG 显存别名编译，一直追踪到 Vulkan RHI 多队列提交与呈现。
 
-读完整帧时只跟踪三件事。**谁拥有当前状态，下一位读者何时看见变化，这份数据何时可以重用。** 下面从打开街区开始，跟着送货员走到最终像素。
+---
 
-## 启动与退出
+## 1. 分层架构与 23 个 Crate 拓扑
 
-[Studio 入口](../apps/citadel-studio/src/main.rs#L19) 解析运行模式和场景，[注册表](../apps/citadel-studio/src/packages.rs#L24) 把清单中的构建器名对应到 Rust 函数。场景包可以使用现有构建器改变清单与资产。引入全新的 Rust 行为需要登记对应实现。
+整个工作区按严格的单向依赖组织为 5 层，并由自动化边界测试 [module_boundaries.rs](../crates/engine-runtime/tests/module_boundaries.rs) 在每次 CI 与本地测试中强制校验：
 
-[场景加载](../crates/engine-runtime/src/scene.rs#L344) 先用清单里的流送策略创建运行时。[初始化](../crates/engine-runtime/src/runtime.rs#L455) 准备资源表、World、工作池、异步 IO、查询视图、物理线程和渲染线程。交互模式带原生窗口，离屏模式仍会创建设备。[场景构建](../scenes/afterlight/src/lib.rs#L286) 安装内容、行为和系统，再由运行时登记外部区块并校验执行计划。
+```mermaid
+flowchart TB
+  L0["第 0 层 · 基础与并发<br/>engine-core · engine-jobs · engine-telemetry"]
+  L1["第 1 层 · 资产、世界与模拟域<br/>engine-assets · engine-procgen · engine-world · engine-physics · engine-mover · engine-uaf"]
+  L2["第 2 层 · 图形硬件与渲染核心<br/>engine-rhi-vulkan · engine-render-core"]
+  L3["第 3 层 · 独立可替换渲染功能包（互不依赖）<br/>render-geometry · render-material · render-shadow · render-lighting · render-denoise · render-effects · render-post · render-ngx"]
+  L4["第 4 层 · 运行时装配、UI 与场景宿主<br/>engine-runtime · engine-ui · scene-afterlight · citadel-studio"]
 
-退出时方向相反。停止产生新帧，取回仍在途的回复，等相关工作完成，再释放使用它们的资源。基准和抓图使用 [flush](../crates/engine-runtime/src/render_thread.rs#L269) 划出明确的完成边界。[报告导出](../apps/citadel-studio/src/main.rs#L124) 在相应运行模式返回后进行，此时才能检查报告是否完整、资源是否按预期退役。
+  L0 --> L1
+  L0 --> L2
+  L1 --> L2
+  L2 --> L3
+  L1 --> L4
+  L2 --> L4
+  L3 --> L4
+```
 
-## 一帧的读写顺序
+关键隔离约束：
+- `engine-world` 不依赖物理、移动、动画或渲染核心，只维护空间 SoA 块、分页原型组件、变更/删除日志与分区/HLOD 选择。
+- `engine-uaf` 在正常构建中不依赖 `engine-mover` 或 `engine-physics`，二者通过 `engine-core::motion` 中的 `TraversalMotion` 与 `MotionProgram` 契约协作。
+- 8 个 `render-*` 功能包之间**零互相依赖**，且 `render-lighting`、`render-denoise`、`render-effects`、`render-material`、`render-post` 不允许直接导入 `engine-rhi-vulkan` 或 `ash`。
+- `engine-ui` 在工作区内仅直接依赖 `engine-telemetry`（开启 `bridge` 特性），完全隔离游戏线程状态与 Vulkan 句柄。
 
-[EngineRuntime::step_frame](../crates/engine-runtime/src/runtime.rs#L619) 是游戏线程的主入口。图中实线表示本次更新需要的数据，虚线表示以后某次更新才能使用的结果。桌面界面、基准和录像都可以进入这条路径。
+---
+
+## 2. 线程模型与跨帧流水线
+
+引擎在运行时维护 **6 类独立执行上下文**，避免游戏侧动画/移动计算与渲染侧命令录制或磁盘流送互相抢占线程：
+
+| 线程 / 线程池 | 名称 | 所在模块 | 核心职责与并发边界 |
+| --- | --- | --- | --- |
+| **UI 主线程** | OS / GPUI 主线程 | `engine-ui` | 承载 `gpui` 检查器界面与 Win32 浮动子窗口 `ViewportSurface`，仅通过无锁 `UiBridge` 发送输入/命令并读取三缓冲 `TelemetrySnapshot`。 |
+| **游戏线程 (GT)** | `engine-game-thread` | `engine-runtime` | 独占 `World`、`QueryWorld`、`RigCache`、`PosePublication`、`ExtractionCache`，按 `WorldSystemGraph` 推进单帧。 |
+| **游戏工作池** | `engine-game-worker` | `engine-jobs` | 执行 ECS 并行波次、批量 `NpcMover`、`evaluate_pose_jobs` 并行姿态求值与蒙皮。 |
+| **后台物理线程** | `engine-physics-thread` | `engine-physics` | 独占 `RapierBackend`，通过 `bounded(1)` 通道接收封印后的 `PhysicsInputBuffer`，与 Frame N+1 游戏/渲染重叠求解。 |
+| **渲染线程 (RT)** | `engine-render-thread` | `engine-runtime` + `engine-render-core` | 独占 `GpuSceneCache`、`GpuTransferStaging`、`RenderSystemGraph` 与 `WorkerCommandPools`，接收不可变 `RenderSnapshot`，编译 RDG 并组装 `RhiFramePacket`。 |
+| **渲染工作池** | `engine-render-worker` | `engine-jobs` | 与 `engine-game-worker` 完全隔离，专用于平行录制传统几何/阴影的 Vulkan 二级命令缓冲。 |
+| **RHI 提交线程** | `engine-rhi-thread` | `engine-rhi-vulkan` | 独占 `VulkanSwapchain`、`BatchPool`、三类队列（Transfer / AsyncCompute / Graphics），负责时间线等待、延迟资源回收、命令提交、呈现与时间戳回读。 |
+| **异步 IO 池** | `engine-io-{i}` | `engine-jobs` | 优先级老化线程池，按独立配额 `IoLane` 服务 `.wcell` 分区、`.ndag` 几何页、`.vtex` 贴图块与 `static.rpack` 归档读取。 |
+
+```mermaid
+sequenceDiagram
+  participant GT as 游戏线程 (GT)
+  participant PH as 物理线程 (Rapier)
+  participant RT as 渲染线程 (RT)
+  participant RHI as RHI 线程 (Vulkan)
+
+  Note over GT,RHI: 典型稳态帧 N（MAX_FRAMES_IN_FLIGHT = 2）
+  PH-->>GT: PhysicsReceive 回收帧 N-1 刚体解与接触冲量
+  GT->>GT: Streaming → SceneFixed → SceneQuery → Mover → Animation(PrePhysics) → PhysicalPose(Targets)
+  GT->>PH: PhysicsSimulation 异步投递帧 N PhysicsInputBuffer
+  par 物理求解与后段动画/快照并行
+    PH->>PH: Rapier 60Hz 子步求解（LWC 浮动原点）
+  and
+    GT->>GT: AnimationPostPhysics → BoneSockets → Migration → ExtractSnapshot
+    RT-->>GT: 回收帧 N-1 统计与退役 SnapshotBuffers
+    GT->>RT: 异步投递不可变 RenderSnapshot(N)
+  end
+  RT->>RT: GPU Scene 更新 → 7 个渲染功能包录制 → RDG 别名编译
+  RT->>RHI: 异步投递 RhiFramePacket(N)
+  RHI->>RHI: 等待槽 N-2 完成 → 回收延迟删除 → DMA/Compute/Graphics 提交 → Present
+```
+
+---
+
+## 3. 启动与退出时序
+
+1. **入口与注册**：[apps/citadel-studio/src/main.rs](../apps/citadel-studio/src/main.rs) 解析 CLI 模式与参数，通过组合根 [packages.rs](../apps/citadel-studio/src/packages.rs) 注册场景包（如 `scene_afterlight::register`）和可选外部重建提供者（`render_ngx::create`）。
+2. **运行时初始化**：[scene.rs](../crates/engine-runtime/src/scene.rs) 读取 `scene.json` 清单与流送策略，调用 [EngineRuntime::new_with_device](../crates/engine-runtime/src/runtime.rs) 创建 `VulkanDevice`（先向可选 `ExtensionRequest` 询问所需扩展）、`AssetRegistry`、`World`、双 `WorkerPool`、`IoPool`、`QueryWorld`、`PhysicsThread`、`RenderThread`（含 `RhiThread` 与全套 Slang 着色器管线）。
+3. **场景构建与图校验**：场景构建函数向 `SceneBuilder` 写入持久实体、分区蓝图、动画库/骨架、行为控制器与自定义 ECS 系统，最后由运行时挂载外部区块流送源并编译校验 `WorldSystemGraph` 与 `RenderSystemGraph`。
+4. **有序退出**：逆序停止新帧生成 → `RenderThread::flush()` 等待在途渲染与 GPU 时间线归零 → `PhysicsThread` 优雅结束 → 释放延迟删除队列与 Vulkan 设备对象 → 导出 Trace / 资源验证 / CSV 报告。
+
+---
+
+## 4. 统一时钟与模拟步（FrameTime & StepPlan）
+
+[EngineClock::advance](../crates/engine-core/src/time.rs) 将每帧接收的 `FrameInput`（墙钟增量 `wall_dt_s`、运行模式 `TimeMode`、镜头切换标记）转换为统一的 `FrameTime`：
+
+| 字段 | 语义 | 消费者 |
+| --- | --- | --- |
+| `frame_id` | 每次主循环严格递增的帧身份，即使暂停或零步也会递增 | GT、快照、RT、RHI、Trace、遥测 |
+| `steps: StepPlan` | 本帧新接纳的 60 Hz（`FIXED_DT = 1/60 s`）整数模拟步区间 `ids()` 与步数 `count` | `FixedSimulation`、`MoverComponent`、`RapierBackend`、固定步 UAF 图 |
+| `steps.alpha` | 上一个与当前固定步之间的显示插值进度 `[0, 1]`（单步模式下锁定 `1.0` 并在后续零步帧保持） | 刚体显示插值、Mover 显示位姿、固定步动画显示插值 |
+| `history_epoch` | 首帧或镜头硬切时递增，不倒退游戏时间即可通知所有时域历史失效 | 渲染重投影、TAA/DLSS、阴影/反射/探针历史 |
+| `QueryStamp` / `PhysicsStamp` | 分别记录“查询树包含到哪一帧的输入”与“刚体反馈来自哪一次提交和末步” | `SceneQueries`、`PhysicsFeedback`、UI 遥测与系统图导出 |
+
+交互模式下单帧接纳的游戏时间受 50 ms 上限保护，防止卡顿引发死亡螺旋；暂停冻结游戏时间但保留自由相机的 `view_dt_s`、异步 IO 与 GPU 回收；离线录制按目标输出帧率精确步进。
+
+---
+
+## 5. 游戏线程一帧的精确执行顺序（WorldSystemGraph）
+
+[EngineRuntime::step_frame](../crates/engine-runtime/src/runtime.rs) 按 [WorldSystemGraph](../crates/engine-runtime/src/runtime/graph.rs) 编译后的确定性拓扑依次执行以下 18 个具名阶段与 ECS 相位：
 
 ```mermaid
 flowchart TD
-  I["输入、早期相机、统一时钟"] --> P["领取已完成的刚体结果"]
-  P --> W["流送、组件提交和活动选择"]
-  W --> E["场景系统与固定步"]
-  E --> Q["同步环境查询"]
-  Q --> M["Mover 推进角色并更新胶囊"]
-  M --> A["动画、接触修正与骨骼碰撞"]
-  A --> S["提交本轮物理输入"]
-  S --> B["后台刚体求解"]
-  B -.-> P
-  A --> L["挂点、晚期变换与迁移"]
-  L --> X["提取只读渲染快照"]
-  S --> X
-  X --> R["渲染线程准备 GPU Scene 与执行图"]
-  R --> H["RHI 提交队列和呈现"]
-  H -.-> R
+  S1["1. PhysicsReceive<br/>领取帧 N-1 PhysicsOutputBuffer"] --> S2["2. PhysicsFeedback & PhysicsWriteback<br/>过滤外来冲量 / 同步动态查询树 / 写回刚体位姿"]
+  S2 --> S3["3. PostPhysics → PreStreaming → WorldStreaming → StreamingCommit<br/>预测视锥+模拟原点分区流送 / 渐进提交 .wcell"]
+  S3 --> S4["4. AgentActivity<br/>稀疏空间唤醒域 / 4Hz 后台 AI"]
+  S4 --> S5["5. PreSimulation → FixedSimulation (× steps)<br/>场景固定步系统与 RotationMotor"]
+  S5 --> S6["6. PhysicsBindings → SceneQuery<br/>同步刚体/代理/关节绑定 → 更新 QueryWorld 子步运动学视图"]
+  S6 --> S7["7. PreMovement → NpcMover → CharacterQueries<br/>批量行为+Mover 60Hz 扫掠+固定步 UAF → 发布新胶囊"]
+  S7 --> S8["8. Animation → EvaluateAnimation<br/>UafModule PrePhysics(GT→WT) / 错峰并行 PoseJob / 排序通知"]
+  S8 --> S9["9. PhysicalPose (PrePhysics) → BoneQueries<br/>复制蒙皮切片 / 准备运动学骨骼与关节马达目标 / 同步骨骼碰撞体"]
+  S9 --> S10["10. PhysicsSimulation<br/>封印 PhysicsInputBuffer 异步提交至 Rapier 线程"]
+  S10 --> S11["11. AnimationPostPhysics<br/>PhysicalPose 混合刚体结果 / PoseStage::Published / UafModule PostPhysics+EndTick"]
+  S11 --> S12["12. BoneSockets → LateTransform → Migration<br/>更新挂点变换 / 跨块实体迁移"]
+  S12 --> S13["13. RenderExtraction → ExtractSnapshot → EndFrame<br/>增量提取不可变 RenderSnapshot 并投递至渲染线程"]
 ```
 
-### 先让上一轮完成的物理结果生效
+### 关键交接设计
+- **同步查询 vs 异步求解**：`SceneQuery` 在 `NpcMover` 前将静态、运动学（含每个 60 Hz 子步插值位姿）与上一轮动态刚体写入 `QueryWorld`，并行移动作业只读共享 `QueryView`；批量结束后 `CharacterQueries` 与 `BoneQueries` 才增量发布新胶囊和骨骼代理，彻底杜绝线程遍历顺序相关的竞态。
+- **UE6 风格 PrePhysics / PostPhysics 动画拆分**：
+  - `EvaluateAnimation` 先在主线程运行已挂接 `UafModule` 的 `ExecuteBindings_GT`（`PreExecute`），随后通过 `WorkerPool` 并行评估 `PoseJob`（支持错峰降频 `PoseCadence` 与骨架需求并集 `JointPlan` LOD），再运行 `PrePhysics` `Execute`。
+  - `PhysicalPose` 在物理提交前执行 `prepare_targets` 输出运动学骨骼目标与动态关节马达驱动。
+  - `PhysicsSimulation` 移交物理输入后，`AnimationPostPhysics` 执行 `PhysicalPose::blend_physics`（对相连骨骼保持父级枢轴并按 `FullBodyRig::lock_weight` 抑制被锁定肢体的物理覆盖）、就地更新 `PoseStage::Published` 姿态历史、运行 `UafModule` 的 `EndPhysics`/`PostPhysics`、`EndTick` 原子发布输出变量并刷新 `flush_main_thread_actions()`。
+- **自适应并行波次**：对于场景注册的独立声明式只读/写系统，`WorldSystemGraph` 依据实测的调度开销与任务收益动态决定在主线程顺序执行还是派发给 `engine-game-worker`。
 
-[物理回收与写回](../crates/engine-runtime/src/runtime/physics.rs#L152) 领取已提交的求解结果。刚体的步末位置写入 World，显示插值单独保存。冲击按对象归并，动态碰撞形状同步到查询视图。若物体重生，运行时安排传送并使旧运动历史失效。读取尚未完成的物理输入，无法得到本轮接触冲量。
+---
 
-### 再决定街上哪些对象需要工作
+## 6. 双 ECS 渲染流水线：从快照到 GPU 像素
 
-[WorldStreaming](../crates/engine-runtime/src/runtime/frame.rs#L45) 同时考虑模拟中心、当前视点和预测视点。[分区与 ECS](modules/engine-world.md) 据此处理三类相关但独立的选择。
+```mermaid
+flowchart LR
+  SNAP["不可变 RenderSnapshot<br/>静态块复用 + 变更实体列 + 蒙皮切片 + 光源/相机"]
+  PREP["RenderSystemGraph 固定前段<br/>FeedbackReceive → AssetChanges → Geometry/SurfacePool → Skin/LightUpload → InstanceSync(合并 RenderRequests) → Prefetch → ViewUniforms → Transfer → SVT/NDAG 流送 → RayScene → BindTargets"]
+  VIS["render-geometry<br/>两阶段 Hi-Z + HW/SW/MeshShader 64-bit VisBuffer"]
+  MAT["render-material<br/>7 类材质分桶延迟解析 → GBuffer + Surface + MV + SVT 反馈"]
+  SHD["render-shadow<br/>硬件光追主光阴影 或 15 阶段 VSM+远景级联"]
+  ENV["render-lighting (环境与网格)<br/>SkyLUT · GTAO · Camera/World LightGrid · WorldOccluders"]
+  LGT["render-lighting + render-denoise<br/>阴影时域滤波 → MegaLights 直接光/滤波 → 世界表面缓存 → GI12 屏幕探针/辐照度场 → RelaxAtrous 漫反射降噪"]
+  EFX["render-effects + render-denoise + render-post<br/>体积雾 → 混合反射追踪+时域滤波+合成 → 透射 → 重建引导图 → 大气合成 → 粒子"]
+  POST["render-post (+ render-ngx)<br/>TAA / DLAA / DLSS / RR → 自动曝光 → 6 级 Dual-Kawase 泛光 → CAS+ACES → LDR"]
+  RDG["GpuSystemGraph (RDG)<br/>死 Pass 裁剪 · 4 堆显存别名 · AsyncCompute 波次 · Split Barrier"]
+  RHI["Vulkan RHI 线程<br/>Transfer DMA → AsyncCompute → Graphics → Present / Readback"]
 
-- 路灯和交互道具的区块是否需要发布。异步读盘完成后还要验证结果是否属于这一轮请求，并在允许提交时装配。
-- 送货员是否需要移动、查询与模拟、行为或新姿态。各域有自己的进入退出条件。角色已经有可见外壳，不代表脚下碰撞准备好了。
-- 远处建筑使用原始页还是聚合页，下一批网格何时预热。大量静态放置可以绕开逐实体动画和行为处理。
+  SNAP --> PREP --> VIS --> MAT --> SHD --> ENV --> LGT --> EFX --> POST --> RDG --> RHI
+```
 
-镜头升高时可以扩大渲染覆盖，桥下或街面的模拟范围仍由各自来源决定。物体所在的空间块与其同类组件所在的连续页是两套索引。移动到另一格时保持实体身份，遍历组件时仍可成批处理。实现细节见 [World ECS](world-ecs.md) 与 [流送专题](streaming.md)。
+### 渲染管线核心机制
+1. **增量快照与静态零重提**：[ExtractionCache](../crates/engine-render-core/src/snapshot/extract.rs) 跟踪 `WorldMemoryArena` 块头版本号、ECS 变更刻与 `StaticScene` HLOD 切面；未变动的静态街区直接复用只读 `StaticBlock` 批次与退役 `SnapshotBuffers`，仅增量投影动态实体与蒙皮切片。
+2. **先合并需求、再解析硬件能力**：在 `InstanceSync` 后，框架遍历所有已注册 `RenderSystem::request_resources()` 合并光追需求（主光阴影/局部阴影/表面射线/硬件 TLAS）与缓存需求（世界表面缓存/相机灯网格/世界灯网格/遮挡物修订/漫反射引导），解耦功能开关间的相互猜测。
+3. **两层图编译**：逻辑层 `RenderSystemGraph` 保证命名语义依赖与瞬态靶复用顺序（`with_target_reuse`）；帧内物理层 `GpuSystemGraph`（RDG）按逐 Mip 子资源状态、缓冲用途（含 `ComputeAtomicOverlap`）与 4 块瞬态堆字节区间裁剪死 Pass、调度 `AsyncCompute` 重叠波次、插入精确的 Sync2 屏障与 `VkEvent` Split Barrier，最终生成 `RhiFramePacket`。
+4. **外部重建解耦**：`render-post` 通过 `engine-render-core::reconstruction` 的抽象接口调度原生 TAA 或外部 `render-ngx`（DLAA/DLSS/RR），在任何运行时错误时自动同帧无缝回退至计算着色器解析。
 
-### 让送货员转身并踩在地上
+---
 
-[World 系统图](../crates/engine-runtime/src/runtime/graph.rs#L165) 在组件提交后选择工作集合，再运行预模拟和固定步场景系统。[SceneQuery](../crates/engine-runtime/src/runtime/physics.rs#L180) 同步本帧物理输入，包括已经准备好的碰撞体和运动学目标。此时可查询新地面，动态箱子的位置来自已交付的求解结果。
+## 7. 排障与性能分析路径
 
-[派送行为](../scenes/afterlight/src/dispatch.rs#L34) 发现路线到头，交换目的地并短暂停留。[Mover](modules/engine-mover.md) 根据输入、速度和胶囊扫掠得到能走的距离，发布脚底、朝向、支撑和预测轨迹。角色集合移动完才批量更新胶囊，因而同一批角色的结果不会取决于哪个工作线程先完成。
+遇到画面跳动、延迟或帧耗时异常时，建议沿着数据交接边界自上而下定位：
 
-[动画作业](../crates/engine-runtime/src/runtime/animation.rs#L160) 将移动事实、物理反馈和显示姿态交给 [UAF](modules/engine-uaf.md)。动作相位和通知可以继续推进，即使这次跳过了昂贵的骨骼采样。姿态插值、正向运动学和接触修正后，各外壳引用同一角色的蒙皮切片。骨骼碰撞目标还有一次查询增量同步。
-
-### 提交刚体任务，封装这一帧
-
-[PhysicsSimulation](../crates/engine-runtime/src/runtime/physics.rs#L262) 交出本轮求解输入。正常推进时，只要输入已经移交，游戏线程就能继续做骨骼挂点、晚期变换和跨区迁移。若求解较慢，等待可能出现在下一轮回收处。调试单步有意在提交后等待并刷新结果，便于检查刚算完的状态。
-
-[ExtractSnapshot](../crates/engine-runtime/src/runtime/frame.rs#L96) 使用本次实际显示的相机、变换、骨骼和光源。相机跟随时，最终镜头可能已经和预取时的镜头不同。[提取缓存](../crates/engine-render-core/src/snapshot/extract.rs#L148) 根据变更重新投影受影响的数据，稳定部分复用只读批次。快照发布后，`EndFrame` 再改动 World 也不会改变已经交出的这一帧。
-
-## 帧时间与模拟步
-
-[EngineClock::advance](../crates/engine-core/src/time.rs#L168) 将接受的游戏时间折成完整固定步和剩余小数。当前固定步频率为 60 Hz。假设从整步边界开始，连续两个显示帧各用半个固定步。第一帧记录按键，却还没有步能让角色离地。第二帧凑齐一步，角色只起跳一次。若某帧要追赶多步，场景固定阶段会逐步执行，Mover 在自己的系统里遍历同一段步号，最后依然只交一份显示快照。
-
-| 时间或标识 | 谁读它 | 为什么要区分 |
+| 现象 | 首选检查边界 | 诊断工具与入口 |
 | --- | --- | --- |
-| `frame_id` | 游戏、快照和渲染任务 | 一次主循环的身份，暂停或预热也能递增 |
-| `steps.ids()` | 固定阶段、Mover 与物理求解 | 实际要推进的模拟区间，可能为空 |
-| `steps.alpha` | 显示插值 | 表示从上一步到当前步的显示进度，单步检查时直接看最新状态 |
-| `history_epoch` | 显示与时间重建 | 相机切换开始新历史，不需要倒回游戏时间 |
-| `query_stamp` 与 `simulation_stamp` | 查询使用者和接触使用者 | 前者记录同步输入，后者标出消费的求解批次 |
-
-交互模式限制单次接纳的游戏时间，避免长时间卡顿后无限追赶。暂停不积累之后要补的模拟时间，自由相机仍可使用视图时间。离线录制按输出帧率推进。关闭游戏时间也不能冻结异步 IO、投影抖动、渲染历史或 GPU 资源退役。详见 [统一时钟](engine-time.md) 与 [查询、动画和物理同步](animation-physics-sync.md)。
-
-## 从渲染系统到硬件队列
-
-1. **接住快照。** [渲染派发](../crates/engine-runtime/src/render_thread.rs#L213) 先收上一次回复再发送新快照。交互时可以返回最近的统计，像素回读要等对应帧。渲染线程等的是即将复用的帧槽，并从已退役槽读取几何或纹理需求。
-2. **建立 GPU Scene。** [准备与录制](../crates/engine-render-core/src/systems.rs#L284) 处理资产修订、网格与表面池、实例槽、光源和蒙皮。等实例与材质就位后，再合并各功能对灯光网格、缓存和射线的需求。普通网格与层级几何能共享实例来源，进入不同可见性路径。
-3. **还原像素。** [可见性](modules/render-geometry.md) 选出画面里是哪块外壳或地砖。[材质解析](modules/render-material.md) 找回表面与上一帧位置。[光照手册](lighting/README.md) 解释主光、局部光、间接光与反射怎样分别求值、降噪再合成。[后处理](modules/render-post.md) 将场景颜色变为最终显示图。
-4. **编译依赖。** [GPU 图](../crates/engine-render-core/src/rdg/plan.rs) 从外部输出反推必要的工作，处理对子资源的访问。[批次计划](../crates/engine-render-core/src/rdg/batches.rs) 决定哪里能跨队列重叠。[命令生成](../crates/engine-render-core/src/rdg/lower.rs) 把资源状态和别名交接转成屏障与命令。
-5. **提交与回收。** [Vulkan RHI](modules/engine-rhi-vulkan.md) 组织实际上传、图形和计算批次。完成值保护仍被使用的表、图像、描述符和命令缓冲。可呈现的结果交给窗口，离屏任务则按请求读回。迟到的 GPU 计时保留原始提交帧号。
-
-### 显示端的可选重建
-
-应用注入 [外部提供者](modules/render-ngx.md)，运行时协商可用模式和输入尺寸，图像引导与显示输出由渲染端按实际选择组织。目标窗口尺寸、几何着色尺寸与模拟步长互相独立。若比较两种重建模式，应同步检查内部视图尺寸、抖动和历史是否被重置。分辨率变化也能改变簇的投影误差和细节需求。
-
-## 从一次异常倒查这一帧
-
-假设送货员站定后外壳偶尔跳一下。可以沿交接位置停下来，找出首次出现异常的结果。
-
-| 检查点 | 先比较什么 | 若这一层已稳定 |
-| --- | --- | --- |
-| 模拟 | 同一实体的步号、脚底位置与支撑对象 | 看 [显示插值](modules/engine-mover.md#交给动画和渲染的两份结果) 和跟随相机 |
-| 动画 | 图状态、求值版本、足锁目标与实际关节位置 | 看部件是否读同一姿态源 |
-| 快照 | 当前和上一份骨骼范围、实体代际、相机原点 | 看 [运动向量](modules/render-material.md#同一像素如何拿到两帧位置) 与历史验证 |
-| 像素 | 可见性标识、表面深度、直接光和反射 | 若只是亮斑位移，转到 [固定机位对照](lighting/validation.md) |
-
-验证时可以先导出 [同一帧系统图](modules/citadel-studio.md#用系统图确认谁生产谁等待)。`world.json` 展示数据在何处提交，`render.json` 连接渲染节点、GPU 工作和 RHI 批次。两张图给出依赖关系，具体哪一帧的等待拖慢了下一帧，还要结合 [Trace](infrastructure.md) 和 [记录来源](modules/engine-telemetry.md)。
+| 角色站定后外壳抖动或脚滑 | `MoverComponent` 步号与支撑 → `UafInstance` 求值修订与 `PoseCadence` → `PosePublication` 上一帧蒙皮切片 → `motion_vectors` | `--system-graphs`、`docs/animation-physics-sync.md`、`docs/modules/engine-uaf.md` |
+| 镜头拉升/转角时建筑突现或闪缺 | `WorldStreaming` 选区 → `RepresentationIndex` HLOD 切换 → `GeometryStreamingSystem` 页预取 → `render-geometry` 两阶段 Hi-Z | `--stream-report`、`--dag-hiz all/none`、`docs/ndag-culling.md` |
+| 固定镜头灯光或反射闪烁 | `HistoryValidity` 历史重置原因 → `MegaLights` 选灯可见性 → `GI12` 探针历史 → `Temporal::Reflection` → `TAA/RR` | `--flicker-audit`、`docs/lighting/validation.md` |
+| 单 Pass 耗时低但整帧 FPS 低 | `EngineClock` 多步追赶 → `PhysicsReceive` 等待 → `RenderThread` 槽等待 → RHI 跨队列时间线等待 | `--trace`、`--gpu-profile --gpu-overlap`、`--memory-report` |

@@ -1,70 +1,87 @@
-# 模块手册
+# 全部 23 个工作区模块手册索引
 
-[项目首页](../README.md) · [一帧的生命周期](architecture.md) · [模块边界与扩展](module-boundaries.md) · [运行与排查](operations.md) · [光照手册](lighting/README.md) · [差异总览](lighting/comparison.md)
+[项目首页](../README.md) · [引擎全景架构](architecture.md) · [模块边界与扩展](module-boundaries.md) · [UAF 动画运行时](uaf.md) · [运行与排查](operations.md) · [光照手册](lighting/README.md)
 
-每个工作区包有一篇手册，文件名与 [工作区清单](../Cargo.toml) 中的包名一致。想理解整个引擎，可以先看一个对象怎么跨包流动。已经知道要改哪段代码，直接从下方的职责表进入。各篇末尾列出包之间的依赖和可执行检查，实验数字集中到 [测量记录](measurements/README.md)。
+工作区清单 [Cargo.toml](../Cargo.toml) 中的 **23 个包** 均对应一篇独立且基于当前最新代码编写的详细手册，涵盖**模块作用、核心架构与数据结构、运行时执行流程、依赖边界以及验证命令**。
 
-## 从一个问题出发
+---
 
-| 观察到的现象 | 顺着这些步骤读 | 第一件要分清的事 |
-| --- | --- | --- |
-| 抬高镜头后远处的树突然出现 | [选区](modules/engine-world.md#镜头接近车站时) → [表示交接](modules/engine-render-core.md#一面墙怎样绕开逐实体提取) → [几何页](modules/engine-render-core.md#几何页预取) → [选簇](modules/render-geometry.md#层级遍历怎样决定细到哪一级) | 是整组实例刚进入视野，还是同一实例的轮廓改变 |
-| 转过墙角缺一块，停住又出现 | [遮挡恢复](modules/render-geometry.md#为什么要建两次-hi-z) → [烘焙误差](modules/engine-assets.md#三角形与体素的切换误差) → [表面解析](modules/render-material.md#贴图和几何为什么能分别跳变) | 是像素没有几何归属，还是材质看起来变了 |
-| 角色停住后还在跳动 | [地面查询](modules/engine-physics.md#查询索引与时间) → [脚底与显示位置](modules/engine-mover.md#交给动画和渲染的两份结果) → [姿态更新](modules/engine-uaf.md#谁来推进一张图) → [运动向量](modules/render-material.md#同一像素如何拿到两帧位置) | 先找开始出现位移的那一层，再决定查模拟还是查显示 |
-| 角色有时能翻过，有时登上平台 | [测量障碍](modules/engine-mover.md#一段护栏与一座平台) → [选片与根运动](modules/engine-uaf.md#翻越为何读两次同一个片段) → [碰撞修正](modules/engine-mover.md#再把提议变成实际移动) | 先确认落点在障碍顶面还是另一侧 |
-| 固定镜头仍有蓝光闪烁 | [抖动对照](modules/citadel-studio.md#用固定机位找出闪烁来自哪一层) → [局部光](lighting/direct.md) → [探针积分](lighting/gather.md) → [反射](lighting/reflection.md) → [原帧和热图](lighting/validation.md) | 将发光表面、地面受光和镜面倒影分别检查 |
-| 每个 Pass 都不慢，整帧却很慢 | [对齐帧号](modules/engine-runtime.md#为什么游戏帧渲染帧和统计标号不同) → [编译计划](modules/engine-render-core.md#同一个效果为什么要看两张图) → [实际等待](modules/engine-rhi-vulkan.md#读一次-gpu-计时) | 各线程和队列会重叠，先找阻塞下一步的那次交接 |
+## 1. 基础、并发与遥测层（3 个包）
 
-## 场景从哪里进入引擎
+| 模块 | 核心作用 | 关键架构与核心类型 | 向下依赖 |
+| --- | --- | --- | --- |
+| [engine-core](modules/engine-core.md) | 引擎最小公共内核：身份、块内存、时间、系统图、运动契约与追踪 | `EntityId`、`AssetHandle`、`WorldMemoryArena`(64KiB)、`EngineClock`(60Hz)、`SystemGraph<T>`、`TraversalMotion`、`MotionProgram`、`Trace` | 无（工作区根） |
+| [engine-jobs](modules/engine-jobs.md) | 并发计算线程池、无锁三缓冲与优先级异步磁盘 IO | `WorkerPool`、`TripleBuffer`、`IoPool`、`IoLane`、`IoTicket<T>`（句柄缓存与滴答老化队列） | `engine-core` |
+| [engine-telemetry](modules/engine-telemetry.md) | 跨线程性能、显存统计与 UI/GT 无锁通信桥 | `GpuFrame`、`RenderMemoryStats`、`MemoryPressure`；可选 `bridge` 特性提供 `UiBridge`/`EngineBridgeEnd`/`TelemetrySnapshot` | 默认零依赖；`bridge` 依赖 `engine-core`、`engine-jobs` |
 
-| 模块 | 负责的决定 | 交付给下一层 |
-| --- | --- | --- |
-| [citadel-studio](modules/citadel-studio.md) | 这次运行哪个场景，用交互、抓帧、基准还是录像 | 运行配置、相机与时间输入、报告 |
-| [scene-afterlight](modules/scene-afterlight.md) | 街道放什么，昼夜、列车、灯和送货员如何行动 | 资源、区块蓝图、控制器与场景系统 |
-| [engine-runtime](modules/engine-runtime.md) | 创建运行时，组织系统图和各线程交接 | 帧计划、模拟输入、渲染快照 |
-| [engine-ui](modules/engine-ui.md) | 原生视口如何捕获输入，检查器如何显示结果 | 输入事件与操作请求 |
-| [engine-telemetry](modules/engine-telemetry.md) | 界面能读取哪些信息，记录对应哪个来源帧 | 只读快照、队列记录与内存统计 |
+---
 
-## 数据怎样进入世界并跨帧存活
+## 2. 资产、程序化与世界分区层（3 个包）
 
-| 模块 | 负责的决定 | 交付给下一层 |
-| --- | --- | --- |
-| [engine-core](modules/engine-core.md) | 身份如何防止误用，时间如何分步，系统如何排序 | 实体与资产标识、时钟、共享契约和依赖计划 |
-| [engine-jobs](modules/engine-jobs.md) | 哪些工作要在本阶段汇合，哪些结果允许晚到 | 工作池、异步 IO 票据与三缓冲 |
-| [engine-assets](modules/engine-assets.md) | 源模型、贴图、材质与动作怎样变成可管理资源 | 资源修订、网格与派生分页数据 |
-| [engine-procgen](modules/engine-procgen.md) | CPU 上怎样按规则选择候选位置或生成景物 | 可复用几何和放置结果，由场景选择接入 |
-| [engine-world](modules/engine-world.md) | 实体住在哪、组件怎样连续遍历、区域何时装卸 | 组件页、空间选择、活动范围和变更记录 |
+| 模块 | 核心作用 | 关键架构与核心类型 | 向下依赖 |
+| --- | --- | --- | --- |
+| [engine-assets](modules/engine-assets.md) | 开放资产注册表、材质图编译、纹理/SVT 与虚拟几何离线烘焙 | `AssetRegistry`(4096 修订日志)、`MaterialGraph`/`SurfaceProgram`、`.vtex` v5 BC5/BC7 烘焙、`.ndag` v12 混合三角+SGGX 体素 DAG、glTF 装载、12 骨植被风动 | `engine-core` |
+| [engine-procgen](modules/engine-procgen.md) | 纯 Rust CPU 程序化植被、岩石地质、生态位分布与虚拟几何烘焙 | `FoliageRecipe`、`GeologyRecipe`、`evaluate_pcg_chunk`、`bake_cluster_lod_and_voxels`（共享确定性 `Rng`） | `engine-assets` |
+| [engine-world](modules/engine-world.md) | 双索引世界存储（空间 SoA + 分页原型 ECS）、并行调度与世界分区流送 | `World`、64KiB 空间块(736 实体/块)、32KiB 组件原型页、`Schedule`(10 相位)、`StreamPlan`/`.wcell` v2 流送、`RepresentationIndex` HLOD | `engine-core`、`engine-jobs` |
 
-## 人物与物体怎样运动
+---
 
-| 模块 | 负责的决定 | 交付给下一层 |
-| --- | --- | --- |
-| [engine-physics](modules/engine-physics.md) | 当前形状能不能通过，受力的物体下一步在哪 | 同步查询视图、异步刚体位姿和接触反馈 |
-| [engine-mover](modules/engine-mover.md) | 意图和根运动在碰撞约束下能执行多少 | 脚底、模式、动作事件和预测轨迹 |
-| [engine-uaf](modules/engine-uaf.md) | 播放什么动作，何时求值，手脚如何对准接触点 | 动画事件、骨骼姿态与蒙皮矩阵 |
+## 3. 物理、角色移动与 UE6 UAF 动画层（3 个包）
 
-## 一份快照怎样变成画面
+| 模块 | 核心作用 | 关键架构与核心类型 | 向下依赖 |
+| --- | --- | --- | --- |
+| [engine-physics](modules/engine-physics.md) | 同步空间查询树与异步 Rapier 刚体求解器（LWC 浮动原点） | `QueryWorld`/`QueryView`(子步运动学插值)、`RapierBackend`(128m 量化原点/球形关节驱动/按需 CCD)、`PhysicsThread` | `engine-assets`、`engine-core` |
+| [engine-mover](modules/engine-mover.md) | Mover 2.0 角色 60 Hz 确定性移动、障碍翻越与轨迹预测 | `MoverComponent`、`MoverSyncState`、`MovementMode`（走/落/滑铲/翻越）、`LayeredMove`(`DashMove`)、`StepGraph`、`TrajectoryPrediction` | `engine-core`、`engine-physics` |
+| [engine-uaf](modules/engine-uaf.md) | UE6 风格 UAF 动画运行时、抽象骨架解耦、Pose Search、StateTree 与 Chooser | `UafModule`/`UafModuleInstance`、`AbstractSkeleton`/`AttributeSchema`/`BoneSpace`、`PoseSearch`(PCA KD-Tree/VP-Tree/Event-Tag)、`EvaluationGraph`/`StateTree`/`Chooser`/`ProxyTable`/`EvaluationVm`、`FullBodyRig` | `engine-assets`、`engine-core`、`engine-jobs`（测试期含 mover/physics） |
 
-| 模块 | 负责的决定 | 交付给下一层 |
-| --- | --- | --- |
-| [engine-render-core](modules/engine-render-core.md) | 如何投影 World、复用静态块与资源、编译 GPU 工作 | 快照列、GPU Scene、帧内资源和执行包 |
-| [render-geometry](modules/render-geometry.md) | 哪个普通网格、三角簇或体素砖覆盖像素 | 可见性标识、深度与层级遮挡历史 |
-| [render-material](modules/render-material.md) | 在命中处读取什么表面，上一帧对应什么位置 | 材质属性、法线与运动信息 |
-| [render-shadow](modules/render-shadow.md) | 主方向光从这块表面是否可见 | 主光阴影掩码 |
-| [render-lighting](modules/render-lighting.md) | 如何求环境光、局部光、可见性与间接光 | 按后续用途区分的光照信号与缓存 |
-| [render-denoise](modules/render-denoise.md) | 每路估计可以借多少历史和邻域信息 | 过滤后的阴影、直接光、漫反射和反射结果 |
-| [render-effects](modules/render-effects.md) | 如何加入反射、透射、大气与粒子 | 合成颜色及相关中间信号 |
-| [render-post](modules/render-post.md) | 怎样重建、曝光、泛光和映射到显示范围 | 显示分辨率的输出 |
-| [render-ngx](modules/render-ngx.md) | 外部重建如何发现、协商、执行和回退 | 可选 DLAA、DLSS 与光线重建后端 |
-| [engine-rhi-vulkan](modules/engine-rhi-vulkan.md) | 命令落到哪条队列，资源何时能回收 | Vulkan 提交、时间戳、呈现或回读 |
+---
 
-表格按职责分组。真实执行时，一个包可以贡献多处工作，比如降噪会穿插在不同光照信号之间。要看具体次序，先看 [默认装配](../crates/engine-runtime/src/render_systems.rs)，再读 [运行时导出的依赖图](system-graphs.md)。要判断源代码能否反向引用，查看 [依赖边界](module-boundaries.md)。
+## 4. 图形 RHI 与渲染核心层（2 个包）
 
-## 旧场景与历史实验
+| 模块 | 核心作用 | 关键架构与核心类型 | 向下依赖 |
+| --- | --- | --- | --- |
+| [engine-rhi-vulkan](modules/engine-rhi-vulkan.md) | Vulkan 1.3 硬件抽象、全局 Bindless、多队列 RHI 线程与 NV 簇光追 | `VulkanDevice`、`BindlessHeap`、`GpuBuffer`/`GpuImage`/`TransientMemoryHeap`、`MegaDevice`、`RhiThread`、`GpuProfiler`、`ResourceValidation` | `engine-core`、`engine-telemetry` |
+| [engine-render-core](modules/engine-render-core.md) | 双 ECS 快照提取、静态场景/HLOD、GPU Scene、SVT/NDAG 流送与 RDG 编译器 | `ExtractionCache`、`StaticScene`、`GpuSceneCache`、`GeometryStreamingSystem`、`VirtualTextureSystem`、`RayScene`、`RenderSystemGraph`、`GpuSystemGraph`(RDG)、`Reconstruction` | `engine-assets`、`engine-core`、`engine-jobs`、`engine-rhi-vulkan`、`engine-telemetry`、`engine-world` |
 
-[共享场景库](archive/scene-shared.md)、[Highpass 山路](archive/scene-highpass.md) 和 [Greenreach 河谷](archive/scene-greenreach.md) 已归档。[Switchyard 训练场](traversal.md) 保留动作示例和录像。当前可运行场景见 [Afterlight 检查入口](modules/scene-afterlight.md#可复现检查)。
+---
 
-核对工作区与场景注册可以分别执行以下命令。前者列出包关系，后者只检查 Studio 能发现的场景。
+## 5. 独立可替换渲染功能层（8 个包，彼此零依赖）
+
+| 模块 | 核心作用 | 关键 Pass / 系统 | 向下依赖 |
+| --- | --- | --- | --- |
+| [render-geometry](modules/render-geometry.md) | 两阶段 Hi-Z 遮挡剔除与混合硬件/软光栅/MeshShader 64-bit VisBuffer | `VisibilityStage`（13 阶段：`Main` + `Recovery`、BVH8 遍历、桶排、HW/SW 光栅、双次 Hi-Z） | `engine-render-core`、`engine-rhi-vulkan` |
+| [render-material](modules/render-material.md) | 基于 VisBuffer 的 7 类材质分桶延迟着色、运动向量与 SVT 反馈 | `MaterialStage`（`Clear` → `Count` → `Reserve` → `Scatter` → 7 路间接 `Shade`） | `engine-assets`、`engine-render-core` |
+| [render-shadow](modules/render-shadow.md) | 主方向光硬件光追阴影与 256 页虚拟阴影图（VSM）+ 远景级联回退 | `RayShadows` 或 `Vsm`（15 阶段分页标记、分配、簇剔除、物理深度光栅与掩码解析） | `engine-render-core`、`engine-rhi-vulkan` |
+| [render-lighting](modules/render-lighting.md) | 天空/云 LUT、GTAO、灯光网格、MegaLights 直接光、表面缓存与 GI12/辐照度场 | `SkyLut`、`Gtao`、`LightGrid`、`WorldLightGrid`、`WorldOccluders`、`DirectLighting`、`DirectFilter`、`LightingCache`、`Gi12`、`RadianceCache`/`IrradianceCache`、`IrradianceField` | `engine-render-core` |
+| [render-denoise](modules/render-denoise.md) | 分信号时域累积滤波与 3×3 边缘保持 À-trous 漫反射合成 | `Temporal::Shadow`、`RelaxAtrousDenoiser`、`Temporal::Reflection` | `engine-render-core` |
+| [render-effects](modules/render-effects.md) | 体积雾、混合光追反射/透射、大气合成与程序化粒子 | `Atmosphere`(160×90×64 Froxel)、`Reflections`、`Transmission`、`WorldScatter`、`ParticleStage` | `engine-render-core` |
+| [render-post](modules/render-post.md) | 重建引导图、原生 TAA / 外部重建派发、自动曝光、Dual-Kawase 泛光与色调映射 | `ReconstructionGuides`、`PostStage`（`Reconstruct` → `Histogram`/`Adapt` → 6 级 `Bloom` → `Tonemap`） | `engine-render-core` |
+| [render-ngx](modules/render-ngx.md) | 可选 NVIDIA NGX Vulkan 后端（DLAA / DLSS / 光线重建 RR）与热回退 | `create()`、`native::Provider`、C++ FFI `bridge.cpp`（默认构建零 SDK 链接，`--features sdk` 启用） | `engine-render-core`、`engine-rhi-vulkan` |
+
+---
+
+## 6. 运行时编排、界面、场景与宿主应用层（4 个包）
+
+| 模块 | 核心作用 | 关键架构与核心类型 | 向下依赖 |
+| --- | --- | --- | --- |
+| [engine-runtime](modules/engine-runtime.md) | 引擎运行时总装：WorldSystemGraph、默认渲染管线装配、物理/动画/渲染线程编排 | `EngineRuntime`、`WorldSystemGraph`、`default_render_systems()`、`RenderThread`、`AgentSets`、`BodyBindings`、`PhysicalPose`、`SceneRegistry`、`CameraController` | `engine-*`（除 `engine-ui`、`engine-procgen`）与全部 7 个核心 `render-*` |
+| [engine-ui](modules/engine-ui.md) | 基于 `gpui 0.2.2` 的非阻塞 Studio 调试界面与 Win32 浮动 Vulkan 视口 | `StudioView`、`launch_gpui_studio`、`ViewportSurface`（3 面板：分区地图/检查器、控制、GPU Pass 与显存分析） | 仅 `engine-telemetry`（`bridge`） |
+| [scene-afterlight](modules/scene-afterlight.md) | Afterlight · 潮汐港场景资产装配、昼夜天光、往返列车与派送员编排 | `register()`、`Library`、区块蓝图展开、`AfterlightTransit`、`AfterlightSky`、`Delivery`/`Performer` 行为 | `engine-assets`、`engine-core`、`engine-mover`、`engine-physics`、`engine-uaf`、`engine-runtime`、`engine-world` |
+| [citadel-studio](modules/citadel-studio.md) | 独立可执行宿主：交互视口、基准测试、离线烘焙、系统图、抓帧、闪烁审计与录像 | 10 种 CLI 运行模式、`packages` 组合根、`bake`、`benchmark`、`capture`、`video`、`graphs`、`stream_report` | `engine-runtime`、`engine-ui`、`render-ngx`、`scene-afterlight` 等 |
+
+---
+
+## 按问题快速追踪路径
+
+| 观察到的现象 | 推荐阅读顺序 |
+| --- | --- |
+| 远处街区随镜头升高出现或替换 HLOD | [engine-world](modules/engine-world.md) → [engine-render-core](modules/engine-render-core.md) → [render-geometry](modules/render-geometry.md) |
+| 角色停住抖动、脚滑或穿墙 | [engine-physics](modules/engine-physics.md) → [engine-mover](modules/engine-mover.md) → [engine-uaf](modules/engine-uaf.md) → [render-material](modules/render-material.md) |
+| 动画图事件时机、骨架解耦或 Motion Matching 选片异常 | [UAF 专题](uaf.md) → [engine-uaf](modules/engine-uaf.md) → [engine-runtime](modules/engine-runtime.md) |
+| 固定镜头灯光、阴影或反射闪烁 | [citadel-studio](modules/citadel-studio.md) → [render-shadow](modules/render-shadow.md) → [render-lighting](modules/render-lighting.md) → [render-denoise](modules/render-denoise.md) → [render-effects](modules/render-effects.md) |
+| 单 Pass 不慢但整体帧率偏低 | [engine-runtime](modules/engine-runtime.md) → [engine-render-core](modules/engine-render-core.md) → [engine-rhi-vulkan](modules/engine-rhi-vulkan.md) → [engine-telemetry](modules/engine-telemetry.md) |
+
+核对完整工作区包关系与场景发现：
 
 ```powershell
 cargo metadata --locked --no-deps --format-version 1

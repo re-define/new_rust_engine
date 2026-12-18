@@ -1,48 +1,59 @@
-# render-shadow · 主光可见性、簇光追与虚拟阴影页
+# render-shadow · 硬件光追主光阴影与 256 页虚拟阴影图（VSM）
 
-[模块索引](../modules.md) · [包清单](../../crates/render-shadow/Cargo.toml) · [渲染架构](../rendering.md) · [光照手册](../lighting/README.md) · [读执行图](../lighting/passes.md)
+[模块索引](../modules.md) · [包清单](../../crates/render-shadow/Cargo.toml) · [光照与阴影装配](../lighting/frame.md) · [NDAG 阴影遍历](../ndag-culling.md)
 
-先把光源分清。本包为**主方向光**写 `ShadowMask`。只要表面着色能读到该处能看见多少主光，就可以独立改变太阳颜色和材质。路边小灯的可见性属于[局部灯样本](../lighting/direct.md)，离屏墙面的直射在[间接光入口](../lighting/hit-lighting.md)计算。切换主光后端后，画面里仍可能有别的光追工作。
+## 1. 模块作用与定位
 
-## 谁决定光向和后端
+`render-shadow` 紧随 `render-material` 执行，负责为主方向光（太阳/月亮）生成屏幕空间阴影掩码 **`ShadowMask`（`bb.shadow_mask`）**，提供两套完全互斥、按设备能力与 CLI 开关自动切换的后端：
+1. **硬件光追主光阴影（`RayShadows`）**：在支持硬件射线查询与 NV 簇加速结构的设备上，通过 `request_resources` 声明 `primary_shadows()`，直接针对 `vis64_buf` + `surface_buf` 追踪主光阴影射线并结合材质镂空裁剪输出锐利/软阴影掩码。
+2. **15 阶段虚拟阴影图 + 远景级联（`Vsm`）**：当设备无硬件光追或显式选择 `--shadows vsm` 时，维护 256 槽双切片物理页缓存（`vsm_pool`）+ 远景深度级联（`shadow_map_far`），按需仅光栅化屏幕上可见且脏的近景阴影页，自动处理簇队列溢出的根切面重试回退。
 
-[ShadowView](../../crates/engine-render-core/src/snapshot/shadow.rs#L13)把方向灯的射线方向换成朝向光源的基，先在高精度坐标中对齐投影，再传相机相对量。天空和投影使用同一主光。若日出时太阳和影子方向相反，先核对这两个方向的定义和实际入选的灯。
+---
 
-[系统注册](../../crates/render-shadow/src/schedule.rs#L6)同时列出两条生产路径。[硬件入口](../../crates/render-shadow/src/lib.rs#L141)申请主光查询，[实际需求](../../crates/engine-render-core/src/config.rs#L276)结合配置和能力决定是否启用。[页表入口](../../crates/render-shadow/src/lib.rs#L229)在投影开启且主光未走硬件时录制。支持普通索引网格的阶段和需要簇、网格着色器的阶段另有各自条件。后端选择举例见[装配与执行](../lighting/frame.md)。
+## 2. 核心架构与文件布局
 
-## 硬件查询怎样变成掩码
+| 源码文件 | 核心类型与函数 | 设计职责 |
+| --- | --- | --- |
+| [schedule.rs](../../crates/render-shadow/src/schedule.rs) | `add_shadow_systems` | 向 `RenderSystemGraph` 同时注册 `RayShadows` 与 15 阶段 `Vsm`（二者通过 `is_enabled` 互斥激活，均输出逻辑资源 `"ShadowMask"`） |
+| [lib.rs](../../crates/render-shadow/src/lib.rs) | `RayShadows`、`Vsm`（15 变体）、全部带编译期大小断言的 Push 常量（含 `RayShadowPush` 48B、`ShadowDepthPush` 64B、`VsmAllocPush` 64B 等） | 调度 `MegaGeometryRayShadows` 或 VSM 清除、失效、标记、分配、清脏页、合并物理页与解析 `ShadowMaskResolvePass` |
+| [culling.rs](../../crates/render-shadow/src/culling.rs) | `indexed`、`walk`、`resolve` | 传统阴影近/远景剔除；`ShadowInstanceSeed` + `BvhPass::Shadow` 多级 BVH8 遍历；`Cull`/`Check`/`Retry`/`CheckRetry` 带溢出自动回退至根切面保护 |
+| [raster.rs](../../crates/render-shadow/src/raster.rs) | `record(..., virtual_pages: bool)` | 统一录制无附件 VSM 物理深度光栅（写入 `vsm_depth_buf`，`vk::Format::UNDEFINED`）与远景级联深度图（`bb.shadow_map_far`，`D32_SFLOAT`），结合并行二级命令缓冲与 `VK_EXT_mesh_shader` 三角/砖块阴影着色器 |
 
-1. 渲染核心把[簇模板](../../crates/engine-render-core/src/cluster_templates.rs)和当前几何组织成[光追场景](../../crates/engine-render-core/src/ray_scene.rs)。模板能重用拓扑。移动实例改变变换，蒙皮或近处风动还会改变顶点以及依赖这些顶点的加速结构。
-2. [方向光查询](../../shaders/ray_shadow.slang#L16)从当前可见性恢复接收面。依据材质和正背面跳过无贡献的工作，在主光圆盘内取样，偏移起点后测遮挡。双面叶片不能直接套用单面不透光材料的背光早退。
-3. [候选覆盖](../../shaders/ray_coverage.slang#L58)在需要裁切时恢复 UV 和遮罩。表面查询和投影使用不同掩码，发光物可以出现在倒影里又不遮光。原始掩码可由[主光时域滤波](render-denoise.md)稳定后交给直接光。
+---
 
-## VSM 怎样找到该画的投射体
+## 3. 帧内执行流程（`RdgQueue::Graphics`）
 
-**先看接收面。** [页请求](../../shaders/vsm_mark.slang#L21)由屏幕重建地面位置，选取近级，在混合区域附近还要申请相邻级。远图保留接收位图，以便近页不可用时回退。移动、蒙皮和材质变化会让部分已有页不可复用。分配阶段合并请求和失效结果，得到映射与脏页。
+```mermaid
+flowchart TD
+  DEC{"shadows_enabled &&<br/>rays.primary() != 0 ?"}
+  DEC -->|是: RayShadows| RS["MegaGeometryRayShadows<br/>读 TLAS / vis64 / surface / gbuf_normal / cutouts → 写 bb.shadow_mask"]
+  DEC -->|否: 15 阶段 Vsm| V1["VsmClearMask → VsmInvalidate → VsmMark (after HiZFinal) → VsmAllocate (256 物理页)"]
+  V1 --> V2["ShadowTraversal → ShadowCull/Check/Retry/CheckRetry & IndexedShadowCull"]
+  V2 --> V3["VsmClearTiles → VsmRasterNear (vsm_depth_buf) & VsmRasterFar (shadow_map_far)"]
+  V3 --> V4["VsmMerge (写入双切片 vsm_pool) → VsmResolve (ShadowMaskResolvePass → bb.shadow_mask)<br/>标记 vsm_pool / vsm_tags_buf / vsm_depth_buf 为跨帧外部持久输出"]
+```
 
-**再从光源方向找遮挡。** [保守覆盖](../../shaders/shadow_views.slang#L40)为偏移和过滤留边。能从太阳方向投到目标区的屋檐即使在相机外也要保留。[簇层级遍历](../../shaders/shadow_nodes.slang#L29)带着近远级掩码下行，[录制剔除](../../crates/render-shadow/src/culling.rs)生成三角簇与体素砖任务。普通网格走[索引批次剔除](../../shaders/shadow_indexed.slang)。两条路径在深度绘制处汇合。
+- 下游消费：`render-denoise::Temporal::Shadow` 接收 `bb.shadow_mask` 做时域滤波，再交由 `render-lighting::DirectLighting::Shade`。
 
-**最后提交完整的一组工作。** 近景与远景各有砖和三角簇两类队列。[容量检查](../../shaders/cluster_shadow_cull.slang#L189)发现某一组装不下时，不能直接绘制队列开头那一截，否则同一片屋檐可能随机缺边。
+---
 
-* 最终输出溢出时，仅重试受影响的近景或远景组。若共享遍历阶段已经丢数据，则近远都需重试。
-* [重试](../../shaders/cluster_shadow_cull.slang#L155)改用根层完整覆盖，必要时撤销本次近景静态缓存有效性。仍放不下时跳过受影响的整组，保留失败统计。
-* [光栅化](../../crates/render-shadow/src/raster.rs)更新近处脏页和远处深度，合并页面后由[可见性解析](../../shaders/shadow_mask.slang)在接收面比较深度。过滤和回退的细节见[阴影](../lighting/shadows.md)。
-
-## 怎么读一次异常
-
-报告出现 `overflow_frames` 时先看最终 `dropped`，区分触发过重试和重试后仍无完整结果。稳定镜头下页反复重画，要查投射体的旧范围、新范围、实例身份和几何变更。硬件模式下若人一多就变慢，分开看蒙皮顶点、加速结构更新和最后的 `MegaGeometryRayShadows`。只看最后一项会漏掉建场景的时间。
-
-## 工作区依赖
+## 4. 工作区依赖与边界
 
 | 关系 | 包 |
 | --- | --- |
 | 直接依赖 | [engine-render-core](engine-render-core.md)、[engine-rhi-vulkan](engine-rhi-vulkan.md) |
-| 上层使用者 | [engine-runtime](engine-runtime.md) |
+| 外部依赖 | `anyhow`、`ash`、`bytemuck` |
+| 禁止依赖（CI 强制） | 任何其他 `render-*` 包与 `scene-*` |
+| 装配入口 | [engine-runtime/src/render_systems.rs](../../crates/engine-runtime/src/render_systems.rs) |
 
-## 验证
+---
 
-[过载恢复](../../apps/citadel-studio/src/capture/tests.rs#L262)覆盖近远组独立重试。[槽重用与重载](../../apps/citadel-studio/src/capture/tests.rs#L560)检查投射体换位后的缓存。两者均需要设备及场景资源。
+## 5. 验证与排查命令
 
 ```powershell
-cargo test --release --locked -p citadel-studio vsm_ -- --ignored --test-threads=1
+# 分别对比 VSM 与硬件光追主光阴影
+cargo run --release --locked -p citadel-studio -- --scene afterlight --shadows vsm --benchmark 120
+cargo run --release --locked -p citadel-studio -- --scene afterlight --rays hardware --shadows mega --benchmark 120
+# 在有 Vulkan 环境中运行 VSM 回归测试
+cargo test --release --locked -p citadel-studio vsm -- --ignored --test-threads=1
 ```

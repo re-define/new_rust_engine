@@ -1,59 +1,71 @@
-# engine-jobs · 并行任务、异步读盘和快照交接
+# engine-jobs · 并行工作池、无锁三缓冲与优先级异步 IO
 
-[模块索引](../modules.md) · [包清单](../../crates/engine-jobs/Cargo.toml) · [一帧的生命周期](../architecture.md) · [模块边界](../module-boundaries.md) · [追踪与 IO](../infrastructure.md)
+[模块索引](../modules.md) · [包清单](../../crates/engine-jobs/Cargo.toml) · [引擎全景架构](../architecture.md) · [基础设施](../infrastructure.md)
 
-相机转过街角时，三个消费者在等结果。剔除必须拿到本帧要画的实例，远楼细节暂时没读完可以先用父级，性能面板只关心最近一次完整快照。它们分别对应同步汇合的工作池、可稍后取结果的 IO 请求，以及允许跳过中间值的三缓冲。
+## 1. 模块作用与定位
 
-## 帧内任务什么时候结束
+`engine-jobs` 提供引擎内所有显式多线程并发原语，解决三类截然不同的并发需求：
+1. **帧内汇合型 CPU 并行（`WorkerPool`）**：在同一阶段内把大量独立工作（ECS 原型页、角色移动、UAF 姿态求值、Vulkan 二级命令缓冲录制）切分到固定工作线程并在阶段边界汇合。
+2. **无锁最新态发布（`TripleBuffer`）**：让生产者（游戏线程）与消费者（GPUI 主线程）以各自频率读写共享快照，互不阻塞且零互斥锁。
+3. **跨帧异步磁盘流送（`IoPool` / `IoLane`）**：在不阻塞游戏线程或渲染线程的前提下，按优先级老化、独立配额与文件句柄缓存异步读取 `.wcell` 分区、`.ndag` 几何页、`.vtex` 纹理块与 `static.rpack` 归档。
 
-[WorkerPool](../../crates/engine-jobs/src/pool.rs#L24)持有自己的 Rayon 线程池。调用方把工作放进这个池，等这批工作结束才从接口返回，因此任务能借用这一帧的数据。上下文里的工作线程索引属于**当前池**，不能拿游戏池的下标访问渲染池的命令资源。帧号来自上层设置的标记，便于对齐 Trace。
+---
 
-| 要分的工作 | 接口 | 汇合时得到什么 |
+## 2. 核心架构与文件布局
+
+| 源码文件 | 核心类型 | 设计职责 |
 | --- | --- | --- |
-| 一段互相独立的编号 | [parallel_for](../../crates/engine-jobs/src/pool.rs#L57) | 每项处理完毕，不保证执行先后 |
-| 修改互不重叠的行并统计 | [count_chunks_mut](../../crates/engine-jobs/src/pool.rs#L105) | 各片计数之和 |
-| 只运行本轮可并行的几项 | [for_each_selected_mut](../../crates/engine-jobs/src/pool.rs#L77) | 选中任务的局部结果，未选中项保持原状 |
-| 批量生成可能失败的结果 | [try_map_chunks](../../crates/engine-jobs/src/pool.rs#L125) | 成功时按输入切片顺序收集，失败时返回错误 |
+| [pool.rs](../../crates/engine-jobs/src/pool.rs) | `WorkerPool`、`TaskContext` | 封装独立命名 `rayon::ThreadPool`，暴露稳定的 `worker_index`（供 Vulkan 线程局部命令池索引），内置 `parallel_for`、`count_chunks_mut`、`try_map_chunks`、`for_each_selected_mut` 并自动绑定 `engine-core::trace::TraceFrame` |
+| [triple_buffer.rs](../../crates/engine-jobs/src/triple_buffer.rs) | `TripleBuffer<T>`、`TripleWriter<T>`、`TripleReader<T>` | 3 槽位 SPSC 无锁交换，使用单个 `AtomicU8`（低 2 位编码中转槽、最高位 bit 7 标记脏状态），`publish()` 与 `latest()` 均在 O(1) 原子指令内完成 |
+| [io.rs](../../crates/engine-jobs/src/io.rs) & [io/worker.rs](../../crates/engine-jobs/src/io/worker.rs) | `IoPool`、`IoLane`、`IoRequest`、`IoReceipt`、`IoTicket<T>`、`IoContext`、`IoStats` | 1..=32 条 `engine-io-{i}` 后台线程 + 256 槽有界优先级老化队列；按业务隔离 `IoLane` 并发数与预留字节配额；每线程缓存最多 16 个已打开文件句柄用于 `read_range` |
 
-[World 批次](../../crates/engine-runtime/src/runtime/graph.rs#L408)可能只选出任务表里分散的几个系统。稀疏入口要求索引严格递增且不越界。它在任务索引中间切开，再用右半第一个索引切分可变数据。两边得到不重叠的切片，递归到单个任务才执行。**切片互斥只保护切片里的值**，任务引用同一份外部可写资源时，调度器仍要依据读写声明隔开它们。
+---
 
-[渲染批次](../../crates/engine-render-core/src/context.rs#L228)有另一种要求。后半段命令可以先录完，但合成最终列表时要保持原分段顺序。若某一段失败，上层收到错误后不应提交残缺的列表。此前发生的外部副作用不会自动撤回。
+## 3. 运行时执行流程
 
-## 共用 IO 工作池
+```mermaid
+flowchart LR
+  subgraph Compute["帧内同步并行 (WorkerPool)"]
+    GT["游戏线程 → engine-game-worker<br/>ECS / Mover / UAF PoseJob"]
+    RT["渲染线程 → engine-render-worker<br/>Vulkan 二级命令缓冲并行录制"]
+  end
 
-[运行时](../../crates/engine-runtime/src/runtime.rs#L475)单独创建阻塞 IO 工作者。[世界分区](../../crates/engine-world/src/streaming/queue.rs#L28)与[几何页](../../crates/engine-render-core/src/geometry_streaming.rs#L325)等消费者共享线程，各自有条数和预计字节额度。这样能限制未处理数据的积压，磁盘与总队列仍会被不同来源共同占用。
+  subgraph Bridge["无锁单写单读 (TripleBuffer)"]
+    W["TripleWriter::write_slot + publish()<br/>AtomicU8 swap middle & dirty=1"] --> R["TripleReader::latest()<br/>dirty==1 时原子换入最新槽"]
+  end
 
-### 从提出需求到安装
+  subgraph DiskIO["跨帧异步流送 (IoPool)"]
+    L1["IoLane: WorldCell (.wcell)"]
+    L2["IoLane: Geometry (.ndag)"]
+    L3["IoLane: SVT (.vtex)"]
+    L4["IoLane: StaticArchive (.rpack)"]
+    Q["256 槽有界优先队列<br/>effective_prio = priority + age × 1024"]
+    WK["engine-io-{i} 线程<br/>16 槽 File 句柄 LRU + read_range"]
+    TK["IoTicket<T><br/>poll() / promote() / Drop 自动取消并归还配额"]
+    L1 & L2 & L3 & L4 --> Q --> WK --> TK
+  end
+```
 
-1. [try_submit](../../crates/engine-jobs/src/io.rs#L271)先判定单项是否可能容纳。永远放不下时立刻返回错误。若只是全局队列或本通道暂时没有余量，返回 `Ok(None)`，消费者保留需求，之后再试。接受请求才预留额度并交出带类型的 `IoTicket`。
-2. [挑选工作](../../crates/engine-jobs/src/io.rs#L50)将优先级与排队以来已经发出的任务数合在一起。等待越久，得分越高。同分时旧请求优先。镜头靠近时可用 `promote` 提升仍在等待的请求，无需再提交一份。
-3. [工作线程](../../crates/engine-jobs/src/io/worker.rs#L13)取出任务再执行。[范围读取](../../crates/engine-jobs/src/io/worker.rs#L60)按路径和注册代次复用每个工作者自己的文件句柄。相同路径换过文件时，调用方必须同步更新代次，才能避免沿用旧文件。预留量和实读字节分别统计。
-4. [poll](../../crates/engine-jobs/src/io.rs#L217)非阻塞领取一次结果。尚未完成时继续做别的工作。读盘失败、操作异常或执行器断开都会作为错误送回。已经取过后再次轮询也会得到空值，消费方应及时移走完成的票据。
-5. 完成 IO 只表示数据到了。消费者还要核对资源身份、解码内容、确认需求仍在并安全安装。[IoReceipt](../../crates/engine-jobs/src/io.rs#L190)可以跟着结果继续走，最终把请求来源和安装时刻联系起来。
+### 关键运行细节
+- **双工作池彻底隔离**：`engine-runtime` 创建两个独立的 `WorkerPool`（`engine-game-worker` 与 `engine-render-worker`），确保 Frame N+1 的游戏线程 UAF 动画求值绝不会阻塞 Frame N 渲染线程的 Vulkan 命令录制。
+- **防饥饿老化与取消语义**：`IoPool` 每次弹出任务时按 `priority + age * 1024` 计算有效优先级，防止高优流送请求长期饿死远景预取；每个请求持有 `Permit`，在 `IoTicket<T>` 被提前 `Drop`（例如镜头快速移离区块或资产卸载）时通过 `Permit::settle()` 原子标记取消并立刻归还该 `IoLane` 的请求数与字节预算。
+- **零重复打开文件**：每个 `engine-io` 线程维护 16 槽 `(PathBuf, generation, File)` 缓存，流送 `.ndag` / `.vtex` / `.rpack` 时直接 `seek + read_exact` 复用系统句柄。
 
-### 取消后为什么暂时还申请不到新页
+---
 
-若镜头突然掉头，丢弃[票据](../../crates/engine-jobs/src/io.rs#L243)会尝试撤销需求。仍在队列里时可直接移除。若工作线程已经开始读，取消只能使之后的结果失去接收者，正在进行的工作仍可能用到缓冲。[Permit](../../crates/engine-jobs/src/io.rs#L167)在最后一份引用释放时才归还实际预留额度。即使任务成功完成，未释放的票据也会占着额度。
-
-因此要把“已经得出执行结果”和“可以把额度交给下一个请求”分开观察。完成与取消通过一次终态判断竞争，已完成但没有被使用的结果可以被丢弃，不能再记一次取消。
-
-## 哪种数据允许跳过
-
-[TripleBuffer::split](../../crates/engine-jobs/src/triple_buffer.rs#L22)分出唯一写端和读端。两端各持有一槽，第三槽负责交换。写端填好数据后调用 `publish`。读端调用 `latest` 时若有更新，原子换入最近发布的槽。随后可多次用 `current` 读取同一版，直到主动换入下一版。
-
-若写端连续发布三次，读端只刷新一次，就可能直接看到第三份。[性能面板](../../crates/engine-telemetry/src/bridge.rs#L158)可以接受。创建与销毁实体、按键边沿、必须执行的释放动作应使用能逐项交付的通道。
-
-## 工作区依赖
+## 4. 工作区依赖与边界
 
 | 关系 | 包 |
 | --- | --- |
-| 直接依赖 | [engine-core](engine-core.md) |
-| 上层使用者 | [engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[engine-telemetry](engine-telemetry.md)、[engine-uaf](engine-uaf.md)、[engine-world](engine-world.md) |
+| 直接依赖 | [engine-core](engine-core.md)（仅用于 `Trace` / `TraceFrame`） |
+| 外部依赖 | `anyhow`、`crossbeam-channel`、`rayon` |
+| 上层使用者 | [engine-world](engine-world.md)、[engine-uaf](engine-uaf.md)、[engine-telemetry](engine-telemetry.md)（`bridge`）、[engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md) |
 
-## 验证
+---
 
-[嵌套与错误传播](../../crates/engine-jobs/src/pool.rs#L174)验证分片结果的顺序。[取消中的配额](../../crates/engine-jobs/src/io/tests.rs#L163)刻意让读者停在执行途中，[老请求提权](../../crates/engine-jobs/src/io/tests.rs#L90)检查持续高优先级输入下旧需求仍能被选中。
+## 5. 验证命令
 
 ```powershell
 cargo test --locked -p engine-jobs
 ```
+重点验证 `io/tests.rs` 中的配额上限、跨车道隔离、Drop 自动取消、优先级提升（`promote`）与老化防饥饿，以及 `triple_buffer.rs` 的多线程并发一致性。

@@ -1,114 +1,98 @@
-# 模块边界与扩展方法
+# 模块边界、依赖约束与扩展指南
 
-[项目首页](../README.md) · [全部模块](modules.md) · [一帧的生命周期](architecture.md) · [查看执行图](system-graphs.md) · [光照装配](lighting/frame.md)
+[项目首页](../README.md) · [全部 23 个模块](modules.md) · [引擎全景架构](architecture.md) · [查看执行图](system-graphs.md) · [光照装配](lighting/frame.md)
 
-要给街区加一盏会跟车移动的灯，应当改场景、World、渲染还是 RHI？先问哪一层知道车应该去哪里。Afterlight 已经有一个例子。[列车系统](../scenes/afterlight/src/lib.rs#L214) 保存车厢与灯具的相对位置，向 World 提交变换。[光源提取](../crates/engine-render-core/src/snapshot/extract/lights.rs) 读出变化，[光照系统](modules/render-lighting.md) 在需要处重新评估光照。只改路线，无需让着色器知道列车的存在。
+在多包引擎中评估一次改动，必须同时检查三层边界：**编译期包依赖**、**运行期数据读写依赖**、以及**内存表示与历史生命周期契约**。单独通过编译只代表第一层成立。
 
-判断改动范围时，分别看下面三种关系。一个包能单独编译，只说明其中一种关系成立。
-
-| 关系 | 问题 | 用什么核对 |
+| 边界层级 | 核心问题 | 自动化校验与源码入口 |
 | --- | --- | --- |
-| 编译依赖 | 这段代码必须引入哪些类型与实现 | 各包的 `Cargo.toml`、[工作区边界测试](../crates/engine-runtime/tests/module_boundaries.rs) |
-| 数据依赖 | 谁写入、何时提交、消费者在哪一次更新能看见 | [World 系统图](../crates/engine-runtime/src/runtime/graph.rs)、[渲染装配](../crates/engine-runtime/src/render_systems.rs)、[GPU 访问计划](../crates/engine-render-core/src/rdg/plan.rs) |
-| 表示和寿命 | 两侧是否同意单位、编码、身份、有效期和回退行为 | [运动契约](../crates/engine-core/src/motion.rs)、[光照信号](../crates/engine-render-core/src/signals.rs)、[历史判断](../crates/engine-render-core/src/history.rs)、[提交校验](../crates/engine-rhi-vulkan/src/validation/frame.rs) |
+| **编译依赖** | 哪个包被允许导入哪些类型与实现 | 各包 `Cargo.toml`、[module_boundaries.rs](../crates/engine-runtime/tests/module_boundaries.rs) |
+| **数据依赖** | 谁生产、何时提交、消费者在哪一帧/哪一队列读取 | [WorldSystemGraph](../crates/engine-runtime/src/runtime/graph.rs)、[default_render_systems](../crates/engine-runtime/src/render_systems.rs)、[RDG 编译器](../crates/engine-render-core/src/rdg/plan.rs) |
+| **表示与寿命** | 两侧是否对齐坐标系、单位、内存步长、实体代次与历史失效规则 | [motion 契约](../crates/engine-core/src/motion.rs)、[layout.rs](../crates/engine-render-core/src/layout.rs)、[history.rs](../crates/engine-render-core/src/history.rs)、[ResourceValidation](../crates/engine-rhi-vulkan/src/validation/frame.rs) |
 
-## 哪些决定放在哪一层
+---
 
-| 如果要改 | 默认归属 | 下游应当知道什么 |
-| --- | --- | --- |
-| 店铺摆放、列车路线、角色去哪、天色怎样变化 | [场景](modules/scene-afterlight.md) | 放置、意图、变换、资源与灯光组件 |
-| 游戏帧怎样分步、执行者何时交接 | [时钟和依赖](modules/engine-core.md) 与 [运行时](modules/engine-runtime.md) | 帧号、步计划、提交边界和结果来源 |
-| 一格数据何时进入、迁移、休眠或卸载 | [World](modules/engine-world.md) | 有效实体、组件变化、区域和表示选择 |
-| 查询支撑、驱动角色、计算刚体、修正姿态 | [物理](modules/engine-physics.md)、[Mover](modules/engine-mover.md)、[动画](modules/engine-uaf.md) | 各自有权写回的状态与事件 |
-| 资源版本、快照列、共享表、GPU 工作编译 | [资源](modules/engine-assets.md) 与 [渲染核心](modules/engine-render-core.md) | 可消费的快照、表槽和资源访问 |
-| 一个像素怎样着色、何时复用历史 | 各个 [渲染功能包](rendering.md) | 命名信号、读写范围和有效性 |
-| 命令在哪里执行、何时完成、什么时候可释放 | [Vulkan RHI](modules/engine-rhi-vulkan.md) | 提交结果、时间线和观察记录 |
-| 怎样选择场景、注入后端、操作和诊断 | [应用](modules/citadel-studio.md)、[界面](modules/engine-ui.md) 与 [遥测](modules/engine-telemetry.md) | 配置请求、输入和带来源帧的结果 |
+## 1. 强制编译期边界（CI 自动化断言）
 
-当前的 [依赖检查](../crates/engine-runtime/tests/module_boundaries.rs#L24) 读取 Cargo 元数据里的普通依赖。引擎和渲染包不能反过来导入场景。World 存储无需引入物理、动画、移动或渲染执行器。渲染功能包不能相互导入，渲染核心也不直接导入具体功能包。默认装配集中在运行时。
+[crates/engine-runtime/tests/module_boundaries.rs](../crates/engine-runtime/tests/module_boundaries.rs) 解析 `cargo metadata --no-deps --offline --locked`，对普通依赖（`normal`）执行以下 6 条硬性不变量：
 
-界面在工作区内只直接依赖遥测。UAF 的普通依赖没有 Mover 与物理，集成测试仍可接入二者。测试依赖用于验证跨包协作。可选功能则决定一次具体构建是否真的编译某条边。判断发布依赖时可用 `cargo tree -e normal` 对照声明。
+1. **引擎/渲染层不可依赖场景层**：任何 `engine-*` 或 `render-*` 包禁止依赖 `scene-*`。
+2. **渲染功能包彼此完全隔离**：8 个 `render-*` 包之间不可互相导入，`engine-render-core` 也不可导入任何 `render-*` 功能包；默认管线仅在 [engine-runtime/src/render_systems.rs](../crates/engine-runtime/src/render_systems.rs) 中统一装配。
+3. **高层着色功能包禁止穿透 Vulkan/ash**：`render-lighting`、`render-denoise`、`render-effects`、`render-material`、`render-post` 不得依赖 `engine-rhi-vulkan` 或 `ash`（仅直接提交硬件光栅二级命令缓冲的 `render-geometry`、`render-shadow` 以及 FFI 桥接包 `render-ngx` 例外）。
+4. **UI 与遥测严格单向收敛**：`engine-ui` 在工作区内仅可依赖 `engine-telemetry`；`engine-telemetry` 仅可依赖 `engine-core` 与 `engine-jobs`（默认特性下零依赖）。
+5. **动画运行时独立于物理与移动实现**：`engine-uaf` 普通依赖禁止导入 `engine-mover` 或 `engine-physics`（仅允许在 `dev-dependencies` 中用于端到端集成测试）。
+6. **世界存储层独立于执行器**：`engine-world` 禁止依赖 `engine-physics`、`engine-uaf`、`engine-mover` 或 `engine-render-core`。
 
-## 为什么移动可以选动画，动画又能读取移动结果
+---
+
+## 2. 跨模块依赖倒置的四大关键契约
+
+### 2.1 Mover ↔ UAF 协作契约（经 `engine-core::motion`）
+
+`engine-mover` 与 `engine-uaf` 均只依赖 `engine-core`，通过共享契约实现翻越选片与固定步根运动驱动：
 
 ```mermaid
 sequenceDiagram
-  participant C as 场景行为
-  participant M as Mover
-  participant Q as 同步查询
-  participant A as 动画图
-  participant R as 运行时
-  C->>M: 提供移动与翻越意图
-  M->>Q: 测正面、顶面与落点
-  Q-->>M: 支撑对象和接触位置
-  M->>A: 请求匹配动作
-  A->>M: 候选根轨迹交给准入回调
-  M->>Q: 分段扫掠验证整条路径
-  M-->>A: 接受或拒绝候选
-  A-->>M: 给出通过检查的片段与相位采样
-  M-->>R: 返回实际位移与动作事件
-  R->>A: 提交已执行的根增量与接触目标
+  participant C as 场景行为 (AgentBehavior)
+  participant M as engine-mover (MoverComponent)
+  participant Q as engine-physics (QueryView)
+  participant A as engine-uaf (AnimationGraph / EvaluationGraph)
+  participant R as engine-runtime (NpcMover)
+
+  C->>M: 提交移动/跳跃/翻越/滑铲意图
+  M->>Q: 探测障碍正面、顶面与落点支撑
+  Q-->>M: 返回 TraversalProbe 几何测量
+  M->>A: TraversalMotion::select_traversal(probe, admissible)
+  A->>M: 按代价给出候选片段的累计根轨迹
+  M->>Q: 分段胶囊扫掠验证整条路径是否无穿插
+  M-->>A: 回调返回接受或拒绝
+  A-->>M: 返回通过校验的片段标识与按相位采样函数
+  M-->>R: 输出实际接受的 RootMotionDelta、支撑与预测轨迹
+  R->>A: 传入 PhysicsAnimFeedback 与显示根局部接触目标
 ```
 
-上图是运行时调用关系。[TraversalMotion](../crates/engine-core/src/motion.rs#L65) 放在共享契约层，[Mover](../crates/engine-mover/src/traversal.rs#L39) 接口只要求能够选动作和按相位采样。[动画图](../crates/engine-uaf/src/traversal.rs#L214) 按代价给出候选，由移动端回调验证。两边可以互相传递结果，无需引入对方的整套执行代码。
+### 2.2 UAF 骨架解耦契约（`AbstractSkeleton`）
 
-这里仍有具体约束。采样返回从起点算起的累计位移，脚底使用世界坐标，手脚接触点要转换到显示根的局部空间。若把累计位移当作每步增量，角色会越走越远。当前 [控制器作业](../crates/engine-runtime/src/runtime.rs#L205) 仍取具体的动画图并转成接口。引入另一套选片器时，既要满足契约，也要改装配端的来源。
+通过 `engine-uaf::abstract_skeleton`，动画资产（`MotionBank`）、混合遮罩（`AbstractBlendMask`）、Pose Search 通道（`BoneRotation` / `BonePosition`）与网格骨架（`SkeletonAsset`）不再强绑定具体骨骼命名规范（如 Mixamo vs UE Mannequin）：
+- 逻辑侧引用语义标签（如 `"Pelvis"`、`"RightHand"`）或层级集合（如 `"UpperBody"`、`"LeftArm"`）。
+- 加载/绑定阶段通过 `AbstractSkeletonLabelBinding::map_bones_from` 与 `AttributeSchema::bake` 一次性生成 O(1) 整型映射与多 LOD 表，运行时热路径零字符串查找。
 
-## 一个渲染功能可以替换到什么程度
+### 2.3 渲染功能包解耦契约（`RenderSystem` + `RenderBlackboard` + `RenderRequests`）
 
-先找 [默认装配函数](../crates/engine-runtime/src/render_systems.rs#L5)。它将几何、材质、阴影、光照、滤波、效果和后处理的节点穿插组合。一个包可以提供多个系统，同一系统也能按实际层数产生多次 GPU 派发。应用通过 [EngineConfig.pipeline](../crates/engine-runtime/src/runtime.rs#L49) 选择整张图。
+- **声明式资源请求合并**：`InstanceSync` 后，框架统一调用全部 `RenderSystem::request_resources(&mut RenderRequests)` 聚合 `lighting_cache`、`camera_light_grid`、`world_light_grid`、`occluder_revisions`、`diffuse_hit_guide`、`primary_shadows` 等需求，再由 `GpuSceneCache` 决定实际开启哪些缓冲与硬件 TLAS。任何功能包都不必窥探另一个功能包的配置开关。
+- **类型化黑板槽与逻辑复用**：渲染功能包通过 `RenderBlackboard` 固定靶位及类型化自定义槽（`SkySpecular`、`FilteredShadow`、`SpecularSignal`、`LightingCacheFrame`、`DirectionalCache`、`DiffuseSignal`）传递中间结果；并通过 `RenderSystemGraph::with_target_reuse` 约束别名显存堆上旧读者的完成时序。
+- **插件式替换与插入**：宿主可通过 `RenderSystemGraph::replace` 替换现有系统，或通过 `add` 在 `BindTargets` 与 `FrameOutput` 之间插入新诊断/后处理节点；`preserve_dependencies` 锁定固有生产关系防止非法逆序。
 
-- **替换已有实现。** [replace](../crates/engine-render-core/src/systems.rs#L236) 按名字替换功能节点，保留原来的读写声明和位置。输入、输出以及关闭功能时的可读结果都应继续满足下游。帧边界和上传节点不能用这条接口替换。
-- **加入新节点。** [add](../crates/engine-render-core/src/systems.rs#L220) 接收新的系统声明，约束在 `BindTargets` 与 `FrameOutput` 之间。若读写集合变化，应重新描述依赖。默认图用 [preserve_dependencies](../crates/engine-core/src/system_graph.rs#L309) 固定已成立的生产关系。允许把诊断节点插在选灯和可见性测试之间，不允许让消费方反过来先于生产方。
-- **改变资源布局。** 在逻辑图里让诊断节点晚一点读，不一定还能读到旧内容。[with_target_reuse](../crates/engine-render-core/src/systems.rs#L211) 限制读者必须早于下一位复用者。比如默认布局中，读取 `Direct` 的工作必须在 `FogInject` 之前结束。若确实需要更晚观察，先把结果复制到独立资源，并让 GPU 图知道复制和消费的关系。
+### 2.4 外部重建契约（`ExtensionRequest` + `ReconstructionProvider`）
 
-### 先合并需求，再判断能否执行
+`render-post` 与 `engine-runtime` 均不依赖 `render-ngx`。应用层仅在组合根 [apps/citadel-studio/src/packages.rs](../apps/citadel-studio/src/packages.rs) 注入工厂函数 `render_ngx::create`：
+- 设备初始化阶段通过 `engine_rhi_vulkan::ExtensionRequest` 注入所需 Vulkan 实例/设备扩展。
+- 帧内通过 `engine_render_core::reconstruction::ReconstructionProvider` 在 `ImageReconstruction` 阶段发出 `ExternalDispatch`；若运行时 SDK 调用失败，RHI 在同帧内无缝插入屏障并回退至原生计算着色器。
 
-[RenderSystem](../crates/engine-render-core/src/context.rs#L323) 给出请求资源、判断是否启用和录制工作的入口。[InstanceSync 后的请求收集](../crates/engine-render-core/src/systems.rs#L359) 先遍历已注册的功能，合并各自按配置提出的需求，解析设备能力，再由后续录制阶段判断实际资源是否可用。只在 `is_enabled` 中检查资源、没有在 `request_resources` 申请它，可能让节点永远等不到所需输入。
+---
 
-例如 GI 和反射都能使用 [表面缓存](lighting/world-cache.md)。[lighting_cache](../crates/engine-render-core/src/context.rs#L311) 同时请求表面查询、遮挡物修订和漫反射出射量。只关掉 GI，反射仍可能需要这些资源。相机灯网格与世界灯网格同样有不同的使用者。一个消费者无需读取另一个功能的配置来猜它会不会工作。
+## 3. 已知架构取舍与演进边界
 
-### 谁决定信号的内存布局
-
-以直接光为例。[lighting_stride](../crates/engine-render-core/src/layout.rs#L86) 规定记录步长。[分配端](../crates/render-lighting/src/direct.rs#L324) 用它计算缓冲长度，[构建脚本](../crates/engine-render-core/build.rs#L205) 将同一常量导出给着色器。[DirectSignal](../shaders/direct_signal.slang#L7) 的大小断言能发现 CPU 认为的记录长度与着色器不符，否则第二个像素就可能从错误位置开始读。
-
-大小相等仍可能读错。交换漫反射与镜面分量、改变置信度的含义、把“光源被挡住的有效黑样本”记成“本次没有样本”，编译器都未必能发现。前者应该让历史响应阴影，后者可能需要邻域补充。改记录时应同时读 [写入方](../shaders/lighting_direct.slang)、[读取方](../shaders/direct_denoise.slang) 和 [滤波说明](lighting/direct-filter.md)。
-
-### 修改一个开关，应该保留哪些历史
-
-[历史比较](../crates/engine-render-core/src/history.rs#L94) 对有效视图逐项比较主光、直接光、间接光、反射和最终显示的依赖。改变直接光估计器时，直接光历史需要重新积累，探针历史未必需要重置。切换缓存层时，要看某一路实际是否读取它。镜头切换、投影变化、骨架重绑又有各自的重置路径。通过全局检查后，像素级重投影还会继续验证接收面和遮挡变化。
-
-因此增加一个新的采样开关时，先明确它只改变选取样本的机会，还是改变了输出所代表的量。前者可以考虑复用，后者需要有针对性的失效规则。即使当前帧看起来正确，仍要检查第一次开启、连续使用、关闭和重新开启四个时刻。
-
-## 还存在哪些耦合
-
-| 现有约束 | 在什么情况下值得再拆 | 拆分后需要证明什么 |
+| 现有耦合点 | 当前保持原因 | 未来若需拆分的判定条件 |
 | --- | --- | --- |
-| Mover 使用 [物理包](modules/engine-physics.md) 的查询接口和子步视图 | 需要支持第二套查询后端 | 相同扫掠下命中比例、平台运动和落点一致 |
-| 渲染核心同时理解 World 提取、GPU 资源和 Vulkan 执行 | 需要无设备的提取工具或另一图形后端 | 快照身份、运动历史和命令依赖不随实现改变 |
-| 默认装配的逻辑复用关系与 [实际目标布局](../crates/engine-render-core/src/gpu_scene/targets.rs) 分别维护 | 需要支持多套临时目标布局 | 各布局中旧资源的末次读取都早于重叠范围的新写入 |
-| 多个光照包共享设备地址、信号编码、坐标和历史版本 | 改变压缩格式或接入新的滤波器 | 记录步长、写入范围、无效值、切镜头和局部失效都符合约定 |
-| 场景通过已注册的 Rust 构建器提供行为 | 希望仅分发数据就支持全新玩法 | 数据能完整表达新行为，或另有版本明确的加载接口 |
+| `engine-render-core` 集中维护着色器目录、固定 `RenderPipelines`、靶布局与 `layout.rs` ABI 常量 | 保证 Slang 着色器编译期与 Rust 端 `#[repr(C)]` 结构严格一致（零布局漂移），降低跨包编译碎片 | 当需要支持热加载独立第三方渲染插件包且自带着色器时，可将管线注册下放至各功能包 |
+| `render-geometry` 与 `render-shadow` 直接使用 `ash::vk` 与 `mesh_shader_fn` | 硬件光栅二级命令缓冲与 `VK_EXT_mesh_shader` 间接绘制对热路径封装开销敏感 | 当引入第二套图形后端（如 DX12/WebGPU）时，需在 `engine-rhi-vulkan` 之上抽离公共光栅录制 trait |
+| `engine-mover` 直接依赖 `engine-physics::QueryView` | 确定性子步运动学扫掠直接消费 Rapier QBVH 索引以保持零拷贝高性能 | 当需要接入第二套独立物理查询后端时，将 `PhysicsSceneQuery` 下沉至 `engine-core` |
+| `engine-procgen` 当前未接入 `scene-afterlight` | 作为纯 CPU 离线程序化资产与生态位生成套件独立演进并保留完整单测 | 场景需要运行时/离线程序化生成植被与地形岩块时，直接由 `scene-*` 引入 |
 
-这些约束的代价取决于改动。换一件衣服只需要资产与部件绑定，新增一套骨架会涉及关节映射、历史失效和蒙皮切片。把两种改动混在一起，就很难判断哪个接口真的需要抽象。
+---
 
-## 如何复核一次扩展
-
-先跑 [依赖检查](../crates/engine-runtime/tests/module_boundaries.rs) 和 [装配测试](../crates/engine-runtime/src/render_systems/tests.rs#L209)。后者还验证别名寿命、固定节点和逻辑输入。再用 [GPU 图测试](../crates/engine-render-core/src/rdg/tests.rs#L494) 检查实际资源。逻辑图合法并不能证明着色器访问全部写对。
+## 4. 边界核对命令
 
 ```powershell
+# 1. 工作区编译期边界检查
 cargo test --locked -p engine-runtime --test module_boundaries
+# 2. 渲染装配、别名寿命与固定帧边界检查
 cargo test --locked -p engine-runtime render_systems
+# 3. RDG 物理资源依赖与别名堆冲突检查
 cargo test --locked -p engine-render-core rdg
+# 4. 查看关键包生产期依赖树
 cargo tree --locked -p engine-ui -e normal --depth 1
 cargo tree --locked -p engine-uaf -e normal --depth 1
+cargo tree --locked -p engine-world -e normal --depth 1
 ```
-
-在具备 Vulkan 与 Afterlight 资产的环境里，继续运行 [独立缓存消费者](../apps/citadel-studio/src/capture/tests/optics/lights.rs#L651) 和 [直接光切换与探针历史](../apps/citadel-studio/src/capture/tests/optics/lights.rs#L879)。它们检查实际提交和历史变化，能发现功能开关引起的错误资源需求。
-
-```powershell
-cargo test --release --locked -p citadel-studio independent_cache_consumers -- --ignored --test-threads=1
-cargo test --release --locked -p citadel-studio changing_direct_sampling_preserves -- --ignored --test-threads=1
-```
-
-复核早期模块拆分时，可以查 [当时的测量条件](https://github.com/re-define/new_rust_engine/blob/20be70851e8a8191fdd21369aaf960fa1d588fc1/docs/module-boundaries.md#6-如何复核本次改动)、[吞吐记录](measurements/module-throughput.csv)、[图像对照](measurements/module-images.csv)、[GPU 分项](measurements/module-lighting-gpu.csv) 与 [旧配置记录](measurements/module-lighting-modes.csv)。这些数据对应当时的算法版本。当前功能的检查入口见 [Studio 手册](modules/citadel-studio.md)。
