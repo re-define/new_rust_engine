@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 抬高镜头后远处的树突然出现 | [选区](modules/engine-world.md#镜头接近车站时) → [表示交接](modules/engine-render-core.md#一面墙怎样绕开逐实体提取) → [几何页](modules/engine-render-core.md#几何页预取) → [选簇](modules/render-geometry.md#层级遍历怎样决定细到哪一级) | 是整组实例刚进入视野，还是同一实例的轮廓改变 |
 | 转过墙角缺一块，停住又出现 | [遮挡恢复](modules/render-geometry.md#为什么要建两次-hi-z) → [烘焙误差](modules/engine-assets.md#三角形与体素的切换误差) → [表面解析](modules/render-material.md#贴图和几何为什么能分别跳变) | 是像素没有几何归属，还是材质看起来变了 |
-| 角色停住后还在跳动 | [地面查询](modules/engine-physics.md#查询索引与时间) → [脚底与显示位置](modules/engine-mover.md#交给动画和渲染的两份结果) → [姿态更新](modules/engine-uaf.md#同一个角色的三种更新频率) → [运动向量](modules/render-material.md#同一像素如何拿到两帧位置) | 先找开始出现位移的那一层，再决定查模拟还是查显示 |
+| 角色停住后还在跳动 | [地面查询](modules/engine-physics.md#查询索引与时间) → [脚底与显示位置](modules/engine-mover.md#交给动画和渲染的两份结果) → [姿态更新](modules/engine-uaf.md#谁来推进一张图) → [运动向量](modules/render-material.md#同一像素如何拿到两帧位置) | 先找开始出现位移的那一层，再决定查模拟还是查显示 |
 | 角色有时能翻过，有时登上平台 | [测量障碍](modules/engine-mover.md#一段护栏与一座平台) → [选片与根运动](modules/engine-uaf.md#翻越为何读两次同一个片段) → [碰撞修正](modules/engine-mover.md#再把提议变成实际移动) | 先确认落点在障碍顶面还是另一侧 |
 | 固定镜头仍有蓝光闪烁 | [抖动对照](modules/citadel-studio.md#用固定机位找出闪烁来自哪一层) → [局部光](lighting/direct.md) → [探针积分](lighting/gather.md) → [反射](lighting/reflection.md) → [原帧和热图](lighting/validation.md) | 将发光表面、地面受光和镜面倒影分别检查 |
 | 每个 Pass 都不慢，整帧却很慢 | [对齐帧号](modules/engine-runtime.md#为什么游戏帧渲染帧和统计标号不同) → [编译计划](modules/engine-render-core.md#同一个效果为什么要看两张图) → [实际等待](modules/engine-rhi-vulkan.md#读一次-gpu-计时) | 各线程和队列会重叠，先找阻塞下一步的那次交接 |
