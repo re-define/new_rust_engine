@@ -58,6 +58,17 @@ Afterlight（潮汐港）把一套可复用的城市资产装配成当前内置�
 
 `--npcs` 选择作者给出的路线数量，超过现有路线会报错。总人数、当帧活动角色、姿态求值次数和可见外壳数量各由不同条件决定。该场景能验证跨区更新与状态衔接，不能用它推断全城导航、动态避让或任意地形上的寻路能力。
 
+## Pico 动画图预览
+
+[预览脚本](../../scenes/afterlight/review/pico_preview.py)复制一份运行资产到独立目录，生成挥手、防护和受击三个上身片段，链接到 Pico 的动作库。腿部始终读取移动图。上身遮罩由相同的步态底姿合成，抬臂还未到位就进入受击状态，随后恢复防护和步行。这里用状态经过时间触发受击，便于对照两次录制的同一帧。动作文件、镜头和状态切换都留在场景内。
+
+```powershell
+python scenes/afterlight/review/pico_preview.py
+cargo run --release --locked -p citadel-studio -- --scene afterlight --assets target/pico-preview/assets --camera scenes/afterlight/cameras/pico-preview.json --npcs 1 --hour 20.65 --width 1920 --height 1080 --rays hardware --record-video captures/Pico-Preview.mp4 --fps 60 --seconds 7 --validate-resources
+```
+
+重点看第 1 秒的单手叠加、第 3.1 秒的打断和第 5 秒起的恢复。此处移动通过 Mover 固定步执行，预览姿态由显示更新阶段的状态机计算。编码帧率固定，不能当作实时渲染帧率。
+
 ## 可复现检查
 
 准备好 Vulkan 和场景导出资产后，固定时刻和镜头。先用 [花箱地砖](../../scenes/afterlight/cameras/neon-floor.json) 排除角色干扰，再用 [送货员镜头](../../scenes/afterlight/cameras/courier.json) 检查脚底和外壳。[树冠镜头](../../scenes/afterlight/cameras/canopy.json) 适合观察植被层级，[跨城镜头](../../scenes/afterlight/cameras/cross-city.json) 适合观察预取和卸载。不要把不同机位的耗时差当成单个开关的成本。
