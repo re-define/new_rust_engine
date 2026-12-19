@@ -70,7 +70,7 @@ pub(super) fn csv_writer(path: &Path) -> Result<BufWriter<File>> {
     }
     Ok(BufWriter::with_capacity(
         256 * 1024,
-        File::create(path).with_context(|| format!("create GPU report {}", path.display()))?,
+        File::create(path).with_context(|| format!("create report CSV {}", path.display()))?,
     ))
 }
 

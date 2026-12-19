@@ -1,7 +1,6 @@
 //! One dynamic rendering scope per phase for traditional and mesh shader draws.
 use super::*;
 use engine_render_core::{RdgImageAccess, RdgImageId, RdgUsage, gpu_scene::DrawIndexedIndirectCmd};
-use engine_rhi_vulkan::{DynamicAttachmentDesc, DynamicRenderingPassDesc};
 
 pub(super) fn hardware(
     env: &RenderContext,
@@ -59,17 +58,18 @@ pub(super) fn hardware(
             ));
         }
     }
-    let extent = vk::Extent2D {
+    let extent = Extent2D {
         width: env.gpu_scene.targets.width,
         height: env.gpu_scene.targets.height,
     };
     let indirect_stride = std::mem::size_of::<DrawIndexedIndirectCmd>() as u32;
     let batches = &env.gpu_scene.draw_batches;
+    let pipes = crate::pipelines::GeometryPipelines::get(env)?;
     let mut secondary_cmds = env.record_depth_batches(
         batches,
-        vk::Format::D32_SFLOAT,
+        Format::D32Sfloat,
         extent,
-        env.gpu_scene.pipelines.geometry_vis,
+        pipes.geometry_vis,
         |rec, b| {
             let pc = GeometryPush {
                 camera_bda: cam_bda,
@@ -95,9 +95,9 @@ pub(super) fn hardware(
         },
     )?;
 
-    if dag_active && let Some(mesh_fn) = env.gpu_scene.device.mesh_shader_fn.as_ref() {
+    if dag_active && env.gpu_scene.device.supports_mesh_shader {
         let [tri_word, brick_word] = lists.hw_words;
-        let rec = env.begin_secondary(0, vk::Format::D32_SFLOAT, extent)?;
+        let rec = env.begin_secondary(0, Format::D32Sfloat, extent)?;
         let mut tri_pc = ClusterMeshPush {
             camera_bda: cam_bda,
             instances_bda: inst_bda,
@@ -114,17 +114,16 @@ pub(super) fn hardware(
             cluster_args::HW_COVERAGE_PASS1,
             cluster_args::HW_COVERAGE_PASS2,
         );
-        let p = &scene.pipelines;
         let (opaque, coverage) = if env.config.geometry.raster_audit {
-            (p.cluster_opaque_audit, p.cluster_mesh_audit)
+            (pipes.cluster_opaque_audit, pipes.cluster_mesh_audit)
         } else {
-            (p.cluster_opaque, p.cluster_mesh)
+            (pipes.cluster_opaque, pipes.cluster_mesh)
         };
         for (word, pipeline) in [(tri_word, opaque), (coverage_word, coverage)] {
             tri_pc.count_word_idx = word + 3;
             rec.bind_graphics_pipeline(pipeline);
             rec.push_constants(&tri_pc);
-            rec.draw_mesh_tasks_indirect_ext(mesh_fn, cluster_args_buf, u64::from(word) * 4, 1, 16);
+            rec.draw_mesh_tasks_indirect(cluster_args_buf, u64::from(word) * 4, 1, 16);
         }
 
         let brk_pc = BrickMeshPush {
@@ -137,42 +136,31 @@ pub(super) fn hardware(
             count_word_idx: brick_word + 3,
             pass_bit,
         };
-        rec.bind_graphics_pipeline(env.gpu_scene.pipelines.brick_mesh);
+        rec.bind_graphics_pipeline(pipes.brick_mesh);
         rec.push_constants(&brk_pc);
-        rec.draw_mesh_tasks_indirect_ext(
-            mesh_fn,
-            cluster_args_buf,
-            u64::from(brick_word) * 4,
-            1,
-            16,
-        );
+        rec.draw_mesh_tasks_indirect(cluster_args_buf, u64::from(brick_word) * 4, 1, 16);
 
         secondary_cmds.push(rec.finish()?);
     }
 
     let load_op = if clear_targets {
-        vk::AttachmentLoadOp::CLEAR
+        LoadOp::Clear
     } else {
-        vk::AttachmentLoadOp::LOAD
+        LoadOp::Load
     };
-    let clear_depth_rev_z = vk::ClearValue {
-        depth_stencil: vk::ClearDepthStencilValue {
-            depth: 0.0,
-            stencil: 0,
-        },
-    };
+    let clear_depth_rev_z = ClearValue::depth_stencil(0.0, 0);
 
     let rendering = DynamicRenderingPassDesc {
-        render_area: vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
             extent,
         },
         color_attachments: vec![],
         depth_attachment: Some(DynamicAttachmentDesc {
             view: rdg.image_info(dep_id).view,
-            layout: vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
+            layout: ImageLayout::DepthAttachmentOptimal,
             load_op,
-            store_op: vk::AttachmentStoreOp::STORE,
+            store_op: StoreOp::Store,
             clear_value: clear_depth_rev_z,
         }),
     };
@@ -195,7 +183,7 @@ impl Geometry<'_> {
     pub(super) fn software(&mut self, phase: Phase, bricks: bool) {
         let (fb, scene) = (self.fb, self.scene);
         let lists = phase.lists(fb);
-        let pipes = &scene.pipelines;
+        let pipes = &self.pipes;
         let (jobs, pipeline, args) = if bricks {
             (
                 lists.soft_bricks,
@@ -269,7 +257,7 @@ impl Geometry<'_> {
             if level == 0 {
                 self.emit(
                     name,
-                    self.scene.pipelines.hiz_build,
+                    self.pipes.hiz_build,
                     pc,
                     dispatch,
                     [
@@ -280,7 +268,7 @@ impl Geometry<'_> {
             } else {
                 self.emit(
                     name,
-                    self.scene.pipelines.hiz_build,
+                    self.pipes.hiz_build,
                     pc,
                     dispatch,
                     [(hiz, ComputeStorageReadWrite)],

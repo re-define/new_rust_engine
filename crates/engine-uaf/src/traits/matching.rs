@@ -255,7 +255,7 @@ impl MotionMatchingTrait {
         if bank.poses.is_empty() {
             return RootMotionDelta::default();
         }
-        let first_tick = inst.clip_time_s == 0.;
+        let first_tick = !inst.initialized;
         let clip = bank.clip_range_of(inst.current_sample);
         let frames = inst.playback_frames(ctx);
         let style = inst
@@ -279,7 +279,12 @@ impl MotionMatchingTrait {
                 SelectionReason::Continue
             };
         }
-        inst.clip_time_s += ctx.dt;
+        if inst.decision.reason == SelectionReason::Loop {
+            inst.clip_time_s = ((inst.current_sample - clip.start) as f32 + inst.sample_fraction)
+                / bank.fps.max(1.0);
+        } else {
+            inst.clip_time_s += ctx.dt;
+        }
         inst.search_cooldown_s -= ctx.dt;
         inst.time_since_last_jump_s += ctx.dt;
         if !playing {
@@ -287,6 +292,7 @@ impl MotionMatchingTrait {
             inst.decision.reason = SelectionReason::Background;
             return RootMotionDelta::default();
         }
+        inst.initialized = true;
 
         if bank.pose_search_dimensions().is_some() {
             self.match_databases(ctx, inst, inertialization, style.as_ref(), first_tick, end);
@@ -459,12 +465,41 @@ impl InertializationTrait {
         if target_idx == inst.current_sample {
             return;
         }
+        let clip = bank.clip_range_of(target_idx);
+        let next_idx = if target_idx + 1 < clip.end {
+            target_idx + 1
+        } else if bank.is_looped(target_idx) {
+            clip.start
+        } else {
+            clip.end - 1
+        };
         let target_pose = &bank.poses[target_idx];
-        let next_idx = (target_idx + 1).min(bank.clip_range_of(target_idx).end - 1);
         let target_next = &bank.poses[next_idx];
         let inv_dt = 1.0 / inst.prev_dt.max(1.0 / 120.0);
-        let bank_fps = bank.fps.max(1.0);
+        let effective_fps = bank.fps.max(1.0) * inst.playback_speed.clamp(0.45, 1.85);
         let d = self.default_duration_s.clamp(0.08, 0.45);
+        let mirrored = inst.mirrored;
+
+        let sample_rot = |pose: &crate::MotionPose, i: usize| -> Quat {
+            let src = if mirrored {
+                bank.mirror_table.paired_bone.get(i).copied().unwrap_or(i)
+            } else {
+                i
+            };
+            let q = pose.rotations.get(src).copied().unwrap_or(Quat::IDENTITY);
+            if mirrored {
+                Quat::from_xyzw(q.x, -q.y, -q.z, q.w).normalize()
+            } else {
+                q
+            }
+        };
+        let sample_hip = |pose: &crate::MotionPose| -> Vec3 {
+            if mirrored {
+                Vec3::new(-pose.hip.x, pose.hip.y, pose.hip.z)
+            } else {
+                pose.hip
+            }
+        };
 
         let n = inst
             .current_pose
@@ -476,21 +511,23 @@ impl InertializationTrait {
             inst.hermite_rot_v0.resize(n, Vec3::ZERO);
         }
         for i in 0..n {
-            let x0 =
-                quat_delta_axis_angle(inst.current_pose.rotations[i], target_pose.rotations[i]);
+            let dst_q = sample_rot(target_pose, i);
+            let dst_next_q = sample_rot(target_next, i);
+            let x0 = quat_delta_axis_angle(inst.current_pose.rotations[i], dst_q);
             let src_vel =
                 quat_delta_axis_angle(inst.current_pose.rotations[i], inst.prev_pose.rotations[i])
                     * inv_dt;
-            let dst_vel = quat_delta_axis_angle(target_next.rotations[i], target_pose.rotations[i])
-                * bank_fps;
+            let dst_vel = quat_delta_axis_angle(dst_next_q, dst_q) * effective_fps;
             // Limit overshoot when crossing between clips with different speeds.
             let rel_v = (src_vel - dst_vel).clamp_length_max((x0.length() * 2.5 / d).max(1.5));
             inst.hermite_rot_x0[i] = x0;
             inst.hermite_rot_v0[i] = rel_v;
         }
-        let hip_x0 = inst.current_pose.hip - target_pose.hip;
+        let target_hip = sample_hip(target_pose);
+        let target_next_hip = sample_hip(target_next);
+        let hip_x0 = inst.current_pose.hip - target_hip;
         let hip_src_v = (inst.current_pose.hip - inst.prev_pose.hip) * inv_dt;
-        let hip_dst_v = (target_next.hip - target_pose.hip) * bank_fps;
+        let hip_dst_v = (target_next_hip - target_hip) * effective_fps;
         inst.hermite_hip_x0 = hip_x0;
         inst.hermite_hip_v0 =
             (hip_src_v - hip_dst_v).clamp_length_max((hip_x0.length() * 2.5 / d).max(0.8));
@@ -499,6 +536,7 @@ impl InertializationTrait {
 
         inst.current_sample = target_idx;
         inst.sample_fraction = 0.0;
+        inst.clip_time_s = (target_idx - clip.start) as f32 / bank.fps.max(1.0);
         inst.record_reselect(target_idx);
     }
 

@@ -496,7 +496,9 @@ pub(super) fn run_benchmark(
             if !actor.uaf.graph.initialized() {
                 continue;
             }
-            *mask |= 1 << actor.uaf.graph.state as u8;
+            if actor.uaf.graph.state.id() < 15 {
+                *mask |= 1 << actor.uaf.graph.state.id();
+            }
             if actor.uaf.graph.hit_weight > 0. {
                 *mask |= 1 << 15;
             }
@@ -723,7 +725,7 @@ pub(super) fn run_benchmark(
         let counts = engine_uaf::AnimState::ALL.map(|state| {
             let n = visited
                 .iter()
-                .filter(|&&(v, ..)| v & (1 << state as u8) != 0)
+                .filter(|&&(v, ..)| v & (1 << state.id()) != 0)
                 .count();
             format!("{state:?} {n}")
         });

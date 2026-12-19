@@ -1,10 +1,10 @@
 # New Rust Engine
 
-基于 **Rust 2024** 与 **Vulkan 1.3** 构建的现代实时 3D 游戏引擎，工作区由 **23 个高内聚、低耦合的 Crate** 组成。默认应用入口为 [Citadel Studio](apps/citadel-studio/src/main.rs)，内置完整演示场景 **Afterlight · 潮汐港**（Blender 建模、离线烘焙虚拟几何与虚拟纹理、流送分区、角色物理移动、UE6 风格 UAF 动画运行时以及硬件/混合光追渲染全流程）。
+基于 **Rust 2024** 与 **Vulkan 1.3** 构建的现代实时 3D 游戏引擎，工作区由 **25 个高内聚、低耦合的 Crate** 组成。默认宿主入口为 [Citadel Studio](apps/citadel-studio/src/main.rs)，内置完整演示场景 **Afterlight · 潮汐港**（离线烘焙虚拟几何与虚拟纹理、世界分区流送、同步/异步分离物理、Mover 2.0 角色移动、UE6 风格 UAF 动画运行时以及去中心化硬件/混合光追渲染全流程）。
 
 ![潮汐港街景，Vulkan 离屏实拍](captures/afterlight/market.png)
 
-[文档入口](docs/README.md) · [引擎全景架构与帧生命周期](docs/architecture.md) · [全部 23 个模块手册](docs/modules.md) · [UAF 动画运行时](docs/uaf.md) · [光照原理](docs/lighting/README.md) · [模块边界与扩展](docs/module-boundaries.md) · [开发与验证](CONTRIBUTING.md)
+[文档入口](docs/README.md) · [引擎全景架构与帧生命周期](docs/architecture.md) · [全部 25 个模块手册](docs/modules.md) · [UAF 动画运行时](docs/uaf.md) · [光照原理](docs/lighting/README.md) · [模块边界与扩展](docs/module-boundaries.md) · [开发与验证](CONTRIBUTING.md)
 
 | 夜间屋顶 | 汐见食堂 | 水上花园 |
 | --- | --- | --- |
@@ -14,37 +14,38 @@
 
 ## 引擎全景架构总览
 
-引擎严格分离 **世界模拟（World ECS）**、**渲染投影（Render ECS & GPU Scene）** 与 **硬件队列提交（RDG & Vulkan RHI）** 三大层级，并通过 **双工作池 + 专用物理/渲染/RHI/IO 线程** 实现跨帧流水线重叠：
+引擎严格分离 **世界模拟（World ECS）**、**去中心化渲染投影（Render ECS & GPU Scene）** 与 **后端无关 RHI / Vulkan 多队列提交（RDG & RHI）** 三大层级，通过 **双隔离工作池 + 专用物理 / 渲染 / RHI / IO 线程** 实现跨帧流水线重叠：
 
 ```mermaid
 flowchart LR
-  subgraph Host["宿主应用与交互层"]
-    CS["citadel-studio<br/>CLI/基准/抓帧/录像/离线烘焙"]
-    UI["engine-ui<br/>gpui 非阻塞检查器 + 原生视口"]
-    TEL["engine-telemetry<br/>无锁三缓冲快照 / GPU 计时与内存"]
+  subgraph Host["宿主应用与交互层 (L4)"]
+    CS["citadel-studio\nCLI / 基准 / 抓帧 / 录像 / 离线烘焙"]
+    UI["engine-ui\ngpui 非阻塞检查器 + 平台无关 ViewportSurface"]
+    TEL["engine-telemetry\n无锁三缓冲快照 / 开放 UiCommand 与 TelemetrySections"]
   end
 
-  subgraph Game["游戏线程 (Game Thread) + engine-game-worker"]
-    SC["scene-afterlight<br/>区块蓝图 / 昼夜 / 列车 / 派送行为"]
-    W["engine-world<br/>64KiB SoA 空间块 + 32KiB 分页原型 ECS + HLOD 流送"]
-    PHQ["engine-physics<br/>QueryWorld 同步查询视图"]
-    MV["engine-mover<br/>Mover 2.0 60Hz 胶囊扫掠与翻越"]
-    UAF["engine-uaf<br/>UE6 UAF: 模块调度 / AbstractSkeleton / PoseSearch / StateTree / Chooser / VM"]
-    RT["engine-runtime<br/>WorldSystemGraph & 双帧流水编排"]
+  subgraph Game["游戏线程 (GT) + engine-game-worker (L1 & L4)"]
+    SC["scene-afterlight\n区块蓝图 / 昼夜 / 列车 / 派送行为"]
+    W["engine-world\n64 KiB SoA 空间块 + 32 KiB 分页原型 ECS + HLOD"]
+    PHQ["engine-physics (QueryWorld)\n静/动分离 Qbvh + 懒平衡 + 全过滤对齐"]
+    MV["engine-mover\nMover 2.0 60 Hz 胶囊扫掠 + 开放 ModeId"]
+    UAF["engine-uaf\nUE6 UAF: Module / AbstractSkeleton / PoseSearch / JointPlan LOD / PoseCadence"]
+    RT["engine-runtime\nWorldSystemGraph / PhysicalPose 根一致性 / PosePublication"]
   end
 
   subgraph AsyncSim["后台物理线程 (engine-physics-thread)"]
-    RAP["RapierBackend<br/>LWC 浮动原点 / 刚体 / 关节驱动 / CCD"]
+    RAP["RapierBackend\n1 帧异步求解 / LWC 128 m 浮动原点 / 输入输出缓冲回收"]
   end
 
-  subgraph Render["渲染线程 (engine-render-thread) + engine-render-worker"]
-    RC["engine-render-core<br/>ExtractionCache / StaticScene / GpuScene / SVT / NDAG 流送 / RDG"]
-    RF["7 个独立渲染功能包<br/>geometry · material · shadow · lighting · denoise · effects · post"]
-    NGX["render-ngx<br/>可选 DLAA / DLSS / RR 外部重建"]
+  subgraph Render["渲染线程 (RT) + engine-render-worker (L2 & L3)"]
+    RC["engine-render-core\nExtractionCache / GpuSceneCache / PipelineRegistry / FeatureStorage\nRayScene 共享风动模板 / 动态 1D 区间 RDG 瞬态堆"]
+    RF["7 个去中心化渲染功能包 (各自带 build.rs + engine-shader-build)\ngeometry · material · shadow · lighting · denoise · effects · post"]
+    NGX["render-ngx\n可选 DLAA / DLSS / RR 外部重建 (vulkan_interop)"]
   end
 
-  subgraph RHI["RHI 线程 (engine-rhi-vulkan)"]
-    VK["Vulkan 1.3 Bindless / Sync2 / Timeline Semaphore / Transfer·Compute·Graphics 多队列"]
+  subgraph RHI["RHI 抽象与提交层 (L2)"]
+    RHIAPI["engine-rhi\n后端无关句柄 / 管线描述 / RenderEncoder / SwapchainConfig"]
+    VK["engine-rhi-vulkan (engine-rhi-thread)\nVulkan 1.3 Bindless / Sync2 / VkPipelineCache 落盘\nraw-window-handle 跨平台表面 / Transfer · Compute · Graphics 多队列"]
   end
 
   CS --> RT
@@ -54,34 +55,36 @@ flowchart LR
   RT --> PHQ
   RT --> MV
   RT --> UAF
-  RT -- "sealed PhysicsInputBuffer" --> RAP
-  RAP -. "Frame N-1 PhysicsOutputBuffer" .-> RT
+  RT -- "回收复用 PhysicsInputBuffer" --> RAP
+  RAP -. "帧 N-1 PhysicsOutputBuffer" .-> RT
   RT -- "不可变 RenderSnapshot" --> RC
   RC --> RF
   RF --> NGX
+  RC --> RHIAPI
+  RF --> RHIAPI
   RC -- "编译后 RhiFramePacket" --> VK
 ```
 
-### 核心子系统能力矩阵
+### 核心子系统与 25 个 Crate 能力矩阵
 
 | 领域 | 对应模块 | 核心架构与关键特性 |
 | --- | --- | --- |
-| **核心与并发基座** | [engine-core](docs/modules/engine-core.md)、[engine-jobs](docs/modules/engine-jobs.md)、[engine-telemetry](docs/modules/engine-telemetry.md) | 64-bit 代次句柄（`EntityId`/`AssetId`）、64 KiB 对齐块分配器（`WorldMemoryArena`）、60 Hz 统一时钟（`EngineClock`）、通用依赖编译器（`SystemGraph`）、独立游戏/渲染 `WorkerPool`、优先级老化 `IoPool`、无锁 `TripleBuffer` 与 Chrome Trace 导出。 |
-| **资产与程序化** | [engine-assets](docs/modules/engine-assets.md)、[engine-procgen](docs/modules/engine-procgen.md) | 类型擦除 `AssetRegistry`（4096 项修订日志）、`MaterialGraph` 字节码编译器、`.ndag` v12 混合三角+SGGX 体素簇 DAG 与 8 路 BVH 分页烘焙、`.vtex` v5 BC5/BC7 稀疏虚拟纹理烘焙、12 骨植被风动蒙皮、CPU 植被/岩石/生态位程序化生成。 |
-| **世界分区与 ECS** | [engine-world](docs/modules/engine-world.md) | 空间 64 KiB SoA 块（单块 736 实体）与 32 KiB 组件分页原型双索引解耦；实体跨区迁移不移动组件页；双精度 LWC 世界坐标；分域唤醒（`SimulationDomain`）；`.wcell` v2 三层异步流送与 `RepresentationIndex` HLOD 切面。 |
-| **物理、移动与 UE6 UAF 动画** | [engine-physics](docs/modules/engine-physics.md)、[engine-mover](docs/modules/engine-mover.md)、[engine-uaf](docs/modules/engine-uaf.md) | 同步 `QueryWorld` 子步运动学视图 + 异步 `RapierBackend` 128 m 量化浮动原点；Mover 2.0 确定性胶囊扫掠、障碍探测与分层移动；对齐 UE6 UAF 的多阶段模块事件调度（`UafModule`）、语义抽象骨架与多 LOD 属性架构（`AbstractSkeleton`/`AttributeSchema`/`MeshSpace`）、加速 Pose Search（PCA KD-Tree / VP-Tree / Event-Tag / InterruptMode / `PoseHistory` / `InteractionAlign`）、层级 `StateTree`、多列 `Chooser` 与层级 `ProxyTable`、以及无锁并行姿态 VM 与全身 IK。 |
-| **双 ECS 渲染与虚拟几何/贴图** | [engine-render-core](docs/modules/engine-render-core.md)、[render-geometry](docs/modules/render-geometry.md)、[render-material](docs/modules/render-material.md) | 增量式 `ExtractionCache` 与静态块/HLOD 跨帧复用；`.ndag` 64 KiB 根页 + 128 KiB 流送页按需安装；两阶段 Hi-Z 遮挡剔除 + `VK_EXT_mesh_shader` 与计算软光栅混合可见性缓冲（64-bit VisBuffer）；7 类材质分桶延迟解析 + SVT 反馈流送。 |
-| **阴影、光照、降噪、特效与后处理** | [render-shadow](docs/modules/render-shadow.md)、[render-lighting](docs/modules/render-lighting.md)、[render-denoise](docs/modules/render-denoise.md)、[render-effects](docs/modules/render-effects.md)、[render-post](docs/modules/render-post.md)、[render-ngx](docs/modules/render-ngx.md) | 硬件光追主光阴影（`VK_NV_cluster_acceleration_structure` + KHR RayQuery）与 256 页 VSM + 远景级联回退；MegaLights 局部直接光、世界表面哈希缓存、GI12 屏幕探针 / 硬件辐照度场；分信号时域与 À-trous 降噪；混合光追反射/透射、160×90×64 体积雾、程序化粒子；原生 TAA / 可选 NGX（DLAA/DLSS/RR）重建、自动曝光、6 级 Dual-Kawase 泛光与 CAS+ACES 色调映射。 |
-| **RDG、Vulkan RHI 与运行时宿主** | [engine-rhi-vulkan](docs/modules/engine-rhi-vulkan.md)、[engine-runtime](docs/modules/engine-runtime.md)、[engine-ui](docs/modules/engine-ui.md)、[scene-afterlight](docs/modules/scene-afterlight.md)、[citadel-studio](docs/modules/citadel-studio.md) | 基于四块瞬态显存堆的 RDG 别名编译、死 Pass 裁剪、异步计算波次切分与 Split Barrier；全 Bindless + BDA + Sync2 + Timeline Semaphore 多队列提交；`WorldSystemGraph` 自适应作业编排与非阻塞 GPUI 调试视口。 |
+| **核心、并发与遥测** | [engine-core](docs/modules/engine-core.md)、[engine-jobs](docs/modules/engine-jobs.md)、[engine-telemetry](docs/modules/engine-telemetry.md) | 64-bit 代次句柄（`EntityId`/`AssetId`）、128-bit 可扩展 `EntityTags`（`TagRegistry` 88 个自定义位）、64 KiB `WorldMemoryArena`、60 Hz 统一时钟（`EngineClock` + `alpha` 插值）、通用 `SystemGraph<T>`、隔离双 `WorkerPool`、优先级老化 `IoPool`、无锁 `TripleBuffer` 与开放类型擦除 `UiCommand` / `TelemetrySections`。 |
+| **资产与程序化** | [engine-assets](docs/modules/engine-assets.md)、[engine-procgen](docs/modules/engine-procgen.md) | 类型擦除 `AssetRegistry`（4096 项修订日志）、开放 `ShadingModel`（`MaterialSchemaRegistry`）与 `MaterialGraph` 字节码编译器、`.ndag` v12 混合三角+SGGX 体素簇 DAG 与 8 路 BVH 分页烘焙、`.vtex` v5 BC5/BC7 稀疏虚拟纹理烘焙、12 骨植被风动蒙皮、纯 Rust CPU 程序化植被/地质生成。 |
+| **世界分区与 ECS** | [engine-world](docs/modules/engine-world.md) | 64 KiB SoA 空间块（单块 736 实体）与 32 KiB 组件分页原型双索引解耦；实体跨区迁移不移动组件页；双精度 LWC 世界坐标；分域唤醒（`SimulationDomain`）；`.wcell` v2 三层异步流送与 `RepresentationIndex` HLOD 切面。 |
+| **统一 60 Hz 物理、移动与 UAF 动画** | [engine-physics](docs/modules/engine-physics.md)、[engine-mover](docs/modules/engine-mover.md)、[engine-uaf](docs/modules/engine-uaf.md) | 同步 `QueryWorld`（静/动双 `Qbvh` 树、懒平衡与全碰撞过滤对齐）+ 1 帧异步 `RapierBackend`（128 m 量化浮动原点与 `PhysicsInputBuffer` 回收）；Mover 2.0 60 Hz 确定性扫掠与开放 `ModeId`；UE6 风格 UAF（`UafModule`、`AbstractSkeleton`、加速 Pose Search、层级 StateTree/Chooser/ProxyTable、开放 `AnimState` + `TraitRegistry`）；`RotationMotor`/Mover/UAF/`PhysicalPose` 统一 60 Hz + 显示 `alpha` 插值，结合逐角色 `JointPlan` 骨架 LOD、`PoseCadence` 屏幕高度迟滞降频、`PhysicalPose` 帧 N-1 根一致性与 `PosePublication` 休眠调色板复用（约 38.5/48 角色/帧）。 |
+| **后端无关 RHI、着色器构建与渲染核心** | [engine-rhi](docs/modules/engine-rhi.md)、[engine-rhi-vulkan](docs/modules/engine-rhi-vulkan.md)、[engine-shader-build](docs/modules/engine-shader-build.md)、[engine-render-core](docs/modules/engine-render-core.md) | `engine-rhi` 零 Vulkan/WSI 依赖定义句柄、管线与 `RenderEncoder`；`engine-rhi-vulkan` 隐藏 `ash::vk`（仅保留 `vulkan_interop` 给 `render-ngx`）、通过 `raw-window-handle` 支持跨平台表面并落盘 `VkPipelineCache`；`engine-shader-build` 追踪 Slang `#include`/`import` 传递依赖支持各包独立编译；`engine-render-core` 提供 `PipelineRegistry` + `FeatureStorage` 去中心化装配、**动态 1D 区间 RDG 瞬态堆别名**（Afterlight 节省约 42 MiB 瞬态显存）及 **Mega Geometry 共享风动模板**（`RayScene` P95 从 27.66 ms 降至 8.06 ms、F12 降至 6.08 ms、RT 分配 -48.6%、RT 显存 -71.5 MiB）。 |
+| **8 个独立可替换渲染功能包** | [render-geometry](docs/modules/render-geometry.md)、[render-material](docs/modules/render-material.md)、[render-shadow](docs/modules/render-shadow.md)、[render-lighting](docs/modules/render-lighting.md)、[render-denoise](docs/modules/render-denoise.md)、[render-effects](docs/modules/render-effects.md)、[render-post](docs/modules/render-post.md)、[render-ngx](docs/modules/render-ngx.md) | 彼此零依赖，核心 7 包各自通过 `build.rs` + `engine-shader-build` 编译专属 Slang 并拥有管线与惰性 GPU 资源：`render-geometry`（零 `engine-rhi-vulkan` 依赖）两阶段 Hi-Z + HW/SW/MeshShader 64-bit VisBuffer；`render-material` 开放 `MaterialPassRegistry` 分桶延迟着色；`render-shadow` 硬件光追主光阴影或惰性 `VsmShadowState`（光追启用时零分配省约 118 MiB）；`render-lighting` MegaLights + 世界表面缓存 + GI12/辐照度场；`render-denoise` 时域与 À-trous 降噪；`render-effects` 体积雾/混合光追反射与透射/粒子；`render-post` + 可选 `render-ngx`（DLAA/DLSS/RR）。 |
+| **运行时、界面与场景宿主** | [engine-runtime](docs/modules/engine-runtime.md)、[engine-ui](docs/modules/engine-ui.md)、[scene-afterlight](docs/modules/scene-afterlight.md)、[citadel-studio](docs/modules/citadel-studio.md) | `WorldSystemGraph` 自适应并行波次与默认渲染管线总装、`PreparedSurface` 线程安全表面交接、非阻塞 `gpui` 检查器（仅依赖 `engine-telemetry`）、潮汐港演示场景与 10 种 CLI 模式。 |
 
 ---
 
-## 在 Windows 上构建与运行
+## 构建与运行
 
 环境要求：
-- **Rust（2024 edition）与 Cargo**、Windows MSVC 构建工具链
+- **Rust（2024 edition）与 Cargo**；Windows 交互视口使用 MSVC 工具链（`VulkanSwapchain` 已通过 `raw-window-handle` 支持 Win32 / Wayland / XCB / Xlib / AppKit 表面）
 - 支持 **Vulkan 1.3** 的 GPU 与驱动，需支持 `bufferDeviceAddress`、描述符索引（`UPDATE_AFTER_BIND`）与时间线信号量（详见 [device.rs](crates/engine-rhi-vulkan/src/device.rs)）
-- 可输出 SPIR-V 1.6 的 **Slang 编译器**（`slangc` 在 `PATH` 中，或设置 `$env:SLANGC` 为完整路径；`engine-render-core/build.rs` 会在构建时并行编译所有 Slang 着色器）
+- 可输出 SPIR-V 1.6 的 **Slang 编译器**（`slangc` 在 `PATH` 中，或设置 `$env:SLANGC` 为完整路径；`engine-render-core` 与 7 个 `render-*` 包各自在本地 `build.rs` 中调用 [engine-shader-build](crates/engine-shader-build/src/lib.rs) 追踪传递依赖并增量并行编译所属着色器）
 
 ```powershell
 cargo build --release --locked -p citadel-studio
@@ -116,9 +119,9 @@ $studio = '.\target\release\citadel-studio.exe'
 Invoke-Item .\target\graphs\systems.html
 ```
 
-生成的 `systems.html`、`world.json` 与 `render.json` 完整呈现单帧从 World 系统波次、快照提取、逻辑渲染系统图、RDG 显存别名区间到 RHI 队列提交与时间戳的端到端因果链。详见 [系统图与扩展接口](docs/system-graphs.md)。
+生成的 `systems.html`、`world.json` 与 `render.json` 完整呈现单帧从 World 系统波次、快照提取、逻辑渲染系统图、动态 1D 区间 RDG 显存别名布局到 RHI 队列提交与时间戳的端到端因果链。详见 [系统图与扩展接口](docs/system-graphs.md)。
 
-### 渲染后端切换与基准测试
+### 渲染后端切换、显存报表与基准测试
 
 ```powershell
 # 默认混合渲染（MegaLights + GI12 + 粒子 + PCG）
@@ -127,8 +130,8 @@ Invoke-Item .\target\graphs\systems.html
 & $studio --scene afterlight --rays hardware --shadows mega --local-shadows mega --light-samples 4
 # 回退路径（VSM + Clustered + IBL）
 & $studio --scene afterlight --shadows vsm --direct clustered --gi ibl --particles off --pcg off
-# NDAG 遮挡剔除对照与 GPU Pass 计时导出
-& $studio --scene afterlight --hour 20.65 --benchmark 120 --dag-hiz all --gpu-profile target/passes.csv --gpu-overlap
+# NDAG 遮挡剔除对照、GPU Pass 重叠计时与逐帧显存报告
+& $studio --scene afterlight --hour 20.65 --benchmark 120 --dag-hiz all --gpu-profile target/passes.csv --gpu-overlap --gpu-memory-report target/memory.csv
 & $studio --scene afterlight --hour 20.65 --benchmark 120 --dag-hiz none
 ```
 

@@ -7,7 +7,7 @@ edition.workspace = true
 dlss = ["render-ngx/sdk"]
 
 [dependencies]
-render-ngx = { path = "../../crates/render-ngx" }
+render-ngx.workspace = true
 anyhow.workspace = true
 crossbeam-channel.workspace = true
 engine-assets.workspace = true
@@ -21,13 +21,13 @@ glam.workspace = true
 image.workspace = true
 mp4.workspace = true
 openh264.workspace = true
-raw-window-handle.workspace = true
 scene-afterlight = { path = "../../scenes/afterlight" }
 serde_json.workspace = true
 
 [dev-dependencies]
 engine-rhi-vulkan.workspace = true
-tempfile = "3"
+raw-window-handle.workspace = true
+tempfile.workspace = true
 engine-mover.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]

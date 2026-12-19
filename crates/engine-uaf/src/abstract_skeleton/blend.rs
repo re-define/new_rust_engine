@@ -2,7 +2,7 @@
 //! `FWeightValueBundle`, and `UUAFBlendProfile` (`TimeFactor` & `WeightFactor`).
 
 use super::{AbstractSkeletonSetCollection, AttributeSchema, AttributeType, SetGuid};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 
@@ -138,52 +138,6 @@ impl AbstractBlendMask {
                 }
             }
         }
-    }
-}
-
-/// Concrete skeleton blend mask with optional hierarchy propagation (`UAFSkeletonBlendMask`).
-#[derive(Clone, Debug)]
-pub struct SkeletonBlendMask {
-    pub default_weight: f32,
-    pub bone_weights: Vec<f32>,
-}
-
-impl SkeletonBlendMask {
-    pub fn compile(
-        default_weight: f32,
-        bones: &[String],
-        parents: Option<&[Option<u16>]>,
-        overrides: &HashMap<String, f32>,
-        propagate: bool,
-    ) -> Result<Self> {
-        ensure!(
-            (0.0..=1.0).contains(&default_weight),
-            "invalid skeleton blend mask default"
-        );
-        let mut explicit = vec![None; bones.len()];
-        for (name, &w) in overrides {
-            ensure!((0.0..=1.0).contains(&w), "invalid weight for bone '{name}'");
-            let idx = bones
-                .iter()
-                .position(|b| b == name)
-                .with_context(|| format!("unknown bone '{name}' in skeleton blend mask"))?;
-            explicit[idx] = Some(w);
-        }
-        let mut bone_weights = vec![default_weight; bones.len()];
-        for i in 0..bones.len() {
-            if let Some(w) = explicit[i] {
-                bone_weights[i] = w;
-            } else if propagate
-                && let Some(p) = parents.and_then(|ps| ps.get(i).copied().flatten())
-                && usize::from(p) < i
-            {
-                bone_weights[i] = bone_weights[usize::from(p)];
-            }
-        }
-        Ok(Self {
-            default_weight,
-            bone_weights,
-        })
     }
 }
 

@@ -20,16 +20,19 @@ pub(super) struct Frame<'a> {
     pub(super) snapshot: Option<RenderSnapshot>,
 }
 impl<'a> Frame<'a> {
-    pub(super) fn new(ctx: SystemContext, camera: &'a CameraSnapshot) -> Self {
+    pub(super) fn new(
+        ctx: SystemContext,
+        camera: &'a CameraSnapshot,
+        mut physics: PhysicsInputBuffer,
+    ) -> Self {
+        physics.clear();
+        physics.viewer_origin = Some(ctx.simulation_origin);
         Self {
             ctx,
             camera,
             timings: Default::default(),
             stream: Default::default(),
-            physics: PhysicsInputBuffer {
-                viewer_origin: Some(ctx.simulation_origin),
-                ..Default::default()
-            },
+            physics,
             active: 0,
             contacts: 0,
             query_stamp: None,

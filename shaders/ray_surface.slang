@@ -60,7 +60,7 @@ bool hitSurfaceMotion(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float
     RayGeometry g;
     uint3 vertices;
     if (!triangleData(table,hit.instance,hit.cluster,hit.primitive,row,g,vertices)) return false;
-    RayAttribute* attr = (RayAttribute*)(row.batch + 32 + g.clusters*16);
+    RayAttribute* attr = (RayAttribute*)(g.topology + uint64_t(g.clusters)*16);
     float3 pos[3];
     float2 uv[3];
     float3 normal = 0;

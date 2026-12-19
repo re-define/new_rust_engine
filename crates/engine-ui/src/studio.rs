@@ -2,19 +2,33 @@ mod gpu;
 mod partition;
 
 use crate::viewport::{ViewportSurface, create_viewport_surface};
-use engine_telemetry::{InputEvent, UiBridge, UiCommand, input_keys};
+use engine_telemetry::{
+    CommandSender, InputEvent, StudioControlState, TelemetrySnapshot, UiBridge, UiCommand,
+    input_keys,
+};
 use gpui::{
-    App, Application, Bounds, Context, DispatchPhase, FocusHandle, IntoElement, KeyDownEvent,
-    KeyUpEvent, ModifiersChangedEvent, Render, ScrollDelta, ScrollWheelEvent, WeakEntity, Window,
-    WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size,
+    AnyElement, App, Application, Bounds, Context, DispatchPhase, FocusHandle, IntoElement,
+    KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, Render, ScrollDelta, ScrollWheelEvent,
+    WeakEntity, Window, WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size,
 };
 use std::rc::Rc;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SidebarTab {
-    Chunks,
-    Controls,
-    Gpu,
+/// Open Studio sidebar tab / panel identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PanelId(pub &'static str);
+
+impl PanelId {
+    pub const CHUNKS: Self = Self("chunks");
+    pub const CONTROLS: Self = Self("controls");
+    pub const GPU: Self = Self("gpu");
+}
+
+/// Pluggable Studio sidebar panel trait allowing apps and engine plugins to register
+/// custom inspector/debugger tabs dynamically without modifying `engine-ui`.
+pub trait StudioPanel: 'static {
+    fn id(&self) -> PanelId;
+    fn title(&self) -> &'static str;
+    fn render(&mut self, snapshot: &TelemetrySnapshot, cmd_tx: &CommandSender) -> AnyElement;
 }
 
 fn map_key_name(key: &str) -> Option<u32> {
@@ -31,10 +45,6 @@ fn map_key_name(key: &str) -> Option<u32> {
         "f" | "tab" => Some(input_keys::KEY_TOGGLE_TOUR),
         "p" => Some(input_keys::KEY_PAUSE),
         "n" => Some(input_keys::KEY_STEP),
-        "c" => Some(input_keys::KEY_C),
-        "x" => Some(input_keys::KEY_X),
-        "r" => Some(input_keys::KEY_R),
-        "t" => Some(input_keys::KEY_T),
         _ => None,
     }
 }
@@ -50,7 +60,8 @@ pub struct StudioView {
     taa_on: bool,
     day_cycle_on: bool,
     tour_on: bool,
-    active_tab: SidebarTab,
+    active_tab: PanelId,
+    custom_panels: Vec<Box<dyn StudioPanel>>,
     gpu_panel: gpu::Panel,
     partition: partition::Panel,
     last_extent: [u32; 2],
@@ -81,10 +92,20 @@ impl StudioView {
             taa_on: true,
             day_cycle_on: true,
             tour_on: true,
-            active_tab: SidebarTab::Chunks,
+            active_tab: PanelId::CHUNKS,
+            custom_panels: Vec::new(),
             gpu_panel: gpu::Panel::default(),
             partition: partition::Panel::default(),
             last_extent: [0, 0],
+        }
+    }
+
+    /// Dynamically register a custom sidebar tab/panel.
+    pub fn register_panel(&mut self, panel: Box<dyn StudioPanel>) {
+        if let Some(existing) = self.custom_panels.iter_mut().find(|p| p.id() == panel.id()) {
+            *existing = panel;
+        } else {
+            self.custom_panels.push(panel);
         }
     }
 
@@ -103,22 +124,22 @@ impl StudioView {
 
     fn toggle_shadows(&mut self, cx: &mut Context<Self>) {
         self.shadows_on = !self.shadows_on;
-        self.command(UiCommand::SetShadowsEnabled(self.shadows_on), cx);
+        self.command(UiCommand::set_shadows_enabled(self.shadows_on), cx);
     }
 
     fn toggle_denoise(&mut self, cx: &mut Context<Self>) {
         self.denoise_on = !self.denoise_on;
-        self.command(UiCommand::SetDenoiseEnabled(self.denoise_on), cx);
+        self.command(UiCommand::set_denoise_enabled(self.denoise_on), cx);
     }
 
     fn toggle_taa(&mut self, cx: &mut Context<Self>) {
         self.taa_on = !self.taa_on;
-        self.command(UiCommand::SetTaaEnabled(self.taa_on), cx);
+        self.command(UiCommand::set_taa_enabled(self.taa_on), cx);
     }
 
     fn toggle_day_cycle(&mut self, cx: &mut Context<Self>) {
         self.day_cycle_on = !self.day_cycle_on;
-        self.command(UiCommand::SetDayCycleEnabled(self.day_cycle_on), cx);
+        self.command(UiCommand::set_day_cycle_enabled(self.day_cycle_on), cx);
     }
 
     fn reset_input(&self) {
@@ -190,12 +211,18 @@ impl StudioView {
                     let snapshot = this.bridge.telemetry_rx.latest();
                     if snapshot.time.frame_id > 0 {
                         this.tour_on = snapshot.tour_enabled;
+                        if let Some(ctrl) = snapshot.sections.get::<StudioControlState>() {
+                            this.shadows_on = ctrl.shadows_enabled;
+                            this.denoise_on = ctrl.denoise_enabled;
+                            this.taa_on = ctrl.taa_enabled;
+                            this.day_cycle_on = ctrl.day_cycle_enabled;
+                        }
                     }
                     if let Some(ext) = this.viewport.extent()
                         && ext != this.last_extent
                     {
                         this.last_extent = ext;
-                        let _ = this.bridge.cmd_tx.send(UiCommand::SetViewportExtent(ext));
+                        let _ = this.bridge.cmd_tx.send(UiCommand::set_viewport_extent(ext));
                     }
                     cx.notify();
                 });
@@ -207,7 +234,7 @@ impl StudioView {
 
 impl Drop for StudioView {
     fn drop(&mut self) {
-        let _ = self.bridge.cmd_tx.send(UiCommand::Shutdown);
+        let _ = self.bridge.cmd_tx.send(UiCommand::shutdown());
     }
 }
 
@@ -249,12 +276,16 @@ impl Render for StudioView {
                 t.rdg_executed_passes,
             ));
 
+        let mut tabs: Vec<(PanelId, &'static str)> = vec![
+            (PanelId::CHUNKS, "World Chunks"),
+            (PanelId::CONTROLS, "Controls"),
+            (PanelId::GPU, "GPU Passes"),
+        ];
+        for panel in &self.custom_panels {
+            tabs.push((panel.id(), panel.title()));
+        }
         let mut tab_bar = div().flex().gap(px(4.0));
-        for (tab, title) in [
-            (SidebarTab::Chunks, "World Chunks"),
-            (SidebarTab::Controls, "Controls"),
-            (SidebarTab::Gpu, "GPU Passes"),
-        ] {
+        for (tab, title) in tabs {
             tab_bar = tab_bar.child(
                 div()
                     .id(title)
@@ -317,13 +348,19 @@ impl Render for StudioView {
             .bg(rgb(0x141a24))
             .text_color(rgb(0xc6d4e6))
             .child(tab_bar);
-        if self.active_tab != SidebarTab::Gpu {
+        if self.active_tab != PanelId::GPU {
             sidebar = sidebar.child(stats_strip);
         }
 
-        if self.active_tab == SidebarTab::Gpu {
+        if let Some(panel) = self
+            .custom_panels
+            .iter_mut()
+            .find(|p| p.id() == self.active_tab)
+        {
+            sidebar = sidebar.child(panel.render(t, &self.bridge.cmd_tx));
+        } else if self.active_tab == PanelId::GPU {
             sidebar = sidebar.child(self.render_gpu_panel(cx));
-        } else if self.active_tab == SidebarTab::Chunks {
+        } else if self.active_tab == PanelId::CHUNKS {
             sidebar = sidebar.child(self.render_chunk_visualizer(t, cx));
         } else {
             sidebar = sidebar
@@ -386,77 +423,51 @@ impl Render for StudioView {
                             .filter(|_| self.tour_on)
                             .map_or("Shift: 3x Boost · Wheel: Fly Speed", |lines| lines[2]),
                     ),
-                )
+                );
+            let toggle_btn =
+                |id: &'static str,
+                 label: &'static str,
+                 active: bool,
+                 on_click: fn(&mut Self, &mut Context<Self>)| {
+                    div()
+                        .id(id)
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .bg(if active { rgb(0x234466) } else { rgb(0x222834) })
+                        .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+                        .child(format!("{label}: {}", if active { "ON" } else { "OFF" }))
+                };
+            sidebar = sidebar
                 .child(
                     div()
                         .mt(px(6.0))
                         .text_color(rgb(0x7cc4fa))
                         .child("MODULAR RENDERING"),
                 )
-                .child(
-                    div()
-                        .id("btn-shadows")
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .bg(if self.shadows_on {
-                            rgb(0x234466)
-                        } else {
-                            rgb(0x222834)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_shadows(cx)))
-                        .child(format!(
-                            "Shadows: {}",
-                            if self.shadows_on { "ON" } else { "OFF" }
-                        )),
-                )
-                .child(
-                    div()
-                        .id("btn-denoise")
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .bg(if self.denoise_on {
-                            rgb(0x234466)
-                        } else {
-                            rgb(0x222834)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_denoise(cx)))
-                        .child(format!(
-                            "Denoiser (ReLAX): {}",
-                            if self.denoise_on { "ON" } else { "OFF" }
-                        )),
-                )
-                .child(
-                    div()
-                        .id("btn-taa")
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .bg(if self.taa_on {
-                            rgb(0x234466)
-                        } else {
-                            rgb(0x222834)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_taa(cx)))
-                        .child(format!(
-                            "Post TAA + ACES: {}",
-                            if self.taa_on { "ON" } else { "OFF" }
-                        )),
-                )
-                .child(
-                    div()
-                        .id("btn-day")
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .bg(if self.day_cycle_on {
-                            rgb(0x234466)
-                        } else {
-                            rgb(0x222834)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_day_cycle(cx)))
-                        .child(format!(
-                            "24h Day-Night Cycle: {}",
-                            if self.day_cycle_on { "ON" } else { "OFF" }
-                        )),
-                );
+                .child(toggle_btn(
+                    "btn-shadows",
+                    "Shadows",
+                    self.shadows_on,
+                    Self::toggle_shadows,
+                ))
+                .child(toggle_btn(
+                    "btn-denoise",
+                    "Denoiser (ReLAX)",
+                    self.denoise_on,
+                    Self::toggle_denoise,
+                ))
+                .child(toggle_btn(
+                    "btn-taa",
+                    "Post TAA + ACES",
+                    self.taa_on,
+                    Self::toggle_taa,
+                ))
+                .child(toggle_btn(
+                    "btn-day",
+                    "24h Day-Night Cycle",
+                    self.day_cycle_on,
+                    Self::toggle_day_cycle,
+                ));
         }
 
         // Windows can route wheel input to the focused owner instead of the hovered popup.

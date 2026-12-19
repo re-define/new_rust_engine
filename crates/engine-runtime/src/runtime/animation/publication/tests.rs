@@ -21,6 +21,7 @@ fn actor(index: usize) -> ActorInput {
         mesh_rotation: Quat::IDENTITY,
         clip: None,
         cold: false,
+        mover_active: true,
         skeleton: AssetId::INVALID,
         prediction: TrajectoryPrediction::default(),
         physics: Default::default(),

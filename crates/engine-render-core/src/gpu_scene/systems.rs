@@ -538,12 +538,9 @@ impl GpuSceneCache {
         };
         let primary = lights.get(key as usize);
         let shadow = crate::snapshot::ShadowView::new(cam, primary);
-        let atmosphere = config.atmosphere_frame(
-            cam_wp,
-            snapshot.time.game_end_s,
-            self.targets.slots.cloud_field_s,
-            key,
-        )?;
+        let sky = crate::SkyState::get_from(&self.device, &self.bindless, &self.features)?;
+        let atmosphere =
+            config.atmosphere_frame(cam_wp, snapshot.time.game_end_s, sky.cloud_field_s, key)?;
         let weather_revision = atmosphere.revision();
         let frustum_planes = cam.frustum_planes();
         let light_count = self.active_light_count;
@@ -647,7 +644,7 @@ impl GpuSceneCache {
             sky_revision,
             surface_epoch: self.surfaces.edits,
             primary_lights: self.frame_bufs[slot].lights_buf.device_address,
-            sky_sh: self.sky_sh_buf.device_address,
+            sky_sh: sky.sky_sh_buf.device_address,
             previous_eye: previous.eye.extend(0.).to_array(),
             previous_jitter: previous.jitter,
             atmosphere_bda: self.frame_bufs[slot].atmosphere_buf.device_address,

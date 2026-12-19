@@ -36,13 +36,13 @@ impl<'a> ControllerJob<'a> {
                     .buffer_simulation_impact(job.impact_now, job.impact_end);
             }
         }
+        if job.reset {
+            self.mover.reset_frame();
+        }
         if !job.active {
             return;
         }
         let mover = &mut *self.mover;
-        if job.reset {
-            mover.reset_frame();
-        }
         if time.input.dt() == 0. {
             mover.clear_step_events();
             return;
@@ -90,7 +90,7 @@ impl<'a> ControllerJob<'a> {
             });
         job.prediction = mover.simulate(
             &job.motion.input,
-            Some(query),
+            Some(&query),
             time.steps,
             engine_mover::MotionSources {
                 traversal: self
@@ -358,13 +358,19 @@ impl EngineRuntime {
             let pos = mover.state.position;
             let rot = mover.state.orientation;
             let visual_rot = rot * controller.mesh_root_rot;
+            let mut display_pos = pos;
+            let mut display_facing = rot;
+            let mut display_rot = visual_rot;
             if active {
                 active_npc_count += 1;
                 anim.children.clear();
                 anim.children.extend(self.world.children(id));
                 // Rebuild display overrides even when paused. The cache is transient.
                 if let Some((p, q)) = mover.display_pose(frame.ctx.time.steps.alpha) {
-                    let pose = (p, q * controller.mesh_root_rot);
+                    display_pos = p;
+                    display_facing = q;
+                    display_rot = q * controller.mesh_root_rot;
+                    let pose = (display_pos, display_rot);
                     self.extraction_cache.display.insert(id, pose);
                     for &child in &anim.children {
                         self.extraction_cache.display.insert(child, pose);
@@ -382,10 +388,11 @@ impl EngineRuntime {
                 anim.inputs.push(ActorInput {
                     index: npc_idx,
                     skeleton,
-                    position: pos,
-                    rotation: rot,
-                    mesh_rotation: visual_rot,
+                    position: display_pos,
+                    rotation: display_facing,
+                    mesh_rotation: display_rot,
                     cold: true,
+                    mover_active: active,
                     clip: None,
                     prediction: TrajectoryPrediction::default(),
                     targets: 0..0,
@@ -428,12 +435,7 @@ impl EngineRuntime {
                 let simulated = fixed_targets.is_some();
                 let warp_range = fixed_targets
                     .unwrap_or_else(|| targets(&self.world, &mut anim.warps, controller));
-                let (display_pos, display_rot) = self
-                    .extraction_cache
-                    .display
-                    .get(&id)
-                    .copied()
-                    .unwrap_or((pos, visual_rot));
+                let alpha = frame.ctx.time.steps.alpha;
                 let physics = PhysicsAnimFeedback {
                     grounded: mover.state.grounded,
                     velocity: if active {
@@ -448,16 +450,18 @@ impl EngineRuntime {
                     slide_phase: mover.slide_phase(),
                     dashing: mover.state.dashing,
                     traversal: mover.state.traversal.as_ref().map(|path| {
-                        engine_uaf::TraversalPose::new(
-                            path,
-                            mover.state.mode_time,
-                            display_pos,
-                            display_rot,
-                        )
+                        let interp_time = if mover.state.mode_time >= engine_core::time::FIXED_DT {
+                            (mover.state.mode_time
+                                - engine_core::time::FIXED_DT * (1.0 - alpha.clamp(0., 1.)))
+                            .clamp(0.0, path.duration_s)
+                        } else {
+                            mover.state.mode_time
+                        };
+                        engine_uaf::TraversalPose::new(path, interp_time, display_pos, display_rot)
                     }),
                     ground_height_offset: ground_offset,
                     motion: if active {
-                        mover.display_motion(frame.ctx.time.steps.alpha)
+                        mover.display_motion(alpha)
                     } else {
                         None
                     },
@@ -483,23 +487,28 @@ impl EngineRuntime {
                     || physics.motion.is_some()
                     || mover.state.dashing
                     || impact_now > 2.0;
+                let prev_interval = self
+                    .world
+                    .component::<UafInstance>(id)
+                    .map_or(0.0, |u| u.cadence_interval());
                 let projected = projected_scale / pos.distance(camera.world_pos).max(0.1) as f32;
                 let interval = self
                     .world
                     .component::<crate::AgentPolicy>(id)
                     .copied()
                     .unwrap_or_default()
-                    .interval(pose_interval(projected, critical), critical);
+                    .interval(pose_interval(projected, critical, prev_interval), critical);
                 if interval > 0. {
                     self.agents.reduced();
                 }
                 anim.inputs.push(ActorInput {
                     index: npc_idx,
-                    position: pos,
-                    rotation: rot,
+                    position: display_pos,
+                    rotation: display_facing,
                     mesh_rotation: display_rot,
                     clip: motion.clip,
                     cold: !systems.animation,
+                    mover_active: active,
                     skeleton,
                     prediction,
                     targets: warp_range,

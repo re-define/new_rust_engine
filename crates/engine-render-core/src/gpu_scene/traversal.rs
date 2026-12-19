@@ -58,11 +58,13 @@ impl BvhPass {
             Self::Recovery => BVH_RECOVERY[i],
             Self::Shadow => cluster_args::DAG_SHADOW_NODES + i as u32 * 4,
         };
-        let queues = [&fb.bvh_nodes_a_buf, &fb.bvh_nodes_b_buf];
-        let input = move |i: usize| match self {
-            Self::Recovery if i == 0 => &fb.bvh_deferred_buf,
-            Self::Recovery => queues[(i - 1) % 2],
-            _ => queues[i % 2],
+        let queues: [&GpuBuffer; 2] = [&fb.bvh_nodes_a_buf, &fb.bvh_nodes_b_buf];
+        let input = move |i: usize| -> &GpuBuffer {
+            match self {
+                Self::Recovery if i == 0 => &fb.bvh_deferred_buf,
+                Self::Recovery => queues[(i - 1) % 2],
+                _ => queues[i % 2],
+            }
         };
         Ok((0..depth).map(move |i| {
             let next = (i + 1 < depth).then_some(i + 1);

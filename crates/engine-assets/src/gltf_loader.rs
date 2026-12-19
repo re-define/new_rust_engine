@@ -287,7 +287,7 @@ pub fn load_gltf_scene_with_options(
         } else {
             match mat.alpha_mode() {
                 gltf::material::AlphaMode::Mask => mat.alpha_cutoff().unwrap_or(0.45),
-                gltf::material::AlphaMode::Blend if default_shading == ShadingModel::Foliage => {
+                gltf::material::AlphaMode::Blend if default_shading == ShadingModel::FOLIAGE => {
                     0.42
                 }
                 _ => mat.alpha_cutoff().unwrap_or(0.0),
@@ -296,12 +296,12 @@ pub fn load_gltf_scene_with_options(
         let emissive = mat.emissive_factor();
         let has_emissive = emissive[0].max(emissive[1]).max(emissive[2]) > 0.05;
         let shading = if has_emissive {
-            ShadingModel::Emitter
+            ShadingModel::EMITTER
         } else {
             default_shading
         };
         let mut flags = extra_mat_flags;
-        if mat.double_sided() || shading == ShadingModel::Foliage {
+        if mat.double_sided() || shading == ShadingModel::FOLIAGE {
             flags |= MaterialFlags::DOUBLE_SIDED;
         }
         let handle = registry.insert_named(
@@ -453,7 +453,6 @@ pub fn load_gltf_scene_with_options(
                     crate::types::MeshFlags::DAG_ELIGIBLE
                 },
                 bake_surface: None,
-                plant: None,
             };
             if skin_as_foliage && asset.joints.is_empty() {
                 crate::foliage::skin_foliage_mesh_in_bounds(

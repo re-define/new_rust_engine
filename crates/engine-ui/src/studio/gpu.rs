@@ -1,4 +1,4 @@
-use super::{SidebarTab, StudioView, UiCommand};
+use super::{PanelId, StudioView, UiCommand};
 use engine_telemetry::{
     GpuFrame, GpuProfileMode, GpuQueue, MemoryClass, MemoryPressure, RenderMemoryStats,
 };
@@ -29,8 +29,8 @@ fn ms(v: Option<f64>) -> String {
 
 impl StudioView {
     pub(super) fn update_gpu_sampling(&self) {
-        let live = self.active_tab == SidebarTab::Gpu && self.gpu_panel.frozen.is_none();
-        let _ = self.bridge.cmd_tx.send(UiCommand::SetGpuProfile(
+        let live = self.active_tab == PanelId::GPU && self.gpu_panel.frozen.is_none();
+        let _ = self.bridge.cmd_tx.send(UiCommand::set_gpu_profile(
             if live { 12 } else { 0 },
             self.gpu_panel.mode,
         ));

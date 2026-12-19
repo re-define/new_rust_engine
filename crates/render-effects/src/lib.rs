@@ -1,12 +1,13 @@
 //! Modular Physical SkyAtmosphere, 3D Aerial Perspective & 160×90×64 Froxel Volumetric Fog (`RenderSystem`).
 
+mod particles;
+mod pipelines;
+mod reflections;
 mod schedule;
 pub use schedule::{
     add_atmosphere, add_fog_systems, add_particle_systems, add_reflection_trace,
     add_surface_composition,
 };
-mod particles;
-mod reflections;
 mod transmission;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
@@ -15,6 +16,7 @@ use engine_render_core::{
     RenderBlackboard, RenderContext, RenderRequests, RenderSystem,
 };
 pub use particles::{ParticleEnergy, ParticleStage, PcgPoints, WorldScatter};
+use pipelines::EffectsPipelines;
 pub use reflections::Reflections;
 pub use transmission::Transmission;
 
@@ -76,9 +78,9 @@ impl RenderSystem for Atmosphere {
     ) -> Result<()> {
         let res_id = bb.resolved_lighting;
         let hdr_id = bb.hdr_color;
-        let sv_id = bb.sky_view;
-        let aer_id = bb.sky_aerial;
-        let vsm_pool_id = bb.vsm_pool;
+        let sky = engine_render_core::SkyState::bind_frame(env.gpu_scene, rdg, bb)?;
+        let sv_id = sky.view;
+        let aer_id = sky.aerial;
         let vf_raw_id = bb.vol_fog_raw;
         let vf_int_id = bb.vol_fog_integrated;
 
@@ -89,12 +91,17 @@ impl RenderSystem for Atmosphere {
         let h = env.gpu_scene.targets.height;
 
         use engine_render_core::layout::{FOG_ATLAS_SIDE, FOG_TILE};
+        let pipes = EffectsPipelines::get(env)?;
         let [gx, gy] = FOG_TILE.map(|d| d.div_ceil(8));
         match self {
             Self::FogInject => {
-                let sky_sh_buf = rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle);
+                let sky_sh_buf = rdg.track_buffer(sky.sky_sh_handle);
                 let tlas = env.gpu_scene.rays.primary();
-                let vsm = env.config.shadows_enabled() && tlas == 0;
+                let vsm_res = if env.config.shadows_enabled() && tlas == 0 {
+                    bb.get_custom::<engine_render_core::VsmResources>().copied()
+                } else {
+                    None
+                };
                 let mut images = vec![RdgImageAccess::all(
                     vf_raw_id,
                     RdgUsage::ComputeStorageWrite,
@@ -102,14 +109,14 @@ impl RenderSystem for Atmosphere {
                 let mut buffers = vec![(sky_sh_buf, RdgBufferUsage::ComputeStorageRead)];
                 let light_grid_bda = bb.read_light_grid(&mut buffers)?;
                 env.read_clouds(bb, &mut images);
-                if vsm {
-                    images.push(RdgImageAccess::all(
-                        vsm_pool_id,
-                        RdgUsage::ShaderSampledRead,
-                    ));
-                    let vsm_mapping_buf = rdg.track_buffer(env.gpu_scene.vsm_mapping_buf.handle);
+                let (vsm_mapping_bda, vsm_pool_slot) = if let Some(vr) = vsm_res {
+                    images.push(RdgImageAccess::all(vr.pool, RdgUsage::ShaderSampledRead));
+                    let vsm_mapping_buf = rdg.track_buffer(vr.mapping_buf);
                     buffers.push((vsm_mapping_buf, RdgBufferUsage::ComputeStorageRead));
-                }
+                    (vr.mapping_bda, rdg.image_info(vr.pool).sampled_slot)
+                } else {
+                    (0, 0)
+                };
                 let vf_inj_pc = VolFogPush {
                     cutouts: if tlas != 0 {
                         env.shadow_reads(rdg, &mut buffers)
@@ -119,15 +126,15 @@ impl RenderSystem for Atmosphere {
                     camera_bda: cam_bda,
                     lights_bda: fb.lights_buf.device_address,
                     light_grid_bda,
-                    vsm_frame_bda: if vsm {
+                    vsm_frame_bda: if vsm_res.is_some() {
                         fb.vsm_frame_buf.device_address
                     } else {
                         tlas
                     },
-                    vsm_mapping_bda: env.gpu_scene.vsm_mapping_buf.device_address,
-                    sky_sh_bda: env.gpu_scene.sky_sh_buf.device_address,
+                    vsm_mapping_bda,
+                    sky_sh_bda: sky.sky_sh_bda,
                     atmosphere_bda: atmo_bda,
-                    vsm_pool_slot: rdg.image_info(vsm_pool_id).sampled_slot,
+                    vsm_pool_slot,
                     in_fog_slot: 0,
                     out_fog_slot: rdg.image_info(vf_raw_id).storage_slot,
                     _pad0: 0,
@@ -139,9 +146,9 @@ impl RenderSystem for Atmosphere {
                     buffers,
                     DispatchSize::Groups([gx, gy, FOG_ATLAS_SIDE * FOG_ATLAS_SIDE]).command(
                         if tlas != 0 {
-                            env.gpu_scene.pipelines.fog_rt
+                            pipes.fog_rt
                         } else {
-                            env.gpu_scene.pipelines.vol_fog_inject
+                            pipes.vol_fog_inject
                         },
                         &vf_inj_pc,
                         tlas != 0,
@@ -161,11 +168,7 @@ impl RenderSystem for Atmosphere {
                         (vf_raw_id, RdgUsage::ShaderSampledRead),
                         (vf_int_id, RdgUsage::ComputeStorageWrite),
                     ],
-                    GpuCommand::compute(
-                        env.gpu_scene.pipelines.vol_fog_integrate,
-                        &vf_int_pc,
-                        [gx, gy, 1],
-                    ),
+                    GpuCommand::compute(pipes.vol_fog_integrate, &vf_int_pc, [gx, gy, 1]),
                     false,
                 );
             }
@@ -195,7 +198,7 @@ impl RenderSystem for Atmosphere {
                     images.push(RdgImageAccess::all(vf_int_id, RdgUsage::ShaderSampledRead));
                 }
                 env.read_clouds(bb, &mut images);
-                let sh = rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle);
+                let sh = rdg.track_buffer(sky.sky_sh_handle);
                 rdg.add_system(
                     "AtmosphereComposite",
                     RdgQueue::Graphics,
@@ -204,11 +207,7 @@ impl RenderSystem for Atmosphere {
                         (vis64_buf, RdgBufferUsage::ComputeStorageRead),
                         (sh, RdgBufferUsage::ComputeStorageRead),
                     ],
-                    GpuCommand::compute(
-                        env.gpu_scene.pipelines.sky_effects,
-                        &pc,
-                        [w.div_ceil(8), h.div_ceil(8), 1],
-                    ),
+                    GpuCommand::compute(pipes.sky_effects, &pc, [w.div_ceil(8), h.div_ceil(8), 1]),
                     false,
                 );
             }

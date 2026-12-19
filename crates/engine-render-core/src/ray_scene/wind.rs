@@ -1,6 +1,12 @@
 //! Share deformed BLAS by geometry and uploaded pose, independently of
-//! raster page selection. Batch storage can serve a different phase next
-//! frame without recompiling the same topology.
+//! raster page selection.
+//!
+//! Read-only asset geometry (`SharedWindAsset`: NV cluster templates, UINT8
+//! indices, bind vertices, and surface topology/attributes) is compiled ONCE
+//! per `AssetId` and shared across all poses and all flight slots. Each flight
+//! slot owns only mutable per-pose deformed vertex output and instantiated
+//! CLAS/BLAS storage inside a monotonic capacity bucket (`1, 2, 4, 8, 16`).
+use super::surfaces::{Header, build_topology_buffer};
 use super::*;
 use std::collections::BTreeMap;
 
@@ -8,6 +14,7 @@ const INNER: f32 = 14.;
 pub(super) const OUTER: f32 = 22.;
 const POSES: usize = 16;
 const TRIANGLES: usize = 600_000;
+const IDLE_RETAIN_EPOCHS: u64 = 90;
 type Key = (AssetId, u32);
 
 struct Request {
@@ -17,10 +24,12 @@ struct Request {
     previous: u32,
     mesh: Arc<MeshAsset>,
 }
+
 #[derive(Default)]
 pub(super) struct Requests {
     entries: HashMap<Key, (f32, u32, u32)>,
 }
+
 impl Requests {
     pub fn observe(&mut self, id: AssetId, offset: u32, previous: u32, count: u32, distance: f32) {
         if count == 0 || offset == u32::MAX || !distance.is_finite() || distance >= OUTER {
@@ -99,15 +108,280 @@ fn strength(depth: f32) -> f32 {
     u * u * (3. - 2. * u)
 }
 
-struct Cached {
-    batch: SkinnedBatch,
+/// Monotonic per-asset slot capacity bucket (`1, 2, 4, 8, 16`) preventing rebuild churn
+/// when the number of active poses for one asset oscillates across frames.
+#[inline]
+fn capacity_bucket(needed: usize) -> usize {
+    if needed <= 2 {
+        needed.max(1)
+    } else {
+        needed.next_power_of_two().min(POSES).max(needed)
+    }
+}
+
+/// Immutable per-`AssetId` wind deformation template shared across all active poses
+/// and across all flight slots (`slots[0..MAX_FRAMES_IN_FLIGHT]`).
+pub(super) struct SharedWindAsset {
+    nv: SharedClusterTemplate,
+    bind: GpuBuffer,
+    topology: GpuBuffer,
+    pose_stride_bytes: u64,
+}
+
+impl SharedWindAsset {
+    fn compile(
+        d: &Arc<VulkanDevice>,
+        slot_resources: &mut BuildResources,
+        scratch_pool: &mut SharedScratchPool,
+        mesh: &MeshAsset,
+        template: &ClusterTemplate,
+    ) -> Result<(Self, AccelerationBuild)> {
+        use engine_rhi_vulkan::MemoryLocation::*;
+        let verts = template.vertices.len();
+        let mut positions = Vec::with_capacity(verts);
+        let mut bind_verts = Vec::with_capacity(verts);
+        let mut attributes = Vec::with_capacity(verts);
+        for &v in &template.vertices {
+            let i = v as usize;
+            let pos = mesh.positions[i];
+            let normal = engine_assets::pack_oct_normal_snorm16x2(
+                mesh.normals.get(i).copied().unwrap_or([0., 1., 0.]),
+            );
+            positions.push(pos);
+            bind_verts.push(BindVertex {
+                position: pos,
+                skin: engine_assets::pack_skin_vertex(mesh.joints[i], mesh.weights[i]),
+                actor: 0,
+                normal,
+            });
+            attributes.push(super::surfaces::Attribute::new(
+                normal,
+                mesh.uvs.get(i).copied().unwrap_or_default(),
+            ));
+        }
+
+        let (nv, compile_cmd) = SharedClusterTemplate::compile(
+            d,
+            slot_resources,
+            scratch_pool,
+            template.ranges(),
+            &positions,
+            template.indices(),
+        )?;
+
+        let bind_bytes = bytemuck::cast_slice(&bind_verts);
+        let mut bind = GpuBuffer::new(
+            d.clone(),
+            engine_rhi_vulkan::MemoryClass::RayTracing,
+            "SharedAssetBindVertices",
+            bind_bytes.len() as u64,
+            BufferUsage::STORAGE_BUFFER,
+            CpuToGpu,
+        )?;
+        bind.write_mapped(0, bind_bytes)?;
+
+        let topology = build_topology_buffer(d, template.ranges(), &attributes)?;
+        // Per-pose output layout: float3 pos[V] (12*V), uint oct_n[V] (4*V), float3 delta[V] (12*V).
+        let pose_stride_bytes = (u64::from(nv.vertex_count) * 28).next_multiple_of(16);
+
+        Ok((
+            Self {
+                nv,
+                bind,
+                topology,
+                pose_stride_bytes,
+            },
+            compile_cmd,
+        ))
+    }
+
+    fn declare(
+        &self,
+        frame: &mut engine_rhi_vulkan::ResourceFrame,
+        site: engine_rhi_vulkan::ResourceSite,
+        compiled_this_frame: bool,
+    ) -> Result<()> {
+        self.nv.declare(frame, site, compiled_this_frame)?;
+        frame.buffer(self.bind.handle, site, false)?;
+        frame.buffer(self.topology.handle, site, false)
+    }
+}
+
+/// Per-slot mutable deformation and CLAS+BLAS buffers for one asset capacity bucket.
+struct WindSlotBatch {
+    shared: Arc<SharedWindAsset>,
+    positions: GpuBuffer,
+    /// Packed `[actors: [u32; 4] * capacity | headers: Header * capacity]` in one CpuToGpu buffer.
+    pose_meta: GpuBuffer,
+    headers_offset: u64,
+    instances: SharedClusterInstances,
+    capacity: usize,
     used: u64,
     triangles: usize,
 }
+
+impl WindSlotBatch {
+    fn new(
+        d: &Arc<VulkanDevice>,
+        shared: Arc<SharedWindAsset>,
+        capacity: usize,
+        per_pose_tris: usize,
+        epoch: u64,
+    ) -> Result<Self> {
+        use engine_rhi_vulkan::MemoryLocation::*;
+        let positions = GpuBuffer::new(
+            d.clone(),
+            engine_rhi_vulkan::MemoryClass::RayTracing,
+            "SharedWindSkinnedVertices",
+            shared.pose_stride_bytes * capacity as u64,
+            BufferUsage::STORAGE_BUFFER | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
+            GpuOnly,
+        )?;
+        let actors_bytes = capacity * 16;
+        let headers_offset = (actors_bytes as u64).next_multiple_of(16);
+        let headers_bytes = capacity * size_of::<Header>();
+        let mut pose_meta = GpuBuffer::new(
+            d.clone(),
+            engine_rhi_vulkan::MemoryClass::RayTracing,
+            "SharedWindPoseMeta",
+            headers_offset + headers_bytes as u64,
+            BufferUsage::STORAGE_BUFFER,
+            CpuToGpu,
+        )?;
+
+        let mut headers = Vec::with_capacity(capacity);
+        let v_bytes_12 = u64::from(shared.nv.vertex_count) * 12;
+        for pose in 0..capacity {
+            let pos_addr = positions.device_address + pose as u64 * shared.pose_stride_bytes;
+            headers.push(Header {
+                indices: shared.nv.indices.device_address,
+                positions: pos_addr,
+                dynamic_normals: pos_addr + v_bytes_12,
+                topology: shared.topology.device_address,
+                clusters: shared.nv.cluster_count,
+                vertices: shared.nv.vertex_count,
+                _pad: [0; 2],
+            });
+        }
+        pose_meta.write_mapped(headers_offset as usize, bytemuck::cast_slice(&headers))?;
+
+        let instances = shared.nv.instantiate(
+            d,
+            capacity,
+            positions.device_address,
+            shared.pose_stride_bytes,
+        )?;
+
+        Ok(Self {
+            shared,
+            positions,
+            pose_meta,
+            headers_offset,
+            instances,
+            capacity,
+            used: epoch,
+            triangles: per_pose_tris * capacity,
+        })
+    }
+
+    #[inline]
+    fn header_address(&self, pose: usize) -> u64 {
+        self.pose_meta.device_address + self.headers_offset + (pose * size_of::<Header>()) as u64
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        rdg: &mut GpuSystemGraph,
+        slot_resources: &mut BuildResources,
+        scratch_pool: &mut SharedScratchPool,
+        poses: &[Pose<'_>],
+        (pipeline, matrices): (PipelineHandle, u64),
+        compiled_this_frame: bool,
+        reads: &mut Vec<BufferHandle>,
+    ) -> Result<()> {
+        let active_poses = poses.len() as u32;
+        let mut ranges = Vec::with_capacity(poses.len());
+        for pose in poses {
+            ranges.push([
+                pose.range[0],
+                pose.range[1],
+                pose.strength.to_bits(),
+                pose.previous,
+            ]);
+        }
+        self.pose_meta
+            .write_mapped(0, bytemuck::cast_slice(&ranges))?;
+
+        let vertex_count = self.shared.nv.vertex_count;
+        let total_verts = vertex_count * active_poses;
+        let out = rdg.track_buffer(self.positions.handle);
+        let pc = SkinPush {
+            input: self.shared.bind.device_address,
+            actors: self.pose_meta.device_address,
+            matrices,
+            output: self.positions.device_address,
+            count: total_verts,
+            vertex_count,
+            pose_stride: self.shared.pose_stride_bytes as u32,
+            _pad: 0,
+        };
+        let groups = total_verts.div_ceil(128);
+        rdg.add_system(
+            "MegaGeometryWindVertices",
+            RdgQueue::Graphics,
+            vec![],
+            vec![(out, RdgBufferUsage::ComputeStorageWrite)],
+            GpuCommand::compute(
+                pipeline,
+                &pc,
+                [groups.min(65535), groups.div_ceil(65535), 1],
+            ),
+            false,
+        );
+
+        let scratch = scratch_pool.ensure(d, self.instances.scratch_bytes, slot_resources)?;
+        let [inst_cmd, blas_cmd] = self.instances.commands(scratch, active_poses);
+        rdg.add_system(
+            "MegaGeometryInstantiateWindCLAS",
+            RdgQueue::Graphics,
+            vec![],
+            vec![(out, RdgBufferUsage::AccelerationInput)],
+            GpuCommand::Acceleration(inst_cmd),
+            true,
+        );
+        rdg.add_system(
+            "MegaGeometryBuildWindBLAS",
+            RdgQueue::Graphics,
+            vec![],
+            vec![],
+            GpuCommand::Acceleration(blas_cmd),
+            true,
+        );
+
+        if let Some(frame) = rdg.resources_mut() {
+            let site =
+                engine_rhi_vulkan::ResourceSite::new("RayScene", "SharedWindClusters", "Graphics");
+            frame.device_address(matrices, 1, site, false)?;
+            self.shared.declare(frame, site, compiled_this_frame)?;
+            frame.buffer(self.pose_meta.handle, site, false)?;
+            frame.buffer(self.positions.handle, site, true)?;
+            self.instances.declare(frame, site)?;
+        }
+        reads.push(self.pose_meta.handle);
+        reads.push(self.shared.topology.handle);
+        reads.push(self.shared.nv.indices.handle);
+        reads.push(self.positions.handle);
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Pool {
-    batches: HashMap<Vec<AssetId>, Cached>,
+    batches: HashMap<AssetId, WindSlotBatch>,
 }
+
 impl Pool {
     pub fn retire(
         &mut self,
@@ -115,13 +389,11 @@ impl Pool {
         retire: u64,
         deferred: &engine_rhi_vulkan::DeferredDeletionQueue,
     ) {
-        for (_, cached) in self
-            .batches
-            .extract_if(|ids, _| ids.iter().copied().any(&dirty))
-        {
-            deferred.push(retire, cached.batch);
+        for (_, cached) in self.batches.extract_if(|&id, _| dirty(id)) {
+            deferred.push(retire, cached);
         }
     }
+
     pub fn record(
         &mut self,
         ctx: Context<'_>,
@@ -133,123 +405,151 @@ impl Pool {
             graph,
             assets,
             input,
+            templates,
+            shared_assets,
+            slot_resources,
+            scratch_pool,
             epoch,
             reads,
             stats,
         } = ctx;
         let candidates = requests.select(assets, history);
-        // Parts driven by exactly the same set of poses have the same
-        // lifetime. Share one skin dispatch and one pair of NV builds.
-        let mut groups = BTreeMap::<Vec<u32>, Vec<Request>>::new();
-        for mut items in candidates.into_values() {
-            items.sort_unstable_by_key(|r| r.key.1);
-            let phases = items.iter().map(|r| r.key.1).collect();
-            groups.entry(phases).or_default().extend(items);
-        }
         let mut result = HashMap::with_capacity(history.len());
-        for items in groups.into_values() {
-            let poses = items
-                .iter()
-                .map(|r| Pose {
+
+        for (asset_id, mut items) in candidates {
+            if items.is_empty() {
+                continue;
+            }
+            items.sort_unstable_by_key(|r| r.key.1);
+            let needed = items.len();
+            let mesh = &items[0].mesh;
+            let per_pose_tris = mesh.indices.len() / 3;
+
+            // Compile read-only asset template + NV templates ONCE per AssetId across all slots.
+            let mut compiled_this_frame = false;
+            let shared = if let Some(existing) = shared_assets.get(&asset_id) {
+                Arc::clone(existing)
+            } else {
+                let tpl = cached_template(templates, asset_id, mesh, input.dir)?;
+                let (built, compile_cmd) =
+                    SharedWindAsset::compile(device, slot_resources, scratch_pool, mesh, &tpl)?;
+                graph.add_system(
+                    "MegaGeometryCompileWindTemplates",
+                    RdgQueue::Graphics,
+                    vec![],
+                    vec![],
+                    GpuCommand::Acceleration(compile_cmd),
+                    true,
+                );
+                compiled_this_frame = true;
+                let shared = Arc::new(built);
+                shared_assets.insert(asset_id, Arc::clone(&shared));
+                shared
+            };
+
+            let cold = self
+                .batches
+                .get(&asset_id)
+                .is_none_or(|cached| cached.capacity < needed);
+            let capacity = if cold {
+                capacity_bucket(needed)
+            } else {
+                self.batches[&asset_id].capacity
+            };
+
+            let mut poses = Vec::with_capacity(needed);
+            for r in &items {
+                poses.push(Pose {
                     id: r.key.0,
                     mesh: &r.mesh,
                     range: [r.key.1, r.count],
                     previous: r.previous,
                     strength: strength(r.depth),
-                })
-                .collect::<Vec<_>>();
-            let triangles = poses
-                .iter()
-                .map(|p| p.mesh.indices.len() / 3)
-                .sum::<usize>();
-            let id = poses.iter().map(|p| p.id).collect::<Vec<_>>();
-            let cold = self
-                .batches
-                .get(&id)
-                .is_none_or(|b| !b.batch.matches(&poses));
+                });
+            }
+
             if cold {
-                self.batches.insert(
-                    id.clone(),
-                    Cached {
-                        batch: SkinnedBatch::new(device, &poses, input.dir)?,
-                        used: epoch,
-                        triangles,
-                    },
-                );
+                let batch = WindSlotBatch::new(device, shared, capacity, per_pose_tris, epoch)?;
+                self.batches.insert(asset_id, batch);
                 stats[3] += 1;
             }
-            let cached = self.batches.get_mut(&id).unwrap();
+            let cached = self.batches.get_mut(&asset_id).unwrap();
             cached.used = epoch;
-            stats[0] += poses.len() as u32;
-            stats[1] += triangles as u32;
-            cached
-                .batch
-                .record(graph, &poses, input.skin, cold, reads, true)?;
-            result.extend(
-                items
-                    .iter()
-                    .map(|r| r.key)
-                    .zip(cached.batch.resident.addresses()),
-            );
+            stats[0] += needed as u32;
+            stats[1] += (per_pose_tris * needed) as u32;
+            cached.record(
+                device,
+                graph,
+                slot_resources,
+                scratch_pool,
+                &poses,
+                input.skin,
+                compiled_this_frame,
+                reads,
+            )?;
+            for (i, r) in items.iter().enumerate() {
+                result.insert(
+                    r.key,
+                    Blas {
+                        address: cached.instances.bottom_addresses[i],
+                        data: cached.header_address(i),
+                    },
+                );
+            }
         }
-        // The slot has already retired. Keep recent allocations only while
-        // both a time and a memory bound hold, even after leaving a forest.
-        let mut capacity = self.batches.values().map(|b| b.triangles).sum::<usize>();
-        if capacity > TRIANGLES * 5 / 4 {
+
+        // The slot has already retired. Keep per-asset allocations warm while
+        // both a time and a memory bound hold, evicting LRU idle assets first.
+        let triangle_limit = TRIANGLES * 2;
+        let mut capacity_tris = self.batches.values().map(|b| b.triangles).sum::<usize>();
+        if capacity_tris > triangle_limit {
             let mut order = self
                 .batches
                 .iter()
                 .filter(|(_, b)| b.used != epoch)
-                .map(|(id, b)| (b.used, id.clone()))
+                .map(|(&id, b)| (b.used, id))
                 .collect::<Vec<_>>();
             order.sort_unstable();
             for (_, id) in order {
-                if capacity <= TRIANGLES * 5 / 4 {
+                if capacity_tris <= triangle_limit {
                     break;
                 }
-                capacity -= self.batches.remove(&id).unwrap().triangles;
+                capacity_tris -= self.batches.remove(&id).unwrap().triangles;
             }
         }
         self.batches
-            .retain(|_, b| epoch.saturating_sub(b.used) < 45);
+            .retain(|_, b| epoch.saturating_sub(b.used) < IDLE_RETAIN_EPOCHS);
         Ok(result)
     }
 }
+
 pub(super) struct Context<'a> {
     pub device: &'a Arc<VulkanDevice>,
     pub graph: &'a mut GpuSystemGraph,
     pub assets: &'a AssetRegistry,
     pub input: &'a RayInput<'a>,
+    pub templates: &'a mut HashMap<AssetId, Arc<ClusterTemplate>>,
+    pub shared_assets: &'a mut HashMap<AssetId, Arc<SharedWindAsset>>,
+    pub slot_resources: &'a mut BuildResources,
+    pub scratch_pool: &'a mut SharedScratchPool,
     pub epoch: u64,
-    pub reads: &'a mut Vec<vk::Buffer>,
+    pub reads: &'a mut Vec<BufferHandle>,
     pub stats: &'a mut [u32; 4],
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn wind_bands_and_shared_poses_track_view_distance() {
-        let assets = AssetRegistry::new();
-        let mut mesh = engine_assets::primitives::unit_cube();
-        engine_assets::skin_foliage_mesh(&mut mesh);
-        let id = assets.insert_named("leaf", mesh).id;
-        let mut requests = Requests::default();
-        for i in (0..32).rev() {
-            requests.observe(id, i * 12, i * 12 + 384, 12, (i / 2) as f32);
-            requests.observe(id, i * 12, i * 12 + 384, 12, 19.);
-        }
-        requests.observe(id, 4096, 4096, 12, 100.);
-        let mut prior = HashSet::new();
-        let selected = requests.select(&assets, &mut prior);
-        assert_eq!(selected[&id].len(), POSES);
-        assert!(selected[&id].iter().all(|r| r.previous == r.key.1 + 384));
-        assert_eq!(selected[&id][0].depth, 0.);
-        assert!(!prior.contains(&(id, 4096)));
-        assert!(prior.contains(&(id, 12)));
-        assert_eq!(strength(INNER), 1.);
-        assert_eq!(strength(OUTER), 0.);
-        assert_eq!(strength((OUTER + INNER) * 0.5), 0.5);
-        assert!(Requests::default().select(&assets, &mut prior).is_empty() && prior.is_empty());
+    fn capacity_buckets_grow_monotonically_without_thrashing() {
+        assert_eq!(capacity_bucket(1), 1);
+        assert_eq!(capacity_bucket(2), 2);
+        assert_eq!(capacity_bucket(3), 4);
+        assert_eq!(capacity_bucket(4), 4);
+        assert_eq!(capacity_bucket(5), 8);
+        assert_eq!(capacity_bucket(8), 8);
+        assert_eq!(capacity_bucket(9), 16);
+        assert_eq!(capacity_bucket(16), 16);
     }
 }

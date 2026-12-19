@@ -113,13 +113,14 @@ impl RenderSystem for ReconstructionGuides {
                 pc.reflections = signal.samples.address;
             }
         }
+        let pipes = crate::pipelines::PostPipelines::get(env)?;
         rdg.add_system(
             "ReconstructionGuides",
             RdgQueue::Graphics,
             images,
             buffers,
             GpuCommand::compute(
-                gpu.pipelines.reconstruction_guides,
+                pipes.reconstruction_guides,
                 &pc,
                 [t.width.div_ceil(8), t.height.div_ceil(8), 1],
             ),
@@ -149,7 +150,8 @@ pub(super) fn resolve(
         (bb.taa_history_next, Access::ExternalWrite),
     ];
     let groups = [pc.width.div_ceil(8), pc.height.div_ceil(8), 1];
-    let fallback_pipeline = gpu.pipelines.post_taa_aces;
+    let pipes = crate::pipelines::PostPipelines::get(env)?;
+    let fallback_pipeline = pipes.post_taa_aces;
     if env.config.options.reconstruction.mode == ReconstructionMode::Native {
         rdg.add_image_system(
             "SpatialResolve",

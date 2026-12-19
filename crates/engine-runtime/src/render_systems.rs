@@ -1,22 +1,10 @@
 //! Assemble the built-in feature packages in producer/consumer order.
 //! Each package owns its logical contracts and its GPU implementations.
+//! Transient memory aliasing is derived automatically by RDG from compiled lifetimes.
 use engine_render_core::RenderSystemGraph;
 
 pub fn default_render_systems() -> RenderSystemGraph {
-    // Transient targets in gpu_scene/targets.rs share storage across features.
-    // Name the first potential overwriter even when the feature is optional.
-    let mut g = RenderSystemGraph::with_target_reuse(&[
-        ("GBuffer", "Atmosphere"),
-        ("Hdr", "Tonemap"),
-        ("Direct", "FogInject"),
-        ("FogScattering", "ReflectionComposite"),
-        ("ReflectedLighting", "BloomPrefilterDownMip0"),
-        ("TransmittedLighting", "BloomPrefilterDownMip0"),
-        ("ShadowMask", "RelaxAtrous"),
-        ("RawAO", "RelaxAtrous"),
-        ("AO", "RelaxAtrous"),
-        ("Indirect", "FogIntegrate"),
-    ]);
+    let mut g = RenderSystemGraph::default();
     render_geometry::add_visibility_systems(&mut g);
     render_material::add_material_systems(&mut g);
     render_shadow::add_shadow_systems(&mut g);

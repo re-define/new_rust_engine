@@ -8,6 +8,7 @@ use images::ImageInfo;
 mod tests;
 use anyhow::{Result, ensure};
 use ash::vk::{self, Handle};
+use engine_rhi::{BufferHandle, DescriptorSetHandle, ImageHandle, ImageViewHandle};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -35,7 +36,7 @@ enum Key {
     Descriptor { set: u64, binding: u32, slot: u32 },
 }
 impl Key {
-    fn slot(set: vk::DescriptorSet, binding: u32, slot: u32) -> Self {
+    fn slot(set: DescriptorSetHandle, binding: u32, slot: u32) -> Self {
         Self::Descriptor {
             set: set.as_raw(),
             binding,
@@ -300,7 +301,7 @@ impl ResourceValidation {
             r.create(Key::View(image.view.as_raw()), name, Some(id), 0, 0, 0);
         }
     }
-    pub(crate) fn view(&self, image: vk::Image, view: vk::ImageView) {
+    pub(crate) fn view(&self, image: ImageHandle, view: ImageViewHandle) {
         if let Some(state) = &self.0 {
             state.lock().unwrap().child(
                 Key::View(view.as_raw()),
@@ -309,7 +310,7 @@ impl ResourceValidation {
             );
         }
     }
-    pub(crate) fn acceleration(&self, accel: vk::AccelerationStructureKHR, buffer: vk::Buffer) {
+    pub(crate) fn acceleration(&self, accel: vk::AccelerationStructureKHR, buffer: BufferHandle) {
         if let Some(state) = &self.0 {
             state.lock().unwrap().child(
                 Key::Acceleration(accel.as_raw()),
@@ -320,10 +321,10 @@ impl ResourceValidation {
     }
     pub(crate) fn binding(
         &self,
-        set: vk::DescriptorSet,
+        set: DescriptorSetHandle,
         binding: u32,
         slot: u32,
-        view: vk::ImageView,
+        view: ImageViewHandle,
     ) {
         if let Some(state) = &self.0 {
             state.lock().unwrap().child(
@@ -333,12 +334,24 @@ impl ResourceValidation {
             );
         }
     }
-    pub(crate) fn retire(&self, set: vk::DescriptorSet, binding: u32, slot: u32, at: u64) -> bool {
+    pub(crate) fn retire(
+        &self,
+        set: DescriptorSetHandle,
+        binding: u32,
+        slot: u32,
+        at: u64,
+    ) -> bool {
         self.0
             .as_ref()
             .is_none_or(|r| r.lock().unwrap().retire(Key::slot(set, binding, slot), at))
     }
-    pub(crate) fn reclaim(&self, set: vk::DescriptorSet, binding: u32, slot: u32, completed: u64) {
+    pub(crate) fn reclaim(
+        &self,
+        set: DescriptorSetHandle,
+        binding: u32,
+        slot: u32,
+        completed: u64,
+    ) {
         if let Some(r) = &self.0 {
             r.lock()
                 .unwrap()
@@ -358,22 +371,22 @@ impl crate::VulkanDevice {
             self.at_release(|r, t| r.destroy(Key::Allocation(id), t))
         }
     }
-    pub(crate) fn release_buffer(&self, buffer: vk::Buffer) {
+    pub(crate) fn release_buffer(&self, buffer: BufferHandle) {
         self.at_release(|r, t| r.destroy(Key::Buffer(buffer.as_raw()), t));
     }
-    pub(crate) fn release_image(&self, image: vk::Image, view: vk::ImageView) {
+    pub(crate) fn release_image(&self, image: ImageHandle, view: ImageViewHandle) {
         self.at_release(|r, t| {
             r.destroy(Key::View(view.as_raw()), t);
             r.destroy(Key::Image(image.as_raw()), t);
         });
     }
-    pub(crate) fn release_view(&self, view: vk::ImageView) {
+    pub(crate) fn release_view(&self, view: ImageViewHandle) {
         self.at_release(|r, t| r.destroy(Key::View(view.as_raw()), t));
     }
     pub(crate) fn release_acceleration(&self, accel: vk::AccelerationStructureKHR) {
         self.at_release(|r, t| r.destroy(Key::Acceleration(accel.as_raw()), t));
     }
-    pub(crate) fn release_heap(&self, heap: vk::DescriptorSet) {
+    pub(crate) fn release_heap(&self, heap: DescriptorSetHandle) {
         self.at_release(|r, t| {
             let slots: Vec<_> = r
                 .current

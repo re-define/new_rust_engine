@@ -2,13 +2,16 @@ use crate::batch_pool::BatchPool;
 use crate::commands::{RhiFramePacket, RhiQueueKind};
 mod record;
 mod uploads;
+use crate::convert::{vk_buffer, vk_extent2d, vk_image, vk_stage_flags};
 use crate::device::{MAX_FRAMES_IN_FLIGHT, VulkanDevice};
 use crate::profiler::{GpuPassKind, GpuProfiler, GpuQueue, TimestampSlot};
 use crate::resources::{BindlessHeap, DeferredDeletionQueue};
-use crate::swapchain::{AcquireStatus, VulkanSwapchain};
+use crate::swapchain::VulkanSwapchain;
 use anyhow::Result;
 use ash::vk;
 use crossbeam_channel::{Receiver, Sender, bounded};
+use engine_rhi::AcquireStatus;
+use engine_rhi::ImageLayout;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -351,7 +354,7 @@ fn rhi_thread_loop(
                     let (xfer_img_copies, gfx_img_copies): (Vec<_>, Vec<_>) = packet
                         .image_copies
                         .iter()
-                        .partition(|ic| ic.old_layout == vk::ImageLayout::UNDEFINED);
+                        .partition(|ic| ic.old_layout == ImageLayout::Undefined);
                     let transfer_copies =
                         (packet.transfer_copies.len() + packet.image_copies.len()) as u32;
                     if !packet.transfer_copies.is_empty() || !xfer_img_copies.is_empty() {
@@ -375,8 +378,8 @@ fn rhi_thread_loop(
                                     .dst_offset(cp.dst_offset)
                                     .size(cp.size)];
                                 let copy_info = vk::CopyBufferInfo2::default()
-                                    .src_buffer(cp.src_buffer)
-                                    .dst_buffer(cp.dst_buffer)
+                                    .src_buffer(vk_buffer(cp.src_buffer))
+                                    .dst_buffer(vk_buffer(cp.dst_buffer))
                                     .regions(&region);
                                 device.device.cmd_copy_buffer2(xfer_cmd, &copy_info);
                             }
@@ -464,8 +467,11 @@ fn rhi_thread_loop(
                                     if suboptimal {
                                         need_recreate = true;
                                     }
-                                    acquired_present =
-                                        Some((index, sc.images[index as usize], sc.extent));
+                                    acquired_present = Some((
+                                        index,
+                                        sc.vk_images[index as usize],
+                                        vk_extent2d(sc.extent),
+                                    ));
                                 }
                                 AcquireStatus::OutOfDate => {
                                     let target = if want_valid {
@@ -477,8 +483,11 @@ fn rhi_thread_loop(
                                         if let AcquireStatus::Image { index, .. } =
                                             sc.acquire_next_image(img_avail_sems[slot])
                                         {
-                                            acquired_present =
-                                                Some((index, sc.images[index as usize], sc.extent));
+                                            acquired_present = Some((
+                                                index,
+                                                sc.vk_images[index as usize],
+                                                vk_extent2d(sc.extent),
+                                            ));
                                         }
                                     } else {
                                         need_recreate = true;
@@ -650,7 +659,7 @@ fn rhi_thread_loop(
                                     ])];
                                 device.device.cmd_blit_image(
                                     cmd,
-                                    src_img,
+                                    vk_image(src_img),
                                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                                     dst_img,
                                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -730,7 +739,7 @@ fn rhi_thread_loop(
                                     vk::SemaphoreSubmitInfo::default()
                                         .semaphore(sem)
                                         .value(val)
-                                        .stage_mask(wait_stage),
+                                        .stage_mask(vk_stage_flags(wait_stage)),
                                 );
                             }
                         }
@@ -892,7 +901,10 @@ mod tests {
         StagingCopyCmd, WorkerCommandPools,
     };
     use crate::resources::{GpuBuffer, GpuImage, StagingRingBuffer};
-    use crate::{MemoryClass, MemoryLocation};
+    use crate::{
+        AccessFlags, BufferUsage, ClearValue, Extent2D, Extent3D, Format, ImageAspect, ImageLayout,
+        ImageUsage, LoadOp, MemoryClass, MemoryLocation, Offset2D, Rect2D, StageFlags, StoreOp,
+    };
 
     #[test]
     fn vulkan_m1_secondary_cmdbuf_and_transfer_on_rhi_thread() {
@@ -911,7 +923,7 @@ mod tests {
             MemoryClass::Compute,
             "test-vpage-dst",
             65536,
-            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
+            BufferUsage::TRANSFER_DST | BufferUsage::STORAGE_BUFFER,
             MemoryLocation::GpuOnly,
         )
         .unwrap();
@@ -925,9 +937,9 @@ mod tests {
             "m1-offscreen",
             64,
             64,
-            vk::Format::R8G8B8A8_UNORM,
-            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
-            vk::ImageAspectFlags::COLOR,
+            Format::R8G8B8A8Unorm,
+            ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSFER_SRC,
+            ImageAspect::COLOR,
             1,
         )
         .unwrap();
@@ -936,7 +948,7 @@ mod tests {
             MemoryClass::Readback,
             "m1-readback",
             64 * 64 * 4,
-            vk::BufferUsageFlags::TRANSFER_DST,
+            BufferUsage::TRANSFER_DST,
             MemoryLocation::GpuToCpu,
         )
         .unwrap();
@@ -944,12 +956,12 @@ mod tests {
         pools.reset_frame_slot(0).unwrap();
         let sec_cmd = pools.acquire_secondary(1, 0).unwrap();
         let rec = SecondaryRecorder::begin_dynamic_rendering(
-            &device.device,
+            &device,
             &bindless,
             sec_cmd,
-            &[vk::Format::R8G8B8A8_UNORM],
-            vk::Format::UNDEFINED,
-            vk::Extent2D {
+            &[Format::R8G8B8A8Unorm],
+            Format::Undefined,
+            Extent2D {
                 width: 64,
                 height: 64,
             },
@@ -977,34 +989,30 @@ mod tests {
                             memory_barriers: vec![],
                             image_barriers: vec![ImageBarrierDesc::full_range(
                                 img.handle,
-                                vk::ImageAspectFlags::COLOR,
-                                vk::PipelineStageFlags2::TOP_OF_PIPE,
-                                vk::AccessFlags2::NONE,
-                                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                                vk::ImageLayout::UNDEFINED,
-                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                                ImageAspect::COLOR,
+                                StageFlags::TOP_OF_PIPE,
+                                AccessFlags::NONE,
+                                StageFlags::COLOR_ATTACHMENT_OUTPUT,
+                                AccessFlags::COLOR_ATTACHMENT_WRITE,
+                                ImageLayout::Undefined,
+                                ImageLayout::ColorAttachmentOptimal,
                             )],
                             buffer_barriers: vec![],
                         },
                         rendering: DynamicRenderingPassDesc {
-                            render_area: vk::Rect2D {
-                                offset: vk::Offset2D { x: 0, y: 0 },
-                                extent: vk::Extent2D {
+                            render_area: Rect2D {
+                                offset: Offset2D { x: 0, y: 0 },
+                                extent: Extent2D {
                                     width: 64,
                                     height: 64,
                                 },
                             },
                             color_attachments: vec![DynamicAttachmentDesc {
                                 view: img.view,
-                                layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                                load_op: vk::AttachmentLoadOp::CLEAR,
-                                store_op: vk::AttachmentStoreOp::STORE,
-                                clear_value: vk::ClearValue {
-                                    color: vk::ClearColorValue {
-                                        float32: [0.25, 0.5, 0.75, 1.0],
-                                    },
-                                },
+                                layout: ImageLayout::ColorAttachmentOptimal,
+                                load_op: LoadOp::Clear,
+                                store_op: StoreOp::Store,
+                                clear_value: ClearValue::color_f32([0.25, 0.5, 0.75, 1.0]),
                             }],
                             depth_attachment: None,
                         },
@@ -1016,20 +1024,20 @@ mod tests {
                             memory_barriers: vec![],
                             image_barriers: vec![ImageBarrierDesc::full_range(
                                 img.handle,
-                                vk::ImageAspectFlags::COLOR,
-                                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                                vk::PipelineStageFlags2::COPY,
-                                vk::AccessFlags2::TRANSFER_READ,
-                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                ImageAspect::COLOR,
+                                StageFlags::COLOR_ATTACHMENT_OUTPUT,
+                                AccessFlags::COLOR_ATTACHMENT_WRITE,
+                                StageFlags::COPY,
+                                AccessFlags::TRANSFER_READ,
+                                ImageLayout::ColorAttachmentOptimal,
+                                ImageLayout::TransferSrcOptimal,
                             )],
                             buffer_barriers: vec![],
                         },
                         src_image: img.handle,
-                        src_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        src_layout: ImageLayout::TransferSrcOptimal,
                         dst_buffer: readback.handle,
-                        extent: vk::Extent3D {
+                        extent: Extent3D {
                             width: 64,
                             height: 64,
                             depth: 1,

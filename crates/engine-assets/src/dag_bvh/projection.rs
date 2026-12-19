@@ -100,8 +100,8 @@ impl Difference {
 
 fn emitted(s: Option<&BakeSurface>, sample: crate::appearance::Sample) -> Vec3 {
     match s.map(|m| m.material.shading) {
-        Some(ShadingModel::Emitter) => sample.emission.max(sample.color),
-        Some(ShadingModel::Pbr | ShadingModel::Toon) if sample.emission.max_element() > 0.05 => {
+        Some(ShadingModel::EMITTER) => sample.emission.max(sample.color),
+        Some(ShadingModel::PBR | ShadingModel::TOON) if sample.emission.max_element() > 0.05 => {
             sample.emission + sample.color * 0.25
         }
         _ => sample.emission,
@@ -128,7 +128,7 @@ impl Projection {
     ) -> Self {
         let lit = surface.is_some_and(|s| {
             let m = &s.material;
-            m.program.is_some() || m.shading == ShadingModel::Emitter || m.emissive != [0.; 3]
+            m.program.is_some() || m.shading == ShadingModel::EMITTER || m.emissive != [0.; 3]
         });
         let resolve = surface.filter(|s| lit || s.material.alpha_cutoff > 0.);
         for (i, &view) in self.views.iter().enumerate() {

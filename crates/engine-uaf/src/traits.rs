@@ -116,6 +116,7 @@ pub struct UafInstance {
     pub phase_offset: f32,
     pub(crate) databases: Option<crate::DatabaseSet>,
     pub(crate) databases_changed: bool,
+    pub(crate) initialized: bool,
     /// UE6 `EPoseSearchInterruptMode` governing database changes & forced searches.
     pub interrupt_mode: crate::PoseSearchInterruptMode,
     /// Pending one-shot UE6 PoseSearch Event Tag query (consumed on next Motion Matching update).
@@ -181,6 +182,7 @@ impl UafInstance {
             phase_offset,
             databases: None,
             databases_changed: false,
+            initialized: false,
             interrupt_mode: crate::PoseSearchInterruptMode::InterruptOnDatabaseChange,
             pending_event_tag: None,
             wanted_play_rate: None,
@@ -237,6 +239,14 @@ impl UafInstance {
 
     pub fn module_instance_mut(&mut self) -> Option<&mut crate::UafModuleInstance> {
         self.module.as_deref_mut()
+    }
+
+    pub fn has_module(&self) -> bool {
+        self.module.is_some()
+    }
+
+    pub fn cadence_interval(&self) -> f32 {
+        self.cadence.interval
     }
 
     pub fn set_pose_search_interrupt_mode(&mut self, mode: crate::PoseSearchInterruptMode) {
@@ -301,10 +311,6 @@ impl UafInstance {
             time_remaining_s: time_remaining_s.max(0.0),
             active: true,
         });
-    }
-
-    pub fn clear_interaction_align_target(&mut self) {
-        self.interaction_align = None;
     }
 
     fn record_reselect(&mut self, sample_idx: usize) {

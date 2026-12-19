@@ -28,7 +28,7 @@ use engine_render_core::{
     CameraSnapshot, RenderConfig,
     snapshot::{ExtractionCache, SkinSlices, SnapshotInput, foliage_wind_variant},
 };
-use engine_rhi_vulkan::{VulkanDevice, VulkanSwapchain};
+use engine_rhi_vulkan::{SwapchainConfig, VulkanDevice, VulkanSwapchain};
 use engine_uaf::{
     MotionBank, PhysicsAnimFeedback, PoseJob, SkeletonBankBinding, TraitStack, UafEvalContext,
     UafInstance, WarpTarget, evaluate_pose_jobs,
@@ -145,6 +145,7 @@ struct ActorInput {
     mesh_rotation: Quat,
     clip: Option<(&'static str, f32)>,
     cold: bool,
+    mover_active: bool,
     skeleton: AssetId,
     prediction: TrajectoryPrediction,
     physics: PhysicsAnimFeedback,
@@ -175,17 +176,28 @@ struct AnimationScratch {
     rigs: animation::RigCache,
 }
 
-fn pose_interval(projected_height: f32, critical: bool) -> f32 {
-    if critical || projected_height > 48.0 {
+/// Screen-height hysteresis for distant pose cadence tiers (`Full / 30 Hz / 15 Hz`)
+/// preventing single-pixel boundary oscillation while preserving immediate wake on critical moves.
+fn pose_interval(projected_height: f32, critical: bool, prev_interval: f32) -> f32 {
+    if critical {
+        return 0.0;
+    }
+    let full_threshold = if prev_interval == 0.0 { 42.0 } else { 48.0 };
+    let mid_threshold = if prev_interval <= 1.0 / 30.0 + 1e-4 {
+        16.0
+    } else {
+        20.0
+    };
+    if projected_height > full_threshold {
         0.0
-    } else if projected_height > 20.0 {
+    } else if projected_height > mid_threshold {
         1.0 / 30.0
     } else {
         1.0 / 15.0
     }
 }
 
-/// Constant angular velocity around a fixed axis.
+/// Constant angular velocity around a fixed axis, stepped on `Phase::FixedSimulation`.
 pub struct RotationMotor {
     pub entity: EntityId,
     pub center: DVec3,
@@ -193,6 +205,8 @@ pub struct RotationMotor {
     pub base_rot: Quat,
     pub omega: f32,
     pub angle: f32,
+    /// Previous fixed-step angle for smooth `alpha` display interpolation.
+    pub prev_angle: Option<f32>,
     pub is_kinematic_physics: bool,
 }
 
@@ -263,23 +277,40 @@ impl NpcMoverSystem {
         time: FrameTime,
         player: Option<(EntityId, crate::PlayerInput)>,
     ) {
-        // Only disjoint character state is mutable. Every job borrows the same query tree.
-        let run = |batch: &mut [ControllerJob<'_>]| {
+        // Partition serial behaviors (e.g., player/scripted controllers with `parallel_safe() == false`)
+        // from parallel-safe crowd actors so one serial actor never forces all NPCs onto the game thread.
+        let run_refs = |batch: &mut [&mut ControllerJob<'_>]| {
             for controller in batch.iter_mut() {
                 controller.run(query, time, player);
             }
             batch.len()
         };
-        let grain = jobs.len().div_ceil(workers.total_slots() * 2).max(16);
-        if jobs.len() >= 64
-            && workers.total_slots() > 1
-            && jobs
-                .iter()
-                .all(|j| !j.output.active || j.behavior.parallel_safe())
-        {
-            workers.count_chunks_mut(jobs, grain, run);
+        if workers.total_slots() <= 1 || jobs.len() < 32 {
+            for controller in jobs.iter_mut() {
+                controller.run(query, time, player);
+            }
+            return;
+        }
+        let mut parallel_jobs = Vec::with_capacity(jobs.len());
+        let mut serial_jobs = Vec::new();
+        for job in jobs.iter_mut() {
+            if !job.output.active || job.behavior.parallel_safe() {
+                parallel_jobs.push(job);
+            } else {
+                serial_jobs.push(job);
+            }
+        }
+        if parallel_jobs.len() >= 32 {
+            let grain = parallel_jobs
+                .len()
+                .div_ceil(workers.total_slots() * 2)
+                .max(16);
+            workers.count_chunks_mut(&mut parallel_jobs, grain, run_refs);
         } else {
-            run(jobs);
+            run_refs(&mut parallel_jobs);
+        }
+        if !serial_jobs.is_empty() {
+            run_refs(&mut serial_jobs);
         }
     }
 }
@@ -348,6 +379,7 @@ pub struct EngineRuntime {
     pub uaf_stack: TraitStack,
     bodies: BodyBindings,
     last_physics_output: PhysicsOutputBuffer,
+    single_step_consumed: bool,
     pub extraction_cache: ExtractionCache,
     prev_view_proj: Mat4,
     prev_camera_world_pos: DVec3,
@@ -369,11 +401,52 @@ pub struct EngineRuntime {
     smoothed_wall_ms: f32,
 }
 
+/// Thread-safe initialized graphics device + swapchain created on the UI thread owning the native window.
+/// Eliminates any need to send `!Send` `RawWindowHandle`/`RawDisplayHandle` values across threads.
+pub struct PreparedSurface {
+    device: Arc<VulkanDevice>,
+    swapchain: VulkanSwapchain,
+    reconstruction: Reconstruction,
+}
+
 impl EngineRuntime {
     pub fn new(cfg: EngineConfig, swapchain: Option<VulkanSwapchain>) -> Result<Self> {
         let enable_surface = swapchain.is_some();
         let (device, resolve) = Self::create_device(&cfg, enable_surface)?;
         Self::new_with_device(cfg, device, swapchain, resolve)
+    }
+
+    /// Create the device and presentation swapchain on the thread that owns `window_handle`/`display_handle`.
+    /// The returned `PreparedSurface` is safely `Send` and can be handed to the engine game thread.
+    pub fn prepare_surface(
+        cfg: &EngineConfig,
+        window_handle: RawWindowHandle,
+        display_handle: RawDisplayHandle,
+        swapchain_config: SwapchainConfig,
+    ) -> Result<PreparedSurface> {
+        let (device, reconstruction) = Self::create_device(cfg, true)?;
+        let swapchain = VulkanSwapchain::with_config(
+            Arc::clone(&device),
+            window_handle,
+            display_handle,
+            [cfg.width, cfg.height],
+            swapchain_config,
+        )?;
+        Ok(PreparedSurface {
+            device,
+            swapchain,
+            reconstruction,
+        })
+    }
+
+    /// Finish runtime construction on the game thread from a `PreparedSurface` created on the UI thread.
+    pub fn new_with_prepared_surface(cfg: EngineConfig, surface: PreparedSurface) -> Result<Self> {
+        Self::new_with_device(
+            cfg,
+            surface.device,
+            Some(surface.swapchain),
+            surface.reconstruction,
+        )
     }
 
     fn create_device(
@@ -506,6 +579,7 @@ impl EngineRuntime {
                 let mut systems = Schedule::default();
                 let motor = systems.add_write(simulation::advance_motors);
                 systems.set_name(motor, "RotationMotor");
+                systems.set_phase(motor, engine_world::Phase::FixedSimulation);
                 systems.set_domain(motor, engine_world::SimulationDomain::Physics);
                 systems
             },
@@ -517,6 +591,7 @@ impl EngineRuntime {
             uaf_stack,
             bodies: BodyBindings::default(),
             last_physics_output: PhysicsOutputBuffer::default(),
+            single_step_consumed: false,
             extraction_cache: ExtractionCache::default(),
             prev_view_proj: Mat4::IDENTITY,
             prev_camera_world_pos: DVec3::ZERO,
@@ -637,7 +712,8 @@ impl EngineRuntime {
                 })
                 .unwrap_or(camera.world_pos),
         };
-        let mut frame = Frame::new(ctx, &camera);
+        let recycled_physics = self.physics_thread.take_recycled_input();
+        let mut frame = Frame::new(ctx, &camera, recycled_physics);
         self.run_world(&mut frame)?;
         if let Some(controls) = self.world.resource_mut::<crate::SceneControls>() {
             controls.finish_frame(time.input.dt() > 0.);
@@ -770,7 +846,7 @@ mod controller_tests {
                         behavior: Box::new(MoveOnce {
                             parallel: all_safe || i != 1,
                             caller: thread::current().id(),
-                            expect_worker: all_safe,
+                            expect_worker: all_safe || i != 1,
                         }),
                         warp_targets: Vec::new(),
                     }

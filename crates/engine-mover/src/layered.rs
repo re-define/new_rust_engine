@@ -18,11 +18,32 @@ impl Clone for Box<dyn LayeredMove> {
     }
 }
 
+/// Extensible semantic flags carried by a `LayeredMove` (replaces concrete `is_dash()` checks).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LayerFlags(pub u32);
+
+impl LayerFlags {
+    pub const NONE: Self = Self(0);
+    pub const DASH: Self = Self(1 << 0);
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl std::ops::BitOr for LayerFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
 /// Independent temporary movement effect layered over the active `MovementMode`
-/// (Dash, Knockback). Multiple layered moves can overlap & expire automatically.
+/// (Dash, Knockback, WindPush, etc.). Multiple layered moves can overlap & expire automatically.
 pub trait LayeredMove: SnapshotLayer + Send + Sync + 'static {
-    fn is_dash(&self) -> bool {
-        false
+    fn flags(&self) -> LayerFlags {
+        LayerFlags::NONE
     }
     fn mix_mode(&self) -> MixMode;
     fn generate_move(&mut self, state: &MoverSyncState, dt: f32) -> (ProposedMove, bool);
@@ -36,8 +57,8 @@ pub struct DashMove {
 }
 
 impl LayeredMove for DashMove {
-    fn is_dash(&self) -> bool {
-        true
+    fn flags(&self) -> LayerFlags {
+        LayerFlags::DASH
     }
     fn mix_mode(&self) -> MixMode {
         MixMode::Override

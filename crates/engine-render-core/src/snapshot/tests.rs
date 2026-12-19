@@ -9,7 +9,7 @@ use glam::Quat;
 #[test]
 fn material_culling_envelope_keeps_world_and_local_units_separate() {
     let mut mat = MaterialAsset {
-        shading: ShadingModel::Water,
+        shading: ShadingModel::WATER,
         max_world_offset: -0.09,
         max_local_displacement: -0.35,
         ..Default::default()

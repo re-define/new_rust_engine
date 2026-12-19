@@ -7,3 +7,7 @@ edition.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
 engine-render-core.workspace = true
+engine-rhi.workspace = true
+
+[build-dependencies]
+engine-shader-build.workspace = true

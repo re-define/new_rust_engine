@@ -36,7 +36,7 @@ impl Capture {
 }
 
 impl GpuSystemGraph {
-    pub fn name_buffer(&mut self, handle: vk::Buffer, label: &'static str) {
+    pub fn name_buffer(&mut self, handle: BufferHandle, label: &'static str) {
         if let Some(capture) = &mut self.capture
             && let Some(&id) = self.buffer_lookup.get(&handle)
         {
@@ -212,15 +212,7 @@ impl GpuSystemGraph {
             gbuf_normal,
             depth_reverse_z,
             motion_vectors,
-            shadow_map_far,
-            vsm_pool,
             shadow_mask,
-            sky_transmittance,
-            sky_multiscatter,
-            cloud_field,
-            sky_view,
-            sky_aerial,
-            sky_prefilter,
             gtao_raw,
             gtao_filtered,
             raw_direct,
@@ -248,14 +240,7 @@ impl GpuSystemGraph {
             mesh_table_buf,
             assembly_transforms_buf,
             instances_gpu_buf,
-            material_table_buf,
-            vsm_depth_buf,
-            vsm_tags_buf,
-            vsm_mapping_buf,
-            vsm_dirty_buf,
-            vsm_args_buf,
-            sky_sh_buf,
-            exposure_buf
+            material_table_buf
         );
         buffers!(
             frame,
@@ -271,12 +256,8 @@ impl GpuSystemGraph {
             indirect_far_buf,
             visible_main_buf,
             visible_pass2_buf,
-            visible_near_buf,
-            visible_far_buf,
             deferred_occ_buf,
             vsm_frame_buf,
-            vsm_wanted_buf,
-            vsm_dynamic_mask_buf,
             light_grid_buf,
             feedback_buf,
             feedback_readback_buf,
@@ -297,8 +278,6 @@ impl GpuSystemGraph {
             brick_soft_pass1_buf,
             brick_soft_pass2_buf,
             brick_depth_buckets_buf,
-            shadow_near_bricks_buf,
-            shadow_far_bricks_buf,
             mat_bin_meta_buf,
             mat_args_buf,
             vis_frame_buf,

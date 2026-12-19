@@ -1,11 +1,10 @@
 //! Renderer-facing contract for optional temporal image reconstruction.
 use crate::blackboard::RenderImageResource;
 use anyhow::{Result, ensure};
-use ash::vk;
-use engine_rhi_vulkan::{
-    ExtensionRequest, VulkanDevice,
-    commands::{ExternalDispatch, ExternalKernel},
+use engine_rhi::{
+    CommandBufferHandle, ExtensionRequest, ExternalDispatch, ExternalKernel, PipelineHandle,
 };
+use engine_rhi_vulkan::VulkanDevice;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -79,7 +78,7 @@ pub trait ReconstructionProvider: ExtensionRequest + Send + Sync {
     /// # Safety
     /// Caller must own the recording primary buffer and provide graph-declared
     /// sampled inputs and a storage output on the initialized device.
-    unsafe fn record(&self, cmd: vk::CommandBuffer, frame: &ReconstructionFrame) -> Result<()>;
+    unsafe fn record(&self, cmd: CommandBufferHandle, frame: &ReconstructionFrame) -> Result<()>;
 }
 pub type ReconstructionFactory =
     fn(ReconstructionRequest) -> Result<Box<dyn ReconstructionProvider>>;
@@ -181,7 +180,7 @@ impl Reconstruction {
     pub fn dispatch(
         &self,
         frame: ReconstructionFrame,
-        fallback_pipeline: vk::Pipeline,
+        fallback_pipeline: PipelineHandle,
         fallback_push: Vec<u8>,
         groups: [u32; 3],
     ) -> Result<(&'static str, crate::GpuCommand)> {
@@ -195,8 +194,8 @@ impl Reconstruction {
         );
         let check_extent = |im: RenderImageResource, size: [u32; 2]| {
             ensure!(
-                im.image != vk::Image::null()
-                    && im.view != vk::ImageView::null()
+                !im.image.is_null()
+                    && !im.view.is_null()
                     && [im.extent.width, im.extent.height] == size
                     && im.mip_levels == 1,
                 "invalid reconstruction image"
@@ -236,7 +235,7 @@ struct Reconstruct {
     frame: ReconstructionFrame,
 }
 impl ExternalKernel for Reconstruct {
-    unsafe fn record(&self, cmd: vk::CommandBuffer) -> Result<()> {
+    unsafe fn record(&self, cmd: CommandBufferHandle) -> Result<()> {
         ensure!(
             !self.active.failed.load(Ordering::Acquire),
             "reconstruction provider disabled"

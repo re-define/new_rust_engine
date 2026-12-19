@@ -208,3 +208,183 @@ fn a_blocked_solver_does_not_block_queries_or_new_edits() -> anyhow::Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn rapier_and_query_world_agree_on_collision_filters_and_bone_owners() {
+    use crate::RapierBackend;
+
+    let actor_a = EntityId::new(100, 1);
+    let bone_a = EntityId::new(101, 1);
+    let actor_b = EntityId::new(200, 1);
+    let bone_b = EntityId::new(201, 1);
+    let wall_filtered = EntityId::new(300, 1);
+    let wall_allowed = EntityId::new(301, 1);
+
+    const LAYER_PLAYER: u32 = 1 << 0;
+    const LAYER_GHOST: u32 = 1 << 1;
+    const LAYER_SOLID: u32 = 1 << 2;
+
+    let mut input = PhysicsInputBuffer::default();
+    // Overlapping actor_a & its own bone_a -> MUST be excluded in both Rapier and QueryWorld.
+    input
+        .spawn_bodies
+        .push(body(actor_a, BodyKind::Dynamic, DVec3::ZERO));
+    input
+        .spawn_bodies
+        .push(body(bone_a, BodyKind::Kinematic, DVec3::ZERO));
+    input.bone_owners.push((bone_a, actor_a));
+
+    // Overlapping actor_b & bone_b at X=10; test actor_a querying at X=10 hits bone_b,
+    // and Rapier collides actor_a with bone_b if overlapping.
+    input
+        .spawn_bodies
+        .push(body(actor_b, BodyKind::Kinematic, DVec3::X * 10.));
+    input
+        .spawn_bodies
+        .push(body(bone_b, BodyKind::Dynamic, DVec3::X * 10.));
+    input.bone_owners.push((bone_b, actor_b));
+
+    // Filtered wall (LAYER_GHOST) vs allowed wall (LAYER_SOLID) at X=20 / X=30.
+    input
+        .spawn_bodies
+        .push(body(wall_filtered, BodyKind::Static, DVec3::X * 20.));
+    input
+        .spawn_bodies
+        .push(body(wall_allowed, BodyKind::Static, DVec3::X * 30.));
+
+    input
+        .collision_filters
+        .push((actor_a, LAYER_PLAYER, LAYER_PLAYER | LAYER_SOLID));
+    input
+        .collision_filters
+        .push((bone_b, LAYER_SOLID, LAYER_PLAYER | LAYER_SOLID));
+    input
+        .collision_filters
+        .push((wall_filtered, LAYER_GHOST, LAYER_GHOST));
+    input
+        .collision_filters
+        .push((wall_allowed, LAYER_SOLID, LAYER_PLAYER | LAYER_SOLID));
+
+    let mut qw = QueryWorld::default();
+    qw.sync_inputs(&input, 1);
+    let mut rapier = RapierBackend::new();
+    let mut out = PhysicsOutputBuffer::default();
+    rapier.advance(&input, 1. / 60., 2);
+    rapier.write_outputs(&mut out);
+
+    // 1. Own bone vs own actor: no contact in Rapier, no hit in QueryWorld.
+    assert!(
+        !out.contacts
+            .iter()
+            .any(|c| (c.entity_a == actor_a && c.entity_b == bone_a)
+                || (c.entity_a == bone_a && c.entity_b == actor_a)),
+        "Rapier must ignore own bone vs own actor"
+    );
+    assert!(
+        !out.contacts
+            .iter()
+            .any(|c| (c.entity_a == actor_b && c.entity_b == bone_b)
+                || (c.entity_a == bone_b && c.entity_b == actor_b)),
+        "Rapier must ignore own bone vs own actor_b"
+    );
+    let q = qw.view();
+    assert_eq!(
+        q.raycast_down(DVec3::Y * 2., 4., Some(actor_a)),
+        None,
+        "QueryWorld must ignore own bone"
+    );
+    // Bone querying also ignores its own owning actor.
+    assert_eq!(
+        q.raycast_down(DVec3::Y * 2., 4., Some(bone_a)),
+        None,
+        "QueryWorld must ignore bone's own actor"
+    );
+
+    // 2. Cross-actor bone vs capsule: collides in BOTH QueryWorld and Rapier!
+    let cross_hit = q
+        .raycast_down(DVec3::new(10., 2., 0.), 4., Some(actor_a))
+        .expect("actor_a must hit actor_b's bone in QueryWorld");
+    assert!(cross_hit.hit_entity == Some(bone_b) || cross_hit.hit_entity == Some(actor_b));
+
+    let mut cross_in = PhysicsInputBuffer::default();
+    cross_in.teleports.push((actor_a, DVec3::X * 10.));
+    rapier.advance(&cross_in, 1. / 60., 2);
+    out.clear();
+    rapier.write_outputs(&mut out);
+    assert!(
+        out.contacts
+            .iter()
+            .any(|c| (c.entity_a == actor_a && c.entity_b == bone_b)
+                || (c.entity_a == bone_b && c.entity_b == actor_a)),
+        "Rapier must allow actor_a to collide with actor_b's bone"
+    );
+
+    // 3. Collision group masks: LAYER_PLAYER ignores LAYER_GHOST wall, hits LAYER_SOLID wall
+    //    in BOTH QueryWorld and Rapier!
+    assert_eq!(
+        q.raycast_down(DVec3::new(20., 2., 0.), 4., Some(actor_a)),
+        None,
+        "QueryWorld must honor collision_filters for actor_a against LAYER_GHOST"
+    );
+    assert_eq!(
+        q.raycast_down(DVec3::new(30., 2., 0.), 4., Some(actor_a))
+            .and_then(|h| h.hit_entity),
+        Some(wall_allowed),
+        "QueryWorld must hit LAYER_SOLID wall"
+    );
+    // Explicit QueryFilter override works without an entity ignore handle.
+    let ghost_filter = QueryFilter::all().with_groups(LAYER_GHOST, LAYER_GHOST);
+    assert_eq!(
+        q.raycast_filtered(DVec3::new(20., 2., 0.), Vec3::NEG_Y, 4., ghost_filter)
+            .and_then(|h| h.hit_entity),
+        Some(wall_filtered)
+    );
+
+    let mut ghost_in = PhysicsInputBuffer::default();
+    ghost_in.teleports.push((actor_a, DVec3::X * 20.));
+    rapier.advance(&ghost_in, 1. / 60., 2);
+    out.clear();
+    rapier.write_outputs(&mut out);
+    assert!(
+        !out.contacts
+            .iter()
+            .any(|c| c.entity_a == wall_filtered || c.entity_b == wall_filtered),
+        "Rapier must not collide actor_a with LAYER_GHOST wall"
+    );
+
+    let mut solid_in = PhysicsInputBuffer::default();
+    solid_in.teleports.push((actor_a, DVec3::X * 30.));
+    rapier.advance(&solid_in, 1. / 60., 2);
+    out.clear();
+    rapier.write_outputs(&mut out);
+    assert!(
+        out.contacts
+            .iter()
+            .any(|c| c.entity_a == wall_allowed || c.entity_b == wall_allowed),
+        "Rapier must collide actor_a with LAYER_SOLID wall"
+    );
+}
+
+#[test]
+fn dynamic_updates_do_not_dirty_static_partition() {
+    let mut w = QueryWorld::default();
+    let st = EntityId::new(1, 1);
+    let dyn_id = EntityId::new(2, 1);
+    let mut input = PhysicsInputBuffer::default();
+    input
+        .spawn_bodies
+        .push(body(st, BodyKind::Static, DVec3::ZERO));
+    input
+        .spawn_bodies
+        .push(body(dyn_id, BodyKind::Dynamic, DVec3::X * 5.));
+    w.sync_inputs(&input, 1);
+    assert!(!w.statics.dirty && !w.dynamics.dirty);
+
+    let mut out = PhysicsOutputBuffer::default();
+    out.dynamic_transforms
+        .push((dyn_id, DVec3::X * 8., Quat::IDENTITY, Vec3::ZERO));
+    w.sync_dynamics(&out);
+    assert!(!w.statics.dirty && !w.dynamics.dirty);
+    assert_eq!(down(w.view(), DVec3::X * 8.), Some(dyn_id));
+    assert_eq!(down(w.view(), DVec3::ZERO), Some(st));
+}

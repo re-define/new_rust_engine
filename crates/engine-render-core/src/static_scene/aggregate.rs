@@ -49,7 +49,7 @@ impl Templates {
         if f.material.is_valid() && material.is_none()
             || material.as_ref().is_some_and(|m| {
                 m.alpha_cutoff > 0.
-                    || matches!(m.shading, ShadingModel::Foliage | ShadingModel::Water)
+                    || matches!(m.shading, ShadingModel::FOLIAGE | ShadingModel::WATER)
             })
         {
             return Ok(None);
@@ -78,7 +78,6 @@ impl Templates {
         let triangles = mesh.indices.len() / 3;
         let candidate = if !mesh.joints.is_empty()
             || !mesh.weights.is_empty()
-            || mesh.plant.is_some()
             || mesh.flags.0
                 & (MeshFlags::PROXY_HLOD | MeshFlags::WATER | MeshFlags::TERRAIN_TRADITIONAL).0
                 != 0
@@ -126,7 +125,6 @@ fn empty(flags: MeshFlags) -> MeshAsset {
         bounds_center: [0.; 3],
         bounds_radius: 0.,
         bake_surface: None,
-        plant: None,
         flags: MeshFlags::PROXY_HLOD | MeshFlags(flags.0 & MeshFlags::UV_BAKED_VERTEX_ATTRS.0),
     }
 }

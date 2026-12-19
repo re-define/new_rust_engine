@@ -42,7 +42,7 @@ flowchart LR
 3. [TemporalDirect](direct-filter.md) 分别更新两个分量的颜色与波动记录。`SpatialDirect` 按需修补，再把重新调制的贡献加回直接光。`DiffuseExitance` 只接收漫反射，避免把面向相机的镜面高光传给墙面。RR 生效时，跳过这两个像素重建阶段，采样与可见性提示仍在。
 4. [TraceWorldCache](world-cache.md)与[Gi12TraceProbes](gather.md)等阶段可以在交点回投有效时借这份数据。离屏交点才需要[别的求光途径](hit-lighting.md)。关闭所有使用者后，单独的出射光表无需再生产。
 5. `Gi12Resolve` 把像素级 GI 加入 `raw_indirect`。`DenoiseAtrousPass` 将直接、间接和环境镜面合成，并保留反射要用的遮蔽值。[ReflectionComposite](reflection.md)以实际倒影替换适用的环境分量。
-6. [HybridTransmission 与 AtmosphereComposite](transmission.md)加入透射和观察路径上的介质，接着走[图像重建](reconstruction.md)与[显示输出](output.md)。一个资源被覆盖之后，再截取同一地址，已经未必是当初那种光。
+6. [HybridTransmission 与 AtmosphereComposite](transmission.md)加入透射和观察路径上的介质，接着走[图像重建](reconstruction.md)与[显示输出](output.md)。RDG 会依据编译后的生命周期区间自动对瞬态渲染目标执行物理显存别名复用，一个资源被覆盖或归还别名区间之后，再截取同一地址已经未必是当初那种光。
 
 ## 4　沿着一条探针射线追踪
 
@@ -60,7 +60,7 @@ flowchart LR
 
 **关掉漫反射 GI，缓存为什么又回来了。** 比较开头三张图。默认硬件路径里，实时 GI 会申请缓存。切 `--gi ibl` 后，默认共享模式的反射只借现成结果，通常两种缓存都消失。再加 `--reflection-cache request` 后，有可用硬件表面查询及混合反射时，两种缓存又会出现，屏幕漫反射探针仍未打开。`--radiance-cache directional` 还能让反射单独驱动方向页。功能之间通过请求协商，不能靠一个总开关推断所有资源。
 
-**节点名字一样，算法为什么改变了。** `--rays hardware` 与 `--rays mega` 下可以都有 `Gi12TraceProbes`。前者先硬件，后者允许先屏幕步进。两者都能做交点回投。[合成阶段](../../crates/render-denoise/src/lib.rs#L61)在关闭像素降噪时也可能存在，此时负责合成，空间过滤被旁路。
+**节点名字一样，算法为什么改变了。** `--rays hardware` 与 `--rays mega` 下可以都有 `Gi12TraceProbes`。前者先硬件，后者允许先屏幕步进。两者都能做交点回投。[合成阶段](../../crates/render-denoise/src/lib.rs#L72)在关闭像素降噪时也可能存在，此时负责合成，空间过滤被旁路。
 
 **多了一个节点，为什么未必增加实际射线。** `GiTraceBounces` 仅消费需要追加反弹的任务，`ShadowRetryRootCut` 需要有容量不足引出的重试任务才有实质工作。先查资源依赖，再查间接命令里到底有多少工作，最后用[队列与计时工具](../rendering.md#查看某个-pass-跑在哪个队列)确认代价。
 

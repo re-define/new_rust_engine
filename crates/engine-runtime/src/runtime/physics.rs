@@ -144,6 +144,13 @@ impl EngineRuntime {
             frame.contacts += out.contacts.len();
             let prev = std::mem::replace(&mut self.last_physics_output, out);
             self.physics_thread.recycle_output(prev);
+            self.single_step_consumed = false;
+        } else if self.single_step_consumed {
+            // Previous SingleStep already consumed and published its contacts/transforms synchronously.
+            // Clear transient event lists so the following frame does not replay impacts or writebacks.
+            self.last_physics_output.contacts.clear();
+            self.last_physics_output.trigger_events.clear();
+            self.single_step_consumed = false;
         }
         Ok(())
     }
@@ -236,14 +243,21 @@ impl EngineRuntime {
             &self.last_physics_output,
             phys_in,
         );
+        let alpha = frame.ctx.time.steps.alpha;
         for (entity, motor) in self.world.query::<RotationMotor>() {
-            if motor.is_kinematic_physics
-                && let Some(row) = self.world.get_row(entity)
-                && row.tags.contains(EntityTags::PHYSICS_ACTIVE)
-            {
-                phys_in
-                    .pose_targets
-                    .push((entity, motor.center, motor.rotation()));
+            let active = self
+                .world
+                .get_row(entity)
+                .is_some_and(|row| row.tags.contains(EntityTags::PHYSICS_ACTIVE));
+            if active {
+                self.extraction_cache
+                    .display
+                    .insert(entity, (motor.center, motor.display_rotation(alpha)));
+                if motor.is_kinematic_physics {
+                    phys_in
+                        .pose_targets
+                        .push((entity, motor.center, motor.rotation()));
+                }
             }
         }
         Ok(())
@@ -260,6 +274,7 @@ impl EngineRuntime {
                 self.world.set_world_transform(entity, pos, rot, None);
                 self.extraction_cache.display.insert(entity, (pos, rot));
             }
+            self.single_step_consumed = true;
         }
         Ok(())
     }

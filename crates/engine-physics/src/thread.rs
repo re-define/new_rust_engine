@@ -11,11 +11,12 @@ struct Step {
 }
 
 /// Dedicated asynchronous Physics Thread using the runtime’s sealed step plan,
-/// with one submission in flight and recyclable output storage.
+/// with one submission in flight and recyclable input/output buffers.
 pub struct PhysicsThread {
     tx: Option<Sender<Step>>,
-    rx: Receiver<PhysicsOutputBuffer>,
+    rx: Receiver<(PhysicsOutputBuffer, PhysicsInputBuffer)>,
     recycled_out: Option<PhysicsOutputBuffer>,
+    recycled_in: Option<PhysicsInputBuffer>,
     in_flight: bool,
     join: Option<JoinHandle<()>>,
 }
@@ -29,13 +30,13 @@ impl PhysicsThread {
         trace: engine_core::trace::Trace,
     ) -> Result<Self> {
         let (tx, cmd_rx) = bounded::<Step>(1);
-        let (out_tx, rx) = bounded::<PhysicsOutputBuffer>(1);
+        let (out_tx, rx) = bounded::<(PhysicsOutputBuffer, PhysicsInputBuffer)>(1);
 
         let join = thread::Builder::new()
             .name("engine-physics-thread".into())
             .spawn(move || {
                 while let Ok(Step {
-                    inputs,
+                    mut inputs,
                     time,
                     recycled_out,
                 }) = cmd_rx.recv()
@@ -54,7 +55,8 @@ impl PhysicsThread {
                         submission_frame: time.frame_id,
                         steps: time.steps,
                     };
-                    if out_tx.send(out).is_err() {
+                    inputs.clear();
+                    if out_tx.send((out, inputs)).is_err() {
                         break;
                     }
                 }
@@ -64,9 +66,15 @@ impl PhysicsThread {
             tx: Some(tx),
             rx,
             recycled_out: None,
+            recycled_in: None,
             in_flight: false,
             join: Some(join),
         })
+    }
+
+    /// Take a recycled `PhysicsInputBuffer` (cleared, retaining `Vec` capacities) for the next frame.
+    pub fn take_recycled_input(&mut self) -> PhysicsInputBuffer {
+        self.recycled_in.take().unwrap_or_default()
     }
 
     /// Return a previously consumed `PhysicsOutputBuffer` so its `Vec` allocations are recycled cleanly.
@@ -98,7 +106,9 @@ impl PhysicsThread {
             return Ok(None);
         }
         self.in_flight = false;
-        Ok(Some(self.rx.recv()?))
+        let (out, recycled_in) = self.rx.recv()?;
+        self.recycled_in = Some(recycled_in);
+        Ok(Some(out))
     }
 }
 

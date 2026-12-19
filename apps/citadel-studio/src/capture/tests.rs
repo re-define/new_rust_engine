@@ -105,9 +105,9 @@ fn memory_telemetry_tracks_frames_and_readback_without_affecting_residency() -> 
     let coord = [-2, 5];
     for i in 0..29 {
         match i {
-            0 => ui.cmd_tx.send(UiCommand::InspectPersistentLayer)?,
-            1 => ui.cmd_tx.send(UiCommand::InspectChunk(Some(coord)))?,
-            2 => ui.cmd_tx.send(UiCommand::InspectChunk(None))?,
+            0 => ui.cmd_tx.send(UiCommand::inspect_persistent_layer())?,
+            1 => ui.cmd_tx.send(UiCommand::inspect_chunk(Some(coord)))?,
+            2 => ui.cmd_tx.send(UiCommand::inspect_chunk(None))?,
             _ => {}
         }
         assert!(engine.drain_ui_commands(&mut bridge));

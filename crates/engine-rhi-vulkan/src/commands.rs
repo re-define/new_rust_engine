@@ -1,12 +1,28 @@
+use crate::convert::{
+    build_vk_barriers, from_vk_cmd, vk_buffer, vk_cmd, vk_descriptor_set, vk_extent2d, vk_extent3d,
+    vk_format, vk_image, vk_image_aspect, vk_image_layout, vk_index_type, vk_pipeline,
+    vk_pipeline_layout, vk_shader_stage,
+};
 use crate::device::{MAX_FRAMES_IN_FLIGHT, VulkanDevice};
 use crate::resources::BindlessHeap;
 use anyhow::Result;
 use ash::vk;
+pub use engine_rhi::{
+    BarrierPlan, BufferBarrierDesc, DynamicAttachmentDesc, DynamicRenderingPassDesc,
+    ExternalDispatch, ExternalKernel, ImageBarrierDesc, MAX_SPLIT_BARRIER_EVENTS,
+    MemoryBarrierDesc, RhiQueueKind, StagingCopyCmd, StagingImageCopyCmd, StagingImageRegion,
+};
+use engine_rhi::{
+    BufferCopy, BufferHandle, BufferImageCopy, CommandBufferHandle, DescriptorSetHandle,
+    DeviceSize, Extent2D, Extent3D, Format, ImageHandle, ImageLayout, ImageViewHandle,
+    ImmediateEncoder, IndexType, PipelineHandle, PipelineLayoutHandle, RenderEncoder, ShaderStage,
+    StageFlags,
+};
 use std::sync::{Arc, Mutex};
 
 /// Per-Worker × Per-Frame-in-Flight lock-free Vulkan CommandPool matrix.
 /// Worker `w` exclusively owns `pools[w][frame_slot]` during frame recording,
-/// allowing parallel Vulkan Secondary Command Buffer recording with zero contention.
+/// allowing parallel Secondary Command Buffer recording with zero contention.
 pub struct WorkerCommandPools {
     device: Arc<VulkanDevice>,
     pools: Vec<[vk::CommandPool; MAX_FRAMES_IN_FLIGHT]>,
@@ -81,7 +97,7 @@ impl WorkerCommandPools {
         &self,
         worker_index: usize,
         frame_slot: usize,
-    ) -> Result<vk::CommandBuffer> {
+    ) -> Result<CommandBufferHandle> {
         let slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
         anyhow::ensure!(
             worker_index < self.pools.len(),
@@ -91,7 +107,7 @@ impl WorkerCommandPools {
         let idx = self.cursors[w][slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let prealloc_len = self.secondary_buffers[w][slot].len();
         if idx < prealloc_len {
-            Ok(self.secondary_buffers[w][slot][idx])
+            Ok(from_vk_cmd(self.secondary_buffers[w][slot][idx]))
         } else {
             let ov_idx = idx - prealloc_len;
             let mut ov = self.overflow_buffers[w][slot].lock().unwrap();
@@ -103,7 +119,7 @@ impl WorkerCommandPools {
                 let batch = unsafe { self.device.device.allocate_command_buffers(&alloc_info) }?;
                 ov.extend(batch);
             }
-            Ok(ov[ov_idx])
+            Ok(from_vk_cmd(ov[ov_idx]))
         }
     }
 }
@@ -123,23 +139,26 @@ impl Drop for WorkerCommandPools {
 /// Safe ergonomic wrapper given to Task Workers for direct Vulkan 1.3 Secondary Command Buffer
 /// recording using `VK_KHR_dynamic_rendering` inheritance (zero `VkRenderPass` objects!).
 pub struct SecondaryRecorder<'a> {
-    pub device: &'a ash::Device,
-    pub cmd: vk::CommandBuffer,
-    pub bindless: &'a BindlessHeap,
+    device: &'a VulkanDevice,
+    cmd: vk::CommandBuffer,
+    bindless: &'a BindlessHeap,
 }
 
 impl<'a> SecondaryRecorder<'a> {
     pub fn begin_dynamic_rendering(
-        device: &'a ash::Device,
+        device: &'a VulkanDevice,
         bindless: &'a BindlessHeap,
-        cmd: vk::CommandBuffer,
-        color_formats: &[vk::Format],
-        depth_format: vk::Format,
-        extent: vk::Extent2D,
+        cmd_handle: CommandBufferHandle,
+        color_formats: &[Format],
+        depth_format: Format,
+        extent: Extent2D,
     ) -> Result<Self> {
+        let cmd = vk_cmd(cmd_handle);
+        let vk_colors: Vec<vk::Format> = color_formats.iter().copied().map(vk_format).collect();
+        let vk_ext = vk_extent2d(extent);
         let mut rendering_inherit = vk::CommandBufferInheritanceRenderingInfo::default()
-            .color_attachment_formats(color_formats)
-            .depth_attachment_format(depth_format)
+            .color_attachment_formats(&vk_colors)
+            .depth_attachment_format(vk_format(depth_format))
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
 
         let inherit = vk::CommandBufferInheritanceInfo::default().push_next(&mut rendering_inherit);
@@ -151,27 +170,27 @@ impl<'a> SecondaryRecorder<'a> {
             .inheritance_info(&inherit);
 
         unsafe {
-            device.begin_command_buffer(cmd, &begin)?;
+            device.device.begin_command_buffer(cmd, &begin)?;
             let viewport = vk::Viewport {
                 x: 0.0,
                 y: 0.0,
-                width: extent.width as f32,
-                height: extent.height as f32,
+                width: vk_ext.width as f32,
+                height: vk_ext.height as f32,
                 min_depth: 0.0,
                 max_depth: 1.0,
             };
             let scissor = vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
-                extent,
+                extent: vk_ext,
             };
-            device.cmd_set_viewport(cmd, 0, &[viewport]);
-            device.cmd_set_scissor(cmd, 0, &[scissor]);
-            device.cmd_bind_descriptor_sets(
+            device.device.cmd_set_viewport(cmd, 0, &[viewport]);
+            device.device.cmd_set_scissor(cmd, 0, &[scissor]);
+            device.device.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::GRAPHICS,
-                bindless.pipeline_layout,
+                bindless.vk_pipeline_layout,
                 0,
-                &[bindless.set],
+                &[bindless.vk_set],
                 &[],
             );
         }
@@ -183,19 +202,64 @@ impl<'a> SecondaryRecorder<'a> {
         })
     }
 
-    pub fn bind_graphics_pipeline(&self, pipeline: vk::Pipeline) {
-        unsafe {
-            self.device
-                .cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-        }
+    pub fn bind_graphics_pipeline(&self, pipeline: PipelineHandle) {
+        RenderEncoder::bind_graphics_pipeline(self, pipeline);
     }
 
     pub fn push_constants<T: bytemuck::Pod>(&self, data: &T) {
-        let bytes = bytemuck::bytes_of(data);
+        RenderEncoder::push_constants(self, data);
+    }
+
+    pub fn bind_index_buffer(&self, buffer: BufferHandle, offset: u64, index_type: IndexType) {
+        RenderEncoder::bind_index_buffer(self, buffer, offset, index_type);
+    }
+
+    pub fn draw_indexed_indirect(
+        &self,
+        buffer: BufferHandle,
+        offset: DeviceSize,
+        draw_count: u32,
+        stride: u32,
+    ) {
+        RenderEncoder::draw_indexed_indirect(self, buffer, offset, draw_count, stride);
+    }
+
+    pub fn draw_mesh_tasks_indirect(
+        &self,
+        buffer: BufferHandle,
+        offset: DeviceSize,
+        draw_count: u32,
+        stride: u32,
+    ) {
+        RenderEncoder::draw_mesh_tasks_indirect(self, buffer, offset, draw_count, stride);
+    }
+
+    pub fn supports_mesh_tasks(&self) -> bool {
+        RenderEncoder::supports_mesh_tasks(self)
+    }
+
+    pub fn finish(self) -> Result<CommandBufferHandle> {
+        unsafe { self.device.device.end_command_buffer(self.cmd)? };
+        Ok(from_vk_cmd(self.cmd))
+    }
+}
+
+impl RenderEncoder for SecondaryRecorder<'_> {
+    fn bind_graphics_pipeline(&self, pipeline: PipelineHandle) {
         unsafe {
-            self.device.cmd_push_constants(
+            self.device.device.cmd_bind_pipeline(
                 self.cmd,
-                self.bindless.pipeline_layout,
+                vk::PipelineBindPoint::GRAPHICS,
+                vk_pipeline(pipeline),
+            );
+        }
+    }
+
+    fn push_constants_bytes(&self, bytes: &[u8]) {
+        unsafe {
+            self.device.device.cmd_push_constants(
+                self.cmd,
+                self.bindless.vk_pipeline_layout,
                 vk::ShaderStageFlags::ALL,
                 0,
                 bytes,
@@ -203,207 +267,281 @@ impl<'a> SecondaryRecorder<'a> {
         }
     }
 
-    pub fn bind_index_buffer(&self, buffer: vk::Buffer, offset: u64, index_type: vk::IndexType) {
+    fn bind_index_buffer(&self, buffer: BufferHandle, offset: u64, index_type: IndexType) {
         unsafe {
-            self.device
-                .cmd_bind_index_buffer(self.cmd, buffer, offset, index_type);
+            self.device.device.cmd_bind_index_buffer(
+                self.cmd,
+                vk_buffer(buffer),
+                offset,
+                vk_index_type(index_type),
+            );
         }
     }
 
-    /// GPU-driven indirect indexed draw consuming `VkDrawIndexedIndirectCommand` written by compute culling.
-    pub fn draw_indexed_indirect(
+    fn draw(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
+        unsafe {
+            self.device.device.cmd_draw(
+                self.cmd,
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            );
+        }
+    }
+
+    fn draw_indexed(
         &self,
-        buffer: vk::Buffer,
-        offset: vk::DeviceSize,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) {
+        unsafe {
+            self.device.device.cmd_draw_indexed(
+                self.cmd,
+                index_count,
+                instance_count,
+                first_index,
+                vertex_offset,
+                first_instance,
+            );
+        }
+    }
+
+    fn draw_indexed_indirect(
+        &self,
+        buffer: BufferHandle,
+        offset: DeviceSize,
         draw_count: u32,
         stride: u32,
     ) {
         unsafe {
-            self.device
-                .cmd_draw_indexed_indirect(self.cmd, buffer, offset, draw_count, stride);
+            self.device.device.cmd_draw_indexed_indirect(
+                self.cmd,
+                vk_buffer(buffer),
+                offset,
+                draw_count,
+                stride,
+            );
         }
     }
 
-    /// GPU-driven `VK_EXT_mesh_shader` indirect mesh-task dispatch consuming `VkDrawMeshTasksIndirectCommandEXT`
-    /// populated by BVH + Cluster DAG + Two-Pass Hi-Z occlusion culling!
-    pub fn draw_mesh_tasks_indirect_ext(
+    fn draw_mesh_tasks_indirect(
         &self,
-        mesh_fn: &ash::ext::mesh_shader::Device,
-        buffer: vk::Buffer,
-        offset: vk::DeviceSize,
+        buffer: BufferHandle,
+        offset: DeviceSize,
         draw_count: u32,
         stride: u32,
     ) {
+        if let Some(mesh_fn) = self.device.mesh_shader_fn.as_ref() {
+            unsafe {
+                mesh_fn.cmd_draw_mesh_tasks_indirect(
+                    self.cmd,
+                    vk_buffer(buffer),
+                    offset,
+                    draw_count,
+                    stride,
+                );
+            }
+        }
+    }
+
+    fn supports_mesh_tasks(&self) -> bool {
+        self.device.mesh_shader_fn.is_some()
+    }
+}
+
+/// Backend-agnostic encoder passed to `VulkanDevice::immediate_submit` and `immediate_transfer_submit`.
+pub struct VulkanImmediateEncoder<'a> {
+    device: &'a ash::Device,
+    cmd: vk::CommandBuffer,
+}
+
+impl<'a> VulkanImmediateEncoder<'a> {
+    pub(crate) fn new(device: &'a ash::Device, cmd: vk::CommandBuffer) -> Self {
+        Self { device, cmd }
+    }
+
+    pub fn pipeline_barrier(&self, plan: &BarrierPlan) {
+        ImmediateEncoder::pipeline_barrier(self, plan);
+    }
+
+    pub fn copy_buffer(&self, src: BufferHandle, dst: BufferHandle, regions: &[BufferCopy]) {
+        ImmediateEncoder::copy_buffer(self, src, dst, regions);
+    }
+
+    pub fn fill_buffer(&self, buffer: BufferHandle, offset: u64, size: u64, value: u32) {
+        ImmediateEncoder::fill_buffer(self, buffer, offset, size, value);
+    }
+
+    pub fn copy_buffer_to_image(
+        &self,
+        src_buffer: BufferHandle,
+        dst_image: ImageHandle,
+        dst_layout: ImageLayout,
+        regions: &[BufferImageCopy],
+    ) {
+        ImmediateEncoder::copy_buffer_to_image(self, src_buffer, dst_image, dst_layout, regions);
+    }
+
+    pub fn bind_compute_pipeline(&self, pipeline: PipelineHandle) {
+        ImmediateEncoder::bind_compute_pipeline(self, pipeline);
+    }
+
+    pub fn bind_compute_descriptors(&self, layout: PipelineLayoutHandle, set: DescriptorSetHandle) {
+        ImmediateEncoder::bind_compute_descriptors(self, layout, set);
+    }
+
+    pub fn push_constants<T: bytemuck::Pod>(
+        &self,
+        layout: PipelineLayoutHandle,
+        stages: ShaderStage,
+        offset: u32,
+        data: &T,
+    ) {
+        ImmediateEncoder::push_constants(self, layout, stages, offset, data);
+    }
+
+    pub fn push_constants_bytes(
+        &self,
+        layout: PipelineLayoutHandle,
+        stages: ShaderStage,
+        offset: u32,
+        bytes: &[u8],
+    ) {
+        ImmediateEncoder::push_constants_bytes(self, layout, stages, offset, bytes);
+    }
+
+    pub fn dispatch(&self, x: u32, y: u32, z: u32) {
+        ImmediateEncoder::dispatch(self, x, y, z);
+    }
+}
+
+impl ImmediateEncoder for VulkanImmediateEncoder<'_> {
+    fn pipeline_barrier(&self, plan: &BarrierPlan) {
+        if plan.is_empty() {
+            return;
+        }
+        let (memory, images, buffers) = build_vk_barriers(plan);
+        let dep = vk::DependencyInfo::default()
+            .memory_barriers(&memory)
+            .image_memory_barriers(&images)
+            .buffer_memory_barriers(&buffers);
+        unsafe { self.device.cmd_pipeline_barrier2(self.cmd, &dep) };
+    }
+
+    fn copy_buffer(&self, src: BufferHandle, dst: BufferHandle, regions: &[BufferCopy]) {
+        let vk_regions: Vec<vk::BufferCopy> = regions
+            .iter()
+            .map(|r| vk::BufferCopy {
+                src_offset: r.src_offset,
+                dst_offset: r.dst_offset,
+                size: r.size,
+            })
+            .collect();
         unsafe {
-            mesh_fn.cmd_draw_mesh_tasks_indirect(self.cmd, buffer, offset, draw_count, stride);
+            self.device
+                .cmd_copy_buffer(self.cmd, vk_buffer(src), vk_buffer(dst), &vk_regions);
         }
     }
 
-    pub fn finish(self) -> Result<vk::CommandBuffer> {
-        unsafe { self.device.end_command_buffer(self.cmd)? };
-        Ok(self.cmd)
-    }
-}
-
-/// RDG-computed per-subresource image barrier translated by RHI Thread into `vkCmdPipelineBarrier2`.
-#[derive(Clone, Copy, Debug)]
-pub struct ImageBarrierDesc {
-    pub image: vk::Image,
-    pub aspect: vk::ImageAspectFlags,
-    pub base_mip: u32,
-    pub mip_count: u32,
-    pub base_layer: u32,
-    pub layer_count: u32,
-    pub src_stage: vk::PipelineStageFlags2,
-    pub src_access: vk::AccessFlags2,
-    pub dst_stage: vk::PipelineStageFlags2,
-    pub dst_access: vk::AccessFlags2,
-    pub old_layout: vk::ImageLayout,
-    pub new_layout: vk::ImageLayout,
-}
-
-impl ImageBarrierDesc {
-    #[allow(clippy::too_many_arguments)]
-    pub fn full_range(
-        image: vk::Image,
-        aspect: vk::ImageAspectFlags,
-        src_stage: vk::PipelineStageFlags2,
-        src_access: vk::AccessFlags2,
-        dst_stage: vk::PipelineStageFlags2,
-        dst_access: vk::AccessFlags2,
-        old_layout: vk::ImageLayout,
-        new_layout: vk::ImageLayout,
-    ) -> Self {
-        Self {
-            image,
-            aspect,
-            base_mip: 0,
-            mip_count: vk::REMAINING_MIP_LEVELS,
-            base_layer: 0,
-            layer_count: vk::REMAINING_ARRAY_LAYERS,
-            src_stage,
-            src_access,
-            dst_stage,
-            dst_access,
-            old_layout,
-            new_layout,
+    fn fill_buffer(&self, buffer: BufferHandle, offset: u64, size: u64, value: u32) {
+        unsafe {
+            self.device
+                .cmd_fill_buffer(self.cmd, vk_buffer(buffer), offset, size, value);
         }
     }
-}
 
-/// Global memory barrier (e.g. Vulkan 1.3 `VK_IMAGE_CREATE_ALIAS_BIT` transient heap aliasing handoff).
-#[derive(Clone, Copy, Debug)]
-pub struct MemoryBarrierDesc {
-    pub src_stage: vk::PipelineStageFlags2,
-    pub src_access: vk::AccessFlags2,
-    pub dst_stage: vk::PipelineStageFlags2,
-    pub dst_access: vk::AccessFlags2,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct BufferBarrierDesc {
-    pub buffer: vk::Buffer,
-    pub offset: u64,
-    pub size: u64,
-    pub src_stage: vk::PipelineStageFlags2,
-    pub src_access: vk::AccessFlags2,
-    pub dst_stage: vk::PipelineStageFlags2,
-    pub dst_access: vk::AccessFlags2,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct BarrierPlan {
-    pub memory_barriers: Vec<MemoryBarrierDesc>,
-    pub image_barriers: Vec<ImageBarrierDesc>,
-    pub buffer_barriers: Vec<BufferBarrierDesc>,
-}
-
-impl BarrierPlan {
-    pub fn is_empty(&self) -> bool {
-        self.memory_barriers.is_empty()
-            && self.image_barriers.is_empty()
-            && self.buffer_barriers.is_empty()
+    fn copy_buffer_to_image(
+        &self,
+        src_buffer: BufferHandle,
+        dst_image: ImageHandle,
+        dst_layout: ImageLayout,
+        regions: &[BufferImageCopy],
+    ) {
+        let vk_regions: Vec<vk::BufferImageCopy> = regions
+            .iter()
+            .map(|r| {
+                vk::BufferImageCopy::default()
+                    .buffer_offset(r.buffer_offset)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk_image_aspect(r.aspect),
+                        mip_level: r.mip_level,
+                        base_array_layer: r.base_array_layer,
+                        layer_count: r.layer_count,
+                    })
+                    .image_offset(vk::Offset3D {
+                        x: r.offset.x,
+                        y: r.offset.y,
+                        z: r.offset.z,
+                    })
+                    .image_extent(vk_extent3d(r.extent))
+            })
+            .collect();
+        unsafe {
+            self.device.cmd_copy_buffer_to_image(
+                self.cmd,
+                vk_buffer(src_buffer),
+                vk_image(dst_image),
+                vk_image_layout(dst_layout),
+                &vk_regions,
+            );
+        }
     }
-}
 
-/// Target hardware execution queue for an RDG-scheduled submission batch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RhiQueueKind {
-    Graphics,
-    AsyncCompute,
-}
+    fn bind_compute_pipeline(&self, pipeline: PipelineHandle) {
+        unsafe {
+            self.device.cmd_bind_pipeline(
+                self.cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                vk_pipeline(pipeline),
+            );
+        }
+    }
 
-/// RDG budget for GPU-only events per batch for Vulkan 1.3 Split Barriers (`SetEvent2`/`WaitEvents2`).
-pub const MAX_SPLIT_BARRIER_EVENTS: usize = 32;
+    fn bind_compute_descriptors(&self, layout: PipelineLayoutHandle, set: DescriptorSetHandle) {
+        unsafe {
+            self.device.cmd_bind_descriptor_sets(
+                self.cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                vk_pipeline_layout(layout),
+                0,
+                &[vk_descriptor_set(set)],
+                &[],
+            );
+        }
+    }
 
-#[derive(Clone, Copy)]
-pub struct DynamicAttachmentDesc {
-    pub view: vk::ImageView,
-    pub layout: vk::ImageLayout,
-    pub load_op: vk::AttachmentLoadOp,
-    pub store_op: vk::AttachmentStoreOp,
-    pub clear_value: vk::ClearValue,
-}
+    fn push_constants_bytes(
+        &self,
+        layout: PipelineLayoutHandle,
+        stages: ShaderStage,
+        offset: u32,
+        bytes: &[u8],
+    ) {
+        unsafe {
+            self.device.cmd_push_constants(
+                self.cmd,
+                vk_pipeline_layout(layout),
+                vk_shader_stage(stages),
+                offset,
+                bytes,
+            );
+        }
+    }
 
-#[derive(Clone)]
-pub struct DynamicRenderingPassDesc {
-    pub render_area: vk::Rect2D,
-    pub color_attachments: Vec<DynamicAttachmentDesc>,
-    pub depth_attachment: Option<DynamicAttachmentDesc>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct StagingCopyCmd {
-    pub src_buffer: vk::Buffer,
-    pub src_offset: u64,
-    pub dst_buffer: vk::Buffer,
-    pub dst_offset: u64,
-    pub size: u64,
-}
-
-/// One mip/sub-rect DMA copy region inside a `StagingImageCopyCmd`.
-#[derive(Clone, Copy, Debug)]
-pub struct StagingImageRegion {
-    pub buffer_offset: u64,
-    pub mip_level: u32,
-    pub dst_offset: [i32; 3],
-    pub extent: vk::Extent3D,
-}
-
-/// Non-blocking Dedicated Transfer Queue buffer-to-image DMA copy command (full BCn mip-chains
-/// or SVT physical atlas tile patches), synchronized to Graphics via `transfer_timeline`!
-#[derive(Clone, Debug)]
-pub struct StagingImageCopyCmd {
-    pub src_buffer: vk::Buffer,
-    pub dst_image: vk::Image,
-    pub mip_levels: u32,
-    /// `UNDEFINED` for fresh textures, `SHADER_READ_ONLY_OPTIMAL` for persistent SVT atlas patches.
-    pub old_layout: vk::ImageLayout,
-    pub regions: Vec<StagingImageRegion>,
-}
-
-/// A provider records compute work on the RHI thread. Implementations may
-/// change bind state, but must restore the declared layouts and cannot submit.
-pub trait ExternalKernel: Send + Sync {
-    /// # Safety
-    /// The graph must keep every declared resource alive in its stated
-    /// layout. The command buffer must be a recording graphics primary.
-    unsafe fn record(&self, cmd: vk::CommandBuffer) -> anyhow::Result<()>;
-}
-
-/// A failed evaluation must still produce a valid image for later passes.
-pub struct ExternalDispatch {
-    pub kernel: Box<dyn ExternalKernel>,
-    pub fallback_pipeline: vk::Pipeline,
-    pub fallback_push: Vec<u8>,
-    pub groups: [u32; 3],
+    fn dispatch(&self, x: u32, y: u32, z: u32) {
+        unsafe { self.device.cmd_dispatch(self.cmd, x, y, z) };
+    }
 }
 
 pub enum CompiledPassSubmit {
     External {
         name: &'static str,
         barriers: BarrierPlan,
-        images: Vec<(vk::Image, vk::ImageView, bool)>,
+        images: Vec<(ImageHandle, ImageViewHandle, bool)>,
         dispatch: ExternalDispatch,
     },
     Acceleration {
@@ -412,19 +550,19 @@ pub enum CompiledPassSubmit {
         build: crate::mega::AccelerationBuild,
     },
     /// Dynamic Rendering pass whose draws were recorded in parallel by Task Workers
-    /// into Vulkan Secondary Command Buffers and stitched via `vkCmdExecuteCommands`.
+    /// into Secondary Command Buffers and stitched via `vkCmdExecuteCommands`.
     GraphicsSecondary {
         // Preserve all logical names when RDG folds draws into one rendering scope.
         name: std::borrow::Cow<'static, str>,
         barriers: BarrierPlan,
         rendering: DynamicRenderingPassDesc,
-        secondary_cmds: Vec<vk::CommandBuffer>,
+        secondary_cmds: Vec<CommandBufferHandle>,
     },
     /// Compute pass executed directly on Primary Command Buffer (Bindless + Push Constants).
     ComputeDispatch {
         name: &'static str,
         barriers: BarrierPlan,
-        pipeline: vk::Pipeline,
+        pipeline: PipelineHandle,
         push_constants: Vec<u8>,
         groups: [u32; 3],
     },
@@ -432,19 +570,19 @@ pub enum CompiledPassSubmit {
     ComputeDispatchIndirect {
         name: &'static str,
         barriers: BarrierPlan,
-        pipeline: vk::Pipeline,
+        pipeline: PipelineHandle,
         push_constants: Vec<u8>,
-        args_buffer: vk::Buffer,
-        args_offset: vk::DeviceSize,
+        args_buffer: BufferHandle,
+        args_offset: DeviceSize,
     },
     /// Image-to-buffer copy (used for offscreen video capture / GPU feedback readback).
     CopyImageToBuffer {
         name: &'static str,
         barriers: BarrierPlan,
-        src_image: vk::Image,
-        src_layout: vk::ImageLayout,
-        dst_buffer: vk::Buffer,
-        extent: vk::Extent3D,
+        src_image: ImageHandle,
+        src_layout: ImageLayout,
+        dst_buffer: BufferHandle,
+        extent: Extent3D,
     },
     /// Standalone transition / synchronization barrier (e.g. before swapchain present).
     BarrierOnly {
@@ -455,24 +593,24 @@ pub enum CompiledPassSubmit {
     FillBuffer {
         name: &'static str,
         barriers: BarrierPlan,
-        buffer: vk::Buffer,
+        buffer: BufferHandle,
         value: u32,
     },
     /// GPU-side buffer-to-buffer DMA copy (`vkCmdCopyBuffer`) for zero-stall `GpuOnly -> GpuToCpu` readback.
     CopyBuffer {
         name: &'static str,
         barriers: BarrierPlan,
-        src: vk::Buffer,
-        dst: vk::Buffer,
-        size: vk::DeviceSize,
+        src: BufferHandle,
+        dst: BufferHandle,
+        size: DeviceSize,
     },
-    /// Vulkan 1.3 Split Barrier begin (`vkCmdSetEvent2`, GPU-only `VkEvent`) placed at Producer Epilogue!
+    /// Split Barrier begin (`vkCmdSetEvent2`, GPU-only `VkEvent`) placed at Producer Epilogue.
     SetSplitEvent {
         name: &'static str,
         event_idx: u32,
         barriers: BarrierPlan,
     },
-    /// Vulkan 1.3 Split Barrier end (`vkCmdWaitEvents2`, GPU-only `VkEvent`) placed at Consumer Prologue!
+    /// Split Barrier end (`vkCmdWaitEvents2`, GPU-only `VkEvent`) placed at Consumer Prologue.
     WaitSplitEvent {
         name: &'static str,
         event_idx: u32,
@@ -484,11 +622,11 @@ pub enum CompiledPassSubmit {
 pub struct RhiSubmitBatch {
     pub queue: RhiQueueKind,
     pub passes: Vec<CompiledPassSubmit>,
-    /// `(batch_index, wait_stage)` on the opposite hardware queue that this batch must wait for!
-    pub wait_batches: Vec<(usize, vk::PipelineStageFlags2)>,
+    /// `(batch_index, wait_stage)` on the opposite hardware queue that this batch must wait for.
+    pub wait_batches: Vec<(usize, StageFlags)>,
     /// True when a later batch on the opposite queue depends on this batch's timeline signal.
     pub needs_signal: bool,
-    /// Number of Vulkan 1.3 GPU-only split barrier events (`0..MAX_SPLIT_BARRIER_EVENTS`) used in this batch.
+    /// Number of GPU-only split barrier events (`0..MAX_SPLIT_BARRIER_EVENTS`) used in this batch.
     pub used_split_events: u32,
 }
 
@@ -500,8 +638,8 @@ pub struct RhiFramePacket {
     pub image_copies: Vec<StagingImageCopyCmd>,
     /// Multi-queue RDG Fork/Join submission batches (`Graphics` || `AsyncCompute`).
     pub batches: Vec<RhiSubmitBatch>,
-    /// Optional LDR image (`TRANSFER_SRC_OPTIMAL`) to blit into the active `VulkanSwapchain` and present.
-    pub present_blit_src: Option<(vk::Image, vk::Extent2D)>,
+    /// Optional LDR image (`TransferSrcOptimal`) to blit into the active `VulkanSwapchain` and present.
+    pub present_blit_src: Option<(ImageHandle, Extent2D)>,
 }
 
 impl RhiFramePacket {
@@ -543,7 +681,7 @@ impl RhiFramePacket {
                         );
                         anyhow::ensure!(
                             images.iter().any(|(_, _, write)| *write)
-                                && dispatch.fallback_pipeline != vk::Pipeline::null()
+                                && !dispatch.fallback_pipeline.is_null()
                                 && !dispatch.groups.contains(&0),
                             "{name} needs a declared output and a valid fallback dispatch"
                         );
@@ -584,7 +722,7 @@ impl RhiFramePacket {
                 .last_mut()
                 .unwrap()
                 .wait_batches
-                .push((i, vk::PipelineStageFlags2::ALL_COMMANDS));
+                .push((i, StageFlags::ALL_COMMANDS));
         }
         Ok(())
     }
@@ -620,16 +758,15 @@ mod tests {
         assert!(packet.batches[0].needs_signal);
         assert_eq!(
             packet.batches[1].wait_batches,
-            [(0, vk::PipelineStageFlags2::ALL_COMMANDS)]
+            [(0, StageFlags::ALL_COMMANDS)]
         );
     }
 
     #[test]
     fn external_evaluation_requires_a_graphics_primary_and_fallback() {
-        use ash::vk::Handle;
         struct Kernel;
         impl ExternalKernel for Kernel {
-            unsafe fn record(&self, _: vk::CommandBuffer) -> anyhow::Result<()> {
+            unsafe fn record(&self, _: CommandBufferHandle) -> anyhow::Result<()> {
                 unreachable!("submission validation must not invoke a provider")
             }
         }
@@ -637,10 +774,14 @@ mod tests {
         let pass = |write, groups| CompiledPassSubmit::External {
             name: "Provider",
             barriers: BarrierPlan::default(),
-            images: vec![(vk::Image::from_raw(1), vk::ImageView::from_raw(2), write)],
+            images: vec![(
+                ImageHandle::from_raw(1),
+                ImageViewHandle::from_raw(2),
+                write,
+            )],
             dispatch: ExternalDispatch {
                 kernel: Box::new(Kernel),
-                fallback_pipeline: vk::Pipeline::from_raw(3),
+                fallback_pipeline: PipelineHandle::from_raw(3),
                 fallback_push: vec![],
                 groups,
             },
@@ -660,9 +801,7 @@ mod tests {
     fn rejects_invalid_dependencies_and_events() {
         let mut packet = compute_packet();
         let batch = &mut packet.batches[0];
-        batch
-            .wait_batches
-            .push((0, vk::PipelineStageFlags2::ALL_COMMANDS));
+        batch.wait_batches.push((0, StageFlags::ALL_COMMANDS));
         assert!(packet.prepare_submission().is_err());
         let batch = &mut packet.batches[0];
         batch.wait_batches.clear();

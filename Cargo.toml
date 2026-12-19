@@ -10,7 +10,9 @@ members = [
     "crates/engine-mover",
     "crates/engine-uaf",
     "crates/engine-telemetry",
+    "crates/engine-rhi",
     "crates/engine-rhi-vulkan",
+    "crates/engine-shader-build",
     "crates/engine-render-core",
     "crates/render-geometry",
     "crates/render-material",
@@ -53,6 +55,7 @@ raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.10"
+tempfile = "3"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
@@ -72,7 +75,9 @@ engine-physics = { path = "crates/engine-physics" }
 engine-mover = { path = "crates/engine-mover" }
 engine-uaf = { path = "crates/engine-uaf" }
 engine-telemetry = { path = "crates/engine-telemetry" }
+engine-rhi = { path = "crates/engine-rhi" }
 engine-rhi-vulkan = { path = "crates/engine-rhi-vulkan" }
+engine-shader-build = { path = "crates/engine-shader-build" }
 engine-render-core = { path = "crates/engine-render-core" }
 render-geometry = { path = "crates/render-geometry" }
 render-material = { path = "crates/render-material" }
@@ -81,6 +86,7 @@ render-lighting = { path = "crates/render-lighting" }
 render-denoise = { path = "crates/render-denoise" }
 render-effects = { path = "crates/render-effects" }
 render-post = { path = "crates/render-post" }
+render-ngx = { path = "crates/render-ngx" }
 engine-ui = { path = "crates/engine-ui" }
 engine-runtime = { path = "crates/engine-runtime" }
 

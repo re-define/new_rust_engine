@@ -13,13 +13,16 @@ use reads::TileReads;
 
 use crate::paging::{PageBudgets, PageLru};
 use anyhow::Result;
-use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use engine_assets::{
     AssetRegistry, CompressedFormat, CompressedTexture, SVT_TILE_INNER, SVT_TILE_STRIDE,
     SvtMipDesc, SvtTiledData, TextureAsset, TextureUsage, load_or_compress_texture,
 };
 use engine_core::{AssetHandle, AssetId};
+use engine_rhi::{
+    AccessFlags, BarrierPlan, BufferImageCopy, BufferUsage, Extent3D, Format, ImageAspect,
+    ImageBarrierDesc, ImageHandle, ImageLayout, ImageUsage, StageFlags,
+};
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, PageLease, StagingCopyCmd,
     StagingImageCopyCmd, StagingImageRegion, StagingRingBuffer, VulkanDevice,
@@ -179,7 +182,7 @@ impl SvtPhysicalPool {
         bindless: &BindlessHeap,
         name: &str,
         tiles_per_row: u32,
-        vk_format: vk::Format,
+        vk_format: Format,
     ) -> Result<Self> {
         let dim = tiles_per_row * SVT_TILE_STRIDE;
         let capacity = tiles_per_row * tiles_per_row;
@@ -190,37 +193,32 @@ impl SvtPhysicalPool {
             dim,
             dim,
             vk_format,
-            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-            vk::ImageAspectFlags::COLOR,
+            ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
+            ImageAspect::COLOR,
             1,
         )?;
-        device.immediate_submit(|cmd| {
-            let b = [vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                .dst_stage_mask(
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                )
-                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .image(atlas.handle)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
+        device.immediate_submit(|enc| {
+            let plan = BarrierPlan {
+                image_barriers: vec![ImageBarrierDesc {
+                    image: atlas.handle,
+                    aspect: ImageAspect::COLOR,
+                    base_mip: 0,
+                    mip_count: 1,
+                    base_layer: 0,
                     layer_count: 1,
-                })];
-            unsafe {
-                device.device.cmd_pipeline_barrier2(
-                    cmd,
-                    &vk::DependencyInfo::default().image_memory_barriers(&b),
-                );
-            }
+                    src_stage: StageFlags::TOP_OF_PIPE,
+                    src_access: AccessFlags::NONE,
+                    dst_stage: StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
+                    dst_access: AccessFlags::SHADER_SAMPLED_READ,
+                    old_layout: ImageLayout::Undefined,
+                    new_layout: ImageLayout::ShaderReadOnlyOptimal,
+                }],
+                ..Default::default()
+            };
+            enc.pipeline_barrier(&plan);
         })?;
         let atlas_slot =
-            bindless.register_sampled_image(atlas.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            bindless.register_sampled_image(atlas.view, ImageLayout::ShaderReadOnlyOptimal);
         let mut free_tiles = Vec::with_capacity(capacity as usize);
         for t in (0..capacity).rev() {
             free_tiles.push(t);
@@ -344,7 +342,7 @@ struct VirtualTextureEntry {
 struct PendingDirectUpload {
     vt_id: u32,
     target_slot: u32,
-    image: vk::Image,
+    image: ImageHandle,
     target_flags: u32,
     compressed: CompressedTexture,
 }
@@ -411,7 +409,7 @@ impl VirtualTextureSystem {
             MemoryClass::Texture,
             "VirtualTextureDescTable_GpuOnly",
             table_bytes,
-            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
+            BufferUsage::TRANSFER_DST | BufferUsage::STORAGE_BUFFER,
             MemoryLocation::GpuOnly,
         )?;
         let pt_bytes = (Self::SVT_PAGE_TABLE_CAPACITY * std::mem::size_of::<u32>()) as u64;
@@ -420,18 +418,14 @@ impl VirtualTextureSystem {
             MemoryClass::TexturePool,
             "SvtPageTable_GpuOnly",
             pt_bytes,
-            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
+            BufferUsage::TRANSFER_DST | BufferUsage::STORAGE_BUFFER,
             MemoryLocation::GpuOnly,
         )?;
 
         // Zero-init tables cleanly on GPU at startup
-        device.immediate_submit(|cmd| unsafe {
-            device
-                .device
-                .cmd_fill_buffer(cmd, vt_table_buf.handle, 0, table_bytes, 0xFFFF_FFFF);
-            device
-                .device
-                .cmd_fill_buffer(cmd, svt_page_table_buf.handle, 0, pt_bytes, 0);
+        device.immediate_submit(|enc| {
+            enc.fill_buffer(vt_table_buf.handle, 0, table_bytes, 0xFFFF_FFFF);
+            enc.fill_buffer(svt_page_table_buf.handle, 0, pt_bytes, 0);
         })?;
 
         let bc = device.supports_bc_compression;
@@ -441,16 +435,12 @@ impl VirtualTextureSystem {
                 &bindless,
                 name,
                 28,
-                if bc {
-                    format
-                } else {
-                    vk::Format::R8G8B8A8_UNORM
-                },
+                if bc { format } else { Format::R8G8B8A8Unorm },
             )
         };
-        let pool_color = pool("SvtPool_ColorSrgb", vk::Format::BC7_SRGB_BLOCK)?;
-        let pool_normal = pool("SvtPool_NormalBc5", vk::Format::BC5_UNORM_BLOCK)?;
-        let pool_linear = pool("SvtPool_LinearUnorm", vk::Format::BC7_UNORM_BLOCK)?;
+        let pool_color = pool("SvtPool_ColorSrgb", Format::Bc7SrgbBlock)?;
+        let pool_normal = pool("SvtPool_NormalBc5", Format::Bc5UnormBlock)?;
+        let pool_linear = pool("SvtPool_LinearUnorm", Format::Bc7UnormBlock)?;
         let total_cap = pool_color.capacity + pool_normal.capacity + pool_linear.capacity;
 
         let (placeholder_white, placeholder_white_slot) = create_1x1_placeholder(
@@ -734,10 +724,10 @@ impl VirtualTextureSystem {
 
         // Direct small texture (`<= 128×128` or `LutPalette`) uploaded via Transfer Queue DMA!
         let vk_format = match compressed.format {
-            CompressedFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
-            CompressedFormat::Bc7Srgb => vk::Format::BC7_SRGB_BLOCK,
-            CompressedFormat::Bc7Unorm => vk::Format::BC7_UNORM_BLOCK,
-            CompressedFormat::Bc5Unorm => vk::Format::BC5_UNORM_BLOCK,
+            CompressedFormat::Rgba8Unorm => Format::R8G8B8A8Unorm,
+            CompressedFormat::Bc7Srgb => Format::Bc7SrgbBlock,
+            CompressedFormat::Bc7Unorm => Format::Bc7UnormBlock,
+            CompressedFormat::Bc5Unorm => Format::Bc5UnormBlock,
         };
         let mip_levels = compressed.mips.len().max(1) as u32;
         let img = GpuImage::new_2d(
@@ -747,13 +737,13 @@ impl VirtualTextureSystem {
             compressed.width,
             compressed.height,
             vk_format,
-            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-            vk::ImageAspectFlags::COLOR,
+            ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
+            ImageAspect::COLOR,
             mip_levels,
         )?;
         let target_slot = self
             .bindless
-            .register_sampled_image(img.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            .register_sampled_image(img.view, ImageLayout::ShaderReadOnlyOptimal);
         let placeholder_slot = match usage {
             TextureUsage::NormalMap => self.placeholder_normal_slot,
             TextureUsage::LinearData => self.placeholder_orm_slot,
@@ -969,7 +959,7 @@ fn create_1x1_placeholder(
         MemoryClass::Upload,
         "Stage1x1",
         16,
-        vk::BufferUsageFlags::TRANSFER_SRC,
+        BufferUsage::TRANSFER_SRC,
         MemoryLocation::CpuToGpu,
     )?;
     stage.write_mapped(0, &rgba)?;
@@ -979,74 +969,54 @@ fn create_1x1_placeholder(
         name,
         1,
         1,
-        vk::Format::R8G8B8A8_UNORM,
-        vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-        vk::ImageAspectFlags::COLOR,
+        Format::R8G8B8A8Unorm,
+        ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
+        ImageAspect::COLOR,
         1,
     )?;
-    device.immediate_submit(|cmd| {
-        let b1 = [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .image(img.handle)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
+    device.immediate_submit(|enc| {
+        enc.pipeline_barrier(&BarrierPlan {
+            image_barriers: vec![ImageBarrierDesc {
+                image: img.handle,
+                aspect: ImageAspect::COLOR,
+                base_mip: 0,
+                mip_count: 1,
+                base_layer: 0,
                 layer_count: 1,
-            })];
-        let reg = [vk::BufferImageCopy::default()
-            .image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
+                src_stage: StageFlags::TOP_OF_PIPE,
+                src_access: AccessFlags::NONE,
+                dst_stage: StageFlags::COPY,
+                dst_access: AccessFlags::TRANSFER_WRITE,
+                old_layout: ImageLayout::Undefined,
+                new_layout: ImageLayout::TransferDstOptimal,
+            }],
+            ..Default::default()
+        });
+        enc.copy_buffer_to_image(
+            stage.handle,
+            img.handle,
+            ImageLayout::TransferDstOptimal,
+            &[BufferImageCopy::color_2d(0, 1, 1)],
+        );
+        enc.pipeline_barrier(&BarrierPlan {
+            image_barriers: vec![ImageBarrierDesc {
+                image: img.handle,
+                aspect: ImageAspect::COLOR,
+                base_mip: 0,
+                mip_count: 1,
+                base_layer: 0,
                 layer_count: 1,
-            })
-            .image_extent(vk::Extent3D {
-                width: 1,
-                height: 1,
-                depth: 1,
-            })];
-        let b2 = [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COPY)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(
-                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            )
-            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image(img.handle)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            })];
-        unsafe {
-            device.device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&b1),
-            );
-            device.device.cmd_copy_buffer_to_image(
-                cmd,
-                stage.handle,
-                img.handle,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &reg,
-            );
-            device.device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&b2),
-            );
-        }
+                src_stage: StageFlags::COPY,
+                src_access: AccessFlags::TRANSFER_WRITE,
+                dst_stage: StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
+                dst_access: AccessFlags::SHADER_SAMPLED_READ,
+                old_layout: ImageLayout::TransferDstOptimal,
+                new_layout: ImageLayout::ShaderReadOnlyOptimal,
+            }],
+            ..Default::default()
+        });
     })?;
-    let slot = bindless.register_sampled_image(img.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    let slot = bindless.register_sampled_image(img.view, ImageLayout::ShaderReadOnlyOptimal);
     Ok((img, slot))
 }
 

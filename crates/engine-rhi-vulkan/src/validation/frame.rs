@@ -2,6 +2,7 @@ use super::{Access, ImageInfo, Key, Registry, ResourceValidation};
 use crate::{CompiledPassSubmit, RhiFramePacket};
 use anyhow::{Context, Result, ensure};
 use ash::vk::{self, Handle};
+use engine_rhi::{BufferHandle, DescriptorSetHandle, ImageHandle, ImageLayout, ImageViewHandle};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -38,14 +39,14 @@ struct Usage {
 pub struct ResourceFrame {
     registry: Arc<Mutex<Registry>>,
     frame: u64,
-    set: vk::DescriptorSet,
+    set: DescriptorSetHandle,
     expected: HashMap<Key, u64>,
     image_children: HashMap<u64, Vec<Key>>,
     alias_heaps: HashMap<u32, u64>,
     uses: HashMap<u64, Usage>,
 }
 impl ResourceValidation {
-    pub fn frame(&self, frame: u64, set: vk::DescriptorSet) -> Option<Box<ResourceFrame>> {
+    pub fn frame(&self, frame: u64, set: DescriptorSetHandle) -> Option<Box<ResourceFrame>> {
         Some(Box::new(ResourceFrame {
             registry: self.0.clone()?,
             frame,
@@ -63,7 +64,7 @@ impl ResourceValidation {
         let mut frame = packet
             .resources
             .take()
-            .or_else(|| self.frame(packet.frame_index, vk::DescriptorSet::null()))
+            .or_else(|| self.frame(packet.frame_index, DescriptorSetHandle::null()))
             .unwrap();
         let result = if Arc::ptr_eq(registry, &frame.registry) && frame.frame == packet.frame_index
         {
@@ -84,7 +85,7 @@ impl ResourceFrame {
     pub fn record_rejection(&self, error: &anyhow::Error) {
         self.registry.lock().unwrap().reject(self.frame, error);
     }
-    fn image_info(&self, image: vk::Image) -> Result<ImageInfo> {
+    fn image_info(&self, image: ImageHandle) -> Result<ImageInfo> {
         let id = self.expected[&Key::Image(image.as_raw())];
         self.registry
             .lock()
@@ -94,7 +95,7 @@ impl ResourceFrame {
             .and_then(|v| v.image)
             .with_context(|| format!("image #{id} missing copy layout"))
     }
-    pub fn import_buffer(&mut self, buffer: vk::Buffer) {
+    pub fn import_buffer(&mut self, buffer: BufferHandle) {
         let k = Key::Buffer(buffer.as_raw());
         let r = self.registry.lock().unwrap();
         self.expected
@@ -103,8 +104,8 @@ impl ResourceFrame {
     }
     pub fn import_image(
         &mut self,
-        image: vk::Image,
-        view: vk::ImageView,
+        image: ImageHandle,
+        view: ImageViewHandle,
         alias: Option<(u32, Range<u64>)>,
     ) {
         let mut r = self.registry.lock().unwrap();
@@ -155,7 +156,7 @@ impl ResourceFrame {
             ));
         }
     }
-    pub fn image_slot(&mut self, image: vk::Image, binding: u32, slot: u32) {
+    pub fn image_slot(&mut self, image: ImageHandle, binding: u32, slot: u32) {
         if slot == u32::MAX {
             return;
         }
@@ -226,11 +227,11 @@ impl ResourceFrame {
         }
         Ok(id)
     }
-    pub fn buffer(&mut self, handle: vk::Buffer, site: ResourceSite, write: bool) -> Result<()> {
+    pub fn buffer(&mut self, handle: BufferHandle, site: ResourceSite, write: bool) -> Result<()> {
         self.touch(Key::Buffer(handle.as_raw()), site, write)
             .map(|_| ())
     }
-    pub fn image(&mut self, handle: vk::Image, site: ResourceSite, write: bool) -> Result<()> {
+    pub fn image(&mut self, handle: ImageHandle, site: ResourceSite, write: bool) -> Result<()> {
         let id = self.touch(Key::Image(handle.as_raw()), site, write)?;
         if let Some(children) = self.image_children.remove(&id) {
             for &child in &children {
@@ -311,7 +312,7 @@ impl ResourceFrame {
             )?;
         }
         for c in &packet.image_copies {
-            let queue = if c.old_layout == vk::ImageLayout::UNDEFINED {
+            let queue = if c.old_layout == ImageLayout::Undefined {
                 "Transfer"
             } else {
                 "Graphics"

@@ -5,5 +5,5 @@
 pub mod studio;
 pub mod viewport;
 
-pub use studio::{StudioView, launch_gpui_studio};
+pub use studio::{PanelId, StudioPanel, StudioView, launch_gpui_studio};
 pub use viewport::{ViewportSurface, create_viewport_surface};

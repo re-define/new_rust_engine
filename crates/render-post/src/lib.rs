@@ -1,4 +1,5 @@
 //! HDR reconstruction, exposure metering, bloom, and final display mapping.
+mod pipelines;
 mod reconstruct;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
@@ -164,7 +165,7 @@ pub fn add_post_systems(g: &mut RenderSystemGraph) {
 
 impl RenderSystem for PostStage {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        let levels = env.gpu_scene.targets.bloom_pyramid.mip_levels as usize;
+        let levels = env.gpu_scene.targets.bloom_mip_levels() as usize;
         match *self {
             Self::Adapt | Self::Histogram => env.config.options.exposure.automatic(),
             Self::BloomDown(i) => i < levels,
@@ -201,11 +202,15 @@ impl RenderSystem for PostStage {
         };
 
         let cam_bda = env.frame_buffers().camera_buf.device_address;
-        let exp_bda = if env.config.options.exposure.automatic() {
-            env.gpu_scene.exposure_buf.device_address
+        let exposure_state = if env.config.options.exposure.automatic() {
+            Some(engine_render_core::ExposureState::get(env.gpu_scene)?)
         } else {
-            0
+            None
         };
+        let exp_bda = exposure_state
+            .as_ref()
+            .map_or(0, |e| e.buffer.device_address);
+        let pipes = pipelines::PostPipelines::get(env)?;
         let output = env.gpu_scene.targets.display_extent();
         let (w, h) = (output.width, output.height);
 
@@ -240,7 +245,7 @@ impl RenderSystem for PostStage {
                         (hist_next, RdgUsage::ComputeStorageWrite),
                     ],
                     GpuCommand::compute(
-                        env.gpu_scene.pipelines.post_taa_aces,
+                        pipes.post_taa_aces,
                         &taa_pc,
                         [w.div_ceil(8), h.div_ceil(8), 1],
                     ),
@@ -248,7 +253,13 @@ impl RenderSystem for PostStage {
                 );
             }
             Histogram | Adapt => {
-                let exp_buf = rdg.track_buffer(env.gpu_scene.exposure_buf.handle);
+                let exp_buf = rdg.track_buffer(
+                    exposure_state
+                        .as_ref()
+                        .expect("automatic exposure active")
+                        .buffer
+                        .handle,
+                );
                 let exp_pc = ExposurePush {
                     camera_bda: cam_bda,
                     exposure_bda: exp_bda,
@@ -265,7 +276,7 @@ impl RenderSystem for PostStage {
                         vec![RdgImageAccess::all(hist_next, RdgUsage::ShaderSampledRead)],
                         vec![(exp_buf, RdgBufferUsage::ComputeStorageReadWrite)],
                         GpuCommand::compute(
-                            env.gpu_scene.pipelines.auto_exposure_hist,
+                            pipes.auto_exposure_hist,
                             &exp_pc,
                             [w.div_ceil(32), h.div_ceil(32), 1],
                         ),
@@ -277,11 +288,7 @@ impl RenderSystem for PostStage {
                         RdgQueue::Graphics,
                         vec![],
                         vec![(exp_buf, RdgBufferUsage::ComputeStorageReadWrite)],
-                        GpuCommand::compute(
-                            env.gpu_scene.pipelines.auto_exposure_adapt,
-                            &exp_pc,
-                            [1, 1, 1],
-                        ),
+                        GpuCommand::compute(pipes.auto_exposure_adapt, &exp_pc, [1, 1, 1]),
                         false,
                     );
 
@@ -308,7 +315,7 @@ impl RenderSystem for PostStage {
                     ],
                     vec![],
                     GpuCommand::compute(
-                        env.gpu_scene.pipelines.bloom_prefilter,
+                        pipes.bloom_prefilter,
                         &pre_pc,
                         [m0_w.div_ceil(8), m0_h.div_ceil(8), 1],
                     ),
@@ -340,7 +347,7 @@ impl RenderSystem for PostStage {
                     ],
                     vec![],
                     GpuCommand::compute(
-                        env.gpu_scene.pipelines.bloom_down,
+                        pipes.bloom_down,
                         &down_pc,
                         [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
                     ),
@@ -377,7 +384,7 @@ impl RenderSystem for PostStage {
                     ],
                     vec![],
                     GpuCommand::compute(
-                        env.gpu_scene.pipelines.bloom_up,
+                        pipes.bloom_up,
                         &up_pc,
                         [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
                     ),
@@ -385,9 +392,9 @@ impl RenderSystem for PostStage {
                 );
             }
             Tonemap => {
-                let exposure = if exp_bda != 0 {
+                let exposure = if let Some(exp) = &exposure_state {
                     vec![(
-                        rdg.track_buffer(env.gpu_scene.exposure_buf.handle),
+                        rdg.track_buffer(exp.buffer.handle),
                         RdgBufferUsage::ComputeStorageRead,
                     )]
                 } else {
@@ -421,7 +428,7 @@ impl RenderSystem for PostStage {
                     ],
                     exposure,
                     GpuCommand::compute(
-                        env.gpu_scene.pipelines.post_tonemap,
+                        pipes.post_tonemap,
                         &tm_pc,
                         [w.div_ceil(8), h.div_ceil(8), 1],
                     ),

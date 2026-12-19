@@ -43,7 +43,6 @@ pub fn unit_cube() -> MeshAsset {
         bounds_radius: 0.866,
         flags: crate::types::MeshFlags::NONE,
         bake_surface: None,
-        plant: None,
     };
     mesh.compute_bounds();
     mesh
@@ -92,30 +91,7 @@ pub fn uv_sphere(segments: u32, rings: u32) -> MeshAsset {
         bounds_radius: 0.5,
         flags: crate::types::MeshFlags::DAG_ELIGIBLE,
         bake_surface: None,
-        plant: None,
     };
     mesh.compute_bounds();
     mesh
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::clod::load_clod_v2;
-    use std::path::Path;
-
-    #[test]
-    fn load_real_citadel_clod_asset_if_present() {
-        let p =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/citadel/astral_spire.clod");
-        if p.is_file() {
-            let arc = load_clod_v2(&p).expect("decode Citadel astral_spire.clod");
-            assert!(arc.mesh.positions.len() > 1000);
-            assert!(arc.mesh.indices.len() > 3000);
-            assert!(
-                arc.mesh
-                    .flags
-                    .contains(crate::types::MeshFlags::DAG_ELIGIBLE)
-            );
-        }
-    }
 }

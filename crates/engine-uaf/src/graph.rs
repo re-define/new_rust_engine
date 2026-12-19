@@ -5,46 +5,170 @@ use crate::{CompactPose, MotionBank, PhysicsAnimFeedback};
 use anyhow::{Context, Result, ensure};
 use engine_core::motion::TraversalKind;
 use glam::{Quat, Vec3, Vec4};
-use serde::Deserialize;
-use std::{fs, path::Path};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+use std::{fmt, fs, path::Path};
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AnimState {
-    #[default]
-    Idle,
-    Walk,
-    Run,
-    Jump,
-    DoubleJump,
-    Fall,
-    Vault,
-    Land,
-    Mantle,
-    Slide,
-    Dash,
-}
+/// Open animation state identifier supporting built-in locomotion presets (`0..11`)
+/// and arbitrary game/plugin custom states registered via [`AnimState::from_name`].
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct AnimState(pub u32);
 
 impl AnimState {
+    pub const IDLE: Self = Self(0);
+    pub const WALK: Self = Self(1);
+    pub const RUN: Self = Self(2);
+    pub const JUMP: Self = Self(3);
+    pub const DOUBLE_JUMP: Self = Self(4);
+    pub const FALL: Self = Self(5);
+    pub const VAULT: Self = Self(6);
+    pub const LAND: Self = Self(7);
+    pub const MANTLE: Self = Self(8);
+    pub const SLIDE: Self = Self(9);
+    pub const DASH: Self = Self(10);
+    pub const FIRST_CUSTOM: u32 = 1024;
+
     pub const ALL: [Self; 11] = [
-        Self::Idle,
-        Self::Walk,
-        Self::Run,
-        Self::Jump,
-        Self::DoubleJump,
-        Self::Fall,
-        Self::Vault,
-        Self::Land,
-        Self::Mantle,
-        Self::Slide,
-        Self::Dash,
+        Self::IDLE,
+        Self::WALK,
+        Self::RUN,
+        Self::JUMP,
+        Self::DOUBLE_JUMP,
+        Self::FALL,
+        Self::VAULT,
+        Self::LAND,
+        Self::MANTLE,
+        Self::SLIDE,
+        Self::DASH,
     ];
+
+    pub const fn id(self) -> u32 {
+        self.0
+    }
+
+    pub const fn builtin_name(self) -> Option<&'static str> {
+        match self.0 {
+            0 => Some("Idle"),
+            1 => Some("Walk"),
+            2 => Some("Run"),
+            3 => Some("Jump"),
+            4 => Some("DoubleJump"),
+            5 => Some("Fall"),
+            6 => Some("Vault"),
+            7 => Some("Land"),
+            8 => Some("Mantle"),
+            9 => Some("Slide"),
+            10 => Some("Dash"),
+            _ => None,
+        }
+    }
+
+    /// Intern or look up an animation state by name (built-in snake_case/PascalCase or custom).
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "idle" | "Idle" => return Self::IDLE,
+            "walk" | "Walk" => return Self::WALK,
+            "run" | "Run" => return Self::RUN,
+            "jump" | "Jump" => return Self::JUMP,
+            "double_jump" | "DoubleJump" => return Self::DOUBLE_JUMP,
+            "fall" | "Fall" => return Self::FALL,
+            "vault" | "Vault" => return Self::VAULT,
+            "land" | "Land" => return Self::LAND,
+            "mantle" | "Mantle" => return Self::MANTLE,
+            "slide" | "Slide" => return Self::SLIDE,
+            "dash" | "Dash" => return Self::DASH,
+            _ => {}
+        }
+        let table = custom_anim_states();
+        if let Some(&id) = table.read().unwrap().by_name.get(name) {
+            return id;
+        }
+        let mut guard = table.write().unwrap();
+        if let Some(&id) = guard.by_name.get(name) {
+            return id;
+        }
+        let id = Self(Self::FIRST_CUSTOM + guard.by_id.len() as u32);
+        guard.by_name.insert(name.to_owned(), id);
+        guard.by_id.push(name.to_owned());
+        id
+    }
+
+    pub fn name(self) -> String {
+        if let Some(builtin) = self.builtin_name() {
+            return builtin.to_owned();
+        }
+        let table = custom_anim_states().read().unwrap();
+        self.0
+            .checked_sub(Self::FIRST_CUSTOM)
+            .and_then(|idx| table.by_id.get(idx as usize).cloned())
+            .unwrap_or_else(|| format!("Custom({})", self.0))
+    }
+}
+
+struct AnimStateTable {
+    by_name: HashMap<String, AnimState>,
+    by_id: Vec<String>,
+}
+
+fn custom_anim_states() -> &'static RwLock<AnimStateTable> {
+    static TABLE: OnceLock<RwLock<AnimStateTable>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        RwLock::new(AnimStateTable {
+            by_name: HashMap::new(),
+            by_id: Vec::new(),
+        })
+    })
+}
+
+impl fmt::Debug for AnimState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name())
+    }
+}
+
+impl fmt::Display for AnimState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name())
+    }
+}
+
+impl Serialize for AnimState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let s = match *self {
+            Self::IDLE => "idle",
+            Self::WALK => "walk",
+            Self::RUN => "run",
+            Self::JUMP => "jump",
+            Self::DOUBLE_JUMP => "double_jump",
+            Self::FALL => "fall",
+            Self::VAULT => "vault",
+            Self::LAND => "land",
+            Self::MANTLE => "mantle",
+            Self::SLIDE => "slide",
+            Self::DASH => "dash",
+            other => return serializer.serialize_str(&other.name()),
+        };
+        serializer.serialize_str(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for AnimState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        if name.trim().is_empty() {
+            return Err(serde::de::Error::custom(
+                "animation state name cannot be empty",
+            ));
+        }
+        Ok(Self::from_name(&name))
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rules {
-    priority: [AnimState; AnimState::ALL.len()],
+    priority: Vec<AnimState>,
     walk_threshold: f32,
     run_threshold: f32,
     blend_s: f32,
@@ -209,10 +333,19 @@ impl AnimationGraph {
         let rules: Rules = if path.exists() {
             serde_json::from_slice(&fs::read(path)?)?
         } else {
-            use AnimState::*;
             Rules {
-                priority: [
-                    Vault, Mantle, Slide, Dash, Land, DoubleJump, Jump, Fall, Run, Walk, Idle,
+                priority: vec![
+                    AnimState::VAULT,
+                    AnimState::MANTLE,
+                    AnimState::SLIDE,
+                    AnimState::DASH,
+                    AnimState::LAND,
+                    AnimState::DOUBLE_JUMP,
+                    AnimState::JUMP,
+                    AnimState::FALL,
+                    AnimState::RUN,
+                    AnimState::WALK,
+                    AnimState::IDLE,
                 ],
                 walk_threshold: 0.12,
                 run_threshold: 1.95,
@@ -224,7 +357,7 @@ impl AnimationGraph {
             }
         };
         ensure!(
-            rules.priority.last() == Some(&AnimState::Idle)
+            rules.priority.last() == Some(&AnimState::IDLE)
                 && rules
                     .priority
                     .iter()
@@ -317,12 +450,13 @@ impl AnimationGraph {
     }
 
     fn action(&self, state: AnimState, id: Option<u64>) -> Option<&Clip> {
-        use AnimState::*;
         match state {
-            Vault | Mantle => self.variant(id?).map(|v| &v.clip),
-            Slide => self.slide.as_ref(),
-            Dash => self.dash.as_ref(),
-            Jump | DoubleJump | Fall | Land => self.jump.as_ref(),
+            AnimState::VAULT | AnimState::MANTLE => self.variant(id?).map(|v| &v.clip),
+            AnimState::SLIDE => self.slide.as_ref(),
+            AnimState::DASH => self.dash.as_ref(),
+            AnimState::JUMP | AnimState::DOUBLE_JUMP | AnimState::FALL | AnimState::LAND => {
+                self.jump.as_ref()
+            }
             _ => None,
         }
     }
@@ -357,7 +491,6 @@ impl GraphPlayer {
         dt: f32,
         last: &CompactPose,
     ) -> bool {
-        use AnimState::*;
         let rules = &bank.graph.rules;
         self.time += dt;
         let speed = signals.velocity.x.hypot(signals.velocity.z);
@@ -365,31 +498,36 @@ impl GraphPlayer {
             .priority
             .iter()
             .copied()
-            .find(|s| match s {
-                Vault => signals
+            .find(|&s| match s {
+                AnimState::VAULT => signals
                     .traversal
                     .is_some_and(|p| p.kind == TraversalKind::Vault),
-                Mantle => signals
+                AnimState::MANTLE => signals
                     .traversal
                     .is_some_and(|p| p.kind == TraversalKind::Mantle),
-                Slide => signals.slide_phase.is_some(),
-                Dash => signals.dashing,
-                Land => {
+                AnimState::SLIDE => signals.slide_phase.is_some(),
+                AnimState::DASH => signals.dashing,
+                AnimState::LAND => {
                     signals.grounded
-                        && ((signals.landed && self.state != Mantle)
-                            || self.state == Land && self.time < rules.landing_s)
+                        && ((signals.landed && self.state != AnimState::MANTLE)
+                            || self.state == AnimState::LAND && self.time < rules.landing_s)
                 }
-                DoubleJump => !signals.grounded && signals.jumps >= 2 && signals.velocity.y >= 0.,
-                Jump => !signals.grounded && signals.jumps > 0 && signals.velocity.y >= 0.,
-                Fall => !signals.grounded,
-                Run => speed >= rules.run_threshold,
-                Walk => speed >= rules.walk_threshold,
-                Idle => true,
+                AnimState::DOUBLE_JUMP => {
+                    !signals.grounded && signals.jumps >= 2 && signals.velocity.y >= 0.
+                }
+                AnimState::JUMP => {
+                    !signals.grounded && signals.jumps > 0 && signals.velocity.y >= 0.
+                }
+                AnimState::FALL => !signals.grounded,
+                AnimState::RUN => speed >= rules.run_threshold,
+                AnimState::WALK => speed >= rules.walk_threshold,
+                AnimState::IDLE => true,
+                _ => false,
             })
-            .unwrap_or(Idle);
+            .unwrap_or(AnimState::IDLE);
         let changed = next != self.state;
         if changed {
-            if next != Land || self.state != Vault {
+            if next != AnimState::LAND || self.state != AnimState::VAULT {
                 self.clip_id = signals.traversal.map(|p| p.clip_id);
             }
             self.state = next;
@@ -483,9 +621,8 @@ impl GraphPlayer {
         bank: &MotionBank,
         feedback: &PhysicsAnimFeedback,
     ) -> Option<TraversalSample> {
-        use AnimState::*;
-        let action = if self.state == Land && self.clip_id.is_some() {
-            Vault
+        let action = if self.state == AnimState::LAND && self.clip_id.is_some() {
+            AnimState::VAULT
         } else {
             self.state
         };
@@ -493,12 +630,14 @@ impl GraphPlayer {
         let apex = (c.takeoff + c.landing) * 0.5;
         let speed = feedback.velocity.y / feedback.jump_speed.max(0.01);
         let (start, end, u) = match self.state {
-            Jump | DoubleJump => (c.takeoff, apex, 1. - speed),
-            Fall => (apex, c.landing, -speed),
-            Vault | Mantle => (c.takeoff, c.landing, feedback.traversal?.phase),
-            Slide => (c.takeoff, c.landing, feedback.slide_phase?),
-            Dash => (0., c.landing, self.time * bank.fps / c.landing),
-            Land => (
+            AnimState::JUMP | AnimState::DOUBLE_JUMP => (c.takeoff, apex, 1. - speed),
+            AnimState::FALL => (apex, c.landing, -speed),
+            AnimState::VAULT | AnimState::MANTLE => {
+                (c.takeoff, c.landing, feedback.traversal?.phase)
+            }
+            AnimState::SLIDE => (c.takeoff, c.landing, feedback.slide_phase?),
+            AnimState::DASH => (0., c.landing, self.time * bank.fps / c.landing),
+            AnimState::LAND => (
                 c.landing,
                 (c.frames.len() - 1) as f32,
                 self.time / bank.graph.rules.landing_s,
@@ -538,7 +677,6 @@ impl GraphPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use AnimState::*;
 
     #[test]
     fn transition_duration_is_frozen_at_entry_and_scales_with_pose_distance() {
@@ -663,15 +801,15 @@ mod tests {
             ..Default::default()
         };
         for (expected, grounded, velocity, jumps, phase, landed) in [
-            (Idle, true, Vec3::ZERO, 0, None, false),
-            (Walk, true, Vec3::Z, 0, None, false),
-            (Run, true, Vec3::Z * 3., 0, None, false),
-            (Jump, false, Vec3::Y * 4., 1, None, false),
-            (DoubleJump, false, Vec3::Y * 4., 2, None, false),
-            (Fall, false, -Vec3::Y * 2., 2, None, false),
-            (Land, true, Vec3::Z, 0, None, true),
-            (Land, true, Vec3::Z, 0, None, false),
-            (Vault, false, Vec3::Z * 4., 0, Some(0.5), false),
+            (AnimState::IDLE, true, Vec3::ZERO, 0, None, false),
+            (AnimState::WALK, true, Vec3::Z, 0, None, false),
+            (AnimState::RUN, true, Vec3::Z * 3., 0, None, false),
+            (AnimState::JUMP, false, Vec3::Y * 4., 1, None, false),
+            (AnimState::DOUBLE_JUMP, false, Vec3::Y * 4., 2, None, false),
+            (AnimState::FALL, false, -Vec3::Y * 2., 2, None, false),
+            (AnimState::LAND, true, Vec3::Z, 0, None, true),
+            (AnimState::LAND, true, Vec3::Z, 0, None, false),
+            (AnimState::VAULT, false, Vec3::Z * 4., 0, Some(0.5), false),
         ] {
             let feedback = PhysicsAnimFeedback {
                 grounded,
@@ -690,7 +828,7 @@ mod tests {
         }
         feedback.impact_impulse = 8.;
         assert!(player.advance(&bank, &feedback, 0.12, &last));
-        assert_eq!(player.state, Vault);
+        assert_eq!(player.state, AnimState::VAULT);
         assert!(player.hit_weight > 0.);
         let before = last.clone();
         player.apply_hit(&bank, &mut last);
@@ -705,9 +843,22 @@ mod tests {
             ..Default::default()
         };
         player.advance(&bank, &feedback, 0.02, &last);
-        assert_eq!(player.state, Land);
+        assert_eq!(player.state, AnimState::LAND);
         feedback.landed = false;
         player.advance(&bank, &feedback, 1., &last);
-        assert_eq!(player.state, Idle);
+        assert_eq!(player.state, AnimState::IDLE);
+    }
+
+    #[test]
+    fn custom_anim_states_intern_and_deserialize_openly() {
+        let swim_a = AnimState::from_name("swim_underwater");
+        let swim_b: AnimState = serde_json::from_str("\"swim_underwater\"").unwrap();
+        assert_eq!(swim_a, swim_b);
+        assert_eq!(swim_a.name(), "swim_underwater");
+        assert!(swim_a.id() >= AnimState::FIRST_CUSTOM);
+        assert_eq!(
+            serde_json::from_str::<AnimState>("\"double_jump\"").unwrap(),
+            AnimState::DOUBLE_JUMP
+        );
     }
 }

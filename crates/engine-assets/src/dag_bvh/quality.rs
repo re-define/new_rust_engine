@@ -123,7 +123,7 @@ mod tests {
         let mut mesh = primitives::uv_sphere(64, 48);
         mesh.bind_bake_surface(
             &MaterialAsset {
-                shading: ShadingModel::Emitter,
+                shading: ShadingModel::EMITTER,
                 emissive: [12., 3., 1.],
                 roughness: 0.11,
                 ..Default::default()
@@ -174,7 +174,7 @@ mod tests {
         let mut mesh = primitives::unit_cube();
         mesh.bind_bake_surface(
             &MaterialAsset {
-                shading: ShadingModel::Foliage,
+                shading: ShadingModel::FOLIAGE,
                 flags: crate::MaterialFlags::VERTEX_PALETTE,
                 vertex_palette_secondary: [0.05, 0.02, 0.01],
                 base_color: [0.1, 0.7, 0.15, 1.],

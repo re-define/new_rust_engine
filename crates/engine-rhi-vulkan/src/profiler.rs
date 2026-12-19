@@ -1,7 +1,9 @@
 //! Optional GPU completion timestamps for the actual Vulkan submissions.
 //! Use one query per boundary. Never subtract clocks
 //! from two different hardware queues.
-use crate::{CompiledPassSubmit, RhiFramePacket, VulkanDevice, vk};
+use crate::{CompiledPassSubmit, RhiFramePacket, VulkanDevice};
+use ash::vk;
+use engine_rhi::StageFlags;
 use std::{
     borrow::Cow,
     collections::VecDeque,
@@ -190,7 +192,7 @@ impl TimestampSlot {
         cmd: vk::CommandBuffer,
         index: Option<usize>,
         queue: GpuQueue,
-        waits: &[(usize, vk::PipelineStageFlags2)],
+        waits: &[(usize, StageFlags)],
     ) {
         if !self.enabled() {
             return;

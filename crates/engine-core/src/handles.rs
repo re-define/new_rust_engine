@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec3, Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::any::TypeId;
 use std::hash::{Hash, Hasher};
@@ -67,18 +67,35 @@ impl EntityId {
 #[repr(transparent)]
 pub struct AssetId(pub u64);
 
+/// Standard 64-bit FNV-1a offset basis.
+pub const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+/// Standard 64-bit FNV-1a prime.
+pub const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Extend a 64-bit FNV-1a hash deterministically with additional bytes.
+#[inline]
+pub const fn fnv1a_64_extend(mut hash: u64, bytes: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+        i += 1;
+    }
+    hash
+}
+
+/// Deterministic 64-bit FNV-1a hash across runs and platforms.
+#[inline]
+pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_64_extend(FNV1A_64_OFFSET, bytes)
+}
+
 impl AssetId {
     pub const INVALID: Self = Self(0);
 
     #[inline]
     pub fn from_path(path: &str) -> Self {
-        // FNV-1a 64-bit deterministic hash across runs/platforms
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in path.as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        Self(h.max(1))
+        Self(fnv1a_64(path.as_bytes()).max(1))
     }
 
     #[inline]
@@ -142,11 +159,6 @@ impl<T: 'static> AssetHandle<T> {
     }
 
     #[inline]
-    pub fn from_path(path: &str) -> Self {
-        Self::new(AssetId::from_path(path))
-    }
-
-    #[inline]
     pub fn untyped(self) -> UntypedAssetRef {
         UntypedAssetRef {
             type_id: TypeId::of::<T>(),
@@ -168,10 +180,6 @@ pub struct UntypedAssetRef {
 }
 
 impl UntypedAssetRef {
-    pub fn of<T: 'static>(handle: AssetHandle<T>) -> Self {
-        handle.untyped()
-    }
-
     pub fn cast<T: 'static>(self) -> Option<AssetHandle<T>> {
         (self.type_id == TypeId::of::<T>()).then_some(AssetHandle::new(self.id))
     }
@@ -243,14 +251,5 @@ impl Transform {
     #[inline]
     pub fn to_mat4(&self) -> Mat4 {
         Mat4::from_scale_rotation_translation(self.scl(), self.rot(), self.pos())
-    }
-
-    /// Convert chunk-local transform to camera-relative float32 model matrix
-    /// using double-precision chunk origin to eliminate large-world jitter.
-    #[inline]
-    pub fn to_camera_relative_mat4(&self, chunk_origin: DVec3, camera_origin: DVec3) -> Mat4 {
-        let world_pos = chunk_origin + self.pos().as_dvec3();
-        let rel = (world_pos - camera_origin).as_vec3();
-        Mat4::from_scale_rotation_translation(self.scl(), self.rot(), rel)
     }
 }

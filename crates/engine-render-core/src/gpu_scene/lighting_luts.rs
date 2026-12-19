@@ -1,9 +1,13 @@
 //! Immutable sampled tables share one staging allocation and transition.
 use crate::lighting_luts::{BLUE_NOISE, bake_brdf_lut_128, bake_ltc_luts_64};
 use anyhow::Result;
-use ash::vk;
+use engine_rhi::{
+    AccessFlags, BarrierPlan, BufferImageCopy, BufferUsage, Format, ImageAspect, ImageBarrierDesc,
+    ImageLayout, ImageUsage, StageFlags,
+};
 use engine_rhi_vulkan::{
     BindlessHeap, GpuBuffer, GpuImage, MemoryClass, MemoryLocation, VulkanDevice,
+    VulkanImmediateEncoder,
 };
 use std::sync::Arc;
 
@@ -30,25 +34,25 @@ impl StagedLuts {
             (
                 "StaticBrdfLut_128x128",
                 128,
-                vk::Format::R16G16_SFLOAT,
+                Format::R16G16Sfloat,
                 brdf.as_slice(),
             ),
             (
                 "StaticLtcMatLut_64x64",
                 64,
-                vk::Format::R16G16B16A16_SFLOAT,
+                Format::R16G16B16A16Sfloat,
                 matrix.as_slice(),
             ),
             (
                 "StaticLtcAmpLut_64x64",
                 64,
-                vk::Format::R16G16_SFLOAT,
+                Format::R16G16Sfloat,
                 amplitude.as_slice(),
             ),
             (
                 "SpatiotemporalBlueNoise",
                 crate::layout::NOISE_ATLAS_SIDE,
-                vk::Format::R8G8B8A8_UNORM,
+                Format::R8G8B8A8Unorm,
                 BLUE_NOISE.as_slice(),
             ),
         ];
@@ -57,12 +61,12 @@ impl StagedLuts {
             MemoryClass::Upload,
             "StageLightingLuts",
             luts.iter().map(|x| x.3.len() as u64).sum(),
-            vk::BufferUsageFlags::TRANSFER_SRC,
+            BufferUsage::TRANSFER_SRC,
             MemoryLocation::CpuToGpu,
         )?;
         let mut offset = 0;
         let mut stage =
-            |(name, side, format, bytes): (&'static str, u32, vk::Format, &[u8])| -> Result<_> {
+            |(name, side, format, bytes): (&'static str, u32, Format, &[u8])| -> Result<_> {
                 let image = GpuImage::new_2d(
                     device.clone(),
                     MemoryClass::Texture,
@@ -70,8 +74,8 @@ impl StagedLuts {
                     side,
                     side,
                     format,
-                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                    vk::ImageAspectFlags::COLOR,
+                    ImageUsage::SAMPLED | ImageUsage::TRANSFER_DST,
+                    ImageAspect::COLOR,
                     1,
                 )?;
                 let start = offset;
@@ -84,81 +88,64 @@ impl StagedLuts {
         Ok(Self { staging, images })
     }
 
-    pub(super) fn record(&self, device: &VulkanDevice, cmd: vk::CommandBuffer) {
+    pub(super) fn record(&self, enc: &VulkanImmediateEncoder<'_>) {
         let Self { staging, images } = self;
-        unsafe {
-            let lut_imgs = images.each_ref().map(|entry| entry.0.handle);
-            let to_dst = lut_imgs.map(|img| {
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .image(img)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-            });
-            device.device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
-            );
-            let make_copy = |buf_off: u64, w: u32, h: u32| {
-                [vk::BufferImageCopy::default()
-                    .buffer_offset(buf_off)
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width: w,
-                        height: h,
-                        depth: 1,
-                    })]
-            };
-            for (image, offset, side) in images {
-                device.device.cmd_copy_buffer_to_image(
-                    cmd,
-                    staging.handle,
-                    image.handle,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &make_copy(*offset, *side, *side),
-                );
-            }
-            let to_ro = lut_imgs.map(|img| {
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .image(img)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-            });
-            device.device.cmd_pipeline_barrier2(
-                cmd,
-                &vk::DependencyInfo::default().image_memory_barriers(&to_ro),
+        let lut_imgs = images.each_ref().map(|entry| entry.0.handle);
+        let to_dst = BarrierPlan {
+            image_barriers: lut_imgs
+                .iter()
+                .map(|&img| ImageBarrierDesc {
+                    image: img,
+                    aspect: ImageAspect::COLOR,
+                    base_mip: 0,
+                    mip_count: 1,
+                    base_layer: 0,
+                    layer_count: 1,
+                    src_stage: StageFlags::TOP_OF_PIPE,
+                    src_access: AccessFlags::NONE,
+                    dst_stage: StageFlags::COPY,
+                    dst_access: AccessFlags::TRANSFER_WRITE,
+                    old_layout: ImageLayout::Undefined,
+                    new_layout: ImageLayout::TransferDstOptimal,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        enc.pipeline_barrier(&to_dst);
+        for (image, offset, side) in images {
+            enc.copy_buffer_to_image(
+                staging.handle,
+                image.handle,
+                ImageLayout::TransferDstOptimal,
+                &[BufferImageCopy::color_2d(*offset, *side, *side)],
             );
         }
+        let to_ro = BarrierPlan {
+            image_barriers: lut_imgs
+                .iter()
+                .map(|&img| ImageBarrierDesc {
+                    image: img,
+                    aspect: ImageAspect::COLOR,
+                    base_mip: 0,
+                    mip_count: 1,
+                    base_layer: 0,
+                    layer_count: 1,
+                    src_stage: StageFlags::COPY,
+                    src_access: AccessFlags::TRANSFER_WRITE,
+                    dst_stage: StageFlags::COMPUTE_SHADER,
+                    dst_access: AccessFlags::SHADER_SAMPLED_READ,
+                    old_layout: ImageLayout::TransferDstOptimal,
+                    new_layout: ImageLayout::ShaderReadOnlyOptimal,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        enc.pipeline_barrier(&to_ro);
     }
 
     pub(super) fn publish(self, bindless: &BindlessHeap) -> LightingLuts {
         let images = self.images;
-        let ro = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        let ro = ImageLayout::ShaderReadOnlyOptimal;
         let [brdf, ltc_matrix, ltc_amplitude, blue_noise] = images
             .each_ref()
             .map(|entry| bindless.register_sampled_image(entry.0.view, ro));

@@ -128,6 +128,11 @@ impl SkeletonBankBinding {
             set_binding: skeleton_abs.set_binding,
         }
     }
+
+    /// Precomputed inverse of each joint's `inverse_bind_matrix` (model-space bind pose).
+    pub fn bind_model(&self) -> &[Mat4] {
+        &self.bind_model
+    }
 }
 
 /// Data-driven per-bone blend weight mask resolved once by semantic bone names (replaces hardcoded indices).
@@ -596,16 +601,18 @@ fn infer_default_bone_parents(
     }
     const CHAINS: &[(&str, &str)] = &[
         ("Pelvis", "Root"),
-        ("Spine01", "Pelvis"),
+        ("Spine", "Pelvis"),
+        ("Spine01", "Spine"),
         ("Spine02", "Spine01"),
         ("Spine03", "Spine02"),
-        ("Neck", "Spine03"),
+        ("Chest", "Spine03"),
+        ("Neck", "Chest"),
         ("Head", "Neck"),
-        ("LeftClavicle", "Spine03"),
+        ("LeftClavicle", "Chest"),
         ("LeftUpperArm", "LeftClavicle"),
         ("LeftLowerArm", "LeftUpperArm"),
         ("LeftHand", "LeftLowerArm"),
-        ("RightClavicle", "Spine03"),
+        ("RightClavicle", "Chest"),
         ("RightUpperArm", "RightClavicle"),
         ("RightLowerArm", "RightUpperArm"),
         ("RightHand", "RightLowerArm"),

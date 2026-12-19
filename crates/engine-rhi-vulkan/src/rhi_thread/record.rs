@@ -1,4 +1,8 @@
 //! Translate one compiled pass while the owning batch command buffer is recording.
+use crate::convert::{
+    build_vk_barriers, from_vk_cmd, vk_buffer, vk_clear_value, vk_cmd, vk_extent3d, vk_image,
+    vk_image_layout, vk_image_view, vk_load_op, vk_pipeline, vk_rect2d, vk_store_op,
+};
 use crate::{
     BindlessHeap, VulkanDevice,
     commands::{BarrierPlan, CompiledPassSubmit, DynamicAttachmentDesc},
@@ -7,11 +11,11 @@ use ash::vk;
 
 fn attachment(a: &DynamicAttachmentDesc) -> vk::RenderingAttachmentInfo<'static> {
     vk::RenderingAttachmentInfo::default()
-        .image_view(a.view)
-        .image_layout(a.layout)
-        .load_op(a.load_op)
-        .store_op(a.store_op)
-        .clear_value(a.clear_value)
+        .image_view(vk_image_view(a.view))
+        .image_layout(vk_image_layout(a.layout))
+        .load_op(vk_load_op(a.load_op))
+        .store_op(vk_store_op(a.store_op))
+        .clear_value(vk_clear_value(a.clear_value))
 }
 
 /// Returns the number of secondary command buffers executed.
@@ -26,28 +30,29 @@ pub(super) fn record_pass(
     let mut secondary_executed = 0;
     let sync = |plan: &BarrierPlan, op| record_sync(&device.device, cmd, plan, op);
     unsafe {
-        let bind_compute =
-            |barriers: &BarrierPlan, pipeline: vk::Pipeline, push_constants: &[u8]| {
-                sync(barriers, BarrierOp::Pipeline);
-                vk.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-                vk.cmd_bind_descriptor_sets(
+        let bind_compute = |barriers: &BarrierPlan,
+                            pipeline: engine_rhi::PipelineHandle,
+                            push_constants: &[u8]| {
+            sync(barriers, BarrierOp::Pipeline);
+            vk.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, vk_pipeline(pipeline));
+            vk.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                bindless.vk_pipeline_layout,
+                0,
+                &[bindless.vk_set],
+                &[],
+            );
+            if !push_constants.is_empty() {
+                vk.cmd_push_constants(
                     cmd,
-                    vk::PipelineBindPoint::COMPUTE,
-                    bindless.pipeline_layout,
+                    bindless.vk_pipeline_layout,
+                    vk::ShaderStageFlags::ALL,
                     0,
-                    &[bindless.set],
-                    &[],
+                    push_constants,
                 );
-                if !push_constants.is_empty() {
-                    vk.cmd_push_constants(
-                        cmd,
-                        bindless.pipeline_layout,
-                        vk::ShaderStageFlags::ALL,
-                        0,
-                        push_constants,
-                    );
-                }
-            };
+            }
+        };
         match pass {
             CompiledPassSubmit::External {
                 name,
@@ -56,7 +61,7 @@ pub(super) fn record_pass(
                 ..
             } => {
                 sync(barriers, BarrierOp::Pipeline);
-                if let Err(err) = dispatch.kernel.record(cmd) {
+                if let Err(err) = dispatch.kernel.record(from_vk_cmd(cmd)) {
                     eprintln!("[RHI] {name} evaluation failed, using spatial resolve: {err:#}");
                     // A failed provider may already have touched its output.
                     let dependency = [vk::MemoryBarrier2::default()
@@ -124,7 +129,7 @@ pub(super) fn record_pass(
                 ..
             } => {
                 bind_compute(barriers, *pipeline, push_constants);
-                vk.cmd_dispatch_indirect(cmd, *args_buffer, *args_offset);
+                vk.cmd_dispatch_indirect(cmd, vk_buffer(*args_buffer), *args_offset);
             }
             CompiledPassSubmit::GraphicsSecondary {
                 barriers,
@@ -136,7 +141,7 @@ pub(super) fn record_pass(
                 let colors: Vec<_> = rendering.color_attachments.iter().map(attachment).collect();
                 let depth_info = rendering.depth_attachment.as_ref().map(attachment);
                 let mut render_info = vk::RenderingInfo::default()
-                    .render_area(rendering.render_area)
+                    .render_area(vk_rect2d(rendering.render_area))
                     .layer_count(1)
                     .color_attachments(&colors);
                 if !secondary_cmds.is_empty() {
@@ -148,8 +153,10 @@ pub(super) fn record_pass(
                 }
                 vk.cmd_begin_rendering(cmd, &render_info);
                 if !secondary_cmds.is_empty() {
-                    vk.cmd_execute_commands(cmd, secondary_cmds);
-                    secondary_executed += secondary_cmds.len() as u32;
+                    let vk_cmds: Vec<vk::CommandBuffer> =
+                        secondary_cmds.iter().copied().map(vk_cmd).collect();
+                    vk.cmd_execute_commands(cmd, &vk_cmds);
+                    secondary_executed += vk_cmds.len() as u32;
                 }
                 vk.cmd_end_rendering(cmd);
             }
@@ -169,8 +176,14 @@ pub(super) fn record_pass(
                         base_array_layer: 0,
                         layer_count: 1,
                     })
-                    .image_extent(*extent)];
-                vk.cmd_copy_image_to_buffer(cmd, *src_image, *src_layout, *dst_buffer, &region);
+                    .image_extent(vk_extent3d(*extent))];
+                vk.cmd_copy_image_to_buffer(
+                    cmd,
+                    vk_image(*src_image),
+                    vk_image_layout(*src_layout),
+                    vk_buffer(*dst_buffer),
+                    &region,
+                );
             }
             CompiledPassSubmit::FillBuffer {
                 barriers,
@@ -179,7 +192,7 @@ pub(super) fn record_pass(
                 ..
             } => {
                 sync(barriers, BarrierOp::Pipeline);
-                vk.cmd_fill_buffer(cmd, *buffer, 0, vk::WHOLE_SIZE, *value);
+                vk.cmd_fill_buffer(cmd, vk_buffer(*buffer), 0, vk::WHOLE_SIZE, *value);
             }
             CompiledPassSubmit::CopyBuffer {
                 barriers,
@@ -194,7 +207,7 @@ pub(super) fn record_pass(
                     dst_offset: 0,
                     size: *size,
                 }];
-                vk.cmd_copy_buffer(cmd, *src, *dst, &reg);
+                vk.cmd_copy_buffer(cmd, vk_buffer(*src), vk_buffer(*dst), &reg);
             }
         }
     }
@@ -223,63 +236,4 @@ fn record_sync(device: &ash::Device, cmd: vk::CommandBuffer, plan: &BarrierPlan,
             BarrierOp::Wait(event) => device.cmd_wait_events2(cmd, &[event], &[dep]),
         }
     }
-}
-
-fn build_vk_barriers(
-    plan: &BarrierPlan,
-) -> (
-    Vec<vk::MemoryBarrier2<'static>>,
-    Vec<vk::ImageMemoryBarrier2<'static>>,
-    Vec<vk::BufferMemoryBarrier2<'static>>,
-) {
-    let mem_barriers: Vec<vk::MemoryBarrier2<'static>> = plan
-        .memory_barriers
-        .iter()
-        .map(|b| {
-            vk::MemoryBarrier2::default()
-                .src_stage_mask(b.src_stage)
-                .src_access_mask(b.src_access)
-                .dst_stage_mask(b.dst_stage)
-                .dst_access_mask(b.dst_access)
-        })
-        .collect();
-
-    let img_barriers: Vec<vk::ImageMemoryBarrier2<'static>> = plan
-        .image_barriers
-        .iter()
-        .map(|b| {
-            vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(b.src_stage)
-                .src_access_mask(b.src_access)
-                .dst_stage_mask(b.dst_stage)
-                .dst_access_mask(b.dst_access)
-                .old_layout(b.old_layout)
-                .new_layout(b.new_layout)
-                .image(b.image)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: b.aspect,
-                    base_mip_level: b.base_mip,
-                    level_count: b.mip_count,
-                    base_array_layer: b.base_layer,
-                    layer_count: b.layer_count,
-                })
-        })
-        .collect();
-
-    let buf_barriers: Vec<vk::BufferMemoryBarrier2<'static>> = plan
-        .buffer_barriers
-        .iter()
-        .map(|b| {
-            vk::BufferMemoryBarrier2::default()
-                .src_stage_mask(b.src_stage)
-                .src_access_mask(b.src_access)
-                .dst_stage_mask(b.dst_stage)
-                .dst_access_mask(b.dst_access)
-                .buffer(b.buffer)
-                .offset(b.offset)
-                .size(b.size)
-        })
-        .collect();
-
-    (mem_barriers, img_barriers, buf_barriers)
 }

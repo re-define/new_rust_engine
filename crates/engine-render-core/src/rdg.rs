@@ -6,17 +6,19 @@ mod batches;
 mod capture;
 mod lower;
 mod plan;
+pub mod transient;
 mod validation;
 
 use crate::blackboard::RenderImageResource;
-use ash::vk;
 pub use capture::{QueueBatch, RenderGraphCapture};
 use engine_core::system_graph::GraphSnapshot;
-use engine_rhi_vulkan::{
-    BarrierPlan, BufferBarrierDesc, CompiledPassSubmit, DynamicRenderingPassDesc, ImageBarrierDesc,
-    MAX_SPLIT_BARRIER_EVENTS, MemoryBarrierDesc, RhiFramePacket, RhiQueueKind, RhiSubmitBatch,
-    StagingCopyCmd,
+use engine_rhi::{
+    AccessFlags, BarrierPlan, BufferBarrierDesc, BufferHandle, CommandBufferHandle, DeviceSize,
+    DynamicRenderingPassDesc, ImageAspect, ImageBarrierDesc, ImageHandle, ImageLayout, LoadOp,
+    MAX_SPLIT_BARRIER_EVENTS, MemoryBarrierDesc, PipelineHandle, REMAINING_ARRAY_LAYERS,
+    REMAINING_MIP_LEVELS, RhiQueueKind, StageFlags, StagingCopyCmd, WHOLE_SIZE,
 };
+use engine_rhi_vulkan::{CompiledPassSubmit, RhiFramePacket, RhiSubmitBatch};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -34,6 +36,7 @@ pub enum RdgQueue {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RdgUsage {
+    ColorAttachmentWrite,
     DepthAttachmentWrite,
     DepthAttachmentReadOnly,
     ShaderSampledRead,
@@ -45,60 +48,59 @@ pub enum RdgUsage {
 }
 
 impl RdgUsage {
-    /// Queue-aware Synchronization2 state: strips graphics-only stages (`FRAGMENT_SHADER`, etc.)
-    /// when executing on a dedicated `AsyncCompute` queue (`VUID-vkCmdPipelineBarrier2-dstStageMask-03850`)!
-    pub fn vk_state_for_queue(
-        self,
-        queue: RhiQueueKind,
-    ) -> (vk::ImageLayout, vk::PipelineStageFlags2, vk::AccessFlags2) {
+    /// Queue-aware synchronization state: strips graphics-only stages (`FRAGMENT_SHADER`, etc.)
+    /// when executing on a dedicated `AsyncCompute` queue.
+    pub fn vk_state_for_queue(self, queue: RhiQueueKind) -> (ImageLayout, StageFlags, AccessFlags) {
         let is_async = queue == RhiQueueKind::AsyncCompute;
         match self {
+            Self::ColorAttachmentWrite => (
+                ImageLayout::ColorAttachmentOptimal,
+                StageFlags::COLOR_ATTACHMENT_OUTPUT,
+                AccessFlags::COLOR_ATTACHMENT_WRITE | AccessFlags::COLOR_ATTACHMENT_READ,
+            ),
             Self::DepthAttachmentWrite => (
-                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
-                vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
-                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+                ImageLayout::DepthAttachmentOptimal,
+                StageFlags::EARLY_FRAGMENT_TESTS | StageFlags::LATE_FRAGMENT_TESTS,
+                AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                    | AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
             ),
             Self::DepthAttachmentReadOnly => (
-                vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL,
+                ImageLayout::DepthReadOnlyOptimal,
                 if is_async {
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                    StageFlags::COMPUTE_SHADER
                 } else {
-                    vk::PipelineStageFlags2::FRAGMENT_SHADER
-                        | vk::PipelineStageFlags2::COMPUTE_SHADER
+                    StageFlags::FRAGMENT_SHADER | StageFlags::COMPUTE_SHADER
                 },
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
+                AccessFlags::SHADER_SAMPLED_READ,
             ),
             Self::ShaderSampledRead => (
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                ImageLayout::ShaderReadOnlyOptimal,
                 if is_async {
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                    StageFlags::COMPUTE_SHADER
                 } else {
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
-                        | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER
                 },
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
+                AccessFlags::SHADER_SAMPLED_READ,
             ),
             Self::ComputeStorageWrite => (
-                vk::ImageLayout::GENERAL,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                ImageLayout::General,
+                StageFlags::COMPUTE_SHADER,
+                AccessFlags::SHADER_STORAGE_WRITE,
             ),
             Self::ComputeStorageReadWrite => (
-                vk::ImageLayout::GENERAL,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                ImageLayout::General,
+                StageFlags::COMPUTE_SHADER,
+                AccessFlags::SHADER_STORAGE_READ | AccessFlags::SHADER_STORAGE_WRITE,
             ),
             Self::ExternalWrite => (
-                vk::ImageLayout::GENERAL,
-                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_TRANSFER,
-                vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
+                ImageLayout::General,
+                StageFlags::COMPUTE_SHADER | StageFlags::ALL_TRANSFER,
+                AccessFlags::SHADER_STORAGE_WRITE | AccessFlags::TRANSFER_WRITE,
             ),
             Self::TransferSrc => (
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_READ,
+                ImageLayout::TransferSrcOptimal,
+                StageFlags::TRANSFER,
+                AccessFlags::TRANSFER_READ,
             ),
         }
     }
@@ -106,7 +108,8 @@ impl RdgUsage {
     pub fn is_write(self) -> bool {
         matches!(
             self,
-            Self::DepthAttachmentWrite
+            Self::ColorAttachmentWrite
+                | Self::DepthAttachmentWrite
                 | Self::ComputeStorageWrite
                 | Self::ComputeStorageReadWrite
                 | Self::ExternalWrite
@@ -137,85 +140,74 @@ pub enum RdgBufferUsage {
 }
 
 impl RdgBufferUsage {
-    pub fn vk_state_for_queue(
-        self,
-        queue: RhiQueueKind,
-    ) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    pub fn vk_state_for_queue(self, queue: RhiQueueKind) -> (StageFlags, AccessFlags) {
         let is_async = queue == RhiQueueKind::AsyncCompute;
-        let gfx_stages = vk::PipelineStageFlags2::VERTEX_SHADER
-            | vk::PipelineStageFlags2::MESH_SHADER_EXT
-            | vk::PipelineStageFlags2::FRAGMENT_SHADER;
+        let gfx_stages =
+            StageFlags::VERTEX_SHADER | StageFlags::MESH_SHADER | StageFlags::FRAGMENT_SHADER;
         match self {
             Self::AccelerationInput => (
-                vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
-                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR,
+                StageFlags::ACCELERATION_STRUCTURE_BUILD,
+                AccessFlags::SHADER_READ | AccessFlags::ACCELERATION_STRUCTURE_READ,
             ),
-            Self::ComputeStorageRead => (
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_STORAGE_READ,
-            ),
+            Self::ComputeStorageRead => {
+                (StageFlags::COMPUTE_SHADER, AccessFlags::SHADER_STORAGE_READ)
+            }
             Self::ComputeStorageWrite => (
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                StageFlags::COMPUTE_SHADER,
+                AccessFlags::SHADER_STORAGE_WRITE,
             ),
             Self::ComputeStorageReadWrite | Self::ComputeAtomicOverlap => (
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                StageFlags::COMPUTE_SHADER,
+                AccessFlags::SHADER_STORAGE_READ | AccessFlags::SHADER_STORAGE_WRITE,
             ),
             Self::GraphicsStorageRead => (
                 if is_async {
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                    StageFlags::COMPUTE_SHADER
                 } else {
                     gfx_stages
                 },
-                vk::AccessFlags2::SHADER_STORAGE_READ,
+                AccessFlags::SHADER_STORAGE_READ,
             ),
             Self::GraphicsStorageReadWrite => (
                 if is_async {
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                    StageFlags::COMPUTE_SHADER
                 } else {
-                    vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    StageFlags::FRAGMENT_SHADER
                 },
-                vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                AccessFlags::SHADER_STORAGE_READ | AccessFlags::SHADER_STORAGE_WRITE,
             ),
             Self::AllShaderStorageRead => (
                 if is_async {
-                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                    StageFlags::COMPUTE_SHADER
                 } else {
-                    vk::PipelineStageFlags2::COMPUTE_SHADER | gfx_stages
+                    StageFlags::COMPUTE_SHADER | gfx_stages
                 },
-                vk::AccessFlags2::SHADER_STORAGE_READ,
+                AccessFlags::SHADER_STORAGE_READ,
             ),
             Self::IndirectArgsRead => (
-                vk::PipelineStageFlags2::DRAW_INDIRECT,
-                vk::AccessFlags2::INDIRECT_COMMAND_READ,
+                StageFlags::DRAW_INDIRECT,
+                AccessFlags::INDIRECT_COMMAND_READ,
             ),
             Self::IndirectAndComputeRead => (
-                vk::PipelineStageFlags2::DRAW_INDIRECT | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::INDIRECT_COMMAND_READ | vk::AccessFlags2::SHADER_STORAGE_READ,
+                StageFlags::DRAW_INDIRECT | StageFlags::COMPUTE_SHADER,
+                AccessFlags::INDIRECT_COMMAND_READ | AccessFlags::SHADER_STORAGE_READ,
             ),
             Self::IndirectAndComputeReadWrite => (
-                vk::PipelineStageFlags2::DRAW_INDIRECT | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::INDIRECT_COMMAND_READ
-                    | vk::AccessFlags2::SHADER_STORAGE_READ
-                    | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                StageFlags::DRAW_INDIRECT | StageFlags::COMPUTE_SHADER,
+                AccessFlags::INDIRECT_COMMAND_READ
+                    | AccessFlags::SHADER_STORAGE_READ
+                    | AccessFlags::SHADER_STORAGE_WRITE,
             ),
             Self::IndirectAndGraphicsRead => (
                 if is_async {
-                    vk::PipelineStageFlags2::DRAW_INDIRECT | vk::PipelineStageFlags2::COMPUTE_SHADER
+                    StageFlags::DRAW_INDIRECT | StageFlags::COMPUTE_SHADER
                 } else {
-                    vk::PipelineStageFlags2::DRAW_INDIRECT | gfx_stages
+                    StageFlags::DRAW_INDIRECT | gfx_stages
                 },
-                vk::AccessFlags2::INDIRECT_COMMAND_READ | vk::AccessFlags2::SHADER_STORAGE_READ,
+                AccessFlags::INDIRECT_COMMAND_READ | AccessFlags::SHADER_STORAGE_READ,
             ),
-            Self::TransferSrc => (
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_READ,
-            ),
-            Self::TransferDst => (
-                vk::PipelineStageFlags2::TRANSFER,
-                vk::AccessFlags2::TRANSFER_WRITE,
-            ),
+            Self::TransferSrc => (StageFlags::TRANSFER, AccessFlags::TRANSFER_READ),
+            Self::TransferDst => (StageFlags::TRANSFER, AccessFlags::TRANSFER_WRITE),
         }
     }
 
@@ -306,12 +298,12 @@ pub enum DispatchSize {
     Groups([u32; 3]),
     Indirect {
         args_buffer: RdgBufferId,
-        args_offset: vk::DeviceSize,
+        args_offset: DeviceSize,
     },
 }
 
 impl DispatchSize {
-    /// Work queue with VkDispatchIndirectCommand at byte zero.
+    /// Work queue with indirect dispatch command at byte zero.
     pub const fn indirect(args_buffer: RdgBufferId) -> Self {
         Self::Indirect {
             args_buffer,
@@ -321,7 +313,7 @@ impl DispatchSize {
 
     pub fn command(
         self,
-        pipeline: vk::Pipeline,
+        pipeline: PipelineHandle,
         push: &impl bytemuck::Pod,
         reads_tlas: bool,
     ) -> GpuCommand {
@@ -335,7 +327,7 @@ impl DispatchSize {
 }
 
 impl GpuCommand {
-    pub fn compute(pipeline: vk::Pipeline, push: &impl bytemuck::Pod, groups: [u32; 3]) -> Self {
+    pub fn compute(pipeline: PipelineHandle, push: &impl bytemuck::Pod, groups: [u32; 3]) -> Self {
         DispatchSize::Groups(groups).command(pipeline, push, false)
     }
 }
@@ -343,14 +335,14 @@ impl GpuCommand {
 pub enum GpuCommand {
     /// Opaque vendor work, always on a graphics primary. Inputs and outputs
     /// participate in normal scheduling, layout transitions, and validation.
-    External(engine_rhi_vulkan::commands::ExternalDispatch),
+    External(engine_rhi::ExternalDispatch),
     Acceleration(engine_rhi_vulkan::mega::AccelerationBuild),
     GraphicsSecondary {
         rendering: DynamicRenderingPassDesc,
-        secondary_cmds: Vec<vk::CommandBuffer>,
+        secondary_cmds: Vec<CommandBufferHandle>,
     },
     Dispatch {
-        pipeline: vk::Pipeline,
+        pipeline: PipelineHandle,
         push_constants: Vec<u8>,
         size: DispatchSize,
         /// Inline queries depend on the TLAS build and stay on graphics.
@@ -367,7 +359,7 @@ pub enum GpuCommand {
     CopyBuffer {
         src: RdgBufferId,
         dst: RdgBufferId,
-        size: vk::DeviceSize,
+        size: DeviceSize,
     },
 }
 
@@ -383,11 +375,11 @@ struct GpuSystem {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SubresourceTrack {
-    layout: vk::ImageLayout,
-    stage: vk::PipelineStageFlags2,
-    access: vk::AccessFlags2,
-    visible_stages: vk::PipelineStageFlags2,
-    visible_accesses: vk::AccessFlags2,
+    layout: ImageLayout,
+    stage: StageFlags,
+    access: AccessFlags,
+    visible_stages: StageFlags,
+    visible_accesses: AccessFlags,
     ever_written: bool,
     last_was_write: bool,
     last_pass_in_batch: Option<usize>,
@@ -403,11 +395,11 @@ struct ImageStateTrack {
 
 #[derive(Clone, Copy, Debug)]
 struct BufferStateTrack {
-    handle: vk::Buffer,
-    stage: vk::PipelineStageFlags2,
-    access: vk::AccessFlags2,
-    visible_stages: vk::PipelineStageFlags2,
-    visible_accesses: vk::AccessFlags2,
+    handle: BufferHandle,
+    stage: StageFlags,
+    access: AccessFlags,
+    visible_stages: StageFlags,
+    visible_accesses: AccessFlags,
     ever_written: bool,
     last_was_write: bool,
     last_was_atomic_overlap: bool,
@@ -440,7 +432,7 @@ pub struct GpuSystemGraph {
     capture: Option<capture::Capture>,
     images: Vec<ImageStateTrack>,
     buffers: Vec<BufferStateTrack>,
-    buffer_lookup: HashMap<vk::Buffer, RdgBufferId>,
+    buffer_lookup: HashMap<BufferHandle, RdgBufferId>,
     passes: Vec<GpuSystem>,
     external_outputs: HashSet<RdgImageId>,
     external_final_usages: Vec<(RdgImageId, RdgUsage)>,
@@ -499,17 +491,17 @@ impl GpuSystemGraph {
     pub fn register_image(
         &mut self,
         res: RenderImageResource,
-        initial_layout: vk::ImageLayout,
+        initial_layout: ImageLayout,
     ) -> RdgImageId {
         self.register_image_with_alias(res, initial_layout, None)
     }
 
-    /// Register a transient image backed by a shared `TransientMemoryHeap` (`VK_IMAGE_CREATE_ALIAS_BIT`).
-    /// The RDG compiler validates zero byte-range lifetime overlap and inserts exact aliasing barriers!
+    /// Register a transient image backed by a shared `TransientMemoryHeap`.
+    /// The RDG compiler validates zero byte-range lifetime overlap and inserts exact aliasing barriers.
     pub fn register_aliased_image(
         &mut self,
         res: RenderImageResource,
-        initial_layout: vk::ImageLayout,
+        initial_layout: ImageLayout,
         alias: RdgAliasRegion,
     ) -> RdgImageId {
         self.register_image_with_alias(res, initial_layout, Some(alias))
@@ -518,7 +510,7 @@ impl GpuSystemGraph {
     fn register_image_with_alias(
         &mut self,
         res: RenderImageResource,
-        initial_layout: vk::ImageLayout,
+        initial_layout: ImageLayout,
         alias: Option<RdgAliasRegion>,
     ) -> RdgImageId {
         if let Some(frame) = &mut self.resources {
@@ -534,10 +526,10 @@ impl GpuSystemGraph {
         let mips = res.mip_levels.max(1) as usize;
         let init_sub = SubresourceTrack {
             layout: initial_layout,
-            stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
-            access: vk::AccessFlags2::NONE,
-            visible_stages: vk::PipelineStageFlags2::NONE,
-            visible_accesses: vk::AccessFlags2::NONE,
+            stage: StageFlags::TOP_OF_PIPE,
+            access: AccessFlags::NONE,
+            visible_stages: StageFlags::NONE,
+            visible_accesses: AccessFlags::NONE,
             ever_written: false,
             last_was_write: false,
             last_pass_in_batch: None,
@@ -552,9 +544,9 @@ impl GpuSystemGraph {
         id
     }
 
-    /// Register (or look up existing) `vk::Buffer` as a first-class RDG resource for automatic
-    /// Synchronization2 buffer barriers, Dead-Pass Culling, and Async Compute dependency tracking!
-    pub fn track_buffer(&mut self, handle: vk::Buffer) -> RdgBufferId {
+    /// Register (or look up existing) `BufferHandle` as a first-class RDG resource for automatic
+    /// buffer barriers, Dead-Pass Culling, and Async Compute dependency tracking.
+    pub fn track_buffer(&mut self, handle: BufferHandle) -> RdgBufferId {
         if let Some(&id) = self.buffer_lookup.get(&handle) {
             return id;
         }
@@ -564,10 +556,10 @@ impl GpuSystemGraph {
         let id = RdgBufferId(self.buffers.len() as u32);
         self.buffers.push(BufferStateTrack {
             handle,
-            stage: vk::PipelineStageFlags2::TOP_OF_PIPE,
-            access: vk::AccessFlags2::NONE,
-            visible_stages: vk::PipelineStageFlags2::NONE,
-            visible_accesses: vk::AccessFlags2::NONE,
+            stage: StageFlags::TOP_OF_PIPE,
+            access: AccessFlags::NONE,
+            visible_stages: StageFlags::NONE,
+            visible_accesses: AccessFlags::NONE,
             ever_written: false,
             last_was_write: false,
             last_was_atomic_overlap: false,
@@ -583,17 +575,17 @@ impl GpuSystemGraph {
     /// The next frame can start before the previous GPU dispatch has retired.
     pub(crate) fn import_graphics_compute(
         &mut self,
-        handle: vk::Buffer,
+        handle: BufferHandle,
         indirect: bool,
     ) -> RdgBufferId {
         let id = self.track_buffer(handle);
         let b = &mut self.buffers[id.0 as usize];
-        b.stage = vk::PipelineStageFlags2::COMPUTE_SHADER;
-        b.access = vk::AccessFlags2::SHADER_STORAGE_WRITE;
+        b.stage = StageFlags::COMPUTE_SHADER;
+        b.access = AccessFlags::SHADER_STORAGE_WRITE;
         if indirect {
             // A prior frame may still be reading these arguments at DRAW_INDIRECT.
-            b.stage |= vk::PipelineStageFlags2::DRAW_INDIRECT;
-            b.access |= vk::AccessFlags2::INDIRECT_COMMAND_READ;
+            b.stage |= StageFlags::DRAW_INDIRECT;
+            b.access |= AccessFlags::INDIRECT_COMMAND_READ;
         }
         b.ever_written = true;
         b.last_was_write = true;

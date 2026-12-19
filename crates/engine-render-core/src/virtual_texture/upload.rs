@@ -72,7 +72,7 @@ impl VirtualTextureSystem {
                     src_buffer: tiles.staging.buffer.handle,
                     dst_image: pool.atlas.handle,
                     mip_levels: 1,
-                    old_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    old_layout: ImageLayout::ShaderReadOnlyOptimal,
                     regions,
                 });
             }
@@ -111,7 +111,7 @@ impl VirtualTextureSystem {
                     buffer_offset: alloc.offset + m.byte_offset,
                     mip_level: mip_idx as u32,
                     dst_offset: [0, 0, 0],
-                    extent: vk::Extent3D {
+                    extent: Extent3D {
                         width: m.width.max(1),
                         height: m.height.max(1),
                         depth: 1,
@@ -123,7 +123,7 @@ impl VirtualTextureSystem {
                 src_buffer: alloc.buffer,
                 dst_image: up.image,
                 mip_levels,
-                old_layout: vk::ImageLayout::UNDEFINED,
+                old_layout: ImageLayout::Undefined,
                 regions,
             });
             if let Some(Some(entry)) = self.entries.get_mut(up.vt_id as usize) {
@@ -252,7 +252,7 @@ impl VirtualTextureSystem {
             buffer_offset: alloc.offset,
             mip_level: 0,
             dst_offset: [atlas_x, atlas_y, 0],
-            extent: vk::Extent3D {
+            extent: Extent3D {
                 width: SVT_TILE_STRIDE,
                 height: SVT_TILE_STRIDE,
                 depth: 1,
@@ -267,7 +267,6 @@ impl VirtualTextureSystem {
             key,
             PageLease {
                 physical_page: phys_tile,
-                unit_id: key,
                 last_used_timeline: cur_tl,
             },
         );

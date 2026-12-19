@@ -157,11 +157,16 @@ impl FieldAtlas {
     // Integration reads radiance rays and writes the irradiance map.
     // Occlusion reads depth and writes moments and validity. Both address
     // the same per-page allocation, so declare each read/write explicitly.
-    pub fn finish(self, env: &RenderContext, rdg: &mut GpuSystemGraph, occlusion: bool) {
+    pub fn finish(
+        self,
+        env: &RenderContext,
+        rdg: &mut GpuSystemGraph,
+        occlusion: bool,
+    ) -> Result<()> {
         use Buffer::{ComputeStorageRead as Read, ComputeStorageReadWrite as Both};
         let feedback = &env.frame_buffers().feedback_buf;
         let mut buffers = vec![(self.data.id, Both), (self.jobs.id, Read)];
-        let pipes = &env.gpu_scene.pipelines;
+        let pipes = crate::pipelines::LightingPipelines::get(env)?;
         let (name, kernel) = if occlusion {
             buffers.push((rdg.track_buffer(feedback.handle), Both));
             ("IrradianceOcclusion", pipes.field_occlusion)
@@ -176,6 +181,7 @@ impl FieldAtlas {
         };
         let cmd = DispatchSize::indirect(self.jobs.id).command(kernel, &pc, false);
         rdg.add_system(name, RdgQueue::Graphics, Vec::new(), buffers, cmd, false);
+        Ok(())
     }
 }
 
@@ -213,13 +219,19 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
             *bb.get_custom::<Resources<IRRADIANCE>>()
                 .context("probe volume preparation")?
         };
-        let seeds = bb.get_custom::<ScreenProbeSeeds>().filter(|_| !IRRADIANCE);
-        let brdf = bb.get_custom::<ScreenBrdf>().filter(|_| !IRRADIANCE);
+        let seeds = bb
+            .get_custom::<ScreenProbeSeeds>()
+            .copied()
+            .filter(|_| !IRRADIANCE);
+        let brdf = bb
+            .get_custom::<ScreenBrdf>()
+            .copied()
+            .filter(|_| !IRRADIANCE);
         let world = bb.get_custom::<LightingCacheFrame>().map(|f| f.cache);
         let scene = &env.gpu_scene;
         let f = env.frame_buffers();
         let t = &scene.targets;
-        let pipes = &scene.pipelines;
+        let pipes = crate::pipelines::LightingPipelines::get(env)?;
         // An independent consumer can request the volume without running a
         // diffuse gather. Sample visible receivers directly in that case.
         let spacing = if IRRADIANCE {
@@ -231,6 +243,7 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
             || t.width.div_ceil(spacing) * t.height.div_ceil(spacing),
             |s| s.count,
         );
+        let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
         let mut pc = Push {
             camera: f.camera_buf.device_address,
             probe_count: count,
@@ -246,7 +259,7 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
             vis: t.vis64_buf.device_address,
             tlas: scene.rays.surface(),
             bindings: scene.rays.bindings,
-            sky_sh: scene.sky_sh_buf.device_address,
+            sky_sh: sky.sky_sh_bda,
             exitance: 0,
             gbuf: bb.gbuffer_slots(rdg),
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
@@ -325,9 +338,10 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                 buffers.push((tiles.id, Read));
                 buffers.push((scratch.id, Write));
                 pc.exitance = bb.read_exitance(&mut buffers)?;
-                for b in [&t.vis64_buf, &t.surface_buf, &scene.sky_sh_buf] {
+                for b in [&t.vis64_buf, &t.surface_buf] {
                     buffers.push((rdg.track_buffer(b.handle), Read));
                 }
+                buffers.push((rdg.track_buffer(sky.sky_sh_handle), Read));
                 for i in [bb.gbuf_normal, bb.gbuf_albedo, bb.motion_vectors] {
                     images.push(Image::all(i, RdgUsage::ShaderSampledRead));
                 }

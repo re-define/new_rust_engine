@@ -42,18 +42,19 @@ $render.gpu.nodes | Where-Object { $_.name -match 'Shadow|Direct|Gi|WorldCache|R
 $render.rhi | Select-Object index,queue,family,valid_bits,duration_ms
 ```
 
-1. 确认帧号一致。`world.nodes` 的数组顺序保留注册信息，顺序约束要看 `edges`、`level` 和 `batch`。`next_frame` 表示跨帧结果，不能当成本帧环。
+1. 确认帧号一致。`WorldSystemGraph` 内置 27 个节点（17 个引擎任务 + 10 个 ECS 阶段屏障），`world.nodes` 的数组顺序保留注册信息，顺序约束要看 `edges`、`level` 和 `batch`。`next_frame` 表示跨帧结果（`PhysicsSimulation -> PhysicsReceive`），不能当成本帧环。
 2. 在 `systems.html` 搜索目标节点。若它没有运行，先看选择的后端和 `skipped`。若它已执行，继续查 `gpu.nodes` 是否产生了工作、是否被裁剪，以及目标间接列表是否为空。
-3. 查看 `batches` 的成员和等待边，再比 `rhi` 的实际提交。`VisibilityGeometryPass1` 是 GPU 工作名，`HardwareRaster` 是注册的渲染系统名。不能假设二者一一同名。
+3. 查看 `batches` 的成员和等待边，再比 `rhi` 的实际提交。`VisibilityGeometryPass1` 是 GPU 工作名，`HardwareRaster` 是注册的渲染系统名。不能假设二者一一同名。RDG 瞬态图像的物理显存别名由编译器按生命周期区间自动打包，排查显存节省时看 `transient_heap_saved_bytes`，不再有固定别名堆名称。
 4. 要插入一个系统，先选能读到正确版本输入的最早阶段，声明读写及必要顺序，重新导图确认消费者的边。参考 [World 与渲染扩展示例](system-graphs.md)。
 
 ## 流送和资源
 
-先用 `--benchmark 300 --gpu-memory-report target/memory.csv` 区分三种情况。`geom_resident_bytes` 增长表示更多几何槽被使用，`local_bytes` 增长表示设备本地申请增加，`block_capacity_bytes` 增长表示分配器保留了更多块。若只看到驱动用量变化，先核对 `heap_sample_frame`。见[统计口径与核账流程](gpu-memory.md)。
+先用 `--benchmark 300 --gpu-memory-report target/memory.csv` 区分三种情况。`geom_resident_bytes` 增长表示更多几何槽被使用，`local_bytes` 增长表示设备本地申请增加，`block_capacity_bytes` 增长表示分配器保留了更多块，`transient_heap_saved_bytes` 反映 RDG 动态瞬态区间别名自动节省的显存。若只看到驱动用量变化，先核对 `heap_sample_frame`。见[统计口径与核账流程](gpu-memory.md)。
 
 ```powershell
 & $studio --scene afterlight --cook-cells "$out/cells"
-& $studio --scene "$out/cells" --width 641 --height 359 --shadows vsm --benchmark 300 --stream-report "$out/coverage.csv" --trace "$out/timeline.json" --resource-report "$out/resources.json"
+& $studio --scene "$out/cells" --width 641 --height 359 --shadows auto --benchmark 60 --validate-resources --resource-report "$out/resources-ray.json"
+& $studio --scene "$out/cells" --width 641 --height 359 --shadows vsm --benchmark 300 --stream-report "$out/coverage.csv" --trace "$out/timeline.json" --validate-resources --resource-report "$out/resources-vsm.json"
 & $studio --scene afterlight --bake-dags
 cargo test --locked -p engine-world
 cargo test --release --locked -p citadel-studio afterlight_ -- --ignored --test-threads=1 --nocapture
@@ -77,10 +78,10 @@ cargo test --release --locked -p citadel-studio afterlight_ -- --ignored --test-
 
 `--camera scenes/afterlight/cameras/courier.json --npcs 1` 跟随第一名派送机器人。`--npcs 1150` 可展开全城巡行路径。观察 `Agent sets`、活动格和可见实例计数。支撑盒用于步行检查。自动翻越、攀上等测试场的历史操作见[旧版记录](traversal.md)。
 
-1. **确认身份和就绪**。沿完整 `EntityId` 查控制器、活动集合、脚下格、支撑格和代理资产是否就绪。确认碰撞随本帧绑定进入查询。
-2. **确认轨迹**。核对行为意图、`MoverSyncState`、当前模式与移动事件。把脚底转换为胶囊中心后再比较物理目标。刚体由物理积分，Mover 负责角色脚底。
-3. **确认反馈方向**。分别记录 `SceneQueries::stamp` 和 `PhysicsFeedback::stamp`。已知的环境目标可在本帧查询，接触冲量按骨骼归属汇总，来自最近完成的求解。
-4. **确认动画**。查看 `UAF`、`UAF VM`、动作状态、期望片段、骨架绑定和显示调色板。角色移动正常但动画停住时，先查图求值与姿态来源，再查实例和蒙皮上传。
+1. **确认身份和就绪**。沿完整 `EntityId` 查控制器、活动集合、脚下格、支撑格和代理资产是否就绪。确认碰撞随本帧绑定进入 GT 同步 `QueryWorld` 查询树；重新绑定 Mover 胶囊体时检查是否保持直立朝向与自定义偏移。
+2. **确认轨迹与 60 Hz 时基**。核对行为意图、`MoverSyncState`、当前模式与移动事件。把脚底转换为胶囊中心后再比较物理目标。刚体由异步物理线程积分，`RotationMotor` 在 `Phase::FixedSimulation` 以固定步推进并按 `alpha` 插值发布显示旋转，Mover 负责角色脚底。单步调试（`N` 键 / `TimeMode::SingleStep`）会同步回收物理结果并由 `single_step_consumed` 防止下帧重放瞬态冲量。
+3. **确认反馈方向与物理骨骼对齐**。分别记录 `SceneQueries::stamp` 和 `PhysicsFeedback::stamp`。已知的环境目标可在本帧查询，接触冲量按骨骼归属汇总，来自最近完成的求解。对带 `BoneCollider` 的角色，异步帧由 `PhysicalPose` 使用 `prev_submitted_root` 将第 `N-1` 帧动态骨骼转回角色局部空间再混合到第 `N` 帧动画骨架。
+4. **确认动画与缓存复用**。查看 `UAF`、`UAF VM`、动作状态、期望片段、骨架绑定（含 `RigConsumers::full_skeleton_actors` 的每角色全骨架需求）、屏幕高度滞回节拍与 `PosePublication` 显示调色板复用。确认 `PrePhysics::Execute` 已在并行 `evaluate_pose_jobs` 之前提交输入绑定；角色移动正常但动画停住时，先查图求值与姿态来源，再查实例和蒙皮上传。
 5. **确认历史**。传送后检查前后显示姿态是否断开，正常换动作后检查是否仍有连续的历史。镜头移动导致整幅画面漂移时，优先检查相机参考原点。
 
 ```powershell

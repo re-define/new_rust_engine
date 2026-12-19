@@ -204,6 +204,12 @@ impl ClusterTemplate {
         std::fs::write(&path, data.encode())?;
         Ok(data)
     }
+    pub(crate) fn ranges(&self) -> &[ClusterRange] {
+        &self.ranges
+    }
+    pub(crate) fn indices(&self) -> &[u8] {
+        &self.indices
+    }
     pub(crate) fn append(&self, mesh: &MeshAsset, data: &mut GeometryInput) {
         let first_index = data.indices.len() as u32;
         let first_vertex = data.positions.len() as u32;

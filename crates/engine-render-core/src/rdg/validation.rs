@@ -110,7 +110,7 @@ mod tests {
             batch(Graphics, 2),
             batch(Graphics, 3),
         ];
-        let stage = vk::PipelineStageFlags2::ALL_COMMANDS;
+        let stage = StageFlags::ALL_COMMANDS;
         batches[1].wait_batches.push((0, stage));
         assert!(
             verify_waits(&batches, &deps, 4)

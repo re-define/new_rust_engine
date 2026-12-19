@@ -3,8 +3,9 @@
 import virtual_texture;
 // Template-local offsets, not raster primitive IDs. See ray_scene/surfaces.rs.
 struct RayGeometry {
-    uint64_t indices, positions, dynamicNormals;
+    uint64_t indices, positions, dynamicNormals, topology;
     uint clusters, vertices;
+    uint _pad0, _pad1;
 };
 struct RayBinding {
     uint64_t batch;
@@ -29,7 +30,7 @@ bool triangleData(uint64_t table, uint instance, uint cluster, uint primitive,
     row=((RayBinding*)table)[instance+1];
     g=*(RayGeometry*)row.batch;
     if (cluster>=g.clusters) return false;
-    uint4 range=((uint4*)(row.batch+32))[cluster];
+    uint4 range=((uint4*)g.topology)[cluster];
     if (primitive>=range.z) return false;
     [unroll] for(uint i=0;i<3;i++) {
         uint v=rayIndex(g.indices,range.x+primitive*3+i);
@@ -62,7 +63,7 @@ bool coveredHit(GpuCamera cam,uint64_t table,uint instance,uint cluster,uint pri
     uint3 v;
     if(!triangleData(table,instance,cluster,primitive,row,g,v))return false;
     GpuMaterial mat=((GpuMaterial*)cam.cull_materials_bda)[row.material];
-    RayAttribute* attr=(RayAttribute*)(row.batch+32+g.clusters*16);
+    RayAttribute* attr=(RayAttribute*)(g.topology+uint64_t(g.clusters)*16);
     float2 a=attr[v.x].uv,du=attr[v.y].uv-a,dv=attr[v.z].uv-a;
     float2 uv=a+du*bary.x+dv*bary.y;
     float2 tx=0,ty=0;

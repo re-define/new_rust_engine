@@ -9,6 +9,9 @@ pub mod tags;
 pub mod time;
 
 pub use arena::{BlockHeader, BlockId, CHUNK_BLOCK_ALIGN, CHUNK_BLOCK_BYTES, WorldMemoryArena};
-pub use handles::{AssetHandle, AssetId, EntityId, Transform, UntypedAssetRef};
-pub use tags::EntityTags;
+pub use handles::{
+    AssetHandle, AssetId, EntityId, FNV1A_64_OFFSET, Transform, UntypedAssetRef, fnv1a_64,
+    fnv1a_64_extend,
+};
+pub use tags::{EntityTags, TagRegistry, tag_registry};
 pub mod trace;

@@ -88,6 +88,14 @@ fn prepare(
         "WorldLightSums",
         16 + count * lighting_stride::WC_SUM + ROWS * 4 + count * 4,
     )?;
+    let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
+    let exposure_bda = if env.config.options.exposure.automatic() {
+        engine_render_core::ExposureState::get(scene)?
+            .buffer
+            .device_address
+    } else {
+        0
+    };
     let push = WorldUpdate {
         camera: f.camera_buf.device_address,
         cache: cache.address,
@@ -101,13 +109,9 @@ fn prepare(
         gbuf: bb.gbuffer_slots(rdg),
         motion: rdg.image_info(bb.motion_vectors).sampled_slot,
         paths,
-        exposure: if env.config.options.exposure.automatic() {
-            scene.exposure_buf.device_address
-        } else {
-            0
-        },
+        exposure: exposure_bda,
         noise: scene.lighting_luts.blue_noise,
-        sky: rdg.image_info(bb.sky_prefilter).sampled_slot,
+        sky: rdg.image_info(sky.prefilter).sampled_slot,
         brdf: scene.lighting_luts.brdf,
         reflections: u32::from(env.config.options.reflections == SurfaceMode::Hybrid),
         _pad: 0,
@@ -152,7 +156,7 @@ impl RenderSystem for LightingCache {
         let scene = &env.gpu_scene;
         let t = &scene.targets;
         let f = env.frame_buffers();
-        let p = &scene.pipelines;
+        let p = crate::pipelines::LightingPipelines::get(env)?;
         let mut buffers = vec![(
             cache.id,
             if matches!(self, Propagate) {
@@ -179,7 +183,8 @@ impl RenderSystem for LightingCache {
         let (name, pipeline, size) = match self {
             Prepare => {
                 if push.exposure != 0 {
-                    buffers.push((rdg.track_buffer(scene.exposure_buf.handle), Read));
+                    let exp = engine_render_core::ExposureState::get(scene)?;
+                    buffers.push((rdg.track_buffer(exp.buffer.handle), Read));
                 }
                 buffers.push((sums.id, Write));
                 ("PrepareWorldCache", p.wc_begin, Groups([1; 3]))
@@ -197,7 +202,8 @@ impl RenderSystem for LightingCache {
                 push.exitance = bb.read_exitance(&mut buffers)?;
                 buffers.extend([(vertices.id, Write), (sums.id, Both)]);
                 if ray {
-                    images.push(Image::all(bb.sky_prefilter, RdgUsage::ShaderSampledRead));
+                    let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
+                    images.push(Image::all(sky.prefilter, RdgUsage::ShaderSampledRead));
                 }
                 for b in [&t.vis64_buf, &t.surface_buf] {
                     buffers.push((rdg.track_buffer(b.handle), Read));

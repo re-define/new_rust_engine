@@ -131,11 +131,20 @@ impl PoseCadence {
     ) -> (Option<f32>, f32) {
         self.elapsed += dt;
         self.until_next -= dt;
-        let reset = force || interval != self.interval || dt >= interval;
+        let prev_interval = self.interval;
+        let hard_reset = force || interval <= 0. || dt >= interval;
+        let tier_changed = (interval - prev_interval).abs() > 1e-6;
+        // Switching smoothly between two throttled tiers (e.g. 30 Hz <-> 15 Hz) while
+        // already warm preserves interpolation continuity instead of snapping alpha to 1.0.
+        let smooth_tier_shift = !hard_reset && tier_changed && self.warm && prev_interval > 0.;
+        let reset = hard_reset || (tier_changed && !smooth_tier_shift);
         self.interval = interval;
+        if smooth_tier_shift {
+            self.until_next = self.until_next.min(interval);
+        }
         if reset || self.until_next <= 0. {
             let delta = std::mem::take(&mut self.elapsed);
-            self.sample_span = delta;
+            self.sample_span = delta.max(interval);
             self.until_next = if reset {
                 // Use the entire period, not its last half. A multiplicative
                 // permutation also disperses IDs spaced by a mesh-part count.
@@ -149,10 +158,15 @@ impl PoseCadence {
             self.warm = !reset;
             (Some(delta), if self.warm { 0. } else { 1. })
         } else {
+            let span = if self.sample_span > 1e-6 {
+                self.sample_span.min(interval)
+            } else {
+                interval
+            };
             (
                 None,
-                if self.warm {
-                    (self.elapsed / interval).clamp(0., 1.)
+                if self.warm && span > 1e-6 {
+                    (self.elapsed / span).clamp(0., 1.)
                 } else {
                     1.
                 },
@@ -169,6 +183,12 @@ pub struct PoseJob<'a> {
     pub stack: &'a TraitStack,
     pub interval: f32,
     pub reset: bool,
+    /// Per-actor override requiring full skeleton FK (e.g. `BoneCollider` or `AssemblyComponent`)
+    /// without forcing sibling actors on the same skeleton out of reduced skeletal LOD.
+    pub force_full_skeleton: bool,
+    /// Whether this actor's fixed-step `Mover` actually ran this frame. When `false`, fixed-step
+    /// UAF actors in the animation-only ring fall back to display advancement instead of freezing.
+    pub mover_active: bool,
 }
 
 struct PoseWorker {
@@ -251,10 +271,19 @@ impl UafInstance {
     /// A newly bound mesh or socket may need a branch previously omitted on
     /// a sleeping actor. It must not cause a time step, notification or re-IK.
     pub fn needs_display_refresh(&self, binding: &SkeletonBankBinding) -> bool {
+        self.needs_display_refresh_for(binding, false)
+    }
+
+    pub fn needs_display_refresh_for(
+        &self,
+        binding: &SkeletonBankBinding,
+        force_full: bool,
+    ) -> bool {
         self.cadence.plan.as_ref().is_some_and(|old| {
-            binding
-                .required_joints()
-                .is_none_or(|next| next.iter().any(|j| old.joints.binary_search(j).is_err()))
+            force_full
+                || binding
+                    .required_joints()
+                    .is_none_or(|next| next.iter().any(|j| old.joints.binary_search(j).is_err()))
         })
     }
 
@@ -322,7 +351,7 @@ impl PoseWorker {
         let active_blend = inst.graph.transition_weight(task.ctx.bank) < 1.
             || was_hit
             || inst.graph.hit_weight > 0.
-            || inst.graph.state == AnimState::Land;
+            || inst.graph.state == AnimState::LAND;
         let (step, alpha) = inst.cadence.tick(
             task.ctx.dt,
             task.interval,
@@ -339,18 +368,22 @@ impl PoseWorker {
         (usize::from(step.is_some()), alpha)
     }
     fn run(&mut self, task: &mut PoseJob<'_>) -> usize {
-        let (evaluations, alpha) = if let Some(state) = task.instance.simulation() {
-            (0, state.display_alpha())
+        let simulated_active = task.instance.simulation().is_some() && task.mover_active;
+        let (evaluations, alpha) = if simulated_active {
+            (0, task.instance.simulation().unwrap().display_alpha())
         } else {
             self.advance_display(task)
         };
         let inst = &mut *task.instance;
         let count = task.skeleton.joint_names.len();
-        let plan = task
-            .binding
-            .lod
-            .as_ref()
-            .filter(|_| inst.history.scope() != crate::HistoryScope::Full);
+        let plan = (!task.force_full_skeleton)
+            .then(|| {
+                task.binding
+                    .lod
+                    .as_ref()
+                    .filter(|_| inst.history.scope() != crate::HistoryScope::Full)
+            })
+            .flatten();
         let lod = plan.map(AsRef::as_ref);
         inst.solved_joints = lod.map_or(count, |plan| plan.joints.len());
         inst.cadence.alpha = alpha;
@@ -369,7 +402,7 @@ impl PoseWorker {
         // Only simulated actors need a disposable copy at presentation.
         // Ordinary jobs own the locks and can update them in place.
         let mut display_locks;
-        let (locks, history) = if inst.simulation.is_some() {
+        let (locks, history) = if simulated_active {
             display_locks = inst.foot_lock_world;
             (&mut display_locks, None)
         } else {

@@ -1,5 +1,6 @@
 //! Classify visible pixels and dispatch one compact list per shader variant.
 //! The shading model and pooled material identity survive dispatch unchanged.
+mod pipelines;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_assets::ShadingModel;
@@ -8,6 +9,7 @@ use engine_render_core::{
     RenderBlackboard, RenderContext, RenderSystem,
 };
 use engine_render_core::{RdgBufferId, RenderSystemGraph, SystemSpec as S};
+pub use pipelines::MaterialPipelines;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -46,7 +48,7 @@ const _: () = assert!(std::mem::size_of::<MaterialReservePush>() == 16);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
-struct MaterialResolvePush {
+pub struct MaterialResolvePush {
     vis_frame_bda: u64,
     width: u32,
     height: u32,
@@ -58,50 +60,164 @@ struct MaterialResolvePush {
 }
 const _: () = assert!(std::mem::size_of::<MaterialResolvePush>() == 40);
 
+/// Open material dispatch bin identifier.
+/// A dispatch class is not a shading model: custom games/plugins can register new bin
+/// descriptors and pipeline resolvers via [`MaterialPassRegistry`] without editing this crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MaterialBinId(pub usize);
+
+impl MaterialBinId {
+    pub const PBR: Self = Self(ShadingModel::PBR.id() as usize);
+    pub const TOON: Self = Self(ShadingModel::TOON.id() as usize);
+    pub const FOLIAGE: Self = Self(ShadingModel::FOLIAGE.id() as usize);
+    pub const WATER: Self = Self(ShadingModel::WATER.id() as usize);
+    pub const EMITTER: Self = Self(ShadingModel::EMITTER.id() as usize);
+    pub const TERRAIN: Self = Self(ShadingModel::TERRAIN.id() as usize);
+    pub const PBR_EXTENDED: Self = Self(engine_render_core::layout::MATERIAL_PBR_EXTENDED);
+}
+
+/// Callback building the indirect compute command for a registered material bin.
+pub type MaterialBinCommandBuilder =
+    fn(&RenderContext, &MaterialResolvePush, DispatchSize) -> Result<GpuCommand>;
+
+/// Registration record describing a single pixel-bin shading pass.
+#[derive(Clone, Copy)]
+pub struct MaterialBinDesc {
+    pub id: MaterialBinId,
+    pub name: &'static str,
+    pub build_command: MaterialBinCommandBuilder,
+}
+
+/// Dynamic registry of pixel-bin shading passes consumed by [`add_material_systems_with`].
+#[derive(Clone)]
+pub struct MaterialPassRegistry {
+    bins: Vec<MaterialBinDesc>,
+}
+
+impl Default for MaterialPassRegistry {
+    fn default() -> Self {
+        Self::builtin()
+    }
+}
+
+impl MaterialPassRegistry {
+    pub fn empty() -> Self {
+        Self { bins: Vec::new() }
+    }
+
+    pub fn builtin() -> Self {
+        Self {
+            bins: vec![
+                MaterialBinDesc {
+                    id: MaterialBinId::PBR,
+                    name: "MaterialShadeBin_Pbr",
+                    build_command: |env, pc, size| {
+                        Ok(size.command(
+                            MaterialPipelines::get(env)?.material_resolve_pbr,
+                            pc,
+                            false,
+                        ))
+                    },
+                },
+                MaterialBinDesc {
+                    id: MaterialBinId::TOON,
+                    name: "MaterialShadeBin_Toon",
+                    build_command: |env, pc, size| {
+                        Ok(size.command(
+                            MaterialPipelines::get(env)?.material_resolve_toon,
+                            pc,
+                            false,
+                        ))
+                    },
+                },
+                MaterialBinDesc {
+                    id: MaterialBinId::FOLIAGE,
+                    name: "MaterialShadeBin_Foliage",
+                    build_command: |env, pc, size| {
+                        Ok(size.command(
+                            MaterialPipelines::get(env)?.material_resolve_foliage,
+                            pc,
+                            false,
+                        ))
+                    },
+                },
+                MaterialBinDesc {
+                    id: MaterialBinId::WATER,
+                    name: "MaterialShadeBin_Water",
+                    build_command: |env, pc, size| {
+                        Ok(size.command(
+                            MaterialPipelines::get(env)?.material_resolve_water,
+                            pc,
+                            false,
+                        ))
+                    },
+                },
+                MaterialBinDesc {
+                    id: MaterialBinId::EMITTER,
+                    name: "MaterialShadeBin_Emitter",
+                    build_command: |env, pc, size| {
+                        Ok(size.command(
+                            MaterialPipelines::get(env)?.material_resolve_emitter,
+                            pc,
+                            false,
+                        ))
+                    },
+                },
+                MaterialBinDesc {
+                    id: MaterialBinId::TERRAIN,
+                    name: "MaterialShadeBin_Terrain",
+                    build_command: |env, pc, size| {
+                        Ok(size.command(
+                            MaterialPipelines::get(env)?.material_resolve_terrain,
+                            pc,
+                            false,
+                        ))
+                    },
+                },
+                MaterialBinDesc {
+                    id: MaterialBinId::PBR_EXTENDED,
+                    name: "MaterialShadeBin_PbrExtended",
+                    build_command: |env, pc, size| {
+                        Ok(size.command(
+                            MaterialPipelines::get(env)?.material_resolve_pbr_extended,
+                            pc,
+                            false,
+                        ))
+                    },
+                },
+            ],
+        }
+    }
+
+    /// Register or replace a material bin shading pass.
+    pub fn register(&mut self, desc: MaterialBinDesc) {
+        if let Some(slot) = self.bins.iter_mut().find(|b| b.id == desc.id) {
+            *slot = desc;
+        } else {
+            self.bins.push(desc);
+        }
+    }
+
+    pub fn bins(&self) -> &[MaterialBinDesc] {
+        &self.bins
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum MaterialStage {
     Clear,
     Count,
     Reserve,
     Scatter,
-    Shade(MaterialBin),
+    Shade(MaterialBinDesc),
 }
 use MaterialStage::*;
 
-/// A dispatch class is not a shading model. Both PBR classes produce
-/// the same physical model ID for lighting, shadows and reconstruction.
-#[derive(Clone, Copy)]
-#[repr(usize)]
-pub enum MaterialBin {
-    Pbr = ShadingModel::Pbr as usize,
-    Toon = ShadingModel::Toon as usize,
-    Foliage = ShadingModel::Foliage as usize,
-    Water = ShadingModel::Water as usize,
-    Emitter = ShadingModel::Emitter as usize,
-    Terrain = ShadingModel::Terrain as usize,
-    PbrExtended = engine_render_core::layout::MATERIAL_PBR_EXTENDED,
-}
-const BINS: [MaterialBin; engine_render_core::layout::MATERIAL_BIN_COUNT] = [
-    MaterialBin::Pbr,
-    MaterialBin::Toon,
-    MaterialBin::Foliage,
-    MaterialBin::Water,
-    MaterialBin::Emitter,
-    MaterialBin::Terrain,
-    MaterialBin::PbrExtended,
-];
-fn name(model: MaterialBin) -> &'static str {
-    match model {
-        MaterialBin::Pbr => "MaterialShadeBin_Pbr",
-        MaterialBin::Toon => "MaterialShadeBin_Toon",
-        MaterialBin::Foliage => "MaterialShadeBin_Foliage",
-        MaterialBin::Water => "MaterialShadeBin_Water",
-        MaterialBin::Emitter => "MaterialShadeBin_Emitter",
-        MaterialBin::Terrain => "MaterialShadeBin_Terrain",
-        MaterialBin::PbrExtended => "MaterialShadeBin_PbrExtended",
-    }
-}
 pub fn add_material_systems(g: &mut RenderSystemGraph) {
+    add_material_systems_with(g, &MaterialPassRegistry::builtin());
+}
+
+pub fn add_material_systems_with(g: &mut RenderSystemGraph, registry: &MaterialPassRegistry) {
     g.add(
         S::new("MaterialClear").writes(&["BinMetadata", "SvtFeedback"]),
         Clear,
@@ -123,9 +239,9 @@ pub fn add_material_systems(g: &mut RenderSystemGraph) {
             .writes(&["BinMetadata", "PixelList"]),
         Scatter,
     );
-    for model in BINS {
+    for &desc in registry.bins() {
         g.add(
-            S::new(name(model))
+            S::new(desc.name)
                 .reads(&[
                     "Visibility",
                     "Instances",
@@ -137,7 +253,7 @@ pub fn add_material_systems(g: &mut RenderSystemGraph) {
                     "BinMetadata",
                 ])
                 .writes(&["GBuffer", "MotionVectors", "SvtFeedback"]),
-            Shade(model),
+            Shade(desc),
         );
     }
 }
@@ -154,7 +270,7 @@ impl RenderSystem for MaterialStage {
         let scene = env.gpu_scene;
         let fb = env.frame_buffers();
         let t = &scene.targets;
-        let p = &scene.pipelines;
+        let p = MaterialPipelines::get(env)?;
         let (width, height) = (t.width, t.height);
         let tiles_x = width.div_ceil(8);
         let tiles = [tiles_x, height.div_ceil(8), 1];
@@ -277,7 +393,7 @@ impl RenderSystem for MaterialStage {
                     GpuCommand::compute(p.material_bin_scatter, &pc, tiles),
                 )
             }
-            Shade(model) => {
+            Shade(desc) => {
                 scene.material_reads(rdg, &mut buffers);
                 buffers.push((rdg.track_buffer(t.surface_buf.handle), ComputeStorageWrite));
                 let pc = MaterialResolvePush {
@@ -305,20 +421,11 @@ impl RenderSystem for MaterialStage {
                         ComputeAtomicOverlap,
                     ),
                 ]);
-                let pipeline = match model {
-                    MaterialBin::Pbr => p.material_resolve_pbr,
-                    MaterialBin::Toon => p.material_resolve_toon,
-                    MaterialBin::Foliage => p.material_resolve_foliage,
-                    MaterialBin::Water => p.material_resolve_water,
-                    MaterialBin::Emitter => p.material_resolve_emitter,
-                    MaterialBin::Terrain => p.material_resolve_terrain,
-                    MaterialBin::PbrExtended => p.material_resolve_pbr_extended,
-                };
                 let size = DispatchSize::Indirect {
                     args_buffer,
-                    args_offset: (model as u64) * 16,
+                    args_offset: (desc.id.0 as u64) * 16,
                 };
-                (name(model), size.command(pipeline, &pc, false))
+                (desc.name, (desc.build_command)(env, &pc, size)?)
             }
         };
         rdg.add_system(label, RdgQueue::Graphics, images, buffers, command, false);

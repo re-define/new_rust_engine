@@ -1,9 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
-use ash::vk;
+use ash::vk::{self, Handle};
 use engine_render_core::reconstruction::{
     ReconstructionMode, ReconstructionQuality, ReconstructionRequest,
 };
-use engine_rhi_vulkan::{ExtensionRequest, VulkanDevice};
+use engine_rhi_vulkan::{
+    CommandBufferHandle, ExtensionRequest, NativeDeviceProbe, VulkanDevice, vulkan_interop,
+};
 use std::{
     ffi::{CString, c_void},
     os::windows::ffi::OsStrExt,
@@ -214,11 +216,11 @@ impl Session {
             unsafe {
                 nre_ngx_init(
                     self.raw.as_ptr(),
-                    device.instance.handle(),
-                    device.physical_device,
-                    device.device.handle(),
-                    device.entry.static_fn().get_instance_proc_addr,
-                    device.instance.fp_v1_0().get_device_proc_addr,
+                    vulkan_interop::raw_instance(&device),
+                    vulkan_interop::raw_physical_device(&device),
+                    vulkan_interop::raw_device(&device),
+                    vulkan_interop::get_instance_proc_addr(&device),
+                    vulkan_interop::get_device_proc_addr(&device),
                 )
             },
             "Vulkan capabilities",
@@ -233,7 +235,7 @@ impl Session {
             "invalid NGX input size {size:?} for {output:?}"
         );
         let mut rc = 0;
-        device.immediate_submit(|cmd| {
+        vulkan_interop::immediate_submit_raw(&device, |cmd| {
             // SAFETY: Called once on an active primary graphics command buffer.
             rc = unsafe { nre_ngx_create(self.raw.as_ptr(), cmd) };
         })?;
@@ -258,12 +260,15 @@ impl ExtensionRequest for Session {
     fn instance_extensions(&mut self) -> Result<Vec<CString>> {
         self.extensions(vk::Instance::null(), vk::PhysicalDevice::null())
     }
-    fn device_extensions(
-        &mut self,
-        i: &ash::Instance,
-        g: vk::PhysicalDevice,
-    ) -> Result<Vec<CString>> {
-        self.extensions(i.handle(), g)
+    fn device_extensions(&mut self, probe: NativeDeviceProbe) -> Result<Vec<CString>> {
+        let NativeDeviceProbe::Vulkan {
+            instance_raw,
+            physical_device_raw,
+        } = probe;
+        self.extensions(
+            vk::Instance::from_raw(instance_raw),
+            vk::PhysicalDevice::from_raw(physical_device_raw),
+        )
     }
 }
 
@@ -300,20 +305,16 @@ impl ExtensionRequest for Provider {
     fn instance_extensions(&mut self) -> Result<Vec<CString>> {
         self.session.get_mut().unwrap().instance_extensions()
     }
-    fn device_extensions(
-        &mut self,
-        i: &ash::Instance,
-        g: vk::PhysicalDevice,
-    ) -> Result<Vec<CString>> {
-        self.session.get_mut().unwrap().device_extensions(i, g)
+    fn device_extensions(&mut self, probe: NativeDeviceProbe) -> Result<Vec<CString>> {
+        self.session.get_mut().unwrap().device_extensions(probe)
     }
 }
 impl From<RenderImageResource> for Image {
     fn from(i: RenderImageResource) -> Self {
         Image {
-            image: i.image,
-            view: i.view,
-            format: i.format,
+            image: vulkan_interop::to_vk_image(i.image),
+            view: vulkan_interop::to_vk_image_view(i.view),
+            format: vulkan_interop::to_vk_format(i.format),
             width: i.extent.width,
             height: i.extent.height,
             padding: 0,
@@ -330,7 +331,7 @@ impl ReconstructionProvider for Provider {
     fn initialize(&mut self, device: Arc<VulkanDevice>, output: [u32; 2]) -> Result<[u32; 2]> {
         self.session.get_mut().unwrap().initialize(device, output)
     }
-    unsafe fn record(&self, cmd: vk::CommandBuffer, f: &ReconstructionFrame) -> Result<()> {
+    unsafe fn record(&self, cmd: CommandBufferHandle, f: &ReconstructionFrame) -> Result<()> {
         let mut frame = Frame {
             color: f.color.into(),
             output: f.output.into(),
@@ -356,6 +357,6 @@ impl ReconstructionProvider for Provider {
             .lock()
             .map_err(|_| anyhow::anyhow!("NGX session lock poisoned"))?;
         // SAFETY: The graph owns the image views until submission has completed.
-        unsafe { session.record(cmd, &mut frame) }
+        unsafe { session.record(vulkan_interop::to_vk_command_buffer(cmd), &mut frame) }
     }
 }

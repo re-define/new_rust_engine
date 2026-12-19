@@ -1,7 +1,10 @@
 //! Inspector commands and the read-only telemetry published to the UI.
 //! No chunk collection or formatting is needed in a headless frame.
 use super::*;
-use crate::telemetry::{ChunkEntityEntry, ChunkInspectorSnapshot, TelemetrySnapshot, UiCommand};
+use crate::telemetry::{
+    ChunkEntityEntry, ChunkInspectorSnapshot, StudioControlState, TelemetrySections,
+    TelemetrySnapshot, UiCommand, commands as ui_cmd,
+};
 
 impl EngineRuntime {
     fn set_denoise(&mut self, on: bool) {
@@ -14,34 +17,45 @@ impl EngineRuntime {
     }
 
     pub fn drain_ui_commands(&mut self, bridge: &mut EngineBridgeEnd) -> bool {
+        self.drain_ui_commands_with(bridge, |_| {})
+    }
+
+    /// Drain queued UI commands, forwarding unrecognized custom commands to `custom_handler`.
+    pub fn drain_ui_commands_with(
+        &mut self,
+        bridge: &mut EngineBridgeEnd,
+        mut custom_handler: impl FnMut(UiCommand),
+    ) -> bool {
         while let Ok(cmd) = bridge.cmd_rx.try_recv() {
-            match cmd {
-                UiCommand::Shutdown => return false,
-                UiCommand::SelectEntity(e) => self.selected_entity = e,
-                UiCommand::InspectChunk(c) => {
-                    self.inspected_chunk_target = c.map(Some);
+            if cmd.is::<ui_cmd::Shutdown>() {
+                return false;
+            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SelectEntity>() {
+                self.selected_entity = c.0;
+            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::InspectChunk>() {
+                self.inspected_chunk_target = c.0.map(Some);
+            } else if cmd.is::<ui_cmd::InspectPersistentLayer>() {
+                self.inspected_chunk_target = Some(None);
+            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetGpuProfile>() {
+                self.render_thread.gpu_profiler.configure(c.0, c.1);
+            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetShadowsEnabled>() {
+                self.render_config.enable_shadows = c.0;
+            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetDenoiseEnabled>() {
+                self.set_denoise(c.0);
+            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetTaaEnabled>() {
+                self.render_config.enable_taa = c.0;
+            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetDayCycleEnabled>() {
+                self.day_cycle_enabled = c.0;
+                if c.0 {
+                    self.hour_override = None;
                 }
-                UiCommand::InspectPersistentLayer => {
-                    self.inspected_chunk_target = Some(None);
+            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetViewportExtent>() {
+                let ext = c.0;
+                if ext[0] > 0 && ext[1] > 0 {
+                    self.viewport_extent = ext;
+                    self.render_thread.resize_swapchain(ext);
                 }
-                UiCommand::SetGpuProfile(n, mode) => {
-                    self.render_thread.gpu_profiler.configure(n, mode)
-                }
-                UiCommand::SetShadowsEnabled(v) => self.render_config.enable_shadows = v,
-                UiCommand::SetDenoiseEnabled(on) => self.set_denoise(on),
-                UiCommand::SetTaaEnabled(v) => self.render_config.enable_taa = v,
-                UiCommand::SetDayCycleEnabled(v) => {
-                    self.day_cycle_enabled = v;
-                    if v {
-                        self.hour_override = None;
-                    }
-                }
-                UiCommand::SetViewportExtent(ext) => {
-                    if ext[0] > 0 && ext[1] > 0 {
-                        self.viewport_extent = ext;
-                        self.render_thread.resize_swapchain(ext);
-                    }
-                }
+            } else {
+                custom_handler(cmd);
             }
         }
         true
@@ -128,6 +142,19 @@ impl EngineRuntime {
             inspected_chunk,
             selected_entity: self.selected_entity,
             selected_details: self.describe_selected_entity(),
+            sections: {
+                let mut sections = TelemetrySections::default();
+                sections.insert(StudioControlState {
+                    shadows_enabled: self.render_config.enable_shadows,
+                    denoise_enabled: !matches!(
+                        self.render_config.options.denoise,
+                        engine_render_core::DenoiseMode::Off
+                    ),
+                    taa_enabled: self.render_config.enable_taa,
+                    day_cycle_enabled: self.day_cycle_enabled,
+                });
+                sections
+            },
         };
         br.telemetry_tx.publish();
     }

@@ -221,7 +221,7 @@ fn extensions_keep_the_original_producers() -> anyhow::Result<()> {
         (&["DirectWorldCache"], &["PublishWorldCache"], "GiPrepare"),
         (&["GiTrace"], &["GiResolve"], "RelaxAtrous"),
         (&["GiResolve"], &["ReconstructionGuides"], "Atmosphere"),
-        (&["FogInject"], &["FogIntegrate"], "ReflectionComposite"),
+        (&["FogInject"], &["FogIntegrate"], "Atmosphere"),
     ] {
         let mut g = default_render_systems();
         g.add(S::new("Inspect").after(after).before(before), LightGrid);
@@ -238,30 +238,76 @@ fn extensions_keep_the_original_producers() -> anyhow::Result<()> {
 }
 
 #[test]
-fn extensions_cannot_outlive_aliased_targets() -> anyhow::Result<()> {
-    for (products, writer) in [
-        (&["GBuffer"], "Atmosphere"),
-        (&["Direct"], "FogInject"),
-        (&["FogScattering"], "ReflectionComposite"),
-        (&["AO"], "RelaxAtrous"),
-        (&["Indirect"], "FogIntegrate"),
-        (&["Hdr"], "Tonemap"),
-    ] {
-        let mut g = default_render_systems();
-        g.add(S::new("Inspect").reads(products), LightGrid);
-        let view = g.describe()?;
-        let level = |name: &str| view.nodes.iter().find(|n| n.name == name).unwrap().level;
-        assert!(
-            level("Inspect") < level(writer),
-            "{writer} overwrote {products:?}"
-        );
-    }
-    let mut g = default_render_systems();
-    g.add(
-        S::new("TooLate").reads(&["GBuffer"]).after(&["Atmosphere"]),
+fn dynamic_transient_packing_aliases_disjoint_and_repacks_extended_lifetimes() -> anyhow::Result<()>
+{
+    use engine_render_core::{
+        IntervalPackSpec, TransientExtent, TransientImageDesc, gpu_scene::BuiltInTransient,
+        pack_transient_intervals,
+    };
+    use engine_rhi_vulkan::{Format, ImageUsage};
+
+    let pack_for_graph = |g: &engine_render_core::RenderSystemGraph| -> anyhow::Result<_> {
+        let plan = g.transient_lifetimes()?;
+        let mut descs = BuiltInTransient::descriptors();
+        descs.extend(plan.custom_images.iter().cloned());
+        let specs: Vec<IntervalPackSpec> = descs
+            .iter()
+            .map(|d| {
+                let ext = d.extent.resolve([1280, 720], [1280, 720]);
+                let bpp = match d.format {
+                    Format::R16Sfloat => 2u64,
+                    Format::R8G8B8A8Unorm => 4u64,
+                    _ => 8u64,
+                };
+                let size = u64::from(ext[0]) * u64::from(ext[1]) * bpp;
+                IntervalPackSpec {
+                    size,
+                    alignment: 65536,
+                    memory_type_bits: 0b1,
+                    interval: plan
+                        .interval_for(d.products, d.external_output)
+                        .expect("default transient target referenced by graph"),
+                }
+            })
+            .collect();
+        Ok(pack_transient_intervals(&specs))
+    };
+
+    // 1. Default graph automatically achieves strong transient aliasing with zero manual reuse hints.
+    let g_default = default_render_systems();
+    let packed_default = pack_for_graph(&g_default)?;
+    assert_eq!(packed_default.heap_sizes.len(), 1);
+    assert!(
+        packed_default.saved_bytes() > packed_default.unaliased_bytes / 2,
+        "expected >50% automatic transient aliasing savings (saved {} / {} B)",
+        packed_default.saved_bytes(),
+        packed_default.unaliased_bytes
+    );
+
+    // 2. A plugin extending GBuffer past Atmosphere is ACCEPTED (no artificial cycle error!)
+    //    and the dynamic packer automatically places GBuf_Albedo & HdrColor at non-overlapping offsets.
+    let mut g_extended = default_render_systems();
+    g_extended.add(
+        S::new("LateGbufReader")
+            .reads(&["GBuffer"])
+            .after(&["Atmosphere"]),
         LightGrid,
     );
-    assert!(g.validate().unwrap_err().to_string().contains("TooLate"));
+    g_extended.declare_transient_image(TransientImageDesc::color_2d(
+        "CustomPluginOverlay",
+        TransientExtent::FullInput,
+        Format::R16G16B16A16Sfloat,
+        ImageUsage::SAMPLED | ImageUsage::STORAGE,
+        &["GBuffer"],
+    ));
+    g_extended.validate()?;
+    let packed_ext = pack_for_graph(&g_extended)?;
+    let gbuf = packed_ext.placements[BuiltInTransient::GBufAlbedo.index()].as_rdg_region();
+    let hdr = packed_ext.placements[BuiltInTransient::HdrColor.index()].as_rdg_region();
+    assert!(
+        !gbuf.overlaps(hdr),
+        "dynamic packer must separate GBuf_Albedo ({gbuf:?}) and HdrColor ({hdr:?}) when a plugin extends GBuffer past Atmosphere"
+    );
     Ok(())
 }
 

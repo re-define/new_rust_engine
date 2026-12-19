@@ -1,6 +1,8 @@
 //! Byte coverage of the tightly packed, one-layer copies recorded by the RHI.
 use super::*;
+use crate::convert::vk_format;
 use anyhow::Context;
+use engine_rhi::{Extent3D, Format};
 
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct ImageInfo {
@@ -10,15 +12,15 @@ pub(super) struct ImageInfo {
 }
 
 impl ImageInfo {
-    pub fn new(format: vk::Format, extent: vk::Extent3D, mips: u32) -> Self {
+    pub fn new(format: Format, extent: Extent3D, mips: u32) -> Self {
         Self {
-            format: format.as_raw(),
+            format: vk_format(format).as_raw(),
             extent: [extent.width, extent.height, extent.depth],
             mips,
         }
     }
 
-    pub fn bytes(self, mip: u32, offset: [i32; 3], extent: vk::Extent3D) -> Result<u64> {
+    pub fn bytes(self, mip: u32, offset: [i32; 3], extent: Extent3D) -> Result<u64> {
         ensure!(
             mip < self.mips && mip < 32,
             "invalid mip {mip} of {}",

@@ -76,7 +76,7 @@ impl AssetRegistry {
         )
     }
 
-    pub fn register_asset_type<T: Asset>(&self) {
+    fn register_asset_type<T: Asset>(&self) {
         let mut map = self.storages.write().unwrap();
         map.entry(TypeId::of::<T>())
             .or_insert_with(|| Box::new(TypedStorage::<T>::default()));

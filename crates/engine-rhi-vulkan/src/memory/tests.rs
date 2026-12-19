@@ -1,5 +1,9 @@
 use super::*;
-use crate::{DeferredDeletionQueue, GpuBuffer, GpuImage, TransientImage};
+use crate::convert::{vk_buffer, vk_image};
+use crate::{
+    BufferUsage, DeferredDeletionQueue, Format, GpuBuffer, GpuImage, ImageAspect, ImageUsage,
+    TransientImage,
+};
 
 fn check_ledger(device: &VulkanDevice) -> GpuMemoryStats {
     let stats = device.memory_stats();
@@ -44,11 +48,11 @@ fn shared_heaps_and_retirement_match_physical_allocations() -> Result<()> {
         MemoryClass::Upload,
         "mapped",
         4097,
-        vk::BufferUsageFlags::TRANSFER_SRC,
+        BufferUsage::TRANSFER_SRC,
         MemoryLocation::CpuToGpu,
     )?;
-    let format = vk::Format::R8G8B8A8_UNORM;
-    let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;
+    let format = Format::R8G8B8A8Unorm;
+    let usage = ImageUsage::SAMPLED | ImageUsage::STORAGE;
     let image = GpuImage::new_2d(
         device.clone(),
         MemoryClass::Texture,
@@ -57,7 +61,7 @@ fn shared_heaps_and_retirement_match_physical_allocations() -> Result<()> {
         64,
         format,
         usage,
-        vk::ImageAspectFlags::COLOR,
+        ImageAspect::COLOR,
         1,
     )?;
     let a = TransientImage::color_2d(&device, "alias a", [64, 64], format, usage, 1)?;
@@ -71,8 +75,16 @@ fn shared_heaps_and_retirement_match_physical_allocations() -> Result<()> {
     let full = check_ledger(&device);
     assert_eq!(full.live.allocations, 3);
     assert_eq!(full.usage(MemoryClass::Transient).allocations, 1);
-    let buffer_req = unsafe { device.device.get_buffer_memory_requirements(buffer.handle) };
-    let image_req = unsafe { device.device.get_image_memory_requirements(image.handle) };
+    let buffer_req = unsafe {
+        device
+            .device
+            .get_buffer_memory_requirements(vk_buffer(buffer.handle))
+    };
+    let image_req = unsafe {
+        device
+            .device
+            .get_image_memory_requirements(vk_image(image.handle))
+    };
     assert_eq!(full.usage(MemoryClass::Upload).bytes, buffer_req.size);
     assert_eq!(full.usage(MemoryClass::Texture).bytes, image_req.size);
     assert_eq!(full.usage(MemoryClass::Transient).bytes, heap.size_bytes);

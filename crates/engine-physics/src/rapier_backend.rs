@@ -17,7 +17,35 @@ struct BodyRecord {
     rb: RigidBodyHandle,
     col: ColliderHandle,
     kind: BodyKind,
+    owner: Option<EntityId>,
     previous: Option<DynamicSample>,
+}
+
+/// Excludes contacts and intersections between a bone proxy and its own owning actor,
+/// preserving full cross-actor bone-vs-capsule interaction symmetrically with `QueryWorld`.
+struct OwnerFilterHooks<'a> {
+    records: &'a HashMap<EntityId, BodyRecord>,
+}
+
+impl OwnerFilterHooks<'_> {
+    fn allows_pair(&self, colliders: &ColliderSet, c1: ColliderHandle, c2: ColliderHandle) -> bool {
+        let ea = EntityId::from_u64(colliders[c1].user_data as u64);
+        let eb = EntityId::from_u64(colliders[c2].user_data as u64);
+        let oa = self.records.get(&ea).and_then(|r| r.owner);
+        let ob = self.records.get(&eb).and_then(|r| r.owner);
+        oa != Some(eb) && ob != Some(ea) && (oa.is_none() || oa != ob)
+    }
+}
+
+impl PhysicsHooks for OwnerFilterHooks<'_> {
+    fn filter_contact_pair(&self, context: &PairFilterContext) -> Option<SolverFlags> {
+        self.allows_pair(context.colliders, context.collider1, context.collider2)
+            .then_some(SolverFlags::COMPUTE_IMPULSES)
+    }
+
+    fn filter_intersection_pair(&self, context: &PairFilterContext) -> bool {
+        self.allows_pair(context.colliders, context.collider1, context.collider2)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -209,8 +237,14 @@ impl RapierBackend {
     /// CCD and contact resolution, retaining the dynamic body's free rotation.
     /// Fully dynamic joints remain under the iterative solver's control.
     fn project_kinematic_anchors(&mut self) {
-        for handle in self.links.values() {
-            let Some(joint) = self.impulse_joints.get(*handle) else {
+        let mut ordered: Vec<(u64, ImpulseJointHandle)> = self
+            .links
+            .iter()
+            .map(|(entity, &handle)| (entity.to_u64(), handle))
+            .collect();
+        ordered.sort_unstable_by_key(|&(id, _)| id);
+        for (_, handle) in ordered {
+            let Some(joint) = self.impulse_joints.get(handle) else {
                 continue;
             };
             let parent = &self.bodies[joint.body1];
@@ -286,8 +320,26 @@ impl RapierBackend {
             {
                 continue;
             }
-            let v = drive.relative_rotation.to_scaled_axis();
-            for (axis, angle) in axes.into_iter().zip(v.to_array()) {
+            if drive.stiffness <= 0. && drive.damping <= 0. {
+                for axis in axes {
+                    j.data.motor_axes.remove(axis.into());
+                    j.data.set_motor_max_force(axis, 0.0);
+                }
+                continue;
+            }
+            let q = if drive.relative_rotation.w < 0.0 {
+                -drive.relative_rotation
+            } else {
+                drive.relative_rotation
+            };
+            // Match Rapier 0.22's angular motor coordinate (`2 * asin(ang_err.imag[i])`).
+            let angles = [
+                2.0 * q.x.clamp(-1.0, 1.0).asin(),
+                2.0 * q.y.clamp(-1.0, 1.0).asin(),
+                2.0 * q.z.clamp(-1.0, 1.0).asin(),
+            ];
+            for (axis, angle) in axes.into_iter().zip(angles) {
+                j.data.set_motor_max_force(axis, f32::MAX);
                 j.data.set_motor_position(
                     axis,
                     angle,
@@ -372,6 +424,7 @@ impl PhysicsBackend for RapierBackend {
                     rb,
                     col,
                     kind: spawn.kind,
+                    owner: None,
                     previous: None,
                 },
             );
@@ -381,6 +434,17 @@ impl PhysicsBackend for RapierBackend {
         }
 
         self.sync_joints(inputs);
+        // 2A. Sync bone ownership and enable pair-filter hooks only on owned bone colliders
+        for &(entity, owner) in &inputs.bone_owners {
+            if let Some(rec) = self.entity_map.get_mut(&entity) {
+                rec.owner = Some(owner);
+                if let Some(col) = self.colliders.get_mut(rec.col) {
+                    col.set_active_hooks(
+                        ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::FILTER_INTERSECTION_PAIR,
+                    );
+                }
+            }
+        }
         // 2B. Apply CollisionGroups bitmask filters & generic trigger impulse zones
         for &(entity, memberships, filter) in &inputs.collision_filters {
             if let Some(rec) = self.entity_map.get(&entity)
@@ -510,6 +574,9 @@ impl PhysicsBackend for RapierBackend {
             }
         }
 
+        let hooks = OwnerFilterHooks {
+            records: &self.entity_map,
+        };
         let contacts = Contacts {
             records: &self.entity_map,
             origin: self.physics_origin,
@@ -528,7 +595,7 @@ impl PhysicsBackend for RapierBackend {
             &mut self.multibody_joints,
             &mut self.ccd_solver,
             None,
-            &(),
+            &hooks,
             &contacts,
         );
 
@@ -574,7 +641,9 @@ impl PhysicsBackend for RapierBackend {
                 let v = *body.linvel();
                 let mut next_v = v;
                 let mut applied = false;
-                if impulse.y.abs() > 1e-4 && v.y < impulse.y * 0.6 {
+                if (impulse.y > 1e-4 && v.y < impulse.y * 0.6)
+                    || (impulse.y < -1e-4 && v.y > impulse.y * 0.6)
+                {
                     next_v.y = impulse.y;
                     applied = true;
                 }
@@ -606,10 +675,15 @@ impl PhysicsBackend for RapierBackend {
         outputs.step_ms = self.last_step_ms;
         let mut sleeping = 0u32;
 
-        for (&entity, rec) in &self.entity_map {
-            if !matches!(rec.kind, BodyKind::Dynamic) {
-                continue;
-            }
+        let mut dynamic_entities: Vec<EntityId> = self
+            .entity_map
+            .iter()
+            .filter_map(|(&entity, rec)| matches!(rec.kind, BodyKind::Dynamic).then_some(entity))
+            .collect();
+        dynamic_entities.sort_unstable_by_key(|e| e.to_u64());
+
+        for entity in dynamic_entities {
+            let rec = &self.entity_map[&entity];
             if let Some(body) = self.bodies.get(rec.rb) {
                 let is_sleep = body.is_sleeping();
                 if is_sleep {
@@ -732,5 +806,88 @@ mod tests {
         assert!((hit.normal_speeds[source] - 3.).abs() < 0.05);
         assert_eq!(hit.normal_speeds[1 - source], 0.);
         assert!(backend.bodies[backend.entity_map[&id].rb].linvel().x > 0.);
+    }
+
+    #[test]
+    fn zero_stiffness_and_damping_drive_swings_freely_and_negative_w_converges() {
+        let mut backend = RapierBackend::new();
+        let a = EntityId::new(1, 1);
+        let b = EntityId::new(2, 1);
+        let mut input = PhysicsInputBuffer::default();
+        input.spawn_bodies.extend([
+            sphere(1, BodyKind::Kinematic, DVec3::new(0., 2., 0.)),
+            sphere(2, BodyKind::Dynamic, DVec3::new(0., 1.5, 0.)),
+        ]);
+        input.joints.push((
+            b,
+            JointLink {
+                parent: a,
+                parent_anchor: Vec3::new(0., -0.5, 0.),
+                child_anchor: Vec3::ZERO,
+                angular_limit: None,
+            },
+        ));
+        // Zero stiffness/damping must disable angular motors so angular impulse spins freely.
+        input.drives.push(crate::JointDrive {
+            child: b,
+            relative_rotation: Quat::IDENTITY,
+            stiffness: 0.0,
+            damping: 0.0,
+        });
+        backend.advance(&input, FIXED_DT, 1);
+        backend.bodies[backend.entity_map[&b].rb].set_angvel(vector![0., 5., 0.], true);
+        input.clear();
+        input.drives.push(crate::JointDrive {
+            child: b,
+            relative_rotation: Quat::IDENTITY,
+            stiffness: 0.0,
+            damping: 0.0,
+        });
+        backend.advance(&input, FIXED_DT, 4);
+        assert!(
+            backend.bodies[backend.entity_map[&b].rb].angvel().y > 3.5,
+            "zero stiffness/damping motor must not lock angular velocity"
+        );
+
+        // Negative-w target quaternion (-q represents the same small rotation as +q).
+        let target = -Quat::from_rotation_x(0.35);
+        assert!(target.w < 0.0);
+        for _ in 0..40 {
+            input.clear();
+            input.drives.push(crate::JointDrive {
+                child: b,
+                relative_rotation: target,
+                stiffness: 180.0,
+                damping: 18.0,
+            });
+            backend.advance(&input, FIXED_DT, 1);
+        }
+        let iso = backend.bodies[backend.entity_map[&b].rb].position();
+        let r = iso.rotation.quaternion();
+        let actual = Quat::from_xyzw(r.i, r.j, r.k, r.w).normalize();
+        assert!(
+            actual.angle_between(Quat::from_rotation_x(0.35)) < 0.12,
+            "negative-w target should converge near +0.35 rad, got angle_err={}",
+            actual.angle_between(Quat::from_rotation_x(0.35))
+        );
+    }
+
+    #[test]
+    fn sibling_bones_do_not_self_collide() {
+        let mut backend = RapierBackend::new();
+        let owner = EntityId::new(10, 1);
+        let bone_a = EntityId::new(11, 1);
+        let bone_b = EntityId::new(12, 1);
+        let mut input = PhysicsInputBuffer::default();
+        input.spawn_bodies.extend([
+            sphere(11, BodyKind::Dynamic, DVec3::ZERO),
+            sphere(12, BodyKind::Dynamic, DVec3::new(0.05, 0., 0.)),
+        ]);
+        input.bone_owners.extend([(bone_a, owner), (bone_b, owner)]);
+        backend.advance(&input, FIXED_DT, 3);
+        assert!(
+            backend.last_contacts.is_empty(),
+            "sibling bones of the same owner must not generate self-contacts"
+        );
     }
 }

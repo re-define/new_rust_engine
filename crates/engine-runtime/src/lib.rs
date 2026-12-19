@@ -20,18 +20,17 @@ pub use engine_core::system_graph::SystemSpec;
 pub use engine_core::time::{FrameInput, FrameTime, TimeMode};
 pub use engine_core::trace::Trace;
 pub use engine_render_core::{MemoryPressure, RenderMemoryStats};
-pub use engine_rhi_vulkan::ResourceValidation;
 pub use engine_rhi_vulkan::{
-    GpuAllocationReport, GpuBatch, GpuFrame, GpuPass, GpuPassKind, GpuProfileMode, GpuProfiler,
-    GpuQueue, MemoryClass,
+    GpuAllocationReport, GpuProfiler, ResourceValidation, SwapchainConfig,
 };
 pub use render_thread::{RenderThread, RenderThreadMetrics};
 pub use runtime::{
     AgentCheckpoint, AgentController, AgentView, AnimationEvents, EngineConfig, EngineRuntime,
-    FrameOutcome, NpcAgent, NpcMoverSystem, PhysicsFeedback, PosePublicationStats, QueryStamp,
-    SceneQueries, WorldSystemGraph,
+    FrameOutcome, NpcAgent, NpcMoverSystem, PhysicsFeedback, PosePublicationStats, PreparedSurface,
+    QueryStamp, SceneQueries, WorldSystemGraph,
 };
 pub use telemetry::{
-    ChunkEntityEntry, ChunkInspectorSnapshot, ChunkSummaryItem, InputEvent, TelemetrySnapshot,
-    UiBridge, UiCommand,
+    ChunkEntityEntry, ChunkInspectorSnapshot, ChunkSummaryItem, GpuBatch, GpuFrame, GpuPass,
+    GpuPassKind, GpuProfileMode, GpuQueue, InputEvent, MemoryClass, TelemetrySnapshot, UiBridge,
+    UiCommand,
 };

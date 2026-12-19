@@ -16,12 +16,17 @@ pub(crate) struct RigConsumers {
     tick: u64,
     fallback: Option<AssetId>,
     meshes: HashMap<AssetId, Option<Box<[usize]>>>,
+    /// Specific actors requiring full-skeleton FK (`BoneCollider` or `AssemblyComponent`),
+    /// allowing sibling actors sharing the same skeleton to retain reduced skeletal LOD.
+    full_skeleton_actors: HashSet<EntityId>,
     pub(super) dirty: bool,
 }
 
 #[derive(Default)]
 struct Demand {
     complete: bool,
+    actors: HashSet<EntityId>,
+    full_actors: HashSet<EntityId>,
     meshes: HashSet<AssetId>,
     sockets: Vec<usize>,
 }
@@ -75,6 +80,10 @@ impl RigConsumers {
         self.dirty |= self.meshes.remove(&id).is_some();
     }
 
+    pub(super) fn needs_full_skeleton(&self, entity: EntityId) -> bool {
+        self.full_skeleton_actors.contains(&entity)
+    }
+
     fn needs_refresh(&self, world: &World, fallback: Option<AssetId>) -> bool {
         let tick = self.tick;
         let actor_part = |id| {
@@ -117,6 +126,11 @@ impl RigConsumers {
         self.fallback = fallback;
         self.dirty = false;
         let demand = collect(world, ids, fallback, |id| rigs.contains_key(&id));
+        self.full_skeleton_actors.clear();
+        for set in demand.values() {
+            self.full_skeleton_actors
+                .extend(set.full_actors.iter().copied());
+        }
         self.meshes
             .retain(|id, _| demand.values().any(|set| set.meshes.contains(id)));
         for (key, rig) in rigs.iter_mut() {
@@ -137,10 +151,11 @@ impl RigConsumers {
                 .map(|s| s.0)
                 .filter(|id| id.is_valid())
                 .or(fallback);
+            let force_full = self.needs_full_skeleton(id);
             if let Some(rig) = key.and_then(|key| rigs.get(&key))
                 && world
                     .component::<UafInstance>(id)
-                    .is_some_and(|a| a.needs_display_refresh(&rig.binding))
+                    .is_some_and(|a| a.needs_display_refresh_for(&rig.binding, force_full))
                 && let Some(a) = world.component_mut::<UafInstance>(id)
             {
                 a.complete_display(&rig.skeleton, &rig.binding);
@@ -155,7 +170,9 @@ impl RigConsumers {
         assets: &AssetRegistry,
         count: usize,
     ) -> Option<Vec<usize>> {
-        if set.complete || set.meshes.is_empty() {
+        let all_full =
+            !set.actors.is_empty() && set.actors.iter().all(|a| set.full_actors.contains(a));
+        if set.complete || all_full || set.meshes.is_empty() {
             return None;
         }
         let mut required = set.sockets.clone();
@@ -192,8 +209,9 @@ fn collect(
                 return;
             };
             let set = demand.entry(key).or_default();
+            set.actors.insert(owner);
             if world.component::<AssemblyComponent>(id).is_some() {
-                set.complete = true;
+                set.full_actors.insert(owner);
             }
             if let Some(mesh) = meshes(id) {
                 set.meshes.insert(mesh.0);
@@ -221,7 +239,11 @@ fn collect(
     }
     for (_, body) in world.query::<crate::BoneCollider>() {
         if let Some(key) = rig_of(body.owner) {
-            demand.entry(key).or_default().complete = true;
+            demand
+                .entry(key)
+                .or_default()
+                .full_actors
+                .insert(body.owner);
         }
     }
     demand

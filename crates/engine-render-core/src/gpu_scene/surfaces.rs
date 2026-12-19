@@ -251,7 +251,7 @@ impl GpuSceneCache {
         let entry = self.surfaces.entries.get_mut(&key).unwrap();
         entry.cutout = m.alpha_cutoff > 0.;
         entry.interpreted = encoded.program != 0;
-        entry.transmissive = m.shading == engine_assets::ShadingModel::Pbr
+        entry.transmissive = m.shading == engine_assets::ShadingModel::PBR
             && m.layers.transmission > 0.
             && m.layers.subsurface == 0.;
         self.pending_mat_uploads.insert(slot, encoded);

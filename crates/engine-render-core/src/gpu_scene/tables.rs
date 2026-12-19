@@ -3,7 +3,7 @@ use super::*;
 
 fn stage_table<T: bytemuck::Pod>(
     table: &mut BTreeMap<u32, T>,
-    buffer: vk::Buffer,
+    buffer: BufferHandle,
     staging: &mut StagingRingBuffer,
     copies: &mut Vec<StagingCopyCmd>,
 ) -> Result<()> {
@@ -47,7 +47,7 @@ impl GpuSceneCache {
         cur_tl: u64,
         copies: &mut Vec<StagingCopyCmd>,
     ) -> Result<()> {
-        let before = copies.len();
+        let before_ring = copies.len();
         stage_table(
             &mut self.pending_mat_uploads,
             self.material_table_buf.handle,
@@ -66,7 +66,43 @@ impl GpuSceneCache {
             staging,
             copies,
         )?;
-        if copies.len() != before {
+        let mut ring_used = copies.len() != before_ring;
+        // Drain non-blocking mesh vertex/index/skin uploads through the staging ring
+        // (or a timeline-retired one-shot upload buffer if a mesh exceeds free ring space).
+        for (dst_buffer, bytes) in self.pending_mesh_data.drain(..) {
+            if bytes.is_empty() {
+                continue;
+            }
+            if let Some(alloc) = staging.allocate_and_write(&bytes, 16)? {
+                ring_used = true;
+                copies.push(StagingCopyCmd {
+                    src_buffer: alloc.buffer,
+                    src_offset: alloc.offset,
+                    dst_buffer,
+                    dst_offset: 0,
+                    size: alloc.size,
+                });
+            } else {
+                let mut overflow = GpuBuffer::new(
+                    Arc::clone(&self.device),
+                    MemoryClass::Upload,
+                    "MeshStageOverflow",
+                    bytes.len() as u64,
+                    BufferUsage::TRANSFER_SRC,
+                    MemoryLocation::CpuToGpu,
+                )?;
+                overflow.write_mapped(0, &bytes)?;
+                copies.push(StagingCopyCmd {
+                    src_buffer: overflow.handle,
+                    src_offset: 0,
+                    dst_buffer,
+                    dst_offset: 0,
+                    size: bytes.len() as u64,
+                });
+                self.deletions.push(cur_tl, overflow);
+            }
+        }
+        if ring_used {
             staging.mark_submitted(cur_tl);
         }
         Ok(())

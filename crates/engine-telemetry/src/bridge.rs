@@ -2,6 +2,10 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use engine_core::EntityId;
 use engine_core::time::{PhysicsStamp, QueryStamp};
 use engine_jobs::{TripleBuffer, TripleReader, TripleWriter};
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
 
 /// Virtual key codes for `InputEvent::KeyState` shared between `gpui` UI and Game Thread.
 pub mod input_keys {
@@ -17,10 +21,6 @@ pub mod input_keys {
     pub const KEY_TOGGLE_TOUR: u32 = 10;
     pub const KEY_PAUSE: u32 = 11;
     pub const KEY_STEP: u32 = 12;
-    pub const KEY_C: u32 = 13;
-    pub const KEY_X: u32 = 14;
-    pub const KEY_R: u32 = 15;
-    pub const KEY_T: u32 = 16;
 }
 
 /// Lock-free input sample captured by `gpui` UI / OS thread and consumed by Game Thread.
@@ -34,21 +34,175 @@ pub enum InputEvent {
     ToggleTour,
 }
 
-/// Async commands sent from `gpui` Inspector -> Game Thread (zero World lock!).
-#[derive(Clone, Debug)]
-pub enum UiCommand {
-    SelectEntity(Option<EntityId>),
-    /// Inspect entities inside spatial chunk `(gx, gz)` (or `None` to close chunk inspector).
-    InspectChunk(Option<[i32; 2]>),
-    /// Inspect entities inside the global Persistent Layer (Sun/Moon/NPCs/etc.).
-    InspectPersistentLayer,
-    SetViewportExtent([u32; 2]),
-    SetGpuProfile(u32, crate::GpuProfileMode),
-    SetShadowsEnabled(bool),
-    SetDenoiseEnabled(bool),
-    SetTaaEnabled(bool),
-    SetDayCycleEnabled(bool),
-    Shutdown,
+/// Open typed command envelope sent asynchronously from UI/Editor panels to the Game Thread.
+/// Downstream games and Studio panels can dispatch arbitrary custom command structs via
+/// [`UiCommand::new`] without modifying `engine-telemetry`.
+pub struct UiCommand {
+    type_id: TypeId,
+    name: &'static str,
+    payload: Box<dyn Any + Send + Sync>,
+}
+
+impl fmt::Debug for UiCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UiCommand")
+            .field("name", &self.name)
+            .field("type_id", &self.type_id)
+            .finish()
+    }
+}
+
+impl UiCommand {
+    pub fn new<T: Send + Sync + 'static>(command: T) -> Self {
+        Self {
+            type_id: TypeId::of::<T>(),
+            name: std::any::type_name::<T>(),
+            payload: Box::new(command),
+        }
+    }
+
+    pub fn type_id(&self) -> TypeId {
+        self.type_id
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    pub fn is<T: Send + Sync + 'static>(&self) -> bool {
+        self.type_id == TypeId::of::<T>()
+    }
+
+    pub fn downcast_ref<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.payload.downcast_ref::<T>()
+    }
+
+    pub fn downcast<T: Send + Sync + 'static>(self) -> Result<T, Self> {
+        if self.type_id == TypeId::of::<T>() {
+            Ok(*self.payload.downcast::<T>().expect("matched TypeId"))
+        } else {
+            Err(self)
+        }
+    }
+
+    pub fn select_entity(entity: Option<EntityId>) -> Self {
+        Self::new(commands::SelectEntity(entity))
+    }
+
+    pub fn inspect_chunk(coord: Option<[i32; 2]>) -> Self {
+        Self::new(commands::InspectChunk(coord))
+    }
+
+    pub fn inspect_persistent_layer() -> Self {
+        Self::new(commands::InspectPersistentLayer)
+    }
+
+    pub fn set_viewport_extent(extent: [u32; 2]) -> Self {
+        Self::new(commands::SetViewportExtent(extent))
+    }
+
+    pub fn set_gpu_profile(window: u32, mode: crate::GpuProfileMode) -> Self {
+        Self::new(commands::SetGpuProfile(window, mode))
+    }
+
+    pub fn set_shadows_enabled(enabled: bool) -> Self {
+        Self::new(commands::SetShadowsEnabled(enabled))
+    }
+
+    pub fn set_denoise_enabled(enabled: bool) -> Self {
+        Self::new(commands::SetDenoiseEnabled(enabled))
+    }
+
+    pub fn set_taa_enabled(enabled: bool) -> Self {
+        Self::new(commands::SetTaaEnabled(enabled))
+    }
+
+    pub fn set_day_cycle_enabled(enabled: bool) -> Self {
+        Self::new(commands::SetDayCycleEnabled(enabled))
+    }
+
+    pub fn shutdown() -> Self {
+        Self::new(commands::Shutdown)
+    }
+}
+
+/// Built-in Studio & engine control commands carried inside [`UiCommand`].
+pub mod commands {
+    use engine_core::EntityId;
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct SelectEntity(pub Option<EntityId>);
+    #[derive(Clone, Copy, Debug)]
+    pub struct InspectChunk(pub Option<[i32; 2]>);
+    #[derive(Clone, Copy, Debug)]
+    pub struct InspectPersistentLayer;
+    #[derive(Clone, Copy, Debug)]
+    pub struct SetViewportExtent(pub [u32; 2]);
+    #[derive(Clone, Copy, Debug)]
+    pub struct SetGpuProfile(pub u32, pub crate::GpuProfileMode);
+    #[derive(Clone, Copy, Debug)]
+    pub struct SetShadowsEnabled(pub bool);
+    #[derive(Clone, Copy, Debug)]
+    pub struct SetDenoiseEnabled(pub bool);
+    #[derive(Clone, Copy, Debug)]
+    pub struct SetTaaEnabled(pub bool);
+    #[derive(Clone, Copy, Debug)]
+    pub struct SetDayCycleEnabled(pub bool);
+    #[derive(Clone, Copy, Debug)]
+    pub struct Shutdown;
+}
+
+/// Authoritative Studio toggle states published in [`TelemetrySnapshot::sections`] so UI controls
+/// stay synchronized with CLI flags and runtime changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StudioControlState {
+    pub shadows_enabled: bool,
+    pub denoise_enabled: bool,
+    pub taa_enabled: bool,
+    pub day_cycle_enabled: bool,
+}
+
+impl Default for StudioControlState {
+    fn default() -> Self {
+        Self {
+            shadows_enabled: true,
+            denoise_enabled: true,
+            taa_enabled: true,
+            day_cycle_enabled: true,
+        }
+    }
+}
+
+/// Extensible typed telemetry section map attached to [`TelemetrySnapshot`].
+/// Subsystems and game modules can publish arbitrary read-only snapshots without
+/// adding fields to `TelemetrySnapshot`.
+#[derive(Clone, Default)]
+pub struct TelemetrySections {
+    entries: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+}
+
+impl fmt::Debug for TelemetrySections {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelemetrySections")
+            .field("count", &self.entries.len())
+            .finish()
+    }
+}
+
+impl TelemetrySections {
+    pub fn insert<T: Send + Sync + 'static>(&mut self, value: T) {
+        self.entries.insert(TypeId::of::<T>(), Arc::new(value));
+    }
+
+    pub fn insert_arc<T: Send + Sync + 'static>(&mut self, value: Arc<T>) {
+        self.entries.insert(TypeId::of::<T>(), value);
+    }
+
+    pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.entries
+            .get(&TypeId::of::<T>())
+            .and_then(|v| v.downcast_ref::<T>())
+    }
 }
 
 /// Compact per-chunk summary rendered in the `gpui` World Partition Chunk Map & List.
@@ -131,12 +285,17 @@ pub struct TelemetrySnapshot {
     pub inspected_chunk: Option<ChunkInspectorSnapshot>,
     pub selected_entity: Option<EntityId>,
     pub selected_details: Vec<String>,
+    /// Extensible subsystem/plugin telemetry sections.
+    pub sections: TelemetrySections,
 }
+
+/// Channel sender for dispatching open [`UiCommand`] envelopes from UI/Studio panels.
+pub type CommandSender = Sender<UiCommand>;
 
 /// Split endpoints connecting the `gpui` Main/UI Thread and the Engine Game Thread with zero locks.
 pub struct UiBridge {
     pub input_tx: Sender<InputEvent>,
-    pub cmd_tx: Sender<UiCommand>,
+    pub cmd_tx: CommandSender,
     pub telemetry_rx: TripleReader<TelemetrySnapshot>,
 }
 

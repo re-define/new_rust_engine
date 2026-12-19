@@ -1,13 +1,13 @@
 use super::*;
-use ash::vk::Handle;
+use engine_rhi::{Extent3D, Format, ImageAspect, ImageLayout, Rect2D};
 
 fn dummy_img(handle: u64, mips: u32) -> RenderImageResource {
     RenderImageResource {
-        image: vk::Image::from_raw(handle),
-        view: vk::ImageView::null(),
-        format: vk::Format::R16G16B16A16_SFLOAT,
-        aspect: vk::ImageAspectFlags::COLOR,
-        extent: vk::Extent3D {
+        image: ImageHandle::from_raw(handle),
+        view: engine_rhi::ImageViewHandle::null(),
+        format: Format::R16G16B16A16Sfloat,
+        aspect: ImageAspect::COLOR,
+        extent: Extent3D {
             width: 64,
             height: 64,
             depth: 1,
@@ -21,9 +21,9 @@ fn dummy_img(handle: u64, mips: u32) -> RenderImageResource {
 #[test]
 fn rdg_dead_pass_culling_and_barrier_synthesis() {
     let mut rdg = GpuSystemGraph::new();
-    let a = rdg.register_image(dummy_img(1, 1), vk::ImageLayout::UNDEFINED);
-    let b = rdg.register_image(dummy_img(2, 1), vk::ImageLayout::UNDEFINED);
-    let dead = rdg.register_image(dummy_img(3, 1), vk::ImageLayout::UNDEFINED);
+    let a = rdg.register_image(dummy_img(1, 1), ImageLayout::Undefined);
+    let b = rdg.register_image(dummy_img(2, 1), ImageLayout::Undefined);
+    let dead = rdg.register_image(dummy_img(3, 1), ImageLayout::Undefined);
 
     rdg.add_image_system(
         "produce_a",
@@ -63,9 +63,9 @@ fn rdg_dead_pass_culling_and_barrier_synthesis() {
 fn rdg_buffer_culling_read_read_elision_and_per_mip_bloom() {
     let mut rdg = GpuSystemGraph::new();
     rdg.set_split_barriers_enabled(false);
-    let buf_live = rdg.track_buffer(vk::Buffer::from_raw(100));
-    let buf_dead = rdg.track_buffer(vk::Buffer::from_raw(101));
-    let bloom = rdg.register_image(dummy_img(200, 3), vk::ImageLayout::UNDEFINED);
+    let buf_live = rdg.track_buffer(BufferHandle::from_raw(100));
+    let buf_dead = rdg.track_buffer(BufferHandle::from_raw(101));
+    let bloom = rdg.register_image(dummy_img(200, 3), ImageLayout::Undefined);
 
     rdg.add_system(
         "write_live_buf",
@@ -141,18 +141,18 @@ fn rdg_async_compute_fork_join_and_transient_aliasing() {
     rdg.set_async_compute_enabled(true);
     let gbuf = rdg.register_aliased_image(
         dummy_img(10, 1),
-        vk::ImageLayout::UNDEFINED,
+        ImageLayout::Undefined,
         RdgAliasRegion {
             heap_id: 0,
             byte_start: 0,
             byte_end: 16_000_000,
         },
     );
-    let smap = rdg.register_image(dummy_img(11, 1), vk::ImageLayout::UNDEFINED);
-    let gtao = rdg.register_image(dummy_img(12, 1), vk::ImageLayout::UNDEFINED);
+    let smap = rdg.register_image(dummy_img(11, 1), ImageLayout::Undefined);
+    let gtao = rdg.register_image(dummy_img(12, 1), ImageLayout::Undefined);
     let hdr = rdg.register_aliased_image(
         dummy_img(13, 1),
-        vk::ImageLayout::UNDEFINED,
+        ImageLayout::Undefined,
         RdgAliasRegion {
             heap_id: 0,
             byte_start: 0,
@@ -187,7 +187,7 @@ fn rdg_async_compute_fork_join_and_transient_aliasing() {
         false,
     );
     // Pass 3 (Graphics): Lighting joins `smap` + `gtao` + `gbuf` (last use of `gbuf`!)
-    let lit = rdg.register_image(dummy_img(14, 1), vk::ImageLayout::UNDEFINED);
+    let lit = rdg.register_image(dummy_img(14, 1), ImageLayout::Undefined);
     rdg.add_image_system(
         "Lighting",
         vec![
@@ -234,7 +234,7 @@ fn rdg_async_compute_fork_join_and_transient_aliasing() {
             _ => None,
         })
         .unwrap();
-    assert!(memory.dst_access.contains(vk::AccessFlags2::MEMORY_READ));
+    assert!(memory.dst_access.contains(AccessFlags::MEMORY_READ));
     assert!(
         memory.dst_access.contains(
             RdgUsage::ComputeStorageWrite
@@ -258,7 +258,7 @@ fn rdg_partial_alias_does_not_forget_the_rest_of_the_heap() {
     {
         let image = graph.register_aliased_image(
             dummy_img(id as u64 + 1, 1),
-            vk::ImageLayout::UNDEFINED,
+            ImageLayout::Undefined,
             RdgAliasRegion {
                 heap_id: 0,
                 byte_start,
@@ -285,7 +285,7 @@ fn merged_gpu_scope_preserves_all_executed_names() {
             vec![],
             GpuCommand::GraphicsSecondary {
                 rendering: DynamicRenderingPassDesc {
-                    render_area: vk::Rect2D::default(),
+                    render_area: Rect2D::default(),
                     color_attachments: Vec::new(),
                     depth_attachment: None,
                 },
@@ -305,9 +305,9 @@ fn merged_gpu_scope_preserves_all_executed_names() {
 #[test]
 fn rdg_split_barriers_and_renderpass_merging() {
     let mut rdg = GpuSystemGraph::new();
-    let a = rdg.register_image(dummy_img(30, 1), vk::ImageLayout::UNDEFINED);
-    let b = rdg.register_image(dummy_img(31, 1), vk::ImageLayout::UNDEFINED);
-    let out = rdg.register_image(dummy_img(32, 1), vk::ImageLayout::UNDEFINED);
+    let a = rdg.register_image(dummy_img(30, 1), ImageLayout::Undefined);
+    let b = rdg.register_image(dummy_img(31, 1), ImageLayout::Undefined);
+    let out = rdg.register_image(dummy_img(32, 1), ImageLayout::Undefined);
 
     // Pass 0 writes `a`, Pass 1 does independent work on `b`, Pass 2 reads `a` -> Split Barrier!
     rdg.add_image_system(
@@ -342,7 +342,7 @@ fn rdg_split_barriers_and_renderpass_merging() {
 }
 
 fn dispatch() -> GpuCommand {
-    GpuCommand::compute(vk::Pipeline::null(), &(), [1; 3])
+    GpuCommand::compute(PipelineHandle::null(), &(), [1; 3])
 }
 
 #[test]
@@ -350,7 +350,7 @@ fn capture_tracks_live_mips_and_disabled_compute_without_phantom_edges() {
     let mut graph = GpuSystemGraph::new();
     graph.capture(GraphSnapshot::default());
     graph.set_group("MipTest");
-    let image = graph.register_image(dummy_img(9, 3), vk::ImageLayout::UNDEFINED);
+    let image = graph.register_image(dummy_img(9, 3), ImageLayout::Undefined);
     for (mip, name) in ["A", "Dead", "B"].into_iter().enumerate() {
         graph.add_system(
             name,
@@ -471,8 +471,8 @@ fn queue_waits_preserve_all_edges_through_repeated_fallback_and_multiple_waves()
 fn transfer_and_indirect_operands_create_their_own_dependencies() {
     let mut g = GpuSystemGraph::new();
     g.capture(GraphSnapshot::default());
-    let a = g.track_buffer(vk::Buffer::from_raw(1));
-    let b = g.track_buffer(vk::Buffer::from_raw(2));
+    let a = g.track_buffer(BufferHandle::from_raw(1));
+    let b = g.track_buffer(BufferHandle::from_raw(2));
     g.fill_buffer("Zero", a, 0);
     g.copy_buffer("Copy", a, b, 12);
     g.add_system(
@@ -480,7 +480,7 @@ fn transfer_and_indirect_operands_create_their_own_dependencies() {
         RdgQueue::AsyncCompute,
         vec![],
         vec![],
-        DispatchSize::indirect(b).command(vk::Pipeline::null(), &(), false),
+        DispatchSize::indirect(b).command(PipelineHandle::null(), &(), false),
         true,
     );
     let (_, report) = g.compile(0, vec![]).unwrap();
@@ -497,7 +497,7 @@ fn invalid_resources_mips_and_alias_lifetimes_report_the_system() {
     g.fill_buffer("UnknownBuffer", RdgBufferId(100), 0);
     assert!(fail(g).contains("UnknownBuffer"));
     let mut g = GpuSystemGraph::new();
-    let img = g.register_image(dummy_img(1, 3), vk::ImageLayout::UNDEFINED);
+    let img = g.register_image(dummy_img(1, 3), ImageLayout::Undefined);
     g.add_system(
         "OutOfRange",
         RdgQueue::Graphics,
@@ -517,8 +517,8 @@ fn invalid_resources_mips_and_alias_lifetimes_report_the_system() {
         byte_start: 0,
         byte_end: 8,
     };
-    let a = g.register_aliased_image(dummy_img(1, 1), vk::ImageLayout::UNDEFINED, heap);
-    let b = g.register_aliased_image(dummy_img(2, 1), vk::ImageLayout::UNDEFINED, heap);
+    let a = g.register_aliased_image(dummy_img(1, 1), ImageLayout::Undefined, heap);
+    let b = g.register_aliased_image(dummy_img(2, 1), ImageLayout::Undefined, heap);
     for (name, id) in [("First", a), ("Conflict", b), ("Last", a)] {
         g.add_image_system(
             name,
@@ -535,11 +535,11 @@ fn invalid_resources_mips_and_alias_lifetimes_report_the_system() {
 fn indirect_ray_queries_consume_arguments_and_shader_data() {
     let mut g = GpuSystemGraph::new();
     g.capture(GraphSnapshot::default());
-    let args = g.import_graphics_compute(vk::Buffer::from_raw(1), true);
+    let args = g.import_graphics_compute(BufferHandle::from_raw(1), true);
     assert!(
         g.buffers[args.0 as usize]
             .stage
-            .contains(vk::PipelineStageFlags2::DRAW_INDIRECT)
+            .contains(StageFlags::DRAW_INDIRECT)
     );
     g.add_system(
         "Schedule",
@@ -554,7 +554,7 @@ fn indirect_ray_queries_consume_arguments_and_shader_data() {
         RdgQueue::Graphics,
         vec![],
         vec![(args, RdgBufferUsage::ComputeStorageRead)],
-        DispatchSize::indirect(args).command(vk::Pipeline::null(), &(), true),
+        DispatchSize::indirect(args).command(PipelineHandle::null(), &(), true),
         true,
     );
     assert!(matches!(
@@ -579,9 +579,9 @@ fn work_dimensions_and_tlas_reads_are_independent() {
         let mut g = GpuSystemGraph::new();
         g.set_async_compute_enabled(true);
         g.capture(GraphSnapshot::default());
-        let handle = vk::Buffer::from_raw(9);
+        let handle = BufferHandle::from_raw(9);
         let args = g.import_graphics_compute(handle, true);
-        let dst = g.import_graphics_compute(vk::Buffer::from_raw(10), false);
+        let dst = g.import_graphics_compute(BufferHandle::from_raw(10), false);
         g.add_system(
             "Producer",
             RdgQueue::Graphics,
@@ -604,7 +604,7 @@ fn work_dimensions_and_tlas_reads_are_independent() {
             RdgQueue::AsyncCompute,
             vec![],
             vec![(args, Read), (dst, Write)],
-            size.command(vk::Pipeline::null(), &7u32, ray),
+            size.command(PipelineHandle::null(), &7u32, ray),
             false,
         );
         g.add_system(
@@ -651,7 +651,7 @@ fn work_dimensions_and_tlas_reads_are_independent() {
 fn reject_misaligned_dispatch_offset_before_submission() {
     for ray in [false, true] {
         let mut graph = GpuSystemGraph::new();
-        let args = graph.import_graphics_compute(vk::Buffer::from_raw(11), true);
+        let args = graph.import_graphics_compute(BufferHandle::from_raw(11), true);
         let size = DispatchSize::Indirect {
             args_buffer: args,
             args_offset: 3,
@@ -659,7 +659,7 @@ fn reject_misaligned_dispatch_offset_before_submission() {
         graph.add_image_system(
             "BadArgs",
             vec![],
-            size.command(vk::Pipeline::null(), &(), ray),
+            size.command(PipelineHandle::null(), &(), ray),
             true,
         );
         let err = graph.compile(0, vec![]).err().unwrap();

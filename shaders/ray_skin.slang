@@ -2,7 +2,10 @@ import common;
 
 struct SkinPush {
     uint64_t input, actors, matrices, output;
-    uint64_t count;
+    uint count;
+    uint vertex_count;
+    uint pose_stride;
+    uint _pad;
 };
 [[vk::push_constant]] ConstantBuffer<SkinPush> pc;
 
@@ -11,9 +14,22 @@ struct SkinPush {
 void cs_main(uint3 id:SV_DispatchThreadID) {
     uint index = id.y * (65535u*128u) + id.x;
     if (index >= pc.count) return;
-    uint64_t vertex = pc.input + uint64_t(index)*28;
+    uint local_v = index;
+    uint actor_idx;
+    uint64_t dst_base = pc.output;
+    uint stride_count = pc.count;
+    if (pc.vertex_count > 0) {
+        actor_idx = index / pc.vertex_count;
+        local_v = index - actor_idx * pc.vertex_count;
+        dst_base = pc.output + uint64_t(actor_idx) * uint64_t(pc.pose_stride);
+        stride_count = pc.vertex_count;
+    }
+    uint64_t vertex = pc.input + uint64_t(local_v)*28;
     float3 bind = *(float3*)vertex;
-    uint4 range = ((uint4*)pc.actors)[*(uint*)(vertex+20)];
+    if (pc.vertex_count == 0) {
+        actor_idx = *(uint*)(vertex+20);
+    }
+    uint4 range = ((uint4*)pc.actors)[actor_idx];
     uint4 joints;
     float4 weights;
     unpackSkinVertex(vertex+12,0,joints,weights);
@@ -36,8 +52,8 @@ void cs_main(uint3 id:SV_DispatchThreadID) {
         p=lerp(bind,p,strength);
         n=lerp(normal,n,strength);
     }
-    ((float3*)pc.output)[index] = p;
-    ((float3*)(pc.output+pc.count*16))[index]=strength*delta;
+    ((float3*)dst_base)[local_v] = p;
+    ((float3*)(dst_base+uint64_t(stride_count)*16))[local_v]=strength*delta;
     int2 oct = int2(round(octEncode(dot(n,n)>1e-12 ? normalize(n) : normal)*32767));
-    ((uint*)(pc.output+pc.count*12))[index]=(uint(oct.x)&65535u) | (uint(oct.y)<<16);
+    ((uint*)(dst_base+uint64_t(stride_count)*12))[local_v]=(uint(oct.x)&65535u) | (uint(oct.y)<<16);
 }

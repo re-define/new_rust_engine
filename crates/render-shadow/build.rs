@@ -1,0 +1,76 @@
+use engine_shader_build::{ShaderTarget, compile_crate_shaders};
+
+fn main() {
+    let targets = [
+        ShaderTarget::cs_entry("vsm_check", "cluster_shadow_cull", "cs_check"),
+        ShaderTarget::cs_entry("vsm_indexed", "shadow_indexed", "cs_main"),
+        ShaderTarget::cs_entry("vsm_seed", "shadow_nodes", "cs_seed"),
+        ShaderTarget::cs_entry("vsm_nodes", "shadow_nodes", "cs_nodes"),
+        ShaderTarget::cs_entry("vsm_retry", "cluster_shadow_cull", "cs_retry"),
+        ShaderTarget::cs_entry("vsm_cull", "cluster_shadow_cull", "cs_main"),
+        ShaderTarget::cs_entry("vsm_clear", "vsm_populate", "cs_clear"),
+        ShaderTarget::cs("vsm_invalidate"),
+        ShaderTarget::cs("vsm_mark"),
+        ShaderTarget::cs("vsm_allocate"),
+        ShaderTarget::cs("vsm_populate"),
+        ShaderTarget::cs("shadow_mask"),
+        ShaderTarget::cs("ray_shadow"),
+        ShaderTarget::raster(
+            "CLUSTER_SHADOW_MESH",
+            "cluster_shadow_mesh",
+            "ms_main",
+            "mesh",
+            "cluster_shadow.mesh",
+            &[],
+        ),
+        ShaderTarget::raster(
+            "BRICK_SHADOW_MESH",
+            "brick_shadow_mesh",
+            "ms_main",
+            "mesh",
+            "brick_shadow.mesh",
+            &[],
+        ),
+        ShaderTarget::raster(
+            "BRICK_SHADOW_FRAG",
+            "brick_shadow_frag",
+            "fs_main",
+            "fragment",
+            "brick_shadow.frag",
+            &[0, 1, 2, 3, 4, 5],
+        ),
+        ShaderTarget::raster(
+            "FAR_COVERAGE_FRAG",
+            "vsm_raster",
+            "fs_far",
+            "fragment",
+            "far_coverage.frag",
+            &[],
+        ),
+        ShaderTarget::raster(
+            "VSM_RASTER_FRAG",
+            "vsm_raster",
+            "fs_main",
+            "fragment",
+            "vsm_raster.frag",
+            &[],
+        ),
+        ShaderTarget::raster(
+            "VSM_BRICK_FRAG",
+            "brick_shadow_frag",
+            "fs_vsm",
+            "fragment",
+            "vsm_brick.frag",
+            &[0, 1, 2, 3, 4, 5],
+        ),
+        ShaderTarget::raster(
+            "SHADOW_DEPTH_VERT",
+            "shadow_depth",
+            "vs_main",
+            "vertex",
+            "shadow_depth.vert",
+            &[],
+        ),
+    ];
+    compile_crate_shaders(&targets);
+}

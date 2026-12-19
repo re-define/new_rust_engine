@@ -11,12 +11,12 @@ mod tests;
 use crate::layout::GEOM_ROOT_BANK_PAGES;
 use crate::paging::{PageBudgets, PageLru};
 use anyhow::Result;
-use ash::vk;
 use engine_assets::{
     FixupChunk, GpuClusterAsset, GpuPagedClusterGroup, PageStreamingState, PagedDagMetadata,
     ROOT_PAGE_BYTES, STREAMING_PAGE_BYTES, decode_streaming_page_blob,
 };
 use engine_jobs::io::{IoLane, IoPool, IoReceipt, IoRequest, IoTicket};
+use engine_rhi::{BufferCopy, BufferUsage};
 use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd, StagingRingBuffer,
     VulkanDevice,
@@ -331,7 +331,7 @@ impl GeometryStreamingSystem {
     pub fn new(device: Arc<VulkanDevice>, pool: &IoPool) -> Result<Self> {
         let io = pool.lane("GeometryPage", Self::MAX_PENDING_PAGES as usize, 32 << 20);
         let stream_bytes = (Self::MAX_STREAMING_PAGES as u64) * (STREAMING_PAGE_BYTES as u64);
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let usage = BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST;
         let stream_pool_buf = GpuBuffer::new(
             Arc::clone(&device),
             MemoryClass::GeometryPool,
@@ -390,7 +390,7 @@ impl GeometryStreamingSystem {
                 MemoryClass::GeometryPool,
                 &format!("GeomRootPagePool_{}", self.root_banks.len()),
                 u64::from(GEOM_ROOT_BANK_PAGES) * ROOT_PAGE_BYTES as u64,
-                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
             )?);
             self.free_root_slots.extend((first..end).rev());
@@ -446,7 +446,7 @@ impl GeometryStreamingSystem {
                 MemoryClass::Geometry,
                 &format!("{name}_{mesh_name}"),
                 data.len().max(16) as u64,
-                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
             )
         };
@@ -483,7 +483,7 @@ impl GeometryStreamingSystem {
             MemoryClass::Upload,
             "StageDagMetadata",
             uploads.iter().map(|(_, bytes)| bytes.len() as u64).sum(),
-            vk::BufferUsageFlags::TRANSFER_SRC,
+            BufferUsage::TRANSFER_SRC,
             MemoryLocation::CpuToGpu,
         )?;
         let mut offset = 0;
@@ -493,18 +493,17 @@ impl GeometryStreamingSystem {
                 offset += bytes.len();
             }
         }
-        self.device.immediate_transfer_submit(|cmd| unsafe {
+        self.device.immediate_transfer_submit(|enc| {
             let mut src_offset = 0;
             for (buffer, bytes) in uploads {
                 if bytes.is_empty() {
                     continue;
                 }
                 let size = bytes.len() as u64;
-                self.device.device.cmd_copy_buffer(
-                    cmd,
+                enc.copy_buffer(
                     staging.handle,
                     buffer.handle,
-                    &[vk::BufferCopy {
+                    &[BufferCopy {
                         src_offset,
                         dst_offset: 0,
                         size,

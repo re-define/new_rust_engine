@@ -899,7 +899,7 @@ fn display_exposure_is_applied_once_and_metering_restarts_after_manual() -> Resu
     let gray = e.assets.insert_named(
         "exposure/gray",
         MaterialAsset {
-            shading: engine_assets::ShadingModel::Emitter,
+            shading: engine_assets::ShadingModel::EMITTER,
             emissive: [0.18; 3],
             base_color: [0., 0., 0., 1.],
             ..Default::default()
@@ -961,7 +961,7 @@ fn transmission_separates_sheets_closed_solids_and_occluded_backgrounds() -> Res
         ..Default::default()
     };
     let emitter = |emissive| MaterialAsset {
-        shading: engine_assets::ShadingModel::Emitter,
+        shading: engine_assets::ShadingModel::EMITTER,
         emissive,
         base_color: [0., 0., 0., 1.],
         ..Default::default()
@@ -1072,7 +1072,7 @@ fn cloud_extinction_reaches_the_receiver_and_clear_sky_is_recoverable() -> Resul
     let white = e.assets.insert_named(
         "sky/white",
         MaterialAsset {
-            shading: engine_assets::ShadingModel::Emitter,
+            shading: engine_assets::ShadingModel::EMITTER,
             base_color: [0., 0., 0., 1.],
             emissive: [0.5; 3],
             ..Default::default()

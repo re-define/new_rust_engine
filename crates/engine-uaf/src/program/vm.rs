@@ -183,7 +183,7 @@ impl EvaluationVm {
                         Modifier::Inertialize => signals.inertializing,
                         Modifier::FootIk => signals.grounded,
                         Modifier::UpperBody => signals.overlay,
-                        Modifier::DoubleJump => inst.graph.state == AnimState::DoubleJump,
+                        Modifier::DoubleJump => inst.graph.state == AnimState::DOUBLE_JUMP,
                         Modifier::Hit => signals.hit > 0.,
                     };
                     if enabled {

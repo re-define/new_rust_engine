@@ -147,8 +147,8 @@ mod tests {
         let mesh = |mesh_idx, index_count| MeshDrawInfo {
             mesh_idx,
             index_count,
-            index_buffer: vk::Buffer::null(),
-            index_type: vk::IndexType::UINT16,
+            index_buffer: BufferHandle::null(),
+            index_type: IndexType::Uint16,
             dag: None,
             bvh_depth: 0,
             revision: 1,

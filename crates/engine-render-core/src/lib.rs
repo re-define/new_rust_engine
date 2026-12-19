@@ -15,6 +15,7 @@ pub mod gpu_scene;
 pub mod layout;
 pub mod lighting_luts;
 pub mod paging;
+pub mod pipeline_registry;
 pub mod ray_scene;
 pub mod rdg;
 pub mod reconstruction;
@@ -24,7 +25,7 @@ pub mod streaming;
 pub mod systems;
 pub mod virtual_texture;
 
-pub mod shaders {
+pub(crate) mod shaders {
     include!(concat!(env!("OUT_DIR"), "/compiled_shaders.rs"));
 }
 
@@ -36,22 +37,27 @@ pub use config::{
 };
 pub use context::{LightingDemand, RenderContext, RenderRequests, RenderSystem, WorldGridDemand};
 pub use engine_core::system_graph::SystemSpec;
+pub use engine_rhi_vulkan::GpuBuffer;
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
 pub use gpu_scene::{
-    FrameRenderTargets, GpuMeshBuffers, GpuSceneCache, HiZLayout, MemoryPressure,
-    RenderMemoryStats, RenderPipelines,
+    FrameRenderTargets, GpuMeshBuffers, GpuSceneCache, HiZLayout, MemoryPressure, RenderMemoryStats,
 };
 pub use layout::cluster_args;
 pub use paging::PageBudgets;
+pub use pipeline_registry::{FeatureStorage, PipelineRegistry};
 pub use rdg::{
     DispatchSize, GpuCommand, GpuSystemGraph, QueueBatch, RdgAliasRegion, RdgBufferId,
     RdgBufferUsage, RdgCompileReport, RdgImageAccess, RdgImageId, RdgQueue, RdgUsage,
     RenderGraphCapture,
+    transient::{
+        IntervalPackSpec, PackResult, PackedPlacement, TransientExtent, TransientImageDesc,
+        TransientInterval, TransientLifetimePlan, TransientTargetPool, pack_transient_intervals,
+    },
 };
 pub use signals::{
     CameraLightGrid, ComputeBuffer, DiffuseExitance, DiffuseSignal, DirectionalCache,
-    FilteredShadow, LightingCacheFrame, PixelHistory, ScreenProbeSeeds, SkySpecular,
-    SpecularSignal,
+    ExposureState, FilteredShadow, LightingCacheFrame, PixelHistory, ScreenProbeSeeds,
+    SkyLutDirtyKey, SkyResources, SkySpecular, SkyState, SpecularSignal, VsmResources,
 };
 pub use snapshot::{
     CAMERA_FLAG_RESET_HISTORY, CameraSnapshot, ExtractionCache, FAR_SHADOW_MIN_RADIUS_M,

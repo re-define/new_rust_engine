@@ -29,3 +29,4 @@ Thumbs.db
 /captures/**/profile.json
 /assets/baked_vtex/
 /assets/baked_dag/
+/assets/pipeline_cache/

@@ -1,11 +1,16 @@
 //! Optional bone bodies. Simulation never writes the actor's Mover root or UAF source pose.
+//!
+//! Physics simulation runs asynchronously (1-frame pipeline), so `PhysicalPose` tracks the
+//! root transform submitted alongside each physics frame and converts solved dynamic bone
+//! transforms back to actor-local space using that matching root before blending onto the
+//! current frame's animated parent hierarchy.
 use crate::AgentActivity;
 use engine_assets::SkeletonAsset;
 use engine_core::{EntityId, EntityTags};
 use engine_physics::{JointDrive, JointLink, PhysicsInputBuffer};
 use engine_uaf::{ContactReport, FullBodyRig};
 use engine_world::World;
-use glam::Mat4;
+use glam::{DVec3, Mat4, Quat, Vec3};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug)]
@@ -18,13 +23,87 @@ pub struct BoneCollider {
     pub stiffness: f32,
     pub damping: f32,
 }
+
 #[derive(Default)]
 pub(crate) struct PhysicalPose {
     bindings: Vec<(EntityId, BoneCollider)>,
     source: Vec<Mat4>,
     displayed: Vec<Mat4>,
+    order: Vec<usize>,
+    /// Authoritative actor root `(origin, rot, scale)` submitted in Frame N's `prepare_targets`.
+    submitted_root: Option<(DVec3, Quat, Vec3)>,
+    /// Authoritative actor root corresponding to the async Frame N-1 solve currently in `World`.
+    prev_submitted_root: Option<(DVec3, Quat, Vec3)>,
     pub previous: Vec<Mat4>,
 }
+
+/// Safe TRS decomposition avoiding panics on degenerate/negative determinants.
+fn safe_decompose(m: Mat4) -> Option<(Vec3, Quat, Vec3)> {
+    let det = m.determinant();
+    if !det.is_finite() || det.abs() < 1e-10 {
+        return None;
+    }
+    let sx = m.x_axis.truncate().length();
+    let sy = m.y_axis.truncate().length();
+    let sz = m.z_axis.truncate().length();
+    if sx < 1e-6 || sy < 1e-6 || sz < 1e-6 {
+        return None;
+    }
+    let sign = if det < 0.0 { -1.0 } else { 1.0 };
+    let scale = Vec3::new(sx * sign, sy, sz);
+    let rot_mat = glam::Mat3::from_cols(
+        m.x_axis.truncate() / scale.x,
+        m.y_axis.truncate() / scale.y,
+        m.z_axis.truncate() / scale.z,
+    );
+    let rot = Quat::from_mat3(&rot_mat).normalize();
+    let pos = m.w_axis.truncate();
+    rot.is_finite().then_some((scale, rot, pos))
+}
+
+/// Canonicalize quaternion to the `w >= 0` hemisphere.
+#[inline]
+fn canonical_quat(q: Quat) -> Quat {
+    let q = q.normalize();
+    if q.w < 0.0 { -q } else { q }
+}
+
+/// Compute a parent-before-child evaluation order even for glTF skeletons whose
+/// joint indices are not strictly topologically sorted.
+fn fill_topological_order(parents: &[Option<u16>], out: &mut Vec<usize>) {
+    out.clear();
+    let n = parents.len();
+    out.reserve(n);
+    let mut state = vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = done
+    let mut stack = Vec::with_capacity(n);
+    for root in 0..n {
+        if state[root] != 0 {
+            continue;
+        }
+        stack.push((root, false));
+        while let Some((node, expanded)) = stack.pop() {
+            if expanded {
+                if state[node] != 2 {
+                    state[node] = 2;
+                    out.push(node);
+                }
+                continue;
+            }
+            if state[node] != 0 {
+                continue;
+            }
+            state[node] = 1;
+            stack.push((node, true));
+            if let Some(p) = parents[node] {
+                let p = usize::from(p);
+                if p < n && state[p] == 0 {
+                    stack.push((p, false));
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn reconcile(
     world: &mut World,
     poses: &mut HashMap<EntityId, PhysicalPose>,
@@ -109,20 +188,24 @@ pub(crate) fn reconcile(
     }
     poses.retain(|_, p| !p.bindings.is_empty());
 }
+
 pub(crate) struct PoseConstraints<'a> {
     pub rig: Option<&'a FullBodyRig>,
     pub contacts: &'a ContactReport,
     pub reset: bool,
+    /// True only when `PhysicsSimulation` synchronously completed this frame (`TimeMode::SingleStep`).
+    /// On normal async frames (`false`), solved dynamic bodies belong to Frame `N-1`.
+    pub sync_step: bool,
 }
 
 impl PhysicalPose {
     /// PrePhysics phase: extracts model-space source bone poses from the evaluated UAF palette
-    /// and submits kinematic bone targets, teleports, and dynamic `JointDrive` motors before
-    /// `PhysicsSimulation` runs.
+    /// using precomputed `bind_model` (avoiding per-frame matrix inversions) and submits
+    /// kinematic bone targets, teleports, and canonicalized dynamic `JointDrive` motors.
     pub fn prepare_targets(
         &mut self,
         world: &World,
-        skeleton: &SkeletonAsset,
+        bind_model: &[Mat4],
         palette: &[Mat4],
         input: &mut PhysicsInputBuffer,
         reset: bool,
@@ -135,52 +218,54 @@ impl PhysicalPose {
         };
         if !activity.systems.physics {
             self.source.clear();
+            self.submitted_root = None;
+            self.prev_submitted_root = None;
             return;
         }
         let Some(row) = world.get_row(owner) else {
             return;
         };
         let origin = world.world_position(owner).unwrap();
-        let root = row.transform.rot();
+        let root = row.transform.rot().normalize();
         let scale = row.transform.scl();
-        if scale.abs().min_element() < 1e-6 || skeleton.inverse_bind_matrices.len() != palette.len()
-        {
+        if scale.abs().min_element() < 1e-6 || bind_model.len() != palette.len() {
             self.source.clear();
             return;
         }
+        let current_root = (origin, root, scale);
+        self.prev_submitted_root = if reset {
+            Some(current_root)
+        } else {
+            self.submitted_root.or(Some(current_root))
+        };
+        self.submitted_root = Some(current_root);
+
         self.source.clear();
-        self.source.extend(
-            palette
-                .iter()
-                .zip(&skeleton.inverse_bind_matrices)
-                .map(|(skin, ibm)| *skin * ibm.inverse()),
-        );
+        self.source
+            .extend(palette.iter().zip(bind_model).map(|(skin, bm)| *skin * *bm));
         for (i, &pose) in self.source.iter().enumerate() {
             if let Some(&(id, binding)) = self.bindings.iter().find(|(_, b)| b.joint == i)
                 && let Some(body) = world.get_row(id)
+                && let Some((_, q, t)) = safe_decompose(pose)
             {
-                let (_, q, t) = pose.to_scale_rotation_translation();
+                let world_pos = origin + (root * (scale * t)).as_dvec3();
                 if reset {
-                    input
-                        .teleports
-                        .push((id, origin + (root * (scale * t)).as_dvec3()));
+                    input.teleports.push((id, world_pos));
                 }
                 if body.tags.contains(EntityTags::KINEMATIC) {
-                    input.pose_targets.push((
-                        id,
-                        origin + (root * (scale * t)).as_dvec3(),
-                        (root * q).normalize(),
-                    ));
+                    input
+                        .pose_targets
+                        .push((id, world_pos, (root * q).normalize()));
                 } else if body.tags.contains(EntityTags::DYNAMIC_BODY)
                     && let Some(link) = world.component::<JointLink>(id)
                     && let Some(parent) = world.component::<BoneCollider>(link.parent)
                     && parent.owner == owner
                     && parent.joint < self.source.len()
+                    && let Some((_, parent_q, _)) = safe_decompose(self.source[parent.joint])
                 {
-                    let parent_q = self.source[parent.joint].to_scale_rotation_translation().1;
                     input.drives.push(JointDrive {
                         child: id,
-                        relative_rotation: (parent_q.inverse() * q).normalize(),
+                        relative_rotation: canonical_quat(parent_q.inverse() * q),
                         stiffness: binding.stiffness,
                         damping: binding.damping,
                     });
@@ -190,11 +275,14 @@ impl PhysicalPose {
     }
 
     /// PostPhysics / EndPhysics phase: blends synced dynamic rigid-body transforms back into
-    /// the displayed skin palette while preserving connected limb pivots and contact locks.
+    /// the displayed skin palette. On async frames, body world poses from Frame `N-1` are
+    /// converted to actor-local space using `prev_submitted_root` so rapid character turns
+    /// do not introduce 1-frame rotational drag onto dynamic limbs.
     pub fn blend_physics(
         &mut self,
         world: &World,
         skeleton: &SkeletonAsset,
+        bind_model: &[Mat4],
         palette: &mut [Mat4],
         constraints: PoseConstraints<'_>,
     ) {
@@ -216,33 +304,47 @@ impl PhysicalPose {
             return;
         };
         let origin = world.world_position(owner).unwrap();
-        let root = row.transform.rot();
+        let root = row.transform.rot().normalize();
         let scale = row.transform.scl();
-        if scale.abs().min_element() < 1e-6 || skeleton.inverse_bind_matrices.len() != palette.len()
+        if scale.abs().min_element() < 1e-6
+            || skeleton.inverse_bind_matrices.len() != palette.len()
+            || bind_model.len() != palette.len()
         {
             return;
         }
+        let (phys_origin, phys_root, phys_scale) = if constraints.sync_step {
+            (origin, root, scale)
+        } else {
+            self.prev_submitted_root.unwrap_or((origin, root, scale))
+        };
+        let phys_root_inv = phys_root.inverse();
+
         if self.source.len() != palette.len() {
             self.source.clear();
-            self.source.extend(
-                palette
-                    .iter()
-                    .zip(&skeleton.inverse_bind_matrices)
-                    .map(|(skin, ibm)| *skin * ibm.inverse()),
-            );
+            self.source
+                .extend(palette.iter().zip(bind_model).map(|(skin, bm)| *skin * *bm));
         }
-        self.displayed.clear();
-        for (i, &pose) in self.source.iter().enumerate() {
+        if self.order.len() != skeleton.parents.len() {
+            fill_topological_order(&skeleton.parents, &mut self.order);
+        }
+        self.displayed.resize(self.source.len(), Mat4::IDENTITY);
+        let mut parent_inv_cache: Vec<Option<Mat4>> = vec![None; self.source.len()];
+
+        for &i in &self.order {
+            let pose = self.source[i];
             let mut output = match skeleton.parents[i] {
-                Some(parent) if (parent as usize) < i => {
+                Some(parent) if (parent as usize) < self.source.len() => {
                     let p = parent as usize;
-                    self.displayed[p] * self.source[p].inverse() * pose
+                    let src_inv =
+                        *parent_inv_cache[p].get_or_insert_with(|| self.source[p].inverse());
+                    self.displayed[p] * src_inv * pose
                 }
                 _ => pose,
             };
             if let Some(&(id, binding)) = self.bindings.iter().find(|(_, b)| b.joint == i)
                 && let Some(body) = world.get_row(id)
                 && body.tags.contains(EntityTags::DYNAMIC_BODY)
+                && let Some((s, r, p)) = safe_decompose(output)
             {
                 let linked = world
                     .component::<JointLink>(id)
@@ -250,11 +352,13 @@ impl PhysicalPose {
                     .is_some_and(|parent| {
                         parent.owner == owner && parent.joint < self.source.len()
                     });
-                let (s, r, p) = output.to_scale_rotation_translation();
-                let local_p = (root.inverse()
-                    * (world.world_position(id).unwrap() - origin).as_vec3())
-                    / scale;
-                let local_q = root.inverse() * body.transform.rot();
+                let local_p = (phys_root_inv
+                    * (world.world_position(id).unwrap() - phys_origin).as_vec3())
+                    / phys_scale;
+                let mut local_q = (phys_root_inv * body.transform.rot()).normalize();
+                if r.dot(local_q) < 0.0 {
+                    local_q = -local_q;
+                }
                 let locked = constraints
                     .rig
                     .map_or(0., |rig| rig.lock_weight(i, constraints.contacts));
@@ -265,14 +369,14 @@ impl PhysicalPose {
                 };
                 output = Mat4::from_scale_rotation_translation(
                     s,
-                    r.normalize().slerp(local_q, weight),
+                    r.slerp(local_q, weight),
                     // Never blend last submission's world translation into
                     // this frame's connected limb. The current parent and
                     // bind offset define its pivot, even on a fast turn.
                     if linked { p } else { p.lerp(local_p, weight) },
                 );
             }
-            self.displayed.push(output);
+            self.displayed[i] = output;
             palette[i] = output * skeleton.inverse_bind_matrices[i];
         }
         self.previous.clear();

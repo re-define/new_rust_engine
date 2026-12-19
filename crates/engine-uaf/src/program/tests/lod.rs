@@ -80,6 +80,8 @@ fn sparse_fk_matches_interpolated_dense_contacts_and_fills_new_sockets_without_t
             stack: &stack,
             interval: 1. / 15.,
             reset: false,
+            force_full_skeleton: false,
+            mover_active: true,
         });
     let mut skipped = 0;
     for i in 0..55 {

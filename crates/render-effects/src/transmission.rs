@@ -50,17 +50,18 @@ impl RenderSystem for Transmission {
         } else {
             0
         };
+        let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
         let (width, height) = (targets.width, targets.height);
         let pc = Push {
             camera: frame.camera_buf.device_address,
             visibility: targets.vis64_buf.device_address,
             tlas,
             bindings: scene.rays.bindings,
-            sky_sh: scene.sky_sh_buf.device_address,
+            sky_sh: sky.sky_sh_bda,
             lighting: rdg.image_info(bb.resolved_lighting).sampled_slot,
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
-            sky: rdg.image_info(bb.sky_prefilter).sampled_slot,
+            sky: rdg.image_info(sky.prefilter).sampled_slot,
             brdf: scene.lighting_luts.brdf,
             output: rdg.image_info(bb.reflections).storage_slot,
             width,
@@ -71,7 +72,7 @@ impl RenderSystem for Transmission {
             bb.resolved_lighting,
             bb.gbuf_normal,
             bb.gbuf_albedo,
-            bb.sky_prefilter,
+            sky.prefilter,
         ] {
             images.push(Image::all(input, Access::ShaderSampledRead));
         }
@@ -81,19 +82,20 @@ impl RenderSystem for Transmission {
         }
         env.read_clouds(bb, &mut images);
         buffers.push((
-            rdg.track_buffer(scene.sky_sh_buf.handle),
+            rdg.track_buffer(sky.sky_sh_handle),
             Buffer::ComputeStorageRead,
         ));
+        let pipes = crate::pipelines::EffectsPipelines::get(env)?;
         let groups = [width.div_ceil(8), height.div_ceil(8), 1];
         let (name, pipeline) = if tlas != 0 {
             env.secondary_reads(rdg, &mut buffers);
-            ("HybridTransmission", scene.pipelines.transmission_rt)
+            ("HybridTransmission", pipes.transmission_rt)
         } else {
             buffers.push((
                 rdg.track_buffer(scene.material_table_buf.handle),
                 Buffer::ComputeStorageRead,
             ));
-            ("ScreenTransmission", scene.pipelines.transmission)
+            ("ScreenTransmission", pipes.transmission)
         };
         let cmd = DispatchSize::Groups(groups).command(pipeline, &pc, tlas != 0);
         rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);

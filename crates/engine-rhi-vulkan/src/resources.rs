@@ -1,7 +1,15 @@
+use crate::convert::{
+    from_vk_buffer, from_vk_descriptor_set, from_vk_pipeline_layout, from_vk_sampler, vk_buffer,
+    vk_buffer_usage, vk_image_layout, vk_image_view, vk_sampler,
+};
 use crate::device::VulkanDevice;
 use crate::{MemoryClass, MemoryLocation, memory::DeviceAllocation};
 use anyhow::{Context, Result, ensure};
 use ash::vk;
+use engine_rhi::{
+    BufferHandle, BufferUsage, DescriptorSetHandle, ImageLayout, ImageViewHandle,
+    PipelineLayoutHandle, SamplerHandle,
+};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU32, Ordering},
@@ -9,8 +17,8 @@ use std::sync::{
 
 /// Device or host-visible Vulkan buffer backed by `gpu-allocator`, with optional 64-bit BDA.
 pub struct GpuBuffer {
-    pub handle: vk::Buffer,
-    pub usage: vk::BufferUsageFlags,
+    pub handle: BufferHandle,
+    pub usage: BufferUsage,
     pub size: u64,
     pub device_address: u64,
     allocation: Option<DeviceAllocation>,
@@ -23,11 +31,12 @@ impl GpuBuffer {
         class: MemoryClass,
         name: &str,
         size: u64,
-        usage: vk::BufferUsageFlags,
+        usage: BufferUsage,
         location: MemoryLocation,
     ) -> Result<Self> {
         let size = size.max(16);
-        let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let usage = usage | BufferUsage::SHADER_DEVICE_ADDRESS;
+        let vk_usage = vk_buffer_usage(usage);
         // Include dedicated Async Compute & Transfer queue families in CONCURRENT sharing so RDG can
         // schedule buffers seamlessly across Graphics, AsyncCompute & Transfer queues with zero QFOT!
         let mut qfams = [0u32; 3];
@@ -40,8 +49,7 @@ impl GpuBuffer {
         }
         if device.queues.transfer != device.queues.graphics
             && device.queues.transfer != device.queues.compute
-            && usage
-                .intersects(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC)
+            && usage.intersects(BufferUsage::TRANSFER_DST | BufferUsage::TRANSFER_SRC)
         {
             qfams[qf_len] = device.queues.transfer;
             qf_len += 1;
@@ -49,21 +57,21 @@ impl GpuBuffer {
         let info = if qf_len > 1 {
             vk::BufferCreateInfo::default()
                 .size(size)
-                .usage(usage)
+                .usage(vk_usage)
                 .sharing_mode(vk::SharingMode::CONCURRENT)
                 .queue_family_indices(&qfams[..qf_len])
         } else {
             vk::BufferCreateInfo::default()
                 .size(size)
-                .usage(usage)
+                .usage(vk_usage)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE)
         };
-        let handle = unsafe { device.device.create_buffer(&info, None) }
+        let vk_handle = unsafe { device.device.create_buffer(&info, None) }
             .with_context(|| format!("create VkBuffer '{name}' ({size} B)"))?;
-        let reqs = unsafe { device.device.get_buffer_memory_requirements(handle) };
+        let reqs = unsafe { device.device.get_buffer_memory_requirements(vk_handle) };
 
         let mut buffer = Self {
-            handle,
+            handle: from_vk_buffer(vk_handle),
             size,
             device_address: 0,
             usage,
@@ -78,9 +86,9 @@ impl GpuBuffer {
             buffer
                 .device
                 .device
-                .bind_buffer_memory(handle, alloc.memory(), alloc.offset())
+                .bind_buffer_memory(vk_handle, alloc.memory(), alloc.offset())
                 .with_context(|| format!("bind VkBuffer '{name}'"))?;
-            let addr = vk::BufferDeviceAddressInfo::default().buffer(handle);
+            let addr = vk::BufferDeviceAddressInfo::default().buffer(vk_handle);
             buffer.device_address = buffer.device.device.get_buffer_device_address(&addr);
         }
         buffer
@@ -128,7 +136,9 @@ impl Drop for GpuBuffer {
             self.device.release_buffer(self.handle);
         }
         unsafe {
-            self.device.device.destroy_buffer(self.handle, None);
+            self.device
+                .device
+                .destroy_buffer(vk_buffer(self.handle), None);
         }
     }
 }
@@ -144,14 +154,16 @@ pub use images::{GpuImage, TransientImage, TransientMemoryHeap, align_up_u64};
 /// All buffers are addressed directly via 64-bit Buffer Device Address (BDA) in push constants.
 pub struct BindlessHeap {
     pub device: Arc<VulkanDevice>,
-    pub pool: vk::DescriptorPool,
-    pub set_layout: vk::DescriptorSetLayout,
-    pub set: vk::DescriptorSet,
-    pub pipeline_layout: vk::PipelineLayout,
-    pub linear_sampler: vk::Sampler,
-    pub nearest_sampler: vk::Sampler,
-    pub linear_clamp_aniso_sampler: vk::Sampler,
-    pub linear_clamp_sampler: vk::Sampler,
+    pub(crate) pool: vk::DescriptorPool,
+    pub(crate) set_layout: vk::DescriptorSetLayout,
+    pub(crate) vk_set: vk::DescriptorSet,
+    pub(crate) vk_pipeline_layout: vk::PipelineLayout,
+    pub set: DescriptorSetHandle,
+    pub pipeline_layout: PipelineLayoutHandle,
+    pub linear_sampler: SamplerHandle,
+    pub nearest_sampler: SamplerHandle,
+    pub linear_clamp_aniso_sampler: SamplerHandle,
+    pub linear_clamp_sampler: SamplerHandle,
     next_sampled: AtomicU32,
     next_storage: AtomicU32,
     next_sampler: AtomicU32,
@@ -234,7 +246,7 @@ impl BindlessHeap {
         let alloc_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(pool)
             .set_layouts(&layouts);
-        let set = unsafe { device.device.allocate_descriptor_sets(&alloc_info) }?[0];
+        let vk_set = unsafe { device.device.allocate_descriptor_sets(&alloc_info) }?[0];
 
         let pc_range = [vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::ALL,
@@ -244,9 +256,9 @@ impl BindlessHeap {
         let pl_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&layouts)
             .push_constant_ranges(&pc_range);
-        let pipeline_layout = unsafe { device.device.create_pipeline_layout(&pl_info, None) }?;
+        let vk_pipeline_layout = unsafe { device.device.create_pipeline_layout(&pl_info, None) }?;
 
-        let linear_sampler = unsafe {
+        let linear_sampler = from_vk_sampler(unsafe {
             device.device.create_sampler(
                 &vk::SamplerCreateInfo::default()
                     .mag_filter(vk::Filter::LINEAR)
@@ -260,9 +272,9 @@ impl BindlessHeap {
                     .max_lod(vk::LOD_CLAMP_NONE),
                 None,
             )
-        }?;
+        }?);
 
-        let nearest_sampler = unsafe {
+        let nearest_sampler = from_vk_sampler(unsafe {
             device.device.create_sampler(
                 &vk::SamplerCreateInfo::default()
                     .mag_filter(vk::Filter::NEAREST)
@@ -273,10 +285,10 @@ impl BindlessHeap {
                     .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
                 None,
             )
-        }?;
+        }?);
 
         // Slot 2: Linear + ClampToEdge + 8× Anisotropy for bordered SVT Physical Tile Atlases!
-        let linear_clamp_aniso_sampler = unsafe {
+        let linear_clamp_aniso_sampler = from_vk_sampler(unsafe {
             device.device.create_sampler(
                 &vk::SamplerCreateInfo::default()
                     .mag_filter(vk::Filter::LINEAR)
@@ -290,9 +302,9 @@ impl BindlessHeap {
                     .max_lod(vk::LOD_CLAMP_NONE),
                 None,
             )
-        }?;
+        }?);
 
-        let linear_clamp_sampler = unsafe {
+        let linear_clamp_sampler = from_vk_sampler(unsafe {
             device.device.create_sampler(
                 &vk::SamplerCreateInfo::default()
                     .mag_filter(vk::Filter::LINEAR)
@@ -304,14 +316,16 @@ impl BindlessHeap {
                     .max_lod(vk::LOD_CLAMP_NONE),
                 None,
             )
-        }?;
+        }?);
 
         let heap = Arc::new(Self {
             device,
             pool,
             set_layout,
-            set,
-            pipeline_layout,
+            vk_set,
+            vk_pipeline_layout,
+            set: from_vk_descriptor_set(vk_set),
+            pipeline_layout: from_vk_pipeline_layout(vk_pipeline_layout),
             linear_sampler,
             nearest_sampler,
             linear_clamp_aniso_sampler,
@@ -333,7 +347,7 @@ impl BindlessHeap {
         Ok(heap)
     }
 
-    pub fn register_sampled_image(&self, view: vk::ImageView, layout: vk::ImageLayout) -> u32 {
+    pub fn register_sampled_image(&self, view: ImageViewHandle, layout: ImageLayout) -> u32 {
         let slot = if let Some(reused) = self.free_sampled.lock().unwrap().pop() {
             reused
         } else {
@@ -363,12 +377,12 @@ impl BindlessHeap {
         }
     }
 
-    fn write_sampled_image(&self, slot: u32, view: vk::ImageView, layout: vk::ImageLayout) {
+    fn write_sampled_image(&self, slot: u32, view: ImageViewHandle, layout: ImageLayout) {
         let img = [vk::DescriptorImageInfo::default()
-            .image_view(view)
-            .image_layout(layout)];
+            .image_view(vk_image_view(view))
+            .image_layout(vk_image_layout(layout))];
         let write = [vk::WriteDescriptorSet::default()
-            .dst_set(self.set)
+            .dst_set(self.vk_set)
             .dst_binding(0)
             .dst_array_element(slot)
             .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
@@ -376,7 +390,7 @@ impl BindlessHeap {
         unsafe { self.device.device.update_descriptor_sets(&write, &[]) };
     }
 
-    pub fn register_storage_image(&self, view: vk::ImageView) -> u32 {
+    pub fn register_storage_image(&self, view: ImageViewHandle) -> u32 {
         let slot = if let Some(reused) = self.free_storage.lock().unwrap().pop() {
             reused
         } else {
@@ -444,12 +458,12 @@ impl BindlessHeap {
         reclaimed
     }
 
-    fn write_storage_image(&self, slot: u32, view: vk::ImageView) {
+    fn write_storage_image(&self, slot: u32, view: ImageViewHandle) {
         let img = [vk::DescriptorImageInfo::default()
-            .image_view(view)
+            .image_view(vk_image_view(view))
             .image_layout(vk::ImageLayout::GENERAL)];
         let write = [vk::WriteDescriptorSet::default()
-            .dst_set(self.set)
+            .dst_set(self.vk_set)
             .dst_binding(1)
             .dst_array_element(slot)
             .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
@@ -457,12 +471,12 @@ impl BindlessHeap {
         unsafe { self.device.device.update_descriptor_sets(&write, &[]) };
     }
 
-    pub fn register_sampler(&self, sampler: vk::Sampler) -> u32 {
+    pub fn register_sampler(&self, sampler: SamplerHandle) -> u32 {
         let slot = self.next_sampler.fetch_add(1, Ordering::Relaxed);
         assert!(slot < Self::MAX_SAMPLERS, "Bindless sampler heap full");
-        let img = [vk::DescriptorImageInfo::default().sampler(sampler)];
+        let img = [vk::DescriptorImageInfo::default().sampler(vk_sampler(sampler))];
         let write = [vk::WriteDescriptorSet::default()
-            .dst_set(self.set)
+            .dst_set(self.vk_set)
             .dst_binding(2)
             .dst_array_element(slot)
             .descriptor_type(vk::DescriptorType::SAMPLER)
@@ -478,19 +492,19 @@ impl Drop for BindlessHeap {
         unsafe {
             self.device
                 .device
-                .destroy_sampler(self.linear_sampler, None);
+                .destroy_sampler(vk_sampler(self.linear_sampler), None);
             self.device
                 .device
-                .destroy_sampler(self.nearest_sampler, None);
+                .destroy_sampler(vk_sampler(self.nearest_sampler), None);
             self.device
                 .device
-                .destroy_sampler(self.linear_clamp_aniso_sampler, None);
+                .destroy_sampler(vk_sampler(self.linear_clamp_aniso_sampler), None);
             self.device
                 .device
-                .destroy_sampler(self.linear_clamp_sampler, None);
+                .destroy_sampler(vk_sampler(self.linear_clamp_sampler), None);
             self.device
                 .device
-                .destroy_pipeline_layout(self.pipeline_layout, None);
+                .destroy_pipeline_layout(self.vk_pipeline_layout, None);
             self.device.device.destroy_descriptor_pool(self.pool, None);
             self.device
                 .device
@@ -515,7 +529,7 @@ pub struct StagingRingBuffer {
 
 #[derive(Clone, Copy, Debug)]
 pub struct StagingAllocation {
-    pub buffer: vk::Buffer,
+    pub buffer: BufferHandle,
     pub offset: u64,
     pub size: u64,
 }
@@ -527,7 +541,7 @@ impl StagingRingBuffer {
             MemoryClass::Upload,
             "StagingRingBuffer",
             capacity_bytes,
-            vk::BufferUsageFlags::TRANSFER_SRC,
+            BufferUsage::TRANSFER_SRC,
             MemoryLocation::CpuToGpu,
         )?;
         Ok(Self {
@@ -604,15 +618,7 @@ impl StagingRingBuffer {
 #[derive(Clone, Copy, Debug)]
 pub struct PageLease {
     pub physical_page: u32,
-    pub unit_id: u32,
     pub last_used_timeline: u64,
-}
-
-impl PageLease {
-    #[inline]
-    pub fn is_evictable(&self, completed_timeline: u64) -> bool {
-        self.last_used_timeline <= completed_timeline
-    }
 }
 
 pub use engine_telemetry::DeletionStats;

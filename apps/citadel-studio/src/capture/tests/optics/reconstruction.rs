@@ -7,7 +7,7 @@ use engine_render_core::{
         ReconstructionProvider, ReconstructionQuality as Quality, ReconstructionRequest,
     },
 };
-use engine_rhi_vulkan::{ExtensionRequest, VulkanDevice, vk};
+use engine_rhi_vulkan::{CommandBufferHandle, ExtensionRequest, VulkanDevice};
 use std::sync::Arc;
 
 const DISPLAY: [u32; 2] = [483, 271];
@@ -62,7 +62,7 @@ fn view_with(
         let color = engine.assets.insert_named(
             name,
             MaterialAsset {
-                shading: engine_assets::ShadingModel::Emitter,
+                shading: engine_assets::ShadingModel::EMITTER,
                 emissive,
                 base_color: [0., 0., 0., 1.],
                 ..Default::default()
@@ -136,7 +136,7 @@ impl ReconstructionProvider for Failing {
     fn initialize(&mut self, _device: Arc<VulkanDevice>, output: [u32; 2]) -> Result<[u32; 2]> {
         Ok(output.map(|n| n.div_ceil(2)))
     }
-    unsafe fn record(&self, _cmd: vk::CommandBuffer, f: &ReconstructionFrame) -> Result<()> {
+    unsafe fn record(&self, _cmd: CommandBufferHandle, f: &ReconstructionFrame) -> Result<()> {
         assert!(f.reset && f.guides.is_some());
         assert_eq!([f.color.extent.width, f.color.extent.height], [242, 136]);
         assert_eq!([f.output.extent.width, f.output.extent.height], DISPLAY);

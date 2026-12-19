@@ -4,19 +4,11 @@ use crate::{
 };
 use anyhow::Result;
 use engine_runtime::{
-    EngineRuntime, FrameInput, InputEvent,
+    EngineRuntime, FrameInput, InputEvent, PreparedSurface, SwapchainConfig,
     camera::CameraController,
     telemetry::{create_ui_bridge, input_keys},
 };
 use std::{path::PathBuf, time::Instant};
-
-struct SendSurfaceHandles {
-    window: raw_window_handle::RawWindowHandle,
-    display: raw_window_handle::RawDisplayHandle,
-}
-// SAFETY: On Win32, RawWindowHandle/RawDisplayHandle hold plain HWND/HINSTANCE integer handles
-// transferred once from the UI thread to the Game/RHI initialization path to create VkSurfaceKHR.
-unsafe impl Send for SendSurfaceHandles {}
 
 pub(super) fn run_interactive_studio(
     scene: StudioScene,
@@ -26,20 +18,28 @@ pub(super) fn run_interactive_studio(
     let [width, height] = run.size;
     let npcs = run.npcs;
     let (ui_bridge, mut engine_bridge) = create_ui_bridge();
-    let (surf_tx, surf_rx) = crossbeam_channel::bounded::<SendSurfaceHandles>(1);
+    let (surf_tx, surf_rx) = crossbeam_channel::bounded::<Result<PreparedSurface>>(1);
+    let surface_cfg = packages::config(&assets_root, &run);
 
-    // Spawn Game Thread waiting for gpui's native owned-popup Vulkan ViewportSurface HWND, then presenting live!
+    // Spawn Game Thread waiting for the UI thread to create the platform Vulkan surface & swapchain safely, then presenting live!
     let (stop, stopping) = crossbeam_channel::bounded::<()>(1);
     let game=std::thread::Builder::new()
         .name("engine-game-thread".into())
         .spawn(move || {
-            let Ok(handles) = (crossbeam_channel::select!{
+            let Ok(prepared) = (crossbeam_channel::select!{
                 recv(surf_rx)->h=>h,
                 recv(stopping)->_=>return,
             }) else {return};
+            let surface = match prepared {
+                Ok(surface) => surface,
+                Err(e) => {
+                    eprintln!("Surface initialization failed: {e:#}");
+                    return;
+                }
+            };
             let (mut engine, mut clock) = match scene.load(
                 packages::config(&assets_root, &run), &assets_root, npcs,
-                |cfg| EngineRuntime::new_with_surface(cfg, handles.window, handles.display),
+                |cfg| EngineRuntime::new_with_prepared_surface(cfg, surface),
             ) {
                 Ok(result) => result,
                 Err(e) => {
@@ -110,7 +110,13 @@ pub(super) fn run_interactive_studio(
 
     engine_ui::launch_gpui_studio(ui_bridge, move |vp| {
         if let (Some(window), Some(display)) = (vp.raw_window_handle(), vp.raw_display_handle()) {
-            let _ = surf_tx.send(SendSurfaceHandles { window, display });
+            let prepared = EngineRuntime::prepare_surface(
+                &surface_cfg,
+                window,
+                display,
+                SwapchainConfig::default(),
+            );
+            let _ = surf_tx.send(prepared);
         }
     });
     let _ = stop.try_send(());

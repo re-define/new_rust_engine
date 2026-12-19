@@ -1,10 +1,12 @@
 //! Compare the production kernels on the device. Equality of live IDs,
 //! including their order, protects both energy and the stratified light CDF.
 use super::*;
+use crate::pipelines::shaders;
 use bytemuck::Zeroable;
-use engine_render_core::{GpuCamera, GpuLight, layout::*, shaders};
+use engine_render_core::{GpuCamera, GpuLight, layout::*};
 use engine_rhi_vulkan::{
-    BindlessHeap, GpuBuffer, MemoryClass, MemoryLocation, VulkanDevice, pipelines::PipelinePool, vk,
+    AccessFlags, BarrierPlan, BindlessHeap, BufferUsage, GpuBuffer, MemoryBarrierDesc, MemoryClass,
+    MemoryLocation, ShaderStage, StageFlags, VulkanDevice, pipelines::PipelinePool,
 };
 
 fn fixtures(count: u32, dense: bool) -> Vec<GpuLight> {
@@ -51,7 +53,7 @@ fn parent_culling_preserves_ordered_froxel_lists() -> Result<()> {
             MemoryClass::Frame,
             name,
             bytes as u64,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
+            BufferUsage::STORAGE_BUFFER,
             location,
         )
     };
@@ -98,9 +100,8 @@ fn parent_culling_preserves_ordered_froxel_lists() -> Result<()> {
         if count > 0 {
             lights.write_mapped(0, bytemuck::cast_slice(&fixtures(count, dense)))?;
         }
-        device.immediate_submit(|cmd| unsafe {
-            let api = &device.device;
-            api.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+        device.immediate_submit(|enc| {
+            enc.bind_compute_pipeline(pipeline);
             let run = |index: usize, build_parent, groups: [u32; 3]| {
                 let pc = LightGridPush {
                     camera_bda: camera.device_address,
@@ -108,23 +109,20 @@ fn parent_culling_preserves_ordered_froxel_lists() -> Result<()> {
                     parent_width: if index == 0 { 1 } else { LIGHT_PARENT_WIDTH },
                     build_parent,
                 };
-                api.cmd_push_constants(
-                    cmd,
-                    heap.pipeline_layout,
-                    vk::ShaderStageFlags::ALL,
-                    0,
-                    bytemuck::bytes_of(&pc),
-                );
-                api.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+                enc.push_constants(heap.pipeline_layout, ShaderStage::ALL, 0, &pc);
+                enc.dispatch(groups[0], groups[1], groups[2]);
             };
             run(0, 0, LIGHT_GRID);
             run(1, 1, LIGHT_PARENTS);
-            let writes = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
-            api.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&writes));
+            enc.pipeline_barrier(&BarrierPlan {
+                memory_barriers: vec![MemoryBarrierDesc {
+                    src_stage: StageFlags::COMPUTE_SHADER,
+                    src_access: AccessFlags::SHADER_WRITE,
+                    dst_stage: StageFlags::COMPUTE_SHADER,
+                    dst_access: AccessFlags::SHADER_READ | AccessFlags::SHADER_WRITE,
+                }],
+                ..Default::default()
+            });
             run(1, 0, LIGHT_GRID);
         })?;
         let a = bytemuck::cast_slice::<_, u32>(grids[0].read_mapped()?);

@@ -1355,18 +1355,27 @@ name = "engine-render-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ash",
  "bytemuck",
  "engine-assets",
  "engine-core",
  "engine-jobs",
+ "engine-rhi",
  "engine-rhi-vulkan",
+ "engine-shader-build",
  "engine-telemetry",
  "engine-world",
  "glam",
  "postcard",
  "serde",
  "tempfile",
+]
+
+[[package]]
+name = "engine-rhi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
 ]
 
 [[package]]
@@ -1378,6 +1387,7 @@ dependencies = [
  "bytemuck",
  "crossbeam-channel",
  "engine-core",
+ "engine-rhi",
  "engine-telemetry",
  "gpu-allocator",
  "raw-window-handle",
@@ -1414,6 +1424,10 @@ dependencies = [
  "serde_json",
  "tempfile",
 ]
+
+[[package]]
+name = "engine-shader-build"
+version = "0.1.0"
 
 [[package]]
 name = "engine-telemetry"
@@ -4227,6 +4241,8 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "engine-render-core",
+ "engine-rhi",
+ "engine-shader-build",
 ]
 
 [[package]]
@@ -4236,6 +4252,8 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "engine-render-core",
+ "engine-rhi",
+ "engine-shader-build",
 ]
 
 [[package]]
@@ -4243,10 +4261,10 @@ name = "render-geometry"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ash",
  "bytemuck",
  "engine-render-core",
- "engine-rhi-vulkan",
+ "engine-rhi",
+ "engine-shader-build",
 ]
 
 [[package]]
@@ -4256,7 +4274,9 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "engine-render-core",
+ "engine-rhi",
  "engine-rhi-vulkan",
+ "engine-shader-build",
 ]
 
 [[package]]
@@ -4267,6 +4287,8 @@ dependencies = [
  "bytemuck",
  "engine-assets",
  "engine-render-core",
+ "engine-rhi",
+ "engine-shader-build",
 ]
 
 [[package]]
@@ -4287,6 +4309,8 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "engine-render-core",
+ "engine-rhi",
+ "engine-shader-build",
 ]
 
 [[package]]
@@ -4294,10 +4318,11 @@ name = "render-shadow"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ash",
  "bytemuck",
  "engine-render-core",
+ "engine-rhi",
  "engine-rhi-vulkan",
+ "engine-shader-build",
 ]
 
 [[package]]

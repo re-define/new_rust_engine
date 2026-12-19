@@ -6,7 +6,7 @@ use engine_core::system_graph::Dependencies;
 pub(super) struct BatchPlan {
     pub queue: RhiQueueKind,
     pub pass_indices: Vec<usize>,
-    pub wait_batches: Vec<(usize, vk::PipelineStageFlags2)>,
+    pub wait_batches: Vec<(usize, StageFlags)>,
     pub needs_signal: bool,
     pub epilogue_read_images: Vec<RdgImageId>,
     pub epilogue_read_buffers: Vec<RdgBufferId>,
@@ -136,7 +136,7 @@ pub(super) fn schedule_batches(
         let mut compute = BatchPlan::new(AsyncCompute, wave.members);
         compute.needs_signal = true;
         let stages = handoff(systems, &graphics[wave.join..], &mut fork, &mut compute);
-        let mut wait = vk::PipelineStageFlags2::COMPUTE_SHADER;
+        let mut wait = StageFlags::COMPUTE_SHADER;
         if compute.pass_indices.iter().any(|&i| {
             matches!(
                 systems[i].kind,
@@ -146,7 +146,7 @@ pub(super) fn schedule_batches(
                 }
             )
         }) {
-            wait |= vk::PipelineStageFlags2::DRAW_INDIRECT;
+            wait |= StageFlags::DRAW_INDIRECT;
         }
         compute.wait_batches.push((fork_index, wait));
         batches.push(fork);
@@ -167,7 +167,7 @@ fn handoff(
     tail: &[usize],
     fork: &mut BatchPlan,
     compute: &mut BatchPlan,
-) -> vk::PipelineStageFlags2 {
+) -> StageFlags {
     let mut images = HashSet::new();
     let mut buffers = HashSet::new();
     for &i in &compute.pass_indices {
@@ -186,7 +186,7 @@ fn handoff(
             }
         }
     }
-    let mut stages = vk::PipelineStageFlags2::NONE;
+    let mut stages = StageFlags::NONE;
     for &i in tail {
         for a in &systems[i].image_accesses {
             if images.contains(&a.id)
@@ -211,7 +211,7 @@ fn handoff(
     }
     // A physical alias can be the only cross-queue consumer.
     if stages.is_empty() {
-        vk::PipelineStageFlags2::ALL_COMMANDS
+        StageFlags::ALL_COMMANDS
     } else {
         stages
     }

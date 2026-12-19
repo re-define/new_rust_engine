@@ -1,7 +1,9 @@
 //! Fresh images upload on the transfer queue. Resident image updates and
 //! every transition to shader-read layout execute on the graphics queue.
 use crate::commands::StagingImageCopyCmd;
+use crate::convert::{vk_buffer, vk_extent3d, vk_image, vk_image_layout};
 use ash::vk::{self, AccessFlags2 as Access, ImageLayout as Layout, PipelineStageFlags2 as Stage};
+use engine_rhi::ImageLayout;
 
 fn shader_stages() -> Stage {
     Stage::COMPUTE_SHADER | Stage::FRAGMENT_SHADER
@@ -9,7 +11,7 @@ fn shader_stages() -> Stage {
 
 fn barrier(copy: &StagingImageCopyCmd) -> vk::ImageMemoryBarrier2<'static> {
     vk::ImageMemoryBarrier2::default()
-        .image(copy.dst_image)
+        .image(vk_image(copy.dst_image))
         .subresource_range(vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
             base_mip_level: 0,
@@ -20,7 +22,7 @@ fn barrier(copy: &StagingImageCopyCmd) -> vk::ImageMemoryBarrier2<'static> {
 }
 
 fn prepare(copy: &StagingImageCopyCmd) -> vk::ImageMemoryBarrier2<'static> {
-    let src = if copy.old_layout == Layout::UNDEFINED {
+    let src = if copy.old_layout == ImageLayout::Undefined {
         Stage::TOP_OF_PIPE
     } else {
         shader_stages()
@@ -30,13 +32,13 @@ fn prepare(copy: &StagingImageCopyCmd) -> vk::ImageMemoryBarrier2<'static> {
         .src_access_mask(Access::NONE)
         .dst_stage_mask(Stage::COPY)
         .dst_access_mask(Access::TRANSFER_WRITE)
-        .old_layout(copy.old_layout)
+        .old_layout(vk_image_layout(copy.old_layout))
         .new_layout(Layout::TRANSFER_DST_OPTIMAL)
 }
 
 fn finish(copy: &StagingImageCopyCmd) -> vk::ImageMemoryBarrier2<'static> {
     // The transfer timeline provides availability for cross-queue uploads.
-    let (src, access) = if copy.old_layout == Layout::UNDEFINED {
+    let (src, access) = if copy.old_layout == ImageLayout::Undefined {
         (Stage::TOP_OF_PIPE, Access::NONE)
     } else {
         (Stage::COPY, Access::TRANSFER_WRITE)
@@ -85,13 +87,13 @@ pub(super) fn copy(device: &ash::Device, cmd: vk::CommandBuffer, copies: &[&Stag
                     layer_count: 1,
                 })
                 .image_offset(vk::Offset3D { x, y, z })
-                .image_extent(r.extent)
+                .image_extent(vk_extent3d(r.extent))
         }));
         unsafe {
             device.cmd_copy_buffer_to_image(
                 cmd,
-                ic.src_buffer,
-                ic.dst_image,
+                vk_buffer(ic.src_buffer),
+                vk_image(ic.dst_image),
                 Layout::TRANSFER_DST_OPTIMAL,
                 &regions,
             );
@@ -102,14 +104,15 @@ pub(super) fn copy(device: &ash::Device, cmd: vk::CommandBuffer, copies: &[&Stag
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine_rhi::{BufferHandle, ImageHandle};
 
     #[test]
     fn fresh_and_resident_uploads_keep_distinct_queue_dependencies() {
         let mut image = StagingImageCopyCmd {
-            src_buffer: vk::Buffer::null(),
-            dst_image: vk::Image::null(),
+            src_buffer: BufferHandle::null(),
+            dst_image: ImageHandle::null(),
             mip_levels: 0,
-            old_layout: Layout::UNDEFINED,
+            old_layout: ImageLayout::Undefined,
             regions: vec![],
         };
         let fresh = prepare(&image);
@@ -121,7 +124,7 @@ mod tests {
         assert_eq!(acquire.src_access_mask, Access::NONE);
         assert_eq!(acquire.dst_access_mask, Access::SHADER_SAMPLED_READ);
 
-        image.old_layout = Layout::SHADER_READ_ONLY_OPTIMAL;
+        image.old_layout = ImageLayout::ShaderReadOnlyOptimal;
         image.mip_levels = 4;
         let patch = prepare(&image);
         let ready = finish(&image);

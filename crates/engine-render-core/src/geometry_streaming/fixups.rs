@@ -4,13 +4,13 @@ use super::GEOM_ROOT_BANKS;
 use super::{RegisteredDagAsset, ResidentStreamingPage};
 use crate::layout::{DAG_BRICK_JOINT_SHIFT, GEOM_ROOT_BANK_PAGES};
 use anyhow::{Context, Result};
-use ash::vk;
 use engine_assets::{
     FIXUP_FLAG_INSTALLED, FixupChunk, GpuGeomPageHeader, GpuMeshlet, GpuPagedClusterGroup,
     GpuVoxelBrick, MESHLET_FLAG_STREAMING_LEAF, MESHLET_FLAG_VOXEL_BRICKS, PHYS_PAGE_INVALID,
     ROOT_PAGE_BYTES, STREAMING_PAGE_BYTES, pack_page_cluster,
 };
-use engine_rhi_vulkan::{StagingCopyCmd, StagingRingBuffer};
+use engine_rhi::{BufferHandle, StagingCopyCmd};
+use engine_rhi_vulkan::StagingRingBuffer;
 use std::{collections::BTreeMap, mem::offset_of};
 
 const FLAGS: usize = offset_of!(GpuMeshlet, flags);
@@ -108,14 +108,14 @@ impl Slot {
 }
 
 pub(super) struct PageWrites {
-    root: [vk::Buffer; GEOM_ROOT_BANKS],
-    streaming: vk::Buffer,
-    pages: BTreeMap<(vk::Buffer, u64), Vec<u8>>,
-    words: BTreeMap<(vk::Buffer, u64), u32>,
+    root: [BufferHandle; GEOM_ROOT_BANKS],
+    streaming: BufferHandle,
+    pages: BTreeMap<(BufferHandle, u64), Vec<u8>>,
+    words: BTreeMap<(BufferHandle, u64), u32>,
 }
 
 impl PageWrites {
-    pub(super) fn new(root: [vk::Buffer; GEOM_ROOT_BANKS], streaming: vk::Buffer) -> Self {
+    pub(super) fn new(root: [BufferHandle; GEOM_ROOT_BANKS], streaming: BufferHandle) -> Self {
         Self {
             root,
             streaming,
@@ -124,7 +124,7 @@ impl PageWrites {
         }
     }
 
-    fn address(&self, slot: Slot) -> (vk::Buffer, u64) {
+    fn address(&self, slot: Slot) -> (BufferHandle, u64) {
         match slot {
             Slot::Root(i) => (
                 self.root[(i / GEOM_ROOT_BANK_PAGES) as usize],
@@ -251,7 +251,6 @@ impl PageWrites {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash::vk::Handle;
 
     #[test]
     fn runtime_brick_mask_keeps_child_links_and_only_encodes_complete_ranges() {
@@ -311,9 +310,9 @@ mod tests {
 
     #[test]
     fn slot_reuse_cancels_only_old_writes_and_merges_current_leaf_patches() {
-        let root = vk::Buffer::from_raw(1);
-        let stream = vk::Buffer::from_raw(2);
-        let second = vk::Buffer::from_raw(3);
+        let root = BufferHandle::from_raw(1);
+        let stream = BufferHandle::from_raw(2);
+        let second = BufferHandle::from_raw(3);
         let mut banks = [root; GEOM_ROOT_BANKS];
         banks[1] = second;
         let mut writes = PageWrites::new(banks, stream);

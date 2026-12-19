@@ -5,11 +5,13 @@ pub use inventory::{GpuAllocationReport, GpuMemoryBlock, GpuMemoryChunk};
 #[cfg(test)]
 mod tests;
 
-use crate::{VulkanDevice, vk};
+use crate::VulkanDevice;
+use crate::convert::gpu_memory_location;
 use anyhow::{Context, Result};
-use gpu_allocator::{
-    MemoryLocation,
-    vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc},
+use ash::vk;
+use engine_rhi::MemoryLocation;
+use gpu_allocator::vulkan::{
+    Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc,
 };
 use std::sync::{Arc, Mutex};
 
@@ -146,7 +148,7 @@ impl VulkanDevice {
         let desc = AllocationCreateDesc {
             name,
             requirements,
-            location,
+            location: gpu_memory_location(location),
             linear,
             allocation_scheme: AllocationScheme::GpuAllocatorManaged,
         };

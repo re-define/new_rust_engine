@@ -87,7 +87,6 @@ impl Chunk {
             joints: Vec::new(),
             weights: Vec::new(),
             bake_surface: None,
-            plant: None,
             bounds_center: [0.; 3],
             bounds_radius: 0.,
         };
@@ -129,7 +128,7 @@ fn signature(assets: &AssetRegistry, id: AssetId) -> u32 {
             crc32(bytemuck::cast_slice(&m.weights)),
             crc32(bytemuck::bytes_of(&m.bounds_center)),
             m.bounds_radius.to_bits(),
-            m.plant.is_some() as u32,
+            0u32,
         ]);
     }
     if let Some(mat) = assets.get(AssetHandle::<MaterialAsset>::new(id)) {

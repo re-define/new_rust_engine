@@ -11,13 +11,13 @@ use crate::snapshot::{
 };
 use crate::virtual_texture::VirtualTextureSystem;
 use anyhow::Result;
-use ash::vk;
 use engine_assets::MaterialKey;
 use engine_assets::{
     AssetRegistry, MaterialAsset, MeshAsset, NaniteAssemblyAsset, TextureUsage,
     is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_paged_dag_metadata,
 };
 use engine_core::{AssetHandle, AssetId};
+use engine_rhi::{BufferHandle, BufferUsage, IndexType};
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd,
     StagingRingBuffer, VulkanDevice,
@@ -38,7 +38,7 @@ pub struct GpuMeshBuffers {
     pub vertex_buf: Option<GpuBuffer>,
     pub skin_buf: Option<GpuBuffer>,
     pub index_buf: Option<GpuBuffer>,
-    pub index_type: vk::IndexType,
+    pub index_type: IndexType,
     pub index_count: u32,
     pub mesh_idx: u32,
     pub bvh_depth: u32,
@@ -47,8 +47,8 @@ pub struct GpuMeshBuffers {
 
 struct MeshDrawInfo {
     mesh_idx: u32,
-    index_buffer: vk::Buffer,
-    index_type: vk::IndexType,
+    index_buffer: BufferHandle,
+    index_type: IndexType,
     index_count: u32,
     dag: Option<u32>,
     bvh_depth: u32,
@@ -61,7 +61,7 @@ impl GpuMeshBuffers {
             index_buffer: self
                 .index_buf
                 .as_ref()
-                .map_or(vk::Buffer::null(), |b| b.handle),
+                .map_or(BufferHandle::null(), |b| b.handle),
             index_type: self.index_type,
             index_count: self.index_count,
             dag: self.dag_asset_id,
@@ -77,19 +77,17 @@ mod lighting_luts;
 pub use lighting_luts::LightingLuts;
 mod memory;
 pub use memory::{MemoryPressure, RenderMemoryStats};
-mod pipelines;
 mod targets;
 mod traversal;
 pub use frame_buffers::{DrawIndexedIndirectCmd, DynamicFrameBuffers};
-pub use pipelines::RenderPipelines;
-pub use targets::{FrameRenderTargets, HiZLayout, TargetAliasRegions, TargetBindlessSlots};
+pub use targets::{BuiltInTransient, FrameRenderTargets, HiZLayout, TargetBindlessSlots};
 pub use traversal::{BvhLevel, BvhPass};
 
 #[derive(Clone, Copy, Debug)]
 pub struct DrawBatch {
     pub batch_idx: u32,
-    pub index_buffer: vk::Buffer,
-    pub index_type: vk::IndexType,
+    pub index_buffer: BufferHandle,
+    pub index_type: IndexType,
     pub index_count: u32,
     pub base_instance: u32,
     pub instance_count: u32,
@@ -103,7 +101,8 @@ pub struct GpuSceneCache {
     pub rays: crate::ray_scene::RayScene,
     pub device: Arc<VulkanDevice>,
     pub bindless: Arc<BindlessHeap>,
-    pub pipelines: RenderPipelines,
+    pub pipeline_registry: crate::PipelineRegistry,
+    pub features: crate::FeatureStorage,
     pub targets: FrameRenderTargets,
     pub reconstruction: crate::reconstruction::Reconstruction,
     meshes: HashMap<(AssetId, bool, bool), GpuMeshBuffers>,
@@ -114,6 +113,9 @@ pub struct GpuSceneCache {
     memory: memory::MemoryMonitor,
     asset_changes: pools::AssetChanges,
     pending_mesh_uploads: BTreeMap<u32, GpuMeshTableEntry>,
+    /// Queued traditional mesh vertex/index/skin payloads uploaded asynchronously on the
+    /// Dedicated Transfer Queue in `SceneTransfer` (zero CPU fence stalls in `InstanceSync`!).
+    pending_mesh_data: Vec<(BufferHandle, Vec<u8>)>,
     /// Persistent `GpuOnly` `AssemblyTransforms` SSBO (`GpuAssemblyPart[MAX_ASSEMBLY_PARTS]`, 80B each)
     /// for 100% zero-flattening GPU-native Nanite Assemblies!
     pub assembly_transforms_buf: GpuBuffer,
@@ -145,20 +147,10 @@ pub struct GpuSceneCache {
     programs: programs::Programs,
     pending_mat_uploads: BTreeMap<u32, GpuMaterial>,
     pub(crate) frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT],
-    /// Persistent cross-frame VSM physical page cache tags (`int4[256]`), virtual->physical mapping (`uint[320]`),
-    /// dirty page worklist (`uint2[256]`), and dispatch indirect args (`uint[4]`).
-    pub vsm_depth_buf: GpuBuffer,
-    pub vsm_tags_buf: GpuBuffer,
     shadow_quality: crate::paging::QualityScale,
     geometry_quality: crate::paging::QualityScale,
     pub geometry_error_scale: f32,
-    pub vsm_mapping_buf: GpuBuffer,
-    pub vsm_dirty_buf: GpuBuffer,
-    pub vsm_args_buf: GpuBuffer,
     pub lighting_luts: LightingLuts,
-    /// Persistent Real-Time SkyLight L2 SH Irradiance (`float4[16] = 256B`) & 64-Bin Log-Luminance Auto-Exposure (`272B`)!
-    pub sky_sh_buf: GpuBuffer,
-    pub exposure_buf: GpuBuffer,
     /// Latest zero-stall GPU->CPU feedback packet retired from frame `N - 2`.
     pub last_gpu_feedback: GpuFeedbackPacket,
     /// Latest zero-stall GPU-deduplicated SVT tile feedback keys retired from frame `N - 2` (up to 256/frame!).
@@ -202,6 +194,9 @@ impl GpuSceneCache {
     pub const MAX_BRICK_JOBS: usize = crate::layout::DAG_BRICK_LIMIT as usize;
     /// Queue entries per cascade, in mesh workgroups (not individual bricks).
     pub const MAX_SHADOW_BRICK_JOBS: usize = 524_288;
+    /// Total indexed visibility draw slot capacity (`MAX_INSTANCES + WIDE_SLOTS`) for VSM shadow lists.
+    pub const INDEXED_DRAW_SLOT_BYTES: u64 =
+        ((Self::MAX_INSTANCES + batches::WIDE_SLOTS) * std::mem::size_of::<u32>()) as u64;
     pub const MAX_SOFT_BRICKS: usize = 3_932_160; // 61,440 WGs (< 65,535 min Vulkan dispatch X) & fits 22-bit packVisBrick!
     const NODE_QUEUE_BYTES: usize = Self::MAX_BVH_QUEUE * std::mem::size_of::<[u32; 4]>();
     const DEFERRED_CLUSTERS_BYTES: usize = Self::MAX_CLUSTERS * size_of::<[u32; 4]>();
@@ -231,13 +226,23 @@ impl GpuSceneCache {
         reconstruction: crate::reconstruction::Reconstruction,
         dag_cache_dir: Option<PathBuf>,
         io: &engine_jobs::io::IoPool,
-        workers: &engine_jobs::WorkerPool,
+        transient_plan: Option<&crate::TransientLifetimePlan>,
     ) -> Result<Self> {
-        let pipelines = {
-            let _scope = device.trace.startup().span("Startup", "RenderPipelines");
-            RenderPipelines::new(Arc::clone(&device), &bindless, workers)?
-        };
-        let targets = FrameRenderTargets::new(Arc::clone(&device), &bindless, &reconstruction)?;
+        let pipeline_cache_dir = dag_cache_dir
+            .as_ref()
+            .and_then(|d| d.parent().map(|p| p.join("pipeline_cache")));
+        let pipeline_registry = crate::PipelineRegistry::new(
+            Arc::clone(&device),
+            bindless.pipeline_layout,
+            pipeline_cache_dir,
+        );
+        let features = crate::FeatureStorage::default();
+        let targets = FrameRenderTargets::new(
+            Arc::clone(&device),
+            &bindless,
+            &reconstruction,
+            transient_plan,
+        )?;
         let vtex_cache_dir = dag_cache_dir
             .as_ref()
             .and_then(|d| d.parent().map(|p| p.join("baked_vtex")));
@@ -255,7 +260,7 @@ impl GpuSceneCache {
             MemoryClass::Scene,
             "PersistentMeshTable_GpuOnly",
             (Self::MAX_MESHES * std::mem::size_of::<GpuMeshTableEntry>()) as u64,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
         let assembly_transforms_buf = GpuBuffer::new(
@@ -263,7 +268,7 @@ impl GpuSceneCache {
             MemoryClass::Scene,
             "PersistentAssemblyTransforms_GpuOnly_80B",
             (Self::MAX_ASSEMBLY_PARTS * std::mem::size_of::<GpuAssemblyPart>()) as u64,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
         let instances_gpu_buf = GpuBuffer::new(
@@ -271,7 +276,7 @@ impl GpuSceneCache {
             MemoryClass::Scene,
             "PersistentInstances_GpuOnly_112B",
             (Self::MAX_INSTANCES * std::mem::size_of::<GpuDrawInstance>()) as u64,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
         let material_table_buf = GpuBuffer::new(
@@ -279,7 +284,7 @@ impl GpuSceneCache {
             MemoryClass::Scene,
             "PersistentMaterialTable_GpuOnly",
             (Self::MAX_MATERIALS * std::mem::size_of::<GpuMaterial>()) as u64,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
         let default_mat = encode_material_gpu(
@@ -293,87 +298,19 @@ impl GpuSceneCache {
             u32::MAX,
         );
 
-        let frame_bufs = [
-            DynamicFrameBuffers::new(&device, 0)?,
-            DynamicFrameBuffers::new(&device, 1)?,
-        ];
-
-        let vsm_depth_buf = GpuBuffer::new(
-            Arc::clone(&device),
-            MemoryClass::Shadow,
-            "VsmStaticDynamicDepth",
-            2 * 256 * 128 * 128 * 4,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            MemoryLocation::GpuOnly,
-        )?;
-        let vsm_tags_buf = GpuBuffer::new(
-            Arc::clone(&device),
-            MemoryClass::Shadow,
-            "VsmPersistentTags256",
-            256 * (16 + 8),
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-            MemoryLocation::GpuOnly,
-        )?;
-        let vsm_mapping_buf = GpuBuffer::new(
-            Arc::clone(&device),
-            MemoryClass::Shadow,
-            "VsmMapping320",
-            (320 + 30) * 4,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-            MemoryLocation::GpuOnly,
-        )?;
-        let vsm_dirty_buf = GpuBuffer::new(
-            Arc::clone(&device),
-            MemoryClass::Shadow,
-            "VsmDirtyList256",
-            256 * 8,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            MemoryLocation::GpuOnly,
-        )?;
-        let vsm_args_buf = GpuBuffer::new(
-            Arc::clone(&device),
-            MemoryClass::Shadow,
-            "VsmDispatchArgs",
-            16,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER,
-            MemoryLocation::GpuOnly,
-        )?;
-        let sky_sh_buf = GpuBuffer::new(
-            Arc::clone(&device),
-            MemoryClass::Scene,
-            "RealTimeSkyLightSH_256B",
-            256,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-            MemoryLocation::GpuOnly,
-        )?;
-        let exposure_buf = GpuBuffer::new(
-            Arc::clone(&device),
-            MemoryClass::Scene,
-            "AutoExposureHistogram64_272B",
-            272,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-            MemoryLocation::GpuOnly,
-        )?;
+        let frame_bufs = DynamicFrameBuffers::new_pair(&device)?;
 
         let tables = lighting_luts::StagedLuts::new(&device)?;
-        device.immediate_submit(|cmd| {
-            for buffer in [&vsm_tags_buf, &vsm_mapping_buf, &sky_sh_buf, &exposure_buf] {
-                // All four are device-local, TRANSFER_DST and unobserved until
-                // this initialization submission completes.
-                unsafe {
-                    device
-                        .device
-                        .cmd_fill_buffer(cmd, buffer.handle, 0, vk::WHOLE_SIZE, 0)
-                };
-            }
-            tables.record(&device, cmd);
+        device.immediate_submit(|enc| {
+            tables.record(enc);
         })?;
         let lighting_luts = tables.publish(&bindless);
 
         Ok(Self {
             device,
             bindless,
-            pipelines,
+            pipeline_registry,
+            features,
             targets,
             reconstruction,
             meshes: HashMap::new(),
@@ -382,6 +319,7 @@ impl GpuSceneCache {
             deletions,
             asset_changes: pools::AssetChanges::default(),
             pending_mesh_uploads: BTreeMap::new(),
+            pending_mesh_data: Vec::new(),
             assembly_transforms_buf,
             asset_to_assembly_slice: HashMap::new(),
             assembly_ranges: crate::paging::TableRanges::new(Self::MAX_ASSEMBLY_PARTS as u32),
@@ -407,17 +345,10 @@ impl GpuSceneCache {
             programs: Default::default(),
             pending_mat_uploads: BTreeMap::from([(0, default_mat)]),
             frame_bufs,
-            vsm_depth_buf,
             shadow_quality: Default::default(),
             geometry_quality: Default::default(),
             geometry_error_scale: 1.0,
-            vsm_tags_buf,
-            vsm_mapping_buf,
-            vsm_dirty_buf,
-            vsm_args_buf,
             lighting_luts,
-            sky_sh_buf,
-            exposure_buf,
             last_gpu_feedback: GpuFeedbackPacket::default(),
             last_svt_requests: Vec::with_capacity(512),
             svt_feedback_probe_failures: 0,
@@ -439,6 +370,21 @@ impl GpuSceneCache {
             light_load: [0; 2],
             candidate_triangles: Default::default(),
         })
+    }
+
+    /// Repack dynamic transient render targets whenever the system graph topology changes.
+    pub(crate) fn ensure_transient_targets(
+        &mut self,
+        plan: &crate::TransientLifetimePlan,
+        retire_timeline: u64,
+    ) -> Result<()> {
+        self.targets.ensure_transient_plan(
+            &self.device,
+            &self.bindless,
+            &self.deletions,
+            plan,
+            retire_timeline,
+        )
     }
 
     /// Identifies the content bound to an instance independently of table
@@ -537,7 +483,7 @@ impl GpuSceneCache {
                         vertex_buf: None,
                         skin_buf: None,
                         index_buf: None,
-                        index_type: vk::IndexType::UINT32,
+                        index_type: IndexType::Uint32,
                         index_count: count,
                         mesh_idx,
                         bvh_depth,
@@ -582,57 +528,29 @@ impl GpuSceneCache {
             Vec::new()
         };
         let index_type = if use_u16 {
-            vk::IndexType::UINT16
+            IndexType::Uint16
         } else {
-            vk::IndexType::UINT32
+            IndexType::Uint32
         };
 
-        let v_bytes = bytemuck::cast_slice(&verts);
+        let v_bytes = bytemuck::cast_slice::<_, u8>(&verts);
         let i_bytes: &[u8] = if use_u16 {
             bytemuck::cast_slice(&idx_u16)
         } else {
             bytemuck::cast_slice(&mesh.indices)
         };
-        let mut stage_v = GpuBuffer::new(
-            Arc::clone(&self.device),
-            MemoryClass::Upload,
-            "StageV",
-            v_bytes.len() as u64,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            MemoryLocation::CpuToGpu,
-        )?;
-        stage_v.write_mapped(0, v_bytes)?;
-        let mut stage_i = GpuBuffer::new(
-            Arc::clone(&self.device),
-            MemoryClass::Upload,
-            "StageI",
-            i_bytes.len() as u64,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            MemoryLocation::CpuToGpu,
-        )?;
-        stage_i.write_mapped(0, i_bytes)?;
 
-        let mut stage_s: Option<GpuBuffer> = None;
         let skin_buf = if has_skin {
             let s_bytes: &[u8] = bytemuck::cast_slice(&skin_verts);
-            let mut stg = GpuBuffer::new(
-                Arc::clone(&self.device),
-                MemoryClass::Upload,
-                "StageSkinV",
-                s_bytes.len() as u64,
-                vk::BufferUsageFlags::TRANSFER_SRC,
-                MemoryLocation::CpuToGpu,
-            )?;
-            stg.write_mapped(0, s_bytes)?;
             let dst = GpuBuffer::new(
                 Arc::clone(&self.device),
                 MemoryClass::Geometry,
                 &format!("MeshSkin_{}", mesh.name),
                 s_bytes.len() as u64,
-                vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
+                BufferUsage::TRANSFER_DST | BufferUsage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?;
-            stage_s = Some(stg);
+            self.pending_mesh_data.push((dst.handle, s_bytes.to_vec()));
             Some(dst)
         } else {
             None
@@ -643,7 +561,7 @@ impl GpuSceneCache {
             MemoryClass::Geometry,
             &format!("MeshV_{}", mesh.name),
             v_bytes.len() as u64,
-            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER,
+            BufferUsage::TRANSFER_DST | BufferUsage::STORAGE_BUFFER,
             MemoryLocation::GpuOnly,
         )?;
         let index_buf = GpuBuffer::new(
@@ -651,42 +569,15 @@ impl GpuSceneCache {
             MemoryClass::Geometry,
             &format!("MeshI_{}", mesh.name),
             i_bytes.len() as u64,
-            vk::BufferUsageFlags::TRANSFER_DST
-                | vk::BufferUsageFlags::INDEX_BUFFER
-                | vk::BufferUsageFlags::STORAGE_BUFFER,
+            BufferUsage::TRANSFER_DST | BufferUsage::INDEX_BUFFER | BufferUsage::STORAGE_BUFFER,
             MemoryLocation::GpuOnly,
         )?;
-
-        self.device.immediate_transfer_submit(|cmd| {
-            let rv = [vk::BufferCopy {
-                src_offset: 0,
-                dst_offset: 0,
-                size: v_bytes.len() as u64,
-            }];
-            let ri = [vk::BufferCopy {
-                src_offset: 0,
-                dst_offset: 0,
-                size: i_bytes.len() as u64,
-            }];
-            unsafe {
-                self.device
-                    .device
-                    .cmd_copy_buffer(cmd, stage_v.handle, vertex_buf.handle, &rv);
-                self.device
-                    .device
-                    .cmd_copy_buffer(cmd, stage_i.handle, index_buf.handle, &ri);
-                if let (Some(stg), Some(dst)) = (&stage_s, &skin_buf) {
-                    let rs = [vk::BufferCopy {
-                        src_offset: 0,
-                        dst_offset: 0,
-                        size: dst.size,
-                    }];
-                    self.device
-                        .device
-                        .cmd_copy_buffer(cmd, stg.handle, dst.handle, &rs);
-                }
-            }
-        })?;
+        // Queue async DMA uploads for `SceneTransfer` (Transfer Queue + timeline semaphore)
+        // rather than blocking the Render Thread on `immediate_transfer_submit` / `vkWaitForFences`.
+        self.pending_mesh_data
+            .push((vertex_buf.handle, v_bytes.to_vec()));
+        self.pending_mesh_data
+            .push((index_buf.handle, i_bytes.to_vec()));
 
         let v_bda = vertex_buf.device_address;
         let s_bda = skin_buf.as_ref().map(|b| b.device_address).unwrap_or(0);

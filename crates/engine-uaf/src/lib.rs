@@ -8,10 +8,9 @@ pub use abstract_skeleton::{
     AbstractSkeletonLabelBinding, AbstractSkeletonLabelCollection, AbstractSkeletonSetBinding,
     AbstractSkeletonSetCollection, AttributeBindingIndex, AttributeSchema, AttributeSetIndex,
     AttributeType, BlendProfileType, BlendRotationSpace, BoneSetBinding, BoneSpace,
-    ConcreteLabelBinding, DefaultAbstractSkeleton, LabelBinding, LabelGuid, LabelReference,
-    MixedSpaceFlags, NamedSetSchema, NamedSetWeight, STANDARD_BONE_LABELS, SetGuid, SetReference,
-    SkeletonBlendMask, TranslationRetargetMode, TypedSetSchema, ValueSpace, ValueSpaceType,
-    WeightValueBundle, create_default_bindings,
+    ConcreteLabelBinding, DefaultAbstractSkeleton, LabelGuid, LabelReference, NamedSetSchema,
+    NamedSetWeight, STANDARD_BONE_LABELS, SetGuid, SetReference, TranslationRetargetMode,
+    TypedSetSchema, WeightValueBundle, create_default_bindings,
 };
 pub mod module;
 pub use module::{

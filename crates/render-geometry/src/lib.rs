@@ -1,18 +1,21 @@
 //! Visibility systems. The two phases share culling and raster policies.
 //! Hardware and software write Vis64. Each Hi-Z level consumes that result.
 mod culling;
+mod pipelines;
 mod push;
 mod raster;
 mod schedule;
 
 use RdgBufferUsage::*;
 use anyhow::Result;
-use ash::vk;
 use engine_render_core::{
-    DispatchSize, GpuCommand, GpuSceneCache, GpuSystemGraph, RdgBufferUsage, RdgQueue,
+    DispatchSize, GpuBuffer, GpuCommand, GpuSceneCache, GpuSystemGraph, RdgBufferUsage, RdgQueue,
     RenderBlackboard, RenderContext, RenderSystem, cluster_args, gpu_scene::DynamicFrameBuffers,
 };
-use engine_rhi_vulkan::GpuBuffer;
+use engine_rhi::{
+    ClearValue, DynamicAttachmentDesc, DynamicRenderingPassDesc, Extent2D, Format, ImageLayout,
+    LoadOp, Offset2D, PipelineHandle, Rect2D, StoreOp,
+};
 use push::*;
 pub use schedule::{VisibilityStage, add_visibility_systems};
 
@@ -86,6 +89,7 @@ impl Phase {
 struct Geometry<'a> {
     scene: &'a GpuSceneCache,
     fb: &'a DynamicFrameBuffers,
+    pipes: std::sync::Arc<pipelines::GeometryPipelines>,
     gpu: &'a mut GpuSystemGraph,
     audit: bool,
 }
@@ -99,7 +103,7 @@ impl Geometry<'_> {
     fn emit<'a>(
         &mut self,
         name: &'static str,
-        pipeline: vk::Pipeline,
+        pipeline: PipelineHandle,
         pc: impl bytemuck::Pod,
         dispatch: Dispatch,
         accesses: impl IntoIterator<Item = (&'a GpuBuffer, RdgBufferUsage)>,
@@ -130,7 +134,7 @@ impl Geometry<'_> {
         };
         self.emit(
             "GpuSceneDirtyScatterPass",
-            scene.pipelines.gpu_scene_scatter,
+            self.pipes.gpu_scene_scatter,
             pc,
             Direct([pc.patch_count.div_ceil(64), 1, 1]),
             [
@@ -165,7 +169,7 @@ impl Geometry<'_> {
         };
         self.emit(
             phase.choose("BrickDepthPrefixPass1", "BrickDepthPrefixPass2"),
-            self.scene.pipelines.brick_depth_prefix,
+            self.pipes.brick_depth_prefix,
             pc,
             Direct([2, 1, 1]),
             [(buckets, ComputeStorageReadWrite)],
@@ -177,7 +181,7 @@ impl Geometry<'_> {
         let (name, src, dst, word, limit) = if hw {
             (
                 phase.choose("BrickDepthScatterHW_Pass1", "BrickDepthScatterHW_Pass2"),
-                &fb.brick_vis_unsorted_buf,
+                &*fb.brick_vis_unsorted_buf,
                 lists.bricks,
                 phase.choose(
                     cluster_args::HW_BRICK_SCATTER_P1,
@@ -188,7 +192,7 @@ impl Geometry<'_> {
         } else {
             (
                 phase.choose("BrickDepthScatterSW_Pass1", "BrickDepthScatterSW_Pass2"),
-                &fb.brick_soft_unsorted_buf,
+                &*fb.brick_soft_unsorted_buf,
                 lists.soft_bricks,
                 lists.sw_words[1],
                 GpuSceneCache::MAX_SOFT_BRICKS,
@@ -206,7 +210,7 @@ impl Geometry<'_> {
         };
         self.emit(
             name,
-            self.scene.pipelines.brick_depth_scatter,
+            self.pipes.brick_depth_scatter,
             pc,
             Indirect(word),
             [

@@ -266,10 +266,11 @@ impl RenderSystem for DirectLighting {
             buffers.push((rdg.track_buffer(fb.world_light_grid.handle), Read));
         }
         if !matches!(self, Visibility) && opts.exposure.automatic() {
-            buffers.push((rdg.track_buffer(scene.exposure_buf.handle), Read));
-            pc.exposure = scene.exposure_buf.device_address;
+            let exp = engine_render_core::ExposureState::get(scene)?;
+            buffers.push((rdg.track_buffer(exp.buffer.handle), Read));
+            pc.exposure = exp.buffer.device_address;
         }
-        let pipes = &scene.pipelines;
+        let pipes = crate::pipelines::LightingPipelines::get(env)?;
         let groups = [w.div_ceil(8), h.div_ceil(8), 1];
         let (label, pipeline, size) = match self {
             Generate => (
@@ -287,14 +288,15 @@ impl RenderSystem for DirectLighting {
                 DispatchSize::indirect(resources.context("missing visibility dispatch")?.queue.id),
             ),
             Shade => {
+                let sky_res = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
                 images.extend([
                     RdgImageAccess::all(bb.gtao_filtered, ShaderSampledRead),
-                    RdgImageAccess::all(bb.sky_prefilter, ShaderSampledRead),
+                    RdgImageAccess::all(sky_res.prefilter, ShaderSampledRead),
                     RdgImageAccess::all(bb.raw_direct, ComputeStorageWrite),
                     RdgImageAccess::all(bb.raw_indirect, ComputeStorageWrite),
                 ]);
                 env.read_clouds(bb, &mut images);
-                buffers.push((rdg.track_buffer(scene.sky_sh_buf.handle), Read));
+                buffers.push((rdg.track_buffer(sky_res.sky_sh_handle), Read));
                 let mut shadow = 0;
                 if let Some(&FilteredShadow(filtered)) = bb.get_custom::<FilteredShadow>() {
                     buffers.push((filtered.id, Read));
@@ -333,7 +335,7 @@ impl RenderSystem for DirectLighting {
                 }
                 pc.shadow_ao = slots(shadow, rdg.image_info(bb.gtao_filtered).sampled_slot);
                 pc.sky_brdf = slots(
-                    rdg.image_info(bb.sky_prefilter).sampled_slot,
+                    rdg.image_info(sky_res.prefilter).sampled_slot,
                     scene.lighting_luts.brdf,
                 );
                 pc.outputs = slots(
@@ -388,6 +390,7 @@ impl RenderSystem for FilterLightVisibility {
             raw.address,
             history.current.address,
         ];
+        let pipes = crate::pipelines::LightingPipelines::get(env)?;
         rdg.add_system(
             "FilterLightVisibility",
             RdgQueue::Graphics,
@@ -397,7 +400,7 @@ impl RenderSystem for FilterLightVisibility {
                 (history.current.id, RdgBufferUsage::ComputeStorageWrite),
             ],
             GpuCommand::compute(
-                scene.pipelines.filter_light_visibility,
+                pipes.filter_light_visibility,
                 &pc,
                 [t.width.div_ceil(64), t.height.div_ceil(64), 1],
             ),

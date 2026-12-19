@@ -1,13 +1,12 @@
-//! Extensible type-erased `AssetRegistry`, paged geometry assets,
-//! and native loaders for `.clod` v2 virtual geometry archives, `.pages`/`.index` packages,
-//! glTF 2.0 rigged characters/scenes, HDR/LDR textures, and procedural primitives.
+//! Extensible type-erased `AssetRegistry`, paged NDAG v12 geometry assets,
+//! `.pages`/`.index` packages, glTF 2.0 rigged characters/scenes,
+//! HDR/LDR textures, and procedural primitives.
 
 mod appearance;
 pub use appearance::BakeSurface;
 pub mod assembly;
 pub mod bcn;
 mod cache;
-pub mod clod;
 mod coverage;
 pub use coverage::{CoverageProxy, bake_coverage_pair};
 pub mod dag_bvh;
@@ -30,7 +29,6 @@ pub use bcn::{
     VTEX_VERSION, bake_texture, compress_rgba8_to_bc5, compress_rgba8_to_bc7, encode_bc5_block,
     encode_bc7_mode6_block, generate_rgba8_mip_chain, linear_to_srgb_u8, load_or_compress_texture,
 };
-pub use clod::{ClodArchive, ClodPlantBone, ClodPlantData, load_clod_v2};
 pub use crc32fast::hash as crc32;
 pub use dag_bvh::{
     BakedClusterDag, DAG_BINARY_MAGIC, GpuBvhNode, GpuClusterGroup, GpuMeshlet, GpuVoxelBrick,
@@ -58,6 +56,7 @@ pub use registry::{Asset, AssetRegistry};
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use types::{
     ColliderShape, GpuSkinVertex, GpuVertex, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags,
-    MeshAsset, MeshFlags, PhysicsProxyAsset, ShadingModel, SkeletonAsset, TextureAsset,
-    pack_oct_normal_snorm16x2, pack_skin_vertex,
+    MaterialParam, MaterialSchemaRegistry, MeshAsset, MeshFlags, PhysicsProxyAsset, ShadingModel,
+    SkeletonAsset, TextureAsset, material_schema_registry, pack_oct_normal_snorm16x2,
+    pack_skin_vertex,
 };

@@ -2,7 +2,7 @@
 use super::{Reconstruction, ReconstructionMode};
 use crate::{GpuSystemGraph, RdgImageId, gpu_scene::FrameRenderTargets};
 use anyhow::Result;
-use ash::vk;
+use engine_rhi::{Format, ImageAspect, ImageLayout, ImageUsage};
 use engine_rhi_vulkan::{BindlessHeap, GpuImage, MemoryClass, VulkanDevice};
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ impl Target {
         // the conversion shader needs a bindless storage index.
         rdg.register_image(
             FrameRenderTargets::as_rdg_resource(&self.image, u32::MAX, self.slot),
-            vk::ImageLayout::UNDEFINED,
+            ImageLayout::Undefined,
         )
     }
 }
@@ -43,29 +43,29 @@ impl GuideImages {
                 w,
                 h,
                 format,
-                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
-                vk::ImageAspectFlags::COLOR,
+                ImageUsage::STORAGE | ImageUsage::SAMPLED,
+                ImageAspect::COLOR,
                 1,
             )?;
             let slot = heap.register_storage_image(image.view);
             Ok(Target { image, slot })
         };
-        let rgba = vk::Format::R16G16B16A16_SFLOAT;
+        let rgba = Format::R16G16B16A16Sfloat;
         let rays = if resolve.request.mode == ReconstructionMode::RayReconstruction {
             Some([
                 target("GuideDiffuse", rgba)?,
                 target("GuideSpecular", rgba)?,
                 target("GuideNormalRoughness", rgba)?,
-                target("GuideSpecularDistance", vk::Format::R32_SFLOAT)?,
-                target("GuideDiffuseDistance", vk::Format::R32_SFLOAT)?,
-                target("GuideDisocclusion", vk::Format::R16_SFLOAT)?,
+                target("GuideSpecularDistance", Format::R32Sfloat)?,
+                target("GuideDiffuseDistance", Format::R32Sfloat)?,
+                target("GuideDisocclusion", Format::R16Sfloat)?,
             ])
         } else {
             None
         };
         Ok(Some(Self {
-            depth: target("GuideDepth", vk::Format::R32_SFLOAT)?,
-            motion: target("GuideVelocity", vk::Format::R16G16_SFLOAT)?,
+            depth: target("GuideDepth", Format::R32Sfloat)?,
+            motion: target("GuideVelocity", Format::R16G16Sfloat)?,
             rays,
         }))
     }

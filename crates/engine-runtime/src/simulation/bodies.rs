@@ -314,16 +314,18 @@ impl BodyBindings {
                     angular_velocity: Vec3::ZERO,
                 }
             };
-            // An actor may have gone dormant mid-slide. Rebind at its actual stance.
-            if let Some(mover) = world.component::<engine_mover::MoverComponent>(id)
-                && mover.sliding()
-            {
-                body.position = mover.state.position + mover.body_offset();
+            // Always rebind a Mover's physics capsule with its authoritative upright orientation
+            // rather than the visual transform (which includes `mesh_root_rot`). If it went
+            // dormant mid-slide, also restore its crouched offset and capsule half-height.
+            if let Some(mover) = world.component::<engine_mover::MoverComponent>(id) {
                 body.rotation = mover.state.orientation;
-                body.shape = engine_physics::PhysicsShape::capsule_y(
-                    mover.current_half_height(),
-                    mover.capsule_radius,
-                );
+                if mover.sliding() {
+                    body.position = mover.state.position + mover.body_offset();
+                    body.shape = engine_physics::PhysicsShape::capsule_y(
+                        mover.current_half_height(),
+                        mover.capsule_radius,
+                    );
+                }
             }
             if let Some(t) = trigger {
                 input.trigger_zones.push((id, t.0));
@@ -341,13 +343,8 @@ impl BodyBindings {
                 body.angular_velocity = v.1;
             }
             self.waiting.remove(&id);
-            const BONE: u32 = 1 << 31;
-            const CAPSULE: u32 = 1 << 30;
             if let Some(bone) = world.component::<crate::BoneCollider>(id) {
                 input.bone_owners.push((id, bone.owner));
-                input.collision_filters.push((id, BONE, !CAPSULE));
-            } else if row.tags.contains(EntityTags::MOVER_ENABLED) {
-                input.collision_filters.push((id, CAPSULE, !BONE));
             }
             self.live.insert(id, source);
             input.spawn_bodies.push(body);

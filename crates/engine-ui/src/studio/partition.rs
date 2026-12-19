@@ -173,7 +173,7 @@ impl StudioView {
                     )
                     .text_color(rgb(0xf3e8ff))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.command(UiCommand::InspectPersistentLayer, cx)
+                        this.command(UiCommand::inspect_persistent_layer(), cx)
                     }))
                     .child(format!("Persist {}", t.persistent_entities)),
             );
@@ -288,7 +288,7 @@ impl StudioView {
                 .bg(rgb(color))
                 .rounded(px(1.5))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.command(UiCommand::InspectChunk(Some(coord)), cx);
+                    this.command(UiCommand::inspect_chunk(Some(coord)), cx);
                 }));
             if selected == Some(coord) {
                 tile = tile.border_2().border_color(rgb(0xfef08a));
@@ -353,7 +353,7 @@ impl StudioView {
                         rgb(residency_bg_dim(c.residency))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.command(UiCommand::InspectChunk(Some(coord)), cx);
+                        this.command(UiCommand::inspect_chunk(Some(coord)), cx);
                     }))
                     .child(
                         div()
@@ -438,7 +438,7 @@ impl StudioView {
                         .text_size(px(11.0))
                         .bg(rgb(0x283140))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.command(UiCommand::InspectChunk(None), cx)
+                            this.command(UiCommand::inspect_chunk(None), cx)
                         }))
                         .child("×"),
                 );
@@ -490,7 +490,7 @@ impl StudioView {
                                 rgb(0x141c27)
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.command(UiCommand::SelectEntity(Some(id)), cx);
+                                this.command(UiCommand::select_entity(Some(id)), cx);
                             }))
                             .child(
                                 div()

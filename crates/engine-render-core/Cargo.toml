@@ -5,15 +5,18 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-ash.workspace = true
 bytemuck = { workspace = true, features = ["min_const_generics"] }
 engine-assets.workspace = true
 engine-core.workspace = true
 engine-telemetry.workspace = true
 engine-jobs.workspace = true
+engine-rhi.workspace = true
 engine-rhi-vulkan.workspace = true
 engine-world.workspace = true
 glam.workspace = true
 serde.workspace = true
 postcard.workspace = true
 tempfile = "3"
+
+[build-dependencies]
+engine-shader-build.workspace = true

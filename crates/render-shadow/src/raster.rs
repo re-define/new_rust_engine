@@ -4,20 +4,21 @@ use super::*;
 pub(super) fn record(
     env: &RenderContext,
     rdg: &mut GpuSystemGraph,
-    bb: &RenderBlackboard,
+    bb: &mut RenderBlackboard,
     virtual_pages: bool,
 ) -> Result<()> {
     let scene = env.gpu_scene;
+    let (vsm, vsm_res) = VsmShadowState::bind(env, rdg, bb)?;
     let fb = env.frame_buffers();
     let [near_clusters, far_clusters] = fb.shadow_triangle_queues();
-    let smap_id = (!virtual_pages).then_some(bb.shadow_map_far);
+    let smap_id = (!virtual_pages).then_some(vsm_res.far_map);
     let (pass_name, indirect, visible, clusters, bricks, tri, brick) = if virtual_pages {
         (
             "VsmRasterDirtyPages",
             &fb.indirect_near_buf,
-            &fb.visible_near_buf,
+            &vsm.visible_near_buf,
             near_clusters,
-            &fb.shadow_near_bricks_buf,
+            &vsm.shadow_near_bricks_buf,
             cluster_args::SHADOW_NEAR_TRI,
             cluster_args::SHADOW_NEAR_BRICK,
         )
@@ -25,9 +26,9 @@ pub(super) fn record(
         (
             "ShadowDepthPass_Far",
             &fb.indirect_far_buf,
-            &fb.visible_far_buf,
+            &vsm.visible_far_buf,
             far_clusters,
-            &fb.shadow_far_bricks_buf,
+            &vsm.shadow_far_bricks_buf,
             cluster_args::SHADOW_FAR_TRI,
             cluster_args::SHADOW_FAR_BRICK,
         )
@@ -53,17 +54,17 @@ pub(super) fn record(
     ));
     let raster = if virtual_pages {
         buffer_accesses.push((
-            rdg.track_buffer(scene.vsm_mapping_buf.handle),
+            rdg.track_buffer(vsm.mapping_buf.handle),
             RdgBufferUsage::GraphicsStorageRead,
         ));
         buffer_accesses.push((
-            rdg.track_buffer(scene.vsm_depth_buf.handle),
+            rdg.track_buffer(vsm.depth_buf.handle),
             RdgBufferUsage::GraphicsStorageReadWrite,
         ));
         VsmRaster {
             frame: fb.vsm_frame_buf.device_address,
-            mapping: scene.vsm_mapping_buf.device_address,
-            depth: scene.vsm_depth_buf.device_address,
+            mapping: vsm.mapping_buf.device_address,
+            depth: vsm.depth_buf.device_address,
         }
     } else {
         VsmRaster::zeroed()
@@ -87,24 +88,24 @@ pub(super) fn record(
         && scene.active_dag_instance_count > 0
         && scene.active_instance_count > 0;
     let depth_format = if virtual_pages {
-        vk::Format::UNDEFINED
+        Format::Undefined
     } else {
-        vk::Format::D32_SFLOAT
+        Format::D32Sfloat
     };
     let sm_ext = smap_id.map_or(
-        vk::Extent2D {
+        Extent2D {
             width: 1024,
             height: 1024,
         },
         |id| {
             let extent = rdg.image_info(id).extent;
-            vk::Extent2D {
+            Extent2D {
                 width: extent.width,
                 height: extent.height,
             }
         },
     );
-    let pipelines = &env.gpu_scene.pipelines;
+    let pipelines = ShadowPipelines::get(env)?;
     let indirect_stride = std::mem::size_of::<DrawIndexedIndirectCmd>() as u32;
     let pipeline = if virtual_pages {
         pipelines.vsm_raster
@@ -136,8 +137,8 @@ pub(super) fn record(
             );
         })?;
 
-    // Append Coarse-LOD `VK_EXT_mesh_shader` Cluster DAG Shadow Casters!
-    if dag_active && let Some(mesh_fn) = env.gpu_scene.device.mesh_shader_fn.as_ref() {
+    // Append Coarse-LOD Mesh Shader Cluster DAG Shadow Casters!
+    if dag_active {
         buffer_accesses.extend([
             (
                 rdg.track_buffer(fb.cluster_args_buf.handle),
@@ -162,8 +163,7 @@ pub(super) fn record(
             cluster_args_bda: fb.cluster_args_buf.device_address,
             count_word_idx: tri + 3,
             capacity: GpuSceneCache::MAX_SHADOW_CLUSTERS as u32,
-            _pad: 0,
-            cascade_idx: 0,
+            _pad: [0; 2],
         };
         rec.bind_graphics_pipeline(if virtual_pages {
             pipelines.vsm_tri
@@ -171,13 +171,7 @@ pub(super) fn record(
             pipelines.cluster_shadow_mesh
         });
         rec.push_constants(&pc);
-        rec.draw_mesh_tasks_indirect_ext(
-            mesh_fn,
-            fb.cluster_args_buf.handle,
-            u64::from(tri) * 4,
-            1,
-            16,
-        );
+        rec.draw_mesh_tasks_indirect(fb.cluster_args_buf.handle, u64::from(tri) * 4, 1, 16);
 
         // UE 5.7 VSM Nanite Voxels: Near & Far Cascade `4×4×4` Sparse Voxel Brick Shadow DDA!
         {
@@ -199,13 +193,7 @@ pub(super) fn record(
                 pipelines.brick_shadow_mesh
             });
             rec.push_constants(&bpc);
-            rec.draw_mesh_tasks_indirect_ext(
-                mesh_fn,
-                fb.cluster_args_buf.handle,
-                u64::from(brick) * 4,
-                1,
-                16,
-            );
+            rec.draw_mesh_tasks_indirect(fb.cluster_args_buf.handle, u64::from(brick) * 4, 1, 16);
         }
         secondary_cmds.push(rec.finish()?);
     }
@@ -220,22 +208,17 @@ pub(super) fn record(
         buffer_accesses,
         GpuCommand::GraphicsSecondary {
             rendering: DynamicRenderingPassDesc {
-                render_area: vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
+                render_area: Rect2D {
+                    offset: Offset2D { x: 0, y: 0 },
                     extent: sm_ext,
                 },
                 color_attachments: vec![],
                 depth_attachment: smap_id.map(|id| DynamicAttachmentDesc {
                     view: rdg.image_info(id).view,
-                    layout: vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                    load_op: vk::AttachmentLoadOp::CLEAR,
-                    store_op: vk::AttachmentStoreOp::STORE,
-                    clear_value: vk::ClearValue {
-                        depth_stencil: vk::ClearDepthStencilValue {
-                            depth: 0.0,
-                            stencil: 0,
-                        },
-                    },
+                    layout: ImageLayout::DepthAttachmentOptimal,
+                    load_op: LoadOp::Clear,
+                    store_op: StoreOp::Store,
+                    clear_value: ClearValue::depth_stencil(0.0, 0),
                 }),
             },
             secondary_cmds,

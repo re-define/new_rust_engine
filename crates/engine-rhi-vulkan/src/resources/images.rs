@@ -1,7 +1,12 @@
+use crate::convert::{
+    from_vk_image, from_vk_image_view, vk_extent3d, vk_format, vk_image, vk_image_aspect,
+    vk_image_usage, vk_image_view,
+};
 use crate::device::VulkanDevice;
 use crate::{MemoryClass, MemoryLocation, memory::DeviceAllocation};
 use anyhow::{Context, Result, ensure};
 use ash::vk;
+use engine_rhi::{Extent3D, Format, ImageAspect, ImageHandle, ImageUsage, ImageViewHandle};
 use std::{ops::Range, sync::Arc};
 
 /// One device allocation shared by images with compatible memory requirements.
@@ -81,11 +86,11 @@ fn binding_range(reqs: vk::MemoryRequirements, earliest: u64) -> Range<u64> {
 
 /// Device-local 2D Vulkan image + default view backed by `gpu-allocator` or an aliased `TransientMemoryHeap`.
 pub struct GpuImage {
-    pub handle: vk::Image,
-    pub view: vk::ImageView,
-    pub format: vk::Format,
-    pub extent: vk::Extent3D,
-    pub aspect: vk::ImageAspectFlags,
+    pub handle: ImageHandle,
+    pub view: ImageViewHandle,
+    pub format: Format,
+    pub extent: Extent3D,
+    pub aspect: ImageAspect,
     pub mip_levels: u32,
     pub array_layers: u32,
     // Only an image under construction can be unbound. The backing cannot
@@ -94,7 +99,7 @@ pub struct GpuImage {
     pub device: Arc<VulkanDevice>,
 }
 
-fn image_queue_families(device: &VulkanDevice, usage: vk::ImageUsageFlags) -> ([u32; 3], usize) {
+fn image_queue_families(device: &VulkanDevice, usage: ImageUsage) -> ([u32; 3], usize) {
     let mut qfams = [0u32; 3];
     let mut len = 0usize;
     qfams[len] = device.queues.graphics;
@@ -102,15 +107,15 @@ fn image_queue_families(device: &VulkanDevice, usage: vk::ImageUsageFlags) -> ([
     // Allow Async Compute sharing on compute/storage images (keep Depth attachments EXCLUSIVE for Z-compression!)
     if device.queues.has_dedicated_compute
         && device.queues.compute != device.queues.graphics
-        && !usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
-        && usage.intersects(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED)
+        && !usage.contains(ImageUsage::DEPTH_STENCIL_ATTACHMENT)
+        && usage.intersects(ImageUsage::STORAGE | ImageUsage::SAMPLED)
     {
         qfams[len] = device.queues.compute;
         len += 1;
     }
     if device.queues.transfer != device.queues.graphics
         && device.queues.transfer != device.queues.compute
-        && usage.intersects(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC)
+        && usage.intersects(ImageUsage::TRANSFER_DST | ImageUsage::TRANSFER_SRC)
     {
         qfams[len] = device.queues.transfer;
         len += 1;
@@ -118,8 +123,8 @@ fn image_queue_families(device: &VulkanDevice, usage: vk::ImageUsageFlags) -> ([
     (qfams, len)
 }
 
-fn extent_2d(width: u32, height: u32) -> vk::Extent3D {
-    vk::Extent3D {
+fn extent_2d(width: u32, height: u32) -> Extent3D {
+    Extent3D {
         width: width.max(1),
         height: height.max(1),
         depth: 1,
@@ -128,38 +133,40 @@ fn extent_2d(width: u32, height: u32) -> vk::Extent3D {
 
 fn create_view(
     device: &VulkanDevice,
-    image: vk::Image,
-    format: vk::Format,
-    aspect: vk::ImageAspectFlags,
+    image: ImageHandle,
+    format: Format,
+    aspect: ImageAspect,
     base_mip_level: u32,
     level_count: u32,
-) -> Result<vk::ImageView> {
+) -> Result<ImageViewHandle> {
     let info = vk::ImageViewCreateInfo::default()
-        .image(image)
+        .image(vk_image(image))
         .view_type(vk::ImageViewType::TYPE_2D)
-        .format(format)
+        .format(vk_format(format))
         .subresource_range(vk::ImageSubresourceRange {
-            aspect_mask: aspect,
+            aspect_mask: vk_image_aspect(aspect),
             base_mip_level,
             level_count,
             base_array_layer: 0,
             layer_count: 1,
         });
-    Ok(unsafe { device.device.create_image_view(&info, None) }?)
+    Ok(from_vk_image_view(unsafe {
+        device.device.create_image_view(&info, None)
+    }?))
 }
 
 impl GpuImage {
     fn own_2d(
         device: Arc<VulkanDevice>,
-        handle: vk::Image,
-        extent: vk::Extent3D,
-        format: vk::Format,
-        aspect: vk::ImageAspectFlags,
+        handle: ImageHandle,
+        extent: Extent3D,
+        format: Format,
+        aspect: ImageAspect,
         mip_levels: u32,
     ) -> Self {
         Self {
             handle,
-            view: vk::ImageView::null(),
+            view: ImageViewHandle::null(),
             format,
             extent,
             aspect,
@@ -173,23 +180,23 @@ impl GpuImage {
     fn create_image(
         device: &VulkanDevice,
         name: &str,
-        extent: vk::Extent3D,
-        format: vk::Format,
-        usage: vk::ImageUsageFlags,
+        extent: Extent3D,
+        format: Format,
+        usage: ImageUsage,
         mip_levels: u32,
         flags: vk::ImageCreateFlags,
-    ) -> Result<(vk::Image, vk::MemoryRequirements)> {
+    ) -> Result<(ImageHandle, vk::MemoryRequirements)> {
         let (qfams, qf_len) = image_queue_families(device, usage);
         let mut info = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(vk::ImageType::TYPE_2D)
-            .format(format)
-            .extent(extent)
+            .format(vk_format(format))
+            .extent(vk_extent3d(extent))
             .mip_levels(mip_levels.max(1))
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage)
+            .usage(vk_image_usage(usage))
             .initial_layout(vk::ImageLayout::UNDEFINED);
         if qf_len > 1 {
             info = info
@@ -201,7 +208,7 @@ impl GpuImage {
         let handle = unsafe { device.device.create_image(&info, None) }
             .with_context(|| format!("create VkImage '{name}'"))?;
         let reqs = unsafe { device.device.get_image_memory_requirements(handle) };
-        Ok((handle, reqs))
+        Ok((from_vk_image(handle), reqs))
     }
 
     fn bind(&mut self, name: &str, backing: ImageMemory, sub_offset: u64, size: u64) -> Result<()> {
@@ -211,7 +218,11 @@ impl GpuImage {
         unsafe {
             self.device
                 .device
-                .bind_image_memory(self.handle, raw.memory(), raw.offset() + sub_offset)
+                .bind_image_memory(
+                    vk_image(self.handle),
+                    raw.memory(),
+                    raw.offset() + sub_offset,
+                )
                 .with_context(|| format!("bind VkImage '{name}'"))?;
         }
         self.view = create_view(
@@ -244,8 +255,8 @@ impl GpuImage {
         }
     }
 
-    /// Create a single-mip `VkImageView` for per-subresource sampling/storage (e.g., 6-mip Bloom pyramid).
-    pub fn create_mip_view(&self, mip_level: u32) -> Result<vk::ImageView> {
+    /// Create a single-mip image view for per-subresource sampling/storage (e.g., 6-mip Bloom pyramid).
+    pub fn create_mip_view(&self, mip_level: u32) -> Result<ImageViewHandle> {
         ensure!(
             mip_level < self.mip_levels,
             "mip_level {mip_level} out of bounds ({})",
@@ -266,9 +277,13 @@ impl GpuImage {
 
     /// # Safety
     /// `view` must be a live, unused view returned by this image's `create_mip_view`.
-    pub unsafe fn destroy_mip_view(&self, view: vk::ImageView) {
+    pub unsafe fn destroy_mip_view(&self, view: ImageViewHandle) {
         self.device.release_view(view);
-        unsafe { self.device.device.destroy_image_view(view, None) }
+        unsafe {
+            self.device
+                .device
+                .destroy_image_view(vk_image_view(view), None)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -278,9 +293,9 @@ impl GpuImage {
         name: &str,
         width: u32,
         height: u32,
-        format: vk::Format,
-        usage: vk::ImageUsageFlags,
-        aspect: vk::ImageAspectFlags,
+        format: Format,
+        usage: ImageUsage,
+        aspect: ImageAspect,
         mip_levels: u32,
     ) -> Result<Self> {
         let extent = extent_2d(width, height);
@@ -309,12 +324,16 @@ impl GpuImage {
 
 impl Drop for GpuImage {
     fn drop(&mut self) {
-        if self.view != vk::ImageView::null() {
+        if !self.view.is_null() {
             self.device.release_image(self.handle, self.view);
         }
         unsafe {
-            self.device.device.destroy_image_view(self.view, None);
-            self.device.device.destroy_image(self.handle, None);
+            self.device
+                .device
+                .destroy_image_view(vk_image_view(self.view), None);
+            self.device
+                .device
+                .destroy_image(vk_image(self.handle), None);
         }
     }
 }
@@ -333,8 +352,8 @@ impl<'a> TransientImage<'a> {
         device: &Arc<VulkanDevice>,
         name: &'a str,
         [width, height]: [u32; 2],
-        format: vk::Format,
-        usage: vk::ImageUsageFlags,
+        format: Format,
+        usage: ImageUsage,
         mip_levels: u32,
     ) -> Result<Self> {
         let extent = extent_2d(width, height);
@@ -352,7 +371,7 @@ impl<'a> TransientImage<'a> {
             handle,
             extent,
             format,
-            vk::ImageAspectFlags::COLOR,
+            ImageAspect::COLOR,
             mip_levels,
         );
         Ok(Self {
@@ -363,11 +382,22 @@ impl<'a> TransientImage<'a> {
         })
     }
 
-    /// Default placement aliases byte zero. Concurrent users go after the
-    /// previous image, aligned to the requirements of the new image.
-    pub fn after(mut self, previous: &Self) -> Self {
-        self.offset = previous.range().end;
+    /// Explicit byte offset placement for general dynamic RDG lifetime interval packing.
+    pub fn at_offset(mut self, offset: u64) -> Self {
+        self.offset = offset;
         self
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        self.requirements.size
+    }
+
+    pub fn alignment_bytes(&self) -> u64 {
+        self.requirements.alignment.max(1)
+    }
+
+    pub fn memory_type_bits(&self) -> u32 {
+        self.requirements.memory_type_bits
     }
 
     pub fn range(&self) -> Range<u64> {
@@ -396,6 +426,32 @@ impl<'a> TransientImage<'a> {
         }
         Ok((heap, targets.map(|t| t.image)))
     }
+
+    /// Bind a dynamic list of transient images into a single aliased heap (used by RDG dynamic packing).
+    pub fn bind_vec(
+        name: &str,
+        mut targets: Vec<Self>,
+    ) -> Result<(Arc<TransientMemoryHeap>, Vec<GpuImage>)> {
+        let first = targets.first().context("empty transient image group")?;
+        let device = Arc::clone(&first.image.device);
+        ensure!(
+            targets
+                .iter()
+                .all(|t| Arc::ptr_eq(&device, &t.image.device)),
+            "mixed devices in transient heap '{name}'"
+        );
+        let heap = TransientMemoryHeap::allocate(&device, name, &targets)?;
+        for target in &mut targets {
+            let offset = target.range().start;
+            target.image.bind(
+                target.name,
+                ImageMemory::Shared(Arc::clone(&heap)),
+                offset,
+                target.requirements.size,
+            )?;
+        }
+        Ok((heap, targets.into_iter().map(|t| t.image).collect()))
+    }
 }
 
 #[cfg(test)]
@@ -403,24 +459,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn concurrent_targets_align_to_the_next_image_and_later_aliases_restart_at_zero() {
-        let range = |size, alignment, offset| {
-            binding_range(
-                vk::MemoryRequirements {
-                    size,
-                    alignment,
-                    memory_type_bits: 1,
-                },
-                offset,
-            )
-        };
-        let mask = range(96, 32, 0);
-        let raw = range(64, 128, mask.end);
-        let filtered = range(64, 64, raw.end);
-        let resolved = range(256, 128, 0);
-        assert_eq!(mask, 0..96);
-        assert_eq!(raw, 128..192);
-        assert_eq!(filtered, 192..256);
-        assert_eq!(resolved, 0..256);
+    fn align_up_rounds_to_next_multiple() {
+        assert_eq!(align_up_u64(0, 64), 0);
+        assert_eq!(align_up_u64(1, 64), 64);
+        assert_eq!(align_up_u64(64, 64), 64);
+        assert_eq!(align_up_u64(65, 64), 128);
     }
 }

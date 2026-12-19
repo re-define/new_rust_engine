@@ -7,15 +7,26 @@ mod bodies;
 pub(crate) use bodies::BodyBindings;
 
 impl RotationMotor {
-    /// Feed both consumers from the simulated angle. Reading back the visual
-    /// transform introduces extra quaternion normalization into the solver.
-    pub(crate) fn rotation(&self) -> Quat {
+    fn rotation_at(&self, angle: f32) -> Quat {
         let axis = if self.axis.length_squared() > 1e-4 {
             self.axis.normalize()
         } else {
             Vec3::Y
         };
-        self.base_rot * Quat::from_axis_angle(axis, self.angle)
+        self.base_rot * Quat::from_axis_angle(axis, angle)
+    }
+
+    /// Feed both consumers from the simulated angle. Reading back the visual
+    /// transform introduces extra quaternion normalization into the solver.
+    pub(crate) fn rotation(&self) -> Quat {
+        self.rotation_at(self.angle)
+    }
+
+    /// Interpolated display rotation at fixed-step remainder `alpha` (`0..=1`).
+    pub(crate) fn display_rotation(&self, alpha: f32) -> Quat {
+        let prev = self.prev_angle.unwrap_or(self.angle);
+        let interp = prev + (self.angle - prev) * alpha.clamp(0., 1.);
+        self.rotation_at(interp)
     }
 }
 
@@ -25,6 +36,7 @@ pub(crate) fn advance_motors(
     ctx: SystemContext,
     cmd: &mut Commands,
 ) {
+    motor.prev_angle = Some(motor.angle);
     motor.angle += motor.omega * ctx.dt();
     cmd.transform(id, motor.center, motor.rotation(), None);
 }

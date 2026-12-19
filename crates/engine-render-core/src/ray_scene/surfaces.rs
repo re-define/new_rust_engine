@@ -11,6 +11,11 @@ pub(super) struct Attribute {
     normal: u32,
     uv: [f32; 2],
 }
+impl Attribute {
+    pub(super) fn new(normal: u32, uv: [f32; 2]) -> Self {
+        Self { normal, uv }
+    }
+}
 pub(super) fn append_attributes(t: &ClusterTemplate, mesh: &MeshAsset, out: &mut Vec<Attribute>) {
     out.extend(t.vertices.iter().map(|&v| {
         let i = v as usize;
@@ -23,18 +28,39 @@ pub(super) fn append_attributes(t: &ClusterTemplate, mesh: &MeshAsset, out: &mut
     }));
 }
 
-/// Shared with RayGeometry in shaders/ray_surface.slang. Cluster ranges
-/// immediately follow this header, then attributes in template vertex order.
+/// Shared with RayGeometry in shaders/ray_coverage.slang.
+/// `topology` points to `[ClusterRange; clusters]` immediately followed by
+/// `[Attribute; vertices]`, allowing multiple pose headers to share one
+/// immutable asset-level topology/attribute buffer.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Header {
-    indices: u64,
-    positions: u64,
-    dynamic_normals: u64,
-    clusters: u32,
-    vertices: u32,
+pub(super) struct Header {
+    pub(super) indices: u64,
+    pub(super) positions: u64,
+    pub(super) dynamic_normals: u64,
+    pub(super) topology: u64,
+    pub(super) clusters: u32,
+    pub(super) vertices: u32,
+    pub(super) _pad: [u32; 2],
 }
-const _: () = assert!(size_of::<Header>() == 32 && size_of::<Attribute>() == 12);
+const _: () = assert!(size_of::<Header>() == 48 && size_of::<Attribute>() == 12);
+
+pub(super) fn build_topology_buffer(
+    d: &Arc<VulkanDevice>,
+    ranges: &[ClusterRange],
+    attributes: &[Attribute],
+) -> Result<GpuBuffer> {
+    let ranges_bytes = bytemuck::cast_slice(ranges);
+    let attrs_bytes = bytemuck::cast_slice(attributes);
+    let mut data = buffer(
+        d,
+        "SharedAssetTopologyAttributes",
+        (ranges_bytes.len() + attrs_bytes.len()) as u64,
+    )?;
+    data.write_mapped(0, ranges_bytes)?;
+    data.write_mapped(ranges_bytes.len(), attrs_bytes)?;
+    Ok(data)
+}
 
 pub(super) struct Batch {
     pub(super) geometry: ResidentClusters,
@@ -43,7 +69,7 @@ pub(super) struct Batch {
 #[derive(Clone, Copy)]
 pub(super) struct Blas {
     pub(super) address: u64,
-    data: u64,
+    pub(super) data: u64,
 }
 fn buffer(d: &Arc<VulkanDevice>, name: &str, bytes: u64) -> Result<GpuBuffer> {
     GpuBuffer::new(
@@ -51,7 +77,7 @@ fn buffer(d: &Arc<VulkanDevice>, name: &str, bytes: u64) -> Result<GpuBuffer> {
         MemoryClass::RayTracing,
         name,
         bytes,
-        vk::BufferUsageFlags::STORAGE_BUFFER,
+        BufferUsage::STORAGE_BUFFER,
         MemoryLocation::CpuToGpu,
     )
 }
@@ -67,18 +93,11 @@ impl Batch {
             attributes.len() == input.positions.len(),
             "CLAS attributes missing"
         );
-        let (geometry, builds) = resources.compile(d, input, dynamic)?;
+        let (geometry, builds) = resources.compile_trusted(d, input, dynamic)?;
         let positions = dynamic
             .or(geometry.positions.as_ref())
             .unwrap()
             .device_address;
-        let header = Header {
-            indices: geometry.indices.device_address,
-            positions,
-            dynamic_normals: dynamic.map_or(0, |_| positions + input.positions.len() as u64 * 12),
-            clusters: input.clusters.len().try_into()?,
-            vertices: attributes.len().try_into()?,
-        };
         let ranges = bytemuck::cast_slice(&input.clusters);
         let attrs = bytemuck::cast_slice(attributes);
         let mut data = buffer(
@@ -86,6 +105,15 @@ impl Batch {
             "CLAS surface attributes",
             (size_of::<Header>() + ranges.len() + attrs.len()) as u64,
         )?;
+        let header = Header {
+            indices: geometry.indices.device_address,
+            positions,
+            dynamic_normals: dynamic.map_or(0, |_| positions + input.positions.len() as u64 * 12),
+            topology: data.device_address + size_of::<Header>() as u64,
+            clusters: input.clusters.len().try_into()?,
+            vertices: attributes.len().try_into()?,
+            _pad: [0; 2],
+        };
         data.write_mapped(0, bytemuck::bytes_of(&header))?;
         data.write_mapped(size_of::<Header>(), ranges)?;
         data.write_mapped(size_of::<Header>() + ranges.len(), attrs)?;
@@ -98,7 +126,7 @@ impl Batch {
             data: self.data.device_address,
         })
     }
-    pub(super) fn handles(&self) -> impl Iterator<Item = vk::Buffer> {
+    pub(super) fn handles(&self) -> impl Iterator<Item = BufferHandle> {
         [self.data.handle, self.geometry.indices.handle]
             .into_iter()
             .chain(self.geometry.positions.iter().map(|p| p.handle))
@@ -121,10 +149,10 @@ pub(super) struct Surface {
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Binding {
-    batch: u64,
-    material: u32,
-    tint: u32,
+pub(super) struct Binding {
+    pub(super) batch: u64,
+    pub(super) material: u32,
+    pub(super) tint: u32,
 }
 
 /// One binding per TLAS instance. Slot zero contains the row count, so even
@@ -170,15 +198,20 @@ impl Instances {
     }
 
     pub(super) fn emit(&mut self, model: Mat4, blas: Blas, surface: Surface) {
+        self.emit_raw(transform(model), blas, surface);
+    }
+
+    #[inline]
+    pub(super) fn emit_raw(&mut self, xform: [f32; 12], blas: Blas, surface: Surface) {
         let index = self.tlas.len() as u32;
         let mask = 2 | u32::from(surface.casts);
         self.needs_coverage |= surface.material.cutout && surface.casts;
         self.fixed_opaque &= !surface.material.cutout && !surface.material.interpreted;
         self.tlas.push(RayInstance {
-            transform: transform(model),
+            transform: xform,
             id_and_mask: index | (mask << 24),
             flags: if surface.material.cutout {
-                vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE.as_raw() << 24
+                GeometryInstanceFlags::FORCE_NO_OPAQUE.as_raw() << 24
             } else {
                 0
             },
@@ -190,11 +223,30 @@ impl Instances {
             tint: surface.tint,
         });
     }
+
+    /// Append a pre-built chunk of static instances produced in parallel by worker threads.
+    /// Each incoming `RayInstance` must store `(mask << 24)` in `id_and_mask` (with low 24 bits zero).
+    pub(super) fn extend_static_chunk(
+        &mut self,
+        mut tlas_chunk: Vec<RayInstance>,
+        rows_chunk: Vec<Binding>,
+        needs_coverage: bool,
+        fixed_opaque: bool,
+    ) {
+        let base = self.tlas.len() as u32;
+        for (i, inst) in tlas_chunk.iter_mut().enumerate() {
+            inst.id_and_mask |= base + i as u32;
+        }
+        self.needs_coverage |= needs_coverage;
+        self.fixed_opaque &= fixed_opaque;
+        self.tlas.extend(tlas_chunk);
+        self.rows.extend(rows_chunk);
+    }
     pub(super) fn upload(
         &mut self,
         d: &Arc<VulkanDevice>,
         dst: &mut Option<GpuBuffer>,
-    ) -> Result<(u64, vk::Buffer)> {
+    ) -> Result<(u64, BufferHandle)> {
         anyhow::ensure!(
             self.tlas.len() <= 1 << 24,
             "TLAS surface index exceeds 24 bits"

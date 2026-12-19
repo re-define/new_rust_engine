@@ -56,12 +56,7 @@ impl WarpWindow {
 }
 
 pub fn hash_name(name: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in name.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
+    engine_core::fnv1a_64(name.as_bytes())
 }
 
 /// Evaluates active `WarpWindow`s against registered `WarpTarget`s and skews/scales

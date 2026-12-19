@@ -261,6 +261,8 @@ fn workers_update_every_actor_before_throttling_pose_and_wake_on_impact() {
             stack: &stack,
             interval: 0.25,
             reset: false,
+            force_full_skeleton: false,
+            mover_active: true,
         })
         .collect();
     assert_eq!(evaluate_pose_jobs(&pool, &mut jobs), 64);
@@ -281,7 +283,7 @@ fn workers_update_every_actor_before_throttling_pose_and_wake_on_impact() {
     for (i, job) in jobs.iter().enumerate() {
         let a = &job.instance;
         assert_eq!(a.graph.hit_weight > 0., i < 32);
-        assert_eq!(a.graph.state == AnimState::Land, (32..48).contains(&i));
+        assert_eq!(a.graph.state == AnimState::LAND, (32..48).contains(&i));
         if i < 48 {
             assert_eq!(a.last_evaluation.revision, before[i] + 1);
             assert_eq!(a.display_age_s(), 0.);

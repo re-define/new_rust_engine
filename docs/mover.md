@@ -1,123 +1,104 @@
-# NPC 移动、物理与动画图
+# NPC 移动、开放模式、防穿墙扫掠与障碍翻越
 
-[配送员与场景](modules/scene-afterlight.md) · [物理与查询](physics.md) · [动画运行时](animation-runtime.md) · [World ECS](world-ecs.md)
+[engine-mover 模块手册](modules/engine-mover.md) · [配送员与场景](modules/scene-afterlight.md) · [物理与查询](physics.md) · [动画与物理对齐](animation-physics-sync.md) · [UAF 动画运行时](uaf.md) · [World ECS](world-ecs.md)
 
-从角色脚下看，翻过栏杆和翻上平台最重要的区别是**最后要站在哪里**。栏杆后面的地面必须可达，平台上则要有容纳脚掌和整个胶囊的空间。先从碰撞确定这个目标，再让动作去匹配它。
+从角色脚下看，翻过栏杆（Vault）和攀上平台（Mantle）最重要的区别是**最后要站在哪里**。栏杆后面的地面必须可达，平台顶面则要有容纳脚掌与整个站立胶囊的连续空间。`engine-mover` 先从同步物理查询确定几何目标与落点，再由动画候选片段匹配并经过全程 60 Hz 胶囊扫掠准入验证。
 
-## 状态由谁写入
+---
+
+## 1. 状态归属与开放扩展模型
 
 | 数据 | 负责写入 | 读取者 |
 | --- | --- | --- |
-| 方向、跑步、跳跃、滑铲、冲刺、是否自动翻越 | 场景的 `AgentBehavior`，见[配送路线](../scenes/afterlight/src/dispatch.rs) | [NpcMover](../crates/engine-runtime/src/runtime/movement.rs) |
-| 形状、运动学目标和已完成的刚体位姿 | [同步查询系统](../crates/engine-runtime/src/runtime/physics.rs) | 区域行为、Mover、镜头 |
-| 障碍测量、移动模式、脚底位置、姿态方向和移动事件 | [MoverComponent](../crates/engine-mover/src/mover.rs) | 碰撞胶囊、动画反馈、显示插值 |
-| 候选片段和根轨迹 | [AnimationGraph](../crates/engine-uaf/src/traversal.rs)，加载后只读 | Mover 的固定步作业 |
-| 采样相位、混合姿态、接触误差和骨骼矩阵 | [UAF 姿态作业](../crates/engine-uaf/src/traits/presentation.rs) | 骨骼物理、挂点、蒙皮 |
-| 箱子等动态刚体、关节和接触 | [Rapier 后端](../crates/engine-physics/src/rapier_backend.rs) | 下一轮物理反馈及查询导入 |
+| 移动意图、奔跑、跳跃、滑铲、冲刺、自动翻越开关 | 场景的 `AgentBehavior`，见[配送路线](../scenes/afterlight/src/dispatch.rs) | [NpcMover](../crates/engine-runtime/src/runtime/movement.rs) |
+| 静/动双树几何、运动学子步目标与动态刚体位姿 | [同步查询系统](../crates/engine-runtime/src/runtime/physics.rs) | 场景行为、Mover、镜头 |
+| 障碍测量、开放 `ModeId`、脚底位置、朝向、事件与预测轨迹 | [MoverComponent](../crates/engine-mover/src/mover.rs) | 运动学胶囊、动画反馈、显示插值 |
+| 候选翻越片段、动作程序与累计根轨迹 | [AnimationGraph](../crates/engine-uaf/src/traversal.rs)（只读） | Mover 的固定步积分 |
+| 采样相位、混合姿态、接触误差与骨骼蒙皮矩阵 | [UAF 姿态作业](../crates/engine-uaf/src/traits/presentation.rs) | `PhysicalPose`、骨骼挂点、渲染快照 |
+| 独立动态刚体、骨骼球铰与接触事件 | [Rapier 后端](../crates/engine-physics/src/rapier_backend.rs) | 下一帧物理反馈与查询导入 |
 
-`SceneBuilder::add_agent` 用胶囊注册角色。Mover 的世界位置是脚底，物理代理的位置是脚底加 `body_offset()`。普通站姿半段长 0.55 m、半径 0.30 m，总高 1.70 m。把胶囊中心直接当作脚底会产生 0.85 m 偏移。
+- **脚底与胶囊中心偏移**：Mover 世界坐标是**脚底**，物理胶囊中心在脚底上方 `body_offset() = current_half_height() + capsule_radius`。默认站立半段长 `0.55 m`、半径 `0.30 m`（总高 `1.70 m`），偏移 `0.85 m`；滑铲时半段长缩至 `0.20 m`（总高 `1.00 m`），偏移 `0.50 m`。
+- **开放 `ModeId(u32)` 与自定义模式注册**：内置 `WALKING(0)`、`FALLING(1)`、`VAULTING(2)`、`MANTLING(3)`、`SLIDING(4)`；自定义模式占据 `>= 1024`（`FIRST_CUSTOM`）空间，支持 `ModeId::from_name("Climbing")`（确定性 FNV-1a 哈希）或 `ModeId::custom(offset)`，通过 `MoverComponent::register_mode(id, Arc::new(mode))` 与 `set_active_mode(id)` 在运行时接入新移动模式，无需修改 `engine-mover`。
+- **叠加分层移动（`LayeredMove` + `LayerFlags`）**：通过 `queue_layered_move` 叠加冲刺（`DashMove` 携带 `LayerFlags::DASH`）、击退等有限寿命位移层，支持 `Additive` / `Override` / `Blend(w)` 混合；翻越期间自动暂停分层叠加，确保扭曲接触轨迹不被破坏。
 
-## 一次自动翻越
+---
+
+## 2. 防穿墙胶囊 Sweep & Slide 与翻越中止
+
+每个 60 Hz 固定步在 [mover.rs](../crates/engine-mover/src/mover.rs) 中执行最多 3 次迭代的胶囊扫掠与滑行：
+1. **安全前移**：从脚底上方 `body_offset() + 0.01 m` 发起 `sweep_capsule`，按 `(hit.toi - 0.001 / len).clamp(0.0, 1.0)` 扣留 1 mm 表面皮肤余量前进并扣减剩余向量 `remaining`。
+2. **擦壁/微穿透防穿隧微推（Anti-Tunneling Nudge-Out）**：当剩余位移与命中法线的点积 `inward = remaining.dot(hit.normal) >= -1e-6`（即胶囊正擦过平行墙面或初始轻微贴面穿透）时，不再提前终止或跳过 `remaining`，而是沿 `hit.normal` 微推 `0.002 m`（零安全前移时）或 `0.001 m` 后继续下一轮扫掠，彻底防止高速贴墙滑行跳过前方转角或柱体。
+3. **滑行投影与翻越撞墙取消**：若 `inward < -1e-6`，剔除指向墙内的法向分量 `remaining -= hit.normal * inward`；若此刻正处于翻越/攀上阶段（`traversing`）且撞到非可行走陡壁（`hit.normal.y < 0.65`），立刻调用 `cancel_traversal()` 清除 `state.traversal` 并切换至 `ModeId::FALLING`（钳制向上速度 `<= 0`），防止角色卡墙或穿模。
+4. **贴地吸附与弹簧地面**：扫掠后若满足下探条件（`proposed.linear_velocity.y <= 0.01` 且非翻越中段），通过 `query.support` 执行 `0.20 m` 上探 + `0.22 m`（接地）/ `0.04 m`（空中）下探；若踩中带正向 `surface_impulse` 的弹跳面，立刻施加弹射速度并转入 `FALLING`。
+
+---
+
+## 3. 一次自动/手动翻越与连续厚度覆盖
 
 ```mermaid
 flowchart TD
-    A[当前固定步的场景查询] --> B[测前缘、高度、厚度、落点、手脚接触点]
-    B --> C{可站立的表面在哪里}
-    C -->|薄栏后有地面| D[筛选 Vault]
-    C -->|宽台面可站| E[筛选 Mantle]
-    C -->|空间不够| X[保持普通移动和碰撞]
-    D --> F[按几何和进入速度给片段打分]
-    E --> F
-    F --> G[提取 Root Motion 并分段扭曲]
-    G --> H{全程胶囊预检通过}
-    H -->|否| I{还有候选}
-    I -->|有| G
-    I -->|无| X
-    H -->|是| J[锁定片段与目标]
-    J --> K[每步复查支撑和扫掠实际增量]
-    K --> L[发布已消费的根位移和姿态相位]
-    L --> M[混合姿态和正向运动学]
-    M --> N[全身 IK 与手脚锁定]
-    N --> O[蒙皮、物理骨骼混合与渲染快照]
+    A["当前固定步 SubstepQuery"] --> B["probe_traversal<br/>(静止手动按键回退至 orientation × Vec3::Z)"]
+    B --> C["正面/膝盖球扫 + 顶面探测 (0.25..1.60 m) + 厚度二分扫描 (≤4.80 m)"]
+    C --> D{"连续厚度分类<br/>(消除死区)"}
+    D -->|"厚度 ≥ 2r + 0.08<br/>且 land_depth 顶面有支撑"| E["Mantle 攀上<br/>(覆盖宽台面与中间厚度墙)"]
+    D -->|"薄障碍 < 2r + 0.08<br/>或顶面不可站立 → 共用 probe_vault_floor"| F["Vault 翻过<br/>(高度 ≤ 1.25 m，后缘+1.30 m 落差 ≥ 0.20 m)"]
+    D -->|"无合法落点 / 足迹或四肢点不足"| X["保持普通移动与碰撞"]
+    E & F --> G["TraversalMotion::choose 按几何与速度打分排序"]
+    G --> H["提取 Root Motion 并三段 Motion Warping"]
+    H --> I{"admissible()<br/>全程 60 Hz 胶囊扫掠无碰撞且终点误差 < 1 mm?"}
+    I -->|否| J{"还有下一候选?"}
+    J -->|有| H
+    J -->|无| X
+    I -->|是| K["锁定 TraversalPath (VAULTING / MANTLING)"]
+    K --> L["每步复查顶面与落点实体/高度 (±0.035 m) + 扫掠实际增量"]
+    L --> M["显示根插值 TraversalPose + FullBodyRig 4 肢体 IK + 蒙皮与物理混合"]
 ```
 
-### 1. 从查询得到几何约束
+### 3.1 从查询得到几何约束（`probe_traversal`）
 
-[probe_traversal](../crates/engine-mover/src/traversal.rs) 使用 `QueryView::at_substep`。先沿归一化的水平意图扫一个站立胶囊。自动触发要求在地面行走、有足够方向输入、没有分层移动，且这一刻没有主动跳跃。自动探测距离为 1.15 m。`vault_pressed` 可显式请求较远的 1.55 m 探测，仍须通过几何和轨迹检查。
+[traversal.rs](../crates/engine-mover/src/traversal.rs) 在当前 60 Hz 固定步对应的 `SubstepQuery` 上执行探测：
+- **触发条件与静止朝向回退**：要求接地、处于 `ModeId::WALKING` 且无活跃分层移动。自动翻越（`auto_traverse`）探测距离 `1.15 m`（需非跳跃且输入长度平方 `>= 0.04`）；手动按下 `vault_pressed` 探测距离 `1.55 m`，**当角色站立静止（`intent.length_squared() < 1e-4`）时，自动回退使用角色当前朝向 `self.state.orientation * Vec3::Z` 作为探测方向**。
+- **立面、膝部与动态体排除**：正面法线满足 `hit.normal.dot(fwd) <= -0.55`，排除动态刚体（`BodyKind::Dynamic`）；在膝盖高度（`radius + 0.04`）额外执行球扫，排除仅头顶受阻的滑铲低顶门。
+- **顶面与连续厚度二分**：从前缘向内 `0.08 m` 探顶（`normal.y >= 0.65`，高度 `0.25..=1.60 m`）；沿前进方向按步长 `0.10 m`（`< 1 m`）与 `0.24 m`（`>= 1 m`）推进至最大 `4.80 m`，首次失撑后做 6 次二分精确定位后缘。连续性基于高度（允许 `±0.12 m`）判断，兼容复合碰撞体与跨区块拼接平台。
+- **连续厚度分类（零死区）与共用落点探测**：
 
-- 正面法线与前进方向的点积须 ≤ −0.55。膝盖高度另扫一个球，排除只能碰到头部的低顶门。普通动态刚体不作为障碍支撑或落点。
-- 前缘向里 0.08 m 探顶，法线 Y 至少为 0.65，允许相对脚底高 0.25～1.60 m。
-- 沿行进方向寻找第一段连续顶面，近处每次深入 0.10 m，超过约 1 m 后每次深入 0.24 m。首次失去支撑后用六次二分逼近后缘。最大测量深度 4.80 m，更深的平台按这一上限记录。高度允许约 0.12 m 起伏。连续性依据支撑高度判断，同一复合网格里的地面和栏杆仍能分开，相邻分区的拼接平台也能合并。
-- 对半径 `r` 的胶囊使用下表。选好落点后，在其前后左右各偏移一个半径复查支撑，再投影右掌、左掌、右脚和左脚的接触点。测量值、支撑和落点的实体句柄一并保存到 `TraversalProbe`。
-
-| 情况 | 条件 | 目标 |
+| 情况 | 判定条件（胶囊半径 `r`，默认 `0.30 m`） | 落点与分类策略 |
 | --- | --- | --- |
-| 翻过 Vault | 厚度 ≤ `2r + 0.08` 且高度 ≤ 1.25 m | 后缘再向前 1.30 m 探地，落点需比顶面低至少 0.20 m |
-| 攀上 Mantle | 厚度 ≥ `3r + 0.08` | 从前缘向内 `2r + 0.08` 的顶面 |
-| 过渡区、无落点、手脚支撑不足 | 默认半径下厚度在 0.68 和 0.98 m 之间，或任一必要检查失败 | 保持正常碰撞。可改为跳跃或绕行 |
+| **攀上 Mantle** | `thickness >= 2r + 0.08`（默认 `>= 0.68 m`）且在 `land_depth = (2r + 0.08).min((thickness - r).max(r)).max(r)` 处存在顶面支撑 | 统一覆盖宽平台（`>= 3r + 0.08`）与中等厚度墙体（`2r + 0.08 .. 3r + 0.08`），**不再存在旧版 0.68～0.98 m 厚度死区** |
+| **翻过 Vault** | `thickness < 2r + 0.08`，或中等墙体顶面 `land_depth` 无合法支撑时自动回退 | 两条路径复用同一个 `probe_vault_floor` 闭包：要求 `height <= 1.25 m`，在后缘外 `1.30 m` 处下探地面（上探 `0.35 m` / 下探 `0.45 m`），落点须比顶面低至少 `0.20 m` |
+| **足迹与四肢接触校验** | 对选定落点四周 `±r` 校验 4 点足迹支撑且排除动态体 | 投影右掌、左掌、右脚、左脚 4 个接触点与障碍/落点实体句柄一并存入 `TraversalProbe` |
 
-[窄栏杆与平台测试](../crates/engine-uaf/tests/traversal.rs)分别检查翻过后能落地、宽平台能在台面站稳。更换视觉材质不会改变查询到的碰撞几何。
+### 3.2 动作选片、三段 Motion Warping 与运行期复查
+- **解耦选片**：`Mover` 只依赖 `engine-core::motion::TraversalMotion`，`UAF` 的 `AnimationGraph` 实现 `choose` 与 `sample`：按 `cost = (Δh / 0.18)² + (Δd / depth_scale)² + (Δv / 2.5)² + (Δs / 1.5)²`（`depth_scale` 在 Vault 为 `0.22 m`、Mantle 为 `1.5 m`）从低到高尝试，并经 `admissible()` 做全程 60 Hz 胶囊扫掠，要求无碰撞且终点距离 `< 1 mm`。
+- **无漂移累计采样**：`traversal_step` 采样下一相位的累计根位移并减去角色自起跳以来已实际移动的距离，自动吸收末步残余与数值误差。
+- **动态世界保护**：每步 `update_traversal` 复查 `probe.support`（障碍顶面）与 `probe.end`（落点）的实体代次与高度，若支撑消失或高度偏差 `>= 0.035 m`，以及前文扫掠撞到陡墙时，均立刻 `cancel_traversal()` 交回普通空中/接地逻辑。
 
-### 2. 选择最匹配且能完成的动作
+### 3.3 显示插值、FullBodyIK 与滑铲净空
+- **显示根一致**：[runtime/movement.rs](../crates/engine-runtime/src/runtime/movement.rs) 将 `mover.state.mode_time` 按 `FIXED_DT * (1.0 - alpha)` 对齐到 `display_pose(alpha)`，使 `TraversalPose::new` 用**显示根**把四肢世界接触点变换至模型空间，消除插值帧上的手掌滑移。
+- **全身 IK**：[FullBodyRig](../crates/engine-uaf/src/full_body_ik.rs) 在骨架绑定时缓存骨盆、脊柱与四肢，FK 后按接触窗口先迭代分配骨盆平移（满权上限 `0.44 m`）与脊柱转动（上限 `0.50 rad`），再解 4 条二段骨链并记录 `ContactReport` 供 `PhysicalPose` 抑制锁定肢体的物理覆盖。
+- **滑铲与起身净空**：滑铲将胶囊半段长缩至 `0.20 m`（总高 `1.00 m`），持续 `0.75 s` 后调用 `can_stand` 沿竖直方向球扫新增头顶空间；若上方仍被低矮横梁或斜面压住，自动转为低姿可控爬行（`crawl_speed = 1.65 m/s`），直至空间足够才恢复站姿并通知物理层同步 `shape_changes`。
 
-Mover 定义 `TraversalMotion` 接口，UAF 的 `AnimationGraph` 实现 `choose` 和 `sample`。这样控制器无需依赖具体骨架或姿态虚拟机。运行时使用 `simulate_with_motion` 注入图。只有 `simulate_frame` 或没有动作库时，不能产生自动翻越位移。
+---
 
-候选先按 Vault 或 Mantle 过滤。将测量值与片段参考值之差分别记作 Δh、Δd、Δv 和 Δs。最后一项是沿进入方向的落点距离减去原片段前进距离。
+## 4. 固定步动作程序与 `StepGraph` 接入
 
-```text
-cost = (Δh / 0.18)² + (Δd / depth_scale)² + (Δv / 2.5)² + (Δs / 1.5)²
-depth_scale = 0.22 m（翻过）或 1.5 m（攀上）
-```
+除翻越外，`MoverComponent::simulate` 还支持通过 `MotionSources` 挂载两种固定步动画驱动：
+1. **`MotionProgram`（`mover_actions` + `op: "mover"`）**：动作游标由 `Mover` 内部 `Player` 步进，经 `display_motion(alpha)` 插值采样。
+2. **`StepGraph`（`propose` / `resolve`）**：由 `engine-runtime` 为启用 `SimulationState` 的 UAF 角色挂载，支持 `GraphDrive::FollowMover` 与 `GraphDrive::RootMotion`，确保多帧率下每步碰撞回执、通知 `step_id` 与 `MoverCheckpoint` / `AgentCheckpoint` 回放完全一致。
 
-候选按代价从低到高尝试，同分依名称顺序。每个候选用扭曲后的轨迹做一遍 60 Hz 胶囊扫掠，终点须落在目标 1 mm 内。预检失败继续尝试下一个，全部失败则不启动。完整预检仅在有合格障碍并尝试启动时执行。启动后只保存 `TraversalPath` 中的测量、片段 ID 和时长。
+---
 
-### 3. 根运动和 Motion Warping
+## 5. 动作资产与验证命令
 
-以片段的起跳、两个同步点和落地帧切成三段。翻过使用相位 0.31 和 0.65，攀上使用 0.27 和 0.61。每段沿用原始根轨迹的前进进度，重映射到实际距离。前两段分别保证接近前缘、抬升和越过边缘的空间。末段收敛到落点。竖向保留局部隆起并分配端点高度差，横向保留相对摆动。偏航在接近阶段对齐方向，并保留原动作的局部变化。
-
-[每步执行](../crates/engine-mover/src/traversal.rs)使用下一个相位的累计根曲线，减掉已经实际走过的位移。这样可以吸收最后一个不足整步的片段末尾和数值误差。Mover 对候选增量再扫胶囊。它只向动画发布已执行的平移、偏航和落点修正。`last_root_motion` 是结果，不能再写回一次世界根。
-
-预检无法预测下一帧突然出现的障碍。执行时会复查落点和顶面的实体代次及高度，偏差达到 0.035 m 或支撑消失就中止。撞到不可行走的面也会中止并由普通接地或空中逻辑接管。目标记录在本次动作的起始坐标系内，尚不支持攀着持续平移、旋转的平台一起运动。
-
-### 4. 显示姿态与 Full Body IK
-
-固定步位置用于碰撞，显示位置可在最后两步之间插值。`TraversalPose::new` 用**显示根**将四个接触点转换到骨架模型空间。使用模拟根做这一步会在插值帧引入可见的手掌滑移。
-
-[FullBodyRig](../crates/engine-uaf/src/full_body_ik.rs) 在建立骨架绑定时缓存骨盆、脊柱和四肢分支。正向运动学后按接触窗口把掌底和鞋底目标转成腕、踝约束。最多八轮联合分配无法触及的距离，骨盆位移上限为满权重时 0.44 m，脊柱总转动预算为 0.50 rad。随后按肘或膝的弯曲平面解二段骨链并调整末端朝向。无法触及的目标保留误差，缺失的骨链跳过。最后统一乘逆绑定矩阵。
-
-`ContactReport` 的 `before`、`after` 记录四个表面参考点到目标的距离。物理姿态混合尊重锁定权重。该求解器针对当前双足角色，掌底和鞋底的局部偏移依赖骨架比例。更换骨架时应核对关节映射、弯曲方向和接触偏移。普通走跑的 `FootIkTrait` 仍按根附近的地面高度修正。
-
-## 动作资产
-
-[测试角色配置](../crates/engine-uaf/tests/support/motion.rs)中 `flight` 指定片段窗口，`motion` 指定类型、标定几何、速度、倍率、两个同步点和四个接触窗口。每个窗口按开始淡入、完全接触、开始释放、结束淡出排列，`null` 表示不锁定。
-
-- 有 `motion` 的片段按小端 `f32` 存储。每帧依次为根轨迹 `[横向, 高度, 前进, 偏航弧度]`、原地姿态的四个标量和各骨局部四元数。字节步长为 `16 × (骨数 + 2)`。其他片段少第一组，步长为 `16 × (骨数 + 1)`。
-- [加载器](../crates/engine-uaf/src/graph.rs) 校验帧大小、有限值、四元数和起落窗口。声明 `motion` 必须提供同名文件。同步点须严格递增，接触窗口有序，每段都须向前推进，动作时长限 0.1～4 秒。
-- 当前[配送员资产](../assets/afterlight/dispatch/bank.json)由 [Blender 工具](../scenes/afterlight/blender/parcel.py)生成待机和行走循环。自动跨越属于可选动作。测试通过现场生成的临时库覆盖窄障碍、宽平台、滑铲和着陆，不需要旧场景。
+- 翻越片段格式与校验见 [graph.rs](../crates/engine-uaf/src/graph.rs) 及 [测试配置](../crates/engine-uaf/tests/support/motion.rs)；Afterlight 配送员资产见 [bank.json](../assets/afterlight/dispatch/bank.json)（由 [parcel.py](../scenes/afterlight/blender/parcel.py) 生成）。
 
 ```powershell
+# Mover 单元测试（模式、分层冲刺、多帧率步数守恒、防穿隧扫掠、翻越探测）
+cargo test --locked -p engine-mover
+# 翻越与固定步集成测试（窄栏杆、中间厚度墙、宽平台、头顶遮挡、滑铲、中途插入障碍）
 cargo test --locked -p engine-uaf --test traversal
-```
-
-## 动画图
-
-[默认优先级](../crates/engine-uaf/src/graph.rs) 按 Vault、Mantle、Slide、Dash、Land、DoubleJump、Jump、Fall、Run、Walk、Idle 的顺序选择。翻过接原片段落地尾段，攀上站稳后回到地面移动。受击作为独立层叠加。选择状态在降频判断之前，离地、滑铲、冲刺和关键反馈会要求及时采样。图程序和骨骼频率见 [UAF](uaf.md)。
-
-滑铲把胶囊高度降到 1.00 m。0.75 秒后先向上扫新增的空间，仍被压住时保持低姿并允许转向。冲刺是分层移动，也经过普通碰撞。零步输入边沿会保存到下一固定步，低帧率下同一输入不会在每个子步重复触发。
-
-## 验证
-
-```powershell
-cargo test --locked -p engine-mover -p engine-uaf -p engine-runtime
+cargo test --locked -p engine-runtime runtime::movement::animation::tests
+# Vulkan 场景配送员实测与跟拍录像
 cargo test --release --locked -p citadel-studio afterlight_delivery_motion -- --ignored --nocapture
-```
-
-[CPU 回归](../crates/engine-uaf/tests/traversal.rs)覆盖不同刷新率、复合碰撞、拼接平台、头顶遮挡、支撑撤销和中途插入的障碍。第二条需要 Vulkan，检查机器人实际位移、转身及踝部高度。
-
-## 在街道跟拍配送员
-
-```powershell
 cargo run --locked --release -p citadel-studio -- --scene afterlight --npcs 48 --camera scenes/afterlight/cameras/courier.json --record-video target/dispatch.mp4 --seconds 7 --fps 30
 ```
-
-[活动域](streaming.md#p2四个模拟域)分别决定角色是否移动、是否接受 AI 控制、是否有物理胶囊和是否求值动画。Mover 还要等待[脚下与支撑格就绪](physics.md)。在 `afterlight_delivery_motion` 中对照意图、固定步提交量和最终可见姿态。

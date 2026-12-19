@@ -17,14 +17,12 @@ pub use bindings::{
     DefaultAbstractSkeleton, STANDARD_BONE_LABELS, TranslationRetargetMode,
     create_default_bindings,
 };
-pub use blend::{
-    AbstractBlendMask, BlendProfileType, NamedSetWeight, SkeletonBlendMask, WeightValueBundle,
-};
+pub use blend::{AbstractBlendMask, BlendProfileType, NamedSetWeight, WeightValueBundle};
 pub use collections::{
     AbstractLabel, AbstractSet, AbstractSkeletonLabelCollection, AbstractSkeletonSetCollection,
-    AttributeType, LabelBinding, LabelGuid, LabelReference, SetGuid, SetReference,
+    AttributeType, LabelGuid, LabelReference, SetGuid, SetReference,
 };
 pub use schema::{
     AttributeBindingIndex, AttributeSchema, AttributeSetIndex, NamedSetSchema, TypedSetSchema,
 };
-pub use space::{BlendRotationSpace, BoneSpace, MixedSpaceFlags, ValueSpace, ValueSpaceType};
+pub use space::{BlendRotationSpace, BoneSpace};

@@ -80,13 +80,14 @@ impl RenderSystem for Temporal {
                 Buffer::ComputeStorageRead,
             ));
         }
+        let pipes = crate::pipelines::DenoisePipelines::get(env)?;
         let mut paths = [0; 2];
         let (pass, pipeline, names, source, image) = match self {
             Self::Shadow => {
                 images.push(Image::all(bb.shadow_mask, Access::ShaderSampledRead));
                 (
                     "TemporalShadow",
-                    scene.pipelines.temporal_shadow,
+                    pipes.temporal_shadow,
                     ["ShadowHistoryA", "ShadowHistoryB"],
                     0,
                     rdg.image_info(bb.shadow_mask).sampled_slot,
@@ -107,7 +108,7 @@ impl RenderSystem for Temporal {
                 buffers.push((samples.id, Buffer::ComputeStorageRead));
                 (
                     "TemporalReflections",
-                    scene.pipelines.temporal_specular,
+                    pipes.temporal_specular,
                     ["ReflectionHistoryA", "ReflectionHistoryB"],
                     samples.address,
                     0,

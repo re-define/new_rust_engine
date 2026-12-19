@@ -1,6 +1,6 @@
 # 引擎文档
 
-[安装并运行](../README.md#在-windows-上运行) · [一帧的生命周期](architecture.md) · [按包查手册](modules.md) · [故障排查](operations.md) · [开发与验证](../CONTRIBUTING.md)
+[安装并运行](../README.md#构建与运行) · [一帧的生命周期](architecture.md) · [全部 25 个模块手册](modules.md) · [模块边界与扩展](module-boundaries.md) · [故障排查](operations.md) · [开发与验证](../CONTRIBUTING.md)
 
 ## 从一条路径开始
 
@@ -9,17 +9,17 @@
 | 想弄清的问题 | 建议的阅读顺序 |
 | --- | --- |
 | 为什么看得见远处的街区，附近的角色才需要模拟 | [场景装配](scenes.md) → [驻留、激活与表示](streaming.md) → [组件与快照](world-ecs.md) |
-| 派送员踩上平台后，腿什么时候弯曲 | [时钟与步号](engine-time.md) → [查询与模拟](physics.md) → [移动决策](mover.md) → [落地如何进入动画](animation-physics-sync.md) |
+| 派送员踩上平台后，腿什么时候弯曲，旋转时为什么没有拖尾 | [时钟与步号](engine-time.md) → [查询与模拟](physics.md) → [移动决策](mover.md) → [落地与异步物理如何进入动画](animation-physics-sync.md) |
 | 一栋楼的三角形怎么变成簇，走远后哪些细节会被替换 | [CLOD 算法、Nanite 对照与改造前后实测](clod.md) → [主视图与阴影遍历](ndag-culling.md) |
-| 细灯笼、树叶和贴图远看为什么会跳动 | [几何、材质与贴图的 UE6 源码对照和实测](geometry-material-texture.md) → [表面解析](lighting/surface.md) |
+| 细灯笼、树叶风动和贴图远看为什么会跳动，光追如何共享风动模板 | [几何、材质与贴图的 UE6 源码对照和实测](geometry-material-texture.md) → [渲染架构与光追场景](rendering.md) → [表面解析](lighting/surface.md) |
 | 为什么停下镜头，地面的反光仍会变化 | [从湿地砖读懂光照](lighting/README.md) → [反射命中](lighting/reflection.md) → [重建历史](lighting/reconstruction.md) → [固定镜头排查](lighting/validation.md) |
-| 系统在什么线程、什么队列执行 | [依赖与执行图](system-graphs.md) → [跨线程追踪、IO 与生命周期](infrastructure.md) → [队列提交与回读](modules/engine-rhi-vulkan.md) |
-| 想加一种能力，代码放哪里 | [职责与扩展方法](module-boundaries.md) → [选包并找代码入口](modules.md) → [验证行为](operations.md) |
+| 系统在什么线程、什么队列执行，RDG 如何做动态瞬态堆别名 | [依赖与执行图](system-graphs.md) → [GPU 内存分配与瞬态别名](gpu-memory.md) → [跨线程追踪、IO 与生命周期](infrastructure.md) → [队列提交与回读](modules/engine-rhi-vulkan.md) |
+| 想加一种能力、自定义标签/着色模型/移动模式/动画状态/UI 命令，代码放哪里 | [职责、开放注册表与扩展方法](module-boundaries.md) → [全部 25 个模块入口](modules.md) → [验证行为](operations.md) |
 
 ## 补足基础
 
 - 跟着[动画基础](animation-basics.md)手算一次骨骼变换和混合，再读[动画如何批量求值](animation-runtime.md)、[图编译与 UAF 运行时](uaf.md)。
-- 在[物理基础](physics-basics.md)里观察一个箱子落下、接触和停止，随后对照[本引擎的物理世界](modules/engine-physics.md)，区分查询命中、刚体接触与角色状态。
+- 在[物理基础](physics-basics.md)里观察一个箱子落下、接触和停止，随后对照[本引擎的物理世界](modules/engine-physics.md)，区分同步 `QueryWorld`（静/动分离 `Qbvh`）、异步 `RapierBackend` 刚体接触与角色状态。
 - 从[光路](lighting/transport.md)出发，先分清直接光、反弹光和镜面反射。[采样与复用](lighting/sampling.md)解释有限条射线怎样代表更多方向。[表面缓存](lighting/world-cache.md)和[方向缓存](lighting/radiance-cache.md)分别解释命中点和周围空间能复用哪些光。
 
 虚幻源码导读单独列出，方便比较同一问题的不同做法。[动画蓝图、UAF 与动作匹配](unreal-animation.md)、[Chaos 与骨骼物理](unreal-physics.md)和[MegaLights、Lumen 与本引擎](lighting/comparison.md)各有自己的版本基准。核对光照分支时可查[源码索引](lighting/sources.md)。
@@ -27,7 +27,7 @@
 ## 深入实现
 
 - **世界与数据**　[内存布局](memory-layout.md)沿分区、组件页、快照和 GPU 帧槽解释拷贝与所有权。[ECS 架构评审](ecs-review.md)记录设计取舍和待验证的判断。
-- **几何与渲染**　从[渲染架构](rendering.md)进入[NDAG 遍历、遮挡与阴影视图](ndag-culling.md)。跟踪资源时看[GPU 分配和回收](gpu-memory.md)，核对某个光照阶段是否执行时看[光照执行图](lighting/passes.md)。
+- **渲染、RHI 与着色器构建**　从[渲染架构](rendering.md)进入[NDAG 遍历、遮挡与阴影视图](ndag-culling.md)。了解后端无关抽象与去中心化着色器编译时对照 [engine-rhi](modules/engine-rhi.md)、[engine-shader-build](modules/engine-shader-build.md) 与 [engine-render-core](modules/engine-render-core.md)。跟踪资源与动态 1D 区间瞬态堆别名时看[GPU 分配和回收](gpu-memory.md)，核对某个光照阶段是否执行时看[光照执行图](lighting/passes.md)。
 - **场景与工具**　[制作与重建资产](../assets/README.md)介绍离线流程。[Studio](modules/citadel-studio.md) 说明如何打开场景、导出系统图和重放同一镜头。
 
 ## 实验与归档

@@ -177,34 +177,6 @@ impl LabelReference {
     }
 }
 
-/// Typed label pin binding (`FUAFLabelBinding` / `FUAFBoneTransformLabelBinding`).
-#[derive(Clone, Debug)]
-pub struct LabelBinding {
-    pub reference: LabelReference,
-    pub required_type: AttributeType,
-}
-
-impl LabelBinding {
-    pub fn bone(reference: LabelReference) -> Result<Self> {
-        Self::new(reference, AttributeType::BoneTransform)
-    }
-
-    pub fn new(reference: LabelReference, required_type: AttributeType) -> Result<Self> {
-        ensure!(reference.is_valid(), "invalid label reference");
-        ensure!(
-            reference.find_type() == Some(required_type),
-            "label '{}' type {:?} does not match required {:?}",
-            reference.find_name().unwrap_or("<unknown>"),
-            reference.find_type(),
-            required_type
-        );
-        Ok(Self {
-            reference,
-            required_type,
-        })
-    }
-}
-
 /// One hierarchical set inside an `AbstractSkeletonSetCollection` (`FUAFSet`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbstractSet {

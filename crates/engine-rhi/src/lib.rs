@@ -1,0 +1,40 @@
+//! Backend-agnostic Render Hardware Interface (RHI) abstractions.
+//!
+//! Defines opaque resource handles, format/usage/barrier descriptors,
+//! graphics/compute pipeline descriptors, render/immediate command encoders,
+//! ray-tracing capability traits, and cross-platform surface configuration
+//! with zero dependency on `ash`, `gpu-allocator`, or any platform WSI crate.
+
+pub mod commands;
+pub mod encoder;
+pub mod handles;
+pub mod pipeline;
+pub mod surface;
+pub mod types;
+
+pub use commands::{
+    BarrierPlan, BufferBarrierDesc, DynamicAttachmentDesc, DynamicRenderingPassDesc,
+    ExternalDispatch, ExternalKernel, ImageBarrierDesc, MAX_SPLIT_BARRIER_EVENTS,
+    MemoryBarrierDesc, RhiQueueKind, StagingCopyCmd, StagingImageCopyCmd, StagingImageRegion,
+};
+pub use encoder::{
+    DeviceCapabilities, ExtensionRequest, ImmediateEncoder, NativeDeviceProbe, RayTracingBackend,
+    RayTracingCapabilities, RenderEncoder,
+};
+pub use handles::{
+    BufferHandle, CommandBufferHandle, DescriptorSetHandle, DeviceSize, ImageHandle,
+    ImageViewHandle, PipelineHandle, PipelineLayoutHandle, REMAINING_ARRAY_LAYERS,
+    REMAINING_MIP_LEVELS, SamplerHandle, WHOLE_SIZE,
+};
+pub use pipeline::{
+    BlendFactor, BlendOp, ColorBlendAttachment, ColorWriteMask, CompareOp, ComputePipelineDesc,
+    CullMode, FrontFace, GraphicsPipelineDesc, GraphicsShaderStages, PolygonMode, RasterSource,
+    SampleCount,
+};
+pub use surface::{AcquireStatus, PresentMode, SurfaceColorSpace, SwapchainConfig};
+pub use types::{
+    AccessFlags, BufferCopy, BufferImageCopy, BufferUsage, ClearColorValue, ClearDepthStencilValue,
+    ClearValue, Extent2D, Extent3D, Format, GeometryInstanceFlags, ImageAspect, ImageLayout,
+    ImageUsage, IndexType, LoadOp, MemoryLocation, Offset2D, Offset3D, Rect2D, ShaderStage,
+    StageFlags, StoreOp,
+};

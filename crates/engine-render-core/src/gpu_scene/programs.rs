@@ -40,7 +40,7 @@ impl GpuSceneCache {
                         MemoryClass::Scene,
                         "Material program",
                         bytes.len() as u64,
-                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                        BufferUsage::STORAGE_BUFFER,
                         MemoryLocation::CpuToGpu,
                     )?;
                     buffer.write_mapped(0, bytes)?;

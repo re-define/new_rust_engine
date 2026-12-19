@@ -68,7 +68,7 @@ fn automatic_vault_uses_collision_not_a_world_marker() {
                 let from = mover.state.position;
                 let in_action = mover.state.traversal.is_some();
                 let steps = clock.advance(FrameInput::offline(hz).unwrap()).steps;
-                mover.simulate_with_motion(&forward(), Some(scene.view()), steps, Some(graph()));
+                mover.simulate_with_motion(&forward(), Some(&scene.view()), steps, Some(graph()));
                 // A multi-step frame may also contain regular walking after landing.
                 if in_action && (mover.state.traversal.is_some() || steps.count <= 1) {
                     let delta = mover.events.traversal_root.translation.as_dvec3();
@@ -109,7 +109,7 @@ fn rejects_high_overhung_or_unsupported_obstacles_and_respects_jump() {
         for _ in 0..120 {
             mover.simulate_with_motion(
                 &forward(),
-                Some(scene.view()),
+                Some(&scene.view()),
                 clock.advance(FrameInput::BENCHMARK).steps,
                 Some(graph()),
             );
@@ -127,7 +127,7 @@ fn rejects_high_overhung_or_unsupported_obstacles_and_respects_jump() {
     cmd.jump_pressed = true;
     mover.simulate_with_motion(
         &cmd,
-        Some(scene.view()),
+        Some(&scene.view()),
         EngineClock::default().advance(FrameInput::BENCHMARK).steps,
         Some(graph()),
     );
@@ -148,7 +148,7 @@ fn slide_stays_low_under_a_beam_and_reexpands_only_when_clear() {
         cmd.jump_pressed = tick == 54;
         mover.simulate_with_motion(
             &cmd,
-            Some(scene.view()),
+            Some(&scene.view()),
             clock.advance(FrameInput::BENCHMARK).steps,
             Some(graph()),
         );
@@ -180,13 +180,13 @@ fn broad_platform_mantles_to_the_top_instead_of_vaulting_past_it() {
         for _ in 0..160 {
             mover.simulate_with_motion(
                 &forward(),
-                Some(scene.view()),
+                Some(&scene.view()),
                 clock.advance(FrameInput::BENCHMARK).steps,
                 Some(graph()),
             );
             assert!(!mover.events.vault_started);
             if mover.events.mantle_started {
-                assert_eq!(mover.state.active_mode, ModeId::Mantling);
+                assert_eq!(mover.state.active_mode, ModeId::MANTLING);
                 let path = mover.state.traversal.unwrap().probe;
                 assert!((path.end.y - height).abs() < 0.02);
                 assert!(path.end.z > 4.3 && path.end.z < 5.);
@@ -265,7 +265,7 @@ fn can_vault_from_standstill_and_an_unloaded_landing_cancels_a_climb() {
     let step = |m: &mut MoverComponent, q: &QueryWorld, clock: &mut EngineClock| {
         m.simulate_with_motion(
             &forward(),
-            Some(q.view()),
+            Some(&q.view()),
             clock.advance(FrameInput::BENCHMARK).steps,
             Some(graph()),
         );
@@ -281,13 +281,13 @@ fn can_vault_from_standstill_and_an_unloaded_landing_cancels_a_climb() {
     for _ in 0..28 {
         step(&mut mover, &scene, &mut clock);
     }
-    assert_eq!(mover.state.active_mode, ModeId::Mantling);
+    assert_eq!(mover.state.active_mode, ModeId::MANTLING);
     let pos = mover.state.position;
     let mut batch = PhysicsInputBuffer::default();
     batch.remove_bodies.push(EntityId::new(2, 1));
     scene.sync_inputs(&batch, 1);
     step(&mut mover, &scene, &mut clock);
-    assert_eq!(mover.state.active_mode, ModeId::Falling);
+    assert_eq!(mover.state.active_mode, ModeId::FALLING);
     assert!(mover.state.traversal.is_none() && mover.state.position.y < pos.y);
 }
 
@@ -348,7 +348,7 @@ fn an_obstruction_inserted_after_selection_cannot_be_warped_through() {
     let mut step = |m: &mut MoverComponent, s: &QueryWorld| {
         m.simulate_with_motion(
             &forward(),
-            Some(s.view()),
+            Some(&s.view()),
             clock.advance(FrameInput::BENCHMARK).steps,
             Some(graph()),
         );
@@ -373,7 +373,7 @@ fn no_animation_provider_means_no_automatic_displacement() {
     for _ in 0..120 {
         m.simulate_frame(
             &forward(),
-            Some(scene.view()),
+            Some(&scene.view()),
             clock.advance(FrameInput::BENCHMARK).steps,
         );
         assert!(m.state.traversal.is_none());

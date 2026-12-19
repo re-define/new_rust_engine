@@ -1,58 +1,66 @@
 # 渲染架构与 GPU 执行
 
-[项目首页](../README.md) · [模块索引](modules.md) · [系统图](system-graphs.md) · [光照手册](lighting/README.md) · [差异总览](lighting/comparison.md) · [运行指南](operations.md)
+[项目首页](../README.md) · [全部 25 个模块](modules.md) · [系统图](system-graphs.md) · [GPU 内存与别名](gpu-memory.md) · [光照手册](lighting/README.md) · [差异总览](lighting/comparison.md) · [运行指南](operations.md)
 
-假设一块湿地砖刚随街区加载，雨后表面映着霓虹。World 只需发布它的放置、几何和材质绑定。渲染器把这些信息组织成实例表，决定该画哪些三角形、哪些表面需要投影、能沿哪些方向找到光，最后把一张有运动历史的 HDR 图交给相机。本文跟踪数据的所有者和执行边界。想沿着一束光学习算法，从[光如何传递](lighting/transport.md)开始。
+假设一块湿地砖刚随街区加载，雨后表面映着霓虹。World 只需发布它的放置、几何和材质绑定。渲染器把这些信息组织成实例表，决定该画哪些三角形、哪些表面需要投影、能沿哪些方向找到光，最后把一张有运动历史的 HDR 图交给相机。本文跟踪数据的所有者、去中心化功能包边界与 GPU 执行链。想沿着一束光学习算法，从[光如何传递](lighting/transport.md)开始。
 
 ## 一帧如何到达 GPU
 
 ```mermaid
 flowchart TD
-    W["World 提取快照"] --> S["解析几何、材质、骨骼与灯"]
-    S --> I["同步实例，收集各系统需求"]
-    I --> V["相机、场景表、几何与纹理上传"]
-    R["已完成帧的页面反馈"] --> V
-    I --> A["按需准备光追场景"]
-    V --> G["可见性、材质和运动"]
-    G --> H["主光投影、天空、遮蔽和光网格"]
+    W["World 提取不可变快照 (ExtractionCache)"] --> S["解析几何、材质、骨骼与灯"]
+    S --> I["同步实例，聚合各功能包 RenderRequests"]
+    I --> V["相机、场景表、NDAG 与 SVT 上传"]
+    R["已退役帧槽的页面反馈"] --> V
+    I --> A["按需准备 RayScene (共享风动模板 + TLAS)"]
+    V --> G["render-geometry: 两阶段 Hi-Z + 64-bit VisBuffer"]
+    G --> M["render-material: 开放分桶延迟着色 + MV + SVT 反馈"]
+    M --> H["render-shadow / render-lighting: 主光阴影、天空、GTAO、光网格"]
     A --> H
-    H --> L["直接光、间接光与信号重建"]
+    H --> L["MegaLights 直接光、表面缓存、GI12 与降噪"]
     A --> L
-    L --> F["反射、透射、大气和粒子"]
-    F --> P["图像重建、曝光和显示"]
-    P --> O["呈现或离屏读回"]
-    G --> Q["页面反馈，等本帧完成后回收"]
+    L --> F["render-effects: 体积雾、混合光追反射/透射、大气与粒子"]
+    F --> P["render-post (+ render-ngx): 图像重建、曝光、泛光与色调映射"]
+    P --> RDG["GpuSystemGraph: 动态 1D 区间别名 + AsyncCompute + Sync2"]
+    RDG --> O["Vulkan RHI 多队列提交与跨平台呈现 / 回读"]
+    G --> Q["页面反馈，随槽位完成后回收"]
 ```
 
-这张图省略了可选分支。箭头表示需要什么数据。每帧先生成工作描述，再编译和提交，图上前后两项若没有数据依赖，就可能重叠。
+箭头表示数据依赖。每帧由 7 个独立 `render-*` 包向统一的 `GpuSystemGraph` 登记逻辑工作，再由 RDG 编译出实际队列批次、瞬态堆别名屏障与时间线同步；前后无数据依赖的工作可跨 Graphics 与 AsyncCompute 队列重叠。
 
 ### 从世界到帧槽
 
-1. [ExtractionCache](../crates/engine-render-core/src/snapshot/extract.rs#L76)用世界身份、变更游标和资产修订更新投影。静态页能共享只读列，动态对象携带本帧的状态。场景下一步可以继续模拟，已交付的快照仍有自己的生命周期。
-2. [RenderScene](../crates/engine-render-core/src/snapshot.rs#L465)把不同来源整理成可按列读取的批次。[渲染线程](../crates/engine-runtime/src/render_thread.rs)取得可以复用的帧槽。[帧系统](../crates/engine-render-core/src/systems.rs#L335)先处理上一次使用此槽的反馈、资产和资源池变更，再同步蒙皮、灯和实例。读取反馈要用实际来源帧号，不能假定它恰好比相机早一帧。
-3. [汇总需求](../crates/engine-render-core/src/systems.rs#L351)发生在实例和材质更新之后。此时才能知道场景有没有透射表面、哪些光线后端和缓存真的有使用者。结果决定相机标志、世界网格、光追场景和可选历史。[装配与执行](lighting/frame.md)专门说明这一轮协商。
-4. `BindTargets` 建立黑板和目标。各功能通过[RenderSystem](../crates/engine-render-core/src/context.rs#L323)登记本帧图像、缓冲、加速结构和指令。`FrameOutput` 保留需要显示、回读或跨帧使用的结果。
-5. [GPU 图编译](../crates/engine-render-core/src/rdg.rs#L754)追踪读写和图像子资源，裁去没有消费者也没有外部作用的工作，安排临时空间复用、屏障和队列批次。[Vulkan RHI](../crates/engine-rhi-vulkan/src/rhi_thread.rs)负责录制、提交与呈现或读回。时间线完成后才能回收资源。帧槽和分配细节见[内存布局](memory-layout.md)。
+1. [ExtractionCache](../crates/engine-render-core/src/snapshot/extract.rs#L76) 按世界身份、变更游标和资产修订更新投影。静态页直接共享只读列，动态对象携带 60 Hz 统一显示 `alpha` 插值位姿与本帧蒙皮切片。交付快照后游戏线程即可继续推进下一帧。
+2. [RenderScene](../crates/engine-render-core/src/snapshot.rs#L437) 将不同来源整理为按列读取的批次。[渲染线程](../crates/engine-runtime/src/render_thread.rs)取得空闲帧槽，在 [RenderSystemGraph::record](../crates/engine-render-core/src/systems.rs#L323) 中依次处理退役槽反馈、资产变更、几何与表面池更新、骨骼与灯光上传。读取反馈严格使用槽位记录的来源帧号 `feedback_frame_id`，从不假设它固定落后一帧。
+3. [聚合 RenderRequests](../crates/engine-render-core/src/systems.rs#L396) 发生在 `InstanceSync` 之后。此时已知场景是否存在透射/镂空表面、各功能包真正需要哪些光线与缓存服务，再结合 `engine_rhi::RayTracingBackend` 硬件能力统一决定相机标志、世界灯网格与 `RayScene` 需求。详见[装配与执行](lighting/frame.md)。
+4. `BindTargets` 绑定持久靶位与动态 1D 区间装箱的瞬态靶位到 `RenderBlackboard`。7 个去中心化功能包各自实现 [RenderSystem](../crates/engine-render-core/src/context.rs#L329)，首次启用时经 [PipelineRegistry](../crates/engine-render-core/src/pipeline_registry.rs) 编译专属 SPIR-V 管线（带磁盘 `VkPipelineCache` 持久缓存）并在 [FeatureStorage](../crates/engine-render-core/src/pipeline_registry.rs#L156) 中惰性持有自身缓冲与目标（例如 `render-shadow` 的 [VsmShadowState](../crates/render-shadow/src/vsm_state.rs) 在启用硬件光追主光阴影时完全不分配，省约 118 MiB 显存）。`FrameOutput` 登记展示、回读与跨帧持久化输出。
+5. [GpuSystemGraph::compile](../crates/engine-render-core/src/rdg.rs#L746) 追踪逐 Mip 子资源与缓冲用途，执行死 Pass 裁剪、动态瞬态堆别名屏障注入与跨队列切分，输出 `RhiFramePacket` 交由 [Vulkan RHI 线程](../crates/engine-rhi-vulkan/src/rhi_thread.rs) 录制提交，并由跨平台 `VulkanSwapchain`（`raw-window-handle`）呈现或回读。帧槽与分配细节见[内存布局](memory-layout.md)与[GPU 内存诊断](gpu-memory.md)。
 
 ### 从实例表到可见像素
 
-[实体实例](../crates/engine-render-core/src/gpu_scene/instances.rs#L33)先为仍在密集区间内的旧实例保留位置，再用新项和需要挪动的旧项填空。[静态块](../crates/engine-render-core/src/gpu_scene/blocks.rs#L213)管理另一段连续范围，保留可复用的页区间。原始页与聚合页按表示选择发布，预热页不应同时贡献绘制。一个 GPU 槽可以换主人，同一投射体也可以换槽。运动与阴影缓存要依据稳定身份和内容修订。
+[实体实例](../crates/engine-render-core/src/gpu_scene/instances.rs#L16)先保留仍在密集区间内的旧实例槽，再用新项和搬迁项填空。[静态块](../crates/engine-render-core/src/gpu_scene/blocks.rs#L213)管理独立连续区间并复用页段。原始页与聚合页按 `RepresentationIndex` 发布，预热页不参与当帧绘制。一个 GPU 槽可换主人，同一投射体也可能换槽，运动与阴影缓存均依赖稳定身份与内容修订。
 
-[几何调度](../crates/render-geometry/src/schedule.rs#L23)让普通索引网格与簇几何共享最终可见性。前者可按批次绘制，后者从层级根展开，依据投影误差和可用页选择三角簇或体素砖。早期使用旧深度保守延后可能被挡的实例、子树或簇。本帧建立中间深度金字塔后再检查这些项，避免刚从遮挡后露出的物体少画一帧。具体判断见[NDAG 剔除](ndag-culling.md)。
+[几何调度](../crates/render-geometry/src/schedule.rs#L23)（零 `engine-rhi-vulkan` 依赖，通过后端无关 `engine-rhi::RenderEncoder` 与 `DynamicRenderingPassDesc` 录制二级命令）让普通索引网格与 NDAG 簇几何共享同一份 `Vis64`。前者经间接绘制批次提交，后者从 8 路 BVH 根展开并按投影误差与页驻留选择三角簇或 SGGX 体素砖。Pass 1 使用上一帧 Hi-Z 保守延后可能被遮挡的实例、子树与簇；建立本帧中间 Hi-Z 后在 Pass 2 恢复漏检项，避免刚露出遮挡物的表面缺画一帧。详见[NDAG 剔除](ndag-culling.md)。
 
-硬件与计算光栅写入同一份 `Vis64`，其中含反向深度和图元身份。[材质系统](modules/render-material.md)把有效像素按着色类别分组，恢复前后帧的同一个表面点，输出材质、法线、运动和纹理反馈。[光照](modules/render-lighting.md)随后才能区分湿砖、普通石材和发光门框。
+硬件光栅（Vertex / `VK_EXT_mesh_shader`）与计算软光栅写入同一份 64-bit `Vis64`（高 32 位反向深度、低 32 位图元身份）。[render-material](modules/render-material.md) 按开放分桶表对有效像素计数、前缀预留、紧凑散射并间接分桶着色，恢复前后帧同一表面点，输出 GBuffer、法线、运动向量与 SVT 反馈。[render-lighting](modules/render-lighting.md) 据此区分湿砖、普通石材与发光门框。
+
+## 去中心化着色器与动态 1D 区间 RDG 瞬态堆
+
+- **按包独立编译 Slang**：[engine-shader-build](../crates/engine-shader-build/src/lib.rs) 为 `engine-render-core`（仅 `ray_skin` 与 STBN 蓝噪）及 7 个核心 `render-*` 包提供共享构建引擎 `compile_crate_shaders`。每个包在自己的 `build.rs` 中仅编译所属着色器，并由 `emit_transitive_shader_watches` 递归追踪 `#include` / `import` 依赖，共享与 [layout.rs](../crates/engine-render-core/src/layout.rs) 同步生成的 `engine_layout.slang`，同时自动对 Mesh Shader 片段输出注入 `PerPrimitiveEXT` 装饰。
+- **动态 1D 生命周期区间瞬态堆别名**：[rdg/transient.rs](../crates/engine-render-core/src/rdg/transient.rs) 取代了固定 4 堆别名分组与手动复用提示。`RenderSystemGraph::transient_lifetimes()` 根据编译后的逻辑读写拓扑计算每份产物的 `[first_use, last_use]` 区间（外部输出如 `Ldr` 的有效终点保护至帧末 `usize::MAX`），`pack_transient_intervals` 按兼容 `memory_type_bits` 自动分桶，按尺寸降序首次适应地将 13 个内建 `BuiltInTransient` 靶位与插件经 `declare_transient_image` 注册的自定义瞬态图像装箱到 `RdgDynamicTransientHeap_{i}`（底层统一由 `TransientMemoryHeap` 绑定）。Afterlight 场景可自动节省约 **42 MiB** 瞬态显存；任何图拓扑或自定义瞬态目标变动都会经 `ensure_transient_targets` 自动重排并按时间线安全淘汰旧堆。
+- **双帧槽共享纯 GPU Scratch**：[DynamicFrameBuffers::new_pair](../crates/engine-render-core/src/gpu_scene/frame_buffers.rs#L123) 通过 `SharedGpuScratch` 让纯 `GpuOnly` 可见性队列与灯光网格在双帧槽间共享（`RhiThread` 通过时间线串行化跨帧 Graphics/Compute 访问），避免约 **386 MiB** 重复显存。
 
 ## 几何包围体与运动连续性
 
-[局部包围体池](../crates/engine-render-core/src/snapshot/extract/geometry.rs#L122)按网格或装配资产共享局部球，实例只需按槽取得并变换。装配件还要跟踪子网格重载。包围体太小会造成几何误剔除，法线变换错则会让轮廓稳定的表面突然变亮，两者要分开查。
+[局部包围体池](../crates/engine-render-core/src/snapshot/extract/geometry.rs#L122)按网格或装配资产共享局部球，实例按槽变换；装配件同步跟踪子网格重载。包围体过小会导致误剔除，法线变换错误会导致静止表面异常提亮，两者须分开排查。
 
-* 非均匀缩放下，法线需要逆转置方向。镜像变换还涉及朝向和绕序。[普通网格与聚合切换](../apps/citadel-studio/src/capture/tests/blocks.rs#L151)专门验证受光方向能否保持。
-* [蒙皮](../shaders/skinning.slang)需要在主视图和投影几何中使用一致的权重与调色板，未加权点保留原位置。[材质运动](lighting/surface.md)还要拿到前一次显示的骨骼和部件姿态。只记录实体根变换无法跟住手指。
-* 同一 ID 下的几何重载也可能改变顶点对应关系。应让受影响的行拒绝旧运动，保留邻近未变物体的历史。世界切换或变更记录不完整时，可重建投影并主动拒绝旧值。
+- 非均匀缩放下法线必须使用逆转置，镜像变换需维护绕序；[普通网格与聚合切换测试](../apps/citadel-studio/src/capture/tests/blocks.rs)专门校验受光方向一致性。
+- [蒙皮](../shaders/skinning.slang)在主视图与阴影/光追几何中使用一致权重与调色板，未加权顶点保持原位。[表面解析](lighting/surface.md)依赖前一显示帧的骨骼调色板（由 `PosePublication` 对活跃角色提供历史切片、休眠角色零拷贝复用常驻切片），只记录实体根变换无法跟踪手指与摆动肢体。
+- 同一 ID 下几何重载会拒绝受影响行的旧运动，保留邻近未变物体历史；世界切换或变更记录溢出时触发完整重建并主动置位历史失效。
 
-## 共享材质和贴图
+## 开放共享材质、着色模型与贴图
 
-实体通过 `MaterialComponent` 选基础表面，通过参数和纹理覆盖选变体。只换实例颜色可用 `TintComponent`。相同的[材质键](../crates/engine-assets/src/material.rs#L8)可以复用程序和表槽，纹理还按用途区分。下面让已有基础材质的地砖共用一套湿润参数和颜色贴图。
+实体通过 `MaterialComponent` 选择基础表面，经 `MaterialInstanceComponent` 与 `TextureOverrideComponent` 做参数和贴图覆盖，仅调色时可用 `TintComponent`。相同[材质键](../crates/engine-assets/src/material.rs#L8)共享编译程序与表面池槽位。
 
 ```rust
 use engine_assets::{AssetRegistry, MaterialParameters, TextureAsset, TextureBinding, TextureSet};
@@ -82,56 +90,63 @@ pub fn bind_wet_tiles(
 }
 ```
 
-`Inherit` 沿用基础槽，`Clear` 去掉绑定，`Bind` 显式换图。[在原 ID 下替换](../crates/engine-assets/src/registry.rs#L127)会让所有共享者观察到修订。若只想改变几块砖，让它们引用另一套 ID。[表面池](../crates/engine-render-core/src/gpu_scene/surfaces.rs#L29)保留正在使用的槽，并跟踪旧纹理引用何时可以释放。绑定表满和纹理细页暂未驻留是两种故障，后者仍可从祖先页采样。
+`Inherit` 沿用基础槽，`Clear` 去掉绑定，`Bind` 显式换图。[在原 ID 下替换](../crates/engine-assets/src/registry.rs#L102)会推送至 4096 项修订日志并通知全部共享者；[表面池](../crates/engine-render-core/src/gpu_scene/surfaces.rs#L29)跟踪在用槽位与旧纹理释放时机。
 
-[执行桶](modules/render-material.md)和着色模型有不同的职责。六种模型里常用 PBR 和扩展 PBR 分开派发，仍输出同一个模型。判断硬件光追能否使用专用求值时还要检查离屏绑定。[三模块对照](geometry-material-texture.md)以细格栅说明为什么轮廓、采样足迹和发光材质需要一起诊断。
+着色模型与材质分桶均已开放化：
+- `engine-assets` 中的 [ShadingModel](../crates/engine-assets/src/types.rs#L122) 为开放 `u16` 标识（`0..16` 为内建 PBR/Toon/Foliage/Water/Emitter/Terrain，`>= 16` 可经 `MaterialSchemaRegistry` 动态注册，并配合 `MaterialParam` 携带扩展参数）；
+- `render-material` 中的 [MaterialBinId 与 MaterialPassRegistry](../crates/render-material/src/lib.rs#L67) 将着色模型与像素执行桶解耦（如标准 PBR 与扩展 PBR 分桶派发，同时支持游戏通过 `add_material_systems_with` 注册自定义像素分桶着色 Pass）。详见[三模块对照](geometry-material-texture.md)。
 
 ## 三类页分别跟踪什么
 
 | 资源 | 谁发请求 | 细节没准备好时 | 何时需要重做 |
 | --- | --- | --- | --- |
-| [几何 DAG](../crates/engine-render-core/src/geometry_streaming.rs) | 主视图和阴影视图共用几何页池 | 由已驻留父级保持完整覆盖 | 按 NDAG 目录独立解码，细页与父依赖齐备后发布 |
-| [虚拟纹理](../crates/engine-render-core/src/virtual_texture.rs) | 着色器按纹理、层级、瓦片反馈 | 查已驻留的较粗层 | 后台按 VTEX 目录读块、核对代次，上传后更新映射 |
-| [虚拟阴影图](modules/render-shadow.md) | 接收面请求光空间深度 | 边界混合并按可用性回退远图 | 光投影改变、受影响的投射体变化或缺页 |
+| [几何 DAG](../crates/engine-render-core/src/geometry_streaming.rs) | 主视图和阴影视图共用 64 KiB 根页 + 128 KiB 流送页池 | 由已驻留父级保持完整覆盖 | 按 `.ndag` 目录独立解码，细页与父依赖齐备后原子发布 |
+| [虚拟纹理](../crates/engine-render-core/src/virtual_texture.rs) | 着色器按纹理、层级、瓦片写入去重反馈 | 回退采样已驻留的较粗祖先层 | 后台按 `.vtex` 目录异步读块、核对代次，DMA 上传后更新映射 |
+| [虚拟阴影图](modules/render-shadow.md) | 接收面请求光空间物理页（`VsmShadowState` 惰性分配） | 边界混合并按可用性回退远景级联 | 光投影变化、受影响投射体变化或物理页淘汰 |
 
-前两者复用[预算、反馈与淘汰工具](../crates/engine-render-core/src/paging.rs)，保留各自的依赖和回收条件。阴影深度由 GPU 重新生成。移动屋檐可以让阴影页失效，即使网格和所有贴图都仍驻留。世界分区还独立控制哪些实例存在、哪些表示可用，详见[流式加载](streaming.md)。
+前两者复用[预算、反馈与淘汰工具](../crates/engine-render-core/src/paging.rs)，各自维护依赖与时间线回收条件。世界分区还独立决定哪些实例驻留以及启用原始页还是 HLOD 聚合页，详见[流式加载](streaming.md)。
+
+## Mega Geometry 共享风动模板与光追场景
+
+[离线烘焙](../apps/citadel-studio/src/bake.rs#L17)将几何和光追拓扑缓存输出到 `assets/baked_dag`。[.rtpl 簇模板](../crates/engine-render-core/src/cluster_templates.rs#L141)保存可复用的局部 UINT8 索引与顶点重映射，载入时校验哈希，失效则按源三角形重建。
+
+[RayScene](../crates/engine-render-core/src/ray_scene.rs) 按源网格与模板管理硬件光追加速结构（`VK_NV_cluster_acceleration_structure` + `VK_KHR_ray_query`），与光栅化 DAG 细化层级完全解耦：
+- **静态与刚性关节共享**：静态块与 HLOD 聚合页共用同一份源网格不可变 BLAS；刚性多部件角色经 `ClusterTemplate::rigid_parts` 切分为关节局部 BLAS 跨帧复用；静态页 TLAS 实例表通过 `engine-render-worker` 并行组装（直接消费行主序 3×4 `StaticRow` 矩阵，跳过 `Mat4` 构造往返）。
+- **共享风动模板架构（`SharedWindAsset`）**：[ray_scene/wind.rs](../crates/engine-render-core/src/ray_scene/wind.rs) 与 [mega.rs](../crates/engine-rhi-vulkan/src/mega.rs) 将风动植被的只读资产数据提升至每 `AssetId` 全局编译一次，跨所有活跃风动姿态与双帧槽共享：
+  - `SharedWindAsset` 唯一持有 `BindVertex`、`TemplateIndices`、`[ClusterRange; C] ++ [Attribute; V]` 共享拓扑/属性缓冲（见 [ray_scene/surfaces.rs](../crates/engine-render-core/src/ray_scene/surfaces.rs#L48)），以及 `SharedClusterTemplate` 预编译的 NV `ClusterTemplates`（`op = 3` 仅在资产首次进入风动区时执行一次 `MegaGeometryCompileWindTemplates`）；
+  - 每个帧槽仅维护单调容量桶（`1, 2, 4, 8, 16`）内的 `WindSlotBatch`（可变变形顶点 `positions`、`pose_meta` 与 `SharedClusterInstances`）以及槽级 `SharedScratchPool`；
+  - 预校验模板经 `BuildResources::compile_trusted` 跳过热路径 O(N) 字节级索引复检；
+  - 帧内计算蒙皮（`MegaGeometryWindVertices`）、簇实例化（`MegaGeometryInstantiateWindCLAS`）与 BLAS 构建（`MegaGeometryBuildWindBLAS`）严格按当帧 `active_poses` 裁剪，不对闲置容量槽做多余计算。
+- **实测收益（Afterlight）**：`RayScene` CPU/录制 P95 从 **27.66 ms 降至 8.06 ms**，第 12 帧从 **27.66 ms 降至 6.08 ms**，`RayTracing` 分配数减少 **48.6%**，RT 显存降低 **71.5 MiB**。
 
 ## 切换光照、阴影、粒子和 PCG
 
-从项目根目录运行 `.\target\release\citadel-studio.exe --help` 可查看[启动参数](../apps/citadel-studio/src/cli.rs)。下列开关按要验证的问题分组，硬件不可用或系统没有消费者时，实际运行的分支需要看[执行图](lighting/passes.md)。
+在仓库根目录运行 `.\target\release\citadel-studio.exe --help` 查看全部[启动参数](../apps/citadel-studio/src/cli.rs)。硬件不可用或无消费者时，实际运行分支请以[光照执行图](lighting/passes.md)与导出的 `systems.html` 为准。
 
 | 想改变的部分 | 启动参数 | 如何解释结果 |
 | --- | --- | --- |
-| [局部光](lighting/direct.md) | `--direct mega / mega-full / clustered` | 默认共享代表、逐像素独立抽样、枚举格内灯。枚举仍可能有面积阴影噪声 |
-| [选灯和复用](lighting/sampling.md) | `--light-samples 1 / 2 / 4`，`--reflection-resampling on / off` | 前者控制每包样本数，后者只管反射额外的相位重采样。直接光和 GI 的历史策略各自内建 |
-| [投影](lighting/shadows.md) | `--shadows auto / mega / vsm / off`，`--local-shadows auto / mega / contact / off` | 前者选择主光，设为 off 时连同局部投影一起关。局部灯没有单独的 VSM |
-| [次级求交](lighting/hit-lighting.md) | `--rays auto / hardware / mega / screen`，`--ray-wind near / static` | 硬件可用时默认先硬件。mega 允许先试屏幕。此处不控制主光投影 |
-| 间接漫反射 | `--gi gi12 / irradiance / ibl`，`--radiance-cache auto / world / directional / off` | 默认屏幕探针，可选硬件辐照度场或环境近似。第二组参数决定按需开放哪些共享空间缓存，场本身有独立页池 |
-| [反射](lighting/reflection.md)与[透射](lighting/transmission.md) | `--reflections hybrid / screen / off`，`--transmission hybrid / screen / off`，`--reflection-cache shared / request / off` | 默认混合模式使用允许的表面后端。反射默认借用已有缓存，也可独立请求或禁读 |
-| [重建](lighting/reconstruction.md) | `--denoise temporal / off / rr`，`--aa taa / dlaa / dlss`，`--dlss-quality quality / balanced / performance / ultra-performance` | 默认分信号降噪和原生 TAA。RR 接管部分信号并输出重建图。组合限制见对应章节 |
-| [相机](lighting/output.md) | `--exposure auto`、`--exposure fixed 0` 或 `--exposure physical 4 0.01 100` | 对比算法时固定增益。物理相机依次给光圈、快门秒数、ISO |
-| [可选效果](modules/render-effects.md) | `--clouds clear / scene / overcast`，`--fog off / scene`，`--particles off / snow / fireflies`，`--pcg off / grid / scatter` | 云、体积雾、粒子和 GPU 生成点默认关闭。关掉点生成仍可有备用发射器，也不移除场景清单里的树 |
+| [局部光](lighting/direct.md) | `--direct mega / mega-full / clustered` | 默认共享代表、逐像素独立抽样、枚举格内灯 |
+| [选灯和复用](lighting/sampling.md) | `--light-samples 1 / 2 / 4`，`--reflection-resampling on / off` | 前者控制每包样本数，后者控制反射额外重采样 |
+| [投影](lighting/shadows.md) | `--shadows auto / mega / vsm / off`，`--local-shadows auto / mega / contact / off` | `auto`/`mega` 启用光追主光时 `VsmShadowState` 零分配；`off` 同时关闭局部投影 |
+| [次级求交](lighting/hit-lighting.md) | `--rays auto / hardware / mega / screen`，`--ray-wind near / static` | 硬件可用时优先硬件求交；`ray-wind near` 启用近距共享风动模板 |
+| 间接漫反射 | `--gi gi12 / irradiance / ibl`，`--radiance-cache auto / world / directional / off` | 默认 GI12 屏幕探针，可选硬件辐照度场或 IBL |
+| [反射](lighting/reflection.md)与[透射](lighting/transmission.md) | `--reflections hybrid / screen / off`，`--transmission hybrid / screen / off`，`--reflection-cache shared / request / off` | 混合模式结合屏幕与硬件表面求交；反射默认共享已有缓存 |
+| [重建](lighting/reconstruction.md) | `--denoise temporal / off / rr`，`--aa taa / dlaa / dlss`，`--dlss-quality quality / balanced / performance / ultra-performance` | 默认分信号降噪 + 原生 TAA；`--features dlss` 编译后可启用 NGX |
+| [相机](lighting/output.md) | `--exposure auto`、`--exposure fixed 0` 或 `--exposure physical 4 0.01 100` | 算法对照时建议锁定固定增益 |
+| [可选效果](modules/render-effects.md) | `--clouds clear / scene / overcast`，`--fog off / scene`，`--particles off / snow / fireflies`，`--pcg off / grid / scatter` | 控制体积云、Froxel 体积雾、程序化粒子与 GPU 散点 |
 
-斜杠隔开可选值，一次只填一个。例如要看地砖在保留环境镜面时失去了哪些细节，执行 `--reflections off --exposure fixed 0`。同机位的完整对照见[光照手册](lighting/README.md)。
+## 增加或替换渲染系统
 
-### 簇模板与阴影
+[EngineConfig.pipeline](../crates/engine-runtime/src/runtime.rs#L48) 接收图工厂，可从[默认组合](../crates/engine-runtime/src/render_systems.rs#L6)出发：
 
-[离线烘焙](../apps/citadel-studio/src/bake.rs#L23)会把几何和光追拓扑缓存放到 `assets/baked_dag`。[簇模板](../crates/engine-render-core/src/cluster_templates.rs#L188)的 `.rtpl` 文件包含可重复使用的局部索引和顶点重映射。读入时校验与网格是否匹配，失效可从源三角形重建。驱动使用的加速结构仍需在设备上建立。
-
-[光追场景](../crates/engine-render-core/src/ray_scene.rs)按源网格和模板组织几何，与此刻光栅化的 DAG 细化程度分开。静态实例可共享 BLAS，刚性关节可用关节局部模板，混合权重表面需更新变形几何。静态块可以提前准备资源，只有本帧选中用于显示的表示才应发布相应实例。表面和阴影用不同实例掩码，因此不投影的灯箱仍可出现在倒影里。当前硬件路径依赖 NV 簇加速结构和光线查询等能力。模板生成、变形更新、TLAS 构建、实际求交要分别计时。
-
-### 增加或替换系统
-
-[EngineConfig.pipeline](../crates/engine-runtime/src/runtime.rs#L49)接收图工厂。可从[默认组合](../crates/engine-runtime/src/render_systems.rs#L5)开始。
-
-1. **选择边界。** [replace](../crates/engine-render-core/src/systems.rs#L236)只换已有功能的执行对象，沿用该名称已有的逻辑读写。若要引入新的中间结果，用 [add](../crates/engine-render-core/src/systems.rs#L220) 注册生产者和消费者，保证在绑定目标之后、最终输出之前。验证图无环并保留 `Ldr` 生产者。
-2. **声明需求。** 在 `request_resources` 中判断本帧配置和场景条件。框架会询问各功能，单靠后面的 `is_enabled` 无法撤回已申请的资源。若新增的是一个只读反射器，先决定它应该借用现有缓存还是主动申请生产。
-3. **登记具体访问。** `record` 通过黑板传递信号，向 GPU 图登记每张图的范围、每个缓冲和加速结构访问。用设备地址读材质也需要登记读依赖。临时空间复用必须在最后一次读取之后。对于新的共享布局，同步核对[Rust 布局](../crates/engine-render-core/src/layout.rs)与[着色器生成](../crates/engine-render-core/build.rs)。
-4. **验证切换。** 同一机位导出启用和关闭两张图。检查生产者是否仍有消费者，后端是否按预期选择，旧格式历史是否被拒绝。[系统图指南](system-graphs.md)给出访问、裁剪和提交层次，[光照包](modules/render-lighting.md)列出下游需要的信号。
+1. **选择边界**：[replace](../crates/engine-render-core/src/systems.rs#L275) 替换已有功能节点并继承其前后置约束；引入新中间产物时使用 [add](../crates/engine-render-core/src/systems.rs#L264) 注册在 `BindTargets` 与 `FrameOutput` 之间，确保图无环且存在 `Ldr` 生产者。
+2. **自带着色器、管线与状态**：在新功能包中配置 `build-dependencies = engine-shader-build`，在本地 `build.rs` 调用 `compile_crate_shaders`（自动同步 [layout.rs](../crates/engine-render-core/src/layout.rs) 常量至 `engine_layout.slang`）；运行期经 `env.gpu_scene.pipeline_registry` 编译管线并将状态缓存至 `env.gpu_scene.features`（`FeatureStorage`）。
+3. **声明需求与瞬态图像**：在 `request_resources` 中累加本帧所需光追与缓存服务；如需新瞬态颜色靶，在图构建期调用 `graph.declare_transient_image(TransientImageDesc)`，由 RDG 动态 1D 区间装箱自动管理其显存别名与寿命。
+4. **登记具体访问并验证**：`record` 中向 `GpuSystemGraph` 完整申报所有图像子资源、缓冲及 BDA 读写访问；同机位导出开/关两份系统图核对裁剪、队列与历史有效性。详见[系统图指南](system-graphs.md)。
 
 ## 查看某个 Pass 跑在哪个队列
 
-交互模式打开 **GPU Passes**，用 **Freeze** 固定样本，按队列筛选，**Show order** 回到执行顺序，**Resume** 继续刷新。批量观察时，先固定场景和后端，分别导出图、测归属、保留重叠测量，再关闭分析器测吞吐。
+交互模式打开 **GPU Passes**，用 **Freeze** 固定样本、按队列筛选或点击 **Show order** 回到提交顺序。批量分析时按以下顺序采集系统图、隔离计时、重叠计时与无计时纯吞吐：
 
 ```powershell
 $studio = '.\target\release\citadel-studio.exe'
@@ -146,13 +161,11 @@ Import-Csv target/measurements/isolated.csv |
     Select-Object -First 5 frame,queue,family,queue_index,batch,wait_batches,gpu_ms
 ```
 
-[逐帧报告](../apps/citadel-studio/src/gpu_report.rs#L87)把执行队列与指令类型分开。一个计算调度也可以跑在图形队列。
-
-* 按 `frame`、`pass` 和 `occurrence` 找到工作，再看 `pass_index`。同名工作可能在同一帧出现多次。
-* `queue`、`family` 和 `queue_index` 标识队列。`batch`、`wait_batches` 说明批次与等待。命令排在不同队列不等于一定同时执行。
-* `queue_start_ms` 是该队列里的相对位置，`gpu_ms` 为测得区间。时间戳无效的空项不能算作零。跨队列区间可能重叠，不能直接求和得到帧时长。
-* [计时器](../crates/engine-rhi-vulkan/src/profiler.rs)的隔离模式会增加测量边界同步以帮助归因。重叠模式更接近正常提交。比较改动对用户帧率的影响，还需同配置、不带计时的[基准](../apps/citadel-studio/src/benchmark.rs)。
+[逐帧报告](../apps/citadel-studio/src/gpu_report.rs#L78)将硬件队列与命令类型解耦（计算 Pass 也可运行在图形队列）：
+- 按 `frame`、`pass`、`occurrence` 与 `pass_index` 定位具体执行项；
+- `queue`、`family`、`queue_index` 与 `batch`、`wait_batches` 标识队列归属与时间线等待关系；
+- 跨队列区间可真实重叠，切勿直接求和 `gpu_ms` 作为整帧时长；比较改动吞吐需使用不带计时与 CSV 的[基准](../apps/citadel-studio/src/benchmark.rs)。
 
 ## 定位闪烁
 
-整栋楼或整片树一起变，先查[区块和表示](streaming.md)。轮廓断裂查深度恢复与几何页。轮廓稳定而材质变，查纹理层、法线和运动。只在影子里出现异常，再看[重试和最终丢弃](modules/render-shadow.md)。对 `--flicker-audit` 的峰值三帧检查 `geometry` 和 `view_depth_m`，先排除格栅和灯芯这样的交替命中。若只剩亮线或底色在抖，按[复现与定位](lighting/validation.md)逐项隔离选灯、反弹、反射、历史与曝光。
+整栋楼或整片树同时跳变先查[区块与表示](streaming.md)；轮廓断裂查两阶段 Hi-Z 恢复与 NDAG 几何页；轮廓稳定而表面跳动查 SVT 层级、法线变换与运动向量；仅在阴影里闪烁查[render-shadow](modules/render-shadow.md)重试与风动 BLAS 边界；其余亮线或底色抖动按[固定镜头验证](lighting/validation.md)逐项隔离选灯、反弹、反射、历史与曝光。

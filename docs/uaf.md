@@ -2,11 +2,11 @@
 
 学习骨架、混合与蒙皮基础可先读 [动画基础](animation-basics.md)，随后对照 [虚幻 6 动画源码导读](unreal-animation.md)、[物理与动画时序对齐](animation-physics-sync.md) 与 [engine-uaf 模块手册](modules/engine-uaf.md)。
 
-本文完整说明 `engine-uaf` 的架构、运行机制、JSON 节点语法、Rust 扩展接口，以及如何对照 **UE6 (`ue6-main`, `8c550612`)** 的 UAF 源码实现四大核心子系统：
-1. **模块事件与依赖编排**（`module/*`）
-2. **抽象骨架（`AbstractSkeleton`）与骨架解耦**（`abstract_skeleton/*`）
-3. **Motion Matching（Pose Search）、`PoseHistory` 与 `InteractionAlign`**（`motion_bank/pose_search/*`、`history.rs`）
-4. **层级 `StateTree`、多列 `Chooser` 与 `ProxyTable`、以及共享图与并行求值 VM**（`program/*`、`traits/*`）
+本文完整说明 `engine-uaf` 的架构、运行机制、JSON 节点语法、Rust 扩展接口，以及如何对照 **UE6 (`ue6-main`)** 的 UAF 源码实现四大核心子系统：
+1. **模块事件、前置绑定与依赖编排**（`module/*`）
+2. **抽象骨架（`AbstractSkeleton`）、预计算绑定与单角色 Skeletal LOD**（`abstract_skeleton/*`、`motion_bank/*`）
+3. **加速 Motion Matching（Pose Search）、惯性化、`PoseHistory`、`InteractionAlign` 与平滑 `PoseCadence`**（`motion_bank/pose_search/*`、`history.rs`、`traits/*`）
+4. **层级 `StateTree`、多列 `Chooser` / `ProxyTable`、开放 `AnimState` 与共享图并行 VM**（`program/*`、`graph.rs`）
 
 ---
 
@@ -14,8 +14,8 @@
 
 | UE6 UAF 源码路径 (`Engine/Plugins/Experimental/UAF/`) | UE6 职责 | 本引擎 Rust 实现位置与设计 |
 | --- | --- | --- |
-| `UAF/.../Module/AnimNextModuleInstance.{h,cpp}`, `ModuleTickFunction.{h,cpp}`, `Script/ScriptEventPhase.h`, `SystemDependency.h`, `TaskRunLocation.h`, `UAFVariableScope.h` | 模块事件拓扑编译、GT/WT 绑定阶段（`ExecuteBindings_GT` → `Initialize` → `ExecuteBindings_WT` → `PrePhysics` → `EndPhysics` → `PostPhysics` → `EndTick`）、跨角色依赖波次、作用域变量与延迟主线程动作 | [crates/engine-uaf/src/module/](../crates/engine-uaf/src/module/)（`events.rs`、`variables.rs`、`scheduler.rs`）+ [engine-runtime 动画与物理双阶段调度](../crates/engine-runtime/src/runtime/animation.rs) |
-| `UAF/.../AbstractSkeleton/*`, `Attributes/UAFAttributeSchema.{h,cpp}`, `BlendMask/UAFAbstractBlendMask.{h,cpp}`, `BlendProfile/UAFBlendProfile.h`, `ValueRuntime/Transformers/BoneSpace.h` | 语义标签/集合集合（GUID）、具体骨架绑定、多 LOD 烘焙 `AttributeSchema`、抽象混合遮罩与时间/权重因子配置、局部↔网格空间旋转转换、平移重定向模式 | [crates/engine-uaf/src/abstract_skeleton/](../crates/engine-uaf/src/abstract_skeleton/)（`collections.rs`、`bindings.rs`、`schema.rs`、`space.rs`、`blend.rs`）+ `MotionBank` 默认父链推导与 `EvaluationVm` 零分配网格空间混合 |
+| `UAF/.../Module/AnimNextModuleInstance.{h,cpp}`, `ModuleTickFunction.{h,cpp}`, `Script/ScriptEventPhase.h`, `SystemDependency.h`, `TaskRunLocation.h`, `UAFVariableScope.h` | 模块事件拓扑编译、GT/WT 绑定阶段（`ExecuteBindings_GT` → `Initialize` → `ExecuteBindings_WT` → `PrePhysics` → `EndPhysics` → `PostPhysics` → `EndTick`）、跨角色依赖波次、作用域变量与延迟主线程动作 | [crates/engine-uaf/src/module/](../crates/engine-uaf/src/module/)（`events.rs`、`variables.rs`、`scheduler.rs`）+ [engine-runtime 双阶段动画调度](../crates/engine-runtime/src/runtime/animation.rs) |
+| `UAF/.../AbstractSkeleton/*`, `Attributes/UAFAttributeSchema.{h,cpp}`, `BlendMask/UAFAbstractBlendMask.{h,cpp}`, `BlendProfile/UAFBlendProfile.h`, `ValueRuntime/Transformers/BoneSpace.h` | 语义标签/集合（GUID）、具体骨架绑定、多 LOD 烘焙 `AttributeSchema`、抽象混合遮罩与时间/权重因子配置、局部↔网格空间旋转转换、平移重定向模式 | [crates/engine-uaf/src/abstract_skeleton/](../crates/engine-uaf/src/abstract_skeleton/)（`collections.rs`、`bindings.rs`、`schema.rs`、`space.rs`、`blend.rs`）+ `SkeletonBankBinding::bind_model()` + `infer_default_bone_parents`（含 Spine/Chest）+ `EvaluationVm` 零分配网格空间混合 |
 | `UAFPoseSearch/.../MotionMatchingNode.{h,cpp}`, `UAFPoseHistoryNode.h`, `UAFPoseSearchInteractionAlignNode.h`, `PoseSearch/PoseSearchDatabase.cpp` | PCA KD-Tree / VP-Tree / BruteForce 多库检索、`EPoseSearchInterruptMode`、禁止过渡/代价修改/事件标签注解、变量特征通道、`WantedPlayRate`、图内可放置 `PoseHistory` 与 `InteractionAlign` | [crates/engine-uaf/src/motion_bank/pose_search/](../crates/engine-uaf/src/motion_bank/pose_search/)（`index.rs`、`database.rs`、`features.rs`）、[history.rs](../crates/engine-uaf/src/history.rs)、[traits/matching.rs](../crates/engine-uaf/src/traits/matching.rs) |
 | `UAFStateTree/.../UAFStateTreeNode.{h,cpp}`, `UAFAnimationTask.h`, `UAFStateTreeSetVariableTask.h`, `UAFStateTreeTransitionPayloads.h`, `UAFConditions/*` | 层级 StateTree、`SelectionBehavior`、`enter_conditions`、`SetVariable`/自定义任务、重入时间跟踪（`elapsed_s` vs `time_ignoring_reentry_s`）、`TimeRemaining`/`InBranchWindow`/`IsLooping`/`StateAnimTaskIsValid` 条件、过渡混合载荷 | [crates/engine-uaf/src/program/machine.rs](../crates/engine-uaf/src/program/machine.rs) 与 [condition.rs](../crates/engine-uaf/src/program/machine/condition.rs) |
 | `UAFChooser/.../UAFChooserPlayerNodeBase.{h,cpp}`, `UAFProxyPlayerNode.h`, `UAFChooserOutputParameters.h` | `EvaluationFrequency`（`Auto`/`OnCreate`/`OnUpdate`/`OnLoop`）、多列过滤/姿态历史代价/确定性加权随机、`OutputParameter` 写回、层级继承 `ProxyTable` 与 `proxy_player` | [crates/engine-uaf/src/program/slot.rs](../crates/engine-uaf/src/program/slot.rs) |
@@ -27,55 +27,57 @@
 
 ## 2. 模块事件与依赖编排（`UafModule`）
 
-`crates/engine-uaf/src/module/` 严格按 UE6 UAF 的模块执行模型拆分为三部分：
-- **事件与阶段**（`events.rs`）：`TickGroup`（`PrePhysics`、`DuringPhysics`、`EndPhysics`、`PostPhysics`）、`ScriptEventPhase`（`PreExecute` / `Execute` / `PostExecute`）、`TaskRunLocation`（`Before` / `After`）、`SystemDependency`、`EventDependencyOrdering`、`TraitEvent`（`Lifetime` 生命周期与跨事件广播）、`ModuleActionEvent`（工作线程延迟至主线程执行的动作）。
-- **作用域变量容器**（`variables.rs`）：`VariableScope`（`Input` / `Output` / `Internal`）、`ModuleVariableLayout`、`ModuleVariableContainer`。游戏线程在 `ExecuteBindings_GT` 写入输入代理缓存，工作线程在 `ExecuteBindings_WT` 拉取快照并隔离写入内部/输出草稿，`EndTick` 原子执行 `publish_outputs()` 对外发布。
-- **拓扑编译器与跨角色波次调度器**（`scheduler.rs`）：`UafModule::compile` 将生命周期事件（`Initialize`、`ExecuteBindings_GT`、`ExecuteBindings_WT`、`PrePhysics`、`EndPhysics`、`PostPhysics`、`EndTick`）及自定义 `UserEventSpec` 编译为线性化 `ModuleEventTickFunction` 列表；`schedule_module_waves` 对跨角色 `CrossModuleDependency` 进行拓扑分层，输出无数据竞争的并行波次。
+`crates/engine-uaf/src/module/` 按 UE6 UAF 模块执行模型拆分为三部分：
+- **事件与阶段**（`events.rs`）：`TickGroup`（`PrePhysics`、`StartPhysics`、`DuringPhysics`、`EndPhysics`、`PostPhysics`）、`ScriptEventPhase`（`PreExecute` / `Execute`）、`TaskRunLocation`（`Before` / `After`）、`SystemDependency`、`EventDependencyOrdering`、`TraitEvent`（`Transient` / `Infinite` / `Ticks(n)` 生命周期与跨事件广播）、`ModuleActionEvent`（工作线程延迟至主线程执行的动作）。
+- **作用域变量容器**（`variables.rs`）：`VariableScope`（`Input` / `Internal` / `Output`）、`ModuleVariableLayout`、`ModuleVariableContainer`。游戏线程在 `ExecuteBindings_GT` 写入输入代理缓存 `proxy_snapshot`，`ExecuteBindings_WT` 通过 `apply_staged_bindings()` 原子合入 `working` 并叠加调试覆盖 `overrides`，`EndTick` 执行 `publish_outputs()` 发布 `Output` 变量并递增 `output_revision`。
+- **拓扑编译器与跨角色波次调度器**（`scheduler.rs`）：`UafModule::compile` 将生命周期事件（`ExecuteBindings_GT`、`Initialize`、`ExecuteBindings_WT`、`PrePhysics`、`EndPhysics`、`PostPhysics` 等）及自定义 `UserEventSpec` 线性化为 `CompiledModuleEvent` / `ModuleEventTickFunction` 链；`schedule_module_waves` 对跨角色 `CrossModuleDependency` 进行拓扑分层，输出无竞争并行波次。
 
 在 `engine-runtime` 中的真实帧内挂载点：
-1. `EvaluateAnimation`：主线程运行 `PrePhysics::PreExecute`（GT 绑定） → `WorkerPool` 并行执行 `evaluate_pose_jobs` → 运行 `PrePhysics::Execute`。
-2. `PhysicalPose`：`prepare_targets` 输出运动学骨骼目标与关节马达。
-3. `PhysicsSimulation`：提交异步 Rapier 刚体批次。
-4. `AnimationPostPhysics`：`PhysicalPose::blend_physics` 混合刚体姿态 → 更新 `PoseStage::Published` 历史 → 运行 `EndPhysics` / `PostPhysics` 模块事件 → `EndTick` 发布输出变量 → `flush_main_thread_actions()` 刷新延迟主线程动作。
+1. **`EvaluateAnimation`（`PrePhysics` 阶段，姿态求值前完成绑定）**：先对挂载模块的角色依次执行 `PrePhysics::PreExecute`（`ExecuteBindings_GT`）与 `PrePhysics::Execute`（首次触发 `Initialize` + `ExecuteBindings_WT` 将暂存输入提交至 `working`），随后再向 `WorkerPool` 并行派发 `evaluate_pose_jobs`，确保 `Input` 作用域变量在**当前帧 N** 立即生效（零 1 帧延迟）。
+2. **`PhysicalPose`（`PrePhysics` 阶段）**：`prepare_targets` 使用预计算的 `SkeletonBankBinding::bind_model()` 产出运动学骨骼目标与动态 `JointDrive` 马达。
+3. **`PhysicsSimulation`**：封印并投递异步 Rapier 刚体批次（单步模式下同步收口）。
+4. **`AnimationPostPhysics`（`EndPhysics` / `PostPhysics` 阶段）**：`PhysicalPose::blend_physics` 混合刚体姿态（按 `fill_topological_order` 遍历非拓扑骨架，异步帧采用 Frame N−1 根 `prev_submitted_root` 消除转身拖尾）→ 更新 `PoseStage::Published` 历史 → **先只读校验 `inst.has_module()` 再可变借用**（保护休眠角色 `PosePublication` 缓存不被误脏化），依次执行 `EndPhysics` / `PostPhysics` / `EndTick` 与 `flush_main_thread_actions()`。
 
 ---
 
-## 3. 抽象骨架（`AbstractSkeleton`）与骨架解耦
+## 3. 抽象骨架（`AbstractSkeleton`）、预计算绑定与 Skeletal LOD
 
-`crates/engine-uaf/src/abstract_skeleton/` 将动画逻辑与具体网格骨骼命名彻底解耦：
-- **语义标签与层级集合**（`collections.rs`）：`AbstractSkeletonLabelCollection`（23 项标准人形语义标签 `STANDARD_BONE_LABELS` + `LabelGuid`）、`AbstractSkeletonSetCollection`（拓扑有序骨骼集合如 `FullBody`、`UpperBody`、`LowerBody`、`Spine`、`LeftArm`、`RightArm`、`LeftLeg`、`RightLeg`、`Head`、`Hands`、`Feet`）。
-- **具体绑定与跨骨架映射**（`bindings.rs`）：`AbstractSkeletonLabelBinding` 将抽象标签映射到具体骨骼（兼容 Mixamo、UE Mannequin、Kimodo 等命名）；`map_bones_from` 先按精确骨骼名匹配，失败时按共享 `LabelGuid` 自动映射；`TranslationRetargetMode`（`Animation`、`Skeleton`、`AnimationScaled`、`AnimationRelative`、`OrientAndScale`）实现 UE6 平移重定向数学。
-- **多 LOD 属性架构与遮罩/配置**（`schema.rs`、`blend.rs`、`space.rs`）：
-  - `AttributeSchema::bake` 针对完整骨架（LOD 0）和 `JointPlan` 裁剪骨架（LOD 1）一次性烘焙 `NamedSetSchema` / `TypedSetSchema`。
-  - `AbstractBlendMask` 按拓扑父集合权重继承填充 `WeightValueBundle`，在 JSON 中支持 `"sets": {"UpperBody": 1.0}`、`"labels": {"RightHand": 0.5}` 与 `"bones"` 混合声明。
-  - `BlendProfileType` 同时支持 `time_factor` 与 `weight_factor`。
-  - `BoneSpace`（`local_to_mesh_rotation` / `mesh_rotation_to_local`）配合 `MotionBank` 自动推导的父链与 `EvaluationVm` 复用草稿缓冲实现零堆分配的 `BlendRotationSpace::MeshSpace` 旋转混合。
-- **跨骨架动作库导入**：在 `bank.json` 的 `libraries` 中声明 `"retarget": true`（或提供 `abstract-skeleton.json`），即可将不同骨架命名的外部动作库按 `AbstractSkeletonLabelBinding` 自动重映射到目标库，同时保留默认未开启时的严格骨名错误校验。
+`crates/engine-uaf/src/abstract_skeleton/` 与 `motion_bank.rs` 将动画逻辑与具体网格骨骼命名彻底解耦：
+- **语义标签与层级集合**（`collections.rs`）：`AbstractSkeletonLabelCollection`（23 项 `STANDARD_BONE_LABELS` + `LabelGuid`）、`AbstractSkeletonSetCollection`（拓扑有序集合 `FullBody`、`UpperBody`、`LowerBody`、`Spine`、`LeftArm`、`RightArm`、`LeftLeg`、`RightLeg`、`Head`、`Hands`、`Feet`）。
+- **具体绑定与预计算矩阵**（`bindings.rs` & `motion_bank.rs`）：
+  - `AbstractSkeletonLabelBinding::map_bones_from` 先按精确骨骼名匹配，失败时按共享 `LabelGuid` 自动映射（兼容 Mixamo、UE Mannequin、Kimodo-SOMA）；`TranslationRetargetMode`（`Animation`、`Skeleton`、`AnimationScaled`、`AnimationRelative`、`OrientAndScale`）实现 UE6 平移重定向。
+  - `SkeletonBankBinding::build` 在加载绑定时一次性预计算 `bind_model()`（每关节 `inverse_bind_matrices[j].inverse()`）供 `PhysicalPose` 与 `PoseHistory::publish` 复用，避免每帧矩阵求逆。
+  - `infer_default_bone_parents` 在 `bank.json` 未显式标注父链时，沿完整语义层级链（包含 `Pelvis -> Spine -> Spine01 -> Spine02 -> Spine03 -> Chest -> Neck/Head/Clavicles` 及左右腿链）向上查找最近已有且索引更小的祖先，为 `BlendRotationSpace::MeshSpace` 和层次化 `BonePosition` 特征提供开箱即用的拓扑父链。
+- **多 LOD `AttributeSchema`、单角色 Skeletal LOD 与 `BoneSpace`**（`schema.rs`、`blend.rs`、`space.rs`、`motion_bank/lod.rs`）：
+  - `SkeletonBankBinding::set_required_joints` 合并网格蒙皮权重、挂点与 IK 必需关节并做父链闭包，烘焙父闭 `JointPlan` 与 2 级 `AttributeSchema`（LOD 0 完整骨架 / LOD 1 裁剪骨架）。
+  - 单个绑定物理骨骼或装配体的角色通过 `PoseJob::force_full_skeleton` 独立走全骨架 FK，不影响同骨架其余人群的裁剪 LOD；休眠角色需求扩展时由 `UafInstance::complete_display` 原地补算省略分支。
+  - `AbstractBlendMask` 支持在 JSON 中混用 `"sets"`、`"labels"` 与 `"bones"`；`BlendProfileType` 支持 `time_factor` / `weight_factor`；`BoneSpace`（`local_to_mesh_rotation` / `mesh_rotation_to_local`）配合 `EvaluationVm` 复用草稿缓冲实现零堆分配 `MeshSpace` 旋转混合。
+- **跨骨架动作库导入**：在 `bank.json` 的 `libraries` 中声明 `"retarget": true`（或提供 `abstract-skeleton.json`），即可自动重映射外部动作库，同时保留默认模式下的严格骨名校验。
 
 ---
 
-## 4. Motion Matching（Pose Search）、`PoseHistory` 与 `InteractionAlign`
+## 4. 加速 Pose Search、惯性化、平滑 `PoseCadence` 与开放 `AnimState`
 
 ### 4.1 可配置多库与空间加速索引（`pose-search.json`）
 
 `crates/engine-uaf/src/motion_bank/pose_search/` 支持三大检索加速模式（`"index"` 字段，默认 `pca_kd_tree`）：
-- **`pca_kd_tree`**：加载时对加权特征矩阵计算均值与协方差矩阵，通过幂迭代 + Gram-Schmidt 正交化提取最多 8 维标准正交主成分，构建中位数切分 KD-Tree；利用 Parseval 不等式 `||Vᵀ(q - x)||² ≤ ||q - x||²` 与每库最小负偏置下界做**数学严格精确**的分支定界剪枝。
-- **`vp_tree`**：度量空间优势点树（对应 UE6 `FVPTree` / `SearchVPTree`），利用三角不等式与球面上下界做精确剪枝。
-- **`brute_force`**：线性全量扫描（可用于回归验证，上述三种模式保证选出完全一致的 `(database, sample_index)` 与代价）。
+- **`pca_kd_tree`**：加载时对加权特征矩阵计算均值与协方差，通过幂迭代 + Gram-Schmidt 正交化 + Hotelling 降维提取最多 8 维标准正交主成分构建中位数切分 KD-Tree，利用 Parseval 不等式 `||Vᵀ(q - x)||² ≤ ||q - x||²` 与每库最小偏置下界执行数学精确的分支定界剪枝。
+- **`vp_tree`**：度量空间优势点树（对应 UE6 `FVPTree` / `SearchVPTree`），利用三角不等式做精确剪枝。
+- **`brute_force`**：线性全量扫描（与上述两种索引保证选出完全一致的 `(database, sample_index)` 与代价）。
 
-### 4.2 特征通道、中断模式与数据库注解
+### 4.2 特征通道、中断模式、注解与初始化/惯性化修正
 
-- **特征通道（`features.rs`）**：`trajectory_position`、`trajectory_heading`、`trajectory_velocity`、`foot_position`、`foot_velocity`、`hip`、`bone_rotation`（抽象标签或骨名，无四元数符号跳变）、`bone_position`（沿推导父链的髋相对位置）、`variable_float` / `variable_bool`（实时读取角色或 `UafModule` 变量，对照各片段标注值）、`phase`、`speed`。
+- **特征通道（`features.rs`）**：`trajectory_position`、`trajectory_heading`、`trajectory_velocity`、`foot_position`、`foot_velocity`、`hip`、`bone_rotation`、`bone_position`、`variable_float` / `variable_bool`（实时读取角色或 `UafModule` 工作变量）、`phase`、`speed`。
 - **中断模式（`PoseSearchInterruptMode`）**：`DoNotInterrupt`、`InterruptOnDatabaseChange`（默认）、`InterruptOnDatabaseChangeAndInvalidateContinuingPose`、`ForceInterrupt`、`ForceInterruptAndInvalidateContinuingPose`。
-- **数据库注解（`database.rs`）**：
-  - `block_transitions`：允许续播穿越窗口，阻止外部跃迁进入禁止过渡区间。
-  - `cost_modifiers`：为指定片段相位窗口叠加正/负 `cost_bias`。
-  - `events`：构建 `tag -> samples` 倒排索引，通过 `actor.request_pose_search_event("tag")` 或 `PoseQuery.event_tag` 触发事件标签检索。
-- **期望播放速率**：`actor.wanted_play_rate = Some((min, max))` 按期望轨迹速度与所选姿态地面速度之比平滑缩放 `playback_speed`。
+- **数据库注解（`database.rs`）**：`block_transitions`（允许续播穿越、阻止外部跃入）、`cost_modifiers`（按片段相位窗口加减代价偏置）、`events`（构建 `tag -> samples` 倒排索引供 `request_pose_search_event` / `PoseQuery.event_tag` 触发）；`actor.wanted_play_rate = Some((min, max))` 按轨迹期望速度与姿态地面速度之比缩放 `playback_speed`。
+- **`UafInstance::initialized` 与 `clip_time_s` 解耦**：`initialized: bool` 独立追踪首帧初始化状态；`clip_time_s` 在循环回绕（`SelectionReason::Loop`）及 `InertializationTrait::cut` 切入新样本时准确重置为片段内相对时间，彻底消除循环或跳转误触发首次分散采样的问题。
+- **精确惯性化速度捕获（`InertializationTrait::cut`）**：在捕获三次 Hermite 位置与速度残差时，同时应用 `inst.mirrored`（左右对称骨映射与 YZ 平面四元数/髋 X 反射）、`effective_fps = bank.fps * inst.playback_speed.clamp(0.45, 1.85)` 以及循环片段末尾到 `clip.start` 的无缝回绕，消除镜像和变速切入时的速度不连续过冲。
+- **平滑 `PoseCadence` 切档与固定步降级保护**：`PoseCadence::tick` 在两个已预热降频档位（如 `30 Hz ↔ 15 Hz`）间切换时采用 `smooth_tier_shift` 保留 `warm` 插值连续性（不再把 `alpha` 骤拉至 `1.0`），配合运行时屏幕高度滞回（`42/48 px`、`16/20 px`）杜绝边界闪烁；启用固定步的角色若处于“仅动画域活跃、Mover 休眠”圆环（`PoseJob::mover_active == false`），自动回退到显示推进防止冻结。
+- **开放 `AnimState(u32)`**（`graph.rs`）：取代封闭枚举，保留 `IDLE(0)..DASH(10)` 11 个内置运动状态，并经线程安全 `AnimState::from_name` 动态分配 `>= 1024` 的自定义状态 ID（完整支持 Serde 名称往返）。
 
 ### 4.3 `pose_history` 与 `interaction_align` 节点
 
-- **`op: "pose_history"`**：配置环形历史容量（`pose_count` 2..=128）、采样间隔（`sampling_interval_s`）、关注骨骼（抽象标签/骨名）及浮动曲线捕获列表（`collected_curves`）；VM 在 `Task::CapturePoseHistory` 将当前姿态的 `PoseValues` 浮点通道暂存并在 `PoseHistory::record` 推进槽位时同步落盘，支持 `history.curve_value(name, age)` 线性插值回查。
+- **`op: "pose_history"`**：配置环形历史容量（`pose_count` 2..=128）、采样间隔（`sampling_interval_s`）、关注骨骼与浮动曲线列表（`collected_curves`）；VM 在 `Task::CapturePoseHistory` 将当前姿态的 `PoseValues` 浮点通道暂存并在 `PoseHistory::record` 同步落盘，支持 `history.curve_value(name, age)` 线性插值回查。
 - **`op: "interaction_align"`**：消费 `actor.set_interaction_align_target(pos, rot, time_remaining_s)`，在 Update 阶段按 `BlendCurve` 与线/角速度上限将 `last_root_motion` 平滑对齐至目标位置与朝向。
 
 ---
@@ -86,23 +88,13 @@
 
 - **状态选择与准入**：父状态支持 `selection_behavior: "try_select_children_in_order" | "try_enter"`，可省去 `initial` 字段直接按子状态声明顺序尝试进入首个通过全部 `enter_conditions` 的叶子状态。
 - **状态生命周期任务（`tasks`）**：支持内置 `set_variable`（`on_enter`/`on_tick`/`on_exit`）、`emit_event`、`emit_notify`，以及通过 `TraitRegistry::register_state_task` 注册的任意 Rust `StateTreeTask`；参数写入与事件脉冲通过 `GraphEffects` 在同帧立即生效。
-- **UE6 UAF 条件集合（`condition.rs`）**：除 `all`/`any`/`not`/`signal`/`motion`/`after`/`event`/`finished`/`parameter`/`test` 外，新增：
-  - `time_in_state { op, value, ignore_reentry }`（配合 `reenter: true` 区分 `elapsed_s` 与跨重入累计的 `time_ignoring_reentry_s`）
-  - `time_remaining { sequence, op, value, ratio }`（支持秒或归一化剩余比例，缺省自动检查当前叶序列）
-  - `is_looping { sequence, expected }`
-  - `in_branch_window { name }`（查询当前活跃的具名状态通知窗口）
-  - `angle_threshold { op, degrees }` 与 `distance_threshold { op, distance }`
-  - `state_anim_task_is_valid { target }`（预检目标 `Chooser` 或 `ProxyPlayer` 是否有有效非兜底匹配项）
-- **过渡触发与混合载荷**：支持 `trigger: "on_tick" | "on_event" | "on_state_completed"`、`reenter: bool`，过渡可显式声明或继承目标状态的 `default_transition`（`blend_s`、`curve`、`method: "live" | "freeze" | "inertial" | "dead_blend"`、`rotation_space: "local" | "mesh_space"`）。非 `Live` 模式在 VM 中通过 `Task::BranchRecord` 捕获源姿态（及速度残差）后立即裁剪离开分支并执行 `Task::BranchApplyCapture`。
+- **UE6 UAF 条件集合（`condition.rs`）**：支持 `all`、`any`、`not`、`signal`、`motion`、`after`、`event`、`finished`、`parameter`、`test`，以及 `time_in_state { op, value, ignore_reentry }`、`time_remaining { sequence, op, value, ratio }`、`is_looping { sequence, expected }`、`in_branch_window { name }`、`angle_threshold { op, degrees }`、`distance_threshold { op, distance }`、`state_anim_task_is_valid { target }`。
+- **过渡触发与混合载荷**：支持 `trigger: "on_tick" | "on_event" | "on_state_completed"`、`reenter: bool`，过渡可显式声明或继承目标状态的 `default_transition`（`blend_s`、`curve`、`method: "live" | "freeze" | "inertial" | "dead_blend"`、`rotation_space: "local" | "mesh_space"`）。非 `Live` 模式在 VM 中通过 `Task::BranchRecord` 捕获源姿态后立即裁剪离开分支并执行 `Task::BranchApplyCapture`。
 
 ### 5.2 多列 `chooser` 与层级 `proxy_player`
 
-- **`op: "chooser"`**：
-  - `frequency`：`auto` / `on_create`（首次相关锁定）/ `on_update` / `on_loop`（在所选序列循环或结束时重评估）。
-  - `selection_mode`：`first_match`（默认）/ `lowest_pose_cost`（结合 `PoseHistory` 双脚特征或期望速度评分）/ `random_weighted`（基于实体号与帧修订的确定性加权抽样）。
-  - 每行支持 `when` + 多列 `filters`（`bool_equals`、`float_range`、`condition`）+ `settings`（行级 `blend_s`/`curve`/`method`/`rotation_space`/`play_rate`/`mirrored` 与 `outputs` 参数写回）。
-- **`op: "proxy_player"` + `ProxyTable`**：
-  - `ProxyTable` 支持 `with_parent(Arc<ProxyTable>)` 链式继承（最多 16 层），按角色通过 `graph.set_proxy_table(&mut actor, table)` 实时绑定或切换武器/姿态配置表，自动按 `frequency` 与过渡模式平滑切换子图。
+- **`op: "chooser"`**：支持 `frequency`（`auto` / `on_create` / `on_update` / `on_loop`）、`selection_mode`（`first_match` / `lowest_pose_cost` / `random_weighted`）、多列 `filters`（`bool_equals`、`float_range`、`condition`）以及行级 `settings`（`blend_s`/`curve`/`method`/`rotation_space`/`play_rate`/`mirrored` 与 `outputs` 参数写回）。
+- **`op: "proxy_player"` + `ProxyTable`**：`ProxyTable` 支持 `with_parent(Arc<ProxyTable>)` 链式继承（最多 16 层），按角色经 `graph.set_proxy_table(&mut actor, table)` 实时切换姿态/武器映射表。
 
 ---
 
@@ -252,7 +244,7 @@
 ## 8. 验证命令
 
 ```powershell
-# 运行全部 UAF 单测（含 module、abstract_skeleton、uaf_ue6、lod、search、simulation 等）
+# 运行全部 UAF 单测与文档内嵌 JSON 图回归测试
 cargo test --locked -p engine-uaf
 # 运行运行时动画、物理同步与模块边界测试
 cargo test --locked -p engine-runtime --lib --test module_boundaries

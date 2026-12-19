@@ -23,6 +23,7 @@ impl RenderSystem for WorldLightGrid {
         rdg.fill_buffer("WorldLightGridReset", grid, 0);
         let count = env.snapshot.scene.secondary_lights.len() as u32;
         if count > 0 {
+            let pipes = crate::pipelines::LightingPipelines::get(env)?;
             let lights = rdg.track_buffer(fb.world_lights.handle);
             let push = [cam_bda, u64::from(count)];
             rdg.add_system(
@@ -33,11 +34,7 @@ impl RenderSystem for WorldLightGrid {
                     (lights, RdgBufferUsage::ComputeStorageRead),
                     (grid, RdgBufferUsage::ComputeStorageReadWrite),
                 ],
-                GpuCommand::compute(
-                    env.gpu_scene.pipelines.world_light_grid,
-                    &push,
-                    [count, 1, 1],
-                ),
+                GpuCommand::compute(pipes.world_light_grid, &push, [count, 1, 1]),
                 false,
             );
         }
@@ -71,6 +68,7 @@ impl RenderSystem for WorldOccluders {
             scene.instances_gpu_buf.device_address,
             u64::from(count),
         ];
+        let pipes = crate::pipelines::LightingPipelines::get(env)?;
         rdg.add_system(
             "WorldOccluders",
             RdgQueue::Graphics,
@@ -79,11 +77,7 @@ impl RenderSystem for WorldOccluders {
                 (instances, RdgBufferUsage::ComputeStorageRead),
                 (grid, RdgBufferUsage::ComputeStorageReadWrite),
             ],
-            GpuCommand::compute(
-                scene.pipelines.world_occluders,
-                &push,
-                [count.div_ceil(64), 1, 1],
-            ),
+            GpuCommand::compute(pipes.world_occluders, &push, [count.div_ceil(64), 1, 1]),
             false,
         );
         use engine_render_core::layout::draw_flags::{WORLD_LIGHT_XZ as XZ, WORLD_LIGHT_Y as Y};
@@ -100,7 +94,7 @@ impl RenderSystem for WorldOccluders {
                 vec![],
                 vec![(grid, RdgBufferUsage::ComputeStorageReadWrite)],
                 GpuCommand::compute(
-                    scene.pipelines.occlusion_scan,
+                    pipes.occlusion_scan,
                     &scan,
                     [dims[(axis + 1) % 3], dims[(axis + 2) % 3], 1],
                 ),

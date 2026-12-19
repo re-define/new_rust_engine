@@ -29,7 +29,7 @@ impl Geometry<'_> {
                 "GpuCullPass1_FrustumAndPrevHiZ",
                 "GpuCullPass2_RecoverDisoccluded",
             ),
-            scene.pipelines.cull_frustum,
+            self.pipes.cull_frustum,
             pc,
             Direct([pc.instance_count.div_ceil(64), 1, 1]),
             [
@@ -69,7 +69,7 @@ impl Geometry<'_> {
         };
         self.emit(
             "ClusterInstancesSeedPass",
-            scene.pipelines.cluster_instances,
+            self.pipes.cluster_instances,
             pc,
             Direct([
                 pc.instance_count
@@ -84,9 +84,9 @@ impl Geometry<'_> {
                 (&fb.skins_gpu_buf, ComputeStorageRead),
                 (&fb.prev_models_buf, ComputeStorageRead),
                 (&t.hiz_pyramid_buf, ComputeStorageRead),
-                (&fb.bvh_nodes_a_buf, ComputeStorageWrite),
-                (&fb.bvh_deferred_buf, ComputeStorageWrite),
-                (&fb.cluster_candidates_buf, ComputeStorageWrite),
+                (&*fb.bvh_nodes_a_buf, ComputeStorageWrite),
+                (&*fb.bvh_deferred_buf, ComputeStorageWrite),
+                (&*fb.cluster_candidates_buf, ComputeStorageWrite),
                 (&fb.cluster_args_buf, ComputeStorageReadWrite),
             ],
         );
@@ -97,7 +97,8 @@ impl Geometry<'_> {
         let t = &scene.targets;
         let layout = &t.hiz_layout;
         let pass = phase.choose(BvhPass::Main, BvhPass::Recovery);
-        let candidates = phase.choose(&fb.cluster_candidates_buf, &fb.cluster_deferred_buf);
+        let candidates: &GpuBuffer =
+            phase.choose(&*fb.cluster_candidates_buf, &*fb.cluster_deferred_buf);
         let deferred = phase == Phase::Main;
         for level in pass.levels(fb, scene.max_scene_bvh_depth)? {
             let pc = ClusterBvhPush {
@@ -125,7 +126,7 @@ impl Geometry<'_> {
             };
             self.emit(
                 level.name,
-                scene.pipelines.cluster_bvh,
+                self.pipes.cluster_bvh,
                 pc,
                 Indirect(level.in_word),
                 [
@@ -140,7 +141,7 @@ impl Geometry<'_> {
                 ]
                 .into_iter()
                 .chain(level.output.map(|out| (out, ComputeStorageWrite)))
-                .chain(deferred.then_some((&fb.bvh_deferred_buf, ComputeStorageReadWrite))),
+                .chain(deferred.then_some((&*fb.bvh_deferred_buf, ComputeStorageReadWrite))),
             );
         }
         Ok(())
@@ -150,7 +151,8 @@ impl Geometry<'_> {
         let (fb, scene) = (self.fb, self.scene);
         let (t, lists) = (&scene.targets, phase.lists(fb));
         let layout = &t.hiz_layout;
-        let candidates = phase.choose(&fb.cluster_candidates_buf, &fb.cluster_deferred_buf);
+        let candidates: &GpuBuffer =
+            phase.choose(&*fb.cluster_candidates_buf, &*fb.cluster_deferred_buf);
         let pc = ClusterOccPush {
             camera_bda: fb.camera_buf.device_address,
             instances_bda: scene.instances_gpu_buf.device_address,
@@ -174,7 +176,7 @@ impl Geometry<'_> {
         };
         self.emit(
             phase.choose("ClusterOcclusionPass1", "ClusterOcclusionPass2_Recover"),
-            scene.pipelines.cluster_occlusion,
+            self.pipes.cluster_occlusion,
             pc,
             Indirect(phase.choose(cluster_args::CAND_PASS1, cluster_args::CAND_PASS2)),
             [
@@ -188,14 +190,14 @@ impl Geometry<'_> {
                 (&t.hiz_pyramid_buf, ComputeStorageRead),
                 (lists.triangles, ComputeStorageWrite),
                 (lists.soft_triangles, ComputeStorageWrite),
-                (&fb.brick_vis_unsorted_buf, ComputeStorageWrite),
-                (&fb.brick_soft_unsorted_buf, ComputeStorageWrite),
+                (&*fb.brick_vis_unsorted_buf, ComputeStorageWrite),
+                (&*fb.brick_soft_unsorted_buf, ComputeStorageWrite),
                 (&fb.brick_depth_buckets_buf, ComputeStorageReadWrite),
                 (&fb.cluster_args_buf, ComputeStorageReadWrite),
             ]
             .into_iter()
             .chain(
-                (phase == Phase::Main).then_some((&fb.cluster_deferred_buf, ComputeStorageWrite)),
+                (phase == Phase::Main).then_some((&*fb.cluster_deferred_buf, ComputeStorageWrite)),
             ),
         );
     }

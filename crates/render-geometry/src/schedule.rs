@@ -179,9 +179,11 @@ impl RenderSystem for VisibilityStage {
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let scene = env.gpu_scene;
+        let pipes = crate::pipelines::GeometryPipelines::get(env)?;
         let mut ctx = Geometry {
             scene,
             fb: env.frame_buffers(),
+            pipes,
             audit: env.config.geometry.raster_audit,
             gpu,
         };

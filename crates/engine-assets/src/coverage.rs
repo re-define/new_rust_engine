@@ -153,9 +153,9 @@ pub fn bake_coverage_pair(
     let front = &surface.material;
     let back = &backing.bake_surface.as_ref().unwrap().material;
     ensure!(
-        front.shading == ShadingModel::Pbr
+        front.shading == ShadingModel::PBR
             && front.emissive == [0.; 3]
-            && back.shading == ShadingModel::Emitter
+            && back.shading == ShadingModel::EMITTER
             && back.albedo_tex.is_none(),
         "expected PBR detail over a constant emitter"
     );
@@ -201,7 +201,7 @@ mod tests {
         m.flags = MeshFlags::NONE;
         let mut mat = MaterialAsset::default();
         if emissive {
-            mat.shading = ShadingModel::Emitter;
+            mat.shading = ShadingModel::EMITTER;
             mat.emissive = [8., 2., 1.];
         }
         m.bind_bake_surface(&mat, &AssetRegistry::new());

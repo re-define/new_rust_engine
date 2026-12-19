@@ -64,8 +64,8 @@ enum Step {
 
 pub struct RenderSystemGraph {
     graph: SystemGraph<Step>,
-    // Logical product and first feature allowed to overwrite its backing memory.
-    reuse: &'static [(&'static str, &'static str)],
+    /// Declarative plugin/feature transient images packed automatically alongside built-ins.
+    custom_transients: Vec<crate::TransientImageDesc>,
 }
 
 impl Default for RenderSystemGraph {
@@ -200,18 +200,62 @@ impl Default for RenderSystemGraph {
                 .writes(&["Readback", "Feedback"]),
             FrameOutput,
         );
-        Self { graph, reuse: &[] }
+        Self {
+            graph,
+            custom_transients: Vec::new(),
+        }
     }
 }
 
 impl RenderSystemGraph {
-    /// Set target lifetimes for the selected pipeline before adding features.
-    /// All users of an old product (including later plugins) must finish before
-    /// the first writer of its alias. RDG still verifies the actual byte ranges.
-    pub fn with_target_reuse(reuse: &'static [(&'static str, &'static str)]) -> Self {
-        Self {
-            reuse,
-            ..Self::default()
+    /// Declaratively request a transient RDG color image whose physical backing is
+    /// automatically packed and aliased from the compiled system graph lifetimes.
+    pub fn declare_transient_image(&mut self, desc: crate::TransientImageDesc) {
+        self.custom_transients.push(desc);
+    }
+
+    /// Compute the exact logical lifetime intervals for every product in the compiled graph.
+    /// Drives automatic RDG transient heap aliasing with zero manual reuse strings.
+    pub fn transient_lifetimes(&self) -> Result<crate::TransientLifetimePlan> {
+        let plan = self.graph.plan()?;
+        Ok(self.build_lifetime_plan(&plan.order))
+    }
+
+    fn build_lifetime_plan(&self, order: &[usize]) -> crate::TransientLifetimePlan {
+        use std::collections::HashMap;
+        use std::hash::{Hash, Hasher};
+
+        let mut intervals: HashMap<&'static str, (usize, usize)> = HashMap::new();
+        let specs = self.graph.specs();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        order.len().hash(&mut hasher);
+        for (pos, &idx) in order.iter().enumerate() {
+            let spec = &specs[idx];
+            spec.name.hash(&mut hasher);
+            for &p in spec.reads.iter().chain(spec.writes.iter()) {
+                intervals
+                    .entry(p)
+                    .and_modify(|(first, last)| {
+                        *first = (*first).min(pos);
+                        *last = (*last).max(pos);
+                    })
+                    .or_insert((pos, pos));
+            }
+        }
+        self.custom_transients.len().hash(&mut hasher);
+        for desc in &self.custom_transients {
+            desc.name.hash(&mut hasher);
+            desc.extent.hash(&mut hasher);
+            desc.mip_levels.hash(&mut hasher);
+            desc.max_mips.hash(&mut hasher);
+            desc.products.hash(&mut hasher);
+            desc.external_output.hash(&mut hasher);
+            desc.per_mip_views.hash(&mut hasher);
+        }
+        crate::TransientLifetimePlan {
+            topology_hash: hasher.finish().max(1),
+            product_intervals: intervals,
+            custom_images: self.custom_transients.clone(),
         }
     }
 
@@ -220,11 +264,6 @@ impl RenderSystemGraph {
     pub fn add(&mut self, spec: SystemSpec, system: impl RenderSystem) {
         self.graph.constrain("BindTargets", spec.name);
         self.graph.constrain(spec.name, "FrameOutput");
-        for &(product, next_writer) in self.reuse {
-            if spec.reads.contains(&product) || spec.writes.contains(&product) {
-                self.graph.constrain(spec.name, next_writer);
-            }
-        }
         self.graph.add(spec, Step::Feature(Box::new(system)));
     }
     /// Preserve the current producer/consumer relationships before accepting
@@ -303,12 +342,18 @@ impl RenderSystemGraph {
         let mut capture = config.capture_graph.then(|| self.describe()).transpose()?;
         let mut rays = crate::config::RayDemand::default();
         let mut lighting = crate::LightingDemand::default();
-        let device = &frame.gpu_scene.device;
-        let completed = device.completed_graphics_timeline()?;
-        let current = device
+        let completed = frame.gpu_scene.device.completed_graphics_timeline()?;
+        let current = frame
+            .gpu_scene
+            .device
             .graphics_timeline_value
             .load(std::sync::atomic::Ordering::Relaxed)
             + 1;
+        let lifetime_plan = self.build_lifetime_plan(&plan.order);
+        frame
+            .gpu_scene
+            .ensure_transient_targets(&lifetime_plan, current)?;
+        let device = &frame.gpu_scene.device;
         frame.transfer.reclaim(completed);
         let mut copies = Vec::new();
         let mut image_copies = Vec::new();
@@ -359,7 +404,10 @@ impl RenderSystemGraph {
                             f.request_resources(&mut requested);
                         }
                     }
-                    rays = config.ray_demand(scene.device.mega.is_some(), requested.rays)?;
+                    rays = config.ray_demand(
+                        engine_rhi::RayTracingBackend::supports_ray_queries(&*scene.device),
+                        requested.rays,
+                    )?;
                     lighting = requested.lighting;
                 }
                 GeometryPrefetch => scene.geom_streaming.request_view_pages(
@@ -400,6 +448,22 @@ impl RenderSystemGraph {
                     scene.rays.reset(rays);
                     enabled = rays.any();
                     if enabled {
+                        struct RaySkinPipeline(engine_rhi::PipelineHandle);
+                        let skin_pipe = scene
+                            .features
+                            .get_or_init::<RaySkinPipeline>(|| {
+                                use engine_rhi::RayTracingBackend;
+                                let handle = if scene.device.supports_ray_queries() {
+                                    scene.pipeline_registry.compile_compute(
+                                        "ray_skin",
+                                        crate::shaders::RAY_SKIN_COMP,
+                                    )?
+                                } else {
+                                    engine_rhi::PipelineHandle::null()
+                                };
+                                Ok(RaySkinPipeline(handle))
+                            })?
+                            .0;
                         scene.rays.prepare(
                             &scene.device,
                             &mut gpu,
@@ -409,10 +473,11 @@ impl RenderSystemGraph {
                                 dir: scene.dag_cache_dir.as_deref(),
                                 wind: config.options.ray_wind,
                                 skin: (
-                                    scene.pipelines.ray_skin,
+                                    skin_pipe,
                                     scene.frame_bufs[slot].skins_gpu_buf.device_address,
                                 ),
                                 materials: &|key| scene.surfaces.slot(key),
+                                workers: frame.workers,
                             },
                         )?;
                     }
@@ -463,9 +528,16 @@ impl RenderSystemGraph {
         }
         if let Some(resources) = gpu.resources_mut() {
             let targets = &frame.gpu_scene.targets;
-            for mip in 1..targets.bloom_pyramid.mip_levels as usize {
-                resources.image_slot(targets.bloom_pyramid.handle, 0, targets.slots.bloom_s[mip]);
-                resources.image_slot(targets.bloom_pyramid.handle, 1, targets.slots.bloom_u[mip]);
+            for item in &targets.transient.items {
+                for (&s, &u) in item
+                    .mip_sampled_slots
+                    .iter()
+                    .zip(item.mip_storage_slots.iter())
+                    .skip(1)
+                {
+                    resources.image_slot(item.image.handle, 0, s);
+                    resources.image_slot(item.image.handle, 1, u);
+                }
             }
             frame
                 .gpu_scene
@@ -477,7 +549,7 @@ impl RenderSystemGraph {
         packet.image_copies = image_copies;
         if frame.has_swapchain {
             let t = &frame.gpu_scene.targets;
-            packet.present_blit_src = Some((t.ldr_output.handle, t.display_extent()));
+            packet.present_blit_src = Some((t.ldr_image().handle, t.display_extent()));
         }
         frame.gpu_scene.frame_bufs[slot].feedback_vt_serial =
             frame.gpu_scene.vt.registration_serial;

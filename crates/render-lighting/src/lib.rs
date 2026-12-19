@@ -1,6 +1,7 @@
 //! Lighting systems operate independently on render resources. Every lookup,
 //! filter, cull and shading kernel declares its own GPU read/write set.
 
+mod pipelines;
 mod schedule;
 pub use schedule::{add_direct_systems, add_environment_systems, add_indirect_systems};
 mod cache;
@@ -67,11 +68,79 @@ pub enum SkyLut {
     Irradiance,
     Prefilter,
 }
+impl SkyLut {
+    fn dirty_key(env: &RenderContext) -> engine_render_core::SkyLutDirtyKey {
+        let cam = &env.snapshot.camera;
+        let lights = &env.snapshot.scene.lights;
+        let key_idx = if env.snapshot.scene.primary_shadow_light_idx != u32::MAX {
+            env.snapshot.scene.primary_shadow_light_idx as usize
+        } else {
+            lights
+                .iter()
+                .position(|l| l.dir_and_type[3] == 0.0)
+                .unwrap_or(usize::MAX)
+        };
+        let primary_light_bits = lights.get(key_idx).map_or([0u32; 8], |l| {
+            [
+                l.dir_and_type[0].to_bits(),
+                l.dir_and_type[1].to_bits(),
+                l.dir_and_type[2].to_bits(),
+                l.dir_and_type[3].to_bits(),
+                l.color_and_power[0].to_bits(),
+                l.color_and_power[1].to_bits(),
+                l.color_and_power[2].to_bits(),
+                l.color_and_power[3].to_bits(),
+            ]
+        });
+        engine_render_core::SkyLutDirtyKey {
+            sun_bits: [
+                cam.sun_toward_sky.x.to_bits(),
+                cam.sun_toward_sky.y.to_bits(),
+                cam.sun_toward_sky.z.to_bits(),
+                cam.hour_of_day.to_bits(),
+            ],
+            moon_bits: [
+                cam.moon_toward_sky.x.to_bits(),
+                cam.moon_toward_sky.y.to_bits(),
+                cam.moon_toward_sky.z.to_bits(),
+                cam.wind_strength.to_bits(),
+            ],
+            cam_altitude_m: cam.world_pos.y.round() as i32,
+            primary_light_bits,
+            clouds_enabled: env.config.clouds_enabled(),
+        }
+    }
+}
+
 impl RenderSystem for SkyLut {
     fn is_enabled(&self, env: &RenderContext) -> bool {
+        let state = env.gpu_scene.features.get::<engine_render_core::SkyState>();
         match self {
             Self::Clouds => env.config.clouds_enabled(),
-            _ => true,
+            Self::Transmittance => state.as_ref().is_none_or(|s| !s.transmittance_ready()),
+            Self::MultiScatter => state.as_ref().is_none_or(|s| !s.multiscatter_ready()),
+            Self::View | Self::Irradiance => {
+                if env.config.clouds_enabled() {
+                    return true;
+                }
+                let Some(s) = state else {
+                    return true;
+                };
+                let key = Self::dirty_key(env);
+                s.dynamic_cache.lock().unwrap().last_key != Some(key)
+            }
+            Self::Prefilter => {
+                if env.config.clouds_enabled() {
+                    return true;
+                }
+                let Some(s) = state else {
+                    return true;
+                };
+                let key = Self::dirty_key(env);
+                let cache = s.dynamic_cache.lock().unwrap();
+                cache.last_key != Some(key) || cache.prefilter_remaining_bands > 0
+            }
+            Self::Aerial => true,
         }
     }
     fn record(
@@ -81,31 +150,50 @@ impl RenderSystem for SkyLut {
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         use SkyLut::*;
-        let p = &env.gpu_scene.pipelines;
+        let sky = engine_render_core::SkyState::bind_frame(env.gpu_scene, rdg, bb)?;
+        let sky_state = engine_render_core::SkyState::get(env.gpu_scene)?;
+        match self {
+            Transmittance => sky_state.mark_transmittance_baked(),
+            MultiScatter => sky_state.mark_multiscatter_baked(),
+            Prefilter => {
+                let key = Self::dirty_key(env);
+                let mut cache = sky_state.dynamic_cache.lock().unwrap();
+                if cache.last_key != Some(key) {
+                    cache.last_key = Some(key);
+                    cache.prefilter_remaining_bands =
+                        if env.config.clouds_enabled() { 4 } else { 3 };
+                } else {
+                    cache.prefilter_remaining_bands =
+                        cache.prefilter_remaining_bands.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+        let p = pipelines::LightingPipelines::get(env)?;
         let fb = env.frame_buffers();
         let (name, pipeline, output) = match self {
-            Clouds => ("CloudField", p.cloud_field, Some(bb.cloud_field)),
+            Clouds => ("CloudField", p.cloud_field, Some(sky.cloud_field)),
             Transmittance => (
                 "SkyAtmosphereTransmittanceLut",
                 p.sky_transmittance,
-                Some(bb.sky_transmittance),
+                Some(sky.transmittance),
             ),
             MultiScatter => (
                 "SkyAtmosphereMultiScatterLut",
                 p.sky_multiscatter,
-                Some(bb.sky_multiscatter),
+                Some(sky.multiscatter),
             ),
-            View => ("SkyAtmosphereViewLut", p.sky_view, Some(bb.sky_view)),
+            View => ("SkyAtmosphereViewLut", p.sky_view, Some(sky.view)),
             Aerial => (
                 "SkyAtmosphereAerialPerspectiveLut",
                 p.sky_aerial,
-                Some(bb.sky_aerial),
+                Some(sky.aerial),
             ),
             Irradiance => ("RealTimeSkyLightSHPass", p.sky_ibl_sh, None),
             Prefilter => (
                 "RealTimeSkyLightPrefilterPass",
                 p.sky_ibl_prefilter,
-                Some(bb.sky_prefilter),
+                Some(sky.prefilter),
             ),
         };
         let mut images = Vec::with_capacity(3);
@@ -119,11 +207,11 @@ impl RenderSystem for SkyLut {
             }
         };
         let transmittance_s = input(
-            bb.sky_transmittance,
+            sky.transmittance,
             matches!(self, MultiScatter | View | Aerial | Irradiance),
         );
-        let multiscatter_s = input(bb.sky_multiscatter, matches!(self, View | Aerial));
-        let skyview_s = input(bb.sky_view, matches!(self, Irradiance | Prefilter));
+        let multiscatter_s = input(sky.multiscatter, matches!(self, View | Aerial));
+        let skyview_s = input(sky.view, matches!(self, Irradiance | Prefilter));
         if matches!(self, View | Aerial) {
             env.read_clouds(bb, &mut images);
         }
@@ -134,8 +222,10 @@ impl RenderSystem for SkyLut {
             ));
         }
         let (out_slot_u, width, height, groups) = if let Some(id) = output {
+            // Persistent Sky LUTs carry state across frames (and survive dirty-skip frames),
+            // so always publish them back in ShaderReadOnlyOptimal at frame end.
+            rdg.mark_external_output_with_usage(id, RdgUsage::ShaderSampledRead);
             let usage = if matches!(self, Prefilter) {
-                rdg.mark_external_output_with_usage(id, RdgUsage::ShaderSampledRead);
                 RdgUsage::ComputeStorageReadWrite
             } else {
                 RdgUsage::ComputeStorageWrite
@@ -145,15 +235,14 @@ impl RenderSystem for SkyLut {
             let (w, h) = (image.extent.width, image.extent.height);
             (image.storage_slot, w, h, [w.div_ceil(8), h.div_ceil(8), 1])
         } else {
-            buffers.push((
-                rdg.track_buffer(env.gpu_scene.sky_sh_buf.handle),
-                RdgBufferUsage::ComputeStorageWrite,
-            ));
+            let sh_buf = rdg.track_buffer(sky.sky_sh_handle);
+            rdg.mark_external_buffer_output(sh_buf);
+            buffers.push((sh_buf, RdgBufferUsage::ComputeStorageWrite));
             (0, 64, 1, [1; 3])
         };
         let pc = SkyLutPush {
             camera_bda: fb.camera_buf.device_address,
-            sky_sh_bda: env.gpu_scene.sky_sh_buf.device_address,
+            sky_sh_bda: sky.sky_sh_bda,
             atmosphere_bda: fb.atmosphere_buf.device_address,
             transmittance_s,
             multiscatter_s,
@@ -190,13 +279,9 @@ impl RenderSystem for Gtao {
             bb.gbuf_normal,
             RdgUsage::ShaderSampledRead,
         )];
+        let p = pipelines::LightingPipelines::get(env)?;
         let (name, pipeline, in_gtao_slot, out) = match self {
-            Self::Sample => (
-                "HalfResHzbGtaoPass",
-                env.gpu_scene.pipelines.gtao,
-                0,
-                bb.gtao_raw,
-            ),
+            Self::Sample => ("HalfResHzbGtaoPass", p.gtao, 0, bb.gtao_raw),
             Self::Bilateral => {
                 images.push(RdgImageAccess::all(
                     bb.gtao_raw,
@@ -204,7 +289,7 @@ impl RenderSystem for Gtao {
                 ));
                 (
                     "HalfResGtaoBilateralBlurPass",
-                    env.gpu_scene.pipelines.gtao_blur,
+                    p.gtao_blur,
                     rdg.image_info(bb.gtao_raw).sampled_slot,
                     bb.gtao_filtered,
                 )

@@ -1755,7 +1755,6 @@ pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedCl
         name: String::new(),
         bake_surface: None,
         indices: Vec::new(),
-        plant: None,
         positions: mesh.positions.clone(),
         normals: mesh.normals.clone(),
         uvs: mesh.uvs.clone(),

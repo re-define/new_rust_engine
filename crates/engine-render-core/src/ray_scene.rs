@@ -10,7 +10,8 @@ use crate::{
 use anyhow::Result;
 use engine_assets::{AssetRegistry, MaterialKey, MeshAsset, NaniteAssemblyAsset};
 use engine_core::{AssetHandle, AssetId};
-use engine_rhi_vulkan::{GpuBuffer, MAX_FRAMES_IN_FLIGHT, VulkanDevice, mega::*, vk};
+use engine_rhi::{BufferHandle, BufferUsage, GeometryInstanceFlags, PipelineHandle};
+use engine_rhi_vulkan::{GpuBuffer, MAX_FRAMES_IN_FLIGHT, VulkanDevice, mega::*};
 use glam::Mat4;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -25,6 +26,7 @@ struct Slot {
     bindings: Option<GpuBuffer>,
     skin: Option<SkinnedBatch>,
     wind: wind::Pool,
+    wind_scratch: SharedScratchPool,
     resources: BuildResources,
 }
 #[derive(Default)]
@@ -32,6 +34,11 @@ pub struct RayScene {
     slots: [Slot; MAX_FRAMES_IN_FLIGHT],
     resident: Vec<(Vec<AssetId>, Batch)>,
     bottom: HashMap<AssetId, Blas>,
+    /// In-memory `ClusterTemplate` cache preventing repeated disk reads or re-partitioning
+    /// during dynamic wind/skin BLAS creation. Invalidated per-asset in `retire_meshes`.
+    templates: HashMap<AssetId, Arc<ClusterTemplate>>,
+    /// Per-`AssetId` read-only wind templates + NV templates shared across poses and flight slots.
+    shared_wind: HashMap<AssetId, Arc<wind::SharedWindAsset>>,
     // Empty lists memoize meshes that require per-vertex skinning.
     articulated: HashMap<AssetId, Vec<(u32, Blas)>>,
     epoch: u64,
@@ -43,13 +50,54 @@ pub struct RayScene {
     // From the actual TLAS rows, including non-casters. Shadow cutouts
     // alone cannot decide whether a surface query needs alpha testing.
     fixed_opaque: bool,
-    reads: Vec<vk::Buffer>,
+    reads: Vec<BufferHandle>,
     selected_wind: HashSet<(AssetId, u32)>,
     pub(crate) wind_stats: [u32; 4],
 }
 fn transform(model: Mat4) -> [f32; 12] {
     let cols = model.transpose().to_cols_array();
     cols[..12].try_into().unwrap()
+}
+
+/// Fast row-major 3×4 affine transform + 3×3 determinant check directly from `StaticRow::model`,
+/// avoiding per-instance `Mat4` construction, 4×4 determinant, and transpose round-trips.
+#[inline]
+fn static_row_transform(m: [[f32; 4]; 3], delta: glam::Vec3) -> Option<[f32; 12]> {
+    let [r0, r1, r2] = m;
+    let out = [
+        r0[0],
+        r0[1],
+        r0[2],
+        r0[3] + delta.x,
+        r1[0],
+        r1[1],
+        r1[2],
+        r1[3] + delta.y,
+        r2[0],
+        r2[1],
+        r2[2],
+        r2[3] + delta.z,
+    ];
+    if !out.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let det = r0[0] * (r1[1] * r2[2] - r1[2] * r2[1]) - r0[1] * (r1[0] * r2[2] - r1[2] * r2[0])
+        + r0[2] * (r1[0] * r2[1] - r1[1] * r2[0]);
+    (det.abs() >= 1e-12).then_some(out)
+}
+
+fn cached_template(
+    cache: &mut HashMap<AssetId, Arc<ClusterTemplate>>,
+    id: AssetId,
+    mesh: &MeshAsset,
+    dir: Option<&Path>,
+) -> Result<Arc<ClusterTemplate>> {
+    if let Some(existing) = cache.get(&id) {
+        return Ok(Arc::clone(existing));
+    }
+    let loaded = Arc::new(ClusterTemplate::load(mesh, dir)?);
+    cache.insert(id, Arc::clone(&loaded));
+    Ok(loaded)
 }
 // Multiple BLAS live in one immutable GPU allocation. Detach only the keys
 // that disappeared. Retire the allocation after its last live key leaves.
@@ -79,8 +127,9 @@ pub(crate) struct RayMaterial {
 pub(crate) struct RayInput<'a> {
     pub wind: crate::RayWind,
     pub dir: Option<&'a Path>,
-    pub skin: (vk::Pipeline, u64),
+    pub skin: (PipelineHandle, u64),
     pub materials: &'a dyn Fn(MaterialKey) -> RayMaterial,
+    pub workers: &'a engine_jobs::WorkerPool,
 }
 
 impl RayScene {
@@ -138,6 +187,10 @@ impl RayScene {
         }
         let dirty = |id| !self.touched.contains_key(&id);
         self.articulated.retain(|&id, _| !dirty(id));
+        self.templates.retain(|&id, _| !dirty(id));
+        for (_, shared) in self.shared_wind.extract_if(|&id, _| dirty(id)) {
+            deferred.push(retire, shared);
+        }
         for (_, resident) in self
             .resident
             .extract_if(.., |(meshes, _)| detach(&mut self.bottom, meshes, dirty))
@@ -169,6 +222,7 @@ impl RayScene {
             skin,
             materials,
             wind,
+            workers,
         } = input;
         let use_wind = wind == crate::RayWind::Near;
         let mut requests = wind::Requests::default();
@@ -347,7 +401,7 @@ impl RayScene {
                 if mesh.indices.is_empty() || mesh.positions.is_empty() {
                     continue;
                 }
-                let template = ClusterTemplate::load(&mesh, dir)?;
+                let template = cached_template(&mut self.templates, id, &mesh, dir)?;
                 template.append(&mesh, &mut input);
                 append_attributes(&template, &mesh, &mut attributes);
                 ids.push(id);
@@ -407,6 +461,10 @@ impl RayScene {
                 graph: rdg,
                 assets,
                 input: &input,
+                templates: &mut self.templates,
+                shared_assets: &mut self.shared_wind,
+                slot_resources: &mut slot.resources,
+                scratch_pool: &mut slot.wind_scratch,
                 epoch: self.epoch,
                 reads: &mut self.reads,
                 stats: &mut self.wind_stats,
@@ -468,7 +526,7 @@ impl RayScene {
                 .collect::<Vec<_>>();
             let changed = slot.skin.as_ref().is_none_or(|b| !b.matches(&poses));
             if changed {
-                slot.skin = Some(SkinnedBatch::new(d, &poses, dir)?);
+                slot.skin = Some(SkinnedBatch::new(d, &poses, dir, &mut self.templates)?);
             }
             let batch = slot.skin.as_mut().unwrap();
             batch.record(rdg, &poses, skin, changed, &mut self.reads, false)?;
@@ -482,22 +540,93 @@ impl RayScene {
             }
         }
         // Static blocks come last so they never grow the sparse motion index.
+        // Pre-resolve page metadata once, then assemble RayInstance + Binding rows
+        // directly from row-major 3×4 StaticRow matrices in parallel across workers.
+        struct StaticPageJob<'a> {
+            page: &'a crate::static_scene::StaticPage,
+            blas: Blas,
+            delta: glam::Vec3,
+            surface: Surface,
+        }
+        let mut page_jobs = Vec::new();
+        let mut static_row_total = 0usize;
         for page in blocks.pages.iter().flat_map(|p| blocks.sources(p)) {
             if let Some(&blas) = self.bottom.get(&page.mesh) {
-                let delta = page.origin - snapshot.camera.world_pos;
-                let surface = Surface {
-                    material: materials(MaterialKey::new(page.material)),
-                    tint: page.tint,
-                    casts: page.cast_shadow,
-                };
-                for row in &page.rows {
-                    let model = row.model_at(delta);
-                    if model.is_finite() && model.determinant().abs() >= 1e-12 {
-                        let pose = wind_base
-                            .filter(|_| page.wind && row.wind_offset != u32::MAX)
-                            .and_then(|base| wind_map.get(&(page.mesh, base + row.wind_offset)));
+                static_row_total += page.rows.len();
+                page_jobs.push(StaticPageJob {
+                    page,
+                    blas,
+                    delta: (page.origin - snapshot.camera.world_pos).as_vec3(),
+                    surface: Surface {
+                        material: materials(MaterialKey::new(page.material)),
+                        tint: page.tint,
+                        casts: page.cast_shadow,
+                    },
+                });
+            }
+        }
+        if static_row_total >= 512 && page_jobs.len() > 1 && workers.total_slots() > 1 {
+            let chunks = workers.try_map_chunks(&page_jobs, |chunk, _| -> Result<_> {
+                let cap: usize = chunk.iter().map(|j| j.page.rows.len()).sum();
+                let mut tlas = Vec::with_capacity(cap);
+                let mut rows = Vec::with_capacity(cap);
+                let mut needs_coverage = false;
+                let mut fixed_opaque = true;
+                let mut wind_hits = 0u32;
+                for job in chunk {
+                    let mask = 2 | u32::from(job.surface.casts);
+                    let flags = if job.surface.material.cutout {
+                        GeometryInstanceFlags::FORCE_NO_OPAQUE.as_raw() << 24
+                    } else {
+                        0
+                    };
+                    let page_coverage = job.surface.material.cutout && job.surface.casts;
+                    let page_fixed_opaque =
+                        !job.surface.material.cutout && !job.surface.material.interpreted;
+                    let use_page_wind = wind_base.filter(|_| job.page.wind);
+                    for row in &job.page.rows {
+                        if let Some(xform) = static_row_transform(row.model, job.delta) {
+                            let pose = use_page_wind
+                                .filter(|_| row.wind_offset != u32::MAX)
+                                .and_then(|base| {
+                                    wind_map.get(&(job.page.mesh, base + row.wind_offset))
+                                });
+                            wind_hits += u32::from(pose.is_some());
+                            let blas = pose.copied().unwrap_or(job.blas);
+                            needs_coverage |= page_coverage;
+                            fixed_opaque &= page_fixed_opaque;
+                            tlas.push(RayInstance {
+                                transform: xform,
+                                id_and_mask: mask << 24,
+                                flags,
+                                blas: blas.address,
+                            });
+                            rows.push(surfaces::Binding {
+                                batch: blas.data,
+                                material: job.surface.material.slot,
+                                tint: job.surface.tint,
+                            });
+                        }
+                    }
+                }
+                Ok((tlas, rows, needs_coverage, fixed_opaque, wind_hits))
+            })?;
+            for (tlas_chunk, rows_chunk, cov, fixed, hits) in chunks {
+                self.wind_stats[2] += hits;
+                instances.extend_static_chunk(tlas_chunk, rows_chunk, cov, fixed);
+            }
+        } else {
+            for job in &page_jobs {
+                let use_page_wind = wind_base.filter(|_| job.page.wind);
+                for row in &job.page.rows {
+                    if let Some(xform) = static_row_transform(row.model, job.delta) {
+                        let pose = use_page_wind
+                            .filter(|_| row.wind_offset != u32::MAX)
+                            .and_then(|base| {
+                                wind_map.get(&(job.page.mesh, base + row.wind_offset))
+                            });
                         self.wind_stats[2] += u32::from(pose.is_some());
-                        instances.emit(model, pose.copied().unwrap_or(blas), surface);
+                        instances.emit_raw(xform, pose.copied().unwrap_or(job.blas), job.surface);
                     }
                 }
             }
@@ -514,6 +643,7 @@ impl RayScene {
             let site =
                 engine_rhi_vulkan::ResourceSite::new("RayScene", "ClusterAddresses", "Graphics");
             slot.resources.declare(frame, site)?;
+            slot.wind_scratch.declare(frame, site)?;
             frame.buffer(buffer, site, false)?;
             for (_, resident) in &self.resident {
                 resident.declare(frame, site)?;
@@ -585,26 +715,37 @@ struct BindVertex {
     actor: u32,
     normal: u32,
 }
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SkinPush {
+    input: u64,
+    actors: u64,
+    matrices: u64,
+    output: u64,
+    count: u32,
+    vertex_count: u32,
+    pose_stride: u32,
+    _pad: u32,
+}
 impl SkinnedBatch {
     fn matches(&self, poses: &[Pose<'_>]) -> bool {
         self.meshes.iter().copied().eq(poses.iter().map(|p| p.id))
     }
-    fn new(d: &Arc<VulkanDevice>, items: &[Pose<'_>], dir: Option<&Path>) -> Result<Self> {
+    fn new(
+        d: &Arc<VulkanDevice>,
+        items: &[Pose<'_>],
+        dir: Option<&Path>,
+        templates: &mut HashMap<AssetId, Arc<ClusterTemplate>>,
+    ) -> Result<Self> {
         use engine_rhi_vulkan::MemoryLocation::*;
-        let mut topology = HashMap::new();
         let mut data = GeometryInput::default();
         let mut input = Vec::new();
         let mut attributes = Vec::new();
         for (actor, pose) in items.iter().enumerate() {
             let mesh = pose.mesh;
-            let t = match topology.entry(pose.id) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(ClusterTemplate::load(mesh, dir)?)
-                }
-            };
+            let t = cached_template(templates, pose.id, mesh, dir)?;
             t.append(mesh, &mut data);
-            append_attributes(t, mesh, &mut attributes);
+            append_attributes(&t, mesh, &mut attributes);
             input.extend(t.vertices.iter().map(|&v| {
                 let i = v as usize;
                 BindVertex {
@@ -617,7 +758,7 @@ impl SkinnedBatch {
                 }
             }));
         }
-        let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let storage = BufferUsage::STORAGE_BUFFER;
         let bytes = bytemuck::cast_slice(&input);
         let mut bind = GpuBuffer::new(
             d.clone(),
@@ -643,7 +784,7 @@ impl SkinnedBatch {
             "Skinned CLAS vertices",
             // Current positions, packed normals and previous-minus-current positions.
             u64::from(vertex_count) * 28,
-            storage | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+            storage | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
             GpuOnly,
         )?;
         let mut resources = BuildResources::default();
@@ -665,9 +806,9 @@ impl SkinnedBatch {
         &mut self,
         rdg: &mut GpuSystemGraph,
         items: &[Pose<'_>],
-        (pipeline, matrices): (vk::Pipeline, u64),
+        (pipeline, matrices): (PipelineHandle, u64),
         compile: bool,
-        reads: &mut Vec<vk::Buffer>,
+        reads: &mut Vec<BufferHandle>,
         wind: bool,
     ) -> Result<()> {
         let ranges: Vec<_> = items
@@ -676,13 +817,16 @@ impl SkinnedBatch {
             .collect();
         self.actors.write_mapped(0, bytemuck::cast_slice(&ranges))?;
         let out = rdg.track_buffer(self.positions.handle);
-        let pc = [
-            self.bind.device_address,
-            self.actors.device_address,
+        let pc = SkinPush {
+            input: self.bind.device_address,
+            actors: self.actors.device_address,
             matrices,
-            self.positions.device_address,
-            u64::from(self.vertex_count),
-        ];
+            output: self.positions.device_address,
+            count: self.vertex_count,
+            vertex_count: 0,
+            pose_stride: 0,
+            _pad: 0,
+        };
         let groups = self.vertex_count.div_ceil(128);
         rdg.add_system(
             if wind {
@@ -786,5 +930,31 @@ mod tests {
         assert_eq!(table, HashMap::from([(a, 3)]));
         assert!(detach(&mut table, &mut vec![a], |_| true));
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn fast_static_row_transform_matches_mat4_roundtrip() {
+        use crate::static_scene::StaticRow;
+        use glam::{DVec3, Quat, Vec3};
+        let rot = Mat4::from_scale_rotation_translation(
+            Vec3::new(1.2, 0.85, 2.1),
+            Quat::from_euler(glam::EulerRot::YXZ, 0.7, -0.3, 0.2),
+            Vec3::new(14.5, -3.25, 88.0),
+        );
+        let row = StaticRow {
+            model: crate::snapshot::mat4_to_rows3(rot),
+            bounds: [0.0; 4],
+            radius_floor: 0.0,
+            wind_offset: u32::MAX,
+        };
+        let delta = DVec3::new(-120.25, 4.5, 67.75);
+        let expected = transform(row.model_at(delta));
+        let fast = static_row_transform(row.model, delta.as_vec3()).expect("valid affine");
+        for (a, b) in expected.iter().zip(fast.iter()) {
+            assert!((a - b).abs() < 1e-6, "mismatch {a} vs {b}");
+        }
+        // Degenerate zero-scale transform must be rejected.
+        let singular = [[0.0; 4]; 3];
+        assert!(static_row_transform(singular, Vec3::ZERO).is_none());
     }
 }

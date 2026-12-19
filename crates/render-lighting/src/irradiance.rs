@@ -81,12 +81,12 @@ impl RenderSystem for IrradianceField {
             .get_custom::<FieldAtlas>()
             .context("irradiance atlas publication")?;
         if matches!(self, Self::Integrate | Self::Occlusion) {
-            atlas.finish(env, rdg, matches!(self, Self::Occlusion));
+            atlas.finish(env, rdg, matches!(self, Self::Occlusion))?;
             return Ok(());
         }
         let scene = &env.gpu_scene;
         let t = &scene.targets;
-        let pipes = &scene.pipelines;
+        let pipes = crate::pipelines::LightingPipelines::get(env)?;
         let f = env.frame_buffers();
         let mut pc = FieldPush {
             camera: f.camera_buf.device_address,

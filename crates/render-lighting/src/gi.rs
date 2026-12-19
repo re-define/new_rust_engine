@@ -210,7 +210,7 @@ impl RenderSystem for Gi12 {
         let scene = &env.gpu_scene;
         let fb = env.frame_buffers();
         let t = &scene.targets;
-        let pipes = &scene.pipelines;
+        let pipes = crate::pipelines::LightingPipelines::get(env)?;
         let tiles = [
             t.width.div_ceil(PROBE_SPACING * 8),
             t.height.div_ceil(PROBE_SPACING * 8),
@@ -369,8 +369,9 @@ impl RenderSystem for Gi12 {
                 // its radiance cap. Persistent samples stay scene-linear.
                 pc.scratch = 0;
                 if env.config.options.exposure.automatic() {
-                    buffers.push((rdg.track_buffer(scene.exposure_buf.handle), Read));
-                    pc.scratch = scene.exposure_buf.device_address;
+                    let exp = engine_render_core::ExposureState::get(scene)?;
+                    buffers.push((rdg.track_buffer(exp.buffer.handle), Read));
+                    pc.scratch = exp.buffer.device_address;
                 }
                 buffers.extend([
                     (probes.id, Read),

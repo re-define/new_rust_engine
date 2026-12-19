@@ -100,6 +100,7 @@ impl RenderThread {
                     let _scope = trace.startup().span("Startup", "RenderThread");
                     let pipeline = make_pipeline();
                     pipeline.validate()?;
+                    let transient_plan = pipeline.transient_lifetimes()?;
                     let bindless = BindlessHeap::new(Arc::clone(&device))?;
                     let deletions = Arc::new(DeferredDeletionQueue::default());
                     let cmd_pools = WorkerCommandPools::new(
@@ -114,7 +115,7 @@ impl RenderThread {
                         reconstruction,
                         dag_cache_dir,
                         &io,
-                        &workers,
+                        Some(&transient_plan),
                     )?;
                     let transfer = GpuTransferStaging::new(Arc::clone(&device))?;
                     let rhi = RhiThread::spawn(
@@ -126,7 +127,7 @@ impl RenderThread {
                     Ok((cmd_pools, gpu_scene, transfer, rhi, pipeline))
                 })();
 
-                let (cmd_pools, mut gpu_scene, mut transfer, rhi, pipeline) = match init {
+                let (cmd_pools, gpu_scene, transfer, rhi, pipeline) = match init {
                     Ok(v) => {
                         let _ = init_tx.send(Ok(v.3.gpu_profiler.clone()));
                         v
@@ -137,14 +138,24 @@ impl RenderThread {
                     }
                 };
 
-                let mut slot_in_flight_tl = [0u64; MAX_FRAMES_IN_FLIGHT];
+                let mut worker = RenderWorker {
+                    assets,
+                    workers,
+                    cmd_pools,
+                    gpu_scene,
+                    transfer,
+                    rhi,
+                    pipeline,
+                    slot_in_flight_tl: [0u64; MAX_FRAMES_IN_FLIGHT],
+                    has_swapchain,
+                };
 
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         RtMsg::Shutdown => break,
                         RtMsg::Flush { done } => {
-                            let res = rhi.flush();
-                            slot_in_flight_tl = [0; MAX_FRAMES_IN_FLIGHT];
+                            let res = worker.rhi.flush();
+                            worker.slot_in_flight_tl = [0; MAX_FRAMES_IN_FLIGHT];
                             let _ = done.send(res);
                         }
                         RtMsg::RenderFrame {
@@ -152,34 +163,21 @@ impl RenderThread {
                             config,
                             readback_rgba,
                         } => {
-                            if has_swapchain {
+                            if worker.has_swapchain {
                                 let packed = ext_clone.load(std::sync::atomic::Ordering::Acquire);
                                 let w = (packed >> 32) as u32;
                                 let h = (packed & 0xFFFF_FFFF) as u32;
                                 if w > 0 && h > 0 {
-                                    let _ = rhi.resize_swapchain([w, h]);
+                                    let _ = worker.rhi.resize_swapchain([w, h]);
                                 }
                             }
-                            let res = execute_render_frame(
-                                &assets,
-                                &workers,
-                                &cmd_pools,
-                                &mut gpu_scene,
-                                &mut transfer,
-                                &rhi,
-                                &pipeline,
-                                &mut slot_in_flight_tl,
-                                &snapshot,
-                                &config,
-                                readback_rgba,
-                                has_swapchain,
-                            );
+                            let res = worker.execute_frame(&snapshot, &config, readback_rgba);
                             // All CPU reads have ended. The RHI packet owns its upload data.
                             let _ = reply.send(res.map(|out| (out, snapshot.into_buffers())));
                         }
                     }
                 }
-                let _ = rhi.flush();
+                let _ = worker.rhi.flush();
                 let _ = device.wait_idle();
             })?;
 
@@ -284,120 +282,133 @@ impl Drop for RenderThread {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_render_frame(
-    assets: &AssetRegistry,
-    workers: &WorkerPool,
-    cmd_pools: &WorkerCommandPools,
-    gpu_scene: &mut GpuSceneCache,
-    transfer: &mut GpuTransferStaging,
-    rhi: &RhiThread,
-    pipeline: &RenderSystemGraph,
-    slot_in_flight_tl: &mut [u64; MAX_FRAMES_IN_FLIGHT],
-    snapshot: &RenderSnapshot,
-    config: &RenderConfig,
-    readback_rgba: bool,
+struct RenderWorker {
+    assets: Arc<AssetRegistry>,
+    workers: Arc<WorkerPool>,
+    cmd_pools: WorkerCommandPools,
+    gpu_scene: GpuSceneCache,
+    transfer: GpuTransferStaging,
+    rhi: RhiThread,
+    pipeline: RenderSystemGraph,
+    slot_in_flight_tl: [u64; MAX_FRAMES_IN_FLIGHT],
     has_swapchain: bool,
-) -> Result<FrameOutput> {
-    let tr = workers.trace.frame(snapshot.time.frame_id);
-    let _frame = tr.span("Frame", "Render");
-    let frame_slot = (snapshot.time.frame_id as usize) % MAX_FRAMES_IN_FLIGHT;
-    workers.set_frame_index(snapshot.time.frame_id);
+}
 
-    // 0. Wait ONLY for THIS frame slot's previous GPU execution (Frame N - MAX_FRAMES_IN_FLIGHT),
-    //    NEVER waiting for Frame N - 1 currently executing on the GPU!
-    let t_wait = Instant::now();
-    if slot_in_flight_tl[frame_slot] > 0 {
-        let _wait = tr.span("Render", "WaitGPUSlot");
-        rhi.wait_frame(slot_in_flight_tl[frame_slot])?;
-    }
-    let gpu_wait_ms = t_wait.elapsed().as_secs_f32() * 1000.0;
+impl RenderWorker {
+    fn execute_frame(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        config: &RenderConfig,
+        readback_rgba: bool,
+    ) -> Result<FrameOutput> {
+        let tr = self.workers.trace.frame(snapshot.time.frame_id);
+        let _frame = tr.span("Frame", "Render");
+        let frame_slot = (snapshot.time.frame_id as usize) % MAX_FRAMES_IN_FLIGHT;
+        self.workers.set_frame_index(snapshot.time.frame_id);
 
-    let t0 = Instant::now();
+        // 0. Wait ONLY for THIS frame slot's previous GPU execution (Frame N - MAX_FRAMES_IN_FLIGHT),
+        //    NEVER waiting for Frame N - 1 currently executing on the GPU!
+        let t_wait = Instant::now();
+        if self.slot_in_flight_tl[frame_slot] > 0 {
+            let _wait = tr.span("Render", "WaitGPUSlot");
+            self.rhi.wait_frame(self.slot_in_flight_tl[frame_slot])?;
+        }
+        let gpu_wait_ms = t_wait.elapsed().as_secs_f32() * 1000.0;
 
-    let (packet, rdg_report) = pipeline.record(RenderFrame {
-        snapshot,
-        config,
-        workers,
-        cmd_pools,
-        gpu_scene,
-        assets,
-        transfer,
-        readback_rgba,
-        has_swapchain,
-    })?;
-    let rt_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let t0 = Instant::now();
 
-    // Dispatch compiled RhiFramePacket to dedicated RHI Thread:
-    //    - Pipelined interactive/benchmark mode (`!readback_rgba`): async submit (zero GPU stall!)
-    //    - Deterministic readback mode (`readback_rgba`): synchronous GPU completion for exact RGBA8
-    let (rhi_stats, rgba) = if readback_rgba {
-        let stats = rhi.submit_and_wait(packet)?;
-        slot_in_flight_tl[frame_slot] = 0;
-        let bytes = gpu_scene.targets.readback_rgba8.read_mapped()?.to_vec();
-        (stats, Some(bytes))
-    } else {
-        let target_tl = rhi.submit_async(packet)?;
-        slot_in_flight_tl[frame_slot] = target_tl;
-        (rhi.latest_stats(), None)
-    };
+        let (packet, rdg_report) = self.pipeline.record(RenderFrame {
+            snapshot,
+            config,
+            workers: &self.workers,
+            cmd_pools: &self.cmd_pools,
+            gpu_scene: &mut self.gpu_scene,
+            assets: &self.assets,
+            transfer: &mut self.transfer,
+            readback_rgba,
+            has_swapchain: self.has_swapchain,
+        })?;
+        let rt_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
-    if tr.enabled() {
-        let b = transfer.stats.static_blocks;
-        tr.mark(
-            "Render",
-            "StaticBlocks",
-            &[
-                ("pages", b.pages.into()),
-                ("fallback", b.fallback_pages.into()),
-                ("rows", b.rows.into()),
-                ("indexed", b.indexed_rows.into()),
-                ("aggregate", b.aggregated_pages.into()),
-                ("saved", b.merged_rows_saved.into()),
-                ("warm", b.warmed_pages.into()),
-                ("switches", b.switches.into()),
-                ("reused", b.reused_rows.into()),
-                ("patched", b.patched_rows.into()),
-            ],
-        );
-        tr.mark(
-            "Render",
-            "SampleOrigins",
-            &[
-                ("rhi_frame", rhi_stats.frame_index),
-                (
-                    "feedback_frame",
-                    transfer.stats.feedback_frame_id.unwrap_or(0),
-                ),
-                ("heap_frame", gpu_scene.memory_stats().heaps_frame_id),
-            ],
-        );
-    }
-    let visibility = if readback_rgba && let Some(buffer) = &gpu_scene.targets.readback_visibility {
-        Some(
-            buffer
+        // Dispatch compiled RhiFramePacket to dedicated RHI Thread:
+        //    - Pipelined interactive/benchmark mode (`!readback_rgba`): async submit (zero GPU stall!)
+        //    - Deterministic readback mode (`readback_rgba`): synchronous GPU completion for exact RGBA8
+        let (rhi_stats, rgba) = if readback_rgba {
+            let stats = self.rhi.submit_and_wait(packet)?;
+            self.slot_in_flight_tl[frame_slot] = 0;
+            let bytes = self
+                .gpu_scene
+                .targets
+                .readback_rgba8
                 .read_mapped()?
-                .chunks_exact(8)
-                .map(|b| u64::from_ne_bytes(b.try_into().unwrap()))
-                .collect(),
-        )
-    } else {
-        None
-    };
-    Ok((
-        RenderThreadMetrics {
-            frame_id: snapshot.time.frame_id,
-            visibility,
-            rt_ms,
-            gpu_wait_ms,
-            rhi: rhi_stats,
-            rdg: rdg_report,
-            gpu_stream: transfer.stats,
-            gpu_memory: *gpu_scene.memory_stats(),
-            width: gpu_scene.targets.display_extent().width,
-            height: gpu_scene.targets.display_extent().height,
-            skeletal_foliage_entities: gpu_scene.active_skeletal_foliage_count,
-        },
-        rgba,
-    ))
+                .to_vec();
+            (stats, Some(bytes))
+        } else {
+            let target_tl = self.rhi.submit_async(packet)?;
+            self.slot_in_flight_tl[frame_slot] = target_tl;
+            (self.rhi.latest_stats(), None)
+        };
+        let gpu_scene = &self.gpu_scene;
+        let transfer = &self.transfer;
+
+        if tr.enabled() {
+            let b = transfer.stats.static_blocks;
+            tr.mark(
+                "Render",
+                "StaticBlocks",
+                &[
+                    ("pages", b.pages.into()),
+                    ("fallback", b.fallback_pages.into()),
+                    ("rows", b.rows.into()),
+                    ("indexed", b.indexed_rows.into()),
+                    ("aggregate", b.aggregated_pages.into()),
+                    ("saved", b.merged_rows_saved.into()),
+                    ("warm", b.warmed_pages.into()),
+                    ("switches", b.switches.into()),
+                    ("reused", b.reused_rows.into()),
+                    ("patched", b.patched_rows.into()),
+                ],
+            );
+            tr.mark(
+                "Render",
+                "SampleOrigins",
+                &[
+                    ("rhi_frame", rhi_stats.frame_index),
+                    (
+                        "feedback_frame",
+                        transfer.stats.feedback_frame_id.unwrap_or(0),
+                    ),
+                    ("heap_frame", gpu_scene.memory_stats().heaps_frame_id),
+                ],
+            );
+        }
+        let visibility =
+            if readback_rgba && let Some(buffer) = &gpu_scene.targets.readback_visibility {
+                Some(
+                    buffer
+                        .read_mapped()?
+                        .chunks_exact(8)
+                        .map(|b| u64::from_ne_bytes(b.try_into().unwrap()))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        Ok((
+            RenderThreadMetrics {
+                frame_id: snapshot.time.frame_id,
+                visibility,
+                rt_ms,
+                gpu_wait_ms,
+                rhi: rhi_stats,
+                rdg: rdg_report,
+                gpu_stream: self.transfer.stats,
+                gpu_memory: *gpu_scene.memory_stats(),
+                width: gpu_scene.targets.display_extent().width,
+                height: gpu_scene.targets.display_extent().height,
+                skeletal_foliage_entities: gpu_scene.active_skeletal_foliage_count,
+            },
+            rgba,
+        ))
+    }
 }

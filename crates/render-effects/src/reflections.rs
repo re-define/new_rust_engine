@@ -115,6 +115,7 @@ impl RenderSystem for Reflections {
             } else {
                 (None, None)
             };
+        let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
         let pc = Push {
             directional: directional.map_or(0, |b| b.address),
             cache: cache.map_or(0, |c| c.address),
@@ -124,11 +125,11 @@ impl RenderSystem for Reflections {
             signal: signal.address,
             tlas,
             bindings: scene.rays.bindings,
-            sky_sh: scene.sky_sh_buf.device_address,
+            sky_sh: sky.sky_sh_bda,
             lighting: rdg.image_info(bb.resolved_lighting).sampled_slot,
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
-            sky: rdg.image_info(bb.sky_prefilter).sampled_slot,
+            sky: rdg.image_info(sky.prefilter).sampled_slot,
             temporal: u32::from(
                 bb.get_custom::<SpecularSignal>()
                     .is_some_and(|s| s.temporal),
@@ -144,7 +145,7 @@ impl RenderSystem for Reflections {
         let groups = [w.div_ceil(8), h.div_ceil(8), 1];
         let mut images = vec![Image::all(bb.resolved_lighting, Access::ShaderSampledRead)];
         let mut buffers = vec![(env_specular.id, Buffer::ComputeStorageRead)];
-        let pipes = &scene.pipelines;
+        let pipes = crate::pipelines::EffectsPipelines::get(env)?;
         let (name, pipeline) = match self {
             Self::Trace => {
                 env.read_clouds(bb, &mut images);
@@ -159,10 +160,10 @@ impl RenderSystem for Reflections {
                     }
                 }
                 buffers.push((
-                    rdg.track_buffer(scene.sky_sh_buf.handle),
+                    rdg.track_buffer(sky.sky_sh_handle),
                     Buffer::ComputeStorageRead,
                 ));
-                for image in [bb.gbuf_normal, bb.gbuf_albedo, bb.sky_prefilter] {
+                for image in [bb.gbuf_normal, bb.gbuf_albedo, sky.prefilter] {
                     images.push(Image::all(image, Access::ShaderSampledRead));
                 }
                 buffers.push((signal.id, Buffer::ComputeStorageWrite));

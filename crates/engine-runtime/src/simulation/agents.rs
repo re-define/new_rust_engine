@@ -243,7 +243,9 @@ impl AgentSets {
                 if rebuild || systems.physics != was.physics {
                     self.changed.push(id);
                 }
-                self.simulation_edits.push((id, systems));
+                if rebuild || prev.is_none_or(|p| p.systems != systems) {
+                    self.simulation_edits.push((id, systems));
+                }
                 if systems.any() {
                     self.awake.push(slot);
                     if self.cells[slot].is_some() {

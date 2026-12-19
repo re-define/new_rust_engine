@@ -14,8 +14,10 @@ pub use engine_core::motion::{
     MotionAction, MotionCommand, MotionProgram, MotionSample, Playback, TraversalKind,
     TraversalMotion, TraversalPath, TraversalProbe,
 };
-pub use layered::{DashMove, LayeredMove, MixMode};
-pub use modes::{FallingMode, ModeId, MovementMode, SlidingMode, TraversalMode, WalkingMode};
+pub use layered::{DashMove, LayerFlags, LayeredMove, MixMode};
+pub use modes::{
+    FallingMode, ModeId, MoveContext, MovementMode, SlidingMode, TraversalMode, WalkingMode,
+};
 pub use mover::{
     GraphMove, GraphStep, MotionSources, MovementEvents, MoverCheckpoint, MoverComponent,
     MoverInputCmd, MoverSyncState, ProposedMove, ResolvedStep, RootMotionDelta, StepGraph,

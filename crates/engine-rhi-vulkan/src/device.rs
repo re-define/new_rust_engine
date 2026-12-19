@@ -1,6 +1,11 @@
+use crate::commands::VulkanImmediateEncoder;
 use crate::memory::DeviceMemory;
 use anyhow::{Context, Result, bail, ensure};
-use ash::vk;
+use ash::vk::{self, Handle};
+use engine_rhi::{
+    DeviceCapabilities, ExtensionRequest, NativeDeviceProbe, RayTracingBackend,
+    RayTracingCapabilities,
+};
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, Mutex, atomic::AtomicU64};
 
@@ -15,19 +20,10 @@ pub struct QueueFamilyIndices {
     pub has_dedicated_transfer: bool,
 }
 
-/// Optional device bootstrap for external compute providers. The returned
-/// strings are owned by the caller through vkCreateInstance/vkCreateDevice.
-pub trait ExtensionRequest {
-    fn instance_extensions(&mut self) -> Result<Vec<CString>> {
-        Ok(Vec::new())
-    }
-    fn device_extensions(
-        &mut self,
-        _instance: &ash::Instance,
-        _gpu: vk::PhysicalDevice,
-    ) -> Result<Vec<CString>> {
-        Ok(Vec::new())
-    }
+fn has_extension(available: &[vk::ExtensionProperties], name: &CStr) -> bool {
+    available
+        .iter()
+        .any(|v| v.extension_name_as_c_str().is_ok_and(|s| s == name))
 }
 
 fn append_extensions(
@@ -37,9 +33,7 @@ fn append_extensions(
 ) -> Result<()> {
     for requested in extra {
         ensure!(
-            available.iter().any(|v| v
-                .extension_name_as_c_str()
-                .is_ok_and(|s| s == requested.as_c_str())),
+            has_extension(available, requested.as_c_str()),
             "Vulkan extension unavailable: {}",
             requested.to_string_lossy()
         );
@@ -57,40 +51,66 @@ fn append_extensions(
 pub struct VulkanDevice {
     pub trace: engine_core::trace::Trace,
     pub validation: crate::ResourceValidation,
-    pub mega: Option<crate::mega::MegaDevice>,
-    pub entry: ash::Entry,
-    pub instance: ash::Instance,
-    pub physical_device: vk::PhysicalDevice,
+    pub(crate) mega: Option<crate::mega::MegaDevice>,
+    pub(crate) entry: ash::Entry,
+    pub(crate) instance: ash::Instance,
+    pub(crate) physical_device: vk::PhysicalDevice,
     pub device_name: String,
-    pub device: ash::Device,
+    pub(crate) device: ash::Device,
     pub queues: QueueFamilyIndices,
-    pub graphics_queue: vk::Queue,
-    pub compute_queue: vk::Queue,
-    pub transfer_queue: vk::Queue,
+    pub(crate) graphics_queue: vk::Queue,
+    pub(crate) compute_queue: vk::Queue,
+    pub(crate) transfer_queue: vk::Queue,
     /// Dedicated mutex per hardware queue (primarily owned by RHI Thread, safe for init uploads).
-    pub graphics_queue_lock: Mutex<()>,
-    pub compute_queue_lock: Mutex<()>,
-    pub transfer_queue_lock: Mutex<()>,
+    pub(crate) graphics_queue_lock: Mutex<()>,
+    pub(crate) compute_queue_lock: Mutex<()>,
+    pub(crate) transfer_queue_lock: Mutex<()>,
     pub(crate) memory: DeviceMemory,
-    pub graphics_timeline: vk::Semaphore,
-    pub compute_timeline: vk::Semaphore,
-    pub transfer_timeline: vk::Semaphore,
+    pub(crate) graphics_timeline: vk::Semaphore,
+    pub(crate) compute_timeline: vk::Semaphore,
+    pub(crate) transfer_timeline: vk::Semaphore,
     pub graphics_timeline_value: AtomicU64,
     pub compute_timeline_value: AtomicU64,
     pub transfer_timeline_value: AtomicU64,
-    pub surface_enabled: bool,
     /// `VK_EXT_mesh_shader` extension loader (`vkCmdDrawMeshTasksIndirectEXT`), enabled natively on RTX/RDNA2+.
-    pub mesh_shader_fn: Option<ash::ext::mesh_shader::Device>,
+    pub(crate) mesh_shader_fn: Option<ash::ext::mesh_shader::Device>,
     pub supports_mesh_shader: bool,
+    pub supports_task_shader: bool,
     pub supports_int64_atomics: bool,
     pub supports_bc_compression: bool,
     pub(crate) host_query_reset: bool,
 }
 
+impl RayTracingBackend for VulkanDevice {
+    fn ray_tracing_capabilities(&self) -> RayTracingCapabilities {
+        match &self.mega {
+            Some(m) => RayTracingCapabilities {
+                ray_query: true,
+                acceleration_structure: true,
+                cluster_acceleration: true,
+                max_cluster_triangles: m.max_triangles,
+                max_cluster_vertices: m.max_vertices,
+            },
+            None => RayTracingCapabilities::default(),
+        }
+    }
+}
+
 impl VulkanDevice {
+    pub fn capabilities(&self) -> DeviceCapabilities {
+        DeviceCapabilities {
+            mesh_shader: self.supports_mesh_shader,
+            task_shader: self.supports_task_shader,
+            int64_atomics: self.supports_int64_atomics,
+            bc_compression: self.supports_bc_compression,
+            ray_tracing: self.ray_tracing_capabilities(),
+        }
+    }
+
     pub fn new(enable_surface: bool) -> Result<Arc<Self>> {
         Self::with_diagnostics(enable_surface, Default::default(), Default::default())
     }
+
     pub fn with_diagnostics(
         enable_surface: bool,
         trace: engine_core::trace::Trace,
@@ -105,8 +125,10 @@ impl VulkanDevice {
         validation: crate::ResourceValidation,
         mut request: Option<&mut dyn ExtensionRequest>,
     ) -> Result<Arc<Self>> {
-        // SAFETY: Dynamically loads system Vulkan loader (`vulkan-1.dll` / `libvulkan.so`).
+        // SAFETY: Dynamically loads system Vulkan loader (`vulkan-1.dll` / `libvulkan.so` / `libMoltenVK.dylib`).
         let entry = unsafe { ash::Entry::load() }.context("load Vulkan loader via ash")?;
+        let available_instance_exts =
+            unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
 
         let app_name = CString::new("NewRustEngine")?;
         let engine_name = CString::new("NewRustEngine")?;
@@ -118,19 +140,63 @@ impl VulkanDevice {
             .api_version(vk::API_VERSION_1_3);
 
         let mut instance_exts: Vec<*const i8> = Vec::new();
+        #[allow(unused_mut)]
+        let mut instance_flags = vk::InstanceCreateFlags::empty();
+
         if enable_surface {
             instance_exts.push(ash::khr::surface::NAME.as_ptr());
             #[cfg(target_os = "windows")]
             instance_exts.push(ash::khr::win32_surface::NAME.as_ptr());
+
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "netbsd",
+                target_os = "openbsd"
+            ))]
+            {
+                for candidate in [
+                    ash::khr::wayland_surface::NAME,
+                    ash::khr::xcb_surface::NAME,
+                    ash::khr::xlib_surface::NAME,
+                ] {
+                    if has_extension(&available_instance_exts, candidate) {
+                        instance_exts.push(candidate.as_ptr());
+                    }
+                }
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                if has_extension(&available_instance_exts, ash::ext::metal_surface::NAME) {
+                    instance_exts.push(ash::ext::metal_surface::NAME.as_ptr());
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if has_extension(
+                &available_instance_exts,
+                ash::khr::portability_enumeration::NAME,
+            ) {
+                instance_exts.push(ash::khr::portability_enumeration::NAME.as_ptr());
+                instance_flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+            }
         }
 
         let extra_instance;
         if let Some(req) = request.as_deref_mut() {
             extra_instance = req.instance_extensions()?;
-            let available = unsafe { entry.enumerate_instance_extension_properties(None) }?;
-            append_extensions(&mut instance_exts, &extra_instance, &available)?;
+            append_extensions(
+                &mut instance_exts,
+                &extra_instance,
+                &available_instance_exts,
+            )?;
         }
         let create_info = vk::InstanceCreateInfo::default()
+            .flags(instance_flags)
             .application_info(&app_info)
             .enabled_extension_names(&instance_exts);
 
@@ -226,16 +292,15 @@ impl VulkanDevice {
         let available_exts =
             unsafe { instance.enumerate_device_extension_properties(physical_device) }
                 .unwrap_or_default();
-        let has_mesh_shader_ext = available_exts.iter().any(|ext| {
-            let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
-            name == ash::ext::mesh_shader::NAME
-        });
+        let has_mesh_shader_ext = has_extension(&available_exts, ash::ext::mesh_shader::NAME);
         let mut mesh_shader_supported = false;
+        let mut task_shader_supported = false;
         if has_mesh_shader_ext {
             let mut ms_query = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
             let mut feat_query = vk::PhysicalDeviceFeatures2::default().push_next(&mut ms_query);
             unsafe { instance.get_physical_device_features2(physical_device, &mut feat_query) };
             mesh_shader_supported = ms_query.mesh_shader == vk::TRUE;
+            task_shader_supported = mesh_shader_supported && ms_query.task_shader == vk::TRUE;
         }
         let mut v12_query = vk::PhysicalDeviceVulkan12Features::default();
         let mut feat12_query = vk::PhysicalDeviceFeatures2::default().push_next(&mut v12_query);
@@ -251,6 +316,12 @@ impl VulkanDevice {
         }
         if mesh_shader_supported {
             device_exts.push(ash::ext::mesh_shader::NAME.as_ptr());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if has_extension(&available_exts, ash::khr::portability_subset::NAME) {
+                device_exts.push(ash::khr::portability_subset::NAME.as_ptr());
+            }
         }
 
         let mut nv = crate::mega::Features::new();
@@ -300,7 +371,7 @@ impl VulkanDevice {
 
         let mut mesh_shader_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
             .mesh_shader(true)
-            .task_shader(false);
+            .task_shader(task_shader_supported);
 
         let mut features2 = vk::PhysicalDeviceFeatures2::default()
             .features(features10)
@@ -319,19 +390,20 @@ impl VulkanDevice {
         }
         let extra_device;
         if let Some(req) = request {
-            extra_device =
-                match req
-                    .device_extensions(&instance, physical_device)
-                    .and_then(|names| {
-                        append_extensions(&mut device_exts, &names, &available_exts)?;
-                        Ok(names)
-                    }) {
-                    Ok(names) => names,
-                    Err(err) => {
-                        unsafe { instance.destroy_instance(None) };
-                        return Err(err);
-                    }
-                };
+            let probe = NativeDeviceProbe::Vulkan {
+                instance_raw: instance.handle().as_raw(),
+                physical_device_raw: physical_device.as_raw(),
+            };
+            extra_device = match req.device_extensions(probe).and_then(|names| {
+                append_extensions(&mut device_exts, &names, &available_exts)?;
+                Ok(names)
+            }) {
+                Ok(names) => names,
+                Err(err) => {
+                    unsafe { instance.destroy_instance(None) };
+                    return Err(err);
+                }
+            };
         } else {
             extra_device = Vec::new();
         }
@@ -395,9 +467,9 @@ impl VulkanDevice {
             graphics_timeline_value: AtomicU64::new(0),
             compute_timeline_value: AtomicU64::new(0),
             transfer_timeline_value: AtomicU64::new(0),
-            surface_enabled: enable_surface,
             mesh_shader_fn,
             supports_mesh_shader: mesh_shader_supported,
+            supports_task_shader: task_shader_supported,
             supports_int64_atomics,
             supports_bc_compression,
             host_query_reset,
@@ -411,14 +483,7 @@ impl VulkanDevice {
         }?)
     }
 
-    pub fn completed_transfer_timeline(&self) -> Result<u64> {
-        Ok(unsafe {
-            self.device
-                .get_semaphore_counter_value(self.transfer_timeline)
-        }?)
-    }
-
-    pub fn wait_timeline(&self, semaphore: vk::Semaphore, value: u64) -> Result<()> {
+    pub(crate) fn wait_timeline(&self, semaphore: vk::Semaphore, value: u64) -> Result<()> {
         if value == 0 {
             return Ok(());
         }
@@ -441,7 +506,7 @@ impl VulkanDevice {
     }
 
     /// Create a SPIR-V shader module from compiled u32 words.
-    pub fn create_shader_module(&self, spv_bytes: &[u8]) -> Result<vk::ShaderModule> {
+    pub(crate) fn create_shader_module(&self, spv_bytes: &[u8]) -> Result<vk::ShaderModule> {
         if !spv_bytes.len().is_multiple_of(4) || spv_bytes.is_empty() {
             bail!(
                 "SPIR-V byte length {} must be non-empty multiple of 4",
@@ -454,22 +519,39 @@ impl VulkanDevice {
         Ok(unsafe { self.device.create_shader_module(&info, None) }?)
     }
 
-    /// Synchronous initialization must not signal frame timelines. The RHI may
-    /// have reserved an earlier frame value whose packet is still being recorded.
-    pub fn immediate_submit(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
-        self.submit_and_wait(
-            self.queues.graphics,
-            self.graphics_queue,
-            &self.graphics_queue_lock,
-            record,
-        )
+    /// Synchronous initialization submission using the backend-agnostic `VulkanImmediateEncoder`.
+    /// Must not signal frame timelines because RHI may have reserved earlier values.
+    pub fn immediate_submit(&self, record: impl FnOnce(&VulkanImmediateEncoder<'_>)) -> Result<()> {
+        self.immediate_submit_raw(|cmd| {
+            let encoder = VulkanImmediateEncoder::new(&self.device, cmd);
+            record(&encoder);
+        })
     }
 
-    pub fn immediate_transfer_submit(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
+    /// Synchronous DMA transfer submission using the backend-agnostic `VulkanImmediateEncoder`.
+    pub fn immediate_transfer_submit(
+        &self,
+        record: impl FnOnce(&VulkanImmediateEncoder<'_>),
+    ) -> Result<()> {
         self.submit_and_wait(
             self.queues.transfer,
             self.transfer_queue,
             self.transfer_lock(),
+            |cmd| {
+                let encoder = VulkanImmediateEncoder::new(&self.device, cmd);
+                record(&encoder);
+            },
+        )
+    }
+
+    pub(crate) fn immediate_submit_raw(
+        &self,
+        record: impl FnOnce(vk::CommandBuffer),
+    ) -> Result<()> {
+        self.submit_and_wait(
+            self.queues.graphics,
+            self.graphics_queue,
+            &self.graphics_queue_lock,
             record,
         )
     }

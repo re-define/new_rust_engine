@@ -369,7 +369,6 @@ impl Chooser {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &self,
         route: &mut Route,

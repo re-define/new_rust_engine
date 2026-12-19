@@ -1,8 +1,9 @@
 //! VK_NV_cluster_acceleration_structure revision 4. ash 0.38 predates the NV
 //! commands. Only this module mirrors the additional Vulkan ABI.
-use crate::{GpuBuffer, VulkanDevice, vk};
-use crate::{MemoryClass, MemoryLocation};
+use crate::convert::vk_buffer;
+use crate::{BufferUsage, GpuBuffer, MemoryClass, MemoryLocation, VulkanDevice};
 use anyhow::{Context, Result, ensure};
+use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use std::{
     ffi::{CStr, c_void},
@@ -290,8 +291,7 @@ fn storage(d: &Arc<VulkanDevice>, bytes: u64, name: &str, alignment: u64) -> Res
         MemoryClass::RayTracing,
         name,
         bytes + alignment,
-        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
-            | vk::BufferUsageFlags::STORAGE_BUFFER,
+        BufferUsage::ACCELERATION_STRUCTURE_STORAGE | BufferUsage::STORAGE_BUFFER,
         MemoryLocation::GpuOnly,
     )
 }
@@ -301,9 +301,9 @@ fn upload<T: Pod>(d: &Arc<VulkanDevice>, name: &str, items: &[T]) -> Result<GpuB
         MemoryClass::RayTracing,
         name,
         std::mem::size_of_val(items) as u64,
-        vk::BufferUsageFlags::STORAGE_BUFFER
-            | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
-            | vk::BufferUsageFlags::INDIRECT_BUFFER,
+        BufferUsage::STORAGE_BUFFER
+            | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY
+            | BufferUsage::INDIRECT_BUFFER,
         MemoryLocation::CpuToGpu,
     )?;
     b.write_mapped(0, bytemuck::cast_slice(items))?;
@@ -472,6 +472,9 @@ impl BuildResources {
         }
         Ok(())
     }
+    pub fn keep_buffer(&mut self, b: GpuBuffer) {
+        self.0.push(b);
+    }
     fn keep(&mut self, b: GpuBuffer) -> u64 {
         let address = b.device_address;
         self.0.push(b);
@@ -501,6 +504,27 @@ impl BuildResources {
         data: &GeometryInput,
         animated: Option<&GpuBuffer>,
     ) -> Result<(ResidentClusters, [AccelerationBuild; 3])> {
+        self.compile_inner(d, data, animated, true)
+    }
+
+    /// Compile cluster acceleration structures from pre-validated `ClusterTemplate`
+    /// data, skipping redundant hot-path byte-by-byte index verification.
+    pub fn compile_trusted(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        data: &GeometryInput,
+        animated: Option<&GpuBuffer>,
+    ) -> Result<(ResidentClusters, [AccelerationBuild; 3])> {
+        self.compile_inner(d, data, animated, false)
+    }
+
+    fn compile_inner(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        data: &GeometryInput,
+        animated: Option<&GpuBuffer>,
+        validate_indices: bool,
+    ) -> Result<(ResidentClusters, [AccelerationBuild; 3])> {
         let ext = d.mega.as_ref().context("Mega Geometry unavailable")?;
         let count = u32::try_from(data.clusters.len())?;
         ensure!(
@@ -517,22 +541,30 @@ impl BuildResources {
             total_tri: 0,
             total_vert: 0,
         };
+        let max_v = ext.max_vertices.min(256);
+        let max_t = ext.max_triangles.min(511);
         for r in &data.clusters {
             ensure!(
-                (1..=ext.max_vertices.min(256)).contains(&r.vertices)
-                    && (1..=ext.max_triangles.min(511)).contains(&r.triangles),
+                (1..=max_v).contains(&r.vertices) && (1..=max_t).contains(&r.triangles),
                 "invalid cluster size"
             );
-            let begin = r.first_index as usize;
-            let indices = data
-                .indices
-                .get(begin..begin + r.triangles as usize * 3)
-                .context("invalid cluster indices")?;
-            ensure!(
-                indices.iter().all(|&i| u32::from(i) < r.vertices)
-                    && r.first_vertex as usize + r.vertices as usize <= data.positions.len(),
-                "invalid local vertex"
-            );
+            if validate_indices {
+                let begin = r.first_index as usize;
+                let indices = data
+                    .indices
+                    .get(begin..begin + r.triangles as usize * 3)
+                    .context("invalid cluster indices")?;
+                ensure!(
+                    indices.iter().all(|&i| u32::from(i) < r.vertices)
+                        && r.first_vertex as usize + r.vertices as usize <= data.positions.len(),
+                    "invalid local vertex"
+                );
+            } else {
+                debug_assert!(
+                    (r.first_index as usize + r.triangles as usize * 3) <= data.indices.len()
+                        && (r.first_vertex as usize + r.vertices as usize) <= data.positions.len()
+                );
+            }
             templates.max_tri = templates.max_tri.max(r.triangles);
             templates.max_vert = templates.max_vert.max(r.vertices);
             templates.total_tri = templates
@@ -678,6 +710,396 @@ impl BuildResources {
     }
 }
 
+/// Growable per-slot `GpuOnly` scratch buffer shared across sequential cluster AS builds.
+#[derive(Default)]
+pub struct SharedScratchPool {
+    buffer: Option<GpuBuffer>,
+    capacity: u64,
+}
+
+impl SharedScratchPool {
+    /// Ensure at least `bytes` of scratch capacity, retiring any replaced buffer into `retire`.
+    pub fn ensure(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        bytes: u64,
+        retire: &mut BuildResources,
+    ) -> Result<u64> {
+        let ext = d.mega.as_ref().context("Mega Geometry unavailable")?;
+        let needed = bytes.max(ext.scratch_alignment);
+        if self.buffer.is_none() || self.capacity < needed {
+            let alloc_bytes = needed.next_power_of_two().max(1 << 20);
+            let next = storage(
+                d,
+                alloc_bytes,
+                "SharedClusterScratch",
+                ext.scratch_alignment,
+            )?;
+            if let Some(old) = self.buffer.replace(next) {
+                retire.keep_buffer(old);
+            }
+            self.capacity = alloc_bytes;
+        }
+        Ok(align(
+            self.buffer.as_ref().unwrap().device_address,
+            ext.scratch_alignment,
+        ))
+    }
+
+    pub fn declare(
+        &self,
+        frame: &mut crate::ResourceFrame,
+        site: crate::ResourceSite,
+    ) -> Result<()> {
+        if let Some(buf) = &self.buffer {
+            frame.buffer(buf.handle, site, true)?;
+        }
+        Ok(())
+    }
+}
+
+/// Asset-level NV cluster templates compiled once per `AssetId` (`op = 3`) and shared
+/// across all deformed poses and flight slots.
+pub struct SharedClusterTemplate {
+    templates: GpuBuffer,
+    pub indices: GpuBuffer,
+    ranges: Vec<ClusterRange>,
+    template_base: u64,
+    template_stride: u64,
+    instance_stride: u64,
+    blas_bytes: u64,
+    max_tri: u32,
+    max_vert: u32,
+    total_tri: u32,
+    total_vert: u32,
+    pub vertex_count: u32,
+    pub cluster_count: u32,
+}
+
+/// Per-slot multi-pose CLAS+BLAS allocation instantiated from one `SharedClusterTemplate`.
+pub struct SharedClusterInstances {
+    storage: GpuBuffer,
+    control: GpuBuffer,
+    pub bottom_addresses: Vec<u64>,
+    pub scratch_bytes: u64,
+    cluster_count: u32,
+    max_tri: u32,
+    max_vert: u32,
+    per_pose_tri: u32,
+    per_pose_vert: u32,
+    capacity: u32,
+    inst_src: u64,
+    inst_dst: u64,
+    blas_src: u64,
+    blas_dst: u64,
+}
+
+impl SharedClusterTemplate {
+    /// Compile a single asset's NV cluster templates once from pre-validated `ClusterTemplate` data.
+    pub fn compile(
+        d: &Arc<VulkanDevice>,
+        slot_resources: &mut BuildResources,
+        scratch_pool: &mut SharedScratchPool,
+        ranges: &[ClusterRange],
+        positions: &[[f32; 3]],
+        indices_bytes: &[u8],
+    ) -> Result<(Self, AccelerationBuild)> {
+        let ext = d.mega.as_ref().context("Mega Geometry unavailable")?;
+        let count = u32::try_from(ranges.len())?;
+        ensure!(count > 0, "empty shared cluster template");
+        let max_v = ext.max_vertices.min(256);
+        let max_t = ext.max_triangles.min(511);
+        let mut limits = Limits {
+            op: 3,
+            count,
+            max_tri: 0,
+            max_vert: 0,
+            total_tri: 0,
+            total_vert: 0,
+        };
+        for r in ranges {
+            ensure!(
+                (1..=max_v).contains(&r.vertices) && (1..=max_t).contains(&r.triangles),
+                "invalid cluster size"
+            );
+            debug_assert!(
+                (r.first_index as usize + r.triangles as usize * 3) <= indices_bytes.len()
+                    && (r.first_vertex as usize + r.vertices as usize) <= positions.len()
+            );
+            limits.max_tri = limits.max_tri.max(r.triangles);
+            limits.max_vert = limits.max_vert.max(r.vertices);
+            limits.total_tri = limits
+                .total_tri
+                .checked_add(r.triangles)
+                .context("too many triangles")?;
+            limits.total_vert = limits
+                .total_vert
+                .checked_add(r.vertices)
+                .context("too many vertices")?;
+        }
+        let a = ext.alignment;
+        let inst_limits = Limits { op: 4, ..limits };
+        let blas_limits = Limits {
+            op: 1,
+            count: 1,
+            max_tri: count,
+            total_tri: count,
+            max_vert: 0,
+            total_vert: 0,
+        };
+        let template_stride = align(limits.single().sizes(d).acceleration_structure_size, a);
+        let instance_stride = align(inst_limits.single().sizes(d).acceleration_structure_size, a);
+        let blas_bytes = align(blas_limits.single().sizes(d).acceleration_structure_size, a);
+        ensure!(
+            template_stride > 0 && instance_stride > 0 && blas_bytes > 0,
+            "driver returned empty shared cluster sizes"
+        );
+        let scratch_bytes = limits.sizes(d).build_scratch_size;
+        let scratch = scratch_pool.ensure(d, scratch_bytes, slot_resources)?;
+
+        let templates = storage(
+            d,
+            template_stride * u64::from(count),
+            "SharedAssetClusterTemplates",
+            a,
+        )?;
+        let template_base = align(templates.device_address, a);
+        let indices = upload(d, "SharedAssetTemplateIndices", indices_bytes)?;
+        let bind_positions = slot_resources.keep(upload(d, "SharedAssetBindPositions", positions)?);
+
+        let mut dst = Vec::with_capacity(ranges.len());
+        let mut src = Vec::with_capacity(ranges.len());
+        for (id, r) in ranges.iter().enumerate() {
+            let template_addr = template_base + template_stride * id as u64;
+            dst.push(template_addr);
+            src.push(Template {
+                id: id as u32,
+                counts: r.triangles | (r.vertices << 9) | (1 << 24) | (1 << 28),
+                geometry: 4 << 29,
+                index_stride: 1,
+                vertex_stride: 12,
+                indices: indices.device_address + u64::from(r.first_index),
+                vertices: bind_positions + u64::from(r.first_vertex) * 12,
+                ..Template::zeroed()
+            });
+        }
+        let dst_buf = slot_resources.keep(upload(d, "SharedAssetTemplateDst", &dst)?);
+        let compile_cmd = slot_resources.command(d, limits, &src, dst_buf, scratch)?;
+
+        Ok((
+            Self {
+                templates,
+                indices,
+                ranges: ranges.to_vec(),
+                template_base,
+                template_stride,
+                instance_stride,
+                blas_bytes,
+                max_tri: limits.max_tri,
+                max_vert: limits.max_vert,
+                total_tri: limits.total_tri,
+                total_vert: limits.total_vert,
+                vertex_count: u32::try_from(positions.len())?,
+                cluster_count: count,
+            },
+            compile_cmd,
+        ))
+    }
+
+    /// Instantiate `capacity` pose BLASes from this already-compiled NV template into one
+    /// `GpuOnly` CLAS+BLAS buffer and one packed `CpuToGpu` control buffer (zero `op=3` compile).
+    pub fn instantiate(
+        &self,
+        d: &Arc<VulkanDevice>,
+        capacity: usize,
+        positions_base: u64,
+        pose_stride_bytes: u64,
+    ) -> Result<SharedClusterInstances> {
+        let ext = d.mega.as_ref().context("Mega Geometry unavailable")?;
+        ensure!(capacity > 0, "empty shared cluster instantiation");
+        let a = ext.alignment;
+        let cap_u32 = u32::try_from(capacity)?;
+        let total_clusters = self
+            .cluster_count
+            .checked_mul(cap_u32)
+            .context("cluster count overflow")?;
+
+        let inst_limits = Limits {
+            op: 4,
+            count: total_clusters,
+            max_tri: self.max_tri,
+            max_vert: self.max_vert,
+            total_tri: self
+                .total_tri
+                .checked_mul(cap_u32)
+                .context("triangle count overflow")?,
+            total_vert: self
+                .total_vert
+                .checked_mul(cap_u32)
+                .context("vertex count overflow")?,
+        };
+        let blas_limits = Limits {
+            op: 1,
+            count: cap_u32,
+            max_tri: self.cluster_count,
+            total_tri: total_clusters,
+            max_vert: 0,
+            total_vert: 0,
+        };
+        let scratch_bytes = inst_limits
+            .sizes(d)
+            .build_scratch_size
+            .max(blas_limits.sizes(d).build_scratch_size);
+
+        let clas_region_bytes = self.instance_stride * u64::from(total_clusters);
+        let blas_region_bytes = self.blas_bytes * u64::from(cap_u32);
+        let storage = storage(
+            d,
+            clas_region_bytes + blas_region_bytes,
+            "SharedPoseClusterGeometry",
+            a,
+        )?;
+        let base = align(storage.device_address, a);
+
+        let mut bottom_addresses = Vec::with_capacity(capacity);
+        for pose in 0..capacity {
+            bottom_addresses.push(base + clas_region_bytes + self.blas_bytes * pose as u64);
+        }
+
+        // Pack [clas_dst_addrs | blas_dst_addrs | Instantiate[total_clusters] | Bottom[capacity]]
+        // into one single CpuToGpu buffer to minimize Vulkan allocation count.
+        let addr_count = total_clusters as usize + capacity;
+        let addrs_bytes = addr_count * size_of::<u64>();
+        let inst_offset = align(addrs_bytes as u64, 16) as usize;
+        let inst_bytes = total_clusters as usize * size_of::<Instantiate>();
+        let blas_offset = align((inst_offset + inst_bytes) as u64, 16) as usize;
+        let blas_bytes_ctrl = capacity * size_of::<Bottom>();
+        let total_ctrl = blas_offset + blas_bytes_ctrl;
+
+        let mut control = GpuBuffer::new(
+            d.clone(),
+            MemoryClass::RayTracing,
+            "SharedPoseClusterControl",
+            total_ctrl as u64,
+            BufferUsage::STORAGE_BUFFER
+                | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY
+                | BufferUsage::INDIRECT_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
+
+        let mut addrs = Vec::with_capacity(addr_count);
+        addrs.extend((0..u64::from(total_clusters)).map(|i| base + i * self.instance_stride));
+        addrs.extend_from_slice(&bottom_addresses);
+
+        let mut insts = Vec::with_capacity(total_clusters as usize);
+        for pose in 0..capacity {
+            let pose_verts = positions_base + pose as u64 * pose_stride_bytes;
+            for (c, r) in self.ranges.iter().enumerate() {
+                insts.push(Instantiate {
+                    id: 0,
+                    geometry: 0,
+                    template: self.template_base + self.template_stride * c as u64,
+                    vertices: pose_verts + u64::from(r.first_vertex) * 12,
+                    stride: 12,
+                });
+            }
+        }
+
+        let ctrl_base = control.device_address;
+        let inst_dst = ctrl_base;
+        let blas_dst = ctrl_base + u64::from(total_clusters) * 8;
+        let mut blases = Vec::with_capacity(capacity);
+        for pose in 0..capacity {
+            blases.push(Bottom {
+                count: self.cluster_count,
+                stride: 8,
+                clusters: inst_dst + u64::from(self.cluster_count) * pose as u64 * 8,
+            });
+        }
+
+        control.write_mapped(0, bytemuck::cast_slice(&addrs))?;
+        control.write_mapped(inst_offset, bytemuck::cast_slice(&insts))?;
+        control.write_mapped(blas_offset, bytemuck::cast_slice(&blases))?;
+
+        Ok(SharedClusterInstances {
+            storage,
+            control,
+            bottom_addresses,
+            scratch_bytes,
+            cluster_count: self.cluster_count,
+            max_tri: self.max_tri,
+            max_vert: self.max_vert,
+            per_pose_tri: self.total_tri,
+            per_pose_vert: self.total_vert,
+            capacity: cap_u32,
+            inst_src: ctrl_base + inst_offset as u64,
+            inst_dst,
+            blas_src: ctrl_base + blas_offset as u64,
+            blas_dst,
+        })
+    }
+
+    pub fn declare(
+        &self,
+        frame: &mut crate::ResourceFrame,
+        site: crate::ResourceSite,
+        written: bool,
+    ) -> Result<()> {
+        frame.buffer(self.templates.handle, site, written)?;
+        frame.buffer(self.indices.handle, site, false)
+    }
+}
+
+impl SharedClusterInstances {
+    /// Produce `[instantiate_clas, build_blas]` commands for `active_poses` (`1..=capacity`)
+    /// bound to the current slot scratch address.
+    pub fn commands(&self, scratch: u64, active_poses: u32) -> [AccelerationBuild; 2] {
+        let count_poses = active_poses.clamp(1, self.capacity);
+        let active_clusters = self.cluster_count * count_poses;
+        let inst_limits = Limits {
+            op: 4,
+            count: active_clusters,
+            max_tri: self.max_tri,
+            max_vert: self.max_vert,
+            total_tri: self.per_pose_tri * count_poses,
+            total_vert: self.per_pose_vert * count_poses,
+        };
+        let blas_limits = Limits {
+            op: 1,
+            count: count_poses,
+            max_tri: self.cluster_count,
+            total_tri: active_clusters,
+            max_vert: 0,
+            total_vert: 0,
+        };
+        [
+            AccelerationBuild(Build::Clusters(NvBuild {
+                limits: inst_limits,
+                src: self.inst_src,
+                stride: size_of::<Instantiate>() as u64,
+                dst: self.inst_dst,
+                scratch,
+            })),
+            AccelerationBuild(Build::Clusters(NvBuild {
+                limits: blas_limits,
+                src: self.blas_src,
+                stride: size_of::<Bottom>() as u64,
+                dst: self.blas_dst,
+                scratch,
+            })),
+        ]
+    }
+
+    pub fn declare(
+        &self,
+        frame: &mut crate::ResourceFrame,
+        site: crate::ResourceSite,
+    ) -> Result<()> {
+        frame.buffer(self.storage.handle, site, true)?;
+        frame.buffer(self.control.handle, site, true)
+    }
+}
+
 fn instance_geometry(address: u64) -> vk::AccelerationStructureGeometryKHR<'static> {
     let data = vk::AccelerationStructureGeometryInstancesDataKHR::default().data(
         vk::DeviceOrHostAddressConstKHR {
@@ -731,7 +1153,7 @@ impl RayTopLevel {
                 MemoryClass::RayTracing,
                 "TLAS instances",
                 (capacity * size_of::<RayInstance>()) as u64,
-                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+                BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
                 MemoryLocation::CpuToGpu,
             )?;
             let geometry = [instance_geometry(input.device_address)];
@@ -752,7 +1174,7 @@ impl RayTopLevel {
             )?;
             let storage = storage(d, sizes.acceleration_structure_size, "TLAS", 0)?;
             let create = vk::AccelerationStructureCreateInfoKHR::default()
-                .buffer(storage.handle)
+                .buffer(vk_buffer(storage.handle))
                 .size(sizes.acceleration_structure_size)
                 .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
             let handle = unsafe { ext.accel.create_acceleration_structure(&create, None) }?;
@@ -850,7 +1272,7 @@ mod tests {
                 blas: resident.bottom_addresses[0],
             }],
         )?;
-        device.immediate_submit(|cmd| {
+        device.immediate_submit_raw(|cmd| {
             for c in commands {
                 c.record(&device, cmd);
             }
@@ -883,7 +1305,7 @@ mod tests {
             MemoryClass::Readback,
             "RayHits",
             64,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
+            BufferUsage::STORAGE_BUFFER,
             MemoryLocation::GpuToCpu,
         )?;
         let cs = vk::ShaderStageFlags::COMPUTE;
@@ -907,7 +1329,7 @@ mod tests {
                     None,
                 )
                 .map_err(|(_, e)| e)?[0];
-            device.immediate_submit(|cmd| {
+            device.immediate_submit_raw(|cmd| {
                 vk.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
                 vk.cmd_push_constants(
                     cmd,
@@ -928,6 +1350,93 @@ mod tests {
                 0xabcd, 0, 0, 0x4040, 0xabcd, 0, 1, 0x8040, 0, 0, 0, 0, 0xabcd, 1, 0, 0x4040
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_template_instantiates_multiple_poses_into_tlas() -> Result<()> {
+        let device = VulkanDevice::new(false)?;
+        if device.mega.is_none() {
+            return Ok(());
+        }
+        let positions = [
+            [0., 0., 0.],
+            [0., 1., 0.],
+            [1., 0., 0.],
+            [1., 1., 0.],
+            [2., 0., 0.],
+            [2., 1., 0.],
+            [3., 0., 0.],
+        ];
+        let indices = [0u8, 1, 2, 2, 1, 3, 0, 0, 0, 1, 2, 0];
+        let ranges = [
+            ClusterRange {
+                first_index: 0,
+                first_vertex: 0,
+                triangles: 2,
+                vertices: 4,
+            },
+            ClusterRange {
+                first_index: 8,
+                first_vertex: 4,
+                triangles: 1,
+                vertices: 3,
+            },
+        ];
+        let mut slot_resources = BuildResources::default();
+        let mut scratch_pool = SharedScratchPool::default();
+        let (shared, compile_cmd) = SharedClusterTemplate::compile(
+            &device,
+            &mut slot_resources,
+            &mut scratch_pool,
+            &ranges,
+            &positions,
+            &indices,
+        )?;
+        let pose_stride = (positions.len() as u64 * 28).next_multiple_of(16);
+        let mut deformed = GpuBuffer::new(
+            device.clone(),
+            MemoryClass::RayTracing,
+            "TestDeformedPoses",
+            pose_stride * 2,
+            BufferUsage::STORAGE_BUFFER | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
+            MemoryLocation::CpuToGpu,
+        )?;
+        deformed.write_mapped(0, bytemuck::cast_slice(&positions))?;
+        let shifted: Vec<[f32; 3]> = positions.iter().map(|p| [p[0] + 10., p[1], p[2]]).collect();
+        deformed.write_mapped(pose_stride as usize, bytemuck::cast_slice(&shifted))?;
+
+        let instances = shared.instantiate(&device, 2, deformed.device_address, pose_stride)?;
+        let scratch = scratch_pool.ensure(&device, instances.scratch_bytes, &mut slot_resources)?;
+        let [inst_cmd, blas_cmd] = instances.commands(scratch, 2);
+
+        let mut tlas = None;
+        let top = RayTopLevel::prepare(
+            &device,
+            &mut tlas,
+            &[
+                RayInstance {
+                    transform: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
+                    id_and_mask: 0x02001111,
+                    flags: 0,
+                    blas: instances.bottom_addresses[0],
+                },
+                RayInstance {
+                    transform: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
+                    id_and_mask: 0x02002222,
+                    flags: 0,
+                    blas: instances.bottom_addresses[1],
+                },
+            ],
+        )?;
+        device.immediate_submit_raw(|cmd| {
+            compile_cmd.record(&device, cmd);
+            inst_cmd.record(&device, cmd);
+            blas_cmd.record(&device, cmd);
+            top.record(&device, cmd);
+        })?;
+        assert_eq!(instances.bottom_addresses.len(), 2);
+        assert_ne!(instances.bottom_addresses[0], instances.bottom_addresses[1]);
         Ok(())
     }
 }

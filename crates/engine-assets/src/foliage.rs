@@ -345,7 +345,6 @@ pub fn merge_foliage_wood_canopy(
             | crate::types::MeshFlags::ALLOW_VOXEL_FALLBACK
             | crate::types::MeshFlags::UV_BAKED_VERTEX_ATTRS,
         bake_surface: None,
-        plant: None,
     };
     mesh.compute_bounds();
     skin_foliage_mesh(&mut mesh);

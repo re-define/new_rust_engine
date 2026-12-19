@@ -19,13 +19,11 @@ pub struct BakeSurface {
 }
 
 fn fingerprint(mat: &MaterialAsset, maps: &[Option<Arc<TextureAsset>>; 7]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut h = engine_core::FNV1A_64_OFFSET;
     let mut append = |word: u32| {
-        for b in word.to_le_bytes() {
-            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-        }
+        h = engine_core::fnv1a_64_extend(h, &word.to_le_bytes());
     };
-    append(mat.shading as u32);
+    append(u32::from(mat.shading.id()));
     append(mat.flags.0);
     let l = mat.layers;
     append(l.thin as u32);
@@ -110,7 +108,7 @@ impl BakeSurface {
             & (MaterialFlags::TOP_COAT | MaterialFlags::TRIPLANAR_LAYERS | MaterialFlags::UV_LUT).0
             != 0
             || m.uv_lut_tex.is_some()
-            || matches!(m.shading, ShadingModel::Water | ShadingModel::Terrain)
+            || matches!(m.shading, ShadingModel::WATER | ShadingModel::TERRAIN)
         {
             return 0;
         }
@@ -125,12 +123,12 @@ impl BakeSurface {
             .clamp(0., 1.)
             .max(l.clearcoat * (1. - l.coat_roughness))
             .max(l.transmission);
-        let bright = if m.shading == ShadingModel::Emitter {
+        let bright = if m.shading == ShadingModel::EMITTER {
             1.
         } else {
             Vec3::from(m.emissive).max_element().clamp(0., 1.)
         };
-        let thin = if l.thin || m.shading == ShadingModel::Foliage || m.alpha_cutoff > 0. {
+        let thin = if l.thin || m.shading == ShadingModel::FOLIAGE || m.alpha_cutoff > 0. {
             1.
         } else {
             0.
@@ -202,7 +200,7 @@ impl BakeSurface {
         let mut rough = m.roughness.clamp(0.08, 0.98);
         let mut metal = m.metallic.clamp(0., 1.);
         let mut emission = Vec3::from(m.emissive);
-        if m.shading == ShadingModel::Foliage && m.flags.contains(MaterialFlags::VERTEX_PALETTE) {
+        if m.shading == ShadingModel::FOLIAGE && m.flags.contains(MaterialFlags::VERTEX_PALETTE) {
             let u = ((uv.y - 0.74) / 0.24).clamp(0., 1.);
             let tip = u * u * (3. - 2. * u);
             let tip_c = (color * 1.20).lerp(
@@ -219,10 +217,10 @@ impl BakeSurface {
             metal = 0.;
         } else {
             color *= albedo.truncate();
-            if m.shading != ShadingModel::Emitter && self.maps[2].is_some() {
+            if m.shading != ShadingModel::EMITTER && self.maps[2].is_some() {
                 color *= 0.35 + 0.65 * orm.x;
                 rough = (rough * orm.y).clamp(0.08, 0.98);
-                if m.shading != ShadingModel::Foliage {
+                if m.shading != ShadingModel::FOLIAGE {
                     metal *= orm.z;
                 }
             }

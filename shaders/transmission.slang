@@ -83,7 +83,7 @@ bool boundaryNormal(RayHit hit,float3 dir,out float3 n) {
     RayGeometry g;
     uint3 v;
     if(!triangleData(pc.bindings,hit.instance,hit.cluster,hit.primitive,row,g,v))return false;
-    RayAttribute* attr=(RayAttribute*)(row.batch+32+g.clusters*16);
+    RayAttribute* attr=(RayAttribute*)(g.topology+uint64_t(g.clusters)*16);
     [unroll] for(uint i=0;i<3;i++) {
         uint oct=attr[v[i]].normal;
         if(g.dynamicNormals!=0) oct=((uint*)g.dynamicNormals)[v[i]];

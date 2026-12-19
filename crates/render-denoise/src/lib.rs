@@ -2,6 +2,7 @@
 //! Supports edge-stopping 3×3 À-trous indirect filtering (`RelaxAtrous`) and zero-overhead
 //! `Off` pass-through, consuming slim 16 B/px Octahedral Normal + canonical `vis64_buf` depth!
 
+mod pipelines;
 mod schedule;
 pub use schedule::{add_diffuse_filter, add_reflection_filter, add_shadow_filter};
 mod temporal;
@@ -67,6 +68,7 @@ impl RenderSystem for RelaxAtrousDenoiser {
         if let Some(b) = specular {
             buffers.push((b.0.id, RdgBufferUsage::ComputeStorageRead));
         }
+        let pipes = pipelines::DenoisePipelines::get(env)?;
         rdg.add_system(
             "DenoiseAtrousPass",
             RdgQueue::Graphics,
@@ -78,11 +80,7 @@ impl RenderSystem for RelaxAtrousDenoiser {
                 RdgImageAccess::all(out_id, RdgUsage::ComputeStorageWrite),
             ],
             buffers,
-            GpuCommand::compute(
-                env.gpu_scene.pipelines.denoise_atrous,
-                &pc,
-                [w.div_ceil(8), h.div_ceil(8), 1],
-            ),
+            GpuCommand::compute(pipes.denoise_atrous, &pc, [w.div_ceil(8), h.div_ceil(8), 1]),
             false,
         );
         Ok(())

@@ -561,14 +561,7 @@ pub fn encode_material_gpu(
     detail_b_slot: u32,
     detail_c_slot: u32,
 ) -> GpuMaterial {
-    let shading_code = match mat.shading {
-        ShadingModel::Pbr => 0.0,
-        ShadingModel::Toon => 1.0,
-        ShadingModel::Foliage => 2.0,
-        ShadingModel::Water => 3.0,
-        ShadingModel::Emitter => 4.0,
-        ShadingModel::Terrain => 5.0,
-    };
+    let shading_code = f32::from(mat.shading.id());
     // These two bits describe the encoding of `parameter`, not authored flags.
     let mut mat_flags = mat.flags.0
         & !(engine_assets::MaterialFlags::BASE_SCALE.0
@@ -578,11 +571,11 @@ pub fn encode_material_gpu(
     }
     let mut parameter = mat.parameter;
     let (custom_vec0, custom_vec1) = match (mat.coverage, mat.shading) {
-        (Some(filter), ShadingModel::Pbr | ShadingModel::Emitter) if mat.program.is_none() => {
+        (Some(filter), ShadingModel::PBR | ShadingModel::EMITTER) if mat.program.is_none() => {
             mat_flags |= engine_assets::MaterialFlags::COVERAGE_PAIR.0;
             coverage_payload(filter, &mut parameter)
         }
-        (_, ShadingModel::Water) => (
+        (_, ShadingModel::WATER) => (
             [
                 mat.water_foam_color[0],
                 mat.water_foam_color[1],
@@ -640,7 +633,7 @@ pub fn encode_material_gpu(
         displacement: [
             mat.max_world_offset
                 .abs()
-                .max(if matches!(mat.shading, ShadingModel::Water) {
+                .max(if mat.shading == ShadingModel::WATER {
                     mat.water_wave_params[1].abs()
                 } else {
                     0.

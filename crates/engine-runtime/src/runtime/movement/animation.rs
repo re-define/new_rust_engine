@@ -113,7 +113,7 @@ impl StepGraph for Driver<'_, '_> {
         let GraphDrive::RootMotion { mix, drive_facing } = mode else {
             return None;
         };
-        if !s.can_drive || s.state.active_mode != ModeId::Walking || !s.state.grounded {
+        if !s.can_drive || s.state.active_mode != ModeId::WALKING || !s.state.grounded {
             return None;
         }
         let mut ctx = self.inputs().context(s.state, s.trajectory);

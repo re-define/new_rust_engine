@@ -53,6 +53,7 @@ impl RenderSystem for WorldScatter {
             grid_side: SIDE,
             ..Default::default()
         };
+        let pipes = EffectsPipelines::get(env)?;
         let grid = env.config.options.pcg == PcgMode::Grid;
         rdg.add_system(
             if grid { "PcgGrid" } else { "PcgScatter" },
@@ -60,7 +61,7 @@ impl RenderSystem for WorldScatter {
             vec![],
             vec![(buffer.id, RdgBufferUsage::ComputeStorageWrite)],
             GpuCommand::compute(
-                env.gpu_scene.pipelines.pcg_points,
+                pipes.pcg_points,
                 &Push {
                     mode: u32::from(grid),
                     ..pc
@@ -114,6 +115,7 @@ impl RenderSystem for ParticleStage {
             mode: u32::from(env.config.options.particles == ParticleMode::Snow),
             hdr: rdg.image_info(hdr).storage_slot,
         };
+        let pipes = EffectsPipelines::get(env)?;
         if matches!(self, Self::Splat) {
             let mut buffers = vec![
                 (
@@ -130,11 +132,7 @@ impl RenderSystem for ParticleStage {
                 RdgQueue::Graphics,
                 vec![],
                 buffers,
-                GpuCommand::compute(
-                    env.gpu_scene.pipelines.particle_splat,
-                    &pc,
-                    [pc.point_count, 1, 1],
-                ),
+                GpuCommand::compute(pipes.particle_splat, &pc, [pc.point_count, 1, 1]),
                 false,
             );
         } else {
@@ -144,7 +142,7 @@ impl RenderSystem for ParticleStage {
                 vec![RdgImageAccess::all(hdr, RdgUsage::ComputeStorageReadWrite)],
                 vec![(energy.id, RdgBufferUsage::ComputeStorageRead)],
                 GpuCommand::compute(
-                    env.gpu_scene.pipelines.particle_resolve,
+                    pipes.particle_resolve,
                     &pc,
                     [t.width.div_ceil(8), t.height.div_ceil(8), 1],
                 ),

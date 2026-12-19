@@ -8,8 +8,8 @@ use super::*;
 struct AliasOccupant {
     img_id: RdgImageId,
     region: RdgAliasRegion,
-    stage: vk::PipelineStageFlags2,
-    access: vk::AccessFlags2,
+    stage: StageFlags,
+    access: AccessFlags,
     queue: RhiQueueKind,
 }
 
@@ -93,8 +93,8 @@ impl GpuSystemGraph {
 
                     // Transient Heap Aliasing Handoff check (`VK_IMAGE_CREATE_ALIAS_BIT`):
                     if let Some(reg) = self.images[img_idx].alias {
-                        let mut prev_stage = vk::PipelineStageFlags2::NONE;
-                        let mut prev_access = vk::AccessFlags2::NONE;
+                        let mut prev_stage = StageFlags::NONE;
+                        let mut prev_access = AccessFlags::NONE;
                         let mut need_alias_mem = false;
                         for occ in &alias_occupants {
                             if occ.img_id != a.id && occ.region.overlaps(reg) {
@@ -107,8 +107,8 @@ impl GpuSystemGraph {
                         }
                         if need_alias_mem {
                             barriers.memory_barriers.push(MemoryBarrierDesc {
-                                src_stage: if prev_stage == vk::PipelineStageFlags2::NONE {
-                                    vk::PipelineStageFlags2::TOP_OF_PIPE
+                                src_stage: if prev_stage == StageFlags::NONE {
+                                    StageFlags::TOP_OF_PIPE
                                 } else {
                                     prev_stage
                                 },
@@ -117,17 +117,17 @@ impl GpuSystemGraph {
                                 // Aliases can be read through a different image view/cache.
                                 // Cover those reads even for a write-only first use: waiting
                                 // on a later split image barrier only scopes that image.
-                                dst_access: dst_access | vk::AccessFlags2::MEMORY_READ,
+                                dst_access: dst_access | AccessFlags::MEMORY_READ,
                             });
                             generated_aliasing_barriers += 1;
                             // Reset subresource layouts to UNDEFINED since physical memory was overwritten
                             for sub in &mut self.images[img_idx].mips {
-                                sub.layout = vk::ImageLayout::UNDEFINED;
+                                sub.layout = ImageLayout::Undefined;
                                 // Also order the discard transition against old uses.
-                                sub.stage = prev_stage | vk::PipelineStageFlags2::TOP_OF_PIPE;
-                                sub.access = vk::AccessFlags2::NONE;
-                                sub.visible_stages = vk::PipelineStageFlags2::NONE;
-                                sub.visible_accesses = vk::AccessFlags2::NONE;
+                                sub.stage = prev_stage | StageFlags::TOP_OF_PIPE;
+                                sub.access = AccessFlags::NONE;
+                                sub.visible_stages = StageFlags::NONE;
+                                sub.visible_accesses = AccessFlags::NONE;
                                 sub.ever_written = false;
                                 sub.last_was_write = false;
                                 sub.last_pass_in_batch = None;
@@ -162,8 +162,8 @@ impl GpuSystemGraph {
                         |sub: &mut SubresourceTrack,
                          base_mip: u32,
                          mip_count: u32,
-                         img_handle: vk::Image,
-                         aspect: vk::ImageAspectFlags,
+                         img_handle: ImageHandle,
+                         aspect: ImageAspect,
                          barriers: &mut BarrierPlan,
                          epilogue_sets: &mut [Vec<(u32, BarrierPlan)>],
                          prologue_waits: &mut [Vec<(u32, BarrierPlan)>],
@@ -205,12 +205,12 @@ impl GpuSystemGraph {
                             let (src_stage, src_access) =
                                 if !same_queue && sub.last_batch_idx.is_some() {
                                     // Cross-queue: Timeline Semaphore already made writes visible!
-                                    (vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::NONE)
+                                    (StageFlags::TOP_OF_PIPE, AccessFlags::NONE)
                                 } else if sub.last_was_write {
                                     (sub.stage, sub.access)
                                 } else {
                                     // WAR or initial UNDEFINED transition: execution dependency only
-                                    (sub.stage, vk::AccessFlags2::NONE)
+                                    (sub.stage, AccessFlags::NONE)
                                 };
 
                             let desc = ImageBarrierDesc {
@@ -219,7 +219,7 @@ impl GpuSystemGraph {
                                 base_mip,
                                 mip_count,
                                 base_layer: 0,
-                                layer_count: vk::REMAINING_ARRAY_LAYERS,
+                                layer_count: REMAINING_ARRAY_LAYERS,
                                 src_stage,
                                 src_access,
                                 dst_stage,
@@ -232,8 +232,8 @@ impl GpuSystemGraph {
                             let can_split = self.enable_split_barriers
                                 && same_batch
                                 && sub.last_was_write
-                                && sub.layout != vk::ImageLayout::UNDEFINED
-                                && src_stage != vk::PipelineStageFlags2::TOP_OF_PIPE
+                                && sub.layout != ImageLayout::Undefined
+                                && src_stage != StageFlags::TOP_OF_PIPE
                                 && matches!(sub.last_pass_in_batch, Some(p) if local_pos >= p + 2)
                                 && (split_pair_event
                                     .contains_key(&(sub.last_pass_in_batch.unwrap(), local_pos))
@@ -273,8 +273,8 @@ impl GpuSystemGraph {
                                 sub.stage = dst_stage;
                                 sub.access = dst_access;
                                 sub.ever_written = true;
-                                sub.visible_stages = vk::PipelineStageFlags2::NONE;
-                                sub.visible_accesses = vk::AccessFlags2::NONE;
+                                sub.visible_stages = StageFlags::NONE;
+                                sub.visible_accesses = AccessFlags::NONE;
                             } else {
                                 if !sub.last_was_write && same_queue && sub.last_batch_idx.is_some()
                                 {
@@ -300,7 +300,7 @@ impl GpuSystemGraph {
                         emit_img_transition(
                             &mut rep,
                             0,
-                            vk::REMAINING_MIP_LEVELS,
+                            REMAINING_MIP_LEVELS,
                             img_handle,
                             aspect,
                             &mut barriers,
@@ -386,12 +386,12 @@ impl GpuSystemGraph {
                         let desc = BufferBarrierDesc {
                             buffer: btrack.handle,
                             offset: 0,
-                            size: vk::WHOLE_SIZE,
+                            size: WHOLE_SIZE,
                             src_stage: btrack.stage,
                             src_access: if btrack.last_was_write {
                                 btrack.access
                             } else {
-                                vk::AccessFlags2::NONE
+                                AccessFlags::NONE
                             },
                             dst_stage,
                             dst_access,
@@ -407,8 +407,8 @@ impl GpuSystemGraph {
                         btrack.stage = dst_stage;
                         btrack.access = dst_access;
                         btrack.ever_written = true;
-                        btrack.visible_stages = vk::PipelineStageFlags2::NONE;
-                        btrack.visible_accesses = vk::AccessFlags2::NONE;
+                        btrack.visible_stages = StageFlags::NONE;
+                        btrack.visible_accesses = AccessFlags::NONE;
                     } else {
                         if !btrack.last_was_write && same_queue && btrack.last_batch_idx.is_some() {
                             btrack.stage |= dst_stage;
@@ -494,7 +494,7 @@ impl GpuSystemGraph {
                             name: pass.name,
                             barriers,
                             src_image: info.image,
-                            src_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            src_layout: ImageLayout::TransferSrcOptimal,
                             dst_buffer: self.buffers[dst_buffer.0 as usize].handle,
                             extent: info.extent,
                         }
@@ -595,8 +595,7 @@ impl GpuSystemGraph {
                     let uniform = img.mips[1..].iter().all(|s| *s == img.mips[0]);
                     if uniform {
                         let sub0 = img.mips[0];
-                        if sub0.layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                            || sub0.last_was_write
+                        if sub0.layout != ImageLayout::ShaderReadOnlyOptimal || sub0.last_was_write
                         {
                             epi_bar.image_barriers.push(ImageBarrierDesc::full_range(
                                 img_handle,
@@ -604,7 +603,7 @@ impl GpuSystemGraph {
                                 if sub0.last_queue == queue && sub0.last_batch_idx.is_some() {
                                     sub0.stage
                                 } else {
-                                    vk::PipelineStageFlags2::TOP_OF_PIPE
+                                    StageFlags::TOP_OF_PIPE
                                 },
                                 if sub0.last_queue == queue
                                     && sub0.last_batch_idx.is_some()
@@ -612,16 +611,16 @@ impl GpuSystemGraph {
                                 {
                                     sub0.access
                                 } else {
-                                    vk::AccessFlags2::NONE
+                                    AccessFlags::NONE
                                 },
                                 epi_img_stage,
                                 epi_img_access,
                                 sub0.layout,
-                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                ImageLayout::ShaderReadOnlyOptimal,
                             ));
                             generated_image_barriers += 1;
                             for sub in &mut img.mips {
-                                sub.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                                sub.layout = ImageLayout::ShaderReadOnlyOptimal;
                                 sub.stage = epi_img_stage;
                                 sub.access = epi_img_access;
                                 sub.visible_stages = epi_img_stage;
@@ -633,7 +632,7 @@ impl GpuSystemGraph {
                         }
                     } else {
                         for (m, sub) in img.mips.iter_mut().enumerate() {
-                            if sub.layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                            if sub.layout != ImageLayout::ShaderReadOnlyOptimal
                                 || sub.last_was_write
                             {
                                 epi_bar.image_barriers.push(ImageBarrierDesc {
@@ -642,13 +641,13 @@ impl GpuSystemGraph {
                                     base_mip: m as u32,
                                     mip_count: 1,
                                     base_layer: 0,
-                                    layer_count: vk::REMAINING_ARRAY_LAYERS,
+                                    layer_count: REMAINING_ARRAY_LAYERS,
                                     src_stage: if sub.last_queue == queue
                                         && sub.last_batch_idx.is_some()
                                     {
                                         sub.stage
                                     } else {
-                                        vk::PipelineStageFlags2::TOP_OF_PIPE
+                                        StageFlags::TOP_OF_PIPE
                                     },
                                     src_access: if sub.last_queue == queue
                                         && sub.last_batch_idx.is_some()
@@ -656,15 +655,15 @@ impl GpuSystemGraph {
                                     {
                                         sub.access
                                     } else {
-                                        vk::AccessFlags2::NONE
+                                        AccessFlags::NONE
                                     },
                                     dst_stage: epi_img_stage,
                                     dst_access: epi_img_access,
                                     old_layout: sub.layout,
-                                    new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                    new_layout: ImageLayout::ShaderReadOnlyOptimal,
                                 });
                                 generated_image_barriers += 1;
-                                sub.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                                sub.layout = ImageLayout::ShaderReadOnlyOptimal;
                                 sub.stage = epi_img_stage;
                                 sub.access = epi_img_access;
                                 sub.visible_stages = epi_img_stage;
@@ -684,7 +683,7 @@ impl GpuSystemGraph {
                         epi_bar.buffer_barriers.push(BufferBarrierDesc {
                             buffer: btrack.handle,
                             offset: 0,
-                            size: vk::WHOLE_SIZE,
+                            size: WHOLE_SIZE,
                             src_stage: btrack.stage,
                             src_access: btrack.access,
                             dst_stage: epi_buf_stage,
@@ -730,12 +729,12 @@ impl GpuSystemGraph {
                                 if sub0.last_batch_idx == Some(b_idx) {
                                     sub0.stage
                                 } else {
-                                    vk::PipelineStageFlags2::TOP_OF_PIPE
+                                    StageFlags::TOP_OF_PIPE
                                 },
                                 if sub0.last_batch_idx == Some(b_idx) && sub0.last_was_write {
                                     sub0.access
                                 } else {
-                                    vk::AccessFlags2::NONE
+                                    AccessFlags::NONE
                                 },
                                 dst_stage,
                                 dst_access,
@@ -761,18 +760,18 @@ impl GpuSystemGraph {
                                     base_mip: m as u32,
                                     mip_count: 1,
                                     base_layer: 0,
-                                    layer_count: vk::REMAINING_ARRAY_LAYERS,
+                                    layer_count: REMAINING_ARRAY_LAYERS,
                                     src_stage: if sub.last_batch_idx == Some(b_idx) {
                                         sub.stage
                                     } else {
-                                        vk::PipelineStageFlags2::TOP_OF_PIPE
+                                        StageFlags::TOP_OF_PIPE
                                     },
                                     src_access: if sub.last_batch_idx == Some(b_idx)
                                         && sub.last_was_write
                                     {
                                         sub.access
                                     } else {
-                                        vk::AccessFlags2::NONE
+                                        AccessFlags::NONE
                                     },
                                     dst_stage,
                                     dst_access,
@@ -847,15 +846,13 @@ fn can_merge_dynamic_rendering(
         return false;
     }
     for (a, b) in prev.color_attachments.iter().zip(&next.color_attachments) {
-        if a.view != b.view || a.layout != b.layout || b.load_op != vk::AttachmentLoadOp::LOAD {
+        if a.view != b.view || a.layout != b.layout || b.load_op != LoadOp::Load {
             return false;
         }
     }
     match (prev.depth_attachment, next.depth_attachment) {
         (None, None) => true,
-        (Some(a), Some(b)) => {
-            a.view == b.view && a.layout == b.layout && b.load_op == vk::AttachmentLoadOp::LOAD
-        }
+        (Some(a), Some(b)) => a.view == b.view && a.layout == b.layout && b.load_op == LoadOp::Load,
         _ => false,
     }
 }

@@ -233,6 +233,7 @@ impl EvaluationGraph {
             if inst.current_sample >= ctx.bank.poses.len() {
                 inst.current_sample = 0;
                 inst.clip_time_s = 0.;
+                inst.initialized = false;
             }
         }
         let transition = inst
@@ -436,7 +437,7 @@ impl EvaluationGraph {
                 .is_some_and(|id| inst.last_update.active.contains(id))
             && matches!(
                 inst.graph.state,
-                crate::AnimState::Idle | crate::AnimState::Walk | crate::AnimState::Run
+                crate::AnimState::IDLE | crate::AnimState::WALK | crate::AnimState::RUN
             )
         {
             FootIkTrait::update_locks(ctx, inst, planted);

@@ -83,7 +83,7 @@ fn collision_receipt_drives_the_pose_without_reapplying_requested_root() {
         let plan = clock.advance(FrameInput::BENCHMARK).steps;
         mover.simulate_with_graph(
             &input,
-            Some(world.view()),
+            Some(&world.view()),
             plan,
             Some(&bank.graph),
             Some(&bank),

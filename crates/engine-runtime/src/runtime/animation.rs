@@ -232,6 +232,7 @@ impl EngineRuntime {
                 } else {
                     entity_prev_skin_slices.remove(&entity);
                 }
+                let force_full = anim.rigs.consumers.needs_full_skeleton(entity);
                 jobs.push(PoseJob {
                     instance: uaf,
                     skeleton: &rig.skeleton,
@@ -239,6 +240,8 @@ impl EngineRuntime {
                     stack,
                     interval: input.interval,
                     reset,
+                    force_full_skeleton: force_full,
+                    mover_active: input.mover_active,
                     ctx: UafEvalContext {
                         dt,
                         world_pos: input.position,
@@ -253,13 +256,21 @@ impl EngineRuntime {
                 });
             }
         }
-        // Game-thread PreExecute phase (`ExecuteBindings_GT`) runs before dispatching worker pose jobs.
+        // Run PreExecute (`ExecuteBindings_GT`) AND Execute (`ExecuteBindings_WT`, committing staged
+        // Input variables into `working`) BEFORE dispatching worker pose jobs so Input bindings take
+        // effect on Frame N without 1-frame delay.
         for job in &mut jobs {
             if let Some(module) = job.instance.module_instance_mut() {
                 module.begin_frame();
                 module.run_tick_group_phase(
                     engine_uaf::TickGroup::PrePhysics,
                     engine_uaf::ScriptEventPhase::PreExecute,
+                    dt,
+                    |_, _| {},
+                );
+                module.run_tick_group_phase(
+                    engine_uaf::TickGroup::PrePhysics,
+                    engine_uaf::ScriptEventPhase::Execute,
                     dt,
                     |_, _| {},
                 );
@@ -274,17 +285,9 @@ impl EngineRuntime {
         // of allocation addresses, worker count, and ECS row migration.
         for job in jobs {
             let actor = job.instance;
-            if let Some(module) = actor.module_instance_mut() {
-                module.run_tick_group_phase(
-                    engine_uaf::TickGroup::PrePhysics,
-                    engine_uaf::ScriptEventPhase::Execute,
-                    dt,
-                    |_, _| {},
-                );
-            }
             anim.publication.stats.solved_joints += actor.solved_joints;
             anim.publication.stats.total_joints += actor.palette.len();
-            if actor.simulation().is_some() {
+            if actor.simulation().is_some() && job.mover_active {
                 continue;
             }
             anim.events
@@ -324,7 +327,7 @@ impl EngineRuntime {
                 {
                     state.prepare_targets(
                         &self.world,
-                        &rig.skeleton,
+                        rig.binding.bind_model(),
                         palette,
                         phys_in,
                         input.reset,
@@ -373,16 +376,21 @@ impl EngineRuntime {
                     state.blend_physics(
                         &self.world,
                         &rig.skeleton,
+                        rig.binding.bind_model(),
                         palette,
                         crate::physical::PoseConstraints {
                             rig: rig.binding.full_body.as_ref(),
                             contacts: &contacts,
                             reset: input.reset,
+                            sync_step: frame.ctx.time.input.mode() == TimeMode::SingleStep,
                         },
                     );
                     if rig.bank.graph.evaluation().history == engine_uaf::PoseStage::Published
+                        && self
+                            .world
+                            .component::<UafInstance>(entity)
+                            .is_some_and(|inst| inst.simulation().is_none())
                         && let Some(inst) = self.world.component_mut::<UafInstance>(entity)
-                        && inst.simulation().is_none()
                     {
                         inst.history.publish(&rig.binding, palette);
                     }
@@ -393,6 +401,15 @@ impl EngineRuntime {
         }
         for input in &anim.inputs {
             let entity = self.agent_ids[input.index];
+            // Check read-only before calling `component_mut` so actors without a `UafModule`
+            // do not bump ECS `change_tick` and invalidate `PosePublication`'s dormant cache!
+            if !self
+                .world
+                .component::<UafInstance>(entity)
+                .is_some_and(|inst| inst.has_module())
+            {
+                continue;
+            }
             if let Some(inst) = self.world.component_mut::<UafInstance>(entity)
                 && let Some(module) = inst.module_instance_mut()
             {

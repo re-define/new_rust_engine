@@ -107,9 +107,11 @@ impl RenderSystem for DirectFilter {
             (rdg.track_buffer(scene.material_table_buf.handle), Read),
         ];
         if env.config.options.exposure.automatic() {
-            buffers.push((rdg.track_buffer(scene.exposure_buf.handle), Read));
-            pc.exposure = scene.exposure_buf.device_address;
+            let exp = engine_render_core::ExposureState::get(scene)?;
+            buffers.push((rdg.track_buffer(exp.buffer.handle), Read));
+            pc.exposure = exp.buffer.device_address;
         }
+        let pipes = crate::pipelines::LightingPipelines::get(env)?;
         let (pass, pipeline) = match self {
             Self::Temporal => {
                 images.push(Image::all(bb.motion_vectors, Access::ShaderSampledRead));
@@ -122,7 +124,7 @@ impl RenderSystem for DirectFilter {
                 pc.previous = history.previous_address();
                 pc.motion = rdg.image_info(bb.motion_vectors).sampled_slot;
                 pc.source = samples.address;
-                ("TemporalDirect", scene.pipelines.temporal_direct)
+                ("TemporalDirect", pipes.temporal_direct)
             }
             Self::Spatial => {
                 buffers.push((history.current.id, Read));
@@ -132,7 +134,7 @@ impl RenderSystem for DirectFilter {
                 }
                 pc.image = rdg.image_info(bb.raw_direct).storage_slot;
                 images.push(Image::all(bb.raw_direct, Access::ComputeStorageReadWrite));
-                ("SpatialDirect", scene.pipelines.spatial_direct)
+                ("SpatialDirect", pipes.spatial_direct)
             }
         };
         rdg.add_system(

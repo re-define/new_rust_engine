@@ -7,7 +7,7 @@ use glam::{DVec3, Vec3};
 
 impl MoverComponent {
     pub fn sliding(&self) -> bool {
-        self.state.active_mode == ModeId::Sliding
+        self.state.active_mode == ModeId::SLIDING
     }
 
     pub fn current_half_height(&self) -> f32 {
@@ -101,16 +101,16 @@ impl MoverComponent {
             {
                 self.events.slide_ended = true;
                 self.state.active_mode = if self.state.grounded {
-                    ModeId::Walking
+                    ModeId::WALKING
                 } else {
-                    ModeId::Falling
+                    ModeId::FALLING
                 };
                 self.state.mode_time = 0.;
             }
             return;
         }
         if !self.state.grounded
-            || self.state.active_mode != ModeId::Walking
+            || self.state.active_mode != ModeId::WALKING
             || !self.layered_moves.is_empty()
         {
             return;
@@ -122,7 +122,7 @@ impl MoverComponent {
                 .try_normalize()
                 .or_else(|| self.state.velocity.with_y(0.).try_normalize())
         {
-            self.state.active_mode = ModeId::Sliding;
+            self.state.active_mode = ModeId::SLIDING;
             self.state.mode_time = 0.;
             self.state.velocity = dir
                 * self
@@ -141,17 +141,22 @@ impl MoverComponent {
             return;
         };
         let reach = if input.vault_pressed { 1.55 } else { 1.15 };
-        if let Some(probe) = self.probe_traversal(intent, q, reach)
+        let probe_dir = if intent.length_squared() >= 1e-4 {
+            intent
+        } else {
+            self.state.orientation * Vec3::Z
+        };
+        if let Some(probe) = self.probe_traversal(probe_dir, q, reach)
             && let Some(path) = motion.choose(&probe, &mut |p| self.admissible(p, q, motion))
         {
             self.state.active_mode = match path.probe.kind {
                 TraversalKind::Vault => {
                     self.events.vault_started = true;
-                    ModeId::Vaulting
+                    ModeId::VAULTING
                 }
                 TraversalKind::Mantle => {
                     self.events.mantle_started = true;
-                    ModeId::Mantling
+                    ModeId::MANTLING
                 }
             };
             self.state.traversal = Some(path);
@@ -162,7 +167,7 @@ impl MoverComponent {
 
     pub(crate) fn cancel_traversal(&mut self) {
         self.state.traversal = None;
-        self.state.active_mode = ModeId::Falling;
+        self.state.active_mode = ModeId::FALLING;
         self.state.mode_time = 0.;
         self.state.velocity.y = self.state.velocity.y.min(0.);
     }
@@ -265,21 +270,27 @@ impl MoverComponent {
             }
             break;
         }
-        let (floor, kind) = if thickness >= 3. * radius + 0.08 {
-            (
-                supported(at_depth(2. * radius + 0.08))?,
-                TraversalKind::Mantle,
-            )
-        } else {
-            if height > 1.25 || thickness > 2. * radius + 0.08 {
+        let probe_vault_floor = || -> Option<engine_physics::SweepHit> {
+            if height > 1.25 {
                 return None;
             }
             let exit = start + (fwd * (face + thickness + 1.30)).as_dvec3();
             let floor = q.support(exit, 0.35, 0.45, self.entity)?;
-            if top.point.y - floor.point.y < 0.2 {
-                return None;
+            (top.point.y - floor.point.y >= 0.2).then_some(floor)
+        };
+        let (floor, kind) = if thickness >= 2. * radius + 0.08 {
+            // Cover both wide ledges (>= 3r + 0.08) and intermediate walls (2r + 0.08 .. 3r + 0.08)
+            // so obstacles in that band no longer fall into a vault/mantle dead zone.
+            let land_depth = (2. * radius + 0.08)
+                .min((thickness - radius).max(radius))
+                .max(radius);
+            if let Some(ledge) = supported(at_depth(land_depth)) {
+                (ledge, TraversalKind::Mantle)
+            } else {
+                (probe_vault_floor()?, TraversalKind::Vault)
             }
-            (floor, TraversalKind::Vault)
+        } else {
+            (probe_vault_floor()?, TraversalKind::Vault)
         };
         if !check_footprint(floor.point)
             || q.body_kind(floor.hit_entity?) == Some(BodyKind::Dynamic)

@@ -9,9 +9,9 @@ use crate::{
     },
 };
 use anyhow::Result;
-use ash::vk::BufferUsageFlags as Usage;
 use engine_assets::GpuWorldSurfaceParams;
-use engine_rhi_vulkan::{GpuBuffer, VulkanDevice};
+use engine_rhi::BufferUsage as Usage;
+use engine_rhi_vulkan::{GpuBuffer, MAX_FRAMES_IN_FLIGHT, VulkanDevice};
 use engine_rhi_vulkan::{MemoryClass, MemoryLocation};
 use std::sync::Arc;
 
@@ -41,7 +41,7 @@ pub struct DynamicFrameBuffers {
     pub skins_gpu_buf: GpuBuffer,
     pub lights_buf: GpuBuffer,
     pub world_lights: GpuBuffer,
-    pub world_light_grid: GpuBuffer,
+    pub world_light_grid: Arc<GpuBuffer>,
     /// GPU-driven indirect draw commands populated atomically by Two-Pass `cull_frustum.slang`.
     pub draw_groups_buf: GpuBuffer,
     pub indirect_main_buf: GpuBuffer,
@@ -49,49 +49,43 @@ pub struct DynamicFrameBuffers {
     pub indirect_near_buf: GpuBuffer,
     pub indirect_far_buf: GpuBuffer,
     /// Compacted visible instance index tables written by `cull_frustum.slang` and read by vertex shaders.
-    pub visible_main_buf: GpuBuffer,
-    pub visible_pass2_buf: GpuBuffer,
-    pub visible_near_buf: GpuBuffer,
-    pub visible_far_buf: GpuBuffer,
+    /// Purely `GpuOnly` buffers are shared across frame slots because `RhiThread` orders
+    /// frame `N` Graphics/AsyncCompute after `last_submitted_tl`.
+    pub visible_main_buf: Arc<GpuBuffer>,
+    pub visible_pass2_buf: Arc<GpuBuffer>,
     /// Pass-1 Hi-Z deferred occluded candidates re-tested in Pass-2 against current-frame Hi-Z!
-    pub deferred_occ_buf: GpuBuffer,
+    pub deferred_occ_buf: Arc<GpuBuffer>,
     /// 5-Level Virtual Shadow Map clipmap descriptor for this frame.
     pub vsm_frame_buf: GpuBuffer,
-    /// 320-bit (`uint[10]`) screen-space VSM page request bitmask (GpuOnly VRAM, cleared via FillBuffer).
-    pub vsm_wanted_buf: GpuBuffer,
-    /// Dynamic shadow masks and order-independent static caster signatures per virtual page.
-    pub vsm_dynamic_mask_buf: GpuBuffer,
     /// Packed local light indices per cluster, followed by a global light header.
-    pub light_grid_buf: GpuBuffer,
+    pub light_grid_buf: Arc<GpuBuffer>,
     /// GPU-local counters. Allocation and copy lengths follow GpuFeedbackPacket.
     pub feedback_buf: GpuBuffer,
     /// Host-visible mirror, read after the producing frame slot retires.
     pub feedback_readback_buf: GpuBuffer,
     /// GPU Cluster DAG + 8-Way Indirect BVH Traversal & `VK_EXT_mesh_shader` + SW Micro-Triangle work queues
+    /// (shared across frame slots: purely GPU-only, serialized across frames via `graphics_timeline`).
     pub dag_indices_buf: GpuBuffer,
-    pub bvh_nodes_a_buf: GpuBuffer,
-    pub bvh_nodes_b_buf: GpuBuffer,
+    pub bvh_nodes_a_buf: Arc<GpuBuffer>,
+    pub bvh_nodes_b_buf: Arc<GpuBuffer>,
     /// Pass-1 Hi-Z deferred occluded internal BVH8 nodes recovered in Pass 2!
-    pub bvh_deferred_buf: GpuBuffer,
-    pub cluster_candidates_buf: GpuBuffer,
-    pub cluster_deferred_buf: GpuBuffer,
-    pub cluster_vis_pass1_buf: GpuBuffer,
-    pub cluster_vis_pass2_buf: GpuBuffer,
+    pub bvh_deferred_buf: Arc<GpuBuffer>,
+    pub cluster_candidates_buf: Arc<GpuBuffer>,
+    pub cluster_deferred_buf: Arc<GpuBuffer>,
+    pub cluster_vis_pass1_buf: Arc<GpuBuffer>,
+    pub cluster_vis_pass2_buf: Arc<GpuBuffer>,
     /// Software rasterizer. Same packed triangle format as the hardware pass.
-    pub cluster_soft_tri_pass1_buf: GpuBuffer,
-    pub cluster_soft_tri_pass2_buf: GpuBuffer,
-    pub brick_vis_unsorted_buf: GpuBuffer,
-    pub brick_vis_pass1_buf: GpuBuffer,
-    pub brick_vis_pass2_buf: GpuBuffer,
+    pub cluster_soft_tri_pass1_buf: Arc<GpuBuffer>,
+    pub cluster_soft_tri_pass2_buf: Arc<GpuBuffer>,
+    pub brick_vis_unsorted_buf: Arc<GpuBuffer>,
+    pub brick_vis_pass1_buf: Arc<GpuBuffer>,
+    pub brick_vis_pass2_buf: Arc<GpuBuffer>,
     /// Compute Software Brick Rasterizer Front-to-Back depth-bucketed work queues (`<= 6.5 px` bricks)
-    pub brick_soft_unsorted_buf: GpuBuffer,
-    pub brick_soft_pass1_buf: GpuBuffer,
-    pub brick_soft_pass2_buf: GpuBuffer,
+    pub brick_soft_unsorted_buf: Arc<GpuBuffer>,
+    pub brick_soft_pass1_buf: Arc<GpuBuffer>,
+    pub brick_soft_pass2_buf: Arc<GpuBuffer>,
     /// 4 blocks × 64 logarithmic depth buckets (`uint[256] = 1024B`) for Front-to-Back Voxel Sort!
     pub brick_depth_buckets_buf: GpuBuffer,
-    /// Dedicated VSM and horizon cascade `4×4×4` Voxel Brick work queues (`brick_shadow_mesh.slang`)
-    pub shadow_near_bricks_buf: GpuBuffer,
-    pub shadow_far_bricks_buf: GpuBuffer,
     /// Per-bin counters, offsets and indirect dispatch dimensions.
     pub mat_bin_meta_buf: GpuBuffer,
     pub mat_args_buf: GpuBuffer,
@@ -124,7 +118,21 @@ impl DynamicFrameBuffers {
         [&self.cluster_deferred_buf, &self.brick_soft_unsorted_buf]
     }
 
-    pub(super) fn new(device: &Arc<VulkanDevice>, slot: usize) -> Result<Self> {
+    /// Allocate `MAX_FRAMES_IN_FLIGHT` slots sharing one set of purely `GpuOnly`
+    /// visibility & light-grid scratch buffers (avoiding ~386 MiB of duplicate VRAM).
+    pub(super) fn new_pair(device: &Arc<VulkanDevice>) -> Result<[Self; MAX_FRAMES_IN_FLIGHT]> {
+        let shared = SharedGpuScratch::new(device)?;
+        Ok([
+            Self::new(device, 0, &shared)?,
+            Self::new(device, 1, &shared)?,
+        ])
+    }
+
+    pub(super) fn new(
+        device: &Arc<VulkanDevice>,
+        slot: usize,
+        shared: &SharedGpuScratch,
+    ) -> Result<Self> {
         let buffer = |class, name: &str, size, flags, memory| {
             GpuBuffer::new(
                 Arc::clone(device),
@@ -150,8 +158,6 @@ impl DynamicFrameBuffers {
         let usage = Usage::STORAGE_BUFFER | Usage::UNIFORM_BUFFER;
         let indirect_usage = Usage::STORAGE_BUFFER | Usage::INDIRECT_BUFFER;
         let vis_bytes = (GpuSceneCache::MAX_INSTANCES * std::mem::size_of::<u32>()) as u64;
-        let draw_bytes =
-            vis_bytes + (super::batches::WIDE_SLOTS * std::mem::size_of::<u32>()) as u64;
         let ind_bytes =
             (GpuSceneCache::MAX_BATCHES * std::mem::size_of::<DrawIndexedIndirectCmd>()) as u64;
         Ok(Self {
@@ -193,21 +199,7 @@ impl DynamicFrameBuffers {
                 usage,
                 MemoryLocation::CpuToGpu,
             )?,
-            world_light_grid: buffer(
-                MemoryClass::Frame,
-                "SecondaryLightGrid",
-                {
-                    use crate::layout::draw_flags::*;
-                    u64::from(
-                        WORLD_LIGHT_XZ
-                            * WORLD_LIGHT_XZ
-                            * WORLD_LIGHT_Y
-                            * (WORLD_LIGHT_STRIDE + WORLD_LIGHT_REVISIONS),
-                    ) * 4
-                },
-                Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
-                MemoryLocation::GpuOnly,
-            )?,
+            world_light_grid: Arc::clone(&shared.world_light_grid),
             lights_buf: buffer(
                 MemoryClass::Frame,
                 "LightBuf",
@@ -251,41 +243,9 @@ impl DynamicFrameBuffers {
                 indirect_usage,
                 MemoryLocation::CpuToGpu,
             )?,
-            visible_main_buf: buffer(
-                MemoryClass::Visibility,
-                "VisibleMain",
-                draw_bytes,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            visible_pass2_buf: buffer(
-                MemoryClass::Visibility,
-                "VisiblePass2",
-                draw_bytes,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            visible_near_buf: buffer(
-                MemoryClass::Shadow,
-                "VisibleNear",
-                draw_bytes * crate::layout::VSM_PAGE_WIDTHS.len() as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            visible_far_buf: buffer(
-                MemoryClass::Shadow,
-                "VisibleFar",
-                draw_bytes,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            deferred_occ_buf: buffer(
-                MemoryClass::Visibility,
-                "DeferredOcc",
-                vis_bytes,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
+            visible_main_buf: Arc::clone(&shared.visible_main_buf),
+            visible_pass2_buf: Arc::clone(&shared.visible_pass2_buf),
+            deferred_occ_buf: Arc::clone(&shared.deferred_occ_buf),
             vsm_frame_buf: buffer(
                 MemoryClass::Shadow,
                 "VsmFrame",
@@ -294,29 +254,7 @@ impl DynamicFrameBuffers {
                 usage,
                 MemoryLocation::CpuToGpu,
             )?,
-            vsm_wanted_buf: buffer(
-                MemoryClass::Shadow,
-                "VsmWanted",
-                // 64 virtual pages per level followed by fallback receiver tiles.
-                crate::layout::VSM_PAGE_WIDTHS.len() as u64 * 8
-                    + u64::from(crate::layout::FAR_RECEIVER_SIDE).pow(2) / 8,
-                Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
-                MemoryLocation::GpuOnly,
-            )?,
-            vsm_dynamic_mask_buf: buffer(
-                MemoryClass::Shadow,
-                "VsmCasterState",
-                40 + 320 * 8,
-                Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
-                MemoryLocation::GpuOnly,
-            )?,
-            light_grid_buf: buffer(
-                MemoryClass::Frame,
-                "ClusteredLightGrid",
-                u64::from(crate::layout::LIGHT_GRID_WORDS) * 4,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
+            light_grid_buf: Arc::clone(&shared.light_grid_buf),
             feedback_buf: buffer(
                 MemoryClass::Frame,
                 "GpuFeedback",
@@ -335,130 +273,26 @@ impl DynamicFrameBuffers {
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::CpuToGpu,
             )?,
-            bvh_nodes_a_buf: buffer(
-                MemoryClass::Visibility,
-                "BvhNodesA",
-                GpuSceneCache::NODE_QUEUE_BYTES as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            bvh_nodes_b_buf: buffer(
-                MemoryClass::Visibility,
-                "BvhNodesB",
-                GpuSceneCache::NODE_QUEUE_BYTES as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            bvh_deferred_buf: buffer(
-                MemoryClass::Visibility,
-                "BvhDeferred",
-                GpuSceneCache::NODE_QUEUE_BYTES as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            cluster_candidates_buf: buffer(
-                MemoryClass::Visibility,
-                "ClusterCandidates",
-                (GpuSceneCache::MAX_CLUSTERS * 16) as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            cluster_deferred_buf: buffer(
-                MemoryClass::Visibility,
-                "ClusterDeferred",
-                GpuSceneCache::DEFERRED_CLUSTERS_BYTES as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            cluster_vis_pass1_buf: buffer(
-                MemoryClass::Visibility,
-                "ClusterVisP1",
-                GpuSceneCache::TRIANGLE_QUEUE_BYTES as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            cluster_vis_pass2_buf: buffer(
-                MemoryClass::Visibility,
-                "ClusterVisP2",
-                GpuSceneCache::TRIANGLE_QUEUE_BYTES as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            cluster_soft_tri_pass1_buf: buffer(
-                MemoryClass::Visibility,
-                "ClusterSoftTriP1",
-                GpuSceneCache::TRIANGLE_QUEUE_BYTES as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            cluster_soft_tri_pass2_buf: buffer(
-                MemoryClass::Visibility,
-                "ClusterSoftTriP2",
-                GpuSceneCache::TRIANGLE_QUEUE_BYTES as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            brick_vis_unsorted_buf: buffer(
-                MemoryClass::Visibility,
-                "BrickVisUnsorted",
-                (GpuSceneCache::MAX_BRICK_JOBS * 16) as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            brick_vis_pass1_buf: buffer(
-                MemoryClass::Visibility,
-                "BrickVisP1",
-                (GpuSceneCache::MAX_BRICK_JOBS * 16) as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            brick_vis_pass2_buf: buffer(
-                MemoryClass::Visibility,
-                "BrickVisP2",
-                (GpuSceneCache::MAX_BRICK_JOBS * 16) as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            brick_soft_unsorted_buf: buffer(
-                MemoryClass::Visibility,
-                "BrickSoftUnsorted",
-                GpuSceneCache::UNSORTED_SOFT_BRICKS_BYTES as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            brick_soft_pass1_buf: buffer(
-                MemoryClass::Visibility,
-                "BrickSoftP1",
-                (GpuSceneCache::MAX_SOFT_BRICKS * 16) as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            brick_soft_pass2_buf: buffer(
-                MemoryClass::Visibility,
-                "BrickSoftP2",
-                (GpuSceneCache::MAX_SOFT_BRICKS * 16) as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
+            bvh_nodes_a_buf: Arc::clone(&shared.bvh_nodes_a_buf),
+            bvh_nodes_b_buf: Arc::clone(&shared.bvh_nodes_b_buf),
+            bvh_deferred_buf: Arc::clone(&shared.bvh_deferred_buf),
+            cluster_candidates_buf: Arc::clone(&shared.cluster_candidates_buf),
+            cluster_deferred_buf: Arc::clone(&shared.cluster_deferred_buf),
+            cluster_vis_pass1_buf: Arc::clone(&shared.cluster_vis_pass1_buf),
+            cluster_vis_pass2_buf: Arc::clone(&shared.cluster_vis_pass2_buf),
+            cluster_soft_tri_pass1_buf: Arc::clone(&shared.cluster_soft_tri_pass1_buf),
+            cluster_soft_tri_pass2_buf: Arc::clone(&shared.cluster_soft_tri_pass2_buf),
+            brick_vis_unsorted_buf: Arc::clone(&shared.brick_vis_unsorted_buf),
+            brick_vis_pass1_buf: Arc::clone(&shared.brick_vis_pass1_buf),
+            brick_vis_pass2_buf: Arc::clone(&shared.brick_vis_pass2_buf),
+            brick_soft_unsorted_buf: Arc::clone(&shared.brick_soft_unsorted_buf),
+            brick_soft_pass1_buf: Arc::clone(&shared.brick_soft_pass1_buf),
+            brick_soft_pass2_buf: Arc::clone(&shared.brick_soft_pass2_buf),
             brick_depth_buckets_buf: buffer(
                 MemoryClass::Visibility,
                 "BrickDepthBuckets",
                 1024, // 4 blocks × 64 logarithmic depth buckets × 4 bytes
                 Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
-                MemoryLocation::GpuOnly,
-            )?,
-            shadow_near_bricks_buf: buffer(
-                MemoryClass::Shadow,
-                "ShadowNearBricks",
-                (GpuSceneCache::MAX_SHADOW_BRICK_JOBS * 16) as u64,
-                Usage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?,
-            shadow_far_bricks_buf: buffer(
-                MemoryClass::Shadow,
-                "ShadowFarBricks",
-                (GpuSceneCache::MAX_SHADOW_BRICK_JOBS * 16) as u64,
-                Usage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?,
             mat_bin_meta_buf: buffer(
@@ -550,6 +384,180 @@ impl DynamicFrameBuffers {
             cluster_args_readback_buf: readback(
                 "ClusterArgsReadback",
                 cluster_args::BYTE_COUNT as u64,
+            )?,
+        })
+    }
+}
+
+/// Purely GPU-only per-frame scratch buffers shared across frame slots.
+/// Safe because `RhiThread` serializes each frame's root Graphics/AsyncCompute
+/// batches behind `last_submitted_tl` on `graphics_timeline`.
+pub(super) struct SharedGpuScratch {
+    world_light_grid: Arc<GpuBuffer>,
+    light_grid_buf: Arc<GpuBuffer>,
+    visible_main_buf: Arc<GpuBuffer>,
+    visible_pass2_buf: Arc<GpuBuffer>,
+    deferred_occ_buf: Arc<GpuBuffer>,
+    bvh_nodes_a_buf: Arc<GpuBuffer>,
+    bvh_nodes_b_buf: Arc<GpuBuffer>,
+    bvh_deferred_buf: Arc<GpuBuffer>,
+    cluster_candidates_buf: Arc<GpuBuffer>,
+    cluster_deferred_buf: Arc<GpuBuffer>,
+    cluster_vis_pass1_buf: Arc<GpuBuffer>,
+    cluster_vis_pass2_buf: Arc<GpuBuffer>,
+    cluster_soft_tri_pass1_buf: Arc<GpuBuffer>,
+    cluster_soft_tri_pass2_buf: Arc<GpuBuffer>,
+    brick_vis_unsorted_buf: Arc<GpuBuffer>,
+    brick_vis_pass1_buf: Arc<GpuBuffer>,
+    brick_vis_pass2_buf: Arc<GpuBuffer>,
+    brick_soft_unsorted_buf: Arc<GpuBuffer>,
+    brick_soft_pass1_buf: Arc<GpuBuffer>,
+    brick_soft_pass2_buf: Arc<GpuBuffer>,
+}
+
+impl SharedGpuScratch {
+    fn new(device: &Arc<VulkanDevice>) -> Result<Self> {
+        let alloc = |class, name: &str, size, flags| -> Result<Arc<GpuBuffer>> {
+            Ok(Arc::new(GpuBuffer::new(
+                Arc::clone(device),
+                class,
+                name,
+                size,
+                flags,
+                MemoryLocation::GpuOnly,
+            )?))
+        };
+        let vis_bytes = (GpuSceneCache::MAX_INSTANCES * std::mem::size_of::<u32>()) as u64;
+        let draw_bytes =
+            vis_bytes + (super::batches::WIDE_SLOTS * std::mem::size_of::<u32>()) as u64;
+        Ok(Self {
+            world_light_grid: alloc(
+                MemoryClass::Frame,
+                "SecondaryLightGrid_Shared",
+                {
+                    use crate::layout::draw_flags::*;
+                    u64::from(
+                        WORLD_LIGHT_XZ
+                            * WORLD_LIGHT_XZ
+                            * WORLD_LIGHT_Y
+                            * (WORLD_LIGHT_STRIDE + WORLD_LIGHT_REVISIONS),
+                    ) * 4
+                },
+                Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
+            )?,
+            light_grid_buf: alloc(
+                MemoryClass::Frame,
+                "ClusteredLightGrid_Shared",
+                u64::from(crate::layout::LIGHT_GRID_WORDS) * 4,
+                Usage::STORAGE_BUFFER,
+            )?,
+            visible_main_buf: alloc(
+                MemoryClass::Visibility,
+                "VisibleMain_Shared",
+                draw_bytes,
+                Usage::STORAGE_BUFFER,
+            )?,
+            visible_pass2_buf: alloc(
+                MemoryClass::Visibility,
+                "VisiblePass2_Shared",
+                draw_bytes,
+                Usage::STORAGE_BUFFER,
+            )?,
+            deferred_occ_buf: alloc(
+                MemoryClass::Visibility,
+                "DeferredOcc_Shared",
+                vis_bytes,
+                Usage::STORAGE_BUFFER,
+            )?,
+            bvh_nodes_a_buf: alloc(
+                MemoryClass::Visibility,
+                "BvhNodesA_Shared",
+                GpuSceneCache::NODE_QUEUE_BYTES as u64,
+                Usage::STORAGE_BUFFER,
+            )?,
+            bvh_nodes_b_buf: alloc(
+                MemoryClass::Visibility,
+                "BvhNodesB_Shared",
+                GpuSceneCache::NODE_QUEUE_BYTES as u64,
+                Usage::STORAGE_BUFFER,
+            )?,
+            bvh_deferred_buf: alloc(
+                MemoryClass::Visibility,
+                "BvhDeferred_Shared",
+                GpuSceneCache::NODE_QUEUE_BYTES as u64,
+                Usage::STORAGE_BUFFER,
+            )?,
+            cluster_candidates_buf: alloc(
+                MemoryClass::Visibility,
+                "ClusterCandidates_Shared",
+                (GpuSceneCache::MAX_CLUSTERS * 16) as u64,
+                Usage::STORAGE_BUFFER,
+            )?,
+            cluster_deferred_buf: alloc(
+                MemoryClass::Visibility,
+                "ClusterDeferred_Shared",
+                GpuSceneCache::DEFERRED_CLUSTERS_BYTES as u64,
+                Usage::STORAGE_BUFFER,
+            )?,
+            cluster_vis_pass1_buf: alloc(
+                MemoryClass::Visibility,
+                "ClusterVisP1_Shared",
+                GpuSceneCache::TRIANGLE_QUEUE_BYTES as u64,
+                Usage::STORAGE_BUFFER,
+            )?,
+            cluster_vis_pass2_buf: alloc(
+                MemoryClass::Visibility,
+                "ClusterVisP2_Shared",
+                GpuSceneCache::TRIANGLE_QUEUE_BYTES as u64,
+                Usage::STORAGE_BUFFER,
+            )?,
+            cluster_soft_tri_pass1_buf: alloc(
+                MemoryClass::Visibility,
+                "ClusterSoftTriP1_Shared",
+                GpuSceneCache::TRIANGLE_QUEUE_BYTES as u64,
+                Usage::STORAGE_BUFFER,
+            )?,
+            cluster_soft_tri_pass2_buf: alloc(
+                MemoryClass::Visibility,
+                "ClusterSoftTriP2_Shared",
+                GpuSceneCache::TRIANGLE_QUEUE_BYTES as u64,
+                Usage::STORAGE_BUFFER,
+            )?,
+            brick_vis_unsorted_buf: alloc(
+                MemoryClass::Visibility,
+                "BrickVisUnsorted_Shared",
+                (GpuSceneCache::MAX_BRICK_JOBS * 16) as u64,
+                Usage::STORAGE_BUFFER,
+            )?,
+            brick_vis_pass1_buf: alloc(
+                MemoryClass::Visibility,
+                "BrickVisP1_Shared",
+                (GpuSceneCache::MAX_BRICK_JOBS * 16) as u64,
+                Usage::STORAGE_BUFFER,
+            )?,
+            brick_vis_pass2_buf: alloc(
+                MemoryClass::Visibility,
+                "BrickVisP2_Shared",
+                (GpuSceneCache::MAX_BRICK_JOBS * 16) as u64,
+                Usage::STORAGE_BUFFER,
+            )?,
+            brick_soft_unsorted_buf: alloc(
+                MemoryClass::Visibility,
+                "BrickSoftUnsorted_Shared",
+                GpuSceneCache::UNSORTED_SOFT_BRICKS_BYTES as u64,
+                Usage::STORAGE_BUFFER,
+            )?,
+            brick_soft_pass1_buf: alloc(
+                MemoryClass::Visibility,
+                "BrickSoftP1_Shared",
+                (GpuSceneCache::MAX_SOFT_BRICKS * 16) as u64,
+                Usage::STORAGE_BUFFER,
+            )?,
+            brick_soft_pass2_buf: alloc(
+                MemoryClass::Visibility,
+                "BrickSoftP2_Shared",
+                (GpuSceneCache::MAX_SOFT_BRICKS * 16) as u64,
+                Usage::STORAGE_BUFFER,
             )?,
         })
     }

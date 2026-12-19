@@ -1,4 +1,3 @@
-use crate::clod::ClodPlantData;
 use crate::registry::Asset;
 use engine_core::AssetHandle;
 use glam::{Mat4, Vec3};
@@ -57,7 +56,6 @@ pub struct MeshAsset {
     pub bounds_center: [f32; 3],
     pub bounds_radius: f32,
     pub flags: MeshFlags,
-    pub plant: Option<ClodPlantData>,
 }
 
 impl Asset for MeshAsset {
@@ -117,14 +115,194 @@ impl Asset for SkeletonAsset {
     const TYPE_NAME: &'static str = "SkeletonAsset";
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ShadingModel {
-    Pbr = 0,
-    Toon = 1,
-    Foliage = 2,
-    Water = 3,
-    Emitter = 4,
-    Terrain = 5,
+/// Open material shading schema identifier.
+/// IDs `0..16` are reserved for built-in schemas; IDs `>= 16` can be registered
+/// dynamically via [`MaterialSchemaRegistry`] without editing `engine-assets`.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ShadingModel(pub u16);
+
+impl ShadingModel {
+    pub const PBR: Self = Self(0);
+    pub const TOON: Self = Self(1);
+    pub const FOLIAGE: Self = Self(2);
+    pub const WATER: Self = Self(3);
+    pub const EMITTER: Self = Self(4);
+    pub const TERRAIN: Self = Self(5);
+    pub const FIRST_CUSTOM: u16 = 16;
+
+    pub const fn id(self) -> u16 {
+        self.0
+    }
+
+    pub const fn custom(offset: u16) -> Self {
+        Self(Self::FIRST_CUSTOM.saturating_add(offset))
+    }
+
+    pub const fn builtin_name(self) -> Option<&'static str> {
+        match self.0 {
+            0 => Some("Pbr"),
+            1 => Some("Toon"),
+            2 => Some("Foliage"),
+            3 => Some("Water"),
+            4 => Some("Emitter"),
+            5 => Some("Terrain"),
+            _ => None,
+        }
+    }
+
+    pub fn register_custom(name: &str) -> anyhow::Result<Self> {
+        material_schema_registry().register(name)
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        material_schema_registry().lookup(name)
+    }
+
+    pub fn name(self) -> String {
+        if let Some(n) = self.builtin_name() {
+            return n.to_owned();
+        }
+        material_schema_registry()
+            .name_of(self)
+            .unwrap_or_else(|| format!("Custom({})", self.0))
+    }
+}
+
+impl std::fmt::Debug for ShadingModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name())
+    }
+}
+
+impl Serialize for ShadingModel {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(name) = self.builtin_name() {
+            serializer.serialize_str(name)
+        } else if let Some(name) = material_schema_registry().name_of(*self) {
+            serializer.serialize_str(&name)
+        } else {
+            serializer.serialize_u16(self.0)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ShadingModel {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Name(String),
+            Id(u16),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::Id(id) => Ok(Self(id)),
+            Raw::Name(name) => {
+                if let Some(found) = material_schema_registry().lookup(&name) {
+                    Ok(found)
+                } else {
+                    material_schema_registry()
+                        .register(&name)
+                        .map_err(serde::de::Error::custom)
+                }
+            }
+        }
+    }
+}
+
+/// Thread-safe registry mapping material schema names to open [`ShadingModel`] IDs.
+pub struct MaterialSchemaRegistry {
+    inner: std::sync::RwLock<MaterialSchemaState>,
+}
+
+struct MaterialSchemaState {
+    by_name: std::collections::HashMap<String, ShadingModel>,
+    by_id: std::collections::HashMap<u16, String>,
+    next_id: u16,
+}
+
+impl Default for MaterialSchemaRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MaterialSchemaRegistry {
+    pub fn new() -> Self {
+        let mut by_name = std::collections::HashMap::new();
+        let mut by_id = std::collections::HashMap::new();
+        for model in [
+            ShadingModel::PBR,
+            ShadingModel::TOON,
+            ShadingModel::FOLIAGE,
+            ShadingModel::WATER,
+            ShadingModel::EMITTER,
+            ShadingModel::TERRAIN,
+        ] {
+            let name = model.builtin_name().unwrap().to_owned();
+            by_name.insert(name.clone(), model);
+            by_name.insert(name.to_ascii_lowercase(), model);
+            by_id.insert(model.0, name);
+        }
+        Self {
+            inner: std::sync::RwLock::new(MaterialSchemaState {
+                by_name,
+                by_id,
+                next_id: ShadingModel::FIRST_CUSTOM,
+            }),
+        }
+    }
+
+    pub fn register(&self, name: &str) -> anyhow::Result<ShadingModel> {
+        anyhow::ensure!(
+            !name.trim().is_empty(),
+            "material schema name cannot be empty"
+        );
+        if let Some(&existing) = self.inner.read().unwrap().by_name.get(name) {
+            return Ok(existing);
+        }
+        let mut state = self.inner.write().unwrap();
+        if let Some(&existing) = state.by_name.get(name) {
+            return Ok(existing);
+        }
+        anyhow::ensure!(
+            state.next_id < u16::MAX,
+            "material schema registry exhausted while registering '{name}'"
+        );
+        let id = state.next_id;
+        state.next_id += 1;
+        let model = ShadingModel(id);
+        state.by_name.insert(name.to_owned(), model);
+        state.by_id.insert(id, name.to_owned());
+        Ok(model)
+    }
+
+    pub fn lookup(&self, name: &str) -> Option<ShadingModel> {
+        let guard = self.inner.read().unwrap();
+        guard
+            .by_name
+            .get(name)
+            .or_else(|| guard.by_name.get(&name.to_ascii_lowercase()))
+            .copied()
+    }
+
+    pub fn name_of(&self, model: ShadingModel) -> Option<String> {
+        self.inner.read().unwrap().by_id.get(&model.0).cloned()
+    }
+}
+
+pub fn material_schema_registry() -> &'static MaterialSchemaRegistry {
+    static REGISTRY: std::sync::OnceLock<MaterialSchemaRegistry> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(MaterialSchemaRegistry::new)
+}
+
+/// Extensible typed material parameter value for custom shading schemas.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum MaterialParam {
+    Scalar(f32),
+    Vec2([f32; 2]),
+    Vec3([f32; 3]),
+    Vec4([f32; 4]),
+    Uint(u32),
 }
 
 /// Explicit, scene-agnostic per-material feature bitflags packed into `GpuMaterial.extra_slots.w`.
@@ -214,6 +392,10 @@ pub struct MaterialAsset {
     /// Conservative NDAG displacement bounds, in world meters and mesh units respectively.
     pub max_world_offset: f32,
     pub max_local_displacement: f32,
+    /// Open named parameters for custom shading schemas & plugins.
+    pub extra_params: std::collections::BTreeMap<String, MaterialParam>,
+    /// Open named texture slot bindings for custom shading schemas & plugins.
+    pub extra_textures: std::collections::BTreeMap<String, AssetHandle<TextureAsset>>,
 }
 
 impl Default for MaterialAsset {
@@ -224,7 +406,7 @@ impl Default for MaterialAsset {
             layers: Default::default(),
             program: None,
             parameter: [1.; 4],
-            shading: ShadingModel::Pbr,
+            shading: ShadingModel::PBR,
             base_color: [0.8, 0.8, 0.8, 1.0],
             metallic: 0.0,
             roughness: 0.5,
@@ -248,6 +430,8 @@ impl Default for MaterialAsset {
             water_wave_params: [1.0, 0.0, 0.0, 0.0],
             max_world_offset: 0.,
             max_local_displacement: 0.,
+            extra_params: std::collections::BTreeMap::new(),
+            extra_textures: std::collections::BTreeMap::new(),
         }
     }
 }

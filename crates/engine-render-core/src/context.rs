@@ -6,7 +6,10 @@ use crate::{
 };
 use anyhow::Result;
 use engine_jobs::WorkerPool;
-use engine_rhi_vulkan::{SecondaryRecorder, WorkerCommandPools, vk};
+use engine_rhi::{
+    BufferUsage, CommandBufferHandle, Extent2D, Format, PipelineHandle, RayTracingBackend,
+};
+use engine_rhi_vulkan::{SecondaryRecorder, WorkerCommandPools};
 
 /// Immutable render ECS access. Writes are declared on GPU systems.
 pub struct RenderContext<'a> {
@@ -66,9 +69,11 @@ impl<'a> RenderContext<'a> {
     }
     /// Match the shader branch when no cloud field was generated this frame.
     pub fn read_clouds(&self, bb: &RenderBlackboard, images: &mut Vec<crate::RdgImageAccess>) {
-        if self.config.clouds_enabled() {
+        if self.config.clouds_enabled()
+            && let Some(sky) = bb.get_custom::<crate::SkyResources>()
+        {
             images.push(crate::RdgImageAccess::all(
-                bb.cloud_field,
+                sky.cloud_field,
                 crate::RdgUsage::ShaderSampledRead,
             ));
         }
@@ -161,9 +166,9 @@ impl<'a> RenderContext<'a> {
         indirect: bool,
     ) -> Result<ComputeBuffer> {
         use std::collections::hash_map::Entry;
-        let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let mut usage = BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST;
         if indirect {
-            usage |= vk::BufferUsageFlags::INDIRECT_BUFFER;
+            usage |= BufferUsage::INDIRECT_BUFFER;
         }
         let mut pool = self.gpu_scene.targets.compute_buffers.lock().unwrap();
         let (buf, fresh) = match pool.entry(name) {
@@ -189,7 +194,7 @@ impl<'a> RenderContext<'a> {
         } else {
             rdg.import_graphics_compute(
                 buf.handle,
-                buf.usage.contains(vk::BufferUsageFlags::INDIRECT_BUFFER),
+                buf.usage.contains(BufferUsage::INDIRECT_BUFFER),
             )
         };
         Ok(ComputeBuffer {
@@ -202,12 +207,12 @@ impl<'a> RenderContext<'a> {
     pub fn begin_secondary(
         &self,
         worker: usize,
-        depth_format: vk::Format,
-        extent: vk::Extent2D,
+        depth_format: Format,
+        extent: Extent2D,
     ) -> Result<SecondaryRecorder<'_>> {
         let cmd = self.cmd_pools.acquire_secondary(worker, self.frame_slot)?;
         SecondaryRecorder::begin_dynamic_rendering(
-            &self.gpu_scene.device.device,
+            &self.gpu_scene.device,
             &self.gpu_scene.bindless,
             cmd,
             &[],
@@ -220,11 +225,11 @@ impl<'a> RenderContext<'a> {
     pub fn record_depth_batches(
         &self,
         batches: &[DrawBatch],
-        format: vk::Format,
-        extent: vk::Extent2D,
-        pipeline: vk::Pipeline,
+        format: Format,
+        extent: Extent2D,
+        pipeline: PipelineHandle,
         draw: impl Fn(&SecondaryRecorder<'_>, &DrawBatch) + Sync,
-    ) -> Result<Vec<vk::CommandBuffer>> {
+    ) -> Result<Vec<CommandBufferHandle>> {
         self.workers.try_map_chunks(batches, |chunk, ctx| {
             let rec = self.begin_secondary(ctx.worker_index, format, extent)?;
             rec.bind_graphics_pipeline(pipeline);
@@ -284,7 +289,8 @@ impl RenderRequests<'_> {
     /// which is unavailable still fails during final demand resolution.
     pub fn surface_queries(&mut self) -> bool {
         self.rays.surface = true;
-        self.scene.device.mega.is_some() && self.config.options.rays != crate::SecondaryRays::Screen
+        self.scene.device.supports_ray_queries()
+            && self.config.options.rays != crate::SecondaryRays::Screen
     }
     pub fn diffuse_exitance(&mut self) {
         self.lighting.diffuse_exitance = true;

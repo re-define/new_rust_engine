@@ -11,6 +11,7 @@ crossbeam-channel.workspace = true
 gpu-allocator.workspace = true
 raw-window-handle.workspace = true
 engine-core.workspace = true
+engine-rhi.workspace = true
 engine-telemetry.workspace = true
 serde.workspace = true
 serde_json.workspace = true

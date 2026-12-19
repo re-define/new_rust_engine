@@ -131,7 +131,7 @@ pub fn load(
     for (file, models) in sources {
         let staged = AssetRegistry::new();
         let path = root.join(format!("{file}.glb"));
-        let data = load_gltf_scene(&staged, file, &path, ShadingModel::Pbr)
+        let data = load_gltf_scene(&staged, file, &path, ShadingModel::PBR)
             .with_context(|| format!("importing {}", path.display()))?;
         let mut rigs = BTreeMap::new();
         for &handle in &data.skeletons {
@@ -186,7 +186,7 @@ pub fn load(
             );
             let mat = staged.get(inst.material).context("missing material")?;
             let surface = surfaces.get(&mat.name);
-            let emitter = mat.shading == ShadingModel::Emitter
+            let emitter = mat.shading == ShadingModel::EMITTER
                 || surface.is_some_and(|m| m.radiance.is_some());
             let water = surface.is_some_and(|m| m.water.is_some());
             let key = (mat.name.clone(), source.wind);
@@ -194,7 +194,7 @@ pub fn load(
                 *id
             } else {
                 let mut mat = (*mat).clone();
-                if let Some(info) = surfaces.get(&mat.name) {
+                if let Some(info) = surface {
                     if let Some(layers) = info.optics {
                         layers
                             .validate()
@@ -217,11 +217,11 @@ pub fn load(
                     if let Some(wave) = info.water {
                         mat.water_wave_params = wave;
                         mat.water_foam_strength = 0.04;
-                        mat.shading = ShadingModel::Water;
+                        mat.shading = ShadingModel::WATER;
                     }
                     if let Some(color) = info.radiance {
                         mat.emissive = color;
-                        mat.shading = ShadingModel::Emitter;
+                        mat.shading = ShadingModel::EMITTER;
                     }
                     if let Some(name) = &info.surface {
                         if !textures.contains_key(name) {
@@ -234,7 +234,7 @@ pub fn load(
                     }
                 }
                 if source.wind && mat.flags.contains(MaterialFlags::DOUBLE_SIDED) {
-                    mat.shading = ShadingModel::Foliage;
+                    mat.shading = ShadingModel::FOLIAGE;
                 }
                 let id = assets
                     .insert_named(&format!("afterlight/surface/{}/{}", key.0, key.1), mat)

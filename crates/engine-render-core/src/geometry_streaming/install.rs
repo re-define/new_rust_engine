@@ -212,7 +212,7 @@ impl GeometryStreamingSystem {
         let banks = std::array::from_fn(|i| {
             self.root_banks
                 .get(i)
-                .map_or(vk::Buffer::null(), |b| b.handle)
+                .map_or(engine_rhi::BufferHandle::null(), |b| b.handle)
         });
         let mut writes = PageWrites::new(banks, self.stream_pool_buf.handle);
         // Allow the ring to wrap at the largest possible page in this batch.

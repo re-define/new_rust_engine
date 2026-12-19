@@ -1,7 +1,8 @@
 //! Run shared Slang math on the actual device, without a swapchain or scene.
 use anyhow::{Result, ensure};
+use engine_rhi::{BufferUsage, MemoryLocation, ShaderStage};
 use engine_rhi_vulkan::{
-    BindlessHeap, GpuBuffer, MemoryClass, MemoryLocation, VulkanDevice, pipelines::PipelinePool, vk,
+    BindlessHeap, GpuBuffer, MemoryClass, VulkanDevice, pipelines::PipelinePool,
 };
 
 #[test]
@@ -41,22 +42,20 @@ fn optical_shader_contracts() -> Result<()> {
         MemoryClass::Readback,
         "Optical checks",
         (SCRATCH_OFFSET + 2048) as u64,
-        vk::BufferUsageFlags::STORAGE_BUFFER,
+        BufferUsage::STORAGE_BUFFER,
         MemoryLocation::GpuToCpu,
     )?;
     // The shader does not index any bindless image. Only the output address
     // and the common pipeline layout are needed for these pure calculations.
-    device.immediate_submit(|cmd| unsafe {
-        let api = &device.device;
-        api.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, cs);
-        api.cmd_push_constants(
-            cmd,
+    device.immediate_submit(|enc| {
+        enc.bind_compute_pipeline(cs);
+        enc.push_constants(
             heap.pipeline_layout,
-            vk::ShaderStageFlags::ALL,
+            ShaderStage::ALL,
             0,
-            bytemuck::bytes_of(&output.device_address),
+            &output.device_address,
         );
-        api.cmd_dispatch(cmd, 1, 1, 1);
+        enc.dispatch(1, 1, 1);
     })?;
     let data = output.read_mapped()?;
     let result = &bytemuck::cast_slice::<_, u32>(data)[..TESTS];

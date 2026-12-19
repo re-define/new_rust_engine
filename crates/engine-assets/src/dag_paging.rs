@@ -969,12 +969,9 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
 
 /// Deterministic 64-bit FNV-1a fingerprint for `.ndag` v12 (includes normals + flags + skinning + voxel mode).
 pub fn compute_paged_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h: u64 = engine_core::FNV1A_64_OFFSET;
     let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        h = engine_core::fnv1a_64_extend(h, bytes);
     };
     mix(&DAG_BINARY_MAGIC);
     mix(&NDAG_VERSION.to_le_bytes());

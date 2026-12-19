@@ -1,8 +1,10 @@
 mod playback;
 mod simulation;
 use crate::TraversalPath;
-use crate::layered::{LayeredMove, MixMode};
-use crate::modes::{FallingMode, ModeId, MovementMode, SlidingMode, TraversalMode, WalkingMode};
+use crate::layered::{LayerFlags, LayeredMove, MixMode};
+use crate::modes::{
+    FallingMode, ModeId, MoveContext, MovementMode, SlidingMode, TraversalMode, WalkingMode,
+};
 use engine_core::EntityId;
 use engine_core::motion::{MotionCommand, MotionProgram};
 pub use engine_core::motion::{RootMotionDelta, TrajectoryPoint, TrajectoryPrediction};
@@ -11,6 +13,8 @@ use glam::{DVec3, Quat, Vec3};
 pub use playback::{MoverCheckpoint, StepReport};
 use serde::{Deserialize, Serialize};
 pub use simulation::{GraphMove, GraphStep, MotionSources, ResolvedStep, StepGraph};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MovementEvents {
@@ -53,7 +57,7 @@ impl Default for MoverSyncState {
             position: DVec3::ZERO,
             orientation: Quat::IDENTITY,
             velocity: Vec3::ZERO,
-            active_mode: ModeId::Walking,
+            active_mode: ModeId::WALKING,
             grounded: true,
             ground_normal: Vec3::Y,
             support: None,
@@ -112,6 +116,7 @@ pub struct MoverComponent {
     walking: WalkingMode,
     falling: FallingMode,
     pub(crate) sliding: SlidingMode,
+    custom_modes: HashMap<ModeId, Arc<dyn MovementMode>>,
 }
 
 impl MoverComponent {
@@ -133,7 +138,42 @@ impl MoverComponent {
             walking: WalkingMode::default(),
             falling: FallingMode::default(),
             sliding: SlidingMode::default(),
+            custom_modes: HashMap::new(),
         }
+    }
+
+    /// Register a custom (or replacement) `MovementMode` under an open `ModeId`.
+    pub fn register_mode(&mut self, id: ModeId, mode: Arc<dyn MovementMode>) {
+        self.custom_modes.insert(id, mode);
+    }
+
+    /// Activate any built-in or registered custom `MovementMode`.
+    pub fn set_active_mode(&mut self, id: ModeId) -> bool {
+        let known = self.custom_modes.contains_key(&id)
+            || matches!(
+                id,
+                ModeId::WALKING
+                    | ModeId::FALLING
+                    | ModeId::VAULTING
+                    | ModeId::MANTLING
+                    | ModeId::SLIDING
+            );
+        if known {
+            self.state.active_mode = id;
+            self.state.mode_time = 0.0;
+            if !id.is_traversal() {
+                self.state.traversal = None;
+            }
+        }
+        known
+    }
+
+    pub fn set_gravity(&mut self, gravity: f32) {
+        self.falling.gravity = gravity;
+    }
+
+    pub fn gravity(&self) -> f32 {
+        self.falling.gravity
     }
 
     /// Physics uses the capsule center, animation and movement use the feet.
@@ -153,11 +193,15 @@ impl MoverComponent {
     }
 
     fn active_mode_ref(&self) -> &dyn MovementMode {
+        if let Some(custom) = self.custom_modes.get(&self.state.active_mode) {
+            return custom.as_ref();
+        }
         match self.state.active_mode {
-            ModeId::Walking => &self.walking,
-            ModeId::Falling => &self.falling,
-            ModeId::Vaulting | ModeId::Mantling => &TraversalMode,
-            ModeId::Sliding => &self.sliding,
+            ModeId::WALKING => &self.walking,
+            ModeId::FALLING => &self.falling,
+            ModeId::VAULTING | ModeId::MANTLING => &TraversalMode,
+            ModeId::SLIDING => &self.sliding,
+            _ => &self.walking,
         }
     }
 
@@ -166,7 +210,7 @@ impl MoverComponent {
     pub fn simulate_frame(
         &mut self,
         input: &MoverInputCmd,
-        query: Option<engine_physics::QueryView<'_>>,
+        query: Option<&dyn PhysicsSceneQuery>,
         plan: engine_core::time::StepPlan,
     ) -> TrajectoryPrediction {
         self.simulate_with_motion(input, query, plan, None)
@@ -177,7 +221,7 @@ impl MoverComponent {
     pub fn simulate_with_motion(
         &mut self,
         input: &MoverInputCmd,
-        query: Option<engine_physics::QueryView<'_>>,
+        query: Option<&dyn PhysicsSceneQuery>,
         plan: engine_core::time::StepPlan,
         motion: Option<&dyn crate::TraversalMotion>,
     ) -> TrajectoryPrediction {
@@ -187,7 +231,7 @@ impl MoverComponent {
     pub fn simulate_with_graph(
         &mut self,
         input: &MoverInputCmd,
-        query: Option<engine_physics::QueryView<'_>>,
+        query: Option<&dyn PhysicsSceneQuery>,
         plan: engine_core::time::StepPlan,
         motion: Option<&dyn crate::TraversalMotion>,
         program: Option<&dyn MotionProgram>,
@@ -207,7 +251,7 @@ impl MoverComponent {
     pub fn simulate(
         &mut self,
         input: &MoverInputCmd,
-        query: Option<engine_physics::QueryView<'_>>,
+        query: Option<&dyn PhysicsSceneQuery>,
         plan: engine_core::time::StepPlan,
         mut sources: MotionSources<'_>,
     ) -> TrajectoryPrediction {
@@ -244,7 +288,7 @@ impl MoverComponent {
                 cmd.slide_pressed = self.frame.pending_buttons & 4 != 0;
                 self.frame.pending_buttons = 0;
                 self.frame.previous = Some((self.state.position, self.state.orientation));
-                let substep = query.map(|q| q.at_substep(index as u32));
+                let substep = query.map(|q| engine_physics::SubstepQuery::new(q, index as u32));
                 let accumulated = sources
                     .graph
                     .is_some()
@@ -330,7 +374,7 @@ impl MoverComponent {
             }
         }
         let input = &cmd;
-        if input.jump_pressed && matches!(self.state.active_mode, ModeId::Walking | ModeId::Falling)
+        if input.jump_pressed && matches!(self.state.active_mode, ModeId::WALKING | ModeId::FALLING)
         {
             // Walking off a ledge consumes the ground jump.
             let used = if was_grounded {
@@ -342,7 +386,7 @@ impl MoverComponent {
                 self.state.jumps = used + 1;
                 self.state.velocity.y = self.jump_speed;
                 self.state.grounded = false;
-                self.state.active_mode = ModeId::Falling;
+                self.state.active_mode = ModeId::FALLING;
                 self.state.mode_time = 0.;
                 self.events.jump = self.state.jumps;
             }
@@ -353,14 +397,20 @@ impl MoverComponent {
             ((self.state.mode_time + dt) / path.duration_s).min(1.)
         });
         self.state.dashing = false;
+        let move_ctx = MoveContext {
+            dt,
+            gravity: self.falling.gravity,
+        };
         // 1. Base mode proposed move
-        let mut proposed = self.active_mode_ref().generate_move(input, &self.state, dt);
+        let mut proposed = self
+            .active_mode_ref()
+            .generate_move(input, &self.state, move_ctx);
 
-        // 2. Mix active Layered Moves (Dash / Knockback)
+        // 2. Mix active Layered Moves (Dash / Knockback / custom)
         let layered = !self.layered_moves.is_empty();
         let mut i = 0;
         while !traversing && i < self.layered_moves.len() {
-            self.state.dashing |= self.layered_moves[i].is_dash();
+            self.state.dashing |= self.layered_moves[i].flags().contains(LayerFlags::DASH);
             let mix = self.layered_moves[i].mix_mode();
             let (lm_move, finished) = self.layered_moves[i].generate_move(&self.state, dt);
             proposed.mix(mix, lm_move);
@@ -430,12 +480,19 @@ impl MoverComponent {
                 remaining -= safe;
                 let inward = remaining.dot(hit.normal);
                 if inward >= -1e-6 {
-                    delta += remaining;
-                    break;
+                    // Touching or grazing a parallel surface: nudge slightly clear along its normal
+                    // and continue sweeping so another obstacle further along `remaining` is never skipped.
+                    let nudge = if safe.length_squared() < 1e-12 {
+                        0.002
+                    } else {
+                        0.001
+                    };
+                    origin += (hit.normal * nudge).as_dvec3();
+                    continue;
                 }
                 remaining -= hit.normal * inward;
                 if traversing && hit.normal.y < 0.65 {
-                    self.state.traversal = None;
+                    self.cancel_traversal();
                     break;
                 }
             }
@@ -464,7 +521,7 @@ impl MoverComponent {
                     self.state.velocity += kick;
                     self.state.support = None;
                     self.state.grounded = false;
-                    self.state.active_mode = ModeId::Falling;
+                    self.state.active_mode = ModeId::FALLING;
                     self.state.mode_time = 0.;
                     self.state.traversal = None;
                     self.state.jumps = 1;
@@ -549,7 +606,7 @@ impl MoverComponent {
         {
             self.state.active_mode = m;
             self.state.mode_time = 0.0;
-            if !matches!(m, ModeId::Vaulting | ModeId::Mantling) {
+            if !m.is_traversal() {
                 self.state.traversal = None;
             }
         }

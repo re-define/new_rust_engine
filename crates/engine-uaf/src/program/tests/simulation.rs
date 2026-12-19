@@ -107,6 +107,8 @@ fn display_cadence_cannot_advance_nodes_duplicate_events_or_change_fixed_history
                 stack: &stack,
                 interval: 1. / 15.,
                 reset: false,
+                force_full_skeleton: false,
+                mover_active: true,
                 ctx,
             }];
             assert_eq!(evaluate_pose_jobs(&pool, &mut jobs), 0);
