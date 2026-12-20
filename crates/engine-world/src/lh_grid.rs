@@ -209,64 +209,12 @@ impl<T: Copy + Eq + Hash> LooseHierarchicalGrid<T> {
         &self.level_counts
     }
 
-    /// Query all items whose AABB overlaps `[qmin, qmax]` across all occupied hierarchical levels.
-    pub fn query_aabb(&self, qmin: DVec3, qmax: DVec3, out: &mut Vec<T>) {
-        out.clear();
-        if self.is_empty() {
-            return;
-        }
-        let bmin = qmin.min(qmax);
-        let bmax = qmin.max(qmax);
-        for level in 0..self.config.max_levels {
-            if self.level_counts[level as usize] == 0 {
-                continue;
-            }
-            let size = self.cell_size(level);
-            let pad = size * self.config.overhang_ratio;
-            let expanded_min = bmin - DVec3::splat(pad);
-            let expanded_max = bmax + DVec3::splat(pad);
-            let cmin = self.coord_at_level(expanded_min, level);
-            let cmax = self.coord_at_level(expanded_max, level);
-
-            let y_range = if self.config.enable_vertical {
-                cmin.y..=cmax.y
-            } else {
-                0..=0
-            };
-
-            for cy in y_range {
-                for cz in cmin.z..=cmax.z {
-                    for cx in cmin.x..=cmax.x {
-                        let key = LhCellId {
-                            level,
-                            coord: IVec3::new(cx, cy, cz),
-                        };
-                        if let Some(items) = self.cells.get(&key) {
-                            for item in items {
-                                if item.max.x >= bmin.x
-                                    && item.min.x <= bmax.x
-                                    && item.max.z >= bmin.z
-                                    && item.min.z <= bmax.z
-                                    && (!self.config.enable_vertical
-                                        || (item.max.y >= bmin.y && item.min.y <= bmax.y))
-                                {
-                                    out.push(item.id);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Query all items intersecting the sphere `(center, radius)`.
-    pub fn query_sphere(&self, center: DVec3, radius: f64, out: &mut Vec<T>) {
-        let r = radius.max(0.0);
-        let r2 = r * r;
-        let bmin = center - DVec3::splat(r);
-        let bmax = center + DVec3::splat(r);
-        out.clear();
+    fn for_each_candidate_in_bounds(
+        &self,
+        bmin: DVec3,
+        bmax: DVec3,
+        mut visit: impl FnMut(&LhGridItem<T>),
+    ) {
         if self.is_empty() {
             return;
         }
@@ -292,23 +240,54 @@ impl<T: Copy + Eq + Hash> LooseHierarchicalGrid<T> {
                         };
                         if let Some(items) = self.cells.get(&key) {
                             for item in items {
-                                let clamped = center.clamp(item.min, item.max);
-                                let d2 = if self.config.enable_vertical {
-                                    center.distance_squared(clamped)
-                                } else {
-                                    let dx = center.x - clamped.x;
-                                    let dz = center.z - clamped.z;
-                                    dx * dx + dz * dz
-                                };
-                                if d2 <= r2 {
-                                    out.push(item.id);
-                                }
+                                visit(item);
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    /// Query all items whose AABB overlaps `[qmin, qmax]` across all occupied hierarchical levels.
+    pub fn query_aabb(&self, qmin: DVec3, qmax: DVec3, out: &mut Vec<T>) {
+        out.clear();
+        let bmin = qmin.min(qmax);
+        let bmax = qmin.max(qmax);
+        let vertical = self.config.enable_vertical;
+        self.for_each_candidate_in_bounds(bmin, bmax, |item| {
+            if item.max.x >= bmin.x
+                && item.min.x <= bmax.x
+                && item.max.z >= bmin.z
+                && item.min.z <= bmax.z
+                && (!vertical || (item.max.y >= bmin.y && item.min.y <= bmax.y))
+            {
+                out.push(item.id);
+            }
+        });
+    }
+
+    /// Query all items intersecting the sphere `(center, radius)`.
+    pub fn query_sphere(&self, center: DVec3, radius: f64, out: &mut Vec<T>) {
+        out.clear();
+        let r = radius.max(0.0);
+        let r2 = r * r;
+        let bmin = center - DVec3::splat(r);
+        let bmax = center + DVec3::splat(r);
+        let vertical = self.config.enable_vertical;
+        self.for_each_candidate_in_bounds(bmin, bmax, |item| {
+            let clamped = center.clamp(item.min, item.max);
+            let d2 = if vertical {
+                center.distance_squared(clamped)
+            } else {
+                let dx = center.x - clamped.x;
+                let dz = center.z - clamped.z;
+                dx * dx + dz * dz
+            };
+            if d2 <= r2 {
+                out.push(item.id);
+            }
+        });
     }
 }
 

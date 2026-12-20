@@ -15,10 +15,10 @@ use engine_render_core::{
     DispatchSize, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
     RenderBlackboard, RenderContext, RenderRequests, RenderSystem,
 };
-pub use particles::{ParticleEnergy, ParticleStage, PcgPoints, WorldScatter};
+use particles::{ParticleStage, WorldScatter};
 use pipelines::EffectsPipelines;
-pub use reflections::Reflections;
-pub use transmission::Transmission;
+use reflections::Reflections;
+use transmission::Transmission;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -55,7 +55,7 @@ struct EffectsPush {
 }
 const _: () = assert!(std::mem::size_of::<EffectsPush>() == 56);
 
-pub enum Atmosphere {
+pub(crate) enum Atmosphere {
     FogInject,
     FogIntegrate,
     Composite,

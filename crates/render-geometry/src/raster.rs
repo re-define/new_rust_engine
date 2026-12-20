@@ -5,6 +5,7 @@ use engine_render_core::{RdgImageAccess, RdgImageId, RdgUsage, gpu_scene::DrawIn
 pub(super) fn hardware(
     env: &RenderContext,
     rdg: &mut GpuSystemGraph,
+    pipes: &pipelines::GeometryPipelines,
     dep_id: RdgImageId,
     phase: Phase,
     dag_active: bool,
@@ -64,7 +65,6 @@ pub(super) fn hardware(
     };
     let indirect_stride = std::mem::size_of::<DrawIndexedIndirectCmd>() as u32;
     let batches = &env.gpu_scene.draw_batches;
-    let pipes = crate::pipelines::GeometryPipelines::get(env)?;
     let mut secondary_cmds = env.record_depth_batches(
         batches,
         Format::D32Sfloat,

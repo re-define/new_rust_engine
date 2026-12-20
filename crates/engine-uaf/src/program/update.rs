@@ -333,17 +333,7 @@ impl EvaluationGraph {
                             root.translation += step;
                         }
                         if cfg.warp_rotation {
-                            let cur_fwd = ctx.world_rot * glam::Vec3::Z;
-                            let tgt_fwd = target.target_rot * glam::Vec3::Z;
-                            let cur_yaw = cur_fwd.x.atan2(cur_fwd.z);
-                            let tgt_yaw = tgt_fwd.x.atan2(tgt_fwd.z);
-                            let mut dyaw = tgt_yaw - cur_yaw;
-                            while dyaw > std::f32::consts::PI {
-                                dyaw -= std::f32::consts::TAU;
-                            }
-                            while dyaw < -std::f32::consts::PI {
-                                dyaw += std::f32::consts::TAU;
-                            }
+                            let dyaw = crate::shortest_yaw_delta(ctx.world_rot, target.target_rot);
                             let max_dyaw = cfg.max_rotation_speed_rad * dt;
                             root.yaw_delta +=
                                 (dyaw * alpha.clamp(0.0, 1.0)).clamp(-max_dyaw, max_dyaw);

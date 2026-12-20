@@ -6,7 +6,7 @@ use engine_render_core::{
 };
 
 /// View-frustum froxels cannot supply lights for a hit behind the eye.
-pub struct WorldLightGrid;
+pub(crate) struct WorldLightGrid;
 impl RenderSystem for WorldLightGrid {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.gpu_scene.rays.surface() != 0 || env.lighting.grid != WorldGridDemand::None
@@ -44,7 +44,7 @@ impl RenderSystem for WorldLightGrid {
 
 /// Include hidden casters in the spatial revision before any history
 /// consumers run. A changed GPU slot order alone leaves this sum invariant.
-pub struct WorldOccluders;
+pub(crate) struct WorldOccluders;
 impl RenderSystem for WorldOccluders {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.lighting.grid == WorldGridDemand::LightsAndOccluders

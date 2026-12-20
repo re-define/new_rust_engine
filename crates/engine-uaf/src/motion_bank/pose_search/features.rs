@@ -333,7 +333,6 @@ impl Schema {
                         .abstract_skeleton
                         .label_binding
                         .resolve_bone_index(bone, &bank.bone_names)
-                        .or_else(|| bank.bone_names.iter().position(|name| name == bone))
                         .with_context(|| format!("unknown pose search bone or label '{bone}'"))?;
                     6
                 }
@@ -342,7 +341,6 @@ impl Schema {
                         .abstract_skeleton
                         .label_binding
                         .resolve_bone_index(bone, &bank.bone_names)
-                        .or_else(|| bank.bone_names.iter().position(|name| name == bone))
                         .with_context(|| format!("unknown pose search bone or label '{bone}'"))?;
                     axes.indices().len()
                 }
@@ -498,26 +496,8 @@ fn phase(bank: &MotionBank, sample: usize, fraction: f32) -> f32 {
 
 #[inline]
 fn sample_bone_rot(frame: &Frame, bank: &MotionBank, joint: usize) -> Quat {
-    if frame.mirrored {
-        let paired = bank
-            .mirror_table
-            .paired_bone
-            .get(joint)
-            .copied()
-            .unwrap_or(joint);
-        let q = frame
-            .rotations
-            .get(paired)
-            .copied()
-            .unwrap_or(Quat::IDENTITY);
-        Quat::from_xyzw(q.x, -q.y, -q.z, q.w)
-    } else {
-        frame
-            .rotations
-            .get(joint)
-            .copied()
-            .unwrap_or(Quat::IDENTITY)
-    }
+    bank.mirror_table
+        .sample_rotation(frame.rotations, joint, frame.mirrored)
 }
 
 /// Deterministic hip-relative bone position accumulated along the bone parent chain.

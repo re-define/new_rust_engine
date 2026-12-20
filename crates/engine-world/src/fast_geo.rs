@@ -94,16 +94,11 @@ pub struct FastGeoCollider {
 impl FastGeoCollider {
     /// Compute a collision-free deterministic surrogate key for `(coord, page_tag, index)`.
     pub fn deterministic_key(coord: IVec3, page_tag: u32, index: u32) -> u64 {
-        let mut h = ((coord.x as u64) & 0xffff_ffff)
+        let seed = ((coord.x as u64) & 0xffff_ffff)
             ^ (((coord.z as u64) & 0xffff_ffff) << 32)
-            ^ ((coord.y as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        h ^= (u64::from(page_tag) << 32) | u64::from(index);
-        h ^= h >> 30;
-        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h ^= h >> 27;
-        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-        h ^= h >> 31;
-        h | FAST_GEO_SURROGATE_BIT
+            ^ ((coord.y as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            ^ ((u64::from(page_tag) << 32) | u64::from(index));
+        engine_core::splitmix64(seed) | FAST_GEO_SURROGATE_BIT
     }
 
     pub fn new(

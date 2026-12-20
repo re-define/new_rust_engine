@@ -1,6 +1,6 @@
 //! Backend-agnostic RHI scalar types, formats, layouts, and bitflag masks.
 
-use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
+use std::ops::{BitOr, BitOrAssign};
 
 macro_rules! define_flags {
     ($(#[$meta:meta])* $name:ident($repr:ty) { $($const_name:ident = $val:expr;)* }) => {
@@ -10,19 +10,7 @@ macro_rules! define_flags {
         pub struct $name($repr);
 
         impl $name {
-            pub const EMPTY: Self = Self(0);
-
             $(pub const $const_name: Self = Self($val);)*
-
-            #[inline]
-            pub const fn empty() -> Self {
-                Self(0)
-            }
-
-            #[inline]
-            pub const fn from_raw(bits: $repr) -> Self {
-                Self(bits)
-            }
 
             #[inline]
             pub const fn as_raw(self) -> $repr {
@@ -43,11 +31,6 @@ macro_rules! define_flags {
             pub const fn intersects(self, other: Self) -> bool {
                 (self.0 & other.0) != 0
             }
-
-            #[inline]
-            pub const fn union(self, other: Self) -> Self {
-                Self(self.0 | other.0)
-            }
         }
 
         impl BitOr for $name {
@@ -62,29 +45,6 @@ macro_rules! define_flags {
             #[inline]
             fn bitor_assign(&mut self, rhs: Self) {
                 self.0 |= rhs.0;
-            }
-        }
-
-        impl BitAnd for $name {
-            type Output = Self;
-            #[inline]
-            fn bitand(self, rhs: Self) -> Self {
-                Self(self.0 & rhs.0)
-            }
-        }
-
-        impl BitAndAssign for $name {
-            #[inline]
-            fn bitand_assign(&mut self, rhs: Self) {
-                self.0 &= rhs.0;
-            }
-        }
-
-        impl Not for $name {
-            type Output = Self;
-            #[inline]
-            fn not(self) -> Self {
-                Self(!self.0)
             }
         }
     };
@@ -219,7 +179,7 @@ define_flags!(
         COLOR_ATTACHMENT_OUTPUT = 1 << 6;
         COMPUTE_SHADER = 1 << 7;
         ALL_TRANSFER = 1 << 8;
-        TRANSFER = 1 << 8;
+        TRANSFER = Self::ALL_TRANSFER.0;
         COPY = 1 << 9;
         ALL_GRAPHICS = 1 << 10;
         ALL_COMMANDS = 1 << 11;

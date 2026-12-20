@@ -4,7 +4,7 @@
 use crate::{UafEvalContext, UafInstance};
 use engine_core::EntityId;
 use engine_core::motion::RootMotionDelta;
-use glam::{DVec3, Quat, Vec3};
+use glam::{DVec3, Quat};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,8 +13,6 @@ pub enum WarpMode {
     /// preserving original clip acceleration/deceleration cadence.
     #[default]
     SkewWarp,
-    ScaleWarp,
-    DirectBlend,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -121,33 +119,10 @@ impl MotionWarpingTrait {
                         out.translation = remaining_world * frac;
                     }
                 }
-                WarpMode::ScaleWarp => {
-                    let cur_len = authored_remaining_travel.length().max(0.05);
-                    let scale = (remaining_world.length() / cur_len).clamp(0.25, 3.0);
-                    out.translation = authored_step.translation * scale;
-                    if authored_step.translation.length_squared() < 1e-6 {
-                        out.translation = remaining_world * frac;
-                    }
-                }
-                WarpMode::DirectBlend => {
-                    let smooth = frac * frac * (3.0 - 2.0 * frac);
-                    out.translation = remaining_world * smooth.max(frac);
-                }
             }
 
             // Smooth yaw alignment toward WarpTarget
-            let cur_fwd = ctx.world_rot * Vec3::Z;
-            let tgt_fwd = target.world_rot * Vec3::Z;
-            let cur_yaw = cur_fwd.x.atan2(cur_fwd.z);
-            let tgt_yaw = tgt_fwd.x.atan2(tgt_fwd.z);
-            let mut dyaw = tgt_yaw - cur_yaw;
-            while dyaw > std::f32::consts::PI {
-                dyaw -= std::f32::consts::TAU;
-            }
-            while dyaw < -std::f32::consts::PI {
-                dyaw += std::f32::consts::TAU;
-            }
-            out.yaw_delta = dyaw * frac;
+            out.yaw_delta = crate::shortest_yaw_delta(ctx.world_rot, target.world_rot) * frac;
             break;
         }
         out

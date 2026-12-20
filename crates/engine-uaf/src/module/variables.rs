@@ -65,12 +65,6 @@ pub struct VariableHandle {
     pub(crate) scope: VariableScope,
 }
 
-impl VariableHandle {
-    pub fn scope(self) -> VariableScope {
-        self.scope
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct VariableSlot {
     pub name: Arc<str>,
@@ -121,25 +115,13 @@ impl ModuleVariableLayout {
         })
     }
 
-    pub fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
-
     pub fn has_input_bindings(&self) -> bool {
         self.slots.iter().any(|s| s.scope == VariableScope::Input)
     }
-
-    pub fn names(&self) -> impl Iterator<Item = (&str, VariableScope)> {
-        self.slots.iter().map(|s| (s.name.as_ref(), s.scope))
-    }
 }
 
-/// Per-instance variable storage with proxy staging (`ExecuteBindings_GT` -> `ExecuteBindings_WT`),
-/// live debug overrides, and published outputs (`EndTick`).
+/// Per-instance variable storage with proxy staging (`ExecuteBindings_GT` -> `ExecuteBindings_WT`)
+/// and published outputs (`EndTick`).
 #[derive(Clone, Debug, Default)]
 pub struct ModuleVariableContainer {
     module_id: u64,
@@ -149,8 +131,6 @@ pub struct ModuleVariableContainer {
     proxy_snapshot: Vec<Option<VariableValue>>,
     /// Published output values visible to external readers after `EndTick`.
     published: Vec<VariableValue>,
-    /// Optional debug/live overrides applied right before execution.
-    overrides: BTreeMap<usize, VariableValue>,
     /// Revision incremented each time `publish_outputs()` completes.
     output_revision: u64,
 }
@@ -163,7 +143,6 @@ impl ModuleVariableContainer {
             proxy_snapshot: vec![None; defaults.len()],
             published: defaults.clone(),
             working: defaults,
-            overrides: BTreeMap::new(),
             output_revision: 0,
         }
     }
@@ -211,42 +190,12 @@ impl ModuleVariableContainer {
         Ok(())
     }
 
-    pub fn set_override(
-        &mut self,
-        layout: &ModuleVariableLayout,
-        handle: VariableHandle,
-        value: VariableValue,
-    ) -> Result<()> {
-        ensure!(
-            handle.module_id == self.module_id && handle.module_id == layout.module_id,
-            "foreign variable handle"
-        );
-        ensure!(
-            value.is_valid() && layout.slots[handle.index].default.same_type(&value),
-            "invalid override for '{}'",
-            layout.slots[handle.index].name
-        );
-        self.overrides.insert(handle.index, value);
-        Ok(())
-    }
-
-    pub fn clear_override(&mut self, handle: VariableHandle) {
-        if handle.module_id == self.module_id {
-            self.overrides.remove(&handle.index);
-        }
-    }
-
     /// Commits game-thread staged input bindings into the worker-visible working buffer
-    /// (mirrors `ExecuteBindings_GT` -> `ExecuteBindings_WT` + `ApplyVariableOverrides`).
+    /// (mirrors `ExecuteBindings_GT` -> `ExecuteBindings_WT`).
     pub fn apply_staged_bindings(&mut self) {
         for (slot, staged) in self.working.iter_mut().zip(&mut self.proxy_snapshot) {
             if let Some(value) = staged.take() {
                 *slot = value;
-            }
-        }
-        for (&index, value) in &self.overrides {
-            if let Some(slot) = self.working.get_mut(index) {
-                *slot = value.clone();
             }
         }
     }

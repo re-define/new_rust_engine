@@ -4,11 +4,12 @@ use super::*;
 pub(super) fn record(
     env: &RenderContext,
     rdg: &mut GpuSystemGraph,
-    bb: &mut RenderBlackboard,
+    ctx: &VsmContext,
     virtual_pages: bool,
 ) -> Result<()> {
     let scene = env.gpu_scene;
-    let (vsm, vsm_res) = VsmShadowState::bind(env, rdg, bb)?;
+    let vsm = &ctx.vsm;
+    let vsm_res = ctx.res;
     let fb = env.frame_buffers();
     let [near_clusters, far_clusters] = fb.shadow_triangle_queues();
     let smap_id = (!virtual_pages).then_some(vsm_res.far_map);
@@ -84,9 +85,7 @@ pub(super) fn record(
     let cam_bda = fb.camera_buf.device_address;
     let inst_bda = scene.instances_gpu_buf.device_address;
     let skin_bda = fb.skins_gpu_buf.device_address;
-    let dag_active = scene.device.supports_mesh_shader
-        && scene.active_dag_instance_count > 0
-        && scene.active_instance_count > 0;
+    let dag_active = scene.clusters_active();
     let depth_format = if virtual_pages {
         Format::Undefined
     } else {
@@ -105,7 +104,7 @@ pub(super) fn record(
             }
         },
     );
-    let pipelines = ShadowPipelines::get(env)?;
+    let pipelines = &ctx.pipes;
     let indirect_stride = std::mem::size_of::<DrawIndexedIndirectCmd>() as u32;
     let pipeline = if virtual_pages {
         pipelines.vsm_raster

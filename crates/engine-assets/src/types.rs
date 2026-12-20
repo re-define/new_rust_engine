@@ -295,16 +295,6 @@ pub fn material_schema_registry() -> &'static MaterialSchemaRegistry {
     REGISTRY.get_or_init(MaterialSchemaRegistry::new)
 }
 
-/// Extensible typed material parameter value for custom shading schemas.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub enum MaterialParam {
-    Scalar(f32),
-    Vec2([f32; 2]),
-    Vec3([f32; 3]),
-    Vec4([f32; 4]),
-    Uint(u32),
-}
-
 /// Explicit, scene-agnostic per-material feature bitflags packed into `GpuMaterial.extra_slots.w`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaterialFlags(pub u32);
@@ -392,10 +382,6 @@ pub struct MaterialAsset {
     /// Conservative NDAG displacement bounds, in world meters and mesh units respectively.
     pub max_world_offset: f32,
     pub max_local_displacement: f32,
-    /// Open named parameters for custom shading schemas & plugins.
-    pub extra_params: std::collections::BTreeMap<String, MaterialParam>,
-    /// Open named texture slot bindings for custom shading schemas & plugins.
-    pub extra_textures: std::collections::BTreeMap<String, AssetHandle<TextureAsset>>,
 }
 
 impl Default for MaterialAsset {
@@ -430,8 +416,6 @@ impl Default for MaterialAsset {
             water_wave_params: [1.0, 0.0, 0.0, 0.0],
             max_world_offset: 0.,
             max_local_displacement: 0.,
-            extra_params: std::collections::BTreeMap::new(),
-            extra_textures: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -577,32 +561,14 @@ pub fn pack_oct_normal_snorm16x2(n: [f32; 3]) -> u32 {
 
 #[inline]
 pub fn pack_skin_vertex(joints: [u16; 4], weights: [f32; 4]) -> GpuSkinVertex {
-    let j0 = joints[0].min(255) as u32;
-    let j1 = joints[1].min(255) as u32;
-    let j2 = joints[2].min(255) as u32;
-    let j3 = joints[3].min(255) as u32;
-    let sum = (weights[0] + weights[1] + weights[2] + weights[3]).max(0.0);
-    let wu = if sum > 1e-5 {
-        let mut q = [0u32; 4];
-        let mut rem = 255i32;
-        let mut best_i = 0usize;
-        let mut best_w = -1.0f32;
-        for i in 0..4 {
-            let wn = (weights[i].max(0.0) / sum).clamp(0.0, 1.0);
-            if wn > best_w {
-                best_w = wn;
-                best_i = i;
-            }
-            q[i] = (wn * 255.0).round().min(255.0) as u32;
-            rem -= q[i] as i32;
-        }
-        q[best_i] = (q[best_i] as i32 + rem).clamp(0, 255) as u32;
-        q
+    let j = joints.map(|v| v.min(255) as u8);
+    let w = if weights.iter().map(|w| w.max(0.0)).sum::<f32>() > 1e-5 {
+        crate::sggx::quantize_weights_u8(&weights)
     } else {
-        [0, 0, 0, 0]
+        [0; 4]
     };
     GpuSkinVertex {
-        joints_u8x4: j0 | (j1 << 8) | (j2 << 16) | (j3 << 24),
-        weights_u8x4: wu[0] | (wu[1] << 8) | (wu[2] << 16) | (wu[3] << 24),
+        joints_u8x4: u32::from_le_bytes(j),
+        weights_u8x4: u32::from_le_bytes(w),
     }
 }

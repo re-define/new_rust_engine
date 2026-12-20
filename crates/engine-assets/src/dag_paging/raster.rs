@@ -1,7 +1,8 @@
 //! Estimate loop work for software rasterization. For triangle clusters
 //! only, bits 2..15 are free (bricks use them for joint masks). The leaf
 //! toggle and high 16-bit child page index retain their original meaning.
-use super::{GpuVertex, Vec3};
+use crate::types::GpuVertex;
+use glam::Vec3;
 
 /// Expected AABB samples per triangle divided by squared cluster diameter.
 /// A triangle's area alone misses the empty loops of diagonal slivers. The

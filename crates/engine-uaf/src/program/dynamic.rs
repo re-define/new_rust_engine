@@ -88,11 +88,6 @@ pub struct LayerId {
     pub(super) stack: usize,
     serial: u64,
 }
-impl LayerId {
-    pub fn serial(self) -> u64 {
-        self.serial
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerPhase {

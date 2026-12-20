@@ -14,8 +14,6 @@ macro_rules! define_handle {
         pub struct $name(u64);
 
         impl $name {
-            pub const NULL: Self = Self(0);
-
             #[inline]
             pub const fn null() -> Self {
                 Self(0)

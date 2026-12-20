@@ -6,6 +6,18 @@ mod inspection;
 mod movement;
 pub use movement::AgentGraphStep;
 mod physics;
+#[cfg(test)]
+mod tests;
+mod types;
+use types::{
+    ActorInput, AnimationScratch, ControllerJob, MovementResult, RigBinding, pose_interval,
+};
+pub use types::{
+    AgentBehavior, AgentCheckpoint, AgentController, AgentMotion, AgentUpdate, AgentView,
+    AnimationEvents, EngineConfig, FrameOutcome, FrameTimings, NpcAgent, NpcMoverSystem,
+    PreparedSurface,
+};
+
 use crate::render_thread::{RenderThread, RenderThreadMetrics};
 use crate::simulation::{self, AgentActivity, BodyBindings};
 use crate::telemetry::{ChunkSummaryItem, EngineBridgeEnd};
@@ -18,12 +30,10 @@ use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_jobs::WorkerPool;
 use engine_mover::{MoverComponent, TrajectoryPrediction};
 use engine_physics::{
-    PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsSceneQuery, PhysicsThread,
-    QueryView, RapierBackend,
+    PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsThread, QueryView,
+    RapierBackend,
 };
-use engine_render_core::reconstruction::{
-    Reconstruction, ReconstructionFactory, ReconstructionMode,
-};
+use engine_render_core::reconstruction::{Reconstruction, ReconstructionMode};
 use engine_render_core::{
     CameraSnapshot, RenderConfig,
     snapshot::{ExtractionCache, SkinSlices, SnapshotInput, foliage_wind_variant},
@@ -40,311 +50,8 @@ pub use graph::WorldSystemGraph;
 pub use physics::{PhysicsFeedback, QueryStamp, SceneQueries};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-
-#[derive(Clone, Debug)]
-pub struct EngineConfig {
-    pub trace: crate::Trace,
-    pub validation: crate::ResourceValidation,
-    pub pipeline: fn() -> engine_render_core::RenderSystemGraph,
-    pub render: engine_render_core::RenderOptions,
-    pub reconstruction_factory: Option<ReconstructionFactory>,
-    pub width: u32,
-    pub height: u32,
-    pub worker_threads: usize,
-    pub world_arena_mib: u32,
-    pub streaming: StreamingConfig,
-    /// Optional offline `.ndag` disk cache directory for instant zero-bake SGGX Cluster DAG loading.
-    pub dag_cache_dir: Option<PathBuf>,
-}
-
-impl Default for EngineConfig {
-    fn default() -> Self {
-        Self {
-            trace: Default::default(),
-            validation: Default::default(),
-            pipeline: crate::default_render_systems,
-            render: Default::default(),
-            reconstruction_factory: None,
-            width: 1280,
-            height: 720,
-            worker_threads: std::thread::available_parallelism()
-                .map(|n| n.get().clamp(2, 8))
-                .unwrap_or(4),
-            world_arena_mib: 128,
-            streaming: StreamingConfig::default(),
-            dag_cache_dir: None,
-        }
-    }
-}
-
-/// Scene construction bundle. The runtime stores each component in the World.
-pub struct NpcAgent {
-    pub entity: EntityId,
-    pub mover: MoverComponent,
-    pub uaf: UafInstance,
-    pub mesh_root_rot: Quat,
-    pub behavior: Box<dyn AgentBehavior>,
-    pub warp_targets: Vec<WarpTarget>,
-}
-
-/// Scene intent and visual attachment configuration. Mover and UAF state
-/// live in their own typed World columns and have independent change ticks.
-pub struct AgentController {
-    pub behavior: Box<dyn AgentBehavior>,
-    pub mesh_root_rot: Quat,
-    pub warp_targets: Vec<WarpTarget>,
-}
-
-pub struct AgentView<'a> {
-    pub entity: EntityId,
-    pub mover: &'a MoverComponent,
-    pub uaf: &'a UafInstance,
-}
-
-/// An opt-in, in-process checkpoint for resimulating a character against a
-/// supplied input/query stream. Does not roll back the physics scene or AI.
-#[derive(Clone)]
-pub struct AgentCheckpoint {
-    mover: engine_mover::MoverCheckpoint,
-    animation: UafInstance,
-}
-impl AgentView<'_> {
-    pub fn checkpoint(&self) -> AgentCheckpoint {
-        AgentCheckpoint {
-            mover: self.mover.checkpoint(),
-            animation: self.uaf.clone(),
-        }
-    }
-}
-impl AgentCheckpoint {
-    pub fn restore(&self, mover: &mut MoverComponent, animation: &mut UafInstance) -> bool {
-        if mover.entity != animation.entity
-            || !animation.can_restore(&self.animation)
-            || !mover.restore(&self.mover)
-        {
-            return false;
-        }
-        animation.clone_from(&self.animation);
-        true
-    }
-}
-
-struct RigBinding {
-    skeleton: Arc<SkeletonAsset>,
-    bank: Arc<MotionBank>,
-    binding: SkeletonBankBinding,
-}
-
-struct ActorInput {
-    index: usize,
-    position: DVec3,
-    rotation: Quat,
-    mesh_rotation: Quat,
-    clip: Option<(&'static str, f32)>,
-    cold: bool,
-    mover_active: bool,
-    skeleton: AssetId,
-    prediction: TrajectoryPrediction,
-    physics: PhysicsAnimFeedback,
-    targets: std::ops::Range<usize>,
-    interval: f32,
-    reset: bool,
-}
-
-/// Stable per-frame output, grouped by entity then ordered by sub-frame crossing time.
-#[derive(Default)]
-pub struct AnimationEvents {
-    pub frame_id: u64,
-    pub entries: Vec<(EntityId, engine_uaf::AnimationNotify)>,
-}
-
-#[derive(Default)]
-struct AnimationScratch {
-    fixed_evaluations: usize,
-    events: Vec<(EntityId, engine_uaf::AnimationNotify)>,
-    physical: HashMap<EntityId, crate::physical::PhysicalPose>,
-    binding_tick: u64,
-    inputs: Vec<ActorInput>,
-    selection: Vec<EntityId>,
-    movement: Vec<MovementResult>,
-    warps: Vec<WarpTarget>,
-    children: Vec<EntityId>,
-    publication: animation::PosePublication,
-    rigs: animation::RigCache,
-}
-
-/// Screen-height hysteresis for distant pose cadence tiers (`Full / 30 Hz / 15 Hz`)
-/// preventing single-pixel boundary oscillation while preserving immediate wake on critical moves.
-fn pose_interval(projected_height: f32, critical: bool, prev_interval: f32) -> f32 {
-    if critical {
-        return 0.0;
-    }
-    let full_threshold = if prev_interval == 0.0 { 42.0 } else { 48.0 };
-    let mid_threshold = if prev_interval <= 1.0 / 30.0 + 1e-4 {
-        16.0
-    } else {
-        20.0
-    };
-    if projected_height > full_threshold {
-        0.0
-    } else if projected_height > mid_threshold {
-        1.0 / 30.0
-    } else {
-        1.0 / 15.0
-    }
-}
-
-/// Constant angular velocity around a fixed axis, stepped on `Phase::FixedSimulation`.
-pub struct RotationMotor {
-    pub entity: EntityId,
-    pub center: DVec3,
-    pub axis: Vec3,
-    pub base_rot: Quat,
-    pub omega: f32,
-    pub angle: f32,
-    /// Previous fixed-step angle for smooth `alpha` display interpolation.
-    pub prev_angle: Option<f32>,
-    pub is_kinematic_physics: bool,
-}
-
-/// The application supplies intent, clip choices and any custom movement.
-pub trait AgentBehavior: Send + Sync {
-    /// Opt in only if update has no cross-actor side effects or ordering dependencies.
-    fn parallel_safe(&self) -> bool {
-        false
-    }
-    /// Low-rate planning for actors outside simulation. This callback has no
-    /// mutable access to the Mover or to physics.
-    fn background(&mut self, _feet: DVec3, _elapsed_s: f32, _dt: f32) {}
-    /// Optional input hook for fixed-step graphs. Only the actor's own row
-    /// is writable. Side effects outside the graph must be replay-safe.
-    fn animation_step(&mut self, _step: AgentGraphStep<'_>) {}
-    fn update(&mut self, agent: AgentUpdate<'_>) -> AgentMotion;
-}
-
-pub struct AgentUpdate<'a> {
-    pub mover: &'a MoverComponent,
-    pub motion_graph: Option<&'a engine_uaf::EvaluationGraph>,
-    pub query: Option<&'a dyn engine_physics::PhysicsSceneQuery>,
-    pub time: FrameTime,
-    pub impact: f32,
-    pub player: Option<crate::PlayerInput>,
-}
-
-/// Scene decisions contain intent only. The fixed-step Mover resolves the motion.
-#[derive(Default)]
-pub struct AgentMotion {
-    pub input: engine_mover::MoverInputCmd,
-    pub speeds: Option<(f32, f32)>,
-    pub clip: Option<(&'static str, f32)>,
-    pub dash: Option<engine_mover::DashMove>,
-    pub teleport: Option<DVec3>,
-}
-
-struct ControllerJob<'a> {
-    mover: &'a mut MoverComponent,
-    behavior: &'a mut dyn AgentBehavior,
-    output: &'a mut MovementResult,
-    motion_bank: Option<&'a engine_uaf::MotionBank>,
-    fixed: Option<&'a mut movement::FixedJob<'a>>,
-}
-
-struct MovementResult {
-    npc_idx: usize,
-    skeleton: AssetId,
-    prediction: TrajectoryPrediction,
-    impact_now: f32,
-    impact_end: Option<f32>,
-    active: bool,
-    systems: engine_world::SystemActivity,
-    pose_reset: bool,
-    reset: bool,
-    motion: AgentMotion,
-    ground_offset: f32,
-    fixed_targets: Option<std::ops::Range<usize>>,
-}
-
-pub struct NpcMoverSystem;
-
-impl NpcMoverSystem {
-    fn run(
-        workers: &WorkerPool,
-        jobs: &mut [ControllerJob<'_>],
-        query: QueryView<'_>,
-        time: FrameTime,
-        player: Option<(EntityId, crate::PlayerInput)>,
-    ) {
-        // Partition serial behaviors (e.g., player/scripted controllers with `parallel_safe() == false`)
-        // from parallel-safe crowd actors so one serial actor never forces all NPCs onto the game thread.
-        let run_refs = |batch: &mut [&mut ControllerJob<'_>]| {
-            for controller in batch.iter_mut() {
-                controller.run(query, time, player);
-            }
-            batch.len()
-        };
-        if workers.total_slots() <= 1 || jobs.len() < 32 {
-            for controller in jobs.iter_mut() {
-                controller.run(query, time, player);
-            }
-            return;
-        }
-        let mut parallel_jobs = Vec::with_capacity(jobs.len());
-        let mut serial_jobs = Vec::new();
-        for job in jobs.iter_mut() {
-            if !job.output.active || job.behavior.parallel_safe() {
-                parallel_jobs.push(job);
-            } else {
-                serial_jobs.push(job);
-            }
-        }
-        if parallel_jobs.len() >= 32 {
-            let grain = parallel_jobs
-                .len()
-                .div_ceil(workers.total_slots() * 2)
-                .max(16);
-            workers.count_chunks_mut(&mut parallel_jobs, grain, run_refs);
-        } else {
-            run_refs(&mut parallel_jobs);
-        }
-        if !serial_jobs.is_empty() {
-            run_refs(&mut serial_jobs);
-        }
-    }
-}
-
-pub type RespawnPolicy = Box<dyn Fn(EntityId, DVec3) -> Option<DVec3> + Send + Sync>;
-
-/// CPU stages in milliseconds. The physics solve runs on a separate thread
-/// and belongs to the previous submission. It overlaps game and render work.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct FrameTimings {
-    pub physics_receive: f32,
-    pub physics_solve: f32,
-    pub physics_query_sync: f32,
-    pub streaming: f32,
-    /// Wall time of named scene waves including the ordered command commits.
-    pub scene_systems: f32,
-    pub movement: f32,
-    pub animation: f32,
-    pub migration: f32,
-    pub extraction: f32,
-}
-
-pub struct FrameOutcome {
-    /// Final eye and target after the scene's late camera update.
-    pub rendered_view: (DVec3, DVec3),
-    pub time: FrameTime,
-    pub query_stamp: Option<QueryStamp>,
-    pub simulation_stamp: Option<engine_physics::PhysicsStamp>,
-    pub timings: FrameTimings,
-    pub metrics: RenderThreadMetrics,
-    pub gt_ms: f32,
-    pub rgba8: Option<Vec<u8>>,
-    pub contacts_this_frame: usize,
-}
 
 /// Top-level 3-Thread + Aux-Thread Engine Orchestrator.
 pub struct EngineRuntime {
@@ -361,16 +68,12 @@ pub struct EngineRuntime {
     pub render_thread: RenderThread,
     pub render_config: RenderConfig,
     pub reconstruction: Reconstruction,
-    /// Optional scene-authored dynamic prop respawn bounds (`None` = no automatic respawn).
-    pub respawn_policy: Option<RespawnPolicy>,
     clock: EngineClock,
     agent_ids: Vec<EntityId>,
     agents: simulation::AgentSets,
     pub systems: Schedule,
     pub world_graph: WorldSystemGraph,
     contact_scratch: HashMap<EntityId, engine_physics::StepImpulses>,
-    pub motion_bank: Option<Arc<MotionBank>>,
-    pub shared_skeleton: Option<AssetHandle<SkeletonAsset>>,
     animation: AnimationScratch,
     pub(crate) locomotion_sets: HashMap<AssetId, (Arc<MotionBank>, TraitStack)>,
     /// Actual graph evaluations across simulation and presentation this frame.
@@ -401,14 +104,6 @@ pub struct EngineRuntime {
     frame_timeline: engine_telemetry::FrameTimelineHistory,
     last_frame_instant: Option<Instant>,
     smoothed_wall_ms: f32,
-}
-
-/// Thread-safe initialized graphics device + swapchain created on the UI thread owning the native window.
-/// Eliminates any need to send `!Send` `RawWindowHandle`/`RawDisplayHandle` values across threads.
-pub struct PreparedSurface {
-    device: Arc<VulkanDevice>,
-    swapchain: VulkanSwapchain,
-    reconstruction: Reconstruction,
 }
 
 impl EngineRuntime {
@@ -571,22 +266,12 @@ impl EngineRuntime {
                 options: cfg.render,
                 ..Default::default()
             },
-            respawn_policy: None,
             clock: EngineClock::default(),
             agent_ids: Vec::new(),
             agents: Default::default(),
             world_graph: WorldSystemGraph::default(),
             contact_scratch: Default::default(),
-            systems: {
-                let mut systems = Schedule::default();
-                let motor = systems.add_write(simulation::advance_motors);
-                systems.set_name(motor, "RotationMotor");
-                systems.set_phase(motor, engine_world::Phase::FixedSimulation);
-                systems.set_domain(motor, engine_world::SimulationDomain::Physics);
-                systems
-            },
-            motion_bank: None,
-            shared_skeleton: None,
+            systems: Schedule::default(),
             animation: AnimationScratch::default(),
             locomotion_sets: HashMap::new(),
             evaluated_poses: 0,
@@ -635,21 +320,6 @@ impl EngineRuntime {
         self.bodies.register(&mut self.world, spawn);
     }
 
-    pub fn register_trigger_zone(&mut self, entity: EntityId, impulse: Vec3) {
-        self.bodies.trigger(&mut self.world, entity, impulse);
-    }
-
-    pub fn physics_output(&self) -> &PhysicsOutputBuffer {
-        &self.last_physics_output
-    }
-
-    pub fn lod_bucket_stats(&self) -> engine_world::LodBucketStats {
-        self.agents.lod_buckets.stats()
-    }
-
-    pub fn set_lod_bucket_config(&mut self, config: engine_world::LodBucketConfig) {
-        self.agents.lod_buckets.set_config(config);
-    }
     /// Stable registration order for deterministic outputs. Each id still
     /// requires a generation check when the world is edited between ticks.
     pub fn agent_ids(&self) -> &[EntityId] {
@@ -791,127 +461,5 @@ impl EngineRuntime {
             self.publish_telemetry(bridge, &frame, &outcome, active_lights, celestial_phase);
         }
         Ok(outcome)
-    }
-}
-
-#[cfg(test)]
-mod controller_tests {
-    use super::*;
-    use std::thread;
-
-    struct MoveOnce {
-        parallel: bool,
-        caller: thread::ThreadId,
-        expect_worker: bool,
-    }
-    impl AgentBehavior for MoveOnce {
-        fn parallel_safe(&self) -> bool {
-            self.parallel
-        }
-        /// Low-rate planning for actors outside simulation. This callback has no
-        /// mutable access to the Mover or to physics.
-        fn background(&mut self, _feet: DVec3, _elapsed_s: f32, _dt: f32) {}
-        fn update(&mut self, agent: AgentUpdate<'_>) -> AgentMotion {
-            assert_eq!(thread::current().id() != self.caller, self.expect_worker);
-            AgentMotion {
-                teleport: Some(agent.mover.state.position + DVec3::X * f64::from(agent.impact)),
-                ..Default::default()
-            }
-        }
-    }
-
-    #[test]
-    fn paired_checkpoint_restores_both_components_or_neither() {
-        let id = EntityId::new(3, 1);
-        let mut mover = MoverComponent::new(id, DVec3::ZERO, Quat::IDENTITY);
-        let mut uaf = UafInstance::new(id, 1, 0., false);
-        let checkpoint = AgentView {
-            entity: id,
-            mover: &mover,
-            uaf: &uaf,
-        }
-        .checkpoint();
-        mover.teleport(DVec3::Y);
-        uaf.current_sample = 42;
-        uaf.entity = EntityId::new(3, 2);
-        assert!(!checkpoint.restore(&mut mover, &mut uaf));
-        assert_eq!(mover.state.position, DVec3::Y);
-        assert_eq!(uaf.current_sample, 42);
-        uaf.entity = id;
-        assert!(checkpoint.restore(&mut mover, &mut uaf));
-        assert_eq!(mover.state.position, DVec3::ZERO);
-        assert_eq!(uaf.current_sample, 0);
-    }
-
-    #[test]
-    fn controller_batch_preserves_actor_order_and_honors_serial_behaviors() {
-        let pool = WorkerPool::new("controllers-test", 2);
-        let simulate = |all_safe: bool| {
-            let mut actors: Vec<_> = (0..128)
-                .map(|i| {
-                    let entity = EntityId::new(i, 1);
-                    NpcAgent {
-                        entity,
-                        mover: MoverComponent::new(entity, DVec3::ZERO, Quat::IDENTITY),
-                        uaf: UafInstance::new(entity, 1, 0., false),
-                        mesh_root_rot: Quat::IDENTITY,
-                        behavior: Box::new(MoveOnce {
-                            parallel: all_safe || i != 1,
-                            caller: thread::current().id(),
-                            expect_worker: all_safe || i != 1,
-                        }),
-                        warp_targets: Vec::new(),
-                    }
-                })
-                .collect();
-            let mut outputs: Vec<_> = (0..actors.len())
-                .map(|npc_idx| MovementResult {
-                    npc_idx,
-                    skeleton: AssetId::INVALID,
-                    prediction: TrajectoryPrediction::default(),
-                    impact_now: npc_idx as f32,
-                    impact_end: None,
-                    active: npc_idx % 5 != 0,
-                    systems: engine_world::SystemActivity::ALL,
-                    pose_reset: false,
-                    reset: false,
-                    motion: AgentMotion::default(),
-                    ground_offset: 0.,
-                    fixed_targets: None,
-                })
-                .collect();
-            let mut jobs: Vec<_> = actors
-                .iter_mut()
-                .zip(&mut outputs)
-                .map(|(a, output)| ControllerJob {
-                    mover: &mut a.mover,
-                    behavior: a.behavior.as_mut(),
-                    motion_bank: None,
-                    fixed: None,
-                    output,
-                })
-                .collect();
-            NpcMoverSystem::run(
-                &pool,
-                &mut jobs,
-                engine_physics::QueryWorld::default().view(),
-                EngineClock::default().advance(FrameInput::BENCHMARK),
-                None,
-            );
-            jobs.into_iter()
-                .map(|j| {
-                    assert_eq!(j.output.reset, j.output.active);
-                    (
-                        j.mover.entity,
-                        j.mover.state.position,
-                        j.output.motion.teleport,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        let serial = simulate(false);
-        assert_eq!(serial[1].1, DVec3::X);
-        assert_eq!(serial[5].2, None);
-        assert_eq!(serial, simulate(true));
     }
 }

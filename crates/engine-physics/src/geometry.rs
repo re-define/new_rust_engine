@@ -43,14 +43,29 @@ pub(crate) fn next_origin(origin: DVec3, viewer: DVec3) -> DVec3 {
     DVec3::new(quantize(viewer.x), 0., quantize(viewer.z))
 }
 
+pub(crate) fn quat_to_na(rotation: Quat) -> nalgebra::UnitQuaternion<f32> {
+    nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
+        rotation.w, rotation.x, rotation.y, rotation.z,
+    ))
+}
+
+pub(crate) fn na_to_quat(rotation: &nalgebra::UnitQuaternion<f32>) -> Quat {
+    let q = rotation.quaternion();
+    Quat::from_xyzw(q.i, q.j, q.k, q.w).normalize()
+}
+
+pub(crate) fn world_to_local(origin: DVec3, world: DVec3) -> Vector<f32> {
+    let d = (world - origin).as_vec3();
+    vector![d.x, d.y, d.z]
+}
+
+pub(crate) fn local_to_world(origin: DVec3, local: Vector<f32>) -> DVec3 {
+    origin + DVec3::new(local.x as f64, local.y as f64, local.z as f64)
+}
+
 pub(crate) fn local_pose(origin: DVec3, position: DVec3, rotation: Quat) -> Isometry<f32> {
     let d = (position - origin).as_vec3();
-    Isometry::from_parts(
-        Translation::new(d.x, d.y, d.z),
-        nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
-            rotation.w, rotation.x, rotation.y, rotation.z,
-        )),
-    )
+    Isometry::from_parts(Translation::new(d.x, d.y, d.z), quat_to_na(rotation))
 }
 
 /// One-based step index. Both the solver and the synchronous sweep use this pose.
@@ -113,9 +128,7 @@ fn build_shape(shape: &ColliderShape) -> SharedShape {
         ColliderShape::Compound { parts } => {
             let mut sub = Vec::with_capacity(parts.len());
             for (pos, rot, sub_shape) in parts {
-                let q = nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
-                    rot[3], rot[0], rot[1], rot[2],
-                ));
+                let q = quat_to_na(Quat::from_array(*rot));
                 let iso = Isometry::from_parts(Translation::new(pos[0], pos[1], pos[2]), q);
                 sub.push((iso, build_shape(sub_shape)));
             }

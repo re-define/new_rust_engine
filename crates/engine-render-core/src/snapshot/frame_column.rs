@@ -28,7 +28,7 @@ impl<T> FrameColumn<T> {
     }
 
     pub fn insert(&mut self, id: EntityId, value: T) {
-        if !id.is_valid() {
+        if id.index == u32::MAX {
             return;
         }
         let index = id.index as usize;

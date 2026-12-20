@@ -20,12 +20,13 @@ use engine_render_core::{
     RenderBlackboard, RenderContext, RenderSystem,
 };
 
-pub use cache::LightingCache;
-pub use direct::{DirectLighting, FilterLightVisibility};
-pub use gi::{Gi12, ScreenBrdf};
-pub use irradiance::IrradianceField;
-pub use radiance::{IrradianceCache, RadianceCache};
-pub use world_grid::{WorldLightGrid, WorldOccluders};
+use cache::LightingCache;
+pub use direct::DirectLighting;
+use direct::FilterLightVisibility;
+use gi::{Gi12, ScreenBrdf};
+use irradiance::IrradianceField;
+use radiance::ProbeUpdate;
+use world_grid::{WorldLightGrid, WorldOccluders};
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -59,7 +60,7 @@ struct GtaoPush {
 const _: () = assert!(std::mem::size_of::<GtaoPush>() == 48);
 
 #[derive(Clone, Copy)]
-pub enum SkyLut {
+pub(crate) enum SkyLut {
     Clouds,
     Transmittance,
     MultiScatter,
@@ -263,7 +264,7 @@ impl RenderSystem for SkyLut {
     }
 }
 
-pub enum Gtao {
+pub(crate) enum Gtao {
     Sample,
     Bilateral,
 }

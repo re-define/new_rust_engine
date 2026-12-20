@@ -4,7 +4,7 @@ use super::*;
 use engine_render_core::{RenderSystemGraph, SystemSpec as S};
 
 #[derive(Clone, Copy)]
-pub enum VisibilityStage {
+pub(crate) enum VisibilityStage {
     InstancePatches,
     Clear,
     Instances(Phase),
@@ -155,11 +155,6 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
         );
     }
 }
-fn clusters(scene: &GpuSceneCache) -> bool {
-    scene.device.supports_mesh_shader
-        && scene.active_dag_instance_count > 0
-        && scene.active_instance_count > 0
-}
 impl RenderSystem for VisibilityStage {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         let scene = env.gpu_scene;
@@ -167,9 +162,11 @@ impl RenderSystem for VisibilityStage {
         match *self {
             InstancePatches => scene.dirty_patch_count > 0,
             Clear | Hardware(Phase::Main) | HiZ(Phase::Main) => true,
-            Hardware(Phase::Recovery) | HiZ(Phase::Recovery) => has_traditional || clusters(scene),
+            Hardware(Phase::Recovery) | HiZ(Phase::Recovery) => {
+                has_traditional || scene.clusters_active()
+            }
             Instances(_) => has_traditional,
-            _ => clusters(scene),
+            _ => scene.clusters_active(),
         }
     }
     fn record(
@@ -197,7 +194,14 @@ impl RenderSystem for VisibilityStage {
             Prefix(p) => ctx.prefix(p),
             ScatterSoft(p) => ctx.scatter(p, false),
             ScatterHardware(p) => ctx.scatter(p, true),
-            Hardware(p) => raster::hardware(env, ctx.gpu, bb.depth_reverse_z, p, clusters(scene))?,
+            Hardware(p) => raster::hardware(
+                env,
+                ctx.gpu,
+                &ctx.pipes,
+                bb.depth_reverse_z,
+                p,
+                scene.clusters_active(),
+            )?,
             SoftTriangles(p) => ctx.software(p, false),
             SoftBricks(p) => ctx.software(p, true),
             HiZ(p) => ctx.hiz(

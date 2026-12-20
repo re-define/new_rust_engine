@@ -30,14 +30,10 @@ struct IndexedShadowPush {
 }
 const _: () = assert!(std::mem::size_of::<IndexedShadowPush>() == 88);
 
-pub(super) fn indexed(
-    env: &RenderContext,
-    rdg: &mut GpuSystemGraph,
-    bb: &mut RenderBlackboard,
-) -> Result<()> {
+pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmContext) {
     let s = env.gpu_scene;
-    let (vsm, _) = VsmShadowState::bind(env, rdg, bb)?;
-    let pipes = ShadowPipelines::get(env)?;
+    let vsm = &ctx.vsm;
+    let pipes = &ctx.pipes;
     let fb = env.frame_buffers();
     let pc = IndexedShadowPush {
         camera: fb.camera_buf.device_address,
@@ -74,7 +70,6 @@ pub(super) fn indexed(
         GpuCommand::compute(pipes.vsm_indexed, &pc, [pc.count.div_ceil(64), 1, 1]),
         false,
     );
-    Ok(())
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -99,14 +94,10 @@ struct ShadowWalkPush {
 }
 const _: () = assert!(std::mem::size_of::<ShadowWalkPush>() == 104);
 
-pub(super) fn walk(
-    env: &RenderContext,
-    rdg: &mut GpuSystemGraph,
-    bb: &mut RenderBlackboard,
-) -> Result<()> {
+pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmContext) -> Result<()> {
     let scene = env.gpu_scene;
-    let (vsm, _) = VsmShadowState::bind(env, rdg, bb)?;
-    let pipes = ShadowPipelines::get(env)?;
+    let vsm = &ctx.vsm;
+    let pipes = &ctx.pipes;
     let fb = env.frame_buffers();
     let levels = BvhPass::Shadow.levels(fb, scene.max_scene_bvh_depth)?;
     let args = rdg.track_buffer(fb.cluster_args_buf.handle);
@@ -204,11 +195,11 @@ pub(super) fn resolve(
     stage: &Vsm,
     env: &RenderContext,
     rdg: &mut GpuSystemGraph,
-    bb: &mut RenderBlackboard,
-) -> Result<()> {
+    ctx: &VsmContext,
+) {
     let scene = env.gpu_scene;
-    let (vsm, _) = VsmShadowState::bind(env, rdg, bb)?;
-    let pipes = ShadowPipelines::get(env)?;
+    let vsm = &ctx.vsm;
+    let pipes = &ctx.pipes;
     let fb = env.frame_buffers();
     let args = rdg.track_buffer(fb.cluster_args_buf.handle);
     let mapping = rdg.track_buffer(vsm.mapping_buf.handle);
@@ -217,7 +208,7 @@ pub(super) fn resolve(
     let check = matches!(stage, Vsm::Check | Vsm::CheckRetry);
     // Queue validation and direct root retries need the number of instances.
     // Only the indirect full cut indexes the compact candidate ranges.
-    let (work, work_count): (&engine_rhi_vulkan::GpuBuffer, u32) = if retry || check {
+    let (work, work_count): (&GpuBuffer, u32) = if retry || check {
         (&fb.dag_indices_buf, scene.active_dag_instance_count)
     } else {
         (
@@ -263,7 +254,7 @@ pub(super) fn resolve(
             GpuCommand::compute(pipes.vsm_check, &cull, [1, 1, 1]),
             false,
         );
-        return Ok(());
+        return;
     }
     let list_access = if retry { Update } else { Write };
     buffers.extend([
@@ -311,5 +302,4 @@ pub(super) fn resolve(
         .command(pipeline, &cull, false),
         false,
     );
-    Ok(())
 }

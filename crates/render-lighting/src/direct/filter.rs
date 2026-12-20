@@ -106,11 +106,7 @@ impl RenderSystem for DirectFilter {
             (rdg.track_buffer(frame.vis_frame_buf.handle), Read),
             (rdg.track_buffer(scene.material_table_buf.handle), Read),
         ];
-        if env.config.options.exposure.automatic() {
-            let exp = engine_render_core::ExposureState::get(scene)?;
-            buffers.push((rdg.track_buffer(exp.buffer.handle), Read));
-            pc.exposure = exp.buffer.device_address;
-        }
+        pc.exposure = env.read_exposure(rdg, &mut buffers)?;
         let pipes = crate::pipelines::LightingPipelines::get(env)?;
         let (pass, pipeline) = match self {
             Self::Temporal => {

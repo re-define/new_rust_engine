@@ -6,357 +6,49 @@
 //! or a callback for a runtime producer. `reads` owns worker tickets and
 //! decoded bytes. `upload` publishes tiles and table changes in the same
 //! transfer batch. Refinement resolves the old mip through the live table.
+
+mod encoding;
+mod pool;
 mod reads;
 pub mod rvt;
 mod upload;
+
+pub use encoding::{
+    GpuVtDescriptor, SvtRuntimeStats, VT_FLAG_BC5, VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP,
+    VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT, VT_FLAG_UV_LUT, pack_svt_page_entry,
+    pack_svt_tile_key, pack_vt_flags, unpack_svt_tile_key,
+};
+pub use pool::{RuntimeTileProducer, RuntimeTileRequest, TileFeedback};
 pub use reads::TileIoStats;
-use reads::TileReads;
 pub use rvt::{RuntimeVirtualTexture, RvtBakeJob, RvtConfig, RvtDirtyRect, RvtPageKey, RvtStats};
 
-use crate::paging::{PageBudgets, PageLru};
+use encoding::{FADE_SHIFT, TILE_GRACE, advance_refinement};
+#[cfg(test)]
+use encoding::{FADE_STEPS, PRIOR_MIP_SHIFT, next_bias};
+use pool::{
+    PendingDirectUpload, PoolKind, SvtPhysicalPool, TileSource, VirtualTextureEntry, VtBacking,
+    create_1x1_placeholder,
+};
+use reads::TileReads;
+
+use crate::layout::svt::SLOT_BITS;
+use crate::paging::PageBudgets;
 use anyhow::Result;
-use bytemuck::{Pod, Zeroable};
 use engine_assets::{
-    AssetRegistry, CompressedFormat, CompressedTexture, SVT_TILE_INNER, SVT_TILE_STRIDE,
-    SvtMipDesc, SvtTiledData, TextureAsset, TextureUsage, load_or_compress_texture,
+    AssetRegistry, CompressedFormat, SVT_TILE_STRIDE, SvtMipDesc, TextureAsset, TextureUsage,
+    load_or_compress_texture,
 };
 use engine_core::{AssetHandle, AssetId};
-use engine_rhi::{
-    AccessFlags, BarrierPlan, BufferImageCopy, BufferUsage, Extent3D, Format, ImageAspect,
-    ImageBarrierDesc, ImageHandle, ImageLayout, ImageUsage, StageFlags,
-};
+use engine_rhi::{BufferUsage, Extent3D, Format, ImageAspect, ImageLayout, ImageUsage};
 use engine_rhi_vulkan::{
-    BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, PageLease, StagingCopyCmd,
-    StagingImageCopyCmd, StagingImageRegion, StagingRingBuffer, VulkanDevice,
+    BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MemoryClass, MemoryLocation,
+    PageLease, StagingCopyCmd, StagingImageCopyCmd, StagingImageRegion, StagingRingBuffer,
+    VulkanDevice,
 };
-use engine_rhi_vulkan::{MemoryClass, MemoryLocation};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-
-pub const VT_FLAG_SRGB: u32 = 1 << 0;
-pub const VT_FLAG_NORMAL_MAP: u32 = 1 << 1;
-pub const VT_FLAG_UV_LUT: u32 = 1 << 2;
-pub const VT_FLAG_RESIDENT: u32 = 1 << 3;
-pub const VT_FLAG_HW_SRGB: u32 = 1 << 4;
-pub const VT_FLAG_BC5: u32 = 1 << 5;
-pub const VT_FLAG_TILED_SVT: u32 = 1 << 6;
-
-#[inline]
-pub const fn pack_vt_flags(base_flags: u32, atlas_tiles_per_row: u32, vt_id: u32) -> u32 {
-    (base_flags & 0xFF) | ((atlas_tiles_per_row & 0xFF) << 8) | ((vt_id & 0xFFF) << 16)
-}
-
-use crate::layout::svt::{COORD_BITS, MIP_BITS, MIP_SHIFT, SLOT_BITS, SLOT_SHIFT};
-const _: () = assert!(
-    engine_assets::SVT_MAX_DIMENSION == SVT_TILE_INNER << COORD_BITS
-        && COORD_BITS < (1 << MIP_BITS)
-        && MIP_BITS == 4
-);
-
-/// Zero is the empty feedback slot. Invalid inputs may not wrap around to another page.
-#[inline]
-pub const fn pack_svt_tile_key(vt_id: u32, mip: u32, tx: u32, ty: u32) -> u32 {
-    if vt_id >= 1 << SLOT_BITS
-        || mip >= 1 << MIP_BITS
-        || tx >= 1 << COORD_BITS
-        || ty >= 1 << COORD_BITS
-    {
-        return 0;
-    }
-    ((vt_id << SLOT_SHIFT) | (mip << MIP_SHIFT) | (ty << COORD_BITS) | tx) + 1
-}
-
-#[inline]
-pub const fn unpack_svt_tile_key(key: u32) -> Option<(u32, u32, u32, u32)> {
-    if key == 0 || key > 1 << (SLOT_SHIFT + SLOT_BITS) {
-        return None;
-    }
-    let raw = key - 1;
-    let coord_mask = (1 << COORD_BITS) - 1;
-    Some((
-        raw >> SLOT_SHIFT,
-        (raw >> MIP_SHIFT) & ((1 << MIP_BITS) - 1),
-        raw & coord_mask,
-        (raw >> COORD_BITS) & coord_mask,
-    ))
-}
-
-#[inline]
-pub const fn pack_svt_page_entry(phys_tx: u32, phys_ty: u32, resident_mip: u32) -> u32 {
-    (phys_tx & 0xFF) | ((phys_ty & 0xFF) << 8) | ((resident_mip & 0xF) << 16) | (1 << 20)
-}
-
-// Keep the physical binding in bits 0..20. The rest is transient, never
-// serialized. A refinement records the previous *virtual mip*, not a stale
-// atlas address. Slang follows that ancestor in the current page table.
-const PRIOR_MIP_SHIFT: u32 = 21;
-const FADE_SHIFT: u32 = 25;
-const FADE_STEPS: u32 = 8;
-const _: () = assert!(FADE_STEPS <= TILE_GRACE as u32 && FADE_STEPS <= 16);
-
-fn advance_refinement(previous: u32, current: u32) -> u32 {
-    if previous & (1 << 20) == 0 {
-        return current;
-    }
-    let prev_mip = (previous >> 16) & 15;
-    let mip = (current >> 16) & 15;
-    let remaining = previous >> FADE_SHIFT;
-    let prior = (previous >> PRIOR_MIP_SHIFT) & 15;
-    let (from, left) = if mip < prev_mip {
-        // Two levels can arrive in quick succession. Start at whichever
-        // ancestor was contributing most before this upload.
-        let from = if remaining > FADE_STEPS / 2 {
-            prior
-        } else {
-            prev_mip
-        };
-        (from, FADE_STEPS - 1)
-    } else if mip == prev_mip && remaining > 1 {
-        (prior, remaining - 1)
-    } else {
-        return current;
-    };
-    current | (from << PRIOR_MIP_SHIFT) | (left << FADE_SHIFT)
-}
-
-/// 64-byte GPU Virtual Texture Descriptor matching `GpuVtDescriptor` in `shaders/virtual_texture.slang`.
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-#[repr(C)]
-pub struct GpuVtDescriptor {
-    /// Bindless `gTextures[]` slot: direct `GpuImage` slot OR SVT physical pool atlas slot.
-    pub physical_slot: u32,
-    pub width: u32,
-    pub height: u32,
-    /// Direct mip count OR SVT pyramid mip count (`root_mip + 1`).
-    pub mip_levels: u32,
-    /// Collision-free base index into `svt_page_table_buf` (`0` for direct textures).
-    pub vt_page_base: u32,
-    pub cutoff: u32,
-    pub _pad: u32,
-    /// Low 8b: `VT_FLAG_*`, bits 8..15: `atlas_tiles_per_row`, bits 16..27: `vt_id`.
-    pub flags: u32,
-    /// Per-mip response packed in pairs, little endian.
-    pub response: [u16; 16],
-}
-const _: () = assert!(std::mem::size_of::<GpuVtDescriptor>() == 64);
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SvtRuntimeStats {
-    pub tiles_resident: u32,
-    pub tiles_capacity: u32,
-    pub tiles_uploaded_this_frame: u32,
-    pub runtime_tiles_uploaded: u32,
-    pub cache_hits: u64,
-    pub misses: u32,
-    pub evicted: u32,
-    pub feedback_unique_requests: u32,
-    pub residency_mip_bias: f32,
-    pub vtex_cache_hits: u32,
-    pub vtex_cache_misses: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PoolKind {
-    ColorSrgb = 0,
-    NormalBc5 = 1,
-    LinearUnorm = 2,
-}
-
-struct SvtPhysicalPool {
-    atlas: GpuImage,
-    atlas_slot: u32,
-    tiles_per_row: u32,
-    capacity: u32,
-    free_tiles: Vec<u32>,
-    resident: HashMap<u32, PageLease>,
-    /// Locked Root Tiles (`FTexturePageLocks` equivalent) — never evicted.
-    pinned: HashSet<u32>,
-    /// Pinned tiles never enter the timeline queue.
-    lru: PageLru,
-    mip_bias: f32,
-}
-
-impl SvtPhysicalPool {
-    fn new(
-        device: &Arc<VulkanDevice>,
-        bindless: &BindlessHeap,
-        name: &str,
-        tiles_per_row: u32,
-        vk_format: Format,
-    ) -> Result<Self> {
-        let dim = tiles_per_row * SVT_TILE_STRIDE;
-        let capacity = tiles_per_row * tiles_per_row;
-        let atlas = GpuImage::new_2d(
-            Arc::clone(device),
-            MemoryClass::TexturePool,
-            name,
-            dim,
-            dim,
-            vk_format,
-            ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
-            ImageAspect::COLOR,
-            1,
-        )?;
-        device.immediate_submit(|enc| {
-            let plan = BarrierPlan {
-                image_barriers: vec![ImageBarrierDesc {
-                    image: atlas.handle,
-                    aspect: ImageAspect::COLOR,
-                    base_mip: 0,
-                    mip_count: 1,
-                    base_layer: 0,
-                    layer_count: 1,
-                    src_stage: StageFlags::TOP_OF_PIPE,
-                    src_access: AccessFlags::NONE,
-                    dst_stage: StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
-                    dst_access: AccessFlags::SHADER_SAMPLED_READ,
-                    old_layout: ImageLayout::Undefined,
-                    new_layout: ImageLayout::ShaderReadOnlyOptimal,
-                }],
-                ..Default::default()
-            };
-            enc.pipeline_barrier(&plan);
-        })?;
-        let atlas_slot =
-            bindless.register_sampled_image(atlas.view, ImageLayout::ShaderReadOnlyOptimal);
-        let mut free_tiles = Vec::with_capacity(capacity as usize);
-        for t in (0..capacity).rev() {
-            free_tiles.push(t);
-        }
-        Ok(Self {
-            atlas,
-            atlas_slot,
-            tiles_per_row,
-            capacity,
-            free_tiles,
-            resident: HashMap::new(),
-            pinned: HashSet::new(),
-            lru: PageLru::default(),
-            mip_bias: 0.0,
-        })
-    }
-
-    fn alloc_or_evict(&mut self, completed: u64) -> Option<(u32, Option<u32>)> {
-        if let Some(t) = self.free_tiles.pop() {
-            return Some((t, None));
-        }
-        let key = self.lru.take_oldest(completed, |_| true)?;
-        let evicted = self.resident.remove(&key)?;
-        Some((
-            evicted.physical_page,
-            unpack_svt_tile_key(key).map(|(v, _, _, _)| v),
-        ))
-    }
-
-    fn update_residency(&mut self, frame: u64) -> f32 {
-        let recent = frame.saturating_sub(TILE_GRACE);
-        let visible = self
-            .resident
-            .iter()
-            .filter(|(key, lease)| lease.last_used_timeline >= recent || self.pinned.contains(*key))
-            .count();
-        self.mip_bias = next_bias(self.mip_bias, visible, self.pinned.len(), self.capacity);
-        self.mip_bias
-    }
-}
-
-const TILE_GRACE: u64 = 15;
-
-fn next_bias(bias: f32, visible: usize, locked: usize, capacity: u32) -> f32 {
-    if capacity == 0 || locked as f32 > 0.65 * capacity as f32 {
-        return 0.0;
-    }
-    (bias + 0.2 * (visible as f32 / capacity as f32 - 0.95)).clamp(0.0, 4.0)
-}
-
-/// Render-thread request for one bordered 136x136 tile, in the target atlas format.
-/// A producer should return immediately. Returning None keeps the parent visible.
-#[derive(Clone, Copy, Debug)]
-pub struct RuntimeTileRequest {
-    pub mip: u32,
-    pub x: u32,
-    pub y: u32,
-    pub format: CompressedFormat,
-}
-
-pub type RuntimeTileProducer = Box<dyn Fn(RuntimeTileRequest) -> Option<Vec<u8>> + Send + Sync>;
-
-enum TileSource {
-    Baked(SvtTiledData),
-    Runtime {
-        mips: Vec<SvtMipDesc>,
-        format: CompressedFormat,
-        produce: RuntimeTileProducer,
-    },
-}
-
-impl TileSource {
-    fn mips(&self) -> &[SvtMipDesc] {
-        match self {
-            Self::Baked(t) => &t.mips,
-            Self::Runtime { mips, .. } => mips,
-        }
-    }
-
-    fn tile(&self, mip: u32, x: u32, y: u32) -> Option<Cow<'_, [u8]>> {
-        let m = self.mips().get(mip as usize)?;
-        if x >= m.tiles_x || y >= m.tiles_y {
-            return None;
-        }
-        match self {
-            Self::Baked(t) => t.tile_bytes(mip, x, y).map(Cow::Borrowed),
-            Self::Runtime {
-                format, produce, ..
-            } => {
-                let data = produce(RuntimeTileRequest {
-                    mip,
-                    x,
-                    y,
-                    format: *format,
-                })?;
-                (data.len() == format.svt_tile_bytes()).then_some(Cow::Owned(data))
-            }
-        }
-    }
-}
-
-enum VtBacking {
-    Direct {
-        image: GpuImage,
-        target_slot: u32,
-    },
-    Tiled {
-        pool: PoolKind,
-        source: TileSource,
-        page_base: u32,
-        page_count: u32,
-    },
-}
-
-struct VirtualTextureEntry {
-    registered: u64,
-    backing: VtBacking,
-    desc: GpuVtDescriptor,
-}
-
-struct PendingDirectUpload {
-    vt_id: u32,
-    target_slot: u32,
-    image: ImageHandle,
-    target_flags: u32,
-    compressed: CompressedTexture,
-}
-
-/// Retired GPU demand and the consuming simulation frame.
-pub struct TileFeedback<'a> {
-    pub keys: &'a [(u32, u32)],
-    /// Registration serial saved when the GPU produced these requests.
-    pub serial: u64,
-    /// Consumer frame, independent of the GPU submission timeline.
-    pub frame: u64,
-}
 
 /// Render-thread owner of descriptors, physical leases and upload publication.
 pub struct VirtualTextureSystem {
@@ -497,12 +189,9 @@ impl VirtualTextureSystem {
         self.reads.stats
     }
 
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.asset_to_vt.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.asset_to_vt.is_empty()
     }
 
     /// Shader indirection through the VT descriptor table bypasses RDG images.
@@ -522,6 +211,7 @@ impl VirtualTextureSystem {
         frame.buffer(self.svt_page_table_buf.handle, site, false)?;
         Ok(())
     }
+
     pub fn table_bda(&self) -> u64 {
         self.vt_table_buf.device_address
     }
@@ -948,78 +638,6 @@ impl VirtualTextureSystem {
         }
         Some((*page_base, *page_count))
     }
-}
-
-fn create_1x1_placeholder(
-    device: &Arc<VulkanDevice>,
-    bindless: &BindlessHeap,
-    name: &str,
-    rgba: [u8; 4],
-) -> Result<(GpuImage, u32)> {
-    let mut stage = GpuBuffer::new(
-        Arc::clone(device),
-        MemoryClass::Upload,
-        "Stage1x1",
-        16,
-        BufferUsage::TRANSFER_SRC,
-        MemoryLocation::CpuToGpu,
-    )?;
-    stage.write_mapped(0, &rgba)?;
-    let img = GpuImage::new_2d(
-        Arc::clone(device),
-        MemoryClass::Texture,
-        name,
-        1,
-        1,
-        Format::R8G8B8A8Unorm,
-        ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
-        ImageAspect::COLOR,
-        1,
-    )?;
-    device.immediate_submit(|enc| {
-        enc.pipeline_barrier(&BarrierPlan {
-            image_barriers: vec![ImageBarrierDesc {
-                image: img.handle,
-                aspect: ImageAspect::COLOR,
-                base_mip: 0,
-                mip_count: 1,
-                base_layer: 0,
-                layer_count: 1,
-                src_stage: StageFlags::TOP_OF_PIPE,
-                src_access: AccessFlags::NONE,
-                dst_stage: StageFlags::COPY,
-                dst_access: AccessFlags::TRANSFER_WRITE,
-                old_layout: ImageLayout::Undefined,
-                new_layout: ImageLayout::TransferDstOptimal,
-            }],
-            ..Default::default()
-        });
-        enc.copy_buffer_to_image(
-            stage.handle,
-            img.handle,
-            ImageLayout::TransferDstOptimal,
-            &[BufferImageCopy::color_2d(0, 1, 1)],
-        );
-        enc.pipeline_barrier(&BarrierPlan {
-            image_barriers: vec![ImageBarrierDesc {
-                image: img.handle,
-                aspect: ImageAspect::COLOR,
-                base_mip: 0,
-                mip_count: 1,
-                base_layer: 0,
-                layer_count: 1,
-                src_stage: StageFlags::COPY,
-                src_access: AccessFlags::TRANSFER_WRITE,
-                dst_stage: StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
-                dst_access: AccessFlags::SHADER_SAMPLED_READ,
-                old_layout: ImageLayout::TransferDstOptimal,
-                new_layout: ImageLayout::ShaderReadOnlyOptimal,
-            }],
-            ..Default::default()
-        });
-    })?;
-    let slot = bindless.register_sampled_image(img.view, ImageLayout::ShaderReadOnlyOptimal);
-    Ok((img, slot))
 }
 
 #[cfg(test)]

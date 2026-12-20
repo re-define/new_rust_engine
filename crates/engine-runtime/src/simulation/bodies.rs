@@ -135,6 +135,7 @@ impl BodyBindings {
         self.dirty.push(id);
     }
 
+    #[cfg(test)]
     pub fn trigger(&mut self, world: &mut World, id: EntityId, impulse: Vec3) {
         if world.insert_component(id, Trigger(impulse)) {
             self.dirty.push(id);
@@ -277,8 +278,7 @@ impl BodyBindings {
             let position = world.world_position(id).unwrap();
             let mut body = if let Some(recipe) = recipe {
                 let mut body = recipe.body.clone();
-                // Use the exact initial pose, especially for kinematic motors.
-                // Their target for this same tick is submitted separately.
+                // Use the exact initial pose on first submission.
                 if !first {
                     body.position = position + recipe.offset;
                     body.rotation = row.transform.rot() * recipe.relative_rotation;
@@ -351,15 +351,11 @@ impl BodyBindings {
             self.live.insert(id, source);
             input.spawn_bodies.push(body);
         }
-        // Controller capsules, motors and animated bones have dedicated target producers.
+        // Controller capsules and animated bones have dedicated target producers.
         // All other authored colliders follow world transform edits before any character sweeps.
         world.drain_physics_poses(&mut self.pose_changes);
         for &id in &self.pose_changes {
-            if !self.live.contains_key(&id)
-                || world.component::<crate::BoneCollider>(id).is_some()
-                || world
-                    .component::<crate::runtime::RotationMotor>(id)
-                    .is_some()
+            if !self.live.contains_key(&id) || world.component::<crate::BoneCollider>(id).is_some()
             {
                 continue;
             }

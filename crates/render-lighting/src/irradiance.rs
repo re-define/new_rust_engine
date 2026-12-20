@@ -38,7 +38,7 @@ const _: () =
 struct FieldSamples(ComputeBuffer);
 
 #[derive(Clone, Copy)]
-pub enum IrradianceField {
+pub(crate) enum IrradianceField {
     Integrate,
     Occlusion,
     Interpolate,

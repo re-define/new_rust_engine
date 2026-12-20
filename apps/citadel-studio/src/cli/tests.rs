@@ -1,0 +1,273 @@
+use super::*;
+
+fn parse(line: &str) -> Result<Options> {
+    Options::parse(line.split_whitespace().map(String::from))
+}
+
+#[test]
+fn rejects_invalid_arguments_before_loading_a_scene() {
+    for line in [
+        "--scene",
+        "--benchmark --width 1",
+        "--benchmark 0",
+        "--camera",
+        "--camera route.json --bake-dags",
+        "--camera route.json --list-scenes",
+        "--dag-flat",
+        "--benchmark 3 --sw-triangle-px 65",
+        "--benchmark 3 --sw-brick-px NaN",
+        "--benchmark 3 --dag-expand 32769",
+        "--benchmark 3 --dag-hiz maybe",
+        "--system-graphs",
+        "--system-graphs out --graph-frame 0",
+        "--system-graphs out --benchmark 3",
+        "--graph-frame 2",
+        "--height 0",
+        "--width 15",
+        "--width 4294967295",
+        "--unknown",
+        "--particles dust",
+        "--shadows mega --benchmark 1 --shadow-job-limit 1",
+        "--gi invalid",
+        "--aa unknown",
+        "--aa taa --denoise rr",
+        "--dlss-quality quality --aa taa",
+        "--aa dlaa --dlss-quality quality",
+        "--dlss-quality native",
+        "--denoise unknown",
+        "--exposure fixed NaN",
+        "--exposure fixed 1000",
+        "--exposure physical 2 0 200",
+        "--exposure physical 2 0.05 -1",
+        "--exposure physical 2",
+        "--exposure brightness",
+        "--clouds fog",
+        "--fog rain",
+        "--transmission full",
+        "--pcg invalid",
+        "--direct invalid",
+        "--list-scenes --bake-dags",
+        "--gpu-overlap",
+        "--gpu-profile out.csv",
+        "--gpu-memory-report out.csv",
+        "--gpu-budget-mib 128",
+        "--benchmark 3 --gpu-budget-mib 0",
+        "--benchmark 3 --gpu-budget-mib 18446744073709551615",
+        "--benchmark 3 --gpu-profile out.csv --gpu-memory-report ./out.csv",
+        "--stream-report view.csv",
+        "--record-video out.mp4 --stream-report ./out.mp4",
+        "--record-video out.mp4 --stream-report data.csv --gpu-profile gpu.csv",
+        "--shots out --stream-report data.csv",
+        "--benchmark 3 --stream-report ./a.csv --trace a.csv",
+        "--record-video a --fps 0",
+        "--record-video a --seconds NaN",
+        "--record-video a --width 319",
+        "--keyframes-dir test",
+    ] {
+        assert!(parse(line).is_err(), "{line}");
+    }
+}
+
+#[test]
+fn trace_is_optional_and_paths_are_distinct() -> Result<()> {
+    let opts = parse("--trace t.json --trace-stride 4 --benchmark 16 --gpu-profile cpu.csv")?;
+    assert_eq!(opts.trace_stride, Some(4));
+    let video = parse("--record-video a.mp4 --hour 13 --stream-report frames.csv")?;
+    assert_eq!(video.hour, Some(13.));
+    assert_eq!(video.stream_report, Some(PathBuf::from("frames.csv")));
+    assert_eq!(parse("--benchmark 120 --hour 0")?.hour, Some(0.));
+    assert!(parse("--benchmark 120 --at 0.5").is_err());
+    assert!(parse("--list-scenes --hour 12").is_err());
+    assert!(parse("--hour NaN").is_err());
+    assert!(parse("--hour 24.01").is_err());
+    assert!(parse("--resource-report gpu.json")?.validation);
+    assert!(parse("--resource-report log --trace ./log").is_err());
+    assert!(parse("--validate-resources --list-scenes").is_err());
+    for args in [
+        "--trace-stride 2",
+        "--trace t --trace-stride 0",
+        "--trace t --benchmark 1 --gpu-memory-report ./t",
+        "--trace t --bake-dags",
+        "--trace t --record-video t",
+    ] {
+        assert!(parse(args).is_err(), "{args}");
+    }
+    Ok(())
+}
+
+#[test]
+fn reconstruction_options_are_order_independent() -> Result<()> {
+    use engine_render_core::reconstruction::{
+        ReconstructionMode::*, ReconstructionQuality as Q, ReconstructionRequest,
+    };
+    for (flags, mode, quality) in [
+        ("", Native, Q::Native),
+        ("--aa taa", Native, Q::Native),
+        ("--aa dlaa", SuperResolution, Q::Native),
+        ("--aa dlss", SuperResolution, Q::Quality),
+        ("--dlss-quality balanced", SuperResolution, Q::Balanced),
+        (
+            "--aa dlss --dlss-quality performance",
+            SuperResolution,
+            Q::Performance,
+        ),
+        ("--denoise rr", RayReconstruction, Q::Native),
+        ("--denoise rr --aa dlaa", RayReconstruction, Q::Native),
+        ("--aa dlss --denoise rr", RayReconstruction, Q::Quality),
+        (
+            "--denoise rr --dlss-quality ultra-performance --aa dlss",
+            RayReconstruction,
+            Q::UltraPerformance,
+        ),
+        (
+            "--denoise rr --denoise temporal --aa dlss",
+            SuperResolution,
+            Q::Quality,
+        ),
+    ] {
+        let opts = parse(flags)?;
+        assert_eq!(
+            opts.render.reconstruction,
+            ReconstructionRequest { mode, quality },
+            "{flags}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn lighting_reuse_belongs_to_each_provider() -> Result<()> {
+    let defaults = parse("")?.render;
+    assert!(!defaults.reflection_resampling);
+    let specular = parse("--reflection-resampling on")?.render;
+    assert!(specular.reflection_resampling);
+    assert_eq!(
+        specular,
+        RenderOptions {
+            reflection_resampling: true,
+            ..defaults
+        }
+    );
+    assert_eq!(parse("--reflection-resampling off")?.render, defaults);
+    for removed in [
+        "--restir di",
+        "--restir gi",
+        "--restir all",
+        "--light-guide off",
+        "--reflection-resampling gi",
+    ] {
+        assert!(parse(removed).is_err(), "{removed}");
+    }
+    Ok(())
+}
+
+#[test]
+fn selects_backends_independently() -> Result<()> {
+    let defaults = parse("")?.render;
+    assert_eq!(defaults.direct, DirectMode::Mega);
+    assert_eq!(
+        parse("--direct mega-full")?.render.direct,
+        DirectMode::MegaFull
+    );
+    assert_eq!(defaults.indirect, IndirectMode::Gi12);
+    assert_eq!(
+        parse("--gi irradiance")?.render.indirect,
+        IndirectMode::Irradiance
+    );
+    assert_eq!(
+        parse("--rays hardware")?.render.rays,
+        SecondaryRays::Hardware
+    );
+    assert_eq!(defaults.reflections, SurfaceMode::Hybrid);
+    assert_eq!(defaults.transmission, SurfaceMode::Hybrid);
+    assert_eq!(defaults.clouds, CloudMode::Clear);
+    assert_eq!(defaults.fog, FogMode::Off);
+    assert_eq!(defaults.radiance_cache, RadianceMode::Auto);
+    assert_eq!(defaults.light_samples, LightSamples::Four);
+    assert_eq!(
+        parse("--light-samples 1")?.render.light_samples,
+        LightSamples::One
+    );
+    assert_eq!(
+        parse("--light-samples 2")?.render.light_samples,
+        LightSamples::Two
+    );
+    assert!(parse("--light-samples 3").is_err());
+    assert_eq!(
+        parse("--radiance-cache world")?.render.radiance_cache,
+        RadianceMode::World
+    );
+    assert_eq!(
+        parse("--radiance-cache off")?.render.radiance_cache,
+        RadianceMode::Off
+    );
+    let separated = parse("--radiance-cache directional --reflection-cache request")?.render;
+    assert_eq!(separated.radiance_cache, RadianceMode::Directional);
+    assert_eq!(separated.reflection_cache, ReflectionCache::Request);
+    assert_eq!(defaults.reflection_cache, ReflectionCache::Shared);
+    assert!(parse("--reflection-cache auto").is_err());
+    assert!(parse("--radiance-cache local").is_err());
+    assert_eq!(
+        parse("--reflections off")?.render.reflections,
+        SurfaceMode::Off
+    );
+    let opts = parse(
+        "--direct clustered --gi ibl --particles snow --pcg off --shadows vsm --reflections screen --transmission off --clouds scene --fog scene",
+    )?;
+    assert_eq!(
+        opts.render,
+        RenderOptions {
+            shadow: ShadowMode::Vsm,
+            direct: DirectMode::Clustered,
+            indirect: IndirectMode::Ibl,
+            pcg: PcgMode::Off,
+            particles: ParticleMode::Snow,
+            reflections: SurfaceMode::Screen,
+            transmission: SurfaceMode::Off,
+            clouds: CloudMode::Scene,
+            fog: FogMode::Scene,
+            ..Default::default()
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn geometry_controls_are_independent_of_the_shadow_provider() -> Result<()> {
+    let opt = parse(
+        "--shadows mega --benchmark 2 --dag-hiz cluster --dag-flat --dag-expand 0 --sw-triangle-px 0 --sw-brick-px 9 --raster-audit",
+    )?;
+    let g = opt.benchmark.geometry;
+    assert!(g.raster_audit);
+    assert!(g.cluster_hiz && !g.node_hiz && !g.instance_hiz && !g.instance_hierarchy);
+    assert_eq!(
+        (
+            g.expansion_groups,
+            g.software_triangle_px,
+            g.software_brick_px
+        ),
+        (0, 0., 9.)
+    );
+    Ok(())
+}
+
+#[test]
+fn memory_report_does_not_require_gpu_queries() -> Result<()> {
+    let opts = parse("--gpu-budget-mib 512 --gpu-memory-report memory.csv --benchmark 1")?;
+    assert_eq!(opts.benchmark.gpu_budget_bytes, 512 * 1024 * 1024);
+    assert!(opts.benchmark.profile.is_none());
+    assert_eq!(
+        opts.benchmark.memory_report,
+        Some(PathBuf::from("memory.csv"))
+    );
+    Ok(())
+}
+
+#[test]
+fn accepts_profile_options_in_any_order() -> Result<()> {
+    let opts = parse("--gpu-overlap --npcs 0 --benchmark 7 --gpu-profile out.csv")?;
+    assert!(matches!(opts.mode, Mode::Benchmark(7)));
+    assert_eq!(opts.npcs, Some(0));
+    assert_eq!(opts.benchmark.profile_mode, GpuProfileMode::Overlap);
+    Ok(())
+}

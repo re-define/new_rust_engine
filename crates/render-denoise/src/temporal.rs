@@ -24,7 +24,7 @@ struct Push {
 const _: () = assert!(std::mem::size_of::<Push>() == 72);
 
 #[derive(Clone, Copy)]
-pub enum Temporal {
+pub(crate) enum Temporal {
     Shadow,
     Reflection,
 }

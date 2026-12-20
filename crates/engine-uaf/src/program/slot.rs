@@ -188,6 +188,15 @@ impl CompiledRow {
     }
 }
 
+pub(super) struct ChooserConfig {
+    pub frequency: EvaluationFrequency,
+    pub selection_mode: ChooserSelectionMode,
+    pub blend_s: f32,
+    pub curve: BlendCurve,
+    pub method: BlendMethod,
+    pub rotation_space: crate::BlendRotationSpace,
+}
+
 pub(super) struct Chooser {
     rows: Vec<CompiledRow>,
     frequency: EvaluationFrequency,
@@ -199,22 +208,16 @@ pub(super) struct Chooser {
 }
 
 impl Chooser {
-    #[allow(clippy::too_many_arguments)]
     pub fn compile(
         rows: Vec<Row>,
-        frequency: EvaluationFrequency,
-        selection_mode: ChooserSelectionMode,
-        blend_s: f32,
-        curve: BlendCurve,
-        method: BlendMethod,
-        rotation_space: crate::BlendRotationSpace,
+        config: ChooserConfig,
         clips: &[(std::ops::Range<usize>, String)],
         layout: &mut Layout,
         mut child: impl FnMut(&str) -> Result<usize>,
         inputs: &mut Vec<usize>,
     ) -> Result<Self> {
         ensure!(
-            !rows.is_empty() && blend_s.is_finite() && blend_s >= 0.,
+            !rows.is_empty() && config.blend_s.is_finite() && config.blend_s >= 0.,
             "invalid chooser rows or blend time"
         );
         let mut compiled = Vec::with_capacity(rows.len());
@@ -296,12 +299,12 @@ impl Chooser {
         }
         Ok(Self {
             rows: compiled,
-            frequency,
-            selection_mode,
-            blend_s,
-            curve,
-            method,
-            rotation_space,
+            frequency: config.frequency,
+            selection_mode: config.selection_mode,
+            blend_s: config.blend_s,
+            curve: config.curve,
+            method: config.method,
+            rotation_space: config.rotation_space,
         })
     }
 

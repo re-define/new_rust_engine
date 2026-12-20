@@ -42,7 +42,6 @@ pub struct NamedSetWeight {
 /// (`UUAFAbstractBlendMask`). Child sets inherit their parent's weight unless `is_overridden`.
 #[derive(Clone, Debug)]
 pub struct AbstractBlendMask {
-    set_collection: Arc<AbstractSkeletonSetCollection>,
     set_weights: Vec<NamedSetWeight>,
 }
 
@@ -89,18 +88,7 @@ impl AbstractBlendMask {
                 is_overridden,
             });
         }
-        Ok(Self {
-            set_collection,
-            set_weights,
-        })
-    }
-
-    pub fn set_collection(&self) -> &Arc<AbstractSkeletonSetCollection> {
-        &self.set_collection
-    }
-
-    pub fn set_weights(&self) -> &[NamedSetWeight] {
-        &self.set_weights
+        Ok(Self { set_weights })
     }
 
     /// Mirrors `UUAFAbstractBlendMask::PopulateWeightsBundle`:

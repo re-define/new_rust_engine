@@ -1,4 +1,5 @@
 use super::*;
+use engine_physics::PhysicsSceneQuery;
 mod animation;
 pub use animation::AgentGraphStep;
 pub(super) use animation::{Driver, FixedJob};
@@ -215,15 +216,10 @@ impl EngineRuntime {
                 let skeleton = skeletons(id)
                     .map(|s| s.0)
                     .filter(|id| id.is_valid())
-                    .or_else(|| self.shared_skeleton.map(|s| s.id))
                     .unwrap_or(AssetId::INVALID);
                 let fixed_targets = if pose.is_some_and(|p| p.simulation().is_some()) {
                     fixed_count += 1;
-                    let bank = self
-                        .locomotion_sets
-                        .get(&skeleton)
-                        .map(|s| &s.0)
-                        .or(self.motion_bank.as_ref());
+                    let bank = self.locomotion_sets.get(&skeleton).map(|s| &s.0);
                     anim.rigs.ensure(&self.assets, skeleton, bank);
                     self.world
                         .component::<AgentController>(id)
@@ -255,12 +251,7 @@ impl EngineRuntime {
             .map(|c| (c.actor, c.sample()));
         // Only opted-in rows need a mutable third column and pose scratch.
         // Collect these separately so every ordinary controller stays compact.
-        let bank_for = |skeleton| {
-            self.locomotion_sets
-                .get(&skeleton)
-                .map(|s| s.0.as_ref())
-                .or(self.motion_bank.as_deref())
-        };
+        let bank_for = |skeleton| self.locomotion_sets.get(&skeleton).map(|s| s.0.as_ref());
         let mut fixed_jobs = Vec::with_capacity(fixed_count);
         let mut jobs = Vec::with_capacity(anim.selection.len());
         if fixed_count == 0 {

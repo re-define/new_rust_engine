@@ -233,10 +233,6 @@ impl UafInstance {
         self.module.as_deref_mut().unwrap()
     }
 
-    pub fn module_instance(&self) -> Option<&crate::UafModuleInstance> {
-        self.module.as_deref()
-    }
-
     pub fn module_instance_mut(&mut self) -> Option<&mut crate::UafModuleInstance> {
         self.module.as_deref_mut()
     }
@@ -263,12 +259,6 @@ impl UafInstance {
         if value.is_finite() {
             self.pose_search_vars.insert(name.into(), value);
         }
-    }
-
-    /// Set a boolean variable read by `variable_bool` PoseSearch channels.
-    pub fn set_pose_search_bool_var(&mut self, name: impl Into<String>, value: bool) {
-        self.pose_search_vars
-            .insert(name.into(), if value { 1.0 } else { 0.0 });
     }
 
     pub fn pose_search_float_var(&self, name: &str) -> Option<f32> {

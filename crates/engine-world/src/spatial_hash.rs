@@ -166,23 +166,27 @@ impl SpatialHashGrid {
         let min_z = ((center.z - search) * self.inv_cell_size).floor() as i32;
         let max_z = ((center.z + search) * self.inv_cell_size).floor() as i32;
 
+        let mut check_bucket = |bucket: &[SpatialEntry]| {
+            for &entry in bucket {
+                if (entry.mask & mask) == 0 {
+                    continue;
+                }
+                let dx = entry.position.x - center.x;
+                let dz = entry.position.z - center.z;
+                let limit = radius + f64::from(entry.radius);
+                let d2 = dx * dx + dz * dz;
+                if d2 <= limit * limit {
+                    visit(entry, d2.sqrt());
+                }
+            }
+        };
+
         match self.mode {
             SpatialGridMode::Grid2DXz => {
                 for cz in min_z..=max_z {
                     for cx in min_x..=max_x {
                         if let Some(bucket) = self.buckets.get(&IVec3::new(cx, 0, cz)) {
-                            for &entry in bucket {
-                                if (entry.mask & mask) == 0 {
-                                    continue;
-                                }
-                                let dx = entry.position.x - center.x;
-                                let dz = entry.position.z - center.z;
-                                let limit = radius + f64::from(entry.radius);
-                                let d2 = dx * dx + dz * dz;
-                                if d2 <= limit * limit {
-                                    visit(entry, d2.sqrt());
-                                }
-                            }
+                            check_bucket(bucket);
                         }
                     }
                 }
@@ -193,18 +197,7 @@ impl SpatialHashGrid {
                     if cell.x < min_x || cell.x > max_x || cell.z < min_z || cell.z > max_z {
                         continue;
                     }
-                    for &entry in bucket {
-                        if (entry.mask & mask) == 0 {
-                            continue;
-                        }
-                        let dx = entry.position.x - center.x;
-                        let dz = entry.position.z - center.z;
-                        let limit = radius + f64::from(entry.radius);
-                        let d2 = dx * dx + dz * dz;
-                        if d2 <= limit * limit {
-                            visit(entry, d2.sqrt());
-                        }
-                    }
+                    check_bucket(bucket);
                 }
             }
         }

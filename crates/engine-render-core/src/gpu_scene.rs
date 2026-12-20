@@ -624,6 +624,14 @@ impl GpuSceneCache {
         Ok(Some(self.meshes[&key].draw_info()))
     }
 
+    /// True when the GPU cluster DAG / mesh-shader pipeline has active work this frame.
+    #[inline]
+    pub fn clusters_active(&self) -> bool {
+        self.device.supports_mesh_shader
+            && self.active_dag_instance_count > 0
+            && self.active_instance_count > 0
+    }
+
     /// Publish per-asset page revisions to the shadow cache for this frame.
     pub fn publish_geometry_revisions(&mut self, frame_slot: usize) -> Result<()> {
         // Only write the retired slot, after staging this frame's geometry fixups.
@@ -637,9 +645,11 @@ impl GpuSceneCache {
 mod assemblies;
 mod batches;
 mod blocks;
+mod feedback;
 mod instances;
 mod pools;
 mod programs;
 mod surfaces;
-mod systems;
+mod sync;
 mod tables;
+mod view;

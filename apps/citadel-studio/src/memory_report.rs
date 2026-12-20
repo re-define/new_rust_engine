@@ -9,7 +9,7 @@ use std::{
 };
 
 pub(super) fn summary(stats: &RenderMemoryStats) {
-    let mib = |bytes: u64| bytes as f64 / (1024. * 1024.);
+    use crate::mib;
     let a = &stats.allocations;
     let h = stats.heaps;
     println!(

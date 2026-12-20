@@ -22,7 +22,7 @@ impl BlendCurve {
         let t = t.clamp(0., 1.);
         match self {
             Self::Linear => t,
-            Self::Smooth => t * t * (3. - 2. * t),
+            Self::Smooth => crate::smoothstep(t),
             Self::Smoother => (t * t * t * (t * (t * 6. - 15.) + 10.)).clamp(0., 1.),
             Self::EaseIn => t * t,
             Self::EaseOut => t * (2. - t),
@@ -127,9 +127,8 @@ impl Spec {
             }
         }
         for (name, factor) in self.bones {
-            let i = abstract_skeleton
-                .and_then(|abs| abs.label_binding.resolve_bone_index(&name, bones))
-                .or_else(|| bones.iter().position(|b| b == &name))
+            let label_binding = abstract_skeleton.map(|abs| abs.label_binding.as_ref());
+            let i = crate::abstract_skeleton::resolve_bone_or_label(label_binding, &name, bones)
                 .with_context(|| format!("unknown blend profile bone or label '{name}'"))?;
             scales[i] = factor;
             longest = match self.mode {

@@ -33,7 +33,7 @@ impl Sample {
             Kind::Sky
         };
         Self {
-            luma: 0.2126 * rgba[0] as f32 + 0.7152 * rgba[1] as f32 + 0.0722 * rgba[2] as f32,
+            luma: super::luma(rgba) as f32,
             reverse_z,
             kind,
         }

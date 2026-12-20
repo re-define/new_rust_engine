@@ -1,7 +1,7 @@
 //! Game-side scene queries. The only shared data with a running solver are immutable shapes.
 //! Static and dynamic/kinematic proxies live in separate `Qbvh` trees so moving bodies never
 //! trigger refits or rebalances across static world geometry.
-use crate::geometry::{local_pose, next_origin, substep_pose};
+use crate::geometry::{local_pose, local_to_world, next_origin, substep_pose};
 use crate::{
     BodyKind, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsSceneQuery, PhysicsShape,
     QueryFilter, SweepHit,
@@ -89,6 +89,15 @@ impl ProxyPartition {
             self.edits_since_rebalance = 0;
         }
         self.dirty = false;
+    }
+
+    fn rebase(&mut self, origin: DVec3) {
+        for i in 0..self.proxies.len() {
+            let p = &mut self.proxies[i];
+            let d = (p.position - origin).as_vec3();
+            p.pose.translation = Translation::new(d.x, d.y, d.z);
+            self.mark(i as u32);
+        }
     }
 
     fn remove(&mut self, slot: u32) -> Option<EntityId> {
@@ -203,18 +212,8 @@ impl QueryWorld {
             let origin = next_origin(self.origin, viewer);
             if origin != self.origin {
                 self.origin = origin;
-                for i in 0..self.statics.proxies.len() {
-                    let p = &mut self.statics.proxies[i];
-                    let d = (p.position - origin).as_vec3();
-                    p.pose.translation = Translation::new(d.x, d.y, d.z);
-                    self.statics.mark(i as u32);
-                }
-                for i in 0..self.dynamics.proxies.len() {
-                    let p = &mut self.dynamics.proxies[i];
-                    let d = (p.position - origin).as_vec3();
-                    p.pose.translation = Translation::new(d.x, d.y, d.z);
-                    self.dynamics.mark(i as u32);
-                }
+                self.statics.rebase(origin);
+                self.dynamics.rebase(origin);
             }
         }
         for spawn in &input.spawn_bodies {
@@ -380,6 +379,41 @@ impl QueryView<'_> {
         Self { step, ..self }
     }
 
+    fn partitions(&self) -> [(&ProxyPartition, &[Isometry<f32>]); 2] {
+        [
+            (&self.world.statics, &[][..]),
+            (&self.world.dynamics, &self.world.samples[..]),
+        ]
+    }
+
+    fn best_partition_hit<H>(
+        &self,
+        resolved: ResolvedFilter,
+        mut limit: f32,
+        mut query: impl FnMut(&PartitionParts<'_>, f32) -> Option<(u32, H)>,
+        toi: impl Fn(&H) -> f32,
+    ) -> Option<(EntityId, H)> {
+        let mut best: Option<(EntityId, H)> = None;
+        for (partition, samples) in self.partitions() {
+            if partition.proxies.is_empty() {
+                continue;
+            }
+            let parts = PartitionParts {
+                partition,
+                samples,
+                filter: resolved,
+            };
+            if let Some((slot, hit)) = query(&parts, limit) {
+                let hit_toi = toi(&hit);
+                if best.as_ref().is_none_or(|(_, prev)| hit_toi < toi(prev)) {
+                    limit = hit_toi;
+                    best = Some((partition.proxies[slot as usize].id, hit));
+                }
+            }
+        }
+        best
+    }
+
     fn resolve_filter(&self, filter: QueryFilter) -> ResolvedFilter {
         let step = filter
             .substep
@@ -510,40 +544,20 @@ impl PhysicsSceneQuery for QueryView<'_> {
         let ray = Ray::new(point![o.x, o.y, o.z], vector![dir.x, dir.y, dir.z]);
         let resolved = self.resolve_filter(filter);
 
-        let mut best: Option<(EntityId, RayIntersection)> = None;
-        let mut limit = max_dist;
-
-        if !self.world.statics.proxies.is_empty() {
-            let parts = PartitionParts {
-                partition: &self.world.statics,
-                samples: &[],
-                filter: resolved,
-            };
-            let mut visitor =
-                RayCompositeShapeToiAndNormalBestFirstVisitor::new(&parts, &ray, limit, true);
-            if let Some((_, (slot, h))) = self.world.statics.tree.traverse_best_first(&mut visitor)
-            {
-                limit = h.time_of_impact;
-                best = Some((self.world.statics.proxies[slot as usize].id, h));
-            }
-        }
-
-        if !self.world.dynamics.proxies.is_empty() {
-            let parts = PartitionParts {
-                partition: &self.world.dynamics,
-                samples: &self.world.samples,
-                filter: resolved,
-            };
-            let mut visitor =
-                RayCompositeShapeToiAndNormalBestFirstVisitor::new(&parts, &ray, limit, true);
-            if let Some((_, (slot, h))) = self.world.dynamics.tree.traverse_best_first(&mut visitor)
-                && best.is_none_or(|(_, prev)| h.time_of_impact < prev.time_of_impact)
-            {
-                best = Some((self.world.dynamics.proxies[slot as usize].id, h));
-            }
-        }
-
-        let (hit_id, h) = best?;
+        let (hit_id, h) = self.best_partition_hit(
+            resolved,
+            max_dist,
+            |parts, limit| {
+                let mut visitor =
+                    RayCompositeShapeToiAndNormalBestFirstVisitor::new(parts, &ray, limit, true);
+                parts
+                    .partition
+                    .tree
+                    .traverse_best_first(&mut visitor)
+                    .map(|(_, hit)| hit)
+            },
+            |h| h.time_of_impact,
+        )?;
         Some(SweepHit {
             toi: h.time_of_impact,
             normal: Vec3::new(h.normal.x, h.normal.y, h.normal.z),
@@ -579,10 +593,7 @@ impl PhysicsSceneQuery for QueryView<'_> {
         let bounds = ball.compute_aabb(&pose);
         let resolved = self.resolve_filter(filter);
 
-        for (partition, samples) in [
-            (&self.world.statics, &[][..]),
-            (&self.world.dynamics, &self.world.samples[..]),
-        ] {
+        for (partition, samples) in self.partitions() {
             if partition.proxies.is_empty() {
                 continue;
             }
@@ -649,73 +660,36 @@ impl PhysicsSceneQuery for QueryView<'_> {
         let velocity = vector![dir.x, dir.y, dir.z];
         let resolved = self.resolve_filter(filter);
 
-        let mut best: Option<(EntityId, rapier3d::parry::query::ShapeCastHit)> = None;
-        let mut limit = len;
-
-        if !self.world.statics.proxies.is_empty() {
-            let parts = PartitionParts {
-                partition: &self.world.statics,
-                samples: &[],
-                filter: resolved,
-            };
-            let opts = ShapeCastOptions {
-                max_time_of_impact: limit,
-                target_distance: 0.005,
-                stop_at_penetration: false,
-                compute_impact_geometry_on_penetration: true,
-            };
-            let mut visitor = TOICompositeShapeShapeBestFirstVisitor::new(
-                &DefaultQueryDispatcher,
-                &pose,
-                &velocity,
-                &parts,
-                shape,
-                opts,
-            );
-            if let Some((_, (slot, h))) = self.world.statics.tree.traverse_best_first(&mut visitor)
-            {
-                limit = h.time_of_impact;
-                best = Some((self.world.statics.proxies[slot as usize].id, h));
-            }
-        }
-
-        if !self.world.dynamics.proxies.is_empty() {
-            let parts = PartitionParts {
-                partition: &self.world.dynamics,
-                samples: &self.world.samples,
-                filter: resolved,
-            };
-            let opts = ShapeCastOptions {
-                max_time_of_impact: limit,
-                target_distance: 0.005,
-                stop_at_penetration: false,
-                compute_impact_geometry_on_penetration: true,
-            };
-            let mut visitor = TOICompositeShapeShapeBestFirstVisitor::new(
-                &DefaultQueryDispatcher,
-                &pose,
-                &velocity,
-                &parts,
-                shape,
-                opts,
-            );
-            if let Some((_, (slot, h))) = self.world.dynamics.tree.traverse_best_first(&mut visitor)
-                && best.is_none_or(|(_, prev)| h.time_of_impact < prev.time_of_impact)
-            {
-                best = Some((self.world.dynamics.proxies[slot as usize].id, h));
-            }
-        }
-
-        let (hit_id, h) = best?;
+        let (hit_id, h) = self.best_partition_hit(
+            resolved,
+            len,
+            |parts, limit| {
+                let opts = ShapeCastOptions {
+                    max_time_of_impact: limit,
+                    target_distance: 0.005,
+                    stop_at_penetration: false,
+                    compute_impact_geometry_on_penetration: true,
+                };
+                let mut visitor = TOICompositeShapeShapeBestFirstVisitor::new(
+                    &DefaultQueryDispatcher,
+                    &pose,
+                    &velocity,
+                    parts,
+                    shape,
+                    opts,
+                );
+                parts
+                    .partition
+                    .tree
+                    .traverse_best_first(&mut visitor)
+                    .map(|(_, hit)| hit)
+            },
+            |h| h.time_of_impact,
+        )?;
         Some(SweepHit {
             toi: h.time_of_impact / len,
             normal: Vec3::new(h.normal1.x, h.normal1.y, h.normal1.z),
-            point: self.world.origin
-                + DVec3::new(
-                    h.witness1.x as f64,
-                    h.witness1.y as f64,
-                    h.witness1.z as f64,
-                ),
+            point: local_to_world(self.world.origin, h.witness1.coords),
             hit_entity: Some(hit_id),
         })
     }

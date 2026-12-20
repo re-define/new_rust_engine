@@ -15,11 +15,6 @@ pub struct BlockId(pub u32);
 
 impl BlockId {
     pub const INVALID: Self = Self(u32::MAX);
-
-    #[inline]
-    pub const fn is_valid(self) -> bool {
-        self.0 != u32::MAX
-    }
 }
 
 /// Cache-line aligned metadata placed at offset 0 of every 64 KiB block.

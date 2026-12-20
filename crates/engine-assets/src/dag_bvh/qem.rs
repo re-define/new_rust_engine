@@ -1,5 +1,8 @@
 //! Garland-Heckbert simplification shared by rigid and mixed geometry.
 use super::*;
+use glam::Vec2;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 /// Shared by the paged DAG and static proxy caches. Bump when the same
 /// source mesh can produce a different cut without a binary format change.

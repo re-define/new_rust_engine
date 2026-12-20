@@ -207,9 +207,9 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
     println!(
         "Disk Footprint  : {} .ndag files (all cached versions) ({:.2} MiB) + {} .vtex files ({:.2} MiB)",
         ndag_files,
-        ndag_bytes as f64 / (1024.0 * 1024.0),
+        crate::mib(ndag_bytes),
         vtex_files,
-        vtex_bytes as f64 / (1024.0 * 1024.0),
+        crate::mib(vtex_bytes),
     );
     Ok(())
 }

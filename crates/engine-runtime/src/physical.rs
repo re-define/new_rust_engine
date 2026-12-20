@@ -115,12 +115,8 @@ pub(crate) fn reconcile(
     // A membership change can affect joint ownership. Otherwise visit only
     // bodies whose owner changed activity or received a residency event.
     let rebuild = world.query_changed::<BoneCollider>(since).next().is_some()
-        || world
-            .removed_since::<BoneCollider>(since)
-            .is_none_or(|mut it| it.next().is_some())
-        || world
-            .removed_since::<AgentActivity>(since)
-            .is_none_or(|mut it| it.next().is_some());
+        || world.has_removed_since::<BoneCollider>(since)
+        || world.has_removed_since::<AgentActivity>(since);
     if !rebuild {
         if poses.is_empty() {
             return;

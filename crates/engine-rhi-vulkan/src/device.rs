@@ -20,7 +20,7 @@ pub struct QueueFamilyIndices {
     pub has_dedicated_transfer: bool,
 }
 
-fn has_extension(available: &[vk::ExtensionProperties], name: &CStr) -> bool {
+pub(crate) fn has_extension(available: &[vk::ExtensionProperties], name: &CStr) -> bool {
     available
         .iter()
         .any(|v| v.extension_name_as_c_str().is_ok_and(|s| s == name))

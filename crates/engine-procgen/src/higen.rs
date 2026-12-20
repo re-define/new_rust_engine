@@ -26,12 +26,10 @@ impl HiGenCellKey {
     /// Deterministic non-zero `FastGeoPage::page_tag` in the `0x2000_0000..0x3fff_ffff` band
     /// so `HiGen` runtime overlays never collide with `.wcell` primary pages (`0`) or DataLayers (`0x4000_0000+`).
     pub fn fast_geo_page_tag(self) -> u32 {
-        let mut h = (self.coord[0] as u64 & 0xffff_ffff)
+        let seed = (self.coord[0] as u64 & 0xffff_ffff)
             ^ ((self.coord[1] as u64 & 0xffff_ffff) << 32)
             ^ (u64::from(self.tier).wrapping_mul(0x9e37_79b9));
-        h ^= h >> 30;
-        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h ^= h >> 27;
+        let h = engine_assets::splitmix64(seed);
         0x2000_0000u32 | ((h as u32) & 0x1fff_ffff)
     }
 }

@@ -47,6 +47,17 @@ pub struct SearchHit {
     pub evaluated: usize,
 }
 
+/// Candidate filter and biasing parameters for `PcaKdTree::query_filtered`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KdQueryFilter<'a> {
+    pub current_sample: usize,
+    pub continuing_bias: f32,
+    pub allowed_range: Option<&'a Range<usize>>,
+    pub valid_runway: &'a [bool],
+    pub reselect_history: &'a [usize],
+    pub exclude_near: Option<usize>,
+}
+
 impl PcaKdTree {
     pub fn project(&self, f: &Feature24) -> Point6 {
         let mut p = [0.0f32; 6];
@@ -86,31 +97,29 @@ impl PcaKdTree {
     }
 
     /// Restrict candidates by range and available runway, penalizing recent poses.
-    #[allow(clippy::too_many_arguments)]
     pub fn query_filtered(
         &self,
         query: &Feature24,
         samples: &[Feature24],
-        current_sample: usize,
-        continuing_bias: f32,
-        allowed_range: Option<&Range<usize>>,
-        valid_runway: &[bool],
-        reselect_history: &[usize],
-        exclude_near: Option<usize>,
+        filter: &KdQueryFilter<'_>,
     ) -> Option<SearchHit> {
         if self.nodes.is_empty() || samples.is_empty() {
             return None;
         }
         let in_allowed = |idx: usize| {
-            allowed_range.is_none_or(|range| range.contains(&idx))
-                && exclude_near.is_none_or(|ex| idx.abs_diff(ex) > 28)
-                && valid_runway.get(idx).copied().unwrap_or(true)
+            filter
+                .allowed_range
+                .is_none_or(|range| range.contains(&idx))
+                && filter.exclude_near.is_none_or(|ex| idx.abs_diff(ex) > 28)
+                && filter.valid_runway.get(idx).copied().unwrap_or(true)
         };
-        let continuing = current_sample < samples.len() && in_allowed(current_sample);
+        let continuing = filter.current_sample < samples.len() && in_allowed(filter.current_sample);
         let seed = if continuing {
-            current_sample
+            filter.current_sample
         } else {
-            allowed_range.map_or(0, |r| r.start.min(samples.len() - 1))
+            filter
+                .allowed_range
+                .map_or(0, |r| r.start.min(samples.len() - 1))
         };
         self.search(
             query,
@@ -120,9 +129,10 @@ impl PcaKdTree {
                 if !in_allowed(idx) {
                     return None;
                 }
-                Some(if idx == current_sample {
-                    -continuing_bias
-                } else if reselect_history
+                Some(if idx == filter.current_sample {
+                    -filter.continuing_bias
+                } else if filter
+                    .reselect_history
                     .iter()
                     .any(|&h| h != usize::MAX && idx.abs_diff(h) <= 10)
                 {
@@ -131,7 +141,7 @@ impl PcaKdTree {
                     0.0
                 })
             },
-            continuing.then_some(-continuing_bias),
+            continuing.then_some(-filter.continuing_bias),
         )
     }
 
@@ -264,7 +274,7 @@ mod tests {
         let hit = tree.query(&query, &samples, 0, 0.).unwrap();
         assert_eq!((hit.sample_index, hit.cost, hit.evaluated), (31, 1., 4));
         let all = tree
-            .query_filtered(&query, &samples, 0, 0., None, &[], &[], None)
+            .query_filtered(&query, &samples, &KdQueryFilter::default())
             .unwrap();
         assert_eq!((all.sample_index, all.cost, all.evaluated), (31, 1., 4));
         assert_eq!(
@@ -272,22 +282,35 @@ mod tests {
             0
         );
         let recent = tree
-            .query_filtered(&query, &samples, 0, 0., None, &[], &[31], None)
+            .query_filtered(
+                &query,
+                &samples,
+                &KdQueryFilter {
+                    reselect_history: &[31],
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(recent.sample_index, 1);
         let exclude = tree
-            .query_filtered(&query, &samples, 0, 0., None, &[], &[], Some(1))
+            .query_filtered(
+                &query,
+                &samples,
+                &KdQueryFilter {
+                    exclude_near: Some(1),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(exclude.sample_index, 31);
         let empty = tree.query_filtered(
             &query,
             &samples,
-            0,
-            0.,
-            Some(&(1..2)),
-            &[true, false],
-            &[],
-            None,
+            &KdQueryFilter {
+                allowed_range: Some(&(1..2)),
+                valid_runway: &[true, false],
+                ..Default::default()
+            },
         );
         assert!(empty.is_none());
         assert!(tree.query(&query, &[], 999, 1.).is_none());

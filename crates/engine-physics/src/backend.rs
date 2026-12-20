@@ -156,9 +156,7 @@ pub struct PhysicsOutputBuffer {
     pub trigger_events: Vec<TriggerEvent>,
     /// Timestamp and interpolation pair belong to this result, even if the game is ahead.
     pub stamp: PhysicsStamp,
-    pub joint_count: u32,
     pub active_body_count: u32,
-    pub sleeping_body_count: u32,
     /// Current chunk-quantized LWC floating origin used by the physics solver.
     pub physics_origin: DVec3,
     pub step_ms: f32,
@@ -284,15 +282,6 @@ pub trait PhysicsSceneQuery: Send + Sync {
         ignore: Option<EntityId>,
     ) -> Option<SweepHit> {
         self.sweep_capsule(origin, 0., radius, delta, ignore)
-    }
-    fn sweep_sphere_filtered(
-        &self,
-        origin: DVec3,
-        radius: f32,
-        delta: Vec3,
-        filter: QueryFilter,
-    ) -> Option<SweepHit> {
-        self.sweep_capsule_filtered(origin, 0., radius, delta, filter)
     }
     fn body_kind(&self, _entity: EntityId) -> Option<BodyKind> {
         None

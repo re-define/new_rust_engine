@@ -218,10 +218,6 @@ impl SparseStorage {
             .unwrap()
     }
 
-    pub(crate) fn ensure_type(&mut self, ty: TypeId, factory: fn() -> Box<dyn TypeErasedSparse>) {
-        self.sets.entry(ty).or_insert_with(factory);
-    }
-
     /// Remove all sparse components belonging to `id`. O(1) fast-path when `id` has none.
     pub(crate) fn clear_entity(&mut self, id: EntityId) {
         let idx = id.index as usize;

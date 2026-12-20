@@ -19,6 +19,12 @@ pub enum PoseSearchIndexMode {
     BruteForce,
 }
 
+pub(super) struct FeatureTable<'a> {
+    pub samples: &'a [usize],
+    pub matrix: &'a [f32],
+    pub dims: usize,
+}
+
 pub(super) enum DatabaseIndex {
     PcaKdTree(PcaKdTreeIndex),
     VpTree(VpTreeIndex),
@@ -48,20 +54,17 @@ impl DatabaseIndex {
     /// cannot beat the current best score given `min_adjustment` (minimum possible
     /// additive cost bias for any sample in this database). `visit` evaluates a
     /// sample and returns the latest best score.
-    #[allow(clippy::too_many_arguments)]
     pub fn search(
         &self,
         query: &[f32],
-        samples: &[usize],
-        matrix: &[f32],
-        dims: usize,
+        table: FeatureTable<'_>,
         min_adjustment: f64,
         initial_best: f64,
         mut visit: impl FnMut(usize) -> f64,
     ) {
         match self {
             Self::BruteForce => {
-                for &sample in samples {
+                for &sample in table.samples {
                     visit(sample);
                 }
             }
@@ -69,7 +72,7 @@ impl DatabaseIndex {
                 tree.search(query, min_adjustment, initial_best, &mut visit);
             }
             Self::VpTree(tree) => {
-                tree.search(query, matrix, dims, min_adjustment, &mut visit);
+                tree.search(query, table.matrix, table.dims, min_adjustment, &mut visit);
             }
         }
     }
@@ -79,6 +82,7 @@ impl DatabaseIndex {
 // PCA KD-Tree (exact Parseval lower bound in K <= 8 orthonormal principal dims)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 struct KdNode {
     low: [f32; MAX_PCA_DIMS],
     high: [f32; MAX_PCA_DIMS],
@@ -166,18 +170,7 @@ impl PcaKdTreeIndex {
             for (j, slot) in v.iter_mut().enumerate() {
                 *slot = ((j + axis_idx * 7 + 1) as f64).sin() + 0.5;
             }
-            orthogonalize(&mut v, &basis64);
-            if !normalize_vec(&mut v) {
-                // Fallback to canonical standard basis vector orthogonal to prior axes.
-                for e in 0..dims {
-                    v.fill(0.0);
-                    v[e] = 1.0;
-                    orthogonalize(&mut v, &basis64);
-                    if normalize_vec(&mut v) {
-                        break;
-                    }
-                }
-            }
+            orthonormalize_or_canonical(&mut v, &basis64);
 
             // Power iterations on deflated covariance.
             for _ in 0..24 {
@@ -200,17 +193,7 @@ impl PcaKdTreeIndex {
                 }
             }
             // Final Gram-Schmidt pass to guarantee strict orthonormality (Parseval bound!).
-            orthogonalize(&mut v, &basis64);
-            if !normalize_vec(&mut v) {
-                for e in 0..dims {
-                    v.fill(0.0);
-                    v[e] = 1.0;
-                    orthogonalize(&mut v, &basis64);
-                    if normalize_vec(&mut v) {
-                        break;
-                    }
-                }
-            }
+            orthonormalize_or_canonical(&mut v, &basis64);
 
             // Deflate covariance: C <- C - lambda * v * v^T.
             let mut lambda = 0.0f64;
@@ -323,12 +306,7 @@ fn build_kd_recursive(
     order: &mut Vec<usize>,
 ) -> usize {
     let idx = nodes.len();
-    nodes.push(KdNode {
-        low: [0.0; MAX_PCA_DIMS],
-        high: [0.0; MAX_PCA_DIMS],
-        first: 0,
-        count: 0,
-    });
+    nodes.push(KdNode::default());
     fill_kd_slot(idx, points, k, nodes, order);
     idx
 }
@@ -373,18 +351,8 @@ fn fill_kd_slot(
     points.select_nth_unstable_by(mid, |a, b| a.1[best_axis].total_cmp(&b.1[best_axis]));
 
     let left_slot = nodes.len();
-    nodes.push(KdNode {
-        low: [0.0; MAX_PCA_DIMS],
-        high: [0.0; MAX_PCA_DIMS],
-        first: 0,
-        count: 0,
-    });
-    nodes.push(KdNode {
-        low: [0.0; MAX_PCA_DIMS],
-        high: [0.0; MAX_PCA_DIMS],
-        first: 0,
-        count: 0,
-    });
+    nodes.push(KdNode::default());
+    nodes.push(KdNode::default());
     nodes[slot] = KdNode {
         low,
         high,
@@ -415,6 +383,22 @@ fn project_row(
         out[a] = dot as f32;
     }
     out
+}
+
+fn orthonormalize_or_canonical(v: &mut [f64], prior: &[Vec<f64>]) {
+    orthogonalize(v, prior);
+    if normalize_vec(v) {
+        return;
+    }
+    // Fallback to canonical standard basis vector orthogonal to prior axes.
+    for e in 0..v.len() {
+        v.fill(0.0);
+        v[e] = 1.0;
+        orthogonalize(v, prior);
+        if normalize_vec(v) {
+            break;
+        }
+    }
 }
 
 fn orthogonalize(v: &mut [f64], prior: &[Vec<f64>]) {

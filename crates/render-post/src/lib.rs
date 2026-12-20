@@ -7,7 +7,7 @@ use engine_render_core::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
     RenderBlackboard, RenderContext, RenderSystem,
 };
-pub use reconstruct::ReconstructionGuides;
+use reconstruct::ReconstructionGuides;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -79,7 +79,7 @@ const MIPS: [&[&str]; MAX_BLOOM_MIPS] = [
 ];
 
 #[derive(Clone, Copy)]
-pub enum PostStage {
+pub(crate) enum PostStage {
     Reconstruct,
     Histogram,
     Adapt,
@@ -202,14 +202,6 @@ impl RenderSystem for PostStage {
         };
 
         let cam_bda = env.frame_buffers().camera_buf.device_address;
-        let exposure_state = if env.config.options.exposure.automatic() {
-            Some(engine_render_core::ExposureState::get(env.gpu_scene)?)
-        } else {
-            None
-        };
-        let exp_bda = exposure_state
-            .as_ref()
-            .map_or(0, |e| e.buffer.device_address);
         let pipes = pipelines::PostPipelines::get(env)?;
         let output = env.gpu_scene.targets.display_extent();
         let (w, h) = (output.width, output.height);
@@ -220,7 +212,7 @@ impl RenderSystem for PostStage {
             Reconstruct => {
                 let mut taa_pc = PostPush {
                     camera_bda: cam_bda,
-                    exposure_bda: exp_bda,
+                    exposure_bda: 0,
                     hdr_slot: rdg.image_info(hdr_id).sampled_slot,
                     bloom_slot: 0,
                     history_slot: rdg.image_info(hist_prev).sampled_slot,
@@ -234,7 +226,7 @@ impl RenderSystem for PostStage {
                 };
                 if reconstruct::external_or_scaled(env) {
                     taa_pc.enable_taa = 2;
-                    return reconstruct::resolve(env, rdg, bb, taa_pc);
+                    return reconstruct::resolve(env, rdg, bb, taa_pc, pipes.post_taa_aces);
                 }
                 rdg.add_image_system(
                     "TaaResolvePass",
@@ -253,16 +245,11 @@ impl RenderSystem for PostStage {
                 );
             }
             Histogram | Adapt => {
-                let exp_buf = rdg.track_buffer(
-                    exposure_state
-                        .as_ref()
-                        .expect("automatic exposure active")
-                        .buffer
-                        .handle,
-                );
+                let exp = engine_render_core::ExposureState::get(env.gpu_scene)?;
+                let exp_buf = rdg.track_buffer(exp.buffer.handle);
                 let exp_pc = ExposurePush {
                     camera_bda: cam_bda,
-                    exposure_bda: exp_bda,
+                    exposure_bda: exp.buffer.device_address,
                     hdr_slot: post_taa_hdr_slot,
                     width: w,
                     height: h,
@@ -392,17 +379,11 @@ impl RenderSystem for PostStage {
                 );
             }
             Tonemap => {
-                let exposure = if let Some(exp) = &exposure_state {
-                    vec![(
-                        rdg.track_buffer(exp.buffer.handle),
-                        RdgBufferUsage::ComputeStorageRead,
-                    )]
-                } else {
-                    Vec::new()
-                };
+                let mut buffers = Vec::new();
+                let exposure_bda = env.read_exposure(rdg, &mut buffers)?;
                 let tm_pc = PostPush {
                     camera_bda: cam_bda,
-                    exposure_bda: exp_bda,
+                    exposure_bda,
                     hdr_slot: post_taa_hdr_slot,
                     bloom_slot: bloom_mip_s[0],
                     history_slot: 0,
@@ -426,7 +407,7 @@ impl RenderSystem for PostStage {
                         RdgImageAccess::mip(bloom_id, 0, RdgUsage::ShaderSampledRead),
                         RdgImageAccess::all(ldr_id, RdgUsage::ComputeStorageWrite),
                     ],
-                    exposure,
+                    buffers,
                     GpuCommand::compute(
                         pipes.post_tonemap,
                         &tm_pc,

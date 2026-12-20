@@ -62,8 +62,7 @@ impl GpuSceneCache {
                 return Ok(None);
             };
             let n = page.rows.len() as u32;
-            let flags =
-                super::systems::draw_flags(false, false, page.wind) | (u32::from(*code) << 24);
+            let flags = super::sync::draw_flags(false, false, page.wind) | (u32::from(*code) << 24);
             let binding = Binding {
                 mesh: mesh.mesh_idx,
                 material,

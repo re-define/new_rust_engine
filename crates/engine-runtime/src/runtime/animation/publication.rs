@@ -47,19 +47,13 @@ pub(crate) struct PosePublication {
     active: Vec<usize>,
 }
 
-fn removed<T: engine_world::Component>(world: &World, tick: u64) -> bool {
-    world
-        .removed_since::<T>(tick)
-        .is_none_or(|mut rows| rows.next().is_some())
-}
-
 impl PosePublication {
     fn invalidate(&self, world: &World, count: usize, foliage: usize) -> bool {
         self.world != world.world_id() || self.slots.len() != count
             || self.foliage != foliage
-            || removed::<AgentActivity>(world, self.tick)
-            || removed::<UafInstance>(world, self.tick)
-            || removed::<crate::BoneCollider>(world, self.tick)
+            || world.has_removed_since::<AgentActivity>(self.tick)
+            || world.has_removed_since::<UafInstance>(self.tick)
+            || world.has_removed_since::<crate::BoneCollider>(self.tick)
             || world.query_changed::<crate::BoneCollider>(self.tick).next().is_some()
             // The cursor is taken after publishing, so this only sees external
             // mutations (including checkpoint restores), not our own workers.

@@ -11,7 +11,6 @@ use std::{ops::Range, sync::Arc};
 
 /// One device allocation shared by images with compatible memory requirements.
 pub struct TransientMemoryHeap {
-    pub name: String,
     allocation: DeviceAllocation,
     pub size_bytes: u64,
     pub unaliased_total_bytes: u64,
@@ -51,7 +50,6 @@ impl TransientMemoryHeap {
             false,
         )?;
         Ok(Arc::new(Self {
-            name: name.to_string(),
             allocation,
             size_bytes: total_size,
             unaliased_total_bytes: unaliased,
@@ -92,7 +90,6 @@ pub struct GpuImage {
     pub extent: Extent3D,
     pub aspect: ImageAspect,
     pub mip_levels: u32,
-    pub array_layers: u32,
     // Only an image under construction can be unbound. The backing cannot
     // be detached while another owner can still use this image.
     backing: Option<ImageMemory>,
@@ -171,7 +168,6 @@ impl GpuImage {
             extent,
             aspect,
             mip_levels: mip_levels.max(1),
-            array_layers: 1,
             backing: None,
             device,
         }
@@ -404,34 +400,7 @@ impl<'a> TransientImage<'a> {
         binding_range(self.requirements, self.offset)
     }
 
-    pub fn bind<const N: usize>(
-        name: &str,
-        mut targets: [Self; N],
-    ) -> Result<(Arc<TransientMemoryHeap>, [GpuImage; N])> {
-        let first = targets.first().context("empty transient image group")?;
-        let device = &first.image.device;
-        ensure!(
-            targets.iter().all(|t| Arc::ptr_eq(device, &t.image.device)),
-            "mixed devices in transient heap '{name}'"
-        );
-        let heap = TransientMemoryHeap::allocate(device, name, &targets)?;
-        for target in &mut targets {
-            let offset = target.range().start;
-            target.image.bind(
-                target.name,
-                ImageMemory::Shared(Arc::clone(&heap)),
-                offset,
-                target.requirements.size,
-            )?;
-        }
-        Ok((heap, targets.map(|t| t.image)))
-    }
-
-    /// Bind a dynamic list of transient images into a single aliased heap (used by RDG dynamic packing).
-    pub fn bind_vec(
-        name: &str,
-        mut targets: Vec<Self>,
-    ) -> Result<(Arc<TransientMemoryHeap>, Vec<GpuImage>)> {
+    fn bind_slice(name: &str, targets: &mut [Self]) -> Result<Arc<TransientMemoryHeap>> {
         let first = targets.first().context("empty transient image group")?;
         let device = Arc::clone(&first.image.device);
         ensure!(
@@ -440,8 +409,8 @@ impl<'a> TransientImage<'a> {
                 .all(|t| Arc::ptr_eq(&device, &t.image.device)),
             "mixed devices in transient heap '{name}'"
         );
-        let heap = TransientMemoryHeap::allocate(&device, name, &targets)?;
-        for target in &mut targets {
+        let heap = TransientMemoryHeap::allocate(&device, name, targets)?;
+        for target in targets {
             let offset = target.range().start;
             target.image.bind(
                 target.name,
@@ -450,6 +419,23 @@ impl<'a> TransientImage<'a> {
                 target.requirements.size,
             )?;
         }
+        Ok(heap)
+    }
+
+    pub fn bind<const N: usize>(
+        name: &str,
+        mut targets: [Self; N],
+    ) -> Result<(Arc<TransientMemoryHeap>, [GpuImage; N])> {
+        let heap = Self::bind_slice(name, &mut targets)?;
+        Ok((heap, targets.map(|t| t.image)))
+    }
+
+    /// Bind a dynamic list of transient images into a single aliased heap (used by RDG dynamic packing).
+    pub fn bind_vec(
+        name: &str,
+        mut targets: Vec<Self>,
+    ) -> Result<(Arc<TransientMemoryHeap>, Vec<GpuImage>)> {
+        let heap = Self::bind_slice(name, &mut targets)?;
         Ok((heap, targets.into_iter().map(|t| t.image).collect()))
     }
 }

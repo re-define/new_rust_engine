@@ -24,6 +24,7 @@ pub use machine::{
 };
 pub use parameters::{EventId, GraphInputs, Parameter, ParameterId};
 mod compiler;
+pub(crate) use compiler::GraphCompileEnv;
 mod interfaces;
 pub use interfaces::{AnimationTrait, InterfaceQuery, TraitView};
 mod registry;

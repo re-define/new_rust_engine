@@ -14,9 +14,9 @@ pub use capture::{QueueBatch, RenderGraphCapture};
 use engine_core::system_graph::GraphSnapshot;
 use engine_rhi::{
     AccessFlags, BarrierPlan, BufferBarrierDesc, BufferHandle, CommandBufferHandle, DeviceSize,
-    DynamicRenderingPassDesc, ImageAspect, ImageBarrierDesc, ImageHandle, ImageLayout, LoadOp,
-    MAX_SPLIT_BARRIER_EVENTS, MemoryBarrierDesc, PipelineHandle, REMAINING_ARRAY_LAYERS,
-    REMAINING_MIP_LEVELS, RhiQueueKind, StageFlags, StagingCopyCmd, WHOLE_SIZE,
+    DynamicRenderingPassDesc, ImageBarrierDesc, ImageLayout, LoadOp, MAX_SPLIT_BARRIER_EVENTS,
+    MemoryBarrierDesc, PipelineHandle, REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, RhiQueueKind,
+    StageFlags, StagingCopyCmd, WHOLE_SIZE,
 };
 use engine_rhi_vulkan::{CompiledPassSubmit, RhiFramePacket, RhiSubmitBatch};
 use std::collections::{HashMap, HashSet};

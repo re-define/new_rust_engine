@@ -8,8 +8,9 @@ mod vsm_state;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    DispatchSize, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderContext, RenderRequests, RenderSystem, cluster_args,
+    DispatchSize, GpuBuffer, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue,
+    RdgUsage, RenderBlackboard, RenderContext, RenderRequests, RenderSystem, VsmResources,
+    cluster_args,
     gpu_scene::{DrawIndexedIndirectCmd, GpuSceneCache},
 };
 use engine_rhi::{
@@ -18,7 +19,26 @@ use engine_rhi::{
 };
 use pipelines::ShadowPipelines;
 pub use schedule::add_shadow_systems;
+use std::sync::Arc;
 use vsm_state::VsmShadowState;
+
+struct VsmContext {
+    vsm: Arc<VsmShadowState>,
+    res: VsmResources,
+    pipes: Arc<ShadowPipelines>,
+}
+
+impl VsmContext {
+    fn bind(
+        env: &RenderContext,
+        rdg: &mut GpuSystemGraph,
+        bb: &mut RenderBlackboard,
+    ) -> Result<Self> {
+        let (vsm, res) = VsmShadowState::bind(env, rdg, bb)?;
+        let pipes = ShadowPipelines::get(env)?;
+        Ok(Self { vsm, res, pipes })
+    }
+}
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -141,7 +161,7 @@ struct ShadowMaskPush {
 }
 const _: () = assert!(std::mem::size_of::<ShadowMaskPush>() == 64);
 
-pub struct RayShadows;
+pub(crate) struct RayShadows;
 
 impl RenderSystem for RayShadows {
     fn request_resources(&self, r: &mut RenderRequests<'_>) {
@@ -215,7 +235,7 @@ impl RenderSystem for RayShadows {
 mod raster;
 
 #[derive(Clone, Copy)]
-pub enum Vsm {
+pub(crate) enum Vsm {
     ClearMask,
     Invalidate,
     Mark,
@@ -242,9 +262,7 @@ impl RenderSystem for Vsm {
                 Self::Indexed => scene.draw_batches.iter().any(|b| b.cast_shadow),
                 Self::Invalidate => scene.active_instance_count > 0,
                 Self::Traverse | Self::Cull | Self::Check | Self::Retry | Self::CheckRetry => {
-                    scene.device.supports_mesh_shader
-                        && scene.active_dag_instance_count > 0
-                        && scene.active_instance_count > 0
+                    scene.clusters_active()
                 }
                 _ => true,
             }
@@ -256,14 +274,15 @@ impl RenderSystem for Vsm {
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         use Vsm::*;
+        let ctx = VsmContext::bind(env, rdg, bb)?;
+        let vsm = &ctx.vsm;
+        let pipes = &ctx.pipes;
         match self {
             ClearMask => {
-                let (vsm, _) = VsmShadowState::bind(env, rdg, bb)?;
                 let vsm_dyn_buf = rdg.track_buffer(vsm.dynamic_mask_buf.handle);
                 rdg.fill_buffer("ClearVsmDynamicMask", vsm_dyn_buf, 0);
             }
             Invalidate => {
-                let (vsm, _) = VsmShadowState::bind(env, rdg, bb)?;
                 let fb = env.frame_buffers();
                 let cam_bda = fb.camera_buf.device_address;
                 let inst_bda = env.gpu_scene.instances_gpu_buf.device_address;
@@ -281,7 +300,6 @@ impl RenderSystem for Vsm {
                     instance_count: inst_count,
                     _pad0: 0,
                 };
-                let pipes = ShadowPipelines::get(env)?;
                 rdg.add_system(
                     "VsmInvalidateDynamicPass",
                     RdgQueue::Graphics,
@@ -301,7 +319,6 @@ impl RenderSystem for Vsm {
                 );
             }
             Mark => {
-                let (vsm, _) = VsmShadowState::bind(env, rdg, bb)?;
                 let vis64_bda = env.gpu_scene.targets.vis64_buf.device_address;
                 let fb = env.frame_buffers();
                 let cam_bda = fb.camera_buf.device_address;
@@ -320,7 +337,6 @@ impl RenderSystem for Vsm {
                     width: w,
                     height: h,
                 };
-                let pipes = ShadowPipelines::get(env)?;
                 rdg.add_system(
                     "VsmMarkVisiblePagesPass",
                     RdgQueue::Graphics,
@@ -338,7 +354,6 @@ impl RenderSystem for Vsm {
                 );
             }
             Allocate => {
-                let (vsm, _) = VsmShadowState::bind(env, rdg, bb)?;
                 let fb = env.frame_buffers();
                 let vsm_dyn_buf = rdg.track_buffer(vsm.dynamic_mask_buf.handle);
                 let vsm_wanted_buf = rdg.track_buffer(vsm.wanted_buf.handle);
@@ -357,7 +372,6 @@ impl RenderSystem for Vsm {
                     vsm_args_bda: vsm.args_buf.device_address,
                     stats_bda: fb.feedback_buf.device_address,
                 };
-                let pipes = ShadowPipelines::get(env)?;
                 rdg.add_system(
                     "VsmAllocatePhysicalPagesPass",
                     RdgQueue::Graphics,
@@ -375,13 +389,11 @@ impl RenderSystem for Vsm {
                     false,
                 );
             }
-            Indexed => culling::indexed(env, rdg, bb)?,
-            Traverse => culling::walk(env, rdg, bb)?,
-            Cull | Check | Retry | CheckRetry => culling::resolve(self, env, rdg, bb)?,
+            Indexed => culling::indexed(env, rdg, &ctx),
+            Traverse => culling::walk(env, rdg, &ctx)?,
+            Cull | Check | Retry | CheckRetry => culling::resolve(self, env, rdg, &ctx),
             ClearTiles | Merge => {
-                let pipes = ShadowPipelines::get(env)?;
-                let (vsm, vsm_res) = VsmShadowState::bind(env, rdg, bb)?;
-                let vsm_pool_id = vsm_res.pool;
+                let vsm_pool_id = ctx.res.pool;
                 let vsm_depth_buf = rdg.track_buffer(vsm.depth_buf.handle);
                 let vsm_dirty_buf = rdg.track_buffer(vsm.dirty_buf.handle);
                 let vsm_args_buf = rdg.track_buffer(vsm.args_buf.handle);
@@ -423,11 +435,10 @@ impl RenderSystem for Vsm {
                     );
                 }
             }
-            RasterNear | RasterFar => raster::record(env, rdg, bb, matches!(self, RasterNear))?,
+            RasterNear | RasterFar => raster::record(env, rdg, &ctx, matches!(self, RasterNear))?,
             Resolve => {
-                let (vsm, vsm_res) = VsmShadowState::bind(env, rdg, bb)?;
-                let smap_far_id = vsm_res.far_map;
-                let vsm_pool_id = vsm_res.pool;
+                let smap_far_id = ctx.res.far_map;
+                let vsm_pool_id = ctx.res.pool;
                 let smask_id = bb.shadow_mask;
                 let nrm_id = bb.gbuf_normal;
                 let vis64_bda = env.gpu_scene.targets.vis64_buf.device_address;
@@ -455,7 +466,6 @@ impl RenderSystem for Vsm {
                     height: h,
                     _pad0: 0,
                 };
-                let pipes = ShadowPipelines::get(env)?;
                 rdg.add_system(
                     "ShadowMaskResolvePass",
                     RdgQueue::Graphics,

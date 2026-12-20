@@ -110,18 +110,6 @@ impl Commands {
             w.remove_component::<T>(id);
         })));
     }
-    /// Attach or overwrite a zero-migration sparse component/tag at the phase barrier.
-    pub fn insert_sparse<T: Component>(&mut self, id: EntityId, value: T) {
-        self.0.push(Command::Edit(Box::new(move |w| {
-            w.insert_sparse(id, value);
-        })));
-    }
-    /// Detach a sparse component/tag at the phase barrier without moving its archetype row.
-    pub fn remove_sparse<T: Component>(&mut self, id: EntityId) {
-        self.0.push(Command::Edit(Box::new(move |w| {
-            w.remove_sparse::<T>(id);
-        })));
-    }
     /// Discard uncommitted work after another job in the batch failed.
     pub fn clear(&mut self) {
         self.0.clear();

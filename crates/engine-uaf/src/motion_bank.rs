@@ -51,10 +51,9 @@ impl SkeletonBankBinding {
             .label_binding
             .resolve_bone_index("Pelvis", &skeleton.joint_names)
             .or_else(|| {
-                skeleton.joint_names.iter().position(|jn| {
-                    let l = jn.to_ascii_lowercase();
-                    l.contains("hips") || l.contains("pelvis") || l.contains("root")
-                })
+                skeleton_abs
+                    .label_binding
+                    .resolve_bone_index("Root", &skeleton.joint_names)
             })
             .or_else(|| (skeleton.joint_names.len() > 1).then_some(1));
 
@@ -199,6 +198,40 @@ impl MirrorBoneTable {
         }
         Self { paired_bone }
     }
+
+    #[inline]
+    pub(crate) fn source_bone(&self, bone: usize, mirrored: bool) -> usize {
+        if mirrored {
+            self.paired_bone.get(bone).copied().unwrap_or(bone)
+        } else {
+            bone
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mirror_rotation(q: Quat, mirrored: bool) -> Quat {
+        if mirrored {
+            Quat::from_xyzw(q.x, -q.y, -q.z, q.w).normalize()
+        } else {
+            q
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sample_rotation(&self, rotations: &[Quat], bone: usize, mirrored: bool) -> Quat {
+        let src = self.source_bone(bone, mirrored);
+        let q = rotations.get(src).copied().unwrap_or(Quat::IDENTITY);
+        Self::mirror_rotation(q, mirrored)
+    }
+
+    #[inline]
+    pub(crate) fn mirror_hip(hip: Vec3, mirrored: bool) -> Vec3 {
+        if mirrored {
+            Vec3::new(-hip.x, hip.y, hip.z)
+        } else {
+            hip
+        }
+    }
 }
 
 pub type Feature24 = [f32; 24];
@@ -229,7 +262,7 @@ pub use pose_search::{
     DatabaseId, DatabaseSet, PoseQuery, PoseSearchIndexMode, PoseSearchInterruptMode,
 };
 mod search;
-pub use search::{PcaKdTree, SearchHit};
+pub use search::{KdQueryFilter, PcaKdTree, SearchHit};
 
 #[derive(Deserialize)]
 struct SearchJsonFile {
@@ -316,15 +349,15 @@ impl MotionBank {
         json: &[u8],
         registry: &crate::TraitRegistry,
     ) -> Result<()> {
-        self.graph.evaluation = crate::EvaluationGraph::compile_with_abstract(
-            json,
-            &self.clips,
-            &self.cycle_travel,
-            &self.bone_names,
+        let env = crate::program::GraphCompileEnv {
+            clips: &self.clips,
+            cycles: &self.cycle_travel,
+            bones: &self.bone_names,
             registry,
-            &self.abstract_skeleton,
-            &self.attribute_schema,
-        )?;
+            abstract_skeleton: Some(&self.abstract_skeleton),
+            attribute_schema: Some(&self.attribute_schema),
+        };
+        self.graph.evaluation = crate::EvaluationGraph::compile_with_env(json, env)?;
         Ok(())
     }
 
@@ -342,12 +375,9 @@ impl MotionBank {
         } = library::Linked::load(dir)?;
 
         let index_path = dir.join("search.json");
-        let kd_tree = match fs::read(&index_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e).with_context(|| format!("read {}", index_path.display())),
-            Ok(bytes) => {
-                let file: SearchJsonFile = serde_json::from_slice(&bytes)
-                    .with_context(|| format!("parse {}", index_path.display()))?;
+        let kd_tree = match load_optional_json::<SearchJsonFile>(&index_path)? {
+            None => None,
+            Some(file) => {
                 file.tree
                     .validate(&features[..primary_samples])
                     .with_context(|| format!("validate {}", index_path.display()))?;
@@ -355,15 +385,8 @@ impl MotionBank {
             }
         };
 
-        let profile_path = dir.join("character-profile.json");
-        let profile = match fs::read(&profile_path) {
-            Ok(bytes) => Some(
-                serde_json::from_slice::<CharacterProfile>(&bytes)
-                    .with_context(|| format!("parse {}", profile_path.display()))?,
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e).with_context(|| format!("read {}", profile_path.display())),
-        };
+        let profile: Option<CharacterProfile> =
+            load_optional_json(&dir.join("character-profile.json"))?;
 
         let fps = manifest.fps as f32;
         let inv_fps = 1.0 / fps.max(1.0);
@@ -392,46 +415,9 @@ impl MotionBank {
                 ("neck", 0.25),
             ],
         );
-        let find_bone = |needles: &[&str], side: &str, exclude: Option<usize>| -> Option<usize> {
-            manifest.bones.iter().enumerate().position(|(idx, b)| {
-                if exclude == Some(idx) {
-                    return false;
-                }
-                let l = b.to_ascii_lowercase();
-                let side_ok = if side == "r" {
-                    l.contains("right") || l.ends_with("_r") || l.starts_with("r_")
-                } else {
-                    l.contains("left") || l.ends_with("_l") || l.starts_with("l_")
-                };
-                side_ok && needles.iter().any(|k| l.contains(k))
-            })
-        };
-        let resolve_leg_chain = |side: &str| -> (Option<usize>, Option<usize>, Option<usize>) {
-            // Works uniformly across Kimodo-SOMA (`Right leg`/`Right knee`/`Right ankle`),
-            // Mixamo (`RightUpLeg`/`RightLeg`/`RightFoot`), and UE Mannequin (`thigh_r`/`calf_r`/`foot_r`).
-            let explicit_knee = find_bone(&["knee", "shin", "calf", "lowerleg"], side, None);
-            let thigh = find_bone(&["thigh", "upleg", "upperleg"], side, explicit_knee)
-                .or_else(|| find_bone(&["leg"], side, explicit_knee));
-            let knee = explicit_knee.or_else(|| find_bone(&["leg"], side, thigh));
-            let ankle = find_bone(&["ankle", "foot"], side, None);
-            (thigh, knee, ankle)
-        };
-        let (r_thigh, r_knee, r_ankle) = resolve_leg_chain("r");
-        let (l_thigh, l_knee, l_ankle) = resolve_leg_chain("l");
-        let leg_ik_bones = [r_thigh, r_knee, l_thigh, l_knee];
-        let leg_ankle_bones = [r_ankle, l_ankle];
 
-        let abs_cfg_path = dir.join("abstract-skeleton.json");
-        let abs_cfg = match fs::read(&abs_cfg_path) {
-            Ok(bytes) => Some(
-                serde_json::from_slice::<crate::AbstractSkeletonConfig>(&bytes)
-                    .with_context(|| format!("parse {}", abs_cfg_path.display()))?,
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                return Err(e).with_context(|| format!("read {}", abs_cfg_path.display()));
-            }
-        };
+        let abs_cfg: Option<crate::AbstractSkeletonConfig> =
+            load_optional_json(&dir.join("abstract-skeleton.json"))?;
         let abstract_skeleton = crate::create_default_bindings(&manifest.bones, abs_cfg.as_ref())?;
         let attribute_schema = std::sync::Arc::new(crate::AttributeSchema::bake(
             &abstract_skeleton.set_binding,
@@ -440,17 +426,28 @@ impl MotionBank {
             &[],
         ));
 
-        let graph = crate::AnimationGraph::load(
-            dir,
-            &manifest.bones,
-            profile.as_ref(),
-            &clips,
-            &cycle_travel,
-            fps,
+        let resolve_label = |label: &str| {
+            abstract_skeleton
+                .label_binding
+                .resolve_bone_index(label, &manifest.bones)
+        };
+        let leg_ik_bones = [
+            resolve_label("RightThigh"),
+            resolve_label("RightCalf"),
+            resolve_label("LeftThigh"),
+            resolve_label("LeftCalf"),
+        ];
+        let leg_ankle_bones = [resolve_label("RightFoot"), resolve_label("LeftFoot")];
+
+        let compile_env = crate::program::GraphCompileEnv {
+            clips: &clips,
+            cycles: &cycle_travel,
+            bones: &manifest.bones,
             registry,
-            &abstract_skeleton,
-            &attribute_schema,
-        )?;
+            abstract_skeleton: Some(&abstract_skeleton),
+            attribute_schema: Some(&attribute_schema),
+        };
+        let graph = crate::AnimationGraph::load(dir, profile.as_ref(), fps, compile_env)?;
         let bone_parents =
             infer_default_bone_parents(&abstract_skeleton.label_binding, &manifest.bones);
         let mut bank = Self {
@@ -499,12 +496,9 @@ impl MotionBank {
         }
         bank.style_ranges.extend(healthy);
         let path = dir.join("pose-search.json");
-        match fs::read(&path) {
-            Ok(bytes) => bank
-                .set_pose_search(&bytes)
-                .with_context(|| format!("compile {}", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        if let Some(bytes) = read_optional_file(&path)? {
+            bank.set_pose_search(&bytes)
+                .with_context(|| format!("compile {}", path.display()))?;
         }
         Ok(bank)
     }
@@ -586,6 +580,23 @@ impl MotionBank {
         }
         (rk_max - rk_min) >= 20.0 && (lk_max - lk_min) >= 20.0
     }
+}
+
+fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn load_optional_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
+    let Some(bytes) = read_optional_file(path)? else {
+        return Ok(None);
+    };
+    let parsed =
+        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
+    Ok(Some(parsed))
 }
 
 /// Infer a topologically valid parent hierarchy (`parent < child`) for a `MotionBank`'s

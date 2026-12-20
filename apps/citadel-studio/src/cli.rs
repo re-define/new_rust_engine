@@ -1,8 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
+use engine_render_core::reconstruction::{
+    ReconstructionMode as Resolve, ReconstructionQuality as Quality,
+};
 use engine_render_core::{
-    CloudMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LightSamples, LocalShadows,
-    ParticleMode, PcgMode, RadianceMode, ReflectionCache, RenderOptions, SecondaryRays, ShadowMode,
-    SurfaceMode,
+    CloudMode, DenoiseMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LightSamples,
+    LocalShadows, ParticleMode, PcgMode, RadianceMode, RayWind, ReflectionCache, RenderOptions,
+    SecondaryRays, ShadowMode, SurfaceMode,
 };
 use engine_runtime::GpuProfileMode;
 use std::{path::PathBuf, str::FromStr};
@@ -91,6 +94,23 @@ fn value<T: FromStr>(args: &mut impl Iterator<Item = String>, flag: &str) -> Res
         .map_err(|_| anyhow::anyhow!("invalid value for {flag}: {raw}"))
 }
 
+fn enum_arg<T: Copy>(
+    args: &mut impl Iterator<Item = String>,
+    flag: &str,
+    choices: &[(&str, T)],
+) -> Result<T> {
+    let raw = value::<String>(args, flag)?;
+    if let Some(&(_, variant)) = choices.iter().find(|&&(name, _)| name == raw) {
+        return Ok(variant);
+    }
+    let expected = choices
+        .iter()
+        .map(|&(name, _)| name)
+        .collect::<Vec<_>>()
+        .join("|");
+    bail!("{flag} expects {expected}");
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AntiAliasing {
     Taa,
@@ -98,14 +118,19 @@ enum AntiAliasing {
     Dlss,
 }
 
+#[derive(Default)]
+struct ParseFlags {
+    aa: Option<AntiAliasing>,
+    scaling: Option<Quality>,
+    rr: bool,
+    video_flags: bool,
+    shadow_limit_set: bool,
+    benchmark_flags: bool,
+}
+
 impl Options {
     pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
-        use engine_render_core::reconstruction::{
-            ReconstructionMode as Resolve, ReconstructionQuality as Quality,
-        };
-        let mut aa = None;
-        let mut scaling = None;
-        let mut rr = false;
+        let mut flags = ParseFlags::default();
         let mut mode = None;
         let mut opts = Self {
             mode: Mode::Interactive,
@@ -137,9 +162,6 @@ impl Options {
                 seconds: 30.0,
             },
         };
-        let mut video_flags = false;
-        let mut shadow_limit_set = false;
-        let mut benchmark_flags = false;
         while let Some(flag) = args.next() {
             let next = match flag.as_str() {
                 "--help" | "-h" => {
@@ -155,337 +177,427 @@ impl Options {
                 "--flicker-audit" => Mode::Audit(value(&mut args, &flag)?),
                 "--record-video" => Mode::Record(value(&mut args, &flag)?),
                 _ => {
-                    match flag.as_str() {
-                        "--clouds" => {
-                            opts.render.clouds = match value::<String>(&mut args, &flag)?.as_str() {
-                                "scene" => CloudMode::Scene,
-                                "clear" => CloudMode::Clear,
-                                "overcast" => CloudMode::Overcast,
-                                _ => bail!("--clouds expects scene|clear|overcast"),
-                            };
-                        }
-                        "--fog" => {
-                            opts.render.fog = match value::<String>(&mut args, &flag)?.as_str() {
-                                "scene" => FogMode::Scene,
-                                "off" => FogMode::Off,
-                                _ => bail!("--fog expects scene|off"),
-                            };
-                        }
-                        "--exposure" => {
-                            use engine_render_core::CameraExposure;
-                            opts.render.exposure = match value::<String>(&mut args, &flag)?.as_str()
-                            {
-                                "auto" => CameraExposure::Auto,
-                                "fixed" => CameraExposure::Fixed {
-                                    gain_ev: value(&mut args, &flag)?,
-                                },
-                                "physical" => CameraExposure::Physical {
-                                    aperture: value(&mut args, &flag)?,
-                                    shutter_s: value(&mut args, &flag)?,
-                                    iso: value(&mut args, &flag)?,
-                                },
-                                _ => bail!(
-                                    "--exposure expects auto, fixed <gain-ev> or physical <f-number> <seconds> <iso>"
-                                ),
-                            };
-                            opts.render.exposure.gain_ev(0.)?;
-                        }
-                        "--rays" => {
-                            opts.render.rays = match value::<String>(&mut args, &flag)?.as_str() {
-                                "auto" => SecondaryRays::Auto,
-                                "screen" => SecondaryRays::Screen,
-                                "mega" => SecondaryRays::Mega,
-                                "hardware" => SecondaryRays::Hardware,
-                                _ => bail!("--rays expects auto|mega|hardware|screen"),
-                            }
-                        }
-                        "--local-shadows" => {
-                            opts.render.local_shadows =
-                                match value::<String>(&mut args, &flag)?.as_str() {
-                                    "auto" => LocalShadows::Auto,
-                                    "mega" => LocalShadows::Mega,
-                                    "contact" => LocalShadows::Contact,
-                                    "off" => LocalShadows::Off,
-                                    _ => bail!("--local-shadows expects auto|mega|contact|off"),
-                                }
-                        }
-                        "--shadows" => {
-                            opts.render.shadow = match value::<String>(&mut args, &flag)?.as_str() {
-                                "auto" => ShadowMode::Auto,
-                                "mega" => ShadowMode::Mega,
-                                "vsm" => ShadowMode::Vsm,
-                                "off" => ShadowMode::Off,
-                                _ => bail!("--shadows expects auto|mega|vsm|off"),
-                            }
-                        }
-                        "--light-samples" => {
-                            opts.render.light_samples = match value::<u32>(&mut args, &flag)? {
-                                1 => LightSamples::One,
-                                2 => LightSamples::Two,
-                                4 => LightSamples::Four,
-                                _ => bail!("--light-samples expects 1|2|4"),
-                            }
-                        }
-                        "--reflection-resampling" => {
-                            opts.render.reflection_resampling =
-                                match value::<String>(&mut args, &flag)?.as_str() {
-                                    "on" => true,
-                                    "off" => false,
-                                    _ => bail!("--reflection-resampling expects on|off"),
-                                };
-                        }
-                        "--direct" => {
-                            opts.render.direct = match value::<String>(&mut args, &flag)?.as_str() {
-                                "mega" => DirectMode::Mega,
-                                "mega-full" => DirectMode::MegaFull,
-                                "clustered" => DirectMode::Clustered,
-                                _ => bail!("--direct expects mega|mega-full|clustered"),
-                            }
-                        }
-                        "--gi" => {
-                            opts.render.indirect = match value::<String>(&mut args, &flag)?.as_str()
-                            {
-                                "gi12" => IndirectMode::Gi12,
-                                "irradiance" => IndirectMode::Irradiance,
-                                "ibl" => IndirectMode::Ibl,
-                                _ => bail!("--gi expects gi12|irradiance|ibl"),
-                            }
-                        }
-                        "--ray-wind" => {
-                            use engine_render_core::RayWind;
-                            opts.render.ray_wind = match value::<String>(&mut args, &flag)?.as_str()
-                            {
-                                "near" => RayWind::Near,
-                                "static" => RayWind::Static,
-                                _ => bail!("--ray-wind expects near|static"),
-                            }
-                        }
-                        "--aa" => {
-                            aa = Some(match value::<String>(&mut args, &flag)?.as_str() {
-                                "taa" => AntiAliasing::Taa,
-                                "dlaa" => AntiAliasing::Dlaa,
-                                "dlss" => AntiAliasing::Dlss,
-                                _ => bail!("--aa expects taa|dlaa|dlss"),
-                            });
-                        }
-                        "--dlss-quality" => {
-                            scaling = Some(match value::<String>(&mut args, &flag)?.as_str() {
-                                "quality" => Quality::Quality,
-                                "balanced" => Quality::Balanced,
-                                "performance" => Quality::Performance,
-                                "ultra-performance" => Quality::UltraPerformance,
-                                _ => bail!(
-                                    "--dlss-quality expects quality|balanced|performance|ultra-performance"
-                                ),
-                            })
-                        }
-                        "--denoise" => {
-                            use engine_render_core::DenoiseMode;
-                            rr = false;
-                            opts.render.denoise = match value::<String>(&mut args, &flag)?.as_str()
-                            {
-                                "temporal" => DenoiseMode::RelaxAtrous,
-                                "off" => DenoiseMode::Off,
-                                "rr" => {
-                                    rr = true;
-                                    DenoiseMode::RelaxAtrous
-                                }
-                                _ => bail!("--denoise expects temporal|off|rr"),
-                            }
-                        }
-                        "--radiance-cache" => {
-                            opts.render.radiance_cache = match value::<String>(&mut args, &flag)?
-                                .as_str()
-                            {
-                                "auto" => RadianceMode::Auto,
-                                "world" => RadianceMode::World,
-                                "directional" => RadianceMode::Directional,
-                                "off" => RadianceMode::Off,
-                                _ => bail!("--radiance-cache expects auto|world|directional|off"),
-                            }
-                        }
-                        "--reflection-cache" => {
-                            opts.render.reflection_cache =
-                                match value::<String>(&mut args, &flag)?.as_str() {
-                                    "shared" => ReflectionCache::Shared,
-                                    "request" => ReflectionCache::Request,
-                                    "off" => ReflectionCache::Off,
-                                    _ => bail!("--reflection-cache expects shared|request|off"),
-                                }
-                        }
-                        "--reflections" | "--transmission" => {
-                            let source = match value::<String>(&mut args, &flag)?.as_str() {
-                                "hybrid" => SurfaceMode::Hybrid,
-                                "screen" => SurfaceMode::Screen,
-                                "off" => SurfaceMode::Off,
-                                _ => bail!("{flag} expects hybrid|screen|off"),
-                            };
-                            if flag == "--reflections" {
-                                opts.render.reflections = source;
-                            } else {
-                                opts.render.transmission = source;
-                            }
-                        }
-                        "--particles" => {
-                            opts.render.particles =
-                                match value::<String>(&mut args, &flag)?.as_str() {
-                                    "fireflies" => ParticleMode::Fireflies,
-                                    "snow" => ParticleMode::Snow,
-                                    "off" => ParticleMode::Off,
-                                    _ => bail!("--particles expects fireflies|snow|off"),
-                                }
-                        }
-                        "--pcg" => {
-                            opts.render.pcg = match value::<String>(&mut args, &flag)?.as_str() {
-                                "scatter" => PcgMode::Scatter,
-                                "grid" => PcgMode::Grid,
-                                "off" => PcgMode::Off,
-                                _ => bail!("--pcg expects scatter|grid|off"),
-                            }
-                        }
-                        "--scene" => opts.scene = Some(value(&mut args, &flag)?),
-                        "--assets" => opts.assets = Some(value(&mut args, &flag)?),
-                        "--camera" => opts.camera = Some(value(&mut args, &flag)?),
-                        "--width" => opts.size[0] = value(&mut args, &flag)?,
-                        "--height" => opts.size[1] = value(&mut args, &flag)?,
-                        "--npcs" => opts.npcs = Some(value(&mut args, &flag)?),
-                        "--validate-resources" => opts.validation = true,
-                        "--resource-report" => {
-                            opts.validation = true;
-                            opts.resource_report = Some(value(&mut args, &flag)?);
-                        }
-                        "--trace" => opts.trace = Some(value(&mut args, &flag)?),
-                        "--trace-stride" => opts.trace_stride = Some(value(&mut args, &flag)?),
-                        "--graph-frame" => opts.graph_frame = Some(value(&mut args, &flag)?),
-                        "--stream-report" => opts.stream_report = Some(value(&mut args, &flag)?),
-                        "--gpu-memory-report" => {
-                            benchmark_flags = true;
-                            opts.benchmark.memory_report = Some(value(&mut args, &flag)?);
-                        }
-                        "--gpu-budget-mib" => {
-                            benchmark_flags = true;
-                            opts.benchmark.gpu_budget_bytes = value::<u64>(&mut args, &flag)?
-                                .checked_mul(1024 * 1024).filter(|&n| n != 0)
-                                .context("--gpu-budget-mib requires a positive MiB size that fits in u64 bytes")?;
-                        }
-                        "--gpu-profile" => opts.benchmark.profile = Some(value(&mut args, &flag)?),
-                        "--gpu-overlap" => opts.benchmark.profile_mode = GpuProfileMode::Overlap,
-                        "--shadow-job-limit" => {
-                            benchmark_flags = true;
-                            shadow_limit_set = true;
-                            opts.benchmark.shadow_limit = value(&mut args, &flag)?;
-                        }
-                        "--dag-hiz" => {
-                            benchmark_flags = true;
-                            let g = &mut opts.benchmark.geometry;
-                            (g.instance_hiz, g.node_hiz, g.cluster_hiz) =
-                                match value::<String>(&mut args, &flag)?.as_str() {
-                                    "all" => (true, true, true),
-                                    "none" => (false, false, false),
-                                    "instance" => (true, false, false),
-                                    "node" => (false, true, false),
-                                    "cluster" => (false, false, true),
-                                    _ => bail!("--dag-hiz expects all|none|instance|node|cluster"),
-                                };
-                        }
-                        "--dag-flat" => {
-                            benchmark_flags = true;
-                            opts.benchmark.geometry.instance_hierarchy = false;
-                        }
-                        "--dag-expand" => {
-                            benchmark_flags = true;
-                            opts.benchmark.geometry.expansion_groups = value(&mut args, &flag)?;
-                            ensure!(
-                                opts.benchmark.geometry.expansion_groups
-                                    <= GeometryTuning::MAX_EXPANSION_GROUPS,
-                                "--dag-expand expects 0..{}",
-                                GeometryTuning::MAX_EXPANSION_GROUPS
-                            );
-                        }
-                        "--raster-audit" => {
-                            benchmark_flags = true;
-                            opts.benchmark.geometry.raster_audit = true;
-                        }
-                        "--sw-triangle-px" | "--sw-brick-px" => {
-                            benchmark_flags = true;
-                            let (limit, dst) = if flag == "--sw-triangle-px" {
-                                (
-                                    GeometryTuning::MAX_TRIANGLE_PX,
-                                    &mut opts.benchmark.geometry.software_triangle_px,
-                                )
-                            } else {
-                                (
-                                    GeometryTuning::MAX_BRICK_PX,
-                                    &mut opts.benchmark.geometry.software_brick_px,
-                                )
-                            };
-                            *dst = value(&mut args, &flag)?;
-                            ensure!((0.0..=limit).contains(dst), "{flag} expects 0..{limit}");
-                        }
-                        "--at" => opts.positions.push(value(&mut args, &flag)?),
-                        "--hour" => opts.hour = Some(value(&mut args, &flag)?),
-                        "--keyframes-dir" => opts.keyframes = Some(value(&mut args, &flag)?),
-                        "--fps" => {
-                            video_flags = true;
-                            opts.timing.fps = value(&mut args, &flag)?;
-                        }
-                        "--seconds" => {
-                            video_flags = true;
-                            opts.timing.seconds = value(&mut args, &flag)?;
-                        }
-                        _ => bail!("unknown option {flag}, see --help"),
-                    }
+                    opts.parse_flag(&flag, &mut args, &mut flags)?;
                     continue;
                 }
             };
             ensure!(mode.replace(next).is_none(), "choose one mode, see --help");
         }
         opts.mode = mode.unwrap_or(Mode::Interactive);
+        opts.validate_and_finalize(flags)?;
+        Ok(opts)
+    }
+
+    fn parse_flag(
+        &mut self,
+        flag: &str,
+        args: &mut impl Iterator<Item = String>,
+        flags: &mut ParseFlags,
+    ) -> Result<()> {
+        let r = &mut self.render;
+        match flag {
+            "--clouds" => {
+                r.clouds = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("scene", CloudMode::Scene),
+                        ("clear", CloudMode::Clear),
+                        ("overcast", CloudMode::Overcast),
+                    ],
+                )?;
+            }
+            "--fog" => {
+                r.fog = enum_arg(
+                    args,
+                    flag,
+                    &[("scene", FogMode::Scene), ("off", FogMode::Off)],
+                )?;
+            }
+            "--exposure" => {
+                use engine_render_core::CameraExposure;
+                r.exposure = match value::<String>(args, flag)?.as_str() {
+                    "auto" => CameraExposure::Auto,
+                    "fixed" => CameraExposure::Fixed {
+                        gain_ev: value(args, flag)?,
+                    },
+                    "physical" => CameraExposure::Physical {
+                        aperture: value(args, flag)?,
+                        shutter_s: value(args, flag)?,
+                        iso: value(args, flag)?,
+                    },
+                    _ => bail!(
+                        "--exposure expects auto, fixed <gain-ev> or physical <f-number> <seconds> <iso>"
+                    ),
+                };
+                r.exposure.gain_ev(0.)?;
+            }
+            "--rays" => {
+                r.rays = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("auto", SecondaryRays::Auto),
+                        ("mega", SecondaryRays::Mega),
+                        ("hardware", SecondaryRays::Hardware),
+                        ("screen", SecondaryRays::Screen),
+                    ],
+                )?;
+            }
+            "--local-shadows" => {
+                r.local_shadows = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("auto", LocalShadows::Auto),
+                        ("mega", LocalShadows::Mega),
+                        ("contact", LocalShadows::Contact),
+                        ("off", LocalShadows::Off),
+                    ],
+                )?;
+            }
+            "--shadows" => {
+                r.shadow = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("auto", ShadowMode::Auto),
+                        ("mega", ShadowMode::Mega),
+                        ("vsm", ShadowMode::Vsm),
+                        ("off", ShadowMode::Off),
+                    ],
+                )?;
+            }
+            "--light-samples" => {
+                r.light_samples = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("1", LightSamples::One),
+                        ("2", LightSamples::Two),
+                        ("4", LightSamples::Four),
+                    ],
+                )?;
+            }
+            "--reflection-resampling" => {
+                r.reflection_resampling = enum_arg(args, flag, &[("on", true), ("off", false)])?;
+            }
+            "--direct" => {
+                r.direct = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("mega", DirectMode::Mega),
+                        ("mega-full", DirectMode::MegaFull),
+                        ("clustered", DirectMode::Clustered),
+                    ],
+                )?;
+            }
+            "--gi" => {
+                r.indirect = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("gi12", IndirectMode::Gi12),
+                        ("irradiance", IndirectMode::Irradiance),
+                        ("ibl", IndirectMode::Ibl),
+                    ],
+                )?;
+            }
+            "--ray-wind" => {
+                r.ray_wind = enum_arg(
+                    args,
+                    flag,
+                    &[("near", RayWind::Near), ("static", RayWind::Static)],
+                )?;
+            }
+            "--aa" => {
+                flags.aa = Some(enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("taa", AntiAliasing::Taa),
+                        ("dlaa", AntiAliasing::Dlaa),
+                        ("dlss", AntiAliasing::Dlss),
+                    ],
+                )?);
+            }
+            "--dlss-quality" => {
+                flags.scaling = Some(enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("quality", Quality::Quality),
+                        ("balanced", Quality::Balanced),
+                        ("performance", Quality::Performance),
+                        ("ultra-performance", Quality::UltraPerformance),
+                    ],
+                )?);
+            }
+            "--denoise" => {
+                (r.denoise, flags.rr) = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("temporal", (DenoiseMode::RelaxAtrous, false)),
+                        ("off", (DenoiseMode::Off, false)),
+                        ("rr", (DenoiseMode::RelaxAtrous, true)),
+                    ],
+                )?;
+            }
+            "--radiance-cache" => {
+                r.radiance_cache = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("auto", RadianceMode::Auto),
+                        ("world", RadianceMode::World),
+                        ("directional", RadianceMode::Directional),
+                        ("off", RadianceMode::Off),
+                    ],
+                )?;
+            }
+            "--reflection-cache" => {
+                r.reflection_cache = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("shared", ReflectionCache::Shared),
+                        ("request", ReflectionCache::Request),
+                        ("off", ReflectionCache::Off),
+                    ],
+                )?;
+            }
+            "--reflections" | "--transmission" => {
+                let source = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("hybrid", SurfaceMode::Hybrid),
+                        ("screen", SurfaceMode::Screen),
+                        ("off", SurfaceMode::Off),
+                    ],
+                )?;
+                if flag == "--reflections" {
+                    r.reflections = source;
+                } else {
+                    r.transmission = source;
+                }
+            }
+            "--particles" => {
+                r.particles = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("fireflies", ParticleMode::Fireflies),
+                        ("snow", ParticleMode::Snow),
+                        ("off", ParticleMode::Off),
+                    ],
+                )?;
+            }
+            "--pcg" => {
+                r.pcg = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("scatter", PcgMode::Scatter),
+                        ("grid", PcgMode::Grid),
+                        ("off", PcgMode::Off),
+                    ],
+                )?;
+            }
+            "--scene" => self.scene = Some(value(args, flag)?),
+            "--assets" => self.assets = Some(value(args, flag)?),
+            "--camera" => self.camera = Some(value(args, flag)?),
+            "--width" => self.size[0] = value(args, flag)?,
+            "--height" => self.size[1] = value(args, flag)?,
+            "--npcs" => self.npcs = Some(value(args, flag)?),
+            "--validate-resources" => self.validation = true,
+            "--resource-report" => {
+                self.validation = true;
+                self.resource_report = Some(value(args, flag)?);
+            }
+            "--trace" => self.trace = Some(value(args, flag)?),
+            "--trace-stride" => self.trace_stride = Some(value(args, flag)?),
+            "--graph-frame" => self.graph_frame = Some(value(args, flag)?),
+            "--stream-report" => self.stream_report = Some(value(args, flag)?),
+            "--gpu-memory-report" => {
+                flags.benchmark_flags = true;
+                self.benchmark.memory_report = Some(value(args, flag)?);
+            }
+            "--gpu-budget-mib" => {
+                flags.benchmark_flags = true;
+                self.benchmark.gpu_budget_bytes = value::<u64>(args, flag)?
+                    .checked_mul(1024 * 1024)
+                    .filter(|&n| n != 0)
+                    .context(
+                        "--gpu-budget-mib requires a positive MiB size that fits in u64 bytes",
+                    )?;
+            }
+            "--gpu-profile" => self.benchmark.profile = Some(value(args, flag)?),
+            "--gpu-overlap" => self.benchmark.profile_mode = GpuProfileMode::Overlap,
+            "--shadow-job-limit" => {
+                flags.benchmark_flags = true;
+                flags.shadow_limit_set = true;
+                self.benchmark.shadow_limit = value(args, flag)?;
+            }
+            "--dag-hiz" => {
+                flags.benchmark_flags = true;
+                let g = &mut self.benchmark.geometry;
+                (g.instance_hiz, g.node_hiz, g.cluster_hiz) = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("all", (true, true, true)),
+                        ("none", (false, false, false)),
+                        ("instance", (true, false, false)),
+                        ("node", (false, true, false)),
+                        ("cluster", (false, false, true)),
+                    ],
+                )?;
+            }
+            "--dag-flat" => {
+                flags.benchmark_flags = true;
+                self.benchmark.geometry.instance_hierarchy = false;
+            }
+            "--dag-expand" => {
+                flags.benchmark_flags = true;
+                self.benchmark.geometry.expansion_groups = value(args, flag)?;
+                ensure!(
+                    self.benchmark.geometry.expansion_groups
+                        <= GeometryTuning::MAX_EXPANSION_GROUPS,
+                    "--dag-expand expects 0..{}",
+                    GeometryTuning::MAX_EXPANSION_GROUPS
+                );
+            }
+            "--raster-audit" => {
+                flags.benchmark_flags = true;
+                self.benchmark.geometry.raster_audit = true;
+            }
+            "--sw-triangle-px" | "--sw-brick-px" => {
+                flags.benchmark_flags = true;
+                let (limit, dst) = if flag == "--sw-triangle-px" {
+                    (
+                        GeometryTuning::MAX_TRIANGLE_PX,
+                        &mut self.benchmark.geometry.software_triangle_px,
+                    )
+                } else {
+                    (
+                        GeometryTuning::MAX_BRICK_PX,
+                        &mut self.benchmark.geometry.software_brick_px,
+                    )
+                };
+                *dst = value(args, flag)?;
+                ensure!((0.0..=limit).contains(dst), "{flag} expects 0..{limit}");
+            }
+            "--at" => self.positions.push(value(args, flag)?),
+            "--hour" => self.hour = Some(value(args, flag)?),
+            "--keyframes-dir" => self.keyframes = Some(value(args, flag)?),
+            "--fps" => {
+                flags.video_flags = true;
+                self.timing.fps = value(args, flag)?;
+            }
+            "--seconds" => {
+                flags.video_flags = true;
+                self.timing.seconds = value(args, flag)?;
+            }
+            _ => bail!("unknown option {flag}, see --help"),
+        }
+        Ok(())
+    }
+
+    fn validate_and_finalize(&mut self, flags: ParseFlags) -> Result<()> {
+        let non_runtime = matches!(self.mode, Mode::CookCells(_) | Mode::Bake | Mode::List);
         ensure!(
-            !(shadow_limit_set && opts.render.shadow == ShadowMode::Mega),
+            !(flags.shadow_limit_set && self.render.shadow == ShadowMode::Mega),
             "--shadow-job-limit only applies to VSM"
         );
-
         ensure!(
-            opts.trace_stride
-                .is_none_or(|stride| stride > 0 && opts.trace.is_some()),
+            self.trace_stride
+                .is_none_or(|stride| stride > 0 && self.trace.is_some()),
             "--trace-stride requires --trace and a positive stride"
         );
         ensure!(
-            opts.trace.is_none()
-                || !matches!(opts.mode, Mode::CookCells(_) | Mode::Bake | Mode::List),
+            self.trace.is_none() || !non_runtime,
             "--trace requires a runtime mode"
         );
         ensure!(
-            !opts.validation || !matches!(opts.mode, Mode::CookCells(_) | Mode::Bake | Mode::List),
+            !self.validation || !non_runtime,
             "resource validation requires a runtime mode"
         );
         ensure!(
-            opts.positions.is_empty() || matches!(opts.mode, Mode::Shots(_)),
+            self.positions.is_empty() || matches!(self.mode, Mode::Shots(_)),
             "--at requires --shots"
         );
         ensure!(
-            (opts.hour.is_none() && opts.camera.is_none())
-                || !matches!(opts.mode, Mode::CookCells(_) | Mode::Bake | Mode::List),
+            (self.hour.is_none() && self.camera.is_none()) || !non_runtime,
             "--hour and --camera require a runtime mode"
         );
         ensure!(
-            opts.positions.iter().all(|t| (0.0..=1.0).contains(t))
-                && opts.hour.is_none_or(|h| (0.0..=24.0).contains(&h)),
+            self.positions.iter().all(|t| (0.0..=1.0).contains(t))
+                && self.hour.is_none_or(|h| (0.0..=24.0).contains(&h)),
             "shot outside tour or clock range"
         );
+        self.validate_distinct_outputs()?;
+        let [w, h] = self.size;
+        ensure!(
+            w >= 16 && h >= 16 && w.checked_mul(h).and_then(|p| p.checked_mul(4)).is_some(),
+            "invalid viewport size {w}x{h} (minimum 16x16)"
+        );
+        if let Some(n) = self.graph_frame {
+            ensure!(
+                n > 0 && matches!(self.mode, Mode::Graphs(_)),
+                "--graph-frame needs a positive frame number and --system-graphs"
+            );
+        }
+        ensure!(
+            !matches!(self.mode, Mode::Benchmark(0)),
+            "benchmark frame count must be positive"
+        );
+        ensure!(
+            self.stream_report.is_none()
+                || matches!(self.mode, Mode::Benchmark(_) | Mode::Record(_)),
+            "--stream-report requires --benchmark or --record-video"
+        );
+        ensure!(
+            !(flags.benchmark_flags || self.benchmark.profile.is_some())
+                || matches!(self.mode, Mode::Benchmark(_)),
+            "profiling, queue limits and geometry tuning require --benchmark"
+        );
+        ensure!(
+            self.benchmark.profile_mode == GpuProfileMode::Isolated
+                || self.benchmark.profile.is_some(),
+            "--gpu-overlap requires --gpu-profile"
+        );
+        ensure!(
+            !(flags.video_flags || self.keyframes.is_some())
+                || matches!(self.mode, Mode::Record(_)),
+            "video options require --record-video"
+        );
+        if matches!(self.mode, Mode::Record(_)) {
+            let Timing { fps, seconds } = self.timing;
+            crate::video::validate_format(w, h, fps)?;
+            ensure!(
+                seconds > 0.0 && (seconds as f64 * fps as f64) <= u32::MAX as f64,
+                "invalid video duration"
+            );
+        }
+        self.finalize_reconstruction(flags)
+    }
+
+    fn validate_distinct_outputs(&self) -> Result<()> {
         let mut outputs = std::collections::HashSet::new();
-        let video = if let Mode::Record(path) = &opts.mode {
+        let video = if let Mode::Record(path) = &self.mode {
             Some(path)
         } else {
             None
         };
         for path in [
-            opts.benchmark.profile.as_ref(),
-            opts.benchmark.memory_report.as_ref(),
-            opts.stream_report.as_ref(),
-            opts.trace.as_ref(),
-            opts.resource_report.as_ref(),
+            self.benchmark.profile.as_ref(),
+            self.benchmark.memory_report.as_ref(),
+            self.stream_report.as_ref(),
+            self.trace.as_ref(),
+            self.resource_report.as_ref(),
             video,
         ]
         .into_iter()
@@ -502,340 +614,35 @@ impl Options {
                 "diagnostic and video files require separate output paths"
             );
         }
-        let [w, h] = opts.size;
+        Ok(())
+    }
+
+    fn finalize_reconstruction(&mut self, flags: ParseFlags) -> Result<()> {
         ensure!(
-            w >= 16 && h >= 16 && w.checked_mul(h).and_then(|p| p.checked_mul(4)).is_some(),
-            "invalid viewport size {w}x{h} (minimum 16x16)"
-        );
-        if let Some(n) = opts.graph_frame {
-            ensure!(
-                n > 0 && matches!(opts.mode, Mode::Graphs(_)),
-                "--graph-frame needs a positive frame number and --system-graphs"
-            );
-        }
-        ensure!(
-            !matches!(opts.mode, Mode::Benchmark(0)),
-            "benchmark frame count must be positive"
-        );
-        ensure!(
-            opts.stream_report.is_none()
-                || matches!(opts.mode, Mode::Benchmark(_) | Mode::Record(_)),
-            "--stream-report requires --benchmark or --record-video"
-        );
-        ensure!(
-            !(benchmark_flags || opts.benchmark.profile.is_some())
-                || matches!(opts.mode, Mode::Benchmark(_)),
-            "profiling, queue limits and geometry tuning require --benchmark"
-        );
-        ensure!(
-            opts.benchmark.profile_mode == GpuProfileMode::Isolated
-                || opts.benchmark.profile.is_some(),
-            "--gpu-overlap requires --gpu-profile"
-        );
-        ensure!(
-            !(video_flags || opts.keyframes.is_some()) || matches!(opts.mode, Mode::Record(_)),
-            "video options require --record-video"
-        );
-        if matches!(opts.mode, Mode::Record(_)) {
-            let Timing { fps, seconds } = opts.timing;
-            crate::video::validate_format(w, h, fps)?;
-            ensure!(
-                seconds > 0.0 && (seconds as f64 * fps as f64) <= u32::MAX as f64,
-                "invalid video duration"
-            );
-        }
-        ensure!(
-            !(aa == Some(AntiAliasing::Taa) && (rr || scaling.is_some())),
+            !(flags.aa == Some(AntiAliasing::Taa) && (flags.rr || flags.scaling.is_some())),
             "explicit TAA cannot be combined with ray reconstruction or DLSS quality"
         );
         ensure!(
-            !(aa == Some(AntiAliasing::Dlaa) && scaling.is_some()),
+            !(flags.aa == Some(AntiAliasing::Dlaa) && flags.scaling.is_some()),
             "DLAA uses native resolution, omit --dlss-quality"
         );
-        let r = &mut opts.render.reconstruction;
-        let upscale = aa == Some(AntiAliasing::Dlss) || scaling.is_some();
+        let r = &mut self.render.reconstruction;
+        let upscale = flags.aa == Some(AntiAliasing::Dlss) || flags.scaling.is_some();
         r.quality = if upscale {
-            scaling.unwrap_or(Quality::Quality)
+            flags.scaling.unwrap_or(Quality::Quality)
         } else {
             Quality::Native
         };
-        r.mode = if rr {
+        r.mode = if flags.rr {
             Resolve::RayReconstruction
-        } else if upscale || aa == Some(AntiAliasing::Dlaa) {
+        } else if upscale || flags.aa == Some(AntiAliasing::Dlaa) {
             Resolve::SuperResolution
         } else {
             Resolve::Native
         };
-        Ok(opts)
+        Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn parse(line: &str) -> Result<Options> {
-        Options::parse(line.split_whitespace().map(String::from))
-    }
-    #[test]
-    fn rejects_invalid_arguments_before_loading_a_scene() {
-        for line in [
-            "--scene",
-            "--benchmark --width 1",
-            "--benchmark 0",
-            "--camera",
-            "--camera route.json --bake-dags",
-            "--camera route.json --list-scenes",
-            "--dag-flat",
-            "--benchmark 3 --sw-triangle-px 65",
-            "--benchmark 3 --sw-brick-px NaN",
-            "--benchmark 3 --dag-expand 32769",
-            "--benchmark 3 --dag-hiz maybe",
-            "--system-graphs",
-            "--system-graphs out --graph-frame 0",
-            "--system-graphs out --benchmark 3",
-            "--graph-frame 2",
-            "--height 0",
-            "--width 15",
-            "--width 4294967295",
-            "--unknown",
-            "--particles dust",
-            "--shadows mega --benchmark 1 --shadow-job-limit 1",
-            "--gi invalid",
-            "--aa unknown",
-            "--aa taa --denoise rr",
-            "--dlss-quality quality --aa taa",
-            "--aa dlaa --dlss-quality quality",
-            "--dlss-quality native",
-            "--denoise unknown",
-            "--exposure fixed NaN",
-            "--exposure fixed 1000",
-            "--exposure physical 2 0 200",
-            "--exposure physical 2 0.05 -1",
-            "--exposure physical 2",
-            "--exposure brightness",
-            "--clouds fog",
-            "--fog rain",
-            "--transmission full",
-            "--pcg invalid",
-            "--direct invalid",
-            "--list-scenes --bake-dags",
-            "--gpu-overlap",
-            "--gpu-profile out.csv",
-            "--gpu-memory-report out.csv",
-            "--gpu-budget-mib 128",
-            "--benchmark 3 --gpu-budget-mib 0",
-            "--benchmark 3 --gpu-budget-mib 18446744073709551615",
-            "--benchmark 3 --gpu-profile out.csv --gpu-memory-report ./out.csv",
-            "--stream-report view.csv",
-            "--record-video out.mp4 --stream-report ./out.mp4",
-            "--record-video out.mp4 --stream-report data.csv --gpu-profile gpu.csv",
-            "--shots out --stream-report data.csv",
-            "--benchmark 3 --stream-report ./a.csv --trace a.csv",
-            "--record-video a --fps 0",
-            "--record-video a --seconds NaN",
-            "--record-video a --width 319",
-            "--keyframes-dir test",
-        ] {
-            assert!(parse(line).is_err(), "{line}");
-        }
-    }
-    #[test]
-    fn trace_is_optional_and_paths_are_distinct() -> Result<()> {
-        let opts = parse("--trace t.json --trace-stride 4 --benchmark 16 --gpu-profile cpu.csv")?;
-        assert_eq!(opts.trace_stride, Some(4));
-        let video = parse("--record-video a.mp4 --hour 13 --stream-report frames.csv")?;
-        assert_eq!(video.hour, Some(13.));
-        assert_eq!(video.stream_report, Some(PathBuf::from("frames.csv")));
-        assert_eq!(parse("--benchmark 120 --hour 0")?.hour, Some(0.));
-        assert!(parse("--benchmark 120 --at 0.5").is_err());
-        assert!(parse("--list-scenes --hour 12").is_err());
-        assert!(parse("--hour NaN").is_err());
-        assert!(parse("--hour 24.01").is_err());
-        assert!(parse("--resource-report gpu.json")?.validation);
-        assert!(parse("--resource-report log --trace ./log").is_err());
-        assert!(parse("--validate-resources --list-scenes").is_err());
-        for args in [
-            "--trace-stride 2",
-            "--trace t --trace-stride 0",
-            "--trace t --benchmark 1 --gpu-memory-report ./t",
-            "--trace t --bake-dags",
-            "--trace t --record-video t",
-        ] {
-            assert!(parse(args).is_err(), "{args}");
-        }
-        Ok(())
-    }
-    #[test]
-    fn reconstruction_options_are_order_independent() -> Result<()> {
-        use engine_render_core::reconstruction::{
-            ReconstructionMode::*, ReconstructionQuality as Q, ReconstructionRequest,
-        };
-        for (flags, mode, quality) in [
-            ("", Native, Q::Native),
-            ("--aa taa", Native, Q::Native),
-            ("--aa dlaa", SuperResolution, Q::Native),
-            ("--aa dlss", SuperResolution, Q::Quality),
-            ("--dlss-quality balanced", SuperResolution, Q::Balanced),
-            (
-                "--aa dlss --dlss-quality performance",
-                SuperResolution,
-                Q::Performance,
-            ),
-            ("--denoise rr", RayReconstruction, Q::Native),
-            ("--denoise rr --aa dlaa", RayReconstruction, Q::Native),
-            ("--aa dlss --denoise rr", RayReconstruction, Q::Quality),
-            (
-                "--denoise rr --dlss-quality ultra-performance --aa dlss",
-                RayReconstruction,
-                Q::UltraPerformance,
-            ),
-            (
-                "--denoise rr --denoise temporal --aa dlss",
-                SuperResolution,
-                Q::Quality,
-            ),
-        ] {
-            let opts = parse(flags)?;
-            assert_eq!(
-                opts.render.reconstruction,
-                ReconstructionRequest { mode, quality },
-                "{flags}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn lighting_reuse_belongs_to_each_provider() -> Result<()> {
-        let defaults = parse("")?.render;
-        assert!(!defaults.reflection_resampling);
-        let specular = parse("--reflection-resampling on")?.render;
-        assert!(specular.reflection_resampling);
-        assert_eq!(
-            specular,
-            RenderOptions {
-                reflection_resampling: true,
-                ..defaults
-            }
-        );
-        assert_eq!(parse("--reflection-resampling off")?.render, defaults);
-        for removed in [
-            "--restir di",
-            "--restir gi",
-            "--restir all",
-            "--light-guide off",
-            "--reflection-resampling gi",
-        ] {
-            assert!(parse(removed).is_err(), "{removed}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn selects_backends_independently() -> Result<()> {
-        let defaults = parse("")?.render;
-        assert_eq!(defaults.direct, DirectMode::Mega);
-        assert_eq!(
-            parse("--direct mega-full")?.render.direct,
-            DirectMode::MegaFull
-        );
-        assert_eq!(defaults.indirect, IndirectMode::Gi12);
-        assert_eq!(
-            parse("--gi irradiance")?.render.indirect,
-            IndirectMode::Irradiance
-        );
-        assert_eq!(
-            parse("--rays hardware")?.render.rays,
-            SecondaryRays::Hardware
-        );
-        assert_eq!(defaults.reflections, SurfaceMode::Hybrid);
-        assert_eq!(defaults.transmission, SurfaceMode::Hybrid);
-        assert_eq!(defaults.clouds, CloudMode::Clear);
-        assert_eq!(defaults.fog, FogMode::Off);
-        assert_eq!(defaults.radiance_cache, RadianceMode::Auto);
-        assert_eq!(defaults.light_samples, LightSamples::Four);
-        assert_eq!(
-            parse("--light-samples 1")?.render.light_samples,
-            LightSamples::One
-        );
-        assert_eq!(
-            parse("--light-samples 2")?.render.light_samples,
-            LightSamples::Two
-        );
-        assert!(parse("--light-samples 3").is_err());
-        assert_eq!(
-            parse("--radiance-cache world")?.render.radiance_cache,
-            RadianceMode::World
-        );
-        assert_eq!(
-            parse("--radiance-cache off")?.render.radiance_cache,
-            RadianceMode::Off
-        );
-        let separated = parse("--radiance-cache directional --reflection-cache request")?.render;
-        assert_eq!(separated.radiance_cache, RadianceMode::Directional);
-        assert_eq!(separated.reflection_cache, ReflectionCache::Request);
-        assert_eq!(defaults.reflection_cache, ReflectionCache::Shared);
-        assert!(parse("--reflection-cache auto").is_err());
-        assert!(parse("--radiance-cache local").is_err());
-        assert_eq!(
-            parse("--reflections off")?.render.reflections,
-            SurfaceMode::Off
-        );
-        let opts = parse(
-            "--direct clustered --gi ibl --particles snow --pcg off --shadows vsm --reflections screen --transmission off --clouds scene --fog scene",
-        )?;
-        assert_eq!(
-            opts.render,
-            RenderOptions {
-                shadow: ShadowMode::Vsm,
-                direct: DirectMode::Clustered,
-                indirect: IndirectMode::Ibl,
-                pcg: PcgMode::Off,
-                particles: ParticleMode::Snow,
-                reflections: SurfaceMode::Screen,
-                transmission: SurfaceMode::Off,
-                clouds: CloudMode::Scene,
-                fog: FogMode::Scene,
-                ..Default::default()
-            }
-        );
-        Ok(())
-    }
-    #[test]
-    fn geometry_controls_are_independent_of_the_shadow_provider() -> Result<()> {
-        let opt = parse(
-            "--shadows mega --benchmark 2 --dag-hiz cluster --dag-flat --dag-expand 0 --sw-triangle-px 0 --sw-brick-px 9 --raster-audit",
-        )?;
-        let g = opt.benchmark.geometry;
-        assert!(g.raster_audit);
-        assert!(g.cluster_hiz && !g.node_hiz && !g.instance_hiz && !g.instance_hierarchy);
-        assert_eq!(
-            (
-                g.expansion_groups,
-                g.software_triangle_px,
-                g.software_brick_px
-            ),
-            (0, 0., 9.)
-        );
-        Ok(())
-    }
-    #[test]
-    fn memory_report_does_not_require_gpu_queries() -> Result<()> {
-        let opts = parse("--gpu-budget-mib 512 --gpu-memory-report memory.csv --benchmark 1")?;
-        assert_eq!(opts.benchmark.gpu_budget_bytes, 512 * 1024 * 1024);
-        assert!(opts.benchmark.profile.is_none());
-        assert_eq!(
-            opts.benchmark.memory_report,
-            Some(PathBuf::from("memory.csv"))
-        );
-        Ok(())
-    }
-    #[test]
-    fn accepts_profile_options_in_any_order() -> Result<()> {
-        let opts = parse("--gpu-overlap --npcs 0 --benchmark 7 --gpu-profile out.csv")?;
-        assert!(matches!(opts.mode, Mode::Benchmark(7)));
-        assert_eq!(opts.npcs, Some(0));
-        assert_eq!(opts.benchmark.profile_mode, GpuProfileMode::Overlap);
-        Ok(())
-    }
-}
+mod tests;

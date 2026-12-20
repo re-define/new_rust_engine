@@ -36,7 +36,7 @@ struct Push {
 }
 const _: () = assert!(std::mem::size_of::<Push>() == 128);
 
-pub enum Reflections {
+pub(crate) enum Reflections {
     Trace,
     Composite,
 }

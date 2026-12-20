@@ -78,6 +78,24 @@ impl<'a> RenderContext<'a> {
             ));
         }
     }
+
+    /// Track the automatic exposure buffer as a compute read and return its BDA, or `0` when manual.
+    pub fn read_exposure(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        buffers: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
+    ) -> Result<u64> {
+        if self.config.options.exposure.automatic() {
+            let exp = crate::ExposureState::get(self.gpu_scene)?;
+            buffers.push((
+                rdg.track_buffer(exp.buffer.handle),
+                RdgBufferUsage::ComputeStorageRead,
+            ));
+            Ok(exp.buffer.device_address)
+        } else {
+            Ok(0)
+        }
+    }
     /// A uint4 trailer records the actual submitted frame, jitter and
     /// signal kind. Ping-pong parity alone does not imply valid history.
     pub fn pixel_history(

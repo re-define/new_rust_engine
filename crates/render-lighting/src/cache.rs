@@ -15,7 +15,7 @@ use engine_render_core::{
 };
 
 #[derive(Clone, Copy)]
-pub enum LightingCache {
+pub(crate) enum LightingCache {
     Prepare,
     Retire,
     Defrag,
@@ -89,13 +89,6 @@ fn prepare(
         16 + count * lighting_stride::WC_SUM + ROWS * 4 + count * 4,
     )?;
     let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
-    let exposure_bda = if env.config.options.exposure.automatic() {
-        engine_render_core::ExposureState::get(scene)?
-            .buffer
-            .device_address
-    } else {
-        0
-    };
     let push = WorldUpdate {
         camera: f.camera_buf.device_address,
         cache: cache.address,
@@ -109,7 +102,7 @@ fn prepare(
         gbuf: bb.gbuffer_slots(rdg),
         motion: rdg.image_info(bb.motion_vectors).sampled_slot,
         paths,
-        exposure: exposure_bda,
+        exposure: 0,
         noise: scene.lighting_luts.blue_noise,
         sky: rdg.image_info(sky.prefilter).sampled_slot,
         brdf: scene.lighting_luts.brdf,
@@ -182,10 +175,7 @@ impl RenderSystem for LightingCache {
         let hits = Groups(dispatch_64(count));
         let (name, pipeline, size) = match self {
             Prepare => {
-                if push.exposure != 0 {
-                    let exp = engine_render_core::ExposureState::get(scene)?;
-                    buffers.push((rdg.track_buffer(exp.buffer.handle), Read));
-                }
+                push.exposure = env.read_exposure(rdg, &mut buffers)?;
                 buffers.push((sums.id, Write));
                 ("PrepareWorldCache", p.wc_begin, Groups([1; 3]))
             }

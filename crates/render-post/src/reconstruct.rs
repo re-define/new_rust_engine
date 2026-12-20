@@ -39,7 +39,7 @@ pub(super) fn external_or_scaled(env: &RenderContext) -> bool {
     env.config.options.reconstruction.mode != ReconstructionMode::Native || r.input != r.output
 }
 
-pub struct ReconstructionGuides;
+pub(crate) struct ReconstructionGuides;
 impl RenderSystem for ReconstructionGuides {
     fn request_resources(&self, requests: &mut RenderRequests<'_>) {
         if requests.config.options.reconstruction.mode == ReconstructionMode::RayReconstruction {
@@ -140,6 +140,7 @@ pub(super) fn resolve(
     rdg: &mut GpuSystemGraph,
     bb: &RenderBlackboard,
     pc: PostPush,
+    fallback_pipeline: engine_rhi::PipelineHandle,
 ) -> Result<()> {
     let gpu = env.gpu_scene;
     let input = &env.snapshot;
@@ -150,8 +151,6 @@ pub(super) fn resolve(
         (bb.taa_history_next, Access::ExternalWrite),
     ];
     let groups = [pc.width.div_ceil(8), pc.height.div_ceil(8), 1];
-    let pipes = crate::pipelines::PostPipelines::get(env)?;
-    let fallback_pipeline = pipes.post_taa_aces;
     if env.config.options.reconstruction.mode == ReconstructionMode::Native {
         rdg.add_image_system(
             "SpatialResolve",

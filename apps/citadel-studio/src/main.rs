@@ -15,6 +15,22 @@ mod video;
 use anyhow::{Context, Result};
 use cli::{Mode, Options};
 use packages::{catalog, resolve_root};
+use std::path::Path;
+
+pub(crate) fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+pub(crate) fn p95_index(len: usize) -> usize {
+    (len * 95).div_ceil(100).saturating_sub(1)
+}
 
 fn main() -> Result<()> {
     let args = Options::parse(std::env::args().skip(1))?;
@@ -122,9 +138,7 @@ fn main() -> Result<()> {
         Mode::Help | Mode::List => unreachable!(),
     };
     if let Some(path) = args.trace {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
+        ensure_parent_dir(&path)?;
         let stats = trace.export(std::io::BufWriter::new(std::fs::File::create(&path)?))?;
         println!(
             "Trace {} | {} events, {} GPU passes, {} dropped",
@@ -136,9 +150,7 @@ fn main() -> Result<()> {
     }
     if validation.enabled() {
         if let Some(path) = args.resource_report {
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)?;
-            }
+            ensure_parent_dir(&path)?;
             validation.report(std::io::BufWriter::new(std::fs::File::create(&path)?))?;
         }
         println!("Resource validation {:?}", validation.stats());

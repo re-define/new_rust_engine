@@ -9,7 +9,7 @@ mod shaders {
     include!(concat!(env!("OUT_DIR"), "/compiled_shaders.rs"));
 }
 
-pub struct MaterialPipelines {
+pub(crate) struct MaterialPipelines {
     pub material_bin_count: PipelineHandle,
     pub material_bin_count_audit: PipelineHandle,
     pub material_bin_reserve: PipelineHandle,
@@ -24,7 +24,7 @@ pub struct MaterialPipelines {
 }
 
 impl MaterialPipelines {
-    pub fn get(env: &RenderContext) -> Result<Arc<Self>> {
+    pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
         env.gpu_scene.features.get_or_init(|| {
             let h = env.gpu_scene.pipeline_registry.compile_compute_batch(
                 env.workers,

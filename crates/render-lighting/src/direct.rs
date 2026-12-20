@@ -265,10 +265,8 @@ impl RenderSystem for DirectLighting {
         if pc.previous_colors != 0 {
             buffers.push((rdg.track_buffer(fb.world_light_grid.handle), Read));
         }
-        if !matches!(self, Visibility) && opts.exposure.automatic() {
-            let exp = engine_render_core::ExposureState::get(scene)?;
-            buffers.push((rdg.track_buffer(exp.buffer.handle), Read));
-            pc.exposure = exp.buffer.device_address;
+        if !matches!(self, Visibility) {
+            pc.exposure = env.read_exposure(rdg, &mut buffers)?;
         }
         let pipes = crate::pipelines::LightingPipelines::get(env)?;
         let groups = [w.div_ceil(8), h.div_ceil(8), 1];
@@ -365,7 +363,7 @@ impl RenderSystem for DirectLighting {
 
 /// Publish the cross-tile union for the next frame. No shading stage
 /// reads this frame's hash or treats a previous shadow as a ray result.
-pub struct FilterLightVisibility;
+pub(crate) struct FilterLightVisibility;
 impl RenderSystem for FilterLightVisibility {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.direct.sampled()

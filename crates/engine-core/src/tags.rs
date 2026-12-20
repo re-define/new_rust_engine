@@ -86,15 +86,6 @@ impl EntityTags {
     }
 
     #[inline]
-    pub const fn from_bit(bit: u32) -> Option<Self> {
-        if bit < Self::BIT_LIMIT {
-            Some(Self(1u128 << bit))
-        } else {
-            None
-        }
-    }
-
-    #[inline]
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
@@ -102,11 +93,6 @@ impl EntityTags {
     #[inline]
     pub const fn intersects(self, other: Self) -> bool {
         (self.0 & other.0) != 0
-    }
-
-    #[inline]
-    pub const fn with(self, other: Self) -> Self {
-        Self(self.0 | other.0)
     }
 
     #[inline]
@@ -184,10 +170,6 @@ impl TagRegistry {
 
     pub fn lookup(&self, name: &str) -> Option<EntityTags> {
         self.inner.read().unwrap().by_name.get(name).copied()
-    }
-
-    pub fn name_of_bit(&self, bit: u32) -> Option<String> {
-        self.inner.read().unwrap().by_bit.get(&bit).cloned()
     }
 
     /// Format all set bits (built-in and registered custom tags) in bit order.

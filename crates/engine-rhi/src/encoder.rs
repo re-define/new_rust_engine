@@ -1,10 +1,7 @@
 //! Backend-agnostic command encoder traits, capability structs, and device extension hooks.
 
 use crate::commands::BarrierPlan;
-use crate::handles::{
-    BufferHandle, DescriptorSetHandle, DeviceSize, ImageHandle, PipelineHandle,
-    PipelineLayoutHandle,
-};
+use crate::handles::{BufferHandle, DeviceSize, ImageHandle, PipelineHandle, PipelineLayoutHandle};
 use crate::types::{BufferCopy, BufferImageCopy, ImageLayout, IndexType, ShaderStage};
 use anyhow::Result;
 use std::ffi::CString;
@@ -77,7 +74,6 @@ pub trait ImmediateEncoder {
         regions: &[BufferImageCopy],
     );
     fn bind_compute_pipeline(&self, pipeline: PipelineHandle);
-    fn bind_compute_descriptors(&self, layout: PipelineLayoutHandle, set: DescriptorSetHandle);
     fn push_constants_bytes(
         &self,
         layout: PipelineLayoutHandle,

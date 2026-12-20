@@ -1,8 +1,8 @@
 //! Calibrate against the *decoded* mask. BC7 mode 6 shares a parity bit
 //! between RGB and alpha. A one-code shift is significant on flat mips.
+use super::encode::BC7_WEIGHTS4;
 use super::{
-    BC7_WEIGHTS4, CompressedFormat, CompressedTexture, SVT_TILE_BORDER, SVT_TILE_INNER,
-    SVT_TILE_STRIDE,
+    CompressedFormat, CompressedTexture, SVT_TILE_BORDER, SVT_TILE_INNER, SVT_TILE_STRIDE,
 };
 
 struct Histogram([u32; 256]);

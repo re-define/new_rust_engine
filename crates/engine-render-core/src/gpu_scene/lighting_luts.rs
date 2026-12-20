@@ -94,19 +94,17 @@ impl StagedLuts {
         let to_dst = BarrierPlan {
             image_barriers: lut_imgs
                 .iter()
-                .map(|&img| ImageBarrierDesc {
-                    image: img,
-                    aspect: ImageAspect::COLOR,
-                    base_mip: 0,
-                    mip_count: 1,
-                    base_layer: 0,
-                    layer_count: 1,
-                    src_stage: StageFlags::TOP_OF_PIPE,
-                    src_access: AccessFlags::NONE,
-                    dst_stage: StageFlags::COPY,
-                    dst_access: AccessFlags::TRANSFER_WRITE,
-                    old_layout: ImageLayout::Undefined,
-                    new_layout: ImageLayout::TransferDstOptimal,
+                .map(|&img| {
+                    ImageBarrierDesc::full_range(
+                        img,
+                        ImageAspect::COLOR,
+                        StageFlags::TOP_OF_PIPE,
+                        AccessFlags::NONE,
+                        StageFlags::COPY,
+                        AccessFlags::TRANSFER_WRITE,
+                        ImageLayout::Undefined,
+                        ImageLayout::TransferDstOptimal,
+                    )
                 })
                 .collect(),
             ..Default::default()
@@ -123,19 +121,17 @@ impl StagedLuts {
         let to_ro = BarrierPlan {
             image_barriers: lut_imgs
                 .iter()
-                .map(|&img| ImageBarrierDesc {
-                    image: img,
-                    aspect: ImageAspect::COLOR,
-                    base_mip: 0,
-                    mip_count: 1,
-                    base_layer: 0,
-                    layer_count: 1,
-                    src_stage: StageFlags::COPY,
-                    src_access: AccessFlags::TRANSFER_WRITE,
-                    dst_stage: StageFlags::COMPUTE_SHADER,
-                    dst_access: AccessFlags::SHADER_SAMPLED_READ,
-                    old_layout: ImageLayout::TransferDstOptimal,
-                    new_layout: ImageLayout::ShaderReadOnlyOptimal,
+                .map(|&img| {
+                    ImageBarrierDesc::full_range(
+                        img,
+                        ImageAspect::COLOR,
+                        StageFlags::COPY,
+                        AccessFlags::TRANSFER_WRITE,
+                        StageFlags::COMPUTE_SHADER,
+                        AccessFlags::SHADER_SAMPLED_READ,
+                        ImageLayout::TransferDstOptimal,
+                        ImageLayout::ShaderReadOnlyOptimal,
+                    )
                 })
                 .collect(),
             ..Default::default()

@@ -1,8 +1,8 @@
 //! Logical products and replacement slots. Concrete GPU accesses live with each kernel.
 use crate::direct::DirectFilter;
 use crate::{
-    DirectLighting, FilterLightVisibility, Gi12, Gtao, IrradianceCache, IrradianceField, LightGrid,
-    LightingCache, RadianceCache, SkyLut, WorldLightGrid, WorldOccluders,
+    DirectLighting, FilterLightVisibility, Gi12, Gtao, IrradianceField, LightGrid, LightingCache,
+    ProbeUpdate, SkyLut, WorldLightGrid, WorldOccluders,
 };
 use engine_render_core::{RenderSystemGraph, SystemSpec as S};
 
@@ -194,7 +194,7 @@ pub fn add_direct_systems(g: &mut RenderSystemGraph) {
 pub fn add_indirect_systems(g: &mut RenderSystemGraph) {
     world_cache(g);
     place_probes(g);
-    radiance_cache(g);
+    add_probe_volume::<false>(g);
     gather_probes(g);
     irradiance_field(g);
 }
@@ -319,82 +319,119 @@ fn place_probes(g: &mut RenderSystemGraph) {
     );
 }
 
-fn radiance_cache(g: &mut RenderSystemGraph) {
-    g.add(
-        S::new("RadianceBegin")
-            .reads(&["View"])
-            .writes(&["RadianceVolume"]),
-        RadianceCache::Begin,
-    );
-    g.add(
-        S::new("RadianceMark")
-            .reads(&["View", "RadianceVolume", "GiSeeds", "Visibility", "GBuffer"])
-            .writes(&["RadianceDemand"]),
-        RadianceCache::Mark,
-    );
-    g.add(
-        S::new("RadianceRank")
-            .reads(&["View", "RadianceDemand", "WorldLightGrid"])
-            .writes(&["RadiancePriorities"]),
-        RadianceCache::Rank,
-    );
-    g.add(
-        S::new("RadianceBudget")
-            .reads(&["RadiancePriorities"])
-            .writes(&["RadianceCutoff"]),
-        RadianceCache::Budget,
-    );
-    g.add(
-        S::new("RadianceCompact")
-            .reads(&["RadianceCutoff", "RadiancePriorities"])
-            .writes(&["RadianceQueue"]),
-        RadianceCache::Compact,
-    );
-    g.add(
-        S::new("RadianceScatterBrdf")
-            .reads(&["View", "RadianceQueue", "GiSeeds", "Visibility", "GBuffer"])
-            .writes(&["RadianceBrdf"]),
-        RadianceCache::Guide,
-    );
-    g.add(
-        S::new("RadianceBuildTiles")
-            .reads(&["RadianceQueue", "RadianceBrdf"])
-            .writes(&["RadianceTiles"]),
-        RadianceCache::Tiles,
-    );
-    g.add(
-        S::new("RadianceTrace")
-            .reads(&[
-                "View",
-                "WorldCache",
-                "RadianceQueue",
-                "RadianceTiles",
-                "Materials",
-                "LightBuffer",
-                "WorldLightGrid",
-                "TLAS",
-                "GBuffer",
-                "Visibility",
-                "MotionVectors",
-                "DiffuseExitance",
-                "CloudDensity",
-                "SkySH",
-            ])
-            .writes(&["RadianceRaw"]),
-        RadianceCache::Trace,
-    );
-    g.add(
-        S::new("RadianceFilter")
-            .reads(&["RadianceRaw", "RadianceQueue", "View", "WorldLightGrid"])
-            .writes(&["RadianceFiltered"]),
-        RadianceCache::Filter,
-    );
-    g.add(
-        S::new("RadiancePublish")
-            .reads(&["RadianceFiltered", "RadianceQueue", "View"])
-            .writes(&["DirectionalCache"]),
-        RadianceCache::Publish,
-    );
+const fn pick<const IRRADIANCE: bool>(r: &'static str, i: &'static str) -> &'static str {
+    if IRRADIANCE { i } else { r }
+}
+
+fn add_probe_volume<const IRRADIANCE: bool>(g: &mut RenderSystemGraph) {
+    struct Specs<const IRRADIANCE: bool>;
+    impl<const IRRADIANCE: bool> Specs<IRRADIANCE> {
+        const VOLUME: &str = pick::<IRRADIANCE>("RadianceVolume", "IrradianceVolume");
+        const DEMAND: &str = pick::<IRRADIANCE>("RadianceDemand", "IrradianceDemand");
+        const PRIORITIES: &str = pick::<IRRADIANCE>("RadiancePriorities", "IrradiancePriorities");
+        const CUTOFF: &str = pick::<IRRADIANCE>("RadianceCutoff", "IrradianceCutoff");
+        const QUEUE: &str = pick::<IRRADIANCE>("RadianceQueue", "IrradianceQueue");
+        const GUIDE_OUT: &str = pick::<IRRADIANCE>("RadianceBrdf", "FieldOffsets");
+        const TILES: &str = pick::<IRRADIANCE>("RadianceTiles", "IrradianceTiles");
+        const RAW: &str = pick::<IRRADIANCE>("RadianceRaw", "IrradianceRaw");
+        const FILTERED: &str = pick::<IRRADIANCE>("RadianceFiltered", "IrradianceFiltered");
+        const PUBLISHED: &str = pick::<IRRADIANCE>("DirectionalCache", "FieldRays");
+
+        const ALL: [(S, ProbeUpdate<IRRADIANCE>); 10] = [
+            (
+                S::new(pick::<IRRADIANCE>("RadianceBegin", "IrradianceBegin"))
+                    .reads(&["View"])
+                    .writes(&[Self::VOLUME]),
+                ProbeUpdate::Begin,
+            ),
+            (
+                S::new(pick::<IRRADIANCE>("RadianceMark", "IrradianceMark"))
+                    .reads(if IRRADIANCE {
+                        &["View", Self::VOLUME, "Visibility", "GBuffer"]
+                    } else {
+                        &["View", Self::VOLUME, "GiSeeds", "Visibility", "GBuffer"]
+                    })
+                    .writes(&[Self::DEMAND]),
+                ProbeUpdate::Mark,
+            ),
+            (
+                S::new(pick::<IRRADIANCE>("RadianceRank", "IrradianceRank"))
+                    .reads(&["View", Self::DEMAND, "WorldLightGrid"])
+                    .writes(&[Self::PRIORITIES]),
+                ProbeUpdate::Rank,
+            ),
+            (
+                S::new(pick::<IRRADIANCE>("RadianceBudget", "IrradianceBudget"))
+                    .reads(&[Self::PRIORITIES])
+                    .writes(&[Self::CUTOFF]),
+                ProbeUpdate::Budget,
+            ),
+            (
+                S::new(pick::<IRRADIANCE>("RadianceCompact", "IrradianceCompact"))
+                    .reads(&[Self::CUTOFF, Self::PRIORITIES])
+                    .writes(&[Self::QUEUE]),
+                ProbeUpdate::Compact,
+            ),
+            (
+                S::new(pick::<IRRADIANCE>(
+                    "RadianceScatterBrdf",
+                    "IrradianceRelocate",
+                ))
+                .reads(if IRRADIANCE {
+                    &["View", Self::QUEUE, "Visibility", "GBuffer"]
+                } else {
+                    &["View", Self::QUEUE, "GiSeeds", "Visibility", "GBuffer"]
+                })
+                .writes(&[Self::GUIDE_OUT]),
+                ProbeUpdate::Guide,
+            ),
+            (
+                S::new(pick::<IRRADIANCE>(
+                    "RadianceBuildTiles",
+                    "IrradianceBuildTiles",
+                ))
+                .reads(&[Self::QUEUE, Self::GUIDE_OUT])
+                .writes(&[Self::TILES]),
+                ProbeUpdate::Tiles,
+            ),
+            (
+                S::new(pick::<IRRADIANCE>("RadianceTrace", "IrradianceTrace"))
+                    .reads(&[
+                        "View",
+                        "WorldCache",
+                        Self::QUEUE,
+                        Self::TILES,
+                        "Materials",
+                        "LightBuffer",
+                        "WorldLightGrid",
+                        "TLAS",
+                        "GBuffer",
+                        "Visibility",
+                        "MotionVectors",
+                        "DiffuseExitance",
+                        "CloudDensity",
+                        "SkySH",
+                    ])
+                    .writes(&[Self::RAW]),
+                ProbeUpdate::Trace,
+            ),
+            (
+                S::new(pick::<IRRADIANCE>("RadianceFilter", "IrradianceFilter"))
+                    .reads(&[Self::RAW, Self::QUEUE, "View", "WorldLightGrid"])
+                    .writes(&[Self::FILTERED]),
+                ProbeUpdate::Filter,
+            ),
+            (
+                S::new(pick::<IRRADIANCE>("RadiancePublish", "IrradiancePublish"))
+                    .reads(&[Self::FILTERED, Self::QUEUE, "View"])
+                    .writes(&[Self::PUBLISHED]),
+                ProbeUpdate::Publish,
+            ),
+        ];
+    }
+    for (spec, stage) in Specs::<IRRADIANCE>::ALL {
+        g.add(spec, stage);
+    }
 }
 
 fn gather_probes(g: &mut RenderSystemGraph) {
@@ -503,81 +540,7 @@ fn gather_probes(g: &mut RenderSystemGraph) {
 }
 
 fn irradiance_field(g: &mut RenderSystemGraph) {
-    g.add(
-        S::new("IrradianceBegin")
-            .reads(&["View"])
-            .writes(&["IrradianceVolume"]),
-        IrradianceCache::Begin,
-    );
-    g.add(
-        S::new("IrradianceMark")
-            .reads(&["View", "IrradianceVolume", "Visibility", "GBuffer"])
-            .writes(&["IrradianceDemand"]),
-        IrradianceCache::Mark,
-    );
-    g.add(
-        S::new("IrradianceRank")
-            .reads(&["View", "IrradianceDemand", "WorldLightGrid"])
-            .writes(&["IrradiancePriorities"]),
-        IrradianceCache::Rank,
-    );
-    g.add(
-        S::new("IrradianceBudget")
-            .reads(&["IrradiancePriorities"])
-            .writes(&["IrradianceCutoff"]),
-        IrradianceCache::Budget,
-    );
-    g.add(
-        S::new("IrradianceCompact")
-            .reads(&["IrradianceCutoff", "IrradiancePriorities"])
-            .writes(&["IrradianceQueue"]),
-        IrradianceCache::Compact,
-    );
-    g.add(
-        S::new("IrradianceRelocate")
-            .reads(&["View", "IrradianceQueue", "Visibility", "GBuffer"])
-            .writes(&["FieldOffsets"]),
-        IrradianceCache::Guide,
-    );
-    g.add(
-        S::new("IrradianceBuildTiles")
-            .reads(&["IrradianceQueue", "FieldOffsets"])
-            .writes(&["IrradianceTiles"]),
-        IrradianceCache::Tiles,
-    );
-    g.add(
-        S::new("IrradianceTrace")
-            .reads(&[
-                "View",
-                "WorldCache",
-                "IrradianceQueue",
-                "IrradianceTiles",
-                "Materials",
-                "LightBuffer",
-                "WorldLightGrid",
-                "TLAS",
-                "GBuffer",
-                "Visibility",
-                "MotionVectors",
-                "DiffuseExitance",
-                "CloudDensity",
-                "SkySH",
-            ])
-            .writes(&["IrradianceRaw"]),
-        IrradianceCache::Trace,
-    );
-    g.add(
-        S::new("IrradianceFilter")
-            .reads(&["IrradianceRaw", "IrradianceQueue", "View", "WorldLightGrid"])
-            .writes(&["IrradianceFiltered"]),
-        IrradianceCache::Filter,
-    );
-    g.add(
-        S::new("IrradiancePublish")
-            .reads(&["IrradianceFiltered", "IrradianceQueue", "View"])
-            .writes(&["FieldRays"]),
-        IrradianceCache::Publish,
-    );
+    add_probe_volume::<true>(g);
     g.add(
         S::new("IrradianceIntegrate")
             .reads(&["FieldRays", "IrradianceQueue"])

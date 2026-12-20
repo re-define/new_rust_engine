@@ -1,20 +1,16 @@
 //! Scene packages consist of a validated manifest and a registered builder.
 //! The application chooses which builders to link. No GPU is needed to inspect a package.
 mod clock;
-use crate::{
-    EngineConfig, EngineRuntime, NpcAgent,
-    camera::CameraPath,
-    runtime::{RespawnPolicy, RotationMotor},
-};
+use crate::{EngineConfig, EngineRuntime, NpcAgent, camera::CameraPath};
 use anyhow::{Context, Result, ensure};
 pub use clock::{AuditShot, CelestialFrame, SceneClock};
 use engine_assets::{AssetRegistry, SkeletonAsset};
-use engine_core::{AssetHandle, EntityId};
+use engine_core::AssetHandle;
 use engine_physics::PhysicsBodySpawn;
 use engine_render_core::RenderConfig;
 use engine_uaf::{MotionBank, TraitStack};
 use engine_world::{ChunkBlueprint, StreamingConfig, World};
-use glam::{DVec3, Vec3};
+use glam::DVec3;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -52,14 +48,10 @@ impl CellBatch {
 /// Content creation API. Render, physics and job threads stay private to the runtime.
 pub struct SceneBuilder<'a> {
     runtime: &'a mut EngineRuntime,
-    directory: &'a Path,
     cells: Option<CellBatch>,
 }
 
 impl SceneBuilder<'_> {
-    pub fn directory(&self) -> &Path {
-        self.directory
-    }
     pub fn world(&mut self) -> &mut World {
         &mut self.runtime.world
     }
@@ -81,30 +73,12 @@ impl SceneBuilder<'_> {
     pub fn render_config(&mut self) -> &mut RenderConfig {
         &mut self.runtime.render_config
     }
-    pub fn select(&mut self, entity: EntityId) {
-        self.runtime.selected_entity = Some(entity);
-    }
     pub fn register_physics_body(&mut self, body: PhysicsBodySpawn) {
         self.runtime.register_physics_body(body);
-    }
-    pub fn register_trigger_zone(&mut self, id: EntityId, impulse: Vec3) {
-        self.runtime.register_trigger_zone(id, impulse);
-    }
-    pub fn add_motor(&mut self, motor: RotationMotor) {
-        self.runtime.world.insert_component(motor.entity, motor);
-    }
-    pub fn set_respawn_policy(&mut self, policy: RespawnPolicy) {
-        self.runtime.respawn_policy = Some(policy);
     }
     /// Register named world tasks with dependencies on engine systems.
     pub fn world_graph(&mut self) -> &mut crate::WorldSystemGraph {
         &mut self.runtime.world_graph
-    }
-    pub fn systems(&mut self) -> &mut engine_world::Schedule {
-        &mut self.runtime.systems
-    }
-    pub fn set_simulation_origins(&mut self, origins: &[glam::DVec3]) -> anyhow::Result<()> {
-        self.runtime.world.set_simulation_origins(origins)
     }
     pub fn add_agent(&mut self, npc: NpcAgent) {
         self.runtime.add_agent(npc);
@@ -119,17 +93,6 @@ impl SceneBuilder<'_> {
         self.runtime
             .locomotion_sets
             .insert(skeleton.id, (bank, stack));
-    }
-
-    pub fn set_locomotion(
-        &mut self,
-        bank: Arc<MotionBank>,
-        skeleton: Option<AssetHandle<SkeletonAsset>>,
-        stack: TraitStack,
-    ) {
-        self.runtime.motion_bank = Some(bank);
-        self.runtime.shared_skeleton = skeleton;
-        self.runtime.uaf_stack = stack;
     }
 }
 
@@ -358,7 +321,6 @@ impl<S> ScenePackage<S> {
         };
         let mut builder = SceneBuilder {
             runtime: &mut runtime,
-            directory: &self.directory,
             cells: self
                 .manifest
                 .render_blocks

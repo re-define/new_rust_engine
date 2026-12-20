@@ -96,14 +96,6 @@ impl AbstractSkeletonLabelBinding {
         }
     }
 
-    pub fn collections(&self) -> &[Arc<AbstractSkeletonLabelCollection>] {
-        &self.collections
-    }
-
-    pub fn bindings(&self) -> &[ConcreteLabelBinding] {
-        &self.bindings
-    }
-
     pub fn bind_label(
         &mut self,
         label_name: &str,
@@ -162,10 +154,6 @@ impl AbstractSkeletonLabelBinding {
             attribute_name,
         });
         Ok(())
-    }
-
-    pub fn is_label_bound(&self, guid: LabelGuid) -> bool {
-        self.by_guid.contains_key(&guid)
     }
 
     pub fn resolve_attribute_name(&self, guid: LabelGuid) -> Option<&str> {
@@ -233,6 +221,19 @@ impl AbstractSkeletonLabelBinding {
                 None
             })
             .collect()
+    }
+}
+
+/// Resolves a bone index from an optional `AbstractSkeletonLabelBinding`, falling back
+/// to direct concrete bone lookup when no binding is present.
+pub(crate) fn resolve_bone_or_label(
+    label_binding: Option<&AbstractSkeletonLabelBinding>,
+    name_or_label: &str,
+    bones: &[String],
+) -> Option<usize> {
+    match label_binding {
+        Some(lb) => lb.resolve_bone_index(name_or_label, bones),
+        None => bones.iter().position(|b| b == name_or_label),
     }
 }
 

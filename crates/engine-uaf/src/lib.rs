@@ -8,9 +8,9 @@ pub use abstract_skeleton::{
     AbstractSkeletonLabelBinding, AbstractSkeletonLabelCollection, AbstractSkeletonSetBinding,
     AbstractSkeletonSetCollection, AttributeBindingIndex, AttributeSchema, AttributeSetIndex,
     AttributeType, BlendProfileType, BlendRotationSpace, BoneSetBinding, BoneSpace,
-    ConcreteLabelBinding, DefaultAbstractSkeleton, LabelGuid, LabelReference, NamedSetSchema,
-    NamedSetWeight, STANDARD_BONE_LABELS, SetGuid, SetReference, TranslationRetargetMode,
-    TypedSetSchema, WeightValueBundle, create_default_bindings,
+    ConcreteLabelBinding, DefaultAbstractSkeleton, LabelGuid, NamedSetSchema, NamedSetWeight,
+    STANDARD_BONE_LABELS, SetGuid, TranslationRetargetMode, TypedSetSchema, WeightValueBundle,
+    create_default_bindings,
 };
 pub mod module;
 pub use module::{
@@ -46,9 +46,9 @@ pub mod warping;
 pub use traversal::TraversalPose;
 
 pub use motion_bank::{
-    BoneMask, CharacterProfile, DatabaseId, DatabaseSet, MirrorBoneTable, MotionBank, MotionPose,
-    PcaKdTree, PoseQuery, PoseSearchIndexMode, PoseSearchInterruptMode, SearchHit,
-    SkeletonBankBinding,
+    BoneMask, CharacterProfile, DatabaseId, DatabaseSet, KdQueryFilter, MirrorBoneTable,
+    MotionBank, MotionPose, PcaKdTree, PoseQuery, PoseSearchIndexMode, PoseSearchInterruptMode,
+    SearchHit, SkeletonBankBinding,
 };
 pub use traits::{
     CompactPose, FootIkTrait, InertializationTrait, InteractionAlignTarget, MotionDecision,
@@ -57,6 +57,26 @@ pub use traits::{
     evaluate_pose_jobs,
 };
 pub use warping::{MotionWarpingTrait, WarpMode, WarpTarget, WarpWindow};
+
+#[inline]
+pub(crate) fn smoothstep(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+#[inline]
+pub(crate) fn shortest_yaw_delta(from: glam::Quat, to: glam::Quat) -> f32 {
+    let from_fwd = from * glam::Vec3::Z;
+    let to_fwd = to * glam::Vec3::Z;
+    let mut dyaw = to_fwd.x.atan2(to_fwd.z) - from_fwd.x.atan2(from_fwd.z);
+    while dyaw > std::f32::consts::PI {
+        dyaw -= std::f32::consts::TAU;
+    }
+    while dyaw < -std::f32::consts::PI {
+        dyaw += std::f32::consts::TAU;
+    }
+    dyaw
+}
 
 #[cfg(test)]
 #[path = "../tests/support/motion.rs"]

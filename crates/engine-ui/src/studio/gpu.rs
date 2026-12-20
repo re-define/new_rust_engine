@@ -1,4 +1,4 @@
-use super::{PanelId, StudioView, UiCommand};
+use super::{PanelId, StudioView, UiCommand, mib};
 use engine_telemetry::{
     GpuFrame, GpuProfileMode, GpuQueue, MemoryClass, MemoryPressure, RenderMemoryStats,
 };
@@ -313,10 +313,6 @@ impl StudioView {
             .w_full(),
         )
     }
-}
-
-fn mib(bytes: u64) -> f64 {
-    bytes as f64 / (1024. * 1024.)
 }
 
 fn memory_table(m: &RenderMemoryStats) -> impl IntoElement {

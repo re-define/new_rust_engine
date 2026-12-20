@@ -130,6 +130,14 @@ impl World {
             r.entries.range(start..).map(|&(_, id)| id)
         }))
     }
+
+    /// True if any component of type `T` was removed after `tick` or if the removal journal overflowed.
+    pub fn has_removed_since<T: 'static>(&self, tick: u64) -> bool {
+        let Some(log) = self.components.changes.removed.get(&TypeId::of::<T>()) else {
+            return false;
+        };
+        tick < log.lost_through || log.entries.back().is_some_and(|&(t, _)| t > tick)
+    }
 }
 
 #[cfg(test)]
@@ -168,7 +176,9 @@ mod tests {
         let d = world.components.changes.advance();
         world.components.changes.remove_batch(key, &rows, d);
         assert!(world.removed_since::<u32>(c).is_none());
+        assert!(world.has_removed_since::<u32>(c));
         assert_eq!(world.removed_since::<u32>(d).unwrap().count(), 0);
+        assert!(!world.has_removed_since::<u32>(d));
         Ok(())
     }
 }

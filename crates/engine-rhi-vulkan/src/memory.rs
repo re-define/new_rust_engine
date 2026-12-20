@@ -66,10 +66,7 @@ impl DeviceMemory {
         physical_device: vk::PhysicalDevice,
         extensions: &[vk::ExtensionProperties],
     ) -> Result<Self> {
-        let has_budget = extensions.iter().any(|ext| {
-            ext.extension_name_as_c_str()
-                .is_ok_and(|name| name == vk::EXT_MEMORY_BUDGET_NAME)
-        });
+        let has_budget = crate::device::has_extension(extensions, vk::EXT_MEMORY_BUDGET_NAME);
         let allocator = Allocator::new(&AllocatorCreateDesc {
             instance: instance.clone(),
             device: device.clone(),

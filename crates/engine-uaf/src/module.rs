@@ -10,23 +10,26 @@
 //!   `TraitEvent` lifetime tracking, double-buffered `OutputVariableContext`, and `EndTick`
 //!   dispatch of thread-safe vs main-thread `ModuleActionEvent`s.
 
+mod definition;
 mod events;
-mod scheduler;
+mod instance;
 #[cfg(test)]
 mod tests;
 mod variables;
+mod waves;
 
+pub use definition::{CompiledModuleEvent, UafModule, UafModuleSpec, UserEventSpec};
 pub use events::{
     DependencyTarget, EventDependencyOrdering, ModuleActionEvent, ModuleEventDependency,
     ModuleEventKind, ModuleInitMethod, ModuleInitState, ScriptEventPhase, SystemDependency,
     TaskRunLocation, TickGroup, TraitEvent, TraitEventLifetime, TraitEventPayload,
 };
-pub use scheduler::{
-    CompiledModuleEvent, CrossModuleDependency, ModuleEventTickFunction, ModuleTask,
-    ModuleTaskContext, ScheduledModuleEvent, UafModule, UafModuleInstance, UafModuleSpec,
-    UserEventSpec, schedule_module_waves,
+pub use instance::{
+    CrossModuleDependency, ModuleEventTickFunction, ModuleTask, ModuleTaskContext,
+    UafModuleInstance,
 };
 pub use variables::{
     ModuleVariableContainer, ModuleVariableLayout, VariableHandle, VariableScope, VariableSpec,
     VariableValue,
 };
+pub use waves::{ScheduledModuleEvent, schedule_module_waves};

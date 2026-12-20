@@ -110,7 +110,6 @@ impl ModuleEventKind {
     pub const INITIALIZE: &'static str = "Initialize";
     pub const PRE_PHYSICS: &'static str = "PrePhysics";
     pub const POST_PHYSICS: &'static str = "PostPhysics";
-    pub const END_PHYSICS: &'static str = "EndPhysics";
 
     pub fn name(&self) -> &str {
         match self {
@@ -137,15 +136,6 @@ impl ModuleEventKind {
         }
     }
 
-    pub fn end_tick_group(&self) -> TickGroup {
-        match self {
-            Self::ExecuteBindingsGt | Self::ExecuteBindingsWt | Self::Initialize => {
-                TickGroup::PrePhysics
-            }
-            Self::UserEvent { end_tick_group, .. } => *end_tick_group,
-        }
-    }
-
     pub fn sort_order(&self) -> i32 {
         match self {
             Self::ExecuteBindingsGt => 0,
@@ -157,12 +147,6 @@ impl ModuleEventKind {
 
     pub fn is_user_event(&self) -> bool {
         matches!(self, Self::UserEvent { .. })
-    }
-
-    /// Mirrors UE6: `ExecuteBindings_WT` and `Initialize` are non-task synthetic events
-    /// invoked inside the first user event tick function.
-    pub fn is_task(&self) -> bool {
-        !matches!(self, Self::ExecuteBindingsWt | Self::Initialize)
     }
 
     pub fn is_game_thread_task(&self) -> bool {
@@ -259,10 +243,6 @@ impl TraitEventLifetime {
             }
         }
     }
-
-    pub fn is_expired(self) -> bool {
-        matches!(self, Self::Ticks(0))
-    }
 }
 
 /// Typed payload carried by a module `TraitEvent`.
@@ -314,22 +294,6 @@ impl TraitEvent {
     pub fn with_lifetime(mut self, lifetime: TraitEventLifetime) -> Self {
         self.lifetime = lifetime;
         self
-    }
-
-    pub fn with_payload(mut self, payload: TraitEventPayload) -> Self {
-        self.payload = payload;
-        self
-    }
-
-    pub fn custom<T: Any + Send + Sync + 'static>(name: impl Into<Arc<str>>, value: T) -> Self {
-        Self::new(name).with_payload(TraitEventPayload::Custom(Arc::new(value)))
-    }
-
-    pub fn downcast_payload<T: Any + Send + Sync + 'static>(&self) -> Option<&T> {
-        match &self.payload {
-            TraitEventPayload::Custom(arc) => arc.downcast_ref::<T>(),
-            _ => None,
-        }
     }
 
     pub fn mark_consumed(&mut self) {

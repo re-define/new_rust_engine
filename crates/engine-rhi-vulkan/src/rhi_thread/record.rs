@@ -19,6 +19,35 @@ fn attachment(a: &DynamicAttachmentDesc) -> vk::RenderingAttachmentInfo<'static>
         .clear_value(vk_clear_value(a.clear_value))
 }
 
+unsafe fn record_compute_bind(
+    vk: &ash::Device,
+    bindless: &BindlessHeap,
+    cmd: vk::CommandBuffer,
+    pipeline: engine_rhi::PipelineHandle,
+    push_constants: &[u8],
+) {
+    unsafe {
+        vk.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, vk_pipeline(pipeline));
+        vk.cmd_bind_descriptor_sets(
+            cmd,
+            vk::PipelineBindPoint::COMPUTE,
+            bindless.vk_pipeline_layout,
+            0,
+            &[bindless.vk_set],
+            &[],
+        );
+        if !push_constants.is_empty() {
+            vk.cmd_push_constants(
+                cmd,
+                bindless.vk_pipeline_layout,
+                vk::ShaderStageFlags::ALL,
+                0,
+                push_constants,
+            );
+        }
+    }
+}
+
 /// Returns `(secondary_cmdbufs_executed, barrier_fold_stats)`.
 pub(super) fn record_pass(
     device: &VulkanDevice,
@@ -38,29 +67,6 @@ pub(super) fn record_pass(
         fold_stats.folded_image_barriers += s.folded_image_barriers;
     };
     unsafe {
-        let mut bind_compute = |barriers: &BarrierPlan,
-                                pipeline: engine_rhi::PipelineHandle,
-                                push_constants: &[u8]| {
-            sync(barriers, BarrierOp::Pipeline);
-            vk.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, vk_pipeline(pipeline));
-            vk.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                bindless.vk_pipeline_layout,
-                0,
-                &[bindless.vk_set],
-                &[],
-            );
-            if !push_constants.is_empty() {
-                vk.cmd_push_constants(
-                    cmd,
-                    bindless.vk_pipeline_layout,
-                    vk::ShaderStageFlags::ALL,
-                    0,
-                    push_constants,
-                );
-            }
-        };
         match pass {
             CompiledPassSubmit::External {
                 name,
@@ -84,28 +90,13 @@ pub(super) fn record_pass(
                         cmd,
                         &vk::DependencyInfo::default().memory_barriers(&dependency),
                     );
-                    vk.cmd_bind_pipeline(
+                    record_compute_bind(
+                        vk,
+                        bindless,
                         cmd,
-                        vk::PipelineBindPoint::COMPUTE,
-                        vk_pipeline(dispatch.fallback_pipeline),
+                        dispatch.fallback_pipeline,
+                        &dispatch.fallback_push,
                     );
-                    vk.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::COMPUTE,
-                        bindless.vk_pipeline_layout,
-                        0,
-                        &[bindless.vk_set],
-                        &[],
-                    );
-                    if !dispatch.fallback_push.is_empty() {
-                        vk.cmd_push_constants(
-                            cmd,
-                            bindless.vk_pipeline_layout,
-                            vk::ShaderStageFlags::ALL,
-                            0,
-                            &dispatch.fallback_push,
-                        );
-                    }
                     let [x, y, z] = dispatch.groups;
                     vk.cmd_dispatch(cmd, x, y, z);
                 }
@@ -142,7 +133,8 @@ pub(super) fn record_pass(
                 groups,
                 ..
             } => {
-                bind_compute(barriers, *pipeline, push_constants);
+                sync(barriers, BarrierOp::Pipeline);
+                record_compute_bind(vk, bindless, cmd, *pipeline, push_constants);
                 vk.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
             }
             CompiledPassSubmit::ComputeDispatchIndirect {
@@ -153,7 +145,8 @@ pub(super) fn record_pass(
                 args_offset,
                 ..
             } => {
-                bind_compute(barriers, *pipeline, push_constants);
+                sync(barriers, BarrierOp::Pipeline);
+                record_compute_bind(vk, bindless, cmd, *pipeline, push_constants);
                 vk.cmd_dispatch_indirect(cmd, vk_buffer(*args_buffer), *args_offset);
             }
             CompiledPassSubmit::GraphicsSecondary {
@@ -254,11 +247,10 @@ fn record_sync(
     if plan.is_empty() {
         return BarrierFoldStats::default();
     }
-    let (memory, images, buffers, stats) = build_vk_barriers_with_stats(plan);
+    let (memory, images, stats) = build_vk_barriers_with_stats(plan);
     let dep = vk::DependencyInfo::default()
         .memory_barriers(&memory)
-        .image_memory_barriers(&images)
-        .buffer_memory_barriers(&buffers);
+        .image_memory_barriers(&images);
     unsafe {
         match op {
             BarrierOp::Pipeline => device.cmd_pipeline_barrier2(cmd, &dep),

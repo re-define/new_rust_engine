@@ -8,9 +8,7 @@
 
 use anyhow::{Context, Result};
 use engine_jobs::WorkerPool;
-use engine_rhi::{
-    Format, GraphicsPipelineDesc, PipelineHandle, PipelineLayoutHandle, RasterSource,
-};
+use engine_rhi::{PipelineHandle, PipelineLayoutHandle};
 use engine_rhi_vulkan::{DeferredDeletionQueue, VulkanDevice, pipelines::PipelinePool};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -115,31 +113,6 @@ impl PipelineRegistry {
         let _ = pool.save_cache();
         self.owners.lock().unwrap().push(pool);
         Ok(result)
-    }
-
-    /// Compile a single general graphics pipeline.
-    pub fn compile_graphics(
-        &self,
-        name: &str,
-        desc: &GraphicsPipelineDesc<'_>,
-    ) -> Result<PipelineHandle> {
-        self.compile_graphics_batch(name, |pool| {
-            pool.graphics(desc).with_context(|| name.to_string())
-        })
-    }
-
-    /// Compile a single depth-only visibility/shadow raster pipeline.
-    pub fn compile_raster(
-        &self,
-        name: &str,
-        source: RasterSource<'_>,
-        fragment: Option<&[u8]>,
-        depth_format: Format,
-    ) -> Result<PipelineHandle> {
-        self.compile_graphics_batch(name, |pool| {
-            pool.raster(source, fragment, depth_format)
-                .with_context(|| name.to_string())
-        })
     }
 }
 

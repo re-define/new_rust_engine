@@ -383,68 +383,22 @@ pub fn generate_rock_pbr_textures(
         RockKind::CoastalSeaStack => (Vec3::new(0.09, 0.11, 0.13), Vec3::new(0.30, 0.31, 0.33)),
     };
 
-    let mut alb = vec![0u8; s * s * 4];
-    let mut nrm = vec![0u8; s * s * 4];
-    let mut orm = vec![0u8; s * s * 4];
-    for y in 0..s {
-        for x in 0..s {
-            let h = hmap[y * s + x];
-            let hl = hmap[y * s + (x + s - 1) % s];
-            let hr = hmap[y * s + (x + 1) % s];
-            let hu = hmap[((y + s - 1) % s) * s + x];
-            let hd = hmap[((y + 1) % s) * s + x];
-            let n = Vec3::new((hl - hr) * 4.2, (hu - hd) * 4.2, 1.0).normalize();
+    let metallic_u8 = if kind == RockKind::CrimsonIronstoneCliff {
+        18
+    } else {
+        8
+    };
+    let (alb_tex, nrm_tex, orm_tex) =
+        crate::pbr::synthesize_heightmap_pbr(prefix, s, &hmap, 4.2, |h, lap| {
             // Curvature edge-wear highlight (ridges catch oxidized mineral highlights!)
-            let lap = (h - 0.25 * (hl + hr + hu + hd)).clamp(-0.25, 0.25);
             let edge_wear = (lap * 4.5 + 0.5).clamp(0.0, 1.0);
-            let col = base_lo.lerp(base_hi, (h * 0.72 + edge_wear * 0.28).clamp(0.0, 1.0));
+            crate::pbr::PbrSample {
+                linear_albedo: base_lo.lerp(base_hi, (h * 0.72 + edge_wear * 0.28).clamp(0.0, 1.0)),
+                ao: (0.42 + 0.58 * h).clamp(0.0, 1.0),
+                roughness: (0.88 - 0.22 * edge_wear).clamp(0.35, 0.96),
+                metallic_u8,
+            }
+        });
 
-            let i = (y * s + x) * 4;
-            alb[i] = engine_assets::linear_to_srgb_u8(col.x);
-            alb[i + 1] = engine_assets::linear_to_srgb_u8(col.y);
-            alb[i + 2] = engine_assets::linear_to_srgb_u8(col.z);
-            alb[i + 3] = 255;
-
-            nrm[i] = ((n.x * 0.5 + 0.5) * 255.0).clamp(0.0, 255.0) as u8;
-            nrm[i + 1] = ((n.y * 0.5 + 0.5) * 255.0).clamp(0.0, 255.0) as u8;
-            nrm[i + 2] = ((n.z * 0.5 + 0.5) * 255.0).clamp(0.0, 255.0) as u8;
-            nrm[i + 3] = 255;
-
-            let ao = (0.42 + 0.58 * h).clamp(0.0, 1.0);
-            let rough = (0.88 - 0.22 * edge_wear).clamp(0.35, 0.96);
-            orm[i] = (ao * 255.0) as u8;
-            orm[i + 1] = (rough * 255.0) as u8;
-            orm[i + 2] = if kind == RockKind::CrimsonIronstoneCliff {
-                18
-            } else {
-                8
-            };
-            orm[i + 3] = 255;
-        }
-    }
-
-    (
-        TextureAsset {
-            name: format!("{prefix}_alb"),
-            width: s as u32,
-            height: s as u32,
-            srgb: true,
-            rgba8: alb,
-        },
-        TextureAsset {
-            name: format!("{prefix}_nor"),
-            width: s as u32,
-            height: s as u32,
-            srgb: false,
-            rgba8: nrm,
-        },
-        TextureAsset {
-            name: format!("{prefix}_orm"),
-            width: s as u32,
-            height: s as u32,
-            srgb: false,
-            rgba8: orm,
-        },
-        disp16,
-    )
+    (alb_tex, nrm_tex, orm_tex, disp16)
 }

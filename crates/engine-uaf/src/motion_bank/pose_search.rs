@@ -197,9 +197,11 @@ impl MotionBank {
             let initial_best = result.score;
             db.index.search(
                 query,
-                &db.samples,
-                &index.matrix,
-                dims,
+                index::FeatureTable {
+                    samples: &db.samples,
+                    matrix: &index.matrix,
+                    dims,
+                },
                 min_adj,
                 initial_best,
                 |sample| {

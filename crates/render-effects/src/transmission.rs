@@ -26,7 +26,7 @@ struct Push {
 }
 const _: () = assert!(std::mem::size_of::<Push>() == 72);
 
-pub struct Transmission;
+pub(crate) struct Transmission;
 impl RenderSystem for Transmission {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.transmission != SurfaceMode::Off && env.gpu_scene.has_transmission()

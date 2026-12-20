@@ -108,9 +108,7 @@ impl Mp4VideoRecorder {
             !self.sps.is_empty() && !self.pps.is_empty(),
             "H.264 stream missing SPS/PPS parameter sets"
         );
-        if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
+        crate::ensure_parent_dir(output_path)?;
 
         let file = File::create(output_path)
             .with_context(|| format!("create MP4 video {}", output_path.display()))?;

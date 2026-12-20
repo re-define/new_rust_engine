@@ -43,7 +43,7 @@ const _: () = assert!(PROBE_SPACING == 16 && RAYS == 64);
 /// Optional distribution column. Other seed providers may omit it. Each
 /// entry contains three-band diffuse moments for one receiver footprint.
 #[derive(Clone, Copy)]
-pub struct ScreenBrdf(pub ComputeBuffer);
+pub(crate) struct ScreenBrdf(pub(crate) ComputeBuffer);
 
 #[derive(Clone, Copy)]
 struct GiResources {
@@ -59,7 +59,7 @@ struct GiResources {
 }
 
 #[derive(Clone, Copy)]
-pub enum Gi12 {
+pub(crate) enum Gi12 {
     Prepare,
     Place,
     Mark,
@@ -367,12 +367,7 @@ impl RenderSystem for Gi12 {
                 pc.history_dst = filtered.address;
                 // The scatter shader needs only the preceding exposure for
                 // its radiance cap. Persistent samples stay scene-linear.
-                pc.scratch = 0;
-                if env.config.options.exposure.automatic() {
-                    let exp = engine_render_core::ExposureState::get(scene)?;
-                    buffers.push((rdg.track_buffer(exp.buffer.handle), Read));
-                    pc.scratch = exp.buffer.device_address;
-                }
+                pc.scratch = env.read_exposure(rdg, &mut buffers)?;
                 buffers.extend([
                     (probes.id, Read),
                     (work.id, Read),

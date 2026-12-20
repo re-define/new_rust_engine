@@ -332,17 +332,22 @@ impl EvaluationVm {
                     depth -= 1;
                     let a = &self.stack[depth];
                     let b = &mut inst.current_pose;
-                    combine(
+                    let mut blend_ctx = BlendCtx {
                         graph,
-                        ctx.bank,
+                        bank: ctx.bank,
+                        mesh_a: &mut self.mesh_a,
+                        mesh_b: &mut self.mesh_b,
+                    };
+                    combine(
+                        &mut blend_ctx,
                         a,
                         b,
-                        WeightMap::Uniform(w),
-                        mask,
-                        additive,
-                        rotation_space,
-                        &mut self.mesh_a,
-                        &mut self.mesh_b,
+                        BlendSpec {
+                            map: WeightMap::Uniform(w),
+                            mask,
+                            additive,
+                            rotation_space,
+                        },
                     );
                 }
                 Task::BranchRecord(slot) => {
@@ -404,16 +409,19 @@ impl EvaluationVm {
                         target.copy_from(&entry.instance.current_pose);
                         let (scratch, base) = self.stack.split_at_mut(depth + 1);
                         let target = &mut scratch[depth];
-                        composite(
+                        let mut blend_ctx = BlendCtx {
                             graph,
-                            ctx.bank,
+                            bank: ctx.bank,
+                            mesh_a: &mut self.mesh_a,
+                            mesh_b: &mut self.mesh_b,
+                        };
+                        composite(
+                            &mut blend_ctx,
                             entry,
                             spec,
                             &inst.current_pose,
                             target,
                             base.first(),
-                            &mut self.mesh_a,
-                            &mut self.mesh_b,
                         );
                         std::mem::swap(&mut inst.current_pose, target);
                     }
@@ -431,17 +439,38 @@ impl EvaluationVm {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct BlendCtx<'a> {
+    graph: &'a EvaluationGraph,
+    bank: &'a crate::MotionBank,
+    mesh_a: &'a mut Vec<glam::Quat>,
+    mesh_b: &'a mut Vec<glam::Quat>,
+}
+
+struct BlendSpec<'a> {
+    map: WeightMap<'a>,
+    mask: Mask,
+    additive: bool,
+    rotation_space: crate::BlendRotationSpace,
+}
+
+impl<'a> BlendSpec<'a> {
+    fn full_local(map: WeightMap<'a>) -> Self {
+        Self {
+            map,
+            mask: Mask::FullBody,
+            additive: false,
+            rotation_space: crate::BlendRotationSpace::Local,
+        }
+    }
+}
+
 fn composite(
-    graph: &EvaluationGraph,
-    bank: &crate::MotionBank,
+    ctx: &mut BlendCtx<'_>,
     entry: &mut dynamic::Playing,
     spec: &dynamic::Action,
     source: &CompactPose,
     target: &mut CompactPose,
     base: Option<&CompactPose>,
-    mesh_a: &mut Vec<glam::Quat>,
-    mesh_b: &mut Vec<glam::Quat>,
 ) {
     let profile = &spec.profile;
     let map = if profile.uniform() {
@@ -451,84 +480,54 @@ fn composite(
     };
     if entry.replacement.is_none() {
         combine(
-            graph,
-            bank,
+            ctx,
             source,
             target,
-            map,
-            spec.mask,
-            spec.additive,
-            spec.rotation_space,
-            mesh_a,
-            mesh_b,
+            BlendSpec {
+                map,
+                mask: spec.mask,
+                additive: spec.additive,
+                rotation_space: spec.rotation_space,
+            },
         );
         return;
     }
     let base = base.expect("replacement preserves the stack base");
     combine(
-        graph,
-        bank,
+        ctx,
         base,
         target,
-        WeightMap::Uniform(1.),
-        spec.mask,
-        spec.additive,
-        spec.rotation_space,
-        mesh_a,
-        mesh_b,
+        BlendSpec {
+            map: WeightMap::Uniform(1.),
+            mask: spec.mask,
+            additive: spec.additive,
+            rotation_space: spec.rotation_space,
+        },
     );
-    let Some(capture) = &mut entry.capture else {
-        combine(
-            graph,
-            bank,
-            source,
-            target,
-            map,
-            Mask::FullBody,
-            false,
-            crate::BlendRotationSpace::Local,
-            mesh_a,
-            mesh_b,
-        );
-        return;
-    };
-    if capture.ready() {
-        capture.apply(profile, entry.ramp.enter, target);
-        if entry.ramp.leave > 0. {
-            // Source clocks have already gone away. Release the whole
-            // captured contribution into today's base without resurrecting them.
-            let leave = blend::Ramp {
-                enter: profile.longest,
-                ..entry.ramp
-            };
-            combine(
-                graph,
-                bank,
-                base,
-                target,
-                WeightMap::Profile(profile, leave),
-                Mask::FullBody,
-                false,
-                crate::BlendRotationSpace::Local,
-                mesh_a,
-                mesh_b,
-            );
+    match &mut entry.capture {
+        Some(capture) if capture.ready() => {
+            capture.apply(profile, entry.ramp.enter, target);
+            if entry.ramp.leave > 0. {
+                // Source clocks have already gone away. Release the whole
+                // captured contribution into today's base without resurrecting them.
+                let leave = blend::Ramp {
+                    enter: profile.longest,
+                    ..entry.ramp
+                };
+                combine(
+                    ctx,
+                    base,
+                    target,
+                    BlendSpec::full_local(WeightMap::Profile(profile, leave)),
+                );
+            }
         }
-    } else if !entry.suspended {
-        capture.record(profile, entry.ramp.enter, source, target);
-    } else {
-        combine(
-            graph,
-            bank,
-            source,
-            target,
-            map,
-            Mask::FullBody,
-            false,
-            crate::BlendRotationSpace::Local,
-            mesh_a,
-            mesh_b,
-        );
+        Some(capture) if !entry.suspended => {
+            capture.record(profile, entry.ramp.enter, source, target);
+        }
+        _ => {
+            combine(ctx, source, target, BlendSpec::full_local(map));
+        }
     }
 }
 
@@ -537,53 +536,41 @@ enum WeightMap<'a> {
     Profile(&'a blend::Profile, blend::Ramp),
 }
 
-#[allow(clippy::too_many_arguments)]
-fn combine(
-    graph: &EvaluationGraph,
-    bank: &crate::MotionBank,
-    a: &CompactPose,
-    b: &mut CompactPose,
-    map: WeightMap,
-    mask: Mask,
-    additive: bool,
-    rotation_space: crate::BlendRotationSpace,
-    mesh_a: &mut Vec<glam::Quat>,
-    mesh_b: &mut Vec<glam::Quat>,
-) {
-    let (hip, weights) = match mask {
+fn combine(ctx: &mut BlendCtx<'_>, a: &CompactPose, b: &mut CompactPose, spec: BlendSpec<'_>) {
+    let (hip, weights) = match spec.mask {
         Mask::FullBody => (1., None),
-        Mask::UpperBody => (0., Some(&bank.upper_body_mask.weights)),
-        Mask::Named(i) => (graph.masks[i].hip, Some(&graph.masks[i].weights)),
+        Mask::UpperBody => (0., Some(&ctx.bank.upper_body_mask.weights)),
+        Mask::Named(i) => (ctx.graph.masks[i].hip, Some(&ctx.graph.masks[i].weights)),
     };
     let alpha = |bone: Option<usize>| {
-        let factor = match map {
+        let factor = match spec.map {
             WeightMap::Uniform(w) => w,
             WeightMap::Profile(profile, time) => profile.channel(time, bone),
         };
         factor * bone.zip(weights).map_or(1., |(i, m)| m[i])
     };
-    let w = match map {
+    let w = match spec.map {
         WeightMap::Uniform(w) => w,
         WeightMap::Profile(profile, time) => profile.hip(time),
     };
-    b.values.interpolate(&a.values, alpha, additive);
-    b.hip = if additive {
+    b.values.interpolate(&a.values, alpha, spec.additive);
+    b.hip = if spec.additive {
         a.hip + b.hip * (w * hip)
     } else {
         a.hip.lerp(b.hip, w * hip)
     };
-    if rotation_space == crate::BlendRotationSpace::MeshSpace
-        && !additive
-        && let Some(parents) = bank.bone_parents.as_deref()
+    if spec.rotation_space == crate::BlendRotationSpace::MeshSpace
+        && !spec.additive
+        && let Some(parents) = ctx.bank.bone_parents.as_deref()
         && parents.len() == a.rotations.len()
         && parents.len() == b.rotations.len()
     {
         let n = a.rotations.len();
-        mesh_a.resize(n, glam::Quat::IDENTITY);
-        mesh_b.resize(n, glam::Quat::IDENTITY);
-        crate::BoneSpace::local_to_mesh_rotation(&a.rotations, parents, mesh_a);
-        crate::BoneSpace::local_to_mesh_rotation(&b.rotations, parents, mesh_b);
-        for (i, (from, to)) in mesh_a.iter().zip(mesh_b.iter_mut()).enumerate() {
+        ctx.mesh_a.resize(n, glam::Quat::IDENTITY);
+        ctx.mesh_b.resize(n, glam::Quat::IDENTITY);
+        crate::BoneSpace::local_to_mesh_rotation(&a.rotations, parents, ctx.mesh_a);
+        crate::BoneSpace::local_to_mesh_rotation(&b.rotations, parents, ctx.mesh_b);
+        for (i, (from, to)) in ctx.mesh_a.iter().zip(ctx.mesh_b.iter_mut()).enumerate() {
             let alpha = alpha(Some(i));
             *to = if alpha <= 0. {
                 *from
@@ -591,14 +578,14 @@ fn combine(
                 from.slerp(*to, alpha)
             };
         }
-        crate::BoneSpace::mesh_rotation_to_local(mesh_b, parents, &mut b.rotations);
+        crate::BoneSpace::mesh_rotation_to_local(ctx.mesh_b, parents, &mut b.rotations);
         return;
     }
     for (i, (from, to)) in a.rotations.iter().zip(&mut b.rotations).enumerate() {
         let alpha = alpha(Some(i));
         *to = if alpha <= 0. {
             *from
-        } else if additive {
+        } else if spec.additive {
             (glam::Quat::IDENTITY.slerp(*to, alpha) * *from).normalize()
         } else {
             from.slerp(*to, alpha)

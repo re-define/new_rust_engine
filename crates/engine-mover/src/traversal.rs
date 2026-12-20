@@ -2,8 +2,15 @@
 //! root, while only the Mover can accept a path and move the collision capsule.
 use crate::{ModeId, MoverComponent, MoverInputCmd, RootMotionDelta};
 use crate::{TraversalKind, TraversalMotion, TraversalPath, TraversalProbe};
-use engine_physics::{BodyKind, PhysicsSceneQuery};
+use engine_physics::{BodyKind, PhysicsSceneQuery, SweepHit};
 use glam::{DVec3, Vec3};
+
+struct ObstacleTop {
+    face: f32,
+    height: f32,
+    thickness: f32,
+    top: SweepHit,
+}
 
 impl MoverComponent {
     pub fn sliding(&self) -> bool {
@@ -100,12 +107,11 @@ impl MoverComponent {
                 && query.is_none_or(|q| self.can_stand(q))
             {
                 self.events.slide_ended = true;
-                self.state.active_mode = if self.state.grounded {
+                self.enter_mode(if self.state.grounded {
                     ModeId::WALKING
                 } else {
                     ModeId::FALLING
-                };
-                self.state.mode_time = 0.;
+                });
             }
             return;
         }
@@ -122,8 +128,7 @@ impl MoverComponent {
                 .try_normalize()
                 .or_else(|| self.state.velocity.with_y(0.).try_normalize())
         {
-            self.state.active_mode = ModeId::SLIDING;
-            self.state.mode_time = 0.;
+            self.enter_mode(ModeId::SLIDING);
             self.state.velocity = dir
                 * self
                     .sliding
@@ -149,7 +154,7 @@ impl MoverComponent {
         if let Some(probe) = self.probe_traversal(probe_dir, q, reach)
             && let Some(path) = motion.choose(&probe, &mut |p| self.admissible(p, q, motion))
         {
-            self.state.active_mode = match path.probe.kind {
+            let mode = match path.probe.kind {
                 TraversalKind::Vault => {
                     self.events.vault_started = true;
                     ModeId::VAULTING
@@ -159,16 +164,14 @@ impl MoverComponent {
                     ModeId::MANTLING
                 }
             };
+            self.enter_mode(mode);
             self.state.traversal = Some(path);
             self.state.grounded = false;
-            self.state.mode_time = 0.;
         }
     }
 
     pub(crate) fn cancel_traversal(&mut self) {
-        self.state.traversal = None;
-        self.state.active_mode = ModeId::FALLING;
-        self.state.mode_time = 0.;
+        self.enter_mode(ModeId::FALLING);
         self.state.velocity.y = self.state.velocity.y.min(0.);
     }
 
@@ -199,18 +202,50 @@ impl MoverComponent {
         reach: f32,
     ) -> Option<TraversalProbe> {
         let fwd = dir.with_y(0.).try_normalize()?;
+        let obstacle = self.probe_obstacle_top(fwd, q, reach)?;
+        let (floor, kind) = self.classify_landing(fwd, &obstacle, q)?;
+        let contacts = self.probe_contacts(fwd, &obstacle, floor.point, kind, q)?;
+        let facing = self.state.orientation * Vec3::Z;
+        Some(TraversalProbe {
+            start: self.state.position,
+            forward: fwd,
+            start_yaw: facing.x.atan2(facing.z),
+            entry_speed: self.state.velocity.dot(fwd).max(0.),
+            radius: self.capsule_radius,
+            face: obstacle.face,
+            height: obstacle.height,
+            thickness: obstacle.thickness,
+            contacts,
+            end: floor.point,
+            support: obstacle.top.point,
+            obstacle: obstacle.top.hit_entity?,
+            landing: floor.hit_entity?,
+            kind,
+        })
+    }
+
+    fn supported_non_dynamic(&self, q: &dyn PhysicsSceneQuery, point: DVec3) -> Option<SweepHit> {
+        q.support(point, 0.12, 0.12, self.entity).filter(|h| {
+            h.hit_entity
+                .is_some_and(|id| q.body_kind(id) != Some(BodyKind::Dynamic))
+        })
+    }
+
+    fn probe_obstacle_top(
+        &self,
+        fwd: Vec3,
+        q: &dyn PhysicsSceneQuery,
+        reach: f32,
+    ) -> Option<ObstacleTop> {
         let start = self.state.position;
         let offset = self.body_offset() + DVec3::Y * 0.01;
-        let cast = |feet: DVec3, delta: Vec3| {
-            q.sweep_capsule(
-                feet + offset,
-                self.capsule_half_height,
-                self.capsule_radius,
-                delta,
-                Some(self.entity),
-            )
-        };
-        let hit = cast(start, fwd * reach)?;
+        let hit = q.sweep_capsule(
+            start + offset,
+            self.capsule_half_height,
+            self.capsule_radius,
+            fwd * reach,
+            Some(self.entity),
+        )?;
         let obstacle = hit.hit_entity?;
         if hit.normal.dot(fwd) > -0.55 || q.body_kind(obstacle) == Some(BodyKind::Dynamic) {
             return None;
@@ -236,33 +271,29 @@ impl MoverComponent {
         {
             return None;
         }
-        let supported = |p: DVec3| {
-            q.support(p, 0.12, 0.12, self.entity).filter(|h| {
-                h.hit_entity
-                    .is_some_and(|id| q.body_kind(id) != Some(BodyKind::Dynamic))
-            })
-        };
-        let side = fwd.cross(Vec3::Y);
-        // A compound collider can contain the rail and its floor. Conversely a long
-        // deck can be tiled across cells. Compare surface heights, not handle equality.
-        let check_footprint = |center: DVec3| {
-            [side, -side, fwd, -fwd]
-                .into_iter()
-                .all(|dir| supported(center + (dir * radius).as_dvec3()).is_some())
-        };
-        // Bracket the back edge of the first continuous walkable surface. A
-        // height test also works for compound shapes and adjacent streamed tiles.
-        let at_depth = |depth: f32| top.point + (fwd * (depth - 0.08)).as_dvec3();
+        let thickness = self.measure_top_thickness(top.point, fwd, q);
+        Some(ObstacleTop {
+            face,
+            height,
+            thickness,
+            top,
+        })
+    }
+
+    /// Bracket the back edge of the first continuous walkable surface. A
+    /// height test also works for compound shapes and adjacent streamed tiles.
+    fn measure_top_thickness(&self, top_point: DVec3, fwd: Vec3, q: &dyn PhysicsSceneQuery) -> f32 {
+        let at_depth = |depth: f32| top_point + (fwd * (depth - 0.08)).as_dvec3();
         let mut thickness = 0.08_f32;
         while thickness < 4.8 {
             let mut next = (thickness + if thickness < 1. { 0.10 } else { 0.24 }).min(4.8_f32);
-            if supported(at_depth(next)).is_some() {
+            if self.supported_non_dynamic(q, at_depth(next)).is_some() {
                 thickness = next;
                 continue;
             }
             for _ in 0..6 {
                 let mid = (thickness + next) * 0.5;
-                if supported(at_depth(mid)).is_some() {
+                if self.supported_non_dynamic(q, at_depth(mid)).is_some() {
                     thickness = mid;
                 } else {
                     next = mid;
@@ -270,21 +301,33 @@ impl MoverComponent {
             }
             break;
         }
-        let probe_vault_floor = || -> Option<engine_physics::SweepHit> {
-            if height > 1.25 {
+        thickness
+    }
+
+    fn classify_landing(
+        &self,
+        fwd: Vec3,
+        obstacle: &ObstacleTop,
+        q: &dyn PhysicsSceneQuery,
+    ) -> Option<(SweepHit, TraversalKind)> {
+        let radius = self.capsule_radius;
+        let at_depth = |depth: f32| obstacle.top.point + (fwd * (depth - 0.08)).as_dvec3();
+        let probe_vault_floor = || -> Option<SweepHit> {
+            if obstacle.height > 1.25 {
                 return None;
             }
-            let exit = start + (fwd * (face + thickness + 1.30)).as_dvec3();
+            let exit = self.state.position
+                + (fwd * (obstacle.face + obstacle.thickness + 1.30)).as_dvec3();
             let floor = q.support(exit, 0.35, 0.45, self.entity)?;
-            (top.point.y - floor.point.y >= 0.2).then_some(floor)
+            (obstacle.top.point.y - floor.point.y >= 0.2).then_some(floor)
         };
-        let (floor, kind) = if thickness >= 2. * radius + 0.08 {
+        let (floor, kind) = if obstacle.thickness >= 2. * radius + 0.08 {
             // Cover both wide ledges (>= 3r + 0.08) and intermediate walls (2r + 0.08 .. 3r + 0.08)
             // so obstacles in that band no longer fall into a vault/mantle dead zone.
             let land_depth = (2. * radius + 0.08)
-                .min((thickness - radius).max(radius))
+                .min((obstacle.thickness - radius).max(radius))
                 .max(radius);
-            if let Some(ledge) = supported(at_depth(land_depth)) {
+            if let Some(ledge) = self.supported_non_dynamic(q, at_depth(land_depth)) {
                 (ledge, TraversalKind::Mantle)
             } else {
                 (probe_vault_floor()?, TraversalKind::Vault)
@@ -292,39 +335,44 @@ impl MoverComponent {
         } else {
             (probe_vault_floor()?, TraversalKind::Vault)
         };
-        if !check_footprint(floor.point)
-            || q.body_kind(floor.hit_entity?) == Some(BodyKind::Dynamic)
-        {
+        // A compound collider can contain the rail and its floor. Conversely a long
+        // deck can be tiled across cells. Compare surface heights, not handle equality.
+        let side = fwd.cross(Vec3::Y);
+        let footprint_ok = [side, -side, fwd, -fwd].into_iter().all(|dir| {
+            self.supported_non_dynamic(q, floor.point + (dir * radius).as_dvec3())
+                .is_some()
+        });
+        if !footprint_ok || q.body_kind(floor.hit_entity?) == Some(BodyKind::Dynamic) {
             return None;
         }
-        let contact = |p| supported(p).map(|h| (h.point - start).as_vec3());
-        let palm = at_depth((thickness * 0.5).min(0.115));
-        let lead = match kind {
-            TraversalKind::Mantle => at_depth(radius),
-            TraversalKind::Vault => floor.point + (fwd * 0.10).as_dvec3(),
+        Some((floor, kind))
+    }
+
+    fn probe_contacts(
+        &self,
+        fwd: Vec3,
+        obstacle: &ObstacleTop,
+        floor_point: DVec3,
+        kind: TraversalKind,
+        q: &dyn PhysicsSceneQuery,
+    ) -> Option<[Vec3; 4]> {
+        let start = self.state.position;
+        let side = fwd.cross(Vec3::Y);
+        let at_depth = |depth: f32| obstacle.top.point + (fwd * (depth - 0.08)).as_dvec3();
+        let contact = |p| {
+            self.supported_non_dynamic(q, p)
+                .map(|h| (h.point - start).as_vec3())
         };
-        let contacts = [
+        let palm = at_depth((obstacle.thickness * 0.5).min(0.115));
+        let lead = match kind {
+            TraversalKind::Mantle => at_depth(self.capsule_radius),
+            TraversalKind::Vault => floor_point + (fwd * 0.10).as_dvec3(),
+        };
+        Some([
             contact(palm + (side * 0.20).as_dvec3())?,
             contact(palm - (side * 0.20).as_dvec3())?,
             contact(lead + (side * 0.13).as_dvec3())?,
-            contact(floor.point - (side * 0.13).as_dvec3())?,
-        ];
-        let facing = self.state.orientation * Vec3::Z;
-        Some(TraversalProbe {
-            start,
-            forward: fwd,
-            start_yaw: facing.x.atan2(facing.z),
-            entry_speed: self.state.velocity.dot(fwd).max(0.),
-            radius,
-            face,
-            height,
-            thickness,
-            contacts,
-            end: floor.point,
-            support: top.point,
-            obstacle: top.hit_entity?,
-            landing: floor.hit_entity?,
-            kind,
-        })
+            contact(floor_point - (side * 0.13).as_dvec3())?,
+        ])
     }
 }

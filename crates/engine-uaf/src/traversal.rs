@@ -72,11 +72,6 @@ pub(crate) struct Variant {
     keys: [Vec4; 4],
 }
 
-fn smooth(t: f32) -> f32 {
-    let u = t.clamp(0., 1.);
-    u * u * (3. - 2. * u)
-}
-
 impl Variant {
     pub fn new(name: &str, clip: Clip, spec: MotionSpec, fps: f32) -> Result<Self> {
         let [a, b] = spec.markers;
@@ -138,7 +133,9 @@ impl Variant {
     pub fn weights(&self, phase: f32) -> [f32; 4] {
         self.spec.contacts.map(|window| {
             window.map_or(0., |[start, planted, release, end]| {
-                smooth(((phase - start) / (planted - start)).min((end - phase) / (end - release)))
+                crate::smoothstep(
+                    ((phase - start) / (planted - start)).min((end - phase) / (end - release)),
+                )
             })
         })
     }
@@ -183,14 +180,14 @@ impl Variant {
         let height_progress = if authored_y.abs() > 0.2 {
             (vertical / authored_y).clamp(0., 1.)
         } else {
-            smooth(t)
+            crate::smoothstep(t)
         };
         let up = y[s] + vertical + (y[s + 1] - y[s] - authored_y) * height_progress;
         let side = root.x - from.x - (to.x - from.x) * travel;
         let heading = p.forward.x.atan2(p.forward.z) - p.start_yaw;
-        let yaw = heading.sin().atan2(heading.cos()) * smooth(phase / a) + root.w
+        let yaw = heading.sin().atan2(heading.cos()) * crate::smoothstep(phase / a) + root.w
             - from.w
-            - (to.w - from.w) * smooth(t);
+            - (to.w - from.w) * crate::smoothstep(t);
         RootMotionDelta {
             translation: p.forward * forward + Vec3::Y * up + Vec3::Y.cross(p.forward) * side,
             yaw_delta: yaw,

@@ -391,31 +391,6 @@ impl World {
         page.fragments.insert(TypeId::of::<F>(), Box::new(fragment));
         true
     }
-    /// Read per-page shared metadata (`ChunkFragment`) from the archetype page owning `entity`.
-    pub fn page_fragment<F: Component>(&self, entity: EntityId) -> Option<&F> {
-        let loc = self.registry.location(entity)?;
-        if loc.table == 0 {
-            return None;
-        }
-        self.components
-            .page(loc)?
-            .fragments
-            .get(&TypeId::of::<F>())?
-            .downcast_ref::<F>()
-    }
-    /// Mutably read per-page shared metadata (`ChunkFragment`) on the archetype page owning `entity`.
-    pub fn page_fragment_mut<F: Component>(&mut self, entity: EntityId) -> Option<&mut F> {
-        let loc = self.registry.location(entity)?;
-        if loc.table == 0 {
-            return None;
-        }
-        self.components.tables[loc.table as usize]
-            .pages
-            .get_mut(loc.page as usize)?
-            .fragments
-            .get_mut(&TypeId::of::<F>())?
-            .downcast_mut::<F>()
-    }
     pub fn query_active<T: Component>(&self) -> impl Iterator<Item = (EntityId, &T)> {
         self.query_domain(crate::SimulationDomain::Any)
     }

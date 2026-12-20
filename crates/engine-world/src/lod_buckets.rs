@@ -532,12 +532,9 @@ fn compute_significance(tier: LodTier, dist: f32, cutoffs: &[f32; 4]) -> f32 {
 
 #[inline]
 fn hash_unit_f32(id: EntityId, salt: u32) -> f32 {
-    let mut x = id.to_u64() ^ (u64::from(salt).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^= x >> 31;
+    let x = engine_core::splitmix64(
+        id.to_u64() ^ (u64::from(salt).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+    );
     // Map upper 24 bits to [0.0, 1.0).
     ((x >> 40) as f32) * (1.0 / 16_777_216.0)
 }

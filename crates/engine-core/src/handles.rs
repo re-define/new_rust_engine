@@ -29,11 +29,6 @@ impl EntityId {
     }
 
     #[inline]
-    pub const fn is_valid(self) -> bool {
-        self.index != u32::MAX
-    }
-
-    #[inline]
     pub const fn to_u64(self) -> u64 {
         ((self.generation as u64) << 32) | (self.index as u64)
     }
@@ -70,7 +65,7 @@ pub struct AssetId(pub u64);
 /// Standard 64-bit FNV-1a offset basis.
 pub const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 /// Standard 64-bit FNV-1a prime.
-pub const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Extend a 64-bit FNV-1a hash deterministically with additional bytes.
 #[inline]
@@ -165,11 +160,6 @@ impl<T: 'static> AssetHandle<T> {
             id: self.id,
         }
     }
-
-    #[inline]
-    pub const fn is_valid(self) -> bool {
-        self.id.is_valid()
-    }
 }
 
 /// Type-erased asset reference slot stored on entities for open extensibility.
@@ -220,17 +210,6 @@ impl Transform {
             scale: scale.to_array(),
             _pad1: 0.0,
         }
-    }
-
-    #[inline]
-    pub fn from_translation(position: Vec3) -> Self {
-        Self::from_trs(position, Quat::IDENTITY, Vec3::ONE)
-    }
-
-    #[inline]
-    pub fn from_mat4(mat: Mat4) -> Self {
-        let (scale, rotation, translation) = mat.to_scale_rotation_translation();
-        Self::from_trs(translation, rotation, scale)
     }
 
     #[inline]

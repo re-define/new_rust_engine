@@ -182,6 +182,12 @@ struct State {
     edges: Vec<Edge>,
 }
 
+struct Transition {
+    target: usize,
+    payload: TransitionPayloadSpec,
+    reenter: bool,
+}
+
 pub(super) struct Machine {
     name: Arc<str>,
     entry: usize,
@@ -428,14 +434,14 @@ impl Machine {
         &self,
         path: &[ActiveState],
         base_eval: &ConditionEval<'_, '_>,
-    ) -> Option<(usize, TransitionPayloadSpec, bool)> {
+    ) -> Option<Transition> {
         let leaf = path.last()?;
         let active_seq = self.active_sequence_of(leaf.index, base_eval.graph);
         let completed = active_seq
             .and_then(|s| base_eval.info.inputs.finished.get(s).copied())
             .unwrap_or(false);
         let any_event = base_eval.info.inputs.events.iter().any(|&e| e);
-        let mut winner: Option<(i32, usize, TransitionPayloadSpec, bool)> = None;
+        let mut winner: Option<(i32, Transition)> = None;
 
         // Stable ties: deepest state, ancestors, then global.
         for (edges, elapsed, ignoring) in path
@@ -457,7 +463,7 @@ impl Machine {
                 ..*base_eval
             };
             for edge in edges {
-                if winner.is_some_and(|(p, _, _, _)| p >= edge.priority) {
+                if winner.as_ref().is_some_and(|(p, _)| *p >= edge.priority) {
                     break;
                 }
                 if edge.trigger == TransitionTrigger::OnStateCompleted && !completed {
@@ -478,11 +484,18 @@ impl Machine {
                     continue;
                 }
                 let payload = self.pick_payload(edge, resolved);
-                winner = Some((edge.priority, resolved, payload, edge.reenter));
+                winner = Some((
+                    edge.priority,
+                    Transition {
+                        target: resolved,
+                        payload,
+                        reenter: edge.reenter,
+                    },
+                ));
                 break;
             }
         }
-        winner.map(|(_, target, payload, reenter)| (target, payload, reenter))
+        winner.map(|(_, transition)| transition)
     }
 
     fn run_tasks(
@@ -530,17 +543,19 @@ impl Machine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn enter(
         &self,
         route: &mut Route,
-        target: usize,
-        payload: TransitionPayloadSpec,
-        reenter: bool,
+        transition: Transition,
         info: &TraitUpdate<'_, '_>,
         changes: &mut Vec<StateChange>,
         effects: &mut GraphEffects,
     ) {
+        let Transition {
+            target,
+            payload,
+            reenter,
+        } = transition;
         let dest = &self.states[target];
         let path = &mut route.path;
         let prev_ignoring = if reenter {
@@ -622,16 +637,18 @@ impl Machine {
                 .unwrap_or_else(|| self.fallback_leaf(self.entry));
             self.enter(
                 route,
-                target,
-                TransitionPayloadSpec::default(),
-                false,
+                Transition {
+                    target,
+                    payload: TransitionPayloadSpec::default(),
+                    reenter: false,
+                },
                 eval.info,
                 changes,
                 effects,
             );
         }
-        if let Some((target, payload, reenter)) = self.transition(&route.path.0, eval) {
-            self.enter(route, target, payload, reenter, eval.info, changes, effects);
+        if let Some(transition) = self.transition(&route.path.0, eval) {
+            self.enter(route, transition, eval.info, changes, effects);
         }
         // Tick all active states from root to leaf.
         for s in &route.path.0 {

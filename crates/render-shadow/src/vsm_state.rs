@@ -40,97 +40,44 @@ impl VsmShadowState {
         let device = &env.gpu_scene.device;
         let bindless = &env.gpu_scene.bindless;
         env.gpu_scene.features.get_or_init(|| {
-            let depth_buf = GpuBuffer::new(
-                Arc::clone(device),
-                MemoryClass::Shadow,
-                "VsmStaticDynamicDepth",
-                2 * 256 * 128 * 128 * 4,
-                BufferUsage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?;
-            let tags_buf = GpuBuffer::new(
-                Arc::clone(device),
-                MemoryClass::Shadow,
-                "VsmPersistentTags256",
-                256 * (16 + 8),
-                BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
-                MemoryLocation::GpuOnly,
-            )?;
-            let mapping_buf = GpuBuffer::new(
-                Arc::clone(device),
-                MemoryClass::Shadow,
-                "VsmMapping320",
-                (320 + 30) * 4,
-                BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
-                MemoryLocation::GpuOnly,
-            )?;
-            let dirty_buf = GpuBuffer::new(
-                Arc::clone(device),
-                MemoryClass::Shadow,
-                "VsmDirtyList256",
-                256 * 8,
-                BufferUsage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?;
-            let args_buf = GpuBuffer::new(
-                Arc::clone(device),
-                MemoryClass::Shadow,
+            let buf = |name, size, usage| {
+                GpuBuffer::new(
+                    Arc::clone(device),
+                    MemoryClass::Shadow,
+                    name,
+                    size,
+                    usage,
+                    MemoryLocation::GpuOnly,
+                )
+            };
+            let storage = BufferUsage::STORAGE_BUFFER;
+            let storage_dst = storage | BufferUsage::TRANSFER_DST;
+            let depth_buf = buf("VsmStaticDynamicDepth", 2 * 256 * 128 * 128 * 4, storage)?;
+            let tags_buf = buf("VsmPersistentTags256", 256 * (16 + 8), storage_dst)?;
+            let mapping_buf = buf("VsmMapping320", (320 + 30) * 4, storage_dst)?;
+            let dirty_buf = buf("VsmDirtyList256", 256 * 8, storage)?;
+            let args_buf = buf(
                 "VsmDispatchArgs",
                 16,
-                BufferUsage::STORAGE_BUFFER | BufferUsage::INDIRECT_BUFFER,
-                MemoryLocation::GpuOnly,
+                storage | BufferUsage::INDIRECT_BUFFER,
             )?;
-            let wanted_buf = GpuBuffer::new(
-                Arc::clone(device),
-                MemoryClass::Shadow,
+            let wanted_buf = buf(
                 "VsmWanted",
                 engine_render_core::layout::VSM_PAGE_WIDTHS.len() as u64 * 8
                     + u64::from(engine_render_core::layout::FAR_RECEIVER_SIDE).pow(2) / 8,
-                BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
-                MemoryLocation::GpuOnly,
+                storage_dst,
             )?;
-            let dynamic_mask_buf = GpuBuffer::new(
-                Arc::clone(device),
-                MemoryClass::Shadow,
-                "VsmCasterState",
-                40 + 320 * 8,
-                BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
-                MemoryLocation::GpuOnly,
-            )?;
+            let dynamic_mask_buf = buf("VsmCasterState", 40 + 320 * 8, storage_dst)?;
             let draw_bytes = GpuSceneCache::INDEXED_DRAW_SLOT_BYTES;
-            let visible_near_buf = GpuBuffer::new(
-                Arc::clone(device),
-                MemoryClass::Shadow,
+            let visible_near_buf = buf(
                 "VisibleNear",
                 draw_bytes * engine_render_core::layout::VSM_PAGE_WIDTHS.len() as u64,
-                BufferUsage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
+                storage,
             )?;
-            let visible_far_buf = GpuBuffer::new(
-                Arc::clone(device),
-                MemoryClass::Shadow,
-                "VisibleFar",
-                draw_bytes,
-                BufferUsage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?;
+            let visible_far_buf = buf("VisibleFar", draw_bytes, storage)?;
             let brick_bytes = (GpuSceneCache::MAX_SHADOW_BRICK_JOBS * 16) as u64;
-            let shadow_near_bricks_buf = GpuBuffer::new(
-                Arc::clone(device),
-                MemoryClass::Shadow,
-                "ShadowNearBricks",
-                brick_bytes,
-                BufferUsage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?;
-            let shadow_far_bricks_buf = GpuBuffer::new(
-                Arc::clone(device),
-                MemoryClass::Shadow,
-                "ShadowFarBricks",
-                brick_bytes,
-                BufferUsage::STORAGE_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?;
+            let shadow_near_bricks_buf = buf("ShadowNearBricks", brick_bytes, storage)?;
+            let shadow_far_bricks_buf = buf("ShadowFarBricks", brick_bytes, storage)?;
             let shadow_map_far = GpuImage::new_2d(
                 Arc::clone(device),
                 MemoryClass::Shadow,

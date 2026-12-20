@@ -390,6 +390,19 @@ struct KeyframedEntry<S> {
     curr: S,
 }
 
+impl<S: Interpolatable> KeyframedEntry<S> {
+    #[inline]
+    fn sample(&self, render_time_s: f64) -> S {
+        let span = self.curr_time_s - self.prev_time_s;
+        if span <= 1e-9 {
+            self.curr.clone()
+        } else {
+            let alpha = ((render_time_s - self.prev_time_s) / span).clamp(0.0, 1.0) as f32;
+            S::interpolate(&self.prev, &self.curr, alpha)
+        }
+    }
+}
+
 /// Render-thread consumer maintaining temporal `(prev, curr)` state per handle for smooth
 /// continuous interpolation across simulation ticks without locking GT storage.
 pub struct StateStreamConsumer<S: Interpolatable + Send + Sync + 'static> {
@@ -467,26 +480,13 @@ impl<S: Interpolatable + Send + Sync + 'static> StateStreamConsumer<S> {
 
     /// Sample an interpolated state for `handle` at arbitrary display timestamp `render_time_s`.
     pub fn sample_interpolated(&self, render_time_s: f64, handle: StateHandle) -> Option<S> {
-        let entry = self.entries.get(&handle)?;
-        let span = entry.curr_time_s - entry.prev_time_s;
-        if span <= 1e-9 {
-            return Some(entry.curr.clone());
-        }
-        let alpha = ((render_time_s - entry.prev_time_s) / span).clamp(0.0, 1.0) as f32;
-        Some(S::interpolate(&entry.prev, &entry.curr, alpha))
+        self.entries.get(&handle).map(|e| e.sample(render_time_s))
     }
 
     /// Visit all live handles with their temporally interpolated state at `render_time_s`.
     pub fn for_each_interpolated(&self, render_time_s: f64, mut visit: impl FnMut(StateHandle, S)) {
         for (&handle, entry) in &self.entries {
-            let span = entry.curr_time_s - entry.prev_time_s;
-            let state = if span <= 1e-9 {
-                entry.curr.clone()
-            } else {
-                let alpha = ((render_time_s - entry.prev_time_s) / span).clamp(0.0, 1.0) as f32;
-                S::interpolate(&entry.prev, &entry.curr, alpha)
-            };
-            visit(handle, state);
+            visit(handle, entry.sample(render_time_s));
         }
     }
 }

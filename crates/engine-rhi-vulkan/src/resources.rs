@@ -160,10 +160,10 @@ pub struct BindlessHeap {
     pub(crate) vk_pipeline_layout: vk::PipelineLayout,
     pub set: DescriptorSetHandle,
     pub pipeline_layout: PipelineLayoutHandle,
-    pub linear_sampler: SamplerHandle,
-    pub nearest_sampler: SamplerHandle,
-    pub linear_clamp_aniso_sampler: SamplerHandle,
-    pub linear_clamp_sampler: SamplerHandle,
+    linear_sampler: SamplerHandle,
+    nearest_sampler: SamplerHandle,
+    linear_clamp_aniso_sampler: SamplerHandle,
+    linear_clamp_sampler: SamplerHandle,
     next_sampled: AtomicU32,
     next_storage: AtomicU32,
     next_sampler: AtomicU32,
@@ -471,7 +471,7 @@ impl BindlessHeap {
         unsafe { self.device.device.update_descriptor_sets(&write, &[]) };
     }
 
-    pub fn register_sampler(&self, sampler: SamplerHandle) -> u32 {
+    fn register_sampler(&self, sampler: SamplerHandle) -> u32 {
         let slot = self.next_sampler.fetch_add(1, Ordering::Relaxed);
         assert!(slot < Self::MAX_SAMPLERS, "Bindless sampler heap full");
         let img = [vk::DescriptorImageInfo::default().sampler(vk_sampler(sampler))];

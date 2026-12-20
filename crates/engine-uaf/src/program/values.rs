@@ -157,9 +157,7 @@ impl Schema {
                 .bone
                 .as_ref()
                 .map(|key| {
-                    label_binding
-                        .and_then(|lb| lb.resolve_bone_index(key, bones))
-                        .or_else(|| bones.iter().position(|b| b == key))
+                    crate::abstract_skeleton::resolve_bone_or_label(label_binding, key, bones)
                         .with_context(|| format!("unknown channel bone or label {key}"))
                 })
                 .transpose()?;

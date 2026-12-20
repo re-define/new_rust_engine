@@ -49,11 +49,6 @@ pub(crate) struct AgentSets {
     lod_inputs: Vec<engine_world::LodEntityInput>,
 }
 
-fn removed<T: engine_world::Component>(w: &World, tick: u64) -> bool {
-    w.removed_since::<T>(tick)
-        .is_none_or(|mut ids| ids.next().is_some())
-}
-
 impl AgentSets {
     fn set_cell(&mut self, slot: usize, next: Option<(i32, i32)>) {
         let prev = std::mem::replace(&mut self.cells[slot], next);
@@ -83,10 +78,10 @@ impl AgentSets {
     pub fn refresh(&mut self, w: &mut World, npcs: &mut Vec<EntityId>, origin: DVec3) {
         let rebuild = self.world_id != w.world_id()
             || self.size != npcs.len()
-            || removed::<AgentActivity>(w, self.tick)
+            || w.has_removed_since::<AgentActivity>(self.tick)
             || w.query_added::<AgentActivity>(self.tick).next().is_some()
-            || removed::<MoverComponent>(w, self.tick)
-            || removed::<AgentController>(w, self.tick)
+            || w.has_removed_since::<MoverComponent>(self.tick)
+            || w.has_removed_since::<AgentController>(self.tick)
             || w.query_added::<MoverComponent>(self.tick).next().is_some()
             || w.query_added::<AgentController>(self.tick).next().is_some()
             || w.query_added::<UafInstance>(self.tick).next().is_some()

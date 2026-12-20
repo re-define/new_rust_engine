@@ -1,5 +1,5 @@
 use super::*;
-use engine_rhi::{Extent3D, Format, ImageAspect, ImageLayout, Rect2D};
+use engine_rhi::{Extent3D, Format, ImageAspect, ImageHandle, ImageLayout, Rect2D};
 
 fn dummy_img(handle: u64, mips: u32) -> RenderImageResource {
     RenderImageResource {

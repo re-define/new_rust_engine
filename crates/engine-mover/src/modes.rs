@@ -1,5 +1,4 @@
 use crate::mover::{MoverInputCmd, MoverSyncState, ProposedMove};
-use glam::Vec3;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Open movement mode identifier supporting built-in locomotion presets (`0..1024`)
@@ -134,16 +133,12 @@ impl MovementMode for WalkingMode {
         } else {
             self.walk_speed
         };
-        let intent = Vec3::new(input.move_intent.x, 0.0, input.move_intent.z);
-        let desired = if intent.length_squared() > 1.0 {
-            intent.normalize() * max_spd
-        } else {
-            intent * max_spd
-        };
-        let cur_h = Vec3::new(state.velocity.x, 0.0, state.velocity.z);
+        let intent = input.move_intent.with_y(0.).clamp_length_max(1.0);
+        let desired = intent * max_spd;
+        let cur_h = state.velocity.with_y(0.);
         let blended = cur_h.lerp(desired, (self.accel * ctx.dt).min(1.0));
         ProposedMove {
-            linear_velocity: Vec3::new(blended.x, 0.0, blended.z),
+            linear_velocity: blended.with_y(0.),
             delta_yaw: 0.0,
         }
     }

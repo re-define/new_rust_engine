@@ -111,11 +111,7 @@ impl EngineRuntime {
         // per contiguous run, preserving selection order and all per-actor slots.
         for group in anim.inputs.chunk_by(same_skeleton) {
             let skeleton = group[0].skeleton;
-            let bank = self
-                .locomotion_sets
-                .get(&skeleton)
-                .map(|s| &s.0)
-                .or(self.motion_bank.as_ref());
+            let bank = self.locomotion_sets.get(&skeleton).map(|s| &s.0);
             anim.rigs.ensure(&self.assets, skeleton, bank);
             let rig = anim.rigs.entries.get(&skeleton);
             for input in group {
@@ -131,7 +127,7 @@ impl EngineRuntime {
             &mut self.world,
             &self.assets,
             &self.agent_ids,
-            self.shared_skeleton.map(|s| s.id),
+            None,
             &mut anim.rigs.entries,
         )?;
         // Keep both foliage palettes at fixed offsets before character data.

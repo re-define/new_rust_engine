@@ -21,7 +21,7 @@ fn axis_weights(src: u32, i: u32) -> [f32; 3] {
     }
 }
 
-pub(super) type Chain = Vec<(u32, u32, Vec<u8>)>;
+type Chain = Vec<(u32, u32, Vec<u8>)>;
 
 struct Filter {
     srgb: Option<[f32; 256]>,

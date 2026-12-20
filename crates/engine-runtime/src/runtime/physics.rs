@@ -1,5 +1,5 @@
 use super::*;
-use engine_physics::{PhysicsStamp, QueryView, QueryWorld};
+use engine_physics::{PhysicsStamp, QueryWorld};
 
 pub use engine_core::time::QueryStamp;
 
@@ -7,16 +7,9 @@ pub use engine_core::time::QueryStamp;
 /// tree across a write boundary. Only the scoped controller jobs hold an Arc.
 #[derive(Default)]
 pub struct SceneQueries {
-    source: Option<QueryStamp>,
     pub(super) spatial: Arc<QueryWorld>,
 }
 impl SceneQueries {
-    pub fn stamp(&self) -> Option<QueryStamp> {
-        self.source
-    }
-    pub fn spatial(&self) -> QueryView<'_> {
-        self.spatial.view()
-    }
     fn writer(&mut self) -> &mut QueryWorld {
         Arc::get_mut(&mut self.spatial).expect("controller jobs must join before query edits")
     }
@@ -180,11 +173,10 @@ impl EngineRuntime {
             .writer()
             .sync_inputs(&frame.physics, time.steps.count);
         frame.query_cursor = QueryCursor::end(&frame.physics);
-        queries.source = Some(QueryStamp {
+        frame.query_stamp = Some(QueryStamp {
             frame_id: time.frame_id,
             steps: time.steps,
         });
-        frame.query_stamp = queries.source;
         Ok(())
     }
 
@@ -202,8 +194,7 @@ impl EngineRuntime {
             );
         Ok(())
     }
-    pub(super) fn writeback_physics(&mut self, frame: &mut Frame<'_>) -> Result<()> {
-        let phys_in = &mut frame.physics;
+    pub(super) fn writeback_physics(&mut self, _frame: &mut Frame<'_>) -> Result<()> {
         self.extraction_cache.display.clear();
         for (i, &(entity, pos, rot, _)) in self
             .last_physics_output
@@ -212,18 +203,8 @@ impl EngineRuntime {
             .enumerate()
         {
             let pose = self.last_physics_output.display_pose(i);
-            if let Some(reset_pos) = self
-                .respawn_policy
-                .as_ref()
-                .and_then(|policy| policy(entity, pos))
-            {
-                self.extraction_cache.invalidate_motion(entity);
-                phys_in.teleports.push((entity, reset_pos));
-                self.world.set_world_transform(entity, reset_pos, rot, None);
-            } else {
-                self.extraction_cache.display.insert(entity, pose);
-                self.world.set_world_transform(entity, pos, rot, None);
-            }
+            self.extraction_cache.display.insert(entity, pose);
+            self.world.set_world_transform(entity, pos, rot, None);
         }
 
         Ok(())
@@ -243,23 +224,6 @@ impl EngineRuntime {
             &self.last_physics_output,
             phys_in,
         );
-        let alpha = frame.ctx.time.steps.alpha;
-        for (entity, motor) in self.world.query::<RotationMotor>() {
-            let active = self
-                .world
-                .get_row(entity)
-                .is_some_and(|row| row.tags.contains(EntityTags::PHYSICS_ACTIVE));
-            if active {
-                self.extraction_cache
-                    .display
-                    .insert(entity, (motor.center, motor.display_rotation(alpha)));
-                if motor.is_kinematic_physics {
-                    phys_in
-                        .pose_targets
-                        .push((entity, motor.center, motor.rotation()));
-                }
-            }
-        }
         Ok(())
     }
     pub(super) fn submit_physics(&mut self, frame: &mut Frame<'_>) -> Result<()> {

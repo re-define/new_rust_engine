@@ -40,7 +40,7 @@ fn triangles(bytes: &[u8], size: usize) -> Option<Range<usize>> {
             range = start..next;
         }
         if off == h.meshlets_off
-            && start + h.cluster_count as usize * size_of::<super::GpuMeshlet>() > next
+            && start + h.cluster_count as usize * size_of::<crate::dag_bvh::GpuMeshlet>() > next
         {
             return None;
         }

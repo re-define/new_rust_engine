@@ -117,12 +117,14 @@ impl MotionMatchingTrait {
             let hit = tree.query_filtered(
                 &query,
                 &bank.features,
-                current,
-                bias,
-                style,
-                &bank.valid_runway,
-                &inst.reselect_history,
-                exclude_near,
+                &crate::KdQueryFilter {
+                    current_sample: current,
+                    continuing_bias: bias,
+                    allowed_range: style,
+                    valid_runway: &bank.valid_runway,
+                    reselect_history: &inst.reselect_history,
+                    exclude_near,
+                },
             );
             inst.decision.search = hit.map_or(SearchOutcome::NoMatch, SearchOutcome::Candidate);
             return hit.map_or(current, |h| h.sample_index);
@@ -403,25 +405,13 @@ pub(crate) fn sample_pose(
     let pb = &bank.poses[b];
     // Swap left/right sources during sampling. Reflection across the YZ
     // plane negates hip X and the Y/Z components of each quaternion.
-    pose.hip = pa.hip.lerp(pb.hip, t);
+    pose.hip = crate::MirrorBoneTable::mirror_hip(pa.hip.lerp(pb.hip, t), mirrored);
     for (i, dst) in pose.rotations.iter_mut().enumerate() {
-        let src = if mirrored {
-            bank.mirror_table.paired_bone.get(i).copied().unwrap_or(i)
-        } else {
-            i
-        };
+        let src = bank.mirror_table.source_bone(i, mirrored);
         let (Some(a), Some(b)) = (pa.rotations.get(src), pb.rotations.get(src)) else {
             continue;
         };
-        let q = a.slerp(*b, t);
-        *dst = if mirrored {
-            Quat::from_xyzw(q.x, -q.y, -q.z, q.w).normalize()
-        } else {
-            q
-        };
-    }
-    if mirrored {
-        pose.hip.x = -pose.hip.x;
+        *dst = crate::MirrorBoneTable::mirror_rotation(a.slerp(*b, t), mirrored);
     }
 }
 
@@ -479,28 +469,6 @@ impl InertializationTrait {
         let effective_fps = bank.fps.max(1.0) * inst.playback_speed.clamp(0.45, 1.85);
         let d = self.default_duration_s.clamp(0.08, 0.45);
         let mirrored = inst.mirrored;
-
-        let sample_rot = |pose: &crate::MotionPose, i: usize| -> Quat {
-            let src = if mirrored {
-                bank.mirror_table.paired_bone.get(i).copied().unwrap_or(i)
-            } else {
-                i
-            };
-            let q = pose.rotations.get(src).copied().unwrap_or(Quat::IDENTITY);
-            if mirrored {
-                Quat::from_xyzw(q.x, -q.y, -q.z, q.w).normalize()
-            } else {
-                q
-            }
-        };
-        let sample_hip = |pose: &crate::MotionPose| -> Vec3 {
-            if mirrored {
-                Vec3::new(-pose.hip.x, pose.hip.y, pose.hip.z)
-            } else {
-                pose.hip
-            }
-        };
-
         let n = inst
             .current_pose
             .rotations
@@ -511,8 +479,12 @@ impl InertializationTrait {
             inst.hermite_rot_v0.resize(n, Vec3::ZERO);
         }
         for i in 0..n {
-            let dst_q = sample_rot(target_pose, i);
-            let dst_next_q = sample_rot(target_next, i);
+            let dst_q = bank
+                .mirror_table
+                .sample_rotation(&target_pose.rotations, i, mirrored);
+            let dst_next_q = bank
+                .mirror_table
+                .sample_rotation(&target_next.rotations, i, mirrored);
             let x0 = quat_delta_axis_angle(inst.current_pose.rotations[i], dst_q);
             let src_vel =
                 quat_delta_axis_angle(inst.current_pose.rotations[i], inst.prev_pose.rotations[i])
@@ -523,8 +495,8 @@ impl InertializationTrait {
             inst.hermite_rot_x0[i] = x0;
             inst.hermite_rot_v0[i] = rel_v;
         }
-        let target_hip = sample_hip(target_pose);
-        let target_next_hip = sample_hip(target_next);
+        let target_hip = crate::MirrorBoneTable::mirror_hip(target_pose.hip, mirrored);
+        let target_next_hip = crate::MirrorBoneTable::mirror_hip(target_next.hip, mirrored);
         let hip_x0 = inst.current_pose.hip - target_hip;
         let hip_src_v = (inst.current_pose.hip - inst.prev_pose.hip) * inv_dt;
         let hip_dst_v = (target_next_hip - target_hip) * effective_fps;

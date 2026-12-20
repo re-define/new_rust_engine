@@ -510,61 +510,16 @@ pub fn generate_bark_pbr_textures(
         }
     }
 
-    let mut alb = vec![0u8; s * s * 4];
-    let mut nrm = vec![0u8; s * s * 4];
-    let mut orm = vec![0u8; s * s * 4];
-    for y in 0..s {
-        for x in 0..s {
-            let h = hmap[y * s + x];
-            let hl = hmap[y * s + (x + s - 1) % s];
-            let hr = hmap[y * s + (x + 1) % s];
-            let hu = hmap[((y + s - 1) % s) * s + x];
-            let hd = hmap[((y + 1) % s) * s + x];
-            let n = Vec3::new((hl - hr) * 3.2, (hu - hd) * 3.2, 1.0).normalize();
-
-            let i = (y * s + x) * 4;
-            // Dark weathered conifer bark crevices -> warm reddish-brown outer scales (true sRGB)
-            alb[i] = engine_assets::linear_to_srgb_u8(0.16 + 0.24 * h);
-            alb[i + 1] = engine_assets::linear_to_srgb_u8(0.11 + 0.17 * h);
-            alb[i + 2] = engine_assets::linear_to_srgb_u8(0.08 + 0.11 * h);
-            alb[i + 3] = 255;
-
-            nrm[i] = ((n.x * 0.5 + 0.5) * 255.0).clamp(0.0, 255.0) as u8;
-            nrm[i + 1] = ((n.y * 0.5 + 0.5) * 255.0).clamp(0.0, 255.0) as u8;
-            nrm[i + 2] = ((n.z * 0.5 + 0.5) * 255.0).clamp(0.0, 255.0) as u8;
-            nrm[i + 3] = 255;
-
-            let ao = (0.45 + 0.55 * h).clamp(0.0, 1.0);
-            let rough = (0.94 - 0.14 * h).clamp(0.0, 1.0);
-            orm[i] = (ao * 255.0) as u8;
-            orm[i + 1] = (rough * 255.0) as u8;
-            orm[i + 2] = 0;
-            orm[i + 3] = 255;
+    let bark_prefix = format!("{prefix}_bark");
+    crate::pbr::synthesize_heightmap_pbr(&bark_prefix, s, &hmap, 3.2, |h, _| {
+        // Dark weathered conifer bark crevices -> warm reddish-brown outer scales (true sRGB)
+        crate::pbr::PbrSample {
+            linear_albedo: Vec3::new(0.16 + 0.24 * h, 0.11 + 0.17 * h, 0.08 + 0.11 * h),
+            ao: (0.45 + 0.55 * h).clamp(0.0, 1.0),
+            roughness: (0.94 - 0.14 * h).clamp(0.0, 1.0),
+            metallic_u8: 0,
         }
-    }
-    (
-        TextureAsset {
-            name: format!("{prefix}_bark_alb"),
-            width: s as u32,
-            height: s as u32,
-            srgb: true,
-            rgba8: alb,
-        },
-        TextureAsset {
-            name: format!("{prefix}_bark_nor"),
-            width: s as u32,
-            height: s as u32,
-            srgb: false,
-            rgba8: nrm,
-        },
-        TextureAsset {
-            name: format!("{prefix}_bark_orm"),
-            width: s as u32,
-            height: s as u32,
-            srgb: false,
-            rgba8: orm,
-        },
-    )
+    })
 }
 
 /// Generate a UE 5.7-style modular **Nanite Assembly** conifer (1 unique trunk + 3 reusable 3D branch

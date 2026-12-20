@@ -1,13 +1,8 @@
-use crate::convert::{
-    from_vk_color_space, from_vk_extent2d, from_vk_format, from_vk_present_mode, vk_color_space,
-    vk_format, vk_present_mode,
-};
+use crate::convert::{from_vk_extent2d, vk_color_space, vk_format, vk_present_mode};
 use crate::device::VulkanDevice;
 use anyhow::{Context, Result, bail};
 use ash::vk;
-use engine_rhi::{
-    AcquireStatus, Extent2D, Format, PresentMode, SurfaceColorSpace, SwapchainConfig,
-};
+use engine_rhi::{AcquireStatus, Extent2D, SwapchainConfig};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::sync::Arc;
 
@@ -20,9 +15,6 @@ pub struct VulkanSwapchain {
     pub(crate) surface: vk::SurfaceKHR,
     pub(crate) swapchain: vk::SwapchainKHR,
     pub config: SwapchainConfig,
-    pub format: Format,
-    pub color_space: SurfaceColorSpace,
-    pub present_mode: PresentMode,
     pub extent: Extent2D,
     pub(crate) vk_images: Vec<vk::Image>,
 }
@@ -141,9 +133,6 @@ impl VulkanSwapchain {
             surface,
             swapchain: vk::SwapchainKHR::null(),
             config,
-            format: Format::B8G8R8A8Unorm,
-            color_space: SurfaceColorSpace::SrgbNonlinear,
-            present_mode: PresentMode::Fifo,
             extent: Extent2D {
                 width: extent[0].max(1),
                 height: extent[1].max(1),
@@ -204,14 +193,7 @@ impl VulkanSwapchain {
         &mut self,
         desired_extent: [u32; 2],
         old: vk::SwapchainKHR,
-    ) -> Result<
-        Option<(
-            vk::SwapchainKHR,
-            vk::SurfaceFormatKHR,
-            vk::PresentModeKHR,
-            vk::Extent2D,
-        )>,
-    > {
+    ) -> Result<Option<(vk::SwapchainKHR, vk::Extent2D)>> {
         let caps = unsafe {
             self.surface_loader
                 .get_physical_device_surface_capabilities(self.device.physical_device, self.surface)
@@ -269,7 +251,7 @@ impl VulkanSwapchain {
 
         let swapchain = unsafe { self.swapchain_loader.create_swapchain(&info, None) }
             .context("create VkSwapchainKHR")?;
-        Ok(Some((swapchain, chosen, present_mode, extent)))
+        Ok(Some((swapchain, extent)))
     }
 
     pub fn recreate(&mut self, desired_extent: [u32; 2]) -> Result<bool> {
@@ -289,38 +271,25 @@ impl VulkanSwapchain {
         // mid-drag during a live resize!
         self.swapchain = vk::SwapchainKHR::null();
 
-        let created = match self.try_create_swapchain(desired_extent, old) {
-            Ok(Some(res)) => {
-                if old != vk::SwapchainKHR::null() {
-                    unsafe { self.swapchain_loader.destroy_swapchain(old, None) };
-                }
-                Some(res)
-            }
-            Ok(None) => {
-                if old != vk::SwapchainKHR::null() {
-                    unsafe { self.swapchain_loader.destroy_swapchain(old, None) };
-                }
-                None
-            }
+        let result = self.try_create_swapchain(desired_extent, old);
+        if old != vk::SwapchainKHR::null() {
+            unsafe { self.swapchain_loader.destroy_swapchain(old, None) };
+        }
+        let created = match result {
+            Ok(res) => res,
             Err(_) => {
-                // `old` is now retired; destroy it cleanly and retry once with fresh surface caps
-                if old != vk::SwapchainKHR::null() {
-                    unsafe { self.swapchain_loader.destroy_swapchain(old, None) };
-                }
+                // `old` is now retired and destroyed; retry once with fresh surface caps
                 self.try_create_swapchain(desired_extent, vk::SwapchainKHR::null())?
             }
         };
 
-        let Some((swapchain, chosen, present_mode, extent)) = created else {
+        let Some((swapchain, extent)) = created else {
             return Ok(false);
         };
 
         let vk_images = unsafe { self.swapchain_loader.get_swapchain_images(swapchain) }?;
 
         self.swapchain = swapchain;
-        self.format = from_vk_format(chosen.format);
-        self.color_space = from_vk_color_space(chosen.color_space);
-        self.present_mode = from_vk_present_mode(present_mode);
         self.extent = from_vk_extent2d(extent);
         self.vk_images = vk_images;
         Ok(true)

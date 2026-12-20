@@ -24,7 +24,6 @@ pub(crate) struct RigConsumers {
 
 #[derive(Default)]
 struct Demand {
-    complete: bool,
     actors: HashSet<EntityId>,
     full_actors: HashSet<EntityId>,
     meshes: HashSet<AssetId>,
@@ -94,9 +93,7 @@ impl RigConsumers {
             || self.source != world.world_id()
             || self.fallback != fallback
             || world.query_added::<AgentActivity>(tick).next().is_some()
-            || world
-                .removed_since::<AgentActivity>(tick)
-                .is_none_or(|mut r| r.next().is_some())
+            || world.has_removed_since::<AgentActivity>(tick)
             || changed::<SkeletonComponent>(world, tick, actor_part)
             || changed::<SkinComponent>(world, tick, |_| true)
             || changed::<MeshComponent>(world, tick, actor_part)
@@ -172,7 +169,7 @@ impl RigConsumers {
     ) -> Option<Vec<usize>> {
         let all_full =
             !set.actors.is_empty() && set.actors.iter().all(|a| set.full_actors.contains(a));
-        if set.complete || all_full || set.meshes.is_empty() {
+        if all_full || set.meshes.is_empty() {
             return None;
         }
         let mut required = set.sockets.clone();

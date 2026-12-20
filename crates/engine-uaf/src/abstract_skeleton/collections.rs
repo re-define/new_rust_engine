@@ -119,14 +119,6 @@ impl AbstractSkeletonLabelCollection {
         Ok(guid)
     }
 
-    pub fn labels(&self) -> &[AbstractLabel] {
-        &self.labels
-    }
-
-    pub fn has_label_guid(&self, guid: LabelGuid) -> bool {
-        self.by_guid.contains_key(&guid)
-    }
-
     pub fn has_label_name(&self, name: &str) -> bool {
         self.by_name.contains_key(name)
     }
@@ -145,35 +137,6 @@ impl AbstractSkeletonLabelCollection {
         self.by_guid
             .get(&guid)
             .map(|&i| self.labels[i].attribute_type)
-    }
-
-    pub fn reference(&self, collection: &Arc<Self>, name: &str) -> Option<LabelReference> {
-        let guid = self.find_label_guid(name)?;
-        Some(LabelReference {
-            collection: collection.clone(),
-            guid,
-        })
-    }
-}
-
-/// Stable reference to one label inside a collection (`FUAFLabelReference`).
-#[derive(Clone, Debug)]
-pub struct LabelReference {
-    pub collection: Arc<AbstractSkeletonLabelCollection>,
-    pub guid: LabelGuid,
-}
-
-impl LabelReference {
-    pub fn find_name(&self) -> Option<&str> {
-        self.collection.find_label_name(self.guid)
-    }
-
-    pub fn find_type(&self) -> Option<AttributeType> {
-        self.collection.find_label_type(self.guid)
-    }
-
-    pub fn is_valid(&self) -> bool {
-        self.guid.is_valid() && self.collection.has_label_guid(self.guid)
     }
 }
 
@@ -248,16 +211,8 @@ impl AbstractSkeletonSetCollection {
         self.by_name.contains_key(name)
     }
 
-    pub fn has_set_guid(&self, guid: SetGuid) -> bool {
-        self.by_guid.contains_key(&guid)
-    }
-
     pub fn find_set(&self, guid: SetGuid) -> Option<&AbstractSet> {
         self.by_guid.get(&guid).map(|&i| &self.sets[i])
-    }
-
-    pub fn find_set_name(&self, guid: SetGuid) -> Option<&str> {
-        self.find_set(guid).map(|s| s.name.as_ref())
     }
 
     pub fn find_set_guid(&self, name: &str) -> Option<SetGuid> {
@@ -274,38 +229,5 @@ impl AbstractSkeletonSetCollection {
             cursor = self.find_set(parent).and_then(|s| s.parent_guid);
         }
         false
-    }
-
-    pub fn is_sibling_of(&self, a: SetGuid, b: SetGuid) -> bool {
-        a != b
-            && match (self.find_set(a), self.find_set(b)) {
-                (Some(sa), Some(sb)) => sa.parent_guid == sb.parent_guid,
-                _ => false,
-            }
-    }
-
-    pub fn reference(&self, collection: &Arc<Self>, name: &str) -> Option<SetReference> {
-        let guid = self.find_set_guid(name)?;
-        Some(SetReference {
-            collection: collection.clone(),
-            guid,
-        })
-    }
-}
-
-/// Stable reference to one set inside a collection (`FUAFSetReference`).
-#[derive(Clone, Debug)]
-pub struct SetReference {
-    pub collection: Arc<AbstractSkeletonSetCollection>,
-    pub guid: SetGuid,
-}
-
-impl SetReference {
-    pub fn find_name(&self) -> Option<&str> {
-        self.collection.find_set_name(self.guid)
-    }
-
-    pub fn is_valid(&self) -> bool {
-        self.guid.is_valid() && self.collection.has_set_guid(self.guid)
     }
 }

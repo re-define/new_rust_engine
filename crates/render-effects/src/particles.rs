@@ -5,16 +5,16 @@ use engine_render_core::{ComputeBuffer, ParticleMode, PcgMode};
 
 /// World-space float3 position and a u32 seed per point (16 bytes).
 #[derive(Clone, Copy)]
-pub struct PcgPoints {
-    pub buffer: ComputeBuffer,
-    pub count: u32,
+pub(crate) struct PcgPoints {
+    pub(crate) buffer: ComputeBuffer,
+    pub(crate) count: u32,
 }
 
-pub struct WorldScatter;
+pub(crate) struct WorldScatter;
 /// Packed energy accumulation, one u32 per render pixel.
 #[derive(Clone, Copy)]
-pub struct ParticleEnergy(pub ComputeBuffer);
-pub enum ParticleStage {
+pub(crate) struct ParticleEnergy(pub(crate) ComputeBuffer);
+pub(crate) enum ParticleStage {
     Clear,
     Splat,
     Composite,

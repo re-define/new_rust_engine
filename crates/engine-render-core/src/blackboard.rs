@@ -48,7 +48,6 @@ pub struct RenderBlackboard {
     pub taa_history_prev: RdgImageId,
     pub taa_history_next: RdgImageId,
     pub ldr_output: RdgImageId,
-    named_transients: HashMap<&'static str, RdgImageId>,
     custom: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
 }
 
@@ -64,7 +63,6 @@ impl RenderBlackboard {
         let pong = 1 - ping;
 
         let mut transient_ids = Vec::with_capacity(t.transient.items.len());
-        let mut named_transients = HashMap::with_capacity(t.transient.items.len());
         for item in &t.transient.items {
             let id = rdg.register_aliased_image(
                 item.as_rdg_resource(),
@@ -72,7 +70,6 @@ impl RenderBlackboard {
                 item.region,
             );
             rdg.name_image(id, item.name);
-            named_transients.insert(item.name, id);
             transient_ids.push(id);
         }
         let tr = |which: BuiltInTransient| transient_ids[which.index()];
@@ -126,14 +123,8 @@ impl RenderBlackboard {
                 ImageLayout::Undefined,
             ),
             ldr_output: tr(BuiltInTransient::LdrOutput),
-            named_transients,
             custom: HashMap::new(),
         }
-    }
-
-    /// Look up any built-in or plugin-declared transient image registered on `RenderSystemGraph`.
-    pub fn transient_image(&self, name: &str) -> Option<RdgImageId> {
-        self.named_transients.get(name).copied()
     }
 
     pub fn insert_custom<T: Send + Sync + 'static>(&mut self, val: T) {

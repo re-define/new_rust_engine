@@ -35,7 +35,7 @@ impl Samples {
         format!(
             "{:.4} / {:.4} / {:.4} ms ({n}/{})",
             self.mean(),
-            self.values[(95 * n).div_ceil(100) - 1],
+            self.values[crate::p95_index(n)],
             self.values[n - 1],
             self.count
         )
@@ -65,9 +65,7 @@ fn ms(value: Option<f64>) -> String {
 }
 
 pub(super) fn csv_writer(path: &Path) -> Result<BufWriter<File>> {
-    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
+    crate::ensure_parent_dir(path)?;
     Ok(BufWriter::with_capacity(
         256 * 1024,
         File::create(path).with_context(|| format!("create report CSV {}", path.display()))?,

@@ -433,7 +433,6 @@ impl Drop for AllocatedTransient {
 pub struct TransientTargetPool {
     pub topology_hash: u64,
     pub items: Vec<AllocatedTransient>,
-    pub name_to_index: HashMap<&'static str, usize>,
     pub physical_bytes: u64,
     pub unaliased_bytes: u64,
     pub saved_bytes: u64,
@@ -509,7 +508,6 @@ impl TransientTargetPool {
         // 4. Create optional per-mip views and register bindless slots.
         let ro = ImageLayout::ShaderReadOnlyOptimal;
         let mut items = Vec::with_capacity(descs.len());
-        let mut name_to_index = HashMap::with_capacity(descs.len());
         for (idx, desc) in descs.iter().enumerate() {
             let image = bound_images[idx]
                 .take()
@@ -535,7 +533,6 @@ impl TransientTargetPool {
                     bindless.register_storage_image(image.view),
                 )
             };
-            name_to_index.insert(desc.name, idx);
             items.push(AllocatedTransient {
                 name: desc.name,
                 image,
@@ -551,7 +548,6 @@ impl TransientTargetPool {
         Ok(Self {
             topology_hash: plan.map_or(0, |p| p.topology_hash),
             items,
-            name_to_index,
             physical_bytes: actual_physical,
             unaliased_bytes: actual_unaliased,
             saved_bytes: actual_unaliased.saturating_sub(actual_physical),
@@ -562,11 +558,6 @@ impl TransientTargetPool {
     #[inline]
     pub fn get(&self, index: usize) -> &AllocatedTransient {
         &self.items[index]
-    }
-
-    #[inline]
-    pub fn by_name(&self, name: &str) -> Option<&AllocatedTransient> {
-        self.name_to_index.get(name).map(|&i| &self.items[i])
     }
 
     /// Safely retire this pool's bindless slots and GPU images once `retire_timeline` completes.

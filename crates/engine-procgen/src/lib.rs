@@ -14,6 +14,7 @@ pub mod biome;
 pub mod foliage;
 pub mod geology;
 pub mod higen;
+mod pbr;
 mod rng;
 
 pub use baker::{BakedVirtualGeometry, bake_cluster_lod_and_voxels};

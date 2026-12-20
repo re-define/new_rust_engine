@@ -17,11 +17,11 @@ use engine_rhi::{
     LoadOp, Offset2D, PipelineHandle, Rect2D, StoreOp,
 };
 use push::*;
-pub use schedule::{VisibilityStage, add_visibility_systems};
+pub use schedule::add_visibility_systems;
 
 /// A visibility phase determines all draw lists, offsets and the bit encoded into Vis64.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Phase {
+pub(crate) enum Phase {
     Main,
     Recovery,
 }

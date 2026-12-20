@@ -147,9 +147,6 @@ impl PoseHistory {
         }
         self.pending_curves.clear();
     }
-    pub fn stage(&self) -> PoseStage {
-        self.stage
-    }
     /// A gameplay or diagnostic reader may raise the graph's minimum. The
     /// request persists across graph changes until released with Disabled.
     pub fn request(&mut self, scope: HistoryScope) {

@@ -1,13 +1,9 @@
 //! 120-frame live performance timeline (GT / RT / RHI / GPU waveform), hitch detector
 //! (`frame_ms > 2x avg`), RDG transient memory aliasing bar, and Sync2 barrier folding readout.
 
-use super::StudioView;
+use super::{StudioView, mib};
 use engine_telemetry::FrameTimelineHistory;
 use gpui::{IntoElement, div, prelude::*, px, rgb};
-
-fn mib(bytes: u64) -> f64 {
-    bytes as f64 / (1024.0 * 1024.0)
-}
 
 impl StudioView {
     pub(super) fn render_timeline_panel(&self) -> impl IntoElement {

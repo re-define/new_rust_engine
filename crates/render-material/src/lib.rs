@@ -9,7 +9,8 @@ use engine_render_core::{
     RenderBlackboard, RenderContext, RenderSystem,
 };
 use engine_render_core::{RdgBufferId, RenderSystemGraph, SystemSpec as S};
-pub use pipelines::MaterialPipelines;
+use engine_rhi::PipelineHandle;
+use pipelines::MaterialPipelines;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -48,7 +49,7 @@ const _: () = assert!(std::mem::size_of::<MaterialReservePush>() == 16);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
-pub struct MaterialResolvePush {
+struct MaterialResolvePush {
     vis_frame_bda: u64,
     width: u32,
     height: u32,
@@ -76,125 +77,67 @@ impl MaterialBinId {
     pub const PBR_EXTENDED: Self = Self(engine_render_core::layout::MATERIAL_PBR_EXTENDED);
 }
 
-/// Callback building the indirect compute command for a registered material bin.
-pub type MaterialBinCommandBuilder =
-    fn(&RenderContext, &MaterialResolvePush, DispatchSize) -> Result<GpuCommand>;
-
 /// Registration record describing a single pixel-bin shading pass.
 #[derive(Clone, Copy)]
 pub struct MaterialBinDesc {
     pub id: MaterialBinId,
     pub name: &'static str,
-    pub build_command: MaterialBinCommandBuilder,
+    pipeline: fn(&MaterialPipelines) -> PipelineHandle,
 }
 
-/// Dynamic registry of pixel-bin shading passes consumed by [`add_material_systems_with`].
+impl MaterialBinDesc {
+    const fn new(
+        id: MaterialBinId,
+        name: &'static str,
+        pipeline: fn(&MaterialPipelines) -> PipelineHandle,
+    ) -> Self {
+        Self { id, name, pipeline }
+    }
+
+    fn build_command(
+        self,
+        pipes: &MaterialPipelines,
+        pc: &MaterialResolvePush,
+        size: DispatchSize,
+    ) -> GpuCommand {
+        size.command((self.pipeline)(pipes), pc, false)
+    }
+}
+
+/// Registry of pixel-bin shading passes consumed by [`add_material_systems_with`].
 #[derive(Clone)]
 pub struct MaterialPassRegistry {
     bins: Vec<MaterialBinDesc>,
 }
 
-impl Default for MaterialPassRegistry {
-    fn default() -> Self {
-        Self::builtin()
-    }
-}
-
 impl MaterialPassRegistry {
-    pub fn empty() -> Self {
-        Self { bins: Vec::new() }
-    }
-
     pub fn builtin() -> Self {
         Self {
             bins: vec![
-                MaterialBinDesc {
-                    id: MaterialBinId::PBR,
-                    name: "MaterialShadeBin_Pbr",
-                    build_command: |env, pc, size| {
-                        Ok(size.command(
-                            MaterialPipelines::get(env)?.material_resolve_pbr,
-                            pc,
-                            false,
-                        ))
-                    },
-                },
-                MaterialBinDesc {
-                    id: MaterialBinId::TOON,
-                    name: "MaterialShadeBin_Toon",
-                    build_command: |env, pc, size| {
-                        Ok(size.command(
-                            MaterialPipelines::get(env)?.material_resolve_toon,
-                            pc,
-                            false,
-                        ))
-                    },
-                },
-                MaterialBinDesc {
-                    id: MaterialBinId::FOLIAGE,
-                    name: "MaterialShadeBin_Foliage",
-                    build_command: |env, pc, size| {
-                        Ok(size.command(
-                            MaterialPipelines::get(env)?.material_resolve_foliage,
-                            pc,
-                            false,
-                        ))
-                    },
-                },
-                MaterialBinDesc {
-                    id: MaterialBinId::WATER,
-                    name: "MaterialShadeBin_Water",
-                    build_command: |env, pc, size| {
-                        Ok(size.command(
-                            MaterialPipelines::get(env)?.material_resolve_water,
-                            pc,
-                            false,
-                        ))
-                    },
-                },
-                MaterialBinDesc {
-                    id: MaterialBinId::EMITTER,
-                    name: "MaterialShadeBin_Emitter",
-                    build_command: |env, pc, size| {
-                        Ok(size.command(
-                            MaterialPipelines::get(env)?.material_resolve_emitter,
-                            pc,
-                            false,
-                        ))
-                    },
-                },
-                MaterialBinDesc {
-                    id: MaterialBinId::TERRAIN,
-                    name: "MaterialShadeBin_Terrain",
-                    build_command: |env, pc, size| {
-                        Ok(size.command(
-                            MaterialPipelines::get(env)?.material_resolve_terrain,
-                            pc,
-                            false,
-                        ))
-                    },
-                },
-                MaterialBinDesc {
-                    id: MaterialBinId::PBR_EXTENDED,
-                    name: "MaterialShadeBin_PbrExtended",
-                    build_command: |env, pc, size| {
-                        Ok(size.command(
-                            MaterialPipelines::get(env)?.material_resolve_pbr_extended,
-                            pc,
-                            false,
-                        ))
-                    },
-                },
+                MaterialBinDesc::new(MaterialBinId::PBR, "MaterialShadeBin_Pbr", |p| {
+                    p.material_resolve_pbr
+                }),
+                MaterialBinDesc::new(MaterialBinId::TOON, "MaterialShadeBin_Toon", |p| {
+                    p.material_resolve_toon
+                }),
+                MaterialBinDesc::new(MaterialBinId::FOLIAGE, "MaterialShadeBin_Foliage", |p| {
+                    p.material_resolve_foliage
+                }),
+                MaterialBinDesc::new(MaterialBinId::WATER, "MaterialShadeBin_Water", |p| {
+                    p.material_resolve_water
+                }),
+                MaterialBinDesc::new(MaterialBinId::EMITTER, "MaterialShadeBin_Emitter", |p| {
+                    p.material_resolve_emitter
+                }),
+                MaterialBinDesc::new(MaterialBinId::TERRAIN, "MaterialShadeBin_Terrain", |p| {
+                    p.material_resolve_terrain
+                }),
+                MaterialBinDesc::new(
+                    MaterialBinId::PBR_EXTENDED,
+                    "MaterialShadeBin_PbrExtended",
+                    |p| p.material_resolve_pbr_extended,
+                ),
             ],
-        }
-    }
-
-    /// Register or replace a material bin shading pass.
-    pub fn register(&mut self, desc: MaterialBinDesc) {
-        if let Some(slot) = self.bins.iter_mut().find(|b| b.id == desc.id) {
-            *slot = desc;
-        } else {
-            self.bins.push(desc);
         }
     }
 
@@ -204,7 +147,7 @@ impl MaterialPassRegistry {
 }
 
 #[derive(Clone, Copy)]
-pub enum MaterialStage {
+pub(crate) enum MaterialStage {
     Clear,
     Count,
     Reserve,
@@ -269,6 +212,13 @@ impl RenderSystem for MaterialStage {
         use RdgBufferUsage::*;
         let scene = env.gpu_scene;
         let fb = env.frame_buffers();
+        let meta = rdg.track_buffer(fb.mat_bin_meta_buf.handle);
+        if matches!(self, Clear) {
+            rdg.fill_buffer("ClearMatBinMetaBuf", meta, 0);
+            let feedback = rdg.track_buffer(fb.svt_feedback_buf.handle);
+            rdg.fill_buffer("ClearSvtFeedback", feedback, 0);
+            return Ok(());
+        }
         let t = &scene.targets;
         let p = MaterialPipelines::get(env)?;
         let (width, height) = (t.width, t.height);
@@ -276,7 +226,6 @@ impl RenderSystem for MaterialStage {
         let tiles = [tiles_x, height.div_ceil(8), 1];
         let vis_frame_bda = fb.vis_frame_buf.device_address;
         let max_shaded_pixels = width * height;
-        let meta = rdg.track_buffer(fb.mat_bin_meta_buf.handle);
         let mut images = Vec::new();
         let mut buffers = Vec::new();
         if matches!(self, Count | Shade(_)) {
@@ -308,12 +257,7 @@ impl RenderSystem for MaterialStage {
             buffers.extend(inputs.0.map(|id| (id, ComputeStorageRead)));
         }
         let (label, command) = match *self {
-            Clear => {
-                rdg.fill_buffer("ClearMatBinMetaBuf", meta, 0);
-                let feedback = rdg.track_buffer(fb.svt_feedback_buf.handle);
-                rdg.fill_buffer("ClearSvtFeedback", feedback, 0);
-                return Ok(());
-            }
+            Clear => unreachable!(),
             Count => {
                 let pipeline = if env.config.geometry.raster_audit {
                     buffers.push((
@@ -425,7 +369,7 @@ impl RenderSystem for MaterialStage {
                     args_buffer,
                     args_offset: (desc.id.0 as u64) * 16,
                 };
-                (desc.name, (desc.build_command)(env, &pc, size)?)
+                (desc.name, desc.build_command(&p, &pc, size))
             }
         };
         rdg.add_system(label, RdgQueue::Graphics, images, buffers, command, false);

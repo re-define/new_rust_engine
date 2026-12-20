@@ -6,6 +6,7 @@
 //! `VK_EXT_opacity_micromap`) are probed independently without gating standard KHR ray queries.
 
 use crate::convert::vk_buffer;
+use crate::device::has_extension;
 use crate::mega::AccelerationBuild;
 use crate::{BufferUsage, GpuBuffer, MemoryClass, MemoryLocation, VulkanDevice};
 use anyhow::{Context, Result, ensure};
@@ -16,12 +17,8 @@ use std::sync::Arc;
 const EXT_INVOCATION_REORDER_NV: &CStr = c"VK_NV_ray_tracing_invocation_reorder";
 const EXT_INVOCATION_REORDER_EXT: &CStr = c"VK_EXT_ray_tracing_invocation_reorder";
 const EXT_OPACITY_MICROMAP: &CStr = c"VK_EXT_opacity_micromap";
-
-fn has_ext(available: &[vk::ExtensionProperties], name: &CStr) -> bool {
-    available
-        .iter()
-        .any(|e| e.extension_name_as_c_str().is_ok_and(|s| s == name))
-}
+const STYPE_INVOCATION_REORDER_FEATURES_NV: i32 = 1_000_490_000;
+const STYPE_INVOCATION_REORDER_FEATURES_EXT: i32 = 1_000_581_000;
 
 #[repr(C)]
 struct InvocationReorderFeaturesProbe {
@@ -30,6 +27,21 @@ struct InvocationReorderFeaturesProbe {
     ray_tracing_invocation_reorder: u32,
 }
 unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for InvocationReorderFeaturesProbe {}
+
+fn query_invocation_reorder(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    s_type: i32,
+) -> bool {
+    let mut ser_probe = InvocationReorderFeaturesProbe {
+        s_type,
+        p_next: std::ptr::null_mut(),
+        ray_tracing_invocation_reorder: 0,
+    };
+    let mut ser_f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut ser_probe);
+    unsafe { instance.get_physical_device_features2(physical, &mut ser_f2) };
+    ser_probe.ray_tracing_invocation_reorder != 0
+}
 
 /// Feature probe for standard KHR ray tracing plus optional SER / RT pipeline / OMM queries.
 #[derive(Default)]
@@ -53,16 +65,16 @@ impl KhrRayTracingProbe {
             ash::khr::deferred_host_operations::NAME,
             ash::khr::ray_query::NAME,
         ];
-        if !required.iter().all(|&name| has_ext(available, name)) {
+        if !required.iter().all(|&name| has_extension(available, name)) {
             return Self::default();
         }
         let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
         let mut query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
         let mut rt_pipe = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
-        let has_rt_pipe_ext = has_ext(available, ash::khr::ray_tracing_pipeline::NAME);
-        let has_ser_ext = has_ext(available, EXT_INVOCATION_REORDER_EXT)
-            || has_ext(available, EXT_INVOCATION_REORDER_NV);
-        let has_omm_ext = has_ext(available, EXT_OPACITY_MICROMAP);
+        let has_rt_pipe_ext = has_extension(available, ash::khr::ray_tracing_pipeline::NAME);
+        let has_ser_ext = has_extension(available, EXT_INVOCATION_REORDER_EXT);
+        let has_ser_nv = has_extension(available, EXT_INVOCATION_REORDER_NV);
+        let has_omm_ext = has_extension(available, EXT_OPACITY_MICROMAP);
 
         let mut f = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut accel)
@@ -89,19 +101,15 @@ impl KhrRayTracingProbe {
             max_ray_recursion_depth = pipe_props.max_ray_recursion_depth;
         }
 
-        // Query SER feature flag safely when either EXT or NV extension is advertised.
-        let mut invocation_reorder = false;
-        if has_ser_ext {
-            // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV = 1000490000
-            let mut ser_probe = InvocationReorderFeaturesProbe {
-                s_type: 1_000_490_000,
-                p_next: std::ptr::null_mut(),
-                ray_tracing_invocation_reorder: 0,
-            };
-            let mut ser_f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut ser_probe);
-            unsafe { instance.get_physical_device_features2(physical, &mut ser_f2) };
-            invocation_reorder = ser_probe.ray_tracing_invocation_reorder != 0 || has_ser_ext;
-        }
+        // Query SER feature flag accurately using the matching EXT/NV structure type.
+        let invocation_reorder = (has_ser_ext
+            && query_invocation_reorder(instance, physical, STYPE_INVOCATION_REORDER_FEATURES_EXT))
+            || (has_ser_nv
+                && query_invocation_reorder(
+                    instance,
+                    physical,
+                    STYPE_INVOCATION_REORDER_FEATURES_NV,
+                ));
 
         Self {
             khr_rt_enabled: true,

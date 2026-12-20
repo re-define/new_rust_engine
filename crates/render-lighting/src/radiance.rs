@@ -98,11 +98,8 @@ struct Resources<const IRRADIANCE: bool> {
     scratch: ComputeBuffer,
 }
 
-pub type RadianceCache = ProbeUpdate<false>;
-pub type IrradianceCache = ProbeUpdate<true>;
-
 #[derive(Clone, Copy)]
-pub enum ProbeUpdate<const IRRADIANCE: bool> {
+pub(crate) enum ProbeUpdate<const IRRADIANCE: bool> {
     Begin,
     Mark,
     Rank,
@@ -157,7 +154,7 @@ impl FieldAtlas {
     // Integration reads radiance rays and writes the irradiance map.
     // Occlusion reads depth and writes moments and validity. Both address
     // the same per-page allocation, so declare each read/write explicitly.
-    pub fn finish(
+    pub(crate) fn finish(
         self,
         env: &RenderContext,
         rdg: &mut GpuSystemGraph,

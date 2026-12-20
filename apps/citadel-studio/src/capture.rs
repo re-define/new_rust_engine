@@ -12,6 +12,11 @@ use std::time::Instant;
 const QUIET: u32 = 8;
 const MAX_WARMUP: u32 = 304;
 
+/// Rec.709 relative luminance (`0..=255` scale) for an RGB/RGBA8 pixel slice.
+fn luma(rgba: &[u8]) -> f64 {
+    0.2126 * rgba[0] as f64 + 0.7152 * rgba[1] as f64 + 0.0722 * rgba[2] as f64
+}
+
 fn settled(stream: &engine_render_core::GpuStreamStats) -> bool {
     stream.geom_pages_uploaded_this_frame == 0
         && stream.geom_io_pending == 0
@@ -368,7 +373,7 @@ pub(super) fn run_video_capture(
         let mut dark_count = 0u64;
         let mut samples = 0u64;
         for px in rgba.chunks_exact(4).step_by(17) {
-            let y = 0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64;
+            let y = luma(px);
             luma_sum += y;
             if y < 64.0 {
                 dark_count += 1;
@@ -471,7 +476,7 @@ pub(super) fn run_video_capture(
     println!(
         "Saved {} ({:.2} MiB, {} frames @ {} fps) in {:.2}s",
         out_mp4.display(),
-        mp4_bytes as f64 / (1024.0 * 1024.0),
+        crate::mib(mp4_bytes as u64),
         encoded_frames,
         fps,
         wall_s

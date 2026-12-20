@@ -147,6 +147,14 @@ impl MoverComponent {
         self.custom_modes.insert(id, mode);
     }
 
+    pub(crate) fn enter_mode(&mut self, mode: ModeId) {
+        self.state.active_mode = mode;
+        self.state.mode_time = 0.0;
+        if !mode.is_traversal() {
+            self.state.traversal = None;
+        }
+    }
+
     /// Activate any built-in or registered custom `MovementMode`.
     pub fn set_active_mode(&mut self, id: ModeId) -> bool {
         let known = self.custom_modes.contains_key(&id)
@@ -159,11 +167,7 @@ impl MoverComponent {
                     | ModeId::SLIDING
             );
         if known {
-            self.state.active_mode = id;
-            self.state.mode_time = 0.0;
-            if !id.is_traversal() {
-                self.state.traversal = None;
-            }
+            self.enter_mode(id);
         }
         known
     }
@@ -374,28 +378,70 @@ impl MoverComponent {
             }
         }
         let input = &cmd;
-        if input.jump_pressed && matches!(self.state.active_mode, ModeId::WALKING | ModeId::FALLING)
-        {
-            // Walking off a ledge consumes the ground jump.
-            let used = if was_grounded {
-                0
-            } else {
-                self.state.jumps.max(1)
-            };
-            if used < self.max_jumps {
-                self.state.jumps = used + 1;
-                self.state.velocity.y = self.jump_speed;
-                self.state.grounded = false;
-                self.state.active_mode = ModeId::FALLING;
-                self.state.mode_time = 0.;
-                self.events.jump = self.state.jumps;
-            }
-        }
+        self.try_consume_jump(input, was_grounded);
+
         let traversal = self.state.traversal;
         let traversing = traversal.is_some();
         let traversal_phase = traversal.map_or(0., |path| {
             ((self.state.mode_time + dt) / path.duration_s).min(1.)
         });
+        let (proposed, graph_motion) = self.propose_move(input, sources, dt, traversing);
+        let step_start = (self.state.position, self.state.orientation);
+
+        let delta = self.sweep_and_slide(proposed.linear_velocity * dt, query, traversing);
+        self.state.position += delta.as_dvec3();
+        self.state.velocity = delta / dt;
+        self.resolve_ground_support(query, proposed.linear_velocity.y, dt, was_grounded);
+
+        if traversing {
+            // Include any support correction in the final accepted root delta.
+            self.events.traversal_root.translation +=
+                (self.state.position - step_start.0).as_vec3();
+            self.events.traversal_root.yaw_delta += proposed.delta_yaw;
+        }
+
+        let drive_facing = traversing || graph_motion.is_some_and(|(_, facing)| facing);
+        self.update_orientation(input, proposed.delta_yaw, drive_facing, dt);
+
+        self.record_step_report(
+            step_start,
+            (traversal, traversal_phase),
+            graph_motion,
+            input.warped_root_motion,
+            proposed.delta(dt),
+        );
+        self.evaluate_mode_transition(input, dt);
+        self.predict(input)
+    }
+
+    fn try_consume_jump(&mut self, input: &MoverInputCmd, was_grounded: bool) {
+        if !input.jump_pressed
+            || !matches!(self.state.active_mode, ModeId::WALKING | ModeId::FALLING)
+        {
+            return;
+        }
+        // Walking off a ledge consumes the ground jump.
+        let used = if was_grounded {
+            0
+        } else {
+            self.state.jumps.max(1)
+        };
+        if used < self.max_jumps {
+            self.state.jumps = used + 1;
+            self.state.velocity.y = self.jump_speed;
+            self.state.grounded = false;
+            self.enter_mode(ModeId::FALLING);
+            self.events.jump = self.state.jumps;
+        }
+    }
+
+    fn propose_move(
+        &mut self,
+        input: &MoverInputCmd,
+        sources: &mut MotionSources<'_>,
+        dt: f32,
+        traversing: bool,
+    ) -> (ProposedMove, Option<(RootMotionDelta, bool)>) {
         self.state.dashing = false;
         let move_ctx = MoveContext {
             dt,
@@ -450,59 +496,73 @@ impl MoverComponent {
                 graph_motion = proposed.apply_graph(motion, dt);
             }
         }
-        let initial_orientation = self.state.orientation;
+        (proposed, graph_motion)
+    }
 
-        // 3. Resolve only inward velocity. A second sweep prevents sliding
-        // through a corner. Keep a small gap above the supporting surface.
-        let mut delta = proposed.linear_velocity * dt;
-        if let Some(q) = query {
-            let mut origin = self.state.position
-                + DVec3::Y * f64::from(self.current_half_height() + self.capsule_radius + 0.01);
-            let mut remaining = delta;
-            delta = Vec3::ZERO;
-            for _ in 0..3 {
-                if remaining.length_squared() < 1e-10 {
-                    break;
-                }
-                let Some(hit) = q.sweep_capsule(
-                    origin,
-                    self.current_half_height(),
-                    self.capsule_radius,
-                    remaining,
-                    Some(self.entity),
-                ) else {
-                    delta += remaining;
-                    break;
+    /// Resolve only inward velocity. A second sweep prevents sliding
+    /// through a corner. Keep a small gap above the supporting surface.
+    fn sweep_and_slide(
+        &mut self,
+        initial_delta: Vec3,
+        query: Option<&dyn PhysicsSceneQuery>,
+        traversing: bool,
+    ) -> Vec3 {
+        let Some(q) = query else {
+            return initial_delta;
+        };
+        let mut origin = self.state.position
+            + DVec3::Y * f64::from(self.current_half_height() + self.capsule_radius + 0.01);
+        let mut remaining = initial_delta;
+        let mut delta = Vec3::ZERO;
+        for _ in 0..3 {
+            if remaining.length_squared() < 1e-10 {
+                break;
+            }
+            let Some(hit) = q.sweep_capsule(
+                origin,
+                self.current_half_height(),
+                self.capsule_radius,
+                remaining,
+                Some(self.entity),
+            ) else {
+                delta += remaining;
+                break;
+            };
+            let safe = remaining * (hit.toi - 0.001 / remaining.length()).clamp(0., 1.);
+            delta += safe;
+            origin += safe.as_dvec3();
+            remaining -= safe;
+            let inward = remaining.dot(hit.normal);
+            if inward >= -1e-6 {
+                // Touching or grazing a parallel surface: nudge slightly clear along its normal
+                // and continue sweeping so another obstacle further along `remaining` is never skipped.
+                let nudge = if safe.length_squared() < 1e-12 {
+                    0.002
+                } else {
+                    0.001
                 };
-                let safe = remaining * (hit.toi - 0.001 / remaining.length()).clamp(0., 1.);
-                delta += safe;
-                origin += safe.as_dvec3();
-                remaining -= safe;
-                let inward = remaining.dot(hit.normal);
-                if inward >= -1e-6 {
-                    // Touching or grazing a parallel surface: nudge slightly clear along its normal
-                    // and continue sweeping so another obstacle further along `remaining` is never skipped.
-                    let nudge = if safe.length_squared() < 1e-12 {
-                        0.002
-                    } else {
-                        0.001
-                    };
-                    origin += (hit.normal * nudge).as_dvec3();
-                    continue;
-                }
-                remaining -= hit.normal * inward;
-                if traversing && hit.normal.y < 0.65 {
-                    self.cancel_traversal();
-                    break;
-                }
+                origin += (hit.normal * nudge).as_dvec3();
+                continue;
+            }
+            remaining -= hit.normal * inward;
+            if traversing && hit.normal.y < 0.65 {
+                self.cancel_traversal();
+                break;
             }
         }
-        let step_start = self.state.position;
-        self.state.position += delta.as_dvec3();
-        self.state.velocity = delta / dt;
+        delta
+    }
+
+    fn resolve_ground_support(
+        &mut self,
+        query: Option<&dyn PhysicsSceneQuery>,
+        proposed_vy: f32,
+        dt: f32,
+        was_grounded: bool,
+    ) {
         self.state.grounded = false;
         self.state.support = None;
-        let can_snap = proposed.linear_velocity.y <= 0.01
+        let can_snap = proposed_vy <= 0.01
             && self
                 .state
                 .traversal
@@ -521,9 +581,7 @@ impl MoverComponent {
                     self.state.velocity += kick;
                     self.state.support = None;
                     self.state.grounded = false;
-                    self.state.active_mode = ModeId::FALLING;
-                    self.state.mode_time = 0.;
-                    self.state.traversal = None;
+                    self.enter_mode(ModeId::FALLING);
                     self.state.jumps = 1;
                     self.events.jump = 1;
                 }
@@ -536,41 +594,47 @@ impl MoverComponent {
         if self.state.grounded {
             if !was_grounded {
                 self.events.landed = true;
-                self.events.landing_speed = (-proposed.linear_velocity.y).max(0.);
+                self.events.landing_speed = (-proposed_vy).max(0.);
             }
             self.state.velocity.y = 0.;
             self.state.jumps = 0;
         }
+    }
 
-        if traversing {
-            // Include any support correction in the final accepted root delta.
-            self.events.traversal_root.translation += (self.state.position - step_start).as_vec3();
-            self.events.traversal_root.yaw_delta += proposed.delta_yaw;
-        }
-
-        // Smooth orientation toward explicit look_dir (preserves strafing & backward retreat) or movement velocity
-        if traversing
-            || graph_motion.is_some_and(|(_, facing)| facing)
-            || proposed.delta_yaw.abs() > 1e-5
-        {
+    /// Smooth orientation toward explicit `look_dir` (preserves strafing & backward retreat)
+    /// or horizontal movement velocity when not explicitly driven by animation/traversal.
+    fn update_orientation(
+        &mut self,
+        input: &MoverInputCmd,
+        delta_yaw: f32,
+        drive_facing: bool,
+        dt: f32,
+    ) {
+        if drive_facing || delta_yaw.abs() > 1e-5 {
             self.state.orientation =
-                (Quat::from_rotation_y(proposed.delta_yaw) * self.state.orientation).normalize();
-        } else {
-            let look_h = Vec3::new(input.look_dir.x, 0.0, input.look_dir.z);
-            let horiz = Vec3::new(self.state.velocity.x, 0.0, self.state.velocity.z);
-            let dir = if look_h.length_squared() > 0.01 {
-                look_h
-            } else {
-                horiz
-            };
-            if dir.length_squared() > 0.04 {
-                let target_yaw = dir.x.atan2(dir.z);
-                let target_q = Quat::from_rotation_y(target_yaw);
-                self.state.orientation =
-                    self.state.orientation.slerp(target_q, (dt * 10.0).min(1.0));
-            }
+                (Quat::from_rotation_y(delta_yaw) * self.state.orientation).normalize();
+            return;
         }
+        let look_h = input.look_dir.with_y(0.);
+        let dir = if look_h.length_squared() > 0.01 {
+            look_h
+        } else {
+            self.state.velocity.with_y(0.)
+        };
+        if dir.length_squared() > 0.04 {
+            let target_q = Quat::from_rotation_y(dir.x.atan2(dir.z));
+            self.state.orientation = self.state.orientation.slerp(target_q, (dt * 10.0).min(1.0));
+        }
+    }
 
+    fn record_step_report(
+        &mut self,
+        (step_start, initial_orientation): (DVec3, Quat),
+        (traversal, traversal_phase): (Option<TraversalPath>, f32),
+        graph_motion: Option<(RootMotionDelta, bool)>,
+        warped_root_motion: Option<RootMotionDelta>,
+        proposed: RootMotionDelta,
+    ) {
         let rotation = self.state.orientation * initial_orientation.inverse();
         let forward = rotation * Vec3::Z;
         let accepted = RootMotionDelta {
@@ -588,15 +652,14 @@ impl MoverComponent {
             sample: self.frame.player.current,
             traversal,
             traversal_phase,
-            animation: graph_motion
-                .map(|(delta, _)| delta)
-                .or(input.warped_root_motion),
-            proposed: proposed.delta(dt),
+            animation: graph_motion.map(|(delta, _)| delta).or(warped_root_motion),
+            proposed,
             accepted,
             support: self.state.support,
         });
+    }
 
-        // 4. Mode transitions
+    fn evaluate_mode_transition(&mut self, input: &MoverInputCmd, dt: f32) {
         self.state.mode_time += dt;
         let next_mode = self
             .active_mode_ref()
@@ -604,14 +667,8 @@ impl MoverComponent {
         if let Some(m) = next_mode
             && m != self.state.active_mode
         {
-            self.state.active_mode = m;
-            self.state.mode_time = 0.0;
-            if !m.is_traversal() {
-                self.state.traversal = None;
-            }
+            self.enter_mode(m);
         }
-
-        self.predict(input)
     }
 
     // The proposal sees pre-sweep velocity. The resolved prediction instead
@@ -623,11 +680,11 @@ impl MoverComponent {
         } else {
             self.walking.walk_speed
         };
-        let desired_vel = Vec3::new(input.move_intent.x, 0.0, input.move_intent.z) * target_speed;
+        let desired_vel = input.move_intent.with_y(0.) * target_speed;
         let mut pts = [TrajectoryPoint::default(); 3];
         for (idx, t) in [0.2f32, 0.4, 0.6].into_iter().enumerate() {
             let pred_vel = self.state.velocity.lerp(desired_vel, (t * 2.5).min(1.0));
-            let world_off = Vec3::new(pred_vel.x * t, 0.0, pred_vel.z * t);
+            let world_off = (pred_vel * t).with_y(0.);
             let local_off = inv_rot * world_off;
             let facing_w = if desired_vel.length_squared() > 0.01 {
                 desired_vel.normalize()

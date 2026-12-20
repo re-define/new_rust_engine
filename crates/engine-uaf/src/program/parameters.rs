@@ -91,9 +91,6 @@ impl GraphInputs {
     pub fn get(&self, id: ParameterId) -> Option<Parameter> {
         (id.graph == self.graph).then(|| self.values[id.index])
     }
-    pub fn triggered(&self, id: EventId) -> bool {
-        id.graph == self.graph && self.events[id.index]
-    }
     pub(super) fn bind(&mut self, graph: &EvaluationGraph) {
         if self.graph != graph.id {
             self.graph = graph.id;

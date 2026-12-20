@@ -12,7 +12,7 @@ use engine_render_core::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
     RenderBlackboard, RenderContext, RenderSystem,
 };
-pub use temporal::Temporal;
+use temporal::Temporal;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -31,7 +31,7 @@ struct DenoisePush {
 }
 const _: () = assert!(std::mem::size_of::<DenoisePush>() == 56);
 
-pub struct RelaxAtrousDenoiser;
+pub(crate) struct RelaxAtrousDenoiser;
 
 impl RenderSystem for RelaxAtrousDenoiser {
     fn record(
