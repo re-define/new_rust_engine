@@ -4,7 +4,7 @@
 
 ![潮汐港街景，Vulkan 离屏实拍](captures/afterlight/market.png)
 
-[文档入口](docs/README.md) · [引擎全景架构与帧生命周期](docs/architecture.md) · [全部 25 个模块手册](docs/modules.md) · [UAF 动画运行时](docs/uaf.md) · [光照原理](docs/lighting/README.md) · [模块边界与扩展](docs/module-boundaries.md) · [开发与验证](CONTRIBUTING.md)
+[文档入口](docs/README.md) · [引擎全景架构与帧生命周期](docs/architecture.md) · [全部 25 个模块手册](docs/modules.md) · [UE 5.10 / 6.0 源码全景审计与 25 模块改进方案](docs/ue6-audit/README.md) · [UAF 动画运行时](docs/uaf.md) · [光照原理](docs/lighting/README.md) · [模块边界与扩展](docs/module-boundaries.md) · [开发与验证](CONTRIBUTING.md)
 
 | 夜间屋顶 | 汐见食堂 | 水上花园 |
 | --- | --- | --- |

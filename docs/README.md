@@ -1,6 +1,6 @@
 # 引擎文档
 
-[安装并运行](../README.md#构建与运行) · [一帧的生命周期](architecture.md) · [全部 25 个模块手册](modules.md) · [模块边界与扩展](module-boundaries.md) · [故障排查](operations.md) · [开发与验证](../CONTRIBUTING.md)
+[安装并运行](../README.md#构建与运行) · [一帧的生命周期](architecture.md) · [全部 25 个模块手册](modules.md) · [UE6 源码审计与改进路线图](ue6-audit/README.md) · [模块边界与扩展](module-boundaries.md) · [故障排查](operations.md) · [开发与验证](../CONTRIBUTING.md)
 
 ## 从一条路径开始
 
@@ -22,7 +22,7 @@
 - 在[物理基础](physics-basics.md)里观察一个箱子落下、接触和停止，随后对照[本引擎的物理世界](modules/engine-physics.md)，区分同步 `QueryWorld`（静/动分离 `Qbvh`）、异步 `RapierBackend` 刚体接触与角色状态。
 - 从[光路](lighting/transport.md)出发，先分清直接光、反弹光和镜面反射。[采样与复用](lighting/sampling.md)解释有限条射线怎样代表更多方向。[表面缓存](lighting/world-cache.md)和[方向缓存](lighting/radiance-cache.md)分别解释命中点和周围空间能复用哪些光。
 
-虚幻源码导读单独列出，方便比较同一问题的不同做法。[动画蓝图、UAF 与动作匹配](unreal-animation.md)、[Chaos 与骨骼物理](unreal-physics.md)和[MegaLights、Lumen 与本引擎](lighting/comparison.md)各有自己的版本基准。核对光照分支时可查[源码索引](lighting/sources.md)。
+虚幻源码全景审计与对标改进体系见 **[UE 5.10 / 6.0 源码全景审计与 25 模块改进总览](ue6-audit/README.md)**（涵盖 [Core/StateStream/FastGeo/Mass/PCG](ue6-audit/01-core-world-streaming-crowd.md)、[Chaos/Mover/UAF](ue6-audit/02-physics-mover-uaf.md)、[Nanite/Substrate/VT/VSM/RDG/VulkanRHI](ue6-audit/03-geometry-material-shadow-rhi.md)、[UE 6.0 LumenPT/Lumen/MegaLights/后处理](ue6-audit/04-lighting-lumen-lumenpt-megalights-post.md)、[全 25 模块对标改进路线图](ue6-audit/05-engine-gap-analysis-and-roadmap.md) 及 [《巫师 4》演示还原可行性与场景蓝图](ue6-audit/06-witcher4-demo-feasibility-and-scene-plan.md)）。早期专题导读仍保留：[动画蓝图、UAF 与动作匹配](unreal-animation.md)、[Chaos 与骨骼物理](unreal-physics.md)、[MegaLights、Lumen 与本引擎](lighting/comparison.md) 及 [源码索引](lighting/sources.md)。
 
 ## 深入实现
 
