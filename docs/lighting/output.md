@@ -30,7 +30,7 @@ flowchart LR
 
 * `--exposure fixed 0` 取单位增益。对照两种 GI 时适合先固定，防止拿掉反弹光后自动曝光把全图又提亮。
 * `--exposure physical 4 0.01 100` 表示 f/4、曝光 0.01 秒、ISO 100。[物理换算](../../crates/engine-render-core/src/exposure.rs#L26)先算 `EV100 = log₂(光圈值² / 秒数 × 100 / ISO)`，再令 `g = −EV100 − log₂(1.2)`。这里的快门只影响曝光，未生成对应的运动模糊。物理 EV100 与固定增益的变化方向相反。
-* `--exposure auto` 把场景提供的曝光用作基准。控制范围和中间亮度目标由[相机帧](../../crates/engine-render-core/src/gpu_scene/systems.rs#L602)给出。
+* `--exposure auto` 把场景提供的曝光用作基准。控制范围和中间亮度目标由[相机帧](../../crates/engine-render-core/src/gpu_scene/view.rs)给出。
 
 ### 直方图怎样把整张图变成一个数
 

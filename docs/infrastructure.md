@@ -1,113 +1,252 @@
-# 跨线程追踪、异步 IO 与 GPU 资源生命周期
+# 引擎基础设施深度解析：`engine-core` · `engine-jobs` · `engine-telemetry` · `engine-shader-build` · `engine-ui`
 
-[整帧架构](architecture.md) · [系统图](system-graphs.md) · [流式加载](streaming.md) · [内存报告](gpu-memory.md) · [验证数据](partition-validation.md)
+> 本文档系统性阐述支撑 `NewRustEngine` 全部上层仿真与渲染子系统的五大基础设施与交互底座 Crate，涵盖其**内存布局、核心数学推导、无锁并发正确性证明、防饥饿调度上界、构建期 SPIR-V 字节码修补**以及**非阻塞 `gpui` Studio 通信协议**。
 
-当镜头越过山脊后某一帧变慢，可以从三个问题入手。哪一帧在等哪个线程？请求从入队到能用花了多久？录命令时引用的资源到执行时还有效吗？三个入口共用帧号，开启方式彼此独立，平时默认关闭详细追踪和资源校验。
+[返回文档中心](./README.md) · [引擎全景架构](./architecture.md) · [26 个模块总索引](./modules.md) · [模块边界与 CI 守卫](./module-boundaries.md)
 
-## 一次可复现的采集
+各独立模块详尽参考手册：[`engine-core`](./modules/engine-core.md) · [`engine-jobs`](./modules/engine-jobs.md) · [`engine-telemetry`](./modules/engine-telemetry.md) · [`engine-shader-build`](./modules/engine-shader-build.md) · [`engine-ui`](./modules/engine-ui.md)
 
-在仓库根目录运行。先生成二进制包，才能同时看到世界文件和聚合网格的实际读取。`--cook-cells` 要求目标目录尚不存在。示例把每次输出放进新的临时目录。
+---
+
+## 1. 五大基础设施模块的协同全景
+
+这五个模块构成了引擎的“执行与观测脊柱”：
+- **`engine-core`**（Layer 0，零内部依赖）：确立全引擎共享的 POD 句柄、64 KiB 块池、60 Hz 确定性时钟、DAG 拓扑调度器、运动契约与有界性能追踪；
+- **`engine-jobs`**（Layer 0，仅依赖 `engine-core`）：提供物理隔离的 Rayon 工作窃取池、Wait-Free 单字节三缓冲与多车道防饥饿阻塞 IO 池；
+- **`engine-telemetry`**（Layer 0，默认零依赖；`bridge` 特性引入 `engine-core` + `engine-jobs`）：作为 GPU/显存统计的轻量契约，也是 `engine-runtime` 与 `engine-ui` 之间**唯一合法的无锁通信桥**；
+- **`engine-shader-build`**（Layer 0，零第三方依赖，仅构建期 `build-dependencies`）：驱动全部 8 个渲染包去中心化编译 143 个 Slang→SPIR-V 1.6 着色器并自动修补 Mesh/Fragment `PerPrimitiveEXT`；
+- **`engine-ui`**（Layer 4，生产仅依赖 `engine-telemetry`）：运行于操作系统主线程的 `gpui 0.2.2` 非阻塞 Studio 界面与原生 Vulkan 视口宿主。
+
+```mermaid
+flowchart LR
+    subgraph L0["Layer 0 · 基础运行与构建设施"]
+        Core["engine-core (EntityId / Arena / EngineClock / SystemGraph / Motion / Trace)"]
+        Jobs["engine-jobs (WorkerPool / TripleBuffer / IoPool)"]
+        Tel["engine-telemetry (GpuFrame / MemoryPressure / UiBridge / FrameTimelineHistory)"]
+        SB["engine-shader-build (engine_layout.slang / DFS Watch / slangc / PerPrimitiveEXT)"]
+    end
+
+    subgraph RuntimeAndRender["中层引擎运行时与渲染管线"]
+        RT["engine-runtime (GT / RT / Physics 编排)"]
+        Render["engine-render-core + 7 render-* (build.rs 编译 143 SPIR-V)"]
+    end
+
+    subgraph UIHost["OS 主线程非阻塞界面"]
+        UI["engine-ui (gpui 0.2.2 · Win32Viewport · 5 检视面板 · StudioPanel)"]
+    end
+
+    Core --> Jobs
+    Core -. "bridge feature" .-> Tel
+    Jobs -. "bridge feature" .-> Tel
+    Core --> RT
+    Jobs --> RT
+    Tel --> RT
+    SB -. "build-dependencies" .-> Render
+    Render --> RT
+    UI -- "Unbounded MPSC: InputEvent / UiCommand" --> Tel
+    Tel -- "Wait-Free TripleBuffer: TelemetrySnapshot" --> UI
+```
+
+---
+
+## 2. `engine-core`：零碎片块池、确定性时钟与通用 DAG 系统图
+
+核心源码位于 [`crates/engine-core/src/`](../crates/engine-core/src/lib.rs)。
+
+### 2.1 POD 内存契约与确定性哈希双射
+
+| 结构体 | 源文件 | 内存布局 | 字节 / 对齐 | 核心设计不变量 |
+| :--- | :--- | :--- | :---: | :--- |
+| `EntityId` | [`handles.rs`](../crates/engine-core/src/handles.rs) | `#[repr(C)]` | `8 B / 4 B` | $\text{bits} = (\text{generation} \ll 32) \mid \text{index}$，槽位复用递增代数，ABA 周期 $2^{32}$ |
+| `AssetId` / `AssetHandle<T>` | [`handles.rs`](../crates/engine-core/src/handles.rs) | `#[repr(transparent)]` | `8 B / 8 B` | `INVALID = 0`；`from_path` 以 $\max(\text{fnv1a\_64}, 1)$ 保留 0 哨兵 |
+| `Transform` | [`handles.rs`](../crates/engine-core/src/handles.rs) | `#[repr(C)]` | `48 B / 4 B` | `pos[3]+pad + rot[4](xyzw) + scale[3]+pad`，直接匹配 64 KiB SoA 块 |
+| `EntityTags` | [`tags.rs`](../crates/engine-core/src/tags.rs) | `#[repr(transparent)]` | `16 B / 16 B` | 位 `0..39` 引擎内建，位 `40..127`（88 槽）由 `OnceLock<TagRegistry>` 动态幂等分配 |
+| `BlockHeader` | [`arena.rs`](../crates/engine-core/src/arena.rs) | `#[repr(C, align(64))]` | `64 B / 64 B` | 编译期断言 `size_of == 64`；携带单调递增 `version: u64` 驱动增量快照失效 |
+
+- **确定性 64 位 FNV-1a 与 `splitmix64`**：均实现为跨平台 `const fn`。`fnv1a_64` 以偏移基数 `0xcbf2_9ce4_8422_2325` 与素数 `0x0000_0100_0000_01b3` 递推 $H_{i+1} = ((H_i \oplus b_i)\cdot P) \bmod 2^{64}$；`splitmix64` 由一次奇数加（$\gamma = \text{0x9E3779B97F4A7C15}$）与三步 xorshift-multiply 双射组成，全周期无碰撞且具 $\approx 50\%$ 雪崩位翻转率。
+- **LWC 精度界与 `WorldMemoryArena`**：跨子系统运动契约（[`motion.rs`](../crates/engine-core/src/motion.rs)、[`motion/program.rs`](../crates/engine-core/src/motion/program.rs)）采用 `DVec3`（$10\text{ km}$ 处 $\varepsilon_{\text{f64}} \approx 2.22 \times 10^{-12}\text{ m}$，对比直接 `f32` 的 $1.19\text{ mm}$）；`WorldMemoryArena` 一次性 `alloc_zeroed` 申请 $N \times 64\text{ KiB}$（64 字节对齐），逆序初始化 `free_list` 保障物理顺序局部性，提供 $O(1)$ 分配/释放与不相交双块借用 `block_bytes_pair_mut(a, b)`（$a \neq b$），任意数据写借用均递增 `header.version` 以驱动下游脏块缓存同步。
+
+### 2.2 `EngineClock`：60 Hz 防漂移步长累积器与防回退插值
+
+[`crates/engine-core/src/time.rs`](../crates/engine-core/src/time.rs) 以 `FIXED_HZ = 60`（$\Delta t_{\text{fixed}} = 1/60\text{ s}$）为唯一全局仿真时间基，交互模式对缩放后输入施加实时上限 $T_{\max} = \text{REALTIME\_LIMIT} = 0.05\text{ s}$（单帧至多 3 步防死亡螺旋；`scale <= 0` 或非有限值转入 `Paused` 且不累积欠账），而自由相机经 `view_dt()` 始终可平滑漫游。
+
+双精度小数步长累积器以 $r_{k-1} \in [0, 1)$ 推进：
+
+$$
+\tau_k = r_{k-1} + \Delta t_{\text{game}, k} \cdot 60, \qquad
+c_k = \left\lfloor \tau_k + 10^{-12} \right\rfloor, \qquad
+r_k = \max(\tau_k - c_k,\; 0)
+$$
+
+其中 $+10^{-12}$ 边界吸附消除浮点除法累积误差（例如 144 Hz 离线录制 144 帧严格守恒 60 步，10 秒绝对时间误差 $< 10^{-10}\text{ s}$）。插值系数 $\alpha_k$ 对单步调试（`SingleStep`）后的零步恢复帧实施防回退保护：
+
+$$
+\alpha_k = \begin{cases}
+1.0, & \text{mode} = \text{SingleStep} \;\lor\; (c_k = 0 \land \alpha_{k-1} = 1.0) \\
+\operatorname{f32}(r_k), & \text{其他情况}
+\end{cases}
+$$
+
+### 2.3 `SystemGraph<T>`：保序拓扑、冒险定向与前缀锁定
+
+[`crates/engine-core/src/system_graph.rs`](../crates/engine-core/src/system_graph.rs) 统一服务于 `WorldSystemGraph` 与 `RenderSystemGraph`：
+1. **保序 Kahn 拓扑排序**：用最小堆 `BinaryHeap<Reverse<usize>>` 弹出最小声明索引节点，在所有合法拓扑序中产出字典序最小序列，复杂度 $O((V + E)\log V)$；
+2. **最小环精确提取**：若成环，从任意残余入度非零节点沿非零前驱逆向追踪至首个重复节点并反转切片，精准隔离纯环路；
+3. **RAW / WAW / WAR 冒险推导**：按显式拓扑序扫过资源集，经 `AccessHistory { writer, readers }` 注入全部写后读、写后写、读后写依赖（过滤自环并允许读-读并行重叠）；
+4. **并行波次分层与前缀锁定**：按 $L(v) = \max(L(v), L(u) + 1)$ 计算并行层；`preserve_dependencies()` 冻结基础子图 `base: Option<Arc<SystemPlan>>`，防止后续场景通过 `before` 挂钩意外反转基础系统的读写方向；热路径通过 `OnceLock<Result<Arc<SystemPlan>, String>>` 零锁复用编译计划。
+
+### 2.4 `Trace`：无全局帧上下文与安全 GPU 时间轴分离
+
+[`crates/engine-core/src/trace.rs`](../crates/engine-core/src/trace.rs) 与 [`trace/export.rs`](../crates/engine-core/src/trace/export.rs) 禁止任何全局“当前帧”变量，`TraceFrame<'a>` 携带 `(frame, step, request)` 显式随任务传播；工作线程在 `thread_local! CACHE` 仅缓存 `(session_id, Weak<Lane>)`，避免长生命周期线程池泄漏旧会话内存；单会话最多 `MAX_LANES = 256` 条通道、每通道有界 `events_per_lane`。导出 Chrome Trace JSON 时，CPU 事件写入 `pid = 1`，GPU Pass 按 `(frame, queue)` 聚合后以 $+100\text{ }\mu\text{s}$ 间距顺序排布于 CPU 最大时间点之后的 `pid = 2`，绝不伪造跨时钟域的虚假重叠。
+
+---
+
+## 3. `engine-jobs`：隔离工作窃取、无锁三缓冲证明与防饥饿 IO 池
+
+核心源码位于 [`crates/engine-jobs/src/`](../crates/engine-jobs/src/lib.rs)。
+
+### 3.1 隔离 `WorkerPool` 与零分配稀疏并行划分
+
+[`pool.rs`](../crates/engine-jobs/src/pool.rs) 封装独立 Rayon `ThreadPool`（游戏池 `engine-game-worker` 与渲染池 `engine-render-worker` 物理隔离），保证 `TaskContext::worker_index < worker_count` 稳定映射至每线程渲染 CommandPool：
+- `try_map_chunks` 按块大小 $g = \max(\lceil N / W \rceil, 1)$ 保序映射并在任一块失败时整体短路，避免残缺绘制列表流入 GPU；
+- `for_each_selected_mut(items, indices, f)` 对严格递增索引切片 `indices`（长度 $k$）在局部偏移 $\Delta = i_m - b$ 处递归调用 `values.split_at_mut(Δ)` + `rayon::join`，以总工作量 $T_1 = O(k)$、关键路径深度 $T_\infty = O(\log_2 k)$ 与**严格零堆分配**并行执行稀疏 ECS 波次。
+
+### 3.2 `TripleBuffer` Wait-Free 状态机与内存序形式化证明
+
+[`triple_buffer.rs`](../crates/engine-jobs/src/triple_buffer.rs) 仅用 3 个 `UnsafeCell<T>` 槽位 $\{0, 1, 2\}$ 与单个原子字节 `state: AtomicU8` 实现单生产者/单消费者最新值交接：
+
+- **位编码与初始状态**：$S = (d \ll 7) \mid m$（$d \in \{0, 1\}$ 为脏位，$m \in \{0, 1, 2\}$ 为共享中间槽）；初始 $(w_0, m_0, r_0) = (0, 1, 2)$、$\text{state}_0 = 1$（$d=0$）。
+- **生产者 `publish()`**：
+  $$
+  S_{\text{prev}} = \operatorname{swap}_{\text{AcqRel}}\bigl(\text{state},\; (1 \ll 7) \mid w\bigr), \qquad w' = S_{\text{prev}} \mathbin{\&} \text{0x03}
+  $$
+- **消费者 `latest()`**：先执行 $S = \operatorname{load}_{\text{Acquire}}(\text{state})$；仅当 $(S \mathbin{\&} \text{0x80}) \neq 0$ 时执行：
+  $$
+  S_{\text{prev}} = \operatorname{swap}_{\text{AcqRel}}\bigl(\text{state},\; r\bigr), \qquad r' = S_{\text{prev}} \mathbin{\&} \text{0x03}
+  $$
+
+**形式化正确性证明**：
+1. **三槽互斥双射不变式（No Data Race）**：归纳基 $\{w_0, m_0, r_0\} = \{0, 1, 2\}$。写者 `publish` 对共享原子量执行不可分割的 RMW 交换，仅对换 $(w, m)$；读者 `latest` 仅对换 $(r, m)$。在原子变量的全局修改序（Modification Order）上，每一步操作都是集合 $\{0, 1, 2\}$ 上的一个对换（Transposition），因此对任意时刻恒有 $\{w, m, r\} = \{0, 1, 2\}$ 且 $w \neq r$，写者与读者永远不可能并发访问同一槽位。
+2. **双向 Happens-Before 同步链（Memory Visibility）**：
+   - **写 $\to$ 读可见性**：写者完成槽 $k$ 的写入后，经 `swap(AcqRel)` 的 **Release** 语义将 $k$ 写入 `state`；读者随后经 `swap(AcqRel)`（或前置 `load(Acquire)`）的 **Acquire** 语义读出该 $k$，由 C++11/Rust 内存模型构成严格的 `Synchronizes-With` $\implies$ 写者对槽 $k$ 的全部写入 Happens-Before 读者对槽 $k$ 的任何读取。
+   - **读 $\to$ 写安全回收**：读者完成旧槽 $j$ 的读取后，经 `swap(AcqRel)` 的 **Release** 语义将 $j$ 交回 `state`；写者在下一次 `publish()` 中经 `swap(AcqRel)` 的 **Acquire** 语义取回 $j$，构成反向 `Synchronizes-With` $\implies$ 读者对旧槽 $j$ 的全部读取 Happens-Before 写者后续覆写槽 $j$。
+3. **Wait-Free 界与 `Sync` 边界**：两个操作均不含 CAS 自旋循环，最坏情况严格 $O(1)$ 步完成；`TripleReader<T>` 通过 `PhantomData<T>` 约束仅在 `T: Sync` 时自动实现 `Sync`，防止 `!Sync` 类型通过 `current(&self) -> &T` 跨线程共享。
+
+### 3.3 多车道 `IoPool` 配额控制与无饥饿上界证明
+
+[`io.rs`](../crates/engine-jobs/src/io.rs) 与 [`io/worker.rs`](../crates/engine-jobs/src/io/worker.rs) 为 `.wcell`、`GeometryStreaming`（`.ndag`）与 `VirtualTexture`（`.vtex`）提供共享有界阻塞 IO 池（1–32 独立 OS 线程，不阻塞计算 Rayon 池）：
+
+- **二级准入控制**：每条 `IoLane` 独占限额 $(R_{\max}, B_{\max})$，全局队列上限 $|Q| \le 256$。不可行请求（$R_{\max}=0 \lor b_{\text{est}} > B_{\max}$）同步返回 `Err`；临时满载（$|Q| \ge 256 \lor N_{\text{out}} \ge R_{\max} \lor b_{\text{est}} > B_{\max} - B_{\text{res}}$）返回 `Ok(None)`（背压重试，`rejected += 1`）。
+- **老化优先级得分与无饥饿定理**：记当前已派发计数为 $D$，任务 $j$ 入队时刻为 $q_j$、基础优先级 $p_j \in [0, 65535]$、单调回执号 $\text{id}_j$，出队线性扫描最大化：
+  $$
+  \text{age}_j = \max(D - q_j,\; 0), \qquad \text{score}_j = p_j + 1024 \cdot \text{age}_j, \qquad j^* = \arg\max_{j \in Q}\bigl(\text{score}_j,\; -\text{id}_j\bigr)
+  $$
+  **定理（无饥饿严格上界）**：即便系统以最高基础优先级 $p_{\max} = 65535$ 持续注入新请求（$\text{age} = 0$），任意最低优先级 $p_0 = 0$ 的在队任务在经历至多
+  $$
+  \Delta D_{\max} = \left\lceil \frac{65535}{1024} \right\rceil = 64
+  $$
+  次派发后，其老化得分达到 $1024 \times 64 = 65536 > 65535$，必然严格胜出并获调度。同时，小规模数组配合 `swap_remove` 原生支持 $O(n)$ 原地取消与 `IoTicket::promote(new_prio)`，无二叉堆墓碑膨胀。
+- **单次终态结算与每线程代次文件缓存**：`Permit::settle()` 以 `!settled.swap(true, AcqRel)` 在工作线程完成、消费者 `drop(ticket)` 取消与池析构关停三方间裁决唯一终态；`Permit::drop` 在工作线程与票据**全部**释放 `Arc<Permit>` 后才归还配额，防止中途取消的在途读取突破内存预算；每个工作线程维护 16 槽 `(PathBuf, generation, File)` LRU 缓存，文件原地替换递增 `generation` 自动重开句柄。
+
+---
+
+## 4. `engine-telemetry`：无锁 UI 桥、卡顿检测与滞回显存压力机
+
+核心源码位于 [`crates/engine-telemetry/src/`](../crates/engine-telemetry/src/lib.rs)。
+
+### 4.1 双构建形态与零锁 `UiBridge`
+
+- **默认构建（零依赖）**：仅编译 [`gpu.rs`](../crates/engine-telemetry/src/gpu.rs)（`GpuQueue` 3 队列、`GpuPassKind` 13 类、`GpuProfileMode::{Isolated, Overlap}`、`GpuFrame`）与 [`memory.rs`](../crates/engine-telemetry/src/memory.rs)（14 类 `MemoryClass`、`GpuMemoryStats`、`DeviceMemoryBudget`、`MemoryPressure`、`RenderMemoryStats`），供 `engine-rhi-vulkan` 与 `engine-render-core` 零负担使用。
+- **`bridge` 特性构建**：启用 [`bridge.rs`](../crates/engine-telemetry/src/bridge.rs)，`create_ui_bridge()` 拆分出三条无锁通道：
+  1. `input_tx -> input_rx`：无界 MPSC `InputEvent`（确保高轮询率鼠标事件突发不丢弃 `KeyUp` 与失焦 `Reset`）；
+  2. `cmd_tx -> cmd_rx`：无界 MPSC 开放类型擦除信封 `UiCommand(TypeId, &'static str, Box<dyn Any + Send + Sync>)`（内置 13 类 Studio 控制命令，支持任意游戏自定义命令）；
+  3. `telemetry_tx -> telemetry_rx`：复用 `engine-jobs::TripleBuffer<TelemetrySnapshot>`，其中大型分区表 `Arc<[ChunkSummaryItem]>`、剖析帧 `Option<Arc<GpuFrame>>` 与开放式 `TelemetrySections`（`HashMap<TypeId, Arc<dyn Any + Send + Sync>>`）全以引用计数共享，零每帧深拷贝。
+
+### 4.2 120 帧滚动时间线、卡顿判定与 GPU 时间戳换算契约
+
+1. **`FrameTimelineHistory`（容量 $W = 120$）**：推入新帧耗时 $t_{\text{new}}$ 前按冷启动与高刷下限计算自适应卡顿阈值，并以全序排序（`f32::total_cmp`）计算 `P99`、RDG 瞬态复用率与 Sync2 折叠量：
+   $$
+   b = \begin{cases} \max(\bar{t}_{\text{prev}}, 4.0), & N_{\text{prev}} \ge 8 \\ 16.67, & N_{\text{prev}} < 8 \end{cases}, \qquad
+   \theta_{\text{hitch}} = \max(2.0\,b,\; 20.0)\text{ ms}, \qquad
+   k_{99} = \min\!\left(\left\lfloor \frac{99 N}{100} \right\rfloor,\; N - 1\right)
+   $$
+   $$
+   \eta_{\text{saved}} = \frac{B_{\text{saved}}}{B_{\text{phys}} + B_{\text{saved}}} \times 100\%, \qquad N_{\text{folded}} = \max(N_{\text{barriers,in}} - N_{\text{barriers,sub}},\; 0)
+   $$
+2. **多硬件队列抗回绕时间戳换算**：每个硬件队列族 $q$ 拥有独立位宽 $b_q = \text{valid\_bits}$ 与帧首原点刻 $T_{0,q}$，禁止跨队列相减；掩码 $M_q = \texttt{u64::MAX} \gg (64 - b_q)$，时间差为 $\Delta t_{\text{ms}}(a, c) = ((c \mathbin{\ominus_{64}} a) \mathbin{\&} M_q) \cdot \tau_{\text{ns}} \cdot 10^{-6}$。
+
+### 4.3 无溢出双仪表滞回显存压力状态机（`MemoryPressure`）
+
+[`memory.rs`](../crates/engine-telemetry/src/memory.rs) 将可能重叠的驱动预算仪表（`VK_EXT_memory_budget`，不可用时回退物理堆 `heap_bytes`）与引擎本地目标预算仪表**独立比较**（绝不相加造成重复计数），在 `u128` 上精确判定百分比谓词 $P(p) \iff \exists k \in \{1, 2\}: L_k > 0 \land 100\,U_k \ge p\,L_k$，消除 `u64::MAX` 乘法溢出，并以不对称滞回带消除告警抖动：
+
+```mermaid
+stateDiagram-v2
+    [*] --> Normal
+    Normal --> High: "P(90%) 且 !P(97%)"
+    Normal --> Critical: "P(97%)"
+    High --> Critical: "P(97%)"
+    High --> Normal: "!P(85%)"
+    Critical --> High: "!P(92%) 且 P(85%)"
+    Critical --> Normal: "!P(85%)"
+```
+
+> `MemoryPressure` 严格限定为纯诊断信号，绝不隐式改变缓存淘汰或渲染管线行为。
+
+---
+
+## 5. `engine-shader-build`：去中心化 Slang 编译与 SPIR-V 二进制修补
+
+核心源码位于 [`crates/engine-shader-build/src/lib.rs`](../crates/engine-shader-build/src/lib.rs)（零外部依赖，仅由 8 个渲染包作为 `[build-dependencies]` 调用，覆盖全部 **143 个 SPIR-V 1.6 目标**）。
+
+### 5.1 单一真源 ABI 生成与传递依赖 DFS 监听
+
+1. **`engine_layout.slang` 同构生成**：通过 `#[path = "../../engine-render-core/src/layout.rs"]` 直接复用 Rust 常量表及其传递引用的 [`engine-assets/src/dag_bvh/limits.rs`](../crates/engine-assets/src/dag_bvh/limits.rs)，配合 Rust 编译期 `const _: () = assert!(...)` 断言，将 32 项核心常量与 6 组 `shared_constants!` 宏表（`CARGS`、`FB`、`DAG_CULL`、`draw_flags`、`SVT`、`STRIDE`）导出至 `OUT_DIR/engine_layout.slang`。
+2. **环路免疫传递监听闭集**：从各 Crate 声明的 `ShaderTarget` 根集 $R_c$ 出发，以显式栈 + `HashSet` 执行 DFS 解析 `#include "..."`（优先目录局部、回退 `shaders/`）与 `import <module>;`，并在 Windows 下剥离 `canonicalize()` 产生的 `\\?\` 逐字前缀，输出精确 `cargo:rerun-if-changed` 闭集 $W_c = \operatorname{Reach}_G(R_c) \cup \{\texttt{build.rs}, \texttt{layout.rs}, \texttt{limits.rs}\}$，避免单个 `.slang` 改动触发无关渲染包级联重编。
+3. **跨步并发 `slangc` 调度**：校验输出文件名与符号名唯一性后，以线程数 $W = \operatorname{clamp}(\texttt{NUM\_JOBS} \text{ or } 1, 1, 6)$ 采用跨步交错划分 $\mathcal{T}_k = \{t_j \mid j \equiv k \pmod W\}$ 打散连续重型光追着色器负载，锁定统一 ABI 参数 `-target spirv -profile spirv_1_6 -matrix-layout-column-major -fvk-use-scalar-layout`（微三角软件光栅额外启用 `-fp-mode precise` 保边缘水密）。
+
+### 5.2 双趟 $O(M)$ SPIR-V 二进制 `PerPrimitiveEXT` 注入器
+
+针对 Slang 编译与 `out primitives` Mesh Shader 配对的 Fragment Shader 时缺少 `PerPrimitiveEXT` 装饰的规范缺口，`inject_per_primitive_ext` 直接在 32-bit 小端字流 $W[0..M]$（校验 `len >= 20 && len % 4 == 0 && W[0] == 0x0723_0203`）上执行双趟幂等重写：
+- **第一趟扫描**：提取已有 `OpCapability MeshShadingEXT(5283)`、`OpExtension "SPV_EXT_mesh_shader"`、`StorageClass::Input(1)` 变量集、各变量 `Location(30)` 与已有 `PerPrimitiveEXT(5271)` 装饰，升序排序得出待修补集合 $V_{\text{patch}}$（空集直接原样返回，严格幂等）；
+- **第二趟严格按 SPIR-V §2.4 逻辑分节顺序注入**：在首条非 `OpCapability` 指令前插入 2 字能力声明，在首条 `OpExtInstImport(11)` / `OpMemoryModel(14)` 前插入 6 字扩展声明，在首条 `OpDecorate(71)` 前为每个 $id \in V_{\text{patch}}$ 插入 3 字装饰指令 `[(3 << 16) | 71, id, 5271]`。全过程不修改任何 SSA `%id` 或 `Bound`，直接通过 Vulkan `spirv-val` 检验（当前覆盖 7 个 Mesh/Fragment 配对着色器）。
+
+---
+
+## 6. `engine-ui`：非阻塞 `gpui` 主线程与零抢焦 Vulkan 视口
+
+核心源码位于 [`crates/engine-ui/src/`](../crates/engine-ui/src/lib.rs)，在 CI 守卫中严格限定**唯一内部生产依赖为 `engine-telemetry`**。
+
+### 6.1 Win32 `WS_POPUP` 零抢焦视口与 DPI 归一化指针捕获
+
+[`viewport.rs`](../crates/engine-ui/src/viewport.rs) 解决了 Windows 下 `gpui` DirectComposition 合成层与原生 Vulkan 交换链的 Z 序撕裂及焦点冲突：
+- 以 GPUI 主窗口 `HWND` 为 `owner` 创建带 `WS_POPUP` + `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` 样式的独立归属弹出视口；窗口过程 `viewport_proc` 对 `WM_MOUSEACTIVATE` 恒返回 `MA_NOACTIVATE`，点击视口时将 `SetCapture` 归属视口同时保证键盘焦点（`FocusHandle`）留在 GPUI 主窗口；调用 `SetCapture` / `ReleaseCapture` 前从 `thread_local! POINTERS` 克隆 `Rc<Pointer>` 防 Win32 同步重入 `WM_CAPTURECHANGED` 引发 `RefCell` 借用冲突。
+- 每帧布局回调将逻辑像素矩形乘以 DPI 因子 $s = \text{window.scale\_factor()}$ 四舍五入并经 `ClientToScreen` 同步至 `SetWindowPos`（最小化时 `SW_HIDE`）；指针位移将有符号 16 位客户区坐标（支持拖出负坐标）除以 $s$ 归一化（$\Delta x = (x - x_{\text{last}})/s$），滚轮由 `WM_MOUSEWHEEL`（$/120.0$）与 GPUI 捕获层 `input_overlay`（像素滚动 $/40.0$）双路覆盖；尺寸变化经 `UiCommand::set_viewport_extent` 写入 `RhiThread` 的 Wait-Free `AtomicU64` 合并槽。
+
+### 6.2 五大内置检视面板与开放 `StudioPanel` 扩展
+
+[`studio.rs`](../crates/engine-ui/src/studio.rs) 通过 `window.on_next_frame` 轮询 `telemetry_rx.latest()` 驱动顶部 36 px 实时状态栏与右侧 364 px 标签侧边栏，并允许外部经 `StudioView::register_panel(Box<dyn StudioPanel>)` 动态扩展标签页：
+
+| 内置面板 | 源文件 | 核心算法与交互亮点 |
+| :--- | :--- | :--- |
+| **Chunks** | [`studio/partition.rs`](../crates/engine-ui/src/studio/partition.rs) | 仅对存在区块创建元素；用无符号 `i32::abs_diff` 杜绝极端负坐标跨度溢出，按 $p = \min(324/(1+\max(S_x, S_z)), 23)$ 投影 2D 地图；列表视图用 $O(M)$ `select_nth_unstable_by_key` 截断 Top-120；支持 4 态过滤、Persistent 层与单实体属性检视。 |
+| **Controls** | [`studio/controls.rs`](../crates/engine-ui/src/studio/controls.rs) | SVT/光源/NPC/物理体/RDG Pass 实时汇总、`F` 巡游/自由相机切换与 Shadows / ReLAX Denoiser / TAA+ACES / 24h 昼夜开关。 |
+| **Look-Dev** | [`studio/environment.rs`](../crates/engine-ui/src/studio/environment.rs) | 时间（含 Dawn/Noon/Golden/Night 4 预设）、曝光 EV（$[-4, +4]$）、雾密度、云覆盖、风强步进调参，8 档 `DebugViewMode` 切换与 Live Shader Reload 触发。 |
+| **GPU** | [`studio/gpu.rs`](../crates/engine-ui/src/studio/gpu.rs) | 严格按需采样：仅切至 GPU 页且未 Freeze 时下发 `SetGpuProfile(12, mode)`，切离或冻结即发 `window = 0` 归零查询开销；支持 `Isolated`/`Overlap` 切换、三队列过滤、`uniform_list` 虚拟滚动 Pass 表与 `MemoryClass::ALL` 14 类显存详表。 |
+| **Timeline** | [`studio/timeline.rs`](../crates/engine-ui/src/studio/timeline.rs) | 展示 120 帧历史最近 60 根三色波形（红 Hitch / 琥珀 $>16.67\text{ ms}$ / 绿流畅）、`Avg`/`P99`、RDG 瞬态显存物理/别名节省占比双色条与 Sync2 屏障折叠率。 |
+
+---
+
+## 7. 验证命令与测试覆盖
 
 ```powershell
-cargo build --release --locked -p citadel-studio
-$exe = '.\target\release\citadel-studio.exe'
-$out = Join-Path $env:TEMP ("nre-" + [guid]::NewGuid())
-New-Item -ItemType Directory -Path $out | Out-Null
-& $exe --scene afterlight --cook-cells "$out\world"
-& $exe --scene "$out\world" --shadows vsm --benchmark 240 --trace "$out\frame.json" --trace-stride 4 --resource-report "$out\resources.json" --gpu-profile "$out\passes.csv" --gpu-overlap --gpu-memory-report "$out\memory.csv" --stream-report "$out\coverage.csv"
-& $exe --scene "$out\world" --shadows vsm --system-graphs "$out\graphs" --graph-frame 12
+# 运行五大基础设施与 UI Crate 全部单元测试（含并发三缓冲、防饥饿 IO、滞回显存压力、稀疏地图与指针捕获）
+cargo test --locked -p engine-core
+cargo test --locked -p engine-jobs
+cargo test --locked -p engine-telemetry
+cargo test --locked -p engine-telemetry --features bridge
+cargo check --locked -p engine-shader-build
+cargo test --locked -p engine-ui
+
+# 校验基础设施与 UI/遥测白名单 CI 依赖边界
+cargo test --locked -p engine-runtime --test module_boundaries
 ```
-
-各输出使用独立文件名。`--trace-stride` 必须配合 `--trace` 且大于零。`--resource-report` 自动开启校验，单用 `--validate-resources` 则只输出校验统计。关掉所有采集再测吞吐，特别是 `--stream-report` 每帧会遍历一次逻辑放置表。
-
-| 文件 | 主键和时间口径 | 适合回答 |
-| --- | --- | --- |
-| `frame.json` | `args.frame`，可带 `step`、`request`、来源或消费帧 | 工作在哪条线程开始，谁在等待，结果被哪帧使用 |
-| `passes.csv` | Render 帧号、实际队列、GPU 时间戳区间 | 哪个 pass 慢，哪些工作放在 Graphics 或 Compute |
-| `memory.csv` | Render 帧号和堆采样来源帧 | 哪类分配增长，分配器占用与驱动预算如何变化 |
-| `coverage.csv` | 本次 World 更新的帧号 | 视野内新增、移除、替换或聚合回退 |
-| `resources.json` | 每次创建的代次 ID、父级、时间线 | 哪一代句柄被谁使用、何时退休、退出后是否仍存活 |
-| `graphs` | 单帧 World、Render、GPU 和 RHI 的结构 | 依赖是否真实存在，哪些系统被裁掉，哪些批次需要等待 |
-
-## Trace 的读取顺序
-
-[会话](../crates/engine-core/src/trace.rs)由 `EngineConfig` 传给世界、工作池、物理线程、Render 和 RHI。`Trace::default()` 为空，启用时 `Trace::capture(first, stride, events_per_lane)` 建立会话。同进程的多次运行彼此隔离。每条线程第一次写入时注册一条轨道，之后从线程局部的弱引用查找会话，单独锁定自己的事件缓冲。上限 256 条轨道，Studio 每条最多 262,144 条事件，超额计入 `dropped`。
-
-1. 基准预热 10 帧，第一条正式帧是 11。步长 4 取 11、15、19 等帧。交互、录制和审计从帧 1 起。线程晚收到的反馈仍按生产帧标记。找不到后续事件时，先核对采样条件、队列是否排空和 `metadata.dropped`。
-2. 在 Perfetto 的 Trace Viewer 中打开 [Chrome Trace JSON](../crates/engine-core/src/trace/export.rs)。在 `Engine CPU` 找 `Game`，展开 World 系统区间、并行任务和物理步骤。同步查询与异步模拟各自有来源帧，不能把收到结果的时刻当成模拟发生的时刻。
-3. 沿 `DispatchRT`、`Render`、`WaitRTReply`、`WaitGPUSlot` 和 RHI 的 `WaitSlot` 查找等待。CPU 轨道共用单调时钟，内部单位 ns，JSON 的 `ts`、`dur` 单位 µs。作用域事件用 `X`，瞬时事件用 `i`。嵌套区间有包含关系，不能直接求和。
-4. GPU 时间戳按帧槽完成后回收。查看 `pid=2` 的队列轨和 `queue_offset_ns`。`metadata.gpu_clock=frame_queue_relative` 表示每个帧和队列各有原点。导出器把这些区间排列在 CPU 区间之后，保留各自的相对间隔和持续时间。屏幕上的跨轨水平距离不能用来推算 CPU 与 GPU 的同步延迟或跨队列重叠。核实依赖用系统图的等待边。
-5. 只启用 Trace 时保留 GPU 重叠调度。单独指定 `--gpu-profile` 默认隔离计时，`--gpu-overlap` 用于观察并发调度。两种口径要分开比较。详见[渲染测量](rendering.md)。
-
-线程上新加一个固定工作区间时，传递原始帧号。步骤或异步操作再附上真实步号或请求号。动态字符串放到 `enabled()` 分支里，避免关闭追踪时构造名称。
-
-```rust
-let frame = trace.frame(frame_id).step(step_id);
-let _scope = frame.span("Simulation", "SyncQueries");
-frame.mark("Simulation", "QueryInputs", &[("source_frame", source_frame)]);
-```
-
-## 共用异步 IO
-
-[调度器](../crates/engine-jobs/src/io.rs)和[工作线程](../crates/engine-jobs/src/io/worker.rs)提供一个运行时共用的阻塞 IO 线程池。场景的 `streaming.io_workers` 默认为 4，合法范围 1 至 32。World 单独用于测试时可以延迟创建自己的池。CPU 并行计算仍走任务工作池，GPU 页安装、实体发布和渲染提交分别回到原所属线程。
-
-| 消费者 | 准入数量 | 估算字节额度 | 从工作线程回到所属系统的边界 |
-| --- | ---: | ---: | --- |
-| [WorldCell](../crates/engine-world/src/streaming/queue.rs) | 32 项待处理，通道多留 1 个替换名额 | 512 MiB | 读取文件目录或克隆蓝图，检查坐标、CRC、行，World 分批构建并整层发布 |
-| [GeometryPage](../crates/engine-render-core/src/geometry_streaming/io.rs) | 128 项，另受安装队列和阴影限额约束 | 32 MiB | 工作线程验证和解码，Render 按资产代次、父页和时间线修补安装 |
-| [RenderHlod](../crates/engine-render-core/src/static_scene/archive/streaming.rs) | 32 项 | 32 MiB，单块至多 8 MiB | 按 `static.rpack` 目录定位并校验网格，发布前继续显示完整原始集合 |
-| [TextureTile](../crates/engine-render-core/src/virtual_texture/reads.rs#L79) | 48 个文件区间 | 8 MiB 文件数据，另限 8 MiB 解码结果 | 工作线程读取 VTEX 区间并逐块校验。渲染线程核对注册代次，拿到上传空间后再分配物理页 |
-
-`IoRequest` 保存生产帧、来源代次、优先级和预计字节数。`IoLane::try_submit` 返回的 `Ok(Some(ticket))` 代表已受理，`Ok(None)` 表示临时满载，需求留在消费端下次再试。单个请求本来就超出通道上限时立即返回错误，避免永久重试。通道额度跨越排队、执行和未释放的结果。World 文件的预留按 64 KiB 估算，内存蓝图按描述行估算，不包含所有解码临时分配。预留值不能作为进程内存硬上限。
-
-全局等待队列最多 256 项。每次出队选择 `priority + 1024 × 已等待的出队次数` 最大者，同分时先发先取。可见需求可以给已排队的预取提权。每个线程最多缓存 16 个按路径和代次区分的文件游标。页读取和 HLOD 分段读取可以复用游标，世界文件由自己的目录读取器处理。
-
-`IoTicket::poll` 只消费一次。失去兴趣时释放票据，排队中的任务立即移除，已开始的读取可以协作取消。读取已经进入系统调用时，通道额度等工作线程退出后才会释放。完成、失败和取消互斥，丢弃已完成但未取走的结果只记 `Discard`。工作闭包 panic 会转成失败结果。停池唤醒线程并回收未执行请求，等待者可以看到执行器停止错误。
-
-在 Trace 里按 `request` 过滤，先找到通道名，再观察 `Execute`、`ReadRange` 或 `ReadCellDirectory`、解码区间和 `Ready`。`CellReceived → CellPublished`、`PageReceived → PageInstalled`、`HlodInstalled` 标出消费位置。若 `Ready` 很早但安装很晚，先看实体构建预算、父页、上传环和在途时间线，再决定是否增加 IO 线程。
-
-控制台的 `submitted`、`ready`、`failed`、`cancelled` 为累计任务数，`backpressure` 按尝试计数，`outstanding` 和 `reserved` 反映采样时仍占用的名额和估算字节。`bytes` 是累计登记的实际读取量。内存蓝图也可有大量成功任务而没有磁盘流量。
-
-纹理受两个方向的压力。请求很密时，[批次生成](../crates/engine-render-core/src/virtual_texture/reads.rs#L230)只合并同一代、文件中连续且确有需求的块，每次至多 16 块、256 KiB，不跨空隙预读。GPU 上传跟不上时，在途和待上传结果合计按每帧上传额度的四倍准入，上限 256 块，同时检查解码后的字节数。一个批次里即使只有一块仍有需求，整个返回缓冲在消费前都占额度。连续 16 帧未续期的需求会进入过期检查。
-
-排查时把 `TextureTile` 的 `ReadRange`、`DecodeTiles` 和 [上传](../crates/engine-render-core/src/virtual_texture/upload.rs#L139) 对起来看。`InvalidTile` 表示读到了坏块，可以继续用祖先 mip，同批其他正常块仍可用。`VTEX IO` 的 `startup` 还包含启动时同步读取的前缀，这部分没有经过后台通道。运行时生成的纹理和 VSM 仍由各自的生产者提供页。
-
-## 资源校验如何拦住错误帧
-
-[生命周期登记表](../crates/engine-rhi-vulkan/src/validation.rs)和[逐帧清单](../crates/engine-rhi-vulkan/src/validation/frame.rs)在启用后跟随设备。它们回答所有权与使用时序的问题。分配量、碎片、显存分类和驱动预算仍看[内存报告](gpu-memory.md)。
-
-| 阶段 | 核对内容 | 典型错误 |
-| --- | --- | --- |
-| 创建与绑定 | 分配、缓冲、图像、默认视图、各 mip 视图、采样与存储槽位、TLAS 的 ID 和父子关系 | 资源没有有效的底层分配，旧槽位重复登记 |
-| 导入图 | 固定当前 Vulkan 句柄的代次，图像别名范围与实际内存偏移和跨度对照 | 同名句柄已回收复用，临时图像绑定范围与声明不一致 |
-| 生成执行计划 | [两条队列的依赖验证](../crates/engine-render-core/src/rdg/validation.rs)逐批传播已完成的生产批次，检查每个活跃系统的前驱 | 列表顺序正确但另一条队列缺了实际等待 |
-| 补充隐式引用 | [GPU Scene](../crates/engine-render-core/src/gpu_scene.rs)保守声明着色器经设备地址、几何池、纹理表或加速结构访问的资源 | 图只登记描述表，底层缓冲提前退休 |
-| RHI 预检 | 缓冲区间、间接参数、BDA、加速结构构建、附件，以及[图像拷贝范围](../crates/engine-rhi-vulkan/src/validation/images.rs) | 起始字节合法但整个 BC 块越界，引用了刚被替换的资源 |
-| 提交与执行 | 所有检查通过才递增图形时间线。将读写点和信号写回整条父链，执行前再次检查保护范围 | 被拒的提交留下永远不会完成的信号，或者槽位在队列读取前失效 |
-| 延迟销毁和退出 | 核对最后使用、计划退休和实际释放。运行时及设备持有者释放后调用 `finish` | 先释放父图像、重复退休、仍有活对象 |
-
-例如，一个 8×8 的 BC5 区域需要 4 个 16 B 压缩块。1,024 B 的缓冲从偏移 976 开始只剩 48 B。预检会拒绝这次 64 B 上传，保留当前时间线值，并记录 `ImageCopy` 的错误。边缘 mip 允许最后一个块不足 4×4 个像素，拷贝尺寸仍按整块计算。验证器按当前 RHI 的紧密排列、单层拷贝语义核对格式。引入新格式或带显式行跨度的操作时需同步扩展该处。
-
-### 读一条资源记录
-
-先看 `faults` 和 `errors`。错误列表保留最先发生的 32 条。`live` 包含仍活跃的对象，`recent` 只保留最近销毁的 4,096 条记录。`next_id` 是累计创建的代次数。正常关闭后应看到 `live` 为空、`destroyed == next_id`、`faults == 0`。`checked_references` 统计每次提交触及的不同代次及其父级，不能解释成 draw 数。
-
-用 `id` 和 `parent` 沿槽位 → 视图 → 图像 → 分配查询。`first_write`、`last_read` 和 `last_use` 给出系统、pass、队列、帧号与图形时间线信号。`retire_after` 是允许回收的完成值，`destroyed_at` 是实际销毁时取得的完成值。某个访问字段为空代表清单未记录到该类访问，启动期的同步上传也可能如此。资源表无法枚举着色器任意计算出的地址，间接访问依赖上层补全声明。
-
-检查图像布局、执行屏障和 Vulkan API 约束时仍需 Khronos 验证层。建议单独在测试终端运行，避免基准误带验证开销。
-
-```powershell
-$env:VK_INSTANCE_LAYERS = 'VK_LAYER_KHRONOS_validation'
-$env:VK_LAYER_VALIDATE_SYNC = '1'
-cargo test --locked -p engine-rhi-vulkan -- --test-threads=1
-cargo test --locked -p engine-render-core consumer_needs_a_real_cross_queue_path
-cargo test --locked -p citadel-studio -- --ignored --test-threads=1 --nocapture
-```
-
-[负向用例](../crates/engine-rhi-vulkan/src/validation/tests.rs)刻意制造越界、重复退休和已销毁代次。单测打印的预期错误要与真实场景验证失败区分。回归时同时核对进程退出码、引擎报告以及验证层的 `VUID` 和 `SYNC-HAZARD`。
-
-## 扩展时的边界
-
-新增异步资产类型时，消费端负责定义完整键、代次、状态转换、就绪条件和回退。把读取、校验与解码放进有界通道，保留 `IoReceipt` 到实际发布点。新增 GPU 系统时同时补图访问、隐式资源声明和生命周期负例。排查慢帧先关联同一帧或同一请求，再分析各阶段各自的预算。
-
-目前世界文件、几何页、纹理和光追模板仍有各自的缓存键与版本。`static.rpack` 会检查源网格和影响聚合资格的材质签名。覆盖所有产物的统一依赖清单、跨设备输入回放与校准过的 CPU/GPU 共同时轴仍是后续工作。当前可复现的场景、命令、测量范围和硬件条件见[分区验证](partition-validation.md)。

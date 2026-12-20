@@ -1,156 +1,117 @@
-# 场景、世界与模拟
+# 场景包架构、双旗舰场景对比与实测基准（Scene Packages & Benchmarks）
 
-[首页](../README.md) · [模块索引](modules.md) · [渲染](rendering.md)
+> **覆盖层级**：[`engine-runtime`](./modules/engine-runtime.md)（`SceneRegistry` / `ScenePackage` / `SceneBuilder`）$\to$ [`scene-afterlight`](./modules/scene-afterlight.md)（Port Meridian）& [`scene-kovir`](./modules/scene-kovir.md)（Valdrest Fjord）$\to$ [`citadel-studio`](./modules/citadel-studio.md)（顶层装配根）  
+> **关联专题**：[渲染管线全景](./rendering.md) · [连续 LOD（CLOD）](./clod.md) · [GPU 显存与瞬态别名](./gpu-memory.md) · [运维与诊断手册](./operations.md)
 
-## 直接测试角色和流式加载
+`NewRustEngine` 将场景内容完全解耦为独立的 `scene-*` 插件包：底层全部 `engine-*` 与 `render-*` crate 对任何具体场景**零感知、零依赖**，仅在顶层应用 [`apps/citadel-studio/src/packages.rs`](../apps/citadel-studio/src/packages.rs) 中向 `SceneRegistry<SceneClock>` 注册可用场景包。当前工作区内置两座定位互补的旗舰级验证场景——极端城市高密度多灯压测场 **`scene-afterlight`（Port Meridian）** 与自然生态双骨架开放峡湾展示场 **`scene-kovir`（Valdrest Fjord）**。
 
-[Afterlight](modules/scene-afterlight.md) 是唯一内置场景。从仓库根目录运行 `cargo run --locked --release -p citadel-studio -- --scene afterlight`。按 F 启动或退出百秒巡游。先在街面观察派送机器人和发光店铺，再到楼顶观察遮挡和区块覆盖。查看 `--npcs 0`、`--npcs 48` 和 `--npcs 1150` 时的 `Agent sets`，区分总人数、模拟人数和姿态求值次数。
+---
 
-## 选择扩展位置
+## 1. 场景包契约与数据流（`ScenePackage` / `SceneBuilder`）
 
-| 需求 | 修改位置 |
-| --- | --- |
-| 调整标题、人数、镜头或加载半径 | 对应场景目录内的 `scene.json` |
-| 添加建筑、植被组合、路灯或出生点 | [Blender 城区装配](../scenes/afterlight/blender/district.py) 与 [路线](../scenes/afterlight/blender/parcel.py) |
-| 改变该场景的日夜、轨道、动作或材质策略 | [场景代码](../scenes/afterlight/src/) 和 [资产重建步骤](../assets/README.md) |
-| 改变实体生命周期、流送规则、物理步进或渲染算法 | 对应的 [引擎包](modules.md) |
-| 决定应用链接哪些构建器、使用哪个窗口或如何导出文件 | [Studio](../apps/citadel-studio/src/main.rs) |
+核心场景装载契约定义于 [`crates/engine-runtime/src/scene.rs`](../crates/engine-runtime/src/scene.rs) 与 [`crates/engine-runtime/src/scene/clock.rs`](../crates/engine-runtime/src/scene/clock.rs)：
 
-[SceneRegistry](../crates/engine-runtime/src/scene.rs) 读取清单，检查版本、相机、分区配置和已注册的 `builder`。`ScenePackage::load` 为一次加载创建一个新运行时，通过 `SceneBuilder` 交给场景构建函数，最后登记清单中的外部分区。构建失败会释放未完成的运行时。
+| 契约类型 | 核心职责与不变式 |
+| :--- | :--- |
+| **`Manifest` (`scene.json`)** | `version: 1` 强校验场景清单（`#[serde(deny_unknown_fields)]`）：声明 `builder`、`title`、`npcs`、分区流送配置 `streaming`（含 3 级 HLOD 代理配置）、可选外部区块 `chunks`、可选预烘焙静态目录 `render_blocks`（`static.rpack`）与 `CameraPath` 巡游轨道 |
+| **`SceneRegistry<S>`** | 按 `builder` 名称映射工厂函数 `fn(&mut SceneBuilder<'_>, &Path, usize) -> Result<S>` 与可选视点校正回调，支持无 GPU 检查清单与列出全部已发现场景 |
+| **`ScenePackage<S>`** | 持有校验后的 `Manifest` 与目录上下文，驱动 `load()`（初始化运行时与场景）或 `cook_cells()`（离线导出二进制 `static.rpack` + `cell_*.wcell`） |
+| **`SceneBuilder<'a>`** | 向场景包暴露严格受控的内容构建 API：`world()`、`assets()`、`render_config()`、`register_physics_body()`、`world_graph()`、`add_agent()`、`set_locomotion_for_skeleton()`、`needs_source_cells()` 与 `publish_cells()`；渲染线程、物理线程与工作池对场景包严格私有 |
+| **`CellBatch`** | 按源单元格坐标 `(z, x, y)` 确定性去重收集静态蓝图并在构建尾统一调用 `static_scene::install_cells`；外部 `.wcell` 覆盖所有同坐标源行；若已挂载 `static.rpack`，`needs_source_cells()` 返回 `false`，场景构建器直接跳过源实例递归展开 |
+| **`SceneClock` / `CelestialFrame` / `AuditShot`** | 与仿真共享 `FrameInput` 的昼夜时钟、天体光照广播资源以及用于 `--shots` / `--flicker-audit` 的标准审计机位契约 |
 
-### 复用已有场景
+```mermaid
+flowchart TD
+    Json["scenes/<name>/scene.json (Manifest v1 校验)"] --> Reg["SceneRegistry::load (仅在 citadel-studio 注册)"]
+    Reg --> Build["scene_xxx::build(&mut SceneBuilder, assets_dir, npcs)"]
+    Build --> Lib["导入 GLB 库 -> 分流 CLUSTER_LOD vs TRADITIONAL_MESH -> 烘焙风动/材质/覆盖对"]
+    Lib --> Dynamic["注册持久实体 / 物理碰撞体 / UAF 角色 / 多骨架 MotionBank / 自定义 WorldSystem"]
+    Dynamic --> Check{"builder.needs_source_cells() ?"}
+    Check -- "是 (无预烘焙 static.rpack)" --> Expand["Z-Up -> Y-Up 递归装配展开 & 光源物理缩放 -> 48m 单元分桶"]
+    Expand --> Pub["builder.publish_cells -> CellBatch 去重安装静态目录 + 3级 HLOD"]
+    Check -- "否 (已烘焙 static.rpack)" --> Cooked["零展开直接挂载 static.rpack + cell_*.wcell"]
+    Pub --> Ready["EngineRuntime 进入 60 Hz 固定步长仿真与全管线渲染"]
+    Cooked --> Ready
+```
 
-从 [Afterlight](../scenes/afterlight/scene.json) 复制清单到新目录，保留 `builder`，修改镜头和配置。若有场景相对路径资源，一起复制。运行 `--scene 新目录` 即可加载。`--list-scenes` 枚举场景根目录中包含清单的子目录。
+**CI 依赖防线（[`crates/engine-runtime/tests/module_boundaries.rs`](../crates/engine-runtime/tests/module_boundaries.rs)）**：强制断言全工作区所有 `engine-*` 与 `render-*` crate 的生产依赖中**绝不出现任何 `scene-*` crate**，确保引擎架构保持纯粹领域无关。
 
-清单使用版本 1，必填字段为 `version`、`builder`、`title`、`npcs` 和 `camera`。`streaming` 可按字段覆盖默认值。相机的 `keys` 至少有两项，`t` 从 0 到 1 严格递增。视线须有非零水平分量，`near` 为正数。镜头采样和输入规则见 [camera.rs](../crates/engine-runtime/src/camera.rs)。
+---
 
-[场景构建器](../scenes/afterlight/src/lib.rs) 接受 `--npcs` 覆盖。场景决定路线、骨架外观和镜头。引擎提供[移动与碰撞](mover.md)及[动画图](uaf.md)。
+## 2. `scene-afterlight` vs `scene-kovir` 全维度对比
 
-### 从一份新清单追踪角色
+| 对比维度 | **`scene-afterlight`（Afterlight \| Port Meridian）** | **`scene-kovir`（Kovir \| Valdrest Fjord）** |
+| :--- | :--- | :--- |
+| **仓库路径与手册** | [`scenes/afterlight/`](../scenes/afterlight/) · [模块手册](./modules/scene-afterlight.md) | [`scenes/kovir/`](../scenes/kovir/) · [模块手册](./modules/scene-kovir.md) |
+| **设计定位与压测重点** | 赛博港湾高密度霓虹都市：极限几何实例密度、万级局部灯 MegaLights、297 m 高空流式视野、3 级 HLOD 与多部件角色动作审查 | 北欧峡湾中世纪海港（灵感源自 *The Witcher 4* UE 5.6 演示）：自然地貌、4 层三平面山地积雪、千株 12 骨风动松林与 SGGX 体素、双骨架异构 UAF 人群 |
+| **Blender 离线资产管线** | [`scenes/afterlight/blender/build.py`](../scenes/afterlight/blender/build.py)（20+ 模块）$\to$ 17 GLB 库 + `district.json` + `inventory.csv` | [`scenes/kovir/blender/build.py`](../scenes/kovir/blender/build.py)（Blender 5.3.1）$\to$ 11 GLB 库 + `kovir.json` + `inventory.csv` |
+| **唯一模型 / 唯一三角形** | **84 模型** · **4,748,726 唯一三角形**（单模型 `GlassOrchid` 1.276M） | **76 模型** · **188,706 唯一三角形** |
+| **场景总实例 / 源三角形** | **175,481 实例** · **1,442,905,830（14.43 亿）源三角形** | **2,210 实例** · **4,641,602（4.64M）源三角形** |
+| **局部光源规模** | **13,992 盏**（含 **7,398** 投影灯：点光/聚光/管状面光，功率按 $P_0 s^2$ 物理缩放） | **34 盏**（含 **21** 投影火盆/铁匠炉暖光） |
+| **空间分区与 3 级 HLOD** | **2,390 个 $48\text{ m}$ 单元**；`active=80m`、`prefetch=152m`、`leaf=128m`、`max_error=0.85px` | **21 个 $48\text{ m}$ 单元**；`active=96m`、`prefetch=180m`、`leaf=144m`、`max_error=0.85px` |
+| **高空动态代理地平线** | $R_{\text{proxy}}(y) = \min\bigl(310 + 3.2\max(y - 16, 0),\; 716\bigr)\text{ m}$ | $R_{\text{proxy}}(y) = \min\bigl(420 + 4.0\max(y - 16, 0),\; 820\bigr)\text{ m}$ |
+| **风动与体素植被** | 庭院/街道风动绿化 + 成对几何体离线 `bake_coverage_pair` 滤除远距莫尔条纹 | **1,393 株 12 骨层次化风动针叶松与灌木**（32 组双帧风场变体 + SGGX 体素回退） |
+| **角色与骨架体系** | **48 名** 7 材质部件共享骨架 `Pico` 快递员（136,548 三角/人）+ 可选 Tick 寻址 `Performer` 动作审查 | **双独立骨架 65 人**：1 名 26 骨骑马主角 `KelpieRider`（林间 `gallop` / 集市 `trot` 自动切步态）+ 64 名 13 骨村民/商贩 |
+| **自定义世界系统** | `AfterlightTransit`（解析折返三角波高架列车）$\parallel$ `AfterlightSky`（并发波次，单 VSM 主光太阳/月光切换） | `KovirSky`（高纬度 $27^\circ$ 暖金斜阳 / 冷月单 VSM 主光切换 + 4 层山地/积雪/微湿参数） |
+| **默认时段与曝光曲线** | $h_0 = 20.65\text{ h}$（海港蓝调夜幕），$\text{EV}(h) \in [-0.70, -0.20]$ | $h_0 = 15.25\text{ h}$（北欧午后黄金斜阳），$\text{EV}(h) \in [-0.35, +0.20]$ |
+| **主巡游与审计机位** | 44 关键帧 / 100 s（1.17 m 夜市 $\to$ 297 m 高空 $\to$ 锦鲤庭院）+ 7 专项镜头 + 5 审计机位（`market`/`bar`/`rooftops`/`koi`/`garden`） | 12 关键帧 / 90 s 五幕环路（松林 $\to$ 石桥 $\to$ 铁匠铺 $\to$ 码头 $\to$ 40 m 峡湾雪峰）+ 5 审计机位（`forest_ride`/`bridge_approach`/`market_forge`/`harbor_pier`/`fjord_overview`） |
 
-先在仓库根目录构建 Release。下例只在 `target` 下建立一个新目录，沿用 Afterlight 构建器，把默认人数改成 1。用 UTF-8 无 BOM 写入 JSON，保留嵌套镜头数组。
+### 关键场景数学契约速览
+
+1. **Blender Z-Up $\to$ 引擎 Y-Up 递归装配展开**（两场景共用）：
+
+$$
+\operatorname{yup}(x, y, z) = (x,\; z,\; -y), \qquad
+\mathbf{p}' = \mathbf{p}_p + \mathbf{q}_p \cdot \bigl(\mathbf{s}_p \odot \operatorname{yup}(\Delta\mathbf{p})\bigr), \qquad
+I = P_0 \cdot s^2
+$$
+
+强制校验旋转子装配不存在水平非均匀剪切（$\psi = 0 \lor |s_x - s_z| < 10^{-4}$），递归深度 $\le 12$。
+2. **高架列车零漂移解析三角波**（`scene-afterlight`）：
+
+$$
+u(t) = (x_0 + L + v \cdot t) \bmod (4L), \qquad
+\Delta x(t) = L - |u(t) - 2L| - x_0
+$$
+
+3. **黄金比例低差异人群相位分布**：以 $\varphi^{-1} \approx 0.61803398875$ 打散所有 NPC 初始位置与步速（Afterlight $v_i \in [0.89, 1.21]\text{ m/s}$，Kovir $v_i \in [1.05, 1.43]\text{ m/s}$），彻底消除人群同步踏步。
+
+---
+
+## 3. RTX 5070 真机基准与遥测对比（1280×720）
+
+以下基准均在 **NVIDIA GeForce RTX 5070（1280×720、`--benchmark 240 --validate-resources` 零回读四级流水线）** 上由当前重构分支实测采得：
+
+| 实测指标 | **Afterlight（Port Meridian）** | **Kovir（Valdrest Fjord）** |
+| :--- | :---: | :---: |
+| **平均帧率 / 平均帧耗时** | **92.2 FPS / 10.84 ms** | **126.5 FPS / 7.90 ms** |
+| **Sync2 全局屏障折叠 (`in -> sub`)** | **`386 -> 195`（-49.5%）** | **`345 -> 181`（-47.5%）** |
+| **RDG 瞬态显存别名节省** | **42.09 MiB**（物理堆 `30.00 MiB`） | **42.09 MiB**（物理堆 `30.00 MiB`） |
+| **GPU 活跃显存（Auto RT / VSM）** | **2,134.07 MiB** / **2,233.27 MiB** | **1,503.23 MiB**（`RayTracing = 32.19 MiB`） |
+| **驱动本地堆占用 / 总预算** | `2,598.52 / 11,175.00 MiB`（`Normal`） | `1,958.52 / 11,175.00 MiB`（`Normal`） |
+| **MegaGeometry 规模** | `647 meshes, 709 BLAS, 41,392 templates` | `161 meshes, 214 BLAS, 1,656 templates` |
+| **资源与屏障合法性 (`faults`)** | **`0`** | **`0`** |
+
+---
+
+## 4. 场景运行与离线烘焙命令
 
 ```powershell
-$sample = Join-Path 'target' ('my-city-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $sample | Out-Null
-$manifest = Get-Content 'scenes/afterlight/scene.json' -Raw -Encoding UTF8 | ConvertFrom-Json
-$manifest.title = 'One Courier'
-$manifest.npcs = 1
-$path = Join-Path $sample 'scene.json'
-[IO.File]::WriteAllText($path, ($manifest | ConvertTo-Json -Depth 32), [Text.UTF8Encoding]::new($false))
-$studio = '.\target\release\citadel-studio.exe'
-& $studio --scene $sample --benchmark 60
-& $studio --scene $sample --system-graphs "$sample/graph" --graph-frame 12
-$graph = Get-Content "$sample/graph/world.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-$graph.metadata | Select-Object scene,npcs,frame_index
-$graph.nodes | Where-Object { $_.name -match 'Mover|Animation|Afterlight' } |
-    Sort-Object level | Format-Table name,level,batch
+# 1. 列出工作区已注册与发现的场景包
+cargo run --release -p citadel-studio -- --list-scenes
+
+# 2. 运行双旗舰场景 240 帧零回读基准与资源合法性验证
+cargo run --release -p citadel-studio -- --scene scenes/afterlight --benchmark 240 --validate-resources
+cargo run --release -p citadel-studio -- --scene scenes/kovir --benchmark 240 --validate-resources
+
+# 3. 离线导出二进制场景分块包（static.rpack + cell_*.wcell + scene.json）
+cargo run --release -p citadel-studio -- --scene scenes/afterlight --cook-cells target/cooked/afterlight
+
+# 4. 导出双场景标准 5 机位静帧与 16 帧视觉闪烁回归审计
+cargo run --release -p citadel-studio -- --scene scenes/afterlight --shots target/shots/afterlight
+cargo run --release -p citadel-studio -- --scene scenes/kovir --flicker-audit target/audit/kovir
+
+# 5. 运行 scene-afterlight 单元测试与 CI 依赖边界守卫
+cargo test -p scene-afterlight --offline --locked
+cargo test -p engine-runtime --test module_boundaries --offline --locked
 ```
-
-检查输出的标题 `One Courier`、人数和帧号。`AfterlightSky` 和 `AfterlightTransit` 位于 `StreamingCommit` 与 `PreSimulation` 之间。运动结果先于姿态求值。打开 `$sample/graph/systems.html` 可继续追到渲染和队列。
-
-给命令额外传 `--npcs 0` 可覆盖新清单人数。天空和列车仍然运行。路线和控制器见 [dispatch.rs](../scenes/afterlight/src/dispatch.rs)。
-
-### 添加新构建器
-
-1. 在 `scenes/<name>/` 建立含 `Cargo.toml`、`scene.json` 和 `src/lib.rs` 的包。构建函数接收 `SceneBuilder`、资源路径及 NPC 数，返回场景状态。Studio 使用 `SceneClock` 作为公共状态。
-2. 在 [工作区清单](../Cargo.toml) 添加成员，在 [Studio 清单](../apps/citadel-studio/Cargo.toml) 添加路径依赖。
-3. 在 [catalog](../apps/citadel-studio/src/packages.rs) 调用新包的 `register`，把清单的 `builder` 对应到注册名，重新编译。新增 Rust 构建器需要编译链接。清单可在运行前独立修改。
-4. 先用 `--list-scenes` 核对识别结果，再用 `--scene <name> --npcs 0 --benchmark 30` 验证世界创建与离屏渲染，最后按默认人数运行。
-
-在场景包内定义可选组件。`SceneBuilder::systems` 提供类型化组件和资源任务，`SceneBuilder::world_graph` 提供命名系统、逻辑读写及前后置依赖。节点和字段的生命周期见[两张系统图](system-graphs.md)与[世界分区与 ECS](world-ecs.md)。
-
-[sky.rs](../scenes/afterlight/src/sky.rs) 通过 `SceneClock` 计算天体状态，发布 `CelestialFrame` 供相机和系统读取。设备和队列由渲染端管理。
-
-## 按需读取分区
-
-建议在场景构建器内一次调用 `SceneBuilder::publish_cells`，用 `ChunkBlueprint` 交给引擎拆分视觉行和玩法实体。直接向 World 注册的来源和清单中的 `chunks` 仍按实体分层加载。下面是可加入清单的 JSON 片段。
-
-```json
-{
-  "chunks": [
-    { "coord": [12, -3], "file": "chunks/district.json" }
-  ]
-}
-```
-
-路径相对场景目录解析。清单使用 X、Z 两个坐标，分区文件中的 Y 固定为 0。最小的 `chunks/district.json` 如下。
-
-```json
-{
-  "coord": [12, 0, -3],
-  "shared_entities": [],
-  "proxy_entities": [],
-  "detail_entities": []
-}
-```
-
-三组数组都保存 `EntitySpawnDesc`。跨层存在的内容只放 `shared_entities`，有意设计的两种替代表现才分别放另外两组。示例为空分区。坐标不匹配在读取时返回错误，同一清单不能重复声明坐标。文件来源覆盖重合坐标的内存来源。
-
-[`SceneBuilder::publish_cells`](../crates/engine-runtime/src/scene.rs) 先按三维坐标收集，重复提交以最后一份为准。构建函数返回后，先排除清单里外部文件占用的 `[x, 0, z]`，再把剩下的蓝图拆为实体层和静态渲染块。这样用外部空格替换旧格也能移除树木等纯视觉放置。指定 `render_blocks` 后，整个静态目录和配套实体格都由打包结果提供。改布局时一起重新导出。
-
-## 二进制分区
-
-在仓库根目录构建 Studio。下例生成一个新的目录，原有清单保持不变。输出路径已存在时需指定另一个目录。
-
-```powershell
-cargo build --release --locked -p citadel-studio
-$studio = "target/release/citadel-studio.exe"
-& $studio --scene afterlight --cook-cells target/afterlight-cooked
-& $studio --scene target/afterlight-cooked --npcs 500 --width 1280 --height 720 --benchmark 600
-```
-
-1. `ScenePackage::cook_cells` 从已注册的来源读取共享与附加层，按坐标写出剩余的 `.wcell`、可选的 `static.rpack` 和 `scene.json`。Afterlight 默认编排产生 2,352 个分区文件和 174,611 个静态原始行。需要 Vulkan 和原场景资产。重新加载时构建器仍建立资产、角色和行为，`render_blocks` 存在时跳过内存分区的再次发布。
-2. [文件格式](../crates/engine-world/src/streaming/cell.rs) 的 v2 为 60 字节小端文件头，记录 `NRECell` 加零、版本、三个坐标和三组长度与 CRC32。Postcard 分层编码，每层最多 512 MiB。v1 两层仍可读。渲染目录和按需读取的 HLOD 网格见[文件与启动](streaming.md#文件与启动)。
-3. 文件中的资源引用沿用构建器注册的 `AssetId`。导出内容是分区来源，运行中修改的实体状态、控制器和外部资产不在文件内。使用同一个构建器和匹配的资产版本。现有 JSON 分区仍可加载。
-
-## 驻留与更新
-
-[StreamSources](../crates/engine-world/src/streaming.rs) 携带视点、预测位置与主模拟中心。`World::set_simulation_origins` 可补充模拟中心。下表为没有额外配置的引擎默认距离，退出有 28 米缓冲。显式配置 `simulation` 后按四个域分别计算，`view_coverage` 还会按视场向前延伸。Afterlight 基础详细和远景范围分别为 152、310 米，退出缓冲 9 米。
-
-| 状态 | 进入条件 | 数据和模拟 |
-| --- | --- | --- |
-| `ActiveSim` | 默认距模拟中心不超过 320 米，显式配置取各域并集 | 共享和详细附加行，各域单独启停 |
-| `LoadedDormant` | 距视点或预测位置不超过 520 米 | 共享和详细附加行，保留姿态 |
-| `ProxyOnly` | 距视点或预测位置不超过 1,800 米 | 共享和远景附加行 |
-| `Unloaded` | 无实体需求 | 释放编排行并保留来源。静态表示树另算 |
-
-`streaming.elevated_horizon` 提高远景格与远景渲染页的覆盖上限。下面节选自 [Afterlight](../scenes/afterlight/scene.json)。
-
-```json
-{
-  "proxy_radius_m": 310,
-  "elevated_horizon": {
-    "start_y_m": 16,
-    "extra_radius_per_m": 3.2,
-    "max_radius_m": 716
-  }
-}
-```
-
-取当前与预测视点较高的 Y。高出世界坐标 16 米的部分每米增加 3.2 米远景半径，上限 716 米。高度不会扩大角色模拟范围。
-
-运行时通过 `stream_frame_view` 传入带视场和高度的视图。Afterlight 向前预测 0.53 秒，限制为 64 米，保留退出视野的视觉内容 0.5 秒。模拟进出优先，接着处理视野空白。`stream_sync_view` 用于同步定位和审计。测量异步流送应使用 `--benchmark`。
-
-树干、树冠、风动和共享材质只编排一次。启用 `representation` 时，大量静态行按独立空间层级进入渲染目录，远景既可以保留原始几何，也可以使用真实合并网格。空 `proxy_entities` 不会自动简化实体。修改空间布局或编排规则后请重新烘焙到新目录。
-
-- `streaming.io_workers` 默认为 4，支持 1 到 32。世界格、聚合网格和几何页共用[异步 IO](infrastructure.md#共用异步-io)。每个消费者独立计数，取消和过期的票据不能覆盖新请求。
-- 默认每帧最多完成 24 次状态切换，构建 2048 行，目标提交时间 1.5 ms。Afterlight 覆盖成 28 次和 1,200 行。分区行数超过 256 或一帧行上限时启动[隐藏构建](../crates/engine-world/src/world/partition/build.rs)。每个 World 同时最多一个隐藏构建，其他小分区仍可使用剩余预算。等待期间旧代理继续渲染，预留的实体无法被查询，也不向物理线程提交。完成后一次替换层级。取消时回收块和预留 ID。
-- `committed_entities` 统计本次构建行数，包含尚未发布的 `staged_entities`。`pending_reads` 是尚未得到结果的请求数，`pending_builds` 是未完成构建数，`deferred_transitions` 统计未达目标的状态变化。构建行数有硬上限，时间按批次检查。最终发布、旧层退役以及资源分配可能超过时间目标。
-- 未设 `view_coverage` 时预测距离限制为一个分区，默认预测 0.2 秒。`simulation_origin` 让离开角色的镜头继续保持角色附近的模拟。同步模式使用当前视点作为预测点，保留独立模拟中心。
-- `World::stream_sync` 用于显式指定来源的同步加载。`update_streaming(position)` 将视点、预测点和主模拟中心设到同一点，可用于初始化。捕获时的同步分区加载不会强制所有 GPU 虚拟页立刻驻留。
-- 场景分层数据与运行时生成的实体分开管理。蓝图中的可移动对象首次跨区后转为运行时对象。它仍按自身位置切换模拟，原分区重载时会跳过对应的蓝图行。直接生成的常驻对象由场景控制。
-
-## 物理、移动与动画
-
-[运行时系统图](../crates/engine-runtime/src/runtime/graph.rs) 先领取上一次求解，`PhysicsFeedback` 发布动态位姿和接触。流送、固定步任务和 `PhysicsBindings` 完成后，`SceneQuery` 发布本帧可读视图。`PreMovement` 可用它生成控制意图。`NpcMover` 的结果随后更新角色胶囊，动画与骨骼求值完成后才提交异步模拟。
-
-[Mover](../crates/engine-mover/src/mover.rs) 独立维护角色根变换、速度、跳跃次数和移动模式。`SceneBuilder::add_agent` 自动将角色注册为运动学胶囊。场景行为通过 `AgentMotion` 提交意图。[姿态任务](../crates/engine-uaf/src/traits/presentation.rs) 使用工作线程本地的临时姿态和矩阵缓冲。默认调度以投影高度估计值决定更新频率。`AgentPolicy.max_pose_hz` 还能限制非关键状态的最高更新频率。
-
-| 条件 | 姿态更新目标 |
-| --- | --- |
-| 选中、运动扭曲、离地、明显冲击等关键状态，或大于 48 像素 | 每帧 |
-| 大于 20 且不超过 48 像素 | 30 Hz |
-| 其余活动角色 | 15 Hz |
-
-首次激活、瞬移、动画图状态切换、冲击和动作范围变化会触发刷新。该策略减少完整姿态求值的次数，单次求值仍包含骨骼层级计算。定位角色抖动时分别检查物理插值、动画更新间隔和快照里的当前与前一帧变换。

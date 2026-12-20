@@ -1,123 +1,144 @@
-# 模块边界、依赖约束与开放扩展指南
+# 模块依赖边界、CI 静态守卫与开放扩展契约
 
-[项目首页](../README.md) · [全部 25 个模块](modules.md) · [引擎全景架构](architecture.md) · [查看执行图](system-graphs.md) · [光照装配](lighting/frame.md)
+> 本文档直接映射并逐条阐释 CI 边界测试 [`crates/engine-runtime/tests/module_boundaries.rs`](../crates/engine-runtime/tests/module_boundaries.rs) 的全部审计规则，以及基于 `cargo metadata --no-deps --format-version=1 --offline --locked` 提取的全部 **26 个 Workspace Crate 真实依赖图**与禁止依赖矩阵。
 
-在 25 包工作区中评估一次改动，必须同时检查三层边界：**编译期包依赖**、**运行期数据读写依赖**、以及**内存表示与历史生命周期契约**。通过编译只代表第一层成立。
-
-| 边界层级 | 核心问题 | 自动化校验与源码入口 |
-| --- | --- | --- |
-| **编译依赖** | 哪个包被允许导入哪些类型与实现 | 各包 `Cargo.toml`、[module_boundaries.rs](../crates/engine-runtime/tests/module_boundaries.rs) |
-| **数据依赖** | 谁生产、何时提交、消费者在哪一帧/哪一队列读取 | [WorldSystemGraph](../crates/engine-runtime/src/runtime/graph.rs)、[default_render_systems](../crates/engine-runtime/src/render_systems.rs)、[RDG 编译器](../crates/engine-render-core/src/rdg/plan.rs)、[动态 1D 区间瞬态堆](../crates/engine-render-core/src/rdg/transient.rs) |
-| **表示与寿命** | 两侧是否对齐坐标系、单位、内存步长、实体代次与历史失效规则 | [motion 契约](../crates/engine-core/src/motion.rs)、[layout.rs](../crates/engine-render-core/src/layout.rs)、[history.rs](../crates/engine-render-core/src/history.rs)、[ResourceValidation](../crates/engine-rhi-vulkan/src/validation/frame.rs) |
+[返回文档中心](./README.md) · [引擎全景架构](./architecture.md) · [26 个模块总索引](./modules.md) · [基础设施与并发原语](./infrastructure.md)
 
 ---
 
-## 1. 强制编译期边界（CI 自动化断言）
+## 1. CI 静态依赖审计机制
 
-[crates/engine-runtime/tests/module_boundaries.rs](../crates/engine-runtime/tests/module_boundaries.rs) 解析 `cargo metadata --no-deps --offline --locked`，对生产依赖（`normal`）执行硬性不变量，并由工作区 `Cargo.toml` 共同维护以下隔离规则：
+在大型多 Crate 引擎仓库中，仅靠口头约定几乎必然发生“为了省事引入一个反向依赖”导致的架构腐化。`NewRustEngine` 将架构红线直接固化为自动化集成测试 [`feature_packages_do_not_import_their_consumers_or_peers`](../crates/engine-runtime/tests/module_boundaries.rs#L23-L94)：
 
-1. **引擎/渲染层不可依赖场景层**：任何 `engine-*` 或 `render-*` 包禁止依赖 `scene-*`。
-2. **渲染功能包彼此完全隔离**：8 个 `render-*` 包之间不可互相导入，`engine-render-core` 也不可导入任何 `render-*` 功能包；默认管线仅在 [engine-runtime/src/render_systems.rs](../crates/engine-runtime/src/render_systems.rs) 统一装配。
-3. **后端无关 RHI 隔离与隐藏 `ash::vk`**：
-   - [engine-rhi](../crates/engine-rhi/src/lib.rs) 零 `ash` / `gpu-allocator` / 平台 WSI 依赖；
-   - `engine-rhi-vulkan` 不再公开 re-export `ash::vk`，仅保留窄范围的 [vulkan_interop.rs](../crates/engine-rhi-vulkan/src/vulkan_interop.rs) 专供厂商 SDK 插件（`render-ngx`）使用；
-   - `render-geometry`、`render-material`、`render-lighting`、`render-denoise`、`render-effects`、`render-post` 全部**零 `engine-rhi-vulkan` 与零 `ash` 生产依赖**，仅依赖 `engine-render-core` 与 `engine-rhi`（`render-geometry` 通过 `engine-rhi::RenderEncoder` 与 `DynamicRenderingPassDesc` 录制二级光栅命令；目前仅有惰性持有 VSM 物理显存资源的 `render-shadow` 与 FFI 桥接的 `render-ngx` 依赖 `engine-rhi-vulkan`）。
-4. **去中心化构建期着色器编译**：`engine-shader-build` 作为零工作区依赖的 `build-dependencies` 供 `engine-render-core` 及全部 7 个核心 `render-*` 包在各自 `build.rs` 中独立调用，避免单点中心编译。
-5. **UI 与遥测严格单向收敛**：`engine-ui` 在工作区内仅依赖 `engine-telemetry`（`bridge` 特性）；`engine-telemetry` 默认零工作区依赖，开启 `bridge` 后仅允许依赖 `engine-core` 与 `engine-jobs`。
-6. **动画与世界存储独立于执行器**：`engine-uaf` 生产依赖禁止导入 `engine-mover` 或 `engine-physics`（仅允许在 `dev-dependencies` 中用于端到端测试）；`engine-world` 禁止依赖 `engine-physics`、`engine-uaf`、`engine-mover` 或 `engine-render-core`。
-
----
-
-## 2. 跨模块依赖倒置的五大关键契约
-
-### 2.1 后端无关 RHI 与去中心化管线/资源契约
-
-- **抽象层（`engine-rhi`）**：统一不透明句柄（`BufferHandle`、`ImageHandle`、`PipelineHandle` 等）、格式与屏障枚举、`ComputePipelineDesc`/`GraphicsPipelineDesc`、`RenderEncoder`/`ImmediateEncoder`、`RayTracingBackend` 与跨平台 `SwapchainConfig`。
-- **着色器归属（`engine-shader-build`）**：各渲染包在自己的 `build.rs` 中通过 [compile_crate_shaders](../crates/engine-shader-build/src/lib.rs) 编译专属 Slang 入口；工具自动生成与 [layout.rs](../crates/engine-render-core/src/layout.rs) 对齐的 `engine_layout.slang`，并递归跟踪 `#include` / `import` 传递依赖，修改某功能包的着色器不会触发其他 6 个渲染包重编。
-- **运行期所有权（`PipelineRegistry` + `FeatureStorage`）**：[pipeline_registry.rs](../crates/engine-render-core/src/pipeline_registry.rs) 彻底取代了中心化管线结构体。每个 `render-*` 包在首次启用时经 `PipelineRegistry` 并行编译专属管线（自动读写磁盘 `VkPipelineCache`），并将管线句柄、持久缓冲/图像（`get_or_init`）或随视口自动淘汰的分辨率相关目标（`get_or_init_extent`）保存在自己的 `FeatureStorage` 类型槽内。
-
-### 2.2 Mover ↔ UAF 协作契约（经 `engine-core::motion`）
-
-`engine-mover` 与 `engine-uaf` 均只依赖 `engine-core`，通过共享契约完成翻越选片与固定步根运动驱动：
+1. **审计数据源**：测试执行 `cargo metadata --no-deps --format-version=1 --offline --locked`，直接解析 Cargo 真实依赖图 JSON，避免手工维护依赖清单漂移。
+2. **受审计包集合（23 个库 Crate）**：覆盖所有名称以 `engine-`（15 个）或 `render-`（8 个）开头的库包；顶层消费包（`scene-afterlight`、`scene-kovir`、`citadel-studio`）处于依赖图顶端，不受反向禁止约束。
+3. **仅审计生产依赖（`dep.kind.is_none()`）**：
+   - 严格拦截 `[dependencies]` 下的架构越界；
+   - 刻意放行 `[dev-dependencies]`（允许子系统在集成测试中装配真实对端验证端到端闭环，如 `engine-uaf` 测试引入 `engine-mover` + `engine-physics`、`render-lighting` 测试引入 `engine-rhi-vulkan`、`engine-ui` 测试引入 `engine-runtime`）；
+   - 刻意放行 `[build-dependencies]`（允许 8 个渲染包在构建期调用 `engine-shader-build`、`render-ngx` 可选调用 `cc`），确保构建工具零污染运行时二进制图。
 
 ```mermaid
-sequenceDiagram
-  participant C as 场景行为 (AgentBehavior)
-  participant M as engine-mover (MoverComponent)
-  participant Q as engine-physics (QueryView)
-  participant A as engine-uaf (AnimationGraph / EvaluationGraph)
-  participant R as engine-runtime (NpcMover)
-
-  C->>M: 提交移动 / 跳跃 / 翻越 / 滑铲意图
-  M->>Q: 探测障碍正面、顶面与落点支撑 (静/动分离 Qbvh)
-  Q-->>M: 返回 TraversalProbe 几何测量
-  M->>A: TraversalMotion::select_traversal(probe, admissible)
-  A->>M: 按代价给出候选片段的累计根轨迹
-  M->>Q: 分段胶囊扫掠验证整条路径是否无穿插
-  M-->>A: 回调返回接受或拒绝
-  A-->>M: 返回通过校验的片段标识与按相位采样函数
-  M-->>R: 输出实际接受的 RootMotionDelta、支撑与预测轨迹
-  R->>A: 传入 PhysicsAnimFeedback 与显示根局部接触目标
+flowchart LR
+    Meta["cargo metadata --no-deps --offline --locked"] --> Filter["筛选 23 个 engine-* / render-* 包"]
+    Filter --> Prod["仅保留生产依赖 (dep.kind.is_none())"]
+    Prod --> R1["规则 1: 禁依赖 scene-*"]
+    Prod --> R2["规则 2: render-* 与 engine-render-core 禁依赖 render-*"]
+    Prod --> R3["规则 3: 5 个纯特性渲染包禁依赖 engine-rhi-vulkan / ash"]
+    Prod --> R4["规则 4: engine-ui / engine-telemetry 严格白名单"]
+    Prod --> R5["规则 5: engine-uaf 禁依赖 engine-mover / engine-physics"]
+    Prod --> R6["规则 6: engine-world 禁依赖执行器"]
 ```
 
-### 2.3 UAF 骨架解耦与逐角色 Skeletal LOD（`AbstractSkeleton` + `JointPlan`）
+---
 
-- 经 `engine-uaf::abstract_skeleton`，动画资产（`MotionBank`）、混合遮罩（`AbstractBlendMask`）与 Pose Search 通道通过语义标签和集合解耦具体骨架命名；绑定阶段一次性烘焙为 O(1) 整型表。
-- `RigConsumers`（`engine-runtime`）与 `SkeletonBankBinding::set_required_joints`（`engine-uaf`）按所有网格蒙皮影响、挂点与 IK 生成父封闭的 `JointPlan`，并对拥有 `BoneCollider`/`AssemblyComponent` 的单个角色以 `full_skeleton_actors` 单独要求全骨架 FK，不影响共享同一骨架的其他远景角色。
+## 2. 六条 CI 强制依赖红线逐条解析
 
-### 2.4 渲染功能包解耦契约（`RenderSystem` + `RenderBlackboard` + 动态 1D 区间 RDG）
+下表逐条对应 [`crates/engine-runtime/tests/module_boundaries.rs`](../crates/engine-runtime/tests/module_boundaries.rs#L49-L92) 中的每一条 `assert!` 断言：
 
-- **声明式资源请求合并**：`InstanceSync` 后，框架调用全部 `RenderSystem::request_resources(&mut RenderRequests)` 聚合光追（`primary_shadows` / `local_visibility` / `surface_queries`）与缓存需求（`camera_light_grid` / `world_lights` / `occluder_revisions` / `lighting_cache` / `diffuse_hit_guide`），再结合 `RayTracingBackend` 硬件能力统一决策。
-- **类型化黑板槽**：功能包通过 `RenderBlackboard` 的具名靶位及自定义 `TypeMap` 槽（`SkySpecular`、`FilteredShadow`、`SpecularSignal`、`LightingCacheFrame`、`DirectionalCache`、`DiffuseSignal`、`VsmResources` 等）传递中间产物。
-- **声明式瞬态图像与自动寿命别名**：需要新增瞬态颜色靶的插件只需调用 `RenderSystemGraph::declare_transient_image(TransientImageDesc)`，指定其对应的逻辑产物名。RDG 在图编译期通过 `transient_lifetimes()` 与 `pack_transient_intervals` 自动计算所有靶位的精确生命周期并装箱到共享 `TransientMemoryHeap` 中，无需维护任何手工堆分组或复用顺序提示。
-
-### 2.5 外部重建契约（`ExtensionRequest` + `ReconstructionProvider`）
-
-`render-post` 与 `engine-runtime` 均不依赖 `render-ngx`。宿主仅在组合根 [apps/citadel-studio/src/packages.rs](../apps/citadel-studio/src/packages.rs) 注入工厂 `render_ngx::create`：
-- 设备创建阶段通过 `engine_rhi::ExtensionRequest` 协商实例/设备扩展；
-- `render-ngx` 仅通过 `engine_rhi_vulkan::vulkan_interop` 读取最小原生句柄（`VkInstance`/`VkPhysicalDevice`/`VkDevice`/`VkCommandBuffer`/`VkImage`）对接 NGX C++ FFI；
-- 帧内通过 `engine_render_core::reconstruction::ReconstructionProvider` 发出 `ExternalDispatch`，任意运行时异常自动在同帧回退原生计算着色器解析。
+| 规则编号 | 约束范围（源 Crate） | 禁止 / 白名单规则（目标 Crate） | 失败断言消息 | 架构设计动机 |
+| :---: | :--- | :--- | :--- | :--- |
+| **Rule 1** | 全部 `engine-*` 与 `render-*`（23 包） | **禁止** `to.starts_with("scene-")` | `"scene ownership reversed: {name} -> {to}"` | **单向场景归属**：引擎与渲染层必须保持完全场景无关（通过显式位标志与开放注册表驱动），场景包只能单向注册进 `engine-runtime::SceneRegistry`，绝不允许场景细节反向污染引擎内核。 |
+| **Rule 2** | 全部 `render-*`（8 包）及 `engine-render-core`（共 9 包） | **禁止** `to.starts_with("render-")` | `"assemble features in runtime: {name} -> {to}"` | **去中心化渲染特性零互依**：渲染内核不依赖上层特性，8 个特性渲染包彼此完全隔离且可独立增删替换；跨特性通信仅通过 `engine-render-core` 的逻辑产品名、黑板与 `RenderRequests` 进行，最终在 `engine-runtime::default_render_systems()`（及 `citadel-studio` 对 `render-ngx` 的工厂注入）中装配。 |
+| **Rule 3** | `render-lighting`、`render-denoise`、`render-effects`、`render-material`、`render-post`（5 包） | **禁止** `engine-rhi-vulkan` 或 `ash` | `"use render-core commands: {name} -> {to}"` | **后端抽象解耦**：强制核心特性包仅经由 `engine-render-core` 与 `engine-rhi` 录制 RDG / `RenderEncoder` 命令与托管资源（`FeatureStorage` / `PipelineRegistry`）。注：`render-geometry` 在当前 `Cargo.toml` 中同样保持零 `engine-rhi-vulkan` / `ash`（共 6/8 包零 Vulkan 直连）；仅 `render-shadow`（懒分配持久化 `VsmShadowState`）与 `render-ngx`（经 `vulkan_interop` 传原生句柄给 NVIDIA NGX SDK，且 `ash` 收口于可选 `sdk` feature）合法依赖 `engine-rhi-vulkan`。 |
+| **Rule 4** | `engine-ui` 与 `engine-telemetry` | 当目标以 `engine-` 或 `render-` 开头时执行**严格白名单**：<br>• `engine-ui` 仅允许 `engine-telemetry`<br>• `engine-telemetry` 仅允许 `engine-core`、`engine-jobs` | `"keep UI reports independent: {name} -> {to}"` | **非阻塞 UI 与遥测极简隔离**：确保 `gpui` 编辑器永远无法触及 ECS `World`、物理引擎或 Vulkan 上下文，全部数据交换强制流经无锁 `UiBridge`；同时防止 `engine-telemetry` 膨胀为隐式万能总线（其默认构建更是零依赖，仅 `bridge` 特性引入 `engine-core` 与 `engine-jobs`）。 |
+| **Rule 5** | `engine-uaf` | **禁止** `engine-mover` 或 `engine-physics` | `"use motion contracts: {name} -> {to}"` | **运动与动画契约解耦**：动画求解器仅消费纯数据契约 `engine-core::motion`（`RootMotionDelta`、`TrajectoryPrediction`、`TraversalMotion`、`MotionProgram`），彻底消除动画与物理/角色控制器间的循环耦合；双向运行时桥接（`Driver`、`PhysicalPose`）统一收口于 `engine-runtime`。 |
+| **Rule 6** | `engine-world` | **禁止** `engine-physics`、`engine-uaf`、`engine-mover`、`engine-render-core` | `"world storage should not pull in executors: {name} -> {to}"` | **世界存储与执行器严格分离**：`engine-world` 只负责 64 KiB SoA 块、32 KiB 分页原型 ECS、World Partition 流送与空间索引；物理同步、角色控制、骨骼评估与渲染提取均为消费世界数据的上层执行器，严禁反向拉入存储层。 |
 
 ---
 
-## 3. 五大开放式可扩展注册表
+## 3. 全部 26 个 Workspace Crate 精确依赖全景表
 
-为了支持不同题材游戏与外部插件在不改动引擎源码的前提下扩展核心语义，五个原本的封闭枚举已全部重构为线程安全、序列化兼容的开放注册表 / 类型擦除机制：
+下表由当前工作区 `cargo metadata --no-deps --format-version=1 --offline --locked` 直接导出，零手工估算（带 `*` 标注的依赖为 Cargo 可选 `optional` 特性依赖）：
 
-| 注册表 / 开放标识 | 所在模块与源码 | 内建空间 | 扩展接口与行为 |
-| --- | --- | --- | --- |
-| **`EntityTags` + `TagRegistry`** | [engine-core/src/tags.rs](../crates/engine-core/src/tags.rs) | 位 `0..40`（空间/物理/动画/渲染核心位） | 位 `40..128`（88 个自定义位）经 `EntityTags::register_custom("MY_TAG")` 或 `tag_registry().register(...)` 幂等分配，零位冲突，`describe()` 自动格式化诊断名。 |
-| **`ShadingModel` + `MaterialSchemaRegistry` & `MaterialPassRegistry`** | [engine-assets/src/types.rs](../crates/engine-assets/src/types.rs)、[render-material/src/lib.rs](../crates/render-material/src/lib.rs) | `ShadingModel` `0..16`（PBR/Toon/Foliage/Water/Emitter/Terrain） | `>= 16` 经 `ShadingModel::register_custom(name)` / `material_schema_registry()` 注册并配合 `MaterialParam` 携带自定义参数；渲染端通过 `MaterialPassRegistry::register(MaterialBinDesc)` 与 `add_material_systems_with` 注入专属像素分桶着色 Pass。 |
-| **`ModeId` + `MovementMode`** | [engine-mover/src/modes.rs](../crates/engine-mover/src/modes.rs)、[mover.rs](../crates/engine-mover/src/mover.rs) | `ModeId` `0..1024`（Walking/Falling/Vaulting/Mantling/Sliding） | `>= 1024` 经 `ModeId::custom(offset)` 或 `ModeId::from_name("Swimming")` 生成开放 ID，调用 `MoverComponent::register_mode(id, Arc::new(mode))` 与 `set_active_mode(id)` 动态切换。 |
-| **`AnimState` + `TraitRegistry`** | [engine-uaf/src/graph.rs](../crates/engine-uaf/src/graph.rs)、[program/registry.rs](../crates/engine-uaf/src/program/registry.rs) | `AnimState` `0..11`（Idle..Dash） | `>= 1024` 经 `AnimState::from_name("ClimbLedge")` 线程安全动态驻留，JSON/Serde 自动按名称往返；自定义姿态求值节点经 `TraitRegistry` 注册到 `EvaluationGraph`。 |
-| **`UiCommand` + `TelemetrySections`** | [engine-telemetry/src/bridge.rs](../crates/engine-telemetry/src/bridge.rs) | `engine_telemetry::commands::*` 内建命令集 | `UiCommand::new<T: Send + Sync + 'static>(cmd)` 封装任意自定义命令并经 `downcast::<T>()` 分发；`TelemetrySections::insert<T>(val)` 允许任意子系统向 `TelemetrySnapshot` 挂载只读面板数据。 |
+| # | 层级 | Crate 名称 | Workspace 生产依赖 (`[dependencies]`) | Workspace 测试依赖 (`[dev-dependencies]`) | 构建依赖 (`[build-dependencies]`) | 关键外部依赖 |
+| :---: | :---: | :--- | :--- | :--- | :--- | :--- |
+| 1 | L0 | [`engine-core`](../crates/engine-core/Cargo.toml) | *（无）* | *（无）* | *（无）* | `anyhow`, `bytemuck`, `glam`, `serde`, `serde_json` |
+| 2 | L0 | [`engine-jobs`](../crates/engine-jobs/Cargo.toml) | `engine-core` | *（无）* | *（无）* | `anyhow`, `crossbeam-channel`, `rayon` |
+| 3 | L0 | [`engine-telemetry`](../crates/engine-telemetry/Cargo.toml) | `engine-core`*, `engine-jobs`* (`bridge`) | *（无）* | *（无）* | `crossbeam-channel`* (`bridge`) |
+| 4 | L0 | [`engine-shader-build`](../crates/engine-shader-build/Cargo.toml) | *（无）* | *（无）* | *（无）* | *（零依赖，仅 `std`）* |
+| 5 | L1 | [`engine-assets`](../crates/engine-assets/Cargo.toml) | `engine-core` | *（无）* | *（无）* | `anyhow`, `bytemuck`, `crc32fast`, `glam`, `gltf`, `image`, `lz4_flex`, `serde`, `serde_json`, `sha2`, `tempfile` |
+| 6 | L1 | [`engine-procgen`](../crates/engine-procgen/Cargo.toml) | `engine-assets` | *（无）* | *（无）* | `glam`, `serde` |
+| 7 | L1 | [`engine-world`](../crates/engine-world/Cargo.toml) | `engine-core`, `engine-jobs` | *（无）* | *（无）* | `anyhow`, `bytemuck`, `crc32fast`, `glam`, `postcard`, `serde`, `serde_json` |
+| 8 | L1 | [`engine-physics`](../crates/engine-physics/Cargo.toml) | `engine-assets`, `engine-core` | *（无）* | *（无）* | `anyhow`, `crossbeam-channel`, `glam`, `rapier3d` |
+| 9 | L1 | [`engine-mover`](../crates/engine-mover/Cargo.toml) | `engine-core`, `engine-physics` | *（无）* | *（无）* | `glam`, `serde` |
+| 10 | L1 | [`engine-uaf`](../crates/engine-uaf/Cargo.toml) | `engine-assets`, `engine-core`, `engine-jobs` | `engine-mover`, `engine-physics` | *（无）* | `anyhow`, `glam`, `serde`, `serde_json`（dev: `tempfile`） |
+| 11 | L2 | [`engine-rhi`](../crates/engine-rhi/Cargo.toml) | *（无）* | *（无）* | *（无）* | `anyhow`, `bytemuck`（零 `ash` / 零 WSI） |
+| 12 | L2 | [`engine-rhi-vulkan`](../crates/engine-rhi-vulkan/Cargo.toml) | `engine-core`, `engine-rhi`, `engine-telemetry` | *（无）* | *（无）* | `anyhow`, `ash`, `bytemuck`, `crossbeam-channel`, `gpu-allocator`, `raw-window-handle`, `serde`, `serde_json` |
+| 13 | L2 | [`engine-render-core`](../crates/engine-render-core/Cargo.toml) | `engine-assets`, `engine-core`, `engine-jobs`, `engine-rhi`, `engine-rhi-vulkan`, `engine-telemetry`, `engine-world` | *（无）* | `engine-shader-build` | `anyhow`, `bytemuck`, `glam`, `postcard`, `serde`, `tempfile` |
+| 14 | L3 | [`render-geometry`](../crates/render-geometry/Cargo.toml) | `engine-render-core`, `engine-rhi` | *（无）* | `engine-shader-build` | `anyhow`, `bytemuck` |
+| 15 | L3 | [`render-material`](../crates/render-material/Cargo.toml) | `engine-assets`, `engine-render-core`, `engine-rhi` | *（无）* | `engine-shader-build` | `anyhow`, `bytemuck` |
+| 16 | L3 | [`render-shadow`](../crates/render-shadow/Cargo.toml) | `engine-render-core`, `engine-rhi`, `engine-rhi-vulkan` | *（无）* | `engine-shader-build` | `anyhow`, `bytemuck` |
+| 17 | L3 | [`render-lighting`](../crates/render-lighting/Cargo.toml) | `engine-render-core`, `engine-rhi` | `engine-rhi-vulkan` | `engine-shader-build` | `anyhow`, `bytemuck` |
+| 18 | L3 | [`render-denoise`](../crates/render-denoise/Cargo.toml) | `engine-render-core`, `engine-rhi` | *（无）* | `engine-shader-build` | `anyhow`, `bytemuck` |
+| 19 | L3 | [`render-effects`](../crates/render-effects/Cargo.toml) | `engine-render-core`, `engine-rhi` | *（无）* | `engine-shader-build` | `anyhow`, `bytemuck` |
+| 20 | L3 | [`render-post`](../crates/render-post/Cargo.toml) | `engine-render-core`, `engine-rhi` | *（无）* | `engine-shader-build` | `anyhow`, `bytemuck` |
+| 21 | L3 | [`render-ngx`](../crates/render-ngx/Cargo.toml) | `engine-render-core`, `engine-rhi-vulkan` | *（无）* | `cc`* (`sdk`) | `anyhow`, `ash`* (`sdk`) |
+| 22 | L4 | [`engine-runtime`](../crates/engine-runtime/Cargo.toml) | `engine-assets`, `engine-core`, `engine-jobs`, `engine-mover`, `engine-physics`, `engine-render-core`, `engine-rhi-vulkan`, `engine-telemetry`, `engine-uaf`, `engine-world`, `render-denoise`, `render-effects`, `render-geometry`, `render-lighting`, `render-material`, `render-post`, `render-shadow` | *（无内部；ext: `tempfile`）* | *（无）* | `anyhow`, `crossbeam-channel`, `glam`, `raw-window-handle`, `serde`, `serde_json` |
+| 23 | L4 | [`engine-ui`](../crates/engine-ui/Cargo.toml) | `engine-telemetry` (`bridge`) | `engine-runtime` | *（无）* | `anyhow`, `gpui (=0.2.2)`, `raw-window-handle`, `windows-sys` |
+| 24 | L5 | [`scene-afterlight`](../scenes/afterlight/Cargo.toml) | `engine-assets`, `engine-core`, `engine-mover`, `engine-physics`, `engine-runtime`, `engine-uaf`, `engine-world` | *（无）* | *（无）* | `anyhow`, `glam`, `serde`, `serde_json` |
+| 25 | L5 | [`scene-kovir`](../scenes/kovir/Cargo.toml) | `engine-assets`, `engine-core`, `engine-mover`, `engine-physics`, `engine-runtime`, `engine-uaf`, `engine-world` | *（无）* | *（无）* | `anyhow`, `glam`, `serde`, `serde_json` |
+| 26 | L5 | [`citadel-studio`](../apps/citadel-studio/Cargo.toml) | `engine-assets`, `engine-core`, `engine-render-core`, `engine-runtime`, `engine-uaf`, `engine-ui`, `engine-world`, `render-ngx`, `scene-afterlight`, `scene-kovir` | `engine-mover`, `engine-rhi-vulkan` | *（无）* | `anyhow`, `crossbeam-channel`, `glam`, `image`, `mp4`, `openh264`, `serde_json` |
+
+> **关键观察**：
+> - `engine-runtime` 不依赖 `engine-ui`、`render-ngx`、`engine-procgen` 或任何 `scene-*`；
+> - `citadel-studio` 是全仓库**唯一**同时装配 `engine-runtime`、`engine-ui`、`render-ngx`、`scene-afterlight` 与 `scene-kovir` 的顶层组合根（Composition Root）。
 
 ---
 
-## 4. 已知架构取舍与演进边界
+## 4. 禁止依赖矩阵（Forbidden-Edge Matrix）
 
-| 现有耦合点 | 当前保持原因 | 未来若需拆分的判定条件 |
-| --- | --- | --- |
-| `render-shadow` 仍保留对 `engine-rhi-vulkan` 的直接依赖 | 仅用于 `VsmShadowState` 惰性创建 `GpuBuffer`/`GpuImage` 与标注 `MemoryClass::Shadow`（其二级光栅录制已迁至后端无关 `RenderEncoder`） | 当 `engine-rhi` 抽离通用缓冲/图像分配器 trait（`RhiAllocator` / `MemoryClass` 下沉）后，可移除 `render-shadow` 对 `engine-rhi-vulkan` 的依赖 |
-| `engine-render-core` 持有 `Arc<VulkanDevice>` 与具体 `GpuBuffer`/`GpuImage` | 避免热路径高频缓冲/BDA 访问引入虚表分发，同时保持 RDG 下沉与 `ResourceValidation` 零开销 | 当引入第二套完整图形后端（如 DX12 / WebGPU）时，将 `GpuSceneCache` 后端资源分配抽离至 `engine-rhi` 的泛型或后端 trait |
-| `engine-mover` 直接依赖 `engine-physics::QueryView` | 确定性子步运动学扫掠直接消费 `QueryWorld` 的静/动双 `Qbvh` 视图，保持零拷贝高性能 | 当需要接入第二套独立物理查询后端时，将 `PhysicsSceneQuery` 下沉至 `engine-core` |
-| `engine-procgen` 当前未直接链接进 `scene-afterlight` | 作为纯 CPU 离线程序化资产与生态位生成套件独立演进并保留完整单测 | 场景需要运行时或离线程序化生成植被与岩块时，直接由 `scene-*` 引入 |
+下表直观呈现 CI 守卫 [`module_boundaries.rs`](../crates/engine-runtime/tests/module_boundaries.rs) 与分层约定对生产依赖方向（行 $\to$ 列）的强制约束：
+
+- **禁止（CI 硬断言）**：标记为 `X (Rule k)`，违反即令 `module_boundaries` 失败；
+- **允许（生产依赖）**：标记为 `OK`；
+- **仅限特例 / 可选特性 / dev-dep**：括号注明条件。
+
+| 源 Crate（行 $\to$ 列） | `engine-core` / `jobs` | `engine-telemetry` | `engine-world` | `engine-physics` / `mover` | `engine-uaf` | `engine-rhi` | `engine-rhi-vulkan` / `ash` | `engine-render-core` | `render-*` 兄弟包 | `scene-*` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`engine-telemetry`** | OK (`bridge`) | — | **X (R4)** | **X (R4)** | **X (R4)** | **X (R4)** | **X (R4)** | **X (R4)** | **X (R4)** | **X (R1)** |
+| **`engine-ui`** | **X (R4)** | OK (`bridge`) | **X (R4)** | **X (R4)** | **X (R4)** | **X (R4)** | **X (R4)** | **X (R4)** | **X (R4)** | **X (R1)** |
+| **`engine-world`** | OK | — | — | **X (R6)** | **X (R6)** | — | — | **X (R6)** | — | **X (R1)** |
+| **`engine-uaf`** | OK | — | — | **X (R5)** *(dev OK)* | — | — | — | — | — | **X (R1)** |
+| **`engine-render-core`** | OK | OK | OK | — | — | OK | OK (vulkan) | — | **X (R2)** | **X (R1)** |
+| **`render-material` / `lighting` / `denoise` / `effects` / `post`** | — | — | — | — | — | OK | **X (R3)** *(lighting dev OK)* | OK | **X (R2)** | **X (R1)** |
+| **`render-geometry`** | — | — | — | — | — | OK | *当前零依赖* | OK | **X (R2)** | **X (R1)** |
+| **`render-shadow`** | — | — | — | — | — | OK | OK (vulkan, 无 ash) | OK | **X (R2)** | **X (R1)** |
+| **`render-ngx`** | — | — | — | — | — | — | OK (`vulkan_interop`; `ash` 仅 `sdk`) | OK | **X (R2)** | **X (R1)** |
+| **`engine-runtime`** | OK | OK | OK | OK | OK | — | OK (vulkan) | OK | OK (核心 7 包) | **X (R1)** |
+| **`scene-*`** | OK | — | OK | OK | OK | — | — | — | — | — |
+| **`citadel-studio`** | OK | — | OK | *(dev: mover)* | OK | — | *(dev: vulkan)* | OK | OK (`render-ngx`) | OK |
 
 ---
 
-## 5. 边界核对命令
+## 5. 不破坏边界的开放式扩展点指南
+
+当需要为引擎或具体游戏新增能力时，必须遵循下表对应的开放式契约与注册点，避免在错误层级硬编码枚举或新增跨层依赖：
+
+| 扩展需求 | 正确扩展接口与所属 Crate | 遵循的边界原则 |
+| :--- | :--- | :--- |
+| **自定义实体高频率位标签** | `engine_core::EntityTags::register_custom("MY_TAG")`（动态分配 `40..128` 共 88 个无冲突槽位） | 无需修改 `engine-core` 源码，跨场景零位冲突 |
+| **自定义资产类型** | 为任意类型实现 `engine_assets::Asset` 并存入类型擦除 `AssetRegistry` | `engine-assets` 无需感知业务资产具体结构 |
+| **自定义材质着色模型 / 字节码图** | 注册 `engine_assets::ShadingModel` + `MaterialGraph` / `SurfaceProgram`，在 `render-material` 通过 `MaterialPassRegistry` 与开放 `MaterialBinId` 挂载 | 保持 `engine-assets` 与渲染器解耦 |
+| **自定义角色移动模式 / 叠加层** | 通过 `engine_mover::ModeId::from_name(...)`（$\ge 1024$ 空间）实现 `MovementMode` / `LayeredMove` | 仅依赖 `engine-mover` + `engine-physics` 查询 trait |
+| **自定义动画状态 / Trait / 节点操作** | `engine_uaf::AnimState` 驻留自定义状态、`TraitRegistry` 注册 `AnimOp` / `AnimationTrait` / `StateTreeTask` | `engine-uaf` 严禁引入 `engine-mover` / `engine-physics` |
+| **新增渲染特性 Pass / 瞬态资源** | 创建新 `render-*` 包（仅依赖 `engine-render-core` + `engine-rhi`，本地 `build.rs` 调 `engine-shader-build`），用 `FeatureStorage`、`PipelineRegistry`、`RenderBlackboard` 与 `declare_transient_image`，在 `engine-runtime` 中注册进 `RenderSystemGraph` | 满足 Rule 2（零 `render-*` 互依）与 Rule 3（零直连 Vulkan） |
+| **接入外部 GPU 重建 / SDK 插件** | 实现 `engine_render_core::reconstruction::ReconstructionProvider` + `engine_rhi::ExtensionRequest` + `ExternalKernel`（附强制 `fallback_pipeline`），仅在宿主 `citadel-studio` 注入工厂 | 满足 Rule 2 与零核心 SDK 污染 |
+| **新增自定义游戏世界系统** | 在场景构建期向 `engine_runtime::WorldSystemGraph::add(SystemSpec, ...)` 声明逻辑 `reads`/`writes` 挂载 `SceneJob` | 不修改 `engine-world` 或 `engine-runtime` 内置图 |
+| **新增 Studio 侧边栏面板 / 遥测字段 / UI 命令** | 面板实现 `engine_ui::StudioPanel`；后端向 `TelemetrySnapshot::sections`（`TelemetrySections`）写入只读结构，UI 经 `UiCommand::new(MyCmd)` 发送至 GT | 严格守卫 Rule 4（`engine-ui` 仅依赖 `engine-telemetry`） |
+| **新增完整场景包** | 在 `scenes/<name>/` 创建 `scene-<name>` Crate，仅暴露 `register(&mut SceneRegistry<SceneClock>)`，在 `apps/citadel-studio/src/packages.rs` 注册 | 严格守卫 Rule 1（零场景归属倒置） |
+
+---
+
+## 6. 边界验证命令
 
 ```powershell
-# 1. 工作区编译期边界自动化检查
+# 运行 CI 静态生产依赖边界守卫测试（6 条硬红线全覆盖）
 cargo test --locked -p engine-runtime --test module_boundaries
-# 2. 渲染装配、动态 RDG 寿命区间与固定帧边界检查
-cargo test --locked -p engine-runtime render_systems
-# 3. RDG 物理资源依赖、1D 区间装箱与别名冲突检查
-cargo test --locked -p engine-render-core rdg
-# 4. 核对关键包生产期依赖树（确认零逆向/零 Vulkan 穿透）
-cargo tree --locked -p engine-rhi -e normal --depth 1
-cargo tree --locked -p render-geometry -e normal --depth 1
-cargo tree --locked -p engine-ui -e normal --depth 1
-cargo tree --locked -p engine-uaf -e normal --depth 1
-cargo tree --locked -p engine-world -e normal --depth 1
+
+# 验证 engine-telemetry 默认零依赖编译与 bridge 特性编译
+cargo check --locked -p engine-telemetry
+cargo check --locked -p engine-telemetry --features bridge
+
+# 验证 render-ngx 默认零 SDK / 零 ash 桩编译
+cargo check --locked -p render-ngx
 ```

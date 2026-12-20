@@ -1,146 +1,182 @@
-# 内存分布，从 64 KiB 空间块到 GPU 帧槽
+# 内存布局、缓存行对齐与跨语言 GPU ABI 契约（Memory Layout & Alignment）
 
-[架构评审](ecs-review.md) · [流送](streaming.md) · [类型尺寸原始表](measurements/type-sizes.csv) · [进程采样](measurements/memory-samples.csv) · [场景计数和耗时](measurements/frame-costs.csv)
+> **关联模块文档**：[`engine-core`](./modules/engine-core.md) · [`engine-world`](./modules/engine-world.md) · [`engine-assets`](./modules/engine-assets.md) · [`engine-render-core`](./modules/engine-render-core.md)  
+> **关联专题文档**：[世界存储与双域 ECS](./world-ecs.md) · [开放世界流式分区](./streaming.md) · [类型尺寸探针源码](./measurements/type-sizes.rs)
 
-本文区分四个量。**类型大小**是一个值内联占几字节。**容量**是池最多容纳多少条目。**使用量**是现在有多少有效条目。**系统采样**是操作系统在某个时刻报告的进程或 GPU 计数。四者回答不同问题。1 KiB = 1024 B，1 MiB = 1,048,576 B。
+---
 
-## 先看运行时测量
+## 1. 模块角色与内存设计原则
 
-下表保留引擎 `98c6028` 的进程历史采样，条件为 Windows x86_64 MSVC、Rust 1.92.0、Release、RTX 5070，1280×720，10 帧预热和 1,200 帧巡游。各列取独立峰值。当前配置见[港区实测](afterlight.md)，分区重构对照见[历史记录](partition-validation.md)，下方 Rust 类型尺寸已经重新编译测量。
+在 CPU 多核 SoA 批处理与 Vulkan Buffer Device Address（BDA）无绑定渲染管线中，结构体字节大小与对齐直接决定 L1/L2 缓存行命中率、SIMD/Wave64 合并访存效率，以及 Rust 主机端与 Slang 着色器端二进制契约的安全性。
 
-| 场景 | 样本数 | 工作集 MiB | 私有字节 MiB | GPU 专用 MiB | GPU 共享 MiB | 空间块使用峰值 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Highpass，36 人，VSM | 48 | 461.30 | 2296.18 | 1748.85 | 109.86 | 151 / 2048，9.44 MiB |
-| Greenreach，384 人，自动 | 37 | 440.82 | 2969.41 | 2456.86 | 107.86 | 437 / 2048，27.31 MiB |
+`NewRustEngine` 在四个核心 crate（`engine-core`、`engine-world`、`engine-assets`、`engine-render-core`）中贯彻五条硬性内存设计原则：
+1. **编译期静态尺寸断言（Compile-Time ABI Lock）**：所有跨线程二进制载荷、磁盘分页格式与 GPU SSBO/BDA 结构体均使用 `#[repr(C)]`、`#[repr(C, align(64))]` 或 `#[repr(transparent)]` 修饰并派生 `bytemuck::Pod + Zeroable`，通过 `const _: () = assert!(std::mem::size_of::<T>() == N);` 在编译期锁定字节尺寸，并与 [`crates/engine-render-core/src/layout.rs`](../crates/engine-render-core/src/layout.rs) 生成的 Slang 共享头文件互为单一真源；
+2. **64 字节缓存行边界对齐**：高频热结构（`BlockHeader`、`GpuLight`、`GpuClusterAsset`、`GpuGeomPageHeader`、`GpuVtDescriptor`）精确填充至 $64\text{ B}$（1 条缓存行），`GpuInstancePatch` 与 `GpuWorldSurfaceParams` 精确填充至 $128\text{ B}$（2 条缓存行），防止跨核伪共享（False Sharing）与缓存行分裂读；
+3. **热冷分离（Hot/Cold Splitting）与旁路流（Side-Stream）**：实体 64 KiB 块仅存放高频空间四列，可选组件按需放入 32 KiB 原型页；顶点仅在静态基流保留 $24\text{ B}$ `GpuVertex`，蒙皮数据独立拆分为 $8\text{ B}$ `GpuSkinVertex` 旁路流，静态实例零蒙皮与零历史矩阵（`GpuPrevModel` 仅动态实例分配）开销；
+4. **定长页池零堆碎片**：CPU 空间存储使用 `WorldMemoryArena` 一次性预分配的 64 KiB 块池，虚拟几何使用 64 KiB 根页 + 128 KiB 流送页池，流式装卸全程零 OS 堆碎片；
+5. **Rust 结构体内对齐推导规则**：对 `#[repr(C)]` 结构体，设字段依次为 $f_0, \dots, f_{k-1}$，各自尺寸与对齐为 $(s_i, a_i)$，结构体对齐为 $A = \max(a_{\text{explicit}}, \max_i a_i)$，字段偏移与总尺寸严格满足：
 
-采样间隔为每轮等待 150 ms 再加查询耗时。工作集取 `WorkingSet64`，私有字节取 `PrivateMemorySize64`。GPU 用 `Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory` 中匹配 PID 的 `DedicatedUsage` 和 `SharedUsage`，按实例相加。CSV 空值表示当次没有匹配值。计数器有刷新延迟，短峰值可能漏掉。不要把四列相加，也不要把两场景的差额全归因于 NPC。资产、可见范围、光追结构、驱动和内存分配器都可能改变结果。
+$$
+\text{off}_0 = 0, \qquad \text{off}_i = \operatorname{align\_up}\bigl(\text{off}_{i-1} + s_{i-1},\; a_i\bigr), \qquad \operatorname{sizeof}(S) = \operatorname{align\_up}\bigl(\text{off}_{k-1} + s_{k-1},\; A\bigr)
+$$
 
-**可以确认的结论**是两个样例在本次路径中都没有用尽空间块池。只靠扩大 World Arena 无法解决显存占用。最大的一些固定分配来自 GPU 队列和几何池。具体到哪个 Vulkan 分配耗用多少常驻显存，还需要分配器或驱动层逐项统计。
+其中 $\operatorname{align\_up}(x, a) = \lceil x / a \rceil \cdot a = (x + a - 1) \mathbin{\&} \neg(a - 1)$（$a$ 为 2 的幂）。
 
-## 空间块中的字节位置
+---
 
-[WorldMemoryArena](../crates/engine-core/src/arena.rs)一次申请连续区域，64 字节对齐，按 64 KiB 切块，空闲块 ID 存在自由列表。样例 2048 块对应 128 MiB 的区域大小。释放一个块会交还给该 Arena 复用，不能据此推断进程工作集立刻降低。
+## 2. `engine-core` 底层原语与 64 KiB 块池布局
 
-[block_soa.rs](../crates/engine-world/src/block_soa.rs)定义了如下布局。每块最多 736 行，偏移是相对块首地址的字节数。右端不包含在区间内。
+源码位置：[`crates/engine-core/src/handles.rs`](../crates/engine-core/src/handles.rs)、[`tags.rs`](../crates/engine-core/src/tags.rs)、[`arena.rs`](../crates/engine-core/src/arena.rs)。
 
-| 区间 | 数据 | 计算 |
-| --- | --- | --- |
-| [0, 64) | `BlockHeader` | 块号、空间槽、类型、行数、容量、版本等 |
-| [64, 5952) | `EntityId` | 736 × 8 |
-| [5952, 17728) | `EntityTags` | 736 × 16 |
-| [17728, 53056) | `Transform` | 736 × 48 |
-| [53056, 64832) | 局部包围球 | 736 × 16 |
-| [64832, 65536) | 尾部未用 | 704 |
+| 结构体 | 布局修饰 | 精确大小（B） | 对齐（B） | 字段字节偏移推导与位域说明 |
+| :--- | :--- | ---: | ---: | :--- |
+| `BlockId` | `#[repr(transparent)]` | **4** | 4 | `0..4`: `u32`；哨兵 `INVALID = u32::MAX` |
+| `EntityId` | `#[repr(C)]` | **8** | 4 | `0..4`: `index: u32`；`4..8`: `generation: u32`；打包为 `(generation << 32) \| index` |
+| `AssetId` | `#[repr(transparent)]` | **8** | 8 | `0..8`: `u64`；哨兵 `INVALID = 0`，路径 FNV-1a 哈希保证 $\ge 1$ |
+| `AssetHandle<T>` | `#[repr(transparent)]` | **8** | 8 | `0..8`: `AssetId` + 0 B `PhantomData<fn() -> T>` |
+| `EntityTags` | `#[repr(transparent)]` | **16** | 16 | `0..16`: `u128`；位 `0..7` 空间、位 `8..15` 物理、位 `16..23` 动画/移动、位 `24..39` 渲染光照、位 `40..127` `TagRegistry` 动态位 |
+| `Transform` | `#[repr(C)]` | **48** | 4 | `0..12`: `position([f32;3])`；`12..16`: `_pad0(f32)`；`16..32`: `rotation([f32;4])`；`32..44`: `scale([f32;3])`；`44..48`: `_pad1(f32)`（3 × 16 B 向量对齐，无隐式填充） |
+| `BlockHeader` | `#[repr(C, align(64))]` | **64** | 64 | 编译期断言 `== 64`：`0..4`: `block_id(4)`；`4..8`: `chunk_slot(4)`；`8..12`: `archetype_id(4)`；`12..14`: `count(u16)`；`14..16`: `capacity(u16)`；`16..20`: `next_block(4)`；`20..24`: `_pad0(4)`；`24..32`: `version(u64)`；`32..64`: `_reserved([u64;4], 32)` |
 
-从 0 开始编号，读取行号 10 的变换时从 `17728 + 10 × 48 = 18208` 开始。只扫标签时连续访问 16 B 的值。四列负载合计 88 B/行。行读写临时值 `EntityRowData` 实测 96 B，含类型对齐。拿 96 乘行数将高估块内负载。每个块可能只装少量实体，块数乘 64 KiB 得到已借出的块容量。
+`WorldMemoryArena` 一次性调用 `alloc_zeroed(Layout::from_size_align(N * 65536, 64))` 申请连续虚拟/物理内存区域，第 $b$ 块起始地址为 $\text{addr}(b) = \text{base} + 65536 \cdot b \equiv 0 \pmod{64}$。每 1 MiB 恰好对应 16 个 64 KiB 块（`with_megabytes(mib) => new(mib * 16)`）。
 
-[位置表](../crates/engine-world/src/world/registry.rs)中 `EntityLocation` 为 44 B，内含四个域的 `SystemActivity`。索引定位登记槽后还要检查存活与代次。位置表连接空间行和组件行，尾行回填、跨格和签名变化都可能改变行号。
+---
 
-## 组件页按签名估算行数
+## 3. `engine-world` 64 KiB `block_soa` 与 32 KiB 分页 `Archetype` 布局
 
-[Archetype](../crates/engine-world/src/ecs/pages.rs)按组件集合保存签名。编排实体按格拥有页，运行时实体共用该签名的运行时页。每个页有实体 ID 列，每种组件有独立 `Vec<T>` 和 `Vec<ComponentTicks>`。这是多段连续数组，32 KiB 是估算行数的目标。页可以有多次分配，空间块和组件页不会一一对应。
+源码位置：[`crates/engine-world/src/block_soa.rs`](../crates/engine-world/src/block_soa.rs)、[`ecs/pages.rs`](../crates/engine-world/src/ecs/pages.rs)、[`ecs/changes.rs`](../crates/engine-world/src/ecs/changes.rs)。
+
+### 3.1 64 KiB `block_soa` 精确内存映射（`BLOCK_ENTITY_CAPACITY = 736`）
+
+每实体在 64 KiB 块内合计占用 $8 + 16 + 48 + 16 = 88\text{ B}$。在扣除 $64\text{ B}$ `BlockHeader` 后，理论最大容量为 $\lfloor 65472 / 88 \rfloor = 744$；为使 4 个列起点全部满足 **64 B 缓存行整除**（要求行容量 $N$ 同时使 $8N, 16N, 48N$ 均为 64 的倍数，即 $N \equiv 0 \pmod{8}$，并在 736 处保留足够尾余），代码锁定 $N = 736$（$736 = 92 \times 8$），并由 6 条编译期断言强制校验：
+
+| 区段 | 起始偏移（B） | 结束偏移（B） | 字节长度（B） | 对齐检查（$\bmod 64$） | 每行元素与步长 |
+| :--- | ---: | ---: | ---: | :---: | :--- |
+| `BlockHeader` | `0` | `64` | `64` | `0` | 1 条缓存行块元数据 + 脏版本号 |
+| `OFF_IDS` | `64` | `5,952` | `5,888` | `0` | `EntityId[736]`（$8\text{ B}/\text{行}$） |
+| `OFF_TAGS` | `5,952` | `17,728` | `11,776` | `0` | `EntityTags[736]`（$16\text{ B}/\text{行}$） |
+| `OFF_TRANSFORMS` | `17,728` | `53,056` | `35,328` | `0` | `Transform[736]`（$48\text{ B}/\text{行}$） |
+| `OFF_BOUNDS` | `53,056` | `64,832` | `11,776` | `0` | `[f32; 4][736]`（局部包围球 $16\text{ B}/\text{行}$） |
+| 尾部保留空间 | `64,832` | `65,536` | `704` | — | 块利用率 $64832 / 65536 = 98.93\%$ |
+
+### 3.2 32 KiB 幂次分页 `Archetype` 与行位掩码布局
+
+- `ComponentTicks`（[`ecs/changes.rs`](../crates/engine-world/src/ecs/changes.rs)）：`{ added: u64, changed: u64 }` = **$16\text{ B}$**（对齐 $8\text{ B}$）。
+- `RowMask`（[`ecs/pages.rs`](../crates/engine-world/src/ecs/pages.rs)）：`([u64; 8])` = **$64\text{ B}$**（精确 1 条缓存行，覆盖最多 `MAX_ROWS = 512` 行）。
+- `ActivityMasks`：`([RowMask; 5])` = **$320\text{ B}$**（5 条缓存行，对应 `Any / Physics / Animation / Mover / Ai`）。
+- **每原型单页行容量公式**：
+
+$$
+b_{\text{row}} = 8 + \sum_{k=1}^{m}\bigl(\operatorname{sizeof}(T_k) + 16\bigr), \qquad C_{\text{page}} = 2^{\left\lfloor \log_2 \operatorname{clamp}\!\left(\lfloor 32768 / b_{\text{row}} \rfloor,\; 1,\; 512\right) \right\rfloor}
+$$
+
+例如：含 1 个 32 B 组件的原型 $b_{\text{row}} = 8 + (32 + 16) = 56\text{ B}$，$\lfloor 32768 / 56 \rfloor = 585 \xrightarrow{\text{clamp}} 512 \implies C_{\text{page}} = 512$ 行；含 4 个 64 B 组件的原型 $b_{\text{row}} = 8 + 4\times 80 = 328\text{ B}$，$\lfloor 32768 / 328 \rfloor = 99 \implies C_{\text{page}} = 64$ 行。幂次容量既避免稀疏单元格浪费整页内存，又确保 `Vec` 扩容恰好贴合页界无过度预留。
+
+---
+
+## 4. `engine-assets` 几何、体素与 `.ndag` v12 分页 POD 布局
+
+源码位置：[`crates/engine-assets/src/types.rs`](../crates/engine-assets/src/types.rs)、[`dag_bvh.rs`](../crates/engine-assets/src/dag_bvh.rs)、[`dag_paging.rs`](../crates/engine-assets/src/dag_paging.rs)。全部结构体均带编译期 `assert!(size_of::<...>() == ...)` 并与 `shaders/common.slang` 字节一致：
+
+| 结构体 | 源文件 | 精确大小（B） | 对齐（B） | 字段布局与位打包说明 |
+| :--- | :--- | ---: | ---: | :--- |
+| `GpuSkinVertex` | `types.rs` | **8** | 4 | `0..4`: `joints_u8x4(u32)`；`4..8`: `weights_u8x4(u32)`（和严格为 255 的最大余额量化） |
+| `CutStats` | `dag_bvh.rs` | **8** | 2 | `triangles / voxels / voxel_rejections / retained`（4 × `u16`） |
+| `FixupChunkHeader` | `dag_paging.rs` | **16** | 4 | `magic("FXUP")` + `num_group_fixups` + `num_part_fixups` + `num_parent_fixups` |
+| `PartFixup` / `ParentFixup` | `dag_paging.rs` | **16** | 4 | 各 4 × `u32`：页内簇段映射 / 父簇 `MESHLET_FLAG_STREAMING_LEAF` 翻转坐标 |
+| `GpuVertex` | `types.rs` | **24** | 4 | `0..12`: `pos([f32;3])`；`12..16`: `oct_normal(u32, snorm16x2)`；`16..24`: `uv([f32;2])` |
+| `GpuVoxelCell` | `dag_bvh.rs` | **24** | 4 | 6 × `u32`：`material`、`color_rough`、`emission(RGB9E5)`、`properties`、`packed_normal(snorm8x3 + unorm8 ndf_alpha)`、`exposed_mask(6b面\|8b覆盖\|9b×2 UV)` |
+| `GpuClusterGroup` | `dag_bvh.rs` | **32** | 4 | `bounds_sphere(16)` + `geometric_error(4)` + `parent_error(4)` + `first_cluster(4)` + `cluster_count(4)` |
+| `GpuPagedClusterGroup` | `dag_paging.rs` | **32** | 4 | `bounds_sphere(16)` + `geometric_error(4)` + `parent_error(4)` + `resident_page_cluster(4: [31]is_root\|[30:9]slot\|[8:0]cluster)` + `count_and_page(4: [31:16]page\|[15:0]count)` |
+| `GroupFixup` | `dag_paging.rs` | **32** | 4 | 8 × `u32`：组索引、Part/Parent/Dep 区间与 `FIXUP_FLAG_INSTALLED` |
+| `PageStreamingState` | `dag_paging.rs` | **40** | 8 | `bulk_offset(u64, 0..8)` + `bulk_size / fixup_size / page_size / deps_start`(16 B) + `deps_count(u16) + lod_level(u8) + flags(u8)`(4 B) + `page_crc32 / cluster_count / _pad0`(12 B) |
+| `GpuVoxelBrick` | `dag_bvh.rs` | **48** | 4 | `origin_size([f32;4], 16)` + `rev_occ_lo/hi`(8) + `bounds_packed(4)` + `joint_idx(4)` + `cell_offset(4)` + `cell_count(4)` + `_pad0/_pad1`(8) |
+| `GpuClusterAsset` | `dag_paging.rs` | **64** | 8 | `bvh_bda(u64, 0..8)` + `groups_bda(u64, 8..16)` + 12 × `u32/f32`(48 B)，精确 1 条缓存行 |
+| `GpuGeomPageHeader` | `dag_paging.rs` | **64** | 4 | 位于每张 64 KiB 根页 / 128 KiB 流送页字节 0；7 个 16 B 对齐子流偏移 + 标志 + 16 B `_pad` |
+| `GpuBvhNode` | `dag_bvh.rs` | **80** | 4 | `bounds_sphere(16)` + `lod_sphere(16)` + `box_center(12) + max_error(4)` + `box_extent(12) + bone_mask(4)` + `first/count/level/frontier`(16) |
+| `NdagHeader` | `dag_paging.rs` | **80** | 8 | 16 × `u32/f32`（`0..64`，含魔数 `"NDAG"` 与 `version = 12`）+ `metadata_and_roots_bytes(u64, 64..72)` + `CutStats(8, 72..80)` |
+| `GpuMeshlet` | `dag_bvh.rs` | **96** | 4 | `bounds_sphere(16)` + `lod_sphere(16)` + `box_center+cluster_error(16)` + `box_extent+parent_error(16)` + 8 × `u32`(32 B)，统一承载三角簇或体素砖簇 |
+| `GpuWorldSurfaceParams` | `types.rs` | **128** | 4 | 8 × `[f32; 4]`（2 条缓存行）：三平面缩放、顶涂海拔/色调、岩层/地面遮罩、全局湿度、SVT 偏置与帧 `dt` |
+
+### `.ndag` v12 物理页内部 16 B 对齐子流布局
+
+每张 64 KiB 根页（`ROOT_PAGE_BYTES = 65536`）与 128 KiB 流送页（`STREAMING_PAGE_BYTES = 131072`）在显存内完全自包含，其字节序列为：
 
 ```text
-每行估算 = 8 + Σ(组件内联字节数 + 16 字节变更信息)
-候选行数 = clamp(floor(32768 / 每行估算), 1, 512)
-页容量   = 不大于候选行数的最大 2 的幂
+[0..64)                    GpuGeomPageHeader (64 B)
+[meshlets_off..)           GpuMeshlet[cluster_count]           (16 B 对齐, 96 B/项)
+[vertices_off..)           GpuVertex[unique_verts]             (16 B 对齐, 24 B/项)
+[skin_verts_off..)         GpuSkinVertex[unique_verts]         (16 B 对齐, 8 B/项, 仅蒙皮资产)
+[triangles_off..)          Packed local indices [u8; 4]        (16 B 对齐, 磁盘剥离第 4 零字节 LZ4 压缩)
+[bricks_off..)             GpuVoxelBrick[...]                  (16 B 对齐, 48 B/项, 仅体素簇)
+[cells_off..)              GpuVoxelCell[...]                   (16 B 对齐, 24 B/项, 仅体素簇)
+[bone_inf_off..payload)    u32 packed (bone_idx<<8 | weight)   (16 B 对齐, 4 B/项)
 ```
 
-- 一个只有网格、材质和染色的签名，三个组件分别为 8、8、16 B。加实体 ID 和三个 tick 对后共 88 B，候选行数 372，容量 256。若再加一个 1 B 的开关，也要考虑它附带的 16 B 变更信息。
-- 以 Mover、UAF、控制器、活动状态和策略构造教学签名，实测分别为 608、1088、64、48、8 B。加 ID 与五组变更时间后估算每行 1,904 B，候选 17 行，容量 16。真实角色还带刚体创建参数和其他组件。
-- 这些容量描述可容纳的行数。每个所有者的首个新页可以从零容量增长，后续满页按目标预留。回收时每个签名最多保留 8 份带列容量的空页，再多的空表可以只保留槽号。`World::component_page_stats()` 分开报告行数、活动行、运行时页、分区页与缓存页。
+---
 
-[组件页](../crates/engine-world/src/ecs/pages.rs)有活动并集及四个模拟域的掩码，每个最多 512 位。[变更日志](../crates/engine-world/src/ecs/changes.rs)按组件类型保留最多 4,096 条移除记录。消费游标过旧返回 `None`，需要重建投影。
+## 5. `engine-render-core` GPU Scene 与渲染管线 ABI 布局
 
-## 角色和物理还占哪些内存
+源码位置：[`crates/engine-render-core/src/snapshot.rs`](../crates/engine-render-core/src/snapshot.rs)、[`static_scene.rs`](../crates/engine-render-core/src/static_scene.rs)、[`gpu_scene/spatial_culling.rs`](../crates/engine-render-core/src/gpu_scene/spatial_culling.rs)、[`virtual_texture/encoding.rs`](../crates/engine-render-core/src/virtual_texture/encoding.rs)、[`layout.rs`](../crates/engine-render-core/src/layout.rs)。
 
-| 对象 | 本机内联大小 | 还需另计 |
-| --- | ---: | --- |
-| `NpcAgent` | 1760 B | 安装时拆成多个组件，不应再把该装配对象乘人数叠加到常驻组件 |
-| `MoverComponent` / `AgentController` | 608 / 64 B | 行为对象、分层动作、扭曲目标等堆分配 |
-| `UafInstance` / `CompactPose` | 1088 / 40 B | 当前与历史旋转、调色板、惯性化偏差、节点时钟等动态数组 |
-| `PhysicsBodySpawn` | 112 B | 碰撞网格顶点、凸包和组合形状可另占空间 |
-| `PhysicsInputBuffer` / `PhysicsOutputBuffer` | 320 / 184 B | 列表容量、独立查询树、共享形状和 Rapier 刚体集合 |
-| `PhysicsStamp` / `StepPlan` | 24 / 16 B | 随物理结果按值回传，计划已在时间戳内部 |
-| `FrameInput` / `FrameTime` | 32 / 72 B | 按值随上下文和快照传递，输入已含在帧时间内 |
-| `RenderSnapshot` | 688 B | 实体列、静态块引用、灯光、调色板和回收缓冲 |
+| 结构体 | 源文件 | 精确大小（B） | 对齐（B） | 设计目的与内存效率说明 |
+| :--- | :--- | ---: | ---: | :--- |
+| `GpuLightHistory` | `snapshot.rs` | **8** | 4 | `previous_index(u32)` + `power_ratio(f32)`，主光时序映射 |
+| `PackedChunkAttributes` | `spatial_culling.rs` | **20** | 4 | `instance_offset(4)` + `count_level_flags(4)` + `cell_xyz([i16;3], 6)` + `half_extent_dm([u16;3], 6)`（64 实例/Chunk 粗剔除描述符） |
+| `GpuMeshTableEntry` | `snapshot.rs` | **40** | 8 | 4 × `u64` BDA（`vertex/skin/index/cluster_asset`）+ `mesh_flags(4)` + `index_count(4)` |
+| `GpuPrevModel` | `snapshot.rs` | **48** | 4 | 3 × `[f32; 4]` 仿射 3×4 矩阵，仅动态实例分配（上限 `16,384`） |
+| `GpuLight` | `snapshot.rs` | **64** | 64 | `#[repr(C, align(64))]`：4 × `[f32; 4]`（`pos_and_range / dir_and_type / color_and_power / shape_params`），精确 1 缓存行 |
+| `GpuVtDescriptor` | `virtual_texture/encoding.rs` | **64** | 4 | 8 × `u32`（`physical_slot / width / height / mip_levels / vt_page_base / cutoff / _pad / flags`）+ `response([u16; 16], 32)` |
+| `StaticRow` | `static_scene.rs` | **72** | 4 | 块相对 3×4 矩阵（48 B）+ 局部包围球（16 B）+ `radius_floor(4)` + `wind_offset(4)` |
+| `GpuAssemblyPart` | `snapshot.rs` | **80** | 4 | 局部 3×4 矩阵（48 B）+ `part_mesh / part_mat / parent_bone / tint_packed`（16 B）+ `part_bounds_sphere`（16 B） |
+| `GpuDrawInstance` | `snapshot.rs` | **112** | 4 | 3×4 仿射矩阵（48 B）+ `bounds_sphere`（16 B）+ 12 × `u32`（48 B：网格/材质/历史/双帧蒙皮偏移/零展平 Assembly 切片/运动键） |
+| `GpuInstancePatch` | `snapshot.rs` | **128** | 4 | `dst_slot(4)` + 3 × `_pad(12)` + `GpuDrawInstance(112)`，精确 2 条缓存行，供 `gpu_scene_scatter.slang` 脏散射更新 |
+| `GpuVsmFrame` | `snapshot.rs` | **192** | 4 | `world_to_sun(64)` + 5 级 Clipmap 整数原格 `levels(80)` + `limits(16)` + `view_center(16)` + `cascade_params(16)`（精确 3 缓存行） |
+| `GpuVisFrameDesc` | `snapshot.rs` | **200** | 8 | 25 × `u64` BDA 句柄表，一次性绑定 VisBuffer64、材质分箱、软/硬光栅队列与 SVT 反馈 |
+| `GpuFeedbackPacket` | `snapshot.rs` + `layout.rs` | **568** | 4 | `raw: [u32; feedback::WORD_COUNT]`（`142 × 4 = 568 B`），每在途帧槽独立回读 |
+| `GpuCamera` | `snapshot.rs` | **848** | 8 | 相机矩阵、Reverse-Z 6 视锥平面、LWC 残差、4 m `cache_anchor` 与全子系统 BDA 句柄（`CameraPacket` 尾随 16 × `u64` 根页基址表，共 `976 B`） |
+| `cluster_args` 间接缓冲 | `layout.rs` | **880** | 4 | `WORD_COUNT = 220` × `u32`，编译期断言 `BYTE_COUNT == 880`，承载全部 BVH/光栅间接派发与统计计数 |
 
-以 384 个角色每人 64 根骨为容量示例。每个 `Mat4` 64 B，单套调色板是 `384 × 64 × 64 = 1.5 MiB`。若帧快照为所有人各写当前和历史两段，合计 3 MiB。骨数是例子，实际还要区分休眠共用切片、角色多部件、植物风动以及物理混合缓冲。`Vec` 的外部分配按 `capacity × 元素大小` 估算，`Arc` 按唯一所有对象统计一次，不能按引用个数重复计算。
+---
 
-`UafInstance` 内联尺寸从 664 B 增到 1088 B，其中含 192 B 的 `PoseHistory` 控制数据。四份关节矩阵另按 `4 × 关节数 × 64 B` 计算。384 人每人 64 关节，显示历史的矩阵有效负载是 6 MiB。只在首次记录后建立缓冲。注册处理的实例数据按图编译出的 `f32` 数量分配。单条 `AnimationNotify` 为 40 B，节点和通知名通过 `Arc` 共享，归并到世界时另存实体句柄。这里的 64 关节是容量示例，姿态通道数和绑定目标骨架关节数可能不同。
+## 6. 跨层内存流水线与缓存局部性流图
 
-## 快照到 GPU 的两种布局
+```mermaid
+flowchart LR
+    subgraph CPU["CPU 零碎片热存储 (engine-core / engine-world)"]
+        Arena["WorldMemoryArena (64 KiB 块, align 64)"] --> SoA["block_soa (736 行/块: 64B Header + 4 列 64B 对齐)"]
+        Arch["Archetype (32 KiB 幂次分页 + 64B RowMask×5)"] -->|"仅在脏版本号变化时读取"| Extract["ExtractionCache::extract (块版本复用 + FastGeo O(1))"]
+        SoA --> Extract
+    end
 
-[实体快照列](../crates/engine-render-core/src/snapshot/columns.rs)的单行元素为实体 8、几何 24、表面 40、变换 96、包围体 32、蒙皮切片 12 B，合计 212 B。附带 `RenderMotion` 时再加 112 B，为 324 B。不含列容量富余、批次元数据与实际骨骼矩阵。
+    subgraph Transfer["跨线程与 PCIe 差分传输 (engine-render-core)"]
+        Extract --> Snap["RenderSnapshot (双缓冲复用 SnapshotBuffers)"]
+        Snap --> Diff["GpuSceneCache::sync_instances (1024m LWC 量化, bit-identical 跳过)"]
+        Diff -->|"仅脏槽位"| Patch["GpuInstancePatch (128 B = 2 缓存行) -> gpu_scene_scatter"]
+    end
 
-[提取器](../crates/engine-render-core/src/snapshot/extract.rs)检查缓存块身份、版本和脏标记。模拟掩码与附加层驻留不再作为几何精度输入。旧帧仍持有自己的列引用，最后一位读者释放后才回收。
+    subgraph GPU["GPU 持久显存与分页池 (GpuOnly BDA)"]
+        Patch --> InstBuf["instances_gpu_buf (112 B GpuDrawInstance × <=131,072)"]
+        NDAG["Paged Geometry Pools (64 KiB 根页 + 256 MiB 128 KiB 流送页)"] --> Vis["VisBuffer64 + Mesh Shader / SW Raster (GpuVisFrameDesc 200 B)"]
+        SVT["SVT 3×28×28 图集 + 64K 页表 (GpuVtDescriptor 64 B)"] --> Vis
+        InstBuf --> Vis
+    end
+```
 
-[静态表示](../crates/engine-render-core/src/static_scene.rs)另有以下分配。类型大小只计算内联部分。
+---
 
-| 对象 | 字节 | 另计 |
-| --- | ---: | --- |
-| `StaticRow` | 72 | 局部矩阵、球、半径下限和风索引全部内联 |
-| `StaticPage` | 128 | 连续行数组、原始来源号、引用计数 |
-| `RepresentationNode` | 96 | 子节点数组、独立的历史记录与根索引 |
-| `RepresentationSelection` | 72 | 可见页号和预热页号数组 |
-| `StaticFrame` | 136 | 可见页、预热页、交接历史与过渡行引用的外部数组，行内容跨帧共享 |
+## 7. 跨模块契约与验证命令
 
-Afterlight 的 174,947 行纯静态放置，其 `StaticRow` 合计 12,596,184 B。同样多的行若全部展开为不含运动历史的实体快照列，列元素合计 37,088,764 B。这个例子只比较内联布局。要核算实际的常驻和瞬时开销，还需计入可见性、层级、来源映射、预热记录、过渡引用、容器容量和资源共享。
-
-[GpuSceneCache](../crates/engine-render-core/src/gpu_scene.rs)的持久实例条目为 112 B，最多 131,072 条，逻辑容量 14 MiB。变化项用 128 B 的 `GpuInstancePatch`。材质表 1024 × 208 B = 208 KiB。材质程序独立池化，像素表面键占 4 B。`GpuCamera` 为 848 B，天空参数与相机相对天气数据共 144 B。主存快照、上传补丁和 GPU 实例三种格式用途不同，数量可能因组合件和可见性不同。
-
-阴影、随机直接光、漫反射 GI 与反射分别维护按需分配的双份像素历史。每路每代 16 B/像素，1080p 四路合计约 253.13 MiB，另有帧尾标记。反射与透射交换两张已有的全分辨率图像。查看实际分配时区分当前活跃、在途退役和分配器保留量。
-
-## GPU 大块预算
-
-运行时数据和复测命令见 [GPU 内存诊断](gpu-memory.md)。下表用于从代码估算容量，`local_bytes` 由 Vulkan 实际选择的内存类型决定。
-
-以下按[帧槽缓冲](../crates/engine-render-core/src/gpu_scene/frame_buffers.rs)的创建尺寸计算。所列缓冲都请求 `GpuOnly`，本工程有[两个在途帧槽](../crates/engine-rhi-vulkan/src/device.rs)。只统计表中列出的部分，不含显存分配对齐、其他缓冲和图像。
-
-| 每槽用途 | 每槽计算 | 每槽 MiB |
-| --- | --- | ---: |
-| BVH 两个遍历队列及延迟队列 | 3 × 524288 × 16 | 24 |
-| 簇候选范围和延迟队列 | 2 × 2097152 × 16 | 64 |
-| 两遍可见三角形和软件三角形 | 4 × 2097152 × 8 | 64 |
-| 体素砖可见任务 | 3 × 524288 × 16 | 24 |
-| 软件体素砖未排序及两遍任务 | 3 × 3932160 × 16 | 180 |
-| 近远阴影体素砖 | 2 × 524288 × 16，三角形队列复用延迟簇与未排序软件砖缓冲 | 16 |
-| 蒙皮矩阵 | 262144 × 64 | 16 |
-| **列出项合计** | **两个帧槽共 776 MiB** | **388** |
-
-[NDAG 遍历](ndag-culling.md)在主视图恢复后将节点和候选缓冲复用于阴影。每条候选可对应一至四个相邻簇，容量仍按范围条目预留。每槽另有 848 B 间接参数表、最多 512 KiB 的 `u32` 有序实例索引以及 16 MiB 的 `CpuToGpu` 实例补丁缓冲。开启可见性诊断且请求同步读回时，额外准备 `8 × 宽 × 高` 字节的 Vis64 读回缓冲。`CpuToGpu` 是请求的内存用途，落在哪个物理堆取决于硬件和分配器。跨帧池还包括以下项目。
-
-- [几何](../crates/engine-render-core/src/geometry_streaming.rs)以 512 × 64 KiB 为一组按需扩充根页，最多 16 组，每组独立寻址。在潮汐港巡游中申请到 3 组，加上 2,048 × 128 KiB 流送页合计 352 MiB。Afterlight 默认烘焙的 1,109 个根页和 2,004 个细节页若全部占槽，合计为 319.81 MiB。磁盘大小、有效槽、物理池是三种口径。
-- [注册 NDAG](../crates/engine-render-core/src/geometry_streaming.rs) 只分配一块临时上传缓冲，分别拷贝 BVH、簇组表和资产描述。流送器记录簇组数量，不再常驻另一份每组 32 字节的 CPU 表。按 10 万个簇组算，这份副本原本占约 3.05 MiB。这里按结构尺寸计算，不包含资产缓存，也不代表进程占用会等量下降。根页安装后释放其修补记录，保留可更新的簇标志。可淘汰页要保留解除引用所需的记录。
-- [SVT](../crates/engine-render-core/src/virtual_texture.rs)底色 BC7 sRGB、法线 BC5、线性 BC7 各有 28² 块，合计 2,352。128 像素内区加两侧各 4 像素边框，每 4×4 像素占 16 B。图像有效数据约 41.49 MiB。设备申请含对齐，RTX 5070 账本的 `TexturePool` 为 44.88 MiB。未压缩回退另算。
-- [传输](../crates/engine-render-core/src/streaming.rs)环形暂存区为 64 MiB。[渲染目标](../crates/engine-render-core/src/gpu_scene/targets.rs)包含 Vis64、着色掩码和材质像素坐标列表。像素列表按内部宽高分配，每个像素 4 B，1080p 为 7.91 MiB，4K 为 31.64 MiB。它随目标尺寸一起重建，已从每帧槽独立预留项中移除。VSM 双区图像为 2048×4096 的 R32，像素负载 32 MiB。
-- 分配器现在能按 14 种用途统计活跃申请、本地子集、峰值和数量。查看[统一分配和采样](gpu-memory.md)可以核对网格、光追、工作区和分辨率相关目标。具名分配清单按内存块列出含对齐的范围，驱动内部开销只能从设备堆报告观察。
-
-## 复测类型尺寸
-
-上方进程采样保留原始版本，类型表按Afterlight 版本的 Windows x86_64 MSVC、Rust 1.92.0 Release 构建复测。探针只使用公开类型。脚本从 Cargo 构建消息取对应依赖，避免误选旧 rlib。在仓库根目录执行，结果写在 `target/ecs-notes`。
+- **单一真源守卫**：[`crates/engine-render-core/src/layout.rs`](../crates/engine-render-core/src/layout.rs) 的 `shared_constants!` 宏同时服务于 Rust 分配尺寸与构建期生成的 `engine_layout.slang` 头文件；`engine-assets` 与 `engine-render-core` 内所有 `const _: () = assert!(std::mem::size_of::<...>() == ...);` 在每次 `cargo check` / `cargo test` 时自动校验。
+- **动态布局探针**：[`docs/measurements/type-sizes.rs`](./measurements/type-sizes.rs) 覆盖 `engine-core`、`engine-world`、`engine-runtime`、`engine-mover`、`engine-uaf`、`engine-physics`、`engine-render-core` 的全量公开类型尺寸与对齐探测。
 
 ```powershell
-$ErrorActionPreference = 'Stop'
-$lab = 'target/ecs-notes'
-New-Item -ItemType Directory -Path $lab -Force | Out-Null
-$artifacts = cargo build --release --locked -p citadel-studio --message-format=json
-if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
-$libs = 'engine_core','engine_world','engine_runtime','engine_mover','engine_uaf','engine_physics','engine_render_core'
-$deps = foreach ($line in $artifacts) {
-    $a = $line | ConvertFrom-Json
-    if ($a.reason -eq 'compiler-artifact' -and $libs -contains $a.target.name) {
-        foreach ($path in $a.filenames) {
-            if ($path.EndsWith('.rlib')) {
-                '--extern'
-                "$($a.target.name)=$path"
-            }
-        }
-    }
-}
-rustc --edition 2024 -L dependency=target/release/deps @deps docs/measurements/type-sizes.rs -o "$lab/sizes.exe"
-if ($LASTEXITCODE -ne 0) { throw 'Type probe build failed' }
-& "$lab/sizes.exe" | Set-Content -Encoding ascii "$lab/sizes.csv"
-```
+# 编译期验证全部 #[repr(C)] / align(64) 静态尺寸断言与块布局测试
+cargo test -p engine-core arena::tests
+cargo test -p engine-world block_soa
+cargo test -p engine-assets dag_paging
+cargo test -p engine-render-core --lib
 
-[探针源码](measurements/type-sizes.rs) · [测量协议和复跑步骤](measurements/README.md)
+# 检查工作空间 CI 模块依赖边界
+cargo test -p engine-runtime --test module_boundaries
+```

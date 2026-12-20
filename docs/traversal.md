@@ -1,140 +1,144 @@
-# Traversal · Switchyard 动作与流送训练场
+# 统一 BVH8 / 簇 / 体素砖遍历状态机（Unified Traversal Engine）
 
-> 历史记录。旧场景和配套资源保存在版本 `15b50f0`。涉及旧场景的命令需在对应版本运行，具体测量以各实验注明的版本为准。当前场景与复现步骤见 [Afterlight · 潮汐港](afterlight.md)。
+> **覆盖层级**：[`engine-render-core`](./modules/engine-render-core.md)（`BvhPass` 调度、880 B `cluster_args` 与 `SharedGpuScratch` 复用）$\to$ [`render-geometry`](./modules/render-geometry.md)（主视锥 `Main`/`Recovery` 遍历）& [`render-shadow`](./modules/render-shadow.md)（6 视图共享阴影遍历与溢出自愈）  
+> **关联专题**：[NDAG 裁剪与光栅化](./ndag-culling.md) · [连续 LOD（CLOD）](./clod.md) · [GPU 显存与瞬态别名](./gpu-memory.md)
 
-[首页](../README.md) · [播放全程录像](media/switchyard.mp4) · [动作链路](mover.md) · [查询与模拟](animation-physics-sync.md) · 场景源码（`15b50f0:scenes/traversal`）
+`NewRustEngine` 将主相机两趟遍历（`BvhPass::Main`、`BvhPass::Recovery`）与 5 级 VSM + 远景级联阴影遍历（`BvhPass::Shadow`）全部统一在同一套 **8-Way BVH 间接队列、880 B `cluster_args` 间接分派表与波前聚合压紧原语（[`shaders/ndag.slang`](../shaders/ndag.slang)）** 之上。主视图与阴影视图共享全部纯 GPU-Only 乒乓节点缓冲与范围缓冲，避免任何冗余显存分配，同时在阴影通道构建了零缓存污染的**队列溢出检测 $\to$ 静态标签失效 $\to$ 根切面回退自愈状态机**。
 
-从起点沿主跑道前进约 98 m，绕开挡墙进入室外段，最后从侧道跑回。用同一个角色可以观察自动翻过、翻上平台、滑铲、二段跳、冲刺和跨分区重载。
+---
 
-| 翻过橙色栏杆，落到另一侧 | 攀上青色平台，落在台面 |
-| --- | --- |
-| ![角色右掌撑住栏杆并越过](media/vault.jpg) | ![角色踩上室外平台](media/mantle.jpg) |
+## 1. 统一遍历架构与物理缓冲复接契约
 
-## 启动和接管
+| 组件 / 文件 | 职责与核心符号 |
+| :--- | :--- |
+| [`crates/engine-render-core/src/gpu_scene/traversal.rs`](../crates/engine-render-core/src/gpu_scene/traversal.rs) | `BvhPass::{Main, Recovery, Shadow}` 与 `BvhPass::levels(fb, depth)`：零堆分配生成静态标签与乒乓缓冲绑定序列（深度 $1 \dots 8$） |
+| [`crates/engine-render-core/src/layout.rs`](../crates/engine-render-core/src/layout.rs) | `cluster_args`（880 B = 220 个 `u32` 字）单一真源间接参数/统计布局、`BVH_LEVELS = 8`、`DAG_CELL_WIDTH = 32`、`DAG_RANGE_WIDTH = 4` |
+| [`crates/engine-render-core/src/gpu_scene/frame_buffers.rs`](../crates/engine-render-core/src/gpu_scene/frame_buffers.rs) | `SharedGpuScratch` 共享队列缓冲及 `shadow_triangle_queues()` 生命周期交接（阴影复借已死亡的 `cluster_deferred_buf` 与 `brick_soft_unsorted_buf`） |
+| [`shaders/ndag.slang`](../shaders/ndag.slang) | 统一遍历内核：`dagNodeSlot`、`dagFrontier`、`openRange`、`reserveDag`、`queueNode`、`queueRange`、`queueRoot`、`nodeBounds`、`clusterBounds` |
+| [`shaders/cluster_bvh.slang`](../shaders/cluster_bvh.slang) | 主相机 Pass 1/2 8-Way BVH 遍历（单/双层自适应融合 + 节点级 Hi-Z 推迟 + 延迟根实例重测） |
+| [`shaders/shadow_nodes.slang`](../shaders/shadow_nodes.slang) | 6 视图共享阴影 BVH 遍历（`cs_seed` + `cs_nodes`，高 16 位携带 6-bit 视图位掩码） |
+| [`shaders/cluster_shadow_cull.slang`](../shaders/cluster_shadow_cull.slang) | 阴影簇发射（`cs_main`）、4 队列溢出检查与标签失效（`cs_check`）及无队列依赖安全根切面重试（`cs_retry`） |
 
-```powershell
-cargo build --release --locked -p citadel-studio
-$studio = ".\target\release\citadel-studio.exe"
-& $studio --scene traversal
+### 1.1 `BvhPass` 三模式乒乓缓冲复用表
+
+[`BvhPass::levels`](../crates/engine-render-core/src/gpu_scene/traversal.rs) 对最多 `BVH_LEVELS = 8` 层级精确分配读写缓冲，绝不在末层之后写出无效数据：
+
+| 模式 (`BvhPass`) | Level 0 输入缓冲 | Level $i \ge 1$ 输入缓冲 | 间接参数偏移表 | 生命周期衔接关系 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`Main`** | `bvh_nodes_a_buf`（由 `ClusterSeed` 播种） | `queues[i % 2]`（`A <-> B` 乒乓） | `BVH_MAIN[0..8]` | Pass 1 推迟节点落入 `bvh_deferred_buf`，候选簇落入 `cluster_candidates_buf` |
+| **`Recovery`** | `bvh_deferred_buf`（直接消费 Pass 1 延迟队列） | `queues[(i - 1) % 2]`（立即可复用 `A`） | `BVH_RECOVERY[0..8]` | 结束后 `bvh_nodes_a/b` 释放给阴影；`cluster_deferred_buf` 在 Pass 2 重测后死亡 |
+| **`Shadow`** | `bvh_nodes_a_buf`（由 `shadow_nodes::cs_seed` 播种） | `queues[i % 2]`（`A <-> B` 乒乓） | `DAG_SHADOW_NODES + 4i` | 在 `HiZFinal` 之后复用全套节点/范围队列；阴影近/远三角队列复借已死亡的 `cluster_deferred_buf` 与 `brick_soft_unsorted_buf`（RDG 显式跟踪最后读 $\to$ 新写） |
+
+---
+
+## 2. 统一遍历状态机与自适应双层融合算法
+
+```mermaid
+stateDiagram-v2
+    [*] --> Seed: "ClusterSeed (32-lane 莫顿波前) / ShadowSeed (6-bit 视图掩码)"
+    Seed --> RootFastPath: "满足 rootCut 误差阈值 -> queueRoot 直接提交"
+    Seed --> DeferredNode: "Main 上帧 Hi-Z 整波/实例被遮挡 -> bvh_deferred (DAG_RETEST_INSTANCE)"
+    Seed --> LevelLoop: "进入 Level 0 (bvh_nodes_a_buf)"
+
+    state LevelLoop {
+        [*] --> DispatchDecode: "dagNodeSlot: 判断 Fused 64-lane (2层) vs Wide 8-lane (1层)"
+        DispatchDecode --> RetestRoot: "若带 DAG_RETEST_INSTANCE -> 本帧 HiZMid 重测"
+        RetestRoot --> RootFastPath2: "通过重测且满足 rootCut -> queueRoot"
+        RetestRoot --> Frontier: "通过重测需细化"
+        DispatchDecode --> Frontier: "常规内部节点"
+        Frontier --> PruneTest: "dagFrontier 解包 4B frontier 掩码 -> 误差/视锥/Hi-Z/视图掩码剪枝"
+        PruneTest --> NextLevel: "内部节点 (child_count > 0) -> reserveDag 写入下一级乒乓缓冲"
+        PruneTest --> CandidateEmit: "驻留叶组 (child_count == 0) -> queueRange 按 4 簇压紧输出"
+        PruneTest --> DeferredSlice: "Main 节点级 Hi-Z 被遮挡 -> 仅推迟当前节点至 bvh_deferred"
+    }
+
+    RootFastPath --> ClusterCull: "ClusterOcclusion (主) / ShadowCull (阴影)"
+    LevelLoop --> ClusterCull
+    ClusterCull --> HardwareOrSoftware: "主视锥: HW Mesh (不透明/覆盖) / SW 24.8 / 64桶分桶砖"
+    ClusterCull --> ShadowCheck: "阴影: cs_check 校验 4 条阴影队列 + SHADOW_SPILL"
+    ShadowCheck --> ShadowRaster: "无溢出 -> VsmRasterNear / VsmRasterFar"
+    ShadowCheck --> ShadowRetry: "检测到溢出 -> 作废受影响 VSM 静态标签 -> cs_retry 根切面回退"
+    ShadowRetry --> ShadowCheck2: "复核根切面队列 (若仍溢则清空对应视图并记 FB_SHADOW_DROPPED)"
+    ShadowCheck2 --> ShadowRaster
 ```
 
-启动即演示。第一次建议先看完整路线，再按 `R` 回到起点。对准橙色栏杆保持前进，进入探测距离后会自动翻过。面向青色平台继续走，角色会攀上台面。主动按跳跃会优先跳起。
+### 2.1 自适应单层/双层融合分发方程（`dagNodeSlot`）
 
-| 输入 | 结果 |
-| --- | --- |
-| `WASD` 或方向键 | 接管角色，按镜头水平方向移动 |
-| `Shift` | 按住加速，手动速度从 2.7 提高到 5.1 m/s |
-| `Space` | 跳跃，离地后松开再按进行二段跳 |
-| `C` 或 `Ctrl` | 移动中滑铲。低顶下会维持矮胶囊，离开后再站立 |
-| `X` | 地面冲刺，速度 12.5 m/s，持续 0.20 s，冷却 0.85 s |
-| 鼠标拖动、滚轮 | 围绕角色观察、调整跟拍距离 |
-| `R` / `T` | 回起点手动操作 / 回起点重新演示 |
-| `F` 或 `Tab` | 切换角色镜头和自由相机。切换时清空按键状态 |
-| `P` / `N` | 暂停或继续 / 暂停并推进一个固定步 |
+传统逐层 BVH 遍历在浅层（节点数 $N$ 极少）会发射大量闲置线程并产生多次不必要的全局显存同步。[`shaders/ndag.slang`](../shaders/ndag.slang) 的 `dagNodeSlot` 在 64 线程工作组（单层宽模式每组处理 `BVH_NODES_PER_WG = 64 / 8 = 8` 个父节点）上动态混合两种模式：
 
-如果用自由相机把镜头拉远，仍由受控角色决定训练场的流送中心。先切回跟拍再操控角色。其他场景未注册 `SceneControls` 时保留原有的自由相机和巡游方式。
+给定当前层级节点数 $N$ 与可配置扩展工作组预算 $E = \texttt{cam.expansion\_groups}$（默认 `256`，可通过 `--dag-expand 0..32768` 调节）：
 
-跟拍时，TraversalCamera（`15b50f0:scenes/traversal/src/view.rs`） 在 `LateTransform` 用 `MoverComponent::display_pose(alpha)` 取得和渲染角色相同的脚底位置。Studio 打开 `use_scene_camera` 后，[快照提取](../crates/engine-runtime/src/runtime/frame.rs) 会在计算视图矩阵和运动向量历史前读回本帧镜头。自由相机、切回跟拍的过渡以及外部指定镜头保留调用者给定的视角。流送预测单独比较连续两帧的早期输入，避免用不同阶段的镜头估算速度。
+$$
+B = \min(N,\; E), \qquad C = 8 B, \qquad
+F = \left\lfloor \frac{C - \min(N,\; C)}{7} \right\rfloor
+$$
 
-## 如何走完全程
+- **前 $F$ 个工作组（`group < F`，双层融合模式 `deep = true`）**：每个工作组仅消费 **1 个父节点**（消耗 7 个空余槽换取 1 次双层升级，保持间接工作组总数 $G = \operatorname{clamp}(E, \lceil N/8 \rceil, N)$ 严格单调），用全部 64 条通道直接展开该父节点的最多 $8\times 8 = 64$ 个孙节点，**零中间节点落盘、省去一整层显存读写与同步**；
+- **其余工作组（`group >= F`，宽模式 `deep = false`）**：按常规每组消费 8 个父节点，每 8 条通道负责 1 个父节点的 8 个直属子节点：
 
-中心线沿世界 +Z，Y 向上。以下为场景布置值，障碍的 Z 是中心，门架标出整个覆盖范围。进障碍的时刻会随速度和输入变化。
+$$
+\text{slot}(\text{group}, \text{ordinal}) = \begin{cases}
+\text{group}, & \text{group} < F \\
+F + (\text{group} - F)\cdot 8 + \lfloor \text{ordinal} / 8 \rfloor, & \text{group} \ge F
+\end{cases}
+$$
 
-| 位置 | 看什么 | 手动操作 |
-| --- | --- | --- |
-| 5.5 m | 橙栏高 0.86、厚 0.46 m | 正对前进，观察手掌支撑和栏后落地 |
-| 12.3 m | 青台高 1.17、深 3.60 m | 继续前进，角色先抬身再把脚放上台面，走到末端自然下落 |
-| 19.8～22.6 m | 黄门下方净高 1.16 m | 到入口前约 1.5 m 滑铲，仍可调整方向。站姿应被挡住 |
-| 28 m | 红栏高 1.54、厚 0.46 m | 它超过薄栏自动翻越上限。助跑，在栏前约 2.6 m 起跳，约 0.3 s 后第二跳 |
-| 32.6～39 m | 冲刺区和高 2.8 m 的停止墙 | 落地后按 X，检查冲刺不能穿墙。沿墙一侧绕行回到中线 |
-| 60 m 与 73 m | 室外栏杆高 0.96 m，平台高 1.33 m | 加速进入，比较第二组动作的收腿和起身节奏 |
-| 98 m 折返 | 起点碰撞已卸载，视觉覆盖单独计算 | 在 X 约 −4.6 m 的侧道向 −Z 返回，检查碰撞恢复和画面连续性 |
+### 2.2 4 字节烘焙 `frontier` 位掩码稀疏子树填充（`dagFrontier`）
 
-演示控制器（`15b50f0:scenes/traversal/src/pilot.rs`） 指定行进方向、速度、滑铲、两次跳跃和冲刺输入。它没有给两道栏杆或两座平台下发片段名、翻越指令或终点。手动和演示使用同一条[探测、选片、根运动、扭曲、碰撞和全身 IK 链路](mover.md#一次自动翻越)。
+即使处于宽模式（每输入节点分配 8 条通道），不平衡子树或少于 8 子节点的父节点仍会造成通道闲置。离线烘焙阶段在 80 B `GpuBvhNode.frontier` 中预先编码 4 个 8 位掩码 `[31:24] active | [23:16] expand | [15:8] valid_lanes | [7:0] starts`：
+- 在 `deep` 模式下，依据 `active`（bits `24..31`）标记哪些子节点是内部节点，叶子节点仅在 `sub == 0` 活跃，杜绝重复访问；
+- 在宽模式（`adaptive && (map & 0x00FF0000) != 0`）下，将小内部子节点直接展开进同父节点空余的 8 条通道中，通过 `lane = countbits(starts) - 1` 与 `sub -= firstbithigh(starts)` 单周期解码出无重叠的前沿子树切片，使 8-lane SIMD 利用率拉满。
 
-## 场景和引擎各管什么
+---
 
-| 位置 | 工作 |
-| --- | --- |
-| scene.json（`15b50f0:scenes/traversal/scene.json`） 与 lib.rs（`15b50f0:scenes/traversal/src/lib.rs`） | 默认一名 Courier，配置分区、天空和相机，绑定受控实体 |
-| course.rs（`15b50f0:scenes/traversal/src/course.rs`） | 组装地面、栏杆、平台、门架和空间标识，写入分区蓝图。路面和对应碰撞随区块释放，没有永久地面托底 |
-| pilot.rs（`15b50f0:scenes/traversal/src/pilot.rs`） | 产生 `AgentMotion`。只给受控角色发送键鼠或演示意图 |
-| view.rs（`15b50f0:scenes/traversal/src/view.rs`） | `LateTransform` 阶段跟拍，球扫掠限制镜头距离，提供操作提示与当前动作名 |
-| [Studio](../apps/citadel-studio/src/interactive.rs) 与 [SceneControls](../crates/engine-runtime/src/controls.rs) | 收集输入，分发到活动镜头或控制对象。暂停保留短按，失焦释放按键 |
-| [World 系统图](../crates/engine-runtime/src/runtime/graph.rs) | 装配分区，发布同步查询，运行 Mover 与 UAF，更新角色和骨骼查询，异步提交刚体模拟并提取渲染快照 |
+## 3. 波前队列压紧与 2D 间接分派折叠
 
-scene-traversal（`15b50f0:scenes/traversal/Cargo.toml`） 由 [Studio](modules/citadel-studio.md) 注册。直接依赖 [scene-shared](archive/scene-shared.md)、[engine-core](modules/engine-core.md)、[engine-assets](modules/engine-assets.md)、[engine-world](modules/engine-world.md)、[engine-runtime](modules/engine-runtime.md)、[engine-physics](modules/engine-physics.md)、[engine-mover](modules/engine-mover.md) 和 [engine-uaf](modules/engine-uaf.md)。
+1. **波前聚合零冲突发布（`reserveDag`）**：在节点入队（`queueNode`）与簇范围入队（`queueRange`）时，所有活跃通道先通过波内规约计算总需求与前缀偏移，仅由首通道发起 **1 次 `InterlockedAdd`**，将全局原子争用降低 32–64 倍：
 
-## 两种验证方式
+$$
+T = \operatorname{WaveActiveSum}(c_i), \qquad P_i = \operatorname{WavePrefixSum}(c_i), \qquad
+\text{slot}_i = \operatorname{WaveReadLaneFirst}(\text{base}) + P_i
+$$
 
-### 录像看动作和镜头
+2. **4 簇紧凑范围打包（`DAG_RANGE_WIDTH = 4`）**：叶组可能包含 $1 \dots 16$ 个连续局部簇；`queueRange` 按每条范围记录最多 4 个连续簇切分（`slots = ceil(count / 4)`），下游 `cluster_occlusion` / `cluster_shadow_cull` 以每 64 线程工作组处理 $64/4 = 16$ 条范围记录，显著压缩队列体积与原子写入次数。
+3. **2D 65535 间接分派折叠（`publishGridIndirect`）**：Vulkan 规范仅保证单轴 `maxComputeWorkGroupCount.x >= 65535`，而 `MAX_BVH_QUEUE = 524,288`、`MAX_CLUSTERS = 2,097,152`。`publishGridIndirect` 自动按行宽 `MESH_ROW_GROUPS = 65535` 原子刷新 `(groups_x, groups_y, 1)`，同时在每条间接记录第 4 字（`args[word + 3]`）保留**未截断的真实需求总数**供溢出审计。
 
-[仓库视频](media/switchyard.mp4) 为 1280×720、60 FPS、39.6 秒，共 2376 帧，取自引擎输出的 1920×1080 原片。大约第 2 秒看翻过，第 3～4 秒看攀上，第 6～7 秒看滑铲，第 8～10 秒看二段跳和冲刺，第 19 秒看第二座平台，第 25 秒开始折返。
+---
 
-```powershell
-& $studio --scene traversal --width 1920 --height 1080 --fps 60 --seconds 39.6 --record-video captures/traversal/switchyard.mp4
-```
+## 4. 阴影 6 视图共享遍历与溢出自愈恢复机制
 
-离屏录像启用同步分区流送，先预热，再逐帧回读编码。录像体现动作连续性和实际渲染结果。60 FPS 是输出采样率，实时性能和异步读盘需要另外测量。
+### 4.1 单次遍历服务 6 视图（5 级 VSM + 远景级联）
 
-### 文件分区测试看生命周期
+[`shaders/shadow_nodes.slang`](../shaders/shadow_nodes.slang) 将 5 个相机中心 VSM Clipmap（bits `0..4`）与 1 个 $\pm 720\text{ m}$ 远景地平线级联（bit `5`）编码为 6-bit 视图位掩码，打入 `job.w` 高 16 位随节点一起沿 BVH 向下传递：
+- `visibleViews` 结合 30 字 `mapping_bda` 物理页足迹掩码与 $128\times 128$ 远景接收掩码，逐层收窄活跃视图位掩码 `active`——只要某建筑同时覆盖多层 Clipmap，仅需遍历一次 BVH（通过 `CARGS_STAT_SHADOW_SHARED` 统计共享收益）；
+- 每层拥有独立正交世界空间误差阈值（[`shaders/shadow_views.slang`](../shaders/shadow_views.slang)）：
 
-```powershell
-cargo test --locked -p engine-physics -p engine-mover -p engine-uaf -p engine-runtime
-cargo test --locked -p citadel-studio traversal_ -- --ignored --test-threads=1 --nocapture
-```
+$$
+\varepsilon_{\text{thresh}}(l) = \begin{cases} \varepsilon_{\text{near}} \cdot \dfrac{w_l}{w_0}, & 0 \le l < 5\;\;(w_l \in \{8, 16, 32, 64, 128\}\text{ m}) \\ \varepsilon_{\text{far}}, & l = 5 \end{cases}
+$$
 
-第二条需 Vulkan。[测试源码](../apps/citadel-studio/src/capture/tests.rs) 包含三条独立回归。
+- 当叶组对部分精细视图过粗（`group.geometric_error * d.lodScale > shadowThreshold(l)`）且不存在未驻留后备子页时，仅清除过粗视图的对应比特（`active &= ~tooCoarse`），不影响同叶组对更粗级联的合法输出。
+- 在 `cluster_shadow_cull.slang` 中，刚体三角簇将局部 OBB 投影到正交光轴 $(\mathbf{s}, \mathbf{t})$ 缩小包围足迹，经 `coversShadowSample`（保留 $\frac{1}{16}$ 纹素保护带）剔除缝隙微簇，体素砖按 `SHADOW_BRICKS_PER_JOB = 16` 合并为硬件 Mesh 工作组。
 
-1. `traversal_course_uses_current_collision_and_distinct_actions` 按 30 Hz 跑完室内动作，检查 11 个状态、平台高度、不能穿过停止墙、每帧脚底和头部探针、手动跳跃与滑铲冲刺输入。设置 `CITADEL_TRAVERSAL_FRAMES` 为绝对目录可每四帧保存一张图片。
-2. `traversal_streams_binary_cells_and_restores_the_start_on_return` 导出 20 个 `.wcell` 和 969 行静态放置，再从临时包重开。24 Hz 提交时每帧交替跑 2、3 个固定步，验证移动末步、旁侧地板、高度、查询代理、根运动和相机距离。远端确认起点碰撞卸载并在回程核对新代次。另用 10 Hz 跑到远端再重启，检查起点能重新站稳。
-3. `traversal_run_has_continuous_hips_and_same_frame_follow` 以 60、120、144 FPS 重放全程，检查跑动髋部位移、接触与受击、落地、当前帧跟拍视角和屏幕位移。物理固定为 60 Hz，后两组会出现没有物理步的显示帧。
+### 4.2 溢出检测、静态缓存保护与根切面自愈（`cs_check -> cs_retry -> cs_check`）
 
-也可导出自己的文件分区包。`--cook-cells` 的目标应为新目录。
+若高密度场景下阴影遍历溢出（`CARGS_STAT_SHADOW_SPILL != 0`）或 4 条阴影光栅队列（近/远三角、近/远体素砖）中任意一条超出容量上限（可通过 `--shadow-job-limit` 人工压测），截断的几何绝不允许进入持久化的 VSM 静态页缓存：
+
+1. **首次 `cs_check`（`retry == 0`）**：检测近/远两视图各自的溢出位 `overflow ∈ {0..3}`；若非零，立即清零受影响视图的全部间接绘制命令与统计，同时将受影响且本帧写入静态切片的 VSM 物理槽标签置零（`tags[slot].z = 0`）使其不污染持久缓存，并填入 `CARGS_SHADOW_RETRY` 触发 `cs_retry`；
+2. **`cs_retry` 无队列依赖回退**：绕过全部可能已溢出的中间节点/范围队列，直接遍历 `dag_indices_buf` 中的阴影投影实例，以 `threshold = 1e25` 强行选取全部资产的常驻**根切面组（`root_group_start..+count`）**重发完整但粗粒度的阴影几何；
+3. **二次 `cs_check`（`retry == 1`）**：复核根切面队列；仅当连根切面都超限时才清零对应 `mapping[id] = 0`（使着色端优雅降级至更粗级联或远景）并记录 `FB_SHADOW_DROPPED`。
+
+---
+
+## 5. 验证命令
 
 ```powershell
-& $studio --scene traversal --cook-cells target/switchyard-cooked
-& $studio --scene target/switchyard-cooked
-& $studio --scene target/switchyard-cooked --width 1280 --height 720 --benchmark 2376
-& $studio --scene traversal --system-graphs target/switchyard-graphs --graph-frame 12
+# 1. 验证 BvhPass 乒乓层级计划与 880 B cluster_args 布局常量单元测试
+cargo test -p engine-render-core traversal --offline --locked
+
+# 2. 在 Afterlight 压测中观测双层融合工作组、队列峰值与零溢出统计
+cargo run --release -p citadel-studio -- --scene scenes/afterlight --benchmark 120 --dag-expand 256
+
+# 3. 压测 VSM 阴影队列溢出自愈状态机（人为收紧 --shadow-job-limit 触发 cs_retry 验证零崩溃/零脏缓存）
+cargo run --release -p citadel-studio -- --scene scenes/afterlight --shadows vsm --benchmark 60 --shadow-job-limit 4096 --validate-resources
 ```
-
-## 本机测量
-
-### 角色连续性
-
-以前在约 20.25 s 的高台上，Mover 还在匀速跑，手肘却会撞地，髋部在相邻帧前后跳 18 cm。修复前的 60 FPS 重放中，状态为 `Run` 且相邻帧髋部前后偏移变化超过 14 cm 的情况有 146 次。同步[运动学质心](physics.md)后，三组均为零。下表是接入 UAF 节点更新和实际姿态历史后的复测，最大位移计入所有方向的正常跑动起伏。此前版本分别为 8.96、4.28、3.54 cm。更新过程中发现滑铲结束切回跑动时，冻结的低姿态和目标髋部高度差会使固定时长的混合在 60 FPS 下达到 15.25 cm。现在按[髋部位移和速度预算](uaf.md#播放规则和运动边界)决定最短过渡时间。三档重新通过 14 cm 的原始连续性断言。
-
-| 输出 FPS | 总帧数 | 跑动帧最大髋部位移 | 接触记录 / 受击帧 / 落地次数 | 跑动 / 冲刺最大水平帧差 |
-| ---: | ---: | ---: | ---: | ---: |
-| 60 | 2376 | 9.96 cm | 9 / 0 / 7 | 1.116 / 0.654 px |
-| 120 | 4752 | 5.00 cm | 7 / 0 / 7 | 0.573 / 0.429 px |
-| 144 | 5702 | 4.20 cm | 8 / 0 / 7 | 0.471 / 0.276 px |
-
-离屏测试用 640×360 渲染。水平帧差取 0.92～1.67 s 匀速跑、9.85～9.95 s 冲刺两个窗口，用本帧最终镜头将显示脚点投影到 1080p，去除 TAA 抖动后统计相邻帧横坐标变化的最大值。该指标包含跟拍镜头本身的运镜。全程动作里没有外物主动撞击角色。[反弹测试](../crates/engine-physics/src/rapier_backend.rs)和[来向测试](../crates/engine-runtime/src/runtime/physics.rs)另行验证真实撞击能传到角色。
-
-### 分区与接触
-
-在 RTX 5070 上另用 Release 对导出的分区包跑了一次 2376 帧基准。1280×720、无像素回读，四个流送工作线程，异步准备 159 个块次，结束时等待队列为零。单人场景游戏线程均值 0.08 ms，查询维护均值 0.005 ms，P95 为 0.007 ms。该跑道几何简单，较重场景的成本见 [Highpass 与 Greenreach 对照](measurements/README.md#实验七同步查询的游戏线程开销)。
-
-24 Hz 文件往返中，实体格宽 12 m，活动、预取和远景基础半径为 22、34、56 m。渲染树按 10 / 20 / 40 m 独立组织，视线前方额外覆盖 96 m。一次回放的起点状态为 `ActiveSim → LoadedDormant → ProxyOnly → Unloaded → LoadedDormant → ActiveSim`，返回可以直接进入详细层。最远 Z 为 97.99 m，加载与卸载各 32 次，准备 52 行，迁移 68 次。翻过与攀上各两次。
-
-| 实测顶面高 / 厚度 | 进入速度 | 选中片段 | 结果 |
-| --- | --- | --- | --- |
-| 0.860 / 0.460 m | 3.25 m/s | `vault` | 翻到栏后 |
-| 1.170 / 3.596 m | 3.25 m/s | `mantle` | 站上室内台面 |
-| 0.960 / 0.469 m | 5.20 m/s | `vault_fast` | 快速翻过 |
-| 1.330 / 3.398 m | 5.20 m/s | `mantle_high` | 攀上较高台面 |
-
-接触窗权重至少 0.999 时，记录求解前后的最大距离。单位是毫米。前后分别取最大值，未必来自同一帧。
-
-| 参考点 | 完全锁定帧数 | IK 前 | IK 后 |
-| --- | ---: | ---: | ---: |
-| 右掌 | 21 | 378.45 | 0.15 |
-| 左掌 | 16 | 277.44 | 0.13 |
-| 右脚 | 7 | 55.92 | < 0.01 |
-| 左脚 | 4 | 175.38 | 0.06 |
-
-测试要求四个参考点都曾进入完全锁定，最大误差小于 5 mm。数值只衡量骨架上的掌底和鞋底参考点，不能代表所有网格顶点，也不覆盖接触淡入、淡出时的距离。另按同一次求解的肩部目标对齐异步返回的肘部位置，0.28 m 物理骨段的最大长度误差约 0.056 mm。
-
-导出第 12 帧的系统图可见 `query_frame = 12`、`query_step = 12`，`simulation_frame = 11`、`simulation_step = 11`。新碰撞、运动学平台和形变后的角色胶囊按本帧阶段同步，普通动态刚体用最近一次完成的求解位置。参见[平台移开实验](animation-physics-sync.md#实验平台从脚下移开)。

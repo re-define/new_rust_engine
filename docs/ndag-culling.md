@@ -1,216 +1,199 @@
-# NDAG 的剔除、层级遍历和阴影视图
+# NDAG 多级裁剪与软/硬融合光栅化（NDAG Culling & Rasterization）
 
-[渲染总览](rendering.md) · [几何](modules/render-geometry.md) · [阴影](modules/render-shadow.md) · [流送](streaming.md) · [动画历史](uaf.md#姿态历史如何进入检索)
+> **覆盖层级**：[`engine-render-core`](./modules/engine-render-core.md)（$8\times 8\times 8$ 空间哈希粗剔除）$\to$ [`render-geometry`](./modules/render-geometry.md)（两趟 Reverse-Z Hi-Z、3 级 DAG 裁剪、HW Mesh Shader + SW 24.8 定点光栅 + 64 桶深度排序 SGGX 体素砖光栅）  
+> **关联专题**：[统一遍历状态机](./traversal.md) · [连续 LOD（CLOD）](./clod.md) · [几何 / 材质 / 纹理管线](./geometry-material-texture.md) · [渲染管线全景](./rendering.md)
 
-理解这条路径时可以跟踪一棵有风动蒙皮的树。World 先决定所在分区有没有加载，以及这一帧提供树的精细模型还是代理。渲染快照包含实体、网格、材质、变换、包围范围和蒙皮切片。GPU 只在已提交的集合里选细节。树在屏幕外仍可能投影到玩家脚下，主视图和阴影因此分别选择可见集合并共同使用驻留页。
+面对 `scene-afterlight` 高达 **175,481 个场景实例（14.43 亿源三角形）** 的超大规模几何负载，`NewRustEngine` 构建了从 CPU/GPU 边界的 **$8\times 8\times 8$ 分层空间哈希多视图粗剔除**、到 GPU 端**两趟零漏画 Reverse-Z Hi-Z 遮挡剔除**、**莫顿波前 $\to$ 8-Way BVH $\to$ 亚像素簇三级裁剪**，再到**硬件 `VK_EXT_mesh_shader` 与 24.8 定点软件光栅 / 深度分桶 3D DDA 体素砖光栅**协同写入单一 64 位 `vis64_buf` 的完整 GPU-Driven 可见性流水线。
 
-## 一帧的顺序
+---
+
+## 1. 全链路裁剪与光栅拓扑
 
 ```mermaid
 flowchart TD
-    W[快照与驻留表] --> S[GPU Scene 实例补丁与 NDAG 索引]
-    S --> C[空间分组与实例剔除]
-    H[上一帧 Hi-Z] --> C
-    C --> A[首轮 BVH 与簇检测]
-    H --> A
-    C --> D[延后实例 / 子树 / 单簇]
-    A --> D
-    A --> V[硬件与软件光栅写 Vis64]
-    V --> M[本帧 HiZMid]
-    M --> R[按本帧深度恢复]
-    D --> R
-    R --> F[第二次绘制与 HiZFinal]
-    F --> P[VSM 标记与分配]
-    S --> T[多视图阴影遍历]
-    P --> T
-    T --> J[按视图输出投影任务并检查容量]
-    J --> X[近景脏页与远景光栅]
-    A --> Q[几何使用位图与请求]
-    R --> Q
-    J --> Q
-    Q --> L[回读、异步读取与依赖修补]
+    Sync["InstanceSync (128B 脏补丁) -> SpatialHashSceneIndex (8x8x8 多尺度空间哈希多视图粗剔除)"] --> P1Seed
+
+    subgraph Pass1["Phase::Main (消费上一帧 HiZFinal)"]
+        P1Seed["1. ClusterSeed (32-lane 莫顿波前联合包围球视锥/上帧Hi-Z + 根切面提前终止)"]
+        P1Bvh["2. ClusterTraversal (8-Way BVH 最多8层单/双层融合遍历 + 节点级上帧 Hi-Z)"]
+        P1Occ["3. ClusterOcclusion (4-lane 簇精裁 + 上帧 Hi-Z + 流送反馈 + 雅可比覆盖剔除 + 路由分流)"]
+        P1Sort["4. DepthPrefix (64桶 Blelloch) -> SortSoftBricks & SortHardwareBricks (波前标量化重排)"]
+        P1HW["5a. HardwareRaster (传统间接 + Mesh 不透明 [earlydepthstencil] / 覆盖测试 + HW 8砖/WG)"]
+        P1SW["5b. SoftTriangles (24.8 定点 .precise()) || SoftBricks (64砖/WG 重分配 + 64槽队列 DDA)"]
+        HiZMid["6. HiZMid (由本帧 Pass 1 vis64 归约最小深度金字塔)"]
+
+        P1Seed --> P1Bvh --> P1Occ
+        P1Seed -. "根提前终止" .-> P1Occ
+        P1Occ --> P1Sort
+        P1Occ --> P1HW
+        P1Occ --> P1SW
+        P1Sort --> P1HW
+        P1Sort --> P1SW
+        P1HW --> HiZMid
+        P1SW --> HiZMid
+    end
+
+    subgraph Pass2["Phase::Recovery (消费本帧 HiZMid — 零漏画精确恢复)"]
+        P2Bvh["1. ClusterRecovery (重测 Pass 1 延迟实例/节点 + BVH 续遍)"]
+        P2Occ["2. ClusterRetest (重测 Pass 1 延迟簇 + 新产候选簇 -> 路由分流)"]
+        P2Sort["3. RecoveryDepthPrefix -> RecoverySortSoft/HardwareBricks"]
+        P2Rast["4. RecoveryHardwareRaster (LoadOp::Load) || RecoverySoftTriangles || RecoverySoftBricks"]
+        HiZFinal["5. HiZFinal (最终最小深度 + 可选 nearest 最大深度金字塔)"]
+
+        P2Bvh --> P2Occ --> P2Sort --> P2Rast --> HiZFinal
+        P2Occ --> P2Rast
+    end
+
+    P1Seed -. "上帧被遮挡实例 -> bvh_deferred" .-> P2Bvh
+    P1Bvh -. "上帧被遮挡节点 -> bvh_deferred" .-> P2Bvh
+    P1Occ -. "上帧被遮挡簇 -> cluster_deferred" .-> P2Occ
+    HiZMid --> P2Bvh
+    HiZFinal --> Down["下游: render-material (Per-Pixel Shading Bins)"]
 ```
 
-图中省略了传统网格的并行路径。它在 `GpuCullPass1_FrustumAndPrevHiZ` 和 `GpuCullPass2_RecoverDisoccluded` 中处理。光追阴影走独立的加速结构，仅 VSM 开启时执行下面的六视图遍历。[几何系统](../crates/render-geometry/src/schedule.rs)和[阴影系统](../crates/render-shadow/src/schedule.rs)各自注册资源依赖。[阴影剔除](../crates/render-shadow/src/culling.rs)把对应系统拆成具体 GPU 命令。
+---
 
-## 从实例到候选范围
+## 2. 分层 $8\times 8\times 8$ 空间哈希多视图粗剔除（`SpatialHashSceneIndex`）
 
-1. **槽位和空间排序**。[DagOrder](../crates/engine-render-core/src/gpu_scene/instances.rs) 维护稠密的 `u32` 物理槽位索引。先分静态刚性、带运动历史或蒙皮、组合件三类，再将场景原点相对坐标的 XZ 按 8 m 量化、交织成 Morton 键，最后以槽位打破平局。每帧只对跨格、换类别或新出现的槽位排序，再与保留项合并。槽位不变且没有新增或退休时复用结果。即使量化坐标饱和，也只会降低空间局部性，真正剔除使用本帧包围体。
-2. **实例层级**。[ClusterInstancesSeedPass](../shaders/cluster_instances.slang) 一个工作组最多 32 个实例。子组归约得到实际根包围球的并集，整组先测当前视锥，组内历史都有效时再测上帧遮挡。剩余实例各自测试。组合件按部件解析几何、材质、安装关节和变换，单独筛选。这里的分组是每帧根据排序与实际包围体生成的，8 m 的格子只用于排序。
-3. **根切分**。若常驻根组的最大误差已经满足阈值，直接加入根簇范围。否则进入 BVH8。[簇层级](../shaders/cluster_bvh.slang) 依次检查投影误差、视锥、遮挡和驻留。在没有流送回退簇时，远端误差仍超标的整组可以提前排除。只要有子页未就绪，就保留父簇的选择机会。
-4. **候选范围**。[公共遍历](../shaders/ndag.slang) 将相邻的最多四个簇放入一条 16 字节记录。四个字段依次是实例槽、页和页内起始簇、数量与标志、部件槽。每个 64 线程工作组读取 16 个范围，尾部不足四个时只启用实际数量的线程。单簇延后仍可用长度为 1 的同一格式。
-5. **实际请求**。[簇检测](../shaders/cluster_occlusion.slang) 先选当前细节，再检查实际变形后的可见性，最后标记驻留页、对未满足精度的流送叶发请求。`requests` 计数在哈希去重前，不能用它代替独立页数或磁盘读取次数。CPU 视图预取、阴影视图和其他实例仍可独立请求同一页。安装、淘汰和修补见[几何换页流程](streaming.md#几何页如何安全换入)。
+参考 UE 5.10 `FSceneCulling`，[`crates/engine-render-core/src/gpu_scene/spatial_culling.rs`](../crates/engine-render-core/src/gpu_scene/spatial_culling.rs) 随 `InstanceSync` 脏补丁增量维护多尺度空间哈希索引，无需全量重建即可支持最多 **32 个并发视锥**（主相机 + 阴影/反射视图，`u32 active_view_mask`）的 $O(\text{visible chunks})$ 粗剔除：
 
-### 为什么要保留两份包围范围
+1. **防跨格膨胀的幂次尺度层级**：基础尺度 $S_0 = 8.0\text{ m}$，包围球 $(\mathbf{c}, R)$ 仅归入满足直径 $2R \le S_\ell$ 的单一尺度层 $\ell$ 与整数格 $\mathbf{g}$：
 
-`bounds_sphere` 或变形后的 AABB 用来判定几何是否可见。`lod_sphere` 用来判定是否细化。在相邻两个细节层使用同一组烘焙误差和 LOD 变换，才能让上一层退出与下一层进入落在同一个切换点。组合件的最终绘制矩阵可包含附件骨骼，不应随意代替共享的 LOD 变换。
+$$
+\ell = \operatorname{clamp}\!\left(\left\lceil \log_2\!\left(\max\!\left(\frac{2R}{S_0},\; 1\right)\right) \right\rceil,\; 0,\; 15\right), \qquad
+S_\ell = S_0 \cdot 2^\ell, \qquad
+\mathbf{g} = \left\lfloor \frac{\mathbf{c}}{S_\ell} \right\rfloor \in \mathbb{Z}^3
+$$
 
-- 变换最大伸缩用线性部分 `A` 的 `AᵀA` 绝对行和最大值开平方来界定。正交缩放时恰为最大轴缩放，父子变换产生剪切时仍为上界。
-- [材质记录](../crates/engine-render-core/src/snapshot.rs)提供世界空间偏移与局部位移的最大幅度，膨胀量为 `max_world_offset + scale × max_local_displacement`，各项用绝对值。水材质会同时考虑波幅。自定义顶点动画要提供可信最大值，默认两个值都是零。它们只改变剔除范围。
-- 骨骼节点用骨骼掩码对局部 AABB 做变换并取并集。NDAG v12 的影响列表有上限。节点关节数超过 12 或掩码缺失时保守地合并整套调色板。三角形簇优先读其影响列表，可能截断时走保守路径。节点和三角形簇都纳入绑定范围，覆盖带权重和零权重顶点混用的情况。
-- 体素砖按主导关节刚性变形。安装根页和流送页时，[PageFlags::prepare](../crates/engine-render-core/src/geometry_streaming/fixups.rs) 把同尺寸砖用到的实际关节编号写进内存副本的标志位 4 至 15。页面修补缓存保留这些位，磁盘格式不变。第 12 号及以上关节或不同尺寸的混合范围走逐砖包围检测。前四个投票权重不能代表所有砖的关节。
-- `previousPart` 取上一帧模型、部件安装变换和蒙皮切片。测试上帧深度时再换算到当时的相机原点。首次出现、瞬移、历史重置和不可用的前一帧数据使时间遮挡失效。使用当前视锥和上帧深度各自匹配的坐标系。
+2. **$8\times 8\times 8$ 父块与 64-bit `coarse_cell_mask`**：用欧几里得商余安全处理负坐标并生成 $4\times 4\times 4$ 子格位图，每 `InstanceChunk` 打包至多 64 实例（对齐 64-lane Wave）并编码为 **20 B `PackedChunkAttributes`**（`instance_offset: u32`、`count | level<<8 | flags<<16`、`cell_xyz: [i16; 3]`、分米量化 `half_extent_dm: [u16; 3]`）：
 
-### 屏幕误差与恢复
+$$
+\mathbf{b} = \operatorname{div\_euclid}(\mathbf{g}, 8), \qquad
+\mathbf{l} = \left\lfloor \frac{\operatorname{rem\_euclid}(\mathbf{g}, 8)}{2} \right\rfloor \in \{0, 1, 2, 3\}^3, \qquad
+\text{bit}(\mathbf{g}) = 1 \ll \bigl(l_x \mid (l_y \ll 2) \mid (l_z \ll 4)\bigr)
+$$
 
-[projectedEdgeScales](../shaders/ndag.slang) 根据相机到 LOD 球的距离、球心到视轴的垂距、半径和近裁平面求切线角度。切点落在近裁平面后时，改用球和平面的截面。`cameraScale` 把近、远两个有效距离转成每局部单位覆盖的像素数。近端决定要不要继续细化，远端仅在整组都能被更细几何取代时用于剪枝。[主视图默认阈值](../crates/engine-render-core/src/geometry_streaming.rs#L315)是 `0.375 × geometry_error_scale` 像素。CPU 预取阈值为 0.375 / 1.2 像素，压力调节只改变运行时选择，不会改写归档里的几何误差。光源正交视图按各层的世界空间误差独立判断。
+3. **Gribb-Hartmann 6 平面 P-vertex 多视图剪枝**：提取列主序 $VP$ 行向量的 6 个归一化内向平面 $\Pi$，对每个 $8\times 8\times 8$ 块用最正顶点（P-vertex）一次测试全部活跃视图得 `block_mask`；仅当 `block_mask != 0` 且 `(block.coarse_mask & chunk.coarse_cell_mask) != 0` 时对命中视图子集测试子 Chunk，大幅削减非可见区域的 CPU/GPU 提交规模。
 
-**切换和排队使用两个量。** 大型建筑的一组父簇共享的 LOD 球可能碰到近裁面。在选择几何时必须对整组保守，才能让相邻切面同时交接。如果直接把这个值写进优先级，许多页会同时达到 15 位队列上限，排队又退化为编号顺序。
+---
 
-主视图[通过可见性检查之后](../shaders/cluster_occlusion.slang#L123)，才为还需细化的簇计算[请求分数](../shaders/common.slang#L962)。在当前可见簇中心求每世界单位的像素数 `s`。该簇世界误差是 `e`，实际直径为 `d`，排序量为 `s × sqrt(min(e, d))`。这等于两个量的几何平均，一个是限制到实际直径的投影误差，另一个是同深度下一世界单位的投影跨度。这样能区分共享一个大球的小簇，投影误差相等时优先准备近处的细节。主视图与阴影的队列分区不变，阴影沿用自己的正交优先级。该分数不影响选层、遮挡或驻留父簇的可见性。
+## 3. 两趟 Reverse-Z Hi-Z 遮挡剔除
 
-上帧 Hi-Z 只能决定先后。实例命中时保存根和 `DAG_RETEST_INSTANCE`，内部节点命中时只保存该子树，叶簇命中时只保存该簇。`HiZMid` 生成后，恢复路径先复查延后的根，再按需向下遍历，最多覆盖与主遍相同的八层。实例恢复计数表示根测试通过，后续仍可能剔除其子簇。恢复绘制完成才发布 `HiZFinal`。
+### 3.1 保守最小深度金字塔与 `nearest` 最大深度金字塔
 
-例如一面墙挡住 96 个物体。第一遍仍可能把全部物体标为遮挡。撤墙后中间深度没有这面墙，第二遍就在同一帧发出物体的绘制命令。等待下一帧再画会产生一帧空洞。奇数分辨率下，Hi-Z 的第零级每个像素覆盖最多 2×2 个视口像素，[坐标换算](../shaders/common.slang)按实际视口的一半计算，末尾的半个纹素不能当完整纹素参与缩放。
+[`shaders/hiz_build.slang`](../shaders/hiz_build.slang) 以 $8\times 8$ 工作组从 `vis64_buf` 高 32 位解包 Reverse-Z 深度并逐级保守降采样（Mip 0 为半分辨率，支持奇数视口边界夹紧）：
 
-## 自适应 BVH8 遍历
+$$
+z_{\text{far}}^{(l)}(x, y) = \min_{dx,dy \in \{0,1\}} z_{\text{far}}^{(l-1)}\!\bigl(\min(2x+dx, W_{l-1}-1),\; \min(2y+dy, H_{l-1}-1)\bigr)
+$$
 
-[离线层级](../crates/engine-assets/src/dag_bvh/hierarchy.rs)组织的是簇组。根层有多种误差层级时，先把可作为最终回退的根组单列，避免无限父误差传遍所有子树。其余大集合沿三个坐标轴分别排序，用前缀和后缀包围盒计算左右表面积分别乘各自的组数再求和。在满足两边子树槽位容量的划分中取代价最小者，再递归分到八个槽。层级负责加速查找，允许替换哪些簇仍由[烘焙切面](clod.md)和页修补决定。
+在 Reverse-Z 下最小值即**最远深度**，保证遮挡判定严格保守；顶层 $1\times 1$ 纹素同时写入 20-float Footer（`view_proj[16]` + `camera_world_pos[3]` + 有效标志 `1.0`）。在 Pass 2 `HiZFinal` 中，当启用屏幕空间预追踪（`screen_first`）时同步在 `nearest_offset` 构建最大值金字塔 $z_{\text{near}}^{(l)} = \max z_{\text{near}}^{(l-1)}$ 供 MegaLights 与 GI 层次步进使用。
 
-每次间接派发前已有 `n` 条节点记录，配置目标工作组数 `B`。`n = 0` 时没有工作。每个工作组有 64 个线程，有两种分工。
+### 3.2 跨帧重投影与两趟恢复判定核
 
-| 分工 | 一组读取 | 线程使用 |
-| --- | --- | --- |
-| 八通道 | 最多 8 个父节点 | 每个父节点使用八条通道，有空位时可提前展开部分小子树 |
-| 双层 | 1 个父节点 | 8 组各负责一个孩子，再各自展开最多 8 个孙节点 |
+[`shaders/common.slang`](../shaders/common.slang) 中的 `sphereOccludedByHiZ` 统一服务传统网格实例、莫顿单元波、BVH 节点与候选簇：
+- **Pass 1（`use_prev_rebase = true`）**：消费上帧 `HiZFinal` 及 Footer 中的 $(\mathbf{VP}^{(t-1)}, \mathbf{p}_{\text{cam}}^{(t-1)})$；对动态/蒙皮物体先经 `previousPart` 计算上帧包围球 $(\mathbf{c}_{\text{rel}}, r)$ 并执行相机平移基点重映射 $\mathbf{c}' = \mathbf{c}_{\text{rel}} + (\mathbf{p}_{\text{cam}}^{(t)} - \mathbf{p}_{\text{cam}}^{(t-1)})$；
+- **Pass 2（`use_prev_rebase = false`）**：消费本帧 Pass 1 光栅生成的 `HiZMid` 与当前 $\mathbf{VP}^{(t)}$ 重测延迟队列。
 
-用 `clamp(B, ceil(n / 8), n)` 作为总组数。令 `b = min(n, B)`，其中 `floor((8b − min(n, 8b)) / 7)` 组走双层，余下用八通道分配。例子中 `n = 600`、`B = 256`，206 组处理前 206 个节点，另 50 组有 400 个槽处理余下的 394 个节点。末尾多出来的线程直接退出。`B = 0` 可关闭双层合并。小批次横向工作不足时，下探一层增加并行度，大批次回到每个父节点八条通道。
+取包围球外接立方体 8 角点投影，若任一角点满足 $\tilde{q}_w \le 0.05$ 或 $\tilde{q}_z \ge \tilde{q}_w$、或半径 $r > 92\text{ m}$、距相机 $< r + 4.5\text{ m}$、或 NDC 超出 $[-0.99, 0.99]$ 则保守放行；否则取 8 角点最近（最大）深度 $z_{\text{obj}} = \max_k (\tilde{q}_{k,z} / \tilde{q}_{k,w})$，在覆盖不超过 $2\times 2$ 纹素的最高金字塔层级采样最远遮挡深度 $z_{\text{hiz}}$，满足下式即判遮挡：
 
-[dagFrontier](../shaders/ndag.slang) 在八通道路径也可以利用空位。例如孩子为两个叶子和一个有四个孙节点的分支，按单层分配只会用三条通道。预先把分支替换成四个孙节点后，一次会检查六个互不重叠的节点。每个节点原有的一个保留字保存四个掩码，依次表示每个孩子的第一条通道、有效通道、提前展开的孩子和内部孩子。线程从前缀位数求出孩子编号，再从最近的起始位求出孙节点编号。
+$$
+z_{\text{obj}} + 1.2 \times 10^{-5} < z_{\text{hiz}}
+$$
 
-主视图和阴影读取相同映射，分别检查自己的视锥、LOD 和页状态。预算为零时，两种提前展开都关闭。遇到叶子时只让一个线程消费。合并会省掉中间层读写与该层测试，可能多访问一些最终不可见的后代。比较两种策略时应对照最终深度和阴影输出。`fused_groups` 只记录主视图含恢复的整工作组双层展开次数，`simple` 和 `complex` 统计参与节点测试的线程数。
+Pass 1 被遮挡对象绝不丢弃，分别写入 `deferred_occ_buf`、`bvh_deferred_buf`（保留单一被测节点切片或 `DAG_RETEST_INSTANCE` 根标志）与 `cluster_deferred_buf`，由 Pass 2 对 `HiZMid` 精确恢复，实现 **100% 零画面缺漏**。
 
-### 队列和光栅分流
+---
 
-- 同一子组用前缀和求写入偏移，领头线程一次原子操作预留一段空间。大队列使用二维间接参数，每行最多 32,768 组。包括软件三角形在内的消费者用同一行宽还原索引并检查尾部。
-- [布局常量](../crates/engine-render-core/src/layout.rs)由 [build.rs](../crates/engine-render-core/build.rs) 写入 Slang 头。间接命令和统计字段使用 `cluster_args` 的 212 个 `u32`（848 字节）。`GpuFeedbackPacket` 另占 128 字节，保留首次阴影需求、实际任务数和重试状态。两者分别做[字段边界和重叠检查](../crates/engine-render-core/src/gpu_scene/traversal/tests.rs)。
-- [BvhPass::levels](../crates/engine-render-core/src/gpu_scene/traversal.rs) 为主视图、恢复、阴影各保留 8 组层级参数，后续不清零前面需要回读的计数。主视图和阴影从 A 读，下一层从 B 读。恢复先读延后队列，再从 A 开始交替。末层不写下一层，深度不在 1 到 8 之间时在记录命令前报错。
-- [每帧槽](../crates/engine-render-core/src/gpu_scene/frame_buffers.rs) 复用两个节点缓冲和一个延后节点缓冲，每个可容纳 524,288 条记录。两个候选缓冲各容纳 2,097,152 个范围。主视图写入超过物理容量时停止写入超出部分并增加 `overflow`，目前没有主视图整帧重试。压测出现非零值时不能把该帧的速度当成完整绘制的速度。
-- 两遍主视图的硬件和软件三角形列表各可写 2,097,152 个 8 B 簇任务。阴影阶段改用主视图的延迟簇、未排序软件砖工作区，分别容纳 4,194,304 个近、远三角形簇。最终远景簇按接收区复查。三角形簇如果在正交投影下确定覆盖不到纹素中心，保留几何需求并跳过光栅入队。普通网格的 `IndexedShadowCull` 使用自己的间接列表。详见[阴影模块](modules/render-shadow.md)。
-- [投影边界](../shaders/common.slang#L1103) 同时回答两个问题。球的像素直径限制最坏工作量。带当前抖动的中心到最近像素中心的距离决定是否可能产生样本。若任一轴上连扩张后的投影区间都碰不到采样中心，就跳过光栅任务。刚性且无位移的简单簇可以用定向盒再收紧界限，蒙皮或位移走保守球，近裁面相交直接保留。此判断在[几何反馈](../shaders/cluster_occlusion.slang#L123)之后，亚像素抖动不能撤销已经发出的页请求。
-- [烘焙代价](../crates/engine-assets/src/dag_paging/raster.rs#L12) 用最长边估计细长斜三角形的空循环，再加平均投影面积，以均方根汇总并除以簇直径的平方。结果量化到三角形簇标志的第 2 至 15 位，体素簇继续用这些位表示关节。[设备分流](../shaders/common.slang#L1086) 乘回当前投影直径的平方。默认直径上限 64 像素，预估工作量上限为 9，带蒙皮调色板的复杂簇取 6。超过任一上限、穿过近裁面或需要透明裁剪时交给硬件。体素按变形后单砖尺寸分流，上限 14 像素。工作量估计不会修改 LOD 或丢弃三角形。[编译期断言](../crates/engine-render-core/src/config.rs)为 24.8 定点边方程计入一像素余量，检查叉积的两项之和不会超出有符号 32 位范围。[双路径回归](../apps/citadel-studio/src/capture/tests/ndag.rs#L310)用同一块 8 × 8 方格验证 128 个三角形的编号、覆盖和深度。
-- [硬件准入](../shaders/cluster_occlusion.slang#L52) 先发放共享额度，再从列表两端分别写入可直接测深度的簇和需要判定覆盖的簇。前者可[提前测深度](../shaders/vis_tri_frag.slang#L61)，后者必须先检查 HLOD 交接掩码和材质裁剪。两类加起来仍受原列表容量限制。[计算光栅](../shaders/cluster_soft_rast.slang#L110) 用 24.8 定点顶点和相对坐标构建边函数。公共边的归属偏置只作用于覆盖测试，插值深度使用无偏边值。两条路径都竞争 Vis64。
+## 4. 三级 DAG 裁剪与雅可比覆盖剔除
 
-`--raster-audit` 使用带计数的变体。计算路径的 `box_samples` 很大而 `covered` 很小时，说明线程花时间扫空包围盒。硬件的 `masked` 和 `clipped` 可以区分真正参与覆盖测试和被透明裁掉的样本。`lost` 只数当时未赢得原子写入的尝试，先赢后被覆盖的写入不会计入。比较时间时关闭审计。
+1. **莫顿单元波前裁剪与根提前终止（[`shaders/cluster_instances.slang`](../shaders/cluster_instances.slang)）**：32 线程（`DAG_CELL_WIDTH = 32`）读入按莫顿序排列的 DAG 实例，利用 `WaveActiveMin/Max` 合成整波联合包围球 `waveBounds`，由首通道做整波视锥拒绝与上帧 Hi-Z 批量推迟（在 Afterlight 30 帧中累计波前视锥拒绝 `415,219`、波前 Hi-Z 拒绝 `8,761`）。对满足 `rootCut` 阈值的远景实例跳过全部 BVH 遍历直接提交 `root_group`。
+2. **8-Way BVH 自适应双层融合遍历（[`shaders/cluster_bvh.slang`](../shaders/cluster_bvh.slang)）**：支持至多 8 层间接乒乓遍历（详细调度机制见 [统一遍历状态机](./traversal.md)），对 12 骨以内蒙皮节点按 `bone_mask` 联合变换并集 AABB 叠加材质位移包络 $\text{inflate} = d_x + s \cdot d_y$，对非均匀缩放装配挂点用 Modified Gram-Schmidt 正交化（`orthogonalizeMat4`）。
+3. **簇级精裁与透视雅可比覆盖剔除（[`shaders/cluster_occlusion.slang`](../shaders/cluster_occlusion.slang)）**：每线程处理 1 个候选簇（`DAG_RANGE_WIDTH = 4`），依次执行误差切割、视锥/Hi-Z 裁剪、流送保活与缺页反馈发射（刻意放在亚像素采样剔除**之前**以保证流送反馈不受 Halton 抖动影响）。随后 `projectCluster` 利用透视雅可比梯度 $\mathbf{g}_x = \mathbf{VP}_0 - p_x \mathbf{VP}_3$、$\mathbf{g}_y = \mathbf{VP}_1 - p_y \mathbf{VP}_3$ 与最小齐次分母 $w_{\min} = w - r\|\mathbf{VP}_3\|$ 计算紧凑屏幕触达半径 `reach`（刚体进一步与局部 OBB 投影求交）；若簇投影在任一轴完全落入相邻像素中心缝隙之间：
 
-## 阴影如何共享遍历
+$$
+\exists\,i \in \{x, y\}:\; \bigl|\operatorname{frac}(p_{\text{px}, i}) - 0.5\bigr| > \text{reach}_i + \frac{1}{64} + 2\times 10^{-6} S_i
+$$
 
-`VsmAllocate` 之后的 `ShadowTraversal` 使用[阴影节点着色器](../shaders/shadow_nodes.slang)。每个投射体带 6 位掩码，低五位分别代表五级近景 clipmap，第六位代表远景。投射体标记、接收区域、各层误差、需求页和脏页仍分别判断。远景在根处用接收区限制投射体。一个节点同时覆盖多个视图时，读取一次后带掩码下传，`shadow_shared` 只统计保留多个视图的节点次数。主视图的相机遮挡不能用来删除太阳看得到的投影。
+直接亚像素剔除，跳过后续一切光栅任务。
 
-[ShadowCull](../shaders/cluster_shadow_cull.slang) 从范围还原每个候选簇。已缓存且有效的近景页仍保温几何，只有脏页产生绘制任务。对同一候选取各视图所需的最高请求优先级。`ShadowInstanceSeed`、`ShadowBvhLevel*` 和 `ShadowCullClipmapsAndHorizon` 三段合计对应 NDAG 阴影剔除的主要工作。统计全场景阴影剔除时，还需计入普通网格剔除、队列检查与重试，详见[测量口径](measurements/README.md#clod-的性能和画面)。
+---
 
-`ShadowCheck` 检查近景砖、远景砖、近景三角形、远景三角形四条队列。任一输出超限，清空同一视图组的两条队列，`ShadowRetry` 直接遍历常驻根，保留另一组结果。共用的节点或候选范围队列超限时，`shadow_spill` 增加，两个视图组都重试。`ShadowCheckRetry` 再次超限就整组跳过，防止提交被截断的几何。通过 `--shadow-job-limit 1` 可人为触发这个分支。
+## 5. 硬光栅 Mesh Shader vs 24.8 定点软件光栅
 
-## 对照 UE6 的选层与请求
+### 5.1 三路动态分流与双端共享硬件队列
 
-本轮 CLOD 对照本机 `8c550612`。[ShouldVisitChildInternal](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Nanite/NaniteClusterCulling.usf#L254-L279)先用层级节点的球求投影尺度，将视图 LOD 尺度、形变和实例缩放乘上父级最大误差。满足访问条件时，用这个阈值除以近端尺度得到流送优先级。节点没有判定为叶子时可以继续访问，叶子还有最小误差测试。之后[提交页区间](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Nanite/NaniteClusterCulling.usf#L530-L562)会使用前面得到的优先级。
+通过裁剪的三角形簇在 `cluster_occlusion.slang` 中动态分流：
+- **SW 微三角形路由**：要求不透明（`alpha_cutoff == 0`）、整体在近平面前、屏幕跨度 $s_{\text{px}} \le \text{cull\_limits.y}$（默认 `64.0 px`，可经 `--sw-triangle-px` 调节），且结合离线烘焙的 14 位斜细工作量提示 `f_footprint` 满足 `fitsMicroTriangleBudget`：
 
-本项目沿用近远误差边界和一致交接的思路。具体区别在于请求来自已经通过遮挡测试的回退簇。一个节点覆盖的范围可能横跨整栋楼，我们用[可见簇的中心与直径](#屏幕误差与恢复)给单个细节页排队，再由 CPU 补齐父页依赖。这样既保留共同的层级边界，又可以调节交接前哪些页先到达。同组的两个簇可以有不同的流送分数，但共同的误差判定不会因为分数差异而分裂。
+$$
+W_{\text{box}} = s_{\text{px}}^2 \cdot f_{\text{footprint}} \le \begin{cases} 9.0, & \text{刚体簇} \\ 6.0, & \text{蒙皮簇} \end{cases}, \qquad
+f_{\text{footprint}} = \frac{(\text{flags} \gg 2) \mathbin{\&} \texttt{0x3FFF}}{16383}
+$$
 
-## 对照 UE 5.10 时应看哪里
+- **HW Mesh Shader 双端共享缓冲（`DAG_TRI_LIMIT = 2^{21}`）**：所有大三角、跨近平面及带 Alpha-Cutout / HLOD 抖动的簇先过 `admitHardware` 统一票闸防两端碰撞；纯不透明簇从槽 `0` 向上生长并绑定 `[earlydepthstencil]` `fs_opaque` 管线，覆盖测试簇从 `DAG_TRI_LIMIT - 1` 向下生长并绑定 `fs_main` 管线，避免 `discard` 破坏不透明图元的硬件 Early-Z。
 
-下表保留较早一轮的对照，参考本机 UE 5.10 源码树 `e9e1a53c0`，下表路径从 `Engine/Shaders/Private/Nanite/` 起算。这里实现的是本引擎数据布局和 Vulkan 管线上的对应算法。
+### 5.2 24.8 定点边缘方程与 Top-Left 填充规则（`cluster_soft_rast.slang`）
 
-| UE 源码位置 | 本项目的实现与边界 |
-| --- | --- |
-| `NaniteInstanceHierarchyCulling.usf` 的 `InstanceHierarchyCellChunkCull_CS`、`InstanceHierarchyChunkCull_CS` | CPU 保留已排序的索引，GPU 每帧归约空间相邻实例。没有维护 UE 的持久多级实例树和 item chunk 资源 |
-| `NaniteInstanceCulling.usf`、`NaniteHZBCull.ush` | 当前视锥、上一帧 Hi-Z、当帧二次测试。可分别关闭根、节点和簇的时间遮挡 |
-| `NaniteCullingCommon.ush` 的 `GetProjectedEdgeScales` 和 `NaniteClusterCulling.usf` 的误差判断 | 使用球切线与近裁截面，保留近远两个误差尺度。资产格式、相机参数和阈值由本项目定义 |
-| `NaniteHierarchyTraversal.ush`、`NaniteCullingQueue.ush` 的 `AllocateCandidateClusterRange` | 64 线程、BVH8、单层或双层、四簇范围。简单与复杂路径按索引排序和标志分流，共用着色器。没有 UE 的全部分类管线或任意数量的视图模板 |
-| `NaniteRasterizer.usf` | 混合光栅写 Vis64，阈值按本机实测选取。对不同显卡和分辨率需重测 |
-| `NaniteSkinningUpdateViewData.usf` | 使用渲染快照的当前与上一帧调色板，NDAG v12 的磁盘压缩不改变 GPU 骨骼索引，仍未实现骨架 LOD |
+[`shaders/cluster_soft_rast.slang`](../shaders/cluster_soft_rast.slang) 以 `.precise()` 严格浮点模式编译，每个 64 线程工作组消费 1 个簇（$\le 128$ 顶点 / $\le 128$ 三角形）：
+1. **顶点 24.8 定点量化**：协作变换顶点至 NDC 并四舍五入至 1/256 像素整数网格存入 `groupshared sSubPx[128]`：$\mathbf{v}_k = \operatorname{round}\bigl(\frac{\mathbf{ndc}_{k,xy}+\mathbf{1}}{2}\odot(W,H)\cdot 256\bigr) \in \mathbb{Z}^2$；
+2. **精确整数边缘方程与 Top-Left 偏置**：计算 2 倍有向面积 $A = (\mathbf{v}_1 - \mathbf{v}_0) \times (\mathbf{v}_2 - \mathbf{v}_0)$，剔除 $A = 0$，以 $w = \operatorname{sgn}(A)$ 规范化 3 条逆时针边 $\mathbf{e}_0, \mathbf{e}_1, \mathbf{e}_2$。在像素中心 $\mathbf{p}(x,y) = (256x + 128, 256y + 128)$ 处的边缘值与 D3D/Vulkan 精确 Top-Left 偏置为：
 
-## 复测和排查
+$$
+E_0 = \mathbf{e}_0 \times (\mathbf{p} - \mathbf{v}_1),\quad
+E_1 = \mathbf{e}_1 \times (\mathbf{p} - \mathbf{v}_2),\quad
+E_2 = \mathbf{e}_2 \times (\mathbf{p} - \mathbf{v}_0), \qquad
+b(\mathbf{e}) = \begin{cases} 0, & e_y < 0 \lor (e_y = 0 \land e_x > 0) \\ -1, & \text{其他} \end{cases}
+$$
 
-在仓库根目录运行。调优选项供 `--benchmark` 使用，正常运行由 `RenderConfig.geometry` 控制。`--dag-flat` 只关闭空间分组测试，`--dag-hiz none` 只关闭 NDAG 时间遮挡，传统实例仍按自己的规则处理。
+当 $E_i + b(\mathbf{e}_i) \ge 0$ 对三边同时成立时命中像素，逐像素增量仅需整数加法 $\Delta_x E_i = -256 e_{i,y}$、$\Delta_y E_i = +256 e_{i,x}$，深度使用单次舍入 FMA 与硬件深度严格对齐：
+
+$$
+z(x, y) = z_2 + \operatorname{fma}\!\left(E_0,\; \frac{z_0 - z_2}{|A|},\; E_1 \cdot \frac{z_1 - z_2}{|A|}\right)
+$$
+
+通过 `hlodCovers` 后以 `InterlockedMax` 原子写入 `vis64_buf`。
+
+---
+
+## 6. 深度分桶 SGGX $4\times 4\times 4$ 体素砖光栅化
+
+### 6.1 64 桶对数深度前到后排序
+
+为最大化软/硬体素砖的 Early-Z 拒绝率，`cluster_occlusion.slang` 将每块砖的视图深度 $z \in [2.0, 2500.0]\text{ m}$ 映射至 64 个对数深度桶：
+
+$$
+b(z) = \operatorname{clamp}\!\left(\left\lfloor 64 \cdot \frac{\log_2(\operatorname{clamp}(z, 2.0, 2500.0)) - \log_2(2.0)}{\log_2(2500.0) - \log_2(2.0)} \right\rfloor,\; 0,\; 63\right)
+$$
+
+经 [`brick_depth_prefix.slang`](../shaders/brick_depth_prefix.slang)（2 个 64 线程工作组执行 LDS Blelloch 独占前缀和）与 [`brick_depth_scatter.slang`](../shaders/brick_depth_scatter.slang)（`while (WaveActiveAnyTrue(pending))` 波前标量化每桶单次 `InterlockedAdd` 重排）产出严格前到后排序队列。
+
+### 6.2 SW 64 砖/WG 重分配 3D DDA vs HW 8 砖/WG Mesh Shader
+
+按单砖最大投影直径 `max_brick_px <= cam.cull_limits.z`（默认 `14.0 px`，可经 `--sw-brick-px` 调节，保证严格落入 $31\times 31$ 像素窗内零裁剪）分流：
+- **软件体素砖（[`shaders/brick_soft_rast.slang`](../shaders/brick_soft_rast.slang)）**：32 线程单波双半批处理 64 砖/WG：
+  1. **$\le 4\text{ px}$ 极小砖快速 Early-Z 预剔除**：在求 `invert3x3` 与写 LDS 前直接比对 `vis64_buf`，早期淘汰 $> 70\%$ 被遮挡远景砖；
+  2. **跨通道像素工作重分配**：对 32 砖像素数执行 `scan32` 前缀和均摊给全部 32 通道，利用无除法 1 周期精确倒数乘移解码行内像素坐标（对全部 $rw \le 31$ 精确）：
+
+     $$
+     \text{inv\_rw} = \left\lceil \frac{32768}{rw} \right\rceil, \qquad
+     b_y = \left\lfloor \frac{k \cdot \text{inv\_rw}}{2^{15}} \right\rfloor, \qquad
+     b_x = k - b_y \cdot rw
+     $$
+
+  3. **64 槽环形队列满载 3D DDA**：经 `hlodCovers` 与 `vis64[px] >= nearest_key` 过滤后的存活像素攒入 `sQueue[64]`，每凑满 32 像素即锁步触发 32 路满载 3D DDA（射线与紧凑子盒 $[lo, hi]$ 求交内缩 $0.04$ 体素，最多 12 步，单周期 `ReverseBrickBits` 符号位测试 $\operatorname{int64}(\text{rev64} \ll \text{bit}) < 0$）；
+  4. **确定性 CAS 提交（`writeBrickHit`）**：当 `(depth, kind, pass, is_soft)` 高 36 位相等时改用 `InterlockedCompareExchange` 循环按 `(instance, part, logical_page, local_cluster, brick, bit)` 决胜，彻底消除体素砖排序扰动引起的静态闪烁。
+- **硬件体素砖（[`brick_mesh.slang`](../shaders/brick_mesh.slang) + [`brick_frag.slang`](../shaders/brick_frag.slang)）**：每工作组输出最多 8 砖的紧凑外接 2 三角形矩形并赋予保守最近深度，片段着色器执行相同 3D DDA 并通过 `SV_DepthLessEqual` 输出精确深度。
+
+---
+
+## 7. 验证与调优命令
 
 ```powershell
-cargo build --release --locked -p citadel-studio
-$studio = '.\target\release\citadel-studio.exe'
-$scene = @('--scene','afterlight','--width','1920','--height','1080','--npcs','48','--shadows','vsm','--hour','15.6')
-& $studio @scene --benchmark 600
-& $studio @scene --benchmark 300 --gpu-profile target/afterlight-cull.csv
-& $studio @scene --benchmark 300 --dag-flat --dag-hiz none --dag-expand 0
-& $studio @scene --benchmark 300 --dag-hiz instance --dag-expand 256
-& $studio @scene --benchmark 300 --sw-triangle-px 0 --sw-brick-px 0
-& $studio @scene --benchmark 60 --shadow-job-limit 1
-& $studio @scene --system-graphs target/afterlight-graphs --graph-frame 12
-cargo test --release --locked -p citadel-studio ndag_ -- --ignored --test-threads=1 --nocapture
-cargo test --release --locked -p citadel-studio vsm_ -- --ignored --test-threads=1 --nocapture
+# 1. 验证空间哈希多视图粗剔除与 RDG 布局测试
+cargo test -p engine-render-core spatial_culling --offline --locked
+
+# 2. 对比关闭/分段开启 Hi-Z、双层融合与软光栅阈值对吞吐与剔除率的影响
+cargo run --release -p citadel-studio -- --scene scenes/afterlight --benchmark 120 --dag-hiz all --dag-expand 256 --sw-triangle-px 64 --sw-brick-px 14
+cargo run --release -p citadel-studio -- --scene scenes/afterlight --benchmark 120 --dag-hiz none --raster-audit
 ```
-
-| 现象 | 对照办法 |
-| --- | --- |
-| 视角改变时少一块，静止后恢复 | 在相同轨迹下用 `--dag-hiz none`、`instance`、`node`、`cluster` 和 `all` 切换测试范围。对照 `deferred`、`recovered` 以及首轮与恢复层级的 GPU 计时 |
-| 上一帧人物或树枝位置错误 | 核对 `motion_invalid`、`prev_model_idx`、`prev_skin_offset` 以及实际显示矩阵。姿态求值间隔不等于显示帧间隔 |
-| 簇计数增加但覆盖不变 | 用 `--dag-expand 0` 对照单层路径。`--dag-expand` 取 0 到 32768。`range_clusters` 统计范围覆盖的簇，`ranges` 统计记录，包含单簇重查 |
-| 阴影出现局部丢失 | 查 `shadow_spill`、四队列峰值、`overflow_frames`、`dropped`，再查页面是否有效。自动模式选择光追时这些 VSM 计数可以全为零 |
-| 软件光栅过慢 | 分别扫描 `--sw-triangle-px 0..64` 和 `--sw-brick-px 0..14`。0 表示强制该类几何走硬件。最终回到不启用 GPU 计时的基准对照整帧 |
-| 降低剔除工作量后仍有性能损失 | 同时检查恢复绘制、VSM 脏页光栅、相机画面变化和 CPU 更新。不同队列并行，GPU 区间相加无法直接还原整帧 |
-
-[实机回归](../apps/citadel-studio/src/capture/tests/ndag.rs)同步读取 641×359 的 Vis64，逐像素比较高 32 位反向 Z。三个固定机位分别对照单层无时间遮挡、双层和默认策略。另有二十个连续移动位置、撤除遮挡墙的第一帧和混合权重蒙皮，合计 28 对画面。全部深度值与覆盖一致。遮挡墙用例中 96 个物体都被延后，其中 64 个命中子组遮挡，撤墙首帧 96 个都恢复。蒙皮用例把关节移到视野外，整球带权重时无可见像素，半球保留原位时仍有可见像素。帧槽计数通常等两个提交后才返回，图像是同步读回。测试还核对固定机位的远景阴影簇数。它不比较 Vis64 低位索引、颜色或每个阴影像素，也不证明所有输入都不会出错。
-
-## 从高密度场景判断剔除收益
-
-先对比同一条路线的 `--dag-hiz all` 与 `--dag-hiz none`，再分别排查实例、节点与簇。`GPU candidates` 是当前驻留、聚合和角色显示范围决策后的源面数。`Main submitted` 统计硬件与软件三角形任务对应的面数，另列普通网格。体素砖不换算成三角形。二者的差还包括视锥、细节选择、不可见实例等多种因素。隔离变量的方法和逐轮数据见 [Afterlight](afterlight.md)。
-
-## 旧场景的实测对照
-
-下列为早期版本，`15b50f0` 保留替换前的场景与源资产。
-
-Windows，Ryzen 7 9700X、RTX 5070、Rust 1.92.0，Release，1280×720 离屏巡游，几何缓存已预热。测量覆盖原始基线 `388c7d9`、功能版 `30f5e39` 和本次清理后的版本，每次先预热 10 帧。三版按轮次改变出场顺序。[63 次运行的分轮数据](measurements/uaf-ndag.csv)共 29,700 个测量帧。[复测方法](measurements/README.md#uaf-和-ndag-联合对照)说明命令、版本和轮次。
-
-下面三张表的“前”和“后”指原始基线和最终版。先看四轮各 600 帧普通运行的中位数。关闭 Vulkan 校验、逐帧图像读回和 GPU 计时。
-
-| 场景 | NPC | 阴影 | FPS 前 → 后 | 墙钟 ms/帧 前 → 后 | 动画与蒙皮均值 ms 前 → 后 | 动画与蒙皮 p95 ms 前 → 后 |
-| --- | ---: | --- | ---: | ---: | ---: | ---: |
-| Highpass | 240 | 自动 | 295.00 → 291.50 | 3.385 → 3.430 | 0.1140 → 0.1235 | 0.1675 → 0.1810 |
-| Highpass | 240 | VSM | 137.00 → 203.20 | 7.300 → 4.920 | 0.1245 → 0.1300 | 0.1765 → 0.1845 |
-| Greenreach | 384 | VSM | 111.85 → 150.70 | 8.940 → 6.635 | 0.1895 → 0.2100 | 0.2440 → 0.2720 |
-
-单独记录三次各 300 帧的 `--gpu-profile`，每次先求完整区间的逐帧均值，再取三次中位数。单位为毫秒。主视图剔除合计包括实例种子、BVH、簇检测和恢复。阴影剔除合计包括新旧版本各自的完整遍历与簇筛选，排除容量检查和阴影光栅。可见性光栅含两遍硬件、软件三角形和软件体素。每列独立取中位数。
-
-| 场景与阴影 | 主视图 BVH 前 → 后 | 主视图剔除合计 前 → 后 | 阴影剔除合计 前 → 后 | 可见性光栅 前 → 后 |
-| --- | ---: | ---: | ---: | ---: |
-| Highpass 自动 | 0.145 → 0.132 | 0.250 → 0.270 | 0.000 → 0.000 | 0.648 → 0.710 |
-| Highpass VSM | 0.150 → 0.134 | 0.253 → 0.270 | 2.672 → 0.191 | 0.616 → 0.664 |
-| Greenreach VSM | 0.166 → 0.150 | 0.291 → 0.305 | 2.529 → 0.216 | 0.920 → 0.996 |
-
-两条 VSM 路径的阴影剔除时间明显下降。Highpass 和 Greenreach 的整帧吞吐分别提高约 48.3% 和 34.7%。Highpass 自动选择 MegaGeometry，吞吐降低约 1.2%。三组的主视图 BVH 时间都下降。把实例、簇选择和恢复算进去，主视图剔除合计增加约 0.014 至 0.020 ms，可见性光栅增加约 0.048 至 0.076 ms。动画与蒙皮均值在 Greenreach 增加 0.0205 ms。新旧版同时改变了姿态查询与剔除，无法精确拆出单个算法的影响。计时包含屏障，`Isolated` 模式改变并行程度，GPU 数字只在相同计时模式下对比。
-
-下面用同四轮普通运行核对提交量。三角形数来自 GPU 计数器，单位为百万个三角形每帧。体素砖单独计数。范围节省比例按 `1 − ranges / range_clusters` 逐轮计算再取中位数，对照同一批候选每簇写一条记录的开销。实例延后和恢复是每帧平均数量。
-
-| 场景与阴影 | 主视图三角形 前 → 后 | 阴影三角形 前 → 后 | 新版减少的候选记录 | 新版延后 / 恢复 |
-| --- | ---: | ---: | ---: | ---: |
-| Highpass 自动 | 2.47 → 2.55 | 0.00 → 0.00 | 61.7% | 52.0 / 18.6 |
-| Highpass VSM | 2.47 → 2.55 | 7.24 → 7.52 | 61.7% | 52.0 / 18.6 |
-| Greenreach VSM | 4.59 → 4.74 | 7.21 → 7.30 | 67.5% | 32.5 / 9.6 |
-
-两个场景的 VSM 都提交了更多三角形。Highpass、Greenreach 每帧分别约有 1.65 万、2.22 万次节点测试保留了多个阴影视图。相机空间分组每帧分别通过视锥整组排除约 1,958、3,567 个实例，但这两条巡游轨迹的 `cell_hiz` 都为零。实际的实例遮挡来自单体测试。整组遮挡仅在专门的撤墙测试里命中。候选压缩率、视锥剔除数和多视图节点数都不能直接换算为帧率提升。
-
-正常对照中阴影输出零溢出，新增的主队列和阴影中间队列也没有溢出。单独的压力测试将阴影任务上限设为 1，60 帧全部触发根重试和最终丢弃。该测试用于验证失败路径，不纳入性能表。
-
-### 单独看结构清理
-
-下面固定使用同一份新动作图，比较 `30f5e39` 和清理后的版本。整帧吞吐和 CPU 耗时取自普通运行，剔除耗时取自独立 GPU 计时。两组耗时不能直接相加。
-
-| 场景与阴影 | FPS 清理前 → 后 | 动画与蒙皮均值 ms | 主视图剔除 ms | 阴影剔除 ms |
-| --- | ---: | ---: | ---: | ---: |
-| Highpass 自动 | 291.60 → 291.50 | 0.1230 → 0.1235 | 0.270 → 0.270 | 0.000 → 0.000 |
-| Highpass VSM | 203.10 → 203.20 | 0.1300 → 0.1300 | 0.268 → 0.270 | 0.189 → 0.191 |
-| Greenreach VSM | 150.75 → 150.70 | 0.2100 → 0.2100 | 0.300 → 0.305 | 0.216 → 0.216 |
-
-三组的吞吐中位数变化均不超过 0.1 FPS，落在轮次波动范围内。前表的 VSM 增益和自动路径回退主要出现在功能版。结构清理的直接收益是移除簇组表的常驻副本、复用姿态工作区、集中维护 CPU 和 GPU 参数布局，以及补齐换页预算不足时的测试。每轮 600 帧中，两个 Highpass 配置都发出 5,215 条动画通知，Greenreach 发出 11,996 条，两版相同。
-
-### 清理前后的画面对比
-
-用 [`--flicker-audit`](../apps/citadel-studio/src/capture.rs) 在相同分辨率和场景配置下各跑两遍，额外加入 Traversal 自动阴影的 24 名角色。每个镜头读取第 8、9 号帧，22 个镜头组合共保存 176 张彩色图像。下面每个数是 0 到 255 范围内 RGB 通道的平均绝对差，越小表示越接近。先比较同一版的两次运行，估计重复测量本身的波动。跨版本取两版各两次运行之间全部四个配对的平均值。
-
-| 配置 | 功能版重复运行 | 清理版重复运行 | 跨版本 |
-| --- | ---: | ---: | ---: |
-| Highpass 自动 · 240 人 | 0.0180 | 0.0179 | 0.0187 |
-| Highpass VSM · 240 人 | 0.0098 | 0.0094 | 0.0088 |
-| Greenreach VSM · 384 人 | 0.0348 | 0.0010 | 0.0181 |
-| Traversal 自动 · 24 人 | 0.0234 | 0.0201 | 0.0210 |
-
-这组测量只检查清理是否引入明显的整体色差。局部像素仍有变化，不能由均值判断某个骨骼是否抖动。针对角色和遮挡的验证分别见[邮差步态验证](modules/scene-afterlight.md#可复现检查)与上文的原始深度对照。

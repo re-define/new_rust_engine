@@ -1,171 +1,221 @@
-# 渲染架构与 GPU 执行
+# 渲染管线全景架构（Rendering Pipeline Panorama）
 
-[项目首页](../README.md) · [全部 25 个模块](modules.md) · [系统图](system-graphs.md) · [GPU 内存与别名](gpu-memory.md) · [光照手册](lighting/README.md) · [差异总览](lighting/comparison.md) · [运行指南](operations.md)
+> **覆盖层级**：Layer 1 [`engine-rhi`](./modules/engine-rhi.md) $\to$ Layer 2 [`engine-rhi-vulkan`](./modules/engine-rhi-vulkan.md) $\to$ Layer 3 [`engine-render-core`](./modules/engine-render-core.md) $\to$ Layer 4 全部 8 个 `render-*` 特性渲染包  
+> **关联专题**：[系统图与 RDG 编译器](./system-graphs.md) · [GPU 显存与瞬态别名](./gpu-memory.md) · [几何 / 材质 / 纹理管线](./geometry-material-texture.md) · [连续 LOD（CLOD）](./clod.md) · [NDAG 裁剪与光栅化](./ndag-culling.md) · [统一遍历状态机](./traversal.md) · [场景基准](./scenes.md)
 
-假设一块湿地砖刚随街区加载，雨后表面映着霓虹。World 只需发布它的放置、几何和材质绑定。渲染器把这些信息组织成实例表，决定该画哪些三角形、哪些表面需要投影、能沿哪些方向找到光，最后把一张有运动历史的 HDR 图交给相机。本文跟踪数据的所有者、去中心化功能包边界与 GPU 执行链。想沿着一束光学习算法，从[光如何传递](lighting/transport.md)开始。
+`NewRustEngine` 采用以 **64 位可见性缓冲（Visibility Buffer 64）**、**统一三角 + SGGX 稀疏体素虚拟几何（NDAG v12）**、**声明式四阶段自动编译 RDG（`GpuSystemGraph`）** 与 **硬件内联光线追踪（NV CLAS / 跨厂商 KHR BLAS）** 为核心的现代 GPU-Driven 延迟渲染架构。全管线由 `engine-runtime` 在 [`crates/engine-runtime/src/render_systems.rs`](../crates/engine-runtime/src/render_systems.rs) 的 `default_render_systems()` 中按纯数据契约装配，全部 8 个 `render-*` 特性包之间严格**零直接依赖**，其中 6 个包在生产依赖中**零直连 Vulkan / `ash`**。
 
-## 一帧如何到达 GPU
+---
+
+## 1. 四层解耦架构与代码布局
+
+| 架构层级 | Crate / 模块手册 | 核心职责 | 关键源文件 |
+| :--- | :--- | :--- | :--- |
+| **Layer 1: 后端无关 RHI 契约** | [`engine-rhi`](./modules/engine-rhi.md) | 8 类透明 64-bit 句柄、位掩码半格代数、4 级光追能力分级 `RayTracingTier`、4B LE 特化常量、Dynamic Rendering 与 Sync2 `BarrierPlan`、外部内核 `ExternalDispatch` | [`crates/engine-rhi/src/lib.rs`](../crates/engine-rhi/src/lib.rs) |
+| **Layer 2: Vulkan 1.3 显式后端** | [`engine-rhi-vulkan`](./modules/engine-rhi-vulkan.md) | 三硬件队列 + 四时间线信号量（$T_G, T_C, T_X, T_F$）DAG 提交、Sync2 全局内存屏障折叠（-48~50%）、跨厂商 KHR BLAS + NV CLAS 共享模板、100 ms 防拖放死锁交换链、单调代次 `ResourceValidation` | [`crates/engine-rhi-vulkan/src/device.rs`](../crates/engine-rhi-vulkan/src/device.rs)、[`rhi_thread/submit.rs`](../crates/engine-rhi-vulkan/src/rhi_thread/submit.rs)、[`convert/barriers.rs`](../crates/engine-rhi-vulkan/src/convert/barriers.rs) |
+| **Layer 3: 渲染内核与 Render ECS** | [`engine-render-core`](./modules/engine-render-core.md) | 双 ECS 增量快照、1024 m LWC `GpuSceneCache`、$8\times 8\times 8$ 空间哈希多视图粗剔除、`RayScene` 双后端光追 + `FarFieldTlas`、16 节点 `RenderSystemGraph` + 四阶段 `GpuSystemGraph`、`.ndag` 几何流送、SVT/RVT 虚拟纹理、STBN/BRDF/LTC 查找表 | [`crates/engine-render-core/src/systems.rs`](../crates/engine-render-core/src/systems.rs)、[`gpu_scene.rs`](../crates/engine-render-core/src/gpu_scene.rs)、[`rdg.rs`](../crates/engine-render-core/src/rdg.rs)、[`ray_scene.rs`](../crates/engine-render-core/src/ray_scene.rs) |
+| **Layer 4.1: 几何可见性** | [`render-geometry`](./modules/render-geometry.md) | 两趟 Reverse-Z Hi-Z 遮挡剔除、8-Way BVH 双层融合遍历、硬光栅 Mesh Shader + 24.8 定点软件光栅、对数深度分桶 SGGX 体素砖 DDA，输出 `vis64_buf` 与双金字塔 `HiZFinal` | [`crates/render-geometry/src/schedule.rs`](../crates/render-geometry/src/schedule.rs)、[`culling.rs`](../crates/render-geometry/src/culling.rs)、[`raster.rs`](../crates/render-geometry/src/raster.rs) |
+| **Layer 4.2: 材质分桶与解析** | [`render-material`](./modules/render-material.md) | $8\times 8$ 莫顿瓦片 Per-Pixel Shading Bins（7 个特化材质分桶）、0.5 B/px `ShadingMask`、解析重心坐标与屏幕偏导数、有界 16 寄存器 SSA 字节码解释器、16 B/px 精简 GBuffer 与深度锚定双帧运动矢量 | [`crates/render-material/src/lib.rs`](../crates/render-material/src/lib.rs)、[`shaders/material_resolve.slang`](../shaders/material_resolve.slang)、[`shaders/material_eval.slang`](../shaders/material_eval.slang) |
+| **Layer 4.3: 主方向光阴影** | [`render-shadow`](./modules/render-shadow.md) | 运行时互斥双路径：硬件 Inline RayQuery 主阴影（零 VSM 显存、精确锥形足迹 Alpha-Cutout）vs 5 级相机中心 VSM Clipmap + 远景级联（绝对光空间滚动复用、6×3 SMRT + 12-tap PCF + 4 步接触阴影） | [`crates/render-shadow/src/schedule.rs`](../crates/render-shadow/src/schedule.rs)、[`vsm_state.rs`](../crates/render-shadow/src/vsm_state.rs)、[`shaders/shadow_mask.slang`](../shaders/shadow_mask.slang) |
+| **Layer 4.4: 全场景物理光照** | [`render-lighting`](./modules/render-lighting.md) | 物理大气 LUT + L2 SH + 分帧 GGX IBL、半分辨率 HZB GTAO、16×10×24 视锥光簇、MegaLights 随机局部光（RIS + 时间导向 + 屏幕预追踪 + 解调滤波）、24 级世界哈希辐射度缓存 `WorldCache` + `Gi12` / `RadianceCache` 或 6 级 `IrradianceField` | [`crates/render-lighting/src/schedule.rs`](../crates/render-lighting/src/schedule.rs)、[`direct.rs`](../crates/render-lighting/src/direct.rs)、[`cache.rs`](../crates/render-lighting/src/cache.rs)、[`gi.rs`](../crates/render-lighting/src/gi.rs) |
+| **Layer 4.5: 模块化时空降噪** | [`render-denoise`](./modules/render-denoise.md) | 三缝合点热切换降噪：`TemporalShadow`（切平面验证 + 4 邻域方差裁剪）、`RelaxAtrous`（步长 2 间接漫反射 À-Trous 滤波与光照合成）、`TemporalReflections`（3×3 波瓣重构 + 虚像视差重投影 + 3D 终点校验） | [`crates/render-denoise/src/schedule.rs`](../crates/render-denoise/src/schedule.rs)、[`lib.rs`](../crates/render-denoise/src/lib.rs)、[`temporal.rs`](../crates/render-denoise/src/temporal.rs) |
+| **Layer 4.6: 光学效应与介质** | [`render-effects`](./modules/render-effects.md) | 160×90×64 Froxel 物理体积雾、4 切片周期平流云、混合反射（SSR + RT + 远场缓存 + 可选 ReSTIR）、物理电介质折射透射（Snell/Fresnel/Beer-Lambert/TIR）、大气合成与 $13^3$ PCG 顺序无关粒子 | [`crates/render-effects/src/schedule.rs`](../crates/render-effects/src/schedule.rs)、[`reflections.rs`](../crates/render-effects/src/reflections.rs)、[`transmission.rs`](../crates/render-effects/src/transmission.rs) |
+| **Layer 4.7: 重建与后处理** | [`render-post`](./modules/render-post.md) | 外部超分引导导出 `ReconstructionGuides`、感知 GCS 空间 Catmull-Rom TAA / 外部 `ExternalDispatch` 适配、64 桶 24 EV 自动曝光、6 级 Dual-Kawase/Jimenez 辉光金字塔、Post-TAA CAS 锐化 + ACES Filmic + sRGB 输出 | [`crates/render-post/src/lib.rs`](../crates/render-post/src/lib.rs)、[`reconstruct.rs`](../crates/render-post/src/reconstruct.rs)、[`shaders/post_taa_aces.slang`](../shaders/post_taa_aces.slang) |
+| **Layer 4.8: 可选神经重建** | [`render-ngx`](./modules/render-ngx.md) | 可选 Win64 MSVC NVIDIA NGX C++17 桥接（`--features dlss`）：DLAA / DLSS-SR / DLSS-RR（32 相位 Halton、Preset E），三级自动原生回退（无 SDK $\to$ 启动失败 $\to$ 帧内 `SpatialResolve` 零黑帧回退） | [`crates/render-ngx/src/lib.rs`](../crates/render-ngx/src/lib.rs)、[`native.rs`](../crates/render-ngx/src/native.rs)、[`bridge.cpp`](../crates/render-ngx/src/bridge.cpp) |
+
+---
+
+## 2. 端到端全帧渲染管线图（Mermaid）
+
+下图完整刻画一帧数据从游戏线程快照提取，经 `RenderSystemGraph` 16 个核心前置系统与全部 8 个 `render-*` 特性包录制，最终在 `GpuSystemGraph` 与 `RhiThread` 上跨三硬件队列执行的完整拓扑：
 
 ```mermaid
 flowchart TD
-    W["World 提取不可变快照 (ExtractionCache)"] --> S["解析几何、材质、骨骼与灯"]
-    S --> I["同步实例，聚合各功能包 RenderRequests"]
-    I --> V["相机、场景表、NDAG 与 SVT 上传"]
-    R["已退役帧槽的页面反馈"] --> V
-    I --> A["按需准备 RayScene (共享风动模板 + TLAS)"]
-    V --> G["render-geometry: 两阶段 Hi-Z + 64-bit VisBuffer"]
-    G --> M["render-material: 开放分桶延迟着色 + MV + SVT 反馈"]
-    M --> H["render-shadow / render-lighting: 主光阴影、天空、GTAO、光网格"]
-    A --> H
-    H --> L["MegaLights 直接光、表面缓存、GI12 与降噪"]
-    A --> L
-    L --> F["render-effects: 体积雾、混合光追反射/透射、大气与粒子"]
-    F --> P["render-post (+ render-ngx): 图像重建、曝光、泛光与色调映射"]
-    P --> RDG["GpuSystemGraph: 动态 1D 区间别名 + AsyncCompute + Sync2"]
-    RDG --> O["Vulkan RHI 多队列提交与跨平台呈现 / 回读"]
-    G --> Q["页面反馈，随槽位完成后回收"]
+    subgraph GT["Game Thread (engine-world -> engine-render-core)"]
+        Snap["ExtractionCache::extract (块版本复用 / FastGeo / StaticFrame + Handoffs) -> Immutable RenderSnapshot"]
+    end
+
+    subgraph CorePre["RenderSystemGraph 内建帧前系统 (engine-render-core)"]
+        FB["FeedbackReceive (收回 N-2 反馈 & 已用页位图)"]
+        Pools["AssetChanges -> GeometryPool -> SurfacePool"]
+        Sync["SkinUpload & LightUpload -> InstanceSync (1024m LWC + 128B 补丁 + 8x8x8 空间哈希)"]
+        Stream["GeometryPrefetch -> ViewUniforms -> SceneTransfer -> TextureStreaming (SVT/RVT) & GeometryStreaming (FixupChunk)"]
+        Ray["RayScene (NV CLAS SharedWind / KHR BLAS + FarFieldTlas)"]
+        Bind["BindTargets (1D 动态瞬态堆 TransientTargetPool + Blackboard)"]
+        FB --> Pools --> Sync --> Stream --> Bind
+        Sync --> Ray --> Bind
+    end
+
+    subgraph GeoMat["1. 可见性与材质阶段 (render-geometry & render-material)"]
+        P1["Phase::Main (上帧 HiZFinal -> BVH8 -> HW Mesh + SW 24.8 + 分桶 SGGX 砖 -> HiZMid)"]
+        P2["Phase::Recovery (本帧 HiZMid -> 延迟恢复 -> HW/SW 增量叠加 -> HiZFinal + nearest)"]
+        Bins["Per-Pixel Shading Bins (8x8 Morton Count -> Reserve -> Scatter -> 7 路 Indirect 材质解析)"]
+        P1 --> P2 --> Bins
+    end
+
+    subgraph ShadEnv["2. 阴影与异步环境计算 (render-shadow & render-lighting & render-denoise)"]
+        Env["AsyncCompute Wave (CloudField -> SkyLUT/IBL, 半分辨率 GTAO, 16x10x24 LightGrid)"]
+        Shad{"RayShadows vs 5级 VSM"}
+        TShad["TemporalShadow (切平面校验 + 4邻域方差裁剪 -> FilteredShadow)"]
+        WGrid["WorldLightGrid + WorldOccluders (3轴修订前缀)"]
+        Shad --> TShad
+    end
+
+    subgraph Light["3. 直接光、MegaLights 与多层级 GI (render-lighting & render-denoise)"]
+        Direct["MegaLights (4槽分层CDF RIS + 屏幕预追踪/RT -> DirectLighting -> 解调双叶时空滤波)"]
+        WC["WorldCache (24级对数哈希 + 3跳路径追踪传播)"]
+        GI{"IndirectMode: Gi12+RadianceCache vs 6级 IrradianceField"}
+        Atrous["RelaxAtrous (步长2间接漫反射 À-Trous 滤波 + 合成 -> ResolvedLighting)"]
+        Direct --> WC --> GI --> Atrous
+    end
+
+    subgraph Effects["4. 体积介质、光学反射与透射 (render-effects & render-denoise)"]
+        Fog["VolumetricFog (160x90x64 Froxel 注入 -> Beer-Lambert 64片积分)"]
+        Refl["ReflectionTrace (SSR + RT + 远场缓存 + 可选 ReSTIR) -> TemporalReflections (虚像视差重投影)"]
+        Surf["ReflectionComposite -> Transmission (Snell/Fresnel/Beer-Lambert/TIR)"]
+        Guides["ReconstructionGuides (导出深度/反向运动/6路 RR 引导 — 位于 GBuffer 别名覆写前)"]
+        Atmo["Atmosphere (SkyView + 3D空中透视 + Froxel雾) -> PCG WorldScatter & Order-Independent Particles -> HdrColor"]
+        Refl --> Surf --> Guides --> Atmo
+        Fog --> Atmo
+    end
+
+    subgraph Post["5. 重建、自动曝光与显示输出 (render-post & render-ngx)"]
+        Rec{"Native TAA (GCS + Catmull-Rom) vs render-ngx ExternalDispatch (DLAA/DLSS-SR/DLSS-RR)"}
+        Exp["ExposureHistogram (64桶 24EV) -> ExposureAdapt (非对称时间适应)"]
+        Bloom["6级 BloomPyramid (Mip0 13-tap Karis -> Down1..5 -> Up4..0 Dual-Kawase)"]
+        TM["CasBloomAcesTonemap (Post-TAA CAS + 0.065*Bloom + 2^EV + ACES Filmic + sRGB -> LdrOutput)"]
+        Rec --> Exp --> TM
+        Rec --> Bloom --> TM
+    end
+
+    subgraph Submit["6. RDG 编译与 RHI 多队列异步提交"]
+        RDG["GpuSystemGraph::compile (死Pass裁剪 -> Fork/Join -> 瞬态别名 -> Barrier/Merge)"]
+        RHI["RhiThread (QX DMA + QG Graphics + QC AsyncCompute + Sync2 全局屏障折叠 -> Present)"]
+        RDG --> RHI
+    end
+
+    Snap --> CorePre --> GeoMat
+    Bins --> Shad
+    Bins --> Env
+    Bins --> WGrid
+    TShad --> Direct
+    Env --> Direct
+    WGrid --> WC
+    Atrous --> Fog
+    Atrous --> Refl
+    Atmo --> Rec
+    Guides --> Rec
+    TM --> Submit
 ```
 
-箭头表示数据依赖。每帧由 7 个独立 `render-*` 包向统一的 `GpuSystemGraph` 登记逻辑工作，再由 RDG 编译出实际队列批次、瞬态堆别名屏障与时间线同步；前后无数据依赖的工作可跨 Graphics 与 AsyncCompute 队列重叠。
+---
 
-### 从世界到帧槽
+## 3. 全链路核心数学模型与物理推导
 
-1. [ExtractionCache](../crates/engine-render-core/src/snapshot/extract.rs#L76) 按世界身份、变更游标和资产修订更新投影。静态页直接共享只读列，动态对象携带 60 Hz 统一显示 `alpha` 插值位姿与本帧蒙皮切片。交付快照后游戏线程即可继续推进下一帧。
-2. [RenderScene](../crates/engine-render-core/src/snapshot.rs#L437) 将不同来源整理为按列读取的批次。[渲染线程](../crates/engine-runtime/src/render_thread.rs)取得空闲帧槽，在 [RenderSystemGraph::record](../crates/engine-render-core/src/systems.rs#L323) 中依次处理退役槽反馈、资产变更、几何与表面池更新、骨骼与灯光上传。读取反馈严格使用槽位记录的来源帧号 `feedback_frame_id`，从不假设它固定落后一帧。
-3. [聚合 RenderRequests](../crates/engine-render-core/src/systems.rs#L396) 发生在 `InstanceSync` 之后。此时已知场景是否存在透射/镂空表面、各功能包真正需要哪些光线与缓存服务，再结合 `engine_rhi::RayTracingBackend` 硬件能力统一决定相机标志、世界灯网格与 `RayScene` 需求。详见[装配与执行](lighting/frame.md)。
-4. `BindTargets` 绑定持久靶位与动态 1D 区间装箱的瞬态靶位到 `RenderBlackboard`。7 个去中心化功能包各自实现 [RenderSystem](../crates/engine-render-core/src/context.rs#L329)，首次启用时经 [PipelineRegistry](../crates/engine-render-core/src/pipeline_registry.rs) 编译专属 SPIR-V 管线（带磁盘 `VkPipelineCache` 持久缓存）并在 [FeatureStorage](../crates/engine-render-core/src/pipeline_registry.rs#L156) 中惰性持有自身缓冲与目标（例如 `render-shadow` 的 [VsmShadowState](../crates/render-shadow/src/vsm_state.rs) 在启用硬件光追主光阴影时完全不分配，省约 118 MiB 显存）。`FrameOutput` 登记展示、回读与跨帧持久化输出。
-5. [GpuSystemGraph::compile](../crates/engine-render-core/src/rdg.rs#L746) 追踪逐 Mip 子资源与缓冲用途，执行死 Pass 裁剪、动态瞬态堆别名屏障注入与跨队列切分，输出 `RhiFramePacket` 交由 [Vulkan RHI 线程](../crates/engine-rhi-vulkan/src/rhi_thread.rs) 录制提交，并由跨平台 `VulkanSwapchain`（`raw-window-handle`）呈现或回读。帧槽与分配细节见[内存布局](memory-layout.md)与[GPU 内存诊断](gpu-memory.md)。
+### 3.1 坐标精度、Reverse-Z 投影与 `VisBuffer64` 原子竞争
 
-### 从实例表到可见像素
+1. **大世界坐标（LWC）1024 m 量化与相机相对投影**：[`GpuSceneCache::sync_instances`](../crates/engine-render-core/src/gpu_scene/sync.rs) 在双精度下计算相对平移并维护步长 $1024\text{ m}$ 的量化场景原点 $\mathbf{O}_{\text{scene}}$，使静态实例 112 B `GpuDrawInstance` 在同一 $1024\text{ m}$ 格内严格 bit-identical；相机采用 Vulkan Reverse-Z 无限远投影（$z_{\text{near}} \mapsto 1,\; z_\infty \mapsto 0$），将 23 位浮点尾数指数级分布于远距空间：
 
-[实体实例](../crates/engine-render-core/src/gpu_scene/instances.rs#L16)先保留仍在密集区间内的旧实例槽，再用新项和搬迁项填空。[静态块](../crates/engine-render-core/src/gpu_scene/blocks.rs#L213)管理独立连续区间并复用页段。原始页与聚合页按 `RepresentationIndex` 发布，预热页不参与当帧绘制。一个 GPU 槽可换主人，同一投射体也可能换槽，运动与阴影缓存均依赖稳定身份与内容修订。
+$$
+P_{\text{revZ}} = \begin{bmatrix}
+\frac{f}{\text{aspect}} & 0 & j_x & 0 \\
+0 & -f & j_y & 0 \\
+0 & 0 & 0 & n \\
+0 & 0 & -1 & 0
+\end{bmatrix}, \qquad f = \frac{1}{\tan(\text{fov}_y / 2)}, \qquad n = \max(\text{near}, 0.05)
+$$
 
-[几何调度](../crates/render-geometry/src/schedule.rs#L23)（零 `engine-rhi-vulkan` 依赖，通过后端无关 `engine-rhi::RenderEncoder` 与 `DynamicRenderingPassDesc` 录制二级命令）让普通索引网格与 NDAG 簇几何共享同一份 `Vis64`。前者经间接绘制批次提交，后者从 8 路 BVH 根展开并按投影误差与页驻留选择三角簇或 SGGX 体素砖。Pass 1 使用上一帧 Hi-Z 保守延后可能被遮挡的实例、子树与簇；建立本帧中间 Hi-Z 后在 Pass 2 恢复漏检项，避免刚露出遮挡物的表面缺画一帧。详见[NDAG 剔除](ndag-culling.md)。
+2. **统一 64 位可见性缓冲（`vis64_buf`）**：由于 $[0,1]$ 内非负 IEEE-754 单精度浮点按位解释为 `u32` 严格单调保序，硬件光栅器（传统 FS、Mesh Shader FS）与计算软件光栅器（24.8 定点微三角形 CS、3D DDA 体素砖 CS）通过同一原子最大值完成深度测试与图元写入：
 
-硬件光栅（Vertex / `VK_EXT_mesh_shader`）与计算软光栅写入同一份 64-bit `Vis64`（高 32 位反向深度、低 32 位图元身份）。[render-material](modules/render-material.md) 按开放分桶表对有效像素计数、前缀预留、紧凑散射并间接分桶着色，恢复前后帧同一表面点，输出 GBuffer、法线、运动向量与 SVT 反馈。[render-lighting](modules/render-lighting.md) 据此区分湿砖、普通石材与发光门框。
+$$
+K(z, \text{vis\_id}) = (\operatorname{asuint}(z) \ll 32) \mid \text{vis\_id}, \qquad \text{vis64}[p] \leftarrow \max\bigl(\text{vis64}[p],\; K(z, \text{vis\_id})\bigr)
+$$
 
-## 去中心化着色器与动态 1D 区间 RDG 瞬态堆
+低 32 位 `vis_id` 按最高 2 位区分 4 类图元：`00` 为 DAG 三角形（1b pass + 22b cluster_slot + 7b tri）、`01` 为 $4\times 4\times 4$ SGGX 体素砖（1b pass + 1b soft + 19b job + 3b brick + 6b voxel bit）、`10` 为传统宽索引网格、`11` 为传统直连网格（`prim_id < 8192`）。
 
-- **按包独立编译 Slang**：[engine-shader-build](../crates/engine-shader-build/src/lib.rs) 为 `engine-render-core`（仅 `ray_skin` 与 STBN 蓝噪）及 7 个核心 `render-*` 包提供共享构建引擎 `compile_crate_shaders`。每个包在自己的 `build.rs` 中仅编译所属着色器，并由 `emit_transitive_shader_watches` 递归追踪 `#include` / `import` 依赖，共享与 [layout.rs](../crates/engine-render-core/src/layout.rs) 同步生成的 `engine_layout.slang`，同时自动对 Mesh Shader 片段输出注入 `PerPrimitiveEXT` 装饰。
-- **动态 1D 生命周期区间瞬态堆别名**：[rdg/transient.rs](../crates/engine-render-core/src/rdg/transient.rs) 取代了固定 4 堆别名分组与手动复用提示。`RenderSystemGraph::transient_lifetimes()` 根据编译后的逻辑读写拓扑计算每份产物的 `[first_use, last_use]` 区间（外部输出如 `Ldr` 的有效终点保护至帧末 `usize::MAX`），`pack_transient_intervals` 按兼容 `memory_type_bits` 自动分桶，按尺寸降序首次适应地将 13 个内建 `BuiltInTransient` 靶位与插件经 `declare_transient_image` 注册的自定义瞬态图像装箱到 `RdgDynamicTransientHeap_{i}`（底层统一由 `TransientMemoryHeap` 绑定）。Afterlight 场景可自动节省约 **42 MiB** 瞬态显存；任何图拓扑或自定义瞬态目标变动都会经 `ensure_transient_targets` 自动重排并按时间线安全淘汰旧堆。
-- **双帧槽共享纯 GPU Scratch**：[DynamicFrameBuffers::new_pair](../crates/engine-render-core/src/gpu_scene/frame_buffers.rs#L123) 通过 `SharedGpuScratch` 让纯 `GpuOnly` 可见性队列与灯光网格在双帧槽间共享（`RhiThread` 通过时间线串行化跨帧 Graphics/Compute 访问），避免约 **386 MiB** 重复显存。
+### 3.2 两趟 Hi-Z、NDAG 切线误差与软/硬融合光栅
 
-## 几何包围体与运动连续性
+- **两趟 Reverse-Z 保守 Hi-Z**：Pass 1 消费上一帧 `HiZFinal`（对动态/蒙皮体经 `previousPart` 与相机平移差 $\mathbf{p}_{\text{cam}}^{(t)} - \mathbf{p}_{\text{cam}}^{(t-1)}$ 重投影）并将被判遮挡条目（$z_{\text{obj}} + 1.2\times 10^{-5} < z_{\text{hiz}}$）推入延迟队列；Pass 1 光栅完成后立刻构建 `HiZMid`，Pass 2 对本帧 `HiZMid` 重测延迟队列并增量叠加，最后构建 `HiZFinal`（启用 `screen_first` 时同步构建最大值金字塔 `nearest`）。
+- **精确屏幕投影误差与流式反馈**：对 LOD 包围球 $(\mathbf{c}, r)$ 计算径向轮廓切线角余弦 $\cos\theta_{\mp} = \frac{z t \mp \ell r}{\max(d^2, 10^{-12})}$ 与近平面裁剪有效距离 $D_{\min,\max}$，结合 Gram 矩阵无穷范数尺度上界 $s_{\text{lod}} = \operatorname{extentScale}(\mathbf{M})$ 得到像素误差 $\varepsilon_{\text{px}} = \varepsilon_{\text{world}} \cdot \frac{s_{\text{lod}} f_{\text{px}}}{\max(D_{\min}, 10^{-6})}$（详见 [连续 LOD](./clod.md) 与 [NDAG 裁剪](./ndag-culling.md)）。
+- **三路三角 + 双路体素砖动态分流**：不透明、位于近平面前且包围盒工作量 $W_{\text{box}} = s_{\text{px}}^2 f_{\text{footprint}} \le 9.0$（刚体）/ $6.0$（蒙皮）的微三角簇交由 `.precise()` 编译的 24.8 定点边缘方程软件光栅（`cluster_soft_rast.slang`）；大三角、跨近平面及 Alpha/HLOD 簇走 `VK_EXT_mesh_shader` 双端共享缓冲（分离 `[earlydepthstencil]` 不透明与 `discard` 覆盖测试）；体素砖经 64 桶对数深度前到后排序后按屏幕像素直径分流至 SW 64 槽队列 3D DDA 或 HW Mesh Shader（`ReverseBrickBits` 单指令符号位测试 $\operatorname{int64}(\text{rev64} \ll \text{bit}) < 0$）。
 
-[局部包围体池](../crates/engine-render-core/src/snapshot/extract/geometry.rs#L122)按网格或装配资产共享局部球，实例按槽变换；装配件同步跟踪子网格重载。包围体过小会导致误剔除，法线变换错误会导致静止表面异常提亮，两者须分开排查。
+### 3.3 Per-Pixel Shading Bins 与解析屏幕偏导数
 
-- 非均匀缩放下法线必须使用逆转置，镜像变换需维护绕序；[普通网格与聚合切换测试](../apps/citadel-studio/src/capture/tests/blocks.rs)专门校验受光方向一致性。
-- [蒙皮](../shaders/skinning.slang)在主视图与阴影/光追几何中使用一致权重与调色板，未加权顶点保持原位。[表面解析](lighting/surface.md)依赖前一显示帧的骨骼调色板（由 `PosePublication` 对活跃角色提供历史切片、休眠角色零拷贝复用常驻切片），只记录实体根变换无法跟踪手指与摆动肢体。
-- 同一 ID 下几何重载会拒绝受影响行的旧运动，保留邻近未变物体历史；世界切换或变更记录溢出时触发完整重建并主动置位历史失效。
+`render-material` 通过 $8\times 8$ 莫顿扫描将可见像素分箱至 **7 个特化计算分桶**（`0:Pbr`、`1:Toon`、`2:Foliage`、`3:Water`、`4:Emitter`、`5:Terrain`、`6:PbrExtended`），每像素仅写 4-bit `ShadingMask`（3 位桶号 + 1 位投影标记），使下游 7 路 `DispatchIndirect` 维持接近 100% SIMD 同质波前利用率。
 
-## 开放共享材质、着色模型与贴图
+由裁剪空间三顶点 $\mathbf{c}_0, \mathbf{c}_1, \mathbf{c}_2$ 解析求得透视校正重心坐标 $\boldsymbol{\lambda} = \mathbf{n}/S$ 及精确像素偏导数：
 
-实体通过 `MaterialComponent` 选择基础表面，经 `MaterialInstanceComponent` 与 `TextureOverrideComponent` 做参数和贴图覆盖，仅调色时可用 `TintComponent`。相同[材质键](../crates/engine-assets/src/material.rs#L8)共享编译程序与表面池槽位。
+$$
+\frac{\partial \boldsymbol{\lambda}}{\partial x} = \frac{\mathbf{D}_w - \boldsymbol{\lambda}\sum_{i=0}^{2} D_{w,i}}{S} \cdot \frac{2}{W}, \qquad
+\frac{\partial \boldsymbol{\lambda}}{\partial y} = \frac{\mathbf{E}_w - \boldsymbol{\lambda}\sum_{i=0}^{2} E_{w,i}}{S} \cdot \frac{2}{H}
+$$
 
-```rust
-use engine_assets::{AssetRegistry, MaterialParameters, TextureAsset, TextureBinding, TextureSet};
-use engine_core::{AssetHandle, EntityId};
-use engine_world::{MaterialInstanceComponent, TextureOverrideComponent, World};
+将其乘以超分梯度缩放 $\mathbf{s}_{\text{grad}} = (W_{\text{in}}/W_{\text{out}}, H_{\text{in}}/H_{\text{out}})$ 后直接驱动 8× 各向异性 SVT 采样、无切线缓冲的余切框架法线扰动，以及合并几何曲率方差、法线 Mip 方差与 SGGX 坡度方差的高光抗锯齿：
 
-pub fn bind_wet_tiles(
-    world: &mut World,
-    assets: &AssetRegistry,
-    tiles: &[EntityId],
-    color: AssetHandle<TextureAsset>,
-) {
-    let finish = assets.insert_named("tiles/rain/finish", MaterialParameters {
-        roughness: Some(0.18),
-        ..Default::default()
-    });
-    let texture = assets.insert_named("tiles/rain/color", TextureSet {
-        albedo: TextureBinding::Bind(color),
-        ..Default::default()
-    });
-    for &tile in tiles {
-        world.insert_bundle(tile, (
-            MaterialInstanceComponent(finish.id),
-            TextureOverrideComponent(texture.id),
-        ));
-    }
-}
-```
+$$
+r_{\text{filtered}} = \sqrt{\operatorname{sat}\!\Big(r^2 + \min\bigl(2\sigma_{\text{geo}}^2 + \sigma_{\text{cell}}^2 + \sigma_{\text{sggx}}^2,\; 0.18\bigr)\Big)}
+$$
 
-`Inherit` 沿用基础槽，`Clear` 去掉绑定，`Bind` 显式换图。[在原 ID 下替换](../crates/engine-assets/src/registry.rs#L102)会推送至 4096 项修订日志并通知全部共享者；[表面池](../crates/engine-render-core/src/gpu_scene/surfaces.rs#L29)跟踪在用槽位与旧纹理释放时机。
+最终写出 16 B/px 精简 GBuffer（`GBuf_Albedo` + `GBuf_Normal`）与深度锚定去抖动双帧运动矢量 `motion_vectors`。
 
-着色模型与材质分桶均已开放化：
-- `engine-assets` 中的 [ShadingModel](../crates/engine-assets/src/types.rs#L122) 为开放 `u16` 标识（`0..16` 为内建 PBR/Toon/Foliage/Water/Emitter/Terrain，`>= 16` 可经 `MaterialSchemaRegistry` 动态注册，并配合 `MaterialParam` 携带扩展参数）；
-- `render-material` 中的 [MaterialBinId 与 MaterialPassRegistry](../crates/render-material/src/lib.rs#L67) 将着色模型与像素执行桶解耦（如标准 PBR 与扩展 PBR 分桶派发，同时支持游戏通过 `add_material_systems_with` 注册自定义像素分桶着色 Pass）。详见[三模块对照](geometry-material-texture.md)。
+### 3.4 阴影、物理 BRDF、MegaLights 与多层级 GI
 
-## 三类页分别跟踪什么
+1. **双路径主方向光阴影（`render-shadow`）**：
+   - **硬件 `RayShadows`**：沿太阳盘抖动方向 $\mathbf{d} = \operatorname{normalize}(\mathbf{L} + \tan\theta_{\text{sun}}\cdot\operatorname{sampleDisk})$ 发起内联 `RayQuery`，对非不透明命中以精确局部正交基底推导光线锥投影足迹 $(\mathbf{t}_x, \mathbf{t}_y)$ 执行与主光栅同源的 `coverage()` 测试；VSM 状态永不分配（零字节显存）。
+   - **5 级相机中心 VSM + 远景级联**：5 级 $8\times 8$ 虚拟页（页宽 $[8, 16, 32, 64, 128]\text{ m}$，320 虚拟页映射到 256 物理槽），凭绝对光空间标签逆映射实现零拷贝平移滚动复用，以静态内容哈希分离 `Static Slice 0` 与 `Merged Dynamic Slice 1`，着色端执行 6-ray × 3-step 跨页接触硬化 SMRT + 远景 12-tap 旋转 Poisson PCF + 4 步屏幕接触阴影。
+2. **大气、GTAO 与统一 PBR 反射方程（`render-lighting`）**：
+   - Bruneton 透射率 LUT + Hillaire 几何级数多散射 LUT $\boldsymbol{\Psi}_{\text{ms}} = \mathbf{L}_{2\text{nd}}/\max(\mathbf{1} - 0.92\mathbf{f}_{\text{ms}}, 0.08)$ + 非线性仰角 `SkyView` + 二次深度分布 3D `SkyAerial` + 64 向 L2 SH + 分帧 4 粗糙度带八面体 GGX IBL；
+   - 半分辨率 HZB GTAO 闭式可见立体角积分 $I(h_1, h_2, n)$ + Jimenez 三次多项式多跳 AO + Lagarde 镜面遮蔽；
+   - 统一反射方程覆盖 Cook-Torrance GGX、椭圆各向异性、双程清漆、SGGX 植被微面元卷积 $\alpha_{\text{spec}}^2 = \frac{\alpha_g^2+\alpha_g\alpha_m+\alpha_m^2}{1+\alpha_g\alpha_m+\alpha_g^2\alpha_m^2}$ 及 Heitz 2016 解析 LTC 多边形面光。
+3. **MegaLights 随机局部光**：在 $16\times 10\times 24$ 对数深度视锥光簇中以 4 槽分层 CDF RIS 结合跨帧 $8\times 8$ 瓦片时间可见性导向（可见权重 `1.0` / 遮挡降权 `0.25`）抽样局部光，经 `nearest` 最大深度金字塔屏幕预追踪 + 硬件射线验证后，对解调后的漫反射/镜面双叶执行时空滤波。
+4. **多层级全局光照**：
+   - **24 级世界哈希辐射度缓存 `WorldCache`**：体素边长 $w_l = 0.128 \cdot 2^l\text{ m}$，$2^{20}$ 目录槽 + 4 步无分支 XXHash32 探测，每 $8\times 8$ 瓦片追踪 1 条 3 跳路径并做切平面抖动读取；
+   - **屏幕自适应探针 `Gi12` + 4 级 $48^3$ `RadianceCache`**：$16\times 16$ 均匀+边缘自适应探针，64 射线预算经 BRDF×历史/远场联合重要性分裂聚焦亮口，远场采用参考球面视差重投影与立体角雅可比修正 $J = t^2 / \max(R h, 10^{-6})$；
+   - **可选 6 级 $64^3$ `IrradianceField`**：支持防穿墙重定位与单边切比雪夫防漏光可见性 $V(d) = \max\bigl(0.05, (\frac{\sigma^2}{\sigma^2 + (d-\mu)^2})^3\bigr)$。
 
-| 资源 | 谁发请求 | 细节没准备好时 | 何时需要重做 |
-| --- | --- | --- | --- |
-| [几何 DAG](../crates/engine-render-core/src/geometry_streaming.rs) | 主视图和阴影视图共用 64 KiB 根页 + 128 KiB 流送页池 | 由已驻留父级保持完整覆盖 | 按 `.ndag` 目录独立解码，细页与父依赖齐备后原子发布 |
-| [虚拟纹理](../crates/engine-render-core/src/virtual_texture.rs) | 着色器按纹理、层级、瓦片写入去重反馈 | 回退采样已驻留的较粗祖先层 | 后台按 `.vtex` 目录异步读块、核对代次，DMA 上传后更新映射 |
-| [虚拟阴影图](modules/render-shadow.md) | 接收面请求光空间物理页（`VsmShadowState` 惰性分配） | 边界混合并按可用性回退远景级联 | 光投影变化、受影响投射体变化或物理页淘汰 |
+### 3.5 模块化降噪、体积介质、混合反射/透射与后处理重建
 
-前两者复用[预算、反馈与淘汰工具](../crates/engine-render-core/src/paging.rs)，各自维护依赖与时间线回收条件。世界分区还独立决定哪些实例驻留以及启用原始页还是 HLOD 聚合页，详见[流式加载](streaming.md)。
+1. **三缝合点时空降噪（`render-denoise`）**：所有时间历史以抖动补偿坐标与切平面深度容差验真；`TemporalShadow` 做 4 邻域方差裁剪与 4/10 帧速度自适应累积；`RelaxAtrous` 仅对解调间接漫反射执行步长 2 的 $3\times 3$ 法线/距离 À-Trous 滤波后乘回反照率；`TemporalReflections` 结合 3×3 投影波瓣预重构与虚像视差重投影 $\mathbf{p}_{\text{virt}} = \mathbf{h}_{\text{old}} - 2\mathbf{n}\bigl((\mathbf{h}_{\text{old}} - \mathbf{p}_{\text{recv,prev}})\cdot\mathbf{n}\bigr)$ 及 3D 终点校验。
+2. **体积雾、云层、混合反射与电介质透射（`render-effects`）**：
+   - `160×90×64` 指数深度 Froxel 体积雾注入两层高度雾 + 3D 噪声低谷薄雾带 + VSM/RT 太阳与簇局部光 Henyey-Greenstein 散射，前到后精确 Beer-Lambert 积分；
+   - 混合反射结合二次步进 SSR + 5 步二分 + 硬件 RT + `DirectionalCache`/`WorldCache` + 可选截断 GGX ReSTIR 重采样，按置信度替换 `SkySpecular`；
+   - 电介质透射严格求解非偏振 Snell/Fresnel、全内反射（TIR）与 Beer-Lambert 体内吸收 $\exp(-\boldsymbol{\sigma}_{\text{abs}} d)$。
+3. **自动曝光、TAA / DLSS、Bloom 与 ACES（`render-post` & `render-ngx`）**：
+   - 64 桶 24 EV（$\log_2 Y \in [-12, +12]$）半分辨率对数直方图，剔除最暗 10% / 最亮 5%，按暗慢明快非对称速率（$1.8 / 2.6\text{ s}^{-1}$）指数平滑 $\text{EV}(t)$；
+   - 原生 TAA 在感知压缩空间 $\mathbf{g}(\mathbf{c}) = \mathbf{c}/(\mathbf{c} + 0.17)$ 执行 3×3 抖动相位高斯重构、5-tap Catmull-Rom 历史采样、自适应方差裁剪与 `fp16` Alpha 静止细线保护；启用 `render-ngx` 时经由 `ExternalDispatch` 委托 DLAA / DLSS-SR / DLSS-RR（32 相位 Halton），评估失败即时切换 `SpatialResolve` 零黑帧回退；
+   - 6 级 `BloomPyramid`（Mip 0 13-tap Karis 软膝抗萤火虫 + Mip 1..5 Jimenez 降采样 + 9-tap Dual-Kawase 帐篷升采样）叠加 Post-TAA CAS 锐化与 Narkowicz ACES Filmic 曲线输出 `bb.ldr_output`。
 
-## Mega Geometry 共享风动模板与光追场景
+---
 
-[离线烘焙](../apps/citadel-studio/src/bake.rs#L17)将几何和光追拓扑缓存输出到 `assets/baked_dag`。[.rtpl 簇模板](../crates/engine-render-core/src/cluster_templates.rs#L141)保存可复用的局部 UINT8 索引与顶点重映射，载入时校验哈希，失效则按源三角形重建。
+## 4. 线程所有权、同步契约与 CI 边界
 
-[RayScene](../crates/engine-render-core/src/ray_scene.rs) 按源网格与模板管理硬件光追加速结构（`VK_NV_cluster_acceleration_structure` + `VK_KHR_ray_query`），与光栅化 DAG 细化层级完全解耦：
-- **静态与刚性关节共享**：静态块与 HLOD 聚合页共用同一份源网格不可变 BLAS；刚性多部件角色经 `ClusterTemplate::rigid_parts` 切分为关节局部 BLAS 跨帧复用；静态页 TLAS 实例表通过 `engine-render-worker` 并行组装（直接消费行主序 3×4 `StaticRow` 矩阵，跳过 `Mat4` 构造往返）。
-- **共享风动模板架构（`SharedWindAsset`）**：[ray_scene/wind.rs](../crates/engine-render-core/src/ray_scene/wind.rs) 与 [mega.rs](../crates/engine-rhi-vulkan/src/mega.rs) 将风动植被的只读资产数据提升至每 `AssetId` 全局编译一次，跨所有活跃风动姿态与双帧槽共享：
-  - `SharedWindAsset` 唯一持有 `BindVertex`、`TemplateIndices`、`[ClusterRange; C] ++ [Attribute; V]` 共享拓扑/属性缓冲（见 [ray_scene/surfaces.rs](../crates/engine-render-core/src/ray_scene/surfaces.rs#L48)），以及 `SharedClusterTemplate` 预编译的 NV `ClusterTemplates`（`op = 3` 仅在资产首次进入风动区时执行一次 `MegaGeometryCompileWindTemplates`）；
-  - 每个帧槽仅维护单调容量桶（`1, 2, 4, 8, 16`）内的 `WindSlotBatch`（可变变形顶点 `positions`、`pose_meta` 与 `SharedClusterInstances`）以及槽级 `SharedScratchPool`；
-  - 预校验模板经 `BuildResources::compile_trusted` 跳过热路径 O(N) 字节级索引复检；
-  - 帧内计算蒙皮（`MegaGeometryWindVertices`）、簇实例化（`MegaGeometryInstantiateWindCLAS`）与 BLAS 构建（`MegaGeometryBuildWindBLAS`）严格按当帧 `active_poses` 裁剪，不对闲置容量槽做多余计算。
-- **实测收益（Afterlight）**：`RayScene` CPU/录制 P95 从 **27.66 ms 降至 8.06 ms**，第 12 帧从 **27.66 ms 降至 6.08 ms**，`RayTracing` 分配数减少 **48.6%**，RT 显存降低 **71.5 MiB**。
+- **四级并发帧流水线**：`GT(N+1) || RT(N) || RHI(N) || GPU(N-1)`，并发在途槽数 `MAX_FRAMES_IN_FLIGHT = 2`，物理线程独立异步重叠求解，工作池严格拆分为 `engine-game-worker` 与 `engine-render-worker`。
+- **硬件多队列与四时间线信号量**：`RhiThread` 独占提交，利用 $T_X$（Transfer）、$T_G$（Graphics，严格每帧 +1 锚定延迟回收）、$T_F$（Fork）与 $T_C$（AsyncCompute）实现无死锁跨队列重叠。
+- **CI 依赖防线（[`crates/engine-runtime/tests/module_boundaries.rs`](../crates/engine-runtime/tests/module_boundaries.rs)）**：
+  1. `engine-rhi` 零 `ash` / `engine-rhi-vulkan` 依赖；
+  2. `engine-render-core` 与全部 8 个 `render-*` 之间零横向互依、零反向依赖 `scene-*`；
+  3. `render-lighting`、`render-denoise`、`render-effects`、`render-material`、`render-post` 生产依赖禁止出现 `engine-rhi-vulkan` 或 `ash`（`render-geometry` 亦保持零直连；仅 `render-shadow` 延迟管理 VSM 物理池与 `render-ngx` 原生 FFI 桥合法依赖 `engine-rhi-vulkan`）。
 
-## 切换光照、阴影、粒子和 PCG
+---
 
-在仓库根目录运行 `.\target\release\citadel-studio.exe --help` 查看全部[启动参数](../apps/citadel-studio/src/cli.rs)。硬件不可用或无消费者时，实际运行分支请以[光照执行图](lighting/passes.md)与导出的 `systems.html` 为准。
+## 5. RTX 5070 真机实测基线与验证命令
 
-| 想改变的部分 | 启动参数 | 如何解释结果 |
-| --- | --- | --- |
-| [局部光](lighting/direct.md) | `--direct mega / mega-full / clustered` | 默认共享代表、逐像素独立抽样、枚举格内灯 |
-| [选灯和复用](lighting/sampling.md) | `--light-samples 1 / 2 / 4`，`--reflection-resampling on / off` | 前者控制每包样本数，后者控制反射额外重采样 |
-| [投影](lighting/shadows.md) | `--shadows auto / mega / vsm / off`，`--local-shadows auto / mega / contact / off` | `auto`/`mega` 启用光追主光时 `VsmShadowState` 零分配；`off` 同时关闭局部投影 |
-| [次级求交](lighting/hit-lighting.md) | `--rays auto / hardware / mega / screen`，`--ray-wind near / static` | 硬件可用时优先硬件求交；`ray-wind near` 启用近距共享风动模板 |
-| 间接漫反射 | `--gi gi12 / irradiance / ibl`，`--radiance-cache auto / world / directional / off` | 默认 GI12 屏幕探针，可选硬件辐照度场或 IBL |
-| [反射](lighting/reflection.md)与[透射](lighting/transmission.md) | `--reflections hybrid / screen / off`，`--transmission hybrid / screen / off`，`--reflection-cache shared / request / off` | 混合模式结合屏幕与硬件表面求交；反射默认共享已有缓存 |
-| [重建](lighting/reconstruction.md) | `--denoise temporal / off / rr`，`--aa taa / dlaa / dlss`，`--dlss-quality quality / balanced / performance / ultra-performance` | 默认分信号降噪 + 原生 TAA；`--features dlss` 编译后可启用 NGX |
-| [相机](lighting/output.md) | `--exposure auto`、`--exposure fixed 0` 或 `--exposure physical 4 0.01 100` | 算法对照时建议锁定固定增益 |
-| [可选效果](modules/render-effects.md) | `--clouds clear / scene / overcast`，`--fog off / scene`，`--particles off / snow / fireflies`，`--pcg off / grid / scatter` | 控制体积云、Froxel 体积雾、程序化粒子与 GPU 散点 |
+在 **NVIDIA GeForce RTX 5070（1280×720、`--validate-resources` 零回读 240 帧基准）** 下，全功能渲染管线实测指标如下：
 
-## 增加或替换渲染系统
-
-[EngineConfig.pipeline](../crates/engine-runtime/src/runtime.rs#L48) 接收图工厂，可从[默认组合](../crates/engine-runtime/src/render_systems.rs#L6)出发：
-
-1. **选择边界**：[replace](../crates/engine-render-core/src/systems.rs#L275) 替换已有功能节点并继承其前后置约束；引入新中间产物时使用 [add](../crates/engine-render-core/src/systems.rs#L264) 注册在 `BindTargets` 与 `FrameOutput` 之间，确保图无环且存在 `Ldr` 生产者。
-2. **自带着色器、管线与状态**：在新功能包中配置 `build-dependencies = engine-shader-build`，在本地 `build.rs` 调用 `compile_crate_shaders`（自动同步 [layout.rs](../crates/engine-render-core/src/layout.rs) 常量至 `engine_layout.slang`）；运行期经 `env.gpu_scene.pipeline_registry` 编译管线并将状态缓存至 `env.gpu_scene.features`（`FeatureStorage`）。
-3. **声明需求与瞬态图像**：在 `request_resources` 中累加本帧所需光追与缓存服务；如需新瞬态颜色靶，在图构建期调用 `graph.declare_transient_image(TransientImageDesc)`，由 RDG 动态 1D 区间装箱自动管理其显存别名与寿命。
-4. **登记具体访问并验证**：`record` 中向 `GpuSystemGraph` 完整申报所有图像子资源、缓冲及 BDA 读写访问；同机位导出开/关两份系统图核对裁剪、队列与历史有效性。详见[系统图指南](system-graphs.md)。
-
-## 查看某个 Pass 跑在哪个队列
-
-交互模式打开 **GPU Passes**，用 **Freeze** 固定样本、按队列筛选或点击 **Show order** 回到提交顺序。批量分析时按以下顺序采集系统图、隔离计时、重叠计时与无计时纯吞吐：
+| 场景 | 平均帧率 | 平均帧耗时 | Sync2 屏障折叠 (`in -> sub`) | 瞬态显存别名节省 | 资源/屏障审计 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Afterlight（Port Meridian）** | **92.2 FPS** | **10.84 ms** | `386 -> 195`（**-49.5%**） | **42.09 MiB** | `faults: 0` |
+| **Kovir（Valdrest Fjord）** | **126.5 FPS** | **7.90 ms** | `345 -> 181`（**-47.5%**） | **42.09 MiB** | `faults: 0` |
 
 ```powershell
-$studio = '.\target\release\citadel-studio.exe'
-$view = @('--scene','afterlight','--hour','20.65','--npcs','48','--particles','off','--shadows','vsm')
-New-Item -ItemType Directory -Force -Path target/measurements
-& $studio @view --system-graphs target/measurements/vsm --graph-frame 24
-& $studio @view --benchmark 360 --gpu-profile target/measurements/isolated.csv
-& $studio @view --benchmark 360 --gpu-profile target/measurements/overlap.csv --gpu-overlap
-& $studio @view --benchmark 360
-Import-Csv target/measurements/isolated.csv |
-    Where-Object { $_.pass -eq 'ShadowCullClipmapsAndHorizon' } |
-    Select-Object -First 5 frame,queue,family,queue_index,batch,wait_batches,gpu_ms
+# 编译检查全部渲染层 crate（含 Slang -> SPIR-V 着色器编译）
+cargo check -p engine-rhi -p engine-rhi-vulkan -p engine-render-core -p render-geometry -p render-material -p render-shadow -p render-lighting -p render-denoise -p render-effects -p render-post -p render-ngx --offline --locked
+
+# 验证工作区模块边界与默认渲染图拓扑
+cargo test -p engine-runtime --test module_boundaries --offline --locked
+cargo test -p engine-runtime render_systems --offline --locked
+
+# 运行 RTX 5070 全功能零回读基准与资源生命周期验证
+cargo run --release -p citadel-studio -- --scene scenes/afterlight --benchmark 240 --validate-resources
+cargo run --release -p citadel-studio -- --scene scenes/kovir --benchmark 240 --validate-resources
 ```
-
-[逐帧报告](../apps/citadel-studio/src/gpu_report.rs#L78)将硬件队列与命令类型解耦（计算 Pass 也可运行在图形队列）：
-- 按 `frame`、`pass`、`occurrence` 与 `pass_index` 定位具体执行项；
-- `queue`、`family`、`queue_index` 与 `batch`、`wait_batches` 标识队列归属与时间线等待关系；
-- 跨队列区间可真实重叠，切勿直接求和 `gpu_ms` 作为整帧时长；比较改动吞吐需使用不带计时与 CSV 的[基准](../apps/citadel-studio/src/benchmark.rs)。
-
-## 定位闪烁
-
-整栋楼或整片树同时跳变先查[区块与表示](streaming.md)；轮廓断裂查两阶段 Hi-Z 恢复与 NDAG 几何页；轮廓稳定而表面跳动查 SVT 层级、法线变换与运动向量；仅在阴影里闪烁查[render-shadow](modules/render-shadow.md)重试与风动 BLAS 边界；其余亮线或底色抖动按[固定镜头验证](lighting/validation.md)逐项隔离选灯、反弹、反射、历史与曝光。

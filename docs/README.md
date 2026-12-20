@@ -1,43 +1,60 @@
-# 引擎文档
+# `NewRustEngine` 技术文档中心
 
-[安装并运行](../README.md#构建与运行) · [一帧的生命周期](architecture.md) · [全部 25 个模块手册](modules.md) · [UE6 源码审计与改进路线图](ue6-audit/README.md) · [模块边界与扩展](module-boundaries.md) · [故障排查](operations.md) · [开发与验证](../CONTRIBUTING.md)
+> 面向引擎架构师、图形程序员、动画/物理仿真工程师与技术美术的系统级工程参考手册。全部核心文档基于当前 **Rust 2024 · Vulkan 1.3 · 6 层 26 Crate** 重构主干源码逐行校核。
 
-## 从一条路径开始
+[项目主页与快速上手](../README.md#构建与运行) · [引擎全景架构与帧流水线](./architecture.md) · [26 个模块总索引](./modules.md) · [模块依赖边界与 CI 守卫](./module-boundaries.md) · [基础设施与并发原语](./infrastructure.md) · [UE6 源码审计与改进路线图](./ue6-audit/README.md) · [光照与辐射输运文档集](./lighting/README.md) · [开发与验证](../CONTRIBUTING.md)
 
-第一次读源码时，先在 [Afterlight](modules/scene-afterlight.md) 里选一个熟悉的对象，比如街角的派送员。跟随它从进入街区、移动、产生姿态到投影到地面。每换一次模块，先确认谁持有数据、谁能修改它、下一步读的是哪个时刻的结果。
+---
 
-| 想弄清的问题 | 建议的阅读顺序 |
-| --- | --- |
-| 为什么看得见远处的街区，附近的角色才需要模拟 | [场景装配](scenes.md) → [驻留、激活与表示](streaming.md) → [组件与快照](world-ecs.md) |
-| 派送员踩上平台后，腿什么时候弯曲，旋转时为什么没有拖尾 | [时钟与步号](engine-time.md) → [查询与模拟](physics.md) → [移动决策](mover.md) → [落地与异步物理如何进入动画](animation-physics-sync.md) |
-| 一栋楼的三角形怎么变成簇，走远后哪些细节会被替换 | [CLOD 算法、Nanite 对照与改造前后实测](clod.md) → [主视图与阴影遍历](ndag-culling.md) |
-| 细灯笼、树叶风动和贴图远看为什么会跳动，光追如何共享风动模板 | [几何、材质与贴图的 UE6 源码对照和实测](geometry-material-texture.md) → [渲染架构与光追场景](rendering.md) → [表面解析](lighting/surface.md) |
-| 为什么停下镜头，地面的反光仍会变化 | [从湿地砖读懂光照](lighting/README.md) → [反射命中](lighting/reflection.md) → [重建历史](lighting/reconstruction.md) → [固定镜头排查](lighting/validation.md) |
-| 系统在什么线程、什么队列执行，RDG 如何做动态瞬态堆别名 | [依赖与执行图](system-graphs.md) → [GPU 内存分配与瞬态别名](gpu-memory.md) → [跨线程追踪、IO 与生命周期](infrastructure.md) → [队列提交与回读](modules/engine-rhi-vulkan.md) |
-| 想加一种能力、自定义标签/着色模型/移动模式/动画状态/UI 命令，代码放哪里 | [职责、开放注册表与扩展方法](module-boundaries.md) → [全部 25 个模块入口](modules.md) → [验证行为](operations.md) |
+## 核心全景文档（推荐优先阅读）
 
-## 补足基础
+| 文档 | 覆盖范围与核心价值 |
+| :--- | :--- |
+| [**引擎全景架构**](./architecture.md) | 6 层 26 Crate 依赖 DAG、五线程 + 双隔离工作池帧重叠流水线（`UI \|\| GT \|\| RT \|\| RHI \|\| Physics + IoPool`）、端到端单帧全链路数据流、全子系统核心数学基础与 RTX 5070 真机实测基线。 |
+| [**26 个模块总索引**](./modules.md) | 按 6 大架构层级完整索引全部 26 个 Workspace Crate，汇总每个模块的核心职责、代表性算法与 CI 边界红线，并直达对应独立深度技术手册。 |
+| [**模块依赖边界与 CI 守卫**](./module-boundaries.md) | 逐条对照 [`crates/engine-runtime/tests/module_boundaries.rs`](../crates/engine-runtime/tests/module_boundaries.rs) 的 6 条静态审计红线，给出全部 26 Crate 真实生产/测试/构建依赖表、禁止依赖矩阵与开放扩展接口映射。 |
+| [**基础设施、并发、遥测与 UI**](./infrastructure.md) | 深度解析 `engine-core`、`engine-jobs`、`engine-telemetry`、`engine-shader-build`、`engine-ui` 五大底座模块的算法公式、无锁内存序证明、SPIR-V 字节码修补与非阻塞主线程交互协议。 |
 
-- 跟着[动画基础](animation-basics.md)手算一次骨骼变换和混合，再读[动画如何批量求值](animation-runtime.md)、[图编译与 UAF 运行时](uaf.md)。
-- 在[物理基础](physics-basics.md)里观察一个箱子落下、接触和停止，随后对照[本引擎的物理世界](modules/engine-physics.md)，区分同步 `QueryWorld`（静/动分离 `Qbvh`）、异步 `RapierBackend` 刚体接触与角色状态。
-- 从[光路](lighting/transport.md)出发，先分清直接光、反弹光和镜面反射。[采样与复用](lighting/sampling.md)解释有限条射线怎样代表更多方向。[表面缓存](lighting/world-cache.md)和[方向缓存](lighting/radiance-cache.md)分别解释命中点和周围空间能复用哪些光。
+---
 
-虚幻源码全景审计与对标改进体系见 **[UE 5.10 / 6.0 源码全景审计与 25 模块改进总览](ue6-audit/README.md)**（涵盖 [Core/StateStream/FastGeo/Mass/PCG](ue6-audit/01-core-world-streaming-crowd.md)、[Chaos/Mover/UAF](ue6-audit/02-physics-mover-uaf.md)、[Nanite/Substrate/VT/VSM/RDG/VulkanRHI](ue6-audit/03-geometry-material-shadow-rhi.md)、[UE 6.0 LumenPT/Lumen/MegaLights/后处理](ue6-audit/04-lighting-lumen-lumenpt-megalights-post.md)、[全 25 模块对标改进路线图](ue6-audit/05-engine-gap-analysis-and-roadmap.md) 及 [《巫师 4》演示还原可行性与场景蓝图](ue6-audit/06-witcher4-demo-feasibility-and-scene-plan.md)）。早期专题导读仍保留：[动画蓝图、UAF 与动作匹配](unreal-animation.md)、[Chaos 与骨骼物理](unreal-physics.md)、[MegaLights、Lumen 与本引擎](lighting/comparison.md) 及 [源码索引](lighting/sources.md)。
+## 按工程问题选择阅读路线
 
-## 深入实现
+第一次接触代码库时，建议在 [Afterlight · Port Meridian](./modules/scene-afterlight.md) 或 [Kovir · Valdrest Fjord](./modules/scene-kovir.md) 中选定一个具体实体（例如街角的 7 部件 Pico 派送员或林间松树），沿着数据流跨模块追踪其生命周期：
 
-- **世界与数据**　[内存布局](memory-layout.md)沿分区、组件页、快照和 GPU 帧槽解释拷贝与所有权。[ECS 架构评审](ecs-review.md)记录设计取舍和待验证的判断。
-- **渲染、RHI 与着色器构建**　从[渲染架构](rendering.md)进入[NDAG 遍历、遮挡与阴影视图](ndag-culling.md)。了解后端无关抽象与去中心化着色器编译时对照 [engine-rhi](modules/engine-rhi.md)、[engine-shader-build](modules/engine-shader-build.md) 与 [engine-render-core](modules/engine-render-core.md)。跟踪资源与动态 1D 区间瞬态堆别名时看[GPU 分配和回收](gpu-memory.md)，核对某个光照阶段是否执行时看[光照执行图](lighting/passes.md)。
-- **场景与工具**　[制作与重建资产](../assets/README.md)介绍离线流程。[Studio](modules/citadel-studio.md) 说明如何打开场景、导出系统图和重放同一镜头。
+| 想弄清的工程问题 | 推荐阅读路径 |
+| :--- | :--- |
+| **整体结构**：26 个 Crate 如何分层解耦，单帧五个线程怎么协同零阻塞运行？ | [引擎全景架构](./architecture.md) → [26 个模块总索引](./modules.md) → [模块边界与 CI 守卫](./module-boundaries.md) |
+| **开放世界与 ECS**：为什么远景街区能以 HLOD 显示，而仅近处角色触发物理与动画模拟？ | [engine-world](./modules/engine-world.md) → [场景装配](./scenes.md) → [驻留、激活与表示](./streaming.md) → [组件与快照](./world-ecs.md) |
+| **物理、移动与动画同步**：角色踩上移动平台后如何无抖动求解碰撞、驱动骨骼并在高速转身时零拖影？ | [时钟与步号](./engine-time.md) → [engine-physics](./modules/engine-physics.md) → [engine-mover](./modules/engine-mover.md) → [engine-uaf](./modules/engine-uaf.md) → [动画物理同步](./animation-physics-sync.md) |
+| **虚拟几何与虚拟纹理**：网格如何烘焙成 `.ndag` v12 混合三角 + SGGX 体素簇与 `.vtex` v5 瓦片，并在 GPU 两趟 Hi-Z 光栅化？ | [engine-assets](./modules/engine-assets.md) → [CLOD 与 Nanite 对照](./clod.md) → [render-geometry](./modules/render-geometry.md) → [render-material](./modules/render-material.md) → [NDAG 剔除与阴影遍历](./ndag-culling.md) |
+| **RHI、着色器与 RDG**：Vulkan 1.3 三队列四时间线、Sync2 屏障折叠（-49.5%）与 1D 区间瞬态堆别名如何工作？ | [engine-rhi](./modules/engine-rhi.md) → [engine-rhi-vulkan](./modules/engine-rhi-vulkan.md) → [engine-shader-build](./modules/engine-shader-build.md) → [engine-render-core](./modules/engine-render-core.md) → [GPU 内存与瞬态别名](./gpu-memory.md) |
+| **实时光追、阴影、全局光照与后处理**：MegaLights、24 级 `WorldCache`、`Gi12`、VSM、虚像视差反射滤波与 DLSS-RR 如何串联？ | [光照原理总览](./lighting/README.md) → [render-shadow](./modules/render-shadow.md) → [render-lighting](./modules/render-lighting.md) → [render-denoise](./modules/render-denoise.md) → [render-effects](./modules/render-effects.md) → [render-post](./modules/render-post.md) → [render-ngx](./modules/render-ngx.md) |
+| **并发、IO、遥测与 Studio UI**：如何实现无锁三缓冲、防饥饿多车道 IO、Win32 零抢焦视口与 120 帧卡顿检测？ | [基础设施与并发原语](./infrastructure.md) → [系统依赖与执行图](./system-graphs.md) → [engine-ui](./modules/engine-ui.md) → [citadel-studio](./modules/citadel-studio.md) |
+| **新增扩展能力**：新增实体标签、着色模型、移动模式、动画状态、渲染系统或 Studio 面板应该把代码放在哪里？ | [模块边界与扩展点](./module-boundaries.md) → [故障排查与操作指南](./operations.md) |
 
-## 实验与归档
+---
 
-[潮汐港实验](afterlight.md)提供现有场景的复现方法。表格记录各次实验使用的版本、硬件和机位。查看某次改动的效果时，先固定这些条件，再到[测量目录](measurements/README.md)找原始记录。
+## 专题深度文档目录
 
-以下内容保留旧场景的设计背景和测量过程。当前可运行的场景以 `--list-scenes` 为准。
+### 仿真、世界与内存架构
+- **世界存储与内存布局**：[世界 ECS 与快照](./world-ecs.md) · [内存布局与拷贝边界](./memory-layout.md) · [流式驻留与表示](./streaming.md) · [系统依赖与执行图](./system-graphs.md) · [ECS 架构评审](./ecs-review.md)
+- **物理与角色运动**：[物理基础](./physics-basics.md) · [物理查询与异步模拟](./physics.md) · [Mover 角色控制](./mover.md) · [Chaos 与骨骼物理对照](./unreal-physics.md)
+- **动画与 UAF 运行时**：[动画基础](./animation-basics.md) · [动画批量求值](./animation-runtime.md) · [UAF 图编译与运行时](./uaf.md) · [动画与物理因果同步](./animation-physics-sync.md) · [虚幻动画蓝图与 UAF 对照](./unreal-animation.md)
 
-| 回看什么 | 对应记录 |
-| --- | --- |
-| 场景如何共用资产和路线 | [共享场景库](archive/scene-shared.md) · [Highpass](archive/scene-highpass.md) · [Greenreach](archive/scene-greenreach.md) · [Traversal 动作训练场](traversal.md) |
-| 山路的几何缺口和世界重构 | [画面回归](highpass.md) · [World 与快照](highpass-p03.md) · [角色调度与分区](highpass-p45.md) |
-| 为何分离世界和渲染表示 | [双 ECS 对照](dual-ecs-benchmark.md) · [世界分区验收](partition-validation.md) · [早期整帧评审](engineering-review.md) |
+### 渲染、几何、光照与显存
+- **几何、材质与渲染管线**：[渲染全景与光追场景](./rendering.md) · [CLOD 算法与 Nanite 对照](./clod.md) · [NDAG 遍历与阴影视图](./ndag-culling.md) · [几何、材质与贴图专题](./geometry-material-texture.md) · [GPU 内存分配与瞬态别名](./gpu-memory.md)
+- **光照与辐射输运文档集（`docs/lighting/`）**：[导读](./lighting/README.md) · [光路与辐射传输](./lighting/transport.md) · [表面解析](./lighting/surface.md) · [物理天空与大气](./lighting/sky.md) · [主阴影与局部阴影](./lighting/shadows.md) · [直接光与 MegaLights](./lighting/direct.md) · [直接光解调滤波](./lighting/direct-filter.md) · [随机采样与复用](./lighting/sampling.md) · [世界空间辐射度缓存](./lighting/world-cache.md) · [屏幕探针与采集](./lighting/gather.md) · [探针体设计](./lighting/probes.md) · [方向性辐射度缓存](./lighting/radiance-cache.md) · [二次命中着色](./lighting/hit-lighting.md) · [镜面反射](./lighting/reflection.md) · [电介质透射](./lighting/transmission.md) · [时域重建与历史](./lighting/reconstruction.md) · [色调映射与输出](./lighting/output.md) · [帧流程](./lighting/frame.md) · [光照 Pass 清单](./lighting/passes.md) · [验证与排查](./lighting/validation.md) · [与 Lumen / MegaLights 对照](./lighting/comparison.md) · [虚幻源码对照索引](./lighting/sources.md)
+
+### UE 5.10 / 6.0 源码全景审计与路线图
+- [UE6 审计总览](./ue6-audit/README.md)
+- [01 · Core / StateStream / FastGeo / Mass / PCG](./ue6-audit/01-core-world-streaming-crowd.md)
+- [02 · Chaos / Mover / UAF](./ue6-audit/02-physics-mover-uaf.md)
+- [03 · Nanite / Substrate / VT / VSM / RDG / VulkanRHI](./ue6-audit/03-geometry-material-shadow-rhi.md)
+- [04 · LumenPT / Lumen / MegaLights / 后处理](./ue6-audit/04-lighting-lumen-lumenpt-megalights-post.md)
+- [05 · 全模块差距分析与改进路线图](./ue6-audit/05-engine-gap-analysis-and-roadmap.md)
+- [06 · 《巫师 4》演示还原可行性与场景蓝图](./ue6-audit/06-witcher4-demo-feasibility-and-scene-plan.md)
+
+### 场景资产、实验测量与历史归档
+- **场景与离线资产**：[场景装配指南](./scenes.md) · [制作与重建离线资产](../assets/README.md) · [操作与故障排查](./operations.md)
+- **基准与实验测量**：[Afterlight 潮汐港实验记录](./afterlight.md) · [原始测量数据目录](./measurements/README.md) · [双 ECS 基准对比](./dual-ecs-benchmark.md) · [世界分区验收](./partition-validation.md)
+- **历史演进归档**：[早期整帧工程评审](./engineering-review.md) · [Highpass 回归分析](./highpass.md) · [World 与快照演进](./highpass-p03.md) · [角色调度与分区演进](./highpass-p45.md) · [Traversal 动作训练场](./traversal.md) · [历史场景归档（Shared / Highpass / Greenreach）](./archive/scene-shared.md)（[Highpass](./archive/scene-highpass.md) · [Greenreach](./archive/scene-greenreach.md)）

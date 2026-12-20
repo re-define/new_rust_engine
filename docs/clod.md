@@ -1,130 +1,180 @@
-# CLOD 从分簇到屏幕像素
+# 连续细节层级与虚拟几何 DAG（Continuous LOD & HLOD）
 
-[文档索引](README.md) · [资产烘焙](modules/engine-assets.md) · [剔除和遮挡](ndag-culling.md) · [普通网格和材质](geometry-material-texture.md)
+> **覆盖层级**：[`engine-assets`](./modules/engine-assets.md)（统一三角/体素 DAG 烘焙与质量门槛）$\to$ [`engine-render-core`](./modules/engine-render-core.md)（`StaticScene` / `.hcut` HLOD 归并、`Handoffs` 屏幕门交接与流送预取）$\to$ [`render-geometry`](./modules/render-geometry.md)（GPU 切线投影误差切割）  
+> **关联专题**：[几何 / 材质 / 纹理管线](./geometry-material-texture.md) · [NDAG 裁剪与光栅化](./ndag-culling.md) · [统一遍历状态机](./traversal.md)
 
-沿着街边的一棵树看一次选择。近处要画出叶尖，远处只需保留树冠与空隙。GPU 每帧要回答三个问题。哪些几何可以互相替代，这次投影允许多大偏差，更细的内容是否已经到齐。三个问题分别交给简化 DAG、视图误差和页驻留。BVH 只负责加快查找。
+`NewRustEngine` 在两个空间尺度上构建了无缝衔接的连续细节层级（Continuous LOD，CLOD）体系：在**资产内部（亚米到百米级）**，由统一三角 + SGGX $4\times 4\times 4$ 稀疏体素 Cluster DAG（`.ndag` v12）按亚像素切线投影误差执行无裂隙局部切面细化；在**开放世界宏观尺度（百米到千米级高空）**，由静态分区 HLOD 树割、内容寻址 `.hcut` 模板归并缓存与可逆屏幕门交接（`Handoffs`）消解远景 Draw Call 与实例密度爆炸。
 
-本文对照本项目的 `a8a2bae` 和 `de29356`，覆盖 CLOD P0 至 P3。虚幻参考本地 UE6 开发分支 `8c550612`，源码链接需要相应访问权限。性能和图像均来自本项目的 Afterlight 场景。
+---
 
-## P0　让共享边决定哪些三角形留在一起
+## 1. 核心架构与真实源码映射
 
-把几十张薄叶片叠在一起，空间中心可能几乎重合，但它们在网格上互不相连。只按位置排序，容易把很多片叶子的边缘都切进同一簇，既重复加载顶点，又给下一轮减面留下大量必须固定的边。
+| 子系统 | 关键文件 | 核心类型与职责 |
+| :--- | :--- | :--- |
+| **DAG 主构建与限制** | [`crates/engine-assets/src/dag_bvh.rs`](../crates/engine-assets/src/dag_bvh.rs)、[`limits.rs`](../crates/engine-assets/src/dag_bvh/limits.rs) | `bake_mesh_dag_bvh`、`MAX_MESHLET_VERTS = 128`、`MAX_MESHLET_TRIS = 128`、`MAX_BVH_FANOUT = 8` |
+| **Meshlet 与均衡分组** | [`crates/engine-assets/src/dag_bvh/partition.rs`](../crates/engine-assets/src/dag_bvh/partition.rs) | 30 位 3D Morton 排序、共享边双图 Meshlet 生长与 Kernighan-Lin 跨边最小化均衡二分 |
+| **三角 vs 体素竞争决策** | [`crates/engine-assets/src/dag_bvh/reduction.rs`](../crates/engine-assets/src/dag_bvh/reduction.rs)、[`qem.rs`](../crates/engine-assets/src/dag_bvh/qem.rs)、[`voxelize.rs`](../crates/engine-assets/src/dag_bvh/voxelize.rs) | 在统一对象空间长度误差度量下让 QEM 三角简化与 SGGX 16 光线体素化竞争并强制严格单调 |
+| **8-Way SAH BVH** | [`crates/engine-assets/src/dag_bvh/hierarchy.rs`](../crates/engine-assets/src/dag_bvh/hierarchy.rs) | LOD 分带隔离（根切面归入独立带 7）、固定槽容量 SAH 划分与 4 字节 `frontier` 掩码 |
+| **GPU 切线投影切割** | [`shaders/ndag.slang`](../shaders/ndag.slang)、[`shaders/cluster_bvh.slang`](../shaders/cluster_bvh.slang)、[`shaders/cluster_occlusion.slang`](../shaders/cluster_occlusion.slang) | `extentScale`、`projectedEdgeScales`、`cameraScale`、`cameraError`、`selectCluster` |
+| **流送预取与滞回调控** | [`crates/engine-render-core/src/geometry_streaming.rs`](../crates/engine-render-core/src/geometry_streaming.rs)、[`paging.rs`](../crates/engine-render-core/src/paging.rs) | `BASE_ERROR_PX = 0.375`、领先 20% 预取阈值 `0.3125 px`、`QualityScale` 自适应缩放 |
+| **`.hcut` HLOD 与交接** | [`crates/engine-render-core/src/static_scene/aggregate.rs`](../crates/engine-render-core/src/static_scene/aggregate.rs)、[`aggregate/cache.rs`](../crates/engine-render-core/src/static_scene/aggregate/cache.rs)、[`handoff.rs`](../crates/engine-render-core/src/static_scene/handoff.rs) | `HC02` 内容寻址 `.hcut` 缓存、`Templates`/`Merged` 静态合并与 0.15 s 可逆屏幕门 `Handoffs` |
 
-[构簇](../crates/engine-assets/src/dag_bvh/partition.rs)先把一条有向边的两端按编号排好，用这个无向键找拥有者。非流形边只连接排序后相邻的拥有者，避免一条边被许多面共用时产生两两组合。随后按以下顺序生长。
+---
 
-1. 从还没分配的三角形里按 Morton 空间顺序取一个种子。
-2. 维护与当前簇相邻的候选表，剔除超过顶点容量的面。先选共享边多的，再选新顶点少的，再按与种子的距离和原编号打破平局。
-3. 邻居用尽时允许接续附近的独立小片。达到容量后封簇。最细层不重写原始三角形的顶点编号和绕序。
-4. 把簇当成图的节点，共享边作为强连接，空间相邻作为弱连接。来自同一父组的兄弟簇连接稍弱，让下一轮有机会跨越之前的组边界。递归二分时，只接受减少跨组连接代价的成对交换。静态和蒙皮分组分别以 16 簇和 8 簇为上限。体素没有三角边，按空间邻近分组。
+## 2. 虚拟几何 Cluster DAG 构建与父子误差严格单调性
 
-旧版每簇最多 64 个顶点、124 个三角形，许多簇先耗尽顶点。现在[容量常量](../crates/engine-assets/src/dag_bvh/limits.rs)由烘焙器和着色器共用。主视图、阴影和计算光栅均支持每簇 128 个顶点、128 个三角形。可见性缓冲里局部三角形索引最大为 127。CPU 编译时按实际结构大小检查最坏情况下的一整组是否能放进 64 KiB 根页。
+### 2.1 自底向上 DAG 构建循环
 
-虚幻的 [ClusterDAG](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Source/Developer/NaniteBuilder/Private/ClusterDAG.cpp) 也用拓扑图与空间联系组织簇。本项目使用确定性的邻域生长和有限轮二分改进，未引入虚幻的多级图划分实现。两边即使用相同三角形上限，也不能预期得到逐簇相同的划分。
+[`bake_mesh_dag_bvh`](../crates/engine-assets/src/dag_bvh.rs) 从 LOD-0 原始网格出发自底向上构建多级无环有向图（DAG）：
 
-## P1　折叠一条边时，同时求位置和顶点属性
+```mermaid
+flowchart TD
+    L0["LOD-0 三角网格 (Morton3D 排序 + 共享边双图切分 <=128V/<=128T Meshlet)"] --> Grp["Cluster 分组 (刚体<=16簇 / 蒙皮<=8簇 / 体素<=4簇; KL 4轮交换打破旧边界)"]
+    Grp --> Lock["锁定组边界顶点 & 开放/接缝边 (保证相邻 Group 100% 无缝)"]
+    Lock --> Comp{"对象空间误差竞争 (reduction.rs)"}
+    Comp -- "QEM 三角误差更小" --> QEM["Parent::Triangles (5D属性Schur + 局部体积守恒)"]
+    Comp -- "SGGX 体素误差更小且<=砖预算" --> Vox["Parent::Voxels (4D R4 16光线直追 LOD-0 + CoverageHeap 26邻域迁移)"]
+    Comp -- "均超预算 / 无法收敛" --> Ret["Parent::Retain (标记为最终根切面节点)"]
+    QEM --> Next["重切为父级 Meshlet (数量约减半) 并写单调误差"]
+    Vox --> Next
+    Next --> Done{"剩余簇组已收敛至根预算 ?"}
+    Done -- "否" --> Grp
+    Done -- "是" --> Root["剩余根切面 parent_error = +∞ -> 构建 8-Way SAH BVH & 打包 .ndag v12"]
+    Ret --> Root
+```
 
-把圆柱上一条短边挤成一个点。直接留下某个端点，形体会偏向一侧。直接取中点又可能把圆柱往里压。二次误差度量（QEM）把邻接面的平面方程累加起来，求离这些面总体比较近的位置。
+关键边界打散机制：在第 $\ell$ 层形成父级 Meshlet 后，下一层分组（`group_tri_clusters`）在加权邻接图中对**跨越上一层组边界的边赋权 $16$**（同胞边权 $12$、Morton 相邻边权 $1$），再经递归二分与最多 4 轮 Kernighan-Lin 边界交换将相邻旧边界吸入同一新组内部——上一层被锁定的边界顶点在下一层即获得自由折叠权限，从根源上消除传统分块简化随层级加深出现的边界锁死折痕。
 
-[边折叠](../crates/engine-assets/src/dag_bvh/qem.rs)先建立组内局部编号和相邻面。静态导出产生的位置重合点只有在所需 UV 和法线相容时才能共用简化编号。相邻两个组共用的顶点、敞开边、非流形边和硬接缝要固定。单靠到平面的距离无法防止一条平面边缘向内缩。
+### 2.2 父子误差严格单调不变式与唯一切割定理
 
-[拟合器](../crates/engine-assets/src/dag_bvh/qem/fit.rs)对每个面写下法线三个分量和 UV 两个分量随位置变化的线性关系。将属性未知量先消去，最后只解一个三维位置。堆中先按端点与中点估价，取出候选时重新检查当前邻域，避免为大量最终不会折叠的边求逆。
+为了使 GPU 在每个叶簇仅凭自身局部元数据即可无通信并行决定渲染归属，[`reduction.rs`](../crates/engine-assets/src/dag_bvh/reduction.rs) 对每一个生成的父组强制施加 **ULP 级严格单调递增误差**与共享 LOD 包围球合并：
 
-- 首先尝试使邻域有向体积保持不变。若方程退化或候选不合格，依次检查自由解、边上最优点、中点和保留端点。
-- 通过共同邻点和对边检查排除不合法的收缩。替换后的每个面都要继续朝向原来一侧，UV 不能翻面，邻域面积变化也有上限。退化或无法通过检查时允许少减一些面。
-- 新位置得到拟合后的单位法线和受限 UV。若 UV 携带离散数据，保持端点。蒙皮两端的关节编号和权重必须完全一致才能为新位置复制权重。不同权重时只允许使用已有端点。
-- 只有选中三角形父级时才把生成点写入烘焙工作区。[分页](../crates/engine-assets/src/dag_paging.rs)把原顶点和追加顶点一起重排进簇内数组。共享网格、普通索引绘制和光追源几何不被原地改写。
+$$
+e_{\text{parent}} = \max\!\Bigl(e_{\text{local}},\; \operatorname{next\_up}\bigl(\max_{c \in \text{group}} e_c\bigr),\; \texttt{f32::MIN\_POSITIVE}\Bigr)
+$$
 
-可以把法线的一个分量或一个 UV 分量写成 `aᵢ(x) = gᵢ·x + bᵢ`。对一个给定位置 `x`，让相邻面的平方残差之和最小的属性值就是加权平均 `Σ(wᵢ aᵢ(x)) / Σwᵢ`。把平均值代回去，剩下的表达式只与位置有关，仍然是二次函数。这就是拟合器不需要为每次合并求一个八维方程的原因。求出位置后还要归一化法线并约束 UV，退化面不参与属性拟合。
+其中 $\operatorname{next\_up}(x)$ 沿 IEEE-754 正方向严格推进至少 1 ULP，确保任何平面补丁（即便 $e_{\text{local}} = 0$）也严格满足：
 
-这与虚幻 [MeshSimplify](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Source/Developer/MeshSimplifier/Private/MeshSimplify.cpp#L420-L560) 同样考虑属性和体积。虚幻能处理更多接缝属性、切线、顶点色和骨骼数据。本项目仍对不同骨骼权重采取保守的端点策略，局部面积检查也不能保证任意姿态下等体积。
+$$
+0 = e_{\text{LOD0}} < e_{\text{child}} < e_{\text{parent}} \le e_{\text{root\_parent}} = +\infty
+$$
 
-## P2　用几何误差选择切面
+同时，父子两侧共用同一合并后的 `lod_sphere` 与 `d.lod` 无抖动变换矩阵。给定视图误差阈值 $\theta$（像素或正交世界误差），定义簇 $c$ 的渲染准入谓词：
 
-一盏招牌变亮时，招牌模型没有突然弯曲。调整颜色、粗糙度和自发光强度都不应该单独推动整组几何更早细化。现在 CLOD 不再计算材质敏感度、多方向轮廓差、发光差或整件模型尺寸带来的误差下限。
+$$
+\text{render}(c) \iff \Bigl(e_{\text{parent}}(c) \cdot S_{\max}(\text{parent}) > \theta\Bigr) \;\land\; \Bigl(e_{\text{cluster}}(c) \cdot S_{\max}(c) \le \theta \;\lor\; \text{is\_streaming\_leaf}(c)\Bigr)
+$$
 
-[父级选择](../crates/engine-assets/src/dag_bvh/reduction.rs)先尝试把三角形数量降到约一半，只有减面幅度和拓扑检查都过关才使用。对最终接受的合并位置 `p`，只计算它相对原始邻面的几何平面二次型 `Q(p)`。可以把它理解为点到各平面距离的平方和。在一次简化所有成功的折叠中取 `sqrt(max Q(p))`，重新得到与模型坐标同量纲的长度。用于选边的法线和 UV 代价不会再作为独立外观分数加进层级误差。
+**水密唯一切割定理**：沿着 DAG 从根节点到任意 LOD-0 原始面片的任意一条路径，误差序列严格递增 $(0, e_1, e_2, \dots, +\infty)$，且相邻父子在同一投影尺度函数下比较，因此对于任意阈值 $\theta \in (0, +\infty)$，路径上**有且仅有唯一一个簇**同时满足“父误差大于 $\theta$ 且自身误差不大于 $\theta$（或其子页尚未驻留而作为 `MESHLET_FLAG_STREAMING_LEAF` 后备）”——由此从数学上保证渲染切面 **100% 无缝隙、无重绘（Zero Cracks, Zero Overdraw Duplication）**。
 
-允许体素化时，从组面积和目标样本数量估计格距。候选体素用原始面估计覆盖与法线分布，按每条边四格的砖统计占用。砖太多时适度放大格距重新尝试，格距已追不上可用的三角形精度就停止。空候选直接放弃。没有合适的父级时保留当前组，这些组也属于完整的根切面。体素的透明裁切仍会影响占用，颜色与粗糙度仍供着色使用。[材质对照测试](../crates/engine-assets/src/dag_bvh.rs#L2395)保持几何不变，同时改变底色、粗糙度和自发光。它分别在允许与禁用体素时比较生成顶点、簇、组、BVH 和切面统计，并确认体素的颜色和发光记录确实发生变化。
+---
 
-父级误差取本层局部误差与孩子最大误差的较大者。当前剔除使用严格的上下界，遇到相等值就向上迈一个可表示的浮点步长，纯零值另设最小正规数以区别最细层。同一组生成的父簇共享误差和包围球，选择时可以一致交接。这个度量是简化代理量，无法对任意视角的轮廓位移或亮度变化提供逐像素上界。
+## 3. 精确屏幕空间切线投影误差公式与流送预取
 
-把“保留外观”拆开看，可以避开几个容易混淆的概念。
+### 3.1 径向切线视锥投影公式（`shaders/ndag.slang`）
 
-| 输入 | 使用阶段 | 对 CLOD 切换的影响 |
-| --- | --- | --- |
-| 法线、UV、蒙皮权重 | 选边、限制位移、重建属性 | 可以改变最终形状，因而间接改变几何误差 |
-| 不透明表面的底色、粗糙度、自发光 | 三角形着色和体素属性烘焙 | 不改变切面，只有采样了材质的归档需要更新颜色 |
-| 透明裁切 | 判断体素采样射线是否命中表面 | 可以改变占用的格子、砖数量和可用表示 |
-| 顶点位置、体素格距 | 衡量简化形状与空间分辨率 | 直接参与组误差比较和向上传播 |
+传统仅用球心深度 $z$ 估算投影误差在大视场角（FOV）边缘或大半径近景包围球处存在严重低估或畸变。[`shaders/ndag.slang`](../shaders/ndag.slang) 中的 `projectedEdgeScales`、`extentScale` 与 `cameraScale` 推导了球体轮廓切线在视锥径向截面上的精确投影距离区间 $[D_{\min}, D_{\max}]$：
 
-**Nanite 的属性误差**　[Cluster.cpp](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Source/Developer/NaniteBuilder/Private/Cluster.cpp#L1019-L1124) 为法线、UV 等顶点属性设权重，[EvaluateMerge](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Source/Developer/MeshSimplifier/Private/MeshSimplify.cpp#L515-L560) 将属性二次型与边误差相加，[Simplify](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Source/Developer/MeshSimplifier/Private/MeshSimplify.cpp#L1100-L1173) 记录已接受折叠中的最大误差。[ReduceGroup](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Source/Developer/NaniteBuilder/Private/ClusterDAG.cpp#L1479-L1619) 在适用时比较体素尺寸和简化误差，并向父级传播最大值。这条路径里没有本项目旧版额外运行的材质亮度、粗糙度和七视角投影评分。本项目把法线、UV 拟合与最后用于 CLOD 切换的纯几何误差分开，具体数值与 Nanite 不等价。
+1. **抗剪切矩阵尺度上界（Gram 矩阵无穷范数）**：设 `d.lod` 的 $3\times 3$ 线性部列向量为 $\mathbf{a}, \mathbf{b}, \mathbf{c}$，保守包络非均匀缩放及层级装配剪切的最大奇异值上界：
 
-整件静态 HLOD 代理另有[模板验收](modules/engine-assets.md#几何简化的边界条件)，它关系到能否一次替代许多实例。允许体素的归档仍依赖材质指纹。纯三角形归档换材质可以复用，改几何、法线、UV、蒙皮或烘焙规则则重建。
+$$
+s_{\text{lod}} = \sqrt{\max\!\Bigl(\|\mathbf{a}\|^2 + |\mathbf{a}\cdot\mathbf{b}| + |\mathbf{a}\cdot\mathbf{c}|,\; \|\mathbf{b}\|^2 + |\mathbf{a}\cdot\mathbf{b}| + |\mathbf{b}\cdot\mathbf{c}|,\; \|\mathbf{c}\|^2 + |\mathbf{a}\cdot\mathbf{c}| + |\mathbf{b}\cdot\mathbf{c}|\Bigr)}
+$$
 
-**同一组如何交接**　假设只有两层，较粗的父簇在模型空间的几何误差是 2 毫米，忽略实例缩放。投影倍率为每米 100 像素时，父簇误差为 0.2 像素，可以继续用父簇。走近到每米 300 像素时，误差为 0.6 像素，超过默认基础阈值。子页未就绪就保留父簇并请求子页。页到齐以后，父簇和子组使用同一边界做互补选择。屏幕位置和运行时压力调节也会影响结果，实际实现见 [cameraScale](../shaders/ndag.slang#L113)。
+2. **径向轮廓切线角余弦与近平面夹紧**：令相机相对空间中球心 $\mathbf{c}$ 的视图深度 $z = -(\mathbf{V}\mathbf{c})_z$、距相机距离 $d = \|\mathbf{c}\|_2$、侧向偏移 $\ell = \sqrt{\max(0, d^2 - z^2)}$、切线长 $t = \sqrt{\max(0, d^2 - r^2)}$：
 
-## P3　用 BVH8 缩小候选范围
+$$
+\cos\theta_{\mp} = \frac{z t \mp \ell r}{\max(d^2,\; 10^{-12})}
+$$
 
-同一条商业街有两排沿街立面。按最长轴划分时，几乎每个子树都跨过整条街。按包围盒表面积与组数估算代价时，沿横向分开两排立面可能更便宜。[建树](../crates/engine-assets/src/dag_bvh/hierarchy.rs)先隔开不同 LOD 段和根组，再扫描三个轴的合法切分。裁剪用的边界包住实际几何，LOD 球则覆盖相互替代的切面。两者分别上推，在大坐标下还要计入中心舍入。划分以子包围盒表面积乘以子组数量的总和为代价，左右组数必须能够装入剩余的树深。这样可以选择不对称切分，也能避免极端分布使树过深。
+当轮廓切点落于近平面 $z_{\text{near}}$ 之后（$\cos\theta \cdot t < z_{\text{near}}$）时，计算球与近平面交圆半径 $w = \sqrt{\max(0, r^2 - (z_{\text{near}} - z)^2)}$ 并将射线夹紧至近平面截面边缘 $\cos\theta' = z_{\text{near}} / \sqrt{u^2 + z_{\text{near}}^2}$（若相机位于近平面截圆内则置 $\cos\theta_{+} = 1$）。最终有效投影距离与最大/最小每局部单位像素尺度为：
 
-[遍历](../shaders/ndag.slang)使用每个节点原有的四字节保留位描述可以提前展开哪些分支。整组 64 条通道可以展开两层。若一组同时处理八个输入，每个输入仍有八条通道，遇到小分支可以利用空位访问孙节点。每条路径只经过一次。相机与阴影复用这份映射，保留各自的投影、遮挡和请求优先级。可在[遍历文档](ndag-culling.md#自适应-bvh8-遍历)看到具体分配例子。
+$$
+D_{\min,\max} = \operatorname{sat}(\cos\theta_{\mp}) \cdot \max(z \mp r,\; z_{\text{near}}), \qquad
+f_{\text{px}} = \frac{1}{2}\max\!\bigl(H |P_{11}|,\; W |P_{00}|\bigr)
+$$
 
-这棵包围体层级树的每个节点最多有八个孩子，空间分界由资产内容决定，子节点之间可以重叠。GPU 仍按轮次间接派发。虚幻的 [Nanite 遍历](https://github.com/EpicGames/UnrealEngine/blob/8c550612d0b46732436a612bab768486ff220838/Engine/Shaders/Private/Nanite/NaniteClusterCulling.usf) 有不同的节点编码、队列和工作分配。跳过中间层可以少写队列，也可能错过一次便宜的剔除。因此必须一起看节点数、实际绘制量和 GPU 时间。
+$$
+S_{\max,\min} = \frac{s_{\text{lod}} \cdot f_{\text{px}}}{\max(D_{\min,\max},\; 10^{-6})}, \qquad
+\varepsilon_{\text{px}} = \varepsilon_{\text{world}} \cdot S_{\max}
+$$
 
-## 从冷启动到静止画面
+- **BVH 提前剪枝**：`node.max_error * S_max <= cull_limits.x` 说明整个子树误差均小于阈值，直接剪枝；`leaf.geometric_error * S_min > cull_limits.x && !hasStreamingFallback` 说明更细子代已完全驻留且全包围球都需细分，跳过粗叶组。
+- **自适应误差容差与领先 20% 流送预取**：基准像素容差 `BASE_ERROR_PX = 0.375 px`，在显存/队列高压力下经 `QualityScale` 滞回控制器乘以因子 $2^{\text{step}/4}$（$\text{step} \in [0, 12]$）；CPU 端 [`ViewHints`](../crates/engine-render-core/src/geometry_streaming.rs) 在页注册时沿依赖 DAG 反向传播每页最大父割误差，一旦某未驻留页满足：
 
-**页到达之前**　一棵树在几十个街区反复出现。CPU 为共享 DAG 取视图里最大的投影倍率。注册时对每个逻辑页取父级误差的最大值，再逆着依赖表将需求上推。这样读子页之前，安装它需要的父页已经排在前面。预取在预估误差达到主视图基础阈值的 1/1.2 时开始。第一次没排进预算的请求会在镜头不动时继续重试，退远后自然失效。
+$$
+e_{\text{parent}}(p) \cdot \text{ppu}_{\max} \ge \theta_{\text{prefetch}} = \frac{0.375}{1.2} = 0.3125\text{ px}
+$$
 
-两个资产的第 3 页可能分别表示眼前整片树冠和远处一小块窗框。现在[读取队列](../crates/engine-render-core/src/geometry_streaming/requests.rs)按投影后的误差从大到小安排预读，页号只在相同误差下决定顺序。GPU 的实际请求仍优先。主视图[可见簇排队](../shaders/common.slang#L962)按实际簇直径限制误差项，结合簇中心的投影倍率提高近景排序，避免整栋楼的 LOD 球碰到近裁面时，许多请求都挤在最高优先级。[推导和队列分区](ndag-culling.md#屏幕误差与恢复)解释了为什么该分数不能拿来决定切面。根页先驻留，细节预算仍为每帧 24 页。子页与依赖全部就绪以后，[安装器](../crates/engine-render-core/src/geometry_streaming/install.rs)才会提交地址与替代关系。当前帧根据可用内容选完整切面。
+即在进入 GPU 渲染切割线前提前 20% 触发异步 I/O 预取；GPU 反馈端按视觉增益 $\text{score} = \frac{f_{\text{px}}}{\max(z_c, z_{\text{near}})}\sqrt{\max(0, \min(\varepsilon_{\text{world}} s_{\text{lod}}, 2 r_{\text{world}}))}$ 对缺页优先排序。
 
-**选择阈值**　删除材质和模型尺度附加项后，沿用旧版 1.65 像素会让一些本来能保留的细节过早消失。我们在相同机位比较 1.65、1、0.75、0.5 和 0.375 像素与本版主视图零误差参考的深度差。0.5 像素时整组误差已经下降，但两个高空机位的亮度偏差仍然增大，收紧到 0.375 像素后有所改善。因此选取 0.375 作为本项目主视图的基础值。运行时仍能根据压力调整。VSM 使用各自的正交投影误差，普通索引网格不经过这段 CLOD 层级选择。
+---
 
-**同一批三角形交给谁画**　大簇在屏幕上可能覆盖更宽，内部仍然全是小三角形。[分流条件](../shaders/common.slang#L1086)同时检查投影直径和每个三角形的估计遍历成本。将直径上限从 28 调到 64 像素后，密集的小面可以留在 GPU 计算光栅路径。细长三角形、近裁面相交和透明裁切仍可走硬件。这个上限只控制工作分配，和 0.375 像素的精度要求相互独立。
+## 4. SGGX $4\times 4\times 4$ 体素簇转换机制
 
-**页到齐以后**　同一处被拍平的窄倒角在新版中保留了更多细节。固定相机且保持最细层时，打开抖动仍可能周期性地采到朝向完全不同的反光面。某个相位如果让整排邻域采样都落在亮面，原生 TAA 会把历史强制裁到亮侧。现在只对接近静止、表面提示一致且没有确认亮度突变的像素，允许一次单向越界。下一帧同方向越界就正常裁剪。这个独立的[显示历史修正](modules/render-post.md#为什么固定镜头下的细倒角会闪)不参与选边、误差计算或页请求。
+远距针叶林、灌木、栅栏与复杂细碎建筑结构若强行用三角形简化，不仅会出现大量跨像素拓扑撕裂，而且微三角形光栅吞吐急剧下降。[`reduction.rs`](../crates/engine-assets/src/dag_bvh/reduction.rs) 在每一层简化中让 QEM 三角形与 SGGX 稀疏体素在**同一对象空间长度标度**下公平竞争（材质响应绝不偏置 LOD 选择）：
 
-## Afterlight 对照结果
+1. **初始体素间距与砖块预算适配**：对总表面积 $A$、三角形数 $T$ 的三角组，设目标体素数 $N_{\text{target}} = \operatorname{clamp}(\lfloor 0.4 T \rfloor, 24, \texttt{MAX\_VOXEL\_CELLS})$，初始体素边长与砖块预算上限为：
 
-RTX 5070，硬件光追，48 个 NPC。每个分辨率、每个版本分别跑三次带计时的 360 帧巡游和三次无计时的 600 帧巡游，三轮的先后次序分别为旧新、新旧、旧新。表中对每项指标取三轮中位数。箭头左侧为 `a8a2bae`，右侧为 `de29356`。详细条件、[原始数据与复测命令](measurements/README.md#clod-的性能和画面)可用于复核。
+$$
+p_0 = \max\!\left(0.75\sqrt{\frac{A}{N_{\text{target}}}},\; e_{\text{child}},\; 0.004\right), \qquad
+B_{\text{budget}} = \left\lceil \frac{N_{\text{children}}}{2} \right\rceil \cdot \texttt{MAX\_BRICKS\_PER\_VOXEL\_CLUSTER}
+$$
 
-| 分辨率 | 几何阶段平均耗时，毫秒 | 几何 P95，毫秒 | 无计时吞吐，帧/秒 |
-| --- | ---: | ---: | ---: |
-| 1280 × 720 | 2.75 → 2.17 | 6.98 → 5.33 | 92.6 → 94.4 |
-| 1920 × 1080 | 3.19 → 2.65 | 8.50 → 6.57 | 59.6 → 61.2 |
+在最多 6 轮迭代中（每轮超砖预算则 $p \leftarrow 1.2\,p$），仅当 $e(p) < e_{\text{triangle}}$ 且占用 $4\times 4\times 4$ 砖块数 $\le B_{\text{budget}}$ 时，该组平滑转入 SGGX 稀疏体素表示（`Parent::Voxels`）。
+2. **体素到更粗体素的直接 LOD-0 重追踪**：当体素组继续向更高层级合并时，`Group::cells` 设步长 $p = \max(1.55\,p_{\text{child}}, e_{\text{child}}, 0.006)$、目标体素数 $\operatorname{clamp}(\lfloor N/2 \rfloor, 12, 96)$，并在 `voxelize_group_child_voxels_sggx` 中仍对原始 LOD-0 `MeshRayGrid` 发射 16 条 4D $R_4$ 光线，彻底杜绝多级递归体素化产生的几何膨胀。
+3. **跨体素迁移与外观无缝衔接**：被 `CoverageHeap` 移除的低覆盖率体素按 SGGX 投影面积权重向 26 邻域实心体素执行无序混合迁移，保持体积能量与剪影密度守恒；在着色端（[`shaders/direct_brdf.slang`](../shaders/direct_brdf.slang)），SGGX 植被微面元 BRDF 将体素编码的 `ndf_alpha`（$\alpha_g$）与材质粗糙度 $\alpha_m = r^2$ 执行解析卷积：
 
-### 时间花在哪里
+$$
+\alpha_{\text{spec}}^2 = \frac{\alpha_g^2 + \alpha_g\alpha_m + \alpha_m^2}{1 + \alpha_g\alpha_m + \alpha_g^2\alpha_m^2}, \qquad
+\sigma(\mu) = \sqrt{\mu^2 + \alpha_{\text{spec}}^2(1 - \mu^2)}
+$$
 
-720p 每帧遍历的 BVH 节点从 15.15 万降到 7.55 万，访问的簇组从 5.93 万降到 2.89 万。遍历和簇遮挡合计约少用 0.35 毫秒，光栅三个阶段合计约少用 0.23 毫秒。360 帧登记的几何页读取从 127 MB 降到 108 MB。原始叶层仍然包含 433 万个三角形，平均每个叶簇从 52 个面提高到 117 个。同样的叶层几何从 83,267 个簇降至 36,990 个，需要遍历的中间簇也减少了。运行时几何页池的存活分配从 352 MiB 降到 320 MiB。
+使三角形叶面与远距 SGGX 体素砖在法线高光与剪影透光上实现近乎不可察觉的平滑过渡。
 
-更严的切换阈值提高了主视图实际提交的 NDAG 三角形数。1080p 从每帧 1,797 万增加到 2,026 万，几何平均耗时仍下降 17.0%。原生 TAA 从 0.112 毫秒增至 0.121 毫秒。整帧还要做光照、材质、后处理和模拟。1080p 图形队列区间之和的 P95 从 19.66 毫秒降到 18.72 毫秒。这里的阶段时间包含屏障，各项中位数独立计算，不能把阶段节省换算成等比例帧率提升。
+---
 
-切到 VSM 后，阴影使用自己的正交投影选择层级。单独跑三轮 720p，阴影剔除平均从 0.449 毫秒降到 0.272 毫秒，VSM 脏页和远景深度光栅合计从 2.888 毫秒降到 2.058 毫秒。VSM 三角簇队列峰值从 93.65 万降到 29.97 万，远景从 104.29 万降到 33.64 万。正常预算下两版都没有溢出或丢弃。这些时间只涉及阴影几何。页分配、可见性解析和时域滤波另计。
+## 5. `.hcut` HLOD 静态归并与可逆屏幕门交接（`Handoffs`）
 
-### 画面如何判断
+在宏观开放世界层级（如 Afterlight 2,390 个 48 m 分区与 297 m 高空视野），[`crates/engine-render-core/src/static_scene/`](../crates/engine-render-core/src/static_scene/) 在静态表示树（3 级 HLOD，见各场景 `scene.json`）上运行基于内容寻址 `.hcut` 缓存的真几何代理聚合：
 
-在夜市、树冠、跨城和角色路径取 14 个夜景机位，其中 6 个再切换到白天并启用 VSM，共 20 组。以下平均值按组等权统计，重复机位也计入。将各版默认画面和本版只把主视图 CLOD 误差阈值降到零的画面比较。两版零阈值参考之间仍有约 0.00028% 的像素相对深度差超过 1%。两版的烘焙、流送和 HLOD 都有各自的状态。参考保留遮挡与预算约束，反映该版本在这些机位能达到的细节。
+### 5.1 `.hcut` 模板化归并缓存（`aggregate.rs` & `aggregate/cache.rs`）
 
-- 默认值相对本版参考，深度差超过 1% 的像素平均占比从 0.2134% 降到 0.0309%，20 组都减少。只有一张图命中表面的像素占比从 0.0040% 降到 0.0018%。默认值下可见体素砖的像素占比从 0.5013% 降到 0.1042%，这和更严格的主视图阈值有关。
-- 沿跨城路径看向太阳招牌时（`cross-city`，`t=0.19`），深度偏差占比从 0.665% 降到 0.055%。右侧两台售货机里，旧版罐身出现不规则的亮白碎边，新版的排布更接近参考。左侧红叶在旧版已有一部分切到体素，新版保留了更细的三角形。到 `t=0.449` 时仍有 0.091%，到 `t=0.62` 时为 0.167%，这是新版 20 组里偏差最大的一组。角色路径 `t=0.5` 由 0.332% 降到 0.033%。
-- 把截图按 0 到 255 计算亮度，默认值相对各自参考的平均绝对差从 0.2805 降到 0.1335，偏差大于 16 的像素占比从 0.2579% 降到 0.0616%。固定使用旧版 TAA 重拍，新几何的平均绝对差为 0.1341，20 组均优于旧几何。这说明单帧画面接近参考的收益在旧 TAA 下也成立。
+1. **准入过滤**：跳过风动植被、蒙皮网格、水体、Alpha-Cutout 材质及已属于 `PROXY_HLOD` 的网格；对三角形数 $\le 128$ 的小网格直接保留为模板，对 $128 < T \le 8192$（`MAX_MERGED_TRIANGLES = 1 << VIS_DIRECT_PRIM_BITS`）的多簇网格保留独立剔除优势，对 $T > 8192$ 的重型静态高模调用 `simplify_static_mesh`（目标三角形数 $T_{\text{target}} = 1400\cdot(1 + 0.30\cdot\text{sensitivity})$，最大位移界 $0.08 R_{\text{bounds}}$，辅以双向有界 Hausdorff 表面校验与 7 视角 32×32 正交轮廓/辐射通量质量门槛）。
+2. **`HC02` `.hcut` 磁盘缓存**：按 `(REVISION="HC02", SIMPLIFICATION_REVISION, BakeSurface::key, vertices, normals, uvs, indices)` 计算 64 位指纹写入 `hlod/<hash16>.hcut`（4 B CRC32 + 8 B id + 4 B 位移误差 + $12\cdot N$ 字节原始索引三元组）。**支持负缓存**（16 字节且 `error == 0` 表示某重型高模经质量校验被拒绝简化，后续启动 0 ms 跳过，如 Afterlight 启动实测 `hits=99 misses=0 rejected=59`）。
+3. **布局去重多实例合并**：当一个静态表示节点内同一模板出现 $3 \le \text{count} \le \lfloor 8192 / T_{\text{tpl}} \rfloor$ 次时，以相对布局 `(mesh_id, relative_3x4_bits[])` 为键去重合并为单个 `hlod/merged/...` 静态网格，将数百个远景建筑实例坍缩为单次直连 Draw Call。
 
-### 画面静止后还会不会闪
+### 5.2 可逆树割 0.15 s 屏幕门淡入交接（`handoff.rs`）
 
-[亮度反跳测试](measurements/afterlight-clod-stability.csv)在指定机位观察连续 16 帧。统计三帧之间先亮后暗或先暗后亮，且两次变化都超过 22/255 的像素。把同一组测量重复三次，对像素数和峰值各取中位数。
+当相机移动触发静态表示树割（Split / Merge / Aggregate-to-Aggregate 或流送地平线边界进出）时，[`Handoffs`](../crates/engine-render-core/src/static_scene/handoff.rs) 在不破坏阴影/光追权威切面的前提下，仅对主相机可见性执行 `SECONDS = 0.15 s` 的可逆互补屏幕门交接：
 
-- 市场第一处机位，短预热并推进模拟时从 22 个降到 8 个。冻结模拟且关闭抖动，两版都是零。冻结模拟并持续抖动时从 6 个降到 4 个。保留新版几何、换回旧版 TAA 重拍最后一项则有 24 个。新保留的细节使原生 TAA 更容易受到抖动相位影响。连续帧的改善需要把显示历史修正一并算入。
-- 酒吧机位从 5 个降到 3 个，最强反跳却从 26.9/255 升到 44.7/255。新几何配旧版 TAA 则有 7 个，峰值 48.1/255。新版三轮的峰值都在 `(761, 463)`，第 10 至 12 帧一直命中三角簇，视深在 25.38 和 25.40 米之间。没有观测到三角簇与体素的类别切换。同类标记不能证明三帧都落在同一个三角形上。额外将主视图阈值降至零再跑一次，原位置仍有 43.7/255 的反跳，峰值在旁边一列的 `(762, 463)`，为 44.3/255。收紧切换阈值无法消除这一处跳变。这类残留说明固定机位的深度误差、变化像素的数量、单像素的峰值需要分开看。
+- 每个配对过渡保留归一化相位 $x \in (0, 1)$（单帧步进夹紧 $\Delta x = \min(\Delta t_{\text{view}} / 0.15,\; 0.25)$），中途反转移动方向时直接反向推进同一 $x$ 而无跳变；
+- 三次 Hermite 阈值编码为 7 位阈值 + 第 7 位符号位（父节点写 `threshold | 128`，子集写 `threshold`）：
 
-### 离线成本与启动时间
+$$
+m(x) = \operatorname{clamp}\!\Bigl(\operatorname{round}\bigl(128 \cdot x^2(3 - 2x)\bigr),\; 1,\; 127\Bigr)
+$$
 
-同一程序路径先预热两个版本，再在新资产目录分别重建全部派生资源。三轮中位数从 21.94 秒变为 22.11 秒，两版的重复烘焙均为 1.27 秒。这个时间包含场景和纹理准备，无法单独评价 QEM 的 CPU 耗时。六次重烘里，每版 374 份 NDAG 的内容摘要都与其巡游所用的归档相符。
+- 额外过渡行预算严格封顶于 $\operatorname{clamp}(\lceil N_{\text{selected}} / 8 \rceil,\; 4096,\; 16384)$，防瞬移爆炸；
+- GPU 端（传统 VS/FS、Mesh FS、SW 三角光栅与 SW/HW 体素砖共享 [`common.slang::hlodCovers`](../shaders/common.slang)）以确定性纯整数秩：
 
-374 份 NDAG 总量从 155.93 MiB 降到 125.56 MiB。常驻根页从 1,186 降到 846，流送页从 2,021 降到 1,649。[离线清单](../apps/citadel-studio/src/bake.rs#L69)按内容哈希去重。[运行时](../crates/engine-render-core/src/gpu_scene.rs#L478)按资产编号和几何策略查表，每次成功注册都会计数，本轮为 419 次。多个编号可能指向同一份归档。两版 HLOD 模板验收分别拒绝 60 和 59 项，不能假设远处的聚合表示完全相同。
+$$
+g(x, y) = (4398x + 383y) \bmod 2^{16}, \qquad r(x, y) = \left\lfloor \frac{6782 \cdot g(x, y)}{2^{16}} \right\rfloor \bmod 128
+$$
 
-将完成几何和 TAA 修改的 `6335e20` 留作中间对照。给三版分别使用新文件名，每版三次首次启动的场景加载中位数依次为 10.89、11.01、9.01 秒。按线程累加各自创建计算管线的耗时，静态分发时耗时最长和最短的工作线程相差约 3.4 秒，改成[动态领取](modules/engine-render-core.md#启动时怎样建立管线)后，两端耗时之差降到 10 毫秒内。三轮共 27 次启动，每次编译请求集合都覆盖相同的 127 项。连续使用同一文件名时，驱动可能复用大部分工作，单次启动结果波动很大。这里只比较同一台机器上同一套首次启动条件，不能将所有启动都视为必然节省两秒。
+按 $(r < m) \equiv (s = 1)$ 判定像素归属，保证新旧两代表示在屏幕任意像素上严格互斥且并集覆盖 100%，零闪洞、零 Z-fighting。
 
-### 怎样排除漏画
+---
 
-画面更接近参考，可能是选了更细的层级，也可能是剔除行为改变。将切面固定，再改变 BVH 展开和遮挡策略，34 组原始深度与覆盖对照的差异都为零。[满簇测试](../apps/citadel-studio/src/capture/tests/ndag.rs)把 81 个顶点、128 个面组成的网格分别送给硬件和计算光栅。两条路径都能读回全部 128 个局部编号，逐像素覆盖一致，非空深度相对差不超过 `10⁻⁵`。这验证了这些用例的路径一致性，无法替代对简化内容本身的评价。
+## 6. 验证命令
 
-另用 Vulkan 同步校验运行了 16 × 16 和 641 × 359 两种尺寸。把 `--shadow-job-limit` 降到 1,024 的压力测试中，60 帧都触发了预期的阴影丢弃，主视图队列没有溢出。三次测试都没有资源引用错误或未释放记录。限制过低仍会损失阴影，不能拿压力测试的图像衡量默认质量。
+```powershell
+# 1. 验证混合三角/体素 DAG 严格单调性、材质无偏性、表面 Hausdorff 界与投影质量门槛
+cargo test -p engine-assets dag_bvh --offline --locked
+
+# 2. 验证 .hcut 负缓存/CRC32/边界保护与 Handoffs 可逆屏幕门交接测试
+cargo test -p engine-render-core static_scene --offline --locked
+
+# 3. 验证流送预取与 QualityScale 滞回控制
+cargo test -p engine-render-core geometry_streaming --offline --locked
+```

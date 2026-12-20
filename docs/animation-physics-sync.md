@@ -1,105 +1,195 @@
-# 动画、同步查询与异步刚体的精确对齐
+# 动画、角色移动与物理仿真同步契约（Animation-Physics Synchronization）
 
-[引擎全景架构](architecture.md) · [引擎时钟](engine-time.md) · [物理专题](physics.md) · [角色移动](mover.md) · [UAF 动画运行时](uaf.md) · [虚幻 6 对照](unreal-animation.md)
-
-实时角色系统中最容易引发视觉抖动、穿墙、旋转拖尾或肢体拉长的根源，是**把来自不同模拟时刻的两份变换直接加减或混合**。本引擎将碰撞明确拆分为**本帧同步空间查询（`QueryWorld` / `QueryStamp`）**与**跨帧异步刚体求解（`PhysicsThread` / `PhysicsStamp`）**，并围绕 **Frame N−1 根一致性、单角色 Skeletal LOD、`PoseCadence` 滞回平滑与休眠调色板复用** 构建了完整的帧内与跨帧同步不变量。
-
-| 问题 | 数据生效时刻与保证机制 |
-| --- | --- |
-| 本帧刚流进来的桥面能否站立？ | 静态行已提交、区块 Mover/物理域开启且资产已在 `SceneQuery` 登记 → **本帧即可踩踏**（`BodyBindings::query_ready` 守卫） |
-| 运动学平台本帧推进 3 个 60 Hz 步 | `QueryWorld::sync_inputs` 与 `RapierBackend::advance` 共用 `substep_pose`，Mover 按 `SubstepQuery` / `at_substep(i)` 逐子步采样 → **零偏差** |
-| 动态木箱与受击冲量属于哪一帧？ | 来自 `PhysicsReceive` 回收的最近已完成求解批（常规帧 N−1，单步模式帧 N），带独立 `PhysicsStamp` |
-| 角色急速转身时，异步动态手臂会不会拖尾？ | `PhysicalPose` 记录每次提交的根 `submitted_root` 与上一批 `prev_submitted_root`，异步帧用 Frame N−1 根还原局部旋转，并锁定当前父关节世界枢轴 → **零旋转拖尾、零肢体拉伸** |
-| 绑定物理骨骼的英雄角色会不会拖垮人群 Skeletal LOD？ | `RigConsumers` 按实体粒度追踪 `full_skeleton_actors`，仅对该实体置位 `PoseJob::force_full_skeleton` → **同骨架人群保留裁剪 `JointPlan` LOD** |
-| 休眠或远景角色每帧是否需要重拷蒙皮矩阵？ | `PosePublication` 在回收缓冲中维持稳定常驻槽位，休眠角色零拷贝就地复用（`reused`），且无 `UafModule` 角色只读检测不脏化 `change_tick` |
+> **关联模块文档**：[`engine-core`](./modules/engine-core.md) · [`engine-physics`](./modules/engine-physics.md) · [`engine-mover`](./modules/engine-mover.md) · [`engine-uaf`](./modules/engine-uaf.md) · [`engine-runtime`](./modules/engine-runtime.md)  
+> **关联专题文档**：[引擎时钟与因果时间戳](./engine-time.md) · [物理仿真与同步查询](./physics.md) · [角色移动控制器](./mover.md) · [动画运行时编排](./animation-runtime.md)
 
 ---
 
-## 1. 一帧内的完整双路径数据流
+## 1. 模块角色与核心同步问题
 
-在 [WorldSystemGraph](../crates/engine-runtime/src/runtime/graph.rs) 中，物理、移动、UAF 模块与渲染提取按如下拓扑严格串联：
+在高性能多核引擎中，**角色控制（Mover）、骨骼动画（UAF）与刚体物理（Rapier）**存在天然的因果与并行张力：
+- 角色控制器与翻越探测需要读取**当前帧 $N$ 零延迟的碰撞世界**（包括刚刚流式加载的地形、移动平台的逐子步轨迹以及滑铲胶囊形变），不能等待异步物理线程返回；
+- 刚体动力学、布娃娃关节与触发冲量区计算繁重，必须在独立 `PhysicsThread` 上与主线程渲染提取**跨帧异步重叠执行**；
+- 挂接物理骨骼（`BoneCollider`）的角色在高速旋转或瞬移时，若将上一帧 $N-1$ 求解出的世界空间动态骨位姿直接投回当前帧 $N$ 的角色根坐标系，会产生肉眼可见的 **1 帧旋转拖拽与关节脱节**；
+- 启用根运动驱动的固定步长动画图（`SimulationState`）需要在每个 $60\text{ Hz}$ 子步内先向 Mover 提出位移建议、再接收碰撞裁决后的实际接受位移，最后在任意高刷显示帧以统一权重 $\alpha$ 平滑呈现。
+
+`NewRustEngine` 在 [`crates/engine-runtime/`](../crates/engine-runtime/) 中通过**四项显式同步契约**彻底理清上述时序，不靠隐式猜帧，不留任何数据竞争。
+
+---
+
+## 2. 核心文件布局与源码索引
+
+| 同步契约 | 真实源码路径 | 核心类型与函数 | 职责说明 |
+| :--- | :--- | :--- | :--- |
+| **双因果时钟** | [`crates/engine-core/src/time.rs`](../crates/engine-core/src/time.rs) | `StepPlan`、`QueryStamp`、`PhysicsStamp`、`TimeMode::SingleStep` | 显式区分当前帧同步查询戳与上一帧异步求解戳 |
+| **25 节点世界拓扑图** | [`crates/engine-runtime/src/runtime/graph/builtin.rs`](../crates/engine-runtime/src/runtime/graph/builtin.rs) | `WorldSystemGraph::default()` | 硬编码锁定 `PhysicsReceive -> ... -> NpcMover -> CharacterQueries -> EvaluateAnimation -> PhysicalPose -> BoneQueries -> PhysicsSimulation -> AnimationPostPhysics -> BoneSockets` |
+| **三段查询同步与撞击过滤** | [`crates/engine-runtime/src/runtime/physics.rs`](../crates/engine-runtime/src/runtime/physics.rs) | `SceneQueries`、`QueryCursor`、`PhysicsFeedback`、`collect_impacts`、`sync_queries`、`sync_query_edits`、`submit_physics` | `Arc::get_mut` 独占写守卫、三段增量 `QueryWorld` 同步、来袭冲量过滤与 `SingleStep` 同步栅栏 |
+| **固定步长 Mover $\leftrightarrow$ UAF 桥接** | [`crates/engine-runtime/src/runtime/movement/animation.rs`](../crates/engine-runtime/src/runtime/movement/animation.rs)、[`crates/engine-mover/src/mover/simulation.rs`](../crates/engine-mover/src/mover/simulation.rs) | `FixedJob`、`Driver`、`StepGraph::{propose, resolve}`、`GraphStep`、`ResolvedStep` | 在每个 60 Hz 子步碰撞求解前后双向同步 UAF 根运动与实际接受位移 |
+| **物理骨骼异步根补偿混合** | [`crates/engine-runtime/src/physical.rs`](../crates/engine-runtime/src/physical.rs) | `BoneCollider`、`PhysicalPose`、`prepare_targets`、`blend_physics`、`PoseConstraints` | 记录每帧提交根变换 $\mathcal{R}_N / \mathcal{R}_{N-1}$、无拖影局部坐标还原与接触锁衰减混合 |
+| **展示期插值与挂件对齐** | [`crates/engine-runtime/src/runtime/movement.rs`](../crates/engine-runtime/src/runtime/movement.rs)、[`animation.rs`](../crates/engine-runtime/src/runtime/animation.rs) | `display_pose(alpha)`、`display_motion(alpha)`、`attach_sockets`、`extraction_cache.display` | 统一 $\alpha$ 驱动动态刚体、Mover 角色、攀爬时钟、骨骼插值与挂件展示同步 |
+
+---
+
+## 3. 核心同步算法与数学推导
+
+### 3.1 同步查询（`QueryStamp`）vs 异步模拟（`PhysicsStamp`）三段增量契约
+
+![移动平台在相邻固定子步间的精确位移与脚底支撑射线对齐](./figures/platform-query.svg)
+
+一帧 $N$ 内，`SceneQueries` 持有 `Arc<QueryWorld>`，所有写入口均经 `Arc::get_mut(&mut self.spatial)` 运行时断言保证**全部并发只读工作线程均已 Join 完成**。通过增量游标 `QueryCursor { targets, teleports, shapes }`（[`runtime/physics.rs`](../crates/engine-runtime/src/runtime/physics.rs)），每帧将 `PhysicsInputBuffer` 的增量精确同步至 `QueryWorld` 三次：
+
+1. **段 0（`PhysicsFeedback`）**：收割异步 `PhysicsThread` 完成的 `PhysicsOutputBuffer`（携带 `PhysicsStamp(N-1)`），调用 `QueryWorld::sync_dynamics(&out)` **仅刷新动态分区**（绝不置脏静态 `Qbvh` 树），并经 `collect_impacts` 筛选有效来袭撞击：
+
+$$
+\text{accept}(c) \iff (J > 0) \;\land\; (v_a + v_b \ge 1.0\text{ m/s}) \;\land\; (v_{\text{in}} \ge 1.0\text{ m/s}) \;\land\; (o_a \neq o_b) \;\land\; (\text{source} \neq \text{mover.support})
+$$
+
+   其中 `MIN_APPROACH_MPS = 1.0 m/s` 过滤静止重力静压，排斥同角色骨骼自撞与当前脚下支撑物（如踩在上升平台上），避免误触发受击硬直。
+2. **段 1（`SceneQuery`）**：`PhysicsBindings` 完成流式刚体增删与 `FastGeoPage` 静态体同步后，调用 `QueryWorld::sync_inputs(&frame.physics, steps.count)` 并预采样运动学平台多子步 Swept AABB，签发 **`QueryStamp { frame_id: N, steps: StepPlan(N) }`**。此时开始 `NpcMover` 并发只读查询，看到的每一子步平台位姿与后台 `RapierBackend` 数学一致。
+3. **段 2（`CharacterQueries`）**：`NpcMover` 结束后，切片增量 `sync_edits` 仅提交角色新生成的胶囊位姿、瞬移与滑铲形变，使后续 `Animation` 阶段及场景查询立即可见最新角色体积。
+4. **段 3（`BoneQueries`）**：`PhysicalPose::prepare_targets` 提交运动学骨骼目标后，再次增量 `sync_edits` 刷新骨骼代理位置，随后在 `PhysicsSimulation` 节点将整份 `frame.physics` 投递给 `PhysicsThread` 异步执行。
+   - **单步调试特例（`TimeMode::SingleStep`）**：`submit_physics` 退化为同步栅栏——投递后立即阻塞调用 `receive_physics` + `publish_feedback` 并直接覆写最新权威位姿，同时置位 `single_step_consumed = true` 确保下一帧不会重复回放瞬态接触与触发区事件。
+
+### 3.2 `PhysicalPose` 异步根补偿变换与父子拓扑混合公式
+
+当角色挂接 `BoneCollider` 时，[`crates/engine-runtime/src/physical.rs`](../crates/engine-runtime/src/physical.rs) 严格隔离**动画权威源姿态（UAF `palette`）**与**物理混合展示姿态（`frame.skins`）**——物理仿真绝不写回 Mover 根节点或污染 UAF 源姿态。
+
+#### 1. PrePhysics 阶段（`prepare_targets`）
+在提交第 $N$ 帧物理输入前，按滚动窗口记录角色权威根变换 $\mathcal{R}_N = (\mathbf{o}_N, \mathbf{q}_N, \mathbf{s}_N)$：
+
+$$
+\mathcal{R}_{\text{prev}} \leftarrow \begin{cases} \mathcal{R}_N, & \text{reset} = \text{true} \\ \mathcal{R}_{\text{submitted}} \text{（若存在，否则 }\mathcal{R}_N\text{）}, & \text{其他情况} \end{cases}, \qquad \mathcal{R}_{\text{submitted}} \leftarrow \mathcal{R}_N
+$$
+
+利用预计算的模型空间绑定矩阵 $\mathbf{B}_i$（避免每帧求逆）恢复源模型骨骼矩阵 $\mathbf{M}^{\text{src}}_i = \mathbf{S}_i \mathbf{B}_i$，经 `safe_decompose`（校验 $|\det| \ge 10^{-10}$ 且轴长 $\ge 10^{-6}$ 防奇异矩阵崩溃）提取 $(\mathbf{q}_i, \mathbf{t}_i)$：
+- **运动学骨骼（`KINEMATIC`）**：提交世界位姿目标 $\mathbf{p}_{w,i} = \mathbf{o}_N + \mathbf{q}_N(\mathbf{s}_N \odot \mathbf{t}_i)$ 与 $\mathbf{q}_{w,i} = \operatorname{normalize}(\mathbf{q}_N \mathbf{q}_i)$；
+- **动态关节子骨（`DYNAMIC_BODY` + `JointLink`）**：计算相对父骨骼的四元数并规整至 $w \ge 0$ 半球，提交 `JointDrive` 伺服目标 $\mathbf{q}_{\text{rel}} = \operatorname{canon}(\mathbf{q}_{\text{parent}}^{-1}\mathbf{q}_i)$。
+
+#### 2. PostPhysics 阶段（`blend_physics`）
+按 `fill_topological_order` 预计算的父先于子顺序（兼容非拓扑排序的 glTF 骨骼）逐关节重建展示矩阵，确保父骨旋转自动传递至未物理化的子链：
+
+$$
+\mathbf{M}^{\text{base}}_i = \begin{cases}
+\mathbf{M}^{\text{disp}}_{p(i)} \bigl(\mathbf{M}^{\text{src}}_{p(i)}\bigr)^{-1} \mathbf{M}^{\text{src}}_i, & \text{存在父骨 } p(i) \\
+\mathbf{M}^{\text{src}}_i, & \text{根骨}
+\end{cases}
+$$
+
+随后选取与当前 `World` 中动态刚体世界位姿严格匹配的根坐标系：
+
+$$
+\mathcal{R}_{\text{phys}} = (\mathbf{o}_{\text{phys}}, \mathbf{q}_{\text{phys}}, \mathbf{s}_{\text{phys}}) = \begin{cases}
+\mathcal{R}_N, & \text{sync\_step} = \text{true}\;(\texttt{TimeMode::SingleStep}) \\
+\mathcal{R}_{\text{prev}}, & \text{正常异步帧（对应 Frame } N-1 \text{ 求解）}
+\end{cases}
+$$
+
+将物理刚体世界位姿 $(\mathbf{p}_w, \mathbf{q}_w)$ 转换回**与它同一物理帧对应的角色局部空间**，彻底消除角色快速转身造成的 1 帧旋转拖拽：
+
+$$
+\mathbf{p}_{\text{loc}} = \frac{\mathbf{q}_{\text{phys}}^{-1}\bigl(\mathbf{p}_w - \mathbf{o}_{\text{phys}}\bigr)}{\mathbf{s}_{\text{phys}}}, \qquad
+\mathbf{q}_{\text{loc}} = \operatorname{align}\!\Bigl(\mathbf{r}_i,\; \operatorname{normalize}\bigl(\mathbf{q}_{\text{phys}}^{-1}\mathbf{q}_w\bigr)\Bigr)
+$$
+
+其中 $\operatorname{align}(\mathbf{r}, \mathbf{q})$ 在 $\mathbf{r}\cdot\mathbf{q} < 0$ 时取 $-\mathbf{q}$ 保证最短弧。结合 `FullBodyRig::lock_weight` 的手脚接触锁权重 $w_{\text{lock}} \in [0, 1]$ 计算有效物理权重：
+
+$$
+w_{\text{eff}} = \begin{cases} 0, & \text{reset} = \text{true} \\ \operatorname{clamp}(w_{\text{bind}}, 0, 1)\cdot(1 - w_{\text{lock}}), & \text{其他情况} \end{cases}
+$$
+
+- **铰接子骨（`linked == true`）**：仅对旋转做球面插值 $\mathbf{r}' = \operatorname{Slerp}(\mathbf{r}_i, \mathbf{q}_{\text{loc}}, w_{\text{eff}})$，**位置严格保留由当前父骨推导的 $\mathbf{p}_i$**，杜绝快速转身时关节枢轴脱节；
+- **自由动态骨（`linked == false`）**：同时插值旋转 $\operatorname{Slerp}(\mathbf{r}_i, \mathbf{q}_{\text{loc}}, w_{\text{eff}})$ 与位置 $\operatorname{Lerp}(\mathbf{p}_i, \mathbf{p}_{\text{loc}}, w_{\text{eff}})$；
+- 最终计算蒙皮矩阵 $\mathbf{S}'_i = \mathbf{M}^{\text{disp}}_i \mathbf{B}_i^{-1}$ 并快照至 `PhysicalPose::previous`；若图配置了 `PoseStage::Published`，同步回写 `UafInstance::history.publish(&binding, palette)` 使下一帧 Motion Matching 感知真实物理偏移后的肢体状态。
+
+### 3.3 固定步长 Mover + UAF 双向求值序与统一显示期 $\alpha$ 插值
+
+1. **单固定子步内 Mover $\leftrightarrow$ UAF 双向协议（[`movement/animation.rs`](../crates/engine-runtime/src/runtime/movement/animation.rs)）**：
+   对于启用固定步长模拟（`UafInstance::enable_simulation(GraphDrive)`）的角色，[`Driver`](../crates/engine-runtime/src/runtime/movement/animation.rs) 实现 `engine_mover::StepGraph`，在每个 $60\text{ Hz}$ 子步严格按两段回调执行：
+   - **碰撞前 `Driver::propose(GraphStep)`**：调用 `set_gait` 与场景钩子 `behavior.animation_step(...)`；当处于 `GraphDrive::RootMotion` 且 `can_drive && WALKING && grounded` 时，提前调用 `TraitStack::update_step` 获取根运动增量并包装为 `GraphMove { delta, mix, drive_facing, preserve_vertical: true }`（保留重力/跳跃竖直速度），设置 `pending = true`；
+   - **碰撞后 `Driver::resolve(ResolvedStep)`**：接收 Mover 经过 `sweep_and_slide` 与地面吸附裁决后的实际接受位移 `s.report.accepted`、着陆速度、滑铲相位与攀爬状态；若碰撞前未运行 `update_step` 则补跑，再调用 `TraitStack::evaluate_step(..., s.report.accepted)` 完成该固定步的骨骼姿态端点记录（`prev_pose` / `curr_pose`）并清零 `pending`。
+2. **统一显示期 $\alpha$ 插值对齐**：在同一帧渲染提取前，全引擎四个表现通道严格共享来自 `EngineClock` 的同一权重 $\alpha \in [0, 1]$（`SingleStep` 下强制 $\alpha = 1.0$）：
+   - **动态刚体**：`PhysicsOutputBuffer::display_pose(i)` 以 `PhysicsStamp.steps.alpha` 插值末子步起止位姿写入 `extraction_cache.display`（不污染权威 `World` 坐标）；
+   - **Mover 角色根**：`mover.display_pose(alpha)` 在上一固定步与当前固定步间 Lerp/Slerp 写入 `extraction_cache.display`；
+   - **固定步长 UAF 与攀爬时钟**：`UafInstance::begin_simulation_frame(alpha, reset)` 在关节空间以 $\alpha$ 插值最近两个固定步端点后再执行 FK；攀爬采样时间对齐至 $t_{\text{interp}} = \operatorname{clamp}(t_{\text{mode}} - \Delta t_{\text{fixed}}(1 - \alpha), 0, T_{\text{path}})$；
+   - **骨骼挂件（`attach_sockets`）**：同时写入权威世界变换，并将父体权威旋转到展示旋转的差值 $\Delta\mathbf{q} = \mathbf{q}_{\text{disp}} \mathbf{q}_{\text{auth}}^{-1}$ 施加到挂件相对偏移 $\mathbf{p}_{\text{child,disp}} = \mathbf{p}_{\text{parent,disp}} + \Delta\mathbf{q}\,\mathbf{o}_{\text{rel}}$，消除高速运动中手持武器相对手掌的半帧漂移。
+
+---
+
+## 4. 单帧确定性拓扑序与双帧同步时序
+
+### 4.1 单帧 25 节点世界图中物理、移动与动画的确定性顺序
 
 ```mermaid
-flowchart TD
-  R["1. PhysicsReceive<br/>领取帧 N-1 Output + 回收清空 Input 缓冲<br/>(若上帧 SingleStep 已消费则清空瞬态事件)"] --> F["2. PhysicsFeedback<br/>collect_impacts 过滤 + QueryWorld::sync_dynamics"]
-  R --> W["2. PhysicsWriteback<br/>写回刚体变换与 display_pose(stamp.alpha) + 重生传送"]
-  F --> S["3. Streaming / AgentActivity / FixedSimulation / PhysicsBindings<br/>BodyBindings 同步 + RotationMotor display_rotation(alpha)"]
-  W --> S
-  S --> Q["4. SceneQuery<br/>QueryWorld::sync_inputs(steps) 建立子步运动学查询树 (QueryStamp)"]
-  Q --> M["5. NpcMover<br/>并行 60 Hz Mover + 可选固定步 StepGraph UAF<br/>发布 display_pose(alpha) 与 screen-height 滞回 interval"]
-  M --> CQ["6. CharacterQueries<br/>QueryWorld::sync_edits 增量同步角色胶囊"]
-  CQ --> A["7. EvaluateAnimation (PrePhysics)<br/>RigConsumers 刷新 → PosePublication 准备常驻槽位<br/>UafModule ExecuteBindings_GT + ExecuteBindings_WT (姿态求值前!)<br/>→ WorkerPool 并行 evaluate_pose_jobs"]
-  A --> P1["8. PhysicalPose (PrePhysics)<br/>copy_current 写入活跃蒙皮 + prepare_targets (使用 bind_model())<br/>记录 submitted_root / prev_submitted_root 并提交运动学骨骼与 JointDrive"]
-  P1 --> BQ["9. BoneQueries<br/>QueryWorld::sync_edits 增量同步骨骼碰撞代理"]
-  BQ --> SIM["10. PhysicsSimulation<br/>封印 PhysicsInputBuffer 投递至后台 Rapier 线程<br/>(SingleStep 时同步等待完成并置 single_step_consumed)"]
-  SIM --> A2["11. AnimationPostPhysics<br/>PhysicalPose::blend_physics (用 prev_submitted_root 或当前根)<br/>→ PoseStage::Published → 仅对 has_module() 角色跑 EndPhysics/PostPhysics/EndTick"]
-  A2 --> BK["12. BoneSockets → LateTransform → Migration → ExtractSnapshot"]
-  SIM -. "异步 1 帧 Rapier 求解，下一帧回收" .-> R
+flowchart LR
+    PR["PhysicsReceive (收割 Frame N-1 异步结果)"] --> PF["PhysicsFeedback (collect_impacts + QueryWorld::sync_dynamics)"]
+    PR --> PW["PhysicsWriteback (权威写回 + display_pose(alpha))"]
+    PF --> PB["... -> PhysicsBindings (刚体/关节/FastGeo 增量)"]
+    PW --> PB
+    PB --> SQ["SceneQuery (段 1 同步 -> 签发 QueryStamp N)"]
+    SQ --> MV["NpcMover (60 Hz 固定步: Driver::propose -> sweep_and_slide -> Driver::resolve)"]
+    MV --> CQ["CharacterQueries (段 2 增量同步角色胶囊/滑铲)"]
+    CQ --> EA["EvaluateAnimation (PrePhysics 模块事件 + 并行 UAF 求值)"]
+    EA --> PP["PhysicalPose (稳定槽发布 + prepare_targets 记录 R_N 提交骨目标/马达)"]
+    PP --> BQ["BoneQueries (段 3 增量同步运动学骨碰撞体)"]
+    BQ --> PSim["PhysicsSimulation (投递 Frame N 给 PhysicsThread; SingleStep 同步等待)"]
+    PSim --> PostA["AnimationPostPhysics (按 R_{N-1} 或 R_N 根补偿 blend_physics + Published 历史 + PostPhysics 模块)"]
+    PostA --> BS["BoneSockets (挂件权威与展示同步对齐)"]
+```
+
+### 4.2 异步帧（常规模式）vs 同步栅栏帧（`TimeMode::SingleStep`）交互时序
+
+```mermaid
+sequenceDiagram
+    participant GT as GameThread (Frame N)
+    participant QW as QueryWorld (QueryStamp N)
+    participant UAF as UAF & PhysicalPose
+    participant PT as PhysicsThread (RapierBackend)
+
+    GT->>PT: "collect_previous_output() 收割 Frame N-1 (PhysicsStamp N-1)"
+    PT-->>GT: "PhysicsOutputBuffer(N-1)"
+    GT->>QW: "sync_dynamics(N-1) + sync_inputs(N) [段 0 & 段 1]"
+    Note over GT,QW: "NpcMover 并发查询 QueryStamp(N) 并通过 Driver 双向步进 UAF"
+    GT->>QW: "sync_query_edits() [段 2: CharacterQueries]"
+    GT->>UAF: "EvaluateAnimation -> PhysicalPose::prepare_targets (记录 R_N, R_prev = R_{N-1})"
+    GT->>QW: "sync_query_edits() [段 3: BoneQueries]"
+    GT->>PT: "submit_step(Frame N)"
+    alt "常规异步帧 (Interactive / Benchmark / Offline)"
+        Note over PT: "后台并行求解 Frame N"
+        GT->>UAF: "blend_physics(sync_step = false -> 用 R_{N-1} 转换 Frame N-1 物理骨)"
+    else "调试单步帧 (TimeMode::SingleStep)"
+        PT-->>GT: "立即阻塞回读 Frame N 并写回 World (single_step_consumed = true)"
+        GT->>UAF: "blend_physics(sync_step = true -> 用 R_N 转换当帧物理骨, alpha = 1.0)"
+    end
+    GT->>GT: "BoneSockets -> ExtractSnapshot (所有通道统一对齐展示 alpha)"
 ```
 
 ---
 
-## 2. 关键同步机制深度解析
+## 5. 跨模块交互契约与 CI 依赖边界
 
-### 2.1 `QueryStamp` 与 `PhysicsStamp`
-- **`QueryStamp`**（[SceneQueries](../crates/engine-runtime/src/runtime/physics.rs)）：记录 `QueryWorld` 最后一次接收本帧静态/运动学/胶囊编辑的 `(frame_id, steps)`，**绝不表示动态刚体已解算到该步**。
-- **`PhysicsStamp`**（[PhysicsFeedback](../crates/engine-runtime/src/runtime/physics.rs)）：记录最近已完成并回收的 `PhysicsOutputBuffer` 的 `(submission_frame, steps)`。`collect_impacts` 将骨骼接触映射回所属角色，过滤自碰撞、支撑脚面与来向/闭合速度 `< 1 m/s` 的静压，再经 `StepImpulses` 区分批内峰值冲量与末步接触状态。
-
-### 2.2 `UafModule` 绑定前置与零 1 帧延迟
-在 [EvaluateAnimation](../crates/engine-runtime/src/runtime/animation.rs) 派发并行 `evaluate_pose_jobs` **之前**，运行时先对挂载 `UafModuleInstance` 的角色依次运行：
-1. `TickGroup::PrePhysics` / `ScriptEventPhase::PreExecute`（执行 `ExecuteBindings_GT`，采集游戏线程输入代理快照）；
-2. `TickGroup::PrePhysics` / `ScriptEventPhase::Execute`（首次触发 `Initialize`，随后执行 `ExecuteBindings_WT` 调用 `apply_staged_bindings()` 将暂存输入提交至 `working` 缓冲）。
-
-这样 PoseSearch 的 `variable_float` / `variable_bool` 通道与动画图逻辑在**当前帧 N** 立即读取到最新的 `Input` 作用域变量，消除 1 帧绑定延迟；而 `EndPhysics` / `PostPhysics` / `EndTick`（`publish_outputs()`）与 `flush_main_thread_actions()` 则在 `AnimationPostPhysics` 中于物理混合完成后执行。
-
-### 2.3 `PhysicalPose` 的 Frame N−1 根一致性与非拓扑骨架支持
-[crates/engine-runtime/src/physical.rs](../crates/engine-runtime/src/physical.rs) 将物理骨骼严格拆分为 `PrePhysics` 目标准备与 `PostPhysics` 姿态混合两段：
-1. **`prepare_targets`（`PhysicalPose` 阶段）**：
-   - 借助 `SkeletonBankBinding::bind_model()`（构建绑定时预计算好的 `inverse_bind_matrices[i].inverse()`）将当前蒙皮调色板还原为模型空间姿态，彻底消除每帧逐骨骼矩阵求逆；
-   - 更新异步根历史：`prev_submitted_root = if reset { Some(current_root) } else { submitted_root.or(Some(current_root)) }`、`submitted_root = Some(current_root)`；
-   - 通过 `safe_decompose`（对退化或负行列式安全兜底）提取世界坐标与旋转，为运动学骨骼提交 `pose_targets`，为动态子骨骼提交经 `canonical_quat`（规范化至 `w >= 0`）处理后的相对旋转马达 `JointDrive`。
-2. **`blend_physics`（`AnimationPostPhysics` 阶段）**：
-   - **Frame N−1 根一致性**：当 `constraints.sync_step == false`（常规异步帧）时，`World` 中动态骨骼刚体的世界位姿属于 Frame N−1 求解批次。`blend_physics` 使用 `prev_submitted_root`（而非当前已转过身的新根 `current_root`）将刚体世界旋转与位置反变换到角色局部空间，随后以当前帧动画父关节给出的局部枢轴 `p` 固定连接关节（`if linked { p } else { p.lerp(local_p, weight) }`）并仅球面混合旋转 `r.slerp(local_q, weight)`。这既消除了角色急转弯时的 1 帧动态肢体拖尾，也杜绝了跨帧平移混减造成的肢体拉伸。当 `sync_step == true`（`TimeMode::SingleStep` 同帧完成求解）时则直接使用当前根。
-   - **非拓扑 glTF 骨架兼容**：通过 `fill_topological_order(&skeleton.parents, &mut self.order)` 预先计算父先于子的遍历序，保证即便是节点编号未按父子递增排序的 glTF 骨架也能正确传播父级混合后的变换。
-   - **IK 锁权重尊重与历史发布**：按 `FullBodyRig::lock_weight(joint, contacts)` 衰减手脚已锁定时段的物理覆盖权重；若动画图声明 `PoseStage::Published`，就地调用 `inst.history.publish(&rig.binding, palette)` 以最终物理混合后的姿态覆盖历史槽。
-
-### 2.4 Skeletal LOD 与 `PoseCadence` 协同兼容
-- **单角色 Skeletal LOD（[demand.rs](../crates/engine-runtime/src/runtime/animation/demand.rs)）**：`RigConsumers` 汇总每副骨架所有网格蒙皮权重与 `BoneSocketAttachment` 所需的关节并集，为共享骨架生成父闭裁剪计划 `JointPlan` 与 2 级 `AttributeSchema`。若某单个角色挂载了 `BoneCollider` 或 `AssemblyComponent`，它被登记进 `full_skeleton_actors` 并在派发时设置 `PoseJob::force_full_skeleton = true`，**同骨架上的其余人群角色继续享受裁剪 Skeletal LOD 加速**。当休眠角色因新增挂点/部件使需求扩大时，`RigConsumers::refresh` 调用 `UafInstance::complete_display` 利用原有插值端点补算省略分支，不推进时钟、不发通知、不重跑 IK。
-- **`PoseCadence` 滞回与平滑切档（[runtime.rs](../crates/engine-runtime/src/runtime.rs) & [presentation.rs](../crates/engine-uaf/src/traits/presentation.rs)）**：
-  - `pose_interval` 按屏幕投影高度与滞回阈值分档：全速/30 Hz 阈值为 `42 px`（降档）/ `48 px`（升档），30 Hz/15 Hz 阈值为 `16 px`（降档）/ `20 px`（升档）；选中实体、离地、滑铲、冲刺、翻越/动作程序、受击（`impact_now > 2.0`）或固定步角色标记为 `critical` 强制全速。
-  - `PoseCadence::tick` 在 `30 Hz ↔ 15 Hz` 等两个已预热降频档位间切换时执行 `smooth_tier_shift`，仅收紧 `until_next` 而维持 `warm` 插值连续性，避免 `alpha` 突然跳变到 `1.0`。
-- **固定步角色在仅动画圆环中的回退**：若启用 `SimulationState` 的角色离开 Mover 活跃圆环但仍处于 Animation 活跃圆环（`PoseJob::mover_active == false`），`PoseWorker::run` 自动回退到 `advance_display`，防止角色在远景中静止僵死。
-
-### 2.5 休眠角色 `PosePublication` 调色板复用与零无效脏化
-[PosePublication](../crates/engine-runtime/src/runtime/animation/publication.rs) 在渲染线程归还的 `skin_matrices` 缓冲区中为所有常驻角色分配稳定槽位：
-1. **常驻区 + 活跃历史尾段**：缓冲区头部固定存放植被风动双帧调色板与全部角色的当前常驻槽位（`resident`）；仅本帧活跃更新的角色将上一帧显示调色板追加到缓冲区尾部作为 `previous` 切片供 TAA 运动向量采样，休眠角色的 `previous` 直接复用其常驻槽位地址（零运动向量）。
-2. **`written` / `restored` / `reused` 三路零冗余**：当回收缓冲来自最近两帧兼容布局（`cache.frames.contains(&source)`）且未触发结构失效时：
-   - 本帧活跃角色写入当前槽位（`stats.written`）；
-   - 仅在上帧活跃、本帧刚进入休眠/暂停的角色被回填一次（`stats.restored`），且优先拷贝 `PhysicalPose::previous` 以保留暂停瞬间可见的物理骨骼覆盖而非退回未混合的 UAF 源姿态；
-   - 持续休眠的角色调色板保持在原地址不动（`stats.reused`），实现零 CPU 拷贝。
-3. **保护 ECS 变更游标**：`PosePublication::finish` 在发布结束后记录 `world.change_tick()`，以此检测外部修改（如检查点恢复）导致的失效。因此在 `finalize_post_physics_animation` 中，运行时先以只读 `component::<UafInstance>(entity).is_some_and(|i| i.has_module())` 过滤，**绝不对未挂载 `UafModule` 的角色调用 `component_mut`**，避免误递增 `change_tick` 使整张休眠调色板缓存失效。
+| 同步边界 | 强制不变量 | 违背时的防护机制 |
+| :--- | :--- | :--- |
+| **`SceneQueries` 读写互斥** | 所有并行控制器与 UAF 工作线程必须完全退出后才允许编辑 `QueryWorld` | `SceneQueries::writer()` 通过 `Arc::get_mut` 运行时强校验引用计数为 1 |
+| **展示插值不污染权威仿真** | 渲染展示插值仅写入瞬态表 `extraction_cache.display`，严禁回写 `World` 或 `QueryWorld` 权威位姿 | `writeback_physics` 与 `move_agents` 分别独立写入权威变换与 `display` 覆写表 |
+| **物理骨骼不反向覆写根节点** | `PhysicalPose` 仅修改 `frame.skins` 展示调色板，不写回 `MoverSyncState` 或 UAF 源 `palette` | 仅在 `PostPhysics` 对副本 `palette` 混合并独立缓存于 `PhysicalPose::previous` |
+| **零循环依赖解耦** | `engine-uaf` 零依赖 `engine-mover` / `engine-physics`；`engine-world` 零依赖全部执行器 | [`crates/engine-runtime/tests/module_boundaries.rs`](../crates/engine-runtime/tests/module_boundaries.rs) CI 静态元数据守卫 |
 
 ---
 
-## 3. 两种动画时钟模式速览
-
-1. **显示频率模式（默认人群，`simulation == None`）**：`NpcMover` 推进 60 Hz 固定步并输出轨迹与事件；`EvaluateAnimation` 每帧执行 `EvaluationGraph::update`，由 `PoseCadence` 控频执行 `EvaluationVm` 并在关节空间插值。
-2. **固定步模拟模式（`SimulationState`，经 [movement/animation.rs](../crates/engine-runtime/src/runtime/movement/animation.rs) 挂载 `StepGraph`）**：
-   - `GraphDrive::FollowMover`：每步先扫掠碰撞，再用接受的位姿/速度/支撑更新并求值动画图；
-   - `GraphDrive::RootMotion`：在地面行走且无翻越/分层位移时先更新动画图提出根位移，经 Mover 与玩法意图混合并扫掠碰撞，再按实际接受位移求值姿态；
-   - 多步帧中每步通知携带精确 `step_id`，显示阶段按 `time.steps.alpha` 在最后两步姿态间插值，并可通过 `AgentCheckpoint` 连同 `MoverComponent` 与 `UafInstance` 一致回放。
-
----
-
-## 4. 验证与复现命令
+## 6. 验证命令
 
 ```powershell
-# 固定步回放、多帧率一致性、PosePublication 休眠复用、RigConsumers LOD 与外来冲击过滤
-cargo test --locked -p engine-runtime runtime::movement::animation::tests
-cargo test --locked -p engine-runtime runtime::animation::demand::tests
-cargo test --locked -p engine-runtime runtime::animation::publication::tests
-cargo test --locked -p engine-runtime runtime::physics
-cargo test --locked -p engine-runtime runtime::graph::tests
-# 导出同一帧的 World + Render 依赖图核对 QueryStamp / PhysicsStamp 与各节点顺序
-cargo run --release --locked -p citadel-studio -- --scene afterlight --npcs 1 --system-graphs target/graphs --graph-frame 12
+# 验证同步物理撞击过滤、SingleStep 栅栏、Mover-UAF 固定步桥接与检查点回滚
+cargo test -p engine-runtime --lib physics
+cargo test -p engine-runtime --lib movement::animation::tests
+cargo test -p engine-runtime --lib runtime::tests
+
+# 验证异步物理线程、多子步平台同步查询与运动学关节锚点投影
+cargo test -p engine-physics
+
+# 验证端到端 Mover + QueryWorld + UAF 攀爬与固定步回滚
+cargo test -p engine-uaf --test traversal
+
+# 验证全工作空间 CI 模块依赖边界
+cargo test -p engine-runtime --test module_boundaries
 ```

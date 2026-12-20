@@ -13,7 +13,7 @@
 为保持两边抖动相位一致，实验只对两版临时捕获构建做下面的改动。正式程序沿用原有的截图收敛条件。
 
 1. 将 [settle_view](../../apps/citadel-studio/src/capture.rs) 的最少帧数从 40 提到 128。在 `shots` 打开 `engine.render_config.capture_visibility` 并与 PNG 同帧保存 `out.metrics.visibility`，每像素一个小端 `u64`。检查每张图的预热计数和收敛标志。
-2. 先用默认精度，再只把 [GpuCamera 写入处](../../crates/engine-render-core/src/gpu_scene/systems.rs)的 `GeometryStreamingSystem::BASE_ERROR_PX * self.geometry_error_scale` 这一项换成 `0.0`。不改 CPU 预取、阴影精度、HLOD 和场景装载，不能把参考理解为所有原始三角形已强制驻留。
+2. 先用默认精度，再只把 [GpuCamera 写入处](../../crates/engine-render-core/src/gpu_scene/view.rs)的 `GeometryStreamingSystem::BASE_ERROR_PX * self.geometry_error_scale` 这一项换成 `0.0`。不改 CPU 预取、阴影精度、HLOD 和场景装载，不能把参考理解为所有原始三角形已强制驻留。
 3. 把可见性高 32 位按 `f32` 解释为反向深度 `z`。`empty_coverage_diff_pct` 是一边为零、另一边有表面的比例。`depth_diff_gtN_pct` 统计 `abs(z1-z2)/max(z1,z2,1e-10)` 超过 N% 的像素，包含前一列的像素。`visible_bricks_pct` 表示非零深度且低字高两位为 1 的像素比例。所有分母均为整幅图像。
 4. 对 8 位截图按 `0.2126R + 0.7152G + 0.0722B` 计算显示亮度。`luma_mae_255` 是亮度绝对差的全图平均，`luma_abs_gt16_pct` 统计差值超过 16 的比例。颜色包含光照和原生 TAA 的影响。需要评价几何时，优先看未经显示处理的深度和覆盖。
 
