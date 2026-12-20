@@ -16,14 +16,17 @@ mod bundle;
 mod changes;
 mod pages;
 mod presentation;
+mod sparse;
 pub(crate) use archetype::Components;
 pub use bundle::Bundle;
 pub use changes::ComponentTicks;
 pub use pages::PageStats;
 pub use presentation::*;
+pub use sparse::SparseSet;
+pub(crate) use sparse::SparseStorage;
 mod schedule;
 mod select;
-pub use schedule::{Phase, Schedule, SystemId};
+pub use schedule::{Access, PageView, Phase, QueryBuilder, Schedule, SystemId};
 pub(crate) type Resources = HashMap<TypeId, Box<dyn Any + Send + Sync>>;
 impl World {
     pub fn insert_resource<R: Component>(&mut self, value: R) -> Option<R> {
@@ -105,6 +108,18 @@ impl Commands {
     pub fn remove<T: Component>(&mut self, id: EntityId) {
         self.0.push(Command::Edit(Box::new(move |w| {
             w.remove_component::<T>(id);
+        })));
+    }
+    /// Attach or overwrite a zero-migration sparse component/tag at the phase barrier.
+    pub fn insert_sparse<T: Component>(&mut self, id: EntityId, value: T) {
+        self.0.push(Command::Edit(Box::new(move |w| {
+            w.insert_sparse(id, value);
+        })));
+    }
+    /// Detach a sparse component/tag at the phase barrier without moving its archetype row.
+    pub fn remove_sparse<T: Component>(&mut self, id: EntityId) {
+        self.0.push(Command::Edit(Box::new(move |w| {
+            w.remove_sparse::<T>(id);
         })));
     }
     /// Discard uncommitted work after another job in the batch failed.
@@ -633,6 +648,145 @@ mod tests {
         world.insert_batch(fresh.into_iter().map(|id| (id, shared.clone())));
         assert_eq!(world.component_page_stats().cached_pages, 0);
         assert_eq!(world.query_added::<Arc<i32>>(tick).count(), 600);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_storage_never_migrates_archetypes_and_cleans_up_on_despawn_and_unload()
+    -> anyhow::Result<()> {
+        #[derive(Debug, PartialEq)]
+        struct Burning(f32);
+        #[derive(Debug, PartialEq)]
+        struct AlertedTag;
+
+        let mut w = World::new(Default::default(), 2)?;
+        let e = w.spawn(Default::default())?;
+        w.insert_bundle(e, (10u32, 20i64));
+        let before = w.location(e).unwrap().archetype_row();
+        assert!(w.insert_sparse(e, Burning(5.0)));
+        assert!(w.insert_sparse(e, AlertedTag));
+        assert_eq!(
+            w.location(e).unwrap().archetype_row(),
+            before,
+            "sparse attach must not migrate archetype rows"
+        );
+        assert_eq!(w.sparse::<Burning>(e), Some(&Burning(5.0)));
+        assert!(w.has_sparse::<AlertedTag>(e));
+        assert_eq!(w.sparse_entry_count(), 2);
+
+        w.sparse_mut::<Burning>(e).unwrap().0 = 2.5;
+        assert_eq!(w.remove_sparse::<Burning>(e), Some(Burning(2.5)));
+        assert_eq!(w.location(e).unwrap().archetype_row(), before);
+        assert_eq!(w.sparse_entry_count(), 1);
+
+        // Despawn cleans up remaining sparse tags automatically.
+        w.despawn(e);
+        assert_eq!(w.sparse_entry_count(), 0);
+        assert_eq!(w.query_sparse::<AlertedTag>().count(), 0);
+
+        // Unloading a streamed chunk also cleans up sparse tags on its entities.
+        w.register_chunk_blueprint(ChunkBlueprint {
+            coord: IVec3::ZERO,
+            detail_entities: vec![
+                EntitySpawnDesc {
+                    tags: EntityTags::PHYSICS_CAPABLE,
+                    ..Default::default()
+                };
+                4
+            ],
+            ..Default::default()
+        });
+        w.update_streaming(DVec3::ZERO)?;
+        let ids = w.take_streaming_physics_events().0;
+        for &id in &ids {
+            assert!(w.insert_sparse(id, AlertedTag));
+        }
+        assert_eq!(w.sparse_entry_count(), 4);
+        w.unload_chunk(IVec3::ZERO);
+        assert_eq!(w.sparse_entry_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_component_parallel_queries_filters_sparse_and_page_fragments() -> anyhow::Result<()> {
+        #[derive(Debug, PartialEq)]
+        struct Pos(f32);
+        #[derive(Debug, PartialEq)]
+        struct Vel(f32);
+        #[derive(Debug, PartialEq)]
+        struct Acc(f32);
+        #[derive(Debug, PartialEq)]
+        struct FrozenTag;
+        #[derive(Debug, PartialEq)]
+        struct Boost(f32);
+        #[derive(Debug, PartialEq)]
+        struct PageScale(f32);
+
+        let mut w = World::new(Default::default(), 4)?;
+        let pool = engine_jobs::WorkerPool::new("multi-query-test", 4);
+        let ids = w.spawn_batch((0..600).map(|i| {
+            (
+                EntitySpawnDesc::default(),
+                (Pos(i as f32), Vel(1.0), Acc(2.0)),
+            )
+        }))?;
+        // Freeze the first 100 entities via archetype tag so `.without::<FrozenTag>()` skips them.
+        for &id in &ids[..100] {
+            w.insert_component(id, FrozenTag);
+        }
+        // Attach a sparse Boost to every even non-frozen entity.
+        for (idx, &id) in ids[100..].iter().enumerate() {
+            if idx % 2 == 0 {
+                w.insert_sparse(id, Boost(10.0));
+            }
+            w.set_page_fragment(id, PageScale(2.0));
+        }
+        w.insert_resource(0.5_f32);
+
+        let mut s = Schedule::default();
+        // Multi-write + read + resource + sparse_read + without filter + page fragment!
+        s.add_page_query(
+            QueryBuilder::new()
+                .write::<Pos>()
+                .write::<Vel>()
+                .read::<Acc>()
+                .without::<FrozenTag>()
+                .resource::<f32>()
+                .sparse_read::<Boost>(),
+            |mut page, _, _| {
+                let dt = *page.resource::<f32>();
+                let scale = page.page_fragment::<PageScale>().map_or(1.0, |p| p.0);
+                let boost = page.sparse::<Boost>();
+                let ids = page.ids();
+                let active_mask = page.contention_mask();
+                assert_ne!(
+                    active_mask, 0,
+                    "contention mask must record active worker bit"
+                );
+                let (acc, pos, vel) = page.read_and_write2::<Acc, Pos, Vel>();
+                for i in 0..ids.len() {
+                    let extra = boost.and_then(|b| b.get(ids[i])).map_or(0.0, |b| b.0);
+                    vel[i].0 += acc[i].0 * dt * scale;
+                    pos[i].0 += vel[i].0 + extra;
+                }
+            },
+        );
+        // Verify add_write_with2 runs cleanly after in a second wave due to Pos/Vel hazard.
+        s.add_write_with2::<Acc, Pos, Vel>(|_, acc, pos, vel, _, _| {
+            acc.0 = pos.0 + vel.0;
+        });
+        assert_eq!(s.stage_count(), 2);
+        s.run_parallel(&mut w, SystemContext::default(), &pool)?;
+
+        // Frozen entities untouched.
+        assert_eq!(w.component::<Vel>(ids[0]), Some(&Vel(1.0)));
+        assert_eq!(w.component::<Pos>(ids[0]), Some(&Pos(0.0)));
+        // Non-frozen even entity: vel = 1 + 2 * 0.5 * 2 = 3.0; pos = 100 + 3 + 10 = 113.0; acc = 116.0
+        assert_eq!(w.component::<Vel>(ids[100]), Some(&Vel(3.0)));
+        assert_eq!(w.component::<Pos>(ids[100]), Some(&Pos(113.0)));
+        assert_eq!(w.component::<Acc>(ids[100]), Some(&Acc(116.0)));
+        // Non-frozen odd entity (no sparse Boost): pos = 101 + 3 = 104.0
+        assert_eq!(w.component::<Pos>(ids[101]), Some(&Pos(104.0)));
         Ok(())
     }
 }

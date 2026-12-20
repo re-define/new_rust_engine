@@ -12,10 +12,11 @@ pub(super) struct Build {
     // Only the part that must reuse the old layer's blocks needs a temporary arena.
     extra: Option<WorldMemoryArena>,
     extra_blocks: Vec<BlockId>,
-    ids: Vec<(EntityId, u32)>,
+    ids: Vec<(EntityId, u32, u8)>,
     components: crate::ecs::Components,
     physics: Vec<EntityId>,
     foliage: u32,
+    fast_geo: Option<std::sync::Arc<crate::FastGeoPage>>,
 }
 fn allocate(arena: &mut WorldMemoryArena) -> BlockId {
     arena
@@ -26,10 +27,11 @@ impl Build {
     pub fn new(
         w: &mut World,
         change: Transition,
-        rows: CellRows,
+        mut rows: CellRows,
         count: CellCounts,
         receipt: engine_jobs::io::IoReceipt,
     ) -> Result<Self> {
+        let fast_geo = rows.fast_geo.take();
         let pages = count.blocks();
         let direct = pages.min(w.spatial.arena.free_blocks_count() as usize);
         let mut extra = if direct < pages {
@@ -57,12 +59,13 @@ impl Build {
             components: Default::default(),
             physics: vec![],
             foliage: 0,
+            fast_geo,
         })
     }
     pub fn cancel(self, w: &mut World) {
         self.receipt
             .finish("CellDiscard", w.partition.stream_queue.frame);
-        for (id, _) in self.ids {
+        for (id, _, _) in self.ids {
             let loc = &mut w.registry.locations[id.index as usize];
             loc.table = 0;
             loc.page = 0;
@@ -106,7 +109,7 @@ impl Build {
                     .block_bytes_mut(self.extra_blocks[page - self.blocks.len()])
             };
             block_soa::push_row(bytes, World::make_row(id, &desc, origin)).expect("reserved row");
-            self.ids.push((id, slot.1 as u32));
+            self.ids.push((id, slot.1 as u32, slot.0.kind() as u8));
             let loc = &mut w.registry.locations[id.index as usize];
             loc.authored = true;
             loc.chunk_coord = self.change.coord;
@@ -125,6 +128,9 @@ impl Build {
     }
     pub fn publish(mut self, w: &mut World) {
         w.replace_overlay(self.change);
+        if let Some(page) = self.fast_geo.take() {
+            w.fast_geo.mount(page);
+        }
         let chunk = &w.spatial.chunks[&self.change.coord];
         let slot = chunk.slot_id;
         let arena = &mut w.spatial.arena;
@@ -144,7 +150,7 @@ impl Build {
                 header.archetype_id = SHARED;
             }
         }
-        for (i, (id, source_row)) in self.ids.into_iter().enumerate() {
+        for (i, (id, source_row, source_layer)) in self.ids.into_iter().enumerate() {
             let loc = &mut w.registry.locations[id.index as usize];
             debug_assert!(!loc.alive && loc.generation == id.generation);
             loc.alive = true;
@@ -156,6 +162,7 @@ impl Build {
             loc.block_id = self.blocks[page];
             loc.row_index = row as u16;
             loc.source_row = source_row;
+            loc.source_layer = source_layer;
         }
         w.spatial
             .chunks

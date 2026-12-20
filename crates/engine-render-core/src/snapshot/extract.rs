@@ -72,6 +72,13 @@ impl RenderWorld {
     }
 }
 
+struct FastGeoCacheEntry {
+    ptr: usize,
+    asset_revision: u64,
+    foliage_offsets: (Option<u32>, Option<u32>),
+    columns: Arc<RenderColumns>,
+}
+
 #[derive(Default)]
 pub struct ExtractionCache {
     spare: SnapshotBuffers,
@@ -81,6 +88,7 @@ pub struct ExtractionCache {
     previous_models: FrameColumn<(DVec3, Mat4)>,
     affected: HashSet<BlockId>,
     retained_lights: HashMap<EntityId, (u32, f32)>,
+    fast_geo_cache: HashMap<engine_world::FastGeoPageKey, FastGeoCacheEntry>,
     pub render_world: RenderWorld,
     pub reused_items: usize,
     /// Interpolated visual poses never feed back into simulation or movement.
@@ -177,6 +185,9 @@ impl ExtractionCache {
             self.previous_models.clear();
             self.handoffs = Default::default();
             self.retained_lights.clear();
+            if render.source != 0 && render.source != world.world_id() {
+                self.fast_geo_cache.clear();
+            }
         }
         render.prepare(world, assets, (foliage_skin_base, prev_foliage_skin_base));
         self.reused_items = 0;
@@ -399,6 +410,167 @@ impl ExtractionCache {
             }
         });
         render.finish();
+
+        // Zero-entity FastGeoPage extraction fast path: each immutable page compiles once into
+        // a shared RenderColumns batch and is reused in O(1) across frames with zero ECS overhead.
+        if world.fast_geo_page_count() == 0 {
+            if !self.fast_geo_cache.is_empty() {
+                self.fast_geo_cache.clear();
+            }
+        } else {
+            let mut active_fg_keys: HashSet<engine_world::FastGeoPageKey> =
+                HashSet::with_capacity(world.fast_geo_page_count());
+            for page in world.fast_geo_pages() {
+                let key = page.key();
+                active_fg_keys.insert(key);
+                let ptr = Arc::as_ptr(page) as usize;
+                let stamp = (ptr, render.asset_revision, render.foliage_offsets);
+                if let Some(entry) = self.fast_geo_cache.get(&key)
+                    && (entry.ptr, entry.asset_revision, entry.foliage_offsets) == stamp
+                {
+                    self.reused_items += entry.columns.len();
+                    if !entry.columns.is_empty() {
+                        batches.push(RenderBatch::Shared(entry.columns.clone()));
+                    }
+                    continue;
+                }
+                let mut cols = RenderColumns::default();
+                cols.entities.reserve(page.instances.len());
+                cols.geometry.reserve(page.instances.len());
+                cols.surfaces.reserve(page.instances.len());
+                cols.transforms.reserve(page.instances.len());
+                cols.history.reserve(page.instances.len());
+                cols.bounds.reserve(page.instances.len());
+                cols.skins.reserve(page.instances.len());
+
+                for (idx, inst) in page.instances.iter().enumerate() {
+                    if !inst.tags.contains(EntityTags::VISIBLE) {
+                        continue;
+                    }
+                    let Some(source) = Source::new(inst.mesh, inst.assembly) else {
+                        continue;
+                    };
+                    let (mesh, asm_id, local_center, local_radius, has_joints) = match source {
+                        Source::Mesh(id) => {
+                            let Some(m) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
+                                continue;
+                            };
+                            (
+                                id,
+                                AssetId::INVALID,
+                                m.bounds_center,
+                                m.bounds_radius,
+                                !m.joints.is_empty(),
+                            )
+                        }
+                        Source::Assembly(id) => {
+                            let Some(a) = assets
+                                .get(AssetHandle::<engine_assets::NaniteAssemblyAsset>::new(id))
+                            else {
+                                continue;
+                            };
+                            let has_j = a.placements.iter().any(|p| p.bone_index != u32::MAX);
+                            (
+                                AssetId::INVALID,
+                                id,
+                                [0.0, a.bounds_radius * 0.5, 0.0],
+                                a.bounds_radius.max(1.0),
+                                has_j,
+                            )
+                        }
+                    };
+                    let rotation_scale = Mat4::from_scale_rotation_translation(
+                        inst.scale,
+                        inst.rotation,
+                        Vec3::ZERO,
+                    );
+                    let wind = inst
+                        .tags
+                        .intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE);
+                    let (skin_offset, prev_skin_offset, skin_count) = if let Some(base) =
+                        foliage_skin_base
+                        && has_joints
+                        && wind
+                    {
+                        let variant = foliage_wind_variant(inst.world_position);
+                        let rel_off = (variant * FOLIAGE_BONE_COUNT) as u32;
+                        let curr_off = base + rel_off;
+                        let prev_off = prev_foliage_skin_base
+                            .map(|pb| pb + rel_off)
+                            .unwrap_or(curr_off);
+                        (curr_off, prev_off, FOLIAGE_BONE_COUNT as u32)
+                    } else {
+                        (u32::MAX, u32::MAX, 0)
+                    };
+                    let max_scl = inst
+                        .scale
+                        .x
+                        .abs()
+                        .max(inst.scale.y.abs())
+                        .max(inst.scale.z.abs())
+                        .max(0.01);
+                    let bounds_offset_w =
+                        rotation_scale.transform_point3(Vec3::from_array(local_center));
+                    let bounds_center_world = inst.world_position + bounds_offset_w.as_dvec3();
+                    let world_radius = (local_radius * max_scl).max(inst.bounds_radius);
+                    let surr = engine_world::FastGeoCollider::deterministic_key(
+                        page.coord,
+                        page.page_tag,
+                        idx as u32,
+                    );
+                    let surrogate_entity =
+                        EntityId::new(surr as u32, ((surr >> 32) as u32) | 0x8000_0000);
+                    let xf = RenderTransform {
+                        position: inst.world_position,
+                        rotation_scale,
+                    };
+                    cols.entities.push(surrogate_entity);
+                    cols.geometry.push(RenderGeometry {
+                        mesh: AssetHandle::new(mesh),
+                        assembly: asm_id,
+                        policy: ClusterGeometryComponent::from_tags(inst.tags),
+                        cast_shadow: inst.tags.contains(EntityTags::CAST_SHADOW),
+                        coverage: 0,
+                        wind,
+                    });
+                    cols.surfaces.push(RenderSurface {
+                        material: MaterialKey::new(inst.material),
+                        tint: inst.tint,
+                    });
+                    cols.transforms.push(xf);
+                    cols.history.push(RenderMotion {
+                        previous: xf,
+                        valid: true,
+                        dynamic: false,
+                    });
+                    cols.bounds.push(RenderBounds {
+                        center: bounds_center_world,
+                        radius: world_radius,
+                    });
+                    cols.skins.push(RenderSkin {
+                        offset: skin_offset,
+                        previous: prev_skin_offset,
+                        count: skin_count,
+                    });
+                }
+                let arc = Arc::new(cols);
+                if !arc.is_empty() {
+                    batches.push(RenderBatch::Shared(arc.clone()));
+                }
+                self.fast_geo_cache.insert(
+                    key,
+                    FastGeoCacheEntry {
+                        ptr: stamp.0,
+                        asset_revision: stamp.1,
+                        foliage_offsets: stamp.2,
+                        columns: arc,
+                    },
+                );
+            }
+            self.fast_geo_cache
+                .retain(|k, _| active_fg_keys.contains(k));
+        }
+
         std::mem::swap(&mut self.previous_models, &mut self.current_models);
         let instance_count = batches
             .iter()

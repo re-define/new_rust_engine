@@ -479,6 +479,8 @@ impl EngineRuntime {
         for (child, wpos, rot, scl) in socket_updates {
             self.world.set_world_transform(child, wpos, rot, Some(scl));
         }
+        // Propagate any dirty non-skeletal SceneGraph LocalTransform hierarchies in topological depth order.
+        self.world.propagate_hierarchy_transforms();
 
         Ok(())
     }

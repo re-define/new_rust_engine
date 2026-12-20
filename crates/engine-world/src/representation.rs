@@ -8,6 +8,10 @@ use std::ops::Range;
 mod roots;
 use roots::Roots;
 
+fn default_warmup_frames() -> u8 {
+    5
+}
+
 #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepresentationConfig {
@@ -18,6 +22,10 @@ pub struct RepresentationConfig {
     pub hysteresis_m: f32,
     pub prewarm_m: f32,
     pub max_error_px: f32,
+    /// Maximum consecutive frames to hold the previous HLOD cut while waiting for
+    /// GPU residency confirmation on the target cut (UE 5.10 `HLODWarmupFrames = 5`).
+    #[serde(default = "default_warmup_frames")]
+    pub warmup_frames: u8,
 }
 impl RepresentationConfig {
     pub fn validate(self) -> Result<()> {
@@ -58,6 +66,8 @@ pub struct RepresentationStats {
     pub originals: u32,
     pub prewarm: u32,
     pub switches: u32,
+    /// Number of HLOD transitions held on the previous cut awaiting GPU residency warmup.
+    pub warmup_held: u32,
 }
 
 #[derive(Default)]
@@ -66,6 +76,7 @@ struct History {
     active: bool,
     aggregate: bool,
     remaining: f32,
+    pending_switch_frames: u8,
 }
 
 #[derive(Default)]
@@ -82,12 +93,52 @@ pub struct RepresentationIndex {
     nodes: Vec<RepresentationNode>,
     roots: Roots,
     history: Vec<History>,
+    resident_pages: Vec<bool>,
+    residency_gate_enabled: bool,
     frame: u64,
     pub(crate) selection: RepresentationSelection,
 }
 impl RepresentationIndex {
     pub fn nodes(&self) -> &[RepresentationNode] {
         &self.nodes
+    }
+
+    pub fn config(&self) -> RepresentationConfig {
+        self.config
+    }
+
+    /// Enable or disable the GPU residency warmup gate explicitly.
+    /// Automatically enabled whenever `report_pages_resident` is invoked.
+    pub fn set_residency_gate(&mut self, enabled: bool) {
+        self.residency_gate_enabled = enabled;
+    }
+
+    /// Report the complete set of GPU-resident representation page indices for the current frame.
+    /// Activates the HLOD warmup gate so switches wait up to `config.warmup_frames` frames for
+    /// target pages to become resident before cutting over (camera cuts `dt == None` switch immediately).
+    pub fn report_pages_resident(&mut self, resident_page_ids: &[u32]) {
+        self.residency_gate_enabled = true;
+        self.resident_pages.fill(false);
+        for &id in resident_page_ids {
+            if let Some(slot) = self.resident_pages.get_mut(id as usize) {
+                *slot = true;
+            }
+        }
+    }
+
+    /// Mark an individual representation page's GPU residency state.
+    pub fn set_page_resident(&mut self, page_id: u32, resident: bool) {
+        self.residency_gate_enabled = true;
+        if let Some(slot) = self.resident_pages.get_mut(page_id as usize) {
+            *slot = resident;
+        }
+    }
+
+    pub fn is_page_resident(&self, page_id: u32) -> bool {
+        self.resident_pages
+            .get(page_id as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     pub fn new(
@@ -156,6 +207,8 @@ impl RepresentationIndex {
             nodes,
             roots,
             history,
+            resident_pages: vec![false; pages as usize],
+            residency_gate_enabled: false,
             frame: 0,
             selection: Default::default(),
         })
@@ -169,6 +222,8 @@ impl RepresentationIndex {
             config: self.config,
             nodes: &self.nodes,
             history: &mut self.history,
+            resident_pages: &self.resident_pages,
+            residency_gate_enabled: self.residency_gate_enabled,
             output: &mut self.selection,
             frame: self.frame,
             plan,
@@ -184,6 +239,8 @@ struct Visitor<'a> {
     config: RepresentationConfig,
     nodes: &'a [RepresentationNode],
     history: &'a mut [History],
+    resident_pages: &'a [bool],
+    residency_gate_enabled: bool,
     output: &'a mut RepresentationSelection,
     frame: u64,
     plan: &'a StreamPlan,
@@ -191,6 +248,48 @@ struct Visitor<'a> {
     dt: Option<f32>,
 }
 impl Visitor<'_> {
+    fn range_resident(&self, range: &Range<u32>) -> bool {
+        range.clone().all(|p| {
+            self.resident_pages
+                .get(p as usize)
+                .copied()
+                .unwrap_or(false)
+        })
+    }
+    fn target_cut_resident(&self, n: &RepresentationNode, want_merged: bool) -> bool {
+        if want_merged {
+            return self.range_resident(&n.aggregate);
+        }
+        if !self.range_resident(&n.original) {
+            return false;
+        }
+        for &child in &n.children {
+            let c = &self.nodes[child as usize];
+            if !c.aggregate.is_empty() {
+                let (dist, cutoff) = self.distance_and_cutoff(c);
+                if dist >= cutoff + f64::from(self.config.hysteresis_m) {
+                    if !self.range_resident(&c.aggregate) {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+            if !self.target_cut_resident(c, false) {
+                return false;
+            }
+        }
+        true
+    }
+    fn enqueue_target_prewarm(&mut self, n: &RepresentationNode, want_merged: bool) {
+        if want_merged {
+            self.output.prewarm.extend(n.aggregate.clone());
+        } else {
+            self.output.prewarm.extend(n.original.clone());
+            for &child in &n.children {
+                self.warm(child);
+            }
+        }
+    }
     fn reach(&self, n: &RepresentationNode, was: bool) -> f64 {
         let xz = |p: DVec3| DVec2::new(p.x, p.z);
         self.plan.representation_reach(
@@ -281,15 +380,43 @@ impl Visitor<'_> {
         // Don't order a new coarse mesh on exit, but still enforce the
         // current lens' screen-error limit for every retained page.
         let was_merged = was && history.aggregate;
-        let merged = if visible {
+        let desired_merged = if visible {
             dist >= threshold
         } else {
             was_merged && dist >= f64::from(n.error_m) * self.projection
         };
+        let mut merged = desired_merged;
+        let mut held_for_warmup = false;
+        if self.residency_gate_enabled
+            && was
+            && desired_merged != history.aggregate
+            && cfg.warmup_frames > 0
+        {
+            if !self.target_cut_resident(n, desired_merged) {
+                let h = &mut self.history[id as usize];
+                if h.pending_switch_frames < cfg.warmup_frames {
+                    h.pending_switch_frames += 1;
+                    merged = h.aggregate;
+                    held_for_warmup = true;
+                    self.output.stats.warmup_held += 1;
+                } else {
+                    h.pending_switch_frames = 0;
+                }
+            } else {
+                self.history[id as usize].pending_switch_frames = 0;
+            }
+        } else {
+            self.history[id as usize].pending_switch_frames = 0;
+        }
+        let history = &mut self.history[id as usize];
         if was && merged != history.aggregate {
             self.output.stats.switches += 1;
         }
         history.aggregate = merged;
+        let history_remaining = history.remaining;
+        if held_for_warmup {
+            self.enqueue_target_prewarm(n, desired_merged);
+        }
         // An original child retained after a parent split may enter the
         // guard band from outside. Keep requesting its next cut in that band,
         // just as we would for an inactive node approaching the same edge.
@@ -312,7 +439,7 @@ impl Visitor<'_> {
             // Give its full replacement the unexpired coverage once, so it
             // can crossfade together without refreshing its lease each tick.
             let remaining = if was_merged {
-                history.remaining
+                history_remaining
             } else {
                 inherited
             };
@@ -344,6 +471,7 @@ mod tests {
             hysteresis_m: 8.,
             prewarm_m: 20.,
             max_error_px: 2.,
+            warmup_frames: 5,
         }
     }
     fn leaf(i: u32) -> RepresentationNode {
@@ -538,6 +666,62 @@ mod tests {
         l.children = vec![0];
         l.original = 0..0;
         assert!(RepresentationIndex::new(config(), vec![l], 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn residency_warmup_gate_holds_previous_cut_until_gpu_ready_or_warmup_expires() -> Result<()> {
+        let mut cfg = config();
+        cfg.warmup_frames = 3;
+        let mut index = RepresentationIndex::new(cfg, vec![leaf(0)], 2)?;
+
+        // Initial cut at near distance (page 0 visible); report page 0 resident, page 1 NOT yet resident.
+        index.report_pages_resident(&[0]);
+        let near_cfg = StreamingConfig {
+            proxy_radius_m: 400.,
+            ..Default::default()
+        };
+        let view = StreamView::new(-DVec3::X, std::f32::consts::FRAC_PI_2, 1.).with_height(720);
+        let plan = |x| near_cfg.plan(StreamSources::camera(DVec3::X * x), view);
+
+        // Camera cut (dt = None) initializes immediately to original page 0.
+        index.resolve(&plan(30.), None);
+        assert_eq!(index.selection.visible, [0]);
+
+        // Move past aggregate threshold (49 m): target page 1 is not resident -> held for warmup!
+        index.resolve(&plan(49.), Some(0.016));
+        assert_eq!(index.selection.visible, [0]);
+        assert!(index.selection.prewarm.contains(&1));
+        assert_eq!(index.selection.stats.warmup_held, 1);
+
+        // Frame 2 still not resident -> still held on previous cut [0].
+        index.resolve(&plan(49.), Some(0.016));
+        assert_eq!(index.selection.visible, [0]);
+        assert_eq!(index.selection.stats.warmup_held, 1);
+
+        // GPU confirms page 1 resident -> switches cleanly on the very next frame!
+        index.report_pages_resident(&[0, 1]);
+        index.resolve(&plan(49.), Some(0.016));
+        assert_eq!(index.selection.visible, [1]);
+        assert_eq!(index.selection.stats.warmup_held, 0);
+        assert_eq!(index.selection.stats.switches, 1);
+
+        // Now move back close while page 0 is evicted: holds for exactly warmup_frames (3), then cuts over to prevent deadlock.
+        index.report_pages_resident(&[1]);
+        for _ in 0..3 {
+            index.resolve(&plan(30.), Some(0.016));
+            assert_eq!(index.selection.visible, [1]);
+            assert_eq!(index.selection.stats.warmup_held, 1);
+        }
+        // 4th frame exceeds warmup_frames = 3 -> switches cleanly!
+        index.resolve(&plan(30.), Some(0.016));
+        assert_eq!(index.selection.visible, [0]);
+        assert_eq!(index.selection.stats.switches, 1);
+
+        // Camera cut (dt = None) ALWAYS bypasses warmup gate immediately.
+        index.report_pages_resident(&[]);
+        index.resolve(&plan(60.), None);
+        assert_eq!(index.selection.visible, [1]);
         Ok(())
     }
 }

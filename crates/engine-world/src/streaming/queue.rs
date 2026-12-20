@@ -92,6 +92,10 @@ impl StreamQueue {
                 (std::mem::size_of_val(rows.as_slice())
                     + if cold {
                         std::mem::size_of_val(bp.shared_entities.as_slice())
+                            + bp.fast_geo.as_ref().map_or(0, |fg| {
+                                std::mem::size_of_val(fg.instances.as_slice())
+                                    + std::mem::size_of_val(fg.colliders.as_slice())
+                            })
                     } else {
                         0
                     }) as u64
@@ -175,6 +179,7 @@ mod tests {
                 state,
                 distance_sq: 0.,
                 gain: 0.,
+                source_weight: 1.0,
             },
         )
     }

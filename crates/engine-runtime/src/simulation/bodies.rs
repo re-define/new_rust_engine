@@ -72,6 +72,8 @@ pub(crate) struct BodyBindings {
     // Only unresolved asset dependencies can block an active cell.
     pending_cells: HashSet<glam::IVec3>,
     pose_changes: Vec<EntityId>,
+    /// Live surrogate static collider bodies spawned directly from zero-entity `FastGeoPage`s.
+    fast_geo_bodies: HashMap<engine_world::FastGeoPageKey, Vec<EntityId>>,
 }
 impl BodyBindings {
     pub fn register(&mut self, world: &mut World, body: PhysicsBodySpawn) {
@@ -381,10 +383,113 @@ impl BodyBindings {
             }
             input.pose_targets.push((id, pos, rot));
         }
+        self.sync_fast_geo(world, assets, input);
         self.sync_links(world, input);
         for id in &self.waiting {
             if let Some(pos) = world.world_position(*id) {
                 self.pending_cells.insert(world.chunk_coord_for_pos(pos));
+            }
+        }
+    }
+
+    fn sync_fast_geo(
+        &mut self,
+        world: &mut World,
+        assets: &AssetRegistry,
+        input: &mut PhysicsInputBuffer,
+    ) {
+        let deltas = world.drain_fast_geo_deltas();
+        if deltas.is_empty() {
+            return;
+        }
+        for delta in deltas {
+            match delta {
+                engine_world::FastGeoDelta::Unmounted { key, .. } => {
+                    if let Some(ids) = self.fast_geo_bodies.remove(&key) {
+                        input.remove_bodies.extend(ids);
+                    }
+                }
+                engine_world::FastGeoDelta::Mounted { key, page } => {
+                    if let Some(old) = self.fast_geo_bodies.remove(&key) {
+                        input.remove_bodies.extend(old);
+                    }
+                    if page.colliders.is_empty() {
+                        continue;
+                    }
+                    let mut spawned = Vec::with_capacity(page.colliders.len());
+                    for col in &page.colliders {
+                        let surrogate = EntityId::new(
+                            col.surrogate_key as u32,
+                            ((col.surrogate_key >> 32) as u32) | 0x8000_0000,
+                        );
+                        let (shape, friction, restitution) = match col.shape {
+                            engine_world::FastGeoShape::Box { half_extents } => (
+                                engine_physics::PhysicsShape::from(
+                                    engine_assets::ColliderShape::Box {
+                                        half_extents: [
+                                            half_extents[0] * col.scale.x.abs().max(0.01),
+                                            half_extents[1] * col.scale.y.abs().max(0.01),
+                                            half_extents[2] * col.scale.z.abs().max(0.01),
+                                        ],
+                                    },
+                                ),
+                                0.6,
+                                0.05,
+                            ),
+                            engine_world::FastGeoShape::Sphere { radius } => {
+                                let s = col
+                                    .scale
+                                    .x
+                                    .abs()
+                                    .max(col.scale.y.abs())
+                                    .max(col.scale.z.abs())
+                                    .max(0.01);
+                                (
+                                    engine_physics::PhysicsShape::from(
+                                        engine_assets::ColliderShape::Sphere { radius: radius * s },
+                                    ),
+                                    0.6,
+                                    0.05,
+                                )
+                            }
+                            engine_world::FastGeoShape::CapsuleY {
+                                half_height,
+                                radius,
+                            } => (
+                                engine_physics::PhysicsShape::capsule_y(
+                                    half_height * col.scale.y.abs().max(0.01),
+                                    radius * col.scale.x.abs().max(col.scale.z.abs()).max(0.01),
+                                ),
+                                0.6,
+                                0.05,
+                            ),
+                            engine_world::FastGeoShape::ProxyAsset(asset_id) => {
+                                let Some(proxy) =
+                                    assets.get(AssetHandle::<PhysicsProxyAsset>::new(asset_id))
+                                else {
+                                    continue;
+                                };
+                                ((&proxy.shape).into(), proxy.friction, proxy.restitution)
+                            }
+                        };
+                        input.spawn_bodies.push(PhysicsBodySpawn {
+                            entity: surrogate,
+                            kind: BodyKind::Static,
+                            position: col.world_position,
+                            rotation: col.rotation,
+                            shape,
+                            mass: 0.0,
+                            friction,
+                            restitution,
+                            linear_velocity: Vec3::ZERO,
+                            angular_velocity: Vec3::ZERO,
+                        });
+                        spawned.push(surrogate);
+                    }
+                    if !spawned.is_empty() {
+                        self.fast_geo_bodies.insert(key, spawned);
+                    }
+                }
             }
         }
     }

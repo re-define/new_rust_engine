@@ -44,6 +44,9 @@ pub(crate) struct AgentSets {
     pub counts: AgentCounts,
     pub changed: Vec<EntityId>,
     background_time: f32,
+    /// UE 5.10 MassLOD 250-bucket count-capped LOD & ±10% staggered tick scheduler.
+    pub lod_buckets: engine_world::LodBucketScheduler,
+    lod_inputs: Vec<engine_world::LodEntityInput>,
 }
 
 fn removed<T: engine_world::Component>(w: &World, tick: u64) -> bool {
@@ -309,6 +312,60 @@ impl AgentSets {
                     controller.behavior.background(pos, elapsed_s, dt);
                 }
             }
+        }
+        // Step the 250-bucket MassLOD scheduler over live agents so crowd counts stay capped
+        // and distant background agents stagger their ticks by ±10% instead of spiking together.
+        if !npcs.is_empty() && dt > 0. {
+            let mut cfg = self.lod_buckets.config();
+            if cfg.tick_intervals_s[3] > 0.25 {
+                cfg.tick_intervals_s[3] = 0.25;
+                self.lod_buckets.set_config(cfg);
+            }
+            self.lod_inputs.clear();
+            for &id in npcs {
+                if let Some(m) = w.component::<MoverComponent>(id) {
+                    self.lod_inputs.push(engine_world::LodEntityInput {
+                        entity: id,
+                        position: m.state.position,
+                        radius: m.capsule_radius,
+                    });
+                }
+            }
+            let viewers: Vec<engine_world::LodViewer> = self
+                .origins
+                .iter()
+                .copied()
+                .map(engine_world::LodViewer::omnidirectional)
+                .collect();
+            self.lod_buckets.update(&viewers, &self.lod_inputs, dt);
+        }
+        if self.background.is_empty() {
+            self.background_time = 0.0;
+            self.counts.background_ticks = 0;
+            return;
+        }
+        if self.background.len() > 1 {
+            let mut ticked = 0usize;
+            for &i in &self.background {
+                let id = npcs[i];
+                let (should_tick, step_dt) = self
+                    .lod_buckets
+                    .state(id)
+                    .map_or((false, 0.0), |s| (s.should_tick, s.tick_dt));
+                if !should_tick {
+                    continue;
+                }
+                if let Some(position) = w.component::<MoverComponent>(id).map(|m| m.state.position)
+                    && let Some(controller) = w.component_mut::<AgentController>(id)
+                {
+                    controller
+                        .behavior
+                        .background(position, elapsed_s, step_dt.max(dt));
+                    ticked += 1;
+                }
+            }
+            self.counts.background_ticks = ticked;
+            return;
         }
         self.background_time += dt;
         if self.background_time < 0.25 {

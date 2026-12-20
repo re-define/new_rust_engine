@@ -12,6 +12,7 @@ fn world() -> Result<World> {
                 prewarm_m: 25.,
                 hysteresis_m: 8.,
                 max_error_px: 1.,
+                warmup_frames: 5,
             }),
             ..Default::default()
         },

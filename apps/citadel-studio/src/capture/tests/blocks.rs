@@ -30,6 +30,7 @@ fn fixture(
                     hysteresis_m: 12.,
                     prewarm_m: 32.,
                     max_error_px: 1.5,
+                    warmup_frames: 5,
                 }),
                 ..Default::default()
             },

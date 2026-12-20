@@ -10,6 +10,7 @@ fn config() -> StreamingConfig {
             hysteresis_m: 8.,
             prewarm_m: 22.,
             max_error_px: 1.5,
+            warmup_frames: 5,
         }),
         ..Default::default()
     }

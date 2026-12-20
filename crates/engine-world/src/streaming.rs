@@ -12,7 +12,7 @@ use glam::{DVec3, IVec3};
 pub(crate) use index::{StreamIndex, Transition};
 pub(crate) use queue::StreamQueue;
 use view::Demand;
-pub use view::{StreamPlan, StreamView, ViewCoverage};
+pub use view::{MultiViewStreamPlan, StreamPlan, StreamView, ViewCoverage};
 
 /// Horizontal chunk ownership for both scene authoring and live migration.
 pub fn chunk_coord(position: DVec3, chunk_size_m: f32) -> IVec3 {
@@ -69,6 +69,8 @@ pub struct StreamingConfig {
     pub max_spawns_per_frame: usize,
     pub commit_budget_ms: f32,
     pub lookahead_s: f32,
+    #[serde(default)]
+    pub slow_streaming: SlowStreamingPolicy,
 }
 
 impl Default for StreamingConfig {
@@ -89,7 +91,101 @@ impl Default for StreamingConfig {
             max_spawns_per_frame: 2048,
             commit_budget_ms: 1.5,
             lookahead_s: 0.20,
+            slow_streaming: SlowStreamingPolicy::default(),
         }
+    }
+}
+
+/// Streaming health indicator inspired by UE 5.10 `EStreamingPerformance`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum SlowStreamingState {
+    #[default]
+    Normal,
+    /// An `ActiveSim` cell is still unready inside `warning_ratio * active_radius`.
+    Warning,
+    /// An `ActiveSim` cell is still unready inside `block_ratio * active_radius` (collision risk).
+    Blocking,
+}
+
+/// Policy governing slow-streaming warning & collision-critical blocking flushes.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SlowStreamingPolicy {
+    pub warning_ratio: f32,
+    pub block_ratio: f32,
+    /// When enabled, synchronously completes collision-critical `ActiveSim` cells inside
+    /// `block_ratio * active_radius` before returning from `stream_frame_view`.
+    pub block_on_collision_miss: bool,
+}
+
+impl Default for SlowStreamingPolicy {
+    fn default() -> Self {
+        Self {
+            warning_ratio: 0.50,
+            block_ratio: 0.25,
+            block_on_collision_miss: false,
+        }
+    }
+}
+
+impl SlowStreamingPolicy {
+    /// Strict collision-safe policy: synchronously flushes unready `ActiveSim` cells
+    /// before actors can enter missing ground.
+    pub fn strict() -> Self {
+        Self {
+            block_on_collision_miss: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// Weighted streaming anchor supporting multi-source priority (`0` = highest, `255` = lowest),
+/// optional radius override, and directional sector cones.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct StreamingSource {
+    pub position: DVec3,
+    /// Normalized look direction (`DVec3::ZERO` = omnidirectional).
+    pub forward: DVec3,
+    /// UE 5.10 priority byte: `0` = highest (`w = 1.0`), `255` = lowest (`w = 0.0`).
+    pub priority: u8,
+    /// Optional radius override in metres (`0.0` = inherit `StreamingConfig` radii).
+    pub radius_override_m: f32,
+    /// Directional cone half-angle in radians (`PI` = omnidirectional).
+    pub sector_half_angle_rad: f32,
+    /// Whether this source activates simulation domains (`ActiveSim`).
+    pub activates_simulation: bool,
+}
+
+impl Default for StreamingSource {
+    fn default() -> Self {
+        Self {
+            position: DVec3::ZERO,
+            forward: DVec3::ZERO,
+            priority: 128,
+            radius_override_m: 0.0,
+            sector_half_angle_rad: std::f32::consts::PI,
+            activates_simulation: false,
+        }
+    }
+}
+
+impl StreamingSource {
+    /// Normalized priority weight `w_i = 1.0 - priority / 255.0` in `[0.0, 1.0]`.
+    #[inline]
+    pub fn weight(self) -> f64 {
+        1.0 - f64::from(self.priority) / 255.0
     }
 }
 
@@ -155,6 +251,14 @@ impl StreamingConfig {
                 && self.lookahead_s >= 0.,
             "invalid streaming budget"
         );
+        anyhow::ensure!(
+            self.slow_streaming.warning_ratio.is_finite()
+                && self.slow_streaming.block_ratio.is_finite()
+                && self.slow_streaming.block_ratio >= 0.0
+                && self.slow_streaming.block_ratio <= self.slow_streaming.warning_ratio
+                && self.slow_streaming.warning_ratio <= 1.0,
+            "invalid slow_streaming policy ratios"
+        );
         Ok(())
     }
 }
@@ -169,6 +273,9 @@ pub struct ChunkBlueprint {
     pub shared_entities: Vec<EntitySpawnDesc>,
     pub proxy_entities: Vec<EntitySpawnDesc>,
     pub detail_entities: Vec<EntitySpawnDesc>,
+    /// Optional `.wcell` v3 zero-entity static visual & static collision batch (`FastGeoPage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_geo: Option<Arc<crate::FastGeoPage>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -192,6 +299,11 @@ pub struct StreamingStats {
     pub staged_entities: u32,
     pub pending_builds: u32,
     pub pending_reads: u32,
+    pub fast_geo_pages: u32,
+    pub fast_geo_instances: u32,
+    pub fast_geo_colliders: u32,
+    pub slow_streaming_state: SlowStreamingState,
+    pub blocking_flushes: u32,
 }
 
 /// Simulation drives physics. View and predicted view only request render content.
@@ -235,6 +347,7 @@ impl CellCounts {
 pub(crate) struct CellRows {
     pub overlay: Vec<EntitySpawnDesc>,
     pub shared: Vec<EntitySpawnDesc>,
+    pub fast_geo: Option<Arc<crate::FastGeoPage>>,
 }
 impl CellRows {
     pub fn counts(&self) -> CellCounts {
@@ -260,6 +373,7 @@ impl ChunkSource {
             shared_entities: rows.shared,
             detail_entities: rows.overlay,
             proxy_entities: self.read_on(coord, false, false, None)?.overlay,
+            fast_geo: rows.fast_geo,
         })
     }
     pub(crate) fn read_on(
@@ -281,12 +395,17 @@ impl ChunkSource {
                 } else {
                     Vec::new()
                 },
+                fast_geo: if cold { bp.fast_geo.clone() } else { None },
             },
             Self::File(path) => cell::read(path, coord, detail, cold, ctx)
                 .with_context(|| format!("loading {} ({coord:?})", path.display()))?,
         };
         validate_rows(coord, &rows.overlay)?;
         validate_shared(coord, &rows.shared)?;
+        if let Some(ref fg) = rows.fast_geo {
+            ensure!(fg.coord == coord, "FastGeoPage coordinate mismatch");
+            fg.validate()?;
+        }
         Ok(rows)
     }
 }
@@ -401,6 +520,93 @@ mod tests {
         assert_eq!(world.stream_sync(ground)?.proxy_chunks, a.proxy_chunks);
         cfg.elevated_horizon.as_mut().unwrap().max_radius_m = 90.;
         assert!(cfg.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn slow_streaming_guard_detects_warning_and_flushes_blocking_collision_cells() -> Result<()> {
+        let mut cfg = StreamingConfig {
+            chunk_size_m: 64.0,
+            active_radius_m: 128.0,
+            prefetch_radius_m: 256.0,
+            proxy_radius_m: 512.0,
+            max_transitions_per_frame: 1,
+            max_spawns_per_frame: 2,
+            slow_streaming: SlowStreamingPolicy::default(),
+            ..Default::default()
+        };
+        let mut w = crate::World::new(cfg, 2)?;
+        w.register_chunk_blueprint(ChunkBlueprint {
+            coord: IVec3::ZERO,
+            detail_entities: vec![
+                EntitySpawnDesc {
+                    tags: engine_core::EntityTags::STATIC_COLLIDER
+                        | engine_core::EntityTags::PHYSICS_CAPABLE,
+                    ..Default::default()
+                };
+                8
+            ],
+            ..Default::default()
+        });
+
+        // Non-blocking default policy detects Blocking state while cell is unready on frame 1.
+        let stats = w.stream_frame(StreamSources::camera(DVec3::new(32.0, 0.0, 32.0)))?;
+        assert_eq!(stats.slow_streaming_state, SlowStreamingState::Blocking);
+        assert_eq!(stats.blocking_flushes, 0);
+        assert_eq!(stats.active_chunks, 0);
+
+        // Enabling strict collision-miss guard synchronously flushes the cell so ground is guaranteed!
+        cfg.slow_streaming = SlowStreamingPolicy::strict();
+        w.set_slow_streaming_policy(cfg.slow_streaming)?;
+        let flushed = w.stream_frame(StreamSources::camera(DVec3::new(32.0, 0.0, 32.0)))?;
+        assert_eq!(flushed.slow_streaming_state, SlowStreamingState::Blocking);
+        assert_eq!(flushed.blocking_flushes, 1);
+        assert_eq!(flushed.active_chunks, 1);
+        assert_eq!(flushed.total_entities, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn weighted_streaming_sources_drive_multi_anchor_residency_and_priority() -> Result<()> {
+        let mut w = crate::World::new(StreamingConfig::default(), 2)?;
+        for x in [0, 20, -20] {
+            w.register_chunk_blueprint(ChunkBlueprint {
+                coord: IVec3::X * x,
+                detail_entities: vec![EntitySpawnDesc::default()],
+                ..Default::default()
+            });
+        }
+        w.set_streaming_sources(&[
+            StreamingSource {
+                position: DVec3::new(20.0 * 128.0 + 64.0, 0.0, 64.0),
+                forward: DVec3::X,
+                priority: 0,
+                radius_override_m: 160.0,
+                sector_half_angle_rad: std::f32::consts::PI,
+                activates_simulation: true,
+            },
+            StreamingSource {
+                position: DVec3::new(-20.0 * 128.0 + 64.0, 0.0, 64.0),
+                forward: -DVec3::X,
+                priority: 240,
+                radius_override_m: 160.0,
+                sector_half_angle_rad: std::f32::consts::PI,
+                activates_simulation: false,
+            },
+        ])?;
+
+        let stats = w.stream_sync(StreamSources::camera(DVec3::Z * 10000.0))?;
+        assert_eq!(stats.active_chunks, 1);
+        assert_eq!(stats.dormant_chunks, 1);
+        assert_eq!(
+            w.chunk(IVec3::X * 20).unwrap().residency,
+            ChunkResidency::ActiveSim
+        );
+        assert_eq!(
+            w.chunk(IVec3::X * -20).unwrap().residency,
+            ChunkResidency::LoadedDormant
+        );
+        assert!(w.chunk(IVec3::ZERO).is_none());
         Ok(())
     }
 }

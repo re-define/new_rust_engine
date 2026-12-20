@@ -13,14 +13,19 @@ pub mod baker;
 pub mod biome;
 pub mod foliage;
 pub mod geology;
+pub mod higen;
 mod rng;
 
 pub use baker::{BakedVirtualGeometry, bake_cluster_lod_and_voxels};
 pub use biome::{
-    BiomeLayerRule, Grid, PcgChunk, PcgPlacement, PointPattern, Scatter, evaluate_pcg_chunk,
+    BiomeEvaluationOptions, BiomeLayerRule, Grid, PcgChunk, PcgPlacement, PointPattern, Scatter,
+    evaluate_pcg_chunk, evaluate_pcg_chunk_ex,
 };
 pub use foliage::{
     FoliageRecipe, GeneratedFoliageAssembly, GeneratedFoliageAsset, TreeSpecies,
     generate_conifer_assembly, generate_high_precision_tree,
 };
 pub use geology::{GeneratedRockAsset, GeologyRecipe, RockKind, generate_high_precision_rock};
+pub use higen::{
+    HiGenBatch, HiGenCellKey, HiGenConfig, HiGenDelta, HiGenScheduler, HiGenStats, HiGenTier,
+};

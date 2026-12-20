@@ -4,15 +4,43 @@
 pub mod block_soa;
 pub mod ecs;
 pub use ecs::{
-    AssemblyComponent, Bundle, ClusterGeometryComponent, Commands, Component, ComponentTicks,
-    DrawDistance, GeometryMode, MaterialComponent, MaterialInstanceComponent, MeshComponent,
-    NameComponent, PageStats, Phase, PhysicsProxyComponent, Schedule, ShadowComponent,
-    SkeletonComponent, SkinComponent, SystemContext, SystemId, TextureOverrideComponent,
-    TintComponent, VisibilityComponent,
+    Access, AssemblyComponent, Bundle, ClusterGeometryComponent, Commands, Component,
+    ComponentTicks, DrawDistance, GeometryMode, MaterialComponent, MaterialInstanceComponent,
+    MeshComponent, NameComponent, PageStats, PageView, Phase, PhysicsProxyComponent, QueryBuilder,
+    Schedule, ShadowComponent, SkeletonComponent, SkinComponent, SparseSet, SystemContext,
+    SystemId, TextureOverrideComponent, TintComponent, VisibilityComponent,
 };
+pub mod data_layers;
+pub use data_layers::{
+    DataLayerEntry, DataLayerId, DataLayerManager, DataLayerState, DataLayerTransitionStats,
+};
+pub mod fast_geo;
+pub use fast_geo::{
+    FAST_GEO_SURROGATE_BIT, FastGeoCollider, FastGeoDelta, FastGeoInstance, FastGeoPage,
+    FastGeoPageKey, FastGeoRegistry, FastGeoShape,
+};
+pub mod lh_grid;
+pub use lh_grid::{LhCellId, LhGridConfig, LhGridItem, LooseHierarchicalGrid};
 pub mod light;
+pub mod lod_buckets;
+pub use lod_buckets::{
+    LodBucketConfig, LodBucketScheduler, LodBucketStats, LodEntityInput, LodEntityState, LodTier,
+    LodViewer, LodVisibility, MAX_BUCKETS_PER_LOD,
+};
+pub mod persistence;
+pub use persistence::{
+    AuthoredLayerKind, AuthoredSlotKey, ChunkDelta, PersistedEntityState, PersistedRuntimeEntity,
+    WorldPersistenceStore,
+};
 pub mod representation;
 pub mod scene_graph;
+pub mod spatial_hash;
+pub use spatial_hash::{SpatialEntry, SpatialGridMode, SpatialHashGrid};
+pub mod state_stream;
+pub use state_stream::{
+    Interpolatable, Pow2ChunkedStorage, StateHandle, StateStream, StateStreamConsumer,
+    TickSnapshot, TransformState,
+};
 pub mod streaming;
 pub use representation::{
     RepresentationConfig, RepresentationIndex, RepresentationNode, RepresentationSelection,
@@ -22,11 +50,12 @@ pub mod world;
 
 pub use block_soa::{BLOCK_ENTITY_CAPACITY, EntityRowData};
 pub use light::{LightComponent, LightKind};
-pub use scene_graph::SceneGraph;
+pub use scene_graph::{LocalTransform, SceneGraph};
 pub use streaming::{
-    ActivationBand, ChunkBlueprint, ChunkResidency, ChunkSource, ElevatedHorizon, SimulationDomain,
-    SimulationRanges, StreamSources, StreamView, StreamingConfig, StreamingStats, SystemActivity,
-    ViewCoverage,
+    ActivationBand, ChunkBlueprint, ChunkResidency, ChunkSource, ElevatedHorizon,
+    MultiViewStreamPlan, SimulationDomain, SimulationRanges, SlowStreamingPolicy,
+    SlowStreamingState, StreamSources, StreamView, StreamingConfig, StreamingSource,
+    StreamingStats, SystemActivity, ViewCoverage,
 };
 pub use world::{
     BoneSocketAttachment, EntityLocation, EntitySpawnDesc, MigrationRequest, SpatialChunk, World,

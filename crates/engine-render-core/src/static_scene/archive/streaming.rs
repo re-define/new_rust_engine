@@ -97,5 +97,23 @@ pub fn prepare(world: &mut World, assets: &AssetRegistry, frame: u64, sync: bool
         .archive
         .as_mut()
         .unwrap()
-        .update(assets, frame, sync, demand)
+        .update(assets, frame, sync, demand)?;
+
+    // Report confirmed-resident representation page IDs back into RepresentationIndex so
+    // continuous HLOD cuts hold the previous representation up to `warmup_frames` frames
+    // until target pages finish streaming in (preventing pop-in / holes).
+    let resident_pages: Vec<u32> = {
+        let scene = world.resource::<StaticScene>().unwrap();
+        let archive = scene.archive.as_ref().unwrap();
+        scene
+            .pages()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (!archive.cold(p)).then_some(i as u32))
+            .collect()
+    };
+    if let Some(index) = world.representation_index_mut() {
+        index.report_pages_resident(&resident_pages);
+    }
+    Ok(())
 }

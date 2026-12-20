@@ -1,13 +1,14 @@
-# engine-world · 双索引世界存储、分页原型 ECS、并行调度与分区流送
+# engine-world · 双索引世界存储、分页原型 ECS、零实体 FastGeo、MassLOD 与分区流送
 
 [模块索引](../modules.md) · [包清单](../../crates/engine-world/Cargo.toml) · [World ECS 专题](../world-ecs.md) · [分区与 HLOD 流送](../streaming.md) · [内存布局](../memory-layout.md)
 
 ## 1. 模块作用与定位
 
-`engine-world` 是游戏世界的权威数据所有者，承担三大核心职责且**在生产构建中严禁依赖物理、移动、动画或渲染执行器**：
-1. **双索引高性能与大世界（LWC）存储**：将实体的**空间高频列**（区块局部 `f32` 变换、128-bit `EntityTags`、包围球）存放在 64 KiB `WorldMemoryArena` 空间 SoA 块（每块 736 实体）中，同时将**可选组件**存放在按原型（Archetype）与区块归属组织的 32 KiB 连续页（每页 ≤512 行）中；世界坐标以双精度 `DVec3` 表达（持久化实体另存于 `persistent_positions`）。角色跨区块移动时仅搬迁空间行，组件页与实体句柄保持原位不动。
-2. **十相位域隔离并行 ECS 调度（`Schedule`）**：基于 `engine-core::system_graph` 自动推导组件与资源的读写冲突依赖，按 `SimulationDomain` 位掩码在页级跳过休眠实体，并在 `WorkerPool` 上对互不重叠的原型页并行执行，在相位屏障处按确定性顺序合入延迟 `Commands`。
-3. **World Partition `.wcell` v2 流送与 `RepresentationIndex` HLOD 表示选择**：独立管理多模拟原点唤醒域、视锥与预测视锥流送计划、`.wcell` v2（共享/代理/细节三层）分帧渐进提交，以及按屏幕像素误差与滞回迟滞计算的远程聚合（HLOD）可见切面与预热集合。
+`engine-world` 是游戏世界的权威数据所有者，承担四大核心职责且**在生产构建中严禁依赖物理、移动、动画或渲染执行器**：
+1. **双索引 LWC 存储 + 零迁移稀疏存储 + 通用空间查询**：将实体的**空间高频列**（区块局部 `f32` 变换、128-bit `EntityTags`、包围球）存放在 64 KiB `WorldMemoryArena` 空间 SoA 块（每块 736 实体）中，将**可选组件**存放在按原型（Archetype）与区块归属组织的 32 KiB 连续页（每页 ≤512 行，附带每页共享 `ChunkFragment` 与原子 `PageContentionMask`）中，并通过 `SparseStorage`/`SparseSet<T>` 为高频瞬态状态和零字节标签提供**零原型迁移**挂载；世界坐标以双精度 `DVec3` 表达，内置通用 2D/3D `SpatialHashGrid` 与可按拓扑深度单趟传播的 `SceneGraph`。
+2. **多组件元组并行 ECS 调度（`Schedule`）与 250-Bucket `MassLOD`**：支持任意多读/多写组件、多资源、稀疏集及 `With`/`Without` 过滤的并行 `QueryBuilder` / `PageView` 内核，按 `SimulationDomain` 位掩码在页级跳过休眠实体并在 `WorkerPool` 上并发执行；内置对标 UE 5.10 的 `LodBucketScheduler`（250 桶定额限流、可见优先、10% 内缩滞回与 ±10% 错峰变帧率）。
+3. **World Partition `.wcell` v3、零实体 `FastGeoPage`、HLOD 5 帧驻留门控与慢流碰撞保护**：支持 `.wcell` v3（四层：共享 / 代理 / 细节 / `fast_geo` 零实体静态批次，完全向后兼容 v1/v2）、加权多源流送（`StreamingSource` 0–255 优先级与扇区方向调制）、`SlowStreamingPolicy` 碰撞临界同步保底、多视口 `MultiViewStreamPlan`、`RepresentationIndex` 5 帧 GPU 驻留预热防弹窗门控，以及动态实体持久化 Delta 层（`WorldPersistenceStore` SaveGame 序列化）。
+4. **松散层次分区网格、运行时 DataLayer 与 CoW `StateStream`**：提供对标 UE 5.10 的 `LooseHierarchicalGrid`（$2^L$ 层级、1/4 格宽松边界容忍与可选 3D 垂直分格）、`DataLayerManager` 运行时动态图层切换（`Unloaded`/`Loaded`/`Activated`），以及锁无关友好 CoW `StateStream`（`Pow2ChunkedStorage` 几何分桶、不可变 `Arc<TickSnapshot>`、RT `consume_interpolated` 时间插值与非阻塞 GC）。
 
 ---
 
@@ -16,11 +17,18 @@
 | 模块 / 文件 | 核心类型 | 设计要点 |
 | --- | --- | --- |
 | [block_soa.rs](../../crates/engine-world/src/block_soa.rs) | `BLOCK_ENTITY_CAPACITY`（736）、`EntityRowData`、`ids_and_tags_mut`、`push_row`、`swap_remove_row` | 64 KiB 块内 64 字节对齐 SoA 列布局：`BlockHeader(64 B) \| ids \| tags \| transforms \| bounds`；插入与 swap-remove 保持零空洞稠密排列并递增 `BlockHeader.version` |
-| [world.rs](../../crates/engine-world/src/world.rs) & `world/{registry,spatial,partition,partition/build}.rs` | `World`、`SpatialChunk`、`EntityLocation`、`EntityRegistry`、`EntitySpawnDesc`、`MigrationRequest` | `EntityRegistry` 以 O(1) 映射 `EntityId` 到 `(空间块+行, 原型表+页+行)` 与活动掩码；区分 `AUTHORED`（随区块卸载）与 `SHARED`（跨区迁移晋升的 `PromotedActor` 与持久层 `PERSISTENT_CHUNK_SLOT`）；追踪碰撞姿态变更队列供物理绑定消费 |
-| [ecs.rs](../../crates/engine-world/src/ecs.rs) & `ecs/{archetype,pages,bundle,changes,presentation,select,schedule}.rs` | `Component`、`Bundle`、`Commands`、`Schedule`、`Phase`（10 相位）、`SystemId`、`SystemContext`、`ComponentTicks`、`PageStats`、`MeshComponent`、`SkinComponent`、`MaterialComponent`、`PhysicsProxyComponent`、`DrawDistance` 等 | 每张原型页 ≤32 KiB / ≤512 行且按区块与运行时池隔离（绝不混放）；每页内嵌 5 组 `RowMask`（`ActivityMasks`）；每列自带 `ComponentTicks` 与 4096 项移除日志（`removed_since`）；支持稀疏工作集选择器 `select_mut` / `select_pair_mut` / `select_pair_with_mut` 与缓存列读器 `column_reader` |
-| [streaming.rs](../../crates/engine-world/src/streaming.rs) & `streaming/{activation,cell,index,queue,view}.rs` | `ChunkResidency`、`StreamingConfig`、`ElevatedHorizon`、`StreamView`、`ViewCoverage`、`StreamPlan`、`StreamSources`、`ActivationBand`、`SimulationRanges`、`SimulationDomain`（`Any`/`Physics`/`Animation`/`Mover`/`Ai`）、`SystemActivity`、`ChunkBlueprint`、`ChunkSource`、`StreamingStats` | 4 级驻留态（`Unloaded`/`ProxyOnly`/`LoadedDormant`/`ActiveSim`）；`.wcell` v2（CRC32 + postcard 三层二进制分区）与 JSON 回退；支持按海拔动态扩展远景地平线（`ElevatedHorizon`）；受 `max_transitions_per_frame`、`max_spawns_per_frame` 与 `commit_budget_ms` 约束的渐进式 `Build` 分帧提交 |
-| [representation.rs](../../crates/engine-world/src/representation.rs) & `representation/roots.rs` | `RepresentationConfig`、`RepresentationNode`、`RepresentationIndex`、`RepresentationSelection`、`RepresentationStats` | 后序独占子树切面选择：结合距离阈值 `aggregate_m * 2^level` 与屏幕投影误差 `error_m * focal_px / max_error_px`，带滞回迟滞 `hysteresis_m`、预警预热区 `prewarm_m` 与视野退出保留计时 `retention_s` |
-| [light.rs](../../crates/engine-world/src/light.rs) & [scene_graph.rs](../../crates/engine-world/src/scene_graph.rs) | `LightComponent`、`LightKind`、`BoneSocketAttachment`、`SceneGraph` | 光源组件（方向/点/聚光/面光）、骨骼挂点描述符与层次父子关系管理 |
+| [world.rs](../../crates/engine-world/src/world.rs) & `world/{registry,spatial,partition,partition/build}.rs` | `World`、`SpatialChunk`、`EntityLocation`、`EntityRegistry`、`EntitySpawnDesc`、`MigrationRequest` | `EntityRegistry` O(1) 映射 `EntityId` 到 `(空间块+行, 原型表+页+行, source_layer/source_row)`；区分 `AUTHORED` / `SHARED` / `PromotedActor` 与持久层；托管 `FastGeoRegistry`、`SpatialHashGrid`、`WorldPersistenceStore` 与 `DataLayerManager` |
+| [ecs.rs](../../crates/engine-world/src/ecs.rs) & `ecs/{archetype,pages,bundle,changes,presentation,select,schedule,sparse}.rs` | `Component`、`Bundle`、`Commands`、`Schedule`、`QueryBuilder`、`PageView`、`Access`、`Phase`（10 相位）、`SparseSet<T>`、`PageStats`、`ComponentTicks` | 32 KiB 原型页（≤512 行）支持每页 `ChunkFragment` 元数据与原子 `AtomicU64` `contention_mask`；`Schedule` 支持 `add_read2`/`add_read3`/`add_write2`/`add_write_with2`/`add_write2_with`/`add_with_sparse`/`add_sparse_write`/`add_page_query` 多组件并发；`SparseStorage` 零原型迁移挂载并在 `despawn`/区块卸载时自动 O(1) 清理 |
+| [lod_buckets.rs](../../crates/engine-world/src/lod_buckets.rs) | `MAX_BUCKETS_PER_LOD`（250）、`LodTier`、`LodBucketConfig`、`LodViewer`、`LodEntityInput`、`LodEntityState`、`LodBucketScheduler`、`LodBucketStats` | O(N) 两趟 250 桶计数封顶 LOD（视锥可见优先于视锥外）、10% 内缩滞回防抖、连续显著度 `[0, 3]` 及 ±10% 确定性错峰变帧率控制器 |
+| [fast_geo.rs](../../crates/engine-world/src/fast_geo.rs) | `FAST_GEO_SURROGATE_BIT`、`FastGeoShape`、`FastGeoInstance`、`FastGeoCollider`、`FastGeoPage`、`FastGeoPageKey`、`FastGeoDelta`、`FastGeoRegistry` | 零实体、零 64 KiB 块、零 ECS 列的不可变静态视觉/静态碰撞通道；高位代理键 `surrogate_key` 直通 `QueryWorld`/`RapierBackend` 与 `ExtractionCache` |
+| [streaming.rs](../../crates/engine-world/src/streaming.rs) & `streaming/{activation,cell,index,queue,view}.rs` | `ChunkResidency`、`StreamingConfig`、`StreamingSource`、`SlowStreamingPolicy`、`SlowStreamingState`、`MultiViewStreamPlan`、`StreamView`、`ViewCoverage`、`ElevatedHorizon`、`ChunkBlueprint`、`StreamingStats` | 4 级驻留态；`.wcell` v3（`shared`/`proxy`/`detail`/`fast_geo` 四层 CRC32 + postcard，兼容 v1/v2）；加权多源 0–255 优先级与扇区方向调制；`SlowStreamingPolicy` 预警/阻塞状态检测与碰撞临界同步刷新；多视口并集规划 `MultiViewStreamPlan` |
+| [representation.rs](../../crates/engine-world/src/representation.rs) & `representation/roots.rs` | `RepresentationConfig`（含 `warmup_frames: u8` 默认 5）、`RepresentationNode`、`RepresentationIndex`、`RepresentationSelection`、`RepresentationStats` | 后序独占子树 HLOD 切面选择：距离阈值 + 屏幕投影误差 + 滞回/预热/退场保留 + `report_pages_resident` GPU 驻留确认 5 帧预热门控（切镜 `dt == None` 立即切换） |
+| [spatial_hash.rs](../../crates/engine-world/src/spatial_hash.rs) | `SpatialHashGrid`、`SpatialGridMode`（`Grid2DXz`/`Grid3D`）、`SpatialEntry` | O(1) 均摊 `upsert`/`remove`、零分配 `for_each_in_radius_xz/3d` 及 `query_nearest_k`，供 AI 感知与人群避让直接查询 |
+| [persistence.rs](../../crates/engine-world/src/persistence.rs) | `WorldPersistenceStore`、`ChunkDelta`、`AuthoredLayerKind`、`AuthoredSlotKey`、`PersistedEntityState` | 按稳定 authored slot 记录摧毁/状态变更/自定义字节并集成至 `prepare_row` 与 `spawn_count`，支持 `postcard` 与 JSON 存档往返 |
+| [scene_graph.rs](../../crates/engine-world/src/scene_graph.rs) & [light.rs](../../crates/engine-world/src/light.rs) | `SceneGraph`、`LocalTransform`、`BoneSocketAttachment`、`LightComponent` | 维护每节点拓扑深度 `depth: u16` 与脏集合，支持 `World::propagate_hierarchy_transforms()` 按升序深度单趟传播任意多层嵌套父子变换 |
+| [lh_grid.rs](../../crates/engine-world/src/lh_grid.rs) | `LooseHierarchicalGrid<T>`、`LhGridConfig`、`LhCellId`、`LhGridItem<T>` | $S_L = S_0 \cdot 2^L$ 多层松散网格（1/4 格宽松外溢容忍、大型地标自动晋升粗层、可选 3D `enable_vertical`） |
+| [data_layers.rs](../../crates/engine-world/src/data_layers.rs) | `DataLayerId`、`DataLayerState`、`DataLayerEntry`、`DataLayerManager`、`DataLayerTransitionStats` | 运行时无损切换剧情/季节/昼夜图层（自动挂载/卸载带独立 `page_tag` 的 `FastGeoPage` 与动态实体） |
+| [state_stream.rs](../../crates/engine-world/src/state_stream.rs) | `Pow2ChunkedStorage<T>`、`StateHandle`、`Interpolatable`、`TransformState`、`TickSnapshot<S>`、`StateStream<S>`、`StateStreamConsumer<S>` | 几何幂次分桶（永不搬迁旧桶地址）、GT CoW 增量快照发布、RT `sample_interpolated(render_time_s)` 平滑插值与基于原子消费水位的非阻塞 GC |
 
 ---
 
@@ -28,20 +36,21 @@
 
 ```mermaid
 flowchart TD
-  V["StreamSources + StreamView<br/>模拟原点 / 当前视点 / 预测视点 / 镜头焦距"] --> PLAN["StreamPlan 评估<br/>独立计算驻留态 / 4 个 SimulationDomain / RepresentationIndex HLOD 切面"]
-  PLAN --> IO["IoPool 异步读取 .wcell v2<br/>(Proxy / Shared / Detail 三层)"]
-  IO --> BLD["渐进式 Build 缓冲<br/>按 max_spawns_per_frame & commit_budget_ms 落入 64 KiB 块与 32 KiB 原型页"]
-  BLD --> ACT["set_residency / SystemActivity::apply<br/>更新页级 RowMask 并记录物理进入/退出事件"]
-  ACT --> SCH["Schedule::run_phase (10 相位)<br/>按 Phase 并发派发不冲突原型页 (≥256 行走 WorkerPool) → 合并 Commands"]
-  SCH --> MIG["migrate_dirty<br/>越界实体仅搬迁 64 KiB 空间行并晋升 PromotedActor"]
-  MIG --> OUT["变更刻 / 移除日志 / BlockHeader.version / RepresentationSelection<br/>供 Physics / Animation / ExtractionCache 增量读取"]
+  V["StreamSources + StreamingSource[] + StreamView / MultiViewStreamPlan"] --> PLAN["StreamPlan 评估<br/>4 级驻留态 / 4 个 SimulationDomain / RepresentationIndex 5 帧 GPU 驻留门控"]
+  PLAN --> IO["IoPool 异步读取 .wcell v3<br/>(Shared / Proxy / Detail / FastGeo 四层, 兼容 v1/v2)"]
+  IO --> BLD["渐进 Build + WorldPersistenceStore Delta 过滤/回填<br/>+ SlowStreamingPolicy 碰撞临界同步保底"]
+  BLD --> FG["FastGeoRegistry 零实体直通<br/>drain_fast_geo_deltas() → QueryWorld/Rapier + ExtractionCache"]
+  BLD --> ACT["set_residency / SystemActivity::apply<br/>更新页级 RowMask + DataLayerManager 覆写"]
+  ACT --> SCH["Schedule::run_phase (10 相位)<br/>多组件元组 PageView + SparseStorage + PageContentionMask → 合并 Commands"]
+  SCH --> HIER["propagate_hierarchy_transforms() (升序拓扑深度)<br/>+ migrate_dirty() (跨块仅搬迁空间行)"]
+  HIER --> OUT["变更刻 / 移除日志 / FastGeoDelta / RepresentationSelection / StateStream CoW"]
 ```
 
 ### 关键运行时不变量
-- **10 相位固定管线**：`PostPhysics` → `PreStreaming` → `StreamingCommit` → `PreSimulation` → `FixedSimulation` → `PreMovement` → `Animation` → `LateTransform` → `RenderExtraction` → `EndFrame`。各相位默认过滤不同域：`PreMovement` 默认只遍历 `Mover` 域活跃行，`Animation` 默认只遍历 `Animation` 域，`PreSimulation` / `FixedSimulation` 默认遍历 `Any` 域，其余驻留/渲染相位遍历全部常驻行。
-- **域隔离与静体保活**：每个区块与非流送受管实体独立计算 `Physics`、`Animation`、`Mover`、`Ai` 四个 `ActivationBand`。特别地，当某区块的 `physics` 域已休眠但 `mover` 域仍活跃时，`SystemActivity::apply` 会为带 `STATIC_COLLIDER | PHYSICS_CAPABLE` 的静态碰撞体保留 `PHYSICS_ACTIVE`，确保边缘角色同步扫掠永不掉穿地面。
-- **迁移不破坏组件地址**：动态角色越过默认 128 m 空间块边界时，`migrate_dirty` 仅通过 `WorldMemoryArena::block_bytes_pair_mut` 搬迁空间 SoA 行并标记 `PromotedActor`（防止原区块重载产生重复副本），其 32 KiB 组件页地址与 `EntityId` 保持不变。
-- **变更与移除精确追踪**：下游系统各自记录 `last_tick`，每帧只需消费 `query_changed::<T>(since)`、`query_added::<T>(since)` 与 `removed_since::<T>(since)`，避免全表扫描。
+- **10 相位与多组件并行安全**：`Schedule::compile` 在 `Component` / `Resource` / `Sparse` 三个独立域内推导全部读写冲突；同一波次内访问互不重叠列的多个系统可在 `WorkerPool` 上并发访问同一原型页，并通过每页 `AtomicU64` `contention_mask` 统计并发页重叠。
+- **零实体 `FastGeoPage` 生命周期**：主区块 `page_tag == 0` 在冷加载时随 `.wcell` v3 挂载、跨 Proxy↔Detail 切换保持常驻零抖动、随区块卸载自动撤除；`DataLayer`（`0x4000_0000+`）与 `HiGen`（`0x2000_0000..0x3fff_ffff`）使用互不冲突的 `page_tag` 叠加共存。
+- **域隔离、慢流保底与静体保活**：当区块 `physics` 休眠但 `mover` 活跃时静态碰撞体保持 `PHYSICS_ACTIVE`；开启 `SlowStreamingPolicy::strict()` 时，进入高优先级源 `block_ratio`（默认 25%）内的未就绪 `ActiveSim` 单元会被同步冲刷，杜绝掉穿地面。
+- **持久化 Delta 与变换传播**：`WorldPersistenceStore` 在 `prepare_row` 与 `spawn_count` 阶段精准跳过已摧毁 authored slot 并恢复位置/标签/自定义字节；`World::propagate_hierarchy_transforms()` 在无脏节点时 O(1) 零成本返回，有脏子树时按拓扑深度 `1..=max_depth` 单趟收敛。
 
 ---
 
@@ -52,7 +61,7 @@ flowchart TD
 | 直接依赖 | [engine-core](engine-core.md)、[engine-jobs](engine-jobs.md) |
 | 外部依赖 | `anyhow`、`bytemuck`、`crc32fast`、`glam`、`postcard`、`serde`、`serde_json` |
 | 禁止依赖（CI 强制） | `engine-physics`、`engine-uaf`、`engine-mover`、`engine-render-core`、`scene-*` |
-| 上层使用者 | [engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[scene-afterlight](scene-afterlight.md)、[citadel-studio](citadel-studio.md) |
+| 上层使用者 | [engine-render-core](engine-render-core.md)、[engine-runtime](engine-runtime.md)、[scene-afterlight](scene-afterlight.md)、[scene-kovir](scene-kovir.md)、[citadel-studio](citadel-studio.md) |
 
 ---
 
@@ -63,4 +72,4 @@ cargo test --locked -p engine-world
 cargo run --release --locked -p engine-world --example partition_bench
 ```
 
-覆盖双索引 LWC 迁移与 `PromotedActor` 晋升、32 KiB 原型页变更/移除日志与 `SimulationDomain` 掩码、10 相位并行 `Schedule`、`.wcell` v2 流送与 `ElevatedHorizon`，以及 `RepresentationIndex` HLOD 切面切换与屏幕误差约束。
+全部 **66 项单元测试** 覆盖多组件并行 `Schedule`、`SparseStorage` 零迁移与自动回收、250-Bucket `LodBucketScheduler`、`FastGeoPage` + `.wcell` v1/v2/v3 兼容性、`RepresentationIndex` 5 帧 GPU 驻留门控、加权多源与 `SlowStreamingPolicy`、`SpatialHashGrid` 2D/3D 查询、`WorldPersistenceStore` SaveGame 往返、`SceneGraph` 深度变换传播、`LooseHierarchicalGrid` 2D/3D、`DataLayerManager`、`StateStream` CoW 插值与非阻塞 GC 及 `MultiViewStreamPlan`。

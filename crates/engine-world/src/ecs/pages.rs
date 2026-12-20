@@ -243,6 +243,9 @@ impl Archetype {
             }
             t.active = ActivityMasks::default();
             t.owner = None;
+            t.fragments.clear();
+            t.contention_mask
+                .store(0, std::sync::atomic::Ordering::Relaxed);
         }
         self.free.push(index);
     }

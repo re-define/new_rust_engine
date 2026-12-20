@@ -701,4 +701,56 @@ mod tests {
         assert!(!bindings.query_ready(&w, p, None));
         Ok(())
     }
+
+    #[test]
+    fn fast_geo_colliders_sync_directly_to_query_world_without_ecs_entities() -> anyhow::Result<()>
+    {
+        use engine_physics::{
+            PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsSceneQuery, QueryWorld,
+        };
+
+        let assets = AssetRegistry::new();
+        let mut w = World::new(Default::default(), 1)?;
+        let mut page = engine_world::FastGeoPage::new(glam::IVec3::ZERO, 0);
+        page.colliders.push(engine_world::FastGeoCollider::new(
+            glam::IVec3::ZERO,
+            0,
+            0,
+            DVec3::new(0.0, 0.0, 0.0),
+            glam::Quat::IDENTITY,
+            glam::Vec3::ONE,
+            engine_world::FastGeoShape::Box {
+                half_extents: [10.0, 1.0, 10.0],
+            },
+        ));
+        w.mount_fast_geo_page(std::sync::Arc::new(page));
+        assert_eq!(w.arena().used_blocks_count(), 0);
+
+        let mut bindings = BodyBindings::default();
+        let prev = PhysicsOutputBuffer::default();
+        let mut input = PhysicsInputBuffer::default();
+        bindings.sync(&mut w, &assets, &prev, &mut input);
+        assert_eq!(input.spawn_bodies.len(), 1);
+
+        let mut qw = QueryWorld::default();
+        qw.sync_inputs(&input, 1);
+        let hit = qw
+            .view()
+            .raycast(DVec3::new(0.0, 5.0, 0.0), glam::Vec3::NEG_Y, 10.0, None);
+        assert!(hit.is_some(), "FastGeo static box must be raycast-hittable");
+        assert!((hit.unwrap().point.y - 1.0).abs() < 1e-3);
+
+        // Unmount page and verify static collider is cleanly removed from QueryWorld.
+        w.unmount_fast_geo_page(glam::IVec3::ZERO, 0);
+        input.clear();
+        bindings.sync(&mut w, &assets, &prev, &mut input);
+        assert_eq!(input.remove_bodies.len(), 1);
+        qw.sync_inputs(&input, 1);
+        assert!(
+            qw.view()
+                .raycast(DVec3::new(0.0, 5.0, 0.0), glam::Vec3::NEG_Y, 10.0, None)
+                .is_none()
+        );
+        Ok(())
+    }
 }

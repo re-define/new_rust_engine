@@ -638,6 +638,14 @@ impl EngineRuntime {
     pub fn physics_output(&self) -> &PhysicsOutputBuffer {
         &self.last_physics_output
     }
+
+    pub fn lod_bucket_stats(&self) -> engine_world::LodBucketStats {
+        self.agents.lod_buckets.stats()
+    }
+
+    pub fn set_lod_bucket_config(&mut self, config: engine_world::LodBucketConfig) {
+        self.agents.lod_buckets.set_config(config);
+    }
     /// Stable registration order for deterministic outputs. Each id still
     /// requires a generation check when the world is edited between ticks.
     pub fn agent_ids(&self) -> &[EntityId] {

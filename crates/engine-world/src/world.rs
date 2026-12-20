@@ -32,6 +32,13 @@ impl Layer {
             AUTHORED
         }
     }
+    fn kind(self) -> crate::persistence::AuthoredLayerKind {
+        match self {
+            Self::Proxy => crate::persistence::AuthoredLayerKind::Proxy,
+            Self::Detail => crate::persistence::AuthoredLayerKind::Detail,
+            Self::Shared => crate::persistence::AuthoredLayerKind::Shared,
+        }
+    }
 }
 
 /// Stable across swap-removal in an authored block, for the lifetime of this source.
@@ -136,6 +143,11 @@ pub struct BoneSocketAttachment {
 pub struct World {
     pub(crate) components: crate::ecs::Components,
     pub(crate) resources: crate::ecs::Resources,
+    pub(crate) sparse: crate::ecs::SparseStorage,
+    pub(crate) fast_geo: crate::fast_geo::FastGeoRegistry,
+    pub(crate) spatial_grid: crate::spatial_hash::SpatialHashGrid,
+    pub(crate) persistence: crate::persistence::WorldPersistenceStore,
+    pub(crate) data_layers: crate::data_layers::DataLayerManager,
     pub(crate) config: StreamingConfig,
     spatial: spatial::SpatialStore,
     partition: WorldPartition,
@@ -166,6 +178,11 @@ impl World {
             config,
             components: Default::default(),
             resources: Default::default(),
+            sparse: Default::default(),
+            fast_geo: Default::default(),
+            spatial_grid: Default::default(),
+            persistence: Default::default(),
+            data_layers: Default::default(),
             spatial: spatial::SpatialStore::new(arena_mib)?,
             partition: WorldPartition::default(),
             registry: EntityRegistry::default(),
@@ -190,6 +207,185 @@ impl World {
     }
     pub fn chunk(&self, coord: IVec3) -> Option<&SpatialChunk> {
         self.spatial.chunks.get(&coord)
+    }
+
+    /// Mount an immutable zero-entity `FastGeoPage` (static visuals + static colliders).
+    pub fn mount_fast_geo_page(&mut self, page: std::sync::Arc<crate::FastGeoPage>) {
+        self.fast_geo.mount(page);
+    }
+    /// Unmount a `FastGeoPage` by `(coord, page_tag)`.
+    pub fn unmount_fast_geo_page(&mut self, coord: IVec3, page_tag: u32) -> bool {
+        self.fast_geo
+            .unmount(crate::FastGeoPageKey { coord, page_tag })
+    }
+    pub fn fast_geo_pages(&self) -> impl Iterator<Item = &std::sync::Arc<crate::FastGeoPage>> {
+        self.fast_geo.pages()
+    }
+    pub fn fast_geo_page(
+        &self,
+        coord: IVec3,
+        page_tag: u32,
+    ) -> Option<&std::sync::Arc<crate::FastGeoPage>> {
+        self.fast_geo.get(crate::FastGeoPageKey { coord, page_tag })
+    }
+    pub fn fast_geo_page_count(&self) -> usize {
+        self.fast_geo.page_count()
+    }
+    pub fn fast_geo_instance_count(&self) -> usize {
+        self.fast_geo.instance_count()
+    }
+    pub fn fast_geo_collider_count(&self) -> usize {
+        self.fast_geo.collider_count()
+    }
+    pub fn fast_geo_version(&self) -> u64 {
+        self.fast_geo.version()
+    }
+    /// Drain mounted/unmounted `FastGeoPage` deltas for physics & render synchronization.
+    pub fn drain_fast_geo_deltas(&mut self) -> Vec<crate::FastGeoDelta> {
+        self.fast_geo.drain_deltas()
+    }
+
+    pub fn spatial_grid(&self) -> &crate::SpatialHashGrid {
+        &self.spatial_grid
+    }
+    pub fn spatial_grid_mut(&mut self) -> &mut crate::SpatialHashGrid {
+        &mut self.spatial_grid
+    }
+    pub fn persistence(&self) -> &crate::WorldPersistenceStore {
+        &self.persistence
+    }
+    pub fn persistence_mut(&mut self) -> &mut crate::WorldPersistenceStore {
+        &mut self.persistence
+    }
+    pub fn load_persistence(&mut self, store: crate::WorldPersistenceStore) {
+        self.persistence = store;
+    }
+
+    /// Return the stable authored chunk coordinate and slot key for a streamed entity.
+    pub fn authored_slot_key(&self, id: EntityId) -> Option<(IVec3, crate::AuthoredSlotKey)> {
+        let loc = self.registry.location(id)?;
+        if !loc.authored || loc.persistent {
+            return None;
+        }
+        let layer = crate::AuthoredLayerKind::from_u8(loc.source_layer)?;
+        Some((
+            loc.chunk_coord,
+            crate::AuthoredSlotKey {
+                layer,
+                index: loc.source_row,
+            },
+        ))
+    }
+
+    /// Permanently mark an authored entity slot destroyed in `WorldPersistenceStore` and despawn it.
+    pub fn record_authored_destroyed(&mut self, id: EntityId) -> bool {
+        let Some((coord, key)) = self.authored_slot_key(id) else {
+            return false;
+        };
+        self.persistence.mark_destroyed(coord, key);
+        self.despawn(id);
+        true
+    }
+
+    /// Snapshot an authored entity's current transform, tags, and custom gameplay state into `WorldPersistenceStore`.
+    pub fn record_authored_state(&mut self, id: EntityId, custom_state: Vec<u8>) -> bool {
+        let Some((coord, key)) = self.authored_slot_key(id) else {
+            return false;
+        };
+        let Some(pos) = self.world_position(id) else {
+            return false;
+        };
+        let Some(row) = self.get_row(id) else {
+            return false;
+        };
+        self.persistence.record_mutation(
+            coord,
+            key,
+            crate::PersistedEntityState {
+                world_position: pos,
+                rotation: row.transform.rot(),
+                scale: row.transform.scl(),
+                tags: Some(row.tags),
+                custom_state,
+            },
+        );
+        true
+    }
+
+    /// Retrieve persisted custom gameplay state bytes for an authored entity if recorded.
+    pub fn persisted_custom_state(&self, id: EntityId) -> Option<&[u8]> {
+        let (coord, key) = self.authored_slot_key(id)?;
+        Some(
+            self.persistence
+                .mutated_state(coord, key)?
+                .custom_state
+                .as_slice(),
+        )
+    }
+
+    pub fn hierarchy_depth(&self, id: EntityId) -> u16 {
+        self.hierarchy.depth(id)
+    }
+
+    /// Set a child's `LocalTransform` relative to its `SceneGraph` parent and mark it dirty.
+    pub fn set_local_transform(&mut self, child: EntityId, local: crate::LocalTransform) -> bool {
+        if !self.is_alive(child) {
+            return false;
+        }
+        self.insert_component(child, local);
+        self.hierarchy.mark_dirty(child);
+        true
+    }
+
+    /// Atomically attach `child` to `parent` with a `LocalTransform` for top-down propagation.
+    pub fn attach_with_local_transform(
+        &mut self,
+        child: EntityId,
+        parent: EntityId,
+        local: crate::LocalTransform,
+    ) -> bool {
+        if !self.attach(child, parent) {
+            return false;
+        }
+        self.insert_component(child, local);
+        self.hierarchy.mark_dirty(child);
+        true
+    }
+
+    /// Propagate dirty parent-child `LocalTransform` hierarchies in strict ascending topological
+    /// depth order (`1..=max_depth`) in a single pass. Returns the number of updated children.
+    /// Entities with an active `BoneSocketAttachment` are skipped (driven by skeleton sockets).
+    pub fn propagate_hierarchy_transforms(&mut self) -> u32 {
+        if !self.hierarchy.has_dirty() {
+            return 0;
+        }
+        let pairs = self.hierarchy.drain_dirty_topological();
+        let mut updated = 0u32;
+        for (child, parent) in pairs {
+            if !self.is_alive(child) || !self.is_alive(parent) {
+                continue;
+            }
+            if self.component::<BoneSocketAttachment>(child).is_some() {
+                continue;
+            }
+            let Some(&local) = self.component::<crate::LocalTransform>(child) else {
+                continue;
+            };
+            let Some(parent_pos) = self.world_position(parent) else {
+                continue;
+            };
+            let Some(parent_row) = self.get_row(parent) else {
+                continue;
+            };
+            let parent_rot = parent_row.transform.rot();
+            let parent_scl = parent_row.transform.scl();
+            let world_pos = parent_pos + (parent_rot * (parent_scl * local.position)).as_dvec3();
+            let world_rot = (parent_rot * local.rotation).normalize();
+            let world_scl = parent_scl * local.scale;
+            self.write_world_transform_inner(child, world_pos, world_rot, Some(world_scl), false);
+            updated += 1;
+        }
+        updated
     }
     pub fn name(&self, id: EntityId) -> Option<&str> {
         self.component::<crate::NameComponent>(id)
@@ -382,6 +578,7 @@ impl World {
         loc.block_id = bid;
         loc.row_index = ridx;
         loc.source_row = 0;
+        loc.source_layer = authored.map_or(0, |(_, layer)| layer.kind() as u8);
 
         self.components
             .spawn_columns(&mut self.registry, id, &mut desc);
@@ -435,6 +632,10 @@ impl World {
             }
         }
         self.components.clear_entity(id, &mut self.registry);
+        self.sparse.clear_entity(id);
+        if !self.spatial_grid.is_empty() {
+            self.spatial_grid.remove(id);
+        }
         self.registry.retire(id);
         self.activity.entity_count -= 1;
         if tags.contains(EntityTags::PHYSICS_ACTIVE) {
@@ -504,6 +705,17 @@ impl World {
         rot: Quat,
         scale: Option<Vec3>,
     ) {
+        self.write_world_transform_inner(id, world_pos, rot, scale, true);
+    }
+
+    fn write_world_transform_inner(
+        &mut self,
+        id: EntityId,
+        world_pos: DVec3,
+        rot: Quat,
+        scale: Option<Vec3>,
+        mark_children_dirty: bool,
+    ) {
         if !self.is_alive(id) {
             return;
         }
@@ -528,6 +740,9 @@ impl World {
         let xfs = block_soa::transforms_mut(self.spatial.arena.block_bytes_mut(loc.block_id));
         let scl = scale.unwrap_or_else(|| xfs[loc.row_index as usize].scl());
         xfs[loc.row_index as usize] = Transform::from_trs(local, rot, scl);
+        if mark_children_dirty && self.hierarchy.has_children(id) {
+            self.hierarchy.mark_dirty(id);
+        }
     }
 
     /// Simulation and spatial bits. Render flags in scene descriptions become
@@ -818,6 +1033,7 @@ mod tests {
                 shared_entities: vec![],
                 detail_entities: vec![EntitySpawnDesc::default()],
                 proxy_entities: vec![],
+                fast_geo: None,
             });
         }
         w.stream_sync(StreamSources::camera(DVec3::ZERO))?;
@@ -854,6 +1070,7 @@ mod tests {
             coord: IVec3::ZERO,
             detail_entities: vec![EntitySpawnDesc::default()],
             proxy_entities: vec![],
+            fast_geo: None,
         });
         let stats = w
             .stream_sync(StreamSources {
@@ -888,6 +1105,7 @@ mod tests {
             coord: IVec3::ZERO,
             detail_entities: vec![EntitySpawnDesc::default()],
             proxy_entities: vec![EntitySpawnDesc::default()],
+            fast_geo: None,
         });
         for (distance, count) in [(0., 3), (1000., 3), (2500., 2), (0., 3)] {
             let stats = w.update_streaming(DVec3::X * distance).unwrap();
@@ -920,6 +1138,7 @@ mod tests {
             coord: IVec3::ZERO,
             proxy_entities: vec![EntitySpawnDesc::default()],
             detail_entities: vec![EntitySpawnDesc::default(); 2],
+            fast_geo: None,
         };
         std::fs::write(&path, serde_json::to_vec(&cell).unwrap()).unwrap();
         w.register_chunk_file(IVec3::ZERO, path.clone());
@@ -997,6 +1216,7 @@ mod tests {
             coord: IVec3::ZERO,
             proxy_entities: vec![EntitySpawnDesc::default()],
             detail_entities: vec![EntitySpawnDesc::default(); 16 * BLOCK_ENTITY_CAPACITY + 1],
+            fast_geo: None,
         });
         w.update_streaming(DVec3::X * 1000.).unwrap();
         assert!(w.update_streaming(DVec3::ZERO).is_err());
@@ -1031,6 +1251,7 @@ mod tests {
                 tags: EntityTags::VISIBLE | EntityTags::PHYSICS_CAPABLE | EntityTags::HAS_SKELETON,
                 ..Default::default()
             }],
+            fast_geo: None,
         });
 
         // 1. Camera at origin (beyond prefetch_radius_m, inside proxy_radius_m -> ProxyOnly)
@@ -1105,5 +1326,56 @@ mod tests {
                 .unloaded_blueprints,
             1
         );
+    }
+
+    #[test]
+    fn hierarchy_propagates_deep_transforms_in_topological_depth_order() -> Result<()> {
+        let mut w = World::new(Default::default(), 2)?;
+        let root = w.spawn(EntitySpawnDesc {
+            world_position: DVec3::new(10.0, 0.0, 0.0),
+            ..Default::default()
+        })?;
+        let mid = w.spawn(Default::default())?;
+        let leaf = w.spawn(Default::default())?;
+
+        assert!(w.attach_with_local_transform(
+            mid,
+            root,
+            crate::LocalTransform {
+                position: Vec3::new(2.0, 0.0, 0.0),
+                rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                scale: Vec3::splat(2.0),
+            },
+        ));
+        assert!(w.attach_with_local_transform(
+            leaf,
+            mid,
+            crate::LocalTransform {
+                position: Vec3::new(0.0, 0.0, 3.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            },
+        ));
+        assert_eq!(w.hierarchy_depth(root), 0);
+        assert_eq!(w.hierarchy_depth(mid), 1);
+        assert_eq!(w.hierarchy_depth(leaf), 2);
+
+        // Single pass updates mid then leaf deterministically.
+        assert_eq!(w.propagate_hierarchy_transforms(), 2);
+        // Second call with no dirty edits does zero work.
+        assert_eq!(w.propagate_hierarchy_transforms(), 0);
+
+        let mid_pos = w.world_position(mid).unwrap();
+        assert!((mid_pos - DVec3::new(12.0, 0.0, 0.0)).length() < 1e-4);
+        // mid rotated +90 deg around Y maps +Z (0,0,3) * scale 2 -> (+6, 0, 0), so leaf = (18, 0, 0).
+        let leaf_pos = w.world_position(leaf).unwrap();
+        assert!((leaf_pos - DVec3::new(18.0, 0.0, 0.0)).length() < 1e-4);
+
+        // Moving root automatically dirties the entire subtree.
+        w.set_world_transform(root, DVec3::new(20.0, 5.0, 0.0), Quat::IDENTITY, None);
+        assert_eq!(w.propagate_hierarchy_transforms(), 2);
+        let leaf_after = w.world_position(leaf).unwrap();
+        assert!((leaf_after - DVec3::new(28.0, 5.0, 0.0)).length() < 1e-4);
+        Ok(())
     }
 }

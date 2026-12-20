@@ -151,6 +151,10 @@ pub(super) struct Table {
     pub active: super::pages::ActivityMasks,
     pub ids: Vec<EntityId>,
     pub cols: Columns,
+    /// Per-page shared metadata fragments (UE 5.10 Mass `FMassChunkFragment` analogue).
+    pub fragments: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    /// Per-page atomic contention bitmask tracking concurrent multi-system wave accesses.
+    pub contention_mask: std::sync::atomic::AtomicU64,
 }
 impl Table {
     pub fn get<T: Component>(&self) -> Option<&Vec<T>> {
@@ -208,6 +212,9 @@ impl Components {
         self.index.get(&key).map_or(&[], Vec::as_slice)
     }
     pub fn plan(&self, keys: &[TypeId]) -> Arc<[usize]> {
+        if keys.is_empty() {
+            return Arc::default();
+        }
         if let Some(hit) = self.plans.read().unwrap().get(keys) {
             return hit.clone();
         }
@@ -226,6 +233,16 @@ impl Components {
             .unwrap()
             .insert(keys.to_vec(), matches.clone());
         matches
+    }
+    pub fn plan_filtered(&self, required: &[TypeId], without: &[TypeId]) -> Arc<[usize]> {
+        let base = self.plan(required);
+        if without.is_empty() || base.is_empty() {
+            return base;
+        }
+        base.iter()
+            .copied()
+            .filter(|&i| !without.iter().any(|&ty| self.tables[i].has(ty)))
+            .collect()
     }
     pub(super) fn target(
         &mut self,
@@ -356,6 +373,48 @@ impl World {
             table.add_stats(&mut stats);
         }
         stats
+    }
+    /// Attach or replace per-page shared metadata (`ChunkFragment`) on the archetype page owning `entity`.
+    pub fn set_page_fragment<F: Component>(&mut self, entity: EntityId, fragment: F) -> bool {
+        let Some(loc) = self.registry.location(entity) else {
+            return false;
+        };
+        if loc.table == 0 {
+            return false;
+        }
+        let Some(page) = self.components.tables[loc.table as usize]
+            .pages
+            .get_mut(loc.page as usize)
+        else {
+            return false;
+        };
+        page.fragments.insert(TypeId::of::<F>(), Box::new(fragment));
+        true
+    }
+    /// Read per-page shared metadata (`ChunkFragment`) from the archetype page owning `entity`.
+    pub fn page_fragment<F: Component>(&self, entity: EntityId) -> Option<&F> {
+        let loc = self.registry.location(entity)?;
+        if loc.table == 0 {
+            return None;
+        }
+        self.components
+            .page(loc)?
+            .fragments
+            .get(&TypeId::of::<F>())?
+            .downcast_ref::<F>()
+    }
+    /// Mutably read per-page shared metadata (`ChunkFragment`) on the archetype page owning `entity`.
+    pub fn page_fragment_mut<F: Component>(&mut self, entity: EntityId) -> Option<&mut F> {
+        let loc = self.registry.location(entity)?;
+        if loc.table == 0 {
+            return None;
+        }
+        self.components.tables[loc.table as usize]
+            .pages
+            .get_mut(loc.page as usize)?
+            .fragments
+            .get_mut(&TypeId::of::<F>())?
+            .downcast_mut::<F>()
     }
     pub fn query_active<T: Component>(&self) -> impl Iterator<Item = (EntityId, &T)> {
         self.query_domain(crate::SimulationDomain::Any)

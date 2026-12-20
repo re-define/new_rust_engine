@@ -91,6 +91,7 @@ impl EngineRuntime {
         Ok(())
     }
     pub(super) fn migrate(&mut self, frame: &mut Frame<'_>) -> Result<()> {
+        self.world.propagate_hierarchy_transforms();
         let late = self.world.migrate_dirty()?;
         frame.stream.migrations_this_frame += late;
         self.world.last_streaming_stats.migrations_this_frame = frame.stream.migrations_this_frame;

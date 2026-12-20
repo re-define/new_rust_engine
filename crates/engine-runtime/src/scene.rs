@@ -421,6 +421,7 @@ mod tests {
                     hysteresis_m: 2.,
                     prewarm_m: 8.,
                     max_error_px: 1.5,
+                    warmup_frames: 5,
                 }),
                 ..Default::default()
             },

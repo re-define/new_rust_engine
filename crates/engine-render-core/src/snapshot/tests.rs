@@ -1164,3 +1164,65 @@ fn far_shadow_stays_texel_snapped_after_large_world_translation() {
         reference = Some(far);
     }
 }
+
+#[test]
+fn fast_geo_zero_entity_extraction_reuses_shared_batch_and_unmounts_cleanly() -> anyhow::Result<()>
+{
+    let assets = AssetRegistry::new();
+    let mesh = assets.insert_named("fg_rock", engine_assets::primitives::unit_cube());
+    let mut world = World::new(Default::default(), 1)?;
+
+    let mut page = engine_world::FastGeoPage::new(glam::IVec3::ZERO, 0);
+    for i in 0..32u32 {
+        page.instances.push(engine_world::FastGeoInstance {
+            world_position: DVec3::new(i as f64 * 2.0, 0.0, 0.0),
+            mesh: mesh.id,
+            ..Default::default()
+        });
+    }
+    world.mount_fast_geo_page(std::sync::Arc::new(page));
+    assert_eq!(world.arena().used_blocks_count(), 0);
+
+    let mut cache = ExtractionCache::default();
+    let empty_skins = SkinSlices::default();
+    let make_input = |frame: u64| SnapshotInput {
+        time: test_time(frame),
+        camera: test_camera(),
+        prev_view_proj: Mat4::IDENTITY,
+        entity_skin_slices: &empty_skins,
+        entity_prev_skin_slices: &empty_skins,
+        foliage_skin_base: None,
+        prev_foliage_skin_base: None,
+        skin_matrices: vec![],
+        selected_entity: None,
+    };
+
+    let s1 = cache.extract(&world, &assets, make_input(1));
+    assert_eq!(s1.scene.instance_count(), 32);
+    let ptr1 = s1
+        .scene
+        .instance_batches()
+        .next()
+        .unwrap()
+        .geometry
+        .as_ptr();
+
+    // Steady frame 2 reuses the exact same Arc<RenderColumns> batch in O(1)!
+    let s2 = cache.extract(&world, &assets, make_input(2));
+    assert_eq!(s2.scene.instance_count(), 32);
+    assert_eq!(cache.reused_items, 32);
+    let ptr2 = s2
+        .scene
+        .instance_batches()
+        .next()
+        .unwrap()
+        .geometry
+        .as_ptr();
+    assert_eq!(ptr1, ptr2);
+
+    // Unmounting clears the FastGeo batch cleanly.
+    assert!(world.unmount_fast_geo_page(glam::IVec3::ZERO, 0));
+    let s3 = cache.extract(&world, &assets, make_input(3));
+    assert_eq!(s3.scene.instance_count(), 0);
+    Ok(())
+}

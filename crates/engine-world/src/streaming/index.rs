@@ -54,12 +54,14 @@ impl StreamIndex {
         plan: &StreamPlan,
         dt: Option<f32>,
         extra: &[DVec3],
+        weighted_sources: &[StreamingSource],
         mut visit: impl FnMut(Transition),
     ) {
         let cfg = &plan.cfg;
         let sources = plan.sources;
         let mut consider = |i, c: &mut Cell| {
-            let mut demand = plan.demand(c.coord, c.state, c.activity, extra);
+            let mut demand =
+                plan.demand_with_sources(c.coord, c.state, c.activity, extra, weighted_sources);
             c.hold.apply(c.state, &mut demand, cfg, dt);
             if c.state != demand.state || c.activity != demand.activity {
                 visit(Transition::new(i, c.coord, c.state, demand));
@@ -96,11 +98,19 @@ impl StreamIndex {
         let predicted = chunk_coord(sources.predicted, cfg.chunk_size_m);
         let sim = chunk_coord(sources.simulation, cfg.chunk_size_m);
         let windows = [(view, r), (predicted, r), (sim, sim_radius)];
-        for (c, rad) in windows.into_iter().chain(
-            extra
-                .iter()
-                .map(|&origin| (chunk_coord(origin, cfg.chunk_size_m), sim_radius)),
-        ) {
+        let extra_windows = extra
+            .iter()
+            .map(|&origin| (chunk_coord(origin, cfg.chunk_size_m), sim_radius))
+            .chain(weighted_sources.iter().map(|s| {
+                let rad_m = if s.radius_override_m > 0.0 {
+                    s.radius_override_m * 1.5 + cfg.ring_hysteresis_m + cfg.chunk_size_m
+                } else {
+                    plan.search_radius()
+                        .max(cfg.ranges().max_enter() + cfg.chunk_size_m)
+                };
+                (chunk_coord(s.position, cfg.chunk_size_m), radius(rad_m))
+            }));
+        for (c, rad) in windows.into_iter().chain(extra_windows) {
             let left = c.x.saturating_sub(rad);
             let right = c.x.saturating_add(rad);
             for z in c.z.saturating_sub(rad)..=c.z.saturating_add(rad) {
@@ -136,7 +146,7 @@ impl Transition {
         let desired = demand.state;
         // Collision changes are urgent. Cover holes ahead of speculative detail
         // upgrades. Use the same ordering for I/O admission and publication.
-        let priority = match (current, desired) {
+        let base_priority: u16 = match (current, desired) {
             (_, ActiveSim) => u16::MAX,
             (ActiveSim, _) => 62_000,
             (Unloaded, LoadedDormant) if demand.gain > 0.5 => 57_000,
@@ -146,6 +156,12 @@ impl Transition {
             (_, ProxyOnly) => 4_000,
             (_, Unloaded) => 1_000,
         };
+        let weight_bonus = if base_priority == u16::MAX || desired == Unloaded {
+            0u16
+        } else {
+            (demand.source_weight.clamp(0.0, 1.0) * 2_000.0) as u16
+        };
+        let priority = base_priority.saturating_add(weight_bonus);
         Self {
             index,
             coord,
@@ -153,7 +169,9 @@ impl Transition {
             desired,
             activity: demand.activity,
             priority,
-            distance: demand.distance_sq * (1. - 0.65 * demand.gain),
+            distance: demand.distance_sq
+                * (1. - 0.65 * demand.gain)
+                * (1.5 - 0.5 * demand.source_weight.clamp(0.0, 1.0)),
         }
     }
     pub fn toggle(self) -> bool {

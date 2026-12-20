@@ -46,6 +46,7 @@ pub(super) struct WorldPartition {
     representations: Option<crate::RepresentationIndex>,
     building: Option<build::Build>,
     other_origins: Vec<DVec3>,
+    extra_sources: Vec<crate::StreamingSource>,
 }
 impl World {
     pub fn install_representations(&mut self, index: crate::RepresentationIndex) {
@@ -53,6 +54,9 @@ impl World {
     }
     pub fn representation_index(&self) -> Option<&crate::RepresentationIndex> {
         self.partition.representations.as_ref()
+    }
+    pub fn representation_index_mut(&mut self) -> Option<&mut crate::RepresentationIndex> {
+        self.partition.representations.as_mut()
     }
     pub fn representation_selection(&self) -> Option<&crate::RepresentationSelection> {
         self.partition
@@ -77,6 +81,34 @@ impl World {
     pub fn simulation_origins(&self) -> &[DVec3] {
         &self.partition.other_origins
     }
+    /// Register weighted streaming anchors (split-screen players, portals, cinematic targets).
+    pub fn set_streaming_sources(&mut self, sources: &[crate::StreamingSource]) -> Result<()> {
+        for s in sources {
+            anyhow::ensure!(
+                s.position.is_finite()
+                    && s.forward.is_finite()
+                    && s.radius_override_m.is_finite()
+                    && s.radius_override_m >= 0.0
+                    && s.sector_half_angle_rad.is_finite()
+                    && s.sector_half_angle_rad >= 0.0,
+                "invalid StreamingSource"
+            );
+        }
+        self.partition.extra_sources.clear();
+        self.partition.extra_sources.extend_from_slice(sources);
+        Ok(())
+    }
+    pub fn streaming_sources(&self) -> &[crate::StreamingSource] {
+        &self.partition.extra_sources
+    }
+    /// Override slow-streaming warning / collision-blocking policy at runtime.
+    pub fn set_slow_streaming_policy(&mut self, policy: crate::SlowStreamingPolicy) -> Result<()> {
+        let mut next = self.config;
+        next.slow_streaming = policy;
+        next.validate()?;
+        self.config = next;
+        Ok(())
+    }
     pub fn activity_at(&self, pos: DVec3, primary: DVec3, was: SystemActivity) -> SystemActivity {
         self.config
             .ranges()
@@ -87,11 +119,15 @@ impl World {
     pub fn unload_chunk(&mut self, coord: IVec3) {
         self.partition.stream_index.reset(coord);
         self.retire_blocks(coord, Retire::All);
+        self.fast_geo.unmount_primary_for_chunk(coord);
         self.cancel_build(coord);
         self.partition.stream_queue.cancel(coord);
     }
 
     fn retire_blocks(&mut self, coord: IVec3, scope: Retire) {
+        if !matches!(scope, Retire::Overlay) {
+            self.fast_geo.unmount_primary_for_chunk(coord);
+        }
         let Some(mut chunk) = self.spatial.chunks.remove(&coord) else {
             return;
         };
@@ -192,6 +228,34 @@ impl World {
         self.stream(sources, Some(frame_id), view, dt)
     }
 
+    /// Stream concurrently across multiple camera viewports (split-screen, portals, PiP).
+    /// View 0 acts as the primary camera; secondary views are evaluated as high-priority
+    /// weighted `StreamingSource` anchors for this frame without losing previously registered anchors.
+    pub fn stream_multi_view(
+        &mut self,
+        views: &[(StreamSources, StreamView)],
+        budget_frame: Option<u64>,
+        dt: Option<f32>,
+    ) -> Result<StreamingStats> {
+        let Some(&(primary_src, primary_view)) = views.first() else {
+            return Ok(self.last_streaming_stats);
+        };
+        let saved_len = self.partition.extra_sources.len();
+        for &(src, _) in views.iter().skip(1) {
+            self.partition.extra_sources.push(crate::StreamingSource {
+                position: src.view,
+                forward: (src.predicted - src.view).normalize_or_zero(),
+                priority: 16,
+                radius_override_m: 0.0,
+                sector_half_angle_rad: std::f32::consts::PI,
+                activates_simulation: true,
+            });
+        }
+        let result = self.stream(primary_src, budget_frame, primary_view, dt);
+        self.partition.extra_sources.truncate(saved_len);
+        result
+    }
+
     fn set_residency(&mut self, change: Transition) {
         let chunk = self.ensure_chunk(change.coord, change.desired);
         chunk.residency = change.desired;
@@ -252,15 +316,39 @@ impl World {
 
     fn spawn_count(&self, coord: IVec3, desired: ChunkResidency, total: CellCounts) -> CellCounts {
         let mut count = total;
-        if let Some(slots) = self.partition.promoted.get(&coord) {
+        let overlay_layer = Layer::overlay(desired);
+        let promoted = self.partition.promoted.get(&coord);
+        if let Some(slots) = promoted {
             for (&(layer, index), &id) in slots {
                 if self.is_alive(id) {
                     if layer == Layer::Shared && index < total.shared {
                         count.shared -= 1
                     }
-                    if layer == Layer::overlay(desired) && index < total.overlay {
+                    if layer == overlay_layer && index < total.overlay {
                         count.overlay -= 1
                     }
+                }
+            }
+        }
+        if let Some(delta) = self.persistence.chunk_delta(coord) {
+            for &key in &delta.destroyed_slots {
+                let idx = key.index as usize;
+                let layer = match key.layer {
+                    crate::AuthoredLayerKind::Proxy => Layer::Proxy,
+                    crate::AuthoredLayerKind::Detail => Layer::Detail,
+                    crate::AuthoredLayerKind::Shared => Layer::Shared,
+                };
+                if promoted
+                    .and_then(|s| s.get(&(layer, idx)))
+                    .is_some_and(|&id| self.is_alive(id))
+                {
+                    continue;
+                }
+                if layer == Layer::Shared && idx < total.shared {
+                    count.shared = count.shared.saturating_sub(1);
+                }
+                if layer == overlay_layer && idx < total.overlay {
+                    count.overlay = count.overlay.saturating_sub(1);
                 }
             }
         }
@@ -304,6 +392,23 @@ impl World {
             .is_some_and(|&id| self.is_alive(id))
         {
             return false;
+        }
+        if !self.persistence.is_empty() {
+            let key = crate::AuthoredSlotKey {
+                layer: slot.0.kind(),
+                index: slot.1 as u32,
+            };
+            if self.persistence.is_destroyed(coord, key) {
+                return false;
+            }
+            if let Some(saved) = self.persistence.mutated_state(coord, key) {
+                d.world_position = saved.world_position;
+                d.rotation = saved.rotation;
+                d.scale = saved.scale;
+                if let Some(tags) = saved.tags {
+                    d.tags = tags;
+                }
+            }
         }
         d.tags.insert(EntityTags::SPATIALLY_LOADED);
         if slot.0 == Layer::Proxy {
@@ -380,11 +485,14 @@ impl World {
     fn publish_rows(
         &mut self,
         change: Transition,
-        rows: CellRows,
+        mut rows: CellRows,
         stats: &mut StreamingStats,
     ) -> Result<()> {
         let Transition { coord, desired, .. } = change;
         self.replace_overlay(change);
+        if let Some(page) = rows.fast_geo.take() {
+            self.fast_geo.mount(page);
+        }
         let total = rows.counts();
         for (index, mut d) in rows.into_rows().into_iter().enumerate() {
             let slot = total.slot(desired, index);
@@ -393,7 +501,9 @@ impl World {
             }
             let phys = d.tags.contains(EntityTags::PHYSICS_ACTIVE);
             let id = self.spawn_inner(d, Some((coord, slot.0)))?;
-            self.registry.locations[id.index as usize].source_row = slot.1 as u32;
+            let loc = &mut self.registry.locations[id.index as usize];
+            loc.source_row = slot.1 as u32;
+            loc.source_layer = slot.0.kind() as u8;
             if phys {
                 self.activity.entered_active_physics.push(id);
             }
@@ -435,11 +545,13 @@ impl World {
         let mut changes = std::mem::take(&mut self.partition.changes);
         changes.clear();
         stats.unloaded_blueprints = self.partition.stream_index.unloaded();
-        self.partition
-            .stream_index
-            .visit(&plan, dt, &self.partition.other_origins, |change| {
-                changes.push(change)
-            });
+        self.partition.stream_index.visit(
+            &plan,
+            dt,
+            &self.partition.other_origins,
+            &self.partition.extra_sources,
+            |change| changes.push(change),
+        );
         if let Some(b) = &self.partition.building
             && (!budgeted
                 || !changes.iter().any(|c| {
@@ -486,8 +598,9 @@ impl World {
         self.partition.stream_queue.discard_unrequested();
         let start = std::time::Instant::now();
         let mut committed = 0;
+        let mut committed_flags = vec![false; changes.len()];
         stats.deferred_transitions = changes.len() as u32;
-        for &change in &changes {
+        for (ci, &change) in changes.iter().enumerate() {
             let Transition {
                 coord,
                 current,
@@ -529,6 +642,61 @@ impl World {
             stats.unloaded_blueprints -= u32::from(current == Unloaded);
             stats.deferred_transitions -= 1;
             committed += 1;
+            committed_flags[ci] = true;
+        }
+
+        // Slow-streaming health detection & optional collision-critical blocking guard.
+        if budgeted {
+            let active_r = f64::from(cfg.ranges().max_enter().max(cfg.active_radius_m));
+            let warn_r = active_r * f64::from(cfg.slow_streaming.warning_ratio);
+            let block_r = active_r * f64::from(cfg.slow_streaming.block_ratio);
+            let size = f64::from(cfg.chunk_size_m);
+            let half = glam::DVec2::splat(0.5 * size);
+            let cell_edge_dist = |coord: IVec3, pos: DVec3| -> f64 {
+                let center = (glam::DVec2::new(f64::from(coord.x), f64::from(coord.z))
+                    + glam::DVec2::splat(0.5))
+                    * size;
+                let delta = center - glam::DVec2::new(pos.x, pos.z);
+                (delta.abs() - half).max(glam::DVec2::ZERO).length()
+            };
+
+            for (ci, &change) in changes.iter().enumerate() {
+                if committed_flags[ci]
+                    || change.desired != ActiveSim
+                    || change.current >= LoadedDormant
+                {
+                    continue;
+                }
+                let mut dist = cell_edge_dist(change.coord, sources.simulation);
+                for &src in &self.partition.extra_sources {
+                    if src.activates_simulation && src.priority <= 64 {
+                        dist = dist.min(cell_edge_dist(change.coord, src.position));
+                    }
+                }
+                if dist <= block_r {
+                    stats.slow_streaming_state = crate::SlowStreamingState::Blocking;
+                    if cfg.slow_streaming.block_on_collision_miss {
+                        self.cancel_build(change.coord);
+                        self.partition.stream_queue.cancel(change.coord);
+                        if self.commit_layer(change, &mut stats, None).is_ok() {
+                            self.partition.stream_index.set(
+                                change.index,
+                                change.desired,
+                                change.activity,
+                            );
+                            stats.unloaded_blueprints -= u32::from(change.current == Unloaded);
+                            stats.deferred_transitions =
+                                stats.deferred_transitions.saturating_sub(1);
+                            stats.chunks_loaded_this_frame += 1;
+                            stats.blocking_flushes += 1;
+                        }
+                    }
+                } else if dist <= warn_r {
+                    stats.slow_streaming_state = stats
+                        .slow_streaming_state
+                        .max(crate::SlowStreamingState::Warning);
+                }
+            }
         }
 
         self.partition.changes = changes;
@@ -548,6 +716,9 @@ impl World {
         stats.pending_builds = u32::from(self.partition.building.is_some());
         stats.pending_reads = self.partition.stream_queue.waiting() as u32;
         stats.total_entities = self.activity.entity_count;
+        stats.fast_geo_pages = self.fast_geo.page_count() as u32;
+        stats.fast_geo_instances = self.fast_geo.instance_count() as u32;
+        stats.fast_geo_colliders = self.fast_geo.collider_count() as u32;
         self.last_streaming_stats = stats;
         Ok(stats)
     }

@@ -11,6 +11,7 @@ pub struct EntityLocation {
     pub block_id: BlockId,
     pub row_index: u16,
     pub(super) source_row: u32,
+    pub(super) source_layer: u8,
     // Optional ECS columns use their own swap-remove order, independent of spatial rows.
     pub(crate) table: u32,
     pub(crate) page: u32,
@@ -39,6 +40,7 @@ impl Default for EntityLocation {
             block_id: BlockId::INVALID,
             row_index: 0,
             source_row: 0,
+            source_layer: 0,
             table: 0,
             page: 0,
             table_row: 0,
