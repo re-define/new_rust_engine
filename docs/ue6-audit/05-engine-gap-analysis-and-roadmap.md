@@ -321,8 +321,8 @@ $$\Delta \mathbf{p}_{32}(\mathbf{p}_A, \mathbf{p}_B) = \operatorname{f32}\!\left
   - 明确区分 `RayTracingTier::{None, StandardKhr, ClusterAccelerated, PathTracingSer}`，让上游自动适配 AMD / Intel / NVIDIA 全系光追硬件。
 - **在 `ComputePipelineDesc` / `GraphicsPipelineDesc` 加入 `specialization: &'a [SpecializationValue]`**，对接 SPIR-V 特化常量与 UE6 `SHADER_SPECIALIZATION_*` 理念。
 
-#### 优先级评级
-- **`P0`（核心短板）**：作为后端无关契约层，必须先扩展分级光追能力位与特化常量接口，才能解锁 `engine-rhi-vulkan` 的全厂商 KHR 光追支持与后续 `LumenPT` 演进。
+#### 优先级评级与落地状态
+- **`P0`（已落地）**：已完成 `RayTracingTier::{None, StandardKhr, ClusterAccelerated, PathTracingSer}`、`RayTracingCapabilities` 现代扩展位（`ray_tracing_pipeline` / `invocation_reorder` / `opacity_micromap` / `max_ray_recursion_depth`）、`DeviceCapabilities` 扩展位（`draw_indirect_count` / `descriptor_buffer` / `shader_object` / `max_push_constants_size`）、`SpecializationEntry`/`SpecializationValue` 管线特化常量及 `RenderEncoder::draw_indexed_indirect_count`。
 
 ---
 
@@ -372,8 +372,11 @@ $$\Delta \mathbf{p}_{32}(\mathbf{p}_A, \mathbf{p}_B) = \operatorname{f32}\!\left
 - **【P1】Sync2 全局内存屏障折叠**：在 `record_pass` 降级 `BarrierPlan` 时，将全部 `BufferBarrierDesc` 以及满足 `old_layout == new_layout` 的 `ImageBarrierDesc` 的 `(src_stage, src_access, dst_stage, dst_access)` 按位或归并到单条 `VkMemoryBarrier2`，减少 40%–70% 驱动屏障遍历 CPU 开销。
 - **【P2】硬件前沿扩展**：在探测到扩展时依次启用 `VK_KHR_ray_tracing_pipeline` + `VK_EXT/NV_ray_tracing_invocation_reorder`（支撑 `LumenPT`）、`VK_EXT_descriptor_buffer`（将 Push Data 扩至 256 B 并消除描述符池碎片）与 `VK_EXT_shader_object`。
 
-#### 优先级评级
-- **`P0`（核心短板）**：解除 NV CLAS 与标准 KHR 光追的强绑定是整个引擎走向跨厂商（AMD/Intel/全系 RTX）硬件光追的**第一优先级阻塞项**。
+#### 优先级评级与落地状态
+- **`P0`（核心 P0/P1 已落地）**：已在 [ray_tracing.rs](../../crates/engine-rhi-vulkan/src/ray_tracing.rs)、[device.rs](../../crates/engine-rhi-vulkan/src/device.rs)、[mega.rs](../../crates/engine-rhi-vulkan/src/mega.rs)、[convert.rs](../../crates/engine-rhi-vulkan/src/convert.rs) 与 [pipelines.rs](../../crates/engine-rhi-vulkan/src/pipelines.rs) 落地：
+  1. 标准 KHR 光追（`KhrRayTracingDevice` + `KhrBlas` 静态构建/动态 `ALLOW_UPDATE` refit + 通用 `RayTopLevel`）彻底与 NV `MegaDevice` 解耦；
+  2. 独立探测 RT Pipeline / SER / OMM / DescriptorBuffer / ShaderObject / `draw_indirect_count` / `max_push_constants_size`；
+  3. Sync2 全局内存屏障折叠（`build_vk_barriers_with_stats` + `RhiStats::barriers_input/barriers_submitted`，RTX 5070 实测 `afterlight` 单帧提交屏障 `386 -> 195`（降 49.5%，91.6 FPS，`faults: 0`）、`kovir` `345 -> 181`（降 47.5%，126.1 FPS，`faults: 0`））与 SPIR-V 特化常量（`PackedSpecialization`）及 `cmd_draw_indexed_indirect_count`。
 
 ---
 
@@ -409,8 +412,12 @@ $$\Delta \mathbf{p}_{32}(\mathbf{p}_A, \mathbf{p}_B) = \operatorname{f32}\!\left
   - 在 `rdg/transient.rs` 扩展 `TransientInterval` 为双管线围栏对 `(gfx_range, compute_range)`，将 `Gtao`、`LightingCache`、`VolumetricFog` 与 `Bloom` 逐步卸载至 `AsyncCompute` 队列并与主图形光栅重叠执行（目标释放 1.0–2.5 ms/帧 GPU 冒泡时间）。
 - **【P1】Runtime Virtual Texturing（RVT）**：复用现有 `VirtualTextureSystem` 页表与 `136×136` 物理池机制，新增 GPU Compute 页烘焙器（支持地形混合/路网/雪地足迹贴花）与实时快速 BC1/BC5 压缩 Pass，按需响应 SVT 同款反馈哈希流式刷新。
 
-#### 优先级评级
-- **`P0`（核心短板）**：`KhrBlasPool` + `FarFieldTLAS` 与 `SceneCulling` 空间哈希直接决定开放世界跨厂商硬件光追与百万实例/多阴影视图的吞吐上限。
+#### 优先级评级与落地状态
+- **`P0`（核心 P0/P1 已落地）**：已在 [ray_scene/khr_blas.rs](../../crates/engine-render-core/src/ray_scene/khr_blas.rs)、[gpu_scene/spatial_culling.rs](../../crates/engine-render-core/src/gpu_scene/spatial_culling.rs)、[rdg/batches.rs](../../crates/engine-render-core/src/rdg/batches.rs)、[rdg/transient.rs](../../crates/engine-render-core/src/rdg/transient.rs)、[rdg/lower.rs](../../crates/engine-render-core/src/rdg/lower.rs) 与 [virtual_texture/rvt.rs](../../crates/engine-render-core/src/virtual_texture/rvt.rs) 落地：
+  1. `RayScene` 按能力自动分派 NV CLAS 快路径或跨厂商 `KhrBlasPool` 标准 KHR 路径，并引入近/远场 `[180, 220] m` 衔接的 `FarFieldTlas`；
+  2. `SpatialHashSceneIndex`（8×8×8 块、64-bit `coarse_cell_mask`、64 实例 Chunk / 20B `PackedChunkAttributes`、32 视图多视锥粗剔除）随脏补丁增量接入 `GpuSceneCache`；
+  3. RDG 暴露两趟跨队列 Fork/Join 围栏计数、双管线安全 `TransientInterval`（`async_range` / `queue_mask`）与支持 `Load`/`DontCare` 的相邻 `RenderPass` 合并；
+  4. 落地 `RuntimeVirtualTexture`（RVT 页表祖先回退、世界坐标 `RvtDirtyRect` 脏区失效与帧预算烘焙队列）。
 
 ---
 
@@ -689,8 +696,8 @@ $$\Delta \mathbf{p}_{32}(\mathbf{p}_A, \mathbf{p}_B) = \operatorname{f32}\!\left
 - **目标文件**：新增 `crates/engine-ui/src/studio/environment.rs`（光照/大气/曝光/调试视图面板）、`crates/engine-ui/src/studio/timeline.rs`（120 帧波形图），扩展 `crates/engine-ui/src/viewport.rs`。
 - **基于现有开放 `UiCommand` + `StudioPanel` 零耦合扩展**：新增 `SetDebugView(DebugViewMode)`、`SetAtmosphereParams`、`SetExposureOverride`、`ReloadShaders` 等命令结构体并接入 `Controls` / `Environment` 面板，全程不破坏 `engine-ui` 仅依赖 `engine-telemetry` 的铁律。
 
-#### 优先级评级
-- **`P1`（显著提质提效）**：交互式光照/大气/调试视图面板是后续制作高质量自然与城镇场景（Look-Dev）不可或缺的生产力放大器。
+#### 优先级评级与落地状态
+- **`P1`（已落地）**：已新增 [studio/environment.rs](../../crates/engine-ui/src/studio/environment.rs)（时间/曝光 EV/雾密度/云覆盖/风力/8 档 `DebugViewMode`/`Reload Shaders`）、[studio/timeline.rs](../../crates/engine-ui/src/studio/timeline.rs)（120 帧波形图、`> 2x avg` 卡顿告警、RDG 瞬态显存条与 Sync2 屏障折叠比）与 `ViewportPlatform` 跨平台宿主诊断标签，并通过开放 `UiCommand` + `TelemetrySections` 端到端接入 `engine-runtime`，保持 `engine-ui` 唯一工作区依赖为 `engine-telemetry`。
 
 ---
 

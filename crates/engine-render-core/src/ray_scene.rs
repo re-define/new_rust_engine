@@ -1,7 +1,10 @@
 //! Mesh-local cluster geometry is shared by all placements. A camera-relative
 //! TLAS is rebuilt into the retired frame slot; BLAS addresses remain stable.
+mod khr_blas;
 mod surfaces;
 mod wind;
+
+pub use khr_blas::{FarFieldTlas, FarFieldTlasConfig, KhrBlasPool};
 
 use crate::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue, RenderSnapshot,
@@ -39,6 +42,11 @@ pub struct RayScene {
     templates: HashMap<AssetId, Arc<ClusterTemplate>>,
     /// Per-`AssetId` read-only wind templates + NV templates shared across poses and flight slots.
     shared_wind: HashMap<AssetId, Arc<wind::SharedWindAsset>>,
+    /// Vendor-agnostic standard KHR triangle BLAS cache used when NV CLAS is unavailable.
+    khr_pool: khr_blas::KhrBlasPool,
+    /// Secondary far-field TLAS for HLOD / proxy aggregates beyond `far_field_config.handoff_start_m`.
+    far_field: khr_blas::FarFieldTlas,
+    pub far_field_config: khr_blas::FarFieldTlasConfig,
     // Empty lists memoize meshes that require per-vertex skinning.
     articulated: HashMap<AssetId, Vec<(u32, Blas)>>,
     epoch: u64,
@@ -145,6 +153,12 @@ impl RayScene {
     pub fn surface(&self) -> u64 {
         if self.demand.surface { self.tlas } else { 0 }
     }
+    pub fn far_field_tlas(&self) -> u64 {
+        self.far_field.address()
+    }
+    pub fn far_field_instance_count(&self) -> u32 {
+        self.far_field.instance_count()
+    }
     pub(crate) fn reset(&mut self, demand: crate::config::RayDemand) {
         self.demand = demand;
         self.reads.clear();
@@ -156,6 +170,7 @@ impl RayScene {
         self.cutouts = 0;
         self.fixed_opaque = false;
         self.tlas = 0;
+        self.far_field.reset();
     }
     /// Consumers that reconstruct a surface, unlike any-hit shadow queries,
     /// read the vertex and material data behind these device addresses.
@@ -188,6 +203,7 @@ impl RayScene {
         let dirty = |id| !self.touched.contains_key(&id);
         self.articulated.retain(|&id, _| !dirty(id));
         self.templates.retain(|&id, _| !dirty(id));
+        self.khr_pool.retire(dirty, retire, deferred);
         for (_, shared) in self.shared_wind.extract_if(|&id, _| dirty(id)) {
             deferred.push(retire, shared);
         }
@@ -217,6 +233,14 @@ impl RayScene {
         assets: &AssetRegistry,
         input: RayInput<'_>,
     ) -> Result<()> {
+        use engine_rhi::RayTracingBackend;
+        // Dispatch to vendor-agnostic standard KHR triangle BLAS path on AMD/Intel/non-CLAS GPUs.
+        if !d.supports_cluster_acceleration()
+            && d.supports_ray_queries()
+            && d.supports_acceleration_structures()
+        {
+            return self.prepare_standard_khr(d, rdg, snapshot, assets, input);
+        }
         let RayInput {
             dir,
             skin,
@@ -657,6 +681,127 @@ impl RayScene {
             true,
         );
         self.tlas = slot.top.as_ref().unwrap().address;
+        Ok(())
+    }
+
+    /// Standard Vulkan KHR triangle BLAS + TLAS fallback path for GPUs without `VK_NV_cluster_acceleration_structure`
+    /// (AMD RDNA2/3/4, Intel Arc, RTX 20/30), including optional far-field HLOD TLAS separation.
+    fn prepare_standard_khr(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        rdg: &mut GpuSystemGraph,
+        snapshot: &RenderSnapshot,
+        assets: &AssetRegistry,
+        input: RayInput<'_>,
+    ) -> Result<()> {
+        let frame_slot = snapshot.time.frame_id as usize % MAX_FRAMES_IN_FLIGHT;
+        let slot = &mut self.slots[frame_slot];
+        slot.resources = BuildResources::default();
+        let origin = snapshot.camera.world_pos;
+        let mut blas_builds = Vec::new();
+        let mut instances = Instances::new(snapshot.scene.entity_instance_count());
+        let mut far_instances = Vec::new();
+
+        for item in snapshot.scene.instances() {
+            let model = item.model_at(origin);
+            let id = item.geometry().mesh.id;
+            if !id.is_valid() || !model.is_finite() || model.determinant().abs() < 1e-12 {
+                continue;
+            }
+            let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
+                continue;
+            };
+            self.touched.insert(id, self.epoch);
+            let mat = (input.materials)(item.surface().material);
+            let surface = Surface {
+                material: mat,
+                tint: pack_unorm8x4(item.surface().tint),
+                casts: item.geometry().cast_shadow,
+            };
+            let Some(blas) =
+                self.khr_pool
+                    .ensure_static(d, id, &mesh, !mat.cutout, &mut blas_builds)?
+            else {
+                continue;
+            };
+            let dist = model.w_axis.truncate().length();
+            if self
+                .far_field_config
+                .includes_far(dist, item.bounds().radius)
+            {
+                let mask = 2 | u32::from(surface.casts);
+                far_instances.push(RayInstance {
+                    transform: transform(model),
+                    id_and_mask: (far_instances.len() as u32) | (mask << 24),
+                    flags: 0,
+                    blas: blas.address,
+                });
+            }
+            if dist <= self.far_field_config.handoff_end_m || !self.far_field_config.enabled {
+                let prev = if item.motion_valid() {
+                    item.previous_model_at(origin)
+                } else {
+                    model
+                };
+                instances.emit_animated(model, prev, blas, surface);
+            }
+        }
+
+        let blocks = &snapshot.scene.static_frame;
+        for page in blocks.pages.iter().flat_map(|p| blocks.sources(p)) {
+            let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(page.mesh)) else {
+                continue;
+            };
+            self.touched.insert(page.mesh, self.epoch);
+            let mat = (input.materials)(MaterialKey::new(page.material));
+            let surface = Surface {
+                material: mat,
+                tint: page.tint,
+                casts: page.cast_shadow,
+            };
+            let Some(blas) =
+                self.khr_pool
+                    .ensure_static(d, page.mesh, &mesh, !mat.cutout, &mut blas_builds)?
+            else {
+                continue;
+            };
+            let delta = (page.origin - origin).as_vec3();
+            for row in &page.rows {
+                if let Some(xform) = static_row_transform(row.model, delta) {
+                    instances.emit_raw(xform, blas, surface);
+                }
+            }
+        }
+
+        for build in blas_builds {
+            rdg.add_image_system(
+                "RaySceneBuildKhrBLAS",
+                vec![],
+                GpuCommand::Acceleration(build),
+                true,
+            );
+        }
+
+        let (address, buffer) = instances.upload(d, &mut slot.bindings)?;
+        self.bindings = address;
+        self.fixed_opaque = instances.fixed_opaque;
+        self.cutouts = if instances.needs_coverage { address } else { 0 };
+        self.reads.push(buffer);
+        self.reads.extend(self.khr_pool.handles());
+        if let Some(frame) = rdg.resources_mut() {
+            let site = engine_rhi_vulkan::ResourceSite::new("RayScene", "KhrBlasPool", "Graphics");
+            frame.buffer(buffer, site, false)?;
+            self.khr_pool.declare(frame, site)?;
+        }
+        let build = RayTopLevel::prepare(d, &mut slot.top, &instances.tlas)?;
+        rdg.add_image_system(
+            "RaySceneBuildKhrTLAS",
+            vec![],
+            GpuCommand::Acceleration(build),
+            true,
+        );
+        self.tlas = slot.top.as_ref().unwrap().address;
+        self.far_field.prepare(d, rdg, frame_slot, &far_instances)?;
         Ok(())
     }
 }

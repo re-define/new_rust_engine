@@ -7,10 +7,38 @@ use gpui::{AnyElement, Window, canvas, prelude::*};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::rc::Rc;
 
+/// Active OS presentation backend for `ViewportSurface`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewportPlatform {
+    Win32Popup,
+    LinuxWayland,
+    LinuxX11,
+    MacOsMetal,
+    HeadlessFallback,
+}
+
+impl ViewportPlatform {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Win32Popup => "Win32 Vulkan Child Popup",
+            Self::LinuxWayland => "Linux Wayland Subsurface",
+            Self::LinuxX11 => "Linux X11 Child Window",
+            Self::MacOsMetal => "macOS CAMetalLayer Subview",
+            Self::HeadlessFallback => "Headless / Offscreen Fallback",
+        }
+    }
+}
+
 pub trait ViewportSurface {
     fn raw_window_handle(&self) -> Option<RawWindowHandle>;
     fn raw_display_handle(&self) -> Option<RawDisplayHandle>;
     fn extent(&self) -> Option<[u32; 2]>;
+    fn platform(&self) -> ViewportPlatform {
+        ViewportPlatform::HeadlessFallback
+    }
+    fn diagnostic_label(&self) -> &'static str {
+        self.platform().label()
+    }
     fn bind_pointer(&self, _send: Box<dyn Fn(InputEvent)>) {}
     fn cancel_drag(&self) {}
     fn element(self: Rc<Self>) -> AnyElement;
@@ -303,6 +331,10 @@ mod win32 {
 
         fn raw_display_handle(&self) -> Option<RawDisplayHandle> {
             Some(RawDisplayHandle::Windows(WindowsDisplayHandle::new()))
+        }
+
+        fn platform(&self) -> ViewportPlatform {
+            ViewportPlatform::Win32Popup
         }
 
         fn extent(&self) -> Option<[u32; 2]> {

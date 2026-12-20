@@ -192,8 +192,71 @@ impl ColorBlendAttachment {
     }
 }
 
+/// Typed SPIR-V specialization constant value applied at pipeline creation time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SpecializationValue {
+    Bool(bool),
+    I32(i32),
+    U32(u32),
+    F32(f32),
+}
+
+impl SpecializationValue {
+    /// Encode as little-endian bytes for `VkSpecializationInfo` (`VkBool32` is 4 bytes).
+    #[inline]
+    pub const fn to_le_bytes(self) -> [u8; 4] {
+        match self {
+            Self::Bool(v) => (v as u32).to_le_bytes(),
+            Self::I32(v) => v.to_le_bytes(),
+            Self::U32(v) => v.to_le_bytes(),
+            Self::F32(v) => v.to_le_bytes(),
+        }
+    }
+}
+
+/// One SPIR-V specialization constant binding (`layout(constant_id = N)`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpecializationEntry {
+    pub constant_id: u32,
+    pub value: SpecializationValue,
+}
+
+impl SpecializationEntry {
+    #[inline]
+    pub const fn bool(constant_id: u32, value: bool) -> Self {
+        Self {
+            constant_id,
+            value: SpecializationValue::Bool(value),
+        }
+    }
+
+    #[inline]
+    pub const fn u32(constant_id: u32, value: u32) -> Self {
+        Self {
+            constant_id,
+            value: SpecializationValue::U32(value),
+        }
+    }
+
+    #[inline]
+    pub const fn i32(constant_id: u32, value: i32) -> Self {
+        Self {
+            constant_id,
+            value: SpecializationValue::I32(value),
+        }
+    }
+
+    #[inline]
+    pub const fn f32(constant_id: u32, value: f32) -> Self {
+        Self {
+            constant_id,
+            value: SpecializationValue::F32(value),
+        }
+    }
+}
+
 /// Complete graphics pipeline descriptor supporting color attachments, blending,
-/// depth/stencil configuration, raster state, MSAA, and Vertex or Task+Mesh stages.
+/// depth/stencil configuration, raster state, MSAA, SPIR-V specialization, and Vertex or Task+Mesh stages.
 #[derive(Clone, Copy, Debug)]
 pub struct GraphicsPipelineDesc<'a> {
     pub stages: GraphicsShaderStages<'a>,
@@ -211,6 +274,8 @@ pub struct GraphicsPipelineDesc<'a> {
     pub samples: SampleCount,
     /// Optional `(constant_factor, slope_factor)` depth bias.
     pub depth_bias: Option<(f32, f32)>,
+    /// Optional SPIR-V specialization constants applied to all shader stages in the pipeline.
+    pub specialization: &'a [SpecializationEntry],
 }
 
 impl<'a> GraphicsPipelineDesc<'a> {
@@ -243,6 +308,7 @@ impl<'a> GraphicsPipelineDesc<'a> {
             polygon_mode: PolygonMode::Fill,
             samples: SampleCount::Type1,
             depth_bias: None,
+            specialization: &[],
         }
     }
 
@@ -267,7 +333,14 @@ impl<'a> GraphicsPipelineDesc<'a> {
             polygon_mode: PolygonMode::Fill,
             samples: SampleCount::Type1,
             depth_bias: None,
+            specialization: &[],
         }
+    }
+
+    #[inline]
+    pub const fn with_specialization(mut self, entries: &'a [SpecializationEntry]) -> Self {
+        self.specialization = entries;
+        self
     }
 }
 
@@ -275,6 +348,8 @@ impl<'a> GraphicsPipelineDesc<'a> {
 pub struct ComputePipelineDesc<'a> {
     pub code: &'a [u8],
     pub entry_point: &'a str,
+    /// Optional SPIR-V specialization constants applied to the compute shader stage.
+    pub specialization: &'a [SpecializationEntry],
 }
 
 impl<'a> ComputePipelineDesc<'a> {
@@ -282,6 +357,79 @@ impl<'a> ComputePipelineDesc<'a> {
         Self {
             code,
             entry_point: "main",
+            specialization: &[],
         }
+    }
+
+    #[inline]
+    pub const fn with_specialization(mut self, entries: &'a [SpecializationEntry]) -> Self {
+        self.specialization = entries;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder::{DeviceCapabilities, RayTracingCapabilities, RayTracingTier};
+
+    #[test]
+    fn specialization_values_encode_four_byte_words() {
+        assert_eq!(
+            SpecializationEntry::bool(0, true).value.to_le_bytes(),
+            1u32.to_le_bytes()
+        );
+        assert_eq!(
+            SpecializationEntry::bool(0, false).value.to_le_bytes(),
+            0u32.to_le_bytes()
+        );
+        assert_eq!(
+            SpecializationEntry::u32(1, 42).value.to_le_bytes(),
+            42u32.to_le_bytes()
+        );
+        assert_eq!(
+            SpecializationEntry::i32(2, -7).value.to_le_bytes(),
+            (-7i32).to_le_bytes()
+        );
+        assert_eq!(
+            SpecializationEntry::f32(3, 1.5).value.to_le_bytes(),
+            1.5f32.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn ray_tracing_tiers_classify_all_vendor_profiles() {
+        let none = RayTracingCapabilities::default();
+        assert_eq!(none.tier(), RayTracingTier::None);
+        assert!(!none.supports_standard_khr());
+
+        let amd_rdna = RayTracingCapabilities {
+            ray_query: true,
+            acceleration_structure: true,
+            ..Default::default()
+        };
+        assert_eq!(amd_rdna.tier(), RayTracingTier::StandardKhr);
+        assert!(amd_rdna.supports_standard_khr());
+
+        let nv_clas = RayTracingCapabilities {
+            cluster_acceleration: true,
+            ..amd_rdna
+        };
+        assert_eq!(nv_clas.tier(), RayTracingTier::ClusterAccelerated);
+
+        let ser = RayTracingCapabilities {
+            ray_tracing_pipeline: true,
+            invocation_reorder: true,
+            ..nv_clas
+        };
+        assert_eq!(ser.tier(), RayTracingTier::PathTracingSer);
+
+        let caps = DeviceCapabilities {
+            draw_indirect_count: true,
+            max_push_constants_size: 256,
+            ray_tracing: ser,
+            ..Default::default()
+        };
+        assert_eq!(caps.ray_tracing.tier(), RayTracingTier::PathTracingSer);
     }
 }

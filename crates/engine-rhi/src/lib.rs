@@ -19,7 +19,7 @@ pub use commands::{
 };
 pub use encoder::{
     DeviceCapabilities, ExtensionRequest, ImmediateEncoder, NativeDeviceProbe, RayTracingBackend,
-    RayTracingCapabilities, RenderEncoder,
+    RayTracingCapabilities, RayTracingTier, RenderEncoder,
 };
 pub use handles::{
     BufferHandle, CommandBufferHandle, DescriptorSetHandle, DeviceSize, ImageHandle,
@@ -29,7 +29,7 @@ pub use handles::{
 pub use pipeline::{
     BlendFactor, BlendOp, ColorBlendAttachment, ColorWriteMask, CompareOp, ComputePipelineDesc,
     CullMode, FrontFace, GraphicsPipelineDesc, GraphicsShaderStages, PolygonMode, RasterSource,
-    SampleCount,
+    SampleCount, SpecializationEntry, SpecializationValue,
 };
 pub use surface::{AcquireStatus, PresentMode, SurfaceColorSpace, SwapchainConfig};
 pub use types::{

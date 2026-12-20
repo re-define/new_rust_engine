@@ -2,8 +2,8 @@
 //! No chunk collection or formatting is needed in a headless frame.
 use super::*;
 use crate::telemetry::{
-    ChunkEntityEntry, ChunkInspectorSnapshot, StudioControlState, TelemetrySections,
-    TelemetrySnapshot, UiCommand, commands as ui_cmd,
+    ChunkEntityEntry, ChunkInspectorSnapshot, FrameTimingSample, StudioControlState,
+    TelemetrySections, TelemetrySnapshot, UiCommand, commands as ui_cmd,
 };
 
 impl EngineRuntime {
@@ -48,6 +48,43 @@ impl EngineRuntime {
                 if c.0 {
                     self.hour_override = None;
                 }
+            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetEnvironment>() {
+                let env = c.0;
+                if (env.hour_of_day - self.environment_controls.hour_of_day).abs() > 1e-3 {
+                    self.day_cycle_enabled = false;
+                    self.hour_override = Some(env.hour_of_day.rem_euclid(24.0));
+                }
+                self.render_config.options.exposure = if env.exposure_ev.abs() < 1e-3 {
+                    engine_render_core::CameraExposure::Auto
+                } else {
+                    engine_render_core::CameraExposure::Fixed {
+                        gain_ev: env.exposure_ev.clamp(-8.0, 8.0),
+                    }
+                };
+                self.render_config.atmosphere.fog_height_params[1] =
+                    (0.00022 * env.fog_density.clamp(0.0, 4.0)).max(0.0);
+                self.render_config.options.fog = if env.fog_density > 0.01 {
+                    engine_render_core::FogMode::Scene
+                } else {
+                    engine_render_core::FogMode::Off
+                };
+                self.render_config.atmosphere.cloud_layer[2] = env.cloud_coverage.clamp(0.0, 1.0);
+                self.render_config.options.clouds = if env.cloud_coverage > 0.01 {
+                    engine_render_core::CloudMode::Scene
+                } else {
+                    engine_render_core::CloudMode::Clear
+                };
+                let reload_count = self.environment_controls.shader_reload_count;
+                self.environment_controls = env;
+                self.environment_controls.shader_reload_count = reload_count;
+            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetDebugView>() {
+                self.environment_controls.debug_view = c.0;
+            } else if cmd.is::<ui_cmd::ReloadShaders>() {
+                self.environment_controls.shader_reload_count = self
+                    .environment_controls
+                    .shader_reload_count
+                    .saturating_add(1);
+                self.render_config.capture_graph = true;
             } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetViewportExtent>() {
                 let ext = c.0;
                 if ext[0] > 0 && ext[1] > 0 {
@@ -70,12 +107,48 @@ impl EngineRuntime {
         celestial_phase: &str,
     ) {
         let now = Instant::now();
+        let mut raw_wall_ms = self.smoothed_wall_ms;
         if let Some(prev) = self.last_frame_instant.replace(now) {
             let wall_ms = (now.duration_since(prev).as_secs_f32() * 1000.0).clamp(0.5, 250.0);
+            raw_wall_ms = wall_ms;
             self.smoothed_wall_ms = self.smoothed_wall_ms * 0.85 + wall_ms * 0.15;
         }
         let stream_stats = &frame.stream;
         let metrics = &outcome.metrics;
+        let gpu_profile = self.render_thread.gpu_profiler.latest();
+        let gpu_ms = gpu_profile
+            .as_ref()
+            .map(|g| {
+                g.batches
+                    .iter()
+                    .filter_map(|b| b.duration_ms())
+                    .sum::<f64>() as f32
+            })
+            .unwrap_or(0.0);
+        self.frame_timeline.push(FrameTimingSample {
+            frame_id: outcome.time.frame_id,
+            gt_ms: outcome.gt_ms,
+            rt_ms: metrics.rt_ms,
+            rhi_ms: metrics.rhi.last_submit_ms,
+            gpu_ms,
+            phys_ms: self.last_physics_output.step_ms,
+            frame_ms: raw_wall_ms,
+            hitch: false,
+        });
+        let transient_physical = metrics
+            .gpu_memory
+            .allocations
+            .usage(engine_telemetry::MemoryClass::Transient)
+            .bytes;
+        self.frame_timeline.update_rdg_metrics(
+            transient_physical,
+            metrics.rdg.transient_heap_saved_bytes,
+            metrics.rdg.executed_passes as u32,
+            metrics.rdg.cross_queue_forks as u32,
+            metrics.rhi.barriers_input,
+            metrics.rhi.barriers_submitted,
+        );
+        self.environment_controls.hour_of_day = frame.camera.hour_of_day;
         let controls = self.world.resource::<crate::SceneControls>();
         // Refresh the full World Partition grid summary every 4 frames or on chunk transition
         if self.cached_chunk_summary.is_empty()
@@ -107,7 +180,7 @@ impl EngineRuntime {
             gt_ms: outcome.gt_ms,
             rt_ms: metrics.rt_ms,
             rhi_ms: metrics.rhi.last_submit_ms,
-            gpu_profile: self.render_thread.gpu_profiler.latest(),
+            gpu_profile,
             gpu_memory: metrics.gpu_memory,
             phys_ms: self.last_physics_output.step_ms,
             cpu_blocks_used: self.world.arena().used_blocks_count(),
@@ -153,6 +226,8 @@ impl EngineRuntime {
                     taa_enabled: self.render_config.enable_taa,
                     day_cycle_enabled: self.day_cycle_enabled,
                 });
+                sections.insert(self.environment_controls);
+                sections.insert(self.frame_timeline.clone());
                 sections
             },
         };

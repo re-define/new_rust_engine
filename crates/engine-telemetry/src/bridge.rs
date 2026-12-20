@@ -121,13 +121,195 @@ impl UiCommand {
         Self::new(commands::SetDayCycleEnabled(enabled))
     }
 
+    pub fn set_environment(controls: EnvironmentControls) -> Self {
+        Self::new(commands::SetEnvironment(controls))
+    }
+
+    pub fn set_debug_view(mode: DebugViewMode) -> Self {
+        Self::new(commands::SetDebugView(mode))
+    }
+
+    pub fn reload_shaders() -> Self {
+        Self::new(commands::ReloadShaders)
+    }
+
     pub fn shutdown() -> Self {
         Self::new(commands::Shutdown)
     }
 }
 
+/// Interactive Studio Look-Dev debug visualization mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DebugViewMode {
+    #[default]
+    Lit,
+    VisBuffer,
+    Overdraw,
+    WorldCache,
+    VsmPages,
+    MotionVectors,
+    Roughness,
+    Normals,
+}
+
+impl DebugViewMode {
+    pub const ALL: [Self; 8] = [
+        Self::Lit,
+        Self::VisBuffer,
+        Self::Overdraw,
+        Self::WorldCache,
+        Self::VsmPages,
+        Self::MotionVectors,
+        Self::Roughness,
+        Self::Normals,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Lit => "Lit",
+            Self::VisBuffer => "VisBuf",
+            Self::Overdraw => "Overdraw",
+            Self::WorldCache => "WorldCache",
+            Self::VsmPages => "VSM",
+            Self::MotionVectors => "Motion",
+            Self::Roughness => "Rough",
+            Self::Normals => "Normal",
+        }
+    }
+}
+
+/// Live Look-Dev environment parameters synchronized between `engine-ui` and `engine-runtime`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EnvironmentControls {
+    pub hour_of_day: f32,
+    pub exposure_ev: f32,
+    pub fog_density: f32,
+    pub cloud_coverage: f32,
+    pub wind_strength: f32,
+    pub debug_view: DebugViewMode,
+    pub shader_reload_count: u32,
+}
+
+impl Default for EnvironmentControls {
+    fn default() -> Self {
+        Self {
+            hour_of_day: 16.5,
+            exposure_ev: 0.0,
+            fog_density: 1.0,
+            cloud_coverage: 0.35,
+            wind_strength: 1.0,
+            debug_view: DebugViewMode::Lit,
+            shader_reload_count: 0,
+        }
+    }
+}
+
+/// Single frame timing sample stored inside `FrameTimelineHistory`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameTimingSample {
+    pub frame_id: u64,
+    pub gt_ms: f32,
+    pub rt_ms: f32,
+    pub rhi_ms: f32,
+    pub gpu_ms: f32,
+    pub phys_ms: f32,
+    pub frame_ms: f32,
+    pub hitch: bool,
+}
+
+/// 120-frame rolling performance timeline, hitch detector (`frame_ms > 2x avg`), and
+/// RDG transient memory + Sync2 barrier folding summary published to Studio UI.
+#[derive(Clone, Debug, Default)]
+pub struct FrameTimelineHistory {
+    pub samples: Vec<FrameTimingSample>,
+    pub avg_frame_ms: f32,
+    pub p99_frame_ms: f32,
+    pub hitch_threshold_ms: f32,
+    pub hitch_count: u32,
+    pub latest_hitch: bool,
+    pub rdg_transient_physical_bytes: u64,
+    pub rdg_transient_saved_bytes: u64,
+    pub rdg_executed_passes: u32,
+    pub rdg_cross_queue_forks: u32,
+    pub rdg_barriers_input: u32,
+    pub rdg_barriers_submitted: u32,
+}
+
+impl FrameTimelineHistory {
+    pub const CAPACITY: usize = 120;
+
+    pub fn push(&mut self, mut sample: FrameTimingSample) {
+        let baseline = if self.samples.len() >= 8 {
+            self.avg_frame_ms.max(4.0)
+        } else {
+            16.67
+        };
+        let threshold = (baseline * 2.0).max(20.0);
+        sample.hitch = sample.frame_ms > threshold;
+        self.latest_hitch = sample.hitch;
+        if sample.hitch {
+            self.hitch_count = self.hitch_count.saturating_add(1);
+        }
+        if self.samples.len() >= Self::CAPACITY {
+            self.samples.remove(0);
+        }
+        self.samples.push(sample);
+        self.recompute_stats();
+    }
+
+    pub fn update_rdg_metrics(
+        &mut self,
+        transient_physical_bytes: u64,
+        transient_saved_bytes: u64,
+        executed_passes: u32,
+        cross_queue_forks: u32,
+        barriers_input: u32,
+        barriers_submitted: u32,
+    ) {
+        self.rdg_transient_physical_bytes = transient_physical_bytes;
+        self.rdg_transient_saved_bytes = transient_saved_bytes;
+        self.rdg_executed_passes = executed_passes;
+        self.rdg_cross_queue_forks = cross_queue_forks;
+        self.rdg_barriers_input = barriers_input;
+        self.rdg_barriers_submitted = barriers_submitted;
+    }
+
+    fn recompute_stats(&mut self) {
+        if self.samples.is_empty() {
+            self.avg_frame_ms = 0.0;
+            self.p99_frame_ms = 0.0;
+            self.hitch_threshold_ms = 20.0;
+            return;
+        }
+        let sum: f32 = self.samples.iter().map(|s| s.frame_ms).sum();
+        self.avg_frame_ms = sum / self.samples.len() as f32;
+        self.hitch_threshold_ms = (self.avg_frame_ms * 2.0).max(20.0);
+        let mut sorted: Vec<f32> = self.samples.iter().map(|s| s.frame_ms).collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let p99_idx = ((sorted.len() * 99) / 100).min(sorted.len() - 1);
+        self.p99_frame_ms = sorted[p99_idx];
+    }
+
+    #[inline]
+    pub fn transient_saved_percent(&self) -> f32 {
+        let total = self.rdg_transient_physical_bytes + self.rdg_transient_saved_bytes;
+        if total == 0 {
+            0.0
+        } else {
+            (self.rdg_transient_saved_bytes as f64 / total as f64 * 100.0) as f32
+        }
+    }
+
+    #[inline]
+    pub fn barriers_folded(&self) -> u32 {
+        self.rdg_barriers_input
+            .saturating_sub(self.rdg_barriers_submitted)
+    }
+}
+
 /// Built-in Studio & engine control commands carried inside [`UiCommand`].
 pub mod commands {
+    use super::{DebugViewMode, EnvironmentControls};
     use engine_core::EntityId;
 
     #[derive(Clone, Copy, Debug)]
@@ -148,6 +330,12 @@ pub mod commands {
     pub struct SetTaaEnabled(pub bool);
     #[derive(Clone, Copy, Debug)]
     pub struct SetDayCycleEnabled(pub bool);
+    #[derive(Clone, Copy, Debug)]
+    pub struct SetEnvironment(pub EnvironmentControls);
+    #[derive(Clone, Copy, Debug)]
+    pub struct SetDebugView(pub DebugViewMode);
+    #[derive(Clone, Copy, Debug)]
+    pub struct ReloadShaders;
     #[derive(Clone, Copy, Debug)]
     pub struct Shutdown;
 }
@@ -322,4 +510,35 @@ pub fn create_ui_bridge() -> (UiBridge, EngineBridgeEnd) {
             telemetry_tx,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeline_history_bounds_capacity_and_flags_hitches() {
+        let mut h = FrameTimelineHistory::default();
+        for i in 1..=130u64 {
+            let ms = if i == 50 { 42.0 } else { 8.0 };
+            h.push(FrameTimingSample {
+                frame_id: i,
+                gt_ms: 2.0,
+                rt_ms: 3.0,
+                rhi_ms: 0.5,
+                gpu_ms: ms,
+                phys_ms: 0.4,
+                frame_ms: ms,
+                hitch: false,
+            });
+        }
+        assert_eq!(h.samples.len(), FrameTimelineHistory::CAPACITY);
+        assert_eq!(h.hitch_count, 1);
+        assert!(h.samples.iter().any(|s| s.frame_id == 50 && s.hitch));
+        assert!(h.p99_frame_ms >= 8.0);
+
+        h.update_rdg_metrics(64 * 1024 * 1024, 64 * 1024 * 1024, 82, 2, 372, 110);
+        assert!((h.transient_saved_percent() - 50.0).abs() < 0.01);
+        assert_eq!(h.barriers_folded(), 262);
+    }
 }

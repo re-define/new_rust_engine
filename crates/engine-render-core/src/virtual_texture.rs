@@ -7,9 +7,11 @@
 //! decoded bytes. `upload` publishes tiles and table changes in the same
 //! transfer batch. Refinement resolves the old mip through the live table.
 mod reads;
+pub mod rvt;
 mod upload;
 pub use reads::TileIoStats;
 use reads::TileReads;
+pub use rvt::{RuntimeVirtualTexture, RvtBakeJob, RvtConfig, RvtDirtyRect, RvtPageKey, RvtStats};
 
 use crate::paging::{PageBudgets, PageLru};
 use anyhow::Result;

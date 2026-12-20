@@ -100,11 +100,39 @@ fn place(mut async_system: Vec<bool>, deps: &Dependencies) -> (Vec<usize>, Vec<W
     }
 }
 
+/// Explicit cross-queue synchronization fence record emitted by two-pass Fork/Join analysis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CrossQueueWaveFence {
+    pub fork_batch: usize,
+    pub compute_batch: usize,
+    pub join_batch: usize,
+    pub fork_pass: usize,
+    pub join_pass: usize,
+    pub compute_passes: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct CrossQueueFencePlan {
+    pub waves: Vec<CrossQueueWaveFence>,
+}
+
+impl CrossQueueFencePlan {
+    #[inline]
+    pub fn fork_count(&self) -> usize {
+        self.waves.len()
+    }
+
+    #[inline]
+    pub fn join_count(&self) -> usize {
+        self.waves.len()
+    }
+}
+
 pub(super) fn schedule_batches(
     systems: &[GpuSystem],
     deps: &Dependencies,
     enabled: bool,
-) -> (Vec<BatchPlan>, usize) {
+) -> (Vec<BatchPlan>, usize, CrossQueueFencePlan) {
     use RhiQueueKind::{AsyncCompute, Graphics};
     let eligible = |s: &GpuSystem| {
         s.queue == RdgQueue::AsyncCompute
@@ -120,16 +148,21 @@ pub(super) fn schedule_batches(
         return (
             vec![BatchPlan::new(Graphics, (0..systems.len()).collect())],
             0,
+            CrossQueueFencePlan::default(),
         );
     }
     let (graphics, waves) = place(systems.iter().map(eligible).collect(), deps);
     let mut batches = Vec::with_capacity(3 * waves.len() + 1);
+    let mut fence_plan = CrossQueueFencePlan {
+        waves: Vec::with_capacity(waves.len()),
+    };
     let mut cursor = 0;
     let mut pending_join = Vec::new();
     let async_count = systems.len() - graphics.len();
     for wave in waves {
         let end = wave.fork + 1;
         let fork_index = batches.len();
+        let compute_passes = wave.members.len();
         let mut fork = BatchPlan::new(Graphics, graphics[cursor..end].to_vec());
         fork.wait_batches = pending_join;
         fork.needs_signal = true;
@@ -153,13 +186,22 @@ pub(super) fn schedule_batches(
         batches.push(compute);
         batches.push(BatchPlan::new(Graphics, graphics[end..wave.join].to_vec()));
         // The next fork is also the previous join. No empty submission.
+        let join_batch = batches.len();
+        fence_plan.waves.push(CrossQueueWaveFence {
+            fork_batch: fork_index,
+            compute_batch: fork_index + 1,
+            join_batch,
+            fork_pass: graphics[wave.fork],
+            join_pass: graphics[wave.join],
+            compute_passes,
+        });
         pending_join = vec![(fork_index + 1, stages)];
         cursor = wave.join;
     }
     let mut tail = BatchPlan::new(Graphics, graphics[cursor..].to_vec());
     tail.wait_batches = pending_join;
     batches.push(tail);
-    (batches, async_count)
+    (batches, async_count, fence_plan)
 }
 
 fn handoff(

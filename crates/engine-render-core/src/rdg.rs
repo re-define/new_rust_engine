@@ -422,6 +422,8 @@ pub struct RdgCompileReport {
     pub split_barrier_events: usize,
     pub merged_render_passes: usize,
     pub async_compute_passes: usize,
+    pub cross_queue_forks: usize,
+    pub cross_queue_joins: usize,
     pub submit_batches: usize,
     pub transient_heap_saved_bytes: u64,
 }

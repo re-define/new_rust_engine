@@ -397,6 +397,8 @@ pub struct EngineRuntime {
     pub hour_override: Option<f32>,
     pub viewport_extent: [u32; 2],
     pub camera_fly_speed: f32,
+    pub environment_controls: engine_telemetry::EnvironmentControls,
+    frame_timeline: engine_telemetry::FrameTimelineHistory,
     last_frame_instant: Option<Instant>,
     smoothed_wall_ms: f32,
 }
@@ -606,6 +608,8 @@ impl EngineRuntime {
             hour_override: None,
             viewport_extent: [cfg.width, cfg.height],
             camera_fly_speed: 24.0,
+            environment_controls: engine_telemetry::EnvironmentControls::default(),
+            frame_timeline: engine_telemetry::FrameTimelineHistory::default(),
             last_frame_instant: None,
             smoothed_wall_ms: 16.6,
         })

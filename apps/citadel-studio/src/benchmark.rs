@@ -821,7 +821,7 @@ pub(super) fn run_benchmark(
         avg_gt, avg_rt, avg_rhi, avg_gpu_wait
     );
     println!(
-        "GPU System Graph: Nodes {}/{} (culled {}) | Barriers {} (Img {} + Buf {} + Alias {}, R->R Saved {}) | SplitEvents {} | MergedRP {} | AsyncCompute {} passes ({} batches) | TransientVRAM Saved {:.2} MiB",
+        "GPU System Graph: Nodes {}/{} (culled {}) | Barriers {} (Img {} + Buf {} + Alias {}, R->R Saved {}, Sync2Fold {}->{}) | SplitEvents {} | MergedRP {} | AsyncCompute {} passes ({} batches, {} fork/join) | TransientVRAM Saved {:.2} MiB",
         last_rdg.executed_passes,
         last_rdg.total_declared_passes,
         last_rdg.culled_dead_passes,
@@ -830,10 +830,13 @@ pub(super) fn run_benchmark(
         last_rdg.generated_buffer_barriers,
         last_rdg.generated_aliasing_barriers,
         last_rdg.merged_read_barriers_saved,
+        last.rhi.barriers_input,
+        last.rhi.barriers_submitted,
         last_rdg.split_barrier_events,
         last_rdg.merged_render_passes,
         last_rdg.async_compute_passes,
         last_rdg.submit_batches,
+        last_rdg.cross_queue_forks,
         last_rdg.transient_heap_saved_bytes as f64 / (1024.0 * 1024.0),
     );
     println!(

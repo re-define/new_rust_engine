@@ -1,10 +1,12 @@
+mod environment;
 mod gpu;
 mod partition;
+mod timeline;
 
 use crate::viewport::{ViewportSurface, create_viewport_surface};
 use engine_telemetry::{
-    CommandSender, InputEvent, StudioControlState, TelemetrySnapshot, UiBridge, UiCommand,
-    input_keys,
+    CommandSender, EnvironmentControls, InputEvent, StudioControlState, TelemetrySnapshot,
+    UiBridge, UiCommand, input_keys,
 };
 use gpui::{
     AnyElement, App, Application, Bounds, Context, DispatchPhase, FocusHandle, IntoElement,
@@ -20,7 +22,9 @@ pub struct PanelId(pub &'static str);
 impl PanelId {
     pub const CHUNKS: Self = Self("chunks");
     pub const CONTROLS: Self = Self("controls");
+    pub const ENVIRONMENT: Self = Self("environment");
     pub const GPU: Self = Self("gpu");
+    pub const TIMELINE: Self = Self("timeline");
 }
 
 /// Pluggable Studio sidebar panel trait allowing apps and engine plugins to register
@@ -62,6 +66,7 @@ pub struct StudioView {
     tour_on: bool,
     active_tab: PanelId,
     custom_panels: Vec<Box<dyn StudioPanel>>,
+    env_controls: EnvironmentControls,
     gpu_panel: gpu::Panel,
     partition: partition::Panel,
     last_extent: [u32; 2],
@@ -94,6 +99,7 @@ impl StudioView {
             tour_on: true,
             active_tab: PanelId::CHUNKS,
             custom_panels: Vec::new(),
+            env_controls: EnvironmentControls::default(),
             gpu_panel: gpu::Panel::default(),
             partition: partition::Panel::default(),
             last_extent: [0, 0],
@@ -217,6 +223,9 @@ impl StudioView {
                             this.taa_on = ctrl.taa_enabled;
                             this.day_cycle_on = ctrl.day_cycle_enabled;
                         }
+                        if let Some(env) = snapshot.sections.get::<EnvironmentControls>() {
+                            this.env_controls = *env;
+                        }
                     }
                     if let Some(ext) = this.viewport.extent()
                         && ext != this.last_extent
@@ -277,9 +286,11 @@ impl Render for StudioView {
             ));
 
         let mut tabs: Vec<(PanelId, &'static str)> = vec![
-            (PanelId::CHUNKS, "World Chunks"),
+            (PanelId::CHUNKS, "Chunks"),
             (PanelId::CONTROLS, "Controls"),
-            (PanelId::GPU, "GPU Passes"),
+            (PanelId::ENVIRONMENT, "Look-Dev"),
+            (PanelId::GPU, "GPU"),
+            (PanelId::TIMELINE, "Timeline"),
         ];
         for panel in &self.custom_panels {
             tabs.push((panel.id(), panel.title()));
@@ -360,6 +371,10 @@ impl Render for StudioView {
             sidebar = sidebar.child(panel.render(t, &self.bridge.cmd_tx));
         } else if self.active_tab == PanelId::GPU {
             sidebar = sidebar.child(self.render_gpu_panel(cx));
+        } else if self.active_tab == PanelId::ENVIRONMENT {
+            sidebar = sidebar.child(self.render_environment_panel(cx));
+        } else if self.active_tab == PanelId::TIMELINE {
+            sidebar = sidebar.child(self.render_timeline_panel());
         } else if self.active_tab == PanelId::CHUNKS {
             sidebar = sidebar.child(self.render_chunk_visualizer(t, cx));
         } else {

@@ -1,6 +1,6 @@
 //! The GPU graph and the World graph use the same conflict tracker. Resource ids
 //! here are dense, frame-local indices. A subresource occupies one history slot.
-use super::batches::{BatchPlan, schedule_batches};
+use super::batches::{BatchPlan, CrossQueueFencePlan, schedule_batches};
 use super::*;
 use engine_core::system_graph::{AccessHistory, Dependencies};
 
@@ -11,6 +11,7 @@ pub(super) struct GpuPlan {
     pub dependencies: Dependencies,
     pub batches: Vec<BatchPlan>,
     pub async_count: usize,
+    pub cross_queue_fences: CrossQueueFencePlan,
 }
 
 struct Slots(Vec<usize>);
@@ -236,7 +237,7 @@ impl GpuSystemGraph {
                 }
             }
         }
-        let (batches, async_count) =
+        let (batches, async_count, cross_queue_fences) =
             schedule_batches(&systems, &dependencies, self.enable_async_compute);
         Ok(GpuPlan {
             total,
@@ -245,6 +246,7 @@ impl GpuSystemGraph {
             dependencies,
             batches,
             async_count,
+            cross_queue_fences,
         })
     }
 }

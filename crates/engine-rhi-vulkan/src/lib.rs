@@ -17,13 +17,16 @@ pub mod mega;
 mod memory;
 pub mod pipelines;
 pub mod profiler;
+pub mod ray_tracing;
 pub mod resources;
 pub mod rhi_thread;
 pub mod swapchain;
 mod validation;
 pub mod vulkan_interop;
 
+pub use convert::BarrierFoldStats;
 pub use engine_rhi::*;
+pub use ray_tracing::{KhrBlas, KhrBlasInput, KhrRayTracingDevice};
 pub use validation::{ResourceFrame, ResourceSite, ResourceValidation, ValidationStats};
 
 pub use commands::{

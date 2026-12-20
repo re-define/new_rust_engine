@@ -35,31 +35,19 @@ impl Features {
         available: &[vk::ExtensionProperties],
         names: &mut Vec<*const i8>,
     ) -> bool {
-        let required = [
-            EXT,
-            ash::khr::acceleration_structure::NAME,
-            ash::khr::deferred_host_operations::NAME,
-            ash::khr::ray_query::NAME,
-        ];
-        if !required.iter().all(|&name| {
-            available
-                .iter()
-                .any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) == name })
-        }) {
+        if !available
+            .iter()
+            .any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) == EXT })
+        {
             return false;
         }
-        let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
-        let mut query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
-        let mut f = vk::PhysicalDeviceFeatures2::default()
-            .push_next(self)
-            .push_next(&mut accel)
-            .push_next(&mut query);
+        let mut f = vk::PhysicalDeviceFeatures2::default().push_next(self);
         unsafe { instance.get_physical_device_features2(physical, &mut f) };
         self.next = std::ptr::null_mut();
-        if self.enabled == 0 || accel.acceleration_structure == 0 || query.ray_query == 0 {
+        if self.enabled == 0 {
             return false;
         }
-        names.extend(required.map(|name| name.as_ptr()));
+        names.push(EXT.as_ptr());
         true
     }
 }
@@ -132,7 +120,6 @@ type Record = unsafe extern "system" fn(vk::CommandBuffer, *const Commands);
 pub struct MegaDevice {
     sizes: Sizes,
     record: Record,
-    accel: ash::khr::acceleration_structure::Device,
     alignment: u64,
     scratch_alignment: u64,
     pub max_triangles: u32,
@@ -171,7 +158,6 @@ impl MegaDevice {
         Ok(Self {
             sizes,
             record,
-            accel: ash::khr::acceleration_structure::Device::new(instance, device),
             alignment: u64::from(p.cluster.max(p.template).max(p.blas).max(256)),
             scratch_alignment: u64::from(
                 p.scratch
@@ -329,9 +315,14 @@ pub struct AccelerationBuild(Build);
 #[derive(Clone)]
 enum Build {
     Clusters(NvBuild),
+    KhrBlas(crate::ray_tracing::KhrBlasBuild),
     Scene(TopBuild),
 }
 impl AccelerationBuild {
+    pub(crate) fn khr_blas(build: crate::ray_tracing::KhrBlasBuild) -> Self {
+        Self(Build::KhrBlas(build))
+    }
+
     pub(crate) fn validate(
         &self,
         frame: &mut crate::ResourceFrame,
@@ -344,6 +335,7 @@ impl AccelerationBuild {
                 frame.device_address(b.dst, 8 * n, site, true)?;
                 frame.device_address(b.scratch, 1, site, true)
             }
+            Build::KhrBlas(b) => b.validate(frame, site),
             Build::Scene(b) => {
                 frame.device_address(
                     b.instances,
@@ -357,29 +349,33 @@ impl AccelerationBuild {
         }
     }
     pub(crate) fn record(&self, d: &VulkanDevice, cmd: vk::CommandBuffer) {
-        let ext = d.mega.as_ref().expect("enabled cluster acceleration");
         let region = |addr, stride, count: u32| vk::StridedDeviceAddressRegionKHR {
             device_address: addr,
             stride,
             size: stride * u64::from(count),
         };
         match &self.0 {
-            Build::Clusters(b) => b.limits.with_input(|input| {
-                let info = Commands {
-                    ty: NV_BASE + 6,
-                    next: std::ptr::null(),
-                    input,
-                    implicit: 0,
-                    scratch: b.scratch,
-                    destinations: region(b.dst, 8, b.limits.count),
-                    sizes: region(0, 4, 0),
-                    sources: region(b.src, b.stride, b.limits.count),
-                    count_address: 0,
-                    resolution: 0,
-                };
-                unsafe { (ext.record)(cmd, &info) };
-            }),
+            Build::Clusters(b) => {
+                let ext = d.mega.as_ref().expect("enabled cluster acceleration");
+                b.limits.with_input(|input| {
+                    let info = Commands {
+                        ty: NV_BASE + 6,
+                        next: std::ptr::null(),
+                        input,
+                        implicit: 0,
+                        scratch: b.scratch,
+                        destinations: region(b.dst, 8, b.limits.count),
+                        sizes: region(0, 4, 0),
+                        sources: region(b.src, b.stride, b.limits.count),
+                        count_address: 0,
+                        resolution: 0,
+                    };
+                    unsafe { (ext.record)(cmd, &info) };
+                });
+            }
+            Build::KhrBlas(b) => b.record(d, cmd),
             Build::Scene(b) => {
+                let khr = d.rt_khr.as_ref().expect("enabled KHR ray tracing");
                 let geometry = [instance_geometry(b.instances)];
                 let info = top_info(&geometry)
                     .dst_acceleration_structure(b.dst)
@@ -389,7 +385,7 @@ impl AccelerationBuild {
                 let range =
                     vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(b.count);
                 unsafe {
-                    ext.accel
+                    khr.accel
                         .cmd_build_acceleration_structures(cmd, &[info], &[&[range]])
                 };
             }
@@ -1145,7 +1141,7 @@ impl RayTopLevel {
         slot: &mut Option<Self>,
         items: &[RayInstance],
     ) -> Result<AccelerationBuild> {
-        let ext = d.mega.as_ref().context("ray queries unavailable")?;
+        let khr = d.rt_khr.as_ref().context("ray queries unavailable")?;
         if slot.as_ref().is_none_or(|s| s.capacity < items.len()) {
             let capacity = items.len().max(1).next_power_of_two();
             let input = GpuBuffer::new(
@@ -1159,7 +1155,7 @@ impl RayTopLevel {
             let geometry = [instance_geometry(input.device_address)];
             let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
             unsafe {
-                ext.accel.get_acceleration_structure_build_sizes(
+                khr.accel.get_acceleration_structure_build_sizes(
                     vk::AccelerationStructureBuildTypeKHR::DEVICE,
                     &top_info(&geometry),
                     &[capacity as u32],
@@ -1170,16 +1166,16 @@ impl RayTopLevel {
                 d,
                 sizes.build_scratch_size,
                 "TLAS scratch",
-                ext.scratch_alignment,
+                khr.scratch_alignment,
             )?;
             let storage = storage(d, sizes.acceleration_structure_size, "TLAS", 0)?;
             let create = vk::AccelerationStructureCreateInfoKHR::default()
                 .buffer(vk_buffer(storage.handle))
                 .size(sizes.acceleration_structure_size)
                 .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
-            let handle = unsafe { ext.accel.create_acceleration_structure(&create, None) }?;
+            let handle = unsafe { khr.accel.create_acceleration_structure(&create, None) }?;
             let address = unsafe {
-                ext.accel.get_acceleration_structure_device_address(
+                khr.accel.get_acceleration_structure_device_address(
                     &vk::AccelerationStructureDeviceAddressInfoKHR::default()
                         .acceleration_structure(handle),
                 )
@@ -1200,22 +1196,16 @@ impl RayTopLevel {
             dst: s.handle,
             count: items.len() as u32,
             instances: s.input.device_address,
-            scratch: align(s.scratch.device_address, ext.scratch_alignment),
+            scratch: align(s.scratch.device_address, khr.scratch_alignment),
         })))
     }
 }
 impl Drop for RayTopLevel {
     fn drop(&mut self) {
         self.storage.device.release_acceleration(self.handle);
-        unsafe {
-            self.storage
-                .device
-                .mega
-                .as_ref()
-                .unwrap()
-                .accel
-                .destroy_acceleration_structure(self.handle, None)
-        };
+        if let Some(khr) = self.storage.device.rt_khr.as_ref() {
+            unsafe { khr.accel.destroy_acceleration_structure(self.handle, None) };
+        }
     }
 }
 

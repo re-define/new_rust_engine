@@ -433,7 +433,8 @@ fn queue_waits_preserve_all_edges_through_repeated_fallback_and_multiple_waves()
                 }
             }
         }
-        let (batches, count) = batches::schedule_batches(&systems, &deps, true);
+        let (batches, count, fence_plan) = batches::schedule_batches(&systems, &deps, true);
+        assert_eq!(fence_plan.fork_count(), fence_plan.join_count());
         multi += usize::from(batches.len() > 4);
         let mut completed = vec![0u64; batches.len()];
         let mut queues = [0u64; 2];
@@ -668,4 +669,87 @@ fn reject_misaligned_dispatch_offset_before_submission() {
                 .contains("BadArgs indirect offset is not word aligned")
         );
     }
+}
+
+#[test]
+fn two_pass_cross_queue_fences_and_adjacent_render_pass_merging() {
+    use engine_rhi::{
+        ClearColorValue, ClearValue, DynamicAttachmentDesc, Extent2D, ImageViewHandle, Offset2D,
+        Rect2D, StoreOp,
+    };
+
+    let mut g = GpuSystemGraph::new();
+    g.set_async_compute_enabled(true);
+    let img_a = g.register_image(dummy_img(1, 1), ImageLayout::Undefined);
+    let img_b = g.register_image(dummy_img(2, 1), ImageLayout::Undefined);
+    let img_c = g.register_image(dummy_img(3, 1), ImageLayout::Undefined);
+
+    g.add_image_system(
+        "GfxProduceA",
+        vec![(img_a, RdgUsage::ComputeStorageWrite)],
+        dispatch(),
+        false,
+    );
+    g.add_system(
+        "AsyncWorkB",
+        RdgQueue::AsyncCompute,
+        vec![
+            RdgImageAccess::all(img_a, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::all(img_b, RdgUsage::ComputeStorageWrite),
+        ],
+        vec![],
+        dispatch(),
+        false,
+    );
+    let make_ren = |load_op| DynamicRenderingPassDesc {
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D {
+                width: 64,
+                height: 64,
+            },
+        },
+        color_attachments: vec![DynamicAttachmentDesc {
+            view: ImageViewHandle::from_raw(300),
+            layout: ImageLayout::ColorAttachmentOptimal,
+            load_op,
+            store_op: StoreOp::Store,
+            clear_value: ClearValue::Color(ClearColorValue::Float([0.0; 4])),
+        }],
+        depth_attachment: None,
+    };
+    g.add_image_system(
+        "GfxOverlapDraw1",
+        vec![(img_c, RdgUsage::ColorAttachmentWrite)],
+        GpuCommand::GraphicsSecondary {
+            rendering: make_ren(LoadOp::Clear),
+            secondary_cmds: vec![CommandBufferHandle::from_raw(10)],
+        },
+        false,
+    );
+    g.add_image_system(
+        "GfxOverlapDraw2",
+        vec![],
+        GpuCommand::GraphicsSecondary {
+            rendering: make_ren(LoadOp::DontCare),
+            secondary_cmds: vec![CommandBufferHandle::from_raw(11)],
+        },
+        true,
+    );
+    g.add_image_system(
+        "GfxJoinFinal",
+        vec![
+            (img_b, RdgUsage::ShaderSampledRead),
+            (img_c, RdgUsage::ColorAttachmentWrite),
+        ],
+        dispatch(),
+        false,
+    );
+    g.mark_external_output(img_c);
+
+    let (_packet, report) = g.compile(1, Vec::new()).expect("RDG compiles cleanly");
+    assert_eq!(report.async_compute_passes, 1);
+    assert_eq!(report.cross_queue_forks, 1);
+    assert_eq!(report.cross_queue_joins, 1);
+    assert_eq!(report.merged_render_passes, 1);
 }

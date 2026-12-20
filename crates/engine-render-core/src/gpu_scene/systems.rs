@@ -455,7 +455,25 @@ impl GpuSceneCache {
         self.static_blocks = stats;
         let dirty_patches = &cache.patches;
         let dynamic_prev_models = &cache.motion;
+        let was_full_sync = self.force_full_instance_sync;
         self.force_full_instance_sync = false;
+
+        if was_full_sync {
+            self.spatial_culling.clear();
+        }
+        for patch in dirty_patches {
+            let bs = patch.inst.bounds_sphere;
+            self.spatial_culling.upsert(
+                patch.dst_slot,
+                glam::Vec3::new(bs[0], bs[1], bs[2]),
+                bs[3],
+            );
+        }
+        if total < old_len {
+            for retired_slot in total..old_len {
+                self.spatial_culling.remove(retired_slot as u32);
+            }
+        }
 
         self.active_instance_count = total as u32;
         self.active_dag_instance_count = dag_inst_cnt;

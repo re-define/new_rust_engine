@@ -47,6 +47,7 @@ impl GpuSystemGraph {
             systems: surviving,
             batches: batch_plans,
             async_count,
+            cross_queue_fences,
             ..
         } = plan;
         let executed = surviving.len();
@@ -821,6 +822,8 @@ impl GpuSystemGraph {
             split_barrier_events,
             merged_render_passes,
             async_compute_passes: async_count,
+            cross_queue_forks: cross_queue_fences.fork_count(),
+            cross_queue_joins: cross_queue_fences.join_count(),
             submit_batches,
             transient_heap_saved_bytes: self.transient_saved_bytes,
         };
@@ -845,14 +848,15 @@ fn can_merge_dynamic_rendering(
     {
         return false;
     }
+    let continuable = |op: LoadOp| matches!(op, LoadOp::Load | LoadOp::DontCare);
     for (a, b) in prev.color_attachments.iter().zip(&next.color_attachments) {
-        if a.view != b.view || a.layout != b.layout || b.load_op != LoadOp::Load {
+        if a.view != b.view || a.layout != b.layout || !continuable(b.load_op) {
             return false;
         }
     }
     match (prev.depth_attachment, next.depth_attachment) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.view == b.view && a.layout == b.layout && b.load_op == LoadOp::Load,
+        (Some(a), Some(b)) => a.view == b.view && a.layout == b.layout && continuable(b.load_op),
         _ => false,
     }
 }

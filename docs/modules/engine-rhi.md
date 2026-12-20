@@ -18,9 +18,9 @@
 | [lib.rs](../../crates/engine-rhi/src/lib.rs) | 扁平重导出全部 6 个子模块符号 | 统一向工作区暴露句柄、类型、管线、命令、编码器与表面配置契约 |
 | [handles.rs](../../crates/engine-rhi/src/handles.rs) | `BufferHandle`、`ImageHandle`、`ImageViewHandle`、`SamplerHandle`、`PipelineHandle`、`PipelineLayoutHandle`、`CommandBufferHandle`、`DescriptorSetHandle`、`DeviceSize`、`WHOLE_SIZE`、`REMAINING_MIP_LEVELS`、`REMAINING_ARRAY_LAYERS` | 宏生成 64-bit 透明句柄（含 `NULL`/`is_null`/`from_raw`/`as_raw`），隔离底层原生对象指针 |
 | [types.rs](../../crates/engine-rhi/src/types.rs) | `Extent2D`/`Extent3D`、`Offset2D`/`Offset3D`、`Rect2D`、`Format`（含 `Custom(i32)`）、`MemoryLocation`、`ImageLayout`、`IndexType`、`LoadOp`/`StoreOp`、`ClearValue`、`BufferCopy`/`BufferImageCopy`；位掩码 `BufferUsage`、`ImageUsage`、`ImageAspect`、`ShaderStage`、`StageFlags`、`AccessFlags`、`GeometryInstanceFlags` | 定义全部后端无关标量几何、像素/压缩格式、显存位置与 Sync2 阶段/访问位掩码（支持 `|`/`&`/`!`/`contains`/`intersects`） |
-| [pipeline.rs](../../crates/engine-rhi/src/pipeline.rs) | `GraphicsPipelineDesc`、`ComputePipelineDesc`、`GraphicsShaderStages`（`Vertex` / `Mesh` 含可选 `task`）、`RasterSource`、`ColorBlendAttachment`（`opaque`/`alpha_blend`/`additive`）、`CompareOp`、`CullMode`、`FrontFace`、`PolygonMode`、`SampleCount`、`ColorWriteMask` | 描述计算管线与完整动态渲染图形管线（支持多颜色附件混合、深度偏置、MSAA 与传统 VS/FS 或 Task+Mesh 管线） |
+| [pipeline.rs](../../crates/engine-rhi/src/pipeline.rs) | `GraphicsPipelineDesc`、`ComputePipelineDesc`、`SpecializationEntry`、`SpecializationValue`（`Bool`/`I32`/`U32`/`F32`）、`GraphicsShaderStages`（`Vertex` / `Mesh` 含可选 `task`）、`RasterSource`、`ColorBlendAttachment`（`opaque`/`alpha_blend`/`additive`）、`CompareOp`、`CullMode`、`FrontFace`、`PolygonMode`、`SampleCount`、`ColorWriteMask` | 描述计算管线与完整动态渲染图形管线（支持多颜色附件混合、深度偏置、MSAA、SPIR-V 特化常量与传统 VS/FS 或 Task+Mesh 管线） |
 | [commands.rs](../../crates/engine-rhi/src/commands.rs) | `BarrierPlan`（`MemoryBarrierDesc`、`ImageBarrierDesc`、`BufferBarrierDesc`）、`RhiQueueKind`（`Graphics`/`AsyncCompute`）、`DynamicRenderingPassDesc`/`DynamicAttachmentDesc`、`StagingCopyCmd`、`StagingImageCopyCmd`/`StagingImageRegion`、`ExternalKernel`、`ExternalDispatch`、`MAX_SPLIT_BARRIER_EVENTS`（32） | 承载 RDG 降级后的屏障计划、动态渲染通道描述、DMA 上传拷贝与外部计算核（带同帧原生计算回退参数） |
-| [encoder.rs](../../crates/engine-rhi/src/encoder.rs) | `RenderEncoder`、`ImmediateEncoder`、`RayTracingCapabilities`、`RayTracingBackend`、`DeviceCapabilities`、`NativeDeviceProbe`、`ExtensionRequest` | 抽象二级/一级图形命令录制、同步初始化上传、硬件光追/网格着色器能力查询与外部 SDK 扩展协商钩子 |
+| [encoder.rs](../../crates/engine-rhi/src/encoder.rs) | `RenderEncoder`（含 `draw_indexed_indirect_count` / `supports_draw_indirect_count`）、`ImmediateEncoder`、`RayTracingTier`（`None` / `StandardKhr` / `ClusterAccelerated` / `PathTracingSer`）、`RayTracingCapabilities`（含 `ray_tracing_pipeline`/`invocation_reorder`/`opacity_micromap`/`max_ray_recursion_depth`）、`RayTracingBackend`、`DeviceCapabilities`（含 `draw_indirect_count`/`descriptor_buffer`/`shader_object`/`max_push_constants_size`）、`NativeDeviceProbe`、`ExtensionRequest` | 抽象二级/一级图形命令录制、同步初始化上传、跨厂商分级硬件光追/网格着色器/现代扩展能力查询与外部 SDK 扩展协商钩子 |
 | [surface.rs](../../crates/engine-rhi/src/surface.rs) | `SwapchainConfig`（含 `hdr10()`）、`PresentMode`（`Immediate`/`Mailbox`/`Fifo`/`FifoRelaxed`）、`SurfaceColorSpace`（`SrgbNonlinear`/`Hdr10St2084`/`ExtendedSrgbLinear`）、`AcquireStatus`（`Image`/`OutOfDate`/`Timeout`） | 定义跨平台呈现表面格式、HDR 色域、呈现模式与有界超时图像获取结果 |
 
 ---
@@ -69,5 +69,5 @@ flowchart TD
 ```powershell
 # 核对 engine-rhi 仅依赖 anyhow / bytemuck（零 ash / raw-window-handle）
 cargo tree --locked -p engine-rhi -e normal --depth 1
-cargo check --locked -p engine-rhi
+cargo test --locked -p engine-rhi
 ```

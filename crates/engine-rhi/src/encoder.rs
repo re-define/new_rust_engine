@@ -30,6 +30,22 @@ pub trait RenderEncoder {
         draw_count: u32,
         stride: u32,
     );
+    /// Indirect indexed draw whose draw count is read from a GPU buffer (`vkCmdDrawIndexedIndirectCount`).
+    fn draw_indexed_indirect_count(
+        &self,
+        buffer: BufferHandle,
+        offset: DeviceSize,
+        count_buffer: BufferHandle,
+        count_offset: DeviceSize,
+        max_draw_count: u32,
+        stride: u32,
+    ) {
+        let _ = (count_buffer, count_offset);
+        self.draw_indexed_indirect(buffer, offset, max_draw_count, stride);
+    }
+    fn supports_draw_indirect_count(&self) -> bool {
+        false
+    }
     fn draw_mesh_tasks_indirect(
         &self,
         buffer: BufferHandle,
@@ -85,18 +101,63 @@ pub trait ImmediateEncoder {
     }
 }
 
+/// Tiered hardware ray-tracing capability classification across GPU vendors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RayTracingTier {
+    /// No hardware ray-tracing support; screen-space/software fallbacks only.
+    #[default]
+    None = 0,
+    /// Standard vendor-agnostic Vulkan KHR ray queries + triangle BLAS/TLAS (AMD RDNA2+, Intel Arc, RTX 20+).
+    StandardKhr = 1,
+    /// Cluster-accelerated BLAS/CLAS mega-geometry (NVIDIA `VK_NV_cluster_acceleration_structure`).
+    ClusterAccelerated = 2,
+    /// Full hardware path-tracing tier with Shader Execution Reordering (SER) and RT pipelines.
+    PathTracingSer = 3,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RayTracingCapabilities {
     pub ray_query: bool,
     pub acceleration_structure: bool,
     pub cluster_acceleration: bool,
+    pub ray_tracing_pipeline: bool,
+    pub invocation_reorder: bool,
+    pub opacity_micromap: bool,
+    pub max_ray_recursion_depth: u32,
     pub max_cluster_triangles: u32,
     pub max_cluster_vertices: u32,
+}
+
+impl RayTracingCapabilities {
+    /// Classify the highest supported hardware ray-tracing tier.
+    #[inline]
+    pub const fn tier(self) -> RayTracingTier {
+        if !(self.ray_query && self.acceleration_structure) {
+            return RayTracingTier::None;
+        }
+        if self.ray_tracing_pipeline && self.invocation_reorder {
+            RayTracingTier::PathTracingSer
+        } else if self.cluster_acceleration {
+            RayTracingTier::ClusterAccelerated
+        } else {
+            RayTracingTier::StandardKhr
+        }
+    }
+
+    #[inline]
+    pub const fn supports_standard_khr(self) -> bool {
+        self.ray_query && self.acceleration_structure
+    }
 }
 
 /// Hardware ray-tracing capability abstraction decouples upper renderers from vendor-specific RT backends.
 pub trait RayTracingBackend {
     fn ray_tracing_capabilities(&self) -> RayTracingCapabilities;
+
+    #[inline]
+    fn ray_tracing_tier(&self) -> RayTracingTier {
+        self.ray_tracing_capabilities().tier()
+    }
 
     #[inline]
     fn supports_ray_queries(&self) -> bool {
@@ -120,6 +181,10 @@ pub struct DeviceCapabilities {
     pub task_shader: bool,
     pub int64_atomics: bool,
     pub bc_compression: bool,
+    pub draw_indirect_count: bool,
+    pub descriptor_buffer: bool,
+    pub shader_object: bool,
+    pub max_push_constants_size: u32,
     pub ray_tracing: RayTracingCapabilities,
 }
 

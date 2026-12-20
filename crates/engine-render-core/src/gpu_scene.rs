@@ -77,6 +77,11 @@ mod lighting_luts;
 pub use lighting_luts::LightingLuts;
 mod memory;
 pub use memory::{MemoryPressure, RenderMemoryStats};
+pub mod spatial_culling;
+pub use spatial_culling::{
+    CullViewFrustum, CullWorkItem, InstanceChunk, PackedChunkAttributes, SpatialCellCoord,
+    SpatialCullingStats, SpatialHashSceneIndex,
+};
 mod targets;
 mod traversal;
 pub use frame_buffers::{DrawIndexedIndirectCmd, DynamicFrameBuffers};
@@ -176,6 +181,8 @@ pub struct GpuSceneCache {
     pub active_light_count: u32,
     pub light_load: [u32; 2],
     pub(crate) candidate_triangles: crate::streaming::TriangleCandidates,
+    /// Hierarchical 8×8×8 spatial hash index maintained incrementally alongside dirty instance patches.
+    pub spatial_culling: SpatialHashSceneIndex,
 }
 
 impl GpuSceneCache {
@@ -369,6 +376,7 @@ impl GpuSceneCache {
             active_light_count: 0,
             light_load: [0; 2],
             candidate_triangles: Default::default(),
+            spatial_culling: SpatialHashSceneIndex::default(),
         })
     }
 

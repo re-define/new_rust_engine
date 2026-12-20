@@ -15,7 +15,12 @@ use engine_rhi_vulkan::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Inclusive system-order lifetime interval of a transient resource.
+/// Queue usage bitmask for dual-pipe (`Graphics` + `AsyncCompute`) transient aliasing safety.
+pub const QUEUE_MASK_GRAPHICS: u8 = 1 << 0;
+pub const QUEUE_MASK_ASYNC_COMPUTE: u8 = 1 << 1;
+
+/// Inclusive system-order lifetime interval of a transient resource, extended with dual-pipe
+/// `(graphics, async_compute)` queue intervals so cross-queue overlap never aliases unsafely.
 ///
 /// If `external_output` is true, the image must remain intact until end-of-frame
 /// (present/readback), so its effective end is unbounded (`usize::MAX`): earlier
@@ -25,6 +30,9 @@ pub struct TransientInterval {
     pub first_use: usize,
     pub last_use: usize,
     pub external_output: bool,
+    pub queue_mask: u8,
+    /// Optional inclusive `(first_async, last_async)` execution window on the AsyncCompute pipe.
+    pub async_range: Option<(usize, usize)>,
 }
 
 impl TransientInterval {
@@ -34,6 +42,48 @@ impl TransientInterval {
             first_use,
             last_use,
             external_output,
+            queue_mask: QUEUE_MASK_GRAPHICS,
+            async_range: None,
+        }
+    }
+
+    /// Construct a dual-pipe transient interval spanning both Graphics and AsyncCompute passes.
+    #[inline]
+    pub const fn dual_pipe(
+        first_use: usize,
+        last_use: usize,
+        async_first: usize,
+        async_last: usize,
+        external_output: bool,
+    ) -> Self {
+        Self {
+            first_use,
+            last_use,
+            external_output,
+            queue_mask: QUEUE_MASK_GRAPHICS | QUEUE_MASK_ASYNC_COMPUTE,
+            async_range: Some((async_first, async_last)),
+        }
+    }
+
+    /// Attach or widen an AsyncCompute execution window on this interval.
+    #[inline]
+    pub const fn with_async_range(mut self, async_first: usize, async_last: usize) -> Self {
+        self.queue_mask |= QUEUE_MASK_ASYNC_COMPUTE;
+        self.async_range = Some(match self.async_range {
+            Some((a, b)) => (
+                if async_first < a { async_first } else { a },
+                if async_last > b { async_last } else { b },
+            ),
+            None => (async_first, async_last),
+        });
+        self
+    }
+
+    #[inline]
+    pub const fn effective_first(self) -> usize {
+        match self.async_range {
+            Some((af, _)) if af < self.first_use => af,
+            _ => self.first_use,
         }
     }
 
@@ -42,14 +92,36 @@ impl TransientInterval {
         if self.external_output {
             usize::MAX
         } else {
-            self.last_use
+            match self.async_range {
+                Some((_, al)) if al > self.last_use => al,
+                _ => self.last_use,
+            }
         }
     }
 
-    /// True iff two transient intervals cannot safely overlap in physical GPU memory.
+    #[inline]
+    pub const fn touches_async_compute(self) -> bool {
+        (self.queue_mask & QUEUE_MASK_ASYNC_COMPUTE) != 0 || self.async_range.is_some()
+    }
+
+    /// True iff two transient intervals cannot safely overlap in physical GPU memory across
+    /// either the primary graphics timeline or any dual-pipe AsyncCompute execution window.
     #[inline]
     pub const fn conflicts_with(self, other: Self) -> bool {
-        self.first_use <= other.effective_last() && other.first_use <= self.effective_last()
+        let a_start = self.effective_first();
+        let a_end = self.effective_last();
+        let b_start = other.effective_first();
+        let b_end = other.effective_last();
+        if a_start <= b_end && b_start <= a_end {
+            return true;
+        }
+        if let (Some((af, al)), Some((bf, bl))) = (self.async_range, other.async_range)
+            && af <= bl
+            && bf <= al
+        {
+            return true;
+        }
+        false
     }
 }
 
@@ -644,5 +716,42 @@ mod tests {
         let res = pack_transient_intervals(&specs);
         assert_eq!(res.heap_sizes.len(), 2);
         assert_ne!(res.placements[0].heap_id, res.placements[1].heap_id);
+    }
+
+    #[test]
+    fn dual_pipe_async_range_blocks_unsafe_overlap_and_allows_post_join_reuse() {
+        let specs = [
+            // Graphics use [1, 3], async compute continues reading until pass 8.
+            IntervalPackSpec {
+                size: 65536,
+                alignment: 4096,
+                memory_type_bits: 1,
+                interval: TransientInterval::dual_pipe(1, 3, 2, 8, false),
+            },
+            // Graphics-only pass [5, 7] overlaps the async compute window [2, 8] -> MUST NOT alias!
+            IntervalPackSpec {
+                size: 65536,
+                alignment: 4096,
+                memory_type_bits: 1,
+                interval: TransientInterval::new(5, 7, false),
+            },
+            // Post-join pass [9, 12] starts strictly after async join -> safely aliases byte 0!
+            IntervalPackSpec {
+                size: 65536,
+                alignment: 4096,
+                memory_type_bits: 1,
+                interval: TransientInterval::new(9, 12, false),
+            },
+        ];
+        let res = pack_transient_intervals(&specs);
+        assert!(
+            !res.placements[0]
+                .as_rdg_region()
+                .overlaps(res.placements[1].as_rdg_region()),
+            "async compute window must protect against concurrent graphics aliasing"
+        );
+        assert_eq!(res.placements[2].byte_start, res.placements[0].byte_start);
+        assert_eq!(res.physical_bytes, 131_072);
+        assert_eq!(res.saved_bytes(), 65_536);
     }
 }

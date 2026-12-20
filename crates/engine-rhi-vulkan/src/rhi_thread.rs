@@ -27,9 +27,20 @@ pub struct RhiStats {
     pub total_frames_submitted: u64,
     pub secondary_cmdbufs_executed: u32,
     pub transfer_copies_executed: u32,
+    /// Logical Sync2 barriers before global memory barrier folding.
+    pub barriers_input: u32,
+    /// Physical Vulkan Sync2 barriers actually submitted after folding.
+    pub barriers_submitted: u32,
     /// Source extent of a blit accepted by vkQueuePresentKHR. No value for
     /// offscreen work, a skipped acquisition or an unsuccessful present.
     pub present_source: Option<[u32; 2]>,
+}
+
+impl RhiStats {
+    #[inline]
+    pub const fn barriers_folded(self) -> u32 {
+        self.barriers_input.saturating_sub(self.barriers_submitted)
+    }
 }
 
 enum RhiMsg {
@@ -533,6 +544,8 @@ fn rhi_thread_loop(
                     };
 
                     let mut secondary_executed = 0u32;
+                    let mut barriers_input = 0u32;
+                    let mut barriers_submitted = 0u32;
                     let mut present_source = None;
                     let mut batch_signals: Vec<Option<(vk::Semaphore, u64)>> =
                         vec![None; batches.len()];
@@ -596,8 +609,11 @@ fn rhi_thread_loop(
                             }
 
                             for pass in &batch.passes {
-                                secondary_executed +=
+                                let (sec, fold) =
                                     record::record_pass(&device, &bindless, cmd, ev_bank, pass);
+                                secondary_executed += sec;
+                                barriers_input += fold.input_barriers as u32;
+                                barriers_submitted += fold.output_barriers as u32;
                                 profile.end_pass(cmd, pass);
                             }
 
@@ -860,6 +876,8 @@ fn rhi_thread_loop(
                         total_frames_submitted: total_submitted,
                         secondary_cmdbufs_executed: secondary_executed,
                         transfer_copies_executed: transfer_copies,
+                        barriers_input,
+                        barriers_submitted,
                         present_source,
                     };
                     *last_stats.lock().unwrap() = stats;

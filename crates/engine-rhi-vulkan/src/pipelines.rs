@@ -10,12 +10,43 @@ use anyhow::{Result, anyhow, ensure};
 use ash::vk;
 pub use engine_rhi::{
     ColorBlendAttachment, ComputePipelineDesc, GraphicsPipelineDesc, GraphicsShaderStages,
-    RasterSource,
+    RasterSource, SpecializationEntry, SpecializationValue,
 };
 use engine_rhi::{Format, PipelineHandle, PipelineLayoutHandle};
 use std::ffi::CString;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+struct PackedSpecialization {
+    entries: Vec<vk::SpecializationMapEntry>,
+    data: Vec<u8>,
+}
+
+impl PackedSpecialization {
+    fn from_slice(specs: &[SpecializationEntry]) -> Option<Self> {
+        if specs.is_empty() {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(specs.len());
+        let mut data = Vec::with_capacity(specs.len() * 4);
+        for spec in specs {
+            let offset = data.len() as u32;
+            data.extend_from_slice(&spec.value.to_le_bytes());
+            entries.push(vk::SpecializationMapEntry {
+                constant_id: spec.constant_id,
+                offset,
+                size: 4,
+            });
+        }
+        Some(Self { entries, data })
+    }
+
+    fn as_vk_info(&self) -> vk::SpecializationInfo<'_> {
+        vk::SpecializationInfo::default()
+            .map_entries(&self.entries)
+            .data(&self.data)
+    }
+}
 
 struct Shader<'a> {
     device: &'a VulkanDevice,
@@ -34,11 +65,16 @@ impl<'a> Shader<'a> {
         &self,
         stage: vk::ShaderStageFlags,
         entry: &'n CString,
+        spec: Option<&'n vk::SpecializationInfo<'n>>,
     ) -> vk::PipelineShaderStageCreateInfo<'n> {
-        vk::PipelineShaderStageCreateInfo::default()
+        let mut info = vk::PipelineShaderStageCreateInfo::default()
             .stage(stage)
             .module(self.handle)
-            .name(entry.as_c_str())
+            .name(entry.as_c_str());
+        if let Some(spec) = spec {
+            info = info.specialization_info(spec);
+        }
+        info
     }
 }
 
@@ -124,8 +160,10 @@ impl PipelinePool {
     pub fn compute_desc(&mut self, desc: &ComputePipelineDesc<'_>) -> Result<PipelineHandle> {
         let entry = CString::new(desc.entry_point)?;
         let shader = Shader::new(&self.device, desc.code)?;
+        let packed_spec = PackedSpecialization::from_slice(desc.specialization);
+        let spec_info = packed_spec.as_ref().map(PackedSpecialization::as_vk_info);
         let info = vk::ComputePipelineCreateInfo::default()
-            .stage(shader.stage(vk::ShaderStageFlags::COMPUTE, &entry))
+            .stage(shader.stage(vk::ShaderStageFlags::COMPUTE, &entry, spec_info.as_ref()))
             .layout(self.layout);
         let result = unsafe {
             self.device
@@ -190,9 +228,11 @@ impl PipelinePool {
             }
         };
 
+        let packed_spec = PackedSpecialization::from_slice(desc.specialization);
+        let spec_info = packed_spec.as_ref().map(PackedSpecialization::as_vk_info);
         let stages: Vec<vk::PipelineShaderStageCreateInfo<'_>> = owned_shaders
             .iter()
-            .map(|(flag, shader)| shader.stage(*flag, &entry))
+            .map(|(flag, shader)| shader.stage(*flag, &entry, spec_info.as_ref()))
             .collect();
 
         let viewport = vk::PipelineViewportStateCreateInfo::default()
@@ -352,8 +392,19 @@ mod tests {
                 polygon_mode: engine_rhi::PolygonMode::Fill,
                 samples: engine_rhi::SampleCount::Type1,
                 depth_bias: None,
+                specialization: &[],
             };
             assert!(pool.graphics(&bad).is_err());
+            let spec = PackedSpecialization::from_slice(&[
+                SpecializationEntry::bool(0, true),
+                SpecializationEntry::u32(1, 64),
+                SpecializationEntry::f32(2, 0.5),
+            ])
+            .expect("non-empty specialization");
+            assert_eq!(spec.entries.len(), 3);
+            assert_eq!(spec.data.len(), 12);
+            assert_eq!(spec.entries[1].constant_id, 1);
+            assert_eq!(spec.entries[1].offset, 4);
             pool.save_cache()?;
         }
 

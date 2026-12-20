@@ -40,18 +40,22 @@ pub use engine_core::system_graph::SystemSpec;
 pub use engine_rhi_vulkan::GpuBuffer;
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
 pub use gpu_scene::{
-    FrameRenderTargets, GpuMeshBuffers, GpuSceneCache, HiZLayout, MemoryPressure, RenderMemoryStats,
+    CullViewFrustum, CullWorkItem, FrameRenderTargets, GpuMeshBuffers, GpuSceneCache, HiZLayout,
+    InstanceChunk, MemoryPressure, PackedChunkAttributes, RenderMemoryStats, SpatialCellCoord,
+    SpatialCullingStats, SpatialHashSceneIndex,
 };
 pub use layout::cluster_args;
 pub use paging::PageBudgets;
 pub use pipeline_registry::{FeatureStorage, PipelineRegistry};
+pub use ray_scene::{FarFieldTlas, FarFieldTlasConfig, KhrBlasPool};
 pub use rdg::{
     DispatchSize, GpuCommand, GpuSystemGraph, QueueBatch, RdgAliasRegion, RdgBufferId,
     RdgBufferUsage, RdgCompileReport, RdgImageAccess, RdgImageId, RdgQueue, RdgUsage,
     RenderGraphCapture,
     transient::{
-        IntervalPackSpec, PackResult, PackedPlacement, TransientExtent, TransientImageDesc,
-        TransientInterval, TransientLifetimePlan, TransientTargetPool, pack_transient_intervals,
+        IntervalPackSpec, PackResult, PackedPlacement, QUEUE_MASK_ASYNC_COMPUTE,
+        QUEUE_MASK_GRAPHICS, TransientExtent, TransientImageDesc, TransientInterval,
+        TransientLifetimePlan, TransientTargetPool, pack_transient_intervals,
     },
 };
 pub use signals::{
@@ -71,9 +75,10 @@ pub use snapshot::{
 pub use streaming::{DagTraversalStats, GpuStreamStats, GpuTransferStaging, StaticBlockStats};
 pub use systems::{RenderFrame, RenderSystemGraph};
 pub use virtual_texture::{
-    GpuVtDescriptor, RuntimeTileProducer, RuntimeTileRequest, SvtRuntimeStats, VT_FLAG_BC5,
-    VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP, VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT,
-    VT_FLAG_UV_LUT, VirtualTextureSystem,
+    GpuVtDescriptor, RuntimeTileProducer, RuntimeTileRequest, RuntimeVirtualTexture, RvtBakeJob,
+    RvtConfig, RvtDirtyRect, RvtPageKey, RvtStats, SvtRuntimeStats, VT_FLAG_BC5, VT_FLAG_HW_SRGB,
+    VT_FLAG_NORMAL_MAP, VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT, VT_FLAG_UV_LUT,
+    VirtualTextureSystem,
 };
 
 #[cfg(test)]

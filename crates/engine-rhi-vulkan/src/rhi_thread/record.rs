@@ -1,7 +1,8 @@
 //! Translate one compiled pass while the owning batch command buffer is recording.
 use crate::convert::{
-    build_vk_barriers, from_vk_cmd, vk_buffer, vk_clear_value, vk_cmd, vk_extent3d, vk_image,
-    vk_image_layout, vk_image_view, vk_load_op, vk_pipeline, vk_rect2d, vk_store_op,
+    BarrierFoldStats, build_vk_barriers_with_stats, from_vk_cmd, vk_buffer, vk_clear_value, vk_cmd,
+    vk_extent3d, vk_image, vk_image_layout, vk_image_view, vk_load_op, vk_pipeline, vk_rect2d,
+    vk_store_op,
 };
 use crate::{
     BindlessHeap, VulkanDevice,
@@ -18,21 +19,28 @@ fn attachment(a: &DynamicAttachmentDesc) -> vk::RenderingAttachmentInfo<'static>
         .clear_value(vk_clear_value(a.clear_value))
 }
 
-/// Returns the number of secondary command buffers executed.
+/// Returns `(secondary_cmdbufs_executed, barrier_fold_stats)`.
 pub(super) fn record_pass(
     device: &VulkanDevice,
     bindless: &BindlessHeap,
     cmd: vk::CommandBuffer,
     ev_bank: &[vk::Event],
     pass: &CompiledPassSubmit,
-) -> u32 {
+) -> (u32, BarrierFoldStats) {
     let vk = &device.device;
     let mut secondary_executed = 0;
-    let sync = |plan: &BarrierPlan, op| record_sync(&device.device, cmd, plan, op);
+    let mut fold_stats = BarrierFoldStats::default();
+    let mut sync = |plan: &BarrierPlan, op| {
+        let s = record_sync(&device.device, cmd, plan, op);
+        fold_stats.input_barriers += s.input_barriers;
+        fold_stats.output_barriers += s.output_barriers;
+        fold_stats.folded_buffer_barriers += s.folded_buffer_barriers;
+        fold_stats.folded_image_barriers += s.folded_image_barriers;
+    };
     unsafe {
-        let bind_compute = |barriers: &BarrierPlan,
-                            pipeline: engine_rhi::PipelineHandle,
-                            push_constants: &[u8]| {
+        let mut bind_compute = |barriers: &BarrierPlan,
+                                pipeline: engine_rhi::PipelineHandle,
+                                push_constants: &[u8]| {
             sync(barriers, BarrierOp::Pipeline);
             vk.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, vk_pipeline(pipeline));
             vk.cmd_bind_descriptor_sets(
@@ -76,11 +84,28 @@ pub(super) fn record_pass(
                         cmd,
                         &vk::DependencyInfo::default().memory_barriers(&dependency),
                     );
-                    bind_compute(
-                        &BarrierPlan::default(),
-                        dispatch.fallback_pipeline,
-                        &dispatch.fallback_push,
+                    vk.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        vk_pipeline(dispatch.fallback_pipeline),
                     );
+                    vk.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        bindless.vk_pipeline_layout,
+                        0,
+                        &[bindless.vk_set],
+                        &[],
+                    );
+                    if !dispatch.fallback_push.is_empty() {
+                        vk.cmd_push_constants(
+                            cmd,
+                            bindless.vk_pipeline_layout,
+                            vk::ShaderStageFlags::ALL,
+                            0,
+                            &dispatch.fallback_push,
+                        );
+                    }
                     let [x, y, z] = dispatch.groups;
                     vk.cmd_dispatch(cmd, x, y, z);
                 }
@@ -211,7 +236,7 @@ pub(super) fn record_pass(
             }
         }
     }
-    secondary_executed
+    (secondary_executed, fold_stats)
 }
 
 enum BarrierOp {
@@ -220,11 +245,16 @@ enum BarrierOp {
     Wait(vk::Event),
 }
 
-fn record_sync(device: &ash::Device, cmd: vk::CommandBuffer, plan: &BarrierPlan, op: BarrierOp) {
+fn record_sync(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    plan: &BarrierPlan,
+    op: BarrierOp,
+) -> BarrierFoldStats {
     if plan.is_empty() {
-        return;
+        return BarrierFoldStats::default();
     }
-    let (memory, images, buffers) = build_vk_barriers(plan);
+    let (memory, images, buffers, stats) = build_vk_barriers_with_stats(plan);
     let dep = vk::DependencyInfo::default()
         .memory_barriers(&memory)
         .image_memory_barriers(&images)
@@ -236,4 +266,5 @@ fn record_sync(device: &ash::Device, cmd: vk::CommandBuffer, plan: &BarrierPlan,
             BarrierOp::Wait(event) => device.cmd_wait_events2(cmd, &[event], &[dep]),
         }
     }
+    stats
 }
