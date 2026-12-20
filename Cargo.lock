@@ -747,6 +747,7 @@ dependencies = [
  "raw-window-handle",
  "render-ngx",
  "scene-afterlight",
+ "scene-kovir",
  "serde_json",
  "tempfile",
  "windows-sys 0.61.2",
@@ -4592,6 +4593,23 @@ dependencies = [
 
 [[package]]
 name = "scene-afterlight"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine-assets",
+ "engine-core",
+ "engine-mover",
+ "engine-physics",
+ "engine-runtime",
+ "engine-uaf",
+ "engine-world",
+ "glam",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "scene-kovir"
 version = "0.1.0"
 dependencies = [
  "anyhow",

@@ -22,6 +22,7 @@ image.workspace = true
 mp4.workspace = true
 openh264.workspace = true
 scene-afterlight = { path = "../../scenes/afterlight" }
+scene-kovir = { path = "../../scenes/kovir" }
 serde_json.workspace = true
 
 [dev-dependencies]

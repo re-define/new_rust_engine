@@ -1,0 +1,1489 @@
+{
+  "version": 1,
+  "libraries": {
+  "terrain": {
+    "KovirTerrain_0_0": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirTerrain_0_1": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirTerrain_0_2": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirTerrain_0_3": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirTerrain_1_0": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirTerrain_1_1": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirTerrain_1_2": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirTerrain_1_3": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirTerrain_2_0": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirTerrain_2_1": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirTerrain_2_2": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirTerrain_2_3": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirTerrain_3_0": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirTerrain_3_1": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirTerrain_3_2": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirTerrain_3_3": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    }
+  },
+  "peaks": {
+    "KovirPeak_0_0": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_0_1": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_0_2": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_0_3": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_0_4": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_0_5": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_1_0": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_1_1": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_1_2": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_1_3": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_1_4": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_1_5": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_2_0": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_2_1": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_2_4": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_2_5": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_3_0": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_3_1": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_3_4": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_3_5": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_4_0": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_4_1": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_4_2": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_4_3": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_4_4": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_4_5": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_5_0": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_5_1": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_5_2": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_5_3": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_5_4": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    },
+    "KovirPeak_5_5": {
+      "horizon": true,
+      "wind": false,
+      "indexed": true,
+      "cast": true
+    }
+  },
+  "water": {
+    "FjordWaterPlane": {
+      "horizon": true,
+      "wind": false,
+      "indexed": false,
+      "cast": false
+    }
+  },
+  "forest": {
+    "KovirSpruceTall": {
+      "horizon": true,
+      "wind": true,
+      "indexed": false,
+      "cast": true,
+      "voxel_surfaces": [
+        "SpruceNeedle",
+        "SpruceTip"
+      ]
+    },
+    "KovirSpruceMid": {
+      "horizon": true,
+      "wind": true,
+      "indexed": false,
+      "cast": true,
+      "voxel_surfaces": [
+        "SpruceNeedle",
+        "SpruceTip"
+      ]
+    },
+    "NordicPine": {
+      "horizon": true,
+      "wind": true,
+      "indexed": false,
+      "cast": true,
+      "voxel_surfaces": [
+        "PineNeedle",
+        "SpruceTip"
+      ]
+    },
+    "AlpineFern": {
+      "horizon": false,
+      "wind": true,
+      "indexed": false,
+      "cast": true,
+      "voxel_surfaces": [
+        "FernLeaf"
+      ]
+    }
+  },
+  "geology": {
+    "MossyBoulderA": {
+      "horizon": false,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "MossyBoulderB": {
+      "horizon": false,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "CliffOutcrop": {
+      "horizon": true,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "FallenLog": {
+      "horizon": false,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    }
+  },
+  "town": {
+    "NordicLonghouse": {
+      "horizon": true,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "NordicCottageSlate": {
+      "horizon": true,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "NordicCottageThatch": {
+      "horizon": true,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "HarborWatchtower": {
+      "horizon": true,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "BlacksmithForge": {
+      "horizon": true,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    }
+  },
+  "market": {
+    "MarketStallCrimson": {
+      "horizon": false,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "MarketStallOchre": {
+      "horizon": false,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "MarketStallIndigo": {
+      "horizon": false,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    }
+  },
+  "harbor": {
+    "StoneQuaySegment": {
+      "horizon": true,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "TimberPier": {
+      "horizon": true,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "VikingLongboat": {
+      "horizon": false,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "TimberBridge": {
+      "horizon": true,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    }
+  },
+  "props": {
+    "TorchBrazier": {
+      "horizon": false,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "LanternPost": {
+      "horizon": false,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "CrateBarrelCluster": {
+      "horizon": false,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "TimberFence": {
+      "horizon": false,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    }
+  },
+  "kelpie": {
+    "KelpieRider": {
+      "horizon": false,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    }
+  },
+  "villagers": {
+    "NordicVillager": {
+      "horizon": false,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    },
+    "NordicMerchant": {
+      "horizon": false,
+      "wind": false,
+      "indexed": false,
+      "cast": true
+    }
+  }
+},
+  "materials": {
+  "KovirTerrain": {
+    "terrain": {
+      "coat": "snow",
+      "strata": "basalt",
+      "ground": "forest_floor"
+    },
+    "surface": "basalt"
+  },
+  "BasaltCliff": {
+    "top_coat": 0.65,
+    "surface": "basalt"
+  },
+  "MossyRock": {
+    "top_coat": 0.75,
+    "surface": "basalt"
+  },
+  "CobbleWet": {
+    "surface": "cobble",
+    "optics": {
+      "clearcoat": 0.38,
+      "coat_roughness": 0.16
+    }
+  },
+  "DirtRoad": {
+    "surface": "forest_floor"
+  },
+  "AlpineSnow": {
+    "surface": "snow",
+    "optics": {
+      "subsurface": 0.25
+    }
+  },
+  "SpruceBark": {
+    "surface": "bark"
+  },
+  "PineBark": {
+    "surface": "bark"
+  },
+  "SpruceNeedle": {
+    "top_coat": 0.65
+  },
+  "SpruceTip": {
+    "top_coat": 0.8
+  },
+  "PineNeedle": {
+    "top_coat": 0.55
+  },
+  "WeatheredLog": {
+    "top_coat": 0.35,
+    "surface": "timber"
+  },
+  "DarkTimber": {
+    "surface": "timber"
+  },
+  "PierPlank": {
+    "surface": "timber"
+  },
+  "StoneWall": {
+    "surface": "cobble"
+  },
+  "SlateRoof": {
+    "top_coat": 0.85,
+    "surface": "slate"
+  },
+  "ThatchRoof": {
+    "top_coat": 0.72,
+    "surface": "bark"
+  },
+  "ForgedIron": {
+    "surface": "iron"
+  },
+  "SteelBlade": {
+    "optics": {
+      "anisotropy": 0.45
+    }
+  },
+  "SilverBlade": {
+    "optics": {
+      "anisotropy": 0.55
+    }
+  },
+  "AwningCrimson": {
+    "surface": "cloth"
+  },
+  "AwningOchre": {
+    "surface": "cloth"
+  },
+  "AwningIndigo": {
+    "surface": "cloth"
+  },
+  "SailLinen": {
+    "surface": "cloth"
+  },
+  "AppleRed": {
+    "optics": {
+      "clearcoat": 0.4,
+      "coat_roughness": 0.18
+    }
+  },
+  "FjordWater": {
+    "water": [
+      0.75,
+      0.55,
+      0.0,
+      0.0
+    ],
+    "water_foam": [
+      0.78,
+      0.86,
+      0.9,
+      0.22
+    ],
+    "optics": {
+      "ior": 1.333
+    }
+  },
+  "KelpieCoat": {
+    "optics": {
+      "clearcoat": 0.18,
+      "coat_roughness": 0.32
+    }
+  },
+  "SaddleLeather": {
+    "surface": "cloth"
+  },
+  "WitcherLeather": {
+    "surface": "cloth"
+  },
+  "WitcherCloak": {
+    "surface": "cloth"
+  },
+  "SkinWarm": {
+    "optics": {
+      "subsurface": 0.35
+    }
+  },
+  "TunicWool": {
+    "surface": "cloth"
+  },
+  "TunicRusset": {
+    "surface": "cloth"
+  },
+  "TunicSlate": {
+    "surface": "cloth"
+  },
+  "TorchFlame": {
+    "radiance": [
+      7.5,
+      1.99767,
+      0.20491
+    ]
+  },
+  "ForgeCoal": {
+    "radiance": [
+      9.0,
+      0.63324,
+      0.05444
+    ]
+  },
+  "BeaconFire": {
+    "radiance": [
+      11.0,
+      2.17876,
+      0.19406
+    ]
+  },
+  "LanternAmber": {
+    "radiance": [
+      4.6,
+      2.2587,
+      0.49231
+    ]
+  },
+  "WindowWarm": {
+    "radiance": [
+      1.44167,
+      0.71622,
+      0.22789
+    ]
+  }
+},
+  "rides": [
+    {"points":[[-3.985,96.0,1.6],[-0.453,82.0,1.6],[3.309,68.0,1.6],[5.252,56.0,1.6],[5.216,44.0,1.6],[3.66,34.0,1.6],[1.275,24.5,1.6],[0.0,14.0,1.6],[0.0,4.0,1.6],[-1.0,-3.5,1.6]],"speed":5.2}
+  ],
+  "walks": [
+    {"a":[-4.6,-2.0,1.6],"b":[-4.6,13.5,1.6],"merchant":false},
+    {"a":[4.6,13.5,1.6],"b":[4.6,-2.0,1.6],"merchant":true},
+    {"a":[-6.2,-1.5,1.6],"b":[-6.2,12.8,1.6],"merchant":true},
+    {"a":[6.2,12.8,1.6],"b":[6.2,-1.5,1.6],"merchant":false},
+    {"a":[-3.2,0.5,1.6],"b":[-3.2,12.0,1.6],"merchant":false},
+    {"a":[3.2,12.0,1.6],"b":[3.2,0.5,1.6],"merchant":true},
+    {"a":[-16.5,-7.2,1.6],"b":[16.5,-7.2,1.6],"merchant":false},
+    {"a":[16.0,-8.5,1.6],"b":[-16.0,-8.5,1.6],"merchant":true},
+    {"a":[-14.0,-3.2,1.6],"b":[14.0,-3.2,1.6],"merchant":true},
+    {"a":[14.0,-2.0,1.6],"b":[-14.0,-2.0,1.6],"merchant":false},
+    {"a":[-12.5,0.2,1.6],"b":[12.5,0.2,1.6],"merchant":false},
+    {"a":[12.5,4.0,1.6],"b":[-12.5,4.0,1.6],"merchant":true},
+    {"a":[-12.5,8.6,1.6],"b":[12.5,8.6,1.6],"merchant":false},
+    {"a":[12.5,13.4,1.6],"b":[-12.5,13.4,1.6],"merchant":true},
+    {"a":[-13.8,2.5,1.6],"b":[-13.8,12.5,1.6],"merchant":true},
+    {"a":[-12.2,11.5,1.6],"b":[-12.2,1.5,1.6],"merchant":false},
+    {"a":[12.2,2.0,1.6],"b":[12.2,12.5,1.6],"merchant":false},
+    {"a":[13.6,12.5,1.6],"b":[13.6,2.0,1.6],"merchant":true},
+    {"a":[-4.0,-11.2,1.6],"b":[-4.0,-23.5,1.6],"merchant":false},
+    {"a":[-2.9,-23.0,1.6],"b":[-2.9,-11.5,1.6],"merchant":true},
+    {"a":[12.2,-11.2,1.6],"b":[13.4,-23.2,1.6],"merchant":false},
+    {"a":[13.8,-23.0,1.6],"b":[12.6,-11.5,1.6],"merchant":true},
+    {"a":[-5.3,-1.0,1.6],"b":[-5.3,12.5,1.6],"merchant":false},
+    {"a":[4.6,14.5,1.6],"b":[4.6,-3.0,1.6],"merchant":true},
+    {"a":[-5.5,-0.5,1.6],"b":[-5.5,11.8,1.6],"merchant":false},
+    {"a":[5.85,13.8,1.6],"b":[5.85,-2.5,1.6],"merchant":true},
+    {"a":[-2.85,1.5,1.6],"b":[-2.85,11.0,1.6],"merchant":false},
+    {"a":[2.5,13.0,1.6],"b":[2.5,-0.5,1.6],"merchant":true},
+    {"a":[-15.5,-7.2,1.6],"b":[15.5,-7.2,1.6],"merchant":true},
+    {"a":[17.0,-7.8,1.6],"b":[-17.0,-7.8,1.6],"merchant":false},
+    {"a":[-13.0,-3.55,1.6],"b":[13.0,-3.55,1.6],"merchant":true},
+    {"a":[15.0,-1.65,1.6],"b":[-15.0,-1.65,1.6],"merchant":false},
+    {"a":[-11.5,-0.5,1.6],"b":[11.5,-0.5,1.6],"merchant":true},
+    {"a":[13.5,4.0,1.6],"b":[-13.5,4.0,1.6],"merchant":false},
+    {"a":[-11.5,9.3,1.6],"b":[11.5,9.3,1.6],"merchant":true},
+    {"a":[13.5,13.05,1.6],"b":[-13.5,13.05,1.6],"merchant":false},
+    {"a":[-13.45,3.5,1.6],"b":[-13.45,11.5,1.6],"merchant":false},
+    {"a":[-12.9,12.5,1.6],"b":[-12.9,0.5,1.6],"merchant":true},
+    {"a":[12.2,3.0,1.6],"b":[12.2,11.5,1.6],"merchant":false},
+    {"a":[14.3,13.5,1.6],"b":[14.3,1.0,1.6],"merchant":true},
+    {"a":[-4.35,-10.2,1.6],"b":[-4.35,-24.5,1.6],"merchant":false},
+    {"a":[-2.55,-22.0,1.6],"b":[-2.55,-12.5,1.6],"merchant":true},
+    {"a":[11.5,-10.2,1.6],"b":[12.7,-24.2,1.6],"merchant":false},
+    {"a":[13.8,-22.0,1.6],"b":[12.6,-12.5,1.6],"merchant":true},
+    {"a":[-3.9,-1.0,1.6],"b":[-3.9,12.5,1.6],"merchant":false},
+    {"a":[4.25,14.5,1.6],"b":[4.25,-3.0,1.6],"merchant":true},
+    {"a":[-5.85,-0.5,1.6],"b":[-5.85,11.8,1.6],"merchant":false},
+    {"a":[5.5,13.8,1.6],"b":[5.5,-2.5,1.6],"merchant":true},
+    {"a":[-3.2,1.5,1.6],"b":[-3.2,11.0,1.6],"merchant":false},
+    {"a":[3.9,13.0,1.6],"b":[3.9,-0.5,1.6],"merchant":true},
+    {"a":[-15.5,-7.55,1.6],"b":[15.5,-7.55,1.6],"merchant":true},
+    {"a":[17.0,-8.15,1.6],"b":[-17.0,-8.15,1.6],"merchant":false},
+    {"a":[-13.0,-3.9,1.6],"b":[13.0,-3.9,1.6],"merchant":true},
+    {"a":[15.0,-2.0,1.6],"b":[-15.0,-2.0,1.6],"merchant":false},
+    {"a":[-11.5,0.9,1.6],"b":[11.5,0.9,1.6],"merchant":true},
+    {"a":[13.5,3.65,1.6],"b":[-13.5,3.65,1.6],"merchant":false},
+    {"a":[-11.5,8.95,1.6],"b":[11.5,8.95,1.6],"merchant":true},
+    {"a":[13.5,12.7,1.6],"b":[-13.5,12.7,1.6],"merchant":false},
+    {"a":[-13.8,3.5,1.6],"b":[-13.8,11.5,1.6],"merchant":false},
+    {"a":[-11.5,12.5,1.6],"b":[-11.5,0.5,1.6],"merchant":true},
+    {"a":[11.85,3.0,1.6],"b":[11.85,11.5,1.6],"merchant":false},
+    {"a":[13.95,13.5,1.6],"b":[13.95,1.0,1.6],"merchant":true},
+    {"a":[-4.7,-10.2,1.6],"b":[-4.7,-24.5,1.6],"merchant":false},
+    {"a":[-2.9,-22.0,1.6],"b":[-2.9,-12.5,1.6],"merchant":true}
+  ],
+  "assemblies":{
+  "LitBrazier":{"parts":[
+    ["TorchBrazier",[0.0,0.0,0.0],0,[1.0,1.0,1.0]]
+  ],"lights":[
+    {"pos":[0.0,0.0,1.92],"color":[1.0,0.25016,0.02519],"power":14.0,"reach":16.5,"radius":0.22,"shadows":true}
+  ]},
+  "LitLanternPost":{"parts":[
+    ["LanternPost",[0.0,0.0,0.0],0,[1.0,1.0,1.0]]
+  ],"lights":[
+    {"pos":[0.0,-0.82,2.52],"color":[1.0,0.50888,0.12214],"power":9.5,"reach":14.0,"radius":0.18,"shadows":true}
+  ]},
+  "LitMarketStallCrimson":{"parts":[
+    ["MarketStallCrimson",[0.0,0.0,0.0],0,[1.0,1.0,1.0]]
+  ],"lights":[
+    {"pos":[0.0,-0.42,2.18],"color":[1.0,0.53948,0.15593],"power":7.5,"reach":10.5,"radius":0.16,"shadows":false}
+  ]},
+  "LitMarketStallOchre":{"parts":[
+    ["MarketStallOchre",[0.0,0.0,0.0],0,[1.0,1.0,1.0]]
+  ],"lights":[
+    {"pos":[0.0,-0.42,2.18],"color":[1.0,0.53948,0.15593],"power":7.5,"reach":10.5,"radius":0.16,"shadows":false}
+  ]},
+  "LitMarketStallIndigo":{"parts":[
+    ["MarketStallIndigo",[0.0,0.0,0.0],0,[1.0,1.0,1.0]]
+  ],"lights":[
+    {"pos":[0.0,-0.42,2.18],"color":[1.0,0.53948,0.15593],"power":7.5,"reach":10.5,"radius":0.16,"shadows":false}
+  ]},
+  "LitBlacksmithForge":{"parts":[
+    ["BlacksmithForge",[0.0,0.0,0.0],0,[1.0,1.0,1.0]]
+  ],"lights":[
+    {"pos":[-1.35,0.55,1.85],"color":[1.0,0.11193,0.00913],"power":24.0,"reach":20.0,"radius":0.28,"shadows":true},
+    {"pos":[0.85,-0.8,2.65],"color":[1.0,0.41789,0.09759],"power":7.0,"reach":11.0,"radius":0.2,"shadows":false}
+  ]},
+  "LitWatchtower":{"parts":[
+    ["HarborWatchtower",[0.0,0.0,0.0],0,[1.0,1.0,1.0]]
+  ],"lights":[
+    {"pos":[0.0,0.0,11.45],"color":[1.0,0.21586,0.01938],"power":75.0,"reach":52.0,"radius":0.55,"shadows":true}
+  ]},
+  "LitLonghouse":{"parts":[
+    ["NordicLonghouse",[0.0,0.0,0.0],0,[1.0,1.0,1.0]]
+  ],"lights":[
+    {"pos":[0.0,-9.85,3.05],"color":[1.0,0.47932,0.10702],"power":12.0,"reach":15.0,"radius":0.22,"shadows":true},
+    {"pos":[-5.6,-2.5,2.8],"color":[1.0,0.42869,0.08438],"power":7.0,"reach":11.0,"radius":0.2,"shadows":false},
+    {"pos":[5.6,-2.5,2.8],"color":[1.0,0.42869,0.08438],"power":7.0,"reach":11.0,"radius":0.2,"shadows":false}
+  ]}
+  },
+  "world":{"parts":[
+    ["KovirTerrain_0_0",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirTerrain_0_1",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirTerrain_0_2",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirTerrain_0_3",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirTerrain_1_0",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirTerrain_1_1",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirTerrain_1_2",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirTerrain_1_3",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirTerrain_2_0",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirTerrain_2_1",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirTerrain_2_2",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirTerrain_2_3",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirTerrain_3_0",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirTerrain_3_1",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirTerrain_3_2",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirTerrain_3_3",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_0_0",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_0_1",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_0_2",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_0_3",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_0_4",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_0_5",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_1_0",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_1_1",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_1_2",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_1_3",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_1_4",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_1_5",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_2_0",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_2_1",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_2_4",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_2_5",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_3_0",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_3_1",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_3_4",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_3_5",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_4_0",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_4_1",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_4_2",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_4_3",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_4_4",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_4_5",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_5_0",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_5_1",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_5_2",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_5_3",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_5_4",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["KovirPeak_5_5",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["FjordWaterPlane",[0.0,0.0,0.0],0,[1.0,1.0,1.0]],
+    ["StoneQuaySegment",[-18.0,-5.5,1.6],0,[1.0,1.0,1.0]],
+    ["StoneQuaySegment",[-18.0,4.5,1.6],180.0,[1.0,1.0,1.0]],
+    ["StoneQuaySegment",[-18.0,13.5,1.6],180.0,[1.0,1.0,1.0]],
+    ["StoneQuaySegment",[-6.0,-5.5,1.6],0,[1.0,1.0,1.0]],
+    ["StoneQuaySegment",[-6.0,4.5,1.6],180.0,[1.0,1.0,1.0]],
+    ["StoneQuaySegment",[-6.0,13.5,1.6],180.0,[1.0,1.0,1.0]],
+    ["StoneQuaySegment",[6.0,-5.5,1.6],0,[1.0,1.0,1.0]],
+    ["StoneQuaySegment",[6.0,4.5,1.6],180.0,[1.0,1.0,1.0]],
+    ["StoneQuaySegment",[6.0,13.5,1.6],180.0,[1.0,1.0,1.0]],
+    ["StoneQuaySegment",[18.0,-5.5,1.6],0,[1.0,1.0,1.0]],
+    ["StoneQuaySegment",[18.0,4.5,1.6],180.0,[1.0,1.0,1.0]],
+    ["StoneQuaySegment",[18.0,13.5,1.6],180.0,[1.0,1.0,1.0]],
+    ["TimberPier",[-4.0,-10.5,1.48],0,[1.0,1.0,1.0]],
+    ["TimberPier",[12.5,-10.5,1.48],6.0,[1.0,1.0,1.0]],
+    ["VikingLongboat",[-9.4,-17.5,0.22],14.0,[1.0,1.0,1.0]],
+    ["VikingLongboat",[1.6,-21.5,0.22],-18.0,[1.0,1.0,1.0]],
+    ["VikingLongboat",[18.2,-18.5,0.22],22.0,[1.0,1.0,1.0]],
+    ["CrateBarrelCluster",[-5.6,-13.0,1.52],12,[1.0,1.0,1.0]],
+    ["CrateBarrelCluster",[-2.6,-18.5,1.52],-24,[1.0,1.0,1.0]],
+    ["CrateBarrelCluster",[11.4,-14.8,1.52],35,[1.0,1.0,1.0]],
+    ["CrateBarrelCluster",[-13.5,-8.2,1.52],8,[1.0,1.0,1.0]],
+    ["CrateBarrelCluster",[7.5,-8.4,1.52],-15,[1.0,1.0,1.0]],
+    ["TimberBridge",[1.27529,24.5,1.6],0,[1.0,1.0,1.0]],
+    ["LitLonghouse",[17.5,11.5,1.6],-62.0,[1.0,1.0,1.0]],
+    ["LitBlacksmithForge",[-17.5,8.5,1.6],78.0,[1.0,1.0,1.0]],
+    ["NordicCottageSlate",[-19.5,-2.0,1.6],88.0,[1.0,1.0,1.0]],
+    ["NordicCottageThatch",[-14.5,18.0,1.6],22.0,[1.0,1.0,1.0]],
+    ["NordicCottageSlate",[14.5,22.0,1.6],-28.0,[1.0,1.0,1.0]],
+    ["NordicCottageThatch",[23.0,-1.5,1.6],-92.0,[1.0,1.0,1.0]],
+    ["NordicCottageSlate",[-27.0,14.5,0.43684],56.0,[1.0,1.0,1.0]],
+    ["NordicCottageThatch",[27.0,18.0,1.35979],-48.0,[1.0,1.0,1.0]],
+    ["LitWatchtower",[32.0,-8.5,2.8052],-20.0,[1.0,1.0,1.0]],
+    ["LitMarketStallCrimson",[-9.8,1.8,1.6],90.0,[1.0,1.0,1.0]],
+    ["LitMarketStallOchre",[-9.8,6.4,1.6],90.0,[1.0,1.0,1.0]],
+    ["LitMarketStallIndigo",[-9.8,11.0,1.6],90.0,[1.0,1.0,1.0]],
+    ["LitMarketStallOchre",[9.2,1.8,1.6],-90.0,[1.0,1.0,1.0]],
+    ["LitMarketStallCrimson",[9.2,6.4,1.6],-90.0,[1.0,1.0,1.0]],
+    ["LitMarketStallIndigo",[9.2,11.0,1.6],-90.0,[1.0,1.0,1.0]],
+    ["LitMarketStallIndigo",[-11.0,-5.2,1.6],176.0,[1.0,1.0,1.0]],
+    ["LitMarketStallCrimson",[5.8,-5.2,1.6],182.0,[1.0,1.0,1.0]],
+    ["LitMarketStallOchre",[-6.2,15.8,1.6],8.0,[1.0,1.0,1.0]],
+    ["LitMarketStallCrimson",[6.8,15.8,1.6],-10.0,[1.0,1.0,1.0]],
+    ["LitBrazier",[-5.2,-7.8,1.6],0,[1.0,1.0,1.0]],
+    ["LitBrazier",[5.2,-7.8,1.6],0,[1.0,1.0,1.0]],
+    ["LitBrazier",[-5.2,4.2,1.6],0,[1.0,1.0,1.0]],
+    ["LitBrazier",[5.2,4.2,1.6],0,[1.0,1.0,1.0]],
+    ["LitBrazier",[-4.8,14.5,1.6],0,[1.0,1.0,1.0]],
+    ["LitBrazier",[4.8,14.5,1.6],0,[1.0,1.0,1.0]],
+    ["LitBrazier",[-1.72471,19.2,1.6],0,[1.0,1.0,1.0]],
+    ["LitBrazier",[4.27529,19.2,1.6],0,[1.0,1.0,1.0]],
+    ["LitBrazier",[-1.72471,29.8,1.6],0,[1.0,1.0,1.0]],
+    ["LitBrazier",[4.27529,29.8,1.6],0,[1.0,1.0,1.0]],
+    ["LitBrazier",[-4.0,-24.5,1.48],0,[1.0,1.0,1.0]],
+    ["LitBrazier",[13.2,-24.5,1.48],0,[1.0,1.0,1.0]],
+    ["LitLanternPost",[0.02856,38.0,1.55102],90.0,[1.0,1.0,1.0]],
+    ["LitLanternPost",[9.89533,51.0,1.56086],-90.0,[1.0,1.0,1.0]],
+    ["LitLanternPost",[-0.25494,64.0,1.57184],90.0,[1.0,1.0,1.0]],
+    ["LitLanternPost",[5.37163,77.0,1.57967],-90.0,[1.0,1.0,1.0]],
+    ["LitLanternPost",[-7.02915,90.0,1.60278],90.0,[1.0,1.0,1.0]],
+    ["LitLanternPost",[-0.67354,103.0,1.61817],-90.0,[1.0,1.0,1.0]],
+    ["TimberFence",[-12.5,18.8,1.6],0,[1.0,1.0,1.0]],
+    ["TimberFence",[-8.5,18.8,1.6],0,[1.0,1.0,1.0]],
+    ["TimberFence",[8.5,18.8,1.6],0,[1.0,1.0,1.0]],
+    ["TimberFence",[12.5,18.8,1.6],0,[1.0,1.0,1.0]],
+    ["KovirSpruceMid",[62.45827,-24.87589,8.56934],271.742,[1.12693,1.12693,1.12693]],
+    ["KovirSpruceMid",[-7.01668,72.63678,12.50356],63.9314,[0.85691,0.85691,0.85691]],
+    ["KovirSpruceTall",[-36.96511,62.03371,19.60129],257.7151,[0.82497,0.82497,0.82497]],
+    ["NordicPine",[-98.23142,-23.48073,24.63315],104.7651,[1.26071,1.26071,1.26071]],
+    ["KovirSpruceMid",[-64.21066,6.13006,8.77073],124.5441,[1.12483,1.12483,1.12483]],
+    ["KovirSpruceMid",[65.12342,-12.13931,13.05903],274.3707,[0.79301,0.79301,0.79301]],
+    ["KovirSpruceTall",[23.3958,84.0374,15.22803],225.894,[1.0995,1.0995,1.0995]],
+    ["KovirSpruceTall",[-96.35097,41.77167,30.38363],133.1532,[0.9903,0.9903,0.9903]],
+    ["KovirSpruceMid",[46.30693,68.89903,17.86254],118.7377,[1.13587,1.13587,1.13587]],
+    ["KovirSpruceMid",[49.66565,11.6659,7.80199],356.1872,[0.96481,0.96481,0.96481]],
+    ["KovirSpruceMid",[-105.83245,54.07492,33.30473],29.216,[1.11591,1.11591,1.11591]],
+    ["KovirSpruceTall",[-65.78406,-20.21563,4.80339],55.3079,[1.26159,1.26159,1.26159]],
+    ["KovirSpruceTall",[-39.12469,23.52167,2.45186],39.9585,[0.92833,0.92833,0.92833]],
+    ["NordicPine",[-17.19033,81.31628,24.79528],50.9565,[1.2787,1.2787,1.2787]],
+    ["KovirSpruceTall",[-93.28739,53.83886,29.02974],178.8131,[0.88302,0.88302,0.88302]],
+    ["NordicPine",[45.69925,63.6735,16.68324],169.07,[0.94129,0.94129,0.94129]],
+    ["NordicPine",[81.70632,-2.61129,16.6737],245.5815,[1.08019,1.08019,1.08019]],
+    ["NordicPine",[78.06849,11.71466,15.84911],110.9643,[1.26391,1.26391,1.26391]],
+    ["KovirSpruceTall",[59.50881,19.61715,13.01181],76.6608,[0.78889,0.78889,0.78889]],
+    ["KovirSpruceMid",[-113.07381,-30.87939,29.15836],323.6203,[1.03267,1.03267,1.03267]],
+    ["KovirSpruceTall",[106.6074,14.43429,26.68921],171.8015,[1.10016,1.10016,1.10016]],
+    ["KovirSpruceMid",[105.86228,13.95566,26.0095],201.6321,[0.93863,0.93863,0.93863]],
+    ["KovirSpruceTall",[-79.49676,-28.07857,16.50917],220.9659,[1.0739,1.0739,1.0739]],
+    ["KovirSpruceMid",[-69.21189,46.53611,21.91366],184.3678,[0.84807,0.84807,0.84807]],
+    ["KovirSpruceTall",[35.0928,89.38862,18.42357],8.1975,[1.14581,1.14581,1.14581]],
+    ["KovirSpruceTall",[81.41821,-23.18957,13.65219],322.4858,[1.17616,1.17616,1.17616]],
+    ["KovirSpruceTall",[42.08318,81.49698,18.48949],32.4441,[1.17274,1.17274,1.17274]],
+    ["KovirSpruceTall",[-68.97389,49.54255,23.2198],207.3252,[0.96159,0.96159,0.96159]],
+    ["KovirSpruceTall",[-108.84576,-29.99145,28.1086],288.2652,[0.9592,0.9592,0.9592]],
+    ["KovirSpruceMid",[-70.83628,64.22999,29.39393],275.7898,[1.12118,1.12118,1.12118]],
+    ["KovirSpruceMid",[29.38617,38.28617,5.56449],126.0896,[1.21777,1.21777,1.21777]],
+    ["NordicPine",[17.79055,78.59593,13.74395],232.2426,[1.13522,1.13522,1.13522]],
+    ["NordicPine",[-16.23914,42.01739,3.65583],112.7476,[1.1304,1.1304,1.1304]],
+    ["KovirSpruceTall",[-12.26739,55.3866,8.78644],89.977,[0.94666,0.94666,0.94666]],
+    ["KovirSpruceTall",[-50.25699,45.06321,13.72179],245.7416,[1.26767,1.26767,1.26767]],
+    ["KovirSpruceTall",[-9.69392,62.79383,12.06374],262.4365,[1.18195,1.18195,1.18195]],
+    ["KovirSpruceTall",[57.87131,52.24872,19.18013],297.9889,[1.02148,1.02148,1.02148]],
+    ["KovirSpruceTall",[63.57713,46.22996,19.88665],26.9846,[1.07471,1.07471,1.07471]],
+    ["KovirSpruceMid",[89.7762,13.63995,17.76623],355.3208,[0.84973,0.84973,0.84973]],
+    ["KovirSpruceMid",[63.07993,8.99471,13.32319],128.0561,[0.84544,0.84544,0.84544]],
+    ["NordicPine",[69.96409,47.12893,22.92749],346.8389,[1.04155,1.04155,1.04155]],
+    ["KovirSpruceMid",[102.87941,12.12161,23.5248],14.7211,[1.1267,1.1267,1.1267]],
+    ["KovirSpruceMid",[33.70781,17.98189,2.36301],334.3536,[0.81808,0.81808,0.81808]],
+    ["KovirSpruceMid",[-89.84985,44.22509,27.98311],30.6927,[0.85614,0.85614,0.85614]],
+    ["NordicPine",[-47.11207,3.17045,2.93404],192.2214,[1.13739,1.13739,1.13739]],
+    ["KovirSpruceTall",[23.6001,71.86335,12.57696],259.0697,[1.19194,1.19194,1.19194]],
+    ["KovirSpruceTall",[57.3401,74.95081,23.92324],119.7081,[1.09121,1.09121,1.09121]],
+    ["KovirSpruceMid",[54.5343,90.26498,25.70157],299.6664,[0.89028,0.89028,0.89028]],
+    ["KovirSpruceMid",[-19.2308,33.53588,1.95479],239.1203,[1.15182,1.15182,1.15182]],
+    ["NordicPine",[-112.90511,-25.22984,28.66832],324.697,[1.23024,1.23024,1.23024]],
+    ["KovirSpruceMid",[-80.0642,26.90508,21.49676],332.8561,[1.27721,1.27721,1.27721]],
+    ["NordicPine",[-50.82285,13.31874,3.84308],267.2228,[1.16037,1.16037,1.16037]],
+    ["KovirSpruceTall",[-63.67438,1.15584,8.41632],41.1802,[0.9376,0.9376,0.9376]],
+    ["KovirSpruceTall",[67.35307,95.66103,32.86173],61.4474,[1.02431,1.02431,1.02431]],
+    ["KovirSpruceTall",[59.81795,38.95551,16.60141],53.9909,[1.0319,1.0319,1.0319]],
+    ["KovirSpruceTall",[63.06592,101.93223,32.33521],129.7599,[0.99476,0.99476,0.99476]],
+    ["KovirSpruceTall",[30.66285,102.70618,26.02962],340.3237,[0.98373,0.98373,0.98373]],
+    ["KovirSpruceTall",[34.49088,55.0915,11.75298],297.813,[1.13885,1.13885,1.13885]],
+    ["NordicPine",[108.79705,17.24983,28.91235],64.2298,[0.95311,0.95311,0.95311]],
+    ["NordicPine",[16.4298,43.59666,4.43402],39.5308,[1.22187,1.22187,1.22187]],
+    ["NordicPine",[-90.46382,-22.98305,21.26328],264.4733,[1.13157,1.13157,1.13157]],
+    ["KovirSpruceTall",[-85.7973,31.41318,25.61069],93.5474,[1.10744,1.10744,1.10744]],
+    ["KovirSpruceTall",[32.96879,7.56861,1.69221],199.6326,[0.92274,0.92274,0.92274]],
+    ["NordicPine",[-68.60291,-10.72836,11.18134],259.9462,[1.13598,1.13598,1.13598]],
+    ["KovirSpruceTall",[-11.78575,93.49925,18.06893],264.586,[1.14673,1.14673,1.14673]],
+    ["KovirSpruceMid",[-19.28778,78.67244,24.05179],99.184,[1.00283,1.00283,1.00283]],
+    ["KovirSpruceTall",[46.49984,40.17192,12.12641],237.734,[1.10001,1.10001,1.10001]],
+    ["KovirSpruceTall",[-31.53216,76.10478,27.91502],119.236,[0.83972,0.83972,0.83972]],
+    ["KovirSpruceMid",[100.5634,14.63774,22.19603],163.0762,[1.09879,1.09879,1.09879]],
+    ["KovirSpruceTall",[-5.62656,57.46686,8.73521],212.2547,[1.23841,1.23841,1.23841]],
+    ["KovirSpruceTall",[110.78801,13.62195,30.7992],162.1623,[0.93367,0.93367,0.93367]],
+    ["KovirSpruceTall",[56.52152,81.32408,24.64918],204.0284,[1.18577,1.18577,1.18577]],
+    ["KovirSpruceTall",[-113.85619,-17.0012,31.27912],347.8302,[0.93252,0.93252,0.93252]],
+    ["KovirSpruceTall",[-83.24209,79.40047,32.65886],290.6263,[0.99043,0.99043,0.99043]],
+    ["KovirSpruceTall",[-22.7747,55.57431,10.9781],209.2909,[0.83043,0.83043,0.83043]],
+    ["KovirSpruceTall",[-33.52164,24.90791,2.15998],310.9874,[0.94305,0.94305,0.94305]],
+    ["KovirSpruceTall",[33.08359,27.38796,3.13088],228.0956,[1.01109,1.01109,1.01109]],
+    ["KovirSpruceTall",[-97.71299,45.31945,30.68085],293.6996,[0.96225,0.96225,0.96225]],
+    ["KovirSpruceTall",[96.07245,-20.70478,17.6505],141.0197,[1.07006,1.07006,1.07006]],
+    ["KovirSpruceTall",[8.94517,106.55341,33.33747],307.225,[1.25977,1.25977,1.25977]],
+    ["KovirSpruceTall",[22.84947,44.76381,5.98787],158.9177,[1.16505,1.16505,1.16505]],
+    ["KovirSpruceTall",[-51.65029,49.11996,16.45373],15.4157,[0.82893,0.82893,0.82893]],
+    ["KovirSpruceTall",[66.02854,-2.8945,14.41188],277.1843,[0.90389,0.90389,0.90389]],
+    ["NordicPine",[-26.18278,-0.20866,1.35],196.2019,[1.08684,1.08684,1.08684]],
+    ["NordicPine",[40.46189,82.10702,18.04788],170.6776,[0.88094,0.88094,0.88094]],
+    ["KovirSpruceMid",[-44.31505,65.13948,24.88811],208.5557,[1.11309,1.11309,1.11309]],
+    ["KovirSpruceTall",[59.16569,23.37867,13.43015],226.827,[1.13576,1.13576,1.13576]],
+    ["KovirSpruceMid",[97.63725,11.82958,20.2905],344.2413,[0.87575,0.87575,0.87575]],
+    ["KovirSpruceMid",[80.47134,9.42919,15.99763],195.5094,[1.07262,1.07262,1.07262]],
+    ["KovirSpruceTall",[86.89603,24.91754,19.2899],338.2439,[0.86793,0.86793,0.86793]],
+    ["KovirSpruceMid",[-82.09405,31.72012,23.57944],62.646,[1.15495,1.15495,1.15495]],
+    ["KovirSpruceTall",[-79.30554,41.04118,24.02489],41.4821,[0.99227,0.99227,0.99227]],
+    ["KovirSpruceTall",[-15.93399,109.89919,33.69311],134.3457,[1.18352,1.18352,1.18352]],
+    ["KovirSpruceTall",[97.48338,-17.32833,18.72075],75.7852,[1.27283,1.27283,1.27283]],
+    ["KovirSpruceTall",[68.69891,13.2263,14.74846],23.7976,[1.22648,1.22648,1.22648]],
+    ["KovirSpruceMid",[-39.92378,63.82256,22.10074],159.7325,[1.04559,1.04559,1.04559]],
+    ["KovirSpruceTall",[62.37147,40.63008,17.86807],289.5591,[1.25815,1.25815,1.25815]],
+    ["KovirSpruceTall",[74.70555,60.71433,29.6196],8.9491,[0.90749,0.90749,0.90749]],
+    ["NordicPine",[108.07898,38.35431,32.40024],4.1674,[1.02692,1.02692,1.02692]],
+    ["KovirSpruceMid",[57.56387,58.57973,20.66111],165.5069,[0.81854,0.81854,0.81854]],
+    ["KovirSpruceTall",[-104.86535,52.34501,32.9237],264.1603,[1.27212,1.27212,1.27212]],
+    ["KovirSpruceTall",[24.63175,59.01711,10.50159],281.619,[1.12801,1.12801,1.12801]],
+    ["KovirSpruceTall",[45.94864,36.55496,11.01202],209.8263,[0.8042,0.8042,0.8042]],
+    ["NordicPine",[-80.09353,65.15131,29.1419],154.3693,[0.86736,0.86736,0.86736]],
+    ["KovirSpruceMid",[9.30055,75.33707,7.52084],294.2694,[1.07491,1.07491,1.07491]],
+    ["KovirSpruceTall",[-94.9744,65.15507,29.83105],91.0106,[1.13368,1.13368,1.13368]],
+    ["KovirSpruceTall",[-24.5845,39.33489,4.0234],262.5568,[0.80162,0.80162,0.80162]],
+    ["KovirSpruceTall",[-65.40671,-2.70761,9.4721],338.6702,[0.96312,0.96312,0.96312]],
+    ["KovirSpruceTall",[-57.69433,-4.38529,5.7203],198.9529,[1.17662,1.17662,1.17662]],
+    ["NordicPine",[21.74616,64.79152,11.29785],306.3987,[0.80458,0.80458,0.80458]],
+    ["KovirSpruceTall",[-45.86176,11.75986,3.07623],260.567,[1.26162,1.26162,1.26162]],
+    ["KovirSpruceMid",[91.37182,10.58199,17.87629],332.4175,[1.00314,1.00314,1.00314]],
+    ["KovirSpruceTall",[-37.22936,43.16615,8.45965],187.836,[1.08209,1.08209,1.08209]],
+    ["NordicPine",[-48.09574,-1.79501,2.94654],114.8557,[0.81137,0.81137,0.81137]],
+    ["KovirSpruceMid",[-99.14729,-15.59041,27.38401],58.0826,[0.97323,0.97323,0.97323]],
+    ["NordicPine",[74.71865,-20.94172,11.49901],153.2689,[1.21814,1.21814,1.21814]],
+    ["KovirSpruceTall",[105.14359,43.14791,32.13053],294.0652,[0.92193,0.92193,0.92193]],
+    ["KovirSpruceTall",[-38.96298,51.04171,13.15912],259.7762,[1.11557,1.11557,1.11557]],
+    ["KovirSpruceTall",[-86.89267,-29.22776,19.43978],198.5262,[0.82855,0.82855,0.82855]],
+    ["NordicPine",[101.73576,18.00407,23.38857],146.1828,[0.96872,0.96872,0.96872]],
+    ["KovirSpruceMid",[-100.80097,1.55471,32.95175],106.6081,[0.96487,0.96487,0.96487]],
+    ["KovirSpruceTall",[10.15846,102.78032,29.40728],112.6186,[0.90578,0.90578,0.90578]],
+    ["NordicPine",[85.35769,10.55183,16.68126],129.4192,[0.79821,0.79821,0.79821]],
+    ["KovirSpruceTall",[-10.10631,32.13693,1.36994],293.3972,[1.25223,1.25223,1.25223]],
+    ["KovirSpruceMid",[65.91035,-27.59427,10.67379],257.5787,[0.95817,0.95817,0.95817]],
+    ["KovirSpruceMid",[-92.15591,-19.58038,22.64002],323.3261,[1.11494,1.11494,1.11494]],
+    ["KovirSpruceMid",[10.77834,93.97242,22.0656],114.9485,[0.96766,0.96766,0.96766]],
+    ["KovirSpruceTall",[51.90847,-4.9597,8.29072],132.4311,[1.20398,1.20398,1.20398]],
+    ["KovirSpruceTall",[39.12572,21.0753,4.43859],354.9376,[1.06955,1.06955,1.06955]],
+    ["KovirSpruceMid",[100.38424,-5.64385,23.10167],117.978,[0.91984,0.91984,0.91984]],
+    ["KovirSpruceMid",[69.34601,-15.79984,11.84689],50.2095,[1.07989,1.07989,1.07989]],
+    ["KovirSpruceTall",[76.85563,68.24013,32.7258],249.086,[0.92105,0.92105,0.92105]],
+    ["KovirSpruceTall",[-51.04485,27.73166,7.26795],194.4631,[1.05708,1.05708,1.05708]],
+    ["KovirSpruceMid",[59.38545,-0.70064,11.976],308.5183,[0.79827,0.79827,0.79827]],
+    ["KovirSpruceMid",[82.1273,-1.98777,16.65088],74.7258,[1.06869,1.06869,1.06869]],
+    ["NordicPine",[-87.49308,-18.86654,20.49537],14.1783,[1.22419,1.22419,1.22419]],
+    ["KovirSpruceTall",[38.0732,49.07017,11.39415],3.2199,[1.04438,1.04438,1.04438]],
+    ["KovirSpruceTall",[-102.57508,-10.9287,32.19031],277.1678,[1.26119,1.26119,1.26119]],
+    ["KovirSpruceTall",[53.98633,66.43129,20.79121],149.7239,[0.80309,0.80309,0.80309]],
+    ["KovirSpruceMid",[-68.36322,20.65834,12.44794],227.4124,[0.90034,0.90034,0.90034]],
+    ["KovirSpruceTall",[-99.31318,62.28453,30.76555],261.2305,[1.26935,1.26935,1.26935]],
+    ["KovirSpruceTall",[57.45307,5.12835,11.05913],277.1404,[0.79588,0.79588,0.79588]],
+    ["KovirSpruceTall",[-102.2686,47.56462,32.20265],179.689,[1.27541,1.27541,1.27541]],
+    ["KovirSpruceTall",[-66.66893,30.07222,14.09628],186.1824,[1.16881,1.16881,1.16881]],
+    ["KovirSpruceTall",[-37.58641,73.4444,28.53743],126.4491,[1.03432,1.03432,1.03432]],
+    ["KovirSpruceTall",[49.91696,7.27027,7.51025],183.5203,[1.25228,1.25228,1.25228]],
+    ["NordicPine",[-89.71093,78.23251,32.19463],119.5732,[0.99328,0.99328,0.99328]],
+    ["KovirSpruceTall",[-58.9613,43.08309,15.92142],249.5833,[1.06836,1.06836,1.06836]],
+    ["NordicPine",[-24.29532,92.7211,32.8519],250.4775,[1.12052,1.12052,1.12052]],
+    ["KovirSpruceTall",[-43.90991,44.48351,11.21056],143.0599,[1.09004,1.09004,1.09004]],
+    ["KovirSpruceMid",[-19.47865,65.53882,15.92023],106.3588,[1.07655,1.07655,1.07655]],
+    ["NordicPine",[-85.07365,70.39156,29.96268],318.3333,[0.79697,0.79697,0.79697]],
+    ["KovirSpruceTall",[-101.79638,33.1842,33.33766],203.9088,[1.01631,1.01631,1.01631]],
+    ["KovirSpruceMid",[62.75271,103.61236,32.63836],196.3849,[1.237,1.237,1.237]],
+    ["KovirSpruceMid",[-60.30781,34.09208,12.60697],91.6271,[0.78846,0.78846,0.78846]],
+    ["KovirSpruceTall",[-7.72751,81.68828,9.1821],334.3661,[1.00942,1.00942,1.00942]],
+    ["KovirSpruceMid",[37.0125,45.92051,10.22763],199.196,[1.01039,1.01039,1.01039]],
+    ["KovirSpruceMid",[-29.90972,42.73068,6.32546],41.1379,[1.08278,1.08278,1.08278]],
+    ["KovirSpruceTall",[-52.31578,46.64282,15.29871],332.4661,[0.8147,0.8147,0.8147]],
+    ["KovirSpruceMid",[16.76301,87.7963,16.9459],173.2806,[0.8095,0.8095,0.8095]],
+    ["KovirSpruceTall",[-57.27459,40.52186,14.04277],217.8027,[1.14895,1.14895,1.14895]],
+    ["NordicPine",[100.547,39.04922,28.42957],96.0141,[1.22494,1.22494,1.22494]],
+    ["KovirSpruceMid",[67.15252,35.78687,18.10902],180.8949,[0.80161,0.80161,0.80161]],
+    ["KovirSpruceMid",[54.29839,75.38998,22.58679],29.9638,[0.87732,0.87732,0.87732]],
+    ["KovirSpruceTall",[-19.56904,69.18522,18.05368],270.2224,[1.0371,1.0371,1.0371]],
+    ["KovirSpruceMid",[34.21258,92.67035,19.5668],132.7333,[0.84199,0.84199,0.84199]],
+    ["KovirSpruceMid",[-44.2971,24.25887,4.05047],218.1261,[1.16609,1.16609,1.16609]],
+    ["NordicPine",[35.15811,9.26024,2.10689],107.9742,[1.14396,1.14396,1.14396]],
+    ["KovirSpruceMid",[38.16538,107.38304,29.81716],202.6564,[1.25587,1.25587,1.25587]],
+    ["KovirSpruceMid",[-72.11555,22.33613,15.23429],127.9383,[1.13724,1.13724,1.13724]],
+    ["KovirSpruceTall",[-95.45224,-8.86196,30.26428],23.212,[0.82368,0.82368,0.82368]],
+    ["KovirSpruceMid",[71.08039,-22.28428,10.83121],323.6937,[0.89087,0.89087,0.89087]],
+    ["KovirSpruceMid",[54.66211,59.3407,19.53034],68.744,[0.8633,0.8633,0.8633]],
+    ["KovirSpruceTall",[-78.70314,44.9449,24.72876],230.2156,[1.22133,1.22133,1.22133]],
+    ["KovirSpruceMid",[6.94409,82.53456,8.00855],111.5396,[0.94881,0.94881,0.94881]],
+    ["KovirSpruceMid",[-30.5295,-8.04036,1.29504],190.193,[0.83615,0.83615,0.83615]],
+    ["KovirSpruceMid",[-71.26261,1.9176,13.00342],94.4171,[1.00334,1.00334,1.00334]],
+    ["KovirSpruceTall",[-123.00686,-31.20602,31.85312],240.0688,[1.0749,1.0749,1.0749]],
+    ["KovirSpruceTall",[62.32046,98.11013,31.10883],358.3042,[1.27626,1.27626,1.27626]],
+    ["KovirSpruceTall",[39.9893,93.79066,21.37709],296.3319,[0.88467,0.88467,0.88467]],
+    ["KovirSpruceMid",[-70.84712,29.71904,16.27718],187.0535,[1.2161,1.2161,1.2161]],
+    ["KovirSpruceTall",[27.99926,80.83569,14.76393],182.2144,[0.96238,0.96238,0.96238]],
+    ["KovirSpruceTall",[42.91687,54.3384,14.0841],202.6435,[1.1048,1.1048,1.1048]],
+    ["KovirSpruceMid",[-34.18715,-6.31265,1.49213],213.9689,[1.0132,1.0132,1.0132]],
+    ["KovirSpruceTall",[98.7393,2.37443,20.84819],49.8784,[1.27384,1.27384,1.27384]],
+    ["KovirSpruceTall",[43.72392,3.42732,4.46267],314.9136,[1.01591,1.01591,1.01591]],
+    ["KovirSpruceMid",[-5.77304,53.66051,7.23493],32.375,[0.87057,0.87057,0.87057]],
+    ["KovirSpruceTall",[-23.63443,27.48234,1.56563],250.741,[0.99317,0.99317,0.99317]],
+    ["NordicPine",[33.6271,88.58374,17.83891],149.4754,[0.87671,0.87671,0.87671]],
+    ["NordicPine",[28.47153,28.62637,1.85331],90.2213,[1.15891,1.15891,1.15891]],
+    ["NordicPine",[36.16354,69.98433,14.54214],254.5922,[1.06532,1.06532,1.06532]],
+    ["KovirSpruceTall",[-69.22797,67.91016,30.74051],306.4479,[1.03035,1.03035,1.03035]],
+    ["NordicPine",[48.08842,43.73176,13.57874],215.1182,[0.82315,0.82315,0.82315]],
+    ["KovirSpruceTall",[96.7866,37.29845,26.18311],306.9471,[0.97864,0.97864,0.97864]],
+    ["KovirSpruceTall",[85.96291,48.60107,27.99517],234.5537,[0.90879,0.90879,0.90879]],
+    ["KovirSpruceMid",[90.72685,-5.99923,18.77223],346.719,[1.22246,1.22246,1.22246]],
+    ["NordicPine",[48.21371,12.99321,7.27496],325.7738,[1.16245,1.16245,1.16245]],
+    ["KovirSpruceMid",[85.70059,59.07882,33.62103],283.5941,[1.05785,1.05785,1.05785]],
+    ["KovirSpruceTall",[59.48414,-18.01667,7.17374],133.1818,[0.96521,0.96521,0.96521]],
+    ["KovirSpruceTall",[70.94741,61.63711,27.92438],211.9882,[1.0838,1.0838,1.0838]],
+    ["KovirSpruceMid",[-75.46695,61.43295,28.40178],117.6892,[1.10993,1.10993,1.10993]],
+    ["KovirSpruceMid",[48.04131,97.68588,25.44072],47.8986,[0.79376,0.79376,0.79376]],
+    ["KovirSpruceMid",[36.38205,65.43903,13.93481],47.1827,[1.23688,1.23688,1.23688]],
+    ["KovirSpruceMid",[61.64783,16.78709,13.39103],298.9793,[1.10108,1.10108,1.10108]],
+    ["KovirSpruceTall",[32.87179,93.69763,19.84139],168.4262,[0.79384,0.79384,0.79384]],
+    ["KovirSpruceMid",[-24.36094,51.58807,9.17195],172.1843,[1.18755,1.18755,1.18755]],
+    ["KovirSpruceTall",[-53.02338,58.74117,23.37621],352.8499,[0.86608,0.86608,0.86608]],
+    ["KovirSpruceTall",[-32.67878,1.02534,1.44765],144.3466,[0.88784,0.88784,0.88784]],
+    ["KovirSpruceTall",[-41.60842,30.01446,5.15635],145.4659,[1.07313,1.07313,1.07313]],
+    ["KovirSpruceMid",[-64.96967,25.63594,12.05652],54.5226,[1.16523,1.16523,1.16523]],
+    ["KovirSpruceMid",[-83.83681,44.8629,26.18961],266.361,[1.18113,1.18113,1.18113]],
+    ["KovirSpruceTall",[96.17424,5.58172,19.39418],125.0187,[1.10284,1.10284,1.10284]],
+    ["KovirSpruceTall",[-25.21681,29.46628,1.97466],36.1691,[0.99815,0.99815,0.99815]],
+    ["KovirSpruceMid",[-91.71376,-14.55645,25.23181],134.2067,[0.89323,0.89323,0.89323]],
+    ["KovirSpruceMid",[102.12688,50.82558,33.64346],294.5544,[0.85842,0.85842,0.85842]],
+    ["KovirSpruceMid",[97.95226,-9.58991,21.89408],115.0949,[0.92666,0.92666,0.92666]],
+    ["KovirSpruceMid",[-93.58648,50.87716,29.12598],207.2887,[1.21452,1.21452,1.21452]],
+    ["KovirSpruceTall",[80.62105,61.48887,33.39696],138.5198,[1.05104,1.05104,1.05104]],
+    ["KovirSpruceMid",[-25.14952,72.15634,22.15651],299.1679,[1.13203,1.13203,1.13203]],
+    ["NordicPine",[92.14148,13.66319,18.34848],208.6567,[0.941,0.941,0.941]],
+    ["KovirSpruceTall",[-31.3487,-3.94742,1.41497],219.1757,[1.13721,1.13721,1.13721]],
+    ["KovirSpruceTall",[10.77221,91.2512,20.11174],8.7138,[0.86942,0.86942,0.86942]],
+    ["KovirSpruceTall",[32.50276,70.52202,13.72142],42.6762,[0.86406,0.86406,0.86406]],
+    ["KovirSpruceTall",[106.69713,-27.78028,30.99783],188.7516,[0.98389,0.98389,0.98389]],
+    ["KovirSpruceTall",[-38.87231,59.15194,18.30566],69.8668,[1.01732,1.01732,1.01732]],
+    ["KovirSpruceMid",[-104.92057,-31.70484,27.7125],292.0974,[1.25313,1.25313,1.25313]],
+    ["KovirSpruceTall",[107.82219,-1.30227,28.93961],85.1687,[0.94204,0.94204,0.94204]],
+    ["KovirSpruceTall",[-24.37369,87.31792,31.29054],230.3578,[0.95614,0.95614,0.95614]],
+    ["KovirSpruceTall",[-89.29853,-24.5624,20.52971],252.876,[0.97323,0.97323,0.97323]],
+    ["KovirSpruceMid",[95.60915,22.3851,21.06338],134.3415,[0.95516,0.95516,0.95516]],
+    ["NordicPine",[-67.07393,26.34158,13.25458],5.3984,[1.26194,1.26194,1.26194]],
+    ["NordicPine",[95.20634,9.00415,19.02596],280.4403,[1.2474,1.2474,1.2474]],
+    ["KovirSpruceTall",[-91.90372,40.07787,28.67827],279.0551,[1.1833,1.1833,1.1833]],
+    ["KovirSpruceMid",[61.74099,-10.06894,12.89237],303.8125,[0.93569,0.93569,0.93569]],
+    ["KovirSpruceMid",[78.07365,0.64213,15.9252],69.147,[1.14275,1.14275,1.14275]],
+    ["KovirSpruceMid",[-76.17784,17.96328,17.14115],329.4524,[0.80953,0.80953,0.80953]],
+    ["NordicPine",[-80.35454,59.48816,27.96483],144.849,[0.91686,0.91686,0.91686]],
+    ["KovirSpruceMid",[75.15319,-24.03732,12.43482],305.6795,[1.01933,1.01933,1.01933]],
+    ["KovirSpruceTall",[-90.48216,47.7736,28.26223],277.0886,[1.03011,1.03011,1.03011]],
+    ["KovirSpruceMid",[60.50523,86.58012,27.70548],253.0322,[1.1122,1.1122,1.1122]],
+    ["KovirSpruceTall",[45.45531,16.70767,6.54701],277.7539,[1.24321,1.24321,1.24321]],
+    ["NordicPine",[77.26223,-31.45839,15.64682],2.0121,[1.11091,1.11091,1.11091]],
+    ["KovirSpruceTall",[26.98008,89.21393,17.19183],280.9281,[1.02465,1.02465,1.02465]],
+    ["KovirSpruceTall",[-43.23166,51.69956,15.02994],339.9054,[1.04056,1.04056,1.04056]],
+    ["KovirSpruceTall",[-62.08617,35.09044,13.68961],308.0044,[1.05616,1.05616,1.05616]],
+    ["NordicPine",[-71.46555,43.78267,21.63089],130.6618,[1.27065,1.27065,1.27065]],
+    ["KovirSpruceTall",[-85.04601,47.41254,26.79522],196.6777,[0.81336,0.81336,0.81336]],
+    ["KovirSpruceMid",[-73.01025,1.58975,14.34333],90.4055,[0.82394,0.82394,0.82394]],
+    ["KovirSpruceTall",[46.76511,79.71624,19.97188],101.0104,[0.80699,0.80699,0.80699]],
+    ["NordicPine",[56.46408,106.60379,31.46741],7.9984,[1.16519,1.16519,1.16519]],
+    ["KovirSpruceMid",[-65.64839,67.75783,30.90755],306.875,[0.92407,0.92407,0.92407]],
+    ["KovirSpruceTall",[49.16999,80.57994,21.11604],20.1446,[0.9444,0.9444,0.9444]],
+    ["KovirSpruceMid",[46.01396,0.47999,5.33437],289.2065,[0.95074,0.95074,0.95074]],
+    ["NordicPine",[-86.72996,55.23253,27.87018],5.2364,[1.01193,1.01193,1.01193]],
+    ["NordicPine",[-58.97217,8.7729,6.55528],63.525,[1.20847,1.20847,1.20847]],
+    ["KovirSpruceMid",[-92.11185,53.34714,28.7562],101.7885,[0.78311,0.78311,0.78311]],
+    ["KovirSpruceMid",[-90.36758,69.30982,29.79191],2.0898,[1.02483,1.02483,1.02483]],
+    ["KovirSpruceTall",[5.87181,91.17818,15.38475],265.6898,[0.79268,0.79268,0.79268]],
+    ["KovirSpruceMid",[103.67473,-11.68037,25.73242],169.5267,[0.81186,0.81186,0.81186]],
+    ["NordicPine",[22.94567,51.03598,8.03867],79.3832,[1.05288,1.05288,1.05288]],
+    ["KovirSpruceTall",[49.63744,40.2399,13.33198],183.945,[0.90622,0.90622,0.90622]],
+    ["NordicPine",[40.74429,78.50692,17.44424],155.9548,[1.11695,1.11695,1.11695]],
+    ["KovirSpruceMid",[78.38625,18.65939,16.62662],135.6732,[0.85084,0.85084,0.85084]],
+    ["KovirSpruceTall",[-66.02704,74.94026,33.53932],112.955,[1.20216,1.20216,1.20216]],
+    ["NordicPine",[58.19692,93.61887,28.21057],177.5742,[0.95511,0.95511,0.95511]],
+    ["KovirSpruceTall",[-49.57305,64.59443,26.4314],260.5562,[1.25523,1.25523,1.25523]],
+    ["KovirSpruceTall",[65.29593,80.77938,28.9668],310.5984,[0.82851,0.82851,0.82851]],
+    ["KovirSpruceTall",[-1.83127,45.51666,2.26564],130.119,[1.00141,1.00141,1.00141]],
+    ["KovirSpruceMid",[-54.12879,8.72312,4.93748],79.0667,[0.92325,0.92325,0.92325]],
+    ["NordicPine",[-1.76853,44.44098,2.07334],103.4199,[0.95213,0.95213,0.95213]],
+    ["KovirSpruceTall",[59.24839,82.33458,26.19754],226.6828,[0.9977,0.9977,0.9977]],
+    ["NordicPine",[-44.06204,-2.42284,2.28336],155.2797,[0.82312,0.82312,0.82312]],
+    ["KovirSpruceTall",[102.70028,34.96454,28.13194],248.0771,[1.20568,1.20568,1.20568]],
+    ["KovirSpruceTall",[75.46717,35.08726,20.10182],8.3879,[1.12722,1.12722,1.12722]],
+    ["KovirSpruceTall",[-82.13165,64.34083,28.89485],283.0596,[1.03214,1.03214,1.03214]],
+    ["KovirSpruceTall",[56.78443,21.96274,12.36163],10.7983,[0.93062,0.93062,0.93062]],
+    ["KovirSpruceMid",[41.19334,88.72802,19.89364],11.3571,[1.20406,1.20406,1.20406]],
+    ["KovirSpruceTall",[-111.03618,-22.83439,28.06819],276.6028,[0.83182,0.83182,0.83182]],
+    ["KovirSpruceMid",[105.73998,0.7802,26.38379],302.8599,[1.18045,1.18045,1.18045]],
+    ["KovirSpruceMid",[28.36012,66.45802,12.37052],102.5324,[0.87798,0.87798,0.87798]],
+    ["KovirSpruceTall",[-71.25544,53.30461,25.48844],312.7879,[1.08106,1.08106,1.08106]],
+    ["KovirSpruceMid",[36.21019,102.3716,25.68719],256.4248,[1.27098,1.27098,1.27098]],
+    ["KovirSpruceTall",[-38.95838,66.26122,23.59231],189.1889,[0.8654,0.8654,0.8654]],
+    ["KovirSpruceTall",[-70.07536,72.56808,32.24864],128.9946,[0.81974,0.81974,0.81974]],
+    ["KovirSpruceMid",[30.86833,78.47579,14.72537],110.6759,[1.03649,1.03649,1.03649]],
+    ["KovirSpruceTall",[108.37661,32.01594,30.98745],254.8641,[1.21145,1.21145,1.21145]],
+    ["NordicPine",[111.39786,20.23954,31.73875],71.6639,[1.06293,1.06293,1.06293]],
+    ["KovirSpruceTall",[-47.33773,38.39163,9.56797],229.114,[1.06857,1.06857,1.06857]],
+    ["KovirSpruceMid",[76.77158,5.6831,15.56615],205.1308,[0.95454,0.95454,0.95454]],
+    ["NordicPine",[-89.83079,2.50516,26.84739],253.2545,[0.96595,0.96595,0.96595]],
+    ["NordicPine",[-119.71815,-17.34609,33.21799],7.8667,[0.88376,0.88376,0.88376]],
+    ["KovirSpruceTall",[-99.9142,-0.46638,32.71863],86.8867,[1.24918,1.24918,1.24918]],
+    ["KovirSpruceTall",[77.94538,2.23171,15.80726],275.9186,[1.09764,1.09764,1.09764]],
+    ["KovirSpruceMid",[-60.28111,-2.5397,6.80174],152.9776,[0.79528,0.79528,0.79528]],
+    ["NordicPine",[30.71217,7.49323,1.44148],320.7362,[0.81888,0.81888,0.81888]],
+    ["NordicPine",[-17.3772,36.58655,2.33809],107.8685,[1.22995,1.22995,1.22995]],
+    ["KovirSpruceTall",[-16.32914,90.42372,29.57658],16.9051,[1.14228,1.14228,1.14228]],
+    ["KovirSpruceMid",[-8.03437,73.38182,14.97606],12.805,[1.13316,1.13316,1.13316]],
+    ["KovirSpruceTall",[53.71452,5.71715,9.29102],76.9471,[0.98064,0.98064,0.98064]],
+    ["NordicPine",[-30.69753,29.0271,2.66297],59.4896,[0.78958,0.78958,0.78958]],
+    ["KovirSpruceTall",[48.94589,68.77911,18.96057],354.612,[1.09189,1.09189,1.09189]],
+    ["NordicPine",[-56.05943,-12.31136,3.09569],139.1063,[0.80319,0.80319,0.80319]],
+    ["KovirSpruceTall",[59.18698,46.84869,18.31024],166.6538,[1.21774,1.21774,1.21774]],
+    ["KovirSpruceTall",[63.80718,49.14529,20.85518],53.1518,[1.10549,1.10549,1.10549]],
+    ["KovirSpruceTall",[-96.68419,30.10759,31.08567],195.0512,[1.014,1.014,1.014]],
+    ["KovirSpruceTall",[69.64982,65.75337,28.20336],253.369,[1.16311,1.16311,1.16311]],
+    ["KovirSpruceMid",[-51.62783,29.72148,8.00022],234.2515,[1.11019,1.11019,1.11019]],
+    ["KovirSpruceTall",[-106.84714,-19.23758,27.50708],106.6516,[0.83884,0.83884,0.83884]],
+    ["KovirSpruceTall",[26.58018,30.41053,2.17584],93.9598,[0.90357,0.90357,0.90357]],
+    ["KovirSpruceTall",[61.84935,21.02504,13.9418],147.1772,[1.00617,1.00617,1.00617]],
+    ["KovirSpruceTall",[61.20027,24.43503,14.23734],225.4172,[1.16912,1.16912,1.16912]],
+    ["KovirSpruceTall",[106.58805,30.88063,29.41102],43.0574,[1.00568,1.00568,1.00568]],
+    ["NordicPine",[-116.69562,-22.35467,29.89478],132.2136,[1.10381,1.10381,1.10381]],
+    ["KovirSpruceTall",[-117.08423,-28.09574,29.9884],178.1159,[1.03265,1.03265,1.03265]],
+    ["KovirSpruceMid",[-74.99355,-21.58367,12.2052],88.51,[1.15762,1.15762,1.15762]],
+    ["KovirSpruceTall",[-85.3308,58.43821,28.05547],284.7424,[1.12955,1.12955,1.12955]],
+    ["NordicPine",[-28.44521,7.25468,1.34894],69.5783,[1.15421,1.15421,1.15421]],
+    ["KovirSpruceTall",[11.59023,75.81335,12.5853],202.8209,[0.9969,0.9969,0.9969]],
+    ["KovirSpruceTall",[54.73863,3.86348,9.72967],104.5765,[1.07697,1.07697,1.07697]],
+    ["KovirSpruceMid",[2.26012,113.59548,33.19655],206.6105,[1.03249,1.03249,1.03249]],
+    ["KovirSpruceTall",[62.19706,-17.24741,8.86734],348.4372,[0.89238,0.89238,0.89238]],
+    ["NordicPine",[-59.4882,40.48493,14.87664],103.9336,[0.91159,0.91159,0.91159]],
+    ["NordicPine",[63.03502,75.11645,26.72367],222.6795,[0.85053,0.85053,0.85053]],
+    ["KovirSpruceTall",[29.49811,100.78792,24.39399],0.1092,[0.83579,0.83579,0.83579]],
+    ["KovirSpruceTall",[19.72177,102.73899,28.15724],105.6912,[1.17626,1.17626,1.17626]],
+    ["KovirSpruceMid",[-35.94562,75.4737,29.32277],19.7268,[1.00343,1.00343,1.00343]],
+    ["NordicPine",[63.26511,25.81185,15.02968],167.862,[0.96827,0.96827,0.96827]],
+    ["KovirSpruceTall",[16.74578,100.14456,26.05594],127.7409,[1.18463,1.18463,1.18463]],
+    ["KovirSpruceTall",[45.53866,19.48519,7.06619],261.7628,[0.87944,0.87944,0.87944]],
+    ["KovirSpruceMid",[60.39881,28.55531,14.68245],235.2978,[1.21109,1.21109,1.21109]],
+    ["KovirSpruceTall",[-20.06809,31.95812,1.80072],40.8903,[1.25312,1.25312,1.25312]],
+    ["KovirSpruceTall",[46.40703,60.45733,16.36883],241.313,[1.09327,1.09327,1.09327]],
+    ["KovirSpruceTall",[-8.01122,67.60406,14.00544],97.3463,[1.01438,1.01438,1.01438]],
+    ["KovirSpruceTall",[72.67214,26.46678,17.17514],320.4798,[0.87387,0.87387,0.87387]],
+    ["KovirSpruceTall",[-114.7124,-27.09225,29.25737],114.7107,[1.09344,1.09344,1.09344]],
+    ["KovirSpruceTall",[44.90232,28.08826,8.56761],339.3557,[1.03598,1.03598,1.03598]],
+    ["NordicPine",[-11.34734,97.45068,11.49849],199.8193,[0.79768,0.79768,0.79768]],
+    ["KovirSpruceTall",[61.76459,67.4796,24.76613],5.5753,[0.90373,0.90373,0.90373]],
+    ["KovirSpruceTall",[80.62959,19.75146,17.10786],357.8098,[0.8648,0.8648,0.8648]],
+    ["KovirSpruceMid",[-82.59953,72.80701,30.71061],350.8553,[0.99536,0.99536,0.99536]],
+    ["KovirSpruceMid",[59.80257,83.93916,26.80201],259.6708,[1.24096,1.24096,1.24096]],
+    ["KovirSpruceMid",[-55.27856,61.58059,26.1335],191.1545,[0.79635,0.79635,0.79635]],
+    ["KovirSpruceTall",[21.49261,42.45117,4.95107],94.4696,[0.95958,0.95958,0.95958]],
+    ["KovirSpruceTall",[56.86499,57.73266,20.13187],248.9196,[0.9629,0.9629,0.9629]],
+    ["KovirSpruceMid",[-20.20433,87.31325,29.71364],64.7521,[1.11608,1.11608,1.11608]],
+    ["KovirSpruceMid",[59.80945,82.11503,26.43439],240.7136,[1.2444,1.2444,1.2444]],
+    ["KovirSpruceMid",[96.13074,1.42055,19.58623],66.0511,[1.0616,1.0616,1.0616]],
+    ["NordicPine",[-12.30275,68.12777,15.29861],31.8219,[1.11307,1.11307,1.11307]],
+    ["KovirSpruceMid",[-47.79382,24.81843,5.29992],111.9161,[1.16868,1.16868,1.16868]],
+    ["NordicPine",[-77.51821,43.35782,23.90778],91.1983,[1.03138,1.03138,1.03138]],
+    ["NordicPine",[68.73302,-27.11459,11.48672],64.4493,[1.12926,1.12926,1.12926]],
+    ["KovirSpruceTall",[56.68584,5.9807,10.73107],166.7341,[1.10514,1.10514,1.10514]],
+    ["KovirSpruceMid",[-4.96484,32.21912,1.33051],354.9869,[1.16416,1.16416,1.16416]],
+    ["KovirSpruceTall",[-3.01138,39.31981,1.70898],178.3631,[1.09394,1.09394,1.09394]],
+    ["KovirSpruceTall",[12.92687,38.59053,2.07985],143.5571,[1.0008,1.0008,1.0008]],
+    ["KovirSpruceMid",[-2.38013,47.13924,2.88276],175.3582,[1.19882,1.19882,1.19882]],
+    ["KovirSpruceTall",[12.13103,47.58841,2.39584],32.1387,[1.14267,1.14267,1.14267]],
+    ["KovirSpruceTall",[-4.83255,51.87523,6.07386],264.0022,[1.04644,1.04644,1.04644]],
+    ["KovirSpruceTall",[12.35986,52.76183,3.13796],300.987,[1.1494,1.1494,1.1494]],
+    ["KovirSpruceMid",[-3.00526,59.23746,5.53283],341.7501,[1.10327,1.10327,1.10327]],
+    ["KovirSpruceMid",[11.30377,59.40994,3.10322],36.4272,[1.02196,1.02196,1.02196]],
+    ["KovirSpruceTall",[-3.43454,65.11223,5.65039],77.1868,[1.14584,1.14584,1.14584]],
+    ["KovirSpruceTall",[12.07363,65.66961,7.01882],304.3849,[1.22599,1.22599,1.22599]],
+    ["KovirSpruceTall",[-6.77953,74.2927,11.06567],134.1495,[0.92101,0.92101,0.92101]],
+    ["KovirSpruceMid",[8.32084,73.16147,3.70604],131.3413,[1.05738,1.05738,1.05738]],
+    ["KovirSpruceTall",[-8.8671,79.49877,15.47609],177.6431,[1.10557,1.10557,1.10557]],
+    ["KovirSpruceTall",[10.31187,81.82498,15.07572],44.6744,[1.00725,1.00725,1.00725]],
+    ["KovirSpruceMid",[-12.1317,88.68371,23.49497],205.5141,[1.10126,1.10126,1.10126]],
+    ["KovirSpruceTall",[5.15679,89.99318,11.01471],211.8567,[1.04381,1.04381,1.04381]],
+    ["KovirSpruceMid",[-14.15901,94.01475,28.90709],268.4522,[1.06549,1.06549,1.06549]],
+    ["KovirSpruceMid",[6.57128,94.06153,21.25717],258.7087,[1.136,1.136,1.136]],
+    ["KovirSpruceTall",[-15.31425,103.58385,30.59749],142.6559,[1.05151,1.05151,1.05151]],
+    ["KovirSpruceMid",[3.41844,103.75705,20.89727],205.9554,[1.05561,1.05561,1.05561]],
+    ["AlpineFern",[18.57817,70.26568,12.2494],75.017,[0.88105,0.88105,0.88105]],
+    ["AlpineFern",[9.14763,36.30067,1.56903],41.7789,[0.97011,0.97011,0.97011]],
+    ["AlpineFern",[-60.22869,28.4919,11.00573],152.1823,[1.10796,1.10796,1.10796]],
+    ["AlpineFern",[-50.27577,18.05408,2.4194],123.3366,[1.32225,1.32225,1.32225]],
+    ["AlpineFern",[-25.59211,60.50614,14.92668],119.5382,[1.22751,1.22751,1.22751]],
+    ["AlpineFern",[7.9433,68.33631,1.70843],153.3071,[1.23189,1.23189,1.23189]],
+    ["AlpineFern",[-53.75023,46.92693,16.17626],76.6337,[1.4234,1.4234,1.4234]],
+    ["AlpineFern",[45.42193,29.41215,9.29469],303.3046,[1.11369,1.11369,1.11369]],
+    ["AlpineFern",[54.00011,66.88152,21.10155],235.7654,[0.89098,0.89098,0.89098]],
+    ["AlpineFern",[27.15882,67.27159,12.5122],110.5217,[1.2527,1.2527,1.2527]],
+    ["AlpineFern",[38.77955,77.75377,16.84899],155.5129,[0.85208,0.85208,0.85208]],
+    ["AlpineFern",[-25.6497,57.17957,12.89862],116.369,[1.30915,1.30915,1.30915]],
+    ["AlpineFern",[27.82601,47.84152,8.33896],257.8607,[0.75651,0.75651,0.75651]],
+    ["AlpineFern",[53.22757,19.93756,10.80842],255.3338,[1.33284,1.33284,1.33284]],
+    ["AlpineFern",[51.06529,20.93764,10.0347],50.1271,[0.88699,0.88699,0.88699]],
+    ["AlpineFern",[-50.91141,42.37233,12.80562],112.815,[1.3327,1.3327,1.3327]],
+    ["AlpineFern",[8.23288,80.73308,10.0228],198.0503,[1.38648,1.38648,1.38648]],
+    ["AlpineFern",[-68.0727,28.87295,14.68244],342.9392,[0.97545,0.97545,0.97545]],
+    ["AlpineFern",[74.87332,23.47616,17.16268],137.8444,[1.24528,1.24528,1.24528]],
+    ["AlpineFern",[-14.48923,55.63257,9.47313],226.8839,[0.97836,0.97836,0.97836]],
+    ["AlpineFern",[-7.72291,94.37946,1.56],81.693,[1.03158,1.03158,1.03158]],
+    ["AlpineFern",[26.85991,47.98805,8.14816],234.7661,[1.2011,1.2011,1.2011]],
+    ["AlpineFern",[-1.07413,68.41564,1.565],245.7507,[1.30178,1.30178,1.30178]],
+    ["AlpineFern",[-8.29924,90.63627,3.67487],125.8685,[0.99046,0.99046,0.99046]],
+    ["AlpineFern",[57.86966,40.93335,16.61622],203.1854,[1.09809,1.09809,1.09809]],
+    ["AlpineFern",[-27.21106,42.34318,5.77794],313.5727,[1.26664,1.26664,1.26664]],
+    ["AlpineFern",[-47.83583,57.77905,20.92318],277.2737,[1.17145,1.17145,1.17145]],
+    ["AlpineFern",[-20.2827,44.5862,5.33957],37.5699,[0.76388,0.76388,0.76388]],
+    ["AlpineFern",[12.50953,77.6023,14.07316],2.5905,[0.80236,0.80236,0.80236]],
+    ["AlpineFern",[1.75188,91.40581,1.87926],114.7482,[1.04256,1.04256,1.04256]],
+    ["AlpineFern",[-27.45222,58.87561,14.47854],126.0384,[0.93685,0.93685,0.93685]],
+    ["AlpineFern",[38.00533,84.45071,17.98936],198.7171,[1.1547,1.1547,1.1547]],
+    ["AlpineFern",[-16.66842,36.32124,2.4281],349.5275,[0.93079,0.93079,0.93079]],
+    ["AlpineFern",[35.90972,58.0353,12.9079],3.183,[1.03081,1.03081,1.03081]],
+    ["AlpineFern",[-51.83702,21.44638,4.73872],113.3471,[0.77984,0.77984,0.77984]],
+    ["AlpineFern",[61.57605,29.66439,15.44024],291.7083,[1.30223,1.30223,1.30223]],
+    ["AlpineFern",[38.45738,78.85935,16.95647],180.8774,[1.14129,1.14129,1.14129]],
+    ["AlpineFern",[-6.91814,61.06346,10.99199],1.3351,[1.10638,1.10638,1.10638]],
+    ["AlpineFern",[2.06071,95.69891,5.1544],333.8769,[0.78417,0.78417,0.78417]],
+    ["AlpineFern",[30.11052,52.60958,10.26391],212.5544,[1.44017,1.44017,1.44017]],
+    ["AlpineFern",[-17.91752,73.24872,20.14856],86.7189,[1.06853,1.06853,1.06853]],
+    ["AlpineFern",[70.71694,21.78847,16.18953],190.4129,[1.37347,1.37347,1.37347]],
+    ["AlpineFern",[-31.08192,50.72816,10.69762],185.1011,[0.75777,0.75777,0.75777]],
+    ["AlpineFern",[-12.99205,43.79807,4.10833],267.3103,[1.43062,1.43062,1.43062]],
+    ["AlpineFern",[-20.02032,43.87626,5.02687],273.894,[1.19352,1.19352,1.19352]],
+    ["AlpineFern",[-2.14068,67.13482,2.71714],304.2876,[1.36292,1.36292,1.36292]],
+    ["AlpineFern",[25.68091,68.55457,12.49955],108.9277,[0.84268,0.84268,0.84268]],
+    ["AlpineFern",[-1.29877,104.57745,1.56],78.2715,[1.10532,1.10532,1.10532]],
+    ["AlpineFern",[-10.89394,100.72555,6.71107],239.7393,[1.19198,1.19198,1.19198]],
+    ["AlpineFern",[1.31665,110.4418,19.95111],297.7145,[1.31288,1.31288,1.31288]],
+    ["AlpineFern",[-26.00492,40.05334,4.72021],333.7752,[0.80731,0.80731,0.80731]],
+    ["AlpineFern",[65.50174,43.78122,20.1489],349.8044,[1.43366,1.43366,1.43366]],
+    ["AlpineFern",[47.89746,76.13348,20.04951],321.8582,[0.85294,0.85294,0.85294]],
+    ["AlpineFern",[54.65901,37.87708,14.85161],131.1882,[1.24055,1.24055,1.24055]],
+    ["AlpineFern",[22.61941,19.21061,1.42312],204.1859,[1.08768,1.08768,1.08768]],
+    ["AlpineFern",[-59.6642,38.98569,14.48579],273.8044,[1.15311,1.15311,1.15311]],
+    ["AlpineFern",[21.37349,85.68034,15.96538],336.8557,[1.21589,1.21589,1.21589]],
+    ["AlpineFern",[42.98163,46.55788,12.62625],51.1498,[1.09412,1.09412,1.09412]],
+    ["AlpineFern",[30.62755,60.73611,12.1402],339.4001,[1.24597,1.24597,1.24597]],
+    ["AlpineFern",[27.94669,21.32172,1.21443],243.1475,[1.02956,1.02956,1.02956]],
+    ["AlpineFern",[-13.63772,66.62639,15.09493],279.3507,[1.3773,1.3773,1.3773]],
+    ["AlpineFern",[46.30708,36.2661,11.29297],182.9601,[1.17504,1.17504,1.17504]],
+    ["AlpineFern",[43.9427,51.78908,14.12921],242.0772,[0.95856,0.95856,0.95856]],
+    ["AlpineFern",[13.07648,89.69799,18.77631],6.6204,[0.77933,0.77933,0.77933]],
+    ["AlpineFern",[50.28046,35.87327,12.76789],92.3508,[1.31432,1.31432,1.31432]],
+    ["AlpineFern",[30.05898,42.47335,7.26559],113.3058,[0.87381,0.87381,0.87381]],
+    ["AlpineFern",[55.14318,18.76998,11.43969],203.1263,[1.43457,1.43457,1.43457]],
+    ["AlpineFern",[-1.32667,68.93664,1.59123],149.5707,[1.21373,1.21373,1.21373]],
+    ["AlpineFern",[7.46902,75.85943,3.84881],65.001,[0.9252,0.9252,0.9252]],
+    ["AlpineFern",[-43.30684,38.86178,8.67017],97.8822,[1.1973,1.1973,1.1973]],
+    ["AlpineFern",[47.40945,78.309,20.21344],353.409,[1.33099,1.33099,1.33099]],
+    ["AlpineFern",[-31.94573,57.00607,14.7272],211.7628,[1.42772,1.42772,1.42772]],
+    ["AlpineFern",[10.75181,83.88326,16.46552],66.9115,[1.04999,1.04999,1.04999]],
+    ["AlpineFern",[-17.01642,38.64695,2.98735],175.6143,[1.18708,1.18708,1.18708]],
+    ["AlpineFern",[28.95623,60.7383,11.8124],47.3343,[1.17942,1.17942,1.17942]],
+    ["AlpineFern",[27.78002,28.77564,1.89608],18.3667,[1.39985,1.39985,1.39985]],
+    ["AlpineFern",[14.14223,45.62508,3.94597],83.5604,[1.00592,1.00592,1.00592]],
+    ["AlpineFern",[48.27196,18.43632,8.33248],205.043,[0.84726,0.84726,0.84726]],
+    ["AlpineFern",[45.33561,77.03198,19.13147],266.8696,[0.81119,0.81119,0.81119]],
+    ["AlpineFern",[-33.06862,37.92102,5.51633],38.9448,[0.77014,0.77014,0.77014]],
+    ["AlpineFern",[40.13375,53.28603,13.2097],192.6167,[0.99831,0.99831,0.99831]],
+    ["AlpineFern",[40.27601,22.69006,5.4162],147.786,[0.7902,0.7902,0.7902]],
+    ["AlpineFern",[-7.50436,65.50017,13.14118],174.5542,[1.40585,1.40585,1.40585]],
+    ["AlpineFern",[32.16987,32.43223,4.90511],303.2378,[1.18936,1.18936,1.18936]],
+    ["AlpineFern",[-24.96791,51.97415,9.73516],166.3823,[0.7875,0.7875,0.7875]],
+    ["AlpineFern",[55.71308,23.63275,12.43513],194.5128,[1.06758,1.06758,1.06758]],
+    ["AlpineFern",[-10.34809,39.43531,2.63122],209.7129,[0.94608,0.94608,0.94608]],
+    ["AlpineFern",[41.0201,38.81583,9.89117],131.0821,[0.81189,0.81189,0.81189]],
+    ["AlpineFern",[-63.96608,17.98023,8.31346],172.5989,[1.20894,1.20894,1.20894]],
+    ["AlpineFern",[32.86839,19.77327,2.41207],266.0775,[1.41355,1.41355,1.41355]],
+    ["AlpineFern",[-71.47492,32.75293,17.77543],167.1273,[1.05234,1.05234,1.05234]],
+    ["AlpineFern",[26.98149,21.37853,1.09933],99.7601,[0.86293,0.86293,0.86293]],
+    ["AlpineFern",[15.08007,75.48194,13.33387],23.1263,[0.99914,0.99914,0.99914]],
+    ["AlpineFern",[30.23029,18.45981,1.80612],152.1091,[1.23247,1.23247,1.23247]],
+    ["AlpineFern",[29.11357,20.44111,1.51152],212.487,[1.15659,1.15659,1.15659]],
+    ["AlpineFern",[-46.5966,34.74336,8.16347],228.0949,[0.99104,0.99104,0.99104]],
+    ["AlpineFern",[44.88335,31.67849,9.59302],199.8456,[1.23209,1.23209,1.23209]],
+    ["AlpineFern",[42.4239,28.76559,7.86045],91.239,[1.28732,1.28732,1.28732]],
+    ["AlpineFern",[49.65951,39.53616,13.38477],283.6522,[1.4405,1.4405,1.4405]],
+    ["AlpineFern",[26.18149,50.93317,8.88545],169.1618,[1.11473,1.11473,1.11473]],
+    ["AlpineFern",[21.40766,52.13952,8.30987],91.1212,[0.76373,0.76373,0.76373]],
+    ["AlpineFern",[6.1888,85.41669,9.09072],190.4759,[0.8192,0.8192,0.8192]],
+    ["AlpineFern",[39.75337,40.75885,9.95458],268.8922,[0.75124,0.75124,0.75124]],
+    ["AlpineFern",[2.02737,91.66888,2.3959],114.572,[1.35776,1.35776,1.35776]],
+    ["AlpineFern",[-16.14856,55.69216,9.80117],227.1838,[1.4039,1.4039,1.4039]],
+    ["AlpineFern",[-12.71198,96.92051,20.46667],184.9763,[1.33161,1.33161,1.33161]],
+    ["AlpineFern",[28.46229,20.62166,1.39528],333.0077,[0.98364,0.98364,0.98364]],
+    ["AlpineFern",[-1.51536,35.49021,1.57069],81.6188,[1.26815,1.26815,1.26815]],
+    ["AlpineFern",[-53.92819,49.3047,17.61933],315.5687,[0.85738,0.85738,0.85738]],
+    ["AlpineFern",[4.99626,18.64637,1.34018],295.7331,[0.82371,0.82371,0.82371]],
+    ["AlpineFern",[-13.85091,70.5389,17.16845],153.2802,[1.27954,1.27954,1.27954]],
+    ["AlpineFern",[-45.57732,27.12522,5.68969],174.9808,[1.40783,1.40783,1.40783]],
+    ["AlpineFern",[39.90735,71.41888,16.11429],179.2605,[1.06942,1.06942,1.06942]],
+    ["AlpineFern",[-11.88529,77.88141,20.5878],355.9356,[1.09079,1.09079,1.09079]],
+    ["AlpineFern",[12.37352,21.25718,0.88376],151.3437,[1.33497,1.33497,1.33497]],
+    ["AlpineFern",[71.23011,33.14149,18.69746],339.1659,[0.83666,0.83666,0.83666]],
+    ["AlpineFern",[33.03499,20.65722,2.43255],49.6615,[0.89229,0.89229,0.89229]],
+    ["AlpineFern",[-38.63891,30.89576,4.84913],351.0446,[0.76716,0.76716,0.76716]],
+    ["AlpineFern",[-13.96038,35.03373,2.00125],304.0187,[1.35291,1.35291,1.35291]],
+    ["AlpineFern",[53.29609,60.39194,19.3746],320.1947,[1.24281,1.24281,1.24281]],
+    ["AlpineFern",[0.22524,43.0055,1.60369],297.5948,[0.79218,0.79218,0.79218]],
+    ["AlpineFern",[-32.62124,36.78885,5.05412],154.7468,[1.20715,1.20715,1.20715]],
+    ["AlpineFern",[-1.93539,73.7813,1.56],224.3552,[1.20606,1.20606,1.20606]],
+    ["AlpineFern",[-73.85687,24.4884,17.04194],65.0686,[0.76657,0.76657,0.76657]],
+    ["AlpineFern",[17.79905,63.98978,11.04146],37.7369,[1.02994,1.02994,1.02994]],
+    ["AlpineFern",[29.93263,53.98849,10.572],0.3344,[1.36533,1.36533,1.36533]],
+    ["AlpineFern",[61.44538,43.08901,18.38809],282.5083,[1.15674,1.15674,1.15674]],
+    ["AlpineFern",[44.23535,69.19185,17.29928],298.9266,[1.28347,1.28347,1.28347]],
+    ["AlpineFern",[19.35819,47.62046,6.47727],122.1626,[1.2911,1.2911,1.2911]],
+    ["AlpineFern",[46.40217,62.4462,16.94031],64.1165,[0.86499,0.86499,0.86499]],
+    ["AlpineFern",[0.28021,105.26794,4.57912],351.7671,[1.2161,1.2161,1.2161]],
+    ["AlpineFern",[7.62549,76.36547,4.51895],200.3217,[0.9885,0.9885,0.9885]],
+    ["AlpineFern",[37.05278,85.75497,18.03205],100.0385,[1.28582,1.28582,1.28582]],
+    ["AlpineFern",[-39.78811,39.88449,8.01703],91.3602,[0.93087,0.93087,0.93087]],
+    ["AlpineFern",[27.73329,70.62491,13.07636],331.343,[1.43758,1.43758,1.43758]],
+    ["AlpineFern",[34.60785,83.41542,16.84384],269.8629,[1.37634,1.37634,1.37634]],
+    ["AlpineFern",[25.54294,82.87349,15.2232],200.1734,[1.24938,1.24938,1.24938]],
+    ["MossyBoulderA",[23.52668,-13.2843,1.04476],188.401,[0.82158,0.82158,0.82158]],
+    ["CliffOutcrop",[48.73003,13.80404,7.52377],140.5784,[0.92437,0.92437,0.92437]],
+    ["CliffOutcrop",[-58.68604,41.97397,15.16117],212.6773,[1.33192,1.33192,1.33192]],
+    ["MossyBoulderB",[-30.54457,20.35496,-0.91059],346.5798,[1.10004,1.10004,1.10004]],
+    ["MossyBoulderB",[-82.73622,-1.32469,22.27118],60.1923,[1.29782,1.29782,1.29782]],
+    ["CliffOutcrop",[-35.5899,10.41795,1.58257],96.5458,[0.95082,0.95082,0.95082]],
+    ["CliffOutcrop",[88.51062,22.90185,19.01315],107.9291,[0.92018,0.92018,0.92018]],
+    ["CliffOutcrop",[43.84795,36.27673,10.00636],214.6477,[1.33008,1.33008,1.33008]],
+    ["MossyBoulderA",[26.90244,89.87613,17.35317],80.8311,[1.35939,1.35939,1.35939]],
+    ["MossyBoulderA",[46.47477,-2.243,5.40782],123.3536,[0.71476,0.71476,0.71476]],
+    ["CliffOutcrop",[8.96698,66.17748,1.81399],167.6277,[1.13328,1.13328,1.13328]],
+    ["MossyBoulderA",[62.26265,88.54949,28.88875],185.2802,[0.81375,0.81375,0.81375]],
+    ["MossyBoulderB",[84.6666,49.40782,27.99186],160.659,[1.14076,1.14076,1.14076]],
+    ["MossyBoulderA",[78.44902,55.63298,29.64187],229.1676,[1.30595,1.30595,1.30595]],
+    ["MossyBoulderB",[57.30244,50.31749,18.35426],80.0124,[1.39628,1.39628,1.39628]],
+    ["CliffOutcrop",[-3.54146,41.19836,2.02119],254.34,[0.71843,0.71843,0.71843]],
+    ["MossyBoulderA",[-42.0812,-4.46078,1.9103],197.466,[1.02428,1.02428,1.02428]],
+    ["MossyBoulderA",[-14.36124,47.57668,5.37777],152.5613,[1.07703,1.07703,1.07703]],
+    ["MossyBoulderB",[93.49604,0.3598,18.54587],38.3253,[1.35914,1.35914,1.35914]],
+    ["MossyBoulderA",[29.18059,57.63245,10.93726],133.4878,[1.07589,1.07589,1.07589]],
+    ["MossyBoulderA",[58.63489,39.74583,16.29417],16.7961,[1.10586,1.10586,1.10586]],
+    ["MossyBoulderB",[-36.53527,40.15403,6.89163],217.2143,[1.26287,1.26287,1.26287]],
+    ["MossyBoulderB",[78.23226,72.17387,34.31134],101.8543,[0.80521,0.80521,0.80521]],
+    ["CliffOutcrop",[15.21843,80.9213,14.44733],318.3857,[1.35549,1.35549,1.35549]],
+    ["MossyBoulderA",[-42.97514,57.02604,18.24354],54.6772,[1.16879,1.16879,1.16879]],
+    ["MossyBoulderA",[90.2514,40.02681,25.06784],216.3073,[1.15777,1.15777,1.15777]],
+    ["MossyBoulderA",[84.95941,61.02669,34.55413],40.0936,[1.29482,1.29482,1.29482]],
+    ["MossyBoulderB",[-26.9785,44.57908,6.31826],298.1886,[1.2257,1.2257,1.2257]],
+    ["MossyBoulderB",[-76.24808,3.82182,16.58868],83.063,[1.14225,1.14225,1.14225]],
+    ["MossyBoulderB",[28.67235,72.64518,13.21574],354.7978,[1.01323,1.01323,1.01323]],
+    ["MossyBoulderB",[-10.83725,87.66436,18.07551],134.4057,[1.2382,1.2382,1.2382]],
+    ["MossyBoulderA",[11.24446,36.1551,1.43148],16.9313,[0.74894,0.74894,0.74894]],
+    ["MossyBoulderA",[22.05887,106.61493,32.38263],314.6908,[1.38079,1.38079,1.38079]],
+    ["MossyBoulderA",[32.54557,-11.97074,2.84872],94.7343,[1.03437,1.03437,1.03437]],
+    ["MossyBoulderA",[16.03781,81.28335,14.48522],66.9428,[0.95022,0.95022,0.95022]],
+    ["MossyBoulderA",[16.31841,83.2823,15.10693],294.5505,[0.93188,0.93188,0.93188]],
+    ["MossyBoulderA",[41.98559,89.32546,20.24203],257.5227,[0.8575,0.8575,0.8575]],
+    ["MossyBoulderA",[69.9484,52.83501,24.82889],201.4116,[0.99506,0.99506,0.99506]],
+    ["CliffOutcrop",[-66.62014,-25.91857,6.98397],339.8863,[1.30857,1.30857,1.30857]],
+    ["MossyBoulderA",[-10.87759,103.61365,4.86258],306.9577,[0.87167,0.87167,0.87167]],
+    ["MossyBoulderA",[78.40903,33.53158,20.14721],44.0738,[0.70758,0.70758,0.70758]],
+    ["CliffOutcrop",[41.10066,24.86405,5.97856],134.7807,[1.00294,1.00294,1.00294]],
+    ["MossyBoulderB",[-32.09196,4.19788,1.32908],128.3456,[0.80507,0.80507,0.80507]],
+    ["MossyBoulderA",[-31.98991,7.03761,1.33525],96.4158,[1.12763,1.12763,1.12763]],
+    ["MossyBoulderA",[-81.48764,38.26651,24.2921],137.2384,[1.06621,1.06621,1.06621]],
+    ["MossyBoulderA",[43.8398,10.49738,4.91465],79.7678,[0.97774,0.97774,0.97774]],
+    ["MossyBoulderA",[80.21207,43.50313,24.37675],41.679,[1.17193,1.17193,1.17193]],
+    ["MossyBoulderA",[12.25562,31.65204,0.72744],136.7219,[0.90185,0.90185,0.90185]],
+    ["MossyBoulderA",[-93.18905,34.03271,29.17851],332.8467,[0.84126,0.84126,0.84126]],
+    ["CliffOutcrop",[-7.81412,54.30823,7.63175],145.3063,[0.81639,0.81639,0.81639]],
+    ["MossyBoulderA",[81.97003,26.47134,18.70583],53.5109,[0.92603,0.92603,0.92603]],
+    ["MossyBoulderB",[48.63655,97.82398,25.59117],246.6682,[1.31139,1.31139,1.31139]],
+    ["MossyBoulderA",[-93.84508,47.521,29.16558],8.1043,[1.04138,1.04138,1.04138]],
+    ["MossyBoulderB",[-75.47964,82.32945,34.6253],107.8739,[1.33147,1.33147,1.33147]],
+    ["MossyBoulderA",[-58.78828,-21.18063,0.02809],128.5762,[1.16513,1.16513,1.16513]],
+    ["MossyBoulderB",[12.66387,33.67371,1.29818],288.4679,[1.15469,1.15469,1.15469]],
+    ["MossyBoulderA",[-83.70962,34.23884,24.73121],35.5502,[1.21726,1.21726,1.21726]],
+    ["MossyBoulderA",[40.53094,64.64684,14.9323],35.6379,[0.78895,0.78895,0.78895]],
+    ["MossyBoulderA",[80.61495,61.05729,33.17177],324.19,[0.96295,0.96295,0.96295]],
+    ["MossyBoulderA",[55.39218,25.91644,12.40071],205.656,[0.91663,0.91663,0.91663]],
+    ["MossyBoulderA",[-84.54681,60.20604,28.13587],120.8415,[0.92643,0.92643,0.92643]],
+    ["MossyBoulderB",[53.67596,20.0797,10.71305],165.6365,[0.81822,0.81822,0.81822]],
+    ["CliffOutcrop",[-76.93741,55.56157,26.83236],268.1991,[1.10655,1.10655,1.10655]],
+    ["CliffOutcrop",[68.25761,-19.24634,9.92817],207.1455,[0.9773,0.9773,0.9773]],
+    ["FallenLog",[-1.79337,42.0,1.96599],127.9295,[0.9202,0.9202,0.9202]],
+    ["FallenLog",[-1.74538,58.0,3.73707],65.5319,[1.19301,1.19301,1.19301]],
+    ["FallenLog",[8.05169,76.0,5.21604],117.3977,[1.02912,1.02912,1.02912]],
+    ["FallenLog",[-9.67669,91.0,8.99782],43.0326,[0.93579,0.93579,0.93579]]
+  ],"lights":[
+
+  ]}
+}

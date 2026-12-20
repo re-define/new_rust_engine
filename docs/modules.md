@@ -123,14 +123,15 @@ flowchart TB
 
 ---
 
-## 6. 运行时编排、界面、场景与宿主应用层（4 个包）
+## 6. 运行时编排、界面、场景与宿主应用层（5 个包）
 
 | 模块 | 核心作用 | 关键架构与核心类型 | 工作区生产依赖 |
 | --- | --- | --- | --- |
 | [engine-runtime](modules/engine-runtime.md) | 引擎运行时总装：`WorldSystemGraph`、默认渲染管线装配、物理/动画/渲染线程编排 | `EngineRuntime`、`PreparedSurface`、`WorldSystemGraph`、`default_render_systems()`、`RenderThread`、`RotationMotor`、`AgentSets`、`BodyBindings`、`PhysicalPose`、`PosePublication`、`RigConsumers`、`SceneRegistry`、`CameraController` | `engine-*`（除 `engine-ui`、`engine-procgen`、`engine-rhi` 间接经 vulkan、`engine-shader-build`）与全部 7 个核心 `render-*` |
 | [engine-ui](modules/engine-ui.md) | 基于 `gpui 0.2.2` 的非阻塞 Studio 调试界面与平台无关 Vulkan 视口桥 | `StudioView`、`launch_gpui_studio`、`ViewportSurface`（`Win32Viewport` / `HeadlessViewport`；3 面板：分区地图/检查器、控制、GPU Pass 与显存分析） | 仅 `engine-telemetry`（`bridge`） |
 | [scene-afterlight](modules/scene-afterlight.md) | Afterlight · 潮汐港场景资产装配、昼夜天光、往返列车与派送员编排 | `register()`、`Library`、区块蓝图展开、`AfterlightTransit`、`AfterlightSky`、`Delivery`/`Performer` 行为 | `engine-assets`、`engine-core`、`engine-mover`、`engine-physics`、`engine-uaf`、`engine-runtime`、`engine-world` |
-| [citadel-studio](modules/citadel-studio.md) | 独立可执行宿主：交互视口、基准测试、离线烘焙、系统图、抓帧、闪烁审计与录像 | 10 种 CLI 运行模式、`packages` 组合根、`bake`、`benchmark`、`capture`、`video`、`graphs`、`stream_report` | `engine-assets`、`engine-core`、`engine-render-core`、`engine-runtime`、`engine-uaf`、`engine-ui`、`engine-world`、`render-ngx`、`scene-afterlight` |
+| [scene-kovir](modules/scene-kovir.md) | Kovir · 瓦尔德雷斯特峡湾演示场景（仿《巫师 4》演示）：4 层雪线地形、风动针叶林、北欧渔港集市与双骨架骑乘/村民动画 | `register()`、`KovirSky`、`GpuWorldSurfaceParams` 雪线、`HorseRide`（26 骨 `KelpieRider`）与 `MarketWalker`（64 名 13 骨北欧村民） | `engine-assets`、`engine-core`、`engine-mover`、`engine-physics`、`engine-uaf`、`engine-runtime`、`engine-world` |
+| [citadel-studio](modules/citadel-studio.md) | 独立可执行宿主：交互视口、基准测试、离线烘焙、系统图、抓帧、闪烁审计与录像 | 10 种 CLI 运行模式、`packages` 组合根、`bake`、`benchmark`、`capture`、`video`、`graphs`、`stream_report` | `engine-assets`、`engine-core`、`engine-render-core`、`engine-runtime`、`engine-uaf`、`engine-ui`、`engine-world`、`render-ngx`、`scene-afterlight`、`scene-kovir` |
 
 ---
 

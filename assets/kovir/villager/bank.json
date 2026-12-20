@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "fps": 30,
+  "bones": [
+    "pelvis",
+    "spine",
+    "head",
+    "thigh_l",
+    "calf_l",
+    "foot_l",
+    "upperarm_l",
+    "lowerarm_l",
+    "hand_l",
+    "thigh_r",
+    "calf_r",
+    "foot_r",
+    "upperarm_r",
+    "lowerarm_r",
+    "hand_r"
+  ],
+  "clips": [
+    {
+      "name": "idle_01",
+      "frames": 180,
+      "looped": true
+    },
+    {
+      "name": "walk_01",
+      "frames": 224,
+      "looped": true
+    }
+  ]
+}

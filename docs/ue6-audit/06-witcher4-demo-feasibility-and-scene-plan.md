@@ -569,8 +569,32 @@ cargo build --release --locked -p citadel-studio
 
 ---
 
-## 5. 结语：分阶段推进路线图
+## 5. 真机落地实测与视觉诚实复盘（`scenes/kovir`）
 
-1. **第一阶段（立即可做，1 周内见实拍成品）**：按第 4 章蓝图用 Blender 5.3.1 + Rust 落地 `scenes/kovir`（`scene-kovir`），实机跑通“松林疾驰 → 俯瞰瓦尔德雷斯特 → 集市铁匠铺烟火 → 峡湾码头 → 雪山全景”全链路，并建立 Kovir 专属性能与画质基准回归线。
-2. **第二阶段（P0 三大画质分水岭改造）**：在 `scenes/kovir` 这一活体试验场上，依次落地 **P0-1 高度图地形+RVT+贴花**、**P0-2 实时 XPBD 布料（披风/旗帜/布篷）+毛发卡片** 与 **P0-3 跨厂商原生 TSR + ACES 2.0**——每一项改完立即可用 `kovir` 的五幕固定 `--shots` 前后对比量化肉眼提升。
+我们已基于上述蓝图使用本机 **Blender 5.3.1**（[build.py](../../scenes/kovir/blender/build.py)）生成全套 `assets/kovir/` 资产并实现工作区场景包 [scene-kovir](../modules/scene-kovir.md)（已接入 `citadel-studio --scene kovir`），在 **RTX 5070**（Release 1280×720 Overlap + `--validate-resources`）完成真机实测与 5 幕日/夜实拍抓帧：
+
+| 实测指标 | Kovir · Valdrest Fjord（实机结果） |
+| --- | --- |
+| **场景几何规模** | 76 个模型、188,706 唯一源三角形、2,210 个实例（4.64M 源三角形）、1,393 株 12 骨风动针叶林、34 盏局部火光（21 盏投射阴影） |
+| **双骨架动画规模** | 65 名活跃 UAF 蒙皮角色（26 关节 `KelpieRider` 战马+猎魔人疾驰/小跑/待机 + 64 名 13 关节北欧村民/商人 2-Bone IK 步行） |
+| **120 帧 Overlap 吞吐** | **118.2 FPS（8.46 ms/帧）**：GT `0.34 ms` · RT `1.19 ms` · RHI `0.48 ms` · Graphics `8.24 ms` · AsyncCompute `0.23 ms` |
+| **显存与资源校验** | 活跃显存 `1,506 MiB`（RT 显存仅 `28.2 MiB`、RDG 动态瞬态堆省 `42.09 MiB`）；`--validate-resources` 130 次提交 **`faults: 0`、`live: 0`** |
+| **实拍静帧产物** | 黄金午后：[shot_00.png](../../captures/kovir/shots/shot_00.png)（骑马穿松林）、[shot_01.png](../../captures/kovir/shots/shot_01.png)（木桥俯瞰集市与峡湾）、[shot_02.png](../../captures/kovir/shots/shot_02.png)（摊位与铁匠铺）、[shot_03.png](../../captures/kovir/shots/shot_03.png)（码头与积雪冷杉林）、[shot_04.png](../../captures/kovir/shots/shot_04.png)（雪峰全景）；港口夜景：[night/shot_01.png](../../captures/kovir/night/shot_01.png) |
+
+### 实拍画面暴露的真实差距（诚实对照《巫师 4》演示）
+1. **引擎底层光追/渲染能力已过关**：硬件光追阴影 + MegaLights 湿鹅卵石火光反射 + GI12 间接反弹 + 4 层三平面自动雪线 + `TOP_COAT` 积雪针叶林 + 双骨架 UAF 在 118 FPS 下稳定无错，证明核心渲染与模拟管线具备扎实承载力。
+2. **与官方演示的视觉分水岭集中在 6 项硬缺口**（肉眼在实拍图中清晰可见）：
+   - **资产精度差**：纯 Python 几何原语生成的角色、马匹与陶罐呈明显低多边形风格化，距离 ZBrush 雕刻 + 摄影测量扫描资产（数百万面微雕与 4K 贴图）有数量级差距；
+   - **布料与毛发缺失**：披风、布篷与马鬃为刚体/静态切片，缺乏 `ChaosCloth` XPBD 实时风动褶皱与 `HairStrands` 纤丝毛发；
+   - **火焰与体积云缺失**：火盆仍是发光椭球体，缺 GPU 流体/序列帧火焰烟雾粒子与 3D `VolumetricCloud` 投射云影；
+   - **水体与地形细节**：峡湾水缺少 `SingleLayerWater` 深度吸收折射与岸线浪花，地形道路缺少 `Nanite Tessellation` 微置换与车辙泥泞贴花；
+   - **人群互动与肌肉形变**：64 名村民仅沿固定车道巡游（广场偶发擦身穿模），缺少 `MassCrowd` CPA 预测避让、`SmartObjects` 翻箱物理互动以及 `MLDeformer` 马匹肌肉滑动形变；
+   - **跨厂商超分与色彩**：缺少原生 TSR 抗闪烁超分与 ACES 2.0 / 电影景深运镜。
+
+---
+
+## 6. 结语：分阶段推进路线图
+
+1. **第一阶段（已完成）**：落地 `scenes/kovir`（`scene-kovir`）并在 RTX 5070 上跑通 118.2 FPS 与零错误校验，建成可复现的视觉与性能试验场。
+2. **第二阶段（P0 三大画质分水岭改造）**：在 `scenes/kovir` 上依次落地 **P0-1 高度图地形+RVT+贴花**、**P0-2 实时 XPBD 布料（披风/旗帜/布篷）+毛发卡片** 与 **P0-3 跨厂商原生 TSR + ACES 2.0**——每项改造立即可用 `kovir` 五幕 `--shots` 量化肉眼提升。
 3. **第三阶段（P1/P2 次时代演进）**：引入 **P1-4 300 人 MassCrowd CPA 避让与翻箱掉落物理联动**、**P1-5 真双角色 `InteractionIsland` + DQS + 轻量 `MLDeformer`**、**P1-6 3D `VolumetricCloud` + `SingleLayerWater` 物理水体**，最终以 **P2-7 `LumenPT` / GGX 粗糙反射 / 2-Slab `Substrate`** 逼近 UE 5.6/6.0 官方演示标杆。

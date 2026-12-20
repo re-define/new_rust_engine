@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "fps": 30,
+  "bones": [
+    "horse_pelvis",
+    "horse_chest",
+    "horse_neck",
+    "horse_head",
+    "horse_tail",
+    "leg_fl_upper",
+    "leg_fl_lower",
+    "leg_fl_hoof",
+    "leg_fr_upper",
+    "leg_fr_lower",
+    "leg_fr_hoof",
+    "leg_hl_upper",
+    "leg_hl_lower",
+    "leg_hl_hoof",
+    "leg_hr_upper",
+    "leg_hr_lower",
+    "leg_hr_hoof",
+    "rider_pelvis",
+    "rider_torso",
+    "rider_head",
+    "rider_arm_l",
+    "rider_arm_r",
+    "rider_cloak_upper",
+    "rider_cloak_lower"
+  ],
+  "clips": [
+    {
+      "name": "idle_01",
+      "frames": 120,
+      "looped": true
+    },
+    {
+      "name": "trot_01",
+      "frames": 132,
+      "looped": true
+    },
+    {
+      "name": "gallop_01",
+      "frames": 128,
+      "looped": true
+    }
+  ]
+}
