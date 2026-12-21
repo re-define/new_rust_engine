@@ -148,12 +148,51 @@ impl FastGeoSlotAllocator {
     }
 }
 
+/// Dense reusable ID allocator for zero-entity `FastGeoStaticCluster` pages mounted directly
+/// into `StaticFrame::fast_geo_pages` (`id | FAST_GEO_PAGE_BIT`).
+#[derive(Default)]
+struct FastGeoPageIdAllocator {
+    next_id: u32,
+    free: Vec<u32>,
+}
+
+impl FastGeoPageIdAllocator {
+    fn reset(&mut self) {
+        self.next_id = 0;
+        self.free.clear();
+    }
+
+    fn alloc(&mut self) -> u32 {
+        let raw = if let Some(id) = self.free.pop() {
+            id
+        } else {
+            let id = self.next_id;
+            self.next_id = self
+                .next_id
+                .checked_add(1)
+                .expect("FastGeo static page ID space exhausted");
+            debug_assert!(id < crate::static_scene::FAST_GEO_PAGE_BIT);
+            id
+        };
+        raw | crate::static_scene::FAST_GEO_PAGE_BIT
+    }
+
+    fn free_all(&mut self, ids: &[u32]) {
+        for &id in ids {
+            self.free.push(id & !crate::static_scene::FAST_GEO_PAGE_BIT);
+        }
+    }
+}
+
 struct FastGeoCacheEntry {
     ptr: usize,
     asset_revision: u64,
     foliage_offsets: (Option<u32>, Option<u32>),
     slot_range: (u32, u32),
     slot_gen: u32,
+    static_page_ids: Vec<u32>,
+    static_pages: Vec<Arc<crate::static_scene::StaticPage>>,
+    static_page_rows: usize,
     columns: Arc<RenderColumns>,
 }
 
@@ -168,6 +207,7 @@ pub struct ExtractionCache {
     retained_lights: HashMap<EntityId, (u32, f32)>,
     fast_geo_cache: HashMap<engine_world::FastGeoPageKey, FastGeoCacheEntry>,
     fast_geo_slots: FastGeoSlotAllocator,
+    fast_geo_page_ids: FastGeoPageIdAllocator,
     pub render_world: RenderWorld,
     pub reused_items: usize,
     /// Interpolated visual poses never feed back into simulation or movement.
@@ -267,6 +307,7 @@ impl ExtractionCache {
             if render.source != 0 && render.source != world.world_id() {
                 self.fast_geo_cache.clear();
                 self.fast_geo_slots.reset();
+                self.fast_geo_page_ids.reset();
             }
         }
         render.prepare(world, assets, (foliage_skin_base, prev_foliage_skin_base));
@@ -496,12 +537,17 @@ impl ExtractionCache {
         });
         render.finish();
 
-        // Zero-entity FastGeoPage extraction fast path: each immutable page compiles once into
-        // a shared RenderColumns batch and is reused in O(1) across frames with zero ECS overhead.
+        // Zero-entity FastGeoPage extraction fast path:
+        // - Non-assembly `FastGeoStaticCluster`s compile ONCE per mount into immutable `Arc<StaticPage>`s
+        //   feeding `StaticFrame::fast_geo_pages` (O(1) GPU persistent `Blocks` slots + parallel `RayScene` emit!).
+        // - Only `NaniteAssembly` clusters and legacy flat `page.instances` emit into shared `RenderColumns`.
+        let mut fast_geo_static_pages: Vec<Arc<crate::static_scene::StaticPage>> = Vec::new();
+        let mut fast_geo_static_rows = 0usize;
         if world.fast_geo_page_count() == 0 {
             if !self.fast_geo_cache.is_empty() {
                 self.fast_geo_cache.clear();
                 self.fast_geo_slots.reset();
+                self.fast_geo_page_ids.reset();
             }
         } else {
             let active_fg_keys: HashSet<engine_world::FastGeoPageKey> =
@@ -511,6 +557,7 @@ impl ExtractionCache {
                     true
                 } else {
                     self.fast_geo_slots.free(entry.slot_range);
+                    self.fast_geo_page_ids.free_all(&entry.static_page_ids);
                     false
                 }
             });
@@ -521,15 +568,28 @@ impl ExtractionCache {
                 if let Some(entry) = self.fast_geo_cache.get(&key)
                     && (entry.ptr, entry.asset_revision, entry.foliage_offsets) == stamp
                 {
-                    self.reused_items += entry.columns.len();
+                    self.reused_items += entry.columns.len() + entry.static_page_rows;
+                    if !entry.static_pages.is_empty() {
+                        fast_geo_static_pages.extend(entry.static_pages.iter().cloned());
+                        fast_geo_static_rows += entry.static_page_rows;
+                    }
                     if !entry.columns.is_empty() {
                         batches.push(RenderBatch::Shared(entry.columns.clone()));
                     }
                     continue;
                 }
-                let total_instances = page.total_instance_count();
-                let needed = total_instances as u32;
-                let (slot_range, slot_gen) = if let Some(old) = self.fast_geo_cache.remove(&key) {
+                let col_needed: usize = page.instances.len()
+                    + page
+                        .clusters
+                        .iter()
+                        .filter(|c| c.assembly.is_valid())
+                        .map(|c| c.len())
+                        .sum::<usize>();
+                let needed = col_needed as u32;
+                let old_entry = self.fast_geo_cache.remove(&key);
+                let mut recycled_ids = Vec::new();
+                let (slot_range, slot_gen) = if let Some(old) = old_entry {
+                    recycled_ids = old.static_page_ids;
                     if old.slot_range.1 >= needed {
                         (old.slot_range, old.slot_gen)
                     } else {
@@ -540,18 +600,36 @@ impl ExtractionCache {
                     self.fast_geo_slots.alloc(needed)
                 };
                 let mut cols = RenderColumns::default();
-                cols.entities.reserve(total_instances);
-                cols.geometry.reserve(total_instances);
-                cols.surfaces.reserve(total_instances);
-                cols.transforms.reserve(total_instances);
-                cols.history.reserve(total_instances);
-                cols.bounds.reserve(total_instances);
-                cols.skins.reserve(total_instances);
-
+                if col_needed > 0 {
+                    cols.entities.reserve(col_needed);
+                    cols.geometry.reserve(col_needed);
+                    cols.surfaces.reserve(col_needed);
+                    cols.transforms.reserve(col_needed);
+                    cols.history.reserve(col_needed);
+                    cols.bounds.reserve(col_needed);
+                    cols.skins.reserve(col_needed);
+                }
+                let mut page_static_pages: Vec<Arc<crate::static_scene::StaticPage>> =
+                    Vec::with_capacity(page.clusters.len());
+                let mut page_static_ids: Vec<u32> = Vec::with_capacity(page.clusters.len());
+                let mut page_static_rows = 0usize;
+                let mut recycle_cursor = 0usize;
+                let mut alloc_page_id = || -> u32 {
+                    if recycle_cursor < recycled_ids.len() {
+                        let id = recycled_ids[recycle_cursor];
+                        recycle_cursor += 1;
+                        id
+                    } else {
+                        self.fast_geo_page_ids.alloc()
+                    }
+                };
+                let chunk_origin = world.chunk_origin(page.coord);
                 let mut seq_idx = 0u32;
 
-                // Fast path 1: type-homogeneous FastGeoStaticCluster batches (resolves mesh/assembly
-                // ONCE per cluster instead of per instance, decoding FP32 or FP64 transforms tightly).
+                // Fast path 1: type-homogeneous `FastGeoStaticCluster` batches.
+                // - Regular static meshes compile directly into immutable `Arc<StaticPage>`s
+                //   for O(1) GPU persistent `Blocks` reuse and multi-threaded `RayScene` emission.
+                // - `NaniteAssembly` clusters emit into `RenderColumns` for GPU zero-flatten slots.
                 for cluster in &page.clusters {
                     if !cluster.tags.contains(EntityTags::VISIBLE) || cluster.is_empty() {
                         continue;
@@ -559,46 +637,109 @@ impl ExtractionCache {
                     let Some(source) = Source::new(cluster.mesh, cluster.assembly) else {
                         continue;
                     };
-                    let (mesh, asm_id, local_center, local_radius, has_joints) = match source {
-                        Source::Mesh(id) => {
-                            let Some(m) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
-                                continue;
-                            };
-                            (
-                                id,
-                                AssetId::INVALID,
-                                m.bounds_center,
-                                m.bounds_radius,
-                                !m.joints.is_empty(),
-                            )
-                        }
-                        Source::Assembly(id) => {
-                            let Some(a) = assets
-                                .get(AssetHandle::<engine_assets::NaniteAssemblyAsset>::new(id))
-                            else {
-                                continue;
-                            };
-                            let has_j = a.placements.iter().any(|p| p.bone_index != u32::MAX);
-                            (
-                                AssetId::INVALID,
-                                id,
-                                [0.0, a.bounds_radius * 0.5, 0.0],
-                                a.bounds_radius.max(1.0),
-                                has_j,
-                            )
-                        }
-                    };
                     let wind = cluster
                         .tags
                         .intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE);
                     let policy = ClusterGeometryComponent::from_tags(cluster.tags);
                     let cast_shadow = cluster.tags.contains(EntityTags::CAST_SHADOW);
+
+                    if let Source::Mesh(mesh_id) = source {
+                        let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(mesh_id)) else {
+                            continue;
+                        };
+                        let has_joints = !mesh.joints.is_empty();
+                        let origin = match &cluster.transforms {
+                            engine_world::FastGeoTransformStorage::CompressedFp32 {
+                                cell_origin,
+                                ..
+                            } => *cell_origin,
+                            engine_world::FastGeoTransformStorage::UncompressedFp64 { .. } => {
+                                chunk_origin
+                            }
+                        };
+                        let mut rows = Vec::with_capacity(cluster.len());
+                        let mut lo = DVec3::INFINITY;
+                        let mut hi = DVec3::NEG_INFINITY;
+                        let mut max_scl = 0.0f32;
+                        let mut far_shadow = false;
+                        cluster.transforms.for_each_world(
+                            |_, world_position, rotation, scale, bounds_radius| {
+                                let local_pos = (world_position - origin).as_vec3();
+                                let model = Mat4::from_scale_rotation_translation(
+                                    scale, rotation, local_pos,
+                                );
+                                let wind_offset = if wind && has_joints {
+                                    (foliage_wind_variant(world_position) * FOLIAGE_BONE_COUNT)
+                                        as u32
+                                } else {
+                                    u32::MAX
+                                };
+                                let row = crate::static_scene::StaticRow::from_model(
+                                    model,
+                                    &mesh,
+                                    bounds_radius,
+                                    wind_offset,
+                                );
+                                let r = row.bounds[3];
+                                far_shadow |= cast_shadow && r >= crate::FAR_SHADOW_MIN_RADIUS_M;
+                                let c = row.center().as_dvec3();
+                                lo = lo.min(c - f64::from(r));
+                                hi = hi.max(c + f64::from(r));
+                                max_scl = max_scl.max(crate::static_scene::max_scale(model));
+                                rows.push(row);
+                            },
+                        );
+                        if rows.is_empty() {
+                            continue;
+                        }
+                        let center_local = ((lo + hi) * 0.5).as_vec3();
+                        let radius = rows
+                            .iter()
+                            .map(|r| r.center().distance(center_local) + r.bounds[3])
+                            .fold(0.0f32, f32::max);
+                        let row_count = rows.len();
+                        let id = alloc_page_id();
+                        page_static_ids.push(id);
+                        page_static_rows += row_count;
+                        page_static_pages.push(Arc::new(crate::static_scene::StaticPage {
+                            id,
+                            origin,
+                            mesh: mesh_id,
+                            material: cluster.material,
+                            tint: pack_unorm8x4(cluster.tint),
+                            policy,
+                            wind: wind && has_joints,
+                            cast_shadow,
+                            far_shadow,
+                            horizon: false,
+                            rows: rows.into_boxed_slice(),
+                            sources: Box::new([]),
+                            original_rows: row_count as u32,
+                            center: origin + center_local.as_dvec3(),
+                            radius,
+                            max_scale: max_scl,
+                            layer_type: crate::static_scene::HlodLayerType::Instancing,
+                        }));
+                        continue;
+                    }
+
+                    let Source::Assembly(asm_id) = source else {
+                        unreachable!()
+                    };
+                    let Some(a) = assets.get(
+                        AssetHandle::<engine_assets::NaniteAssemblyAsset>::new(asm_id),
+                    ) else {
+                        continue;
+                    };
+                    let has_joints = a.placements.iter().any(|p| p.bone_index != u32::MAX);
+                    let local_center = [0.0, a.bounds_radius * 0.5, 0.0];
+                    let local_radius = a.bounds_radius.max(1.0);
                     let surface = RenderSurface {
                         material: MaterialKey::new(cluster.material),
                         tint: cluster.tint,
                     };
                     let geom = RenderGeometry {
-                        mesh: AssetHandle::new(mesh),
+                        mesh: AssetHandle::new(AssetId::INVALID),
                         assembly: asm_id,
                         policy,
                         cast_shadow,
@@ -660,6 +801,10 @@ impl ExtractionCache {
                             });
                         },
                     );
+                }
+                if recycle_cursor < recycled_ids.len() {
+                    self.fast_geo_page_ids
+                        .free_all(&recycled_ids[recycle_cursor..]);
                 }
 
                 // Fast path 2: uncompacted flat FastGeoInstances (backward compatibility).
@@ -769,6 +914,10 @@ impl ExtractionCache {
                     });
                 }
                 let arc = Arc::new(cols);
+                if !page_static_pages.is_empty() {
+                    fast_geo_static_pages.extend(page_static_pages.iter().cloned());
+                    fast_geo_static_rows += page_static_rows;
+                }
                 if !arc.is_empty() {
                     batches.push(RenderBatch::Shared(arc.clone()));
                 }
@@ -780,6 +929,9 @@ impl ExtractionCache {
                         foliage_offsets: stamp.2,
                         slot_range,
                         slot_gen,
+                        static_page_ids: page_static_ids,
+                        static_pages: page_static_pages,
+                        static_page_rows: page_static_rows,
                         columns: arc,
                     },
                 );
@@ -811,6 +963,14 @@ impl ExtractionCache {
             foliage_skin_base,
             prev_foliage_skin_base,
         );
+        if !fast_geo_static_pages.is_empty() {
+            static_frame.fast_geo_pages = fast_geo_static_pages;
+            static_frame.row_count += fast_geo_static_rows;
+            if static_frame.wind.is_none() {
+                static_frame.wind =
+                    foliage_skin_base.map(|b| (b, prev_foliage_skin_base.unwrap_or(b)));
+            }
+        }
         if let Some(scene) = world.resource::<crate::static_scene::StaticScene>() {
             self.handoffs
                 .advance(scene.pages(), &mut static_frame, time, |page| {

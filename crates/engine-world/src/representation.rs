@@ -150,14 +150,48 @@ impl RepresentationIndex {
     /// Activates the HLOD warmup gate so switches wait up to `config.warmup_frames` frames for
     /// target pages to become resident before cutting over (camera cuts `dt == None` switch immediately).
     pub fn report_pages_resident(&mut self, resident_page_ids: &[u32]) {
+        let mut changed = !self.residency_gate_enabled;
         self.residency_gate_enabled = true;
-        self.resident_pages.fill(false);
+        let mut next = vec![false; self.resident_pages.len()];
         for &id in resident_page_ids {
-            if let Some(slot) = self.resident_pages.get_mut(id as usize) {
+            if let Some(slot) = next.get_mut(id as usize) {
                 *slot = true;
             }
         }
-        self.residency_version = self.residency_version.wrapping_add(1);
+        if next != self.resident_pages {
+            self.resident_pages = next;
+            changed = true;
+        }
+        if changed {
+            self.residency_version = self.residency_version.wrapping_add(1);
+        }
+    }
+
+    /// Apply incremental `(entered, exited)` GPU-resident HLOD page ID deltas from the render thread.
+    /// Avoids cloning/scanning 10k+ confirmed page IDs every frame and preserves quantized pose-hash
+    /// early-out whenever no residency bit changed.
+    pub fn apply_resident_page_deltas(&mut self, entered: &[u32], exited: &[u32]) {
+        let mut changed = !self.residency_gate_enabled;
+        self.residency_gate_enabled = true;
+        for &id in entered {
+            if let Some(slot) = self.resident_pages.get_mut(id as usize)
+                && !*slot
+            {
+                *slot = true;
+                changed = true;
+            }
+        }
+        for &id in exited {
+            if let Some(slot) = self.resident_pages.get_mut(id as usize)
+                && *slot
+            {
+                *slot = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.residency_version = self.residency_version.wrapping_add(1);
+        }
     }
 
     /// Mark an individual representation page's GPU residency state.

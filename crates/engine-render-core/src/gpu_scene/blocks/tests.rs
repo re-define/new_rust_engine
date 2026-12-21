@@ -6,7 +6,11 @@ use glam::{Mat4, Vec3};
 fn make_page(id: u32, size: usize) -> Arc<StaticPage> {
     let rows = (0..size)
         .map(|i| {
-            let p = Vec3::new((id * 100 + i as u32) as f32, 0., 0.);
+            let p = Vec3::new(
+                ((id & !crate::static_scene::FAST_GEO_PAGE_BIT) * 100 + i as u32) as f32,
+                0.,
+                0.,
+            );
             StaticRow {
                 model: mat4_to_rows3(Mat4::from_translation(p)),
                 bounds: p.extend(1.).to_array(),
@@ -64,7 +68,12 @@ fn prepare(
     let mut seen = vec![false; n];
     let mut dag = Vec::new();
     for b in blocks {
-        let index = cache.blocks.lookup[b.page.id as usize] as usize;
+        let raw_id = (b.page.id & !crate::static_scene::FAST_GEO_PAGE_BIT) as usize;
+        let index = if b.page.is_fast_geo() {
+            cache.blocks.fast_geo_lookup[raw_id] as usize
+        } else {
+            cache.blocks.lookup[raw_id] as usize
+        };
         let resident = &cache.blocks.current[index];
         assert!(Arc::ptr_eq(&resident.page, b.page));
         let ranges = &resident.ranges;
@@ -75,7 +84,7 @@ fn prepare(
             let v = &cache.previous[slot];
             assert_eq!(
                 v.model_row0[3],
-                (b.page.id * 100 + i as u32) as f32 - offset as f32
+                (raw_id as u32 * 100 + i as u32) as f32 - offset as f32
             );
             assert_eq!(v.bounds_sphere[0], v.model_row0[3]);
             assert_eq!(v.tint_packed, b.page.id);
@@ -157,6 +166,44 @@ fn entering_and_replaced_pages_invalidate_only_one_frame_and_keep_wind_history()
         assert_eq!(cache.previous[3].motion_invalid, 0);
         page = make_page(17, 3);
     }
+}
+
+#[test]
+fn fast_geo_pages_share_persistent_blocks_without_colliding_with_hlod_ids() {
+    let mut cache = instances::Instances::default();
+    let hlod = make_page(0, 4);
+    let fast_geo = make_page(crate::static_scene::FAST_GEO_PAGE_BIT, 6);
+    let binding = Binding {
+        dag: true,
+        ..Default::default()
+    };
+    let blocks = [
+        Block {
+            page: &hlod,
+            binding,
+        },
+        Block {
+            page: &fast_geo,
+            binding,
+        },
+    ];
+    let first = prepare(&mut cache, &blocks, 2, 0., false);
+    assert_eq!(first.patched_rows, 10);
+    assert_eq!(first.reused_rows, 0);
+    // Clear initial motion_invalid on frame 2, then steady frame 3 must reuse 100% with 0 patches!
+    prepare(&mut cache, &blocks, 2, 0., false);
+    let steady = prepare(&mut cache, &blocks, 2, 0., false);
+    assert_eq!(steady.reused_rows, 10);
+    assert_eq!(steady.patched_rows, 0);
+    assert!(cache.patches.is_empty());
+    // Unmounting FastGeo leaves HLOD intact in its existing slots with zero patches.
+    let hlod_only = [Block {
+        page: &hlod,
+        binding,
+    }];
+    let after = prepare(&mut cache, &hlod_only, 2, 0., false);
+    assert_eq!(after.reused_rows, 4);
+    assert!(cache.patches.is_empty());
 }
 
 #[test]

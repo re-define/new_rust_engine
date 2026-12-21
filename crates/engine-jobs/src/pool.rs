@@ -142,6 +142,27 @@ impl WorkerPool {
                 .collect()
         })
     }
+
+    /// Process disjoint mutable items in parallel, preserving order and propagating errors.
+    pub fn try_map_mut<T: Send, R: Send, E: Send>(
+        &self,
+        items: &mut [T],
+        f: impl Fn(&mut T, TaskContext) -> Result<R, E> + Sync,
+    ) -> Result<Vec<R>, E> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let frame = self.frame.load(Ordering::Relaxed);
+        self.pool.install(|| {
+            items
+                .par_iter_mut()
+                .map_init(
+                    || self.trace.frame(frame).span("Job", "map_mut"),
+                    |_, item| f(item, self.context(frame)),
+                )
+                .collect()
+        })
+    }
 }
 
 #[cfg(test)]
@@ -200,5 +221,14 @@ mod tests {
             pool.try_map_chunks(&[1], |c, _| Ok::<_, ()>(c[0])),
             Ok(vec![1])
         );
+        let mut vals = vec![10, 20, 30, 40];
+        let sums = pool
+            .try_map_mut(&mut vals, |v, _| {
+                *v += 1;
+                Ok::<_, ()>(*v)
+            })
+            .unwrap();
+        assert_eq!(vals, vec![11, 21, 31, 41]);
+        assert_eq!(sums, vec![11, 21, 31, 41]);
     }
 }

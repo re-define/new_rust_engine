@@ -30,9 +30,10 @@ pub struct RenderThreadMetrics {
     pub width: u32,
     pub height: u32,
     pub skeletal_foliage_entities: u32,
-    /// Confirmed GPU-resident static/HLOD page IDs fed back to `World::RepresentationIndex`
-    /// to drive the UE 5.10 5-frame bidirectional HLOD warmup gate on all live scenes.
-    pub resident_static_pages: Vec<u32>,
+    /// Incremental GPU-resident static/HLOD page IDs that entered or exited residency this frame,
+    /// driving the UE 5.10 5-frame bidirectional HLOD warmup gate without cloning full page lists.
+    pub resident_static_entered: Vec<u32>,
+    pub resident_static_exited: Vec<u32>,
 }
 
 type FrameOutput = (RenderThreadMetrics, Option<Vec<u8>>);
@@ -411,7 +412,8 @@ impl RenderWorker {
                 width: gpu_scene.targets.display_extent().width,
                 height: gpu_scene.targets.display_extent().height,
                 skeletal_foliage_entities: gpu_scene.active_skeletal_foliage_count,
-                resident_static_pages: gpu_scene.resident_static_pages.clone(),
+                resident_static_entered: gpu_scene.resident_static_entered.clone(),
+                resident_static_exited: gpu_scene.resident_static_exited.clone(),
             },
             rgba,
         ))

@@ -1225,5 +1225,36 @@ fn fast_geo_zero_entity_extraction_reuses_shared_batch_and_unmounts_cleanly() ->
     assert!(world.unmount_fast_geo_page(glam::IVec3::ZERO, 0));
     let s3 = cache.extract(&world, &assets, make_input(3));
     assert_eq!(s3.scene.instance_count(), 0);
+
+    // Compacted `FastGeoStaticCluster` pages route directly into `StaticFrame::fast_geo_pages`
+    // (persistent GPU `Blocks` + multi-threaded `RayScene` static emitter) and reuse `Arc<StaticPage>` in O(1).
+    let mut cpage = engine_world::FastGeoPage::new(glam::IVec3::ZERO, 0);
+    for i in 0..24u32 {
+        cpage.instances.push(engine_world::FastGeoInstance {
+            world_position: DVec3::new(i as f64 * 3.0, 0.0, 2.0),
+            mesh: mesh.id,
+            ..Default::default()
+        });
+    }
+    cpage.compact_clusters(128.0, engine_world::FastGeoTransformMode::Auto);
+    assert!(cpage.instances.is_empty() && cpage.clusters.len() == 1);
+    world.mount_fast_geo_page(std::sync::Arc::new(cpage));
+
+    let c1 = cache.extract(&world, &assets, make_input(4));
+    assert_eq!(c1.scene.entity_instance_count(), 0);
+    assert_eq!(c1.scene.static_frame.fast_geo_pages.len(), 1);
+    assert!(c1.scene.static_frame.fast_geo_pages[0].is_fast_geo());
+    assert_eq!(c1.scene.instance_count(), 24);
+    let sp1 = std::sync::Arc::as_ptr(&c1.scene.static_frame.fast_geo_pages[0]);
+
+    let c2 = cache.extract(&world, &assets, make_input(5));
+    assert_eq!(cache.reused_items, 24);
+    let sp2 = std::sync::Arc::as_ptr(&c2.scene.static_frame.fast_geo_pages[0]);
+    assert_eq!(sp1, sp2);
+
+    assert!(world.unmount_fast_geo_page(glam::IVec3::ZERO, 0));
+    let c3 = cache.extract(&world, &assets, make_input(6));
+    assert!(c3.scene.static_frame.fast_geo_pages.is_empty());
+    assert_eq!(c3.scene.instance_count(), 0);
     Ok(())
 }

@@ -36,9 +36,65 @@ pub(super) fn static_row_transform(m: [[f32; 4]; 3], delta: glam::Vec3) -> Optio
     (det.abs() >= 1e-12).then_some(out)
 }
 
+/// Per-frame direct-mapped L1 caches eliminating ~30k SipHash lookups/frame across
+/// HLOD tree-ordered and `FastGeoStaticCluster` static pages.
+#[derive(Default)]
+pub(super) struct StaticEmitCache {
+    blas_l1: Vec<(u64, AssetId, Option<Blas>)>,
+    mat_l1: Vec<(u64, AssetId, RayMaterial)>,
+}
+
+impl StaticEmitCache {
+    #[inline]
+    fn ensure_sized(&mut self) {
+        if self.blas_l1.len() != 1024 {
+            self.blas_l1.resize(1024, (0, AssetId::INVALID, None));
+        }
+        if self.mat_l1.len() != 512 {
+            self.mat_l1
+                .resize(512, (0, AssetId::INVALID, RayMaterial::default()));
+        }
+    }
+
+    #[inline]
+    fn lookup_blas(
+        &mut self,
+        epoch: u64,
+        id: AssetId,
+        bottom: &HashMap<AssetId, Blas>,
+    ) -> Option<Blas> {
+        let idx = ((id.0 as usize) ^ ((id.0 >> 17) as usize)) & 1023;
+        let entry = self.blas_l1[idx];
+        if entry.0 == epoch && entry.1 == id {
+            return entry.2;
+        }
+        let resolved = bottom.get(&id).copied();
+        self.blas_l1[idx] = (epoch, id, resolved);
+        resolved
+    }
+
+    #[inline]
+    fn lookup_material(
+        &mut self,
+        epoch: u64,
+        id: AssetId,
+        materials: &dyn Fn(MaterialKey) -> RayMaterial,
+    ) -> RayMaterial {
+        let idx = ((id.0 as usize) ^ ((id.0 >> 15) as usize)) & 511;
+        let entry = self.mat_l1[idx];
+        if entry.0 == epoch && entry.1 == id {
+            return entry.2;
+        }
+        let resolved = materials(MaterialKey::new(id));
+        self.mat_l1[idx] = (epoch, id, resolved);
+        resolved
+    }
+}
+
 /// Static blocks come last so they never grow the sparse motion index.
-/// Pre-resolve page metadata once, then assemble RayInstance + Binding rows
-/// directly from row-major 3×4 StaticRow matrices in parallel across workers.
+/// Pre-resolve page metadata via direct-mapped L1 caches, then assemble RayInstance + Binding
+/// rows directly into pre-reserved high-water output slices in parallel (zero worker allocs,
+/// zero memcpy, zero single-threaded id_and_mask fixup on normal frames).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_static_pages(
     blocks: &crate::static_scene::StaticFrame,
@@ -48,6 +104,8 @@ pub(super) fn emit_static_pages(
     camera_world_pos: glam::DVec3,
     materials: &dyn Fn(MaterialKey) -> RayMaterial,
     workers: &engine_jobs::WorkerPool,
+    epoch: u64,
+    cache: &mut StaticEmitCache,
     instances: &mut Instances,
     wind_hits_out: &mut u32,
 ) -> Result<()> {
@@ -56,34 +114,98 @@ pub(super) fn emit_static_pages(
         blas: Blas,
         delta: glam::Vec3,
         surface: Surface,
+        has_active_wind: bool,
     }
-    let mut page_jobs = Vec::new();
+    cache.ensure_sized();
+    // At most 16 wind poses are active per frame; pre-collect their distinct mesh IDs so
+    // non-deformed foliage pages skip all per-row `wind_map` HashMap probes!
+    let mut active_wind_meshes: [AssetId; 16] = [AssetId::INVALID; 16];
+    let mut active_wind_mesh_len = 0usize;
+    if wind_base.is_some() && !wind_map.is_empty() {
+        for &(mesh_id, _) in wind_map.keys() {
+            if !active_wind_meshes[..active_wind_mesh_len].contains(&mesh_id)
+                && active_wind_mesh_len < active_wind_meshes.len()
+            {
+                active_wind_meshes[active_wind_mesh_len] = mesh_id;
+                active_wind_mesh_len += 1;
+            }
+        }
+    }
+    let wind_meshes = &active_wind_meshes[..active_wind_mesh_len];
+
+    let mut page_jobs = Vec::with_capacity(blocks.pages.len() + blocks.fast_geo_pages.len());
     let mut static_row_total = 0usize;
-    for page in blocks.pages.iter().flat_map(|p| blocks.sources(p)) {
-        if let Some(&blas) = bottom.get(&page.mesh) {
+    for page in blocks.all_ray_sources() {
+        if page.rows.is_empty() {
+            continue;
+        }
+        if let Some(blas) = cache.lookup_blas(epoch, page.mesh, bottom) {
+            let material = cache.lookup_material(epoch, page.material, materials);
+            let has_active_wind =
+                page.wind && !wind_meshes.is_empty() && wind_meshes.contains(&page.mesh);
             static_row_total += page.rows.len();
             page_jobs.push(StaticPageJob {
                 page,
                 blas,
                 delta: (page.origin - camera_world_pos).as_vec3(),
                 surface: Surface {
-                    material: materials(MaterialKey::new(page.material)),
+                    material,
                     tint: page.tint,
                     casts: page.cast_shadow,
                 },
+                has_active_wind,
             });
         }
     }
+    if static_row_total == 0 {
+        return Ok(());
+    }
     if static_row_total >= 512 && page_jobs.len() > 1 && workers.total_slots() > 1 {
-        let chunks = workers.try_map_chunks(&page_jobs, |chunk, _| -> Result<_> {
-            let cap: usize = chunk.iter().map(|j| j.page.rows.len()).sum();
-            let mut tlas = Vec::with_capacity(cap);
-            let mut rows = Vec::with_capacity(cap);
+        let num_workers = workers.total_slots().min(page_jobs.len());
+        let target_rows = static_row_total.div_ceil(num_workers).max(1);
+        let (base, mut tlas_rem, mut rows_rem) = instances.reserve_static_tail(static_row_total);
+
+        struct WorkSlice<'a> {
+            jobs: &'a [StaticPageJob<'a>],
+            tlas: &'a mut [RayInstance],
+            rows: &'a mut [surfaces::Binding],
+            start_rel: usize,
+            base_index: u32,
+        }
+        let mut work = Vec::with_capacity(num_workers + 1);
+        let mut job_start = 0usize;
+        let mut rel_offset = 0usize;
+        while job_start < page_jobs.len() {
+            let mut job_end = job_start;
+            let mut chunk_rows = 0usize;
+            while job_end < page_jobs.len() && (chunk_rows == 0 || chunk_rows < target_rows) {
+                chunk_rows += page_jobs[job_end].page.rows.len();
+                job_end += 1;
+            }
+            let (tlas_part, tlas_rest) = tlas_rem.split_at_mut(chunk_rows);
+            let (rows_part, rows_rest) = rows_rem.split_at_mut(chunk_rows);
+            tlas_rem = tlas_rest;
+            rows_rem = rows_rest;
+            work.push(WorkSlice {
+                jobs: &page_jobs[job_start..job_end],
+                tlas: tlas_part,
+                rows: rows_part,
+                start_rel: rel_offset,
+                base_index: (base + rel_offset) as u32,
+            });
+            rel_offset += chunk_rows;
+            job_start = job_end;
+        }
+        debug_assert_eq!(rel_offset, static_row_total);
+
+        let stats = workers.try_map_mut(&mut work, |slice, _| -> Result<_> {
+            let mut written = 0usize;
             let mut needs_coverage = false;
             let mut fixed_opaque = true;
             let mut wind_hits = 0u32;
-            for job in chunk {
-                let mask = 2 | u32::from(job.surface.casts);
+            let base_index = slice.base_index;
+            for job in slice.jobs {
+                let mask_hi = (2u32 | u32::from(job.surface.casts)) << 24;
                 let flags = if job.surface.material.cutout {
                     GeometryInstanceFlags::FORCE_NO_OPAQUE.as_raw() << 24
                 } else {
@@ -92,48 +214,67 @@ pub(super) fn emit_static_pages(
                 let page_coverage = job.surface.material.cutout && job.surface.casts;
                 let page_fixed_opaque =
                     !job.surface.material.cutout && !job.surface.material.interpreted;
-                let use_page_wind = wind_base.filter(|_| job.page.wind);
+                let use_page_wind = wind_base.filter(|_| job.has_active_wind);
+                let mat_slot = job.surface.material.slot;
+                let tint = job.surface.tint;
                 for row in &job.page.rows {
                     if let Some(xform) = static_row_transform(row.model, job.delta) {
-                        let pose = use_page_wind
-                            .filter(|_| row.wind_offset != u32::MAX)
-                            .and_then(|base| {
-                                wind_map.get(&(job.page.mesh, base + row.wind_offset))
-                            });
-                        wind_hits += u32::from(pose.is_some());
-                        let blas = pose.copied().unwrap_or(job.blas);
+                        let blas = if let Some(wb) = use_page_wind
+                            && row.wind_offset != u32::MAX
+                            && let Some(&pose) =
+                                wind_map.get(&(job.page.mesh, wb + row.wind_offset))
+                        {
+                            wind_hits += 1;
+                            pose
+                        } else {
+                            job.blas
+                        };
                         needs_coverage |= page_coverage;
                         fixed_opaque &= page_fixed_opaque;
-                        tlas.push(RayInstance {
+                        slice.tlas[written] = RayInstance {
                             transform: xform,
-                            id_and_mask: mask << 24,
+                            id_and_mask: (base_index + written as u32) | mask_hi,
                             flags,
                             blas: blas.address,
-                        });
-                        rows.push(surfaces::Binding {
+                        };
+                        slice.rows[written] = surfaces::Binding {
                             batch: blas.data,
-                            material: job.surface.material.slot,
-                            tint: job.surface.tint,
-                        });
+                            material: mat_slot,
+                            tint,
+                        };
+                        written += 1;
                     }
                 }
             }
-            Ok((tlas, rows, needs_coverage, fixed_opaque, wind_hits))
+            Ok((
+                slice.start_rel,
+                written,
+                needs_coverage,
+                fixed_opaque,
+                wind_hits,
+            ))
         })?;
-        for (tlas_chunk, rows_chunk, cov, fixed, hits) in chunks {
+        let mut commit_info = Vec::with_capacity(stats.len());
+        for (start_rel, written, cov, fixed, hits) in stats {
             *wind_hits_out += hits;
-            instances.extend_static_chunk(tlas_chunk, rows_chunk, cov, fixed);
+            commit_info.push((start_rel, written, cov, fixed));
         }
+        instances.commit_static_tail(base, &commit_info);
     } else {
         for job in &page_jobs {
-            let use_page_wind = wind_base.filter(|_| job.page.wind);
+            let use_page_wind = wind_base.filter(|_| job.has_active_wind);
             for row in &job.page.rows {
                 if let Some(xform) = static_row_transform(row.model, job.delta) {
-                    let pose = use_page_wind
-                        .filter(|_| row.wind_offset != u32::MAX)
-                        .and_then(|base| wind_map.get(&(job.page.mesh, base + row.wind_offset)));
-                    *wind_hits_out += u32::from(pose.is_some());
-                    instances.emit_raw(xform, pose.copied().unwrap_or(job.blas), job.surface);
+                    let blas = if let Some(wb) = use_page_wind
+                        && row.wind_offset != u32::MAX
+                        && let Some(&pose) = wind_map.get(&(job.page.mesh, wb + row.wind_offset))
+                    {
+                        *wind_hits_out += 1;
+                        pose
+                    } else {
+                        job.blas
+                    };
+                    instances.emit_raw(xform, blas, job.surface);
                 }
             }
         }

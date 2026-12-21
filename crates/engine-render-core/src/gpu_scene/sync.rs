@@ -42,12 +42,76 @@ impl GpuSceneCache {
         Ok(Some((mesh, material)))
     }
 
+    /// Rebuild the hierarchical 8×8×8 `SpatialHashSceneIndex` on demand from currently active GPU
+    /// instance bounds (avoiding eager per-frame HashMap mutations when no pass consumes it).
+    pub fn sync_spatial_culling(&mut self) {
+        self.spatial_culling.clear();
+        let active = (self.active_instance_count as usize).min(self.instances.previous.len());
+        for (slot, inst) in self.instances.previous[..active].iter().enumerate() {
+            let bs = inst.bounds_sphere;
+            self.spatial_culling
+                .upsert(slot as u32, glam::Vec3::new(bs[0], bs[1], bs[2]), bs[3]);
+        }
+    }
+
+    #[inline]
+    fn resolve_mesh_l1(
+        &mut self,
+        id: AssetId,
+        policy: engine_world::ClusterGeometryComponent,
+        assets: &AssetRegistry,
+    ) -> Result<Option<MeshDrawInfo>> {
+        let epoch = self.sync_epoch;
+        let idx = ((id.0 as usize)
+            ^ ((id.0 >> 17) as usize)
+            ^ (usize::from(policy.mode != engine_world::GeometryMode::Traditional) << 1)
+            ^ usize::from(policy.allow_voxel_fallback))
+            & 1023;
+        let entry = self.mesh_l1[idx];
+        if entry.epoch == epoch && entry.id == id && entry.policy == policy {
+            return Ok(Some(entry.info));
+        }
+        let Some(info) = self.ensure_mesh_uploaded(id, policy, assets)? else {
+            return Ok(None);
+        };
+        self.mesh_l1[idx] = MeshL1Entry {
+            epoch,
+            id,
+            policy,
+            info,
+        };
+        Ok(Some(info))
+    }
+
+    #[inline]
+    fn resolve_base_material_l1(&mut self, base: AssetId, assets: &AssetRegistry) -> Result<u32> {
+        if !base.is_valid() {
+            return Ok(0);
+        }
+        let epoch = self.sync_epoch;
+        let idx = ((base.0 as usize) ^ ((base.0 >> 15) as usize)) & 511;
+        let entry = self.mat_l1[idx];
+        if entry.epoch == epoch && entry.base == base {
+            return Ok(entry.slot);
+        }
+        let slot = self.ensure_material_slot(
+            MaterialKey {
+                base,
+                ..Default::default()
+            },
+            assets,
+        )?;
+        self.mat_l1[idx] = MatL1Entry { epoch, base, slot };
+        Ok(slot)
+    }
+
     pub(crate) fn sync_instances(
         &mut self,
         slot: usize,
         snapshot: &RenderSnapshot,
         assets: &AssetRegistry,
     ) -> Result<()> {
+        self.sync_epoch = self.sync_epoch.wrapping_add(1).max(1);
         // Quantizing the origin preserves bit-identical transforms on static pages.
         let cam_wp = snapshot.camera.world_pos;
         if !self.scene_origin_initialized
@@ -181,10 +245,7 @@ impl GpuSceneCache {
         }
 
         let frame = &snapshot.scene.static_frame;
-        let mut blocks = Vec::with_capacity(frame.pages.len());
-        self.resident_static_pages.clear();
-        self.resident_static_pages
-            .reserve(frame.pages.len() + frame.prewarm.len());
+        let mut blocks = Vec::with_capacity(frame.pages.len() + frame.fast_geo_pages.len());
         let mut stats = crate::StaticBlockStats {
             switches: frame.stats.switches,
             skipped_transitions: u32::from(frame.clipped_transitions),
@@ -192,6 +253,37 @@ impl GpuSceneCache {
             ..Default::default()
         };
         let wind = frame.valid_wind(snapshot.scene.skin_matrices.len());
+        // Direct-mapped per-frame L1 caches eliminate ~95% of SipHash lookups across HLOD tree-
+        // ordered pages and `FastGeoStaticCluster` pages while preserving LRU `touched` updates.
+        let resolve_page = |cache: &mut Self,
+                            page: &crate::static_scene::StaticPage|
+         -> Result<Option<(MeshDrawInfo, u32)>> {
+            let Some(mesh) = cache.resolve_mesh_l1(page.mesh, page.policy, assets)? else {
+                return Ok(None);
+            };
+            let material = cache.resolve_base_material_l1(page.material, assets)?;
+            Ok(Some((mesh, material)))
+        };
+
+        // Incremental GPU residency tracking for `RepresentationIndex` HLOD warmup gates:
+        // mark currently bound HLOD/prewarm pages in `resident_page_scratch`, then diff once
+        // against `resident_page_bits` so GT receives only changed IDs instead of 15,000 IDs/frame.
+        if snapshot.time.frame_id <= 1 {
+            self.resident_page_bits.clear();
+        }
+        let mut max_hlod_id = 0usize;
+        for page in frame.pages.iter().chain(&frame.prewarm) {
+            max_hlod_id = max_hlod_id.max(page.id as usize + 1);
+        }
+        if self.resident_page_bits.len() < max_hlod_id {
+            self.resident_page_bits.resize(max_hlod_id, false);
+        }
+        self.resident_page_frame_mark.clear();
+        self.resident_page_frame_mark
+            .resize(self.resident_page_bits.len(), false);
+
+        // 1. Bind HLOD / representation pages first so `blocks[0..frame.pages.len()]` matches
+        //    `frame.overlap` / `frame.boundary` incoming indices 1:1.
         for (page, warm_sizing) in
             frame
                 .pages
@@ -206,10 +298,10 @@ impl GpuSceneCache {
                     (p, Some(sz))
                 }))
         {
-            let Some((mesh, material)) = self.static_binding(page, assets)? else {
+            let Some((mesh, material)) = resolve_page(self, page)? else {
                 continue;
             };
-            self.resident_static_pages.push(page.id);
+            self.resident_page_frame_mark[page.id as usize] = true;
             if let Some(dag) = mesh.dag {
                 let delta = (page.center - cam_wp).as_vec3();
                 if let Some((screen_px, _)) = warm_sizing {
@@ -275,9 +367,73 @@ impl GpuSceneCache {
             };
             blocks.push(blocks::Block { page, binding });
         }
+        let hlod_complete = blocks.len() == frame.pages.len();
+
+        // Diff HLOD page residency bits against the previous frame so RT transmits only
+        // delta `(entered, exited)` IDs instead of cloning 15,000 IDs every frame.
+        self.resident_static_entered.clear();
+        self.resident_static_exited.clear();
+        for (id, (prev, &curr)) in self
+            .resident_page_bits
+            .iter_mut()
+            .zip(self.resident_page_frame_mark.iter())
+            .enumerate()
+        {
+            if *prev != curr {
+                *prev = curr;
+                if curr {
+                    self.resident_static_entered.push(id as u32);
+                } else {
+                    self.resident_static_exited.push(id as u32);
+                }
+            }
+        }
+
+        // 2. Bind zero-entity `FastGeoStaticCluster` pages directly into the persistent `Blocks`
+        //    pool (O(1) slot persistence across frames, zero `FrameColumn` or per-row rebuilds!).
+        for page in &frame.fast_geo_pages {
+            let Some((mesh, material)) = resolve_page(self, page)? else {
+                continue;
+            };
+            if let Some(dag) = mesh.dag {
+                let delta = (page.center - cam_wp).as_vec3();
+                if delta.dot(forward) + page.radius > 0. {
+                    self.geom_streaming.hint_view(
+                        dag,
+                        focal_px * page.max_scale / (delta.length() - page.radius).max(0.25),
+                    );
+                }
+            }
+            let n = page.rows.len() as u32;
+            stats.pages += 1;
+            stats.rows += n;
+            let flags = draw_flags(page.cast_shadow, page.far_shadow, page.wind);
+            if mesh.dag.is_some() {
+                dag_inst_cnt += n;
+                max_bvh_depth = max_bvh_depth.max(mesh.bvh_depth);
+            } else {
+                stats.indexed_rows += n;
+            }
+            if page.wind {
+                skeletal_foliage_cnt += n;
+            }
+            tri_sum += u64::from(n) * u64::from(mesh.index_count / 3);
+            let binding = blocks::Binding {
+                mesh: mesh.mesh_idx,
+                material,
+                revision: mesh.revision,
+                group: indexed.add(&mesh, flags, n),
+                flags,
+                dag: mesh.dag.is_some(),
+                wind: if page.wind { wind } else { None },
+                paired: false,
+            };
+            blocks.push(blocks::Block { page, binding });
+        }
+
         // Give tree-cut replacements first claim on the shared overlap budget.
         // When a cold page is absent, target indices no longer match the slots.
-        let complete = blocks.len() == frame.pages.len();
+        let complete = hlod_complete;
         for masks in [&frame.overlap, &frame.boundary].into_iter().flatten() {
             let capacity = Self::MAX_INSTANCES.saturating_sub(prepared.len() + stats.rows as usize);
             let extra = if complete {
@@ -410,25 +566,7 @@ impl GpuSceneCache {
         self.static_blocks = stats;
         let dirty_patches = &cache.patches;
         let dynamic_prev_models = &cache.motion;
-        let was_full_sync = self.force_full_instance_sync;
         self.force_full_instance_sync = false;
-
-        if was_full_sync {
-            self.spatial_culling.clear();
-        }
-        for patch in dirty_patches {
-            let bs = patch.inst.bounds_sphere;
-            self.spatial_culling.upsert(
-                patch.dst_slot,
-                glam::Vec3::new(bs[0], bs[1], bs[2]),
-                bs[3],
-            );
-        }
-        if total < old_len {
-            for retired_slot in total..old_len {
-                self.spatial_culling.remove(retired_slot as u32);
-            }
-        }
 
         self.active_instance_count = total as u32;
         self.active_dag_instance_count = dag_inst_cnt;

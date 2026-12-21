@@ -56,8 +56,14 @@ impl DrawBatch {
 }
 
 #[derive(Default, Clone)]
-pub(super) struct IndexedBatches(BTreeMap<(VisEncoding, u32), DrawBatch>);
+pub(super) struct IndexedBatches {
+    // Dense group -> index into `entries` (`u16::MAX` = absent). Avoids O(log N) BTreeMap
+    // lookups across thousands of indexed static pages every frame.
+    group_to_entry: Vec<u16>,
+    entries: Vec<(VisEncoding, u32, DrawBatch)>,
+}
 impl IndexedBatches {
+    #[inline]
     pub fn add(&mut self, m: &MeshDrawInfo, flags: u32, count: u32) -> u32 {
         if m.dag.is_some() {
             return 0;
@@ -67,44 +73,65 @@ impl IndexedBatches {
         debug_assert!(!far || cast);
         // Three policies per uploaded variant: no shadows, near, near+far.
         let group = m.mesh_idx * 3 + u32::from(cast) + u32::from(far);
-        let draw = self
-            .0
-            .entry((VisEncoding::for_indices(m.index_count), group))
-            .or_insert(DrawBatch {
+        let g = group as usize;
+        if let Some(&slot) = self.group_to_entry.get(g)
+            && slot != u16::MAX
+        {
+            self.entries[slot as usize].2.instance_count += count;
+            return group;
+        }
+        if g >= self.group_to_entry.len() {
+            self.group_to_entry.resize(g + 1, u16::MAX);
+        }
+        let slot = self.entries.len() as u16;
+        self.group_to_entry[g] = slot;
+        self.entries.push((
+            VisEncoding::for_indices(m.index_count),
+            group,
+            DrawBatch {
                 batch_idx: 0,
                 base_instance: 0,
                 index_buffer: m.index_buffer,
                 index_type: m.index_type,
                 index_count: m.index_count,
-                instance_count: 0,
+                instance_count: count,
                 cast_shadow: cast,
                 far_shadow_caster: far,
-            });
-        draw.instance_count += count;
+            },
+        ));
         group
     }
     /// Optional crossfades must fit all of their visibility slots, or none.
     pub fn fits(&self) -> bool {
-        self.0.len() <= GpuSceneCache::MAX_BATCHES
-            && self
-                .0
-                .iter()
-                .try_fold(0u32, |base, ((encoding, _), draw)| {
-                    encoding.end(base, draw.index_count, draw.instance_count)
-                })
-                .is_ok()
+        if self.entries.len() > GpuSceneCache::MAX_BATCHES {
+            return false;
+        }
+        let mut ordered: Vec<(VisEncoding, u32, u32, u32)> = self
+            .entries
+            .iter()
+            .map(|(enc, group, draw)| (*enc, *group, draw.index_count, draw.instance_count))
+            .collect();
+        ordered.sort_unstable_by_key(|&(enc, group, _, _)| (enc, group));
+        ordered
+            .into_iter()
+            .try_fold(0u32, |base, (encoding, _, index_count, instance_count)| {
+                encoding.end(base, index_count, instance_count)
+            })
+            .is_ok()
     }
-    pub fn finish(self, batches: &mut Vec<DrawBatch>, table: &mut Vec<u32>) -> Result<()> {
+    pub fn finish(mut self, batches: &mut Vec<DrawBatch>, table: &mut Vec<u32>) -> Result<()> {
         anyhow::ensure!(
-            self.0.len() <= GpuSceneCache::MAX_BATCHES,
+            self.entries.len() <= GpuSceneCache::MAX_BATCHES,
             "frame needs {} traditional batches, capacity is {}",
-            self.0.len(),
+            self.entries.len(),
             GpuSceneCache::MAX_BATCHES
         );
+        self.entries
+            .sort_unstable_by_key(|(encoding, group, _)| (*encoding, *group));
         batches.clear();
         table.clear();
         let mut base = 0u32;
-        for ((encoding, group), mut draw) in self.0 {
+        for (encoding, group, mut draw) in self.entries {
             draw.base_instance = base;
             draw.batch_idx = batches.len() as u32;
             base = encoding.end(base, draw.index_count, draw.instance_count)?;

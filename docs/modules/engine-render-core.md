@@ -52,10 +52,10 @@
 
 在游戏线程调用 [`ExtractionCache::extract`](../../crates/engine-render-core/src/snapshot/extract.rs) 时，渲染投影层通过三级增量复用避免逐帧遍历静态世界：
 - **块级缓存**：对 `ChunkResidency::Activated` 的 authored ECS 块（`Loaded` 暂存块隐藏不提取），若无动态姿态/蒙皮写入且 `(block.slot, block.version) == (header.chunk_slot, header.version)`，直接以 `Arc::clone` 复用已冻结的 `RenderColumns`（零历史列分配）；且模拟活动位通过 `block_metadata_mut` 修改，绝不引发块版本号抖动；
-- **FastGeo 零实体静态集群快速路径**：每个不可变 `FastGeoPage` 以 `(Arc::as_ptr, asset_revision, foliage_offsets)` 为键缓存，按 `FastGeoStaticCluster` 整集群解析资产并批量展开（稳态复用复杂度 $O(1)$），统一承接 `FastGeoCellTransformer` 打包的静态场景物件与 `HiGen` 128 m/64 m 程序化地被；
-- **静态分区 HLOD 与双向 5 帧 GPU 预热（`StaticScene`）**：仅将可见裁剪结果与 `prewarm_sizing`（`PrewarmRequest { screen_pixels, vt_requested_pixels }`）封装入 `StaticFrame` 跨线程传递，在 RT 侧同步驱动 `GeometryStreamingSystem::hint_view` 与 `VirtualTextureSystem::prefetch_for_pixels`，并通过 `GpuSceneCache::resident_static_pages` 将已驻留页号回报 GT 侧 `RepresentationIndex::report_pages_resident` 闭环 5 帧预热闸门；切面就绪后配合 [`Handoffs`](../../crates/engine-render-core/src/static_scene/handoff.rs) 在 0.15 s 窗口内执行三次 Hermite 屏幕门淡入阈值 $\operatorname{round}(\operatorname{clamp}(128(3x^2 - 2x^3), 1, 127))$。
+- **FastGeo 零实体静态集群统一驻留路径**：每个不可变 `FastGeoPage` 以 `(Arc::as_ptr, asset_revision, foliage_offsets)` 为键缓存；非 `NaniteAssembly` 的 `FastGeoStaticCluster` 在挂载时仅编译一次为带 `FAST_GEO_PAGE_BIT` 标记的不可变 `Arc<StaticPage>`，每帧以 $O(1)$ `Arc::clone` 注入 `StaticFrame::fast_geo_pages`，与 HLOD 页统一共用持久 GPU `Blocks` 尾部槽位分配器（零 `RenderColumns` 展开、零伪 `EntityId`、稳态零 `GpuDrawInstance` 重建），仅 `NaniteAssembly` 集群与遗留 flat 实例走 `RenderColumns`；
+- **静态分区 HLOD 与增量驻留反馈（`StaticScene`）**：仅将可见裁剪结果与 `prewarm_sizing`（`PrewarmRequest { screen_pixels, vt_requested_pixels }`）封装入 `StaticFrame` 跨线程传递，在 RT 侧同步驱动 `GeometryStreamingSystem::hint_view` 与 `VirtualTextureSystem::prefetch_for_pixels`，并通过位图差分将增量驻留变化 `(resident_static_entered, resident_static_exited)` 回报 GT 侧 `RepresentationIndex::apply_resident_page_deltas` 闭环 5 帧预热闸门（稳态零全量拷贝、零无谓 `residency_version` 递增）；切面就绪后配合 [`Handoffs`](../../crates/engine-render-core/src/static_scene/handoff.rs) 在 0.15 s 窗口内执行三次 Hermite 屏幕门淡入阈值 $\operatorname{round}(\operatorname{clamp}(128(3x^2 - 2x^3), 1, 127))$。
 
-进入渲染线程 [`GpuSceneCache::sync_instances`](../../crates/engine-render-core/src/gpu_scene/sync.rs) 后，为了彻底消除大世界坐标单精度抖动，同时避免相机移动导致全场景静态实例每帧重传，系统采用 **1024 m 量化 LWC 场景原点**：
+进入渲染线程 [`GpuSceneCache::sync_instances`](../../crates/engine-render-core/src/gpu_scene/sync.rs) 后，绑定阶段通过每帧代际戳的直映 L1 网格/材质缓存（`mesh_l1` 1024 槽 + `mat_l1` 512 槽）与稠密平表 `IndexedBatches` 消除万级 SipHash / `BTreeMap` 查找，并采用 **1024 m 量化 LWC 场景原点**消除大世界坐标单精度抖动：
 
 $$
 \mathbf{O}_{\text{scene}} \gets \left\lfloor \frac{\mathbf{p}_{\text{cam}}}{1024.0} \right\rfloor \cdot 1024.0 \qquad \text{当且仅当} \qquad \|\mathbf{p}_{\text{cam}} - \mathbf{O}_{\text{scene}}\|_\infty > 1024.0\text{ m}
@@ -99,7 +99,7 @@ $$
 
 ### 3.2 $8\times 8\times 8$ 分层空间哈希多视图粗剔除
 
-[`gpu_scene/spatial_culling.rs`](../../crates/engine-render-core/src/gpu_scene/spatial_culling.rs) 参考 UE 5.10 `FSceneCulling` 设计，在 `GpuSceneCache::sync_instances` 产生脏实例补丁时增量维护多尺度空间哈希索引 `SpatialHashSceneIndex`。基础尺度 $S_0 = 8.0\text{ m}$，每块包含 $8\times 8\times 8 = 512$ 个单元，单个 `InstanceChunk` 至多打包 64 个实例（对齐 64-lane GPU Wave），单趟支持最多 32 个并发视锥（`u32 active_view_mask`）。
+[`gpu_scene/spatial_culling.rs`](../../crates/engine-render-core/src/gpu_scene/spatial_culling.rs) 参考 UE 5.10 `FSceneCulling` 设计，采用平坦槽位索引 `Vec<Option<InstanceRecord>>` 维护多尺度空间哈希索引 `SpatialHashSceneIndex`，并通过 `GpuSceneCache::sync_spatial_culling` 按需从当前活跃实例构建（避免无消费者时的热路径开销）。基础尺度 $S_0 = 8.0\text{ m}$，每块包含 $8\times 8\times 8 = 512$ 个单元，单个 `InstanceChunk` 至多打包 64 个实例（对齐 64-lane GPU Wave），单趟支持最多 32 个并发视锥（`u32 active_view_mask`）。
 
 1. **幂次尺度层级与网格坐标**：给定包围球 $(\mathbf{c}, R)$，其所属尺度层 $\ell$ 与整数格坐标为：
    $$
@@ -134,7 +134,7 @@ $$
 ### 3.3 `RayScene` 双后端分派与近/远场 `FarFieldTlas` 平滑衔接
 
 [`ray_scene.rs`](../../crates/engine-render-core/src/ray_scene.rs) 与 [`ray_scene/khr_blas.rs`](../../crates/engine-render-core/src/ray_scene/khr_blas.rs) 在每帧 `RayScene::prepare` 入口依据设备能力执行双后端分派：
-- **NVIDIA CLAS 路径（`supports_cluster_acceleration() == true`）**：静态资产以 `ClusterTemplate` 批量编译为 `ResidentClusters`；近景风动植被经 [`ray_scene/wind.rs`](../../crates/engine-render-core/src/ray_scene/wind.rs) 按 `AssetId` 编译一次 `SharedWindAsset`（共享 NV `op=3` 模板、UINT8 索引与拓扑属性），每帧按单调容量桶 $\{1, 2, 4, 8, 16\}$ 仅运行 `ray_skin` + `op=4` + `op=1`（受预算上限 16 姿态、600K 三角形、距离滞回 $d - 2\text{ m}$ 与平滑衰减 $u = \operatorname{clamp}((22 - d)/(22 - 14), 0, 1),\; s = 3u^2 - 2u^3$ 约束）；骨骼刚体分片由 `ClusterTemplate::rigid_parts` 零重编直接实例化；静态块实例发射在 `static_row_total >= 512` 时由 `WorkerPool` 并行分块组装（[`static_emit.rs`](../../crates/engine-render-core/src/ray_scene/static_emit.rs)）。
+- **NVIDIA CLAS 路径（`supports_cluster_acceleration() == true`）**：静态资产以 `ClusterTemplate` 批量编译为 `ResidentClusters`；近景风动植被经 [`ray_scene/wind.rs`](../../crates/engine-render-core/src/ray_scene/wind.rs) 按包围球预剔除后按 `AssetId` 编译一次 `SharedWindAsset`（共享 NV `op=3` 模板、UINT8 索引与拓扑属性），每帧按单调容量桶 $\{1, 2, 4, 8, 16\}$ 仅运行 `ray_skin` + `op=4` + `op=1`（受预算上限 16 姿态、600K 三角形、距离滞回 $d - 2\text{ m}$ 与平滑衰减 $u = \operatorname{clamp}((22 - d)/(22 - 14), 0, 1),\; s = 3u^2 - 2u^3$ 约束）；骨骼刚体分片由 `ClusterTemplate::rigid_parts` 零重编直接实例化；静态页与 `FastGeoStaticCluster` 经 `StaticFrame::all_ray_sources()` 统一汇总，通过直映 L1 缓存（`touch_l1` / `blas_l1` / `mat_l1`）与持久高水位 `Instances` 缓冲在 `static_row_total >= 512` 时经 `WorkerPool::try_map_mut` 零拷贝并行直写输出切片（[`static_emit.rs`](../../crates/engine-render-core/src/ray_scene/static_emit.rs)）。
 - **跨厂商标准 KHR 路径（`!supports_cluster_acceleration() && supports_standard_khr()`）**：运行 `prepare_standard_khr`，由 `KhrBlasPool` 缓存静态 `PREFER_FAST_TRACE` BLAS 并支持动态 `ALLOW_UPDATE` 原地 `refit`，无缝覆盖 AMD RDNA2/3/4、Intel Arc 与 RTX 20/30。
 
 **近/远场 `FarFieldTlas` 三次 Hermite 衔接模型**（[`FarFieldTlasConfig`](../../crates/engine-render-core/src/ray_scene/khr_blas.rs)，默认 $d_0 = 180\text{ m},\; d_1 = 220\text{ m},\; d_{\max} = 2000\text{ m}$）：

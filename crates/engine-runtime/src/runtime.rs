@@ -464,11 +464,14 @@ impl EngineRuntime {
             self.render_thread
                 .render_frame(snapshot, self.render_config, readback_rgba)?;
 
-        // Close the GT <-> RT HLOD GPU residency feedback loop for ALL live scenes (UE 5.10 5-frame warmup).
+        // Close the GT <-> RT HLOD GPU residency feedback loop incrementally (UE 5.10 5-frame warmup).
         if metrics.frame_id > 0
             && let Some(index) = self.world.representation_index_mut()
         {
-            index.report_pages_resident(&metrics.resident_static_pages);
+            index.apply_resident_page_deltas(
+                &metrics.resident_static_entered,
+                &metrics.resident_static_exited,
+            );
         }
 
         let outcome = FrameOutcome {

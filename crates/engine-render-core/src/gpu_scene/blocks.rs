@@ -109,6 +109,9 @@ pub(super) struct Blocks {
     // Directory ids are dense and stable until a catalog reload. Keep only
     // the index per page. The large binding state belongs to the active cut.
     lookup: Vec<u32>,
+    // Dedicated dense lookup table for zero-entity `FastGeoStaticCluster` pages
+    // (`page.id & FAST_GEO_PAGE_BIT != 0`).
+    fast_geo_lookup: Vec<u32>,
     current: Vec<Resident>,
     occupied: Vec<u8>,
     holes: Vec<Range<usize>>,
@@ -132,17 +135,41 @@ fn allocate(holes: &mut Vec<Range<usize>>, mut count: usize, out: &mut Vec<Range
 }
 
 impl Blocks {
+    #[inline]
+    fn slot_mut(&mut self, page_id: u32) -> &mut u32 {
+        if (page_id & crate::static_scene::FAST_GEO_PAGE_BIT) != 0 {
+            let id = (page_id & !crate::static_scene::FAST_GEO_PAGE_BIT) as usize;
+            if id >= self.fast_geo_lookup.len() {
+                self.fast_geo_lookup.resize(id + 1, ABSENT);
+            }
+            &mut self.fast_geo_lookup[id]
+        } else {
+            let id = page_id as usize;
+            if id >= self.lookup.len() {
+                self.lookup.resize(id + 1, ABSENT);
+            }
+            &mut self.lookup[id]
+        }
+    }
+
+    #[inline]
+    fn set_slot(&mut self, page_id: u32, value: u32) {
+        if (page_id & crate::static_scene::FAST_GEO_PAGE_BIT) != 0 {
+            let id = (page_id & !crate::static_scene::FAST_GEO_PAGE_BIT) as usize;
+            self.fast_geo_lookup[id] = value;
+        } else {
+            self.lookup[page_id as usize] = value;
+        }
+    }
+
     fn reserve(&mut self, blocks: &[Block<'_>], tail: Range<usize>) {
         let mut needs_space = false;
         for (source, b) in blocks.iter().enumerate() {
             let page = b.page;
-            let id = page.id as usize;
-            if id >= self.lookup.len() {
-                self.lookup.resize(id + 1, ABSENT);
-            }
-            let slot = &mut self.lookup[id];
-            if *slot == ABSENT {
-                *slot = self.current.len() as u32;
+            let current_len = self.current.len() as u32;
+            let slot = self.slot_mut(page.id);
+            let idx = if *slot == ABSENT {
+                *slot = current_len;
                 self.current.push(Resident {
                     page: Arc::clone(page),
                     previous: None,
@@ -150,8 +177,11 @@ impl Blocks {
                     clear_motion_flag: false,
                     source: ABSENT,
                 });
-            }
-            let resident = &mut self.current[*slot as usize];
+                current_len as usize
+            } else {
+                *slot as usize
+            };
+            let resident = &mut self.current[idx];
             debug_assert_eq!(resident.source, ABSENT);
             resident.source = source as u32;
             // A new directory may recycle the same numeric id for different rows.
@@ -173,9 +203,9 @@ impl Blocks {
         while i < self.current.len() {
             if self.current[i].source == ABSENT {
                 let old = self.current.swap_remove(i);
-                self.lookup[old.page.id as usize] = ABSENT;
-                if let Some(moved) = self.current.get(i) {
-                    self.lookup[moved.page.id as usize] = i as u32;
+                self.set_slot(old.page.id, ABSENT);
+                if let Some(moved_id) = self.current.get(i).map(|m| m.page.id) {
+                    self.set_slot(moved_id, i as u32);
                 }
             } else {
                 i += 1;

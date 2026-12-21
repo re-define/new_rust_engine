@@ -71,6 +71,12 @@ pub struct RayScene {
     reads: Vec<BufferHandle>,
     selected_wind: HashSet<(AssetId, u32)>,
     pub(crate) wind_stats: [u32; 4],
+    /// Persistent high-water TLAS/binding scratch reused across frames (avoids OS page faults).
+    instances: Instances,
+    /// Per-`prepare` monotonic epoch for direct-mapped L1 touch/BLAS/material caches.
+    prepare_epoch: u64,
+    touch_l1: Vec<(u64, AssetId)>,
+    static_emit_cache: static_emit::StaticEmitCache,
 }
 
 #[inline]
@@ -239,6 +245,11 @@ impl RayScene {
             workers,
         } = input;
         let use_wind = wind == crate::RayWind::Near;
+        self.prepare_epoch = self.prepare_epoch.wrapping_add(1).max(1);
+        let prep_epoch = self.prepare_epoch;
+        if self.touch_l1.len() != 1024 {
+            self.touch_l1.resize(1024, (0, AssetId::INVALID));
+        }
         let mut requests = wind::Requests::default();
         let mut wind_rows = Vec::new();
         let binding = |item: crate::RenderItem| Surface {
@@ -423,8 +434,18 @@ impl RayScene {
         let wind_bases = blocks.valid_wind(uploaded).filter(|_| use_wind);
         let wind_base = wind_bases.map(|(base, _)| base);
         if let Some((base, previous)) = wind_bases {
-            for p in blocks.pages.iter().filter(|p| p.wind) {
-                let delta = (p.origin - snapshot.camera.world_pos).as_vec3();
+            let cam = snapshot.camera.world_pos;
+            for p in blocks
+                .pages
+                .iter()
+                .chain(&blocks.fast_geo_pages)
+                .filter(|p| p.wind)
+            {
+                let max_d = f64::from(p.radius + wind::OUTER);
+                if (p.center - cam).length_squared() >= max_d * max_d {
+                    continue;
+                }
+                let delta = (p.origin - cam).as_vec3();
                 for r in p.rows.iter().filter(|r| r.wind_offset != u32::MAX) {
                     let pos = glam::Vec3::new(r.model[0][3], r.model[1][3], r.model[2][3]) + delta;
                     requests.observe(
@@ -438,14 +459,18 @@ impl RayScene {
             }
         }
         for page in blocks
-            .pages
-            .iter()
-            .chain(&blocks.prewarm)
-            .flat_map(|p| blocks.sources(p))
+            .all_ray_sources()
+            .chain(blocks.prewarm.iter().flat_map(|p| blocks.sources(p)))
         {
-            self.touched.insert(page.mesh, self.epoch);
-            if !self.bottom.contains_key(&page.mesh) {
-                missing.insert(page.mesh);
+            let id = page.mesh;
+            let idx = ((id.0 as usize) ^ ((id.0 >> 17) as usize)) & 1023;
+            let entry = self.touch_l1[idx];
+            if entry.0 != prep_epoch || entry.1 != id {
+                self.touch_l1[idx] = (prep_epoch, id);
+                self.touched.insert(id, self.epoch);
+                if !self.bottom.contains_key(&id) {
+                    missing.insert(id);
+                }
             }
         }
         if !missing.is_empty() || !classify.is_empty() {
@@ -533,15 +558,17 @@ impl RayScene {
         let static_rows = blocks
             .pages
             .iter()
+            .chain(&blocks.fast_geo_pages)
             .map(|p| p.original_rows as usize)
             .sum::<usize>();
-        let mut instances = Instances::new(
+        self.instances.reset(
             static_placements.len()
                 + placements.len()
                 + animated.len()
                 + static_rows
                 + wind_rows.len(),
         );
+        let instances = &mut self.instances;
         for (id, offset, model, previous, surface) in wind_rows {
             let pose = wind_map.get(&(id, offset));
             self.wind_stats[2] += u32::from(pose.is_some());
@@ -627,7 +654,9 @@ impl RayScene {
             snapshot.camera.world_pos,
             materials,
             workers,
-            &mut instances,
+            prep_epoch,
+            &mut self.static_emit_cache,
+            instances,
             &mut self.wind_stats[2],
         )?;
         let (address, buffer) = instances.upload(d, &mut slot.bindings)?;
@@ -651,7 +680,7 @@ impl RayScene {
                 resident.declare(frame, site)?;
             }
         }
-        let build = RayTopLevel::prepare(d, &mut slot.top, &instances.tlas)?;
+        let build = RayTopLevel::prepare(d, &mut slot.top, instances.tlas_slice())?;
         rdg.add_image_system(
             "MegaGeometryBuildTLAS",
             vec![],

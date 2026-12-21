@@ -45,6 +45,41 @@ pub struct GpuMeshBuffers {
     pub dag_asset_id: Option<u32>,
 }
 
+#[derive(Clone, Copy)]
+struct MeshL1Entry {
+    epoch: u64,
+    id: AssetId,
+    policy: engine_world::ClusterGeometryComponent,
+    info: MeshDrawInfo,
+}
+
+impl Default for MeshL1Entry {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            id: AssetId::INVALID,
+            policy: engine_world::ClusterGeometryComponent::default(),
+            info: MeshDrawInfo {
+                mesh_idx: 0,
+                index_count: 0,
+                index_buffer: BufferHandle::null(),
+                index_type: IndexType::Uint16,
+                dag: None,
+                bvh_depth: 0,
+                revision: 0,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct MatL1Entry {
+    epoch: u64,
+    base: AssetId,
+    slot: u32,
+}
+
+#[derive(Clone, Copy)]
 struct MeshDrawInfo {
     mesh_idx: u32,
     index_buffer: BufferHandle,
@@ -179,14 +214,26 @@ pub struct GpuSceneCache {
     pub draw_batches: Vec<DrawBatch>,
     pub active_instance_count: u32,
     pub static_blocks: crate::StaticBlockStats,
-    /// Confirmed GPU-resident static/HLOD representation page IDs fed back to `World::RepresentationIndex`.
-    pub resident_static_pages: Vec<u32>,
+    /// Bitset tracking previously confirmed GPU-resident HLOD representation pages.
+    pub(crate) resident_page_bits: Vec<bool>,
+    /// Reusable per-frame mark buffer diffed against `resident_page_bits`.
+    pub(crate) resident_page_frame_mark: Vec<bool>,
+    /// Incremental HLOD page IDs that became GPU-resident on this frame.
+    pub resident_static_entered: Vec<u32>,
+    /// Incremental HLOD page IDs that ceased being GPU-resident on this frame.
+    pub resident_static_exited: Vec<u32>,
     pub active_skeletal_foliage_count: u32,
     pub active_light_count: u32,
     pub light_load: [u32; 2],
     pub(crate) candidate_triangles: crate::streaming::TriangleCandidates,
-    /// Hierarchical 8×8×8 spatial hash index maintained incrementally alongside dirty instance patches.
+    /// Hierarchical 8×8×8 spatial hash index populated on demand via `sync_spatial_culling`.
     pub spatial_culling: SpatialHashSceneIndex,
+    /// Per-`sync_instances` monotonic epoch for zero-hash direct-mapped L1 mesh/material caches.
+    sync_epoch: u64,
+    /// Direct-mapped 1024-entry L1 mesh cache avoiding ~15k SipHash lookups/frame across static pages.
+    mesh_l1: Vec<MeshL1Entry>,
+    /// Direct-mapped 512-entry L1 base-material cache avoiding ~15k SipHash lookups/frame.
+    mat_l1: Vec<MatL1Entry>,
 }
 
 impl GpuSceneCache {
@@ -376,12 +423,18 @@ impl GpuSceneCache {
             draw_batches: Vec::new(),
             active_instance_count: 0,
             static_blocks: Default::default(),
-            resident_static_pages: Vec::new(),
+            resident_page_bits: Vec::new(),
+            resident_page_frame_mark: Vec::new(),
+            resident_static_entered: Vec::new(),
+            resident_static_exited: Vec::new(),
             active_skeletal_foliage_count: 0,
             active_light_count: 0,
             light_load: [0; 2],
             candidate_triangles: Default::default(),
             spatial_culling: SpatialHashSceneIndex::default(),
+            sync_epoch: 0,
+            mesh_l1: vec![MeshL1Entry::default(); 1024],
+            mat_l1: vec![MatL1Entry::default(); 512],
         })
     }
 

@@ -157,9 +157,14 @@ pub(super) struct Binding {
 
 /// One binding per TLAS instance. Slot zero contains the row count, so even
 /// an empty world has a valid header. The BDA never escapes the frame.
+/// Storage vectors stay at their high-water length across frames so parallel
+/// static emission writes directly into disjoint slices without OS page faults,
+/// worker Vec allocations, or redundant main-thread zero-fills.
+#[derive(Default)]
 pub(super) struct Instances {
-    pub(super) tlas: Vec<RayInstance>,
-    rows: Vec<Binding>,
+    tlas_buf: Vec<RayInstance>,
+    rows_buf: Vec<Binding>,
+    len: usize,
     // Optional tail of the frame binding buffer. Static pages do not
     // get previous transforms or grow the index column.
     motion: Vec<u32>,
@@ -169,17 +174,42 @@ pub(super) struct Instances {
 }
 impl Instances {
     pub(super) fn new(n: usize) -> Self {
-        let mut rows = Vec::with_capacity(n + 1);
-        rows.push(Binding::zeroed());
-        Self {
-            tlas: Vec::with_capacity(n),
-            rows,
-            motion: Vec::new(),
-            deltas: Vec::new(),
-            needs_coverage: false,
-            fixed_opaque: true,
-        }
+        let mut out = Self::default();
+        out.reset(n);
+        out
     }
+
+    /// Prepare for a new frame while retaining high-water buffer storage.
+    pub(super) fn reset(&mut self, min_cap: usize) {
+        self.len = 0;
+        if self.tlas_buf.capacity() < min_cap {
+            self.tlas_buf.reserve(min_cap - self.tlas_buf.len());
+        }
+        if self.rows_buf.capacity() < min_cap + 1 {
+            self.rows_buf.reserve((min_cap + 1) - self.rows_buf.len());
+        }
+        if self.rows_buf.is_empty() {
+            self.rows_buf.push(Binding::zeroed());
+        } else {
+            self.rows_buf[0] = Binding::zeroed();
+        }
+        self.motion.clear();
+        self.deltas.clear();
+        self.needs_coverage = false;
+        self.fixed_opaque = true;
+    }
+
+    #[inline]
+    pub(super) fn tlas_slice(&self) -> &[RayInstance] {
+        &self.tlas_buf[..self.len]
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn rows_slice(&self) -> &[Binding] {
+        &self.rows_buf[..self.len + 1]
+    }
+
     pub(super) fn emit_animated(
         &mut self,
         model: Mat4,
@@ -191,7 +221,7 @@ impl Instances {
             // The two translations use the *same* current view origin.
             // A camera move must not contribute to the hit's world velocity.
             self.deltas.push(transform(previous - model));
-            self.motion.resize(self.tlas.len(), 0);
+            self.motion.resize(self.len, 0);
             self.motion.push(self.deltas.len() as u32);
         }
         self.emit(model, blas, surface);
@@ -203,59 +233,107 @@ impl Instances {
 
     #[inline]
     pub(super) fn emit_raw(&mut self, xform: [f32; 12], blas: Blas, surface: Surface) {
-        let index = self.tlas.len() as u32;
+        let idx = self.len;
         let mask = 2 | u32::from(surface.casts);
         self.needs_coverage |= surface.material.cutout && surface.casts;
         self.fixed_opaque &= !surface.material.cutout && !surface.material.interpreted;
-        self.tlas.push(RayInstance {
+        let inst = RayInstance {
             transform: xform,
-            id_and_mask: index | (mask << 24),
+            id_and_mask: (idx as u32) | (mask << 24),
             flags: if surface.material.cutout {
                 GeometryInstanceFlags::FORCE_NO_OPAQUE.as_raw() << 24
             } else {
                 0
             },
             blas: blas.address,
-        });
-        self.rows.push(Binding {
+        };
+        let bind = Binding {
             batch: blas.data,
             material: surface.material.slot,
             tint: surface.tint,
-        });
+        };
+        if idx < self.tlas_buf.len() {
+            self.tlas_buf[idx] = inst;
+        } else {
+            self.tlas_buf.push(inst);
+        }
+        let row_idx = idx + 1;
+        if row_idx < self.rows_buf.len() {
+            self.rows_buf[row_idx] = bind;
+        } else {
+            self.rows_buf.push(bind);
+        }
+        self.len = idx + 1;
     }
 
-    /// Append a pre-built chunk of static instances produced in parallel by worker threads.
-    /// Each incoming `RayInstance` must store `(mask << 24)` in `id_and_mask` (with low 24 bits zero).
-    pub(super) fn extend_static_chunk(
+    /// Reserve `extra` contiguous output slots at the tail of `tlas_buf` and `rows_buf` without
+    /// zero-filling previously allocated high-water elements, returning `(base_idx, tlas_out, rows_out)`.
+    pub(super) fn reserve_static_tail(
         &mut self,
-        mut tlas_chunk: Vec<RayInstance>,
-        rows_chunk: Vec<Binding>,
-        needs_coverage: bool,
-        fixed_opaque: bool,
-    ) {
-        let base = self.tlas.len() as u32;
-        for (i, inst) in tlas_chunk.iter_mut().enumerate() {
-            inst.id_and_mask |= base + i as u32;
+        extra: usize,
+    ) -> (usize, &mut [RayInstance], &mut [Binding]) {
+        let base = self.len;
+        let end = base + extra;
+        if self.tlas_buf.len() < end {
+            self.tlas_buf.resize(end, RayInstance::zeroed());
         }
-        self.needs_coverage |= needs_coverage;
-        self.fixed_opaque &= fixed_opaque;
-        self.tlas.extend(tlas_chunk);
-        self.rows.extend(rows_chunk);
+        if self.rows_buf.len() < end + 1 {
+            self.rows_buf.resize(end + 1, Binding::zeroed());
+        }
+        (
+            base,
+            &mut self.tlas_buf[base..end],
+            &mut self.rows_buf[base + 1..end + 1],
+        )
     }
+
+    /// Finalize parallel writes into the reserved static tail. When every chunk wrote its full
+    /// slot count (zero degenerate transforms), this is O(1) with zero copies. If any chunk
+    /// skipped degenerate rows, compacts in-place and renumbers `id_and_mask`.
+    pub(super) fn commit_static_tail(
+        &mut self,
+        base: usize,
+        chunks: &[(usize, usize, bool, bool)],
+    ) {
+        let mut cursor = 0usize;
+        let mut needs_renumber = false;
+        for &(start_rel, written, cov, fixed) in chunks {
+            self.needs_coverage |= cov;
+            self.fixed_opaque &= fixed;
+            if start_rel != cursor {
+                needs_renumber = true;
+                if written > 0 {
+                    self.tlas_buf
+                        .copy_within(base + start_rel..base + start_rel + written, base + cursor);
+                    self.rows_buf.copy_within(
+                        base + 1 + start_rel..base + 1 + start_rel + written,
+                        base + 1 + cursor,
+                    );
+                }
+            }
+            cursor += written;
+        }
+        if needs_renumber {
+            for i in 0..cursor {
+                let slot = base + i;
+                let mask_hi = self.tlas_buf[slot].id_and_mask & 0xff00_0000;
+                self.tlas_buf[slot].id_and_mask = (slot as u32) | mask_hi;
+            }
+        }
+        self.len = base + cursor;
+    }
+
     pub(super) fn upload(
         &mut self,
         d: &Arc<VulkanDevice>,
         dst: &mut Option<GpuBuffer>,
     ) -> Result<(u64, BufferHandle)> {
-        anyhow::ensure!(
-            self.tlas.len() <= 1 << 24,
-            "TLAS surface index exceeds 24 bits"
-        );
+        anyhow::ensure!(self.len <= 1 << 24, "TLAS surface index exceeds 24 bits");
         // [header, bindings, optional 1-based motion indices, affine deltas].
         // Align the three float4 rows in each delta for device access.
         self.motion.resize(self.motion.len().next_multiple_of(4), 0);
-        self.rows[0].batch = self.tlas.len() as u64 | ((self.motion.len() as u64) << 32);
-        let bytes = bytemuck::cast_slice(&self.rows);
+        self.rows_buf[0].batch = self.len as u64 | ((self.motion.len() as u64) << 32);
+        let bytes = bytemuck::cast_slice(&self.rows_buf[..self.len + 1]);
         let motion = bytemuck::cast_slice::<_, u8>(&self.motion);
         let deltas = bytemuck::cast_slice::<_, u8>(&self.deltas);
         let size = (bytes.len() + motion.len() + deltas.len()) as u64;
@@ -361,9 +439,86 @@ mod tests {
             );
         }
         assert!(instances.needs_coverage);
-        assert_eq!(instances.tlas[0].id_and_mask, 0x02000000);
-        assert_eq!(instances.tlas[1].id_and_mask, 0x03000001);
-        assert_eq!(instances.rows[1].batch, instances.rows[2].batch);
-        assert_ne!(instances.rows[1].material, instances.rows[2].material);
+        assert_eq!(instances.tlas_slice()[0].id_and_mask, 0x02000000);
+        assert_eq!(instances.tlas_slice()[1].id_and_mask, 0x03000001);
+        assert_eq!(
+            instances.rows_slice()[1].batch,
+            instances.rows_slice()[2].batch
+        );
+        assert_ne!(
+            instances.rows_slice()[1].material,
+            instances.rows_slice()[2].material
+        );
+    }
+
+    #[test]
+    fn persistent_static_tail_fast_path_and_compaction_preserve_indices() {
+        let mut instances = Instances::default();
+        let b = Blas {
+            address: 100,
+            data: 200,
+        };
+        let opaque = Surface {
+            material: RayMaterial {
+                slot: 3,
+                cutout: false,
+                interpreted: false,
+            },
+            tint: 7,
+            casts: true,
+        };
+        // Frame 1: 1 dynamic + 4 static written cleanly (zero-copy O(1) commit).
+        instances.reset(5);
+        instances.emit(Mat4::IDENTITY, b, opaque);
+        let (base, tlas, rows) = instances.reserve_static_tail(4);
+        assert_eq!(base, 1);
+        for i in 0..4 {
+            tlas[i] = RayInstance {
+                transform: [1., 0., 0., i as f32, 0., 1., 0., 0., 0., 0., 1., 0.],
+                id_and_mask: ((base + i) as u32) | (3u32 << 24),
+                flags: 0,
+                blas: b.address + i as u64,
+            };
+            rows[i] = Binding {
+                batch: b.data,
+                material: 10 + i as u32,
+                tint: i as u32,
+            };
+        }
+        instances.commit_static_tail(base, &[(0, 2, false, true), (2, 2, false, true)]);
+        assert_eq!(instances.tlas_slice().len(), 5);
+        for i in 0..5 {
+            assert_eq!(
+                instances.tlas_slice()[i].id_and_mask & 0x00ff_ffff,
+                i as u32
+            );
+        }
+
+        // Frame 2: reuse high-water buffer with a gap (chunk 0 skipped 1 degenerate row).
+        instances.reset(5);
+        instances.emit(Mat4::IDENTITY, b, opaque);
+        let (base2, tlas2, rows2) = instances.reserve_static_tail(4);
+        assert_eq!(base2, 1);
+        // Chunk 0 writes only slot 0 (1 of 2), Chunk 1 writes slots 2..4 (2 of 2).
+        tlas2[0].id_and_mask = 1 | (3u32 << 24);
+        tlas2[0].blas = 10;
+        rows2[0].material = 10;
+        tlas2[2].id_and_mask = 3 | (2u32 << 24);
+        tlas2[2].blas = 20;
+        rows2[2].material = 20;
+        tlas2[3].id_and_mask = 4 | (3u32 << 24);
+        tlas2[3].blas = 30;
+        rows2[3].material = 30;
+        instances.commit_static_tail(base2, &[(0, 1, false, true), (2, 2, true, false)]);
+        assert_eq!(instances.tlas_slice().len(), 4);
+        assert!(instances.needs_coverage);
+        assert!(!instances.fixed_opaque);
+        assert_eq!(instances.tlas_slice()[1].blas, 10);
+        assert_eq!(instances.tlas_slice()[2].blas, 20);
+        assert_eq!(instances.tlas_slice()[2].id_and_mask, 2 | (2u32 << 24));
+        assert_eq!(instances.tlas_slice()[3].blas, 30);
+        assert_eq!(instances.tlas_slice()[3].id_and_mask, 3 | (3u32 << 24));
+        assert_eq!(instances.rows_slice()[3].material, 20);
+        assert_eq!(instances.rows_slice()[4].material, 30);
     }
 }

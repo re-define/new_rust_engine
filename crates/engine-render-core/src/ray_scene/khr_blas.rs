@@ -344,7 +344,7 @@ impl RayScene {
         }
 
         let blocks = &snapshot.scene.static_frame;
-        for page in blocks.pages.iter().flat_map(|p| blocks.sources(p)) {
+        for page in blocks.all_ray_sources() {
             let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(page.mesh)) else {
                 continue;
             };
@@ -392,7 +392,7 @@ impl RayScene {
             frame.buffer(buffer, site, false)?;
             self.khr_pool.declare(frame, site)?;
         }
-        let build = RayTopLevel::prepare(d, &mut slot.top, &instances.tlas)?;
+        let build = RayTopLevel::prepare(d, &mut slot.top, instances.tlas_slice())?;
         rdg.add_image_system(
             "RaySceneBuildKhrTLAS",
             vec![],

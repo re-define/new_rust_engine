@@ -25,6 +25,11 @@ use std::{
     sync::Arc,
 };
 
+/// High bit set on `StaticPage::id` for zero-entity `FastGeoStaticCluster` pages so they
+/// share the persistent GPU `Blocks` slot allocator and parallel `RayScene` static emitter
+/// without colliding with `StaticScene` HLOD page directory indices.
+pub const FAST_GEO_PAGE_BIT: u32 = 1 << 31;
+
 /// Transform and sphere relative to the block origin. Assets, draw flags,
 /// shadow policy, and spatial ownership are stored once on the block.
 #[derive(Clone, Copy, Debug, Pod, Zeroable, serde::Serialize, serde::Deserialize)]
@@ -46,7 +51,7 @@ impl StaticRow {
     pub fn center(&self) -> Vec3 {
         Vec3::from_slice(&self.bounds)
     }
-    fn from_model(model: Mat4, mesh: &MeshAsset, floor: f32, wind_offset: u32) -> Self {
+    pub(crate) fn from_model(model: Mat4, mesh: &MeshAsset, floor: f32, wind_offset: u32) -> Self {
         let center = model.transform_point3(Vec3::from_array(mesh.bounds_center));
         let radius = (max_scale(model) * mesh.bounds_radius).max(floor);
         Self {
@@ -57,7 +62,7 @@ impl StaticRow {
         }
     }
 }
-fn max_scale(m: Mat4) -> f32 {
+pub(crate) fn max_scale(m: Mat4) -> f32 {
     m.x_axis
         .length_squared()
         .max(m.y_axis.length_squared())
@@ -92,6 +97,10 @@ pub struct StaticPage {
 impl StaticPage {
     pub fn is_aggregate(&self) -> bool {
         !self.sources.is_empty()
+    }
+    #[inline]
+    pub fn is_fast_geo(&self) -> bool {
+        (self.id & FAST_GEO_PAGE_BIT) != 0
     }
 }
 
@@ -128,7 +137,11 @@ pub struct StaticFrame {
     /// pass can resolve an aggregate to its original placements without a
     /// second per-frame copy of the instance stream.
     directory: Arc<[Arc<StaticPage>]>,
+    /// Distant HLOD / representation static pages (indexed by `Handoffs` and `RepresentationIndex`).
     pub pages: Vec<Arc<StaticPage>>,
+    /// Zero-entity `FastGeoStaticCluster` pages sharing the persistent GPU `Blocks` slot allocator
+    /// and multi-threaded `RayScene` static emitter (`page.id & FAST_GEO_PAGE_BIT != 0`).
+    pub fast_geo_pages: Vec<Arc<StaticPage>>,
     pub prewarm: Vec<Arc<StaticPage>>,
     /// Per-prewarm-page UE 5.10 screen-pixel & VT mip sizing `(screen_pixels, vt_requested_pixels)`.
     pub prewarm_sizing: Vec<(f32, f32)>,
@@ -162,6 +175,15 @@ impl StaticFrame {
             std::slice::from_ref(&page.id)
         };
         ids.iter().map(|&id| self.directory[id as usize].as_ref())
+    }
+
+    /// All canonical static ray-tracing source pages: resolved HLOD originals plus all mounted
+    /// `FastGeoStaticCluster` pages.
+    pub(crate) fn all_ray_sources(&self) -> impl Iterator<Item = &StaticPage> {
+        self.pages
+            .iter()
+            .flat_map(|p| self.sources(p))
+            .chain(self.fast_geo_pages.iter().map(|p| p.as_ref()))
     }
 
     pub(crate) fn snapshot(world: &World, base: Option<u32>, prev: Option<u32>) -> Self {
@@ -203,6 +225,7 @@ impl StaticFrame {
             directory: Arc::clone(&scene.pages),
             row_count: pages.iter().map(|p| p.rows.len()).sum(),
             pages,
+            fast_geo_pages: Vec::new(),
             prewarm,
             prewarm_sizing,
             overlap: None,

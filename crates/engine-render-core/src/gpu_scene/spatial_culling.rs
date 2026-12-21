@@ -258,7 +258,9 @@ pub struct SpatialHashSceneIndex {
     free_chunks: Vec<u32>,
     cell_chunks: HashMap<SpatialCellCoord, Vec<u32>>,
     blocks: HashMap<SpatialCellCoord, SpatialBlock>,
-    instances: HashMap<u32, InstanceRecord>,
+    /// Flat slot-indexed table (`slot -> InstanceRecord`) avoiding SipHash lookups in `upsert`/`remove`.
+    instances: Vec<Option<InstanceRecord>>,
+    instance_count: usize,
 }
 
 impl Default for SpatialHashSceneIndex {
@@ -275,7 +277,8 @@ impl SpatialHashSceneIndex {
             free_chunks: Vec::new(),
             cell_chunks: HashMap::new(),
             blocks: HashMap::new(),
-            instances: HashMap::new(),
+            instances: Vec::new(),
+            instance_count: 0,
         }
     }
 
@@ -285,6 +288,7 @@ impl SpatialHashSceneIndex {
         self.cell_chunks.clear();
         self.blocks.clear();
         self.instances.clear();
+        self.instance_count = 0;
     }
 
     /// Incrementally insert or update an instance's bounding sphere.
@@ -298,7 +302,8 @@ impl SpatialHashSceneIndex {
         let inst_min = center - Vec3::splat(r);
         let inst_max = center + Vec3::splat(r);
 
-        if let Some(rec) = self.instances.get_mut(&instance_id) {
+        let slot = instance_id as usize;
+        if let Some(Some(rec)) = self.instances.get_mut(slot) {
             if rec.cell == cell {
                 rec.center = center;
                 rec.radius = r;
@@ -316,6 +321,8 @@ impl SpatialHashSceneIndex {
             // Moved across spatial cell or scale level: remove from old chunk first.
             let old = *rec;
             self.remove_from_chunk(instance_id, old.cell, old.chunk_id);
+        } else {
+            self.instance_count += 1;
         }
 
         let chunk_id = self.acquire_chunk_for_cell(cell);
@@ -343,21 +350,25 @@ impl SpatialHashSceneIndex {
             block.chunk_ids.push(chunk_id);
         }
 
-        self.instances.insert(
-            instance_id,
-            InstanceRecord {
-                cell,
-                chunk_id,
-                center,
-                radius: r,
-            },
-        );
+        if slot >= self.instances.len() {
+            self.instances.resize(slot + 1, None);
+        }
+        self.instances[slot] = Some(InstanceRecord {
+            cell,
+            chunk_id,
+            center,
+            radius: r,
+        });
     }
 
     pub fn remove(&mut self, instance_id: u32) -> bool {
-        let Some(rec) = self.instances.remove(&instance_id) else {
+        let Some(entry) = self.instances.get_mut(instance_id as usize) else {
             return false;
         };
+        let Some(rec) = entry.take() else {
+            return false;
+        };
+        self.instance_count -= 1;
         self.remove_from_chunk(instance_id, rec.cell, rec.chunk_id);
         true
     }
@@ -501,7 +512,7 @@ impl SpatialHashSceneIndex {
             }
         }
         SpatialCullingStats {
-            total_instances: self.instances.len(),
+            total_instances: self.instance_count,
             active_chunks,
             active_blocks: self.blocks.len(),
             max_level,
