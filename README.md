@@ -4,7 +4,7 @@
 
 ![Afterlight 潮汐港街景 — Vulkan 1.3 实时渲染实拍](captures/afterlight/market.png)
 
-[文档总导航](docs/README.md) · [引擎全景架构与帧流水线](docs/architecture.md) · [全部 26 个模块总索引](docs/modules.md) · [模块依赖边界与 CI 守卫](docs/module-boundaries.md) · [基础设施与并发原语](docs/infrastructure.md) · [UE6 源码审计与路线图](docs/ue6-audit/README.md) · [光照原理文档集](docs/lighting/README.md) · [开发与贡献指南](CONTRIBUTING.md)
+[文档总导航](docs/README.md) · [引擎全景架构与帧流水线](docs/architecture.md) · [全部 26 个模块总索引](docs/modules.md) · [模块依赖边界与 CI 守卫](docs/module-boundaries.md) · [基础设施与并发原语](docs/infrastructure.md) · [UE6 文档中心（29 模块）](docs/ue6-audit/README.md) · [光照原理文档集](docs/lighting/README.md) · [开发与贡献指南](CONTRIBUTING.md)
 
 | Afterlight · 龙门天台 | Afterlight · 汐见食堂 | Kovir · 松林马道 | Kovir · 峡湾港镇 |
 | :---: | :---: | :---: | :---: |
@@ -60,7 +60,7 @@ flowchart TB
 | **Layer 4 · 编排与 UI**（2） | [engine-runtime](docs/modules/engine-runtime.md)、[engine-ui](docs/modules/engine-ui.md) | 25 节点声明式 `WorldSystemGraph` + `WaveCost` 自适应并行准入、四级滞回活动集、屏幕高度迟滞降频、`PosePublication` 休眠调色板复用、帧 $N-1$ 根一致性 `PhysicalPose`；非阻塞 `gpui 0.2.2` 主线程窗口、Win32 `WS_POPUP` 零抢焦视口宿主、5 大检视面板（Chunks / Controls / Look-Dev / GPU / Timeline）与开放 `StudioPanel` 插件口。 |
 | **Layer 5 · 场景与宿主**（3） | [scene-afterlight](docs/modules/scene-afterlight.md)、[scene-kovir](docs/modules/scene-kovir.md)、[citadel-studio](docs/modules/citadel-studio.md) | 赛博港湾城市场景 `Afterlight` 与北欧峡湾自然场景 `Kovir`；唯一顶层总装二进制 `citadel-studio`（交互 Studio、基准测试、静帧、三帧反转闪烁审计、OpenH264 MP4 录制、全系统图 HTML、离线 `.ndag`/`.vtex`/`.wcell` 烘焙）。 |
 
-> 完整模块文档索引见 [docs/modules.md](docs/modules.md)。
+> 完整本引擎 26 模块文档索引见 [docs/modules.md](docs/modules.md)；对标的 Unreal Engine 5.10 / 6.0 源码全景与 29 模块独立手册见 [UE6 文档中心](docs/ue6-audit/README.md)（[全景架构](docs/ue6-audit/architecture.md) · [29 模块索引](docs/ue6-audit/modules.md) · [模块边界](docs/ue6-audit/module-boundaries.md) · [全 26 模块差距路线图](docs/ue6-audit/05-engine-gap-analysis-and-roadmap.md)）。
 
 ---
 

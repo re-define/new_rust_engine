@@ -1,8 +1,22 @@
 # 01. Core 并发与内存基座、StateStream、世界流送、Mass 人群与 PCG 源码深度审计
 
-[总览](README.md) · [02 物理/Mover/UAF](02-physics-mover-uaf.md) · [03 几何/材质/阴影/RHI](03-geometry-material-shadow-rhi.md) · [04 UE6 光照/后处理](04-lighting-lumen-lumenpt-megalights-post.md) · [05 25模块改进方案](05-engine-gap-analysis-and-roadmap.md)
+[UE6 文档中心](README.md) · [全景架构](architecture.md) · [29 模块索引](modules.md) · [模块边界](module-boundaries.md) · [02 物理/Mover/UAF](02-physics-mover-uaf.md) · [03 几何/材质/阴影/RHI](03-geometry-material-shadow-rhi.md) · [04 UE6 光照/后处理](04-lighting-lumen-lumenpt-megalights-post.md) · [05 26模块改进方案](05-engine-gap-analysis-and-roadmap.md) · [06 《巫师 4》演示蓝图](06-witcher4-demo-feasibility-and-scene-plan.md)
 
 > **源码审计基线**：本文全部路径相对于本地只读仓库 `D:\resource\code\UnrealEngine\`（`UE 5.10.0`，分支 `UE5`，提交 `e9e1a53c0`）。文中所有类/结构体名、常量、位域宽度、数学公式与同步边界均经源码逐行核实。
+
+> **按模块独立深读入口（9 篇独立手册）**：本篇专题涵盖的 9 大核心模块均已拆分为包含文件树、位布局、数学推导、运行流、`.Build.cs` 依赖边界与 CVar 索引的独立深度手册：
+
+| 模块独立手册 | 核心覆盖范围 |
+| :--- | :--- |
+| [`Core` Concurrency & Memory](./modules/core-concurrency-memory.md) | `LowLevelTasks` 工作窃取调度器、`FWaitingQueue`、`UE::Tasks::FPipe`、LWC 坐标桥与 `FMallocBinned3` |
+| [`AutoRTFM`](./modules/autortfm.md) | 编译器协同软件事务内存（STM）、开放/封闭事务嵌套、事务锁与无损原子回滚 |
+| [`CoreUObject`](./modules/coreuobject-reflection.md) | 反射元数据、分块对象池、增量可达性 GC 与 ZenLoader / IoStore 异步加载 |
+| [`StateStream`](./modules/statestream.md) | 无锁跨线程状态流、`FPow2ChunkedArray`、CoW `FTick` 快照与时间连续插值复制 |
+| [`WorldPartition` & `HLOD`](./modules/world-partition-hlod.md) | 开放世界空间分块、异步流送决策与 5 帧 Nanite/VT 资源预热交接 |
+| [`FastGeoStreaming`](./modules/fastgeo-streaming.md) | 零 `UActorComponent` 静态几何容器与异步直写 `FScene` / Chaos 管线 |
+| [`MassEntity` & `MassLOD`](./modules/mass-entity-lod.md) | 128 KiB SoA 分块 ECS 内核、冲突着色调度与 250 桶变帧率 LOD |
+| [`MassCrowd`、`ZoneGraph` & `SmartObjects`](./modules/mass-crowd-zonegraph.md) | 力驱动 CPA 预测避让、贝塞尔/Dubins 车道图与交互槽位占座 |
+| [`PCG`、`PCGCompute`、`PCGFastGeoInterop` & `PCGBiomeCore`](./modules/pcg.md) | 分层时间片程序化图、GPU 计算核与零 UObject 直写 GPUScene |
 
 ---
 

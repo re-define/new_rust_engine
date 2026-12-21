@@ -1,10 +1,20 @@
-[总览](README.md) · [01 Core/World/Mass/PCG](01-core-world-streaming-crowd.md) · [02 物理/Mover/UAF](02-physics-mover-uaf.md) · [03 几何/材质/阴影/RHI](03-geometry-material-shadow-rhi.md) · [05 25模块改进方案](05-engine-gap-analysis-and-roadmap.md)
-
 # 04. 光照、Lumen / LumenPT、MegaLights、体积材质与后处理深度审计（UE 6.0 vs UE 5.10）
+
+[UE6 文档中心](README.md) · [全景架构](architecture.md) · [29 模块索引](modules.md) · [模块边界](module-boundaries.md) · [01 Core/World/Mass/PCG](01-core-world-streaming-crowd.md) · [02 物理/Mover/UAF](02-physics-mover-uaf.md) · [03 几何/材质/阴影/RHI](03-geometry-material-shadow-rhi.md) · [05 26模块改进方案](05-engine-gap-analysis-and-roadmap.md) · [06 《巫师 4》演示蓝图](06-witcher4-demo-feasibility-and-scene-plan.md)
 
 > **源码核实基线（只读参考）**
 > - **`[UE6]`**：`D:\resource\code\UnrealEngine-ue6-main`（`Engine/Build/Build.version`：**6.0.0**，分支 `UE6` — 包含聚焦演进的光照核心子树 `Renderer/Private/{Lumen, LumenPT, MegaLights}` 及配套 `Engine/Shaders/Private/{Lumen, LumenPT, MegaLights}`）。
 > - **`[UE5.10]`**：`D:\resource\code\UnrealEngine`（`Engine/Build/Build.version`：**5.10.0**，分支 `UE5` — 完整延迟渲染器，含 `Lumen`、`LumenPT`、`MegaLights`、`StochasticLighting`、`RayTracing`、`SkyAtmosphere`、`VolumetricFog`、`VolumetricCloud`、`HairStrands`、`SingleLayerWater`、`PostProcess`/TSR）。
+
+> **按模块独立深读入口（5 篇独立手册）**：本篇专题涵盖的 5 大 UE 6.0 / 5.10 光照、参与介质与后处理子系统均已拆分为包含文件树、位布局、数学推导、运行流、`.Build.cs` 依赖边界与 CVar 索引的独立深度手册：
+
+| 模块独立手册 | 核心覆盖范围 |
+| :--- | :--- |
+| [`LumenPT`](./modules/lumen-pt.md) | UE 6.0 硬件路径追踪光照管线、跨厂商 SER 与 `LumenPTWorldCache` |
+| [`Lumen`](./modules/lumen.md) | UE 6.0 混合全局光照、ScreenProbe、RadianceCache 与解耦 `LumenWorldCache` |
+| [`MegaLights`](./modules/megalights.md) | UE 6.0 随机多光源直接光照、Bloom 历史引导、分层 WRS 与时空降噪 |
+| [`SkyAtmosphere`、`VolumetricFog`、`VolumetricCloud`、`HairStrands` & `SingleLayerWater`](./modules/atmosphere-volumetrics-hair-water.md) | 物理大气、参与介质、Marschner 发丝毛发与单层水体管线 |
+| [`PostProcess`](./modules/postprocess-tsr-aces2.md) | TSR 11 阶段时域超分、直方图/双边网格曝光、Bloom 与 ACES 2.0 色彩管线 |
 
 ---
 

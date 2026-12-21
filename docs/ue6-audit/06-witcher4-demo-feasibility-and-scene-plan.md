@@ -1,8 +1,8 @@
 # 06 · 《巫师 4》UE 5.6 技术演示还原可行性、硬缺口清单与 Kovir Blender 场景蓝图
 
-[总览](README.md) · [01 Core/流送/人群](01-core-world-streaming-crowd.md) · [02 物理/Mover/UAF](02-physics-mover-uaf.md) · [03 几何/材质/VSM/RHI](03-geometry-material-shadow-rhi.md) · [04 光照/Lumen/后处理](04-lighting-lumen-lumenpt-megalights-post.md) · [05 25模块改进方案](05-engine-gap-analysis-and-roadmap.md)
+[UE6 文档中心](README.md) · [全景架构](architecture.md) · [29 模块索引](modules.md) · [模块边界](module-boundaries.md) · [01 Core/流送/人群](01-core-world-streaming-crowd.md) · [02 物理/Mover/UAF](02-physics-mover-uaf.md) · [03 几何/材质/VSM/RHI](03-geometry-material-shadow-rhi.md) · [04 光照/Lumen/后处理](04-lighting-lumen-lumenpt-megalights-post.md) · [05 26模块改进方案](05-engine-gap-analysis-and-roadmap.md)
 
-> **评估基线说明**：本文以 2025 State of Unreal 公开展示的 **《巫师 4》（The Witcher 4）Unreal Engine 5.6 技术演示**（Kovir 松林山谷 + Valdrest 北欧渔港集市，目标 Base PS5 60 FPS + 硬件光追）为标杆，逐项核验本仓库 **New Rust Engine（Rust 2024 + Vulkan 1.3，25 个工作区 Crate）** 与 **Blender 5.3.1** 管线的**真实代码现状**（含 `crates/engine-*`、`crates/render-*`、`shaders/*.slang`、`scenes/afterlight/` 及本机 Ryzen 7 9700X + RTX 5070 实测数据），诚实界定“今天就能直接跑出的效果”与“逼近官方演示必须补齐的硬缺口”，并落出一份**零核心侵入、立即开工**的 `scenes/kovir`（`scene-kovir`）完整施工蓝图。
+> **评估基线说明**：本文以 2025 State of Unreal 公开展示的 **《巫师 4》（The Witcher 4）Unreal Engine 5.6 技术演示**（Kovir 松林山谷 + Valdrest 北欧渔港集市，目标 Base PS5 60 FPS + 硬件光追）为标杆，逐项核验本仓库 **New Rust Engine（Rust 2024 + Vulkan 1.3，26 个工作区 Crate）** 与 **Blender 5.3.1** 管线的**真实代码现状**（含 `crates/engine-*`、`crates/render-*`、`shaders/*.slang`、`scenes/afterlight/` 及本机 Ryzen 7 9700X + RTX 5070 实测数据），诚实界定“今天就能直接跑出的效果”与“逼近官方演示必须补齐的硬缺口”，并落出一份**零核心侵入、立即开工**的 `scenes/kovir`（`scene-kovir`）完整施工蓝图。
 
 ---
 
@@ -120,7 +120,7 @@ flowchart TB
 - **硬局限**：缺乏跨两个独立实体的实时耦合求解岛（`InteractionIsland`）——因此现阶段无法复现“Ciri 独立奔跑 → 动态跨上独立战马 Kelpie → 实时抓握动态缰绳”；缺少 DQS 双四元数蒙皮、8–16 权重高精蒙皮、`MLDeformer` 肌肉级皮肤滑动以及 `RigLogic` 面部表情驱动。
 
 #### 维度 4：布料与毛发（当前最大硬缺口）
-- **源码实证**：全局审计 25 个 Crate，确认不存在任何布料动力学或毛发纤丝着色模块。`crates/engine-physics/src/rapier_backend.rs` 基于 `rapier3d 0.22`，仅支持刚体、冲量/多体关节、触发区与速度阈值 CCD（$>8\text{ m/s}$ 启用）。
+- **源码实证**：全局审计 26 个 Crate，确认不存在任何布料动力学或毛发纤丝着色模块。`crates/engine-physics/src/rapier_backend.rs` 基于 `rapier3d 0.22`，仅支持刚体、冲量/多体关节、触发区与速度阈值 CCD（$>8\text{ m/s}$ 启用）。
 - **硬局限**：披风、风帆、集市挂旗与布篷若不做额外骨骼链动画就会僵硬静止；人发、马鬃、狼皮领围在近景特写下无法展现纤丝透光（Marschner $TT$ 透射与 $TRT$ 二次高光）。
 
 #### 维度 5：大规模集市人群与互动（吞吐充足，智能与物理联动不足）

@@ -1,8 +1,21 @@
 # 03 · Unreal Engine 5.10 几何、材质、虚拟纹理、虚拟阴影、RDG 与 VulkanRHI 源码审计
 
-[总览](README.md) · [01 Core/World/Mass/PCG](01-core-world-streaming-crowd.md) · [02 物理/Mover/UAF](02-physics-mover-uaf.md) · [04 UE6 光照/后处理](04-lighting-lumen-lumenpt-megalights-post.md) · [05 25模块改进方案](05-engine-gap-analysis-and-roadmap.md)
+[UE6 文档中心](README.md) · [全景架构](architecture.md) · [29 模块索引](modules.md) · [模块边界](module-boundaries.md) · [01 Core/World/Mass/PCG](01-core-world-streaming-crowd.md) · [02 物理/Mover/UAF](02-physics-mover-uaf.md) · [04 UE6 光照/后处理](04-lighting-lumen-lumenpt-megalights-post.md) · [05 26模块改进方案](05-engine-gap-analysis-and-roadmap.md) · [06 《巫师 4》演示蓝图](06-witcher4-demo-feasibility-and-scene-plan.md)
 
 > **源码基线**：`[UE5.10]` `D:\resource\code\UnrealEngine`（提交 `e9e1a53c0`）。本文全部文件路径相对于 `D:\resource\code\UnrealEngine\`，所有 C++/HLSL 符号、位域布局、常量与数学公式均已直接对照源码核验。
+
+> **按模块独立深读入口（8 篇独立手册）**：本篇专题涵盖的 8 大底层硬件抽象、渲染图与几何/材质/阴影子系统均已拆分为包含文件树、位布局、数学推导、运行流、`.Build.cs` 依赖边界与 CVar 索引的独立深度手册：
+
+| 模块独立手册 | 核心覆盖范围 |
+| :--- | :--- |
+| [`RHI` / `RHICore` & Shader Specialization](./modules/rhi-core.md) | 硬件抽象契约、并行命令翻译与着色器特化体系 |
+| [`VulkanRHI`](./modules/vulkan-rhi.md) | 现代 Vulkan 1.3+ Bindless、Sync2 屏障折叠、Timeline 多队列与硬件光追后端 |
+| [`RenderCore` & `FRDGBuilder`](./modules/rendercore-rdg.md) | 声明式渲染依赖图、自动异步计算调度、瞬态显存别名与并行录制 |
+| [`GPUScene`, `SceneCulling` & UE 6.0 `ISceneExtension`](./modules/gpuscene-sceneculling.md) | GPU 驱动场景表、空间哈希粗剔除与模块化渲染器架构 |
+| [`Nanite`](./modules/nanite.md) | 虚拟化微多边形、Cluster DAG、Assemblies、4×4×4 体素/SGGX 与异构微几何全链路 |
+| [`Substrate`](./modules/substrate.md) | 基于物理的分层材质代数、能量守恒透射与自适应 GBuffer 框架 |
+| [`Virtual Texturing`](./modules/virtual-texturing.md) | 流送与运行时虚拟纹理全链路（SVT / RVT / AVT）与 GPU 反馈页表 |
+| [`Virtual Shadow Maps`](./modules/virtual-shadow-maps.md) | 16K 虚拟阴影、静动页分离缓存与 SMRT / Wave-Uniform 单页 PCSS |
 
 本文系统剖析 Unreal Engine 5.10 渲染主干中承上启下的五大核心子系统——**Nanite 虚拟几何**（含 `GPUScene` 与 `SceneCulling`）、**Substrate 物理分层材质**、**Virtual Texturing（RVT/SVT）**、**Virtual Shadow Maps（VSM）**，以及底层调度与硬件抽象层 **RenderCore RDG** 与 **VulkanRHI**。每个子系统均按 **模块作用与定位 → 核心数据结构与位布局 → 具体算法、数学公式与原理解析 → 上下游交互与跨线程/队列同步边界** 四维展开，最后以单帧端到端数据契约图贯通全链路。
 

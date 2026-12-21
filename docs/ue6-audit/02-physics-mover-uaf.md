@@ -1,8 +1,20 @@
 # Unreal Engine 5.10 深度源码审计（二）：Chaos 物理、布料/软体、Mover 2.0 与 UAF 动画体系
 
-[总览](README.md) · [01 Core/World/Mass/PCG](01-core-world-streaming-crowd.md) · [03 几何/材质/阴影/RHI](03-geometry-material-shadow-rhi.md) · [04 UE6 光照/后处理](04-lighting-lumen-lumenpt-megalights-post.md) · [05 25模块改进方案](05-engine-gap-analysis-and-roadmap.md)
+[UE6 文档中心](README.md) · [全景架构](architecture.md) · [29 模块索引](modules.md) · [模块边界](module-boundaries.md) · [01 Core/World/Mass/PCG](01-core-world-streaming-crowd.md) · [03 几何/材质/阴影/RHI](03-geometry-material-shadow-rhi.md) · [04 UE6 光照/后处理](04-lighting-lumen-lumenpt-megalights-post.md) · [05 26模块改进方案](05-engine-gap-analysis-and-roadmap.md) · [06 《巫师 4》演示蓝图](06-witcher4-demo-feasibility-and-scene-plan.md)
 
 > **源码基线**：本文所有类/结构体名、位布局、默认常量、数学推导与跨线程同步边界均严格核实自本机 Unreal Engine 5.10 只读源码树（`D:\resource\code\UnrealEngine\Engine\...`，提交基线 `e9e1a53c0`）。文中相对路径均以 `Engine/` 为根。
+
+> **按模块独立深读入口（7 篇独立手册）**：本篇专题涵盖的 7 大物理、角色移动与动画子系统均已拆分为包含文件树、位布局、数学推导、运行流、`.Build.cs` 依赖边界与 CVar 索引的独立深度手册：
+
+| 模块独立手册 | 核心覆盖范围 |
+| :--- | :--- |
+| [`Chaos`](./modules/chaos-physics.md) | 刚体动力学、`FPBDRigidsEvolutionGBF` Fused-Wave 求解、空间加速与异步物理管线 |
+| [`ChaosCloth` & `ChaosFlesh`](./modules/chaos-cloth-flesh.md) | XPBD 织物动力学、气动自碰撞与四面体超弹性肌肉仿真 |
+| [`Mover 2.0`, `ChaosMover` & `MoverAnimNext`](./modules/mover.md) | 确定性状态机移动、异步物理耦合、网络回滚与 PT 内联 UAF 闭环 |
+| [`UAF Runtime`](./modules/uaf-runtime.md) | 统一多线程动画框架、Trait 栈、求值虚拟机与三套惯性过渡体系 |
+| [`PoseSearch` & `UAFPoseSearch`](./modules/pose-search.md) | 运动匹配特征管道、MAD/PCA/KD-Tree/VP-Tree 检索与多角色交互对齐 |
+| [`Chooser`, `StateTree` & `MotionWarping`](./modules/chooser-statetree-warping.md) | 数据驱动资产选择、层次状态树与几何根运动扭曲 |
+| [`ControlRig`, `MLDeformer` & `PhysicsControl`](./modules/controlrig-mldeformer-physicscontrol.md) | 程序化全身 IK、神经形变蒙皮与主动布娃娃物理控制 |
 
 ---
 

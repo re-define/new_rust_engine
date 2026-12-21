@@ -2,7 +2,7 @@
 
 > 面向引擎架构师、图形程序员、动画/物理仿真工程师与技术美术的系统级工程参考手册。全部核心文档基于当前 **Rust 2024 · Vulkan 1.3 · 6 层 26 Crate** 重构主干源码逐行校核。
 
-[项目主页与快速上手](../README.md#构建与运行) · [引擎全景架构与帧流水线](./architecture.md) · [26 个模块总索引](./modules.md) · [模块依赖边界与 CI 守卫](./module-boundaries.md) · [基础设施与并发原语](./infrastructure.md) · [UE6 源码审计与改进路线图](./ue6-audit/README.md) · [光照与辐射输运文档集](./lighting/README.md) · [开发与验证](../CONTRIBUTING.md)
+[项目主页与快速上手](../README.md#构建与运行) · [引擎全景架构与帧流水线](./architecture.md) · [26 个模块总索引](./modules.md) · [模块依赖边界与 CI 守卫](./module-boundaries.md) · [基础设施与并发原语](./infrastructure.md) · [UE6 文档中心与 29 模块手册](./ue6-audit/README.md) · [光照与辐射输运文档集](./lighting/README.md) · [开发与验证](../CONTRIBUTING.md)
 
 ---
 
@@ -46,13 +46,14 @@
 - **光照与辐射输运文档集（`docs/lighting/`）**：[导读](./lighting/README.md) · [光路与辐射传输](./lighting/transport.md) · [表面解析](./lighting/surface.md) · [物理天空与大气](./lighting/sky.md) · [主阴影与局部阴影](./lighting/shadows.md) · [直接光与 MegaLights](./lighting/direct.md) · [直接光解调滤波](./lighting/direct-filter.md) · [随机采样与复用](./lighting/sampling.md) · [世界空间辐射度缓存](./lighting/world-cache.md) · [屏幕探针与采集](./lighting/gather.md) · [探针体设计](./lighting/probes.md) · [方向性辐射度缓存](./lighting/radiance-cache.md) · [二次命中着色](./lighting/hit-lighting.md) · [镜面反射](./lighting/reflection.md) · [电介质透射](./lighting/transmission.md) · [时域重建与历史](./lighting/reconstruction.md) · [色调映射与输出](./lighting/output.md) · [帧流程](./lighting/frame.md) · [光照 Pass 清单](./lighting/passes.md) · [验证与排查](./lighting/validation.md) · [与 Lumen / MegaLights 对照](./lighting/comparison.md) · [虚幻源码对照索引](./lighting/sources.md)
 
 ### UE 5.10 / 6.0 源码全景审计与路线图
-- [UE6 审计总览](./ue6-audit/README.md)
-- [01 · Core / StateStream / FastGeo / Mass / PCG](./ue6-audit/01-core-world-streaming-crowd.md)
-- [02 · Chaos / Mover / UAF](./ue6-audit/02-physics-mover-uaf.md)
-- [03 · Nanite / Substrate / VT / VSM / RDG / VulkanRHI](./ue6-audit/03-geometry-material-shadow-rhi.md)
-- [04 · LumenPT / Lumen / MegaLights / 后处理](./ue6-audit/04-lighting-lumen-lumenpt-megalights-post.md)
-- [05 · 全模块差距分析与改进路线图](./ue6-audit/05-engine-gap-analysis-and-roadmap.md)
-- [06 · 《巫师 4》演示还原可行性与场景蓝图](./ue6-audit/06-witcher4-demo-feasibility-and-scene-plan.md)
+- **UE6 模块化文档中心（29 个核心模块独立手册）**：[UE6 文档中心](./ue6-audit/README.md) · [UE6 全景架构与帧流水线](./ue6-audit/architecture.md) · [UE6 29 个核心模块总索引](./ue6-audit/modules.md) · [UE6 模块边界与 .Build.cs 依赖](./ue6-audit/module-boundaries.md)
+- **源码深度专题审计与路线图**：
+  - [01 · Core / StateStream / FastGeo / Mass / PCG](./ue6-audit/01-core-world-streaming-crowd.md)
+  - [02 · Chaos / Mover / UAF](./ue6-audit/02-physics-mover-uaf.md)
+  - [03 · Nanite / Substrate / VT / VSM / RDG / VulkanRHI](./ue6-audit/03-geometry-material-shadow-rhi.md)
+  - [04 · LumenPT / Lumen / MegaLights / 后处理](./ue6-audit/04-lighting-lumen-lumenpt-megalights-post.md)
+  - [05 · 全 26 模块差距分析与改进路线图](./ue6-audit/05-engine-gap-analysis-and-roadmap.md)
+  - [06 · 《巫师 4》演示还原可行性与场景蓝图](./ue6-audit/06-witcher4-demo-feasibility-and-scene-plan.md)
 
 ### 场景资产、实验测量与历史归档
 - **场景与离线资产**：[场景装配指南](./scenes.md) · [制作与重建离线资产](../assets/README.md) · [操作与故障排查](./operations.md)
