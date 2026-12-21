@@ -934,7 +934,7 @@ fn static_mesh_and_cluster_handles_share_their_page_through_physics_activation()
         ..Default::default()
     });
     let mut cache = ExtractionCache::default();
-    w.update_streaming(DVec3::X * 1000.)?;
+    w.update_streaming(DVec3::ZERO)?;
     let first = w
         .query::<engine_world::MeshComponent>()
         .map(|(id, _)| id)
@@ -948,8 +948,9 @@ fn static_mesh_and_cluster_handles_share_their_page_through_physics_activation()
         },
     );
     let mut old = None;
-    for (f, x) in [1000., 1000., 400., 0., 1000.].into_iter().enumerate() {
-        w.update_streaming(DVec3::X * x)?;
+    for (f, phys_on) in [false, true, false, true, false].into_iter().enumerate() {
+        w.set_entity_domain_active(first, engine_world::SimulationDomain::Physics, phys_on);
+        w.update_streaming(DVec3::ZERO)?;
         let frame = cache.extract(
             &w,
             &assets,

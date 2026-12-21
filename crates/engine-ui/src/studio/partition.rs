@@ -77,27 +77,24 @@ enum ChunkViewMode {
 
 fn residency_label(r: u8) -> &'static str {
     match r {
-        3 => "ActiveSim",
-        2 => "Dormant",
-        1 => "ProxyOnly",
+        2 => "Activated",
+        1 => "Loaded",
         _ => "Unloaded",
     }
 }
 
 fn residency_color(r: u8) -> u32 {
     match r {
-        3 => 0x22c55e,
-        2 => 0x38bdf8,
-        1 => 0xf59e0b,
+        2 => 0x22c55e,
+        1 => 0x38bdf8,
         _ => 0x1e293b,
     }
 }
 
 fn residency_bg_dim(r: u8) -> u32 {
     match r {
-        3 => 0x143322,
-        2 => 0x132b3a,
-        1 => 0x362611,
+        2 => 0x143322,
+        1 => 0x132b3a,
         _ => 0x181f2a,
     }
 }
@@ -138,24 +135,24 @@ impl StudioView {
             ))
             .child(filter_btn(
                 "flt-act",
-                format!("Act {}", t.active_chunks),
-                self.partition.filter == Some(3),
-                residency_color(3),
-                Some(3),
-            ))
-            .child(filter_btn(
-                "flt-drm",
-                format!("Dorm {}", t.dormant_chunks),
+                format!("Act {}", t.activated_chunks),
                 self.partition.filter == Some(2),
                 residency_color(2),
                 Some(2),
             ))
             .child(filter_btn(
-                "flt-prx",
-                format!("Prx {}", t.proxy_chunks),
+                "flt-load",
+                format!("Load {}", t.loaded_chunks),
                 self.partition.filter == Some(1),
                 residency_color(1),
                 Some(1),
+            ))
+            .child(filter_btn(
+                "flt-unl",
+                format!("Unl {}", t.unloaded_chunks),
+                self.partition.filter == Some(0),
+                0x64748b,
+                Some(0),
             ))
             .child(
                 div()
@@ -602,14 +599,14 @@ mod tests {
     fn short_list_ranks_active_chunks_first_and_respects_filters() {
         let mut chunks: Vec<_> = (0..350)
             .map(|x| ChunkSummaryItem {
-                residency: 2,
+                residency: 1,
                 entity_count: (x / 2) as u32,
                 ..at([x, 0])
             })
             .collect();
         chunks.push(at([900, 1]));
         chunks.push(ChunkSummaryItem {
-            residency: 3,
+            residency: 2,
             ..at([3, 1])
         });
         let rows = listed_chunks(&chunks, None);
@@ -619,6 +616,6 @@ mod tests {
         assert_eq!(rows[2].coord, [349, 0]);
         assert_eq!(rows.last().unwrap().coord, [230, 0]);
         assert_eq!(listed_chunks(&chunks, Some(0)), [at([900, 1])]);
-        assert!(listed_chunks(&chunks, Some(1)).is_empty());
+        assert_eq!(listed_chunks(&chunks, Some(2)).len(), 1);
     }
 }

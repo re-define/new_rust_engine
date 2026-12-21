@@ -78,7 +78,7 @@ fn identical_local_layouts_share_geometry_and_keep_distinct_world_placements() -
 }
 
 #[test]
-fn larger_unsimplified_instances_keep_independent_culling() -> Result<()> {
+fn mid_size_meshes_build_real_hlod_proxies_without_dead_zone() -> Result<()> {
     let assets = AssetRegistry::new();
     let mesh = assets
         .insert_named("ball", primitives::uv_sphere(16, 12))
@@ -92,9 +92,15 @@ fn larger_unsimplified_instances_keep_independent_culling() -> Result<()> {
             ..Default::default()
         }],
     )?;
-    let frame = select(&mut w, -110.)?;
-    assert_eq!(frame.row_count, 3);
-    assert!(frame.pages.iter().all(|p| !p.is_aggregate()));
+    let frame = select(&mut w, -160.)?;
+    assert!(
+        frame.pages.iter().any(|p| p.is_aggregate()),
+        "mid-size meshes (>128 tris) must generate real HLOD proxies instead of falling into a dead-zone"
+    );
+    assert!(frame.pages.iter().any(|p| matches!(
+        p.layer_type,
+        HlodLayerType::SimplifiedMesh | HlodLayerType::MergedMesh
+    )));
     Ok(())
 }
 
@@ -202,9 +208,13 @@ fn mixed_policy_wind_and_interactive_rows_are_separated_before_publication() -> 
     };
     install_cells(&mut w, &assets, [bp])?;
     let frame = select(&mut w, 0.)?;
-    assert_eq!(frame.pages.len(), 3);
-    assert_eq!(frame.row_count, 9);
-    assert_eq!(w.last_streaming_stats.total_entities, 2);
+    // 4 families: ClusterLod, Traditional, Wind foliage, plus the static collider's Auto visual family.
+    assert_eq!(frame.pages.len(), 4);
+    // The unnamed static collider had its physics proxy extracted to FastGeoPage::colliders and its
+    // static visual packed into StaticScene HLOD (10 visual rows, 1 FastGeo collider, only 1 ECS entity: "switch"!).
+    assert_eq!(frame.row_count, 10);
+    assert_eq!(w.last_streaming_stats.total_entities, 1);
+    assert_eq!(w.last_streaming_stats.fast_geo_colliders, 1);
     for mode in [GeometryMode::Traditional, GeometryMode::ClusterLod] {
         assert!(
             frame

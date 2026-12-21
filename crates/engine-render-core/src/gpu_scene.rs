@@ -179,6 +179,8 @@ pub struct GpuSceneCache {
     pub draw_batches: Vec<DrawBatch>,
     pub active_instance_count: u32,
     pub static_blocks: crate::StaticBlockStats,
+    /// Confirmed GPU-resident static/HLOD representation page IDs fed back to `World::RepresentationIndex`.
+    pub resident_static_pages: Vec<u32>,
     pub active_skeletal_foliage_count: u32,
     pub active_light_count: u32,
     pub light_load: [u32; 2],
@@ -374,6 +376,7 @@ impl GpuSceneCache {
             draw_batches: Vec::new(),
             active_instance_count: 0,
             static_blocks: Default::default(),
+            resident_static_pages: Vec::new(),
             active_skeletal_foliage_count: 0,
             active_light_count: 0,
             light_load: [0; 2],

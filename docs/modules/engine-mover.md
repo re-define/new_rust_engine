@@ -18,8 +18,9 @@
 
 | 文件路径 | 核心职责与关键导出类型 |
 | :--- | :--- |
-| [Cargo.toml](../../crates/engine-mover/Cargo.toml) | Crate 清单：仅依赖 `engine-core`、`engine-physics`、`glam`、`serde`（不依赖 `engine-uaf` 或 `engine-world`） |
-| [src/lib.rs](../../crates/engine-mover/src/lib.rs) | 公共门面导出：重导出 `engine_core::motion` 共享运动契约及本 crate 全部核心类型 |
+| [Cargo.toml](../../crates/engine-mover/Cargo.toml) | Crate 清单：仅依赖 `anyhow`、`engine-core`、`engine-physics`、`glam`、`serde`（不依赖 `engine-uaf` 或 `engine-world`） |
+| [src/lib.rs](../../crates/engine-mover/src/lib.rs) | 公共门面导出：重导出 `engine_core::motion` 共享运动契约、`MoverActivationConfig` 及本 crate 全部核心类型 |
+| [src/activation.rs](../../crates/engine-mover/src/activation.rs) | 模块自治移动激活策略：`MoverActivationConfig`（`active: 128..144 m` 迟滞环），彻底脱离 `World::stream` 决策 |
 | [src/modes.rs](../../crates/engine-mover/src/modes.rs) | 开放 `ModeId`（内置 `0..4` + `FIRST_CUSTOM = 1024` + FNV-1a 哈希）、`MoveContext`、`MovementMode` trait 与四种内置模式（`WalkingMode`、`FallingMode`、`SlidingMode`、`TraversalMode`） |
 | [src/layered.rs](../../crates/engine-mover/src/layered.rs) | 叠加运动层：`MixMode`（重导出 `MotionMix`）、`SnapshotLayer`（克隆回滚支持）、`LayerFlags`、`LayeredMove` trait 与内置 `DashMove` |
 | [src/mover.rs](../../crates/engine-mover/src/mover.rs) | 核心控制器 `MoverComponent`、`MoverSyncState`、`MoverInputCmd`、`ProposedMove`、`MovementEvents`；固定步长驱动、边沿锁存、`integrate` 主循环、多段跳、迭代 `sweep_and_slide`、地面支撑解析、平滑转向与 `TrajectoryPrediction` 预测 |
@@ -275,10 +276,11 @@ cargo test -p engine-runtime --test module_boundaries
 
 ### 6.2 测试覆盖清单
 
-#### `engine-mover` 单元测试（6 项）
+#### `engine-mover` 单元测试（7 项）
 
 | 测试文件 | 测试用例 | 验证要点 |
 | :--- | :--- | :--- |
+| [src/activation.rs](../../crates/engine-mover/src/activation.rs) | `mover_activation_respects_enter_exit_hysteresis` | `MoverActivationConfig` 128–144 m 进入/退出迟滞环判定 |
 | [src/layered.rs](../../crates/engine-mover/src/layered.rs) | `mover_modes_layered_dash_and_trajectory` | 冲刺行走速度、未来轨迹预测与 `DashMove` `Override` 叠加层自动到期 |
 | [src/mover.rs](../../crates/engine-mover/src/mover.rs) | `fixed_movement_preserves_short_press_and_frame_rate_independent_travel` | $30 / 60 / 144\text{ FPS}$ 下单帧短按起跳与总水平/竖直位移误差 $< 10^{-5}\text{ m}$ |
 | [src/mover.rs](../../crates/engine-mover/src/mover.rs) | `edge_survives_a_zero_step_and_is_consumed_once_across_six_steps` | 零步帧锁存按键边沿，跨 6 子步帧仅触发一次跳跃并保留插值起止对 |

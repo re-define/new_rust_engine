@@ -250,7 +250,8 @@ impl RayScene {
         slot.resources = BuildResources::default();
         let mut missing = BTreeSet::new();
         let mut animated = Vec::new();
-        let mut placements = Vec::with_capacity(snapshot.scene.entity_instance_count());
+        let mut static_placements = Vec::with_capacity(snapshot.scene.entity_instance_count());
+        let mut placements = Vec::new();
         let origin = snapshot.camera.world_pos;
         let matrices = &snapshot.scene.skin_matrices;
         let uploaded = matrices.len().min(crate::GpuSceneCache::MAX_SKIN_MATRICES);
@@ -270,16 +271,51 @@ impl RayScene {
                 skin.offset
             }
         };
-        let mut place = |id: AssetId, model: Mat4, previous: Mat4, surface: Surface| {
-            if !id.is_valid() || !is_valid_affine(model) {
-                return;
+        // FastGeoStaticCluster batches emit contiguous runs of identical (mesh, material, tint, casts).
+        // Caching the last touched mesh and resolved surface avoids thousands of HashMap lookups/frame.
+        let mut last_touched_mesh: Option<AssetId> = None;
+        let mut last_mat: Option<(MaterialKey, RayMaterial)> = None;
+        let mut resolve_binding = |item: crate::RenderItem| {
+            let key = item.surface().material;
+            let material = if let Some((cached_key, cached_mat)) = last_mat
+                && cached_key == key
+            {
+                cached_mat
+            } else {
+                let slot = materials(key);
+                last_mat = Some((key, slot));
+                slot
+            };
+            Surface {
+                material,
+                tint: pack_unorm8x4(item.surface().tint),
+                casts: item.geometry().cast_shadow,
             }
-            self.touched.insert(id, self.epoch);
-            if !self.bottom.contains_key(&id) {
-                missing.insert(id);
-            }
-            placements.push((id, model, previous, surface));
         };
+        let mut touch_mesh = |id: AssetId,
+                              touched: &mut HashMap<AssetId, u64>,
+                              bottom: &HashMap<AssetId, Blas>,
+                              missing: &mut BTreeSet<AssetId>| {
+            if last_touched_mesh != Some(id) {
+                last_touched_mesh = Some(id);
+                touched.insert(id, self.epoch);
+                if !bottom.contains_key(&id) {
+                    missing.insert(id);
+                }
+            }
+        };
+        let mut place =
+            |id: AssetId, model: Mat4, previous: Mat4, surface: Surface, dynamic: bool| {
+                if !id.is_valid() || !is_valid_affine(model) {
+                    return;
+                }
+                touch_mesh(id, &mut self.touched, &self.bottom, &mut missing);
+                if dynamic {
+                    placements.push((id, model, previous, surface));
+                } else {
+                    static_placements.push((id, model, surface));
+                }
+            };
         for item in snapshot.scene.instances() {
             let model = item.model_at(snapshot.camera.world_pos);
             if item.geometry().assembly.is_valid() {
@@ -311,6 +347,7 @@ impl RayScene {
                                     })),
                                     casts: item.geometry().cast_shadow,
                                 },
+                                item.dynamic() || item.skin().count > 0,
                             );
                         }
                     }
@@ -345,14 +382,23 @@ impl RayScene {
                     item.skin().offset,
                     model,
                     previous_model(item),
-                    binding(item),
+                    resolve_binding(item),
                 ));
-            } else {
+            } else if item.dynamic() {
                 place(
                     item.geometry().mesh.id,
                     model,
                     previous_model(item),
-                    binding(item),
+                    resolve_binding(item),
+                    true,
+                );
+            } else {
+                place(
+                    item.geometry().mesh.id,
+                    model,
+                    model,
+                    resolve_binding(item),
+                    false,
                 );
             }
         }
@@ -489,13 +535,35 @@ impl RayScene {
             .iter()
             .map(|p| p.original_rows as usize)
             .sum::<usize>();
-        let mut instances =
-            Instances::new(placements.len() + animated.len() + static_rows + wind_rows.len());
+        let mut instances = Instances::new(
+            static_placements.len()
+                + placements.len()
+                + animated.len()
+                + static_rows
+                + wind_rows.len(),
+        );
         for (id, offset, model, previous, surface) in wind_rows {
             let pose = wind_map.get(&(id, offset));
             self.wind_stats[2] += u32::from(pose.is_some());
             if let Some(&blas) = pose.or_else(|| self.bottom.get(&id)) {
                 instances.emit_animated(model, previous, blas, surface);
+            }
+        }
+        // Static FastGeo / ECS placements share contiguous mesh IDs; cache last BLAS lookup
+        // and emit directly via `emit_static` (zero motion-delta work).
+        let mut last_blas: Option<(AssetId, Option<Blas>)> = None;
+        for (id, model, surface) in static_placements {
+            let blas = if let Some((cached_id, cached_blas)) = last_blas
+                && cached_id == id
+            {
+                cached_blas
+            } else {
+                let resolved = self.bottom.get(&id).copied();
+                last_blas = Some((id, resolved));
+                resolved
+            };
+            if let Some(blas) = blas {
+                instances.emit(model, blas, surface);
             }
         }
         for (id, model, previous, surface) in placements {

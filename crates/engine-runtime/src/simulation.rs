@@ -1,10 +1,82 @@
-//! Activity, controller registration and simulation lifetimes.
+//! Activity, controller registration, and decoupled module-owned simulation activation.
 use crate::NpcAgent;
-use engine_core::EntityId;
+use engine_core::{ActivationBand, EntityId};
+use engine_mover::MoverActivationConfig;
+use engine_physics::PhysicsActivationConfig;
+use engine_uaf::UafActivationConfig;
 use engine_world::{Commands, SystemActivity, World};
 use glam::{DVec3, Vec3};
 mod bodies;
 pub(crate) use bodies::BodyBindings;
+
+/// Composite per-module simulation activation policies completely decoupled from
+/// `engine-world` 3-state spatial cell residency (`Unloaded / Loaded / Activated`).
+/// Each module independently decides whether `Activated` entities simulate.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SimulationActivationConfig {
+    pub physics: PhysicsActivationConfig,
+    pub animation: UafActivationConfig,
+    pub mover: MoverActivationConfig,
+    pub ai: ActivationBand,
+    /// Outer distance for low-rate background AI / 250-bucket MassLOD ticks.
+    pub background_ai_m: f32,
+}
+
+impl Default for SimulationActivationConfig {
+    fn default() -> Self {
+        Self {
+            physics: PhysicsActivationConfig::default(),
+            animation: UafActivationConfig::default(),
+            mover: MoverActivationConfig::default(),
+            ai: ActivationBand::new(128.0, 144.0),
+            background_ai_m: 256.0,
+        }
+    }
+}
+
+impl SimulationActivationConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.physics.validate()?;
+        self.animation.validate()?;
+        self.mover.validate()?;
+        self.ai.validate()?;
+        anyhow::ensure!(
+            self.background_ai_m.is_finite() && self.background_ai_m >= 0.0,
+            "simulation.background_ai_m must be finite and nonnegative"
+        );
+        Ok(())
+    }
+
+    #[inline]
+    pub fn max_agent_enter_m(&self) -> f32 {
+        self.physics
+            .body
+            .enter_m
+            .max(self.animation.active.enter_m)
+            .max(self.mover.active.enter_m)
+            .max(self.ai.enter_m)
+    }
+
+    /// Independently evaluate all 4 simulation domains for an `Activated` agent.
+    #[inline]
+    pub fn evaluate_agent(
+        &self,
+        pos: DVec3,
+        primary: DVec3,
+        extras: &[DVec3],
+        was: SystemActivity,
+    ) -> SystemActivity {
+        SystemActivity {
+            physics: self.physics.body_active(pos, primary, extras, was.physics),
+            animation: self
+                .animation
+                .should_activate(pos, primary, extras, was.animation),
+            mover: self.mover.should_activate(pos, primary, extras, was.mover),
+            ai: self.ai.contains_xz(pos, primary, extras, was.ai),
+        }
+    }
+}
 
 /// A dormant actor may initialize its display palette without enabling
 /// a controller or registering a transient physics body.

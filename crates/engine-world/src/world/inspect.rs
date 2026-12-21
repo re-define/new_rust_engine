@@ -8,7 +8,7 @@ impl World {
     /// Traversal in render order without decoding untouched SoA rows.
     pub fn for_each_block(&self, mut visit: impl FnMut(BlockId, DVec3, ChunkResidency, bool)) {
         for &bid in &self.spatial.persistent.blocks {
-            visit(bid, DVec3::ZERO, ChunkResidency::ActiveSim, false);
+            visit(bid, DVec3::ZERO, ChunkResidency::Activated, false);
         }
         for (&coord, chunk) in &self.spatial.chunks {
             let origin = self.chunk_origin(coord);
@@ -23,7 +23,7 @@ impl World {
                     if authored {
                         chunk.residency
                     } else {
-                        ChunkResidency::ActiveSim
+                        ChunkResidency::Activated
                     },
                     authored,
                 );

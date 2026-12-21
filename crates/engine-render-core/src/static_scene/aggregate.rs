@@ -8,8 +8,27 @@ use engine_assets::{
 };
 use std::collections::HashMap;
 
+/// UE 5.10 HLOD layer strategy recorded on each `StaticPage`.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum HlodLayerType {
+    /// Original or reduced per-instance drawing (hardware instancing / GPU-driven cluster culling).
+    #[default]
+    Instancing,
+    /// Multiple sibling static placements merged into one cell-local indexed HLOD mesh.
+    MergedMesh,
+    /// QEM-simplified distant proxy mesh (instanced or merged across coarse tiles).
+    SimplifiedMesh,
+}
+
 const MAX_MERGED_TRIANGLES: usize = 1 << crate::layout::VIS_DIRECT_PRIM_BITS;
 const MAX_MERGED_ASSETS: usize = crate::GpuSceneCache::MAX_MESHES / 8;
+/// Minimum source triangle count before QEM reduction runs (smaller meshes merge directly).
+const MIN_SIMPLIFY_TRIANGLES: usize = 256;
+/// Minimum source triangle count to replace unmerged per-instance NDAG draws with a
+/// traditional indexed simplified proxy (smaller NDAG meshes stay clustered unless merged `>= 3`).
+const MIN_UNMERGED_NDAG_SIMPLIFY_TRIS: usize = MAX_MESHLET_TRIS * 128;
 
 #[derive(Default)]
 pub(super) struct Templates(HashMap<(AssetId, AssetId), Option<Template>>);
@@ -27,12 +46,14 @@ pub(super) struct Template {
     mesh: Arc<MeshAsset>,
     reduced: Option<AssetId>,
     error: f32,
+    source_triangles: usize,
 }
 pub(super) struct Proxy {
     pub mesh: AssetId,
     pub origin: DVec3,
     pub rows: Vec<StaticRow>,
     pub error: f32,
+    pub layer_type: HlodLayerType,
 }
 
 impl Templates {
@@ -84,31 +105,43 @@ impl Templates {
             || mesh.indices.is_empty()
         {
             None
-        } else if triangles <= MAX_MESHLET_TRIS {
+        } else if triangles < MIN_SIMPLIFY_TRIANGLES {
+            // Small meshes (<= 255 tris) merge directly without losing silhouette to QEM reduction.
             Some(Template {
                 mesh,
                 reduced: None,
                 error: 0.,
+                source_triangles: triangles,
             })
-        } else if triangles <= MAX_MERGED_TRIANGLES {
-            // Keep independent culling of multi-cluster meshes when a
-            // single indexed draw would still process all their triangles.
-            None
         } else {
+            // UE 5.10 distant HLOD simplification for ALL mid-size and high-poly meshes (>= 256 tris),
+            // eliminating the previous 129..=16,384 triangle dead-zone.
             let surface = material
                 .as_ref()
                 .map(|m| engine_assets::BakeSurface::new(m, assets));
             let key = surface.as_ref().map_or(0, |s| s.key());
-            reduce(&mesh, surface.as_ref(), world_uv, cache).map(|(mut reduced, error)| {
-                let name = format!("hlod/rigid/{:016x}/{key:016x}/{world_uv}", f.mesh.0);
-                reduced.name = name.clone();
-                let handle = assets.insert_named(&name, reduced);
-                Template {
-                    mesh: assets.get(handle).unwrap(),
-                    reduced: Some(handle.id),
-                    error,
-                }
-            })
+            reduce(&mesh, surface.as_ref(), world_uv, cache)
+                .map(|(mut reduced, error)| {
+                    let name = format!("hlod/rigid/{:016x}/{key:016x}/{world_uv}", f.mesh.0);
+                    reduced.name = name.clone();
+                    let handle = assets.insert_named(&name, reduced);
+                    Template {
+                        mesh: assets.get(handle).unwrap(),
+                        reduced: Some(handle.id),
+                        error,
+                        source_triangles: triangles,
+                    }
+                })
+                .or_else(|| {
+                    // If QEM rejects simplification (e.g., hard-edged box / low-redundancy mesh)
+                    // and the mesh is modest, still allow multi-instance MergedMesh batching.
+                    (triangles <= MAX_MESHLET_TRIS * 4).then_some(Template {
+                        mesh,
+                        reduced: None,
+                        error: 0.,
+                        source_triangles: triangles,
+                    })
+                })
         };
         Ok(entry.or_insert(candidate).as_ref())
     }
@@ -190,6 +223,11 @@ impl Template {
                     origin,
                     rows: vec![row],
                     error,
+                    layer_type: if self.reduced.is_some() {
+                        HlodLayerType::SimplifiedMesh
+                    } else {
+                        HlodLayerType::MergedMesh
+                    },
                 });
             }
             if merged.0.len() < MAX_MERGED_ASSETS {
@@ -213,6 +251,11 @@ impl Template {
                     origin,
                     rows: vec![row],
                     error,
+                    layer_type: if self.reduced.is_some() {
+                        HlodLayerType::SimplifiedMesh
+                    } else {
+                        HlodLayerType::MergedMesh
+                    },
                 });
             }
         }
@@ -223,6 +266,14 @@ impl Template {
         }
         let mesh = self.reduced?;
         let page = blocks().next()?;
+        // Unmerged per-instance traditional proxies save zero draw rows. Keep mid-size NDAG
+        // meshes on hardware cluster LOD + BVH8 culling unless they merge (>= 3) or exceed
+        // `MIN_UNMERGED_NDAG_SIMPLIFY_TRIS` (16,384 tris).
+        if page.policy.mode != GeometryMode::Traditional
+            && self.source_triangles <= MIN_UNMERGED_NDAG_SIMPLIFY_TRIS
+        {
+            return None;
+        }
         let rows = page
             .rows
             .iter()
@@ -240,6 +291,7 @@ impl Template {
             origin: page.origin,
             rows,
             error,
+            layer_type: HlodLayerType::SimplifiedMesh,
         })
     }
 }

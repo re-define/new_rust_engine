@@ -368,7 +368,9 @@ pub(super) struct CpuSimAccum {
     pub(super) prepared: u64,
     pub(super) max_deferred: u32,
     pub(super) horizon: (f32, f32),
-    pub(super) proxies: (u32, u32),
+    pub(super) activated_cells: (u32, u32),
+    pub(super) skipped_updates: u64,
+    pub(super) hlod_warmup_held: u64,
     pub(super) peak_blocks: u32,
     pub(super) sum_gt: f64,
     pub(super) sum_contacts: u64,
@@ -415,7 +417,9 @@ impl CpuSimAccum {
             prepared: 0,
             max_deferred: 0,
             horizon: (f32::MAX, 0.0),
-            proxies: (u32::MAX, 0),
+            activated_cells: (u32::MAX, 0),
+            skipped_updates: 0,
+            hlod_warmup_held: 0,
             peak_blocks: 0,
             sum_gt: 0.0,
             sum_contacts: 0,
@@ -535,13 +539,15 @@ impl CpuSimAccum {
         }
         let stream = engine.world.last_streaming_stats;
         self.horizon = (
-            self.horizon.0.min(stream.proxy_horizon_m),
-            self.horizon.1.max(stream.proxy_horizon_m),
+            self.horizon.0.min(stream.hlod_horizon_m),
+            self.horizon.1.max(stream.hlod_horizon_m),
         );
-        self.proxies = (
-            self.proxies.0.min(stream.proxy_chunks),
-            self.proxies.1.max(stream.proxy_chunks),
+        self.activated_cells = (
+            self.activated_cells.0.min(stream.activated_chunks),
+            self.activated_cells.1.max(stream.activated_chunks),
         );
+        self.skipped_updates += u64::from(stream.skipped_updates);
+        self.hlod_warmup_held += u64::from(stream.hlod_warmup_held);
         self.peak_blocks = self
             .peak_blocks
             .max(engine.world.arena().used_blocks_count());

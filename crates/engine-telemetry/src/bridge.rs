@@ -466,7 +466,7 @@ impl TelemetrySections {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChunkSummaryItem {
     pub coord: [i32; 2],
-    /// `0 = Unloaded, 1 = ProxyOnly, 2 = LoadedDormant, 3 = ActiveSim`
+    /// UE 3-state World Partition residency: `0 = Unloaded, 1 = Loaded, 2 = Activated`
     pub residency: u8,
     pub entity_count: u32,
     pub block_count: u32,
@@ -511,11 +511,13 @@ pub struct TelemetrySnapshot {
     pub phys_ms: f32,
     pub cpu_blocks_used: u32,
     pub cpu_blocks_total: u32,
-    pub active_chunks: u32,
-    pub dormant_chunks: u32,
-    pub proxy_chunks: u32,
-    pub proxy_horizon_m: f32,
+    pub activated_chunks: u32,
+    pub loaded_chunks: u32,
     pub unloaded_chunks: u32,
+    pub hlod_horizon_m: f32,
+    pub fast_geo_pages: u32,
+    pub fast_geo_clusters: u32,
+    pub fast_geo_instances: u32,
     pub chunk_size_m: f32,
     pub camera_chunk: [i32; 2],
     pub camera_world_pos: [f64; 3],

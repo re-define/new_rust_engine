@@ -732,10 +732,10 @@ fn afterlight_climb_streams_tree_blocks_without_growing_the_simulation() -> Resu
     let mut reused = 0;
     let mut start = None;
     let mut end = None;
-    let mut dormant = Vec::new();
+    let mut loaded = Vec::new();
     let rise = glam::DVec3::Y * 152.;
     // Isolate elevation from pitch. Only the near-vertical view should
-    // widen the detail sector. Simulation coverage stays constant for both.
+    // widen the detail sector. Independent module activation stays constant for both.
     for (leg, view) in [
         (base, focus),
         (base + rise, focus + rise),
@@ -751,9 +751,9 @@ fn afterlight_climb_streams_tree_blocks_without_growing_the_simulation() -> Resu
                 engine.step_frame(cam.clone(), FrameInput::BENCHMARK, false, None, cel.phase)?;
             let stats = engine.world.last_streaming_stats;
             assert!(stats.committed_entities as usize <= cfg.max_spawns_per_frame);
-            assert_eq!(stats.active_chunks, low.active_chunks);
             if leg <= 1 {
-                assert_eq!(stats.dormant_chunks, low.dormant_chunks);
+                assert_eq!(stats.activated_chunks, low.activated_chunks);
+                assert_eq!(stats.loaded_chunks, low.loaded_chunks);
             }
             let b = out.metrics.gpu_stream.static_blocks;
             saw_mixed |= b.indexed_rows > 0 && b.rows > b.indexed_rows;
@@ -761,20 +761,6 @@ fn afterlight_climb_streams_tree_blocks_without_growing_the_simulation() -> Resu
             warm |= b.warmed_pages > 0;
             reused = reused.max(b.reused_rows);
             assert!(b.reused_rows + b.patched_rows <= b.rows);
-            assert_eq!(
-                (
-                    stats.physics_chunks,
-                    stats.animation_chunks,
-                    stats.mover_chunks,
-                    stats.ai_chunks
-                ),
-                (
-                    low.physics_chunks,
-                    low.animation_chunks,
-                    low.mover_chunks,
-                    low.ai_chunks
-                )
-            );
             assert_eq!(out.metrics.gpu_stream.shadow_jobs_dropped, [0; 4]);
             let pos = engine.world.world_position(train).unwrap();
             start.get_or_insert(pos);
@@ -809,7 +795,7 @@ fn afterlight_climb_streams_tree_blocks_without_growing_the_simulation() -> Resu
                 .iter()
                 .all(|id| !selection.visible.contains(id))
         );
-        dormant.push(stats.dormant_chunks);
+        loaded.push(stats.loaded_chunks);
         counts.push((trees.len(), rows));
         layers.push(trees);
     }
@@ -820,14 +806,10 @@ fn afterlight_climb_streams_tree_blocks_without_growing_the_simulation() -> Resu
     );
     assert_eq!(layers[1], layers[2], "maximum horizon already reached");
     assert!(layers[0].is_subset(&layers[3]) && layers[3].is_subset(&layers[1]));
-    assert!(
-        dormant[2] > dormant[1] && dormant[3] < dormant[2],
-        "{dormant:?}"
-    );
     assert!(start.unwrap().distance(end.unwrap()) > 2.);
     println!(
-        "Afterlight tree (blocks,rows) {counts:?} active={} dormant={dormant:?} agents={} peak reused={reused}",
-        low.active_chunks, run.npcs
+        "Afterlight tree (blocks,rows) {counts:?} activated={} loaded={loaded:?} agents={} peak reused={reused}",
+        low.activated_chunks, run.npcs
     );
     Ok(())
 }

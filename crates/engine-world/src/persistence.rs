@@ -211,7 +211,7 @@ mod tests {
 
         // 1. Load chunk (0,0)
         world.stream_sync(StreamSources::camera(DVec3::ZERO))?;
-        let ids = world.take_streaming_physics_events().0;
+        let ids = world.drain_residency_changes().0;
         assert_eq!(ids.len(), 2);
         let crate_a = ids
             .iter()
@@ -260,7 +260,7 @@ mod tests {
 
         let stats = world2.stream_sync(StreamSources::camera(DVec3::ZERO))?;
         assert_eq!(stats.total_entities, 1, "destroyed CrateA must stay gone");
-        let reloaded = world2.take_streaming_physics_events().0;
+        let reloaded = world2.drain_residency_changes().0;
         assert_eq!(reloaded.len(), 1);
         let reloaded_chest = reloaded[0];
         assert_eq!(world2.name(reloaded_chest), Some("ChestB"));

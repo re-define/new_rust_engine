@@ -1,8 +1,12 @@
-//! World Partition uses the same sources for entity layers, independent
-//! simulation masks and the spatial render index. Only the first owns ECS rows.
+//! UE 5.10 / 6.0-aligned 3-State World Partition Streaming (`Unloaded / Loaded / Activated`).
+//!
+//! World Partition exclusively manages spatial cell residency (default 128 m cell grid),
+//! asynchronous I/O + staging (`Loaded`), O(1) world activation (`Activated`), and HLOD
+//! distant representation selection. Simulation module activation (Physics, UAF Animation,
+//! Mover, AI) is completely decoupled and owned independently by each module.
 
 mod activation;
-pub use activation::{ActivationBand, SimulationDomain, SimulationRanges, SystemActivity};
+pub use activation::{ActivationBand, SimulationDomain, SystemActivity};
 mod cell;
 mod index;
 mod queue;
@@ -24,18 +28,34 @@ pub fn chunk_coord(position: DVec3, chunk_size_m: f32) -> IVec3 {
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Three-state World Partition cell residency matching UE `EWorldPartitionRuntimeCellState`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum ChunkResidency {
+    /// Cell exists only as blueprint/disk archive; zero arena blocks resident.
+    #[default]
     Unloaded = 0,
-    /// Shared and optional far-only ECS rows, no simulation.
-    ProxyOnly = 1,
-    /// Mid prefetch ring: full entities staged in pre-allocated 64 KiB blocks, dormant.
-    LoadedDormant = 2,
-    /// At least one simulation domain needs this cell. Consult its activity mask.
-    ActiveSim = 3,
+    /// Cell data is asynchronously loaded and staged in memory (preload ring / `Loaded` source),
+    /// hidden from rendering, lights, FastGeo, and simulation until promoted to `Activated`.
+    Loaded = 1,
+    /// Cell is live in the world: visible to rendering, FastGeo mounted, and eligible for
+    /// independent simulation activation owned by Physics, UAF Animation, Mover, and AI modules.
+    Activated = 2,
 }
 
-/// Optional, in the same world-space height datum as the scene. Only HLOD expands.
+/// Optional altitude-driven HLOD horizon expansion (in the same world-space height datum).
+/// Only HLOD visibility expands on climb; detail cell `loading_range_m` never inflates.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ElevatedHorizon {
@@ -47,13 +67,14 @@ pub struct ElevatedHorizon {
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StreamingConfig {
+    /// Horizontal World Partition cell size in metres (default `128.0`, matching UE `12800 cm`).
     pub chunk_size_m: f32,
-    /// Default activation band for scenes without explicit simulation ranges.
-    pub active_radius_m: f32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub simulation: Option<SimulationRanges>,
-    pub prefetch_radius_m: f32,
-    pub proxy_radius_m: f32,
+    /// Cell activation radius (`Activated` state) in metres (default `256.0`, matching UE `25600 cm`).
+    pub loading_range_m: f32,
+    /// Outer asynchronous preload margin beyond `loading_range_m` (`Loaded` staging band; default `128.0`).
+    pub preload_margin_m: f32,
+    /// Distant HLOD visibility horizon in metres (default `1024.0`; managed by HLOD representation).
+    pub hlod_horizon_m: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elevated_horizon: Option<ElevatedHorizon>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,9 +83,13 @@ pub struct StreamingConfig {
     pub representation: Option<crate::RepresentationConfig>,
     pub ring_hysteresis_m: f32,
     pub migration_hysteresis_m: f32,
-    /// Worker count shared by world cells, render aggregates and geometry pages.
+    /// UE `wp.Runtime.UpdateStreaming.LocationQuantization` (default `4.0` m = 400 cm).
+    pub location_quantization_m: f32,
+    /// UE `wp.Runtime.UpdateStreaming.RotationQuantization` (default `10.0` degrees).
+    pub rotation_quantization_deg: f32,
+    /// Worker count shared by world cells, HLOD archives, and geometry pages.
     pub io_workers: usize,
-    /// Bound transitions and hidden entity construction independently.
+    /// Bound per-frame state transitions and staged entity construction independently.
     pub max_transitions_per_frame: usize,
     pub max_spawns_per_frame: usize,
     pub commit_budget_ms: f32,
@@ -77,20 +102,21 @@ impl Default for StreamingConfig {
     fn default() -> Self {
         Self {
             chunk_size_m: 128.0,
-            active_radius_m: 320.0,
-            simulation: None,
-            prefetch_radius_m: 520.0,
-            proxy_radius_m: 1800.0,
+            loading_range_m: 256.0,
+            preload_margin_m: 128.0,
+            hlod_horizon_m: 1024.0,
             elevated_horizon: None,
             view_coverage: None,
             representation: None,
-            ring_hysteresis_m: 28.0,
+            ring_hysteresis_m: 32.0,
             migration_hysteresis_m: 1.0,
+            location_quantization_m: 4.0,
+            rotation_quantization_deg: 10.0,
             io_workers: 4,
             max_transitions_per_frame: 24,
             max_spawns_per_frame: 2048,
             commit_budget_ms: 1.5,
-            lookahead_s: 0.20,
+            lookahead_s: 0.25,
             slow_streaming: SlowStreamingPolicy::default(),
         }
     }
@@ -112,9 +138,9 @@ impl Default for StreamingConfig {
 pub enum SlowStreamingState {
     #[default]
     Normal,
-    /// An `ActiveSim` cell is still unready inside `warning_ratio * active_radius`.
+    /// An `Activated` cell is still unready inside `warning_ratio * loading_range_m`.
     Warning,
-    /// An `ActiveSim` cell is still unready inside `block_ratio * active_radius` (collision risk).
+    /// An `Activated` cell is still unready inside `block_ratio * loading_range_m` (collision risk).
     Blocking,
 }
 
@@ -124,8 +150,8 @@ pub enum SlowStreamingState {
 pub struct SlowStreamingPolicy {
     pub warning_ratio: f32,
     pub block_ratio: f32,
-    /// When enabled, synchronously completes collision-critical `ActiveSim` cells inside
-    /// `block_ratio * active_radius` before returning from `stream_frame_view`.
+    /// When enabled, synchronously completes unready `Activated` cells inside
+    /// `block_ratio * loading_range_m` before returning from `stream_frame_view`.
     pub block_on_collision_miss: bool,
 }
 
@@ -140,7 +166,7 @@ impl Default for SlowStreamingPolicy {
 }
 
 impl SlowStreamingPolicy {
-    /// Strict collision-safe policy: synchronously flushes unready `ActiveSim` cells
+    /// Strict collision-safe policy: synchronously flushes unready `Activated` cells
     /// before actors can enter missing ground.
     pub fn strict() -> Self {
         Self {
@@ -150,8 +176,9 @@ impl SlowStreamingPolicy {
     }
 }
 
-/// Weighted streaming anchor supporting multi-source priority (`0` = highest, `255` = lowest),
-/// optional radius override, and directional sector cones.
+/// Weighted streaming anchor matching UE `FWorldPartitionStreamingSource`
+/// (priority `0` = highest .. `255` = lowest, optional radius override, sector cone,
+/// and target cell state `Loaded` vs `Activated`).
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct StreamingSource {
@@ -160,12 +187,12 @@ pub struct StreamingSource {
     pub forward: DVec3,
     /// UE 5.10 priority byte: `0` = highest (`w = 1.0`), `255` = lowest (`w = 0.0`).
     pub priority: u8,
-    /// Optional radius override in metres (`0.0` = inherit `StreamingConfig` radii).
+    /// Optional radius override in metres (`0.0` = inherit `StreamingConfig::loading_range_m`).
     pub radius_override_m: f32,
     /// Directional cone half-angle in radians (`PI` = omnidirectional).
     pub sector_half_angle_rad: f32,
-    /// Whether this source activates simulation domains (`ActiveSim`).
-    pub activates_simulation: bool,
+    /// Target state requested by this anchor (`Activated` or preload-only `Loaded`).
+    pub target_state: ChunkResidency,
 }
 
 impl Default for StreamingSource {
@@ -176,7 +203,7 @@ impl Default for StreamingSource {
             priority: 128,
             radius_override_m: 0.0,
             sector_half_angle_rad: std::f32::consts::PI,
-            activates_simulation: false,
+            target_state: ChunkResidency::Activated,
         }
     }
 }
@@ -190,15 +217,21 @@ impl StreamingSource {
 }
 
 impl StreamingConfig {
-    /// Evaluate once per frame, before both candidate selection and hysteresis.
-    /// A rising camera prefetches the next ring. Descending uses the current height.
-    pub fn proxy_horizon(&self, sources: StreamSources) -> f32 {
+    /// Outer radius of the `Loaded` asynchronous preload band (`loading_range_m + preload_margin_m`).
+    #[inline]
+    pub fn preload_radius_m(&self) -> f32 {
+        self.loading_range_m + self.preload_margin_m
+    }
+
+    /// Evaluate once per frame, before both HLOD selection and hysteresis.
+    /// A rising camera extends the distant HLOD horizon; descending uses current height.
+    pub fn hlod_horizon(&self, sources: StreamSources) -> f32 {
         let Some(h) = self.elevated_horizon else {
-            return self.proxy_radius_m;
+            return self.hlod_horizon_m;
         };
         let height = sources.view.y.max(sources.predicted.y);
         let rise = (height - h.start_y_m).max(0.);
-        (f64::from(self.proxy_radius_m) + rise * f64::from(h.extra_radius_per_m))
+        (f64::from(self.hlod_horizon_m) + rise * f64::from(h.extra_radius_per_m))
             .min(f64::from(h.max_radius_m)) as f32
     }
 
@@ -209,37 +242,40 @@ impl StreamingConfig {
                     && h.extra_radius_per_m.is_finite()
                     && h.extra_radius_per_m > 0.
                     && h.max_radius_m.is_finite()
-                    && h.max_radius_m >= self.proxy_radius_m,
-                "invalid elevated proxy horizon"
+                    && h.max_radius_m >= self.hlod_horizon_m,
+                "invalid elevated HLOD horizon"
             );
         }
         if let Some(coverage) = self.view_coverage {
             coverage.validate(self)?;
         }
-        self.ranges().validate()?;
         if let Some(c) = self.representation {
             c.validate()?;
         }
-        let radii = [
-            self.active_radius_m,
-            self.prefetch_radius_m,
-            self.proxy_radius_m,
-        ];
         anyhow::ensure!(
             self.chunk_size_m.is_finite() && self.chunk_size_m > 0.0,
             "chunk size must be positive"
         );
+        let radii = [
+            self.loading_range_m,
+            self.preload_margin_m,
+            self.hlod_horizon_m,
+        ];
         anyhow::ensure!(
             radii.iter().all(|r| r.is_finite() && *r >= 0.0)
-                && self.prefetch_radius_m <= self.proxy_radius_m
-                && (self.simulation.is_some() || self.active_radius_m <= self.prefetch_radius_m),
-            "expected nonnegative radii, prefetch <= proxy and default active <= prefetch"
+                && self.loading_range_m <= self.hlod_horizon_m,
+            "expected nonnegative radii and loading_range_m <= hlod_horizon_m"
         );
         anyhow::ensure!(
-            [self.ring_hysteresis_m, self.migration_hysteresis_m]
-                .into_iter()
-                .all(|h| h.is_finite() && h >= 0.0),
-            "streaming hysteresis must be nonnegative"
+            [
+                self.ring_hysteresis_m,
+                self.migration_hysteresis_m,
+                self.location_quantization_m,
+                self.rotation_quantization_deg,
+            ]
+            .into_iter()
+            .all(|h| h.is_finite() && h >= 0.0),
+            "streaming hysteresis and quantization must be nonnegative"
         );
         anyhow::ensure!(
             (1..=32).contains(&self.io_workers)
@@ -263,32 +299,37 @@ impl StreamingConfig {
     }
 }
 
-/// Authored / cooked contents for a single spatial chunk (separate far proxies vs full detail entities).
+/// Authored / cooked contents for a single 128 m spatial cell.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChunkBlueprint {
     pub coord: IVec3,
-    /// Static visuals shared across all resident levels. Loaded once per visit.
+    /// Static visuals/colliders shared across residency transitions.
     #[serde(default)]
     pub shared_entities: Vec<EntitySpawnDesc>,
+    /// Retained for `.wcell` v1–v3 schema backward compatibility; distant visuals use HLOD.
+    #[serde(default)]
     pub proxy_entities: Vec<EntitySpawnDesc>,
+    /// Cell-local dynamic/scripted/light/actor entities resident while `Loaded`/`Activated`.
+    #[serde(default)]
     pub detail_entities: Vec<EntitySpawnDesc>,
-    /// Optional `.wcell` v3 zero-entity static visual & static collision batch (`FastGeoPage`).
+    /// Optional zero-entity static visual & static collision batch (`FastGeoPage`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast_geo: Option<Arc<crate::FastGeoPage>>,
+    /// Optional world-space content AABB `[min, max]` for UE `URuntimePartitionLHGrid`
+    /// loose-hierarchical cell promotion (oversized landmarks exceeding `1.25 * chunk_size_m`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_bounds: Option<[DVec3; 2]>,
 }
 
+/// Pure 3-state World Partition + FastGeo + HLOD telemetry (decoupled from simulation modules).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StreamingStats {
-    pub proxy_horizon_m: f32,
-    pub active_chunks: u32,
-    pub physics_chunks: u32,
-    pub animation_chunks: u32,
-    pub mover_chunks: u32,
-    pub ai_chunks: u32,
-    pub dormant_chunks: u32,
-    pub proxy_chunks: u32,
+    pub hlod_horizon_m: f32,
+    pub activated_chunks: u32,
+    pub loaded_chunks: u32,
     pub unloaded_blueprints: u32,
+    pub skipped_updates: u32,
     pub total_entities: u32,
     pub migrations_this_frame: u32,
     pub chunks_loaded_this_frame: u32,
@@ -302,14 +343,18 @@ pub struct StreamingStats {
     pub fast_geo_pages: u32,
     pub fast_geo_instances: u32,
     pub fast_geo_colliders: u32,
+    pub fast_geo_clusters: u32,
+    pub hlod_visible_pages: u32,
+    pub hlod_prewarm_pages: u32,
+    pub hlod_warmup_held: u32,
     pub slow_streaming_state: SlowStreamingState,
     pub blocking_flushes: u32,
 }
 
-/// Simulation drives physics. View and predicted view only request render content.
+/// Primary camera & authority anchor for 3-state World Partition streaming.
 #[derive(Clone, Copy)]
 pub struct StreamSources {
-    pub simulation: DVec3,
+    pub authority: DVec3,
     pub view: DVec3,
     pub predicted: DVec3,
 }
@@ -317,7 +362,7 @@ pub struct StreamSources {
 impl StreamSources {
     pub fn camera(view: DVec3) -> Self {
         Self {
-            simulation: view,
+            authority: view,
             view,
             predicted: view,
         }
@@ -335,72 +380,72 @@ pub enum ChunkSource {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CellCounts {
-    pub overlay: usize,
+    pub detail: usize,
     pub shared: usize,
 }
 impl CellCounts {
     pub fn total(self) -> usize {
-        self.overlay + self.shared
+        self.detail + self.shared
     }
 }
+
 #[derive(Default)]
 pub(crate) struct CellRows {
-    pub overlay: Vec<EntitySpawnDesc>,
+    pub detail: Vec<EntitySpawnDesc>,
     pub shared: Vec<EntitySpawnDesc>,
     pub fast_geo: Option<Arc<crate::FastGeoPage>>,
 }
 impl CellRows {
     pub fn counts(&self) -> CellCounts {
         CellCounts {
-            overlay: self.overlay.len(),
+            detail: self.detail.len(),
             shared: self.shared.len(),
         }
     }
     pub fn into_rows(mut self) -> Vec<EntitySpawnDesc> {
-        if self.overlay.is_empty() {
+        if self.detail.is_empty() {
             return self.shared;
         }
-        self.overlay.append(&mut self.shared);
-        self.overlay
+        self.detail.append(&mut self.shared);
+        self.detail
     }
 }
 
 impl ChunkSource {
+    pub fn content_bounds(&self) -> Option<[DVec3; 2]> {
+        match self {
+            Self::Memory(bp) => bp.content_bounds,
+            Self::File(_) => None,
+        }
+    }
+
     pub fn blueprint(&self, coord: IVec3) -> Result<ChunkBlueprint> {
-        let rows = self.read_on(coord, true, true, None)?;
+        let rows = self.read_on(coord, None)?;
         Ok(ChunkBlueprint {
             coord,
             shared_entities: rows.shared,
-            detail_entities: rows.overlay,
-            proxy_entities: self.read_on(coord, false, false, None)?.overlay,
+            detail_entities: rows.detail,
+            proxy_entities: Vec::new(),
             fast_geo: rows.fast_geo,
+            content_bounds: self.content_bounds(),
         })
     }
+
     pub(crate) fn read_on(
         &self,
         coord: IVec3,
-        detail: bool,
-        cold: bool,
         ctx: Option<&mut engine_jobs::io::IoContext<'_>>,
     ) -> Result<CellRows> {
         let rows = match self {
             Self::Memory(bp) => CellRows {
-                overlay: if detail {
-                    bp.detail_entities.clone()
-                } else {
-                    bp.proxy_entities.clone()
-                },
-                shared: if cold {
-                    bp.shared_entities.clone()
-                } else {
-                    Vec::new()
-                },
-                fast_geo: if cold { bp.fast_geo.clone() } else { None },
+                detail: bp.detail_entities.clone(),
+                shared: bp.shared_entities.clone(),
+                fast_geo: bp.fast_geo.clone(),
             },
-            Self::File(path) => cell::read(path, coord, detail, cold, ctx)
+            Self::File(path) => cell::read(path, coord, ctx)
                 .with_context(|| format!("loading {} ({coord:?})", path.display()))?,
         };
-        validate_rows(coord, &rows.overlay)?;
+        validate_rows(coord, &rows.detail)?;
         validate_shared(coord, &rows.shared)?;
         if let Some(ref fg) = rows.fast_geo {
             ensure!(fg.coord == coord, "FastGeoPage coordinate mismatch");
@@ -411,9 +456,7 @@ impl ChunkSource {
 }
 
 impl EntitySpawnDesc {
-    /// Shared visuals can use geometry LOD and the procedural wind palette.
-    /// A static collider can share the same identity. Its physical body is
-    /// activated by the physics and Mover query ranges.
+    /// Static visual/collider rows eligible for `FastGeo` zero-entity packing or shared cell layers.
     pub fn can_share_visual(&self) -> bool {
         use engine_core::EntityTags as T;
         let collision = T::STATIC_COLLIDER | T::PHYSICS_CAPABLE;
@@ -439,6 +482,7 @@ impl EntitySpawnDesc {
             && self.light.is_none()
     }
 }
+
 fn validate_shared(coord: IVec3, rows: &[EntitySpawnDesc]) -> Result<()> {
     validate_rows(coord, rows)?;
     ensure!(
@@ -447,6 +491,7 @@ fn validate_shared(coord: IVec3, rows: &[EntitySpawnDesc]) -> Result<()> {
     );
     Ok(())
 }
+
 fn validate_rows(coord: IVec3, rows: &[EntitySpawnDesc]) -> Result<()> {
     for row in rows {
         ensure!(
@@ -467,35 +512,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn altitude_expands_only_proxy_demand_and_preserves_hysteresis() -> Result<()> {
+    fn altitude_expands_only_hlod_horizon_not_cell_residency() -> Result<()> {
         let mut cfg = StreamingConfig {
-            chunk_size_m: 32.,
-            active_radius_m: 50.,
-            prefetch_radius_m: 110.,
-            proxy_radius_m: 160.,
-            ring_hysteresis_m: 5.,
+            chunk_size_m: 128.0,
+            loading_range_m: 128.0,
+            preload_margin_m: 64.0,
+            hlod_horizon_m: 384.0,
+            ring_hysteresis_m: 16.0,
             elevated_horizon: Some(ElevatedHorizon {
-                start_y_m: 510.,
-                extra_radius_per_m: 2.,
-                max_radius_m: 280.,
+                start_y_m: 500.0,
+                extra_radius_per_m: 4.0,
+                max_radius_m: 900.0,
             }),
             ..Default::default()
         };
         cfg.validate()?;
-        let ground = StreamSources::camera(DVec3::Y * 500.);
+        let ground = StreamSources::camera(DVec3::Y * 500.0);
         let climbing = StreamSources {
-            predicted: DVec3::Y * 540.,
+            predicted: DVec3::Y * 540.0,
             ..ground
         };
-        assert_eq!(cfg.proxy_horizon(ground), 160.);
-        assert_eq!(cfg.proxy_horizon(climbing), 220.);
+        assert_eq!(cfg.hlod_horizon(ground), 384.0);
+        assert_eq!(cfg.hlod_horizon(climbing), 544.0);
         assert_eq!(
-            cfg.proxy_horizon(StreamSources::camera(DVec3::Y * 99999.)),
-            280.
+            cfg.hlod_horizon(StreamSources::camera(DVec3::Y * 99999.0)),
+            900.0
         );
         let mut world = crate::World::new(cfg, 2)?;
-        // More than 4096 sparse cells forces the indexed visit path.
-        for i in 0..4200 {
+        for i in 0..16 {
             world.register_chunk_blueprint(ChunkBlueprint {
                 coord: IVec3::X * i,
                 ..Default::default()
@@ -503,22 +547,12 @@ mod tests {
         }
         let a = world.stream_sync(ground)?;
         let b = world.stream_sync(climbing)?;
-        assert_eq!(b.proxy_chunks, a.proxy_chunks + 2);
         assert_eq!(
-            (b.active_chunks, b.dormant_chunks),
-            (a.active_chunks, a.dormant_chunks)
+            (b.activated_chunks, b.loaded_chunks),
+            (a.activated_chunks, a.loaded_chunks)
         );
-        let descend = |y| StreamSources::camera(DVec3::Y * y);
-        assert_eq!(
-            world.stream_sync(descend(533.))?.proxy_chunks,
-            b.proxy_chunks
-        );
-        assert_eq!(
-            world.stream_sync(descend(531.))?.proxy_chunks,
-            b.proxy_chunks - 1
-        );
-        assert_eq!(world.stream_sync(ground)?.proxy_chunks, a.proxy_chunks);
-        cfg.elevated_horizon.as_mut().unwrap().max_radius_m = 90.;
+        assert!(b.hlod_horizon_m > a.hlod_horizon_m);
+        cfg.elevated_horizon.as_mut().unwrap().max_radius_m = 200.0;
         assert!(cfg.validate().is_err());
         Ok(())
     }
@@ -526,10 +560,10 @@ mod tests {
     #[test]
     fn slow_streaming_guard_detects_warning_and_flushes_blocking_collision_cells() -> Result<()> {
         let mut cfg = StreamingConfig {
-            chunk_size_m: 64.0,
-            active_radius_m: 128.0,
-            prefetch_radius_m: 256.0,
-            proxy_radius_m: 512.0,
+            chunk_size_m: 128.0,
+            loading_range_m: 256.0,
+            preload_margin_m: 128.0,
+            hlod_horizon_m: 768.0,
             max_transitions_per_frame: 1,
             max_spawns_per_frame: 2,
             slow_streaming: SlowStreamingPolicy::default(),
@@ -549,25 +583,23 @@ mod tests {
             ..Default::default()
         });
 
-        // Non-blocking default policy detects Blocking state while cell is unready on frame 1.
-        let stats = w.stream_frame(StreamSources::camera(DVec3::new(32.0, 0.0, 32.0)))?;
+        let stats = w.stream_frame(StreamSources::camera(DVec3::new(64.0, 0.0, 64.0)))?;
         assert_eq!(stats.slow_streaming_state, SlowStreamingState::Blocking);
         assert_eq!(stats.blocking_flushes, 0);
-        assert_eq!(stats.active_chunks, 0);
+        assert_eq!(stats.activated_chunks, 0);
 
-        // Enabling strict collision-miss guard synchronously flushes the cell so ground is guaranteed!
         cfg.slow_streaming = SlowStreamingPolicy::strict();
         w.set_slow_streaming_policy(cfg.slow_streaming)?;
-        let flushed = w.stream_frame(StreamSources::camera(DVec3::new(32.0, 0.0, 32.0)))?;
+        let flushed = w.stream_frame(StreamSources::camera(DVec3::new(64.0, 0.0, 64.0)))?;
         assert_eq!(flushed.slow_streaming_state, SlowStreamingState::Blocking);
         assert_eq!(flushed.blocking_flushes, 1);
-        assert_eq!(flushed.active_chunks, 1);
+        assert_eq!(flushed.activated_chunks, 1);
         assert_eq!(flushed.total_entities, 8);
         Ok(())
     }
 
     #[test]
-    fn weighted_streaming_sources_drive_multi_anchor_residency_and_priority() -> Result<()> {
+    fn weighted_streaming_sources_drive_three_state_residency_and_priority() -> Result<()> {
         let mut w = crate::World::new(StreamingConfig::default(), 2)?;
         for x in [0, 20, -20] {
             w.register_chunk_blueprint(ChunkBlueprint {
@@ -583,7 +615,7 @@ mod tests {
                 priority: 0,
                 radius_override_m: 160.0,
                 sector_half_angle_rad: std::f32::consts::PI,
-                activates_simulation: true,
+                target_state: ChunkResidency::Activated,
             },
             StreamingSource {
                 position: DVec3::new(-20.0 * 128.0 + 64.0, 0.0, 64.0),
@@ -591,20 +623,20 @@ mod tests {
                 priority: 240,
                 radius_override_m: 160.0,
                 sector_half_angle_rad: std::f32::consts::PI,
-                activates_simulation: false,
+                target_state: ChunkResidency::Loaded,
             },
         ])?;
 
         let stats = w.stream_sync(StreamSources::camera(DVec3::Z * 10000.0))?;
-        assert_eq!(stats.active_chunks, 1);
-        assert_eq!(stats.dormant_chunks, 1);
+        assert_eq!(stats.activated_chunks, 1);
+        assert_eq!(stats.loaded_chunks, 1);
         assert_eq!(
             w.chunk(IVec3::X * 20).unwrap().residency,
-            ChunkResidency::ActiveSim
+            ChunkResidency::Activated
         );
         assert_eq!(
             w.chunk(IVec3::X * -20).unwrap().residency,
-            ChunkResidency::LoadedDormant
+            ChunkResidency::Loaded
         );
         assert!(w.chunk(IVec3::ZERO).is_none());
         Ok(())

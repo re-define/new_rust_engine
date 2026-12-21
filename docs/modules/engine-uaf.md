@@ -19,7 +19,8 @@
 | 文件 / 子模块路径 | 核心职责与关键类型 |
 | :--- | :--- |
 | [Cargo.toml](../../crates/engine-uaf/Cargo.toml) | Crate 清单：生产依赖仅含 `anyhow`、`engine-assets`、`engine-core`、`engine-jobs`、`glam`、`serde`、`serde_json`；`engine-mover` 与 `engine-physics` 仅存在于 `[dev-dependencies]` |
-| [src/lib.rs](../../crates/engine-uaf/src/lib.rs) | 公共门面导出及公共数学辅助（`smoothstep`、`shortest_yaw_delta`） |
+| [src/lib.rs](../../crates/engine-uaf/src/lib.rs) | 公共门面导出（含 `UafActivationConfig`）及公共数学辅助（`smoothstep`、`shortest_yaw_delta`） |
+| [src/activation.rs](../../crates/engine-uaf/src/activation.rs) | 模块自治动画激活策略：`UafActivationConfig`（`active: 128..144 m` 迟滞环与 `reduced_rate_m: 64 m` 远景降频阈值），彻底脱离 `World::stream` 决策 |
 | **抽象骨架子系统** | [src/abstract_skeleton.rs](../../crates/engine-uaf/src/abstract_skeleton.rs)（门面） |
 | ├── [collections.rs](../../crates/engine-uaf/src/abstract_skeleton/collections.rs) | 128 位 FNV-1a `LabelGuid` / `SetGuid`、`AttributeType`、`AbstractSkeletonLabelCollection`、`AbstractSkeletonSetCollection` |
 | ├── [bindings.rs](../../crates/engine-uaf/src/abstract_skeleton/bindings.rs) | `TranslationRetargetMode`、`AbstractSkeletonLabelBinding`、`AbstractSkeletonSetBinding`、`STANDARD_BONE_LABELS`、`create_default_bindings` |
@@ -344,7 +345,7 @@ sequenceDiagram
 ### 6.1 验证命令
 
 ```powershell
-# 运行 engine-uaf 全部 89 项单元测试 + 15 项端到端攀爬/固定步集成测试（共 104 项）
+# 运行 engine-uaf 全部 90 项单元测试 + 15 项端到端攀爬/固定步集成测试（共 105 项）
 cargo test -p engine-uaf
 
 # 按子系统定向回归
@@ -362,10 +363,11 @@ cargo test -p engine-uaf --test traversal
 cargo test -p engine-runtime --test module_boundaries
 ```
 
-### 6.2 测试覆盖全景（共 104 项测试）
+### 6.2 测试覆盖全景（共 105 项测试）
 
 | 测试模块 | 数量 | 核心覆盖范围 |
 | :--- | :---: | :--- |
+| `activation::tests` | 1 | `UafActivationConfig` 128–144 m 动画激活迟滞环与 64 m 远景降频判定 |
 | `abstract_skeleton::tests` | 4 | 双不同命名规范骨架解耦、多 LOD `AttributeSchema` 与 5 种平移重定向、`BoneSpace` 网格旋转往返精度、图抽象遮罩与 `MeshSpace` 混合 |
 | `module::tests` | 4 | 默认角色模块 `GT`/`Init`/`WT`/`PrePhysics`/`PostPhysics` 线性化、`InitializeAndPause`、环检测、任务/事件生命周期/动作分流/发布态输出、跨 Actor 拓扑波次调度 |
 | `motion_bank::search::tests` | 1 | 离线 24D/6D `PcaKdTree` 持续性偏置、重选历史惩罚、邻近排除、有效跑道与平局顺序验证 |

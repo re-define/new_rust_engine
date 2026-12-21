@@ -56,6 +56,8 @@ use std::time::Instant;
 /// Top-level 3-Thread + Aux-Thread Engine Orchestrator.
 pub struct EngineRuntime {
     pub world: World,
+    /// Independent per-module activation bands (Physics, UAF, Mover, AI) decoupled from streaming.
+    pub simulation: crate::SimulationActivationConfig,
     higen: Option<crate::higen::HiGenRuntime>,
     /// Optional player/authority origin for simulation independent of the editor view.
     pub simulation_origin: Option<DVec3>,
@@ -230,6 +232,7 @@ impl EngineRuntime {
             cfg.worker_threads.clamp(2, 6),
             cfg.trace.clone(),
         ));
+        cfg.simulation.validate()?;
         let io = engine_jobs::io::IoPool::new(cfg.streaming.io_workers, cfg.trace.clone())?;
         let mut world = World::new(cfg.streaming, cfg.world_arena_mib)?;
         world.set_io_pool(&io);
@@ -254,6 +257,7 @@ impl EngineRuntime {
 
         Ok(Self {
             world,
+            simulation: cfg.simulation,
             higen: None,
             io,
             simulation_origin: None,
@@ -440,13 +444,13 @@ impl EngineRuntime {
                 "World",
                 "Streaming",
                 &[
-                    ("active", stream_stats.active_chunks.into()),
-                    ("physics", stream_stats.physics_chunks.into()),
-                    ("animation", stream_stats.animation_chunks.into()),
-                    ("mover", stream_stats.mover_chunks.into()),
-                    ("ai", stream_stats.ai_chunks.into()),
-                    ("dormant", stream_stats.dormant_chunks.into()),
-                    ("proxy", stream_stats.proxy_chunks.into()),
+                    ("activated", stream_stats.activated_chunks.into()),
+                    ("loaded", stream_stats.loaded_chunks.into()),
+                    ("unloaded", stream_stats.unloaded_blueprints.into()),
+                    ("skipped", stream_stats.skipped_updates.into()),
+                    ("fast_geo_pages", stream_stats.fast_geo_pages.into()),
+                    ("hlod_visible", stream_stats.hlod_visible_pages.into()),
+                    ("hlod_prewarm", stream_stats.hlod_prewarm_pages.into()),
                     ("deferred", stream_stats.deferred_transitions.into()),
                 ],
             );
@@ -459,6 +463,13 @@ impl EngineRuntime {
         let (metrics, rgba8) =
             self.render_thread
                 .render_frame(snapshot, self.render_config, readback_rgba)?;
+
+        // Close the GT <-> RT HLOD GPU residency feedback loop for ALL live scenes (UE 5.10 5-frame warmup).
+        if metrics.frame_id > 0
+            && let Some(index) = self.world.representation_index_mut()
+        {
+            index.report_pages_resident(&metrics.resident_static_pages);
+        }
 
         let outcome = FrameOutcome {
             rendered_view,

@@ -16,7 +16,9 @@ pub mod runtime;
 pub mod scene;
 mod simulation;
 pub use engine_telemetry as telemetry;
-pub use simulation::{AgentActivity, AgentCounts, AgentPart, AgentPolicy};
+pub use simulation::{
+    AgentActivity, AgentCounts, AgentPart, AgentPolicy, SimulationActivationConfig,
+};
 
 pub use engine_core::system_graph::SystemSpec;
 pub use engine_core::time::{FrameInput, FrameTime, TimeMode};

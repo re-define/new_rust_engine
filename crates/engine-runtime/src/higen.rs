@@ -179,6 +179,10 @@ impl HiGenRuntime {
                     }
 
                     if !page.is_empty() {
+                        page.compact_clusters(
+                            world.config().chunk_size_m,
+                            engine_world::FastGeoTransformMode::Auto,
+                        );
                         self.page_coords.insert(batch.page_tag, coord);
                         world.mount_fast_geo_page(Arc::new(page));
                     }

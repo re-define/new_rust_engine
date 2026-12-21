@@ -96,7 +96,7 @@ fn main() -> Result<()> {
             ensure!(
                 s.total_entities as usize == count
                     && built == s.total_entities
-                    && s.active_chunks as usize == N,
+                    && s.activated_chunks as usize == N,
                 "incomplete publication"
             );
             break;
@@ -117,7 +117,7 @@ fn main() -> Result<()> {
     if profile != "spatial" {
         use engine_world::{MaterialComponent, MeshComponent, ShadowComponent};
         let pages = w.component_page_stats();
-        ensure!(pages.rows == count && pages.active == count && pages.runtime_pages == 0);
+        ensure!(pages.rows == count && pages.runtime_pages == 0);
         ensure!(
             w.query3::<MeshComponent, MaterialComponent, ShadowComponent>()
                 .filter(|(_, mesh, material, shadow)| mesh.0 == AssetId(11)

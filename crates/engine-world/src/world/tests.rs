@@ -115,10 +115,8 @@ fn grid_summary_merges_residency_with_sparse_blueprints_in_row_order() -> Result
     for coord in [far, IVec3::ZERO, other] {
         w.register_chunk_blueprint(ChunkBlueprint {
             coord,
-            shared_entities: vec![],
             detail_entities: vec![EntitySpawnDesc::default()],
-            proxy_entities: vec![],
-            fast_geo: None,
+            ..Default::default()
         });
     }
     w.stream_sync(StreamSources::camera(DVec3::ZERO))?;
@@ -138,7 +136,7 @@ fn grid_summary_merges_residency_with_sparse_blueprints_in_row_order() -> Result
     assert_eq!(rows[0], (other, ChunkResidency::Unloaded, 0, 0));
     assert_eq!(rows[3], (far, ChunkResidency::Unloaded, 0, 0));
     assert_eq!((rows[1].2, rows[1].3), (1, 1));
-    assert_eq!(rows[2], (IVec3::ZERO, ChunkResidency::ActiveSim, 1, 1));
+    assert_eq!(rows[2], (IVec3::ZERO, ChunkResidency::Activated, 1, 1));
     w.unload_chunk(IVec3::ZERO);
     assert_eq!(
         w.chunk_grid_summary()[2],
@@ -148,23 +146,43 @@ fn grid_summary_merges_residency_with_sparse_blueprints_in_row_order() -> Result
 }
 
 #[test]
-fn sync_streaming_separates_simulation_and_view() {
-    let mut w = World::new(StreamingConfig::default(), 1).unwrap();
+fn quantized_pose_hash_skips_redundant_streaming_scans() -> Result<()> {
+    let mut w = World::new(StreamingConfig::default(), 2)?;
     w.register_chunk_blueprint(ChunkBlueprint {
-        shared_entities: vec![],
         coord: IVec3::ZERO,
         detail_entities: vec![EntitySpawnDesc::default()],
-        proxy_entities: vec![],
-        fast_geo: None,
+        ..Default::default()
     });
-    let stats = w
-        .stream_sync(StreamSources {
-            simulation: DVec3::X * 5000.,
-            ..StreamSources::camera(DVec3::ZERO)
-        })
-        .unwrap();
-    assert_eq!((stats.active_chunks, stats.dormant_chunks), (0, 1));
-    assert_eq!(w.update_streaming(DVec3::ZERO).unwrap().active_chunks, 1);
+    let view = crate::StreamView::new(DVec3::X, std::f32::consts::FRAC_PI_2, 16.0 / 9.0);
+    // Initial sync loads & activates cell (0,0).
+    let s0 = w.stream_sync_view(
+        StreamSources::camera(DVec3::new(10.0, 0.0, 10.0)),
+        view,
+        None,
+    )?;
+    assert_eq!(s0.activated_chunks, 1);
+    assert_eq!(s0.skipped_updates, 0);
+
+    // Moving 0.5m (< 4.0m location quantization) & 1 deg (< 10 deg rotation quantization) skips!
+    let s1 = w.stream_frame_view(
+        StreamSources::camera(DVec3::new(10.5, 0.0, 10.2)),
+        view,
+        1,
+        Some(0.016),
+    )?;
+    assert_eq!(s1.skipped_updates, 1);
+    assert_eq!(s1.activated_chunks, 1);
+
+    // Crossing the 4.0m bucket boundary re-runs the streaming policy!
+    let s2 = w.stream_frame_view(
+        StreamSources::camera(DVec3::new(16.0, 0.0, 10.0)),
+        view,
+        2,
+        Some(0.016),
+    )?;
+    assert_eq!(s2.skipped_updates, 0);
+    assert_eq!(s2.activated_chunks, 1);
+    Ok(())
 }
 
 #[test]
@@ -186,13 +204,12 @@ fn streamed_layers_never_own_runtime_actors_or_lose_precision() {
         .unwrap();
     w.hierarchy.attach(live, parent);
     w.register_chunk_blueprint(ChunkBlueprint {
-        shared_entities: vec![],
         coord: IVec3::ZERO,
         detail_entities: vec![EntitySpawnDesc::default()],
-        proxy_entities: vec![EntitySpawnDesc::default()],
-        fast_geo: None,
+        ..Default::default()
     });
-    for (distance, count) in [(0., 3), (1000., 3), (2500., 2), (0., 3)] {
+    // 0m -> Activated (3), 440m -> Loaded (3), 2500m -> Unloaded (2), 0m -> Activated (3).
+    for (distance, count) in [(0., 3), (440., 3), (2500., 2), (0., 3)] {
         let stats = w.update_streaming(DVec3::X * distance).unwrap();
         assert_eq!(stats.total_entities, count);
         assert!(w.is_alive(live));
@@ -209,20 +226,23 @@ fn streamed_layers_never_own_runtime_actors_or_lose_precision() {
 }
 
 #[test]
-fn file_streaming_is_bounded_cancellable_and_keeps_proxy_until_ready() {
+fn file_streaming_is_bounded_cancellable_and_toggles_loaded_to_activated_in_o1() {
     let cfg = StreamingConfig {
+        chunk_size_m: 128.0,
+        loading_range_m: 256.0,
+        preload_margin_m: 128.0,
+        hlod_horizon_m: 768.0,
+        ring_hysteresis_m: 32.0,
         max_transitions_per_frame: 1,
-        max_spawns_per_frame: 1,
+        max_spawns_per_frame: 2,
         ..Default::default()
     };
     let mut w = World::new(cfg, 1).unwrap();
     let path = std::env::temp_dir().join(format!("new-engine-cell-{}.json", std::process::id()));
     let cell = ChunkBlueprint {
-        shared_entities: vec![],
         coord: IVec3::ZERO,
-        proxy_entities: vec![EntitySpawnDesc::default()],
         detail_entities: vec![EntitySpawnDesc::default(); 2],
-        fast_geo: None,
+        ..Default::default()
     };
     std::fs::write(&path, serde_json::to_vec(&cell).unwrap()).unwrap();
     w.register_chunk_file(IVec3::ZERO, path.clone());
@@ -230,36 +250,32 @@ fn file_streaming_is_bounded_cancellable_and_keeps_proxy_until_ready() {
         coord: IVec3::X,
         ..cell.clone()
     });
-    let far = DVec3::new(1000., 0., 0.);
-    assert_eq!(w.update_streaming(far).unwrap().proxy_chunks, 2);
-    let near = StreamSources::camera(DVec3::ZERO);
-    let first = w.stream_frame(near).unwrap();
-    assert_eq!((first.proxy_chunks, first.deferred_transitions), (2, 2));
-    assert_eq!(
-        w.stream_frame(StreamSources::camera(far))
-            .unwrap()
-            .deferred_transitions,
-        0
-    );
-    let sources = StreamSources {
-        simulation: far,
-        ..near
-    };
+    // Preload ring for cell (0,0) and (1,0): x = 520 is ~392m from cell 0 edge (Unloaded) and ~264m from cell 1 edge (Loaded).
+    // At z = 320, x = 128: edge distance to BOTH cell (0,0) and cell (1,0) is 320 - 128 = 192m -> wait, 192 < 256 (Activated).
+    // At z = 440, x = 128: edge distance to BOTH cell (0,0) and cell (1,0) is 440 - 128 = 312m in (256, 384] -> BOTH Loaded!
+    let preload = StreamSources::camera(DVec3::new(128.0, 0.0, 440.0));
+    let away = StreamSources::camera(DVec3::new(128.0, 0.0, 2000.0));
+    let first = w.stream_frame(preload).unwrap();
+    assert_eq!(first.deferred_transitions, 2);
+    // Moving away cancels pending reads immediately.
+    assert_eq!(w.stream_frame(away).unwrap().deferred_transitions, 0);
+
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
-        let stats = w.stream_frame(sources).unwrap();
-        assert!(stats.prepared_chunks <= 1 && stats.active_chunks == 0);
-        assert_eq!(stats.dormant_chunks + stats.proxy_chunks, 2);
+        let stats = w.stream_frame(preload).unwrap();
+        assert!(stats.prepared_chunks <= 1 && stats.activated_chunks == 0);
         if stats.deferred_transitions == 0 {
-            assert_eq!((stats.total_entities, stats.dormant_chunks), (4, 2));
+            assert_eq!((stats.total_entities, stats.loaded_chunks), (4, 2));
             break;
         }
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    // Delete the file on disk! Loaded -> Activated MUST succeed in O(1) without touching disk!
     std::fs::remove_file(path).unwrap();
-    assert_eq!(w.stream_frame(near).unwrap().active_chunks, 1);
-    assert_eq!(w.stream_frame(near).unwrap().active_chunks, 2);
+    let near = StreamSources::camera(DVec3::new(128.0, 0.0, 64.0));
+    assert_eq!(w.stream_frame(near).unwrap().activated_chunks, 1);
+    assert_eq!(w.stream_frame(near).unwrap().activated_chunks, 2);
 }
 
 #[test]
@@ -284,7 +300,7 @@ fn synchronous_teleport_can_reuse_the_entire_arena() -> Result<()> {
     for z in [100, -100, 100] {
         let origin = w.chunk_origin(IVec3::new(0, 0, z));
         let stats = w.update_streaming(origin)?;
-        assert_eq!(stats.active_chunks, 16);
+        assert_eq!(stats.activated_chunks, 16);
         assert_eq!(stats.unloaded_blueprints, 16);
         assert_eq!(stats.total_entities, 16);
         assert_eq!(w.spatial.arena.free_blocks_count(), 0);
@@ -293,123 +309,141 @@ fn synchronous_teleport_can_reuse_the_entire_arena() -> Result<()> {
 }
 
 #[test]
-fn insufficient_space_preserves_resident_proxy() {
+fn insufficient_space_leaves_cell_unloaded_without_leaking_blocks() {
     let mut w = World::new(StreamingConfig::default(), 1).unwrap();
     w.register_chunk_blueprint(ChunkBlueprint {
-        shared_entities: vec![],
         coord: IVec3::ZERO,
-        proxy_entities: vec![EntitySpawnDesc::default()],
         detail_entities: vec![EntitySpawnDesc::default(); 16 * BLOCK_ENTITY_CAPACITY + 1],
-        fast_geo: None,
+        ..Default::default()
     });
-    w.update_streaming(DVec3::X * 1000.).unwrap();
     assert!(w.update_streaming(DVec3::ZERO).is_err());
-    assert_eq!(
-        w.spatial.chunks[&IVec3::ZERO].residency,
-        ChunkResidency::ProxyOnly
-    );
-    assert_eq!(w.spatial.arena.used_blocks_count(), 1);
+    assert!(!w.spatial.chunks.contains_key(&IVec3::ZERO));
+    assert_eq!(w.spatial.arena.used_blocks_count(), 0);
 }
 
 #[test]
-fn four_state_streaming_transitions() {
+fn three_state_streaming_transitions_and_decoupled_simulation() {
     let cfg = StreamingConfig::default();
     let mut world = World::new(cfg, 4).unwrap();
-    // Place blueprint well outside prefetch_radius_m (520m) so camera at origin sees ProxyOnly
-    let gx = ((cfg.prefetch_radius_m + cfg.chunk_size_m) / cfg.chunk_size_m).ceil() as i32;
-    let coord = IVec3::new(gx, 0, 0);
+    let coord = IVec3::new(0, 0, 0);
     let half = f64::from(cfg.chunk_size_m) * 0.5;
     let center = world.chunk_origin(coord) + DVec3::new(half, 0.0, half);
     world.register_chunk_blueprint(ChunkBlueprint {
-        shared_entities: vec![],
         coord,
-        proxy_entities: vec![EntitySpawnDesc {
-            name: "HLOD Proxy".into(),
-            world_position: center,
-            tags: EntityTags::VISIBLE | EntityTags::CAST_SHADOW,
-            ..Default::default()
-        }],
         detail_entities: vec![EntitySpawnDesc {
             name: "Full Shrine".into(),
             world_position: center,
             tags: EntityTags::VISIBLE | EntityTags::PHYSICS_CAPABLE | EntityTags::HAS_SKELETON,
             ..Default::default()
         }],
-        fast_geo: None,
-    });
-
-    // 1. Camera at origin (beyond prefetch_radius_m, inside proxy_radius_m -> ProxyOnly)
-    let s1 = world.update_streaming(DVec3::ZERO).unwrap();
-    assert_eq!(s1.proxy_chunks, 1);
-    assert_eq!(s1.active_chunks, 0);
-
-    // 2. Camera moves into mid prefetch ring (between active_radius_m and prefetch_radius_m -> LoadedDormant)
-    let mid_dist = f64::from((cfg.active_radius_m + cfg.prefetch_radius_m) * 0.5);
-    let s_mid = world
-        .update_streaming(DVec3::new(center.x - mid_dist, 0.0, center.z))
-        .unwrap();
-    assert_eq!(s_mid.dormant_chunks, 1);
-    assert_eq!(s_mid.active_chunks, 0);
-
-    // 3. Camera moves within active_radius_m -> ActiveSim (activates PHYSICS_ACTIVE | UAF_ACTIVE)
-    let near_dist = f64::from(cfg.active_radius_m * 0.5);
-    let s2 = world
-        .update_streaming(DVec3::new(center.x - near_dist, 0.0, center.z))
-        .unwrap();
-    assert_eq!(s2.active_chunks, 1);
-    let mut found_active = false;
-    world.for_each_entity(|_, _, _, row| {
-        if row
-            .tags
-            .contains(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE)
-        {
-            found_active = true;
-        }
-    });
-    assert!(found_active);
-
-    // 4. Downgrade only after the hysteresis band. Don't leave active flags on dormant entities.
-    let edge = f64::from(cfg.active_radius_m + cfg.ring_hysteresis_m);
-    assert_eq!(
-        world
-            .update_streaming(center + DVec3::X * edge)
-            .unwrap()
-            .active_chunks,
-        1
-    );
-    assert_eq!(
-        world
-            .update_streaming(center + DVec3::X * (edge + 1.0))
-            .unwrap()
-            .dormant_chunks,
-        1
-    );
-    let (entered, exited) = world.take_streaming_physics_events();
-    assert_eq!(entered.len(), 1);
-    assert_eq!(entered, exited);
-    let active = EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE;
-    assert!(!world.get_row(entered[0]).unwrap().tags.intersects(active));
-
-    // 5. Camera moves far beyond proxy_radius_m -> Unloaded, blocks returned
-    let far_x = center.x - f64::from(cfg.proxy_radius_m + cfg.ring_hysteresis_m + 200.0);
-    let s3 = world.update_streaming(DVec3::new(far_x, 0.0, 0.0)).unwrap();
-    assert_eq!(s3.active_chunks, 0);
-    assert_eq!(s3.dormant_chunks, 0);
-    assert_eq!(s3.proxy_chunks, 0);
-    assert_eq!(s3.unloaded_blueprints, 1);
-    assert!(!world.is_alive(entered[0]));
-    let replacement = ChunkBlueprint {
-        coord,
         ..Default::default()
-    };
-    world.register_chunk_blueprint(replacement);
+    });
+
+    // 1. Far beyond preload radius (loading_range + preload_margin = 384m from edge): Unloaded
+    let far_x = f64::from(cfg.chunk_size_m + cfg.preload_radius_m() + 100.0);
+    let s0 = world
+        .update_streaming(DVec3::new(far_x, 0.0, half))
+        .unwrap();
+    assert_eq!(s0.activated_chunks, 0);
+    assert_eq!(s0.loaded_chunks, 0);
+    assert_eq!(s0.unloaded_blueprints, 1);
+
+    // 2. Inside preload band (between 256m and 384m from cell edge): Loaded (staged, hidden)
+    let mid_x = f64::from(cfg.chunk_size_m + cfg.loading_range_m + cfg.preload_margin_m * 0.5);
+    let s1 = world
+        .update_streaming(DVec3::new(mid_x, 0.0, half))
+        .unwrap();
+    assert_eq!(s1.loaded_chunks, 1);
+    assert_eq!(s1.activated_chunks, 0);
+    assert!(world.drain_residency_changes().0.is_empty());
+
+    // 3. Inside loading_range_m (<= 256m from cell edge): Activated (emits residency_entered, NEVER sets PHYSICS_ACTIVE!)
+    let near_x = f64::from(cfg.chunk_size_m + cfg.loading_range_m * 0.5);
+    let s2 = world
+        .update_streaming(DVec3::new(near_x, 0.0, half))
+        .unwrap();
+    assert_eq!(s2.activated_chunks, 1);
+    assert_eq!(s2.loaded_chunks, 0);
+    let (entered, exited) = world.drain_residency_changes();
+    assert_eq!(entered.len(), 1);
+    assert!(exited.is_empty());
+    let shrine = entered[0];
+    assert!(world.is_entity_activated(shrine));
+    let tags = world.get_row(shrine).unwrap().tags;
+    assert!(!tags.intersects(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE));
+
+    // Independent module activates Physics only; UAF remains false.
+    world.set_entity_domain_active(shrine, crate::SimulationDomain::Physics, true);
+    assert!(
+        world
+            .get_row(shrine)
+            .unwrap()
+            .tags
+            .contains(EntityTags::PHYSICS_ACTIVE)
+    );
+    assert!(
+        !world
+            .get_row(shrine)
+            .unwrap()
+            .tags
+            .contains(EntityTags::UAF_ACTIVE)
+    );
+    world.take_streaming_physics_events();
+
+    // 4. Downgrade Activated -> Loaded only after ring_hysteresis_m (32m).
+    let edge_x = f64::from(cfg.chunk_size_m + cfg.loading_range_m + cfg.ring_hysteresis_m);
     assert_eq!(
         world
-            .update_streaming(DVec3::splat(far_x))
+            .update_streaming(DVec3::new(edge_x, 0.0, half))
             .unwrap()
-            .unloaded_blueprints,
+            .activated_chunks,
         1
     );
+    assert_eq!(
+        world
+            .update_streaming(DVec3::new(edge_x + 1.0, 0.0, half))
+            .unwrap()
+            .loaded_chunks,
+        1
+    );
+    assert!(!world.is_entity_activated(shrine));
+    assert_eq!(world.drain_residency_changes().1, vec![shrine]);
+    assert_eq!(world.take_streaming_physics_events().1, vec![shrine]);
+    assert!(
+        !world
+            .get_row(shrine)
+            .unwrap()
+            .tags
+            .intersects(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE)
+    );
+
+    // 5. Move beyond preload_radius_m + ring_hysteresis_m -> Unloaded, arena blocks reclaimed.
+    let unload_x =
+        f64::from(cfg.chunk_size_m + cfg.preload_radius_m() + cfg.ring_hysteresis_m + 10.0);
+    let s3 = world
+        .update_streaming(DVec3::new(unload_x, 0.0, half))
+        .unwrap();
+    assert_eq!(s3.activated_chunks, 0);
+    assert_eq!(s3.loaded_chunks, 0);
+    assert_eq!(s3.unloaded_blueprints, 1);
+    assert!(!world.is_alive(shrine));
+}
+
+#[test]
+fn lh_grid_oversized_cell_promotes_and_streams_by_content_bounds() -> Result<()> {
+    let mut w = World::new(StreamingConfig::default(), 2)?;
+    // Cell (0,0) has a giant landmark spanning x in [0, 600] (well beyond 128m cell width!).
+    w.register_chunk_blueprint(ChunkBlueprint {
+        coord: IVec3::ZERO,
+        detail_entities: vec![EntitySpawnDesc::default()],
+        content_bounds: Some([DVec3::new(0.0, 0.0, 0.0), DVec3::new(600.0, 50.0, 128.0)]),
+        ..Default::default()
+    });
+    // Camera at x = 800 is 672m away from cell (0,0)'s 128m box (would be Unloaded),
+    // but only 200m away from the promoted landmark's content_bounds (<= 256m -> Activated!).
+    let stats = w.update_streaming(DVec3::new(800.0, 0.0, 64.0))?;
+    assert_eq!(stats.activated_chunks, 1);
+    Ok(())
 }
 
 #[test]

@@ -17,8 +17,9 @@
 
 | 文件路径 | 核心职责与关键导出类型 |
 | :--- | :--- |
-| [Cargo.toml](../../crates/engine-physics/Cargo.toml) | Crate 清单：依赖 `anyhow`、`crossbeam-channel`、`engine-assets`、`engine-core`、`glam`、`rapier3d` |
-| [src/lib.rs](../../crates/engine-physics/src/lib.rs) | 公共门面导出：`PhysicsBackend`、`PhysicsSceneQuery`、`SubstepQuery`、`QueryWorld`、`QueryView`、`RapierBackend`、`PhysicsThread`、`PhysicsShape`、`PhysicsStamp` 等 |
+| [Cargo.toml](../../crates/engine-physics/Cargo.toml) | Crate 清单：依赖 `anyhow`、`crossbeam-channel`、`engine-assets`、`engine-core`、`glam`、`rapier3d`、`serde` |
+| [src/lib.rs](../../crates/engine-physics/src/lib.rs) | 公共门面导出：`PhysicsActivationConfig`、`PhysicsBackend`、`PhysicsSceneQuery`、`SubstepQuery`、`QueryWorld`、`QueryView`、`RapierBackend`、`PhysicsThread`、`PhysicsShape`、`PhysicsStamp` 等 |
+| [src/activation.rs](../../crates/engine-physics/src/activation.rs) | 模块自治物理激活策略：`PhysicsActivationConfig`（动态刚体 `body: 128..144 m` 与静态查询 `query: 192..224 m` 双迟滞环），彻底脱离 `World::stream` 决策 |
 | [src/backend.rs](../../crates/engine-physics/src/backend.rs) | 后端抽象与契约类型：`BodyKind`、`PhysicsBodySpawn`、`ContactEvent`、`StepImpulses`、`TriggerEvent`、`SweepHit`、`JointLink`、`JointDrive`、`PhysicsInputBuffer`、`PhysicsOutputBuffer`、`QueryFilter`、`PhysicsSceneQuery`、`SubstepQuery`、`PhysicsBackend` |
 | [src/geometry.rs](../../crates/engine-physics/src/geometry.rs) | 不可变形状构建（`PhysicsShape` 覆盖 `Box`/`Sphere`/`CapsuleY`/`ConvexHull`/`TriMesh`/`HeightField`/`Compound`）、LWC 浮动原点量化（`next_origin`、`world_to_local`、`local_to_world`、`local_pose`）与子步刚体插值（`substep_pose`） |
 | [src/query.rs](../../crates/engine-physics/src/query.rs) | 游戏侧同步空间查询引擎：`QueryWorld`、静态/动态双 `ProxyPartition`（双 `Qbvh<u32>`）、多子步运动学 Swept AABB、`QueryView<'a>`、`ResolvedFilter` 与 `PhysicsSceneQuery` 实现 |
@@ -293,6 +294,7 @@ cargo test -p engine-runtime --test module_boundaries
 
 | 测试文件 | 测试用例 | 验证核心不变量 |
 | :--- | :--- | :--- |
+| [src/activation.rs](../../crates/engine-physics/src/activation.rs) | `physics_activation_hysteresis_separates_body_and_query_bands` | 刚体（128–144 m）与静态查询（192–224 m）双迟滞带及多原点激活判定 |
 | [src/backend.rs](../../crates/engine-physics/src/backend.rs) | `impact_is_peak_of_step_sums_and_a_zero_step_is_not_a_release` | `StepImpulses` 单步求和、跨步取峰值以及零步不误判释放 |
 | [src/query/tests.rs](../../crates/engine-physics/src/query/tests.rs) | `zero_step_spawn_move_resize_rebase_remove_and_reuse_slot` | 零步帧增删改形状、$8\times 10^6\text{ m}$ 级 LWC 重基与 `swap_remove` 槽位复用 |
 | [src/query/tests.rs](../../crates/engine-physics/src/query/tests.rs) | `platform_steps_match_the_solver_path_and_ignore_owned_bones` | 多子步平台轨迹与求解器一致、同属骨骼被查询排除 |

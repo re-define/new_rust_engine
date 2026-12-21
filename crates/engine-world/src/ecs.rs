@@ -397,7 +397,7 @@ mod tests {
             ..Default::default()
         });
         w.update_streaming(DVec3::ZERO)?;
-        let ids = w.take_streaming_physics_events().0;
+        let ids = w.drain_residency_changes().0;
         for &id in &ids {
             w.insert_component(id, 17_u32);
         }
@@ -415,23 +415,22 @@ mod tests {
         );
         assert_eq!(w.query::<u32>().count(), 2);
         assert!(!w.is_alive(ids[1]));
-        let (_, exited) = w.take_streaming_physics_events();
-        assert_eq!(exited.len(), 3);
-        assert!(ids.iter().all(|id| exited.contains(id)));
+        let (_, exited) = w.drain_residency_changes();
+        assert_eq!(exited, vec![ids[1]]);
         let stats = w.update_streaming(DVec3::ZERO)?;
         assert_eq!(stats.total_entities, 3);
         assert_eq!(stats.committed_entities, 1);
-        let (entered, exited) = w.take_streaming_physics_events();
-        assert_eq!(entered.len(), 3);
-        assert!(entered.contains(&ids[0]) && entered.contains(&ids[2]) && exited.is_empty());
+        let (entered, exited) = w.drain_residency_changes();
+        assert_eq!(entered.len(), 1);
+        assert!(exited.is_empty());
         assert_eq!(w.component::<u32>(ids[2]), Some(&17));
-        let mut active = Vec::new();
-        w.for_each_tagged(
-            EntityTags::MOVABLE | EntityTags::PHYSICS_ACTIVE,
-            EntityTags::PROXY_LAYER,
-            |id| active.push(id),
-        );
-        assert_eq!(active.len(), 3);
+        let mut live_movable = Vec::new();
+        w.for_each_tagged(EntityTags::MOVABLE, EntityTags::PROXY_LAYER, |id| {
+            live_movable.push(id)
+        });
+        assert_eq!(live_movable.len(), 3);
+        w.set_entity_sim_active(ids[0], true);
+        w.take_streaming_physics_events();
         w.set_entity_sim_active(ids[0], false);
         w.despawn(ids[0]);
         assert_eq!(w.take_streaming_physics_events().1, vec![ids[0]]);
@@ -497,7 +496,7 @@ mod tests {
             StreamSources::camera(p(-0.01, -130.)),
             StreamSources::camera(p(25., -130.)),
             StreamSources {
-                simulation: p(-6000., -4500.),
+                authority: p(-6000., -4500.),
                 view: p(3100., 2933.),
                 predicted: p(3100., -2260.),
             },
@@ -601,7 +600,7 @@ mod tests {
             });
         }
         world.update_streaming(DVec3::ZERO)?;
-        let ids = world.take_streaming_physics_events().0;
+        let ids = world.drain_residency_changes().0;
         assert_eq!(ids.len(), 1200);
         let shared = Arc::new(7);
         world.insert_batch(ids.iter().map(|&id| (id, shared.clone())));
@@ -632,7 +631,7 @@ mod tests {
         assert_eq!(world.removed_since::<Arc<i32>>(tick).unwrap().count(), 600);
         world.update_streaming(DVec3::ZERO)?;
         assert_eq!(world.component_page_stats().cell_pages, 2);
-        let fresh = world.take_streaming_physics_events().0;
+        let fresh = world.drain_residency_changes().0;
         world.insert_batch(fresh.into_iter().map(|id| (id, shared.clone())));
         assert_eq!(world.component_page_stats().cached_pages, 0);
         assert_eq!(world.query_added::<Arc<i32>>(tick).count(), 600);
@@ -673,6 +672,7 @@ mod tests {
         assert_eq!(w.query_sparse::<AlertedTag>().count(), 0);
 
         // Unloading a streamed chunk also cleans up sparse tags on its entities.
+        w.drain_residency_changes();
         w.register_chunk_blueprint(ChunkBlueprint {
             coord: IVec3::ZERO,
             detail_entities: vec![
@@ -685,7 +685,7 @@ mod tests {
             ..Default::default()
         });
         w.update_streaming(DVec3::ZERO)?;
-        let ids = w.take_streaming_physics_events().0;
+        let ids = w.drain_residency_changes().0;
         for &id in &ids {
             assert!(w.insert_sparse(id, AlertedTag));
         }

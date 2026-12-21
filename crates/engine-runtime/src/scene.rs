@@ -87,6 +87,15 @@ impl SceneBuilder<'_> {
     pub fn add_agent(&mut self, npc: NpcAgent) {
         self.runtime.add_agent(npc);
     }
+    /// Override per-module simulation activation bands (Physics, UAF, Mover, AI) for this scene.
+    pub fn set_simulation_activation(
+        &mut self,
+        activation: crate::SimulationActivationConfig,
+    ) -> Result<()> {
+        activation.validate()?;
+        self.runtime.simulation = activation;
+        Ok(())
+    }
     /// Optional skeleton-specific bank and graph. Other rigs keep using the scene default.
     pub fn set_locomotion_for_skeleton(
         &mut self,
@@ -116,6 +125,8 @@ struct Manifest {
     npcs: usize,
     #[serde(default)]
     streaming: StreamingConfig,
+    #[serde(default)]
+    simulation: crate::SimulationActivationConfig,
     #[serde(default)]
     chunks: Vec<ExternalChunk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +165,7 @@ impl Manifest {
             );
         }
         self.streaming.validate()?;
+        self.simulation.validate()?;
         self.camera.validate()
     }
 }
@@ -316,6 +328,7 @@ impl<S> ScenePackage<S> {
         create: impl FnOnce(EngineConfig) -> Result<EngineRuntime>,
     ) -> Result<(EngineRuntime, S)> {
         config.streaming = self.manifest.streaming;
+        config.simulation = self.manifest.simulation;
         let trace = config.trace.clone();
         let startup = trace.startup();
         let _total = startup.span("Startup", "LoadScene");
@@ -428,7 +441,7 @@ mod tests {
         assert!(r.register("example", no_op, |eye| eye).is_err());
         let spec = serde_json::json!({
             "version":1,"title":"Test","builder":"example","npcs":0,
-            "streaming":{"active_radius_m":50},
+            "streaming":{"loading_range_m":50},
             "camera":{"tour_seconds":1,"fly_speed":2,"fov_y_degrees":60,"near":0.1,"keys":[
                 {"t":0,"eye":[0,0,1],"target":[0,0,0]},
                 {"t":1,"eye":[1,0,1],"target":[1,0,0]}]}
@@ -436,7 +449,7 @@ mod tests {
         let parse = |v: &serde_json::Value| r.parse(&v.to_string(), Path::new("test/scene.json"));
         let mut p = parse(&spec)?;
         assert_eq!(p.directory(), Path::new("test"));
-        assert_eq!(p.manifest.streaming.active_radius_m, 50.0);
+        assert_eq!(p.manifest.streaming.loading_range_m, 50.0);
         assert_eq!(p.sample_camera(0.5).0, DVec3::new(0.5, 0.0, 1.0));
         let mut override_path = spec["camera"].clone();
         override_path["fly_speed"] = 16.into();
@@ -452,7 +465,7 @@ mod tests {
             ("/builder", serde_json::json!("missing")),
             ("/version", serde_json::json!(2)),
             ("/streaming", serde_json::json!({"max_spawns_per_frame":0})),
-            ("/streaming/active_radius_m", serde_json::json!(4000)),
+            ("/streaming/loading_range_m", serde_json::json!(4000)),
             ("/camera/keys/1/t", serde_json::json!(0)),
             ("/camera/tour_seconds", serde_json::json!(0)),
             ("/camera/keys/1/target", serde_json::json!([1, 0, 1])),

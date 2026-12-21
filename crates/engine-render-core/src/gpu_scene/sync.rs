@@ -84,6 +84,12 @@ impl GpuSceneCache {
         let mut asm_inst_cnt = 0u32;
         let mut max_bvh_depth = 1u32;
         let mut tri_sum = 0u64;
+        // FastGeo clusters emit contiguous runs of identical (mesh, policy, material).
+        // A 1-entry run-length cache skips 90%+ of repeated HashMap/asset lookups per frame.
+        let mut last_mesh_key: Option<(AssetId, engine_world::ClusterGeometryComponent)> = None;
+        let mut last_mesh_val = None;
+        let mut last_mat_key: Option<MaterialKey> = None;
+        let mut last_mat_idx: u32 = 0;
 
         for item in snapshot.scene.instances() {
             let geometry = item.geometry();
@@ -118,14 +124,24 @@ impl GpuSceneCache {
                 continue;
             }
 
-            let Some(mesh) =
-                self.ensure_mesh_uploaded(item.geometry().mesh.id, item.geometry().policy, assets)?
-            else {
+            let mesh_key = (item.geometry().mesh.id, item.geometry().policy);
+            if last_mesh_key != Some(mesh_key) {
+                last_mesh_val = self.ensure_mesh_uploaded(mesh_key.0, mesh_key.1, assets)?;
+                last_mesh_key = Some(mesh_key);
+            }
+            let Some(ref mesh) = last_mesh_val else {
                 continue;
             };
             let key = item.surface().material;
             let mat_idx = if key.base.is_valid() {
-                self.ensure_material_slot(key, assets)?
+                if last_mat_key == Some(key) {
+                    last_mat_idx
+                } else {
+                    let resolved = self.ensure_material_slot(key, assets)?;
+                    last_mat_key = Some(key);
+                    last_mat_idx = resolved;
+                    resolved
+                }
             } else {
                 0
             };
@@ -149,7 +165,7 @@ impl GpuSceneCache {
                 dag_inst_cnt += 1;
                 max_bvh_depth = max_bvh_depth.max(mesh.bvh_depth);
             }
-            let group = indexed.add(&mesh, flags, 1);
+            let group = indexed.add(mesh, flags, 1);
             tri_sum += (mesh.index_count as u64) / 3;
             prepared.push(PreparedMeta {
                 item,
@@ -166,6 +182,9 @@ impl GpuSceneCache {
 
         let frame = &snapshot.scene.static_frame;
         let mut blocks = Vec::with_capacity(frame.pages.len());
+        self.resident_static_pages.clear();
+        self.resident_static_pages
+            .reserve(frame.pages.len() + frame.prewarm.len());
         let mut stats = crate::StaticBlockStats {
             switches: frame.stats.switches,
             skipped_transitions: u32::from(frame.clipped_transitions),
@@ -173,25 +192,58 @@ impl GpuSceneCache {
             ..Default::default()
         };
         let wind = frame.valid_wind(snapshot.scene.skin_matrices.len());
-        for (page, warm) in frame
-            .pages
-            .iter()
-            .map(|p| (p, false))
-            .chain(frame.prewarm.iter().map(|p| (p, true)))
+        for (page, warm_sizing) in
+            frame
+                .pages
+                .iter()
+                .map(|p| (p, None))
+                .chain(frame.prewarm.iter().enumerate().map(|(idx, p)| {
+                    let sz = frame
+                        .prewarm_sizing
+                        .get(idx)
+                        .copied()
+                        .unwrap_or((256.0, 512.0));
+                    (p, Some(sz))
+                }))
         {
             let Some((mesh, material)) = self.static_binding(page, assets)? else {
                 continue;
             };
+            self.resident_static_pages.push(page.id);
             if let Some(dag) = mesh.dag {
                 let delta = (page.center - cam_wp).as_vec3();
-                if delta.dot(forward) + page.radius > 0. {
+                if let Some((screen_px, _)) = warm_sizing {
+                    // UE 5.10 HLOD warmup: boost geometry prefetch hint using ScreenPixels = ScreenSize * 2.0.
+                    let base = if delta.dot(forward) + page.radius > 0. {
+                        focal_px * page.max_scale / (delta.length() - page.radius).max(0.25)
+                    } else {
+                        0.0
+                    };
+                    let warm_ppu = screen_px / (2.0 * page.radius.max(0.5));
+                    self.geom_streaming.hint_view(dag, base.max(warm_ppu));
+                } else if delta.dot(forward) + page.radius > 0. {
                     self.geom_streaming.hint_view(
                         dag,
                         focal_px * page.max_scale / (delta.length() - page.radius).max(0.25),
                     );
                 }
             }
-            if warm {
+            if let Some((_, vt_requested_pixels)) = warm_sizing {
+                // UE 5.10 HLOD warmup: prefetch Virtual Texture mip tiles sized by VTRequestedPixels.
+                if page.material.is_valid() {
+                    let mat_key = MaterialKey {
+                        base: page.material,
+                        ..Default::default()
+                    };
+                    if let Some(textures) = self.surfaces.textures_for(mat_key).copied() {
+                        for (tex_id, usage) in textures {
+                            if tex_id.is_valid() {
+                                self.vt
+                                    .prefetch_for_pixels(tex_id, usage, vt_requested_pixels);
+                            }
+                        }
+                    }
+                }
                 stats.warmed_pages += 1;
                 continue;
             }

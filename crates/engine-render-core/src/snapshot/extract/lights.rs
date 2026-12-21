@@ -34,6 +34,10 @@ impl ExtractionCache {
         let mut dir_lights = Vec::new();
         let mut local_lights = Vec::new();
         for (id, light) in world.query::<engine_world::LightComponent>() {
+            // Staged `Loaded` cells must not contribute lights until promoted to `Activated`.
+            if !world.is_entity_activated(id) {
+                continue;
+            }
             let Some(row) = world.get_row(id) else {
                 continue;
             };

@@ -28,28 +28,34 @@ pub(super) fn print_header(
         engine.world.arena().used_blocks_count(),
         engine.world.arena().total_blocks(),
     );
-    let ranges = sc.ranges();
+    let sim = &engine.simulation;
     println!(
-        "Simulation enter/exit (m)  physics {}/{} | animation {}/{} | mover {}/{} | AI {}/{} | background {}",
-        ranges.physics.enter_m,
-        ranges.physics.exit_m,
-        ranges.animation.enter_m,
-        ranges.animation.exit_m,
-        ranges.mover.enter_m,
-        ranges.mover.exit_m,
-        ranges.ai.enter_m,
-        ranges.ai.exit_m,
-        ranges.background_ai_m,
+        "Module Activation (m)      physics body {}/{} query {}/{} | animation {}/{} | mover {}/{} | AI {}/{} | background {}",
+        sim.physics.body.enter_m,
+        sim.physics.body.exit_m,
+        sim.physics.query.enter_m,
+        sim.physics.query.exit_m,
+        sim.animation.active.enter_m,
+        sim.animation.active.exit_m,
+        sim.mover.active.enter_m,
+        sim.mover.active.exit_m,
+        sim.ai.enter_m,
+        sim.ai.exit_m,
+        sim.background_ai_m,
     );
     println!(
-        "Streaming Config: Chunk {:.0}m | Detail {:.0}m | Horizon {:.0}m | Chunks A:{} D:{} P:{} U:{}",
+        "Streaming Config: Cell {:.0}m | LoadRange {:.0}m (+{:.0}m preload) | HLOD Horizon {:.0}m | Cells A:{} L:{} U:{} | FastGeo {}p/{}c/{}i/{}col",
         sc.chunk_size_m,
-        sc.prefetch_radius_m,
-        st.proxy_horizon_m,
-        st.active_chunks,
-        st.dormant_chunks,
-        st.proxy_chunks,
+        sc.loading_range_m,
+        sc.preload_margin_m,
+        st.hlod_horizon_m,
+        st.activated_chunks,
+        st.loaded_chunks,
         st.unloaded_blueprints,
+        st.fast_geo_pages,
+        st.fast_geo_clusters,
+        st.fast_geo_instances,
+        st.fast_geo_colliders,
     );
 }
 
@@ -202,11 +208,17 @@ pub(super) fn print_summary(
         cpu.agents.map(|v| v as f64 / frames as f64)
     );
     println!(
-        "World proxies   : horizon {:.1}..{:.1} m | resident {}..{} cells | peak blocks {}/{}",
+        "World partition : HLOD horizon {:.1}..{:.1} m | activated {}..{} cells | skipped_scans {} | hlod_warmup_held {} | FastGeo {}p/{}c/{}i ({} compressed) | peak blocks {}/{}",
         cpu.horizon.0,
         cpu.horizon.1,
-        cpu.proxies.0,
-        cpu.proxies.1,
+        cpu.activated_cells.0,
+        cpu.activated_cells.1,
+        cpu.skipped_updates,
+        cpu.hlod_warmup_held,
+        engine.world.fast_geo_page_count(),
+        engine.world.fast_geo_cluster_count(),
+        engine.world.fast_geo_instance_count(),
+        engine.world.fast_geo_compressed_cluster_count(),
         cpu.peak_blocks,
         engine.world.arena().total_blocks()
     );

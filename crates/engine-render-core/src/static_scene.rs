@@ -1,6 +1,7 @@
 //! The render partition owns immutable blocks, independently of the ECS cells.
 //! Only the selected block handles cross the game/render thread boundary.
 mod aggregate;
+pub use aggregate::HlodLayerType;
 pub use aggregate::cache::ReductionCache;
 pub mod archive;
 mod build;
@@ -84,6 +85,9 @@ pub struct StaticPage {
     pub center: DVec3,
     pub radius: f32,
     pub max_scale: f32,
+    /// UE 5.10 HLOD layer type (`Instancing`, `MergedMesh`, or `SimplifiedMesh`).
+    #[serde(default)]
+    pub layer_type: HlodLayerType,
 }
 impl StaticPage {
     pub fn is_aggregate(&self) -> bool {
@@ -126,6 +130,8 @@ pub struct StaticFrame {
     directory: Arc<[Arc<StaticPage>]>,
     pub pages: Vec<Arc<StaticPage>>,
     pub prewarm: Vec<Arc<StaticPage>>,
+    /// Per-prewarm-page UE 5.10 screen-pixel & VT mip sizing `(screen_pixels, vt_requested_pixels)`.
+    pub prewarm_sizing: Vec<(f32, f32)>,
     pub(crate) overlap: Option<Box<handoff::Overlap>>,
     pub(crate) boundary: Option<Box<handoff::Overlap>>,
     /// A visibility-only fade was shortened to respect the presentation budget.
@@ -180,19 +186,25 @@ impl StaticFrame {
                 }
             }
         }
-        let prewarm = selection
-            .prewarm
-            .iter()
-            .filter_map(|&id| {
-                let p = &scene.pages[id as usize];
-                (scene.is_ready(p) && !fallback.contains(&id)).then(|| Arc::clone(p))
-            })
-            .collect();
+        let mut prewarm = Vec::with_capacity(selection.prewarm.len());
+        let mut prewarm_sizing = Vec::with_capacity(selection.prewarm.len());
+        for (idx, &id) in selection.prewarm.iter().enumerate() {
+            let p = &scene.pages[id as usize];
+            if scene.is_ready(p) && !fallback.contains(&id) {
+                prewarm.push(Arc::clone(p));
+                let sizing = selection
+                    .prewarm_requests
+                    .get(idx)
+                    .map_or((256.0, 512.0), |r| (r.screen_pixels, r.vt_requested_pixels));
+                prewarm_sizing.push(sizing);
+            }
+        }
         Self {
             directory: Arc::clone(&scene.pages),
             row_count: pages.iter().map(|p| p.rows.len()).sum(),
             pages,
             prewarm,
+            prewarm_sizing,
             overlap: None,
             boundary: None,
             clipped_transitions: false,
@@ -203,18 +215,41 @@ impl StaticFrame {
     }
 }
 
-/// Opt in at the scene boundary. The remaining cell payload is still a regular
-/// blueprint and may be cooked, loaded asynchronously and upgraded normally.
+/// Opt in at the scene boundary. Static detail visuals and static colliders are transformed
+/// via UE 5.10-style `FastGeoCellTransformer` into zero-entity compressed `FastGeoStaticCluster`
+/// pages, while distant horizon geometry builds into the multi-level `StaticScene` HLOD hierarchy.
+/// Remaining dynamic/named/light rows stay in regular `ChunkBlueprint` cells.
 pub fn install_cells(
     world: &mut World,
     assets: &AssetRegistry,
     cells: impl IntoIterator<Item = ChunkBlueprint>,
 ) -> Result<()> {
+    let chunk_size_m = world.config().chunk_size_m;
     let Some(cfg) = world.config().representation else {
-        for cell in cells {
-            world.register_chunk_blueprint(cell);
+        let transformer = engine_world::FastGeoCellTransformer {
+            chunk_size_m,
+            transform_mode: engine_world::FastGeoTransformMode::Auto,
+            pack_detail_visuals: true,
+            pack_shared_visuals: true,
+        };
+        for mut cell in cells {
+            transformer.transform_blueprint(&mut cell);
+            if !(cell.shared_entities.is_empty()
+                && cell.detail_entities.is_empty()
+                && cell.fast_geo.is_none())
+            {
+                world.register_chunk_blueprint(cell);
+            }
         }
         return Ok(());
+    };
+    let transformer = engine_world::FastGeoCellTransformer {
+        chunk_size_m,
+        transform_mode: engine_world::FastGeoTransformMode::Auto,
+        pack_detail_visuals: true,
+        // Horizon `shared_entities` visuals build into the multi-level HLOD hierarchy below;
+        // their static colliders & NaniteAssembly props still migrate cleanly into `FastGeoPage`.
+        pack_shared_visuals: false,
     };
     let mut source = build::Sources::default();
     if let Some(scene) = world.resource::<StaticScene>() {
@@ -222,15 +257,14 @@ pub fn install_cells(
     }
     let mut remaining = Vec::new();
     for mut cell in cells {
+        // 1. FastGeo cell transform: packs static colliders, NaniteAssembly props, and cell-local
+        //    static detail visuals into compressed zero-entity `FastGeoStaticCluster` batches.
+        transformer.transform_blueprint(&mut cell);
+        // 2. Distant HLOD representation extraction for horizon `shared_entities`.
         source.extract(&mut cell.shared_entities, true, cfg, assets)?;
-        // A hand-authored far replacement may correspond to any detail row.
-        // Keep that authored pair together, including during a cell swap.
-        if cell.proxy_entities.is_empty() {
-            source.extract(&mut cell.detail_entities, false, cfg, assets)?;
-        }
         if !(cell.shared_entities.is_empty()
-            && cell.proxy_entities.is_empty()
-            && cell.detail_entities.is_empty())
+            && cell.detail_entities.is_empty()
+            && cell.fast_geo.is_none())
         {
             remaining.push(cell);
         }

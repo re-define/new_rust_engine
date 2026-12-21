@@ -535,12 +535,12 @@ pub(super) fn install(
         direction_weight: 0.60,
         max_budget_ms: 2.0,
         tiers: vec![
-            // Tier 0: 48m fjord basalt outcrops & modular Nanite Assembly alpine spruces
+            // Tier 0: 128m World Partition-aligned fjord basalt outcrops & modular Nanite Assembly alpine spruces
             HiGenTier {
-                grid_size_m: 48.0,
-                generation_radius_m: 150.0,
-                cleanup_radius_m: 196.0,
-                max_cells_per_frame: 6,
+                grid_size_m: 128.0,
+                generation_radius_m: 192.0,
+                cleanup_radius_m: 240.0,
+                max_cells_per_frame: 4,
                 rules: vec![
                     BiomeLayerRule {
                         layer_id: LAYER_SPRUCE_ASSEMBLY,
@@ -551,7 +551,7 @@ pub(super) fn install(
                         min_shore_dist: 4.0,
                         competition_radius: 13.0,
                         scale_range: [0.78, 1.18],
-                        candidates_per_chunk: 14,
+                        candidates_per_chunk: 56,
                     },
                     BiomeLayerRule {
                         layer_id: LAYER_BASALT_CRAG,
@@ -562,7 +562,7 @@ pub(super) fn install(
                         min_shore_dist: 1.5,
                         competition_radius: 8.5,
                         scale_range: [0.75, 1.35],
-                        candidates_per_chunk: 20,
+                        candidates_per_chunk: 84,
                     },
                 ],
                 options: BiomeEvaluationOptions {
@@ -570,12 +570,12 @@ pub(super) fn install(
                     steepness_falloff: 0.14,
                 },
             },
-            // Tier 1: 32m near-field fjord granite scree & mossy boulders
+            // Tier 1: 64m power-of-two sub-grid near-field fjord granite scree & mossy boulders
             HiGenTier {
-                grid_size_m: 32.0,
-                generation_radius_m: 100.0,
-                cleanup_radius_m: 138.0,
-                max_cells_per_frame: 8,
+                grid_size_m: 64.0,
+                generation_radius_m: 128.0,
+                cleanup_radius_m: 168.0,
+                max_cells_per_frame: 6,
                 rules: vec![BiomeLayerRule {
                     layer_id: LAYER_FJORD_BOULDER,
                     min_altitude: 1.5,
@@ -585,7 +585,7 @@ pub(super) fn install(
                     min_shore_dist: 1.0,
                     competition_radius: 6.0,
                     scale_range: [0.65, 1.25],
-                    candidates_per_chunk: 18,
+                    candidates_per_chunk: 44,
                 }],
                 options: BiomeEvaluationOptions {
                     cross_layer_exclusion: false,

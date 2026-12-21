@@ -4,33 +4,51 @@
   "title": "Afterlight | Port Meridian",
   "npcs": 48,
   "streaming": {
-    "chunk_size_m": 48,
-    "active_radius_m": 80,
-    "prefetch_radius_m": 152,
-    "proxy_radius_m": 310,
+    "chunk_size_m": 128,
+    "loading_range_m": 160,
+    "preload_margin_m": 128,
+    "hlod_horizon_m": 312,
     "elevated_horizon": {
       "start_y_m": 16,
       "extra_radius_per_m": 3.2,
-      "max_radius_m": 716
+      "max_radius_m": 720
     },
     "representation": {
       "leaf_m": 128,
       "levels": 3,
-      "aggregate_m": 110,
+      "aggregate_m": 128,
       "hysteresis_m": 18,
       "prewarm_m": 56,
-      "max_error_px": 0.85
+      "max_error_px": 0.85,
+      "warmup_frames": 5
     },
     "view_coverage": {
-      "detail_ahead_m": 190,
-      "proxy_ahead_m": 166,
+      "detail_ahead_m": 192,
+      "hlod_ahead_m": 168,
       "prediction_limit_m": 64,
       "retention_s": 0.5
     },
+    "location_quantization_m": 4,
+    "rotation_quantization_deg": 10,
     "lookahead_s": 0.53,
-    "ring_hysteresis_m": 9,
+    "ring_hysteresis_m": 24,
     "max_transitions_per_frame": 28,
     "max_spawns_per_frame": 1200
+  },
+  "simulation": {
+    "physics": {
+      "body": {"enter_m": 96, "exit_m": 112},
+      "query": {"enter_m": 160, "exit_m": 184}
+    },
+    "animation": {
+      "active": {"enter_m": 96, "exit_m": 112},
+      "reduced_rate_m": 56
+    },
+    "mover": {
+      "active": {"enter_m": 96, "exit_m": 112}
+    },
+    "ai": {"enter_m": 96, "exit_m": 112},
+    "background_ai_m": 224
   },
   "camera": {
     "tour_seconds": 100,

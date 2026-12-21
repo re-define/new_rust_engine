@@ -479,6 +479,56 @@ impl VirtualTextureSystem {
 
     /// Refresh resident runtime tiles in place as new data becomes available.
     /// Offscreen pages need no work until they are requested again.
+    /// UE 5.10 HLOD prewarm helper: enqueue non-resident coarse SVT tiles for `(id, usage)`
+    /// matching `requested_pixels = min(ScreenPixels * 2.0, 2048)` without flooding the priority queue.
+    pub fn prefetch_for_pixels(&mut self, id: AssetId, usage: TextureUsage, requested_pixels: f32) {
+        const MAX_PREFETCH_QUEUE: usize = 128;
+        if self.priority_svt_tiles.len() >= MAX_PREFETCH_QUEUE || !requested_pixels.is_finite() {
+            return;
+        }
+        let Some(&vt_id) = self.asset_to_vt.get(&(id, usage)) else {
+            return;
+        };
+        let Some(Some(entry)) = self.entries.get(vt_id as usize) else {
+            return;
+        };
+        let VtBacking::Tiled { pool, source, .. } = &entry.backing else {
+            return;
+        };
+        let mips = source.mips();
+        if mips.is_empty() {
+            return;
+        }
+        let max_dim = entry.desc.width.max(entry.desc.height).max(1) as f32;
+        let root_mip = (mips.len() - 1) as u32;
+        let mut target_mip = ((max_dim / requested_pixels.clamp(1.0, 2048.0))
+            .log2()
+            .floor()
+            .max(0.0) as u32)
+            .min(root_mip);
+        // Step coarser until the mip grid fits inside a bounded 4x4 prewarm footprint.
+        while target_mip < root_mip {
+            let m = mips[target_mip as usize];
+            if m.tiles_x.saturating_mul(m.tiles_y) <= 16 {
+                break;
+            }
+            target_mip += 1;
+        }
+        let m = mips[target_mip as usize];
+        let pool_resident = &self.pools[*pool as usize].resident;
+        for ty in 0..m.tiles_y {
+            for tx in 0..m.tiles_x {
+                if self.priority_svt_tiles.len() >= MAX_PREFETCH_QUEUE {
+                    return;
+                }
+                let key = pack_svt_tile_key(vt_id, target_mip, tx, ty);
+                if !pool_resident.contains_key(&key) {
+                    self.priority_svt_tiles.push_back(key);
+                }
+            }
+        }
+    }
+
     pub fn invalidate_runtime_texture(&mut self, id: AssetId, usage: TextureUsage) {
         let Some(&vt_id) = self.asset_to_vt.get(&(id, usage)) else {
             return;

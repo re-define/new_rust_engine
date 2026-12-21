@@ -18,7 +18,7 @@ mod streaming;
 mod tests;
 pub use streaming::prepare;
 const MAGIC: [u8; 8] = *b"NREHLOD\0";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const HEADER: u64 = 24;
 const MAX_CHUNK: u64 = 8 * 1024 * 1024;
 const MAX_DIRECTORY: u64 = 512 * 1024 * 1024;

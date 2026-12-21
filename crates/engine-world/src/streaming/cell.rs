@@ -3,8 +3,9 @@
 //! - v2: 3 layers (`shared`, `proxy`, `detail`)
 //! - v3: 4 layers (`shared`, `proxy`, `detail`, `fast_geo` zero-entity static batch)
 //!
-//! Transitions between detail and proxy read only their overlay without re-reading
-//! `shared` or `fast_geo`. Decoding maintains full backward compatibility with v1 & v2.
+//! Under UE-aligned 3-state streaming (`Unloaded / Loaded / Activated`), a cold load
+//! reads `shared`, `detail`, and `fast_geo` once (ignoring legacy `proxy` slots).
+//! Decoding maintains full backward compatibility with v1, v2, and v3 archives.
 
 use super::*;
 use crate::fast_geo::FastGeoPage;
@@ -52,8 +53,6 @@ impl ChunkBlueprint {
 pub(super) fn read(
     path: &std::path::Path,
     coord: IVec3,
-    detail: bool,
-    cold: bool,
     ctx: Option<&mut IoContext<'_>>,
 ) -> Result<CellRows> {
     let trace = ctx.as_ref().map(|c| c.trace());
@@ -65,7 +64,7 @@ pub(super) fn read(
     }
     drop(open);
     if magic == MAGIC {
-        return decode(file, coord, detail, cold, ctx);
+        return decode(file, coord, ctx);
     }
     ensure!(
         path.extension().is_none_or(|s| s != "wcell"),
@@ -84,21 +83,15 @@ pub(super) fn read(
     let bp: ChunkBlueprint = serde_json::from_slice(&bytes)?;
     ensure!(bp.coord == coord, "chunk coordinate mismatch");
     Ok(CellRows {
-        overlay: if detail {
-            bp.detail_entities
-        } else {
-            bp.proxy_entities
-        },
-        shared: if cold { bp.shared_entities } else { Vec::new() },
-        fast_geo: if cold { bp.fast_geo } else { None },
+        detail: bp.detail_entities,
+        shared: bp.shared_entities,
+        fast_geo: bp.fast_geo,
     })
 }
 
 fn decode(
     mut file: impl Read + Seek,
     coord: IVec3,
-    detail: bool,
-    cold: bool,
     mut ctx: Option<&mut IoContext<'_>>,
 ) -> Result<CellRows> {
     let trace = ctx.as_ref().map(|c| c.trace());
@@ -159,7 +152,7 @@ fn decode(
         Ok(payload)
     };
 
-    let shared = if cold && version >= 2 {
+    let shared = if version >= 2 {
         let payload = read_payload(0)?;
         let (rows, rest): (Vec<EntitySpawnDesc>, _) = postcard::take_from_bytes(&payload)?;
         ensure!(rest.is_empty(), "trailing cell data");
@@ -168,14 +161,14 @@ fn decode(
         Vec::new()
     };
 
-    let overlay = {
-        let payload = read_payload(1 + usize::from(detail))?;
+    let detail = {
+        let payload = read_payload(2)?;
         let (rows, rest): (Vec<EntitySpawnDesc>, _) = postcard::take_from_bytes(&payload)?;
         ensure!(rest.is_empty(), "trailing cell data");
         rows
     };
 
-    let fast_geo = if cold && version >= 3 {
+    let fast_geo = if version >= 3 {
         let payload = read_payload(3)?;
         let (page, rest): (Option<FastGeoPage>, _) = postcard::take_from_bytes(&payload)?;
         ensure!(rest.is_empty(), "trailing cell data");
@@ -185,8 +178,8 @@ fn decode(
     };
 
     Ok(CellRows {
+        detail,
         shared,
-        overlay,
         fast_geo,
     })
 }
@@ -231,20 +224,27 @@ mod tests {
                 ..Default::default()
             }],
             fast_geo: Some(Arc::new(fg)),
+            ..Default::default()
         };
         bp.write_binary(&mut bytes)?;
 
-        let layer = |data: &[u8], detail| {
+        let decode_slice = |data: &[u8], coord| {
             let mut c = Cursor::new(data);
             c.set_position(8);
-            decode(c, bp.coord, detail, false, None).map(|r| r.overlay)
+            decode(c, coord, None)
         };
 
-        // v3 full cold decode restores shared, detail, AND fast_geo!
-        let mut c = Cursor::new(bytes.as_slice());
-        c.set_position(8);
-        let first = decode(c, bp.coord, true, true, None)?;
+        // v3 cold decode restores shared, detail, AND fast_geo in one pass.
+        let first = decode_slice(&bytes, bp.coord)?;
         assert_eq!(first.shared.len(), 1);
+        assert_eq!(first.detail.len(), 1);
+        assert_eq!(first.detail[0].name, bp.detail_entities[0].name);
+        assert_eq!(
+            first.detail[0].world_position,
+            bp.detail_entities[0].world_position
+        );
+        assert_eq!(first.detail[0].tags.0, 1 << 100);
+        assert_eq!(first.detail[0].light.unwrap().intensity, 12.);
         let fg_decoded = first
             .fast_geo
             .expect("v3 must decode FastGeoPage on cold read");
@@ -266,12 +266,10 @@ mod tests {
         ]
         .concat();
         v2_bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
-        let mut v2 = Cursor::new(&v2_bytes);
-        v2.set_position(8);
-        let dec_v2 = decode(v2, bp.coord, true, true, None)?;
+        let dec_v2 = decode_slice(&v2_bytes, bp.coord)?;
         assert_eq!(dec_v2.shared.len(), 1);
         assert!(dec_v2.fast_geo.is_none());
-        assert_eq!(dec_v2.overlay[0].name, bp.detail_entities[0].name);
+        assert_eq!(dec_v2.detail[0].name, bp.detail_entities[0].name);
 
         // Backward-compatibility check: synthesize v1 (2 directory entries: proxy + detail).
         let mut v1_bytes = [
@@ -281,53 +279,27 @@ mod tests {
         ]
         .concat();
         v1_bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
-        let mut v1 = Cursor::new(&v1_bytes);
-        v1.set_position(8);
-        let dec_v1 = decode(v1, bp.coord, true, true, None)?;
+        let dec_v1 = decode_slice(&v1_bytes, bp.coord)?;
         assert!(dec_v1.shared.is_empty());
         assert!(dec_v1.fast_geo.is_none());
-        assert_eq!(dec_v1.overlay[0].name, bp.detail_entities[0].name);
+        assert_eq!(dec_v1.detail[0].name, bp.detail_entities[0].name);
 
-        // Corrupt shared layer payload: cold read fails, warm detail read still succeeds!
+        // Corrupt shared layer payload: checksum fails.
         let mut bad_base = bytes.clone();
         bad_base[payload_start] ^= 1;
-        let mut c = Cursor::new(bad_base.as_slice());
-        c.set_position(8);
-        assert!(decode(c, bp.coord, false, true, None).is_err());
-        assert!(layer(&bad_base, true).is_ok());
+        assert!(decode_slice(&bad_base, bp.coord).is_err());
 
-        let rows = layer(&bytes, true)?;
-        assert_eq!(rows[0].name, bp.detail_entities[0].name);
-        assert_eq!(rows[0].world_position, bp.detail_entities[0].world_position);
-        assert_eq!(rows[0].tags.0, 1 << 100);
-        assert_eq!(rows[0].light.unwrap().intensity, 12.);
-        assert!(
-            decode(
-                {
-                    let mut c = Cursor::new(&bytes);
-                    c.set_position(8);
-                    c
-                },
-                IVec3::X,
-                false,
-                false,
-                None
-            )
-            .is_err()
-        );
-        assert!(layer(&bytes[..bytes.len() - 1], false).is_err());
+        // Coordinate mismatch and truncation fail cleanly.
+        assert!(decode_slice(&bytes, IVec3::X).is_err());
+        assert!(decode_slice(&bytes[..bytes.len() - 1], bp.coord).is_err());
 
-        // Corrupt fast_geo tail byte: cold read fails, warm proxy/detail reads unaffected!
+        // Corrupt fast_geo tail byte: checksum fails.
         *bytes.last_mut().unwrap() ^= 1;
-        let mut c = Cursor::new(&bytes);
-        c.set_position(8);
-        assert!(decode(c, bp.coord, true, true, None).is_err());
-        assert_eq!(layer(&bytes, false)?.len(), 1);
-        assert_eq!(layer(&bytes, true)?.len(), 1);
+        assert!(decode_slice(&bytes, bp.coord).is_err());
 
         // Unknown schema version fails.
         bytes[8] = 77;
-        assert!(layer(&bytes, false).is_err());
+        assert!(decode_slice(&bytes, bp.coord).is_err());
         Ok(())
     }
 }

@@ -7,10 +7,10 @@
 其七大核心职责为：
 1. **双域解耦存储（64 KiB 空间 SoA 块 + 32 KiB 分页原型 ECS + 零迁移稀疏集）**：将高频空间变换/标签/包围球保存在 `WorldMemoryArena` 的 64 KiB 缓存行对齐 SoA 块（`block_soa.rs`），将可选类型化组件保存在 32 KiB 幂次分页原型表（`ecs/pages.rs`、`ecs/archetype.rs`），并将瞬态状态标签存放在零迁移 `SparseSet<T>`（`ecs/sparse.rs`）。实体跨区块迁移仅搬移空间行，ECS 列与外部 `EntityId` 句柄保持 100% 稳定。
 2. **变更刻（`ChangeTick`）增量追踪与多线程并行调度器（`ecs/changes.rs`、`ecs/schedule/`）**：以每列每行 `ComponentTicks` + 512 位快速脏位掩码 + 4096 槽有界移除日志提供 `query_changed` / `query_added` / `removed_since` / `has_removed_since`；10 阶段 DAG `Schedule` 自动推导读写冒险并在 `WorkerPool` 上对不相交列并发派发。
-3. **World Partition 四态流式分区、多视图视锥优先级与 `.wcell` v3（`streaming/`、`world/partition/`、`persistence.rs`）**：实现 `Unloaded / ProxyOnly / LoadedDormant / ActiveSim` 迟滞状态机、4 域独立模拟激活带（Physics/Animation/Mover/AI）、视锥前向覆盖扩展、多视口联合计划（`MultiViewStreamPlan`）、加权多锚点（`StreamingSource`）、慢流式碰撞保护（`SlowStreamingPolicy`）及不可变蓝图上的持久化增量层（`WorldPersistenceStore`）。
+3. **World Partition 三态流式分区、UE 5.10 优先级与 `.wcell` v3（`streaming/`、`world/partition/`、`persistence.rs`）**：实现 `Unloaded / Loaded / Activated` 三态迟滞状态机、默认 128 m 网格、量化位姿哈希早退（4 m / 10°）、速度+视线复合权重（$r_d \cdot r_\theta$）、超大单元 `LooseHierarchicalGrid` 1/4 外伸晋升、$O(1)$ 零 I/O `Loaded <-> Activated` 切换、多视口联合计划（`MultiViewStreamPlan`）、加权多锚点（`StreamingSource`）、慢流式碰撞保护（`SlowStreamingPolicy`）及持久化增量层（`WorldPersistenceStore`）；`World::stream` 严禁直接修改任何模拟标签，只发布 `drain_residency_changes()` 由各模拟模块自主激活。
 4. **双空间查询结构（`lh_grid.rs`、`spatial_hash.rs`）**：提供支持自动地标提升与可选 3D 垂直分区的松散层次网格 `LooseHierarchicalGrid`，以及面向 AI 感知/群体避障的 2D XZ / 3D 均匀空间哈希网格 `SpatialHashGrid`。
-5. **零 ECS 静态几何通道（`fast_geo.rs`）与动态数据层（`data_layers.rs`）**：`FastGeoPage` 以不可变 `Arc` 批直接流式挂载静态实例与代理碰撞体（零 `EntityId`、零 64 KiB 块分配）；`DataLayerManager` 管理 `Unloaded / Loaded / Activated` 三态运行时内容叠加层。
-6. **层次场景图与骨骼插槽（`scene_graph.rs`、`world/hierarchy.rs`）与渲染表示索引（`representation.rs`）**：按拓扑深度升序单遍传播 `LocalTransform`；`RepresentationIndex` 独立驱动 HLOD 树形切面选择与 GPU 驻留预热闸门。
+5. **UE 5.10 `FastGeo` 静态合并加速通道（`fast_geo.rs`）与动态数据层（`data_layers.rs`）**：`FastGeoPage` 以不可变 `Arc` 批直接流式挂载按 `(mesh, material, assembly, tint, tags, max_draw_distance)` 分组的同质 `FastGeoStaticCluster`（支持 `FastGeoTransformMode::Auto` FP32/FP64 自适应压缩，容差 $\varepsilon_p = 5\times10^{-4}\text{ m}, \varepsilon_r = 10^{-4}, \varepsilon_s = 10^{-4}$）、`FastGeoCellTransformer` 自动转化管线与无实体静态碰撞代理 `FastGeoCollider`；`DataLayerManager` 管理 `Unloaded / Loaded / Activated` 三态运行时内容叠加层。
+6. **层次场景图与骨骼插槽（`scene_graph.rs`、`world/hierarchy.rs`）与 HLOD 渲染表示索引（`representation.rs`）**：按拓扑深度升序单遍传播 `LocalTransform`；`RepresentationIndex` 独立驱动 128 m L0 HLOD 树形切面选择、未就绪单元格防空洞保护、UE `PrewarmRequest`（`ScreenPixels` / `VTRequestedPixels`）与 5 帧中断自复位 GPU 驻留预热闸门。
 7. **$O(N)$ 分桶降频 LOD 调度器（`lod_buckets.rs`）与 CoW 状态流（`state_stream.rs`）**：无需排序的 250 桶硬上限 LOD 计算器配 $\pm 10\%$ 交错变帧率更新；基于永不重分配的 `Pow2ChunkedStorage` 与不可变 `Arc<TickSnapshot<S>>` 实现 GT $\to$ RT 零锁插值与非阻塞 GC。
 
 ---
@@ -48,16 +48,16 @@ crates/engine-world/
     │   └── schedule/
     │       ├── query.rs        # QueryBuilder / Access / PageView 列级借用视图
     │       └── execute.rs      # 并行波次分发、页级竞争掩码与命令有序归并
-    ├── streaming.rs            # StreamingConfig / ChunkResidency / SlowStreamingPolicy / StreamingSource
+    ├── streaming.rs            # StreamingConfig (128m/4m/10deg) / ChunkResidency (3态) / SlowStreamingPolicy / StreamingSource
     ├── streaming/
-    │   ├── activation.rs       # ActivationBand / SimulationRanges / SystemActivity (4 域独立激活)
-    │   ├── view.rs             # StreamView / StreamPlan / MultiViewStreamPlan / Retention
-    │   ├── index.rs            # StreamIndex 排序坐标索引与 Transition 优先级公式
+    │   ├── activation.rs       # SimulationDomain / SystemActivity / 活动位掩码工具 (不参与 World::stream)
+    │   ├── view.rs             # StreamView / StreamPlan / MultiViewStreamPlan / Retention / r_d*r_theta
+    │   ├── index.rs            # StreamIndex 排序坐标索引 + LooseHierarchicalGrid 晋升 + Transition 优先级
     │   ├── queue.rs            # StreamQueue 基于 IoPool("WorldCell") 的有界异步读写与抢占
-    │   └── cell.rs             # .wcell v1/v2/v3 四层二进制目录（postcard + CRC32）
+    │   └── cell.rs             # .wcell v1/v2/v3 统一二进制目录解码（postcard + CRC32）
     ├── lh_grid.rs              # LooseHierarchicalGrid 松散层次空间网格（可选 3D）
     ├── spatial_hash.rs         # SpatialHashGrid 2D XZ / 3D 均匀哈希网格与 K 近邻
-    ├── fast_geo.rs             # FastGeoPage / FastGeoInstance / FastGeoCollider / FastGeoRegistry
+    ├── fast_geo.rs             # FastGeoPage / FastGeoStaticCluster / FastGeoTransformStorage / FastGeoCellTransformer / FastGeoCollider / FastGeoRegistry
     ├── data_layers.rs          # DataLayerManager / DataLayerState 三态运行时叠加层
     ├── persistence.rs          # WorldPersistenceStore / ChunkDelta 不可变区块持久化增量
     ├── representation.rs       # RepresentationIndex HLOD 树形选择与 GPU 驻留预热闸门
@@ -81,7 +81,7 @@ crates/engine-world/
 | [`crates/engine-world/src/streaming/index.rs`](../../crates/engine-world/src/streaming/index.rs) | `StreamIndex`、`Transition::new` | 排序坐标稀疏窗口检索与分级优先级/加权有效距离计算 |
 | [`crates/engine-world/src/lh_grid.rs`](../../crates/engine-world/src/lh_grid.rs) | `LooseHierarchicalGrid<T>`、`LhGridConfig`、`LhCellId` | $S_\ell = S_0 2^\ell$ 幂次层级与松散外伸容忍自动提升 |
 | [`crates/engine-world/src/spatial_hash.rs`](../../crates/engine-world/src/spatial_hash.rs) | `SpatialHashGrid`、`SpatialGridMode`、`SpatialEntry` | 2D XZ / 3D 零分配半径遍历与排序 K 近邻查询 |
-| [`crates/engine-world/src/fast_geo.rs`](../../crates/engine-world/src/fast_geo.rs) | `FastGeoPage`、`FastGeoCollider`、`FastGeoRegistry`、`FAST_GEO_SURROGATE_BIT` | 零 ECS 实体静态视觉/碰撞批次与高位隔离代理键 |
+| [`crates/engine-world/src/fast_geo.rs`](../../crates/engine-world/src/fast_geo.rs) | `FastGeoPage`、`FastGeoStaticCluster`、`FastGeoTransformMode`、`FastGeoCellTransformer`、`FastGeoCollider`、`FastGeoRegistry` | 零 ECS 实体静态同质合批、UE `Auto` FP32/FP64 压缩与高位隔离静态碰撞代理键 |
 | [`crates/engine-world/src/data_layers.rs`](../../crates/engine-world/src/data_layers.rs) | `DataLayerManager`、`DataLayerId`、`DataLayerState` | `Unloaded / Loaded / Activated` 运行时世界叠加层切换 |
 | [`crates/engine-world/src/lod_buckets.rs`](../../crates/engine-world/src/lod_buckets.rs) | `LodBucketScheduler`、`LodTier`、`MAX_BUCKETS_PER_LOD(250)` | 线性时间 250 桶硬数量封顶 LOD 与 $\pm 10\%$ 交错变帧率控制器 |
 | [`crates/engine-world/src/state_stream.rs`](../../crates/engine-world/src/state_stream.rs) | `Pow2ChunkedStorage<T>`、`StateStream<S>`、`StateStreamConsumer<S>`、`TransformState` | 几何扩容无搬迁槽存储、CoW 快照队列、原子水位 GC 与线性/Slerp 插值 |
@@ -128,45 +128,40 @@ $$
 
    需要精确列表时调用 `removed_since<T>(c)`：若 $c < \text{lost\_through}_T$ 返回 `None` 触发全量重建，否则在 $O(\log |\text{entries}|)$ 内二分定位首个 $t > c$ 的切片。
 
-### 3.2 World Partition 单元坐标、迟滞四态机与多视图视锥加权优先级
+### 3.2 World Partition 三态机、量化哈希早退与 UE 5.10 复合优先级
 
-1. **双精度 LWC 单元坐标与相对变换**（[`streaming.rs`](../../crates/engine-world/src/streaming.rs)、[`world.rs`](../../crates/engine-world/src/world.rs)）：
-   设块宽 $S = \text{chunk\_size\_m}$（默认 $128\text{ m}$），世界双精度坐标 $\mathbf{p} \in \mathbb{R}^3$ 映射到空间单元坐标及块内局部坐标：
+1. **双精度 LWC 128 m 单元坐标与相对变换**（[`streaming.rs`](../../crates/engine-world/src/streaming.rs)、[`world.rs`](../../crates/engine-world/src/world.rs)）：
+   设块宽 $S = \text{chunk\_size\_m}$（统一默认 $128\text{ m}$），世界双精度坐标 $\mathbf{p} \in \mathbb{R}^3$ 映射到空间单元坐标及块内局部坐标：
 
 $$
 \mathbf{c}(\mathbf{p}) = \left(\left\lfloor \frac{p_x}{S} \right\rfloor,\; 0,\; \left\lfloor \frac{p_z}{S} \right\rfloor\right), \qquad \mathbf{o}(\mathbf{c}) = (c_x S,\; 0,\; c_z S), \qquad \mathbf{p}_{\text{local}} = \operatorname{f32}\bigl(\mathbf{p} - \mathbf{o}(\mathbf{c})\bigr)
 $$
 
-   可移动实体越过边界时仅当局部坐标超出带迟滞缓冲区 $[-h_{\text{mig}},\, S + h_{\text{mig}})$（默认 $h_{\text{mig}} = 1.0\text{ m}$）才生成 `MigrationRequest`，彻底消除在区块接缝处往返震荡。
+   可移动实体越过边界时仅当局部坐标超出带迟滞缓冲区 $[-h_{\text{mig}},\, S + h_{\text{mig}})$（默认 $h_{\text{mig}} = 1.0\text{ m}$）才生成 `MigrationRequest`，消除边界抖动。
 
-2. **四态迟滞环与独立四域激活**（[`activation.rs`](../../crates/engine-world/src/streaming/activation.rs)、[`view.rs`](../../crates/engine-world/src/streaming/view.rs)）：
-   每个模拟域 $d \in \{\text{Physics}, \text{Animation}, \text{Mover}, \text{Ai}\}$ 拥有独立的进入/退出迟滞半径 $(r_{\text{enter}, d}, r_{\text{exit}, d})$（其中 Mover 使用到单元边缘的最短距离以保留角色脚下相邻格的静态碰撞，其余域使用到单元中心距离）：
+2. **三态迟滞环、$O(1)$ 原地切换与量化位姿哈希早退**（[`streaming.rs`](../../crates/engine-world/src/streaming.rs)、[`view.rs`](../../crates/engine-world/src/streaming/view.rs)、[`world/partition.rs`](../../crates/engine-world/src/world/partition.rs)）：
+   `ChunkResidency` 仅保留 `Unloaded (0) / Loaded (1) / Activated (2)` 三态。实体仅当所在区块为 `Activated`（或为持久/运行时实体）时 `is_entity_activated(id) == true`；`Loaded <-> Activated` 通过 `toggle_residency` 在 $O(1)$ 内切换可见性与 `staged_fast_geo` 挂载，零磁盘 I/O 与实体重建。物理/动画/移动/AI 激活与 `World::stream` 彻底解耦，改由对应模块消费 `drain_residency_changes()` 自主维护（且 `set_entity_activity` 使用 `block_metadata_mut` 避免触发 `RenderWorld` 静态页缓存失效）。
 
-$$
-a_d' = \begin{cases}
-d_{\text{sim}}^2 \le r_{\text{exit}, d}^2, & a_d = \text{true} \\
-d_{\text{sim}}^2 \le r_{\text{enter}, d}^2, & a_d = \text{false}
-\end{cases}
-$$
-
-   只要任一模拟域活跃（$\bigvee_d a_d'$），单元目标即为 `ActiveSim`；否则依据视觉源（含预测位置 `predicted`）到单元 AABB 的最短距离 $d_{\text{edge}}$ 与环迟滞 $h_{\text{ring}}$（默认 $28\text{ m}$）及前向视锥增益 $g \in [0, 1]$ 判定：
+   依据视觉源（含预测位置 `predicted`）到单元 AABB（或地标 `content_bounds`）的最短距离 $d_{\text{edge}}$、加载半径 $R_{\text{load}}$、预加载裕度 $M_{\text{preload}}$、环迟滞 $h_{\text{ring}}$（默认 $28\text{ m}$）及前向视锥增益 $g \in [0, 1]$ 判定目标驻留态：
 
 $$
-R_{\text{detail}} = R_{\text{prefetch}} + h_{\text{ring}}\cdot\mathbb{I}[\text{cur} \ge \text{LoadedDormant}] + \Delta_{\text{detail}}\cdot g
+R_{\text{act}} = R_{\text{load}} + h_{\text{ring}}\cdot\mathbb{I}[\text{cur} \ge \text{Activated}] + \Delta_{\text{act}}\cdot g
 $$
 
 $$
-R_{\text{proxy}} = \min\!\Bigl(R_{\text{proxy,eff}} + h_{\text{ring}}\cdot\mathbb{I}[\text{cur} \ge \text{ProxyOnly}] + \Delta_{\text{proxy}}\cdot g,\; R_{\max} + h_{\text{ring}}\cdot\mathbb{I}[\text{cur} \ge \text{ProxyOnly}]\Bigr)
+R_{\text{load,eff}} = R_{\text{load}} + M_{\text{preload}} + h_{\text{ring}}\cdot\mathbb{I}[\text{cur} \ge \text{Loaded}] + \Delta_{\text{load}}\cdot g
 $$
 
-   若启用了高空视界扩展（`ElevatedHorizon`），有效代理半径按相机高度线性抬升：
+   若启用了高空视界扩展（`ElevatedHorizon`），HLOD 远景半径按相机高度线性抬升：
 
 $$
-R_{\text{proxy,eff}} = \min\!\Bigl(R_{\text{proxy,base}} + \max(y_{\max} - y_{\text{start}}, 0)\cdot k_{\text{elev}},\; R_{\text{elev,max}}\Bigr)
+R_{\text{hlod,eff}} = \min\!\Bigl(R_{\text{hlod,base}} + \max(y_{\max} - y_{\text{start}}, 0)\cdot k_{\text{elev}},\; R_{\text{elev,max}}\Bigr)
 $$
 
-3. **视锥投影增益、极点连续展宽与多源加权优先级**（[`view.rs`](../../crates/engine-world/src/streaming/view.rs)、[`index.rs`](../../crates/engine-world/src/streaming/index.rs)）：
-   对视线单位向量 $\hat{\mathbf{d}}$、垂直视场 $\text{fov}_y$ 与宽高比 $\text{aspect}$，设 $t_v = \tan(\text{fov}_y/2)$、水平投影长度 $\text{front} = \|\hat{\mathbf{d}}_{xz}\| - |\hat{d}_y|\,t_v$，水平等效半角 $\theta_{\text{half}} = \operatorname{atan2}(t_v\cdot\text{aspect},\; \max(\text{front}, 0))$。俯仰趋近垂直极点时，通过三次平滑步 $\text{omni} = 1 - \operatorname{smoothstep}(6\cdot\text{front})$ 平滑展宽至全向，消除俯视时极点跳变。对中心偏移 $\boldsymbol{\Delta}$、半宽 $\mathbf{h}$ 的任意单元（或宽 HLOD 父节点），取单调保守对齐上界：
+   在稳态无异步队列与预热任务时，将源坐标按 `location_quantization_m = 4.0 m`、朝向按 `rotation_quantization_deg = 10.0°` 量化哈希，与上帧相同即直接早退跳过整帧流式扫描（`skipped_updates`）。
+
+3. **视锥投影增益、极点连续展宽与 UE `RuntimeHashSet` 优先级**（[`view.rs`](../../crates/engine-world/src/streaming/view.rs)、[`index.rs`](../../crates/engine-world/src/streaming/index.rs)）：
+   对视线单位向量 $\hat{\mathbf{d}}$、垂直视场 $\text{fov}_y$ 与宽高比 $\text{aspect}$，设 $t_v = \tan(\text{fov}_y/2)$、水平投影长度 $\text{front} = \|\hat{\mathbf{d}}_{xz}\| - |\hat{d}_y|\,t_v$，水平等效半角 $\theta_{\text{half}} = \operatorname{atan2}(t_v\cdot\text{aspect},\; \max(\text{front}, 0))$，极点平滑增益 $\text{omni} = 1 - \operatorname{smoothstep}(6\cdot\text{front})$。对中心偏移 $\boldsymbol{\Delta}$、半宽 $\mathbf{h}$ 的任意单元取单调保守对齐上界：
 
 $$
 \text{dot}_{\max} = \hat{\mathbf{f}}\cdot\boldsymbol{\Delta} + |\hat{\mathbf{f}}|\cdot\mathbf{h}, \qquad
@@ -176,17 +171,15 @@ $$
 \end{cases}
 $$
 
-   在 $[\cos(\theta_{\text{half}} + 45^\circ),\; \cos(\theta_{\text{half}} + 12^\circ)]$ 区间做平滑步插值并与 $\text{omni}$ 合成增益 $g \in [0, 1]$。对多视口 `MultiViewStreamPlan` 取并集 $\max_v \text{target}_v$；对附加 `StreamingSource` 按优先级字节 $p_i \in [0, 255]$ 赋予权重 $w_i = 1 - p_i / 255$。进入 `StreamQueue` 的每个转换按分级基准优先级与加权有效距离排序：
+   在 $[\cos(\theta_{\text{half}} + 45^\circ),\; \cos(\theta_{\text{half}} + 12^\circ)]$ 区间插值并与 $\text{omni}$ 合成前向增益 $g \in [0, 1]$。对多视口 `MultiViewStreamPlan` 取并集 $\max_v \text{target}_v$；附加 `StreamingSource` 按权重 $w_i = 1 - p_i / 255$ 参与复合评分 `sort_priority` $= r_d \cdot r_\theta$。进入 `StreamQueue` 的转换按分级基准优先级排序（`Loaded -> Activated = 65535`、`Unloaded -> Activated = 63000`、`Activated -> Loaded = 56000`、前向 `Unloaded -> Loaded = 50000`、常规 `42000`、卸载 `1000`）：
 
 $$
-\text{priority} = \text{base\_priority}(\text{cur} \to \text{des},\; g) + \lfloor 2000 \cdot w \rfloor \cdot \mathbb{I}[\text{非最高级且非卸载}]
+\text{priority} = \operatorname{sat\_add}\Bigl(\text{base}(\text{cur} \to \text{des},\; g),\; \lfloor 2000 \cdot w \rfloor \cdot \mathbb{I}[\text{base} < 63000 \land \text{des} \neq \text{Unloaded}]\Bigr)
 $$
 
 $$
 d_{\text{eff}}^2 = d^2 \cdot (1 - 0.65\, g) \cdot (1.5 - 0.5\, w)
 $$
-
-   确保碰撞关键的 `ActiveSim`（`65535`）与正前向空洞填补（`57000` / `52000`）永远优先于背向预取与淘汰卸载（`1000`）。
 
 ### 3.3 松散分层网格（`LooseHierarchicalGrid`）与 2D/3D 空间哈希
 
@@ -206,9 +199,16 @@ $$
 
 2. **2D / 3D 均匀空间哈希网格**（[`spatial_hash.rs`](../../crates/engine-world/src/spatial_hash.rs)）：支持 `Grid2DXz`（$c_y = 0$）与 `Grid3D`（$c_y = \lfloor y / S \rfloor$）。通过维护全表最大物体半径 $r_{\max}$，半径查询自动将扫描窗口扩展为 $R_{\text{search}} = R + r_{\max}$，逐条目校验 $\|\mathbf{p}_j - \mathbf{p}_q\|^2 \le (R + r_j)^2$ 与位掩码 `(entry.mask & mask) != 0`；`query_nearest_k` 进一步按 `(distance ASC, EntityId::to_u64 ASC)` 确定性截断前 $K$ 个邻居。
 
-### 3.4 `FastGeo` 零 ECS 静态页与 `DataLayer` 状态机
+### 3.4 UE 5.10 `FastGeo` 静态合并集群与 `DataLayer` 状态机
 
-- **`FastGeoCollider` 无冲突代理键**（[`fast_geo.rs`](../../crates/engine-world/src/fast_geo.rs)）：为绕过 `EntityId` 分配并让物理层直接索引静态碰撞体，采用 `engine_core::splitmix64` 混合 `(coord, page_tag, index)` 并强制置位最高位 `FAST_GEO_SURROGATE_BIT = 1 << 63`：
+- **同质集群与 `Auto` FP32/FP64 变换压缩**（[`fast_geo.rs`](../../crates/engine-world/src/fast_geo.rs)）：`FastGeoCellTransformer` 自动抽取蓝图中的静态细节视觉实例与静态碰撞体，按 `(mesh, material, assembly, tint, tags, max_draw_distance)` 聚合为 `FastGeoStaticCluster`（提取期每个集群仅解析一次资产句柄）。在 `FastGeoTransformMode::Auto` 下对每实例做相对单元原点 $\mathbf{o}_c$ 的 FP32 往返误差校验：
+
+$$
+\|\mathbf{o}_c + \operatorname{f64}(\operatorname{f32}(\mathbf{p}_i - \mathbf{o}_c)) - \mathbf{p}_i\|_\infty \le 5\times 10^{-4}\text{ m}, \qquad \varepsilon_{\text{rot}} \le 10^{-4}, \qquad \varepsilon_{\text{scl}} \le 10^{-4}
+$$
+
+  全部通过即以 44 B `FastGeoCompressedInstance` 紧凑存储，任一超限自动回退为全精度 `FastGeoUncompressedInstance`（FP64）。
+- **`FastGeoCollider` 无冲突代理键**：采用 `engine_core::splitmix64` 混合 `(coord, page_tag, index)` 并强制置位最高位 `FAST_GEO_SURROGATE_BIT = 1 << 63`：
 
 $$
 \text{surrogate\_key} = \operatorname{splitmix64}\!\Bigl((c_x \mathbin{\&} \text{0xFFFF\_FFFF}) \oplus ((c_z \mathbin{\&} \text{0xFFFF\_FFFF}) \ll 32) \oplus (c_y \cdot \gamma) \oplus ((\text{tag} \ll 32) \mid \text{idx})\Bigr) \;\Big|\; 2^{63}
@@ -255,22 +255,17 @@ $$
 
 ## 4. 运行时逻辑与执行流程
 
-### 4.1 World Partition 四态流式与增量构建状态机
+### 4.1 World Partition 三态流式与 $O(1)$ 切换状态机
 
 ```mermaid
 stateDiagram-v2
     [*] --> Unloaded
-    Unloaded --> ProxyOnly: "进入 proxy_radius (冷加载 shared + proxy + fast_geo)"
-    Unloaded --> LoadedDormant: "进入 prefetch_radius (冷加载 shared + detail + fast_geo)"
-    Unloaded --> ActiveSim: "进入 simulation 任一域 enter_m (优先级 65535)"
-    ProxyOnly --> LoadedDormant: "进入 prefetch_radius (仅替换 overlay, 保留 shared/fast_geo)"
-    ProxyOnly --> ActiveSim: "进入 simulation 域 (替换 detail 并按域置位 ActivityMasks)"
-    LoadedDormant --> ActiveSim: "零 IO 切换: 更新 SystemActivity 掩码与 PHYSICS/UAF 标签"
-    ActiveSim --> LoadedDormant: "退出全部模拟域 exit_m (保留实体休眠)"
-    LoadedDormant --> ProxyOnly: "超出 prefetch + ring_hysteresis 且 Retention 到期"
-    ProxyOnly --> Unloaded: "超出 proxy + ring_hysteresis (整页 retire ECS + 归还 64 KiB 块 + 卸载 FastGeo)"
-    LoadedDormant --> Unloaded: "传送远距离淘汰"
-    ActiveSim --> Unloaded: "传送远距离淘汰 (同步发出 exited_active_physics)"
+    Unloaded --> Loaded: "进入 loading_range + preload_margin (冷加载 .wcell + FastGeo 暂存)"
+    Unloaded --> Activated: "进入 loading_range (冷加载 + 挂载 FastGeo + 发出 residency_entered)"
+    Loaded --> Activated: "O(1) 零 I/O 切换 (挂载 staged_fast_geo + 发出 residency_entered)"
+    Activated --> Loaded: "超出 loading_range + ring_hysteresis 且 Retention 到期 (卸载 staged_fast_geo + residency_exited)"
+    Loaded --> Unloaded: "超出 preload_radius + ring_hysteresis (整页 retire ECS + 归还 64 KiB 块)"
+    Activated --> Unloaded: "传送远距离淘汰 (同步发出 residency_exited 与 exited_active_physics)"
 ```
 
 ### 4.2 10 阶段 ECS `Schedule` 并行波次与延迟命令提交流
@@ -350,13 +345,13 @@ cargo test -p engine-runtime --test module_boundaries
 | [`ecs.rs`](../../crates/engine-world/src/ecs.rs) | `bundle_locations_and_change_cursors_survive_moves`、`multi_component_parallel_queries_filters_sparse_and_page_fragments`、`sparse_storage_never_migrates_archetypes_and_cleans_up_on_despawn_and_unload`、`unloading_pages_drops_values_and_preserves_neighbors_and_dynamic_addresses` | 分页原型、多组件并行查询 + `without` + `ChunkFragment` + 稀疏集零迁移 + 卸载整页释放与热页复用 |
 | [`ecs/changes.rs`](../../crates/engine-world/src/ecs/changes.rs) | `removal_pages_keep_whole_deltas_after_overflow` | 4096 槽移除日志原子刻溢出处理、`removed_since` 重建信号与 $O(1)$ `has_removed_since` |
 | [`ecs/archetype.rs`](../../crates/engine-world/src/ecs/archetype.rs) | `wide_pages_share_one_directory_and_preserve_columns_across_transitions` | 18 列宽原型共享 `Arc<[TypeId]>` 目录及增删列保持数据一致 |
-| [`streaming.rs`](../../crates/engine-world/src/streaming.rs) | `altitude_expands_only_proxy_demand_and_preserves_hysteresis`、`slow_streaming_guard_detects_warning_and_flushes_blocking_collision_cells`、`weighted_streaming_sources_drive_multi_anchor_residency_and_priority` | 高空代理视界扩展、慢流式碰撞同步冲刷与多锚点权重优先级 |
-| [`streaming/activation.rs`](../../crates/engine-world/src/streaming/activation.rs) | `each_page_mask_survives_relocation_swap_remove_and_column_writes`、`mover_queries_keep_ground_while_dynamics_sleep_and_pose_work_continues` | 5 域页位掩码与 Mover/Physics/Animation 独立激活带 |
-| [`streaming/view.rs`](../../crates/engine-world/src/streaming/view.rs) | `overhead_view_covers_all_azimuths_without_expanding_simulation`、`a_short_turn_keeps_detail_but_never_keeps_simulation_or_survives_a_cut`、`multi_view_stream_plan_takes_union_across_split_screen_cameras` | 极点连续展宽、短暂转身时间滞留、镜头切换立即失效与多视口并集 |
-| [`world/tests.rs`](../../crates/engine-world/src/world/tests.rs) | `chunk_migration_and_zero_fragmentation_unload`、`four_state_streaming_transitions`、`file_streaming_is_bounded_cancellable_and_keeps_proxy_until_ready`、`hierarchy_propagates_deep_transforms_in_topological_depth_order` | 跨块迁移零碎片回收、四态转换、`.wcell` 异步取消保护与深层父子拓扑传播 |
+| [`streaming.rs`](../../crates/engine-world/src/streaming.rs) | `altitude_expands_only_hlod_horizon_and_preserves_hysteresis`、`slow_streaming_guard_detects_warning_and_flushes_blocking_collision_cells`、`weighted_streaming_sources_drive_multi_anchor_residency_and_priority` | 高空 HLOD 视界扩展、慢流式碰撞同步冲刷与多锚点权重优先级 |
+| [`streaming/activation.rs`](../../crates/engine-world/src/streaming/activation.rs) | `each_page_mask_survives_relocation_swap_remove_and_column_writes` | 5 域页位掩码在迁移/删除/列写入下的不变性 |
+| [`streaming/view.rs`](../../crates/engine-world/src/streaming/view.rs) | `overhead_view_covers_all_azimuths_and_stays_continuous_at_pole`、`a_short_turn_keeps_activated_cell_but_never_survives_a_cut`、`multi_view_stream_plan_takes_union_across_split_screen_cameras` | 极点连续展宽、短暂转身滞留、镜头切换立即失效与多视口并集 |
+| [`world/tests.rs`](../../crates/engine-world/src/world/tests.rs) | `chunk_migration_and_zero_fragmentation_unload`、`three_state_streaming_transitions_and_decoupled_simulation`、`quantized_pose_hash_skips_redundant_streaming_scans`、`lh_grid_oversized_cell_promotes_and_streams_by_content_bounds`、`file_streaming_is_bounded_cancellable_and_toggles_loaded_to_activated_in_o1`、`hierarchy_propagates_deep_transforms_in_topological_depth_order` | 跨块迁移零碎片回收、三态解耦、4 m/10° 量化哈希早退、超大单元 `LHGrid` 晋升、`.wcell` 异步取消与 $O(1)$ `Loaded <-> Activated` 切换 |
 | [`lh_grid.rs`](../../crates/engine-world/src/lh_grid.rs) | `loose_grid_tolerates_quarter_cell_overhang_and_promotes_large_landmarks`、`vertical_3d_mode_separates_multi_story_levels` | $1/4$ 单元松散外伸保留、大地标自动晋升及 3D 垂直分层隔离 |
 | [`spatial_hash.rs`](../../crates/engine-world/src/spatial_hash.rs) | `spatial_hash_2d_and_3d_queries_moves_and_nearest_k` | 2D/3D 跨桶移动更新、半径查询与 K 近邻排序 |
-| [`fast_geo.rs`](../../crates/engine-world/src/fast_geo.rs) | `fast_geo_streams_without_entities_or_arena_blocks_and_survives_proxy_detail_swaps` | 零实体/零 64 KiB 块静态页装卸与 Proxy $\leftrightarrow$ Detail 无抖动保持 |
+| [`fast_geo.rs`](../../crates/engine-world/src/fast_geo.rs) | `fast_geo_streams_without_entities_or_arena_blocks`、`fast_geo_auto_compression_falls_back_to_fp64_on_large_precision_error`、`fast_geo_cell_transformer_batches_static_visuals_and_colliders` | 零实体/零 64 KiB 块静态集群、UE `Auto` FP32/FP64 精度回退与 `FastGeoCellTransformer` 自动合批 |
 | [`data_layers.rs`](../../crates/engine-world/src/data_layers.rs) | `data_layers_toggle_fast_geo_and_entities_without_touching_base_world` | `Loaded`/`Activated`/`Unloaded` 叠加层无损切换 |
 | [`lod_buckets.rs`](../../crates/engine-world/src/lod_buckets.rs) | `bucket_scheduler_enforces_strict_tier_caps_and_visible_priority`、`hysteresis_prevents_boundary_oscillation_and_staggering_spreads_ticks` | 250 桶硬上限、可见优先于视锥外、10% 向内迟滞与 $\pm 10\%$ 交错变帧率 |
 | [`state_stream.rs`](../../crates/engine-world/src/state_stream.rs) | `pow2_chunked_storage_grows_geometrically_and_recycles_handles`、`state_stream_cow_publication_interpolates_and_reclaims_old_ticks` | 几何分桶无搬迁扩容、`TransformState` 线性/Slerp 精确中点插值与非阻塞快照回收 |

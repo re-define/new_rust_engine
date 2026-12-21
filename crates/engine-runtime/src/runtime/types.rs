@@ -15,6 +15,8 @@ pub struct EngineConfig {
     pub worker_threads: usize,
     pub world_arena_mib: u32,
     pub streaming: StreamingConfig,
+    /// Independent per-module activation bands for Physics, UAF Animation, Mover, and AI.
+    pub simulation: crate::SimulationActivationConfig,
     /// Optional offline `.ndag` disk cache directory for instant zero-bake SGGX Cluster DAG loading.
     pub dag_cache_dir: Option<PathBuf>,
 }
@@ -35,6 +37,7 @@ impl Default for EngineConfig {
                 .unwrap_or(4),
             world_arena_mib: 128,
             streaming: StreamingConfig::default(),
+            simulation: crate::SimulationActivationConfig::default(),
             dag_cache_dir: None,
         }
     }

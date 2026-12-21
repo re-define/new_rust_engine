@@ -63,7 +63,7 @@ impl Roots {
         }
         index
     }
-    pub fn visit(&mut self, visitor: &mut Visitor<'_>) {
+    pub fn visit<F: Fn(glam::DVec3, glam::DVec3) -> bool>(&mut self, visitor: &mut Visitor<'_, F>) {
         if self.groups.is_empty() {
             for &id in &self.ids {
                 visitor.visit(id);
@@ -73,7 +73,12 @@ impl Roots {
             self.query(0, bounds, visitor);
         }
     }
-    fn query(&mut self, index: usize, bounds: (DVec2, DVec2), visitor: &mut Visitor<'_>) -> bool {
+    fn query<F: Fn(glam::DVec3, glam::DVec3) -> bool>(
+        &mut self,
+        index: usize,
+        bounds: (DVec2, DVec2),
+        visitor: &mut Visitor<'_, F>,
+    ) -> bool {
         let g = &self.groups[index];
         // Keep descending into outgoing subtrees while their individual
         // retention timers are running. A synchronous cut drops that history.

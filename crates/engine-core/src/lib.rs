@@ -24,3 +24,61 @@ pub const fn splitmix64(mut z: u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
 }
+
+/// Hysteresis activation distance band (`enter_m <= exit_m`) shared independently by
+/// simulation subsystems (`engine-physics`, `engine-uaf`, `engine-mover`, AI) so each
+/// module owns its own activation radius decoupled from World Partition residency.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivationBand {
+    pub enter_m: f32,
+    pub exit_m: f32,
+}
+
+impl ActivationBand {
+    #[inline]
+    pub const fn new(enter_m: f32, exit_m: f32) -> Self {
+        Self { enter_m, exit_m }
+    }
+
+    #[inline]
+    pub fn contains_dist_sq(self, distance_sq: f64, was_active: bool) -> bool {
+        let limit = f64::from(if was_active {
+            self.exit_m
+        } else {
+            self.enter_m
+        });
+        distance_sq <= limit * limit
+    }
+
+    #[inline]
+    pub fn contains_xz(
+        self,
+        pos: glam::DVec3,
+        primary: glam::DVec3,
+        extra: &[glam::DVec3],
+        was_active: bool,
+    ) -> bool {
+        let dist_sq = |o: glam::DVec3| {
+            let d = pos - o;
+            d.x * d.x + d.z * d.z
+        };
+        let nearest = extra
+            .iter()
+            .copied()
+            .map(dist_sq)
+            .fold(dist_sq(primary), f64::min);
+        self.contains_dist_sq(nearest, was_active)
+    }
+
+    pub fn validate(self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.enter_m.is_finite()
+                && self.exit_m.is_finite()
+                && self.enter_m >= 0.0
+                && self.exit_m >= self.enter_m,
+            "activation band requires finite 0 <= enter_m <= exit_m"
+        );
+        Ok(())
+    }
+}

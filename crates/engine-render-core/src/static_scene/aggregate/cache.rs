@@ -10,8 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const REVISION: u32 = u32::from_le_bytes(*b"HC02");
+const REVISION: u32 = u32::from_le_bytes(*b"HC03");
 const TARGET: usize = 1400;
+const MIN_TARGET: usize = 64;
 const DISPLACEMENT: f32 = 0.08;
 type Reduction = (Vec<[u32; 3]>, f32);
 
@@ -39,13 +40,15 @@ impl ReductionCache {
         surface: Option<&BakeSurface>,
         world_uv: bool,
     ) -> Option<Reduction> {
-        let limit = MAX_MERGED_TRIANGLES.min(source.indices.len() / 6);
+        let tris = source.indices.len() / 3;
+        let limit = MAX_MERGED_TRIANGLES.min((tris * 2 / 3).max(MIN_TARGET));
+        let base_target = (tris / 3).clamp(MIN_TARGET, TARGET);
         let cook = || {
             simplify_static_mesh(
                 source,
                 world_uv,
                 surface,
-                (TARGET as f32 * (1. + surface.map_or(0., BakeSurface::sensitivity) * 0.30))
+                (base_target as f32 * (1. + surface.map_or(0., BakeSurface::sensitivity) * 0.30))
                     as usize,
                 limit,
                 source.bounds_radius * DISPLACEMENT,

@@ -392,12 +392,14 @@ impl Render for StudioView {
             .bg(rgb(0x0f151f))
             .text_size(px(11.0))
             .child(format!(
-                "Chunks: {} Act · {} Dorm · {} Prx ({:.0} m) · {} Unl",
-                t.active_chunks,
-                t.dormant_chunks,
-                t.proxy_chunks,
-                t.proxy_horizon_m,
-                t.unloaded_chunks
+                "Cells: {} Act · {} Load · {} Unl · HLOD {:.0} m · FastGeo {}p/{}c/{}i",
+                t.activated_chunks,
+                t.loaded_chunks,
+                t.unloaded_chunks,
+                t.hlod_horizon_m,
+                t.fast_geo_pages,
+                t.fast_geo_clusters,
+                t.fast_geo_instances,
             ))
             .child(format!(
                 "Entities: {} (Persist {}) · Blocks: {}/{} · Mig/f: {}",

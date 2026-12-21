@@ -1,5 +1,7 @@
-//! Incremental assembly of an unpublished authored layer. Reserved rows have
-//! no published handles, ECS columns, hierarchy, physics events or render batches.
+//! Incremental assembly of an unpublished authored cell. Reserved rows have
+//! no published handles, ECS columns, hierarchy, residency events, or render batches
+//! until the entire cell finishes staging and atomically publishes.
+
 use super::*;
 
 pub(super) struct Build {
@@ -9,20 +11,21 @@ pub(super) struct Build {
     pub count: CellCounts,
     rows: std::iter::Enumerate<std::vec::IntoIter<EntitySpawnDesc>>,
     blocks: Vec<BlockId>,
-    // Only the part that must reuse the old layer's blocks needs a temporary arena.
+    // Only the part that must reuse an existing layer's blocks needs a temporary arena.
     extra: Option<WorldMemoryArena>,
     extra_blocks: Vec<BlockId>,
     ids: Vec<(EntityId, u32, u8)>,
     components: crate::ecs::Components,
-    physics: Vec<EntityId>,
     foliage: u32,
     fast_geo: Option<std::sync::Arc<crate::FastGeoPage>>,
 }
+
 fn allocate(arena: &mut WorldMemoryArena) -> BlockId {
     arena
         .alloc_block(0, AUTHORED, BLOCK_ENTITY_CAPACITY as u16)
         .expect("checked arena capacity")
 }
+
 impl Build {
     pub fn new(
         w: &mut World,
@@ -57,11 +60,11 @@ impl Build {
             extra_blocks,
             ids: Vec::with_capacity(count.total()),
             components: Default::default(),
-            physics: vec![],
             foliage: 0,
             fast_geo,
         })
     }
+
     pub fn cancel(self, w: &mut World) {
         self.receipt
             .finish("CellDiscard", w.partition.stream_queue.frame);
@@ -74,6 +77,7 @@ impl Build {
         }
         w.spatial.arena.free_blocks(&self.blocks);
     }
+
     pub fn step(
         &mut self,
         w: &mut World,
@@ -91,8 +95,8 @@ impl Build {
                 return false;
             }
             let (index, mut desc) = self.rows.next().unwrap();
-            let slot = self.total.slot(self.change.desired, index);
-            if !w.prepare_row(self.change.coord, self.change.activity, slot, &mut desc) {
+            let slot = self.total.slot(index);
+            if !w.prepare_row(self.change.coord, slot, &mut desc) {
                 continue;
             }
             if desc.light.is_some() {
@@ -113,12 +117,9 @@ impl Build {
             let loc = &mut w.registry.locations[id.index as usize];
             loc.authored = true;
             loc.chunk_coord = self.change.coord;
-            loc.activity = self.change.activity;
+            loc.activity = SystemActivity::NONE;
             self.components
                 .spawn_columns(&mut w.registry, id, &mut desc);
-            if desc.tags.contains(EntityTags::PHYSICS_ACTIVE) {
-                self.physics.push(id);
-            }
             self.foliage += u32::from(is_foliage_entity(desc.tags));
             stats.committed_entities += 1;
             stats.staged_entities += 1;
@@ -126,13 +127,23 @@ impl Build {
         debug_assert_eq!(self.count.total(), self.ids.len());
         w.has_room(self.change.coord, self.extra_blocks.len())
     }
+
     pub fn publish(mut self, w: &mut World) {
-        w.replace_overlay(self.change);
-        if let Some(page) = self.fast_geo.take() {
+        let coord = self.change.coord;
+        let desired = self.change.desired;
+        w.retire_blocks(coord, Retire::Authored);
+        let fast_geo = self.fast_geo.take();
+        let slot = {
+            let chunk = w.ensure_chunk(coord, desired);
+            chunk.residency = desired;
+            chunk.staged_fast_geo = fast_geo.clone();
+            chunk.slot_id
+        };
+        if desired == ChunkResidency::Activated
+            && let Some(page) = fast_geo
+        {
             w.fast_geo.mount(page);
         }
-        let chunk = &w.spatial.chunks[&self.change.coord];
-        let slot = chunk.slot_id;
         let arena = &mut w.spatial.arena;
         if let Some(extra) = self.extra {
             for source in self.extra_blocks {
@@ -146,33 +157,40 @@ impl Build {
         for (page, &block) in self.blocks.iter().enumerate() {
             let header = arena.header_mut(block);
             header.chunk_slot = slot;
-            if page >= self.count.overlay.div_ceil(BLOCK_ENTITY_CAPACITY) {
+            if page >= self.count.detail.div_ceil(BLOCK_ENTITY_CAPACITY) {
                 header.archetype_id = SHARED;
             }
         }
+        let mut entered = false;
         for (i, (id, source_row, source_layer)) in self.ids.into_iter().enumerate() {
             let loc = &mut w.registry.locations[id.index as usize];
             debug_assert!(!loc.alive && loc.generation == id.generation);
             loc.alive = true;
             loc.authored = true;
-            loc.activity = self.change.activity;
+            loc.activity = SystemActivity::NONE;
             loc.persistent = false;
-            loc.chunk_coord = self.change.coord;
+            loc.chunk_coord = coord;
             let (page, row) = self.count.location(i);
             loc.block_id = self.blocks[page];
             loc.row_index = row as u16;
             loc.source_row = source_row;
             loc.source_layer = source_layer;
+            if desired == ChunkResidency::Activated {
+                w.activity.residency_entered.push(id);
+                entered = true;
+            }
         }
         w.spatial
             .chunks
-            .get_mut(&self.change.coord)
+            .get_mut(&coord)
             .unwrap()
             .blocks
             .extend(self.blocks);
         w.components
             .publish_columns(self.components, &mut w.registry);
-        w.activity.entered_active_physics.extend(self.physics);
+        if entered || desired == ChunkResidency::Activated {
+            w.activity.residency_epoch = w.activity.residency_epoch.wrapping_add(1);
+        }
         w.activity.active_foliage_count += self.foliage;
         w.activity.entity_count += self.count.total() as u32;
         self.receipt
@@ -203,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_layer_is_invisible_and_cancel_reclaims_all_rows() -> Result<()> {
+    fn oversized_cell_is_invisible_during_staging_and_cancel_reclaims_all_rows() -> Result<()> {
         let cfg = StreamingConfig {
             max_spawns_per_frame: 3,
             ..Default::default()
@@ -217,47 +235,54 @@ mod tests {
         };
         row.tags.insert(EntityTags::PHYSICS_CAPABLE);
         w.register_chunk_blueprint(ChunkBlueprint {
-            proxy_entities: vec![Default::default()],
             detail_entities: vec![row; 10],
             ..Default::default()
         });
-        let far = StreamSources::camera(DVec3::X * 1000.);
+        let away = StreamSources::camera(DVec3::X * 2000.);
         let near = StreamSources::camera(DVec3::ZERO);
-        w.stream_sync(far)?;
-        let proxy = block_soa::ids(
-            w.arena()
-                .block_bytes(w.chunk(IVec3::ZERO).unwrap().blocks[0]),
-        )[0];
+        w.stream_sync(away)?;
         let stats = wait(&mut w, near, |s| s.pending_builds > 0)?;
-        assert_eq!((stats.staged_entities, stats.total_entities), (3, 1));
-        assert!(w.is_alive(proxy));
+        assert_eq!((stats.staged_entities, stats.total_entities), (3, 0));
         assert_eq!(w.query::<LightComponent>().count(), 0);
-        assert_eq!(w.registry.slots().iter().filter(|l| l.alive).count(), 1);
+        assert_eq!(w.registry.slots().iter().filter(|l| l.alive).count(), 0);
         assert!(w.query::<crate::AssemblyComponent>().next().is_none());
-        assert_eq!(w.simulation_changes().count(), 0);
-        assert_eq!(w.stream_frame(far)?.pending_builds, 0);
-        assert_eq!(w.arena().used_blocks_count(), 1);
-        assert!(w.is_alive(proxy));
+        assert_eq!(w.pending_residency_changes().0.len(), 0);
+        // Moving away cancels the staged build and reclaims every arena block.
+        assert_eq!(w.stream_frame(away)?.pending_builds, 0);
+        assert_eq!(w.arena().used_blocks_count(), 0);
+
         let stats = wait(&mut w, near, |s| s.deferred_transitions == 0)?;
-        assert_eq!((stats.total_entities, stats.active_chunks), (10, 1));
-        assert!(!w.is_alive(proxy));
+        assert_eq!((stats.total_entities, stats.activated_chunks), (10, 1));
         assert_eq!(w.query::<LightComponent>().count(), 10);
         assert_eq!(w.query::<crate::AssemblyComponent>().count(), 10);
-        assert_eq!(w.take_streaming_physics_events().0.len(), 10);
+        // Streaming emits residency_entered, NEVER mutates PHYSICS_ACTIVE directly!
+        assert_eq!(w.drain_residency_changes().0.len(), 10);
+        assert!(w.take_streaming_physics_events().0.is_empty());
         for (id, _) in w.query::<LightComponent>() {
             assert_eq!(w.name(id), Some("hidden"));
+            assert!(w.is_entity_activated(id));
+            assert!(
+                !w.get_row(id)
+                    .unwrap()
+                    .tags
+                    .contains(EntityTags::PHYSICS_ACTIVE)
+            );
         }
         Ok(())
     }
+
     #[test]
-    fn shared_rows_survive_staged_swaps_and_only_toggle_static_collision() -> Result<()> {
-        let mut w = World::new(
-            StreamingConfig {
-                max_spawns_per_frame: 1,
-                ..Default::default()
-            },
-            1,
-        )?;
+    fn loaded_to_activated_is_zero_io_o1_toggle_preserving_entities_and_components() -> Result<()> {
+        let cfg = StreamingConfig {
+            chunk_size_m: 128.0,
+            loading_range_m: 256.0,
+            preload_margin_m: 128.0,
+            hlod_horizon_m: 768.0,
+            ring_hysteresis_m: 32.0,
+            max_spawns_per_frame: 1,
+            ..Default::default()
+        };
+        let mut w = World::new(cfg, 1)?;
         let solid = EntitySpawnDesc {
             name: "bridge".into(),
             assembly: AssetId(34),
@@ -266,55 +291,62 @@ mod tests {
             ..Default::default()
         };
         w.register_chunk_blueprint(ChunkBlueprint {
-            proxy_entities: vec![Default::default()],
             shared_entities: vec![solid, Default::default()],
             detail_entities: vec![EntitySpawnDesc::default(); 3],
             ..Default::default()
         });
-        let far = StreamSources::camera(DVec3::X * 1000.);
+        // Cell [0, 128]: edge at x = 128. Preload ring = [256, 384] from edge -> x = 440 (dist 312m -> Loaded).
+        let preload = StreamSources::camera(DVec3::X * 440.0);
         let near = StreamSources::camera(DVec3::ZERO);
-        let away = StreamSources::camera(DVec3::Z * 4000.);
-        wait(&mut w, far, |s| s.pending_builds == 1)?;
-        let partial = w.stream_frame(far)?;
-        assert_eq!((partial.total_entities, partial.pending_builds), (0, 1));
+        let away = StreamSources::camera(DVec3::Z * 4000.0);
+
+        wait(&mut w, preload, |s| s.pending_builds == 1)?;
         assert_eq!(w.stream_frame(away)?.pending_builds, 0);
         assert_eq!(w.arena().used_blocks_count(), 0);
-        assert_eq!(w.query::<crate::AssemblyComponent>().count(), 0);
-        assert_eq!(
-            wait(&mut w, far, |s| s.deferred_transitions == 0)?.total_entities,
-            3
-        );
+
+        // Stage into Loaded (hidden from simulation and rendering, zero residency_entered).
+        let s_loaded = wait(&mut w, preload, |s| s.deferred_transitions == 0)?;
+        assert_eq!((s_loaded.total_entities, s_loaded.loaded_chunks), (5, 1));
+        assert_eq!(s_loaded.activated_chunks, 0);
+        assert!(w.drain_residency_changes().0.is_empty());
+
         let id = w.query::<crate::AssemblyComponent>().next().unwrap().0;
         let block = w.location(id).unwrap().block_id;
+        assert!(!w.is_entity_activated(id));
         w.insert_component(id, 7_u32);
-        assert!(
-            !w.get_row(id)
-                .unwrap()
-                .tags
-                .contains(EntityTags::PROXY_LAYER)
-        );
-        assert_eq!(w.query_active::<u32>().count(), 0);
-        wait(&mut w, near, |s| s.pending_builds == 1)?;
-        assert_eq!(w.stream_frame(far)?.pending_builds, 0);
-        assert_eq!(w.take_streaming_physics_events(), (vec![], vec![]));
+
+        // Toggle Loaded -> Activated -> Loaded 3 times: zero entities committed, same EntityId & BlockId!
         for _ in 0..3 {
-            assert_eq!(
-                wait(&mut w, near, |s| s.deferred_transitions == 0)?.total_entities,
-                5
+            let s_act = w.stream_frame(near)?;
+            assert_eq!(s_act.activated_chunks, 1);
+            assert_eq!(s_act.committed_entities, 0);
+            assert!(w.is_entity_activated(id));
+            assert_eq!(w.drain_residency_changes().0.len(), 5);
+
+            // Simulate physics module activating this entity, then cell deactivates back to Loaded.
+            w.set_entity_domain_active(id, crate::SimulationDomain::Physics, true);
+            assert!(
+                w.get_row(id)
+                    .unwrap()
+                    .tags
+                    .contains(EntityTags::PHYSICS_ACTIVE)
             );
-            let tags = w.get_row(id).unwrap().tags;
-            assert!(!tags.contains(EntityTags::PROXY_LAYER));
-            assert!(tags.contains(EntityTags::PHYSICS_ACTIVE));
-            assert_eq!(w.take_streaming_physics_events(), (vec![id], vec![]));
             assert_eq!(w.query_active::<u32>().count(), 1);
-            assert_eq!(w.stream_sync(far)?.committed_entities, 1);
+            w.take_streaming_physics_events();
+
+            let s_deact = w.stream_sync(preload)?;
+            assert_eq!(s_deact.loaded_chunks, 1);
+            assert_eq!(s_deact.committed_entities, 0);
+            assert!(!w.is_entity_activated(id));
             assert_eq!(w.component::<u32>(id), Some(&7));
             assert_eq!(w.location(id).unwrap().block_id, block);
             assert_eq!(w.name(id), Some("bridge"));
-            assert_eq!(w.take_streaming_physics_events(), (vec![], vec![id]));
             assert_eq!(w.query_active::<u32>().count(), 0);
-            assert_eq!(w.arena().used_blocks_count(), 2);
+            assert_eq!(w.take_streaming_physics_events(), (vec![], vec![id]));
+            assert_eq!(w.drain_residency_changes().1.len(), 5);
         }
+
+        // Unload frees every block cleanly.
         assert_eq!(w.stream_sync(away)?.total_entities, 0);
         assert!(!w.is_alive(id));
         assert_eq!(w.arena().used_blocks_count(), 0);
@@ -323,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn promoted_shared_actor_does_not_hide_overlay_slot_with_the_same_index() -> Result<()> {
+    fn promoted_shared_actor_does_not_hide_detail_slot_with_the_same_index() -> Result<()> {
         let mut w = World::new(Default::default(), 1)?;
         let actor = EntitySpawnDesc {
             assembly: AssetId(42),
@@ -331,7 +363,6 @@ mod tests {
         };
         w.register_chunk_blueprint(ChunkBlueprint {
             shared_entities: vec![actor],
-            proxy_entities: vec![Default::default()],
             detail_entities: vec![Default::default()],
             ..Default::default()
         });
@@ -340,9 +371,9 @@ mod tests {
         w.set_tags(id, w.get_row(id).unwrap().tags | EntityTags::MOVABLE);
         w.set_world_transform(id, DVec3::X * 155., Quat::IDENTITY, None);
         assert_eq!(w.update_streaming(DVec3::Z * 4000.)?.total_entities, 1);
-        for dst in [DVec3::X * 1000., DVec3::ZERO, DVec3::X * 1000.] {
+        for dst in [DVec3::X * 440., DVec3::ZERO, DVec3::X * 440.] {
             let s = w.update_streaming(dst)?;
-            assert_eq!((s.committed_entities, s.total_entities), (1, 2));
+            assert_eq!(s.total_entities, 2);
             assert_eq!(w.query::<crate::AssemblyComponent>().count(), 1);
             assert_eq!(w.world_position(id), Some(DVec3::X * 155.));
         }
@@ -353,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn staging_can_reclaim_the_only_available_proxy_block() -> Result<()> {
+    fn staging_reclaims_unloaded_blocks_without_leaking_on_oom() -> Result<()> {
         let mut w = World::new(
             StreamingConfig {
                 max_spawns_per_frame: 1,
@@ -368,7 +399,6 @@ mod tests {
             })?;
         }
         w.register_chunk_blueprint(ChunkBlueprint {
-            proxy_entities: vec![Default::default()],
             detail_entities: vec![
                 EntitySpawnDesc {
                     world_position: DVec3::X * 9.,
@@ -378,14 +408,9 @@ mod tests {
             ],
             ..Default::default()
         });
-        w.update_streaming(DVec3::X * 1000.)?;
-        assert_eq!(w.arena().free_blocks_count(), 0);
+        assert_eq!(w.arena().free_blocks_count(), 1);
         let near = StreamSources::camera(DVec3::ZERO);
         wait(&mut w, near, |s| s.pending_builds == 1)?;
-        assert_eq!(
-            w.chunk(IVec3::ZERO).unwrap().residency,
-            ChunkResidency::ProxyOnly
-        );
         wait(&mut w, near, |s| s.deferred_transitions == 0)?;
         let bid = w.chunk(IVec3::ZERO).unwrap().blocks[0];
         for &id in block_soa::ids(w.arena().block_bytes(bid)) {

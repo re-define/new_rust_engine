@@ -13,18 +13,10 @@ const AUTHORED: u32 = 1;
 const SHARED: u32 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Layer {
-    Proxy,
     Detail,
     Shared,
 }
 impl Layer {
-    fn overlay(state: ChunkResidency) -> Self {
-        if state >= ChunkResidency::LoadedDormant {
-            Self::Detail
-        } else {
-            Self::Proxy
-        }
-    }
     fn owner(self) -> u32 {
         if self == Self::Shared {
             SHARED
@@ -34,7 +26,6 @@ impl Layer {
     }
     fn kind(self) -> crate::persistence::AuthoredLayerKind {
         match self {
-            Self::Proxy => crate::persistence::AuthoredLayerKind::Proxy,
             Self::Detail => crate::persistence::AuthoredLayerKind::Detail,
             Self::Shared => crate::persistence::AuthoredLayerKind::Shared,
         }
@@ -66,8 +57,10 @@ pub struct SpatialChunk {
     pub coord: IVec3,
     pub slot_id: u32,
     pub residency: ChunkResidency,
-    pub activity: SystemActivity,
     pub blocks: Vec<BlockId>,
+    /// Staged zero-entity `FastGeoPage` retained across `Loaded <-> Activated` toggles
+    /// so activation mounts in O(1) without disk I/O or entity allocation.
+    pub staged_fast_geo: Option<std::sync::Arc<crate::FastGeoPage>>,
 }
 
 impl SpatialChunk {
@@ -76,12 +69,8 @@ impl SpatialChunk {
             coord,
             slot_id,
             residency,
-            activity: if residency == ChunkResidency::ActiveSim {
-                SystemActivity::ALL
-            } else {
-                SystemActivity::NONE
-            },
             blocks: Vec::new(),
+            staged_fast_geo: None,
         }
     }
 }
@@ -166,6 +155,9 @@ pub struct World {
 struct Activity {
     entity_count: u32,
     active_foliage_count: u32,
+    residency_epoch: u64,
+    residency_entered: Vec<EntityId>,
+    residency_exited: Vec<EntityId>,
     entered_active_physics: Vec<EntityId>,
     exited_active_physics: Vec<EntityId>,
     physics_poses: Vec<EntityId>,
@@ -179,6 +171,8 @@ fn is_foliage_entity(tags: EntityTags) -> bool {
 impl World {
     pub fn new(config: StreamingConfig, arena_mib: u32) -> Result<Self> {
         config.validate()?;
+        let mut partition = WorldPartition::default();
+        partition.configure_cell_size(config.chunk_size_m);
         Ok(Self {
             config,
             components: Default::default(),
@@ -189,7 +183,7 @@ impl World {
             persistence: Default::default(),
             data_layers: Default::default(),
             spatial: spatial::SpatialStore::new(arena_mib)?,
-            partition: WorldPartition::default(),
+            partition,
             registry: EntityRegistry::default(),
             hierarchy: Default::default(),
             activity: Default::default(),
@@ -241,6 +235,12 @@ impl World {
     }
     pub fn fast_geo_collider_count(&self) -> usize {
         self.fast_geo.collider_count()
+    }
+    pub fn fast_geo_cluster_count(&self) -> usize {
+        self.fast_geo.cluster_count()
+    }
+    pub fn fast_geo_compressed_cluster_count(&self) -> usize {
+        self.fast_geo.compressed_cluster_count()
     }
     pub fn fast_geo_version(&self) -> u64 {
         self.fast_geo.version()
@@ -337,7 +337,59 @@ impl World {
         self.activity.active_foliage_count > 0
     }
 
-    /// Non-consuming view for agent and bone scheduling before body reconciliation.
+    /// True when an entity is live in the world (persistent, runtime/promoted, or inside an `Activated` cell).
+    /// Entities in staged `Loaded` cells return `false` and remain hidden from rendering and simulation.
+    #[inline]
+    pub fn is_entity_activated(&self, id: EntityId) -> bool {
+        let Some(loc) = self.registry.location(id) else {
+            return false;
+        };
+        if loc.persistent || !loc.authored {
+            return true;
+        }
+        self.spatial
+            .chunks
+            .get(&loc.chunk_coord)
+            .is_some_and(|c| c.residency == ChunkResidency::Activated)
+    }
+
+    #[inline]
+    pub fn chunk_residency(&self, coord: IVec3) -> ChunkResidency {
+        self.spatial
+            .chunks
+            .get(&coord)
+            .map_or(ChunkResidency::Unloaded, |c| c.residency)
+    }
+
+    pub fn activated_chunks(&self) -> impl Iterator<Item = IVec3> + '_ {
+        self.spatial.chunks.iter().filter_map(|(&coord, chunk)| {
+            (chunk.residency == ChunkResidency::Activated).then_some(coord)
+        })
+    }
+
+    #[inline]
+    pub fn residency_epoch(&self) -> u64 {
+        self.activity.residency_epoch
+    }
+
+    /// Non-consuming view of entities that entered or exited `Activated` residency since the last drain.
+    pub fn pending_residency_changes(&self) -> (&[EntityId], &[EntityId]) {
+        (
+            &self.activity.residency_entered,
+            &self.activity.residency_exited,
+        )
+    }
+
+    /// Drain pure 3-state residency lifecycle deltas `(entered_activated, exited_activated)`.
+    /// Consumed by independent simulation modules (Physics, UAF, Mover, AI) to decide their own activation.
+    pub fn drain_residency_changes(&mut self) -> (Vec<EntityId>, Vec<EntityId>) {
+        (
+            std::mem::take(&mut self.activity.residency_entered),
+            std::mem::take(&mut self.activity.residency_exited),
+        )
+    }
+
+    /// Non-consuming view of entities whose `PHYSICS_ACTIVE` status changed since the last drain.
     pub fn simulation_changes(&self) -> impl Iterator<Item = EntityId> + '_ {
         self.activity
             .entered_active_physics
@@ -355,8 +407,8 @@ impl World {
         out.dedup();
     }
 
-    /// Drain streaming physics lifecycle events (`entered_active_sim`, `exited_active_sim`) emitted
-    /// by `update_streaming` / `unload_chunk` so `EngineRuntime` automatically synchronizes `PhysicsThread`!
+    /// Drain `PHYSICS_ACTIVE` tag transition events emitted by `engine-physics` activation,
+    /// `spawn`, `despawn`, `set_tags`, or `Activated -> Loaded/Unloaded` cell deactivation.
     pub fn take_streaming_physics_events(&mut self) -> (Vec<EntityId>, Vec<EntityId>) {
         (
             std::mem::take(&mut self.activity.entered_active_physics),
@@ -392,6 +444,8 @@ impl World {
     pub fn spawn(&mut self, desc: EntitySpawnDesc) -> Result<EntityId> {
         let active = desc.tags.contains(EntityTags::PHYSICS_ACTIVE);
         let id = self.spawn_inner(desc, None)?;
+        self.activity.residency_entered.push(id);
+        self.activity.residency_epoch = self.activity.residency_epoch.wrapping_add(1);
         if active {
             self.activity.entered_active_physics.push(id);
         }
@@ -471,8 +525,10 @@ impl World {
         let loc = &mut self.registry.locations[id.index as usize];
         loc.alive = true;
         loc.authored = authored.is_some() && !is_persistent;
+        // Authored streamed cells start simulation-inert until Physics/UAF/Mover/AI
+        // independently activate their own domains over Activated entities.
         loc.activity = if loc.authored {
-            self.spatial.chunks[&chunk_coord].activity
+            SystemActivity::NONE
         } else {
             SystemActivity::ALL
         };
@@ -497,6 +553,7 @@ impl World {
         if !self.is_alive(id) {
             return;
         }
+        let was_activated = self.is_entity_activated(id);
         let loc = self.registry.locations[id.index as usize];
         let tags =
             block_soa::tags(self.spatial.arena.block_bytes(loc.block_id))[loc.row_index as usize];
@@ -508,6 +565,10 @@ impl World {
             self.registry.locations[moved_id.index as usize].row_index = loc.row_index;
         }
         self.release_empty_block(loc);
+        if was_activated {
+            self.activity.residency_exited.push(id);
+            self.activity.residency_epoch = self.activity.residency_epoch.wrapping_add(1);
+        }
         self.retire_entity(id, tags);
     }
 
@@ -574,6 +635,34 @@ impl World {
         ))
     }
 
+    /// Toggle a single simulation domain (`Physics`, `Animation`, `Mover`, `Ai`) independently
+    /// without clobbering other domains owned by sibling modules.
+    pub fn set_entity_domain_active(
+        &mut self,
+        id: EntityId,
+        domain: crate::SimulationDomain,
+        active: bool,
+    ) {
+        if !self.is_alive(id) {
+            return;
+        }
+        let mut activity = self.registry.locations[id.index as usize].activity;
+        match domain {
+            crate::SimulationDomain::Any => {
+                activity = if active {
+                    SystemActivity::ALL
+                } else {
+                    SystemActivity::NONE
+                };
+            }
+            crate::SimulationDomain::Physics => activity.physics = active,
+            crate::SimulationDomain::Animation => activity.animation = active,
+            crate::SimulationDomain::Mover => activity.mover = active,
+            crate::SimulationDomain::Ai => activity.ai = active,
+        }
+        self.set_entity_activity(id, activity);
+    }
+
     /// Toggle `PHYSICS_ACTIVE` and `UAF_ACTIVE` flags on an entity according to active simulation range.
     pub fn set_entity_sim_active(&mut self, id: EntityId, active: bool) {
         self.set_entity_activity(
@@ -597,7 +686,19 @@ impl World {
         let mut tags = prev;
         activity.apply(&mut tags);
         if tags != prev {
-            self.set_tags(id, tags);
+            // Mutate only simulation activation bits via `block_metadata_mut` so static
+            // render page caches (`RenderWorld`) are NEVER invalidated by physics/UAF toggles!
+            let cols = block_soa::tags_mut(self.spatial.arena.block_metadata_mut(loc.block_id));
+            cols[loc.row_index as usize] = tags;
+            let before = prev.contains(EntityTags::PHYSICS_ACTIVE);
+            let after = tags.contains(EntityTags::PHYSICS_ACTIVE);
+            if before != after {
+                if after {
+                    self.activity.entered_active_physics.push(id);
+                } else {
+                    self.activity.exited_active_physics.push(id);
+                }
+            }
         }
     }
 

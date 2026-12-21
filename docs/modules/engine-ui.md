@@ -21,7 +21,7 @@
 | [src/studio/controls.rs](../../crates/engine-ui/src/studio/controls.rs) | `render_controls_panel` | SVT 瓦片/灯光/NPC/物理体/RDG Pass 汇总、自动巡游/自由飞行切换（快捷键 `F`）与控制提示、Shadows/ReLAX Denoiser/TAA+ACES/24h 昼夜开关 |
 | [src/studio/environment.rs](../../crates/engine-ui/src/studio/environment.rs) | `render_environment_panel` | Look-Dev 交互调参（时间 + 4 预设、曝光 EV、雾密度、云覆盖、风强）、8 档 `DebugViewMode` 切换、实时 Shader 重载与视口宿主诊断 |
 | [src/studio/gpu.rs](../../crates/engine-ui/src/studio/gpu.rs) | `gpu::Panel`、`update_gpu_sampling`、`render_gpu_panel`、`memory_table` | 按需启停 12 帧硬件时间戳采样、`Isolated/Overlap` 模式切换、队列过滤、Freeze 冻结、`uniform_list` 虚拟滚动 Pass 列表与 `MemoryClass::ALL` 显存表 |
-| [src/studio/partition.rs](../../crates/engine-ui/src/studio/partition.rs) | `partition::Panel`、`MapLayout`、`listed_chunks`、`render_chunk_visualizer` | 稀疏负坐标安全 2D 世界分区投影地图、Top-120 分区列表、4 态驻留过滤、Persistent 层检视、160 实体滚动列表与单实体属性卡片 |
+| [src/studio/partition.rs](../../crates/engine-ui/src/studio/partition.rs) | `partition::Panel`、`MapLayout`、`listed_chunks`、`render_chunk_visualizer` | 稀疏负坐标安全 2D 世界分区投影地图（128 m 网格）、Top-120 分区列表、3 态驻留过滤（`Act / Load / Unl`）、`FastGeo` 集群与实例统计栏、Persistent 层检视、160 实体滚动列表与单实体属性卡片 |
 | [src/studio/timeline.rs](../../crates/engine-ui/src/studio/timeline.rs) | `render_timeline_panel` | 120 帧滚动历史（视窗渲染最近 60 根柱状波形）、`> 2x avg` 卡顿告警横幅、图像+缓冲双瞬态堆显存复用条与 `PlacedResourceCache` 命中统计、**2D 瞬态堆生命周期甘特图（`RdgGanttEntry`）**、Sync2 屏障折叠 / `MergedRP`（含 Hoisted）/ 三队列波次 / `ParallelSecondary` 并行录制与 `BindDedup` 计数 |
 
 ---

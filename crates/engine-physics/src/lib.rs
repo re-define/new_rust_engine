@@ -1,10 +1,12 @@
 //! Synchronous collision queries and a separately scheduled rigid-body simulation.
+pub mod activation;
 pub mod backend;
 mod geometry;
 mod query;
 pub mod rapier_backend;
 pub mod thread;
 
+pub use activation::PhysicsActivationConfig;
 pub use backend::{
     BodyKind, ContactEvent, JointDrive, JointLink, PhysicsBackend, PhysicsBodySpawn,
     PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsSceneQuery, PhysicsStamp, QueryFilter,

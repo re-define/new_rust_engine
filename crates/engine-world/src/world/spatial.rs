@@ -16,7 +16,7 @@ impl SpatialStore {
             persistent: SpatialChunk::new(
                 IVec3::ZERO,
                 PERSISTENT_CHUNK_SLOT,
-                ChunkResidency::ActiveSim,
+                ChunkResidency::Activated,
             ),
             migration_dirty: HashSet::new(),
             persistent_positions: HashMap::new(),
@@ -82,7 +82,7 @@ impl World {
                 let initial = if self.partition.blueprints.contains_key(&coord) {
                     ChunkResidency::Unloaded
                 } else {
-                    ChunkResidency::ActiveSim
+                    ChunkResidency::Activated
                 };
                 let mut chunk = SpatialChunk::new(coord, self.spatial.next_chunk_slot, initial);
                 // Do not publish a phantom cell when the arena is exhausted.
@@ -186,7 +186,7 @@ impl World {
                 let layer = if self.spatial.arena.header(src_loc.block_id).archetype_id == SHARED {
                     Layer::Shared
                 } else {
-                    Layer::overlay(self.spatial.chunks[&req.from_chunk].residency)
+                    Layer::Detail
                 };
                 let slot = (layer, src_loc.source_row as usize);
                 self.partition

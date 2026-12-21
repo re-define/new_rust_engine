@@ -103,6 +103,9 @@ impl SurfacePool {
         debug_assert_eq!(old.assemblies, 0);
         self.free.push(old.slot);
     }
+    pub(super) fn textures_for(&self, key: MaterialKey) -> Option<&[TextureKey; 7]> {
+        self.entries.get(&key).map(|e| &e.textures)
+    }
     pub(super) fn pin(&mut self, key: MaterialKey) {
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.assemblies += 1;

@@ -10,3 +10,4 @@ engine-assets.workspace = true
 engine-core.workspace = true
 glam.workspace = true
 rapier3d.workspace = true
+serde.workspace = true

@@ -111,8 +111,9 @@ impl Catalog {
         self.coincident = 0;
         self.cold = 0;
         self.simplified.clear();
-        world.for_each_entity(|_, origin, _, row| {
-            if !row.tags.contains(T::SPATIALLY_LOADED)
+        world.for_each_entity(|_, origin, residency, row| {
+            if residency != engine_world::ChunkResidency::Activated
+                || !row.tags.contains(T::SPATIALLY_LOADED)
                 || row.tags.contains(T::MOVABLE)
                 || !world
                     .component::<VisibilityComponent>(row.id)
@@ -141,6 +142,51 @@ impl Catalog {
                 );
             }
         });
+        for page in world.fast_geo_pages() {
+            for cluster in &page.clusters {
+                let mesh = if cluster.mesh.is_valid() {
+                    cluster.mesh
+                } else if cluster.assembly.is_valid() {
+                    cluster.assembly
+                } else {
+                    continue;
+                };
+                cluster
+                    .transforms
+                    .for_each_world(|_, pos, rot, scale, radius| {
+                        let basis = Mat3::from_quat(rot) * Mat3::from_diagonal(scale);
+                        self.insert(
+                            (pos, pos.extend(f64::from(radius))),
+                            basis,
+                            mesh,
+                            cluster.material,
+                            None,
+                            None,
+                        );
+                    });
+            }
+            for inst in &page.instances {
+                let mesh = if inst.mesh.is_valid() {
+                    inst.mesh
+                } else if inst.assembly.is_valid() {
+                    inst.assembly
+                } else {
+                    continue;
+                };
+                let basis = Mat3::from_quat(inst.rotation) * Mat3::from_diagonal(inst.scale);
+                self.insert(
+                    (
+                        inst.world_position,
+                        inst.world_position.extend(f64::from(inst.bounds_radius)),
+                    ),
+                    basis,
+                    mesh,
+                    inst.material,
+                    None,
+                    None,
+                );
+            }
+        }
         let (Some(scene), Some(cut)) = (
             world.resource::<StaticScene>(),
             world.representation_selection(),
@@ -286,7 +332,7 @@ impl Report {
         let mut out = crate::gpu_report::csv_writer(path)?;
         writeln!(
             out,
-            "frame,logical_static,coincident_keys,added,removed,within_160m,within_320m,representation_changes,entity_changes,nearest_added_m,nearest_removed_m,cold_aggregates,live_entities,committed,deferred,pending_reads,physics_cells,animation_cells,mover_cells,ai_cells,nearest_representation_m,simplified_changes,nearest_simplified_m,max_visible_error_px,bounds_within_160m,bounds_within_320m,nearest_added_bound_m,nearest_removed_bound_m,eye_x,eye_y,eye_z,hlod_switches,video_frame,pts_s,luma,dark_pct,overlap_rows,clipped"
+            "frame,logical_static,coincident_keys,added,removed,within_160m,within_320m,representation_changes,entity_changes,nearest_added_m,nearest_removed_m,cold_aggregates,live_entities,committed,deferred,pending_reads,activated_cells,loaded_cells,fast_geo_clusters,hlod_warmup_held,nearest_representation_m,simplified_changes,nearest_simplified_m,max_visible_error_px,bounds_within_160m,bounds_within_320m,nearest_added_bound_m,nearest_removed_bound_m,eye_x,eye_y,eye_z,hlod_switches,video_frame,pts_s,luma,dark_pct,overlap_rows,clipped"
         )?;
         let mut previous = Catalog::default();
         previous.collect(world);
@@ -338,10 +384,10 @@ impl Report {
             s.committed_entities,
             s.deferred_transitions,
             s.pending_reads,
-            s.physics_chunks,
-            s.animation_chunks,
-            s.mover_chunks,
-            s.ai_chunks,
+            s.activated_chunks,
+            s.loaded_chunks,
+            s.fast_geo_clusters,
+            s.hlod_warmup_held,
             ch.simplified_changes,
             ch.max_visible_error_px,
             ch.surfaces_within[0],

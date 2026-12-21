@@ -151,12 +151,23 @@ fn targets(
 
 impl EngineRuntime {
     pub(super) fn refresh_agents(&mut self, frame: &mut Frame<'_>) -> Result<()> {
-        self.bodies
-            .refresh_activity(&mut self.world, frame.ctx.simulation_origin);
+        // Drain pure 3-state residency changes once per frame and broadcast to every
+        // independent simulation domain (Physics, UAF Animation, Mover, AI).
+        let (entered, exited) = self.world.drain_residency_changes();
+        self.bodies.refresh_activity(
+            &mut self.world,
+            frame.ctx.simulation_origin,
+            &self.simulation.physics,
+            &entered,
+            &exited,
+        );
         self.agents.refresh(
             &mut self.world,
             &mut self.agent_ids,
             frame.ctx.simulation_origin,
+            &self.simulation,
+            &entered,
+            &exited,
         );
         self.agents.tick_background(
             &mut self.world,

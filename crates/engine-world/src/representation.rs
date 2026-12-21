@@ -70,19 +70,36 @@ pub struct RepresentationStats {
     pub warmup_held: u32,
 }
 
+/// Per-page GPU prewarm demand using UE 5.10 screen-pixel & Virtual Texture sizing:
+/// - `screen_pixels = (screen_size_px * 2.0).min(2048.0)` (drives NDAG / geometry prefetch)
+/// - `vt_requested_pixels = (screen_pixels * 2.0).min(2048.0)` (drives SVT mip prefetch)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrewarmRequest {
+    pub page_id: u32,
+    pub screen_pixels: f32,
+    pub vt_requested_pixels: f32,
+}
+
 #[derive(Default)]
 struct History {
     frame: u64,
     active: bool,
     aggregate: bool,
     remaining: f32,
-    pending_switch_frames: u8,
+    /// UE 5.10 `FWorldPartitionHLODWarmupState`: frame of last consecutive warmup tick.
+    warmup_last_frame: u64,
+    /// Countdown remaining before forced cutover (initialized to `config.warmup_frames`).
+    warmup_remaining: u8,
+    /// Target direction (`true` = Detail->HLOD, `false` = HLOD->Detail) being warmed.
+    warmup_target_aggregate: bool,
 }
 
 #[derive(Default)]
 pub struct RepresentationSelection {
     pub visible: Vec<u32>,
     pub prewarm: Vec<u32>,
+    /// UE 5.10 screen-pixel & VT mip prewarm hints matching `prewarm` pages.
+    pub prewarm_requests: Vec<PrewarmRequest>,
     pub stats: RepresentationStats,
 }
 
@@ -95,6 +112,7 @@ pub struct RepresentationIndex {
     history: Vec<History>,
     resident_pages: Vec<bool>,
     residency_gate_enabled: bool,
+    residency_version: u64,
     frame: u64,
     pub(crate) selection: RepresentationSelection,
 }
@@ -107,10 +125,25 @@ impl RepresentationIndex {
         self.config
     }
 
+    #[inline]
+    pub fn residency_version(&self) -> u64 {
+        self.residency_version
+    }
+
+    /// True when any HLOD node is actively waiting on GPU warmup or temporal retention.
+    pub fn needs_tick(&self) -> bool {
+        self.selection.stats.warmup_held > 0
+            || self
+                .history
+                .iter()
+                .any(|h| h.warmup_remaining > 0 || (h.active && h.remaining > 0.0))
+    }
+
     /// Enable or disable the GPU residency warmup gate explicitly.
     /// Automatically enabled whenever `report_pages_resident` is invoked.
     pub fn set_residency_gate(&mut self, enabled: bool) {
         self.residency_gate_enabled = enabled;
+        self.residency_version = self.residency_version.wrapping_add(1);
     }
 
     /// Report the complete set of GPU-resident representation page indices for the current frame.
@@ -124,6 +157,7 @@ impl RepresentationIndex {
                 *slot = true;
             }
         }
+        self.residency_version = self.residency_version.wrapping_add(1);
     }
 
     /// Mark an individual representation page's GPU residency state.
@@ -132,6 +166,7 @@ impl RepresentationIndex {
         if let Some(slot) = self.resident_pages.get_mut(page_id as usize) {
             *slot = resident;
         }
+        self.residency_version = self.residency_version.wrapping_add(1);
     }
 
     pub fn is_page_resident(&self, page_id: u32) -> bool {
@@ -209,14 +244,32 @@ impl RepresentationIndex {
             history,
             resident_pages: vec![false; pages as usize],
             residency_gate_enabled: false,
+            residency_version: 0,
             frame: 0,
             selection: Default::default(),
         })
     }
+    #[cfg(test)]
     pub(crate) fn resolve(&mut self, plan: &StreamPlan, dt: Option<f32>) {
+        self.resolve_with_cells(plan, dt, |_, _| false);
+    }
+
+    /// Resolve the exclusive HLOD cut while coordinating with World Partition 3-state cell readiness.
+    /// `has_unready_detail_cell(min, max)` returns `true` when any registered detail blueprint cell
+    /// overlapping `[min, max]` is still `Unloaded` or `Loaded` (not yet `Activated`); in that case,
+    /// an existing HLOD aggregate is held visible so the horizon never tears or develops holes.
+    pub(crate) fn resolve_with_cells<F>(
+        &mut self,
+        plan: &StreamPlan,
+        dt: Option<f32>,
+        has_unready_detail_cell: F,
+    ) where
+        F: Fn(DVec3, DVec3) -> bool,
+    {
         self.frame += 1;
         self.selection.visible.clear();
         self.selection.prewarm.clear();
+        self.selection.prewarm_requests.clear();
         self.selection.stats = RepresentationStats::default();
         let mut visitor = Visitor {
             config: self.config,
@@ -229,13 +282,14 @@ impl RepresentationIndex {
             plan,
             projection: plan.focal_px() / f64::from(self.config.max_error_px),
             dt,
+            has_unready_detail_cell,
         };
         self.roots.visit(&mut visitor);
         self.selection.stats.prewarm = self.selection.prewarm.len() as u32;
     }
 }
 
-struct Visitor<'a> {
+struct Visitor<'a, F> {
     config: RepresentationConfig,
     nodes: &'a [RepresentationNode],
     history: &'a mut [History],
@@ -246,8 +300,36 @@ struct Visitor<'a> {
     plan: &'a StreamPlan,
     projection: f64,
     dt: Option<f32>,
+    has_unready_detail_cell: F,
 }
-impl Visitor<'_> {
+impl<F: Fn(DVec3, DVec3) -> bool> Visitor<'_, F> {
+    fn prewarm_sizing(&self, n: &RepresentationNode) -> (f32, f32) {
+        let eye = self.plan.eye();
+        let dist = eye.distance(eye.clamp(n.min, n.max)).max(1.0);
+        let radius = (n.max - n.min).length() * 0.5;
+        let screen_size =
+            ((2.0 * radius.max(1.0) / dist) * self.plan.focal_px()).clamp(1.0, 2048.0) as f32;
+        // UE 5.10 HLOD warmup formula: ScreenPixels = ScreenSize * 2.0, VTRequestedPixels = min(ScreenPixels * 2.0, 2048).
+        let screen_pixels = (screen_size * 2.0).min(2048.0);
+        let vt_requested_pixels = (screen_pixels * 2.0).min(2048.0);
+        (screen_pixels, vt_requested_pixels)
+    }
+
+    fn push_prewarm_range(&mut self, n: &RepresentationNode, range: &Range<u32>) {
+        if range.is_empty() {
+            return;
+        }
+        let (screen_pixels, vt_requested_pixels) = self.prewarm_sizing(n);
+        for page_id in range.clone() {
+            self.output.prewarm.push(page_id);
+            self.output.prewarm_requests.push(PrewarmRequest {
+                page_id,
+                screen_pixels,
+                vt_requested_pixels,
+            });
+        }
+    }
+
     fn range_resident(&self, range: &Range<u32>) -> bool {
         range.clone().all(|p| {
             self.resident_pages
@@ -282,9 +364,9 @@ impl Visitor<'_> {
     }
     fn enqueue_target_prewarm(&mut self, n: &RepresentationNode, want_merged: bool) {
         if want_merged {
-            self.output.prewarm.extend(n.aggregate.clone());
+            self.push_prewarm_range(n, &n.aggregate);
         } else {
-            self.output.prewarm.extend(n.original.clone());
+            self.push_prewarm_range(n, &n.original);
             for &child in &n.children {
                 self.warm(child);
             }
@@ -320,12 +402,12 @@ impl Visitor<'_> {
         if !n.aggregate.is_empty() {
             let (dist, cutoff) = self.distance_and_cutoff(n);
             if dist >= cutoff + f64::from(self.config.hysteresis_m) {
-                self.output.prewarm.extend(n.aggregate.clone());
+                self.push_prewarm_range(n, &n.aggregate);
                 return;
             }
         }
         if !n.original.is_empty() {
-            self.output.prewarm.extend(n.original.clone());
+            self.push_prewarm_range(n, &n.original);
         } else {
             for &child in &n.children {
                 self.warm(child);
@@ -387,26 +469,46 @@ impl Visitor<'_> {
         };
         let mut merged = desired_merged;
         let mut held_for_warmup = false;
-        if self.residency_gate_enabled
+        // 1. World Partition 3-state coordination: if an overlapping 128 m blueprint cell is still
+        //    Unloaded or Loaded (not yet Activated), keep the HLOD aggregate visible to prevent holes.
+        if !desired_merged
+            && (was_merged || self.dt.is_none())
+            && (self.has_unready_detail_cell)(n.min, n.max)
+        {
+            merged = true;
+            held_for_warmup = true;
+            self.output.stats.warmup_held += 1;
+        } else if self.residency_gate_enabled
             && was
             && desired_merged != history.aggregate
             && cfg.warmup_frames > 0
         {
+            // 2. UE 5.10 bidirectional 5-frame GPU warmup gate (`FWorldPartitionHLODWarmupState`)
+            //    with interruption auto-reset (`warmup_last_frame + 1 < frame`).
             if !self.target_cut_resident(n, desired_merged) {
                 let h = &mut self.history[id as usize];
-                if h.pending_switch_frames < cfg.warmup_frames {
-                    h.pending_switch_frames += 1;
+                let interrupted = h.warmup_last_frame + 1 < self.frame
+                    || h.warmup_target_aggregate != desired_merged;
+                if interrupted {
+                    h.warmup_remaining = cfg.warmup_frames;
+                    h.warmup_target_aggregate = desired_merged;
+                }
+                h.warmup_last_frame = self.frame;
+                if h.warmup_remaining > 0 {
+                    h.warmup_remaining -= 1;
                     merged = h.aggregate;
                     held_for_warmup = true;
                     self.output.stats.warmup_held += 1;
-                } else {
-                    h.pending_switch_frames = 0;
                 }
             } else {
-                self.history[id as usize].pending_switch_frames = 0;
+                let h = &mut self.history[id as usize];
+                h.warmup_remaining = 0;
+                h.warmup_last_frame = 0;
             }
         } else {
-            self.history[id as usize].pending_switch_frames = 0;
+            let h = &mut self.history[id as usize];
+            h.warmup_remaining = 0;
+            h.warmup_last_frame = 0;
         }
         let history = &mut self.history[id as usize];
         if was && merged != history.aggregate {
@@ -426,14 +528,14 @@ impl Visitor<'_> {
             self.output.visible.extend(n.aggregate.clone());
             self.output.stats.aggregates += n.aggregate.len() as u32;
             if warm && dist < cutoff + guard {
-                self.output.prewarm.extend(n.original.clone());
+                self.push_prewarm_range(n, &n.original);
                 for &child in &n.children {
                     self.warm(child);
                 }
             }
         } else {
             if warm && dist + guard >= cutoff {
-                self.output.prewarm.extend(n.aggregate.clone());
+                self.push_prewarm_range(n, &n.aggregate);
             }
             // A merged parent also drew children beyond the current sector.
             // Give its full replacement the unexpired coverage once, so it
@@ -489,7 +591,7 @@ mod tests {
     fn select(index: &mut RepresentationIndex, x: f64, height: u32) -> &RepresentationSelection {
         let view = StreamView::new(-DVec3::X, std::f32::consts::FRAC_PI_2, 1.).with_height(height);
         let cfg = StreamingConfig {
-            proxy_radius_m: 400.,
+            hlod_horizon_m: 400.,
             ..Default::default()
         };
         index.resolve(
@@ -539,13 +641,13 @@ mod tests {
             .collect();
         let mut index = RepresentationIndex::new(config(), nodes, count * 2)?;
         let cfg = StreamingConfig {
-            active_radius_m: 10.,
-            prefetch_radius_m: 32.,
-            proxy_radius_m: 82.,
+            loading_range_m: 32.,
+            preload_margin_m: 16.,
+            hlod_horizon_m: 82.,
             ring_hysteresis_m: 2.,
             view_coverage: Some(crate::ViewCoverage {
                 detail_ahead_m: 0.,
-                proxy_ahead_m: 0.,
+                hlod_ahead_m: 0.,
                 prediction_limit_m: 50.,
                 retention_s: 0.4,
             }),
@@ -587,13 +689,13 @@ mod tests {
         parent.children = vec![0, 1];
         let mut index = RepresentationIndex::new(config(), vec![leaf(0), outer, parent], 5)?;
         let cfg = StreamingConfig {
-            active_radius_m: 10.,
-            prefetch_radius_m: 32.,
-            proxy_radius_m: 120.,
+            loading_range_m: 32.,
+            preload_margin_m: 16.,
+            hlod_horizon_m: 120.,
             ring_hysteresis_m: 2.,
             view_coverage: Some(crate::ViewCoverage {
                 detail_ahead_m: 0.,
-                proxy_ahead_m: 0.,
+                hlod_ahead_m: 0.,
                 prediction_limit_m: 50.,
                 retention_s: 0.5,
             }),
@@ -622,13 +724,13 @@ mod tests {
         parent.children = vec![0, 1];
         let mut index = RepresentationIndex::new(config(), vec![leaf(0), leaf(2), parent], 5)?;
         let cfg = StreamingConfig {
-            active_radius_m: 10.,
-            prefetch_radius_m: 32.,
-            proxy_radius_m: 82.,
+            loading_range_m: 32.,
+            preload_margin_m: 16.,
+            hlod_horizon_m: 82.,
             ring_hysteresis_m: 2.,
             view_coverage: Some(crate::ViewCoverage {
                 detail_ahead_m: 0.,
-                proxy_ahead_m: 120.,
+                hlod_ahead_m: 120.,
                 prediction_limit_m: 50.,
                 retention_s: 0.5,
             }),
@@ -678,7 +780,7 @@ mod tests {
         // Initial cut at near distance (page 0 visible); report page 0 resident, page 1 NOT yet resident.
         index.report_pages_resident(&[0]);
         let near_cfg = StreamingConfig {
-            proxy_radius_m: 400.,
+            hlod_horizon_m: 400.,
             ..Default::default()
         };
         let view = StreamView::new(-DVec3::X, std::f32::consts::FRAC_PI_2, 1.).with_height(720);
@@ -722,6 +824,42 @@ mod tests {
         index.report_pages_resident(&[]);
         index.resolve(&plan(60.), None);
         assert_eq!(index.selection.visible, [1]);
+
+        // Interruption auto-reset: interrupt warmup midway and verify the 3-frame countdown restarts,
+        // and verify UE 5.10 screen-pixel & VT prewarm request sizing is emitted.
+        index.report_pages_resident(&[1]);
+        index.resolve(&plan(30.), Some(0.016)); // held #1
+        assert_eq!(index.selection.visible, [1]);
+        assert!(
+            index
+                .selection
+                .prewarm_requests
+                .iter()
+                .any(|r| r.page_id == 0
+                    && r.screen_pixels > 0.0
+                    && r.vt_requested_pixels >= r.screen_pixels)
+        );
+        // Camera retreats back past threshold -> interrupts Detail warmup!
+        index.resolve(&plan(60.), Some(0.016));
+        assert_eq!(index.selection.visible, [1]);
+        // Approaching again must get a full fresh 3-frame warmup countdown!
+        for _ in 0..3 {
+            index.resolve(&plan(30.), Some(0.016));
+            assert_eq!(index.selection.visible, [1]);
+        }
+        index.resolve(&plan(30.), Some(0.016));
+        assert_eq!(index.selection.visible, [0]);
+
+        // World Partition 3-state coordination: if an overlapping detail cell is unready (Loaded/Unloaded),
+        // HLOD stays visible even when camera approaches!
+        index.report_pages_resident(&[0, 1]);
+        index.resolve(&plan(60.), None);
+        assert_eq!(index.selection.visible, [1]);
+        index.resolve_with_cells(&plan(30.), Some(0.016), |_, _| true);
+        assert_eq!(index.selection.visible, [1]);
+        assert_eq!(index.selection.stats.warmup_held, 1);
+        index.resolve_with_cells(&plan(30.), Some(0.016), |_, _| false);
+        assert_eq!(index.selection.visible, [0]);
         Ok(())
     }
 }

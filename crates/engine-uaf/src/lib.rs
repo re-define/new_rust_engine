@@ -3,6 +3,7 @@
 //! update/evaluation boundaries and the supported subset of UAF concepts.
 
 pub mod abstract_skeleton;
+pub mod activation;
 pub use abstract_skeleton::{
     AbstractBlendMask, AbstractLabel, AbstractSet, AbstractSetSpec, AbstractSkeletonConfig,
     AbstractSkeletonLabelBinding, AbstractSkeletonLabelCollection, AbstractSkeletonSetBinding,
@@ -12,6 +13,7 @@ pub use abstract_skeleton::{
     STANDARD_BONE_LABELS, SetGuid, TranslationRetargetMode, TypedSetSchema, WeightValueBundle,
     create_default_bindings,
 };
+pub use activation::UafActivationConfig;
 pub mod module;
 pub use module::{
     CompiledModuleEvent, CrossModuleDependency, DependencyTarget, EventDependencyOrdering,

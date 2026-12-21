@@ -71,7 +71,7 @@ impl EngineRuntime {
             DVec3::ZERO
         };
         let sources = engine_world::StreamSources {
-            simulation: cam_pos,
+            authority: cam_pos,
             view,
             predicted: view + lead,
         };

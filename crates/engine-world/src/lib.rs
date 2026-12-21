@@ -16,8 +16,11 @@ pub use data_layers::{
 };
 pub mod fast_geo;
 pub use fast_geo::{
-    FAST_GEO_SURROGATE_BIT, FastGeoCollider, FastGeoDelta, FastGeoInstance, FastGeoPage,
-    FastGeoPageKey, FastGeoRegistry, FastGeoShape,
+    FAST_GEO_POS_TOLERANCE_M, FAST_GEO_ROT_TOLERANCE, FAST_GEO_SCALE_TOLERANCE,
+    FAST_GEO_SURROGATE_BIT, FastGeoCellTransformer, FastGeoCollider, FastGeoCompressedInstance,
+    FastGeoDelta, FastGeoInstance, FastGeoPage, FastGeoPageKey, FastGeoRegistry, FastGeoShape,
+    FastGeoStaticCluster, FastGeoTransformMode, FastGeoTransformStats, FastGeoTransformStorage,
+    FastGeoUncompressedInstance,
 };
 pub mod lh_grid;
 pub use lh_grid::{LhCellId, LhGridConfig, LhGridItem, LooseHierarchicalGrid};
@@ -43,8 +46,8 @@ pub use state_stream::{
 };
 pub mod streaming;
 pub use representation::{
-    RepresentationConfig, RepresentationIndex, RepresentationNode, RepresentationSelection,
-    RepresentationStats,
+    PrewarmRequest, RepresentationConfig, RepresentationIndex, RepresentationNode,
+    RepresentationSelection, RepresentationStats,
 };
 pub mod world;
 
@@ -53,9 +56,8 @@ pub use light::{LightComponent, LightKind};
 pub use scene_graph::{LocalTransform, SceneGraph};
 pub use streaming::{
     ActivationBand, ChunkBlueprint, ChunkResidency, ChunkSource, ElevatedHorizon,
-    MultiViewStreamPlan, SimulationDomain, SimulationRanges, SlowStreamingPolicy,
-    SlowStreamingState, StreamSources, StreamView, StreamingConfig, StreamingSource,
-    StreamingStats, SystemActivity, ViewCoverage,
+    MultiViewStreamPlan, SimulationDomain, SlowStreamingPolicy, SlowStreamingState, StreamSources,
+    StreamView, StreamingConfig, StreamingSource, StreamingStats, SystemActivity, ViewCoverage,
 };
 pub use world::{
     BoneSocketAttachment, EntityLocation, EntitySpawnDesc, MigrationRequest, SpatialChunk, World,
