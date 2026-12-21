@@ -38,6 +38,7 @@ fn fixture_sized(
             particles: ParticleMode::Off,
             ..options
         },
+        ..Default::default()
     };
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;

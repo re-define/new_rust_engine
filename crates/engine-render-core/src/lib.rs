@@ -40,22 +40,24 @@ pub use engine_core::system_graph::SystemSpec;
 pub use engine_rhi_vulkan::GpuBuffer;
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
 pub use gpu_scene::{
-    CullViewFrustum, CullWorkItem, FrameRenderTargets, GpuMeshBuffers, GpuSceneCache, HiZLayout,
-    InstanceChunk, MemoryPressure, PackedChunkAttributes, RenderMemoryStats, SpatialCellCoord,
-    SpatialCullingStats, SpatialHashSceneIndex,
+    AllocatedTransient, CullViewFrustum, CullWorkItem, FrameRenderTargets, GpuMeshBuffers,
+    GpuSceneCache, HiZLayout, InstanceChunk, MemoryPressure, PackedChunkAttributes,
+    RenderMemoryStats, SpatialCellCoord, SpatialCullingStats, SpatialHashSceneIndex,
+    TransientBufferPool, TransientTargetPool,
 };
 pub use layout::cluster_args;
 pub use paging::PageBudgets;
 pub use pipeline_registry::{FeatureStorage, PipelineRegistry};
 pub use ray_scene::{FarFieldTlas, FarFieldTlasConfig, KhrBlasPool};
 pub use rdg::{
-    DispatchSize, GpuCommand, GpuSystemGraph, QueueBatch, RdgAliasRegion, RdgBufferId,
-    RdgBufferUsage, RdgCompileReport, RdgImageAccess, RdgImageId, RdgQueue, RdgUsage,
-    RenderGraphCapture,
+    DispatchSize, GpuCommand, GpuSystemGraph, ObservedPassLifetimes, QueueBatch, RdgAliasRegion,
+    RdgBufferId, RdgBufferRange, RdgBufferUsage, RdgCompileReport, RdgDebugConfig, RdgGanttBar,
+    RdgImageAccess, RdgImageId, RdgQueue, RdgUsage, RenderGraphCapture,
     transient::{
-        IntervalPackSpec, PackResult, PackedPlacement, QUEUE_MASK_ASYNC_COMPUTE,
-        QUEUE_MASK_GRAPHICS, TransientExtent, TransientImageDesc, TransientInterval,
-        TransientLifetimePlan, TransientTargetPool, pack_transient_intervals,
+        IntervalPackSpec, PackResult, PackedPlacement, PlacedResourceCache,
+        QUEUE_MASK_ASYNC_COMPUTE, QUEUE_MASK_GRAPHICS, QUEUE_MASK_TRANSFER, TransientBufferDesc,
+        TransientExtent, TransientImageDesc, TransientInterval, TransientLifetimePlan,
+        pack_transient_intervals,
     },
 };
 pub use signals::{

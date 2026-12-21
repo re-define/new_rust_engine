@@ -397,20 +397,20 @@ $$x(t) = A t^5 + B t^4 + C t^3 + \frac{a_0}{2} t^2 + v_0 t + x_0, \qquad \mathbf
 - **已达成里程碑**（当前引擎最具含金量的渲染内核中台！）：
   1. **`✅ P0 落地：SpatialHashSceneIndex 8×8×8 多视图空间哈希粗剔除`**：[gpu_scene/spatial_culling.rs](../../crates/engine-render-core/src/gpu_scene/spatial_culling.rs) 随脏补丁增量维护基础尺度 $S_0 = 8\text{ m}$ 的幂次分层 $8\times 8\times 8$ 块、64-bit `coarse_cell_mask`、64 实例 Chunk（20 B `PackedChunkAttributes`）与 32 并发视锥 P-vertex 剔除，复杂度降至 $O(\text{visible chunks})$；
   2. **`✅ P0 落地：RayScene 双后端（NV CLAS / KHR BLAS）+ FarFieldTlas`**：[ray_scene/khr_blas.rs](../../crates/engine-render-core/src/ray_scene/khr_blas.rs) 自动分派 NV CLAS（含资产级 `SharedWindAsset` 共享模板，降 P95 70%、省 71.5 MiB）或跨厂商 `KhrBlasPool`（静态构建 + 动态原地 Refit），并新增 `[180, 220] m` 三次 Hermite 重叠衔接的 `FarFieldTlas`；
-  3. **`✅ P1 落地：四阶段 RDG 编译器（双趟 Fork/Join + 双管线瞬态别名 + RenderPass 合并）`**：子资源粒度死 Pass 裁剪 → 正反两趟 $P_{\text{fork}} / P_{\text{join}}$ 围栏调度 + 二维向量时钟校验 → 双管线冲突安全 `TransientInterval` 1D 首次适应装箱（**实测节省 `42.09 MiB` VRAM**）→ Read→Read 消除 / `ComputeAtomicOverlap` / Split Barrier / 相邻兼容 `MergeRenderPasses`；
+  3. **`✅ P0–P2 全量落地：零 Vulkan 耦合 RDG 编译器（多波次三队列 + 图像/缓冲双瞬态堆 + 序言屏障提升合并 + Worker 并行录制 + 2D 甘特图与 NaN 投毒）`**：覆盖感知死 Pass 裁剪与 `Deferred` 延迟回调 → 解锁 Compute RayQuery 与 `Transfer` 队列的单调多波次三队列 Fork/Join（实测 **8 硬件批、3 轮 Fork/Join、15–16 AsyncCompute + 5 Transfer Pass**）+ 三维向量时钟校验 → 持久池化 + 16 帧 GC `PlacedResourceCache` 图像/缓冲双瞬态堆装箱（**实测合计节省 `81.14 MiB` VRAM：`42.09 MiB` 图像 + `39.05 MiB` 缓冲**）→ 序言屏障提升与共享 ROP 附件消除 `MergeRenderPasses`（**实测 `MergedRP 2 (hoisted 2)`**）→ Worker 并行二级录制（**104–116 Pass**）+ `RecordState` 绑定去重（**省 117–126 次绑定**）+ `--rdg-clobber`（35 Pass 零花屏）与 Studio 2D 甘特图；
   4. **`✅ P1 落地：RuntimeVirtualTexture（RVT）核心框架`**：[virtual_texture/rvt.rs](../../crates/engine-render-core/src/virtual_texture/rvt.rs) 复用 `136×136` 物理瓦片与页表编码，落地 `invalidate_world_rect` 多 Mip 脏区失效、预算限流重烘队列与 $O(1)$ 祖先页表回退；
   5. **双 ECS 增量提取与虚拟流送闭环**：1024 m 量化 LWC `GpuSceneCache`（128 B 脏补丁散射）、`FastGeoPage` $O(1)$ 缓存、`.ndag` 20% 投影误差领先预取 + `FixupChunk` 原子切页、SVT 8 步 `advance_refinement` 淡入、STBN / GGX BRDF / Heitz LTC LUT 与 $\text{EV}_{100}$ 物理曝光。
 
 #### 对标 UE 5.10 / 6.0 的剩余差距（对照 [`gpuscene-sceneculling.md`](./modules/gpuscene-sceneculling.md) / [`rendercore-rdg.md`](./modules/rendercore-rdg.md) / [`virtual-texturing.md`](./modules/virtual-texturing.md)）
 1. **多视图粗剔除尚未全量切换为 GPU-Driven 间接消费**：`SpatialHashSceneIndex` 已完成 CPU 增量维护与 `PackedChunkAttributes` 紧凑编码，但下游 `render-geometry` 主视图与 `render-shadow` 多级 VSM 视图尚未全量经 GPU Chunk 列表取代线性实例扫描。
 2. **RVT 尚缺 GPU Compute 实时页光栅烘焙器与快速 BC1/BC5 压缩反馈 Pass**：当前 `RuntimeVirtualTexture` 已完备页表/脏区失效/预算调度，需接入 GPU 端多材质地形/道路/雪地足迹实时写入物理图集。
-3. **可进一步扩大 `AsyncCompute` 卸载面**：RDG 双趟 Fork/Join 与双管线别名已完备，但目前仅有少数 Pass 启用异步队列，可将 `Gtao`、`LightingCache`、`VolumetricFog` 与 `Bloom` 逐步卸载以回收 1.0–2.5 ms GPU 冒泡时间。
+3. **已消除主要差距**：RDG P0–P2 升级已打通多波次 `AsyncCompute`（`WorldLightGrid` / `WorldOccluders` / `LightGrid` / `SkyLut` / `Gtao` / `VolumetricFog`+RayQuery / `Particles` / `AutoExposure`）、`Transfer` 帧内反馈读回、单帧缓冲瞬态别名与 `engine-rhi-vulkan` 彻底解耦。
 
 #### 具体改进方案
-- **目标文件**：`crates/engine-render-core/src/gpu_scene/spatial_culling.rs`（上传 Chunk 列表至 GPU BDA 供 `render-geometry` / `render-shadow` 直接消费）、`crates/engine-render-core/src/virtual_texture/rvt.rs` + 新增 `shaders/rvt_bake_bc.slang`、并在各特性包 RDG 声明中开启 `RhiQueueKind::AsyncCompute` 卸载。
+- **目标文件**：`crates/engine-render-core/src/gpu_scene/spatial_culling.rs`（上传 Chunk 列表至 GPU BDA 供 `render-geometry` / `render-shadow` 直接消费）、`crates/engine-render-core/src/virtual_texture/rvt.rs` + 新增 `shaders/rvt_bake_bc.slang`。
 
 #### 优先级评级与落地状态
-- **`P1（核心 P0/P1 已落地）**：**空间哈希索引、双后端光追 + 远场 TLAS、四阶段 RDG（省 `42.09 MiB`）与 RVT 框架已全数落地**，剩余 GPU-Driven Chunk 接管、RVT GPU 烘焙与异步计算卸载将作为 Phase B 性能放大器。
+- **`P1（RDG P0–P2 已全量落地）**：**空间哈希索引、双后端光追 + 远场 TLAS、零 Vulkan 耦合 RDG（省 `81.14 MiB`、多波次三队列、序言屏障提升合并、Worker 并行录制、2D 甘特图）与 RVT 框架已全数落地**，剩余 GPU-Driven Chunk 接管与 RVT GPU 烘焙将作为后续阶段增量演进。
 
 ---
 

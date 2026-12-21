@@ -4,8 +4,8 @@ use engine_render_core::reconstruction::{
 };
 use engine_render_core::{
     CloudMode, DenoiseMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LightSamples,
-    LocalShadows, ParticleMode, PcgMode, RadianceMode, RayWind, ReflectionCache, RenderOptions,
-    SecondaryRays, ShadowMode, SurfaceMode,
+    LocalShadows, ParticleMode, PcgMode, RadianceMode, RayWind, RdgDebugConfig, ReflectionCache,
+    RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
 };
 use engine_runtime::GpuProfileMode;
 use std::{path::PathBuf, str::FromStr};
@@ -23,6 +23,7 @@ pub(super) const HELP: &str =
   [--reflection-resampling on|off]        experimental specular path reuse
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
+  [--rdg-clobber] [--rdg-extend-lifetimes] [--rdg-no-async] [--rdg-no-parallel] [--rdg-no-transfer] [--rdg-no-merge]
   [--trace <trace.json> [--trace-stride <n>]]    CPU, IO and GPU (queue-relative)
   --list-scenes
   --cook-cells <new directory>             export a binary scene package
@@ -70,6 +71,7 @@ pub(super) struct Options {
     pub assets: Option<PathBuf>,
     pub camera: Option<PathBuf>,
     pub render: RenderOptions,
+    pub rdg: RdgDebugConfig,
     pub npcs: Option<usize>,
     pub size: [u32; 2],
     pub validation: bool,
@@ -138,6 +140,7 @@ impl Options {
             assets: None,
             camera: None,
             render: Default::default(),
+            rdg: RdgDebugConfig::default(),
             npcs: None,
             size: [1280, 720],
             validation: false,
@@ -413,6 +416,12 @@ impl Options {
             "--height" => self.size[1] = value(args, flag)?,
             "--npcs" => self.npcs = Some(value(args, flag)?),
             "--validate-resources" => self.validation = true,
+            "--rdg-clobber" => self.rdg.clobber_resources = true,
+            "--rdg-extend-lifetimes" => self.rdg.extend_lifetimes = true,
+            "--rdg-no-async" => self.rdg.enable_async_compute = false,
+            "--rdg-no-parallel" => self.rdg.enable_parallel_record = false,
+            "--rdg-no-transfer" => self.rdg.enable_transfer_queue = false,
+            "--rdg-no-merge" => self.rdg.enable_render_pass_merge = false,
             "--resource-report" => {
                 self.validation = true;
                 self.resource_report = Some(value(args, flag)?);

@@ -20,6 +20,8 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 
+pub use record::record_parallel_secondary_slice;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RhiStats {
     /// Packet associated with this sample. Valid after the first submission.
@@ -27,11 +29,14 @@ pub struct RhiStats {
     pub last_submit_ms: f32,
     pub total_frames_submitted: u64,
     pub secondary_cmdbufs_executed: u32,
+    pub parallel_secondary_cmds: u32,
     pub transfer_copies_executed: u32,
     /// Logical Sync2 barriers before global memory barrier folding.
     pub barriers_input: u32,
     /// Physical Vulkan Sync2 barriers actually submitted after folding.
     pub barriers_submitted: u32,
+    /// Redundant `vkCmdBindDescriptorSets` / `vkCmdBindPipeline` calls elided by bind-state caching.
+    pub bind_calls_saved: u32,
     /// Source extent of a blit accepted by vkQueuePresentKHR. No value for
     /// offscreen work, a skipped acquisition or an unsuccessful present.
     pub present_source: Option<[u32; 2]>,

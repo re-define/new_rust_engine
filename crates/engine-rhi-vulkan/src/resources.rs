@@ -15,25 +15,38 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 
-/// Device or host-visible Vulkan buffer backed by `gpu-allocator`, with optional 64-bit BDA.
+enum BufferMemory {
+    Owned(DeviceAllocation),
+    Shared(Arc<TransientMemoryHeap>),
+}
+
+impl BufferMemory {
+    fn allocation(&self) -> &DeviceAllocation {
+        match self {
+            Self::Owned(allocation) => allocation,
+            Self::Shared(heap) => &heap.allocation,
+        }
+    }
+}
+
+/// Device or host-visible Vulkan buffer backed by `gpu-allocator` or an aliased `TransientMemoryHeap`,
+/// with 64-bit BDA.
 pub struct GpuBuffer {
     pub handle: BufferHandle,
     pub usage: BufferUsage,
     pub size: u64,
     pub device_address: u64,
-    allocation: Option<DeviceAllocation>,
+    allocation: Option<BufferMemory>,
     pub device: Arc<VulkanDevice>,
 }
 
 impl GpuBuffer {
-    pub fn new(
-        device: Arc<VulkanDevice>,
-        class: MemoryClass,
+    fn create_raw_buffer(
+        device: &VulkanDevice,
         name: &str,
         size: u64,
         usage: BufferUsage,
-        location: MemoryLocation,
-    ) -> Result<Self> {
+    ) -> Result<(vk::Buffer, vk::MemoryRequirements, u64, BufferUsage)> {
         let size = size.max(16);
         let usage = usage | BufferUsage::SHADER_DEVICE_ADDRESS;
         let vk_usage = vk_buffer_usage(usage);
@@ -69,7 +82,18 @@ impl GpuBuffer {
         let vk_handle = unsafe { device.device.create_buffer(&info, None) }
             .with_context(|| format!("create VkBuffer '{name}' ({size} B)"))?;
         let reqs = unsafe { device.device.get_buffer_memory_requirements(vk_handle) };
+        Ok((vk_handle, reqs, size, usage))
+    }
 
+    pub fn new(
+        device: Arc<VulkanDevice>,
+        class: MemoryClass,
+        name: &str,
+        size: u64,
+        usage: BufferUsage,
+        location: MemoryLocation,
+    ) -> Result<Self> {
+        let (vk_handle, reqs, size, usage) = Self::create_raw_buffer(&device, name, size, usage)?;
         let mut buffer = Self {
             handle: from_vk_buffer(vk_handle),
             size,
@@ -78,15 +102,18 @@ impl GpuBuffer {
             allocation: None,
             device,
         };
-        let alloc = buffer
+        let dev_alloc = buffer.device.allocate(class, name, reqs, location, true)?;
+        let alloc_id = dev_alloc.id;
+        let raw = buffer
             .allocation
-            .insert(buffer.device.allocate(class, name, reqs, location, true)?)
+            .insert(BufferMemory::Owned(dev_alloc))
+            .allocation()
             .raw();
         unsafe {
             buffer
                 .device
                 .device
-                .bind_buffer_memory(vk_handle, alloc.memory(), alloc.offset())
+                .bind_buffer_memory(vk_handle, raw.memory(), raw.offset())
                 .with_context(|| format!("bind VkBuffer '{name}'"))?;
             let addr = vk::BufferDeviceAddressInfo::default().buffer(vk_handle);
             buffer.device_address = buffer.device.device.get_buffer_device_address(&addr);
@@ -94,16 +121,30 @@ impl GpuBuffer {
         buffer
             .device
             .validation
-            .bind_buffer(&buffer, name, buffer.allocation.as_ref().unwrap().id);
+            .bind_buffer(&buffer, name, alloc_id);
         Ok(buffer)
     }
 
+    pub fn transient_heap(&self) -> Option<&TransientMemoryHeap> {
+        match &self.allocation {
+            Some(BufferMemory::Shared(heap)) => Some(heap),
+            _ => None,
+        }
+    }
+
     pub fn memory_class(&self) -> MemoryClass {
-        self.allocation.as_ref().expect("bound buffer").class()
+        self.allocation
+            .as_ref()
+            .expect("bound buffer")
+            .allocation()
+            .class()
     }
 
     pub fn write_mapped(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
-        let alloc = self.allocation.as_mut().context("missing allocation")?;
+        let BufferMemory::Owned(alloc) = self.allocation.as_mut().context("missing allocation")?
+        else {
+            anyhow::bail!("aliased transient buffer is not host-mapped");
+        };
         let slice = alloc
             .mapped_slice_mut()
             .context("buffer is not host-mapped")?;
@@ -118,7 +159,11 @@ impl GpuBuffer {
     }
 
     pub fn read_mapped(&self) -> Result<&[u8]> {
-        let alloc = self.allocation.as_ref().context("missing allocation")?;
+        let alloc = self
+            .allocation
+            .as_ref()
+            .context("missing allocation")?
+            .allocation();
         // Vulkan memory requirements may pad the allocation past VkBuffer::size,
         // e.g. visibility readback at an odd viewport width and height.
         alloc
@@ -127,6 +172,153 @@ impl GpuBuffer {
             .context("buffer is not host-mapped")?
             .get(..self.size as usize)
             .context("allocation smaller than buffer")
+    }
+}
+
+/// Unbound transient GPU buffer placed at an explicit byte offset inside a shared linear
+/// `TransientMemoryHeap` (with 64-bit BDA + full `ResourceValidation` aliasing checks).
+pub struct TransientBuffer<'a> {
+    name: &'a str,
+    buffer: GpuBuffer,
+    requirements: vk::MemoryRequirements,
+    offset: u64,
+}
+
+impl<'a> TransientBuffer<'a> {
+    pub fn new(
+        device: &Arc<VulkanDevice>,
+        name: &'a str,
+        size: u64,
+        usage: BufferUsage,
+    ) -> Result<Self> {
+        let (vk_handle, requirements, size, usage) =
+            GpuBuffer::create_raw_buffer(device, name, size, usage)?;
+        let buffer = GpuBuffer {
+            handle: from_vk_buffer(vk_handle),
+            usage,
+            size,
+            device_address: 0,
+            allocation: None,
+            device: Arc::clone(device),
+        };
+        Ok(Self {
+            name,
+            buffer,
+            requirements,
+            offset: 0,
+        })
+    }
+
+    #[inline]
+    pub fn at_offset(mut self, offset: u64) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    #[inline]
+    pub fn size_bytes(&self) -> u64 {
+        self.requirements.size
+    }
+
+    #[inline]
+    pub fn alignment_bytes(&self) -> u64 {
+        self.requirements.alignment.max(1)
+    }
+
+    #[inline]
+    pub fn memory_type_bits(&self) -> u32 {
+        self.requirements.memory_type_bits
+    }
+
+    #[inline]
+    pub fn range(&self) -> std::ops::Range<u64> {
+        let start = align_up_u64(self.offset, self.requirements.alignment.max(1));
+        start..start + self.requirements.size
+    }
+
+    /// Place and bind this transient buffer inside an existing pooled linear `TransientMemoryHeap`.
+    pub fn bind_into_heap(mut self, heap: Arc<TransientMemoryHeap>) -> Result<GpuBuffer> {
+        let range = self.range();
+        ensure!(
+            heap.linear,
+            "TransientBuffer '{}' requires a linear TransientMemoryHeap",
+            self.name
+        );
+        ensure!(
+            range.end <= heap.size_bytes,
+            "TransientBuffer '{}' range {:?} exceeds heap capacity {}",
+            self.name,
+            range,
+            heap.size_bytes
+        );
+        ensure!(
+            (heap.memory_type_bits & self.requirements.memory_type_bits) != 0,
+            "TransientBuffer '{}' memory_type_bits {:#x} incompatible with heap {:#x}",
+            self.name,
+            self.requirements.memory_type_bits,
+            heap.memory_type_bits
+        );
+        let alloc_id = heap.allocation.id;
+        let raw = self
+            .buffer
+            .allocation
+            .insert(BufferMemory::Shared(heap))
+            .allocation()
+            .raw();
+        let vk_handle = vk_buffer(self.buffer.handle);
+        unsafe {
+            self.buffer
+                .device
+                .device
+                .bind_buffer_memory(vk_handle, raw.memory(), raw.offset() + range.start)
+                .with_context(|| format!("bind aliased VkBuffer '{}'", self.name))?;
+            let addr = vk::BufferDeviceAddressInfo::default().buffer(vk_handle);
+            self.buffer.device_address = self.buffer.device.device.get_buffer_device_address(&addr);
+        }
+        self.buffer.device.validation.bind_aliased_buffer(
+            &self.buffer,
+            self.name,
+            alloc_id,
+            range.start,
+            self.requirements.size,
+        );
+        Ok(self.buffer)
+    }
+
+    /// Bind a dynamic list of transient buffers into a freshly allocated linear aliased heap.
+    pub fn bind_vec(
+        name: &str,
+        targets: Vec<Self>,
+    ) -> Result<(Arc<TransientMemoryHeap>, Vec<GpuBuffer>)> {
+        let first = targets.first().context("empty transient buffer group")?;
+        let device = Arc::clone(&first.buffer.device);
+        let mut total_size = 0u64;
+        let mut unaliased = 0u64;
+        let mut max_align = 1u64;
+        let mut mem_type_bits = u32::MAX;
+        for t in &targets {
+            total_size = total_size.max(t.range().end);
+            unaliased += t.requirements.size;
+            max_align = max_align.max(t.requirements.alignment.max(1));
+            mem_type_bits &= t.requirements.memory_type_bits;
+        }
+        let mut heap = Arc::try_unwrap(TransientMemoryHeap::allocate_raw(
+            &device,
+            name,
+            total_size,
+            max_align,
+            mem_type_bits,
+            true,
+        )?)
+        .ok()
+        .expect("unique freshly allocated heap");
+        heap.unaliased_total_bytes = unaliased;
+        let heap = Arc::new(heap);
+        let mut out = Vec::with_capacity(targets.len());
+        for t in targets {
+            out.push(t.bind_into_heap(Arc::clone(&heap))?);
+        }
+        Ok((heap, out))
     }
 }
 

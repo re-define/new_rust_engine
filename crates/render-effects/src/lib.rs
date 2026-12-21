@@ -141,7 +141,7 @@ impl RenderSystem for Atmosphere {
                 };
                 rdg.add_system(
                     "VolumetricFogInjectPass",
-                    RdgQueue::Graphics,
+                    RdgQueue::AsyncCompute,
                     images,
                     buffers,
                     DispatchSize::Groups([gx, gy, FOG_ATLAS_SIDE * FOG_ATLAS_SIDE]).command(
@@ -162,12 +162,14 @@ impl RenderSystem for Atmosphere {
                     out_fog_slot: rdg.image_info(vf_int_id).storage_slot,
                     ..VolFogPush::zeroed()
                 };
-                rdg.add_image_system(
+                rdg.add_system(
                     "VolumetricFogIntegratePass",
+                    RdgQueue::AsyncCompute,
                     vec![
-                        (vf_raw_id, RdgUsage::ShaderSampledRead),
-                        (vf_int_id, RdgUsage::ComputeStorageWrite),
+                        RdgImageAccess::all(vf_raw_id, RdgUsage::ShaderSampledRead),
+                        RdgImageAccess::all(vf_int_id, RdgUsage::ComputeStorageWrite),
                     ],
+                    vec![],
                     GpuCommand::compute(pipes.vol_fog_integrate, &vf_int_pc, [gx, gy, 1]),
                     false,
                 );

@@ -237,6 +237,7 @@ impl GeometryTuning {
 pub struct RenderConfig {
     pub geometry: GeometryTuning,
     pub options: RenderOptions,
+    pub rdg: crate::RdgDebugConfig,
     pub enable_shadows: bool,
     /// Build diagnostic nodes, edges and queue assignments only for selected frames.
     pub capture_graph: bool,
@@ -341,6 +342,7 @@ impl Default for RenderConfig {
             capture_graph: false,
             capture_visibility: false,
             options: Default::default(),
+            rdg: Default::default(),
             gpu_memory_budget_bytes: 0,
             page_budgets: crate::PageBudgets::default(),
             enable_taa: true,

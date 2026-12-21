@@ -81,9 +81,10 @@ fn prepare(
         cache.clear(rdg, "InitializeWorldCache");
     }
     let count = u64::from(paths * WC_BOUNCES);
-    let vertices = env.compute_buffer(rdg, "WorldVertices", count * lighting_stride::WC_VERTEX)?;
+    let vertices =
+        env.transient_buffer(rdg, "WorldVertices", count * lighting_stride::WC_VERTEX)?;
     // Per-vertex sums, a row-to-vertex election table and its sparse inverse.
-    let sums = env.compute_queue(
+    let sums = env.transient_queue(
         rdg,
         "WorldLightSums",
         16 + count * lighting_stride::WC_SUM + ROWS * 4 + count * 4,

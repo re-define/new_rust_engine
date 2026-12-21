@@ -15,6 +15,7 @@ pub struct RenderImageResource {
     pub aspect: ImageAspect,
     pub extent: Extent3D,
     pub mip_levels: u32,
+    pub array_layers: u32,
     pub sampled_slot: u32,
     pub storage_slot: u32,
 }

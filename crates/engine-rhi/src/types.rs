@@ -340,3 +340,63 @@ impl BufferImageCopy {
         }
     }
 }
+
+/// Inline zero-allocation push constant payload matching the Vulkan 1.3 minimum
+/// guaranteed 128-byte push constant budget (eliminates per-dispatch heap `Vec<u8>` allocations).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PushConstants {
+    data: [u8; Self::MAX_BYTES],
+    len: u8,
+}
+
+impl Default for PushConstants {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl PushConstants {
+    pub const MAX_BYTES: usize = 128;
+
+    pub const EMPTY: Self = Self {
+        data: [0u8; Self::MAX_BYTES],
+        len: 0,
+    };
+
+    #[inline]
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        debug_assert!(
+            bytes.len() <= Self::MAX_BYTES,
+            "push constants ({} B) exceed {} B limit",
+            bytes.len(),
+            Self::MAX_BYTES
+        );
+        let len = bytes.len().min(Self::MAX_BYTES);
+        let mut data = [0u8; Self::MAX_BYTES];
+        data[..len].copy_from_slice(&bytes[..len]);
+        Self {
+            data,
+            len: len as u8,
+        }
+    }
+
+    #[inline]
+    pub fn from_pod<T: bytemuck::Pod>(value: &T) -> Self {
+        Self::from_bytes(bytemuck::bytes_of(value))
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data[..self.len as usize]
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}

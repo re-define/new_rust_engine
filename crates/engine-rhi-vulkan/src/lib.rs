@@ -43,7 +43,8 @@ pub use profiler::{
 };
 pub use resources::{
     BindlessHeap, DeferredDeletionQueue, DeletionStats, GpuBuffer, GpuImage, PageLease,
-    StagingAllocation, StagingRingBuffer, TransientImage, TransientMemoryHeap, align_up_u64,
+    StagingAllocation, StagingRingBuffer, TransientBuffer, TransientImage, TransientMemoryHeap,
+    align_up_u64,
 };
-pub use rhi_thread::{RhiStats, RhiThread};
+pub use rhi_thread::{RhiStats, RhiThread, record_parallel_secondary_slice};
 pub use swapchain::VulkanSwapchain;

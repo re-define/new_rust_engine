@@ -92,3 +92,30 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
         }
     }
 }
+
+#[test]
+fn rdg_core_has_zero_vulkan_imports() {
+    fn check_dir(dir: &std::path::Path) {
+        for entry in std::fs::read_dir(dir).expect("read rdg directory") {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                check_dir(&path);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                let text = std::fs::read_to_string(&path).expect("read rdg source");
+                assert!(
+                    !text.contains("engine_rhi_vulkan") && !text.contains("ash::vk"),
+                    "RDG compiler must remain backend-agnostic (zero Vulkan imports): {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine-render-core/src");
+    let rdg_rs = root.join("rdg.rs");
+    let text = std::fs::read_to_string(&rdg_rs).expect("read rdg.rs");
+    assert!(
+        !text.contains("engine_rhi_vulkan") && !text.contains("ash::vk"),
+        "rdg.rs must remain backend-agnostic"
+    );
+    check_dir(&root.join("rdg"));
+}

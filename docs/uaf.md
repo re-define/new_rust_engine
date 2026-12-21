@@ -182,7 +182,118 @@ CI 边界守卫（[`crates/engine-runtime/tests/module_boundaries.rs`](../crates
 
 ---
 
-## 6. 验证命令
+## 6. 可执行 JSON 图示例（由单元测试自动验证）
+
+以下 5 份 JSON 图由 `crates/engine-uaf/src/program/tests*` 通过 `include_str!` 直接加载并执行回归断言：
+
+### 可直接使用的分层图
+
+```json
+{
+  "root": "layer",
+  "nodes": [
+    { "id": "stride", "op": "motion_match" },
+    { "id": "ground", "op": "foot_ik", "input": "stride" },
+    { "id": "arms", "op": "sequence", "clip": "walk_41", "rate": 1.0 },
+    { "id": "layer", "op": "blend", "a": "ground", "b": "arms", "weight": "overlay", "mask": "upper_body" }
+  ]
+}
+```
+
+### 步态同步、分层和通知
+
+```json
+{
+  "root": "mix",
+  "history": "post_ik",
+  "masks": {"neck": {"default": 0.0, "hip": 0.0, "bones": {"Neck_07": 0.6}}},
+  "nodes": [
+    {"id":"walk","op":"sequence","clip":"walk_41","timeline":{
+      "group":"stride","priority":1,
+      "markers":[{"name":"L","phase":0.0},{"name":"R","phase":0.5}],
+      "notifies":[{"name":"left","phase":0.0},{"name":"support","phase":0.5,"end":0.8}]
+    }},
+    {"id":"run","op":"sequence","clip":"run_41","timeline":{
+      "group":"stride",
+      "markers":[{"name":"L","phase":0.0},{"name":"R","phase":0.4}]
+    }},
+    {"id":"neutral","op":"reference"},
+    {"id":"mix","op":"blend_stack","base":"walk","layers":[
+      {"input":"run","weight":0.35},
+      {"input":"neutral","weight":0.5,"mask":"neck"}
+    ]}
+  ]
+}
+```
+
+### 场景自定义状态机
+
+```json
+{
+  "root":"behaviour",
+  "parameters":{"armed":false},
+  "nodes":[
+    {"id":"locomotion","op":"motion_match"},
+    {"id":"look","op":"sequence","clip":"walk_41"},
+    {"id":"behaviour","op":"state_machine","entry":"normal",
+     "states":[
+       {"name":"normal","initial":"patrol"},
+       {"name":"patrol","parent":"normal","input":"locomotion"},
+       {"name":"alert","input":"look"}
+     ],
+     "transitions":[
+       {"from":"normal","to":"alert","blend_s":0.12,
+        "when":{"all":[{"event":"noise"},{"parameter":{"name":"armed","value":true}}]}},
+       {"from":"alert","to":"normal","blend_s":0.18,
+        "when":{"any":[{"after":0.8},{"signal":"airborne"}]}}
+     ]}
+  ]
+}
+```
+
+### 可复用子图、动作槽与 Chooser
+
+```json
+{
+  "root":"hands",
+  "parameters":{"strength":1.0},
+  "subgraphs":{"hold":{"root":"layer","nodes":[
+    {"id":"body","op":"graph_input","name":"base"},
+    {"id":"arms","op":"sequence","clip":"walk_41","timeline":{
+      "group":"action","notifies":[{"name":"grip","phase":0.0,"end":0.75}]}},
+    {"id":"layer","op":"blend","a":"body","b":"arms","mask":"upper_body",
+     "weight":{"parameter":"strength"}}
+  ]}},
+  "nodes":[
+    {"id":"move","op":"motion_match"},
+    {"id":"left","op":"subgraph","graph":"hold","inputs":{"base":"move"}},
+    {"id":"right","op":"subgraph","graph":"hold","inputs":{"base":"move"}},
+    {"id":"hands","op":"slot","fallback":"move","options":{"L":"left","R":"right"}}
+  ]
+}
+```
+
+### 动画 VM 的姿态包与算子
+
+```json
+{
+  "root":"reach",
+  "channels":{
+    "grip":{"default":1.0,"bone":"wrist_r","role":"right_hand"},
+    "offset":{"default":[0,0,0],"bone":"wrist_r","role":"translation"},
+    "closed":{"default":false}
+  },
+  "nodes":[{"id":"reach","op":"sequence","clip":"walk_41","tracks":{
+    "grip":[[0.0,0.0],[0.4,1.0],[0.8,1.0],[1.0,0.0]],
+    "offset":[[0.0,[0,0,0]],[0.4,[0,0.03,0]],[1.0,[0,0,0]]],
+    "closed":[[0.0,false],[0.4,true],[0.8,false]]
+  }}]
+}
+```
+
+---
+
+## 7. 验证命令
 
 ```powershell
 # 运行 engine-uaf 全部 104 项测试（89 单元测试 + 15 端到端攀爬/固定步集成测试）

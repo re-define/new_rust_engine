@@ -14,7 +14,7 @@
 | `MemoryClass`（14 类）、`GpuMemoryStats`、`MemoryPressure` | [`crates/engine-telemetry/src/memory.rs`](../crates/engine-telemetry/src/memory.rs) | 14 类用途枚举、按类/全局字节与峰值统计、独立双表盘滞回压力状态机 |
 | `DeviceMemory`、`DeviceAllocation`、`GpuAllocationReport` | [`crates/engine-rhi-vulkan/src/memory.rs`](../crates/engine-rhi-vulkan/src/memory.rs)、[`memory/inventory.rs`](../crates/engine-rhi-vulkan/src/memory/inventory.rs) | 物理分配唯一入口、按 `Allocation::size()` 单次记账、`VK_EXT_memory_budget` 查询与块级区间对账 |
 | `TransientMemoryHeap`、`TransientImage`、`StagingRingBuffer`、`DeferredDeletionQueue` | [`crates/engine-rhi-vulkan/src/resources/images.rs`](../crates/engine-rhi-vulkan/src/resources/images.rs)、[`resources.rs`](../crates/engine-rhi-vulkan/src/resources.rs) | `VK_IMAGE_CREATE_ALIAS_BIT` 共享堆单次记账、单调 64-bit 暂存环与 $T_G$ 时间线延迟销毁 |
-| `TransientInterval`、`pack_transient_intervals`、`TransientTargetPool` | [`crates/engine-render-core/src/rdg/transient.rs`](../crates/engine-render-core/src/rdg/transient.rs)、[`gpu_scene/targets.rs`](../crates/engine-render-core/src/gpu_scene/targets.rs) | 双管线（Graphics + AsyncCompute）1D 首次适应瞬态堆装箱，管理 13 个内置 + 插件声明瞬态图 |
+| `TransientInterval`、`pack_transient_intervals`、`PlacedResourceCache`、`TransientTargetPool`、`TransientBufferPool` | [`crates/engine-render-core/src/rdg/transient.rs`](../crates/engine-render-core/src/rdg/transient.rs)、[`gpu_scene/transient_pools.rs`](../crates/engine-render-core/src/gpu_scene/transient_pools.rs) | 双管线（Graphics + AsyncCompute）1D 首次适应图像与缓冲双瞬态堆装箱（持久池化 + 16 帧 GC 放置缓存），管理 13+ 瞬态图与 19+ 单帧暂存缓冲并输出 2D 甘特图 |
 | `SharedGpuScratch`、`DynamicFrameBuffers`、`MemoryMonitor` | [`crates/engine-render-core/src/gpu_scene/frame_buffers.rs`](../crates/engine-render-core/src/gpu_scene/frame_buffers.rs)、[`gpu_scene/memory.rs`](../crates/engine-render-core/src/gpu_scene/memory.rs) | 双帧槽共享纯 `GpuOnly` 可见性/光簇工作区与帧末零等待显存采样 |
 | `ResourceValidation`、`ResourceFrame`、`ImageInfo` | [`crates/engine-rhi-vulkan/src/validation.rs`](../crates/engine-rhi-vulkan/src/validation.rs)、[`validation/frame.rs`](../crates/engine-rhi-vulkan/src/validation/frame.rs)、[`validation/images.rs`](../crates/engine-rhi-vulkan/src/validation/images.rs) | 单调代次资源森林追踪、BDA 越界检验、BC 压缩块足迹验证与零泄漏收尾断言 |
 | `VsmShadowState`（惰性） / `SharedWindAsset` | [`crates/render-shadow/src/vsm_state.rs`](../crates/render-shadow/src/vsm_state.rs)、[`crates/engine-render-core/src/ray_scene/wind.rs`](../crates/engine-render-core/src/ray_scene/wind.rs) | 硬件光追主阴影时零分配 VSM；资产级共享 NV CLAS 风动模板 |
@@ -69,19 +69,19 @@ $$
 | **`Visibility`** | `VisBuffer64`、`HiZPyramidBuf`、`MatPixelList`、`ShadingMask4Bit` 及双槽共享 `SharedGpuScratch` 队列 | `375.82` (37) | `375.82` (37) | `375.82` (37) |
 | **`Frame`** | 双槽 `DirtyPatches`(2×16 MiB)、`SkinsBank_GpuOnly`(2×16 MiB)、`CamBuf`、`LightBuf`、`WorldLightGrid`、反馈写缓冲 | `85.41` (30) | `85.41` (30) | `85.41` (30) |
 | **`Target`** | 常驻非别名目标：`GBuf_Normal`、`Depth_ReverseZ`、`MotionVectors`、`TaaHistory[0..1]`、天空 LUT 组 | `34.95` (11) | `34.95` (11) | `34.95` (11) |
-| **`Transient`** | RDG 1D 区间打包后的物理共享堆 `RdgDynamicTransientHeap_0`（13 张瞬态图零冗余合池） | **`30.00`** (1) | **`30.00`** (1) | **`30.00`** (1) |
-| **`RayTracing`** | NV CLAS `ResidentClusters`、`SharedWindAsset` 模板、`SharedScratchPool`、近/远场 TLAS 与构建控制缓冲 | `599.11` (286) | `599.11` (286) | `32.19` (—) |
-| **`Compute`** | MegaLights 历史、`WorldCache` 24 级哈希目录与表面行、`Gi12` / `RadianceCache` 探针图集与反思历史 | `521.02` (33) | `521.02` (33) | `521.02` (33) |
+| **`Transient`** | RDG 图像堆 `RdgDynamicTransientHeap_0`（30.00 MiB，13 张瞬态图）+ 缓冲堆 `RdgTransientBufferHeap_0`（85.93 MiB，19 个单帧暂存缓冲，合计省 **81.14 MiB**） | **`115.93`** (2) | **`115.93`** (2) | **`115.93`** (2) |
+| **`RayTracing`** | NV CLAS `ResidentClusters`、`SharedWindAsset` 模板、`SharedScratchPool`、近/远场 TLAS 与构建控制缓冲 | `613.89` (286) | `613.89` (286) | `35.26` (—) |
+| **`Compute`** | 仅保留跨帧持久化缓冲（MegaLights 历史、`WorldCache` 24 级目录、`Gi12` / `RadianceCache` 历史与反射历史；原 124.98 MiB 单帧暂存已迁入 `Transient` 堆别名） | **`396.04`** (14) | **`396.04`** (14) | **`396.04`** (14) |
 | **`Upload`** | 持久映射 64 MiB `StagingRingBuffer`（单调 64-bit 传输环） | `64.00` (1) | `64.00` (1) | `64.00` (1) |
 | **`Readback`** | 主机可见 `GpuToCpu` 反馈镜像（`LdrReadback`、SVT/Geom/ClusterArgs 读回，`local_bytes = 0`） | `3.64` (11) | `3.64` (11) | `3.64` (11) |
-| **合计 (`live` / `local`)** | 物理块对齐空隙仅 **4.5–8.9 KiB**，分配/释放失败均为 `0/0` | **`2134.07` / `2130.42`** | **`2233.27` / `2229.62`** | **`1503.23` / `1499.58`** |
+| **合计 (`live` / `local`)** | 物理块对齐空隙仅数 KiB，分配/释放失败均为 `0/0`（较升级前净降 **23–36 MiB**） | **`2110.52` / `2106.87`** | **`2209.72` / `2206.07`** | **`1467.25` / `1463.60`** |
 | **驱动本地堆 / 块容量** | `driver_usage / driver_budget` (`block_capacity`) | `2598.52 / 11175.00` (`2432.00`) | `2618.52 / 11175.00` (`2432.00`) | `1958.52 / 11175.00` (`1728.00`) |
 
 ---
 
 ## 3. 四大结构化显存压缩算法
 
-### 3.1 `TransientMemoryHeap` 1D 双管线区间装箱（实测节省 42.09 MiB）
+### 3.1 `TransientMemoryHeap` 图像 + 缓冲双瞬态堆 1D 区间装箱（实测合计节省 81.14 MiB）
 
 [`crates/engine-render-core/src/rdg/transient.rs`](../crates/engine-render-core/src/rdg/transient.rs) 彻底取代了硬编码瞬态堆分组。系统从编译后的 `RenderSystemGraph` 为每张内置或插件声明的瞬态图推导逻辑生命周期 $[f_{\text{gfx}}, l_{\text{gfx}}]$ 与可选异步计算窗口 $[f_{\text{async}}, l_{\text{async}}]$：
 

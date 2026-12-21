@@ -286,10 +286,11 @@ pub(super) fn print_summary(
         avg_gt, avg_rt, avg_rhi, avg_gpu_wait
     );
     println!(
-        "GPU System Graph: Nodes {}/{} (culled {}) | Barriers {} (Img {} + Buf {} + Alias {}, R->R Saved {}, Sync2Fold {}->{}) | SplitEvents {} | MergedRP {} | AsyncCompute {} passes ({} batches, {} fork/join) | TransientVRAM Saved {:.2} MiB",
+        "GPU System Graph: Nodes {}/{} (culled {}, deferredSkipped {}) | Barriers {} (Img {} + Buf {} + Alias {}, R->R Saved {}, Sync2Fold {}->{}) | SplitEvents {} | MergedRP {} (hoisted {}) | AsyncCompute {} + Transfer {} passes ({} batches, {} fork/join) | ParallelRec {} ({} sec) | BindDedup {} | TransientVRAM Saved {:.2} MiB (Img {:.2} + Buf {:.2}, Cache {}/{}){}",
         last_rdg.executed_passes,
         last_rdg.total_declared_passes,
         last_rdg.culled_dead_passes,
+        last_rdg.deferred_passes_skipped,
         last_rdg.generated_barriers,
         last_rdg.generated_image_barriers,
         last_rdg.generated_buffer_barriers,
@@ -299,10 +300,24 @@ pub(super) fn print_summary(
         last.rhi.barriers_submitted,
         last_rdg.split_barrier_events,
         last_rdg.merged_render_passes,
+        last_rdg.merged_render_passes_hoisted,
         last_rdg.async_compute_passes,
+        last_rdg.transfer_passes,
         last_rdg.submit_batches,
         last_rdg.cross_queue_forks,
+        last_rdg.parallel_recorded_passes,
+        last_rdg.parallel_secondary_cmds,
+        last.rhi.bind_calls_saved,
         mib(last_rdg.transient_heap_saved_bytes),
+        mib(last_rdg.transient_image_saved_bytes),
+        mib(last_rdg.transient_buffer_saved_bytes),
+        last_rdg.placed_cache_hits,
+        last_rdg.placed_cache_misses,
+        if last_rdg.clobber_passes_injected > 0 {
+            format!(" | Clobber {}", last_rdg.clobber_passes_injected)
+        } else {
+            String::new()
+        },
     );
     println!(
         "GPU candidates  : {:.3}M tris/f after HLOD (NDAG {:.3}M + indexed {:.3}M)",

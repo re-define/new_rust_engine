@@ -30,42 +30,13 @@ pub(super) fn hardware(
     let inst_buf_id = rdg.track_buffer(scene.instances_gpu_buf.handle);
     let vis64_buf_id = rdg.track_buffer(scene.targets.vis64_buf.handle);
     let cluster_args_buf_id = rdg.track_buffer(cluster_args_buf);
-    let mut buffer_accesses = vec![
-        (inst_buf_id, RdgBufferUsage::GraphicsStorageRead),
-        (vis64_buf_id, RdgBufferUsage::GraphicsStorageReadWrite),
-    ];
-    if !scene.draw_batches.is_empty() {
-        buffer_accesses.push((
-            rdg.track_buffer(indirect_buf),
-            RdgBufferUsage::IndirectArgsRead,
-        ));
-        buffer_accesses.push((
-            rdg.track_buffer(lists.visible.handle),
-            RdgBufferUsage::GraphicsStorageRead,
-        ));
-    }
-    if dag_active {
-        buffer_accesses.push((cluster_args_buf_id, RdgBufferUsage::IndirectAndGraphicsRead));
-        if env.config.geometry.raster_audit {
-            buffer_accesses.push((
-                rdg.track_buffer(fb.feedback_buf.handle),
-                RdgBufferUsage::GraphicsStorageReadWrite,
-            ));
-        }
-        for buf in [lists.triangles, lists.bricks] {
-            buffer_accesses.push((
-                rdg.track_buffer(buf.handle),
-                RdgBufferUsage::GraphicsStorageRead,
-            ));
-        }
-    }
     let extent = Extent2D {
         width: env.gpu_scene.targets.width,
         height: env.gpu_scene.targets.height,
     };
     let indirect_stride = std::mem::size_of::<DrawIndexedIndirectCmd>() as u32;
     let batches = &env.gpu_scene.draw_batches;
-    let mut secondary_cmds = env.record_depth_batches(
+    let indexed_cmds = env.record_depth_batches(
         batches,
         Format::D32Sfloat,
         extent,
@@ -95,7 +66,7 @@ pub(super) fn hardware(
         },
     )?;
 
-    if dag_active && env.gpu_scene.device.supports_mesh_shader {
+    let dag_cmd = if dag_active && env.gpu_scene.device.supports_mesh_shader {
         let [tri_word, brick_word] = lists.hw_words;
         let rec = env.begin_secondary(0, Format::D32Sfloat, extent)?;
         let mut tri_pc = ClusterMeshPush {
@@ -139,25 +110,21 @@ pub(super) fn hardware(
         rec.bind_graphics_pipeline(pipes.brick_mesh);
         rec.push_constants(&brk_pc);
         rec.draw_mesh_tasks_indirect(cluster_args_buf, u64::from(brick_word) * 4, 1, 16);
-
-        secondary_cmds.push(rec.finish()?);
-    }
-
-    let load_op = if clear_targets {
-        LoadOp::Clear
+        Some(rec.finish()?)
     } else {
-        LoadOp::Load
+        None
     };
-    let clear_depth_rev_z = ClearValue::depth_stencil(0.0, 0);
 
-    let rendering = DynamicRenderingPassDesc {
+    let depth_view = rdg.image_info(dep_id).view;
+    let clear_depth_rev_z = ClearValue::depth_stencil(0.0, 0);
+    let make_rendering = |load_op: LoadOp| DynamicRenderingPassDesc {
         render_area: Rect2D {
             offset: Offset2D { x: 0, y: 0 },
             extent,
         },
         color_attachments: vec![],
         depth_attachment: Some(DynamicAttachmentDesc {
-            view: rdg.image_info(dep_id).view,
+            view: depth_view,
             layout: ImageLayout::DepthAttachmentOptimal,
             load_op,
             store_op: StoreOp::Store,
@@ -165,17 +132,82 @@ pub(super) fn hardware(
         }),
     };
 
-    rdg.add_system(
-        pass_name,
-        RdgQueue::Graphics,
-        vec![RdgImageAccess::all(dep_id, RdgUsage::DepthAttachmentWrite)],
-        buffer_accesses,
-        GpuCommand::GraphicsSecondary {
-            rendering,
-            secondary_cmds,
-        },
-        false,
-    );
+    let mut depth_cleared = !clear_targets;
+
+    // Emit indexed traditional draws and NDAG mesh-shader draws as two decoupled logical RDG
+    // passes using `GraphicsAtomicOverlap` on `vis64_buf`. When both are active, RDG's upgraded
+    // `MergeRenderPasses` automatically hoists the cluster/brick input barriers ahead of the
+    // indexed pass and fuses both back into a SINGLE `vkCmdBeginRendering` on the GPU!
+    if !indexed_cmds.is_empty() || dag_cmd.is_none() {
+        let mut indexed_accesses = vec![
+            (inst_buf_id, RdgBufferUsage::GraphicsStorageRead),
+            (vis64_buf_id, RdgBufferUsage::GraphicsAtomicOverlap),
+        ];
+        if !batches.is_empty() {
+            indexed_accesses.push((
+                rdg.track_buffer(indirect_buf),
+                RdgBufferUsage::IndirectArgsRead,
+            ));
+            indexed_accesses.push((
+                rdg.track_buffer(lists.visible.handle),
+                RdgBufferUsage::GraphicsStorageRead,
+            ));
+        }
+        let load_op = if depth_cleared {
+            LoadOp::Load
+        } else {
+            depth_cleared = true;
+            LoadOp::Clear
+        };
+        rdg.add_system(
+            pass_name,
+            RdgQueue::Graphics,
+            vec![RdgImageAccess::all(dep_id, RdgUsage::DepthAttachmentWrite)],
+            indexed_accesses,
+            GpuCommand::GraphicsSecondary {
+                rendering: make_rendering(load_op),
+                secondary_cmds: indexed_cmds,
+            },
+            false,
+        );
+    }
+
+    if let Some(cluster_cmd) = dag_cmd {
+        let mut dag_accesses = vec![
+            (inst_buf_id, RdgBufferUsage::GraphicsStorageRead),
+            (vis64_buf_id, RdgBufferUsage::GraphicsAtomicOverlap),
+            (cluster_args_buf_id, RdgBufferUsage::IndirectAndGraphicsRead),
+        ];
+        if env.config.geometry.raster_audit {
+            dag_accesses.push((
+                rdg.track_buffer(fb.feedback_buf.handle),
+                RdgBufferUsage::GraphicsStorageReadWrite,
+            ));
+        }
+        for buf in [lists.triangles, lists.bricks] {
+            dag_accesses.push((
+                rdg.track_buffer(buf.handle),
+                RdgBufferUsage::GraphicsStorageRead,
+            ));
+        }
+        let load_op = if depth_cleared {
+            LoadOp::Load
+        } else {
+            LoadOp::Clear
+        };
+        let cluster_name = phase.choose("ClusterVisPass1", "ClusterVisPass2");
+        rdg.add_system(
+            cluster_name,
+            RdgQueue::Graphics,
+            vec![RdgImageAccess::all(dep_id, RdgUsage::DepthAttachmentWrite)],
+            dag_accesses,
+            GpuCommand::GraphicsSecondary {
+                rendering: make_rendering(load_op),
+                secondary_cmds: vec![cluster_cmd],
+            },
+            false,
+        );
+    }
     Ok(())
 }
 

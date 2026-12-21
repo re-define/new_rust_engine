@@ -44,6 +44,11 @@ impl GpuProfiler {
         frames.clear();
     }
 
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.0.config.load(Ordering::Relaxed) as u32 != 0
+    }
+
     pub fn latest(&self) -> Option<Arc<GpuFrame>> {
         if self.0.config.load(Ordering::Relaxed) as u32 == 0 {
             return None;
@@ -69,21 +74,27 @@ impl GpuProfiler {
     }
 }
 
-impl CompiledPassSubmit {
-    fn label(&self) -> (Cow<'static, str>, GpuPassKind) {
-        match self {
-            Self::Acceleration { name, .. } => ((*name).into(), GpuPassKind::Acceleration),
-            Self::GraphicsSecondary { name, .. } => (name.clone(), GpuPassKind::Draw),
-            Self::External { name, .. } => ((*name).into(), GpuPassKind::External),
-            Self::ComputeDispatch { name, .. } => ((*name).into(), GpuPassKind::Dispatch),
-            Self::ComputeDispatchIndirect { name, .. } => ((*name).into(), GpuPassKind::Indirect),
-            Self::CopyImageToBuffer { name, .. } => ((*name).into(), GpuPassKind::Readback),
-            Self::CopyBuffer { name, .. } => ((*name).into(), GpuPassKind::Copy),
-            Self::FillBuffer { name, .. } => ((*name).into(), GpuPassKind::Fill),
-            Self::BarrierOnly { name, .. } => ((*name).into(), GpuPassKind::Barrier),
-            Self::SetSplitEvent { name, .. } => ((*name).into(), GpuPassKind::SetEvent),
-            Self::WaitSplitEvent { name, .. } => ((*name).into(), GpuPassKind::WaitEvent),
+fn pass_label(pass: &CompiledPassSubmit) -> (Cow<'static, str>, GpuPassKind) {
+    match pass {
+        CompiledPassSubmit::Acceleration { name, .. } => {
+            ((*name).into(), GpuPassKind::Acceleration)
         }
+        CompiledPassSubmit::GraphicsSecondary { name, .. } => (name.clone(), GpuPassKind::Draw),
+        CompiledPassSubmit::ParallelSecondary { name, .. } => (name.clone(), GpuPassKind::Dispatch),
+        CompiledPassSubmit::External { name, .. } => ((*name).into(), GpuPassKind::External),
+        CompiledPassSubmit::ComputeDispatch { name, .. } => ((*name).into(), GpuPassKind::Dispatch),
+        CompiledPassSubmit::ComputeDispatchIndirect { name, .. } => {
+            ((*name).into(), GpuPassKind::Indirect)
+        }
+        CompiledPassSubmit::CopyImageToBuffer { name, .. } => {
+            ((*name).into(), GpuPassKind::Readback)
+        }
+        CompiledPassSubmit::CopyBuffer { name, .. } => ((*name).into(), GpuPassKind::Copy),
+        CompiledPassSubmit::FillBuffer { name, .. }
+        | CompiledPassSubmit::ClearColorImage { name, .. } => ((*name).into(), GpuPassKind::Fill),
+        CompiledPassSubmit::BarrierOnly { name, .. } => ((*name).into(), GpuPassKind::Barrier),
+        CompiledPassSubmit::SetSplitEvent { name, .. } => ((*name).into(), GpuPassKind::SetEvent),
+        CompiledPassSubmit::WaitSplitEvent { name, .. } => ((*name).into(), GpuPassKind::WaitEvent),
     }
 }
 
@@ -259,7 +270,7 @@ impl TimestampSlot {
 
     pub fn end_pass(&mut self, cmd: vk::CommandBuffer, pass: &CompiledPassSubmit) {
         if self.enabled() {
-            let (name, kind) = pass.label();
+            let (name, kind) = pass_label(pass);
             self.mark(cmd, name, kind);
         }
     }

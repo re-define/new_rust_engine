@@ -455,7 +455,7 @@ impl RayScene {
                 .into_iter()
                 .zip(builds)
                 {
-                    rdg.add_image_system(name, vec![], GpuCommand::Acceleration(build), true);
+                    rdg.add_image_system(name, vec![], GpuCommand::acceleration(build), true);
                 }
                 println!(
                     "[MegaGeometry] {} meshes, {} BLAS, {} templates, {} triangles",
@@ -570,7 +570,10 @@ impl RayScene {
         for (_, batch) in &self.resident {
             self.reads.extend(batch.handles());
         }
-        if let Some(frame) = rdg.resources_mut() {
+        if let Some(frame) = rdg.resources_mut().and_then(|r| {
+            r.as_any_mut()
+                .downcast_mut::<engine_rhi_vulkan::ResourceFrame>()
+        }) {
             let site =
                 engine_rhi_vulkan::ResourceSite::new("RayScene", "ClusterAddresses", "Graphics");
             slot.resources.declare(frame, site)?;
@@ -584,7 +587,7 @@ impl RayScene {
         rdg.add_image_system(
             "MegaGeometryBuildTLAS",
             vec![],
-            GpuCommand::Acceleration(build),
+            GpuCommand::acceleration(build),
             true,
         );
         self.tlas = slot.top.as_ref().unwrap().address;

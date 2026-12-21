@@ -81,7 +81,7 @@ impl RenderSystem for Reflections {
         let signal = match self {
             Self::Trace => {
                 let buffer =
-                    env.compute_buffer(rdg, "SpecularSignal", u64::from(w) * u64::from(h) * 8)?;
+                    env.transient_buffer(rdg, "SpecularSignal", u64::from(w) * u64::from(h) * 8)?;
                 bb.insert_custom(SpecularSignal {
                     samples: buffer,
                     temporal: false,

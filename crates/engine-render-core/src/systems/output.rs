@@ -1,5 +1,5 @@
 use super::RenderFrame;
-use crate::{GpuSystemGraph, RdgUsage, RenderBlackboard};
+use crate::{GpuSystemGraph, RdgQueue, RdgUsage, RenderBlackboard};
 
 pub(super) fn record(frame: &RenderFrame<'_>, bb: &RenderBlackboard, rdg: &mut GpuSystemGraph) {
     let fb = &frame.gpu_scene.frame_bufs[frame.slot()];
@@ -37,7 +37,9 @@ pub(super) fn record(frame: &RenderFrame<'_>, bb: &RenderBlackboard, rdg: &mut G
     ] {
         let from = rdg.track_buffer(src.handle);
         let to = rdg.track_buffer(dst.handle);
-        rdg.copy_buffer(name, from, to, dst.size.min(src.size));
+        // Route GPU->Host feedback DMA readbacks onto the dedicated Transfer queue so they
+        // overlap asynchronously with late Lighting / Effects / Post passes on Graphics!
+        rdg.copy_buffer_on_queue(name, RdgQueue::Transfer, from, to, dst.size.min(src.size));
         rdg.mark_external_buffer_output(to);
     }
     rdg.mark_external_output(ldr_id);

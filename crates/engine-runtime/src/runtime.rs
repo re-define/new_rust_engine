@@ -264,6 +264,7 @@ impl EngineRuntime {
             reconstruction,
             render_config: RenderConfig {
                 options: cfg.render,
+                rdg: cfg.rdg,
                 ..Default::default()
             },
             clock: EngineClock::default(),

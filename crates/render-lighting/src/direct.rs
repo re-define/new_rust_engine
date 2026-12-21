@@ -71,12 +71,12 @@ impl LightProposals {
             ("MegaLightCells", "MegaLightWork")
         };
         let packets =
-            env.compute_buffer(rdg, packet_name, cells * lighting_stride::LIGHT_PACKET)?;
-        let queue = env.compute_queue(rdg, queue_name, 16 + cells * 4)?;
+            env.transient_buffer(rdg, packet_name, cells * lighting_stride::LIGHT_PACKET)?;
+        let queue = env.transient_queue(rdg, queue_name, 16 + cells * 4)?;
         queue.clear(rdg, "ResetMegaLightWork");
         let tiles = u64::from(t.width.div_ceil(8)) * u64::from(t.height.div_ceil(8));
         let bytes = tiles * lighting_stride::VISIBILITY_TILE;
-        let votes = env.compute_buffer(rdg, "LightVisibilityVotes", bytes)?;
+        let votes = env.transient_buffer(rdg, "LightVisibilityVotes", bytes)?;
         votes.clear(rdg, "ResetLightVisibility");
         let hashes = env.compute_history(
             rdg,
@@ -303,12 +303,12 @@ impl RenderSystem for DirectLighting {
                     images.push(RdgImageAccess::all(bb.shadow_mask, ShaderSampledRead));
                     shadow = rdg.image_info(bb.shadow_mask).sampled_slot;
                 }
-                let sky = env.compute_buffer(rdg, "SkySpecular", pixels * 4)?;
+                let sky = env.transient_buffer(rdg, "SkySpecular", pixels * 4)?;
                 buffers.push((sky.id, Write));
                 bb.insert_custom(SkySpecular(sky));
                 pc.environment = sky.address;
                 if env.lighting.diffuse_exitance {
-                    let diffuse = env.compute_buffer(rdg, "DiffuseExitance", pixels * 4)?;
+                    let diffuse = env.transient_buffer(rdg, "DiffuseExitance", pixels * 4)?;
                     buffers.push((diffuse.id, Write));
                     bb.insert_custom(DiffuseExitance(diffuse));
                     pc.work = diffuse.address;
@@ -318,7 +318,7 @@ impl RenderSystem for DirectLighting {
                     None => direct_history(env, rdg)?,
                 };
                 if let Some(history) = history {
-                    let samples = env.compute_buffer(
+                    let samples = env.transient_buffer(
                         rdg,
                         "StochasticDirect",
                         pixels * lighting_stride::DIRECT_SIGNAL,

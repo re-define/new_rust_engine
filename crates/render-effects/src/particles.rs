@@ -45,7 +45,7 @@ impl RenderSystem for WorldScatter {
     ) -> Result<()> {
         const SIDE: u32 = 13;
         let count = SIDE * SIDE * SIDE;
-        let buffer = env.compute_buffer(rdg, "WorldPoints", u64::from(count) * 16)?;
+        let buffer = env.transient_buffer(rdg, "WorldPoints", u64::from(count) * 16)?;
         let pc = Push {
             camera: env.frame_buffers().camera_buf.device_address,
             points: buffer.address,
@@ -57,7 +57,7 @@ impl RenderSystem for WorldScatter {
         let grid = env.config.options.pcg == PcgMode::Grid;
         rdg.add_system(
             if grid { "PcgGrid" } else { "PcgScatter" },
-            RdgQueue::Graphics,
+            RdgQueue::AsyncCompute,
             vec![],
             vec![(buffer.id, RdgBufferUsage::ComputeStorageWrite)],
             GpuCommand::compute(
@@ -91,12 +91,12 @@ impl RenderSystem for ParticleStage {
             return Ok(());
         }
         if matches!(self, Self::Clear) {
-            let energy = env.compute_buffer(
+            let energy = env.transient_buffer(
                 rdg,
                 "ParticleEnergy",
                 u64::from(t.width) * u64::from(t.height) * 4,
             )?;
-            energy.clear(rdg, "ParticleClear");
+            rdg.fill_buffer_on_queue("ParticleClear", RdgQueue::AsyncCompute, energy.id, 0);
             bb.insert_custom(ParticleEnergy(energy));
             return Ok(());
         }
@@ -129,7 +129,7 @@ impl RenderSystem for ParticleStage {
             }
             rdg.add_system(
                 "ParticleSimulateAndSplat",
-                RdgQueue::Graphics,
+                RdgQueue::AsyncCompute,
                 vec![],
                 buffers,
                 GpuCommand::compute(pipes.particle_splat, &pc, [pc.point_count, 1, 1]),

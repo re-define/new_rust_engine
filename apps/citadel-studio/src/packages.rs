@@ -68,6 +68,7 @@ pub struct StudioRun {
     pub npcs: usize,
     pub hour: Option<f32>,
     pub render: engine_render_core::RenderOptions,
+    pub rdg: engine_render_core::RdgDebugConfig,
     pub trace: engine_runtime::Trace,
     pub validation: engine_runtime::ResourceValidation,
 }
@@ -75,6 +76,7 @@ pub fn config(assets: &Path, run: &StudioRun) -> EngineConfig {
     let [width, height] = run.size;
     EngineConfig {
         render: run.render,
+        rdg: run.rdg,
         reconstruction_factory: Some(render_ngx::create),
         trace: run.trace.clone(),
         validation: run.validation.clone(),

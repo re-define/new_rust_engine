@@ -348,7 +348,7 @@ impl WindSlotBatch {
             RdgQueue::Graphics,
             vec![],
             vec![(out, RdgBufferUsage::AccelerationInput)],
-            GpuCommand::Acceleration(inst_cmd),
+            GpuCommand::acceleration(inst_cmd),
             true,
         );
         rdg.add_system(
@@ -356,11 +356,14 @@ impl WindSlotBatch {
             RdgQueue::Graphics,
             vec![],
             vec![],
-            GpuCommand::Acceleration(blas_cmd),
+            GpuCommand::acceleration(blas_cmd),
             true,
         );
 
-        if let Some(frame) = rdg.resources_mut() {
+        if let Some(frame) = rdg.resources_mut().and_then(|r| {
+            r.as_any_mut()
+                .downcast_mut::<engine_rhi_vulkan::ResourceFrame>()
+        }) {
             let site =
                 engine_rhi_vulkan::ResourceSite::new("RayScene", "SharedWindClusters", "Graphics");
             frame.device_address(matrices, 1, site, false)?;
@@ -438,7 +441,7 @@ impl Pool {
                     RdgQueue::Graphics,
                     vec![],
                     vec![],
-                    GpuCommand::Acceleration(compile_cmd),
+                    GpuCommand::acceleration(compile_cmd),
                     true,
                 );
                 compiled_this_frame = true;

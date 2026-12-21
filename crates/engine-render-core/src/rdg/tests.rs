@@ -13,8 +13,16 @@ fn dummy_img(handle: u64, mips: u32) -> RenderImageResource {
             depth: 1,
         },
         mip_levels: mips,
+        array_layers: 1,
         sampled_slot: 0,
         storage_slot: 0,
+    }
+}
+
+fn dummy_array_img(handle: u64, mips: u32, layers: u32) -> RenderImageResource {
+    RenderImageResource {
+        array_layers: layers,
+        ..dummy_img(handle, mips)
     }
 }
 
@@ -433,7 +441,15 @@ fn queue_waits_preserve_all_edges_through_repeated_fallback_and_multiple_waves()
                 }
             }
         }
-        let (batches, count, fence_plan) = batches::schedule_batches(&systems, &deps, true);
+        let (batches, count, _xfer, fence_plan) = batches::schedule_batches(
+            &systems,
+            &deps,
+            RdgDebugConfig {
+                enable_async_compute: true,
+                enable_compute_ray_query: true,
+                ..RdgDebugConfig::default()
+            },
+        );
         assert_eq!(fence_plan.fork_count(), fence_plan.join_count());
         multi += usize::from(batches.len() > 4);
         let mut completed = vec![0u64; batches.len()];
@@ -539,6 +555,7 @@ fn indirect_ray_queries_consume_arguments_and_shader_data() {
     let args = g.import_graphics_compute(BufferHandle::from_raw(1), true);
     assert!(
         g.buffers[args.0 as usize]
+            .whole
             .stage
             .contains(StageFlags::DRAW_INDIRECT)
     );
@@ -558,10 +575,10 @@ fn indirect_ray_queries_consume_arguments_and_shader_data() {
         DispatchSize::indirect(args).command(PipelineHandle::null(), &(), true),
         true,
     );
-    assert!(matches!(
-        g.passes[1].buffer_accesses[0].1,
+    assert_eq!(
+        g.passes[1].buffer_accesses[0].usage,
         RdgBufferUsage::IndirectAndComputeRead
-    ));
+    );
     let (_, report) = g.compile(0, vec![]).unwrap();
     assert_eq!(report.executed_passes, 2);
     assert_eq!(report.graph.unwrap().gpu.edges.len(), 1);
@@ -617,7 +634,9 @@ fn work_dimensions_and_tlas_reads_are_independent() {
             true,
         );
         let (packet, report) = g.compile(0, vec![]).unwrap();
-        assert_eq!(report.async_compute_passes, if ray { 0 } else { 1 });
+        // With compute inline RayQuery unlocked (`enable_compute_ray_query: true` by default),
+        // BOTH standard compute and RayQuery passes run cleanly on AsyncCompute!
+        assert_eq!(report.async_compute_passes, 1);
         let graph = report.graph.unwrap();
         let node = graph.gpu.nodes.iter().find(|n| n.name == "Kernel").unwrap();
         assert_eq!(node.detail.split_whitespace().next(), Some(label));
@@ -752,4 +771,388 @@ fn two_pass_cross_queue_fences_and_adjacent_render_pass_merging() {
     assert_eq!(report.cross_queue_forks, 1);
     assert_eq!(report.cross_queue_joins, 1);
     assert_eq!(report.merged_render_passes, 1);
+}
+
+#[test]
+fn p0_transient_buffer_aliasing_and_conflict_detection() {
+    let mut g = GpuSystemGraph::new();
+    let reg = RdgAliasRegion {
+        heap_id: 1024,
+        byte_start: 0,
+        byte_end: 4096,
+    };
+    let a = g.register_aliased_buffer(BufferHandle::from_raw(50), reg, "ScratchA");
+    let b = g.register_aliased_buffer(BufferHandle::from_raw(51), reg, "ScratchB");
+    let out = g.track_buffer(BufferHandle::from_raw(52));
+
+    g.add_system(
+        "WriteA",
+        RdgQueue::Graphics,
+        vec![],
+        vec![(a, RdgBufferUsage::ComputeStorageWrite)],
+        dispatch(),
+        false,
+    );
+    g.add_system(
+        "ReadA",
+        RdgQueue::Graphics,
+        vec![],
+        vec![
+            (a, RdgBufferUsage::ComputeStorageRead),
+            (out, RdgBufferUsage::ComputeStorageWrite),
+        ],
+        dispatch(),
+        false,
+    );
+    g.add_system(
+        "WriteB_ReuseHeap",
+        RdgQueue::Graphics,
+        vec![],
+        vec![(b, RdgBufferUsage::ComputeStorageWrite)],
+        dispatch(),
+        false,
+    );
+    g.add_system(
+        "ReadB",
+        RdgQueue::Graphics,
+        vec![],
+        vec![
+            (b, RdgBufferUsage::ComputeStorageRead),
+            (out, RdgBufferUsage::ComputeStorageReadWrite),
+        ],
+        dispatch(),
+        false,
+    );
+    g.mark_external_buffer_output(out);
+    let (_pkt, rep) = g.compile(1, vec![]).unwrap();
+    assert_eq!(rep.executed_passes, 4);
+    assert_eq!(rep.generated_aliasing_barriers, 1);
+    assert!(
+        rep.observed_lifetimes
+            .buffer_intervals
+            .contains_key("ScratchA")
+    );
+    assert!(
+        rep.observed_lifetimes
+            .buffer_intervals
+            .contains_key("ScratchB")
+    );
+
+    // Overlapping aliased buffers MUST fail compilation cleanly.
+    let mut bad = GpuSystemGraph::new();
+    let ba = bad.register_aliased_buffer(BufferHandle::from_raw(60), reg, "BadA");
+    let bb = bad.register_aliased_buffer(BufferHandle::from_raw(61), reg, "BadB");
+    bad.add_system(
+        "W1",
+        RdgQueue::Graphics,
+        vec![],
+        vec![(ba, RdgBufferUsage::ComputeStorageWrite)],
+        dispatch(),
+        true,
+    );
+    bad.add_system(
+        "W2",
+        RdgQueue::Graphics,
+        vec![],
+        vec![(bb, RdgBufferUsage::ComputeStorageWrite)],
+        dispatch(),
+        true,
+    );
+    bad.add_system(
+        "R1_Overlap",
+        RdgQueue::Graphics,
+        vec![],
+        vec![(ba, RdgBufferUsage::ComputeStorageRead)],
+        dispatch(),
+        true,
+    );
+    assert!(bad.compile(1, vec![]).is_err());
+}
+
+#[test]
+fn p1_merge_render_passes_with_prologue_barrier_hoisting() {
+    use engine_rhi::{
+        ClearColorValue, ClearValue, DynamicAttachmentDesc, Extent2D, ImageViewHandle, Offset2D,
+        Rect2D, StoreOp,
+    };
+
+    let mut g = GpuSystemGraph::new();
+    let b1 = g.track_buffer(BufferHandle::from_raw(10));
+    let b2 = g.track_buffer(BufferHandle::from_raw(11));
+    let vis = g.track_buffer(BufferHandle::from_raw(12));
+    let depth = g.register_image(dummy_img(70, 1), ImageLayout::Undefined);
+
+    // Compute producers write disjoint buffers `b1` and `b2` before the render passes.
+    g.add_system(
+        "CullIndexed",
+        RdgQueue::Graphics,
+        vec![],
+        vec![(b1, RdgBufferUsage::ComputeStorageWrite)],
+        dispatch(),
+        false,
+    );
+    g.add_system(
+        "CullClusters",
+        RdgQueue::Graphics,
+        vec![],
+        vec![(b2, RdgBufferUsage::ComputeStorageWrite)],
+        dispatch(),
+        false,
+    );
+
+    let make_ren = |load_op| DynamicRenderingPassDesc {
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D {
+                width: 64,
+                height: 64,
+            },
+        },
+        color_attachments: vec![DynamicAttachmentDesc {
+            view: ImageViewHandle::from_raw(300),
+            layout: ImageLayout::ColorAttachmentOptimal,
+            load_op,
+            store_op: StoreOp::Store,
+            clear_value: ClearValue::Color(ClearColorValue::Float([0.0; 4])),
+        }],
+        depth_attachment: None,
+    };
+
+    // Draw1 reads `b1` and atomically writes `vis`.
+    g.add_system(
+        "DrawIndexed",
+        RdgQueue::Graphics,
+        vec![RdgImageAccess::all(depth, RdgUsage::ColorAttachmentWrite)],
+        vec![
+            (b1, RdgBufferUsage::GraphicsStorageRead),
+            (vis, RdgBufferUsage::GraphicsAtomicOverlap),
+        ],
+        GpuCommand::GraphicsSecondary {
+            rendering: make_ren(LoadOp::Clear),
+            secondary_cmds: vec![CommandBufferHandle::from_raw(1)],
+        },
+        false,
+    );
+    // Draw2 reads `b2` (needs RAW barrier hoisted BEFORE Draw1!) and atomically writes `vis`.
+    g.add_system(
+        "DrawClusters",
+        RdgQueue::Graphics,
+        vec![RdgImageAccess::all(depth, RdgUsage::ColorAttachmentWrite)],
+        vec![
+            (b2, RdgBufferUsage::GraphicsStorageRead),
+            (vis, RdgBufferUsage::GraphicsAtomicOverlap),
+        ],
+        GpuCommand::GraphicsSecondary {
+            rendering: make_ren(LoadOp::Load),
+            secondary_cmds: vec![CommandBufferHandle::from_raw(2)],
+        },
+        false,
+    );
+    g.mark_external_output(depth);
+    g.mark_external_buffer_output(vis);
+
+    let (pkt, rep) = g.compile(1, vec![]).unwrap();
+    assert_eq!(rep.merged_render_passes, 1);
+    assert_eq!(
+        rep.merged_render_passes_hoisted, 1,
+        "expected b2 RAW prologue barrier to be hoisted before DrawIndexed so both draws fuse!"
+    );
+    let merged = pkt.batches[0]
+        .passes
+        .iter()
+        .find(|p| matches!(p, CompiledPassSubmit::GraphicsSecondary { .. }))
+        .unwrap();
+    if let CompiledPassSubmit::GraphicsSecondary {
+        secondary_cmds,
+        barriers,
+        ..
+    } = merged
+    {
+        assert_eq!(secondary_cmds.len(), 2);
+        assert!(
+            barriers
+                .buffer_barriers
+                .iter()
+                .any(|b| b.buffer == BufferHandle::from_raw(11))
+        );
+    }
+}
+
+#[test]
+fn p1_deferred_pass_overwrite_culling_and_transfer_queue() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut g = GpuSystemGraph::new();
+    g.set_debug_config(RdgDebugConfig {
+        enable_async_compute: true,
+        enable_transfer_queue: true,
+        ..RdgDebugConfig::default()
+    });
+    let img = g.register_image(dummy_img(80, 1), ImageLayout::Undefined);
+    let src_buf = g.track_buffer(BufferHandle::from_raw(81));
+    let rb_buf = g.track_buffer(BufferHandle::from_raw(82));
+    let ran_dead = Arc::new(AtomicUsize::new(0));
+    let ran_live = Arc::new(AtomicUsize::new(0));
+    let dead_c = Arc::clone(&ran_dead);
+    let live_c = Arc::clone(&ran_live);
+
+    // Pass 0: writes `img` and `src_buf`
+    g.add_system(
+        "EarlyWrite",
+        RdgQueue::Graphics,
+        vec![RdgImageAccess::all(img, RdgUsage::ComputeStorageWrite)],
+        vec![(src_buf, RdgBufferUsage::ComputeStorageWrite)],
+        dispatch(),
+        false,
+    );
+    // Pass 1: Deferred pass writing `img`, later FULLY overwritten by Pass 2 -> culled!
+    g.add_deferred_pass(
+        "OverwrittenDeferred",
+        RdgQueue::Graphics,
+        vec![RdgImageAccess::all(img, RdgUsage::ComputeStorageWrite)],
+        vec![],
+        false,
+        move || {
+            dead_c.fetch_add(1, Ordering::Relaxed);
+            dispatch()
+        },
+    );
+    // Pass 2: Full overwrite of `img` -> truncates dependency on Pass 1!
+    g.add_deferred_pass(
+        "FullOverwriteLive",
+        RdgQueue::Graphics,
+        vec![RdgImageAccess::all(img, RdgUsage::ComputeStorageWrite).with_overwrite(true)],
+        vec![],
+        false,
+        move || {
+            live_c.fetch_add(1, Ordering::Relaxed);
+            dispatch()
+        },
+    );
+    // Pass 3: Mid-frame Graphics work overlapping with Transfer DMA readback of `src_buf`!
+    let out = g.register_image(dummy_img(83, 1), ImageLayout::Undefined);
+    g.add_image_system(
+        "MidWork",
+        vec![
+            (img, RdgUsage::ShaderSampledRead),
+            (out, RdgUsage::ComputeStorageWrite),
+        ],
+        dispatch(),
+        false,
+    );
+    g.add_image_system(
+        "FinalWork",
+        vec![(out, RdgUsage::ComputeStorageReadWrite)],
+        dispatch(),
+        false,
+    );
+    g.copy_buffer_on_queue("AsyncFeedbackCopy", RdgQueue::Transfer, src_buf, rb_buf, 64);
+    g.mark_external_output(out);
+    g.mark_external_buffer_output(rb_buf);
+
+    let (_pkt, rep) = g.compile(1, vec![]).unwrap();
+    assert_eq!(
+        ran_dead.load(Ordering::Relaxed),
+        0,
+        "culled deferred callback must NOT run"
+    );
+    assert_eq!(
+        ran_live.load(Ordering::Relaxed),
+        1,
+        "live deferred callback must run once"
+    );
+    assert_eq!(rep.deferred_passes_skipped, 1);
+    assert_eq!(
+        rep.transfer_passes, 1,
+        "expected AsyncFeedbackCopy on Transfer queue"
+    );
+}
+
+#[test]
+fn p2_multilayer_subresource_byte_range_and_clobber_poisoning() {
+    let mut g = GpuSystemGraph::new();
+    g.set_clobber_resources(true);
+    let alias_img_reg = RdgAliasRegion {
+        heap_id: 0,
+        byte_start: 0,
+        byte_end: 1024,
+    };
+    let arr = g.register_aliased_image(
+        dummy_array_img(90, 2, 2),
+        ImageLayout::Undefined,
+        alias_img_reg,
+    );
+    let buf = g.track_buffer(BufferHandle::from_raw(91));
+
+    // Disjoint layer writes + disjoint buffer byte ranges should NOT create false RAW/WAW edges.
+    g.add_system_ranged(
+        "WriteLayer0_Range0",
+        RdgQueue::Graphics,
+        vec![RdgImageAccess::subresource(
+            arr,
+            RdgUsage::ComputeStorageWrite,
+            0,
+            1,
+            0,
+            1,
+        )],
+        vec![RdgBufferRange::range(
+            buf,
+            RdgBufferUsage::ComputeStorageWrite,
+            0,
+            256,
+        )],
+        dispatch(),
+        false,
+    );
+    g.add_system_ranged(
+        "WriteLayer1_Range1",
+        RdgQueue::Graphics,
+        vec![RdgImageAccess::subresource(
+            arr,
+            RdgUsage::ComputeStorageWrite,
+            0,
+            1,
+            1,
+            1,
+        )],
+        vec![RdgBufferRange::range(
+            buf,
+            RdgBufferUsage::ComputeStorageWrite,
+            256,
+            256,
+        )],
+        dispatch(),
+        false,
+    );
+    g.add_system_ranged(
+        "ReadBoth",
+        RdgQueue::Graphics,
+        vec![
+            RdgImageAccess::subresource(arr, RdgUsage::ShaderSampledRead, 0, 1, 0, 1),
+            RdgImageAccess::subresource(arr, RdgUsage::ShaderSampledRead, 0, 1, 1, 1),
+        ],
+        vec![RdgBufferRange::range(
+            buf,
+            RdgBufferUsage::ComputeStorageRead,
+            0,
+            512,
+        )],
+        dispatch(),
+        true,
+    );
+
+    let (pkt, rep) = g.compile(1, vec![]).unwrap();
+    assert_eq!(rep.executed_passes, 3);
+    assert!(
+        rep.clobber_passes_injected >= 1,
+        "clobber_resources must inject NaN clear passes for aliased color images"
+    );
+    assert!(
+        pkt.batches[0]
+            .passes
+            .iter()
+            .any(|p| matches!(p, CompiledPassSubmit::ClearColorImage { .. }))
+    );
 }

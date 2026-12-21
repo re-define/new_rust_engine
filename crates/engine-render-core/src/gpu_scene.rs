@@ -83,9 +83,11 @@ pub use spatial_culling::{
     SpatialCullingStats, SpatialHashSceneIndex,
 };
 mod targets;
+pub mod transient_pools;
 mod traversal;
 pub use frame_buffers::{DrawIndexedIndirectCmd, DynamicFrameBuffers};
 pub use targets::{BuiltInTransient, FrameRenderTargets, HiZLayout, TargetBindlessSlots};
+pub use transient_pools::{AllocatedTransient, TransientBufferPool, TransientTargetPool};
 pub use traversal::{BvhLevel, BvhPass};
 
 #[derive(Clone, Copy, Debug)]
@@ -393,6 +395,28 @@ impl GpuSceneCache {
             plan,
             retire_timeline,
         )
+    }
+
+    /// Update observed Pass-level lifetimes and repack the shared linear transient buffer heap.
+    pub(crate) fn update_transient_buffers(
+        &mut self,
+        retire_timeline: u64,
+        config_hash: u64,
+        extend_lifetimes: bool,
+        observed: &crate::ObservedPassLifetimes,
+    ) -> Result<()> {
+        self.targets
+            .transient_buffers
+            .lock()
+            .unwrap()
+            .observe_and_repack(
+                &self.device,
+                &self.deletions,
+                retire_timeline,
+                config_hash,
+                extend_lifetimes,
+                observed,
+            )
     }
 
     /// Identifies the content bound to an instance independently of table

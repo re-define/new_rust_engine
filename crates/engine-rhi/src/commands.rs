@@ -1,13 +1,16 @@
 //! Backend-agnostic barriers, dynamic rendering descriptors, transfer copies, and external kernels.
 
 use crate::handles::{
-    BufferHandle, CommandBufferHandle, ImageHandle, ImageViewHandle, PipelineHandle,
+    BufferHandle, CommandBufferHandle, DeviceSize, ImageHandle, ImageViewHandle, PipelineHandle,
     REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS,
 };
 use crate::types::{
-    AccessFlags, ClearValue, Extent3D, ImageAspect, ImageLayout, LoadOp, Rect2D, StageFlags,
-    StoreOp,
+    AccessFlags, ClearValue, Extent2D, Extent3D, ImageAspect, ImageLayout, LoadOp, PushConstants,
+    Rect2D, StageFlags, StoreOp,
 };
+use std::any::Any;
+use std::borrow::Cow;
+use std::ops::Range;
 
 /// RDG budget for GPU-only events per batch for split barriers (`SetEvent`/`WaitEvents`).
 pub const MAX_SPLIT_BARRIER_EVENTS: usize = 32;
@@ -98,6 +101,7 @@ impl BarrierPlan {
 pub enum RhiQueueKind {
     Graphics,
     AsyncCompute,
+    Transfer,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -160,4 +164,289 @@ pub struct ExternalDispatch {
     pub fallback_pipeline: PipelineHandle,
     pub fallback_push: Vec<u8>,
     pub groups: [u32; 3],
+}
+
+/// Backend-opaque acceleration structure build payload executed on the RHI thread.
+/// Decouples RDG graph lowering from concrete Vulkan/DX12 acceleration structures.
+pub trait AccelerationKernel: Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// Logical resource usage site reported to the backend resource-lifetime auditor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourceSiteDesc {
+    pub system: &'static str,
+    pub pass: &'static str,
+    pub queue: &'static str,
+}
+
+impl ResourceSiteDesc {
+    #[inline]
+    pub const fn new(system: &'static str, pass: &'static str, queue: &'static str) -> Self {
+        Self {
+            system,
+            pass,
+            queue,
+        }
+    }
+}
+
+/// Backend-agnostic resource lifetime validation hook owned by a compiled `RhiFramePacket`.
+/// Keeps `engine-render-core::rdg` free of concrete Vulkan validation types.
+pub trait ResourceAuditFrame: Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+    fn import_image(
+        &mut self,
+        image: ImageHandle,
+        view: ImageViewHandle,
+        alias: Option<(u32, Range<u64>)>,
+    );
+    fn image_slot(&mut self, image: ImageHandle, binding: u32, slot: u32);
+    fn import_buffer(&mut self, buffer: BufferHandle, alias: Option<(u32, Range<u64>)>);
+    fn record_rejection(&self, error: &anyhow::Error);
+    fn audit_image(
+        &mut self,
+        image: ImageHandle,
+        site: ResourceSiteDesc,
+        write: bool,
+    ) -> anyhow::Result<()>;
+    fn audit_buffer(
+        &mut self,
+        buffer: BufferHandle,
+        site: ResourceSiteDesc,
+        write: bool,
+    ) -> anyhow::Result<()>;
+    fn before_execute(&self, signal: u64) -> anyhow::Result<()>;
+}
+
+/// Compiled backend-agnostic GPU command emitted by the RDG lowering compiler.
+pub enum CompiledPassSubmit {
+    External {
+        name: &'static str,
+        barriers: BarrierPlan,
+        images: Vec<(ImageHandle, ImageViewHandle, bool)>,
+        dispatch: ExternalDispatch,
+    },
+    Acceleration {
+        name: &'static str,
+        barriers: BarrierPlan,
+        build: Box<dyn AccelerationKernel>,
+    },
+    /// Dynamic Rendering pass whose draws were recorded in parallel by Task Workers
+    /// into Secondary Command Buffers and stitched via `vkCmdExecuteCommands`.
+    GraphicsSecondary {
+        /// Preserves all logical names when RDG folds compatible draws into one rendering scope.
+        name: Cow<'static, str>,
+        barriers: BarrierPlan,
+        rendering: DynamicRenderingPassDesc,
+        secondary_cmds: Vec<CommandBufferHandle>,
+    },
+    /// Contiguous compute/transfer pass slice recorded concurrently on worker threads into
+    /// Secondary Command Buffers (outside any RenderPass) and stitched via `vkCmdExecuteCommands`.
+    ParallelSecondary {
+        name: Cow<'static, str>,
+        barriers: BarrierPlan,
+        pass_count: u32,
+        bind_calls_saved: u32,
+        secondary_cmds: Vec<CommandBufferHandle>,
+    },
+    /// Compute pass executed directly on Primary Command Buffer (Bindless + inline Push Constants).
+    ComputeDispatch {
+        name: &'static str,
+        barriers: BarrierPlan,
+        pipeline: PipelineHandle,
+        push_constants: PushConstants,
+        groups: [u32; 3],
+    },
+    /// GPU-driven indirect compute pass (`vkCmdDispatchIndirect`) for level-by-level BVH & Cluster DAG culling.
+    ComputeDispatchIndirect {
+        name: &'static str,
+        barriers: BarrierPlan,
+        pipeline: PipelineHandle,
+        push_constants: PushConstants,
+        args_buffer: BufferHandle,
+        args_offset: DeviceSize,
+    },
+    /// Image-to-buffer copy (used for offscreen video capture / GPU feedback readback).
+    CopyImageToBuffer {
+        name: &'static str,
+        barriers: BarrierPlan,
+        src_image: ImageHandle,
+        src_layout: ImageLayout,
+        dst_buffer: BufferHandle,
+        extent: Extent3D,
+    },
+    /// Standalone transition / synchronization barrier (e.g. cross-queue epilogue or swapchain present).
+    BarrierOnly {
+        name: &'static str,
+        barriers: BarrierPlan,
+    },
+    /// Debug/transient color image clear (used by `ClobberResources` NaN poisoning).
+    ClearColorImage {
+        name: &'static str,
+        barriers: BarrierPlan,
+        image: ImageHandle,
+        layout: ImageLayout,
+        color: [f32; 4],
+        base_mip: u32,
+        mip_count: u32,
+        base_layer: u32,
+        layer_count: u32,
+    },
+    /// GPU-side fast buffer fill (`vkCmdFillBuffer`) for zeroing or poisoning buffer ranges.
+    FillBuffer {
+        name: &'static str,
+        barriers: BarrierPlan,
+        buffer: BufferHandle,
+        offset: DeviceSize,
+        size: DeviceSize,
+        value: u32,
+    },
+    /// GPU-side buffer-to-buffer DMA copy (`vkCmdCopyBuffer`) with explicit byte-range offsets.
+    CopyBuffer {
+        name: &'static str,
+        barriers: BarrierPlan,
+        src: BufferHandle,
+        src_offset: DeviceSize,
+        dst: BufferHandle,
+        dst_offset: DeviceSize,
+        size: DeviceSize,
+    },
+    /// Split Barrier begin (`vkCmdSetEvent2`, GPU-only `VkEvent`) placed at Producer Epilogue.
+    SetSplitEvent {
+        name: &'static str,
+        event_idx: u32,
+        barriers: BarrierPlan,
+    },
+    /// Split Barrier end (`vkCmdWaitEvents2`, GPU-only `VkEvent`) placed at Consumer Prologue.
+    WaitSplitEvent {
+        name: &'static str,
+        event_idx: u32,
+        barriers: BarrierPlan,
+    },
+}
+
+/// One GPU hardware queue submission batch produced by the RDG multi-queue scheduler.
+pub struct RhiSubmitBatch {
+    pub queue: RhiQueueKind,
+    pub passes: Vec<CompiledPassSubmit>,
+    /// `(batch_index, wait_stage)` on any prior batch that this batch must wait for.
+    pub wait_batches: Vec<(usize, StageFlags)>,
+    /// True when a later batch depends on this batch's timeline signal.
+    pub needs_signal: bool,
+    /// Number of GPU-only split barrier events (`0..MAX_SPLIT_BARRIER_EVENTS`) used in this batch.
+    pub used_split_events: u32,
+}
+
+/// Complete backend-agnostic frame execution packet sent from Render Thread to RHI Thread.
+pub struct RhiFramePacket {
+    pub resources: Option<Box<dyn ResourceAuditFrame>>,
+    pub frame_index: u64,
+    pub transfer_copies: Vec<StagingCopyCmd>,
+    pub image_copies: Vec<StagingImageCopyCmd>,
+    /// Multi-queue RDG submission batches (`Graphics` || `AsyncCompute` || `Transfer`).
+    pub batches: Vec<RhiSubmitBatch>,
+    /// Optional LDR image (`TransferSrcOptimal`) to blit into the active Swapchain and present.
+    pub present_blit_src: Option<(ImageHandle, Extent2D)>,
+}
+
+impl RhiFramePacket {
+    /// Validate submission invariants before reserving timeline values. Ensures the final graphics
+    /// signal transitively covers ALL outstanding AsyncCompute and Transfer batches.
+    pub fn prepare_submission(&mut self) -> anyhow::Result<()> {
+        let mut pending_compute: Vec<usize> = Vec::new();
+        let mut pending_transfer: Vec<usize> = Vec::new();
+        let mut signaled = Vec::new();
+        for (i, batch) in self.batches.iter().enumerate() {
+            for &(source, _) in &batch.wait_batches {
+                anyhow::ensure!(
+                    source < i && self.batches[source].needs_signal,
+                    "batch {i} waits on invalid producer {source}"
+                );
+                if batch.queue == RhiQueueKind::Graphics {
+                    pending_compute.retain(|&c| c > source);
+                    pending_transfer.retain(|&t| t > source);
+                }
+            }
+            match batch.queue {
+                RhiQueueKind::AsyncCompute => pending_compute.push(i),
+                RhiQueueKind::Transfer => pending_transfer.push(i),
+                RhiQueueKind::Graphics => {}
+            }
+            anyhow::ensure!(
+                batch.used_split_events as usize <= batch.passes.len(),
+                "invalid event count in batch {i}"
+            );
+            signaled.clear();
+            signaled.resize(batch.used_split_events as usize, false);
+            for pass in &batch.passes {
+                match pass {
+                    CompiledPassSubmit::External {
+                        name,
+                        images,
+                        dispatch,
+                        ..
+                    } => {
+                        anyhow::ensure!(
+                            batch.queue == RhiQueueKind::Graphics,
+                            "{name} needs a graphics primary command buffer"
+                        );
+                        anyhow::ensure!(
+                            images.iter().any(|(_, _, write)| *write)
+                                && !dispatch.fallback_pipeline.is_null()
+                                && !dispatch.groups.contains(&0),
+                            "{name} needs a declared output and a valid fallback dispatch"
+                        );
+                    }
+                    CompiledPassSubmit::SetSplitEvent { event_idx, .. } => {
+                        let slot = signaled.get_mut(*event_idx as usize).ok_or_else(|| {
+                            anyhow::anyhow!("invalid event {event_idx} in batch {i}")
+                        })?;
+                        anyhow::ensure!(!*slot, "event {event_idx} set twice in batch {i}");
+                        *slot = true;
+                    }
+                    CompiledPassSubmit::WaitSplitEvent { event_idx, .. } => {
+                        anyhow::ensure!(
+                            signaled.get(*event_idx as usize) == Some(&true),
+                            "wait before set on event {event_idx} in batch {i}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if self
+            .batches
+            .last()
+            .is_none_or(|b| b.queue != RhiQueueKind::Graphics)
+        {
+            self.batches.push(RhiSubmitBatch {
+                queue: RhiQueueKind::Graphics,
+                passes: vec![],
+                wait_batches: vec![],
+                needs_signal: false,
+                used_split_events: 0,
+            });
+        }
+        // Join the latest unjoined compute and transfer batches into the final graphics batch so
+        // the frame's graphics_timeline signal strictly orders all queues before frame retirement.
+        if let Some(&last_c) = pending_compute.last() {
+            self.batches[last_c].needs_signal = true;
+            self.batches
+                .last_mut()
+                .unwrap()
+                .wait_batches
+                .push((last_c, StageFlags::ALL_COMMANDS));
+        }
+        if let Some(&last_t) = pending_transfer.last() {
+            self.batches[last_t].needs_signal = true;
+            self.batches
+                .last_mut()
+                .unwrap()
+                .wait_batches
+                .push((last_t, StageFlags::ALL_COMMANDS));
+        }
+        Ok(())
+    }
 }

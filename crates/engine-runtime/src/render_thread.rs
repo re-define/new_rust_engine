@@ -327,6 +327,7 @@ impl RenderWorker {
             transfer: &mut self.transfer,
             readback_rgba,
             has_swapchain: self.has_swapchain,
+            gpu_profiler_active: self.rhi.gpu_profiler.is_enabled(),
         })?;
         let rt_ms = t0.elapsed().as_secs_f32() * 1000.0;
 

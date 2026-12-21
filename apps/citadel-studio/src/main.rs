@@ -98,6 +98,7 @@ fn main() -> Result<()> {
         npcs,
         hour: args.hour,
         render: args.render,
+        rdg: args.rdg,
     };
     let result = match args.mode {
         Mode::Bake => bake::run_bake_dags(&assets, vec![scene]),

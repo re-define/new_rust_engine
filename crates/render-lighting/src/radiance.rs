@@ -137,9 +137,9 @@ impl<const IRRADIANCE: bool> Resources<IRRADIANCE> {
         }
         Ok(Self {
             data,
-            work: env.compute_queue(rdg, queue, queue_bytes)?,
-            tiles: env.compute_queue(rdg, trace, tile_bytes)?,
-            scratch: env.compute_buffer(rdg, temp, scratch_bytes)?,
+            work: env.transient_queue(rdg, queue, queue_bytes)?,
+            tiles: env.transient_queue(rdg, trace, tile_bytes)?,
+            scratch: env.transient_buffer(rdg, temp, scratch_bytes)?,
         })
     }
 }

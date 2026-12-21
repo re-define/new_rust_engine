@@ -60,6 +60,7 @@ struct Record {
     offset: u64,
     bytes: u64,
     shared_image: bool,
+    shared_buffer: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     image: Option<ImageInfo>,
     device_address: u64,
@@ -150,6 +151,7 @@ impl Registry {
                 offset,
                 bytes,
                 shared_image: false,
+                shared_buffer: false,
                 image: None,
                 device_address: address,
                 first_write: None,
@@ -280,6 +282,25 @@ impl ResourceValidation {
                 buffer.size,
                 buffer.device_address,
             );
+        }
+    }
+    pub(crate) fn bind_aliased_buffer(
+        &self,
+        buffer: &crate::GpuBuffer,
+        name: &str,
+        allocation: u64,
+        offset: u64,
+        bytes: u64,
+    ) {
+        if let Some(state) = &self.0 {
+            let mut r = state.lock().unwrap();
+            let key = Key::Buffer(buffer.handle.as_raw());
+            // Pass address = 0 so distinct aliased VkBuffers sharing a physical offset
+            // never collide in the unique BDA lookup table `r.addresses`.
+            let id = r.create(key, name, Some(allocation), offset, bytes, 0);
+            if let Some(record) = r.live.get_mut(&id) {
+                record.shared_buffer = true;
+            }
         }
     }
     pub(crate) fn bind_image(

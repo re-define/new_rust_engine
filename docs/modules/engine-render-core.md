@@ -15,7 +15,7 @@
 1. **双 ECS 增量提取与不可变快照**：基于块版本号缓存静态实体列（`RenderColumns`）、零实体 `FastGeoPage` O(1) 缓存及静态分区 HLOD 树割（`StaticScene` / `StaticFrame` / `Handoffs`），生成完全脱离游戏线程引用的 `RenderSnapshot`。
 2. **持久化 `GpuSceneCache` 与 $8\times 8\times 8$ 分层空间哈希剔除**：以 1024 m 量化 LWC 原点保持静态实例 bit-identical，仅通过 128 B 脏补丁散射更新 112 B `GpuDrawInstance`，并增量维护多视图 $O(\text{visible chunks})$ 粗剔除空间索引（`SpatialHashSceneIndex`）。
 3. **双后端硬件光追场景（`RayScene`）**：依据设备能力自动分派 NVIDIA CLAS（含资产级 `SharedWindAsset` 模板共享）或跨厂商标准 KHR `KhrBlasPool`（静态 `PREFER_FAST_TRACE` + 动态 `ALLOW_UPDATE` 原地 Refit），并支持近/远场 `FarFieldTlas` 平滑衔接。
-4. **四阶段 RDG 编译器（`GpuSystemGraph`）**：全自动执行反向可达死 Pass 裁剪、正反两趟跨队列 AsyncCompute Fork/Join 围栏调度、双管线安全 1D 区间首次适应瞬态堆装箱别名、以及 Read→Read 消除 / `ComputeAtomicOverlap` / Split Barrier / 相邻 `RenderPass` 合并。
+4. **四阶段后端无关 RDG 编译器（`GpuSystemGraph`）**：**零 `engine-rhi-vulkan`/`ash` 导入**（由 CI `rdg_core_has_zero_vulkan_imports` 强制守护），全自动执行全覆盖感知死 Pass 裁剪与 `GpuCommand::Deferred` 延迟录制、支持 Compute RayQuery 与 `RdgQueue::Transfer` 的单调多波次三队列 Fork/Join 调度、`(Mip, ArrayLayer, Aspect)` 图像子资源 + 字节区间缓冲追踪、持久池化 + 16 帧 GC `PlacedResourceCache` 图像与缓冲双瞬态堆别名、序言屏障提升与共享附件消除的 `MergeRenderPasses`、Worker 并行二级命令缓冲录制（`ParallelSecondary`）以及 `--rdg-clobber` NaN 投毒 / `--rdg-extend-lifetimes` / 2D 甘特图诊断。
 5. **`.ndag` 虚拟几何流送（`GeometryStreamingSystem`）**：管理按需增长的 64 KiB 根页池与 256 MiB（2048×128 KiB）流送页池，结合投影误差领先预取、GPU Feedback 优先级驱动、父依赖引用计数保护与 `FixupChunk` 同批原子安装实现零撕裂 LOD 切换。
 6. **SVT + RVT 虚拟纹理引擎（`VirtualTextureSystem` & `RuntimeVirtualTexture`）**：驱动 3 组 $28\times 28$ 物理瓦片图集池（BC7_sRGB / BC5 / BC7_Unorm，每瓦片 $136\times 136$）、65,536 项无冲突线性页表、8 步精细化淡入（`advance_refinement`）以及世界空间脏区多 Mip 失效与祖先回退。
 7. **光学查找表与物理曝光**：构建期烘焙 $1024\times 1024$ 时空蓝噪声（STBN），启动期烘焙 $128\times 128$ Split-Sum GGX BRDF LUT 与 $64\times 64$ Heitz 2016 LTC LUT，提供统一 $\text{EV}_{100}$ 物理相机曝光模型。
@@ -38,9 +38,9 @@
 | [`src/paging.rs`](../../crates/engine-render-core/src/paging.rs) + [`paging/ranges.rs`](../../crates/engine-render-core/src/paging/ranges.rs) / [`src/cluster_templates.rs`](../../crates/engine-render-core/src/cluster_templates.rs) | `PageBudgets`、`PageLru`（$O(\log N)$ `BTreeSet`）、`QualityScale` 滞回控制器、`read_feedback`、`TableRanges` 连续区间分配器、`ClusterTemplate` |
 | [`src/snapshot.rs`](../../crates/engine-render-core/src/snapshot.rs) + [`snapshot/{atmosphere,columns,extract,frame_column,shadow,tests}.rs`](../../crates/engine-render-core/src/snapshot/extract.rs) + [`snapshot/extract/{bindings,geometry,lights}.rs`](../../crates/engine-render-core/src/snapshot/extract/geometry.rs) | 全部 GPU ABI 结构体（`GpuCamera`、`GpuDrawInstance`、`GpuMaterial` 等）、`CameraSnapshot`、`ExtractionCache`、`RenderWorld`、`RenderColumns`、`BoundsPool`、灯光与大气快照提取 |
 | [`src/static_scene.rs`](../../crates/engine-render-core/src/static_scene.rs) + [`static_scene/{aggregate,archive,build,handoff,tests}.rs`](../../crates/engine-render-core/src/static_scene/handoff.rs) + [`aggregate/cache.rs`](../../crates/engine-render-core/src/static_scene/aggregate/cache.rs) / [`archive/streaming.rs`](../../crates/engine-render-core/src/static_scene/archive/streaming.rs) | 不可变静态分区页（`StaticRow` 72B、`StaticPage`、`StaticScene`、`StaticFrame`）、HLOD 归并缓存与可逆树割屏幕门淡入交接 `Handoffs` |
-| [`src/gpu_scene.rs`](../../crates/engine-render-core/src/gpu_scene.rs) + [`gpu_scene/{spatial_culling,sync,view,feedback,instances,blocks,targets,traversal,assemblies,batches,frame_buffers,light_history,lighting_luts,memory,pools,programs,surfaces,tables}.rs`](../../crates/engine-render-core/src/gpu_scene/spatial_culling.rs) | `GpuSceneCache`（含 `clusters_active()`）、`SpatialHashSceneIndex`、LWC 实例同步与脏补丁散射、视锥与阴影 Uniform、读回反馈、13 内置瞬态目标、HiZ 金字塔布局、BVH 遍历辅助 |
+| [`src/gpu_scene.rs`](../../crates/engine-render-core/src/gpu_scene.rs) + [`gpu_scene/{spatial_culling,sync,view,feedback,instances,blocks,targets,transient_pools,traversal,assemblies,batches,frame_buffers,light_history,lighting_luts,memory,pools,programs,surfaces,tables}.rs`](../../crates/engine-render-core/src/gpu_scene/transient_pools.rs) | `GpuSceneCache`（含 `clusters_active()`、`update_transient_buffers()`）、`TransientTargetPool`、`TransientBufferPool`（持久池化 + 16 帧 GC `PlacedResourceCache`）、`SpatialHashSceneIndex`、LWC 实例同步与脏补丁散射、13 内置瞬态目标、HiZ 金字塔布局 |
 | [`src/ray_scene.rs`](../../crates/engine-render-core/src/ray_scene.rs) + [`ray_scene/{khr_blas,skinned,static_emit,surfaces,wind,tests}.rs`](../../crates/engine-render-core/src/ray_scene/khr_blas.rs) | `RayScene` 双后端光追分派、`KhrBlasPool`、`FarFieldTlas`、`SharedWindAsset` 共享风动模板、关节刚体分片与蒙皮批处理、并行静态页 TLAS 发射 |
-| [`src/rdg.rs`](../../crates/engine-render-core/src/rdg.rs) + [`rdg/{plan,batches,transient,lower,validation,capture,tests}.rs`](../../crates/engine-render-core/src/rdg/plan.rs) + [`rdg/lower/{images,buffers,finalize}.rs`](../../crates/engine-render-core/src/rdg/lower/images.rs) | `GpuSystemGraph`、四阶段 RDG 编译器、双管线 1D 区间瞬态装箱 `pack_transient_intervals`、图像/缓冲/拆分屏障与 `MergeRenderPasses` 降低层、二维向量时钟验证器 |
+| [`src/rdg.rs`](../../crates/engine-render-core/src/rdg.rs) + [`rdg/{plan,batches,transient,lower,validation,capture,tests}.rs`](../../crates/engine-render-core/src/rdg/plan.rs) + [`rdg/lower/{images,buffers,finalize}.rs`](../../crates/engine-render-core/src/rdg/lower/images.rs) | 零 Vulkan 耦合 `GpuSystemGraph`、`RdgDebugConfig`、`GpuCommand::Deferred`、`(Mip, Layer, Aspect)` 子资源与字节范围追踪、单调多波次三队列调度（Graphics / AsyncCompute+RayQuery / Transfer）、`PlacedResourceCache` & `RdgGanttBar`、序言屏障提升 `MergeRenderPasses`、三维向量时钟验证器 |
 | [`src/geometry_streaming.rs`](../../crates/engine-render-core/src/geometry_streaming.rs) + [`geometry_streaming/{requests,io,fixups,install,tests}.rs`](../../crates/engine-render-core/src/geometry_streaming/fixups.rs) | `GeometryStreamingSystem`、投影误差领先预取 `ViewHints`、CRC32 异步 I/O、`PageFlags` / `PageWrites` / `FixupChunk` 原子切页安装 |
 | [`src/virtual_texture.rs`](../../crates/engine-render-core/src/virtual_texture.rs) + [`virtual_texture/{encoding,pool,reads,upload,rvt,tests}.rs`](../../crates/engine-render-core/src/virtual_texture/rvt.rs) | `VirtualTextureSystem`、3 物理瓦片池、`advance_refinement` 精细化淡入、`TileReads` 合并范围读取、`RuntimeVirtualTexture` 脏区失效与页表祖先回退 |
 
@@ -163,29 +163,14 @@ $$
 
 若 $\text{keep}(p)$ 为真，则令 $\forall r \in \operatorname{Reads}(p) \cup \operatorname{Writes}(p),\; \text{live}[r] \gets \text{true}$。因为写操作可能是局部的（瓦片、原子操作），保留写目标此前生产者但绝不误保留同金字塔无关 Mip 的死 Pass。复杂度 $O(P + A)$。
 
-#### 阶段 2：正反两趟跨队列 Fork/Join 围栏调度（[`rdg/batches.rs`](../../crates/engine-render-core/src/rdg/batches.rs)）
-在构建完整依赖 DAG（含图像子资源读写、缓冲读写、加速结构读/写及物理别名跨图像依赖边）后，对候选异步计算 Pass（满足 `queue == AsyncCompute && !reads_tlas`）执行定点迭代双趟 DP。设当前所有非异步 Pass 按顺序排布为图形序列 $G = [g_0, \dots, g_{M-1}]$（赋予图形序号 $\text{ord}(g_k) = k$）：
-- **正向趟（最早可分叉点）**：
+#### 阶段 2：单调多波次三队列 Fork/Join 围栏调度（[`rdg/batches.rs`](../../crates/engine-render-core/src/rdg/batches.rs)）
+在构建完整依赖 DAG（含 `(Mip, Layer, Aspect)` 图像子资源读写、字节范围缓冲读写、加速结构读/写及图像/缓冲物理别名依赖边）后，对候选 `AsyncCompute`（已解锁 Compute Inline `RayQuery`）及 `Transfer`（如帧内 GPU→Host 反馈 DMA 读回）执行正反两趟定点迭代 DP。设图形序列为 $G = [g_0, \dots, g_{M-1}]$：
+- **正向趟（最早可分叉点）**：$P_{\text{fork}}(i) = \max\bigl(\{0\} \cup \{ P_{\text{fork}}(p) \mid p \in \operatorname{pred}(i) \}\bigr)$；
+- **反向趟（最晚须汇合点）**：$P_{\text{join}}(i) = \min\bigl(\{N\} \cup \{ P_{\text{join}}(s) \mid s \in \operatorname{succ}(i) \}\bigr)$（无下游图形消费者的纯外部输出 `Transfer` Pass 自动锚定至末图形批 $|G|-1$）；
+- **单调重叠多波次（Monotonic Multi-Wave）**：波次 $k$ 仅要求 $P_{\text{fork}}(k) \ge P_{\text{fork}}(k-1)$ 且 $P_{\text{join}}(k) \ge P_{\text{join}}(k-1)$，并满足 $P_{\text{fork}} + 1 < P_{\text{join}} < |G|$，允许波次 $k$ 在波次 $k-1$ 尚未 Join 前即分叉并发（实测 `afterlight` / `kovir` 稳定生成 **8 硬件批 · 3 轮 Fork/Join · 15–16 AsyncCompute + 5 Transfer Pass**），跨队列尾转换按精确子资源与目标用途生成；[`rdg/validation.rs`](../../crates/engine-render-core/src/rdg/validation.rs) 维护三维向量时钟 $C_b = [c_G, c_C, c_X]$ 静态验证每条依赖边的跨队列因果可达性。
 
-  $$
-  P_{\text{fork}}(i) = \max\bigl(\{0\} \cup \{ P_{\text{fork}}(p) \mid p \in \operatorname{pred}(i) \}\bigr)
-  $$
-
-- **反向趟（最晚须汇合点）**：
-
-  $$
-  P_{\text{join}}(i) = \min\bigl(\{N\} \cup \{ P_{\text{join}}(s) \mid s \in \operatorname{succ}(i) \}\bigr)
-  $$
-
-将候选集按 $(P_{\text{join}}(i), i)$ 升序聚类成互不交叉的异步波（`Wave`），每个波必须满足**真并发充要条件**：
-
-$$
-P_{\text{fork}} + 1 < P_{\text{join}} < |G|
-$$
-即在 Fork 图形批与 Join 图形批之间至少夹着一个独立图形命令可供异步计算与之重叠执行；不满足该条件的候选自动降级回 `Graphics` 并触发重算（每次迭代至少降级 1 个 Pass，必在有限步内收敛）。在降低前，[`rdg/validation.rs`](../../crates/engine-render-core/src/rdg/validation.rs) 维护二维向量时钟 $C_b = [c_G, c_C]$ 验证每一条依赖边 $(u \to v)$ 在物理批次上均满足同批或 $C_v[q_u] \ge \text{batch}(u) + 1$，杜绝遗漏跨队列信号量。
-
-#### 阶段 3：双管线安全 1D 区间首次适应瞬态堆装箱别名（[`rdg/transient.rs`](../../crates/engine-render-core/src/rdg/transient.rs)）
-每个瞬态图像由逻辑产物生命周期（及可选异步计算窗口 $[f_{\text{async}}, l_{\text{async}}]$）定义有效区间：
+#### 阶段 3：图像 + 缓冲双瞬态堆装箱、`PlacedResourceCache` 与逻辑序号锚定（[`rdg/transient.rs`](../../crates/engine-render-core/src/rdg/transient.rs)、[`gpu_scene/transient_pools.rs`](../../crates/engine-render-core/src/gpu_scene/transient_pools.rs)）
+每个瞬态图像与单帧暂存缓冲（如 `MegaLightCells`、`WorldVertices`、`WorldLightSums`、`RadianceScratch`、`GiBounceQueue`、`GiRayLights`、`SpecularSignal`、`ParticleEnergy`）均采用逻辑系统序号锚定（`group_ordinal * 256 + local_sub`）消除前置动态风场 Pass 波动，并定义双管线有效区间：
 
 $$
 e_{\text{first}} = \min(f_{\text{gfx}},\; f_{\text{async}}), \qquad
@@ -200,17 +185,13 @@ $$
 \text{conflicts}(A, B) \iff \bigl(e_{\text{first}}^A \le e_{\text{last}}^B \land e_{\text{first}}^B \le e_{\text{last}}^A\bigr) \;\lor\; \bigl(f_{\text{async}}^A \le l_{\text{async}}^B \land f_{\text{async}}^B \le l_{\text{async}}^A\bigr)
 $$
 
-[`pack_transient_intervals`](../../crates/engine-render-core/src/rdg/transient.rs) 首先按 `memory_type_bits` 非零交集划分最少数量的物理堆桶，桶内按字节大小降序（同尺寸按 `first_use` 升序）依次放置：收集同桶中所有满足 $\text{conflicts}(i, j)$ 的已放置字节区间 $[s_j, e_j)$ 并按起点排序，首次适应扫描求最小对齐偏移：
-$$
-\text{offset}_i = \min\Bigl\{\, \operatorname{align\_up}(c, a_i) \;\Big|\; \forall j \text{ conflicting},\; \bigl[\operatorname{align\_up}(c, a_i),\; \operatorname{align\_up}(c, a_i) + \text{size}_i\bigr) \cap [s_j, e_j) = \varnothing \,\Bigr\}
-$$
-内置 13 个瞬态靶标（`GBufAlbedo`、`HdrColor`、`LdrOutput`、`RawDirect`、`VolFogRaw`、`Reflections`、`BloomPyramid`、`ShadowMask`、`GtaoRaw`、`GtaoFiltered`、`ResolvedLighting`、`RawIndirect`、`VolFogIntegrated`）与插件通过 `declare_transient_image` 声明的靶标统一自动装箱；[`rdg/lower/images.rs`](../../crates/engine-render-core/src/rdg/lower/images.rs) 在新旧占用者重叠字节区间交接时自动发射 `MemoryBarrierDesc` 并通过 `release_region` 精确分裂剩余区间。
+[`pack_transient_intervals`](../../crates/engine-render-core/src/rdg/transient.rs) 分别在图像堆（`heap_id = 0..`）与线性缓冲堆（`heap_id = 1024..`）内按字节降序首次适应装箱，底层由持久池化 `TransientMemoryHeap` 与 16 帧 GC `PlacedResourceCache`（换堆时 `evict_where` 即刻驱逐旧堆引用防止泄漏）支撑。实测 RTX 5070 合计节省 **`81.14 MiB` 瞬态显存**（图像 **`42.09 MiB`** + 缓冲 **`39.05 MiB`**），并产出 32 条 `RdgGanttBar` 供 `--system-graphs` JSON 与 Studio UI 2D 甘特图渲染。
 
-#### 阶段 4：Lowering 四大同步与渲染通道微优化（[`rdg/lower/{images,buffers,finalize}.rs`](../../crates/engine-render-core/src/rdg/lower/finalize.rs)）
-1. **Read→Read 缓存域消除**：当同布局图像（或缓冲）满足 `!last_was_write && !is_write` 且目标 `(dst_stage, dst_access)` 已被 `visible_stages / visible_accesses` 覆盖时，发射 0 条屏障并累进 `merged_read_barriers_saved`。
-2. **`ComputeAtomicOverlap`（UE 5.7 `BeginUAVOverlap`）**：同队列连续 `ComputeAtomicOverlap` 写（如 `ClusterSoftRast || BrickSoftRast` 原子写 `vis64_buf`）跳过 WAW Flush，实现 SM 并行重叠。
-3. **Split Barrier 提升**：同批远距 RAW 图像屏障（`local_pos >= prod_pos + 2` 且 `old_layout != Undefined`）在 `MAX_SPLIT_BARRIER_EVENTS = 32` 预算内按 `(prod_pos, local_pos)` 归并到单一 GPU-only `VkEvent`，将重型 ROP/图像布局迁移拆分为生产者尾 `SetSplitEvent` + 消费者头 `WaitSplitEvent`，隐藏管线泡。
-4. **相邻 `RenderPass` 自动合并（`MergeRenderPasses`）**：在 `Graphics` 批中，若连续两个 `GraphicsSecondary` 之间屏障计划为空、渲染矩形及所有颜色/深度附件视图与布局完全一致且后者 `load_op ∈ {Load, DontCare}`，直接合并二者 Secondary Command Buffers 到单次 `vkCmdBeginRendering` 作用域并继承后者 `store_op`。
+#### 阶段 4：Lowering 同步优化、序言屏障提升合并与 Worker 并行二级录制（[`rdg/lower/{images,buffers,finalize}.rs`](../../crates/engine-render-core/src/rdg/lower/finalize.rs)、[`systems.rs`](../../crates/engine-render-core/src/systems.rs)）
+1. **Read→Read 缓存域消除 & `Compute/GraphicsAtomicOverlap`**：同布局只读访问跳过屏障；连续同阶段原子写（`ComputeAtomicOverlap` / `GraphicsAtomicOverlap`）跳过 WAW Flush。
+2. **智能 Split Barrier 门控**：仅对发生真实图像布局迁移且跨度 $\ge 2$ 的同批 RAW 屏障拆分 `SetSplitEvent`/`WaitSplitEvent`；同布局 `General -> General` 保留给 Sync2 全局 `VkMemoryBarrier2` 折叠。
+3. **序言屏障提升 + 共享附件消除 `MergeRenderPasses`**：相邻兼容 `GraphicsSecondary`（如传统索引 `GeometryVisPass1` 与 NDAG 网格着色器 `ClusterVisPass1`）在合并为单个 `vkCmdBeginRendering` 时，自动消除冗余的共享深度/颜色 ROP 附件 WAW 屏障，并将后者不依赖前者的输入缓冲/图像屏障提升至 RenderPass 之前、将前者尾部的 `SetSplitEvent` 下沉至合并后尾部（实测 `MergedRP: 2 (hoisted 2)`）。
+4. **Worker 并行二级录制与 `RdgDebugConfig` 诊断**：非 `--gpu-profile` 模式下将长连续计算/传输段（$\ge 8$ Pass）经 `WorkerPool` 并发录为 `CompiledPassSubmit::ParallelSecondary`（实测并行录制 104–116 Pass / 30–34 二级命令缓冲，叠加 `RecordState` 绑定去重省去 117–126 次冗余绑定）；支持 `--rdg-clobber`（NaN 投毒 35 Pass 零花屏验证）与 `--rdg-extend-lifetimes`。
 
 ### 3.5 `.ndag` 虚拟几何投影误差流送与 `FixupChunk` 无撕裂安装
 

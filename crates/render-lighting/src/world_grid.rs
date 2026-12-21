@@ -20,7 +20,7 @@ impl RenderSystem for WorldLightGrid {
         let fb = env.frame_buffers();
         let cam_bda = fb.camera_buf.device_address;
         let grid = rdg.track_buffer(fb.world_light_grid.handle);
-        rdg.fill_buffer("WorldLightGridReset", grid, 0);
+        rdg.fill_buffer_on_queue("WorldLightGridReset", RdgQueue::AsyncCompute, grid, 0);
         let count = env.snapshot.scene.secondary_lights.len() as u32;
         if count > 0 {
             let pipes = crate::pipelines::LightingPipelines::get(env)?;
@@ -28,7 +28,7 @@ impl RenderSystem for WorldLightGrid {
             let push = [cam_bda, u64::from(count)];
             rdg.add_system(
                 "WorldLightGrid",
-                RdgQueue::Graphics,
+                RdgQueue::AsyncCompute,
                 vec![],
                 vec![
                     (lights, RdgBufferUsage::ComputeStorageRead),
@@ -71,7 +71,7 @@ impl RenderSystem for WorldOccluders {
         let pipes = crate::pipelines::LightingPipelines::get(env)?;
         rdg.add_system(
             "WorldOccluders",
-            RdgQueue::Graphics,
+            RdgQueue::AsyncCompute,
             vec![],
             vec![
                 (instances, RdgBufferUsage::ComputeStorageRead),
@@ -90,7 +90,7 @@ impl RenderSystem for WorldOccluders {
             let scan = [fb.camera_buf.device_address, 0, axis as u64];
             rdg.add_system(
                 name,
-                RdgQueue::Graphics,
+                RdgQueue::AsyncCompute,
                 vec![],
                 vec![(grid, RdgBufferUsage::ComputeStorageReadWrite)],
                 GpuCommand::compute(

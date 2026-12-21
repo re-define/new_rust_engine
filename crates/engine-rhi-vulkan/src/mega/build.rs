@@ -25,6 +25,13 @@ pub(super) struct TopBuild {
 }
 #[derive(Clone)]
 pub struct AccelerationBuild(pub(super) Build);
+
+impl engine_rhi::AccelerationKernel for AccelerationBuild {
+    #[inline]
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
 #[derive(Clone)]
 pub(super) enum Build {
     Clusters(NvBuild),

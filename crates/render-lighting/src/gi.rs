@@ -86,7 +86,7 @@ pub(crate) fn diffuse_guide(
         return Ok(0);
     }
     let t = &env.gpu_scene.targets;
-    let guide = env.compute_buffer(
+    let guide = env.transient_buffer(
         rdg,
         "DiffuseHitGuide",
         u64::from(t.width) * u64::from(t.height) * 4,
@@ -108,8 +108,8 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
     // One contiguous span per tile and a single adaptive allocation head.
     let directory = u64::from(tiles) * 8 + 4;
     let samples =
-        env.compute_buffer(rdg, "GiProbes", slots * lighting_stride::PROBE + directory)?;
-    let brdf = env.compute_buffer(rdg, "GiBrdf", slots * lighting_stride::PROBE_SH)?;
+        env.transient_buffer(rdg, "GiProbes", slots * lighting_stride::PROBE + directory)?;
+    let brdf = env.transient_buffer(rdg, "GiBrdf", slots * lighting_stride::PROBE_SH)?;
     let bytes = 16 + slots * lighting_stride::DIRECTION_TILE;
     // The filtered directional atlas guides the next distribution.
     // Only the pixel history accumulates lighting across frames.
@@ -119,7 +119,7 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
         ["GiAtlasA", "GiAtlasB"],
         bytes,
     )?;
-    let filtered = env.compute_buffer(rdg, "GiFiltered", bytes)?;
+    let filtered = env.transient_buffer(rdg, "GiFiltered", bytes)?;
     let pixels = env.pixel_history(
         rdg,
         engine_render_core::HistorySignal::Indirect,
@@ -127,17 +127,17 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
         16,
     )?;
     // Eight adaptive candidates per tile retire before directional filtering.
-    let scratch = env.compute_buffer(rdg, "GiScratch", bytes)?;
+    let scratch = env.transient_buffer(rdg, "GiScratch", bytes)?;
     let jobs = slots * u64::from(RAYS);
-    let work = env.compute_queue(rdg, "GiRayQueue", 16 + jobs * 4)?;
+    let work = env.transient_queue(rdg, "GiRayQueue", 16 + jobs * 4)?;
     // Only a cache miss with a diffuse receiver can enqueue a second
     // ray. The worst case is one 24-byte job per primary ray.
-    let bounces = env.compute_queue(
+    let bounces = env.transient_queue(
         rdg,
         "GiBounceQueue",
         16 + jobs * lighting_stride::BOUNCE_JOB,
     )?;
-    let rays = env.compute_buffer(rdg, "GiRayLights", jobs * 8)?;
+    let rays = env.transient_buffer(rdg, "GiRayLights", jobs * 8)?;
     bb.insert_custom(GiResources {
         seeds: ScreenProbeSeeds { samples, count },
         brdf,

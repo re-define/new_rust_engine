@@ -1,14 +1,35 @@
-//! Translate one compiled pass while the owning batch command buffer is recording.
+//! Translate compiled RDG passes into Vulkan 1.3 commands with bind-state deduplication
+//! and optional worker-parallel secondary compute command buffer recording.
 use crate::convert::{
     BarrierFoldStats, build_vk_barriers_with_stats, from_vk_cmd, vk_buffer, vk_clear_value, vk_cmd,
     vk_extent3d, vk_image, vk_image_layout, vk_image_view, vk_load_op, vk_pipeline, vk_rect2d,
     vk_store_op,
 };
+use crate::mega::AccelerationBuild;
 use crate::{
     BindlessHeap, VulkanDevice,
     commands::{BarrierPlan, CompiledPassSubmit, DynamicAttachmentDesc},
 };
+use anyhow::Result;
 use ash::vk;
+use engine_rhi::{CommandBufferHandle, PipelineHandle};
+
+/// Per-command-buffer compute bind-state tracker eliminating redundant
+/// `vkCmdBindDescriptorSets` and `vkCmdBindPipeline` calls across consecutive passes.
+#[derive(Default)]
+pub(super) struct RecordState {
+    compute_set_bound: bool,
+    compute_pipeline: PipelineHandle,
+    pub(super) bind_calls_saved: u32,
+}
+
+impl RecordState {
+    #[inline]
+    fn invalidate_compute(&mut self) {
+        self.compute_set_bound = false;
+        self.compute_pipeline = PipelineHandle::null();
+    }
+}
 
 fn attachment(a: &DynamicAttachmentDesc) -> vk::RenderingAttachmentInfo<'static> {
     vk::RenderingAttachmentInfo::default()
@@ -23,19 +44,30 @@ unsafe fn record_compute_bind(
     vk: &ash::Device,
     bindless: &BindlessHeap,
     cmd: vk::CommandBuffer,
-    pipeline: engine_rhi::PipelineHandle,
+    pipeline: PipelineHandle,
     push_constants: &[u8],
+    state: &mut RecordState,
 ) {
     unsafe {
-        vk.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, vk_pipeline(pipeline));
-        vk.cmd_bind_descriptor_sets(
-            cmd,
-            vk::PipelineBindPoint::COMPUTE,
-            bindless.vk_pipeline_layout,
-            0,
-            &[bindless.vk_set],
-            &[],
-        );
+        if state.compute_pipeline != pipeline {
+            vk.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, vk_pipeline(pipeline));
+            state.compute_pipeline = pipeline;
+        } else {
+            state.bind_calls_saved += 1;
+        }
+        if !state.compute_set_bound {
+            vk.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                bindless.vk_pipeline_layout,
+                0,
+                &[bindless.vk_set],
+                &[],
+            );
+            state.compute_set_bound = true;
+        } else {
+            state.bind_calls_saved += 1;
+        }
         if !push_constants.is_empty() {
             vk.cmd_push_constants(
                 cmd,
@@ -48,16 +80,44 @@ unsafe fn record_compute_bind(
     }
 }
 
-/// Returns `(secondary_cmdbufs_executed, barrier_fold_stats)`.
+/// Record a self-contained slice of compute/fill/copy/barrier passes on a worker thread into
+/// a Vulkan Secondary Command Buffer (outside any RenderPass) for `vkCmdExecuteCommands`.
+pub fn record_parallel_secondary_slice(
+    device: &VulkanDevice,
+    bindless: &BindlessHeap,
+    secondary: CommandBufferHandle,
+    passes: &[CompiledPassSubmit],
+) -> Result<(CommandBufferHandle, u32)> {
+    let cmd = vk_cmd(secondary);
+    let inheritance = vk::CommandBufferInheritanceInfo::default();
+    let begin_info = vk::CommandBufferBeginInfo::default()
+        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)
+        .inheritance_info(&inheritance);
+    unsafe {
+        device.device.begin_command_buffer(cmd, &begin_info)?;
+    }
+    let mut state = RecordState::default();
+    for pass in passes {
+        let _ = record_pass(device, bindless, cmd, &[], pass, &mut state);
+    }
+    unsafe {
+        device.device.end_command_buffer(cmd)?;
+    }
+    Ok((secondary, state.bind_calls_saved))
+}
+
+/// Returns `(secondary_cmdbufs_executed, parallel_secondary_cmds, barrier_fold_stats)`.
 pub(super) fn record_pass(
     device: &VulkanDevice,
     bindless: &BindlessHeap,
     cmd: vk::CommandBuffer,
     ev_bank: &[vk::Event],
     pass: &CompiledPassSubmit,
-) -> (u32, BarrierFoldStats) {
+    state: &mut RecordState,
+) -> (u32, u32, BarrierFoldStats) {
     let vk = &device.device;
-    let mut secondary_executed = 0;
+    let mut secondary_executed = 0u32;
+    let mut parallel_secondary = 0u32;
     let mut fold_stats = BarrierFoldStats::default();
     let mut sync = |plan: &BarrierPlan, op| {
         let s = record_sync(&device.device, cmd, plan, op);
@@ -75,9 +135,10 @@ pub(super) fn record_pass(
                 ..
             } => {
                 sync(barriers, BarrierOp::Pipeline);
+                // External kernels (e.g. NGX DLSS) may freely modify compute bind state.
+                state.invalidate_compute();
                 if let Err(err) = dispatch.kernel.record(from_vk_cmd(cmd)) {
                     eprintln!("[RHI] {name} evaluation failed, using spatial resolve: {err:#}");
-                    // A failed provider may already have touched its output.
                     let dependency = [vk::MemoryBarrier2::default()
                         .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                         .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
@@ -96,16 +157,21 @@ pub(super) fn record_pass(
                         cmd,
                         dispatch.fallback_pipeline,
                         &dispatch.fallback_push,
+                        state,
                     );
                     let [x, y, z] = dispatch.groups;
                     vk.cmd_dispatch(cmd, x, y, z);
+                } else {
+                    state.invalidate_compute();
                 }
             }
             CompiledPassSubmit::Acceleration {
                 barriers, build, ..
             } => {
                 sync(barriers, BarrierOp::Pipeline);
-                build.record(device, cmd);
+                if let Some(vk_build) = build.as_any().downcast_ref::<AccelerationBuild>() {
+                    vk_build.record(device, cmd);
+                }
             }
             CompiledPassSubmit::BarrierOnly { barriers, .. } => {
                 sync(barriers, BarrierOp::Pipeline);
@@ -134,7 +200,14 @@ pub(super) fn record_pass(
                 ..
             } => {
                 sync(barriers, BarrierOp::Pipeline);
-                record_compute_bind(vk, bindless, cmd, *pipeline, push_constants);
+                record_compute_bind(
+                    vk,
+                    bindless,
+                    cmd,
+                    *pipeline,
+                    push_constants.as_slice(),
+                    state,
+                );
                 vk.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
             }
             CompiledPassSubmit::ComputeDispatchIndirect {
@@ -146,8 +219,42 @@ pub(super) fn record_pass(
                 ..
             } => {
                 sync(barriers, BarrierOp::Pipeline);
-                record_compute_bind(vk, bindless, cmd, *pipeline, push_constants);
+                record_compute_bind(
+                    vk,
+                    bindless,
+                    cmd,
+                    *pipeline,
+                    push_constants.as_slice(),
+                    state,
+                );
                 vk.cmd_dispatch_indirect(cmd, vk_buffer(*args_buffer), *args_offset);
+            }
+            CompiledPassSubmit::ParallelSecondary {
+                barriers,
+                secondary_cmds,
+                bind_calls_saved,
+                ..
+            } => {
+                sync(barriers, BarrierOp::Pipeline);
+                if !secondary_cmds.is_empty() {
+                    let mut stack_cmds = [vk::CommandBuffer::null(); 16];
+                    if secondary_cmds.len() <= stack_cmds.len() {
+                        for (dst, &src) in stack_cmds.iter_mut().zip(secondary_cmds) {
+                            *dst = vk_cmd(src);
+                        }
+                        vk.cmd_execute_commands(cmd, &stack_cmds[..secondary_cmds.len()]);
+                    } else {
+                        let vk_cmds: Vec<vk::CommandBuffer> =
+                            secondary_cmds.iter().copied().map(vk_cmd).collect();
+                        vk.cmd_execute_commands(cmd, &vk_cmds);
+                    }
+                    let count = secondary_cmds.len() as u32;
+                    secondary_executed += count;
+                    parallel_secondary += count;
+                    // Vulkan spec: secondary command buffers leave primary bind state undefined.
+                    state.invalidate_compute();
+                }
+                state.bind_calls_saved += *bind_calls_saved;
             }
             CompiledPassSubmit::GraphicsSecondary {
                 barriers,
@@ -156,12 +263,24 @@ pub(super) fn record_pass(
                 ..
             } => {
                 sync(barriers, BarrierOp::Pipeline);
-                let colors: Vec<_> = rendering.color_attachments.iter().map(attachment).collect();
+                let mut stack_colors = [vk::RenderingAttachmentInfo::default(); 8];
+                let heap_colors: Vec<vk::RenderingAttachmentInfo<'_>>;
+                let color_slice: &[vk::RenderingAttachmentInfo<'_>] =
+                    if rendering.color_attachments.len() <= stack_colors.len() {
+                        for (dst, src) in stack_colors.iter_mut().zip(&rendering.color_attachments)
+                        {
+                            *dst = attachment(src);
+                        }
+                        &stack_colors[..rendering.color_attachments.len()]
+                    } else {
+                        heap_colors = rendering.color_attachments.iter().map(attachment).collect();
+                        &heap_colors
+                    };
                 let depth_info = rendering.depth_attachment.as_ref().map(attachment);
                 let mut render_info = vk::RenderingInfo::default()
                     .render_area(vk_rect2d(rendering.render_area))
                     .layer_count(1)
-                    .color_attachments(&colors);
+                    .color_attachments(color_slice);
                 if !secondary_cmds.is_empty() {
                     render_info =
                         render_info.flags(vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS);
@@ -171,10 +290,19 @@ pub(super) fn record_pass(
                 }
                 vk.cmd_begin_rendering(cmd, &render_info);
                 if !secondary_cmds.is_empty() {
-                    let vk_cmds: Vec<vk::CommandBuffer> =
-                        secondary_cmds.iter().copied().map(vk_cmd).collect();
-                    vk.cmd_execute_commands(cmd, &vk_cmds);
-                    secondary_executed += vk_cmds.len() as u32;
+                    let mut stack_cmds = [vk::CommandBuffer::null(); 16];
+                    if secondary_cmds.len() <= stack_cmds.len() {
+                        for (dst, &src) in stack_cmds.iter_mut().zip(secondary_cmds) {
+                            *dst = vk_cmd(src);
+                        }
+                        vk.cmd_execute_commands(cmd, &stack_cmds[..secondary_cmds.len()]);
+                    } else {
+                        let vk_cmds: Vec<vk::CommandBuffer> =
+                            secondary_cmds.iter().copied().map(vk_cmd).collect();
+                        vk.cmd_execute_commands(cmd, &vk_cmds);
+                    }
+                    secondary_executed += secondary_cmds.len() as u32;
+                    state.invalidate_compute();
                 }
                 vk.cmd_end_rendering(cmd);
             }
@@ -203,33 +331,65 @@ pub(super) fn record_pass(
                     &region,
                 );
             }
+            CompiledPassSubmit::ClearColorImage {
+                barriers,
+                image,
+                layout,
+                color,
+                base_mip,
+                mip_count,
+                base_layer,
+                layer_count,
+                ..
+            } => {
+                sync(barriers, BarrierOp::Pipeline);
+                let clear = vk::ClearColorValue { float32: *color };
+                let range = [vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: *base_mip,
+                    level_count: *mip_count,
+                    base_array_layer: *base_layer,
+                    layer_count: *layer_count,
+                }];
+                vk.cmd_clear_color_image(
+                    cmd,
+                    vk_image(*image),
+                    vk_image_layout(*layout),
+                    &clear,
+                    &range,
+                );
+            }
             CompiledPassSubmit::FillBuffer {
                 barriers,
                 buffer,
+                offset,
+                size,
                 value,
                 ..
             } => {
                 sync(barriers, BarrierOp::Pipeline);
-                vk.cmd_fill_buffer(cmd, vk_buffer(*buffer), 0, vk::WHOLE_SIZE, *value);
+                vk.cmd_fill_buffer(cmd, vk_buffer(*buffer), *offset, *size, *value);
             }
             CompiledPassSubmit::CopyBuffer {
                 barriers,
                 src,
+                src_offset,
                 dst,
+                dst_offset,
                 size,
                 ..
             } => {
                 sync(barriers, BarrierOp::Pipeline);
                 let reg = [vk::BufferCopy {
-                    src_offset: 0,
-                    dst_offset: 0,
+                    src_offset: *src_offset,
+                    dst_offset: *dst_offset,
                     size: *size,
                 }];
                 vk.cmd_copy_buffer(cmd, vk_buffer(*src), vk_buffer(*dst), &reg);
             }
         }
     }
-    (secondary_executed, fold_stats)
+    (secondary_executed, parallel_secondary, fold_stats)
 }
 
 enum BarrierOp {

@@ -1,4 +1,5 @@
 //! Diagnostics are materialized only for an explicitly requested frame.
+//! Exports full GPU DAG, queue batches, and 2D Transient Heap Gantt bars.
 use super::plan::GpuPlan;
 use super::*;
 use engine_core::system_graph::GraphNode;
@@ -10,6 +11,7 @@ pub struct RenderGraphCapture {
     pub systems: GraphSnapshot,
     pub gpu: GraphSnapshot,
     pub batches: Vec<QueueBatch>,
+    pub transient_gantt: Vec<RdgGanttBar>,
 }
 
 #[derive(Debug, Serialize)]
@@ -37,13 +39,17 @@ impl Capture {
 
 impl GpuSystemGraph {
     pub fn name_buffer(&mut self, handle: BufferHandle, label: &'static str) {
-        if let Some(capture) = &mut self.capture
-            && let Some(&id) = self.buffer_lookup.get(&handle)
-        {
-            capture.buffers.insert(id, label);
+        if let Some(&id) = self.buffer_lookup.get(&handle) {
+            self.buffers[id.0 as usize].label = Some(label);
+            if let Some(capture) = &mut self.capture {
+                capture.buffers.insert(id, label);
+            }
         }
     }
     pub fn name_image(&mut self, id: RdgImageId, label: &'static str) {
+        if let Some(img) = self.images.get_mut(id.0 as usize) {
+            img.label = Some(label);
+        }
         if let Some(capture) = &mut self.capture {
             capture.images.insert(id, label);
         }
@@ -56,6 +62,7 @@ impl GpuSystem {
             GpuCommand::External(_) => "External",
             GpuCommand::Acceleration(_) => "Acceleration",
             GpuCommand::GraphicsSecondary { .. } => "Draw",
+            GpuCommand::Deferred(_) => "Deferred",
             GpuCommand::Dispatch {
                 size, reads_tlas, ..
             } => match (size, reads_tlas) {
@@ -96,29 +103,37 @@ impl GpuSystem {
             _ => {}
         }
         for &a in &self.image_accesses {
-            let (lo, hi) = a.resolved_mip_range(images[a.id.0 as usize].res.mip_levels);
-            for mip in lo..hi {
-                access(
-                    match capture.images.get(&a.id) {
+            let img = &images[a.id.0 as usize];
+            let (lo, hi) = a.resolved_mip_range(img.res.mip_levels);
+            let (llo, lhi) = a.resolved_layer_range(img.res.array_layers);
+            for layer in llo..lhi {
+                for mip in lo..hi {
+                    let key = match capture.images.get(&a.id) {
+                        Some(name) if img.res.array_layers > 1 => {
+                            format!("{name} [I{}:L{layer}:M{mip}]", a.id.0)
+                        }
                         Some(name) => format!("{name} [I{}:{mip}]", a.id.0),
-                        None => format!("Image {} mip {mip}", a.id.0),
-                    },
-                    a.usage.is_write(),
-                    !a.usage.is_write() || a.usage == RdgUsage::ComputeStorageReadWrite,
-                );
+                        None => format!("Image {} L{layer} M{mip}", a.id.0),
+                    };
+                    access(
+                        key,
+                        a.usage.is_write(),
+                        !a.usage.is_write() || a.usage == RdgUsage::ComputeStorageReadWrite,
+                    );
+                }
             }
         }
-        for &(id, usage) in &self.buffer_accesses {
-            let read = !usage.is_write()
+        for br in &self.buffer_accesses {
+            let read = !br.usage.is_write()
                 || !matches!(
-                    usage,
+                    br.usage,
                     RdgBufferUsage::ComputeStorageWrite | RdgBufferUsage::TransferDst
                 );
-            let name = match capture.buffers.get(&id) {
-                Some(name) => format!("{name} [B{}]", id.0),
-                None => format!("Buffer {}", id.0),
+            let name = match capture.buffers.get(&br.id) {
+                Some(name) => format!("{name} [B{}]", br.id.0),
+                None => format!("Buffer {}", br.id.0),
             };
-            access(name, usage.is_write(), read);
+            access(name, br.usage.is_write(), read);
         }
         node
     }
@@ -130,6 +145,7 @@ impl GpuPlan {
         frame_index: u64,
         capture: Capture,
         images: &[ImageStateTrack],
+        gantt: &[RdgGanttBar],
     ) -> RenderGraphCapture {
         let mut gpu = GraphSnapshot::default();
         gpu.nodes.extend(
@@ -191,6 +207,7 @@ impl GpuPlan {
             systems: capture.systems,
             gpu,
             batches,
+            transient_gantt: gantt.to_vec(),
         }
     }
 }
@@ -249,19 +266,11 @@ impl GpuSystemGraph {
             prev_models_buf,
             skins_gpu_buf,
             lights_buf,
-            draw_groups_buf,
-            indirect_main_buf,
-            indirect_pass2_buf,
-            indirect_near_buf,
-            indirect_far_buf,
-            visible_main_buf,
-            visible_pass2_buf,
-            deferred_occ_buf,
-            vsm_frame_buf,
             light_grid_buf,
-            feedback_buf,
-            feedback_readback_buf,
-            dag_indices_buf,
+            world_lights,
+            world_light_grid,
+            world_surface_buf,
+            cluster_args_buf,
             bvh_nodes_a_buf,
             bvh_nodes_b_buf,
             bvh_deferred_buf,
@@ -278,22 +287,24 @@ impl GpuSystemGraph {
             brick_soft_pass1_buf,
             brick_soft_pass2_buf,
             brick_depth_buckets_buf,
-            mat_bin_meta_buf,
-            mat_args_buf,
+            deferred_occ_buf,
+            visible_main_buf,
+            visible_pass2_buf,
+            indirect_main_buf,
+            indirect_pass2_buf,
+            indirect_near_buf,
+            indirect_far_buf,
             vis_frame_buf,
-            world_surface_buf,
+            vsm_frame_buf,
             atmosphere_buf,
-            svt_feedback_buf,
-            svt_feedback_readback_buf,
-            geom_feedback_buf,
-            geom_feedback_readback_buf,
-            geom_page_used_bits_buf,
-            geom_page_used_bits_readback_buf,
-            cluster_args_buf,
-            cluster_args_readback_buf
+            feedback_buf,
+            feedback_readback_buf
         );
-        for (&name, b) in targets.compute_buffers.lock().unwrap().iter() {
-            self.name_buffer(b.handle, name);
+        for (&name, buf) in targets.compute_buffers.lock().unwrap().iter() {
+            self.name_buffer(buf.handle, name);
+        }
+        if let Some(buf) = &targets.readback_visibility {
+            self.name_buffer(buf.handle, "visibility_readback");
         }
     }
 }

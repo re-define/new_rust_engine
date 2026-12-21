@@ -215,11 +215,14 @@ impl SkinnedBatch {
                 RdgQueue::Graphics,
                 vec![],
                 inputs,
-                GpuCommand::Acceleration(self.commands[i].clone()),
+                GpuCommand::acceleration(self.commands[i].clone()),
                 true,
             );
         }
-        if let Some(frame) = rdg.resources_mut() {
+        if let Some(frame) = rdg.resources_mut().and_then(|r| {
+            r.as_any_mut()
+                .downcast_mut::<engine_rhi_vulkan::ResourceFrame>()
+        }) {
             let site =
                 engine_rhi_vulkan::ResourceSite::new("RayScene", "SkinnedClusters", "Graphics");
             frame.device_address(matrices, 1, site, false)?;

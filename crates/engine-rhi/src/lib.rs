@@ -13,9 +13,11 @@ pub mod surface;
 pub mod types;
 
 pub use commands::{
-    BarrierPlan, BufferBarrierDesc, DynamicAttachmentDesc, DynamicRenderingPassDesc,
-    ExternalDispatch, ExternalKernel, ImageBarrierDesc, MAX_SPLIT_BARRIER_EVENTS,
-    MemoryBarrierDesc, RhiQueueKind, StagingCopyCmd, StagingImageCopyCmd, StagingImageRegion,
+    AccelerationKernel, BarrierPlan, BufferBarrierDesc, CompiledPassSubmit, DynamicAttachmentDesc,
+    DynamicRenderingPassDesc, ExternalDispatch, ExternalKernel, ImageBarrierDesc,
+    MAX_SPLIT_BARRIER_EVENTS, MemoryBarrierDesc, ResourceAuditFrame, ResourceSiteDesc,
+    RhiFramePacket, RhiQueueKind, RhiSubmitBatch, StagingCopyCmd, StagingImageCopyCmd,
+    StagingImageRegion,
 };
 pub use encoder::{
     DeviceCapabilities, ExtensionRequest, ImmediateEncoder, NativeDeviceProbe, RayTracingBackend,
@@ -35,6 +37,6 @@ pub use surface::{AcquireStatus, PresentMode, SurfaceColorSpace, SwapchainConfig
 pub use types::{
     AccessFlags, BufferCopy, BufferImageCopy, BufferUsage, ClearColorValue, ClearDepthStencilValue,
     ClearValue, Extent2D, Extent3D, Format, GeometryInstanceFlags, ImageAspect, ImageLayout,
-    ImageUsage, IndexType, LoadOp, MemoryLocation, Offset2D, Offset3D, Rect2D, ShaderStage,
-    StageFlags, StoreOp,
+    ImageUsage, IndexType, LoadOp, MemoryLocation, Offset2D, Offset3D, PushConstants, Rect2D,
+    ShaderStage, StageFlags, StoreOp,
 };

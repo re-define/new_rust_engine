@@ -1,37 +1,36 @@
-//! Dynamic RDG transient image declaration and automatic 1D lifetime-interval heap aliasing.
+//! Backend-agnostic RDG transient lifetime intervals, 1D interval heap packing,
+//! UE-style `PlacedResourceCache` with 16-frame GC latency, and 2D Gantt bar descriptors.
 //!
-//! Replaces hardcoded `RdgTransientHeap_A/B/C/D` groupings and manual `with_target_reuse`
-//! ordering hints with an automatic interval bin-packer driven directly by the compiled
-//! `RenderSystemGraph` producer/consumer order. Any built-in feature or external plugin
-//! can extend target lifetimes or declare new transient images without touching core code.
+//! Zero Vulkan / `engine-rhi-vulkan` dependencies — concrete Vulkan pool binding lives in
+//! `gpu_scene::transient_pools`.
 
-use crate::blackboard::RenderImageResource;
 use crate::rdg::RdgAliasRegion;
-use anyhow::Result;
-use engine_rhi::{Format, ImageLayout, ImageUsage, ImageViewHandle};
-use engine_rhi_vulkan::{
-    BindlessHeap, DeferredDeletionQueue, GpuImage, TransientImage, VulkanDevice, align_up_u64,
-};
-use std::collections::HashMap;
-use std::sync::Arc;
+use engine_rhi::{BufferUsage, Format, ImageUsage};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
-/// Queue usage bitmask for dual-pipe (`Graphics` + `AsyncCompute`) transient aliasing safety.
+/// Queue usage bitmask for multi-pipe (`Graphics` + `AsyncCompute` + `Transfer`) aliasing safety.
 pub const QUEUE_MASK_GRAPHICS: u8 = 1 << 0;
 pub const QUEUE_MASK_ASYNC_COMPUTE: u8 = 1 << 1;
+pub const QUEUE_MASK_TRANSFER: u8 = 1 << 2;
 
-/// Inclusive system-order lifetime interval of a transient resource, extended with dual-pipe
-/// `(graphics, async_compute)` queue intervals so cross-queue overlap never aliases unsafely.
-///
-/// If `external_output` is true, the image must remain intact until end-of-frame
-/// (present/readback), so its effective end is unbounded (`usize::MAX`): earlier
-/// finished targets may still alias with it, while no later target may overwrite it.
+/// Align `val` upward to the next multiple of `align` (backend-agnostic helper).
+#[inline]
+pub const fn align_up_u64(val: u64, align: u64) -> u64 {
+    let a = if align == 0 { 1 } else { align };
+    val.div_ceil(a) * a
+}
+
+/// Inclusive pass/system-order lifetime interval of a transient resource, extended with
+/// dual-pipe `(graphics, async_compute)` queue intervals so cross-queue overlap never aliases unsafely.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransientInterval {
     pub first_use: usize,
     pub last_use: usize,
     pub external_output: bool,
     pub queue_mask: u8,
-    /// Optional inclusive `(first_async, last_async)` execution window on the AsyncCompute pipe.
+    /// Optional inclusive `(first_async, last_async)` execution window on AsyncCompute / Transfer.
     pub async_range: Option<(usize, usize)>,
 }
 
@@ -77,6 +76,36 @@ impl TransientInterval {
             None => (async_first, async_last),
         });
         self
+    }
+
+    /// Merge another interval into the conservative union covering both.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        let first_use = if self.first_use < other.first_use {
+            self.first_use
+        } else {
+            other.first_use
+        };
+        let last_use = if self.last_use > other.last_use {
+            self.last_use
+        } else {
+            other.last_use
+        };
+        let async_range = match (self.async_range, other.async_range) {
+            (Some((a0, a1)), Some((b0, b1))) => {
+                Some((if a0 < b0 { a0 } else { b0 }, if a1 > b1 { a1 } else { b1 }))
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        Self {
+            first_use,
+            last_use,
+            external_output: self.external_output || other.external_output,
+            queue_mask: self.queue_mask | other.queue_mask,
+            async_range,
+        }
     }
 
     #[inline]
@@ -201,35 +230,99 @@ impl TransientImageDesc {
     }
 }
 
-/// Computed logical lifetimes for all products in a compiled `RenderSystemGraph`,
-/// plus any custom plugin-declared transient images.
+/// Declarative specification of a single-frame transient GPU buffer managed by `TransientBufferPool`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TransientBufferDesc {
+    pub name: &'static str,
+    pub size: u64,
+    pub usage: BufferUsage,
+}
+
+/// Computed logical & Pass-level lifetimes for transient images/buffers in a compiled render graph.
 #[derive(Clone, Debug, Default)]
 pub struct TransientLifetimePlan {
     pub topology_hash: u64,
     pub product_intervals: HashMap<&'static str, (usize, usize)>,
+    /// Products touched by AsyncCompute systems so dual-pipe intervals protect concurrent execution.
+    pub async_products: HashSet<&'static str>,
+    /// Optional Pass-level exact intervals refined from the compiled `GpuPlan`.
+    pub pass_image_intervals: HashMap<&'static str, TransientInterval>,
     pub custom_images: Vec<TransientImageDesc>,
+    /// When true (`--rdg-extend-lifetimes`), forces every transient interval to `[0, usize::MAX]`.
+    pub extend_lifetimes: bool,
 }
 
 impl TransientLifetimePlan {
+    /// Compute the lifetime interval for a named transient image.
+    /// Prefers exact Pass-level intervals when available (unless `extend_lifetimes` is set),
+    /// otherwise falls back to the conservative union of system-level `products` (with dual-pipe
+    /// AsyncCompute widening when any product is touched by AsyncCompute).
+    pub fn interval_for_image(
+        &self,
+        name: &'static str,
+        products: &[&'static str],
+        external_output: bool,
+    ) -> Option<TransientInterval> {
+        if self.extend_lifetimes {
+            return Some(TransientInterval::new(0, usize::MAX, true));
+        }
+        if let Some(&pass_iv) = self.pass_image_intervals.get(name) {
+            return Some(TransientInterval {
+                external_output: pass_iv.external_output || external_output,
+                ..pass_iv
+            });
+        }
+        self.interval_for(products, external_output)
+    }
+
     /// Compute the conservative union lifetime across all `products` mapped to an image.
-    /// Returns `None` if no product is referenced by the graph (unused target).
     pub fn interval_for(
         &self,
         products: &[&'static str],
         external_output: bool,
     ) -> Option<TransientInterval> {
+        if self.extend_lifetimes {
+            return Some(TransientInterval::new(0, usize::MAX, true));
+        }
         let mut first = usize::MAX;
         let mut last = 0usize;
         let mut found = false;
+        let mut touches_async = false;
         for &p in products {
             if let Some(&(a, b)) = self.product_intervals.get(p) {
                 first = first.min(a);
                 last = last.max(b);
                 found = true;
+                if self.async_products.contains(p) {
+                    touches_async = true;
+                }
             }
         }
-        found.then_some(TransientInterval::new(first, last, external_output))
+        found.then(|| {
+            let iv = TransientInterval::new(first, last, external_output);
+            if touches_async {
+                iv.with_async_range(first, last)
+            } else {
+                iv
+            }
+        })
     }
+}
+
+/// 2D Transient Memory Aliasing Gantt Bar (`Pass Index` horizontal × `Heap Byte Offset` vertical)
+/// exported to `FrameTimelineHistory`, Studio UI, and `--system-graphs`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RdgGanttBar {
+    pub name: String,
+    pub is_buffer: bool,
+    pub heap_id: u32,
+    pub byte_start: u64,
+    pub byte_end: u64,
+    pub first_use: u32,
+    pub last_use: u32,
+    pub async_start: Option<u32>,
+    pub async_end: Option<u32>,
+    pub external_output: bool,
 }
 
 /// Pure, backend-agnostic input to the 1D interval heap packer.
@@ -275,8 +368,8 @@ impl PackResult {
 
 /// Greedy descending-size first-fit 1D lifetime-interval bin-packer.
 ///
-/// Automatically partitions images into the minimum number of Vulkan-compatible
-/// `memory_type_bits` heaps, then packs every image at the lowest aligned byte offset
+/// Automatically partitions resources into the minimum number of Vulkan-compatible
+/// `memory_type_bits` heaps, then packs every resource at the lowest aligned byte offset
 /// disjoint from all lifetime-conflicting neighbors in its heap.
 pub fn pack_transient_intervals(specs: &[IntervalPackSpec]) -> PackResult {
     struct Bucket {
@@ -314,7 +407,6 @@ pub fn pack_transient_intervals(specs: &[IntervalPackSpec]) -> PackResult {
     let mut physical_bytes = 0u64;
 
     for (heap_idx, bucket) in buckets.iter_mut().enumerate() {
-        // Place largest allocations first to minimize fragmentation; break ties deterministically.
         bucket.indices.sort_unstable_by(|&a, &b| {
             specs[b]
                 .size
@@ -322,13 +414,12 @@ pub fn pack_transient_intervals(specs: &[IntervalPackSpec]) -> PackResult {
                 .then(
                     specs[a]
                         .interval
-                        .first_use
-                        .cmp(&specs[b].interval.first_use),
+                        .effective_first()
+                        .cmp(&specs[b].interval.effective_first()),
                 )
                 .then(a.cmp(&b))
         });
 
-        // Placed items inside this heap: (byte_start, byte_end, interval).
         let mut placed: Vec<(u64, u64, TransientInterval)> =
             Vec::with_capacity(bucket.indices.len());
         let mut heap_end = 0u64;
@@ -339,7 +430,6 @@ pub fn pack_transient_intervals(specs: &[IntervalPackSpec]) -> PackResult {
             let size = spec.size.max(1);
             unaliased_bytes += size;
 
-            // Collect all conflicting placed byte ranges, sorted by byte_start.
             let mut conflicts: Vec<(u64, u64)> = placed
                 .iter()
                 .filter(|(_, _, iv)| iv.conflicts_with(spec.interval))
@@ -347,7 +437,6 @@ pub fn pack_transient_intervals(specs: &[IntervalPackSpec]) -> PackResult {
                 .collect();
             conflicts.sort_unstable_by_key(|&(s, _)| s);
 
-            // First-fit scan across sorted conflict intervals.
             let mut candidate = 0u64;
             for (c_start, c_end) in conflicts {
                 let start = align_up_u64(candidate, align);
@@ -382,206 +471,115 @@ pub fn pack_transient_intervals(specs: &[IntervalPackSpec]) -> PackResult {
     }
 }
 
-/// One allocated transient target inside `TransientTargetPool`.
-pub struct AllocatedTransient {
-    pub name: &'static str,
-    pub image: GpuImage,
-    pub mip_views: Vec<ImageViewHandle>,
-    pub sampled_slot: u32,
-    pub storage_slot: u32,
-    pub mip_sampled_slots: Vec<u32>,
-    pub mip_storage_slots: Vec<u32>,
-    pub region: RdgAliasRegion,
+/// UE `TRHITransientResourceCache`-style Placed Resource hash cache with configurable
+/// garbage-collection latency (default 16 cycles) and hit/miss counters.
+pub struct PlacedResourceCache<K: Eq + Hash, V> {
+    entries: HashMap<K, (V, u64)>,
+    gc_latency: u64,
+    max_entries: usize,
+    pub hits: u32,
+    pub misses: u32,
 }
 
-impl AllocatedTransient {
-    pub fn as_rdg_resource(&self) -> RenderImageResource {
-        let sampled = if !self.mip_sampled_slots.is_empty() {
-            self.mip_sampled_slots[0]
-        } else {
-            self.sampled_slot
-        };
-        let storage = if !self.mip_storage_slots.is_empty() {
-            self.mip_storage_slots[0]
-        } else {
-            self.storage_slot
-        };
-        RenderImageResource {
-            image: self.image.handle,
-            view: self.image.view,
-            format: self.image.format,
-            aspect: self.image.aspect,
-            extent: self.image.extent,
-            mip_levels: self.image.mip_levels,
-            sampled_slot: sampled,
-            storage_slot: storage,
-        }
+impl<K: Eq + Hash, V> Default for PlacedResourceCache<K, V> {
+    fn default() -> Self {
+        Self::new(64, 16)
     }
 }
 
-impl Drop for AllocatedTransient {
-    fn drop(&mut self) {
-        for &view in &self.mip_views {
-            if view != ImageViewHandle::null() {
-                unsafe { self.image.destroy_mip_view(view) };
-            }
+impl<K: Eq + Hash, V> PlacedResourceCache<K, V> {
+    pub fn new(max_entries: usize, gc_latency: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            gc_latency: gc_latency.max(1),
+            max_entries: max_entries.max(1),
+            hits: 0,
+            misses: 0,
         }
     }
-}
 
-/// Dynamically packed pool of aliased transient images for one render extent + graph topology.
-pub struct TransientTargetPool {
-    pub topology_hash: u64,
-    pub items: Vec<AllocatedTransient>,
-    pub physical_bytes: u64,
-    pub unaliased_bytes: u64,
-    pub saved_bytes: u64,
-    pub heap_count: usize,
-}
-
-impl TransientTargetPool {
-    pub fn allocate(
-        device: &Arc<VulkanDevice>,
-        bindless: &BindlessHeap,
-        input_extent: [u32; 2],
-        display_extent: [u32; 2],
-        descs: &[TransientImageDesc],
-        plan: Option<&TransientLifetimePlan>,
-    ) -> Result<Self> {
-        // 1. Create all unbound ALIAS VkImages and query exact Vulkan memory requirements.
-        let mut unbound: Vec<TransientImage<'_>> = Vec::with_capacity(descs.len());
-        let mut specs: Vec<IntervalPackSpec> = Vec::with_capacity(descs.len());
-        let fallback_last = descs.len().max(1);
-        for desc in descs {
-            let ext = desc.extent.resolve(input_extent, display_extent);
-            let mips = desc.resolved_mips(ext);
-            let img =
-                TransientImage::color_2d(device, desc.name, ext, desc.format, desc.usage, mips)?;
-            // If no compiled lifetime plan was supplied (e.g., standalone test), conservatively
-            // mark all images mutually overlapping so aliasing never causes hazards.
-            let interval = plan
-                .and_then(|p| p.interval_for(desc.products, desc.external_output))
-                .unwrap_or(TransientInterval::new(
-                    0,
-                    fallback_last,
-                    desc.external_output,
-                ));
-            specs.push(IntervalPackSpec {
-                size: img.size_bytes(),
-                alignment: img.alignment_bytes(),
-                memory_type_bits: img.memory_type_bits(),
-                interval,
-            });
-            unbound.push(img);
+    /// Acquire a cached placed resource matching `key`, updating its last-used epoch.
+    pub fn acquire(&mut self, key: &K, epoch: u64) -> Option<V> {
+        if let Some((val, _)) = self.entries.remove(key) {
+            self.hits += 1;
+            let _ = epoch;
+            Some(val)
+        } else {
+            self.misses += 1;
+            None
         }
+    }
 
-        // 2. Pack all images automatically via 1D interval bin-packing.
-        let packed = pack_transient_intervals(&specs);
-        let heap_count = packed.heap_sizes.len();
+    /// Return a placed resource to the cache for future reuse.
+    pub fn release(&mut self, key: K, value: V, epoch: u64) {
+        self.entries.insert(key, (value, epoch));
+    }
 
-        // 3. Group unbound TransientImages by heap_id and bind each heap via TransientImage::bind_vec.
-        let mut per_heap: Vec<Vec<(usize, TransientImage<'_>)>> =
-            (0..heap_count).map(|_| Vec::new()).collect();
-        for (idx, img) in unbound.into_iter().enumerate() {
-            let p = packed.placements[idx];
-            per_heap[p.heap_id as usize].push((idx, img.at_offset(p.byte_start)));
-        }
-
-        let mut bound_images: Vec<Option<GpuImage>> = (0..descs.len()).map(|_| None).collect();
-        let mut actual_physical = 0u64;
-        let mut actual_unaliased = 0u64;
-        for (heap_idx, group) in per_heap.into_iter().enumerate() {
-            if group.is_empty() {
-                continue;
-            }
-            let (indices, images): (Vec<usize>, Vec<TransientImage<'_>>) =
-                group.into_iter().unzip();
-            let heap_name = format!("RdgDynamicTransientHeap_{heap_idx}");
-            let (heap, gpu_images) = TransientImage::bind_vec(&heap_name, images)?;
-            actual_physical += heap.size_bytes;
-            actual_unaliased += heap.unaliased_total_bytes;
-            for (idx, gpu_img) in indices.into_iter().zip(gpu_images) {
-                bound_images[idx] = Some(gpu_img);
-            }
-        }
-
-        // 4. Create optional per-mip views and register bindless slots.
-        let ro = ImageLayout::ShaderReadOnlyOptimal;
-        let mut items = Vec::with_capacity(descs.len());
-        for (idx, desc) in descs.iter().enumerate() {
-            let image = bound_images[idx]
-                .take()
-                .expect("every transient image bound");
-            let mut mip_views = Vec::new();
-            let mut mip_sampled_slots = Vec::new();
-            let mut mip_storage_slots = Vec::new();
-            let (sampled_slot, storage_slot) = if desc.per_mip_views {
-                for lvl in 0..image.mip_levels {
-                    let view = image.create_mip_view(lvl).inspect_err(|_| {
-                        for &v in &mip_views {
-                            unsafe { image.destroy_mip_view(v) };
-                        }
-                    })?;
-                    mip_sampled_slots.push(bindless.register_sampled_image(view, ro));
-                    mip_storage_slots.push(bindless.register_storage_image(view));
-                    mip_views.push(view);
-                }
-                (u32::MAX, u32::MAX)
+    /// Evict entries older than `gc_latency` epochs (or oldest entries past `max_entries`),
+    /// returning evicted values so the caller can retire them through the deferred deletion queue.
+    pub fn collect_garbage(&mut self, current_epoch: u64) -> Vec<V> {
+        let mut evicted = Vec::new();
+        let mut keep = HashMap::with_capacity(self.entries.len());
+        for (k, (v, last)) in self.entries.drain() {
+            if current_epoch.saturating_sub(last) > self.gc_latency {
+                evicted.push(v);
             } else {
-                (
-                    bindless.register_sampled_image(image.view, ro),
-                    bindless.register_storage_image(image.view),
-                )
-            };
-            items.push(AllocatedTransient {
-                name: desc.name,
-                image,
-                mip_views,
-                sampled_slot,
-                storage_slot,
-                mip_sampled_slots,
-                mip_storage_slots,
-                region: packed.placements[idx].as_rdg_region(),
-            });
-        }
-
-        Ok(Self {
-            topology_hash: plan.map_or(0, |p| p.topology_hash),
-            items,
-            physical_bytes: actual_physical,
-            unaliased_bytes: actual_unaliased,
-            saved_bytes: actual_unaliased.saturating_sub(actual_physical),
-            heap_count,
-        })
-    }
-
-    #[inline]
-    pub fn get(&self, index: usize) -> &AllocatedTransient {
-        &self.items[index]
-    }
-
-    /// Safely retire this pool's bindless slots and GPU images once `retire_timeline` completes.
-    pub fn retire(
-        self,
-        bindless: &BindlessHeap,
-        deletions: &DeferredDeletionQueue,
-        retire_tl: u64,
-    ) {
-        for item in &self.items {
-            if item.sampled_slot != u32::MAX {
-                bindless.retire_sampled_image(item.sampled_slot, retire_tl);
-            }
-            if item.storage_slot != u32::MAX {
-                bindless.retire_storage_image(item.storage_slot, retire_tl);
-            }
-            for &s in &item.mip_sampled_slots {
-                bindless.retire_sampled_image(s, retire_tl);
-            }
-            for &u in &item.mip_storage_slots {
-                bindless.retire_storage_image(u, retire_tl);
+                keep.insert(k, (v, last));
             }
         }
-        deletions.push(retire_tl, self);
+        self.entries = keep;
+        while self.entries.len() > self.max_entries {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last))| *last)
+                .map(|(k, _)| k as *const K);
+            // Safe bounded eviction by taking minimum epoch key via rebuild.
+            if oldest.is_none() {
+                break;
+            }
+            let min_epoch = self.entries.values().map(|(_, e)| *e).min().unwrap_or(0);
+            let mut removed_one = false;
+            let mut next = HashMap::with_capacity(self.entries.len());
+            for (k, (v, e)) in self.entries.drain() {
+                if !removed_one && e == min_epoch {
+                    evicted.push(v);
+                    removed_one = true;
+                } else {
+                    next.insert(k, (v, e));
+                }
+            }
+            self.entries = next;
+        }
+        evicted
+    }
+
+    /// Immediately evict all cached entries matching `pred` (e.g. when a physical heap is replaced)
+    /// so dead physical heaps are never pinned inside the Placed Resource cache.
+    pub fn evict_where(&mut self, mut pred: impl FnMut(&K) -> bool) -> Vec<V> {
+        let mut evicted = Vec::new();
+        let mut keep = HashMap::with_capacity(self.entries.len());
+        for (k, (v, last)) in self.entries.drain() {
+            if pred(&k) {
+                evicted.push(v);
+            } else {
+                keep.insert(k, (v, last));
+            }
+        }
+        self.entries = keep;
+        evicted
+    }
+
+    pub fn drain_all(&mut self) -> Vec<V> {
+        self.entries.drain().map(|(_, (v, _))| v).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 }
 
@@ -635,7 +633,6 @@ mod tests {
                 memory_type_bits: 0b0010,
                 interval: TransientInterval::new(5, 15, false),
             },
-            // Disjoint from item 0, overlaps item 1 -> can fit into item 0's slot!
             IntervalPackSpec {
                 size: 90_000,
                 alignment: 65536,
@@ -645,9 +642,6 @@ mod tests {
         ];
         let res = pack_transient_intervals(&specs);
         assert_eq!(res.heap_sizes.len(), 1);
-        // Item 1 (largest, 200k) placed at [0, 200_000).
-        // Item 0 (100k, overlaps item 1) placed at align_up(200_000, 65536) = 262_144.
-        // Item 2 (90k, overlaps item 1, disjoint from item 0) reuses 262_144!
         assert_eq!(res.placements[1].byte_start, 0);
         assert_eq!(res.placements[0].byte_start, 262_144);
         assert_eq!(res.placements[2].byte_start, 262_144);
@@ -712,21 +706,18 @@ mod tests {
     #[test]
     fn dual_pipe_async_range_blocks_unsafe_overlap_and_allows_post_join_reuse() {
         let specs = [
-            // Graphics use [1, 3], async compute continues reading until pass 8.
             IntervalPackSpec {
                 size: 65536,
                 alignment: 4096,
                 memory_type_bits: 1,
                 interval: TransientInterval::dual_pipe(1, 3, 2, 8, false),
             },
-            // Graphics-only pass [5, 7] overlaps the async compute window [2, 8] -> MUST NOT alias!
             IntervalPackSpec {
                 size: 65536,
                 alignment: 4096,
                 memory_type_bits: 1,
                 interval: TransientInterval::new(5, 7, false),
             },
-            // Post-join pass [9, 12] starts strictly after async join -> safely aliases byte 0!
             IntervalPackSpec {
                 size: 65536,
                 alignment: 4096,
@@ -744,5 +735,19 @@ mod tests {
         assert_eq!(res.placements[2].byte_start, res.placements[0].byte_start);
         assert_eq!(res.physical_bytes, 131_072);
         assert_eq!(res.saved_bytes(), 65_536);
+    }
+
+    #[test]
+    fn placed_resource_cache_reuses_and_gcs_after_latency() {
+        let mut cache = PlacedResourceCache::<u32, &'static str>::new(4, 16);
+        assert_eq!(cache.acquire(&1, 1), None);
+        assert_eq!(cache.misses, 1);
+        cache.release(1, "img_a", 1);
+        assert_eq!(cache.acquire(&1, 2), Some("img_a"));
+        assert_eq!(cache.hits, 1);
+        cache.release(1, "img_a", 2);
+        assert!(cache.collect_garbage(18).is_empty());
+        let evicted = cache.collect_garbage(19);
+        assert_eq!(evicted, vec!["img_a"]);
     }
 }

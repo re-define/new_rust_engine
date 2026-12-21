@@ -1,18 +1,22 @@
-//! Debug-only verification of the actual queue schedule and resource manifest.
+//! Backend-agnostic 3-queue vector-clock verification of the compiled queue schedule
+//! and resource manifest (zero `engine-rhi-vulkan` dependencies).
 use super::{batches::BatchPlan, plan::GpuPlan, *};
 use anyhow::{Result, ensure};
 use engine_core::system_graph::Dependencies;
-use engine_rhi_vulkan::{ResourceFrame, ResourceSite};
 
 fn queue_id(queue: RhiQueueKind) -> usize {
-    usize::from(queue == RhiQueueKind::AsyncCompute)
+    match queue {
+        RhiQueueKind::Graphics => 0,
+        RhiQueueKind::AsyncCompute => 1,
+        RhiQueueKind::Transfer => 2,
+    }
 }
 
-/// Each entry is the last completed submission on each queue (index + 1).
-/// Same-queue order and explicit waits are the only sources of visibility.
+/// Each entry is the last completed submission on each of the 3 hardware queues (index + 1).
+/// Same-queue FIFO order and explicit timeline waits are the only sources of visibility.
 fn verify_waits(batches: &[BatchPlan], deps: &Dependencies, n: usize) -> Result<()> {
-    let mut clocks = Vec::<[usize; 2]>::with_capacity(batches.len());
-    let mut state = [[0usize; 2]; 2];
+    let mut clocks = Vec::<[usize; 3]>::with_capacity(batches.len());
+    let mut state = [[0usize; 3]; 3];
     let mut owners = vec![None; n];
     for (index, batch) in batches.iter().enumerate() {
         let q = queue_id(batch.queue);
@@ -55,38 +59,45 @@ fn verify_waits(batches: &[BatchPlan], deps: &Dependencies, n: usize) -> Result<
 }
 
 impl GpuSystemGraph {
-    pub(crate) fn validate_resources(&mut self, resources: Option<Box<ResourceFrame>>) {
+    pub(crate) fn validate_resources(&mut self, resources: Option<Box<dyn ResourceAuditFrame>>) {
         self.resources = resources;
     }
-    pub fn resources_mut(&mut self) -> Option<&mut ResourceFrame> {
+
+    pub fn resources_mut(&mut self) -> Option<&mut (dyn ResourceAuditFrame + 'static)> {
         self.resources.as_deref_mut()
     }
+
     pub(super) fn manifest(&mut self, plan: &GpuPlan) -> Result<()> {
         let Some(frame) = &mut self.resources else {
             return Ok(());
         };
         verify_waits(&plan.batches, &plan.dependencies, plan.systems.len())?;
         for batch in &plan.batches {
-            let queue = if batch.queue == RhiQueueKind::Graphics {
-                "Graphics"
-            } else {
-                "Compute"
+            let queue = match batch.queue {
+                RhiQueueKind::Graphics => "Graphics",
+                RhiQueueKind::AsyncCompute => "Compute",
+                RhiQueueKind::Transfer => "Transfer",
             };
             for &i in &batch.pass_indices {
                 let sys = &plan.systems[i];
-                let site = ResourceSite::new(sys.group, sys.name, queue);
+                let site = ResourceSiteDesc::new(sys.group, sys.name, queue);
                 for access in &sys.image_accesses {
                     let image = self.images[access.id.0 as usize].res;
-                    frame.image(image.image, site, access.usage.is_write())?;
+                    frame.audit_image(image.image, site, access.usage.is_write())?;
                 }
-                for &(id, usage) in &sys.buffer_accesses {
-                    frame.buffer(self.buffers[id.0 as usize].handle, site, usage.is_write())?;
+                for br in &sys.buffer_accesses {
+                    frame.audit_buffer(
+                        self.buffers[br.id.0 as usize].handle,
+                        site,
+                        br.usage.is_write(),
+                    )?;
                 }
             }
         }
         Ok(())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -140,14 +140,42 @@ impl EngineRuntime {
             .allocations
             .usage(engine_telemetry::MemoryClass::Transient)
             .bytes;
-        self.frame_timeline.update_rdg_metrics(
-            transient_physical,
-            metrics.rdg.transient_heap_saved_bytes,
-            metrics.rdg.executed_passes as u32,
-            metrics.rdg.cross_queue_forks as u32,
-            metrics.rhi.barriers_input,
-            metrics.rhi.barriers_submitted,
-        );
+        let gantt = metrics
+            .rdg
+            .gantt
+            .iter()
+            .map(|b| engine_telemetry::RdgGanttEntry {
+                name: b.name.clone(),
+                is_buffer: b.is_buffer,
+                heap_id: b.heap_id,
+                byte_start: b.byte_start,
+                byte_end: b.byte_end,
+                first_use: b.first_use,
+                last_use: b.last_use,
+                touches_async: b.async_start.is_some(),
+            })
+            .collect();
+        self.frame_timeline
+            .update_rdg_summary(engine_telemetry::RdgTelemetrySummary {
+                transient_physical_bytes: transient_physical,
+                transient_saved_bytes: metrics.rdg.transient_heap_saved_bytes,
+                buffer_transient_physical_bytes: metrics.rdg.transient_buffer_physical_bytes,
+                buffer_transient_saved_bytes: metrics.rdg.transient_buffer_saved_bytes,
+                executed_passes: metrics.rdg.executed_passes as u32,
+                merged_render_passes: metrics.rdg.merged_render_passes as u32,
+                merged_render_passes_hoisted: metrics.rdg.merged_render_passes_hoisted as u32,
+                async_compute_passes: metrics.rdg.async_compute_passes as u32,
+                transfer_passes: metrics.rdg.transfer_passes as u32,
+                cross_queue_forks: metrics.rdg.cross_queue_forks as u32,
+                parallel_recorded_passes: metrics.rdg.parallel_recorded_passes as u32,
+                parallel_secondary_cmds: metrics.rdg.parallel_secondary_cmds as u32,
+                bind_calls_saved: metrics.rhi.bind_calls_saved,
+                placed_cache_hits: metrics.rdg.placed_cache_hits,
+                placed_cache_misses: metrics.rdg.placed_cache_misses,
+                barriers_input: metrics.rhi.barriers_input,
+                barriers_submitted: metrics.rhi.barriers_submitted,
+                gantt,
+            });
         self.environment_controls.hour_of_day = frame.camera.hour_of_day;
         let controls = self.world.resource::<crate::SceneControls>();
         // Refresh the full World Partition grid summary every 4 frames or on chunk transition

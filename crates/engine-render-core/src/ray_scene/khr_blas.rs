@@ -270,7 +270,7 @@ impl FarFieldTlas {
         rdg.add_image_system(
             "RaySceneBuildFarFieldTLAS",
             vec![],
-            GpuCommand::Acceleration(build),
+            GpuCommand::acceleration(build),
             true,
         );
         self.active_address = slot.as_ref().map_or(0, |s| s.address);
@@ -373,7 +373,7 @@ impl RayScene {
             rdg.add_image_system(
                 "RaySceneBuildKhrBLAS",
                 vec![],
-                GpuCommand::Acceleration(build),
+                GpuCommand::acceleration(build),
                 true,
             );
         }
@@ -384,7 +384,10 @@ impl RayScene {
         self.cutouts = if instances.needs_coverage { address } else { 0 };
         self.reads.push(buffer);
         self.reads.extend(self.khr_pool.handles());
-        if let Some(frame) = rdg.resources_mut() {
+        if let Some(frame) = rdg
+            .resources_mut()
+            .and_then(|r| r.as_any_mut().downcast_mut::<ResourceFrame>())
+        {
             let site = ResourceSite::new("RayScene", "KhrBlasPool", "Graphics");
             frame.buffer(buffer, site, false)?;
             self.khr_pool.declare(frame, site)?;
@@ -393,7 +396,7 @@ impl RayScene {
         rdg.add_image_system(
             "RaySceneBuildKhrTLAS",
             vec![],
-            GpuCommand::Acceleration(build),
+            GpuCommand::acceleration(build),
             true,
         );
         self.tlas = slot.top.as_ref().unwrap().address;

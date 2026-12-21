@@ -1,6 +1,11 @@
-//! The render ECS records one GPU system per dispatch, draw, copy or acceleration build.
-//! Systems declare image subresources and buffer access. The compiled plan owns all
-//! ordering, queue assignment and transitions before submission to the RHI.
+//! Backend-agnostic Render Dependency Graph (RDG) compiler.
+//!
+//! Systems declare per-subresource image accesses `(mip, array_layer, aspect)` and
+//! byte-range buffer accesses `(offset, size)`. The compiled plan owns dead-pass culling
+//! (including overwrite truncation & deferred Execute callbacks), multi-wave monotonic
+//! Fork/Join scheduling across `Graphics` / `AsyncCompute` / `Transfer`, transient
+//! image & buffer aliasing barriers, RenderPass merging with Prologue barrier hoisting,
+//! and optional `ClobberResources` debug poisoning — with zero dependency on `engine-rhi-vulkan`.
 
 mod batches;
 mod capture;
@@ -13,25 +18,28 @@ use crate::blackboard::RenderImageResource;
 pub use capture::{QueueBatch, RenderGraphCapture};
 use engine_core::system_graph::GraphSnapshot;
 use engine_rhi::{
-    AccessFlags, BarrierPlan, BufferBarrierDesc, BufferHandle, CommandBufferHandle, DeviceSize,
-    DynamicRenderingPassDesc, ImageBarrierDesc, ImageLayout, LoadOp, MAX_SPLIT_BARRIER_EVENTS,
-    MemoryBarrierDesc, PipelineHandle, REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, RhiQueueKind,
-    StageFlags, StagingCopyCmd, WHOLE_SIZE,
+    AccelerationKernel, AccessFlags, BarrierPlan, BufferBarrierDesc, BufferHandle,
+    CommandBufferHandle, CompiledPassSubmit, DeviceSize, DynamicRenderingPassDesc, ImageAspect,
+    ImageBarrierDesc, ImageLayout, LoadOp, MAX_SPLIT_BARRIER_EVENTS, MemoryBarrierDesc,
+    PipelineHandle, PushConstants, REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS,
+    ResourceAuditFrame, ResourceSiteDesc, RhiFramePacket, RhiQueueKind, RhiSubmitBatch, StageFlags,
+    StagingCopyCmd, WHOLE_SIZE,
 };
-use engine_rhi_vulkan::{CompiledPassSubmit, RhiFramePacket, RhiSubmitBatch};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+pub use transient::{RdgGanttBar, TransientInterval};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RdgImageId(u32);
+pub struct RdgImageId(pub(crate) u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RdgBufferId(u32);
+pub struct RdgBufferId(pub(crate) u32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RdgQueue {
     Graphics,
     AsyncCompute,
+    Transfer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,13 +53,15 @@ pub enum RdgUsage {
     /// Providers can clear or copy the output before compute evaluation.
     ExternalWrite,
     TransferSrc,
+    TransferDst,
 }
 
 impl RdgUsage {
     /// Queue-aware synchronization state: strips graphics-only stages (`FRAGMENT_SHADER`, etc.)
-    /// when executing on a dedicated `AsyncCompute` queue.
+    /// when executing on a dedicated `AsyncCompute` or `Transfer` queue.
     pub fn vk_state_for_queue(self, queue: RhiQueueKind) -> (ImageLayout, StageFlags, AccessFlags) {
         let is_async = queue == RhiQueueKind::AsyncCompute;
+        let is_transfer = queue == RhiQueueKind::Transfer;
         match self {
             Self::ColorAttachmentWrite => (
                 ImageLayout::ColorAttachmentOptimal,
@@ -99,12 +109,26 @@ impl RdgUsage {
             ),
             Self::TransferSrc => (
                 ImageLayout::TransferSrcOptimal,
-                StageFlags::TRANSFER,
+                if is_transfer {
+                    StageFlags::COPY
+                } else {
+                    StageFlags::TRANSFER
+                },
                 AccessFlags::TRANSFER_READ,
+            ),
+            Self::TransferDst => (
+                ImageLayout::TransferDstOptimal,
+                if is_transfer {
+                    StageFlags::COPY
+                } else {
+                    StageFlags::TRANSFER
+                },
+                AccessFlags::TRANSFER_WRITE,
             ),
         }
     }
 
+    #[inline]
     pub fn is_write(self) -> bool {
         matches!(
             self,
@@ -113,6 +137,7 @@ impl RdgUsage {
                 | Self::ComputeStorageWrite
                 | Self::ComputeStorageReadWrite
                 | Self::ExternalWrite
+                | Self::TransferDst
         )
     }
 }
@@ -124,12 +149,15 @@ pub enum RdgBufferUsage {
     ComputeStorageRead,
     ComputeStorageWrite,
     ComputeStorageReadWrite,
-    /// UE 5.7 `BeginUAVOverlap`: commutative atomic / disjoint-slice compute writes that
+    /// UE `BeginUAVOverlap`: commutative atomic / disjoint-slice compute writes that
     /// synchronize with non-overlap writers/readers before & after, while allowing consecutive
-    /// `ComputeAtomicOverlap` dispatches to overlap concurrently on GPU SMs with ZERO WAW flush!
+    /// `ComputeAtomicOverlap` dispatches to overlap concurrently on GPU SMs with ZERO WAW flush.
     ComputeAtomicOverlap,
     GraphicsStorageRead,
     GraphicsStorageReadWrite,
+    /// Commutative fragment-stage atomic writes (e.g. 64-bit `InterlockedMax` visibility buffer)
+    /// allowing adjacent compatible graphics passes to fuse into one dynamic render pass without WAW flush.
+    GraphicsAtomicOverlap,
     AllShaderStorageRead,
     IndirectArgsRead,
     IndirectAndComputeRead,
@@ -142,6 +170,7 @@ pub enum RdgBufferUsage {
 impl RdgBufferUsage {
     pub fn vk_state_for_queue(self, queue: RhiQueueKind) -> (StageFlags, AccessFlags) {
         let is_async = queue == RhiQueueKind::AsyncCompute;
+        let is_transfer = queue == RhiQueueKind::Transfer;
         let gfx_stages =
             StageFlags::VERTEX_SHADER | StageFlags::MESH_SHADER | StageFlags::FRAGMENT_SHADER;
         match self {
@@ -168,7 +197,7 @@ impl RdgBufferUsage {
                 },
                 AccessFlags::SHADER_STORAGE_READ,
             ),
-            Self::GraphicsStorageReadWrite => (
+            Self::GraphicsStorageReadWrite | Self::GraphicsAtomicOverlap => (
                 if is_async {
                     StageFlags::COMPUTE_SHADER
                 } else {
@@ -206,11 +235,26 @@ impl RdgBufferUsage {
                 },
                 AccessFlags::INDIRECT_COMMAND_READ | AccessFlags::SHADER_STORAGE_READ,
             ),
-            Self::TransferSrc => (StageFlags::TRANSFER, AccessFlags::TRANSFER_READ),
-            Self::TransferDst => (StageFlags::TRANSFER, AccessFlags::TRANSFER_WRITE),
+            Self::TransferSrc => (
+                if is_transfer {
+                    StageFlags::COPY
+                } else {
+                    StageFlags::TRANSFER
+                },
+                AccessFlags::TRANSFER_READ,
+            ),
+            Self::TransferDst => (
+                if is_transfer {
+                    StageFlags::COPY
+                } else {
+                    StageFlags::TRANSFER
+                },
+                AccessFlags::TRANSFER_WRITE,
+            ),
         }
     }
 
+    #[inline]
     pub fn is_write(self) -> bool {
         matches!(
             self,
@@ -219,12 +263,13 @@ impl RdgBufferUsage {
                 | Self::ComputeAtomicOverlap
                 | Self::IndirectAndComputeReadWrite
                 | Self::GraphicsStorageReadWrite
+                | Self::GraphicsAtomicOverlap
                 | Self::TransferDst
         )
     }
 }
 
-/// Subresource-aware image access descriptor (whole image or single mip level).
+/// Full subresource-aware image access descriptor: `(mip_range, layer_range, aspect, overwrite)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RdgImageAccess {
     pub id: RdgImageId,
@@ -232,6 +277,14 @@ pub struct RdgImageAccess {
     pub base_mip: u32,
     /// `0` means all mip levels of the image.
     pub mip_count: u32,
+    pub base_layer: u32,
+    /// `0` means all array layers of the image.
+    pub layer_count: u32,
+    /// Optional explicit aspect override (e.g. `ImageAspect::DEPTH` vs `STENCIL`).
+    pub aspect: Option<ImageAspect>,
+    /// True when this write completely overwrites the addressed subresource without depending
+    /// on prior contents (enables overwrite-truncating Dead-Pass Culling!).
+    pub full_overwrite: bool,
 }
 
 impl RdgImageAccess {
@@ -242,6 +295,10 @@ impl RdgImageAccess {
             usage,
             base_mip: 0,
             mip_count: 0,
+            base_layer: 0,
+            layer_count: 0,
+            aspect: None,
+            full_overwrite: false,
         }
     }
 
@@ -252,17 +309,77 @@ impl RdgImageAccess {
             usage,
             base_mip: mip_level,
             mip_count: 1,
+            base_layer: 0,
+            layer_count: 0,
+            aspect: None,
+            full_overwrite: false,
         }
     }
 
     #[inline]
-    fn resolved_mip_range(self, total_mips: u32) -> (u32, u32) {
+    pub fn layer(id: RdgImageId, base_layer: u32, layer_count: u32, usage: RdgUsage) -> Self {
+        Self {
+            id,
+            usage,
+            base_mip: 0,
+            mip_count: 0,
+            base_layer,
+            layer_count,
+            aspect: None,
+            full_overwrite: false,
+        }
+    }
+
+    #[inline]
+    pub fn subresource(
+        id: RdgImageId,
+        usage: RdgUsage,
+        base_mip: u32,
+        mip_count: u32,
+        base_layer: u32,
+        layer_count: u32,
+    ) -> Self {
+        Self {
+            id,
+            usage,
+            base_mip,
+            mip_count,
+            base_layer,
+            layer_count,
+            aspect: None,
+            full_overwrite: false,
+        }
+    }
+
+    #[inline]
+    pub const fn with_aspect(mut self, aspect: ImageAspect) -> Self {
+        self.aspect = Some(aspect);
+        self
+    }
+
+    #[inline]
+    pub const fn with_overwrite(mut self, overwrite: bool) -> Self {
+        self.full_overwrite = overwrite;
+        self
+    }
+
+    #[inline]
+    pub(crate) fn resolved_mip_range(self, total_mips: u32) -> (u32, u32) {
         let mips = total_mips.max(1);
         if self.mip_count == 0 {
             (0, mips)
         } else {
-            // schedule() validates the declared range before addressing any slot.
             (self.base_mip, self.base_mip + self.mip_count)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resolved_layer_range(self, total_layers: u32) -> (u32, u32) {
+        let layers = total_layers.max(1);
+        if self.layer_count == 0 {
+            (0, layers)
+        } else {
+            (self.base_layer, self.base_layer + self.layer_count)
         }
     }
 }
@@ -274,7 +391,85 @@ impl From<(RdgImageId, RdgUsage)> for RdgImageAccess {
     }
 }
 
-/// Physical transient memory heap byte region for `VK_IMAGE_CREATE_ALIAS_BIT` validation & handoff.
+/// Byte-range-aware buffer access descriptor for fine-grained sub-allocation hazard tracking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RdgBufferRange {
+    pub id: RdgBufferId,
+    pub usage: RdgBufferUsage,
+    pub offset: DeviceSize,
+    /// `WHOLE_SIZE` covers the entire buffer from `offset` to end.
+    pub size: DeviceSize,
+    /// True when this write completely overwrites the addressed range without reading prior bytes.
+    pub full_overwrite: bool,
+}
+
+impl RdgBufferRange {
+    #[inline]
+    pub const fn whole(id: RdgBufferId, usage: RdgBufferUsage) -> Self {
+        Self {
+            id,
+            usage,
+            offset: 0,
+            size: WHOLE_SIZE,
+            full_overwrite: false,
+        }
+    }
+
+    #[inline]
+    pub const fn range(
+        id: RdgBufferId,
+        usage: RdgBufferUsage,
+        offset: DeviceSize,
+        size: DeviceSize,
+    ) -> Self {
+        Self {
+            id,
+            usage,
+            offset,
+            size,
+            full_overwrite: false,
+        }
+    }
+
+    #[inline]
+    pub const fn with_overwrite(mut self, overwrite: bool) -> Self {
+        self.full_overwrite = overwrite;
+        self
+    }
+
+    #[inline]
+    pub const fn is_whole(self) -> bool {
+        self.offset == 0 && self.size == WHOLE_SIZE
+    }
+
+    /// True iff two byte ranges on the same buffer can overlap in memory.
+    #[inline]
+    pub const fn overlaps(self, other: Self) -> bool {
+        if self.size == 0 || other.size == 0 {
+            return false;
+        }
+        let a_end = if self.size == WHOLE_SIZE {
+            u64::MAX
+        } else {
+            self.offset.saturating_add(self.size)
+        };
+        let b_end = if other.size == WHOLE_SIZE {
+            u64::MAX
+        } else {
+            other.offset.saturating_add(other.size)
+        };
+        self.offset < b_end && other.offset < a_end
+    }
+}
+
+impl From<(RdgBufferId, RdgBufferUsage)> for RdgBufferRange {
+    #[inline]
+    fn from((id, usage): (RdgBufferId, RdgBufferUsage)) -> Self {
+        Self::whole(id, usage)
+    }
+}
+
+/// Physical transient memory heap byte region for `VK_IMAGE_CREATE_ALIAS_BIT` / aliased buffer validation & handoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RdgAliasRegion {
     pub heap_id: u32,
@@ -284,10 +479,46 @@ pub struct RdgAliasRegion {
 
 impl RdgAliasRegion {
     #[inline]
-    pub fn overlaps(self, other: Self) -> bool {
+    pub const fn overlaps(self, other: Self) -> bool {
         self.heap_id == other.heap_id
             && self.byte_start < other.byte_end
             && other.byte_start < self.byte_end
+    }
+}
+
+/// Runtime debug and feature gates for the RDG compiler (mirrors UE `r.RDG.*` CVars).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RdgDebugConfig {
+    /// Poison transient/aliased images (`NaN`/1000) and buffers (`0x7FC0_0000`) on first write / handoff.
+    pub clobber_resources: bool,
+    /// Stretch every transient lifetime to the full frame (disables physical aliasing for bug bisection).
+    pub extend_lifetimes: bool,
+    /// Allow `AsyncCompute` multi-wave scheduling when the device exposes a dedicated compute queue.
+    pub enable_async_compute: bool,
+    /// Allow compute-queue inline `RayQuery` (`reads_tlas = true`) passes on `AsyncCompute`.
+    pub enable_compute_ray_query: bool,
+    /// Allow in-graph `RdgQueue::Transfer` DMA batches on the dedicated transfer queue.
+    pub enable_transfer_queue: bool,
+    /// Merge consecutive compatible `GraphicsSecondary` passes (with Prologue barrier hoisting).
+    pub enable_render_pass_merge: bool,
+    /// Promote long-span heavy image RAW transitions into GPU-only `VkEvent` split barriers.
+    pub enable_split_barriers: bool,
+    /// Record self-contained Graphics compute slices concurrently across worker threads.
+    pub enable_parallel_record: bool,
+}
+
+impl Default for RdgDebugConfig {
+    fn default() -> Self {
+        Self {
+            clobber_resources: false,
+            extend_lifetimes: false,
+            enable_async_compute: true,
+            enable_compute_ray_query: true,
+            enable_transfer_queue: true,
+            enable_render_pass_merge: true,
+            enable_split_barriers: true,
+            enable_parallel_record: true,
+        }
     }
 }
 
@@ -319,7 +550,7 @@ impl DispatchSize {
     ) -> GpuCommand {
         GpuCommand::Dispatch {
             pipeline,
-            push_constants: bytemuck::bytes_of(push).to_vec(),
+            push_constants: PushConstants::from_pod(push),
             size: self,
             reads_tlas,
         }
@@ -330,35 +561,49 @@ impl GpuCommand {
     pub fn compute(pipeline: PipelineHandle, push: &impl bytemuck::Pod, groups: [u32; 3]) -> Self {
         DispatchSize::Groups(groups).command(pipeline, push, false)
     }
+
+    pub fn acceleration(build: impl AccelerationKernel + 'static) -> Self {
+        Self::Acceleration(Box::new(build))
+    }
+
+    pub fn deferred(build: impl FnOnce() -> GpuCommand + Send + 'static) -> Self {
+        Self::Deferred(Box::new(build))
+    }
 }
 
 pub enum GpuCommand {
     /// Opaque vendor work, always on a graphics primary. Inputs and outputs
     /// participate in normal scheduling, layout transitions, and validation.
     External(engine_rhi::ExternalDispatch),
-    Acceleration(engine_rhi_vulkan::mega::AccelerationBuild),
+    Acceleration(Box<dyn AccelerationKernel>),
     GraphicsSecondary {
         rendering: DynamicRenderingPassDesc,
         secondary_cmds: Vec<CommandBufferHandle>,
     },
     Dispatch {
         pipeline: PipelineHandle,
-        push_constants: Vec<u8>,
+        push_constants: PushConstants,
         size: DispatchSize,
-        /// Inline queries depend on the TLAS build and stay on graphics.
+        /// Inline queries depend on the TLAS build; runs on AsyncCompute when supported.
         reads_tlas: bool,
     },
+    /// Setup/Execute separation: closure is evaluated ONLY if this pass survives Dead-Pass Culling!
+    Deferred(Box<dyn FnOnce() -> GpuCommand + Send>),
     CopyImageToBuffer {
         src_image: RdgImageId,
         dst_buffer: RdgBufferId,
     },
     FillBuffer {
         buffer: RdgBufferId,
+        offset: DeviceSize,
+        size: DeviceSize,
         value: u32,
     },
     CopyBuffer {
         src: RdgBufferId,
+        src_offset: DeviceSize,
         dst: RdgBufferId,
+        dst_offset: DeviceSize,
         size: DeviceSize,
     },
 }
@@ -367,7 +612,7 @@ struct GpuSystem {
     group: &'static str,
     name: &'static str,
     image_accesses: Vec<RdgImageAccess>,
-    buffer_accesses: Vec<(RdgBufferId, RdgBufferUsage)>,
+    buffer_accesses: Vec<RdgBufferRange>,
     kind: GpuCommand,
     queue: RdgQueue,
     pinned: bool,
@@ -389,13 +634,33 @@ struct SubresourceTrack {
 
 struct ImageStateTrack {
     res: RenderImageResource,
-    mips: Vec<SubresourceTrack>,
+    /// Indexed as `layer * mips + mip` (length = `array_layers.max(1) * mip_levels.max(1)`).
+    subresources: Vec<SubresourceTrack>,
     alias: Option<RdgAliasRegion>,
+    label: Option<&'static str>,
+}
+
+impl ImageStateTrack {
+    #[inline]
+    fn mip_count(&self) -> usize {
+        self.res.mip_levels.max(1) as usize
+    }
+
+    #[inline]
+    fn layer_count(&self) -> usize {
+        self.res.array_layers.max(1) as usize
+    }
+
+    #[inline]
+    fn sub_index(&self, layer: u32, mip: u32) -> usize {
+        (layer as usize) * self.mip_count() + (mip as usize)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct BufferStateTrack {
-    handle: BufferHandle,
+struct BufferSubrangeTrack {
+    offset: DeviceSize,
+    size: DeviceSize,
     stage: StageFlags,
     access: AccessFlags,
     visible_stages: StageFlags,
@@ -408,12 +673,31 @@ struct BufferStateTrack {
     last_queue: RhiQueueKind,
 }
 
+struct BufferStateTrack {
+    handle: BufferHandle,
+    alias: Option<RdgAliasRegion>,
+    label: Option<&'static str>,
+    /// Whole-buffer state (fast path when no partial subranges are used).
+    whole: BufferSubrangeTrack,
+    /// Disjoint subrange states populated on demand when partial byte ranges are declared.
+    subranges: Vec<BufferSubrangeTrack>,
+}
+
+/// Exact Pass-level resource lifetimes observed after compiling a frame's RDG.
+/// Fed back into `TransientTargetPool` and `TransientBufferPool` for Pass-granularity aliasing!
+#[derive(Clone, Debug, Default)]
+pub struct ObservedPassLifetimes {
+    pub image_intervals: HashMap<&'static str, TransientInterval>,
+    pub buffer_intervals: HashMap<&'static str, TransientInterval>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RdgCompileReport {
     pub graph: Option<Arc<RenderGraphCapture>>,
     pub total_declared_passes: usize,
     pub executed_passes: usize,
     pub culled_dead_passes: usize,
+    pub deferred_passes_skipped: usize,
     pub generated_barriers: usize,
     pub generated_image_barriers: usize,
     pub generated_buffer_barriers: usize,
@@ -421,16 +705,30 @@ pub struct RdgCompileReport {
     pub merged_read_barriers_saved: usize,
     pub split_barrier_events: usize,
     pub merged_render_passes: usize,
+    pub merged_render_passes_hoisted: usize,
     pub async_compute_passes: usize,
+    pub transfer_passes: usize,
     pub cross_queue_forks: usize,
     pub cross_queue_joins: usize,
     pub submit_batches: usize,
+    pub parallel_recorded_passes: usize,
+    pub parallel_secondary_cmds: usize,
+    pub clobber_passes_injected: usize,
     pub transient_heap_saved_bytes: u64,
+    pub transient_image_physical_bytes: u64,
+    pub transient_image_saved_bytes: u64,
+    pub transient_buffer_physical_bytes: u64,
+    pub transient_buffer_saved_bytes: u64,
+    pub placed_cache_hits: u32,
+    pub placed_cache_misses: u32,
+    pub gantt: Vec<RdgGanttBar>,
+    pub observed_lifetimes: ObservedPassLifetimes,
 }
 
 pub struct GpuSystemGraph {
-    resources: Option<Box<engine_rhi_vulkan::ResourceFrame>>,
+    resources: Option<Box<dyn ResourceAuditFrame>>,
     group: &'static str,
+    group_ordinals: HashMap<&'static str, usize>,
     capture: Option<capture::Capture>,
     images: Vec<ImageStateTrack>,
     buffers: Vec<BufferStateTrack>,
@@ -439,9 +737,14 @@ pub struct GpuSystemGraph {
     external_outputs: HashSet<RdgImageId>,
     external_final_usages: Vec<(RdgImageId, RdgUsage)>,
     external_buffer_outputs: HashSet<RdgBufferId>,
-    enable_async_compute: bool,
-    enable_split_barriers: bool,
-    transient_saved_bytes: u64,
+    debug: RdgDebugConfig,
+    transient_image_physical_bytes: u64,
+    transient_image_saved_bytes: u64,
+    transient_buffer_physical_bytes: u64,
+    transient_buffer_saved_bytes: u64,
+    placed_cache_hits: u32,
+    placed_cache_misses: u32,
+    gantt_bars: Vec<RdgGanttBar>,
 }
 
 impl Default for GpuSystemGraph {
@@ -455,6 +758,7 @@ impl GpuSystemGraph {
         Self {
             resources: None,
             group: "Unassigned",
+            group_ordinals: HashMap::new(),
             capture: None,
             images: Vec::new(),
             buffers: Vec::new(),
@@ -463,9 +767,17 @@ impl GpuSystemGraph {
             external_outputs: HashSet::new(),
             external_final_usages: Vec::new(),
             external_buffer_outputs: HashSet::new(),
-            enable_async_compute: false,
-            enable_split_barriers: true,
-            transient_saved_bytes: 0,
+            debug: RdgDebugConfig {
+                enable_async_compute: false,
+                ..RdgDebugConfig::default()
+            },
+            transient_image_physical_bytes: 0,
+            transient_image_saved_bytes: 0,
+            transient_buffer_physical_bytes: 0,
+            transient_buffer_saved_bytes: 0,
+            placed_cache_hits: 0,
+            placed_cache_misses: 0,
+            gantt_bars: Vec::new(),
         }
     }
 
@@ -474,20 +786,73 @@ impl GpuSystemGraph {
         self.group = name;
     }
 
+    /// Supply the stable logical system order from `RenderSystemGraph::plan` so observed
+    /// transient resource lifetimes stay invariant to variable-length prefix passes (e.g. RayScene).
+    pub fn set_group_order(&mut self, order: impl IntoIterator<Item = &'static str>) {
+        self.group_ordinals.clear();
+        for (idx, name) in order.into_iter().enumerate() {
+            self.group_ordinals.insert(name, idx);
+        }
+    }
+
     pub fn capture(&mut self, graph: GraphSnapshot) {
         self.capture = Some(capture::Capture::new(graph));
     }
 
+    pub fn set_debug_config(&mut self, debug: RdgDebugConfig) {
+        self.debug = debug;
+    }
+
+    pub fn debug_config(&self) -> RdgDebugConfig {
+        self.debug
+    }
+
     pub fn set_async_compute_enabled(&mut self, enabled: bool) {
-        self.enable_async_compute = enabled;
+        self.debug.enable_async_compute = enabled;
+    }
+
+    pub fn set_compute_ray_query_enabled(&mut self, enabled: bool) {
+        self.debug.enable_compute_ray_query = enabled;
+    }
+
+    pub fn set_transfer_queue_enabled(&mut self, enabled: bool) {
+        self.debug.enable_transfer_queue = enabled;
     }
 
     pub fn set_split_barriers_enabled(&mut self, enabled: bool) {
-        self.enable_split_barriers = enabled;
+        self.debug.enable_split_barriers = enabled;
+    }
+
+    pub fn set_render_pass_merge_enabled(&mut self, enabled: bool) {
+        self.debug.enable_render_pass_merge = enabled;
+    }
+
+    pub fn set_clobber_resources(&mut self, enabled: bool) {
+        self.debug.clobber_resources = enabled;
     }
 
     pub fn set_transient_saved_bytes(&mut self, saved_bytes: u64) {
-        self.transient_saved_bytes = saved_bytes;
+        self.transient_image_saved_bytes = saved_bytes;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_transient_telemetry(
+        &mut self,
+        img_physical: u64,
+        img_saved: u64,
+        buf_physical: u64,
+        buf_saved: u64,
+        cache_hits: u32,
+        cache_misses: u32,
+        gantt: Vec<RdgGanttBar>,
+    ) {
+        self.transient_image_physical_bytes = img_physical;
+        self.transient_image_saved_bytes = img_saved;
+        self.transient_buffer_physical_bytes = buf_physical;
+        self.transient_buffer_saved_bytes = buf_saved;
+        self.placed_cache_hits = cache_hits;
+        self.placed_cache_misses = cache_misses;
+        self.gantt_bars = gantt;
     }
 
     pub fn register_image(
@@ -526,6 +891,7 @@ impl GpuSystemGraph {
         }
         let id = RdgImageId(self.images.len() as u32);
         let mips = res.mip_levels.max(1) as usize;
+        let layers = res.array_layers.max(1) as usize;
         let init_sub = SubresourceTrack {
             layout: initial_layout,
             stage: StageFlags::TOP_OF_PIPE,
@@ -539,25 +905,22 @@ impl GpuSystemGraph {
             last_queue: RhiQueueKind::Graphics,
         };
         self.images.push(ImageStateTrack {
-            res,
-            mips: vec![init_sub; mips],
+            res: RenderImageResource {
+                mip_levels: res.mip_levels.max(1),
+                array_layers: res.array_layers.max(1),
+                ..res
+            },
+            subresources: vec![init_sub; mips * layers],
             alias,
+            label: None,
         });
         id
     }
 
-    /// Register (or look up existing) `BufferHandle` as a first-class RDG resource for automatic
-    /// buffer barriers, Dead-Pass Culling, and Async Compute dependency tracking.
-    pub fn track_buffer(&mut self, handle: BufferHandle) -> RdgBufferId {
-        if let Some(&id) = self.buffer_lookup.get(&handle) {
-            return id;
-        }
-        if let Some(frame) = &mut self.resources {
-            frame.import_buffer(handle);
-        }
-        let id = RdgBufferId(self.buffers.len() as u32);
-        self.buffers.push(BufferStateTrack {
-            handle,
+    fn default_buffer_subrange() -> BufferSubrangeTrack {
+        BufferSubrangeTrack {
+            offset: 0,
+            size: WHOLE_SIZE,
             stage: StageFlags::TOP_OF_PIPE,
             access: AccessFlags::NONE,
             visible_stages: StageFlags::NONE,
@@ -568,8 +931,57 @@ impl GpuSystemGraph {
             last_pass_in_batch: None,
             last_batch_idx: None,
             last_queue: RhiQueueKind::Graphics,
+        }
+    }
+
+    /// Register (or look up existing) `BufferHandle` as a first-class RDG resource for automatic
+    /// buffer barriers, Dead-Pass Culling, and multi-queue dependency tracking.
+    pub fn track_buffer(&mut self, handle: BufferHandle) -> RdgBufferId {
+        self.track_buffer_with_alias(handle, None, None)
+    }
+
+    /// Register a transient buffer backed by a shared linear `TransientMemoryHeap`.
+    /// Validates zero lifetime overlap and inserts exact aliasing barriers on physical handoff.
+    pub fn register_aliased_buffer(
+        &mut self,
+        handle: BufferHandle,
+        alias: RdgAliasRegion,
+        label: &'static str,
+    ) -> RdgBufferId {
+        self.track_buffer_with_alias(handle, Some(alias), Some(label))
+    }
+
+    fn track_buffer_with_alias(
+        &mut self,
+        handle: BufferHandle,
+        alias: Option<RdgAliasRegion>,
+        label: Option<&'static str>,
+    ) -> RdgBufferId {
+        if let Some(&id) = self.buffer_lookup.get(&handle) {
+            let b = &mut self.buffers[id.0 as usize];
+            if b.alias.is_none() && alias.is_some() {
+                b.alias = alias;
+            }
+            if b.label.is_none() && label.is_some() {
+                b.label = label;
+            }
+            return id;
+        }
+        if let Some(frame) = &mut self.resources {
+            frame.import_buffer(handle, alias.map(|a| (a.heap_id, a.byte_start..a.byte_end)));
+        }
+        let id = RdgBufferId(self.buffers.len() as u32);
+        self.buffers.push(BufferStateTrack {
+            handle,
+            alias,
+            label,
+            whole: Self::default_buffer_subrange(),
+            subranges: Vec::new(),
         });
         self.buffer_lookup.insert(handle, id);
+        if let Some(lbl) = label {
+            self.name_buffer(handle, lbl);
+        }
         id
     }
 
@@ -581,11 +993,10 @@ impl GpuSystemGraph {
         indirect: bool,
     ) -> RdgBufferId {
         let id = self.track_buffer(handle);
-        let b = &mut self.buffers[id.0 as usize];
+        let b = &mut self.buffers[id.0 as usize].whole;
         b.stage = StageFlags::COMPUTE_SHADER;
         b.access = AccessFlags::SHADER_STORAGE_WRITE;
         if indirect {
-            // A prior frame may still be reading these arguments at DRAW_INDIRECT.
             b.stage |= StageFlags::DRAW_INDIRECT;
             b.access |= AccessFlags::INDIRECT_COMMAND_READ;
         }
@@ -613,15 +1024,13 @@ impl GpuSystemGraph {
         self.external_outputs.insert(id);
     }
 
-    /// Mark an external image output AND declare its required final layout/usage at frame end
-    /// (replaces dummy 0-group compute transition hacks!).
+    /// Mark an external image output AND declare its required final layout/usage at frame end.
     pub fn mark_external_output_with_usage(&mut self, id: RdgImageId, final_usage: RdgUsage) {
         self.external_outputs.insert(id);
         self.external_final_usages.push((id, final_usage));
     }
 
-    /// Mark a GPU buffer as a graph output (e.g. persistent cross-frame VSM/Exposure or host readback mirror)
-    /// so Dead-Pass Culling preserves its producer chain automatically!
+    /// Mark a GPU buffer as a graph output so Dead-Pass Culling preserves its producer chain.
     pub fn mark_external_buffer_output(&mut self, id: RdgBufferId) {
         self.external_buffer_outputs.insert(id);
     }
@@ -646,13 +1055,43 @@ impl GpuSystemGraph {
 
     /// Transfer systems infer all accesses from the typed operands.
     pub fn fill_buffer(&mut self, name: &'static str, buffer: RdgBufferId, value: u32) {
-        self.add_image_system(
+        self.fill_buffer_range(name, RdgQueue::Graphics, buffer, 0, WHOLE_SIZE, value);
+    }
+
+    pub fn fill_buffer_on_queue(
+        &mut self,
+        name: &'static str,
+        queue: RdgQueue,
+        buffer: RdgBufferId,
+        value: u32,
+    ) {
+        self.fill_buffer_range(name, queue, buffer, 0, WHOLE_SIZE, value);
+    }
+
+    pub fn fill_buffer_range(
+        &mut self,
+        name: &'static str,
+        queue: RdgQueue,
+        buffer: RdgBufferId,
+        offset: DeviceSize,
+        size: DeviceSize,
+        value: u32,
+    ) {
+        self.add_system_ranged(
             name,
-            vec![],
-            GpuCommand::FillBuffer { buffer, value },
+            queue,
+            Vec::new(),
+            Vec::new(),
+            GpuCommand::FillBuffer {
+                buffer,
+                offset,
+                size,
+                value,
+            },
             false,
         );
     }
+
     pub fn copy_buffer(
         &mut self,
         name: &'static str,
@@ -660,13 +1099,47 @@ impl GpuSystemGraph {
         dst: RdgBufferId,
         size: u64,
     ) {
-        self.add_image_system(
+        self.copy_buffer_range(name, RdgQueue::Graphics, src, 0, dst, 0, size);
+    }
+
+    pub fn copy_buffer_on_queue(
+        &mut self,
+        name: &'static str,
+        queue: RdgQueue,
+        src: RdgBufferId,
+        dst: RdgBufferId,
+        size: u64,
+    ) {
+        self.copy_buffer_range(name, queue, src, 0, dst, 0, size);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_buffer_range(
+        &mut self,
+        name: &'static str,
+        queue: RdgQueue,
+        src: RdgBufferId,
+        src_offset: DeviceSize,
+        dst: RdgBufferId,
+        dst_offset: DeviceSize,
+        size: DeviceSize,
+    ) {
+        self.add_system_ranged(
             name,
-            vec![],
-            GpuCommand::CopyBuffer { src, dst, size },
+            queue,
+            Vec::new(),
+            Vec::new(),
+            GpuCommand::CopyBuffer {
+                src,
+                src_offset,
+                dst,
+                dst_offset,
+                size,
+            },
             false,
         );
     }
+
     pub fn copy_image_to_buffer(
         &mut self,
         name: &'static str,
@@ -684,42 +1157,91 @@ impl GpuSystemGraph {
         );
     }
 
-    /// Declare one schedulable GPU operation with
-    /// - Target hardware queue (`Graphics` or `AsyncCompute`)
-    /// - Per-mip subresource image accesses (`RdgImageAccess`)
-    /// - First-class GPU buffer accesses (`(RdgBufferId, RdgBufferUsage)`)
+    /// Declare a Setup/Execute deferred pass whose command builder runs ONLY if it survives
+    /// Dead-Pass Culling (zero wasted CPU prep or Secondary CB work on culled passes!).
+    pub fn add_deferred_pass(
+        &mut self,
+        name: &'static str,
+        queue: RdgQueue,
+        image_accesses: Vec<RdgImageAccess>,
+        buffer_accesses: Vec<RdgBufferRange>,
+        pinned: bool,
+        execute: impl FnOnce() -> GpuCommand + Send + 'static,
+    ) {
+        self.add_system_ranged(
+            name,
+            queue,
+            image_accesses,
+            buffer_accesses,
+            GpuCommand::deferred(execute),
+            pinned,
+        );
+    }
+
+    /// Declare one schedulable GPU operation with whole-buffer accesses.
     pub fn add_system(
         &mut self,
         name: &'static str,
         queue: RdgQueue,
+        image_accesses: Vec<RdgImageAccess>,
+        buffer_accesses: Vec<(RdgBufferId, RdgBufferUsage)>,
+        kind: GpuCommand,
+        pinned: bool,
+    ) {
+        let ranged = buffer_accesses
+            .into_iter()
+            .map(RdgBufferRange::from)
+            .collect();
+        self.add_system_ranged(name, queue, image_accesses, ranged, kind, pinned);
+    }
+
+    /// Declare one schedulable GPU operation with full subresource image accesses and
+    /// byte-range buffer accesses.
+    pub fn add_system_ranged(
+        &mut self,
+        name: &'static str,
+        queue: RdgQueue,
         mut image_accesses: Vec<RdgImageAccess>,
-        mut buffer_accesses: Vec<(RdgBufferId, RdgBufferUsage)>,
+        mut buffer_accesses: Vec<RdgBufferRange>,
         kind: GpuCommand,
         pinned: bool,
     ) {
         use RdgBufferUsage::*;
-        // Commands and the dependency compiler use the same operand IDs.
         match kind {
-            GpuCommand::FillBuffer { buffer, .. } => buffer_accesses.push((buffer, TransferDst)),
-            GpuCommand::CopyBuffer { src, dst, .. } => {
-                buffer_accesses.extend([(src, TransferSrc), (dst, TransferDst)]);
+            GpuCommand::FillBuffer {
+                buffer,
+                offset,
+                size,
+                ..
+            } => buffer_accesses.push(
+                RdgBufferRange::range(buffer, TransferDst, offset, size)
+                    .with_overwrite(offset == 0 && size == WHOLE_SIZE),
+            ),
+            GpuCommand::CopyBuffer {
+                src,
+                src_offset,
+                dst,
+                dst_offset,
+                size,
+            } => {
+                buffer_accesses.extend([
+                    RdgBufferRange::range(src, TransferSrc, src_offset, size),
+                    RdgBufferRange::range(dst, TransferDst, dst_offset, size),
+                ]);
             }
             GpuCommand::CopyImageToBuffer {
                 src_image,
                 dst_buffer,
             } => {
                 image_accesses.push(RdgImageAccess::all(src_image, RdgUsage::TransferSrc));
-                buffer_accesses.push((dst_buffer, TransferDst));
+                buffer_accesses.push(RdgBufferRange::whole(dst_buffer, TransferDst));
             }
             GpuCommand::Dispatch {
                 size: DispatchSize::Indirect { args_buffer, .. },
                 ..
             } => {
-                if let Some((_, usage)) = buffer_accesses
-                    .iter_mut()
-                    .find(|(id, _)| *id == args_buffer)
-                {
-                    *usage = match *usage {
+                if let Some(entry) = buffer_accesses.iter_mut().find(|r| r.id == args_buffer) {
+                    entry.usage = match entry.usage {
                         ComputeStorageRead | AllShaderStorageRead => IndirectAndComputeRead,
                         ComputeStorageWrite | ComputeStorageReadWrite | ComputeAtomicOverlap => {
                             IndirectAndComputeReadWrite
@@ -727,7 +1249,7 @@ impl GpuSystemGraph {
                         other => other,
                     };
                 } else {
-                    buffer_accesses.push((args_buffer, IndirectArgsRead));
+                    buffer_accesses.push(RdgBufferRange::whole(args_buffer, IndirectArgsRead));
                 }
             }
             _ => {}
@@ -743,8 +1265,8 @@ impl GpuSystemGraph {
         });
     }
 
-    /// Cull unused systems, place independent workloads on the compute queue
-    /// and lower the remaining systems into synchronized RHI batches.
+    /// Cull unused systems, place independent workloads on AsyncCompute/Transfer queues,
+    /// and lower surviving systems into synchronized backend-agnostic RHI batches.
     pub fn compile(
         mut self,
         frame_index: u64,
@@ -756,10 +1278,9 @@ impl GpuSystemGraph {
                 frame.record_rejection(err);
             }
         })?;
-        let graph = self
-            .capture
-            .take()
-            .map(|systems| Arc::new(plan.describe(frame_index, systems, &self.images)));
+        let graph = self.capture.take().map(|systems| {
+            Arc::new(plan.describe(frame_index, systems, &self.images, &self.gantt_bars))
+        });
         Ok(self.lower(frame_index, transfer_copies, plan, graph))
     }
 }

@@ -36,6 +36,7 @@ fn fixture() -> Result<(EngineRuntime, StudioScene, CelestialFrame)> {
             denoise: DenoiseMode::Off,
             ..Default::default()
         },
+        ..Default::default()
     };
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;

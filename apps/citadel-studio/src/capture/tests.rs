@@ -49,6 +49,7 @@ fn memory_telemetry_tracks_frames_and_readback_without_affecting_residency() -> 
             shadow: ShadowMode::Vsm,
             ..Default::default()
         },
+        ..Default::default()
     };
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;
@@ -187,6 +188,7 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
             denoise: DenoiseMode::Off,
             ..Default::default()
         },
+        ..Default::default()
     };
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;
@@ -273,6 +275,7 @@ fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
             shadow: ShadowMode::Vsm,
             ..Default::default()
         },
+        ..Default::default()
     };
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;
@@ -408,6 +411,7 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
         size: [480, 270],
         npcs: 0,
         render: Default::default(),
+        ..Default::default()
     };
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;
@@ -706,6 +710,7 @@ fn afterlight_climb_streams_tree_blocks_without_growing_the_simulation() -> Resu
             shadow: ShadowMode::Vsm,
             ..Default::default()
         },
+        ..Default::default()
     };
     let (mut engine, mut clock) = packages::load_offscreen(&package, &root.join("assets"), &run)?;
     let train = engine
@@ -839,6 +844,7 @@ fn afterlight_dense_district_exceeds_legacy_visibility_slots() -> Result<()> {
         size: [960, 540],
         npcs: 0,
         render: Default::default(),
+        ..Default::default()
     };
     let (mut engine, mut clock) = packages::load_offscreen(&package, &root.join("assets"), &run)?;
     let cel = clock.publish_daylight(&mut engine.world, None, false, FrameInput::WARMUP);
@@ -882,6 +888,7 @@ fn afterlight_shared_clock_covers_pause_offline_and_single_step() -> Result<()> 
         size: [320, 180],
         npcs: 0,
         render: Default::default(),
+        ..Default::default()
     };
     let (mut engine, mut sky) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;
@@ -974,6 +981,7 @@ fn afterlight_cooked_cells_retire_and_recreate_the_same_street_lights() -> Resul
         size: [480, 270],
         npcs: 0,
         render: Default::default(),
+        ..Default::default()
     };
     {
         let (engine, _) = packages::load_offscreen(&source, &assets, &run)?;

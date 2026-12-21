@@ -176,6 +176,47 @@ impl<'a> RenderContext<'a> {
         self.compute_allocation(rdg, name, bytes, true)
     }
 
+    /// Single-frame scratch GPU buffer backed by `TransientBufferPool` (1D Pass-level aliasing
+    /// on a shared linear `TransientMemoryHeap` + 16-frame Placed Buffer cache).
+    /// Do NOT use for cross-frame persistent histories or caches!
+    pub fn transient_buffer(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        name: &'static str,
+        bytes: u64,
+    ) -> Result<ComputeBuffer> {
+        self.transient_buffer_allocation(rdg, name, bytes, false)
+    }
+
+    /// Single-frame scratch GPU indirect/work queue backed by `TransientBufferPool`.
+    pub fn transient_queue(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        name: &'static str,
+        bytes: u64,
+    ) -> Result<ComputeBuffer> {
+        self.transient_buffer_allocation(rdg, name, bytes, true)
+    }
+
+    fn transient_buffer_allocation(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        name: &'static str,
+        bytes: u64,
+        indirect: bool,
+    ) -> Result<ComputeBuffer> {
+        let mut usage = BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST;
+        if indirect {
+            usage |= BufferUsage::INDIRECT_BUFFER;
+        }
+        self.gpu_scene
+            .targets
+            .transient_buffers
+            .lock()
+            .unwrap()
+            .acquire(&self.gpu_scene.device, rdg, name, bytes, usage)
+    }
+
     fn compute_allocation(
         &self,
         rdg: &mut GpuSystemGraph,

@@ -217,8 +217,44 @@ pub struct FrameTimingSample {
     pub hitch: bool,
 }
 
+/// One resource bar in the 2D RDG Transient Memory Aliasing Gantt timeline.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RdgGanttEntry {
+    pub name: String,
+    pub is_buffer: bool,
+    pub heap_id: u32,
+    pub byte_start: u64,
+    pub byte_end: u64,
+    pub first_use: u32,
+    pub last_use: u32,
+    pub touches_async: bool,
+}
+
+/// Snapshot of compiled RDG & RHI efficiency metrics published per frame to Studio UI.
+#[derive(Clone, Debug, Default)]
+pub struct RdgTelemetrySummary {
+    pub transient_physical_bytes: u64,
+    pub transient_saved_bytes: u64,
+    pub buffer_transient_physical_bytes: u64,
+    pub buffer_transient_saved_bytes: u64,
+    pub executed_passes: u32,
+    pub merged_render_passes: u32,
+    pub merged_render_passes_hoisted: u32,
+    pub async_compute_passes: u32,
+    pub transfer_passes: u32,
+    pub cross_queue_forks: u32,
+    pub parallel_recorded_passes: u32,
+    pub parallel_secondary_cmds: u32,
+    pub bind_calls_saved: u32,
+    pub placed_cache_hits: u32,
+    pub placed_cache_misses: u32,
+    pub barriers_input: u32,
+    pub barriers_submitted: u32,
+    pub gantt: Vec<RdgGanttEntry>,
+}
+
 /// 120-frame rolling performance timeline, hitch detector (`frame_ms > 2x avg`), and
-/// RDG transient memory + Sync2 barrier folding summary published to Studio UI.
+/// RDG transient memory + Sync2 barrier folding + 2D Gantt summary published to Studio UI.
 #[derive(Clone, Debug, Default)]
 pub struct FrameTimelineHistory {
     pub samples: Vec<FrameTimingSample>,
@@ -229,10 +265,22 @@ pub struct FrameTimelineHistory {
     pub latest_hitch: bool,
     pub rdg_transient_physical_bytes: u64,
     pub rdg_transient_saved_bytes: u64,
+    pub rdg_buffer_transient_physical_bytes: u64,
+    pub rdg_buffer_transient_saved_bytes: u64,
     pub rdg_executed_passes: u32,
+    pub rdg_merged_render_passes: u32,
+    pub rdg_merged_render_passes_hoisted: u32,
+    pub rdg_async_compute_passes: u32,
+    pub rdg_transfer_passes: u32,
     pub rdg_cross_queue_forks: u32,
+    pub rdg_parallel_recorded_passes: u32,
+    pub rdg_parallel_secondary_cmds: u32,
+    pub rdg_bind_calls_saved: u32,
+    pub rdg_placed_cache_hits: u32,
+    pub rdg_placed_cache_misses: u32,
     pub rdg_barriers_input: u32,
     pub rdg_barriers_submitted: u32,
+    pub rdg_gantt: Vec<RdgGanttEntry>,
 }
 
 impl FrameTimelineHistory {
@@ -272,6 +320,27 @@ impl FrameTimelineHistory {
         self.rdg_cross_queue_forks = cross_queue_forks;
         self.rdg_barriers_input = barriers_input;
         self.rdg_barriers_submitted = barriers_submitted;
+    }
+
+    pub fn update_rdg_summary(&mut self, s: RdgTelemetrySummary) {
+        self.rdg_transient_physical_bytes = s.transient_physical_bytes;
+        self.rdg_transient_saved_bytes = s.transient_saved_bytes;
+        self.rdg_buffer_transient_physical_bytes = s.buffer_transient_physical_bytes;
+        self.rdg_buffer_transient_saved_bytes = s.buffer_transient_saved_bytes;
+        self.rdg_executed_passes = s.executed_passes;
+        self.rdg_merged_render_passes = s.merged_render_passes;
+        self.rdg_merged_render_passes_hoisted = s.merged_render_passes_hoisted;
+        self.rdg_async_compute_passes = s.async_compute_passes;
+        self.rdg_transfer_passes = s.transfer_passes;
+        self.rdg_cross_queue_forks = s.cross_queue_forks;
+        self.rdg_parallel_recorded_passes = s.parallel_recorded_passes;
+        self.rdg_parallel_secondary_cmds = s.parallel_secondary_cmds;
+        self.rdg_bind_calls_saved = s.bind_calls_saved;
+        self.rdg_placed_cache_hits = s.placed_cache_hits;
+        self.rdg_placed_cache_misses = s.placed_cache_misses;
+        self.rdg_barriers_input = s.barriers_input;
+        self.rdg_barriers_submitted = s.barriers_submitted;
+        self.rdg_gantt = s.gantt;
     }
 
     fn recompute_stats(&mut self) {

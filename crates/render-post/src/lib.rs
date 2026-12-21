@@ -259,7 +259,7 @@ impl RenderSystem for PostStage {
                 if matches!(self, Histogram) {
                     rdg.add_system(
                         "AutoExposureHistogramPass",
-                        RdgQueue::Graphics,
+                        RdgQueue::AsyncCompute,
                         vec![RdgImageAccess::all(hist_next, RdgUsage::ShaderSampledRead)],
                         vec![(exp_buf, RdgBufferUsage::ComputeStorageReadWrite)],
                         GpuCommand::compute(
@@ -272,7 +272,7 @@ impl RenderSystem for PostStage {
                 } else {
                     rdg.add_system(
                         "AutoExposureAdaptPass",
-                        RdgQueue::Graphics,
+                        RdgQueue::AsyncCompute,
                         vec![],
                         vec![(exp_buf, RdgBufferUsage::ComputeStorageReadWrite)],
                         GpuCommand::compute(pipes.auto_exposure_adapt, &exp_pc, [1, 1, 1]),

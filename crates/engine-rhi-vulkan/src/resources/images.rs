@@ -9,14 +9,55 @@ use ash::vk;
 use engine_rhi::{Extent3D, Format, ImageAspect, ImageHandle, ImageUsage, ImageViewHandle};
 use std::{ops::Range, sync::Arc};
 
-/// One device allocation shared by images with compatible memory requirements.
+/// One device allocation shared by images or buffers with compatible memory requirements.
 pub struct TransientMemoryHeap {
-    allocation: DeviceAllocation,
+    pub(crate) allocation: DeviceAllocation,
     pub size_bytes: u64,
     pub unaliased_total_bytes: u64,
+    pub memory_type_bits: u32,
+    pub linear: bool,
 }
 
 impl TransientMemoryHeap {
+    /// Allocate a standalone pooled physical heap that can host multiple Placed images/buffers
+    /// across frames or topology re-packs without reallocating `VkDeviceMemory`.
+    pub fn allocate_raw(
+        device: &Arc<VulkanDevice>,
+        name: &str,
+        size_bytes: u64,
+        alignment: u64,
+        memory_type_bits: u32,
+        linear: bool,
+    ) -> Result<Arc<Self>> {
+        ensure!(
+            memory_type_bits != 0 && size_bytes > 0,
+            "TransientMemoryHeap '{name}' requires non-zero size and memory_type_bits"
+        );
+        let heap_reqs = vk::MemoryRequirements {
+            size: size_bytes,
+            alignment: alignment.max(1),
+            memory_type_bits,
+        };
+        let allocation = device.allocate(
+            MemoryClass::Transient,
+            name,
+            heap_reqs,
+            MemoryLocation::GpuOnly,
+            linear,
+        )?;
+        Ok(Arc::new(Self {
+            allocation,
+            size_bytes,
+            unaliased_total_bytes: size_bytes,
+            memory_type_bits,
+            linear,
+        }))
+    }
+
+    pub fn allocation_id(&self) -> u64 {
+        self.allocation.id
+    }
+
     fn allocate(
         device: &Arc<VulkanDevice>,
         name: &str,
@@ -53,6 +94,8 @@ impl TransientMemoryHeap {
             allocation,
             size_bytes: total_size,
             unaliased_total_bytes: unaliased,
+            memory_type_bits: mem_type_bits,
+            linear: false,
         }))
     }
 }
@@ -437,6 +480,33 @@ impl<'a> TransientImage<'a> {
     ) -> Result<(Arc<TransientMemoryHeap>, Vec<GpuImage>)> {
         let heap = Self::bind_slice(name, &mut targets)?;
         Ok((heap, targets.into_iter().map(|t| t.image).collect()))
+    }
+
+    /// Place and bind this unbound transient image at its configured offset inside an
+    /// existing pooled `TransientMemoryHeap` (UE `FRHITransientHeap` placed resource model).
+    pub fn bind_into_heap(mut self, heap: Arc<TransientMemoryHeap>) -> Result<GpuImage> {
+        let range = self.range();
+        ensure!(
+            range.end <= heap.size_bytes,
+            "TransientImage '{}' range {:?} exceeds heap capacity {}",
+            self.name,
+            range,
+            heap.size_bytes
+        );
+        ensure!(
+            (heap.memory_type_bits & self.requirements.memory_type_bits) != 0,
+            "TransientImage '{}' memory_type_bits {:#x} incompatible with heap {:#x}",
+            self.name,
+            self.requirements.memory_type_bits,
+            heap.memory_type_bits
+        );
+        self.image.bind(
+            self.name,
+            ImageMemory::Shared(heap),
+            range.start,
+            self.requirements.size,
+        )?;
+        Ok(self.image)
     }
 }
 

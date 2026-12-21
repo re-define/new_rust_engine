@@ -240,6 +240,22 @@ flowchart TD
 - `engine-world` 严禁依赖 `engine-mover`；
 - `engine-uaf` 生产依赖严禁依赖 `engine-mover`（仅在 `engine-uaf` 的 `[dev-dependencies]` 中引入 `engine-mover` 与 `engine-physics`，用于端到端攀爬与回滚集成测试 [crates/engine-uaf/tests/traversal.rs](../../crates/engine-uaf/tests/traversal.rs)）。
 
+### 5.3 固定步动作程序 JSON 示例（`mover_actions` + `op: "mover"`）
+
+```json
+{
+  "root":"body",
+  "mover_actions":{
+    "sidestep":{"clip":"strafe-left_41","rate":1.0,"mix":"override"},
+    "assist":{"clip":"walk_41","mix":{"blend":0.5},"drive_facing":true}
+  },
+  "nodes":[
+    {"id":"stride","op":"motion_match"},
+    {"id":"body","op":"mover","input":"stride"}
+  ]
+}
+```
+
 ---
 
 ## 6. 验证命令与测试覆盖

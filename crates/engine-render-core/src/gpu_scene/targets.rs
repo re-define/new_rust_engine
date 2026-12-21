@@ -1,8 +1,7 @@
 //! Screen-sized persistent targets and dynamically interval-packed transient targets.
 use crate::blackboard::{MAX_BLOOM_MIPS, RenderImageResource};
-use crate::rdg::transient::{
-    TransientExtent, TransientImageDesc, TransientLifetimePlan, TransientTargetPool,
-};
+use crate::gpu_scene::transient_pools::{TransientBufferPool, TransientTargetPool};
+use crate::rdg::transient::{TransientExtent, TransientImageDesc, TransientLifetimePlan};
 use anyhow::Result;
 use engine_rhi::{
     AccessFlags, BarrierPlan, BufferUsage, Extent2D, Format, ImageAspect, ImageBarrierDesc,
@@ -213,9 +212,12 @@ pub struct TargetBindlessSlots {
     pub taa_u: [u32; 2],
 }
 
-/// Resolution-dependent persistent images, dynamically packed transient pool, and visibility buffers.
+/// Resolution-dependent persistent images, dynamically packed transient image & buffer pools,
+/// and visibility buffers.
 pub struct FrameRenderTargets {
     pub(crate) compute_buffers: std::sync::Mutex<HashMap<&'static str, GpuBuffer>>,
+    /// Pass-level dynamically aliased single-frame scratch buffers (shared linear `TransientMemoryHeap`).
+    pub(crate) transient_buffers: std::sync::Mutex<TransientBufferPool>,
     pub width: u32,
     pub height: u32,
     pub display_width: u32,
@@ -323,8 +325,8 @@ impl FrameRenderTargets {
         descs
     }
 
-    /// Repack the dynamic transient pool whenever the `RenderSystemGraph` topology
-    /// or custom plugin transient image set changes, safely retiring the old pool.
+    /// Repack the dynamic transient image pool in place whenever the graph topology,
+    /// Pass-level lifetimes, or `--rdg-extend-lifetimes` setting changes (reusing pooled heaps & cache).
     pub(crate) fn ensure_transient_plan(
         &mut self,
         device: &Arc<VulkanDevice>,
@@ -337,17 +339,17 @@ impl FrameRenderTargets {
             return Ok(());
         }
         let descs = Self::all_transient_descs(Some(plan));
-        let fresh = TransientTargetPool::allocate(
+        self.transient.repack(
             device,
             bindless,
+            deletions,
             [self.width, self.height],
             [self.display_width, self.display_height],
             &descs,
             Some(plan),
+            retire_timeline,
         )?;
-        self.transient_vram_saved_bytes = fresh.saved_bytes;
-        let old = std::mem::replace(&mut self.transient, fresh);
-        old.retire(bindless, deletions, retire_timeline);
+        self.transient_vram_saved_bytes = self.transient.saved_bytes;
         Ok(())
     }
 
@@ -519,6 +521,7 @@ impl FrameRenderTargets {
             display_height: display[1],
             guides: crate::reconstruction::GuideImages::allocate(&device, bindless, resolve)?,
             compute_buffers: Default::default(),
+            transient_buffers: Default::default(),
             gbuf_normal,
             depth,
             motion,
@@ -549,6 +552,7 @@ impl FrameRenderTargets {
             aspect: img.aspect,
             extent: img.extent,
             mip_levels: img.mip_levels,
+            array_layers: 1,
             sampled_slot,
             storage_slot,
         }

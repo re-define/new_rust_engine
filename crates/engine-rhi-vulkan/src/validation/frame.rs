@@ -1,8 +1,11 @@
 use super::{Access, ImageInfo, Key, Registry, ResourceValidation};
-use crate::{CompiledPassSubmit, RhiFramePacket};
+use crate::{CompiledPassSubmit, RhiFramePacket, mega::AccelerationBuild};
 use anyhow::{Context, Result, ensure};
 use ash::vk::{self, Handle};
-use engine_rhi::{BufferHandle, DescriptorSetHandle, ImageHandle, ImageLayout, ImageViewHandle};
+use engine_rhi::{
+    BufferHandle, DescriptorSetHandle, ImageHandle, ImageLayout, ImageViewHandle,
+    ResourceAuditFrame, ResourceSiteDesc, WHOLE_SIZE,
+};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -61,22 +64,26 @@ impl ResourceValidation {
         let Some(registry) = &self.0 else {
             return Ok(timeline.fetch_add(1, Ordering::AcqRel) + 1);
         };
-        let mut frame = packet
-            .resources
-            .take()
-            .or_else(|| self.frame(packet.frame_index, DescriptorSetHandle::null()))
-            .unwrap();
-        let result = if Arc::ptr_eq(registry, &frame.registry) && frame.frame == packet.frame_index
-        {
-            frame
-                .inspect_commands(packet)
-                .and_then(|_| frame.commit(timeline))
+        let mut boxed: Box<dyn ResourceAuditFrame> = packet.resources.take().unwrap_or_else(|| {
+            self.frame(packet.frame_index, DescriptorSetHandle::null())
+                .unwrap()
+        });
+        let result = if let Some(frame) = boxed.as_any_mut().downcast_mut::<ResourceFrame>() {
+            if Arc::ptr_eq(registry, &frame.registry) && frame.frame == packet.frame_index {
+                frame
+                    .inspect_commands(packet)
+                    .and_then(|_| frame.commit(timeline))
+            } else {
+                Err(anyhow::anyhow!(
+                    "resource manifest belongs to a different device or frame"
+                ))
+            }
         } else {
             Err(anyhow::anyhow!(
-                "resource manifest belongs to a different device or frame"
+                "resource manifest is not a Vulkan ResourceFrame"
             ))
         };
-        packet.resources = Some(frame);
+        packet.resources = Some(boxed);
         result.inspect_err(|e| registry.lock().unwrap().reject(packet.frame_index, e))
     }
 }
@@ -96,11 +103,56 @@ impl ResourceFrame {
             .with_context(|| format!("image #{id} missing copy layout"))
     }
     pub fn import_buffer(&mut self, buffer: BufferHandle) {
+        self.import_buffer_with_alias(buffer, None);
+    }
+
+    pub fn import_buffer_with_alias(
+        &mut self,
+        buffer: BufferHandle,
+        alias: Option<(u32, Range<u64>)>,
+    ) {
         let k = Key::Buffer(buffer.as_raw());
-        let r = self.registry.lock().unwrap();
-        self.expected
+        let mut r = self.registry.lock().unwrap();
+        let id = *self
+            .expected
             .entry(k)
             .or_insert_with(|| r.current.get(&k).copied().unwrap_or(0));
+        if id == 0 {
+            return;
+        }
+        if let Some((shared_buffer, name, allocation, actual)) = r.live.get(&id).map(|rec| {
+            (
+                rec.shared_buffer,
+                rec.name.clone(),
+                rec.parent.unwrap_or(0),
+                rec.offset..rec.offset + rec.bytes,
+            )
+        }) {
+            if alias.is_none() && shared_buffer {
+                r.fault(format!(
+                    "frame {}: missing alias region for buffer #{id} ({name})",
+                    self.frame
+                ));
+            }
+            if let Some((heap, range)) = alias {
+                if range != actual
+                    || self
+                        .alias_heaps
+                        .get(&heap)
+                        .is_some_and(|&v| v != allocation)
+                    || self
+                        .alias_heaps
+                        .iter()
+                        .any(|(&h, &a)| a == allocation && h != heap)
+                {
+                    let msg = format!(
+                        "{name} #{id}: declared buffer heap {heap} {range:?}, bound allocation {allocation} {actual:?}",
+                    );
+                    r.fault(msg);
+                }
+                self.alias_heaps.insert(heap, allocation);
+            }
+        }
     }
     pub fn import_image(
         &mut self,
@@ -342,10 +394,10 @@ impl ResourceFrame {
             }
         }
         for batch in &packet.batches {
-            let queue = if batch.queue == crate::RhiQueueKind::Graphics {
-                "Graphics"
-            } else {
-                "Compute"
+            let queue = match batch.queue {
+                crate::RhiQueueKind::Graphics => "Graphics",
+                crate::RhiQueueKind::AsyncCompute => "Compute",
+                crate::RhiQueueKind::Transfer => "Transfer",
             };
             let site = |name| ResourceSite::new("RHI", name, queue);
             for pass in &batch.passes {
@@ -357,7 +409,13 @@ impl ResourceFrame {
                             self.touch(Key::View(view.as_raw()), site(name), write)?;
                         }
                     }
-                    Acceleration { name, build, .. } => build.validate(self, site(name))?,
+                    Acceleration { name, build, .. } => {
+                        let vk_build = build
+                            .as_any()
+                            .downcast_ref::<AccelerationBuild>()
+                            .context("expected Vulkan AccelerationBuild")?;
+                        vk_build.validate(self, site(name))?;
+                    }
                     GraphicsSecondary { rendering, .. } => {
                         for a in rendering
                             .color_attachments
@@ -392,18 +450,54 @@ impl ResourceFrame {
                         let bytes = self.image_info(*src_image)?.bytes(0, [0; 3], *extent)?;
                         self.range(Key::Buffer(dst_buffer.as_raw()), 0, bytes, site(name), true)?;
                     }
+                    ClearColorImage { name, image, .. } => {
+                        self.image(*image, site(name), true)?;
+                    }
                     CopyBuffer {
                         name,
                         src,
+                        src_offset,
                         dst,
+                        dst_offset,
                         size,
                         ..
                     } => {
-                        self.range(Key::Buffer(src.as_raw()), 0, *size, site(name), false)?;
-                        self.range(Key::Buffer(dst.as_raw()), 0, *size, site(name), true)?;
+                        self.range(
+                            Key::Buffer(src.as_raw()),
+                            *src_offset,
+                            *size,
+                            site(name),
+                            false,
+                        )?;
+                        self.range(
+                            Key::Buffer(dst.as_raw()),
+                            *dst_offset,
+                            *size,
+                            site(name),
+                            true,
+                        )?;
                     }
-                    FillBuffer { name, buffer, .. } => self.buffer(*buffer, site(name), true)?,
+                    FillBuffer {
+                        name,
+                        buffer,
+                        offset,
+                        size,
+                        ..
+                    } => {
+                        if *offset == 0 && *size == WHOLE_SIZE {
+                            self.buffer(*buffer, site(name), true)?;
+                        } else {
+                            self.range(
+                                Key::Buffer(buffer.as_raw()),
+                                *offset,
+                                *size,
+                                site(name),
+                                true,
+                            )?;
+                        }
+                    }
                     ComputeDispatch { .. }
+                    | ParallelSecondary { .. }
                     | BarrierOnly { .. }
                     | SetSplitEvent { .. }
                     | WaitSplitEvent { .. } => {}
@@ -468,5 +562,68 @@ impl ResourceFrame {
             );
         }
         Ok(())
+    }
+}
+
+impl ResourceAuditFrame for ResourceFrame {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn import_image(
+        &mut self,
+        image: ImageHandle,
+        view: ImageViewHandle,
+        alias: Option<(u32, Range<u64>)>,
+    ) {
+        ResourceFrame::import_image(self, image, view, alias);
+    }
+
+    fn image_slot(&mut self, image: ImageHandle, binding: u32, slot: u32) {
+        ResourceFrame::image_slot(self, image, binding, slot);
+    }
+
+    fn import_buffer(&mut self, buffer: BufferHandle, alias: Option<(u32, Range<u64>)>) {
+        ResourceFrame::import_buffer_with_alias(self, buffer, alias);
+    }
+
+    fn record_rejection(&self, error: &anyhow::Error) {
+        ResourceFrame::record_rejection(self, error);
+    }
+
+    fn audit_image(
+        &mut self,
+        image: ImageHandle,
+        site: ResourceSiteDesc,
+        write: bool,
+    ) -> Result<()> {
+        ResourceFrame::image(
+            self,
+            image,
+            ResourceSite::new(site.system, site.pass, site.queue),
+            write,
+        )
+    }
+
+    fn audit_buffer(
+        &mut self,
+        buffer: BufferHandle,
+        site: ResourceSiteDesc,
+        write: bool,
+    ) -> Result<()> {
+        ResourceFrame::buffer(
+            self,
+            buffer,
+            ResourceSite::new(site.system, site.pass, site.queue),
+            write,
+        )
+    }
+
+    fn before_execute(&self, signal: u64) -> Result<()> {
+        ResourceFrame::before_execute(self, signal)
     }
 }
