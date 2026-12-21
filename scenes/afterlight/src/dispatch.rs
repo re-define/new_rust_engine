@@ -194,5 +194,101 @@ pub(super) fn install(
         }
         builder.add_agent(agent);
     }
+
+    install_dynamic_props(builder, library, paths, count, draw, info)?;
+    Ok(())
+}
+
+/// Spawn grounded `BodyKind::Dynamic` plaza props on static pavement colliders so Rapier async
+/// simulation and narrow-phase `ContactEvent`s run live in Afterlight without obstructing couriers.
+fn install_dynamic_props(
+    builder: &mut SceneBuilder,
+    library: &library::Library,
+    paths: &[Route],
+    count: usize,
+    draw: DrawDistance,
+    info: &mut Inventory,
+) -> Result<()> {
+    let Some(prop) = library
+        .get("Carafes")
+        .or_else(|| library.get("TurnerStool"))
+        .or_else(|| library.get("FlutedTerrazzo"))
+    else {
+        return Ok(());
+    };
+    let anchor = DVec3::new(0.28, 1.43, 22.46);
+    let mut placed = 0usize;
+    for (i, route) in paths.iter().take(count).enumerate() {
+        let a = yup(route.a).as_dvec3();
+        let b = yup(route.b).as_dvec3();
+        let mid = a.lerp(b, 0.5);
+        if mid.distance(anchor) > 72.0 {
+            continue;
+        }
+        let dir = (b - a).normalize_or_zero();
+        let right = DVec3::new(dir.z, 0.0, -dir.x).normalize_or_zero();
+        let side = if placed.is_multiple_of(2) {
+            0.36
+        } else {
+            -0.36
+        };
+        // Place grounded resting props flush on the sidewalk edge so still shots remain cleanly
+        // grounded while Rapier gravity and micro-slip emit live narrow-phase contacts every tick.
+        for tier in 0..2 {
+            let along = 0.42 + 0.16 * tier as f64;
+            let pos = a.lerp(b, along) + right * side + DVec3::Y * 0.19;
+            let yaw = Quat::from_rotation_y((i * 2 + tier) as f32 * 0.85);
+            let mut root = None;
+            for part in &prop.parts {
+                let mut tags = (part.tags & !T::SPATIALLY_LOADED)
+                    | T::PERSISTENT
+                    | T::MOVABLE
+                    | T::PHYSICS_CAPABLE
+                    | T::DYNAMIC_BODY;
+                tags.remove(T::STATIC_COLLIDER);
+                let row = EntitySpawnDesc {
+                    name: format!("AfterlightDynamicProp {placed}_{tier}"),
+                    world_position: pos,
+                    rotation: yaw,
+                    scale: Vec3::splat(0.65),
+                    mesh: part.mesh,
+                    material: part.material,
+                    tags,
+                    bounds_radius: 0.5,
+                    ..Default::default()
+                };
+                info.record(&row, part.triangles);
+                let world = builder.world();
+                let id = world.spawn(row)?;
+                world.insert_component(id, draw);
+                if let Some(parent) = root {
+                    world.attach(id, parent);
+                } else {
+                    root = Some(id);
+                }
+            }
+            if let Some(entity) = root {
+                builder.register_physics_body(PhysicsBodySpawn {
+                    entity,
+                    position: pos,
+                    rotation: yaw,
+                    kind: BodyKind::Dynamic,
+                    shape: ColliderShape::Box {
+                        half_extents: [0.18, 0.18, 0.18],
+                    }
+                    .into(),
+                    mass: 8.5,
+                    friction: 0.58,
+                    restitution: 0.22,
+                    linear_velocity: Vec3::new(0.04, -0.05, 0.04),
+                    angular_velocity: Vec3::new(0.15, 0.10, -0.10),
+                });
+            }
+        }
+        placed += 1;
+        if placed >= 4 {
+            break;
+        }
+    }
     Ok(())
 }

@@ -15,6 +15,7 @@ pub(super) fn run_interactive_studio(
     assets_root: PathBuf,
     run: packages::StudioRun,
 ) -> Result<()> {
+    let ui_options = run.ui;
     let [width, height] = run.size;
     let npcs = run.npcs;
     let (ui_bridge, mut engine_bridge) = create_ui_bridge();
@@ -108,7 +109,7 @@ pub(super) fn run_interactive_studio(
             let _ = engine.flush_gpu();
         })?;
 
-    engine_ui::launch_gpui_studio(ui_bridge, move |vp| {
+    engine_ui::launch_gpui_studio_with_options(ui_bridge, ui_options, move |vp| {
         if let (Some(window), Some(display)) = (vp.raw_window_handle(), vp.raw_display_handle()) {
             let prepared = EngineRuntime::prepare_surface(
                 &surface_cfg,

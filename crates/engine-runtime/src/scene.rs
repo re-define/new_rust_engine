@@ -76,6 +76,10 @@ impl SceneBuilder<'_> {
     pub fn register_physics_body(&mut self, body: PhysicsBodySpawn) {
         self.runtime.register_physics_body(body);
     }
+    /// Install a runtime `engine-procgen` `HiGen` multi-tier procedural scatter layer mounting into `FastGeoPage`s.
+    pub fn install_higen(&mut self, runtime: crate::HiGenRuntime) {
+        self.runtime.install_higen(runtime);
+    }
     /// Register named world tasks with dependencies on engine systems.
     pub fn world_graph(&mut self) -> &mut crate::WorldSystemGraph {
         &mut self.runtime.world_graph

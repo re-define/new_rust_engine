@@ -600,9 +600,43 @@
             0,
             1
           ]
+        },
+        {
+          "input": "properties"
+        },
+        {
+          "input": "orm"
+        },
+        {
+          "channel": [
+            4,
+            0
+          ]
+        },
+        {
+          "constant": [
+            0.90,
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        {
+          "mul": [
+            3,
+            6
+          ]
+        },
+        {
+          "mix": [
+            3,
+            7,
+            5
+          ]
         }
       ],
-      "color": 2
+      "color": 2,
+      "properties": 8
     },
     "parameter": [
       0.91,
@@ -639,9 +673,43 @@
             0,
             1
           ]
+        },
+        {
+          "input": "properties"
+        },
+        {
+          "input": "orm"
+        },
+        {
+          "channel": [
+            4,
+            0
+          ]
+        },
+        {
+          "constant": [
+            0.88,
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        {
+          "mul": [
+            3,
+            6
+          ]
+        },
+        {
+          "mix": [
+            3,
+            7,
+            5
+          ]
         }
       ],
-      "color": 2
+      "color": 2,
+      "properties": 8
     },
     "parameter": [
       1,

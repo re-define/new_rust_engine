@@ -98,7 +98,9 @@ fn main() -> Result<()> {
         npcs,
         hour: args.hour,
         render: args.render,
+        overrides: args.overrides,
         rdg: args.rdg,
+        ui: args.ui,
     };
     let result = match args.mode {
         Mode::Bake => bake::run_bake_dags(&assets, vec![scene]),

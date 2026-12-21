@@ -38,6 +38,7 @@ pub(super) const HELP: &str =
   --flicker-audit <dir>
   --record-video <out.mp4> [--keyframes-dir <dir>] [--fps <rate>] [--seconds <duration>]
     [--stream-report <csv>]               match zero-based video frames to coverage and brightness
+  [--ui-frames <n>] [--ui-tab chunks|controls|environment|gpu|timeline]
 Without a mode the interactive studio opens.";
 
 pub(super) enum Mode {
@@ -71,7 +72,9 @@ pub(super) struct Options {
     pub assets: Option<PathBuf>,
     pub camera: Option<PathBuf>,
     pub render: RenderOptions,
+    pub overrides: crate::packages::EffectOverrides,
     pub rdg: RdgDebugConfig,
+    pub ui: engine_ui::StudioLaunchOptions,
     pub npcs: Option<usize>,
     pub size: [u32; 2],
     pub validation: bool,
@@ -140,7 +143,9 @@ impl Options {
             assets: None,
             camera: None,
             render: Default::default(),
+            overrides: Default::default(),
             rdg: RdgDebugConfig::default(),
+            ui: engine_ui::StudioLaunchOptions::default(),
             npcs: None,
             size: [1280, 720],
             validation: false,
@@ -209,6 +214,7 @@ impl Options {
                         ("overcast", CloudMode::Overcast),
                     ],
                 )?;
+                self.overrides.clouds = Some(r.clouds);
             }
             "--fog" => {
                 r.fog = enum_arg(
@@ -216,6 +222,7 @@ impl Options {
                     flag,
                     &[("scene", FogMode::Scene), ("off", FogMode::Off)],
                 )?;
+                self.overrides.fog = Some(r.fog);
             }
             "--exposure" => {
                 use engine_render_core::CameraExposure;
@@ -397,6 +404,7 @@ impl Options {
                         ("off", ParticleMode::Off),
                     ],
                 )?;
+                self.overrides.particles = Some(r.particles);
             }
             "--pcg" => {
                 r.pcg = enum_arg(
@@ -408,6 +416,7 @@ impl Options {
                         ("off", PcgMode::Off),
                     ],
                 )?;
+                self.overrides.pcg = Some(r.pcg);
             }
             "--scene" => self.scene = Some(value(args, flag)?),
             "--assets" => self.assets = Some(value(args, flag)?),
@@ -422,6 +431,25 @@ impl Options {
             "--rdg-no-parallel" => self.rdg.enable_parallel_record = false,
             "--rdg-no-transfer" => self.rdg.enable_transfer_queue = false,
             "--rdg-no-merge" => self.rdg.enable_render_pass_merge = false,
+            "--ui-frames" => {
+                let n: u64 = value(args, flag)?;
+                ensure!(n > 0, "--ui-frames requires a positive frame count");
+                self.ui.auto_close_after_frames = Some(n);
+            }
+            "--ui-tab" => {
+                use engine_ui::PanelId;
+                self.ui.initial_tab = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("chunks", PanelId::CHUNKS),
+                        ("controls", PanelId::CONTROLS),
+                        ("environment", PanelId::ENVIRONMENT),
+                        ("gpu", PanelId::GPU),
+                        ("timeline", PanelId::TIMELINE),
+                    ],
+                )?;
+            }
             "--resource-report" => {
                 self.validation = true;
                 self.resource_report = Some(value(args, flag)?);
@@ -582,6 +610,12 @@ impl Options {
             !(flags.video_flags || self.keyframes.is_some())
                 || matches!(self.mode, Mode::Record(_)),
             "video options require --record-video"
+        );
+        ensure!(
+            (self.ui.auto_close_after_frames.is_none()
+                && self.ui.initial_tab == engine_ui::PanelId::CHUNKS)
+                || matches!(self.mode, Mode::Interactive),
+            "--ui-frames and --ui-tab require interactive mode"
         );
         if matches!(self.mode, Mode::Record(_)) {
             let Timing { fps, seconds } = self.timing;

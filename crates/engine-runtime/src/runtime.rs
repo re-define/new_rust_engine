@@ -56,6 +56,7 @@ use std::time::Instant;
 /// Top-level 3-Thread + Aux-Thread Engine Orchestrator.
 pub struct EngineRuntime {
     pub world: World,
+    higen: Option<crate::higen::HiGenRuntime>,
     /// Optional player/authority origin for simulation independent of the editor view.
     pub simulation_origin: Option<DVec3>,
     /// Bypass worker scheduling for deterministic offline sampling.
@@ -253,6 +254,7 @@ impl EngineRuntime {
 
         Ok(Self {
             world,
+            higen: None,
             io,
             simulation_origin: None,
             synchronous_streaming: false,
@@ -319,6 +321,17 @@ impl EngineRuntime {
 
     pub fn register_physics_body(&mut self, spawn: PhysicsBodySpawn) {
         self.bodies.register(&mut self.world, spawn);
+    }
+
+    /// Install a runtime `engine-procgen` `HiGen` procedural scatter layer mounting into `FastGeoPage`s.
+    pub fn install_higen(&mut self, runtime: crate::higen::HiGenRuntime) {
+        self.higen = Some(runtime);
+    }
+
+    pub fn higen_stats(&self) -> crate::higen::HiGenRuntimeStats {
+        self.higen
+            .as_ref()
+            .map_or(Default::default(), |h| h.stats())
     }
 
     /// Stable registration order for deterministic outputs. Each id still

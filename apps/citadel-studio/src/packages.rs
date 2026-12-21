@@ -62,13 +62,23 @@ pub fn resolve_scene(root: &Path, arg: &str) -> PathBuf {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct EffectOverrides {
+    pub clouds: Option<engine_render_core::CloudMode>,
+    pub fog: Option<engine_render_core::FogMode>,
+    pub particles: Option<engine_render_core::ParticleMode>,
+    pub pcg: Option<engine_render_core::PcgMode>,
+}
+
 #[derive(Clone, Default)]
 pub struct StudioRun {
     pub size: [u32; 2],
     pub npcs: usize,
     pub hour: Option<f32>,
     pub render: engine_render_core::RenderOptions,
+    pub overrides: EffectOverrides,
     pub rdg: engine_render_core::RdgDebugConfig,
+    pub ui: engine_ui::StudioLaunchOptions,
     pub trace: engine_runtime::Trace,
     pub validation: engine_runtime::ResourceValidation,
 }
@@ -103,6 +113,20 @@ impl StudioRun {
         if let Some(hour) = self.hour {
             engine.hour_override = Some(hour.rem_euclid(24.));
             engine.day_cycle_enabled = false;
+        }
+        // Apply explicit CLI effect overrides on top of scene-authored defaults.
+        let opts = &mut engine.render_config.options;
+        if let Some(clouds) = self.overrides.clouds {
+            opts.clouds = clouds;
+        }
+        if let Some(fog) = self.overrides.fog {
+            opts.fog = fog;
+        }
+        if let Some(particles) = self.overrides.particles {
+            opts.particles = particles;
+        }
+        if let Some(pcg) = self.overrides.pcg {
+            opts.pcg = pcg;
         }
     }
 }

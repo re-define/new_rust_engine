@@ -5,6 +5,8 @@
 pub mod camera;
 mod controls;
 pub use controls::{PlayerInput, SceneControls};
+pub mod higen;
+pub use higen::{HiGenAssetSpec, HiGenRuntime, HiGenRuntimeStats, HiGenSurface};
 mod physical;
 pub use physical::BoneCollider;
 mod render_systems;
@@ -19,7 +21,9 @@ pub use simulation::{AgentActivity, AgentCounts, AgentPart, AgentPolicy};
 pub use engine_core::system_graph::SystemSpec;
 pub use engine_core::time::{FrameInput, FrameTime, TimeMode};
 pub use engine_core::trace::Trace;
-pub use engine_render_core::{MemoryPressure, RenderMemoryStats};
+pub use engine_render_core::{
+    CloudMode, FogMode, MemoryPressure, ParticleMode, PcgMode, RenderMemoryStats,
+};
 pub use engine_rhi_vulkan::{
     GpuAllocationReport, GpuProfiler, ResourceValidation, SwapchainConfig,
 };

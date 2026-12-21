@@ -145,9 +145,9 @@ $$
 ```mermaid
 flowchart LR
     subgraph MainThread["操作系统主线程 (gpui 0.2.2)"]
-        App["launch_gpui_studio (1560x756 Window)"]
+        App["launch_gpui_studio / launch_gpui_studio_with_options (1560x756 Window)"]
         VP["Win32Viewport (WS_POPUP + MA_NOACTIVATE)"]
-        SV["StudioView (Header + 5 Tabs + Custom Panels)"]
+        SV["StudioView (Header + 5 Tabs + Custom Panels + StudioLaunchOptions)"]
         NF["schedule_frame (window.on_next_frame)"]
         App --> SV
         SV --> VP

@@ -517,7 +517,24 @@
     "optics": {
       "clearcoat": 0.38,
       "coat_roughness": 0.16
-    }
+    },
+    "graph": {
+      "nodes": [
+        {"input": "base"},
+        {"input": "parameter"},
+        {"mul": [0, 1]},
+        {"input": "orm"},
+        {"channel": [3, 0]},
+        {"mix": [2, 0, 4]},
+        {"input": "properties"},
+        {"constant": [0.78, 1.0, 1.0, 1.0]},
+        {"mul": [6, 7]},
+        {"mix": [8, 6, 4]}
+      ],
+      "color": 5,
+      "properties": 9
+    },
+    "parameter": [0.90, 0.94, 1.0, 1.0]
   },
   "DirtRoad": {
     "surface": "forest_floor"
@@ -554,7 +571,24 @@
     "surface": "timber"
   },
   "StoneWall": {
-    "surface": "cobble"
+    "surface": "cobble",
+    "graph": {
+      "nodes": [
+        {"input": "base"},
+        {"input": "parameter"},
+        {"mul": [0, 1]},
+        {"input": "orm"},
+        {"channel": [3, 0]},
+        {"mix": [2, 0, 4]},
+        {"input": "properties"},
+        {"constant": [0.90, 1.0, 1.0, 1.0]},
+        {"mul": [6, 7]},
+        {"mix": [6, 8, 4]}
+      ],
+      "color": 5,
+      "properties": 9
+    },
+    "parameter": [0.94, 0.97, 1.0, 1.0]
   },
   "SlateRoof": {
     "top_coat": 0.85,

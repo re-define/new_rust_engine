@@ -227,7 +227,7 @@ sequenceDiagram
 ### 上游输入与下游消费者
 
 - **上游依赖**：仅依赖 `engine-assets`（使用 `MeshAsset`、`TextureAsset`、`ColliderShape`、`AssemblyPartPlacement`、`MeshFlags`、`skin_foliage_mesh`、`linear_to_srgb_u8`、`splitmix64`、`PagedDagMetadata`、`compute_paged_dag_hash`、`load_or_bake_paged_dag_metadata`），以及外部数学/序列化库 `glam`、`serde`。
-- **当前工作空间装配关系**：`engine-procgen` 在工作空间中保持为独立的纯 Rust 资产与运行时程序化生成库（当前未由 `engine-runtime` 或 `scene-*` 在 `Cargo.toml` 中硬性耦合引入），可由离线资产烘焙工具、场景模块或集成测试按需装配，其输出的 `HiGenBatch { page_tag, placements }` 与 `engine-world::FastGeoPage` 在标签命名空间（`0x2000_0000..=0x3FFF_FFFF`）上保持显式数值契约。
+- **当前工作空间装配关系**：`engine-procgen` 通过 [`engine-runtime::higen`](../../crates/engine-runtime/src/higen.rs)（`HiGenRuntime` / `HiGenSurface` / `HiGenAssetSpec` / `SceneBuilder::install_higen`）以单向依赖直接接入世界流式加载管线，并在 [`scenes/kovir/src/procgen.rs`](../../scenes/kovir/src/procgen.rs) 实时生效：运行时每帧推进 `HiGenScheduler::tick`，将程序化地质体（`generate_high_precision_rock`）与模块化 Nanite Assembly 树种（`generate_conifer_assembly`）按 `0x2000_0000..=0x3FFF_FFFF` 命名空间直接挂载/卸载为零实体 `engine-world::FastGeoPage` 与 `FastGeoCollider`（同时供渲染提取与物理查询/求解消费）。
 
 ### 线程归属与并发安全
 

@@ -39,6 +39,8 @@ pub struct Surface {
     terrain: Option<TerrainLayers>,
     top_coat: Option<f32>,
     optics: Option<engine_assets::OpticalLayers>,
+    graph: Option<engine_assets::MaterialGraph>,
+    parameter: Option<[f32; 4]>,
 }
 
 pub struct Part {
@@ -172,6 +174,16 @@ pub fn load(
                             .validate()
                             .with_context(|| format!("surface {}", mat.name))?;
                         mat.layers = layers;
+                    }
+                    if let Some(graph) = &info.graph {
+                        mat.program = Some(
+                            graph
+                                .compile()
+                                .with_context(|| format!("surface {}", mat.name))?,
+                        );
+                    }
+                    if let Some(parameter) = info.parameter {
+                        mat.parameter = parameter;
                     }
                     if let Some(wave) = info.water {
                         mat.water_wave_params = wave;

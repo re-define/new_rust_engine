@@ -2,6 +2,7 @@
 //! Blender owns terrain chunks, 3D conifer forest, Valdrest harbor architecture, rigs, and MotionBanks.
 mod actors;
 mod library;
+mod procgen;
 mod sky;
 
 use anyhow::{Context, Result, ensure};
@@ -260,5 +261,6 @@ fn build(builder: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scen
         builder.world().insert_resource(info);
         builder.publish_cells(cells.tiles.into_values());
     }
+    procgen::install(builder, &doc, &library)?;
     sky::install(builder)
 }

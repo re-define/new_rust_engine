@@ -35,6 +35,14 @@ pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
     atmo.horizon_haze = [241., 465., 224., 0.048];
     atmo.cloud_layer = [870., 290., 0.47, 1.65];
     atmo.cloud_wind = [5.8, -1.6, 5800., 0.95];
+
+    // Activate Port Meridian's authored maritime volumetric haze, evening fireflies, and GPU PCG scatter
+    // as scene defaults (explicit CLI flags override these after scene load).
+    let opts = &mut builder.render_config().options;
+    opts.clouds = engine_runtime::CloudMode::Scene;
+    opts.fog = engine_runtime::FogMode::Scene;
+    opts.particles = engine_runtime::ParticleMode::Fireflies;
+    opts.pcg = engine_runtime::PcgMode::Scatter;
     let sun = builder.world().spawn(EntitySpawnDesc {
         name: "Celestial key".into(),
         tags: T::PERSISTENT | T::LIGHT | T::LIGHT_INFINITE,

@@ -21,15 +21,15 @@ use std::{path::Path, sync::Arc};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Ride {
-    points: Vec<[f32; 3]>,
+    pub(super) points: Vec<[f32; 3]>,
     speed: f32,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WalkRoute {
-    a: [f32; 3],
-    b: [f32; 3],
+    pub(super) a: [f32; 3],
+    pub(super) b: [f32; 3],
     #[serde(default)]
     merchant: bool,
 }
@@ -360,6 +360,138 @@ pub(super) fn install(
                 speed: 1.05 + 0.38 * phase as f32,
             }),
         });
+    }
+
+    install_dynamic_props(builder, library, rides, draw, info)?;
+    Ok(())
+}
+
+/// Spawn grounded `BodyKind::Dynamic` rigid-body fjord boulders along the rocky trail banks and open
+/// harbor piers so Rapier async physics simulation, dynamic transform writeback,
+/// `QueryWorld::sync_dynamics`, and narrow-phase `ContactEvent`s run live while staying flush on the
+/// ground in both paused still shots and active simulation.
+fn install_dynamic_props(
+    builder: &mut SceneBuilder,
+    _library: &library::Library,
+    rides: &[Ride],
+    draw: DrawDistance,
+    info: &mut Inventory,
+) -> Result<()> {
+    let assets = builder.assets();
+    let recipe = engine_procgen::GeologyRecipe::granite_boulder(
+        "kovir/dynamic/trail_stone",
+        0.26,
+        0x4B4F_5649_D101,
+    );
+    let mut rock = engine_procgen::generate_high_precision_rock(&recipe);
+    let albedo = assets.insert_named("kovir/dynamic/trail_stone/albedo", rock.albedo_tex);
+    let normal = assets.insert_named("kovir/dynamic/trail_stone/normal", rock.normal_tex);
+    let orm = assets.insert_named("kovir/dynamic/trail_stone/orm", rock.orm_tex);
+    let mat = engine_assets::MaterialAsset {
+        name: "kovir_dynamic_stone_mat".into(),
+        shading: engine_assets::ShadingModel::PBR,
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        metallic: 0.02,
+        roughness: 0.86,
+        albedo_tex: Some(albedo),
+        normal_tex: Some(normal),
+        orm_tex: Some(orm),
+        flags: engine_assets::MaterialFlags::TOP_COAT,
+        coat_strength: 0.55,
+        ..Default::default()
+    };
+    let mat_handle = assets.insert_named("kovir/dynamic/trail_stone/material", mat);
+    rock.mesh.flags |= engine_assets::MeshFlags::DAG_ELIGIBLE;
+    if let Some(authored) = assets.get(mat_handle) {
+        rock.mesh.bind_bake_surface(&authored, &assets);
+    }
+    let tris = rock.mesh.indices.len() / 3;
+    let mesh_id = assets
+        .insert_named("kovir/dynamic/trail_stone/mesh", rock.mesh)
+        .id;
+
+    let mut spawn_stone =
+        |name: String, pos: DVec3, yaw: f32, scale: f32, vel: Vec3| -> Result<()> {
+            let rot = Quat::from_rotation_y(yaw);
+            let radius = 0.24 * scale;
+            let row = EntitySpawnDesc {
+                name,
+                world_position: pos,
+                rotation: rot,
+                scale: Vec3::splat(scale),
+                mesh: mesh_id,
+                material: mat_handle.id,
+                tags: T::VISIBLE
+                    | T::CAST_SHADOW
+                    | T::CLUSTER_LOD
+                    | T::PERSISTENT
+                    | T::MOVABLE
+                    | T::PHYSICS_CAPABLE
+                    | T::DYNAMIC_BODY,
+                bounds_radius: 0.35 * scale,
+                ..Default::default()
+            };
+            info.record(&row, tris);
+            let world = builder.world();
+            let entity = world.spawn(row)?;
+            world.insert_component(entity, draw);
+            builder.register_physics_body(PhysicsBodySpawn {
+                entity,
+                position: pos,
+                rotation: rot,
+                kind: BodyKind::Dynamic,
+                shape: ColliderShape::Sphere { radius }.into(),
+                mass: 16.0 * scale,
+                friction: 0.52,
+                restitution: 0.24,
+                linear_velocity: vel,
+                angular_velocity: Vec3::new(0.25, 0.15, -0.20),
+            });
+            Ok(())
+        };
+
+    // 1. Grounded trail-bank fjord stones resting flush on the static ride-strip outer edges
+    if let Some(ride) = rides.first() {
+        let pts: Vec<DVec3> = ride.points.iter().map(|&p| yup(p).as_dvec3()).collect();
+        for (i, seg) in pts.windows(2).take(4).enumerate() {
+            let dir = (seg[1] - seg[0]).normalize_or_zero();
+            let right = DVec3::new(dir.z, 0.0, -dir.x).normalize_or_zero();
+            let side = if i.is_multiple_of(2) { 1.75 } else { -1.75 };
+            let scale = 0.85 + 0.12 * (i as f32);
+            let radius = 0.24 * scale as f64;
+            let pos = seg[0].lerp(seg[1], 0.38 + 0.12 * i as f64)
+                + right * side
+                + DVec3::Y * (radius + 0.01);
+            spawn_stone(
+                format!("KovirDynamicStone {i}"),
+                pos,
+                i as f32 * 1.15,
+                scale,
+                Vec3::new((dir.x as f32) * 0.18, -0.05, (dir.z as f32) * 0.18),
+            )?;
+        }
+    }
+
+    // 2. Grounded coastal cobble boulders along open Valdrest harbor piers (clear of all market stalls)
+    let pier_spots = [
+        (DVec3::new(-1.5, 1.48, 15.5), 0.95f32),
+        (DVec3::new(-5.2, 1.48, 18.2), 1.05f32),
+        (DVec3::new(11.3, 1.48, 14.8), 0.90f32),
+        (DVec3::new(14.5, 1.48, 18.0), 1.10f32),
+    ];
+    for (i, &(ground, scale)) in pier_spots.iter().enumerate() {
+        let radius = 0.24 * scale as f64;
+        spawn_stone(
+            format!("ValdrestPierStone {i}"),
+            ground + DVec3::Y * (radius + 0.01),
+            0.7 * i as f32,
+            scale,
+            Vec3::new(
+                0.08 * if i.is_multiple_of(2) { 1.0 } else { -1.0 },
+                -0.05,
+                0.06,
+            ),
+        )?;
     }
     Ok(())
 }

@@ -88,6 +88,10 @@ impl EngineRuntime {
             ctx.time.frame_id,
             self.synchronous_streaming,
         )?;
+        if let Some(higen) = &mut self.higen {
+            let forward = (camera.target - view).as_vec3().normalize_or(Vec3::NEG_Z);
+            higen.tick(&mut self.world, view, forward);
+        }
         Ok(())
     }
     pub(super) fn migrate(&mut self, frame: &mut Frame<'_>) -> Result<()> {

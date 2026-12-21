@@ -489,6 +489,19 @@ pub(super) fn print_summary(
         "Streaming/Sim   : Migrations {} | Chunks Loaded {} / Unloaded {} | Physics Contacts {}",
         cpu.sum_migrations, cpu.sum_chunks_loaded, cpu.sum_chunks_unloaded, cpu.sum_contacts
     );
+    let hg = engine.higen_stats();
+    println!(
+        "HiGen / FastGeo : enabled={} resident_cells={} generated={} cleaned={} placements={} | FastGeo pages={} instances={} colliders={} | Material VM pooled_programs={}",
+        hg.enabled,
+        hg.resident_cells,
+        hg.total_generated_cells,
+        hg.total_cleaned_cells,
+        hg.total_placements_generated,
+        engine.world.fast_geo_page_count(),
+        engine.world.fast_geo_instance_count(),
+        engine.world.fast_geo_collider_count(),
+        last_stream.pooled_programs,
+    );
 }
 
 fn print_lighting_summary(r: &RenderAccum, n: f64) {

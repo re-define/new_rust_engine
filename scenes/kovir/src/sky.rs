@@ -60,6 +60,14 @@ pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
     atmo.cloud_layer = [920.0, 340.0, 0.54, 1.45];
     atmo.cloud_wind = [7.5, -2.4, 5400.0, 0.92];
 
+    // Activate Kovir's authored fjord volumetric mist, alpine clouds, snow flurries, and GPU PCG scatter
+    // as scene defaults (explicit CLI flags still override these cleanly after scene load).
+    let opts = &mut builder.render_config().options;
+    opts.clouds = engine_runtime::CloudMode::Scene;
+    opts.fog = engine_runtime::FogMode::Scene;
+    opts.particles = engine_runtime::ParticleMode::Snow;
+    opts.pcg = engine_runtime::PcgMode::Scatter;
+
     let sun = builder.world().spawn(EntitySpawnDesc {
         name: "Kovir Sun".into(),
         tags: T::PERSISTENT | T::LIGHT | T::LIGHT_INFINITE,

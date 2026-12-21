@@ -58,6 +58,24 @@ fn map_key_name(key: &str) -> Option<u32> {
     }
 }
 
+/// Launch options for interactive `gpui` Studio sessions (including automated verification runs).
+#[derive(Clone, Copy, Debug)]
+pub struct StudioLaunchOptions {
+    pub initial_tab: PanelId,
+    /// When `Some(n)`, cleanly shuts down and exits the GPUI event loop once the engine has
+    /// published at least `n` live frames and GPUI has rendered the active panel.
+    pub auto_close_after_frames: Option<u64>,
+}
+
+impl Default for StudioLaunchOptions {
+    fn default() -> Self {
+        Self {
+            initial_tab: PanelId::CHUNKS,
+            auto_close_after_frames: None,
+        }
+    }
+}
+
 /// Main `gpui` Studio view hosting the embedded Vulkan `ViewportSurface`,
 /// Free-Fly Camera controls, Telemetry HUD, and Modular Rendering Controls.
 pub struct StudioView {
@@ -75,10 +93,22 @@ pub struct StudioView {
     gpu_panel: gpu::Panel,
     partition: partition::Panel,
     last_extent: [u32; 2],
+    auto_close_after_frames: Option<u64>,
+    ui_frames_rendered: u64,
+    closed: bool,
 }
 
 impl StudioView {
     pub fn new(bridge: UiBridge, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_options(bridge, StudioLaunchOptions::default(), window, cx)
+    }
+
+    pub fn new_with_options(
+        bridge: UiBridge,
+        options: StudioLaunchOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let viewport = create_viewport_surface(window).expect("create Vulkan ViewportSurface");
         let tx = bridge.input_tx.clone();
         viewport.bind_pointer(Box::new(move |input| {
@@ -93,7 +123,7 @@ impl StudioView {
         .detach();
         cx.on_blur(&focus_handle, window, |this, _, _| this.reset_input())
             .detach();
-        Self {
+        let view = Self {
             bridge,
             viewport,
             focus_handle,
@@ -102,13 +132,20 @@ impl StudioView {
             taa_on: true,
             day_cycle_on: true,
             tour_on: true,
-            active_tab: PanelId::CHUNKS,
+            active_tab: options.initial_tab,
             custom_panels: Vec::new(),
             env_controls: EnvironmentControls::default(),
             gpu_panel: gpu::Panel::default(),
             partition: partition::Panel::default(),
             last_extent: [0, 0],
+            auto_close_after_frames: options.auto_close_after_frames,
+            ui_frames_rendered: 0,
+            closed: false,
+        };
+        if view.active_tab == PanelId::GPU {
+            view.update_gpu_sampling();
         }
+        view
     }
 
     /// Dynamically register a custom sidebar tab/panel.
@@ -198,6 +235,7 @@ impl StudioView {
     fn schedule_frame(entity: WeakEntity<Self>, window: &mut Window) {
         window.on_next_frame(move |window, cx| {
             if let Some(view) = entity.upgrade() {
+                let mut should_quit = false;
                 view.update(cx, |this, cx| {
                     let snapshot = this.bridge.telemetry_rx.latest();
                     if snapshot.time.frame_id > 0 {
@@ -218,8 +256,43 @@ impl StudioView {
                         this.last_extent = ext;
                         let _ = this.bridge.cmd_tx.send(UiCommand::set_viewport_extent(ext));
                     }
+                    if let Some(limit) = this.auto_close_after_frames
+                        && !this.closed
+                        && snapshot.time.frame_id >= limit
+                        && this.ui_frames_rendered >= 4
+                    {
+                        let history = snapshot
+                            .sections
+                            .get::<engine_telemetry::FrameTimelineHistory>();
+                        let gantt_bars = history.map_or(0, |h| h.rdg_gantt.len());
+                        let saved_mib =
+                            history.map_or(0.0, |h| mib(h.rdg_transient_saved_bytes));
+                        let buf_saved_mib =
+                            history.map_or(0.0, |h| mib(h.rdg_buffer_transient_saved_bytes));
+                        println!(
+                            "[Studio UI] Live GPUI+Vulkan verified | engine_frame={} | ui_frames={} | fps={:.1} | tab={} | extent={}x{} | rdg_passes={} | gantt_bars={} | transient_saved={:.2} MiB (buf {:.2} MiB)",
+                            snapshot.time.frame_id,
+                            this.ui_frames_rendered,
+                            snapshot.fps,
+                            this.active_tab.0,
+                            this.last_extent[0],
+                            this.last_extent[1],
+                            snapshot.rdg_executed_passes,
+                            gantt_bars,
+                            saved_mib,
+                            buf_saved_mib,
+                        );
+                        this.closed = true;
+                        let _ = this.bridge.cmd_tx.send(UiCommand::shutdown());
+                        should_quit = true;
+                    }
                     cx.notify();
                 });
+                if should_quit {
+                    window.remove_window();
+                    cx.quit();
+                    return;
+                }
                 Self::schedule_frame(entity, window);
             }
         });
@@ -234,6 +307,7 @@ impl Drop for StudioView {
 
 impl Render for StudioView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ui_frames_rendered = self.ui_frames_rendered.saturating_add(1);
         let t = self.bridge.telemetry_rx.current();
         let fly_speed = if t.camera_fly_speed > 0.1 {
             t.camera_fly_speed
@@ -423,6 +497,15 @@ pub fn launch_gpui_studio(
     bridge: UiBridge,
     on_viewport_ready: impl FnOnce(Rc<dyn ViewportSurface>) + 'static,
 ) {
+    launch_gpui_studio_with_options(bridge, StudioLaunchOptions::default(), on_viewport_ready);
+}
+
+/// Launch interactive `gpui` Studio window with custom initial panel & optional auto-close frame count.
+pub fn launch_gpui_studio_with_options(
+    bridge: UiBridge,
+    options: StudioLaunchOptions,
+    on_viewport_ready: impl FnOnce(Rc<dyn ViewportSurface>) + 'static,
+) {
     let mut on_ready = Some(on_viewport_ready);
     let mut bridge_opt = Some(bridge);
     Application::new().run(move |cx: &mut App| {
@@ -435,7 +518,7 @@ pub fn launch_gpui_studio(
                 ..Default::default()
             },
             move |window, cx| {
-                let entity = cx.new(|cx| StudioView::new(br, window, cx));
+                let entity = cx.new(|cx| StudioView::new_with_options(br, options, window, cx));
                 let (vp, fh) =
                     entity.read_with(cx, |v, _| (v.viewport_surface(), v.focus_handle()));
                 window.focus(&fh);
