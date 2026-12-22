@@ -261,6 +261,10 @@ impl RayScene {
         slot.resources = BuildResources::default();
         let mut missing = BTreeSet::new();
         let mut animated = Vec::new();
+        // Fast path for already-classified articulated rigid-part actors (e.g., 1,200+ crowd NPCs):
+        // skips redundant `AssetRegistry::get` RwLock lookups and hoists surface + prev_model
+        // outside the per-bone loop!
+        let mut articulated_draws: Vec<(crate::RenderItem, Mat4, Mat4, Surface)> = Vec::new();
         let mut static_placements = Vec::with_capacity(snapshot.scene.entity_instance_count());
         let mut placements = Vec::new();
         let origin = snapshot.camera.world_pos;
@@ -282,84 +286,131 @@ impl RayScene {
                 skin.offset
             }
         };
-        // FastGeoStaticCluster batches emit contiguous runs of identical (mesh, material, tint, casts).
-        // Caching the last touched mesh and resolved surface avoids thousands of HashMap lookups/frame.
-        let mut last_touched_mesh: Option<AssetId> = None;
+        self.static_emit_cache.ensure_sized();
+        // Small per-frame assembly cache (8-32 shared assemblies) eliminates hundreds of
+        // `AssetRegistry::get` RwLock reads on Zero-Flatten `NaniteAssembly` fleets.
+        let mut asm_cache: Vec<(AssetId, Option<Arc<NaniteAssemblyAsset>>)> = Vec::new();
         let mut last_mat: Option<(MaterialKey, RayMaterial)> = None;
-        let mut resolve_binding = |item: crate::RenderItem| {
-            let key = item.surface().material;
-            let material = if let Some((cached_key, cached_mat)) = last_mat
-                && cached_key == key
-            {
-                cached_mat
-            } else {
-                let slot = materials(key);
-                last_mat = Some((key, slot));
-                slot
+        let resolve_surface =
+            |key: MaterialKey,
+             tint: u32,
+             casts: bool,
+             last_mat: &mut Option<(MaterialKey, RayMaterial)>,
+             cache: &mut static_emit::StaticEmitCache| {
+                let material = if !key.parameters.is_valid() && !key.textures.is_valid() {
+                    cache.lookup_material(prep_epoch, key.base, materials)
+                } else if let Some((cached_key, cached_mat)) = *last_mat
+                    && cached_key == key
+                {
+                    cached_mat
+                } else {
+                    let slot = materials(key);
+                    *last_mat = Some((key, slot));
+                    slot
+                };
+                Surface {
+                    material,
+                    tint,
+                    casts,
+                }
             };
-            Surface {
-                material,
-                tint: pack_unorm8x4(item.surface().tint),
-                casts: item.geometry().cast_shadow,
-            }
-        };
-        let mut touch_mesh = |id: AssetId,
-                              touched: &mut HashMap<AssetId, u64>,
-                              bottom: &HashMap<AssetId, Blas>,
-                              missing: &mut BTreeSet<AssetId>| {
-            if last_touched_mesh != Some(id) {
-                last_touched_mesh = Some(id);
+        let touch_mesh = |id: AssetId,
+                          touch_l1: &mut [(u64, AssetId)],
+                          touched: &mut HashMap<AssetId, u64>,
+                          bottom: &HashMap<AssetId, Blas>,
+                          missing: &mut BTreeSet<AssetId>| {
+            let idx = ((id.0 as usize) ^ ((id.0 >> 17) as usize)) & 1023;
+            let entry = touch_l1[idx];
+            if entry.0 != prep_epoch || entry.1 != id {
+                touch_l1[idx] = (prep_epoch, id);
                 touched.insert(id, self.epoch);
                 if !bottom.contains_key(&id) {
                     missing.insert(id);
                 }
             }
         };
-        let mut place =
-            |id: AssetId, model: Mat4, previous: Mat4, surface: Surface, dynamic: bool| {
-                if !id.is_valid() || !is_valid_affine(model) {
-                    return;
-                }
-                touch_mesh(id, &mut self.touched, &self.bottom, &mut missing);
-                if dynamic {
-                    placements.push((id, model, previous, surface));
-                } else {
-                    static_placements.push((id, model, surface));
-                }
-            };
         for item in snapshot.scene.instances() {
-            let model = item.model_at(snapshot.camera.world_pos);
-            if item.geometry().assembly.is_valid() {
-                if let Some(assembly) = assets.get(AssetHandle::<NaniteAssemblyAsset>::new(
-                    item.geometry().assembly,
-                )) {
+            let model = item.model_at(origin);
+            let asm_id = item.geometry().assembly;
+            if asm_id.is_valid() {
+                let assembly =
+                    if let Some((_, cached)) = asm_cache.iter().find(|(cid, _)| *cid == asm_id) {
+                        cached.clone()
+                    } else {
+                        let fetched = assets.get(AssetHandle::<NaniteAssemblyAsset>::new(asm_id));
+                        if asm_cache.len() < 64 {
+                            asm_cache.push((asm_id, fetched.clone()));
+                        }
+                        fetched
+                    };
+                if let Some(assembly) = assembly {
+                    let has_skin = item.skin().count > 0;
+                    let is_dynamic = item.dynamic() || has_skin;
+                    let prev_m = if is_dynamic {
+                        previous_model(item)
+                    } else {
+                        model
+                    };
+                    let model_ok = !has_skin && is_valid_affine(model);
+                    let tint = item.surface().tint;
+                    let casts = item.geometry().cast_shadow;
+                    let prev_b = if has_skin { previous_base(item) } else { 0 };
                     for p in &assembly.placements {
-                        if let Some(part) = assembly.parts.get(p.part_index as usize) {
-                            let bone = |base: u32| {
-                                if p.bone_index >= item.skin().count {
-                                    return Mat4::IDENTITY;
+                        let Some(part) = assembly.parts.get(p.part_index as usize) else {
+                            continue;
+                        };
+                        let id = part.mesh.id;
+                        if !id.is_valid() {
+                            continue;
+                        }
+                        let (part_model, part_prev) =
+                            if !has_skin && p.local_transform == Mat4::IDENTITY {
+                                if !model_ok {
+                                    continue;
                                 }
-                                matrices
-                                    .get(base.saturating_add(p.bone_index) as usize)
-                                    .copied()
-                                    .unwrap_or(Mat4::IDENTITY)
+                                (model, prev_m)
+                            } else {
+                                let bone = |base: u32| {
+                                    if p.bone_index >= item.skin().count {
+                                        return Mat4::IDENTITY;
+                                    }
+                                    matrices
+                                        .get(base.saturating_add(p.bone_index) as usize)
+                                        .copied()
+                                        .unwrap_or(Mat4::IDENTITY)
+                                };
+                                let m = model * bone(item.skin().offset) * p.local_transform;
+                                if !is_valid_affine(m) {
+                                    continue;
+                                }
+                                let pm = if is_dynamic {
+                                    prev_m * bone(prev_b) * p.local_transform
+                                } else {
+                                    m
+                                };
+                                (m, pm)
                             };
-                            let tint = item.surface().tint;
-                            place(
-                                part.mesh.id,
-                                model * bone(item.skin().offset) * p.local_transform,
-                                previous_model(item)
-                                    * bone(previous_base(item))
-                                    * p.local_transform,
-                                Surface {
-                                    material: materials(MaterialKey::new(part.material.id)),
-                                    tint: pack_unorm8x4(std::array::from_fn(|i| {
-                                        tint[i] * p.tint[i]
-                                    })),
-                                    casts: item.geometry().cast_shadow,
-                                },
-                                item.dynamic() || item.skin().count > 0,
-                            );
+                        touch_mesh(
+                            id,
+                            &mut self.touch_l1,
+                            &mut self.touched,
+                            &self.bottom,
+                            &mut missing,
+                        );
+                        let part_tint = pack_unorm8x4(std::array::from_fn(|i| tint[i] * p.tint[i]));
+                        let surface = Surface {
+                            material: self.static_emit_cache.lookup_material(
+                                prep_epoch,
+                                part.material.id,
+                                materials,
+                            ),
+                            tint: part_tint,
+                            casts,
+                        };
+                        if is_dynamic {
+                            placements.push((id, part_model, part_prev, surface));
+                        } else {
+                            static_placements.push((id, part_model, surface));
                         }
                     }
                 }
@@ -367,12 +418,32 @@ impl RayScene {
                 && !item.geometry().wind
                 && item.skin().offset as usize + item.skin().count as usize <= uploaded
                 && is_valid_affine(model)
-                && let Some(mesh) = assets.get(item.geometry().mesh)
-                && !mesh.indices.is_empty()
-                && mesh.joints.len() == mesh.positions.len()
-                && mesh.weights.len() == mesh.positions.len()
             {
-                animated.push((item, mesh));
+                let id = item.geometry().mesh.id;
+                if let Some(parts) = self.articulated.get(&id)
+                    && !parts.is_empty()
+                {
+                    let idx = ((id.0 as usize) ^ ((id.0 >> 17) as usize)) & 1023;
+                    let entry = self.touch_l1[idx];
+                    if entry.0 != prep_epoch || entry.1 != id {
+                        self.touch_l1[idx] = (prep_epoch, id);
+                        self.touched.insert(id, self.epoch);
+                    }
+                    let surface = resolve_surface(
+                        item.surface().material,
+                        pack_unorm8x4(item.surface().tint),
+                        item.geometry().cast_shadow,
+                        &mut last_mat,
+                        &mut self.static_emit_cache,
+                    );
+                    articulated_draws.push((item, model, previous_model(item), surface));
+                } else if let Some(mesh) = assets.get(item.geometry().mesh)
+                    && !mesh.indices.is_empty()
+                    && mesh.joints.len() == mesh.positions.len()
+                    && mesh.weights.len() == mesh.positions.len()
+                {
+                    animated.push((item, mesh));
+                }
             } else if use_wind
                 && item.geometry().wind
                 && item.skin().count > 0
@@ -388,29 +459,38 @@ impl RayScene {
                     item.skin().count,
                     model.w_axis.truncate().length(),
                 );
-                wind_rows.push((
-                    id,
-                    item.skin().offset,
-                    model,
-                    previous_model(item),
-                    resolve_binding(item),
-                ));
-            } else if item.dynamic() {
-                place(
-                    item.geometry().mesh.id,
-                    model,
-                    previous_model(item),
-                    resolve_binding(item),
-                    true,
+                let surface = resolve_surface(
+                    item.surface().material,
+                    pack_unorm8x4(item.surface().tint),
+                    item.geometry().cast_shadow,
+                    &mut last_mat,
+                    &mut self.static_emit_cache,
                 );
+                wind_rows.push((id, item.skin().offset, model, previous_model(item), surface));
             } else {
-                place(
-                    item.geometry().mesh.id,
-                    model,
-                    model,
-                    resolve_binding(item),
-                    false,
+                let id = item.geometry().mesh.id;
+                if !id.is_valid() || !is_valid_affine(model) {
+                    continue;
+                }
+                touch_mesh(
+                    id,
+                    &mut self.touch_l1,
+                    &mut self.touched,
+                    &self.bottom,
+                    &mut missing,
                 );
+                let surface = resolve_surface(
+                    item.surface().material,
+                    pack_unorm8x4(item.surface().tint),
+                    item.geometry().cast_shadow,
+                    &mut last_mat,
+                    &mut self.static_emit_cache,
+                );
+                if item.dynamic() {
+                    placements.push((id, model, previous_model(item), surface));
+                } else {
+                    static_placements.push((id, model, surface));
+                }
             }
         }
         for &(id, ..) in &wind_rows {
@@ -564,6 +644,7 @@ impl RayScene {
         self.instances.reset(
             static_placements.len()
                 + placements.len()
+                + articulated_draws.len() * 4
                 + animated.len()
                 + static_rows
                 + wind_rows.len(),
@@ -576,45 +657,61 @@ impl RayScene {
                 instances.emit_animated(model, previous, blas, surface);
             }
         }
-        // Static FastGeo / ECS placements share contiguous mesh IDs; cache last BLAS lookup
-        // and emit directly via `emit_static` (zero motion-delta work).
-        let mut last_blas: Option<(AssetId, Option<Blas>)> = None;
+        // Static and dynamic ECS/assembly placements share direct-mapped L1 BLAS resolution.
         for (id, model, surface) in static_placements {
-            let blas = if let Some((cached_id, cached_blas)) = last_blas
-                && cached_id == id
+            if let Some(blas) = self
+                .static_emit_cache
+                .lookup_blas(prep_epoch, id, &self.bottom)
             {
-                cached_blas
-            } else {
-                let resolved = self.bottom.get(&id).copied();
-                last_blas = Some((id, resolved));
-                resolved
-            };
-            if let Some(blas) = blas {
                 instances.emit(model, blas, surface);
             }
         }
         for (id, model, previous, surface) in placements {
-            if let Some(&blas) = self.bottom.get(&id) {
+            if let Some(blas) = self
+                .static_emit_cache
+                .lookup_blas(prep_epoch, id, &self.bottom)
+            {
                 instances.emit_animated(model, previous, blas, surface);
             }
         }
-        // Rigid shells share one immutable geometry allocation across actors
-        // and frames. The TLAS uses exactly the palette uploaded for raster.
+        // Fast path for pre-classified articulated rigid-part actors (hoisted surface + prev_model,
+        // zero per-bone HashMap lookups or AssetRegistry RwLock reads!).
+        for (item, model, prev_m, surface) in articulated_draws {
+            let mesh_id = item.geometry().mesh.id;
+            let Some(parts) = self.articulated.get(&mesh_id) else {
+                continue;
+            };
+            let skin = item.skin();
+            let start = skin.offset as usize;
+            let palette = &matrices[start..start + skin.count as usize];
+            let prev_b = previous_base(item);
+            if !instance_parts(parts, model, palette, &mut |part_m, b, joint| {
+                let previous = prev_m * matrices[(prev_b + joint) as usize];
+                instances.emit_animated(part_m, previous, b, surface);
+            }) && let Some(mesh) = assets.get(item.geometry().mesh)
+            {
+                animated.push((item, mesh));
+            }
+        }
+        // Rigid shells newly classified this frame share one immutable geometry allocation across
+        // actors and frames. The TLAS uses exactly the palette uploaded for raster.
         animated.retain(|(item, _)| {
             let Some(parts) = self.articulated.get(&item.geometry().mesh.id) else {
                 return true;
             };
             let skin = item.skin();
             let start = skin.offset as usize;
-            let palette = &snapshot.scene.skin_matrices[start..start + skin.count as usize];
+            let palette = &matrices[start..start + skin.count as usize];
+            let surf = binding(*item);
+            let prev_m = previous_model(*item);
+            let prev_b = previous_base(*item);
             !instance_parts(
                 parts,
-                item.model_at(snapshot.camera.world_pos),
+                item.model_at(origin),
                 palette,
                 &mut |model, b, joint| {
-                    let previous =
-                        previous_model(*item) * matrices[(previous_base(*item) + joint) as usize];
-                    instances.emit_animated(model, previous, b, binding(*item));
+                    let previous = prev_m * matrices[(prev_b + joint) as usize];
+                    instances.emit_animated(model, previous, b, surf);
                 },
             )
         });

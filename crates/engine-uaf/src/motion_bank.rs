@@ -15,6 +15,9 @@ pub(crate) mod lod;
 #[derive(Clone, Debug)]
 pub struct SkeletonBankBinding {
     pub(crate) lod: Option<std::sync::Arc<lod::JointPlan>>,
+    /// Per-actor distant skeletal bone LOD plan (depth <= 2 core silhouette; distal extremities
+    /// at depth >= 3 inherit rigidly from their parent and skip distant FullBodyIK).
+    pub(crate) distant_lod: Option<std::sync::Arc<lod::JointPlan>>,
     pub joint_to_bank_bone: Vec<Option<u16>>,
     pub hip_joint_idx: Option<usize>,
     pub(crate) ankles_left_right: [Option<usize>; 2],
@@ -102,8 +105,9 @@ impl SkeletonBankBinding {
             [bank_to_joint(r_ankle), bank_to_joint(l_ankle)],
         );
         let ankles_left_right = [bank_to_joint(l_ankle), bank_to_joint(r_ankle)];
-        Self {
+        let mut binding = Self {
             lod: None,
+            distant_lod: None,
             ankles_left_right,
             bind_model: skeleton
                 .inverse_bind_matrices
@@ -125,7 +129,9 @@ impl SkeletonBankBinding {
             label_binding: skeleton_abs.label_binding,
             attribute_schema,
             set_binding: skeleton_abs.set_binding,
-        }
+        };
+        binding.rebuild_distant_lod(skeleton);
+        binding
     }
 
     /// Precomputed inverse of each joint's `inverse_bind_matrix` (model-space bind pose).

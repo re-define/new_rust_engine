@@ -28,6 +28,9 @@ impl PhysicsShape {
             radius,
         })
     }
+    pub fn cuboid(half_extents: [f32; 3]) -> Self {
+        Self::from(ColliderShape::Box { half_extents })
+    }
     pub fn capsule_dimensions(&self) -> Option<(f32, f32)> {
         let c = self.0.as_capsule()?;
         Some((c.half_height(), c.radius))

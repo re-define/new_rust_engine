@@ -262,6 +262,7 @@ fn workers_update_every_actor_before_throttling_pose_and_wake_on_impact() {
             interval: 0.25,
             reset: false,
             force_full_skeleton: false,
+            bone_lod: 0,
             mover_active: true,
         })
         .collect();

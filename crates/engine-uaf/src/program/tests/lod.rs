@@ -81,6 +81,7 @@ fn sparse_fk_matches_interpolated_dense_contacts_and_fills_new_sockets_without_t
             interval: 1. / 15.,
             reset: false,
             force_full_skeleton: false,
+            bone_lod: 0,
             mover_active: true,
         });
     let mut skipped = 0;
@@ -139,4 +140,50 @@ fn sparse_fk_matches_interpolated_dense_contacts_and_fills_new_sockets_without_t
     assert_eq!(jobs[1].instance.solved_joints, 21);
     assert_eq!(jobs[1].instance.history.frame(0).unwrap().1.len(), 21);
     assert_eq!(jobs[0].instance.palette, jobs[1].instance.palette);
+}
+
+#[test]
+fn distant_bone_lod_prunes_distal_joints_while_keeping_valid_palette() {
+    let bank = bank();
+    let skeleton = hierarchy(&bank);
+    let binding = SkeletonBankBinding::build(&skeleton, &bank);
+    let distant_kept = binding
+        .distant_lod_joints()
+        .expect("21-joint hierarchy has distal joints at depth >= 3");
+    assert!(distant_kept.len() < skeleton.joint_names.len());
+    let stack = TraitStack::default();
+    let pool = WorkerPool::new("dist-lod", 2);
+    let mut near_actor = actor(&bank, 16);
+    let mut far_actor = near_actor.clone();
+    let mut jobs = [
+        PoseJob {
+            ctx: context(&bank),
+            instance: &mut near_actor,
+            skeleton: &skeleton,
+            binding: &binding,
+            stack: &stack,
+            interval: 0.0,
+            reset: true,
+            force_full_skeleton: false,
+            bone_lod: 0,
+            mover_active: true,
+        },
+        PoseJob {
+            ctx: context(&bank),
+            instance: &mut far_actor,
+            skeleton: &skeleton,
+            binding: &binding,
+            stack: &stack,
+            interval: 1.0 / 30.0,
+            reset: true,
+            force_full_skeleton: false,
+            bone_lod: 1,
+            mover_active: true,
+        },
+    ];
+    evaluate_pose_jobs(&pool, &mut jobs);
+    assert_eq!(jobs[0].instance.solved_joints, 21);
+    assert_eq!(jobs[1].instance.solved_joints, distant_kept.len());
+    assert_eq!(jobs[1].instance.palette.len(), 21);
+    assert!(jobs[1].instance.palette.iter().all(|m| m.is_finite()));
 }

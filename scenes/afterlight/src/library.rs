@@ -47,6 +47,9 @@ pub struct Part {
     pub material: AssetId,
     pub tags: T,
     pub triangles: usize,
+    /// True when this primitive uses the tintable body paint surface (`"Postal"`), allowing
+    /// per-vehicle fleet liveries and per-pedestrian outfit colors without tinting glass/lights.
+    pub paintable: bool,
 }
 pub struct Model {
     pub horizon: bool,
@@ -275,6 +278,7 @@ pub fn load(
             if water {
                 mesh.flags |= MeshFlags::WATER;
             }
+            let paintable = mat.name == "Postal";
             let authored = assets
                 .get(engine_core::AssetHandle::<engine_assets::MaterialAsset>::new(material))
                 .context("missing resolved surface")?;
@@ -286,6 +290,7 @@ pub fn load(
                 material,
                 tags,
                 triangles,
+                paintable,
             });
         }
         ensure!(

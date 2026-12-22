@@ -73,6 +73,7 @@ impl SkeletonBankBinding {
                 Some(&skeleton.parents),
                 &[],
             ));
+            self.rebuild_distant_lod(skeleton);
             return Ok(());
         }
         let mut joints = Vec::new();
@@ -107,7 +108,90 @@ impl SkeletonBankBinding {
             inherited: inherited.into(),
             rig: self.full_body.as_ref().map(|rig| rig.for_joints(&keep)),
         }));
+        self.rebuild_distant_lod(skeleton);
         Ok(())
+    }
+
+    /// Build a topology-driven distant skeletal LOD plan (`bone_lod >= 1`) that solves core
+    /// silhouette joints (depth <= 2 + hip/roots) and rigidly inherits distal extremities
+    /// (depth >= 3: hands, fingers, forearms, ankles/toes) while skipping sub-pixel far IK.
+    pub(crate) fn rebuild_distant_lod(&mut self, skeleton: &SkeletonAsset) {
+        let n = skeleton.joint_names.len();
+        if n == 0 || skeleton.parents.len() != n || self.joint_to_bank_bone.len() != n {
+            self.distant_lod = None;
+            return;
+        }
+        let mut depth = vec![0u8; n];
+        for (j, &parent) in skeleton.parents.iter().enumerate() {
+            if let Some(p) = parent
+                && (p as usize) < j
+            {
+                depth[j] = depth[p as usize].saturating_add(1);
+            }
+        }
+        let mut keep = vec![false; n];
+        for (j, &d) in depth.iter().enumerate() {
+            if d <= 2 {
+                keep[j] = true;
+            }
+        }
+        if let Some(hip) = self.hip_joint_idx
+            && hip < n
+        {
+            keep[hip] = true;
+        }
+        // Respect any narrower consumer-demanded `self.lod` mask as an upper bound.
+        if let Some(req) = &self.lod {
+            let mut req_mask = vec![false; n];
+            for &j in req.joints.iter() {
+                if j < n {
+                    req_mask[j] = true;
+                }
+            }
+            for j in 0..n {
+                keep[j] &= req_mask[j];
+            }
+        }
+        // Close parent chains so every retained joint has its full ancestry.
+        for (j, &parent) in skeleton.parents.iter().enumerate().rev() {
+            if let Some(p) = parent {
+                let p = usize::from(p);
+                if p < j && keep[j] {
+                    keep[p] = true;
+                }
+            } else {
+                keep[j] = true;
+            }
+        }
+        if keep.iter().all(|&k| k) || !keep.iter().any(|&k| k) {
+            self.distant_lod = None;
+            return;
+        }
+        let mut joints = Vec::new();
+        let mut inherited = Vec::new();
+        let mut channels = Vec::new();
+        let mut source = vec![0usize; n];
+        for (j, &needed) in keep.iter().enumerate() {
+            if needed {
+                joints.push(j);
+                source[j] = j;
+                if let Some(channel) = self.joint_to_bank_bone[j] {
+                    channels.push(usize::from(channel));
+                }
+            } else {
+                let p = usize::from(skeleton.parents[j].expect("all roots retained"));
+                source[j] = source[p];
+                inherited.push((j, source[j]));
+            }
+        }
+        channels.sort_unstable();
+        channels.dedup();
+        self.distant_lod = Some(Arc::new(JointPlan {
+            joints: joints.into(),
+            channels: channels.into(),
+            inherited: inherited.into(),
+            rig: None,
+        }));
     }
 
     pub fn use_full_skeleton(&mut self) {
@@ -117,5 +201,10 @@ impl SkeletonBankBinding {
     /// Mesh-space indices in FK order. None denotes a dense binding.
     pub fn required_joints(&self) -> Option<&[usize]> {
         self.lod.as_ref().map(|plan| plan.joints.as_ref())
+    }
+
+    /// Distal-pruned core silhouette joint indices solved for distant reduced-rate actors.
+    pub fn distant_lod_joints(&self) -> Option<&[usize]> {
+        self.distant_lod.as_ref().map(|plan| plan.joints.as_ref())
     }
 }

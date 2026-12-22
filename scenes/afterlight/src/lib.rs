@@ -3,6 +3,9 @@
 mod dispatch;
 mod library;
 mod sky;
+mod traffic;
+
+pub use traffic::VehicleTrafficState;
 
 use anyhow::{Context, Result, ensure};
 use engine_core::EntityTags as T;
@@ -283,6 +286,30 @@ pub fn register(registry: &mut SceneRegistry<SceneClock>) -> Result<()> {
     registry.register("afterlight", build, |p| p)
 }
 
+fn collect_parked_cabs(
+    source: &District,
+    group: &Group,
+    pose: Pose,
+    depth: u32,
+    out: &mut Vec<traffic::ParkedObstacle>,
+) -> Result<()> {
+    ensure!(depth <= 12, "invalid recursive assembly");
+    for (key, p, yaw, scale) in &group.parts {
+        let placement = pose.place(*p, *yaw, *scale)?;
+        if key == "NightCab" || key == "FireflyEV" {
+            out.push(traffic::ParkedObstacle {
+                x: placement.position.x,
+                z: placement.position.z,
+            });
+            continue;
+        }
+        if let Some(sub) = source.assemblies.get(key) {
+            collect_parked_cabs(source, sub, placement, depth + 1, out)?;
+        }
+    }
+    Ok(())
+}
+
 fn build(builder: &mut SceneBuilder, assets: &Path, count: usize) -> Result<SceneClock> {
     let root = assets.join("afterlight");
     let path = root.join("district.json");
@@ -292,7 +319,32 @@ fn build(builder: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scen
     ensure!(doc.version == 1, "unsupported district version");
     let library = library::load(&root, &builder.assets(), &doc.libraries, &doc.materials)?;
     let mut vehicles = run_transit(builder, &doc, &library)?;
-    dispatch::install(builder, &root, &library, &doc.walks, count, &mut vehicles)?;
+    let board = std::sync::Arc::new(traffic::TrafficBoard::default());
+    let mut parked = Vec::new();
+    collect_parked_cabs(&doc, &doc.world, Pose::IDENTITY, 0, &mut parked)?;
+    // Scale city vehicle fleet with active scene scale (0 when --npcs 0 minimal mode, otherwise 320).
+    let vehicle_count = if count == 0 {
+        0
+    } else {
+        traffic::DEFAULT_VEHICLE_COUNT
+    };
+    traffic::install(
+        builder,
+        &library,
+        parked,
+        std::sync::Arc::clone(&board),
+        vehicle_count,
+        &mut vehicles,
+    )?;
+    dispatch::install(
+        builder,
+        &root,
+        &library,
+        &doc.walks,
+        board,
+        count,
+        &mut vehicles,
+    )?;
     if builder.needs_source_cells() {
         let mut cells = Cells {
             edge: builder.world().config().chunk_size_m as f64,

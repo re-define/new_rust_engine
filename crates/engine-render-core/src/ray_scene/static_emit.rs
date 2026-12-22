@@ -46,7 +46,7 @@ pub(super) struct StaticEmitCache {
 
 impl StaticEmitCache {
     #[inline]
-    fn ensure_sized(&mut self) {
+    pub(super) fn ensure_sized(&mut self) {
         if self.blas_l1.len() != 1024 {
             self.blas_l1.resize(1024, (0, AssetId::INVALID, None));
         }
@@ -57,7 +57,7 @@ impl StaticEmitCache {
     }
 
     #[inline]
-    fn lookup_blas(
+    pub(super) fn lookup_blas(
         &mut self,
         epoch: u64,
         id: AssetId,
@@ -74,7 +74,7 @@ impl StaticEmitCache {
     }
 
     #[inline]
-    fn lookup_material(
+    pub(super) fn lookup_material(
         &mut self,
         epoch: u64,
         id: AssetId,

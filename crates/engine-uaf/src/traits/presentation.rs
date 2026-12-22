@@ -186,6 +186,9 @@ pub struct PoseJob<'a> {
     /// Per-actor override requiring full skeleton FK (e.g. `BoneCollider` or `AssemblyComponent`)
     /// without forcing sibling actors on the same skeleton out of reduced skeletal LOD.
     pub force_full_skeleton: bool,
+    /// Per-actor skeletal bone LOD tier (`0` = full required skeleton, `>= 1` = distant
+    /// core-silhouette plan pruning depth >= 3 extremities and distant IK).
+    pub bone_lod: u8,
     /// Whether this actor's fixed-step `Mover` actually ran this frame. When `false`, fixed-step
     /// UAF actors in the animation-only ring fall back to display advancement instead of freezing.
     pub mover_active: bool,
@@ -376,12 +379,13 @@ impl PoseWorker {
         };
         let inst = &mut *task.instance;
         let count = task.skeleton.joint_names.len();
-        let plan = (!task.force_full_skeleton)
+        let plan = (!task.force_full_skeleton && inst.history.scope() != crate::HistoryScope::Full)
             .then(|| {
-                task.binding
-                    .lod
-                    .as_ref()
-                    .filter(|_| inst.history.scope() != crate::HistoryScope::Full)
+                if task.bone_lod > 0 && task.binding.distant_lod.is_some() {
+                    task.binding.distant_lod.as_ref()
+                } else {
+                    task.binding.lod.as_ref()
+                }
             })
             .flatten();
         let lod = plan.map(AsRef::as_ref);

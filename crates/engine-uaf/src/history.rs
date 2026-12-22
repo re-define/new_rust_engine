@@ -435,6 +435,7 @@ mod tests {
         ));
         SkeletonBankBinding {
             lod: None,
+            distant_lod: None,
             hip_joint_idx: Some(0),
             ankles_left_right: [Some(1), Some(2)],
             joint_to_bank_bone: vec![],

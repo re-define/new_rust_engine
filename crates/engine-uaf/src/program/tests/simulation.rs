@@ -108,6 +108,7 @@ fn display_cadence_cannot_advance_nodes_duplicate_events_or_change_fixed_history
                 interval: 1. / 15.,
                 reset: false,
                 force_full_skeleton: false,
+                bone_lod: 0,
                 mover_active: true,
                 ctx,
             }];

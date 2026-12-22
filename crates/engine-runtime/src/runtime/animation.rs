@@ -237,6 +237,7 @@ impl EngineRuntime {
                     interval: input.interval,
                     reset,
                     force_full_skeleton: force_full,
+                    bone_lod: u8::from(input.interval > 0.0 && !force_full),
                     mover_active: input.mover_active,
                     ctx: UafEvalContext {
                         dt,
