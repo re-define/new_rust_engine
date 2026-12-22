@@ -2,7 +2,7 @@
 
 > 面向引擎架构师、图形程序员、动画/物理仿真工程师与技术美术的系统级工程参考手册。全部核心文档基于当前 **Rust 2024 · Vulkan 1.3 · 6 层 26 Crate** 重构主干源码逐行校核。
 
-[项目主页与快速上手](../README.md#构建与运行) · [引擎全景架构与帧流水线](./architecture.md) · [26 个模块总索引](./modules.md) · [模块依赖边界与 CI 守卫](./module-boundaries.md) · [基础设施与并发原语](./infrastructure.md) · [UE6 文档中心与 29 模块手册](./ue6-audit/README.md) · [光照与辐射输运文档集](./lighting/README.md) · [开发与验证](../CONTRIBUTING.md)
+[项目主页与快速上手](../README.md#构建与运行) · [**交互式可视化架构网页**](./architecture.html) · [引擎全景架构与帧流水线](./architecture.md) · [26 个模块总索引](./modules.md) · [模块依赖边界与 CI 守卫](./module-boundaries.md) · [基础设施与并发原语](./infrastructure.md) · [UE6 文档中心与 29 模块手册](./ue6-audit/README.md) · [光照与辐射输运文档集](./lighting/README.md) · [开发与验证](../CONTRIBUTING.md)
 
 ---
 
@@ -10,6 +10,7 @@
 
 | 文档 | 覆盖范围与核心价值 |
 | :--- | :--- |
+| [**交互式可视化架构网页**](./architecture.html) | 零外链纯离线单页应用：可点击探索 6 层 26 Crate 依赖连线与每个模块的职责/算法公式/CI 边界、五线程与单帧四阶段数据流、架构支柱及 RTX 5070 实机压测看板（直接用浏览器打开即可交互）。 |
 | [**引擎全景架构**](./architecture.md) | 6 层 26 Crate 依赖 DAG、五线程 + 双隔离工作池帧重叠流水线（`UI \|\| GT \|\| RT \|\| RHI \|\| Physics + IoPool`）、端到端单帧全链路数据流、全子系统核心数学基础与 RTX 5070 真机实测基线。 |
 | [**26 个模块总索引**](./modules.md) | 按 6 大架构层级完整索引全部 26 个 Workspace Crate，汇总每个模块的核心职责、代表性算法与 CI 边界红线，并直达对应独立深度技术手册。 |
 | [**模块依赖边界与 CI 守卫**](./module-boundaries.md) | 逐条对照 [`crates/engine-runtime/tests/module_boundaries.rs`](../crates/engine-runtime/tests/module_boundaries.rs) 的 6 条静态审计红线，给出全部 26 Crate 真实生产/测试/构建依赖表、禁止依赖矩阵与开放扩展接口映射。 |

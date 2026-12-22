@@ -4,7 +4,7 @@
 
 ![Afterlight 潮汐港街景 — Vulkan 1.3 实时渲染实拍](captures/afterlight/market.png)
 
-[文档总导航](docs/README.md) · [引擎全景架构与帧流水线](docs/architecture.md) · [全部 26 个模块总索引](docs/modules.md) · [模块依赖边界与 CI 守卫](docs/module-boundaries.md) · [基础设施与并发原语](docs/infrastructure.md) · [UE6 文档中心（29 模块）](docs/ue6-audit/README.md) · [光照原理文档集](docs/lighting/README.md) · [开发与贡献指南](CONTRIBUTING.md)
+[文档总导航](docs/README.md) · [**交互式可视化架构网页**](docs/architecture.html) · [引擎全景架构与帧流水线](docs/architecture.md) · [全部 26 个模块总索引](docs/modules.md) · [模块依赖边界与 CI 守卫](docs/module-boundaries.md) · [基础设施与并发原语](docs/infrastructure.md) · [UE6 文档中心（29 模块）](docs/ue6-audit/README.md) · [光照原理文档集](docs/lighting/README.md) · [开发与贡献指南](CONTRIBUTING.md)
 
 | Afterlight · 龙门天台 | Afterlight · 汐见食堂 | Kovir · 松林马道 | Kovir · 峡湾港镇 |
 | :---: | :---: | :---: | :---: |

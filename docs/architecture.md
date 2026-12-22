@@ -2,7 +2,7 @@
 
 > 本文档完整呈现 `NewRustEngine` 的 **6 层 26 Crate 依赖拓扑**、**五线程 + 双隔离工作池帧重叠流水线**、**从输入到 Swapchain 呈现的端到端单帧数据流**、**跨子系统核心数学基础**以及 **RTX 5070 真机实测基线**。
 
-[返回文档中心](./README.md) · [26 个模块总索引](./modules.md) · [模块依赖边界与 CI 守卫](./module-boundaries.md) · [基础设施与并发原语](./infrastructure.md) · [系统依赖与执行图](./system-graphs.md)
+[返回文档中心](./README.md) · [**交互式可视化架构网页**](./architecture.html) · [26 个模块总索引](./modules.md) · [模块依赖边界与 CI 守卫](./module-boundaries.md) · [基础设施与并发原语](./infrastructure.md) · [系统依赖与执行图](./system-graphs.md)
 
 ---
 
