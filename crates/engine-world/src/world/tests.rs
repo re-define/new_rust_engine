@@ -348,6 +348,9 @@ fn three_state_streaming_transitions_and_decoupled_simulation() {
     assert_eq!(s0.loaded_chunks, 0);
     assert_eq!(s0.unloaded_blueprints, 1);
 
+    let mut res_cursor = crate::MessageCursor::<crate::ResidencyEvent>::new();
+    let mut phys_cursor = crate::MessageCursor::<crate::PhysicsActivityEvent>::new();
+
     // 2. Inside preload band (between 256m and 384m from cell edge): Loaded (staged, hidden)
     let mid_x = f64::from(cfg.chunk_size_m + cfg.loading_range_m + cfg.preload_margin_m * 0.5);
     let s1 = world
@@ -355,19 +358,19 @@ fn three_state_streaming_transitions_and_decoupled_simulation() {
         .unwrap();
     assert_eq!(s1.loaded_chunks, 1);
     assert_eq!(s1.activated_chunks, 0);
-    assert!(world.drain_residency_changes().0.is_empty());
+    assert!(world.read_messages(&mut res_cursor).next().is_none());
 
-    // 3. Inside loading_range_m (<= 256m from cell edge): Activated (emits residency_entered, NEVER sets PHYSICS_ACTIVE!)
+    // 3. Inside loading_range_m (<= 256m from cell edge): Activated (emits ResidencyEvent, NEVER sets PHYSICS_ACTIVE!)
     let near_x = f64::from(cfg.chunk_size_m + cfg.loading_range_m * 0.5);
     let s2 = world
         .update_streaming(DVec3::new(near_x, 0.0, half))
         .unwrap();
     assert_eq!(s2.activated_chunks, 1);
     assert_eq!(s2.loaded_chunks, 0);
-    let (entered, exited) = world.drain_residency_changes();
-    assert_eq!(entered.len(), 1);
-    assert!(exited.is_empty());
-    let shrine = entered[0];
+    let res_events: Vec<_> = world.read_messages(&mut res_cursor).copied().collect();
+    assert_eq!(res_events.len(), 1);
+    assert!(res_events[0].activated);
+    let shrine = res_events[0].entity;
     assert!(world.is_entity_activated(shrine));
     let tags = world.get_row(shrine).unwrap().tags;
     assert!(!tags.intersects(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE));
@@ -388,7 +391,7 @@ fn three_state_streaming_transitions_and_decoupled_simulation() {
             .tags
             .contains(EntityTags::UAF_ACTIVE)
     );
-    world.take_streaming_physics_events();
+    let _ = world.read_messages(&mut phys_cursor).count();
 
     // 4. Downgrade Activated -> Loaded only after ring_hysteresis_m (32m).
     let edge_x = f64::from(cfg.chunk_size_m + cfg.loading_range_m + cfg.ring_hysteresis_m);
@@ -407,8 +410,26 @@ fn three_state_streaming_transitions_and_decoupled_simulation() {
         1
     );
     assert!(!world.is_entity_activated(shrine));
-    assert_eq!(world.drain_residency_changes().1, vec![shrine]);
-    assert_eq!(world.take_streaming_physics_events().1, vec![shrine]);
+    assert_eq!(
+        world
+            .read_messages(&mut res_cursor)
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![crate::ResidencyEvent {
+            entity: shrine,
+            activated: false
+        }]
+    );
+    assert_eq!(
+        world
+            .read_messages(&mut phys_cursor)
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![crate::PhysicsActivityEvent {
+            entity: shrine,
+            active: false
+        }]
+    );
     assert!(
         !world
             .get_row(shrine)

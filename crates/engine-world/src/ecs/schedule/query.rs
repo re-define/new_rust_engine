@@ -1,7 +1,7 @@
 //! Typed per-page borrow view (`PageView`), declarative `QueryBuilder`, and `Access` descriptors.
 
 use crate::ecs::{
-    Component, Components,
+    Component, ComponentTicks, Components,
     archetype::{Column, values, values_mut},
     pages,
     sparse::{SparseSet, TypeErasedSparse},
@@ -60,6 +60,8 @@ pub struct PageView<'a> {
     pub(super) active: Option<&'a pages::RowMask>,
     pub(super) contention: Option<&'a AtomicU64>,
     pub(super) fragments: Option<&'a HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
+    pub(super) last_run_tick: u64,
+    pub(super) ticks: Vec<(TypeId, &'a [ComponentTicks])>,
     pub(super) reads: Vec<(TypeId, &'a dyn Column)>,
     pub(super) writes: Vec<(TypeId, &'a mut dyn Column)>,
     pub(super) res_reads: Vec<(TypeId, &'a Resource)>,
@@ -71,6 +73,32 @@ impl<'a> PageView<'a> {
     #[inline]
     pub fn ids(&self) -> &'a [EntityId] {
         self.ids
+    }
+
+    /// World change tick captured on this system's previous execution (`0` on first run).
+    #[inline]
+    pub fn last_run_tick(&self) -> u64 {
+        self.last_run_tick
+    }
+
+    /// Per-row `ComponentTicks` slice for `T` (available for any read/changed/added component).
+    pub fn component_ticks<T: Component>(&self) -> Option<&'a [ComponentTicks]> {
+        let ty = TypeId::of::<T>();
+        self.ticks.iter().find_map(|&(k, t)| (k == ty).then_some(t))
+    }
+
+    /// Iterate row indices on this page where `T` changed since `last_run_tick()`.
+    pub fn changed_indices<T: Component>(&self) -> impl Iterator<Item = usize> + 'a {
+        let since = self.last_run_tick;
+        let ticks = self.component_ticks::<T>().unwrap_or(&[]);
+        (0..ticks.len()).filter(move |&i| ticks[i].changed > since)
+    }
+
+    /// Iterate row indices on this page where `T` was added since `last_run_tick()`.
+    pub fn added_indices<T: Component>(&self) -> impl Iterator<Item = usize> + 'a {
+        let since = self.last_run_tick;
+        let ticks = self.component_ticks::<T>().unwrap_or(&[]);
+        (0..ticks.len()).filter(move |&i| ticks[i].added > since)
     }
 
     /// Snapshot of the page's live `AtomicU64` contention bitmask.
@@ -205,6 +233,32 @@ impl QueryBuilder {
         self
     }
 
+    /// Filter: only dispatch pages where component `T` changed since this system's last run.
+    pub fn changed<T: Component>(mut self) -> Self {
+        let ty = TypeId::of::<T>();
+        self.record::<T>();
+        if !self.access.reads.contains(&ty) && !self.access.writes.contains(&ty) {
+            self.access.reads.push(ty);
+        }
+        if !self.access.changed.contains(&ty) {
+            self.access.changed.push(ty);
+        }
+        self
+    }
+
+    /// Filter: only dispatch pages where component `T` was added since this system's last run.
+    pub fn added<T: Component>(mut self) -> Self {
+        let ty = TypeId::of::<T>();
+        self.record::<T>();
+        if !self.access.reads.contains(&ty) && !self.access.writes.contains(&ty) {
+            self.access.reads.push(ty);
+        }
+        if !self.access.added.contains(&ty) {
+            self.access.added.push(ty);
+        }
+        self
+    }
+
     pub fn resource<R: Component>(mut self) -> Self {
         let ty = TypeId::of::<R>();
         self.record::<R>();
@@ -241,6 +295,8 @@ pub struct Access {
     pub writes: Vec<TypeId>,
     pub with: Vec<TypeId>,
     pub without: Vec<TypeId>,
+    pub changed: Vec<TypeId>,
+    pub added: Vec<TypeId>,
     pub res_reads: Vec<TypeId>,
     pub res_writes: Vec<TypeId>,
     pub sparse_reads: Vec<TypeId>,

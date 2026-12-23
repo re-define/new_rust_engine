@@ -61,6 +61,7 @@ struct Node {
     after: Vec<SystemId>,
     callback: Callback,
     commands: Commands,
+    last_run_tick: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -112,6 +113,7 @@ impl Schedule {
             after: vec![],
             callback,
             commands: Commands::default(),
+            last_run_tick: 0,
         });
         id
     }

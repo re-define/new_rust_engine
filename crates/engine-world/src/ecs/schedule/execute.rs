@@ -9,10 +9,12 @@ use engine_jobs::WorkerPool;
 use std::sync::{Arc, atomic::Ordering};
 
 struct Job<'a> {
+    node_idx: usize,
     access: &'a Access,
     kernel: &'a Kernel,
     tables: Arc<[usize]>,
     domain: Option<crate::SimulationDomain>,
+    last_run_tick: u64,
     batches: Vec<PageView<'a>>,
     commands: &'a mut Commands,
 }
@@ -100,11 +102,14 @@ fn run_wave(
             );
         }
         let domain = n.domain();
+        let last_run_tick = n.last_run_tick;
         jobs.push(Job {
+            node_idx: i,
             access,
             kernel,
             commands: &mut n.commands,
             domain,
+            last_run_tick,
             tables: access.tables(&w.components),
             batches: vec![],
         });
@@ -120,7 +125,10 @@ fn run_wave(
     // Singleton jobs (pure Resource / SparseSet systems with no component columns).
     for job in &mut jobs {
         if job.access.is_singleton_only() {
-            job.batches.push(PageView::default());
+            job.batches.push(PageView {
+                last_run_tick: job.last_run_tick,
+                ..Default::default()
+            });
         }
     }
 
@@ -136,8 +144,22 @@ fn run_wave(
         for table in archetype.live_pages_mut() {
             let mut any_match = false;
             for (job, hit) in jobs.iter_mut().zip(&mut matching) {
-                *hit = job.tables.binary_search(&arch_idx).is_ok()
+                let mut ok = job.tables.binary_search(&arch_idx).is_ok()
                     && job.domain.is_none_or(|d| table.active.get(d).any());
+                if ok && (!job.access.changed.is_empty() || !job.access.added.is_empty()) {
+                    let since = job.last_run_tick;
+                    ok = job
+                        .access
+                        .changed
+                        .iter()
+                        .all(|&ty| table.cols.get(ty).is_some_and(|col| col.last > since))
+                        && job
+                            .access
+                            .added
+                            .iter()
+                            .all(|&ty| table.cols.get(ty).is_some_and(|col| col.last > since));
+                }
+                *hit = ok;
                 if *hit {
                     any_match = true;
                     job.batches.push(PageView {
@@ -145,6 +167,7 @@ fn run_wave(
                         active: job.domain.map(|d| table.active.get(d)),
                         contention: Some(&table.contention_mask),
                         fragments: Some(&table.fragments),
+                        last_run_tick: job.last_run_tick,
                         ..Default::default()
                     });
                 }
@@ -161,17 +184,16 @@ fn run_wave(
                         } else {
                             col.write_all(tick);
                         }
-                        jobs[writer_idx]
-                            .batches
-                            .last_mut()
-                            .unwrap()
-                            .writes
-                            .push((ty, &mut *col.data));
+                        let batch = jobs[writer_idx].batches.last_mut().unwrap();
+                        batch.ticks.push((ty, col.ticks.as_slice()));
+                        batch.writes.push((ty, &mut *col.data));
                     }
                 } else {
                     for (job, &hit) in jobs.iter_mut().zip(&matching) {
                         if hit && job.access.reads.contains(&ty) {
-                            job.batches.last_mut().unwrap().reads.push((ty, &*col.data));
+                            let batch = job.batches.last_mut().unwrap();
+                            batch.ticks.push((ty, col.ticks.as_slice()));
+                            batch.reads.push((ty, &*col.data));
                         }
                     }
                 }
@@ -179,16 +201,18 @@ fn run_wave(
         }
     }
 
-    // Bind Resources (mutable singleton or shared read across all matching batches).
-    for (&ty, r) in &mut w.resources {
+    // Bind Resources (mutable singleton or shared read across all matching batches),
+    // stamping `slot.ticks.changed = tick` on mutable resource accesses.
+    for (&ty, slot) in w.resources.iter_mut() {
         if let Some(job) = jobs.iter_mut().find(|j| j.access.res_writes.contains(&ty)) {
+            slot.ticks.changed = tick;
             if let Some(batch) = job.batches.first_mut() {
-                batch.res_writes.push((ty, &mut **r));
+                batch.res_writes.push((ty, &mut *slot.value));
             }
         } else {
             for job in jobs.iter_mut().filter(|j| j.access.res_reads.contains(&ty)) {
                 for b in &mut job.batches {
-                    b.res_reads.push((ty, &**r));
+                    b.res_reads.push((ty, &*slot.value));
                 }
             }
         }
@@ -214,6 +238,8 @@ fn run_wave(
         .flat_map(|j| &j.batches)
         .map(|b| b.ids.len())
         .sum();
+
+    let executed_nodes: Vec<usize> = jobs.iter().map(|j| j.node_idx).collect();
 
     if let Some(pool) = pool
         && count > 1
@@ -258,6 +284,9 @@ fn run_wave(
                 }
             }
         }
+    }
+    for node_idx in executed_nodes {
+        nodes[node_idx].last_run_tick = tick;
     }
     Ok(())
 }

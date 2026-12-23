@@ -32,6 +32,89 @@ impl<T: Asset> ErasedStorage for TypedStorage<T> {
     }
 }
 
+/// Independent per-consumer revision cursor into `AssetRegistry`'s change journal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AssetCursor {
+    revision: u64,
+}
+
+impl AssetCursor {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { revision: 0 }
+    }
+
+    #[inline]
+    pub const fn at(revision: u64) -> Self {
+        Self { revision }
+    }
+
+    #[inline]
+    pub const fn revision(self) -> u64 {
+        self.revision
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.revision = 0;
+    }
+}
+
+/// Typed result of polling `AssetRegistry::poll_changes(&mut cursor)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssetDelta {
+    /// No assets changed since `cursor`.
+    Unchanged,
+    /// Exact ordered sequence of assets inserted or replaced since `cursor`.
+    Changed(Vec<UntypedAssetRef>),
+    /// Change journal overflowed before `cursor` caught up; consumer must conservatively rebuild.
+    Overflowed,
+}
+
+impl AssetDelta {
+    #[inline]
+    pub fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Unchanged)
+    }
+
+    #[inline]
+    pub fn is_overflowed(&self) -> bool {
+        matches!(self, Self::Overflowed)
+    }
+
+    #[inline]
+    pub fn has_changes(&self) -> bool {
+        !self.is_unchanged()
+    }
+
+    /// Returns `Some(&[])` when unchanged, `Some(slice)` when changed, or `None` on overflow.
+    #[inline]
+    pub fn as_slice(&self) -> Option<&[UntypedAssetRef]> {
+        match self {
+            Self::Unchanged => Some(&[]),
+            Self::Changed(v) => Some(v.as_slice()),
+            Self::Overflowed => None,
+        }
+    }
+
+    /// Iterate `AssetId`s matching asset type `T`, or `None` on journal overflow.
+    pub fn ids_of<T: Asset>(&self) -> Option<impl Iterator<Item = AssetId> + '_> {
+        self.as_slice()
+            .map(|slice| slice.iter().filter_map(|r| r.cast::<T>().map(|h| h.id)))
+    }
+
+    /// True if journal overflowed or any changed asset of type `T` satisfies `pred`.
+    pub fn any_of<T: Asset>(&self, pred: impl Fn(AssetId) -> bool) -> bool {
+        match self.as_slice() {
+            Some(slice) => slice
+                .iter()
+                .filter_map(|r| r.cast::<T>().map(|h| h.id))
+                .any(pred),
+            None => true,
+        }
+    }
+}
+
 /// Open, thread-safe, type-erased Asset Registry.
 /// Entities store only `AssetHandle<T>` / `AssetId`; payloads live here behind `Arc<T>`.
 #[derive(Default)]
@@ -51,28 +134,35 @@ impl AssetRegistry {
         self.revision.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// None means that the reader must rebuild its projection. The returned
-    /// revision is captured under the same lock as the copied journal tail.
-    pub fn changes_since(&self, since: u64) -> (u64, Option<Vec<UntypedAssetRef>>) {
-        if self.revision() == since {
-            return (since, Some(Vec::new()));
+    /// Capture an `AssetCursor` positioned at the current registry revision.
+    #[inline]
+    pub fn cursor_now(&self) -> AssetCursor {
+        AssetCursor::at(self.revision())
+    }
+
+    /// Poll incremental asset insertions/replacements since `cursor`, advancing `cursor` atomically.
+    pub fn poll_changes(&self, cursor: &mut AssetCursor) -> AssetDelta {
+        if self.revision() == cursor.revision {
+            return AssetDelta::Unchanged;
         }
         let journal = self.journal.read().unwrap();
         let current = self.revision();
+        let since = cursor.revision;
+        cursor.revision = current;
         let Some(distance) = current
             .checked_sub(since)
             .filter(|&n| n <= journal.len() as u64)
         else {
-            return (current, None);
+            return AssetDelta::Overflowed;
         };
-        (
-            current,
-            Some(
-                journal
-                    .range(journal.len() - distance as usize..)
-                    .copied()
-                    .collect(),
-            ),
+        if distance == 0 {
+            return AssetDelta::Unchanged;
+        }
+        AssetDelta::Changed(
+            journal
+                .range(journal.len() - distance as usize..)
+                .copied()
+                .collect(),
         )
     }
 
@@ -158,14 +248,29 @@ fn asset_changes_are_typed_bounded_and_repeatable() {
     }
     let r = AssetRegistry::new();
     let a = r.insert_named("same", A);
-    let first = r.revision();
+    let mut c_first = r.cursor_now();
+    let mut c_zero = AssetCursor::new();
     let b = r.insert_named("same", B);
-    let (end, delta) = r.changes_since(first);
-    assert_eq!(delta, Some(vec![b.untyped()]));
-    assert_eq!(r.changes_since(0).1, Some(vec![a.untyped(), b.untyped()]));
+
+    let delta = r.poll_changes(&mut c_first);
+    assert_eq!(delta, AssetDelta::Changed(vec![b.untyped()]));
+    assert_eq!(delta.ids_of::<B>().unwrap().collect::<Vec<_>>(), vec![b.id]);
+    assert!(delta.ids_of::<A>().unwrap().next().is_none());
+    assert!(r.poll_changes(&mut c_first).is_unchanged());
+
+    let from_zero = r.poll_changes(&mut c_zero);
+    assert_eq!(
+        from_zero,
+        AssetDelta::Changed(vec![a.untyped(), b.untyped()])
+    );
+
+    let mut c_stale = AssetCursor::at(1);
+    let mut c_end = r.cursor_now();
     for _ in 0..4096 {
         r.insert_named("same", A);
     }
-    assert!(r.changes_since(first).1.is_none());
-    assert_eq!(r.changes_since(end).1.unwrap().len(), 4096);
+    let overflow = r.poll_changes(&mut c_stale);
+    assert!(overflow.is_overflowed());
+    assert!(overflow.any_of::<B>(|_| false));
+    assert_eq!(r.poll_changes(&mut c_end).as_slice().unwrap().len(), 4096);
 }

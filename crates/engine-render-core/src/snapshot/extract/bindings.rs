@@ -98,16 +98,9 @@ impl RenderWorld {
                 }
             }
         };
-        if self.tick != 0
-            && let Some(removed) = world.removed_since::<T>(self.tick)
-        {
-            for id in removed {
-                update(self, id, None);
-            }
-        }
-        for (id, &v) in world.query_changed::<T>(self.tick) {
-            update(self, id, Some(v));
-        }
+        world
+            .delta::<T>(self.tick)
+            .apply(|id, next| update(self, id, next.copied()));
     }
     pub(super) fn prepare(
         &mut self,
@@ -119,10 +112,10 @@ impl RenderWorld {
         self.dirty.clear();
         self.discontinuities.clear();
         let switched = self.source != world.world_id();
-        let (revision, changes) = assets.changes_since(self.asset_revision);
-        macro_rules! missed { ($($ty:ty),*) => { $(world.removed_since::<$ty>(self.tick).is_none())||* }; }
+        let asset_delta = assets.poll_changes(&mut self.asset_cursor);
+        macro_rules! overflowed { ($($ty:ty),*) => { $(world.delta::<$ty>(self.tick).is_overflowed())||* }; }
         let rebuild = switched
-            || missed!(
+            || overflowed!(
                 MeshComponent,
                 AssemblyComponent,
                 MaterialComponent,
@@ -137,7 +130,7 @@ impl RenderWorld {
                 BoneSocketAttachment,
                 SkeletonComponent
             );
-        if rebuild || changes.is_none() || self.foliage_offsets != offsets {
+        if rebuild || asset_delta.is_overflowed() || self.foliage_offsets != offsets {
             self.stats.retired = self.blocks.len();
             self.blocks.clear();
             self.dependents.clear();
@@ -147,7 +140,7 @@ impl RenderWorld {
         }
         self.bounds.begin_frame(
             assets,
-            changes.as_deref(),
+            asset_delta.as_slice(),
             rebuild && self.source != 0,
             |source| {
                 if let Some(blocks) = self.dependents.get(&source) {
@@ -155,7 +148,6 @@ impl RenderWorld {
                 }
             },
         );
-        self.asset_revision = revision;
         self.foliage_offsets = offsets;
         if rebuild {
             self.source = world.world_id();

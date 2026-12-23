@@ -70,7 +70,7 @@ fn agent_domains_wake_independently_including_outside_the_physics_ring() -> anyh
         (12., [0, 1, 1, 1]),
         (34., [0, 0, 0, 0]),
     ] {
-        sets.refresh(&mut w, &mut roster, DVec3::X * x, &sim_cfg, &[], &[]);
+        sets.refresh(&mut w, &mut roster, DVec3::X * x, &sim_cfg);
         let a = sets.counts;
         assert_eq!([a.physics, a.animation, a.mover, a.ai], active);
         let tags = w.get_row(id).unwrap().tags;
@@ -108,8 +108,7 @@ fn independent_rigid_body_resumes_with_both_velocities() -> anyhow::Result<()> {
     );
     let mut step = |x, prev: &PhysicsOutputBuffer| {
         let mut packet = PhysicsInputBuffer::default();
-        let (entered, exited) = w.drain_residency_changes();
-        bindings.refresh_activity(&mut w, DVec3::X * x, &phys_cfg, &entered, &exited);
+        bindings.refresh_activity(&mut w, DVec3::X * x, &phys_cfg);
         bindings.sync(&mut w, &assets, prev, &mut packet);
         packet
     };
@@ -156,53 +155,42 @@ fn loaded_staged_cell_never_activates_physics_until_promoted_to_activated() -> a
         ..Default::default()
     });
     let mut bindings = BodyBindings::default();
+    let mut observer_cursor = engine_world::MessageCursor::<engine_world::ResidencyEvent>::new();
     let prev = PhysicsOutputBuffer::default();
 
     // Camera at x = 440m -> cell (0,0) is Loaded (staged hidden), NOT Activated!
     let s_loaded = w.update_streaming(DVec3::new(440.0, 0.0, 64.0))?;
     assert_eq!(s_loaded.loaded_chunks, 1);
     assert_eq!(s_loaded.activated_chunks, 0);
-    let (entered, exited) = w.drain_residency_changes();
-    assert!(entered.is_empty());
+    assert!(w.read_messages(&mut observer_cursor).next().is_none());
     let mut packet = PhysicsInputBuffer::default();
-    bindings.refresh_activity(
-        &mut w,
-        DVec3::new(440.0, 0.0, 64.0),
-        &phys_cfg,
-        &entered,
-        &exited,
-    );
+    bindings.refresh_activity(&mut w, DVec3::new(440.0, 0.0, 64.0), &phys_cfg);
     bindings.sync(&mut w, &assets, &prev, &mut packet);
     assert!(packet.spawn_bodies.is_empty());
 
-    // Move closer (x = 120m) -> cell promotes Loaded -> Activated; physics module independently activates it!
+    // Move closer (x = 120m) -> cell promotes Loaded -> Activated; BOTH BodyBindings and our
+    // independent observer cursor receive the ResidencyEvent without destructive drain!
     let s_act = w.update_streaming(DVec3::new(120.0, 0.0, 64.0))?;
     assert_eq!(s_act.activated_chunks, 1);
-    let (entered, exited) = w.drain_residency_changes();
+    let entered: Vec<_> = w
+        .read_messages(&mut observer_cursor)
+        .filter(|e| e.activated)
+        .collect();
     assert_eq!(entered.len(), 1);
     packet.clear();
-    bindings.refresh_activity(
-        &mut w,
-        DVec3::new(120.0, 0.0, 64.0),
-        &phys_cfg,
-        &entered,
-        &exited,
-    );
+    bindings.refresh_activity(&mut w, DVec3::new(120.0, 0.0, 64.0), &phys_cfg);
     bindings.sync(&mut w, &assets, &prev, &mut packet);
     assert_eq!(packet.spawn_bodies.len(), 1);
 
     // Move back to preload ring (x = 440m) -> cell toggles Activated -> Loaded; physics removes body immediately!
     w.update_streaming(DVec3::new(440.0, 0.0, 64.0))?;
-    let (entered, exited) = w.drain_residency_changes();
+    let exited: Vec<_> = w
+        .read_messages(&mut observer_cursor)
+        .filter(|e| !e.activated)
+        .collect();
     assert_eq!(exited.len(), 1);
     packet.clear();
-    bindings.refresh_activity(
-        &mut w,
-        DVec3::new(440.0, 0.0, 64.0),
-        &phys_cfg,
-        &entered,
-        &exited,
-    );
+    bindings.refresh_activity(&mut w, DVec3::new(440.0, 0.0, 64.0), &phys_cfg);
     bindings.sync(&mut w, &assets, &prev, &mut packet);
     assert_eq!(packet.remove_bodies.len(), 1);
     Ok(())
@@ -240,13 +228,20 @@ fn sparse_agents_handle_policy_multiple_origins_and_recycling() -> anyhow::Resul
     let other = agents[2047];
     let child = w.spawn(Default::default())?;
     w.insert_component(child, AgentPart(id));
-    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg, &[], &[]);
-    assert_eq!(w.take_streaming_physics_events().0, [id]);
-    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg, &[], &[]);
+    let mut phys_cursor = engine_world::MessageCursor::<engine_world::PhysicsActivityEvent>::new();
+    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg);
+    assert_eq!(
+        w.read_messages(&mut phys_cursor)
+            .filter(|e| e.active)
+            .map(|e| e.entity)
+            .collect::<Vec<_>>(),
+        [id]
+    );
+    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg);
     assert_eq!(sets.work, [0]);
     assert_eq!(sets.counts.checked, 1);
     w.set_simulation_origins(&[w.component::<MoverComponent>(other).unwrap().state.position])?;
-    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg, &[], &[]);
+    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg);
     assert_eq!(sets.work, [0, 2047]);
     w.insert_component(
         other,
@@ -255,27 +250,20 @@ fn sparse_agents_handle_policy_multiple_origins_and_recycling() -> anyhow::Resul
             ..Default::default()
         },
     );
-    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg, &[], &[]);
+    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg);
     assert_eq!(sets.work, [0]);
     w.remove_component::<AgentPolicy>(other);
-    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg, &[], &[]);
+    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg);
     assert_eq!(sets.work, [0, 2047]);
     let mid = (sim_cfg.ai.exit_m + sim_cfg.background_ai_m) * 0.5;
-    sets.refresh(
-        &mut w,
-        &mut agents,
-        DVec3::X * mid as f64,
-        &sim_cfg,
-        &[],
-        &[],
-    );
+    sets.refresh(&mut w, &mut agents, DVec3::X * mid as f64, &sim_cfg);
     assert_eq!(sets.counts.background, 1);
     sets.tick_background(&mut w, &agents, 0.25, 0.25);
     assert_eq!(sets.counts.background_ticks, 1);
     w.despawn(id);
     let replacement = w.spawn(Default::default())?;
     assert_eq!(id.index, replacement.index);
-    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg, &[], &[]);
+    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg);
     assert!(!w.is_alive(child));
     assert!(w.is_alive(replacement));
     assert_eq!(sets.work, [2046]);
@@ -312,11 +300,16 @@ fn streamed_agent_joins_at_commit_and_leaves_with_its_generation() -> anyhow::Re
     });
     let sim_cfg = SimulationActivationConfig::default();
     let mut edits = Commands::default();
-    sets.refresh(&mut w, &mut ids, DVec3::ZERO, &sim_cfg, &[], &[]);
+    let mut res_cursor = engine_world::MessageCursor::<engine_world::ResidencyEvent>::new();
+    sets.refresh(&mut w, &mut ids, DVec3::ZERO, &sim_cfg);
     let mut retired = None;
     for _ in 0..3 {
         w.update_streaming(DVec3::ZERO)?;
-        let id = w.drain_residency_changes().0[0];
+        let id = w
+            .read_messages(&mut res_cursor)
+            .find(|e| e.activated)
+            .unwrap()
+            .entity;
         assert_ne!(retired, Some(id));
         edits.apply(&mut w)?;
         assert!(w.component::<AgentActivity>(id).is_none());
@@ -324,7 +317,7 @@ fn streamed_agent_joins_at_commit_and_leaves_with_its_generation() -> anyhow::Re
         edits.apply(&mut w)?;
         assert!(!actor(id).install(&mut w));
         assert!(submit(&mut w).spawn_bodies.is_empty());
-        sets.refresh(&mut w, &mut ids, DVec3::ZERO, &sim_cfg, &[], &[]);
+        sets.refresh(&mut w, &mut ids, DVec3::ZERO, &sim_cfg);
         assert_eq!(ids, [id]);
         assert_eq!(sets.work, [0]);
         let input = submit(&mut w);
@@ -335,7 +328,7 @@ fn streamed_agent_joins_at_commit_and_leaves_with_its_generation() -> anyhow::Re
         // Rebinding before the old slot is compacted must still produce one job.
         w.remove_component::<AgentActivity>(id);
         assert!(bind_agent(&mut w, actor(id), &mut ids));
-        sets.refresh(&mut w, &mut ids, DVec3::ZERO, &sim_cfg, &[], &[]);
+        sets.refresh(&mut w, &mut ids, DVec3::ZERO, &sim_cfg);
         assert_eq!(ids, [id]);
         assert_eq!(sets.work, [0]);
         let rebound = submit(&mut w);
@@ -343,7 +336,7 @@ fn streamed_agent_joins_at_commit_and_leaves_with_its_generation() -> anyhow::Re
         assert_eq!(rebound.spawn_bodies.len(), 1);
         actor(id).enqueue(&mut edits);
         w.update_streaming(DVec3::Z * 4000.)?;
-        sets.refresh(&mut w, &mut ids, DVec3::ZERO, &sim_cfg, &[], &[]);
+        sets.refresh(&mut w, &mut ids, DVec3::ZERO, &sim_cfg);
         assert!(!w.is_alive(id));
         assert!(ids.is_empty());
         assert!(sets.work.is_empty());
@@ -406,10 +399,10 @@ fn npc_sleep_and_resume_unify_pose_body_and_trigger_lifetime() -> anyhow::Result
     let sim_cfg = SimulationActivationConfig::default();
     let mut sets = AgentSets::default();
     // A cold, distant actor must not enter the solver for one frame.
-    sets.refresh(&mut w, &mut agents, DVec3::Z * 500., &sim_cfg, &[], &[]);
+    sets.refresh(&mut w, &mut agents, DVec3::Z * 500., &sim_cfg);
     assert!(!w.component::<AgentActivity>(id).unwrap().systems.mover);
     assert!(submit(&mut w, 0).spawn_bodies.is_empty());
-    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg, &[], &[]);
+    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg);
     assert_eq!(submit(&mut w, 1).spawn_bodies.len(), 1);
     assert!(w.get_row(id).unwrap().tags.contains(flags));
     w.component_mut::<UafInstance>(id)
@@ -427,7 +420,7 @@ fn npc_sleep_and_resume_unify_pose_body_and_trigger_lifetime() -> anyhow::Result
         .state
         .velocity = Vec3::X;
     w.set_world_transform(id, feet, Quat::IDENTITY, None);
-    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg, &[], &[]);
+    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg);
     assert!(!w.get_row(id).unwrap().tags.intersects(flags));
     assert_eq!(submit(&mut w, 0).remove_bodies, vec![id]);
     assert_eq!(w.world_position(id), Some(feet));
@@ -439,13 +432,13 @@ fn npc_sleep_and_resume_unify_pose_body_and_trigger_lifetime() -> anyhow::Result
             max_pose_hz: 10.,
         },
     );
-    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg, &[], &[]);
+    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg);
     assert!(!w.component::<AgentActivity>(id).unwrap().systems.mover);
     let policy = w.component_mut::<AgentPolicy>(id).unwrap();
     assert_eq!(policy.interval(0., false), 0.1);
     assert_eq!(policy.interval(0.1, true), 0.);
     policy.enabled = true;
-    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg, &[], &[]);
+    sets.refresh(&mut w, &mut agents, DVec3::ZERO, &sim_cfg);
     assert!(w.component::<AgentActivity>(id).unwrap().resumed);
     let resumed = submit(&mut w, 1);
     assert_eq!(resumed.spawn_bodies[0].position, pos);
@@ -457,11 +450,11 @@ fn npc_sleep_and_resume_unify_pose_body_and_trigger_lifetime() -> anyhow::Result
         Vec3::X
     );
     assert_eq!(resumed.trigger_zones, vec![(id, Vec3::Y)]);
-    sets.refresh(&mut w, &mut agents, feet, &sim_cfg, &[], &[]);
+    sets.refresh(&mut w, &mut agents, feet, &sim_cfg);
     assert!(!w.component::<AgentActivity>(id).unwrap().resumed);
     assert!(submit(&mut w, 1).spawn_bodies.is_empty());
     w.despawn(id);
-    sets.refresh(&mut w, &mut agents, feet, &sim_cfg, &[], &[]);
+    sets.refresh(&mut w, &mut agents, feet, &sim_cfg);
     assert!(agents.is_empty());
     assert_eq!(submit(&mut w, 0).remove_bodies, vec![id]);
     Ok(())
@@ -664,5 +657,102 @@ fn fast_geo_colliders_sync_directly_to_query_world_without_ecs_entities() -> any
             .raycast(DVec3::new(0.0, 5.0, 0.0), glam::Vec3::NEG_Y, 10.0, None)
             .is_none()
     );
+    Ok(())
+}
+
+#[test]
+fn runtime_relationships_cascade_despawn_and_resource_ticks_wake_sleeping_agents()
+-> anyhow::Result<()> {
+    let mut w = World::new(Default::default(), 2)?;
+    register_runtime_ecs_metadata(&mut w);
+
+    // 1. Registered `AgentPart` & `BoneCollider` relationships cascade-despawn immediately on
+    // owner despawn without waiting for any manual sweep!
+    let owner = w.spawn(EntitySpawnDesc {
+        tags: EntityTags::PERSISTENT,
+        ..Default::default()
+    })?;
+    let part = w.spawn(Default::default())?;
+    let bone = w.spawn(Default::default())?;
+    w.insert_component(part, AgentPart(owner));
+    // `AgentPart` on_insert hook automatically links `ChildOf(owner)` without manual `world.attach`!
+    assert_eq!(w.parent(part), Some(owner));
+    w.insert_component(
+        bone,
+        crate::BoneCollider {
+            owner,
+            joint: 2,
+            weight: 1.0,
+            stiffness: 0.0,
+            damping: 0.0,
+        },
+    );
+    let joint_child = w.spawn(Default::default())?;
+    w.insert_component(
+        joint_child,
+        engine_physics::JointLink {
+            parent: owner,
+            parent_anchor: Vec3::ZERO,
+            child_anchor: Vec3::Y,
+            angular_limit: None,
+        },
+    );
+    assert_eq!(
+        w.component::<JointChildren>(owner).map(|c| c.0.as_slice()),
+        Some(&[joint_child][..])
+    );
+    assert_eq!(
+        w.component::<AgentParts>(owner).map(|p| p.0.as_slice()),
+        Some(&[part][..])
+    );
+    assert_eq!(
+        w.component::<crate::physical::BoneColliders>(owner)
+            .map(|p| p.0.as_slice()),
+        Some(&[bone][..])
+    );
+    w.despawn(owner);
+    assert!(!w.is_alive(part));
+    assert!(!w.is_alive(bone));
+    assert!(w.is_alive(joint_child));
+    assert!(
+        w.component::<engine_physics::JointLink>(joint_child)
+            .is_none()
+    );
+
+    // 2. Expanding `SimulationActivationConfig` as a tracked resource automatically wakes
+    // sleeping agents on the next refresh even while the camera stays stationary!
+    let mut sim_cfg = split_activation();
+    w.insert_resource(sim_cfg);
+    let mut sets = AgentSets::default();
+    let mut roster = Vec::new();
+    let actor = w.spawn(EntitySpawnDesc {
+        world_position: DVec3::X * 60.0,
+        tags: EntityTags::HAS_SKELETON | EntityTags::PERSISTENT,
+        ..Default::default()
+    })?;
+    let mut uaf = UafInstance::new(actor, 1, 0., false);
+    uaf.palette.push(glam::Mat4::IDENTITY);
+    assert!(bind_agent(
+        &mut w,
+        NpcAgent {
+            entity: actor,
+            mover: MoverComponent::new(actor, DVec3::X * 60.0, Quat::IDENTITY),
+            uaf,
+            mesh_root_rot: Quat::IDENTITY,
+            behavior: Box::new(Idle),
+            warp_targets: vec![],
+        },
+        &mut roster
+    ));
+    sets.refresh(&mut w, &mut roster, DVec3::ZERO, &sim_cfg);
+    assert_eq!(sets.counts.active, 0);
+    assert_eq!(sets.counts.dormant, 1);
+
+    // Widen AI/Mover/Anim activation band via tracked resource mutation while origin stays at ZERO.
+    sim_cfg.animation.active = engine_core::ActivationBand::new(80.0, 90.0);
+    *w.resource_mut::<SimulationActivationConfig>().unwrap() = sim_cfg;
+    sets.refresh(&mut w, &mut roster, DVec3::ZERO, &sim_cfg);
+    assert_eq!(sets.counts.animation, 1);
+    assert_eq!(sets.counts.active, 1);
     Ok(())
 }

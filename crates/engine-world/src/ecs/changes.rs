@@ -15,7 +15,7 @@ struct Removed {
     lost_through: u64,
     entries: VecDeque<(u64, EntityId)>,
 }
-pub(super) struct Changes {
+pub(crate) struct Changes {
     pub id: u64,
     pub(super) tick: u64,
     written: HashMap<TypeId, u64>,
@@ -39,6 +39,10 @@ impl Changes {
     }
     pub fn write(&mut self, ty: TypeId) {
         self.written.insert(ty, self.tick);
+    }
+    #[inline]
+    pub(super) fn was_written_after(&self, ty: TypeId, since: u64) -> bool {
+        self.written.get(&ty).is_some_and(|&t| t > since)
     }
     pub fn remove(&mut self, ty: TypeId, id: EntityId, tick: u64) {
         self.remove_batch(ty, std::slice::from_ref(&id), tick);
@@ -80,17 +84,17 @@ impl World {
         added: bool,
     ) -> impl Iterator<Item = (EntityId, &T)> {
         let key = TypeId::of::<T>();
+        let sparse_iter = self
+            .sparse
+            .set::<T>()
+            .into_iter()
+            .flat_map(move |set| super::query_typed::sparse_changed_iter(set, since, added));
         // A structural entry may introduce any column in that signature.
         // Ordinary writes affect only their own component type. Keep exact
         // row stamps as the authority after these cheap rejection tests.
-        let check_writes = !added
-            && self
-                .components
-                .changes
-                .written
-                .get(&key)
-                .is_some_and(|&t| t > since);
-        self.components
+        let check_writes = !added && self.components.changes.was_written_after(key, since);
+        let table_iter = self
+            .components
             .matching(key)
             .iter()
             .map(|&i| &self.components.tables[i])
@@ -108,7 +112,8 @@ impl World {
                         .then_some((t.ids[i], &vs[i]))
                 }))
             })
-            .flatten()
+            .flatten();
+        table_iter.chain(sparse_iter)
     }
     pub fn query_changed<T: Component>(&self, since: u64) -> impl Iterator<Item = (EntityId, &T)> {
         self.changed_rows(since, false)

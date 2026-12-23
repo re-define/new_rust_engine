@@ -4,7 +4,7 @@ use super::*;
 use crate::AgentController;
 use engine_mover::MoverComponent;
 use engine_uaf::UafInstance;
-use engine_world::streaming::chunk_coord;
+use engine_world::{MessageCursor, PhysicsActivityEvent, ResidencyEvent, streaming::chunk_coord};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -47,6 +47,9 @@ pub(crate) struct AgentSets {
     /// UE 5.10 MassLOD 250-bucket count-capped LOD & ±10% staggered tick scheduler.
     pub lod_buckets: engine_world::LodBucketScheduler,
     lod_inputs: Vec<engine_world::LodEntityInput>,
+    /// Independent non-destructive message cursors into `World`'s unified structural event bus.
+    residency_cursor: MessageCursor<ResidencyEvent>,
+    physics_activity_cursor: MessageCursor<PhysicsActivityEvent>,
 }
 
 impl AgentSets {
@@ -81,25 +84,37 @@ impl AgentSets {
         npcs: &mut Vec<EntityId>,
         origin: DVec3,
         sim_cfg: &SimulationActivationConfig,
-        residency_entered: &[EntityId],
-        residency_exited: &[EntityId],
     ) {
+        let missed_messages = w.messages_missed(&self.residency_cursor)
+            || w.messages_missed(&self.physics_activity_cursor);
+        let residency_events: Vec<EntityId> = w
+            .read_messages(&mut self.residency_cursor)
+            .map(|ev| ev.entity)
+            .collect();
+        let physics_events: Vec<EntityId> = w
+            .read_messages(&mut self.physics_activity_cursor)
+            .map(|ev| ev.entity)
+            .collect();
+        let sim_cfg_changed = w.is_resource_changed::<SimulationActivationConfig>(self.tick);
+
         let rebuild = self.world_id != w.world_id()
             || self.size != npcs.len()
-            || w.has_removed_since::<AgentActivity>(self.tick)
-            || w.query_added::<AgentActivity>(self.tick).next().is_some()
-            || w.has_removed_since::<MoverComponent>(self.tick)
-            || w.has_removed_since::<AgentController>(self.tick)
-            || w.query_added::<MoverComponent>(self.tick).next().is_some()
-            || w.query_added::<AgentController>(self.tick).next().is_some()
-            || w.query_added::<UafInstance>(self.tick).next().is_some()
-            || w.removed_since::<AgentPolicy>(self.tick).is_none();
+            || missed_messages
+            || w.delta::<AgentActivity>(self.tick).has_added_or_removed()
+            || w.delta::<MoverComponent>(self.tick).has_added_or_removed()
+            || w.delta::<AgentController>(self.tick).has_added_or_removed()
+            || w.delta::<UafInstance>(self.tick).has_added()
+            || w.delta::<AgentPolicy>(self.tick).is_overflowed();
         let cfg = w.config();
         let mut counts = AgentCounts::default();
         self.thinking.clear();
         self.candidates.clear();
         self.changed.clear();
-        if rebuild || w.query_changed::<AgentPart>(self.tick).next().is_some() {
+        // When `register_runtime_ecs_metadata` is active, `AgentPart` cascades automatically
+        // on owner despawn; skip scanning in production and only sweep unregistered test worlds.
+        if !w.is_component_registered::<AgentPart>()
+            && (rebuild || w.delta::<AgentPart>(self.tick).has_any())
+        {
             let retired: Vec<_> = w
                 .query::<AgentPart>()
                 .filter_map(|(id, p)| (!w.is_alive(p.0)).then_some(id))
@@ -141,20 +156,21 @@ impl AgentSets {
             }));
         } else {
             self.candidates.append(&mut self.awake);
-            let changed = w
-                .query_changed::<AgentPolicy>(self.tick)
-                .map(|(id, _)| id)
-                .chain(w.removed_since::<AgentPolicy>(self.tick).unwrap())
-                .chain(w.simulation_changes())
-                .chain(residency_entered.iter().copied())
-                .chain(residency_exited.iter().copied());
-            for id in changed {
+            w.delta::<AgentPolicy>(self.tick).apply(|id, _| {
+                if let Some(a) = w.component::<AgentActivity>(id) {
+                    self.candidates.push(a.slot);
+                }
+            });
+            for id in physics_events.into_iter().chain(residency_events) {
                 if let Some(a) = w.component::<AgentActivity>(id) {
                     self.candidates.push(a.slot);
                 }
             }
         }
-        if self.origins.first() != Some(&origin) || self.origins[1..] != *w.simulation_origins() {
+        if sim_cfg_changed
+            || self.origins.first() != Some(&origin)
+            || self.origins[1..] != *w.simulation_origins()
+        {
             self.origins.clear();
             self.origins.push(origin);
             self.origins.extend_from_slice(w.simulation_origins());
@@ -284,6 +300,9 @@ impl AgentSets {
         for (id, active) in self.simulation_edits.drain(..) {
             w.set_entity_activity(id, active);
         }
+        // Skip our own self-emitted `PhysicsActivityEvent`s without affecting sibling consumers
+        // (`BodyBindings`, `physical::reconcile`), which read through independent `MessageCursor`s.
+        let _ = w.read_messages(&mut self.physics_activity_cursor).count();
         self.cold.retain(|&i| {
             w.component::<UafInstance>(npcs[i])
                 .is_some_and(|a| a.palette.is_empty())

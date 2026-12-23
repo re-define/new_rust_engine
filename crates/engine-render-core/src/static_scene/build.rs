@@ -225,7 +225,7 @@ impl Sources {
             has_wind: out.pages.iter().any(|p| p.wind),
             pages: out.pages.into(),
             dependencies,
-            revision: assets.revision(),
+            cursor: assets.cursor_now(),
             leaf_m: cfg.leaf_m,
             archive: None,
         });

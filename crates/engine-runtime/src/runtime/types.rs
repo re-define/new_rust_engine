@@ -130,6 +130,8 @@ pub(super) struct AnimationScratch {
     pub(super) events: Vec<(EntityId, engine_uaf::AnimationNotify)>,
     pub(super) physical: HashMap<EntityId, crate::physical::PhysicalPose>,
     pub(super) binding_tick: u64,
+    pub(super) physics_activity_cursor:
+        engine_world::MessageCursor<engine_world::PhysicsActivityEvent>,
     pub(super) inputs: Vec<ActorInput>,
     pub(super) selection: Vec<EntityId>,
     pub(super) movement: Vec<MovementResult>,

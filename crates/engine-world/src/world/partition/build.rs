@@ -142,7 +142,7 @@ impl Build {
         if desired == ChunkResidency::Activated
             && let Some(page) = fast_geo
         {
-            w.fast_geo.mount(page);
+            w.mount_fast_geo_page(page);
         }
         let arena = &mut w.spatial.arena;
         if let Some(extra) = self.extra {
@@ -161,7 +161,7 @@ impl Build {
                 header.archetype_id = SHARED;
             }
         }
-        let mut entered = false;
+        let mut entered_ids = Vec::new();
         for (i, (id, source_row, source_layer)) in self.ids.into_iter().enumerate() {
             let loc = &mut w.registry.locations[id.index as usize];
             debug_assert!(!loc.alive && loc.generation == id.generation);
@@ -176,8 +176,7 @@ impl Build {
             loc.source_row = source_row;
             loc.source_layer = source_layer;
             if desired == ChunkResidency::Activated {
-                w.activity.residency_entered.push(id);
-                entered = true;
+                entered_ids.push(id);
             }
         }
         w.spatial
@@ -188,8 +187,10 @@ impl Build {
             .extend(self.blocks);
         w.components
             .publish_columns(self.components, &mut w.registry);
-        if entered || desired == ChunkResidency::Activated {
-            w.activity.residency_epoch = w.activity.residency_epoch.wrapping_add(1);
+        if !entered_ids.is_empty() {
+            w.emit_residency_batch(&entered_ids, true);
+        } else if desired == ChunkResidency::Activated {
+            w.events.residency_epoch = w.events.residency_epoch.wrapping_add(1);
         }
         w.activity.active_foliage_count += self.foliage;
         w.activity.entity_count += self.count.total() as u32;
@@ -238,6 +239,8 @@ mod tests {
             detail_entities: vec![row; 10],
             ..Default::default()
         });
+        let mut res_cursor = crate::MessageCursor::<crate::ResidencyEvent>::new();
+        let mut phys_cursor = crate::MessageCursor::<crate::PhysicsActivityEvent>::new();
         let away = StreamSources::camera(DVec3::X * 2000.);
         let near = StreamSources::camera(DVec3::ZERO);
         w.stream_sync(away)?;
@@ -246,7 +249,7 @@ mod tests {
         assert_eq!(w.query::<LightComponent>().count(), 0);
         assert_eq!(w.registry.slots().iter().filter(|l| l.alive).count(), 0);
         assert!(w.query::<crate::AssemblyComponent>().next().is_none());
-        assert_eq!(w.pending_residency_changes().0.len(), 0);
+        assert!(w.peek_messages(&res_cursor).next().is_none());
         // Moving away cancels the staged build and reclaims every arena block.
         assert_eq!(w.stream_frame(away)?.pending_builds, 0);
         assert_eq!(w.arena().used_blocks_count(), 0);
@@ -255,9 +258,14 @@ mod tests {
         assert_eq!((stats.total_entities, stats.activated_chunks), (10, 1));
         assert_eq!(w.query::<LightComponent>().count(), 10);
         assert_eq!(w.query::<crate::AssemblyComponent>().count(), 10);
-        // Streaming emits residency_entered, NEVER mutates PHYSICS_ACTIVE directly!
-        assert_eq!(w.drain_residency_changes().0.len(), 10);
-        assert!(w.take_streaming_physics_events().0.is_empty());
+        // Streaming emits ResidencyEvent, NEVER mutates PHYSICS_ACTIVE directly!
+        assert_eq!(
+            w.read_messages(&mut res_cursor)
+                .filter(|e| e.activated)
+                .count(),
+            10
+        );
+        assert!(w.read_messages(&mut phys_cursor).next().is_none());
         for (id, _) in w.query::<LightComponent>() {
             assert_eq!(w.name(id), Some("hidden"));
             assert!(w.is_entity_activated(id));
@@ -304,11 +312,14 @@ mod tests {
         assert_eq!(w.stream_frame(away)?.pending_builds, 0);
         assert_eq!(w.arena().used_blocks_count(), 0);
 
-        // Stage into Loaded (hidden from simulation and rendering, zero residency_entered).
+        let mut res_cursor = crate::MessageCursor::<crate::ResidencyEvent>::new();
+        let mut phys_cursor = crate::MessageCursor::<crate::PhysicsActivityEvent>::new();
+
+        // Stage into Loaded (hidden from simulation and rendering, zero ResidencyEvent).
         let s_loaded = wait(&mut w, preload, |s| s.deferred_transitions == 0)?;
         assert_eq!((s_loaded.total_entities, s_loaded.loaded_chunks), (5, 1));
         assert_eq!(s_loaded.activated_chunks, 0);
-        assert!(w.drain_residency_changes().0.is_empty());
+        assert!(w.read_messages(&mut res_cursor).next().is_none());
 
         let id = w.query::<crate::AssemblyComponent>().next().unwrap().0;
         let block = w.location(id).unwrap().block_id;
@@ -321,7 +332,12 @@ mod tests {
             assert_eq!(s_act.activated_chunks, 1);
             assert_eq!(s_act.committed_entities, 0);
             assert!(w.is_entity_activated(id));
-            assert_eq!(w.drain_residency_changes().0.len(), 5);
+            assert_eq!(
+                w.read_messages(&mut res_cursor)
+                    .filter(|e| e.activated)
+                    .count(),
+                5
+            );
 
             // Simulate physics module activating this entity, then cell deactivates back to Loaded.
             w.set_entity_domain_active(id, crate::SimulationDomain::Physics, true);
@@ -332,7 +348,7 @@ mod tests {
                     .contains(EntityTags::PHYSICS_ACTIVE)
             );
             assert_eq!(w.query_active::<u32>().count(), 1);
-            w.take_streaming_physics_events();
+            let _ = w.read_messages(&mut phys_cursor).count();
 
             let s_deact = w.stream_sync(preload)?;
             assert_eq!(s_deact.loaded_chunks, 1);
@@ -342,8 +358,21 @@ mod tests {
             assert_eq!(w.location(id).unwrap().block_id, block);
             assert_eq!(w.name(id), Some("bridge"));
             assert_eq!(w.query_active::<u32>().count(), 0);
-            assert_eq!(w.take_streaming_physics_events(), (vec![], vec![id]));
-            assert_eq!(w.drain_residency_changes().1.len(), 5);
+            assert_eq!(
+                w.read_messages(&mut phys_cursor)
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![crate::PhysicsActivityEvent {
+                    entity: id,
+                    active: false
+                }]
+            );
+            assert_eq!(
+                w.read_messages(&mut res_cursor)
+                    .filter(|e| !e.activated)
+                    .count(),
+                5
+            );
         }
 
         // Unload frees every block cleanly.

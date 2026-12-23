@@ -4,11 +4,17 @@
 pub mod block_soa;
 pub mod ecs;
 pub use ecs::{
-    Access, AssemblyComponent, Bundle, ClusterGeometryComponent, Commands, Component,
-    ComponentTicks, DrawDistance, GeometryMode, MaterialComponent, MaterialInstanceComponent,
-    MeshComponent, NameComponent, PageStats, PageView, Phase, PhysicsProxyComponent, QueryBuilder,
-    Schedule, ShadowComponent, SkeletonComponent, SkinComponent, SparseSet, SystemContext,
-    SystemId, TextureOverrideComponent, TintComponent, VisibilityComponent,
+    Access, Added, AssemblyComponent, BoneSocketChildren, Bundle, Changed, ChildOf, Children,
+    ClusterGeometryComponent, Commands, Component, ComponentDelta, ComponentHookFn, ComponentMeta,
+    ComponentRegistration, ComponentRegistry, ComponentTicks, DrawDistance, EntityLifecycleEvent,
+    GeometryMode, HookContext, HookKind, HookQueue, KinematicPoseEvent, MaterialComponent,
+    MaterialInstanceComponent, MeshComponent, MessageChannel, MessageCursor, NameComponent,
+    ObserverId, OnAdd, OnInsert, OnRemove, OnReplace, PageStats, PageView, Phase,
+    PhysicsActivityEvent, PhysicsProxyComponent, QueryBuilder, Relationship, RelationshipTarget,
+    Removed, RemovedEvents, ResMut, ResidencyEvent, Schedule, ShadowComponent, SkeletonComponent,
+    SkinChildren, SkinComponent, SparseSet, StoragePolicy, StructuralEvent, SystemContext,
+    SystemId, TextureOverrideComponent, TintComponent, VisibilityComponent, With, Without,
+    WorldFetch, WorldFilter,
 };
 pub mod data_layers;
 pub use data_layers::{
@@ -38,7 +44,7 @@ pub use persistence::{
 pub mod representation;
 pub mod scene_graph;
 pub mod spatial_hash;
-pub use spatial_hash::{SpatialEntry, SpatialGridMode, SpatialHashGrid};
+pub use spatial_hash::{SpatialEntry, SpatialGridMode, SpatialHashGrid, SpatialIndexed};
 pub mod state_stream;
 pub use state_stream::{
     Interpolatable, Pow2ChunkedStorage, StateHandle, StateStream, StateStreamConsumer,
@@ -60,5 +66,6 @@ pub use streaming::{
     StreamView, StreamingConfig, StreamingSource, StreamingStats, SystemActivity, ViewCoverage,
 };
 pub use world::{
-    BoneSocketAttachment, EntityLocation, EntitySpawnDesc, MigrationRequest, SpatialChunk, World,
+    BoneSocketAttachment, EntityLocation, EntitySpawnDesc, MigrationRequest, SimulationOrigins,
+    SpatialChunk, StreamingSources, World,
 };

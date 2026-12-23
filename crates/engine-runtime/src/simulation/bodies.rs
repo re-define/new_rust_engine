@@ -1,12 +1,15 @@
 //! Reconcile the desired ECS state once before sending the physics packet.
 //! Scene-authored bodies and streamed asset proxies share the same exit path.
 
-use engine_assets::{AssetRegistry, PhysicsProxyAsset};
+use engine_assets::{AssetCursor, AssetRegistry, PhysicsProxyAsset};
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_physics::{
     BodyKind, PhysicsActivationConfig, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer,
 };
-use engine_world::{ChunkResidency, PhysicsProxyComponent, SimulationDomain, World};
+use engine_world::{
+    ChunkResidency, FastGeoDelta, KinematicPoseEvent, MessageCursor, PhysicsActivityEvent,
+    PhysicsProxyComponent, ResidencyEvent, SimulationDomain, World,
+};
 use glam::{DVec3, Quat, Vec3};
 use std::collections::{HashMap, HashSet};
 
@@ -69,13 +72,23 @@ pub(crate) struct BodyBindings {
     tick: u64,
     replaced: HashSet<EntityId>,
     links: HashMap<EntityId, engine_physics::JointLink>,
+    live_links_by_parent: HashMap<EntityId, Vec<EntityId>>,
+    pending_links_by_parent: HashMap<EntityId, Vec<EntityId>>,
+    link_world_id: u64,
+    link_tick: u64,
+    body_events: Vec<EntityId>,
     dirty: Vec<EntityId>,
     seen: HashSet<EntityId>,
     pub(super) waiting: HashSet<EntityId>,
-    revision: u64,
+    asset_cursor: AssetCursor,
     // Only unresolved asset dependencies can block an active cell.
     pending_cells: HashSet<glam::IVec3>,
     pose_changes: Vec<EntityId>,
+    /// Independent non-destructive message cursors into `World`'s unified structural event bus.
+    residency_cursor: MessageCursor<ResidencyEvent>,
+    physics_activity_cursor: MessageCursor<PhysicsActivityEvent>,
+    kinematic_pose_cursor: MessageCursor<KinematicPoseEvent>,
+    fast_geo_cursor: MessageCursor<FastGeoDelta>,
     /// Live surrogate static collider bodies spawned directly from zero-entity `FastGeoPage`s.
     fast_geo_bodies: HashMap<engine_world::FastGeoPageKey, Vec<EntityId>>,
 }
@@ -136,25 +149,28 @@ impl BodyBindings {
     /// Physics-owned activation pass: evaluates `PhysicsActivationConfig` independently over
     /// all `Activated` non-agent physics entities (both streamed cells and runtime/persistent bodies).
     /// Entities inside `Loaded` or `Unloaded` cells are guaranteed inactive.
+    /// Reads `ResidencyEvent` through its own non-destructive `MessageCursor`.
     pub fn refresh_activity(
         &mut self,
         world: &mut World,
         origin: DVec3,
         cfg: &PhysicsActivationConfig,
-        residency_entered: &[EntityId],
-        residency_exited: &[EntityId],
     ) {
-        for &id in residency_exited {
-            if self.tracked_set.remove(&id) {
-                self.dirty.push(id);
+        let events: Vec<ResidencyEvent> = world
+            .read_messages(&mut self.residency_cursor)
+            .copied()
+            .collect();
+        for ev in events {
+            if ev.activated {
+                self.track_candidate(world, ev.entity);
+            } else if self.tracked_set.remove(&ev.entity) {
+                self.dirty.push(ev.entity);
             }
-        }
-        for &id in residency_entered {
-            self.track_candidate(world, id);
         }
         // Discover newly attached PhysicsProxyComponents (e.g. runtime spawns or deferred commands).
         let added_proxies: Vec<EntityId> = world
-            .query_changed::<PhysicsProxyComponent>(self.proxy_scan_tick)
+            .delta::<PhysicsProxyComponent>(self.proxy_scan_tick)
+            .changed()
             .map(|(id, _)| id)
             .collect();
         self.proxy_scan_tick = world.change_tick();
@@ -233,24 +249,27 @@ impl BodyBindings {
             && (!world.blueprints().contains_key(&cell)
                 || world.chunk_residency(cell) == ChunkResidency::Activated)
     }
-    /// A journal gap means all bound proxies need to be checked.
+    /// A journal gap or missed message epoch means all bound proxies need to be checked.
     fn collect_changes(
         &mut self,
         world: &mut World,
         assets: &AssetRegistry,
     ) -> Option<HashSet<AssetId>> {
-        let (entered, exited) = world.take_streaming_physics_events();
-        self.dirty.extend(entered);
-        self.dirty.extend(exited);
-        let start = self.dirty.len();
+        let missed_events = world.messages_missed(&self.physics_activity_cursor);
         self.dirty.extend(
             world
-                .query_changed::<PhysicsProxyComponent>(self.tick)
-                .map(|(id, _)| id),
+                .read_messages(&mut self.physics_activity_cursor)
+                .map(|ev| ev.entity),
         );
-        if let Some(removed) = world.removed_since::<PhysicsProxyComponent>(self.tick) {
-            self.dirty.extend(removed);
-        } else {
+        if missed_events {
+            self.dirty.extend(self.live.keys().copied());
+            self.dirty.extend(self.waiting.iter().copied());
+            self.dirty.extend(self.tracked.iter().copied());
+        }
+        let start = self.dirty.len();
+        let delta = world.delta::<PhysicsProxyComponent>(self.tick);
+        if !delta.apply(|id, _| self.dirty.push(id)) {
+            self.dirty.extend(delta.changed().map(|(id, _)| id));
             self.dirty.extend(
                 self.live
                     .iter()
@@ -259,14 +278,12 @@ impl BodyBindings {
             self.dirty.extend(self.waiting.iter().copied());
         }
         self.tick = world.change_tick();
-        let (revision, delta) = assets.changes_since(self.revision);
-        let changed = delta.map(|keys| {
-            keys.into_iter()
-                .filter_map(|key| key.cast::<PhysicsProxyAsset>().map(|k| k.id))
-                .collect::<HashSet<_>>()
-        });
+        let asset_delta = assets.poll_changes(&mut self.asset_cursor);
+        let changed = asset_delta
+            .ids_of::<PhysicsProxyAsset>()
+            .map(|ids| ids.collect::<HashSet<_>>());
         let reload = |key: AssetId| changed.as_ref().is_none_or(|set| set.contains(&key));
-        if revision != self.revision && changed.as_ref().is_none_or(|keys| !keys.is_empty()) {
+        if asset_delta.has_changes() && changed.as_ref().is_none_or(|keys| !keys.is_empty()) {
             self.dirty.extend(self.waiting.iter().copied());
             self.dirty.extend(
                 self.live
@@ -274,7 +291,6 @@ impl BodyBindings {
                     .filter_map(|(&id, key)| key.is_some_and(reload).then_some(id)),
             );
         }
-        self.revision = revision;
         self.dirty[start..].sort_unstable_by_key(|id| id.to_u64());
         changed
     }
@@ -290,6 +306,7 @@ impl BodyBindings {
         let changed = self.collect_changes(world, assets);
         let reload = |key: AssetId| changed.as_ref().is_none_or(|set| set.contains(&key));
         self.replaced.clear();
+        self.body_events.clear();
         let motion = Motion {
             previous,
             indices: Default::default(),
@@ -337,6 +354,7 @@ impl BodyBindings {
                     {
                         world.insert_component(id, v);
                     }
+                    self.body_events.push(id);
                     input.remove_bodies.push(id);
                 }
                 continue;
@@ -351,6 +369,7 @@ impl BodyBindings {
                     continue;
                 }
                 self.live.remove(&id);
+                self.body_events.push(id);
                 input.remove_bodies.push(id);
                 self.replaced.insert(id);
             }
@@ -428,11 +447,19 @@ impl BodyBindings {
                 input.bone_owners.push((id, bone.owner));
             }
             self.live.insert(id, source);
+            self.body_events.push(id);
             input.spawn_bodies.push(body);
         }
         // Controller capsules and animated bones have dedicated target producers.
         // All other authored colliders follow world transform edits before any character sweeps.
-        world.drain_physics_poses(&mut self.pose_changes);
+        self.pose_changes.clear();
+        self.pose_changes.extend(
+            world
+                .read_messages(&mut self.kinematic_pose_cursor)
+                .map(|ev| ev.entity),
+        );
+        self.pose_changes.sort_unstable_by_key(|id| id.to_u64());
+        self.pose_changes.dedup();
         for &id in &self.pose_changes {
             if !self.live.contains_key(&id) || world.component::<crate::BoneCollider>(id).is_some()
             {
@@ -469,22 +496,39 @@ impl BodyBindings {
 
     fn sync_fast_geo(
         &mut self,
-        world: &mut World,
+        world: &World,
         assets: &AssetRegistry,
         input: &mut PhysicsInputBuffer,
     ) {
-        let deltas = world.drain_fast_geo_deltas();
+        let deltas: Vec<FastGeoDelta> = if world.messages_missed(&self.fast_geo_cursor) {
+            let _ = world.read_messages(&mut self.fast_geo_cursor).count();
+            for (_, ids) in self.fast_geo_bodies.drain() {
+                input.remove_bodies.extend(ids);
+            }
+            world
+                .fast_geo_pages()
+                .map(|page| FastGeoDelta::Mounted {
+                    key: page.key(),
+                    page: std::sync::Arc::clone(page),
+                })
+                .collect()
+        } else {
+            world
+                .read_messages(&mut self.fast_geo_cursor)
+                .cloned()
+                .collect()
+        };
         if deltas.is_empty() {
             return;
         }
         for delta in deltas {
             match delta {
-                engine_world::FastGeoDelta::Unmounted { key, .. } => {
+                FastGeoDelta::Unmounted { key, .. } => {
                     if let Some(ids) = self.fast_geo_bodies.remove(&key) {
                         input.remove_bodies.extend(ids);
                     }
                 }
-                engine_world::FastGeoDelta::Mounted { key, page } => {
+                FastGeoDelta::Mounted { key, page } => {
                     if let Some(old) = self.fast_geo_bodies.remove(&key) {
                         input.remove_bodies.extend(old);
                     }
@@ -569,26 +613,92 @@ impl BodyBindings {
         }
     }
 
-    fn sync_links(&mut self, world: &World, input: &mut PhysicsInputBuffer) {
-        self.links.retain(|child, link| {
-            // Removing a body also destroys its constraints in the solver.
-            let keep = !self.replaced.contains(child)
-                && !self.replaced.contains(&link.parent)
-                && self.live.contains_key(child)
-                && self.live.contains_key(&link.parent)
-                && world.component::<engine_physics::JointLink>(*child) == Some(link);
-            if !keep {
-                input.remove_joints.push(*child);
+    fn remove_live_link(&mut self, child: EntityId, parent: EntityId) {
+        if let Some(kids) = self.live_links_by_parent.get_mut(&parent) {
+            if let Some(pos) = kids.iter().position(|&id| id == child) {
+                kids.swap_remove(pos);
             }
-            keep
-        });
-        for (child, link) in world.query::<engine_physics::JointLink>() {
-            if child != link.parent
-                && self.live.contains_key(&child)
-                && self.live.contains_key(&link.parent)
-                && self.links.insert(child, *link).is_none()
-            {
-                input.joints.push((child, *link));
+            if kids.is_empty() {
+                self.live_links_by_parent.remove(&parent);
+            }
+        }
+    }
+
+    fn record_pending_parent(&mut self, parent: EntityId, child: EntityId) {
+        let list = self.pending_links_by_parent.entry(parent).or_default();
+        if !list.contains(&child) {
+            list.push(child);
+        }
+    }
+
+    /// Incremental O(changed) joint synchronization driven by `world.delta::<JointLink>`,
+    /// `JointChildren` inverse relationships, and body lifecycle transitions (`self.body_events`).
+    fn sync_links(&mut self, world: &World, input: &mut PhysicsInputBuffer) {
+        let link_delta = world.delta::<engine_physics::JointLink>(self.link_tick);
+        let rebuild = self.link_world_id != world.world_id() || link_delta.is_overflowed();
+        if !rebuild && self.body_events.is_empty() && !link_delta.has_any() {
+            self.link_tick = world.change_tick();
+            return;
+        }
+
+        let mut candidates = Vec::new();
+        if rebuild {
+            self.link_world_id = world.world_id();
+            self.pending_links_by_parent.clear();
+            candidates.extend(self.links.keys().copied());
+            candidates.extend(world.query::<engine_physics::JointLink>().map(|(id, _)| id));
+        } else {
+            link_delta.apply(|id, _| candidates.push(id));
+            for i in 0..self.body_events.len() {
+                let entity = self.body_events[i];
+                candidates.push(entity);
+                if let Some(kids) = self.live_links_by_parent.get(&entity) {
+                    candidates.extend_from_slice(kids);
+                }
+                if let Some(kids) = self.pending_links_by_parent.remove(&entity) {
+                    candidates.extend(kids);
+                }
+                if let Some(kids) = world.component::<super::JointChildren>(entity) {
+                    candidates.extend_from_slice(&kids.0);
+                }
+            }
+        }
+        self.link_tick = world.change_tick();
+        if candidates.is_empty() {
+            return;
+        }
+        candidates.sort_unstable_by_key(|id| id.to_u64());
+        candidates.dedup();
+
+        for child in candidates {
+            let desired = world
+                .component::<engine_physics::JointLink>(child)
+                .copied()
+                .filter(|link| link.parent != child);
+            if let Some(&existing) = self.links.get(&child) {
+                let keep = !self.replaced.contains(&child)
+                    && !self.replaced.contains(&existing.parent)
+                    && self.live.contains_key(&child)
+                    && self.live.contains_key(&existing.parent)
+                    && desired == Some(existing);
+                if keep {
+                    continue;
+                }
+                self.links.remove(&child);
+                self.remove_live_link(child, existing.parent);
+                input.remove_joints.push(child);
+            }
+            if let Some(link) = desired {
+                if self.live.contains_key(&child) && self.live.contains_key(&link.parent) {
+                    self.links.insert(child, link);
+                    self.live_links_by_parent
+                        .entry(link.parent)
+                        .or_default()
+                        .push(child);
+                    input.joints.push((child, link));
+                } else if !self.live.contains_key(&link.parent) {
+                    self.record_pending_parent(link.parent, child);
+                }
             }
         }
     }

@@ -53,7 +53,7 @@ pub use foliage::{
     skin_foliage_mesh_in_bounds,
 };
 pub use gltf_loader::{GltfSceneData, load_gltf_scene, load_gltf_scene_with_options};
-pub use registry::{Asset, AssetRegistry};
+pub use registry::{Asset, AssetCursor, AssetDelta, AssetRegistry};
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use types::{
     ColliderShape, GpuSkinVertex, GpuVertex, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags,

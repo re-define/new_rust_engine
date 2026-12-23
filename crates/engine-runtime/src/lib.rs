@@ -8,7 +8,7 @@ pub use controls::{PlayerInput, SceneControls};
 pub mod higen;
 pub use higen::{HiGenAssetSpec, HiGenRuntime, HiGenRuntimeStats, HiGenSurface};
 mod physical;
-pub use physical::BoneCollider;
+pub use physical::{BoneCollider, BoneColliders};
 mod render_systems;
 pub use render_systems::default_render_systems;
 pub mod render_thread;
@@ -17,7 +17,8 @@ pub mod scene;
 mod simulation;
 pub use engine_telemetry as telemetry;
 pub use simulation::{
-    AgentActivity, AgentCounts, AgentPart, AgentPolicy, SimulationActivationConfig,
+    AgentActivity, AgentCounts, AgentPart, AgentParts, AgentPolicy, JointChildren,
+    SimulationActivationConfig,
 };
 
 pub use engine_core::system_graph::SystemSpec;

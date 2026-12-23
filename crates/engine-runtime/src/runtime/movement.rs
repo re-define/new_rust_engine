@@ -151,23 +151,18 @@ fn targets(
 
 impl EngineRuntime {
     pub(super) fn refresh_agents(&mut self, frame: &mut Frame<'_>) -> Result<()> {
-        // Drain pure 3-state residency changes once per frame and broadcast to every
-        // independent simulation domain (Physics, UAF Animation, Mover, AI).
-        let (entered, exited) = self.world.drain_residency_changes();
-        self.bodies.refresh_activity(
-            &mut self.world,
-            frame.ctx.simulation_origin,
-            &self.simulation.physics,
-            &entered,
-            &exited,
-        );
+        // Authoritative activation bands live directly in `World` resources (single source of
+        // truth with automatic resource change-tick invalidation).
+        let sim = self.simulation();
+        // Each simulation domain independently consumes `ResidencyEvent` and
+        // `PhysicsActivityEvent` through its own non-destructive `MessageCursor`.
+        self.bodies
+            .refresh_activity(&mut self.world, frame.ctx.simulation_origin, &sim.physics);
         self.agents.refresh(
             &mut self.world,
             &mut self.agent_ids,
             frame.ctx.simulation_origin,
-            &self.simulation,
-            &entered,
-            &exited,
+            &sim,
         );
         self.agents.tick_background(
             &mut self.world,

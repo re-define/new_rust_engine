@@ -1,5 +1,7 @@
 //! A tuple moves an entity directly to the union signature. Plan one
 //! transition per source archetype and stream directly into the target pages.
+//! If any bundle component declares `StoragePolicy::Sparse`, `requires`, or lifecycle hooks,
+//! falls back cleanly to per-component insertion inside one deferred structural scope.
 use super::archetype::{ColumnSpec, Table, spec};
 use super::*;
 
@@ -10,6 +12,27 @@ macro_rules! bundle {
     ($($t:ident $i:tt),+) => {
         impl<$($t:Component),+> Bundle for ($($t,)+) {
             fn insert(world:&mut World, entries:impl IntoIterator<Item=(EntityId,Self)>)->usize {
+                let special = $(
+                    world.meta.is_sparse(TypeId::of::<$t>())
+                    || world.meta.has_requires(TypeId::of::<$t>())
+                    || world.meta.has_hooks(TypeId::of::<$t>())
+                    || world.observers.has_observers(TypeId::of::<OnAdd<$t>>())
+                    || world.observers.has_observers(TypeId::of::<OnInsert<$t>>())
+                    || world.observers.has_observers(TypeId::of::<OnReplace<$t>>())
+                )||+;
+                if special {
+                    world.begin_structural_scope();
+                    let mut count = 0;
+                    for (id, bundle) in entries {
+                        if !world.is_alive(id) {
+                            continue;
+                        }
+                        $(world.insert_component(id, bundle.$i);)+
+                        count += 1;
+                    }
+                    world.end_structural_scope();
+                    return count;
+                }
                 world.apply_bundles(entries,&[$(spec::<$t>()),+],|bundle,table,row,tick|{
                     $(table.cols.get_mut(TypeId::of::<$t>()).unwrap().put(row,bundle.$i,tick);)+
                 })

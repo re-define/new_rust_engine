@@ -179,7 +179,7 @@ impl SlowStreamingPolicy {
 /// Weighted streaming anchor matching UE `FWorldPartitionStreamingSource`
 /// (priority `0` = highest .. `255` = lowest, optional radius override, sector cone,
 /// and target cell state `Loaded` vs `Activated`).
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct StreamingSource {
     pub position: DVec3,

@@ -1,6 +1,8 @@
-//! Parent-child transform hierarchy and skeletal bone-socket attachment on `World`.
+//! Parent-child transform hierarchy and skeletal bone-socket attachment on `World`,
+//! backed by generic `Relationship` (`ChildOf` <-> `Children`, `BoneSocketAttachment` <-> `BoneSocketChildren`).
 
 use super::{BoneSocketAttachment, World};
+use crate::ChildOf;
 use engine_core::EntityId;
 
 impl World {
@@ -19,7 +21,6 @@ impl World {
             return false;
         }
         self.insert_component(child, local);
-        self.hierarchy.mark_dirty(child);
         true
     }
 
@@ -64,39 +65,51 @@ impl World {
     }
 
     pub fn parent(&self, id: EntityId) -> Option<EntityId> {
-        self.hierarchy.parent(id)
+        self.component::<ChildOf>(id)
+            .map(|c| c.0)
+            .or_else(|| self.hierarchy.parent(id))
     }
 
+    /// Attach `child` to `parent` through the generic `ChildOf` <-> `Children` relationship.
+    /// Rejects dead entities and cycles without modifying the existing tree.
     pub fn attach(&mut self, child: EntityId, parent: EntityId) -> bool {
-        if !self.is_alive(child) || !self.is_alive(parent) {
+        if !self.is_alive(child) || !self.is_alive(parent) || child == parent {
             return false;
         }
-        self.hierarchy.attach(child, parent);
-        let attached = self.parent(child) == Some(parent);
-        if attached
-            && self
-                .component::<BoneSocketAttachment>(child)
-                .is_some_and(|a| a.parent != parent)
-        {
-            self.set_bone_attachment(child, None);
+        // Reject cycles up front so a rejected reparent never disturbs the existing tree.
+        let mut ancestor = Some(parent);
+        while let Some(id) = ancestor {
+            if id == child {
+                return false;
+            }
+            ancestor = self.parent(id);
         }
-        attached
+        self.insert_component(child, ChildOf(parent));
+        self.parent(child) == Some(parent)
     }
 
+    /// Detach `child` from its parent (and via relationship hook, clears any `BoneSocketAttachment`).
     pub fn detach(&mut self, child: EntityId) {
-        self.hierarchy.detach(child);
-        self.remove_component::<BoneSocketAttachment>(child);
+        if self.remove_component::<ChildOf>(child).is_none() {
+            // Fallback for any direct `SceneGraph` attachment without `ChildOf`.
+            self.hierarchy.detach(child);
+            self.remove_component::<BoneSocketAttachment>(child);
+        }
     }
 
-    /// Attach a socket atomically with its hierarchy link. Clearing a socket
-    /// keeps an ordinary parent link, detach removes both.
+    /// Attach a socket atomically with its hierarchy link via generic `Relationship` hooks.
+    /// Clearing a socket keeps an ordinary parent link; `detach` removes both.
     pub fn set_bone_attachment(
         &mut self,
         child: EntityId,
         attachment: Option<BoneSocketAttachment>,
     ) -> bool {
         if let Some(a) = attachment {
-            self.attach(child, a.parent) && self.insert_component(child, a)
+            if !self.attach(child, a.parent) {
+                return false;
+            }
+            self.insert_component(child, a)
+                && self.component::<BoneSocketAttachment>(child).is_some()
         } else {
             self.remove_component::<BoneSocketAttachment>(child);
             self.is_alive(child)

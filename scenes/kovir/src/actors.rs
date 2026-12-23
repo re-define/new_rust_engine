@@ -200,7 +200,8 @@ fn spawn_skinned_actor(
         let id = world.spawn(row)?;
         world.insert_component(id, spawn.draw);
         if let Some(parent) = owner {
-            world.attach(id, parent);
+            // `AgentPart(parent)` hook automatically attaches `ChildOf(parent)`, while
+            // `SkinComponent` relationship maintains `SkinChildren` on the pose source.
             world.insert_bundle(
                 id,
                 (

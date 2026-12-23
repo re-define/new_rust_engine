@@ -697,7 +697,6 @@ pub enum FastGeoDelta {
 #[derive(Default)]
 pub struct FastGeoRegistry {
     pages: HashMap<FastGeoPageKey, Arc<FastGeoPage>>,
-    deltas: Vec<FastGeoDelta>,
     total_instances: usize,
     total_colliders: usize,
     total_clusters: usize,
@@ -706,61 +705,45 @@ pub struct FastGeoRegistry {
 }
 
 impl FastGeoRegistry {
-    pub fn mount(&mut self, page: Arc<FastGeoPage>) {
+    pub fn mount(&mut self, page: Arc<FastGeoPage>) -> [Option<FastGeoDelta>; 2] {
         let key = page.key();
         if let Some(existing) = self.pages.get(&key)
             && Arc::ptr_eq(existing, &page)
         {
-            return;
+            return [None, None];
         }
+        let mut unmounted = None;
         if let Some(old) = self.pages.remove(&key) {
             self.total_instances -= old.total_instance_count();
             self.total_colliders -= old.colliders.len();
             self.total_clusters -= old.cluster_count();
             self.total_compressed_clusters -= old.compressed_cluster_count();
-            self.deltas.push(FastGeoDelta::Unmounted { key, page: old });
+            unmounted = Some(FastGeoDelta::Unmounted { key, page: old });
         }
+        let mut mounted = None;
         if !page.is_empty() {
             self.total_instances += page.total_instance_count();
             self.total_colliders += page.colliders.len();
             self.total_clusters += page.cluster_count();
             self.total_compressed_clusters += page.compressed_cluster_count();
-            self.deltas.push(FastGeoDelta::Mounted {
+            mounted = Some(FastGeoDelta::Mounted {
                 key,
                 page: page.clone(),
             });
             self.pages.insert(key, page);
         }
         self.version = self.version.wrapping_add(1);
+        [unmounted, mounted]
     }
 
-    pub fn unmount(&mut self, key: FastGeoPageKey) -> bool {
-        let Some(old) = self.pages.remove(&key) else {
-            return false;
-        };
+    pub fn unmount(&mut self, key: FastGeoPageKey) -> Option<FastGeoDelta> {
+        let old = self.pages.remove(&key)?;
         self.total_instances -= old.total_instance_count();
         self.total_colliders -= old.colliders.len();
         self.total_clusters -= old.cluster_count();
         self.total_compressed_clusters -= old.compressed_cluster_count();
-        self.deltas.push(FastGeoDelta::Unmounted { key, page: old });
         self.version = self.version.wrapping_add(1);
-        true
-    }
-
-    pub fn unmount_primary_for_chunk(&mut self, coord: IVec3) -> bool {
-        self.unmount(FastGeoPageKey { coord, page_tag: 0 })
-    }
-
-    pub fn unmount_all_for_chunk(&mut self, coord: IVec3) {
-        let keys: Vec<FastGeoPageKey> = self
-            .pages
-            .keys()
-            .copied()
-            .filter(|k| k.coord == coord)
-            .collect();
-        for key in keys {
-            self.unmount(key);
-        }
+        Some(FastGeoDelta::Unmounted { key, page: old })
     }
 
     #[inline]
@@ -802,14 +785,6 @@ impl FastGeoRegistry {
     pub fn version(&self) -> u64 {
         self.version
     }
-
-    pub fn drain_deltas(&mut self) -> Vec<FastGeoDelta> {
-        std::mem::take(&mut self.deltas)
-    }
-
-    pub fn pending_deltas(&self) -> &[FastGeoDelta] {
-        &self.deltas
-    }
 }
 
 #[cfg(test)]
@@ -850,6 +825,8 @@ mod tests {
             ..Default::default()
         });
 
+        let mut fg_cursor = crate::MessageCursor::<FastGeoDelta>::new();
+
         // Cold enter into Loaded (preload ring): FastGeo stays staged in memory, NOT mounted yet!
         let preload = StreamSources::camera(DVec3::X * 440.0);
         let stats_loaded = world.stream_sync(preload)?;
@@ -858,7 +835,7 @@ mod tests {
         assert_eq!(stats_loaded.activated_chunks, 0);
         assert_eq!(world.arena().used_blocks_count(), 0);
         assert_eq!(stats_loaded.fast_geo_pages, 0);
-        assert!(world.drain_fast_geo_deltas().is_empty());
+        assert!(world.read_messages(&mut fg_cursor).next().is_none());
 
         // O(1) toggle Loaded -> Activated: mounts staged FastGeo with 0 entities & 0 arena blocks!
         let near = StreamSources::camera(DVec3::ZERO);
@@ -868,7 +845,7 @@ mod tests {
         assert_eq!(stats_near.fast_geo_clusters, 1);
         assert_eq!(stats_near.fast_geo_instances, 128);
         assert_eq!(stats_near.fast_geo_colliders, 128);
-        let deltas = world.drain_fast_geo_deltas();
+        let deltas: Vec<_> = world.read_messages(&mut fg_cursor).cloned().collect();
         assert_eq!(deltas.len(), 1);
         assert!(matches!(deltas[0], FastGeoDelta::Mounted { .. }));
 
@@ -876,14 +853,14 @@ mod tests {
         let stats_back = world.stream_sync(preload)?;
         assert_eq!(stats_back.loaded_chunks, 1);
         assert_eq!(stats_back.fast_geo_pages, 0);
-        let deltas = world.drain_fast_geo_deltas();
+        let deltas: Vec<_> = world.read_messages(&mut fg_cursor).cloned().collect();
         assert_eq!(deltas.len(), 1);
         assert!(matches!(deltas[0], FastGeoDelta::Unmounted { .. }));
 
         // Re-activate Loaded -> Activated: re-mounts cached FastGeo in O(1) without I/O!
         let stats_again = world.stream_sync(near)?;
         assert_eq!(stats_again.fast_geo_pages, 1);
-        assert_eq!(world.drain_fast_geo_deltas().len(), 1);
+        assert_eq!(world.read_messages(&mut fg_cursor).count(), 1);
 
         // Move away -> Unloaded: FastGeo unmounts cleanly.
         let away = StreamSources::camera(DVec3::X * 5000.0);
@@ -892,7 +869,7 @@ mod tests {
         assert_eq!(stats_away.fast_geo_clusters, 0);
         assert_eq!(stats_away.fast_geo_instances, 0);
         assert_eq!(stats_away.fast_geo_colliders, 0);
-        let deltas = world.drain_fast_geo_deltas();
+        let deltas: Vec<_> = world.read_messages(&mut fg_cursor).cloned().collect();
         assert_eq!(deltas.len(), 1);
         assert!(matches!(deltas[0], FastGeoDelta::Unmounted { .. }));
         Ok(())

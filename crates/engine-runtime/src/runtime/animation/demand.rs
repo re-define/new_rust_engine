@@ -5,8 +5,7 @@ use super::*;
 mod tests;
 use engine_assets::MeshAsset;
 use engine_world::{
-    AssemblyComponent, BoneSocketAttachment, Component, MeshComponent, SkeletonComponent,
-    SkinComponent,
+    AssemblyComponent, BoneSocketAttachment, MeshComponent, SkeletonComponent, SkinComponent,
 };
 use std::collections::HashSet;
 
@@ -28,13 +27,6 @@ struct Demand {
     full_actors: HashSet<EntityId>,
     meshes: HashSet<AssetId>,
     sockets: Vec<usize>,
-}
-
-fn changed<T: Component>(world: &World, tick: u64, relevant: impl Fn(EntityId) -> bool) -> bool {
-    world
-        .removed_since::<T>(tick)
-        .is_none_or(|mut r| r.any(&relevant))
-        || world.query_changed::<T>(tick).any(|(id, _)| relevant(id))
 }
 
 // Collect each mesh once, independent of the actor count and bone numbering.
@@ -92,14 +84,19 @@ impl RigConsumers {
         self.dirty
             || self.source != world.world_id()
             || self.fallback != fallback
-            || world.query_added::<AgentActivity>(tick).next().is_some()
-            || world.has_removed_since::<AgentActivity>(tick)
-            || changed::<SkeletonComponent>(world, tick, actor_part)
-            || changed::<SkinComponent>(world, tick, |_| true)
-            || changed::<MeshComponent>(world, tick, actor_part)
-            || changed::<AssemblyComponent>(world, tick, actor_part)
-            || changed::<BoneSocketAttachment>(world, tick, |_| true)
-            || changed::<crate::BoneCollider>(world, tick, |_| true)
+            || world.delta::<AgentActivity>(tick).has_added_or_removed()
+            || world
+                .delta::<SkeletonComponent>(tick)
+                .has_any_matching(actor_part)
+            || world.delta::<SkinComponent>(tick).has_any()
+            || world
+                .delta::<MeshComponent>(tick)
+                .has_any_matching(actor_part)
+            || world
+                .delta::<AssemblyComponent>(tick)
+                .has_any_matching(actor_part)
+            || world.delta::<BoneSocketAttachment>(tick).has_any()
+            || world.delta::<crate::BoneCollider>(tick).has_any()
     }
 
     pub(super) fn refresh(
@@ -216,9 +213,11 @@ fn collect(
         };
         for &id in ids {
             part(id, id);
-        }
-        for (id, skin) in world.query::<SkinComponent>() {
-            part(id, skin.pose_source);
+            if let Some(children) = world.component::<engine_world::SkinChildren>(id) {
+                for &child in &children.0 {
+                    part(child, id);
+                }
+            }
         }
     }
     for (_, attachment) in world.query::<BoneSocketAttachment>() {

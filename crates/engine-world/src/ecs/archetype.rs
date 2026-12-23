@@ -185,7 +185,7 @@ pub(super) fn spec<T: Component>() -> ColumnSpec {
 type QueryPlans = RwLock<HashMap<Vec<TypeId>, Arc<[usize]>>>;
 pub(crate) struct Components {
     pub(super) tables: Vec<Archetype>,
-    pub(super) changes: Changes,
+    pub(crate) changes: Changes,
     pub(super) spawn_tables: [usize; 128],
     signatures: HashMap<Vec<TypeId>, usize>,
     edges: HashMap<(usize, TypeId), usize>,
@@ -330,6 +330,22 @@ impl Components {
         }
         (dst_page, new)
     }
+    pub(crate) fn entity_component_types(
+        &self,
+        id: EntityId,
+        registry: &EntityRegistry,
+    ) -> &[TypeId] {
+        let Some(loc) = registry.location(id) else {
+            return &[];
+        };
+        if loc.table == 0 {
+            return &[];
+        }
+        self.tables[loc.table as usize]
+            .pages
+            .get(loc.page as usize)
+            .map_or(&[], |p| &p.cols.keys)
+    }
     pub(crate) fn clear_entity(&mut self, id: EntityId, registry: &mut EntityRegistry) {
         let loc = registry.locations[id.index as usize];
         if loc.table == 0 {
@@ -398,14 +414,23 @@ impl World {
         &self,
         domain: crate::SimulationDomain,
     ) -> impl Iterator<Item = (EntityId, &T)> {
-        self.matching_pages(TypeId::of::<T>())
+        let table_iter = self
+            .matching_pages(TypeId::of::<T>())
             .flat_map(move |page| {
                 let values = page.get::<T>().unwrap();
                 page.active
                     .get(domain)
                     .indices(page.ids.len(), false)
                     .map(move |i| (page.ids[i], &values[i]))
+            });
+        let sparse_iter = self.sparse.set::<T>().into_iter().flat_map(move |set| {
+            set.iter().filter(move |&(id, _)| {
+                self.registry
+                    .location(id)
+                    .is_some_and(|loc| loc.activity.contains(domain))
             })
+        });
+        table_iter.chain(sparse_iter)
     }
     pub(super) fn matching_pages(&self, key: TypeId) -> impl Iterator<Item = &Table> {
         self.components
@@ -417,13 +442,53 @@ impl World {
 
 impl World {
     pub fn insert_component<T: Component>(&mut self, id: EntityId, value: T) -> bool {
+        let ty = TypeId::of::<T>();
+        if self.meta.is_sparse(ty) {
+            return self.insert_sparse_internal(id, value);
+        }
         let Some(loc) = self.registry.location(id) else {
+            return false;
+        };
+        let existed = self.components.tables[loc.table as usize]
+            .pages
+            .get(loc.page as usize)
+            .and_then(|p| p.cols.get(ty))
+            .is_some();
+
+        let needs_scope = self.meta.has_hooks(ty)
+            || (!existed && self.meta.has_requires(ty))
+            || self
+                .observers
+                .has_observers(TypeId::of::<super::OnAdd<T>>())
+            || self
+                .observers
+                .has_observers(TypeId::of::<super::OnInsert<T>>())
+            || self
+                .observers
+                .has_observers(TypeId::of::<super::OnReplace<T>>());
+
+        if needs_scope {
+            self.begin_structural_scope();
+        }
+        let tick = self.components.changes.advance();
+        if existed {
+            if self.meta.has_hooks(ty) {
+                self.run_component_hooks(id, ty, super::HookKind::OnReplace, tick);
+            }
+            self.emit_lifecycle_observer(super::OnReplace::<T>::new(id, tick));
+        } else if self.meta.has_requires(ty) {
+            self.ensure_component_requirements(id, ty);
+        }
+
+        // Re-read location in case `ensure_component_requirements` relocated the entity.
+        let Some(loc) = self.registry.location(id) else {
+            if needs_scope {
+                self.end_structural_scope();
+            }
             return false;
         };
         let c = &mut self.components;
         let from = loc.table as usize;
-        let ty = TypeId::of::<T>();
-        let tick = c.changes.advance();
         if let Some(col) = c.tables[from]
             .pages
             .get_mut(loc.page as usize)
@@ -440,27 +505,88 @@ impl World {
                 .unwrap()
                 .put(row, value, tick);
         }
+
+        if needs_scope {
+            if !existed {
+                self.run_component_hooks(id, ty, super::HookKind::OnAdd, tick);
+                self.emit_structural(super::StructuralEvent::ComponentAdded {
+                    entity: id,
+                    component: ty,
+                    tick,
+                });
+                self.emit_lifecycle_observer(super::OnAdd::<T>::new(id, tick));
+            } else {
+                self.emit_structural(super::StructuralEvent::ComponentReplaced {
+                    entity: id,
+                    component: ty,
+                    tick,
+                });
+            }
+            self.run_component_hooks(id, ty, super::HookKind::OnInsert, tick);
+            self.emit_structural(super::StructuralEvent::ComponentInserted {
+                entity: id,
+                component: ty,
+                tick,
+            });
+            self.emit_lifecycle_observer(super::OnInsert::<T>::new(id, tick));
+            self.end_structural_scope();
+        }
         true
     }
     pub fn remove_component<T: Component>(&mut self, id: EntityId) -> Option<T> {
-        let loc = self.registry.location(id)?;
-        let (from, row) = (loc.table as usize, loc.table_row as usize);
-        let c = &mut self.components;
         let ty = TypeId::of::<T>();
-        let col = c.tables[from]
+        if self.meta.is_sparse(ty) {
+            return self.remove_sparse_internal::<T>(id);
+        }
+        let loc = self.registry.location(id)?;
+        let (from, page_idx) = (loc.table as usize, loc.page as usize);
+        self.components.tables[from]
             .pages
-            .get_mut(loc.page as usize)?
+            .get(page_idx)?
             .cols
-            .get_mut(ty)?;
+            .get(ty)?;
+
+        let has_hook = self.meta.has_on_remove(ty);
+        let has_obs = self
+            .observers
+            .has_observers(TypeId::of::<super::OnRemove<T>>());
+        let needs_scope = has_hook || has_obs;
+        let tick = self.components.changes.advance();
+        if needs_scope {
+            self.begin_structural_scope();
+            if has_hook {
+                self.run_component_hooks(id, ty, super::HookKind::OnRemove, tick);
+            }
+        }
+        let loc = self.registry.location(id)?;
+        let (from, page_idx, row) = (
+            loc.table as usize,
+            loc.page as usize,
+            loc.table_row as usize,
+        );
+        let c = &mut self.components;
+        let col = c.tables[from].pages.get_mut(page_idx)?.cols.get_mut(ty)?;
         let old = values_mut::<T>(&mut *col.data).swap_remove(row);
         col.remove(row);
-        let tick = c.changes.advance();
         c.changes.remove(ty, id, tick);
         let to = c.toggle::<T>(from, false);
         c.relocate(&mut self.registry, id, to);
+        if needs_scope {
+            self.emit_structural(super::StructuralEvent::ComponentRemoved {
+                entity: id,
+                component: ty,
+                tick,
+            });
+            self.emit_lifecycle_observer(super::OnRemove::<T>::new(id, tick));
+            self.end_structural_scope();
+        }
         Some(old)
     }
     pub fn component<T: Component>(&self, id: EntityId) -> Option<&T> {
+        let ty = TypeId::of::<T>();
+        if self.meta.is_sparse(ty) {
+            return self.sparse(id);
+        }
         let loc = self.registry.location(id)?;
         self.components
             .page(loc)?
@@ -468,6 +594,10 @@ impl World {
             .get(loc.table_row as usize)
     }
     pub fn component_mut<T: Component>(&mut self, id: EntityId) -> Option<&mut T> {
+        let ty = TypeId::of::<T>();
+        if self.meta.is_sparse(ty) {
+            return self.sparse_mut(id);
+        }
         let loc = self.registry.location(id)?;
         let row = loc.table_row as usize;
         let c = &mut self.components;
@@ -475,9 +605,9 @@ impl World {
             .pages
             .get_mut(loc.page as usize)?
             .cols
-            .get_mut(TypeId::of::<T>())?;
+            .get_mut(ty)?;
         col.mark(row, c.changes.advance());
-        c.changes.write(TypeId::of::<T>());
+        c.changes.write(ty);
         col.ticks[row].changed = col.last;
         values_mut::<T>(&mut *col.data).get_mut(row)
     }
@@ -486,8 +616,11 @@ impl World {
             .map(|t| (t.ids.as_slice(), t.get::<T>().unwrap().as_slice()))
     }
     pub fn query<T: Component>(&self) -> impl Iterator<Item = (EntityId, &T)> {
-        self.query_batches()
-            .flat_map(|(ids, vs)| ids.iter().copied().zip(vs))
+        let table_iter = self
+            .query_batches::<T>()
+            .flat_map(|(ids, vs)| ids.iter().copied().zip(vs));
+        let sparse_iter = self.query_sparse::<T>();
+        table_iter.chain(sparse_iter)
     }
     pub fn query_mut<T: Component>(&mut self) -> impl Iterator<Item = (EntityId, &mut T)> {
         let tick = self.components.changes.advance();

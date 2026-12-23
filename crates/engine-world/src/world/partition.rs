@@ -50,10 +50,11 @@ pub(super) struct WorldPartition {
     changes: Vec<Transition>,
     representations: Option<crate::RepresentationIndex>,
     building: Option<build::Build>,
-    other_origins: Vec<DVec3>,
-    extra_sources: Vec<crate::StreamingSource>,
     last_stream_hash: Option<u64>,
-    policy_epoch: u64,
+    last_config_tick: u64,
+    /// Monotonic counter for structural blueprint/chunk/representation registry edits.
+    /// Config/origin/source edits invalidate `last_stream_hash` automatically via `World` resource ticks.
+    structural_epoch: u64,
     last_deferred: u32,
 }
 
@@ -62,8 +63,8 @@ impl WorldPartition {
         self.stream_index.configure_cell_size(chunk_size_m);
     }
 
-    fn invalidate_hash(&mut self) {
-        self.policy_epoch = self.policy_epoch.wrapping_add(1);
+    fn bump_structural_epoch(&mut self) {
+        self.structural_epoch = self.structural_epoch.wrapping_add(1);
         self.last_stream_hash = None;
     }
 }
@@ -71,7 +72,7 @@ impl WorldPartition {
 impl World {
     pub fn install_representations(&mut self, index: crate::RepresentationIndex) {
         self.partition.representations = Some(index);
-        self.partition.invalidate_hash();
+        self.partition.bump_structural_epoch();
     }
     pub fn representation_index(&self) -> Option<&crate::RepresentationIndex> {
         self.partition.representations.as_ref()
@@ -90,20 +91,26 @@ impl World {
         self.partition.stream_queue.use_pool(pool);
     }
     /// Extra world-partition anchor volumes in the same coordinate system.
+    /// Stored in `SimulationOrigins` resource so its change tick automatically invalidates streaming hashes.
     pub fn set_simulation_origins(&mut self, origins: &[DVec3]) -> Result<()> {
         anyhow::ensure!(
             origins.iter().all(|p| p.is_finite()),
             "non-finite streaming anchor origin"
         );
-        self.partition.other_origins.clear();
-        self.partition.other_origins.extend_from_slice(origins);
-        self.partition.invalidate_hash();
+        if let Some(res) = self.resource_mut::<SimulationOrigins>() {
+            res.0.clear();
+            res.0.extend_from_slice(origins);
+        } else {
+            self.insert_resource(SimulationOrigins(origins.to_vec()));
+        }
         Ok(())
     }
     pub fn simulation_origins(&self) -> &[DVec3] {
-        &self.partition.other_origins
+        self.resource::<SimulationOrigins>()
+            .map_or(&[], |res| res.0.as_slice())
     }
     /// Register weighted streaming anchors (split-screen players, portals, cinematic targets).
+    /// Stored in `StreamingSources` resource so its change tick automatically invalidates streaming hashes.
     pub fn set_streaming_sources(&mut self, sources: &[crate::StreamingSource]) -> Result<()> {
         for s in sources {
             anyhow::ensure!(
@@ -116,13 +123,17 @@ impl World {
                 "invalid StreamingSource"
             );
         }
-        self.partition.extra_sources.clear();
-        self.partition.extra_sources.extend_from_slice(sources);
-        self.partition.invalidate_hash();
+        if let Some(res) = self.resource_mut::<StreamingSources>() {
+            res.0.clear();
+            res.0.extend_from_slice(sources);
+        } else {
+            self.insert_resource(StreamingSources(sources.to_vec()));
+        }
         Ok(())
     }
     pub fn streaming_sources(&self) -> &[crate::StreamingSource] {
-        &self.partition.extra_sources
+        self.resource::<StreamingSources>()
+            .map_or(&[], |res| res.0.as_slice())
     }
     /// Override slow-streaming warning / collision-blocking policy at runtime.
     pub fn set_slow_streaming_policy(&mut self, policy: crate::SlowStreamingPolicy) -> Result<()> {
@@ -130,7 +141,11 @@ impl World {
         next.slow_streaming = policy;
         next.validate()?;
         self.config = next;
-        self.partition.invalidate_hash();
+        if let Some(cfg) = self.resource_mut::<StreamingConfig>() {
+            *cfg = next;
+        } else {
+            self.insert_resource(next);
+        }
         Ok(())
     }
 
@@ -139,21 +154,20 @@ impl World {
     pub fn unload_chunk(&mut self, coord: IVec3) {
         self.partition.stream_index.reset(coord);
         self.retire_blocks(coord, Retire::All);
-        self.fast_geo.unmount_primary_for_chunk(coord);
+        self.unmount_fast_geo_page(coord, 0);
         self.cancel_build(coord);
         self.partition.stream_queue.cancel(coord);
-        self.partition.invalidate_hash();
+        self.partition.bump_structural_epoch();
     }
 
     fn retire_blocks(&mut self, coord: IVec3, scope: Retire) {
-        self.fast_geo.unmount_primary_for_chunk(coord);
+        self.unmount_fast_geo_page(coord, 0);
         let Some(mut chunk) = self.spatial.chunks.remove(&coord) else {
             return;
         };
         let was_activated = chunk.residency == ChunkResidency::Activated;
         chunk.staged_fast_geo = None;
         self.components.retire_cell(coord, &mut self.registry);
-        let mut exited_any = false;
         chunk.blocks.retain(|&bid| {
             let header = self.spatial.arena.header(bid);
             let is_authored = matches!(header.archetype_id, AUTHORED | SHARED);
@@ -161,21 +175,15 @@ impl World {
                 return true;
             }
             let count = header.count as usize;
+            let entity_was_activated = was_activated || !is_authored;
             for i in 0..count {
                 let bytes = self.spatial.arena.block_bytes(bid);
                 let (id, tags) = (block_soa::ids(bytes)[i], block_soa::tags(bytes)[i]);
-                if was_activated || !is_authored {
-                    self.activity.residency_exited.push(id);
-                    exited_any = true;
-                }
-                self.retire_entity(id, tags);
+                self.retire_entity(id, tags, entity_was_activated);
             }
             self.spatial.arena.free_block(bid);
             false
         });
-        if exited_any {
-            self.activity.residency_epoch = self.activity.residency_epoch.wrapping_add(1);
-        }
         if !chunk.blocks.is_empty() {
             chunk.residency = ChunkResidency::Unloaded;
             self.spatial.chunks.insert(coord, chunk);
@@ -202,7 +210,7 @@ impl World {
             self.partition.stream_index.update_bounds(coord, bounds);
         }
         self.retire_blocks(coord, Retire::Authored);
-        self.partition.invalidate_hash();
+        self.partition.bump_structural_epoch();
     }
 
     pub fn blueprints(&self) -> &HashMap<IVec3, ChunkSource> {
@@ -225,7 +233,7 @@ impl World {
         view: StreamView,
         dt: Option<f32>,
     ) -> Result<StreamingStats> {
-        self.stream(sources, None, view, dt)
+        self.stream(sources, None, view, dt, &[])
     }
 
     pub fn stream_frame(&mut self, sources: StreamSources) -> Result<StreamingStats> {
@@ -234,6 +242,7 @@ impl World {
             Some(self.partition.stream_queue.frame),
             StreamView::default(),
             None,
+            &[],
         )
     }
 
@@ -245,7 +254,7 @@ impl World {
         frame_id: u64,
         dt: Option<f32>,
     ) -> Result<StreamingStats> {
-        self.stream(sources, Some(frame_id), view, dt)
+        self.stream(sources, Some(frame_id), view, dt, &[])
     }
 
     /// Stream concurrently across multiple camera viewports (split-screen, portals, PiP).
@@ -258,20 +267,19 @@ impl World {
         let Some(&(primary_src, primary_view)) = views.first() else {
             return Ok(self.last_streaming_stats);
         };
-        let saved_len = self.partition.extra_sources.len();
-        for &(src, _) in views.iter().skip(1) {
-            self.partition.extra_sources.push(crate::StreamingSource {
+        let extra_views: Vec<crate::StreamingSource> = views
+            .iter()
+            .skip(1)
+            .map(|&(src, _)| crate::StreamingSource {
                 position: src.view,
                 forward: (src.predicted - src.view).normalize_or_zero(),
                 priority: 16,
                 radius_override_m: 0.0,
                 sector_half_angle_rad: std::f32::consts::PI,
                 target_state: ChunkResidency::Activated,
-            });
-        }
-        let result = self.stream(primary_src, budget_frame, primary_view, dt);
-        self.partition.extra_sources.truncate(saved_len);
-        result
+            })
+            .collect();
+        self.stream(primary_src, budget_frame, primary_view, dt, &extra_views)
     }
 
     /// O(1) toggle between `Loaded` (staged hidden) and `Activated` (live in world).
@@ -290,8 +298,9 @@ impl World {
         let staged_fg = chunk.staged_fast_geo.clone();
         if desired == ChunkResidency::Activated {
             if let Some(page) = staged_fg {
-                self.fast_geo.mount(page);
+                self.mount_fast_geo_page(page);
             }
+            let mut entered_ids = Vec::new();
             let chunk = &self.spatial.chunks[&coord];
             for &bid in &chunk.blocks {
                 let owner = self.spatial.arena.header(bid).archetype_id;
@@ -299,13 +308,17 @@ impl World {
                     continue;
                 }
                 let bytes = self.spatial.arena.block_bytes(bid);
-                self.activity
-                    .residency_entered
-                    .extend_from_slice(block_soa::ids(bytes));
+                entered_ids.extend_from_slice(block_soa::ids(bytes));
             }
-            self.activity.residency_epoch = self.activity.residency_epoch.wrapping_add(1);
+            if !entered_ids.is_empty() {
+                self.emit_residency_batch(&entered_ids, true);
+            } else {
+                self.events.residency_epoch = self.events.residency_epoch.wrapping_add(1);
+            }
         } else if desired == ChunkResidency::Loaded {
-            self.fast_geo.unmount_primary_for_chunk(coord);
+            self.unmount_fast_geo_page(coord, 0);
+            let mut exited_ids = Vec::new();
+            let mut physics_exited = Vec::new();
             let chunk = &self.spatial.chunks[&coord];
             for &bid in &chunk.blocks {
                 let owner = self.spatial.arena.header(bid).archetype_id;
@@ -322,13 +335,20 @@ impl World {
                     );
                     if tags.contains(EntityTags::PHYSICS_ACTIVE) {
                         tags.remove(EntityTags::PHYSICS_ACTIVE);
-                        self.activity.exited_active_physics.push(id);
+                        physics_exited.push(id);
                     }
                     tags.remove(EntityTags::UAF_ACTIVE);
-                    self.activity.residency_exited.push(id);
+                    exited_ids.push(id);
                 }
             }
-            self.activity.residency_epoch = self.activity.residency_epoch.wrapping_add(1);
+            if !physics_exited.is_empty() {
+                self.emit_physics_activity_batch(&physics_exited, false);
+            }
+            if !exited_ids.is_empty() {
+                self.emit_residency_batch(&exited_ids, false);
+            } else {
+                self.events.residency_epoch = self.events.residency_epoch.wrapping_add(1);
+            }
         }
     }
 
@@ -509,10 +529,10 @@ impl World {
         if desired == ChunkResidency::Activated
             && let Some(page) = fast_geo
         {
-            self.fast_geo.mount(page);
+            self.mount_fast_geo_page(page);
         }
         let total = rows.counts();
-        let mut entered = false;
+        let mut entered_ids = Vec::new();
         for (index, mut d) in rows.into_rows().into_iter().enumerate() {
             let slot = total.slot(index);
             if !self.prepare_row(coord, slot, &mut d) {
@@ -523,13 +543,14 @@ impl World {
             loc.source_row = slot.1 as u32;
             loc.source_layer = slot.0.kind() as u8;
             if desired == ChunkResidency::Activated {
-                self.activity.residency_entered.push(id);
-                entered = true;
+                entered_ids.push(id);
             }
             stats.committed_entities += 1;
         }
-        if entered || desired == ChunkResidency::Activated {
-            self.activity.residency_epoch = self.activity.residency_epoch.wrapping_add(1);
+        if !entered_ids.is_empty() {
+            self.emit_residency_batch(&entered_ids, true);
+        } else if desired == ChunkResidency::Activated {
+            self.events.residency_epoch = self.events.residency_epoch.wrapping_add(1);
         }
         Ok(())
     }
@@ -565,6 +586,7 @@ impl World {
         budget_frame: Option<u64>,
         view: StreamView,
         dt: Option<f32>,
+        transient_sources: &[crate::StreamingSource],
     ) -> Result<StreamingStats> {
         use ChunkResidency::*;
         anyhow::ensure!(
@@ -582,25 +604,58 @@ impl World {
             ..Default::default()
         };
         self.partition.stream_queue.drain();
+        // Synchronize `StreamingConfig` resource edits automatically via resource change ticks
+        // so mutating `world.resource_mut::<StreamingConfig>()` can never forget to invalidate
+        // `last_stream_hash` or stale cell sizes (O(1) tick check, zero deep-compare).
+        let config_tick = self
+            .resource_ticks::<StreamingConfig>()
+            .map_or(0, |t| t.changed);
+        if config_tick != self.partition.last_config_tick {
+            if let Some(&res_cfg) = self.resource::<StreamingConfig>() {
+                res_cfg.validate()?;
+                let cell_changed = (res_cfg.chunk_size_m - self.config.chunk_size_m).abs() > 1e-6;
+                self.config = res_cfg;
+                if cell_changed {
+                    self.partition.configure_cell_size(res_cfg.chunk_size_m);
+                }
+            }
+            self.partition.last_config_tick = config_tick;
+        }
+        let origins_tick = self
+            .resource_ticks::<SimulationOrigins>()
+            .map_or(0, |t| t.changed);
+        let sources_tick = self
+            .resource_ticks::<StreamingSources>()
+            .map_or(0, |t| t.changed);
         let cfg = self.config;
         let plan = cfg.plan(sources, view);
         stats.hlod_horizon_m = plan.hlod_horizon();
 
+        let active_sources: Vec<crate::StreamingSource> = if transient_sources.is_empty() {
+            self.streaming_sources().to_vec()
+        } else {
+            let base = self.streaming_sources();
+            let mut combined = Vec::with_capacity(base.len() + transient_sources.len());
+            combined.extend_from_slice(base);
+            combined.extend_from_slice(transient_sources);
+            combined
+        };
+        let active_origins: Vec<DVec3> = self.simulation_origins().to_vec();
+
         // UE `UWorldPartitionStreamingPolicy::ComputeUpdateStreamingHash` quantized pose skip:
-        // when the camera/sources stay inside their 4 m / 10 deg quantization buckets with no
-        // pending I/O, staged builds, deferred transitions, retention timers, or HLOD warmup,
-        // skip the grid scan in O(1).
+        // resource change ticks (`StreamingConfig`, `SimulationOrigins`, `StreamingSources`) fold
+        // directly into `hash_epoch` so config edits automatically invalidate without manual calls.
         let rep_version = self
             .partition
             .representations
             .as_ref()
             .map_or(0, |r| r.residency_version());
-        let hash_epoch = self.partition.policy_epoch ^ rep_version.rotate_left(17);
-        let pose_hash = plan.quantized_hash(
-            &self.partition.other_origins,
-            &self.partition.extra_sources,
-            hash_epoch,
-        );
+        let hash_epoch = self.partition.structural_epoch
+            ^ rep_version.rotate_left(13)
+            ^ config_tick.rotate_left(23)
+            ^ origins_tick.rotate_left(37)
+            ^ sources_tick.rotate_left(49);
+        let pose_hash = plan.quantized_hash(&active_origins, &active_sources, hash_epoch);
         let hlod_needs_tick = self
             .partition
             .representations
@@ -623,13 +678,11 @@ impl World {
 
         let mut changes = std::mem::take(&mut self.partition.changes);
         changes.clear();
-        self.partition.stream_index.visit(
-            &plan,
-            dt,
-            &self.partition.other_origins,
-            &self.partition.extra_sources,
-            |change| changes.push(change),
-        );
+        self.partition
+            .stream_index
+            .visit(&plan, dt, &active_origins, &active_sources, |change| {
+                changes.push(change)
+            });
         if let Some((b_coord, b_total, b_count)) = self
             .partition
             .building
@@ -747,7 +800,7 @@ impl World {
                     continue;
                 }
                 let mut dist = cell_edge_dist(change.coord, sources.authority);
-                for &src in &self.partition.extra_sources {
+                for &src in &active_sources {
                     if src.target_state == Activated && src.priority <= 64 {
                         dist = dist.min(cell_edge_dist(change.coord, src.position));
                     }

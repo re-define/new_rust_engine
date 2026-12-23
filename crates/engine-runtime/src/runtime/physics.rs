@@ -216,6 +216,7 @@ impl EngineRuntime {
             &mut self.world,
             &mut anim.physical,
             &mut anim.binding_tick,
+            &mut anim.physics_activity_cursor,
             &self.agents.changed,
         );
         self.bodies.sync(

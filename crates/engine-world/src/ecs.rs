@@ -14,33 +14,48 @@ impl<T: Send + Sync + 'static> Component for T {}
 mod archetype;
 mod bundle;
 mod changes;
+mod events;
+mod messages;
+mod metadata;
 mod pages;
 mod presentation;
+mod query_typed;
+mod relationship;
+mod resources;
 mod sparse;
 pub(crate) use archetype::Components;
 pub use bundle::Bundle;
 pub use changes::ComponentTicks;
+pub(crate) use events::StructuralEventBus;
+pub use events::{
+    EntityLifecycleEvent, KinematicPoseEvent, PhysicsActivityEvent, ResidencyEvent, StructuralEvent,
+};
+pub(crate) use messages::{MessageBus, ObserverRegistry};
+pub use messages::{
+    MessageChannel, MessageCursor, ObserverId, OnAdd, OnInsert, OnRemove, OnReplace,
+};
+pub use metadata::{
+    ComponentHookFn, ComponentMeta, ComponentRegistration, ComponentRegistry, HookContext,
+    HookKind, HookQueue, StoragePolicy,
+};
 pub use pages::PageStats;
 pub use presentation::*;
+pub use query_typed::{
+    Added, Changed, ComponentDelta, QueryPage, Removed, RemovedEvents, With, Without, WorldFetch,
+    WorldFilter,
+};
+pub use relationship::{
+    BoneSocketChildren, ChildOf, Children, Relationship, RelationshipTarget, SkinChildren,
+};
+pub use resources::ResMut;
+pub(crate) use resources::Resources;
 pub use sparse::SparseSet;
 pub(crate) use sparse::SparseStorage;
 mod schedule;
 mod select;
+#[cfg(test)]
+mod tests_architecture;
 pub use schedule::{Access, PageView, Phase, QueryBuilder, Schedule, SystemId};
-pub(crate) type Resources = HashMap<TypeId, Box<dyn Any + Send + Sync>>;
-impl World {
-    pub fn insert_resource<R: Component>(&mut self, value: R) -> Option<R> {
-        self.resources
-            .insert(TypeId::of::<R>(), Box::new(value))
-            .map(|v| *v.downcast::<R>().unwrap())
-    }
-    pub fn resource<R: Component>(&self) -> Option<&R> {
-        self.resources.get(&TypeId::of::<R>())?.downcast_ref()
-    }
-    pub fn resource_mut<R: Component>(&mut self) -> Option<&mut R> {
-        self.resources.get_mut(&TypeId::of::<R>())?.downcast_mut()
-    }
-}
 
 impl World {
     /// Filter the built-in SoA columns without copying a full EntityRowData.
@@ -396,8 +411,14 @@ mod tests {
             detail_entities: vec![row(), row(), row()],
             ..Default::default()
         });
+        let mut res_cursor = MessageCursor::<ResidencyEvent>::new();
+        let mut phys_cursor = MessageCursor::<PhysicsActivityEvent>::new();
         w.update_streaming(DVec3::ZERO)?;
-        let ids = w.drain_residency_changes().0;
+        let ids: Vec<_> = w
+            .read_messages(&mut res_cursor)
+            .filter(|e| e.activated)
+            .map(|e| e.entity)
+            .collect();
         for &id in &ids {
             w.insert_component(id, 17_u32);
         }
@@ -415,14 +436,18 @@ mod tests {
         );
         assert_eq!(w.query::<u32>().count(), 2);
         assert!(!w.is_alive(ids[1]));
-        let (_, exited) = w.drain_residency_changes();
+        let exited: Vec<_> = w
+            .read_messages(&mut res_cursor)
+            .filter(|e| !e.activated)
+            .map(|e| e.entity)
+            .collect();
         assert_eq!(exited, vec![ids[1]]);
         let stats = w.update_streaming(DVec3::ZERO)?;
         assert_eq!(stats.total_entities, 3);
         assert_eq!(stats.committed_entities, 1);
-        let (entered, exited) = w.drain_residency_changes();
-        assert_eq!(entered.len(), 1);
-        assert!(exited.is_empty());
+        let events: Vec<_> = w.read_messages(&mut res_cursor).copied().collect();
+        assert_eq!(events.iter().filter(|e| e.activated).count(), 1);
+        assert_eq!(events.iter().filter(|e| !e.activated).count(), 0);
         assert_eq!(w.component::<u32>(ids[2]), Some(&17));
         let mut live_movable = Vec::new();
         w.for_each_tagged(EntityTags::MOVABLE, EntityTags::PROXY_LAYER, |id| {
@@ -430,10 +455,16 @@ mod tests {
         });
         assert_eq!(live_movable.len(), 3);
         w.set_entity_sim_active(ids[0], true);
-        w.take_streaming_physics_events();
+        let _ = w.read_messages(&mut phys_cursor).count();
         w.set_entity_sim_active(ids[0], false);
         w.despawn(ids[0]);
-        assert_eq!(w.take_streaming_physics_events().1, vec![ids[0]]);
+        assert_eq!(
+            w.read_messages(&mut phys_cursor)
+                .filter(|e| !e.active)
+                .map(|e| e.entity)
+                .collect::<Vec<_>>(),
+            vec![ids[0]]
+        );
         assert_eq!(w.query::<u32>().count(), 1);
         Ok(())
     }
@@ -599,8 +630,13 @@ mod tests {
                 ..Default::default()
             });
         }
+        let mut res_cursor = MessageCursor::<ResidencyEvent>::new();
         world.update_streaming(DVec3::ZERO)?;
-        let ids = world.drain_residency_changes().0;
+        let ids: Vec<_> = world
+            .read_messages(&mut res_cursor)
+            .filter(|e| e.activated)
+            .map(|e| e.entity)
+            .collect();
         assert_eq!(ids.len(), 1200);
         let shared = Arc::new(7);
         world.insert_batch(ids.iter().map(|&id| (id, shared.clone())));
@@ -629,9 +665,14 @@ mod tests {
             assert_eq!(world.location(id).unwrap().archetype_row(), address);
         }
         assert_eq!(world.removed_since::<Arc<i32>>(tick).unwrap().count(), 600);
+        let _ = world.read_messages(&mut res_cursor).count();
         world.update_streaming(DVec3::ZERO)?;
         assert_eq!(world.component_page_stats().cell_pages, 2);
-        let fresh = world.drain_residency_changes().0;
+        let fresh: Vec<_> = world
+            .read_messages(&mut res_cursor)
+            .filter(|e| e.activated)
+            .map(|e| e.entity)
+            .collect();
         world.insert_batch(fresh.into_iter().map(|id| (id, shared.clone())));
         assert_eq!(world.component_page_stats().cached_pages, 0);
         assert_eq!(world.query_added::<Arc<i32>>(tick).count(), 600);
@@ -672,7 +713,8 @@ mod tests {
         assert_eq!(w.query_sparse::<AlertedTag>().count(), 0);
 
         // Unloading a streamed chunk also cleans up sparse tags on its entities.
-        w.drain_residency_changes();
+        let mut res_cursor = MessageCursor::<ResidencyEvent>::new();
+        let _ = w.read_messages(&mut res_cursor).count();
         w.register_chunk_blueprint(ChunkBlueprint {
             coord: IVec3::ZERO,
             detail_entities: vec![
@@ -685,7 +727,11 @@ mod tests {
             ..Default::default()
         });
         w.update_streaming(DVec3::ZERO)?;
-        let ids = w.drain_residency_changes().0;
+        let ids: Vec<_> = w
+            .read_messages(&mut res_cursor)
+            .filter(|e| e.activated)
+            .map(|e| e.entity)
+            .collect();
         for &id in &ids {
             assert!(w.insert_sparse(id, AlertedTag));
         }

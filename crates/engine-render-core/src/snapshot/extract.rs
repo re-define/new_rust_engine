@@ -47,7 +47,7 @@ pub struct RenderWorld {
     dependents: HashMap<Source, HashSet<BlockId>>,
     dirty: HashSet<BlockId>,
     discontinuities: HashSet<EntityId>,
-    asset_revision: u64,
+    asset_cursor: engine_assets::AssetCursor,
     foliage_offsets: (Option<u32>, Option<u32>),
     stats: RenderPageStats,
 }
@@ -205,6 +205,10 @@ pub struct ExtractionCache {
     previous_models: FrameColumn<(DVec3, Mat4)>,
     affected: HashSet<BlockId>,
     retained_lights: HashMap<EntityId, (u32, f32)>,
+    fast_geo_world: u64,
+    fast_geo_cursor: engine_world::MessageCursor<engine_world::FastGeoDelta>,
+    fast_geo_asset_revision: u64,
+    fast_geo_foliage_offsets: (Option<u32>, Option<u32>),
     fast_geo_cache: HashMap<engine_world::FastGeoPageKey, FastGeoCacheEntry>,
     fast_geo_slots: FastGeoSlotAllocator,
     fast_geo_page_ids: FastGeoPageIdAllocator,
@@ -537,12 +541,52 @@ impl ExtractionCache {
         });
         render.finish();
 
-        // Zero-entity FastGeoPage extraction fast path:
+        // Zero-entity FastGeoPage extraction fast path driven incrementally by `MessageCursor<FastGeoDelta>`:
         // - Non-assembly `FastGeoStaticCluster`s compile ONCE per mount into immutable `Arc<StaticPage>`s
         //   feeding `StaticFrame::fast_geo_pages` (O(1) GPU persistent `Blocks` slots + parallel `RayScene` emit!).
-        // - Only `NaniteAssembly` clusters and legacy flat `page.instances` emit into shared `RenderColumns`.
+        // - Steady frames with no `FastGeoDelta` messages and unchanged asset/foliage stamps emit cached
+        //   entries directly with zero `world.fast_geo_pages()` scan or `HashSet` allocations.
         let mut fast_geo_static_pages: Vec<Arc<crate::static_scene::StaticPage>> = Vec::new();
         let mut fast_geo_static_rows = 0usize;
+        let current_asset_rev = render.asset_cursor.revision();
+        let current_foliage = render.foliage_offsets;
+        let world_switched = self.fast_geo_world != world.world_id();
+        let missed_fg = world.messages_missed(&self.fast_geo_cursor);
+        let stamps_changed = self.fast_geo_asset_revision != current_asset_rev
+            || self.fast_geo_foliage_offsets != current_foliage;
+
+        let mut dirty_mounts: Vec<engine_world::FastGeoPageKey> = Vec::new();
+        if world_switched || missed_fg {
+            self.fast_geo_world = world.world_id();
+            let _ = world.read_messages(&mut self.fast_geo_cursor).count();
+            self.fast_geo_cache.clear();
+            self.fast_geo_slots.reset();
+            self.fast_geo_page_ids.reset();
+            dirty_mounts.extend(world.fast_geo_pages().map(|p| p.key()));
+        } else {
+            let mut mount_set: HashSet<engine_world::FastGeoPageKey> = HashSet::new();
+            for delta in world.read_messages(&mut self.fast_geo_cursor) {
+                match delta {
+                    engine_world::FastGeoDelta::Unmounted { key, .. } => {
+                        mount_set.remove(key);
+                        if let Some(entry) = self.fast_geo_cache.remove(key) {
+                            self.fast_geo_slots.free(entry.slot_range);
+                            self.fast_geo_page_ids.free_all(&entry.static_page_ids);
+                        }
+                    }
+                    engine_world::FastGeoDelta::Mounted { key, .. } => {
+                        mount_set.insert(*key);
+                    }
+                }
+            }
+            if stamps_changed {
+                mount_set.extend(self.fast_geo_cache.keys().copied());
+            }
+            dirty_mounts.extend(mount_set);
+        }
+        self.fast_geo_asset_revision = current_asset_rev;
+        self.fast_geo_foliage_offsets = current_foliage;
+
         if world.fast_geo_page_count() == 0 {
             if !self.fast_geo_cache.is_empty() {
                 self.fast_geo_cache.clear();
@@ -550,34 +594,23 @@ impl ExtractionCache {
                 self.fast_geo_page_ids.reset();
             }
         } else {
-            let active_fg_keys: HashSet<engine_world::FastGeoPageKey> =
-                world.fast_geo_pages().map(|p| p.key()).collect();
-            self.fast_geo_cache.retain(|k, entry| {
-                if active_fg_keys.contains(k) {
-                    true
-                } else {
-                    self.fast_geo_slots.free(entry.slot_range);
-                    self.fast_geo_page_ids.free_all(&entry.static_page_ids);
-                    false
-                }
-            });
-            for page in world.fast_geo_pages() {
-                let key = page.key();
+            let mut freshly_compiled = HashSet::new();
+            for key in dirty_mounts {
+                let Some(page) = world.fast_geo_page(key.coord, key.page_tag) else {
+                    if let Some(entry) = self.fast_geo_cache.remove(&key) {
+                        self.fast_geo_slots.free(entry.slot_range);
+                        self.fast_geo_page_ids.free_all(&entry.static_page_ids);
+                    }
+                    continue;
+                };
                 let ptr = Arc::as_ptr(page) as usize;
-                let stamp = (ptr, render.asset_revision, render.foliage_offsets);
+                let stamp = (ptr, current_asset_rev, current_foliage);
                 if let Some(entry) = self.fast_geo_cache.get(&key)
                     && (entry.ptr, entry.asset_revision, entry.foliage_offsets) == stamp
                 {
-                    self.reused_items += entry.columns.len() + entry.static_page_rows;
-                    if !entry.static_pages.is_empty() {
-                        fast_geo_static_pages.extend(entry.static_pages.iter().cloned());
-                        fast_geo_static_rows += entry.static_page_rows;
-                    }
-                    if !entry.columns.is_empty() {
-                        batches.push(RenderBatch::Shared(entry.columns.clone()));
-                    }
                     continue;
                 }
+                freshly_compiled.insert(key);
                 let col_needed: usize = page.instances.len()
                     + page
                         .clusters
@@ -914,13 +947,6 @@ impl ExtractionCache {
                     });
                 }
                 let arc = Arc::new(cols);
-                if !page_static_pages.is_empty() {
-                    fast_geo_static_pages.extend(page_static_pages.iter().cloned());
-                    fast_geo_static_rows += page_static_rows;
-                }
-                if !arc.is_empty() {
-                    batches.push(RenderBatch::Shared(arc.clone()));
-                }
                 self.fast_geo_cache.insert(
                     key,
                     FastGeoCacheEntry {
@@ -935,6 +961,18 @@ impl ExtractionCache {
                         columns: arc,
                     },
                 );
+            }
+            for (key, entry) in &self.fast_geo_cache {
+                if !freshly_compiled.contains(key) {
+                    self.reused_items += entry.columns.len() + entry.static_page_rows;
+                }
+                if !entry.static_pages.is_empty() {
+                    fast_geo_static_pages.extend(entry.static_pages.iter().cloned());
+                    fast_geo_static_rows += entry.static_page_rows;
+                }
+                if !entry.columns.is_empty() {
+                    batches.push(RenderBatch::Shared(entry.columns.clone()));
+                }
             }
         }
 

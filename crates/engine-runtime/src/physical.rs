@@ -9,7 +9,7 @@ use engine_assets::SkeletonAsset;
 use engine_core::{EntityId, EntityTags};
 use engine_physics::{JointDrive, JointLink, PhysicsInputBuffer};
 use engine_uaf::{ContactReport, FullBodyRig};
-use engine_world::World;
+use engine_world::{MessageCursor, PhysicsActivityEvent, Relationship, RelationshipTarget, World};
 use glam::{DVec3, Mat4, Quat, Vec3};
 use std::collections::HashMap;
 
@@ -22,6 +22,41 @@ pub struct BoneCollider {
     /// Zero stiffness and damping give a freely swinging joint.
     pub stiffness: f32,
     pub damping: f32,
+}
+
+/// Automatically maintained inverse index of `BoneCollider` bodies attached to an actor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoneColliders(pub Vec<EntityId>);
+
+impl Relationship for BoneCollider {
+    type Target = BoneColliders;
+    #[inline]
+    fn target(&self) -> EntityId {
+        self.owner
+    }
+    const CASCADE_DESPAWN: bool = true;
+    const ACYCLIC: bool = true;
+}
+
+impl RelationshipTarget for BoneColliders {
+    type Relationship = BoneCollider;
+    fn add_source(&mut self, source: EntityId) {
+        if !self.0.contains(&source) {
+            self.0.push(source);
+        }
+    }
+    fn remove_source(&mut self, source: EntityId) -> bool {
+        if let Some(i) = self.0.iter().position(|&id| id == source) {
+            self.0.swap_remove(i);
+            true
+        } else {
+            false
+        }
+    }
+    #[inline]
+    fn sources(&self) -> &[EntityId] {
+        &self.0
+    }
 }
 
 #[derive(Default)]
@@ -108,15 +143,21 @@ pub(crate) fn reconcile(
     world: &mut World,
     poses: &mut HashMap<EntityId, PhysicalPose>,
     tick: &mut u64,
+    physics_cursor: &mut MessageCursor<PhysicsActivityEvent>,
     changed: &[EntityId],
 ) {
     let since = *tick;
     *tick = world.change_tick();
+    let missed = world.messages_missed(physics_cursor);
+    let phys_events: Vec<EntityId> = world
+        .read_messages(physics_cursor)
+        .map(|ev| ev.entity)
+        .collect();
     // A membership change can affect joint ownership. Otherwise visit only
-    // bodies whose owner changed activity or received a residency event.
-    let rebuild = world.query_changed::<BoneCollider>(since).next().is_some()
-        || world.has_removed_since::<BoneCollider>(since)
-        || world.has_removed_since::<AgentActivity>(since);
+    // bodies whose owner changed activity or received a physics activity event.
+    let rebuild = missed
+        || world.delta::<BoneCollider>(since).has_any()
+        || world.delta::<AgentActivity>(since).has_removed();
     if !rebuild {
         if poses.is_empty() {
             return;
@@ -127,7 +168,7 @@ pub(crate) fn reconcile(
                 owners.insert(owner.to_u64());
             }
         }
-        for id in world.simulation_changes() {
+        for id in phys_events {
             if let Some(b) = world.component::<BoneCollider>(id) {
                 owners.insert(b.owner.to_u64());
             }

@@ -9,29 +9,29 @@ pub use publication::PosePublicationStats;
 pub(super) struct RigCache {
     pub(super) entries: HashMap<AssetId, RigBinding>,
     consumers: RigConsumers,
-    revision: u64,
+    asset_cursor: engine_assets::AssetCursor,
 }
 
 impl RigCache {
     pub(super) fn invalidate_changed(&mut self, assets: &AssetRegistry) {
-        if assets.revision() != self.revision {
-            let (revision, delta) = assets.changes_since(self.revision);
-            match delta {
-                Some(changes) => {
-                    for change in changes {
-                        if let Some(rig) = change.cast::<SkeletonAsset>() {
-                            self.consumers.dirty |= self.entries.remove(&rig.id).is_some();
-                        } else if let Some(mesh) = change.cast::<engine_assets::MeshAsset>() {
-                            self.consumers.invalidate_mesh(mesh.id);
-                        }
+        let delta = assets.poll_changes(&mut self.asset_cursor);
+        if delta.is_unchanged() {
+            return;
+        }
+        match delta.as_slice() {
+            Some(changes) => {
+                for change in changes {
+                    if let Some(rig) = change.cast::<SkeletonAsset>() {
+                        self.consumers.dirty |= self.entries.remove(&rig.id).is_some();
+                    } else if let Some(mesh) = change.cast::<engine_assets::MeshAsset>() {
+                        self.consumers.invalidate_mesh(mesh.id);
                     }
                 }
-                None => {
-                    self.entries.clear();
-                    self.consumers = Default::default();
-                }
             }
-            self.revision = revision;
+            None => {
+                self.entries.clear();
+                self.consumers = Default::default();
+            }
         }
     }
     pub(super) fn ensure(

@@ -49,15 +49,14 @@ pub(crate) struct PosePublication {
 
 impl PosePublication {
     fn invalidate(&self, world: &World, count: usize, foliage: usize) -> bool {
-        self.world != world.world_id() || self.slots.len() != count
+        self.world != world.world_id()
+            || self.slots.len() != count
             || self.foliage != foliage
-            || world.has_removed_since::<AgentActivity>(self.tick)
-            || world.has_removed_since::<UafInstance>(self.tick)
-            || world.has_removed_since::<crate::BoneCollider>(self.tick)
-            || world.query_changed::<crate::BoneCollider>(self.tick).next().is_some()
+            || world.delta::<AgentActivity>(self.tick).has_removed()
+            || world.delta::<crate::BoneCollider>(self.tick).has_any()
             // The cursor is taken after publishing, so this only sees external
             // mutations (including checkpoint restores), not our own workers.
-            || world.query_changed::<UafInstance>(self.tick).next().is_some()
+            || world.delta::<UafInstance>(self.tick).has_any()
     }
 
     pub(super) fn size_changed(&self, index: usize, count: usize) -> bool {

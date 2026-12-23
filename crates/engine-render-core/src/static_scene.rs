@@ -13,7 +13,9 @@ use crate::FAR_SHADOW_MIN_RADIUS_M;
 use crate::snapshot::{foliage_wind_variant, mat4_to_rows3, pack_unorm8x4};
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
-use engine_assets::{AssetRegistry, FOLIAGE_BONE_COUNT, MaterialAsset, MeshAsset, MeshFlags};
+use engine_assets::{
+    AssetCursor, AssetRegistry, FOLIAGE_BONE_COUNT, MaterialAsset, MeshAsset, MeshFlags,
+};
 use engine_core::{AssetHandle, AssetId, EntityTags as T};
 use engine_world::{
     ChunkBlueprint, ClusterGeometryComponent, EntitySpawnDesc, GeometryMode, RepresentationConfig,
@@ -108,7 +110,7 @@ pub struct StaticScene {
     pages: Arc<[Arc<StaticPage>]>,
     pub has_wind: bool,
     dependencies: HashSet<AssetId>,
-    revision: u64,
+    cursor: AssetCursor,
     leaf_m: f32,
     archive: Option<archive::Archive>,
 }
@@ -305,20 +307,10 @@ pub fn refresh(world: &mut World, assets: &AssetRegistry) -> Result<()> {
     let Some(scene) = world.resource_mut::<StaticScene>() else {
         return Ok(());
     };
-    if scene.revision == assets.revision() {
-        return Ok(());
-    }
-    let (revision, delta) = assets.changes_since(scene.revision);
-    if delta.is_some_and(|changes| {
-        !changes.iter().any(|change| {
-            change
-                .cast::<MeshAsset>()
-                .map(|h| h.id)
-                .or_else(|| change.cast::<MaterialAsset>().map(|h| h.id))
-                .is_some_and(|id| scene.dependencies.contains(&id))
-        })
-    }) {
-        scene.revision = revision;
+    let delta = assets.poll_changes(&mut scene.cursor);
+    if !delta.any_of::<MeshAsset>(|id| scene.dependencies.contains(&id))
+        && !delta.any_of::<MaterialAsset>(|id| scene.dependencies.contains(&id))
+    {
         return Ok(());
     }
     let mut source = build::Sources::default();

@@ -92,9 +92,7 @@ impl SceneBuilder<'_> {
         &mut self,
         activation: crate::SimulationActivationConfig,
     ) -> Result<()> {
-        activation.validate()?;
-        self.runtime.simulation = activation;
-        Ok(())
+        self.runtime.set_simulation(activation)
     }
     /// Optional skeleton-specific bank and graph. Other rigs keep using the scene default.
     pub fn set_locomotion_for_skeleton(

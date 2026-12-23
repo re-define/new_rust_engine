@@ -209,9 +209,14 @@ mod tests {
             ..Default::default()
         });
 
+        let mut res_cursor = crate::MessageCursor::<crate::ResidencyEvent>::new();
         // 1. Load chunk (0,0)
         world.stream_sync(StreamSources::camera(DVec3::ZERO))?;
-        let ids = world.drain_residency_changes().0;
+        let ids: Vec<_> = world
+            .read_messages(&mut res_cursor)
+            .filter(|e| e.activated)
+            .map(|e| e.entity)
+            .collect();
         assert_eq!(ids.len(), 2);
         let crate_a = ids
             .iter()
@@ -258,9 +263,14 @@ mod tests {
             ..Default::default()
         });
 
+        let mut res_cursor2 = crate::MessageCursor::<crate::ResidencyEvent>::new();
         let stats = world2.stream_sync(StreamSources::camera(DVec3::ZERO))?;
         assert_eq!(stats.total_entities, 1, "destroyed CrateA must stay gone");
-        let reloaded = world2.drain_residency_changes().0;
+        let reloaded: Vec<_> = world2
+            .read_messages(&mut res_cursor2)
+            .filter(|e| e.activated)
+            .map(|e| e.entity)
+            .collect();
         assert_eq!(reloaded.len(), 1);
         let reloaded_chest = reloaded[0];
         assert_eq!(world2.name(reloaded_chest), Some("ChestB"));

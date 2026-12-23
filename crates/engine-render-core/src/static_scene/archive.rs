@@ -267,7 +267,7 @@ pub fn install(
     let scene = StaticScene {
         leaf_m: dir.leaf_m,
         dependencies,
-        revision: assets.revision(),
+        cursor: assets.cursor_now(),
         has_wind: dir.pages.iter().any(|p| p.wind),
         pages: dir.pages.into(),
         archive: Some(Archive {

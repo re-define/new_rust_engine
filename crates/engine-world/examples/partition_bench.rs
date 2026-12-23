@@ -127,7 +127,7 @@ fn main() -> Result<()> {
                 == count
         );
         let tick = w.change_tick();
-        ensure!(w.query_added::<MeshComponent>(0).count() == count);
+        ensure!(w.delta::<MeshComponent>(0).added().count() == count);
         // Exercise unloading independently of hierarchy insertion order.
         let parent = if profile == "linked" {
             let root = w.spawn(EntitySpawnDesc {
@@ -165,7 +165,7 @@ fn main() -> Result<()> {
                 && w.query::<MeshComponent>().count() == 0,
             "retired cell still visible"
         );
-        if let Some(ids) = w.removed_since::<MeshComponent>(tick) {
+        if let Some(ids) = w.removed::<MeshComponent>(tick).iter() {
             ensure!(ids.count() == count);
         } else {
             ensure!(count > 4096);

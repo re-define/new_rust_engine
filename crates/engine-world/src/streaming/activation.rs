@@ -46,6 +46,17 @@ impl SystemActivity {
         self.physics || self.animation || self.mover || self.ai
     }
 
+    #[inline]
+    pub fn contains(self, domain: SimulationDomain) -> bool {
+        match domain {
+            SimulationDomain::Any => self.any(),
+            SimulationDomain::Physics => self.physics,
+            SimulationDomain::Animation => self.animation,
+            SimulationDomain::Mover => self.mover,
+            SimulationDomain::Ai => self.ai,
+        }
+    }
+
     pub(crate) fn apply(self, tags: &mut EntityTags) {
         use EntityTags as T;
         tags.remove(T::PHYSICS_ACTIVE | T::UAF_ACTIVE);

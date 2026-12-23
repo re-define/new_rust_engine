@@ -1,10 +1,10 @@
 //! One asset journal cursor feeds the GeometryPool and SurfacePool systems.
 use super::*;
-use engine_assets::{MaterialParameters, TextureAsset, TextureSet};
+use engine_assets::{AssetCursor, MaterialParameters, TextureAsset, TextureSet};
 
 #[derive(Default)]
 pub(super) struct AssetChanges {
-    revision: u64,
+    cursor: AssetCursor,
     pub all: bool,
     pub meshes: HashSet<AssetId>,
     pub assemblies: HashSet<AssetId>,
@@ -16,25 +16,26 @@ impl GpuSceneCache {
     pub(crate) fn poll_asset_changes(&mut self, assets: &AssetRegistry) {
         self.frame_stamp = self.frame_stamp.wrapping_add(1).max(1);
         let delta = &mut self.asset_changes;
-        let (revision, updates) = assets.changes_since(delta.revision);
-        delta.revision = revision;
-        delta.all = updates.is_none();
+        let polled = assets.poll_changes(&mut delta.cursor);
+        delta.all = polled.is_overflowed();
         delta.materials.clear();
         delta.textures.clear();
         delta.meshes.clear();
         delta.assemblies.clear();
-        for change in updates.unwrap_or_default() {
-            if change.cast::<MaterialAsset>().is_some()
-                || change.cast::<MaterialParameters>().is_some()
-                || change.cast::<TextureSet>().is_some()
-            {
-                delta.materials.insert(change.id);
-            } else if change.cast::<TextureAsset>().is_some() {
-                delta.textures.insert(change.id);
-            } else if change.cast::<NaniteAssemblyAsset>().is_some() {
-                delta.assemblies.insert(change.id);
-            } else if change.cast::<MeshAsset>().is_some() {
-                delta.meshes.insert(change.id);
+        if let Some(updates) = polled.as_slice() {
+            for &change in updates {
+                if change.cast::<MaterialAsset>().is_some()
+                    || change.cast::<MaterialParameters>().is_some()
+                    || change.cast::<TextureSet>().is_some()
+                {
+                    delta.materials.insert(change.id);
+                } else if change.cast::<TextureAsset>().is_some() {
+                    delta.textures.insert(change.id);
+                } else if change.cast::<NaniteAssemblyAsset>().is_some() {
+                    delta.assemblies.insert(change.id);
+                } else if change.cast::<MeshAsset>().is_some() {
+                    delta.meshes.insert(change.id);
+                }
             }
         }
     }

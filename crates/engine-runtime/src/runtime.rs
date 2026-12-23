@@ -56,8 +56,6 @@ use std::time::Instant;
 /// Top-level 3-Thread + Aux-Thread Engine Orchestrator.
 pub struct EngineRuntime {
     pub world: World,
-    /// Independent per-module activation bands (Physics, UAF, Mover, AI) decoupled from streaming.
-    pub simulation: crate::SimulationActivationConfig,
     higen: Option<crate::higen::HiGenRuntime>,
     /// Optional player/authority origin for simulation independent of the editor view.
     pub simulation_origin: Option<DVec3>,
@@ -235,10 +233,12 @@ impl EngineRuntime {
         cfg.simulation.validate()?;
         let io = engine_jobs::io::IoPool::new(cfg.streaming.io_workers, cfg.trace.clone())?;
         let mut world = World::new(cfg.streaming, cfg.world_arena_mib)?;
+        simulation::register_runtime_ecs_metadata(&mut world);
         world.set_io_pool(&io);
         if let Some(dir) = &cfg.dag_cache_dir {
             world.insert_resource(engine_render_core::static_scene::ReductionCache::new(dir));
         }
+        world.insert_resource(cfg.simulation);
         world.insert_resource(SceneQueries::default());
         world.insert_resource(AnimationEvents::default());
         world.insert_resource(PhysicsFeedback::default());
@@ -257,7 +257,6 @@ impl EngineRuntime {
 
         Ok(Self {
             world,
-            simulation: cfg.simulation,
             higen: None,
             io,
             simulation_origin: None,
@@ -305,6 +304,29 @@ impl EngineRuntime {
             last_frame_instant: None,
             smoothed_wall_ms: 16.6,
         })
+    }
+
+    /// Read the authoritative per-module simulation activation bands from `World` resources.
+    pub fn simulation(&self) -> crate::SimulationActivationConfig {
+        self.world
+            .resource::<crate::SimulationActivationConfig>()
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Validate and update `SimulationActivationConfig` in `World` resources, automatically
+    /// stamping its resource change tick so sleeping agent rings re-evaluate immediately.
+    pub fn set_simulation(&mut self, cfg: crate::SimulationActivationConfig) -> Result<()> {
+        cfg.validate()?;
+        if let Some(slot) = self
+            .world
+            .resource_mut::<crate::SimulationActivationConfig>()
+        {
+            *slot = cfg;
+        } else {
+            self.world.insert_resource(cfg);
+        }
+        Ok(())
     }
 
     /// Wait until all pipelined RenderThread + RhiThread + GPU frames have completed.
@@ -488,6 +510,8 @@ impl EngineRuntime {
         if let Some(bridge) = bridge {
             self.publish_telemetry(bridge, &frame, &outcome, active_lights, celestial_phase);
         }
+        // Advance message retention epoch once per frame (2-frame double-buffered retention).
+        self.world.advance_message_epoch();
         Ok(outcome)
     }
 }

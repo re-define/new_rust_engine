@@ -15,6 +15,21 @@ pub enum SpatialGridMode {
     Grid3D,
 }
 
+/// Opt-in sparse component enabling automatic `SpatialHashGrid` synchronization across
+/// insertion, `set_world_transform`, removal, despawn, and chunk unload without manual `upsert`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpatialIndexed {
+    pub radius: f32,
+    pub mask: u32,
+}
+
+impl SpatialIndexed {
+    #[inline]
+    pub const fn new(radius: f32, mask: u32) -> Self {
+        Self { radius, mask }
+    }
+}
+
 /// Entry stored inside a `SpatialHashGrid` cell bucket.
 #[derive(Clone, Copy, Debug)]
 pub struct SpatialEntry {

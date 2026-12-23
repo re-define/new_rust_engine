@@ -123,6 +123,18 @@ pub struct MigrationRequest {
     pub new_local_pos: Vec3,
 }
 
+/// Tracked `World` resource storing additional world-partition simulation/streaming origins.
+/// Mutating through `world.resource_mut::<SimulationOrigins>()` or `world.set_simulation_origins()`
+/// automatically stamps its resource change tick and invalidates `WorldPartition`'s pose hash.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SimulationOrigins(pub Vec<DVec3>);
+
+/// Tracked `World` resource storing weighted streaming anchor volumes (split-screen, portals, cinematics).
+/// Mutating through `world.resource_mut::<StreamingSources>()` or `world.set_streaming_sources()`
+/// automatically stamps its resource change tick and invalidates `WorldPartition`'s pose hash.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StreamingSources(pub Vec<crate::StreamingSource>);
+
 /// Generic skeletal bone-socket attachment (UE5 `AttachToComponent(SocketName)` /
 /// `FNaniteAssembly` bone inheritance): locks a child entity's world transform each frame to
 /// `parent_world * parent_bone_matrix[bone_index] * local_transform`!
@@ -138,6 +150,10 @@ pub struct World {
     pub(crate) components: crate::ecs::Components,
     pub(crate) resources: crate::ecs::Resources,
     pub(crate) sparse: crate::ecs::SparseStorage,
+    pub(crate) meta: crate::ecs::ComponentRegistry,
+    pub(crate) events: crate::ecs::StructuralEventBus,
+    pub(crate) messages: crate::ecs::MessageBus,
+    pub(crate) observers: crate::ecs::ObserverRegistry,
     pub(crate) fast_geo: crate::fast_geo::FastGeoRegistry,
     pub(crate) spatial_grid: crate::spatial_hash::SpatialHashGrid,
     pub(crate) persistence: crate::persistence::WorldPersistenceStore,
@@ -146,7 +162,7 @@ pub struct World {
     spatial: spatial::SpatialStore,
     partition: WorldPartition,
     pub(crate) registry: EntityRegistry,
-    hierarchy: SceneGraph,
+    pub(crate) hierarchy: SceneGraph,
     activity: Activity,
     pub last_streaming_stats: StreamingStats,
 }
@@ -155,12 +171,6 @@ pub struct World {
 struct Activity {
     entity_count: u32,
     active_foliage_count: u32,
-    residency_epoch: u64,
-    residency_entered: Vec<EntityId>,
-    residency_exited: Vec<EntityId>,
-    entered_active_physics: Vec<EntityId>,
-    exited_active_physics: Vec<EntityId>,
-    physics_poses: Vec<EntityId>,
 }
 
 #[inline]
@@ -173,11 +183,15 @@ impl World {
         config.validate()?;
         let mut partition = WorldPartition::default();
         partition.configure_cell_size(config.chunk_size_m);
-        Ok(Self {
+        let mut world = Self {
             config,
             components: Default::default(),
             resources: Default::default(),
             sparse: Default::default(),
+            meta: Default::default(),
+            events: Default::default(),
+            messages: Default::default(),
+            observers: Default::default(),
             fast_geo: Default::default(),
             spatial_grid: Default::default(),
             persistence: Default::default(),
@@ -188,7 +202,12 @@ impl World {
             hierarchy: Default::default(),
             activity: Default::default(),
             last_streaming_stats: StreamingStats::default(),
-        })
+        };
+        world.register_builtin_relationships();
+        world.insert_resource(config);
+        world.insert_resource(SimulationOrigins::default());
+        world.insert_resource(StreamingSources::default());
+        Ok(world)
     }
 
     #[inline]
@@ -208,14 +227,24 @@ impl World {
         self.spatial.chunks.get(&coord)
     }
 
-    /// Mount an immutable zero-entity `FastGeoPage` (static visuals + static colliders).
+    /// Mount an immutable zero-entity `FastGeoPage` (static visuals + static colliders)
+    /// and broadcast `FastGeoDelta` to all independent `MessageCursor<FastGeoDelta>` consumers.
     pub fn mount_fast_geo_page(&mut self, page: std::sync::Arc<crate::FastGeoPage>) {
-        self.fast_geo.mount(page);
+        for delta in self.fast_geo.mount(page).into_iter().flatten() {
+            self.messages.send(delta);
+        }
     }
-    /// Unmount a `FastGeoPage` by `(coord, page_tag)`.
+    /// Unmount a `FastGeoPage` by `(coord, page_tag)` and broadcast `FastGeoDelta::Unmounted`.
     pub fn unmount_fast_geo_page(&mut self, coord: IVec3, page_tag: u32) -> bool {
-        self.fast_geo
+        if let Some(delta) = self
+            .fast_geo
             .unmount(crate::FastGeoPageKey { coord, page_tag })
+        {
+            self.messages.send(delta);
+            true
+        } else {
+            false
+        }
     }
     pub fn fast_geo_pages(&self) -> impl Iterator<Item = &std::sync::Arc<crate::FastGeoPage>> {
         self.fast_geo.pages()
@@ -244,10 +273,6 @@ impl World {
     }
     pub fn fast_geo_version(&self) -> u64 {
         self.fast_geo.version()
-    }
-    /// Drain mounted/unmounted `FastGeoPage` deltas for physics & render synchronization.
-    pub fn drain_fast_geo_deltas(&mut self) -> Vec<crate::FastGeoDelta> {
-        self.fast_geo.drain_deltas()
     }
 
     pub fn spatial_grid(&self) -> &crate::SpatialHashGrid {
@@ -369,51 +394,7 @@ impl World {
 
     #[inline]
     pub fn residency_epoch(&self) -> u64 {
-        self.activity.residency_epoch
-    }
-
-    /// Non-consuming view of entities that entered or exited `Activated` residency since the last drain.
-    pub fn pending_residency_changes(&self) -> (&[EntityId], &[EntityId]) {
-        (
-            &self.activity.residency_entered,
-            &self.activity.residency_exited,
-        )
-    }
-
-    /// Drain pure 3-state residency lifecycle deltas `(entered_activated, exited_activated)`.
-    /// Consumed by independent simulation modules (Physics, UAF, Mover, AI) to decide their own activation.
-    pub fn drain_residency_changes(&mut self) -> (Vec<EntityId>, Vec<EntityId>) {
-        (
-            std::mem::take(&mut self.activity.residency_entered),
-            std::mem::take(&mut self.activity.residency_exited),
-        )
-    }
-
-    /// Non-consuming view of entities whose `PHYSICS_ACTIVE` status changed since the last drain.
-    pub fn simulation_changes(&self) -> impl Iterator<Item = EntityId> + '_ {
-        self.activity
-            .entered_active_physics
-            .iter()
-            .chain(&self.activity.exited_active_physics)
-            .copied()
-    }
-
-    /// Authored poses changed since the last collision sync. Keep the latest
-    /// transform per entity and retain the buffer across fixed-step batches.
-    pub fn drain_physics_poses(&mut self, out: &mut Vec<EntityId>) {
-        out.clear();
-        std::mem::swap(out, &mut self.activity.physics_poses);
-        out.sort_unstable_by_key(|id| id.to_u64());
-        out.dedup();
-    }
-
-    /// Drain `PHYSICS_ACTIVE` tag transition events emitted by `engine-physics` activation,
-    /// `spawn`, `despawn`, `set_tags`, or `Activated -> Loaded/Unloaded` cell deactivation.
-    pub fn take_streaming_physics_events(&mut self) -> (Vec<EntityId>, Vec<EntityId>) {
-        (
-            std::mem::take(&mut self.activity.entered_active_physics),
-            std::mem::take(&mut self.activity.exited_active_physics),
-        )
+        self.events.residency_epoch
     }
 
     #[inline]
@@ -442,13 +423,13 @@ impl World {
 
     /// Spawn an entity into its owning spatial chunk (or Persistent Layer if `PERSISTENT`/`LIGHT_INFINITE`).
     pub fn spawn(&mut self, desc: EntitySpawnDesc) -> Result<EntityId> {
-        let active = desc.tags.contains(EntityTags::PHYSICS_ACTIVE);
+        let tags = desc.tags;
         let id = self.spawn_inner(desc, None)?;
-        self.activity.residency_entered.push(id);
-        self.activity.residency_epoch = self.activity.residency_epoch.wrapping_add(1);
-        if active {
-            self.activity.entered_active_physics.push(id);
-        }
+        self.emit_structural(crate::StructuralEvent::Spawned {
+            entity: id,
+            activated: true,
+            tags,
+        });
         Ok(id)
     }
 
@@ -553,6 +534,7 @@ impl World {
         if !self.is_alive(id) {
             return;
         }
+        self.begin_structural_scope();
         let was_activated = self.is_entity_activated(id);
         let loc = self.registry.locations[id.index as usize];
         let tags =
@@ -565,19 +547,17 @@ impl World {
             self.registry.locations[moved_id.index as usize].row_index = loc.row_index;
         }
         self.release_empty_block(loc);
-        if was_activated {
-            self.activity.residency_exited.push(id);
-            self.activity.residency_epoch = self.activity.residency_epoch.wrapping_add(1);
-        }
-        self.retire_entity(id, tags);
+        self.retire_entity(id, tags, was_activated);
+        self.end_structural_scope();
     }
 
-    fn retire_entity(&mut self, id: EntityId, tags: EntityTags) {
+    fn retire_entity(&mut self, id: EntityId, tags: EntityTags, was_activated: bool) {
+        self.begin_structural_scope();
         if is_foliage_entity(tags) {
             self.activity.active_foliage_count =
                 self.activity.active_foliage_count.saturating_sub(1);
         }
-        let location = &self.registry.locations[id.index as usize];
+        let location = self.registry.locations[id.index as usize];
         if location.persistent {
             self.spatial.persistent_positions.remove(&id);
         }
@@ -595,20 +575,51 @@ impl World {
                 }
             }
         }
+
+        // Fire registered `OnRemove` hooks (including generic `Relationship` / `RelationshipTarget`
+        // cleanup for `ChildOf`, `Children`, `BoneSocketAttachment`, `BoneSocketChildren`) BEFORE
+        // erasing component storage so hooks can inspect linked entities and enqueue deferred edits.
+        let mut remove_hooks = Vec::new();
+        for &ty in self.components.entity_component_types(id, &self.registry) {
+            if self.meta.has_on_remove(ty) {
+                remove_hooks.push(ty);
+            }
+        }
+        for ty in self.sparse.attached_types_for(id) {
+            if self.meta.has_on_remove(ty) {
+                remove_hooks.push(ty);
+            }
+        }
+        if !remove_hooks.is_empty() {
+            let tick = self.components.changes.advance();
+            for ty in remove_hooks {
+                self.run_component_hooks(id, ty, crate::HookKind::OnRemove, tick);
+            }
+        }
+
         self.components.clear_entity(id, &mut self.registry);
-        self.sparse.clear_entity(id);
+        let removed_sparse = self.sparse.clear_entity(id);
+        if !removed_sparse.is_empty() {
+            let tick = self.components.changes.advance();
+            for ty in removed_sparse {
+                self.components.changes.remove(ty, id, tick);
+            }
+        }
         if !self.spatial_grid.is_empty() {
             self.spatial_grid.remove(id);
         }
         self.registry.retire(id);
         self.activity.entity_count -= 1;
-        if tags.contains(EntityTags::PHYSICS_ACTIVE) {
-            self.activity.exited_active_physics.push(id);
-        }
         self.spatial.migration_dirty.remove(&id);
-        for child in self.hierarchy.remove_entity(id) {
-            self.remove_component::<BoneSocketAttachment>(child);
-        }
+        // Safety unlink for any direct `SceneGraph` link without `ChildOf`; relationship cleanup
+        // for `ChildOf` / `BoneSocketAttachment` runs via the queued `OnRemove` hooks above.
+        self.hierarchy.remove_entity(id);
+        self.emit_structural(crate::StructuralEvent::Despawned {
+            entity: id,
+            was_activated,
+            tags,
+        });
+        self.end_structural_scope();
     }
 
     pub fn world_position(&self, id: EntityId) -> Option<DVec3> {
@@ -679,6 +690,7 @@ impl World {
             return;
         }
         let loc = self.registry.locations[id.index as usize];
+        let prev_activity = loc.activity;
         let prev =
             block_soa::tags(self.spatial.arena.block_bytes(loc.block_id))[loc.row_index as usize];
         self.components
@@ -690,15 +702,17 @@ impl World {
             // render page caches (`RenderWorld`) are NEVER invalidated by physics/UAF toggles!
             let cols = block_soa::tags_mut(self.spatial.arena.block_metadata_mut(loc.block_id));
             cols[loc.row_index as usize] = tags;
-            let before = prev.contains(EntityTags::PHYSICS_ACTIVE);
-            let after = tags.contains(EntityTags::PHYSICS_ACTIVE);
-            if before != after {
-                if after {
-                    self.activity.entered_active_physics.push(id);
-                } else {
-                    self.activity.exited_active_physics.push(id);
-                }
-            }
+            self.emit_structural(crate::StructuralEvent::TagsChanged {
+                entity: id,
+                previous: prev,
+                current: tags,
+            });
+        } else if prev_activity != activity {
+            self.emit_structural(crate::StructuralEvent::ActivityChanged {
+                entity: id,
+                previous: prev_activity,
+                current: activity,
+            });
         }
     }
 
@@ -726,11 +740,6 @@ impl World {
         let loc = self.registry.locations[id.index as usize];
         let tags =
             block_soa::tags(self.spatial.arena.block_bytes(loc.block_id))[loc.row_index as usize];
-        if tags.contains(EntityTags::PHYSICS_ACTIVE)
-            && !tags.intersects(EntityTags::DYNAMIC_BODY | EntityTags::MOVER_ENABLED)
-        {
-            self.activity.physics_poses.push(id);
-        }
         let origin = if loc.persistent {
             self.spatial.persistent_positions.insert(id, world_pos);
             DVec3::ZERO
@@ -747,6 +756,7 @@ impl World {
         if mark_children_dirty && self.hierarchy.has_children(id) {
             self.hierarchy.mark_dirty(id);
         }
+        self.emit_structural(crate::StructuralEvent::TransformChanged { entity: id, tags });
     }
 
     /// Simulation and spatial bits. Render flags in scene descriptions become
@@ -769,21 +779,19 @@ impl World {
                     self.activity.active_foliage_count.saturating_sub(1);
             }
         }
-        let before = prev.contains(EntityTags::PHYSICS_ACTIVE);
-        let after = tags.contains(EntityTags::PHYSICS_ACTIVE);
-        if before != after {
-            if after {
-                self.activity.entered_active_physics.push(id);
-            } else {
-                self.activity.exited_active_physics.push(id);
-            }
-        }
         cols[loc.row_index as usize] = tags;
         if !loc.persistent
             && !prev.contains(EntityTags::MOVABLE)
             && tags.contains(EntityTags::MOVABLE)
         {
             self.spatial.migration_dirty.insert(id);
+        }
+        if prev != tags {
+            self.emit_structural(crate::StructuralEvent::TagsChanged {
+                entity: id,
+                previous: prev,
+                current: tags,
+            });
         }
     }
 }

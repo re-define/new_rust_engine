@@ -28,7 +28,7 @@ pub(super) fn print_header(
         engine.world.arena().used_blocks_count(),
         engine.world.arena().total_blocks(),
     );
-    let sim = &engine.simulation;
+    let sim = engine.simulation();
     println!(
         "Module Activation (m)      physics body {}/{} query {}/{} | animation {}/{} | mover {}/{} | AI {}/{} | background {}",
         sim.physics.body.enter_m,
