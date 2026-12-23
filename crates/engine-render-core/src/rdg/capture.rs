@@ -290,6 +290,7 @@ impl GpuSystemGraph {
             deferred_occ_buf,
             visible_main_buf,
             visible_pass2_buf,
+            indirect_template_buf,
             indirect_main_buf,
             indirect_pass2_buf,
             indirect_near_buf,

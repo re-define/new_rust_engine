@@ -43,7 +43,10 @@ pub struct DynamicFrameBuffers {
     pub world_lights: GpuBuffer,
     pub world_light_grid: Arc<GpuBuffer>,
     /// GPU-driven indirect draw commands populated atomically by Two-Pass `cull_frustum.slang`.
+    /// Templates are written on CPU only when `draw_batches` changes; `VisibilityClear` resets
+    /// the four `GpuOnly` indirect buffers on GPU via `vkCmdCopyBuffer` so GPU atomics stay in VRAM.
     pub draw_groups_buf: GpuBuffer,
+    pub indirect_template_buf: GpuBuffer,
     pub indirect_main_buf: GpuBuffer,
     pub indirect_pass2_buf: GpuBuffer,
     pub indirect_near_buf: GpuBuffer,
@@ -156,7 +159,7 @@ impl DynamicFrameBuffers {
             Ok(buf)
         };
         let usage = Usage::STORAGE_BUFFER | Usage::UNIFORM_BUFFER;
-        let indirect_usage = Usage::STORAGE_BUFFER | Usage::INDIRECT_BUFFER;
+        let indirect_usage = Usage::STORAGE_BUFFER | Usage::INDIRECT_BUFFER | Usage::TRANSFER_DST;
         let vis_bytes = (GpuSceneCache::MAX_INSTANCES * std::mem::size_of::<u32>()) as u64;
         let ind_bytes =
             (GpuSceneCache::MAX_BATCHES * std::mem::size_of::<DrawIndexedIndirectCmd>()) as u64;
@@ -215,33 +218,40 @@ impl DynamicFrameBuffers {
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::CpuToGpu,
             )?,
+            indirect_template_buf: buffer(
+                MemoryClass::Visibility,
+                "IndirectTemplate",
+                ind_bytes,
+                Usage::TRANSFER_SRC,
+                MemoryLocation::CpuToGpu,
+            )?,
             indirect_main_buf: buffer(
                 MemoryClass::Visibility,
                 "IndirectMain",
                 ind_bytes,
                 indirect_usage,
-                MemoryLocation::CpuToGpu,
+                MemoryLocation::GpuOnly,
             )?,
             indirect_pass2_buf: buffer(
                 MemoryClass::Visibility,
                 "IndirectPass2",
                 ind_bytes,
                 indirect_usage,
-                MemoryLocation::CpuToGpu,
+                MemoryLocation::GpuOnly,
             )?,
             indirect_near_buf: buffer(
                 MemoryClass::Shadow,
                 "IndirectNear",
                 ind_bytes,
                 indirect_usage,
-                MemoryLocation::CpuToGpu,
+                MemoryLocation::GpuOnly,
             )?,
             indirect_far_buf: buffer(
                 MemoryClass::Shadow,
                 "IndirectFar",
                 ind_bytes,
                 indirect_usage,
-                MemoryLocation::CpuToGpu,
+                MemoryLocation::GpuOnly,
             )?,
             visible_main_buf: Arc::clone(&shared.visible_main_buf),
             visible_pass2_buf: Arc::clone(&shared.visible_pass2_buf),

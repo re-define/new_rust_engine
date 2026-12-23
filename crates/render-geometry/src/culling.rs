@@ -8,6 +8,7 @@ impl Geometry<'_> {
         let (fb, scene) = (self.fb, self.scene);
         let (t, lists) = (&scene.targets, phase.lists(fb));
         let layout = &t.hiz_layout;
+        let dispatch_span = scene.active_dispatch_span();
         let pc = CullPush {
             camera_bda: fb.camera_buf.device_address,
             instances_bda: scene.instances_gpu_buf.device_address,
@@ -17,12 +18,12 @@ impl Geometry<'_> {
             hiz_bda: t.hiz_pyramid_buf.device_address,
             deferred_occ_bda: fb.deferred_occ_buf.device_address,
             stats_bda: fb.feedback_buf.device_address,
-            instance_count: scene.active_instance_count,
+            dyn_count: scene.active_dyn_span,
             hiz_width: layout.mip0_width,
             hiz_height: layout.mip0_height,
             hiz_footer_offset: layout.footer_offset,
             pass_mode: phase.bit(),
-            _pad0: 0,
+            static_low: scene.active_static_low,
         };
         self.emit(
             phase.choose(
@@ -31,7 +32,7 @@ impl Geometry<'_> {
             ),
             self.pipes.cull_frustum,
             pc,
-            Direct([pc.instance_count.div_ceil(64), 1, 1]),
+            Direct([dispatch_span.div_ceil(64), 1, 1]),
             [
                 (&scene.instances_gpu_buf, ComputeStorageRead),
                 (&t.hiz_pyramid_buf, ComputeStorageRead),

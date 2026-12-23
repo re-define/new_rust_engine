@@ -490,22 +490,46 @@ impl RenderSystemGraph {
                     scene.rays.reset(rays);
                     enabled = rays.any();
                     if enabled {
-                        struct RaySkinPipeline(engine_rhi::PipelineHandle);
-                        let skin_pipe = scene
-                            .features
-                            .get_or_init::<RaySkinPipeline>(|| {
-                                use engine_rhi::RayTracingBackend;
-                                let handle = if scene.device.supports_ray_queries() {
-                                    scene.pipeline_registry.compile_compute(
-                                        "ray_skin",
-                                        crate::shaders::RAY_SKIN_COMP,
-                                    )?
-                                } else {
-                                    engine_rhi::PipelineHandle::null()
-                                };
-                                Ok(RaySkinPipeline(handle))
-                            })?
-                            .0;
+                        struct RayCorePipelines {
+                            skin: engine_rhi::PipelineHandle,
+                            update: crate::ray_scene::RayUpdatePipelines,
+                        }
+                        let pipes = scene.features.get_or_init::<RayCorePipelines>(|| {
+                            use engine_rhi::RayTracingBackend;
+                            if scene.device.supports_ray_queries() {
+                                let h = scene.pipeline_registry.compile_compute_batch(
+                                    frame.workers,
+                                    &[
+                                        ("ray_skin", crate::shaders::RAY_SKIN_COMP),
+                                        ("ray_scene_patch", crate::shaders::RAY_SCENE_PATCH_COMP),
+                                        ("ray_scene_clear", crate::shaders::RAY_SCENE_CLEAR_COMP),
+                                        (
+                                            "ray_scene_compact",
+                                            crate::shaders::RAY_SCENE_COMPACT_COMP,
+                                        ),
+                                    ],
+                                )?;
+                                Ok(RayCorePipelines {
+                                    skin: h[0],
+                                    update: crate::ray_scene::RayUpdatePipelines {
+                                        patch: h[1],
+                                        clear: h[2],
+                                        compact: h[3],
+                                    },
+                                })
+                            } else {
+                                let null = engine_rhi::PipelineHandle::null();
+                                Ok(RayCorePipelines {
+                                    skin: null,
+                                    update: crate::ray_scene::RayUpdatePipelines {
+                                        patch: null,
+                                        clear: null,
+                                        compact: null,
+                                    },
+                                })
+                            }
+                        })?;
+                        let scene_origin = scene.scene_origin();
                         scene.rays.prepare(
                             &scene.device,
                             &mut gpu,
@@ -513,13 +537,15 @@ impl RenderSystemGraph {
                             assets,
                             crate::ray_scene::RayInput {
                                 dir: scene.dag_cache_dir.as_deref(),
+                                scene_origin,
+                                surface_edits: scene.surfaces.edits,
                                 wind: config.options.ray_wind,
                                 skin: (
-                                    skin_pipe,
+                                    pipes.skin,
                                     scene.frame_bufs[slot].skins_gpu_buf.device_address,
                                 ),
+                                update_pipes: pipes.update,
                                 materials: &|key| scene.surfaces.slot(key),
-                                workers: frame.workers,
                             },
                         )?;
                     }

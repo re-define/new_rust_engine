@@ -34,10 +34,25 @@ fn main() {
             fs::write(stamp, key).expect("write sampling source stamp");
         });
 
-        // Core only owns the shared ray-scene vertex skinning shader; every other
-        // shader belongs to its owning `render-*` crate.
-        engine_shader_build::compile_crate_shaders(&[engine_shader_build::ShaderTarget::cs(
-            "ray_skin",
-        )]);
+        // Core owns the shared ray-scene vertex skinning and persistent GPU-driven
+        // TLAS patch/clear/compact shaders; feature passes live in their `render-*` crates.
+        engine_shader_build::compile_crate_shaders(&[
+            engine_shader_build::ShaderTarget::cs("ray_skin"),
+            engine_shader_build::ShaderTarget::cs_entry(
+                "ray_scene_patch",
+                "ray_scene_update",
+                "cs_patch_slots",
+            ),
+            engine_shader_build::ShaderTarget::cs_entry(
+                "ray_scene_clear",
+                "ray_scene_update",
+                "cs_clear_slots",
+            ),
+            engine_shader_build::ShaderTarget::cs_entry(
+                "ray_scene_compact",
+                "ray_scene_update",
+                "cs_compact_tlas",
+            ),
+        ]);
     });
 }

@@ -275,7 +275,7 @@ impl WorldSystemGraph {
                     };
                     let job_name = job.name;
                     let tr = trace.clone();
-                    dag.add(job_name, engine_jobs::JobPriority::High, move |_| {
+                    dag.add(job_name, engine_jobs::JobPriority::Normal, move |_| {
                         let Task::Scene(job) = &mut node.task else {
                             unreachable!()
                         };

@@ -287,7 +287,7 @@ fn run_typed_region(
                     .filter_map(|pred| node_pos.get(pred).map(|&p| dag_ids[p]))
                     .collect();
                 let node_tick = base_tick + (slice.level - min_level) as u64;
-                let id = dag.add_after(slice.name, JobPriority::High, &dep_ids, move |_| {
+                let id = dag.add_after(slice.name, JobPriority::Normal, &dep_ids, move |_| {
                     // SAFETY: `Schedule::compile` adds a directed dependency edge for every
                     // read-write or write-write conflict on Component, Resource, or SparseSet,
                     // and `ScopedJobGraph` establishes AcqRel happens-before synchronization
@@ -434,7 +434,7 @@ unsafe fn execute_node_disjoint(
             .map(|batch| (batch, Commands::default()))
             .collect();
         let grain = count.div_ceil(pool.total_slots() * 4).max(1);
-        pool.count_chunks_mut_with_priority(JobPriority::High, &mut work, grain, |tasks| {
+        pool.count_chunks_mut_with_priority(JobPriority::Normal, &mut work, grain, |tasks| {
             for (batch, commands) in tasks {
                 let page = std::mem::take(batch);
                 let mask = page.contention;

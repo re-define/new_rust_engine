@@ -293,7 +293,8 @@ impl RayScene {
         let frame_slot = snapshot.time.frame_id as usize % MAX_FRAMES_IN_FLIGHT;
         let slot = &mut self.slots[frame_slot];
         slot.resources = BuildResources::default();
-        let origin = snapshot.camera.world_pos;
+        let origin = input.scene_origin;
+        let cam_world_pos = snapshot.camera.world_pos;
         let mut blas_builds = Vec::new();
         let mut instances = Instances::new(snapshot.scene.entity_instance_count());
         let mut far_instances = Vec::new();
@@ -320,7 +321,7 @@ impl RayScene {
             else {
                 continue;
             };
-            let dist = model.w_axis.truncate().length();
+            let dist = item.model_at(cam_world_pos).w_axis.truncate().length();
             if self
                 .far_field_config
                 .includes_far(dist, item.bounds().radius)

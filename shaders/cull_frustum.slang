@@ -10,12 +10,12 @@ struct CullPush {
     uint64_t deferred_occ_bda;
     uint64_t stats_bda;
     uint64_t draw_groups_bda;
-    uint instance_count;
+    uint dyn_count;
     uint hiz_width;
     uint hiz_height;
     uint hiz_footer_offset;
     uint pass_mode;
-    uint _pad0;
+    uint static_low;
 };
 
 [[vk::push_constant]] ConstantBuffer<CullPush> pc;
@@ -59,10 +59,13 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    uint idx = tid.x;
-    if (idx >= pc.instance_count) return;
+    uint static_count = GPU_MAX_INSTANCES - pc.static_low;
+    uint total = pc.dyn_count + static_count;
+    if (tid.x >= total) return;
+    uint idx = (tid.x < pc.dyn_count) ? tid.x : (pc.static_low + (tid.x - pc.dyn_count));
 
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
+    if (inst.bounds_sphere.w < 0.0) return;
     GpuMeshTableEntry mesh = instMesh(inst, cam);
 
     if (inst.assembly_transform_count > 0u || mesh.cluster_asset_bda != 0) return;
@@ -82,7 +85,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         )) {
             uint dslot = 0;
             InterlockedAdd(stats[FB_HIZ_DEFERRED], 1u, dslot);
-            if (dslot < pc.instance_count) {
+            if (dslot < total) {
                 deferred[dslot] = idx;
             }
         } else {

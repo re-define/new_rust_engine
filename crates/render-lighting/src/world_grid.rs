@@ -56,17 +56,19 @@ impl RenderSystem for WorldOccluders {
         _bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let scene = &env.gpu_scene;
-        let count = scene.active_instance_count;
-        if count == 0 {
+        let dispatch_span = scene.active_dispatch_span();
+        if dispatch_span == 0 {
             return Ok(());
         }
         let fb = env.frame_buffers();
         let grid = rdg.track_buffer(fb.world_light_grid.handle);
         let instances = rdg.track_buffer(scene.instances_gpu_buf.handle);
+        let packed_spans =
+            u64::from(scene.active_dyn_span) | (u64::from(scene.active_static_low) << 32);
         let push = [
             fb.camera_buf.device_address,
             scene.instances_gpu_buf.device_address,
-            u64::from(count),
+            packed_spans,
         ];
         let pipes = crate::pipelines::LightingPipelines::get(env)?;
         rdg.add_system(
@@ -77,7 +79,11 @@ impl RenderSystem for WorldOccluders {
                 (instances, RdgBufferUsage::ComputeStorageRead),
                 (grid, RdgBufferUsage::ComputeStorageReadWrite),
             ],
-            GpuCommand::compute(pipes.world_occluders, &push, [count.div_ceil(64), 1, 1]),
+            GpuCommand::compute(
+                pipes.world_occluders,
+                &push,
+                [dispatch_span.div_ceil(64), 1, 1],
+            ),
             false,
         );
         use engine_render_core::layout::draw_flags::{WORLD_LIGHT_XZ as XZ, WORLD_LIGHT_Y as Y};

@@ -182,10 +182,23 @@ impl StaticFrame {
     /// All canonical static ray-tracing source pages: resolved HLOD originals plus all mounted
     /// `FastGeoStaticCluster` pages.
     pub(crate) fn all_ray_sources(&self) -> impl Iterator<Item = &StaticPage> {
+        self.all_ray_source_arcs().map(|p| p.as_ref())
+    }
+
+    /// Strong-referenced variant of `all_ray_sources` allowing persistent ray pools to compare
+    /// page identity by `Arc::ptr_eq` without ABA pointer-recycling risk.
+    pub(crate) fn all_ray_source_arcs(&self) -> impl Iterator<Item = &Arc<StaticPage>> {
         self.pages
             .iter()
-            .flat_map(|p| self.sources(p))
-            .chain(self.fast_geo_pages.iter().map(|p| p.as_ref()))
+            .flat_map(|p| {
+                let ids = if p.is_aggregate() {
+                    p.sources.as_ref()
+                } else {
+                    std::slice::from_ref(&p.id)
+                };
+                ids.iter().map(|&id| &self.directory[id as usize])
+            })
+            .chain(self.fast_geo_pages.iter())
     }
 
     pub(crate) fn snapshot(world: &World, base: Option<u32>, prev: Option<u32>) -> Self {

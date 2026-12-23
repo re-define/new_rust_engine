@@ -9,8 +9,8 @@ struct VsmInvalidPush {
     uint64_t vsm_frame_bda;
     uint64_t vsm_dynamic_mask_bda; // 10 dynamic words followed by 320 uint2 signatures
     uint64_t skin_mats_bda;
-    uint instance_count;
-    uint _pad0;
+    uint dyn_count;
+    uint static_low;
 };
 
 [[vk::push_constant]] ConstantBuffer<VsmInvalidPush> pc;
@@ -41,10 +41,12 @@ uint casterMaterial(GpuCamera cam, uint slot) {
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cs_main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x;
-    if (i >= pc.instance_count) return;
+    uint total = pc.dyn_count + (GPU_MAX_INSTANCES - pc.static_low);
+    if (tid.x >= total) return;
+    uint i = (tid.x < pc.dyn_count) ? tid.x : (pc.static_low + (tid.x - pc.dyn_count));
 
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[i];
+    if (inst.bounds_sphere.w < 0.0) return;
 
     if ((instFlags(inst) & INST_FLAG_CAST_SHADOW_NEAR) == 0u) return;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;

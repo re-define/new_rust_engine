@@ -213,6 +213,18 @@ pub struct GpuSceneCache {
     pub active_dag_instance_count: u32,
     pub draw_batches: Vec<DrawBatch>,
     pub active_instance_count: u32,
+    /// Upper bound of the bottom-up dynamic ECS region (`[0 .. active_dyn_span)`).
+    pub active_dyn_span: u32,
+    /// Lower bound of the top-down static/FastGeo region (`[active_static_low .. MAX_INSTANCES)`).
+    pub active_static_low: u32,
+    /// Per-slot upload versions avoiding redundant `write_mapped` on steady frames.
+    dag_slot_version: [u64; MAX_FRAMES_IN_FLIGHT],
+    draw_groups_version: u64,
+    draw_groups_slot_version: [u64; MAX_FRAMES_IN_FLIGHT],
+    indirect_template_version: u64,
+    indirect_slot_version: [u64; MAX_FRAMES_IN_FLIGHT],
+    cached_groups: Vec<u32>,
+    cached_init_indirect: Vec<DrawIndexedIndirectCmd>,
     pub static_blocks: crate::StaticBlockStats,
     /// Bitset tracking previously confirmed GPU-resident HLOD representation pages.
     pub(crate) resident_page_bits: Vec<bool>,
@@ -237,7 +249,7 @@ pub struct GpuSceneCache {
 }
 
 impl GpuSceneCache {
-    pub const MAX_INSTANCES: usize = 131_072;
+    pub const MAX_INSTANCES: usize = crate::layout::GPU_MAX_INSTANCES as usize;
     pub const MAX_MESHES: usize = 4_096;
     pub const MAX_ASSEMBLY_PARTS: usize = 16_384;
     pub const MAX_DYNAMIC_PREV_MODELS: usize = 16_384;
@@ -422,6 +434,15 @@ impl GpuSceneCache {
             active_dag_instance_count: 0,
             draw_batches: Vec::new(),
             active_instance_count: 0,
+            active_dyn_span: 0,
+            active_static_low: Self::MAX_INSTANCES as u32,
+            dag_slot_version: [0; MAX_FRAMES_IN_FLIGHT],
+            draw_groups_version: 0,
+            draw_groups_slot_version: [0; MAX_FRAMES_IN_FLIGHT],
+            indirect_template_version: 0,
+            indirect_slot_version: [0; MAX_FRAMES_IN_FLIGHT],
+            cached_groups: Vec::new(),
+            cached_init_indirect: Vec::new(),
             static_blocks: Default::default(),
             resident_page_bits: Vec::new(),
             resident_page_frame_mark: Vec::new(),
@@ -702,6 +723,19 @@ impl GpuSceneCache {
             },
         );
         Ok(Some(self.meshes[&key].draw_info()))
+    }
+
+    /// Current 1024m quantized persistent LWC scene origin shared by `GpuScene` and `RayScene`.
+    #[inline]
+    pub fn scene_origin(&self) -> glam::DVec3 {
+        self.scene_origin
+    }
+
+    /// Total thread count required to scan both dynamic (`0..active_dyn_span`) and static
+    /// (`active_static_low..MAX_INSTANCES`) partitions without scanning the unused middle gap.
+    #[inline]
+    pub fn active_dispatch_span(&self) -> u32 {
+        self.active_dyn_span + (Self::MAX_INSTANCES as u32 - self.active_static_low)
     }
 
     /// True when the GPU cluster DAG / mesh-shader pipeline has active work this frame.

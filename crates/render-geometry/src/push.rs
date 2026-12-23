@@ -22,12 +22,12 @@ pub(super) struct CullPush {
     pub(super) deferred_occ_bda: u64,
     pub(super) stats_bda: u64,
     pub(super) draw_groups_bda: u64,
-    pub(super) instance_count: u32,
+    pub(super) dyn_count: u32,
     pub(super) hiz_width: u32,
     pub(super) hiz_height: u32,
     pub(super) hiz_footer_offset: u32,
     pub(super) pass_mode: u32,
-    pub(super) _pad0: u32,
+    pub(super) static_low: u32,
 }
 const _: () = assert!(std::mem::size_of::<CullPush>() == 88);
 

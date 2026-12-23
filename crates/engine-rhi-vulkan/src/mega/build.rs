@@ -1,7 +1,7 @@
 //! Acceleration structure build commands, cluster compilation, and resident cluster buffers.
 
 use super::abi::{Bottom, Commands, Instantiate, Limits, NV_BASE, Template, storage, upload};
-use super::tlas::{RayInstance, instance_geometry, top_info};
+use super::tlas::{RayInstance, instance_geometry, top_info_with_mode};
 use crate::{GpuBuffer, VulkanDevice};
 use anyhow::{Context, Result, ensure};
 use ash::vk;
@@ -20,8 +20,10 @@ pub(super) struct NvBuild {
 pub(super) struct TopBuild {
     pub(super) instances: u64,
     pub(super) count: u32,
+    pub(super) src: vk::AccelerationStructureKHR,
     pub(super) dst: vk::AccelerationStructureKHR,
     pub(super) scratch: u64,
+    pub(super) update: bool,
 }
 #[derive(Clone)]
 pub struct AccelerationBuild(pub(super) Build);
@@ -63,6 +65,9 @@ impl AccelerationBuild {
                     site,
                     false,
                 )?;
+                if b.update && b.src != vk::AccelerationStructureKHR::null() {
+                    frame.acceleration(b.src, site)?;
+                }
                 frame.acceleration(b.dst, site)?;
                 frame.device_address(b.scratch, 1, site, true)
             }
@@ -97,11 +102,19 @@ impl AccelerationBuild {
             Build::Scene(b) => {
                 let khr = d.rt_khr.as_ref().expect("enabled KHR ray tracing");
                 let geometry = [instance_geometry(b.instances)];
-                let info = top_info(&geometry)
+                let mode = if b.update {
+                    vk::BuildAccelerationStructureModeKHR::UPDATE
+                } else {
+                    vk::BuildAccelerationStructureModeKHR::BUILD
+                };
+                let mut info = top_info_with_mode(&geometry, mode)
                     .dst_acceleration_structure(b.dst)
                     .scratch_data(vk::DeviceOrHostAddressKHR {
                         device_address: b.scratch,
                     });
+                if b.update {
+                    info = info.src_acceleration_structure(b.src);
+                }
                 let range =
                     vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(b.count);
                 unsafe {

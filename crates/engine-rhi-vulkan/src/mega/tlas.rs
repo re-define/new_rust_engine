@@ -20,13 +20,17 @@ pub(super) fn instance_geometry(address: u64) -> vk::AccelerationStructureGeomet
         .geometry(vk::AccelerationStructureGeometryDataKHR { instances: data })
 }
 
-pub(super) fn top_info<'a>(
+pub(super) fn top_info_with_mode<'a>(
     geometry: &'a [vk::AccelerationStructureGeometryKHR<'a>],
+    mode: vk::BuildAccelerationStructureModeKHR,
 ) -> vk::AccelerationStructureBuildGeometryInfoKHR<'a> {
     vk::AccelerationStructureBuildGeometryInfoKHR::default()
         .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
-        .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+        .mode(mode)
+        .flags(
+            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+                | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE,
+        )
         .geometries(geometry)
 }
 
@@ -44,79 +48,150 @@ const _: () =
 pub struct RayTopLevel {
     storage: GpuBuffer,
     scratch: GpuBuffer,
-    input: GpuBuffer,
-    handle: vk::AccelerationStructureKHR,
+    input: Option<GpuBuffer>,
+    pub(crate) handle: vk::AccelerationStructureKHR,
     pub address: u64,
     capacity: usize,
+    pub built_count: Option<u32>,
 }
+
 impl RayTopLevel {
-    pub fn prepare(
+    fn ensure_allocated(
         d: &Arc<VulkanDevice>,
         slot: &mut Option<Self>,
-        items: &[RayInstance],
-    ) -> Result<AccelerationBuild> {
+        min_capacity: usize,
+        allocate_cpu_input: bool,
+    ) -> Result<()> {
         let khr = d.rt_khr.as_ref().context("ray queries unavailable")?;
-        if slot.as_ref().is_none_or(|s| s.capacity < items.len()) {
-            let capacity = items.len().max(1).next_power_of_two();
-            let input = GpuBuffer::new(
+        let needs_realloc = slot.as_ref().is_none_or(|s| {
+            s.capacity < min_capacity || (allocate_cpu_input && s.input.is_none())
+        });
+        if !needs_realloc {
+            return Ok(());
+        }
+        let capacity = min_capacity.max(1).next_power_of_two();
+        let input = if allocate_cpu_input {
+            Some(GpuBuffer::new(
                 d.clone(),
                 MemoryClass::RayTracing,
                 "TLAS instances",
                 (capacity * size_of::<RayInstance>()) as u64,
                 BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
                 MemoryLocation::CpuToGpu,
-            )?;
-            let geometry = [instance_geometry(input.device_address)];
-            let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-            unsafe {
-                khr.accel.get_acceleration_structure_build_sizes(
-                    vk::AccelerationStructureBuildTypeKHR::DEVICE,
-                    &top_info(&geometry),
-                    &[capacity as u32],
-                    &mut sizes,
-                )
-            };
-            let scratch = storage(
-                d,
-                sizes.build_scratch_size,
-                "TLAS scratch",
-                khr.scratch_alignment,
-            )?;
-            let storage_buf = storage(d, sizes.acceleration_structure_size, "TLAS", 0)?;
-            let create = vk::AccelerationStructureCreateInfoKHR::default()
-                .buffer(vk_buffer(storage_buf.handle))
-                .size(sizes.acceleration_structure_size)
-                .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
-            let handle = unsafe { khr.accel.create_acceleration_structure(&create, None) }?;
-            let address = unsafe {
-                khr.accel.get_acceleration_structure_device_address(
-                    &vk::AccelerationStructureDeviceAddressInfoKHR::default()
-                        .acceleration_structure(handle),
-                )
-            };
-            d.validation.acceleration(handle, storage_buf.handle);
-            *slot = Some(Self {
-                input,
-                scratch,
-                storage: storage_buf,
-                handle,
-                address,
-                capacity,
-            });
-        }
+            )?)
+        } else {
+            None
+        };
+        let dummy_addr = input.as_ref().map_or(0, |b| b.device_address);
+        let geometry = [instance_geometry(dummy_addr)];
+        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        unsafe {
+            khr.accel.get_acceleration_structure_build_sizes(
+                vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                &top_info_with_mode(&geometry, vk::BuildAccelerationStructureModeKHR::BUILD),
+                &[capacity as u32],
+                &mut sizes,
+            )
+        };
+        let scratch_bytes = sizes.build_scratch_size.max(sizes.update_scratch_size);
+        let scratch = storage(d, scratch_bytes, "TLAS scratch", khr.scratch_alignment)?;
+        let storage_buf = storage(d, sizes.acceleration_structure_size, "TLAS", 0)?;
+        let create = vk::AccelerationStructureCreateInfoKHR::default()
+            .buffer(vk_buffer(storage_buf.handle))
+            .size(sizes.acceleration_structure_size)
+            .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
+        let handle = unsafe { khr.accel.create_acceleration_structure(&create, None) }?;
+        let address = unsafe {
+            khr.accel.get_acceleration_structure_device_address(
+                &vk::AccelerationStructureDeviceAddressInfoKHR::default()
+                    .acceleration_structure(handle),
+            )
+        };
+        d.validation.acceleration(handle, storage_buf.handle);
+        *slot = Some(Self {
+            input,
+            scratch,
+            storage: storage_buf,
+            handle,
+            address,
+            capacity,
+            built_count: None,
+        });
+        Ok(())
+    }
+
+    /// CPU-uploaded TLAS build (used by tests, standard KHR fallback, and far-field TLAS).
+    pub fn prepare(
+        d: &Arc<VulkanDevice>,
+        slot: &mut Option<Self>,
+        items: &[RayInstance],
+    ) -> Result<AccelerationBuild> {
+        let khr = d.rt_khr.as_ref().context("ray queries unavailable")?;
+        Self::ensure_allocated(d, slot, items.len(), true)?;
         let s = slot.as_mut().unwrap();
-        s.input.write_mapped(0, bytemuck::cast_slice(items))?;
+        let input = s.input.as_mut().unwrap();
+        input.write_mapped(0, bytemuck::cast_slice(items))?;
+        let count = items.len() as u32;
+        s.built_count = Some(count);
         Ok(AccelerationBuild(Build::Scene(TopBuild {
+            src: vk::AccelerationStructureKHR::null(),
             dst: s.handle,
-            count: items.len() as u32,
-            instances: s.input.device_address,
+            count,
+            instances: input.device_address,
             scratch: s
                 .scratch
                 .device_address
                 .next_multiple_of(khr.scratch_alignment),
+            update: false,
         })))
     }
+
+    /// GPU-resident TLAS build or in-place `UPDATE` (Refit) consuming a `GpuOnly`
+    /// compacted `RayInstance[]` device buffer with zero CPU memcpy over PCIe!
+    ///
+    /// When `refit_from` is `Some((src_handle, src_count))` and `src_count == count > 0`,
+    /// emits `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR` from `src_handle` into `slot`.
+    pub fn prepare_from_gpu_buffer(
+        d: &Arc<VulkanDevice>,
+        slot: &mut Option<Self>,
+        instances_bda: u64,
+        count: u32,
+        refit_from: Option<(vk::AccelerationStructureKHR, u32)>,
+    ) -> Result<(AccelerationBuild, bool)> {
+        let khr = d.rt_khr.as_ref().context("ray queries unavailable")?;
+        Self::ensure_allocated(d, slot, count as usize, false)?;
+        let s = slot.as_mut().unwrap();
+        let (src, update) = match refit_from {
+            Some((src_handle, src_count))
+                if count > 0 && src_count == count && src_handle != vk::AccelerationStructureKHR::null() =>
+            {
+                (src_handle, true)
+            }
+            _ => (vk::AccelerationStructureKHR::null(), false),
+        };
+        s.built_count = Some(count);
+        Ok((
+            AccelerationBuild(Build::Scene(TopBuild {
+                src,
+                dst: s.handle,
+                count,
+                instances: instances_bda,
+                scratch: s
+                    .scratch
+                    .device_address
+                    .next_multiple_of(khr.scratch_alignment),
+                update,
+            })),
+            update,
+        ))
+    }
+
+    #[inline]
+    pub fn refit_source(&self) -> Option<(vk::AccelerationStructureKHR, u32)> {
+        self.built_count.map(|c| (self.handle, c))
+    }
 }
+
 impl Drop for RayTopLevel {
     fn drop(&mut self) {
         self.storage.device.release_acceleration(self.handle);

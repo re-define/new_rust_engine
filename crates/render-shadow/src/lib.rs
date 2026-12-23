@@ -101,8 +101,8 @@ struct VsmInvalidPush {
     vsm_frame_bda: u64,
     vsm_dynamic_mask_bda: u64,
     skin_mats_bda: u64,
-    instance_count: u32,
-    _pad0: u32,
+    dyn_count: u32,
+    static_low: u32,
 }
 const _: () = assert!(std::mem::size_of::<VsmInvalidPush>() == 48);
 
@@ -288,7 +288,7 @@ impl RenderSystem for Vsm {
                 let inst_bda = env.gpu_scene.instances_gpu_buf.device_address;
                 let inst_buf = rdg.track_buffer(env.gpu_scene.instances_gpu_buf.handle);
                 let vsm_dyn_buf = rdg.track_buffer(vsm.dynamic_mask_buf.handle);
-                let inst_count = env.gpu_scene.active_instance_count;
+                let dispatch_span = env.gpu_scene.active_dispatch_span();
                 let skins = rdg.track_buffer(fb.skins_gpu_buf.handle);
                 let materials = rdg.track_buffer(env.gpu_scene.material_table_buf.handle);
                 let inv_pc = VsmInvalidPush {
@@ -297,8 +297,8 @@ impl RenderSystem for Vsm {
                     instances_bda: inst_bda,
                     vsm_frame_bda: fb.vsm_frame_buf.device_address,
                     vsm_dynamic_mask_bda: vsm.dynamic_mask_buf.device_address,
-                    instance_count: inst_count,
-                    _pad0: 0,
+                    dyn_count: env.gpu_scene.active_dyn_span,
+                    static_low: env.gpu_scene.active_static_low,
                 };
                 rdg.add_system(
                     "VsmInvalidateDynamicPass",
@@ -313,7 +313,7 @@ impl RenderSystem for Vsm {
                     GpuCommand::compute(
                         pipes.vsm_invalidate,
                         &inv_pc,
-                        [inst_count.div_ceil(64), 1, 1],
+                        [dispatch_span.div_ceil(64), 1, 1],
                     ),
                     false,
                 );

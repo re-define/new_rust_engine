@@ -14,17 +14,19 @@ struct IndexedShadowPush {
     uint64_t visible_near_bda;
     uint64_t visible_far_bda;
     uint64_t draw_groups_bda;
-    uint instance_count;
-    uint padding;
+    uint dyn_count;
+    uint static_low;
 };
 [[vk::push_constant]] ConstantBuffer<IndexedShadowPush> pc;
 
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_main(uint3 tid : SV_DispatchThreadID) {
-    uint idx = tid.x;
-    if (idx >= pc.instance_count) return;
+    uint total = pc.dyn_count + (GPU_MAX_INSTANCES - pc.static_low);
+    if (tid.x >= total) return;
+    uint idx = (tid.x < pc.dyn_count) ? tid.x : (pc.static_low + (tid.x - pc.dyn_count));
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
+    if (inst.bounds_sphere.w < 0.0) return;
     uint flags = instFlags(inst);
     if (inst.assembly_transform_count != 0u ||
         (flags & (INST_FLAG_CAST_SHADOW_NEAR | INST_FLAG_CAST_SHADOW_FAR)) == 0u) return;

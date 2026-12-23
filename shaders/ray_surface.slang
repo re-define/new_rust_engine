@@ -19,7 +19,8 @@ bool matchesRayMaterial(uint64_t table,RayHit hit,uint rasterSlot) {
 
 bool closestSurfaceFrom(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, float3 dir, float minimum, float extent,float coneAngle,out RayHit hit) {
     hit = (RayHit)0;
-    RayDesc ray = {origin,minimum,dir,extent};
+    // TLAS instances live in persistent 1024m `scene_origin` space; translate ray origin once.
+    RayDesc ray = {origin + cam.scene_origin_delta.xyz,minimum,dir,extent};
 #ifdef FIXED_OPAQUE_SURFACES
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
     q.TraceRayInline(rayScene(tlas),0,RAY_SURFACE,ray);

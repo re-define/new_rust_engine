@@ -46,11 +46,24 @@ impl GpuSceneCache {
     /// instance bounds (avoiding eager per-frame HashMap mutations when no pass consumes it).
     pub fn sync_spatial_culling(&mut self) {
         self.spatial_culling.clear();
-        let active = (self.active_instance_count as usize).min(self.instances.previous.len());
-        for (slot, inst) in self.instances.previous[..active].iter().enumerate() {
+        let dyn_end = (self.active_dyn_span as usize).min(self.instances.previous.len());
+        let st_start = (self.active_static_low as usize).min(self.instances.previous.len());
+        for (slot, inst) in self.instances.previous[..dyn_end].iter().enumerate() {
             let bs = inst.bounds_sphere;
-            self.spatial_culling
-                .upsert(slot as u32, glam::Vec3::new(bs[0], bs[1], bs[2]), bs[3]);
+            if bs[3] >= 0.0 {
+                self.spatial_culling
+                    .upsert(slot as u32, glam::Vec3::new(bs[0], bs[1], bs[2]), bs[3]);
+            }
+        }
+        for (offset, inst) in self.instances.previous[st_start..].iter().enumerate() {
+            let bs = inst.bounds_sphere;
+            if bs[3] >= 0.0 {
+                self.spatial_culling.upsert(
+                    (st_start + offset) as u32,
+                    glam::Vec3::new(bs[0], bs[1], bs[2]),
+                    bs[3],
+                );
+            }
         }
     }
 
@@ -253,17 +266,11 @@ impl GpuSceneCache {
             ..Default::default()
         };
         let wind = frame.valid_wind(snapshot.scene.skin_matrices.len());
-        // Direct-mapped per-frame L1 caches eliminate ~95% of SipHash lookups across HLOD tree-
-        // ordered pages and `FastGeoStaticCluster` pages while preserving LRU `touched` updates.
-        let resolve_page = |cache: &mut Self,
-                            page: &crate::static_scene::StaticPage|
-         -> Result<Option<(MeshDrawInfo, u32)>> {
-            let Some(mesh) = cache.resolve_mesh_l1(page.mesh, page.policy, assets)? else {
-                return Ok(None);
-            };
-            let material = cache.resolve_base_material_l1(page.material, assets)?;
-            Ok(Some((mesh, material)))
-        };
+        // Already-resident static pages rely on GPU `geom_feedback_buf` for exact per-pixel LOD
+        // streaming; CPU `hint_view` runs on newly mounted pages, `prewarm` pages, camera cuts,
+        // and periodically every 32 frames to avoid ~15,000 redundant dot/sqrt ops every frame.
+        let periodic_hint =
+            self.force_full_instance_sync || snapshot.time.frame_id.is_multiple_of(32);
 
         // Incremental GPU residency tracking for `RepresentationIndex` HLOD warmup gates:
         // mark currently bound HLOD/prewarm pages in `resident_page_scratch`, then diff once
@@ -298,13 +305,15 @@ impl GpuSceneCache {
                     (p, Some(sz))
                 }))
         {
-            let Some((mesh, material)) = resolve_page(self, page)? else {
+            let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, assets)? else {
                 continue;
             };
+            let material = self.resolve_base_material_l1(page.material, assets)?;
+            let was_resident = self.resident_page_bits[page.id as usize];
             self.resident_page_frame_mark[page.id as usize] = true;
             if let Some(dag) = mesh.dag {
-                let delta = (page.center - cam_wp).as_vec3();
                 if let Some((screen_px, _)) = warm_sizing {
+                    let delta = (page.center - cam_wp).as_vec3();
                     // UE 5.10 HLOD warmup: boost geometry prefetch hint using ScreenPixels = ScreenSize * 2.0.
                     let base = if delta.dot(forward) + page.radius > 0. {
                         focal_px * page.max_scale / (delta.length() - page.radius).max(0.25)
@@ -313,11 +322,14 @@ impl GpuSceneCache {
                     };
                     let warm_ppu = screen_px / (2.0 * page.radius.max(0.5));
                     self.geom_streaming.hint_view(dag, base.max(warm_ppu));
-                } else if delta.dot(forward) + page.radius > 0. {
-                    self.geom_streaming.hint_view(
-                        dag,
-                        focal_px * page.max_scale / (delta.length() - page.radius).max(0.25),
-                    );
+                } else if !was_resident || periodic_hint {
+                    let delta = (page.center - cam_wp).as_vec3();
+                    if delta.dot(forward) + page.radius > 0. {
+                        self.geom_streaming.hint_view(
+                            dag,
+                            focal_px * page.max_scale / (delta.length() - page.radius).max(0.25),
+                        );
+                    }
                 }
             }
             if let Some((_, vt_requested_pixels)) = warm_sizing {
@@ -392,10 +404,13 @@ impl GpuSceneCache {
         // 2. Bind zero-entity `FastGeoStaticCluster` pages directly into the persistent `Blocks`
         //    pool (O(1) slot persistence across frames, zero `FrameColumn` or per-row rebuilds!).
         for page in &frame.fast_geo_pages {
-            let Some((mesh, material)) = resolve_page(self, page)? else {
+            let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, assets)? else {
                 continue;
             };
-            if let Some(dag) = mesh.dag {
+            let material = self.resolve_base_material_l1(page.material, assets)?;
+            if let Some(dag) = mesh.dag
+                && periodic_hint
+            {
                 let delta = (page.center - cam_wp).as_vec3();
                 if delta.dot(forward) + page.radius > 0. {
                     self.geom_streaming.hint_view(
@@ -470,10 +485,9 @@ impl GpuSceneCache {
             .len()
             .min(Self::MAX_SKIN_MATRICES);
         let cache = &mut self.instances;
+        cache.ensure_previous_len(Self::MAX_INSTANCES);
         let dynamic_prev_models = &mut cache.motion;
         let dirty_patches = &mut cache.patches;
-        let old_len = cache.previous.len();
-        cache.previous.resize(total, GpuDrawInstance::default());
 
         for (meta, &slot_idx) in prepared.iter().zip(&cache.slots) {
             let item = meta.item;
@@ -541,10 +555,7 @@ impl GpuSceneCache {
             if meta.dag {
                 cache.dag.add(slot_idx, &inst);
             }
-            if self.force_full_instance_sync
-                || s_usize >= old_len
-                || cache.previous[s_usize] != inst
-            {
+            if self.force_full_instance_sync || cache.previous[s_usize] != inst {
                 cache.previous[s_usize] = inst;
                 dirty_patches.push(GpuInstancePatch {
                     dst_slot: slot_idx,
@@ -569,6 +580,8 @@ impl GpuSceneCache {
         self.force_full_instance_sync = false;
 
         self.active_instance_count = total as u32;
+        self.active_dyn_span = cache.dyn_high_water as u32;
+        self.active_static_low = cache.blocks.static_low_water() as u32;
         self.active_dag_instance_count = dag_inst_cnt;
         self.active_assembly_instance_count = asm_inst_cnt;
         self.active_skeletal_foliage_count = skeletal_foliage_cnt;
@@ -595,29 +608,54 @@ impl GpuSceneCache {
             clustered: tri_sum - indexed,
         };
 
-        let fb = &mut self.frame_bufs[slot];
-        let slots = cache.dag.finish();
+        let (slots, dag_ver) = cache.dag.finish_with_version();
         debug_assert_eq!(slots.len(), dag_inst_cnt as usize);
-        if !slots.is_empty() {
-            fb.dag_indices_buf
+        if !slots.is_empty() && self.dag_slot_version[slot] != dag_ver {
+            self.frame_bufs[slot]
+                .dag_indices_buf
                 .write_mapped(0, bytemuck::cast_slice(slots))?;
+            self.dag_slot_version[slot] = dag_ver;
         }
         if !dirty_patches.is_empty() {
-            fb.dirty_patches_buf
+            self.frame_bufs[slot]
+                .dirty_patches_buf
                 .write_mapped(0, bytemuck::cast_slice(dirty_patches))?;
         }
         if !dynamic_prev_models.is_empty() {
-            fb.prev_models_buf
+            self.frame_bufs[slot]
+                .prev_models_buf
                 .write_mapped(0, bytemuck::cast_slice(dynamic_prev_models))?;
         }
         if !init_indirect.is_empty() {
-            fb.draw_groups_buf
-                .write_mapped(0, bytemuck::cast_slice(&cache.groups))?;
-            let ind_bytes = bytemuck::cast_slice(init_indirect);
-            fb.indirect_main_buf.write_mapped(0, ind_bytes)?;
-            fb.indirect_pass2_buf.write_mapped(0, ind_bytes)?;
-            fb.indirect_near_buf.write_mapped(0, ind_bytes)?;
-            fb.indirect_far_buf.write_mapped(0, ind_bytes)?;
+            if self.cached_groups != cache.groups {
+                self.cached_groups.clear();
+                self.cached_groups.extend_from_slice(&cache.groups);
+                self.draw_groups_version = self.draw_groups_version.wrapping_add(1).max(1);
+            }
+            if self.draw_groups_slot_version[slot] != self.draw_groups_version {
+                self.frame_bufs[slot]
+                    .draw_groups_buf
+                    .write_mapped(0, bytemuck::cast_slice(&self.cached_groups))?;
+                self.draw_groups_slot_version[slot] = self.draw_groups_version;
+            }
+            let ind_changed = self.cached_init_indirect.len() != init_indirect.len()
+                || self
+                    .cached_init_indirect
+                    .iter()
+                    .zip(init_indirect.iter())
+                    .any(|(a, b)| a.index_count != b.index_count);
+            if ind_changed {
+                self.cached_init_indirect.clear();
+                self.cached_init_indirect.extend_from_slice(init_indirect);
+                self.indirect_template_version =
+                    self.indirect_template_version.wrapping_add(1).max(1);
+            }
+            if self.indirect_slot_version[slot] != self.indirect_template_version {
+                self.frame_bufs[slot]
+                    .indirect_template_buf
+                    .write_mapped(0, bytemuck::cast_slice(&self.cached_init_indirect))?;
+                self.indirect_slot_version[slot] = self.indirect_template_version;
+            }
         }
         Ok(())
     }

@@ -1,6 +1,10 @@
-//! The GPU table stays dense. ECS holds its usual generation-checked prefix;
-//! render-only blocks occupy the tail and have no entry in the entity map.
-//! A shrinking prefix or a departing block only frees its own runs.
+//! Persistent Top-Down Static Block Allocator (`[static_low_water .. capacity)`).
+//!
+//! Static HLOD and `FastGeoStaticCluster` pages occupy the top end of `instances_gpu_buf`,
+//! completely isolated from dynamic ECS entities (`[0 .. dyn_high_water)`). Dynamic spawns
+//! or despawns never shift or invalidate static GPU slots, and departing static ranges are
+//! tombstoned in-place and coalesced for O(1) reuse.
+use super::instances::TOMBSTONE_INSTANCE;
 use super::*;
 #[cfg(test)]
 mod tests;
@@ -23,10 +27,12 @@ pub(super) struct Binding {
     pub paired: bool,
     pub wind: Option<(u32, u32)>,
 }
+
 pub(super) struct Block<'a> {
     pub page: &'a Arc<StaticPage>,
     pub binding: Binding,
 }
+
 #[derive(Default)]
 pub(super) struct ExtraRows {
     pub dag_rows: u32,
@@ -96,6 +102,7 @@ impl GpuSceneCache {
 }
 
 const ABSENT: u32 = u32::MAX;
+
 struct Resident {
     page: Arc<StaticPage>,
     previous: Option<Binding>,
@@ -104,7 +111,6 @@ struct Resident {
     source: u32,
 }
 
-#[derive(Default)]
 pub(super) struct Blocks {
     // Directory ids are dense and stable until a catalog reload. Keep only
     // the index per page. The large binding state belongs to the active cut.
@@ -113,28 +119,44 @@ pub(super) struct Blocks {
     // (`page.id & FAST_GEO_PAGE_BIT != 0`).
     fast_geo_lookup: Vec<u32>,
     current: Vec<Resident>,
-    occupied: Vec<u8>,
-    holes: Vec<Range<usize>>,
+    /// Upper capacity boundary of the persistent instance buffer (`GpuSceneCache::MAX_INSTANCES`).
+    capacity: usize,
+    /// Bottom boundary of the top-down static region (`[static_low_water .. capacity)`).
+    static_low_water: usize,
+    /// Disjoint free ranges inside `[static_low_water .. capacity)`.
+    free_ranges: Vec<Range<usize>>,
+    free_dirty: bool,
 }
 
-/// Fill gaps in order. In a stationary view each block has a single run.
-/// When a large new block replaces several smaller ones it may span gaps.
-fn allocate(holes: &mut Vec<Range<usize>>, mut count: usize, out: &mut Vec<Range<usize>>) {
-    while count > 0 {
-        let hole = holes
-            .last_mut()
-            .expect("GPU block allocator out of free rows");
-        let take = count.min(hole.len());
-        out.push(hole.start..hole.start + take);
-        count -= take;
-        hole.start += take;
-        if hole.start == hole.end {
-            holes.pop();
-        }
+impl Default for Blocks {
+    fn default() -> Self {
+        Self::with_capacity(GpuSceneCache::MAX_INSTANCES)
     }
 }
 
 impl Blocks {
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            lookup: Vec::new(),
+            fast_geo_lookup: Vec::new(),
+            current: Vec::new(),
+            capacity,
+            static_low_water: capacity,
+            free_ranges: Vec::new(),
+            free_dirty: false,
+        }
+    }
+
+    #[inline]
+    pub(super) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[inline]
+    pub(super) fn static_low_water(&self) -> usize {
+        self.static_low_water
+    }
+
     #[inline]
     fn slot_mut(&mut self, page_id: u32) -> &mut u32 {
         if (page_id & crate::static_scene::FAST_GEO_PAGE_BIT) != 0 {
@@ -162,8 +184,107 @@ impl Blocks {
         }
     }
 
-    fn reserve(&mut self, blocks: &[Block<'_>], tail: Range<usize>) {
-        let mut needs_space = false;
+    fn coalesce_and_trim_free(&mut self) {
+        if !self.free_dirty {
+            return;
+        }
+        self.free_dirty = false;
+        if self.free_ranges.is_empty() {
+            return;
+        }
+        self.free_ranges.sort_unstable_by_key(|r| r.start);
+        let mut write = 0usize;
+        for read in 0..self.free_ranges.len() {
+            let r = self.free_ranges[read].clone();
+            if r.is_empty() {
+                continue;
+            }
+            if write > 0 && self.free_ranges[write - 1].end == r.start {
+                self.free_ranges[write - 1].end = r.end;
+            } else {
+                self.free_ranges[write] = r;
+                write += 1;
+            }
+        }
+        self.free_ranges.truncate(write);
+        // Reclaim bottom-most free runs touching `static_low_water` back to the shared middle gap.
+        let mut drop_prefix = 0usize;
+        while drop_prefix < self.free_ranges.len()
+            && self.free_ranges[drop_prefix].start == self.static_low_water
+        {
+            self.static_low_water = self.free_ranges[drop_prefix].end;
+            drop_prefix += 1;
+        }
+        if drop_prefix > 0 {
+            self.free_ranges.drain(0..drop_prefix);
+        }
+    }
+
+    fn allocate_top_down(&mut self, mut count: usize, floor: usize, out: &mut Vec<Range<usize>>) {
+        while count > 0 {
+            // Prefer reusing existing holes in the top-down region first so `static_low_water`
+            // stays as high as possible.
+            if let Some(hole) = self.free_ranges.last_mut() {
+                let avail = hole.len();
+                let take = count.min(avail);
+                let start = hole.end - take;
+                out.push(start..hole.end);
+                hole.end = start;
+                count -= take;
+                if hole.start == hole.end {
+                    self.free_ranges.pop();
+                }
+                continue;
+            }
+            assert!(
+                self.static_low_water >= floor + count,
+                "GPU static block allocator exceeded capacity (low={}, floor={}, need={})",
+                self.static_low_water,
+                floor,
+                count
+            );
+            let start = self.static_low_water - count;
+            out.push(start..self.static_low_water);
+            self.static_low_water = start;
+            count = 0;
+        }
+    }
+
+    fn release_ranges(
+        free_ranges: &mut Vec<Range<usize>>,
+        free_dirty: &mut bool,
+        ranges: &mut Vec<Range<usize>>,
+        previous: &mut [GpuDrawInstance],
+        patches: &mut Vec<GpuInstancePatch>,
+    ) {
+        for r in ranges.drain(..) {
+            for dst in r.clone() {
+                if previous[dst] != TOMBSTONE_INSTANCE {
+                    previous[dst] = TOMBSTONE_INSTANCE;
+                    patches.push(GpuInstancePatch {
+                        dst_slot: dst as u32,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                        inst: TOMBSTONE_INSTANCE,
+                    });
+                }
+            }
+            if !r.is_empty() {
+                free_ranges.push(r);
+                *free_dirty = true;
+            }
+        }
+    }
+
+    fn reserve(
+        &mut self,
+        blocks: &[Block<'_>],
+        dyn_high_water: usize,
+        previous: &mut [GpuDrawInstance],
+        patches: &mut Vec<GpuInstancePatch>,
+    ) {
+        // 1. Bind incoming pages to existing or new `Resident` entries.
         for (source, b) in blocks.iter().enumerate() {
             let page = b.page;
             let current_len = self.current.len() as u32;
@@ -186,56 +307,52 @@ impl Blocks {
             resident.source = source as u32;
             // A new directory may recycle the same numeric id for different rows.
             if !Arc::ptr_eq(&resident.page, page) {
+                Self::release_ranges(
+                    &mut self.free_ranges,
+                    &mut self.free_dirty,
+                    &mut resident.ranges,
+                    previous,
+                    patches,
+                );
                 resident.page = Arc::clone(page);
                 resident.previous = None;
-                resident.ranges.clear();
-            } else if resident
-                .ranges
-                .iter()
-                .any(|r| r.start < tail.start || r.end > tail.end)
-            {
-                resident.ranges.clear();
+            } else if resident.ranges.iter().any(|r| r.start < dyn_high_water) {
+                // Only happens if dynamic region expanded all the way into the bottom of static
+                // space; relocate just the colliding block instead of invalidating all static blocks.
+                Self::release_ranges(
+                    &mut self.free_ranges,
+                    &mut self.free_dirty,
+                    &mut resident.ranges,
+                    previous,
+                    patches,
+                );
+                resident.previous = None;
             }
-            needs_space |= resident.ranges.is_empty();
         }
 
+        // 2. Evict departed residents, releasing their slot ranges and emitting GPU tombstones.
         let mut i = 0;
         while i < self.current.len() {
             if self.current[i].source == ABSENT {
-                let old = self.current.swap_remove(i);
+                let mut old = self.current.swap_remove(i);
                 self.set_slot(old.page.id, ABSENT);
                 if let Some(moved_id) = self.current.get(i).map(|m| m.page.id) {
                     self.set_slot(moved_id, i as u32);
                 }
+                Self::release_ranges(
+                    &mut self.free_ranges,
+                    &mut self.free_dirty,
+                    &mut old.ranges,
+                    previous,
+                    patches,
+                );
             } else {
                 i += 1;
             }
         }
-        if !needs_space {
-            return;
-        }
 
-        // Linear in the bounded GPU tail, even for a cut of single-row pages.
-        // Existing ranges never move merely because another block changed.
-        self.occupied.clear();
-        self.occupied.resize(tail.len(), 0);
-        for r in self.current.iter().flat_map(|b| &b.ranges) {
-            self.occupied[r.start - tail.start..r.end - tail.start].fill(1);
-        }
-        self.holes.clear();
-        let mut i = 0;
-        while i < self.occupied.len() {
-            if self.occupied[i] != 0 {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < self.occupied.len() && self.occupied[i] == 0 {
-                i += 1;
-            }
-            self.holes.push(start + tail.start..i + tail.start);
-        }
-        self.holes.reverse();
+        // 3. Coalesce freed holes and trim `static_low_water` upward before new allocations.
+        self.coalesce_and_trim_free();
     }
 }
 
@@ -246,17 +363,27 @@ pub(super) fn sync(
     force: bool,
     stats: &mut StaticBlockStats,
 ) {
-    let tail = cache.slots.len()..cache.previous.len();
+    let capacity = cache.blocks.capacity();
+    cache.ensure_previous_len(capacity);
+    let dyn_high_water = cache.dyn_high_water;
+    cache.blocks.reserve(
+        blocks,
+        dyn_high_water,
+        &mut cache.previous,
+        &mut cache.patches,
+    );
     let states = &mut cache.blocks;
-    states.reserve(blocks, tail);
-    for resident in &mut states.current {
-        let source = std::mem::replace(&mut resident.source, ABSENT);
+    for idx in 0..states.current.len() {
+        let source = std::mem::replace(&mut states.current[idx].source, ABSENT);
         let b = &blocks[source as usize];
         let page = b.page;
-        let moved = resident.ranges.is_empty();
+        let moved = states.current[idx].ranges.is_empty();
         if moved {
-            allocate(&mut states.holes, page.rows.len(), &mut resident.ranges);
+            let mut allocated = Vec::new();
+            states.allocate_top_down(page.rows.len(), dyn_high_water, &mut allocated);
+            states.current[idx].ranges = allocated;
         }
+        let resident = &mut states.current[idx];
         let binding = b.binding;
         // Complementary coverage is only generated for the same static surface.
         // Keep its camera reprojection on the first frame of the new page. The
@@ -274,13 +401,13 @@ pub(super) fn sync(
             continue;
         }
         let delta = page.origin - origin;
-        for (row, (source, dst)) in page
+        for (row, (source_row, dst)) in page
             .rows
             .iter()
             .zip(resident.ranges.iter().cloned().flatten())
             .enumerate()
         {
-            let inst = draw(page, source, row as u32, delta, binding, invalid);
+            let inst = draw(page, source_row, row as u32, delta, binding, invalid);
             if binding.dag {
                 cache.dag.add(dst as u32, &inst);
             }
@@ -288,8 +415,10 @@ pub(super) fn sync(
                 cache.previous[dst] = inst;
                 cache.patches.push(GpuInstancePatch {
                     dst_slot: dst as u32,
+                    _p0: 0,
+                    _p1: 0,
+                    _p2: 0,
                     inst,
-                    ..Default::default()
                 });
                 stats.patched_rows += 1;
             }
@@ -297,8 +426,8 @@ pub(super) fn sync(
         resident.previous = Some(binding);
         resident.clear_motion_flag = invalid;
     }
-    debug_assert!(states.holes.is_empty());
 }
+
 fn draw(
     page: &StaticPage,
     row: &StaticRow,

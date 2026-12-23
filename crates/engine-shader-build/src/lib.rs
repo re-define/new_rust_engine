@@ -217,6 +217,7 @@ fn write_engine_layout(out_dir: &Path) {
     let constants = [
         ("VIS_DIRECT_PRIM_BITS", layout::VIS_DIRECT_PRIM_BITS),
         ("VIS_INDEXED_PRIM_BITS", layout::VIS_INDEXED_PRIM_BITS),
+        ("GPU_MAX_INSTANCES", layout::GPU_MAX_INSTANCES),
         ("NOISE_TILE_SIDE", layout::NOISE_TILE_SIDE),
         ("NOISE_FRAMES_PER_ROW", layout::NOISE_FRAMES_PER_ROW),
         ("LG_FAR_METRES", layout::LIGHT_GRID_FAR_METRES),

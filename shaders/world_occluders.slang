@@ -11,8 +11,11 @@ struct OccupancyPush { uint64_t camera, instances, count; };
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_main(uint3 id:SV_DispatchThreadID) {
-    uint i=id.x;
-    if(i>=pc.count)return;
+    uint dyn_count = uint(pc.count & 0xFFFFFFFFull);
+    uint static_low = uint(pc.count >> 32u);
+    uint total = dyn_count + (GPU_MAX_INSTANCES - static_low);
+    if(id.x>=total)return;
+    uint i = (id.x < dyn_count) ? id.x : (static_low + (id.x - dyn_count));
     GpuCamera cam=*(GpuCamera*)pc.camera;
     GpuDrawInstance inst=((GpuDrawInstance*)pc.instances)[i];
     float radius=inst.bounds_sphere.w;

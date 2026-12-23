@@ -25,8 +25,8 @@ struct IndexedShadowPush {
     near_visible: u64,
     far_visible: u64,
     draw_groups: u64,
-    count: u32,
-    padding: u32,
+    dyn_count: u32,
+    static_low: u32,
 }
 const _: () = assert!(std::mem::size_of::<IndexedShadowPush>() == 88);
 
@@ -35,6 +35,7 @@ pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmCo
     let vsm = &ctx.vsm;
     let pipes = &ctx.pipes;
     let fb = env.frame_buffers();
+    let dispatch_span = s.active_dispatch_span();
     let pc = IndexedShadowPush {
         camera: fb.camera_buf.device_address,
         instances: s.instances_gpu_buf.device_address,
@@ -46,8 +47,8 @@ pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmCo
         near_visible: vsm.visible_near_buf.device_address,
         far_visible: vsm.visible_far_buf.device_address,
         draw_groups: fb.draw_groups_buf.device_address,
-        count: s.active_instance_count,
-        padding: 0,
+        dyn_count: s.active_dyn_span,
+        static_low: s.active_static_low,
     };
     let buffers = [
         (&s.instances_gpu_buf, Read),
@@ -67,7 +68,7 @@ pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmCo
         RdgQueue::Graphics,
         vec![],
         buffers,
-        GpuCommand::compute(pipes.vsm_indexed, &pc, [pc.count.div_ceil(64), 1, 1]),
+        GpuCommand::compute(pipes.vsm_indexed, &pc, [dispatch_span.div_ceil(64), 1, 1]),
         false,
     );
 }

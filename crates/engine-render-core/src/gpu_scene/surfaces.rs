@@ -32,7 +32,7 @@ pub(crate) struct SurfacePool {
     free: Vec<u32>,
     pub(super) epoch: u64,
     revision: u32,
-    pub(super) edits: u32,
+    pub(crate) edits: u32,
 }
 
 impl SurfacePool {

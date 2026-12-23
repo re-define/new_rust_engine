@@ -2,6 +2,7 @@
 //! TLAS is rebuilt into the retired frame slot; BLAS addresses remain stable.
 
 mod khr_blas;
+mod persistent;
 mod skinned;
 mod static_emit;
 mod surfaces;
@@ -10,6 +11,7 @@ mod tests;
 mod wind;
 
 pub use khr_blas::{FarFieldTlas, FarFieldTlasConfig, KhrBlasPool};
+pub(crate) use persistent::RayUpdatePipelines;
 
 use crate::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RenderSnapshot, cluster_templates::ClusterTemplate,
@@ -27,7 +29,7 @@ use std::{
     path::Path,
     sync::Arc,
 };
-use surfaces::{Batch, Blas, Instances, Surface, append_attributes};
+use surfaces::{Batch, Blas, Surface, append_attributes};
 
 // Re-export `RdgQueue` for `wind.rs` (`use super::*;`).
 use crate::RdgQueue;
@@ -71,12 +73,14 @@ pub struct RayScene {
     reads: Vec<BufferHandle>,
     selected_wind: HashSet<(AssetId, u32)>,
     pub(crate) wind_stats: [u32; 4],
-    /// Persistent high-water TLAS/binding scratch reused across frames (avoids OS page faults).
-    instances: Instances,
     /// Per-`prepare` monotonic epoch for direct-mapped L1 touch/BLAS/material caches.
     prepare_epoch: u64,
     touch_l1: Vec<(u64, AssetId)>,
     static_emit_cache: static_emit::StaticEmitCache,
+    /// Persistent `GpuOnly` static+dynamic RayScene pool eliminating per-frame 50k CPU rebuilds.
+    persistent: persistent::PersistentRayPool,
+    /// Previous frame slot index for cross-slot `ALLOW_UPDATE` TLAS refit.
+    last_tlas_slot: Option<usize>,
 }
 
 #[inline]
@@ -131,9 +135,11 @@ pub(crate) struct RayMaterial {
 pub(crate) struct RayInput<'a> {
     pub wind: crate::RayWind,
     pub dir: Option<&'a Path>,
+    pub scene_origin: glam::DVec3,
+    pub surface_edits: u32,
     pub skin: (PipelineHandle, u64),
+    pub update_pipes: RayUpdatePipelines,
     pub materials: &'a dyn Fn(MaterialKey) -> RayMaterial,
-    pub workers: &'a engine_jobs::WorkerPool,
 }
 
 impl RayScene {
@@ -196,6 +202,8 @@ impl RayScene {
         if before == self.touched.len() && !all && ids.is_empty() {
             return;
         }
+        self.persistent.invalidate_all();
+        self.last_tlas_slot = None;
         let dirty = |id| !self.touched.contains_key(&id);
         self.articulated.retain(|&id, _| !dirty(id));
         self.templates.retain(|&id, _| !dirty(id));
@@ -239,10 +247,12 @@ impl RayScene {
         }
         let RayInput {
             dir,
+            scene_origin,
+            surface_edits,
             skin,
+            update_pipes,
             materials,
             wind,
-            workers,
         } = input;
         let use_wind = wind == crate::RayWind::Near;
         self.prepare_epoch = self.prepare_epoch.wrapping_add(1).max(1);
@@ -257,7 +267,11 @@ impl RayScene {
             tint: pack_unorm8x4(item.surface().tint),
             casts: item.geometry().cast_shadow,
         };
-        let slot = &mut self.slots[snapshot.time.frame_id as usize % MAX_FRAMES_IN_FLIGHT];
+        let frame_slot = snapshot.time.frame_id as usize % MAX_FRAMES_IN_FLIGHT;
+        let refit_source = self
+            .last_tlas_slot
+            .and_then(|prev| self.slots[prev].top.as_ref().and_then(|t| t.refit_source()));
+        let slot = &mut self.slots[frame_slot];
         slot.resources = BuildResources::default();
         let mut missing = BTreeSet::new();
         let mut animated = Vec::new();
@@ -267,7 +281,8 @@ impl RayScene {
         let mut articulated_draws: Vec<(crate::RenderItem, Mat4, Mat4, Surface)> = Vec::new();
         let mut static_placements = Vec::with_capacity(snapshot.scene.entity_instance_count());
         let mut placements = Vec::new();
-        let origin = snapshot.camera.world_pos;
+        let origin = scene_origin;
+        let cam_world_pos = snapshot.camera.world_pos;
         let matrices = &snapshot.scene.skin_matrices;
         let uploaded = matrices.len().min(crate::GpuSceneCache::MAX_SKIN_MATRICES);
         let previous_model = |item: crate::RenderItem| {
@@ -449,15 +464,16 @@ impl RayScene {
                 && item.skin().count > 0
                 && item.skin().offset.saturating_add(item.skin().count) as usize <= uploaded
                 && is_valid_affine(model)
-                && model.w_axis.truncate().length() < wind::OUTER
+                && (item.model_at(cam_world_pos).w_axis.truncate().length() < wind::OUTER)
             {
                 let id = item.geometry().mesh.id;
+                let cam_dist = item.model_at(cam_world_pos).w_axis.truncate().length();
                 requests.observe(
                     id,
                     item.skin().offset,
                     previous_base(item),
                     item.skin().count,
-                    model.w_axis.truncate().length(),
+                    cam_dist,
                 );
                 let surface = resolve_surface(
                     item.surface().material,
@@ -635,35 +651,22 @@ impl RayScene {
             requests,
             &mut self.selected_wind,
         )?;
-        let static_rows = blocks
-            .pages
-            .iter()
-            .chain(&blocks.fast_geo_pages)
-            .map(|p| p.original_rows as usize)
-            .sum::<usize>();
-        self.instances.reset(
-            static_placements.len()
-                + placements.len()
-                + articulated_draws.len() * 4
-                + animated.len()
-                + static_rows
-                + wind_rows.len(),
-        );
-        let instances = &mut self.instances;
+        self.persistent.begin_frame(scene_origin);
         for (id, offset, model, previous, surface) in wind_rows {
             let pose = wind_map.get(&(id, offset));
             self.wind_stats[2] += u32::from(pose.is_some());
             if let Some(&blas) = pose.or_else(|| self.bottom.get(&id)) {
-                instances.emit_animated(model, previous, blas, surface);
+                self.persistent
+                    .emit_dynamic_animated(model, previous, blas, surface);
             }
         }
-        // Static and dynamic ECS/assembly placements share direct-mapped L1 BLAS resolution.
+        // Dynamic & ECS placements write into the compact dynamic prefix `[0..RAY_DYN_RESERVED)`.
         for (id, model, surface) in static_placements {
             if let Some(blas) = self
                 .static_emit_cache
                 .lookup_blas(prep_epoch, id, &self.bottom)
             {
-                instances.emit(model, blas, surface);
+                self.persistent.emit_dynamic(model, blas, surface);
             }
         }
         for (id, model, previous, surface) in placements {
@@ -671,7 +674,8 @@ impl RayScene {
                 .static_emit_cache
                 .lookup_blas(prep_epoch, id, &self.bottom)
             {
-                instances.emit_animated(model, previous, blas, surface);
+                self.persistent
+                    .emit_dynamic_animated(model, previous, blas, surface);
             }
         }
         // Fast path for pre-classified articulated rigid-part actors (hoisted surface + prev_model,
@@ -687,7 +691,8 @@ impl RayScene {
             let prev_b = previous_base(item);
             if !instance_parts(parts, model, palette, &mut |part_m, b, joint| {
                 let previous = prev_m * matrices[(prev_b + joint) as usize];
-                instances.emit_animated(part_m, previous, b, surface);
+                self.persistent
+                    .emit_dynamic_animated(part_m, previous, b, surface);
             }) && let Some(mesh) = assets.get(item.geometry().mesh)
             {
                 animated.push((item, mesh));
@@ -711,7 +716,8 @@ impl RayScene {
                 palette,
                 &mut |model, b, joint| {
                     let previous = prev_m * matrices[(prev_b + joint) as usize];
-                    instances.emit_animated(model, previous, b, surf);
+                    self.persistent
+                        .emit_dynamic_animated(model, previous, b, surf);
                 },
             )
         });
@@ -735,7 +741,7 @@ impl RayScene {
             let batch = slot.skin.as_mut().unwrap();
             batch.record(rdg, &poses, skin, changed, &mut self.reads)?;
             for ((item, _), blas) in animated.iter().zip(batch.resident.addresses()) {
-                instances.emit_animated(
+                self.persistent.emit_dynamic_animated(
                     item.model_at(origin),
                     previous_model(*item),
                     blas,
@@ -743,24 +749,32 @@ impl RayScene {
                 );
             }
         }
-        static_emit::emit_static_pages(
+        let (static_topology_changed, static_wind_hits) = self.persistent.sync_static_pages(
             blocks,
             &self.bottom,
             &wind_map,
             wind_base,
-            snapshot.camera.world_pos,
             materials,
-            workers,
+            surface_edits,
             prep_epoch,
             &mut self.static_emit_cache,
-            instances,
-            &mut self.wind_stats[2],
         )?;
-        let (address, buffer) = instances.upload(d, &mut slot.bindings)?;
-        self.bindings = address;
-        self.fixed_opaque = instances.fixed_opaque;
-        self.cutouts = if instances.needs_coverage { address } else { 0 };
-        self.reads.push(buffer);
+        self.wind_stats[2] += static_wind_hits;
+        let prepared_gpu = self.persistent.flush_to_gpu(
+            d,
+            rdg,
+            frame_slot,
+            update_pipes,
+            static_topology_changed,
+        )?;
+        self.bindings = prepared_gpu.bindings_bda;
+        self.fixed_opaque = prepared_gpu.fixed_opaque;
+        self.cutouts = if prepared_gpu.needs_coverage {
+            prepared_gpu.bindings_bda
+        } else {
+            0
+        };
+        self.reads.push(prepared_gpu.bindings_handle);
         for (_, batch) in &self.resident {
             self.reads.extend(batch.handles());
         }
@@ -772,19 +786,29 @@ impl RayScene {
                 engine_rhi_vulkan::ResourceSite::new("RayScene", "ClusterAddresses", "Graphics");
             slot.resources.declare(frame, site)?;
             slot.wind_scratch.declare(frame, site)?;
-            frame.buffer(buffer, site, false)?;
             for (_, resident) in &self.resident {
                 resident.declare(frame, site)?;
             }
         }
-        let build = RayTopLevel::prepare(d, &mut slot.top, instances.tlas_slice())?;
-        rdg.add_image_system(
+        let refit = prepared_gpu.can_refit.then_some(refit_source).flatten();
+        let (build, _did_refit) = RayTopLevel::prepare_from_gpu_buffer(
+            d,
+            &mut slot.top,
+            prepared_gpu.compact_tlas_bda,
+            prepared_gpu.total_count,
+            refit,
+        )?;
+        let compact_id = rdg.track_buffer(prepared_gpu.compact_tlas_handle);
+        rdg.add_system(
             "MegaGeometryBuildTLAS",
+            RdgQueue::Graphics,
             vec![],
+            vec![(compact_id, RdgBufferUsage::AccelerationInput)],
             GpuCommand::acceleration(build),
             true,
         );
         self.tlas = slot.top.as_ref().unwrap().address;
+        self.last_tlas_slot = Some(frame_slot);
         Ok(())
     }
 }

@@ -3,6 +3,9 @@
 // GPUScene index. Wide entries use one pass bit and a compacted draw slot.
 pub const VIS_DIRECT_PRIM_BITS: u32 = 13;
 pub const VIS_INDEXED_PRIM_BITS: u32 = 16;
+/// Persistent Two-Ended GPUScene capacity: dynamic entities grow up from `0`,
+/// static/FastGeo blocks grow down from `GPU_MAX_INSTANCES`.
+pub const GPU_MAX_INSTANCES: u32 = 131_072;
 /// Square atlas of 32x32 slices. The 8x8 frame layout covers a full Sobol net.
 pub const NOISE_TILE_SIDE: u32 = 128;
 pub const NOISE_FRAMES_PER_ROW: u32 = 8;

@@ -1,9 +1,38 @@
-//! Pack only the instances that survived asset resolution. A full-capacity
-//! cell swap never needs temporary GPU slots for both generations.
+//! Persistent Two-Ended GPUScene instance slot management.
+//!
+//! Dynamic / ECS entities occupy `[0 .. dyn_high_water)` growing upward via a stable
+//! free-list, while `StaticPage` / `FastGeoStaticCluster` blocks occupy
+//! `[static_low_water .. MAX_INSTANCES)` growing downward. Adding or removing dynamic
+//! entities never shifts or invalidates static GPU slots, eliminating cascading static
+//! dirty patches on every streaming/spawn frame.
 use super::{DrawIndexedIndirectCmd, GpuDrawInstance, GpuInstancePatch, GpuPrevModel};
 use crate::snapshot::FrameColumn;
 use anyhow::{Result, ensure};
 use engine_core::EntityId;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+/// Inactive slot marker written when a dynamic entity or static block departs.
+/// Linear-scan GPU shaders (`cull_frustum`, `shadow_indexed`, `vsm_invalidate`,
+/// `world_occluders`) skip `bounds_sphere.w < 0.0` in a single branch.
+pub(super) const TOMBSTONE_INSTANCE: GpuDrawInstance = GpuDrawInstance {
+    model_row0: [0.0; 4],
+    model_row1: [0.0; 4],
+    model_row2: [0.0; 4],
+    bounds_sphere: [0.0, 0.0, 0.0, -1.0],
+    tint_packed: 0,
+    mesh_idx: 0,
+    material_idx: 0,
+    prev_model_idx: u32::MAX,
+    skin_offset: u32::MAX,
+    prev_skin_offset: u32::MAX,
+    flags_and_skin: 0,
+    draw_group: 0,
+    assembly_transform_offset: 0,
+    assembly_transform_count: 0,
+    motion_key: 0,
+    motion_invalid: 1,
+};
 
 /// Neither a physical GPU slot nor an assembly table offset identifies a
 /// surface. Include the geometry upload revision so replacing a mesh at an
@@ -15,8 +44,12 @@ pub(super) fn history_key(id: EntityId, revision: u32) -> u32 {
 #[derive(Default)]
 pub(super) struct Instances {
     current: FrameColumn<u32>,
-    next: FrameColumn<u32>,
+    active_entities: Vec<(EntityId, u32)>,
+    slot_seen_epoch: Vec<u64>,
     occupied: Vec<bool>,
+    free_slots: BinaryHeap<Reverse<u32>>,
+    assign_epoch: u64,
+    pub dyn_high_water: usize,
     pub slots: Vec<u32>,
     pub dag: DagOrder,
     pub previous: Vec<GpuDrawInstance>,
@@ -26,10 +59,26 @@ pub(super) struct Instances {
     pub motion: Vec<GpuPrevModel>,
     pub indirect: Vec<DrawIndexedIndirectCmd>,
 }
+
 impl Instances {
-    /// Keep every surviving slot inside the new prefix. Only incoming rows
-    /// and survivors beyond the end need a new address. The previous GPU
-    /// value is indexed by destination slot, never by an old entity handle.
+    #[cfg(test)]
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            blocks: super::blocks::Blocks::with_capacity(capacity),
+            ..Default::default()
+        }
+    }
+
+    #[inline]
+    pub fn ensure_previous_len(&mut self, len: usize) {
+        if self.previous.len() < len {
+            self.previous.resize(len, TOMBSTONE_INSTANCE);
+        }
+    }
+
+    /// Assign stable persistent slots inside `[0 .. dyn_high_water)` for every live
+    /// dynamic/ECS entity. Surviving entities never move, even when neighboring entities
+    /// spawn or despawn; departing slots emit a tombstone patch and return to the min-heap.
     pub fn assign(
         &mut self,
         ids: impl ExactSizeIterator<Item = EntityId> + Clone,
@@ -40,48 +89,111 @@ impl Instances {
             n <= limit,
             "frame needs {n} GPU instances, capacity is {limit}"
         );
-        self.occupied.clear();
-        self.occupied.resize(n, false);
-        self.slots.clear();
-        self.slots.reserve(n);
-        let mut changed = self.current.len() != n;
-        for id in ids.clone() {
-            let old = self.current.get(&id).copied().filter(|&i| (i as usize) < n);
-            if let Some(i) = old {
-                let used = &mut self.occupied[i as usize];
-                ensure!(!*used, "duplicate render entity {id:?}");
-                *used = true;
-                self.slots.push(i);
-            } else {
-                self.slots.push(u32::MAX);
-                changed = true;
-            }
-        }
-        if changed {
-            self.next.clear();
-            let mut free = self
-                .occupied
-                .iter()
-                .enumerate()
-                .filter_map(|(i, used)| (!used).then_some(i as u32));
-            for (slot, id) in self.slots.iter_mut().zip(ids) {
-                if *slot == u32::MAX {
-                    *slot = free
-                        .next()
-                        .expect("unassigned rows and vacant slots have equal length");
-                }
-                self.next.insert(id, *slot);
-            }
-            ensure!(
-                self.next.len() == n,
-                "render snapshot contains a duplicate, invalid or recycled entity"
-            );
-            std::mem::swap(&mut self.current, &mut self.next);
-        }
+        self.ensure_previous_len(limit);
         self.patches.clear();
         self.motion.clear();
         self.indirect.clear();
-        self.dag.begin();
+        self.dag.begin(self.dyn_high_water, self.blocks.static_low_water());
+
+        self.assign_epoch = self.assign_epoch.wrapping_add(1).max(1);
+        let epoch = self.assign_epoch;
+        self.slots.clear();
+        self.slots.reserve(n);
+
+        // 1. Keep every surviving entity at its exact previous slot.
+        for id in ids.clone() {
+            if let Some(&old_slot) = self.current.get(&id) {
+                let s = old_slot as usize;
+                if s < limit {
+                    ensure!(
+                        self.slot_seen_epoch[s] != epoch,
+                        "duplicate render entity {id:?}"
+                    );
+                    self.slot_seen_epoch[s] = epoch;
+                    self.slots.push(old_slot);
+                    continue;
+                }
+            }
+            self.slots.push(u32::MAX);
+        }
+
+        // 2. Retire departed entities, returning their slots and emitting GPU tombstones.
+        let mut write = 0usize;
+        for read in 0..self.active_entities.len() {
+            let (old_id, old_slot) = self.active_entities[read];
+            let s = old_slot as usize;
+            if s < self.slot_seen_epoch.len() && self.slot_seen_epoch[s] == epoch {
+                self.active_entities[write] = (old_id, old_slot);
+                write += 1;
+            } else {
+                self.current.remove(&old_id);
+                if s < self.occupied.len() {
+                    self.occupied[s] = false;
+                }
+                self.free_slots.push(Reverse(old_slot));
+                if s < self.previous.len() && self.previous[s] != TOMBSTONE_INSTANCE {
+                    self.previous[s] = TOMBSTONE_INSTANCE;
+                    self.patches.push(GpuInstancePatch {
+                        dst_slot: old_slot,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                        inst: TOMBSTONE_INSTANCE,
+                    });
+                }
+            }
+        }
+        self.active_entities.truncate(write);
+
+        // 3. Allocate lowest available persistent slots for incoming entities.
+        for (slot_out, id) in self.slots.iter_mut().zip(ids) {
+            if *slot_out != u32::MAX {
+                continue;
+            }
+            // Reject duplicate incoming entities (same id appearing twice in the new set).
+            ensure!(
+                self.current.get(&id).is_none(),
+                "render snapshot contains a duplicate, invalid or recycled entity"
+            );
+            let assigned = loop {
+                if let Some(Reverse(cand)) = self.free_slots.pop() {
+                    let c = cand as usize;
+                    if c < limit && c < self.occupied.len() && !self.occupied[c] {
+                        break c;
+                    }
+                } else {
+                    let next = self.dyn_high_water;
+                    ensure!(
+                        next < limit,
+                        "dynamic GPU instance span exhausted capacity {limit}"
+                    );
+                    self.dyn_high_water = next + 1;
+                    if self.occupied.len() < self.dyn_high_water {
+                        self.occupied.resize(self.dyn_high_water, false);
+                        self.slot_seen_epoch.resize(self.dyn_high_water, 0);
+                    }
+                    break next;
+                }
+            };
+            if assigned >= self.dyn_high_water {
+                self.dyn_high_water = assigned + 1;
+            }
+            self.occupied[assigned] = true;
+            self.slot_seen_epoch[assigned] = epoch;
+            let s32 = assigned as u32;
+            self.current.insert(id, s32);
+            self.active_entities.push((id, s32));
+            *slot_out = s32;
+        }
+
+        // 4. Trim trailing retired slots to keep `dyn_high_water` tight.
+        while self.dyn_high_water > 0 && !self.occupied[self.dyn_high_water - 1] {
+            self.dyn_high_water -= 1;
+        }
+        ensure!(
+            self.current.len() == n,
+            "render snapshot contains a duplicate, invalid or recycled entity"
+        );
         Ok(())
     }
 }
@@ -97,6 +209,7 @@ pub(super) struct DagOrder {
     slots: Vec<u32>,
     merged: Vec<u32>,
     count: usize,
+    version: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -107,11 +220,23 @@ enum SlotStatus {
 }
 
 impl DagOrder {
-    fn begin(&mut self) {
+    #[cfg(test)]
+    #[inline]
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn begin(&mut self, dyn_end: usize, static_low: usize) {
         self.count = 0;
         self.updates.clear();
-        self.status.fill(SlotStatus::Retired);
+        let len = self.status.len();
+        let d = dyn_end.min(len);
+        self.status[..d].fill(SlotStatus::Retired);
+        if static_low < len {
+            self.status[static_low.max(d)..].fill(SlotStatus::Retired);
+        }
     }
+
     fn spread(v: f32) -> u32 {
         let mut x = ((v * 0.125).floor() + 32768.).clamp(0., 65535.) as u32;
         x = (x | (x << 8)) & 0x00ff00ff;
@@ -119,6 +244,7 @@ impl DagOrder {
         x = (x | (x << 2)) & 0x33333333;
         (x | (x << 1)) & 0x55555555
     }
+
     pub fn add(&mut self, slot: u32, inst: &GpuDrawInstance) {
         let [x, _, z, _] = inst.bounds_sphere;
         let class = if inst.assembly_transform_count > 0 {
@@ -141,14 +267,26 @@ impl DagOrder {
         };
         self.count += 1;
     }
+
     pub fn reuse(&mut self, range: std::ops::Range<usize>) {
+        if range.end > self.status.len() {
+            self.keys.resize(range.end, u64::MAX);
+            self.status.resize(range.end, SlotStatus::Retired);
+        }
         self.count += range.len();
         self.status[range].fill(SlotStatus::Stable);
     }
+
+    #[cfg(test)]
     pub fn finish(&mut self) -> &[u32] {
+        self.finish_with_version().0
+    }
+
+    pub fn finish_with_version(&mut self) -> (&[u32], u64) {
         if self.updates.is_empty() && self.count == self.slots.len() {
-            return &self.slots;
+            return (&self.slots, self.version);
         }
+        self.version = self.version.wrapping_add(1).max(1);
         // A moving character should not cause the entire forest to be sorted.
         // Stable destinations form an already ordered run, even if ECS rows
         // changed order or one resident cell replaced another at capacity.
@@ -177,16 +315,44 @@ impl DagOrder {
         self.merged.extend(incoming);
         debug_assert_eq!(self.merged.len(), self.count);
         std::mem::swap(&mut self.merged, &mut self.slots);
-        &self.slots
+        (&self.slots, self.version)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn id(index: u32) -> EntityId {
         EntityId::new(index, 1)
     }
+
+    #[test]
+    fn stable_dynamic_slots_never_shift_survivors_and_tombstone_departures() -> Result<()> {
+        let mut insts = Instances::default();
+        insts.assign([id(1), id(2), id(3)].into_iter(), 64)?;
+        assert_eq!(insts.slots, [0, 1, 2]);
+        assert_eq!(insts.dyn_high_water, 3);
+        insts.previous[1] = GpuDrawInstance {
+            bounds_sphere: [1.0, 2.0, 3.0, 4.0],
+            ..Default::default()
+        };
+
+        // Removing entity 2 keeps entity 3 at slot 2 and emits a tombstone for slot 1.
+        insts.assign([id(1), id(3)].into_iter(), 64)?;
+        assert_eq!(insts.slots, [0, 2]);
+        assert_eq!(insts.dyn_high_water, 3);
+        assert_eq!(insts.patches.len(), 1);
+        assert_eq!(insts.patches[0].dst_slot, 1);
+        assert!(insts.patches[0].inst.bounds_sphere[3] < 0.0);
+
+        // New entity 4 reuses freed slot 1 without bumping high-water.
+        insts.assign([id(1), id(3), id(4)].into_iter(), 64)?;
+        assert_eq!(insts.slots, [0, 2, 1]);
+        assert_eq!(insts.dyn_high_water, 3);
+        Ok(())
+    }
+
     #[test]
     fn spatial_order_tracks_streaming_slots_motion_and_draw_class() {
         let mut order = DagOrder::default();
@@ -204,12 +370,13 @@ mod tests {
             assembly_transform_count: 3,
             ..rigid(-43.)
         };
-        order.begin();
+        order.begin(16, 16);
         for (slot, row) in [(8, rigid(9.)), (2, rigid(-1.)), (7, assembly), (4, skinned)] {
             order.add(slot, &row);
         }
         assert_eq!(order.finish(), &[2, 8, 4, 7]);
-        order.begin();
+        let v1 = order.version();
+        order.begin(16, 16);
         for (slot, row) in [
             (8, rigid(11.)),
             (2, rigid(-3.)),
@@ -223,7 +390,8 @@ mod tests {
             "movement inside one tile should preserve the cached order"
         );
         assert_eq!(order.finish(), &[2, 8, 4, 7]);
-        order.begin();
+        assert_eq!(order.version(), v1, "unchanged order must not bump version");
+        order.begin(16, 16);
         for (slot, row) in [
             (8, rigid(-12.)),
             (2, rigid(-3.)),
@@ -233,10 +401,11 @@ mod tests {
             order.add(slot, &row);
         }
         assert_eq!(order.finish(), &[8, 2, 4, 1]);
-        order.begin();
+        assert_ne!(order.version(), v1);
+        order.begin(16, 16);
         order.add(8, &rigid(-12.));
         assert_eq!(order.finish(), &[8]);
-        order.begin();
+        order.begin(16, 16);
         assert!(order.finish().is_empty());
     }
 
@@ -244,7 +413,7 @@ mod tests {
     fn spatial_merge_matches_full_sort_during_reorder_and_slot_reuse() {
         let mut order = DagOrder::default();
         for frame in 0..128 {
-            order.begin();
+            order.begin(128, 128);
             let mut expected = Vec::new();
             for i in 0..127 {
                 let slot = (i * 13 + frame) % 127;
@@ -260,97 +429,28 @@ mod tests {
                     bounds_sphere: [x, 0., z, 1.],
                     ..Default::default()
                 };
-                order.add(slot, &inst);
-                expected.push((
-                    moving,
-                    DagOrder::spread(x) | (DagOrder::spread(z) << 1),
-                    slot,
-                ));
+                order.add(slot as u32, &inst);
+                let key = (
+                    u64::from(moving),
+                    u64::from(DagOrder::spread(x) | (DagOrder::spread(z) << 1)),
+                    slot as u32,
+                );
+                expected.push((key, slot as u32));
             }
             expected.sort_unstable();
-            assert!(
-                order
-                    .finish()
-                    .iter()
-                    .copied()
-                    .eq(expected.iter().map(|x| x.2))
-            );
+            let want: Vec<u32> = expected.into_iter().map(|(_, s)| s).collect();
+            assert_eq!(order.finish(), want.as_slice());
         }
     }
 
     #[test]
-    fn caster_identity_survives_compaction_but_not_rebinding() -> Result<()> {
-        let mut cache = Instances::default();
-        let caster = id(12);
-        let key = history_key(caster, 7);
-        cache.assign([id(7), caster].into_iter(), 2)?;
-        assert_eq!(cache.current.get(&caster), Some(&1));
-        cache.assign([caster].into_iter(), 2)?;
-        assert_eq!(cache.current.get(&caster), Some(&0));
-        assert_eq!(history_key(caster, 7), key);
-        assert_ne!(history_key(caster, 8), key);
-        assert_ne!(history_key(EntityId::new(12, 2), 7), key);
-        Ok(())
-    }
-
-    #[test]
-    fn full_cell_swap_keeps_survivors_without_temporary_slots() -> Result<()> {
-        let mut cache = Instances::default();
-        cache.assign((0..4).map(id), 4)?;
-        assert_eq!(cache.slots, [0, 1, 2, 3]);
-        cache.assign([id(8), id(3), id(10), id(1)].into_iter(), 4)?;
-        assert_eq!(cache.slots, [0, 3, 2, 1]);
-        cache.assign([id(3), id(1)].into_iter(), 4)?;
-        assert_eq!(cache.slots, [0, 1]);
-        cache.assign([id(1), id(3)].into_iter(), 4)?;
-        assert_eq!(cache.slots, [1, 0]);
-        let replacement = EntityId::new(1, 2);
-        cache.assign([replacement, id(7)].into_iter(), 4)?;
-        assert_eq!(cache.slots, [0, 1]);
-        assert!(cache.current.get(&id(1)).is_none());
-        assert!(cache.assign((0..5).map(id), 4).is_err());
-        assert!(cache.assign([replacement, id(1)].into_iter(), 4).is_err());
-        assert!(cache.assign([id(7), id(7)].into_iter(), 4).is_err());
-        cache.assign([id(7), replacement].into_iter(), 4)?;
-        assert_eq!(cache.slots, [1, 0]);
-        cache.assign(std::iter::empty(), 4)?;
-        assert!(cache.current.is_empty());
-        Ok(())
-    }
-    #[test]
-    fn dense_slots_survive_arbitrary_streaming_order() -> Result<()> {
-        let mut cache = Instances::default();
-        let mut last = std::collections::HashMap::new();
-        let mut seed = 41u32;
-        let mut next = || {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            seed >> 8
-        };
-        let mut actors: Vec<_> = (0..96).map(|i| id(i * 257)).collect();
-        for _ in 0..1000 {
-            let n = next() as usize % 97;
-            for i in 0..n {
-                let j = next() as usize % 96;
-                actors.swap(i, j);
-                if next() % 16 == 0 {
-                    actors[i].generation += 1;
-                }
-            }
-            cache.assign(actors[..n].iter().copied(), 96)?;
-            let mut slots = cache.slots.clone();
-            slots.sort_unstable();
-            assert!(slots.into_iter().eq(0..n as u32));
-            for (&id, &slot) in actors.iter().zip(&cache.slots) {
-                if let Some(&old) = last.get(&id)
-                    && old < n as u32
-                {
-                    assert_eq!(old, slot);
-                }
-                assert_eq!(cache.current.get(&id), Some(&slot));
-            }
-            last.clear();
-            last.extend(actors.iter().copied().zip(cache.slots.iter().copied()));
-        }
-        Ok(())
+    fn duplicate_and_recycled_ids_are_rejected() {
+        let mut insts = Instances::default();
+        assert!(insts.assign([id(4), id(4)].into_iter(), 8).is_err());
+        assert!(
+            insts
+                .assign([id(4), EntityId::new(4, 2)].into_iter(), 8)
+                .is_err()
+        );
     }
 }

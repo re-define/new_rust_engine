@@ -83,11 +83,14 @@ float pixelCone(GpuCamera cam) {
     return 2.0/max(abs(cam.proj[1][1])*float(cam.screen_and_counts.y),1e-5);
 }
 bool shadowRay(GpuCamera cam,uint64_t tlas,uint64_t table,float3 origin,float3 dir,float distance,float tMin=0.003) {
+    // TLAS instances are anchored at the 1024m quantized persistent `scene_origin`
+    // so static world geometry stays bit-identical across camera motion.
+    float3 tlas_origin = origin + cam.scene_origin_delta.xyz;
 #ifdef FIXED_OPAQUE_SURFACES
-    return occluded(tlas,origin,dir,distance,tMin);
+    return occluded(tlas,tlas_origin,dir,distance,tMin);
 #else
-    if(table==0) return occluded(tlas,origin,dir,distance,tMin);
-    RayDesc ray={origin,tMin,dir,max(tMin,distance)};
+    if(table==0) return occluded(tlas,tlas_origin,dir,distance,tMin);
+    RayDesc ray={tlas_origin,tMin,dir,max(tMin,distance)};
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(rayScene(tlas),0,RAY_SHADOW,ray);
     while(q.Proceed()){

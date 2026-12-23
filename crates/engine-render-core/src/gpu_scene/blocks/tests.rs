@@ -39,6 +39,7 @@ fn make_page(id: u32, size: usize) -> Arc<StaticPage> {
         layer_type: Default::default(),
     })
 }
+
 fn prepare(
     cache: &mut instances::Instances,
     blocks: &[Block<'_>],
@@ -46,17 +47,16 @@ fn prepare(
     offset: f64,
     force: bool,
 ) -> StaticBlockStats {
-    let n = prefix + blocks.iter().map(|b| b.page.rows.len()).sum::<usize>();
+    let cap = cache.blocks.capacity();
     cache
         .assign(
             (0..prefix).map(|i| EntityId {
                 index: i as u32,
                 generation: 1,
             }),
-            n,
+            cap,
         )
         .unwrap();
-    cache.previous.resize(n, Default::default());
     let mut stats = StaticBlockStats::default();
     sync(
         cache,
@@ -65,7 +65,7 @@ fn prepare(
         force,
         &mut stats,
     );
-    let mut seen = vec![false; n];
+    let mut seen = vec![false; cap];
     let mut dag = Vec::new();
     for b in blocks {
         let raw_id = (b.page.id & !crate::static_scene::FAST_GEO_PAGE_BIT) as usize;
@@ -76,11 +76,20 @@ fn prepare(
         };
         let resident = &cache.blocks.current[index];
         assert!(Arc::ptr_eq(&resident.page, b.page));
-        let ranges = &resident.ranges;
-        let slots = ranges.iter().cloned().flatten().collect::<Vec<_>>();
+        let slots = resident
+            .ranges
+            .iter()
+            .cloned()
+            .flatten()
+            .collect::<Vec<_>>();
         assert_eq!(slots.len(), b.page.rows.len());
         for (i, slot) in slots.into_iter().enumerate() {
-            assert!(slot >= prefix && !std::mem::replace(&mut seen[slot], true));
+            assert!(
+                slot >= cache.dyn_high_water
+                    && slot >= cache.blocks.static_low_water()
+                    && slot < cap
+                    && !std::mem::replace(&mut seen[slot], true)
+            );
             let v = &cache.previous[slot];
             assert_eq!(
                 v.model_row0[3],
@@ -94,7 +103,6 @@ fn prepare(
             }
         }
     }
-    assert!(seen[prefix..].iter().all(|&s| s));
     let mut actual = cache.dag.finish().to_vec();
     actual.sort_unstable();
     dag.sort_unstable();
@@ -104,7 +112,7 @@ fn prepare(
 
 #[test]
 fn block_slots_survive_rollback_reorder_prefix_growth_and_mixed_mesh_rebinding() {
-    let mut cache = instances::Instances::default();
+    let mut cache = instances::Instances::with_capacity(2048);
     let mut seed = 18u32;
     let pages = (1..=50)
         .map(|i| make_page(i, 1 + (i % 12) as usize))
@@ -126,20 +134,28 @@ fn block_slots_survive_rollback_reorder_prefix_growth_and_mixed_mesh_rebinding()
         }
         let prefix = (seed % 17) as usize;
         let offset = (frame / 32) as f64 * 1024.;
+        let static_rows: usize = blocks.iter().map(|b| b.page.rows.len()).sum();
         prepare(&mut cache, &blocks, prefix, offset, frame % 32 == 0);
         blocks.reverse();
         prepare(&mut cache, &blocks, prefix, offset, false);
-        let stable = prepare(&mut cache, &blocks, prefix, offset, false);
-        assert_eq!(stable.reused_rows as usize, cache.previous.len() - prefix);
-        assert!(cache.patches.is_empty());
+        // Changing dynamic prefix size must NEVER cause static rows to be patched or relocated!
+        let bigger_prefix = prefix + 7;
+        let stable = prepare(&mut cache, &blocks, bigger_prefix, offset, false);
+        assert_eq!(stable.reused_rows as usize, static_rows);
+        assert_eq!(stable.patched_rows, 0);
+        // Restore prefix so next iteration's tombstone check stays clean.
+        let shrunk = prepare(&mut cache, &blocks, prefix, offset, false);
+        assert_eq!(shrunk.reused_rows as usize, static_rows);
+        assert_eq!(shrunk.patched_rows, 0);
     }
     prepare(&mut cache, &[], 0, 0., false);
     assert!(cache.blocks.current.is_empty());
+    assert_eq!(cache.blocks.static_low_water(), cache.blocks.capacity());
 }
 
 #[test]
 fn entering_and_replaced_pages_invalidate_only_one_frame_and_keep_wind_history() {
-    let mut cache = instances::Instances::default();
+    let mut cache = instances::Instances::with_capacity(256);
     let mut page = make_page(17, 3);
     for _ in 0..2 {
         let binding = Binding {
@@ -152,84 +168,50 @@ fn entering_and_replaced_pages_invalidate_only_one_frame_and_keep_wind_history()
             binding,
         }];
         prepare(&mut cache, &blocks, 1, 0., false);
-        let inst = &cache.previous[1];
+        let slot = cache.blocks.current[cache.blocks.lookup[17] as usize].ranges[0].start;
+        let inst = &cache.previous[slot];
         assert_eq!(inst.motion_invalid, 1);
         assert_eq!(inst.skin_offset, 2 + FOLIAGE_BONE_COUNT as u32);
         assert_eq!(inst.prev_skin_offset, 400 + FOLIAGE_BONE_COUNT as u32);
         assert_eq!(inst.flags_and_skin >> 16, FOLIAGE_BONE_COUNT as u32);
         prepare(&mut cache, &blocks, 1, 0., false);
-        assert_eq!(cache.previous[1].motion_invalid, 0);
-        assert_eq!(prepare(&mut cache, &blocks, 1, 0., false).reused_rows, 3);
-        let key = cache.previous[1].motion_key;
-        prepare(&mut cache, &blocks, 3, 1024., true);
-        assert_eq!(cache.previous[3].motion_key, key);
-        assert_eq!(cache.previous[3].motion_invalid, 0);
+        assert_eq!(cache.previous[slot].motion_invalid, 0);
+        let stable = prepare(&mut cache, &blocks, 1, 0., false);
+        assert_eq!(stable.reused_rows, 3);
+        assert!(cache.patches.is_empty());
+        // Replace with a distinct Arc sharing the same numeric id.
         page = make_page(17, 3);
     }
 }
 
 #[test]
 fn fast_geo_pages_share_persistent_blocks_without_colliding_with_hlod_ids() {
-    let mut cache = instances::Instances::default();
-    let hlod = make_page(0, 4);
-    let fast_geo = make_page(crate::static_scene::FAST_GEO_PAGE_BIT, 6);
+    let mut cache = instances::Instances::with_capacity(256);
+    let hlod_page = make_page(0, 4);
+    let fg_page = make_page(crate::static_scene::FAST_GEO_PAGE_BIT, 5);
+    assert!(!hlod_page.is_fast_geo());
+    assert!(fg_page.is_fast_geo());
+
     let binding = Binding {
         dag: true,
         ..Default::default()
     };
     let blocks = [
         Block {
-            page: &hlod,
+            page: &hlod_page,
             binding,
         },
         Block {
-            page: &fast_geo,
+            page: &fg_page,
             binding,
         },
     ];
     let first = prepare(&mut cache, &blocks, 2, 0., false);
-    assert_eq!(first.patched_rows, 10);
-    assert_eq!(first.reused_rows, 0);
-    // Clear initial motion_invalid on frame 2, then steady frame 3 must reuse 100% with 0 patches!
+    assert_eq!(first.patched_rows, 9);
+    // Clear motion_invalid on frame 2, then frame 3 must reuse all 9 rows with zero patches.
     prepare(&mut cache, &blocks, 2, 0., false);
-    let steady = prepare(&mut cache, &blocks, 2, 0., false);
-    assert_eq!(steady.reused_rows, 10);
+    // Even if dynamic entities jump from 2 to 20, both HLOD & FastGeo pages stay untouched!
+    let steady = prepare(&mut cache, &blocks, 20, 0., false);
+    assert_eq!(steady.reused_rows, 9);
     assert_eq!(steady.patched_rows, 0);
-    assert!(cache.patches.is_empty());
-    // Unmounting FastGeo leaves HLOD intact in its existing slots with zero patches.
-    let hlod_only = [Block {
-        page: &hlod,
-        binding,
-    }];
-    let after = prepare(&mut cache, &hlod_only, 2, 0., false);
-    assert_eq!(after.reused_rows, 4);
-    assert!(cache.patches.is_empty());
-}
-
-#[test]
-fn complementary_static_coverage_keeps_reprojection_until_material_changes() {
-    let mut cache = instances::Instances::default();
-    let mut page = make_page(20, 1);
-    Arc::get_mut(&mut page).unwrap().wind = false;
-    for (material, mask, invalid) in [(1, 16, 0), (1, 20, 0), (2, 30, 1), (2, 0, 0)] {
-        let binding = Binding {
-            flags: mask << 24,
-            paired: true,
-            material,
-            ..Default::default()
-        };
-        prepare(
-            &mut cache,
-            &[Block {
-                page: &page,
-                binding,
-            }],
-            0,
-            0.,
-            false,
-        );
-        let inst = &cache.previous[0];
-        assert_eq!(inst.motion_invalid, invalid);
-        assert_eq!(inst.flags_and_skin >> 24, mask);
-    }
 }

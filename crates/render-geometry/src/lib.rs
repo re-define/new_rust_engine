@@ -158,6 +158,23 @@ impl Geometry<'_> {
             let id = self.gpu.track_buffer(buffer.handle);
             self.gpu.fill_buffer(name, id, 0);
         }
+        // Reset the 4 `GpuOnly` indirect draw argument buffers directly on GPU from the
+        // cached template (zero per-frame CPU `write_mapped` and fast GDDR7 atomics!).
+        if !self.scene.draw_batches.is_empty() {
+            let byte_len = (self.scene.draw_batches.len()
+                * std::mem::size_of::<engine_render_core::gpu_scene::DrawIndexedIndirectCmd>())
+                as u64;
+            let tmpl = self.gpu.track_buffer(fb.indirect_template_buf.handle);
+            for (name, dst) in [
+                ("ResetIndirectMain", &fb.indirect_main_buf),
+                ("ResetIndirectPass2", &fb.indirect_pass2_buf),
+                ("ResetIndirectNear", &fb.indirect_near_buf),
+                ("ResetIndirectFar", &fb.indirect_far_buf),
+            ] {
+                let dst_id = self.gpu.track_buffer(dst.handle);
+                self.gpu.copy_buffer(name, tmpl, dst_id, byte_len);
+            }
+        }
     }
 
     fn prefix(&mut self, phase: Phase) {
