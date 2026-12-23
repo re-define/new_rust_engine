@@ -107,7 +107,7 @@ impl GpuMeshBuffers {
 }
 
 mod frame_buffers;
-mod light_history;
+pub(crate) mod light_history;
 mod lighting_luts;
 pub use lighting_luts::LightingLuts;
 mod memory;
@@ -173,6 +173,10 @@ pub struct GpuSceneCache {
     pub(crate) view_history: crate::history::ViewHistory,
     pub reset_reconstruction: bool,
     key_history: light_history::KeyHistory,
+    /// Active viewport currently bound into `targets` / `view_history` / `key_history` / `reconstruction`.
+    active_viewport: crate::ViewportId,
+    /// Isolated secondary viewports (PiP, editor panels, portals, reflection cameras) swapped in O(1).
+    secondary_viewports: HashMap<crate::ViewportId, crate::ViewportState>,
     instances: instances::Instances,
     frame_stamp: u64,
     geometry_revision: u32,
@@ -401,6 +405,8 @@ impl GpuSceneCache {
             view_history: Default::default(),
             reset_reconstruction: true,
             key_history: Default::default(),
+            active_viewport: crate::ViewportId::PRIMARY,
+            secondary_viewports: HashMap::new(),
             instances: instances::Instances::default(),
             frame_stamp: 0,
             memory: Default::default(),
@@ -723,6 +729,77 @@ impl GpuSceneCache {
             },
         );
         Ok(Some(self.meshes[&key].draw_info()))
+    }
+
+    /// Currently active viewport whose targets and temporal histories are bound for RDG recording.
+    #[inline]
+    pub fn active_viewport(&self) -> crate::ViewportId {
+        self.active_viewport
+    }
+
+    /// Number of configured viewports (`1` primary + any created secondary viewports).
+    #[inline]
+    pub fn viewport_count(&self) -> usize {
+        1 + self.secondary_viewports.len()
+    }
+
+    /// Ensure an isolated secondary `ViewportState` exists for `id` at `extent`.
+    pub fn ensure_viewport(
+        &mut self,
+        id: crate::ViewportId,
+        extent: [u32; 2],
+        transient_plan: Option<&crate::TransientLifetimePlan>,
+    ) -> Result<()> {
+        if id == self.active_viewport || self.secondary_viewports.contains_key(&id) {
+            return Ok(());
+        }
+        let state = crate::ViewportState::new(
+            id,
+            &self.device,
+            &self.bindless,
+            extent,
+            transient_plan,
+        )?;
+        self.secondary_viewports.insert(id, state);
+        Ok(())
+    }
+
+    /// Retire and remove a secondary viewport (`ViewportId::PRIMARY` cannot be destroyed).
+    pub fn destroy_viewport(&mut self, id: crate::ViewportId, retire_timeline: u64) -> bool {
+        if id.is_primary() || id == self.active_viewport {
+            return false;
+        }
+        if let Some(state) = self.secondary_viewports.remove(&id) {
+            state.retire(retire_timeline, &self.deletions);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// O(1) zero-allocation swap activating `id`'s isolated `FrameRenderTargets`,
+    /// `ViewHistory`, `KeyHistory`, and `Reconstruction` session. Returns the previous viewport ID.
+    pub fn switch_active_viewport(&mut self, id: crate::ViewportId) -> Result<crate::ViewportId> {
+        let prev = self.active_viewport;
+        if id == prev {
+            return Ok(prev);
+        }
+        let mut incoming = self
+            .secondary_viewports
+            .remove(&id)
+            .ok_or_else(|| anyhow::anyhow!("unknown secondary viewport {id:?}"))?;
+        std::mem::swap(&mut self.targets, &mut incoming.targets);
+        std::mem::swap(&mut self.view_history, &mut incoming.view_history);
+        std::mem::swap(&mut self.key_history, &mut incoming.key_history);
+        std::mem::swap(&mut self.reconstruction, &mut incoming.reconstruction);
+        std::mem::swap(
+            &mut self.reset_reconstruction,
+            &mut incoming.reset_reconstruction,
+        );
+        incoming.id = prev;
+        self.secondary_viewports.insert(prev, incoming);
+        self.active_viewport = id;
+        Ok(prev)
     }
 
     /// Current 1024m quantized persistent LWC scene origin shared by `GpuScene` and `RayScene`.

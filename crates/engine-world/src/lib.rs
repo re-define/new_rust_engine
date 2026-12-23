@@ -58,6 +58,7 @@ pub use representation::{
 pub mod world;
 
 pub use block_soa::{BLOCK_ENTITY_CAPACITY, EntityRowData};
+pub use engine_core::{GameplayTag, GameplayTagContainer, GameplayTagRegistry};
 pub use light::{LightComponent, LightKind};
 pub use scene_graph::{LocalTransform, SceneGraph};
 pub use streaming::{

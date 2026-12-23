@@ -35,7 +35,7 @@ impl KeyLight {
 }
 
 #[derive(Default)]
-pub(super) struct KeyHistory {
+pub(crate) struct KeyHistory {
     previous: Option<KeyLight>,
     epoch: u32,
 }

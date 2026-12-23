@@ -35,10 +35,14 @@ impl Default for StreamIndex {
 }
 
 impl StreamIndex {
-    pub fn configure_cell_size(&mut self, chunk_size_m: f32) {
-        if (self.lh_grid.config().base_cell_size_m - f64::from(chunk_size_m)).abs() > 1e-3 {
+    pub fn configure_cell_grid(&mut self, chunk_size_m: f32, chunk_height_m: Option<f32>) {
+        let want_3d = chunk_height_m.is_some();
+        if (self.lh_grid.config().base_cell_size_m - f64::from(chunk_size_m)).abs() > 1e-3
+            || self.lh_grid.config().enable_vertical != want_3d
+        {
             let mut cfg = self.lh_grid.config();
             cfg.base_cell_size_m = f64::from(chunk_size_m).max(1.0);
+            cfg.enable_vertical = want_3d;
             let mut next = LooseHierarchicalGrid::new(cfg);
             for c in &self.cells {
                 if let Some([bmin, bmax]) = c.content_bounds {
@@ -151,13 +155,13 @@ impl StreamIndex {
         }
         self.candidates.clear();
         self.candidates.extend(self.resident.iter().copied());
-        let view = chunk_coord(sources.view, cfg.chunk_size_m);
-        let predicted = chunk_coord(sources.predicted, cfg.chunk_size_m);
-        let auth = chunk_coord(sources.authority, cfg.chunk_size_m);
+        let view = cfg.chunk_coord(sources.view);
+        let predicted = cfg.chunk_coord(sources.predicted);
+        let auth = cfg.chunk_coord(sources.authority);
         let windows = [(view, r), (predicted, r), (auth, r)];
         let extra_windows = extra
             .iter()
-            .map(|&origin| (chunk_coord(origin, cfg.chunk_size_m), r))
+            .map(|&origin| (cfg.chunk_coord(origin), r))
             .chain(weighted_sources.iter().map(|s| {
                 let rad_m = if s.radius_override_m > 0.0 {
                     s.radius_override_m
@@ -167,7 +171,7 @@ impl StreamIndex {
                 } else {
                     plan.search_radius()
                 };
-                (chunk_coord(s.position, cfg.chunk_size_m), radius(rad_m))
+                (cfg.chunk_coord(s.position), radius(rad_m))
             }));
         for (c, rad) in windows.into_iter().chain(extra_windows) {
             let left = c.x.saturating_sub(rad);

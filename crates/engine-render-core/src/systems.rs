@@ -355,6 +355,24 @@ impl RenderSystemGraph {
         Ok(g)
     }
 
+    /// Record this render graph targeting an explicit isolated `ViewportId` (e.g. PiP,
+    /// reflection camera, or editor secondary viewport), restoring the previous viewport afterward.
+    pub fn record_viewport(
+        &self,
+        viewport: crate::ViewportId,
+        frame: RenderFrame<'_>,
+    ) -> Result<(RhiFramePacket, RdgCompileReport)> {
+        let prev = frame.gpu_scene.switch_active_viewport(viewport)?;
+        let res = self.record(RenderFrame {
+            gpu_scene: frame.gpu_scene,
+            ..frame
+        });
+        let restore = frame.gpu_scene.switch_active_viewport(prev);
+        let out = res?;
+        restore?;
+        Ok(out)
+    }
+
     /// The caller owns the frame slot fence. This consumes CPU components and
     /// produces a self-contained packet which the RHI thread can execute later.
     pub fn record(&self, frame: RenderFrame<'_>) -> Result<(RhiFramePacket, RdgCompileReport)> {

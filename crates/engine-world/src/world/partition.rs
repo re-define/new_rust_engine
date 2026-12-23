@@ -59,8 +59,9 @@ pub(super) struct WorldPartition {
 }
 
 impl WorldPartition {
-    pub(super) fn configure_cell_size(&mut self, chunk_size_m: f32) {
-        self.stream_index.configure_cell_size(chunk_size_m);
+    pub(super) fn configure_cell_grid(&mut self, chunk_size_m: f32, chunk_height_m: Option<f32>) {
+        self.stream_index
+            .configure_cell_grid(chunk_size_m, chunk_height_m);
     }
 
     fn bump_structural_epoch(&mut self) {
@@ -616,7 +617,8 @@ impl World {
                 let cell_changed = (res_cfg.chunk_size_m - self.config.chunk_size_m).abs() > 1e-6;
                 self.config = res_cfg;
                 if cell_changed {
-                    self.partition.configure_cell_size(res_cfg.chunk_size_m);
+                    self.partition
+                        .configure_cell_grid(res_cfg.chunk_size_m, res_cfg.chunk_height_m);
                 }
             }
             self.partition.last_config_tick = config_tick;

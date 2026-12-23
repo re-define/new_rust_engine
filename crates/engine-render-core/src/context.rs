@@ -23,6 +23,12 @@ pub struct RenderContext<'a> {
 }
 
 impl<'a> RenderContext<'a> {
+    /// Active viewport currently bound for this RDG pass execution.
+    #[inline]
+    pub fn viewport(&self) -> crate::ViewportId {
+        self.gpu_scene.active_viewport()
+    }
+
     /// The scheduler selects one retired slot for all resources of this frame.
     pub fn frame_buffers(&self) -> &'a DynamicFrameBuffers {
         &self.gpu_scene.frame_bufs[self.frame_slot]

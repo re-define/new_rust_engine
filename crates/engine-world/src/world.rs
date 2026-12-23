@@ -182,7 +182,7 @@ impl World {
     pub fn new(config: StreamingConfig, arena_mib: u32) -> Result<Self> {
         config.validate()?;
         let mut partition = WorldPartition::default();
-        partition.configure_cell_size(config.chunk_size_m);
+        partition.configure_cell_grid(config.chunk_size_m, config.chunk_height_m);
         let mut world = Self {
             config,
             components: Default::default(),
@@ -204,6 +204,10 @@ impl World {
             last_streaming_stats: StreamingStats::default(),
         };
         world.register_builtin_relationships();
+        world
+            .register_component::<engine_core::GameplayTagContainer>()
+            .storage(crate::StoragePolicy::Sparse);
+        world.insert_resource(engine_core::GameplayTagRegistry::new());
         world.insert_resource(config);
         world.insert_resource(SimulationOrigins::default());
         world.insert_resource(StreamingSources::default());
@@ -213,6 +217,50 @@ impl World {
     #[inline]
     pub fn location(&self, id: EntityId) -> Option<&EntityLocation> {
         self.registry.location(id)
+    }
+
+    /// Attach a dot-separated hierarchical gameplay tag (e.g. `"Status.Combat.Stunned"`) to
+    /// `entity` via zero-migration `StoragePolicy::Sparse` storage.
+    pub fn add_gameplay_tag(&mut self, entity: EntityId, tag_name: &str) -> engine_core::GameplayTag {
+        let tag = self
+            .resource_mut::<engine_core::GameplayTagRegistry>()
+            .expect("World always owns GameplayTagRegistry")
+            .register(tag_name);
+        if !tag.is_valid() || !self.is_alive(entity) {
+            return tag;
+        }
+        if let Some(container) = self.sparse_mut::<engine_core::GameplayTagContainer>(entity) {
+            container.add(tag);
+        } else {
+            let mut container = engine_core::GameplayTagContainer::new();
+            container.add(tag);
+            self.insert_sparse(entity, container);
+        }
+        tag
+    }
+
+    /// Detach a gameplay tag by name from `entity`.
+    pub fn remove_gameplay_tag(&mut self, entity: EntityId, tag_name: &str) -> bool {
+        let Some(tag) = self
+            .resource::<engine_core::GameplayTagRegistry>()
+            .and_then(|reg| reg.get(tag_name))
+        else {
+            return false;
+        };
+        self.sparse_mut::<engine_core::GameplayTagContainer>(entity)
+            .is_some_and(|c| c.remove(tag))
+    }
+
+    /// True if `entity` carries any tag matching `query` or a descendant of `query`.
+    pub fn has_gameplay_tag(&self, entity: EntityId, query: &str) -> bool {
+        let Some(reg) = self.resource::<engine_core::GameplayTagRegistry>() else {
+            return false;
+        };
+        let Some(tag) = reg.get(query) else {
+            return false;
+        };
+        self.sparse::<engine_core::GameplayTagContainer>(entity)
+            .is_some_and(|c| c.has_matching(tag, reg))
     }
     pub fn config(&self) -> StreamingConfig {
         self.config
@@ -399,13 +447,12 @@ impl World {
 
     #[inline]
     pub fn chunk_coord_for_pos(&self, world_pos: DVec3) -> IVec3 {
-        crate::streaming::chunk_coord(world_pos, self.config.chunk_size_m)
+        self.config.chunk_coord(world_pos)
     }
 
     #[inline]
     pub fn chunk_origin(&self, coord: IVec3) -> DVec3 {
-        let s = f64::from(self.config.chunk_size_m);
-        DVec3::new(coord.x as f64 * s, 0.0, coord.z as f64 * s)
+        self.config.chunk_origin(coord)
     }
 
     #[inline]

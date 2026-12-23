@@ -2,6 +2,7 @@
 //! typed `AssetHandle<T>`, and pre-allocated 64 KiB `WorldMemoryArena` block pool.
 
 pub mod arena;
+pub mod gameplay_tags;
 pub mod handles;
 pub mod motion;
 pub mod system_graph;
@@ -9,6 +10,7 @@ pub mod tags;
 pub mod time;
 
 pub use arena::{BlockHeader, BlockId, CHUNK_BLOCK_ALIGN, CHUNK_BLOCK_BYTES, WorldMemoryArena};
+pub use gameplay_tags::{GameplayTag, GameplayTagContainer, GameplayTagRegistry};
 pub use handles::{
     AssetHandle, AssetId, EntityId, FNV1A_64_OFFSET, Transform, UntypedAssetRef, fnv1a_64,
     fnv1a_64_extend,

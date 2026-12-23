@@ -322,13 +322,18 @@ impl StreamPlan {
         let center =
             (DVec2::new(f64::from(coord.x), f64::from(coord.z)) + DVec2::splat(0.5)) * size;
         let half = DVec2::splat(0.5 * size);
-        self.demand_box(center, half, current, extra)
+        let y_span = self.cfg.chunk_height_m.map(|h| {
+            let hf = f64::from(h);
+            ((f64::from(coord.y) + 0.5) * hf, 0.5 * hf)
+        });
+        self.demand_box(center, half, y_span, current, extra)
     }
 
     fn demand_box(
         &self,
         center: DVec2,
         half: DVec2,
+        y_span: Option<(f64, f64)>,
         current: ChunkResidency,
         extra: &[DVec3],
     ) -> Demand {
@@ -347,9 +352,11 @@ impl StreamPlan {
         let eval_anchor = |eye: DVec3, use_view: bool| -> Demand {
             let eye_xz = ground(eye);
             let delta = center - eye_xz;
-            let distance_sq = (delta.abs() - half).max(DVec2::ZERO).length_squared();
+            let xz_dist_sq = (delta.abs() - half).max(DVec2::ZERO).length_squared();
+            let dy = y_span.map_or(0.0, |(cy, hy)| ((cy - eye.y).abs() - hy).max(0.0));
+            let distance_sq = xz_dist_sq + dy * dy;
             let gain = if use_view {
-                self.view.gain(delta, half, distance_sq)
+                self.view.gain(delta, half, xz_dist_sq)
             } else {
                 0.0
             };
@@ -433,18 +440,29 @@ impl StreamPlan {
         extra: &[DVec3],
         sources: &[StreamingSource],
     ) -> Demand {
-        let (center, half) = if let Some([bmin, bmax]) = content_bounds {
-            let min_xz = ground(bmin.min(bmax));
-            let max_xz = ground(bmin.max(bmax));
-            ((min_xz + max_xz) * 0.5, (max_xz - min_xz) * 0.5)
+        let (center, half, y_span) = if let Some([bmin, bmax]) = content_bounds {
+            let lo = bmin.min(bmax);
+            let hi = bmin.max(bmax);
+            let min_xz = ground(lo);
+            let max_xz = ground(hi);
+            let y_span = self
+                .cfg
+                .chunk_height_m
+                .map(|_| ((lo.y + hi.y) * 0.5, (hi.y - lo.y) * 0.5));
+            ((min_xz + max_xz) * 0.5, (max_xz - min_xz) * 0.5, y_span)
         } else {
             let size = f64::from(self.cfg.chunk_size_m);
+            let y_span = self.cfg.chunk_height_m.map(|h| {
+                let hf = f64::from(h);
+                ((f64::from(coord.y) + 0.5) * hf, 0.5 * hf)
+            });
             (
                 (DVec2::new(f64::from(coord.x), f64::from(coord.z)) + DVec2::splat(0.5)) * size,
                 DVec2::splat(0.5 * size),
+                y_span,
             )
         };
-        let mut best = self.demand_box(center, half, current, extra);
+        let mut best = self.demand_box(center, half, y_span, current, extra);
         if sources.is_empty() {
             return best;
         }
@@ -465,7 +483,9 @@ impl StreamPlan {
             let w = src.weight();
             let src_xz = ground(src.position);
             let delta = center - src_xz;
-            let edge_dist_sq = (delta.abs() - half).max(DVec2::ZERO).length_squared();
+            let xz_dist_sq = (delta.abs() - half).max(DVec2::ZERO).length_squared();
+            let dy = y_span.map_or(0.0, |(cy, hy)| ((cy - src.position.y).abs() - hy).max(0.0));
+            let edge_dist_sq = xz_dist_sq + dy * dy;
             let fwd = ground(src.forward).normalize_or_zero();
             let gain = if fwd == DVec2::ZERO
                 || src.sector_half_angle_rad >= std::f32::consts::PI - 1e-3

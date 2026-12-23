@@ -18,12 +18,18 @@ pub(crate) use queue::StreamQueue;
 use view::Demand;
 pub use view::{MultiViewStreamPlan, StreamPlan, StreamView, ViewCoverage};
 
-/// Horizontal chunk ownership for both scene authoring and live migration.
+/// Spatial chunk ownership for both scene authoring and live migration (2D horizontal default).
 pub fn chunk_coord(position: DVec3, chunk_size_m: f32) -> IVec3 {
+    chunk_coord_3d(position, chunk_size_m, None)
+}
+
+/// Spatial chunk ownership supporting optional 3D vertical partitioning when `chunk_height_m` is `Some`.
+pub fn chunk_coord_3d(position: DVec3, chunk_size_m: f32, chunk_height_m: Option<f32>) -> IVec3 {
     let size = f64::from(chunk_size_m);
+    let y = chunk_height_m.map_or(0, |h| (position.y / f64::from(h)).floor() as i32);
     IVec3::new(
         (position.x / size).floor() as i32,
-        0,
+        y,
         (position.z / size).floor() as i32,
     )
 }
@@ -69,6 +75,10 @@ pub struct ElevatedHorizon {
 pub struct StreamingConfig {
     /// Horizontal World Partition cell size in metres (default `128.0`, matching UE `12800 cm`).
     pub chunk_size_m: f32,
+    /// Optional vertical cell height in metres for true 3D multi-story/cave/orbital partitioning.
+    /// `None` (default) uses a flat 2D horizontal grid (`coord.y == 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_height_m: Option<f32>,
     /// Cell activation radius (`Activated` state) in metres (default `256.0`, matching UE `25600 cm`).
     pub loading_range_m: f32,
     /// Outer asynchronous preload margin beyond `loading_range_m` (`Loaded` staging band; default `128.0`).
@@ -102,6 +112,7 @@ impl Default for StreamingConfig {
     fn default() -> Self {
         Self {
             chunk_size_m: 128.0,
+            chunk_height_m: None,
             loading_range_m: 256.0,
             preload_margin_m: 128.0,
             hlod_horizon_m: 1024.0,
@@ -217,6 +228,22 @@ impl StreamingSource {
 }
 
 impl StreamingConfig {
+    /// Compute the owning cell coordinate for `position` under this config's 2D or 3D grid.
+    #[inline]
+    pub fn chunk_coord(&self, position: DVec3) -> IVec3 {
+        chunk_coord_3d(position, self.chunk_size_m, self.chunk_height_m)
+    }
+
+    /// Compute the world-space origin of cell `coord` under this config's 2D or 3D grid.
+    #[inline]
+    pub fn chunk_origin(&self, coord: IVec3) -> DVec3 {
+        let s = f64::from(self.chunk_size_m);
+        let y = self
+            .chunk_height_m
+            .map_or(0.0, |h| f64::from(coord.y) * f64::from(h));
+        DVec3::new(f64::from(coord.x) * s, y, f64::from(coord.z) * s)
+    }
+
     /// Outer radius of the `Loaded` asynchronous preload band (`loading_range_m + preload_margin_m`).
     #[inline]
     pub fn preload_radius_m(&self) -> f32 {
@@ -256,6 +283,9 @@ impl StreamingConfig {
             self.chunk_size_m.is_finite() && self.chunk_size_m > 0.0,
             "chunk size must be positive"
         );
+        if let Some(h) = self.chunk_height_m {
+            anyhow::ensure!(h.is_finite() && h > 0.0, "chunk height must be positive");
+        }
         let radii = [
             self.loading_range_m,
             self.preload_margin_m,
@@ -639,6 +669,61 @@ mod tests {
             ChunkResidency::Loaded
         );
         assert!(w.chunk(IVec3::ZERO).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn vertical_3d_streaming_isolates_stacked_floors_by_altitude() -> Result<()> {
+        let cfg = StreamingConfig {
+            chunk_size_m: 128.0,
+            chunk_height_m: Some(32.0),
+            loading_range_m: 40.0,
+            preload_margin_m: 32.0,
+            hlod_horizon_m: 256.0,
+            ring_hysteresis_m: 4.0,
+            ..Default::default()
+        };
+        let mut w = crate::World::new(cfg, 2)?;
+        assert_eq!(
+            w.chunk_coord_for_pos(DVec3::new(10.0, 70.0, 10.0)),
+            IVec3::new(0, 2, 0)
+        );
+        assert_eq!(
+            w.chunk_origin(IVec3::new(0, 2, 0)),
+            DVec3::new(0.0, 64.0, 0.0)
+        );
+        for floor in [0, 2, 8] {
+            w.register_chunk_blueprint(ChunkBlueprint {
+                coord: IVec3::new(0, floor, 0),
+                detail_entities: vec![EntitySpawnDesc {
+                    world_position: DVec3::new(64.0, floor as f64 * 32.0 + 16.0, 64.0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+        // Camera on ground floor (y = 16 m): floor 0 Activated, floor 2 Loaded, floor 8 Unloaded!
+        let stats = w.stream_sync(StreamSources::camera(DVec3::new(64.0, 16.0, 64.0)))?;
+        assert_eq!(stats.activated_chunks, 1);
+        assert_eq!(stats.loaded_chunks, 1);
+        assert_eq!(
+            w.chunk(IVec3::new(0, 0, 0)).unwrap().residency,
+            ChunkResidency::Activated
+        );
+        assert_eq!(
+            w.chunk(IVec3::new(0, 2, 0)).unwrap().residency,
+            ChunkResidency::Loaded
+        );
+        assert!(w.chunk(IVec3::new(0, 8, 0)).is_none());
+
+        // Sparse hierarchical GameplayTag test (zero archetype migration):
+        let e = w.spawn(EntitySpawnDesc::default())?;
+        w.add_gameplay_tag(e, "Faction.Merchant.Caravan");
+        assert!(w.has_gameplay_tag(e, "Faction"));
+        assert!(w.has_gameplay_tag(e, "Faction.Merchant"));
+        assert!(!w.has_gameplay_tag(e, "Faction.Guard"));
+        assert!(w.remove_gameplay_tag(e, "Faction.Merchant.Caravan"));
+        assert!(!w.has_gameplay_tag(e, "Faction"));
         Ok(())
     }
 }

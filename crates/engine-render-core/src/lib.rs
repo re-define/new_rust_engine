@@ -23,6 +23,7 @@ pub mod snapshot;
 pub mod static_scene;
 pub mod streaming;
 pub mod systems;
+pub mod viewport;
 pub mod virtual_texture;
 
 pub(crate) mod shaders {
@@ -76,6 +77,7 @@ pub use snapshot::{
 };
 pub use streaming::{DagTraversalStats, GpuStreamStats, GpuTransferStaging, StaticBlockStats};
 pub use systems::{RenderFrame, RenderSystemGraph};
+pub use viewport::{ViewportId, ViewportState};
 pub use virtual_texture::{
     GpuVtDescriptor, RuntimeTileProducer, RuntimeTileRequest, RuntimeVirtualTexture, RvtBakeJob,
     RvtConfig, RvtDirtyRect, RvtPageKey, RvtStats, SvtRuntimeStats, VT_FLAG_BC5, VT_FLAG_HW_SRGB,
