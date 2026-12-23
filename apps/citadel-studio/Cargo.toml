@@ -11,7 +11,9 @@ render-ngx.workspace = true
 anyhow.workspace = true
 crossbeam-channel.workspace = true
 engine-assets.workspace = true
+engine-baker.workspace = true
 engine-core.workspace = true
+engine-harness.workspace = true
 engine-render-core.workspace = true
 engine-runtime.workspace = true
 engine-uaf.workspace = true
@@ -19,8 +21,6 @@ engine-ui.workspace = true
 engine-world.workspace = true
 glam.workspace = true
 image.workspace = true
-mp4.workspace = true
-openh264.workspace = true
 scene-afterlight = { path = "../../scenes/afterlight" }
 scene-kovir = { path = "../../scenes/kovir" }
 serde_json.workspace = true

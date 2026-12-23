@@ -13,7 +13,7 @@ use std::{
     path::Path,
 };
 
-pub(super) struct View {
+pub struct View {
     eye: DVec3,
     forward: DVec3,
     right: DVec3,
@@ -24,7 +24,7 @@ pub(super) struct View {
     focal: f64,
 }
 impl View {
-    pub(super) fn rendered(camera: &CameraSnapshot, (eye, target): (DVec3, DVec3)) -> Self {
+    pub fn rendered(camera: &CameraSnapshot, (eye, target): (DVec3, DVec3)) -> Self {
         let forward = (target - eye).normalize();
         let right = forward.cross(DVec3::Y).normalize();
         let tan_y = f64::from(camera.fov_y_rad * 0.5).tan();
@@ -312,7 +312,7 @@ fn compare(previous: &Catalog, current: &Catalog, view: &View) -> Changes {
 
 /// Synchronous readback only. Benchmark telemetry can belong to an
 /// earlier submit and must not be attributed to the current camera.
-pub(super) struct VideoSample {
+pub struct VideoSample {
     pub index: u32,
     pub pts_s: f64,
     pub luma: f64,
@@ -321,13 +321,13 @@ pub(super) struct VideoSample {
     pub clipped: u32,
 }
 
-pub(super) struct Report {
+pub struct Report {
     out: BufWriter<File>,
     previous: Catalog,
     current: Catalog,
 }
 impl Report {
-    pub(super) fn start(path: &Path, world: &World) -> Result<Self> {
+    pub fn start(path: &Path, world: &World) -> Result<Self> {
         println!("Streaming audit enabled. Per-frame catalog scans affect wall throughput.");
         let mut out = crate::gpu_report::csv_writer(path)?;
         writeln!(
@@ -342,7 +342,7 @@ impl Report {
             current: Catalog::default(),
         })
     }
-    pub(super) fn record(
+    pub fn record(
         &mut self,
         frame: u64,
         world: &World,
@@ -415,7 +415,7 @@ impl Report {
         std::mem::swap(&mut self.previous, &mut self.current);
         Ok(())
     }
-    pub(super) fn finish(mut self) -> Result<()> {
+    pub fn finish(mut self) -> Result<()> {
         self.out.flush()?;
         Ok(())
     }

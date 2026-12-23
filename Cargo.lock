@@ -732,7 +732,9 @@ dependencies = [
  "anyhow",
  "crossbeam-channel",
  "engine-assets",
+ "engine-baker",
  "engine-core",
+ "engine-harness",
  "engine-mover",
  "engine-render-core",
  "engine-rhi-vulkan",
@@ -742,8 +744,6 @@ dependencies = [
  "engine-world",
  "glam",
  "image",
- "mp4",
- "openh264",
  "raw-window-handle",
  "render-ngx",
  "scene-afterlight",
@@ -1311,6 +1311,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-baker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine-assets",
+ "engine-jobs",
+ "engine-render-core",
+ "tempfile",
+]
+
+[[package]]
 name = "engine-core"
 version = "0.1.0"
 dependencies = [
@@ -1318,6 +1329,21 @@ dependencies = [
  "bytemuck",
  "glam",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "engine-harness"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine-core",
+ "engine-render-core",
+ "engine-runtime",
+ "engine-world",
+ "glam",
+ "mp4",
+ "openh264",
  "serde_json",
 ]
 
@@ -1367,6 +1393,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-rdg"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "engine-core",
+ "engine-rhi",
+ "serde",
+]
+
+[[package]]
 name = "engine-render-core"
 version = "0.1.0"
 dependencies = [
@@ -1375,6 +1412,7 @@ dependencies = [
  "engine-assets",
  "engine-core",
  "engine-jobs",
+ "engine-rdg",
  "engine-rhi",
  "engine-rhi-vulkan",
  "engine-shader-build",

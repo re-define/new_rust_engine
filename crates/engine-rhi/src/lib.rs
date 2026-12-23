@@ -8,6 +8,7 @@
 pub mod commands;
 pub mod encoder;
 pub mod handles;
+pub mod mock;
 pub mod pipeline;
 pub mod surface;
 pub mod types;

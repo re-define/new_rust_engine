@@ -59,7 +59,7 @@ fn verify_waits(batches: &[BatchPlan], deps: &Dependencies, n: usize) -> Result<
 }
 
 impl GpuSystemGraph {
-    pub(crate) fn validate_resources(&mut self, resources: Option<Box<dyn ResourceAuditFrame>>) {
+    pub fn validate_resources(&mut self, resources: Option<Box<dyn ResourceAuditFrame>>) {
         self.resources = resources;
     }
 

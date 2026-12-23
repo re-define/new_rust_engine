@@ -17,7 +17,7 @@ pub mod lighting_luts;
 pub mod paging;
 pub mod pipeline_registry;
 pub mod ray_scene;
-pub mod rdg;
+pub use engine_rdg as rdg;
 pub mod reconstruction;
 pub mod snapshot;
 pub mod static_scene;

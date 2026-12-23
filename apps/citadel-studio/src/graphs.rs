@@ -131,7 +131,7 @@ pub(super) fn run(
         dir.join("render.json"),
         serde_json::to_vec_pretty(&render_json)?,
     )?;
-    let page = html(&json!({"world":world_json,"render":render_json}));
+    let page = engine_harness::graphs::render_html(&json!({"world":world_json,"render":render_json}));
     fs::write(dir.join("systems.html"), page)?;
     println!(
         "Frame {} | {} world systems | {} render systems | {} live GPU systems | {} batches | {}",
@@ -143,19 +143,4 @@ pub(super) fn run(
         dir.join("systems.html").display()
     );
     Ok(())
-}
-
-fn html(data: &Value) -> String {
-    // Names may be supplied by an untrusted scene package.
-    include_str!("graphs.html").replace("/*FRAME_DATA*/", &data.to_string().replace('<', r"\u003c"))
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn embedded_scene_label_cannot_end_the_json_element() {
-        let page = super::html(&serde_json::json!({"scene":"</script><i>label"}));
-        assert!(!page.contains("</script><i>label"));
-        assert!(page.contains(r"\u003c/script>"));
-    }
 }

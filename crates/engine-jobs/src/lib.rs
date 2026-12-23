@@ -5,10 +5,12 @@
 pub mod dag;
 pub mod io;
 pub mod pool;
+pub mod streamer;
 pub mod triple_buffer;
 
 pub use dag::{JobDep, JobHandle, JobNodeId, ScopedJobGraph};
 pub use pool::{
     CoreAffinityPolicy, JobPriority, JobScope, PoolConfig, PoolStats, TaskContext, WorkerPool,
 };
+pub use streamer::{PageStreamer, PageStreamerConfig, PageStreamerStats, ReadyPage};
 pub use triple_buffer::{TripleBuffer, TripleReader, TripleWriter};

@@ -8,7 +8,7 @@ use std::{
     path::Path,
 };
 
-pub(super) fn summary(stats: &RenderMemoryStats) {
+pub fn summary(stats: &RenderMemoryStats) {
     use crate::mib;
     let a = &stats.allocations;
     let h = stats.heaps;
@@ -51,7 +51,7 @@ pub(super) fn summary(stats: &RenderMemoryStats) {
     println!();
 }
 
-pub(super) struct Report<W> {
+pub struct Report<W> {
     writer: W,
     next: u64,
 }
@@ -120,7 +120,7 @@ fn class_counters(m: &RenderMemoryStats, class: MemoryClass) -> [(&'static str, 
     ]
 }
 
-pub(super) fn graph(
+pub fn graph(
     metrics: &RenderThreadMetrics,
     inventory: &engine_runtime::GpuAllocationReport,
 ) -> serde_json::Value {

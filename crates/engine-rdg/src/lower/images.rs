@@ -2,7 +2,7 @@
 //! smart split-barrier promotion, and `ClobberResources` NaN poisoning.
 
 use super::LowerMetrics;
-use crate::rdg::*;
+use crate::*;
 
 /// Last users of an interval of transient image memory.
 #[derive(Clone, Copy)]

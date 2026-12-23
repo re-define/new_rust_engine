@@ -609,7 +609,7 @@ impl RenderSystemGraph {
         if let Some(g) = capture {
             gpu.capture(g);
             if let Some(ref board) = targets {
-                gpu.label_resources(board, frame.gpu_scene, slot);
+                label_rdg_resources(&mut gpu, board, frame.gpu_scene, slot);
             }
         }
         if let Some(resources) = gpu.resources_mut().and_then(|r| {
@@ -790,4 +790,100 @@ fn parallel_record_compute_batches(
         batch.passes = new_passes;
     }
     Ok(())
+}
+
+/// Resolve diagnostic names for all frame targets and scene buffers only when capturing an RDG graph.
+fn label_rdg_resources(
+    gpu: &mut GpuSystemGraph,
+    board: &RenderBlackboard,
+    scene: &GpuSceneCache,
+    slot: usize,
+) {
+    let targets = &scene.targets;
+    let frame = &scene.frame_bufs[slot];
+    macro_rules! images { ($($name:ident),*) => {$(gpu.name_image(board.$name, stringify!($name));)*} }
+    macro_rules! buffers { ($obj:ident,$($name:ident),*) => {$(gpu.name_buffer($obj.$name.handle, stringify!($name));)*} }
+    images!(
+        gbuf_albedo,
+        gbuf_normal,
+        depth_reverse_z,
+        motion_vectors,
+        shadow_mask,
+        gtao_raw,
+        gtao_filtered,
+        raw_direct,
+        raw_indirect,
+        resolved_lighting,
+        reflections,
+        vol_fog_raw,
+        vol_fog_integrated,
+        hdr_color,
+        bloom_pyramid,
+        taa_history_prev,
+        taa_history_next,
+        ldr_output
+    );
+    buffers!(
+        targets,
+        readback_rgba8,
+        vis64_buf,
+        shading_mask_buf,
+        mat_pixel_list_buf,
+        hiz_pyramid_buf
+    );
+    buffers!(
+        scene,
+        mesh_table_buf,
+        assembly_transforms_buf,
+        instances_gpu_buf,
+        material_table_buf
+    );
+    buffers!(
+        frame,
+        camera_buf,
+        dirty_patches_buf,
+        prev_models_buf,
+        skins_gpu_buf,
+        lights_buf,
+        light_grid_buf,
+        world_lights,
+        world_light_grid,
+        world_surface_buf,
+        cluster_args_buf,
+        bvh_nodes_a_buf,
+        bvh_nodes_b_buf,
+        bvh_deferred_buf,
+        cluster_candidates_buf,
+        cluster_deferred_buf,
+        cluster_vis_pass1_buf,
+        cluster_vis_pass2_buf,
+        cluster_soft_tri_pass1_buf,
+        cluster_soft_tri_pass2_buf,
+        brick_vis_unsorted_buf,
+        brick_vis_pass1_buf,
+        brick_vis_pass2_buf,
+        brick_soft_unsorted_buf,
+        brick_soft_pass1_buf,
+        brick_soft_pass2_buf,
+        brick_depth_buckets_buf,
+        deferred_occ_buf,
+        visible_main_buf,
+        visible_pass2_buf,
+        indirect_template_buf,
+        indirect_main_buf,
+        indirect_pass2_buf,
+        indirect_near_buf,
+        indirect_far_buf,
+        vis_frame_buf,
+        vsm_frame_buf,
+        atmosphere_buf,
+        feedback_buf,
+        feedback_readback_buf
+    );
+    for (&name, buf) in targets.compute_buffers.lock().unwrap().iter() {
+        gpu.name_buffer(buf.handle, name);
+    }
+    if let Some(buf) = &targets.readback_visibility {
+        gpu.name_buffer(buf.handle, "visibility_readback");
+    }
 }

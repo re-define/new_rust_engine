@@ -1,0 +1,15 @@
+[package]
+name = "engine-harness"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+engine-core.workspace = true
+engine-render-core.workspace = true
+engine-runtime.workspace = true
+engine-world.workspace = true
+glam.workspace = true
+mp4.workspace = true
+openh264.workspace = true
+serde_json.workspace = true

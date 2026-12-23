@@ -4,33 +4,16 @@ mod benchmark;
 mod camera;
 mod capture;
 mod cli;
-mod gpu_report;
 mod graphs;
 mod interactive;
-mod memory_report;
 mod packages;
-mod stream_report;
-mod video;
 
 use anyhow::{Context, Result};
 use cli::{Mode, Options};
+pub(crate) use engine_harness::{
+    ensure_parent_dir, gpu_report, memory_report, mib, p95_index, stream_report, video,
+};
 use packages::{catalog, resolve_root};
-use std::path::Path;
-
-pub(crate) fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn mib(bytes: u64) -> f64 {
-    bytes as f64 / (1024.0 * 1024.0)
-}
-
-pub(crate) fn p95_index(len: usize) -> usize {
-    (len * 95).div_ceil(100).saturating_sub(1)
-}
 
 fn main() -> Result<()> {
     let args = Options::parse(std::env::args().skip(1))?;

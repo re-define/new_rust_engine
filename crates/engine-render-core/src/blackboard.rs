@@ -1,24 +1,11 @@
 use crate::gpu_scene::BuiltInTransient;
 use crate::rdg::RdgImageId;
-use engine_rhi::{Extent3D, Format, ImageAspect, ImageHandle, ImageLayout, ImageViewHandle};
+pub use engine_rdg::RenderImageResource;
+use engine_rhi::ImageLayout;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 
 pub const MAX_BLOOM_MIPS: usize = 6;
-
-/// Physical backing info registered into RDG for an imported/transient image resource.
-#[derive(Clone, Copy, Debug)]
-pub struct RenderImageResource {
-    pub image: ImageHandle,
-    pub view: ImageViewHandle,
-    pub format: Format,
-    pub aspect: ImageAspect,
-    pub extent: Extent3D,
-    pub mip_levels: u32,
-    pub array_layers: u32,
-    pub sampled_slot: u32,
-    pub storage_slot: u32,
-}
 
 /// Strongly-typed named blackboard enabling completely decoupled communication between
 /// `render-geometry`, `render-material`, `render-shadow`, `render-lighting`, `render-denoise`,

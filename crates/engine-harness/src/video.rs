@@ -199,7 +199,7 @@ fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-pub(super) fn validate_format(width: u32, height: u32, fps: u32) -> Result<()> {
+pub fn validate_format(width: u32, height: u32, fps: u32) -> Result<()> {
     ensure!(
         [width, height]
             .into_iter()

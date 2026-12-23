@@ -13,7 +13,10 @@ members = [
     "crates/engine-rhi",
     "crates/engine-rhi-vulkan",
     "crates/engine-shader-build",
+    "crates/engine-rdg",
     "crates/engine-render-core",
+    "crates/engine-baker",
+    "crates/engine-harness",
     "crates/render-geometry",
     "crates/render-material",
     "crates/render-shadow",
@@ -80,7 +83,10 @@ engine-telemetry = { path = "crates/engine-telemetry" }
 engine-rhi = { path = "crates/engine-rhi" }
 engine-rhi-vulkan = { path = "crates/engine-rhi-vulkan" }
 engine-shader-build = { path = "crates/engine-shader-build" }
+engine-rdg = { path = "crates/engine-rdg" }
 engine-render-core = { path = "crates/engine-render-core" }
+engine-baker = { path = "crates/engine-baker" }
+engine-harness = { path = "crates/engine-harness" }
 render-geometry = { path = "crates/render-geometry" }
 render-material = { path = "crates/render-material" }
 render-shadow = { path = "crates/render-shadow" }

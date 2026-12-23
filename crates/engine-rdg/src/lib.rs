@@ -14,20 +14,33 @@ mod plan;
 pub mod transient;
 mod validation;
 
-use crate::blackboard::RenderImageResource;
-pub use capture::{QueueBatch, RenderGraphCapture};
 use engine_core::system_graph::GraphSnapshot;
 use engine_rhi::{
     AccelerationKernel, AccessFlags, BarrierPlan, BufferBarrierDesc, BufferHandle,
-    CommandBufferHandle, CompiledPassSubmit, DeviceSize, DynamicRenderingPassDesc, ImageAspect,
-    ImageBarrierDesc, ImageLayout, LoadOp, MAX_SPLIT_BARRIER_EVENTS, MemoryBarrierDesc,
-    PipelineHandle, PushConstants, REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS,
-    ResourceAuditFrame, ResourceSiteDesc, RhiFramePacket, RhiQueueKind, RhiSubmitBatch, StageFlags,
-    StagingCopyCmd, WHOLE_SIZE,
+    CommandBufferHandle, CompiledPassSubmit, DeviceSize, DynamicRenderingPassDesc, Extent3D,
+    Format, ImageAspect, ImageBarrierDesc, ImageHandle, ImageLayout, ImageViewHandle, LoadOp,
+    MAX_SPLIT_BARRIER_EVENTS, MemoryBarrierDesc, PipelineHandle, PushConstants,
+    REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS, ResourceAuditFrame, ResourceSiteDesc,
+    RhiFramePacket, RhiQueueKind, RhiSubmitBatch, StageFlags, StagingCopyCmd, WHOLE_SIZE,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+pub use capture::{QueueBatch, RenderGraphCapture};
 pub use transient::{RdgGanttBar, TransientInterval};
+
+/// Physical backing info registered into RDG for an imported/transient image resource.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderImageResource {
+    pub image: ImageHandle,
+    pub view: ImageViewHandle,
+    pub format: Format,
+    pub aspect: ImageAspect,
+    pub extent: Extent3D,
+    pub mip_levels: u32,
+    pub array_layers: u32,
+    pub sampled_slot: u32,
+    pub storage_slot: u32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RdgImageId(pub(crate) u32);
@@ -987,7 +1000,7 @@ impl GpuSystemGraph {
 
     /// Import a persistent buffer whose last use was compute on Graphics.
     /// The next frame can start before the previous GPU dispatch has retired.
-    pub(crate) fn import_graphics_compute(
+    pub fn import_graphics_compute(
         &mut self,
         handle: BufferHandle,
         indirect: bool,
@@ -1011,7 +1024,7 @@ impl GpuSystemGraph {
 
     /// A declared logical output can disappear when its last writer is disabled
     /// or replaced. Never present an imported image left over from another frame.
-    pub(crate) fn writes_image(&self, id: RdgImageId) -> bool {
+    pub fn writes_image(&self, id: RdgImageId) -> bool {
         self.passes.iter().rev().any(|system| {
             system
                 .image_accesses

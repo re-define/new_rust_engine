@@ -4,8 +4,8 @@
 
 use super::LowerMetrics;
 use super::images::SplitEvents;
-use crate::rdg::batches::BatchPlan;
-use crate::rdg::*;
+use crate::batches::BatchPlan;
+use crate::*;
 
 /// Lowered pass paired with its written handles so `MergeRenderPasses` can safely hoist
 /// conflict-free Prologue barriers across consecutive compatible `GraphicsSecondary` passes.

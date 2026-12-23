@@ -2,7 +2,7 @@
 //! UAV atomic overlap, physical transient buffer aliasing handoff, and `ClobberResources` poison.
 
 use super::LowerMetrics;
-use crate::rdg::*;
+use crate::*;
 
 /// Last users of an interval of transient linear buffer memory.
 #[derive(Clone, Copy)]

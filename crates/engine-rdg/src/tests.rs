@@ -1156,3 +1156,102 @@ fn p2_multilayer_subresource_byte_range_and_clobber_poisoning() {
             .any(|p| matches!(p, CompiledPassSubmit::ClearColorImage { .. }))
     );
 }
+
+#[test]
+fn rdg_headless_mock_rhi_multi_queue_audit() {
+    use engine_rhi::mock::MockResourceAudit;
+
+    let mut g = GpuSystemGraph::new();
+    g.set_debug_config(RdgDebugConfig {
+        enable_async_compute: true,
+        enable_transfer_queue: true,
+        ..RdgDebugConfig::default()
+    });
+    g.validate_resources(Some(Box::new(MockResourceAudit::strict())));
+
+    let staging_buf = g.track_buffer(BufferHandle::from_raw(500));
+    let dst_buf = g.track_buffer(BufferHandle::from_raw(501));
+    let gbuf = g.register_image(dummy_img(599, 1), ImageLayout::Undefined);
+    let shadow = g.register_image(dummy_img(600, 1), ImageLayout::Undefined);
+    let output = g.register_image(dummy_img(601, 1), ImageLayout::Undefined);
+
+    // Fork pass on Graphics so Transfer and AsyncCompute overlap with real Graphics work.
+    g.set_group("Setup");
+    g.add_system(
+        "FramePrep",
+        RdgQueue::Graphics,
+        vec![],
+        vec![(staging_buf, RdgBufferUsage::ComputeStorageWrite)],
+        dispatch(),
+        false,
+    );
+
+    g.set_group("TransferUpload");
+    g.add_system(
+        "DmaCopy",
+        RdgQueue::Transfer,
+        vec![],
+        vec![],
+        GpuCommand::CopyBuffer {
+            src: staging_buf,
+            src_offset: 0,
+            dst: dst_buf,
+            dst_offset: 0,
+            size: 1024,
+        },
+        false,
+    );
+
+    g.set_group("AsyncLighting");
+    g.add_system(
+        "ComputeShadow",
+        RdgQueue::AsyncCompute,
+        vec![(shadow, RdgUsage::ComputeStorageWrite).into()],
+        vec![(dst_buf, RdgBufferUsage::ComputeStorageRead)],
+        dispatch(),
+        false,
+    );
+
+    // Concurrent Graphics pass overlapping with both Transfer and AsyncCompute.
+    g.set_group("Geometry");
+    g.add_system(
+        "MainGBuffer",
+        RdgQueue::Graphics,
+        vec![(gbuf, RdgUsage::ComputeStorageWrite).into()],
+        vec![],
+        dispatch(),
+        false,
+    );
+
+    g.set_group("MainComposite");
+    g.add_system(
+        "Composite",
+        RdgQueue::Graphics,
+        vec![
+            (gbuf, RdgUsage::ShaderSampledRead).into(),
+            (shadow, RdgUsage::ShaderSampledRead).into(),
+            (output, RdgUsage::ComputeStorageWrite).into(),
+        ],
+        vec![],
+        dispatch(),
+        false,
+    );
+    g.mark_external_output(output);
+
+    let (mut pkt, rep) = g.compile(7, vec![]).expect("headless multi-queue compile");
+    pkt.prepare_submission().expect("valid submission packet");
+    assert_eq!(rep.executed_passes, 5);
+    assert_eq!(rep.transfer_passes, 1);
+    assert_eq!(rep.async_compute_passes, 1);
+    assert!(pkt.batches.len() >= 4);
+
+    let audit = pkt
+        .resources
+        .as_ref()
+        .and_then(|r| r.as_any().downcast_ref::<MockResourceAudit>())
+        .expect("MockResourceAudit preserved in packet");
+    assert_eq!(audit.imported_images.len(), 3);
+    assert_eq!(audit.imported_buffers.len(), 2);
+    assert_eq!(audit.image_audits.len(), 5);
+    assert_eq!(audit.buffer_audits.len(), 4);
+}

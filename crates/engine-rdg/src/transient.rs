@@ -4,7 +4,7 @@
 //! Zero Vulkan / `engine-rhi-vulkan` dependencies — concrete Vulkan pool binding lives in
 //! `gpu_scene::transient_pools`.
 
-use crate::rdg::RdgAliasRegion;
+use crate::RdgAliasRegion;
 use engine_rhi::{BufferUsage, Format, ImageUsage};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};

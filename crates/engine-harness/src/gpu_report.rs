@@ -64,7 +64,7 @@ fn ms(value: Option<f64>) -> String {
     value.map(|v| format!("{v:.6}")).unwrap_or_default()
 }
 
-pub(super) fn csv_writer(path: &Path) -> Result<BufWriter<File>> {
+pub fn csv_writer(path: &Path) -> Result<BufWriter<File>> {
     crate::ensure_parent_dir(path)?;
     Ok(BufWriter::with_capacity(
         256 * 1024,
