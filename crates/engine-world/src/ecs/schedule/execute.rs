@@ -1,21 +1,64 @@
-//! Parallel wave execution and per-page disjoint column borrowing for `Schedule`.
+//! Wave-free counter-driven DAG execution and per-page disjoint column borrowing for `Schedule`.
 
-use super::{Access, Callback, Kernel, Node, PageView, Phase, Schedule};
+use super::{Access, Callback, Kernel, Node, PageView, Phase, Region, Schedule};
 use crate::{
     World,
-    ecs::{Commands, SystemContext},
+    ecs::{
+        Commands, SystemContext,
+        archetype::Packed,
+        pages::ActivityMasks,
+        resources::ResourceSlot,
+        sparse::TypeErasedSparse,
+    },
 };
-use engine_jobs::WorkerPool;
-use std::sync::{Arc, atomic::Ordering};
+use engine_core::EntityId;
+use engine_core::system_graph::Dependencies;
+use engine_jobs::{JobNodeId, JobPriority, WorkerPool};
+use std::{
+    any::{Any, TypeId},
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
-struct Job<'a> {
+#[repr(transparent)]
+struct SyncPtr<T>(*mut T);
+impl<T> Clone for SyncPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for SyncPtr<T> {}
+unsafe impl<T: Send> Send for SyncPtr<T> {}
+unsafe impl<T: Sync> Sync for SyncPtr<T> {}
+
+struct PageStorage<'a> {
+    arch_idx: usize,
+    ids: &'a [EntityId],
+    active: &'a ActivityMasks,
+    contention: &'a AtomicU64,
+    fragments: &'a HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    cols: Vec<(TypeId, SyncPtr<Packed>)>,
+}
+
+struct RegionStorage<'a> {
+    pages: Vec<PageStorage<'a>>,
+    resources: HashMap<TypeId, SyncPtr<ResourceSlot>>,
+    sparse: HashMap<TypeId, &'a dyn TypeErasedSparse>,
+}
+
+struct NodeSlice<'a> {
     node_idx: usize,
+    name: &'static str,
+    level: usize,
+    slot_bit: u64,
     access: &'a Access,
     kernel: &'a Kernel,
     tables: Arc<[usize]>,
     domain: Option<crate::SimulationDomain>,
     last_run_tick: u64,
-    batches: Vec<PageView<'a>>,
     commands: &'a mut Commands,
 }
 
@@ -56,23 +99,40 @@ impl Schedule {
         ctx: SystemContext,
         pool: Option<&WorkerPool>,
     ) -> anyhow::Result<()> {
-        let waves = &Self::plan(&self.plan, &self.nodes)?.phases[phase as usize];
-        if waves.is_empty() {
+        let plan = Self::plan(&self.plan, &self.nodes)?;
+        let regions = &plan.regions[phase as usize];
+        if regions.is_empty() {
             return Ok(());
         }
-        for wave in waves {
-            let node = &mut self.nodes[wave[0]];
-            if let Callback::Exclusive(f) = &mut node.callback {
-                f(w, ctx, &mut node.commands);
-            } else if let Err(e) = run_wave(wave, &mut self.nodes, w, ctx, pool) {
-                for n in &mut self.nodes {
-                    n.commands.0.clear();
+        let waves = &plan.phases[phase as usize];
+        for region in regions {
+            match region {
+                Region::Exclusive(idx) => {
+                    let node = &mut self.nodes[*idx];
+                    let Callback::Exclusive(f) = &mut node.callback else {
+                        unreachable!()
+                    };
+                    f(w, ctx, &mut node.commands);
                 }
-                return Err(e);
+                Region::TypedDag(dag_nodes) => {
+                    if let Err(e) = run_typed_region(
+                        dag_nodes,
+                        &plan.dependencies,
+                        &plan.levels,
+                        &mut self.nodes,
+                        w,
+                        ctx,
+                        pool,
+                    ) {
+                        for n in &mut self.nodes {
+                            n.commands.0.clear();
+                        }
+                        return Err(e);
+                    }
+                }
             }
         }
-        // Respect explicit ordering even if the dependency was registered
-        // later. Each wave already uses stable system and page order.
+        // Respect deterministic wave & registration ordering when applying deferred commands.
         for &index in waves.iter().flatten() {
             self.commands.0.append(&mut self.nodes[index].commands.0);
         }
@@ -80,218 +140,388 @@ impl Schedule {
     }
 }
 
-fn run_wave(
-    wave: &[usize],
+fn run_typed_region(
+    dag_nodes: &[usize],
+    dependencies: &Dependencies,
+    levels: &[usize],
     nodes: &mut [Node],
     w: &mut World,
     ctx: SystemContext,
     pool: Option<&WorkerPool>,
 ) -> anyhow::Result<()> {
-    let mut jobs = Vec::with_capacity(wave.len());
-    for (i, n) in nodes.iter_mut().enumerate() {
-        if wave.get(jobs.len()) != Some(&i) {
-            continue;
-        }
-        let Callback::Typed(access, kernel) = &n.callback else {
+    if dag_nodes.is_empty() {
+        return Ok(());
+    }
+
+    // Validate resources and compute level-aligned change ticks before borrowing storage.
+    let min_level = dag_nodes
+        .iter()
+        .map(|&idx| levels[idx])
+        .min()
+        .unwrap_or(0);
+    let max_level = dag_nodes
+        .iter()
+        .map(|&idx| levels[idx])
+        .max()
+        .unwrap_or(min_level);
+
+    for &idx in dag_nodes {
+        let Callback::Typed(access, _) = &nodes[idx].callback else {
             unreachable!()
         };
         for &key in access.res_reads.iter().chain(&access.res_writes) {
             anyhow::ensure!(
                 w.resources.contains_key(&key),
-                "missing ECS resource for system {i}"
+                "missing ECS resource for system {idx}"
             );
+        }
+    }
+
+    let base_tick = w.components.changes.advance();
+    for _ in min_level..max_level {
+        w.components.changes.advance();
+    }
+
+    // Pre-split mutable borrows of the participating `Node`s in `dag_nodes` topological order.
+    let mut node_pos = HashMap::with_capacity(dag_nodes.len());
+    for (pos, &idx) in dag_nodes.iter().enumerate() {
+        node_pos.insert(idx, pos);
+    }
+    let mut node_slots: Vec<Option<NodeSlice<'_>>> = (0..dag_nodes.len()).map(|_| None).collect();
+    let mut touched_archs = vec![false; w.components.tables.len()];
+
+    for (i, n) in nodes.iter_mut().enumerate() {
+        let Some(&pos) = node_pos.get(&i) else {
+            continue;
+        };
+        let Callback::Typed(access, kernel) = &n.callback else {
+            unreachable!()
+        };
+        for &key in &access.writes {
+            w.components.changes.write(key);
+        }
+        let tables = access.tables(&w.components);
+        for &arch_idx in tables.iter() {
+            touched_archs[arch_idx] = true;
         }
         let domain = n.domain();
         let last_run_tick = n.last_run_tick;
-        jobs.push(Job {
+        let name = n.name.unwrap_or("ecs_system");
+        node_slots[pos] = Some(NodeSlice {
             node_idx: i,
+            name,
+            level: levels[i],
+            slot_bit: 1u64 << (pos % 64),
             access,
             kernel,
-            commands: &mut n.commands,
+            tables,
             domain,
             last_run_tick,
-            tables: access.tables(&w.components),
-            batches: vec![],
+            commands: &mut n.commands,
         });
     }
 
-    let tick = w.components.changes.advance();
-    for job in &jobs {
-        for &key in &job.access.writes {
-            w.components.changes.write(key);
-        }
-    }
+    let slices: Vec<NodeSlice<'_>> = node_slots
+        .into_iter()
+        .map(|s| s.expect("every dag node must be bound"))
+        .collect();
 
-    // Singleton jobs (pure Resource / SparseSet systems with no component columns).
-    for job in &mut jobs {
-        if job.access.is_singleton_only() {
-            job.batches.push(PageView {
-                last_run_tick: job.last_run_tick,
-                ..Default::default()
-            });
-        }
-    }
-
-    // Columnar per-page disjoint borrows across matching archetypes.
-    let mut matching = vec![false; jobs.len()];
+    // Snapshot raw disjoint pointers to component columns and resources BEFORE entering
+    // concurrent execution so concurrent nodes never alias `&mut Vec` / `&mut HashMap` containers.
+    let mut pages = Vec::new();
     for (arch_idx, archetype) in w.components.tables.iter_mut().enumerate() {
-        if !jobs
-            .iter()
-            .any(|job| job.tables.binary_search(&arch_idx).is_ok())
-        {
+        if !touched_archs[arch_idx] {
             continue;
         }
         for table in archetype.live_pages_mut() {
-            let mut any_match = false;
-            for (job, hit) in jobs.iter_mut().zip(&mut matching) {
-                let mut ok = job.tables.binary_search(&arch_idx).is_ok()
-                    && job.domain.is_none_or(|d| table.active.get(d).any());
-                if ok && (!job.access.changed.is_empty() || !job.access.added.is_empty()) {
-                    let since = job.last_run_tick;
-                    ok = job
-                        .access
-                        .changed
-                        .iter()
-                        .all(|&ty| table.cols.get(ty).is_some_and(|col| col.last > since))
-                        && job
-                            .access
-                            .added
-                            .iter()
-                            .all(|&ty| table.cols.get(ty).is_some_and(|col| col.last > since));
-                }
-                *hit = ok;
-                if *hit {
-                    any_match = true;
-                    job.batches.push(PageView {
-                        ids: &table.ids,
-                        active: job.domain.map(|d| table.active.get(d)),
-                        contention: Some(&table.contention_mask),
-                        fragments: Some(&table.fragments),
-                        last_run_tick: job.last_run_tick,
-                        ..Default::default()
-                    });
-                }
+            let cols = table
+                .cols
+                .iter_mut()
+                .map(|(ty, col)| (ty, SyncPtr(col as *mut Packed)))
+                .collect();
+            pages.push(PageStorage {
+                arch_idx,
+                ids: &table.ids,
+                active: &table.active,
+                contention: &table.contention_mask,
+                fragments: &table.fragments,
+                cols,
+            });
+        }
+    }
+    let resources: HashMap<TypeId, SyncPtr<ResourceSlot>> = w
+        .resources
+        .iter_mut()
+        .map(|(&ty, slot)| (ty, SyncPtr(slot as *mut ResourceSlot)))
+        .collect();
+    let sparse: HashMap<TypeId, &dyn TypeErasedSparse> = w
+        .sparse
+        .sets
+        .iter()
+        .map(|(&ty, s)| (ty, &**s))
+        .collect();
+
+    let storage = RegionStorage {
+        pages,
+        resources,
+        sparse,
+    };
+    let executed_ticks: Vec<(usize, u64)> = slices
+        .iter()
+        .map(|s| (s.node_idx, base_tick + (s.level - min_level) as u64))
+        .collect();
+
+    if let Some(pool) = pool
+        && slices.len() > 1
+        && pool.total_slots() > 1
+    {
+        // True wave-free counter-driven DAG execution: each system dispatches immediately when
+        // its own data-hazard/explicit prerequisites complete, without global inter-wave barriers.
+        let mut dag_ids: Vec<JobNodeId> = Vec::with_capacity(slices.len());
+        let storage_ref = &storage;
+        pool.scoped_dag(|dag| {
+            for slice in slices {
+                let dep_ids: Vec<JobNodeId> = dependencies
+                    .predecessors(slice.node_idx)
+                    .iter()
+                    .filter_map(|pred| node_pos.get(pred).map(|&p| dag_ids[p]))
+                    .collect();
+                let node_tick = base_tick + (slice.level - min_level) as u64;
+                let id = dag.add_after(slice.name, JobPriority::High, &dep_ids, move |_| {
+                    // SAFETY: `Schedule::compile` adds a directed dependency edge for every
+                    // read-write or write-write conflict on Component, Resource, or SparseSet,
+                    // and `ScopedJobGraph` establishes AcqRel happens-before synchronization
+                    // across every edge before dispatching successors.
+                    unsafe {
+                        execute_node_disjoint(storage_ref, slice, node_tick, ctx, Some(pool));
+                    }
+                });
+                dag_ids.push(id);
             }
-            if !any_match {
+        })?;
+    } else {
+        for slice in slices {
+            let node_tick = base_tick + (slice.level - min_level) as u64;
+            // SAFETY: Executing sequentially in topological order guarantees exclusive access.
+            unsafe {
+                execute_node_disjoint(&storage, slice, node_tick, ctx, pool);
+            }
+        }
+    }
+
+    for (node_idx, node_tick) in executed_ticks {
+        nodes[node_idx].last_run_tick = node_tick;
+    }
+    Ok(())
+}
+
+/// # Safety
+/// Caller must ensure no concurrently running node reads or writes any `TypeId` written by
+/// `slice.access`, nor writes any `TypeId` read by `slice.access`.
+unsafe fn execute_node_disjoint(
+    storage: &RegionStorage<'_>,
+    slice: NodeSlice<'_>,
+    tick: u64,
+    ctx: SystemContext,
+    pool: Option<&WorkerPool>,
+) {
+    let mut batches: Vec<PageView<'_>> = Vec::new();
+    let access = slice.access;
+
+    if access.is_singleton_only() {
+        batches.push(PageView {
+            last_run_tick: slice.last_run_tick,
+            ..Default::default()
+        });
+    } else {
+        for page in &storage.pages {
+            if slice.tables.binary_search(&page.arch_idx).is_err() {
                 continue;
             }
-            for (ty, col) in table.cols.iter_mut() {
-                // `compile()` guarantees at most one job in the wave writes `ty`.
-                if let Some(writer_idx) = jobs.iter().position(|j| j.access.writes.contains(&ty)) {
-                    if matching[writer_idx] {
-                        if let Some(domain) = jobs[writer_idx].domain {
-                            col.write_active(tick, table.active.get(domain));
-                        } else {
-                            col.write_all(tick);
-                        }
-                        let batch = jobs[writer_idx].batches.last_mut().unwrap();
-                        batch.ticks.push((ty, col.ticks.as_slice()));
-                        batch.writes.push((ty, &mut *col.data));
-                    }
-                } else {
-                    for (job, &hit) in jobs.iter_mut().zip(&matching) {
-                        if hit && job.access.reads.contains(&ty) {
-                            let batch = job.batches.last_mut().unwrap();
-                            batch.ticks.push((ty, col.ticks.as_slice()));
-                            batch.reads.push((ty, &*col.data));
-                        }
-                    }
+            if let Some(d) = slice.domain
+                && !page.active.get(d).any()
+            {
+                continue;
+            }
+            if !access.changed.is_empty() || !access.added.is_empty() {
+                let since = slice.last_run_tick;
+                let changed_ok = access.changed.iter().all(|&ty| {
+                    page.cols
+                        .iter()
+                        .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
+                        .is_some_and(|ptr| unsafe { (*ptr.0).last > since })
+                });
+                if !changed_ok {
+                    continue;
+                }
+                let added_ok = access.added.iter().all(|&ty| {
+                    page.cols
+                        .iter()
+                        .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
+                        .is_some_and(|ptr| unsafe { (*ptr.0).last > since })
+                });
+                if !added_ok {
+                    continue;
                 }
             }
+
+            let mut view = PageView {
+                ids: page.ids,
+                active: slice.domain.map(|d| page.active.get(d)),
+                contention: Some(page.contention),
+                fragments: Some(page.fragments),
+                last_run_tick: slice.last_run_tick,
+                ..Default::default()
+            };
+
+            for &(ty, ptr) in &page.cols {
+                if access.writes.contains(&ty) {
+                    let col: &mut Packed = unsafe { &mut *ptr.0 };
+                    if let Some(domain) = slice.domain {
+                        col.write_active(tick, page.active.get(domain));
+                    } else {
+                        col.write_all(tick);
+                    }
+                    view.ticks.push((ty, col.ticks.as_slice()));
+                    view.writes.push((ty, &mut *col.data));
+                } else if access.reads.contains(&ty) {
+                    let col: &Packed = unsafe { &*ptr.0 };
+                    view.ticks.push((ty, col.ticks.as_slice()));
+                    view.reads.push((ty, &*col.data));
+                }
+            }
+            batches.push(view);
         }
     }
 
-    // Bind Resources (mutable singleton or shared read across all matching batches),
-    // stamping `slot.ticks.changed = tick` on mutable resource accesses.
-    for (&ty, slot) in w.resources.iter_mut() {
-        if let Some(job) = jobs.iter_mut().find(|j| j.access.res_writes.contains(&ty)) {
+    // Bind Resources (mutable singleton or shared read across all matching batches).
+    for &ty in &access.res_writes {
+        if let Some(&ptr) = storage.resources.get(&ty) {
+            let slot: &mut ResourceSlot = unsafe { &mut *ptr.0 };
             slot.ticks.changed = tick;
-            if let Some(batch) = job.batches.first_mut() {
+            if let Some(batch) = batches.first_mut() {
                 batch.res_writes.push((ty, &mut *slot.value));
             }
-        } else {
-            for job in jobs.iter_mut().filter(|j| j.access.res_reads.contains(&ty)) {
-                for b in &mut job.batches {
-                    b.res_reads.push((ty, &*slot.value));
-                }
+        }
+    }
+    for &ty in &access.res_reads {
+        if let Some(&ptr) = storage.resources.get(&ty) {
+            let slot: &ResourceSlot = unsafe { &*ptr.0 };
+            for batch in &mut batches {
+                batch.res_reads.push((ty, &*slot.value));
+            }
+        }
+    }
+    for &ty in &access.sparse_reads {
+        if let Some(&s) = storage.sparse.get(&ty) {
+            for batch in &mut batches {
+                batch.sparse_reads.push((ty, s));
             }
         }
     }
 
-    // Bind SparseSets (shared read across all matching batches).
-    for (&ty, s) in &w.sparse.sets {
-        for job in jobs
-            .iter_mut()
-            .filter(|j| j.access.sparse_reads.contains(&ty))
-        {
-            for b in &mut job.batches {
-                b.sparse_reads.push((ty, &**s));
-            }
-        }
-    }
-
-    // Every page is a disjoint borrow, including pages of one large system.
-    // Merge command buffers in original system/page order regardless of work stealing.
-    let count: usize = jobs.iter().map(|j| j.batches.len()).sum();
-    let total_rows: usize = jobs
-        .iter()
-        .flat_map(|j| &j.batches)
-        .map(|b| b.ids.len())
-        .sum();
-
-    let executed_nodes: Vec<usize> = jobs.iter().map(|j| j.node_idx).collect();
+    let count = batches.len();
+    let total_rows: usize = batches.iter().map(|b| b.ids.len()).sum();
+    let kernel = slice.kernel;
+    let slot_bit = slice.slot_bit;
 
     if let Some(pool) = pool
         && count > 1
         && total_rows >= 256
     {
-        let mut work = Vec::with_capacity(count);
-        for (i, job) in jobs.iter_mut().enumerate() {
-            let slot_bit = 1u64 << (i % 64);
-            for batch in job.batches.drain(..) {
-                work.push((i, slot_bit, job.kernel, batch, Commands::default()));
-            }
-        }
+        let mut work: Vec<_> = batches
+            .into_iter()
+            .map(|batch| (batch, Commands::default()))
+            .collect();
         let grain = count.div_ceil(pool.total_slots() * 4).max(1);
-        pool.count_chunks_mut_with_priority(
-            engine_jobs::JobPriority::High,
-            &mut work,
-            grain,
-            |tasks| {
-                for (_, slot_bit, kernel, batch, commands) in tasks {
-                    let page = std::mem::take(batch);
-                    let mask = page.contention;
-                    if let Some(m) = mask {
-                        m.fetch_or(*slot_bit, Ordering::Relaxed);
-                    }
-                    kernel(page, ctx, commands);
-                    if let Some(m) = mask {
-                        m.fetch_and(!*slot_bit, Ordering::Relaxed);
-                    }
-                }
-                0
-            },
-        );
-        for (i, _, _, _, mut cmd) in work {
-            jobs[i].commands.0.append(&mut cmd.0);
-        }
-    } else {
-        for (i, job) in jobs.into_iter().enumerate() {
-            let slot_bit = 1u64 << (i % 64);
-            for batch in job.batches {
-                let mask = batch.contention;
+        pool.count_chunks_mut_with_priority(JobPriority::High, &mut work, grain, |tasks| {
+            for (batch, commands) in tasks {
+                let page = std::mem::take(batch);
+                let mask = page.contention;
                 if let Some(m) = mask {
                     m.fetch_or(slot_bit, Ordering::Relaxed);
                 }
-                (job.kernel)(batch, ctx, job.commands);
+                kernel(page, ctx, commands);
                 if let Some(m) = mask {
                     m.fetch_and(!slot_bit, Ordering::Relaxed);
                 }
             }
+            0
+        });
+        for (_, mut cmd) in work {
+            slice.commands.0.append(&mut cmd.0);
+        }
+    } else {
+        for batch in batches {
+            let mask = batch.contention;
+            if let Some(m) = mask {
+                m.fetch_or(slot_bit, Ordering::Relaxed);
+            }
+            kernel(batch, ctx, slice.commands);
+            if let Some(m) = mask {
+                m.fetch_and(!slot_bit, Ordering::Relaxed);
+            }
         }
     }
-    for node_idx in executed_nodes {
-        nodes[node_idx].last_run_tick = tick;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EntitySpawnDesc;
+    use engine_core::time::{EngineClock, FrameInput};
+    use glam::DVec3;
+    use std::sync::atomic::AtomicBool;
+
+    /// Proves that `Schedule::run_phase` executes wave-free via `ScopedJobGraph`:
+    /// Chain 1 (`A -> B` on `u32`) and Chain 2 (`C -> D` on `u64`) have NO hazard between them.
+    /// `A` blocks until `D` (at level 1!) finishes; a wave-barrier executor would deadlock!
+    #[test]
+    fn typed_schedule_executes_wave_free_across_disjoint_chains() -> anyhow::Result<()> {
+        let mut world = World::new(Default::default(), 2)?;
+        let e = world.spawn(EntitySpawnDesc::default())?;
+        world.insert_component(e, 1u32);
+        world.insert_component(e, 10u64);
+
+        let d_done = Arc::new(AtomicBool::new(false));
+        let d_done_a = Arc::clone(&d_done);
+        let d_done_d = Arc::clone(&d_done);
+
+        let mut sched = Schedule::default();
+        let a = sched.add_write::<u32>(move |_, v, _, _| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !d_done_a.load(Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "deadlock: D (level 1) waited on A (level 0) — wave barrier still active!"
+                );
+                std::thread::yield_now();
+            }
+            *v += 1;
+        });
+        let b = sched.add_write::<u32>(|_, v, _, _| *v *= 10);
+        let c = sched.add_write::<u64>(|_, v, _, _| *v += 5);
+        let d = sched.add_write::<u64>(move |_, v, _, _| {
+            *v *= 2;
+            d_done_d.store(true, Ordering::Release);
+        });
+        for id in [a, b, c, d] {
+            sched.set_active_only(id, false);
+        }
+        sched.after(b, a);
+        sched.after(d, c);
+
+        let mut clock = EngineClock::default();
+        let ctx = SystemContext {
+            time: clock.advance(FrameInput::WARMUP),
+            step_id: None,
+            simulation_origin: DVec3::ZERO,
+        };
+        let pool = WorkerPool::new("ecs-wave-free-test", 4);
+        sched.run_parallel(&mut world, ctx, &pool)?;
+
+        assert_eq!(world.component::<u32>(e), Some(&20));
+        assert_eq!(world.component::<u64>(e), Some(&30));
+        Ok(())
     }
-    Ok(())
 }

@@ -254,28 +254,48 @@ impl WorldSystemGraph {
         let slots = workers.total_slots();
         let parallel = cost.dispatch(slots);
         let start = Instant::now();
-        let record = |node: &mut Node| {
-            let Task::Scene(job) = &mut node.task else {
-                unreachable!()
-            };
-            let start = Instant::now();
-            let _span = workers
-                .trace
-                .frame(ctx.time.frame_id)
-                .span("World", job.name);
-            job.record(world, ctx);
-            node.elapsed = start.elapsed().as_secs_f32() * 1000.;
-        };
+        let trace = workers.trace.clone();
         if parallel {
-            workers.for_each_selected_mut_with_priority(
-                engine_jobs::JobPriority::High,
-                self.graph.tasks_mut(),
-                batch,
-                record,
-            );
+            // Dispatch scene jobs onto the counter-driven `ScopedJobGraph` so independent
+            // jobs steal work seamlessly without an extra wrapper array allocation.
+            let tasks = self.graph.tasks_mut();
+            let mut selected: Vec<&mut Node> = Vec::with_capacity(batch.len());
+            let mut iter = batch.iter().copied().peekable();
+            for (idx, node) in tasks.iter_mut().enumerate() {
+                if iter.peek() == Some(&idx) {
+                    iter.next();
+                    selected.push(node);
+                }
+            }
+            let world_ref: &World = &*world;
+            workers.scoped_dag(|dag| {
+                for node in selected {
+                    let Task::Scene(job) = &node.task else {
+                        unreachable!()
+                    };
+                    let job_name = job.name;
+                    let tr = trace.clone();
+                    dag.add(job_name, engine_jobs::JobPriority::High, move |_| {
+                        let Task::Scene(job) = &mut node.task else {
+                            unreachable!()
+                        };
+                        let t0 = Instant::now();
+                        let _span = tr.frame(ctx.time.frame_id).span("World", job.name);
+                        job.record(world_ref, ctx);
+                        node.elapsed = t0.elapsed().as_secs_f32() * 1000.;
+                    });
+                }
+            })?;
         } else {
             for &i in batch {
-                record(self.graph.task_mut(i));
+                let node = self.graph.task_mut(i);
+                let Task::Scene(job) = &mut node.task else {
+                    unreachable!()
+                };
+                let t0 = Instant::now();
+                let _span = trace.frame(ctx.time.frame_id).span("World", job.name);
+                job.record(world, ctx);
+                node.elapsed = t0.elapsed().as_secs_f32() * 1000.;
             }
         }
         cost.observe(

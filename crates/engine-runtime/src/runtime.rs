@@ -63,8 +63,10 @@ pub struct EngineRuntime {
     pub synchronous_streaming: bool,
     pub assets: Arc<AssetRegistry>,
     pub io: engine_jobs::io::IoPool,
+    /// Single unified engine-wide work-stealing DAG `WorkerPool` shared across Game Thread
+    /// (ECS/UAF/Mover/Streaming) and Render Thread (parallel Vulkan Secondary Command Buffer
+    /// recording & ray scene jobs), eliminating dual-pool thread oversubscription on 8-core CPUs.
     pub workers: Arc<WorkerPool>,
-    pub render_workers: Arc<WorkerPool>,
     pub physics_thread: PhysicsThread,
     pub render_thread: RenderThread,
     pub render_config: RenderConfig,
@@ -218,32 +220,22 @@ impl EngineRuntime {
     ) -> Result<Self> {
         cfg.render.reconstruction = reconstruction.request;
         let assets = AssetRegistry::new();
-        // Dedicated Game WorkerPool & Render WorkerPool isolate per-worker Vulkan CommandPools
-        // when GT(N+1) overlaps RT(N) command recording. Only pin disjoint physical cores when
-        // the host has enough cores to host both pools + main/RHI/physics threads without overlap;
-        // on smaller CPUs leave placement to the OS scheduler so pools never fight over pinned cores.
-        let render_threads = cfg.worker_threads.clamp(2, 6);
+        // Single unified `WorkerPool` shared by GT & RT: `WorkerCommandPools` allocates
+        // `workers.total_slots()` pools (`0..worker_count` per pool thread + calling-thread slot),
+        // and each worker executes at most one task at a time so Vulkan pool ownership remains
+        // strictly 1:1 lock-free while eliminating dual-pool thread oversubscription.
         let avail_cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(8);
-        let (game_affinity, render_affinity) =
-            if avail_cores >= (cfg.worker_threads + render_threads + 4) * 2 {
-                (
-                    CoreAffinityPolicy::SpreadPhysical(2),
-                    CoreAffinityPolicy::SpreadPhysical(2 + cfg.worker_threads),
-                )
-            } else {
-                (CoreAffinityPolicy::None, CoreAffinityPolicy::None)
-            };
+        let affinity = if avail_cores >= (cfg.worker_threads + 2) * 2 {
+            CoreAffinityPolicy::SpreadPhysical(2)
+        } else {
+            CoreAffinityPolicy::None
+        };
         let workers = Arc::new(WorkerPool::from_config(
-            PoolConfig::new("engine-game-worker", cfg.worker_threads)
+            PoolConfig::new("engine-worker", cfg.worker_threads)
                 .with_trace(cfg.trace.clone())
-                .with_affinity(game_affinity),
-        ));
-        let render_workers = Arc::new(WorkerPool::from_config(
-            PoolConfig::new("engine-render-worker", render_threads)
-                .with_trace(cfg.trace.clone())
-                .with_affinity(render_affinity),
+                .with_affinity(affinity),
         ));
         cfg.simulation.validate()?;
         let io = engine_jobs::io::IoPool::new(cfg.streaming.io_workers, cfg.trace.clone())?;
@@ -261,7 +253,7 @@ impl EngineRuntime {
         let render_thread = RenderThread::spawn(
             Arc::clone(&device),
             Arc::clone(&assets),
-            Arc::clone(&render_workers),
+            Arc::clone(&workers),
             &cfg,
             swapchain,
             io.clone(),
@@ -278,7 +270,6 @@ impl EngineRuntime {
             synchronous_streaming: false,
             assets,
             workers,
-            render_workers,
             physics_thread,
             render_thread,
             reconstruction,

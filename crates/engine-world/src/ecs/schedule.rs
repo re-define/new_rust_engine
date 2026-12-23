@@ -88,8 +88,15 @@ impl Node {
 }
 
 type Waves = Vec<Vec<usize>>;
+pub(super) enum Region {
+    Exclusive(usize),
+    /// Maximal contiguous subgraph of `Callback::Typed` systems between Exclusive fences,
+    /// in topological order. Executes wave-free via counter-driven `ScopedJobGraph`.
+    TypedDag(Vec<usize>),
+}
 struct Plan {
     phases: [Waves; Phase::ALL.len()],
+    regions: [Vec<Region>; Phase::ALL.len()],
     dependencies: Dependencies,
     levels: Vec<usize>,
 }
@@ -200,6 +207,7 @@ impl Schedule {
         })?;
         let levels = deps.levels(&order);
         let mut phases: [Waves; Phase::ALL.len()] = Default::default();
+        let mut regions: [Vec<Region>; Phase::ALL.len()] = Default::default();
         for (i, node) in nodes.iter().enumerate() {
             let waves = &mut phases[node.phase as usize];
             if levels[i] >= waves.len() {
@@ -207,8 +215,19 @@ impl Schedule {
             }
             waves[levels[i]].push(i);
         }
+        for &i in &order {
+            let phase_regions = &mut regions[nodes[i].phase as usize];
+            if matches!(nodes[i].callback, Callback::Exclusive(_)) {
+                phase_regions.push(Region::Exclusive(i));
+            } else if let Some(Region::TypedDag(dag_nodes)) = phase_regions.last_mut() {
+                dag_nodes.push(i);
+            } else {
+                phase_regions.push(Region::TypedDag(vec![i]));
+            }
+        }
         Ok(Plan {
             phases,
+            regions,
             dependencies: deps,
             levels,
         })
