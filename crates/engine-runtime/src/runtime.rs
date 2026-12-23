@@ -27,7 +27,7 @@ use engine_assets::{
 };
 use engine_core::time::{EngineClock, FrameInput, FrameTime, TimeMode};
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
-use engine_jobs::WorkerPool;
+use engine_jobs::{CoreAffinityPolicy, PoolConfig, WorkerPool};
 use engine_mover::{MoverComponent, TrajectoryPrediction};
 use engine_physics::{
     PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsThread, QueryView,
@@ -218,17 +218,32 @@ impl EngineRuntime {
     ) -> Result<Self> {
         cfg.render.reconstruction = reconstruction.request;
         let assets = AssetRegistry::new();
-        // Dedicated Game WorkerPool & Render WorkerPool eliminate cross-stealing onto Vulkan CommandPools
-        // when GT(N+1) UAF evaluation overlaps concurrently with RT(N) Secondary Command Buffer recording!
-        let workers = Arc::new(WorkerPool::with_trace(
-            "engine-game-worker",
-            cfg.worker_threads,
-            cfg.trace.clone(),
+        // Dedicated Game WorkerPool & Render WorkerPool isolate per-worker Vulkan CommandPools
+        // when GT(N+1) overlaps RT(N) command recording. Only pin disjoint physical cores when
+        // the host has enough cores to host both pools + main/RHI/physics threads without overlap;
+        // on smaller CPUs leave placement to the OS scheduler so pools never fight over pinned cores.
+        let render_threads = cfg.worker_threads.clamp(2, 6);
+        let avail_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8);
+        let (game_affinity, render_affinity) =
+            if avail_cores >= (cfg.worker_threads + render_threads + 4) * 2 {
+                (
+                    CoreAffinityPolicy::SpreadPhysical(2),
+                    CoreAffinityPolicy::SpreadPhysical(2 + cfg.worker_threads),
+                )
+            } else {
+                (CoreAffinityPolicy::None, CoreAffinityPolicy::None)
+            };
+        let workers = Arc::new(WorkerPool::from_config(
+            PoolConfig::new("engine-game-worker", cfg.worker_threads)
+                .with_trace(cfg.trace.clone())
+                .with_affinity(game_affinity),
         ));
-        let render_workers = Arc::new(WorkerPool::with_trace(
-            "engine-render-worker",
-            cfg.worker_threads.clamp(2, 6),
-            cfg.trace.clone(),
+        let render_workers = Arc::new(WorkerPool::from_config(
+            PoolConfig::new("engine-render-worker", render_threads)
+                .with_trace(cfg.trace.clone())
+                .with_affinity(render_affinity),
         ));
         cfg.simulation.validate()?;
         let io = engine_jobs::io::IoPool::new(cfg.streaming.io_workers, cfg.trace.clone())?;

@@ -267,7 +267,12 @@ impl WorldSystemGraph {
             node.elapsed = start.elapsed().as_secs_f32() * 1000.;
         };
         if parallel {
-            workers.for_each_selected_mut(self.graph.tasks_mut(), batch, record);
+            workers.for_each_selected_mut_with_priority(
+                engine_jobs::JobPriority::High,
+                self.graph.tasks_mut(),
+                batch,
+                record,
+            );
         } else {
             for &i in batch {
                 record(self.graph.task_mut(i));

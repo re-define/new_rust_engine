@@ -24,6 +24,10 @@ pub use simulation::{
 pub use engine_core::system_graph::SystemSpec;
 pub use engine_core::time::{FrameInput, FrameTime, TimeMode};
 pub use engine_core::trace::Trace;
+pub use engine_jobs::{
+    CoreAffinityPolicy, JobDep, JobHandle, JobPriority, PoolConfig, PoolStats, ScopedJobGraph,
+    WorkerPool,
+};
 pub use engine_render_core::{
     CloudMode, FogMode, MemoryPressure, ParticleMode, PcgMode, RenderMemoryStats,
 };

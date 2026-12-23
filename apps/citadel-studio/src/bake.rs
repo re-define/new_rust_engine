@@ -93,10 +93,15 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
             println!("MegaGeometry  {joint_parts} joint-local templates");
         }
         let results: Vec<_> = (0..work.len()).map(|_| OnceLock::new()).collect();
-        engine.workers.parallel_for(work.len(), 1, |idx, _| {
-            let (ref mesh, allow_vox) = work[idx];
-            results[idx].get_or_init(|| bake_mesh(mesh, allow_vox, &baked_dir));
-        });
+        engine.workers.parallel_for_with_priority(
+            engine_runtime::JobPriority::Background,
+            work.len(),
+            1,
+            |idx, _| {
+                let (ref mesh, allow_vox) = work[idx];
+                results[idx].get_or_init(|| bake_mesh(mesh, allow_vox, &baked_dir));
+            },
+        );
         let (mut sb, mut sh, mut sf, mut srp, mut ssp) = (0, 0, 0, 0, 0);
         for result in results {
             let cost = result.into_inner().context("missing worker result")??;

@@ -68,18 +68,22 @@ impl PipelineRegistry {
         order.sort_unstable_by_key(|&i| std::cmp::Reverse(programs[i].1.len()));
         let (first, pending) = order.split_at(workers.total_slots().min(order.len()));
         let next = AtomicUsize::new(0);
-        let groups = workers.try_map_chunks(first, |initial, _| -> Result<_> {
-            let mut pool = self.make_pool(None);
-            let mut handles = Vec::new();
-            let more = std::iter::from_fn(|| pending.get(next.fetch_add(1, Ordering::Relaxed)));
-            for &i in initial.iter().chain(more) {
-                let (name, code) = programs[i];
-                let _span = self.device.trace.startup().span("ComputePipeline", name);
-                let handle = pool.compute(code).with_context(|| name)?;
-                handles.push((i, handle));
-            }
-            Ok((pool, handles))
-        })?;
+        let groups = workers.try_map_chunks_with_priority(
+            engine_jobs::JobPriority::Normal,
+            first,
+            |initial, _| -> Result<_> {
+                let mut pool = self.make_pool(None);
+                let mut handles = Vec::new();
+                let more = std::iter::from_fn(|| pending.get(next.fetch_add(1, Ordering::Relaxed)));
+                for &i in initial.iter().chain(more) {
+                    let (name, code) = programs[i];
+                    let _span = self.device.trace.startup().span("ComputePipeline", name);
+                    let handle = pool.compute(code).with_context(|| name)?;
+                    handles.push((i, handle));
+                }
+                Ok((pool, handles))
+            },
+        )?;
         let mut pipelines = vec![PipelineHandle::null(); programs.len()];
         let mut guard = self.owners.lock().unwrap();
         for (pool, handles) in groups {

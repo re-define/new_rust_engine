@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-rayon.workspace = true
-engine-core.workspace = true
 anyhow.workspace = true
+core_affinity.workspace = true
 crossbeam-channel.workspace = true
+crossbeam-deque.workspace = true
+engine-core.workspace = true
+parking_lot.workspace = true

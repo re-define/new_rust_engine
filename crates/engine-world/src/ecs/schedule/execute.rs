@@ -253,20 +253,25 @@ fn run_wave(
             }
         }
         let grain = count.div_ceil(pool.total_slots() * 4).max(1);
-        pool.count_chunks_mut(&mut work, grain, |tasks| {
-            for (_, slot_bit, kernel, batch, commands) in tasks {
-                let page = std::mem::take(batch);
-                let mask = page.contention;
-                if let Some(m) = mask {
-                    m.fetch_or(*slot_bit, Ordering::Relaxed);
+        pool.count_chunks_mut_with_priority(
+            engine_jobs::JobPriority::High,
+            &mut work,
+            grain,
+            |tasks| {
+                for (_, slot_bit, kernel, batch, commands) in tasks {
+                    let page = std::mem::take(batch);
+                    let mask = page.contention;
+                    if let Some(m) = mask {
+                        m.fetch_or(*slot_bit, Ordering::Relaxed);
+                    }
+                    kernel(page, ctx, commands);
+                    if let Some(m) = mask {
+                        m.fetch_and(!*slot_bit, Ordering::Relaxed);
+                    }
                 }
-                kernel(page, ctx, commands);
-                if let Some(m) = mask {
-                    m.fetch_and(!*slot_bit, Ordering::Relaxed);
-                }
-            }
-            0
-        });
+                0
+            },
+        );
         for (i, _, _, _, mut cmd) in work {
             jobs[i].commands.0.append(&mut cmd.0);
         }

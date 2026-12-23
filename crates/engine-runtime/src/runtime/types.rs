@@ -257,7 +257,12 @@ impl NpcMoverSystem {
                 .len()
                 .div_ceil(workers.total_slots() * 2)
                 .max(16);
-            workers.count_chunks_mut(&mut parallel_jobs, grain, run_refs);
+            workers.count_chunks_mut_with_priority(
+                engine_jobs::JobPriority::High,
+                &mut parallel_jobs,
+                grain,
+                run_refs,
+            );
         } else {
             run_refs(&mut parallel_jobs);
         }

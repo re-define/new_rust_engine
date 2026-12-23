@@ -3,10 +3,11 @@
 use anyhow::{Result, anyhow, ensure};
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use engine_core::trace::{Trace, TraceFrame};
+use parking_lot::{Condvar, Mutex};
 use std::{
     cmp::Reverse,
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -89,7 +90,7 @@ impl IoPool {
             max_bytes,
             stats: Mutex::default(),
         });
-        let mut lanes = self.0.lanes.lock().unwrap();
+        let mut lanes = self.0.lanes.lock();
         lanes.retain(|q| q.strong_count() != 0);
         lanes.push(Arc::downgrade(&quota));
         IoLane {
@@ -102,11 +103,10 @@ impl IoPool {
         self.0
             .lanes
             .lock()
-            .unwrap()
             .iter()
             .filter_map(|q| {
                 let q = q.upgrade()?;
-                let stats = *q.stats.lock().unwrap();
+                let stats = *q.stats.lock();
                 Some((q.name, stats))
             })
             .collect()
@@ -115,14 +115,14 @@ impl IoPool {
 impl Drop for Owner {
     fn drop(&mut self) {
         let abandoned = {
-            let mut q = self.shared.queue.lock().unwrap();
+            let mut q = self.shared.queue.lock();
             q.stopped = true;
             std::mem::take(&mut q.jobs)
         };
         self.shared.wake.notify_all();
         for job in abandoned {
             if job.permit.settle() {
-                job.permit.quota.stats.lock().unwrap().failed += 1;
+                job.permit.quota.stats.lock().failed += 1;
                 job.receipt.trace().mark("IO", "Shutdown", &[]);
             }
         }
@@ -166,7 +166,7 @@ impl Permit {
 }
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut stats = self.quota.stats.lock().unwrap();
+        let mut stats = self.quota.stats.lock();
         stats.outstanding -= 1;
         stats.reserved_bytes -= self.bytes;
     }
@@ -231,7 +231,6 @@ impl<T> IoTicket<T> {
             && let Some(job) = shared
                 .queue
                 .lock()
-                .unwrap()
                 .jobs
                 .iter_mut()
                 .find(|j| j.receipt.id == self.receipt.id)
@@ -249,10 +248,10 @@ impl<T> Drop for IoTicket<T> {
             self.receipt.trace().mark("IO", "Discard", &[]);
             return;
         }
-        self.permit.quota.stats.lock().unwrap().cancelled += 1;
+        self.permit.quota.stats.lock().cancelled += 1;
         self.receipt.trace().mark("IO", "Cancel", &[]);
         if let Some(shared) = self.shared.upgrade() {
-            let mut q = shared.queue.lock().unwrap();
+            let mut q = shared.queue.lock();
             if let Some(i) = q.jobs.iter().position(|j| j.receipt.id == self.receipt.id) {
                 let job = q.jobs.swap_remove(i);
                 drop(q);
@@ -264,7 +263,7 @@ impl<T> Drop for IoTicket<T> {
 
 impl IoLane {
     pub fn stats(&self) -> IoStats {
-        *self.quota.stats.lock().unwrap()
+        *self.quota.stats.lock()
     }
     /// Ok(None) is temporary backpressure. The caller retains demand and
     /// retries next tick. Requests that can never fit fail synchronously.
@@ -282,9 +281,9 @@ impl IoLane {
             self.quota.max_bytes
         );
         let shared = &self.pool.0.shared;
-        let mut q = shared.queue.lock().unwrap();
+        let mut q = shared.queue.lock();
         {
-            let mut stats = self.quota.stats.lock().unwrap();
+            let mut stats = self.quota.stats.lock();
             if q.jobs.len() >= 256
                 || stats.outstanding >= self.quota.max_requests
                 || req.estimated_bytes > self.quota.max_bytes - stats.reserved_bytes

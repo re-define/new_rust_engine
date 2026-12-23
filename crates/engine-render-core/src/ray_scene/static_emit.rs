@@ -198,62 +198,66 @@ pub(super) fn emit_static_pages(
         }
         debug_assert_eq!(rel_offset, static_row_total);
 
-        let stats = workers.try_map_mut(&mut work, |slice, _| -> Result<_> {
-            let mut written = 0usize;
-            let mut needs_coverage = false;
-            let mut fixed_opaque = true;
-            let mut wind_hits = 0u32;
-            let base_index = slice.base_index;
-            for job in slice.jobs {
-                let mask_hi = (2u32 | u32::from(job.surface.casts)) << 24;
-                let flags = if job.surface.material.cutout {
-                    GeometryInstanceFlags::FORCE_NO_OPAQUE.as_raw() << 24
-                } else {
-                    0
-                };
-                let page_coverage = job.surface.material.cutout && job.surface.casts;
-                let page_fixed_opaque =
-                    !job.surface.material.cutout && !job.surface.material.interpreted;
-                let use_page_wind = wind_base.filter(|_| job.has_active_wind);
-                let mat_slot = job.surface.material.slot;
-                let tint = job.surface.tint;
-                for row in &job.page.rows {
-                    if let Some(xform) = static_row_transform(row.model, job.delta) {
-                        let blas = if let Some(wb) = use_page_wind
-                            && row.wind_offset != u32::MAX
-                            && let Some(&pose) =
-                                wind_map.get(&(job.page.mesh, wb + row.wind_offset))
-                        {
-                            wind_hits += 1;
-                            pose
-                        } else {
-                            job.blas
-                        };
-                        needs_coverage |= page_coverage;
-                        fixed_opaque &= page_fixed_opaque;
-                        slice.tlas[written] = RayInstance {
-                            transform: xform,
-                            id_and_mask: (base_index + written as u32) | mask_hi,
-                            flags,
-                            blas: blas.address,
-                        };
-                        slice.rows[written] = surfaces::Binding {
-                            batch: blas.data,
-                            material: mat_slot,
-                            tint,
-                        };
-                        written += 1;
+        let stats = workers.try_map_mut_with_priority(
+            engine_jobs::JobPriority::High,
+            &mut work,
+            |slice, _| -> Result<_> {
+                let mut written = 0usize;
+                let mut needs_coverage = false;
+                let mut fixed_opaque = true;
+                let mut wind_hits = 0u32;
+                let base_index = slice.base_index;
+                for job in slice.jobs {
+                    let mask_hi = (2u32 | u32::from(job.surface.casts)) << 24;
+                    let flags = if job.surface.material.cutout {
+                        GeometryInstanceFlags::FORCE_NO_OPAQUE.as_raw() << 24
+                    } else {
+                        0
+                    };
+                    let page_coverage = job.surface.material.cutout && job.surface.casts;
+                    let page_fixed_opaque =
+                        !job.surface.material.cutout && !job.surface.material.interpreted;
+                    let use_page_wind = wind_base.filter(|_| job.has_active_wind);
+                    let mat_slot = job.surface.material.slot;
+                    let tint = job.surface.tint;
+                    for row in &job.page.rows {
+                        if let Some(xform) = static_row_transform(row.model, job.delta) {
+                            let blas = if let Some(wb) = use_page_wind
+                                && row.wind_offset != u32::MAX
+                                && let Some(&pose) =
+                                    wind_map.get(&(job.page.mesh, wb + row.wind_offset))
+                            {
+                                wind_hits += 1;
+                                pose
+                            } else {
+                                job.blas
+                            };
+                            needs_coverage |= page_coverage;
+                            fixed_opaque &= page_fixed_opaque;
+                            slice.tlas[written] = RayInstance {
+                                transform: xform,
+                                id_and_mask: (base_index + written as u32) | mask_hi,
+                                flags,
+                                blas: blas.address,
+                            };
+                            slice.rows[written] = surfaces::Binding {
+                                batch: blas.data,
+                                material: mat_slot,
+                                tint,
+                            };
+                            written += 1;
+                        }
                     }
                 }
-            }
-            Ok((
-                slice.start_rel,
-                written,
-                needs_coverage,
-                fixed_opaque,
-                wind_hits,
-            ))
-        })?;
+                Ok((
+                    slice.start_rel,
+                    written,
+                    needs_coverage,
+                    fixed_opaque,
+                    wind_hits,
+                ))
+            },
+        )?;
         let mut commit_info = Vec::with_capacity(stats.len());
         for (start_rel, written, cov, fixed, hits) in stats {
             *wind_hits_out += hits;

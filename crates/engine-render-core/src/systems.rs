@@ -706,10 +706,14 @@ fn parallel_record_compute_batches(
                 out.append(run);
                 return Ok(());
             }
-            let recorded = workers.try_map_chunks(run, |chunk, ctx| {
-                let sec = cmd_pools.acquire_secondary(ctx.worker_index, frame_slot)?;
-                engine_rhi_vulkan::record_parallel_secondary_slice(device, bindless, sec, chunk)
-            })?;
+            let recorded = workers.try_map_chunks_with_priority(
+                engine_jobs::JobPriority::High,
+                run,
+                |chunk, ctx| {
+                    let sec = cmd_pools.acquire_secondary(ctx.worker_index, frame_slot)?;
+                    engine_rhi_vulkan::record_parallel_secondary_slice(device, bindless, sec, chunk)
+                },
+            )?;
             let pass_count = run.len() as u32;
             let mut secondary_cmds = Vec::with_capacity(recorded.len());
             let mut bind_calls_saved = 0u32;

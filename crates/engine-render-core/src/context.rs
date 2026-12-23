@@ -289,14 +289,18 @@ impl<'a> RenderContext<'a> {
         pipeline: PipelineHandle,
         draw: impl Fn(&SecondaryRecorder<'_>, &DrawBatch) + Sync,
     ) -> Result<Vec<CommandBufferHandle>> {
-        self.workers.try_map_chunks(batches, |chunk, ctx| {
-            let rec = self.begin_secondary(ctx.worker_index, format, extent)?;
-            rec.bind_graphics_pipeline(pipeline);
-            for batch in chunk {
-                draw(&rec, batch);
-            }
-            rec.finish()
-        })
+        self.workers.try_map_chunks_with_priority(
+            engine_jobs::JobPriority::High,
+            batches,
+            |chunk, ctx| {
+                let rec = self.begin_secondary(ctx.worker_index, format, extent)?;
+                rec.bind_graphics_pipeline(pipeline);
+                for batch in chunk {
+                    draw(&rec, batch);
+                }
+                rec.finish()
+            },
+        )
     }
 }
 

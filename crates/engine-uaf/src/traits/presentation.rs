@@ -222,7 +222,7 @@ pub(super) fn evaluate(
 /// already performed their work in the movement pass, even if not displayed.
 pub fn evaluate_pose_jobs(pool: &WorkerPool, jobs: &mut [PoseJob<'_>]) -> usize {
     let grain = jobs.len().div_ceil(pool.total_slots() * 2).max(4);
-    pool.count_chunks_mut(jobs, grain, |batch| {
+    pool.count_chunks_mut_with_priority(engine_jobs::JobPriority::High, jobs, grain, |batch| {
         WORKER.with_borrow_mut(|worker| batch.iter_mut().map(|job| worker.run(job)).sum())
     })
 }

@@ -14,11 +14,10 @@ pub(super) fn run(shared: Arc<Dispatcher>) {
     let mut files = Vec::new();
     loop {
         let job = {
-            let q = shared.queue.lock().unwrap();
-            let mut q = shared
-                .wake
-                .wait_while(q, |q| !q.stopped && q.jobs.is_empty())
-                .unwrap();
+            let mut q = shared.queue.lock();
+            while !q.stopped && q.jobs.is_empty() {
+                shared.wake.wait(&mut q);
+            }
             if q.stopped {
                 return;
             }
@@ -96,7 +95,7 @@ impl<'a> IoContext<'a> {
     pub(super) fn record_result<T>(&self, value: &Result<T>) -> bool {
         let cancelled = !self.permit.settle();
         let trace = self.trace();
-        let mut stats = self.permit.quota.stats.lock().unwrap();
+        let mut stats = self.permit.quota.stats.lock();
         stats.bytes_read += self.bytes;
         let name = if cancelled {
             "Discard"
