@@ -44,7 +44,6 @@ fn view_with(
     run.set_clock(&mut engine);
     engine.synchronous_streaming = true;
     engine.render_config.capture_graph = true;
-    engine.render_config.atmosphere.mist_density_and_globals[2] = 0.;
     let cel = clock.publish_daylight(&mut engine.world, run.hour, false, FrameInput::WARMUP);
     let center = DVec3::new(0., 340., 0.);
     let mut cam = make_camera(

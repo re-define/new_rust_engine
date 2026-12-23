@@ -2,30 +2,6 @@
 use crate::{Atmosphere, ParticleStage, Reflections, Transmission, WorldScatter};
 use engine_render_core::{RenderSystemGraph, SystemSpec as S};
 
-pub fn add_fog_systems(g: &mut RenderSystemGraph) {
-    g.add(
-        S::new("FogInject")
-            .reads(&[
-                "CloudDensity",
-                "View",
-                "LightGrid",
-                "LightBuffer",
-                "SkySH",
-                "VsmPool",
-                "VsmMapping",
-                "TLAS",
-            ])
-            .writes(&["FogScattering"]),
-        Atmosphere::FogInject,
-    );
-    g.add(
-        S::new("FogIntegrate")
-            .reads(&["FogScattering"])
-            .writes(&["VolumetricFog"]),
-        Atmosphere::FogIntegrate,
-    );
-}
-
 pub fn add_reflection_trace(g: &mut RenderSystemGraph) {
     g.add(
         S::new("ReflectionTrace")
@@ -99,10 +75,9 @@ pub fn add_atmosphere(g: &mut RenderSystemGraph) {
                 "SkyView",
                 "SkyAerial",
                 "Visibility",
-                "VolumetricFog",
             ])
             .writes(&["Hdr"]),
-        Atmosphere::Composite,
+        Atmosphere,
     );
 }
 

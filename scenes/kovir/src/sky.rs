@@ -1,4 +1,4 @@
-//! Northern Kovir golden-hour fjord sky, volumetric pine-valley mist, and alpine snow surface parameters.
+//! Northern Kovir golden-hour fjord sky, alpine clouds, and snow surface parameters.
 use anyhow::Result;
 use engine_assets::GpuWorldSurfaceParams;
 use engine_core::EntityTags as T;
@@ -49,22 +49,18 @@ pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
         weather_and_globals: [0.18, 28.0, 0.0, 1.0 / 60.0],
     };
 
-    // Crisp Nordic fjord air with valley mist band catching low amber god-rays & market firelight.
+    // Crisp Nordic fjord air, physical aerial perspective, and alpine cloud layer.
     let atmo = &mut builder.render_config().atmosphere;
-    atmo.fog_height_params = [0.0024, 0.0046, 2.2, 0.052];
-    atmo.fog_extent = [72.0, 0.024, 520.0, 0.56];
-    atmo.fog_albedo_and_aerial = [0.58, 0.70, 0.86, 0.62];
-    atmo.mist_band_params = [14.0, 12.0, 14.0, 110.0];
-    atmo.mist_density_and_globals = [0.011, 0.022, 1.0, 0.32];
+    atmo.aerial_and_airglow = [0.58, 0.70, 0.86, 0.62];
+    atmo.atmosphere_globals = [0.022, 0.0, 0.0, 0.0];
     atmo.horizon_haze = [220.0, 480.0, 260.0, 0.055];
     atmo.cloud_layer = [920.0, 340.0, 0.54, 1.45];
     atmo.cloud_wind = [7.5, -2.4, 5400.0, 0.92];
 
-    // Activate Kovir's authored fjord volumetric mist, alpine clouds, snow flurries, and GPU PCG scatter
+    // Activate Kovir's authored alpine clouds, snow flurries, and GPU PCG scatter
     // as scene defaults (explicit CLI flags still override these cleanly after scene load).
     let opts = &mut builder.render_config().options;
     opts.clouds = engine_runtime::CloudMode::Scene;
-    opts.fog = engine_runtime::FogMode::Scene;
     opts.particles = engine_runtime::ParticleMode::Snow;
     opts.pcg = engine_runtime::PcgMode::Scatter;
 

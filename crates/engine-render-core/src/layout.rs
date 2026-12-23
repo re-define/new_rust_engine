@@ -10,7 +10,7 @@ pub const GPU_MAX_INSTANCES: u32 = 131_072;
 pub const NOISE_TILE_SIDE: u32 = 128;
 pub const NOISE_FRAMES_PER_ROW: u32 = 8;
 pub const NOISE_ATLAS_SIDE: u32 = NOISE_TILE_SIDE * NOISE_FRAMES_PER_ROW;
-/// Match the far face of the last froxel in CPU light selection and fog.
+/// Match the far face of the last froxel in CPU light selection.
 pub const LIGHT_GRID_FAR_METRES: u32 = 650;
 pub const LIGHT_GRID: [u32; 3] = [16, 10, 24];
 // Each 32-lane group covers one froxel. A lane compacts adjacent mask
@@ -33,8 +33,6 @@ pub const LIGHT_GRID_WORDS: u32 = LIGHT_GRID_CELLS * LIGHT_CELL_WORDS
     + LIGHT_PARENTS[0] * LIGHT_PARENTS[1] * LIGHT_PARENTS[2] * (MAX_LIGHTS / 32);
 
 const _: () = assert!(LIGHT_GRID_WORDS <= u32::MAX / 4);
-pub const FOG_TILE: [u32; 2] = [160, 90];
-pub const FOG_ATLAS_SIDE: u32 = 8;
 // One bit per 16x16 texel tile in the 2048² fallback cascade.
 pub const FAR_RECEIVER_SIDE: u32 = 128;
 pub const FAR_SHADOW_RES: u32 = 2048;

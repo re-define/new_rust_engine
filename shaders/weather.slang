@@ -54,42 +54,11 @@ float cloudVisibility(GpuCamera cam,float3 start,float3 dir) {
     return exp(-cloudDepth(cam,start,dir,40000.,unused));
 }
 
-float heightExtinction(GpuAtmosphereParams a,float h) {
-    return max(0.0,a.fog_height_params.x)*exp(-max(h-a.fog_extent.x,0.0)*a.fog_extent.y)
-         + max(0.0,a.fog_height_params.y)*exp(-max(h-a.fog_height_params.z,0.0)*max(a.fog_height_params.w,0.0));
-}
-
-// Analytic integral through the flat and exponential parts of a layer.
-float verticalDepth(float base,float decay,float density,float height,float slope,float extent) {
-    float up=max(slope,0.00001);
-    float scale=max(0.0,decay)*up;
-    float flat=min(extent,max(base-height,0.0)/up);
-    float d=extent-flat;
-    float path=flat+(scale*d<0.0001 ? d : (1-exp(-scale*d))/scale);
-    return max(density,0.0)*exp(-max(height-base,0.0)*max(0.0,decay))*path;
-}
-float keyFogVisibility(GpuAtmosphereParams a,float altitude,float slope) {
-    if(a.mist_density_and_globals.z<=0.5) return 1;
-    float4 fog=a.fog_height_params;
-    float4 ext=a.fog_extent;
-    float d=min(VF_Z_FAR,ext.z);
-    float tau=verticalDepth(ext.x,ext.y,fog.x,altitude,slope,d)
-        +verticalDepth(fog.z,fog.w,fog.y,altitude,slope,d);
-    return exp(-tau);
-}
-
 float3 keyIlluminance(GpuCamera cam,float3 p) {
     float3 dir=cam.shadow_direction_radius.xyz;
     float3 incident=((float4*)cam.skySh)[9].rgb;
     if(!any(incident>0)) return 0;
-    return incident*cloudVisibility(cam,p,dir)*keyFogVisibility(weather(cam),cam.camera_world_pos.y+p.y,dir.y);
-}
-
-float localBeamVisibility(GpuCamera cam,float3 p,float3 toLight) {
-    GpuAtmosphereParams a=weather(cam);
-    if(a.mist_density_and_globals.z<=0.5) return 1;
-    float h=cam.camera_world_pos.y+p.y+0.5*toLight.y;
-    return exp(-min(a.fog_extent.z,length(toLight))*heightExtinction(a,h));
+    return incident*cloudVisibility(cam,p,dir);
 }
 
 // Helper: sample SkyView LUT for any world direction

@@ -1,6 +1,6 @@
 import common;
 #define IRRADIANCE_FIELD 1
-#include "air_segment.slang"
+#include "weather.slang"
 #include "bsdf.slang"
 #include "world_cache.slang"
 #include "sampling/validation.slang"

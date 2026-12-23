@@ -54,8 +54,8 @@ impl ExtractionCache {
                     LightKind::TubeArea { length, .. } => 0.5 * length,
                     _ => 0.,
                 };
-            // A light beyond the last froxel cannot be evaluated by either
-            // direct lighting or fog. Test its full reach in view depth, not
+            // A light beyond the last froxel cannot be evaluated by clustered
+            // direct lighting. Test its full reach in view depth, not
             // Euclidean distance, before it can displace an on-screen lamp.
             let in_view =
                 infinite || view.intersects(rel_pos, reach.max(0.1), LIGHT_GRID_FAR_METRES as f32);

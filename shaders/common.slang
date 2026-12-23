@@ -4,9 +4,6 @@ static const uint LG_TOTAL_CLUSTERS = LG_DIM_X * LG_DIM_Y * LG_DIM_Z;
 static const uint LG_GLOBAL_OFFSET = LG_TOTAL_CLUSTERS * LG_STRIDE;
 static const float LG_Z_NEAR = 0.25;
 static const float LG_Z_FAR = float(LG_FAR_METRES);
-static const uint VF_D = VF_SIDE * VF_SIDE;
-static const float VF_Z_NEAR = 1.0;
-static const float VF_Z_FAR = LG_Z_FAR;
 
 static const uint LG_PER_WORD = 32u / LG_INDEX_BITS;
 uint localLightIndex(uint* grid, uint offset, uint rank) {
@@ -114,17 +111,14 @@ struct GpuCamera {
     uint64_t atmosphere;
 };
 
-// 144-byte atmosphere frame (`GpuAtmosphereParams`).
+// 96-byte atmosphere frame (`GpuAtmosphereParams`).
 struct GpuAtmosphereParams {
-    float4 fog_height_params;        // x: base_density, y: height_density, z: base_height_m, w: height_falloff
-    float4 fog_extent; // base top, falloff per metre, range, local phase asymmetry
-    float4 fog_albedo_and_aerial;    // rgb: linear fog scattering albedo, w: 3D aerial perspective weight (0..1)
-    float4 mist_band_params;         // x: band_center_y, y: band_half_height, z: dist_fade_start, w: dist_fade_end
-    float4 mist_density_and_globals; // x: mist_density, y: ground_altitude_km, z: enable_fog (>0.5), w: hg_g
-    float4 horizon_haze; // xy: optical range in metres, z: extra range aloft, w: airglow
-    float4 cloud_layer; // base height, layer thickness (m), coverage, vertical optical depth
-    float4 cloud_wind; // velocity XZ, world period (m), single scattering albedo
-    float2 cloud_origin; // advected, reduced in double precision
+    float4 aerial_and_airglow;    // rgb: night horizon airglow tint, w: 3D aerial perspective weight (0..1)
+    float4 horizon_haze;          // xy: optical range in metres, z: extra range aloft, w: airglow
+    float4 cloud_layer;           // base height, layer thickness (m), coverage, vertical optical depth
+    float4 cloud_wind;            // velocity XZ, world period (m), single scattering albedo
+    float4 atmosphere_globals;    // x: ground_altitude_km, yzw: reserved
+    float2 cloud_origin;          // advected, reduced in double precision
     uint cloud_slot;
     uint key_light;
 };

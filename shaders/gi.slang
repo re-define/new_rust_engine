@@ -1,6 +1,6 @@
 // Screen probe gather reads the current resolved world lighting.
 import common;
-#include "air_segment.slang"
+#include "weather.slang"
 #include "lighting_exposure.slang"
 #include "bsdf.slang"
 #include "sampling/sequence.slang"

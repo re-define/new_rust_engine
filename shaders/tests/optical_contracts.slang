@@ -3,7 +3,7 @@ import common;
 #include "surface.slang"
 #include "bsdf.slang"
 #include "dielectric.slang"
-#include "air_segment.slang"
+#include "weather.slang"
 #include "sampling/sequence.slang"
 #include "sampling/emitter.slang"
 #include "tests/emitter_contracts.slang"
@@ -199,19 +199,17 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[25]=all(abs(beerLambert(sigma,0.1)*beerLambert(sigma,0.2)-beerLambert(sigma,0.3))<0.00001);
     float3 slab=slabOffset(enter.direction,up,0.008);
     r[26]=length(slab)>0.008 && abs(slab.y+0.008)<0.00001;
-    r[27]=sizeof(GpuAtmosphereParams)==144 && sizeof(GpuCamera)==848;
+    r[27]=sizeof(GpuAtmosphereParams)==96 && sizeof(GpuCamera)==848;
     r[28]=all(cloudInterval(30,0.5,500,float2(100,50))==float2(140,240));
     r[29]=all(cloudInterval(220,-1,500,float2(100,50))==float2(70,120))
         && all(cloudInterval(125,1,10,float2(100,50))==float2(0,10));
     r[30]=all(cloudInterval(100,0,20,float2(100,50))==float2(0,20))
         && all(cloudInterval(95,0,20,float2(100,50))==0);
-    r[31]=abs(verticalDepth(10,0,0.02,50,0.3,40)-0.8)<0.00001;
-    r[32]=abs(verticalDepth(10,0.1,0.1,5,1,15)-(0.5+1-exp(-1.0)))<0.00001;
-    float4 start=airTransfer(0.8,0.1);
-    float4 end=airTransfer(0.15,0.35);
-    r[33]=all(abs(throughAir(appendAir(start,end),hdr)-throughAir(start,throughAir(end,hdr)))<0.00001);
-    r[34]=all(abs(appendAir(airTransfer(0.15,0.04),end)-airTransfer(0.15,0.39))<0.00001);
-    r[35]=all(throughAir(airTransfer(5,0),hdr)==hdr) && diskResponse(0.5,0.01,0.001)==0;
+    r[31]=all(skyCoords(float3(1,0,0))>=0) && all(skyCoords(float3(0,1,0))<=1);
+    r[32]=abs(skyCoords(float3(0,1,0)).y-0.995)<0.0001;
+    r[33]=abs(skyCoords(float3(0,-1,0)).y-0.005)<0.0001;
+    r[34]=diskResponse(0,0.01,0.001)>0;
+    r[35]=diskResponse(0.5,0.01,0.001)==0;
     r[36]=abs(diskResponse(0,0.01,0.0001)/diskResponse(0,0.02,0.0001)-4)<0.002;
     r[37]=resolveChange(2,1,1,0,0)==0 && resolveChange(1,8,1,0,0)==0;
     r[38]=resolveChange(2,9,float3(0.5,0.2,0.1),0,0.6)==0;

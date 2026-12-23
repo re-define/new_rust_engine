@@ -162,10 +162,6 @@ void addResponse(inout LightResponse dst,LightResponse value,float weight) {
     dst.diffuse+=value.diffuse*weight;
     dst.specular+=value.specular*weight;
 }
-float beamWeight(GpuCamera cam,DirectReceiver s,GpuLight l) {
-    float3 d=localLightVector(l,uint(l.dir_and_type.w+0.5),s.p);
-    return localBeamVisibility(cam,s.p,d);
-}
 
 void resolveSelected(GpuCamera cam,DirectReceiver s,SelectedLights selected,inout LocalLighting sum) {
     uint budget=lightBudget();
@@ -193,7 +189,7 @@ void resolveSelected(GpuCamera cam,DirectReceiver s,SelectedLights selected,inou
             GpuLight l=((GpuLight*)cam.primaryLights)[id];
             LightResponse value=localResponse(l,s);
             float mask=MEGA_QUALITY.falloff(lightLuma(combined(value))*exposure);
-            addResponse(sum.noisy,value,mask*beamWeight(cam,s,l)*weight/float(budget));
+            addResponse(sum.noisy,value,mask*weight/float(budget));
         }
     }
     sum.confidence/=float(budget);
@@ -232,8 +228,8 @@ LocalLighting shadeLocal(GpuCamera cam,uint64_t vis,DirectReceiver s,uint2 px) {
             sum.sampled=sum.sampled || noisy;
             if(w<=0)continue;
             LightResponse v=localResponse(l,s);
-            if(noisy)addResponse(sum.noisy,v,beamWeight(cam,s,l)*w);
-            else addResponse(sum.exact,v,beamWeight(cam,s,l)*w);
+            if(noisy)addResponse(sum.noisy,v,w);
+            else addResponse(sum.exact,v,w);
         }
     }
     if(all(px==min((px/8)*8+4,size-1))) {

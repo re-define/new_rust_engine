@@ -48,7 +48,7 @@ float3 localHitLighting<let resample:bool,let combined:bool>(GpuCamera cam,uint6
         float k=saturate(dot(n,toward))*localAttenuation(l,kind,d2)*lightAngularWeight(l,kind,toward);
         if(k<=0)continue;
         float inv=i<WORLD_LIGHT_ANCHORS?1:tailWeight(tail);
-        float3 irradiance=l.color_and_power.rgb*(l.color_and_power.w*k*localBeamVisibility(cam,p,d));
+        float3 irradiance=l.color_and_power.rgb*(l.color_and_power.w*k);
         if(!resample || (!combined && !requiresVisibility(l,shadows))) {
             result+=irradiance*(inv*localVisibility(cam,tlas,table,0,shadows,l,p,ng,seed));
             continue;

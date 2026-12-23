@@ -15,7 +15,6 @@ pub fn default_render_systems() -> RenderSystemGraph {
     render_lighting::add_indirect_systems(&mut g);
     render_denoise::add_diffuse_filter(&mut g);
 
-    render_effects::add_fog_systems(&mut g);
     render_effects::add_reflection_trace(&mut g);
     render_denoise::add_reflection_filter(&mut g);
     render_effects::add_surface_composition(&mut g);

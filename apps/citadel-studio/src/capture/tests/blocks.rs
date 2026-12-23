@@ -276,7 +276,6 @@ fn clustered_direct_reads_the_last_packed_light_without_duplicating_its_energy()
     engine.render_config.options.transmission = engine_render_core::SurfaceMode::Off;
     engine.render_config.enable_shadows = false;
     engine.render_config.options.denoise = engine_render_core::DenoiseMode::Off;
-    engine.render_config.atmosphere.mist_density_and_globals[2] = 0.;
     let mesh = engine
         .assets
         .insert_named("receiver", primitives::unit_cube());

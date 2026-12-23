@@ -1,7 +1,7 @@
-// The sampled source is the lit frame before reflections and fog. Keep
+// The sampled source is the lit frame before reflections. Keep
 // misses distinct from black hits so a dark occluder can replace bright sky.
 import common;
-#include "air_segment.slang"
+#include "weather.slang"
 #include "bsdf.slang"
 #include "sampling/sequence.slang"
 #include "sampling/ray_origin.slang"
@@ -134,7 +134,7 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
             float error=length(q-start-t*dir);
             float limit=0.035+length(q)*2.5/float(pc.height);
             if(t>0.02 && error<limit) {
-                hit.light=throughAir(secondaryAir(cam,p,q),screenLight(ssr.xy,cone));
+                hit.light=screenLight(ssr.xy,cone);
                 hit.confidence=ssr.z*(1-smoothstep(0.3*limit,limit,error))*(1-smoothstep(0.6*extent,extent,t));
                 hit.distance=t;
                 hit.source=1;
@@ -205,7 +205,6 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
                 }
                 if(!reused)value=outgoingRadiance(cam,pc.tlas,pc.bindings,pc.skySh,s);
             }
-            value=throughAir(secondaryAir(cam,p,point),value);
             float weight=lerp(1.0,farWeight,smoothstep(0.5*nearRange,nearRange,ray.t));
             float w=fraction*(1-hit.confidence)*weight*(1-smoothstep(0.75*extent,extent,ray.t));
             float total=w+hit.confidence;

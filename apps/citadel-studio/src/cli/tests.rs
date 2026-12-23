@@ -42,7 +42,6 @@ fn rejects_invalid_arguments_before_loading_a_scene() {
         "--exposure physical 2",
         "--exposure brightness",
         "--clouds fog",
-        "--fog rain",
         "--transmission full",
         "--pcg invalid",
         "--direct invalid",
@@ -181,7 +180,6 @@ fn selects_backends_independently() -> Result<()> {
     assert_eq!(defaults.reflections, SurfaceMode::Hybrid);
     assert_eq!(defaults.transmission, SurfaceMode::Hybrid);
     assert_eq!(defaults.clouds, CloudMode::Clear);
-    assert_eq!(defaults.fog, FogMode::Off);
     assert_eq!(defaults.radiance_cache, RadianceMode::Auto);
     assert_eq!(defaults.light_samples, LightSamples::Four);
     assert_eq!(
@@ -212,7 +210,7 @@ fn selects_backends_independently() -> Result<()> {
         SurfaceMode::Off
     );
     let opts = parse(
-        "--direct clustered --gi ibl --particles snow --pcg off --shadows vsm --reflections screen --transmission off --clouds scene --fog scene",
+        "--direct clustered --gi ibl --particles snow --pcg off --shadows vsm --reflections screen --transmission off --clouds scene",
     )?;
     assert_eq!(
         opts.render,
@@ -225,7 +223,6 @@ fn selects_backends_independently() -> Result<()> {
             reflections: SurfaceMode::Screen,
             transmission: SurfaceMode::Off,
             clouds: CloudMode::Scene,
-            fog: FogMode::Scene,
             ..Default::default()
         }
     );

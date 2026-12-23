@@ -1,5 +1,5 @@
 import common;
-#include "air_segment.slang"
+#include "weather.slang"
 #include "sampling/sequence.slang"
 #include "world_cache.slang"
 #include "sampling/budget.slang"

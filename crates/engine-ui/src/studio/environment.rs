@@ -1,4 +1,4 @@
-//! Interactive Look-Dev Environment Panel (Time of Day, Exposure EV, Fog, Clouds, Wind,
+//! Interactive Look-Dev Environment Panel (Time of Day, Exposure EV, Clouds, Wind,
 //! Debug View Mode switcher, and live Shader Reload trigger).
 
 use super::{StudioView, UiCommand};
@@ -143,21 +143,6 @@ impl StudioView {
                 |this, cx| {
                     let mut n = this.env_controls;
                     n.exposure_ev = (n.exposure_ev + 0.5).clamp(-4.0, 4.0);
-                    this.emit_environment(n, cx);
-                },
-            ))
-            .child(stepper_row(
-                format!("Fog Density: {:.2}x", env.fog_density),
-                "env-fog-minus",
-                "env-fog-plus",
-                |this, cx| {
-                    let mut n = this.env_controls;
-                    n.fog_density = (n.fog_density - 0.25).clamp(0.0, 3.0);
-                    this.emit_environment(n, cx);
-                },
-                |this, cx| {
-                    let mut n = this.env_controls;
-                    n.fog_density = (n.fog_density + 0.25).clamp(0.0, 3.0);
                     this.emit_environment(n, cx);
                 },
             ))

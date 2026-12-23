@@ -1,24 +1,15 @@
 //! Scene parameters and the camera-relative weather coordinates sent to the GPU.
-use crate::{CloudMode, FogMode, RenderConfig};
+use crate::{CloudMode, RenderConfig};
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
 
-/// Scene-linear atmosphere and low-altitude weather.
+/// Scene-linear physical sky atmosphere, aerial perspective, and cloud layer parameters.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuAtmosphereParams {
-    /// x: base_density, y: height_density, z: base_height_m, w: height_falloff
-    pub fog_height_params: [f32; 4],
-    /// Upper altitude of the uniform layer, falloff above it (1/m),
-    /// maximum local path in metres and local-light phase asymmetry.
-    pub fog_extent: [f32; 4],
-    /// rgb: linear fog scattering albedo, w: 3D aerial perspective weight (0..1)
-    pub fog_albedo_and_aerial: [f32; 4],
-    /// x: band_center_y, y: band_half_height, z: dist_fade_start_m, w: dist_fade_end_m
-    pub mist_band_params: [f32; 4],
-    /// x: mist_density, y: ground_altitude_km, z: enable_fog (>0.5), w: hg_g
-    pub mist_density_and_globals: [f32; 4],
+    /// rgb: night horizon airglow tint, w: 3D aerial perspective weight (0..1)
+    pub aerial_and_airglow: [f32; 4],
     /// Horizontal visibility start/end in metres, extra visibility aloft,
     /// and night airglow radiance. A zero interval disables the effect.
     pub horizon_haze: [f32; 4],
@@ -26,20 +17,19 @@ pub struct GpuAtmosphereParams {
     pub cloud_layer: [f32; 4],
     /// Horizontal advection in m/s (X,Z), repeat distance in metres, single scattering albedo.
     pub cloud_wind: [f32; 4],
+    /// x: ground_altitude_km, yzw: reserved
+    pub atmosphere_globals: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<GpuAtmosphereParams>() == 128);
+const _: () = assert!(std::mem::size_of::<GpuAtmosphereParams>() == 80);
 
 impl Default for GpuAtmosphereParams {
     fn default() -> Self {
         Self {
-            fog_height_params: [0.0, 0.00022, -4.0, 0.018],
-            fog_extent: [0., 0., crate::layout::LIGHT_GRID_FAR_METRES as f32, 0.45],
-            fog_albedo_and_aerial: [0.75, 0.84, 0.92, 0.36],
-            mist_band_params: [0.0, 1.0, 0.0, 1.0],
-            mist_density_and_globals: [0.0, 0.18, 1.0, 0.62],
+            aerial_and_airglow: [0.75, 0.84, 0.92, 0.36],
             horizon_haze: [0.; 4],
             cloud_layer: [1250., 320., 0., 1.6],
             cloud_wind: [4., 1., 6200., 0.95],
+            atmosphere_globals: [0.18, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -52,12 +42,9 @@ pub(crate) struct AtmosphereFrame {
     slot: u32,
     key: u32,
 }
-const _: () = assert!(std::mem::size_of::<AtmosphereFrame>() == 144);
+const _: () = assert!(std::mem::size_of::<AtmosphereFrame>() == 96);
 
 impl RenderConfig {
-    pub fn fog_enabled(&self) -> bool {
-        self.options.fog == FogMode::Scene && self.atmosphere.mist_density_and_globals[2] > 0.5
-    }
     pub fn clouds_enabled(&self) -> bool {
         match self.options.clouds {
             CloudMode::Clear => false,
@@ -76,9 +63,6 @@ impl RenderConfig {
         key: u32,
     ) -> Result<AtmosphereFrame> {
         let mut params = self.atmosphere;
-        if !self.fog_enabled() {
-            params.mist_density_and_globals[2] = 0.;
-        }
         if !self.clouds_enabled() {
             params.cloud_layer[2] = 0.;
         } else if self.options.clouds == CloudMode::Overcast {
@@ -91,12 +75,6 @@ impl RenderConfig {
                 .iter()
                 .all(|x| x.is_finite()),
             "non-finite atmosphere parameter"
-        );
-        ensure!(
-            params.fog_extent[1] >= 0.
-                && params.fog_extent[2] > 0.
-                && params.fog_extent[3].abs() < 1.,
-            "invalid height fog decay, range or phase"
         );
         let [vx, vz, period, albedo] = params.cloud_wind;
         ensure!(
@@ -137,8 +115,6 @@ mod tests {
     fn weather_is_periodic_after_double_precision_camera_rebasing() -> Result<()> {
         let mut config = RenderConfig::default();
         assert!(!config.clouds_enabled());
-        assert!(!config.fog_enabled());
-        config.options.fog = FogMode::Scene;
         config.options.clouds = CloudMode::Overcast;
         config.atmosphere.cloud_wind = [5., -2., 4096., 0.9];
         let eye = DVec3::new(-68719476736.125, 0., 13958643712.75);
@@ -147,11 +123,10 @@ mod tests {
         assert_eq!(a.origin, b.origin);
         assert!(a.origin[0] > 0.999 && a.origin[0] < 1.);
         assert_eq!(a.revision(), b.revision());
-        assert!(config.clouds_enabled() && config.fog_enabled());
+        assert!(config.clouds_enabled());
         config.options.clouds = CloudMode::Clear;
-        config.options.fog = FogMode::Off;
         let clear = config.atmosphere_frame(eye, 0., 4, 0)?;
-        assert!(!config.clouds_enabled() && !config.fog_enabled());
+        assert!(!config.clouds_enabled());
         assert_ne!(clear.revision(), a.revision());
         assert_eq!(clear.params.cloud_layer[2], 0.);
         config.atmosphere.cloud_wind[2] = 0.;

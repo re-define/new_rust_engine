@@ -25,22 +25,18 @@ fn sample(hour: f32) -> CelestialFrame {
 }
 
 pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
-    // A low layer of maritime haze lit by the actual local lamps.
+    // Coastal horizon haze, physical aerial perspective, and advected cloud deck.
     let atmo = &mut builder.render_config().atmosphere;
-    atmo.fog_height_params = [0.0021, 0.0052, 1.8, 0.041];
-    atmo.fog_extent = [54., 0.028, 420., 0.45];
-    atmo.fog_albedo_and_aerial = [0.26, 0.42, 0.83, 0.49];
-    atmo.mist_band_params = [22., 16., 16., 86.];
-    atmo.mist_density_and_globals = [0.008, 0.018, 1., 0.27];
+    atmo.aerial_and_airglow = [0.26, 0.42, 0.83, 0.49];
+    atmo.atmosphere_globals = [0.018, 0.0, 0.0, 0.0];
     atmo.horizon_haze = [241., 465., 224., 0.048];
     atmo.cloud_layer = [870., 290., 0.47, 1.65];
     atmo.cloud_wind = [5.8, -1.6, 5800., 0.95];
 
-    // Activate Port Meridian's authored maritime volumetric haze, evening fireflies, and GPU PCG scatter
+    // Activate Port Meridian's authored clouds, evening fireflies, and GPU PCG scatter
     // as scene defaults (explicit CLI flags override these after scene load).
     let opts = &mut builder.render_config().options;
     opts.clouds = engine_runtime::CloudMode::Scene;
-    opts.fog = engine_runtime::FogMode::Scene;
     opts.particles = engine_runtime::ParticleMode::Fireflies;
     opts.pcg = engine_runtime::PcgMode::Scatter;
     let sun = builder.world().spawn(EntitySpawnDesc {

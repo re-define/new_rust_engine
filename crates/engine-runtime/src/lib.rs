@@ -28,9 +28,7 @@ pub use engine_jobs::{
     CoreAffinityPolicy, JobDep, JobHandle, JobPriority, PoolConfig, PoolStats, ScopedJobGraph,
     WorkerPool,
 };
-pub use engine_render_core::{
-    CloudMode, FogMode, MemoryPressure, ParticleMode, PcgMode, RenderMemoryStats,
-};
+pub use engine_render_core::{CloudMode, MemoryPressure, ParticleMode, PcgMode, RenderMemoryStats};
 pub use engine_rhi_vulkan::{
     GpuAllocationReport, GpuProfiler, ResourceValidation, SwapchainConfig,
 };

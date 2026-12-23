@@ -13,14 +13,11 @@ pub(crate) struct EffectsPipelines {
     pub pcg_points: PipelineHandle,
     pub particle_splat: PipelineHandle,
     pub particle_resolve: PipelineHandle,
-    pub vol_fog_inject: PipelineHandle,
-    pub vol_fog_integrate: PipelineHandle,
     pub reflections: PipelineHandle,
     pub resampled_reflections: PipelineHandle,
     pub transmission: PipelineHandle,
     pub reflections_composite: PipelineHandle,
     pub sky_effects: PipelineHandle,
-    pub fog_rt: PipelineHandle,
     pub reflections_rt: PipelineHandle,
     pub resampled_reflections_rt: PipelineHandle,
     pub transmission_rt: PipelineHandle,
@@ -35,8 +32,6 @@ impl EffectsPipelines {
                 ("pcg_points", shaders::PCG_POINTS_COMP),
                 ("particle_splat", shaders::PARTICLE_SPLAT_COMP),
                 ("particle_resolve", shaders::PARTICLE_RESOLVE_COMP),
-                ("vol_fog_inject", shaders::VOL_FOG_INJECT_COMP),
-                ("vol_fog_integrate", shaders::VOL_FOG_INTEGRATE_COMP),
                 ("reflections", shaders::REFLECTIONS_COMP),
                 ("restir_reflections", shaders::RESTIR_REFLECTIONS_COMP),
                 ("transmission", shaders::TRANSMISSION_COMP),
@@ -45,18 +40,16 @@ impl EffectsPipelines {
             ];
             if rays {
                 programs.extend([
-                    ("fog_rt", shaders::FOG_RT_COMP),
                     ("reflections_rt", shaders::REFLECTIONS_RT_COMP),
                     ("restir_reflections_rt", shaders::RESTIR_REFLECTIONS_RT_COMP),
                     ("transmission_rt", shaders::TRANSMISSION_RT_COMP),
                 ]);
             }
             let h = reg.compile_compute_batch(env.workers, &programs)?;
-            let (fog_rt, reflections_rt, resampled_reflections_rt, transmission_rt) = if rays {
-                (h[10], h[11], h[12], h[13])
+            let (reflections_rt, resampled_reflections_rt, transmission_rt) = if rays {
+                (h[8], h[9], h[10])
             } else {
                 (
-                    PipelineHandle::null(),
                     PipelineHandle::null(),
                     PipelineHandle::null(),
                     PipelineHandle::null(),
@@ -66,14 +59,11 @@ impl EffectsPipelines {
                 pcg_points: h[0],
                 particle_splat: h[1],
                 particle_resolve: h[2],
-                vol_fog_inject: h[3],
-                vol_fog_integrate: h[4],
-                reflections: h[5],
-                resampled_reflections: h[6],
-                transmission: h[7],
-                reflections_composite: h[8],
-                sky_effects: h[9],
-                fog_rt,
+                reflections: h[3],
+                resampled_reflections: h[4],
+                transmission: h[5],
+                reflections_composite: h[6],
+                sky_effects: h[7],
                 reflections_rt,
                 resampled_reflections_rt,
                 transmission_rt,

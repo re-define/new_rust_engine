@@ -3,9 +3,9 @@ use engine_render_core::reconstruction::{
     ReconstructionMode as Resolve, ReconstructionQuality as Quality,
 };
 use engine_render_core::{
-    CloudMode, DenoiseMode, DirectMode, FogMode, GeometryTuning, IndirectMode, LightSamples,
-    LocalShadows, ParticleMode, PcgMode, RadianceMode, RayWind, RdgDebugConfig, ReflectionCache,
-    RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
+    CloudMode, DenoiseMode, DirectMode, GeometryTuning, IndirectMode, LightSamples, LocalShadows,
+    ParticleMode, PcgMode, RadianceMode, RayWind, RdgDebugConfig, ReflectionCache, RenderOptions,
+    SecondaryRays, ShadowMode, SurfaceMode,
 };
 use engine_runtime::GpuProfileMode;
 use std::{path::PathBuf, str::FromStr};
@@ -14,7 +14,7 @@ pub(super) const HELP: &str =
     "citadel-studio [--scene <name|folder|scene.json>] [--assets <dir>] [--npcs <count>]
   [--camera <path.json>]                   replace the camera track for this run
   [--width <pixels>] [--height <pixels>]    default 1280x720
-  [--clouds scene|clear|overcast] [--fog scene|off]
+  [--clouds scene|clear|overcast]
   [--exposure auto|fixed <gain-ev>|physical <f-number> <seconds> <iso>]
   [--hour <0..24>]                       lock the sky clock in runtime modes
   [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|hardware|screen]
@@ -215,14 +215,6 @@ impl Options {
                     ],
                 )?;
                 self.overrides.clouds = Some(r.clouds);
-            }
-            "--fog" => {
-                r.fog = enum_arg(
-                    args,
-                    flag,
-                    &[("scene", FogMode::Scene), ("off", FogMode::Off)],
-                )?;
-                self.overrides.fog = Some(r.fog);
             }
             "--exposure" => {
                 use engine_render_core::CameraExposure;

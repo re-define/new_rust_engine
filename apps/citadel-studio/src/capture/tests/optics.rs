@@ -896,7 +896,6 @@ fn display_exposure_is_applied_once_and_metering_restarts_after_manual() -> Resu
         reflections: SurfaceMode::Off,
         ..Default::default()
     })?;
-    e.render_config.atmosphere.mist_density_and_globals[2] = 0.;
     let gray = e.assets.insert_named(
         "exposure/gray",
         MaterialAsset {
@@ -945,7 +944,6 @@ fn transmission_separates_sheets_closed_solids_and_occluded_backgrounds() -> Res
         rays: SecondaryRays::Mega,
         ..Default::default()
     })?;
-    e.render_config.atmosphere.mist_density_and_globals[2] = 0.;
     let assets = e.assets.clone();
     let window = |thin, absorption| MaterialAsset {
         layers: OpticalLayers {
@@ -1015,7 +1013,7 @@ fn transmission_separates_sheets_closed_solids_and_occluded_backgrounds() -> Res
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
 fn cloud_extinction_reaches_the_receiver_and_clear_sky_is_recoverable() -> Result<()> {
-    use engine_render_core::{CameraExposure, CloudMode, FogMode, SecondaryRays};
+    use engine_render_core::{CameraExposure, CloudMode, SecondaryRays};
     let (mut e, mut cam, phase) = fixture_at(
         RenderOptions {
             exposure: CameraExposure::Fixed { gain_ev: 0. },
@@ -1025,7 +1023,6 @@ fn cloud_extinction_reaches_the_receiver_and_clear_sky_is_recoverable() -> Resul
             transmission: SurfaceMode::Off,
             rays: SecondaryRays::Screen,
             clouds: CloudMode::Clear,
-            fog: FogMode::Off,
             ..Default::default()
         },
         12.,
@@ -1066,37 +1063,6 @@ fn cloud_extinction_reaches_the_receiver_and_clear_sky_is_recoverable() -> Resul
     assert!(clear[0] > dark[0] + 35.);
     assert!((0..3).all(|i| (clear[i] - recovered[i]).abs() <= 1.));
     assert!(sun[0] > behind[0] + 5.);
-    // A pure absorbing medium has no source, even with a bright sky.
-    cam.target = cam.world_pos - normal.as_dvec3();
-    e.render_config.options.clouds = CloudMode::Clear;
-    e.render_config.options.exposure = CameraExposure::Fixed { gain_ev: 0. };
-    let white = e.assets.insert_named(
-        "sky/white",
-        MaterialAsset {
-            shading: engine_assets::ShadingModel::EMITTER,
-            base_color: [0., 0., 0., 1.],
-            emissive: [0.5; 3],
-            ..Default::default()
-        },
-    );
-    let screen = panel(&mut e, &cam, white.id, 1., 10.)?;
-    e.world.set_world_transform(
-        screen,
-        cam.world_pos - normal.as_dvec3() * 2.,
-        glam::Quat::from_rotation_arc(-Vec3::Z, normal),
-        None,
-    );
-    let vacuum = capture(&mut e, &cam, phase, 4)?;
-    e.render_config.atmosphere.fog_height_params = [0.55, 0., 0., 0.];
-    e.render_config.atmosphere.fog_extent = [1000., 0., 60., 0.];
-    e.render_config.atmosphere.fog_albedo_and_aerial = [0.; 4];
-    e.render_config.options.fog = FogMode::Scene;
-    let fog = capture(&mut e, &cam, phase, 4)?;
-    println!("Two metre emissive panel {vacuum:?} -> {fog:?}");
-    // The froxel volume begins at VF_Z_NEAR (1 m). The camera sees the
-    // near face of the 12 cm panel, so only 94 cm are inside the volume.
-    let expected = display(0.5 * (-0.55_f32 * (2. - 0.06 - 1.)).exp());
-    assert!((vacuum[0] - display(0.5)).abs() < 2. && (fog[0] - expected).abs() < 2.);
     Ok(())
 }
 

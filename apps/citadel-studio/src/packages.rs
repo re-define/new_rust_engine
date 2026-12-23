@@ -65,7 +65,6 @@ pub fn resolve_scene(root: &Path, arg: &str) -> PathBuf {
 #[derive(Clone, Copy, Default)]
 pub struct EffectOverrides {
     pub clouds: Option<engine_render_core::CloudMode>,
-    pub fog: Option<engine_render_core::FogMode>,
     pub particles: Option<engine_render_core::ParticleMode>,
     pub pcg: Option<engine_render_core::PcgMode>,
 }
@@ -118,9 +117,6 @@ impl StudioRun {
         let opts = &mut engine.render_config.options;
         if let Some(clouds) = self.overrides.clouds {
             opts.clouds = clouds;
-        }
-        if let Some(fog) = self.overrides.fog {
-            opts.fog = fog;
         }
         if let Some(particles) = self.overrides.particles {
             opts.particles = particles;

@@ -181,12 +181,6 @@ fn default_systems_are_replaceable_with_fixed_frame_boundaries() -> anyhow::Resu
             "ParticleComposite",
             "ImageReconstruction",
         ],
-        [
-            "FogInject",
-            "FogIntegrate",
-            "Atmosphere",
-            "ImageReconstruction",
-        ],
         ["CloudField", "SkyView", "SkyIrradiance", "DirectLighting"],
         [
             "ImageReconstruction",
@@ -221,7 +215,6 @@ fn extensions_keep_the_original_producers() -> anyhow::Result<()> {
         (&["DirectWorldCache"], &["PublishWorldCache"], "GiPrepare"),
         (&["GiTrace"], &["GiResolve"], "RelaxAtrous"),
         (&["GiResolve"], &["ReconstructionGuides"], "Atmosphere"),
-        (&["FogInject"], &["FogIntegrate"], "Atmosphere"),
     ] {
         let mut g = default_render_systems();
         g.add(S::new("Inspect").after(after).before(before), LightGrid);
@@ -278,8 +271,8 @@ fn dynamic_transient_packing_aliases_disjoint_and_repacks_extended_lifetimes() -
     let packed_default = pack_for_graph(&g_default)?;
     assert_eq!(packed_default.heap_sizes.len(), 1);
     assert!(
-        packed_default.saved_bytes() > packed_default.unaliased_bytes / 2,
-        "expected >50% automatic transient aliasing savings (saved {} / {} B)",
+        packed_default.saved_bytes() * 10 > packed_default.unaliased_bytes * 4,
+        "expected >40% automatic transient aliasing savings (saved {} / {} B)",
         packed_default.saved_bytes(),
         packed_default.unaliased_bytes
     );

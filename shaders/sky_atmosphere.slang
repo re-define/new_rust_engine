@@ -30,7 +30,7 @@ static const float3 GROUND_ALBEDO  = float3(0.18, 0.20, 0.22);
 
 float atmosphereGroundAltKm() {
     if (pc.atmosphere_bda != 0) {
-        return max(((GpuAtmosphereParams*)pc.atmosphere_bda)->mist_density_and_globals.y, 0.01);
+        return max(((GpuAtmosphereParams*)pc.atmosphere_bda)->atmosphere_globals.x, 0.01);
     }
     return 0.18;
 }
@@ -294,7 +294,7 @@ void cs_skyview(uint3 tid : SV_DispatchThreadID) {
     float3 ro = float3(0.0, ATMO_R_BOTTOM + cam_h_km, 0.0);
 
     // At grazing incidence the endpoint can jump from a few kilometres of
-    // ground fog to the entire atmosphere. Resolve a smooth optical transition
+    // lower air to the entire atmosphere. Resolve a smooth optical transition
     // in the LUT so the sky, probes and geometry see the same horizon.
     float dip = -acos(ATMO_R_BOTTOM / ro.y);
     float width = 0.074;
@@ -312,7 +312,7 @@ void cs_skyview(uint3 tid : SV_DispatchThreadID) {
         // Diffuse light scattered upwards by a populated horizon. This is part
         // of the sky radiance, also seen by probes and distant surfaces.
         float grazing = exp2(-5.5 * abs(sin(elev) + 0.07));
-        scatter += glow * grazing * atmo.fog_albedo_and_aerial.rgb;
+        scatter += glow * grazing * atmo.aerial_and_airglow.rgb;
     }
     gStorageImages[pc.out_slot_u][tid.xy] = float4(scatter, 1.0);
 }
@@ -388,8 +388,8 @@ void cs_ibl_sh(uint lane : SV_GroupIndex) {
     } else if (lane == 9u) {
         float cam_h_km = clamp(cam.camera_world_pos.y * 0.001 + atmosphereGroundAltKm(), 0.05, 20.0);
         float3 t=sampleTransmittance(pc.transmittance_s,ATMO_R_BOTTOM+cam_h_km,cam.shadow_direction_radius.y);
-        // Incident irradiance through molecular air. Test local fog and
-        // the advected cloud field at the actual receiver.
+        // Incident irradiance through molecular air. Test the advected cloud
+        // field at the actual receiver.
         ((float4*)pc.sky_sh_bda)[9]=float4(celestialSource(cam)*t,1);
     }
 }

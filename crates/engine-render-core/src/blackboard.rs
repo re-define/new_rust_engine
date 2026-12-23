@@ -25,9 +25,6 @@ pub struct RenderBlackboard {
     pub raw_indirect: RdgImageId,
     pub resolved_lighting: RdgImageId,
     pub reflections: RdgImageId,
-    /// 160×90×64 Froxel Volumetric Fog Atlas (`1280×720`)
-    pub vol_fog_raw: RdgImageId,
-    pub vol_fog_integrated: RdgImageId,
     pub hdr_color: RdgImageId,
     /// Single 6-Mip Dual-Kawase HDR Bloom Pyramid tracked per-mip by RDG Subresource Tracker!
     pub bloom_pyramid: RdgImageId,
@@ -88,8 +85,6 @@ impl RenderBlackboard {
             raw_indirect: tr(BuiltInTransient::RawIndirect),
             resolved_lighting: tr(BuiltInTransient::ResolvedLighting),
             reflections: tr(BuiltInTransient::Reflections),
-            vol_fog_raw: tr(BuiltInTransient::VolFogRaw),
-            vol_fog_integrated: tr(BuiltInTransient::VolFogIntegrated),
             hdr_color: tr(BuiltInTransient::HdrColor),
             bloom_pyramid: tr(BuiltInTransient::BloomPyramid),
             bloom_mip_slots_s,

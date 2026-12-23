@@ -61,13 +61,6 @@ impl EngineRuntime {
                         gain_ev: env.exposure_ev.clamp(-8.0, 8.0),
                     }
                 };
-                self.render_config.atmosphere.fog_height_params[1] =
-                    (0.00022 * env.fog_density.clamp(0.0, 4.0)).max(0.0);
-                self.render_config.options.fog = if env.fog_density > 0.01 {
-                    engine_render_core::FogMode::Scene
-                } else {
-                    engine_render_core::FogMode::Off
-                };
                 self.render_config.atmosphere.cloud_layer[2] = env.cloud_coverage.clamp(0.0, 1.0);
                 self.render_config.options.clouds = if env.cloud_coverage > 0.01 {
                     engine_render_core::CloudMode::Scene

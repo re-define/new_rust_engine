@@ -1,5 +1,5 @@
 //! One receiver-to-light basis for the far projection, near clipmaps,
-//! shadow rays and fog. Celestial data still describes the physical sky.
+//! and shadow rays. Celestial data still describes the physical sky.
 use super::{CameraSnapshot, GpuLight, GpuVsmFrame, VSM_PAGE_WIDTHS};
 use glam::{Mat4, Vec3, Vec4};
 

@@ -1,4 +1,4 @@
-// Composite physical atmosphere, screen-space lighting and froxel fog.
+// Composite physical atmosphere and screen-space lighting.
 import common;
 #include "weather.slang"
 
@@ -9,11 +9,9 @@ struct EffectsPush {
     uint resolved_lighting_slot;
     uint sky_view_slot;
     uint sky_aerial_slot;
-    uint vol_fog_slot;
     uint out_hdr_slot;
     uint width;
     uint height;
-    uint _pad0;
 };
 
 [[vk::push_constant]] ConstantBuffer<EffectsPush> pc;
@@ -73,24 +71,6 @@ float4 sampleAerialLutTrilinear(uint aerial_slot, float2 uv, float dist_km) {
     return lerp(a0, a1, f);
 }
 
-float4 sampleVolFogTrilinear(uint vol_slot, float2 uv, float view_z) {
-    float z_norm = log(max(view_z, VF_Z_NEAR) / VF_Z_NEAR) / log(VF_Z_FAR / VF_Z_NEAR);
-    // Each froxel stores integration to its far face, not its midpoint.
-    float boundary=saturate(z_norm)*float(VF_D);
-    float slice_f=max(boundary-1,0.0);
-    uint s0 = uint(floor(slice_f));
-    uint s1 = min(s0 + 1u, VF_D - 1u);
-    float f = slice_f - float(s0);
-
-    float2 inset = 0.5 / float2(VF_W, VF_H);
-    float2 cuv = clamp(uv, inset, 1.0 - inset);
-    float2 uv0 = (float2(s0 % VF_SIDE, s0 / VF_SIDE) + cuv) / float(VF_SIDE);
-    float2 uv1 = (float2(s1 % VF_SIDE, s1 / VF_SIDE) + cuv) / float(VF_SIDE);
-    float4 v0 = gTextures[vol_slot].SampleLevel(gSamplers[3], uv0, 0);
-    float4 v1 = gTextures[vol_slot].SampleLevel(gSamplers[3], uv1, 0);
-    return lerp(float4(0,0,0,1),lerp(v0,v1,f),saturate(boundary));
-}
-
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void cs_main(uint3 tid : SV_DispatchThreadID) {
@@ -113,7 +93,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     if (pc.atmosphere_bda != 0) {
         GpuAtmosphereParams atmo = *(GpuAtmosphereParams*)pc.atmosphere_bda;
-        float ap_w = saturate(atmo.fog_albedo_and_aerial.w);
+        float ap_w = saturate(atmo.aerial_and_airglow.w);
         if (!is_sky && ap_w > 0.001) {
             // 1. Long-Range Physical Rayleigh + Mie 3D Aerial Perspective LUT (`0..32 km`)!
             float dist_m = length(pos);
@@ -128,7 +108,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
         // A shallow haze has horizontal optical depth. Never obscure the
         // ground directly under a high camera. At full extinction match the
-        // sky along *this* ray, before applying the shared near fog.
+        // sky along *this* ray.
         float4 band = atmo.horizon_haze;
         if (!is_sky && band.y > band.x) {
             float aloft = smoothstep(12., 150., cam.camera_world_pos.y);
@@ -140,13 +120,6 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                 float attenuation = smoothstep(start, end, range);
                 lit = lerp(lit, backdrop, attenuation);
             }
-        }
-
-        if (atmo.mist_density_and_globals.z > 0.5) {
-            // 2. Near/Mid `160×90×64` Froxel Volumetric Fog (VSM God-Rays + Local Light Shafts + Participating Medium)!
-            float view_z = is_sky ? VF_Z_FAR : max(-mul(cam.view, float4(pos, 1.0)).z, VF_Z_NEAR);
-            float4 vf = sampleVolFogTrilinear(pc.vol_fog_slot, uv, min(view_z, VF_Z_FAR));
-            lit = lit * vf.a + vf.rgb;
         }
     }
 

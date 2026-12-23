@@ -57,7 +57,7 @@ impl HiZLayout {
     }
 }
 
-/// Stable indices of the 13 built-in transient targets inside `FrameRenderTargets::transient`.
+/// Stable indices of the 11 built-in transient targets inside `FrameRenderTargets::transient`.
 /// Additional plugin-declared transient images follow at indices `>= BuiltInTransient::COUNT`.
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,31 +66,27 @@ pub enum BuiltInTransient {
     HdrColor = 1,
     LdrOutput = 2,
     RawDirect = 3,
-    VolFogRaw = 4,
-    Reflections = 5,
-    BloomPyramid = 6,
-    ShadowMask = 7,
-    GtaoRaw = 8,
-    GtaoFiltered = 9,
-    ResolvedLighting = 10,
-    RawIndirect = 11,
-    VolFogIntegrated = 12,
+    Reflections = 4,
+    BloomPyramid = 5,
+    ShadowMask = 6,
+    GtaoRaw = 7,
+    GtaoFiltered = 8,
+    ResolvedLighting = 9,
+    RawIndirect = 10,
 }
 
 impl BuiltInTransient {
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 11;
 
     #[inline]
     pub const fn index(self) -> usize {
         self as usize
     }
 
-    /// Declarative descriptors for all 13 built-in transient targets.
+    /// Declarative descriptors for all 11 built-in transient targets.
     /// Physical memory offsets and heap aliasing are computed automatically by
     /// `pack_transient_intervals` from the compiled `RenderSystemGraph`.
     pub fn descriptors() -> Vec<TransientImageDesc> {
-        use crate::layout::{FOG_ATLAS_SIDE, FOG_TILE};
-        let fog = FOG_TILE.map(|v| v * FOG_ATLAS_SIDE);
         let compute_s_u = ImageUsage::SAMPLED | ImageUsage::STORAGE;
         let rgba = Format::R16G16B16A16Sfloat;
         let mut ldr = TransientImageDesc::color_2d(
@@ -135,13 +131,6 @@ impl BuiltInTransient {
                 rgba,
                 compute_s_u,
                 &["Direct"],
-            ),
-            TransientImageDesc::color_2d(
-                "VolFogRaw",
-                TransientExtent::Fixed(fog),
-                rgba,
-                compute_s_u,
-                &["FogScattering"],
             ),
             TransientImageDesc::color_2d(
                 "ScreenReflections",
@@ -190,13 +179,6 @@ impl BuiltInTransient {
                 compute_s_u,
                 &["Indirect"],
             ),
-            TransientImageDesc::color_2d(
-                "VolFogIntegrated",
-                TransientExtent::Fixed(fog),
-                rgba,
-                compute_s_u,
-                &["VolumetricFog"],
-            ),
         ]
     }
 }
@@ -227,7 +209,7 @@ pub struct FrameRenderTargets {
     pub depth: GpuImage,
     pub motion: GpuImage,
     pub taa_history: [GpuImage; 2],
-    /// Dynamically interval-packed transient targets (13 built-ins + any plugin declarations).
+    /// Dynamically interval-packed transient targets (11 built-ins + any plugin declarations).
     pub transient: TransientTargetPool,
     pub readback_rgba8: GpuBuffer,
     pub readback_visibility: Option<GpuBuffer>,

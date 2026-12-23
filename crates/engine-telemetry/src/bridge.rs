@@ -183,7 +183,6 @@ impl DebugViewMode {
 pub struct EnvironmentControls {
     pub hour_of_day: f32,
     pub exposure_ev: f32,
-    pub fog_density: f32,
     pub cloud_coverage: f32,
     pub wind_strength: f32,
     pub debug_view: DebugViewMode,
@@ -195,7 +194,6 @@ impl Default for EnvironmentControls {
         Self {
             hour_of_day: 16.5,
             exposure_ev: 0.0,
-            fog_density: 1.0,
             cloud_coverage: 0.35,
             wind_strength: 1.0,
             debug_view: DebugViewMode::Lit,

@@ -97,7 +97,7 @@ impl Inputs {
         let changed = self.flags ^ old.flags;
         let geometry = self.surface == old.surface;
         let wind = a.ray_wind == b.ray_wind;
-        let sky = self.atmosphere == old.atmosphere && a.clouds == b.clouds && a.fog == b.fog;
+        let sky = self.atmosphere == old.atmosphere && a.clouds == b.clouds;
         let shadow = geometry
             && self.rays.primary == old.rays.primary
             && changed & CAMERA_FLAG_SUN_SHADOW == 0

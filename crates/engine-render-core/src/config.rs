@@ -135,12 +135,6 @@ pub enum CloudMode {
     Overcast,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum FogMode {
-    Scene,
-    #[default]
-    Off,
-}
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ParticleMode {
     Fireflies,
     Snow,
@@ -170,7 +164,6 @@ pub struct RenderOptions {
     pub reflections: SurfaceMode,
     pub transmission: SurfaceMode,
     pub clouds: CloudMode,
-    pub fog: FogMode,
     pub radiance_cache: RadianceMode,
     pub reflection_cache: ReflectionCache,
     pub denoise: DenoiseMode,
@@ -248,7 +241,7 @@ pub struct RenderConfig {
     pub page_budgets: crate::PageBudgets,
     pub enable_taa: bool,
     pub taa_blend: f32,
-    /// Scene-authored generic Atmosphere & Volumetric Fog parameter collection.
+    /// Scene-authored generic Atmosphere & Cloud parameter collection.
     pub atmosphere: GpuAtmosphereParams,
     /// Scene-authored generic World Surface Parameter Collection (triplanar terrain layers,
     /// top-coat deposition, and global wetness).

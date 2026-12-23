@@ -91,8 +91,7 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
                 source=FB_GI_RADIANCE;
                 if(far.hitWeight<=0)return 0;
                 hitDepth=far.distance;
-                float4 air=secondaryAir(cam,ray.point,ray.point+dir*far.distance);
-                return air.rgb*far.hitWeight+far.radiance*air.a;
+                return far.radiance;
             }
             incrementCounter(feedback,FB_GI_HW_RESUME);
             found=closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,limit,RC_EXTENT,PROBE_CONE,hit);
@@ -105,7 +104,6 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
     }
     bool moving=movingPath(ray.speed,target.speed,ray.depth);
     hitDepth=length(target.p-ray.point)*(moving?-1:1);
-    float4 air=secondaryAir(cam,ray.point,target.p);
     uint job=((uint*)pc.work)[4+ray.output];
     SampleSequence filter={cam.screen_and_counts.w,mixBits(job^0x317b94d9u)};
     RadianceRecord l=(RadianceRecord)0;
@@ -116,7 +114,7 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
         float3 outgoing=screen?direct+target.diffuse*unpackRadiance(l.incoming)
                               :unpackRadiance(l.outgoing);
         incrementCounter(viewFeedback(cam),FB_GI_REUSE);
-        return throughAir(air,outgoing);
+        return outgoing;
     }
     // Atomic compaction can reorder workgroups. Use the packed probe,
     // direction and child for both shading and continuation, never the
@@ -130,10 +128,10 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
     if(!continuation && any(target.diffuse>0)) {
         uint seed=mixBits(job^mixBits(cam.screen_and_counts.w));
         float3 next=cosineDirection(target.n,seed^0x5763b91du);
-        enqueueBounce(offsetSurface(target.p,target.ng,next),next,target.diffuse*air.w,ray.output);
+        enqueueBounce(offsetSurface(target.p,target.ng,next),next,target.diffuse,ray.output);
     }
 #endif
-    return throughAir(air,direct);
+    return direct;
 }
 
 [shader("compute")]

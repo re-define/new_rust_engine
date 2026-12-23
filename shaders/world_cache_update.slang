@@ -1,5 +1,5 @@
 import common;
-#include "air_segment.slang"
+#include "weather.slang"
 #include "sampling/sequence.slang"
 #include "sampling/dispatch_queue.slang"
 #include "world_cache.slang"
@@ -132,9 +132,7 @@ float3 continuationRadiance(GpuCamera cam,WorldVertex next,uint row) {
            sameSurface(next.surface,surfaceRecords(pc.cache)[other]))
             value=unpackRadiance(old.outgoing);
     }
-    float4 air=secondaryAir(cam,recordPosition(cam,surfaceRecords(pc.cache)[row]),
-                                 recordPosition(cam,next.surface));
-    return throughAir(air,value);
+    return value;
 }
 // Parent lookup must complete before Publish writes a new generation.
 // Use full signed cells rather than right-shifting a truncated address.
