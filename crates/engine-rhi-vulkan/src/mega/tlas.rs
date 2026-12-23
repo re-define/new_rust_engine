@@ -63,9 +63,9 @@ impl RayTopLevel {
         allocate_cpu_input: bool,
     ) -> Result<()> {
         let khr = d.rt_khr.as_ref().context("ray queries unavailable")?;
-        let needs_realloc = slot.as_ref().is_none_or(|s| {
-            s.capacity < min_capacity || (allocate_cpu_input && s.input.is_none())
-        });
+        let needs_realloc = slot
+            .as_ref()
+            .is_none_or(|s| s.capacity < min_capacity || (allocate_cpu_input && s.input.is_none()));
         if !needs_realloc {
             return Ok(());
         }
@@ -163,7 +163,9 @@ impl RayTopLevel {
         let s = slot.as_mut().unwrap();
         let (src, update) = match refit_from {
             Some((src_handle, src_count))
-                if count > 0 && src_count == count && src_handle != vk::AccelerationStructureKHR::null() =>
+                if count > 0
+                    && src_count == count
+                    && src_handle != vk::AccelerationStructureKHR::null() =>
             {
                 (src_handle, true)
             }

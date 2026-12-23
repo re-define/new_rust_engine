@@ -4,10 +4,7 @@ use super::{Access, Callback, Kernel, Node, PageView, Phase, Region, Schedule};
 use crate::{
     World,
     ecs::{
-        Commands, SystemContext,
-        archetype::Packed,
-        pages::ActivityMasks,
-        resources::ResourceSlot,
+        Commands, SystemContext, archetype::Packed, pages::ActivityMasks, resources::ResourceSlot,
         sparse::TypeErasedSparse,
     },
 };
@@ -154,11 +151,7 @@ fn run_typed_region(
     }
 
     // Validate resources and compute level-aligned change ticks before borrowing storage.
-    let min_level = dag_nodes
-        .iter()
-        .map(|&idx| levels[idx])
-        .min()
-        .unwrap_or(0);
+    let min_level = dag_nodes.iter().map(|&idx| levels[idx]).min().unwrap_or(0);
     let max_level = dag_nodes
         .iter()
         .map(|&idx| levels[idx])
@@ -254,12 +247,8 @@ fn run_typed_region(
         .iter_mut()
         .map(|(&ty, slot)| (ty, SyncPtr(slot as *mut ResourceSlot)))
         .collect();
-    let sparse: HashMap<TypeId, &dyn TypeErasedSparse> = w
-        .sparse
-        .sets
-        .iter()
-        .map(|(&ty, s)| (ty, &**s))
-        .collect();
+    let sparse: HashMap<TypeId, &dyn TypeErasedSparse> =
+        w.sparse.sets.iter().map(|(&ty, s)| (ty, &**s)).collect();
 
     let storage = RegionStorage {
         pages,

@@ -716,8 +716,8 @@ impl PersistentRayPool {
                 self.clear_slots.push(slot as u32);
             }
         }
-        let dyn_topology_changed = self.dyn_count != self.prev_dyn_count
-            || self.dyn_blas_hash != self.prev_dyn_blas_hash;
+        let dyn_topology_changed =
+            self.dyn_count != self.prev_dyn_count || self.dyn_blas_hash != self.prev_dyn_blas_hash;
         self.prev_dyn_count = self.dyn_count;
         self.prev_dyn_blas_hash = self.dyn_blas_hash;
 
@@ -831,11 +831,7 @@ impl PersistentRayPool {
                 total_motion,
                 MOTION_TAIL_CAPACITY
             );
-            if upload
-                .motion
-                .as_ref()
-                .is_none_or(|b| b.size < total_motion)
-            {
+            if upload.motion.as_ref().is_none_or(|b| b.size < total_motion) {
                 upload.motion = Some(GpuBuffer::new(
                     Arc::clone(d),
                     MemoryClass::RayTracing,

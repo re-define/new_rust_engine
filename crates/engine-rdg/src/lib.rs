@@ -14,6 +14,7 @@ mod plan;
 pub mod transient;
 mod validation;
 
+pub use capture::{QueueBatch, RenderGraphCapture};
 use engine_core::system_graph::GraphSnapshot;
 use engine_rhi::{
     AccelerationKernel, AccessFlags, BarrierPlan, BufferBarrierDesc, BufferHandle,
@@ -25,7 +26,6 @@ use engine_rhi::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-pub use capture::{QueueBatch, RenderGraphCapture};
 pub use transient::{RdgGanttBar, TransientInterval};
 
 /// Physical backing info registered into RDG for an imported/transient image resource.
@@ -1000,11 +1000,7 @@ impl GpuSystemGraph {
 
     /// Import a persistent buffer whose last use was compute on Graphics.
     /// The next frame can start before the previous GPU dispatch has retired.
-    pub fn import_graphics_compute(
-        &mut self,
-        handle: BufferHandle,
-        indirect: bool,
-    ) -> RdgBufferId {
+    pub fn import_graphics_compute(&mut self, handle: BufferHandle, indirect: bool) -> RdgBufferId {
         let id = self.track_buffer(handle);
         let b = &mut self.buffers[id.0 as usize].whole;
         b.stage = StageFlags::COMPUTE_SHADER;

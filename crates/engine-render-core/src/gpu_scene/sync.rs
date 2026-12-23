@@ -51,8 +51,11 @@ impl GpuSceneCache {
         for (slot, inst) in self.instances.previous[..dyn_end].iter().enumerate() {
             let bs = inst.bounds_sphere;
             if bs[3] >= 0.0 {
-                self.spatial_culling
-                    .upsert(slot as u32, glam::Vec3::new(bs[0], bs[1], bs[2]), bs[3]);
+                self.spatial_culling.upsert(
+                    slot as u32,
+                    glam::Vec3::new(bs[0], bs[1], bs[2]),
+                    bs[3],
+                );
             }
         }
         for (offset, inst) in self.instances.previous[st_start..].iter().enumerate() {

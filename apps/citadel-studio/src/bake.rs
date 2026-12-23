@@ -65,7 +65,10 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
             &mut seen_hashes,
         )?;
         if summary.joint_parts != 0 {
-            println!("MegaGeometry  {} joint-local templates", summary.joint_parts);
+            println!(
+                "MegaGeometry  {} joint-local templates",
+                summary.joint_parts
+            );
         }
 
         total_baked += summary.baked_dags;

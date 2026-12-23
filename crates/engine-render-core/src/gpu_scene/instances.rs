@@ -93,7 +93,8 @@ impl Instances {
         self.patches.clear();
         self.motion.clear();
         self.indirect.clear();
-        self.dag.begin(self.dyn_high_water, self.blocks.static_low_water());
+        self.dag
+            .begin(self.dyn_high_water, self.blocks.static_low_water());
 
         self.assign_epoch = self.assign_epoch.wrapping_add(1).max(1);
         let epoch = self.assign_epoch;

@@ -10,16 +10,7 @@ use std::sync::Arc;
 
 /// Compact 32-bit interned handle to a registered hierarchical gameplay tag.
 #[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    serde::Serialize,
-    serde::Deserialize,
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub struct GameplayTag(pub u32);
 

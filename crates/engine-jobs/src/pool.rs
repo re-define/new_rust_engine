@@ -579,46 +579,6 @@ impl WorkerPool {
         });
     }
 
-    /// Run a compiled batch on disjoint slots without building a temporary
-    /// vector of references. Indices must be strictly increasing and in bounds.
-    pub fn for_each_selected_mut<T: Send>(
-        &self,
-        items: &mut [T],
-        indices: &[usize],
-        f: impl Fn(&mut T) + Sync,
-    ) {
-        self.for_each_selected_mut_with_priority(JobPriority::High, items, indices, f);
-    }
-
-    pub fn for_each_selected_mut_with_priority<T: Send>(
-        &self,
-        priority: JobPriority,
-        items: &mut [T],
-        indices: &[usize],
-        f: impl Fn(&mut T) + Sync,
-    ) {
-        let Some(&last) = indices.last() else { return };
-        assert!(last < items.len() && indices.windows(2).all(|p| p[0] < p[1]));
-        let f_ref = &f;
-        self.scope_with_priority(priority, |s| {
-            let mut selected = Vec::with_capacity(indices.len());
-            let mut rem = items;
-            let mut base = 0usize;
-            for &idx in indices {
-                let rel = idx - base;
-                let (_, tail) = rem.split_at_mut(rel);
-                let (slot, after) = tail.split_at_mut(1);
-                rem = after;
-                base = idx + 1;
-                selected.push(&mut slot[0]);
-            }
-            s.spawn_batch_with_priority(
-                priority,
-                selected.into_iter().map(|item| move |_| f_ref(item)),
-            );
-        });
-    }
-
     /// Independent, non-overlapping borrows. Return the number of items processed.
     pub fn count_chunks_mut<T: Send>(
         &self,
@@ -919,16 +879,6 @@ impl<'scope, 'env> JobScope<'scope, 'env> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-
-    #[test]
-    fn sparse_wave_visits_exactly_the_requested_slots() {
-        let pool = WorkerPool::new("sparse", 2);
-        let mut items = [0; 13];
-        for selection in [&[][..], &[3], &[0, 2, 6, 7, 12]] {
-            pool.for_each_selected_mut(&mut items, selection, |n| *n += 1);
-        }
-        assert_eq!(items, [1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1]);
-    }
 
     #[test]
     fn parallel_for_sums_correctly() {

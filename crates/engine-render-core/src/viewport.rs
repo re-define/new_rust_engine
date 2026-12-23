@@ -82,9 +82,7 @@ impl ViewportState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        CameraSnapshot, LightingDemand, RenderConfig, config::RayDemand, history::Inputs,
-    };
+    use crate::{CameraSnapshot, LightingDemand, RenderConfig, config::RayDemand, history::Inputs};
     use engine_core::time::{EngineClock, FrameInput};
     use glam::{DVec3, Vec3};
 
@@ -126,16 +124,28 @@ mod tests {
         // Cold frame resets both histories independently.
         let p0 = primary_hist.advance(&cam_primary, t0, inputs);
         let s0 = pip_hist.advance(&cam_pip, t0, inputs);
-        assert_ne!(p0.flags & crate::layout::draw_flags::CAMERA_FLAG_CAMERA_CUT, 0);
-        assert_ne!(s0.flags & crate::layout::draw_flags::CAMERA_FLAG_CAMERA_CUT, 0);
+        assert_ne!(
+            p0.flags & crate::layout::draw_flags::CAMERA_FLAG_CAMERA_CUT,
+            0
+        );
+        assert_ne!(
+            s0.flags & crate::layout::draw_flags::CAMERA_FLAG_CAMERA_CUT,
+            0
+        );
 
         // Teleporting PiP camera resets only PiP history while Primary stays temporally valid!
         let mut cam_pip_jumped = cam_pip.clone();
         cam_pip_jumped.world_pos = DVec3::new(-500.0, 10.0, 800.0);
         let p1 = primary_hist.advance(&cam_primary, t1, inputs);
         let s1 = pip_hist.advance(&cam_pip_jumped, t1, inputs);
-        assert_eq!(p1.flags & crate::layout::draw_flags::CAMERA_FLAG_CAMERA_CUT, 0);
-        assert_ne!(s1.flags & crate::layout::draw_flags::CAMERA_FLAG_CAMERA_CUT, 0);
+        assert_eq!(
+            p1.flags & crate::layout::draw_flags::CAMERA_FLAG_CAMERA_CUT,
+            0
+        );
+        assert_ne!(
+            s1.flags & crate::layout::draw_flags::CAMERA_FLAG_CAMERA_CUT,
+            0
+        );
         assert!(ViewportId::PRIMARY.is_primary());
         assert!(!ViewportId::new(1).is_primary());
     }

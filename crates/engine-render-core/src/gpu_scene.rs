@@ -753,13 +753,8 @@ impl GpuSceneCache {
         if id == self.active_viewport || self.secondary_viewports.contains_key(&id) {
             return Ok(());
         }
-        let state = crate::ViewportState::new(
-            id,
-            &self.device,
-            &self.bindless,
-            extent,
-            transient_plan,
-        )?;
+        let state =
+            crate::ViewportState::new(id, &self.device, &self.bindless, extent, transient_plan)?;
         self.secondary_viewports.insert(id, state);
         Ok(())
     }

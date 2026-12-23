@@ -131,7 +131,8 @@ pub(super) fn run(
         dir.join("render.json"),
         serde_json::to_vec_pretty(&render_json)?,
     )?;
-    let page = engine_harness::graphs::render_html(&json!({"world":world_json,"render":render_json}));
+    let page =
+        engine_harness::graphs::render_html(&json!({"world":world_json,"render":render_json}));
     fs::write(dir.join("systems.html"), page)?;
     println!(
         "Frame {} | {} world systems | {} render systems | {} live GPU systems | {} batches | {}",

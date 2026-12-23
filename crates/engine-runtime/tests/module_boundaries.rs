@@ -80,6 +80,24 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
                     !matches!(to, "engine-mover" | "engine-physics"),
                     "use motion contracts: {name} -> {to}"
                 ),
+                "engine-rdg" => assert!(
+                    !matches!(
+                        to,
+                        "engine-rhi-vulkan" | "ash" | "engine-render-core" | "engine-ui"
+                    ),
+                    "engine-rdg must remain pure RHI with zero Vulkan or renderer imports: {name} -> {to}"
+                ),
+                "engine-baker" => assert!(
+                    !matches!(
+                        to,
+                        "engine-ui" | "gpui" | "mp4" | "openh264" | "engine-runtime"
+                    ),
+                    "engine-baker must remain headless with zero UI/video/runtime deps: {name} -> {to}"
+                ),
+                "engine-harness" => assert!(
+                    !matches!(to, "engine-ui" | "gpui"),
+                    "engine-harness must remain headless with zero UI deps: {name} -> {to}"
+                ),
                 "engine-world" => assert!(
                     !matches!(
                         to,
@@ -110,12 +128,6 @@ fn rdg_core_has_zero_vulkan_imports() {
             }
         }
     }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine-render-core/src");
-    let rdg_rs = root.join("rdg.rs");
-    let text = std::fs::read_to_string(&rdg_rs).expect("read rdg.rs");
-    assert!(
-        !text.contains("engine_rhi_vulkan") && !text.contains("ash::vk"),
-        "rdg.rs must remain backend-agnostic"
-    );
-    check_dir(&root.join("rdg"));
+    let rdg_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine-rdg/src");
+    check_dir(&rdg_src);
 }

@@ -2,9 +2,7 @@
 //! render feature encoders, and resource-lifetime auditors without a Vulkan driver or GPU.
 
 use crate::commands::{BarrierPlan, ResourceAuditFrame, ResourceSiteDesc};
-use crate::encoder::{
-    ImmediateEncoder, RayTracingBackend, RayTracingCapabilities, RenderEncoder,
-};
+use crate::encoder::{ImmediateEncoder, RayTracingBackend, RayTracingCapabilities, RenderEncoder};
 use crate::handles::{
     BufferHandle, DeviceSize, ImageHandle, ImageViewHandle, PipelineHandle, PipelineLayoutHandle,
 };
@@ -146,20 +144,17 @@ impl RenderEncoder for MockRenderEncoder {
     }
 
     fn bind_index_buffer(&self, buffer: BufferHandle, offset: u64, index_type: IndexType) {
-        self.commands.lock().unwrap().push(MockCmd::BindIndexBuffer {
-            buffer,
-            offset,
-            index_type,
-        });
+        self.commands
+            .lock()
+            .unwrap()
+            .push(MockCmd::BindIndexBuffer {
+                buffer,
+                offset,
+                index_type,
+            });
     }
 
-    fn draw(
-        &self,
-        vertex_count: u32,
-        instance_count: u32,
-        first_vertex: u32,
-        first_instance: u32,
-    ) {
+    fn draw(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
         self.commands.lock().unwrap().push(MockCmd::Draw {
             vertex_count,
             instance_count,
@@ -451,12 +446,15 @@ pub struct MockAuditAccess {
     pub write: bool,
 }
 
+/// Physical transient alias span `(heap_id, byte_range)` recorded by [`MockResourceAudit`].
+pub type AliasSpan = (u32, Range<u64>);
+
 /// Headless [`ResourceAuditFrame`] double for validating RDG manifests without Vulkan.
 #[derive(Debug, Default)]
 pub struct MockResourceAudit {
     pub strict_imports: bool,
-    pub imported_images: HashMap<ImageHandle, (ImageViewHandle, Option<(u32, Range<u64>)>)>,
-    pub imported_buffers: HashMap<BufferHandle, Option<(u32, Range<u64>)>>,
+    pub imported_images: HashMap<ImageHandle, (ImageViewHandle, Option<AliasSpan>)>,
+    pub imported_buffers: HashMap<BufferHandle, Option<AliasSpan>>,
     pub image_slots: Vec<(ImageHandle, u32, u32)>,
     pub image_audits: Vec<(ImageHandle, MockAuditAccess)>,
     pub buffer_audits: Vec<(BufferHandle, MockAuditAccess)>,
@@ -579,7 +577,10 @@ mod tests {
 
     #[test]
     fn mock_rt_backend_classifies_all_tiers() {
-        assert_eq!(MockRayTracingBackend::none().ray_tracing_tier(), RayTracingTier::None);
+        assert_eq!(
+            MockRayTracingBackend::none().ray_tracing_tier(),
+            RayTracingTier::None
+        );
         assert_eq!(
             MockRayTracingBackend::standard_khr().ray_tracing_tier(),
             RayTracingTier::StandardKhr

@@ -221,7 +221,11 @@ impl World {
 
     /// Attach a dot-separated hierarchical gameplay tag (e.g. `"Status.Combat.Stunned"`) to
     /// `entity` via zero-migration `StoragePolicy::Sparse` storage.
-    pub fn add_gameplay_tag(&mut self, entity: EntityId, tag_name: &str) -> engine_core::GameplayTag {
+    pub fn add_gameplay_tag(
+        &mut self,
+        entity: EntityId,
+        tag_name: &str,
+    ) -> engine_core::GameplayTag {
         let tag = self
             .resource_mut::<engine_core::GameplayTagRegistry>()
             .expect("World always owns GameplayTagRegistry")
