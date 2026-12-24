@@ -186,6 +186,7 @@ pub struct SkyLutDirtyKey {
 pub struct SkyDynamicCache {
     pub last_key: Option<SkyLutDirtyKey>,
     pub prefilter_remaining_bands: u8,
+    pub cloud_field_coverage: Option<u32>,
 }
 
 /// Persistent fixed-resolution SkyAtmosphere LUTs + L2 SH buffer stored in `FeatureStorage`.

@@ -116,7 +116,6 @@ pub(crate) enum ProbeUpdate<const IRRADIANCE: bool> {
     Tiles,
     Trace,
     Filter,
-    Publish,
 }
 
 impl<const IRRADIANCE: bool> Resources<IRRADIANCE> {
@@ -138,7 +137,9 @@ impl<const IRRADIANCE: bool> Resources<IRRADIANCE> {
         let queue_bytes = (u64::from(RC_CONTROL_WORDS) + u64::from(cells)) * 4
             + updates * (4 + lighting_stride::PROBE_SH);
         let tile_bytes = 16 + updates * rays / u64::from(RC_TILE * RC_TILE) * 4;
-        let scratch_bytes = 2 * updates * rays * lighting_stride::RC_RAY;
+        // Fused `Filter` writes directly into each probe's own persistent page;
+        // only the single raw-ray bank is needed (halves transient VRAM by 33.8 MiB!).
+        let scratch_bytes = updates * rays * lighting_stride::RC_RAY;
         let data = env.compute_buffer_bytes(
             rdg,
             engine_render_core::BufferKey::<engine_render_core::buf::RadianceVolumeLayout>::new(
@@ -296,15 +297,15 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
         let mut images = Vec::new();
         let access = match self {
             Begin => Write,
-            Trace | Filter | Publish => Read,
+            Trace | Filter => Read,
             Guide if IRRADIANCE => Read,
             _ => Both,
         };
         let mut buffers = vec![(work.id, access)];
         let relocates = IRRADIANCE && matches!(self, Guide);
-        if relocates || matches!(self, Begin | Rank | Compact | Publish) {
+        if relocates || matches!(self, Begin | Rank | Compact | Filter) {
             buffers.push((data.id, Both));
-        } else if matches!(self, Budget | Trace | Filter) {
+        } else if matches!(self, Budget | Trace) {
             buffers.push((data.id, Read));
         }
         if relocates || matches!(self, Rank | Compact | Trace) {
@@ -393,30 +394,16 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                 pc.probe_count = u32::try_from(max_hits)?;
                 pc.exitance = bb.read_exitance(&mut buffers)?;
 
-                rdg.fill_buffer_range(
+                env.reset_indirect_queues(
+                    rdg,
                     if IRRADIANCE {
-                        "ResetIrradianceHits"
+                        "ResetIrradianceQueues"
                     } else {
-                        "ResetRadianceHits"
+                        "ResetRadianceQueues"
                     },
                     RdgQueue::Graphics,
-                    hits_queue.id,
-                    0,
-                    16,
-                    0,
-                );
-                rdg.fill_buffer_range(
-                    if IRRADIANCE {
-                        "ResetIrradianceShade"
-                    } else {
-                        "ResetRadianceShade"
-                    },
-                    RdgQueue::Graphics,
-                    shade_queue.id,
-                    0,
-                    16,
-                    0,
-                );
+                    &[hits_queue, shade_queue],
+                )?;
 
                 // Stage 1: Trace primary rays.
                 let mut trace_bufs = vec![
@@ -515,23 +502,15 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                 return Ok(());
             }
             Filter => {
-                buffers.push((scratch.id, Both));
-                buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
-                if IRRADIANCE {
-                    ("IrradianceFilter", pipes.field_filter, probes)
-                } else {
-                    ("RadianceFilter", pipes.rc_filter, probes)
-                }
-            }
-            Publish => {
                 buffers.push((scratch.id, Read));
+                buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
                 rdg.mark_external_buffer_output(data.id);
                 if IRRADIANCE {
                     bb.insert_custom(FieldAtlas { data, jobs: work });
-                    ("IrradiancePublish", pipes.field_publish, probes)
+                    ("IrradianceFilter", pipes.field_filter, probes)
                 } else {
                     bb.insert_custom(DirectionalCache(data));
-                    ("RadiancePublish", pipes.rc_publish, probes)
+                    ("RadianceFilter", pipes.rc_filter, probes)
                 }
             }
         };

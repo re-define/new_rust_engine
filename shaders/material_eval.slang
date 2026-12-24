@@ -107,20 +107,36 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
             coat_mask = saturate(max(high_coat, low_patch * 0.82) * coat_cov);
         }
 
-        float strength=lerp(ws.coat_altitude.w,0.24,coat_mask);
-        TerrainMaps maps=sampleTerrainMaps(vf,cam,mat,abs_wp,ddx_wp,ddy_wp,wn,
-            ws.triplanar_scales,strength,px,svt_mip_bias);
         float steep_mask = smoothstep(ws.strata_mask_params.z, ws.strata_mask_params.w, 1.0 - wn.y);
         float strata_mask = steep_mask
             * smoothstep(0.32, 0.68, macro_n * 0.65 + strata_n * 0.35)
             * smoothstep(ws.strata_mask_params.x, ws.strata_mask_params.y, abs_wp.y)
             * saturate(ws.strata_tint_strength.w);
-        float3 rock_albedo = lerp(maps.base * 0.72, maps.strata * ws.strata_tint_strength.rgb, strata_mask);
-
         float slope_flat = smoothstep(ws.ground_mask_params.z, ws.ground_mask_params.w, wn.y);
         float ground_mask = slope_flat
             * (1.0 - smoothstep(ws.ground_mask_params.x, ws.ground_mask_params.y, abs_wp.y));
-        float3 blended = lerp(rock_albedo, maps.ground * ws.ground_tint_prop_alt.rgb, ground_mask * 0.85);
+        float ground_w = ground_mask * 0.85;
+
+        // Bitmask of terrain VT layers with non-zero blend contribution (skip 50-70% of VTs!).
+        uint layerMask = 1u << 4u; // normal map always evaluated
+        if (mat.tex_slots.w != 0xFFFFFFFFu) layerMask |= 1u << 5u; // ORM modulates metallic & roughness
+        if (coat_mask > 0.001) layerMask |= 1u << 1u;
+        if (coat_mask < 0.999) {
+            bool need_ground = ground_w > 0.001;
+            bool need_strata = strata_mask > 0.001 && ground_w < 0.999;
+            if (need_ground) layerMask |= 1u << 3u;
+            if (need_strata) layerMask |= 1u << 2u;
+            bool need_base = (strata_mask < 0.999 && ground_w < 0.999)
+                || (need_strata && mat.extra_slots.y == 0xFFFFFFFFu)
+                || (need_ground && mat.extra_slots.z == 0xFFFFFFFFu);
+            if (need_base) layerMask |= 1u << 0u;
+        }
+
+        float strength=lerp(ws.coat_altitude.w,0.24,coat_mask);
+        TerrainMaps maps=sampleTerrainMaps(vf,cam,mat,abs_wp,ddx_wp,ddy_wp,wn,
+            ws.triplanar_scales,strength,px,svt_mip_bias,layerMask);
+        float3 rock_albedo = lerp(maps.base * 0.72, maps.strata * ws.strata_tint_strength.rgb, strata_mask);
+        float3 blended = lerp(rock_albedo, maps.ground * ws.ground_tint_prop_alt.rgb, ground_w);
 
         // Sample terrain ORM triplanarly when authored (R=AO, G=Roughness, B=Metallic)
         if (mat.tex_slots.w != 0xFFFFFFFFu) {

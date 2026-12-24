@@ -121,7 +121,7 @@ impl RenderSystem for Reflections {
         let albedo = rdg.image_info(bb.gbuf_albedo).sampled_slot;
         let sky_slot = rdg.image_info(sky.prefilter).sampled_slot;
         let brdf_slot = scene.lighting_luts.brdf;
-        let output_slot = rdg.image_info(bb.reflections).storage_slot;
+        let output_slot = rdg.image_info(bb.resolved_lighting).storage_slot;
         let motion_slot = rdg.image_info(bb.motion_vectors).sampled_slot;
         debug_assert!(w < 65536 && h < 65536);
         debug_assert!(normal < 65536 && albedo < 65536 && sky_slot < 65536 && brdf_slot < 65536);
@@ -171,8 +171,7 @@ impl RenderSystem for Reflections {
             pc.work = work.address;
             pc.hits = hits.address;
 
-            rdg.fill_buffer_range("ResetReflectionWork", RdgQueue::Graphics, work.id, 0, 16, 0);
-            rdg.fill_buffer_range("ResetReflectionHits", RdgQueue::Graphics, hits.id, 0, 16, 0);
+            env.reset_indirect_queues(rdg, "ResetReflectionQueues", RdgQueue::Graphics, &[work, hits])?;
 
             // Stage 1: Classify active pixels into `work` and zero inactive `signal` entries.
             let classify_images = vec![
@@ -303,7 +302,14 @@ impl RenderSystem for Reflections {
             return Ok(());
         }
 
-        let mut images = vec![Image::all(bb.resolved_lighting, Access::ShaderSampledRead)];
+        let mut images = if matches!(self, Self::Composite) {
+            vec![Image::all(
+                bb.resolved_lighting,
+                Access::ComputeStorageReadWrite,
+            )]
+        } else {
+            vec![Image::all(bb.resolved_lighting, Access::ShaderSampledRead)]
+        };
         let mut buffers = vec![(env_specular.id, Buffer::ComputeStorageRead)];
         let (name, pipeline) = match self {
             Self::Trace => {
@@ -345,8 +351,6 @@ impl RenderSystem for Reflections {
             }
             Self::Composite => {
                 buffers.push((signal.id, Buffer::ComputeStorageRead));
-                images.push(Image::all(bb.reflections, Access::ComputeStorageWrite));
-                std::mem::swap(&mut bb.resolved_lighting, &mut bb.reflections);
                 ("ReflectionComposite", pipes.reflections_composite)
             }
         };

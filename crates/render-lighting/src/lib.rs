@@ -70,6 +70,16 @@ pub(crate) enum SkyLut {
     Prefilter,
 }
 impl SkyLut {
+    fn cloud_coverage_bits(env: &RenderContext) -> u32 {
+        match env.config.options.clouds {
+            engine_render_core::CloudMode::Clear => 0.0f32.to_bits(),
+            engine_render_core::CloudMode::Overcast => 0.65f32.to_bits(),
+            engine_render_core::CloudMode::Scene => {
+                env.config.atmosphere.cloud_layer[2].to_bits()
+            }
+        }
+    }
+
     fn dirty_key(env: &RenderContext) -> engine_render_core::SkyLutDirtyKey {
         let cam = &env.snapshot.camera;
         let lights = &env.snapshot.scene.lights;
@@ -117,7 +127,16 @@ impl RenderSystem for SkyLut {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         let state = env.gpu_scene.features.get::<engine_render_core::SkyState>();
         match self {
-            Self::Clouds => env.config.clouds_enabled(),
+            Self::Clouds => {
+                if !env.config.clouds_enabled() {
+                    return false;
+                }
+                let Some(s) = state else {
+                    return true;
+                };
+                s.dynamic_cache.lock().unwrap().cloud_field_coverage
+                    != Some(Self::cloud_coverage_bits(env))
+            }
             Self::Transmittance => state.as_ref().is_none_or(|s| !s.transmittance_ready()),
             Self::MultiScatter => state.as_ref().is_none_or(|s| !s.multiscatter_ready()),
             Self::View | Self::Irradiance => {
@@ -154,6 +173,10 @@ impl RenderSystem for SkyLut {
         let sky = engine_render_core::SkyState::bind_frame(env.gpu_scene, rdg, bb)?;
         let sky_state = engine_render_core::SkyState::get(env.gpu_scene)?;
         match self {
+            Clouds => {
+                sky_state.dynamic_cache.lock().unwrap().cloud_field_coverage =
+                    Some(Self::cloud_coverage_bits(env));
+            }
             Transmittance => sky_state.mark_transmittance_baked(),
             MultiScatter => sky_state.mark_multiscatter_baked(),
             Prefilter => {

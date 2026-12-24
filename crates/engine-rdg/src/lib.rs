@@ -63,6 +63,10 @@ pub enum RdgUsage {
     ShaderSampledRead,
     ComputeStorageWrite,
     ComputeStorageReadWrite,
+    /// Disjoint-pixel compute image writes (e.g. material shading bins) that synchronize
+    /// with non-overlap writers/readers before & after, while allowing consecutive
+    /// `ComputeStorageOverlap` dispatches to overlap concurrently on GPU SMs with ZERO WAW flush.
+    ComputeStorageOverlap,
     /// Providers can clear or copy the output before compute evaluation.
     ExternalWrite,
     TransferSrc,
@@ -105,7 +109,7 @@ impl RdgUsage {
                 },
                 AccessFlags::SHADER_SAMPLED_READ,
             ),
-            Self::ComputeStorageWrite => (
+            Self::ComputeStorageWrite | Self::ComputeStorageOverlap => (
                 ImageLayout::General,
                 StageFlags::COMPUTE_SHADER,
                 AccessFlags::SHADER_STORAGE_WRITE,
@@ -149,6 +153,7 @@ impl RdgUsage {
                 | Self::DepthAttachmentWrite
                 | Self::ComputeStorageWrite
                 | Self::ComputeStorageReadWrite
+                | Self::ComputeStorageOverlap
                 | Self::ExternalWrite
                 | Self::TransferDst
         )
@@ -640,6 +645,7 @@ struct SubresourceTrack {
     visible_accesses: AccessFlags,
     ever_written: bool,
     last_was_write: bool,
+    last_was_overlap: bool,
     last_pass_in_batch: Option<usize>,
     last_batch_idx: Option<usize>,
     last_queue: RhiQueueKind,
@@ -913,6 +919,7 @@ impl GpuSystemGraph {
             visible_accesses: AccessFlags::NONE,
             ever_written: false,
             last_was_write: false,
+            last_was_overlap: false,
             last_pass_in_batch: None,
             last_batch_idx: None,
             last_queue: RhiQueueKind::Graphics,

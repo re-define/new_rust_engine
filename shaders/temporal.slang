@@ -17,6 +17,18 @@ struct Receiver {
     float4 motion;
     uint lighting;
 };
+bool receiverShadow(GpuCamera cam,uint2 px,out Receiver s) {
+    s=(Receiver)0;
+    uint64_t v64=((uint64_t*)pc.vis)[px.y*cam.screen_and_counts.x+px.x];
+    if(v64==0ull)return false;
+    float a;
+    bool sggx;
+    if(!unpackGbufNormal(gTextures[pc.normal].Load(int3(px,0)),s.n,s.roughness,sggx,a)) return false;
+    float rev_z=asfloat(uint(v64>>32ull));
+    s.depth=cam.cull_limits.w/max(rev_z,1e-7);
+    s.motion=gTextures[pc.motion].Load(int3(px,0));
+    return s.motion.w>0;
+}
 bool receiver(GpuCamera cam,uint2 px,out Receiver s) {
     s=(Receiver)0;
     float a;
@@ -54,7 +66,7 @@ void cs_shadow(uint3 id:SV_DispatchThreadID){
     if(i==0) stampPixels(cam,pc.current,1);
     Receiver s;
     uint4 outValue=uint4(asuint(1.0),0,0,0);
-    if(receiver(cam,px,s)) {
+    if(receiverShadow(cam,px,s)) {
         // Local emitters cannot invalidate primary shadow visibility.
         s.lighting=mixBits(cam.skyRevision^cam.surfaceEpoch)>>18;
         float v=saturate(gTextures[pc.image].Load(int3(px,0)).r);

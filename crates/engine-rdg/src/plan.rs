@@ -285,7 +285,10 @@ impl GpuSystemGraph {
                 for &a in &system.image_accesses {
                     if a.full_overwrite
                         && a.usage.is_write()
-                        && a.usage != RdgUsage::ComputeStorageReadWrite
+                        && !matches!(
+                            a.usage,
+                            RdgUsage::ComputeStorageReadWrite | RdgUsage::ComputeStorageOverlap
+                        )
                     {
                         slots.for_each_image_slot(&self.images, a, |s| live[s] = false);
                     }
@@ -309,7 +312,10 @@ impl GpuSystemGraph {
                 for &a in &system.image_accesses {
                     let is_pure_overwrite = a.full_overwrite
                         && a.usage.is_write()
-                        && a.usage != RdgUsage::ComputeStorageReadWrite;
+                        && !matches!(
+                            a.usage,
+                            RdgUsage::ComputeStorageReadWrite | RdgUsage::ComputeStorageOverlap
+                        );
                     if !is_pure_overwrite {
                         slots.for_each_image_slot(&self.images, a, |s| live[s] = true);
                     }

@@ -387,7 +387,7 @@ fn add_probe_volume<const IRRADIANCE: bool>(g: &mut RenderSystemGraph) {
         const PUBLISHED: &str =
             pick::<IRRADIANCE>(prod::DirectionalCache::NAME, prod::FieldRays::NAME);
 
-        const ALL: [(S, ProbeUpdate<IRRADIANCE>); 10] = [
+        const ALL: [(S, ProbeUpdate<IRRADIANCE>); 9] = [
             (
                 S::new(pick::<IRRADIANCE>("RadianceBegin", "IrradianceBegin"))
                     .reads(&[prod::View::NAME])
@@ -495,14 +495,8 @@ fn add_probe_volume<const IRRADIANCE: bool>(g: &mut RenderSystemGraph) {
                         prod::View::NAME,
                         prod::WorldLightGrid::NAME,
                     ])
-                    .writes(&[Self::FILTERED]),
+                    .writes(&[Self::FILTERED, Self::PUBLISHED]),
                 ProbeUpdate::Filter,
-            ),
-            (
-                S::new(pick::<IRRADIANCE>("RadiancePublish", "IrradiancePublish"))
-                    .reads(&[Self::FILTERED, Self::QUEUE, prod::View::NAME])
-                    .writes(&[Self::PUBLISHED]),
-                ProbeUpdate::Publish,
             ),
         ];
     }
@@ -606,18 +600,8 @@ fn gather_probes(g: &mut RenderSystemGraph) {
                 prod::GiSeeds::NAME,
                 prod::GiDenoised2::NAME,
             ])
-            .writes(&[prod::GiFiltered::NAME]),
+            .writes(&[prod::GiFiltered::NAME, prod::GiProbes::NAME]),
         Gi12::Filter3,
-    );
-    g.add(
-        S::new("GiIntegrate")
-            .reads(&[
-                prod::View::NAME,
-                prod::GiSeeds::NAME,
-                prod::GiFiltered::NAME,
-            ])
-            .writes(&[prod::GiProbes::NAME]),
-        Gi12::Integrate,
     );
     g.add(
         S::new("GiResolve")

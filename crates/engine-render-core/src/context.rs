@@ -112,6 +112,45 @@ impl<'a> RenderContext<'a> {
             Ok(0)
         }
     }
+
+    /// Zero the 16-byte indirect dispatch headers of 1..=4 work queues in a single
+    /// 4-thread Compute pass, avoiding `COMPUTE -> TRANSFER -> COMPUTE` pipeline flushes.
+    pub fn reset_indirect_queues(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        name: &'static str,
+        queue: crate::RdgQueue,
+        queues: &[ComputeBuffer],
+    ) -> Result<()> {
+        debug_assert!(!queues.is_empty() && queues.len() <= 4);
+        struct ResetIndirectPipeline(PipelineHandle);
+        let pipe = self
+            .gpu_scene
+            .features
+            .get_or_init::<ResetIndirectPipeline>(|| {
+                let handles = self.gpu_scene.pipeline_registry.compile_compute_batch(
+                    self.workers,
+                    &[("reset_indirect", crate::shaders::RESET_INDIRECT_COMP)],
+                )?;
+                Ok(ResetIndirectPipeline(handles[0]))
+            })?
+            .0;
+        let mut addrs = [0u64; 4];
+        let mut buffers = Vec::with_capacity(queues.len());
+        for (i, q) in queues.iter().enumerate() {
+            addrs[i] = q.address;
+            buffers.push((q.id, RdgBufferUsage::ComputeStorageWrite));
+        }
+        rdg.add_system(
+            name,
+            queue,
+            Vec::new(),
+            buffers,
+            crate::GpuCommand::compute(pipe, &addrs, [1, 1, 1]),
+            false,
+        );
+        Ok(())
+    }
     /// A uint4 trailer records the actual submitted frame, jitter and
     /// signal kind. Ping-pong parity alone does not imply valid history.
     fn pixel_history(

@@ -356,7 +356,10 @@ impl PersistentRayPool {
         let mask = 2 | u32::from(surface.casts);
         self.dyn_needs_coverage |= surface.material.cutout && surface.casts;
         self.dyn_fixed_opaque &= !surface.material.cutout && !surface.material.interpreted;
-        self.dyn_blas_hash = mix_u64(self.dyn_blas_hash, blas.address);
+        // Vulkan §36.4.4 allows TLAS UPDATE to replace any non-zero BLAS address with another
+        // non-zero BLAS address (e.g. rotating per-frame wind/skinned slots); only 0 <-> non-0
+        // active-instance transitions invalidate refit.
+        self.dyn_blas_hash = mix_u64(self.dyn_blas_hash, u64::from(blas.address != 0));
         let flags = if surface.material.cutout {
             GeometryInstanceFlags::FORCE_NO_OPAQUE.as_raw() << 24
         } else {
@@ -530,8 +533,8 @@ impl PersistentRayPool {
 
         // Restore previously wind-overridden static slots to their base static BLAS.
         // Any slot still overridden (or evicted) this frame is deduplicated in place.
+        // Non-zero -> non-zero BLAS replacement is legal in TLAS ALLOW_UPDATE refit.
         if !self.prev_wind_overrides.is_empty() {
-            topology_changed = true;
             let restores = std::mem::take(&mut self.prev_wind_overrides);
             for (_slot, inst, bind) in restores {
                 self.push_patch(RayPatch { inst, bind });
@@ -793,9 +796,6 @@ impl PersistentRayPool {
                     self.next_wind_overrides.push((slot, base_inst, base_bind));
                     self.push_patch(patch);
                 }
-            }
-            if wind_hits > 0 {
-                topology_changed = true;
             }
         }
         std::mem::swap(&mut self.prev_wind_overrides, &mut self.next_wind_overrides);

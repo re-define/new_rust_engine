@@ -65,13 +65,16 @@ void cs_splat(uint3 group:SV_GroupID, uint lane:SV_GroupIndex) {
     float life = saturate(min(age,1-age)*8) * (1-smoothstep(14,23,dist)) * smoothstep(0.3,1,dist);
     float intensity = life * (snow ? 0.38 : 1.2+0.75*sin(phase*2));
     uint2 size = cam.screen_and_counts.xy;
+    float4 clip = mul(cam.view_proj, float4(pos, 1.0));
+    if (clip.w <= 1e-4) return;
+    float part_rev_z = clip.z / clip.w;
     float radius = clamp(size.y*(snow ? 0.008 : 0.016)/dist,0.8,2.5);
     // Fixed-point addition is order independent even for overlapping sprites.
     for (int y=-2; y<=2; ++y) for (int x=-2; x<=2; ++x) {
         int2 px = int2(center)+int2(x,y);
         if (any(px < 0) || any(px >= int2(size))) continue;
-        float3 surface;
-        if (reconstructWorldPosFromVis64(cam,pc.vis,uint2(px),size,surface) && length(surface)<dist) continue;
+        uint64_t v = ((uint64_t*)pc.vis)[px.y*size.x+px.x];
+        if (v != 0ull && asfloat(uint(v >> 32ull)) > part_rev_z) continue;
         float weight = exp(-2.0*float(x*x+y*y)/(radius*radius));
         uint amount = uint(intensity*weight*1024);
         if (amount != 0) InterlockedAdd(((uint*)pc.energy)[px.y*size.x+px.x],amount);

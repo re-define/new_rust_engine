@@ -267,7 +267,8 @@ void cs_composite(uint3 id:SV_DispatchThreadID) {
     if (id.x>=w || id.y>=h) return;
     uint i=id.y*w+id.x;
     uint2 data=((uint2*)pc.signal)[i*(1u+pc.temporal)];
-    float4 base=gTextures[pc.lighting].Load(int3(id.xy,0));
+    uint outSlot=reflOutput();
+    float4 base=gStorageImages[outSlot][id.xy];
     if(data.y!=0){
         float confidence=float((data.y>>16)&255u)*(1.0/255.0);
         float3 sky=unpackRadiance(((uint*)pc.environment)[i]);
@@ -276,5 +277,5 @@ void cs_composite(uint3 id:SV_DispatchThreadID) {
     // Only the composite has finished consuming specular occlusion.
     // Carry reflection instability to the final AA resolve in the same lane.
     base.a=1.0+float((data.y>>13)&7u)/7.0;
-    gStorageImages[reflOutput()][id.xy]=base;
+    gStorageImages[outSlot][id.xy]=base;
 }

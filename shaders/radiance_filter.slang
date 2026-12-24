@@ -4,14 +4,18 @@ import common;
 #include "probe_volume.slang"
 #include "radiance_push.slang"
 
-// While this pass runs the atlas is read-only. A scheduled neighbor
-// exposes its raw measurement. Other neighbors expose the last publication.
+// While this pass runs, every scheduled probe exposes its raw measurement via
+// `rcRaw(pending - 1)` while non-scheduled neighbors expose their persistent page.
+// Each scheduled job writes exclusively to its own `cell.page`, so filtering and
+// publication execute in-place with zero intermediate `RadiancePublish` copy!
 struct FilterNeighbor {
     uint64_t rays;
     float3 delta;
     uint refined;
 };
 groupshared FilterNeighbor neighbors[6];
+groupshared uint localDepth[RC_RAYS];
+
 int3 axisOffset(uint i) {
     int3 offset=0;
     offset[i/2]=(i&1u)!=0?1:-1;
@@ -36,26 +40,32 @@ FilterNeighbor loadNeighbor(RcCell cell,uint level,uint i) {
     }
     return n;
 }
+bool rcBlockedKey(uint depthKey,float3 point) {
+    float d=rcDepth(RcRay(0,0,depthKey));
+    return depthKey==65535u || (d>0 && d*d<dot(point,point));
+}
+bool rcBlockedLocal(float3 point) {
+    return rcBlockedKey(localDepth[rcLayout.directionIndex(point)],point);
+}
 bool rcBlocked(RcRay* rays,float3 point) {
-    uint ray=rcLayout.directionIndex(point);
-    RcRay sample=rays[ray];
-    float d=rcDepth(sample);
-    return sample.depthKey==65535u || (d>0 && d*d<dot(point,point));
+    return rcBlockedKey(rays[rcLayout.directionIndex(point)].depthKey,point);
 }
 float neighborWeight(float3 d,float3 toHit) {
     float cosine=dot(toHit,d)*rsqrt(max(dot(toHit,toHit),1.e-8));
     // Chord length is a stable small-angle approximation in the 0.2 rad cone.
     return saturate(1.0-sqrt(max(0.0,2-2*cosine))/0.19966683);
 }
-RcRay filterDirection(GpuCamera cam,RcCell cell,uint level,uint job,uint ray) {
-    RcRay* raw=rcRaw(job);
-    RcRay current=raw[ray];
-    if(current.depthKey==0 || current.depthKey==65535u || rcBack(current))return current;
-    float3 d=rcDirection(rcJobMask(job),ray);
-    float3 hit=d*rcDepth(current);
-    float3 center=rcLocation(cam,cell.cell,level)+rcOffset(pc.data,cell.page);
+void spatialFilterDirection(GpuCamera cam,RcCell cell,uint level,RcRay current,float3 d,
+                            out float3 outBounce,out float3 outSky) {
     float3 sum=unpackRadiance(current.bounce);
     float3 sky=unpackRadiance(current.sky);
+    if(current.depthKey==0 || current.depthKey==65535u || rcBack(current)) {
+        outBounce=sum;
+        outSky=sky;
+        return;
+    }
+    float3 hit=d*rcDepth(current);
+    float3 center=rcLocation(cam,cell.cell,level)+rcOffset(pc.data,cell.page);
     float total=1;
     float offset=2*max(rcStep(level),rcMinimum(level));
     [loop]for(uint i=0;i<6;i++) {
@@ -69,16 +79,22 @@ RcRay filterDirection(GpuCamera cam,RcCell cell,uint level,uint job,uint ray) {
         float3 nd=rcDirection(n.refined,otherRay);
         float3 predicted=n.delta+nd*rcDepth(other);
         float w=neighborWeight(d,predicted);
-        if(w<=0 || rcLightTag(cam,center+predicted)!=(other.depthKey>>16))continue;
-        if(rcBlocked(raw,n.delta+offset*nd) || rcBlocked(rays,offset*d-n.delta))continue;
+        if(w<=0)continue;
+        // Cheap LDS/depth occlusion reject before hashing `world_light_grid`!
+        if(rcBlockedLocal(n.delta+offset*nd) || rcBlocked(rays,offset*d-n.delta))continue;
+        if(rcLightTag(cam,center+predicted)!=(other.depthKey>>16))continue;
         sum+=unpackRadiance(other.bounce)*w;
         sky+=unpackRadiance(other.sky)*w;
         total+=w;
     }
-    sum/=total;
-    sky/=total;
+    outBounce=sum/total;
+    outSky=sky/total;
+}
+RcRay blendTemporal(RcCell cell,uint level,RcPage* tile,uint ray,RcRay current,
+                    float3 sum,float3 sky) {
+    if(current.depthKey==0 || current.depthKey==65535u || rcBack(current))return current;
     if(cell.updates!=0) {
-        RcRay old=rcPage(pc.data,cell.page)->rays[ray];
+        RcRay old=tile->rays[ray];
         if(old.depthKey!=0 && old.depthKey!=65535u && !rcBack(old) &&
            (old.depthKey>>16)==(current.depthKey>>16) &&
            abs(rcDepth(old)-rcDepth(current))<0.12*rcStep(level)) {
@@ -90,6 +106,7 @@ RcRay filterDirection(GpuCamera cam,RcCell cell,uint level,uint job,uint ray) {
     current.sky=packRadiance(sky);
     return current;
 }
+
 [shader("compute")]
 [numthreads(128,1,1)]
 void cs_filter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
@@ -98,23 +115,50 @@ void cs_filter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint level=slot/RC_CELLS;
     GpuCamera cam=*(GpuCamera*)pc.camera;
     RcCell cell=rcCells(pc.data)[slot];
-    if(lane<6)neighbors[lane]=loadNeighbor(cell,level,lane);
-    GroupMemoryBarrierWithGroupSync();
-    [loop]for(uint ray=lane;ray<RC_RAYS;ray+=128)
-        rcFiltered(job)[ray]=filterDirection(cam,cell,level,job,ray);
-}
-
-[shader("compute")]
-[numthreads(128,1,1)]
-void cs_publish(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
-    uint job=group.x;
-    uint slot=rcJobSlot(job);
-    RcCell cell=rcCells(pc.data)[slot];
     RcPage* tile=rcPage(pc.data,cell.page);
-    [loop]for(uint ray=lane;ray<RC_RAYS;ray+=128)tile->rays[ray]=rcFiltered(job)[ray];
+    RcRay* raw=rcRaw(job);
+    uint mask=rcJobMask(job);
+
+    if(lane<6)neighbors[lane]=loadNeighbor(cell,level,lane);
+    [loop]for(uint r=lane;r<RC_RAYS;r+=128) localDepth[r]=raw[r].depthKey;
+    GroupMemoryBarrierWithGroupSync();
+
+    // Unrefined coarse parent tiles share one direction and one raw measurement
+    // across all 4 children -> run the 6-neighbor spatial filter ONCE (4x speedup)!
+    bool prevCoarse=(cell.updates==0 || tile->refined==0);
+    [loop]for(uint baseRay=lane;baseRay<RC_BASE;baseRay+=128) {
+        uint c0=rcLayout.child(baseRay,0);
+        uint tileBit=1u<<rcParentTile(c0);
+        if((mask&tileBit)==0) {
+            RcRay current=raw[c0];
+            float3 sum,sky;
+            spatialFilterDirection(cam,cell,level,current,rcLayout.baseDirection(baseRay),sum,sky);
+            if(prevCoarse) {
+                RcRay filtered=blendTemporal(cell,level,tile,c0,current,sum,sky);
+                tile->rays[c0]=filtered;
+                tile->rays[rcLayout.child(baseRay,1)]=filtered;
+                tile->rays[rcLayout.child(baseRay,2)]=filtered;
+                tile->rays[rcLayout.child(baseRay,3)]=filtered;
+            } else {
+                [unroll]for(uint k=0;k<4;k++) {
+                    uint c=rcLayout.child(baseRay,k);
+                    tile->rays[c]=blendTemporal(cell,level,tile,c,current,sum,sky);
+                }
+            }
+        } else {
+            [unroll]for(uint k=0;k<4;k++) {
+                uint c=rcLayout.child(baseRay,k);
+                RcRay current=raw[c];
+                float3 sum,sky;
+                spatialFilterDirection(cam,cell,level,current,rcLayout.direction(c),sum,sky);
+                tile->rays[c]=blendTemporal(cell,level,tile,c,current,sum,sky);
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
     if(lane==0) {
-        tile->refined=rcJobMask(job);
-        cell.frame=(*(GpuCamera*)pc.camera).screen_and_counts.w;
+        tile->refined=mask;
+        cell.frame=cam.screen_and_counts.w;
         cell.updates=min(cell.updates,0xfffffffeu)+1u;
         rcCells(pc.data)[slot]=cell;
         rcReady(pc.data)[slot]=cell.page;

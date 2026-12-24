@@ -76,6 +76,7 @@ pub(super) fn lower_image_accesses(
         let img_handle = images[img_idx].res.image;
         let aspect = a.aspect.unwrap_or(images[img_idx].res.aspect);
         let is_write = a.usage.is_write();
+        let is_storage_overlap = a.usage == RdgUsage::ComputeStorageOverlap;
         let mut clobber_this_image = false;
         let mut pending_clobber_alias_mem: Option<MemoryBarrierDesc> = None;
 
@@ -131,6 +132,7 @@ pub(super) fn lower_image_accesses(
                     sub.visible_accesses = AccessFlags::NONE;
                     sub.ever_written = false;
                     sub.last_was_write = false;
+                    sub.last_was_overlap = false;
                     sub.last_pass_in_batch = None;
                 }
                 release_region(alias_occupants, reg);
@@ -199,6 +201,7 @@ pub(super) fn lower_image_accesses(
                     sub.stage = StageFlags::ALL_TRANSFER;
                     sub.access = AccessFlags::TRANSFER_WRITE;
                     sub.last_was_write = true;
+                    sub.last_was_overlap = false;
                     sub.ever_written = true;
                     sub.last_batch_idx = Some(b_idx);
                     sub.last_queue = queue;
@@ -234,6 +237,21 @@ pub(super) fn lower_image_accesses(
                 }
                 sub.visible_stages |= dst_stage;
                 sub.visible_accesses |= dst_access;
+                sub.last_pass_in_batch = Some(local_pos);
+                sub.last_batch_idx = Some(b_idx);
+                sub.last_queue = queue;
+                return;
+            }
+            // Consecutive disjoint-pixel `ComputeStorageOverlap` dispatches on the same
+            // queue in `General` layout execute concurrently without a WAW barrier.
+            if same_queue
+                && sub.layout == dst_layout
+                && sub.last_was_overlap
+                && is_storage_overlap
+                && sub.stage == dst_stage
+            {
+                sub.stage |= dst_stage;
+                sub.access |= dst_access;
                 sub.last_pass_in_batch = Some(local_pos);
                 sub.last_batch_idx = Some(b_idx);
                 sub.last_queue = queue;
@@ -330,6 +348,7 @@ pub(super) fn lower_image_accesses(
                 sub.visible_accesses |= dst_access;
             }
             sub.last_was_write = is_write;
+            sub.last_was_overlap = is_storage_overlap;
             sub.last_pass_in_batch = Some(local_pos);
             sub.last_batch_idx = Some(b_idx);
             sub.last_queue = queue;

@@ -64,15 +64,25 @@ void filterLobes(GpuCamera cam,uint2 px,uint center,Receiver s,DirectRecord r,
     float2 invStd=rcp(max(sigma,0.001/exposure));
     uint2 size=cam.screen_and_counts.xy;
     DirectRecord* records=(DirectRecord*)pc.current;
+    // `cam.view` is an orthonormal camera-origin rotation, so `dot(p-s.p, s.n)` is
+    // exact in view space — reconstruct `qView` directly from packed FP16 depth in
+    // `tap.receiver.x` with 2 MADs (eliminates 20-40x `vis64` reads + `inv_view_proj`!).
+    float3 sView=mul((float3x3)cam.view,s.p);
+    float3 sNView=mul((float3x3)cam.view,s.n);
+    float2 invProj=rcp(float2(cam.proj[0][0],cam.proj[1][1]));
+    float2 invSize2=2.0/float2(size);
+    float2 ndcBias=cam.jitter_and_flags.xy-1.0;
     [loop]for(uint k=0;k<count;k++) {
         float2 offset=8*concentricDisk(hammersley16(k,count,seed));
         int2 q=int2(floor(float2(px)+offset+0.5));
         if(any(q<0) || any(q>=int2(size)))continue;
         DirectRecord tap=records[indexOf(size,uint2(q))];
         if(tap.receiver.x==0)continue;
-        float3 p;
-        if(!reconstructWorldPosFromVis64(cam,pc.vis,uint2(q),size,p))continue;
-        float dz=dot(p-s.p,s.n)/s.depth;
+        float qDepth=unpackPair(tap.receiver.x).x;
+        if(qDepth<=1e-4)continue;
+        float2 qNdc=(float2(q)+0.5)*invSize2+ndcBias;
+        float3 qView=float3(qNdc*(qDepth*invProj),-qDepth);
+        float dz=dot(qView-sView,sNView)/s.depth;
         float angle=acos(saturate(dot(s.n,previousNormal(tap.receiver.y))));
         float2 normalWeight=saturate(1-angle/float2(1,halfAngle));
         float3 d=unpackRadiance(tap.color.x),v=unpackRadiance(tap.color.y);

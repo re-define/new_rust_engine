@@ -367,7 +367,8 @@ float3 planarNormal(float3 wn,float3 n,uint axis,float strength) {
 // three projections, including when reached from a secondary ray.
 TerrainMaps sampleTerrainMaps(GpuVisFrameDesc vf,GpuCamera cam,GpuMaterial m,
                               float3 p,float3 dx,float3 dy,float3 wn,
-                              float4 scales,float strength,uint2 px,float mipBias) {
+                              float4 scales,float strength,uint2 px,float mipBias,
+                              uint layerMask = 0x3Fu) {
     TerrainMaps result;
     result.base=float3(0.26,0.27,0.30);
     result.coat=float3(0.86,0.89,0.94);
@@ -379,6 +380,7 @@ TerrainMaps sampleTerrainMaps(GpuVisFrameDesc vf,GpuCamera cam,GpuMaterial m,
     float3 w=pow(abs(wn),4.0);
     w/=max(w.x+w.y+w.z,1e-4);
     [loop]for(uint layer=0;layer<6;layer++) {
+        if((layerMask&(1u<<layer))==0u)continue;
         uint id=layer<4?colors[layer&3u]:(layer==4?m.tex_slots.z:m.tex_slots.w);
         if(id==0xffffffffu)continue;
         float scale=layer<4?scales.xzwy[layer&3u]:scales.x;

@@ -73,7 +73,6 @@ pub(crate) enum Gi12 {
     Filter1,
     Filter2,
     Filter3,
-    Integrate,
     Resolve,
 }
 
@@ -370,18 +369,16 @@ impl RenderSystem for Gi12 {
                     // Wavefront split: Stage A traces + decodes + WorldCache + enqueues bounces
                     // (0 nested shadowRay VGPRs); Stage B shades only the ~31% uncached diffuse hits.
                     pc.history_dst = shade_jobs.address;
-                    rdg.fill_buffer_range(
+                    env.reset_indirect_queues(
+                        rdg,
                         if is_bounce {
                             "ResetGiBounceShade"
                         } else {
                             "ResetGiPrimaryShade"
                         },
                         RdgQueue::Graphics,
-                        shade_jobs.id,
-                        0,
-                        16,
-                        0,
-                    );
+                        &[shade_jobs],
+                    )?;
                     buffers.push((shade_jobs.id, Both));
                     let trace_pipe = if scene.rays.fixed_opaque_surfaces() {
                         pipes.gi_fixed_rt
@@ -447,14 +444,10 @@ impl RenderSystem for Gi12 {
                     Groups(dispatch_groups(count)),
                 )
             }
-            Filter1 | Filter2 | Filter3 => {
+            Filter1 | Filter2 => {
                 let (name, phase, src, out) = match self {
                     Filter1 => ("Gi12Filter1", 1, filtered, scratch),
-                    Filter2 => ("Gi12Filter2", 2, scratch, filtered),
-                    _ => {
-                        rdg.mark_external_buffer_output(directions.id);
-                        ("Gi12Filter3", 3, filtered, directions)
-                    }
+                    _ => ("Gi12Filter2", 2, scratch, filtered),
                 };
                 pc.history_src = src.address;
                 pc.history_dst = out.address;
@@ -462,13 +455,21 @@ impl RenderSystem for Gi12 {
                 buffers.extend([(probes.id, Read), (src.id, Read), (out.id, Write)]);
                 (name, pipes.gi_filter, Groups(dispatch_groups(count)))
             }
-            Integrate => {
-                let atlas = directions;
-                pc.history_src = atlas.address;
-                buffers.extend([(probes.id, Both), (atlas.id, Read), (scratch.id, Write)]);
+            Filter3 => {
+                // Fused Filter3 + SH integration in registers (zero 6 MB `directions` round-trip).
+                rdg.mark_external_buffer_output(directions.id);
+                pc.history_src = filtered.address;
+                pc.history_dst = directions.address;
+                pc.phase = 3;
+                buffers.extend([
+                    (probes.id, Both),
+                    (filtered.id, Read),
+                    (directions.id, Write),
+                    (scratch.id, Write),
+                ]);
                 (
-                    "GiIntegrate",
-                    pipes.gi_integrate,
+                    "Gi12Filter3",
+                    pipes.gi_filter_integrate,
                     Groups(dispatch_groups(count)),
                 )
             }

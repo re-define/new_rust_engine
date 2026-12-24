@@ -475,6 +475,7 @@ pub(super) fn emit_cross_queue_epilogue(
                 sub.visible_stages = epi_img_stage;
                 sub.visible_accesses = epi_img_access;
                 sub.last_was_write = false;
+                sub.last_was_overlap = false;
                 sub.last_batch_idx = Some(b_idx);
                 sub.last_queue = queue;
             },
@@ -551,6 +552,7 @@ pub(super) fn emit_external_final_transitions(
                 sub.stage = dst_stage;
                 sub.access = dst_access;
                 sub.last_was_write = false;
+                sub.last_was_overlap = false;
             },
         );
     }

@@ -27,6 +27,12 @@ bool clearMedium(GpuMaterial m) {
     return m.medium.x>0 && m.medium.z==0 && uint(m.pbr_params.w)==SHADING_PBR;
 }
 
+float4 loadLighting(uint2 px) {
+    return pc.lighting == 0xFFFFFFFFu
+        ? gStorageImages[pc.output][px]
+        : gTextures[pc.lighting].Load(int3(px, 0));
+}
+
 float3 background(GpuCamera cam,float3 p,float3 dir,float rough) {
     // Single-layer visibility cannot recover a hidden surface. A displaced
     // lookup is usable only for an opaque, deeper point close to the ray.
@@ -45,7 +51,7 @@ float3 background(GpuCamera cam,float3 p,float3 dir,float rough) {
         float r,a;
         bool brick;
         if(!unpackGbufNormal(gTextures[pc.normal].Load(int3(px,0)),n,r,brick,a) || dot(n,dir)>=0) continue;
-        return gTextures[pc.lighting].Load(int3(px,0)).rgb;
+        return loadLighting(px).rgb;
     }
     return sampleSkyPrefilter(pc.sky,dir,rough);
 }
@@ -162,9 +168,9 @@ float3 transmitted(GpuCamera cam,Boundary entry,float3 dir,float rough) {
             float3 value;
             float2 uv;
             if(visibleProjection(cam,pc.visibility,pc.normal,p,dir,px,uv)) {
-                value=gTextures[pc.lighting].Load(int3(px,0)).rgb;
                 uint slot=surfaceKey(cam,px)&1023u;
-                if(matchesRayMaterial(pc.bindings,hit,slot) && !clearMedium(surfaceMaterial(cam,slot))) return light+weight*value;
+                if(matchesRayMaterial(pc.bindings,hit,slot) && !clearMedium(surfaceMaterial(cam,slot)))
+                    return light+weight*loadLighting(px).rgb;
             }
             SurfaceData s;
             if(!hitSurface(cam,pc.bindings,hit,p,dir,s)) return light;
@@ -198,7 +204,7 @@ float3 transmitted(GpuCamera cam,Boundary entry,float3 dir,float rough) {
 }
 
 void shadeTransmissionPixel(GpuCamera cam, uint2 px) {
-    float4 base=gTextures[pc.lighting].Load(int3(px,0));
+    float4 base=loadLighting(px);
     float rough,alpha;
     bool brick;
     Boundary entry=(Boundary)0;
@@ -222,19 +228,16 @@ void shadeTransmissionPixel(GpuCamera cam, uint2 px) {
 void cs_classify(uint3 id:SV_DispatchThreadID) {
     if(id.x>=pc.width || id.y>=pc.height) return;
     uint2 px=id.xy;
+    if(((uint64_t*)pc.visibility)[px.y*pc.width+px.x]==0ull) return;
     GpuCamera cam=*(GpuCamera*)pc.camera;
-    float3 n,p;
+    float3 n;
     float rough,alpha;
     bool brick;
-    bool active=false;
     if(unpackGbufNormal(gTextures[pc.normal].Load(int3(px,0)),n,rough,brick,alpha) && !brick) {
         GpuMaterial m=surfaceMaterial(cam,surfaceKey(cam,px)&1023u);
-        active=clearMedium(m) && reconstructWorldPosFromVis64(cam,pc.visibility,px,cam.screen_and_counts.xy,p);
-    }
-    if(active) {
-        ((uint*)(pc.queue+16))[appendJob64((uint*)pc.queue)]=px.x|(px.y<<16);
-    } else {
-        gStorageImages[pc.output][px]=gTextures[pc.lighting].Load(int3(px,0));
+        if(clearMedium(m)) {
+            ((uint*)(pc.queue+16))[appendJob64((uint*)pc.queue)]=px.x|(px.y<<16);
+        }
     }
 }
 

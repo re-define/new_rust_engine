@@ -78,7 +78,7 @@ impl LightProposals {
         };
         let packets = env.transient_buffer_typed(rdg, packet_key, cells)?;
         let queue = env.transient_queue_bytes(rdg, queue_key, 16 + cells * 4)?;
-        rdg.fill_buffer_on_queue("ResetMegaLightWork", RdgQueue::AsyncCompute, queue.id, 0);
+        rdg.fill_buffer_range("ResetMegaLightWork", RdgQueue::AsyncCompute, queue.id, 0, 16, 0);
         let tiles = u64::from(t.width.div_ceil(8)) * u64::from(t.height.div_ceil(8));
         let bytes = tiles * lighting_stride::VISIBILITY_TILE;
         let votes = env.transient_buffer_typed(

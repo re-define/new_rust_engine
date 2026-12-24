@@ -53,6 +53,7 @@ fn main() {
                 "ray_scene_update",
                 "cs_compact_tlas",
             ),
+            engine_shader_build::ShaderTarget::cs("reset_indirect"),
         ]);
     });
 }

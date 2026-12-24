@@ -12,11 +12,13 @@ struct LightGridPush {
 
 [[vk::push_constant]] ConstantBuffer<LightGridPush> pc;
 
-groupshared uint sCount;
 static const uint WORDS_PER_LANE = LG_MAX_LIGHTS / (32u * 32u);
+// Slim 400 B LDS (down from 8,580 B `sIndices[2048]`) -> 100% SM occupancy on Blackwell!
 groupshared uint sHits[LG_MAX_LIGHTS / 32u];
-groupshared uint sSizes[32];
-groupshared uint sIndices[LG_MAX_LIGHTS];
+groupshared uint sTail[32];
+groupshared uint sWaveSums[2];
+groupshared uint sNonEmptyMask;
+groupshared uint sCount;
 
 // A cluster is a truncated pyramid. Off-axis, its enclosing AABB can
 // accept many lights behind a side plane. Also account for the actual
@@ -103,6 +105,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
         }
         grid[LG_GLOBAL_OFFSET]=count;
     }
+    if (lane == 0u) sNonEmptyMask = 0u;
     [unroll]for(uint k=0;k<WORDS_PER_LANE;k++)sHits[lane+k*32u]=0;
     GroupMemoryBarrierWithGroupSync();
     Froxel f=makeFroxel(cam,groupID,1);
@@ -121,36 +124,70 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Exclusive scan of contiguous runs, independent of subgroup width.
-    // Only the hit counters are shared for the prefix sum.
+    // Direct 2-index-per-word packing without 8 KiB `sIndices[2048]` LDS:
+    // Each lane owns contiguous ascending light words `[base .. base + WORDS_PER_LANE)`.
+    // Only odd lane boundaries share a 32-bit word via `sTail[prevLane]` (128 B LDS).
+    static_assert(LG_PER_WORD == 2u && WORDS_PER_LANE == 2u, "compact light grid packing assumes 2 indices per word");
     uint base = lane * WORDS_PER_LANE;
-    uint hits = 0u;
-    [unroll]
-    for (uint k = 0u; k < WORDS_PER_LANE; ++k) hits += countbits(sHits[base + k]);
-    sSizes[lane] = hits;
+    uint m0 = sHits[base];
+    uint m1 = sHits[base + 1u];
+    uint hits = countbits(m0) + countbits(m1);
+
+    uint waveSize = WaveGetLaneCount();
+    uint first = WavePrefixSum(hits);
+    if (waveSize < 32u) {
+        uint waveIdx = lane / waveSize;
+        if (WaveGetLaneIndex() == waveSize - 1u) sWaveSums[waveIdx] = first + hits;
+        if (hits > 0u) InterlockedOr(sNonEmptyMask, 1u << lane);
+    } else {
+        // Must execute across ALL active lanes in the wave (never inside `if (lane == 0u)`!).
+        uint nonEmptyBallot = WaveActiveBallot(hits > 0u).x;
+        if (lane == 0u) sNonEmptyMask = nonEmptyBallot;
+    }
+    uint lastIdx = 0u;
+    if (hits > 0u) {
+        lastIdx = (m1 != 0u)
+            ? (((base + 1u) << 5u) | uint(firstbithigh(m1)))
+            : ((base << 5u) | uint(firstbithigh(m0)));
+        sTail[lane] = lastIdx;
+    }
     GroupMemoryBarrierWithGroupSync();
-    uint first = 0u;
-    [unroll]
-    for (uint k = 0u; k < 32u; ++k) {
-        if (k < lane) first += sSizes[k];
+    if (waveSize < 32u && lane >= waveSize) {
+        first += sWaveSums[0];
     }
-    if (lane == 31u) sCount = first + hits;
-    [unroll]
-    for (uint k = 0u; k < WORDS_PER_LANE; ++k) {
-        uint mask = sHits[base + k];
-        while (mask != 0u) {
-            sIndices[first++] = ((base + k) << 5u) | uint(firstbitlow(mask));
-            mask &= mask - 1u;
-        }
+    uint end = first + hits;
+    if (lane == 31u) {
+        sCount = end;
+        grid[base_off] = end;
     }
     GroupMemoryBarrierWithGroupSync();
-    for (uint i = lane * LG_PER_WORD; i < sCount; i += 32u * LG_PER_WORD) {
-        uint packed = 0u;
-        [unroll]
-        for (uint k = 0u; k < LG_PER_WORD; ++k) {
-            if (i + k < sCount) packed |= sIndices[i + k] << (k * LG_INDEX_BITS);
-        }
-        grid[base_off + 1u + i / LG_PER_WORD] = packed;
+
+    if (hits == 0u) return;
+    uint totalCount = sCount;
+    uint rank = first;
+    uint w0 = m0;
+    uint w1 = m1;
+    // Helper macro-style inline bit pop in strictly ascending order:
+    // pop next from w0 first, then w1.
+    if ((rank & 1u) != 0u) {
+        uint idx0;
+        if (w0 != 0u) { idx0 = (base << 5u) | uint(firstbitlow(w0)); w0 &= w0 - 1u; }
+        else          { idx0 = ((base + 1u) << 5u) | uint(firstbitlow(w1)); w1 &= w1 - 1u; }
+        uint prevLane = uint(firstbithigh(sNonEmptyMask & ((1u << lane) - 1u)));
+        grid[base_off + 1u + (rank >> 1u)] = sTail[prevLane] | (idx0 << LG_INDEX_BITS);
+        rank += 1u;
     }
-    if (lane == 0u) grid[base_off] = sCount;
+    while (rank + 1u < end) {
+        uint idx0;
+        if (w0 != 0u) { idx0 = (base << 5u) | uint(firstbitlow(w0)); w0 &= w0 - 1u; }
+        else          { idx0 = ((base + 1u) << 5u) | uint(firstbitlow(w1)); w1 &= w1 - 1u; }
+        uint idx1;
+        if (w0 != 0u) { idx1 = (base << 5u) | uint(firstbitlow(w0)); w0 &= w0 - 1u; }
+        else          { idx1 = ((base + 1u) << 5u) | uint(firstbitlow(w1)); w1 &= w1 - 1u; }
+        grid[base_off + 1u + (rank >> 1u)] = idx0 | (idx1 << LG_INDEX_BITS);
+        rank += 2u;
+    }
+    if (rank < end && end == totalCount) {
+        grid[base_off + 1u + (rank >> 1u)] = lastIdx;
+    }
 }

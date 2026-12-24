@@ -33,10 +33,10 @@ float loadDepthFull(uint2 full_px) {
 }
 
 float3 reconstructViewPos(GpuCamera cam, float2 uv, float rev_z) {
-    float2 ndc = uv * 2.0 - 1.0;
-    float4 w4 = mul(cam.inv_view_proj, float4(ndc, rev_z, 1.0));
-    float3 rel_w = w4.xyz / max(abs(w4.w), 1e-6);
-    return mul(cam.view, float4(rel_w, 1.0)).xyz;
+    // Exact analytic infinite Reverse-Z view-space reconstruction (2 MADs vs 2x 4x4 matmul!).
+    float view_z = cam.cull_limits.w / max(rev_z, 1e-7);
+    float2 ndc = uv * 2.0 - 1.0 + cam.jitter_and_flags.xy;
+    return float3(ndc * (view_z / float2(cam.proj[0][0], cam.proj[1][1])), -view_z);
 }
 
 float integrateArc(float h1, float h2, float n_ang) {
@@ -157,6 +157,7 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID) {
 
 // =============================================================================
 // Pass 2: Half-Res 3×3 Depth-Normal Edge-Stopping Bilateral Filter (`cs_blur`)
+// Zero-LDS for full SM occupancy + 3 squarings for x^8!
 // =============================================================================
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -182,23 +183,28 @@ void cs_blur(uint3 tid : SV_DispatchThreadID) {
     float ao_acc = 0.0;
     float3 bn_acc = float3(0.0);
     float w_sum = 0.0;
+    float inv_z_scale = rcp(max(cz * 0.04, 1e-4));
+    int2 half_max = int2(int(pc.half_w) - 1, int(pc.half_h) - 1);
+    uint2 full_max = uint2(pc.full_w - 1u, pc.full_h - 1u);
 
     [unroll]
     for (int dy = -1; dy <= 1; ++dy) {
         [unroll]
         for (int dx = -1; dx <= 1; ++dx) {
-            int2 q = clamp(int2(tid.xy) + int2(dx, dy), int2(0, 0), int2(int(pc.half_w) - 1, int(pc.half_h) - 1));
-            uint2 fq = min(uint2(q) * 2u, uint2(pc.full_w - 1u, pc.full_h - 1u));
+            int2 q = clamp(int2(tid.xy) + int2(dx, dy), int2(0, 0), half_max);
+            uint2 fq = min(uint2(q) * 2u, full_max);
             float qz = loadDepthFull(fq);
+            if (qz <= 1e-6) continue;
             float4 qn_raw = gTextures[pc.gbuf_normal_slot].Load(int3(fq, 0));
             float3 qN;
             float qr, qa;
             bool qs;
-            if (qz <= 1e-6 || !unpackGbufNormal(qn_raw, qN, qr, qs, qa)) continue;
+            if (!unpackGbufNormal(qn_raw, qN, qr, qs, qa)) continue;
 
-            float dz = abs(qz - cz) / max(cz * 0.04, 1e-4);
+            float dz = abs(qz - cz) * inv_z_scale;
             float w_z = exp(-dz * dz);
-            float w_n = pow(saturate(dot(cN, qN)), 8.0);
+            float w_n = saturate(dot(cN, qN));
+            w_n *= w_n; w_n *= w_n; w_n *= w_n; // x^8 via 3 squarings
             float w = KW[dx + 1] * KW[dy + 1] * w_z * w_n;
 
             float4 s = gTextures[pc.in_gtao_slot].Load(int3(q, 0));

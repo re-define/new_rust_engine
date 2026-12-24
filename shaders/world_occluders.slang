@@ -43,18 +43,30 @@ void cs_main(uint3 id:SV_DispatchThreadID) {
     // Eight signed corner writes describe the complete clipped box. A scan
     // along all three axes reconstructs its constant contribution even for a
     // building spanning thousands of cells. Arithmetic wraps modulo 2^32.
+    // Coalesce identical-cell atomic writes across the wave (eliminates Kovir `(0,0,0)` L2 stall!).
     [unroll]for(uint j=0;j<8;j++) {
         int3 corner=int3(j,j>>1,j>>2)&1;
         int3 c=lo+corner*(hi-lo+1);
-        if(any(c>=WORLD_GRID))continue;
+        bool valid=all(c<WORLD_GRID);
         uint signedHash=(countbits(j)&1u)!=0u?0u-hash:hash;
-        InterlockedAdd(grid[dynamic?dynamicIndex(c):geometryIndex(c)],signedHash);
+        bool isOrigin=valid && !dynamic && (c.x==0 && c.y==0 && c.z==0);
+        if(isOrigin) {
+            uint waveSum=WaveActiveSum(signedHash);
+            if(WaveIsFirstLane()) InterlockedAdd(grid[geometryIndex(int3(0,0,0))],waveSum);
+        } else if(valid) {
+            uint dstIdx=dynamic?dynamicIndex(c):geometryIndex(c);
+            if(WaveActiveAllEqual(dstIdx)) {
+                uint waveSum=WaveActiveSum(signedHash);
+                if(WaveIsFirstLane()) InterlockedAdd(grid[dstIdx],waveSum);
+            } else {
+                InterlockedAdd(grid[dstIdx],signedHash);
+            }
+        }
     }
 }
 
-// Inclusive scans fit one world row into one group. Ping-pong LDS avoids
-// relying on either a particular subgroup width or lane mapping.
-groupshared uint2 row[2][64];
+// Single-barrier subgroup inclusive prefix scan (works for Wave16/32/64; 1 barrier vs 7!).
+groupshared uint2 waveTotals[4];
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_scan(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
@@ -66,19 +78,19 @@ void cs_scan(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     c[(axis+1u)%3u]=int(group.x);
     c[(axis+2u)%3u]=int(group.y);
     bool valid=lane<uint(WORLD_GRID[axis]);
-    uint2 v=0;
-    if(valid)v=uint2(grid[geometryIndex(c)],grid[dynamicIndex(c)]);
-    row[0][lane]=v;
+    uint2 v=valid?uint2(grid[geometryIndex(c)],grid[dynamicIndex(c)]):uint2(0,0);
+    uint2 inclusive=WavePrefixSum(v)+v;
+    uint waveSize=WaveGetLaneCount();
+    uint waveIdx=lane/waveSize;
+    uint waveLane=WaveGetLaneIndex();
+    if(waveLane==waveSize-1u) waveTotals[waveIdx]=inclusive;
     GroupMemoryBarrierWithGroupSync();
-    [unroll]for(uint i=0;i<6;i++) {
-        uint offset=1u<<i;
-        if(lane>=offset)v+=row[i&1u][lane-offset];
-        row[(i+1u)&1u][lane]=v;
-        GroupMemoryBarrierWithGroupSync();
-    }
+    uint2 carry=0;
+    for(uint w=0;w<waveIdx;++w) carry+=waveTotals[w];
+    inclusive+=carry;
     if(valid) {
-        if(axis==2)grid[influenceIndex(c)]+=v.x;
-        grid[geometryIndex(c)]=v.x;
-        grid[dynamicIndex(c)]=v.y;
+        if(axis==2)grid[influenceIndex(c)]+=inclusive.x;
+        grid[geometryIndex(c)]=inclusive.x;
+        grid[dynamicIndex(c)]=inclusive.y;
     }
 }

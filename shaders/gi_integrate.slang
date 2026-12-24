@@ -1,14 +1,10 @@
 #include "screen_irradiance.slang"
 
-// The final spatial pass publishes the directional atlas for the next PDF.
-// Reuse its dead scratch space for the current frame's irradiance charts.
-groupshared DirectionMoments momentTile[PROBE_RAYS];
-groupshared float3 totals[PROBE_RAYS];
-
-// Reduce the nine RGB moments and hit statistics in registers first.
-// Wave lanes need not be consecutive workgroup indices. Allocate a shared
-// slot per participating subgroup only, including partial subgroups.
+// 64 lanes on Wave16/32/64 hardware span at most 4 subgroups (480 B LDS vs 7,680 B!).
+groupshared DirectionMoments momentTile[4];
+groupshared float3 totals[4];
 groupshared uint waveCount;
+
 DirectionMoments waveMoments(DirectionMoments s) {
     s.dc=WaveActiveSum(s.dc);
     s.x=WaveActiveSum(s.x);
@@ -22,18 +18,9 @@ DirectionMoments waveMoments(DirectionMoments s) {
     return s;
 }
 
-[shader("compute")]
-[numthreads(64,1,1)]
-void cs_integrate(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
+void integrateProbeBin(uint index, uint lane, DirectionBin bin) {
     static_assert(GI_EDGE*GI_EDGE==PROBE_RAYS && sizeof(IrradianceTile)<=STRIDE_DIRECTION_TILE,
                   "The convolution must fit the retired probe allocation");
-    GpuCamera cam=*(GpuCamera*)pc.camera;
-    uint2 grid=probeGrid(cam.screen_and_counts.xy);
-    uint index=linearGroup(group);
-    if(index>=probeCapacity(grid))return;
-    Probe* probes=(Probe*)pc.probes;
-    if(probes[index].depth<=0)return;
-    DirectionBin bin=directionTiles(pc.historySrc)[index].bins[lane];
     float area=binArea(bin);
     float d=hitDistance(bin);
     float3 axis=screenLayout.baseDirection(lane);
@@ -53,8 +40,55 @@ void cs_integrate(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     if(lane==0) {
         float3 a=totals[0];
         [loop]for(uint k=1;k<waveCount;k++)a+=totals[k];
-        probes[index].guide=float2(a.y/max(a.x,1.),a.z/PROBE_RAYS);
+        ((Probe*)pc.probes)[index].guide=float2(a.y/max(a.x,1.),a.z/PROBE_RAYS);
     }
     float3 irradiance=m.diffuse(irradianceAxis(lane));
     ((IrradianceTile*)pc.scratch)[index].texel[lane]=packRadiance(irradiance);
+}
+
+[shader("compute")]
+[numthreads(64,1,1)]
+void cs_filter_integrate(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
+    GpuCamera cam=*(GpuCamera*)pc.camera;
+    uint2 grid=probeGrid(cam.screen_and_counts.xy);
+    uint index=linearGroup(group);
+    if(index>=probeCapacity(grid))return;
+    Probe p=((Probe*)pc.probes)[index];
+    DirectionTile* src=directionTiles(pc.historySrc);
+    DirectionTile* dst=directionTiles(pc.historyDst);
+    if(index==0 && lane==0)
+        stampSignal(cam,(uint*)pc.historyDst,traceMode(cam));
+    if(p.depth<=0) {
+        if(lane==0)dst[index].guide=0;
+        return;
+    }
+    uint4 guide=src[index].guide;
+    if(lane==0)dst[index].guide=guide;
+    bool dynamic=(guide.x&PROBE_MOVING)!=0;
+    bool relaxed=dynamic || (guide.x&PROBE_DISOCCLUDED)!=0;
+    uint count=dynamic?12u:4u;
+    if(lane<count)neighbors[lane]=matchProbe(cam,lane,p,grid);
+    GroupMemoryBarrierWithGroupSync();
+
+    DirectionBin center=src[index].bins[lane];
+    float3 axis=probeRay(lane,0,probePhase(cam,p,grid,pc.noise));
+    float depth=binArea(center)>0?hitDistance(center):-1;
+    float total=depth>=0?1:0;
+    float3 sum=binValue(center)*total;
+    [loop]for(uint j=0;j<count;j++) {
+        ProbeTap neighbor=neighbors[j];
+        if(neighbor.weight<=0)continue;
+        DirectionBin tap=src[neighbor.index].bins[lane];
+        if(binArea(tap)<=0)continue;
+        float w=neighbor.weight*probeHitAgreement(axis,neighbor.delta,depth,hitDistance(tap),relaxed);
+        sum+=w*binValue(tap);
+        total+=w;
+    }
+
+    uint2 coord=uint2(index%grid.x,index/grid.x)*8+uint2(lane&7u,lane>>3);
+    float noise=blueScalar(pc.noise,coord,(cam.screen_and_counts.w&7u)+3u+10u);
+    center.color=packRadiance(sum/max(total,1.e-6),noise);
+    dst[index].bins[lane]=center;
+    // Fuse `GiIntegrate` directly in registers (zero 6 MB `directions` round-trip!).
+    integrateProbeBin(index,lane,center);
 }

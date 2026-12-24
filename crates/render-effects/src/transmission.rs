@@ -78,21 +78,13 @@ impl RenderSystem for Transmission {
                 16 + u64::from(width) * u64::from(height) * 4,
             )?;
             pc.queue = work.address;
-            rdg.fill_buffer_range(
-                "ResetTransmissionWork",
-                RdgQueue::Graphics,
-                work.id,
-                0,
-                16,
-                0,
-            );
+            // In-place glass update on `bb.resolved_lighting`: opaque pixels are untouched!
+            pc.lighting = u32::MAX;
+            pc.output = rdg.image_info(bb.resolved_lighting).storage_slot;
+            env.reset_indirect_queues(rdg, "ResetTransmissionWork", RdgQueue::Graphics, &[work])?;
 
-            // Stage 1: Copy opaque pixels immediately and compact clear-medium glass pixels.
-            let classify_images = vec![
-                Image::all(bb.reflections, Access::ComputeStorageWrite),
-                Image::all(bb.resolved_lighting, Access::ShaderSampledRead),
-                Image::all(bb.gbuf_normal, Access::ShaderSampledRead),
-            ];
+            // Stage 1: Compact clear-medium glass pixels (zero opaque RGBA16F copy!).
+            let classify_images = vec![Image::all(bb.gbuf_normal, Access::ShaderSampledRead)];
             let classify_buffers = vec![
                 (work.id, Buffer::ComputeStorageReadWrite),
                 (
@@ -117,15 +109,13 @@ impl RenderSystem for Transmission {
                 false,
             );
 
-            // Stage 2: Trace hardware refraction exclusively on compacted glass pixels.
-            let mut trace_images =
-                vec![Image::all(bb.reflections, Access::ComputeStorageReadWrite)];
-            for input in [
+            // Stage 2: Trace hardware refraction exclusively on compacted glass pixels,
+            // reading opaque background pixels & writing glass pixels in-place (disjoint sets!).
+            let mut trace_images = vec![Image::all(
                 bb.resolved_lighting,
-                bb.gbuf_normal,
-                bb.gbuf_albedo,
-                sky.prefilter,
-            ] {
+                Access::ComputeStorageReadWrite,
+            )];
+            for input in [bb.gbuf_normal, bb.gbuf_albedo, sky.prefilter] {
                 trace_images.push(Image::all(input, Access::ShaderSampledRead));
             }
             env.read_clouds(bb, &mut trace_images);
@@ -153,7 +143,6 @@ impl RenderSystem for Transmission {
                 DispatchSize::indirect(work.id).command(pipes.transmission_rt, &pc, true),
                 false,
             );
-            std::mem::swap(&mut bb.resolved_lighting, &mut bb.reflections);
             return Ok(());
         }
 

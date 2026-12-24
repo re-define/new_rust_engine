@@ -247,9 +247,14 @@ impl RenderSystem for MaterialStage {
         let mut buffers = Vec::new();
         if matches!(self, Count | Shade(_)) {
             buffers.reserve(24);
+            let gbuf_usage = if matches!(self, Shade(_)) {
+                RdgUsage::ComputeStorageOverlap
+            } else {
+                RdgUsage::ComputeStorageWrite
+            };
             images.extend(
                 [bb.gbuf_albedo, bb.gbuf_normal, bb.motion_vectors]
-                    .map(|id| RdgImageAccess::all(id, RdgUsage::ComputeStorageWrite)),
+                    .map(|id| RdgImageAccess::all(id, gbuf_usage)),
             );
             // All bins consume the same visibility lists from both phases.
             let inputs = bb.get_or_insert_custom(|| {
@@ -356,7 +361,7 @@ impl RenderSystem for MaterialStage {
             }
             Shade(desc) => {
                 scene.material_reads(rdg, &mut buffers);
-                buffers.push((rdg.track_buffer(t.surface_buf.handle), ComputeStorageWrite));
+                buffers.push((rdg.track_buffer(t.surface_buf.handle), ComputeAtomicOverlap));
                 let pc = MaterialResolvePush {
                     // Use the display pixel footprint for primary shading.
                     // VT pressure and geometric visibility stay independent.

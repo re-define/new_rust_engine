@@ -35,7 +35,9 @@ float3 starRadiance(float2 uv, float height, float pixelAngle) {
     float flux = float((h >> 22u) & 255u) / 255.;
     float r = 0.028 + 0.044 * flux;
     float variance = r*r + 0.18*pix*pix;
-    float core = exp2(-0.72 * dot(d, d) / variance) * (r*r / variance);
+    float d2 = dot(d, d);
+    if (d2 > 20.0 * variance) return 0;
+    float core = exp2(-0.72 * d2 / variance) * (r*r / variance);
     float3 tint = lerp(float3(0.61, 0.78, 1.), float3(1., 0.87, 0.68), float(h >> 30u)/3.);
     return tint * core * (0.11 + 1.55 * flux * flux);
 }
@@ -76,27 +78,42 @@ float4 sampleAerialLutTrilinear(uint aerial_slot, float2 uv, float dist_km) {
 void cs_main(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= pc.width || tid.y >= pc.height) return;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
+    uint2 screen_sz = uint2(pc.width, pc.height);
+    uint64_t v64 = ((uint64_t*)pc.vis64_bda)[tid.y * pc.width + tid.x];
+    bool is_sky = (v64 == 0ull);
 
-    float2 uv = (float2(tid.xy) + 0.5) / float2(pc.width, pc.height);
-    float2 ndc = uv * 2.0 - 1.0;
-    float4 far_w = mul(cam.inv_view_proj, float4(ndc, 0.001, 1.0));
-    float3 view_dir = normalize(far_w.xyz / max(abs(far_w.w), 1e-5));
+    if (is_sky) {
+        float2 uv = (float2(tid.xy) + 0.5) / float2(screen_sz);
+        float2 ndc = uv * 2.0 - 1.0;
+        float4 far_w = mul(cam.inv_view_proj, float4(ndc, 0.001, 1.0));
+        float3 view_dir = normalize(far_w.xyz / max(abs(far_w.w), 1e-5));
+        float pixelAngle = 2. / (float(pc.height) * abs(cam.proj[1][1]));
+        float3 sky = sampleSkyViewPhysical(cam, pc.sky_view_slot, view_dir, pixelAngle);
+        gStorageImages[pc.out_hdr_slot][tid.xy] = float4(clamp(sky, 0.0, 65504.0), 0.0);
+        return;
+    }
 
-
-    float3 pos = float3(0.0);
-    bool is_sky = !reconstructWorldPosFromVis64(cam, pc.vis64_bda, tid.xy, uint2(pc.width, pc.height), pos);
-
-    float pixelAngle = 2. / (float(pc.height) * abs(cam.proj[1][1]));
-    float4 surface=0;
-    if(!is_sky)surface=gTextures[pc.resolved_lighting_slot].Load(int3(tid.xy,0));
-    float3 lit=is_sky?sampleSkyViewPhysical(cam,pc.sky_view_slot,view_dir,pixelAngle):surface.rgb;
-
+    float4 surface = gTextures[pc.resolved_lighting_slot].Load(int3(tid.xy, 0));
+    float3 lit = surface.rgb;
     if (pc.atmosphere_bda != 0) {
         GpuAtmosphereParams atmo = *(GpuAtmosphereParams*)pc.atmosphere_bda;
         float ap_w = saturate(atmo.aerial_and_airglow.w);
-        if (!is_sky && ap_w > 0.001) {
-            // 1. Long-Range Physical Rayleigh + Mie 3D Aerial Perspective LUT (`0..32 km`)!
-            float dist_m = length(pos);
+        float4 band = atmo.horizon_haze;
+        bool has_haze = band.y > band.x;
+        float rev_z = asfloat(uint(v64 >> 32ull));
+        float view_z = cam.cull_limits.w / max(rev_z, 1e-7);
+        float2 uv = (float2(tid.xy) + 0.5) / float2(screen_sz);
+        float2 ndc = uv * 2.0 - 1.0;
+        float3 view_pos = float3((ndc + cam.jitter_and_flags.xy) * (view_z / float2(cam.proj[0][0], cam.proj[1][1])), -view_z);
+        float dist_m = length(view_pos);
+
+        // Fast-path near-field geometry (skips inv_view_proj, aerial LUT, and horizon haze!).
+        float aloft = has_haze ? smoothstep(12., 150., cam.camera_world_pos.y) : 0.0;
+        float haze_start = has_haze ? (band.x + band.z * aloft * 0.52) : 1e9;
+        bool need_aerial = ap_w > 0.001 && dist_m > 60.0;
+        bool need_haze = has_haze && dist_m > haze_start;
+
+        if (need_aerial) {
             float dist_km = dist_m * 0.001;
             float aerial_fade = smoothstep(0.06, 0.25, dist_km);
             if (aerial_fade > 0.001) {
@@ -105,23 +122,20 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                 lit = lit * t_eff + ap.rgb * (aerial_fade * ap_w);
             }
         }
-
-        // A shallow haze has horizontal optical depth. Never obscure the
-        // ground directly under a high camera. At full extinction match the
-        // sky along *this* ray.
-        float4 band = atmo.horizon_haze;
-        if (!is_sky && band.y > band.x) {
-            float aloft = smoothstep(12., 150., cam.camera_world_pos.y);
-            float end = band.y + band.z * aloft;
-            float start = band.x + band.z * aloft * 0.52;
+        if (need_haze) {
+            // `cam.view` is an orthonormal pure rotation (camera at origin).
+            float3 pos = mul(transpose((float3x3)cam.view), view_pos);
             float range = length(pos.xz);
-            if (range > start) {
-                float3 backdrop = sampleSkyViewPhysical(cam,pc.sky_view_slot,view_dir,pixelAngle);
-                float attenuation = smoothstep(start, end, range);
+            if (range > haze_start) {
+                float end = band.y + band.z * aloft;
+                float3 view_dir = normalize(pos);
+                // Opaque distant geometry blends to physical sky-view LUT (never renders stars/sun disk over buildings).
+                float3 backdrop = sampleSkyViewDir(pc.sky_view_slot, view_dir);
+                float attenuation = smoothstep(haze_start, end, range);
                 lit = lerp(lit, backdrop, attenuation);
             }
         }
     }
 
-    gStorageImages[pc.out_hdr_slot][tid.xy] = float4(clamp(lit,0.0,65504.0), is_sky ? 0.0 : max(1.0,surface.a));
+    gStorageImages[pc.out_hdr_slot][tid.xy] = float4(clamp(lit, 0.0, 65504.0), max(1.0, surface.a));
 }
