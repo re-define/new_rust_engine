@@ -46,7 +46,7 @@ void cs_retire(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     if(old.key!=0) {
         SurfaceRecord s=surfaceRecords(pc.cache)[row];
         live=!reset && keepWorldRecord(cam,old,allocator()[WORLD_TTL]) &&
-             inWorldRange(cam,s) && old.lights==incidentKey(cam,recordPosition(cam,s));
+             inWorldRange(cam,s) && old.lights==structuralIncidentKey(cam,recordPosition(cam,s));
         if(!live) {
             worldKeys(pc.cache)[old.slot]=0;
             worldRows(pc.cache)[old.slot]=0;

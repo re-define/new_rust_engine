@@ -193,7 +193,7 @@ float4 vtReadPage<let MASK:bool>(uint64_t table, GpuVtDescriptor d, uint entry, 
 /// Core Virtual Texture sampler:
 /// - `VT_FLAG_TILED_SVT`: real compressed 2D Physical Tile Atlas sampling + 1-load Page Table + Feedback.
 /// - Direct (`<= 128×128`): standard hardware bindless `SampleGrad`.
-float4 vtSampleGradEx<let MASK:bool>(
+float4 vtSampleGradEx<let MASK:bool,let SINGLE_MIP:bool=false>(
     GpuVisFrameDesc vf,
     GpuCamera cam,
     uint vt_id,
@@ -221,9 +221,9 @@ float4 vtSampleGradEx<let MASK:bool>(
         // 1. Choose an anisotropic footprint and apply the shared residency bias.
         float lod = max(vtLod(out_desc,ddx_uv,ddy_uv) + max(mip_bias, 0.0) - 0.75, 0.0);
         uint max_vt_mip = max(out_desc.mip_levels, 1u) - 1u;
-        uint req_mip = min(uint(floor(lod)), max_vt_mip);
-        float blend = req_mip < max_vt_mip ? saturate(frac(lod)*2.0) : 0.0;
-        if (blend >= 1.0) {
+        uint req_mip = min(SINGLE_MIP ? uint(round(lod)) : uint(floor(lod)), max_vt_mip);
+        float blend = (!SINGLE_MIP && req_mip < max_vt_mip) ? saturate(frac(lod)*2.0) : 0.0;
+        if (!SINGLE_MIP && blend >= 1.0) {
             ++req_mip;
             blend = 0.0;
         }
@@ -254,7 +254,7 @@ float4 vtSampleGradEx<let MASK:bool>(
         }
         float4 result = vtReadPage<MASK>(cam.svt_page_table_bda, out_desc, entry, req_mip, uint2(tx,ty), uv_wrap,
                                    ddx_uv, ddy_uv, inv_atlas);
-        if (blend > 0.0) {
+        if (!SINGLE_MIP && blend > 0.0) {
             uint parent = req_mip+1u;
             uint2 dims = uint2(vtTilesDim(out_desc.width,parent), vtTilesDim(out_desc.height,parent));
             uint2 par = min(uint2(tx,ty)>>1u,dims-1u);
@@ -321,7 +321,7 @@ struct SurfaceMaps {
     float variance;
 };
 static const uint MAP_ALBEDO=1, MAP_ORM=2, MAP_DETAIL=4, MAP_NORMAL=8;
-SurfaceMaps sampleSurfaceMaps(GpuVisFrameDesc vf, GpuCamera cam, GpuMaterial m,
+SurfaceMaps sampleSurfaceMaps<let SINGLE_MIP:bool=false>(GpuVisFrameDesc vf, GpuCamera cam, GpuMaterial m,
                               float2 uv, float2 dx, float2 dy, uint2 px,
                               float mipBias, uint requests) {
     SurfaceMaps result;
@@ -337,7 +337,7 @@ SurfaceMaps sampleSurfaceMaps(GpuVisFrameDesc vf, GpuCamera cam, GpuMaterial m,
         if(ids[i]==0xffffffffu)continue;
         uint salt=i==3?1u:(i==1?2u:0u);
         GpuVtDescriptor d;
-        float4 s=vtSampleGradEx<false>(vf,cam,ids[i],uv,dx,dy,px,cam.screen_and_counts.w,mipBias,salt,d);
+        float4 s=vtSampleGradEx<false,SINGLE_MIP>(vf,cam,ids[i],uv,dx,dy,px,cam.screen_and_counts.w,mipBias,salt,d);
         if(i==3){result.normal=vtDecodeNormal(d,s);result.variance=s.a;}
         else if(i==1)result.orm=s;
         else {
@@ -366,7 +366,7 @@ float3 planarNormal(float3 wn,float3 n,uint axis,float strength) {
 
 // Keep a single VT lookup in the compiled loop for all six layers and
 // three projections, including when reached from a secondary ray.
-TerrainMaps sampleTerrainMaps(GpuVisFrameDesc vf,GpuCamera cam,GpuMaterial m,
+TerrainMaps sampleTerrainMaps<let PROBE_FAST:bool=false>(GpuVisFrameDesc vf,GpuCamera cam,GpuMaterial m,
                               float3 p,float3 dx,float3 dy,float3 wn,
                               float4 scales,float strength,uint2 px,float mipBias,
                               uint layerMask = 0x3Fu) {
@@ -380,6 +380,11 @@ TerrainMaps sampleTerrainMaps(GpuVisFrameDesc vf,GpuCamera cam,GpuMaterial m,
     uint4 colors=uint4(m.tex_slots.x,m.extra_slots.xyz);
     float3 w=pow(abs(wn),4.0);
     w/=max(w.x+w.y+w.z,1e-4);
+    if(PROBE_FAST) {
+        float3 active=select(w>0.18,w,float3(0.0));
+        float sum=active.x+active.y+active.z;
+        if(sum>1e-4)w=active/sum;
+    }
     [loop]for(uint layer=0;layer<6;layer++) {
         if((layerMask&(1u<<layer))==0u)continue;
         uint id=layer<4?colors[layer&3u]:(layer==4?m.tex_slots.z:m.tex_slots.w);
@@ -396,7 +401,7 @@ TerrainMaps sampleTerrainMaps(GpuVisFrameDesc vf,GpuCamera cam,GpuMaterial m,
                     continue;
                 }
                 GpuVtDescriptor d;
-                float4 s=vtSampleGradEx<false>(vf,cam,id,planarUV(p,axis)*scale,planarUV(dx,axis)*scale,
+                float4 s=vtSampleGradEx<false,PROBE_FAST>(vf,cam,id,planarUV(p,axis)*scale,planarUV(dx,axis)*scale,
                     planarUV(dy,axis)*scale,px,cam.screen_and_counts.w,mipBias,3u+layer,d);
                 float3 v=s.rgb;
                 if(layer<4)v=vtDecodeColor(d,v);

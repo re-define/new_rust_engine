@@ -108,7 +108,7 @@ void cs_rank(uint3 id:SV_DispatchThreadID) {
     if(cell.page!=0)incrementCounter(pc.feedback,rcMetric(FB_RC_OCCUPIED));
     if(demand==0 && cell.page==0)return;
     float3 origin=rcLocation(cam,coord,level);
-    uint key=incidentKey(cam,origin);
+    uint key=structuralIncidentKey(cam,origin);
     bool valid=cell.page!=0 && cell.updates!=0 && all(cell.cell==coord) && cell.lights==key;
     // An unmarked neighbor can still contribute to filtering or a finer
     // gather. Make it available without changing its last-use timestamp.
@@ -141,7 +141,8 @@ void cs_budget() {
     control[24]=*rcFreeCount(pc.data);
     control[4]=budget.cutoff;
     control[5]=budget.remaining;
-    SampleBudget cold=allocateBudget(control+32,16,min(RC_MAX_UPDATES,RC_PAGES));
+    uint coldLimit=control[3]==1u?min(RC_MAX_UPDATES,RC_PAGES):min(256u,RC_MAX_UPDATES);
+    SampleBudget cold=allocateBudget(control+32,16,coldLimit);
     control[28]=cold.cutoff;
     control[29]=cold.remaining;
 }

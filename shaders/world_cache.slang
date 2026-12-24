@@ -103,7 +103,7 @@ uint worldTag(SurfaceRecord s) {
     int3 offset=surfaceOffset(s)*2-255;
     int plane=normal.x*offset.x+normal.y*offset.y+normal.z*offset.z;
     uint sector=asuint(normal.x+8*normal.y+64*normal.z);
-    uint subkey=sector*0x93719819u^(asuint(plane)>>7u)*0xc2b2ae35u^s.revision*0x85ebca6bu;
+    uint subkey=sector*0x93719819u^(asuint(plane)>>8u)*0xc2b2ae35u^s.revision*0x85ebca6bu;
     return max(1u,worldKey(s)^subkey);
 }
 uint worldSlot(uint start,uint step) { return (start+step)&(WC_SLOTS-1u); }
@@ -116,12 +116,12 @@ bool sameSurface(SurfaceRecord a,SurfaceRecord b) {
     if (any(a.cell!=b.cell) || level!=surfaceLevel(b) ||
         a.revision!=b.revision || a.emission!=b.emission) return false;
     float3 n=unpackDirection16(a.normal);
-    if (dot(n,unpackDirection16(b.normal))<0.93 ||
-        any(abs(unpackRadiance(a.albedo)-unpackRadiance(b.albedo))>0.09))return false;
+    if (dot(n,unpackDirection16(b.normal))<0.90 ||
+        any(abs(unpackRadiance(a.albedo)-unpackRadiance(b.albedo))>0.16))return false;
     // Cell equality above lets us compare small integers before scaling.
-    float3 d=float3(surfaceOffset(a)-surfaceOffset(b))*(cellWidth(level)/255.0);
     float w=cellWidth(level);
-    return abs(dot(d,n))<min(0.08,0.10*w) && dot(d,d)<w*w;
+    float3 d=float3(surfaceOffset(a)-surfaceOffset(b))*(w/255.0);
+    return abs(dot(d,n))<min(0.12,0.25*w) && dot(d,d)<w*w;
 }
 
 uint findWorldRow(uint64_t cache,SurfaceRecord s) {
@@ -144,7 +144,7 @@ bool lookupSurface(GpuCamera cam,uint64_t cache,SurfaceRecord s,float3 p,
     if(row>=WC_CAPACITY)return false;
     SurfaceRecord saved=surfaceRecords(cache)[row];
     RadianceRecord candidate=lightRecords(cache)[row];
-    if(candidate.samples==0 || candidate.lights!=incidentKey(cam,p) || !sameSurface(s,saved)){
+    if(candidate.samples==0 || candidate.lights!=structuralIncidentKey(cam,p) || !sameSurface(s,saved)){
         incrementCounter(viewFeedback(cam),FB_WC_REJECTED);
         return false;
     }

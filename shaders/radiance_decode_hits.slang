@@ -14,6 +14,7 @@ import common;
 #define USE_RAY_QUERY 1
 #define RAY_NO_CLOSEST_HIT 1
 #define RAY_NO_SHADOW_RAY 1
+#define PROBE_FAST_MATERIAL 1
 #include "ray_coverage.slang"
 #include "material_eval.slang"
 #include "ray_surface.slang"

@@ -31,7 +31,7 @@ void cs_shade_hits(uint3 id : SV_DispatchThreadID) {
     float3 n = unpackDirection16(j.n);
     float3 diffuse = unpackRadiance(j.diffuse);
     float3 emission = unpackRadiance(j.emission);
-    float3 value = diffuseHitLighting<true>(cam, pc.tlas, pc.bindings,
+    float3 value = diffuseHitLighting<true, true>(cam, pc.tlas, pc.bindings,
         j.p, ng, n, diffuse, emission, j.path);
     RcRay result;
     result.bounce = packRadiance(limitRadiance(value));

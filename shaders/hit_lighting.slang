@@ -50,7 +50,7 @@ float3 localHitLighting<let resample:bool,let combined:bool>(GpuCamera cam,uint6
         float inv=i<WORLD_LIGHT_ANCHORS?1:tailWeight(tail);
         float3 irradiance=l.color_and_power.rgb*(l.color_and_power.w*k);
         if(!resample || (!combined && !requiresVisibility(l,shadows))) {
-            result+=irradiance*(inv*localVisibility(cam,tlas,table,0,shadows,l,p,ng,seed));
+            result+=irradiance*(inv*indirectLocalVisibility(cam,tlas,shadows,l,p,ng,seed));
             continue;
         }
         float mass=combined?lightLuma(irradiance):logImportance(lightLuma(irradiance));
@@ -77,13 +77,13 @@ float3 localHitLighting<let resample:bool,let combined:bool>(GpuCamera cam,uint6
             if(combined && pick.selected.id==~0u) {
                 if(sunId==cam.primary_shadow_light_idx && (cam.camera_flags&CAMERA_FLAG_SUN_SHADOW)!=0) {
                     float3 d=normalize(sun+cam.shadow_direction_radius.w*diskDirection(sun,area));
-                    visible=shadowRay(cam,tlas,table,offsetSurface(p,ng,d),d,10000.0)?0:1;
+                    visible=indirectShadowRay(cam,tlas,offsetSurface(p,ng,d),d,float(GI_TRACE_METRES))?0:1;
                 }
             } else {
                 GpuLight l=lights[pick.selected.id];
                 shadowSelected=requiresVisibility(l,shadows);
-                if(combined)visible=localVisibility(cam,tlas,table,0,shadows,l,p,ng,area);
-                else visible=localVisibility(cam,tlas,table,0,shadows,l,p,ng,seed^0xc899902du);
+                if(combined)visible=indirectLocalVisibility(cam,tlas,shadows,l,p,ng,area);
+                else visible=indirectLocalVisibility(cam,tlas,shadows,l,p,ng,seed^0xc899902du);
             }
             result+=pick.selected.energy*(visible*pick.enumeratedWeight());
         }
@@ -108,7 +108,7 @@ float3 diffuseHitLighting<let resample:bool,let combined:bool=false>(GpuCamera c
         float3 sun=cam.shadow_direction_radius.xyz;
         float cosine=saturate(dot(n,sun));
         bool cast=key==cam.primary_shadow_light_idx && (cam.camera_flags&CAMERA_FLAG_SUN_SHADOW)!=0;
-        if(cosine>0 && (!cast || !shadowRay(cam,tlas,table,offsetSurface(p,ng,sun),sun,10000.0)))
+        if(cosine>0 && (!cast || !indirectShadowRay(cam,tlas,offsetSurface(p,ng,sun),sun,float(GI_TRACE_METRES))))
             direct+=diffuse*(cosine/3.14159265)*keyIlluminance(cam,p);
     }
     return direct+localHitLighting<resample,combined>(cam,tlas,table,p,ng,n,diffuse,path);

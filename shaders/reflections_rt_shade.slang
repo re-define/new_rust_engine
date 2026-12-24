@@ -85,7 +85,7 @@ void cs_shade(uint3 id : SV_DispatchThreadID) {
                 incrementCounter(viewFeedback(cam), FB_CACHE_REFLECTED);
             }
         }
-        if (!reused) value = outgoingRadiance(cam, pc.tlas, pc.bindings, pc.skySh, s);
+        if (!reused) value = outgoingRadiance(cam, pc.tlas, pc.bindings, pc.skySh, s, index);
 
         const float nearRange = 2.0;
         float extent = reflExtent(surf.width);

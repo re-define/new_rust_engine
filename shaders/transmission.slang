@@ -176,7 +176,8 @@ float3 transmitted(GpuCamera cam,Boundary entry,float3 dir,float rough) {
             if(!hitSurface(cam,pc.bindings,hit,p,dir,s)) return light;
             GpuMaterial next=surfaceMaterial(cam,s.material);
             if(!clearMedium(next))
-                return light+weight*outgoingRadiance(cam,pc.tlas,pc.bindings,pc.skySh,s);
+                return light+weight*outgoingRadiance(cam,pc.tlas,pc.bindings,pc.skySh,s,
+                    mixBits(asuint(p.x)^asuint(p.y)^asuint(p.z)));
             // Later interfaces contribute their own reflected environment and emission.
             light+=weight*(s.emission+reflectedSky(lobes(next,s.tangent),s.base,s.metal,
                 saturate(-dot(dir,s.n)),s.rough,reflect(dir,s.n),pc.sky,pc.brdf));

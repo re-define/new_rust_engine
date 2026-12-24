@@ -31,6 +31,6 @@ struct MegaLightsQuality {
 // banks of emitters. Let newly uncovered tiles explore the hidden set.
 // The spatial budget is spent only where variance enables a lobe.
 static const MegaLightsQuality MEGA_QUALITY={
-    0.00005, float2(0.25,0.6), float2(2048.,512.), float2(8.,4.), 20
+    0.00005, float2(0.25,0.6), float2(2048.,512.), float2(8.,4.), 8
 };
 #endif

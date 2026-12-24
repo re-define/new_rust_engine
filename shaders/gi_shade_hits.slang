@@ -43,7 +43,7 @@ void cs_shade(uint3 id : SV_DispatchThreadID) {
     if (idx >= ((uint*)pc.historyDst)[3]) return;
     GiShadeJob j = giShadeJobs(pc.historyDst)[idx];
     GpuCamera cam = *(GpuCamera*)pc.camera;
-    float3 value = diffuseHitLighting<true>(cam, pc.tlas, pc.bindings,
+    float3 value = diffuseHitLighting<true, true>(cam, pc.tlas, pc.bindings,
         j.p, unpackDirection16(j.ng), unpackDirection16(j.n),
         unpackRadiance(j.diffuse), unpackRadiance(j.emission), j.path);
     uint2* samples = (uint2*)pc.rayLights;

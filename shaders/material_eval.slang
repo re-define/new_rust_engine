@@ -79,17 +79,26 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
     bool palette=SHADING_BIN==SHADING_FOLIAGE && (mat_flags&MAT_FLAG_VERTEX_PALETTE)!=0;
     bool swatch=MODEL!=SHADING_PBR && (SHADING_BIN==SHADING_PBR || SHADING_BIN==SHADING_TOON)
         && (mat_flags&MAT_FLAG_UV_LUT)!=0 && mat.tex_slots.y!=0xffffffffu && !is_voxel_brick;
+#ifdef PROBE_FAST_MATERIAL
+    static const bool PROBE_FAST = true;
+#else
+    static const bool PROBE_FAST = false;
+#endif
     bool mapped=!triplanar && !palette && !swatch && SHADING_BIN!=SHADING_WATER;
     uint requests=MODEL!=SHADING_PBR && mat.program!=0?mat.texture_mask&7u:0;
     if(mapped) {
         requests|=MAP_ALBEDO;
         if(SHADING_BIN!=SHADING_EMITTER)
-            requests|=MAP_ORM|(is_voxel_brick?0u:MAP_NORMAL);
+            requests|=MAP_ORM|((is_voxel_brick || PROBE_FAST)?0u:MAP_NORMAL);
     }
-    SurfaceMaps tex=sampleSurfaceMaps(vf,cam,mat,uv,ddx_uv,ddy_uv,px,svt_mip_bias,requests);
+    SurfaceMaps tex=sampleSurfaceMaps<PROBE_FAST>(vf,cam,mat,uv,ddx_uv,ddy_uv,px,svt_mip_bias,requests);
     if(triplanar) {
-        float macro_n = fbm2(abs_wp.xz * 0.0042 + float2(3.1, 7.4));
-        float detail_n = fbm2(abs_wp.xz * 0.028 + float2(abs_wp.y * 0.015, 0.0));
+        float macro_n = PROBE_FAST
+            ? vnoise2(abs_wp.xz * 0.0042 + float2(3.1, 7.4))
+            : fbm2(abs_wp.xz * 0.0042 + float2(3.1, 7.4));
+        float detail_n = PROBE_FAST
+            ? vnoise2(abs_wp.xz * 0.028 + float2(abs_wp.y * 0.015, 0.0))
+            : fbm2(abs_wp.xz * 0.028 + float2(abs_wp.y * 0.015, 0.0));
         float strata_n = sin(abs_wp.y * 0.085 + macro_n * 5.2) * 0.5 + 0.5;
 
         float coat_cov = saturate(ws.coat_altitude.z * mat.emissive_and_coat.w);
@@ -118,7 +127,7 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
         float ground_w = ground_mask * 0.85;
 
         // Bitmask of terrain VT layers with non-zero blend contribution (skip 50-70% of VTs!).
-        uint layerMask = 1u << 4u; // normal map always evaluated
+        uint layerMask = PROBE_FAST ? 0u : (1u << 4u); // skip terrain normal map on diffuse probes
         if (mat.tex_slots.w != 0xFFFFFFFFu) layerMask |= 1u << 5u; // ORM modulates metallic & roughness
         if (coat_mask > 0.001) layerMask |= 1u << 1u;
         if (coat_mask < 0.999) {
@@ -133,7 +142,7 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
         }
 
         float strength=lerp(ws.coat_altitude.w,0.24,coat_mask);
-        TerrainMaps maps=sampleTerrainMaps(vf,cam,mat,abs_wp,ddx_wp,ddy_wp,wn,
+        TerrainMaps maps=sampleTerrainMaps<PROBE_FAST>(vf,cam,mat,abs_wp,ddx_wp,ddy_wp,wn,
             ws.triplanar_scales,strength,px,svt_mip_bias,layerMask);
         float3 rock_albedo = lerp(maps.base * 0.72, maps.strata * ws.strata_tint_strength.rgb, strata_mask);
         float3 blended = lerp(rock_albedo, maps.ground * ws.ground_tint_prop_alt.rgb, ground_w);
@@ -219,7 +228,7 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
         }
         // Foliage coat depends on the geometry normal even on voxel bricks.
         float geo_ny=wn.y;
-        if(mat.tex_slots.z!=0xffffffffu && !is_voxel_brick)
+        if(!PROBE_FAST && mat.tex_slots.z!=0xffffffffu && !is_voxel_brick)
             wn=perturbNormalAnalytic(wn,ddx_wp,ddy_wp,ddx_uv,ddy_uv,tex.normal);
         if(SHADING_BIN==SHADING_FOLIAGE) {
             float coat_cov = saturate(ws.coat_altitude.z * mat.emissive_and_coat.w);

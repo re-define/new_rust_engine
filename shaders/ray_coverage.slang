@@ -102,4 +102,10 @@ bool shadowRay(GpuCamera cam,uint64_t tlas,uint64_t table,float3 origin,float3 d
     return q.CommittedStatus()==COMMITTED_TRIANGLE_HIT;
 #endif
 }
+
+// Secondary/indirect hit lighting shadow rays use hardware-only opaque traversal
+// (matching UE 5.10 Lumen HitLighting) to avoid VT cutout evaluation inside nested rays.
+bool indirectShadowRay(GpuCamera cam,uint64_t tlas,float3 origin,float3 dir,float distance,float tMin=0.003) {
+    return occluded(tlas,origin+cam.scene_origin_delta.xyz,dir,distance,tMin);
+}
 #endif

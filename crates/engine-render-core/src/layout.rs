@@ -162,7 +162,7 @@ pub mod draw_flags {
         WC_TILE: u32 = 8;
         WC_CAPACITY: u32 = 524288;
         GI_TRACE_METRES: u32 = 200;
-        WC_BOUNCES: u32 = 3;
+        WC_BOUNCES: u32 = 2;
         WC_MAX_AGE: u32 = 64;
         WC_HISTORY: u32 = 16;
         RC_SIDE: u32 = 48;

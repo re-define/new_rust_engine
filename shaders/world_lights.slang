@@ -61,6 +61,11 @@ uint illuminationKey(GpuCamera cam,uint revision) {
 uint incidentKey(GpuCamera cam,float3 p) {
     return illuminationKey(cam,localRevision(cam,p));
 }
+// Static world/radiance cache invalidation ignores transient moving actors
+// in the 4m cell (matching UE 5.10 Lumen), letting temporal EMA adapt smoothly.
+uint structuralIncidentKey(GpuCamera cam,float3 p) {
+    return illuminationKey(cam,revisionsAt(cam,p).structural);
+}
 
 float3 limitRadiance(float3 rgb) {
     rgb=max(0.0,rgb);

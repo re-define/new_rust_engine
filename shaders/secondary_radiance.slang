@@ -15,9 +15,9 @@ bool visibleProjection(GpuCamera cam,uint64_t vis,uint normal,float3 p,float3 di
 }
 #if defined(USE_RAY_QUERY) && !defined(RAY_TRACE_ONLY)
 float3 outgoingRadiance(GpuCamera cam,uint64_t tlas,uint64_t table,
-                       uint64_t skySh,SurfaceData s) {
+                       uint64_t skySh,SurfaceData s,uint path=0u) {
     float3 diffuse=diffuseResponse(s);
-    float3 direct=diffuseHitLighting<false>(cam,tlas,table,s.p,s.ng,s.n,diffuse,s.emission,0);
+    float3 direct=diffuseHitLighting<true,true>(cam,tlas,table,s.p,s.ng,s.n,diffuse,s.emission,path);
     return direct+diffuse*evalSkyLightSH(skySh,s.n);
 }
 #endif

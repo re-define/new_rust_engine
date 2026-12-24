@@ -8,6 +8,7 @@ import common;
 #include "surface_trace.slang"
 #include "world_cache.slang"
 #ifdef USE_RAY_QUERY
+#define PROBE_FAST_MATERIAL 1
 #include "ray_query.slang"
 #include "ray_coverage.slang"
 #include "material_eval.slang"
@@ -77,7 +78,7 @@ WorldVertex observeVertex(GpuCamera cam,Surface s,bool screen,float3 direct,bool
     WorldVertex v;
     v.surface=describe(cam,s);
     v.normal=packDirection16(s.n);
-    v.lights=incidentKey(cam,recordPosition(cam,v.surface));
+    v.lights=structuralIncidentKey(cam,recordPosition(cam,v.surface));
     uint slot=WC_SLOT_MASK;
     if(!s.moving) {
         if(terminal)slot=WC_SLOT_MASK-1u;

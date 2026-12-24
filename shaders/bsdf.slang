@@ -105,5 +105,5 @@ float3 evalSkyLightSH(uint64_t sh_bda, float3 n) {
 }
 
 float traceWeight(float r) {
-    return 1.0-smoothstep(0.2,0.47,r);
+    return 1.0-smoothstep(0.18,0.38,r);
 }

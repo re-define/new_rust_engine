@@ -28,13 +28,19 @@ bool screenSurface(GpuCamera cam,float3 p,float3 dir,out Surface s,out float3 li
 #include "screen_depth_trace.slang"
 
 // The gather rejects uncertain silhouettes and foliage before consulting
-// the current frame's diffuse exitance. A rejected hit remains a HW query.
-bool screenRay(GpuCamera cam,float3 origin,float3 dir,float extent,out Surface s,out float3 light) {
+// the current frame's diffuse exitance. A rejected hit remains a HW query,
+// resuming past `freeDistance` so empty near space is not re-traversed.
+bool screenRay(GpuCamera cam,float3 origin,float3 dir,float extent,out Surface s,out float3 light,out float freeDistance) {
     s=(Surface)0;
     light=0;
     ScreenSegment trace=traceVisibleDepth<false,4>(cam,pc.vis,origin,dir,extent,0.02);
+    freeDistance=trace.freeDistance;
     if(!trace.hit || !screenSurface(cam,origin+dir*trace.distance,dir,s,light))return false;
     return s.shading!=SHADING_FOLIAGE;
+}
+bool screenRay(GpuCamera cam,float3 origin,float3 dir,float extent,out Surface s,out float3 light) {
+    float unusedFree;
+    return screenRay(cam,origin,dir,extent,s,light,unusedFree);
 }
 
 #ifdef USE_RAY_QUERY

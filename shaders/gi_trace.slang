@@ -88,22 +88,24 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
     float3 origin=ray.origin;
     float3 dir=ray.direction;
     uint64_t feedback=viewFeedback(cam);
-    float limit=RC_EXTENT;
+    float limit=continuation?64.0:RC_EXTENT;
 #ifdef USE_RAY_QUERY
     RcRegion region=(RcRegion)0;
     bool farField=ray.hasFar && rcRegion(cam,ray.point,region);
     if(farField)limit=rcNearEnd(region.level);
 #endif
     // Only a primary gather ray starts at a validated screen receiver.
-    bool screen=!continuation && !ray.skipScreen && (cam.camera_flags&CAMERA_FLAG_HARDWARE_TRACE)==0 &&
-        screenRay(cam,origin,dir,limit,target,direct);
+    float freeDist=0.0;
+    bool tryScreen=!continuation && !ray.skipScreen && (cam.camera_flags&CAMERA_FLAG_HARDWARE_TRACE)==0;
+    bool screen=tryScreen && screenRay(cam,origin,dir,limit,target,direct,freeDist);
     if(continuation)incrementCounter(feedback,FB_GI_BOUNCES);
     else accumulateCounter(feedback,FB_GI_SCREEN_FIRST,uint(screen));
     if(!screen) {
 #ifdef USE_RAY_QUERY
         incrementCounter(feedback,continuation?FB_GI_HW_BOUNCE:FB_GI_HW_FIRST);
         RayHit hit;
-        bool found=closestSurface(cam,pc.bindings,pc.tlas,origin,dir,limit,PROBE_CONE,hit);
+        float hwStart=tryScreen ? max(0.008,min(freeDist-0.10,limit-0.01)) : 0.008;
+        bool found=closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,hwStart,limit,PROBE_CONE,hit);
         if(!found && farField) {
             FarLighting far;
             if(rcInterpolate(cam,pc.directional,region,ray.point,dir,limit,RC_EXTENT,false,far)) {
@@ -141,8 +143,12 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
 #ifdef USE_RAY_QUERY
     if(!continuation && any(target.diffuse>0)) {
         uint seed=mixBits(job^mixBits(cam.screen_and_counts.w));
-        float3 next=cosineDirection(target.n,seed^0x5763b91du);
-        enqueueBounce(offsetSurface(target.p,target.ng,next),next,target.diffuse,ray.output);
+        // Unbiased Russian Roulette on 2nd-bounce throughput skips dark/negligible bounces.
+        float rr=clamp(max(target.diffuse.r,max(target.diffuse.g,target.diffuse.b)),0.0,0.75);
+        if(rr>0.02 && unitSample(seed^0x9e3779b9u)<rr) {
+            float3 next=cosineDirection(target.n,seed^0x5763b91du);
+            enqueueBounce(offsetSurface(target.p,target.ng,next),next,target.diffuse/rr,ray.output);
+        }
     }
     if(!screen) {
         if(!any(target.diffuse>0)) {
@@ -162,7 +168,7 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
             giShadeJobs(pc.historyDst)[appendJob64((uint*)pc.historyDst)]=sjob;
             direct=0;
 #else
-            direct=diffuseHitLighting<true>(cam,pc.tlas,pc.bindings,
+            direct=diffuseHitLighting<true,true>(cam,pc.tlas,pc.bindings,
                 target.p,target.ng,target.n,target.diffuse,target.emission,path);
 #endif
         }

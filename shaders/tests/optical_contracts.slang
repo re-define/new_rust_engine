@@ -613,10 +613,11 @@ void main(uint3 thread:SV_DispatchThreadID) {
         && !rcCanUpgrade(1,RC_COST_BUDGET-3) && RC_MAX_UPDATES>=RC_COST_BUDGET;
     r[162]=rcColdBucket(4096)<rcColdBucket(7) && rcColdBucket(7)<rcColdBucket(1)
         && rcColdBucket(0xffffffffu)==0 && rcColdBucket(0)==15;
-    uint3 address=worldDimension(uint2(4,9)+thread.xy,5,0,WORLD_SEED_LOBE);
-    r[163]=all(uint3(pcg16(address)*65536.0)==uint3(41779,40731,36354));
+    uint3 address=uint3(uint2(4,9)+thread.xy,75);
+    r[163]=all(uint3(pcg16(address)*65536.0)==uint3(41779,40731,36354))
+        && all(worldDimension(uint2(4,9)+thread.xy,5,1,WORLD_DIRECTION)==uint3(uint2(4,9)+thread.xy,5u*(5u*WC_BOUNCES+1u)+WORLD_DIRECTION));
     r[164]=all(uint3(pcg32(address)*16777216.0)==uint3(12414236,9212503,2193228));
-    r[165]=all(worldVertexCoord(uint2(17,11),14)==uint2(1,5)) &&
+    r[165]=all(worldVertexCoord(uint2(17,11),4u*WC_BOUNCES+1u)==uint2(1,3)) &&
         all(concentricDisk(float2(0.5))==0) && dot(cosineConcentric(up,float2(0.5)),up)>0.9999;
     float meanCosine=0;
     [loop]for(uint i=0;i<256;i++)meanCosine+=dot(up,cosineConcentric(up,(float2(i%16,i/16)+0.5)/16.0))/256.0;

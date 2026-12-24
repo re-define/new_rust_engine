@@ -45,3 +45,25 @@ float localVisibility(GpuCamera cam,uint64_t tlas,uint64_t table,uint64_t vis,
     float2 u=float2(unitSample(seed),unitSample(seed^dimension));
     return localVisibility(cam,tlas,table,vis,enabled,light,p,n,u);
 }
+
+// Hardware-opaque shadow ray for secondary/indirect hit lighting (GI, RadianceCache,
+// WorldCache, Reflections). Primary direct lighting still uses alpha-tested `localVisibility`.
+float indirectLocalVisibility(GpuCamera cam,uint64_t tlas,bool enabled,GpuLight light,
+                              float3 p,float3 n,float2 sampleUV) {
+    if(!requiresVisibility(light,enabled))return 1;
+    VisibilityQuery q=lightQuery(light,p,n,sampleUV);
+    if(q.distance<=0.01) return 1;
+#ifdef USE_RAY_QUERY
+    return indirectShadowRay(cam,tlas,q.origin,q.direction,q.distance,0.01)?0:1;
+#else
+    return 1;
+#endif
+}
+
+float indirectLocalVisibility(GpuCamera cam,uint64_t tlas,bool enabled,GpuLight light,
+                              float3 p,float3 n,uint seed) {
+    seed^=lightKey(light);
+    uint dimension=uint(light.dir_and_type.w+0.5)==3u?0xcb4ab12du:0x2858a12du;
+    float2 u=float2(unitSample(seed),unitSample(seed^dimension));
+    return indirectLocalVisibility(cam,tlas,enabled,light,p,n,u);
+}
