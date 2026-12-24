@@ -289,18 +289,16 @@ impl WindSlotBatch {
         self.pose_meta.device_address + self.headers_offset + (pose * size_of::<Header>()) as u64
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record(
+    /// Record only the per-asset vertex deformation shader and resource declarations;
+    /// CLAS instantiation and BLAS build are batched across ALL active wind assets at once!
+    fn record_vertices(
         &mut self,
-        d: &Arc<VulkanDevice>,
         rdg: &mut GpuSystemGraph,
-        slot_resources: &mut BuildResources,
-        scratch_pool: &mut SharedScratchPool,
         poses: &[Pose<'_>],
         (pipeline, matrices): (PipelineHandle, u64),
         compiled_this_frame: bool,
         reads: &mut Vec<BufferHandle>,
-    ) -> Result<()> {
+    ) -> Result<crate::RdgBufferId> {
         let active_poses = poses.len() as u32;
         let mut ranges = Vec::with_capacity(poses.len());
         for pose in poses {
@@ -341,25 +339,6 @@ impl WindSlotBatch {
             false,
         );
 
-        let scratch = scratch_pool.ensure(d, self.instances.scratch_bytes, slot_resources)?;
-        let [inst_cmd, blas_cmd] = self.instances.commands(scratch, active_poses);
-        rdg.add_system(
-            "MegaGeometryInstantiateWindCLAS",
-            RdgQueue::AsyncCompute,
-            vec![],
-            vec![(out, RdgBufferUsage::AccelerationInput)],
-            GpuCommand::acceleration(inst_cmd),
-            true,
-        );
-        rdg.add_system(
-            "MegaGeometryBuildWindBLAS",
-            RdgQueue::AsyncCompute,
-            vec![],
-            vec![],
-            GpuCommand::acceleration(blas_cmd),
-            true,
-        );
-
         if let Some(frame) = rdg.resources_mut().and_then(|r| {
             r.as_any_mut()
                 .downcast_mut::<engine_rhi_vulkan::ResourceFrame>()
@@ -376,7 +355,7 @@ impl WindSlotBatch {
         reads.push(self.shared.topology.handle);
         reads.push(self.shared.nv.indices.handle);
         reads.push(self.positions.handle);
-        Ok(())
+        Ok(out)
     }
 }
 
@@ -418,6 +397,9 @@ impl Pool {
         } = ctx;
         let candidates = requests.select(assets, history);
         let mut result = HashMap::with_capacity(history.len());
+        let mut active_assets: Vec<(AssetId, u32)> = Vec::with_capacity(candidates.len());
+        let mut pos_inputs: Vec<(crate::RdgBufferId, RdgBufferUsage)> =
+            Vec::with_capacity(candidates.len());
 
         for (asset_id, mut items) in candidates {
             if items.is_empty() {
@@ -480,16 +462,10 @@ impl Pool {
             cached.used = epoch;
             stats[0] += needed as u32;
             stats[1] += (per_pose_tris * needed) as u32;
-            cached.record(
-                device,
-                graph,
-                slot_resources,
-                scratch_pool,
-                &poses,
-                input.skin,
-                compiled_this_frame,
-                reads,
-            )?;
+            let out_buf =
+                cached.record_vertices(graph, &poses, input.skin, compiled_this_frame, reads)?;
+            pos_inputs.push((out_buf, RdgBufferUsage::AccelerationInput));
+            active_assets.push((asset_id, needed as u32));
             for (i, r) in items.iter().enumerate() {
                 result.insert(
                     r.key,
@@ -499,6 +475,36 @@ impl Pool {
                     },
                 );
             }
+        }
+
+        // Batch ALL active wind assets into ONE CLAS instantiation + ONE BLAS build!
+        if !active_assets.is_empty() {
+            let batch_items: Vec<(&SharedClusterInstances, u32)> = active_assets
+                .iter()
+                .map(|&(id, count)| (&self.batches[&id].instances, count))
+                .collect();
+            let [inst_cmd, blas_cmd] = SharedClusterInstances::batch_commands(
+                device,
+                slot_resources,
+                scratch_pool,
+                &batch_items,
+            )?;
+            graph.add_system(
+                "MegaGeometryInstantiateWindCLAS",
+                RdgQueue::AsyncCompute,
+                vec![],
+                pos_inputs,
+                GpuCommand::acceleration(inst_cmd),
+                true,
+            );
+            graph.add_system(
+                "MegaGeometryBuildWindBLAS",
+                RdgQueue::AsyncCompute,
+                vec![],
+                vec![],
+                GpuCommand::acceleration(blas_cmd),
+                true,
+            );
         }
 
         // The slot has already retired. Keep per-asset allocations warm while

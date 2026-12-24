@@ -241,15 +241,16 @@ fn dynamic_transient_packing_aliases_disjoint_and_repacks_extended_lifetimes() -
 
     let pack_for_graph = |g: &engine_render_core::RenderSystemGraph| -> anyhow::Result<_> {
         let plan = g.transient_lifetimes()?;
-        let mut descs = BuiltInTransient::descriptors();
+        let mut descs = BuiltInTransient::descriptors(Format::B10G11R11UfloatPack32);
         descs.extend(plan.custom_images.iter().cloned());
         let specs: Vec<IntervalPackSpec> = descs
             .iter()
             .map(|d| {
                 let ext = d.extent.resolve([1280, 720], [1280, 720]);
                 let bpp = match d.format {
+                    Format::R8Unorm => 1u64,
                     Format::R16Sfloat => 2u64,
-                    Format::R8G8B8A8Unorm => 4u64,
+                    Format::R8G8B8A8Unorm | Format::B10G11R11UfloatPack32 => 4u64,
                     _ => 8u64,
                 };
                 let size = u64::from(ext[0]) * u64::from(ext[1]) * bpp;

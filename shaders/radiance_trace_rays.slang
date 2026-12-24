@@ -65,12 +65,13 @@ void cs_trace_rays(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         pending.instance = hit.instance;
         pending.cluster = hit.cluster;
         pending.primitive = hit.primitive;
-        pending.bary = hit.weights.yz;
-        pending.objRow0 = hit.objectToWorld[0];
-        pending.objRow1 = hit.objectToWorld[1];
-        pending.objRow2 = hit.objectToWorld[2];
-        pending._pad0 = 0;
-        pending._pad1 = 0;
+        pending.baryPacked = packUnorm16x2(hit.weights.yz);
+        pending.obj0 = packHalf2(hit.objectToWorld[0].xy);
+        pending.obj1 = packHalf2(float2(hit.objectToWorld[0].z, hit.objectToWorld[1].x));
+        pending.obj2 = packHalf2(hit.objectToWorld[1].yz);
+        pending.obj3 = packHalf2(hit.objectToWorld[2].xy);
+        pending.obj4 = packHalf2(float2(hit.objectToWorld[2].z, 0.0));
+        pending._pad = 0;
         rcPendingHits()[dst] = pending;
     } else {
         writeRcRaw(job, ray, fine, (RcRay)0);

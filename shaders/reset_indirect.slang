@@ -15,6 +15,6 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                  : (tid.x == 1u ? pc.addr1
                  : (tid.x == 2u ? pc.addr2 : pc.addr3));
     if (dst != 0ull) {
-        ((uint4*)dst)[0] = uint4(0u, 0u, 0u, 0u);
+        ((uint4*)dst)[0] = uint4(0u, 1u, 1u, 0u);
     }
 }

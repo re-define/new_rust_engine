@@ -159,7 +159,7 @@ pub struct ResidentClusters {
 }
 /// Temporary host inputs, NV templates and build scratch retire with the frame slot.
 #[derive(Default)]
-pub struct BuildResources(Vec<GpuBuffer>);
+pub struct BuildResources(Vec<(GpuBuffer, bool)>);
 impl ResidentClusters {
     pub fn declare(
         &self,
@@ -180,17 +180,22 @@ impl BuildResources {
         frame: &mut crate::ResourceFrame,
         site: crate::ResourceSite,
     ) -> Result<()> {
-        for buffer in &self.0 {
-            frame.buffer(buffer.handle, site, false)?;
+        for (buffer, written) in &self.0 {
+            frame.buffer(buffer.handle, site, *written)?;
         }
         Ok(())
     }
     pub fn keep_buffer(&mut self, b: GpuBuffer) {
-        self.0.push(b);
+        self.0.push((b, false));
     }
     pub(super) fn keep(&mut self, b: GpuBuffer) -> u64 {
         let address = b.device_address;
-        self.0.push(b);
+        self.0.push((b, false));
+        address
+    }
+    pub(super) fn keep_writable(&mut self, b: GpuBuffer) -> u64 {
+        let address = b.device_address;
+        self.0.push((b, true));
         address
     }
     pub(super) fn command<T: Pod>(
@@ -253,6 +258,7 @@ impl BuildResources {
             max_vert: 0,
             total_tri: 0,
             total_vert: 0,
+            fast_build: false,
         };
         let max_v = ext.max_vertices.min(256);
         let max_t = ext.max_triangles.min(511);
@@ -297,6 +303,7 @@ impl BuildResources {
             total_tri: count,
             max_vert: 0,
             total_vert: 0,
+            fast_build: false,
         };
         let a = ext.alignment;
         let template_stride = templates

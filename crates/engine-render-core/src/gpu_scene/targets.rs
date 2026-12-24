@@ -86,7 +86,7 @@ impl BuiltInTransient {
     /// Declarative descriptors for all 11 built-in transient targets.
     /// Physical memory offsets and heap aliasing are computed automatically by
     /// `pack_transient_intervals` from the compiled `RenderSystemGraph`.
-    pub fn descriptors() -> Vec<TransientImageDesc> {
+    pub fn descriptors(bloom_format: Format) -> Vec<TransientImageDesc> {
         use crate::products::prod;
         use engine_core::system_graph::GraphProduct;
         let compute_s_u = ImageUsage::SAMPLED | ImageUsage::STORAGE;
@@ -103,7 +103,7 @@ impl BuiltInTransient {
         let mut bloom = TransientImageDesc::color_2d(
             "BloomPyramid",
             TransientExtent::HalfDisplay,
-            rgba,
+            bloom_format,
             compute_s_u,
             &[
                 prod::Bloom0::NAME,
@@ -155,7 +155,7 @@ impl BuiltInTransient {
             TransientImageDesc::color_2d(
                 "ShadowMaskSlot",
                 TransientExtent::FullInput,
-                Format::R16Sfloat,
+                Format::R8Unorm,
                 compute_s_u,
                 &[prod::ShadowMask::NAME],
             ),
@@ -313,8 +313,16 @@ impl FrameRenderTargets {
         Ok(())
     }
 
-    fn all_transient_descs(plan: Option<&TransientLifetimePlan>) -> Vec<TransientImageDesc> {
-        let mut descs = BuiltInTransient::descriptors();
+    fn all_transient_descs(
+        device: &VulkanDevice,
+        plan: Option<&TransientLifetimePlan>,
+    ) -> Vec<TransientImageDesc> {
+        let bloom_fmt = if device.supports_r11g11b10_storage {
+            Format::B10G11R11UfloatPack32
+        } else {
+            Format::R16G16B16A16Sfloat
+        };
+        let mut descs = BuiltInTransient::descriptors(bloom_fmt);
         if let Some(plan) = plan {
             descs.extend(plan.custom_images.iter().cloned());
         }
@@ -334,7 +342,7 @@ impl FrameRenderTargets {
         if self.transient.topology_hash == plan.topology_hash {
             return Ok(());
         }
-        let descs = Self::all_transient_descs(Some(plan));
+        let descs = Self::all_transient_descs(device, Some(plan));
         self.transient.repack(
             device,
             bindless,
@@ -398,7 +406,7 @@ impl FrameRenderTargets {
         )?;
         let motion = persistent(MemoryClass::Target, "MotionVectors", full, rgba)?;
 
-        let descs = Self::all_transient_descs(plan);
+        let descs = Self::all_transient_descs(&device, plan);
         let transient =
             TransientTargetPool::allocate(&device, bindless, full, display, &descs, plan)?;
         let transient_vram_saved_bytes = transient.saved_bytes;

@@ -37,11 +37,10 @@ uint reserveWorldSlot(SurfaceRecord s,uint lights) {
     uint key=worldTag(s);
     uint start=worldStart(key);
     uint vacant=0;
-    // An earlier slot may have been evicted. Check for an existing key
-    // across the entire search interval before filling any hole.
+    // Non-atomic pre-check avoids 4 global InterlockedOr atomics per vertex on
+    // steady-state resident hits (worldKeys never evicts during TraceWorldCache).
     [unroll] for(uint k=0;k<WC_PROBE_STEPS;k++) {
-        uint prior;
-        InterlockedOr(worldKeys(pc.cache)[worldSlot(start,k)],0u,prior);
+        uint prior=worldKeys(pc.cache)[worldSlot(start,k)];
         if(prior==key)return worldSlot(start,k);
         if(prior==0)vacant|=1u<<k;
     }
@@ -192,8 +191,10 @@ void cs_direct(uint3 id:SV_DispatchThreadID) {
     WorldVertex* vertices=(WorldVertex*)pc.vertices;
     WorldVertex v=vertices[i];
     if((v.info&(WC_VERTEX_VALID|WC_TERMINAL))!=WC_VERTEX_VALID)return;
-    if((v.info&WC_VERTEX_OWNER)!=0 && worldRows(pc.cache)[vertexSlot(v)]==0)
-        worldKeys(pc.cache)[vertexSlot(v)]=0;
+    if((v.info&WC_VERTEX_OWNER)!=0u) {
+        uint s=vertexSlot(v);
+        if(s<WC_SLOTS && worldRows(pc.cache)[s]==0u) worldKeys(pc.cache)[s]=0u;
+    }
 #ifdef USE_RAY_QUERY
     if((v.info&WC_VERTEX_SCREEN)==0) {
         GpuCamera cam=*(GpuCamera*)pc.camera;

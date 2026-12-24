@@ -91,8 +91,9 @@ uint vtResponse(GpuVtDescriptor d,uint mip) {
 
 float vtLod(GpuVtDescriptor d,float2 dx,float2 dy) {
     float2 size=float2(d.width,d.height);
-    float a=length(dx*size),b=length(dy*size);
-    return log2(max(1.0,max(min(a,b),max(a,b)*0.125)));
+    float2 sx=dx*size, sy=dy*size;
+    float a2=dot(sx,sx), b2=dot(sy,sy);
+    return 0.5*log2(max(1.0,max(min(a2,b2),max(a2,b2)*0.015625)));
 }
 
 // Stable in material space and identical in camera, shadow and ray queries.

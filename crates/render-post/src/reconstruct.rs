@@ -116,7 +116,7 @@ impl RenderSystem for ReconstructionGuides {
         let pipes = crate::pipelines::PostPipelines::get(env)?;
         rdg.add_system(
             "ReconstructionGuides",
-            RdgQueue::Graphics,
+            RdgQueue::AsyncCompute,
             images,
             buffers,
             GpuCommand::compute(

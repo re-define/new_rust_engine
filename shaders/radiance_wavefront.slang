@@ -21,22 +21,20 @@ struct RcPendingHit {
     uint jobRay;
     float t;
     uint instance, cluster, primitive;
-    float2 bary;
-    float3 objRow0;
-    float3 objRow1;
-    float3 objRow2;
-    uint _pad0, _pad1;
+    uint baryPacked;
+    uint obj0, obj1, obj2, obj3, obj4;
+    uint _pad;
 };
 
 struct RcShadeJob {
     float3 p;
     uint jobRay;
-    float3 ng;
+    uint ng;
     uint depthKey;
-    float3 n;
+    uint n;
     uint path;
-    float3 diffuse;
-    float3 emission;
+    uint diffuse;
+    uint emission;
 };
 
 RcPendingHit* rcPendingHits() {

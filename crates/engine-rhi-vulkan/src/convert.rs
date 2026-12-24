@@ -121,6 +121,7 @@ pub(crate) fn vk_format(f: Format) -> vk::Format {
         Format::B8G8R8A8Unorm => vk::Format::B8G8R8A8_UNORM,
         Format::B8G8R8A8Srgb => vk::Format::B8G8R8A8_SRGB,
         Format::A2B10G10R10UnormPack32 => vk::Format::A2B10G10R10_UNORM_PACK32,
+        Format::B10G11R11UfloatPack32 => vk::Format::B10G11R11_UFLOAT_PACK32,
         Format::R16Sfloat => vk::Format::R16_SFLOAT,
         Format::R16G16Sfloat => vk::Format::R16G16_SFLOAT,
         Format::R16G16B16A16Sfloat => vk::Format::R16G16B16A16_SFLOAT,

@@ -1,8 +1,8 @@
 //! Asset-shared NV cluster templates, multi-pose CLAS+BLAS instantiations, and scratch pool.
 
 use super::abi::{Bottom, Instantiate, Limits, Template, storage, upload};
-use super::build::{AccelerationBuild, Build, BuildResources, ClusterRange, NvBuild};
-use crate::{BufferUsage, GpuBuffer, MemoryClass, MemoryLocation, VulkanDevice};
+use super::build::{AccelerationBuild, BuildResources, ClusterRange};
+use crate::{GpuBuffer, VulkanDevice};
 use anyhow::{Context, Result, ensure};
 use bytemuck::Zeroable;
 use std::sync::Arc;
@@ -78,19 +78,15 @@ pub struct SharedClusterTemplate {
 /// Per-slot multi-pose CLAS+BLAS allocation instantiated from one `SharedClusterTemplate`.
 pub struct SharedClusterInstances {
     storage: GpuBuffer,
-    control: GpuBuffer,
     pub bottom_addresses: Vec<u64>,
-    pub scratch_bytes: u64,
+    clas_dst_addrs: Vec<u64>,
+    insts: Vec<Instantiate>,
     cluster_count: u32,
     max_tri: u32,
     max_vert: u32,
     per_pose_tri: u32,
     per_pose_vert: u32,
     capacity: u32,
-    inst_src: u64,
-    inst_dst: u64,
-    blas_src: u64,
-    blas_dst: u64,
 }
 
 impl SharedClusterTemplate {
@@ -115,6 +111,7 @@ impl SharedClusterTemplate {
             max_vert: 0,
             total_tri: 0,
             total_vert: 0,
+            fast_build: true,
         };
         for r in ranges {
             ensure!(
@@ -137,7 +134,17 @@ impl SharedClusterTemplate {
                 .context("too many vertices")?;
         }
         let a = ext.alignment;
-        let inst_limits = Limits { op: 4, ..limits };
+        // Ephemeral per-frame wind CLAS+BLAS use PREFER_FAST_BUILD consistently across
+        // op=3/op=4/op=1, and size each asset's CLAS slot to the uniform 128-tri/vert batch ceiling.
+        let batch_max_tri = limits.max_tri.max(128).min(max_t);
+        let batch_max_vert = limits.max_vert.max(128).min(max_v);
+        let inst_limits = Limits {
+            op: 4,
+            max_tri: batch_max_tri,
+            max_vert: batch_max_vert,
+            fast_build: true,
+            ..limits
+        };
         let blas_limits = Limits {
             op: 1,
             count: 1,
@@ -145,6 +152,7 @@ impl SharedClusterTemplate {
             total_tri: count,
             max_vert: 0,
             total_vert: 0,
+            fast_build: true,
         };
         let template_stride = limits
             .single()
@@ -194,7 +202,7 @@ impl SharedClusterTemplate {
                 ..Template::zeroed()
             });
         }
-        let dst_buf = slot_resources.keep(upload(d, "SharedAssetTemplateDst", &dst)?);
+        let dst_buf = slot_resources.keep_writable(upload(d, "SharedAssetTemplateDst", &dst)?);
         let compile_cmd = slot_resources.command(d, limits, &src, dst_buf, scratch)?;
 
         Ok((
@@ -217,8 +225,7 @@ impl SharedClusterTemplate {
         ))
     }
 
-    /// Instantiate `capacity` pose BLASes from this already-compiled NV template into one
-    /// `GpuOnly` CLAS+BLAS buffer and one packed `CpuToGpu` control buffer (zero `op=3` compile).
+    /// Reserve `capacity` pose CLAS+BLAS slots in one `GpuOnly` storage buffer (zero `op=3` compile).
     pub fn instantiate(
         &self,
         d: &Arc<VulkanDevice>,
@@ -235,33 +242,6 @@ impl SharedClusterTemplate {
             .checked_mul(cap_u32)
             .context("cluster count overflow")?;
 
-        let inst_limits = Limits {
-            op: 4,
-            count: total_clusters,
-            max_tri: self.max_tri,
-            max_vert: self.max_vert,
-            total_tri: self
-                .total_tri
-                .checked_mul(cap_u32)
-                .context("triangle count overflow")?,
-            total_vert: self
-                .total_vert
-                .checked_mul(cap_u32)
-                .context("vertex count overflow")?,
-        };
-        let blas_limits = Limits {
-            op: 1,
-            count: cap_u32,
-            max_tri: self.cluster_count,
-            total_tri: total_clusters,
-            max_vert: 0,
-            total_vert: 0,
-        };
-        let scratch_bytes = inst_limits
-            .sizes(d)
-            .build_scratch_size
-            .max(blas_limits.sizes(d).build_scratch_size);
-
         let clas_region_bytes = self.instance_stride * u64::from(total_clusters);
         let blas_region_bytes = self.blas_bytes * u64::from(cap_u32);
         let storage_buf = storage(
@@ -276,31 +256,9 @@ impl SharedClusterTemplate {
         for pose in 0..capacity {
             bottom_addresses.push(base + clas_region_bytes + self.blas_bytes * pose as u64);
         }
-
-        // Pack [clas_dst_addrs | blas_dst_addrs | Instantiate[total_clusters] | Bottom[capacity]]
-        // into one single CpuToGpu buffer to minimize Vulkan allocation count.
-        let addr_count = total_clusters as usize + capacity;
-        let addrs_bytes = addr_count * size_of::<u64>();
-        let inst_offset = (addrs_bytes as u64).next_multiple_of(16) as usize;
-        let inst_bytes = total_clusters as usize * size_of::<Instantiate>();
-        let blas_offset = ((inst_offset + inst_bytes) as u64).next_multiple_of(16) as usize;
-        let blas_bytes_ctrl = capacity * size_of::<Bottom>();
-        let total_ctrl = blas_offset + blas_bytes_ctrl;
-
-        let mut control = GpuBuffer::new(
-            d.clone(),
-            MemoryClass::RayTracing,
-            "SharedPoseClusterControl",
-            total_ctrl as u64,
-            BufferUsage::STORAGE_BUFFER
-                | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY
-                | BufferUsage::INDIRECT_BUFFER,
-            MemoryLocation::CpuToGpu,
-        )?;
-
-        let mut addrs = Vec::with_capacity(addr_count);
-        addrs.extend((0..u64::from(total_clusters)).map(|i| base + i * self.instance_stride));
-        addrs.extend_from_slice(&bottom_addresses);
+        let clas_dst_addrs: Vec<u64> = (0..u64::from(total_clusters))
+            .map(|i| base + i * self.instance_stride)
+            .collect();
 
         let mut insts = Vec::with_capacity(total_clusters as usize);
         for pose in 0..capacity {
@@ -316,37 +274,17 @@ impl SharedClusterTemplate {
             }
         }
 
-        let ctrl_base = control.device_address;
-        let inst_dst = ctrl_base;
-        let blas_dst = ctrl_base + u64::from(total_clusters) * 8;
-        let mut blases = Vec::with_capacity(capacity);
-        for pose in 0..capacity {
-            blases.push(Bottom {
-                count: self.cluster_count,
-                stride: 8,
-                clusters: inst_dst + u64::from(self.cluster_count) * pose as u64 * 8,
-            });
-        }
-
-        control.write_mapped(0, bytemuck::cast_slice(&addrs))?;
-        control.write_mapped(inst_offset, bytemuck::cast_slice(&insts))?;
-        control.write_mapped(blas_offset, bytemuck::cast_slice(&blases))?;
-
         Ok(SharedClusterInstances {
             storage: storage_buf,
-            control,
             bottom_addresses,
-            scratch_bytes,
+            clas_dst_addrs,
+            insts,
             cluster_count: self.cluster_count,
             max_tri: self.max_tri,
             max_vert: self.max_vert,
             per_pose_tri: self.total_tri,
             per_pose_vert: self.total_vert,
             capacity: cap_u32,
-            inst_src: ctrl_base + inst_offset as u64,
-            inst_dst,
-            blas_src: ctrl_base + blas_offset as u64,
-            blas_dst,
         })
     }
 
@@ -362,43 +300,103 @@ impl SharedClusterTemplate {
 }
 
 impl SharedClusterInstances {
-    /// Produce `[instantiate_clas, build_blas]` commands for `active_poses` (`1..=capacity`)
-    /// bound to the current slot scratch address.
-    pub fn commands(&self, scratch: u64, active_poses: u32) -> [AccelerationBuild; 2] {
-        let count_poses = active_poses.clamp(1, self.capacity);
-        let active_clusters = self.cluster_count * count_poses;
+    /// Merge multiple active wind assets into ONE batched `Instantiate` (`op=4`) command and
+    /// ONE batched `Bottom` (`op=1`) command with `PREFER_FAST_BUILD`, reducing per-asset AS
+    /// pipeline barriers from `2 * N` down to 2 total!
+    pub fn batch_commands(
+        d: &Arc<VulkanDevice>,
+        slot_resources: &mut BuildResources,
+        scratch_pool: &mut SharedScratchPool,
+        items: &[(&Self, u32)],
+    ) -> Result<[AccelerationBuild; 2]> {
+        ensure!(!items.is_empty(), "empty batched cluster instantiation");
+        let mut total_clusters = 0u32;
+        let mut total_poses = 0u32;
+        let mut max_tri = 0u32;
+        let mut max_vert = 0u32;
+        let mut total_tri = 0u32;
+        let mut total_vert = 0u32;
+        let mut max_clusters_per_blas = 0u32;
+        for &(inst, active_poses) in items {
+            let poses = active_poses.clamp(1, inst.capacity);
+            let clusters = inst.cluster_count * poses;
+            total_clusters = total_clusters
+                .checked_add(clusters)
+                .context("batched cluster count overflow")?;
+            total_poses = total_poses
+                .checked_add(poses)
+                .context("batched pose count overflow")?;
+            max_tri = max_tri.max(inst.max_tri);
+            max_vert = max_vert.max(inst.max_vert);
+            total_tri = total_tri
+                .checked_add(inst.per_pose_tri * poses)
+                .context("batched triangle count overflow")?;
+            total_vert = total_vert
+                .checked_add(inst.per_pose_vert * poses)
+                .context("batched vertex count overflow")?;
+            max_clusters_per_blas = max_clusters_per_blas.max(inst.cluster_count);
+        }
+
+        let mut merged_addrs = Vec::with_capacity((total_clusters + total_poses) as usize);
+        let mut merged_insts = Vec::with_capacity(total_clusters as usize);
+        for &(inst, active_poses) in items {
+            let poses = active_poses.clamp(1, inst.capacity);
+            let clusters = (inst.cluster_count * poses) as usize;
+            merged_addrs.extend_from_slice(&inst.clas_dst_addrs[..clusters]);
+            merged_insts.extend_from_slice(&inst.insts[..clusters]);
+        }
+        for &(inst, active_poses) in items {
+            let poses = active_poses.clamp(1, inst.capacity) as usize;
+            merged_addrs.extend_from_slice(&inst.bottom_addresses[..poses]);
+        }
+
+        let addrs_base =
+            slot_resources.keep_writable(upload(d, "BatchedWindClusterAddrs", &merged_addrs)?);
+        let inst_dst = addrs_base;
+        let blas_dst = addrs_base + u64::from(total_clusters) * 8;
+
+        let mut merged_blases = Vec::with_capacity(total_poses as usize);
+        let mut cluster_cursor = 0u64;
+        for &(inst, active_poses) in items {
+            let poses = active_poses.clamp(1, inst.capacity);
+            for _ in 0..poses {
+                merged_blases.push(Bottom {
+                    count: inst.cluster_count,
+                    stride: 8,
+                    clusters: inst_dst + cluster_cursor * 8,
+                });
+                cluster_cursor += u64::from(inst.cluster_count);
+            }
+        }
+
         let inst_limits = Limits {
             op: 4,
-            count: active_clusters,
-            max_tri: self.max_tri,
-            max_vert: self.max_vert,
-            total_tri: self.per_pose_tri * count_poses,
-            total_vert: self.per_pose_vert * count_poses,
+            count: total_clusters,
+            max_tri,
+            max_vert,
+            total_tri,
+            total_vert,
+            fast_build: true,
         };
         let blas_limits = Limits {
             op: 1,
-            count: count_poses,
-            max_tri: self.cluster_count,
-            total_tri: active_clusters,
+            count: total_poses,
+            max_tri: max_clusters_per_blas,
+            total_tri: total_clusters,
             max_vert: 0,
             total_vert: 0,
+            fast_build: true,
         };
-        [
-            AccelerationBuild(Build::Clusters(NvBuild {
-                limits: inst_limits,
-                src: self.inst_src,
-                stride: size_of::<Instantiate>() as u64,
-                dst: self.inst_dst,
-                scratch,
-            })),
-            AccelerationBuild(Build::Clusters(NvBuild {
-                limits: blas_limits,
-                src: self.blas_src,
-                stride: size_of::<Bottom>() as u64,
-                dst: self.blas_dst,
-                scratch,
-            })),
-        ]
+        let scratch_bytes = inst_limits
+            .sizes(d)
+            .build_scratch_size
+            .max(blas_limits.sizes(d).build_scratch_size);
+        let scratch = scratch_pool.ensure(d, scratch_bytes, slot_resources)?;
+
+        Ok([
+            slot_resources.command(d, inst_limits, &merged_insts, inst_dst, scratch)?,
+            slot_resources.command(d, blas_limits, &merged_blases, blas_dst, scratch)?,
+        ])
     }
 
     pub fn declare(
@@ -406,7 +404,6 @@ impl SharedClusterInstances {
         frame: &mut crate::ResourceFrame,
         site: crate::ResourceSite,
     ) -> Result<()> {
-        frame.buffer(self.storage.handle, site, true)?;
-        frame.buffer(self.control.handle, site, true)
+        frame.buffer(self.storage.handle, site, true)
     }
 }

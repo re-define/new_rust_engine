@@ -187,8 +187,12 @@ fn shared_template_instantiates_multiple_poses_into_tlas() -> Result<()> {
     deformed.write_mapped(pose_stride as usize, bytemuck::cast_slice(&shifted))?;
 
     let instances = shared.instantiate(&device, 2, deformed.device_address, pose_stride)?;
-    let scratch = scratch_pool.ensure(&device, instances.scratch_bytes, &mut slot_resources)?;
-    let [inst_cmd, blas_cmd] = instances.commands(scratch, 2);
+    let [inst_cmd, blas_cmd] = SharedClusterInstances::batch_commands(
+        &device,
+        &mut slot_resources,
+        &mut scratch_pool,
+        &[(&instances, 2)],
+    )?;
 
     let mut tlas = None;
     let top = RayTopLevel::prepare(

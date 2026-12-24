@@ -430,6 +430,21 @@ float3 unpackDirection16(uint value) {
     return octDecode(float2(uint2(value,value>>16)&65535u)*(2.0/65535.0)-1.0);
 }
 
+uint packUnorm16x2(float2 v) {
+    uint2 q = uint2(round(saturate(v) * 65535.0));
+    return q.x | (q.y << 16);
+}
+float2 unpackUnorm16x2(uint w) {
+    return float2(uint2(w, w >> 16) & 65535u) * (1.0 / 65535.0);
+}
+
+uint packHalf2(float2 v) {
+    return spirv_asm { result:$$uint = OpExtInst glsl450 PackHalf2x16 $v; };
+}
+float2 unpackHalf2(uint w) {
+    return spirv_asm { result:$$float2 = OpExtInst glsl450 UnpackHalf2x16 $w; };
+}
+
 float3 unpackVertexNormal(uint packed) {
     int ix = (int(packed << 16u)) >> 16;
     int iy = (int(packed)) >> 16;

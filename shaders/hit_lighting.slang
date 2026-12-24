@@ -64,9 +64,12 @@ float3 localHitLighting<let resample:bool,let combined:bool>(GpuCamera cam,uint6
         uint sunId=weather(cam).key_light;
         float3 sun=cam.shadow_direction_radius.xyz;
         if(combined && sunId<cam.screen_and_counts.z) {
-            float3 energy=keyIlluminance(cam,p)*saturate(dot(n,sun));
-            HitEmitter sky={~0u,energy};
-            pick.includeRemapped(sky,lightLuma(energy),1,lightPhase);
+            float sunCos=saturate(dot(n,sun));
+            if(sunCos>0.0) {
+                float3 energy=keyIlluminance(cam,p)*sunCos;
+                HitEmitter sky={~0u,energy};
+                pick.includeRemapped(sky,lightLuma(energy),1,lightPhase);
+            }
         }
         bool shadowSelected=false;
         if(pick.valid()) {

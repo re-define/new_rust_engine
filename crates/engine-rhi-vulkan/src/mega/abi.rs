@@ -175,6 +175,7 @@ pub(super) struct Limits {
     pub(super) max_vert: u32,
     pub(super) total_tri: u32,
     pub(super) total_vert: u32,
+    pub(super) fast_build: bool,
 }
 impl Limits {
     pub(super) fn with_input<T>(&self, call: impl FnOnce(Input) -> T) -> T {
@@ -200,7 +201,11 @@ impl Limits {
             ty: NV_BASE + 5,
             next: std::ptr::null(),
             count: self.count,
-            flags: vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE,
+            flags: if self.fast_build {
+                vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
+            } else {
+                vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+            },
             op: self.op,
             mode: 1,
             params: if self.op == 1 {

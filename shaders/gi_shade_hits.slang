@@ -22,12 +22,12 @@ struct GiPush {
 struct GiShadeJob {
     float3 p;
     uint output; // bit 31 = continuation flag, bits 0..30 = ray.output
-    float3 ng;
+    uint ng;
     uint path;
-    float3 n;
+    uint n;
     uint weight; // packed bounce throughput when continuation
-    float3 diffuse;
-    float3 emission;
+    uint diffuse;
+    uint emission;
 };
 
 GiShadeJob* giShadeJobs(uint64_t queue) {
@@ -44,7 +44,8 @@ void cs_shade(uint3 id : SV_DispatchThreadID) {
     GiShadeJob j = giShadeJobs(pc.historyDst)[idx];
     GpuCamera cam = *(GpuCamera*)pc.camera;
     float3 value = diffuseHitLighting<true>(cam, pc.tlas, pc.bindings,
-        j.p, j.ng, j.n, j.diffuse, j.emission, j.path);
+        j.p, unpackDirection16(j.ng), unpackDirection16(j.n),
+        unpackRadiance(j.diffuse), unpackRadiance(j.emission), j.path);
     uint2* samples = (uint2*)pc.rayLights;
     bool continuation = (j.output & 0x80000000u) != 0u;
     uint slot = j.output & 0x7fffffffu;

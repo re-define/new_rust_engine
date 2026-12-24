@@ -36,11 +36,11 @@ bool closestSurfaceFrom(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origi
     // TLAS instances live in persistent 1024m `scene_origin` space; translate ray origin once.
     RayDesc ray = {origin + cam.scene_origin_delta.xyz,minimum,dir,extent};
 #ifdef FIXED_OPAQUE_SURFACES
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(rayScene(tlas),0,RAY_SURFACE,ray);
     while(q.Proceed()) {}
 #else
-    RayQuery<RAY_FLAG_NONE> q;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(rayScene(tlas),0,RAY_SURFACE,ray);
     while(q.Proceed()){
         if(coveredHit(cam,table,q.CandidateInstanceID(),uint(q.CandidateClusterID()),

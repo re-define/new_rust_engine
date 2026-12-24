@@ -228,7 +228,6 @@ impl RenderSystem for LightingCache {
                 )
             }
             Propagate => {
-                env.read_clouds(bb, &mut images);
                 buffers.extend([(vertices.id, Read), (sums.id, Both)]);
                 ("PropagateWorldCache", p.wc_propagate, hits)
             }
@@ -244,7 +243,12 @@ impl RenderSystem for LightingCache {
             }
         };
         let cmd = size.command(pipeline, &push, ray);
-        rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
+        let queue = if matches!(self, Prepare | Retire | Defrag | Propagate | Publish) {
+            RdgQueue::AsyncCompute
+        } else {
+            RdgQueue::Graphics
+        };
+        rdg.add_system(name, queue, images, buffers, cmd, false);
         Ok(())
     }
 }

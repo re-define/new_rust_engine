@@ -50,15 +50,14 @@ impl GuideImages {
             let slot = heap.register_storage_image(image.view);
             Ok(Target { image, slot })
         };
-        let rgba = Format::R16G16B16A16Sfloat;
         let rays = if resolve.request.mode == ReconstructionMode::RayReconstruction {
             Some([
-                target("GuideDiffuse", rgba)?,
-                target("GuideSpecular", rgba)?,
-                target("GuideNormalRoughness", rgba)?,
-                target("GuideSpecularDistance", Format::R32Sfloat)?,
-                target("GuideDiffuseDistance", Format::R32Sfloat)?,
-                target("GuideDisocclusion", Format::R16Sfloat)?,
+                target("GuideDiffuse", Format::R8G8B8A8Unorm)?,
+                target("GuideSpecular", Format::R8G8B8A8Unorm)?,
+                target("GuideNormalRoughness", Format::R16G16B16A16Sfloat)?,
+                target("GuideSpecularDistance", Format::R16Sfloat)?,
+                target("GuideDiffuseDistance", Format::R16Sfloat)?,
+                target("GuideDisocclusion", Format::R8Unorm)?,
             ])
         } else {
             None

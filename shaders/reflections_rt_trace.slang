@@ -205,15 +205,16 @@ void traceCompacted<let reuse:bool>(uint3 id) {
                     | ((hit.source & 7u) << 1)
                     | (glossy ? 16u : 0u)
                     | (conf16 << 16);
-                pending.bary = ray.weights.yz;
-                pending.traceDir = traceDir;
-                pending.diameter = ray.diameter;
-                pending.objRow0 = ray.objectToWorld[0];
+                pending.baryPacked = packUnorm16x2(ray.weights.yz);
+                pending.traceDirPacked = packDirection16(traceDir);
                 pending.ssrLightPacked = packRadiance(hit.light);
-                pending.objRow1 = ray.objectToWorld[1];
-                pending.ssrDist = hit.distance;
-                pending.objRow2 = ray.objectToWorld[2];
-                pending.proposalWeight = glossy ? proposal.weight : 1.0;
+                pending.diamSsrDist = packHalf2(float2(ray.diameter, hit.distance));
+                pending.obj0 = packHalf2(ray.objectToWorld[0].xy);
+                pending.obj1 = packHalf2(float2(ray.objectToWorld[0].z, ray.objectToWorld[1].x));
+                pending.obj2 = packHalf2(ray.objectToWorld[1].yz);
+                pending.obj3 = packHalf2(ray.objectToWorld[2].xy);
+                pending.obj4PropW = packHalf2(float2(ray.objectToWorld[2].z, glossy ? proposal.weight : 1.0));
+                pending._pad = 0;
                 reflPendingHits()[appendJob64((uint*)pc.hits)] = pending;
                 return;
             }

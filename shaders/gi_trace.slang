@@ -12,12 +12,12 @@ struct BounceJob {
 struct GiShadeJob {
     float3 p;
     uint output;
-    float3 ng;
+    uint ng;
     uint path;
-    float3 n;
+    uint n;
     uint weight;
-    float3 diffuse;
-    float3 emission;
+    uint diffuse;
+    uint emission;
 };
 
 GiShadeJob* giShadeJobs(uint64_t queue) {
@@ -153,12 +153,12 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
             GiShadeJob sjob;
             sjob.p=target.p;
             sjob.output=ray.output|(continuation?0x80000000u:0u);
-            sjob.ng=target.ng;
+            sjob.ng=packDirection16(target.ng);
             sjob.path=path;
-            sjob.n=target.n;
+            sjob.n=packDirection16(target.n);
             sjob.weight=continuation?packRadiance(ray.weight):0u;
-            sjob.diffuse=target.diffuse;
-            sjob.emission=target.emission;
+            sjob.diffuse=packRadiance(target.diffuse);
+            sjob.emission=packRadiance(target.emission);
             giShadeJobs(pc.historyDst)[appendJob64((uint*)pc.historyDst)]=sjob;
             direct=0;
 #else

@@ -93,6 +93,7 @@ pub enum Format {
     B8G8R8A8Unorm,
     B8G8R8A8Srgb,
     A2B10G10R10UnormPack32,
+    B10G11R11UfloatPack32,
     R16Sfloat,
     R16G16Sfloat,
     R16G16B16A16Sfloat,

@@ -92,7 +92,7 @@ bool shadowRay(GpuCamera cam,uint64_t tlas,uint64_t table,float3 origin,float3 d
 #else
     if(table==0) return occluded(tlas,tlas_origin,dir,distance,tMin);
     RayDesc ray={tlas_origin,tMin,dir,max(tMin,distance)};
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(rayScene(tlas),0,RAY_SHADOW,ray);
     while(q.Proceed()){
         if(coveredHit(cam,table,q.CandidateInstanceID(),uint(q.CandidateClusterID()),

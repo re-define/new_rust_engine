@@ -84,6 +84,7 @@ pub struct VulkanDevice {
     pub supports_draw_indirect_count: bool,
     pub supports_descriptor_buffer: bool,
     pub supports_shader_object: bool,
+    pub supports_r11g11b10_storage: bool,
     pub max_push_constants_size: u32,
     pub(crate) host_query_reset: bool,
 }
@@ -332,6 +333,16 @@ impl VulkanDevice {
         let supports_descriptor_buffer =
             has_extension(&available_exts, c"VK_EXT_descriptor_buffer");
         let supports_shader_object = has_extension(&available_exts, c"VK_EXT_shader_object");
+        let r11_props = unsafe {
+            instance.get_physical_device_format_properties(
+                physical_device,
+                vk::Format::B10G11R11_UFLOAT_PACK32,
+            )
+        };
+        let supports_r11g11b10_storage = r11_props.optimal_tiling_features.contains(
+            vk::FormatFeatureFlags::STORAGE_IMAGE
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+        );
         let max_push_constants_size = unsafe {
             instance
                 .get_physical_device_properties(physical_device)
@@ -522,6 +533,7 @@ impl VulkanDevice {
             supports_draw_indirect_count,
             supports_descriptor_buffer,
             supports_shader_object,
+            supports_r11g11b10_storage,
             max_push_constants_size,
             host_query_reset,
         }))

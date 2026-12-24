@@ -35,31 +35,44 @@ void cs_shade(uint3 id : SV_DispatchThreadID) {
     }
 
     bool glossy = (pending.packedMeta & 16u) != 0u;
+    float2 diamDist = unpackHalf2(pending.diamSsrDist);
+    float3 traceDir = unpackDirection16(pending.traceDirPacked);
     SpecularHit hit;
     hit.light = unpackRadiance(pending.ssrLightPacked);
-    hit.distance = pending.ssrDist;
+    hit.distance = diamDist.y;
     hit.confidence = float(pending.packedMeta >> 16) * (1.0 / 65535.0);
     hit.source = (pending.packedMeta >> 1) & 7u;
 
-    float3 start = offsetSurface(surf.p, surf.n, pending.traceDir);
+    float3 start = offsetSurface(surf.p, surf.n, traceDir);
     float4 origin = mul(cam.view_proj, float4(start, 1));
-    float3 point = start + pending.rayT * pending.traceDir;
+    float3 point = start + pending.rayT * traceDir;
+
+    float2 bary = unpackUnorm16x2(pending.baryPacked);
+    float2 o0 = unpackHalf2(pending.obj0);
+    float2 o1 = unpackHalf2(pending.obj1);
+    float2 o2 = unpackHalf2(pending.obj2);
+    float2 o3 = unpackHalf2(pending.obj3);
+    float2 o4 = unpackHalf2(pending.obj4PropW);
 
     RayHit ray;
     ray.t = pending.rayT;
-    ray.diameter = pending.diameter;
+    ray.diameter = diamDist.x;
     ray.instance = pending.instance;
     ray.cluster = pending.cluster;
     ray.primitive = pending.primitive;
     ray.front = (pending.packedMeta & 1u) != 0u;
-    ray.weights = float3(1.0 - pending.bary.x - pending.bary.y, pending.bary);
-    ray.objectToWorld = float3x3(pending.objRow0, pending.objRow1, pending.objRow2);
+    ray.weights = float3(1.0 - bary.x - bary.y, bary);
+    ray.objectToWorld = float3x3(
+        float3(o0.x, o0.y, o1.x),
+        float3(o1.y, o2.x, o2.y),
+        float3(o3.x, o3.y, o4.x)
+    );
     ray.normalToWorld = inverseTranspose3x3(ray.objectToWorld);
 
     SurfaceData s;
     float speed;
     bool dynamic;
-    if (hitSurfaceMotion(cam, pc.bindings, ray, point, pending.traceDir, s, speed, dynamic)) {
+    if (hitSurfaceMotion(cam, pc.bindings, ray, point, traceDir, s, speed, dynamic)) {
         float3 value = 0;
         bool reused = false;
         if (pc.cache != 0 && surf.width > 0.15 && s.rough > 0.25 && any(diffuseResponse(s) > 0)) {
@@ -92,7 +105,7 @@ void cs_shade(uint3 id : SV_DispatchThreadID) {
     hit.confidence *= 1.0 - smoothstep(60.0, 95.0, origin.w);
     if (glossy) {
         ((SpecularPath*)pc.current)[index].distance = hit.confidence < 0.002 ? 0 : hit.distance;
-        hit.light *= pending.proposalWeight;
+        hit.light *= o4.y;
     }
     ((uint2*)pc.signal)[index] = packReflResult(pixel, index, surf, hit);
 }

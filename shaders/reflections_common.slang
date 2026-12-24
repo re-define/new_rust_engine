@@ -29,15 +29,16 @@ struct ReflPendingHit {
     uint cluster;
     uint primitive;
     uint packedMeta; // bit 0: front, bits 1..3: ssrSource, bit 4: glossy, bits 16..31: ssrConf unorm16
-    float2 bary;
-    float3 traceDir;
-    float diameter;
-    float3 objRow0;
+    uint baryPacked;
+    uint traceDirPacked;
     uint ssrLightPacked;
-    float3 objRow1;
-    float ssrDist;
-    float3 objRow2;
-    float proposalWeight;
+    uint diamSsrDist;
+    uint obj0;
+    uint obj1;
+    uint obj2;
+    uint obj3;
+    uint obj4PropW;
+    uint _pad;
 };
 
 ReflPendingHit* reflPendingHits() {

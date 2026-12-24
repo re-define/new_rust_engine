@@ -27,11 +27,15 @@ void cs_shade_hits(uint3 id : SV_DispatchThreadID) {
     bool fine = (j.jobRay & (1u << 22)) != 0u;
     GpuCamera cam = *(GpuCamera*)pc.camera;
 
+    float3 ng = unpackDirection16(j.ng);
+    float3 n = unpackDirection16(j.n);
+    float3 diffuse = unpackRadiance(j.diffuse);
+    float3 emission = unpackRadiance(j.emission);
     float3 value = diffuseHitLighting<true>(cam, pc.tlas, pc.bindings,
-        j.p, j.ng, j.n, j.diffuse, j.emission, j.path);
+        j.p, ng, n, diffuse, emission, j.path);
     RcRay result;
     result.bounce = packRadiance(limitRadiance(value));
-    result.sky = packRadiance(j.diffuse * evalSkyLightSH(pc.skySh, j.n));
+    result.sky = packRadiance(diffuse * evalSkyLightSH(pc.skySh, n));
     result.depthKey = j.depthKey;
     writeRcRaw(job, ray, fine, result);
 }
