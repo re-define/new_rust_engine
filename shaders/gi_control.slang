@@ -53,7 +53,9 @@ uint4 encodeGatherPixel(float3 rgb,float depth,float tag,GatherState state,bool 
                  surface|(uint(foliage)<<28),lights);
 }
 bool gatherSurfaceTap(uint4 tap,uint tag,bool foliage,float z,float threshold,uint lights) {
-    return (tap.z>>27)==(1u+2u*uint(foliage)) && (((tap.z>>16)&2047u)+1u)==tag &&
+    // Irradiance history is stored pre-albedo; swaying multi-material foliage
+    // leaves on the same canopy layer share incoming irradiance across sub-materials.
+    return (tap.z>>27)==(1u+2u*uint(foliage)) && (foliage || (((tap.z>>16)&2047u)+1u)==tag) &&
         tap.w==lights && abs(unpackPair(tap.z).x-z)<threshold;
 }
 #endif

@@ -43,7 +43,7 @@ float uniformCoverage(Probe p,uint2 pixel,uint2 grid,uint frame) {
     float support=0;
     [unroll]for(uint k=0;k<4;k++) {
         Probe other=((Probe*)pc.probes)[q.tile(k,grid)];
-        support+=q.weight(k)*planeWeights(p.position,p.normal,p.depth,foliageProbe(p),other).x;
+        support+=q.weight(k)*probeSupportWeights(p.position,p.normal,p.depth,foliageProbe(p),other).x;
     }
     return support;
 }
@@ -98,7 +98,7 @@ bool alreadyCovered(ProbeCandidates* candidates,Probe p,uint trial,uint2 grid,Gp
             Probe other=candidates[tile].trials[firstbitlow(earlier)];
             earlier&=earlier-1u;
             float tent=adaptiveTent(pixel,other,width);
-            float w=planeWeights(p.position,p.normal,p.depth,foliageProbe(p),other).x;
+            float w=probeSupportWeights(p.position,p.normal,p.depth,foliageProbe(p),other).x;
             best=max(best,tent*w);
             if(support+best>=MIN_PROBE_WEIGHT)return true;
         }

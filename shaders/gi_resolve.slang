@@ -11,25 +11,27 @@ float2 jitteredLookup(GpuCamera cam,uint2 px,Surface s,float depth) {
     return float2(px);
 }
 
-bool pickGatherProbe(GpuCamera cam,uint2 px,Surface s,float depth,out uint index) {
+bool gatherProbeFootprint(GpuCamera cam,uint2 px,Surface s,float depth,
+                          out uint4 slots,out float4 weights) {
     uint2 size=cam.screen_and_counts.xy;
     uint2 grid=probeGrid(size);
     uint frame=cam.screen_and_counts.w;
-    float2 xy=jitteredLookup(cam,px,s,depth);
-    ProbeFootprint q=probeFootprint(xy,grid,frame);
     bool foliage=s.shading==SHADING_FOLIAGE;
+    // Curled foliage has no coherent 16px tangent plane; skip lookup jitter.
+    float2 xy=foliage?float2(px):jitteredLookup(cam,px,s,depth);
+    ProbeFootprint q=probeFootprint(xy,grid,frame);
     Probe* probes=(Probe*)pc.probes;
-    uint4 slots;
+    slots=uint4(0);
     float4 primary,fallback;
     [unroll]for(uint k=0;k<4;k++) {
         uint tile=q.tile(k,grid);
         uint slot=tile;
-        float2 w=q.weight(k)*planeWeights(s.p,s.n,depth,foliage,probes[tile]);
+        float2 w=q.weight(k)*probeSupportWeights(s.p,s.n,depth,foliage,probes[tile]);
         if(w.x<MIN_PROBE_WEIGHT) {
             uint2 span=adaptiveMap(pc.probes,grid)[tile];
             [loop]for(uint j=0;j<span.y;j++) {
                 Probe p=probes[span.x+j];
-                float2 candidate=adaptiveTent(xy,p,size.x)*planeWeights(s.p,s.n,depth,foliage,p);
+                float2 candidate=adaptiveTent(xy,p,size.x)*probeSupportWeights(s.p,s.n,depth,foliage,p);
                 if(candidate.x>w.x) {
                     slot=span.x+j;
                     w=candidate;
@@ -40,8 +42,7 @@ bool pickGatherProbe(GpuCamera cam,uint2 px,Surface s,float depth,out uint index
         primary[k]=w.x;
         fallback[k]=w.y;
     }
-    float4 weights=dot(primary,1.)>=MIN_PROBE_WEIGHT?primary:fallback;
-    index=slots[chooseProbe(weights,blueScalar(pc.noise,px,frame))];
+    weights=dot(primary,1.)>=MIN_PROBE_WEIGHT?primary:fallback;
     return dot(weights,1.)>=MIN_PROBE_WEIGHT;
 }
 
@@ -61,18 +62,38 @@ void cs_resolve(uint3 id:SV_DispatchThreadID) {
     }
     float4 motion=gTextures[pc.motion].Load(int3(id.xy,0));
     float depth=abs(mul(cam.view,float4(s.p,1)).z);
-    uint index;
-    bool covered=pickGatherProbe(cam,id.xy,s,depth,index);
+    uint4 slots;
+    float4 weights;
+    bool covered=gatherProbeFootprint(cam,id.xy,s,depth,slots,weights);
     float3 value=0;
     float2 guide=0;
     if(covered) {
         // The atlas already stores E/pi. The back hemisphere uses the
         // same thin-leaf transmission tint as direct lighting.
-        value=readIrradiance(pc.scratch,index,irradianceLookup(s.n));
         if(s.shading==SHADING_FOLIAGE) {
-            value+=leafTransmissionTint(s.base)*readIrradiance(pc.scratch,index,irradianceLookup(-s.n));
+            // Smooth 4-probe weighted blend eliminates stochastic single-probe
+            // jumping across porous multi-layer canopies.
+            IrradianceLookup front=irradianceLookup(s.n);
+            IrradianceLookup back=irradianceLookup(-s.n);
+            float3 tint=leafTransmissionTint(s.base);
+            float totalW=0;
+            [unroll]for(uint k=0;k<4;k++) {
+                float wk=weights[k];
+                if(wk<=1.e-4)continue;
+                uint slot=slots[k];
+                value+=(readIrradiance(pc.scratch,slot,front)+
+                        tint*readIrradiance(pc.scratch,slot,back))*wk;
+                guide+=((Probe*)pc.probes)[slot].guide*wk;
+                totalW+=wk;
+            }
+            float invW=rcp(max(totalW,1.e-4));
+            value*=invW;
+            guide*=invW;
+        } else {
+            uint index=slots[chooseProbe(weights,blueScalar(pc.noise,id.xy,cam.screen_and_counts.w))];
+            value=readIrradiance(pc.scratch,index,irradianceLookup(s.n));
+            guide=((Probe*)pc.probes)[index].guide;
         }
-        guide=((Probe*)pc.probes)[index].guide;
     }
     accumulateCounter(viewFeedback(cam),FB_GI_GAPS,uint(!covered));
     // A large projected footprint can miss all probes on a narrow patch.

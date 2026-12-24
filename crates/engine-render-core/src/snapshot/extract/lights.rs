@@ -110,16 +110,19 @@ impl ExtractionCache {
                     0.0,
                 ),
             };
-            // Integer flags in a float lane preserve the 64-byte light ABI.
+            // Integer flags in a float lane preserve the 64-byte light ABI:
+            // bit 0 = shape/two-sided, bit 1 = casts_shadows, bit 2 = movable.
             if light.casts_shadows {
                 shape_params[3] += 2.0;
             }
-            // Upper 22 exact integer bits are a stable proposal key. The
-            // lower two still encode shape and shadow flags. A collision can
-            // affect only proposal quality, never visibility or total energy.
+            if row.tags.contains(engine_core::EntityTags::MOVABLE) {
+                shape_params[3] += 4.0;
+            }
+            // Upper 21 exact integer bits (bits 3..23) are a stable proposal key.
+            // A collision can affect only proposal quality, never visibility or total energy.
             let key = (id.index.wrapping_mul(0x9e3779b9) ^ id.generation.wrapping_mul(0x85ebca6b))
-                & 0x3fffff;
-            shape_params[3] += (key << 2) as f32;
+                & 0x1fffff;
+            shape_params[3] += (key << 3) as f32;
             let gpu_l = GpuLight {
                 pos_and_range: [rel_pos.x, rel_pos.y, rel_pos.z, range],
                 dir_and_type: [

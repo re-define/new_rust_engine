@@ -42,9 +42,14 @@ uint lightGridOffset(float2 uv, float view_z) {
 // are generated from one authoritative schema in `engine-shader-build/src/structs.rs` into
 // `engine_structs.slang` and verified field-for-field at Rust compile time via `offset_of!`.
 
+static const uint LIGHT_FLAG_MOVABLE = 4u;
+
 // The light grid, proposal, direct BRDF and volume must agree on support.
 uint lightKey(GpuLight l) {
-    return uint(l.shape_params.w) >> 2;
+    return uint(l.shape_params.w) >> 3;
+}
+bool lightIsMovable(GpuLight l) {
+    return (uint(l.shape_params.w) & LIGHT_FLAG_MOVABLE) != 0u;
 }
 float3 localLightVector(GpuLight light, uint kind, float3 p) {
     float3 d = light.pos_and_range.xyz - p;

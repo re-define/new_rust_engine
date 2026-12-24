@@ -64,6 +64,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float3 P0 = viewPosFromVis64(cam, v0, int2(tid.xy), inv_sz2, ndc_bias, inv_proj);
 
     // Edge-stopping 3x3 À-trous filter on indirect illumination (keeps direct specular razor sharp)
+    bool isFoliage = (model == SHADING_FOLIAGE);
     float3 accumI = centerI;
     float wSum = 1.0;
     const float k[3] = { 0.25, 0.5, 0.25 };
@@ -82,10 +83,24 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             bool sq;
             if (!unpackGbufNormal(nq, Nq, rq, sq, aq)) continue;
             float3 Pq = viewPosFromVis64(cam, vq, q, inv_sz2, ndc_bias, inv_proj);
-            float wn = saturate(dot(N0, Nq));
-            wn *= wn; wn *= wn; wn *= wn; wn *= wn; // x^16 via 4 squarings
             float3 dP = Pq - P0;
-            float wp = exp(-dot(dP, dP) * 1.5);
+            float wn, wp;
+            if (isFoliage) {
+                float3 bq;
+                uint mq;
+                float mtq;
+                unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(q, 0)), bq, mq, mtq);
+                if (mq != SHADING_FOLIAGE) continue;
+                // Curled thin leaves have rapidly varying two-sided normals;
+                // soft normal weighting + tighter 3D proximity smooths GI variance
+                // across adjacent leaves without bleeding background walls.
+                wn = 0.25 + 0.75 * abs(dot(N0, Nq));
+                wp = exp(-dot(dP, dP) * 2.5);
+            } else {
+                wn = saturate(dot(N0, Nq));
+                wn *= wn; wn *= wn; wn *= wn; wn *= wn; // x^16 via 4 squarings
+                wp = exp(-dot(dP, dP) * 1.5);
+            }
             float w = k[dx + 1] * k[dy + 1] * wn * wp;
             accumI += gTextures[pc.in_indirect_slot].Load(int3(q, 0)).rgb * w;
             wSum += w;

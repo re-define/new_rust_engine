@@ -18,8 +18,9 @@ ProbeHistory probeHistory(GpuCamera cam,Probe p,uint2 grid) {
         uint4 g=previous[slot].guide;
         if(g.x==0u)continue;
         float3 d=asfloat(g.yzw)+cam.previousEye.xyz-p.position;
-        float error=dot(d,p.normal)/p.depth;
-        if(exp2(-10000*error*error)>0.1) {
+        bool foliage=foliageProbe(p);
+        float error=(foliage?length(d):dot(d,p.normal))/p.depth;
+        if(exp2((foliage?-2500.:-10000.)*error*error)>0.1) {
             h.weights[k]=1.;
             h.slots[k]=slot;
         }

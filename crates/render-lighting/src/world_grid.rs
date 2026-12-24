@@ -57,35 +57,37 @@ impl RenderSystem for WorldOccluders {
     ) -> Result<()> {
         let scene = &env.gpu_scene;
         let dispatch_span = scene.active_dispatch_span();
-        if dispatch_span == 0 {
+        if dispatch_span == 0 && env.snapshot.scene.secondary_lights.is_empty() {
             return Ok(());
         }
         let fb = env.frame_buffers();
         let grid = rdg.track_buffer(fb.world_light_grid.handle);
-        let instances = rdg.track_buffer(scene.instances_gpu_buf.handle);
-        let packed_spans =
-            u64::from(scene.active_dyn_span) | (u64::from(scene.active_static_low) << 32);
-        let push = [
-            fb.camera_buf.device_address,
-            scene.instances_gpu_buf.device_address,
-            packed_spans,
-        ];
         let pipes = crate::pipelines::LightingPipelines::get(env)?;
-        rdg.add_system(
-            "WorldOccluders",
-            RdgQueue::AsyncCompute,
-            vec![],
-            vec![
-                (instances, RdgBufferUsage::ComputeStorageRead),
-                (grid, RdgBufferUsage::ComputeStorageReadWrite),
-            ],
-            GpuCommand::compute(
-                pipes.world_occluders,
-                &push,
-                [dispatch_span.div_ceil(64), 1, 1],
-            ),
-            false,
-        );
+        if dispatch_span > 0 {
+            let instances = rdg.track_buffer(scene.instances_gpu_buf.handle);
+            let packed_spans =
+                u64::from(scene.active_dyn_span) | (u64::from(scene.active_static_low) << 32);
+            let push = [
+                fb.camera_buf.device_address,
+                scene.instances_gpu_buf.device_address,
+                packed_spans,
+            ];
+            rdg.add_system(
+                "WorldOccluders",
+                RdgQueue::AsyncCompute,
+                vec![],
+                vec![
+                    (instances, RdgBufferUsage::ComputeStorageRead),
+                    (grid, RdgBufferUsage::ComputeStorageReadWrite),
+                ],
+                GpuCommand::compute(
+                    pipes.world_occluders,
+                    &push,
+                    [dispatch_span.div_ceil(64), 1, 1],
+                ),
+                false,
+            );
+        }
         use engine_render_core::layout::draw_flags::{WORLD_LIGHT_XZ as XZ, WORLD_LIGHT_Y as Y};
         const _: () = assert!(XZ <= 64 && Y <= 64);
         let dims = [XZ, Y, XZ];

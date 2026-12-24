@@ -36,14 +36,30 @@ void cs_main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     float power=dot(l.color_and_power.rgb,float3(0.2126,0.7152,0.0722))*l.color_and_power.w;
     if(power<=0) return;
     uint* grid=(uint*)cam.world_light_grid;
+    bool movable=lightIsMovable(l);
+    // Movable lamps (e.g. vehicle headlights) write 8-corner signed deltas into
+    // `dynamicIndex` (prefix-summed by `WorldOccluders` scan) instead of `influenceIndex`
+    // (`.structural`), so passing traffic never wipes static GI / Direct / Cache histories.
+    if(movable && lane<8u) {
+        int3 dLo=max(0,int3(floor((p-reach)/float(WORLD_LIGHT_CELL))));
+        int3 dHi=min(WORLD_GRID-1,int3(floor((p+reach)/float(WORLD_LIGHT_CELL))));
+        if(all(dLo<=dHi)) {
+            int3 corner=int3(lane,lane>>1,lane>>2)&1;
+            int3 c=dLo+corner*(dHi-dLo+1);
+            if(all(c<WORLD_GRID)) {
+                uint signedHash=(countbits(lane)&1u)!=0u?(0u-revision):revision;
+                InterlockedAdd(grid[dynamicIndex(c)],signedHash);
+            }
+        }
+    }
     for(uint i=lane;i<dim.x*dim.y*dim.z;i+=64){
         int3 c=lo+int3(i%dim.x,(i/dim.x)%dim.y,i/(dim.x*dim.y));
         float3 center=origin+(float3(c)+0.5)*float(WORLD_LIGHT_CELL);
         float3 d=localLightVector(l,kind,center);
         float dist=max(0.0,length(d)-0.866026*float(WORLD_LIGHT_CELL));
         if(dist>l.pos_and_range.w+bounceRadius)continue;
-        // Commutative addition retains even multiplicities of identical lights.
-        InterlockedAdd(grid[influenceIndex(c)],revision);
+        // Commutative addition retains even multiplicities of identical static lights.
+        if(!movable)InterlockedAdd(grid[influenceIndex(c)],revision);
         if(dist>l.pos_and_range.w)continue;
         float estimate=power*lightRangeWindow(dist*dist,l.pos_and_range.w)/(1+dot(d,d));
         uint candidate=(asuint(estimate)&0xfffff000u)|(group.x+1u);
@@ -59,7 +75,7 @@ void cs_main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         // the remainder. A lamp still receives only one slot in the cell.
         if(candidate!=0){
             uint overflow=candidate&4095u;
-            uint key=uint(((GpuLight*)cam.world_lights)[overflow-1].shape_params.w)>>2;
+            uint key=lightKey(((GpuLight*)cam.world_lights)[overflow-1]);
             int3 world=c+cam.cacheAnchor-WORLD_GRID/2;
             uint salt=asuint(world.x)*73856093u ^ asuint(world.y)*19349663u ^ asuint(world.z)*83492791u;
             uint priority=mixBits(key^mixBits(salt^cam.screen_and_counts.w));

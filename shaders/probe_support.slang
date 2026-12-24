@@ -79,6 +79,17 @@ float2 planeWeights(float3 pos,float3 n,float depth,bool foliage,Probe candidate
     float relative=planeErrorSquared(candidate.position-pos,n,depth);
     return exp2(float2(foliage?-2500.:-10000.,-1000.)*relative);
 }
+// Receiver-plane support augmented with a relative-depth gate for foliage:
+// curled leaves often have grazing normals where plane distance alone fails
+// to reject background wall/sign probes seen through canopy gaps.
+float2 probeSupportWeights(float3 pos,float3 n,float depth,bool foliage,Probe candidate) {
+    float2 w=planeWeights(pos,n,depth,foliage,candidate);
+    if(foliage && candidate.depth>0) {
+        float relZ=(candidate.depth-depth)/max(depth,1.0);
+        w*=exp2(-1200.0*relZ*relZ);
+    }
+    return w;
+}
 float adaptiveTent(float2 xy,Probe p,uint width) {
     float2 w=saturate(1.-abs(float2(seedPixel(p,width))-xy)/PROBE_SPACING);
     return w.x*w.y;
