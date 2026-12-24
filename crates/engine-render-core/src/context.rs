@@ -1,7 +1,8 @@
 //! Feature systems share a read-only frame and emit GPU systems into a single graph.
 use crate::{
-    ComputeBuffer, GpuSceneCache, GpuSystemGraph, HistorySignal, PixelHistory, RdgBufferId,
-    RdgBufferUsage, RenderBlackboard, RenderConfig, RenderSnapshot,
+    BufferKey, ComputeBuffer, DemandSet, GpuSceneCache, GpuSystemGraph, HistorySignal,
+    PixelHistory, RdgBufferId, RdgBufferUsage, RenderBlackboard, RenderConfig, RenderDemand,
+    RenderSnapshot, demand,
     gpu_scene::{DrawBatch, DynamicFrameBuffers},
 };
 use anyhow::Result;
@@ -10,6 +11,8 @@ use engine_rhi::{
     BufferUsage, CommandBufferHandle, Extent2D, Format, PipelineHandle, RayTracingBackend,
 };
 use engine_rhi_vulkan::{SecondaryRecorder, WorkerCommandPools};
+use std::any::TypeId;
+use std::collections::HashSet;
 
 /// Immutable render ECS access. Writes are declared on GPU systems.
 pub struct RenderContext<'a> {
@@ -20,6 +23,7 @@ pub struct RenderContext<'a> {
     pub cmd_pools: &'a WorkerCommandPools,
     pub(crate) frame_slot: usize,
     pub lighting: LightingDemand,
+    pub demands: DemandSet,
 }
 
 impl<'a> RenderContext<'a> {
@@ -27,6 +31,12 @@ impl<'a> RenderContext<'a> {
     #[inline]
     pub fn viewport(&self) -> crate::ViewportId {
         self.gpu_scene.active_viewport()
+    }
+
+    /// Query whether any active feature requested open demand type `D` during `request_resources`.
+    #[inline]
+    pub fn has_demand<D: RenderDemand>(&self) -> bool {
+        self.demands.contains::<D>()
     }
 
     /// The scheduler selects one retired slot for all resources of this frame.
@@ -170,6 +180,56 @@ impl<'a> RenderContext<'a> {
         bytes: u64,
     ) -> Result<ComputeBuffer> {
         self.compute_allocation(rdg, name, bytes, false)
+    }
+
+    /// Strongly-typed variant of [`Self::compute_buffer`] that validates element `TypeId`
+    /// across all features referencing `key`, preventing silent buffer layout aliasing.
+    pub fn compute_buffer_typed<T: 'static>(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        key: BufferKey<T>,
+        count: u64,
+    ) -> Result<ComputeBuffer> {
+        self.verify_buffer_type(key.name, key.type_id())?;
+        self.compute_buffer(rdg, key.name, count.saturating_mul(key.stride_bytes()))
+    }
+
+    /// Strongly-typed variant of [`Self::transient_buffer`] with element `TypeId` validation.
+    pub fn transient_buffer_typed<T: 'static>(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        key: BufferKey<T>,
+        count: u64,
+    ) -> Result<ComputeBuffer> {
+        self.verify_buffer_type(key.name, key.type_id())?;
+        self.transient_buffer(rdg, key.name, count.saturating_mul(key.stride_bytes()))
+    }
+
+    /// Strongly-typed variant of [`Self::pixel_history`] with element `TypeId` validation.
+    pub fn pixel_history_typed<T: 'static>(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        signal: HistorySignal,
+        keys: [BufferKey<T>; 2],
+    ) -> Result<PixelHistory> {
+        self.verify_buffer_type(keys[0].name, keys[0].type_id())?;
+        self.verify_buffer_type(keys[1].name, keys[1].type_id())?;
+        self.pixel_history(
+            rdg,
+            signal,
+            [keys[0].name, keys[1].name],
+            keys[0].stride_bytes(),
+        )
+    }
+
+    fn verify_buffer_type(&self, name: &'static str, ty: TypeId) -> Result<()> {
+        let mut types = self.gpu_scene.targets.compute_buffer_types.lock().unwrap();
+        let expected = *types.entry(name).or_insert(ty);
+        anyhow::ensure!(
+            expected == ty,
+            "typed GPU buffer `{name}` accessed with mismatched element TypeId"
+        );
+        Ok(())
     }
 
     /// GPU-written dispatch arguments may share storage with their work queue.
@@ -340,14 +400,25 @@ impl LightingDemand {
 }
 
 /// Collected once after instance and material sync, before choosing a ray backend.
-/// Requests are additive. No feature needs to know its peers or their settings.
+/// Requests are additive and open via [`Self::request`]. No feature needs to know its peers.
 pub struct RenderRequests<'a> {
     pub config: &'a RenderConfig,
     pub scene: &'a GpuSceneCache,
     pub(crate) rays: crate::config::RayDemand,
     pub(crate) lighting: LightingDemand,
+    pub(crate) demands: HashSet<TypeId>,
 }
 impl RenderRequests<'_> {
+    /// Register an open, extensible typed demand marker consumable via `RenderContext::has_demand`.
+    pub fn request<D: RenderDemand>(&mut self) {
+        self.demands.insert(TypeId::of::<D>());
+    }
+
+    /// Check whether a typed demand marker has already been requested this frame.
+    pub fn has<D: RenderDemand>(&self) -> bool {
+        self.demands.contains(&TypeId::of::<D>())
+    }
+
     pub fn primary_shadows(&mut self) {
         self.rays.primary = true;
     }
@@ -363,22 +434,28 @@ impl RenderRequests<'_> {
     }
     pub fn diffuse_exitance(&mut self) {
         self.lighting.diffuse_exitance = true;
+        self.request::<demand::DiffuseExitanceDemand>();
     }
     /// The indirect provider can publish a hit distance and occlusion bias.
     /// Requesting this signal alone never forces a tracing mode or enables GI.
     pub fn diffuse_hit_guide(&mut self) {
         self.lighting.diffuse_hit_guide = true;
+        self.request::<demand::DiffuseHitGuideDemand>();
     }
     /// Ordered, depth-sliced lights for camera receivers, independent of
     /// secondary lighting and the visibility backend.
     pub fn camera_light_grid(&mut self) {
         self.lighting.camera_light_grid = true;
+        self.request::<demand::CameraLightGridDemand>();
     }
     pub fn world_lights(&mut self) {
         self.lighting.grid = self.lighting.grid.max(WorldGridDemand::Lights);
+        self.request::<demand::WorldLightsDemand>();
     }
     pub fn occluder_revisions(&mut self) {
         self.lighting.grid = WorldGridDemand::LightsAndOccluders;
+        self.request::<demand::WorldLightsDemand>();
+        self.request::<demand::OccluderRevisionsDemand>();
     }
 
     /// Request a shared lighting service, independent of producer registration
@@ -389,6 +466,15 @@ impl RenderRequests<'_> {
             self.occluder_revisions();
             self.diffuse_exitance();
             self.lighting.include(mode);
+            if matches!(mode, crate::RadianceMode::Auto | crate::RadianceMode::World) {
+                self.request::<demand::WorldRadianceCacheDemand>();
+            }
+            if matches!(
+                mode,
+                crate::RadianceMode::Auto | crate::RadianceMode::Directional
+            ) {
+                self.request::<demand::DirectionalRadianceCacheDemand>();
+            }
         }
     }
 }

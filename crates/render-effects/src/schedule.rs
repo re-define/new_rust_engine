@@ -1,28 +1,28 @@
 //! Logical products and replacement slots. Concrete GPU accesses live with each kernel.
 use crate::{Atmosphere, ParticleStage, Reflections, Transmission, WorldScatter};
-use engine_render_core::{RenderSystemGraph, SystemSpec as S};
+use engine_render_core::{GraphProduct, RenderSystemGraph, SystemSpec as S, prod};
 
 pub fn add_reflection_trace(g: &mut RenderSystemGraph) {
     g.add(
         S::new("ReflectionTrace")
             .reads(&[
-                "CloudDensity",
-                "View",
-                "ResolvedLighting",
-                "GBuffer",
-                "MotionVectors",
-                "Visibility",
-                "SkyPrefilter",
-                "SkySpecular",
-                "SkySH",
-                "Materials",
-                "TLAS",
-                "LightBuffer",
-                "WorldLightGrid",
-                "WorldCache",
-                "DirectionalCache",
+                prod::CloudDensity::NAME,
+                prod::View::NAME,
+                prod::ResolvedLighting::NAME,
+                prod::GBuffer::NAME,
+                prod::MotionVectors::NAME,
+                prod::Visibility::NAME,
+                prod::SkyPrefilter::NAME,
+                prod::SkySpecular::NAME,
+                prod::SkySH::NAME,
+                prod::Materials::NAME,
+                prod::TLAS::NAME,
+                prod::LightBuffer::NAME,
+                prod::WorldLightGrid::NAME,
+                prod::WorldCache::NAME,
+                prod::DirectionalCache::NAME,
             ])
-            .writes(&["SpecularSignal"]),
+            .writes(&[prod::SpecularSignal::NAME]),
         Reflections::Trace,
     );
 }
@@ -32,31 +32,31 @@ pub fn add_surface_composition(g: &mut RenderSystemGraph) {
     g.add(
         S::new("ReflectionComposite")
             .reads(&[
-                "ResolvedLighting",
-                "SkySpecular",
-                "SpecularSignal",
-                "FilteredSpecular",
+                prod::ResolvedLighting::NAME,
+                prod::SkySpecular::NAME,
+                prod::SpecularSignal::NAME,
+                prod::FilteredSpecular::NAME,
             ])
-            .writes(&["ReflectedLighting"]),
+            .writes(&[prod::ReflectedLighting::NAME]),
         Reflections::Composite,
     );
     g.add(
         S::new("Transmission")
             .reads(&[
-                "CloudDensity",
-                "ResolvedLighting",
-                "ReflectedLighting",
-                "SkyPrefilter",
-                "SkySH",
-                "Visibility",
-                "View",
-                "TLAS",
-                "WorldLightGrid",
-                "LightBuffer",
-                "Materials",
-                "GBuffer",
+                prod::CloudDensity::NAME,
+                prod::ResolvedLighting::NAME,
+                prod::ReflectedLighting::NAME,
+                prod::SkyPrefilter::NAME,
+                prod::SkySH::NAME,
+                prod::Visibility::NAME,
+                prod::View::NAME,
+                prod::TLAS::NAME,
+                prod::WorldLightGrid::NAME,
+                prod::LightBuffer::NAME,
+                prod::Materials::NAME,
+                prod::GBuffer::NAME,
             ])
-            .writes(&["TransmittedLighting"]),
+            .writes(&[prod::TransmittedLighting::NAME]),
         Transmission,
     );
 }
@@ -65,18 +65,18 @@ pub fn add_atmosphere(g: &mut RenderSystemGraph) {
     g.add(
         S::new("Atmosphere")
             .reads(&[
-                "View",
-                "CloudDensity",
-                "LightBuffer",
-                "SkySH",
-                "ResolvedLighting",
-                "ReflectedLighting",
-                "TransmittedLighting",
-                "SkyView",
-                "SkyAerial",
-                "Visibility",
+                prod::View::NAME,
+                prod::CloudDensity::NAME,
+                prod::LightBuffer::NAME,
+                prod::SkySH::NAME,
+                prod::ResolvedLighting::NAME,
+                prod::ReflectedLighting::NAME,
+                prod::TransmittedLighting::NAME,
+                prod::SkyView::NAME,
+                prod::SkyAerial::NAME,
+                prod::Visibility::NAME,
             ])
-            .writes(&["Hdr"]),
+            .writes(&[prod::Hdr::NAME]),
         Atmosphere,
     );
 }
@@ -84,26 +84,30 @@ pub fn add_atmosphere(g: &mut RenderSystemGraph) {
 pub fn add_particle_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("WorldScatter")
-            .reads(&["View"])
-            .writes(&["PcgPoints"]),
+            .reads(&[prod::View::NAME])
+            .writes(&[prod::PcgPoints::NAME]),
         WorldScatter,
     );
     g.add(
         S::new("ParticleClear")
-            .reads(&["PcgPoints"])
-            .writes(&["ParticleEnergy"]),
+            .reads(&[prod::PcgPoints::NAME])
+            .writes(&[prod::ParticleEnergy::NAME]),
         ParticleStage::Clear,
     );
     g.add(
         S::new("ParticleSplat")
-            .reads(&["View", "PcgPoints", "Visibility"])
-            .writes(&["ParticleEnergy"]),
+            .reads(&[
+                prod::View::NAME,
+                prod::PcgPoints::NAME,
+                prod::Visibility::NAME,
+            ])
+            .writes(&[prod::ParticleEnergy::NAME]),
         ParticleStage::Splat,
     );
     g.add(
         S::new("ParticleComposite")
-            .reads(&["ParticleEnergy"])
-            .writes(&["Hdr"]),
+            .reads(&[prod::ParticleEnergy::NAME])
+            .writes(&[prod::Hdr::NAME]),
         ParticleStage::Composite,
     );
 }

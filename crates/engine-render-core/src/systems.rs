@@ -33,7 +33,7 @@ impl RenderFrame<'_> {
     fn slot(&self) -> usize {
         self.snapshot.time.frame_id as usize % MAX_FRAMES_IN_FLIGHT
     }
-    fn env(&self, lighting: crate::LightingDemand) -> RenderContext<'_> {
+    fn env(&self, lighting: crate::LightingDemand, demands: crate::DemandSet) -> RenderContext<'_> {
         RenderContext {
             snapshot: self.snapshot,
             config: self.config,
@@ -42,6 +42,7 @@ impl RenderFrame<'_> {
             cmd_pools: self.cmd_pools,
             frame_slot: self.slot(),
             lighting,
+            demands,
         }
     }
 }
@@ -240,28 +241,6 @@ impl RenderSystemGraph {
         use std::collections::{HashMap, HashSet};
         use std::hash::{Hash, Hasher};
 
-        const ASYNC_PRODUCTS: &[&str] = &[
-            "CloudDensity",
-            "Transmittance",
-            "MultiScatter",
-            "SkyView",
-            "SkyAerial",
-            "SkySH",
-            "SkyPrefilter",
-            "RawAO",
-            "AO",
-            "LightGrid",
-            "WorldLampGrid",
-            "WorldLightGrid",
-            "WorldAllocator",
-            "WorldRetired",
-            "WorldDirectory",
-            "PcgPoints",
-            "ParticleEnergy",
-            "Histogram",
-            "Exposure",
-        ];
-
         let mut intervals: HashMap<&'static str, (usize, usize)> = HashMap::new();
         let specs = self.graph.specs();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -290,7 +269,10 @@ impl RenderSystemGraph {
             desc.external_output.hash(&mut hasher);
             desc.per_mip_views.hash(&mut hasher);
         }
-        let async_products: HashSet<&'static str> = ASYNC_PRODUCTS.iter().copied().collect();
+        let async_products: HashSet<&'static str> = crate::products::prod::ASYNC_COMPUTE_PRODUCTS
+            .iter()
+            .copied()
+            .collect();
         crate::TransientLifetimePlan {
             topology_hash: hasher.finish().max(1),
             product_intervals: intervals,
@@ -402,6 +384,7 @@ impl RenderSystemGraph {
         let mut capture = config.capture_graph.then(|| self.describe()).transpose()?;
         let mut rays = crate::config::RayDemand::default();
         let mut lighting = crate::LightingDemand::default();
+        let mut demands = crate::DemandSet::default();
         let completed = frame.gpu_scene.device.completed_graphics_timeline()?;
         let current = frame
             .gpu_scene
@@ -463,6 +446,7 @@ impl RenderSystemGraph {
                         scene,
                         rays: Default::default(),
                         lighting: Default::default(),
+                        demands: Default::default(),
                     };
                     for step in self.graph.tasks() {
                         if let Step::Feature(f) = step {
@@ -474,6 +458,7 @@ impl RenderSystemGraph {
                         requested.rays,
                     )?;
                     lighting = requested.lighting;
+                    demands = crate::DemandSet::from_set(requested.demands);
                 }
                 GeometryPrefetch => scene.geom_streaming.request_view_pages(
                     &scene.last_geom_feedback_requests,
@@ -585,7 +570,7 @@ impl RenderSystemGraph {
                     ));
                 }
                 Feature(system) => {
-                    let env = frame.env(lighting);
+                    let env = frame.env(lighting, demands.clone());
                     enabled = system.is_enabled(&env);
                     if enabled {
                         system

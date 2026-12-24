@@ -108,6 +108,20 @@ impl AccessHistory {
     }
 }
 
+/// Compile-time typed logical product contract shared across `SystemGraph`,
+/// `RenderBlackboard`, and transient resource descriptors to prevent string-name drift.
+pub trait GraphProduct: 'static {
+    const NAME: &'static str;
+    /// True when producers/consumers of this product default to `AsyncCompute`.
+    const ASYNC_COMPUTE: bool = false;
+}
+
+/// Const helper returning a [`GraphProduct`]'s canonical graph product key for `SystemSpec` slices.
+#[inline]
+pub const fn product<P: GraphProduct>() -> &'static str {
+    P::NAME
+}
+
 /// Resources describe logical products such as the current pose or a shadow mask.
 /// An external input has no writer in this frame. A dependency on a named system
 /// always requires that system to exist.

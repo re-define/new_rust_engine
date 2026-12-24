@@ -87,6 +87,8 @@ impl BuiltInTransient {
     /// Physical memory offsets and heap aliasing are computed automatically by
     /// `pack_transient_intervals` from the compiled `RenderSystemGraph`.
     pub fn descriptors() -> Vec<TransientImageDesc> {
+        use crate::products::prod;
+        use engine_core::system_graph::GraphProduct;
         let compute_s_u = ImageUsage::SAMPLED | ImageUsage::STORAGE;
         let rgba = Format::R16G16B16A16Sfloat;
         let mut ldr = TransientImageDesc::color_2d(
@@ -94,7 +96,7 @@ impl BuiltInTransient {
             TransientExtent::Display,
             Format::R8G8B8A8Unorm,
             compute_s_u | ImageUsage::TRANSFER_SRC,
-            &["Ldr"],
+            &[prod::Ldr::NAME],
         );
         ldr.external_output = true;
 
@@ -103,7 +105,14 @@ impl BuiltInTransient {
             TransientExtent::HalfDisplay,
             rgba,
             compute_s_u,
-            &["Bloom0", "Bloom1", "Bloom2", "Bloom3", "Bloom4", "Bloom5"],
+            &[
+                prod::Bloom0::NAME,
+                prod::Bloom1::NAME,
+                prod::Bloom2::NAME,
+                prod::Bloom3::NAME,
+                prod::Bloom4::NAME,
+                prod::Bloom5::NAME,
+            ],
         );
         bloom.mip_levels = 0;
         bloom.max_mips = MAX_BLOOM_MIPS as u32;
@@ -115,14 +124,14 @@ impl BuiltInTransient {
                 TransientExtent::FullInput,
                 rgba,
                 compute_s_u,
-                &["GBuffer"],
+                &[prod::GBuffer::NAME],
             ),
             TransientImageDesc::color_2d(
                 "HdrColor",
                 TransientExtent::FullInput,
                 rgba,
                 compute_s_u,
-                &["Hdr"],
+                &[prod::Hdr::NAME],
             ),
             ldr,
             TransientImageDesc::color_2d(
@@ -130,14 +139,17 @@ impl BuiltInTransient {
                 TransientExtent::FullInput,
                 rgba,
                 compute_s_u,
-                &["Direct"],
+                &[prod::Direct::NAME],
             ),
             TransientImageDesc::color_2d(
                 "ScreenReflections",
                 TransientExtent::FullInput,
                 rgba,
                 compute_s_u,
-                &["ReflectedLighting", "TransmittedLighting"],
+                &[
+                    prod::ReflectedLighting::NAME,
+                    prod::TransmittedLighting::NAME,
+                ],
             ),
             bloom,
             TransientImageDesc::color_2d(
@@ -145,21 +157,21 @@ impl BuiltInTransient {
                 TransientExtent::FullInput,
                 Format::R16Sfloat,
                 compute_s_u,
-                &["ShadowMask"],
+                &[prod::ShadowMask::NAME],
             ),
             TransientImageDesc::color_2d(
                 "GtaoRaw_HalfRes",
                 TransientExtent::HalfInput,
                 rgba,
                 compute_s_u,
-                &["RawAO"],
+                &[prod::RawAO::NAME],
             ),
             TransientImageDesc::color_2d(
                 "GtaoFiltered_HalfRes",
                 TransientExtent::HalfInput,
                 rgba,
                 compute_s_u,
-                &["AO"],
+                &[prod::AO::NAME],
             ),
             TransientImageDesc::color_2d(
                 "ResolvedLighting",
@@ -167,9 +179,9 @@ impl BuiltInTransient {
                 rgba,
                 compute_s_u,
                 &[
-                    "ResolvedLighting",
-                    "ReflectedLighting",
-                    "TransmittedLighting",
+                    prod::ResolvedLighting::NAME,
+                    prod::ReflectedLighting::NAME,
+                    prod::TransmittedLighting::NAME,
                 ],
             ),
             TransientImageDesc::color_2d(
@@ -177,7 +189,7 @@ impl BuiltInTransient {
                 TransientExtent::FullInput,
                 rgba,
                 compute_s_u,
-                &["Indirect"],
+                &[prod::Indirect::NAME],
             ),
         ]
     }
@@ -198,6 +210,8 @@ pub struct TargetBindlessSlots {
 /// and visibility buffers.
 pub struct FrameRenderTargets {
     pub(crate) compute_buffers: std::sync::Mutex<HashMap<&'static str, GpuBuffer>>,
+    /// Runtime type guard ensuring two features never alias a named buffer with incompatible element types.
+    pub(crate) compute_buffer_types: std::sync::Mutex<HashMap<&'static str, std::any::TypeId>>,
     /// Pass-level dynamically aliased single-frame scratch buffers (shared linear `TransientMemoryHeap`).
     pub(crate) transient_buffers: std::sync::Mutex<TransientBufferPool>,
     pub width: u32,
@@ -503,6 +517,7 @@ impl FrameRenderTargets {
             display_height: display[1],
             guides: crate::reconstruction::GuideImages::allocate(&device, bindless, resolve)?,
             compute_buffers: Default::default(),
+            compute_buffer_types: Default::default(),
             transient_buffers: Default::default(),
             gbuf_normal,
             depth,

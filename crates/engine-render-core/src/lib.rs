@@ -16,6 +16,7 @@ pub mod layout;
 pub mod lighting_luts;
 pub mod paging;
 pub mod pipeline_registry;
+pub mod products;
 pub mod ray_scene;
 pub use engine_rdg as rdg;
 pub mod reconstruction;
@@ -37,7 +38,8 @@ pub use config::{
     SecondaryRays, ShadowMode, SurfaceMode,
 };
 pub use context::{LightingDemand, RenderContext, RenderRequests, RenderSystem, WorldGridDemand};
-pub use engine_core::system_graph::SystemSpec;
+pub use engine_core::system_graph::{GraphProduct, SystemSpec, product};
+pub use products::{BufferKey, DemandSet, RenderDemand, demand, prod};
 pub use engine_rhi_vulkan::{GpuBuffer, GpuImage, MemoryClass};
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
 pub use gpu_scene::{
