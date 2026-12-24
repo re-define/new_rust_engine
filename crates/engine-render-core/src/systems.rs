@@ -903,6 +903,7 @@ fn label_rdg_resources(
         vis_frame_buf,
         vsm_frame_buf,
         atmosphere_buf,
+        stylized_buf,
         feedback_buf,
         feedback_readback_buf
     );

@@ -411,6 +411,8 @@ impl MaterialFlags {
     pub const COVERAGE_PAIR: Self = Self(1 << 5);
     /// The uploaded parameter is a pre-evaluated base-color multiplier.
     pub const BASE_SCALE: Self = Self(1 << 6);
+    /// World-space XZ height displacement map bound in `detail_tex_a` (`parameter = [origin_x, origin_z, inv_size_x, inv_size_z]`, amplitude in `max_local_displacement`).
+    pub const WORLD_DISPLACEMENT: Self = Self(1 << 7);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {

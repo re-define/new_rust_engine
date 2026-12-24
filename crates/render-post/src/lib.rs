@@ -39,18 +39,21 @@ const _: () = assert!(std::mem::size_of::<BloomPush>() == 28);
 struct PostPush {
     camera_bda: u64,
     exposure_bda: u64,
+    stylized_bda: u64,
     hdr_slot: u32,
     bloom_slot: u32,
     history_slot: u32,
     motion_slot: u32,
     out_history_slot: u32,
     out_ldr_slot: u32,
+    gbuf_albedo_slot: u32,
     width: u32,
     height: u32,
     enable_taa: u32,
     _pad0: u32,
+    _pad1: u32,
 }
-const _: () = assert!(std::mem::size_of::<PostPush>() == 56);
+const _: () = assert!(std::mem::size_of::<PostPush>() == 72);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -177,6 +180,7 @@ pub fn add_post_systems(g: &mut RenderSystemGraph) {
                 prod::ResolvedHdr::NAME,
                 prod::Bloom0::NAME,
                 prod::Exposure::NAME,
+                prod::GBuffer::NAME,
                 prod::Visibility::NAME,
                 prod::MotionVectors::NAME,
             ])
@@ -235,16 +239,19 @@ impl RenderSystem for PostStage {
                 let mut taa_pc = PostPush {
                     camera_bda: cam_bda,
                     exposure_bda: 0,
+                    stylized_bda: 0,
                     hdr_slot: rdg.image_info(hdr_id).sampled_slot,
                     bloom_slot: 0,
                     history_slot: rdg.image_info(hist_prev).sampled_slot,
                     motion_slot: rdg.image_info(mot_id).sampled_slot,
                     out_history_slot: rdg.image_info(hist_next).storage_slot,
                     out_ldr_slot: 0,
+                    gbuf_albedo_slot: 0,
                     width: w,
                     height: h,
                     enable_taa: if env.config.enable_taa { 1 } else { 0 },
                     _pad0: 0,
+                    _pad1: 0,
                 };
                 if reconstruct::external_or_scaled(env) {
                     taa_pc.enable_taa = 2;
@@ -403,15 +410,22 @@ impl RenderSystem for PostStage {
             Tonemap => {
                 let mut buffers = Vec::new();
                 let exposure_bda = env.read_exposure(rdg, &mut buffers)?;
+                let styl_buf = &env.frame_buffers().stylized_buf;
+                buffers.push((
+                    rdg.track_buffer(styl_buf.handle),
+                    RdgBufferUsage::ComputeStorageRead,
+                ));
                 let tm_pc = PostPush {
                     camera_bda: cam_bda,
                     exposure_bda,
+                    stylized_bda: styl_buf.device_address,
                     hdr_slot: post_taa_hdr_slot,
                     bloom_slot: bloom_mip_s[0],
                     history_slot: 0,
                     motion_slot: 0,
                     out_history_slot: 0,
                     out_ldr_slot: rdg.image_info(ldr_id).storage_slot,
+                    gbuf_albedo_slot: rdg.image_info(bb.gbuf_albedo).sampled_slot,
                     width: w,
                     height: h,
                     enable_taa: if reconstruct::external_or_scaled(env) {
@@ -420,6 +434,7 @@ impl RenderSystem for PostStage {
                         env.config.enable_taa.into()
                     },
                     _pad0: 0,
+                    _pad1: 0,
                 };
                 rdg.add_system(
                     "CasBloomAcesTonemapPass",
@@ -427,6 +442,7 @@ impl RenderSystem for PostStage {
                     vec![
                         RdgImageAccess::all(hist_next, RdgUsage::ShaderSampledRead),
                         RdgImageAccess::mip(bloom_id, 0, RdgUsage::ShaderSampledRead),
+                        RdgImageAccess::all(bb.gbuf_albedo, RdgUsage::ShaderSampledRead),
                         RdgImageAccess::all(ldr_id, RdgUsage::ComputeStorageWrite),
                     ],
                     buffers,

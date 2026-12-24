@@ -186,6 +186,8 @@ impl GpuSceneCache {
             .write_mapped(0, bytemuck::bytes_of(&ws))?;
         fb.atmosphere_buf
             .write_mapped(0, bytemuck::bytes_of(&atmosphere))?;
+        fb.stylized_buf
+            .write_mapped(0, bytemuck::bytes_of(&config.stylized))?;
         let world_surface_bda = fb.world_surface_buf.device_address;
         let gpu_vis_frame = GpuVisFrameDesc {
             camera_bda: fb.camera_buf.device_address,

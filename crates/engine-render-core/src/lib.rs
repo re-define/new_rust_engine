@@ -71,7 +71,7 @@ pub use snapshot::{
     CAMERA_FLAG_RESET_HISTORY, CameraSnapshot, ExtractionCache, FAR_SHADOW_MIN_RADIUS_M,
     GpuAssemblyPart, GpuAtmosphereParams, GpuCamera, GpuDrawInstance, GpuFeedbackPacket,
     GpuInstancePatch, GpuLight, GpuMaterial, GpuMeshTableEntry, GpuPrevModel, GpuSkinVertex,
-    GpuVertex, GpuVisFrameDesc, GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR,
+    GpuStylizedParams, GpuVertex, GpuVisFrameDesc, GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR,
     INST_FLAG_VSM_STATIC_SKIN, MESH_FLAG_INDEX_U16, RenderBounds, RenderGeometry, RenderItem,
     RenderMotion, RenderPageStats, RenderScene, RenderSkin, RenderSnapshot, RenderSurface,
     RenderTransform, RenderView, RenderWorld, SkinSlices, SnapshotInput,

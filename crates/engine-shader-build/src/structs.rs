@@ -257,6 +257,21 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::mapped("key_light", "key", T::U32),
         ],
     },
+    // 6B. 112-byte stylized rendering, penumbra post-process & ramp-driven cloud sky params
+    StructSpec {
+        slang_name: "GpuStylizedParams",
+        rust_path: "crate::GpuStylizedParams",
+        expected_size: 112,
+        fields: &[
+            F::same("penumbra_params", T::Float4),
+            F::same("penumbra_color_range", T::Float4),
+            F::same("shadow_tint_sky", T::Float4),
+            F::same("sky_zenith_cloud", T::Float4),
+            F::same("sky_horizon_haze", T::Float4),
+            F::same("cloud_lit_params", T::Float4),
+            F::same("cloud_shadow_drift", T::Float4),
+        ],
+    },
     // 7. 64-byte physical light record
     StructSpec {
         slang_name: "GpuLight",

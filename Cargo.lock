@@ -748,6 +748,7 @@ dependencies = [
  "render-ngx",
  "scene-afterlight",
  "scene-kovir",
+ "scene-meadow",
  "serde_json",
  "tempfile",
  "windows-sys 0.61.2",
@@ -4693,6 +4694,23 @@ dependencies = [
  "glam",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "scene-meadow"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine-assets",
+ "engine-core",
+ "engine-mover",
+ "engine-physics",
+ "engine-render-core",
+ "engine-runtime",
+ "engine-uaf",
+ "engine-vfx",
+ "engine-world",
+ "glam",
 ]
 
 [[package]]

@@ -27,6 +27,7 @@ struct EffectsPush {
     camera_bda: u64,
     vis64_bda: u64,
     atmosphere_bda: u64,
+    stylized_bda: u64,
     resolved_lighting_slot: u32,
     sky_view_slot: u32,
     sky_aerial_slot: u32,
@@ -34,7 +35,7 @@ struct EffectsPush {
     width: u32,
     height: u32,
 }
-const _: () = assert!(std::mem::size_of::<EffectsPush>() == 48);
+const _: () = assert!(std::mem::size_of::<EffectsPush>() == 56);
 
 pub(crate) struct Atmosphere;
 
@@ -57,15 +58,18 @@ impl RenderSystem for Atmosphere {
         let fb = env.frame_buffers();
         let cam_bda = fb.camera_buf.device_address;
         let atmo_bda = fb.atmosphere_buf.device_address;
+        let styl_bda = fb.stylized_buf.device_address;
         let w = env.gpu_scene.targets.width;
         let h = env.gpu_scene.targets.height;
         let pipes = EffectsPipelines::get(env)?;
 
         let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
+        let styl_buf = rdg.track_buffer(fb.stylized_buf.handle);
         let pc = EffectsPush {
             camera_bda: cam_bda,
             vis64_bda: env.gpu_scene.targets.vis64_buf.device_address,
             atmosphere_bda: atmo_bda,
+            stylized_bda: styl_bda,
             resolved_lighting_slot: rdg.image_info(res_id).sampled_slot,
             sky_view_slot: rdg.image_info(sv_id).sampled_slot,
             sky_aerial_slot: rdg.image_info(aer_id).sampled_slot,
@@ -89,6 +93,7 @@ impl RenderSystem for Atmosphere {
             vec![
                 (vis64_buf, RdgBufferUsage::ComputeStorageRead),
                 (sh, RdgBufferUsage::ComputeStorageRead),
+                (styl_buf, RdgBufferUsage::ComputeStorageRead),
             ],
             GpuCommand::compute(pipes.sky_effects, &pc, [w.div_ceil(8), h.div_ceil(8), 1]),
             false,

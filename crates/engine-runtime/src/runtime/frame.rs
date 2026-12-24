@@ -110,6 +110,22 @@ impl EngineRuntime {
         {
             (camera.world_pos, camera.target) = controls.view;
         }
+        // Sync dynamic scene-authored environment resources (e.g. SeasonController) onto RenderConfig.
+        if let Some(&ws) = self.world.resource::<engine_assets::GpuWorldSurfaceParams>() {
+            self.render_config.world_surface = ws;
+        }
+        if let Some(&atmo) = self
+            .world
+            .resource::<engine_render_core::GpuAtmosphereParams>()
+        {
+            self.render_config.atmosphere = atmo;
+        }
+        if let Some(&styl) = self
+            .world
+            .resource::<engine_render_core::GpuStylizedParams>()
+        {
+            self.render_config.stylized = styl;
+        }
         if let Some(mut vfx) = self.world.remove_resource::<engine_vfx::VfxWorld>() {
             vfx.sample_attached_ribbons(|entity| {
                 let pos = self.world.world_position(entity)?;

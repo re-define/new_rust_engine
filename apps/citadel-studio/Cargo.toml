@@ -23,6 +23,7 @@ glam.workspace = true
 image.workspace = true
 scene-afterlight = { path = "../../scenes/afterlight" }
 scene-kovir = { path = "../../scenes/kovir" }
+scene-meadow = { path = "../../scenes/meadow" }
 serde_json.workspace = true
 
 [dev-dependencies]

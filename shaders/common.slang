@@ -100,8 +100,9 @@ static const uint MAT_FLAG_TOP_COAT         = 1u << 1;
 static const uint MAT_FLAG_VERTEX_PALETTE   = 1u << 2;
 static const uint MAT_FLAG_TRIPLANAR_LAYERS = 1u << 3;
 static const uint MAT_FLAG_UV_LUT           = 1u << 4;
-static const uint MAT_FLAG_COVERAGE_PAIR    = 1u << 5;
-static const uint MAT_FLAG_BASE_SCALE       = 1u << 6;
+static const uint MAT_FLAG_COVERAGE_PAIR      = 1u << 5;
+static const uint MAT_FLAG_BASE_SCALE         = 1u << 6;
+static const uint MAT_FLAG_WORLD_DISPLACEMENT = 1u << 7;
 
 static const uint ASSEMBLY_PART_NONE = 0xFFFFFFFFu;
 

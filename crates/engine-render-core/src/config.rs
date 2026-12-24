@@ -248,6 +248,8 @@ pub struct RenderConfig {
     /// Scene-authored generic World Surface Parameter Collection (triplanar terrain layers,
     /// top-coat deposition, and global wetness).
     pub world_surface: GpuWorldSurfaceParams,
+    /// Scene-authored Stylized Rendering, Saturated Penumbra Post-Process & Ramp Sky params.
+    pub stylized: crate::GpuStylizedParams,
 }
 
 impl RenderConfig {
@@ -345,6 +347,7 @@ impl Default for RenderConfig {
             debug_view: engine_telemetry::DebugViewMode::Lit,
             atmosphere: GpuAtmosphereParams::default(),
             world_surface: GpuWorldSurfaceParams::default(),
+            stylized: crate::GpuStylizedParams::default(),
         }
     }
 }

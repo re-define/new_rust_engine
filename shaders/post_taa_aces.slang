@@ -7,16 +7,19 @@ import common;
 struct PostPush {
     uint64_t camera_bda;
     uint64_t exposure_bda;
+    uint64_t stylized_bda;
     uint hdr_slot;         // cs_taa: raw hdr_color | cs_tonemap: post-TAA taa_history_next
     uint bloom_slot;
     uint history_slot;
     uint motion_slot;
     uint out_history_slot;
     uint out_ldr_slot;
+    uint gbuf_albedo_slot;
     uint width;
     uint height;
     uint enable_taa;
     uint _pad0;
+    uint _pad1;
 };
 
 [[vk::push_constant]] ConstantBuffer<PostPush> pc;
@@ -219,6 +222,37 @@ void cs_tonemap(uint3 tid : SV_DispatchThreadID) {
         float contrast = length(hiPass) / (length(resolvedHdr) + 0.25);
         float sharpenAmt = 0.18 * saturate(1.0 - contrast * 1.8);
         sharpHdr = max(resolvedHdr + hiPass * sharpenAmt, 0.0);
+    }
+
+    // Post-Process Saturated Penumbra (`M_PP_SaturatedPenumbra`, zero-cost skip when strength == 0!)
+    // Isolates the shadow terminator band (`Center`, `AreaSize`, `AreaSoft`, `LightRange`) from
+    // albedo-decoupled irradiance and injects saturated painterly hue/chroma instead of muddy gray.
+    if (!isSky && pc.stylized_bda != 0) {
+        GpuStylizedParams sty = *(GpuStylizedParams*)pc.stylized_bda;
+        float strength = sty.penumbra_params.x;
+        if (strength > 0.001) {
+            float3 gAlbedo = max(gTextures[pc.gbuf_albedo_slot].Load(int3(tid.xy, 0)).rgb, 0.0);
+            float lumHdr = dot(sharpHdr, float3(0.2126, 0.7152, 0.0722));
+            float lumAlb = max(dot(gAlbedo, float3(0.2126, 0.7152, 0.0722)), 0.05);
+            float lightRange = max(sty.penumbra_color_range.w, 0.08);
+            float lightVal = saturate((lumHdr / lumAlb) / lightRange);
+
+            float center = sty.penumbra_params.y;
+            float areaSize = max(sty.penumbra_params.z, 0.02);
+            float areaSoft = saturate(sty.penumbra_params.w);
+            float dist = abs(lightVal - center);
+            float penMask = 1.0 - smoothstep(areaSize * (1.0 - areaSoft), areaSize, dist);
+            float shadowMask = 1.0 - smoothstep(max(center - areaSize * 0.65, 0.0), center + areaSize * 0.45, lightVal);
+
+            // Boost local color saturation in the penumbra zone + rich cool shadow value/hue separation
+            float3 gray = float3(lumHdr);
+            float satBoost = 1.0 + penMask * min(strength, 2.8) * 0.48 + shadowMask * 0.18;
+            float3 vivid = max(lerp(gray, sharpHdr, satBoost), 0.0);
+            float3 penTint = lerp(float3(1.0), sty.penumbra_color_range.rgb, saturate(penMask * strength * 0.38));
+            float3 shdTint = lerp(float3(1.0), sty.shadow_tint_sky.rgb, saturate(shadowMask * min(strength, 2.2) * 0.44));
+            float shadowDeepen = lerp(1.0, 0.72, shadowMask * saturate(strength * 0.45));
+            sharpHdr = vivid * penTint * shdTint * shadowDeepen;
+        }
     }
 
     // Post-TAA 6-Level Dual-Kawase HDR Bloom Pyramid + 64-Bin Log-Luminance Histogram Auto-Exposure!

@@ -98,6 +98,8 @@ pub struct DynamicFrameBuffers {
     pub world_surface_buf: GpuBuffer,
     /// Double-buffered data-driven `AtmosphereFrame` uniform buffer.
     pub atmosphere_buf: GpuBuffer,
+    /// Double-buffered 112-byte data-driven `GpuStylizedParams` uniform buffer.
+    pub stylized_buf: GpuBuffer,
     /// Feedback table of tile keys and sample counts.
     pub svt_feedback_buf: GpuBuffer,
     pub svt_feedback_readback_buf: GpuBuffer,
@@ -346,6 +348,17 @@ impl DynamicFrameBuffers {
                     MemoryLocation::CpuToGpu,
                 )?;
                 b.write_mapped(0, bytemuck::bytes_of(&AtmosphereFrame::default()))?;
+                b
+            },
+            stylized_buf: {
+                let mut b = buffer(
+                    MemoryClass::Frame,
+                    "StylizedParams",
+                    std::mem::size_of::<crate::GpuStylizedParams>() as u64,
+                    usage,
+                    MemoryLocation::CpuToGpu,
+                )?;
+                b.write_mapped(0, bytemuck::bytes_of(&crate::GpuStylizedParams::default()))?;
                 b
             },
             svt_feedback_buf: buffer(

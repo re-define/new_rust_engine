@@ -76,7 +76,7 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
     }
 
     bool triplanar=SHADING_BIN==SHADING_TERRAIN && (mat_flags&MAT_FLAG_TRIPLANAR_LAYERS)!=0;
-    bool palette=SHADING_BIN==SHADING_FOLIAGE && (mat_flags&MAT_FLAG_VERTEX_PALETTE)!=0;
+    bool palette=(SHADING_BIN==SHADING_FOLIAGE || SHADING_BIN==SHADING_TOON) && (mat_flags&MAT_FLAG_VERTEX_PALETTE)!=0;
     bool swatch=MODEL!=SHADING_PBR && (SHADING_BIN==SHADING_PBR || SHADING_BIN==SHADING_TOON)
         && (mat_flags&MAT_FLAG_UV_LUT)!=0 && mat.tex_slots.y!=0xffffffffu && !is_voxel_brick;
 #ifdef PROBE_FAST_MATERIAL
@@ -166,12 +166,34 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
         float3 secondary_c = mat.custom_vec0.rgb;
         float3 primary_c = albedo;
         float3 tip_c = lerp(primary_c * 1.20, mat.custom_vec1.rgb, saturate(mat.custom_vec0.w));
-        float3 col = (cls_v < 0.25) ? secondary_c : lerp(primary_c, tip_c, smoothstep(0.74, 0.98, cls_v));
-        float var_str = saturate(mat.custom_vec1.w);
-        float var_n = (1.0 - 0.5 * var_str) + var_str * vnoise2(abs_wp.xz * 0.045);
-        albedo = col * ao_v * var_n;
-        roughness = lerp(roughness, max(roughness * 0.65, 0.35), smoothstep(0.74, 0.98, cls_v));
-        metallic = 0.0;
+        if (SHADING_BIN == SHADING_TOON) {
+            // World-space painterly color blobs (`Lerp(primary, secondary, fbm(worldXZ))`) + sunlit tips
+            float var_str = saturate(mat.custom_vec1.w);
+            float patch_n = PROBE_FAST
+                ? vnoise2(abs_wp.xz * 0.055 + float2(4.2, 1.9))
+                : fbm2(abs_wp.xz * 0.055 + float2(4.2, 1.9));
+            float patch_w = smoothstep(0.24, 0.76, patch_n) * var_str;
+            float3 base_patch = lerp(primary_c, secondary_c, patch_w);
+            float3 col = lerp(base_patch, tip_c, smoothstep(0.45, 0.98, cls_v) * saturate(mat.custom_vec0.w));
+            albedo = col * ao_v;
+            float coat_cov = saturate(ws.coat_altitude.z * mat.emissive_and_coat.w);
+            if ((mat_flags & MAT_FLAG_TOP_COAT) != 0u && coat_cov > 0.001) {
+                float coat_n = vnoise2(abs_wp.xz * 0.14 + float2(abs_wp.y * 0.12, 0.0));
+                float top_coat = smoothstep(0.46, 0.74, wn.y + (coat_n - 0.5) * 0.24)
+                    * smoothstep(ws.ground_tint_prop_alt.w, ws.weather_and_globals.y, abs_wp.y)
+                    * coat_cov;
+                albedo = lerp(albedo, ws.coat_tint_rough.rgb, top_coat * 0.94);
+                roughness = lerp(roughness, ws.coat_tint_rough.w, top_coat * 0.94);
+            }
+            metallic = 0.0;
+        } else {
+            float3 col = (cls_v < 0.25) ? secondary_c : lerp(primary_c, tip_c, smoothstep(0.74, 0.98, cls_v));
+            float var_str = saturate(mat.custom_vec1.w);
+            float var_n = (1.0 - 0.5 * var_str) + var_str * vnoise2(abs_wp.xz * 0.045);
+            albedo = col * ao_v * var_n;
+            roughness = lerp(roughness, max(roughness * 0.65, 0.35), smoothstep(0.74, 0.98, cls_v));
+            metallic = 0.0;
+        }
     } else if (SHADING_BIN == SHADING_WATER) {
         // Unified data-driven water model: combines world-space multi-octave wave normals & UV-flow streaks
         float t = cam.camera_world_pos.w * mat.custom_vec1.x;
@@ -239,16 +261,29 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
                 albedo = lerp(albedo, ws.coat_tint_rough.rgb * 0.88, saturate(coat_w * 0.55));
                 roughness = lerp(roughness, ws.coat_tint_rough.w, saturate(coat_w * 0.55));
             }
-        } else if(SHADING_BIN==SHADING_PBR) {
+        } else if(SHADING_BIN==SHADING_PBR || SHADING_BIN==SHADING_TOON) {
             float coat_cov = saturate(ws.coat_altitude.z * mat.emissive_and_coat.w);
             if ((mat_flags & MAT_FLAG_TOP_COAT) != 0u && coat_cov > 0.001) {
-                float top_coat = smoothstep(0.64, 0.88, wn.y)
+                float coat_n = vnoise2(abs_wp.xz * 0.16 + float2(abs_wp.y * 0.18, 0.0));
+                float slope_lo = (SHADING_BIN == SHADING_TOON) ? 0.48 : 0.64;
+                float slope_hi = (SHADING_BIN == SHADING_TOON) ? 0.74 : 0.88;
+                float top_coat = smoothstep(slope_lo, slope_hi, wn.y + (coat_n - 0.5) * 0.20)
                     * smoothstep(ws.ground_tint_prop_alt.w, ws.weather_and_globals.y, abs_wp.y)
                     * coat_cov;
-                albedo = lerp(albedo, ws.coat_tint_rough.rgb * 0.94, top_coat * 0.72);
-                roughness = lerp(roughness, ws.coat_tint_rough.w, top_coat * 0.72);
+                float blend_w = (SHADING_BIN == SHADING_TOON) ? 0.92 : 0.72;
+                albedo = lerp(albedo, ws.coat_tint_rough.rgb * 0.96, top_coat * blend_w);
+                roughness = lerp(roughness, ws.coat_tint_rough.w, top_coat * blend_w);
             }
         }
+    }
+    // World-space displacement normal perturbation & recessed cavity tint (e.g. 3D carved snow footprints!)
+    if (!PROBE_FAST && (mat_flags & MAT_FLAG_WORLD_DISPLACEMENT) != 0u) {
+        float disp_depth;
+        float disp_ao;
+        applyWorldDisplacementDetail(vf.vt_table_bda, mat, abs_wp.xz, wn, disp_depth, disp_ao);
+        float trench = saturate(-disp_depth / max(mat.displacement.y * 0.48, 0.02));
+        float3 cavity_tint = lerp(float3(1.0), float3(0.66, 0.78, 1.12), trench * 0.85);
+        albedo *= cavity_tint * lerp(0.74, 1.0, disp_ao);
     }
     s.base = albedo;
     s.rough = roughness;

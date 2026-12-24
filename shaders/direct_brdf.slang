@@ -182,12 +182,19 @@ LightResponse evalBrdfAreaNorm(
 ) {
     float rawNdotL = dot(N, L_diff);
     if (shading == SHADING_TOON) {
-        float lit = smoothstep(0.02, 0.14, rawNdotL) * shadowVis;
-        float band = lerp(0.28, 1.0, lit);
+        // Soft painterly Ghibli / Cel BRDF: broad readable lit planes, soft terminator wrap,
+        // warm penumbra edge lift, clean roughness-driven highlights, and gentle sky grazing rim.
+        float ndlBand = smoothstep(-0.08, 0.24, rawNdotL);
+        float shdBand = smoothstep(0.10, 0.72, shadowVis);
+        float lit = ndlBand * shdBand;
+        float penumbraGlow = exp(-pow((rawNdotL - 0.06) / 0.18, 2.0)) * shdBand;
+        float band = lerp(0.18, 0.96, lit) + penumbraGlow * 0.08;
         float3 H = normalize(V + L_spec);
-        float spec = smoothstep(0.86, 0.94, dot(N, H)) * (1.0 - roughness) * 0.28 * shadowVis;
-        float rim = pow(saturate(1.0 - max(dot(N, V), 0.0)), 3.2) * 0.14;
-        return response(albedo*(band*0.52)*lightCol,(spec+rim)*lightCol);
+        float specThreshold = lerp(0.84, 0.96, roughness);
+        float spec = smoothstep(specThreshold - 0.05, specThreshold + 0.04, dot(N, H))
+                   * pow(saturate(1.0 - roughness), 1.4) * 0.32 * shdBand;
+        float rim = pow(saturate(1.0 - max(dot(N, V), 0.0)), 3.2) * (0.10 + 0.14 * lit);
+        return response(albedo * (band * (1.0 / 3.14159265)) * lightCol, (spec + rim) * lightCol * 0.28);
     }
     if (shading == SHADING_FOLIAGE) {
         // Triangles are the narrow-distribution limit of the same leaf BRDF.

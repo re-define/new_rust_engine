@@ -55,7 +55,15 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
         local_pos += local_nrm * wave;
     }
 
-    float4 world4 = mul(instModelRel(inst, cam), float4(local_pos, 1.0));
+    // Generic world-space XZ heightmap vertex displacement (e.g. carved winter snow footprints & rims!)
+    float4x4 model_rel = instModelRel(inst, cam);
+    if ((mat.extra_slots.w & MAT_FLAG_WORLD_DISPLACEMENT) != 0u) {
+        float3 abs_wp = mul(model_rel, float4(local_pos, 1.0)).xyz + cam.camera_world_pos.xyz;
+        float dh = sampleWorldDisplacementHeight(pc.vt_table_bda, mat, abs_wp.xz);
+        local_pos += local_nrm * dh;
+    }
+
+    float4 world4 = mul(model_rel, float4(local_pos, 1.0));
     VsOut o;
     o.clip_pos = mul(cam.view_proj, world4);
     o.uv = v.uv;

@@ -1,9 +1,9 @@
 # 场景包架构、双旗舰场景对比与实测基准（Scene Packages & Benchmarks）
 
-> **覆盖层级**：[`engine-runtime`](./modules/engine-runtime.md)（`SceneRegistry` / `ScenePackage` / `SceneBuilder`）$\to$ [`scene-afterlight`](./modules/scene-afterlight.md)（Port Meridian）& [`scene-kovir`](./modules/scene-kovir.md)（Valdrest Fjord）$\to$ [`citadel-studio`](./modules/citadel-studio.md)（顶层装配根）  
-> **关联专题**：[渲染管线全景](./rendering.md) · [连续 LOD（CLOD）](./clod.md) · [GPU 显存与瞬态别名](./gpu-memory.md) · [运维与诊断手册](./operations.md)
+> **覆盖层级**：[`engine-runtime`](./modules/engine-runtime.md)（`SceneRegistry` / `ScenePackage` / `SceneBuilder`）$\to$ [`scene-afterlight`](./modules/scene-afterlight.md)（Port Meridian）& [`scene-kovir`](./modules/scene-kovir.md)（Valdrest Fjord）& [`scene-meadow`](./modules/scene-meadow.md)（Stylized Diving Bell Meadow）$\to$ [`citadel-studio`](./modules/citadel-studio.md)（顶层装配根）  
+> **关联专题**：[渲染管线全景](./rendering.md) · [风格化渲染管线与潜水钟草甸手册](./stylized-meadow.md) · [连续 LOD（CLOD）](./clod.md) · [GPU 显存与瞬态别名](./gpu-memory.md) · [运维与诊断手册](./operations.md)
 
-`NewRustEngine` 将场景内容完全解耦为独立的 `scene-*` 插件包：底层全部 `engine-*` 与 `render-*` crate 对任何具体场景**零感知、零依赖**，仅在顶层应用 [`apps/citadel-studio/src/packages.rs`](../apps/citadel-studio/src/packages.rs) 中向 `SceneRegistry<SceneClock>` 注册可用场景包。当前工作区内置两座定位互补的旗舰级验证场景——极端城市高密度多灯压测场 **`scene-afterlight`（Port Meridian）** 与自然生态双骨架开放峡湾展示场 **`scene-kovir`（Valdrest Fjord）**。
+`NewRustEngine` 将场景内容完全解耦为独立的 `scene-*` 插件包：底层全部 `engine-*` 与 `render-*` crate 对任何具体场景**零感知、零依赖**，仅在顶层应用 [`apps/citadel-studio/src/packages.rs`](../apps/citadel-studio/src/packages.rs) 中向 `SceneRegistry<SceneClock>` 注册可用场景包。当前工作区内置三座定位互补的验证场景——极端城市高密度多灯压测场 **`scene-afterlight`（Port Meridian）**、自然生态双骨架开放峡湾展示场 **`scene-kovir`（Valdrest Fjord）**，以及全流程风格化四季与交互场景 **`scene-meadow`（Stylized Diving Bell Meadow）**。
 
 ---
 
@@ -76,6 +76,12 @@ $$
 
 3. **黄金比例低差异人群相位分布**：以 $\varphi^{-1} \approx 0.61803398875$ 打散所有 NPC 初始位置与步速（Afterlight $v_i \in [0.89, 1.21]\text{ m/s}$，Kovir $v_i \in [1.05, 1.43]\text{ m/s}$），彻底消除人群同步踏步。
 
+### 2.1 新增风格化全流程场景：`scene-meadow`（Stylized Diving Bell Meadow）
+
+- **仓库路径与手册**：[`scenes/meadow/`](../scenes/meadow/) · [模块手册](./modules/scene-meadow.md) · [**全技术专题手册**](./stylized-meadow.md)
+- **定位与验证特性**：全程序化吉卜力绘本风倾斜潜水钟草甸；驱动通用引擎扩展 `GpuStylizedParams`、`SHADING_TOON` 软明暗 BRDF、后处理高饱和半影 `M_PP_SaturatedPenumbra`、7 塔 SDF + `CA_Ramp` 积云天空、世界空间 FBM 草地融合、统一球顶法线与三级渐进落叶、760 簇草地实时压倒、`MaterialFlags::WORLD_DISPLACEMENT` + `192×192` 聚焦地形 + `128×128` 冬季 3D 雪地足迹位移贴图，以及 4 套 UE6 Niagara GPU 天气粒子。
+- **RTX 5070 实测（1280×720 · 18 s 三季实录）**：平均 **GT `0.35 ms` / RT `3.19 ms` / RHI `4.24 ms`（≈ 235 FPS）**、`Avg dLuma = 0.180/255`、`--validate-resources` **`faults: 0`**。
+
 ---
 
 ## 3. RTX 5070 真机基准与遥测对比（1280×720）
@@ -114,4 +120,9 @@ cargo run --release -p citadel-studio -- --scene scenes/kovir --flicker-audit ta
 # 5. 运行 scene-afterlight 单元测试与 CI 依赖边界守卫
 cargo test -p scene-afterlight --offline --locked
 cargo test -p engine-runtime --test module_boundaries --offline --locked
+
+# 6. 运行风格化四季交互场景（交互 / 资源校验 / 18 秒三季录屏）
+cargo run --release -p citadel-studio -- --scene meadow
+cargo run --release -p citadel-studio -- --scene meadow --validate-resources
+cargo run --release -p citadel-studio -- --scene meadow --record-video captures/stylized_meadow_showcase.mp4 --fps 30 --seconds 18
 ```

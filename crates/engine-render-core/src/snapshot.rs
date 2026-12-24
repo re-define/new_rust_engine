@@ -33,7 +33,7 @@ pub use crate::layout::draw_flags::{
 
 mod atmosphere;
 pub(crate) use atmosphere::AtmosphereFrame;
-pub use atmosphere::GpuAtmosphereParams;
+pub use atmosphere::{GpuAtmosphereParams, GpuStylizedParams};
 
 /// Minimum world bounding radius for Far Shadow Cascade casters (consistent across CPU & GPU!).
 pub const FAR_SHADOW_MIN_RADIUS_M: f32 = 5.0;

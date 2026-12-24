@@ -429,3 +429,60 @@ float coverage(GpuCamera cam, uint64_t textures, GpuMaterial m, float2 uv,float2
     if (m.visibility_offset!=0) runMaterial(m.program+16*m.visibility_offset,m.parameter,inputs);
     return saturate(inputs.coverage);
 }
+
+// Generic world-space XZ vertex displacement map lookup (`MAT_FLAG_WORLD_DISPLACEMENT`).
+// Reads linear UNORM direct-bindless heightmap in `mat.extra_slots.x` (`detail_tex_a`):
+// `R = 0.5` neutral, `< 0.5` carved depression (e.g. snow footprints), `> 0.5` pushed-up snow rim.
+float sampleWorldDisplacementHeight(uint64_t vt_table_bda, GpuMaterial mat, float2 world_xz) {
+    if (vt_table_bda == 0 || (mat.extra_slots.w & MAT_FLAG_WORLD_DISPLACEMENT) == 0u) return 0.0;
+    uint slot = mat.extra_slots.x;
+    float amp = mat.displacement.y;
+    if (slot == 0xFFFFFFFFu || amp <= 1e-5) return 0.0;
+    float2 duv = (world_xz - mat.parameter.xy) * mat.parameter.zw;
+    if (any(duv <= 0.005) || any(duv >= 0.995)) return 0.0;
+    GpuVtDescriptor d = ((GpuVtDescriptor*)vt_table_bda)[slot];
+    if ((d.flags & VT_FLAG_RESIDENT) == 0u || (d.flags & VT_FLAG_TILED_SVT) != 0u) return 0.0;
+    float edge = smoothstep(0.005, 0.04, duv.x) * smoothstep(0.995, 0.96, duv.x)
+               * smoothstep(0.005, 0.04, duv.y) * smoothstep(0.995, 0.96, duv.y);
+    float h = gTextures[d.physical_slot].SampleLevel(gSamplers[3], duv, 0).r;
+    return (h - 0.5) * 2.0 * amp * edge;
+}
+
+// Full-resolution finite-difference normal perturbation & cavity AO from world displacement map!
+void applyWorldDisplacementDetail(
+    uint64_t vt_table_bda,
+    GpuMaterial mat,
+    float2 world_xz,
+    inout float3 wn,
+    out float out_depth,
+    out float out_ao
+) {
+    out_depth = 0.0;
+    out_ao = 1.0;
+    if (vt_table_bda == 0 || (mat.extra_slots.w & MAT_FLAG_WORLD_DISPLACEMENT) == 0u) return;
+    uint slot = mat.extra_slots.x;
+    float amp = mat.displacement.y;
+    if (slot == 0xFFFFFFFFu || amp <= 1e-5) return;
+    float2 duv = (world_xz - mat.parameter.xy) * mat.parameter.zw;
+    if (any(duv <= 0.005) || any(duv >= 0.995)) return;
+    GpuVtDescriptor d = ((GpuVtDescriptor*)vt_table_bda)[slot];
+    if ((d.flags & VT_FLAG_RESIDENT) == 0u || (d.flags & VT_FLAG_TILED_SVT) != 0u) return;
+
+    float2 texel = 1.0 / max(float2(d.width, d.height), float2(1.0));
+    float4 c = gTextures[d.physical_slot].SampleLevel(gSamplers[3], duv, 0);
+    float hL = gTextures[d.physical_slot].SampleLevel(gSamplers[3], duv - float2(texel.x, 0.0), 0).r;
+    float hR = gTextures[d.physical_slot].SampleLevel(gSamplers[3], duv + float2(texel.x, 0.0), 0).r;
+    float hD = gTextures[d.physical_slot].SampleLevel(gSamplers[3], duv - float2(0.0, texel.y), 0).r;
+    float hU = gTextures[d.physical_slot].SampleLevel(gSamplers[3], duv + float2(0.0, texel.y), 0).r;
+
+    float edge = smoothstep(0.005, 0.04, duv.x) * smoothstep(0.995, 0.96, duv.x)
+               * smoothstep(0.005, 0.04, duv.y) * smoothstep(0.995, 0.96, duv.y);
+    float worldStepX = max(1.0 / max(mat.parameter.z * float(d.width), 1e-4), 0.02);
+    float worldStepZ = max(1.0 / max(mat.parameter.w * float(d.height), 1e-4), 0.02);
+    float dhdx = ((hR - hL) * amp * edge) / worldStepX;
+    float dhdz = ((hU - hD) * amp * edge) / worldStepZ;
+
+    wn = normalize(wn + float3(-dhdx * 1.45, 0.0, -dhdz * 1.45));
+    out_depth = (c.r - 0.5) * 2.0 * amp * edge;
+    out_ao = lerp(1.0, c.a, edge);
+}

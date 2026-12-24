@@ -22,6 +22,46 @@ pub struct GpuAtmosphereParams {
 }
 const _: () = assert!(std::mem::size_of::<GpuAtmosphereParams>() == 80);
 
+/// 112-byte scene-agnostic Stylized Rendering, Saturated Penumbra Post-Process
+/// (`M_PP_SaturatedPenumbra`), and Ramp-Driven Stylized Sky & Cloud parameter collection.
+/// Defaults to all-zero strengths (100% disabled, zero overhead on photoreal PBR scenes).
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[repr(C)]
+pub struct GpuStylizedParams {
+    /// x: penumbra_strength (0 = disabled, 0.8..2.8 typical),
+    /// y: penumbra_center (0.35),
+    /// z: penumbra_area_size (0.22),
+    /// w: penumbra_area_soft (0.60)
+    pub penumbra_params: [f32; 4],
+    /// rgb: penumbra terminator saturation/hue ramp color, w: light_range (0.4..1.6)
+    pub penumbra_color_range: [f32; 4],
+    /// rgb: cool stylized shadow tint, w: stylized_sky_strength (0 = physical, 1 = stylized)
+    pub shadow_tint_sky: [f32; 4],
+    /// rgb: stylized zenith sky color, w: stylized cumulus cloud coverage (0..1)
+    pub sky_zenith_cloud: [f32; 4],
+    /// rgb: stylized horizon sky & mist color, w: stylized horizon haze strength (0..1)
+    pub sky_horizon_haze: [f32; 4],
+    /// rgb: sunlit cloud ramp color (`CA_Ramp` high end), w: cumulus tower puffiness (0.4..1.5)
+    pub cloud_lit_params: [f32; 4],
+    /// rgb: backlit/cavity cloud ramp color (`CA_Ramp` low end), w: cloud horizontal drift
+    pub cloud_shadow_drift: [f32; 4],
+}
+const _: () = assert!(std::mem::size_of::<GpuStylizedParams>() == 112);
+
+impl Default for GpuStylizedParams {
+    fn default() -> Self {
+        Self {
+            penumbra_params: [0.0, 0.35, 0.22, 0.60],
+            penumbra_color_range: [1.0, 1.0, 1.0, 0.65],
+            shadow_tint_sky: [0.65, 0.78, 1.12, 0.0],
+            sky_zenith_cloud: [0.10, 0.32, 0.78, 0.0],
+            sky_horizon_haze: [0.65, 0.86, 0.96, 0.0],
+            cloud_lit_params: [1.0, 0.98, 0.94, 1.0],
+            cloud_shadow_drift: [0.30, 0.44, 0.68, 0.0],
+        }
+    }
+}
+
 impl Default for GpuAtmosphereParams {
     fn default() -> Self {
         Self {

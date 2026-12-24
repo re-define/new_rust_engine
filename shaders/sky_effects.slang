@@ -6,6 +6,7 @@ struct EffectsPush {
     uint64_t camera_bda;
     uint64_t vis64_bda;
     uint64_t atmosphere_bda;
+    uint64_t stylized_bda;
     uint resolved_lighting_slot;
     uint sky_view_slot;
     uint sky_aerial_slot;
@@ -73,6 +74,132 @@ float4 sampleAerialLutTrilinear(uint aerial_slot, float2 uv, float dist_km) {
     return lerp(a0, a1, f);
 }
 
+// Smooth 2D value noise & painterly cauliflower FBM for Ramp-shaded stylized Ghibli cumulus clouds.
+float styHash21(float2 p) {
+    p = frac(p * float2(127.1, 311.7));
+    p += dot(p, p + 34.12);
+    return frac(p.x * p.y);
+}
+float styNoise2(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = styHash21(i);
+    float b = styHash21(i + float2(1.0, 0.0));
+    float c = styHash21(i + float2(0.0, 1.0));
+    float d = styHash21(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+float styFbm(float2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    float2x2 rot = float2x2(0.80, -0.60, 0.60, 0.80);
+    [unroll] for (int i = 0; i < 4; ++i) {
+        v += a * styNoise2(p);
+        p = mul(rot, p) * 2.04 + float2(3.7, 7.1);
+        a *= 0.5;
+    }
+    return v;
+}
+
+// Sculptural towering cumulus cloud SDF field on horizon panorama coordinates `(az, elev)`.
+float evalCumulusDensity(float2 q, float coverage, float puffiness, float drift) {
+    // 7 sculptural multi-lobe cauliflower cloud towers positioned around the horizon
+    // (Hero tower at az ≈ +0.02 rises dramatically directly behind the Diving Bell!)
+    static const float4 kTowers[7] = {
+        float4( 0.02, 0.26, 0.28, 0.44), // Iconic hero cumulus tower behind Diving Bell
+        float4(-0.22, 0.16, 0.26, 0.26), // Left shoulder cumulus bank
+        float4( 0.34, 0.19, 0.30, 0.29), // Right mid cumulus bank
+        float4( 0.68, 0.16, 0.34, 0.26), // Far-right rolling clouds
+        float4(-0.56, 0.17, 0.32, 0.28), // Far-left rolling clouds
+        float4(-1.05, 0.18, 0.38, 0.30),
+        float4( 1.25, 0.17, 0.38, 0.26)
+    };
+    float d = -1.0;
+    float2 qp = q + float2(drift, 0.0);
+    [unroll] for (int i = 0; i < 7; ++i) {
+        float4 t = kTowers[i];
+        float da = atan2(sin(qp.x - t.x), cos(qp.x - t.x));
+        float rx = t.z * (0.76 + 0.46 * coverage);
+        float ry = t.w * puffiness * (0.68 + 0.50 * coverage);
+        float2 p = float2(da / max(rx, 0.05), (qp.y - t.y * puffiness) / max(ry, 0.05));
+        float lobeMain = 1.0 - length(p);
+        float lobeTop  = 1.0 - length((p - float2( 0.04, 0.56)) * float2(1.42, 1.32));
+        float lobeSideL = 1.0 - length((p - float2(-0.46,-0.16)) * float2(1.32, 1.48));
+        float lobeSideR = 1.0 - length((p - float2( 0.44,-0.14)) * float2(1.28, 1.44));
+        float tower = max(max(lobeMain, lobeTop), max(lobeSideL, lobeSideR));
+        d = max(d, tower);
+    }
+    // Crisp cauliflower billow perturbation (Houdini VDB-like sculpted edges!)
+    float billow = styFbm(float2(qp.x * 5.8, qp.y * 11.5));
+    float detail = styFbm(float2(qp.x * 15.0 + 4.1, qp.y * 28.0));
+    float cloud = d + (billow - 0.48) * 0.56 + (detail - 0.5) * 0.20;
+    cloud *= smoothstep(-0.005, 0.045, q.y);
+    return cloud - lerp(0.56, 0.04, saturate(coverage));
+}
+
+// Ramp-shaded Ghibli sky & towering cumulus clouds (`CA_Ramp`: directional N·L + cavity AO)
+float3 evalStylizedSky(GpuCamera cam, GpuStylizedParams sty, float3 viewDir) {
+    float elev = saturate(viewDir.y);
+    float3 zenith  = sty.sky_zenith_cloud.rgb;
+    float3 horizon = sty.sky_horizon_haze.rgb;
+    float3 midSky  = lerp(horizon, zenith, 0.56);
+
+    float tMid = pow(elev, 0.48);
+    float tTop = smoothstep(0.14, 0.72, elev);
+    float3 sky = lerp(horizon, midSky, saturate(tMid * 1.45));
+    sky = lerp(sky, zenith, tTop);
+
+    // Gentle sunlit atmospheric glow toward sun direction
+    float3 sunDir = normalize(cam.sun_dir_and_hour.xyz);
+    float sunDot = saturate(dot(viewDir, sunDir));
+    sky += sty.cloud_lit_params.rgb * (pow(sunDot, 12.0) * 0.08 + pow(sunDot, 128.0) * 0.25);
+
+    float cov = saturate(sty.sky_zenith_cloud.w);
+    if (cov > 0.01 && viewDir.y > -0.02) {
+        float az = atan2(viewDir.x, -viewDir.z);
+        float2 q = float2(az, viewDir.y);
+        float puff = max(sty.cloud_lit_params.w, 0.35);
+        float drift = sty.cloud_shadow_drift.w;
+
+        float dens = evalCumulusDensity(q, cov, puff, drift);
+        float alpha = smoothstep(0.0, 0.068, dens);
+
+        if (alpha > 1e-3) {
+            // Finite-difference gradient along sun azimuth & elevation -> analytic directional lighting!
+            float sunAz = atan2(sunDir.x, -sunDir.z);
+            float2 sun2 = normalize(float2(sin(sunAz - az), max(sunDir.y, 0.32)));
+            float eps = 0.020;
+            float densTowardSun = evalCumulusDensity(q + sun2 * eps, cov, puff, drift);
+            float densUp        = evalCumulusDensity(q + float2(0.0, eps), cov, puff, drift);
+            float dirLight = saturate(0.50 + (dens - densTowardSun) * 4.4 + (dens - densUp) * 1.8);
+
+            // Cavity / vertical AO channel (G channel darkening in cloud underbelly!)
+            float cavityAo = smoothstep(-0.01, 0.20, viewDir.y) * saturate(0.58 + dens * 0.58);
+            float rampU = saturate(dirLight * lerp(0.45, 1.0, cavityAo));
+            // Crisp painterly 3-stop CA_Ramp color lookup (cool slate shadow -> sky midtone -> crisp white!)
+            float3 colShadow = sty.cloud_shadow_drift.rgb;
+            float3 colLit    = sty.cloud_lit_params.rgb;
+            float3 colMid    = lerp(colShadow, colLit, 0.56);
+            float3 cloudCol  = (rampU < 0.50)
+                ? lerp(colShadow, colMid, smoothstep(0.16, 0.50, rampU))
+                : lerp(colMid, colLit, smoothstep(0.42, 0.80, rampU));
+            float rim = (1.0 - saturate(dens * 2.5)) * smoothstep(0.42, 0.88, rampU);
+            cloudCol += colLit * (rim * 0.16);
+
+            float horizFade = smoothstep(0.004, 0.065, viewDir.y);
+            sky = lerp(sky, cloudCol, alpha * horizFade);
+        }
+
+        // Delicate high-altitude stylized cirrus wisps
+        float wispElev = smoothstep(0.16, 0.42, viewDir.y) * (1.0 - smoothstep(0.65, 0.92, viewDir.y));
+        float wispN = styFbm(float2(az * 2.6 + drift * 1.4, viewDir.y * 8.5));
+        float wispMask = smoothstep(0.58, 0.80, wispN) * wispElev * saturate(0.28 + cov * 0.35) * 0.24;
+        sky = lerp(sky, lerp(sty.cloud_shadow_drift.rgb, sty.cloud_lit_params.rgb, 0.82), wispMask);
+    }
+    return sky;
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void cs_main(uint3 tid : SV_DispatchThreadID) {
@@ -81,6 +208,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     uint2 screen_sz = uint2(pc.width, pc.height);
     uint64_t v64 = ((uint64_t*)pc.vis64_bda)[tid.y * pc.width + tid.x];
     bool is_sky = (v64 == 0ull);
+    GpuStylizedParams sty = (pc.stylized_bda != 0) ? *(GpuStylizedParams*)pc.stylized_bda : (GpuStylizedParams)0;
+    float stySkyW = saturate(sty.shadow_tint_sky.w);
 
     if (is_sky) {
         float2 uv = (float2(tid.xy) + 0.5) / float2(screen_sz);
@@ -89,6 +218,10 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         float3 view_dir = normalize(far_w.xyz / max(abs(far_w.w), 1e-5));
         float pixelAngle = 2. / (float(pc.height) * abs(cam.proj[1][1]));
         float3 sky = sampleSkyViewPhysical(cam, pc.sky_view_slot, view_dir, pixelAngle);
+        if (stySkyW > 0.001) {
+            float3 stylizedSky = evalStylizedSky(cam, sty, view_dir);
+            sky = lerp(sky, stylizedSky, stySkyW);
+        }
         gStorageImages[pc.out_hdr_slot][tid.xy] = float4(clamp(sky, 0.0, 65504.0), 0.0);
         return;
     }
@@ -129,9 +262,11 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             if (range > haze_start) {
                 float end = band.y + band.z * aloft;
                 float3 view_dir = normalize(pos);
-                // Opaque distant geometry blends to physical sky-view LUT (never renders stars/sun disk over buildings).
-                float3 backdrop = sampleSkyViewDir(pc.sky_view_slot, view_dir);
-                float attenuation = smoothstep(haze_start, end, range);
+                // Opaque distant geometry blends to physical or stylized horizon mist seamlessly.
+                float3 backdrop = (stySkyW > 0.001)
+                    ? lerp(sampleSkyViewDir(pc.sky_view_slot, view_dir), sty.sky_horizon_haze.rgb, stySkyW)
+                    : sampleSkyViewDir(pc.sky_view_slot, view_dir);
+                float attenuation = smoothstep(haze_start, end, range) * (stySkyW > 0.001 ? saturate(sty.sky_horizon_haze.w) : 1.0);
                 lit = lerp(lit, backdrop, attenuation);
             }
         }
