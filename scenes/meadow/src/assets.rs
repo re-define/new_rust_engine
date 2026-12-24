@@ -1,21 +1,22 @@
 //! Procedural stylized 3D architecture, unified-normal foliage, meadow grass, and narrative props
 //! faithfully recreating the Diving Bell Meadow scene from `BV1FHCczFEpZ`.
 
+use crate::det_rand;
 use engine_assets::{MeshAsset, MeshFlags};
 use glam::{Quat, Vec3};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 #[derive(Default)]
-pub struct MeshAcc {
-    pub pos: Vec<[f32; 3]>,
-    pub nrm: Vec<[f32; 3]>,
-    pub uvs: Vec<[f32; 2]>,
-    pub idx: Vec<u32>,
+struct MeshAcc {
+    pos: Vec<[f32; 3]>,
+    nrm: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    idx: Vec<u32>,
 }
 
 impl MeshAcc {
     #[allow(clippy::too_many_arguments)]
-    pub fn push_tri(&mut self, a: Vec3, b: Vec3, c: Vec3, na: Vec3, nb: Vec3, nc: Vec3, uva: [f32; 2], uvb: [f32; 2], uvc: [f32; 2]) {
+    fn push_tri(&mut self, a: Vec3, b: Vec3, c: Vec3, na: Vec3, nb: Vec3, nc: Vec3, uva: [f32; 2], uvb: [f32; 2], uvc: [f32; 2]) {
         let base = self.pos.len() as u32;
         for ((p, n), uv) in [(a, na), (b, nb), (c, nc)].into_iter().zip([uva, uvb, uvc]) {
             self.pos.push(p.to_array());
@@ -25,7 +26,7 @@ impl MeshAcc {
         self.idx.extend_from_slice(&[base, base + 1, base + 2]);
     }
 
-    pub fn push_quad(&mut self, a: Vec3, b: Vec3, c: Vec3, d: Vec3, uv0: [f32; 2], uv1: [f32; 2]) {
+    fn push_quad(&mut self, a: Vec3, b: Vec3, c: Vec3, d: Vec3, uv0: [f32; 2], uv1: [f32; 2]) {
         let n = (b - a).cross(c - a).normalize_or(Vec3::Y);
         let base = self.pos.len() as u32;
         let coords = [
@@ -43,7 +44,7 @@ impl MeshAcc {
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
-    pub fn push_box(&mut self, min: Vec3, max: Vec3) {
+    fn push_box(&mut self, min: Vec3, max: Vec3) {
         let (x0, y0, z0) = (min.x, min.y, min.z);
         let (x1, y1, z1) = (max.x, max.y, max.z);
         let v = Vec3::new;
@@ -57,7 +58,7 @@ impl MeshAcc {
         self.push_quad(v(x0, y0, z0), v(x1, y0, z0), v(x1, y0, z1), v(x0, y0, z1), u0, u1);
     }
 
-    pub fn push_cylinder(&mut self, p0: Vec3, p1: Vec3, r0: f32, r1: f32, segs: u32) {
+    fn push_cylinder(&mut self, p0: Vec3, p1: Vec3, r0: f32, r1: f32, segs: u32) {
         let axis = p1 - p0;
         let len = axis.length();
         if len < 1e-5 {
@@ -90,7 +91,7 @@ impl MeshAcc {
         }
     }
 
-    pub fn push_sphere(&mut self, center: Vec3, radius: Vec3, rings: u32, segs: u32, uv_override: Option<[f32; 2]>) {
+    fn push_sphere(&mut self, center: Vec3, radius: Vec3, rings: u32, segs: u32) {
         let base = self.pos.len() as u32;
         for r in 0..=rings {
             let vr = r as f32 / rings as f32;
@@ -105,7 +106,7 @@ impl MeshAcc {
                 let n = (dir / radius.max(Vec3::splat(1e-4))).normalize_or(Vec3::Y);
                 self.pos.push(p.to_array());
                 self.nrm.push(n.to_array());
-                self.uvs.push(uv_override.unwrap_or([vs, 1.0 - vr]));
+                self.uvs.push([vs, 1.0 - vr]);
             }
         }
         let stride = segs + 1;
@@ -120,7 +121,7 @@ impl MeshAcc {
         }
     }
 
-    pub fn finish(self, name: &str) -> MeshAsset {
+    fn finish(self, name: &str) -> MeshAsset {
         let mut mesh = MeshAsset {
             name: name.into(),
             positions: self.pos,
@@ -137,12 +138,6 @@ impl MeshAcc {
         mesh.compute_bounds();
         mesh
     }
-}
-
-#[inline]
-fn det_rand(seed: &mut u32) -> f32 {
-    *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-    ((*seed >> 8) as f32) * (1.0 / 16_777_216.0)
 }
 
 // =============================================================================
@@ -310,16 +305,16 @@ pub fn build_diving_bell_hull_mesh() -> MeshAsset {
         let p_out = ph_center + (ph_right * a.cos() + ph_up * a.sin()) * (ph_rad - 0.04) + ph_n * 0.12;
         acc.push_cylinder(ph_center + ph_n * 0.14, p_out, 0.035, 0.035, 6);
     }
-    acc.push_sphere(ph_center + ph_n * 0.15, Vec3::splat(0.18), 6, 10, None);
+    acc.push_sphere(ph_center + ph_n * 0.15, Vec3::splat(0.18), 6, 10);
 
     acc.finish("Meadow_DivingBell_Hull")
 }
 
 /// Dark shadowed interior cavity & subtly reflective teal-slate porthole glass disk.
-pub fn build_diving_bell_glass_and_cavity_mesh() -> (MeshAsset, MeshAsset) {
+pub(crate) fn build_diving_bell_glass_and_cavity_mesh() -> (MeshAsset, MeshAsset) {
     // 1. Dark recessed interior sphere so the upper-left breach reads deep and hollow
     let mut cav = MeshAcc::default();
-    cav.push_sphere(Vec3::new(-0.35, 3.95, 0.15), Vec3::new(1.85, 1.55, 1.85), 10, 16, None);
+    cav.push_sphere(Vec3::new(-0.35, 3.95, 0.15), Vec3::new(1.85, 1.55, 1.85), 10, 16);
 
     // 2. Porthole circular glass pane behind the 8 radial spokes
     let mut glass = MeshAcc::default();
@@ -341,9 +336,9 @@ pub fn build_diving_bell_glass_and_cavity_mesh() -> (MeshAsset, MeshAsset) {
 }
 
 /// Secondary half-buried rusted hull hatch peeking out of the foreground-right hill!
-pub fn build_buried_hatch_mesh() -> MeshAsset {
+pub(crate) fn build_buried_hatch_mesh() -> MeshAsset {
     let mut acc = MeshAcc::default();
-    acc.push_sphere(Vec3::new(0.0, -0.35, 0.0), Vec3::new(2.25, 1.75, 2.25), 14, 24, None);
+    acc.push_sphere(Vec3::new(0.0, -0.35, 0.0), Vec3::new(2.25, 1.75, 2.25), 14, 24);
     // Heavy collar ring wrapping the buried dome
     for s in 0..24 {
         let a0 = (s as f32 / 24.0) * TAU;
@@ -408,7 +403,6 @@ fn push_unified_normal_leaf_cluster(
     acc: &mut MeshAcc,
     center: Vec3,
     dome_center: Vec3,
-    _dome_radius: f32,
     card_size: f32,
     rot: Quat,
 ) {
@@ -478,21 +472,16 @@ pub fn build_canopy_leaf_stages() -> [MeshAsset; 3] {
                 3..=5 => 1, // Mid-autumn drop
                 _ => 2,     // Early-autumn outer fullness
             };
-            push_unified_normal_leaf_cluster(&mut stages[stage_idx], pos, dome_c, dome_r, card_sz, rot);
+            push_unified_normal_leaf_cluster(&mut stages[stage_idx], pos, dome_c, card_sz, rot);
         }
     }
 
+    let [s0, s1, s2] = stages;
     [
-        stages[0].take_finish("Meadow_CanopyLeaves_Stage0"),
-        stages[1].take_finish("Meadow_CanopyLeaves_Stage1"),
-        stages[2].take_finish("Meadow_CanopyLeaves_Stage2"),
+        s0.finish("Meadow_CanopyLeaves_Stage0"),
+        s1.finish("Meadow_CanopyLeaves_Stage1"),
+        s2.finish("Meadow_CanopyLeaves_Stage2"),
     ]
-}
-
-impl MeshAcc {
-    fn take_finish(&mut self, name: &str) -> MeshAsset {
-        std::mem::take(self).finish(name)
-    }
 }
 
 /// Fluffy unified-normal stylized meadow bush (2 seasonal leaf stages + bare winter twigs).
@@ -533,7 +522,7 @@ pub fn build_stylized_bush_meshes() -> (MeshAsset, MeshAsset, MeshAsset) {
                 (det_rand(&mut seed) - 0.5) * 1.3,
             );
             let dst = if i % 2 == 0 { &mut stage0 } else { &mut stage1 };
-            push_unified_normal_leaf_cluster(dst, pos, c, r, card_sz, rot);
+            push_unified_normal_leaf_cluster(dst, pos, c, card_sz, rot);
         }
     }
 
@@ -709,9 +698,8 @@ pub fn build_fence_segment_meshes(width: f32, height: f32) -> (MeshAsset, MeshAs
 }
 
 /// Faceted angular stylized boulder / weathered concrete rubble cluster (takes snow caps cleanly!).
-pub fn build_stylized_boulder_mesh(seed_in: u32) -> MeshAsset {
+pub(crate) fn build_stylized_boulder_mesh(seed_in: u32) -> MeshAsset {
     let mut acc = MeshAcc::default();
-    let mut seed = seed_in;
     let rings = 6u32;
     let segs = 9u32;
     let mut grid = vec![Vec3::ZERO; ((rings + 1) * (segs + 1)) as usize];
@@ -736,7 +724,6 @@ pub fn build_stylized_boulder_mesh(seed_in: u32) -> MeshAsset {
             grid[(r * (segs + 1) + s) as usize] = p;
         }
     }
-    let _ = det_rand(&mut seed);
     let stride = segs + 1;
     for r in 0..rings {
         for s in 0..segs {
@@ -757,8 +744,8 @@ pub fn build_stylized_boulder_mesh(seed_in: u32) -> MeshAsset {
 pub fn build_winter_snowman_and_backpack_meshes() -> (MeshAsset, MeshAsset, MeshAsset) {
     // 1. Snowman body (two plump snowy spheres)
     let mut body = MeshAcc::default();
-    body.push_sphere(Vec3::new(0.0, 0.34, 0.0), Vec3::new(0.38, 0.34, 0.38), 10, 14, None);
-    body.push_sphere(Vec3::new(0.0, 0.84, 0.0), Vec3::new(0.25, 0.24, 0.25), 10, 14, None);
+    body.push_sphere(Vec3::new(0.0, 0.34, 0.0), Vec3::new(0.38, 0.34, 0.38), 10, 14);
+    body.push_sphere(Vec3::new(0.0, 0.84, 0.0), Vec3::new(0.25, 0.24, 0.25), 10, 14);
 
     // 2. Crimson scarf + carrot nose + twig arms
     let mut scarf = MeshAcc::default();

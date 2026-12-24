@@ -1,7 +1,7 @@
 //! Central UE5-style `SeasonController`, interactive `GroundTrailField` (grass flattening +
 //! winter snow footprints), Niagara seasonal weather VFX, and UAF runner behavior.
 
-use crate::terrain::terrain_height;
+use crate::{lerp3, terrain::terrain_height};
 use engine_assets::{AssetRegistry, GpuWorldSurfaceParams, MaterialAsset, TextureAsset};
 use engine_core::{AssetId, EntityId};
 use engine_mover::MoverInputCmd;
@@ -32,16 +32,6 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 #[inline]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t.clamp(0.0, 1.0)
-}
-
-#[inline]
-fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    let u = t.clamp(0.0, 1.0);
-    [
-        a[0] + (b[0] - a[0]) * u,
-        a[1] + (b[1] - a[1]) * u,
-        a[2] + (b[2] - a[2]) * u,
-    ]
 }
 
 /// Shared simulation clock aligning UAF runner choreography with `SeasonController` & camera track.
@@ -603,13 +593,12 @@ pub struct SeasonalMaterials {
     pub bush_base: MaterialAsset,
 }
 
-pub struct SeasonController {
+pub(crate) struct SeasonControllerDesc {
     pub clock: Arc<MeadowClock>,
     pub assets: Arc<AssetRegistry>,
     pub materials: SeasonalMaterials,
     pub snow_disp_tex_id: AssetId,
     pub runner_entity: EntityId,
-    pub sun_entity: EntityId,
     pub interactive_grass: Vec<InteractiveGrass>,
     pub canopy_stages: [SeasonalProp; 3],
     pub bush_stage0: Vec<SeasonalProp>,
@@ -621,6 +610,25 @@ pub struct SeasonController {
     pub vfx_leaves: VfxSystemId,
     pub vfx_snow: VfxSystemId,
     pub vfx_step_puff: VfxSystemId,
+}
+
+pub(crate) struct SeasonController {
+    clock: Arc<MeadowClock>,
+    assets: Arc<AssetRegistry>,
+    materials: SeasonalMaterials,
+    snow_disp_tex_id: AssetId,
+    runner_entity: EntityId,
+    interactive_grass: Vec<InteractiveGrass>,
+    canopy_stages: [SeasonalProp; 3],
+    bush_stage0: Vec<SeasonalProp>,
+    bush_stage1: Vec<SeasonalProp>,
+    wildflowers: Vec<SeasonalProp>,
+    garments: Vec<HangingGarment>,
+    winter_props: Vec<SeasonalProp>,
+    vfx_pollen: VfxSystemId,
+    vfx_leaves: VfxSystemId,
+    vfx_snow: VfxSystemId,
+    vfx_step_puff: VfxSystemId,
     trail: GroundTrailField,
     snow_disp: SnowDisplacementMap,
     last_time: f64,
@@ -629,44 +637,24 @@ pub struct SeasonController {
 }
 
 impl SeasonController {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        clock: Arc<MeadowClock>,
-        assets: Arc<AssetRegistry>,
-        materials: SeasonalMaterials,
-        snow_disp_tex_id: AssetId,
-        runner_entity: EntityId,
-        sun_entity: EntityId,
-        interactive_grass: Vec<InteractiveGrass>,
-        canopy_stages: [SeasonalProp; 3],
-        bush_stage0: Vec<SeasonalProp>,
-        bush_stage1: Vec<SeasonalProp>,
-        wildflowers: Vec<SeasonalProp>,
-        garments: Vec<HangingGarment>,
-        winter_props: Vec<SeasonalProp>,
-        vfx_pollen: VfxSystemId,
-        vfx_leaves: VfxSystemId,
-        vfx_snow: VfxSystemId,
-        vfx_step_puff: VfxSystemId,
-    ) -> Self {
+    pub(crate) fn new(desc: SeasonControllerDesc) -> Self {
         Self {
-            clock,
-            assets,
-            materials,
-            snow_disp_tex_id,
-            runner_entity,
-            sun_entity,
-            interactive_grass,
-            canopy_stages,
-            bush_stage0,
-            bush_stage1,
-            wildflowers,
-            garments,
-            winter_props,
-            vfx_pollen,
-            vfx_leaves,
-            vfx_snow,
-            vfx_step_puff,
+            clock: desc.clock,
+            assets: desc.assets,
+            materials: desc.materials,
+            snow_disp_tex_id: desc.snow_disp_tex_id,
+            runner_entity: desc.runner_entity,
+            interactive_grass: desc.interactive_grass,
+            canopy_stages: desc.canopy_stages,
+            bush_stage0: desc.bush_stage0,
+            bush_stage1: desc.bush_stage1,
+            wildflowers: desc.wildflowers,
+            garments: desc.garments,
+            winter_props: desc.winter_props,
+            vfx_pollen: desc.vfx_pollen,
+            vfx_leaves: desc.vfx_leaves,
+            vfx_snow: desc.vfx_snow,
+            vfx_step_puff: desc.vfx_step_puff,
             trail: GroundTrailField::default(),
             snow_disp: SnowDisplacementMap::new(),
             last_time: -1.0,
@@ -965,7 +953,6 @@ impl SeasonController {
                 });
             }
         }
-        let _ = self.sun_entity;
     }
 }
 

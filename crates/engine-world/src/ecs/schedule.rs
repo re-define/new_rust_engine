@@ -225,7 +225,6 @@ impl Schedule {
                     deps.add(j, i);
                 }
             }
-            let _ = n.phase;
         }
         let explicit_order = deps.order().map_err(|cycle| {
             let path = cycle

@@ -274,7 +274,7 @@ impl TransientTargetPool {
                 heap_alloc_id: heap.allocation_id(),
                 byte_start: p.byte_start,
             };
-            let item = if let Some(mut cached) = self.cache.acquire(&key, epoch) {
+            let item = if let Some(mut cached) = self.cache.acquire(&key) {
                 cached.name = desc.name;
                 cached.region = p.as_rdg_region();
                 cached
@@ -672,7 +672,7 @@ impl TransientBufferPool {
                 heap_alloc_id: heap.allocation_id(),
                 byte_start: p.byte_start,
             };
-            let buf = if let Some(cached) = self.cache.acquire(&key, epoch) {
+            let buf = if let Some(cached) = self.cache.acquire(&key) {
                 cached
             } else {
                 unbound[idx]

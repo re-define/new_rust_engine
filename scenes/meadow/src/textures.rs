@@ -3,8 +3,9 @@
 //! - Weathered yellow triangle warning sign (`!`)
 //! - Weathered circular red no-pedestrians sign
 //! - Alpha-cutout diamond chain-link wire mesh fence
-//! - Soft winter snow footprint rim/shadow decal
+//! - Nine-petal organic scalloped SDF foliage cluster cutout (`Meadow_LeafCluster_SDF`)
 
+use crate::lerp3;
 use engine_assets::TextureAsset;
 
 #[inline]
@@ -44,16 +45,6 @@ fn fbm(mut x: f32, mut y: f32) -> f32 {
 #[inline]
 fn to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-}
-
-#[inline]
-fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    let u = t.clamp(0.0, 1.0);
-    [
-        a[0] + (b[0] - a[0]) * u,
-        a[1] + (b[1] - a[1]) * u,
-        a[2] + (b[2] - a[2]) * u,
-    ]
 }
 
 /// Painterly Substance-Designer-inspired weathered rust metal hull texture (512×512).

@@ -107,7 +107,6 @@ SpriteVertOut vs_sprite(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 
     float3 camRight = float3(cam.view[0][0], cam.view[0][1], cam.view[0][2]);
     float3 camUp    = float3(cam.view[1][0], cam.view[1][1], cam.view[1][2]);
-    float3 camFwd   = float3(-cam.view[2][0], -cam.view[2][1], -cam.view[2][2]);
 
     float3 rightAxis = camRight;
     float3 upAxis    = camUp;

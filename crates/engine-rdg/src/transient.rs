@@ -498,11 +498,10 @@ impl<K: Eq + Hash, V> PlacedResourceCache<K, V> {
         }
     }
 
-    /// Acquire a cached placed resource matching `key`, updating its last-used epoch.
-    pub fn acquire(&mut self, key: &K, epoch: u64) -> Option<V> {
+    /// Acquire a cached placed resource matching `key`.
+    pub fn acquire(&mut self, key: &K) -> Option<V> {
         if let Some((val, _)) = self.entries.remove(key) {
             self.hits += 1;
-            let _ = epoch;
             Some(val)
         } else {
             self.misses += 1;
@@ -740,10 +739,10 @@ mod tests {
     #[test]
     fn placed_resource_cache_reuses_and_gcs_after_latency() {
         let mut cache = PlacedResourceCache::<u32, &'static str>::new(4, 16);
-        assert_eq!(cache.acquire(&1, 1), None);
+        assert_eq!(cache.acquire(&1), None);
         assert_eq!(cache.misses, 1);
         cache.release(1, "img_a", 1);
-        assert_eq!(cache.acquire(&1, 2), Some("img_a"));
+        assert_eq!(cache.acquire(&1), Some("img_a"));
         assert_eq!(cache.hits, 1);
         cache.release(1, "img_a", 2);
         assert!(cache.collect_garbage(18).is_empty());

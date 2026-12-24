@@ -31,7 +31,7 @@ use engine_world::{
 use glam::{DVec3, Mat4, Quat, Vec3};
 use season::{
     HangingGarment, InteractiveGrass, MeadowClock, MeadowRunnerBehavior, SeasonController,
-    SeasonalMaterials, SeasonalProp,
+    SeasonControllerDesc, SeasonalMaterials, SeasonalProp,
 };
 use std::{f32::consts::TAU, path::Path, sync::Arc};
 use terrain::{build_meadow_terrain_mesh, terrain_height, terrain_normal};
@@ -41,9 +41,19 @@ pub fn register(registry: &mut SceneRegistry<SceneClock>) -> Result<()> {
 }
 
 #[inline]
-fn det_rand(seed: &mut u32) -> f32 {
+pub(crate) fn det_rand(seed: &mut u32) -> f32 {
     *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
     ((*seed >> 8) as f32) * (1.0 / 16_777_216.0)
+}
+
+#[inline]
+pub(crate) fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let u = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * u,
+        a[1] + (b[1] - a[1]) * u,
+        a[2] + (b[2] - a[2]) * u,
+    ]
 }
 
 fn sample_meadow_sky(hour: f32) -> CelestialFrame {
@@ -274,7 +284,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
 
     // 2. Dramatic 3/4 upper-left raking directional sunlight casting crisp rich cool shadows!
     let sun_dir = Vec3::new(-0.78, 0.46, 0.42).normalize();
-    let sun_entity = builder.world().spawn(EntitySpawnDesc {
+    builder.world().spawn(EntitySpawnDesc {
         name: "MeadowSun".into(),
         tags: T::PERSISTENT | T::LIGHT | T::LIGHT_INFINITE,
         rotation: LightComponent::aiming_rotation(-sun_dir),
@@ -905,10 +915,10 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     builder.world().insert_resource(vfx);
 
     // 14. Install Central `SeasonController` ECS System (`Phase::LateTransform`)
-    let mut controller = SeasonController::new(
+    let mut controller = SeasonController::new(SeasonControllerDesc {
         clock,
         assets,
-        SeasonalMaterials {
+        materials: SeasonalMaterials {
             terrain_id: terrain_mat.id,
             terrain_base,
             grass_id: grass_mat.id,
@@ -918,9 +928,8 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
             bush_id: bush_mat.id,
             bush_base,
         },
-        snow_disp_tex.id,
-        runner_ent,
-        sun_entity,
+        snow_disp_tex_id: snow_disp_tex.id,
+        runner_entity: runner_ent,
         interactive_grass,
         canopy_stages,
         bush_stage0,
@@ -932,7 +941,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         vfx_leaves,
         vfx_snow,
         vfx_step_puff,
-    );
+    });
     let sys_id = builder.systems().add(move |world, ctx, _cmds| {
         controller.tick(world, ctx.time.game_end_s, ctx.dt());
     });
