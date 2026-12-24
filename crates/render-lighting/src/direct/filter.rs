@@ -108,7 +108,10 @@ impl RenderSystem for DirectFilter {
                 images.push(Image::all(bb.motion_vectors, Access::ShaderSampledRead));
                 buffers.extend([
                     (rdg.track_buffer(frame.world_light_grid.handle), Read),
-                    (rdg.track_buffer(frame.feedback_buf.handle), Both),
+                    (
+                        rdg.track_buffer(frame.feedback_buf.handle),
+                        Buffer::ComputeAtomicOverlap,
+                    ),
                     (samples.id, Read),
                 ]);
                 history.declare(rdg, &mut buffers);

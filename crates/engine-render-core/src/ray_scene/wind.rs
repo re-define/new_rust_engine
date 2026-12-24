@@ -330,7 +330,7 @@ impl WindSlotBatch {
         let groups = total_verts.div_ceil(128);
         rdg.add_system(
             "MegaGeometryWindVertices",
-            RdgQueue::Graphics,
+            RdgQueue::AsyncCompute,
             vec![],
             vec![(out, RdgBufferUsage::ComputeStorageWrite)],
             GpuCommand::compute(
@@ -345,7 +345,7 @@ impl WindSlotBatch {
         let [inst_cmd, blas_cmd] = self.instances.commands(scratch, active_poses);
         rdg.add_system(
             "MegaGeometryInstantiateWindCLAS",
-            RdgQueue::Graphics,
+            RdgQueue::AsyncCompute,
             vec![],
             vec![(out, RdgBufferUsage::AccelerationInput)],
             GpuCommand::acceleration(inst_cmd),
@@ -353,7 +353,7 @@ impl WindSlotBatch {
         );
         rdg.add_system(
             "MegaGeometryBuildWindBLAS",
-            RdgQueue::Graphics,
+            RdgQueue::AsyncCompute,
             vec![],
             vec![],
             GpuCommand::acceleration(blas_cmd),
@@ -438,7 +438,7 @@ impl Pool {
                     SharedWindAsset::compile(device, slot_resources, scratch_pool, mesh, &tpl)?;
                 graph.add_system(
                     "MegaGeometryCompileWindTemplates",
-                    RdgQueue::Graphics,
+                    RdgQueue::AsyncCompute,
                     vec![],
                     vec![],
                     GpuCommand::acceleration(compile_cmd),

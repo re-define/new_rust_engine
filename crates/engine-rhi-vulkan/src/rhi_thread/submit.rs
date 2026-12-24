@@ -440,9 +440,16 @@ pub(super) fn rhi_thread_loop(
                         let mut wait_infos = Vec::new();
                         let starts_frame = b_idx == first_gfx_idx
                             || ((is_async || is_transfer) && batch.wait_batches.is_empty());
+                        let async_stages = vk::PipelineStageFlags2::COMPUTE_SHADER
+                            | vk::PipelineStageFlags2::TRANSFER
+                            | if device.rt_khr.is_some() {
+                                vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+                            } else {
+                                vk::PipelineStageFlags2::NONE
+                            };
                         if starts_frame {
                             let start_stage = if is_async {
-                                vk::PipelineStageFlags2::COMPUTE_SHADER
+                                async_stages
                             } else if is_transfer {
                                 vk::PipelineStageFlags2::ALL_TRANSFER
                             } else {
@@ -498,7 +505,7 @@ pub(super) fn rhi_thread_loop(
                                     .stage_mask(if profile.enabled() {
                                         vk::PipelineStageFlags2::ALL_COMMANDS
                                     } else {
-                                        vk::PipelineStageFlags2::COMPUTE_SHADER
+                                        async_stages
                                     }),
                             );
                             batch_signals[b_idx] = Some((device.compute_timeline, c_val));

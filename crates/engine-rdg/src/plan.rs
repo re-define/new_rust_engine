@@ -77,26 +77,46 @@ impl Slots {
 
 /// Range-aware buffer hazard history so disjoint byte-ranges `[0..A)` and `[A..B)`
 /// never create false WAW/WAR edges while still tracking exact RAW/WAW/WAR on overlaps.
+/// Commutative `ComputeAtomicOverlap` writers overlap freely with each other and synchronize
+/// against non-overlap readers/writers before and after.
 #[derive(Default)]
 struct RangedBufferHistory {
     whole: AccessHistory,
     has_partial: bool,
-    /// `(pass_idx, range, is_write)` used only when a buffer sees partial byte-range accesses.
+    has_atomic_overlap: bool,
+    /// `(pass_idx, range)` used when a buffer sees partial byte-range or atomic-overlap accesses.
     records: Vec<(usize, RdgBufferRange)>,
 }
 
 impl RangedBufferHistory {
     fn access(&mut self, deps: &mut Dependencies, pass: usize, range: RdgBufferRange) {
+        let is_atomic_overlap = matches!(
+            range.usage,
+            RdgBufferUsage::ComputeAtomicOverlap | RdgBufferUsage::GraphicsAtomicOverlap
+        );
         let is_write = range.usage.is_write();
-        if !self.has_partial && range.is_whole() {
+        if !self.has_partial && !self.has_atomic_overlap && !is_atomic_overlap && range.is_whole() {
             self.whole.access(deps, pass, is_write);
             self.records.push((pass, range));
             return;
         }
-        self.has_partial = true;
+        if !range.is_whole() {
+            self.has_partial = true;
+        }
+        if is_atomic_overlap {
+            self.has_atomic_overlap = true;
+        }
         // Pairwise check against prior overlapping accesses on this buffer (bounded per-frame list).
         for &(prev_pass, prev) in &self.records {
             if prev_pass == pass || !prev.overlaps(range) {
+                continue;
+            }
+            let prev_atomic = matches!(
+                prev.usage,
+                RdgBufferUsage::ComputeAtomicOverlap | RdgBufferUsage::GraphicsAtomicOverlap
+            );
+            if prev_atomic && is_atomic_overlap {
+                // Commutative device-scope atomics (e.g. feedback counters) do not serialize each other.
                 continue;
             }
             if prev.usage.is_write() || is_write {

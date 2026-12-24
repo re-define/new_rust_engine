@@ -770,7 +770,7 @@ impl PersistentRayPool {
             };
             rdg.add_system(
                 "RayScenePatchPass",
-                RdgQueue::Graphics,
+                RdgQueue::AsyncCompute,
                 vec![],
                 vec![
                     (patch_id, RdgBufferUsage::ComputeStorageRead),
@@ -807,7 +807,7 @@ impl PersistentRayPool {
             };
             rdg.add_system(
                 "RaySceneClearPass",
-                RdgQueue::Graphics,
+                RdgQueue::AsyncCompute,
                 vec![],
                 vec![
                     (clear_id, RdgBufferUsage::ComputeStorageRead),
@@ -849,7 +849,7 @@ impl PersistentRayPool {
             let src_id = rdg.track_buffer(buf.handle);
             rdg.copy_buffer_range(
                 "RaySceneMotionUpload",
-                RdgQueue::Graphics,
+                RdgQueue::AsyncCompute,
                 src_id,
                 0,
                 bindings_id,
@@ -873,7 +873,7 @@ impl PersistentRayPool {
         };
         rdg.add_system(
             "RaySceneCompactPass",
-            RdgQueue::Graphics,
+            RdgQueue::AsyncCompute,
             vec![],
             vec![
                 (tlas_id, RdgBufferUsage::ComputeStorageRead),

@@ -621,7 +621,14 @@ impl RayScene {
                 .into_iter()
                 .zip(builds)
                 {
-                    rdg.add_image_system(name, vec![], GpuCommand::acceleration(build), true);
+                    rdg.add_system(
+                        name,
+                        RdgQueue::AsyncCompute,
+                        vec![],
+                        vec![],
+                        GpuCommand::acceleration(build),
+                        true,
+                    );
                 }
                 println!(
                     "[MegaGeometry] {} meshes, {} BLAS, {} templates, {} triangles",
@@ -800,7 +807,7 @@ impl RayScene {
         let compact_id = rdg.track_buffer(prepared_gpu.compact_tlas_handle);
         rdg.add_system(
             "MegaGeometryBuildTLAS",
-            RdgQueue::Graphics,
+            RdgQueue::AsyncCompute,
             vec![],
             vec![(compact_id, RdgBufferUsage::AccelerationInput)],
             GpuCommand::acceleration(build),

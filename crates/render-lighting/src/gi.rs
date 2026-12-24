@@ -272,7 +272,10 @@ impl RenderSystem for Gi12 {
             self,
             Mark | Spawn | Schedule | Trace | Bounce | Scatter | Resolve
         ) {
-            buffers.push((rdg.track_buffer(fb.feedback_buf.handle), Both));
+            buffers.push((
+                rdg.track_buffer(fb.feedback_buf.handle),
+                Buffer::ComputeAtomicOverlap,
+            ));
             if ray_query {
                 env.secondary_reads(rdg, &mut buffers);
             } else {
@@ -399,7 +402,10 @@ impl RenderSystem for Gi12 {
                     let mut shade_bufs = vec![
                         (shade_jobs.id, Read),
                         (rays.id, Both),
-                        (rdg.track_buffer(fb.feedback_buf.handle), Both),
+                        (
+                            rdg.track_buffer(fb.feedback_buf.handle),
+                            Buffer::ComputeAtomicOverlap,
+                        ),
                     ];
                     env.secondary_reads(rdg, &mut shade_bufs);
                     let shade_pipe = if scene.rays.fixed_opaque_surfaces() {
@@ -484,7 +490,12 @@ impl RenderSystem for Gi12 {
             }
         };
         let cmd = size.command(pipeline, &pc, ray_query);
-        rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
+        let queue = if matches!(self, Place | Mark | Spawn | ProjectBrdf) {
+            RdgQueue::AsyncCompute
+        } else {
+            RdgQueue::Graphics
+        };
+        rdg.add_system(name, queue, images, buffers, cmd, false);
         Ok(())
     }
 }

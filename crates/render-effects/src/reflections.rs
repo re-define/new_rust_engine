@@ -235,7 +235,7 @@ impl RenderSystem for Reflections {
             if paths.is_some() || directional.is_some() {
                 trace_buffers.push((
                     rdg.track_buffer(frame.feedback_buf.handle),
-                    Buffer::ComputeStorageReadWrite,
+                    Buffer::ComputeAtomicOverlap,
                 ));
             }
             env.secondary_reads(rdg, &mut trace_buffers);
@@ -288,7 +288,7 @@ impl RenderSystem for Reflections {
                 shade_buffers.push((world_cache.id, Buffer::ComputeStorageRead));
                 shade_buffers.push((
                     rdg.track_buffer(frame.feedback_buf.handle),
-                    Buffer::ComputeStorageReadWrite,
+                    Buffer::ComputeAtomicOverlap,
                 ));
             }
             env.secondary_reads(rdg, &mut shade_buffers);

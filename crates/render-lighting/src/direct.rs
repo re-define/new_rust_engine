@@ -78,7 +78,7 @@ impl LightProposals {
         };
         let packets = env.transient_buffer_typed(rdg, packet_key, cells)?;
         let queue = env.transient_queue_bytes(rdg, queue_key, 16 + cells * 4)?;
-        queue.clear(rdg, "ResetMegaLightWork");
+        rdg.fill_buffer_on_queue("ResetMegaLightWork", RdgQueue::AsyncCompute, queue.id, 0);
         let tiles = u64::from(t.width.div_ceil(8)) * u64::from(t.height.div_ceil(8));
         let bytes = tiles * lighting_stride::VISIBILITY_TILE;
         let votes = env.transient_buffer_typed(
@@ -86,7 +86,7 @@ impl LightProposals {
             engine_render_core::buf::LIGHT_VISIBILITY_VOTES,
             tiles,
         )?;
-        votes.clear(rdg, "ResetLightVisibility");
+        rdg.fill_buffer_on_queue("ResetLightVisibility", RdgQueue::AsyncCompute, votes.id, 0);
         let hashes = env.compute_history_bytes(
             rdg,
             engine_render_core::HistorySignal::Direct,
@@ -181,10 +181,7 @@ impl RenderSystem for DirectLighting {
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         use DirectLighting::*;
-        use RdgBufferUsage::{
-            ComputeStorageRead as Read, ComputeStorageReadWrite as Both,
-            ComputeStorageWrite as Write,
-        };
+        use RdgBufferUsage::{ComputeStorageRead as Read, ComputeStorageWrite as Write};
         use RdgUsage::{ComputeStorageWrite, ShaderSampledRead};
         let scene = &env.gpu_scene;
         let t = &scene.targets;
@@ -197,7 +194,10 @@ impl RenderSystem for DirectLighting {
         let mut buffers = vec![
             (rdg.track_buffer(t.vis64_buf.handle), Read),
             (rdg.track_buffer(fb.lights_buf.handle), Read),
-            (rdg.track_buffer(fb.feedback_buf.handle), Both),
+            (
+                rdg.track_buffer(fb.feedback_buf.handle),
+                RdgBufferUsage::ComputeAtomicOverlap,
+            ),
         ];
         let mut images = vec![];
         let tlas = if matches!(self, Visibility) || (matches!(self, Shade) && !sampled) {
@@ -370,7 +370,12 @@ impl RenderSystem for DirectLighting {
             }
         };
         let command = size.command(pipeline, &pc, tlas != 0);
-        rdg.add_system(label, RdgQueue::Graphics, images, buffers, command, false);
+        let queue = if matches!(self, Generate | Visibility) {
+            RdgQueue::AsyncCompute
+        } else {
+            RdgQueue::Graphics
+        };
+        rdg.add_system(label, queue, images, buffers, command, false);
         Ok(())
     }
 }

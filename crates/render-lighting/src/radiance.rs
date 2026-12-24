@@ -308,7 +308,10 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
             buffers.push((data.id, Read));
         }
         if relocates || matches!(self, Rank | Compact | Trace) {
-            buffers.push((rdg.track_buffer(f.feedback_buf.handle), Both));
+            buffers.push((
+                rdg.track_buffer(f.feedback_buf.handle),
+                Buffer::ComputeAtomicOverlap,
+            ));
         }
         let slots = Groups([Resources::<IRRADIANCE>::VOLUME.cells.div_ceil(128), 1, 1]);
         let probes = DispatchSize::indirect(work.id);
@@ -422,7 +425,10 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                     (tiles.id, Read),
                     (scratch.id, Write),
                     (hits_queue.id, Both),
-                    (rdg.track_buffer(f.feedback_buf.handle), Both),
+                    (
+                        rdg.track_buffer(f.feedback_buf.handle),
+                        Buffer::ComputeAtomicOverlap,
+                    ),
                 ];
                 env.secondary_reads(rdg, &mut trace_bufs);
                 let (trace_name, trace_pipe) = if IRRADIANCE {
@@ -450,7 +456,10 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                     (hits_queue.id, Read),
                     (shade_queue.id, Both),
                     (scratch.id, Both),
-                    (rdg.track_buffer(f.feedback_buf.handle), Both),
+                    (
+                        rdg.track_buffer(f.feedback_buf.handle),
+                        Buffer::ComputeAtomicOverlap,
+                    ),
                     (rdg.track_buffer(sky.sky_sh_handle), Read),
                 ];
                 // Preserve exitance buffer read declared above.
@@ -483,7 +492,10 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                     (work.id, Read),
                     (shade_queue.id, Read),
                     (scratch.id, Both),
-                    (rdg.track_buffer(f.feedback_buf.handle), Both),
+                    (
+                        rdg.track_buffer(f.feedback_buf.handle),
+                        Buffer::ComputeAtomicOverlap,
+                    ),
                     (rdg.track_buffer(sky.sky_sh_handle), Read),
                 ];
                 env.secondary_reads(rdg, &mut shade_bufs);
@@ -524,7 +536,12 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
             }
         };
         let cmd = size.command(pipeline, &pc, matches!(self, Trace));
-        rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
+        let queue = if matches!(self, Begin | Mark | Rank | Budget | Compact | Guide | Tiles) {
+            RdgQueue::AsyncCompute
+        } else {
+            RdgQueue::Graphics
+        };
+        rdg.add_system(name, queue, images, buffers, cmd, false);
         Ok(())
     }
 }

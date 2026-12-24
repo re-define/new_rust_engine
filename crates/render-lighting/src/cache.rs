@@ -170,7 +170,10 @@ impl RenderSystem for LightingCache {
             buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
         }
         if matches!(self, Retire | Trace | Propagate | Publish) || (matches!(self, Direct) && ray) {
-            buffers.push((rdg.track_buffer(f.feedback_buf.handle), Both));
+            buffers.push((
+                rdg.track_buffer(f.feedback_buf.handle),
+                Access::ComputeAtomicOverlap,
+            ));
         }
         let count = push.paths * WC_BOUNCES;
         let hits = Groups(dispatch_64(count));

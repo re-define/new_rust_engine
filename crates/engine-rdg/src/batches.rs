@@ -122,11 +122,19 @@ fn place_multi_wave(
                 .unwrap_or(n);
         }
 
-        // Preserve declaration/topological order among candidates while grouping compatible waves.
+        // Sort candidates by `(earliest[i], latest[i], i)`.
+        // Since any DAG edge `p -> c` implies `earliest[p] <= earliest[c]`, `latest[p] <= latest[c]`,
+        // and `p < c`, this key is guaranteed to be a valid topological order while clustering
+        // early-fork passes (e.g. RayScene, Sky, LightGrid) together before mid-frame passes (e.g. GTAO).
+        candidates.sort_unstable_by_key(|&i| (earliest[i], latest[i], i));
+
         let mut waves: Vec<OffloadWave> = Vec::new();
         let mut changed = false;
-        let mut cur_fork = 0usize;
-        let mut cur_join = 0usize;
+        // Track monotonic (fork, join) independently per offload queue (`AsyncCompute` vs `Transfer`)
+        // so an early Transfer readback joining at frame-end never blocks mid-frame AsyncCompute waves!
+        let mut async_cur = (0usize, 0usize);
+        let mut xfer_cur = (0usize, 0usize);
+        let final_gfx = graphics.len().saturating_sub(1);
 
         for &i in &candidates {
             let q = offload_queue[i].unwrap();
@@ -136,7 +144,7 @@ fn place_multi_wave(
             // feedback readbacks with no downstream Graphics consumer) join at the final Graphics
             // batch so the frame's completion timeline guarantees readback visibility before retire.
             if raw_join == n && graphics.len() >= 2 {
-                raw_join = graphics.len() - 1;
+                raw_join = final_gfx;
             }
             if raw_join >= graphics.len() || raw_fork + 1 >= raw_join {
                 // No overlapping graphics work between producer and consumer -> keep on Graphics.
@@ -144,34 +152,41 @@ fn place_multi_wave(
                 changed = true;
                 continue;
             }
-            // Check if candidate can merge into the active wave on the SAME queue without
-            // collapsing the wave's overlap window (`merged_fork + 1 < merged_join`).
-            let prev_join = if waves.len() >= 2 {
-                waves[waves.len() - 2].join
-            } else {
-                0
+            let (cur_fork, cur_join) = match q {
+                RhiQueueKind::Transfer => &mut xfer_cur,
+                _ => &mut async_cur,
             };
-            if let Some(last) = waves.last_mut()
-                && last.queue == q
-            {
+            // Find the previous two waves on the SAME queue for merge/monotonicity checks.
+            let last_same_idx = waves.iter().rposition(|w| w.queue == q);
+            let prev_same_join = last_same_idx
+                .and_then(|idx| waves[..idx].iter().rposition(|w| w.queue == q))
+                .map_or(0, |idx| waves[idx].join);
+
+            if let Some(last_idx) = last_same_idx {
+                let last = &mut waves[last_idx];
                 let merged_fork = last.fork.max(raw_fork);
                 let merged_join = last.join.min(raw_join);
-                // Preserve strict monotonic join relative to earlier waves!
-                if merged_fork + 1 < merged_join && merged_join >= prev_join {
+                // Start a fresh AsyncCompute wave instead of delaying an earlier wave's fork
+                // past significant graphics work (but keep end-of-frame Transfer readbacks
+                // coalesced into one batch to avoid fragmenting mid-frame Graphics submissions).
+                let can_split = q == RhiQueueKind::AsyncCompute
+                    && raw_fork > last.fork
+                    && raw_fork.max(*cur_fork) + 1 < raw_join
+                    && raw_join >= *cur_join;
+                if !can_split && merged_fork + 1 < merged_join && merged_join >= prev_same_join {
                     last.fork = merged_fork;
                     last.join = merged_join;
                     last.members.push(i);
-                    cur_fork = cur_fork.max(last.fork);
-                    cur_join = cur_join.max(last.join);
+                    *cur_fork = (*cur_fork).max(last.fork);
+                    *cur_join = (*cur_join).max(last.join);
                     continue;
                 }
             }
-            // Start a new overlapping wave! Notice: `fork` only clamps to `cur_fork` (NOT `cur_join`),
-            // so Wave k can Fork while Wave k-1 is STILL running concurrently!
-            let mono_fork = raw_fork.max(cur_fork);
-            if mono_fork + 1 < raw_join && raw_join >= cur_join {
-                cur_fork = mono_fork;
-                cur_join = raw_join;
+            // Start a new overlapping wave on queue `q`.
+            let mono_fork = raw_fork.max(*cur_fork);
+            if mono_fork + 1 < raw_join && raw_join >= *cur_join {
+                *cur_fork = mono_fork;
+                *cur_join = raw_join;
                 waves.push(OffloadWave {
                     queue: q,
                     fork: mono_fork,
@@ -205,6 +220,7 @@ pub(super) fn schedule_batches(
                 {
                     Some(AsyncCompute)
                 }
+                GpuCommand::Acceleration(_) if debug.enable_compute_ray_query => Some(AsyncCompute),
                 GpuCommand::FillBuffer { .. } | GpuCommand::CopyBuffer { .. } => Some(AsyncCompute),
                 GpuCommand::Deferred(_) => Some(AsyncCompute),
                 _ => None,
@@ -324,6 +340,24 @@ pub(super) fn schedule_batches(
             } else {
                 StageFlags::COMPUTE_SHADER
             };
+            if w.queue == AsyncCompute
+                && off.pass_indices.iter().any(|&i| {
+                    matches!(
+                        systems[i].kind,
+                        GpuCommand::FillBuffer { .. } | GpuCommand::CopyBuffer { .. }
+                    )
+                })
+            {
+                wait_stage |= StageFlags::COPY;
+            }
+            if w.queue == AsyncCompute
+                && off
+                    .pass_indices
+                    .iter()
+                    .any(|&i| matches!(systems[i].kind, GpuCommand::Acceleration(_)))
+            {
+                wait_stage |= StageFlags::ACCELERATION_STRUCTURE_BUILD;
+            }
             if off.pass_indices.iter().any(|&i| {
                 matches!(
                     systems[i].kind,
@@ -424,6 +458,13 @@ fn handoff(
     }
 
     let mut stages = StageFlags::NONE;
+    if offload
+        .pass_indices
+        .iter()
+        .any(|&i| matches!(systems[i].kind, GpuCommand::Acceleration(_)))
+    {
+        stages |= StageFlags::COMPUTE_SHADER | StageFlags::ACCELERATION_STRUCTURE_BUILD;
+    }
     for &i in tail {
         for &a in &systems[i].image_accesses {
             if written_images.contains(&a.id)

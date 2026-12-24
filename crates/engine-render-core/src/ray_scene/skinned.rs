@@ -185,7 +185,7 @@ impl SkinnedBatch {
         let groups = self.vertex_count.div_ceil(128);
         rdg.add_system(
             "MegaGeometrySkinVertices",
-            RdgQueue::Graphics,
+            RdgQueue::AsyncCompute,
             vec![],
             vec![(out, RdgBufferUsage::ComputeStorageWrite)],
             GpuCommand::compute(
@@ -211,7 +211,7 @@ impl SkinnedBatch {
             };
             rdg.add_system(
                 name,
-                RdgQueue::Graphics,
+                RdgQueue::AsyncCompute,
                 vec![],
                 inputs,
                 GpuCommand::acceleration(self.commands[i].clone()),
