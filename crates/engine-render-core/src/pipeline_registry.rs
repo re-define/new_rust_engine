@@ -118,6 +118,15 @@ impl PipelineRegistry {
         self.owners.lock().unwrap().push(pool);
         Ok(result)
     }
+
+    /// Retire all owned pipeline pools through `DeferredDeletionQueue` so features
+    /// can cleanly recompile pipelines on hot-reload without racing GPU execution.
+    pub fn retire_all(&self, deletions: &DeferredDeletionQueue, retire_timeline: u64) {
+        let retired: Vec<PipelinePool> = std::mem::take(&mut *self.owners.lock().unwrap());
+        if !retired.is_empty() {
+            deletions.push(retire_timeline, retired);
+        }
+    }
 }
 
 struct FeatureEntry {
@@ -204,6 +213,18 @@ impl FeatureStorage {
             deletions.push(retire_timeline, retired);
         }
     }
+
+    /// Retire every feature entry (pipelines and feature state) via `DeferredDeletionQueue`
+    /// so render features re-initialize cleanly on shader hot-reload.
+    pub fn retire_all(&self, deletions: &DeferredDeletionQueue, retire_timeline: u64) {
+        let retired: Vec<Arc<dyn Any + Send + Sync>> = {
+            let mut map = self.entries.lock().unwrap();
+            map.drain().map(|(_, entry)| entry.value).collect()
+        };
+        if !retired.is_empty() {
+            deletions.push(retire_timeline, retired);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -238,6 +259,11 @@ mod tests {
 
         deletions.collect(10);
         assert!(dropped.load(Ordering::Acquire));
+
+        // Full pipeline/feature reload retires persistent entries safely behind the timeline.
+        storage.retire_all(&deletions, 20);
+        assert!(storage.get::<u32>().is_none());
+        deletions.collect(20);
         Ok(())
     }
 }

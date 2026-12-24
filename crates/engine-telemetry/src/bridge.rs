@@ -93,6 +93,10 @@ impl UiCommand {
         Self::new(commands::InspectChunk(coord))
     }
 
+    pub fn inspect_chunk_3d(coord: Option<[i32; 3]>) -> Self {
+        Self::new(commands::InspectChunk3D(coord))
+    }
+
     pub fn inspect_persistent_layer() -> Self {
         Self::new(commands::InspectPersistentLayer)
     }
@@ -384,6 +388,8 @@ pub mod commands {
     #[derive(Clone, Copy, Debug)]
     pub struct InspectChunk(pub Option<[i32; 2]>);
     #[derive(Clone, Copy, Debug)]
+    pub struct InspectChunk3D(pub Option<[i32; 3]>);
+    #[derive(Clone, Copy, Debug)]
     pub struct InspectPersistentLayer;
     #[derive(Clone, Copy, Debug)]
     pub struct SetViewportExtent(pub [u32; 2]);
@@ -464,6 +470,8 @@ impl TelemetrySections {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChunkSummaryItem {
     pub coord: [i32; 2],
+    /// Vertical chunk coordinate (`0` for planar 2D worlds; arbitrary signed floor for 3D grids).
+    pub coord_y: i32,
     /// UE 3-state World Partition residency: `0 = Unloaded, 1 = Loaded, 2 = Activated`
     pub residency: u8,
     pub entity_count: u32,
@@ -486,6 +494,7 @@ pub struct ChunkEntityEntry {
 #[derive(Clone, Debug, Default)]
 pub struct ChunkInspectorSnapshot {
     pub coord: [i32; 2],
+    pub coord_y: i32,
     pub is_persistent: bool,
     pub residency: u8,
     pub block_count: u32,

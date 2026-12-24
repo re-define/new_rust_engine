@@ -25,6 +25,37 @@ pub trait Relationship: Component + Copy {
     const ACYCLIC: bool = false;
 }
 
+/// Automatically maintained inverse-edge list component for foreign [`Component`]
+/// relationships that cannot implement [`Relationship`] locally due to Rust's orphan rule.
+pub trait InverseLinkList: Component + Default {
+    fn add_source(&mut self, source: EntityId);
+    fn remove_source(&mut self, source: EntityId) -> bool;
+    fn sources(&self) -> &[EntityId];
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.sources().is_empty()
+    }
+}
+
+/// Storage and lifecycle policy for [`World::register_foreign_relationship`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForeignRelationshipSpec {
+    pub source_storage: StoragePolicy,
+    pub target_storage: StoragePolicy,
+    pub cascade_despawn: bool,
+}
+
+impl Default for ForeignRelationshipSpec {
+    fn default() -> Self {
+        Self {
+            source_storage: StoragePolicy::Sparse,
+            target_storage: StoragePolicy::Sparse,
+            cascade_despawn: false,
+        }
+    }
+}
+
 /// Automatically maintained inverse-edge component placed on the target entity of a `Relationship`.
 pub trait RelationshipTarget: Component + Default {
     type Relationship: Relationship<Target = Self>;
@@ -215,7 +246,112 @@ fn link_to_target<R: Relationship>(world: &mut World, source: EntityId, target: 
     }
 }
 
+fn unlink_foreign_target<T: InverseLinkList>(world: &mut World, source: EntityId, target: EntityId) {
+    if source == target || !world.is_alive(target) {
+        return;
+    }
+    let became_empty = if let Some(list) = world.component_mut::<T>(target) {
+        list.remove_source(source);
+        list.is_empty()
+    } else {
+        false
+    };
+    if became_empty {
+        world.remove_component::<T>(target);
+    }
+}
+
+fn link_foreign_target<R: Component, T: InverseLinkList>(
+    world: &mut World,
+    source: EntityId,
+    target: EntityId,
+    target_of: fn(&R) -> EntityId,
+) {
+    if source == target || !world.is_alive(source) {
+        return;
+    }
+    if world.component::<R>(source).map(target_of) != Some(target) {
+        return;
+    }
+    if !world.is_alive(target) {
+        world.remove_component::<R>(source);
+        return;
+    }
+    if let Some(list) = world.component_mut::<T>(target) {
+        list.add_source(source);
+    } else {
+        let mut list = T::default();
+        list.add_source(source);
+        world.insert_component(target, list);
+    }
+}
+
 impl World {
+    /// Register a bidirectional relationship between a foreign source component `R` (defined in
+    /// another crate that does not depend on `engine-world`) and a local [`InverseLinkList`]
+    /// target component `T`, eliminating hand-written `on_replace`/`on_insert`/`on_remove` hooks.
+    pub fn register_foreign_relationship<R: Component, T: InverseLinkList>(
+        &mut self,
+        target_of: fn(&R) -> EntityId,
+        spec: ForeignRelationshipSpec,
+    ) {
+        self.register_component::<R>()
+            .storage(spec.source_storage)
+            .on_replace(move |world, ctx: HookContext, queue: &mut HookQueue| {
+                if let Some(old) = world.component::<R>(ctx.entity) {
+                    let old_target = target_of(old);
+                    let source = ctx.entity;
+                    queue.enqueue(move |w| {
+                        if w.component::<R>(source).map(target_of) != Some(old_target) {
+                            unlink_foreign_target::<T>(w, source, old_target);
+                        }
+                    });
+                }
+            })
+            .on_insert(move |world, ctx: HookContext, queue: &mut HookQueue| {
+                if let Some(rel) = world.component::<R>(ctx.entity) {
+                    let target = target_of(rel);
+                    let source = ctx.entity;
+                    queue.enqueue(move |w| {
+                        link_foreign_target::<R, T>(w, source, target, target_of);
+                    });
+                }
+            })
+            .on_remove(move |world, ctx: HookContext, queue: &mut HookQueue| {
+                if let Some(old) = world.component::<R>(ctx.entity) {
+                    let old_target = target_of(old);
+                    let source = ctx.entity;
+                    queue.enqueue(move |w| {
+                        unlink_foreign_target::<T>(w, source, old_target);
+                    });
+                }
+            });
+
+        let cascade = spec.cascade_despawn;
+        self.register_component::<T>()
+            .storage(spec.target_storage)
+            .on_remove(move |world, ctx: HookContext, queue: &mut HookQueue| {
+                if let Some(target_comp) = world.component::<T>(ctx.entity) {
+                    let target_id = ctx.entity;
+                    let sources: Vec<EntityId> = target_comp.sources().to_vec();
+                    for source in sources {
+                        queue.enqueue(move |w| {
+                            if !w.is_alive(source) {
+                                return;
+                            }
+                            if w.component::<R>(source).map(target_of) == Some(target_id) {
+                                if cascade {
+                                    w.despawn(source);
+                                } else {
+                                    w.remove_component::<R>(source);
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+    }
+
     /// Register a generic `Relationship` / `RelationshipTarget` pair with `Sparse` storage on both
     /// ends (zero archetype relocation on link/unlink) and automatic bidirectional lifecycle hooks.
     pub fn register_relationship<R: Relationship>(&mut self) {

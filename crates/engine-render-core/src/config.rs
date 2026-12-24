@@ -241,6 +241,8 @@ pub struct RenderConfig {
     pub page_budgets: crate::PageBudgets,
     pub enable_taa: bool,
     pub taa_blend: f32,
+    /// Optional Look-Dev debug visualization mode toggled from Studio UI.
+    pub debug_view: engine_telemetry::DebugViewMode,
     /// Scene-authored generic Atmosphere & Cloud parameter collection.
     pub atmosphere: GpuAtmosphereParams,
     /// Scene-authored generic World Surface Parameter Collection (triplanar terrain layers,
@@ -340,6 +342,7 @@ impl Default for RenderConfig {
             page_budgets: crate::PageBudgets::default(),
             enable_taa: true,
             taa_blend: 0.16,
+            debug_view: engine_telemetry::DebugViewMode::Lit,
             atmosphere: GpuAtmosphereParams::default(),
             world_surface: GpuWorldSurfaceParams::default(),
         }

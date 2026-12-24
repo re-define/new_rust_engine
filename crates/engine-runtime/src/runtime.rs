@@ -92,8 +92,10 @@ pub struct EngineRuntime {
     prev_stream_view: DVec3,
     last_foliage_pose: Vec<Mat4>,
     pub selected_entity: Option<EntityId>,
-    /// Currently inspected chunk in the `gpui` World Partition Visualizer (`None` = closed, `Some(None)` = Persistent Layer, `Some(Some([gx,gz]))` = spatial chunk).
-    pub inspected_chunk_target: Option<Option<[i32; 2]>>,
+    /// Currently inspected chunk in the `gpui` World Partition Visualizer (`None` = closed, `Some(None)` = Persistent Layer, `Some(Some([gx,gy,gz]))` = spatial chunk).
+    pub inspected_chunk_target: Option<Option<[i32; 3]>>,
+    pub(crate) ui_commands: crate::UiCommandRegistry,
+    installed_plugins: Vec<&'static str>,
     cached_chunk_summary: Arc<[ChunkSummaryItem]>,
     pub day_cycle_enabled: bool,
     pub tour_enabled: bool,
@@ -298,6 +300,8 @@ impl EngineRuntime {
             last_foliage_pose: Vec::new(),
             selected_entity: None,
             inspected_chunk_target: None,
+            ui_commands: crate::UiCommandRegistry::with_builtins(),
+            installed_plugins: vec!["engine::default_ui"],
             cached_chunk_summary: Arc::default(),
             day_cycle_enabled: true,
             tour_enabled: true,
@@ -310,6 +314,30 @@ impl EngineRuntime {
             last_frame_instant: None,
             smoothed_wall_ms: 16.6,
         })
+    }
+
+    /// Install an [`crate::EnginePlugin`] onto this runtime (rejects duplicate plugin names).
+    pub fn add_plugin(&mut self, plugin: impl crate::EnginePlugin) -> Result<()> {
+        let name = plugin.name();
+        anyhow::ensure!(
+            !self.installed_plugins.contains(&name),
+            "duplicate EnginePlugin {name:?}"
+        );
+        plugin.build(self)?;
+        self.installed_plugins.push(name);
+        Ok(())
+    }
+
+    pub fn has_plugin(&self, name: &str) -> bool {
+        self.installed_plugins.contains(&name)
+    }
+
+    /// Register a typed [`crate::UiCommand`] handler dispatched by `drain_ui_commands`.
+    pub fn register_ui_command_handler<T: Send + Sync + 'static>(
+        &mut self,
+        handler: impl FnMut(&mut EngineRuntime, T) + Send + Sync + 'static,
+    ) {
+        self.ui_commands.register::<T>(handler);
     }
 
     /// Read the authoritative per-module simulation activation bands from `World` resources.

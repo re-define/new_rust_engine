@@ -35,8 +35,11 @@ impl CellBatch {
         assets: &AssetRegistry,
         external: &[ExternalChunk],
     ) -> Result<()> {
-        for ExternalChunk { coord: [x, z], .. } in external {
-            self.0.remove(&(*z, *x, 0));
+        for ExternalChunk {
+            coord: [x, y, z], ..
+        } in external
+        {
+            self.0.remove(&(*z, *x, *y));
         }
         if self.0.is_empty() {
             return Ok(());
@@ -84,6 +87,17 @@ impl SceneBuilder<'_> {
     pub fn world_graph(&mut self) -> &mut crate::WorldSystemGraph {
         &mut self.runtime.world_graph
     }
+    /// Install an [`crate::EnginePlugin`] onto the underlying runtime.
+    pub fn add_plugin(&mut self, plugin: impl crate::EnginePlugin) -> Result<()> {
+        self.runtime.add_plugin(plugin)
+    }
+    /// Register a typed [`crate::UiCommand`] handler on the underlying runtime.
+    pub fn register_ui_command_handler<T: Send + Sync + 'static>(
+        &mut self,
+        handler: impl FnMut(&mut EngineRuntime, T) + Send + Sync + 'static,
+    ) {
+        self.runtime.register_ui_command_handler::<T>(handler);
+    }
     pub fn add_agent(&mut self, npc: NpcAgent) {
         self.runtime.add_agent(npc);
     }
@@ -107,10 +121,42 @@ impl SceneBuilder<'_> {
     }
 }
 
+/// Deserialize either legacy 2D `[x, z]` (mapped to `[x, 0, z]`) or full 3D `[x, y, z]`.
+fn deserialize_chunk_coord<'de, D>(deserializer: D) -> std::result::Result<[i32; 3], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<i32>::deserialize(deserializer)?;
+    match raw.as_slice() {
+        [x, z] => Ok([*x, 0, *z]),
+        [x, y, z] => Ok([*x, *y, *z]),
+        _ => Err(serde::de::Error::custom(
+            "expected chunk coord as [x, z] or [x, y, z]",
+        )),
+    }
+}
+
+/// Serialize flat (`y == 0`) chunk coords compactly as `[x, z]` and vertical partitions as `[x, y, z]`.
+fn serialize_chunk_coord<S>(coord: &[i32; 3], serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::Serialize;
+    if coord[1] == 0 {
+        [coord[0], coord[2]].serialize(serializer)
+    } else {
+        coord.serialize(serializer)
+    }
+}
+
 #[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExternalChunk {
-    coord: [i32; 2],
+    #[serde(
+        deserialize_with = "deserialize_chunk_coord",
+        serialize_with = "serialize_chunk_coord"
+    )]
+    coord: [i32; 3],
     file: PathBuf,
 }
 
@@ -299,15 +345,18 @@ impl<S> ScenePackage<S> {
         .then_some(catalog);
         self.manifest.npcs = npcs;
         let mut cells: Vec<_> = world.blueprints().iter().collect();
-        cells.sort_unstable_by_key(|(c, _)| (c.z, c.x));
+        cells.sort_unstable_by_key(|(c, _)| (c.z, c.x, c.y));
         for (&coord, source) in cells {
-            ensure!(coord.y == 0, "cannot cook a non-horizontal partition");
-            let file = PathBuf::from(format!("cell_{}_{}.wcell", coord.x, coord.z));
+            let file = if coord.y == 0 {
+                PathBuf::from(format!("cell_{}_{}.wcell", coord.x, coord.z))
+            } else {
+                PathBuf::from(format!("cell_{}_{}_{}.wcell", coord.x, coord.y, coord.z))
+            };
             let bp = source.blueprint(coord)?;
             let dst = std::fs::File::create_new(out.join(&file))?;
             bp.write_binary(std::io::BufWriter::new(dst))?;
             self.manifest.chunks.push(ExternalChunk {
-                coord: [coord.x, coord.z],
+                coord: [coord.x, coord.y, coord.z],
                 file,
             });
         }
@@ -364,10 +413,10 @@ impl<S> ScenePackage<S> {
         }
         let _scope = startup.span("Startup", "RegisterCellsAndSystems");
         for chunk in &self.manifest.chunks {
-            let [x, z] = chunk.coord;
+            let [x, y, z] = chunk.coord;
             runtime
                 .world
-                .register_chunk_file(glam::IVec3::new(x, 0, z), self.directory.join(&chunk.file));
+                .register_chunk_file(glam::IVec3::new(x, y, z), self.directory.join(&chunk.file));
         }
         runtime
             .validate_systems()
@@ -421,7 +470,7 @@ mod tests {
             &mut w,
             &assets,
             &[ExternalChunk {
-                coord: [1, -1],
+                coord: [1, 0, -1],
                 file: "empty.json".into(),
             }],
         )?;
@@ -429,6 +478,32 @@ mod tests {
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].rows.len(), 1);
         assert_eq!(pages[0].rows[0].model_at(pages[0].origin).w_axis.x, 40.);
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_supports_both_2d_and_3d_external_chunk_coords() -> Result<()> {
+        let mut r = SceneRegistry::default();
+        let no_op: Build<()> = |_, _, _| Ok(());
+        r.register("vertical", no_op, |eye| eye)?;
+        let spec = serde_json::json!({
+            "version": 1, "title": "Vertical", "builder": "vertical", "npcs": 0,
+            "chunks": [
+                {"coord": [2, -3], "file": "cell_2_-3.wcell"},
+                {"coord": [2, 1, -3], "file": "cell_2_1_-3.wcell"}
+            ],
+            "camera": {"tour_seconds": 1, "fly_speed": 2, "fov_y_degrees": 60, "near": 0.1, "keys": [
+                {"t": 0, "eye": [0, 0, 1], "target": [0, 0, 0]},
+                {"t": 1, "eye": [1, 0, 1], "target": [1, 0, 0]}
+            ]}
+        });
+        let pkg = r.parse(&spec.to_string(), Path::new("vert/scene.json"))?;
+        assert_eq!(pkg.manifest.chunks[0].coord, [2, 0, -3]);
+        assert_eq!(pkg.manifest.chunks[1].coord, [2, 1, -3]);
+        // Duplicate 2D & equivalent 3D coord `[2, 0, -3]` must be rejected.
+        let mut dup = spec.clone();
+        dup["chunks"][1]["coord"] = serde_json::json!([2, 0, -3]);
+        assert!(r.parse(&dup.to_string(), Path::new("vert/scene.json")).is_err());
         Ok(())
     }
     #[test]

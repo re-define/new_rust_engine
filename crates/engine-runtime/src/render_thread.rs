@@ -72,6 +72,8 @@ pub struct RenderThread {
     last_metrics: RenderThreadMetrics,
     /// Wait-free coalesced swapchain extent `(width << 32) | height` so drag-resizing never blocks!
     desired_extent: Arc<std::sync::atomic::AtomicU64>,
+    /// Monotonic shader/pipeline hot-reload epoch polled by `RenderWorker`.
+    reload_epoch: Arc<std::sync::atomic::AtomicU64>,
     pub device_name: String,
     device: Arc<VulkanDevice>,
     join: Option<JoinHandle<()>>,
@@ -97,6 +99,8 @@ impl RenderThread {
             ((width as u64) << 32) | (height as u64),
         ));
         let ext_clone = Arc::clone(&desired_extent);
+        let reload_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let reload_clone = Arc::clone(&reload_epoch);
         let (tx, rx) = bounded::<RtMsg>(1);
         let (reply, replies) = bounded::<FrameReply>(1);
         let (init_tx, init_rx) = bounded::<Result<engine_rhi_vulkan::GpuProfiler>>(1);
@@ -157,6 +161,7 @@ impl RenderThread {
                     pipeline,
                     slot_in_flight_tl: [0u64; MAX_FRAMES_IN_FLIGHT],
                     has_swapchain,
+                    applied_reload_epoch: 0,
                 };
 
                 while let Ok(msg) = rx.recv() {
@@ -172,6 +177,15 @@ impl RenderThread {
                             config,
                             readback_rgba,
                         } => {
+                            let req_reload = reload_clone.load(std::sync::atomic::Ordering::Acquire);
+                            if req_reload > worker.applied_reload_epoch {
+                                let retire_tl = device
+                                    .graphics_timeline_value
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                    + 1;
+                                worker.gpu_scene.reload_pipelines(retire_tl);
+                                worker.applied_reload_epoch = req_reload;
+                            }
                             if worker.has_swapchain {
                                 let packed = ext_clone.load(std::sync::atomic::Ordering::Acquire);
                                 let w = (packed >> 32) as u32;
@@ -216,6 +230,7 @@ impl RenderThread {
             last_metrics: RenderThreadMetrics::default(),
             retired: SnapshotBuffers::default(),
             desired_extent,
+            reload_epoch,
             device_name,
             device: render_device,
             join: Some(join),
@@ -226,6 +241,12 @@ impl RenderThread {
         let packed = ((extent[0] as u64) << 32) | (extent[1] as u64);
         self.desired_extent
             .store(packed, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Schedule an asynchronous, GPU-timeline-safe pipeline & feature-storage hot-reload on RT.
+    pub fn request_shader_reload(&self) {
+        self.reload_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// True 3-stage pipelined dispatch (`GT(N+1) || RT(N) || RHI(N) || GPU(N-1)`):
@@ -326,6 +347,7 @@ struct RenderWorker {
     pipeline: RenderSystemGraph,
     slot_in_flight_tl: [u64; MAX_FRAMES_IN_FLIGHT],
     has_swapchain: bool,
+    applied_reload_epoch: u64,
 }
 
 impl RenderWorker {

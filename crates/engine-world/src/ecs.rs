@@ -45,7 +45,8 @@ pub use query_typed::{
     WorldFilter,
 };
 pub use relationship::{
-    BoneSocketChildren, ChildOf, Children, Relationship, RelationshipTarget, SkinChildren,
+    BoneSocketChildren, ChildOf, Children, ForeignRelationshipSpec, InverseLinkList, Relationship,
+    RelationshipTarget, SkinChildren,
 };
 pub use resources::ResMut;
 pub(crate) use resources::Resources;
@@ -245,6 +246,63 @@ mod tests {
         assert_eq!(invalid.stage_count(), 2);
         invalid.set_phase(b, Phase::EndFrame);
         assert!(invalid.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_relationship_maintains_inverse_links_retarget_and_cascade() -> anyhow::Result<()> {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct ExternalLink {
+            target: EntityId,
+        }
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        struct ExternalTargetList(Vec<EntityId>);
+        impl InverseLinkList for ExternalTargetList {
+            fn add_source(&mut self, source: EntityId) {
+                if !self.0.contains(&source) {
+                    self.0.push(source);
+                }
+            }
+            fn remove_source(&mut self, source: EntityId) -> bool {
+                if let Some(pos) = self.0.iter().position(|&id| id == source) {
+                    self.0.swap_remove(pos);
+                    true
+                } else {
+                    false
+                }
+            }
+            fn sources(&self) -> &[EntityId] {
+                &self.0
+            }
+        }
+
+        let mut w = World::new(Default::default(), 2)?;
+        w.register_foreign_relationship::<ExternalLink, ExternalTargetList>(
+            |l| l.target,
+            ForeignRelationshipSpec {
+                source_storage: StoragePolicy::Table,
+                target_storage: StoragePolicy::Sparse,
+                cascade_despawn: true,
+            },
+        );
+        let p1 = w.spawn(Default::default())?;
+        let p2 = w.spawn(Default::default())?;
+        let c = w.spawn(Default::default())?;
+        w.insert_component(c, ExternalLink { target: p1 });
+        assert_eq!(
+            w.component::<ExternalTargetList>(p1).map(|l| l.sources()),
+            Some(&[c][..])
+        );
+        // Re-target from p1 -> p2 updates both ends cleanly.
+        w.insert_component(c, ExternalLink { target: p2 });
+        assert!(w.component::<ExternalTargetList>(p1).is_none());
+        assert_eq!(
+            w.component::<ExternalTargetList>(p2).map(|l| l.sources()),
+            Some(&[c][..])
+        );
+        // Despawning p2 cascades to c.
+        w.despawn(p2);
+        assert!(!w.is_alive(c));
         Ok(())
     }
 

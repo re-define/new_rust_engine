@@ -831,6 +831,17 @@ impl GpuSceneCache {
         Ok(true)
     }
 
+    /// Retire all feature-owned pipeline bundles and pipeline pools safely behind `retire_timeline`
+    /// so every render feature recompiles and re-initializes cleanly on the next frame.
+    pub fn reload_pipelines(&mut self, retire_timeline: u64) {
+        self.features.retire_all(&self.deletions, retire_timeline);
+        self.pipeline_registry
+            .retire_all(&self.deletions, retire_timeline);
+        self.view_history = crate::history::ViewHistory::default();
+        self.key_history = light_history::KeyHistory::default();
+        self.reset_reconstruction = true;
+    }
+
     /// Allocate a feature-owned GPU buffer without exposing concrete RHI backend types to callers.
     pub fn create_buffer(
         &self,

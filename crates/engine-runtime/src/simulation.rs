@@ -251,44 +251,25 @@ impl engine_world::RelationshipTarget for AgentParts {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JointChildren(pub Vec<EntityId>);
 
-fn unlink_joint_child(world: &mut World, child: EntityId, parent: EntityId) {
-    if child == parent || !world.is_alive(parent) {
-        return;
-    }
-    let empty = if let Some(list) = world.component_mut::<JointChildren>(parent) {
-        if let Some(pos) = list.0.iter().position(|&id| id == child) {
-            list.0.swap_remove(pos);
+impl engine_world::InverseLinkList for JointChildren {
+    fn add_source(&mut self, source: EntityId) {
+        if !self.0.contains(&source) {
+            self.0.push(source);
         }
-        list.0.is_empty()
-    } else {
-        false
-    };
-    if empty {
-        world.remove_component::<JointChildren>(parent);
     }
-}
 
-fn link_joint_child(world: &mut World, child: EntityId, parent: EntityId) {
-    if child == parent || !world.is_alive(child) {
-        return;
-    }
-    if world
-        .component::<engine_physics::JointLink>(child)
-        .map(|l| l.parent)
-        != Some(parent)
-    {
-        return;
-    }
-    if !world.is_alive(parent) {
-        world.remove_component::<engine_physics::JointLink>(child);
-        return;
-    }
-    if let Some(list) = world.component_mut::<JointChildren>(parent) {
-        if !list.0.contains(&child) {
-            list.0.push(child);
+    fn remove_source(&mut self, source: EntityId) -> bool {
+        if let Some(pos) = self.0.iter().position(|&id| id == source) {
+            self.0.swap_remove(pos);
+            true
+        } else {
+            false
         }
-    } else {
-        world.insert_component(parent, JointChildren(vec![child]));
+    }
+
+    #[inline]
+    fn sources(&self) -> &[EntityId] {
+        &self.0
     }
 }
 
@@ -327,62 +308,15 @@ pub(crate) fn register_runtime_ecs_metadata(world: &mut World) {
         engine_world::StoragePolicy::Sparse,
     );
 
-    // Bidirectional `JointLink` (Table) <-> `JointChildren` (Sparse) relationship hooks.
-    world
-        .register_component::<engine_physics::JointLink>()
-        .storage(engine_world::StoragePolicy::Table)
-        .on_replace(|world, ctx, queue| {
-            if let Some(old) = world.component::<engine_physics::JointLink>(ctx.entity) {
-                let old_parent = old.parent;
-                let child = ctx.entity;
-                queue.enqueue(move |w| {
-                    if w.component::<engine_physics::JointLink>(child)
-                        .map(|l| l.parent)
-                        != Some(old_parent)
-                    {
-                        unlink_joint_child(w, child, old_parent);
-                    }
-                });
-            }
-        })
-        .on_insert(|world, ctx, queue| {
-            if let Some(link) = world.component::<engine_physics::JointLink>(ctx.entity) {
-                let parent = link.parent;
-                let child = ctx.entity;
-                queue.enqueue(move |w| {
-                    link_joint_child(w, child, parent);
-                });
-            }
-        })
-        .on_remove(|world, ctx, queue| {
-            if let Some(old) = world.component::<engine_physics::JointLink>(ctx.entity) {
-                let old_parent = old.parent;
-                let child = ctx.entity;
-                queue.enqueue(move |w| {
-                    unlink_joint_child(w, child, old_parent);
-                });
-            }
-        });
-    world
-        .register_component::<JointChildren>()
-        .storage(engine_world::StoragePolicy::Sparse)
-        .on_remove(|world, ctx, queue| {
-            if let Some(children) = world.component::<JointChildren>(ctx.entity) {
-                let parent = ctx.entity;
-                let kids = children.0.clone();
-                for child in kids {
-                    queue.enqueue(move |w| {
-                        if w.is_alive(child)
-                            && w.component::<engine_physics::JointLink>(child)
-                                .map(|l| l.parent)
-                                == Some(parent)
-                        {
-                            w.remove_component::<engine_physics::JointLink>(child);
-                        }
-                    });
-                }
-            }
-        });
+    // Bidirectional `JointLink` (Table, foreign crate `engine-physics`) <-> `JointChildren` (Sparse).
+    world.register_foreign_relationship::<engine_physics::JointLink, JointChildren>(
+        |link| link.parent,
+        engine_world::ForeignRelationshipSpec {
+            source_storage: engine_world::StoragePolicy::Table,
+            target_storage: engine_world::StoragePolicy::Sparse,
+            cascade_despawn: false,
+        },
+    );
 }
 mod agents;
 pub use agents::AgentCounts;

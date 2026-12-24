@@ -3,92 +3,38 @@
 use super::*;
 use crate::telemetry::{
     ChunkEntityEntry, ChunkInspectorSnapshot, FrameTimingSample, StudioControlState,
-    TelemetrySections, TelemetrySnapshot, UiCommand, commands as ui_cmd,
+    TelemetrySections, TelemetrySnapshot, UiCommand,
 };
 
 impl EngineRuntime {
-    fn set_denoise(&mut self, on: bool) {
-        use engine_render_core::DenoiseMode;
-        self.render_config.options.denoise = if on {
-            DenoiseMode::RelaxAtrous
-        } else {
-            DenoiseMode::Off
-        };
-    }
-
     pub fn drain_ui_commands(&mut self, bridge: &mut EngineBridgeEnd) -> bool {
         self.drain_ui_commands_with(bridge, |_| {})
     }
 
-    /// Drain queued UI commands, forwarding unrecognized custom commands to `custom_handler`.
+    /// Drain queued UI commands through [`crate::UiCommandRegistry`], forwarding unrecognized
+    /// custom commands to `custom_handler`.
     pub fn drain_ui_commands_with(
         &mut self,
         bridge: &mut EngineBridgeEnd,
         mut custom_handler: impl FnMut(UiCommand),
     ) -> bool {
+        let mut registry = std::mem::take(&mut self.ui_commands);
+        let mut keep_running = true;
         while let Ok(cmd) = bridge.cmd_rx.try_recv() {
-            if cmd.is::<ui_cmd::Shutdown>() {
-                return false;
-            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SelectEntity>() {
-                self.selected_entity = c.0;
-            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::InspectChunk>() {
-                self.inspected_chunk_target = c.0.map(Some);
-            } else if cmd.is::<ui_cmd::InspectPersistentLayer>() {
-                self.inspected_chunk_target = Some(None);
-            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetGpuProfile>() {
-                self.render_thread.gpu_profiler.configure(c.0, c.1);
-            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetShadowsEnabled>() {
-                self.render_config.enable_shadows = c.0;
-            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetDenoiseEnabled>() {
-                self.set_denoise(c.0);
-            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetTaaEnabled>() {
-                self.render_config.enable_taa = c.0;
-            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetDayCycleEnabled>() {
-                self.day_cycle_enabled = c.0;
-                if c.0 {
-                    self.hour_override = None;
+            match registry.dispatch(self, cmd) {
+                Ok(true) => {}
+                Ok(false) => {
+                    keep_running = false;
+                    break;
                 }
-            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetEnvironment>() {
-                let env = c.0;
-                if (env.hour_of_day - self.environment_controls.hour_of_day).abs() > 1e-3 {
-                    self.day_cycle_enabled = false;
-                    self.hour_override = Some(env.hour_of_day.rem_euclid(24.0));
-                }
-                self.render_config.options.exposure = if env.exposure_ev.abs() < 1e-3 {
-                    engine_render_core::CameraExposure::Auto
-                } else {
-                    engine_render_core::CameraExposure::Fixed {
-                        gain_ev: env.exposure_ev.clamp(-8.0, 8.0),
-                    }
-                };
-                self.render_config.atmosphere.cloud_layer[2] = env.cloud_coverage.clamp(0.0, 1.0);
-                self.render_config.options.clouds = if env.cloud_coverage > 0.01 {
-                    engine_render_core::CloudMode::Scene
-                } else {
-                    engine_render_core::CloudMode::Clear
-                };
-                let reload_count = self.environment_controls.shader_reload_count;
-                self.environment_controls = env;
-                self.environment_controls.shader_reload_count = reload_count;
-            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetDebugView>() {
-                self.environment_controls.debug_view = c.0;
-            } else if cmd.is::<ui_cmd::ReloadShaders>() {
-                self.environment_controls.shader_reload_count = self
-                    .environment_controls
-                    .shader_reload_count
-                    .saturating_add(1);
-                self.render_config.capture_graph = true;
-            } else if let Some(c) = cmd.downcast_ref::<ui_cmd::SetViewportExtent>() {
-                let ext = c.0;
-                if ext[0] > 0 && ext[1] > 0 {
-                    self.viewport_extent = ext;
-                    self.render_thread.resize_swapchain(ext);
-                }
-            } else {
-                custom_handler(cmd);
+                Err(unhandled) => custom_handler(unhandled),
             }
         }
-        true
+        let added = std::mem::replace(&mut self.ui_commands, registry);
+        if !added.is_empty() {
+            self.ui_commands.merge_from(added);
+        }
+        keep_running
     }
 
     pub(super) fn publish_telemetry(
@@ -183,6 +129,7 @@ impl EngineRuntime {
                 .into_iter()
                 .map(|(coord, res, entity_count, block_count)| ChunkSummaryItem {
                     coord: [coord.x, coord.z],
+                    coord_y: coord.y,
                     residency: res as u8,
                     entity_count,
                     block_count,
@@ -297,9 +244,9 @@ impl EngineRuntime {
 
     fn build_inspected_chunk_snapshot(&self) -> Option<ChunkInspectorSnapshot> {
         let target = self.inspected_chunk_target?;
-        let (coord_ivec, coord_arr, is_persistent) = match target {
-            Some([gx, gz]) => (Some(glam::IVec3::new(gx, 0, gz)), [gx, gz], false),
-            None => (None, [0, 0], true),
+        let (coord_ivec, coord_arr, coord_y, is_persistent) = match target {
+            Some([gx, gy, gz]) => (Some(glam::IVec3::new(gx, gy, gz)), [gx, gz], gy, false),
+            None => (None, [0, 0], 0, true),
         };
         let (residency, block_count, total_entities, rows) =
             self.world.inspect_chunk_entities(coord_ivec, 160);
@@ -318,6 +265,7 @@ impl EngineRuntime {
             .collect();
         Some(ChunkInspectorSnapshot {
             coord: coord_arr,
+            coord_y,
             is_persistent,
             residency: residency as u8,
             block_count,
@@ -345,6 +293,15 @@ impl EngineRuntime {
                 lines.push(format!(
                     "Layer: Persistent | Block#{} Row#{}",
                     loc.block_id.0, loc.row_index
+                ));
+            } else if loc.chunk_coord.y != 0 {
+                lines.push(format!(
+                    "Chunk: ({}, {}, {}) | Block#{} Row#{}",
+                    loc.chunk_coord.x,
+                    loc.chunk_coord.y,
+                    loc.chunk_coord.z,
+                    loc.block_id.0,
+                    loc.row_index
                 ));
             } else {
                 lines.push(format!(

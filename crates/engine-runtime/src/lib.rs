@@ -9,6 +9,8 @@ pub mod higen;
 pub use higen::{HiGenAssetSpec, HiGenRuntime, HiGenRuntimeStats, HiGenSurface};
 mod physical;
 pub use physical::{BoneCollider, BoneColliders};
+pub mod plugin;
+pub use plugin::{DefaultUiPlugin, EnginePlugin, UiCommandRegistry};
 mod render_systems;
 pub use render_systems::default_render_systems;
 pub mod render_thread;
