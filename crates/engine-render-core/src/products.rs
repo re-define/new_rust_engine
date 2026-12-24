@@ -21,13 +21,15 @@ macro_rules! define_products {
     };
 }
 
-/// Canonical zero-sized typed product tokens shared by all `render-*` crates and `BuiltInTransient`.
+/// Canonical zero-sized typed product tokens shared by all `render-*` crates,
+/// `RenderSystemGraph`, and `BuiltInTransient`.
 pub mod prod {
     use super::*;
 
     define_products! {
         // Core GBuffer / Visibility / Post targets
         Visibility          => "Visibility";
+        Depth               => "Depth";
         GBuffer             => "GBuffer";
         MotionVectors       => "MotionVectors";
         ShadowMask          => "ShadowMask";
@@ -39,6 +41,8 @@ pub mod prod {
         ReflectedLighting   => "ReflectedLighting";
         TransmittedLighting => "TransmittedLighting";
         Hdr                 => "Hdr";
+        ResolvedHdr         => "ResolvedHdr";
+        PreviousResolvedHdr => "PreviousResolvedHdr";
         Ldr                 => "Ldr";
 
         // Bloom mip chain
@@ -58,13 +62,47 @@ pub mod prod {
         SkySH               => "SkySH", async = true;
         SkyPrefilter        => "SkyPrefilter", async = true;
 
-        // Lighting & World Cache async compute products
+        // Visibility / NDAG / Geometry Culling products
+        DepthBuckets        => "DepthBuckets";
+        ClusterArgs         => "ClusterArgs";
+        WantedPages         => "WantedPages";
+        GeometryFeedback    => "GeometryFeedback";
+        HiZ                 => "HiZ";
+        VisibleInstances    => "VisibleInstances";
+        DeferredInstances   => "DeferredInstances";
+        NodeQueue           => "NodeQueue";
+        Candidates          => "Candidates";
+        DeferredNodes       => "DeferredNodes";
+        Triangles           => "Triangles";
+        Bricks              => "Bricks";
+        SortedSoft          => "SortedSoft";
+        SortedHardware      => "SortedHardware";
+
+        // Material Binning products
+        BinMetadata         => "BinMetadata";
+        SvtFeedback         => "SvtFeedback";
+        ShadingMask         => "ShadingMask";
+        BinArgs             => "BinArgs";
+        PixelList           => "PixelList";
+
+        // Lighting, GI & World Cache products
         LightGrid           => "LightGrid", async = true;
         WorldLampGrid       => "WorldLampGrid", async = true;
         WorldLightGrid      => "WorldLightGrid", async = true;
+        LightProposals      => "LightProposals";
+        LocalLightSamples   => "LocalLightSamples";
+        LightVisibilityVotes => "LightVisibilityVotes";
+        LightVisibility     => "LightVisibility";
+        StochasticDirect    => "StochasticDirect";
+        DirectHistory       => "DirectHistory";
         WorldAllocator      => "WorldAllocator", async = true;
         WorldRetired        => "WorldRetired", async = true;
+        WorldSums           => "WorldSums";
         WorldDirectory      => "WorldDirectory", async = true;
+        WorldPaths          => "WorldPaths";
+        WorldReservations   => "WorldReservations";
+        LitWorldPaths       => "LitWorldPaths";
+        WorldObservations   => "WorldObservations";
         WorldCache          => "WorldCache";
         DirectionalCache    => "DirectionalCache";
         DiffuseExitance     => "DiffuseExitance";
@@ -74,8 +112,56 @@ pub mod prod {
         FilteredShadow      => "FilteredShadow";
         DiffuseSignal       => "DiffuseSignal";
         ReconstructionGuides => "ReconstructionGuides";
+        ReconstructionInputs => "ReconstructionInputs";
+
+        // GI Screen Probes & Radiance / Irradiance Volumes
+        GiResources         => "GiResources";
+        GiPrevious          => "GiPrevious";
+        UniformProbes       => "UniformProbes";
+        UncoveredSurfaces   => "UncoveredSurfaces";
+        GiPlacement         => "GiPlacement";
+        GiSeeds             => "GiSeeds";
+        GiRayQueue          => "GiRayQueue";
+        GiFirstHit          => "GiFirstHit";
+        GiBounceQueue       => "GiBounceQueue";
+        GiRayLights         => "GiRayLights";
+        GiDirections        => "GiDirections";
+        GiDenoised1         => "GiDenoised1";
+        GiDenoised2         => "GiDenoised2";
+        GiFiltered          => "GiFiltered";
+        GiProbes            => "GiProbes";
+        GiPixels            => "GiPixels";
+        RadianceVolume      => "RadianceVolume";
+        RadianceDemand      => "RadianceDemand";
+        RadiancePriorities  => "RadiancePriorities";
+        RadianceCutoff      => "RadianceCutoff";
+        RadianceQueue       => "RadianceQueue";
+        RadianceBrdf        => "RadianceBrdf";
+        RadianceTiles       => "RadianceTiles";
+        RadianceRaw         => "RadianceRaw";
+        RadianceFiltered    => "RadianceFiltered";
+        IrradianceVolume    => "IrradianceVolume";
+        IrradianceDemand    => "IrradianceDemand";
+        IrradiancePriorities => "IrradiancePriorities";
+        IrradianceCutoff    => "IrradianceCutoff";
+        IrradianceQueue     => "IrradianceQueue";
+        FieldOffsets        => "FieldOffsets";
+        IrradianceTiles     => "IrradianceTiles";
+        IrradianceRaw       => "IrradianceRaw";
+        IrradianceFiltered  => "IrradianceFiltered";
+        FieldRays           => "FieldRays";
+        FieldIrradiance     => "FieldIrradiance";
+        FieldMoments        => "FieldMoments";
+        FieldSamples        => "FieldSamples";
+        FieldPixels         => "FieldPixels";
 
         // VSM & Ray Tracing
+        DynamicMask         => "DynamicMask";
+        DirtyPages          => "DirtyPages";
+        ShadowJobs          => "ShadowJobs";
+        IndexedShadowLists  => "IndexedShadowLists";
+        VsmDepth            => "VsmDepth";
+        FarDepth            => "FarDepth";
         VsmPool             => "VsmPool";
         VsmMapping          => "VsmMapping";
         TLAS                => "TLAS";
@@ -86,12 +172,41 @@ pub mod prod {
         Histogram           => "Histogram", async = true;
         Exposure            => "Exposure", async = true;
 
-        // Frame inputs
+        // Frame inputs & RT orchestration products
+        RetiredSlot         => "RetiredSlot";
+        PageRequests        => "PageRequests";
+        Counters            => "Counters";
+        Assets              => "Assets";
+        AssetDelta          => "AssetDelta";
+        MeshTable           => "MeshTable";
+        GeometryPages       => "GeometryPages";
+        AssemblyRefs        => "AssemblyRefs";
+        RayMeshes           => "RayMeshes";
+        SkinPalette         => "SkinPalette";
+        SkinBuffer          => "SkinBuffer";
+        Staging             => "Staging";
+        Lights              => "Lights";
+        LightBuffer         => "LightBuffer";
+        Camera              => "Camera";
+        Geometry            => "Geometry";
+        Transforms          => "Transforms";
+        Surfaces            => "Surfaces";
+        Motion              => "Motion";
+        Materials           => "Materials";
+        Textures            => "Textures";
+        Instances           => "Instances";
+        DrawBatches         => "DrawBatches";
+        GeometryHints       => "GeometryHints";
+        GeometryReads       => "GeometryReads";
         View                => "View";
         ShadowView          => "ShadowView";
-        LightBuffer         => "LightBuffer";
-        Materials           => "Materials";
-        Instances           => "Instances";
+        SceneTables         => "SceneTables";
+        TexturePages        => "TexturePages";
+        StreamStats         => "StreamStats";
+        RayStats            => "RayStats";
+        Targets             => "Targets";
+        Readback            => "Readback";
+        Feedback            => "Feedback";
     }
 
     /// Single source of truth for transient image products eligible for `AsyncCompute` overlap.
@@ -119,7 +234,8 @@ pub mod prod {
 }
 
 /// Compile-time typed key for shared GPU compute / transient buffers, binding a logical name
-/// to an exact Rust element type `T` so two features cannot silently alias incompatible layouts.
+/// to an exact Rust element or layout marker type `T` so two features cannot silently alias
+/// incompatible buffer layouts.
 #[derive(Debug)]
 pub struct BufferKey<T: ?Sized + 'static> {
     pub name: &'static str,
@@ -153,6 +269,94 @@ impl<T: Sized + 'static> BufferKey<T> {
     pub const fn stride_bytes(self) -> u64 {
         std::mem::size_of::<T>() as u64
     }
+}
+
+/// Canonical typed [`BufferKey`] definitions shared across render features so every compute,
+/// transient, and history buffer allocation enforces `TypeId` agreement.
+pub mod buf {
+    use super::BufferKey;
+    use crate::layout::lighting_stride;
+
+    /// Semantic marker for composite header+payload GPU buffers whose exact byte size is computed dynamically.
+    #[derive(Clone, Copy, Debug)]
+    pub struct WorldCacheLayout;
+    #[derive(Clone, Copy, Debug)]
+    pub struct GiProbeLayout;
+    #[derive(Clone, Copy, Debug)]
+    pub struct GiDirectionAtlasLayout;
+    #[derive(Clone, Copy, Debug)]
+    pub struct RadianceVolumeLayout;
+    #[derive(Clone, Copy, Debug)]
+    pub struct RadianceScratchLayout;
+    #[derive(Clone, Copy, Debug)]
+    pub struct LightVisibilityHistoryLayout;
+    #[derive(Clone, Copy, Debug)]
+    pub struct IndirectQueueLayout;
+
+    // Effects & Particles
+    pub const WORLD_POINTS: BufferKey<[f32; 4]> = BufferKey::new("WorldPoints");
+    pub const PARTICLE_ENERGY: BufferKey<u32> = BufferKey::new("ParticleEnergy");
+    pub const SPECULAR_SIGNAL: BufferKey<[u32; 2]> = BufferKey::new("SpecularSignal");
+    pub const SPECULAR_PATH: [BufferKey<[u8; lighting_stride::SPECULAR_PATH as usize]>; 2] = [
+        BufferKey::new("SpecularPathA"),
+        BufferKey::new("SpecularPathB"),
+    ];
+
+    // Denoise & Lighting pixel histories
+    pub const SHADOW_HISTORY: [BufferKey<[u32; 4]>; 2] = [
+        BufferKey::new("ShadowHistoryA"),
+        BufferKey::new("ShadowHistoryB"),
+    ];
+    pub const REFLECTION_HISTORY: [BufferKey<[u32; 4]>; 2] = [
+        BufferKey::new("ReflectionHistoryA"),
+        BufferKey::new("ReflectionHistoryB"),
+    ];
+    pub const DIRECT_HISTORY: [BufferKey<[u8; lighting_stride::DIRECT_RECORD as usize]>; 2] = [
+        BufferKey::new("DirectHistoryA"),
+        BufferKey::new("DirectHistoryB"),
+    ];
+    pub const LIGHT_VISIBILITY_HISTORY: [BufferKey<LightVisibilityHistoryLayout>; 2] = [
+        BufferKey::new("LightVisibilityA"),
+        BufferKey::new("LightVisibilityB"),
+    ];
+    pub const GI_ATLAS: [BufferKey<GiDirectionAtlasLayout>; 2] =
+        [BufferKey::new("GiAtlasA"), BufferKey::new("GiAtlasB")];
+    pub const GI_PIXELS: [BufferKey<[u32; 4]>; 2] =
+        [BufferKey::new("GiPixelsA"), BufferKey::new("GiPixelsB")];
+    pub const FIELD_PIXELS: [BufferKey<[u32; 4]>; 2] = [
+        BufferKey::new("FieldPixelsA"),
+        BufferKey::new("FieldPixelsB"),
+    ];
+
+    // Lighting / GI / World Cache / Irradiance compute & transient buffers & queues
+    pub const WORLD_CACHE: BufferKey<WorldCacheLayout> = BufferKey::new("WorldCache");
+    pub const WORLD_VERTICES: BufferKey<[u8; lighting_stride::WC_VERTEX as usize]> =
+        BufferKey::new("WorldVertices");
+    pub const WORLD_LIGHT_SUMS: BufferKey<IndirectQueueLayout> = BufferKey::new("WorldLightSums");
+    pub const MEGA_LIGHT_CELLS: BufferKey<[u8; lighting_stride::LIGHT_PACKET as usize]> =
+        BufferKey::new("MegaLightCells");
+    pub const MEGA_LIGHT_CELLS_FULL: BufferKey<[u8; lighting_stride::LIGHT_PACKET as usize]> =
+        BufferKey::new("MegaLightCellsFull");
+    pub const MEGA_LIGHT_WORK: BufferKey<IndirectQueueLayout> = BufferKey::new("MegaLightWork");
+    pub const MEGA_LIGHT_WORK_FULL: BufferKey<IndirectQueueLayout> =
+        BufferKey::new("MegaLightWorkFull");
+    pub const LIGHT_VISIBILITY_VOTES: BufferKey<[u8; lighting_stride::VISIBILITY_TILE as usize]> =
+        BufferKey::new("LightVisibilityVotes");
+    pub const SKY_SPECULAR: BufferKey<u32> = BufferKey::new("SkySpecular");
+    pub const DIFFUSE_EXITANCE: BufferKey<u32> = BufferKey::new("DiffuseExitance");
+    pub const STOCHASTIC_DIRECT: BufferKey<[u8; lighting_stride::DIRECT_SIGNAL as usize]> =
+        BufferKey::new("StochasticDirect");
+    pub const DIFFUSE_HIT_GUIDE: BufferKey<u32> = BufferKey::new("DiffuseHitGuide");
+    pub const GI_PROBES: BufferKey<GiProbeLayout> = BufferKey::new("GiProbes");
+    pub const GI_BRDF: BufferKey<[u8; lighting_stride::PROBE_SH as usize]> =
+        BufferKey::new("GiBrdf");
+    pub const GI_FILTERED: BufferKey<GiDirectionAtlasLayout> = BufferKey::new("GiFiltered");
+    pub const GI_SCRATCH: BufferKey<GiDirectionAtlasLayout> = BufferKey::new("GiScratch");
+    pub const GI_RAY_QUEUE: BufferKey<IndirectQueueLayout> = BufferKey::new("GiRayQueue");
+    pub const GI_BOUNCE_QUEUE: BufferKey<IndirectQueueLayout> = BufferKey::new("GiBounceQueue");
+    pub const GI_RAY_LIGHTS: BufferKey<[u32; 2]> = BufferKey::new("GiRayLights");
+    pub const IRRADIANCE_SAMPLES: BufferKey<[u8; lighting_stride::FIELD_SAMPLE as usize]> =
+        BufferKey::new("IrradianceSamples");
 }
 
 /// Marker trait for open, extensible render-feature capability / signal demands registered via

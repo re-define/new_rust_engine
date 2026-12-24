@@ -13,12 +13,11 @@ mod wind;
 pub use khr_blas::{FarFieldTlas, FarFieldTlasConfig, KhrBlasPool};
 pub(crate) use persistent::RayUpdatePipelines;
 
-use crate::{
-    GpuCommand, GpuSystemGraph, RdgBufferUsage, RenderSnapshot, cluster_templates::ClusterTemplate,
-    snapshot::pack_unorm8x4,
-};
+use crate::{GpuCommand, GpuSystemGraph, RdgBufferUsage, RenderSnapshot, snapshot::pack_unorm8x4};
 use anyhow::Result;
-use engine_assets::{AssetRegistry, MaterialKey, MeshAsset, NaniteAssemblyAsset};
+use engine_assets::{
+    AssetRegistry, MaterialKey, MeshAsset, NaniteAssemblyAsset, cluster_templates::ClusterTemplate,
+};
 use engine_core::{AssetHandle, AssetId};
 use engine_rhi::{BufferHandle, BufferUsage, GeometryInstanceFlags, PipelineHandle};
 use engine_rhi_vulkan::{GpuBuffer, MAX_FRAMES_IN_FLIGHT, VulkanDevice, mega::*};

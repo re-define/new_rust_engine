@@ -2,7 +2,6 @@
 //! resource-dependent GPU systems for the RHI.
 
 pub mod blackboard;
-pub use engine_assets::cluster_templates;
 mod config;
 mod context;
 mod exposure;
@@ -50,7 +49,7 @@ pub use gpu_scene::{
 pub use layout::cluster_args;
 pub use paging::PageBudgets;
 pub use pipeline_registry::{FeatureStorage, PipelineRegistry};
-pub use products::{BufferKey, DemandSet, RenderDemand, demand, prod};
+pub use products::{BufferKey, DemandSet, RenderDemand, buf, demand, prod};
 pub use ray_scene::{FarFieldTlas, FarFieldTlasConfig, KhrBlasPool};
 pub use rdg::{
     DispatchSize, GpuCommand, GpuSystemGraph, ObservedPassLifetimes, QueueBatch, RdgAliasRegion,

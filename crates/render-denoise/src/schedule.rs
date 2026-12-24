@@ -1,18 +1,18 @@
 //! Logical products and replacement slots. Concrete GPU accesses live with each kernel.
 use crate::{RelaxAtrousDenoiser, Temporal};
-use engine_render_core::{RenderSystemGraph, SystemSpec as S};
+use engine_render_core::{GraphProduct, RenderSystemGraph, SystemSpec as S, prod};
 
 pub fn add_shadow_filter(g: &mut RenderSystemGraph) {
     g.add(
         S::new("TemporalShadow")
             .reads(&[
-                "ShadowMask",
-                "MotionVectors",
-                "Visibility",
-                "View",
-                "GBuffer",
+                prod::ShadowMask::NAME,
+                prod::MotionVectors::NAME,
+                prod::Visibility::NAME,
+                prod::View::NAME,
+                prod::GBuffer::NAME,
             ])
-            .writes(&["FilteredShadow"]),
+            .writes(&[prod::FilteredShadow::NAME]),
         Temporal::Shadow,
     );
 }
@@ -20,8 +20,14 @@ pub fn add_shadow_filter(g: &mut RenderSystemGraph) {
 pub fn add_diffuse_filter(g: &mut RenderSystemGraph) {
     g.add(
         S::new("RelaxAtrous")
-            .reads(&["Direct", "Indirect", "GBuffer", "Visibility", "SkySpecular"])
-            .writes(&["ResolvedLighting"]),
+            .reads(&[
+                prod::Direct::NAME,
+                prod::Indirect::NAME,
+                prod::GBuffer::NAME,
+                prod::Visibility::NAME,
+                prod::SkySpecular::NAME,
+            ])
+            .writes(&[prod::ResolvedLighting::NAME]),
         RelaxAtrousDenoiser,
     );
 }
@@ -30,14 +36,14 @@ pub fn add_reflection_filter(g: &mut RenderSystemGraph) {
     g.add(
         S::new("TemporalReflections")
             .reads(&[
-                "SpecularSignal",
-                "MotionVectors",
-                "Visibility",
-                "View",
-                "GBuffer",
-                "WorldLightGrid",
+                prod::SpecularSignal::NAME,
+                prod::MotionVectors::NAME,
+                prod::Visibility::NAME,
+                prod::View::NAME,
+                prod::GBuffer::NAME,
+                prod::WorldLightGrid::NAME,
             ])
-            .writes(&["FilteredSpecular"]),
+            .writes(&[prod::FilteredSpecular::NAME]),
         Temporal::Reflection,
     );
 }

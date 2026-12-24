@@ -776,7 +776,7 @@ pub(super) fn install(
         engine_runtime::SystemSpec::new("AfterlightCrowdGrid")
             .after(&["SceneQuery"])
             .before(&["NpcMover"])
-            .reads(&["MoverComponent"])
+            .reads(&[<engine_runtime::wprod::MoverComponent as engine_runtime::GraphProduct>::NAME])
             .writes(&["CrowdSpatialGrid"]),
         move |world, _ctx, _cmd| {
             ped_probes_scratch.clear();

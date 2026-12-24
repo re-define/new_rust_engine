@@ -23,7 +23,7 @@ pub use simulation::{
     SimulationActivationConfig,
 };
 
-pub use engine_core::system_graph::SystemSpec;
+pub use engine_core::system_graph::{GraphProduct, SystemSpec};
 pub use engine_core::time::{FrameInput, FrameTime, TimeMode};
 pub use engine_core::trace::Trace;
 pub use engine_jobs::{
@@ -38,7 +38,7 @@ pub use render_thread::{RenderThread, RenderThreadMetrics};
 pub use runtime::{
     AgentCheckpoint, AgentController, AgentView, AnimationEvents, EngineConfig, EngineRuntime,
     FrameOutcome, NpcAgent, NpcMoverSystem, PhysicsFeedback, PosePublicationStats, PreparedSurface,
-    QueryStamp, SceneQueries, WorldSystemGraph,
+    QueryStamp, SceneQueries, WorldSystemGraph, wprod,
 };
 pub use telemetry::{
     ChunkEntityEntry, ChunkInspectorSnapshot, ChunkSummaryItem, GpuBatch, GpuFrame, GpuPass,

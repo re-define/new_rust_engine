@@ -1470,7 +1470,7 @@ pub(super) fn install(
         engine_runtime::SystemSpec::new("AfterlightTraffic")
             .after(&["StreamingCommit"])
             .before(&["PreSimulation"])
-            .reads(&["FrameTime"])
+            .reads(&[<engine_runtime::wprod::FrameTime as engine_runtime::GraphProduct>::NAME])
             .writes(&["TrafficTransform", "VehicleTrafficState"]),
         move |world, ctx, cmd| {
             let frame_id = ctx.time.frame_id;

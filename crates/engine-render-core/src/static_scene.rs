@@ -110,7 +110,8 @@ pub struct StaticScene {
     pages: Arc<[Arc<StaticPage>]>,
     pub has_wind: bool,
     dependencies: HashSet<AssetId>,
-    cursor: AssetCursor,
+    mesh_cursor: AssetCursor,
+    material_cursor: AssetCursor,
     leaf_m: f32,
     archive: Option<archive::Archive>,
 }
@@ -320,10 +321,17 @@ pub fn refresh(world: &mut World, assets: &AssetRegistry) -> Result<()> {
     let Some(scene) = world.resource_mut::<StaticScene>() else {
         return Ok(());
     };
-    let delta = assets.poll_changes(&mut scene.cursor);
-    if !delta.any_of::<MeshAsset>(|id| scene.dependencies.contains(&id))
-        && !delta.any_of::<MaterialAsset>(|id| scene.dependencies.contains(&id))
-    {
+    let mesh_delta = assets.poll_changes_of::<MeshAsset>(&mut scene.mesh_cursor);
+    let mat_delta = assets.poll_changes_of::<MaterialAsset>(&mut scene.material_cursor);
+    let mesh_hit = match mesh_delta.as_slice() {
+        Some(ids) => ids.iter().any(|id| scene.dependencies.contains(id)),
+        None => true,
+    };
+    let mat_hit = match mat_delta.as_slice() {
+        Some(ids) => ids.iter().any(|id| scene.dependencies.contains(id)),
+        None => true,
+    };
+    if !mesh_hit && !mat_hit {
         return Ok(());
     }
     let mut source = build::Sources::default();

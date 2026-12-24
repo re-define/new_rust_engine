@@ -47,7 +47,8 @@ pub struct RenderWorld {
     dependents: HashMap<Source, HashSet<BlockId>>,
     dirty: HashSet<BlockId>,
     discontinuities: HashSet<EntityId>,
-    asset_cursor: engine_assets::AssetCursor,
+    mesh_cursor: engine_assets::AssetCursor,
+    assembly_cursor: engine_assets::AssetCursor,
     foliage_offsets: (Option<u32>, Option<u32>),
     stats: RenderPageStats,
 }
@@ -548,7 +549,10 @@ impl ExtractionCache {
         //   entries directly with zero `world.fast_geo_pages()` scan or `HashSet` allocations.
         let mut fast_geo_static_pages: Vec<Arc<crate::static_scene::StaticPage>> = Vec::new();
         let mut fast_geo_static_rows = 0usize;
-        let current_asset_rev = render.asset_cursor.revision();
+        let current_asset_rev = render
+            .mesh_cursor
+            .revision()
+            .wrapping_add(render.assembly_cursor.revision());
         let current_foliage = render.foliage_offsets;
         let world_switched = self.fast_geo_world != world.world_id();
         let missed_fg = world.messages_missed(&self.fast_geo_cursor);

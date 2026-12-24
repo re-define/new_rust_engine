@@ -1,7 +1,7 @@
 //! Logical feature replacement boundaries. Traversal depth and Hi-Z levels
 //! depend on this frame, so those systems produce one GPU node per level.
 use super::*;
-use engine_render_core::{RenderSystemGraph, SystemSpec as S};
+use engine_render_core::{GraphProduct, RenderSystemGraph, SystemSpec as S, prod};
 
 #[derive(Clone, Copy)]
 pub(crate) enum VisibilityStage {
@@ -23,18 +23,18 @@ use VisibilityStage::*;
 pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("InstancePatches")
-            .reads(&["SceneTables"])
-            .writes(&["Instances"]),
+            .reads(&[prod::SceneTables::NAME])
+            .writes(&[prod::Instances::NAME]),
         InstancePatches,
     );
     g.add(
         S::new("VisibilityClear").writes(&[
-            "Visibility",
-            "DepthBuckets",
-            "Counters",
-            "ClusterArgs",
-            "WantedPages",
-            "GeometryFeedback",
+            prod::Visibility::NAME,
+            prod::DepthBuckets::NAME,
+            prod::Counters::NAME,
+            prod::ClusterArgs::NAME,
+            prod::WantedPages::NAME,
+            prod::GeometryFeedback::NAME,
         ]),
         Clear,
     );
@@ -51,106 +51,143 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
         let hiz = phase.choose("HiZMid", "HiZFinal");
         g.add(
             S::new(instances)
-                .reads(&["Instances", "HiZ", "DrawBatches", "View"])
-                .writes(&["VisibleInstances", "DeferredInstances", "Counters"]),
+                .reads(&[
+                    prod::Instances::NAME,
+                    prod::HiZ::NAME,
+                    prod::DrawBatches::NAME,
+                    prod::View::NAME,
+                ])
+                .writes(&[
+                    prod::VisibleInstances::NAME,
+                    prod::DeferredInstances::NAME,
+                    prod::Counters::NAME,
+                ]),
             Instances(phase),
         );
         if phase == Phase::Main {
             g.add(
                 S::new("ClusterSeed")
                     .reads(&[
-                        "Instances",
-                        "View",
-                        "GeometryPages",
-                        "SkinBuffer",
-                        "Materials",
-                        "HiZ",
+                        prod::Instances::NAME,
+                        prod::View::NAME,
+                        prod::GeometryPages::NAME,
+                        prod::SkinBuffer::NAME,
+                        prod::Materials::NAME,
+                        prod::HiZ::NAME,
                     ])
-                    .writes(&["NodeQueue", "Candidates", "ClusterArgs", "DeferredNodes"]),
+                    .writes(&[
+                        prod::NodeQueue::NAME,
+                        prod::Candidates::NAME,
+                        prod::ClusterArgs::NAME,
+                        prod::DeferredNodes::NAME,
+                    ]),
                 Seed,
             );
         }
         g.add(
             S::new(traverse)
                 .reads(&[
-                    "Instances",
-                    "View",
-                    "GeometryPages",
-                    "SkinBuffer",
-                    "HiZ",
-                    "Materials",
+                    prod::Instances::NAME,
+                    prod::View::NAME,
+                    prod::GeometryPages::NAME,
+                    prod::SkinBuffer::NAME,
+                    prod::HiZ::NAME,
+                    prod::Materials::NAME,
                 ])
-                .writes(&["NodeQueue", "Candidates", "DeferredNodes", "ClusterArgs"]),
+                .writes(&[
+                    prod::NodeQueue::NAME,
+                    prod::Candidates::NAME,
+                    prod::DeferredNodes::NAME,
+                    prod::ClusterArgs::NAME,
+                ]),
             Traverse(phase),
         );
         g.add(
             S::new(cut)
                 .reads(&[
-                    "Candidates",
-                    "Instances",
-                    "View",
-                    "SkinBuffer",
-                    "HiZ",
-                    "Materials",
+                    prod::Candidates::NAME,
+                    prod::Instances::NAME,
+                    prod::View::NAME,
+                    prod::SkinBuffer::NAME,
+                    prod::HiZ::NAME,
+                    prod::Materials::NAME,
                 ])
                 .writes(&[
-                    "Triangles",
-                    "Bricks",
-                    "DepthBuckets",
-                    "ClusterArgs",
-                    "GeometryFeedback",
+                    prod::Triangles::NAME,
+                    prod::Bricks::NAME,
+                    prod::DepthBuckets::NAME,
+                    prod::ClusterArgs::NAME,
+                    prod::GeometryFeedback::NAME,
                 ]),
             Occlusion(phase),
         );
-        g.add(S::new(prefix).writes(&["DepthBuckets"]), Prefix(phase));
+        g.add(
+            S::new(prefix).writes(&[prod::DepthBuckets::NAME]),
+            Prefix(phase),
+        );
         g.add(
             S::new(soft)
-                .reads(&["Bricks", "DepthBuckets", "ClusterArgs"])
-                .writes(&["SortedSoft"]),
+                .reads(&[
+                    prod::Bricks::NAME,
+                    prod::DepthBuckets::NAME,
+                    prod::ClusterArgs::NAME,
+                ])
+                .writes(&[prod::SortedSoft::NAME]),
             ScatterSoft(phase),
         );
         g.add(
             S::new(hardware)
-                .reads(&["Bricks", "DepthBuckets", "ClusterArgs"])
-                .writes(&["SortedHardware"]),
+                .reads(&[
+                    prod::Bricks::NAME,
+                    prod::DepthBuckets::NAME,
+                    prod::ClusterArgs::NAME,
+                ])
+                .writes(&[prod::SortedHardware::NAME]),
             ScatterHardware(phase),
         );
         g.add(
             S::new(raster)
                 .reads(&[
-                    "View",
-                    "Instances",
-                    "SkinBuffer",
-                    "Materials",
-                    "TexturePages",
-                    "ClusterArgs",
-                    "VisibleInstances",
-                    "Triangles",
-                    "SortedHardware",
+                    prod::View::NAME,
+                    prod::Instances::NAME,
+                    prod::SkinBuffer::NAME,
+                    prod::Materials::NAME,
+                    prod::TexturePages::NAME,
+                    prod::ClusterArgs::NAME,
+                    prod::VisibleInstances::NAME,
+                    prod::Triangles::NAME,
+                    prod::SortedHardware::NAME,
                 ])
-                .writes(&["Visibility", "Depth"]),
+                .writes(&[prod::Visibility::NAME, prod::Depth::NAME]),
             Hardware(phase),
         );
         g.add(
             S::new(triangles)
                 .reads(&[
-                    "View",
-                    "Instances",
-                    "SkinBuffer",
-                    "Triangles",
-                    "ClusterArgs",
+                    prod::View::NAME,
+                    prod::Instances::NAME,
+                    prod::SkinBuffer::NAME,
+                    prod::Triangles::NAME,
+                    prod::ClusterArgs::NAME,
                 ])
-                .writes(&["Visibility"]),
+                .writes(&[prod::Visibility::NAME]),
             SoftTriangles(phase),
         );
         g.add(
             S::new(bricks)
-                .reads(&["View", "Instances", "SkinBuffer", "SortedSoft"])
-                .writes(&["Visibility", "ClusterArgs"]),
+                .reads(&[
+                    prod::View::NAME,
+                    prod::Instances::NAME,
+                    prod::SkinBuffer::NAME,
+                    prod::SortedSoft::NAME,
+                ])
+                .writes(&[prod::Visibility::NAME, prod::ClusterArgs::NAME]),
             SoftBricks(phase),
         );
         g.add(
-            S::new(hiz).reads(&["Visibility", "View"]).writes(&["HiZ"]),
+            S::new(hiz)
+                .reads(&[prod::Visibility::NAME, prod::View::NAME])
+                .writes(&[prod::HiZ::NAME]),
             HiZ(phase),
         );
     }

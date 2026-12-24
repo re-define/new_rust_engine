@@ -8,7 +8,7 @@ use engine_render_core::{
     DispatchSize, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
     RenderBlackboard, RenderContext, RenderSystem,
 };
-use engine_render_core::{RdgBufferId, RenderSystemGraph, SystemSpec as S};
+use engine_render_core::{GraphProduct, RdgBufferId, RenderSystemGraph, SystemSpec as S, prod};
 use engine_rhi::PipelineHandle;
 use pipelines::MaterialPipelines;
 
@@ -162,40 +162,57 @@ pub fn add_material_systems(g: &mut RenderSystemGraph) {
 
 pub fn add_material_systems_with(g: &mut RenderSystemGraph, registry: &MaterialPassRegistry) {
     g.add(
-        S::new("MaterialClear").writes(&["BinMetadata", "SvtFeedback"]),
+        S::new("MaterialClear").writes(&[prod::BinMetadata::NAME, prod::SvtFeedback::NAME]),
         Clear,
     );
     g.add(
         S::new("MaterialCount")
             .after(&["HiZFinal"])
-            .reads(&["Visibility", "Instances", "Materials"])
-            .writes(&["ShadingMask", "BinMetadata", "GBuffer", "MotionVectors"]),
+            .reads(&[
+                prod::Visibility::NAME,
+                prod::Instances::NAME,
+                prod::Materials::NAME,
+            ])
+            .writes(&[
+                prod::ShadingMask::NAME,
+                prod::BinMetadata::NAME,
+                prod::GBuffer::NAME,
+                prod::MotionVectors::NAME,
+            ]),
         Count,
     );
     g.add(
-        S::new("MaterialReserve").writes(&["BinMetadata", "BinArgs", "ClusterArgs"]),
+        S::new("MaterialReserve").writes(&[
+            prod::BinMetadata::NAME,
+            prod::BinArgs::NAME,
+            prod::ClusterArgs::NAME,
+        ]),
         Reserve,
     );
     g.add(
         S::new("MaterialScatter")
-            .reads(&["ShadingMask"])
-            .writes(&["BinMetadata", "PixelList"]),
+            .reads(&[prod::ShadingMask::NAME])
+            .writes(&[prod::BinMetadata::NAME, prod::PixelList::NAME]),
         Scatter,
     );
     for &desc in registry.bins() {
         g.add(
             S::new(desc.name)
                 .reads(&[
-                    "Visibility",
-                    "Instances",
-                    "Materials",
-                    "TexturePages",
-                    "SkinBuffer",
-                    "BinArgs",
-                    "PixelList",
-                    "BinMetadata",
+                    prod::Visibility::NAME,
+                    prod::Instances::NAME,
+                    prod::Materials::NAME,
+                    prod::TexturePages::NAME,
+                    prod::SkinBuffer::NAME,
+                    prod::BinArgs::NAME,
+                    prod::PixelList::NAME,
+                    prod::BinMetadata::NAME,
                 ])
-                .writes(&["GBuffer", "MotionVectors", "SvtFeedback"]),
+                .writes(&[
+                    prod::GBuffer::NAME,
+                    prod::MotionVectors::NAME,
+                    prod::SvtFeedback::NAME,
+                ]),
             Shade(desc),
         );
     }

@@ -76,17 +76,17 @@ fn prepare(
     // One blue-noise path per tile. A G-buffer seed is not a material
     // vertex. The final slot is reserved for a cache or sky continuation.
     let paths = t.width.div_ceil(WC_TILE) * t.height.div_ceil(WC_TILE);
-    let cache = env.compute_buffer(rdg, "WorldCache", CACHE_BYTES)?;
+    let cache = env.compute_buffer_bytes(rdg, engine_render_core::buf::WORLD_CACHE, CACHE_BYTES)?;
     if cache.fresh {
         cache.clear(rdg, "InitializeWorldCache");
     }
     let count = u64::from(paths * WC_BOUNCES);
     let vertices =
-        env.transient_buffer(rdg, "WorldVertices", count * lighting_stride::WC_VERTEX)?;
+        env.transient_buffer_typed(rdg, engine_render_core::buf::WORLD_VERTICES, count)?;
     // Per-vertex sums, a row-to-vertex election table and its sparse inverse.
-    let sums = env.transient_queue(
+    let sums = env.transient_queue_bytes(
         rdg,
-        "WorldLightSums",
+        engine_render_core::buf::WORLD_LIGHT_SUMS,
         16 + count * lighting_stride::WC_SUM + ROWS * 4 + count * 4,
     )?;
     let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;

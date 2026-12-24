@@ -9,27 +9,36 @@ pub use publication::PosePublicationStats;
 pub(super) struct RigCache {
     pub(super) entries: HashMap<AssetId, RigBinding>,
     consumers: RigConsumers,
-    asset_cursor: engine_assets::AssetCursor,
+    skeleton_cursor: engine_assets::AssetCursor,
+    mesh_cursor: engine_assets::AssetCursor,
 }
 
 impl RigCache {
     pub(super) fn invalidate_changed(&mut self, assets: &AssetRegistry) {
-        let delta = assets.poll_changes(&mut self.asset_cursor);
-        if delta.is_unchanged() {
+        let skel_delta = assets.poll_changes_of::<SkeletonAsset>(&mut self.skeleton_cursor);
+        let mesh_delta = assets.poll_changes_of::<engine_assets::MeshAsset>(&mut self.mesh_cursor);
+        if skel_delta.is_unchanged() && mesh_delta.is_unchanged() {
             return;
         }
-        match delta.as_slice() {
-            Some(changes) => {
-                for change in changes {
-                    if let Some(rig) = change.cast::<SkeletonAsset>() {
-                        self.consumers.dirty |= self.entries.remove(&rig.id).is_some();
-                    } else if let Some(mesh) = change.cast::<engine_assets::MeshAsset>() {
-                        self.consumers.invalidate_mesh(mesh.id);
-                    }
+        match skel_delta.as_slice() {
+            Some(ids) => {
+                for &id in ids {
+                    self.consumers.dirty |= self.entries.remove(&id).is_some();
                 }
             }
             None => {
                 self.entries.clear();
+                self.consumers = Default::default();
+                return;
+            }
+        }
+        match mesh_delta.as_slice() {
+            Some(ids) => {
+                for &id in ids {
+                    self.consumers.invalidate_mesh(id);
+                }
+            }
+            None => {
                 self.consumers = Default::default();
             }
         }

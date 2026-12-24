@@ -52,7 +52,9 @@ struct PostPush {
 }
 const _: () = assert!(std::mem::size_of::<PostPush>() == 56);
 
-use engine_render_core::{RenderSystemGraph, SystemSpec as S, blackboard::MAX_BLOOM_MIPS};
+use engine_render_core::{
+    GraphProduct, RenderSystemGraph, SystemSpec as S, blackboard::MAX_BLOOM_MIPS, prod,
+};
 
 const DOWN_NAMES: [&str; MAX_BLOOM_MIPS] = [
     "BloomPrefilterDownMip0",
@@ -70,12 +72,12 @@ const UP_NAMES: [&str; MAX_BLOOM_MIPS - 1] = [
     "BloomUpMip4",
 ];
 const MIPS: [&[&str]; MAX_BLOOM_MIPS] = [
-    &["Bloom0"],
-    &["Bloom1"],
-    &["Bloom2"],
-    &["Bloom3"],
-    &["Bloom4"],
-    &["Bloom5"],
+    &[prod::Bloom0::NAME],
+    &[prod::Bloom1::NAME],
+    &[prod::Bloom2::NAME],
+    &[prod::Bloom3::NAME],
+    &[prod::Bloom4::NAME],
+    &[prod::Bloom5::NAME],
 ];
 
 #[derive(Clone, Copy)]
@@ -93,15 +95,15 @@ pub fn add_reconstruction_guides(g: &mut RenderSystemGraph) {
     g.add(
         S::new("ReconstructionGuides")
             .reads(&[
-                "View",
-                "Visibility",
-                "GBuffer",
-                "MotionVectors",
-                "Materials",
-                "SpecularSignal",
-                "DiffuseSignal",
+                prod::View::NAME,
+                prod::Visibility::NAME,
+                prod::GBuffer::NAME,
+                prod::MotionVectors::NAME,
+                prod::Materials::NAME,
+                prod::SpecularSignal::NAME,
+                prod::DiffuseSignal::NAME,
             ])
-            .writes(&["ReconstructionInputs"]),
+            .writes(&[prod::ReconstructionInputs::NAME]),
         ReconstructionGuides,
     );
 }
@@ -113,29 +115,29 @@ pub fn add_post_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("ImageReconstruction")
             .reads(&[
-                "Hdr",
-                "MotionVectors",
-                "PreviousResolvedHdr",
-                "ReconstructionInputs",
+                prod::Hdr::NAME,
+                prod::MotionVectors::NAME,
+                prod::PreviousResolvedHdr::NAME,
+                prod::ReconstructionInputs::NAME,
             ])
-            .writes(&["ResolvedHdr"]),
+            .writes(&[prod::ResolvedHdr::NAME]),
         Reconstruct,
     );
     g.add(
         S::new("ExposureHistogram")
-            .reads(&["ResolvedHdr"])
-            .writes(&["Histogram"]),
+            .reads(&[prod::ResolvedHdr::NAME])
+            .writes(&[prod::Histogram::NAME]),
         Histogram,
     );
     g.add(
         S::new("ExposureAdapt")
-            .reads(&["Histogram"])
-            .writes(&["Exposure"]),
+            .reads(&[prod::Histogram::NAME])
+            .writes(&[prod::Exposure::NAME]),
         Adapt,
     );
     g.add(
         S::new(DOWN_NAMES[0])
-            .reads(&["ResolvedHdr"])
+            .reads(&[prod::ResolvedHdr::NAME])
             .writes(MIPS[0]),
         BloomDown(0),
     );
@@ -157,8 +159,12 @@ pub fn add_post_systems(g: &mut RenderSystemGraph) {
     }
     g.add(
         S::new("Tonemap")
-            .reads(&["ResolvedHdr", "Bloom0", "Exposure"])
-            .writes(&["Ldr"]),
+            .reads(&[
+                prod::ResolvedHdr::NAME,
+                prod::Bloom0::NAME,
+                prod::Exposure::NAME,
+            ])
+            .writes(&[prod::Ldr::NAME]),
         Tonemap,
     );
 }

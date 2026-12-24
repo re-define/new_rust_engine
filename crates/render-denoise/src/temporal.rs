@@ -82,13 +82,13 @@ impl RenderSystem for Temporal {
         }
         let pipes = crate::pipelines::DenoisePipelines::get(env)?;
         let mut paths = [0; 2];
-        let (pass, pipeline, names, source, image) = match self {
+        let (pass, pipeline, keys, source, image) = match self {
             Self::Shadow => {
                 images.push(Image::all(bb.shadow_mask, Access::ShaderSampledRead));
                 (
                     "TemporalShadow",
                     pipes.temporal_shadow,
-                    ["ShadowHistoryA", "ShadowHistoryB"],
+                    engine_render_core::buf::SHADOW_HISTORY,
                     0,
                     rdg.image_info(bb.shadow_mask).sampled_slot,
                 )
@@ -109,7 +109,7 @@ impl RenderSystem for Temporal {
                 (
                     "TemporalReflections",
                     pipes.temporal_specular,
-                    ["ReflectionHistoryA", "ReflectionHistoryB"],
+                    engine_render_core::buf::REFLECTION_HISTORY,
                     samples.address,
                     0,
                 )
@@ -120,7 +120,7 @@ impl RenderSystem for Temporal {
             Self::Shadow => HistorySignal::Shadow,
             Self::Reflection => HistorySignal::Reflection,
         };
-        let history = env.pixel_history(rdg, signal, names, 16)?;
+        let history = env.pixel_history_typed(rdg, signal, keys)?;
         history.declare(rdg, &mut buffers);
         let pc = Push {
             camera: frame.camera_buf.device_address,

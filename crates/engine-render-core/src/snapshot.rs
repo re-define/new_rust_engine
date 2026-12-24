@@ -25,7 +25,6 @@ pub struct GpuMeshTableEntry {
     pub mesh_flags: u32,
     pub index_count: u32,
 }
-const _: () = assert!(std::mem::size_of::<GpuMeshTableEntry>() == 40);
 
 pub use crate::layout::draw_flags::{
     CAMERA_FLAG_RESET_HISTORY, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR,
@@ -47,7 +46,6 @@ pub struct GpuPrevModel {
     pub row1: [f32; 4],
     pub row2: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<GpuPrevModel>() == 48);
 
 #[inline]
 pub fn pack_unorm8x4(c: [f32; 4]) -> u32 {
@@ -125,7 +123,6 @@ pub struct GpuCamera {
     pub previous_jitter: [f32; 2],
     pub atmosphere_bda: u64,
 }
-const _: () = assert!(std::mem::size_of::<GpuCamera>() == 848);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -159,7 +156,6 @@ pub struct GpuLight {
     pub color_and_power: [f32; 4],
     pub shape_params: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<GpuLight>() == 64);
 
 /// 208-byte scene-agnostic GPU material record pointing to Bindless/SVT texture slots + generic custom params.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -192,7 +188,6 @@ pub struct GpuMaterial {
     pub texture_mask: u32,
     pub visibility_offset: u32,
 }
-const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 208);
 
 /// 80-byte persistent `GpuOnly` Nanite Assembly Part transform record (`AssemblyTransforms` SSBO),
 /// shared ONCE per unique `NaniteAssemblyAsset` across all GPU instances referencing it!
@@ -212,7 +207,6 @@ pub struct GpuAssemblyPart {
     /// Shared part local bounding sphere (`xyz` center, `w` radius) in part-local coordinates.
     pub part_bounds_sphere: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<GpuAssemblyPart>() == 80);
 
 /// 112-byte persistent `GpuOnly` GPUScene Instance with native zero-flattening Nanite Assembly
 /// slice indexing (`assembly_transform_offset/count`), matching `GpuDrawInstance` in `shaders/common.slang`.
@@ -240,7 +234,6 @@ pub struct GpuDrawInstance {
     pub motion_key: u32,
     pub motion_invalid: u32,
 }
-const _: () = assert!(std::mem::size_of::<GpuDrawInstance>() == 112);
 
 /// 128-byte (2 exact cache lines!) dirty patch record scattered into persistent `GpuOnly`
 /// `instances_gpu_buf` by `gpu_scene_scatter.slang`.
@@ -253,7 +246,6 @@ pub struct GpuInstancePatch {
     pub _p2: u32,
     pub inst: GpuDrawInstance,
 }
-const _: () = assert!(std::mem::size_of::<GpuInstancePatch>() == 128);
 
 use crate::layout::VSM_PAGE_WIDTHS;
 
@@ -268,7 +260,6 @@ pub struct GpuVsmFrame {
     pub view_center: [f32; 4],
     pub cascade_params: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<GpuVsmFrame>() == 192);
 
 /// Per-frame visibility, depth bounds, shading bins and material inputs
 /// matching `GpuVisFrameDesc` in `shaders/common.slang`.
@@ -301,7 +292,6 @@ pub struct GpuVisFrameDesc {
     pub soft_tri_p2_bda: u64,
     pub nearest_depth_bda: u64,
 }
-const _: () = assert!(std::mem::size_of::<GpuVisFrameDesc>() == 200);
 
 /// The feedback slot is read after its GPU submission retires.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]

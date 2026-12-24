@@ -2,11 +2,10 @@
 
 use super::surfaces::{Batch, append_attributes};
 use super::{cached_template, is_valid_affine};
-use crate::{
-    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue, cluster_templates::ClusterTemplate,
-};
+use crate::{GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue};
 use anyhow::Result;
 use engine_assets::MeshAsset;
+use engine_assets::cluster_templates::ClusterTemplate;
 use engine_core::AssetId;
 use engine_rhi::{BufferHandle, BufferUsage, PipelineHandle};
 use engine_rhi_vulkan::{GpuBuffer, VulkanDevice, mega::*};

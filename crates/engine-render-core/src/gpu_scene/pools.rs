@@ -1,11 +1,20 @@
-//! One asset journal cursor feeds the GeometryPool and SurfacePool systems.
+//! Isolated per-type asset journal cursors feed `GeometryPool`, `SurfacePool`, and assemblies
+//! so bulk-loading one asset type (e.g. textures) never overflows or evicts another type's cache.
 use super::*;
 use engine_assets::{AssetCursor, MaterialParameters, TextureAsset, TextureSet};
 
 #[derive(Default)]
 pub(super) struct AssetChanges {
-    cursor: AssetCursor,
-    pub all: bool,
+    mesh_cursor: AssetCursor,
+    assembly_cursor: AssetCursor,
+    material_cursor: AssetCursor,
+    params_cursor: AssetCursor,
+    texset_cursor: AssetCursor,
+    texture_cursor: AssetCursor,
+    pub all_meshes: bool,
+    pub all_assemblies: bool,
+    pub all_materials: bool,
+    pub all_textures: bool,
     pub meshes: HashSet<AssetId>,
     pub assemblies: HashSet<AssetId>,
     pub materials: HashSet<AssetId>,
@@ -16,37 +25,51 @@ impl GpuSceneCache {
     pub(crate) fn poll_asset_changes(&mut self, assets: &AssetRegistry) {
         self.frame_stamp = self.frame_stamp.wrapping_add(1).max(1);
         let delta = &mut self.asset_changes;
-        let polled = assets.poll_changes(&mut delta.cursor);
-        delta.all = polled.is_overflowed();
-        delta.materials.clear();
-        delta.textures.clear();
         delta.meshes.clear();
         delta.assemblies.clear();
-        if let Some(updates) = polled.as_slice() {
-            for &change in updates {
-                if change.cast::<MaterialAsset>().is_some()
-                    || change.cast::<MaterialParameters>().is_some()
-                    || change.cast::<TextureSet>().is_some()
-                {
-                    delta.materials.insert(change.id);
-                } else if change.cast::<TextureAsset>().is_some() {
-                    delta.textures.insert(change.id);
-                } else if change.cast::<NaniteAssemblyAsset>().is_some() {
-                    delta.assemblies.insert(change.id);
-                } else if change.cast::<MeshAsset>().is_some() {
-                    delta.meshes.insert(change.id);
-                }
-            }
+        delta.materials.clear();
+        delta.textures.clear();
+
+        let d_mesh = assets.poll_changes_of::<MeshAsset>(&mut delta.mesh_cursor);
+        delta.all_meshes = d_mesh.is_overflowed();
+        if let Some(ids) = d_mesh.as_slice() {
+            delta.meshes.extend(ids.iter().copied());
+        }
+
+        let d_asm = assets.poll_changes_of::<NaniteAssemblyAsset>(&mut delta.assembly_cursor);
+        delta.all_assemblies = d_asm.is_overflowed();
+        if let Some(ids) = d_asm.as_slice() {
+            delta.assemblies.extend(ids.iter().copied());
+        }
+
+        let d_mat = assets.poll_changes_of::<MaterialAsset>(&mut delta.material_cursor);
+        let d_params = assets.poll_changes_of::<MaterialParameters>(&mut delta.params_cursor);
+        let d_tset = assets.poll_changes_of::<TextureSet>(&mut delta.texset_cursor);
+        delta.all_materials =
+            d_mat.is_overflowed() || d_params.is_overflowed() || d_tset.is_overflowed();
+        for ids in [d_mat.as_slice(), d_params.as_slice(), d_tset.as_slice()]
+            .into_iter()
+            .flatten()
+        {
+            delta.materials.extend(ids.iter().copied());
+        }
+
+        let d_tex = assets.poll_changes_of::<TextureAsset>(&mut delta.texture_cursor);
+        delta.all_textures = d_tex.is_overflowed();
+        if let Some(ids) = d_tex.as_slice() {
+            delta.textures.extend(ids.iter().copied());
         }
     }
+
     pub fn pooled_mesh_count(&self) -> usize {
         self.meshes.len()
     }
+
     pub(crate) fn refresh_geometry_pool(&mut self, idle_frames: u32) {
         self.retire_assemblies();
         let retire = self.retire_value();
         let epoch = self.frame_stamp;
-        let all = self.asset_changes.all;
+        let all = self.asset_changes.all_meshes;
         let changed = &self.asset_changes.meshes;
         let gap = u64::from(idle_frames.max(MAX_FRAMES_IN_FLIGHT as u32));
         let mut expired = self

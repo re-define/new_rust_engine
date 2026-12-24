@@ -45,7 +45,11 @@ impl RenderSystem for WorldScatter {
     ) -> Result<()> {
         const SIDE: u32 = 13;
         let count = SIDE * SIDE * SIDE;
-        let buffer = env.transient_buffer(rdg, "WorldPoints", u64::from(count) * 16)?;
+        let buffer = env.transient_buffer_typed(
+            rdg,
+            engine_render_core::buf::WORLD_POINTS,
+            u64::from(count),
+        )?;
         let pc = Push {
             camera: env.frame_buffers().camera_buf.device_address,
             points: buffer.address,
@@ -91,10 +95,10 @@ impl RenderSystem for ParticleStage {
             return Ok(());
         }
         if matches!(self, Self::Clear) {
-            let energy = env.transient_buffer(
+            let energy = env.transient_buffer_typed(
                 rdg,
-                "ParticleEnergy",
-                u64::from(t.width) * u64::from(t.height) * 4,
+                engine_render_core::buf::PARTICLE_ENERGY,
+                u64::from(t.width) * u64::from(t.height),
             )?;
             rdg.fill_buffer_on_queue("ParticleClear", RdgQueue::AsyncCompute, energy.id, 0);
             bb.insert_custom(ParticleEnergy(energy));

@@ -225,7 +225,8 @@ impl Sources {
             has_wind: out.pages.iter().any(|p| p.wind),
             pages: out.pages.into(),
             dependencies,
-            cursor: assets.cursor_now(),
+            mesh_cursor: assets.cursor_now_of::<MeshAsset>(),
+            material_cursor: assets.cursor_now_of::<MaterialAsset>(),
             leaf_m: cfg.leaf_m,
             archive: None,
         });

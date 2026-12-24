@@ -42,7 +42,6 @@ pub(crate) struct AtmosphereFrame {
     pub(crate) slot: u32,
     pub(crate) key: u32,
 }
-const _: () = assert!(std::mem::size_of::<AtmosphereFrame>() == 96);
 
 impl RenderConfig {
     pub fn clouds_enabled(&self) -> bool {

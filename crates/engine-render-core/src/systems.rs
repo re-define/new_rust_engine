@@ -75,116 +75,154 @@ pub struct RenderSystemGraph {
 
 impl Default for RenderSystemGraph {
     fn default() -> Self {
+        use crate::prod;
         use Step::*;
         use SystemSpec as S;
+        use engine_core::system_graph::GraphProduct;
         let mut graph = SystemGraph::default();
         graph.add(
             S::new("FeedbackReceive")
-                .reads(&["RetiredSlot"])
-                .writes(&["PageRequests", "Counters"]),
+                .reads(&[prod::RetiredSlot::NAME])
+                .writes(&[prod::PageRequests::NAME, prod::Counters::NAME]),
             FeedbackReceive,
         );
         graph.add(
             S::new("AssetChanges")
-                .reads(&["Assets"])
-                .writes(&["AssetDelta"]),
+                .reads(&[prod::Assets::NAME])
+                .writes(&[prod::AssetDelta::NAME]),
             AssetChanges,
         );
         graph.add(
             S::new("GeometryPool")
                 .after(&["AssetChanges", "FeedbackReceive"])
-                .reads(&["AssetDelta"])
-                .writes(&["MeshTable", "GeometryPages", "AssemblyRefs", "RayMeshes"]),
+                .reads(&[prod::AssetDelta::NAME])
+                .writes(&[
+                    prod::MeshTable::NAME,
+                    prod::GeometryPages::NAME,
+                    prod::AssemblyRefs::NAME,
+                    prod::RayMeshes::NAME,
+                ]),
             GeometryPool,
         );
         graph.add(
             S::new("SurfacePool")
                 .after(&["GeometryPool"])
-                .reads(&["Assets", "AssetDelta", "AssemblyRefs"])
-                .writes(&["Materials", "Textures"]),
+                .reads(&[
+                    prod::Assets::NAME,
+                    prod::AssetDelta::NAME,
+                    prod::AssemblyRefs::NAME,
+                ])
+                .writes(&[prod::Materials::NAME, prod::Textures::NAME]),
             SurfacePool,
         );
         graph.add(
             S::new("SkinUpload")
-                .reads(&["SkinPalette"])
-                .writes(&["SkinBuffer", "Staging"]),
+                .reads(&[prod::SkinPalette::NAME])
+                .writes(&[prod::SkinBuffer::NAME, prod::Staging::NAME]),
             SkinUpload,
         );
         graph.add(
             S::new("LightUpload")
-                .reads(&["Lights"])
-                .writes(&["LightBuffer"]),
+                .reads(&[prod::Lights::NAME])
+                .writes(&[prod::LightBuffer::NAME]),
             LightUpload,
         );
         graph.add(
             S::new("InstanceSync")
                 .after(&["SurfacePool"])
                 .reads(&[
-                    "Camera",
-                    "Geometry",
-                    "Transforms",
-                    "Surfaces",
-                    "Motion",
-                    "SkinPalette",
-                    "Assets",
+                    prod::Camera::NAME,
+                    prod::Geometry::NAME,
+                    prod::Transforms::NAME,
+                    prod::Surfaces::NAME,
+                    prod::Motion::NAME,
+                    prod::SkinPalette::NAME,
+                    prod::Assets::NAME,
                 ])
                 .writes(&[
-                    "MeshTable",
-                    "Materials",
-                    "Textures",
-                    "Instances",
-                    "DrawBatches",
-                    "GeometryHints",
+                    prod::MeshTable::NAME,
+                    prod::Materials::NAME,
+                    prod::Textures::NAME,
+                    prod::Instances::NAME,
+                    prod::DrawBatches::NAME,
+                    prod::GeometryHints::NAME,
                 ]),
             InstanceSync,
         );
         graph.add(
             S::new("GeometryPrefetch")
                 .after(&["InstanceSync", "FeedbackReceive"])
-                .reads(&["PageRequests", "MeshTable", "GeometryHints"])
-                .writes(&["GeometryReads"]),
+                .reads(&[
+                    prod::PageRequests::NAME,
+                    prod::MeshTable::NAME,
+                    prod::GeometryHints::NAME,
+                ])
+                .writes(&[prod::GeometryReads::NAME]),
             GeometryPrefetch,
         );
         graph.add(
             S::new("ViewUniforms")
                 .after(&["GeometryPrefetch", "LightUpload"])
-                .reads(&["Camera", "Instances", "LightBuffer", "Counters", "Textures"])
-                .writes(&["View", "ShadowView"]),
+                .reads(&[
+                    prod::Camera::NAME,
+                    prod::Instances::NAME,
+                    prod::LightBuffer::NAME,
+                    prod::Counters::NAME,
+                    prod::Textures::NAME,
+                ])
+                .writes(&[prod::View::NAME, prod::ShadowView::NAME]),
             ViewUniforms,
         );
         graph.add(
             S::new("SceneTransfer")
                 .after(&["GeometryPrefetch", "SkinUpload"])
-                .reads(&["MeshTable", "Materials"])
-                .writes(&["SceneTables", "Staging"]),
+                .reads(&[prod::MeshTable::NAME, prod::Materials::NAME])
+                .writes(&[prod::SceneTables::NAME, prod::Staging::NAME]),
             SceneTransfer,
         );
         graph.add(
             S::new("TextureStreaming")
                 .after(&["SceneTransfer", "FeedbackReceive"])
-                .reads(&["PageRequests", "Textures"])
-                .writes(&["TexturePages", "Staging"]),
+                .reads(&[prod::PageRequests::NAME, prod::Textures::NAME])
+                .writes(&[prod::TexturePages::NAME, prod::Staging::NAME]),
             TextureStreaming,
         );
         graph.add(
             S::new("GeometryStreaming")
                 .after(&["SceneTransfer", "FeedbackReceive", "ViewUniforms"])
-                .reads(&["GeometryReads", "MeshTable"])
-                .writes(&["GeometryPages", "ShadowView", "Staging"]),
+                .reads(&[prod::GeometryReads::NAME, prod::MeshTable::NAME])
+                .writes(&[
+                    prod::GeometryPages::NAME,
+                    prod::ShadowView::NAME,
+                    prod::Staging::NAME,
+                ]),
             GeometryStreaming,
         );
         graph.add(
             S::new("StreamingStats")
                 .after(&["GeometryStreaming", "TextureStreaming"])
-                .reads(&["Counters", "TexturePages", "GeometryPages"])
-                .writes(&["StreamStats"]),
+                .reads(&[
+                    prod::Counters::NAME,
+                    prod::TexturePages::NAME,
+                    prod::GeometryPages::NAME,
+                ])
+                .writes(&[prod::StreamStats::NAME]),
             StreamingStats,
         );
         graph.add(
             S::new("RayScene")
                 .after(&["SkinUpload", "InstanceSync"])
-                .reads(&["Geometry", "Transforms", "SkinBuffer", "Assets"])
-                .writes(&["TLAS", "RayMeshes", "RayStats"]),
+                .reads(&[
+                    prod::Geometry::NAME,
+                    prod::Transforms::NAME,
+                    prod::SkinBuffer::NAME,
+                    prod::Assets::NAME,
+                ])
+                .writes(&[
+                    prod::TLAS::NAME,
+                    prod::RayMeshes::NAME,
+                    prod::RayStats::NAME,
+                ]),
             RayScene,
         );
         graph.add(
@@ -195,14 +233,14 @@ impl Default for RenderSystemGraph {
                     "TextureStreaming",
                     "RayScene",
                 ])
-                .writes(&["Targets"]),
+                .writes(&[prod::Targets::NAME]),
             BindTargets,
         );
         graph.add(
             S::new("FrameOutput")
                 .after(&["BindTargets", "StreamingStats"])
-                .reads(&["Ldr", "ResolvedHdr"])
-                .writes(&["Readback", "Feedback"]),
+                .reads(&[prod::Ldr::NAME, prod::ResolvedHdr::NAME])
+                .writes(&[prod::Readback::NAME, prod::Feedback::NAME]),
             FrameOutput,
         );
         Self {

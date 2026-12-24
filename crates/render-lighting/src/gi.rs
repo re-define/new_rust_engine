@@ -86,10 +86,10 @@ pub(crate) fn diffuse_guide(
         return Ok(0);
     }
     let t = &env.gpu_scene.targets;
-    let guide = env.transient_buffer(
+    let guide = env.transient_buffer_typed(
         rdg,
-        "DiffuseHitGuide",
-        u64::from(t.width) * u64::from(t.height) * 4,
+        engine_render_core::buf::DIFFUSE_HIT_GUIDE,
+        u64::from(t.width) * u64::from(t.height),
     )?;
     buffers.push((guide.id, Buffer::ComputeStorageWrite));
     bb.insert_custom(engine_render_core::DiffuseSignal(guide));
@@ -107,37 +107,40 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
     let slots = u64::from(count);
     // One contiguous span per tile and a single adaptive allocation head.
     let directory = u64::from(tiles) * 8 + 4;
-    let samples =
-        env.transient_buffer(rdg, "GiProbes", slots * lighting_stride::PROBE + directory)?;
-    let brdf = env.transient_buffer(rdg, "GiBrdf", slots * lighting_stride::PROBE_SH)?;
+    let samples = env.transient_buffer_bytes(
+        rdg,
+        engine_render_core::buf::GI_PROBES,
+        slots * lighting_stride::PROBE + directory,
+    )?;
+    let brdf = env.transient_buffer_typed(rdg, engine_render_core::buf::GI_BRDF, slots)?;
     let bytes = 16 + slots * lighting_stride::DIRECTION_TILE;
     // The filtered directional atlas guides the next distribution.
     // Only the pixel history accumulates lighting across frames.
-    let atlas = env.compute_history(
+    let atlas = env.compute_history_bytes(
         rdg,
         engine_render_core::HistorySignal::Indirect,
-        ["GiAtlasA", "GiAtlasB"],
+        engine_render_core::buf::GI_ATLAS,
         bytes,
     )?;
-    let filtered = env.transient_buffer(rdg, "GiFiltered", bytes)?;
-    let pixels = env.pixel_history(
+    let filtered = env.transient_buffer_bytes(rdg, engine_render_core::buf::GI_FILTERED, bytes)?;
+    let pixels = env.pixel_history_typed(
         rdg,
         engine_render_core::HistorySignal::Indirect,
-        ["GiPixelsA", "GiPixelsB"],
-        16,
+        engine_render_core::buf::GI_PIXELS,
     )?;
     // Eight adaptive candidates per tile retire before directional filtering.
-    let scratch = env.transient_buffer(rdg, "GiScratch", bytes)?;
+    let scratch = env.transient_buffer_bytes(rdg, engine_render_core::buf::GI_SCRATCH, bytes)?;
     let jobs = slots * u64::from(RAYS);
-    let work = env.transient_queue(rdg, "GiRayQueue", 16 + jobs * 4)?;
+    let work =
+        env.transient_queue_bytes(rdg, engine_render_core::buf::GI_RAY_QUEUE, 16 + jobs * 4)?;
     // Only a cache miss with a diffuse receiver can enqueue a second
     // ray. The worst case is one 24-byte job per primary ray.
-    let bounces = env.transient_queue(
+    let bounces = env.transient_queue_bytes(
         rdg,
-        "GiBounceQueue",
+        engine_render_core::buf::GI_BOUNCE_QUEUE,
         16 + jobs * lighting_stride::BOUNCE_JOB,
     )?;
-    let rays = env.transient_buffer(rdg, "GiRayLights", jobs * 8)?;
+    let rays = env.transient_buffer_typed(rdg, engine_render_core::buf::GI_RAY_LIGHTS, jobs)?;
     bb.insert_custom(GiResources {
         seeds: ScreenProbeSeeds { samples, count },
         brdf,

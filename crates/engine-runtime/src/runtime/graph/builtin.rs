@@ -44,6 +44,9 @@ pub mod wprod {
         SkinPalette         => "SkinPalette";
         SpatialIndex        => "SpatialIndex";
         RenderSnapshot      => "RenderSnapshot";
+        FrameTime           => "FrameTime";
+        CelestialFrame      => "CelestialFrame";
+        LightComponent      => "LightComponent";
     }
 }
 

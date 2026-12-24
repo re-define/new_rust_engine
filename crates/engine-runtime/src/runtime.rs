@@ -264,7 +264,7 @@ impl EngineRuntime {
 
         let uaf_stack = TraitStack::default();
 
-        Ok(Self {
+        let mut runtime = Self {
             world,
             higen: None,
             io,
@@ -300,8 +300,8 @@ impl EngineRuntime {
             last_foliage_pose: Vec::new(),
             selected_entity: None,
             inspected_chunk_target: None,
-            ui_commands: crate::UiCommandRegistry::with_builtins(),
-            installed_plugins: vec!["engine::default_ui"],
+            ui_commands: crate::UiCommandRegistry::default(),
+            installed_plugins: Vec::new(),
             cached_chunk_summary: Arc::default(),
             day_cycle_enabled: true,
             tour_enabled: true,
@@ -313,7 +313,9 @@ impl EngineRuntime {
             frame_timeline: engine_telemetry::FrameTimelineHistory::default(),
             last_frame_instant: None,
             smoothed_wall_ms: 16.6,
-        })
+        };
+        runtime.add_plugin(crate::DefaultUiPlugin)?;
+        Ok(runtime)
     }
 
     /// Install an [`crate::EnginePlugin`] onto this runtime (rejects duplicate plugin names).

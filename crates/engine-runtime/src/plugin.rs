@@ -6,7 +6,7 @@
 
 use crate::EngineRuntime;
 use crate::telemetry::{UiCommand, commands as ui_cmd};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use std::any::TypeId;
 use std::collections::HashMap;
 
@@ -189,7 +189,7 @@ impl UiCommandRegistry {
     }
 }
 
-/// Built-in plugin ensuring default Studio UI command handlers are registered.
+/// Built-in plugin installing all standard Studio and engine control `UiCommand` handlers.
 pub struct DefaultUiPlugin;
 
 impl EnginePlugin for DefaultUiPlugin {
@@ -198,10 +198,7 @@ impl EnginePlugin for DefaultUiPlugin {
     }
 
     fn build(&self, runtime: &mut EngineRuntime) -> Result<()> {
-        ensure!(
-            !runtime.ui_commands.is_empty(),
-            "DefaultUiPlugin expects initialized built-in UI command registry"
-        );
+        runtime.ui_commands.register_builtins();
         Ok(())
     }
 }

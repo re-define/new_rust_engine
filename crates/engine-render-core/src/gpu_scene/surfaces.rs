@@ -156,11 +156,12 @@ impl GpuSceneCache {
         }
         let materials = &self.asset_changes.materials;
         let textures = &self.asset_changes.textures;
-        let all = self.asset_changes.all;
-        if all || !materials.is_empty() || !textures.is_empty() {
+        let all_materials = self.asset_changes.all_materials;
+        let all_textures = self.asset_changes.all_textures;
+        if all_materials || all_textures || !materials.is_empty() || !textures.is_empty() {
             let retire = self.retire_value();
             for &(id, usage) in self.surfaces.references.keys() {
-                if all || textures.contains(&id) {
+                if all_textures || textures.contains(&id) {
                     self.vt.release_asset(id, usage, retire);
                 }
             }
@@ -169,9 +170,11 @@ impl GpuSceneCache {
                 .entries
                 .iter()
                 .filter_map(|(&k, e)| {
-                    (all || [k.base, k.parameters, k.textures]
-                        .iter()
-                        .any(|id| materials.contains(id))
+                    (all_materials
+                        || all_textures
+                        || [k.base, k.parameters, k.textures]
+                            .iter()
+                            .any(|id| materials.contains(id))
                         || e.textures.iter().any(|(id, _)| textures.contains(id)))
                     .then_some((e.slot, k))
                 })

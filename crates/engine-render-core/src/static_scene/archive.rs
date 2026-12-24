@@ -267,7 +267,8 @@ pub fn install(
     let scene = StaticScene {
         leaf_m: dir.leaf_m,
         dependencies,
-        cursor: assets.cursor_now(),
+        mesh_cursor: assets.cursor_now_of::<MeshAsset>(),
+        material_cursor: assets.cursor_now_of::<MaterialAsset>(),
         has_wind: dir.pages.iter().any(|p| p.wind),
         pages: dir.pages.into(),
         archive: Some(Archive {

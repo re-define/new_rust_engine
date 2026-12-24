@@ -253,7 +253,7 @@ fn run_transit(
         engine_runtime::SystemSpec::new("AfterlightTransit")
             .after(&["StreamingCommit"])
             .before(&["PreSimulation"])
-            .reads(&["FrameTime"])
+            .reads(&[<engine_runtime::wprod::FrameTime as engine_runtime::GraphProduct>::NAME])
             .writes(&["TransitTransform"]),
         move |_, ctx, cmd| {
             if ctx.time.input.game_s() == 0. {

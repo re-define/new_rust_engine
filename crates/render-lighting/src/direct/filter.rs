@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     ComputeBuffer, DiffuseExitance, GpuCommand, GpuSystemGraph, HistorySignal, PixelHistory,
     RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue, RdgUsage as Access,
-    RenderBlackboard, RenderContext, RenderRequests, RenderSystem, layout::lighting_stride,
+    RenderBlackboard, RenderContext, RenderRequests, RenderSystem, buf,
 };
 
 #[derive(Clone, Copy)]
@@ -22,13 +22,8 @@ pub(super) fn direct_history(
     if !env.config.filter_direct_samples() {
         return Ok(None);
     }
-    env.pixel_history(
-        rdg,
-        HistorySignal::Direct,
-        ["DirectHistoryA", "DirectHistoryB"],
-        lighting_stride::DIRECT_RECORD,
-    )
-    .map(Some)
+    env.pixel_history_typed(rdg, HistorySignal::Direct, buf::DIRECT_HISTORY)
+        .map(Some)
 }
 
 #[repr(C)]

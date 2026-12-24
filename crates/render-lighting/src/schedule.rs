@@ -4,92 +4,105 @@ use crate::{
     DirectLighting, FilterLightVisibility, Gi12, Gtao, IrradianceField, LightGrid, LightingCache,
     ProbeUpdate, SkyLut, WorldLightGrid, WorldOccluders,
 };
-use engine_render_core::{RenderSystemGraph, SystemSpec as S};
+use engine_render_core::{GraphProduct, RenderSystemGraph, SystemSpec as S, prod};
 
 /// Publish the sky, ambient occlusion and the view and world light grids.
 pub fn add_environment_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("CloudField")
-            .reads(&["View"])
-            .writes(&["CloudDensity"]),
+            .reads(&[prod::View::NAME])
+            .writes(&[prod::CloudDensity::NAME]),
         SkyLut::Clouds,
     );
     g.add(
         S::new("SkyTransmittance")
-            .reads(&["View"])
-            .writes(&["Transmittance"]),
+            .reads(&[prod::View::NAME])
+            .writes(&[prod::Transmittance::NAME]),
         SkyLut::Transmittance,
     );
     g.add(
         S::new("SkyMultiScatter")
-            .reads(&["Transmittance"])
-            .writes(&["MultiScatter"]),
+            .reads(&[prod::Transmittance::NAME])
+            .writes(&[prod::MultiScatter::NAME]),
         SkyLut::MultiScatter,
     );
     g.add(
         S::new("SkyView")
             .reads(&[
-                "View",
-                "CloudDensity",
-                "LightBuffer",
-                "Transmittance",
-                "MultiScatter",
+                prod::View::NAME,
+                prod::CloudDensity::NAME,
+                prod::LightBuffer::NAME,
+                prod::Transmittance::NAME,
+                prod::MultiScatter::NAME,
             ])
-            .writes(&["SkyView"]),
+            .writes(&[prod::SkyView::NAME]),
         SkyLut::View,
     );
     g.add(
         S::new("SkyAerial")
             .reads(&[
-                "View",
-                "CloudDensity",
-                "LightBuffer",
-                "Transmittance",
-                "MultiScatter",
+                prod::View::NAME,
+                prod::CloudDensity::NAME,
+                prod::LightBuffer::NAME,
+                prod::Transmittance::NAME,
+                prod::MultiScatter::NAME,
             ])
-            .writes(&["SkyAerial"]),
+            .writes(&[prod::SkyAerial::NAME]),
         SkyLut::Aerial,
     );
     g.add(
         S::new("SkyIrradiance")
-            .reads(&["View", "LightBuffer", "SkyView", "Transmittance"])
-            .writes(&["SkySH"]),
+            .reads(&[
+                prod::View::NAME,
+                prod::LightBuffer::NAME,
+                prod::SkyView::NAME,
+                prod::Transmittance::NAME,
+            ])
+            .writes(&[prod::SkySH::NAME]),
         SkyLut::Irradiance,
     );
     g.add(
         S::new("SkyPrefilter")
-            .reads(&["SkyView"])
-            .writes(&["SkyPrefilter"]),
+            .reads(&[prod::SkyView::NAME])
+            .writes(&[prod::SkyPrefilter::NAME]),
         SkyLut::Prefilter,
     );
     g.add(
         S::new("GtaoSample")
-            .reads(&["Visibility", "GBuffer"])
-            .writes(&["RawAO"]),
+            .reads(&[prod::Visibility::NAME, prod::GBuffer::NAME])
+            .writes(&[prod::RawAO::NAME]),
         Gtao::Sample,
     );
     g.add(
         S::new("GtaoBilateral")
-            .reads(&["RawAO", "Visibility", "GBuffer"])
-            .writes(&["AO"]),
+            .reads(&[
+                prod::RawAO::NAME,
+                prod::Visibility::NAME,
+                prod::GBuffer::NAME,
+            ])
+            .writes(&[prod::AO::NAME]),
         Gtao::Bilateral,
     );
     g.add(
         S::new("LightGrid")
-            .reads(&["LightBuffer", "View"])
-            .writes(&["LightGrid"]),
+            .reads(&[prod::LightBuffer::NAME, prod::View::NAME])
+            .writes(&[prod::LightGrid::NAME]),
         LightGrid,
     );
     g.add(
         S::new("WorldLightGrid")
-            .reads(&["LightBuffer", "View"])
-            .writes(&["WorldLampGrid"]),
+            .reads(&[prod::LightBuffer::NAME, prod::View::NAME])
+            .writes(&[prod::WorldLampGrid::NAME]),
         WorldLightGrid,
     );
     g.add(
         S::new("WorldOccluders")
-            .reads(&["View", "WorldLampGrid", "Instances"])
-            .writes(&["WorldLightGrid"]),
+            .reads(&[
+                prod::View::NAME,
+                prod::WorldLampGrid::NAME,
+                prod::Instances::NAME,
+            ])
+            .writes(&[prod::WorldLightGrid::NAME]),
         WorldOccluders,
     );
 }
@@ -99,93 +112,96 @@ pub fn add_direct_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("MegaLightsGenerate")
             .reads(&[
-                "View",
-                "GBuffer",
-                "Visibility",
-                "MotionVectors",
-                "Materials",
-                "LightBuffer",
-                "LightGrid",
-                "WorldLightGrid",
+                prod::View::NAME,
+                prod::GBuffer::NAME,
+                prod::Visibility::NAME,
+                prod::MotionVectors::NAME,
+                prod::Materials::NAME,
+                prod::LightBuffer::NAME,
+                prod::LightGrid::NAME,
+                prod::WorldLightGrid::NAME,
             ])
-            .writes(&["LightProposals"]),
+            .writes(&[prod::LightProposals::NAME]),
         DirectLighting::Generate,
     );
     g.add(
         S::new("MegaLightsVisibility")
             .reads(&[
-                "View",
-                "Visibility",
-                "LightProposals",
-                "HiZ",
-                "ShadingMask",
-                "TLAS",
-                "LightBuffer",
-                "Materials",
+                prod::View::NAME,
+                prod::Visibility::NAME,
+                prod::LightProposals::NAME,
+                prod::HiZ::NAME,
+                prod::ShadingMask::NAME,
+                prod::TLAS::NAME,
+                prod::LightBuffer::NAME,
+                prod::Materials::NAME,
             ])
-            .writes(&["LocalLightSamples", "LightVisibilityVotes"]),
+            .writes(&[
+                prod::LocalLightSamples::NAME,
+                prod::LightVisibilityVotes::NAME,
+            ]),
         DirectLighting::Visibility,
     );
     g.add(
         S::new("DirectLighting")
             .reads(&[
-                "WorldLightGrid",
-                "MotionVectors",
-                "CloudDensity",
-                "GBuffer",
-                "Visibility",
-                "ShadowMask",
-                "FilteredShadow",
-                "LocalLightSamples",
-                "Materials",
-                "LightBuffer",
-                "LightGrid",
-                "View",
-                "AO",
-                "SkyPrefilter",
-                "SkySH",
-                "TLAS",
+                prod::WorldLightGrid::NAME,
+                prod::MotionVectors::NAME,
+                prod::CloudDensity::NAME,
+                prod::GBuffer::NAME,
+                prod::Visibility::NAME,
+                prod::ShadowMask::NAME,
+                prod::FilteredShadow::NAME,
+                prod::LocalLightSamples::NAME,
+                prod::Materials::NAME,
+                prod::LightBuffer::NAME,
+                prod::LightGrid::NAME,
+                prod::View::NAME,
+                prod::AO::NAME,
+                prod::SkyPrefilter::NAME,
+                prod::SkySH::NAME,
+                prod::TLAS::NAME,
             ])
             .writes(&[
-                "Direct",
-                "DiffuseExitance",
-                "Indirect",
-                "SkySpecular",
-                "StochasticDirect",
+                prod::Direct::NAME,
+                prod::DiffuseExitance::NAME,
+                prod::Indirect::NAME,
+                prod::SkySpecular::NAME,
+                prod::StochasticDirect::NAME,
             ]),
         DirectLighting::Shade,
     );
     g.add(
         S::new("FilterLightVisibility")
-            .reads(&["View", "LightVisibilityVotes"])
-            .writes(&["LightVisibility"]),
+            .reads(&[prod::View::NAME, prod::LightVisibilityVotes::NAME])
+            .writes(&[prod::LightVisibility::NAME]),
         FilterLightVisibility,
     );
     g.add(
         S::new("TemporalDirect")
             .reads(&[
-                "StochasticDirect",
-                "MotionVectors",
-                "Visibility",
-                "View",
-                "GBuffer",
-                "WorldLightGrid",
-                "Materials",
+                prod::StochasticDirect::NAME,
+                prod::MotionVectors::NAME,
+                prod::Visibility::NAME,
+                prod::View::NAME,
+                prod::GBuffer::NAME,
+                prod::WorldLightGrid::NAME,
+                prod::Materials::NAME,
             ])
-            .writes(&["DirectHistory"]),
+            .writes(&[prod::DirectHistory::NAME]),
         DirectFilter::Temporal,
     );
     g.add(
         S::new("SpatialDirect")
             .reads(&[
-                "DirectHistory",
-                "StochasticDirect",
-                "GBuffer",
-                "Materials",
-                "Visibility",
-                "View",
+                prod::DirectHistory::NAME,
+                prod::StochasticDirect::NAME,
+                prod::GBuffer::NAME,
+                prod::Materials::NAME,
+                prod::Visibility::NAME,
+                prod::View::NAME,
             ])
-            .writes(&["Direct", "DiffuseExitance"]),
+            .writes(&[prod::Direct::NAME, prod::DiffuseExitance::NAME]),
         DirectFilter::Spatial,
     );
 }
@@ -202,71 +218,79 @@ pub fn add_indirect_systems(g: &mut RenderSystemGraph) {
 fn world_cache(g: &mut RenderSystemGraph) {
     g.add(
         S::new("PrepareWorldCache")
-            .reads(&["View"])
-            .writes(&["WorldAllocator"]),
+            .reads(&[prod::View::NAME])
+            .writes(&[prod::WorldAllocator::NAME]),
         LightingCache::Prepare,
     );
     g.add(
         S::new("RetireWorldCache")
-            .reads(&["View", "WorldAllocator", "WorldLightGrid"])
-            .writes(&["WorldRetired", "WorldSums"]),
+            .reads(&[
+                prod::View::NAME,
+                prod::WorldAllocator::NAME,
+                prod::WorldLightGrid::NAME,
+            ])
+            .writes(&[prod::WorldRetired::NAME, prod::WorldSums::NAME]),
         LightingCache::Retire,
     );
     g.add(
         S::new("DefragWorldCache")
-            .reads(&["WorldRetired"])
-            .writes(&["WorldDirectory"]),
+            .reads(&[prod::WorldRetired::NAME])
+            .writes(&[prod::WorldDirectory::NAME]),
         LightingCache::Defrag,
     );
     g.add(
         S::new("TraceWorldCache")
             .reads(&[
-                "View",
-                "HiZ",
-                "WorldDirectory",
-                "SkyPrefilter",
-                "WorldLightGrid",
-                "TLAS",
-                "Materials",
-                "GBuffer",
-                "DiffuseExitance",
-                "Visibility",
-                "MotionVectors",
+                prod::View::NAME,
+                prod::HiZ::NAME,
+                prod::WorldDirectory::NAME,
+                prod::SkyPrefilter::NAME,
+                prod::WorldLightGrid::NAME,
+                prod::TLAS::NAME,
+                prod::Materials::NAME,
+                prod::GBuffer::NAME,
+                prod::DiffuseExitance::NAME,
+                prod::Visibility::NAME,
+                prod::MotionVectors::NAME,
             ])
-            .writes(&["WorldPaths", "WorldReservations"]),
+            .writes(&[prod::WorldPaths::NAME, prod::WorldReservations::NAME]),
         LightingCache::Trace,
     );
     g.add(
         S::new("DirectWorldCache")
             .reads(&[
-                "View",
-                "WorldPaths",
-                "WorldReservations",
-                "WorldLightGrid",
-                "LightBuffer",
-                "Materials",
-                "TLAS",
-                "CloudDensity",
+                prod::View::NAME,
+                prod::WorldPaths::NAME,
+                prod::WorldReservations::NAME,
+                prod::WorldLightGrid::NAME,
+                prod::LightBuffer::NAME,
+                prod::Materials::NAME,
+                prod::TLAS::NAME,
+                prod::CloudDensity::NAME,
             ])
-            .writes(&["LitWorldPaths"]),
+            .writes(&[prod::LitWorldPaths::NAME]),
         LightingCache::Direct,
     );
     g.add(
         S::new("PropagateWorldCache")
             .reads(&[
-                "View",
-                "LitWorldPaths",
-                "WorldSums",
-                "WorldLightGrid",
-                "CloudDensity",
+                prod::View::NAME,
+                prod::LitWorldPaths::NAME,
+                prod::WorldSums::NAME,
+                prod::WorldLightGrid::NAME,
+                prod::CloudDensity::NAME,
             ])
-            .writes(&["WorldObservations"]),
+            .writes(&[prod::WorldObservations::NAME]),
         LightingCache::Propagate,
     );
     g.add(
         S::new("PublishWorldCache")
-            .reads(&["View", "WorldObservations", "WorldReservations"])
-            .writes(&["WorldCache"]),
+            .reads(&[
+                prod::View::NAME,
+                prod::WorldObservations::NAME,
+                prod::WorldReservations::NAME,
+            ])
+            .writes(&[prod::WorldCache::NAME]),
         LightingCache::Publish,
     );
 }
@@ -274,47 +298,62 @@ fn world_cache(g: &mut RenderSystemGraph) {
 fn place_probes(g: &mut RenderSystemGraph) {
     g.add(
         S::new("GiPrepare")
-            .reads(&["View", "TLAS", "LightBuffer", "WorldCache"])
-            .writes(&["GiResources", "GiPrevious"]),
+            .reads(&[
+                prod::View::NAME,
+                prod::TLAS::NAME,
+                prod::LightBuffer::NAME,
+                prod::WorldCache::NAME,
+            ])
+            .writes(&[prod::GiResources::NAME, prod::GiPrevious::NAME]),
         Gi12::Prepare,
     );
     g.add(
         S::new("GiPlaceUniform")
-            .reads(&["View", "GiResources", "GBuffer", "Materials", "Visibility"])
-            .writes(&["UniformProbes"]),
+            .reads(&[
+                prod::View::NAME,
+                prod::GiResources::NAME,
+                prod::GBuffer::NAME,
+                prod::Materials::NAME,
+                prod::Visibility::NAME,
+            ])
+            .writes(&[prod::UniformProbes::NAME]),
         Gi12::Place,
     );
     g.add(
         S::new("GiMarkAdaptive")
             .reads(&[
-                "View",
-                "UniformProbes",
-                "GBuffer",
-                "Materials",
-                "Visibility",
+                prod::View::NAME,
+                prod::UniformProbes::NAME,
+                prod::GBuffer::NAME,
+                prod::Materials::NAME,
+                prod::Visibility::NAME,
             ])
-            .writes(&["UncoveredSurfaces"]),
+            .writes(&[prod::UncoveredSurfaces::NAME]),
         Gi12::Mark,
     );
     g.add(
         S::new("GiSpawnAdaptive")
-            .reads(&["UniformProbes", "UncoveredSurfaces", "View"])
-            .writes(&["GiPlacement"]),
+            .reads(&[
+                prod::UniformProbes::NAME,
+                prod::UncoveredSurfaces::NAME,
+                prod::View::NAME,
+            ])
+            .writes(&[prod::GiPlacement::NAME]),
         Gi12::Spawn,
     );
     g.add(
         S::new("GiProjectBrdf")
             .reads(&[
-                "GiPlacement",
-                "View",
-                "GBuffer",
-                "Visibility",
-                "Materials",
-                "MotionVectors",
-                "GiPrevious",
-                "WorldLightGrid",
+                prod::GiPlacement::NAME,
+                prod::View::NAME,
+                prod::GBuffer::NAME,
+                prod::Visibility::NAME,
+                prod::Materials::NAME,
+                prod::MotionVectors::NAME,
+                prod::GiPrevious::NAME,
+                prod::WorldLightGrid::NAME,
             ])
-            .writes(&["GiSeeds"]),
+            .writes(&[prod::GiSeeds::NAME]),
         Gi12::ProjectBrdf,
     );
 }
@@ -326,37 +365,59 @@ const fn pick<const IRRADIANCE: bool>(r: &'static str, i: &'static str) -> &'sta
 fn add_probe_volume<const IRRADIANCE: bool>(g: &mut RenderSystemGraph) {
     struct Specs<const IRRADIANCE: bool>;
     impl<const IRRADIANCE: bool> Specs<IRRADIANCE> {
-        const VOLUME: &str = pick::<IRRADIANCE>("RadianceVolume", "IrradianceVolume");
-        const DEMAND: &str = pick::<IRRADIANCE>("RadianceDemand", "IrradianceDemand");
-        const PRIORITIES: &str = pick::<IRRADIANCE>("RadiancePriorities", "IrradiancePriorities");
-        const CUTOFF: &str = pick::<IRRADIANCE>("RadianceCutoff", "IrradianceCutoff");
-        const QUEUE: &str = pick::<IRRADIANCE>("RadianceQueue", "IrradianceQueue");
-        const GUIDE_OUT: &str = pick::<IRRADIANCE>("RadianceBrdf", "FieldOffsets");
-        const TILES: &str = pick::<IRRADIANCE>("RadianceTiles", "IrradianceTiles");
-        const RAW: &str = pick::<IRRADIANCE>("RadianceRaw", "IrradianceRaw");
-        const FILTERED: &str = pick::<IRRADIANCE>("RadianceFiltered", "IrradianceFiltered");
-        const PUBLISHED: &str = pick::<IRRADIANCE>("DirectionalCache", "FieldRays");
+        const VOLUME: &str =
+            pick::<IRRADIANCE>(prod::RadianceVolume::NAME, prod::IrradianceVolume::NAME);
+        const DEMAND: &str =
+            pick::<IRRADIANCE>(prod::RadianceDemand::NAME, prod::IrradianceDemand::NAME);
+        const PRIORITIES: &str = pick::<IRRADIANCE>(
+            prod::RadiancePriorities::NAME,
+            prod::IrradiancePriorities::NAME,
+        );
+        const CUTOFF: &str =
+            pick::<IRRADIANCE>(prod::RadianceCutoff::NAME, prod::IrradianceCutoff::NAME);
+        const QUEUE: &str =
+            pick::<IRRADIANCE>(prod::RadianceQueue::NAME, prod::IrradianceQueue::NAME);
+        const GUIDE_OUT: &str =
+            pick::<IRRADIANCE>(prod::RadianceBrdf::NAME, prod::FieldOffsets::NAME);
+        const TILES: &str =
+            pick::<IRRADIANCE>(prod::RadianceTiles::NAME, prod::IrradianceTiles::NAME);
+        const RAW: &str = pick::<IRRADIANCE>(prod::RadianceRaw::NAME, prod::IrradianceRaw::NAME);
+        const FILTERED: &str =
+            pick::<IRRADIANCE>(prod::RadianceFiltered::NAME, prod::IrradianceFiltered::NAME);
+        const PUBLISHED: &str =
+            pick::<IRRADIANCE>(prod::DirectionalCache::NAME, prod::FieldRays::NAME);
 
         const ALL: [(S, ProbeUpdate<IRRADIANCE>); 10] = [
             (
                 S::new(pick::<IRRADIANCE>("RadianceBegin", "IrradianceBegin"))
-                    .reads(&["View"])
+                    .reads(&[prod::View::NAME])
                     .writes(&[Self::VOLUME]),
                 ProbeUpdate::Begin,
             ),
             (
                 S::new(pick::<IRRADIANCE>("RadianceMark", "IrradianceMark"))
                     .reads(if IRRADIANCE {
-                        &["View", Self::VOLUME, "Visibility", "GBuffer"]
+                        &[
+                            prod::View::NAME,
+                            Self::VOLUME,
+                            prod::Visibility::NAME,
+                            prod::GBuffer::NAME,
+                        ]
                     } else {
-                        &["View", Self::VOLUME, "GiSeeds", "Visibility", "GBuffer"]
+                        &[
+                            prod::View::NAME,
+                            Self::VOLUME,
+                            prod::GiSeeds::NAME,
+                            prod::Visibility::NAME,
+                            prod::GBuffer::NAME,
+                        ]
                     })
                     .writes(&[Self::DEMAND]),
                 ProbeUpdate::Mark,
             ),
             (
                 S::new(pick::<IRRADIANCE>("RadianceRank", "IrradianceRank"))
-                    .reads(&["View", Self::DEMAND, "WorldLightGrid"])
+                    .reads(&[prod::View::NAME, Self::DEMAND, prod::WorldLightGrid::NAME])
                     .writes(&[Self::PRIORITIES]),
                 ProbeUpdate::Rank,
             ),
@@ -378,9 +439,20 @@ fn add_probe_volume<const IRRADIANCE: bool>(g: &mut RenderSystemGraph) {
                     "IrradianceRelocate",
                 ))
                 .reads(if IRRADIANCE {
-                    &["View", Self::QUEUE, "Visibility", "GBuffer"]
+                    &[
+                        prod::View::NAME,
+                        Self::QUEUE,
+                        prod::Visibility::NAME,
+                        prod::GBuffer::NAME,
+                    ]
                 } else {
-                    &["View", Self::QUEUE, "GiSeeds", "Visibility", "GBuffer"]
+                    &[
+                        prod::View::NAME,
+                        Self::QUEUE,
+                        prod::GiSeeds::NAME,
+                        prod::Visibility::NAME,
+                        prod::GBuffer::NAME,
+                    ]
                 })
                 .writes(&[Self::GUIDE_OUT]),
                 ProbeUpdate::Guide,
@@ -397,33 +469,38 @@ fn add_probe_volume<const IRRADIANCE: bool>(g: &mut RenderSystemGraph) {
             (
                 S::new(pick::<IRRADIANCE>("RadianceTrace", "IrradianceTrace"))
                     .reads(&[
-                        "View",
-                        "WorldCache",
+                        prod::View::NAME,
+                        prod::WorldCache::NAME,
                         Self::QUEUE,
                         Self::TILES,
-                        "Materials",
-                        "LightBuffer",
-                        "WorldLightGrid",
-                        "TLAS",
-                        "GBuffer",
-                        "Visibility",
-                        "MotionVectors",
-                        "DiffuseExitance",
-                        "CloudDensity",
-                        "SkySH",
+                        prod::Materials::NAME,
+                        prod::LightBuffer::NAME,
+                        prod::WorldLightGrid::NAME,
+                        prod::TLAS::NAME,
+                        prod::GBuffer::NAME,
+                        prod::Visibility::NAME,
+                        prod::MotionVectors::NAME,
+                        prod::DiffuseExitance::NAME,
+                        prod::CloudDensity::NAME,
+                        prod::SkySH::NAME,
                     ])
                     .writes(&[Self::RAW]),
                 ProbeUpdate::Trace,
             ),
             (
                 S::new(pick::<IRRADIANCE>("RadianceFilter", "IrradianceFilter"))
-                    .reads(&[Self::RAW, Self::QUEUE, "View", "WorldLightGrid"])
+                    .reads(&[
+                        Self::RAW,
+                        Self::QUEUE,
+                        prod::View::NAME,
+                        prod::WorldLightGrid::NAME,
+                    ])
                     .writes(&[Self::FILTERED]),
                 ProbeUpdate::Filter,
             ),
             (
                 S::new(pick::<IRRADIANCE>("RadiancePublish", "IrradiancePublish"))
-                    .reads(&[Self::FILTERED, Self::QUEUE, "View"])
+                    .reads(&[Self::FILTERED, Self::QUEUE, prod::View::NAME])
                     .writes(&[Self::PUBLISHED]),
                 ProbeUpdate::Publish,
             ),
@@ -438,103 +515,128 @@ fn gather_probes(g: &mut RenderSystemGraph) {
     g.add(
         S::new("GiScheduleRays")
             .reads(&[
-                "GiSeeds",
-                "DirectionalCache",
-                "WorldLightGrid",
-                "View",
-                "MotionVectors",
-                "GiPrevious",
+                prod::GiSeeds::NAME,
+                prod::DirectionalCache::NAME,
+                prod::WorldLightGrid::NAME,
+                prod::View::NAME,
+                prod::MotionVectors::NAME,
+                prod::GiPrevious::NAME,
             ])
-            .writes(&["GiRayQueue"]),
+            .writes(&[prod::GiRayQueue::NAME]),
         Gi12::Schedule,
     );
     g.add(
         S::new("GiTrace")
             .reads(&[
-                "View",
-                "HiZ",
-                "CloudDensity",
-                "GiSeeds",
-                "GiRayQueue",
-                "WorldCache",
-                "DirectionalCache",
-                "WorldLightGrid",
-                "Materials",
-                "TLAS",
-                "LightBuffer",
-                "GBuffer",
-                "MotionVectors",
-                "DiffuseExitance",
-                "Visibility",
+                prod::View::NAME,
+                prod::HiZ::NAME,
+                prod::CloudDensity::NAME,
+                prod::GiSeeds::NAME,
+                prod::GiRayQueue::NAME,
+                prod::WorldCache::NAME,
+                prod::DirectionalCache::NAME,
+                prod::WorldLightGrid::NAME,
+                prod::Materials::NAME,
+                prod::TLAS::NAME,
+                prod::LightBuffer::NAME,
+                prod::GBuffer::NAME,
+                prod::MotionVectors::NAME,
+                prod::DiffuseExitance::NAME,
+                prod::Visibility::NAME,
             ])
-            .writes(&["GiFirstHit", "GiBounceQueue"]),
+            .writes(&[prod::GiFirstHit::NAME, prod::GiBounceQueue::NAME]),
         Gi12::Trace,
     );
     g.add(
         S::new("GiBounce")
             .reads(&[
-                "View",
-                "CloudDensity",
-                "GiFirstHit",
-                "GiRayQueue",
-                "GiBounceQueue",
-                "WorldCache",
-                "WorldLightGrid",
-                "Materials",
-                "TLAS",
-                "LightBuffer",
-                "GBuffer",
-                "MotionVectors",
-                "DiffuseExitance",
-                "Visibility",
+                prod::View::NAME,
+                prod::CloudDensity::NAME,
+                prod::GiFirstHit::NAME,
+                prod::GiRayQueue::NAME,
+                prod::GiBounceQueue::NAME,
+                prod::WorldCache::NAME,
+                prod::WorldLightGrid::NAME,
+                prod::Materials::NAME,
+                prod::TLAS::NAME,
+                prod::LightBuffer::NAME,
+                prod::GBuffer::NAME,
+                prod::MotionVectors::NAME,
+                prod::DiffuseExitance::NAME,
+                prod::Visibility::NAME,
             ])
-            .writes(&["GiRayLights"]),
+            .writes(&[prod::GiRayLights::NAME]),
         Gi12::Bounce,
     );
     g.add(
         S::new("GiScatter")
-            .reads(&["View", "GiSeeds", "GiRayLights", "GiRayQueue"])
-            .writes(&["GiDirections"]),
+            .reads(&[
+                prod::View::NAME,
+                prod::GiSeeds::NAME,
+                prod::GiRayLights::NAME,
+                prod::GiRayQueue::NAME,
+            ])
+            .writes(&[prod::GiDirections::NAME]),
         Gi12::Scatter,
     );
     g.add(
         S::new("GiFilter1")
-            .reads(&["View", "GiSeeds", "GiDirections"])
-            .writes(&["GiDenoised1"]),
+            .reads(&[
+                prod::View::NAME,
+                prod::GiSeeds::NAME,
+                prod::GiDirections::NAME,
+            ])
+            .writes(&[prod::GiDenoised1::NAME]),
         Gi12::Filter1,
     );
     g.add(
         S::new("GiFilter2")
-            .reads(&["View", "GiSeeds", "GiDenoised1"])
-            .writes(&["GiDenoised2"]),
+            .reads(&[
+                prod::View::NAME,
+                prod::GiSeeds::NAME,
+                prod::GiDenoised1::NAME,
+            ])
+            .writes(&[prod::GiDenoised2::NAME]),
         Gi12::Filter2,
     );
     g.add(
         S::new("GiFilter3")
-            .reads(&["View", "GiSeeds", "GiDenoised2"])
-            .writes(&["GiFiltered"]),
+            .reads(&[
+                prod::View::NAME,
+                prod::GiSeeds::NAME,
+                prod::GiDenoised2::NAME,
+            ])
+            .writes(&[prod::GiFiltered::NAME]),
         Gi12::Filter3,
     );
     g.add(
         S::new("GiIntegrate")
-            .reads(&["View", "GiSeeds", "GiFiltered"])
-            .writes(&["GiProbes"]),
+            .reads(&[
+                prod::View::NAME,
+                prod::GiSeeds::NAME,
+                prod::GiFiltered::NAME,
+            ])
+            .writes(&[prod::GiProbes::NAME]),
         Gi12::Integrate,
     );
     g.add(
         S::new("GiResolve")
             .reads(&[
-                "WorldCache",
-                "WorldLightGrid",
-                "GiResources",
-                "GiPrevious",
-                "GiProbes",
-                "MotionVectors",
-                "GBuffer",
-                "Visibility",
-                "Indirect",
+                prod::WorldCache::NAME,
+                prod::WorldLightGrid::NAME,
+                prod::GiResources::NAME,
+                prod::GiPrevious::NAME,
+                prod::GiProbes::NAME,
+                prod::MotionVectors::NAME,
+                prod::GBuffer::NAME,
+                prod::Visibility::NAME,
+                prod::Indirect::NAME,
             ])
-            .writes(&["Indirect", "GiPixels", "DiffuseSignal"]),
+            .writes(&[
+                prod::Indirect::NAME,
+                prod::GiPixels::NAME,
+                prod::DiffuseSignal::NAME,
+            ]),
         Gi12::Resolve,
     );
 }
@@ -543,46 +645,50 @@ fn irradiance_field(g: &mut RenderSystemGraph) {
     add_probe_volume::<true>(g);
     g.add(
         S::new("IrradianceIntegrate")
-            .reads(&["FieldRays", "IrradianceQueue"])
-            .writes(&["FieldIrradiance"]),
+            .reads(&[prod::FieldRays::NAME, prod::IrradianceQueue::NAME])
+            .writes(&[prod::FieldIrradiance::NAME]),
         IrradianceField::Integrate,
     );
     g.add(
         S::new("IrradianceOcclusion")
-            .reads(&["FieldRays", "IrradianceQueue"])
-            .writes(&["FieldMoments"]),
+            .reads(&[prod::FieldRays::NAME, prod::IrradianceQueue::NAME])
+            .writes(&[prod::FieldMoments::NAME]),
         IrradianceField::Occlusion,
     );
     g.add(
         S::new("IrradianceInterpolate")
             .reads(&[
-                "View",
-                "FieldIrradiance",
-                "FieldMoments",
-                "Visibility",
-                "Materials",
-                "GBuffer",
-                "MotionVectors",
+                prod::View::NAME,
+                prod::FieldIrradiance::NAME,
+                prod::FieldMoments::NAME,
+                prod::Visibility::NAME,
+                prod::Materials::NAME,
+                prod::GBuffer::NAME,
+                prod::MotionVectors::NAME,
             ])
-            .writes(&["FieldSamples"]),
+            .writes(&[prod::FieldSamples::NAME]),
         IrradianceField::Interpolate,
     );
     g.add(
         S::new("IrradianceResolve")
             .reads(&[
-                "View",
-                "FieldSamples",
-                "FieldIrradiance",
-                "FieldMoments",
-                "WorldCache",
-                "WorldLightGrid",
-                "GBuffer",
-                "Visibility",
-                "Materials",
-                "MotionVectors",
-                "Indirect",
+                prod::View::NAME,
+                prod::FieldSamples::NAME,
+                prod::FieldIrradiance::NAME,
+                prod::FieldMoments::NAME,
+                prod::WorldCache::NAME,
+                prod::WorldLightGrid::NAME,
+                prod::GBuffer::NAME,
+                prod::Visibility::NAME,
+                prod::Materials::NAME,
+                prod::MotionVectors::NAME,
+                prod::Indirect::NAME,
             ])
-            .writes(&["Indirect", "FieldPixels", "DiffuseSignal"]),
+            .writes(&[
+                prod::Indirect::NAME,
+                prod::FieldPixels::NAME,
+                prod::DiffuseSignal::NAME,
+            ]),
         IrradianceField::Resolve,
     );
 }

@@ -20,7 +20,8 @@ impl GpuSceneCache {
         let epoch = self.frame_stamp;
         let changes = &self.asset_changes;
         self.asset_to_assembly_slice.retain(|id, entry| {
-            if changes.all
+            if changes.all_assemblies
+                || changes.all_meshes
                 || entry.touched + (MAX_FRAMES_IN_FLIGHT as u64) < epoch
                 || changes.assemblies.contains(id)
                 || (!changes.meshes.is_empty()

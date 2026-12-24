@@ -1,136 +1,175 @@
 //! Logical products and replacement slots. Concrete GPU accesses live with each kernel.
 use crate::{RayShadows, Vsm};
-use engine_render_core::{RenderSystemGraph, SystemSpec as S};
+use engine_render_core::{GraphProduct, RenderSystemGraph, SystemSpec as S, prod};
 
 /// Both backends publish ShadowMask. Only the selected backend records work.
 pub fn add_shadow_systems(g: &mut RenderSystemGraph) {
     g.add(
         S::new("RayShadow")
-            .reads(&["GBuffer", "Visibility", "TLAS", "View", "Materials"])
-            .writes(&["ShadowMask"]),
+            .reads(&[
+                prod::GBuffer::NAME,
+                prod::Visibility::NAME,
+                prod::TLAS::NAME,
+                prod::View::NAME,
+                prod::Materials::NAME,
+            ])
+            .writes(&[prod::ShadowMask::NAME]),
         RayShadows,
     );
     g.add(
-        S::new("VsmClearMask").writes(&["DynamicMask"]),
+        S::new("VsmClearMask").writes(&[prod::DynamicMask::NAME]),
         Vsm::ClearMask,
     );
     g.add(
         S::new("VsmInvalidate")
             .reads(&[
-                "Instances",
-                "ShadowView",
-                "SkinBuffer",
-                "Materials",
-                "GeometryPages",
+                prod::Instances::NAME,
+                prod::ShadowView::NAME,
+                prod::SkinBuffer::NAME,
+                prod::Materials::NAME,
+                prod::GeometryPages::NAME,
             ])
-            .writes(&["DynamicMask"]),
+            .writes(&[prod::DynamicMask::NAME]),
         Vsm::Invalidate,
     );
     g.add(
         S::new("VsmMark")
             .after(&["HiZFinal"])
-            .reads(&["Visibility", "ShadowView"])
-            .writes(&["WantedPages"]),
+            .reads(&[prod::Visibility::NAME, prod::ShadowView::NAME])
+            .writes(&[prod::WantedPages::NAME]),
         Vsm::Mark,
     );
     g.add(
         S::new("VsmAllocate")
-            .reads(&["WantedPages", "DynamicMask"])
-            .writes(&["VsmMapping", "DirtyPages"]),
+            .reads(&[prod::WantedPages::NAME, prod::DynamicMask::NAME])
+            .writes(&[prod::VsmMapping::NAME, prod::DirtyPages::NAME]),
         Vsm::Allocate,
     );
     g.add(
         S::new("ShadowTraversal")
             .reads(&[
-                "GeometryPages",
-                "VsmMapping",
-                "WantedPages",
-                "Instances",
-                "Materials",
-                "SkinBuffer",
+                prod::GeometryPages::NAME,
+                prod::VsmMapping::NAME,
+                prod::WantedPages::NAME,
+                prod::Instances::NAME,
+                prod::Materials::NAME,
+                prod::SkinBuffer::NAME,
             ])
-            .writes(&["NodeQueue", "Candidates", "ClusterArgs"]),
+            .writes(&[
+                prod::NodeQueue::NAME,
+                prod::Candidates::NAME,
+                prod::ClusterArgs::NAME,
+            ]),
         Vsm::Traverse,
     );
     g.add(
         S::new("ShadowCull")
             .reads(&[
-                "GeometryPages",
-                "VsmMapping",
-                "Candidates",
-                "Instances",
-                "Materials",
-                "SkinBuffer",
+                prod::GeometryPages::NAME,
+                prod::VsmMapping::NAME,
+                prod::Candidates::NAME,
+                prod::Instances::NAME,
+                prod::Materials::NAME,
+                prod::SkinBuffer::NAME,
             ])
-            .writes(&["NodeQueue", "ShadowJobs", "ClusterArgs", "GeometryFeedback"]),
+            .writes(&[
+                prod::NodeQueue::NAME,
+                prod::ShadowJobs::NAME,
+                prod::ClusterArgs::NAME,
+                prod::GeometryFeedback::NAME,
+            ]),
         Vsm::Cull,
     );
     g.add(
-        S::new("ShadowCheck").writes(&["ShadowJobs", "VsmMapping", "ClusterArgs"]),
+        S::new("ShadowCheck").writes(&[
+            prod::ShadowJobs::NAME,
+            prod::VsmMapping::NAME,
+            prod::ClusterArgs::NAME,
+        ]),
         Vsm::Check,
     );
     g.add(
         S::new("ShadowRetry")
             .reads(&[
-                "GeometryPages",
-                "VsmMapping",
-                "WantedPages",
-                "Instances",
-                "Materials",
-                "SkinBuffer",
+                prod::GeometryPages::NAME,
+                prod::VsmMapping::NAME,
+                prod::WantedPages::NAME,
+                prod::Instances::NAME,
+                prod::Materials::NAME,
+                prod::SkinBuffer::NAME,
             ])
-            .writes(&["NodeQueue", "ShadowJobs", "ClusterArgs", "GeometryFeedback"]),
+            .writes(&[
+                prod::NodeQueue::NAME,
+                prod::ShadowJobs::NAME,
+                prod::ClusterArgs::NAME,
+                prod::GeometryFeedback::NAME,
+            ]),
         Vsm::Retry,
     );
     g.add(
-        S::new("ShadowCheckRetry").writes(&["ShadowJobs", "VsmMapping", "ClusterArgs"]),
+        S::new("ShadowCheckRetry").writes(&[
+            prod::ShadowJobs::NAME,
+            prod::VsmMapping::NAME,
+            prod::ClusterArgs::NAME,
+        ]),
         Vsm::CheckRetry,
     );
     g.add(
         S::new("IndexedShadowCull")
-            .reads(&["Instances", "VsmMapping", "WantedPages", "DrawBatches"])
-            .writes(&["IndexedShadowLists"]),
+            .reads(&[
+                prod::Instances::NAME,
+                prod::VsmMapping::NAME,
+                prod::WantedPages::NAME,
+                prod::DrawBatches::NAME,
+            ])
+            .writes(&[prod::IndexedShadowLists::NAME]),
         Vsm::Indexed,
     );
     g.add(
         S::new("VsmClearTiles")
-            .reads(&["DirtyPages"])
-            .writes(&["VsmDepth"]),
+            .reads(&[prod::DirtyPages::NAME])
+            .writes(&[prod::VsmDepth::NAME]),
         Vsm::ClearTiles,
     );
     g.add(
         S::new("VsmRasterNear")
             .reads(&[
-                "VsmMapping",
-                "NodeQueue",
-                "ShadowJobs",
-                "IndexedShadowLists",
-                "SkinBuffer",
+                prod::VsmMapping::NAME,
+                prod::NodeQueue::NAME,
+                prod::ShadowJobs::NAME,
+                prod::IndexedShadowLists::NAME,
+                prod::SkinBuffer::NAME,
             ])
-            .writes(&["VsmDepth"]),
+            .writes(&[prod::VsmDepth::NAME]),
         Vsm::RasterNear,
     );
     g.add(
         S::new("VsmRasterFar")
             .reads(&[
-                "NodeQueue",
-                "ShadowJobs",
-                "IndexedShadowLists",
-                "SkinBuffer",
+                prod::NodeQueue::NAME,
+                prod::ShadowJobs::NAME,
+                prod::IndexedShadowLists::NAME,
+                prod::SkinBuffer::NAME,
             ])
-            .writes(&["FarDepth"]),
+            .writes(&[prod::FarDepth::NAME]),
         Vsm::RasterFar,
     );
     g.add(
         S::new("VsmMerge")
-            .reads(&["VsmDepth", "DirtyPages"])
-            .writes(&["VsmPool"]),
+            .reads(&[prod::VsmDepth::NAME, prod::DirtyPages::NAME])
+            .writes(&[prod::VsmPool::NAME]),
         Vsm::Merge,
     );
     g.add(
         S::new("VsmResolve")
-            .reads(&["FarDepth", "VsmPool", "GBuffer", "Visibility", "VsmMapping"])
-            .writes(&["ShadowMask"]),
+            .reads(&[
+                prod::FarDepth::NAME,
+                prod::VsmPool::NAME,
+                prod::GBuffer::NAME,
+                prod::Visibility::NAME,
+                prod::VsmMapping::NAME,
+            ])
+            .writes(&[prod::ShadowMask::NAME]),
         Vsm::Resolve,
     );
 }

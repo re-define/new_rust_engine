@@ -9,10 +9,7 @@ use engine_render_core::{
     GpuSystemGraph, HistorySignal, IndirectMode, LightingCacheFrame, RadianceMode,
     RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue, RdgUsage, RenderBlackboard,
     RenderContext, RenderRequests, RenderSystem,
-    layout::{
-        draw_flags::{FIELD_GATHER_STRIDE, FIELD_MARK_STRIDE},
-        lighting_stride,
-    },
+    layout::draw_flags::{FIELD_GATHER_STRIDE, FIELD_MARK_STRIDE},
 };
 
 #[repr(C)]
@@ -111,10 +108,10 @@ impl RenderSystem for IrradianceField {
         let (name, kernel, w, h) = if matches!(self, Self::Interpolate) {
             let w = t.width.div_ceil(FIELD_GATHER_STRIDE);
             let h = t.height.div_ceil(FIELD_GATHER_STRIDE);
-            let samples = env.compute_buffer(
+            let samples = env.compute_buffer_typed(
                 rdg,
-                "IrradianceSamples",
-                u64::from(w) * u64::from(h) * lighting_stride::FIELD_SAMPLE,
+                engine_render_core::buf::IRRADIANCE_SAMPLES,
+                u64::from(w) * u64::from(h),
             )?;
             pc.samples = samples.address;
             buffers.push((samples.id, Write));
@@ -137,11 +134,10 @@ impl RenderSystem for IrradianceField {
                 buffers.push((world.cache.id, Read));
             }
             pc.guide = diffuse_guide(env, rdg, bb, &mut buffers)?;
-            let pixels = env.pixel_history(
+            let pixels = env.pixel_history_typed(
                 rdg,
                 HistorySignal::Indirect,
-                ["FieldPixelsA", "FieldPixelsB"],
-                16,
+                engine_render_core::buf::FIELD_PIXELS,
             )?;
             pixels.declare(rdg, &mut buffers);
             pc.history_src = pixels.previous_address();

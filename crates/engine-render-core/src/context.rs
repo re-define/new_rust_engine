@@ -114,7 +114,7 @@ impl<'a> RenderContext<'a> {
     }
     /// A uint4 trailer records the actual submitted frame, jitter and
     /// signal kind. Ping-pong parity alone does not imply valid history.
-    pub fn pixel_history(
+    fn pixel_history(
         &self,
         rdg: &mut GpuSystemGraph,
         signal: HistorySignal,
@@ -128,7 +128,7 @@ impl<'a> RenderContext<'a> {
 
     /// Select a frame pair by submitted frame ID. The producer is responsible
     /// for stamping the signal and rejecting stale results on the GPU.
-    pub fn compute_history(
+    fn compute_history(
         &self,
         rdg: &mut GpuSystemGraph,
         signal: HistorySignal,
@@ -154,26 +154,9 @@ impl<'a> RenderContext<'a> {
         Ok(PixelHistory { previous, current })
     }
 
-    /// Sparse producers write selected records. Clear the destination on
-    /// first use and after a discontinuity. Per-record stamps reject gaps.
-    pub fn sparse_history(
-        &self,
-        rdg: &mut GpuSystemGraph,
-        signal: HistorySignal,
-        names: [&'static str; 2],
-        bytes: u64,
-        init: &'static str,
-    ) -> Result<PixelHistory> {
-        let pair = self.compute_history(rdg, signal, names, bytes)?;
-        if pair.current.fresh || pair.previous.is_none() {
-            pair.current.clear(rdg, init);
-        }
-        Ok(pair)
-    }
-
     /// Lazily allocated for this render extent. Use only in compute passes
     /// submitted on Graphics. All modules sharing a name share the same buffer.
-    pub fn compute_buffer(
+    fn compute_buffer(
         &self,
         rdg: &mut GpuSystemGraph,
         name: &'static str,
@@ -182,8 +165,7 @@ impl<'a> RenderContext<'a> {
         self.compute_allocation(rdg, name, bytes, false)
     }
 
-    /// Strongly-typed variant of [`Self::compute_buffer`] that validates element `TypeId`
-    /// across all features referencing `key`, preventing silent buffer layout aliasing.
+    /// Strongly-typed persistent compute buffer enforcing element `TypeId` agreement across features.
     pub fn compute_buffer_typed<T: 'static>(
         &self,
         rdg: &mut GpuSystemGraph,
@@ -194,7 +176,18 @@ impl<'a> RenderContext<'a> {
         self.compute_buffer(rdg, key.name, count.saturating_mul(key.stride_bytes()))
     }
 
-    /// Strongly-typed variant of [`Self::transient_buffer`] with element `TypeId` validation.
+    /// Strongly-typed persistent compute buffer for composite header+payload layouts.
+    pub fn compute_buffer_bytes<T: 'static>(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        key: BufferKey<T>,
+        bytes: u64,
+    ) -> Result<ComputeBuffer> {
+        self.verify_buffer_type(key.name, key.type_id())?;
+        self.compute_buffer(rdg, key.name, bytes)
+    }
+
+    /// Strongly-typed single-frame transient scratch buffer backed by `TransientBufferPool`.
     pub fn transient_buffer_typed<T: 'static>(
         &self,
         rdg: &mut GpuSystemGraph,
@@ -202,10 +195,37 @@ impl<'a> RenderContext<'a> {
         count: u64,
     ) -> Result<ComputeBuffer> {
         self.verify_buffer_type(key.name, key.type_id())?;
-        self.transient_buffer(rdg, key.name, count.saturating_mul(key.stride_bytes()))
+        self.transient_buffer_allocation(
+            rdg,
+            key.name,
+            count.saturating_mul(key.stride_bytes()),
+            false,
+        )
     }
 
-    /// Strongly-typed variant of [`Self::pixel_history`] with element `TypeId` validation.
+    /// Strongly-typed single-frame transient scratch buffer for composite header+payload layouts.
+    pub fn transient_buffer_bytes<T: 'static>(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        key: BufferKey<T>,
+        bytes: u64,
+    ) -> Result<ComputeBuffer> {
+        self.verify_buffer_type(key.name, key.type_id())?;
+        self.transient_buffer_allocation(rdg, key.name, bytes, false)
+    }
+
+    /// Strongly-typed single-frame indirect/work queue backed by `TransientBufferPool`.
+    pub fn transient_queue_bytes<T: 'static>(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        key: BufferKey<T>,
+        bytes: u64,
+    ) -> Result<ComputeBuffer> {
+        self.verify_buffer_type(key.name, key.type_id())?;
+        self.transient_buffer_allocation(rdg, key.name, bytes, true)
+    }
+
+    /// Strongly-typed ping-pong pixel history pair (`width * height * size_of::<T>() + 16`).
     pub fn pixel_history_typed<T: 'static>(
         &self,
         rdg: &mut GpuSystemGraph,
@@ -222,6 +242,40 @@ impl<'a> RenderContext<'a> {
         )
     }
 
+    /// Strongly-typed ping-pong compute history pair for composite header+payload layouts.
+    pub fn compute_history_bytes<T: 'static>(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        signal: HistorySignal,
+        keys: [BufferKey<T>; 2],
+        bytes: u64,
+    ) -> Result<PixelHistory> {
+        self.verify_buffer_type(keys[0].name, keys[0].type_id())?;
+        self.verify_buffer_type(keys[1].name, keys[1].type_id())?;
+        self.compute_history(rdg, signal, [keys[0].name, keys[1].name], bytes)
+    }
+
+    /// Strongly-typed sparse ping-pong history cleared on first use or discontinuity.
+    pub fn sparse_history_typed<T: 'static>(
+        &self,
+        rdg: &mut GpuSystemGraph,
+        signal: HistorySignal,
+        keys: [BufferKey<T>; 2],
+        count: u64,
+        init: &'static str,
+    ) -> Result<PixelHistory> {
+        let pair = self.compute_history_bytes(
+            rdg,
+            signal,
+            keys,
+            count.saturating_mul(keys[0].stride_bytes()),
+        )?;
+        if pair.current.fresh || pair.previous.is_none() {
+            pair.current.clear(rdg, init);
+        }
+        Ok(pair)
+    }
+
     fn verify_buffer_type(&self, name: &'static str, ty: TypeId) -> Result<()> {
         let mut types = self.gpu_scene.targets.compute_buffer_types.lock().unwrap();
         let expected = *types.entry(name).or_insert(ty);
@@ -230,38 +284,6 @@ impl<'a> RenderContext<'a> {
             "typed GPU buffer `{name}` accessed with mismatched element TypeId"
         );
         Ok(())
-    }
-
-    /// GPU-written dispatch arguments may share storage with their work queue.
-    pub fn compute_queue(
-        &self,
-        rdg: &mut GpuSystemGraph,
-        name: &'static str,
-        bytes: u64,
-    ) -> Result<ComputeBuffer> {
-        self.compute_allocation(rdg, name, bytes, true)
-    }
-
-    /// Single-frame scratch GPU buffer backed by `TransientBufferPool` (1D Pass-level aliasing
-    /// on a shared linear `TransientMemoryHeap` + 16-frame Placed Buffer cache).
-    /// Do NOT use for cross-frame persistent histories or caches!
-    pub fn transient_buffer(
-        &self,
-        rdg: &mut GpuSystemGraph,
-        name: &'static str,
-        bytes: u64,
-    ) -> Result<ComputeBuffer> {
-        self.transient_buffer_allocation(rdg, name, bytes, false)
-    }
-
-    /// Single-frame scratch GPU indirect/work queue backed by `TransientBufferPool`.
-    pub fn transient_queue(
-        &self,
-        rdg: &mut GpuSystemGraph,
-        name: &'static str,
-        bytes: u64,
-    ) -> Result<ComputeBuffer> {
-        self.transient_buffer_allocation(rdg, name, bytes, true)
     }
 
     fn transient_buffer_allocation(

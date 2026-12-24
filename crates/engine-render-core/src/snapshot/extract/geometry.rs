@@ -2,7 +2,6 @@
 //! on the game thread. Published snapshots contain only the computed values.
 use super::*;
 use engine_assets::NaniteAssemblyAsset;
-use engine_core::UntypedAssetRef;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(super) enum Source {
@@ -178,7 +177,8 @@ impl BoundsPool {
     pub fn begin_frame(
         &mut self,
         assets: &AssetRegistry,
-        changes: Option<&[UntypedAssetRef]>,
+        mesh_changes: Option<&[AssetId]>,
+        assembly_changes: Option<&[AssetId]>,
         reset: bool,
         mut dirty: impl FnMut(Source),
     ) {
@@ -187,19 +187,15 @@ impl BoundsPool {
         if self.by_key.is_empty() {
             return;
         }
-        let updated = changes.map(|list| {
-            list.iter()
-                .filter_map(|asset| {
-                    if asset.cast::<MeshAsset>().is_some() {
-                        Some(Source::Mesh(asset.id))
-                    } else if asset.cast::<NaniteAssemblyAsset>().is_some() {
-                        Some(Source::Assembly(asset.id))
-                    } else {
-                        None
-                    }
-                })
-                .collect::<HashSet<_>>()
-        });
+        let updated = match (mesh_changes, assembly_changes) {
+            (Some(meshes), Some(assemblies)) => {
+                let mut set = HashSet::with_capacity(meshes.len() + assemblies.len());
+                set.extend(meshes.iter().copied().map(Source::Mesh));
+                set.extend(assemblies.iter().copied().map(Source::Assembly));
+                Some(set)
+            }
+            _ => None,
+        };
         if updated.as_ref().is_some_and(HashSet::is_empty) {
             return;
         }
@@ -223,7 +219,7 @@ impl BoundsPool {
 fn common_bounds_keep_their_slot_until_the_last_binding_exits() {
     let assets = AssetRegistry::new();
     let mut pool = BoundsPool::default();
-    pool.begin_frame(&assets, Some(&[]), false, |_| unreachable!());
+    pool.begin_frame(&assets, Some(&[]), Some(&[]), false, |_| unreachable!());
     let key = Source::Mesh(
         assets
             .insert_named("constant", engine_assets::primitives::unit_cube())

@@ -2,7 +2,6 @@
 //! signal. The receiver only replaces the part of the sky that was actually hit.
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
-use engine_render_core::layout::lighting_stride;
 use engine_render_core::{
     DispatchSize, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue,
     RdgUsage as Access, ReflectionCache, RenderBlackboard, RenderContext, RenderRequests,
@@ -68,11 +67,11 @@ impl RenderSystem for Reflections {
         let frame = env.frame_buffers();
         let (w, h) = (targets.width, targets.height);
         let paths = if matches!(self, Self::Trace) && env.config.options.reflection_resampling {
-            Some(env.sparse_history(
+            Some(env.sparse_history_typed(
                 rdg,
                 engine_render_core::HistorySignal::Reflection,
-                ["SpecularPathA", "SpecularPathB"],
-                u64::from(w) * u64::from(h) * lighting_stride::SPECULAR_PATH,
+                engine_render_core::buf::SPECULAR_PATH,
+                u64::from(w) * u64::from(h),
                 "ResetSpecularPath",
             )?)
         } else {
@@ -80,8 +79,11 @@ impl RenderSystem for Reflections {
         };
         let signal = match self {
             Self::Trace => {
-                let buffer =
-                    env.transient_buffer(rdg, "SpecularSignal", u64::from(w) * u64::from(h) * 8)?;
+                let buffer = env.transient_buffer_typed(
+                    rdg,
+                    engine_render_core::buf::SPECULAR_SIGNAL,
+                    u64::from(w) * u64::from(h),
+                )?;
                 bb.insert_custom(SpecularSignal {
                     samples: buffer,
                     temporal: false,

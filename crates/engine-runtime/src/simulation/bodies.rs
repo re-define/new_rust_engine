@@ -278,10 +278,10 @@ impl BodyBindings {
             self.dirty.extend(self.waiting.iter().copied());
         }
         self.tick = world.change_tick();
-        let asset_delta = assets.poll_changes(&mut self.asset_cursor);
+        let asset_delta = assets.poll_changes_of::<PhysicsProxyAsset>(&mut self.asset_cursor);
         let changed = asset_delta
-            .ids_of::<PhysicsProxyAsset>()
-            .map(|ids| ids.collect::<HashSet<_>>());
+            .as_slice()
+            .map(|ids| ids.iter().copied().collect::<HashSet<_>>());
         let reload = |key: AssetId| changed.as_ref().is_none_or(|set| set.contains(&key));
         if asset_delta.has_changes() && changed.as_ref().is_none_or(|keys| !keys.is_empty()) {
             self.dirty.extend(self.waiting.iter().copied());

@@ -65,23 +65,32 @@ impl LightProposals {
         const _: () = assert!(engine_render_core::layout::LIGHT_INDEX_BITS <= 12);
         // The pool retains a fixed size per name. Switching sampling rate
         // in a live view must never alias an in-flight half-rate allocation.
-        let (packet_name, queue_name) = if stride == 1 {
-            ("MegaLightCellsFull", "MegaLightWorkFull")
+        let (packet_key, queue_key) = if stride == 1 {
+            (
+                engine_render_core::buf::MEGA_LIGHT_CELLS_FULL,
+                engine_render_core::buf::MEGA_LIGHT_WORK_FULL,
+            )
         } else {
-            ("MegaLightCells", "MegaLightWork")
+            (
+                engine_render_core::buf::MEGA_LIGHT_CELLS,
+                engine_render_core::buf::MEGA_LIGHT_WORK,
+            )
         };
-        let packets =
-            env.transient_buffer(rdg, packet_name, cells * lighting_stride::LIGHT_PACKET)?;
-        let queue = env.transient_queue(rdg, queue_name, 16 + cells * 4)?;
+        let packets = env.transient_buffer_typed(rdg, packet_key, cells)?;
+        let queue = env.transient_queue_bytes(rdg, queue_key, 16 + cells * 4)?;
         queue.clear(rdg, "ResetMegaLightWork");
         let tiles = u64::from(t.width.div_ceil(8)) * u64::from(t.height.div_ceil(8));
         let bytes = tiles * lighting_stride::VISIBILITY_TILE;
-        let votes = env.transient_buffer(rdg, "LightVisibilityVotes", bytes)?;
+        let votes = env.transient_buffer_typed(
+            rdg,
+            engine_render_core::buf::LIGHT_VISIBILITY_VOTES,
+            tiles,
+        )?;
         votes.clear(rdg, "ResetLightVisibility");
-        let hashes = env.compute_history(
+        let hashes = env.compute_history_bytes(
             rdg,
             engine_render_core::HistorySignal::Direct,
-            ["LightVisibilityA", "LightVisibilityB"],
+            engine_render_core::buf::LIGHT_VISIBILITY_HISTORY,
             16 + bytes,
         )?;
         let colors = direct_history(env, rdg)?;
@@ -303,12 +312,17 @@ impl RenderSystem for DirectLighting {
                     images.push(RdgImageAccess::all(bb.shadow_mask, ShaderSampledRead));
                     shadow = rdg.image_info(bb.shadow_mask).sampled_slot;
                 }
-                let sky = env.transient_buffer(rdg, "SkySpecular", pixels * 4)?;
+                let sky =
+                    env.transient_buffer_typed(rdg, engine_render_core::buf::SKY_SPECULAR, pixels)?;
                 buffers.push((sky.id, Write));
                 bb.insert_custom(SkySpecular(sky));
                 pc.environment = sky.address;
                 if env.lighting.diffuse_exitance {
-                    let diffuse = env.transient_buffer(rdg, "DiffuseExitance", pixels * 4)?;
+                    let diffuse = env.transient_buffer_typed(
+                        rdg,
+                        engine_render_core::buf::DIFFUSE_EXITANCE,
+                        pixels,
+                    )?;
                     buffers.push((diffuse.id, Write));
                     bb.insert_custom(DiffuseExitance(diffuse));
                     pc.work = diffuse.address;
@@ -318,10 +332,10 @@ impl RenderSystem for DirectLighting {
                     None => direct_history(env, rdg)?,
                 };
                 if let Some(history) = history {
-                    let samples = env.transient_buffer(
+                    let samples = env.transient_buffer_typed(
                         rdg,
-                        "StochasticDirect",
-                        pixels * lighting_stride::DIRECT_SIGNAL,
+                        engine_render_core::buf::STOCHASTIC_DIRECT,
+                        pixels,
                     )?;
                     buffers.push((samples.id, Write));
                     pc.direct_samples = samples.address;

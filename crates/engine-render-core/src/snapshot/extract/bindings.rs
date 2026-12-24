@@ -112,7 +112,10 @@ impl RenderWorld {
         self.dirty.clear();
         self.discontinuities.clear();
         let switched = self.source != world.world_id();
-        let asset_delta = assets.poll_changes(&mut self.asset_cursor);
+        let mesh_delta = assets.poll_changes_of::<MeshAsset>(&mut self.mesh_cursor);
+        let asm_delta =
+            assets.poll_changes_of::<engine_assets::NaniteAssemblyAsset>(&mut self.assembly_cursor);
+        let assets_overflowed = mesh_delta.is_overflowed() || asm_delta.is_overflowed();
         macro_rules! overflowed { ($($ty:ty),*) => { $(world.delta::<$ty>(self.tick).is_overflowed())||* }; }
         let rebuild = switched
             || overflowed!(
@@ -130,7 +133,7 @@ impl RenderWorld {
                 BoneSocketAttachment,
                 SkeletonComponent
             );
-        if rebuild || asset_delta.is_overflowed() || self.foliage_offsets != offsets {
+        if rebuild || assets_overflowed || self.foliage_offsets != offsets {
             self.stats.retired = self.blocks.len();
             self.blocks.clear();
             self.dependents.clear();
@@ -140,7 +143,8 @@ impl RenderWorld {
         }
         self.bounds.begin_frame(
             assets,
-            asset_delta.as_slice(),
+            mesh_delta.as_slice(),
+            asm_delta.as_slice(),
             rebuild && self.source != 0,
             |source| {
                 if let Some(blocks) = self.dependents.get(&source) {

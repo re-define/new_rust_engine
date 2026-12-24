@@ -131,15 +131,39 @@ impl<const IRRADIANCE: bool> Resources<IRRADIANCE> {
             + updates * (4 + lighting_stride::PROBE_SH);
         let tile_bytes = 16 + updates * rays / u64::from(RC_TILE * RC_TILE) * 4;
         let scratch_bytes = 2 * updates * rays * lighting_stride::RC_RAY;
-        let data = env.compute_buffer(rdg, atlas, bytes)?;
+        let data = env.compute_buffer_bytes(
+            rdg,
+            engine_render_core::BufferKey::<engine_render_core::buf::RadianceVolumeLayout>::new(
+                atlas,
+            ),
+            bytes,
+        )?;
         if data.fresh {
             data.clear(rdg, init);
         }
         Ok(Self {
             data,
-            work: env.transient_queue(rdg, queue, queue_bytes)?,
-            tiles: env.transient_queue(rdg, trace, tile_bytes)?,
-            scratch: env.transient_buffer(rdg, temp, scratch_bytes)?,
+            work: env.transient_queue_bytes(
+                rdg,
+                engine_render_core::BufferKey::<engine_render_core::buf::IndirectQueueLayout>::new(
+                    queue,
+                ),
+                queue_bytes,
+            )?,
+            tiles: env.transient_queue_bytes(
+                rdg,
+                engine_render_core::BufferKey::<engine_render_core::buf::IndirectQueueLayout>::new(
+                    trace,
+                ),
+                tile_bytes,
+            )?,
+            scratch: env.transient_buffer_bytes(
+                rdg,
+                engine_render_core::BufferKey::<engine_render_core::buf::RadianceScratchLayout>::new(
+                    temp,
+                ),
+                scratch_bytes,
+            )?,
         })
     }
 }
