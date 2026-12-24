@@ -253,10 +253,14 @@ pub struct GpuSceneCache {
     pub spatial_culling: SpatialHashSceneIndex,
     /// Per-`sync_instances` monotonic epoch for zero-hash direct-mapped L1 mesh/material caches.
     sync_epoch: u64,
-    /// Direct-mapped 1024-entry L1 mesh cache avoiding ~15k SipHash lookups/frame across static pages.
+    /// Direct-mapped 2048-entry Fibonacci-hashed L1 mesh cache for cold/prewarm static pages.
     mesh_l1: Vec<MeshL1Entry>,
-    /// Direct-mapped 512-entry L1 base-material cache avoiding ~15k SipHash lookups/frame.
+    /// Direct-mapped 1024-entry Fibonacci-hashed L1 base-material cache.
     mat_l1: Vec<MatL1Entry>,
+    /// Monotonic counter bumped on mesh insert/eviction to invalidate `Blocks::Resident` caches.
+    mesh_edits: u64,
+    /// O(1) dense per-mesh-slot LRU touch stamp synced in `refresh_geometry_pool`.
+    mesh_slot_touched: Vec<u64>,
 }
 
 impl GpuSceneCache {
@@ -467,8 +471,10 @@ impl GpuSceneCache {
             candidate_triangles: Default::default(),
             spatial_culling: SpatialHashSceneIndex::default(),
             sync_epoch: 0,
-            mesh_l1: vec![MeshL1Entry::default(); 1024],
-            mat_l1: vec![MatL1Entry::default(); 512],
+            mesh_l1: vec![MeshL1Entry::default(); 2048],
+            mat_l1: vec![MatL1Entry::default(); 1024],
+            mesh_edits: 1,
+            mesh_slot_touched: Vec::new(),
         })
     }
 

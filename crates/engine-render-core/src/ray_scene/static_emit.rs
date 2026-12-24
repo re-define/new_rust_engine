@@ -44,12 +44,12 @@ pub(super) struct StaticEmitCache {
 impl StaticEmitCache {
     #[inline]
     pub(super) fn ensure_sized(&mut self) {
-        if self.blas_l1.len() != 1024 {
-            self.blas_l1.resize(1024, (0, AssetId::INVALID, None));
+        if self.blas_l1.len() != 4096 {
+            self.blas_l1.resize(4096, (0, AssetId::INVALID, None));
         }
-        if self.mat_l1.len() != 512 {
+        if self.mat_l1.len() != 1024 {
             self.mat_l1
-                .resize(512, (0, AssetId::INVALID, RayMaterial::default()));
+                .resize(1024, (0, AssetId::INVALID, RayMaterial::default()));
         }
     }
 
@@ -60,7 +60,7 @@ impl StaticEmitCache {
         id: AssetId,
         bottom: &HashMap<AssetId, Blas>,
     ) -> Option<Blas> {
-        let idx = ((id.0 as usize) ^ ((id.0 >> 17) as usize)) & 1023;
+        let idx = (id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize & 4095;
         let entry = self.blas_l1[idx];
         if entry.0 == epoch && entry.1 == id {
             return entry.2;
@@ -77,7 +77,7 @@ impl StaticEmitCache {
         id: AssetId,
         materials: &dyn Fn(MaterialKey) -> RayMaterial,
     ) -> RayMaterial {
-        let idx = ((id.0 as usize) ^ ((id.0 >> 15) as usize)) & 511;
+        let idx = (id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize & 1023;
         let entry = self.mat_l1[idx];
         if entry.0 == epoch && entry.1 == id {
             return entry.2;

@@ -113,6 +113,7 @@ pub struct RepresentationIndex {
     resident_pages: Vec<bool>,
     residency_gate_enabled: bool,
     residency_version: u64,
+    has_active_retention: bool,
     frame: u64,
     pub(crate) selection: RepresentationSelection,
 }
@@ -130,13 +131,10 @@ impl RepresentationIndex {
         self.residency_version
     }
 
-    /// True when any HLOD node is actively waiting on GPU warmup or temporal retention.
+    /// True when any HLOD node is actively waiting on GPU warmup or temporal retention (O(1)).
+    #[inline]
     pub fn needs_tick(&self) -> bool {
-        self.selection.stats.warmup_held > 0
-            || self
-                .history
-                .iter()
-                .any(|h| h.warmup_remaining > 0 || (h.active && h.remaining > 0.0))
+        self.selection.stats.warmup_held > 0 || self.has_active_retention
     }
 
     /// Enable or disable the GPU residency warmup gate explicitly.
@@ -279,6 +277,7 @@ impl RepresentationIndex {
             resident_pages: vec![false; pages as usize],
             residency_gate_enabled: false,
             residency_version: 0,
+            has_active_retention: false,
             frame: 0,
             selection: Default::default(),
         })
@@ -316,9 +315,11 @@ impl RepresentationIndex {
             plan,
             projection: plan.focal_px() / f64::from(self.config.max_error_px),
             dt,
+            has_active_retention: false,
             has_unready_detail_cell,
         };
         self.roots.visit(&mut visitor);
+        self.has_active_retention = visitor.has_active_retention;
         self.selection.stats.prewarm = self.selection.prewarm.len() as u32;
     }
 }
@@ -334,6 +335,7 @@ struct Visitor<'a, F> {
     plan: &'a StreamPlan,
     projection: f64,
     dt: Option<f32>,
+    has_active_retention: bool,
     has_unready_detail_cell: F,
 }
 impl<F: Fn(DVec3, DVec3) -> bool> Visitor<'_, F> {
@@ -470,6 +472,9 @@ impl<F: Fn(DVec3, DVec3) -> bool> Visitor<'_, F> {
             inherited
         };
         history.active = visible || history.remaining > 0.;
+        if history.active && history.remaining > 0.0 {
+            self.has_active_retention = true;
+        }
         if !history.active {
             if reach >= -f64::from(cfg.prewarm_m) {
                 // A released node no longer gets the outgoing band's padding.
@@ -530,6 +535,9 @@ impl<F: Fn(DVec3, DVec3) -> bool> Visitor<'_, F> {
                 h.warmup_last_frame = self.frame;
                 if h.warmup_remaining > 0 {
                     h.warmup_remaining -= 1;
+                    if h.warmup_remaining > 0 {
+                        self.has_active_retention = true;
+                    }
                     merged = h.aggregate;
                     held_for_warmup = true;
                     self.output.stats.warmup_held += 1;

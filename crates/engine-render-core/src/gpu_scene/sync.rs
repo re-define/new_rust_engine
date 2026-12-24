@@ -71,6 +71,15 @@ impl GpuSceneCache {
     }
 
     #[inline]
+    fn touch_mesh_slot(&mut self, mesh_idx: u32) {
+        let i = mesh_idx as usize;
+        if i >= self.mesh_slot_touched.len() {
+            self.mesh_slot_touched.resize(i + 1, 0);
+        }
+        self.mesh_slot_touched[i] = self.frame_stamp;
+    }
+
+    #[inline]
     fn resolve_mesh_l1(
         &mut self,
         id: AssetId,
@@ -78,11 +87,10 @@ impl GpuSceneCache {
         assets: &AssetRegistry,
     ) -> Result<Option<MeshDrawInfo>> {
         let epoch = self.sync_epoch;
-        let idx = ((id.0 as usize)
-            ^ ((id.0 >> 17) as usize)
-            ^ (usize::from(policy.mode != engine_world::GeometryMode::Traditional) << 1)
-            ^ usize::from(policy.allow_voxel_fallback))
-            & 1023;
+        let h = id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (u64::from(policy.mode != engine_world::GeometryMode::Traditional) << 54)
+            ^ (u64::from(policy.allow_voxel_fallback) << 53);
+        let idx = (h >> 53) as usize & 2047;
         let entry = self.mesh_l1[idx];
         if entry.epoch == epoch && entry.id == id && entry.policy == policy {
             return Ok(Some(entry.info));
@@ -105,7 +113,7 @@ impl GpuSceneCache {
             return Ok(0);
         }
         let epoch = self.sync_epoch;
-        let idx = ((base.0 as usize) ^ ((base.0 >> 15) as usize)) & 511;
+        let idx = (base.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize & 1023;
         let entry = self.mat_l1[idx];
         if entry.epoch == epoch && entry.base == base {
             return Ok(entry.slot);
@@ -298,65 +306,47 @@ impl GpuSceneCache {
 
         // 1. Bind HLOD / representation pages first so `blocks[0..frame.pages.len()]` matches
         //    `frame.overlap` / `frame.boundary` incoming indices 1:1.
-        for (page, warm_sizing) in
-            frame
-                .pages
-                .iter()
-                .map(|p| (p, None))
-                .chain(frame.prewarm.iter().enumerate().map(|(idx, p)| {
-                    let sz = frame
-                        .prewarm_sizing
-                        .get(idx)
-                        .copied()
-                        .unwrap_or((256.0, 512.0));
-                    (p, Some(sz))
-                }))
-        {
-            let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, assets)? else {
-                continue;
+        //    Steady-state resident pages hit `Blocks::lookup_cached` in O(1) (`Arc::ptr_eq`),
+        //    skipping `HashMap` mesh/material resolves and `has_mirrored_rows()` scans.
+        for page in &frame.pages {
+            let (mesh, material, two_sided, resolved) = if let Some((m, mat, ts)) = self
+                .instances
+                .blocks
+                .lookup_cached(page, self.mesh_edits, self.surfaces.edits)
+            {
+                self.touch_mesh_slot(m.mesh_idx);
+                self.surfaces.touch_slot(mat);
+                (m, mat, ts, None)
+            } else {
+                let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, assets)? else {
+                    continue;
+                };
+                let material = self.resolve_base_material_l1(page.material, assets)?;
+                let two_sided = mesh.dag.is_none()
+                    && (!mesh.backface_cullable
+                        || self.surfaces.is_double_sided(material)
+                        || page.has_mirrored_rows());
+                let res = blocks::CachedResolve {
+                    mesh_edits: self.mesh_edits,
+                    surface_edits: self.surfaces.edits,
+                    mesh,
+                    material,
+                    two_sided,
+                };
+                (mesh, material, two_sided, Some(res))
             };
-            let material = self.resolve_base_material_l1(page.material, assets)?;
             let was_resident = self.resident_page_bits[page.id as usize];
             self.resident_page_frame_mark[page.id as usize] = true;
-            if let Some(dag) = mesh.dag {
-                if let Some((screen_px, _)) = warm_sizing {
-                    let delta = (page.center - cam_wp).as_vec3();
-                    // UE 5.10 HLOD warmup: boost geometry prefetch hint using ScreenPixels = ScreenSize * 2.0.
-                    let base = if delta.dot(forward) + page.radius > 0. {
-                        focal_px * page.max_scale / (delta.length() - page.radius).max(0.25)
-                    } else {
-                        0.0
-                    };
-                    let warm_ppu = screen_px / (2.0 * page.radius.max(0.5));
-                    self.geom_streaming.hint_view(dag, base.max(warm_ppu));
-                } else if !was_resident || periodic_hint {
-                    let delta = (page.center - cam_wp).as_vec3();
-                    if delta.dot(forward) + page.radius > 0. {
-                        self.geom_streaming.hint_view(
-                            dag,
-                            focal_px * page.max_scale / (delta.length() - page.radius).max(0.25),
-                        );
-                    }
+            if let Some(dag) = mesh.dag
+                && (!was_resident || periodic_hint)
+            {
+                let delta = (page.center - cam_wp).as_vec3();
+                if delta.dot(forward) + page.radius > 0. {
+                    self.geom_streaming.hint_view(
+                        dag,
+                        focal_px * page.max_scale / (delta.length() - page.radius).max(0.25),
+                    );
                 }
-            }
-            if let Some((_, vt_requested_pixels)) = warm_sizing {
-                // UE 5.10 HLOD warmup: prefetch Virtual Texture mip tiles sized by VTRequestedPixels.
-                if page.material.is_valid() {
-                    let mat_key = MaterialKey {
-                        base: page.material,
-                        ..Default::default()
-                    };
-                    if let Some(textures) = self.surfaces.textures_for(mat_key).copied() {
-                        for (tex_id, usage) in textures {
-                            if tex_id.is_valid() {
-                                self.vt
-                                    .prefetch_for_pixels(tex_id, usage, vt_requested_pixels);
-                            }
-                        }
-                    }
-                }
-                stats.warmed_pages += 1;
-                continue;
             }
             let n = page.rows.len() as u32;
             stats.pages += 1;
@@ -374,10 +364,6 @@ impl GpuSceneCache {
                 skeletal_foliage_cnt += n;
             }
             tri_sum += u64::from(n) * u64::from(mesh.index_count / 3);
-            let two_sided = mesh.dag.is_none()
-                && (!mesh.backface_cullable
-                    || self.surfaces.is_double_sided(material)
-                    || page.has_mirrored_rows());
             let binding = blocks::Binding {
                 mesh: mesh.mesh_idx,
                 material,
@@ -388,9 +374,64 @@ impl GpuSceneCache {
                 wind: if page.wind { wind } else { None },
                 paired: false,
             };
-            blocks.push(blocks::Block { page, binding });
+            blocks.push(blocks::Block {
+                page,
+                binding,
+                resolved,
+            });
         }
         let hlod_complete = blocks.len() == frame.pages.len();
+
+        // 1b. Process HLOD prewarm requests (UE 5.10 ScreenPixels + VTRequestedPixels prefetch).
+        // Deduplicate VT prefetch requests by dense material slot so 1,100+ prewarm pages sharing
+        // ~100 materials issue one `prefetch_for_pixels` per unique material at its max requested px.
+        let mut prewarm_vt_px: Vec<f32> = Vec::new();
+        let mut prewarm_vt_slots: Vec<u32> = Vec::new();
+        for (idx, page) in frame.prewarm.iter().enumerate() {
+            let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, assets)? else {
+                continue;
+            };
+            let mat_slot = self.resolve_base_material_l1(page.material, assets)?;
+            self.resident_page_frame_mark[page.id as usize] = true;
+            let (screen_px, vt_requested_pixels) = frame
+                .prewarm_sizing
+                .get(idx)
+                .copied()
+                .unwrap_or((256.0, 512.0));
+            if let Some(dag) = mesh.dag {
+                let delta = (page.center - cam_wp).as_vec3();
+                let base = if delta.dot(forward) + page.radius > 0. {
+                    focal_px * page.max_scale / (delta.length() - page.radius).max(0.25)
+                } else {
+                    0.0
+                };
+                let warm_ppu = screen_px / (2.0 * page.radius.max(0.5));
+                self.geom_streaming.hint_view(dag, base.max(warm_ppu));
+            }
+            if mat_slot != 0 && vt_requested_pixels > 0.0 {
+                let s = mat_slot as usize;
+                if s >= prewarm_vt_px.len() {
+                    prewarm_vt_px.resize(s + 1, 0.0);
+                }
+                if prewarm_vt_px[s] == 0.0 {
+                    prewarm_vt_slots.push(mat_slot);
+                }
+                if vt_requested_pixels > prewarm_vt_px[s] {
+                    prewarm_vt_px[s] = vt_requested_pixels;
+                }
+            }
+            stats.warmed_pages += 1;
+        }
+        for mat_slot in prewarm_vt_slots {
+            let vt_px = prewarm_vt_px[mat_slot as usize];
+            if let Some(textures) = self.surfaces.textures_for_slot(mat_slot).copied() {
+                for (tex_id, usage) in textures {
+                    if tex_id.is_valid() {
+                        self.vt.prefetch_for_pixels(tex_id, usage, vt_px);
+                    }
+                }
+            }
+        }
 
         // Diff HLOD page residency bits against the previous frame so RT transmits only
         // delta `(entered, exited)` IDs instead of cloning 15,000 IDs every frame.
@@ -413,12 +454,34 @@ impl GpuSceneCache {
         }
 
         // 2. Bind zero-entity `FastGeoStaticCluster` pages directly into the persistent `Blocks`
-        //    pool (O(1) slot persistence across frames, zero `FrameColumn` or per-row rebuilds!).
+        //    pool (O(1) cached resolve + slot persistence across frames).
         for page in &frame.fast_geo_pages {
-            let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, assets)? else {
-                continue;
+            let (mesh, material, two_sided, resolved) = if let Some((m, mat, ts)) = self
+                .instances
+                .blocks
+                .lookup_cached(page, self.mesh_edits, self.surfaces.edits)
+            {
+                self.touch_mesh_slot(m.mesh_idx);
+                self.surfaces.touch_slot(mat);
+                (m, mat, ts, None)
+            } else {
+                let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, assets)? else {
+                    continue;
+                };
+                let material = self.resolve_base_material_l1(page.material, assets)?;
+                let two_sided = mesh.dag.is_none()
+                    && (!mesh.backface_cullable
+                        || self.surfaces.is_double_sided(material)
+                        || page.has_mirrored_rows());
+                let res = blocks::CachedResolve {
+                    mesh_edits: self.mesh_edits,
+                    surface_edits: self.surfaces.edits,
+                    mesh,
+                    material,
+                    two_sided,
+                };
+                (mesh, material, two_sided, Some(res))
             };
-            let material = self.resolve_base_material_l1(page.material, assets)?;
             if let Some(dag) = mesh.dag
                 && periodic_hint
             {
@@ -444,10 +507,6 @@ impl GpuSceneCache {
                 skeletal_foliage_cnt += n;
             }
             tri_sum += u64::from(n) * u64::from(mesh.index_count / 3);
-            let two_sided = mesh.dag.is_none()
-                && (!mesh.backface_cullable
-                    || self.surfaces.is_double_sided(material)
-                    || page.has_mirrored_rows());
             let binding = blocks::Binding {
                 mesh: mesh.mesh_idx,
                 material,
@@ -458,7 +517,11 @@ impl GpuSceneCache {
                 wind: if page.wind { wind } else { None },
                 paired: false,
             };
-            blocks.push(blocks::Block { page, binding });
+            blocks.push(blocks::Block {
+                page,
+                binding,
+                resolved,
+            });
         }
 
         // Give tree-cut replacements first claim on the shared overlap budget.

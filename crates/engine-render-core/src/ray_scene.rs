@@ -256,8 +256,8 @@ impl RayScene {
         let use_wind = wind == crate::RayWind::Near;
         self.prepare_epoch = self.prepare_epoch.wrapping_add(1).max(1);
         let prep_epoch = self.prepare_epoch;
-        if self.touch_l1.len() != 1024 {
-            self.touch_l1.resize(1024, (0, AssetId::INVALID));
+        if self.touch_l1.len() != 4096 {
+            self.touch_l1.resize(4096, (0, AssetId::INVALID));
         }
         let mut requests = wind::Requests::default();
         let mut wind_rows = Vec::new();
@@ -333,7 +333,7 @@ impl RayScene {
                           touched: &mut HashMap<AssetId, u64>,
                           bottom: &HashMap<AssetId, Blas>,
                           missing: &mut BTreeSet<AssetId>| {
-            let idx = ((id.0 as usize) ^ ((id.0 >> 17) as usize)) & 1023;
+            let idx = (id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize & 4095;
             let entry = touch_l1[idx];
             if entry.0 != prep_epoch || entry.1 != id {
                 touch_l1[idx] = (prep_epoch, id);
@@ -437,7 +437,7 @@ impl RayScene {
                 if let Some(parts) = self.articulated.get(&id)
                     && !parts.is_empty()
                 {
-                    let idx = ((id.0 as usize) ^ ((id.0 >> 17) as usize)) & 1023;
+                    let idx = (id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize & 4095;
                     let entry = self.touch_l1[idx];
                     if entry.0 != prep_epoch || entry.1 != id {
                         self.touch_l1[idx] = (prep_epoch, id);
@@ -558,7 +558,7 @@ impl RayScene {
             .chain(blocks.prewarm.iter().flat_map(|p| blocks.sources(p)))
         {
             let id = page.mesh;
-            let idx = ((id.0 as usize) ^ ((id.0 >> 17) as usize)) & 1023;
+            let idx = (id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize & 4095;
             let entry = self.touch_l1[idx];
             if entry.0 != prep_epoch || entry.1 != id {
                 self.touch_l1[idx] = (prep_epoch, id);

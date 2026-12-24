@@ -237,7 +237,7 @@ impl StaticFrame {
         let mut prewarm_sizing = Vec::with_capacity(selection.prewarm.len());
         for (idx, &id) in selection.prewarm.iter().enumerate() {
             let p = &scene.pages[id as usize];
-            if scene.is_ready(p) && !fallback.contains(&id) {
+            if scene.is_ready(p) && (fallback.is_empty() || !fallback.contains(&id)) {
                 prewarm.push(Arc::clone(p));
                 let sizing = selection
                     .prewarm_requests

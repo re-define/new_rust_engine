@@ -840,24 +840,57 @@ impl World {
 
         // Resolve HLOD representations AFTER cell transitions complete so newly Activated
         // 128 m cells immediately hand off cleanly while unready cells keep HLOD visible.
+        // Build a compact 2D dense grid of unready blueprint cells ONCE per frame instead of
+        // doing two HashMap lookups (`blueprints` + `chunks`) inside every HLOD node visit.
         if let Some(index) = &mut self.partition.representations {
             let blueprints = &self.partition.blueprints;
             let chunks = &self.spatial.chunks;
             let cell_size = cfg.chunk_size_m;
+            let mut min_x = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut min_z = i32::MAX;
+            let mut max_z = i32::MIN;
+            let mut unready_coords = Vec::new();
+            for &coord in blueprints.keys() {
+                if chunks
+                    .get(&coord)
+                    .is_none_or(|c| c.residency != ChunkResidency::Activated)
+                {
+                    min_x = min_x.min(coord.x);
+                    max_x = max_x.max(coord.x);
+                    min_z = min_z.min(coord.z);
+                    max_z = max_z.max(coord.z);
+                    unready_coords.push(coord);
+                }
+            }
+            let (width, height, grid) = if unready_coords.is_empty() {
+                (0usize, 0usize, Vec::new())
+            } else {
+                let w = (max_x - min_x + 1) as usize;
+                let h = (max_z - min_z + 1) as usize;
+                let mut g = vec![false; w * h];
+                for c in unready_coords {
+                    g[(c.z - min_z) as usize * w + (c.x - min_x) as usize] = true;
+                }
+                (w, h, g)
+            };
             index.resolve_with_cells(&plan, dt, |bmin, bmax| {
-                if blueprints.is_empty() {
+                if grid.is_empty() {
                     return false;
                 }
                 let cmin = crate::streaming::chunk_coord(bmin, cell_size);
                 let cmax = crate::streaming::chunk_coord(bmax, cell_size);
-                for cz in cmin.z..=cmax.z {
-                    for cx in cmin.x..=cmax.x {
-                        let coord = IVec3::new(cx, 0, cz);
-                        if blueprints.contains_key(&coord)
-                            && chunks
-                                .get(&coord)
-                                .is_none_or(|c| c.residency != ChunkResidency::Activated)
-                        {
+                let x0 = cmin.x.max(min_x);
+                let x1 = cmax.x.min(min_x + width as i32 - 1);
+                let z0 = cmin.z.max(min_z);
+                let z1 = cmax.z.min(min_z + height as i32 - 1);
+                if x0 > x1 || z0 > z1 {
+                    return false;
+                }
+                for cz in z0..=z1 {
+                    let row = (cz - min_z) as usize * width;
+                    for cx in x0..=x1 {
+                        if grid[row + (cx - min_x) as usize] {
                             return true;
                         }
                     }

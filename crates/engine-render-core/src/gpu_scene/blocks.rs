@@ -28,9 +28,19 @@ pub(super) struct Binding {
     pub wind: Option<(u32, u32)>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CachedResolve {
+    pub mesh_edits: u64,
+    pub surface_edits: u32,
+    pub mesh: MeshDrawInfo,
+    pub material: u32,
+    pub two_sided: bool,
+}
+
 pub(super) struct Block<'a> {
     pub page: &'a Arc<StaticPage>,
     pub binding: Binding,
+    pub resolved: Option<CachedResolve>,
 }
 
 #[derive(Default)]
@@ -90,7 +100,11 @@ impl GpuSceneCache {
                 extra.indexed_rows += n;
             }
             extra.triangles += u64::from(n) * u64::from(mesh.index_count / 3);
-            blocks.push(Block { page, binding });
+            blocks.push(Block {
+                page,
+                binding,
+                resolved: None,
+            });
         }
         if !trial.fits() {
             blocks.truncate(offset);
@@ -110,6 +124,7 @@ const ABSENT: u32 = u32::MAX;
 struct Resident {
     page: Arc<StaticPage>,
     previous: Option<Binding>,
+    cached: Option<CachedResolve>,
     ranges: Vec<Range<usize>>,
     clear_motion_flag: bool,
     source: u32,
@@ -159,6 +174,34 @@ impl Blocks {
     #[inline]
     pub(super) fn static_low_water(&self) -> usize {
         self.static_low_water
+    }
+
+    #[inline]
+    pub(super) fn lookup_cached(
+        &self,
+        page: &Arc<StaticPage>,
+        mesh_edits: u64,
+        surface_edits: u32,
+    ) -> Option<(MeshDrawInfo, u32, bool)> {
+        let slot = if (page.id & crate::static_scene::FAST_GEO_PAGE_BIT) != 0 {
+            let id = (page.id & !crate::static_scene::FAST_GEO_PAGE_BIT) as usize;
+            self.fast_geo_lookup.get(id).copied().unwrap_or(ABSENT)
+        } else {
+            self.lookup.get(page.id as usize).copied().unwrap_or(ABSENT)
+        };
+        if slot == ABSENT {
+            return None;
+        }
+        let res = &self.current[slot as usize];
+        let c = res.cached?;
+        if c.mesh_edits == mesh_edits
+            && c.surface_edits == surface_edits
+            && Arc::ptr_eq(&res.page, page)
+        {
+            Some((c.mesh, c.material, c.two_sided))
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -289,6 +332,7 @@ impl Blocks {
         patches: &mut Vec<GpuInstancePatch>,
     ) {
         // 1. Bind incoming pages to existing or new `Resident` entries.
+        let check_collision = self.static_low_water < dyn_high_water;
         for (source, b) in blocks.iter().enumerate() {
             let page = b.page;
             let current_len = self.current.len() as u32;
@@ -298,6 +342,7 @@ impl Blocks {
                 self.current.push(Resident {
                     page: Arc::clone(page),
                     previous: None,
+                    cached: b.resolved,
                     ranges: Vec::new(),
                     clear_motion_flag: false,
                     source: ABSENT,
@@ -309,6 +354,9 @@ impl Blocks {
             let resident = &mut self.current[idx];
             debug_assert_eq!(resident.source, ABSENT);
             resident.source = source as u32;
+            if b.resolved.is_some() {
+                resident.cached = b.resolved;
+            }
             // A new directory may recycle the same numeric id for different rows.
             if !Arc::ptr_eq(&resident.page, page) {
                 Self::release_ranges(
@@ -320,7 +368,8 @@ impl Blocks {
                 );
                 resident.page = Arc::clone(page);
                 resident.previous = None;
-            } else if resident.ranges.iter().any(|r| r.start < dyn_high_water) {
+                resident.cached = b.resolved;
+            } else if check_collision && resident.ranges.iter().any(|r| r.start < dyn_high_water) {
                 // Only happens if dynamic region expanded all the way into the bottom of static
                 // space; relocate just the colliding block instead of invalidating all static blocks.
                 Self::release_ranges(

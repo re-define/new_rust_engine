@@ -184,6 +184,8 @@ pub(super) struct PersistentRayPool {
     clear_slots: Vec<u32>,
     motion: Vec<u32>,
     deltas: Vec<[f32; 12]>,
+    emit_indices: Vec<usize>,
+    wind_check_indices: Vec<usize>,
     dyn_count: usize,
     dyn_blas_hash: u64,
     dyn_needs_coverage: bool,
@@ -217,6 +219,8 @@ impl Default for PersistentRayPool {
             clear_slots: Vec::new(),
             motion: Vec::new(),
             deltas: Vec::new(),
+            emit_indices: Vec::new(),
+            wind_check_indices: Vec::new(),
             dyn_count: 0,
             dyn_blas_hash: 0,
             dyn_needs_coverage: false,
@@ -316,6 +320,16 @@ impl PersistentRayPool {
             self.motion.push(self.deltas.len() as u32);
         }
         self.emit_dynamic(model, blas, surface);
+    }
+
+    #[inline]
+    fn get_slot(&self, page_id: u32) -> u32 {
+        if (page_id & crate::static_scene::FAST_GEO_PAGE_BIT) != 0 {
+            let id = (page_id & !crate::static_scene::FAST_GEO_PAGE_BIT) as usize;
+            self.fast_geo_lookup.get(id).copied().unwrap_or(ABSENT)
+        } else {
+            self.lookup.get(page_id as usize).copied().unwrap_or(ABSENT)
+        }
     }
 
     #[inline]
@@ -450,24 +464,23 @@ impl PersistentRayPool {
         }
 
         // Indices of pages that are newly entered or need re-emission into `self.patches`.
-        let mut emit_indices: Vec<usize> = Vec::new();
-        let mut wind_check_indices: Vec<usize> = Vec::new();
+        self.emit_indices.clear();
+        self.wind_check_indices.clear();
 
         // 1. Mark all active static pages; fast-path steady-state residents with ZERO BLAS/material lookups!
         for page in blocks.all_ray_source_arcs() {
             if page.rows.is_empty() {
                 continue;
             }
-            let current_len = self.residents.len() as u32;
-            let slot_entry = self.slot_mut(page.id);
-            let idx = if *slot_entry != ABSENT {
-                let idx = *slot_entry as usize;
+            let existing = self.get_slot(page.id);
+            let idx = if existing != ABSENT {
+                let idx = existing as usize;
                 let res = &mut self.residents[idx];
                 res.seen_epoch = epoch;
                 // Ultra-fast steady-state path: same `Arc<StaticPage>`, no surface/BLAS invalidation!
                 if !force && Arc::ptr_eq(&res.page, page) {
                     if page.wind && !wind_meshes.is_empty() && wind_meshes.contains(&page.mesh) {
-                        wind_check_indices.push(idx);
+                        self.wind_check_indices.push(idx);
                     }
                     continue;
                 }
@@ -509,7 +522,7 @@ impl PersistentRayPool {
                     res.non_fixed_opaque = non_fixed;
                     res.dirty = true;
                     topology_changed = true;
-                    emit_indices.push(idx);
+                    self.emit_indices.push(idx);
                 }
                 idx
             } else {
@@ -519,6 +532,7 @@ impl PersistentRayPool {
                 let mat = cache.lookup_material(prep_epoch, page.material, materials);
                 let coverage = mat.cutout && page.cast_shadow;
                 let non_fixed = mat.cutout || mat.interpreted;
+                let current_len = self.residents.len() as u32;
                 *self.slot_mut(page.id) = current_len;
                 self.residents.push(RayResidentPage {
                     page: Arc::clone(page),
@@ -533,11 +547,11 @@ impl PersistentRayPool {
                 self.static_coverage_pages += u32::from(coverage);
                 self.static_non_fixed_pages += u32::from(non_fixed);
                 topology_changed = true;
-                emit_indices.push(current_len as usize);
+                self.emit_indices.push(current_len as usize);
                 current_len as usize
             };
             if page.wind && !wind_meshes.is_empty() && wind_meshes.contains(&page.mesh) {
-                wind_check_indices.push(idx);
+                self.wind_check_indices.push(idx);
             }
         }
 
@@ -573,15 +587,15 @@ impl PersistentRayPool {
 
         // If any page was evicted via `swap_remove`, re-collect `dirty` and wind indices cleanly.
         if evicted_any {
-            emit_indices.clear();
-            wind_check_indices.clear();
+            self.emit_indices.clear();
+            self.wind_check_indices.clear();
             for (idx, res) in self.residents.iter().enumerate() {
                 if res.dirty || res.ranges.is_empty() {
-                    emit_indices.push(idx);
+                    self.emit_indices.push(idx);
                 }
                 if res.page.wind && !wind_meshes.is_empty() && wind_meshes.contains(&res.page.mesh)
                 {
-                    wind_check_indices.push(idx);
+                    self.wind_check_indices.push(idx);
                 }
             }
         }
@@ -590,7 +604,8 @@ impl PersistentRayPool {
 
         // 3. Allocate slots and emit `RayPatch`es ONLY for new/changed static pages!
         let origin = self.scene_origin;
-        for idx in emit_indices {
+        for ei in 0..self.emit_indices.len() {
+            let idx = self.emit_indices[ei];
             self.residents[idx].dirty = false;
             let row_count = self.residents[idx].page.rows.len();
             if self.residents[idx].ranges.is_empty() {
@@ -637,9 +652,10 @@ impl PersistentRayPool {
         // 4. Patch ONLY the ~100 near-field deformed wind static rows!
         let mut wind_hits = 0u32;
         if let Some(wb) = wind_base
-            && !wind_check_indices.is_empty()
+            && !self.wind_check_indices.is_empty()
         {
-            for idx in wind_check_indices {
+            for wi in 0..self.wind_check_indices.len() {
+                let idx = self.wind_check_indices[wi];
                 let res = &self.residents[idx];
                 let delta = (res.page.origin - origin).as_vec3();
                 let mask_hi = (2u32 | u32::from(res.page.cast_shadow)) << 24;

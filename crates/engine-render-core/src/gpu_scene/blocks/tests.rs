@@ -129,7 +129,11 @@ fn block_slots_survive_rollback_reorder_prefix_growth_and_mixed_mesh_rebinding()
                     group: if dag { 0 } else { frame / 5 },
                     ..Default::default()
                 };
-                blocks.push(Block { page: p, binding });
+                blocks.push(Block {
+                    page: p,
+                    binding,
+                    resolved: None,
+                });
             }
         }
         let prefix = (seed % 17) as usize;
@@ -166,6 +170,7 @@ fn entering_and_replaced_pages_invalidate_only_one_frame_and_keep_wind_history()
         let blocks = [Block {
             page: &page,
             binding,
+            resolved: None,
         }];
         prepare(&mut cache, &blocks, 1, 0., false);
         let slot = cache.blocks.current[cache.blocks.lookup[17] as usize].ranges[0].start;
@@ -200,10 +205,12 @@ fn fast_geo_pages_share_persistent_blocks_without_colliding_with_hlod_ids() {
         Block {
             page: &hlod_page,
             binding,
+            resolved: None,
         },
         Block {
             page: &fg_page,
             binding,
+            resolved: None,
         },
     ];
     let first = prepare(&mut cache, &blocks, 2, 0., false);

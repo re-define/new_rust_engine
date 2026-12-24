@@ -29,6 +29,8 @@ struct Entry {
 pub(crate) struct SurfacePool {
     entries: HashMap<MaterialKey, Entry>,
     slot_double_sided: Vec<bool>,
+    slot_touched: Vec<u64>,
+    slot_textures: Vec<[TextureKey; 7]>,
     references: HashMap<TextureKey, usize>,
     free: Vec<u32>,
     pub(super) epoch: u64,
@@ -43,6 +45,25 @@ impl SurfacePool {
             .get(slot as usize)
             .copied()
             .unwrap_or(false)
+    }
+
+    #[inline]
+    pub(super) fn touch_slot(&mut self, slot: u32) {
+        let i = slot as usize;
+        if i >= self.slot_touched.len() {
+            self.slot_touched.resize(i + 1, 0);
+        }
+        self.slot_touched[i] = self.epoch;
+    }
+
+    #[inline]
+    fn effective_touched(&self, entry: &Entry) -> u64 {
+        entry.touched.max(
+            self.slot_touched
+                .get(entry.slot as usize)
+                .copied()
+                .unwrap_or(0),
+        )
     }
 
     pub(crate) fn slot(&self, key: MaterialKey) -> crate::ray_scene::RayMaterial {
@@ -62,8 +83,8 @@ impl SurfacePool {
     fn victim(&self) -> Option<MaterialKey> {
         self.entries
             .iter()
-            .filter(|(_, e)| e.assemblies == 0 && e.touched != self.epoch)
-            .min_by_key(|(_, e)| (e.touched, e.slot))
+            .filter(|(_, e)| e.assemblies == 0 && self.effective_touched(e) != self.epoch)
+            .min_by_key(|(_, e)| (self.effective_touched(e), e.slot))
             .map(|(&key, _)| key)
     }
     fn insert(&mut self, key: MaterialKey) -> u32 {
@@ -90,6 +111,11 @@ impl SurfacePool {
         mut release: impl FnMut(TextureKey),
     ) {
         let entry = self.entries.get_mut(&key).unwrap();
+        let slot = entry.slot as usize;
+        if slot >= self.slot_textures.len() {
+            self.slot_textures.resize(slot + 1, EMPTY);
+        }
+        self.slot_textures[slot] = ids;
         if ids == entry.textures {
             return;
         }
@@ -112,8 +138,9 @@ impl SurfacePool {
         debug_assert_eq!(old.assemblies, 0);
         self.free.push(old.slot);
     }
-    pub(super) fn textures_for(&self, key: MaterialKey) -> Option<&[TextureKey; 7]> {
-        self.entries.get(&key).map(|e| &e.textures)
+    #[inline]
+    pub(super) fn textures_for_slot(&self, slot: u32) -> Option<&[TextureKey; 7]> {
+        self.slot_textures.get(slot as usize)
     }
     pub(super) fn pin(&mut self, key: MaterialKey) {
         if let Some(entry) = self.entries.get_mut(&key) {
@@ -138,12 +165,15 @@ impl GpuSceneCache {
     /// Ignore unreferenced materials kept warm for a few frames.
     pub fn has_transmission(&self) -> bool {
         self.surfaces.entries.values().any(|entry| {
-            entry.transmissive && (entry.assemblies != 0 || entry.touched == self.surfaces.epoch)
+            entry.transmissive
+                && (entry.assemblies != 0
+                    || self.surfaces.effective_touched(entry) == self.surfaces.epoch)
         })
     }
     fn recycle_material(&mut self, key: MaterialKey) {
         self.release_program(key);
         let retire = self.retire_value();
+        self.surfaces.edits = self.surfaces.edits.wrapping_add(1);
         self.surfaces
             .remove(key, |(id, usage)| self.vt.release_asset(id, usage, retire));
     }
@@ -156,7 +186,9 @@ impl GpuSceneCache {
             .entries
             .iter()
             .filter_map(|(&key, entry)| {
-                (entry.assemblies == 0 && entry.touched + (MAX_FRAMES_IN_FLIGHT as u64) < epoch)
+                (entry.assemblies == 0
+                    && self.surfaces.effective_touched(entry) + (MAX_FRAMES_IN_FLIGHT as u64)
+                        < epoch)
                     .then_some(key)
             })
             .collect::<Vec<_>>();

@@ -67,6 +67,12 @@ impl GpuSceneCache {
 
     pub(crate) fn refresh_geometry_pool(&mut self, idle_frames: u32) {
         self.retire_assemblies();
+        // Sync O(1) dense per-slot touches written by the cached static page fast path.
+        for m in self.meshes.values_mut() {
+            if let Some(&t) = self.mesh_slot_touched.get(m.mesh_idx as usize) {
+                m.touched = m.touched.max(t);
+            }
+        }
         let retire = self.retire_value();
         let epoch = self.frame_stamp;
         let all = self.asset_changes.all_meshes;
@@ -80,6 +86,9 @@ impl GpuSceneCache {
             })
             .map(|(&key, m)| (m.mesh_idx, key))
             .collect::<Vec<_>>();
+        if !expired.is_empty() {
+            self.mesh_edits = self.mesh_edits.wrapping_add(1);
+        }
         expired.sort_unstable_by_key(|p| std::cmp::Reverse(p.0));
         for (slot, key) in expired {
             let m = self.meshes.remove(&key).unwrap();
