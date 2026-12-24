@@ -8,6 +8,25 @@ struct BounceJob {
     uint throughput;
 };
 
+#ifdef GI_WAVEFRONT_TRACE
+struct GiShadeJob {
+    float3 p;
+    uint output;
+    float3 ng;
+    uint path;
+    float3 n;
+    uint weight;
+    float3 diffuse;
+    float3 emission;
+};
+
+GiShadeJob* giShadeJobs(uint64_t queue) {
+    static_assert(sizeof(GiShadeJob) == STRIDE_GI_SHADE_JOB,
+        "GiShadeJob stride differs from host allocation");
+    return (GiShadeJob*)(queue + 16);
+}
+#endif
+
 BounceJob* bounceJobs(uint64_t queue) {
     static_assert(sizeof(BounceJob)==STRIDE_BOUNCE_JOB, "BounceJob stride differs from host allocation");
     return (BounceJob*)(queue+16);
@@ -120,15 +139,33 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
     // direction and child for both shading and continuation, never the
     // physical queue offset. The bounce points back to this original job.
 #ifdef USE_RAY_QUERY
-    if(!screen) {
-        uint path=job^(continuation?0x5be0cd19u:0u);
-        direct=diffuseHitLighting<true>(cam,pc.tlas,pc.bindings,
-            target.p,target.ng,target.n,target.diffuse,target.emission,path);
-    }
     if(!continuation && any(target.diffuse>0)) {
         uint seed=mixBits(job^mixBits(cam.screen_and_counts.w));
         float3 next=cosineDirection(target.n,seed^0x5763b91du);
         enqueueBounce(offsetSurface(target.p,target.ng,next),next,target.diffuse,ray.output);
+    }
+    if(!screen) {
+        if(!any(target.diffuse>0)) {
+            direct=target.emission;
+        } else {
+            uint path=job^(continuation?0x5be0cd19u:0u);
+#ifdef GI_WAVEFRONT_TRACE
+            GiShadeJob sjob;
+            sjob.p=target.p;
+            sjob.output=ray.output|(continuation?0x80000000u:0u);
+            sjob.ng=target.ng;
+            sjob.path=path;
+            sjob.n=target.n;
+            sjob.weight=continuation?packRadiance(ray.weight):0u;
+            sjob.diffuse=target.diffuse;
+            sjob.emission=target.emission;
+            giShadeJobs(pc.historyDst)[appendJob64((uint*)pc.historyDst)]=sjob;
+            direct=0;
+#else
+            direct=diffuseHitLighting<true>(cam,pc.tlas,pc.bindings,
+                target.p,target.ng,target.n,target.diffuse,target.emission,path);
+#endif
+        }
     }
 #endif
     return direct;

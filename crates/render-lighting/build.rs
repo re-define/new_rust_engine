@@ -63,12 +63,22 @@ fn main() {
         // Ray-query shaders (instantiated only when ray queries are supported).
         ShaderTarget::cs_entry("wc_place_rt", "world_cache_rt", "cs_place"),
         ShaderTarget::cs_entry("wc_direct_rt", "world_cache_rt", "cs_direct"),
-        ShaderTarget::cs_entry("rc_trace", "radiance_trace", "cs_trace"),
-        ShaderTarget::cs_entry("field_trace", "irradiance_trace", "cs_trace"),
+        ShaderTarget::cs_entry("rc_trace_rays", "radiance_trace_rays", "cs_trace_rays"),
+        ShaderTarget::cs_entry("rc_decode_hits", "radiance_decode_hits", "cs_decode_hits"),
+        ShaderTarget::cs_entry("rc_shade_hits", "radiance_shade_hits", "cs_shade_hits"),
+        ShaderTarget::cs_entry("field_trace_rays", "irradiance_trace_rays", "cs_trace_rays"),
+        ShaderTarget::cs_entry(
+            "field_decode_hits",
+            "irradiance_decode_hits",
+            "cs_decode_hits",
+        ),
+        ShaderTarget::cs_entry("field_shade_hits", "irradiance_shade_hits", "cs_shade_hits"),
         ShaderTarget::cs_entry("mega_visibility_rt", "lighting_rt", "cs_visibility"),
         ShaderTarget::cs("lighting_rt"),
         ShaderTarget::cs_entry("gi_rt", "gi_rt", "cs_trace"),
         ShaderTarget::cs_entry("gi_fixed_rt", "gi_fixed_rt", "cs_trace"),
+        ShaderTarget::cs_entry("gi_shade_rt", "gi_shade_hits", "cs_shade"),
+        ShaderTarget::cs_entry("gi_fixed_shade_rt", "gi_fixed_shade_hits", "cs_shade"),
     ];
     compile_crate_shaders(&targets);
 }

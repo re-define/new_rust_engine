@@ -20,18 +20,16 @@ struct Push {
     sky_sh: u64,
     cache: u64,
     directional: u64,
-    lighting: u32,
-    normal: u32,
-    albedo: u32,
-    temporal: u32,
-    sky: u32,
-    brdf: u32,
-    output: u32,
-    width: u32,
-    height: u32,
-    motion: u32,
     previous: u64,
     current: u64,
+    work: u64,
+    hits: u64,
+    lighting: u32,
+    gbuf: u32,
+    luts: u32,
+    temporal: u32,
+    output_motion: u32,
+    width_height: u32,
 }
 const _: () = assert!(std::mem::size_of::<Push>() == 128);
 
@@ -66,12 +64,13 @@ impl RenderSystem for Reflections {
         let targets = &scene.targets;
         let frame = env.frame_buffers();
         let (w, h) = (targets.width, targets.height);
+        let pixels = u64::from(w) * u64::from(h);
         let paths = if matches!(self, Self::Trace) && env.config.options.reflection_resampling {
             Some(env.sparse_history_typed(
                 rdg,
                 engine_render_core::HistorySignal::Reflection,
                 engine_render_core::buf::SPECULAR_PATH,
-                u64::from(w) * u64::from(h),
+                pixels,
                 "ResetSpecularPath",
             )?)
         } else {
@@ -82,7 +81,7 @@ impl RenderSystem for Reflections {
                 let buffer = env.transient_buffer_typed(
                     rdg,
                     engine_render_core::buf::SPECULAR_SIGNAL,
-                    u64::from(w) * u64::from(h),
+                    pixels,
                 )?;
                 bb.insert_custom(SpecularSignal {
                     samples: buffer,
@@ -118,7 +117,16 @@ impl RenderSystem for Reflections {
                 (None, None)
             };
         let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
-        let pc = Push {
+        let normal = rdg.image_info(bb.gbuf_normal).sampled_slot;
+        let albedo = rdg.image_info(bb.gbuf_albedo).sampled_slot;
+        let sky_slot = rdg.image_info(sky.prefilter).sampled_slot;
+        let brdf_slot = scene.lighting_luts.brdf;
+        let output_slot = rdg.image_info(bb.reflections).storage_slot;
+        let motion_slot = rdg.image_info(bb.motion_vectors).sampled_slot;
+        debug_assert!(w < 65536 && h < 65536);
+        debug_assert!(normal < 65536 && albedo < 65536 && sky_slot < 65536 && brdf_slot < 65536);
+        debug_assert!(output_slot < 65536 && motion_slot < 65536);
+        let mut pc = Push {
             directional: directional.map_or(0, |b| b.address),
             cache: cache.map_or(0, |c| c.address),
             camera: frame.camera_buf.device_address,
@@ -128,38 +136,185 @@ impl RenderSystem for Reflections {
             tlas,
             bindings: scene.rays.bindings,
             sky_sh: sky.sky_sh_bda,
+            previous: paths.map_or(0, |p| p.previous_address()),
+            current: paths.map_or(0, |p| p.current.address),
+            work: 0,
+            hits: 0,
             lighting: rdg.image_info(bb.resolved_lighting).sampled_slot,
-            normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
-            albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
-            sky: rdg.image_info(sky.prefilter).sampled_slot,
+            gbuf: (normal << 16) | (albedo & 0xffff),
+            luts: (sky_slot << 16) | (brdf_slot & 0xffff),
             temporal: u32::from(
                 bb.get_custom::<SpecularSignal>()
                     .is_some_and(|s| s.temporal),
             ),
-            brdf: scene.lighting_luts.brdf,
-            output: rdg.image_info(bb.reflections).storage_slot,
-            width: w,
-            height: h,
-            motion: rdg.image_info(bb.motion_vectors).sampled_slot,
-            previous: paths.map_or(0, |p| p.previous_address()),
-            current: paths.map_or(0, |p| p.current.address),
+            output_motion: (motion_slot << 16) | (output_slot & 0xffff),
+            width_height: (h << 16) | (w & 0xffff),
         };
         let groups = [w.div_ceil(8), h.div_ceil(8), 1];
+        let pipes = crate::pipelines::EffectsPipelines::get(env)?;
+
+        // Wavefront 3-stage pipeline for hardware-raytraced reflections:
+        // 1) Classify active pixels + zero inactive slots (no RayQuery/shading VGPRs)
+        // 2) Trace compacted active warps (resolves SSR, directional cache, on-screen hits, misses)
+        // 3) Shade compacted off-screen hardware hits (100% active lanes for material VM + lights)
+        if matches!(self, Self::Trace) && tlas != 0 {
+            let work = env.transient_queue_bytes(
+                rdg,
+                engine_render_core::buf::REFLECTION_WORK,
+                16 + pixels * 4,
+            )?;
+            let hits = env.transient_queue_bytes(
+                rdg,
+                engine_render_core::buf::REFLECTION_HITS,
+                16 + pixels * engine_render_core::layout::lighting_stride::REFL_PENDING_HIT,
+            )?;
+            pc.work = work.address;
+            pc.hits = hits.address;
+
+            rdg.fill_buffer_range("ResetReflectionWork", RdgQueue::Graphics, work.id, 0, 16, 0);
+            rdg.fill_buffer_range("ResetReflectionHits", RdgQueue::Graphics, hits.id, 0, 16, 0);
+
+            // Stage 1: Classify active pixels into `work` and zero inactive `signal` entries.
+            let classify_images = vec![
+                Image::all(bb.gbuf_normal, Access::ShaderSampledRead),
+                Image::all(bb.gbuf_albedo, Access::ShaderSampledRead),
+            ];
+            let classify_buffers = vec![
+                (signal.id, Buffer::ComputeStorageWrite),
+                (work.id, Buffer::ComputeStorageReadWrite),
+                (
+                    rdg.track_buffer(targets.vis64_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+                (
+                    rdg.track_buffer(targets.surface_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+                (
+                    rdg.track_buffer(scene.material_table_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+            ];
+            rdg.add_system(
+                "ReflectionClassify",
+                RdgQueue::Graphics,
+                classify_images,
+                classify_buffers,
+                DispatchSize::Groups(groups).command(pipes.reflections_classify, &pc, false),
+                false,
+            );
+
+            // Stage 2: Trace compacted active rays (no hitSurfaceMotion / outgoingRadiance).
+            let mut trace_images = vec![
+                Image::all(bb.resolved_lighting, Access::ShaderSampledRead),
+                Image::all(bb.gbuf_normal, Access::ShaderSampledRead),
+                Image::all(bb.gbuf_albedo, Access::ShaderSampledRead),
+                Image::all(sky.prefilter, Access::ShaderSampledRead),
+            ];
+            let mut trace_buffers = vec![
+                (env_specular.id, Buffer::ComputeStorageRead),
+                (work.id, Buffer::ComputeStorageRead),
+                (hits.id, Buffer::ComputeStorageReadWrite),
+                (signal.id, Buffer::ComputeStorageReadWrite),
+                (
+                    rdg.track_buffer(targets.vis64_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+                (
+                    rdg.track_buffer(targets.surface_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+            ];
+            if let Some(paths) = paths {
+                paths.declare(rdg, &mut trace_buffers);
+                trace_images.push(Image::all(bb.motion_vectors, Access::ShaderSampledRead));
+            }
+            if let Some(dir_cache) = directional {
+                trace_buffers.push((dir_cache.id, Buffer::ComputeStorageRead));
+            }
+            if paths.is_some() || directional.is_some() {
+                trace_buffers.push((
+                    rdg.track_buffer(frame.feedback_buf.handle),
+                    Buffer::ComputeStorageReadWrite,
+                ));
+            }
+            env.secondary_reads(rdg, &mut trace_buffers);
+            let (trace_name, trace_pipe) = if paths.is_some() {
+                (
+                    "ResampledHybridReflections",
+                    pipes.resampled_reflections_rt_trace,
+                )
+            } else {
+                ("HybridReflections", pipes.reflections_rt_trace)
+            };
+            rdg.add_system(
+                trace_name,
+                RdgQueue::Graphics,
+                trace_images,
+                trace_buffers,
+                DispatchSize::indirect(work.id).command(trace_pipe, &pc, true),
+                false,
+            );
+
+            // Stage 3: Shade compacted off-screen hardware hits.
+            let mut shade_images = vec![
+                Image::all(bb.resolved_lighting, Access::ShaderSampledRead),
+                Image::all(bb.gbuf_normal, Access::ShaderSampledRead),
+                Image::all(bb.gbuf_albedo, Access::ShaderSampledRead),
+                Image::all(sky.prefilter, Access::ShaderSampledRead),
+            ];
+            env.read_clouds(bb, &mut shade_images);
+            let mut shade_buffers = vec![
+                (env_specular.id, Buffer::ComputeStorageRead),
+                (hits.id, Buffer::ComputeStorageRead),
+                (signal.id, Buffer::ComputeStorageReadWrite),
+                (
+                    rdg.track_buffer(sky.sky_sh_handle),
+                    Buffer::ComputeStorageRead,
+                ),
+                (
+                    rdg.track_buffer(targets.vis64_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+                (
+                    rdg.track_buffer(targets.surface_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+            ];
+            if let Some(paths) = paths {
+                shade_buffers.push((paths.current.id, Buffer::ComputeStorageReadWrite));
+            }
+            if let Some(world_cache) = cache {
+                shade_buffers.push((world_cache.id, Buffer::ComputeStorageRead));
+                shade_buffers.push((
+                    rdg.track_buffer(frame.feedback_buf.handle),
+                    Buffer::ComputeStorageReadWrite,
+                ));
+            }
+            env.secondary_reads(rdg, &mut shade_buffers);
+            rdg.add_system(
+                "HybridReflectionsShade",
+                RdgQueue::Graphics,
+                shade_images,
+                shade_buffers,
+                DispatchSize::indirect(hits.id).command(pipes.reflections_rt_shade, &pc, true),
+                false,
+            );
+            return Ok(());
+        }
+
         let mut images = vec![Image::all(bb.resolved_lighting, Access::ShaderSampledRead)];
         let mut buffers = vec![(env_specular.id, Buffer::ComputeStorageRead)];
-        let pipes = crate::pipelines::EffectsPipelines::get(env)?;
         let (name, pipeline) = match self {
             Self::Trace => {
                 env.read_clouds(bb, &mut images);
                 if let Some(paths) = paths {
                     paths.declare(rdg, &mut buffers);
                     images.push(Image::all(bb.motion_vectors, Access::ShaderSampledRead));
-                    if tlas == 0 {
-                        buffers.push((
-                            rdg.track_buffer(frame.vis_frame_buf.handle),
-                            Buffer::ComputeStorageRead,
-                        ));
-                    }
+                    buffers.push((
+                        rdg.track_buffer(frame.vis_frame_buf.handle),
+                        Buffer::ComputeStorageRead,
+                    ));
                 }
                 buffers.push((
                     rdg.track_buffer(sky.sky_sh_handle),
@@ -172,28 +327,20 @@ impl RenderSystem for Reflections {
                 for buffer in [&targets.vis64_buf, &targets.surface_buf] {
                     buffers.push((rdg.track_buffer(buffer.handle), Buffer::ComputeStorageRead));
                 }
-                for b in [cache, directional].into_iter().flatten() {
-                    buffers.push((b.id, Buffer::ComputeStorageRead));
-                }
-                if paths.is_some() || cache.is_some() || directional.is_some() {
+                if paths.is_some() {
                     buffers.push((
                         rdg.track_buffer(frame.feedback_buf.handle),
                         Buffer::ComputeStorageReadWrite,
                     ));
                 }
-                if tlas != 0 {
-                    env.secondary_reads(rdg, &mut buffers);
+                buffers.push((
+                    rdg.track_buffer(scene.material_table_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ));
+                if paths.is_some() {
+                    ("ResampledScreenReflections", pipes.resampled_reflections)
                 } else {
-                    buffers.push((
-                        rdg.track_buffer(scene.material_table_buf.handle),
-                        Buffer::ComputeStorageRead,
-                    ));
-                }
-                match (tlas != 0, paths.is_some()) {
-                    (true, true) => ("ResampledHybridReflections", pipes.resampled_reflections_rt),
-                    (true, false) => ("HybridReflections", pipes.reflections_rt),
-                    (false, true) => ("ResampledScreenReflections", pipes.resampled_reflections),
-                    (false, false) => ("ScreenReflections", pipes.reflections),
+                    ("ScreenReflections", pipes.reflections)
                 }
             }
             Self::Composite => {
@@ -203,7 +350,7 @@ impl RenderSystem for Reflections {
                 ("ReflectionComposite", pipes.reflections_composite)
             }
         };
-        let cmd = DispatchSize::Groups(groups).command(pipeline, &pc, tlas != 0);
+        let cmd = DispatchSize::Groups(groups).command(pipeline, &pc, false);
         rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
         Ok(())
     }

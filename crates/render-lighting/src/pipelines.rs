@@ -110,11 +110,17 @@ lighting_pipelines! {
     rays {
         wc_place_rt => WC_PLACE_RT_COMP,
         wc_direct_rt => WC_DIRECT_RT_COMP,
-        rc_trace => RC_TRACE_COMP,
-        field_trace => FIELD_TRACE_COMP,
+        rc_trace_rays => RC_TRACE_RAYS_COMP,
+        rc_decode_hits => RC_DECODE_HITS_COMP,
+        rc_shade_hits => RC_SHADE_HITS_COMP,
+        field_trace_rays => FIELD_TRACE_RAYS_COMP,
+        field_decode_hits => FIELD_DECODE_HITS_COMP,
+        field_shade_hits => FIELD_SHADE_HITS_COMP,
         mega_visibility_rt => MEGA_VISIBILITY_RT_COMP,
         lighting_rt => LIGHTING_RT_COMP,
         gi_rt => GI_RT_COMP,
         gi_fixed_rt => GI_FIXED_RT_COMP,
+        gi_shade_rt => GI_SHADE_RT_COMP,
+        gi_fixed_shade_rt => GI_FIXED_SHADE_RT_COMP,
     }
 }

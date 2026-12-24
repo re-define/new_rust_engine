@@ -15,6 +15,7 @@ struct Push {
     tlas: u64,
     bindings: u64,
     sky_sh: u64,
+    queue: u64,
     lighting: u32,
     normal: u32,
     albedo: u32,
@@ -24,7 +25,7 @@ struct Push {
     width: u32,
     height: u32,
 }
-const _: () = assert!(std::mem::size_of::<Push>() == 72);
+const _: () = assert!(std::mem::size_of::<Push>() == 80);
 
 pub(crate) struct Transmission;
 impl RenderSystem for Transmission {
@@ -52,12 +53,13 @@ impl RenderSystem for Transmission {
         };
         let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
         let (width, height) = (targets.width, targets.height);
-        let pc = Push {
+        let mut pc = Push {
             camera: frame.camera_buf.device_address,
             visibility: targets.vis64_buf.device_address,
             tlas,
             bindings: scene.rays.bindings,
             sky_sh: sky.sky_sh_bda,
+            queue: 0,
             lighting: rdg.image_info(bb.resolved_lighting).sampled_slot,
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
@@ -67,6 +69,86 @@ impl RenderSystem for Transmission {
             width,
             height,
         };
+        let pipes = crate::pipelines::EffectsPipelines::get(env)?;
+        let groups = [width.div_ceil(8), height.div_ceil(8), 1];
+        if tlas != 0 {
+            let work = env.transient_queue_bytes(
+                rdg,
+                engine_render_core::buf::TRANSMISSION_WORK,
+                16 + u64::from(width) * u64::from(height) * 4,
+            )?;
+            pc.queue = work.address;
+            rdg.fill_buffer_range("ResetTransmissionWork", RdgQueue::Graphics, work.id, 0, 16, 0);
+
+            // Stage 1: Copy opaque pixels immediately and compact clear-medium glass pixels.
+            let classify_images = vec![
+                Image::all(bb.reflections, Access::ComputeStorageWrite),
+                Image::all(bb.resolved_lighting, Access::ShaderSampledRead),
+                Image::all(bb.gbuf_normal, Access::ShaderSampledRead),
+            ];
+            let classify_buffers = vec![
+                (work.id, Buffer::ComputeStorageReadWrite),
+                (
+                    rdg.track_buffer(targets.vis64_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+                (
+                    rdg.track_buffer(targets.surface_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+                (
+                    rdg.track_buffer(scene.material_table_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+            ];
+            rdg.add_system(
+                "TransmissionClassify",
+                RdgQueue::Graphics,
+                classify_images,
+                classify_buffers,
+                DispatchSize::Groups(groups).command(pipes.transmission_classify, &pc, false),
+                false,
+            );
+
+            // Stage 2: Trace hardware refraction exclusively on compacted glass pixels.
+            let mut trace_images = vec![Image::all(bb.reflections, Access::ComputeStorageReadWrite)];
+            for input in [
+                bb.resolved_lighting,
+                bb.gbuf_normal,
+                bb.gbuf_albedo,
+                sky.prefilter,
+            ] {
+                trace_images.push(Image::all(input, Access::ShaderSampledRead));
+            }
+            env.read_clouds(bb, &mut trace_images);
+            let mut trace_buffers = vec![
+                (work.id, Buffer::ComputeStorageRead),
+                (
+                    rdg.track_buffer(targets.vis64_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+                (
+                    rdg.track_buffer(targets.surface_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+                (
+                    rdg.track_buffer(sky.sky_sh_handle),
+                    Buffer::ComputeStorageRead,
+                ),
+            ];
+            env.secondary_reads(rdg, &mut trace_buffers);
+            rdg.add_system(
+                "HybridTransmission",
+                RdgQueue::Graphics,
+                trace_images,
+                trace_buffers,
+                DispatchSize::indirect(work.id).command(pipes.transmission_rt, &pc, true),
+                false,
+            );
+            std::mem::swap(&mut bb.resolved_lighting, &mut bb.reflections);
+            return Ok(());
+        }
+
         let mut images = vec![Image::all(bb.reflections, Access::ComputeStorageWrite)];
         for input in [
             bb.resolved_lighting,
@@ -85,20 +167,19 @@ impl RenderSystem for Transmission {
             rdg.track_buffer(sky.sky_sh_handle),
             Buffer::ComputeStorageRead,
         ));
-        let pipes = crate::pipelines::EffectsPipelines::get(env)?;
-        let groups = [width.div_ceil(8), height.div_ceil(8), 1];
-        let (name, pipeline) = if tlas != 0 {
-            env.secondary_reads(rdg, &mut buffers);
-            ("HybridTransmission", pipes.transmission_rt)
-        } else {
-            buffers.push((
-                rdg.track_buffer(scene.material_table_buf.handle),
-                Buffer::ComputeStorageRead,
-            ));
-            ("ScreenTransmission", pipes.transmission)
-        };
-        let cmd = DispatchSize::Groups(groups).command(pipeline, &pc, tlas != 0);
-        rdg.add_system(name, RdgQueue::Graphics, images, buffers, cmd, false);
+        buffers.push((
+            rdg.track_buffer(scene.material_table_buf.handle),
+            Buffer::ComputeStorageRead,
+        ));
+        let cmd = DispatchSize::Groups(groups).command(pipes.transmission, &pc, false);
+        rdg.add_system(
+            "ScreenTransmission",
+            RdgQueue::Graphics,
+            images,
+            buffers,
+            cmd,
+            false,
+        );
         std::mem::swap(&mut bb.resolved_lighting, &mut bb.reflections);
         Ok(())
     }

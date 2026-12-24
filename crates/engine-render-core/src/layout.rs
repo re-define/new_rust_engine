@@ -100,18 +100,22 @@ pub mod lighting_stride {
         DIRECT_SIGNAL: u64 = 12;
         DIRECT_RECORD: u64 = 32;
         SPECULAR_PATH: u64 = 32;
+        REFL_PENDING_HIT: u64 = 96;
         PHASE_HISTORY: u64 = 16;
         PROBE: u64 = 48;
         PROBE_SH: u64 = 40;
         DIRECTION_BIN: u64 = 8;
         DIRECTION_TILE: u64 = 16 + DIRECTIONS * DIRECTION_BIN;
         BOUNCE_JOB: u64 = 24;
+        GI_SHADE_JOB: u64 = 72;
         WC_SURFACE: u64 = 32;
         WC_LIGHT: u64 = 32;
         WC_VERTEX: u64 = WC_SURFACE + 16;
         WC_SUM: u64 = 48;
         RC_CELL: u64 = 32;
         RC_RAY: u64 = 12;
+        RC_PENDING_HIT: u64 = 72;
+        RC_SHADE_JOB: u64 = 72;
         RC_PAGE: u64 = FINE * RC_RAY + 4;
         // Resolution mask, offset and validity, ray history, distance
         // moments and irradiance. The one-texel seam is implicit.

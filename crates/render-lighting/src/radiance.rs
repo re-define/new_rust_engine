@@ -22,13 +22,15 @@ use engine_render_core::{
 struct Volume {
     cells: u32,
     rays: u64,
+    base_rays: u64,
     page: u64,
-    prefix: [&'static str; 5],
+    prefix: [&'static str; 7],
 }
 
 const DIRECTIONAL: Volume = Volume {
     cells: RC_SIDE * RC_SIDE * RC_SIDE * RC_LEVELS,
     rays: (RC_RES * RC_RES) as u64,
+    base_rays: (RC_BASE_RES * RC_BASE_RES) as u64,
     page: lighting_stride::RC_PAGE,
     prefix: [
         "DirectionalRadiance",
@@ -36,11 +38,14 @@ const DIRECTIONAL: Volume = Volume {
         "RadianceTraceTiles",
         "RadianceScratch",
         "InitializeDirectionalRadiance",
+        "RadiancePendingHits",
+        "RadianceShadeJobs",
     ],
 };
 const FIELD: Volume = Volume {
     cells: FIELD_SIDE * FIELD_SIDE * FIELD_SIDE * FIELD_LEVELS,
     rays: (FIELD_RES * FIELD_RES) as u64,
+    base_rays: ((FIELD_RES / 2) * (FIELD_RES / 2)) as u64,
     page: lighting_stride::FIELD_PAGE,
     prefix: [
         "IrradianceVolume",
@@ -48,6 +53,8 @@ const FIELD: Volume = Volume {
         "IrradianceTraceTiles",
         "IrradianceScratch",
         "InitializeIrradianceVolume",
+        "IrradiancePendingHits",
+        "IrradianceShadeJobs",
     ],
 };
 const _: () = assert!(
@@ -119,7 +126,8 @@ impl<const IRRADIANCE: bool> Resources<IRRADIANCE> {
             cells,
             rays,
             page,
-            prefix: [atlas, queue, trace, temp, init],
+            prefix: [atlas, queue, trace, temp, init, _, _],
+            ..
         } = Self::VOLUME;
         // The directory and each physical page have a separate ready/free
         // handle. Only scheduled probes get temporary SH and ray storage.
@@ -356,27 +364,143 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                 }
             }
             Trace => {
-                buffers.push((tiles.id, Read));
-                buffers.push((scratch.id, Write));
+                // 3-stage wavefront RadianceTrace:
+                // 1) Primary RayQuery only (resolves ~30% sky misses & field backfaces immediately)
+                // 2) Pure-compute hit decode + screen/WorldCache resolve (0 RayQuery VGPRs)
+                // 3) Compacted uncached diffuse hit lighting + shadowRay (100% active lanes)
+                let vol = Resources::<IRRADIANCE>::VOLUME;
+                let max_hits = u64::from(RC_MAX_UPDATES) * vol.base_rays
+                    + u64::from(RC_COST_BUDGET / 3 + 1) * (vol.rays - vol.base_rays);
+                let hits_queue = env.transient_queue_bytes(
+                    rdg,
+                    engine_render_core::BufferKey::<engine_render_core::buf::IndirectQueueLayout>::new(
+                        vol.prefix[5],
+                    ),
+                    16 + max_hits * lighting_stride::RC_PENDING_HIT,
+                )?;
+                let shade_queue = env.transient_queue_bytes(
+                    rdg,
+                    engine_render_core::BufferKey::<engine_render_core::buf::IndirectQueueLayout>::new(
+                        vol.prefix[6],
+                    ),
+                    16 + max_hits * lighting_stride::RC_SHADE_JOB,
+                )?;
+                pc.probes = hits_queue.address;
+                pc.brdf = shade_queue.address;
+                pc.probe_count = u32::try_from(max_hits)?;
                 pc.exitance = bb.read_exitance(&mut buffers)?;
-                for b in [&t.vis64_buf, &t.surface_buf] {
-                    buffers.push((rdg.track_buffer(b.handle), Read));
-                }
-                buffers.push((rdg.track_buffer(sky.sky_sh_handle), Read));
-                for i in [bb.gbuf_normal, bb.gbuf_albedo, bb.motion_vectors] {
-                    images.push(Image::all(i, RdgUsage::ShaderSampledRead));
-                }
-                env.read_clouds(bb, &mut images);
-                env.secondary_reads(rdg, &mut buffers);
-                if let Some(c) = world {
-                    buffers.push((c.id, Read));
-                }
-                let size = DispatchSize::indirect(tiles.id);
-                if IRRADIANCE {
-                    ("IrradianceTrace", pipes.field_trace, size)
+
+                rdg.fill_buffer_range(
+                    if IRRADIANCE {
+                        "ResetIrradianceHits"
+                    } else {
+                        "ResetRadianceHits"
+                    },
+                    RdgQueue::Graphics,
+                    hits_queue.id,
+                    0,
+                    16,
+                    0,
+                );
+                rdg.fill_buffer_range(
+                    if IRRADIANCE {
+                        "ResetIrradianceShade"
+                    } else {
+                        "ResetRadianceShade"
+                    },
+                    RdgQueue::Graphics,
+                    shade_queue.id,
+                    0,
+                    16,
+                    0,
+                );
+
+                // Stage 1: Trace primary rays.
+                let mut trace_bufs = vec![
+                    (work.id, Read),
+                    (data.id, Read),
+                    (tiles.id, Read),
+                    (scratch.id, Write),
+                    (hits_queue.id, Both),
+                    (rdg.track_buffer(f.feedback_buf.handle), Both),
+                ];
+                env.secondary_reads(rdg, &mut trace_bufs);
+                let (trace_name, trace_pipe) = if IRRADIANCE {
+                    ("IrradianceTrace", pipes.field_trace_rays)
                 } else {
-                    ("RadianceTrace", pipes.rc_trace, size)
+                    ("RadianceTrace", pipes.rc_trace_rays)
+                };
+                rdg.add_system(
+                    trace_name,
+                    RdgQueue::Graphics,
+                    Vec::new(),
+                    trace_bufs,
+                    DispatchSize::indirect(tiles.id).command(trace_pipe, &pc, true),
+                    false,
+                );
+
+                // Stage 2: Pure-compute decode + Screen/WorldCache resolve.
+                let mut decode_imgs = Vec::new();
+                for i in [bb.gbuf_normal, bb.gbuf_albedo, bb.motion_vectors] {
+                    decode_imgs.push(Image::all(i, RdgUsage::ShaderSampledRead));
                 }
+                let mut decode_bufs = vec![
+                    (work.id, Read),
+                    (data.id, Read),
+                    (hits_queue.id, Read),
+                    (shade_queue.id, Both),
+                    (scratch.id, Both),
+                    (rdg.track_buffer(f.feedback_buf.handle), Both),
+                    (rdg.track_buffer(sky.sky_sh_handle), Read),
+                ];
+                // Preserve exitance buffer read declared above.
+                let _ = bb.read_exitance(&mut decode_bufs)?;
+                for b in [&t.vis64_buf, &t.surface_buf] {
+                    decode_bufs.push((rdg.track_buffer(b.handle), Read));
+                }
+                if let Some(c) = world {
+                    decode_bufs.push((c.id, Read));
+                }
+                env.secondary_reads(rdg, &mut decode_bufs);
+                let (decode_name, decode_pipe) = if IRRADIANCE {
+                    ("IrradianceDecodeHits", pipes.field_decode_hits)
+                } else {
+                    ("RadianceDecodeHits", pipes.rc_decode_hits)
+                };
+                rdg.add_system(
+                    decode_name,
+                    RdgQueue::Graphics,
+                    decode_imgs,
+                    decode_bufs,
+                    DispatchSize::indirect(hits_queue.id).command(decode_pipe, &pc, false),
+                    false,
+                );
+
+                // Stage 3: Compacted uncached diffuse hit shading + shadowRay.
+                let mut shade_imgs = Vec::new();
+                env.read_clouds(bb, &mut shade_imgs);
+                let mut shade_bufs = vec![
+                    (work.id, Read),
+                    (shade_queue.id, Read),
+                    (scratch.id, Both),
+                    (rdg.track_buffer(f.feedback_buf.handle), Both),
+                    (rdg.track_buffer(sky.sky_sh_handle), Read),
+                ];
+                env.secondary_reads(rdg, &mut shade_bufs);
+                let (shade_name, shade_pipe) = if IRRADIANCE {
+                    ("IrradianceShadeHits", pipes.field_shade_hits)
+                } else {
+                    ("RadianceShadeHits", pipes.rc_shade_hits)
+                };
+                rdg.add_system(
+                    shade_name,
+                    RdgQueue::Graphics,
+                    shade_imgs,
+                    shade_bufs,
+                    DispatchSize::indirect(shade_queue.id).command(shade_pipe, &pc, true),
+                    false,
+                );
+                return Ok(());
             }
             Filter => {
                 buffers.push((scratch.id, Both));

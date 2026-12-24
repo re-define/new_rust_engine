@@ -48,7 +48,7 @@ GlossySample resampleGlossy(GpuCamera cam,uint2 px,uint index,float3 p,float3 n,
     uint frame=cam.screen_and_counts.w;
     uint revision=mixBits(cam.surfaceEpoch^cam.skyRevision)>>18;
     uint tag=1+uint(round(30*saturate(rough*2)));
-    float4 motion=gTextures[pc.motion].Load(int3(px,0));
+    float4 motion=gTextures[reflMotion()].Load(int3(px,0));
     HistoryPlane plane=previousPlane(cam,motion,float2(px),n,revision);
     SampleSequence seq={frame,mixBits(index^0x817dfa3bu)};
     float2 axis=seq.sobol(0);

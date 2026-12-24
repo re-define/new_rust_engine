@@ -1,0 +1,78 @@
+// Wavefront RadianceTrace Stage 1 (Primary RayQuery Only):
+// Zero material VM, WorldCache, light grid, or nested shadowRay VGPRs.
+// Sky misses (~30%) and IrradianceField backfaces resolve immediately.
+import common;
+#include "sampling/sequence.slang"
+#include "sampling/metrics.slang"
+#include "world_lights.slang"
+#include "probe_volume.slang"
+#include "radiance_push.slang"
+#define USE_RAY_QUERY 1
+#define RAY_TRACE_ONLY 1
+#define RAY_NO_SHADOW_RAY 1
+#include "ray_query.slang"
+#include "ray_coverage.slang"
+#include "ray_surface.slang"
+#include "radiance_wavefront.slang"
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void cs_trace_rays(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
+    uint work = rcTiles()[4 + group.x];
+    uint job = work >> 8;
+    uint parent = (work >> 2) & 31u;
+    bool fine = (work & 128u) != 0;
+    uint slot = rcJobSlot(job);
+    RcCell cell = rcCells(pc.data)[slot];
+    GpuCamera cam = *(GpuCamera*)pc.camera;
+    uint level = slot / RC_CELLS;
+    float3 origin = rcLocation(cam, cell.cell, level) + rcOffset(pc.data, cell.page);
+    uint2 tile = uint2(parent % RC_TILE_SIDE, parent / RC_TILE_SIDE);
+    if (fine) tile = tile * 2 + (uint2(work, work >> 1) & 1u);
+    uint2 pixel = tile * RC_TILE + local.xy;
+    uint side = fine ? rcLayout.detailSide : rcLayout.baseSide;
+    uint ray = pixel.x + pixel.y * side;
+    float3 d = equalAreaCenter(ray, side);
+
+    incrementCounter(pc.feedback, fine ? rcMetric(FB_RC_REFINED) : rcMetric(FB_RC_COARSE));
+
+    RayHit hit;
+    if (!closestSurfaceFrom(cam, pc.bindings, pc.tlas, origin, d, rcMinimum(level), RC_EXTENT, PROBE_CONE, hit)) {
+        incrementCounter(pc.feedback, rcMetric(FB_RC_SKY));
+        writeRcRaw(job, ray, fine, (RcRay)0);
+        return;
+    }
+
+    bool fieldThin = false;
+#ifdef IRRADIANCE_FIELD
+    RayBinding binding = ((RayBinding*)pc.bindings)[hit.instance + 1];
+    GpuMaterial material = ((GpuMaterial*)cam.cull_materials_bda)[binding.material];
+    if ((material.extra_slots.w & MAT_FLAG_DOUBLE_SIDED) != 0u) {
+        fieldThin = true;
+    } else if (!hit.front) {
+        RcRay back = (RcRay)0;
+        back.depthKey = rcDepthKey(cam, origin + d * hit.t, hit.t) | FIELD_BACK;
+        writeRcRaw(job, ray, fine, back);
+        return;
+    }
+#endif
+
+    uint dst = appendJob64((uint*)pc.probes);
+    if (dst < pc.probeCount) {
+        RcPendingHit pending;
+        pending.jobRay = packRcJobRay(job, ray, fine, hit.front, level, fieldThin);
+        pending.t = hit.t;
+        pending.instance = hit.instance;
+        pending.cluster = hit.cluster;
+        pending.primitive = hit.primitive;
+        pending.bary = hit.weights.yz;
+        pending.objRow0 = hit.objectToWorld[0];
+        pending.objRow1 = hit.objectToWorld[1];
+        pending.objRow2 = hit.objectToWorld[2];
+        pending._pad0 = 0;
+        pending._pad1 = 0;
+        rcPendingHits()[dst] = pending;
+    } else {
+        writeRcRaw(job, ray, fine, (RcRay)0);
+    }
+}

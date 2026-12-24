@@ -1,4 +1,6 @@
+#ifndef RAY_TRACE_ONLY
 #include "ray_motion.slang"
+#endif
 
 // World, radiance and screen probe queries share the same material footprint.
 static const float PROBE_CONE=0.07;
@@ -10,6 +12,17 @@ struct RayHit {
     float3x3 objectToWorld, normalToWorld;
 };
 
+// Exact inverse-transpose of a 3x3 linear transform for wavefront hit shading
+// without carrying both objectToWorld and worldToObject across queue stages.
+float3x3 inverseTranspose3x3(float3x3 m) {
+    float3 c0 = cross(m[1], m[2]);
+    float3 c1 = cross(m[2], m[0]);
+    float3 c2 = cross(m[0], m[1]);
+    float det = dot(m[0], c0);
+    float invDet = abs(det) > 1e-20 ? rcp(det) : 1.0;
+    return float3x3(c0 * invDet, c1 * invDet, c2 * invDet);
+}
+
 // Depth alone is ambiguous where two materials meet or a thin layer
 // lies close to a wall. Verify the raster material before reusing lighting.
 bool matchesRayMaterial(uint64_t table,RayHit hit,uint rasterSlot) {
@@ -17,6 +30,7 @@ bool matchesRayMaterial(uint64_t table,RayHit hit,uint rasterSlot) {
     return ((RayBinding*)table)[hit.instance+1].material==rasterSlot;
 }
 
+#ifndef RAY_NO_CLOSEST_HIT
 bool closestSurfaceFrom(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, float3 dir, float minimum, float extent,float coneAngle,out RayHit hit) {
     hit = (RayHit)0;
     // TLAS instances live in persistent 1024m `scene_origin` space; translate ray origin once.
@@ -51,6 +65,9 @@ bool closestSurfaceFrom(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origi
 bool closestSurface(GpuCamera cam,uint64_t table,uint64_t tlas, float3 origin, float3 dir, float extent,float coneAngle,out RayHit hit) {
     return closestSurfaceFrom(cam,table,tlas,origin,dir,0.008,extent,coneAngle,hit);
 }
+#endif
+
+#ifndef RAY_TRACE_ONLY
 
 bool hitSurfaceMotion(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float3 dir,
     out SurfaceData s,out float speed,out bool dynamic) {
@@ -129,3 +146,4 @@ bool hitSurface(GpuCamera cam,uint64_t table,RayHit hit,float3 p,float3 dir,out 
     bool dynamic;
     return hitSurfaceMotion(cam,table,hit,p,dir,s,speed,dynamic);
 }
+#endif

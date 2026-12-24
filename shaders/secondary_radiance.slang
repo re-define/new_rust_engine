@@ -13,7 +13,7 @@ bool visibleProjection(GpuCamera cam,uint64_t vis,uint normal,float3 p,float3 di
        dot(dir,n)>-0.025) return false;
     return true;
 }
-#ifdef USE_RAY_QUERY
+#if defined(USE_RAY_QUERY) && !defined(RAY_TRACE_ONLY)
 float3 outgoingRadiance(GpuCamera cam,uint64_t tlas,uint64_t table,
                        uint64_t skySh,SurfaceData s) {
     float3 diffuse=diffuseResponse(s);

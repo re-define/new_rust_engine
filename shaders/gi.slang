@@ -13,7 +13,9 @@ import common;
 #include "ray_coverage.slang"
 #include "material_eval.slang"
 #include "ray_surface.slang"
+#ifndef GI_WAVEFRONT_TRACE
 #include "hit_lighting.slang"
+#endif
 #endif
 
 struct GiPush {

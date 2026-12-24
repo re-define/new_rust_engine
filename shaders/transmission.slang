@@ -5,6 +5,7 @@ import common;
 #include "bsdf.slang"
 #include "dielectric.slang"
 #include "surface_trace.slang"
+#include "sampling/dispatch_queue.slang"
 #ifdef USE_RAY_QUERY
 #include "sampling/sequence.slang"
 #include "sampling/ray_origin.slang"
@@ -17,7 +18,7 @@ import common;
 #endif
 
 struct TransmissionPush {
-    uint64_t camera,visibility,tlas,bindings,skySh;
+    uint64_t camera,visibility,tlas,bindings,skySh,queue;
     uint lighting,normal,albedo,sky,brdf,output,width,height;
 };
 [[vk::push_constant]] ConstantBuffer<TransmissionPush> pc;
@@ -196,12 +197,7 @@ float3 transmitted(GpuCamera cam,Boundary entry,float3 dir,float rough) {
     return weight*background(cam,start,dir,rough);
 }
 
-[shader("compute")]
-[numthreads(8,8,1)]
-void cs_main(uint3 id:SV_DispatchThreadID) {
-    if(id.x>=pc.width || id.y>=pc.height) return;
-    uint2 px=id.xy;
-    GpuCamera cam=*(GpuCamera*)pc.camera;
+void shadeTransmissionPixel(GpuCamera cam, uint2 px) {
     float4 base=gTextures[pc.lighting].Load(int3(px,0));
     float rough,alpha;
     bool brick;
@@ -219,4 +215,43 @@ void cs_main(uint3 id:SV_DispatchThreadID) {
         }
     }
     gStorageImages[pc.output][px]=base;
+}
+
+[shader("compute")]
+[numthreads(8,8,1)]
+void cs_classify(uint3 id:SV_DispatchThreadID) {
+    if(id.x>=pc.width || id.y>=pc.height) return;
+    uint2 px=id.xy;
+    GpuCamera cam=*(GpuCamera*)pc.camera;
+    float3 n,p;
+    float rough,alpha;
+    bool brick;
+    bool active=false;
+    if(unpackGbufNormal(gTextures[pc.normal].Load(int3(px,0)),n,rough,brick,alpha) && !brick) {
+        GpuMaterial m=surfaceMaterial(cam,surfaceKey(cam,px)&1023u);
+        active=clearMedium(m) && reconstructWorldPosFromVis64(cam,pc.visibility,px,cam.screen_and_counts.xy,p);
+    }
+    if(active) {
+        ((uint*)(pc.queue+16))[appendJob64((uint*)pc.queue)]=px.x|(px.y<<16);
+    } else {
+        gStorageImages[pc.output][px]=gTextures[pc.lighting].Load(int3(px,0));
+    }
+}
+
+[shader("compute")]
+[numthreads(64,1,1)]
+void cs_compacted(uint3 id:SV_DispatchThreadID) {
+    uint idx=linearThread64(id);
+    if(idx>=((uint*)pc.queue)[3]) return;
+    uint packed=((uint*)(pc.queue+16))[idx];
+    GpuCamera cam=*(GpuCamera*)pc.camera;
+    shadeTransmissionPixel(cam,uint2(packed&0xffffu,packed>>16));
+}
+
+[shader("compute")]
+[numthreads(8,8,1)]
+void cs_main(uint3 id:SV_DispatchThreadID) {
+    if(id.x>=pc.width || id.y>=pc.height) return;
+    GpuCamera cam=*(GpuCamera*)pc.camera;
+    shadeTransmissionPixel(cam,id.xy);
 }

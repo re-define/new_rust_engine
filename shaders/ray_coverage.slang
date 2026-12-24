@@ -82,6 +82,7 @@ bool coveredHit(GpuCamera cam,uint64_t table,uint instance,uint cluster,uint pri
 float pixelCone(GpuCamera cam) {
     return 2.0/max(abs(cam.proj[1][1])*float(cam.screen_and_counts.y),1e-5);
 }
+#ifndef RAY_NO_SHADOW_RAY
 bool shadowRay(GpuCamera cam,uint64_t tlas,uint64_t table,float3 origin,float3 dir,float distance,float tMin=0.003) {
     // TLAS instances are anchored at the 1024m quantized persistent `scene_origin`
     // so static world geometry stays bit-identical across camera motion.
@@ -101,3 +102,4 @@ bool shadowRay(GpuCamera cam,uint64_t tlas,uint64_t table,float3 origin,float3 d
     return q.CommittedStatus()==COMMITTED_TRIANGLE_HIT;
 #endif
 }
+#endif

@@ -15,11 +15,14 @@ pub(crate) struct EffectsPipelines {
     pub particle_resolve: PipelineHandle,
     pub reflections: PipelineHandle,
     pub resampled_reflections: PipelineHandle,
+    pub reflections_classify: PipelineHandle,
     pub transmission: PipelineHandle,
+    pub transmission_classify: PipelineHandle,
     pub reflections_composite: PipelineHandle,
     pub sky_effects: PipelineHandle,
-    pub reflections_rt: PipelineHandle,
-    pub resampled_reflections_rt: PipelineHandle,
+    pub reflections_rt_trace: PipelineHandle,
+    pub resampled_reflections_rt_trace: PipelineHandle,
+    pub reflections_rt_shade: PipelineHandle,
     pub transmission_rt: PipelineHandle,
 }
 
@@ -34,22 +37,34 @@ impl EffectsPipelines {
                 ("particle_resolve", shaders::PARTICLE_RESOLVE_COMP),
                 ("reflections", shaders::REFLECTIONS_COMP),
                 ("restir_reflections", shaders::RESTIR_REFLECTIONS_COMP),
+                ("reflections_classify", shaders::REFLECTIONS_CLASSIFY_COMP),
                 ("transmission", shaders::TRANSMISSION_COMP),
+                ("transmission_classify", shaders::TRANSMISSION_CLASSIFY_COMP),
                 ("reflections_composite", shaders::REFLECTIONS_COMPOSITE_COMP),
                 ("sky_effects", shaders::SKY_EFFECTS_COMP),
             ];
             if rays {
                 programs.extend([
-                    ("reflections_rt", shaders::REFLECTIONS_RT_COMP),
-                    ("restir_reflections_rt", shaders::RESTIR_REFLECTIONS_RT_COMP),
+                    ("reflections_rt_trace", shaders::REFLECTIONS_RT_TRACE_COMP),
+                    (
+                        "restir_reflections_rt_trace",
+                        shaders::RESTIR_REFLECTIONS_RT_TRACE_COMP,
+                    ),
+                    ("reflections_rt_shade", shaders::REFLECTIONS_RT_SHADE_COMP),
                     ("transmission_rt", shaders::TRANSMISSION_RT_COMP),
                 ]);
             }
             let h = reg.compile_compute_batch(env.workers, &programs)?;
-            let (reflections_rt, resampled_reflections_rt, transmission_rt) = if rays {
-                (h[8], h[9], h[10])
+            let (
+                reflections_rt_trace,
+                resampled_reflections_rt_trace,
+                reflections_rt_shade,
+                transmission_rt,
+            ) = if rays {
+                (h[10], h[11], h[12], h[13])
             } else {
                 (
+                    PipelineHandle::null(),
                     PipelineHandle::null(),
                     PipelineHandle::null(),
                     PipelineHandle::null(),
@@ -61,11 +76,14 @@ impl EffectsPipelines {
                 particle_resolve: h[2],
                 reflections: h[3],
                 resampled_reflections: h[4],
-                transmission: h[5],
-                reflections_composite: h[6],
-                sky_effects: h[7],
-                reflections_rt,
-                resampled_reflections_rt,
+                reflections_classify: h[5],
+                transmission: h[6],
+                transmission_classify: h[7],
+                reflections_composite: h[8],
+                sky_effects: h[9],
+                reflections_rt_trace,
+                resampled_reflections_rt_trace,
+                reflections_rt_shade,
                 transmission_rt,
             })
         })

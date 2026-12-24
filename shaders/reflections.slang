@@ -17,20 +17,13 @@ import common;
 #include "world_cache.slang"
 #include "radiance_cache.slang"
 #include "reflection_filter.slang"
-
-struct ReflectionPush {
-    uint64_t camera, visibility, environment, signal;
-    uint64_t tlas, bindings, skySh, cache, directional;
-    uint lighting,normal,albedo,temporal;
-    uint sky,brdf,output,width,height,motion;
-    uint64_t previous,current;
-};
-[[vk::push_constant]] ConstantBuffer<ReflectionPush> pc;
+#include "reflections_common.slang"
 
 float depthAt(float2 uv) {
-    uint2 sz = uint2(pc.width, pc.height);
+    uint w = reflWidth(), h = reflHeight();
+    uint2 sz = uint2(w, h);
     uint2 pixel = min(uint2(saturate(uv) * float2(sz)), sz - 1);
-    uint64_t v = ((uint64_t*)pc.visibility)[pixel.y * pc.width + pixel.x];
+    uint64_t v = ((uint64_t*)pc.visibility)[pixel.y * w + pixel.x];
     return asfloat(uint(v >> 32ull));
 }
 
@@ -102,17 +95,11 @@ float3 radiance(float2 uv) {
 }
 
 float3 screenLight(float2 uv,float cone) {
-    float2 dx = float2(cone / pc.width,0);
-    float2 dy = float2(0,cone / pc.height);
+    float2 dx = float2(cone / float(reflWidth()),0);
+    float2 dy = float2(0,cone / float(reflHeight()));
     return reflectionCone(radiance(uv), radiance(uv-dx), radiance(uv+dx),
                           radiance(uv-dy), radiance(uv+dy));
 }
-
-struct SpecularHit {
-    float3 light;
-    float distance, confidence;
-    uint source;
-};
 
 SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,float energy) {
     SpecularHit hit=(SpecularHit)0;
@@ -121,18 +108,19 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
     if(origin.w<0.12 || origin.w>95) return hit;
     float cone=0;
     float3 ssr=0;
+    uint w=reflWidth(), h=reflHeight();
 #ifdef USE_RAY_QUERY
     if((cam.camera_flags&CAMERA_FLAG_HARDWARE_TRACE)==0)
 #endif
-        ssr=trace(origin,mul(cam.view_proj,float4(dir,0)),rough,float2(pc.width,pc.height),cone);
-    float extent=lerp(94.0,18.0,saturate(rough*rough*4.0));
+        ssr=trace(origin,mul(cam.view_proj,float4(dir,0)),rough,float2(w,h),cone);
+    float extent=reflExtent(rough);
     if(ssr.z>0) {
         float3 q;
         uint2 px=min(uint2(ssr.xy*cam.screen_and_counts.xy),cam.screen_and_counts.xy-1);
         if(reconstructWorldPosFromVis64(cam,pc.visibility,px,cam.screen_and_counts.xy,q)) {
             float t=dot(q-start,dir);
             float error=length(q-start-t*dir);
-            float limit=0.035+length(q)*2.5/float(pc.height);
+            float limit=0.035+length(q)*2.5/float(h);
             if(t>0.02 && error<limit) {
                 hit.light=screenLight(ssr.xy,cone);
                 hit.confidence=ssr.z*(1-smoothstep(0.3*limit,limit,error))*(1-smoothstep(0.6*extent,extent,t));
@@ -156,7 +144,7 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
         bool clip=farWeight>0.0 && rough>=0.265 && pc.directional!=0 && rcCovered(cam,pc.directional,p,region);
         float limit=clip?min(extent,max(10.0,rcNearEnd(region.level))):extent;
         float rayLimit=farWeight>0.0?limit:nearRange;
-        float spread=max(1.0/pc.height,0.25*rough*rough);
+        float spread=max(1.0/float(h),0.25*rough*rough);
         bool found=closestSurface(cam,pc.bindings,pc.tlas,start,dir,rayLimit,spread,ray);
         float fraction=1;
         FarLighting far=(FarLighting)0;
@@ -178,7 +166,7 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
             if(found) {
                 uint2 px;
                 float2 uv;
-                onScreen=visibleProjection(cam,pc.visibility,pc.normal,point,dir,px,uv);
+                onScreen=visibleProjection(cam,pc.visibility,reflNormal(),point,dir,px,uv);
                 if(onScreen)onScreen=matchesRayMaterial(pc.bindings,ray,surfaceKey(cam,px)&1023u);
                 if(onScreen) {
                     // A change of visibility provider must not change the
@@ -224,34 +212,12 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
 #include "restir_reflections.slang"
 
 uint2 reflection<let reuse:bool>(GpuCamera cam,uint2 pixel,uint index) {
-    float3 n,p,color;
-    float rough,alpha,metal;
-    uint shading;
-    bool sggx;
-    if(!unpackGbufNormal(gTextures[pc.normal].Load(int3(pixel,0)),n,rough,sggx,alpha) || sggx) return 0;
-    Lobes l=pixelLobes(cam,pixel);
-    float width=l.coat>0?min(rough,l.coatRough):rough;
-    if(width>=0.47) return 0;
-    unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(pixel,0)),color,shading,metal);
-    if(shading!=SHADING_PBR && shading!=SHADING_WATER && shading!=SHADING_TERRAIN) return 0;
-    if(!reconstructWorldPosFromVis64(cam,pc.visibility,pixel,cam.screen_and_counts.xy,p)) return 0;
-    float3 view=normalize(-p);
-    float nv=dot(n,view);
-    if(nv<0.015) return 0;
-    float3 dir=reflect(-view,n);
-    float t=coatTransmission(l,nv);
-    float3 base=layerSpecular(l,color,metal,nv,rough,pc.brdf)*(t*t*traceWeight(rough));
-    float coat=0;
-    if(l.coat>0){
-        float2 f=gTextures[pc.brdf].SampleLevel(gSamplers[3],float2(nv,l.coatRough),0).rg;
-        coat=(0.04*f.x+f.y)*l.coat*traceWeight(l.coatRough);
-    }
-    float energy=coat+max(base.r,max(base.g,base.b));
-    if(energy<0.001) return 0;
-    bool glossy=reuse && width>0.20;
+    ReflSurface s;
+    if(!loadReflSurface(cam,pixel,s)) return 0;
+    bool glossy=reuse && s.width>0.20;
     GlossySample proposal=(GlossySample)0;
-    if(glossy)proposal=resampleGlossy(cam,pixel,index,p,n,dir,width);
-    SpecularHit hit=incoming(cam,p,n,glossy?proposal.direction:dir,width,energy);
+    if(glossy)proposal=resampleGlossy(cam,pixel,index,s.p,s.n,s.dir,s.width);
+    SpecularHit hit=incoming(cam,s.p,s.n,glossy?proposal.direction:s.dir,s.width,s.energy);
     if(glossy) {
         // Record misses too. Selecting only successful paths would bias
         // the next proposal and suppress newly uncovered directions.
@@ -259,26 +225,30 @@ uint2 reflection<let reuse:bool>(GpuCamera cam,uint2 pixel,uint index) {
         ((SpecularPath*)pc.current)[index]=proposal.path;
         hit.light*=proposal.weight;
     }
-    if(hit.confidence<0.002) return 0;
-    float3 old=unpackRadiance(((uint*)pc.environment)[index]);
-    float occlusion=gTextures[pc.lighting].Load(int3(pixel,0)).a;
-    // Replace each lobe in proportion to its own roughness. Rough substrates
-    // under glossy clearcoat retain their broad environment response.
-    float3 sky=sampleSkyPrefilter(pc.sky,dir,rough)*base;
-    if(coat>0) sky+=sampleSkyPrefilter(pc.sky,dir,l.coatRough)*coat;
-    float3 delta=(hit.light*(base+coat)-sky)*occlusion;
-    float3 specular=max(old+delta,0);
-    // Distance in 1/64 m, confidence, source and perceptual roughness.
-    uint metadata=uint(round(hit.distance*64))|(uint(round(saturate(hit.confidence)*255))<<16)|
-                  (hit.source<<24)|(uint(round(width*63))<<26);
-    return uint2(packRadiance(specular),metadata);
+    return packReflResult(pixel,index,s,hit);
 }
 
 void traceReflection<let reuse:bool>(uint3 id) {
-    if (id.x>=pc.width || id.y>=pc.height) return;
+    uint w=reflWidth(), h=reflHeight();
+    if (id.x>=w || id.y>=h) return;
     GpuCamera cam=*(GpuCamera*)pc.camera;
-    uint i=id.y*pc.width+id.x;
+    uint i=id.y*w+id.x;
     ((uint2*)pc.signal)[i]=reflection<reuse>(cam,id.xy,i);
+}
+
+[shader("compute")]
+[numthreads(8,8,1)]
+void cs_classify(uint3 id:SV_DispatchThreadID) {
+    uint w=reflWidth(), h=reflHeight();
+    if (id.x>=w || id.y>=h) return;
+    uint i=id.y*w+id.x;
+    GpuCamera cam=*(GpuCamera*)pc.camera;
+    ReflSurface s;
+    if (!loadReflSurface(cam,id.xy,s)) {
+        ((uint2*)pc.signal)[i]=0;
+        return;
+    }
+    ((uint*)(pc.work+16))[appendJob64((uint*)pc.work)]=i;
 }
 
 // Distinct entry points let the compiler remove proposal logic entirely
@@ -293,8 +263,9 @@ void cs_resampled(uint3 id:SV_DispatchThreadID) { traceReflection<true>(id); }
 [shader("compute")]
 [numthreads(8,8,1)]
 void cs_composite(uint3 id:SV_DispatchThreadID) {
-    if (id.x>=pc.width || id.y>=pc.height) return;
-    uint i=id.y*pc.width+id.x;
+    uint w=reflWidth(), h=reflHeight();
+    if (id.x>=w || id.y>=h) return;
+    uint i=id.y*w+id.x;
     uint2 data=((uint2*)pc.signal)[i*(1u+pc.temporal)];
     float4 base=gTextures[pc.lighting].Load(int3(id.xy,0));
     if(data.y!=0){
@@ -305,5 +276,5 @@ void cs_composite(uint3 id:SV_DispatchThreadID) {
     // Only the composite has finished consuming specular occlusion.
     // Carry reflection instability to the final AA resolve in the same lane.
     base.a=1.0+float((data.y>>13)&7u)/7.0;
-    gStorageImages[pc.output][id.xy]=base;
+    gStorageImages[reflOutput()][id.xy]=base;
 }

@@ -55,6 +55,7 @@ struct GiResources {
     scratch: ComputeBuffer,
     work: ComputeBuffer,
     bounces: ComputeBuffer,
+    shade_jobs: ComputeBuffer,
     rays: ComputeBuffer,
 }
 
@@ -140,6 +141,11 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
         engine_render_core::buf::GI_BOUNCE_QUEUE,
         16 + jobs * lighting_stride::BOUNCE_JOB,
     )?;
+    let shade_jobs = env.transient_queue_bytes(
+        rdg,
+        engine_render_core::buf::GI_SHADE_QUEUE,
+        16 + jobs * lighting_stride::GI_SHADE_JOB,
+    )?;
     let rays = env.transient_buffer_typed(rdg, engine_render_core::buf::GI_RAY_LIGHTS, jobs)?;
     bb.insert_custom(GiResources {
         seeds: ScreenProbeSeeds { samples, count },
@@ -150,6 +156,7 @@ fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackbo
         scratch,
         work,
         bounces,
+        shade_jobs,
         rays,
     });
     Ok(())
@@ -200,6 +207,7 @@ impl RenderSystem for Gi12 {
             scratch,
             work,
             bounces,
+            shade_jobs,
             rays,
         } = *bb
             .get_custom::<GiResources>()
@@ -342,7 +350,8 @@ impl RenderSystem for Gi12 {
                 if let Some(c) = cache {
                     buffers.push((c.id, Read));
                 }
-                let (label, queue) = if matches!(self, Bounce) {
+                let is_bounce = matches!(self, Bounce);
+                let (label, queue) = if is_bounce {
                     buffers.extend([(bounces.id, Read), (work.id, Read), (rays.id, Both)]);
                     ("GiTraceBounces", bounces.id)
                 } else {
@@ -354,17 +363,66 @@ impl RenderSystem for Gi12 {
                     ]);
                     ("Gi12TraceProbes", work.id)
                 };
-                (
-                    label,
-                    if !ray_query {
-                        pipes.gi_trace
-                    } else if scene.rays.fixed_opaque_surfaces() {
+                if ray_query {
+                    // Wavefront split: Stage A traces + decodes + WorldCache + enqueues bounces
+                    // (0 nested shadowRay VGPRs); Stage B shades only the ~31% uncached diffuse hits.
+                    pc.history_dst = shade_jobs.address;
+                    rdg.fill_buffer_range(
+                        if is_bounce {
+                            "ResetGiBounceShade"
+                        } else {
+                            "ResetGiPrimaryShade"
+                        },
+                        RdgQueue::Graphics,
+                        shade_jobs.id,
+                        0,
+                        16,
+                        0,
+                    );
+                    buffers.push((shade_jobs.id, Both));
+                    let trace_pipe = if scene.rays.fixed_opaque_surfaces() {
                         pipes.gi_fixed_rt
                     } else {
                         pipes.gi_rt
-                    },
-                    DispatchSize::indirect(queue),
-                )
+                    };
+                    rdg.add_system(
+                        label,
+                        RdgQueue::Graphics,
+                        images,
+                        buffers,
+                        DispatchSize::indirect(queue).command(trace_pipe, &pc, true),
+                        false,
+                    );
+
+                    let mut shade_imgs = Vec::new();
+                    env.read_clouds(bb, &mut shade_imgs);
+                    let mut shade_bufs = vec![
+                        (shade_jobs.id, Read),
+                        (rays.id, Both),
+                        (rdg.track_buffer(fb.feedback_buf.handle), Both),
+                    ];
+                    env.secondary_reads(rdg, &mut shade_bufs);
+                    let shade_pipe = if scene.rays.fixed_opaque_surfaces() {
+                        pipes.gi_fixed_shade_rt
+                    } else {
+                        pipes.gi_shade_rt
+                    };
+                    let shade_name = if is_bounce {
+                        "GiBounceShadeHits"
+                    } else {
+                        "Gi12ShadeHits"
+                    };
+                    rdg.add_system(
+                        shade_name,
+                        RdgQueue::Graphics,
+                        shade_imgs,
+                        shade_bufs,
+                        DispatchSize::indirect(shade_jobs.id).command(shade_pipe, &pc, true),
+                        false,
+                    );
+                    return Ok(());
+                }
+                (label, pipes.gi_trace, DispatchSize::indirect(queue))
             }
             Scatter => {
                 pc.history_dst = filtered.address;

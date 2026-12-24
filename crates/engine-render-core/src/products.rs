@@ -301,6 +301,10 @@ pub mod buf {
         BufferKey::new("SpecularPathA"),
         BufferKey::new("SpecularPathB"),
     ];
+    pub const REFLECTION_WORK: BufferKey<IndirectQueueLayout> = BufferKey::new("ReflectionWork");
+    pub const REFLECTION_HITS: BufferKey<IndirectQueueLayout> = BufferKey::new("ReflectionHits");
+    pub const TRANSMISSION_WORK: BufferKey<IndirectQueueLayout> =
+        BufferKey::new("TransmissionWork");
 
     // Denoise & Lighting pixel histories
     pub const SHADOW_HISTORY: [BufferKey<[u32; 4]>; 2] = [
@@ -354,6 +358,7 @@ pub mod buf {
     pub const GI_SCRATCH: BufferKey<GiDirectionAtlasLayout> = BufferKey::new("GiScratch");
     pub const GI_RAY_QUEUE: BufferKey<IndirectQueueLayout> = BufferKey::new("GiRayQueue");
     pub const GI_BOUNCE_QUEUE: BufferKey<IndirectQueueLayout> = BufferKey::new("GiBounceQueue");
+    pub const GI_SHADE_QUEUE: BufferKey<IndirectQueueLayout> = BufferKey::new("GiShadeQueue");
     pub const GI_RAY_LIGHTS: BufferKey<[u32; 2]> = BufferKey::new("GiRayLights");
     pub const IRRADIANCE_SAMPLES: BufferKey<[u8; lighting_stride::FIELD_SAMPLE as usize]> =
         BufferKey::new("IrradianceSamples");
