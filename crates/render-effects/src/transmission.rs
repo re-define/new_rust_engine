@@ -78,7 +78,14 @@ impl RenderSystem for Transmission {
                 16 + u64::from(width) * u64::from(height) * 4,
             )?;
             pc.queue = work.address;
-            rdg.fill_buffer_range("ResetTransmissionWork", RdgQueue::Graphics, work.id, 0, 16, 0);
+            rdg.fill_buffer_range(
+                "ResetTransmissionWork",
+                RdgQueue::Graphics,
+                work.id,
+                0,
+                16,
+                0,
+            );
 
             // Stage 1: Copy opaque pixels immediately and compact clear-medium glass pixels.
             let classify_images = vec![
@@ -111,7 +118,8 @@ impl RenderSystem for Transmission {
             );
 
             // Stage 2: Trace hardware refraction exclusively on compacted glass pixels.
-            let mut trace_images = vec![Image::all(bb.reflections, Access::ComputeStorageReadWrite)];
+            let mut trace_images =
+                vec![Image::all(bb.reflections, Access::ComputeStorageReadWrite)];
             for input in [
                 bb.resolved_lighting,
                 bb.gbuf_normal,

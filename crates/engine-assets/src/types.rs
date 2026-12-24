@@ -107,6 +107,7 @@ impl MeshAsset {
     ///   mathematically invisible from outside the shell.
     /// - Upward terrain/mountain heightfield: non-skinned surface with >= 256 triangles (or
     ///   `TERRAIN_TRADITIONAL`) whose non-degenerate triangles all face strictly upward (`gn.y > 0`).
+    ///
     /// Open thin shells (petals, curtains, awnings, hollow hulls) and inside-out meshes return `false`.
     pub fn is_backface_cullable(&self) -> bool {
         let vcount = self.positions.len();
