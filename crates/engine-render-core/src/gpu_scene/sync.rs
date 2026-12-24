@@ -312,7 +312,7 @@ impl GpuSceneCache {
             let (mesh, material, two_sided, resolved) = if let Some((m, mat, ts)) = self
                 .instances
                 .blocks
-                .lookup_cached(page, self.mesh_edits, self.surfaces.edits)
+                .lookup_cached(page, self.mesh_edits, self.surfaces.pool_edits)
             {
                 self.touch_mesh_slot(m.mesh_idx);
                 self.surfaces.touch_slot(mat);
@@ -328,7 +328,7 @@ impl GpuSceneCache {
                         || page.has_mirrored_rows());
                 let res = blocks::CachedResolve {
                     mesh_edits: self.mesh_edits,
-                    surface_edits: self.surfaces.edits,
+                    surface_edits: self.surfaces.pool_edits,
                     mesh,
                     material,
                     two_sided,
@@ -459,7 +459,7 @@ impl GpuSceneCache {
             let (mesh, material, two_sided, resolved) = if let Some((m, mat, ts)) = self
                 .instances
                 .blocks
-                .lookup_cached(page, self.mesh_edits, self.surfaces.edits)
+                .lookup_cached(page, self.mesh_edits, self.surfaces.pool_edits)
             {
                 self.touch_mesh_slot(m.mesh_idx);
                 self.surfaces.touch_slot(mat);
@@ -475,7 +475,7 @@ impl GpuSceneCache {
                         || page.has_mirrored_rows());
                 let res = blocks::CachedResolve {
                     mesh_edits: self.mesh_edits,
-                    surface_edits: self.surfaces.edits,
+                    surface_edits: self.surfaces.pool_edits,
                     mesh,
                     material,
                     two_sided,
@@ -566,6 +566,7 @@ impl GpuSceneCache {
         cache.ensure_previous_len(Self::MAX_INSTANCES);
         let dynamic_prev_models = &mut cache.motion;
         let dirty_patches = &mut cache.patches;
+        let patch_tracker = &mut cache.patch_tracker;
 
         for (meta, &slot_idx) in prepared.iter().zip(&cache.slots) {
             let item = meta.item;
@@ -635,13 +636,7 @@ impl GpuSceneCache {
             }
             if self.force_full_instance_sync || cache.previous[s_usize] != inst {
                 cache.previous[s_usize] = inst;
-                dirty_patches.push(GpuInstancePatch {
-                    dst_slot: slot_idx,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                    inst,
-                });
+                patch_tracker.push(dirty_patches, slot_idx, inst);
             }
         }
 

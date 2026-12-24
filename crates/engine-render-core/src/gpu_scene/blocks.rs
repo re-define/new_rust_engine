@@ -303,18 +303,13 @@ impl Blocks {
         ranges: &mut Vec<Range<usize>>,
         previous: &mut [GpuDrawInstance],
         patches: &mut Vec<GpuInstancePatch>,
+        patch_tracker: &mut instances::PatchTracker,
     ) {
         for r in ranges.drain(..) {
             for dst in r.clone() {
                 if previous[dst] != TOMBSTONE_INSTANCE {
                     previous[dst] = TOMBSTONE_INSTANCE;
-                    patches.push(GpuInstancePatch {
-                        dst_slot: dst as u32,
-                        _p0: 0,
-                        _p1: 0,
-                        _p2: 0,
-                        inst: TOMBSTONE_INSTANCE,
-                    });
+                    patch_tracker.push(patches, dst as u32, TOMBSTONE_INSTANCE);
                 }
             }
             if !r.is_empty() {
@@ -330,6 +325,7 @@ impl Blocks {
         dyn_high_water: usize,
         previous: &mut [GpuDrawInstance],
         patches: &mut Vec<GpuInstancePatch>,
+        patch_tracker: &mut instances::PatchTracker,
     ) {
         // 1. Bind incoming pages to existing or new `Resident` entries.
         let check_collision = self.static_low_water < dyn_high_water;
@@ -365,6 +361,7 @@ impl Blocks {
                     &mut resident.ranges,
                     previous,
                     patches,
+                    patch_tracker,
                 );
                 resident.page = Arc::clone(page);
                 resident.previous = None;
@@ -378,6 +375,7 @@ impl Blocks {
                     &mut resident.ranges,
                     previous,
                     patches,
+                    patch_tracker,
                 );
                 resident.previous = None;
             }
@@ -398,6 +396,7 @@ impl Blocks {
                     &mut old.ranges,
                     previous,
                     patches,
+                    patch_tracker,
                 );
             } else {
                 i += 1;
@@ -424,6 +423,7 @@ pub(super) fn sync(
         dyn_high_water,
         &mut cache.previous,
         &mut cache.patches,
+        &mut cache.patch_tracker,
     );
     let states = &mut cache.blocks;
     for idx in 0..states.current.len() {
@@ -466,13 +466,9 @@ pub(super) fn sync(
             }
             if force || cache.previous[dst] != inst {
                 cache.previous[dst] = inst;
-                cache.patches.push(GpuInstancePatch {
-                    dst_slot: dst as u32,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                    inst,
-                });
+                cache
+                    .patch_tracker
+                    .push(&mut cache.patches, dst as u32, inst);
                 stats.patched_rows += 1;
             }
         }

@@ -41,6 +41,56 @@ pub(super) fn history_key(id: EntityId, revision: u32) -> u32 {
     id.index ^ id.generation.wrapping_mul(0x9e37_79b9) ^ revision.wrapping_mul(0x85eb_ca6b)
 }
 
+/// O(1) per-frame slot deduplicator for `GpuInstancePatch` scatter lists.
+///
+/// Guarantees every `dst_slot` appears at most once per frame in `patches`, preventing
+/// parallel GPU threads in `GpuSceneDirtyScatterPass` (`gpu_scene_scatter.slang`) from
+/// performing torn 112-byte struct writes when a departing slot is tombstoned and reused
+/// by an incoming entity or static/HLOD page in the same frame.
+#[derive(Default)]
+pub(super) struct PatchTracker {
+    stamp: Vec<u32>,
+    pos: Vec<u32>,
+    epoch: u32,
+}
+
+impl PatchTracker {
+    pub fn begin(&mut self, limit: usize) {
+        if self.stamp.len() < limit {
+            self.stamp.resize(limit, 0);
+            self.pos.resize(limit, 0);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamp.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, patches: &mut Vec<GpuInstancePatch>, slot: u32, inst: GpuDrawInstance) {
+        let s = slot as usize;
+        if s >= self.stamp.len() {
+            self.stamp.resize(s + 1, 0);
+            self.pos.resize(s + 1, 0);
+        }
+        if self.stamp[s] == self.epoch {
+            let idx = self.pos[s] as usize;
+            patches[idx].inst = inst;
+        } else {
+            self.stamp[s] = self.epoch;
+            self.pos[s] = patches.len() as u32;
+            patches.push(GpuInstancePatch {
+                dst_slot: slot,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+                inst,
+            });
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Instances {
     current: FrameColumn<u32>,
@@ -56,6 +106,7 @@ pub(super) struct Instances {
     pub groups: Vec<u32>,
     pub blocks: super::blocks::Blocks,
     pub patches: Vec<GpuInstancePatch>,
+    pub patch_tracker: PatchTracker,
     pub motion: Vec<GpuPrevModel>,
     pub indirect: Vec<DrawIndexedIndirectCmd>,
 }
@@ -91,6 +142,7 @@ impl Instances {
         );
         self.ensure_previous_len(limit);
         self.patches.clear();
+        self.patch_tracker.begin(limit);
         self.motion.clear();
         self.indirect.clear();
         self.dag
@@ -134,13 +186,8 @@ impl Instances {
                 self.free_slots.push(Reverse(old_slot));
                 if s < self.previous.len() && self.previous[s] != TOMBSTONE_INSTANCE {
                     self.previous[s] = TOMBSTONE_INSTANCE;
-                    self.patches.push(GpuInstancePatch {
-                        dst_slot: old_slot,
-                        _p0: 0,
-                        _p1: 0,
-                        _p2: 0,
-                        inst: TOMBSTONE_INSTANCE,
-                    });
+                    self.patch_tracker
+                        .push(&mut self.patches, old_slot, TOMBSTONE_INSTANCE);
                 }
             }
         }
@@ -351,6 +398,28 @@ mod tests {
         insts.assign([id(1), id(3), id(4)].into_iter(), 64)?;
         assert_eq!(insts.slots, [0, 2, 1]);
         assert_eq!(insts.dyn_high_water, 3);
+        let live4 = GpuDrawInstance {
+            bounds_sphere: [5.0, 6.0, 7.0, 2.0],
+            material_idx: 9,
+            ..Default::default()
+        };
+        insts.previous[1] = live4;
+        insts.patch_tracker.push(&mut insts.patches, 1, live4);
+
+        // Same-frame depart + reuse of slot 1 must emit ONLY ONE patch (the live entity),
+        // never both a tombstone and a live instance racing in `GpuSceneDirtyScatterPass`.
+        insts.assign([id(1), id(3), id(5)].into_iter(), 64)?;
+        assert_eq!(insts.slots, [0, 2, 1]);
+        let live5 = GpuDrawInstance {
+            bounds_sphere: [8.0, 9.0, 10.0, 3.0],
+            material_idx: 12,
+            ..Default::default()
+        };
+        insts.previous[1] = live5;
+        insts.patch_tracker.push(&mut insts.patches, 1, live5);
+        assert_eq!(insts.patches.len(), 1);
+        assert_eq!(insts.patches[0].dst_slot, 1);
+        assert_eq!(insts.patches[0].inst, live5);
         Ok(())
     }
 

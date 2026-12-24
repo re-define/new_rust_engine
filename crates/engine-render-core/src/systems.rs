@@ -584,7 +584,7 @@ impl RenderSystemGraph {
                             crate::ray_scene::RayInput {
                                 dir: scene.dag_cache_dir.as_deref(),
                                 scene_origin,
-                                surface_edits: scene.surfaces.edits,
+                                surface_edits: scene.surfaces.pool_edits,
                                 wind: config.options.ray_wind,
                                 skin: (
                                     pipes.skin,

@@ -22,6 +22,7 @@ float luma(float3 c) {
 }
 
 float3 softThreshold(float3 c, float thresh, float knee) {
+    c = all(isfinite(c)) ? max(c, float3(0.0)) : float3(0.0);
     float br = max(c.r, max(c.g, c.b));
     float soft = clamp(br - thresh + knee, 0.0, 2.0 * knee);
     soft = (soft * soft) / max(4.0 * knee, 1e-4);

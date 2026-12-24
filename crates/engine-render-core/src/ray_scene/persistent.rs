@@ -182,6 +182,13 @@ pub(super) struct PersistentRayPool {
     /// Reusable per-frame staging scratch (zero steady-state heap allocations).
     patches: Vec<RayPatch>,
     clear_slots: Vec<u32>,
+    /// Per-slot deduplication table (`slot_stamp[s] == patch_epoch`):
+    /// `slot_patch_idx[s] == ABSENT` => cleared this frame; otherwise index in `self.patches`.
+    /// Prevents parallel GPU threads in `RayScenePatchPass` from racing on the same slot AND
+    /// prevents `RaySceneClearPass` from wiping a slot reused in the same frame!
+    slot_stamp: Vec<u32>,
+    slot_patch_idx: Vec<u32>,
+    patch_epoch: u32,
     motion: Vec<u32>,
     deltas: Vec<[f32; 12]>,
     emit_indices: Vec<usize>,
@@ -217,6 +224,9 @@ impl Default for PersistentRayPool {
             consecutive_refits: 0,
             patches: Vec::new(),
             clear_slots: Vec::new(),
+            slot_stamp: Vec::new(),
+            slot_patch_idx: Vec::new(),
+            patch_epoch: 0,
             motion: Vec::new(),
             deltas: Vec::new(),
             emit_indices: Vec::new(),
@@ -263,6 +273,15 @@ impl PersistentRayPool {
         }
         self.patches.clear();
         self.clear_slots.clear();
+        if self.slot_stamp.len() < MAX_RAY_INSTANCES {
+            self.slot_stamp.resize(MAX_RAY_INSTANCES, 0);
+            self.slot_patch_idx.resize(MAX_RAY_INSTANCES, ABSENT);
+        }
+        self.patch_epoch = self.patch_epoch.wrapping_add(1);
+        if self.patch_epoch == 0 {
+            self.slot_stamp.fill(0);
+            self.patch_epoch = 1;
+        }
         self.motion.clear();
         self.deltas.clear();
         self.dyn_count = 0;
@@ -270,6 +289,61 @@ impl PersistentRayPool {
         self.dyn_needs_coverage = false;
         self.dyn_fixed_opaque = true;
         self.next_wind_overrides.clear();
+    }
+
+    #[inline]
+    fn push_patch(&mut self, patch: RayPatch) {
+        let slot = (patch.inst.id_and_mask & 0x00FF_FFFF) as usize;
+        if slot >= MAX_RAY_INSTANCES {
+            return;
+        }
+        let epoch = self.patch_epoch;
+        if self.slot_stamp[slot] == epoch && self.slot_patch_idx[slot] != ABSENT {
+            let idx = self.slot_patch_idx[slot] as usize;
+            self.patches[idx] = patch;
+        } else {
+            self.slot_stamp[slot] = epoch;
+            self.slot_patch_idx[slot] = self.patches.len() as u32;
+            self.patches.push(patch);
+        }
+    }
+
+    #[inline]
+    fn push_clear(&mut self, slot: u32) {
+        let s = slot as usize;
+        if s >= MAX_RAY_INSTANCES {
+            return;
+        }
+        let epoch = self.patch_epoch;
+        if self.slot_stamp[s] == epoch {
+            let prev = self.slot_patch_idx[s];
+            if prev == ABSENT {
+                return;
+            }
+            // Supersede any earlier patch on this slot (e.g. a `prev_wind_overrides`
+            // restore for a static page that was evicted later in this same frame).
+            let idx = prev as usize;
+            self.patches.swap_remove(idx);
+            if let Some(moved) = self.patches.get(idx) {
+                let moved_slot = (moved.inst.id_and_mask & 0x00FF_FFFF) as usize;
+                self.slot_patch_idx[moved_slot] = prev;
+            }
+        }
+        self.slot_stamp[s] = epoch;
+        self.slot_patch_idx[s] = ABSENT;
+        self.clear_slots.push(slot);
+    }
+
+    /// Filter out any cleared slots that were subsequently overwritten by a live patch in the same
+    /// frame so `patches` and `clear_slots` are strictly disjoint and duplicate-free.
+    fn finalize_slot_ops(&mut self) {
+        let epoch = self.patch_epoch;
+        let stamp = &self.slot_stamp;
+        let pidx = &self.slot_patch_idx;
+        self.clear_slots.retain(|&s| {
+            let idx = s as usize;
+            idx < stamp.len() && stamp[idx] == epoch && pidx[idx] == ABSENT
+        });
     }
 
     #[inline]
@@ -288,7 +362,7 @@ impl PersistentRayPool {
         } else {
             0
         };
-        self.patches.push(RayPatch {
+        self.push_patch(RayPatch {
             inst: RayInstance {
                 transform: super::transform(model),
                 id_and_mask: slot | (mask << 24),
@@ -455,11 +529,12 @@ impl PersistentRayPool {
         let wind_meshes = &active_wind_meshes[..active_wind_len];
 
         // Restore previously wind-overridden static slots to their base static BLAS.
-        // Any slot still overridden this frame will be overwritten by the later patch.
+        // Any slot still overridden (or evicted) this frame is deduplicated in place.
         if !self.prev_wind_overrides.is_empty() {
             topology_changed = true;
-            for (_slot, inst, bind) in self.prev_wind_overrides.drain(..) {
-                self.patches.push(RayPatch { inst, bind });
+            let restores = std::mem::take(&mut self.prev_wind_overrides);
+            for (_slot, inst, bind) in restores {
+                self.push_patch(RayPatch { inst, bind });
             }
         }
 
@@ -499,14 +574,16 @@ impl PersistentRayPool {
                     || res.material.interpreted != mat.interpreted;
                 if changed {
                     if !Arc::ptr_eq(&res.page, page) && res.page.rows.len() != page.rows.len() {
-                        for r in res.ranges.drain(..) {
+                        let drained: Vec<_> = res.ranges.drain(..).collect();
+                        for r in drained {
                             for s in r.clone() {
-                                self.clear_slots.push(s as u32);
+                                self.push_clear(s as u32);
                             }
                             self.free_ranges.push(r);
                             self.free_dirty = true;
                         }
                     }
+                    let res = &mut self.residents[idx];
                     self.static_coverage_pages = self
                         .static_coverage_pages
                         .saturating_sub(u32::from(res.coverage))
@@ -572,7 +649,7 @@ impl PersistentRayPool {
                     .saturating_sub(u32::from(old.non_fixed_opaque));
                 for r in old.ranges {
                     for s in r.clone() {
-                        self.clear_slots.push(s as u32);
+                        self.push_clear(s as u32);
                     }
                     self.free_ranges.push(r);
                     self.free_dirty = true;
@@ -626,25 +703,27 @@ impl PersistentRayPool {
                 material: res.material.slot,
                 tint: res.page.tint,
             };
-            for (row, dst) in res
+            let rows_to_emit: Vec<(u32, Option<[f32; 12]>)> = res
                 .page
                 .rows
                 .iter()
                 .zip(res.ranges.iter().cloned().flatten())
-            {
-                let slot = dst as u32;
-                if let Some(xform) = static_row_transform(row.model, delta) {
-                    self.patches.push(RayPatch {
+                .map(|(row, dst)| (dst as u32, static_row_transform(row.model, delta)))
+                .collect();
+            let blas_addr = res.blas.address;
+            for (slot, xform) in rows_to_emit {
+                if let Some(xform) = xform {
+                    self.push_patch(RayPatch {
                         inst: RayInstance {
                             transform: xform,
                             id_and_mask: slot | mask_hi,
                             flags,
-                            blas: res.blas.address,
+                            blas: blas_addr,
                         },
                         bind: base_bind,
                     });
                 } else {
-                    self.clear_slots.push(slot);
+                    self.push_clear(slot);
                 }
             }
         }
@@ -664,6 +743,7 @@ impl PersistentRayPool {
                 } else {
                     0
                 };
+                let mut wind_patches = Vec::new();
                 for (row, dst) in res
                     .page
                     .rows
@@ -692,18 +772,26 @@ impl PersistentRayPool {
                         material: res.material.slot,
                         tint: res.page.tint,
                     };
-                    self.next_wind_overrides.push((slot, base_inst, base_bind));
-                    self.patches.push(RayPatch {
-                        inst: RayInstance {
-                            blas: pose_blas.address,
-                            ..base_inst
+                    wind_patches.push((
+                        slot,
+                        base_inst,
+                        base_bind,
+                        RayPatch {
+                            inst: RayInstance {
+                                blas: pose_blas.address,
+                                ..base_inst
+                            },
+                            bind: Binding {
+                                batch: pose_blas.data,
+                                ..base_bind
+                            },
                         },
-                        bind: Binding {
-                            batch: pose_blas.data,
-                            ..base_bind
-                        },
-                    });
+                    ));
                     wind_hits += 1;
+                }
+                for (slot, base_inst, base_bind, patch) in wind_patches {
+                    self.next_wind_overrides.push((slot, base_inst, base_bind));
+                    self.push_patch(patch);
                 }
             }
             if wind_hits > 0 {
@@ -729,9 +817,10 @@ impl PersistentRayPool {
         // Clear any trailing dynamic slots from last frame that are no longer active.
         if self.dyn_count < self.prev_dyn_count {
             for slot in self.dyn_count..self.prev_dyn_count {
-                self.clear_slots.push(slot as u32);
+                self.push_clear(slot as u32);
             }
         }
+        self.finalize_slot_ops();
         let dyn_topology_changed =
             self.dyn_count != self.prev_dyn_count || self.dyn_blas_hash != self.prev_dyn_blas_hash;
         self.prev_dyn_count = self.dyn_count;
@@ -760,7 +849,44 @@ impl PersistentRayPool {
         let bindings_id = rdg.track_buffer(gpu.bindings.handle);
         let compact_id = rdg.track_buffer(gpu.compact_tlas.handle);
 
-        // 1. Scatter dirty `RayPatch`es (dynamic + newly added static + wind overrides) into GpuOnly VRAM.
+        // 1. Clear retired static/dynamic slots (`blas = 0`) in GpuOnly VRAM first.
+        if !self.clear_slots.is_empty() {
+            let bytes = bytemuck::cast_slice::<_, u8>(&self.clear_slots);
+            let need = bytes.len() as u64;
+            if upload.clears.as_ref().is_none_or(|b| b.size < need) {
+                upload.clears = Some(GpuBuffer::new(
+                    Arc::clone(d),
+                    MemoryClass::RayTracing,
+                    "RayClearUpload",
+                    need.max(1024).next_power_of_two(),
+                    BufferUsage::STORAGE_BUFFER,
+                    MemoryLocation::CpuToGpu,
+                )?);
+            }
+            let buf = upload.clears.as_mut().unwrap();
+            buf.write_mapped(0, bytes)?;
+            let clear_id = rdg.track_buffer(buf.handle);
+            let pc = ClearPush {
+                slots_bda: buf.device_address,
+                tlas_bda: gpu.tlas.device_address,
+                count: self.clear_slots.len() as u32,
+                max_slots: MAX_RAY_INSTANCES as u32,
+            };
+            rdg.add_system(
+                "RaySceneClearPass",
+                RdgQueue::AsyncCompute,
+                vec![],
+                vec![
+                    (clear_id, RdgBufferUsage::ComputeStorageRead),
+                    (tlas_id, RdgBufferUsage::ComputeStorageWrite),
+                ],
+                GpuCommand::compute(pipelines.clear, &pc, [pc.count.div_ceil(64), 1, 1]),
+                false,
+            );
+        }
+
+        // 2. Scatter deduplicated dirty `RayPatch`es (dynamic + newly added static + wind overrides)
+        //    into GpuOnly VRAM. Every slot in `self.patches` is unique and disjoint from `clear_slots`.
         if !self.patches.is_empty() {
             let bytes = bytemuck::cast_slice::<_, u8>(&self.patches);
             let need = bytes.len() as u64;
@@ -794,42 +920,6 @@ impl PersistentRayPool {
                     (bindings_id, RdgBufferUsage::ComputeStorageWrite),
                 ],
                 GpuCommand::compute(pipelines.patch, &pc, [pc.count.div_ceil(64), 1, 1]),
-                false,
-            );
-        }
-
-        // 2. Clear retired static/dynamic slots (`blas = 0`) in GpuOnly VRAM.
-        if !self.clear_slots.is_empty() {
-            let bytes = bytemuck::cast_slice::<_, u8>(&self.clear_slots);
-            let need = bytes.len() as u64;
-            if upload.clears.as_ref().is_none_or(|b| b.size < need) {
-                upload.clears = Some(GpuBuffer::new(
-                    Arc::clone(d),
-                    MemoryClass::RayTracing,
-                    "RayClearUpload",
-                    need.max(1024).next_power_of_two(),
-                    BufferUsage::STORAGE_BUFFER,
-                    MemoryLocation::CpuToGpu,
-                )?);
-            }
-            let buf = upload.clears.as_mut().unwrap();
-            buf.write_mapped(0, bytes)?;
-            let clear_id = rdg.track_buffer(buf.handle);
-            let pc = ClearPush {
-                slots_bda: buf.device_address,
-                tlas_bda: gpu.tlas.device_address,
-                count: self.clear_slots.len() as u32,
-                max_slots: MAX_RAY_INSTANCES as u32,
-            };
-            rdg.add_system(
-                "RaySceneClearPass",
-                RdgQueue::AsyncCompute,
-                vec![],
-                vec![
-                    (clear_id, RdgBufferUsage::ComputeStorageRead),
-                    (tlas_id, RdgBufferUsage::ComputeStorageWrite),
-                ],
-                GpuCommand::compute(pipelines.clear, &pc, [pc.count.div_ceil(64), 1, 1]),
                 false,
             );
         }
@@ -935,5 +1025,60 @@ impl PersistentRayPool {
             fixed_opaque: self.dyn_fixed_opaque && self.static_non_fixed_pages == 0,
             can_refit,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn patch(slot: u32, blas: u64) -> RayPatch {
+        RayPatch {
+            inst: RayInstance {
+                transform: [0.0; 12],
+                id_and_mask: slot | (3u32 << 24),
+                flags: 0,
+                blas,
+            },
+            bind: Binding {
+                batch: blas,
+                material: 1,
+                tint: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn ray_slot_ops_deduplicate_patches_and_prevent_clear_from_wiping_reused_slots() {
+        let mut pool = PersistentRayPool::default();
+        pool.begin_frame(DVec3::ZERO);
+
+        // Case 1: Wind restore followed by same-frame wind override on slot 10 -> 1 patch (pose).
+        pool.push_patch(patch(10, 0x1000));
+        pool.push_patch(patch(10, 0x2000));
+
+        // Case 2: Wind restore followed by eviction (not reused) on slot 11 -> cleared, not patched.
+        pool.push_patch(patch(11, 0x1100));
+        pool.push_clear(11);
+
+        // Case 3: Eviction followed by same-frame reuse on slot 12 -> patched with new BLAS, NOT cleared.
+        pool.push_clear(12);
+        pool.push_patch(patch(12, 0x1200));
+
+        // Case 4: Wind restore -> eviction -> same-frame reuse on slot 13 -> patched with new BLAS only.
+        pool.push_patch(patch(13, 0x1300));
+        pool.push_clear(13);
+        pool.push_patch(patch(13, 0x2300));
+
+        pool.finalize_slot_ops();
+
+        assert_eq!(pool.clear_slots, vec![11]);
+        let mut got: Vec<(u32, u64)> = pool
+            .patches
+            .iter()
+            .map(|p| (p.inst.id_and_mask & 0x00FF_FFFF, p.inst.blas))
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![(10, 0x2000), (12, 0x1200), (13, 0x2300)]);
     }
 }

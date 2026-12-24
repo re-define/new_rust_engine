@@ -80,10 +80,12 @@ void cs_adapt(uint lane : SV_GroupIndex) {
     float base=cam.camera_response.x;
     float key=cam.camera_response.y;
     float limit=cam.camera_response.z;
-    float avg=weight_total>0 ? exp2(weighted_sum/weight_total) : 0;
+    float avg=weight_total>=16.0 ? exp2(weighted_sum/weight_total) : 0;
     float prev=asfloat(buf[64]);
     uint frame=cam.screen_and_counts.w;
-    bool reset=buf[67]==0 || buf[67]!=frame || (cam.camera_flags&CAMERA_FLAG_CAMERA_CUT)!=0 || !isfinite(prev);
+    // Snap exposure only on explicit discontinuities / startup / skipped frames (`RESET_PROBES`),
+    // never on continuous interactive fast mouse turns (`CAMERA_CUT`), which should adapt smoothly.
+    bool reset=buf[67]==0 || buf[67]!=frame || (cam.camera_flags&CAMERA_FLAG_RESET_PROBES)!=0 || !isfinite(prev);
     float target=avg>0 ? clamp(log2(key/max(avg,0.0001)),base-limit,base+limit) : (reset ? base : prev);
     buf[64]=asuint(adaptTo(prev,target,pc.delta_time,reset));
     buf[65]=asuint(target);

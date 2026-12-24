@@ -107,6 +107,17 @@ fn prepare(
     actual.sort_unstable();
     dag.sort_unstable();
     assert_eq!(actual, dag);
+    // Every `dst_slot` in `cache.patches` must be strictly unique and match `cache.previous`
+    // so parallel threads in `GpuSceneDirtyScatterPass` never race on the same 112-byte slot.
+    let mut patched_slots = vec![false; cap];
+    for p in &cache.patches {
+        let s = p.dst_slot as usize;
+        assert!(
+            !std::mem::replace(&mut patched_slots[s], true),
+            "duplicate GpuInstancePatch emitted for slot {s}"
+        );
+        assert_eq!(p.inst, cache.previous[s]);
+    }
     stats
 }
 

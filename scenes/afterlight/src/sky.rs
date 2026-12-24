@@ -72,9 +72,13 @@ pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
                 [0.41, 0.62, 1.]
             };
             let power = if h >= 0. {
-                2.7 * h.sqrt()
+                let horizon = (h / 0.08).clamp(0., 1.);
+                let fade = horizon * horizon * (3. - 2. * horizon);
+                2.7 * h.max(0.08).sqrt() * fade
             } else {
-                0.46 * (-h).sqrt()
+                let horizon = (-h / 0.08).clamp(0., 1.);
+                let fade = horizon * horizon * (3. - 2. * horizon);
+                0.46 * (-h).max(0.08).sqrt() * fade
             };
             cmd.transform(
                 sun,

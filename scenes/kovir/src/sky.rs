@@ -32,6 +32,35 @@ fn sample(hour: f32) -> CelestialFrame {
     }
 }
 
+fn key_light(cel: &CelestialFrame) -> (Vec3, [f32; 3], f32) {
+    let h = cel.true_sun_dir.y;
+    let day = h >= 0.0;
+    let key = if day {
+        cel.true_sun_dir
+    } else {
+        cel.true_moon_dir
+    };
+    // Crisp golden-amber Nordic afternoon sun vs cool moonlight, smoothly
+    // tapering through 0 across the horizon so dusk/dawn never produces a
+    // single-frame brightness cliff.
+    let warmth = (1.0 - (h * 1.9).clamp(0.0, 1.0)).powf(1.2);
+    let color = if day {
+        [1.0, 0.90 - 0.16 * warmth, 0.78 - 0.28 * warmth]
+    } else {
+        [0.44, 0.64, 0.98]
+    };
+    let power = if day {
+        let horizon = (h / 0.16).clamp(0.0, 1.0);
+        let fade = horizon * horizon * (3.0 - 2.0 * horizon);
+        6.8 * h.max(0.08).sqrt() * fade
+    } else {
+        let horizon = (-h / 0.12).clamp(0.0, 1.0);
+        let fade = horizon * horizon * (3.0 - 2.0 * horizon);
+        0.56 * key.y.max(0.1).sqrt() * fade
+    };
+    (key, color, power)
+}
+
 pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
     // Configure 4-layer triplanar Kovir mountain terrain + altitude snow coat + subtle harbor dampness.
     builder.render_config().world_surface = GpuWorldSurfaceParams {
@@ -86,25 +115,7 @@ pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
             let Some(cel) = world.resource::<CelestialFrame>() else {
                 return;
             };
-            let h = cel.true_sun_dir.y;
-            let day = h >= 0.02;
-            let key = if day {
-                cel.true_sun_dir
-            } else {
-                cel.true_moon_dir
-            };
-            // Crisp golden-amber Nordic afternoon sun vs cool moonlight
-            let warmth = (1.0 - (h * 1.9).clamp(0.0, 1.0)).powf(1.2);
-            let color = if day {
-                [1.0, 0.90 - 0.16 * warmth, 0.78 - 0.28 * warmth]
-            } else {
-                [0.44, 0.64, 0.98]
-            };
-            let power = if day {
-                6.8 * h.max(0.08).sqrt()
-            } else {
-                0.56 * key.y.max(0.1).sqrt()
-            };
+            let (key, color, power) = key_light(cel);
             cmd.transform(
                 sun,
                 DVec3::ZERO,
@@ -131,4 +142,26 @@ pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
         ],
         sky: sample,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dusk_and_dawn_key_light_power_is_continuous_across_horizon() {
+        let steps = 2400; // 0.01h (36s) resolution across full 24h cycle
+        let mut prev = key_light(&sample(0.0)).2;
+        for i in 1..=steps {
+            let hour = 24.0 * (i as f32) / (steps as f32);
+            let cur = key_light(&sample(hour)).2;
+            assert!(
+                (cur - prev).abs() < 0.08,
+                "brightness jump at hour={hour:.3}: {prev:.4} -> {cur:.4}"
+            );
+            prev = cur;
+        }
+        // Afternoon default (15.25h) stays bright and unaffected by the horizon taper.
+        assert!(key_light(&sample(15.25)).2 > 4.0);
+    }
 }

@@ -35,7 +35,12 @@ pub(crate) struct SurfacePool {
     free: Vec<u32>,
     pub(super) epoch: u64,
     revision: u32,
+    /// Bumped ONLY when an authored material or texture asset actually changes (hot-reload).
+    /// Drives `ViewHistory` and `GpuCamera.surface_epoch` (`worldStamp`).
     pub(crate) edits: u32,
+    /// Bumped whenever a material slot is recycled/reassigned OR an authored material changes.
+    /// Drives `Blocks::CachedResolve` and `RayScene` slot bindings without resetting GI/TAA/DLSS!
+    pub(crate) pool_edits: u32,
 }
 
 impl SurfacePool {
@@ -173,7 +178,10 @@ impl GpuSceneCache {
     fn recycle_material(&mut self, key: MaterialKey) {
         self.release_program(key);
         let retire = self.retire_value();
-        self.surfaces.edits = self.surfaces.edits.wrapping_add(1);
+        // Recycling an off-screen material slot only invalidates cached slot bindings;
+        // never bump `surfaces.edits` (`cam.surfaceEpoch`), which would flush all GI,
+        // Radiance/World Cache, temporal denoiser, and TAA/DLSS-RR histories!
+        self.surfaces.pool_edits = self.surfaces.pool_edits.wrapping_add(1);
         self.surfaces
             .remove(key, |(id, usage)| self.vt.release_asset(id, usage, retire));
     }
@@ -222,6 +230,7 @@ impl GpuSceneCache {
                 .collect::<Vec<_>>();
             if !dirty.is_empty() {
                 self.surfaces.edits = self.surfaces.edits.wrapping_add(1);
+                self.surfaces.pool_edits = self.surfaces.pool_edits.wrapping_add(1);
             }
             dirty.sort_unstable_by_key(|p| p.0);
             for (slot, key) in dirty {
