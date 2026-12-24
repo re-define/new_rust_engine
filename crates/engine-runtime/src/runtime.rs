@@ -46,7 +46,7 @@ use engine_uaf::{
 use engine_world::{Phase, Schedule, StreamingConfig, SystemContext, World};
 use frame::Frame;
 use glam::{DVec3, Mat4, Quat, Vec3};
-pub use graph::WorldSystemGraph;
+pub use graph::{WorldSystemGraph, wprod};
 pub use physics::{PhysicsFeedback, QueryStamp, SceneQueries};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::collections::HashMap;

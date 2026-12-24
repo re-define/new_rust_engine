@@ -46,6 +46,11 @@ impl Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemId(usize);
 
+/// Named logical system group allowing independent plugins to order systems across
+/// phases without sharing private [`SystemId`] handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SystemSet(pub &'static str);
+
 type Exclusive = Box<dyn FnMut(&mut World, SystemContext, &mut Commands) + Send + Sync>;
 type Kernel = Box<dyn Fn(PageView<'_>, SystemContext, &mut Commands) + Send + Sync>;
 
@@ -59,6 +64,7 @@ struct Node {
     filter: RowFilter,
     phase: Phase,
     after: Vec<SystemId>,
+    sets: Vec<SystemSet>,
     callback: Callback,
     commands: Commands,
     last_run_tick: u64,
@@ -104,6 +110,7 @@ struct Plan {
 #[derive(Default)]
 pub struct Schedule {
     nodes: Vec<Node>,
+    set_edges: Vec<(SystemSet, SystemSet)>,
     types: std::collections::HashMap<TypeId, &'static str>,
     plan: OnceLock<Result<Plan, String>>,
     commands: Commands,
@@ -118,6 +125,7 @@ impl Schedule {
             filter: RowFilter::PhaseDefault,
             phase: Phase::default(),
             after: vec![],
+            sets: vec![],
             callback,
             commands: Commands::default(),
             last_run_tick: 0,
@@ -153,16 +161,55 @@ impl Schedule {
         self.nodes[system.0].after.push(dependency);
     }
 
+    /// Assign `system` to a named [`SystemSet`] for decoupled cross-plugin ordering.
+    pub fn in_set(&mut self, system: SystemId, set: SystemSet) {
+        self.plan.take();
+        let sets = &mut self.nodes[system.0].sets;
+        if !sets.contains(&set) {
+            sets.push(set);
+        }
+    }
+
+    /// Constrain every system in `before` to run strictly before every system in `after`
+    /// within the same [`Phase`].
+    pub fn order_sets(&mut self, before: SystemSet, after: SystemSet) {
+        self.plan.take();
+        if before != after && !self.set_edges.contains(&(before, after)) {
+            self.set_edges.push((before, after));
+        }
+    }
+
     pub fn has_phase(&self, phase: Phase) -> bool {
         self.nodes.iter().any(|n| n.phase == phase)
     }
 
-    // Orient conflicts in registration order. Additional dependencies may reorder
-    // independent nodes but cannot reverse a hazard or a phase boundary.
-    fn compile(nodes: &[Node]) -> Result<Plan, String> {
+    // Orient explicit `after` and `SystemSet` edges first, then orient data hazards
+    // along that explicit order (breaking ties by registration order) so independent
+    // plugins can order systems freely regardless of registration sequence.
+    fn compile(nodes: &[Node], set_edges: &[(SystemSet, SystemSet)]) -> Result<Plan, String> {
         let mut deps = Dependencies::new(nodes.len());
         let mut fences: [AccessHistory; Phase::ALL.len()] = Default::default();
-        let mut histories = std::collections::HashMap::<_, AccessHistory>::new();
+        for &(before, after) in set_edges {
+            for (i, src) in nodes.iter().enumerate() {
+                if !src.sets.contains(&before) {
+                    continue;
+                }
+                for (j, dst) in nodes.iter().enumerate() {
+                    if i == j || !dst.sets.contains(&after) {
+                        continue;
+                    }
+                    if src.phase > dst.phase {
+                        return Err(format!(
+                            "ECS set ordering {:?} -> {:?} inverts phases {:?} -> {:?}",
+                            before.0, after.0, src.phase, dst.phase
+                        ));
+                    }
+                    if src.phase == dst.phase {
+                        deps.add(i, j);
+                    }
+                }
+            }
+        }
         for (i, n) in nodes.iter().enumerate() {
             for &SystemId(j) in &n.after {
                 let Some(prev) = nodes.get(j) else {
@@ -178,9 +225,33 @@ impl Schedule {
                     deps.add(j, i);
                 }
             }
-            let phase = n.phase as usize;
-            fences[phase].access(&mut deps, i, matches!(n.callback, Callback::Exclusive(_)));
-            if let Callback::Typed(access, _) = &n.callback {
+            let _ = n.phase;
+        }
+        let explicit_order = deps.order().map_err(|cycle| {
+            let path = cycle
+                .iter()
+                .map(|&i| {
+                    nodes[i]
+                        .name
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("system {i}"))
+                })
+                .collect::<Vec<_>>();
+            format!(
+                "ECS dependency cycle in {:?} {}",
+                nodes[cycle[0]].phase,
+                path.join(" -> ")
+            )
+        })?;
+        let mut histories = std::collections::HashMap::<_, AccessHistory>::new();
+        for &i in &explicit_order {
+            let phase = nodes[i].phase as usize;
+            fences[phase].access(
+                &mut deps,
+                i,
+                matches!(nodes[i].callback, Callback::Exclusive(_)),
+            );
+            if let Callback::Typed(access, _) = &nodes[i].callback {
                 for (key, domain, write) in access.accesses() {
                     histories
                         .entry((phase, domain, key))
@@ -236,20 +307,21 @@ impl Schedule {
     fn plan<'a>(
         cache: &'a OnceLock<Result<Plan, String>>,
         nodes: &[Node],
+        set_edges: &[(SystemSet, SystemSet)],
     ) -> anyhow::Result<&'a Plan> {
         cache
-            .get_or_init(|| Self::compile(nodes))
+            .get_or_init(|| Self::compile(nodes, set_edges))
             .as_ref()
             .map_err(|s| anyhow::anyhow!("{s}"))
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        Self::plan(&self.plan, &self.nodes).map(|_| ())
+        Self::plan(&self.plan, &self.nodes, &self.set_edges).map(|_| ())
     }
 
     /// The same indices and waves used by execute(), including inferred hazards.
     pub fn describe(&self) -> anyhow::Result<GraphSnapshot> {
-        let plan = Self::plan(&self.plan, &self.nodes)?;
+        let plan = Self::plan(&self.plan, &self.nodes, &self.set_edges)?;
         let mut graph = GraphSnapshot::default();
         for (i, n) in self.nodes.iter().enumerate() {
             let mut node = GraphNode {
@@ -319,7 +391,7 @@ impl Schedule {
     }
 
     pub fn stage_count(&self) -> usize {
-        Self::plan(&self.plan, &self.nodes)
+        Self::plan(&self.plan, &self.nodes, &self.set_edges)
             .expect("invalid ECS schedule")
             .phases
             .iter()

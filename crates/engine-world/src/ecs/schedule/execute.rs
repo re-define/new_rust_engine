@@ -96,7 +96,7 @@ impl Schedule {
         ctx: SystemContext,
         pool: Option<&WorkerPool>,
     ) -> anyhow::Result<()> {
-        let plan = Self::plan(&self.plan, &self.nodes)?;
+        let plan = Self::plan(&self.plan, &self.nodes, &self.set_edges)?;
         let regions = &plan.regions[phase as usize];
         if regions.is_empty() {
             return Ok(());
@@ -511,6 +511,40 @@ mod tests {
 
         assert_eq!(world.component::<u32>(e), Some(&20));
         assert_eq!(world.component::<u64>(e), Some(&30));
+        Ok(())
+    }
+
+    #[test]
+    fn system_sets_order_independent_plugins_without_sharing_ids() -> anyhow::Result<()> {
+        use super::super::SystemSet;
+        let mut world = World::new(Default::default(), 2)?;
+        let e = world.spawn(EntitySpawnDesc::default())?;
+        world.insert_component(e, 1u32);
+
+        const INPUT: SystemSet = SystemSet("Input");
+        const APPLY: SystemSet = SystemSet("Apply");
+
+        let mut sched = Schedule::default();
+        // Register APPLY before INPUT to verify SystemSet ordering overrides declaration order.
+        let s_apply = sched.add_write::<u32>(|_, v, _, _| *v *= 10);
+        sched.set_active_only(s_apply, false);
+        sched.in_set(s_apply, APPLY);
+
+        let s_input = sched.add_write::<u32>(|_, v, _, _| *v += 2);
+        sched.set_active_only(s_input, false);
+        sched.in_set(s_input, INPUT);
+
+        sched.order_sets(INPUT, APPLY);
+
+        let mut clock = EngineClock::default();
+        let ctx = SystemContext {
+            time: clock.advance(FrameInput::WARMUP),
+            step_id: None,
+            simulation_origin: DVec3::ZERO,
+        };
+        let pool = WorkerPool::new("set-order-test", 2);
+        sched.run_parallel(&mut world, ctx, &pool)?;
+        assert_eq!(world.component::<u32>(e), Some(&30));
         Ok(())
     }
 }

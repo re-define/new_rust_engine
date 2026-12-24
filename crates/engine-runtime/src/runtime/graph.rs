@@ -1,5 +1,6 @@
 //! World execution graph. Only a completed, immutable snapshot crosses to the render graph.
 mod builtin;
+pub use builtin::wprod;
 #[cfg(test)]
 mod tests;
 
@@ -141,42 +142,36 @@ impl WorldSystemGraph {
         );
     }
 
-    /// Registers a custom UE6-style `UafModule` event into `WorldSystemGraph` using its
-    /// declared `TickGroup` and `ModuleEventDependency` (`Before` / `After` World systems).
-    pub fn add_uaf_module_event(
+    /// Apply compiled UE6 `UafModule` event `TickGroup` anchoring and explicit
+    /// `ModuleEventDependency` (`Before` / `After` World systems) onto an existing graph node.
+    pub(super) fn apply_uaf_event_constraints(
         &mut self,
-        name: &'static str,
+        node_name: &'static str,
         module: &engine_uaf::UafModule,
         event_name: &str,
-        reads: &'static [&'static str],
-        writes: &'static [&'static str],
-        f: impl FnMut(&World, SystemContext, &mut Commands) + Send + Sync + 'static,
     ) -> Result<()> {
         let idx = module
             .event_index(event_name)
             .with_context(|| format!("unknown UAF module event '{event_name}'"))?;
         let compiled = &module.events()[idx];
-        let mut spec = SystemSpec::new(name).reads(reads).writes(writes);
-        // Apply default UE6 TickGroup anchoring before explicit dependency traits.
         match compiled.kind.tick_group() {
             engine_uaf::TickGroup::PrePhysics => {
-                spec = spec
-                    .after(&["CharacterQueries"])
-                    .before(&["PhysicsSimulation"]);
+                self.graph.constrain("CharacterQueries", node_name);
+                self.graph.constrain(node_name, "PhysicsSimulation");
             }
             engine_uaf::TickGroup::StartPhysics => {
-                spec = spec.after(&["BoneQueries"]).before(&["PhysicsSimulation"]);
+                self.graph.constrain("BoneQueries", node_name);
+                self.graph.constrain(node_name, "PhysicsSimulation");
             }
             engine_uaf::TickGroup::DuringPhysics => {
-                spec = spec
-                    .after(&["PhysicsSimulation"])
-                    .before(&["ExtractSnapshot"]);
+                self.graph.constrain("PhysicsSimulation", node_name);
+                self.graph.constrain(node_name, "ExtractSnapshot");
             }
             engine_uaf::TickGroup::EndPhysics | engine_uaf::TickGroup::PostPhysics => {
-                spec = spec.after(&["PhysicsSimulation"]).before(&["BoneSockets"]);
+                self.graph.constrain("PhysicsSimulation", node_name);
+                self.graph.constrain(node_name, "BoneSockets");
             }
         }
-        self.add(spec, f);
         // Honor explicit `FRigVMTrait_ModuleEventDependency` edges targeting World systems.
         for dep in &compiled.dependencies {
             if let engine_uaf::DependencyTarget::WorldSystem { name: target } = &dep.target {
@@ -193,10 +188,10 @@ impl WorldSystemGraph {
                     })?;
                 match dep.ordering {
                     engine_uaf::EventDependencyOrdering::Before => {
-                        self.graph.constrain(target_name, name);
+                        self.graph.constrain(target_name, node_name);
                     }
                     engine_uaf::EventDependencyOrdering::After => {
-                        self.graph.constrain(name, target_name);
+                        self.graph.constrain(node_name, target_name);
                     }
                 }
             }
@@ -204,6 +199,26 @@ impl WorldSystemGraph {
         self.batches.take();
         self.costs.clear();
         Ok(())
+    }
+
+    /// Registers a custom UE6-style `UafModule` event into `WorldSystemGraph` using its
+    /// declared `TickGroup` and `ModuleEventDependency` (`Before` / `After` World systems).
+    pub fn add_uaf_module_event(
+        &mut self,
+        name: &'static str,
+        module: &engine_uaf::UafModule,
+        event_name: &str,
+        reads: &'static [&'static str],
+        writes: &'static [&'static str],
+        f: impl FnMut(&World, SystemContext, &mut Commands) + Send + Sync + 'static,
+    ) -> Result<()> {
+        // Validate event existence before mutating the graph.
+        let _ = module
+            .event_index(event_name)
+            .with_context(|| format!("unknown UAF module event '{event_name}'"))?;
+        let spec = SystemSpec::new(name).reads(reads).writes(writes);
+        self.add(spec, f);
+        self.apply_uaf_event_constraints(name, module, event_name)
     }
     /// Engine tasks and undeclared callbacks are fences. Within a run of
     /// declared scene jobs, schedule every job in its earliest legal wave,
@@ -468,8 +483,12 @@ impl EngineRuntime {
                     Ok(())
                 }
                 Task::Components(phase) => {
-                    self.systems
-                        .run_phase(*phase, &mut self.world, ctx, &self.workers)
+                    if self.systems.has_phase(*phase) {
+                        self.systems
+                            .run_phase(*phase, &mut self.world, ctx, &self.workers)
+                    } else {
+                        Ok(())
+                    }
                 }
                 Task::Scene(job) => {
                     job.record(&self.world, ctx);

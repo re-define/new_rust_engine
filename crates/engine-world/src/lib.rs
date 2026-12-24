@@ -13,7 +13,7 @@ pub use ecs::{
     PhysicsActivityEvent, PhysicsProxyComponent, QueryBuilder, Relationship, RelationshipTarget,
     Removed, RemovedEvents, ResMut, ResidencyEvent, Schedule, ShadowComponent, SkeletonComponent,
     SkinChildren, SkinComponent, SparseSet, StoragePolicy, StructuralEvent, SystemContext,
-    SystemId, TextureOverrideComponent, TintComponent, VisibilityComponent, With, Without,
+    SystemId, SystemSet, TextureOverrideComponent, TintComponent, VisibilityComponent, With, Without,
     WorldFetch, WorldFilter,
 };
 pub mod data_layers;

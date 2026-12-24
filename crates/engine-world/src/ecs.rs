@@ -55,7 +55,7 @@ mod schedule;
 mod select;
 #[cfg(test)]
 mod tests_architecture;
-pub use schedule::{Access, PageView, Phase, QueryBuilder, Schedule, SystemId};
+pub use schedule::{Access, PageView, Phase, QueryBuilder, Schedule, SystemId, SystemSet};
 
 impl World {
     /// Filter the built-in SoA columns without copying a full EntityRowData.
@@ -232,7 +232,11 @@ mod tests {
         assert_eq!(w.query_changed::<i32>(tick).count(), ids.len());
         assert_eq!(w.component::<u32>(target), Some(&2052));
         assert_eq!(w.resource::<i64>(), Some(&4));
+        // Explicit ordering overrides registration-order hazard tie-breaking;
+        // a reciprocal edge forms a true cycle and is rejected.
         s.after(first, second);
+        assert!(s.validate().is_ok());
+        s.after(second, first);
         assert!(s.validate().is_err());
         let mut invalid = Schedule::default();
         let a = invalid.add_read::<i32>(|_, _, _, _| {});
