@@ -224,7 +224,8 @@ impl GeometryStreamingSystem {
         let copies = writes.stage(staging, cur_tl)?;
         let stream_res = self.lru.len() as u32;
         self.stats.stream_pages_resident = stream_res;
-        self.stats.io_pending = self.reads.len() as u32 + (self.ready_stream_pages.len() as u32);
+        self.stats.io_pending =
+            self.streamer.in_flight_count() as u32 + (self.ready_stream_pages.len() as u32);
         self.stats.resident_vram_bytes = (self.stats.root_pages_resident as u64)
             * (ROOT_PAGE_BYTES as u64)
             + (stream_res as u64) * (STREAMING_PAGE_BYTES as u64);

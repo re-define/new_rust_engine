@@ -97,10 +97,8 @@ impl GeometryStreamingSystem {
                 page_in_unit: p_idx,
             };
             if asset.stream_pending_io[s_idx] {
-                if p_prio > old
-                    && let Some(ticket) = self.reads.get(&target)
-                {
-                    ticket.promote(p_prio);
+                if p_prio > old {
+                    self.streamer.promote(&target, p_prio);
                 }
                 continue;
             }
@@ -110,7 +108,7 @@ impl GeometryStreamingSystem {
             } else {
                 Self::MAX_PENDING_PAGES
             };
-            if self.reads.len() as u32 + (self.ready_stream_pages.len() as u32)
+            if self.streamer.in_flight_count() as u32 + (self.ready_stream_pages.len() as u32)
                 >= pending_limit.min(limit)
             {
                 continue;
@@ -122,17 +120,14 @@ impl GeometryStreamingSystem {
             }
             let st = asset.page_states[p_idx as usize];
             if let Some(path) = asset.file_path.clone() {
-                let spec = IoRequest {
-                    frame: self.frame_id,
-                    priority: p_prio,
-                    generation: target.generation,
-                    estimated_bytes: u64::from(st.bulk_size),
-                };
-                if let Some(ticket) = self
-                    .io
-                    .try_submit(spec, move |ctx| target.read(ctx, path, st))?
-                {
-                    self.reads.insert(target, ticket);
+                if self.streamer.request_with_io_generation(
+                    target,
+                    self.frame_id,
+                    target.generation,
+                    p_prio,
+                    u64::from(st.bulk_size),
+                    move |ctx| target.read(ctx, path, st),
+                )? {
                     asset.stream_pending_io[s_idx] = true;
                 }
             } else if let Some(blobs) = asset.in_memory_streaming_blobs.as_ref()
@@ -154,7 +149,7 @@ impl GeometryStreamingSystem {
 
     fn prefetch_view(&mut self, cur_tl: u64, installs: usize) -> Result<()> {
         self.stats.prefetched_pages = 0;
-        let before = self.reads.len() as u32 + self.ready_stream_pages.len() as u32;
+        let before = self.streamer.in_flight_count() as u32 + self.ready_stream_pages.len() as u32;
         let limit =
             (Self::MAX_PENDING_PAGES / 2).min(before.saturating_add(installs.min(32) as u32));
         if before >= limit {
@@ -185,7 +180,7 @@ impl GeometryStreamingSystem {
         requested
             .sort_unstable_by(|a, b| projected(b).total_cmp(&projected(a)).then_with(|| a.cmp(b)));
         for (index, aid) in requested {
-            if self.reads.len() + self.ready_stream_pages.len() < limit as usize {
+            if self.streamer.in_flight_count() + self.ready_stream_pages.len() < limit as usize {
                 let page = self.assets[aid as usize].as_ref().unwrap().num_root_pages + index;
                 self.request_streaming_page_with_parents(
                     aid,
@@ -203,7 +198,7 @@ impl GeometryStreamingSystem {
             }
         }
         self.stats.prefetched_pages =
-            self.reads.len() as u32 + self.ready_stream_pages.len() as u32 - before;
+            self.streamer.in_flight_count() as u32 + self.ready_stream_pages.len() as u32 - before;
         Ok(())
     }
 
@@ -274,7 +269,7 @@ impl GeometryStreamingSystem {
 
         // Limit speculation to unclaimed pool space. Never displace a visible
         // page just to look ahead while the pool is under pressure.
-        let reserved = self.reads.len() + self.ready_stream_pages.len();
+        let reserved = self.streamer.in_flight_count() + self.ready_stream_pages.len();
         let spare = self.free_stream_slots.len().saturating_sub(reserved);
         self.prefetch_view(cur_tl, budgets.geometry_installs.min(spare))
     }

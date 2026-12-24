@@ -15,7 +15,10 @@ use engine_assets::{
     FixupChunk, GpuClusterAsset, GpuPagedClusterGroup, PageStreamingState, PagedDagMetadata,
     ROOT_PAGE_BYTES, STREAMING_PAGE_BYTES, decode_streaming_page_blob,
 };
-use engine_jobs::io::{IoLane, IoPool, IoReceipt, IoRequest, IoTicket};
+use engine_jobs::io::{IoPool, IoReceipt};
+#[cfg(test)]
+use engine_jobs::io::IoRequest;
+use engine_jobs::{PageStreamer, PageStreamerConfig, PageStreamerStats};
 use engine_rhi::{BufferCopy, BufferUsage};
 use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd, StagingRingBuffer,
@@ -258,7 +261,7 @@ impl ReadyStreamingPage {
 /// page IO, `FFixupChunk` residency state machine, and `O(log N)` LRU page cache.
 pub struct GeometryStreamingSystem {
     device: Arc<VulkanDevice>,
-    io: IoLane,
+    streamer: PageStreamer<PageTarget, ReadyStreamingPage>,
     /// Append-only slabs preserve every published physical slot and BDA.
     root_banks: Vec<GpuBuffer>,
     /// `GpuOnly` 128 KiB on-demand Streaming Geometry Page Pool (`MAX_STREAMING_PAGES × 128 KiB = 256 MiB`,
@@ -281,7 +284,6 @@ pub struct GeometryStreamingSystem {
     pending_parents: HashSet<u32>,
     /// Indexed by runtime asset id. Consumers can detect changes even after a skipped frame.
     pub(crate) revisions: Vec<u32>,
-    reads: std::collections::BTreeMap<PageTarget, IoTicket<ReadyStreamingPage>>,
     frame_id: u64,
     /// Monotonic streaming tick counter (one per view) used for pending-page aging.
     frame_counter: u64,
@@ -329,7 +331,16 @@ impl GeometryStreamingSystem {
     pub const PENDING_PAGE_MAX_AGE_FRAMES: u64 = 6;
 
     pub fn new(device: Arc<VulkanDevice>, pool: &IoPool) -> Result<Self> {
-        let io = pool.lane("GeometryPage", Self::MAX_PENDING_PAGES as usize, 32 << 20);
+        let lane = pool.lane("GeometryPage", Self::MAX_PENDING_PAGES as usize, 32 << 20);
+        let streamer = PageStreamer::new(
+            lane,
+            PageStreamerConfig {
+                max_resident_pages: 0,
+                max_resident_bytes: 0,
+                max_in_flight: Self::MAX_PENDING_PAGES as usize,
+                max_installs_per_tick: Self::MAX_PENDING_PAGES as usize,
+            },
+        );
         let stream_bytes = (Self::MAX_STREAMING_PAGES as u64) * (STREAMING_PAGE_BYTES as u64);
         let usage = BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST;
         let stream_pool_buf = GpuBuffer::new(
@@ -349,7 +360,7 @@ impl GeometryStreamingSystem {
 
         Ok(Self {
             device,
-            io,
+            streamer,
             root_banks: Vec::new(),
             stream_pool_buf,
             free_root_slots: Vec::new(),
@@ -365,7 +376,6 @@ impl GeometryStreamingSystem {
             requests: Vec::new(),
             pending_parents: HashSet::new(),
             revisions: vec![0; Self::MAX_REGISTERED_ASSETS],
-            reads: Default::default(),
             frame_id: 0,
             frame_counter: 0,
             stats: GeomStreamStats {
@@ -373,6 +383,10 @@ impl GeometryStreamingSystem {
                 ..Default::default()
             },
         })
+    }
+
+    pub fn io_streamer_stats(&self) -> PageStreamerStats {
+        self.streamer.stats()
     }
 
     fn reserve_roots(&mut self, count: usize) -> Result<bool> {
@@ -586,7 +600,7 @@ impl GeometryStreamingSystem {
         };
         self.pending_root_uploads
             .retain(|r| r.runtime_asset_id != id);
-        self.reads.retain(|key, _| key.unit_id != id);
+        self.streamer.cancel_where(|key| key.unit_id == id);
         self.ready_stream_pages.retain(|r| {
             if r.runtime_asset_id != id {
                 return true;

@@ -4,7 +4,7 @@ use super::*;
 use anyhow::{Context, ensure};
 use engine_jobs::io::IoContext;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct PageTarget {
     pub unit_id: u32,
     pub generation: u64,
@@ -50,21 +50,16 @@ impl PageTarget {
 }
 impl GeometryStreamingSystem {
     pub(super) fn poll_reads(&mut self) {
-        let mut reads = std::mem::take(&mut self.reads);
-        reads.retain(|&target, ticket| {
-            let Some(data) = ticket.poll() else {
-                return true;
-            };
-            let receipt = ticket.receipt();
-            receipt.finish("PageReceived", self.frame_id);
-            let result = data.map(|mut page| {
-                page.receipt = Some(receipt.clone());
-                page
-            });
-            self.accept_page_read(target, result);
-            false
-        });
-        self.reads = reads;
+        let failed = self.streamer.poll_ready_with_failures();
+        for target in failed {
+            self.accept_page_read(target, Err(anyhow::anyhow!("geometry page io failed")));
+        }
+        for ready in self.streamer.drain_ready(usize::MAX) {
+            let mut page = ready.payload;
+            ready.receipt.finish("PageReceived", self.frame_id);
+            page.receipt = Some(ready.receipt);
+            self.accept_page_read(ready.key, Ok(page));
+        }
     }
 
     pub(super) fn accept_page_read(

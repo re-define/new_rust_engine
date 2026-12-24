@@ -139,6 +139,23 @@ where
         self.in_flight.contains_key(key)
     }
 
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// Promote the priority of an already in-flight ticket for `key`, returning `true` if raised.
+    pub fn promote(&mut self, key: &K, priority: u16) -> bool {
+        if let Some(entry) = self.in_flight.get_mut(key)
+            && priority > entry.priority
+        {
+            entry.priority = priority;
+            entry.ticket.promote(priority);
+            self.counters.requests_promoted += 1;
+            return true;
+        }
+        false
+    }
+
     pub fn is_pending_or_resident(&self, key: &K) -> bool {
         self.resident.contains_key(key)
             || self.in_flight.contains_key(key)
@@ -216,6 +233,30 @@ where
     where
         F: FnOnce(&mut IoContext<'_>) -> Result<P> + Send + 'static,
     {
+        self.request_with_io_generation(
+            key,
+            frame,
+            self.generation,
+            priority,
+            estimated_bytes,
+            loader,
+        )
+    }
+
+    /// Variant of [`Self::request`] passing an explicit `io_generation` tag into [`IoRequest`]
+    /// (for multi-asset pools where each asset carries its own IO generation while sharing one streamer).
+    pub fn request_with_io_generation<F>(
+        &mut self,
+        key: K,
+        frame: u64,
+        io_generation: u64,
+        priority: u16,
+        estimated_bytes: u64,
+        loader: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce(&mut IoContext<'_>) -> Result<P> + Send + 'static,
+    {
         if let Some(entry) = self.resident.get_mut(&key) {
             entry.last_used_tick = entry.last_used_tick.max(frame);
             self.counters.requests_deduped += 1;
@@ -241,7 +282,7 @@ where
 
         let req = IoRequest {
             frame,
-            generation: self.generation,
+            generation: io_generation,
             priority,
             estimated_bytes,
         };
@@ -295,6 +336,18 @@ where
     /// Non-blocking poll of all in-flight [`IoTicket`]s; moves completed pages into the ready queue
     /// and discards stale generations or failed jobs. Returns the number of newly ready pages.
     pub fn poll_ready(&mut self) -> usize {
+        self.poll_ready_inner(None)
+    }
+
+    /// Like [`Self::poll_ready`], additionally returning the keys of any in-flight jobs that failed
+    /// so external GPU residency tables can clear their pending-IO tracking flags immediately.
+    pub fn poll_ready_with_failures(&mut self) -> Vec<K> {
+        let mut failed = Vec::new();
+        self.poll_ready_inner(Some(&mut failed));
+        failed
+    }
+
+    fn poll_ready_inner(&mut self, mut failed_out: Option<&mut Vec<K>>) -> usize {
         let mut completed_keys = Vec::new();
         for (key, entry) in &mut self.in_flight {
             if let Some(result) = entry.ticket.poll() {
@@ -327,6 +380,9 @@ where
                 }
                 Err(_) => {
                     self.counters.pages_failed += 1;
+                    if let Some(out) = failed_out.as_deref_mut() {
+                        out.push(key);
+                    }
                 }
             }
         }
