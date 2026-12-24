@@ -39,7 +39,6 @@ pub use config::{
 };
 pub use context::{LightingDemand, RenderContext, RenderRequests, RenderSystem, WorldGridDemand};
 pub use engine_core::system_graph::{GraphProduct, SystemSpec, product};
-pub use products::{BufferKey, DemandSet, RenderDemand, demand, prod};
 pub use engine_rhi_vulkan::{GpuBuffer, GpuImage, MemoryClass};
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
 pub use gpu_scene::{
@@ -51,6 +50,7 @@ pub use gpu_scene::{
 pub use layout::cluster_args;
 pub use paging::PageBudgets;
 pub use pipeline_registry::{FeatureStorage, PipelineRegistry};
+pub use products::{BufferKey, DemandSet, RenderDemand, demand, prod};
 pub use ray_scene::{FarFieldTlas, FarFieldTlasConfig, KhrBlasPool};
 pub use rdg::{
     DispatchSize, GpuCommand, GpuSystemGraph, ObservedPassLifetimes, QueueBatch, RdgAliasRegion,

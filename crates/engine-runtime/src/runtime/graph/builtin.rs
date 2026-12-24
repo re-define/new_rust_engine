@@ -302,10 +302,18 @@ impl Default for WorldSystemGraph {
         // directly from `UafModule::default_character()`'s compiled TickGroup & event dependencies!
         let uaf_module = engine_uaf::UafModule::default_character();
         world_graph
-            .apply_uaf_event_constraints("EvaluateAnimation", &uaf_module, engine_uaf::ModuleEventKind::PRE_PHYSICS)
+            .apply_uaf_event_constraints(
+                "EvaluateAnimation",
+                &uaf_module,
+                engine_uaf::ModuleEventKind::PRE_PHYSICS,
+            )
             .expect("built-in UAF PrePhysics constraints valid");
         world_graph
-            .apply_uaf_event_constraints("AnimationPostPhysics", &uaf_module, engine_uaf::ModuleEventKind::POST_PHYSICS)
+            .apply_uaf_event_constraints(
+                "AnimationPostPhysics",
+                &uaf_module,
+                engine_uaf::ModuleEventKind::POST_PHYSICS,
+            )
             .expect("built-in UAF PostPhysics constraints valid");
         world_graph
     }

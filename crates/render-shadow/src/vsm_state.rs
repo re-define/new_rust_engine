@@ -39,7 +39,13 @@ impl VsmShadowState {
         let scene = env.gpu_scene;
         scene.features.get_or_init(|| {
             let buf = |name, size, usage| {
-                scene.create_buffer(MemoryClass::Shadow, name, size, usage, MemoryLocation::GpuOnly)
+                scene.create_buffer(
+                    MemoryClass::Shadow,
+                    name,
+                    size,
+                    usage,
+                    MemoryLocation::GpuOnly,
+                )
             };
             let storage = BufferUsage::STORAGE_BUFFER;
             let storage_dst = storage | BufferUsage::TRANSFER_DST;

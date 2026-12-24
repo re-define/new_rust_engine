@@ -247,19 +247,11 @@ const SHARED_STRUCTS: &[StructSpec] = &[
         rust_path: "crate::snapshot::AtmosphereFrame",
         expected_size: 96,
         fields: &[
-            F::mapped(
-                "aerial_and_airglow",
-                "params.aerial_and_airglow",
-                T::Float4,
-            ),
+            F::mapped("aerial_and_airglow", "params.aerial_and_airglow", T::Float4),
             F::mapped("horizon_haze", "params.horizon_haze", T::Float4),
             F::mapped("cloud_layer", "params.cloud_layer", T::Float4),
             F::mapped("cloud_wind", "params.cloud_wind", T::Float4),
-            F::mapped(
-                "atmosphere_globals",
-                "params.atmosphere_globals",
-                T::Float4,
-            ),
+            F::mapped("atmosphere_globals", "params.atmosphere_globals", T::Float4),
             F::mapped("cloud_origin", "origin", T::Float2),
             F::mapped("cloud_slot", "slot", T::U32),
             F::mapped("key_light", "key", T::U32),

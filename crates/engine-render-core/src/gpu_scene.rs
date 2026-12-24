@@ -17,7 +17,9 @@ use engine_assets::{
     is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_paged_dag_metadata,
 };
 use engine_core::{AssetHandle, AssetId};
-use engine_rhi::{BufferHandle, BufferUsage, Format, ImageAspect, ImageLayout, ImageUsage, IndexType};
+use engine_rhi::{
+    BufferHandle, BufferUsage, Format, ImageAspect, ImageLayout, ImageUsage, IndexType,
+};
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd,
     StagingRingBuffer, VulkanDevice,

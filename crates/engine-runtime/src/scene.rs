@@ -503,7 +503,10 @@ mod tests {
         // Duplicate 2D & equivalent 3D coord `[2, 0, -3]` must be rejected.
         let mut dup = spec.clone();
         dup["chunks"][1]["coord"] = serde_json::json!([2, 0, -3]);
-        assert!(r.parse(&dup.to_string(), Path::new("vert/scene.json")).is_err());
+        assert!(
+            r.parse(&dup.to_string(), Path::new("vert/scene.json"))
+                .is_err()
+        );
         Ok(())
     }
     #[test]

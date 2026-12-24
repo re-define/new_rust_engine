@@ -177,7 +177,8 @@ impl RenderThread {
                             config,
                             readback_rgba,
                         } => {
-                            let req_reload = reload_clone.load(std::sync::atomic::Ordering::Acquire);
+                            let req_reload =
+                                reload_clone.load(std::sync::atomic::Ordering::Acquire);
                             if req_reload > worker.applied_reload_epoch {
                                 let retire_tl = device
                                     .graphics_timeline_value

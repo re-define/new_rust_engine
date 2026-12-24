@@ -246,7 +246,11 @@ fn link_to_target<R: Relationship>(world: &mut World, source: EntityId, target: 
     }
 }
 
-fn unlink_foreign_target<T: InverseLinkList>(world: &mut World, source: EntityId, target: EntityId) {
+fn unlink_foreign_target<T: InverseLinkList>(
+    world: &mut World,
+    source: EntityId,
+    target: EntityId,
+) {
     if source == target || !world.is_alive(target) {
         return;
     }
