@@ -1,0 +1,10 @@
+[package]
+name = "engine-vfx"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+engine-core.workspace = true
+glam.workspace = true
+serde.workspace = true

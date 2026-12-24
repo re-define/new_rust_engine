@@ -10,6 +10,7 @@ fn main() {
         ShaderTarget::cs_entry("bloom_up", "bloom_pass", "cs_upsample"),
         ShaderTarget::cs_entry("post_taa_aces", "post_taa_aces", "cs_taa").output_stem("post_taa"),
         ShaderTarget::cs_entry("post_tonemap", "post_taa_aces", "cs_tonemap"),
+        ShaderTarget::cs_entry("debug_view", "debug_view", "cs_main"),
     ];
     compile_crate_shaders(&targets);
 }

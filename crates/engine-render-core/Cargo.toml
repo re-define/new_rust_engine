@@ -13,6 +13,7 @@ engine-jobs.workspace = true
 engine-rdg.workspace = true
 engine-rhi.workspace = true
 engine-rhi-vulkan.workspace = true
+engine-vfx.workspace = true
 engine-world.workspace = true
 glam.workspace = true
 serde.workspace = true

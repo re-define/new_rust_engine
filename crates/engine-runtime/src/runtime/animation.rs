@@ -448,10 +448,20 @@ impl EngineRuntime {
                 && cnt > 0
             {
                 let b = (att.bone_index as u32).min(cnt - 1);
-                skin_matrices
+                let skin_mat = skin_matrices
                     .get((off + b) as usize)
                     .copied()
-                    .unwrap_or(Mat4::IDENTITY)
+                    .unwrap_or(Mat4::IDENTITY);
+                // `skin_matrices` stores GPU skinning matrices (`pose_model * inv_bind_model`).
+                // Multiply by `bind_model` to recover the joint's true model-space transform so
+                // bone-local socket props (weapons, shields, VFX anchors) lock onto the joint!
+                let bind_mat = self
+                    .world
+                    .component::<engine_world::SkeletonComponent>(source)
+                    .and_then(|sk| self.animation.rigs.entries.get(&sk.0))
+                    .and_then(|rig| rig.binding.bind_model().get(b as usize).copied())
+                    .unwrap_or(Mat4::IDENTITY);
+                skin_mat * bind_mat
             } else if parent_row.tags.contains(EntityTags::WIND_ANIMATED)
                 || parent_row.tags.contains(EntityTags::VOXEL_FOLIAGE)
             {

@@ -180,10 +180,18 @@ impl StudioView {
                 div()
                     .mt(px(4.0))
                     .text_color(rgb(0x7cc4fa))
-                    .child("DEBUG VISUALIZATION"),
+                    .child("DEBUG VISUALIZATION (Keys 1-8, V)"),
             )
             .child(debug_row_a)
             .child(debug_row_b)
+            .child(
+                div()
+                    .p(px(5.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x0d131b))
+                    .text_color(rgb(0x9fb8d4))
+                    .child(env.debug_view.legend()),
+            )
             .child(
                 div()
                     .mt(px(4.0))

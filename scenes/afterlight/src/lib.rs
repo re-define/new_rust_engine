@@ -1,5 +1,6 @@
 //! Afterlight. Blender owns prototypes, assemblies, district placement and lamps.
 //! This scene owns the conversion into World cells and the sky simulation.
+mod combat;
 mod dispatch;
 mod library;
 mod sky;
@@ -283,7 +284,8 @@ impl Inventory {
 }
 
 pub fn register(registry: &mut SceneRegistry<SceneClock>) -> Result<()> {
-    registry.register("afterlight", build, |p| p)
+    registry.register("afterlight", build, |p| p)?;
+    registry.register("afterlight-combat", build_combat, |p| p)
 }
 
 fn collect_parked_cabs(
@@ -385,6 +387,57 @@ fn build(builder: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scen
             info.lamps,
             info.local_casters,
             info.cells
+        );
+        builder.world().insert_resource(info);
+        builder.publish_cells(cells.tiles.into_values());
+    }
+    sky::install(builder)
+}
+
+fn build_combat(builder: &mut SceneBuilder, assets: &Path, _count: usize) -> Result<SceneClock> {
+    let root = assets.join("afterlight");
+    let path = root.join("district.json");
+    let doc: District = serde_json::from_slice(
+        &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
+    )?;
+    ensure!(doc.version == 1, "unsupported district version");
+    let library = library::load(&root, &builder.assets(), &doc.libraries, &doc.materials)?;
+    let mut vehicles = run_transit(builder, &doc, &library)?;
+    combat::install(builder, &root, &library, &mut vehicles)?;
+    if builder.needs_source_cells() {
+        let mut cells = Cells {
+            edge: builder.world().config().chunk_size_m as f64,
+            ..Default::default()
+        };
+        cells.inventory = vehicles;
+        expand(
+            &doc,
+            &library,
+            &doc.world,
+            Pose::IDENTITY,
+            0,
+            &mut |row, horizon, tris| {
+                cells.inventory.record(&row, tris);
+                let tile = cells.at(row.world_position);
+                if horizon {
+                    tile.shared_entities.push(row);
+                } else {
+                    tile.detail_entities.push(row);
+                }
+                Ok(())
+            },
+        )?;
+        let mut info = cells.inventory;
+        info.models = library.len();
+        info.cells = cells.tiles.len();
+        info.unique_triangles = library
+            .values()
+            .flat_map(|model| &model.parts)
+            .map(|p| p.triangles as u64)
+            .sum();
+        println!(
+            "Afterlight Combat | {} models | {} instances | UE6 Niagara VFX Arena ready",
+            info.models, info.rows
         );
         builder.world().insert_resource(info);
         builder.publish_cells(cells.tiles.into_values());

@@ -1,8 +1,11 @@
 //! Crate-local shaders and lazily compiled pipelines for `render-effects`.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use engine_render_core::RenderContext;
-use engine_rhi::{PipelineHandle, RayTracingBackend};
+use engine_rhi::{
+    ColorBlendAttachment, CompareOp, CullMode, Format, FrontFace, GraphicsPipelineDesc,
+    GraphicsShaderStages, PipelineHandle, PolygonMode, RayTracingBackend, SampleCount,
+};
 use std::sync::Arc;
 
 mod shaders {
@@ -24,6 +27,41 @@ pub(crate) struct EffectsPipelines {
     pub resampled_reflections_rt_trace: PipelineHandle,
     pub reflections_rt_shade: PipelineHandle,
     pub transmission_rt: PipelineHandle,
+    // UE6 Niagara Compute & HDR Raster pipelines
+    pub niagara_reset: PipelineHandle,
+    pub niagara_spawn: PipelineHandle,
+    pub niagara_clear_indirect: PipelineHandle,
+    pub niagara_simulate: PipelineHandle,
+    pub niagara_sprite_alpha: PipelineHandle,
+    pub niagara_sprite_additive: PipelineHandle,
+    pub niagara_ribbon_additive: PipelineHandle,
+}
+
+fn hdr_vfx_pipeline_desc<'a>(
+    vertex: &'a [u8],
+    fragment: &'a [u8],
+    blend: &'a [ColorBlendAttachment],
+    color_formats: &'a [Format],
+) -> GraphicsPipelineDesc<'a> {
+    GraphicsPipelineDesc {
+        stages: GraphicsShaderStages::Vertex {
+            vertex,
+            fragment: Some(fragment),
+        },
+        entry_point: "main",
+        color_formats,
+        color_blends: blend,
+        depth_format: Format::Undefined,
+        depth_test: false,
+        depth_write: false,
+        depth_compare: CompareOp::Always,
+        cull_mode: CullMode::None,
+        front_face: FrontFace::CounterClockwise,
+        polygon_mode: PolygonMode::Fill,
+        samples: SampleCount::Type1,
+        depth_bias: None,
+        specialization: &[],
+    }
 }
 
 impl EffectsPipelines {
@@ -42,6 +80,13 @@ impl EffectsPipelines {
                 ("transmission_classify", shaders::TRANSMISSION_CLASSIFY_COMP),
                 ("reflections_composite", shaders::REFLECTIONS_COMPOSITE_COMP),
                 ("sky_effects", shaders::SKY_EFFECTS_COMP),
+                ("niagara_reset", shaders::NIAGARA_RESET_COMP),
+                ("niagara_spawn", shaders::NIAGARA_SPAWN_COMP),
+                (
+                    "niagara_clear_indirect",
+                    shaders::NIAGARA_CLEAR_INDIRECT_COMP,
+                ),
+                ("niagara_simulate", shaders::NIAGARA_SIMULATE_COMP),
             ];
             if rays {
                 programs.extend([
@@ -61,7 +106,7 @@ impl EffectsPipelines {
                 reflections_rt_shade,
                 transmission_rt,
             ) = if rays {
-                (h[10], h[11], h[12], h[13])
+                (h[14], h[15], h[16], h[17])
             } else {
                 (
                     PipelineHandle::null(),
@@ -70,6 +115,39 @@ impl EffectsPipelines {
                     PipelineHandle::null(),
                 )
             };
+
+            let hdr_fmt = [Format::R16G16B16A16Sfloat];
+            let alpha_blend = [ColorBlendAttachment::alpha_blend()];
+            let add_blend = [ColorBlendAttachment::additive()];
+            let (niagara_sprite_alpha, niagara_sprite_additive, niagara_ribbon_additive) = reg
+                .compile_graphics_batch("render_effects_niagara", |pool| {
+                    let sprite_alpha = pool
+                        .graphics(&hdr_vfx_pipeline_desc(
+                            shaders::NIAGARA_SPRITE_VERT,
+                            shaders::NIAGARA_SPRITE_FRAG,
+                            &alpha_blend,
+                            &hdr_fmt,
+                        ))
+                        .context("niagara_sprite_alpha")?;
+                    let sprite_add = pool
+                        .graphics(&hdr_vfx_pipeline_desc(
+                            shaders::NIAGARA_SPRITE_VERT,
+                            shaders::NIAGARA_SPRITE_FRAG,
+                            &add_blend,
+                            &hdr_fmt,
+                        ))
+                        .context("niagara_sprite_additive")?;
+                    let ribbon_add = pool
+                        .graphics(&hdr_vfx_pipeline_desc(
+                            shaders::NIAGARA_RIBBON_VERT,
+                            shaders::NIAGARA_RIBBON_FRAG,
+                            &add_blend,
+                            &hdr_fmt,
+                        ))
+                        .context("niagara_ribbon_additive")?;
+                    Ok((sprite_alpha, sprite_add, ribbon_add))
+                })?;
+
             Ok(Self {
                 pcg_points: h[0],
                 particle_splat: h[1],
@@ -81,10 +159,17 @@ impl EffectsPipelines {
                 transmission_classify: h[7],
                 reflections_composite: h[8],
                 sky_effects: h[9],
+                niagara_reset: h[10],
+                niagara_spawn: h[11],
+                niagara_clear_indirect: h[12],
+                niagara_simulate: h[13],
                 reflections_rt_trace,
                 resampled_reflections_rt_trace,
                 reflections_rt_shade,
                 transmission_rt,
+                niagara_sprite_alpha,
+                niagara_sprite_additive,
+                niagara_ribbon_additive,
             })
         })
     }

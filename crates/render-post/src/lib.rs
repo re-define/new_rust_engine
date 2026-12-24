@@ -52,6 +52,20 @@ struct PostPush {
 }
 const _: () = assert!(std::mem::size_of::<PostPush>() == 56);
 
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct DebugViewPush {
+    camera_bda: u64,
+    vis_frame_bda: u64,
+    gbuf_normal_slot: u32,
+    motion_slot: u32,
+    ldr_slot: u32,
+    width: u32,
+    height: u32,
+    mode: u32,
+}
+const _: () = assert!(std::mem::size_of::<DebugViewPush>() == 40);
+
 use engine_render_core::{
     GraphProduct, RenderSystemGraph, SystemSpec as S, blackboard::MAX_BLOOM_MIPS, prod,
 };
@@ -163,6 +177,8 @@ pub fn add_post_systems(g: &mut RenderSystemGraph) {
                 prod::ResolvedHdr::NAME,
                 prod::Bloom0::NAME,
                 prod::Exposure::NAME,
+                prod::Visibility::NAME,
+                prod::MotionVectors::NAME,
             ])
             .writes(&[prod::Ldr::NAME]),
         Tonemap,
@@ -421,6 +437,87 @@ impl RenderSystem for PostStage {
                     ),
                     false,
                 );
+                let debug_mode = env.config.debug_view;
+                if debug_mode != engine_telemetry::DebugViewMode::Lit {
+                    let fb = env.frame_buffers();
+                    let t = &env.gpu_scene.targets;
+                    let dv_pc = DebugViewPush {
+                        camera_bda: cam_bda,
+                        vis_frame_bda: fb.vis_frame_buf.device_address,
+                        gbuf_normal_slot: rdg.image_info(bb.gbuf_normal).sampled_slot,
+                        motion_slot: rdg.image_info(mot_id).sampled_slot,
+                        ldr_slot: rdg.image_info(ldr_id).storage_slot,
+                        width: w,
+                        height: h,
+                        mode: debug_mode.as_u32(),
+                    };
+                    let dv_buffers = vec![
+                        (
+                            rdg.track_buffer(t.vis64_buf.handle),
+                            RdgBufferUsage::ComputeStorageRead,
+                        ),
+                        (
+                            rdg.track_buffer(fb.vis_frame_buf.handle),
+                            RdgBufferUsage::ComputeStorageRead,
+                        ),
+                        (
+                            rdg.track_buffer(fb.cluster_vis_pass1_buf.handle),
+                            RdgBufferUsage::ComputeStorageRead,
+                        ),
+                        (
+                            rdg.track_buffer(fb.cluster_vis_pass2_buf.handle),
+                            RdgBufferUsage::ComputeStorageRead,
+                        ),
+                        (
+                            rdg.track_buffer(fb.cluster_soft_tri_pass1_buf.handle),
+                            RdgBufferUsage::ComputeStorageRead,
+                        ),
+                        (
+                            rdg.track_buffer(fb.cluster_soft_tri_pass2_buf.handle),
+                            RdgBufferUsage::ComputeStorageRead,
+                        ),
+                        (
+                            rdg.track_buffer(fb.brick_vis_pass1_buf.handle),
+                            RdgBufferUsage::ComputeStorageRead,
+                        ),
+                        (
+                            rdg.track_buffer(fb.brick_vis_pass2_buf.handle),
+                            RdgBufferUsage::ComputeStorageRead,
+                        ),
+                        (
+                            rdg.track_buffer(fb.brick_soft_pass1_buf.handle),
+                            RdgBufferUsage::ComputeStorageRead,
+                        ),
+                        (
+                            rdg.track_buffer(fb.brick_soft_pass2_buf.handle),
+                            RdgBufferUsage::ComputeStorageRead,
+                        ),
+                        (
+                            rdg.track_buffer(fb.visible_main_buf.handle),
+                            RdgBufferUsage::ComputeStorageRead,
+                        ),
+                        (
+                            rdg.track_buffer(fb.visible_pass2_buf.handle),
+                            RdgBufferUsage::ComputeStorageRead,
+                        ),
+                    ];
+                    rdg.add_system(
+                        "DebugViewPass",
+                        RdgQueue::Graphics,
+                        vec![
+                            RdgImageAccess::all(bb.gbuf_normal, RdgUsage::ShaderSampledRead),
+                            RdgImageAccess::all(mot_id, RdgUsage::ShaderSampledRead),
+                            RdgImageAccess::all(ldr_id, RdgUsage::ComputeStorageReadWrite),
+                        ],
+                        dv_buffers,
+                        GpuCommand::compute(
+                            pipes.debug_view,
+                            &dv_pc,
+                            [w.div_ceil(8), h.div_ceil(8), 1],
+                        ),
+                        false,
+                    );
+                }
             }
         }
         Ok(())

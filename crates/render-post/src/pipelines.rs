@@ -18,6 +18,7 @@ pub(crate) struct PostPipelines {
     pub bloom_up: PipelineHandle,
     pub post_taa_aces: PipelineHandle,
     pub post_tonemap: PipelineHandle,
+    pub debug_view: PipelineHandle,
 }
 
 impl PostPipelines {
@@ -34,6 +35,7 @@ impl PostPipelines {
                     ("bloom_up", shaders::BLOOM_UP_COMP),
                     ("post_taa_aces", shaders::POST_TAA_ACES_COMP),
                     ("post_tonemap", shaders::POST_TONEMAP_COMP),
+                    ("debug_view", shaders::DEBUG_VIEW_COMP),
                 ],
             )?;
             Ok(Self {
@@ -45,6 +47,7 @@ impl PostPipelines {
                 bloom_up: h[5],
                 post_taa_aces: h[6],
                 post_tonemap: h[7],
+                debug_view: h[8],
             })
         })
     }

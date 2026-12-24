@@ -9,6 +9,7 @@ members = [
     "crates/engine-physics",
     "crates/engine-mover",
     "crates/engine-uaf",
+    "crates/engine-vfx",
     "crates/engine-telemetry",
     "crates/engine-rhi",
     "crates/engine-rhi-vulkan",
@@ -79,6 +80,7 @@ engine-world = { path = "crates/engine-world" }
 engine-physics = { path = "crates/engine-physics" }
 engine-mover = { path = "crates/engine-mover" }
 engine-uaf = { path = "crates/engine-uaf" }
+engine-vfx = { path = "crates/engine-vfx" }
 engine-telemetry = { path = "crates/engine-telemetry" }
 engine-rhi = { path = "crates/engine-rhi" }
 engine-rhi-vulkan = { path = "crates/engine-rhi-vulkan" }

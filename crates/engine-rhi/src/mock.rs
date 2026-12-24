@@ -29,6 +29,12 @@ pub enum MockCmd {
         first_vertex: u32,
         first_instance: u32,
     },
+    DrawIndirect {
+        buffer: BufferHandle,
+        offset: DeviceSize,
+        draw_count: u32,
+        stride: u32,
+    },
     DrawIndexed {
         index_count: u32,
         instance_count: u32,
@@ -160,6 +166,15 @@ impl RenderEncoder for MockRenderEncoder {
             instance_count,
             first_vertex,
             first_instance,
+        });
+    }
+
+    fn draw_indirect(&self, buffer: BufferHandle, offset: DeviceSize, draw_count: u32, stride: u32) {
+        self.commands.lock().unwrap().push(MockCmd::DrawIndirect {
+            buffer,
+            offset,
+            draw_count,
+            stride,
         });
     }
 

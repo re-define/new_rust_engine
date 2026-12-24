@@ -1,0 +1,462 @@
+//! UE6 Niagara GPU Compute Simulator & Hardware HDR Rasterizer (`RenderSystem`).
+//!
+//! Zero-overhead when unused: buffers and passes are lazily created & executed only once
+//! a scene actually emits Niagara VFX bursts or ribbons via `engine_vfx::VfxWorld`.
+
+use crate::pipelines::EffectsPipelines;
+use anyhow::Result;
+use bytemuck::{Pod, Zeroable};
+use engine_render_core::{
+    GpuBuffer, GpuCommand, GpuSystemGraph, MemoryClass, MemoryLocation, RdgBufferUsage,
+    RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem,
+};
+use engine_rhi::{
+    BufferUsage, ClearValue, DynamicAttachmentDesc, DynamicRenderingPassDesc, Extent2D, Format,
+    ImageLayout, LoadOp, Offset2D, Rect2D, RenderEncoder, StoreOp,
+};
+use engine_vfx::{
+    GPU_VFX_MAX_EMITTERS, GPU_VFX_MAX_PARTICLES, GPU_VFX_MAX_RIBBON_QUADS,
+    GPU_VFX_MAX_SPAWN_BATCHES, GpuVfxEmitterDesc, GpuVfxParticle, GpuVfxRibbonQuad,
+    GpuVfxSpawnBatch,
+};
+use glam::DVec3;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU32, Ordering},
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct NiagaraSimPush {
+    particles_bda: u64,
+    state_bda: u64,
+    emitters_bda: u64,
+    spawns_bda: u64,
+    alive_alpha_bda: u64,
+    alive_add_bda: u64,
+    cam_shift: [f32; 3],
+    dt: f32,
+    time_s: f32,
+    spawn_count: u32,
+    emitter_count: u32,
+    pad0: u32,
+}
+const _: () = assert!(std::mem::size_of::<NiagaraSimPush>() == 80);
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct NiagaraRenderPush {
+    camera_bda: u64,
+    vis64_bda: u64,
+    particles_bda: u64,
+    alive_indices_bda: u64,
+    ribbons_bda: u64,
+    time_s: f32,
+    ribbon_count: u32,
+    pad0: u32,
+    pad1: u32,
+}
+const _: () = assert!(std::mem::size_of::<NiagaraRenderPush>() == 56);
+
+struct NiagaraUploads {
+    emitters_buf: [GpuBuffer; 2],
+    spawns_buf: [GpuBuffer; 2],
+    ribbons_buf: [GpuBuffer; 2],
+}
+
+struct NiagaraGpuState {
+    particles_buf: GpuBuffer,
+    state_buf: GpuBuffer,
+    alive_alpha_buf: GpuBuffer,
+    alive_add_buf: GpuBuffer,
+    uploads: Mutex<NiagaraUploads>,
+    initialized: AtomicBool,
+    /// Remaining frames to keep simulating lingering particles after the last non-empty packet.
+    linger_frames: AtomicU32,
+    prev_cam_pos: Mutex<Option<DVec3>>,
+}
+
+impl NiagaraGpuState {
+    fn get_or_init(env: &RenderContext) -> Result<Arc<Self>> {
+        env.gpu_scene.features.get_or_init(|| {
+            let dev = Arc::clone(&env.gpu_scene.device);
+            let gpu_buf = |name: &str, size: u64, usage: BufferUsage| {
+                GpuBuffer::new(
+                    Arc::clone(&dev),
+                    MemoryClass::Compute,
+                    name,
+                    size,
+                    usage,
+                    MemoryLocation::GpuOnly,
+                )
+            };
+            let upload_pair = |base: &str, size: u64| -> Result<[GpuBuffer; 2]> {
+                let b0 = GpuBuffer::new(
+                    Arc::clone(&dev),
+                    MemoryClass::Upload,
+                    &format!("{base}_0"),
+                    size,
+                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
+                    MemoryLocation::CpuToGpu,
+                )?;
+                let b1 = GpuBuffer::new(
+                    Arc::clone(&dev),
+                    MemoryClass::Upload,
+                    &format!("{base}_1"),
+                    size,
+                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
+                    MemoryLocation::CpuToGpu,
+                )?;
+                Ok([b0, b1])
+            };
+
+            let particles_bytes =
+                u64::from(GPU_VFX_MAX_PARTICLES) * std::mem::size_of::<GpuVfxParticle>() as u64;
+            let index_bytes = u64::from(GPU_VFX_MAX_PARTICLES) * 4;
+            let emitters_bytes =
+                u64::from(GPU_VFX_MAX_EMITTERS) * std::mem::size_of::<GpuVfxEmitterDesc>() as u64;
+            let spawns_bytes = u64::from(GPU_VFX_MAX_SPAWN_BATCHES)
+                * std::mem::size_of::<GpuVfxSpawnBatch>() as u64;
+            let ribbons_bytes = u64::from(GPU_VFX_MAX_RIBBON_QUADS)
+                * std::mem::size_of::<GpuVfxRibbonQuad>() as u64;
+
+            Ok(Self {
+                particles_buf: gpu_buf(
+                    "NiagaraParticles",
+                    particles_bytes,
+                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
+                )?,
+                state_buf: gpu_buf(
+                    "NiagaraStateHeader",
+                    64,
+                    BufferUsage::STORAGE_BUFFER
+                        | BufferUsage::INDIRECT_BUFFER
+                        | BufferUsage::SHADER_DEVICE_ADDRESS,
+                )?,
+                alive_alpha_buf: gpu_buf(
+                    "NiagaraAliveAlpha",
+                    index_bytes,
+                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
+                )?,
+                alive_add_buf: gpu_buf(
+                    "NiagaraAliveAdd",
+                    index_bytes,
+                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
+                )?,
+                uploads: Mutex::new(NiagaraUploads {
+                    emitters_buf: upload_pair("NiagaraEmitters", emitters_bytes)?,
+                    spawns_buf: upload_pair("NiagaraSpawns", spawns_bytes)?,
+                    ribbons_buf: upload_pair("NiagaraRibbons", ribbons_bytes)?,
+                }),
+                initialized: AtomicBool::new(false),
+                linger_frames: AtomicU32::new(0),
+                prev_cam_pos: Mutex::new(None),
+            })
+        })
+    }
+}
+
+/// Blackboard frame state passed from `NiagaraStage::Simulate` to `NiagaraStage::Render`.
+#[derive(Clone, Copy)]
+struct NiagaraFrameInfo {
+    ribbon_count: u32,
+    time_s: f32,
+    ribbons_handle: engine_rhi::BufferHandle,
+    ribbons_bda: u64,
+}
+
+pub(crate) enum NiagaraStage {
+    Simulate,
+    Render,
+}
+
+impl RenderSystem for NiagaraStage {
+    fn is_enabled(&self, env: &RenderContext) -> bool {
+        if !env.snapshot.scene.vfx.is_empty() {
+            return true;
+        }
+        // Keep running while previously spawned particles are still alive & bouncing.
+        env.gpu_scene
+            .features
+            .get::<NiagaraGpuState>()
+            .is_some_and(|st| st.linger_frames.load(Ordering::Relaxed) > 0)
+    }
+
+    fn record(
+        &self,
+        env: &RenderContext,
+        rdg: &mut GpuSystemGraph,
+        bb: &mut RenderBlackboard,
+    ) -> Result<()> {
+        let vfx = &env.snapshot.scene.vfx;
+        let state = NiagaraGpuState::get_or_init(env)?;
+        let pipes = EffectsPipelines::get(env)?;
+        let slot = env.frame_slot() & 1;
+
+        match *self {
+            Self::Simulate => {
+                if !vfx.is_empty() {
+                    // Keep simulating for 180 frames (~3s) after last burst so sparks finish falling.
+                    state.linger_frames.store(180, Ordering::Relaxed);
+                } else {
+                    let prev = state.linger_frames.load(Ordering::Relaxed);
+                    if prev > 0 {
+                        state.linger_frames.store(prev - 1, Ordering::Relaxed);
+                    }
+                }
+
+                let emitter_count = vfx.emitters.len().min(GPU_VFX_MAX_EMITTERS as usize);
+                let spawn_count = vfx.spawns.len().min(GPU_VFX_MAX_SPAWN_BATCHES as usize);
+                let ribbon_count = vfx
+                    .ribbon_quads
+                    .len()
+                    .min(GPU_VFX_MAX_RIBBON_QUADS as usize);
+
+                let (emitters_handle, emitters_bda, spawns_handle, spawns_bda, ribbons_handle, ribbons_bda) = {
+                    let mut uploads = state.uploads.lock().unwrap();
+                    if emitter_count > 0 {
+                        uploads.emitters_buf[slot].write_mapped(
+                            0,
+                            bytemuck::cast_slice(&vfx.emitters[..emitter_count]),
+                        )?;
+                    }
+                    if spawn_count > 0 {
+                        uploads.spawns_buf[slot].write_mapped(
+                            0,
+                            bytemuck::cast_slice(&vfx.spawns[..spawn_count]),
+                        )?;
+                    }
+                    if ribbon_count > 0 {
+                        uploads.ribbons_buf[slot].write_mapped(
+                            0,
+                            bytemuck::cast_slice(&vfx.ribbon_quads[..ribbon_count]),
+                        )?;
+                    }
+                    (
+                        uploads.emitters_buf[slot].handle,
+                        uploads.emitters_buf[slot].device_address,
+                        uploads.spawns_buf[slot].handle,
+                        uploads.spawns_buf[slot].device_address,
+                        uploads.ribbons_buf[slot].handle,
+                        uploads.ribbons_buf[slot].device_address,
+                    )
+                };
+
+                let cur_cam = env.snapshot.camera.world_pos;
+                let reset = vfx.reset_pool
+                    || env.snapshot.time.resets_history()
+                    || !state.initialized.swap(true, Ordering::AcqRel);
+                let cam_shift = {
+                    let mut guard = state.prev_cam_pos.lock().unwrap();
+                    let shift = match *guard {
+                        Some(prev) if !reset => (prev - cur_cam).as_vec3(),
+                        _ => glam::Vec3::ZERO,
+                    };
+                    *guard = Some(cur_cam);
+                    shift
+                };
+
+                let p_id = rdg.track_buffer(state.particles_buf.handle);
+                let s_id = rdg.track_buffer(state.state_buf.handle);
+                let a_id = rdg.track_buffer(state.alive_alpha_buf.handle);
+                let add_id = rdg.track_buffer(state.alive_add_buf.handle);
+                let em_id = rdg.track_buffer(emitters_handle);
+                let sp_id = rdg.track_buffer(spawns_handle);
+
+                let pc = NiagaraSimPush {
+                    particles_bda: state.particles_buf.device_address,
+                    state_bda: state.state_buf.device_address,
+                    emitters_bda,
+                    spawns_bda,
+                    alive_alpha_bda: state.alive_alpha_buf.device_address,
+                    alive_add_bda: state.alive_add_buf.device_address,
+                    cam_shift: cam_shift.to_array(),
+                    dt: vfx.dt.clamp(0.0, 0.05),
+                    time_s: vfx.time_s,
+                    spawn_count: spawn_count as u32,
+                    emitter_count: emitter_count as u32,
+                    pad0: 0,
+                };
+
+                if reset {
+                    rdg.add_system(
+                        "NiagaraResetPool",
+                        RdgQueue::AsyncCompute,
+                        vec![],
+                        vec![
+                            (p_id, RdgBufferUsage::ComputeStorageWrite),
+                            (s_id, RdgBufferUsage::ComputeStorageWrite),
+                        ],
+                        GpuCommand::compute(
+                            pipes.niagara_reset,
+                            &pc,
+                            [GPU_VFX_MAX_PARTICLES.div_ceil(64), 1, 1],
+                        ),
+                        false,
+                    );
+                }
+
+                rdg.add_system(
+                    "NiagaraClearIndirect",
+                    RdgQueue::AsyncCompute,
+                    vec![],
+                    vec![(s_id, RdgBufferUsage::ComputeStorageReadWrite)],
+                    GpuCommand::compute(pipes.niagara_clear_indirect, &pc, [1, 1, 1]),
+                    false,
+                );
+
+                if spawn_count > 0 && emitter_count > 0 {
+                    rdg.add_system(
+                        "NiagaraSpawn",
+                        RdgQueue::AsyncCompute,
+                        vec![],
+                        vec![
+                            (em_id, RdgBufferUsage::ComputeStorageRead),
+                            (sp_id, RdgBufferUsage::ComputeStorageRead),
+                            (p_id, RdgBufferUsage::ComputeStorageReadWrite),
+                            (s_id, RdgBufferUsage::ComputeStorageReadWrite),
+                        ],
+                        GpuCommand::compute(pipes.niagara_spawn, &pc, [spawn_count as u32, 1, 1]),
+                        false,
+                    );
+                }
+
+                rdg.add_system(
+                    "NiagaraSimulate",
+                    RdgQueue::AsyncCompute,
+                    vec![],
+                    vec![
+                        (p_id, RdgBufferUsage::ComputeStorageReadWrite),
+                        (s_id, RdgBufferUsage::ComputeStorageReadWrite),
+                        (a_id, RdgBufferUsage::ComputeStorageWrite),
+                        (add_id, RdgBufferUsage::ComputeStorageWrite),
+                    ],
+                    GpuCommand::compute(
+                        pipes.niagara_simulate,
+                        &pc,
+                        [GPU_VFX_MAX_PARTICLES.div_ceil(64), 1, 1],
+                    ),
+                    false,
+                );
+
+                bb.insert_custom(NiagaraFrameInfo {
+                    ribbon_count: ribbon_count as u32,
+                    time_s: vfx.time_s,
+                    ribbons_handle,
+                    ribbons_bda,
+                });
+            }
+            Self::Render => {
+                let Some(&info) = bb.get_custom::<NiagaraFrameInfo>() else {
+                    return Ok(());
+                };
+                let t = &env.gpu_scene.targets;
+                let hdr = bb.hdr_color;
+                let extent = Extent2D {
+                    width: t.width,
+                    height: t.height,
+                };
+                let cam_bda = env.frame_buffers().camera_buf.device_address;
+                let vis64_bda = t.vis64_buf.device_address;
+
+                let rec = env.begin_color_secondary(
+                    0,
+                    &[Format::R16G16B16A16Sfloat],
+                    Format::Undefined,
+                    extent,
+                )?;
+
+                // 1. Alpha-blended sprites (soft volumetric dust/smoke clouds)
+                let pc_alpha = NiagaraRenderPush {
+                    camera_bda: cam_bda,
+                    vis64_bda,
+                    particles_bda: state.particles_buf.device_address,
+                    alive_indices_bda: state.alive_alpha_buf.device_address,
+                    ribbons_bda: info.ribbons_bda,
+                    time_s: info.time_s,
+                    ribbon_count: info.ribbon_count,
+                    pad0: 0,
+                    pad1: 0,
+                };
+                rec.bind_graphics_pipeline(pipes.niagara_sprite_alpha);
+                rec.push_constants(&pc_alpha);
+                rec.draw_indirect(state.state_buf.handle, 16, 1, 16);
+
+                // 2. Additive HDR sprites (sparks, shockwaves, arcane sigils, slash waves, flares)
+                let pc_add = NiagaraRenderPush {
+                    alive_indices_bda: state.alive_add_buf.device_address,
+                    ..pc_alpha
+                };
+                rec.bind_graphics_pipeline(pipes.niagara_sprite_additive);
+                rec.push_constants(&pc_add);
+                rec.draw_indirect(state.state_buf.handle, 32, 1, 16);
+
+                // 3. Additive HDR ribbons (Catmull-Rom blade slash arcs & jagged lightning bolts)
+                if info.ribbon_count > 0 {
+                    rec.bind_graphics_pipeline(pipes.niagara_ribbon_additive);
+                    rec.push_constants(&pc_add);
+                    rec.draw(6, info.ribbon_count, 0, 0);
+                }
+
+                let secondary_cmd = rec.finish()?;
+
+                let rendering = DynamicRenderingPassDesc {
+                    render_area: Rect2D {
+                        offset: Offset2D { x: 0, y: 0 },
+                        extent,
+                    },
+                    color_attachments: vec![DynamicAttachmentDesc {
+                        view: rdg.image_info(hdr).view,
+                        layout: ImageLayout::ColorAttachmentOptimal,
+                        load_op: LoadOp::Load,
+                        store_op: StoreOp::Store,
+                        clear_value: ClearValue::color_f32([0.0; 4]),
+                    }],
+                    depth_attachment: None,
+                };
+
+                let mut buffers = vec![
+                    (
+                        rdg.track_buffer(t.vis64_buf.handle),
+                        RdgBufferUsage::GraphicsStorageRead,
+                    ),
+                    (
+                        rdg.track_buffer(state.particles_buf.handle),
+                        RdgBufferUsage::GraphicsStorageRead,
+                    ),
+                    (
+                        rdg.track_buffer(state.alive_alpha_buf.handle),
+                        RdgBufferUsage::GraphicsStorageRead,
+                    ),
+                    (
+                        rdg.track_buffer(state.alive_add_buf.handle),
+                        RdgBufferUsage::GraphicsStorageRead,
+                    ),
+                    (
+                        rdg.track_buffer(state.state_buf.handle),
+                        RdgBufferUsage::IndirectArgsRead,
+                    ),
+                ];
+                if info.ribbon_count > 0 {
+                    buffers.push((
+                        rdg.track_buffer(info.ribbons_handle),
+                        RdgBufferUsage::GraphicsStorageRead,
+                    ));
+                }
+
+                rdg.add_system(
+                    "NiagaraRenderHDR",
+                    RdgQueue::Graphics,
+                    vec![RdgImageAccess::all(hdr, RdgUsage::ColorAttachmentWrite)],
+                    buffers,
+                    GpuCommand::GraphicsSecondary {
+                        rendering,
+                        secondary_cmds: vec![secondary_cmd],
+                    },
+                    false,
+                );
+            }
+        }
+        Ok(())
+    }
+}

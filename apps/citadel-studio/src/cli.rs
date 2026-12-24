@@ -7,7 +7,7 @@ use engine_render_core::{
     ParticleMode, PcgMode, RadianceMode, RayWind, RdgDebugConfig, ReflectionCache, RenderOptions,
     SecondaryRays, ShadowMode, SurfaceMode,
 };
-use engine_runtime::GpuProfileMode;
+use engine_runtime::{GpuProfileMode, telemetry::DebugViewMode};
 use std::{path::PathBuf, str::FromStr};
 
 pub(super) const HELP: &str =
@@ -22,6 +22,7 @@ pub(super) const HELP: &str =
   [--aa taa|dlaa|dlss] [--dlss-quality quality|balanced|performance|ultra-performance] [--ray-wind near|static] [--radiance-cache auto|world|directional|off] [--reflection-cache shared|request|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
   [--reflection-resampling on|off]        experimental specular path reuse
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
+  [--debug-view lit|clusters|clod|voxels|visbuf|normals|roughness|motion]
   [--validate-resources] [--resource-report <json>]   lifetime checks, optional inventory
   [--rdg-clobber] [--rdg-extend-lifetimes] [--rdg-no-async] [--rdg-no-parallel] [--rdg-no-transfer] [--rdg-no-merge]
   [--trace <trace.json> [--trace-stride <n>]]    CPU, IO and GPU (queue-relative)
@@ -72,6 +73,7 @@ pub(super) struct Options {
     pub assets: Option<PathBuf>,
     pub camera: Option<PathBuf>,
     pub render: RenderOptions,
+    pub debug_view: DebugViewMode,
     pub overrides: crate::packages::EffectOverrides,
     pub rdg: RdgDebugConfig,
     pub ui: engine_ui::StudioLaunchOptions,
@@ -143,6 +145,7 @@ impl Options {
             assets: None,
             camera: None,
             render: Default::default(),
+            debug_view: DebugViewMode::Lit,
             overrides: Default::default(),
             rdg: RdgDebugConfig::default(),
             ui: engine_ui::StudioLaunchOptions::default(),
@@ -520,6 +523,14 @@ impl Options {
                 ensure!((0.0..=limit).contains(dst), "{flag} expects 0..{limit}");
             }
             "--at" => self.positions.push(value(args, flag)?),
+            "--debug-view" => {
+                let raw = value::<String>(args, flag)?;
+                self.debug_view = DebugViewMode::parse_cli(&raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--debug-view expects lit|clusters|clod|voxels|visbuf|normals|roughness|motion"
+                    )
+                })?;
+            }
             "--hour" => self.hour = Some(value(args, flag)?),
             "--keyframes-dir" => self.keyframes = Some(value(args, flag)?),
             "--fps" => {

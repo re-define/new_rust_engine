@@ -110,6 +110,16 @@ impl EngineRuntime {
         {
             (camera.world_pos, camera.target) = controls.view;
         }
+        if let Some(mut vfx) = self.world.remove_resource::<engine_vfx::VfxWorld>() {
+            vfx.sample_attached_ribbons(|entity| {
+                let pos = self.world.world_position(entity)?;
+                let rot = self.world.get_row(entity)?.transform.rot();
+                Some((pos, rot))
+            });
+            let packet = vfx.tick_and_compile(frame.ctx.dt(), camera.world_pos);
+            self.world.insert_resource(vfx);
+            self.world.insert_resource(packet);
+        }
         let (foliage_skin_base, prev_foliage_skin_base) = frame.foliage;
         let entity_skin_slices = &self.animation.publication.current;
         let entity_prev_skin_slices = &self.animation.publication.previous;

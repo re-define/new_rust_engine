@@ -1,5 +1,6 @@
 //! Modular Physical SkyAtmosphere, 3D Aerial Perspective, Reflections, Transmission & Particles (`RenderSystem`).
 
+mod niagara;
 mod particles;
 mod pipelines;
 mod reflections;
@@ -14,6 +15,7 @@ use engine_render_core::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
     RenderBlackboard, RenderContext, RenderSystem,
 };
+use niagara::NiagaraStage;
 use particles::{ParticleStage, WorldScatter};
 use pipelines::EffectsPipelines;
 use reflections::Reflections;

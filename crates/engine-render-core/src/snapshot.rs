@@ -442,6 +442,7 @@ pub struct RenderScene {
     pub light_load: [u32; 2],
     pub primary_shadow_light_idx: u32,
     pub skin_matrices: Vec<Mat4>,
+    pub vfx: engine_vfx::VfxFramePacket,
 }
 #[derive(Clone, Debug)]
 enum RenderBatch {

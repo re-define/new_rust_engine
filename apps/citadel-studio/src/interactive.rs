@@ -55,11 +55,12 @@ pub(super) fn run_interactive_studio(
                 return;
             }
             println!(
-                "[Studio] Interactive Vulkan 1.3 Swapchain active | GPU: {} | Scene: {} | Entities: {} | NPCs: {} (F: Switch camera | P: Pause | N: Step)",
+                "[Studio] Interactive Vulkan 1.3 Swapchain active | GPU: {} | Scene: {} | Entities: {} | NPCs: {} (F: Camera | P: Pause | N: Step | 1-8/V: Debug View [{}])",
                 engine.render_thread.device_name,
                 scene.label(),
                 engine.world.last_streaming_stats.total_entities,
                 engine.agent_ids().len(),
+                engine.render_config.debug_view.label(),
             );
             let mut controller = CameraController::new((init_eye, init_target), scene.camera().fly_speed);
             let mut paused = false;

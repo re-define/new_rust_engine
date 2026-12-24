@@ -268,3 +268,26 @@ fn accepts_profile_options_in_any_order() -> Result<()> {
     assert_eq!(opts.benchmark.profile_mode, GpuProfileMode::Overlap);
     Ok(())
 }
+
+#[test]
+fn parses_clod_and_voxel_debug_view_modes() -> Result<()> {
+    assert_eq!(parse("")?.debug_view, DebugViewMode::Lit);
+    assert_eq!(
+        parse("--debug-view clod --shots out")?.debug_view,
+        DebugViewMode::Clod
+    );
+    assert_eq!(
+        parse("--debug-view voxels")?.debug_view,
+        DebugViewMode::Voxels
+    );
+    assert_eq!(
+        parse("--debug-view clusters")?.debug_view,
+        DebugViewMode::Clusters
+    );
+    assert_eq!(
+        parse("--debug-view normals")?.debug_view,
+        DebugViewMode::Normals
+    );
+    assert!(parse("--debug-view invalid").is_err());
+    Ok(())
+}

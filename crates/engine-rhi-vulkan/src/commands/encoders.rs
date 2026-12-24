@@ -193,6 +193,18 @@ impl RenderEncoder for SecondaryRecorder<'_> {
         }
     }
 
+    fn draw_indirect(&self, buffer: BufferHandle, offset: DeviceSize, draw_count: u32, stride: u32) {
+        unsafe {
+            self.device.device.cmd_draw_indirect(
+                self.cmd,
+                vk_buffer(buffer),
+                offset,
+                draw_count,
+                stride,
+            );
+        }
+    }
+
     fn draw_indexed(
         &self,
         index_count: u32,

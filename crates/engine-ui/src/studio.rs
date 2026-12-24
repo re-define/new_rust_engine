@@ -6,8 +6,8 @@ mod timeline;
 
 use crate::viewport::{ViewportSurface, create_viewport_surface};
 use engine_telemetry::{
-    CommandSender, EnvironmentControls, InputEvent, StudioControlState, TelemetrySnapshot,
-    UiBridge, UiCommand, input_keys,
+    CommandSender, DebugViewMode, EnvironmentControls, InputEvent, StudioControlState,
+    TelemetrySnapshot, UiBridge, UiCommand, input_keys,
 };
 use gpui::{
     AnyElement, App, Application, Bounds, Context, DispatchPhase, FocusHandle, IntoElement,
@@ -198,6 +198,23 @@ impl StudioView {
         }
         let key = event.keystroke.key.to_ascii_lowercase();
         self.send_modifiers(event.keystroke.modifiers);
+        let debug_choice = match key.as_str() {
+            "1" => Some(DebugViewMode::Lit),
+            "2" => Some(DebugViewMode::Clusters),
+            "3" => Some(DebugViewMode::Clod),
+            "4" => Some(DebugViewMode::Voxels),
+            "5" => Some(DebugViewMode::VisBuffer),
+            "6" => Some(DebugViewMode::Normals),
+            "7" => Some(DebugViewMode::Roughness),
+            "8" => Some(DebugViewMode::MotionVectors),
+            "v" => Some(self.env_controls.debug_view.next()),
+            _ => None,
+        };
+        if let Some(mode) = debug_choice {
+            self.env_controls.debug_view = mode;
+            self.command(UiCommand::set_debug_view(mode), cx);
+            return;
+        }
         if let Some(code) = map_key_name(&key) {
             if code == input_keys::KEY_TOGGLE_TOUR {
                 self.toggle_tour(cx);

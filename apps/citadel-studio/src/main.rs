@@ -81,6 +81,7 @@ fn main() -> Result<()> {
         npcs,
         hour: args.hour,
         render: args.render,
+        debug_view: args.debug_view,
         overrides: args.overrides,
         rdg: args.rdg,
         ui: args.ui,

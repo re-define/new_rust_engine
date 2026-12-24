@@ -12,6 +12,7 @@ pub trait RenderEncoder {
     fn push_constants_bytes(&self, bytes: &[u8]);
     fn bind_index_buffer(&self, buffer: BufferHandle, offset: u64, index_type: IndexType);
     fn draw(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32);
+    fn draw_indirect(&self, buffer: BufferHandle, offset: DeviceSize, draw_count: u32, stride: u32);
     fn draw_indexed(
         &self,
         index_count: u32,

@@ -87,6 +87,10 @@ impl SceneBuilder<'_> {
     pub fn world_graph(&mut self) -> &mut crate::WorldSystemGraph {
         &mut self.runtime.world_graph
     }
+    /// Register ECS schedule systems executing within a specific [`engine_world::Phase`].
+    pub fn systems(&mut self) -> &mut engine_world::Schedule {
+        &mut self.runtime.systems
+    }
     /// Install an [`crate::EnginePlugin`] onto the underlying runtime.
     pub fn add_plugin(&mut self, plugin: impl crate::EnginePlugin) -> Result<()> {
         self.runtime.add_plugin(plugin)

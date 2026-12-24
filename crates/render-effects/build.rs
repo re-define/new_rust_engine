@@ -20,6 +20,43 @@ fn main() {
         ),
         ShaderTarget::cs_entry("reflections_rt_shade", "reflections_rt_shade", "cs_shade"),
         ShaderTarget::cs_entry("transmission_rt", "transmission_rt", "cs_compacted"),
+        // UE6 Niagara GPU VFX Compute & Hardware HDR Rasterization
+        ShaderTarget::cs_entry("niagara_reset", "niagara_sim", "cs_reset"),
+        ShaderTarget::cs_entry("niagara_spawn", "niagara_sim", "cs_spawn"),
+        ShaderTarget::cs_entry("niagara_clear_indirect", "niagara_sim", "cs_clear_indirect"),
+        ShaderTarget::cs_entry("niagara_simulate", "niagara_sim", "cs_simulate"),
+        ShaderTarget::raster(
+            "NIAGARA_SPRITE_VERT",
+            "niagara_render",
+            "vs_sprite",
+            "vertex",
+            "niagara_sprite.vert",
+            &[],
+        ),
+        ShaderTarget::raster(
+            "NIAGARA_SPRITE_FRAG",
+            "niagara_render",
+            "fs_sprite",
+            "fragment",
+            "niagara_sprite.frag",
+            &[],
+        ),
+        ShaderTarget::raster(
+            "NIAGARA_RIBBON_VERT",
+            "niagara_render",
+            "vs_ribbon",
+            "vertex",
+            "niagara_ribbon.vert",
+            &[],
+        ),
+        ShaderTarget::raster(
+            "NIAGARA_RIBBON_FRAG",
+            "niagara_render",
+            "fs_ribbon",
+            "fragment",
+            "niagara_ribbon.frag",
+            &[],
+        ),
     ];
     compile_crate_shaders(&targets);
 }

@@ -130,7 +130,7 @@ impl BuiltInTransient {
                 "HdrColor",
                 TransientExtent::FullInput,
                 rgba,
-                compute_s_u,
+                compute_s_u | ImageUsage::COLOR_ATTACHMENT,
                 &[prod::Hdr::NAME],
             ),
             ldr,

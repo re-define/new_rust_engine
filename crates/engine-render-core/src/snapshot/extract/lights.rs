@@ -162,6 +162,43 @@ impl ExtractionCache {
                 ));
             }
         }
+        // Inject dynamic point lights emitted by UE6 Niagara `LightRenderer` VFX bursts.
+        if let Some(vfx) = world.resource::<engine_vfx::VfxFramePacket>() {
+            for (vi, dl) in vfx.dynamic_lights.iter().enumerate() {
+                if dl.intensity <= 0.0 || dl.range <= 0.0 {
+                    continue;
+                }
+                let rel_pos = (DVec3::from_array(dl.position) - camera.world_pos).as_vec3();
+                let reach = dl.range;
+                let in_view = view.intersects(rel_pos, reach.max(0.1), LIGHT_GRID_FAR_METRES as f32);
+                let nearby = (rel_pos.abs() - half).max(Vec3::ZERO).length_squared()
+                    <= (reach + WORLD_LIGHT_CELL as f32).powi(2);
+                if !in_view && !nearby {
+                    continue;
+                }
+                candidates += 1;
+                // Bit 2 (`4.0`) = `LIGHT_FLAG_MOVABLE` so VFX flashes never wipe static GI/Cache history.
+                let key = ((0x7F00_0000u32 ^ (vi as u32).wrapping_mul(0x9e37_79b9)) & 0x1fffff) << 3;
+                let gpu_l = GpuLight {
+                    pos_and_range: [rel_pos.x, rel_pos.y, rel_pos.z, reach],
+                    dir_and_type: [0.0, -1.0, 0.0, LightKind::Point { range: reach, radius: dl.radius }.type_code() as f32],
+                    color_and_power: [dl.color[0], dl.color[1], dl.color[2], dl.intensity],
+                    shape_params: [dl.radius.max(0.05), 0.0, 0.0, 4.0 + key as f32],
+                };
+                if nearby {
+                    secondary.push(gpu_l);
+                }
+                if in_view {
+                    let synth_id = EntityId::new(u32::MAX - 1024 - vi as u32, 1);
+                    local_lights.push((
+                        synth_id,
+                        gpu_l,
+                        2.0 * contribution(&gpu_l, rel_pos, reach),
+                        None,
+                    ));
+                }
+            }
+        }
         if secondary.len() > MAX_LIGHTS as usize {
             let score = |l: &GpuLight| {
                 contribution(l, Vec3::from_slice(&l.pos_and_range), l.pos_and_range[3])

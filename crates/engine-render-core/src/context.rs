@@ -390,9 +390,24 @@ impl<'a> RenderContext<'a> {
         })
     }
 
+    #[inline]
+    pub fn frame_slot(&self) -> usize {
+        self.frame_slot
+    }
+
     pub fn begin_secondary(
         &self,
         worker: usize,
+        depth_format: Format,
+        extent: Extent2D,
+    ) -> Result<SecondaryRecorder<'_>> {
+        self.begin_color_secondary(worker, &[], depth_format, extent)
+    }
+
+    pub fn begin_color_secondary(
+        &self,
+        worker: usize,
+        color_formats: &[Format],
         depth_format: Format,
         extent: Extent2D,
     ) -> Result<SecondaryRecorder<'_>> {
@@ -401,7 +416,7 @@ impl<'a> RenderContext<'a> {
             &self.gpu_scene.device,
             &self.gpu_scene.bindless,
             cmd,
-            &[],
+            color_formats,
             depth_format,
             extent,
         )

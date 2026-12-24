@@ -46,6 +46,9 @@ pub fn resolve_root(folder: &str) -> PathBuf {
 }
 
 pub fn resolve_scene(root: &Path, arg: &str) -> PathBuf {
+    if arg.eq_ignore_ascii_case("combat") || arg.eq_ignore_ascii_case("afterlight-combat") {
+        return root.join("afterlight").join("combat.json");
+    }
     let path = Path::new(arg);
     if path.is_absolute()
         || path.components().count() > 1
@@ -75,6 +78,7 @@ pub struct StudioRun {
     pub npcs: usize,
     pub hour: Option<f32>,
     pub render: engine_render_core::RenderOptions,
+    pub debug_view: engine_runtime::telemetry::DebugViewMode,
     pub overrides: EffectOverrides,
     pub rdg: engine_render_core::RdgDebugConfig,
     pub ui: engine_ui::StudioLaunchOptions,
@@ -113,6 +117,8 @@ impl StudioRun {
             engine.hour_override = Some(hour.rem_euclid(24.));
             engine.day_cycle_enabled = false;
         }
+        engine.render_config.debug_view = self.debug_view;
+        engine.environment_controls.debug_view = self.debug_view;
         // Apply explicit CLI effect overrides on top of scene-authored defaults.
         let opts = &mut engine.render_config.options;
         if let Some(clouds) = self.overrides.clouds {

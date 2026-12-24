@@ -138,6 +138,7 @@ pub mod prod {
         RadianceQueue       => "RadianceQueue";
         RadianceBrdf        => "RadianceBrdf";
         RadianceTiles       => "RadianceTiles";
+        NiagaraVfx          => "NiagaraVfx", async = true;
         RadianceRaw         => "RadianceRaw";
         RadianceFiltered    => "RadianceFiltered";
         IrradianceVolume    => "IrradianceVolume";

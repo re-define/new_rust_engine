@@ -1417,6 +1417,7 @@ dependencies = [
  "engine-rhi-vulkan",
  "engine-shader-build",
  "engine-telemetry",
+ "engine-vfx",
  "engine-world",
  "glam",
  "postcard",
@@ -1465,6 +1466,7 @@ dependencies = [
  "engine-rhi-vulkan",
  "engine-telemetry",
  "engine-uaf",
+ "engine-vfx",
  "engine-world",
  "glam",
  "raw-window-handle",
@@ -1519,6 +1521,16 @@ dependencies = [
  "gpui",
  "raw-window-handle",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "engine-vfx"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "engine-core",
+ "glam",
+ "serde",
 ]
 
 [[package]]
@@ -4309,6 +4321,8 @@ dependencies = [
  "engine-render-core",
  "engine-rhi",
  "engine-shader-build",
+ "engine-vfx",
+ "glam",
 ]
 
 [[package]]
@@ -4366,6 +4380,7 @@ dependencies = [
  "engine-render-core",
  "engine-rhi",
  "engine-shader-build",
+ "engine-telemetry",
 ]
 
 [[package]]
@@ -4655,6 +4670,7 @@ dependencies = [
  "engine-physics",
  "engine-runtime",
  "engine-uaf",
+ "engine-vfx",
  "engine-world",
  "glam",
  "serde",

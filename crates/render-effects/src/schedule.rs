@@ -1,5 +1,5 @@
 //! Logical products and replacement slots. Concrete GPU accesses live with each kernel.
-use crate::{Atmosphere, ParticleStage, Reflections, Transmission, WorldScatter};
+use crate::{Atmosphere, NiagaraStage, ParticleStage, Reflections, Transmission, WorldScatter};
 use engine_render_core::{GraphProduct, RenderSystemGraph, SystemSpec as S, prod};
 
 pub fn add_reflection_trace(g: &mut RenderSystemGraph) {
@@ -109,5 +109,22 @@ pub fn add_particle_systems(g: &mut RenderSystemGraph) {
             .reads(&[prod::ParticleEnergy::NAME])
             .writes(&[prod::Hdr::NAME]),
         ParticleStage::Composite,
+    );
+    g.add(
+        S::new("NiagaraVfxSim")
+            .reads(&[prod::View::NAME])
+            .writes(&[prod::NiagaraVfx::NAME]),
+        NiagaraStage::Simulate,
+    );
+    g.add(
+        S::new("NiagaraVfxRender")
+            .after(&["ParticleComposite"])
+            .reads(&[
+                prod::View::NAME,
+                prod::Visibility::NAME,
+                prod::NiagaraVfx::NAME,
+            ])
+            .writes(&[prod::Hdr::NAME]),
+        NiagaraStage::Render,
     );
 }

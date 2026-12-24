@@ -552,6 +552,49 @@ impl MotionBank {
         &self.clips
     }
 
+    /// Resolve a bank bone channel index by exact name (case-insensitive fallback).
+    pub fn bank_bone_index(&self, name: &str) -> Option<usize> {
+        self.bone_names
+            .iter()
+            .position(|b| b == name)
+            .or_else(|| {
+                self.bone_names
+                    .iter()
+                    .position(|b| b.eq_ignore_ascii_case(name))
+            })
+    }
+
+    /// Append a procedurally authored clip directly into this `MotionBank` so UAF
+    /// `MotionMatchingTrait` / `InertializationTrait` / `BoneSocketAttachment` evaluate it natively.
+    pub fn append_procedural_clip(
+        &mut self,
+        name: &str,
+        looped: bool,
+        clip_poses: Vec<MotionPose>,
+    ) -> Range<usize> {
+        let start = self.poses.len();
+        let len = clip_poses.len();
+        let end = start + len;
+        let clip_idx = self.clips.len();
+        let inv_fps = 1.0 / self.fps.max(1.0);
+        let safe_end = end.saturating_sub(36).max(start + 1);
+        let mut acc = Vec2::ZERO;
+        for (i, pose) in clip_poses.into_iter().enumerate() {
+            let sample_idx = start + i;
+            self.features.push(pose.features);
+            self.cumulative_root_xz.push(acc);
+            acc += pose.ground_velocity * inv_fps;
+            self.valid_runway.push(looped || sample_idx < safe_end);
+            self.clip_by_sample.push(clip_idx);
+            self.poses.push(pose);
+        }
+        self.cycle_travel.push(looped.then_some(acc));
+        let range = start..end;
+        self.clips.push((range.clone(), name.to_owned()));
+        self.style_ranges.insert(name.to_owned(), range.clone());
+        range
+    }
+
     /// Return the combined contiguous sample range of healthy clips matching `prefix`
     /// (e.g. `"run"`, `"strafe-left"`, `"jog-right"`, `"backward"`, `"idle"`, `"slow-walk"`, `"walk"`, `"start"`, `"stop"`).
     /// Automatically skips degenerate low-motion locomotion clips (such as `run_41`, whose knee swing is < 15 deg).
