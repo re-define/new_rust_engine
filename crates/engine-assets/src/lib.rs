@@ -7,6 +7,7 @@ pub use appearance::BakeSurface;
 pub mod assembly;
 pub mod bcn;
 mod cache;
+pub mod cluster_templates;
 mod coverage;
 pub use coverage::{CoverageProxy, bake_coverage_pair};
 pub mod dag_bvh;

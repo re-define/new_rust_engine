@@ -18,6 +18,25 @@ pub use handles::{
 pub use tags::{EntityTags, TagRegistry, tag_registry};
 pub mod trace;
 
+/// Device-independent triangle cluster range consumed by MegaGeometry / RT template compilers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ClusterRange {
+    pub first_index: u32,
+    pub first_vertex: u32,
+    pub triangles: u32,
+    pub vertices: u32,
+}
+
+/// Device-independent packed cluster triangle geometry batch shared between asset baking and RHI.
+#[derive(Default, Clone, Debug)]
+pub struct GeometryInput {
+    pub positions: Vec<[f32; 3]>,
+    pub indices: Vec<u8>,
+    pub clusters: Vec<ClusterRange>,
+    pub mesh_counts: Vec<u32>,
+}
+
 /// Deterministic SplitMix64 64-bit hash mixer.
 #[inline]
 pub const fn splitmix64(mut z: u64) -> u64 {

@@ -7,7 +7,6 @@ edition.workspace = true
 anyhow.workspace = true
 engine-assets.workspace = true
 engine-jobs.workspace = true
-engine-render-core.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

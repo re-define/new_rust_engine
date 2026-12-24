@@ -59,8 +59,8 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
                 );
             }
             match name {
-                "render-lighting" | "render-denoise" | "render-effects" | "render-material"
-                | "render-post" => {
+                "render-geometry" | "render-shadow" | "render-lighting" | "render-denoise"
+                | "render-effects" | "render-material" | "render-post" => {
                     assert!(
                         !matches!(to, "engine-rhi-vulkan" | "ash"),
                         "use render-core commands: {name} -> {to}"
@@ -90,9 +90,16 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
                 "engine-baker" => assert!(
                     !matches!(
                         to,
-                        "engine-ui" | "gpui" | "mp4" | "openh264" | "engine-runtime"
+                        "engine-ui"
+                            | "gpui"
+                            | "mp4"
+                            | "openh264"
+                            | "engine-runtime"
+                            | "engine-render-core"
+                            | "engine-rhi-vulkan"
+                            | "ash"
                     ),
-                    "engine-baker must remain headless with zero UI/video/runtime deps: {name} -> {to}"
+                    "engine-baker must remain pure-CPU headless with zero GPU/UI/video deps: {name} -> {to}"
                 ),
                 "engine-harness" => assert!(
                     !matches!(to, "engine-ui" | "gpui"),

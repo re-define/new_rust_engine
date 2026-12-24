@@ -221,8 +221,15 @@ impl RenderSystemGraph {
     /// Compute the exact logical lifetime intervals for every product in the compiled graph.
     /// Drives automatic RDG transient heap aliasing with zero manual reuse strings.
     pub fn transient_lifetimes(&self) -> Result<crate::TransientLifetimePlan> {
+        self.transient_lifetimes_for(false)
+    }
+
+    pub fn transient_lifetimes_for(
+        &self,
+        extend_lifetimes: bool,
+    ) -> Result<crate::TransientLifetimePlan> {
         let plan = self.graph.plan()?;
-        Ok(self.build_lifetime_plan(&plan.order, false))
+        Ok(self.build_lifetime_plan(&plan.order, extend_lifetimes))
     }
 
     fn build_lifetime_plan(

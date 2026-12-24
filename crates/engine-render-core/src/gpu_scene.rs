@@ -17,7 +17,7 @@ use engine_assets::{
     is_dag_eligible_mesh, is_voxel_dag_mesh, load_or_bake_paged_dag_metadata,
 };
 use engine_core::{AssetHandle, AssetId};
-use engine_rhi::{BufferHandle, BufferUsage, IndexType};
+use engine_rhi::{BufferHandle, BufferUsage, Format, ImageAspect, ImageLayout, ImageUsage, IndexType};
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd,
     StagingRingBuffer, VulkanDevice,
@@ -795,6 +795,98 @@ impl GpuSceneCache {
         self.secondary_viewports.insert(prev, incoming);
         self.active_viewport = id;
         Ok(prev)
+    }
+
+    /// Synchronize the active viewport's `FrameRenderTargets`, extent-dependent `FeatureStorage`,
+    /// temporal histories, and native `Reconstruction` session to `display_extent`.
+    /// Old GPU images and extent-scoped feature resources are retired safely on `retire_timeline`.
+    pub fn resize_active_viewport(
+        &mut self,
+        display_extent: [u32; 2],
+        transient_plan: Option<&crate::TransientLifetimePlan>,
+        retire_timeline: u64,
+    ) -> Result<bool> {
+        let output = [display_extent[0].max(16), display_extent[1].max(16)];
+        if output == [self.targets.display_width, self.targets.display_height] {
+            return Ok(false);
+        }
+        // External reconstruction providers (e.g. DLSS) bind fixed NGX handles at init;
+        // keep their negotiated internal/output extent instead of corrupting provider state.
+        if !self.reconstruction.resize_native(output) {
+            return Ok(false);
+        }
+        self.features
+            .retire_extent_dependent(&self.deletions, retire_timeline);
+        let new_targets = FrameRenderTargets::new(
+            Arc::clone(&self.device),
+            &self.bindless,
+            &self.reconstruction,
+            transient_plan,
+        )?;
+        let old_targets = std::mem::replace(&mut self.targets, new_targets);
+        self.deletions.push(retire_timeline, old_targets);
+        self.view_history = crate::history::ViewHistory::default();
+        self.key_history = light_history::KeyHistory::default();
+        self.reset_reconstruction = true;
+        Ok(true)
+    }
+
+    /// Allocate a feature-owned GPU buffer without exposing concrete RHI backend types to callers.
+    pub fn create_buffer(
+        &self,
+        class: MemoryClass,
+        name: &str,
+        size: u64,
+        usage: BufferUsage,
+        location: MemoryLocation,
+    ) -> Result<GpuBuffer> {
+        GpuBuffer::new(Arc::clone(&self.device), class, name, size, usage, location)
+    }
+
+    /// Allocate a feature-owned 2D GPU image without exposing concrete RHI backend types to callers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_image_2d(
+        &self,
+        class: MemoryClass,
+        name: &str,
+        width: u32,
+        height: u32,
+        format: Format,
+        usage: ImageUsage,
+        aspect: ImageAspect,
+        mip_levels: u32,
+    ) -> Result<engine_rhi_vulkan::GpuImage> {
+        engine_rhi_vulkan::GpuImage::new_2d(
+            Arc::clone(&self.device),
+            class,
+            name,
+            width,
+            height,
+            format,
+            usage,
+            aspect,
+            mip_levels,
+        )
+    }
+
+    pub fn register_sampled_image(
+        &self,
+        image: &engine_rhi_vulkan::GpuImage,
+        layout: ImageLayout,
+    ) -> u32 {
+        self.bindless.register_sampled_image(image.view, layout)
+    }
+
+    pub fn register_storage_image(&self, image: &engine_rhi_vulkan::GpuImage) -> u32 {
+        self.bindless.register_storage_image(image.view)
+    }
+
+    /// Submit one-shot synchronous initialization barriers/fills via backend-agnostic `ImmediateEncoder`.
+    pub fn immediate_submit(
+        &self,
+        f: impl FnOnce(&dyn engine_rhi::ImmediateEncoder),
+    ) -> Result<()> {
+        self.device.immediate_submit(|enc| f(enc))
     }
 
     /// Current 1024m quantized persistent LWC scene origin shared by `GpuScene` and `RayScene`.

@@ -1317,7 +1317,6 @@ dependencies = [
  "anyhow",
  "engine-assets",
  "engine-jobs",
- "engine-render-core",
  "tempfile",
 ]
 
@@ -4376,7 +4375,6 @@ dependencies = [
  "bytemuck",
  "engine-render-core",
  "engine-rhi",
- "engine-rhi-vulkan",
  "engine-shader-build",
 ]
 

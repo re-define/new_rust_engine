@@ -19,6 +19,10 @@ use std::time::Instant;
 pub struct RenderThreadMetrics {
     /// Producer of this result. RHI and GPU feedback each have their own stamp.
     pub frame_id: u64,
+    /// Monotonic counter incremented on every newly received RT reply (`0` on placeholder metrics).
+    pub delivery_seq: u64,
+    /// True iff this metrics snapshot was freshly collected during this `render_frame` call.
+    pub fresh_delivery: bool,
     pub rt_ms: f32,
     pub gpu_wait_ms: f32,
     pub rhi: RhiStats,
@@ -64,6 +68,7 @@ pub struct RenderThread {
     replies: Receiver<FrameReply>,
     retired: SnapshotBuffers,
     in_flight: Option<u64>,
+    delivery_seq: u64,
     last_metrics: RenderThreadMetrics,
     /// Wait-free coalesced swapchain extent `(width << 32) | height` so drag-resizing never blocks!
     desired_extent: Arc<std::sync::atomic::AtomicU64>,
@@ -172,6 +177,22 @@ impl RenderThread {
                                 let w = (packed >> 32) as u32;
                                 let h = (packed & 0xFFFF_FFFF) as u32;
                                 if w > 0 && h > 0 {
+                                    // Synchronize RT targets + extent-dependent FeatureStorage +
+                                    // native reconstruction before forwarding extent to RHI swapchain.
+                                    let retire_tl = device
+                                        .graphics_timeline_value
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                        + 1;
+                                    if let Ok(plan) = worker
+                                        .pipeline
+                                        .transient_lifetimes_for(config.rdg.extend_lifetimes)
+                                    {
+                                        let _ = worker.gpu_scene.resize_active_viewport(
+                                            [w, h],
+                                            Some(&plan),
+                                            retire_tl,
+                                        );
+                                    }
                                     let _ = worker.rhi.resize_swapchain([w, h]);
                                 }
                             }
@@ -191,6 +212,7 @@ impl RenderThread {
             tx,
             replies,
             in_flight: None,
+            delivery_seq: 0,
             last_metrics: RenderThreadMetrics::default(),
             retired: SnapshotBuffers::default(),
             desired_extent,
@@ -218,7 +240,7 @@ impl RenderThread {
         config: RenderConfig,
         readback_rgba: bool,
     ) -> Result<FrameOutput> {
-        self.collect_pending()?;
+        let mut delivered = self.collect_pending()?.is_some();
         let frame = snapshot.time.frame_id;
         self.device
             .trace
@@ -233,11 +255,15 @@ impl RenderThread {
         // A graph capture needs the matching CPU plan. Keep RHI execution
         // asynchronous and avoid inserting an artificial colour readback.
         let pixels = if readback_rgba || config.capture_graph {
-            self.collect_pending()?
+            let collected = self.collect_pending()?;
+            delivered |= collected.is_some();
+            collected.flatten()
         } else {
             None
         };
-        Ok((self.last_metrics.clone(), pixels))
+        let mut out = self.last_metrics.clone();
+        out.fresh_delivery = delivered;
+        Ok((out, pixels))
     }
 
     /// Do not wait for an in-flight snapshot. A pipelined frame reuses N-2.
@@ -245,15 +271,19 @@ impl RenderThread {
         std::mem::take(&mut self.retired)
     }
 
-    fn collect_pending(&mut self) -> Result<Option<Vec<u8>>> {
+    /// Returns `Ok(None)` when no frame was in flight, or `Ok(Some(pixels))` when a fresh reply arrived.
+    fn collect_pending(&mut self) -> Result<Option<Option<Vec<u8>>>> {
         let Some(frame) = self.in_flight.take() else {
             return Ok(None);
         };
         let _reply = self.device.trace.frame(frame).span("Frame", "WaitRTReply");
-        let ((metrics, pixels), retired) = self.replies.recv()??;
+        let ((mut metrics, pixels), retired) = self.replies.recv()??;
+        self.delivery_seq += 1;
+        metrics.delivery_seq = self.delivery_seq;
+        metrics.fresh_delivery = true;
         self.retired = retired;
         self.last_metrics = metrics;
-        Ok(pixels)
+        Ok(Some(pixels))
     }
 
     /// One on-demand, consistent allocation inventory. Call after flush for
@@ -402,6 +432,8 @@ impl RenderWorker {
         Ok((
             RenderThreadMetrics {
                 frame_id: snapshot.time.frame_id,
+                delivery_seq: 0,
+                fresh_delivery: false,
                 visibility,
                 rt_ms,
                 gpu_wait_ms,

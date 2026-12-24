@@ -1,9 +1,9 @@
 //! Portable, versioned topology. Driver-specific NV templates are compiled
 //! from these ranges on the GPU and never serialized across drivers.
+use crate::MeshAsset;
+use crate::crc32;
 use anyhow::{Context, Result, ensure};
-use engine_assets::MeshAsset;
-use engine_assets::crc32;
-use engine_rhi_vulkan::mega::{ClusterRange, GeometryInput};
+use engine_core::{ClusterRange, GeometryInput};
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
@@ -12,7 +12,7 @@ const MAGIC: u32 = u32::from_le_bytes(*b"RT01");
 const LIMIT: usize = 128;
 pub struct ClusterTemplate {
     ranges: Vec<ClusterRange>,
-    pub(crate) vertices: Vec<u32>,
+    pub vertices: Vec<u32>,
     indices: Vec<u8>,
 }
 
@@ -155,7 +155,7 @@ impl ClusterTemplate {
         }
         let mut bones = Vec::with_capacity(mesh.positions.len());
         for (&joints, &weights) in mesh.joints.iter().zip(&mesh.weights) {
-            let packed = engine_assets::pack_skin_vertex(joints, weights);
+            let packed = crate::pack_skin_vertex(joints, weights);
             let lanes = packed.weights_u8x4.to_le_bytes();
             let Some(i) = lanes.iter().position(|&w| w == 255) else {
                 return Ok(None);
@@ -204,13 +204,13 @@ impl ClusterTemplate {
         std::fs::write(&path, data.encode())?;
         Ok(data)
     }
-    pub(crate) fn ranges(&self) -> &[ClusterRange] {
+    pub fn ranges(&self) -> &[ClusterRange] {
         &self.ranges
     }
-    pub(crate) fn indices(&self) -> &[u8] {
+    pub fn indices(&self) -> &[u8] {
         &self.indices
     }
-    pub(crate) fn append(&self, mesh: &MeshAsset, data: &mut GeometryInput) {
+    pub fn append(&self, mesh: &MeshAsset, data: &mut GeometryInput) {
         let first_index = data.indices.len() as u32;
         let first_vertex = data.positions.len() as u32;
         data.clusters
@@ -231,7 +231,7 @@ mod tests {
     use super::*;
     #[test]
     fn single_triangle_keeps_index_padding_separate_from_topology() -> Result<()> {
-        let mut mesh = engine_assets::primitives::uv_sphere(4, 4);
+        let mut mesh = crate::primitives::uv_sphere(4, 4);
         mesh.indices.truncate(3);
         let encoded = ClusterTemplate::partition(&mesh, &mesh.indices)?.encode();
         let template = ClusterTemplate::decode(&encoded, &mesh, &mesh.indices).unwrap();
@@ -244,7 +244,7 @@ mod tests {
     }
     #[test]
     fn joint_parts_preserve_triangle_indices_and_reject_deforming_seams() -> Result<()> {
-        let mut mesh = engine_assets::primitives::uv_sphere(4, 4);
+        let mut mesh = crate::primitives::uv_sphere(4, 4);
         assert!(ClusterTemplate::rigid_parts(&mesh, None)?.is_none());
         mesh.indices = vec![3, 1, 0, 4, 5, 6, 0, 1, 2];
         mesh.joints = vec![[0, 0, 7, 0]; mesh.positions.len()];
@@ -282,7 +282,7 @@ mod tests {
 
     #[test]
     fn topology_roundtrip_and_corruption() -> Result<()> {
-        let mesh = engine_assets::primitives::uv_sphere(45, 33);
+        let mesh = crate::primitives::uv_sphere(45, 33);
         let mut bytes = ClusterTemplate::partition(&mesh, &mesh.indices)?.encode();
         let t = ClusterTemplate::decode(&bytes, &mesh, &mesh.indices).unwrap();
         assert!(t.ranges.len() > 1);

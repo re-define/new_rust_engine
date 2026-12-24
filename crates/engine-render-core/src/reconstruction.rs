@@ -135,6 +135,21 @@ impl Reconstruction {
     pub fn name(&self) -> Option<&'static str> {
         self.active.as_ref().map(|v| v.provider.name())
     }
+    #[inline]
+    pub fn is_native(&self) -> bool {
+        self.active.is_none()
+    }
+    /// Update output/input extents when running native TAA reconstruction.
+    /// External providers (e.g. DLSS) hold fixed SDK sessions and return `false`.
+    pub fn resize_native(&mut self, output: [u32; 2]) -> bool {
+        if self.active.is_some() {
+            return false;
+        }
+        let clamped = [output[0].max(16), output[1].max(16)];
+        self.input = clamped;
+        self.output = clamped;
+        true
+    }
     pub fn jitter_phases(&self) -> u32 {
         match self.active.as_ref() {
             Some(active) if !active.failed.load(Ordering::Acquire) => {

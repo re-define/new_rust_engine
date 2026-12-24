@@ -492,8 +492,10 @@ impl EngineRuntime {
             self.render_thread
                 .render_frame(snapshot, self.render_config, readback_rgba)?;
 
-        // Close the GT <-> RT HLOD GPU residency feedback loop incrementally (UE 5.10 5-frame warmup).
-        if metrics.frame_id > 0
+        // Close the GT <-> RT HLOD GPU residency feedback loop incrementally (UE 5.10 5-frame warmup),
+        // strictly gated on `fresh_delivery` so stale cached metrics are never applied twice after flush.
+        if metrics.fresh_delivery
+            && metrics.frame_id > 0
             && let Some(index) = self.world.representation_index_mut()
         {
             index.apply_resident_page_deltas(

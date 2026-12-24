@@ -6,14 +6,13 @@
 
 use anyhow::Result;
 use engine_render_core::{
-    FrameRenderTargets, GpuSceneCache, GpuSystemGraph, RenderBlackboard, RenderContext,
-    VsmResources,
+    FrameRenderTargets, GpuBuffer, GpuImage, GpuSceneCache, GpuSystemGraph, MemoryClass,
+    RenderBlackboard, RenderContext, VsmResources,
 };
 use engine_rhi::{
     AccessFlags, BarrierPlan, BufferUsage, Format, ImageAspect, ImageBarrierDesc, ImageLayout,
     ImageUsage, MemoryLocation, StageFlags, WHOLE_SIZE,
 };
-use engine_rhi_vulkan::{GpuBuffer, GpuImage, MemoryClass};
 use std::sync::Arc;
 
 pub(crate) struct VsmShadowState {
@@ -37,18 +36,10 @@ pub(crate) struct VsmShadowState {
 
 impl VsmShadowState {
     pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
-        let device = &env.gpu_scene.device;
-        let bindless = &env.gpu_scene.bindless;
-        env.gpu_scene.features.get_or_init(|| {
+        let scene = env.gpu_scene;
+        scene.features.get_or_init(|| {
             let buf = |name, size, usage| {
-                GpuBuffer::new(
-                    Arc::clone(device),
-                    MemoryClass::Shadow,
-                    name,
-                    size,
-                    usage,
-                    MemoryLocation::GpuOnly,
-                )
+                scene.create_buffer(MemoryClass::Shadow, name, size, usage, MemoryLocation::GpuOnly)
             };
             let storage = BufferUsage::STORAGE_BUFFER;
             let storage_dst = storage | BufferUsage::TRANSFER_DST;
@@ -78,8 +69,7 @@ impl VsmShadowState {
             let brick_bytes = (GpuSceneCache::MAX_SHADOW_BRICK_JOBS * 16) as u64;
             let shadow_near_bricks_buf = buf("ShadowNearBricks", brick_bytes, storage)?;
             let shadow_far_bricks_buf = buf("ShadowFarBricks", brick_bytes, storage)?;
-            let shadow_map_far = GpuImage::new_2d(
-                Arc::clone(device),
+            let shadow_map_far = scene.create_image_2d(
                 MemoryClass::Shadow,
                 "ShadowMap_Far",
                 engine_render_core::layout::FAR_SHADOW_RES,
@@ -89,8 +79,7 @@ impl VsmShadowState {
                 ImageAspect::DEPTH,
                 1,
             )?;
-            let vsm_pool = GpuImage::new_2d(
-                Arc::clone(device),
+            let vsm_pool = scene.create_image_2d(
                 MemoryClass::Shadow,
                 "VsmPhysicalPool_DualSlice_2048x4096",
                 2048,
@@ -101,7 +90,7 @@ impl VsmShadowState {
                 1,
             )?;
 
-            device.immediate_submit(|enc| {
+            scene.immediate_submit(|enc| {
                 enc.fill_buffer(tags_buf.handle, 0, WHOLE_SIZE, 0);
                 enc.fill_buffer(mapping_buf.handle, 0, WHOLE_SIZE, 0);
                 enc.pipeline_barrier(&BarrierPlan {
@@ -124,10 +113,10 @@ impl VsmShadowState {
             })?;
 
             let vsm_pool_s =
-                bindless.register_sampled_image(vsm_pool.view, ImageLayout::ShaderReadOnlyOptimal);
-            let vsm_pool_u = bindless.register_storage_image(vsm_pool.view);
-            let shadow_map_far_s = bindless
-                .register_sampled_image(shadow_map_far.view, ImageLayout::DepthReadOnlyOptimal);
+                scene.register_sampled_image(&vsm_pool, ImageLayout::ShaderReadOnlyOptimal);
+            let vsm_pool_u = scene.register_storage_image(&vsm_pool);
+            let shadow_map_far_s =
+                scene.register_sampled_image(&shadow_map_far, ImageLayout::DepthReadOnlyOptimal);
 
             Ok(Self {
                 depth_buf,

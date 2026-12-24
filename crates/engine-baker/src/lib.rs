@@ -4,11 +4,10 @@
 use anyhow::{Context, Result};
 use engine_assets::{
     AssetRegistry, MaterialAsset, MeshAsset, TextureAsset, TextureUsage, bake_texture,
-    compute_paged_dag_hash, is_dag_eligible_mesh, is_voxel_dag_mesh,
-    load_or_bake_paged_dag_metadata, unpack_group_count_and_page,
+    cluster_templates::ClusterTemplate, compute_paged_dag_hash, is_dag_eligible_mesh,
+    is_voxel_dag_mesh, load_or_bake_paged_dag_metadata, unpack_group_count_and_page,
 };
 use engine_jobs::{JobPriority, WorkerPool};
-use engine_render_core::cluster_templates::ClusterTemplate;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

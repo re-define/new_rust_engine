@@ -146,23 +146,7 @@ impl AccelerationBuild {
     }
 }
 
-/// Device-independent cluster layout consumed by the GPU template compiler.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct ClusterRange {
-    pub first_index: u32,
-    pub first_vertex: u32,
-    pub triangles: u32,
-    pub vertices: u32,
-}
-
-#[derive(Default)]
-pub struct GeometryInput {
-    pub positions: Vec<[f32; 3]>,
-    pub indices: Vec<u8>,
-    pub clusters: Vec<ClusterRange>,
-    pub mesh_counts: Vec<u32>,
-}
+pub use engine_core::{ClusterRange, GeometryInput};
 
 /// Retained for as long as any TLAS references these clusters.
 pub struct ResidentClusters {

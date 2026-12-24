@@ -2,7 +2,7 @@
 //! resource-dependent GPU systems for the RHI.
 
 pub mod blackboard;
-pub mod cluster_templates;
+pub use engine_assets::cluster_templates;
 mod config;
 mod context;
 mod exposure;
@@ -38,7 +38,7 @@ pub use config::{
 };
 pub use context::{LightingDemand, RenderContext, RenderRequests, RenderSystem, WorldGridDemand};
 pub use engine_core::system_graph::SystemSpec;
-pub use engine_rhi_vulkan::GpuBuffer;
+pub use engine_rhi_vulkan::{GpuBuffer, GpuImage, MemoryClass};
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
 pub use gpu_scene::{
     AllocatedTransient, CullViewFrustum, CullWorkItem, FrameRenderTargets, GpuMeshBuffers,
