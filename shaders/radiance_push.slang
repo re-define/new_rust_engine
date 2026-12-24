@@ -16,7 +16,6 @@ uint* rcQueue() {return rcDemand()+RC_COUNT;}
 uint* rcBrdf(uint job) {return rcQueue()+RC_MAX_UPDATES+job*RC_PDF_WORDS;}
 uint* rcTiles() {return (uint*)pc.tiles;}
 RcRay* rcRaw(uint job) {return (RcRay*)pc.scratch+job*RC_RAYS;}
-RcRay* rcFiltered(uint job) {return rcRaw(RC_MAX_UPDATES+job);}
 
 // Four bits in the top byte of a scheduled job describe the resolution of each
 // parent tile. The sign bit before tile generation requests full rate.

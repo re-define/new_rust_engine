@@ -1,7 +1,7 @@
 # 渲染管线全景架构（Rendering Pipeline Panorama）
 
 > **覆盖层级**：Layer 1 [`engine-rhi`](./modules/engine-rhi.md) $\to$ Layer 2 [`engine-rhi-vulkan`](./modules/engine-rhi-vulkan.md) $\to$ Layer 3 [`engine-render-core`](./modules/engine-render-core.md) $\to$ Layer 4 全部 8 个 `render-*` 特性渲染包  
-> **关联专题**：[系统图与 RDG 编译器](./system-graphs.md) · [GPU 显存与瞬态别名](./gpu-memory.md) · [几何 / 材质 / 纹理管线](./geometry-material-texture.md) · [连续 LOD（CLOD）](./clod.md) · [NDAG 裁剪与光栅化](./ndag-culling.md) · [统一遍历状态机](./traversal.md) · [场景基准](./scenes.md)
+> **关联专题**：[**全 GPU Pass 算法与数学手册**](./gpu-passes-algorithms.md) · [系统图与 RDG 编译器](./system-graphs.md) · [GPU 显存与瞬态别名](./gpu-memory.md) · [几何 / 材质 / 纹理管线](./geometry-material-texture.md) · [连续 LOD（CLOD）](./clod.md) · [NDAG 裁剪与光栅化](./ndag-culling.md) · [统一遍历状态机](./traversal.md) · [场景基准](./scenes.md)
 
 `NewRustEngine` 采用以 **64 位可见性缓冲（Visibility Buffer 64）**、**统一三角 + SGGX 稀疏体素虚拟几何（NDAG v12）**、**声明式四阶段自动编译 RDG（`GpuSystemGraph`）** 与 **硬件内联光线追踪（NV CLAS / 跨厂商 KHR BLAS）** 为核心的现代 GPU-Driven 延迟渲染架构。全管线由 `engine-runtime` 在 [`crates/engine-runtime/src/render_systems.rs`](../crates/engine-runtime/src/render_systems.rs) 的 `default_render_systems()` 中按纯数据契约装配，全部 8 个 `render-*` 特性包之间严格**零直接依赖**，其中 6 个包在生产依赖中**零直连 Vulkan / `ash`**。
 
@@ -19,7 +19,7 @@
 | **Layer 4.3: 主方向光阴影** | [`render-shadow`](./modules/render-shadow.md) | 运行时互斥双路径：硬件 Inline RayQuery 主阴影（零 VSM 显存、精确锥形足迹 Alpha-Cutout）vs 5 级相机中心 VSM Clipmap + 远景级联（绝对光空间滚动复用、6×3 SMRT + 12-tap PCF + 4 步接触阴影） | [`crates/render-shadow/src/schedule.rs`](../crates/render-shadow/src/schedule.rs)、[`vsm_state.rs`](../crates/render-shadow/src/vsm_state.rs)、[`shaders/shadow_mask.slang`](../shaders/shadow_mask.slang) |
 | **Layer 4.4: 全场景物理光照** | [`render-lighting`](./modules/render-lighting.md) | 物理大气 LUT + L2 SH + 分帧 GGX IBL、半分辨率 HZB GTAO、16×10×24 视锥光簇、MegaLights 随机局部光（RIS + 时间导向 + 屏幕预追踪 + 解调滤波）、24 级世界哈希辐射度缓存 `WorldCache` + `Gi12` / `RadianceCache` 或 6 级 `IrradianceField` | [`crates/render-lighting/src/schedule.rs`](../crates/render-lighting/src/schedule.rs)、[`direct.rs`](../crates/render-lighting/src/direct.rs)、[`cache.rs`](../crates/render-lighting/src/cache.rs)、[`gi.rs`](../crates/render-lighting/src/gi.rs) |
 | **Layer 4.5: 模块化时空降噪** | [`render-denoise`](./modules/render-denoise.md) | 三缝合点热切换降噪：`TemporalShadow`（切平面验证 + 4 邻域方差裁剪）、`RelaxAtrous`（步长 2 间接漫反射 À-Trous 滤波与光照合成）、`TemporalReflections`（3×3 波瓣重构 + 虚像视差重投影 + 3D 终点校验） | [`crates/render-denoise/src/schedule.rs`](../crates/render-denoise/src/schedule.rs)、[`lib.rs`](../crates/render-denoise/src/lib.rs)、[`temporal.rs`](../crates/render-denoise/src/temporal.rs) |
-| **Layer 4.6: 光学效应与介质** | [`render-effects`](./modules/render-effects.md) | 160×90×64 Froxel 物理体积雾、4 切片周期平流云、混合反射（SSR + RT + 远场缓存 + 可选 ReSTIR）、物理电介质折射透射（Snell/Fresnel/Beer-Lambert/TIR）、大气合成与 $13^3$ PCG 顺序无关粒子 | [`crates/render-effects/src/schedule.rs`](../crates/render-effects/src/schedule.rs)、[`reflections.rs`](../crates/render-effects/src/reflections.rs)、[`transmission.rs`](../crates/render-effects/src/transmission.rs) |
+| **Layer 4.6: 光学效应与介质** | [`render-effects`](./modules/render-effects.md) | 4 切片周期平流云、Wavefront 混合反射（SSR + RT + 远场缓存 + 可选 ReSTIR）、物理电介质折射透射（Snell/Fresnel/Beer-Lambert/TIR）、大气合成与 $13^3$ PCG 顺序无关粒子 | [`crates/render-effects/src/schedule.rs`](../crates/render-effects/src/schedule.rs)、[`reflections.rs`](../crates/render-effects/src/reflections.rs)、[`transmission.rs`](../crates/render-effects/src/transmission.rs) |
 | **Layer 4.7: 重建与后处理** | [`render-post`](./modules/render-post.md) | 外部超分引导导出 `ReconstructionGuides`、感知 GCS 空间 Catmull-Rom TAA / 外部 `ExternalDispatch` 适配、64 桶 24 EV 自动曝光、6 级 Dual-Kawase/Jimenez 辉光金字塔、Post-TAA CAS 锐化 + ACES Filmic + sRGB 输出 | [`crates/render-post/src/lib.rs`](../crates/render-post/src/lib.rs)、[`reconstruct.rs`](../crates/render-post/src/reconstruct.rs)、[`shaders/post_taa_aces.slang`](../shaders/post_taa_aces.slang) |
 | **Layer 4.8: 可选神经重建** | [`render-ngx`](./modules/render-ngx.md) | 可选 Win64 MSVC NVIDIA NGX C++17 桥接（`--features dlss`）：DLAA / DLSS-SR / DLSS-RR（32 相位 Halton、Preset E），三级自动原生回退（无 SDK $\to$ 启动失败 $\to$ 帧内 `SpatialResolve` 零黑帧回退） | [`crates/render-ngx/src/lib.rs`](../crates/render-ngx/src/lib.rs)、[`native.rs`](../crates/render-ngx/src/native.rs)、[`bridge.cpp`](../crates/render-ngx/src/bridge.cpp) |
 
@@ -69,14 +69,12 @@ flowchart TD
         Direct --> WC --> GI --> Atrous
     end
 
-    subgraph Effects["4. 体积介质、光学反射与透射 (render-effects & render-denoise)"]
-        Fog["VolumetricFog (160x90x64 Froxel 注入 -> Beer-Lambert 64片积分)"]
+    subgraph Effects["4. 光学反射、透射与大气合成 (render-effects & render-denoise)"]
         Refl["ReflectionTrace (SSR + RT + 远场缓存 + 可选 ReSTIR) -> TemporalReflections (虚像视差重投影)"]
         Surf["ReflectionComposite -> Transmission (Snell/Fresnel/Beer-Lambert/TIR)"]
-        Guides["ReconstructionGuides (导出深度/反向运动/6路 RR 引导 — 位于 GBuffer 别名覆写前)"]
-        Atmo["Atmosphere (SkyView + 3D空中透视 + Froxel雾) -> PCG WorldScatter & Order-Independent Particles -> HdrColor"]
+        Guides["ReconstructionGuides (AsyncCompute 导出深度/反向运动/瘦身 6 路 RR 引导)"]
+        Atmo["AtmosphereComposite (SkyView + 3D 空中透视) -> PCG WorldScatter & Order-Independent Particles -> HdrColor"]
         Refl --> Surf --> Guides --> Atmo
-        Fog --> Atmo
     end
 
     subgraph Post["5. 重建、自动曝光与显示输出 (render-post & render-ngx)"]
@@ -101,7 +99,6 @@ flowchart TD
     TShad --> Direct
     Env --> Direct
     WGrid --> WC
-    Atrous --> Fog
     Atrous --> Refl
     Atmo --> Rec
     Guides --> Rec
@@ -173,17 +170,17 @@ $$
    - **屏幕自适应探针 `Gi12` + 4 级 $48^3$ `RadianceCache`**：$16\times 16$ 均匀+边缘自适应探针，64 射线预算经 BRDF×历史/远场联合重要性分裂聚焦亮口，远场采用参考球面视差重投影与立体角雅可比修正 $J = t^2 / \max(R h, 10^{-6})$；
    - **可选 6 级 $64^3$ `IrradianceField`**：支持防穿墙重定位与单边切比雪夫防漏光可见性 $V(d) = \max\bigl(0.05, (\frac{\sigma^2}{\sigma^2 + (d-\mu)^2})^3\bigr)$。
 
-### 3.5 模块化降噪、体积介质、混合反射/透射与后处理重建
+### 3.5 模块化降噪、混合反射/透射与后处理重建
 
 1. **三缝合点时空降噪（`render-denoise`）**：所有时间历史以抖动补偿坐标与切平面深度容差验真；`TemporalShadow` 做 4 邻域方差裁剪与 4/10 帧速度自适应累积；`RelaxAtrous` 仅对解调间接漫反射执行步长 2 的 $3\times 3$ 法线/距离 À-Trous 滤波后乘回反照率；`TemporalReflections` 结合 3×3 投影波瓣预重构与虚像视差重投影 $\mathbf{p}_{\text{virt}} = \mathbf{h}_{\text{old}} - 2\mathbf{n}\bigl((\mathbf{h}_{\text{old}} - \mathbf{p}_{\text{recv,prev}})\cdot\mathbf{n}\bigr)$ 及 3D 终点校验。
-2. **体积雾、云层、混合反射与电介质透射（`render-effects`）**：
-   - `160×90×64` 指数深度 Froxel 体积雾注入两层高度雾 + 3D 噪声低谷薄雾带 + VSM/RT 太阳与簇局部光 Henyey-Greenstein 散射，前到后精确 Beer-Lambert 积分；
-   - 混合反射结合二次步进 SSR + 5 步二分 + 硬件 RT + `DirectionalCache`/`WorldCache` + 可选截断 GGX ReSTIR 重采样，按置信度替换 `SkySpecular`；
-   - 电介质透射严格求解非偏振 Snell/Fresnel、全内反射（TIR）与 Beer-Lambert 体内吸收 $\exp(-\boldsymbol{\sigma}_{\text{abs}} d)$。
+2. **混合反射、电介质透射与大气合成（`render-effects`）**：
+   - Wavefront 混合反射结合可选截断 GGX ReSTIR、硬件 RT + `DirectionalCache`/`WorldCache` 与单射线 RIS 离屏着色，按置信度就地替换 `SkySpecular`；
+   - 电介质透射严格求解非偏振 Snell/Fresnel、全内反射（TIR）与 Beer-Lambert 体内吸收 $\exp(-\boldsymbol{\sigma}_{\text{abs}} d)$；
+   - `AtmosphereComposite` 合成物理天空与 3D 空中透视 LUT，随后叠加 $13^3$ PCG 顺序无关粒子。
 3. **自动曝光、TAA / DLSS、Bloom 与 ACES（`render-post` & `render-ngx`）**：
    - 64 桶 24 EV（$\log_2 Y \in [-12, +12]$）半分辨率对数直方图，剔除最暗 10% / 最亮 5%，按暗慢明快非对称速率（$1.8 / 2.6\text{ s}^{-1}$）指数平滑 $\text{EV}(t)$；
    - 原生 TAA 在感知压缩空间 $\mathbf{g}(\mathbf{c}) = \mathbf{c}/(\mathbf{c} + 0.17)$ 执行 3×3 抖动相位高斯重构、5-tap Catmull-Rom 历史采样、自适应方差裁剪与 `fp16` Alpha 静止细线保护；启用 `render-ngx` 时经由 `ExternalDispatch` 委托 DLAA / DLSS-SR / DLSS-RR（32 相位 Halton），评估失败即时切换 `SpatialResolve` 零黑帧回退；
-   - 6 级 `BloomPyramid`（Mip 0 13-tap Karis 软膝抗萤火虫 + Mip 1..5 Jimenez 降采样 + 9-tap Dual-Kawase 帐篷升采样）叠加 Post-TAA CAS 锐化与 Narkowicz ACES Filmic 曲线输出 `bb.ldr_output`。
+   - 6 级 `B10G11R11Ufloat` `BloomPyramid`（Mip 0 13-tap Karis 软膝抗萤火虫 + Mip 1..5 Jimenez 降采样 + 9-tap Dual-Kawase 帐篷升采样）叠加 Post-TAA CAS 锐化与 Narkowicz ACES Filmic 曲线输出 `bb.ldr_output`。
 
 ---
 
@@ -200,12 +197,12 @@ $$
 
 ## 5. RTX 5070 真机实测基线与验证命令
 
-在 **NVIDIA GeForce RTX 5070（1280×720、`--validate-resources` 零回读 240 帧基准）** 下，全功能渲染管线实测指标如下：
+在 **NVIDIA GeForce RTX 5070（1280×720、`--gpu-overlap --validate-resources` 60 帧稳态基准，Wave 1–4 优化后）** 下，全功能渲染管线实测指标如下（各 Pass 详细耗时与公式见 [全 GPU Pass 算法与数学手册](./gpu-passes-algorithms.md)）：
 
-| 场景 | 平均帧率 | 平均帧耗时 | Sync2 屏障折叠 (`in -> sub`) | 瞬态显存别名节省 | 资源/屏障审计 |
+| 场景 | 整帧吞吐 | Graphics / AsyncCompute GPU 耗时 | Sync2 屏障折叠 (`in -> sub`) | 瞬态显存别名节省 | 资源/屏障审计 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Afterlight（Port Meridian）** | **92.2 FPS** | **10.84 ms** | `386 -> 195`（**-49.5%**） | **42.09 MiB** | `faults: 0` |
-| **Kovir（Valdrest Fjord）** | **126.5 FPS** | **7.90 ms** | `345 -> 181`（**-47.5%**） | **42.09 MiB** | `faults: 0` |
+| **Afterlight（Port Meridian，原生 720p）** | **110.3 FPS** (`9.07 ms`) | **`6.320 ms` / `1.462 ms`** | `308 -> 163`（**-47.1%**） | **138.94 MiB** | `faults: 0` |
+| **Kovir（Valdrest Fjord，DLSS-RR Quality）** | **228.7 FPS** (`4.37 ms`) | **`3.439 ms` / `0.914 ms`** *(不含 DLSS-RR `2.306 ms`)* | `297 -> 167`（**-43.8%**） | **62.77 MiB** | `faults: 0` |
 
 ```powershell
 # 编译检查全部渲染层 crate（含 Slang -> SPIR-V 着色器编译）

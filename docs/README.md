@@ -43,7 +43,7 @@
 - **动画与 UAF 运行时**：[动画基础](./animation-basics.md) · [动画批量求值](./animation-runtime.md) · [UAF 图编译与运行时](./uaf.md) · [动画与物理因果同步](./animation-physics-sync.md) · [虚幻动画蓝图与 UAF 对照](./unreal-animation.md)
 
 ### 渲染、几何、光照与显存
-- **几何、材质与渲染管线**：[渲染全景与光追场景](./rendering.md) · [CLOD 算法与 Nanite 对照](./clod.md) · [NDAG 遍历与阴影视图](./ndag-culling.md) · [几何、材质与贴图专题](./geometry-material-texture.md) · [GPU 内存分配与瞬态别名](./gpu-memory.md)
+- **几何、材质与渲染管线**：[渲染全景与光追场景](./rendering.md) · [**全 GPU Pass 算法、数学原理与性能手册**](./gpu-passes-algorithms.md) · [CLOD 算法与 Nanite 对照](./clod.md) · [NDAG 遍历与阴影视图](./ndag-culling.md) · [几何、材质与贴图专题](./geometry-material-texture.md) · [GPU 内存分配与瞬态别名](./gpu-memory.md)
 - **光照与辐射输运文档集（`docs/lighting/`）**：[导读](./lighting/README.md) · [光路与辐射传输](./lighting/transport.md) · [表面解析](./lighting/surface.md) · [物理天空与大气](./lighting/sky.md) · [主阴影与局部阴影](./lighting/shadows.md) · [直接光与 MegaLights](./lighting/direct.md) · [直接光解调滤波](./lighting/direct-filter.md) · [随机采样与复用](./lighting/sampling.md) · [世界空间辐射度缓存](./lighting/world-cache.md) · [屏幕探针与采集](./lighting/gather.md) · [探针体设计](./lighting/probes.md) · [方向性辐射度缓存](./lighting/radiance-cache.md) · [二次命中着色](./lighting/hit-lighting.md) · [镜面反射](./lighting/reflection.md) · [电介质透射](./lighting/transmission.md) · [时域重建与历史](./lighting/reconstruction.md) · [色调映射与输出](./lighting/output.md) · [帧流程](./lighting/frame.md) · [光照 Pass 清单](./lighting/passes.md) · [验证与排查](./lighting/validation.md) · [与 Lumen / MegaLights 对照](./lighting/comparison.md) · [虚幻源码对照索引](./lighting/sources.md)
 
 ### UE 5.10 / 6.0 源码全景审计与路线图
