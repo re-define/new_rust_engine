@@ -10,6 +10,10 @@ use engine_world::{LightKind, World};
 use glam::{DVec3, Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 
+// Single-source-of-truth compile-time size_of! + offset_of! verification against
+// engine-shader-build/src/structs.rs (the exact same schema that emits engine_structs.slang).
+include!(concat!(env!("OUT_DIR"), "/engine_struct_checks.rs"));
+
 /// 40-byte persistent Mesh Table Entry (`GpuMeshTableEntry` in `shaders/common.slang`).
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]

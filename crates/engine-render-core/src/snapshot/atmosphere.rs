@@ -37,10 +37,10 @@ impl Default for GpuAtmosphereParams {
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub(crate) struct AtmosphereFrame {
-    params: GpuAtmosphereParams,
-    origin: [f32; 2],
-    slot: u32,
-    key: u32,
+    pub(crate) params: GpuAtmosphereParams,
+    pub(crate) origin: [f32; 2],
+    pub(crate) slot: u32,
+    pub(crate) key: u32,
 }
 const _: () = assert!(std::mem::size_of::<AtmosphereFrame>() == 96);
 

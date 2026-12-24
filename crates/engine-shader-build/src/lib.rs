@@ -13,6 +13,9 @@ use std::process::Command;
 #[path = "../../engine-render-core/src/layout.rs"]
 #[allow(dead_code)]
 mod layout;
+mod structs;
+
+pub use structs::write_engine_structs;
 
 /// Descriptor for one Slang shader entry point compiled into SPIR-V.
 #[derive(Clone, Debug)]
@@ -341,6 +344,7 @@ pub fn compile_crate_shaders(targets: &[ShaderTarget]) {
     println!("cargo:rerun-if-env-changed=SLANGC");
 
     write_engine_layout(&out_dir);
+    structs::write_engine_structs(&out_dir);
 
     let mut outputs = HashSet::new();
     let mut symbols = HashSet::new();

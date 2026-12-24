@@ -1,4 +1,5 @@
 #include "engine_layout.slang"
+#include "engine_structs.slang"
 
 static const uint LG_TOTAL_CLUSTERS = LG_DIM_X * LG_DIM_Y * LG_DIM_Z;
 static const uint LG_GLOBAL_OFFSET = LG_TOTAL_CLUSTERS * LG_STRIDE;
@@ -35,100 +36,11 @@ uint lightGridOffset(float2 uv, float view_z) {
 [[vk::binding(1, 0)]] RWTexture2D<float4> gStorageImages[];
 [[vk::binding(2, 0)]] SamplerState gSamplers[];
 
-// Slim 24-byte static vertex (`80 B -> 24 B`, 70% VRAM & bandwidth reduction!)
-// Skinning attributes (`joints_u8x4`, `weights_u8x4`) live in an optional 8B `GpuSkinVertex` side-stream!
-struct VertexData {
-    float3 pos;        // 12 B
-    uint   oct_normal; // 4 B (`snorm16x2` octahedral encoded unit normal -> 0.003 deg precision!)
-    float2 uv;         // 8 B (full f32 UV for zero shimmer on 4K/tiled terrain)
-};
-
-// Optional 8-byte skinning side-stream allocated ONLY for skinned meshes (`mesh.skin_verts_bda != 0`)!
-struct GpuSkinVertex {
-    uint joints_u8x4;  // 4 × u8 bone indices (`0..255`)
-    uint weights_u8x4; // 4 × u8 normalized weights (sum == 255)
-};
-
-// 40-byte persistent Mesh Table Entry (`mesh_table_buf[4096]` in GpuOnly VRAM)
-struct GpuMeshTableEntry {
-    uint64_t vertex_bda;
-    uint64_t skin_verts_bda;    // 0 if static / unskinned
-    uint64_t index_bda;
-    uint64_t cluster_asset_bda; // 0 if traditional VS/FS mesh
-    uint     mesh_flags;        // bit 0: MESH_FLAG_INDEX_U16
-    uint     index_count;
-};
-
-// 48-byte dynamic-only previous-frame affine transform (`prev_models_buf`, allocated ONLY for moving entities!)
-struct GpuPrevModel {
-    float4 row0;
-    float4 row1;
-    float4 row2;
-};
-
-struct GpuCamera {
-    float4x4 view;
-    float4x4 proj;
-    float4x4 view_proj;
-    float4x4 inv_view_proj;
-    float4x4 prev_view_proj;
-    float4 shadow_direction_radius; // xyz toward the primary light, w tangent of its angular radius
-    float4x4 shadow_view_proj_far;
-    float4 frustum_planes[6];  // 5 Reverse-Z main camera frustum planes (L,R,B,T,Near) + pad
-    float4 camera_world_pos;   // xyz: world pos, w: time_s
-    float4 sun_dir_and_hour;   // xyz: toward sky, w: hour (0..24)
-    float4 moon_dir_and_wind;  // xyz: toward sky, w: wind_strength
-    float4 camera_response;    // display EV, metering key, automatic EV range, reserved
-    uint4 screen_and_counts;   // x: width, y: height, z: light_count, w: frame_index
-    float4 jitter_and_flags;   // xy: jitter_ndc, z: taa_blend, w: denoise_mode
-    float4 scene_origin_delta;    // xyz: (camera_world_pos - persistent_scene_origin), w: max_bvh_depth
-    float4 shadow_cascade_params; // x: near_half_m, y: far_half_m, z: near_err_m, w: far_err_m
-    uint64_t mesh_table_bda;          // Persistent `GpuMeshTableEntry[4096]`
-    uint64_t prev_models_bda;         // Dynamic-only `GpuPrevModel[]`
-    uint64_t svt_page_table_bda;      // Real collision-free mip-pyramid SVT Page Table (`u32[65536]`)
-    uint primary_shadow_light_idx;    // Explicit `lights[]` index for primary shadow caster (`0xFFFFFFFF` = none)
-    uint camera_flags;                // Camera control bits (`CAMERA_FLAG_*`)
-    uint64_t geom_root_table_bda;     // per-frame array of pinned page bank bases
-    uint64_t geom_stream_pool_bda;    // P2 `GpuOnly` 128 KiB on-demand Streaming Geometry Page Pool
-    uint feedback_mask;
-    uint shadow_streaming;
-    uint64_t geom_feedback_bda; // header followed by (request key, maximum priority) pairs
-    uint64_t geom_page_used_bits_bda; // `uint[GEOM_MAX_STREAM_PAGES / 32]` resident streaming page LRU keep-alive bitmask
-    uint64_t assembly_transforms_bda;
-    uint64_t cull_materials_bda;
-    uint expansion_groups;
-    uint culling_flags;
-    float4 cull_limits; // LOD error, software triangle and brick bounds in pixels
-    uint64_t surface_bda, vis_frame_bda;
-    uint64_t world_lights,world_light_grid;
-    int3 cacheAnchor;
-    uint skyRevision;
-    float3 cacheFraction;
-    uint surfaceEpoch;
-    uint64_t primaryLights,skySh;
-    float4 previousEye;
-    float2 previousJitter;
-    uint64_t atmosphere;
-};
-
-// 96-byte atmosphere frame (`GpuAtmosphereParams`).
-struct GpuAtmosphereParams {
-    float4 aerial_and_airglow;    // rgb: night horizon airglow tint, w: 3D aerial perspective weight (0..1)
-    float4 horizon_haze;          // xy: optical range in metres, z: extra range aloft, w: airglow
-    float4 cloud_layer;           // base height, layer thickness (m), coverage, vertical optical depth
-    float4 cloud_wind;            // velocity XZ, world period (m), single scattering albedo
-    float4 atmosphere_globals;    // x: ground_altitude_km, yzw: reserved
-    float2 cloud_origin;          // advected, reduced in double precision
-    uint cloud_slot;
-    uint key_light;
-};
-
-struct GpuLight {
-    float4 pos_and_range;      // xyz: camera-relative pos, w: range
-    float4 dir_and_type;       // xyz: normalized aim dir, w: encoded type (0..6)
-    float4 color_and_power;    // rgb: linear color, w: intensity
-    float4 shape_params;       // x: radius/width, y: height/cos_inner, z: cos_outer/sky_frac, w: flags (bit 0 two_sided/cookie, bit 1 casts shadows)
-};
+// Core CPU<->GPU ABI structs (VertexData, GpuSkinVertex, GpuMeshTableEntry, GpuPrevModel,
+// GpuCamera, GpuAtmosphereParams, GpuLight, GpuMaterial, GpuAssemblyPart, GpuDrawInstance,
+// GpuInstancePatch, GpuWorldSurfaceParams, GpuVisFrameDesc, GpuVsmFrame, and NDAG structs)
+// are generated from one authoritative schema in `engine-shader-build/src/structs.rs` into
+// `engine_structs.slang` and verified field-for-field at Rust compile time via `offset_of!`.
 
 // The light grid, proposal, direct BRDF and volume must agree on support.
 uint lightKey(GpuLight l) {
@@ -186,69 +98,7 @@ static const uint MAT_FLAG_UV_LUT           = 1u << 4;
 static const uint MAT_FLAG_COVERAGE_PAIR    = 1u << 5;
 static const uint MAT_FLAG_BASE_SCALE       = 1u << 6;
 
-// 208-byte scene-agnostic GPU Material record matching `GpuMaterial` in `snapshot.rs`.
-struct GpuMaterial {
-    float4 base_color;         // rgba
-    float4 pbr_params;         // x: metallic, y: roughness, z: alpha_cutoff, w: shading_model
-    float4 emissive_and_coat;  // rgb: direct linear HDR emissive radiance, w: top-coat strength scale
-    uint4 tex_slots;           // x: albedo, y: uv_lut, z: normal_gl, w: orm (R=AO, G=Rough, B=Met)
-    uint4 extra_slots;         // x: detail_a, y: detail_b, z: detail_c, w: MAT_FLAG_* bitmask
-    float4 custom_vec0;        // Foliage(VERTEX_PALETTE): rgb=secondary_color, w=tip_blend | Water: rgb=foam_color, w=foam_strength
-    float4 custom_vec1;        // Foliage(VERTEX_PALETTE): rgb=tip_color, w=variation       | Water: x=wave_speed, y=world_wave_amp, z=uv_flow_speed, w=uv_disp_amp
-    float4 displacement; // xy bounds, zw low/high 16-bit voxel material tag
-    float4 coat; // weight, perceptual roughness, anisotropy, IOR
-    float4 medium; // transmission, thickness (m), subsurface wrap, thin
-    float3 absorption; // extinction per metre
-    uint revision; // changes on slot reuse, parameter and texture replacement
-    float4 parameter;
-    uint64_t program;
-    uint texture_mask, visibility_offset;
-};
-
-// 80-byte persistent `GpuOnly` Nanite Assembly Part transform record (`AssemblyTransforms` SSBO),
-// shared ONCE per unique `NaniteAssemblyAsset` across all GPU instances referencing it!
-struct GpuAssemblyPart {
-    float4 local_row0;
-    float4 local_row1;
-    float4 local_row2;
-    uint   part_mesh_idx;
-    uint   part_material_idx;
-    uint   parent_bone_idx;    // `0xFFFFFFFF` = rigid, or `0..skin_count-1` for dual-frame skeletal socket
-    uint   tint_packed;        // `unorm8x4` per-placement tint (multiplied with parent `instTint`)
-    float4 part_bounds_sphere; // part-local bounding sphere (xyz center, w radius)
-};
-
 static const uint ASSEMBLY_PART_NONE = 0xFFFFFFFFu;
-
-// 112-byte persistent `GpuOnly` GPUScene Instance with native zero-flattening Nanite Assembly slice!
-// Updated sparsely via `gpu_scene_scatter.slang`!
-struct GpuDrawInstance {
-    float4 model_row0;       // xyz + tx relative to LWC `scene_origin`
-    float4 model_row1;       // xyz + ty relative to LWC `scene_origin`
-    float4 model_row2;       // xyz + tz relative to LWC `scene_origin`
-    float4 bounds_sphere;    // xyz relative to LWC `scene_origin`, w: world bounding radius
-    uint   tint_packed;      // unorm8x4 linear RGBA tint
-    uint   mesh_idx;         // index into `cam.mesh_table_bda`
-    uint   material_idx;     // index into persistent `material_table_buf`
-    uint   prev_model_idx;   // index into `cam.prev_models_bda` (`0xFFFFFFFF` = static!)
-    uint   skin_offset;      // Current-frame bone base in `skins_buf` (`0xFFFFFFFF` = unskinned)
-    uint   prev_skin_offset; // Previous-frame bone base in `skins_buf`
-    uint   flags_and_skin;   // bits 0..15: flags, 16..23: skin_count, 24..31: HLOD coverage
-    uint   draw_group;       // stable mesh variant and shadow policy key
-    uint   assembly_transform_offset; // Start index in persistent `AssemblyTransforms` SSBO
-    uint   assembly_transform_count;  // Number of `GpuAssemblyPart` records (`0` = regular mesh!)
-    uint   motion_key;
-    uint   motion_invalid;
-};
-
-// 128-byte (2 cache lines!) dirty patch record consumed by `gpu_scene_scatter.slang`
-struct GpuInstancePatch {
-    uint dst_slot;
-    uint _p0;
-    uint _p1;
-    uint _p2;
-    GpuDrawInstance inst;
-};
 
 // One unjittered pixel rank for both sides of a static HLOD boundary.
 // Integer arithmetic gives exactly complementary decisions across indexed,
@@ -544,19 +394,6 @@ void unpackNormalAndSggx(uint packed, out float3 out_nrm, out float out_ndf_alph
     out_ndf_alpha = clamp(float((packed >> 24u) & 0xFFu) / 255.0, 0.01, 0.99);
 }
 
-/// 128-byte scene-agnostic per-frame World Surface Parameter Collection (`GpuWorldSurfaceParams`).
-/// Double-buffered per frame-in-flight slot (zero Frame N-1 race!).
-struct GpuWorldSurfaceParams {
-    float4 triplanar_scales;     // x: base, y: ground, z: coat, w: strata
-    float4 coat_altitude;        // x: coat_alt_min, y: coat_alt_max, z: coat_coverage, w: base_normal_strength
-    float4 coat_tint_rough;      // rgb: coat_tint, w: coat_roughness
-    float4 strata_tint_strength; // rgb: strata_tint, w: strata_strength
-    float4 strata_mask_params;   // x: alt_min, y: alt_max, z: slope_min, w: slope_max
-    float4 ground_mask_params;   // x: alt_fade_start, y: alt_fade_end, z: slope_min, w: slope_max
-    float4 ground_tint_prop_alt; // rgb: ground_tint, w: prop_coat_alt_min
-    float4 weather_and_globals;  // x: global_wetness, y: prop_coat_alt_max, z: svt_mip_bias, w: delta_time_s
-};
-
 // =============================================================================
 // Slim 16 B/px Deferred GBuffer Packing (Octahedral Normal + SGGX Alpha + Vis64 WorldPos)
 // Saves 24 B/px (60% VRAM & bandwidth vs 40 B/px) by eliminating GBuf_WorldPos & Visibility_RG32UI!
@@ -673,35 +510,6 @@ bool reconstructWorldPosFromVis64(
     return true;
 }
 
-/// Frame-local address table for surface reconstruction and depth tracing.
-struct GpuVisFrameDesc {
-    uint64_t camera_bda;
-    uint64_t vis64_bda;
-    uint64_t instances_bda;
-    uint64_t materials_bda;
-    uint64_t skin_mats_bda;
-    uint64_t vt_table_bda;
-    uint64_t feedback_bda;
-    uint64_t vis_tri_p1_bda;
-    uint64_t vis_tri_p2_bda;
-    uint64_t vis_brick_p1_bda;
-    uint64_t vis_brick_p2_bda;
-    uint64_t soft_brick_p1_bda;
-    uint64_t soft_brick_p2_bda;
-    uint64_t trad_vis_p1_bda;
-    uint64_t trad_vis_p2_bda;
-    uint64_t mat_pixel_list_bda;       // Compacted per-pixel coordinate list (`uint[W*H]`)!
-    uint64_t mat_bin_meta_bda;         // `GpuShadingBinMeta[MATERIAL_BIN_COUNT]` (pixel_count, range_start, scatter_cursor)
-    uint64_t mat_args_bda;             // `VkDispatchIndirectCommand[MATERIAL_BIN_COUNT]` (`ceil(pixel_count / 64), 1, 1`)
-    uint64_t cluster_args_bda;
-    uint64_t shading_mask_bda;         // Packed 4-bit/pixel 8×8-tile ShadingMask (`8 uints / tile = 0.5 B/px`)!
-    uint64_t world_surface_bda;        // Double-buffered `GpuWorldSurfaceParams` (128B global surface uniforms)
-    uint64_t svt_feedback_bda;
-    uint64_t soft_tri_p1_bda;          // Compute SW micro-triangle cluster jobs (Pass 1)
-    uint64_t soft_tri_p2_bda;          // Compute SW micro-triangle cluster jobs (Pass 2)
-    uint64_t nearest_depth_bda; // Reverse-Z closest pyramid, half resolution through 1x1
-};
-
 // =============================================================================
 // Official UE 5.7+ Paged Unified Tri+Voxel Cluster DAG (`NDAG`) + 8-Way Spatial BVH ABI
 // =============================================================================
@@ -739,105 +547,6 @@ static const uint SHADOW_BRICKS_PER_JOB = 16u;
 static const uint MESH_ROW_GROUPS  = DAG_ROW_GROUPS;
 static const uint BVH_FANOUT       = DAG_FANOUT;
 static const uint BVH_NODES_PER_WG = 64u / BVH_FANOUT; // 64 threads / 8 lanes per node
-
-// 80-byte GPU BVH Node with local AABB + 32-bit `bone_mask` for `SkinClusterBounds`
-struct GpuBvhNode {
-    float4 bounds_sphere;
-    float4 lod_sphere;
-    float3 box_center;
-    float max_error;
-    float3 box_extent;
-    uint bone_mask;
-    uint first_child_or_group;
-    uint child_count;
-    uint level;
-    uint frontier;
-};
-
-// 64-byte self-contained physical page header at byte offset 0 of every 64 KiB Root / 128 KiB Streaming Page
-struct GpuGeomPageHeader {
-    uint cluster_count;
-    uint meshlets_off;
-    uint vertices_off;
-    uint skin_verts_off;
-    uint triangles_off;
-    uint bricks_off;
-    uint cells_off;
-    uint bone_inf_off;
-    uint payload_bytes;
-    uint page_flags;
-    uint runtime_asset_id;
-    uint resource_page_idx;
-    uint _pad0;
-    uint _pad1;
-    uint _pad2;
-    uint _pad3;
-};
-
-// Slim 32-byte Paged GPU Cluster Group (`NDAG`) patched atomically by `FFixupChunk`
-struct GpuClusterGroup {
-    float4 bounds_sphere;
-    float geometric_error;
-    float parent_error;
-    uint resident_page_cluster; // `(is_root << 31) | (phys_page_slot << 9) | first_local_cluster` or `PHYS_PAGE_INVALID`
-    uint count_and_page;        // low 16b: cluster_count, high 16b: logical resource_page_idx
-};
-
-// 96-byte Unified Cluster (Triangle Meshlet OR Voxel Brick Cluster!) + `ClusterBoneInfluences`
-struct GpuMeshlet {
-    float4 bounds_sphere;
-    float4 lod_sphere;
-    float3 box_center;
-    float cluster_error;
-    float3 box_extent;
-    float parent_error;
-    uint vertex_offset;        // tri: page-local VertexData offset | voxel: page-local GpuVoxelBrick offset
-    uint vertex_count;         // tri: 1..DAG_MAX_VERTICES         | voxel: brick count (1..16)
-    uint triangle_offset;      // tri: page-local triangles offset  | voxel: page-local base cell offset
-    uint triangle_count;       // tri: 1..DAG_MAX_TRIANGLES        | voxel: occupied cell count
-    uint group_idx;
-    uint flags;                // low 16b: MESHLET_FLAG_*, high 16b: child_resource_page_idx (`0xFFFF` = none)
-    uint bone_influence_offset;// Offset into page-local `bone_influences[]` (`(bone_idx << 8) | weight_u8`)
-    uint bone_influence_count; // 0 = unskinned, 1..12 = influencing bones
-};
-
-// 48-byte Official UE Sparse `4×4×4` Voxel Brick with `ReverseBrickBits` & `Brick.BoneIndex`
-struct GpuVoxelBrick {
-    float4 origin_size;        // xyz: tight local min corner, w: voxel size (m)
-    uint rev_occ_lo;           // Low 32 bits of `occ.reverse_bits()` (`ReverseBrickBits.x`)
-    uint rev_occ_hi;           // High 32 bits of `occ.reverse_bits()` (`ReverseBrickBits.y`)
-    uint bounds_packed;        // lo_xyz (bits 0..5) | hi_xyz (bits 6..11)
-    uint joint_idx;            // Dominant skeletal bone index (`0..11`, exact UE `Brick.BoneIndex`)
-    uint cell_offset;          // Index into page-local `GpuVoxelCell[]`
-    uint cell_count;           // popcount(occ)
-    uint _pad0;
-    uint _pad1;
-};
-
-// 24-byte Voxel Cell with `TSGGX` Normal Distribution (`AvgNormal` + `ndf_alpha`)
-struct GpuVoxelCell {
-    uint material, color_rough, emission, properties;
-    uint packed_normal;        // bits 0..23: snorm8x3 SGGX axis, bits 24..31: unorm8 SGGX `ndf_alpha`
-    uint exposed_mask;         // bits 0..5: exposed6, 6..13: coverage_u8, 14..22: uv.x q9, 23..31: uv.y q9
-};
-
-// 64-byte per-asset Paged Cluster DAG descriptor (`NDAG`): ZERO per-asset cluster/vertex/index VRAM!
-struct GpuClusterAsset {
-    uint64_t bvh_bda;
-    uint64_t groups_bda;
-    uint bvh_node_count;
-    uint group_count;
-    uint meshlet_count;
-    uint bvh_depth;
-    uint voxel_cluster_count;
-    uint root_group_start;
-    uint root_group_count;
-    float root_max_error;
-    uint runtime_asset_id;
-    uint num_root_pages;
-    uint num_streaming_pages;
-    uint flags;
-};
 
 uint64_t geomPageBda(GpuCamera cam, uint packed) {
     uint phys_slot = (packed >> 9u) & 0x3FFFFFu;
@@ -1307,14 +1016,6 @@ uint2 farReceiverTile(float2 uv) {
 }
 static const uint VSM_POOL_CAPACITY = 256u;
 static const uint VSM_POOL_TILES_X = 16u;
-
-struct GpuVsmFrame {
-    float4x4 world_to_sun;
-    int4 levels[VSM_LEVELS];
-    uint4 limits;
-    float4 view_center;
-    float4 cascade_params;
-};
 
 float vsmPageWidth(GpuVsmFrame f, uint l) {
     return asfloat(f.levels[l].z);
