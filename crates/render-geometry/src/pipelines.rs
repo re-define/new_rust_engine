@@ -26,10 +26,14 @@ pub(crate) struct GeometryPipelines {
     pub brick_soft_rast: PipelineHandle,
     pub geometry_vis: PipelineHandle,
     pub geometry_vis_cull: PipelineHandle,
+    pub geometry_vis_opaque: PipelineHandle,
+    pub geometry_vis_opaque_cull: PipelineHandle,
     pub cluster_mesh: PipelineHandle,
     pub cluster_mesh_audit: PipelineHandle,
     pub cluster_opaque: PipelineHandle,
     pub cluster_opaque_audit: PipelineHandle,
+    pub cluster_opaque_twosided: PipelineHandle,
+    pub cluster_opaque_twosided_audit: PipelineHandle,
     pub brick_mesh: PipelineHandle,
 }
 
@@ -61,10 +65,14 @@ impl GeometryPipelines {
             let (
                 geometry_vis,
                 geometry_vis_cull,
+                geometry_vis_opaque,
+                geometry_vis_opaque_cull,
                 cluster_mesh,
                 cluster_mesh_audit,
                 cluster_opaque,
                 cluster_opaque_audit,
+                cluster_opaque_twosided,
+                cluster_opaque_twosided_audit,
                 brick_mesh,
             ) = reg.compile_graphics_batch("render_geometry_raster", |pool| {
                 let geometry_vis = pool
@@ -84,7 +92,24 @@ impl GeometryPipelines {
                         .with_cull_mode(CullMode::Back),
                     )
                     .context("geometry_vis_cull")?;
-                let [cm, cma, co, coa, bm] = if mesh {
+                let geometry_vis_opaque = pool
+                    .raster(
+                        Vertex(shaders::GEOMETRY_VIS_VERT),
+                        Some(shaders::GEOMETRY_VIS_OPAQUE_FRAG),
+                        depth,
+                    )
+                    .context("geometry_vis_opaque")?;
+                let geometry_vis_opaque_cull = pool
+                    .graphics(
+                        &GraphicsPipelineDesc::depth_only(
+                            Vertex(shaders::GEOMETRY_VIS_VERT),
+                            Some(shaders::GEOMETRY_VIS_OPAQUE_FRAG),
+                            depth,
+                        )
+                        .with_cull_mode(CullMode::Back),
+                    )
+                    .context("geometry_vis_opaque_cull")?;
+                let [cm, cma, co, coa, cot, cota, bm] = if mesh {
                     [
                         pool.raster(
                             Mesh(shaders::CLUSTER_MESH_MESH),
@@ -100,7 +125,7 @@ impl GeometryPipelines {
                         .context("cluster_mesh_audit")?,
                         pool.graphics(
                             &GraphicsPipelineDesc::depth_only(
-                                Mesh(shaders::CLUSTER_MESH_MESH),
+                                Mesh(shaders::CLUSTER_OPAQUE_MESH),
                                 Some(shaders::VIS_OPAQUE_FRAG),
                                 depth,
                             )
@@ -109,13 +134,25 @@ impl GeometryPipelines {
                         .context("cluster_opaque")?,
                         pool.graphics(
                             &GraphicsPipelineDesc::depth_only(
-                                Mesh(shaders::CLUSTER_MESH_MESH),
+                                Mesh(shaders::CLUSTER_OPAQUE_MESH),
                                 Some(shaders::VIS_OPAQUE_AUDIT_FRAG),
                                 depth,
                             )
                             .with_cull_mode(CullMode::Back),
                         )
                         .context("cluster_opaque_audit")?,
+                        pool.raster(
+                            Mesh(shaders::CLUSTER_OPAQUE_MESH),
+                            Some(shaders::VIS_OPAQUE_FRAG),
+                            depth,
+                        )
+                        .context("cluster_opaque_twosided")?,
+                        pool.raster(
+                            Mesh(shaders::CLUSTER_OPAQUE_MESH),
+                            Some(shaders::VIS_OPAQUE_AUDIT_FRAG),
+                            depth,
+                        )
+                        .context("cluster_opaque_twosided_audit")?,
                         pool.raster(
                             Mesh(shaders::BRICK_MESH_MESH),
                             Some(shaders::BRICK_FRAG_FRAG),
@@ -124,9 +161,21 @@ impl GeometryPipelines {
                         .context("brick_mesh")?,
                     ]
                 } else {
-                    [PipelineHandle::null(); 5]
+                    [PipelineHandle::null(); 7]
                 };
-                Ok((geometry_vis, geometry_vis_cull, cm, cma, co, coa, bm))
+                Ok((
+                    geometry_vis,
+                    geometry_vis_cull,
+                    geometry_vis_opaque,
+                    geometry_vis_opaque_cull,
+                    cm,
+                    cma,
+                    co,
+                    coa,
+                    cot,
+                    cota,
+                    bm,
+                ))
             })?;
             Ok(Self {
                 gpu_scene_scatter: h[0],
@@ -142,10 +191,14 @@ impl GeometryPipelines {
                 brick_soft_rast: h[10],
                 geometry_vis,
                 geometry_vis_cull,
+                geometry_vis_opaque,
+                geometry_vis_opaque_cull,
                 cluster_mesh,
                 cluster_mesh_audit,
                 cluster_opaque,
                 cluster_opaque_audit,
+                cluster_opaque_twosided,
+                cluster_opaque_twosided_audit,
                 brick_mesh,
             })
         })

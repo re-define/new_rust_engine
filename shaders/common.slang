@@ -600,8 +600,8 @@ bool preferBrickHit(GpuCamera cam, uint4* jobs, uint candidate, uint incumbent) 
 
 void writeBrickHit(GpuCamera cam, uint64_t* vis64, uint px, uint4* jobs, float depth, uint id) {
     uint64_t hit = packVis64(depth, id);
-    uint64_t old;
-    InterlockedOr(vis64[px], 0ull, old);
+    // Relaxed read avoids an unnecessary L2 write-allocate `InterlockedOr(..., 0)` on rejected hits.
+    uint64_t old = vis64[px];
     for (;;) {
         if ((hit >> 28ull) == (old >> 28ull)) {
             if (!preferBrickHit(cam, jobs, id, uint(old))) return;
@@ -881,23 +881,31 @@ bool sphereOccludedByHiZ(
     float2 ndc_hi = float2(-1.0, -1.0);
     float nearest_z = 0.0;
 
+    // 1 matmul + 7 additions for the 8 bounding-cube corners (replaces 8 full mat4 muls!).
+    float4 c_base = mul(vp, float4(c - float3(radius), 1.0));
+    float span = 2.0 * radius;
+    float4 dx_c = float4(vp[0][0], vp[1][0], vp[2][0], vp[3][0]) * span;
+    float4 dy_c = float4(vp[0][1], vp[1][1], vp[2][1], vp[3][1]) * span;
+    float4 dz_c = float4(vp[0][2], vp[1][2], vp[2][2], vp[3][2]) * span;
     [unroll]
     for (uint k = 0u; k < 8u; ++k) {
-        float3 sgn = float3(
-            (k & 1u) != 0u ? 1.0 : -1.0,
-            (k & 2u) != 0u ? 1.0 : -1.0,
-            (k & 4u) != 0u ? 1.0 : -1.0
-        );
-        float4 clip = mul(vp, float4(c + sgn * radius, 1.0));
+        float4 clip = c_base
+            + ((k & 1u) != 0u ? dx_c : float4(0.0))
+            + ((k & 2u) != 0u ? dy_c : float4(0.0))
+            + ((k & 4u) != 0u ? dz_c : float4(0.0));
         if (clip.w <= 0.05 || clip.z >= clip.w) return false;
-        float3 ndc = clip.xyz / clip.w;
-        ndc_lo = min(ndc_lo, ndc.xy);
-        ndc_hi = max(ndc_hi, ndc.xy);
-        nearest_z = max(nearest_z, ndc.z);
+        float inv_w = rcp(clip.w);
+        float2 ndc_xy = clip.xy * inv_w;
+        ndc_lo = min(ndc_lo, ndc_xy);
+        ndc_hi = max(ndc_hi, ndc_xy);
+        nearest_z = max(nearest_z, clip.z * inv_w);
     }
 
-    if (ndc_lo.x < -0.99 || ndc_lo.y < -0.99 || ndc_hi.x > 0.99 || ndc_hi.y > 0.99
-        || ndc_lo.x > ndc_hi.x || ndc_lo.y > ndc_hi.y) {
+    // Clamp off-screen portions conservatively so screen-edge occluders still cull!
+    float2 uv_lo = saturate(ndc_lo * 0.5 + 0.5);
+    float2 uv_hi = saturate(ndc_hi * 0.5 + 0.5);
+    if (ndc_hi.x < -1.0 || ndc_lo.x > 1.0 || ndc_hi.y < -1.0 || ndc_lo.y > 1.0
+        || uv_lo.x > uv_hi.x || uv_lo.y > uv_hi.y) {
         return false;
     }
 
@@ -906,8 +914,8 @@ bool sphereOccludedByHiZ(
     // the last texel is partial, so scaling UV by ceil(width/2) can skip a
     // covered texel at the low edge and create a false occlusion.
     float2 halfViewport = 0.5 * float2(cam.screen_and_counts.xy);
-    uint2 a = min(uint2(floor((ndc_lo * 0.5 + 0.5) * halfViewport)), sz - 1u);
-    uint2 b = min(uint2(ceil((ndc_hi * 0.5 + 0.5) * halfViewport)), sz - 1u);
+    uint2 a = min(uint2(floor(uv_lo * halfViewport)), sz - 1u);
+    uint2 b = min(uint2(ceil(uv_hi * halfViewport)), sz - 1u);
 
     uint offset = 0u;
     while ((b.x - a.x) > 1u || (b.y - a.y) > 1u) {

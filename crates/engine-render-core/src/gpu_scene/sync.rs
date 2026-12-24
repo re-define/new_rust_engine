@@ -257,7 +257,8 @@ impl GpuSceneCache {
                 && (!mesh.backface_cullable
                     || self.surfaces.is_double_sided(mat_idx)
                     || item.transform().rotation_scale.determinant() < 0.0);
-            let group = indexed.add(mesh, flags, 1, two_sided);
+            let has_discard = mesh.dag.is_none() && self.surfaces.is_cutout(mat_idx);
+            let group = indexed.add(mesh, flags, 1, two_sided, has_discard);
             tri_sum += (mesh.index_count as u64) / 3;
             prepared.push(PreparedMeta {
                 item,
@@ -309,14 +310,14 @@ impl GpuSceneCache {
         //    Steady-state resident pages hit `Blocks::lookup_cached` in O(1) (`Arc::ptr_eq`),
         //    skipping `HashMap` mesh/material resolves and `has_mirrored_rows()` scans.
         for page in &frame.pages {
-            let (mesh, material, two_sided, resolved) = if let Some((m, mat, ts)) = self
-                .instances
-                .blocks
-                .lookup_cached(page, self.mesh_edits, self.surfaces.pool_edits)
+            let (mesh, material, two_sided, has_discard, resolved) = if let Some((m, mat, ts, hd)) =
+                self.instances
+                    .blocks
+                    .lookup_cached(page, self.mesh_edits, self.surfaces.pool_edits)
             {
                 self.touch_mesh_slot(m.mesh_idx);
                 self.surfaces.touch_slot(mat);
-                (m, mat, ts, None)
+                (m, mat, ts, hd, None)
             } else {
                 let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, assets)? else {
                     continue;
@@ -326,14 +327,16 @@ impl GpuSceneCache {
                     && (!mesh.backface_cullable
                         || self.surfaces.is_double_sided(material)
                         || page.has_mirrored_rows());
+                let has_discard = mesh.dag.is_none() && self.surfaces.is_cutout(material);
                 let res = blocks::CachedResolve {
                     mesh_edits: self.mesh_edits,
                     surface_edits: self.surfaces.pool_edits,
                     mesh,
                     material,
                     two_sided,
+                    has_discard,
                 };
-                (mesh, material, two_sided, Some(res))
+                (mesh, material, two_sided, has_discard, Some(res))
             };
             let was_resident = self.resident_page_bits[page.id as usize];
             self.resident_page_frame_mark[page.id as usize] = true;
@@ -368,7 +371,7 @@ impl GpuSceneCache {
                 mesh: mesh.mesh_idx,
                 material,
                 revision: mesh.revision,
-                group: indexed.add(&mesh, flags, n, two_sided),
+                group: indexed.add(&mesh, flags, n, two_sided, has_discard),
                 flags,
                 dag: mesh.dag.is_some(),
                 wind: if page.wind { wind } else { None },
@@ -456,14 +459,14 @@ impl GpuSceneCache {
         // 2. Bind zero-entity `FastGeoStaticCluster` pages directly into the persistent `Blocks`
         //    pool (O(1) cached resolve + slot persistence across frames).
         for page in &frame.fast_geo_pages {
-            let (mesh, material, two_sided, resolved) = if let Some((m, mat, ts)) = self
-                .instances
-                .blocks
-                .lookup_cached(page, self.mesh_edits, self.surfaces.pool_edits)
+            let (mesh, material, two_sided, has_discard, resolved) = if let Some((m, mat, ts, hd)) =
+                self.instances
+                    .blocks
+                    .lookup_cached(page, self.mesh_edits, self.surfaces.pool_edits)
             {
                 self.touch_mesh_slot(m.mesh_idx);
                 self.surfaces.touch_slot(mat);
-                (m, mat, ts, None)
+                (m, mat, ts, hd, None)
             } else {
                 let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, assets)? else {
                     continue;
@@ -473,14 +476,16 @@ impl GpuSceneCache {
                     && (!mesh.backface_cullable
                         || self.surfaces.is_double_sided(material)
                         || page.has_mirrored_rows());
+                let has_discard = mesh.dag.is_none() && self.surfaces.is_cutout(material);
                 let res = blocks::CachedResolve {
                     mesh_edits: self.mesh_edits,
                     surface_edits: self.surfaces.pool_edits,
                     mesh,
                     material,
                     two_sided,
+                    has_discard,
                 };
-                (mesh, material, two_sided, Some(res))
+                (mesh, material, two_sided, has_discard, Some(res))
             };
             if let Some(dag) = mesh.dag
                 && periodic_hint
@@ -511,7 +516,7 @@ impl GpuSceneCache {
                 mesh: mesh.mesh_idx,
                 material,
                 revision: mesh.revision,
-                group: indexed.add(&mesh, flags, n, two_sided),
+                group: indexed.add(&mesh, flags, n, two_sided, has_discard),
                 flags,
                 dag: mesh.dag.is_some(),
                 wind: if page.wind { wind } else { None },

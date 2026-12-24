@@ -25,40 +25,60 @@ struct ClusterVisFragIn {
     [[vk::location(1)]] nointerpolation uint3 vis_meta : TEXCOORD1; // visibility ID, material slot, HLOD mask
 };
 
-void drawCluster<let AUDIT : bool, let OPAQUE : bool>(ClusterVisFragIn inp) {
+struct ClusterOpaqueFragIn {
+    float4 clip_pos : SV_Position;
+    [[vk::location(0)]] nointerpolation uint vis_id : TEXCOORD0;
+};
+
+void drawClusterMasked<let AUDIT : bool>(ClusterVisFragIn inp) {
     uint2 px = uint2(inp.clip_pos.xy);
-    if (!OPAQUE && !hlodCovers(inp.vis_meta.z, px)) discard;
+    if (!hlodCovers(inp.vis_meta.z, px)) discard;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inp.vis_meta.y];
-    uint64_t fb=0;
-    if (AUDIT) fb=((GpuVisFrameDesc*)cam.vis_frame_bda)->feedback_bda;
-    if (!OPAQUE && mat.pbr_params.z > 0.0) {
-        bool reject=coverage(cam,pc.vt_table_bda,mat,inp.uv,ddx(inp.uv),ddy(inp.uv))<mat.pbr_params.z;
+    uint64_t fb = 0;
+    if (AUDIT) fb = ((GpuVisFrameDesc*)cam.vis_frame_bda)->feedback_bda;
+    if (mat.pbr_params.z > 0.0) {
+        bool reject = coverage(cam, pc.vt_table_bda, mat, inp.uv, ddx(inp.uv), ddy(inp.uv)) < mat.pbr_params.z;
         if (AUDIT) {
-            auditSum(fb,FB_AUDIT_HW_MASK,1);
-            auditSum(fb,FB_AUDIT_HW_MASK_REJECT,uint(reject));
+            auditSum(fb, FB_AUDIT_HW_MASK, 1);
+            auditSum(fb, FB_AUDIT_HW_MASK_REJECT, uint(reject));
         }
         if (reject) discard;
     }
-    if (px.x<cam.screen_and_counts.x && px.y<cam.screen_and_counts.y) {
-        bool lost=submitVisibility<AUDIT>((uint64_t*)pc.vis64_bda,px.y*cam.screen_and_counts.x+px.x,
-                                          packVis64(inp.clip_pos.z,inp.vis_meta.x));
+    if (px.x < cam.screen_and_counts.x && px.y < cam.screen_and_counts.y) {
+        bool lost = submitVisibility<AUDIT>((uint64_t*)pc.vis64_bda, px.y * cam.screen_and_counts.x + px.x,
+                                            packVis64(inp.clip_pos.z, inp.vis_meta.x));
         if (AUDIT) {
-            auditSum(fb,FB_AUDIT_HW_COVERED,1);
-            auditSum(fb,FB_AUDIT_HW_LOST,uint(lost));
+            auditSum(fb, FB_AUDIT_HW_COVERED, 1);
+            auditSum(fb, FB_AUDIT_HW_LOST, uint(lost));
+        }
+    }
+}
+
+void drawClusterOpaque<let AUDIT : bool>(ClusterOpaqueFragIn inp) {
+    uint2 px = uint2(inp.clip_pos.xy);
+    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
+    if (px.x < cam.screen_and_counts.x && px.y < cam.screen_and_counts.y) {
+        bool lost = submitVisibility<AUDIT>((uint64_t*)pc.vis64_bda, px.y * cam.screen_and_counts.x + px.x,
+                                            packVis64(inp.clip_pos.z, inp.vis_id));
+        if (AUDIT) {
+            uint64_t fb = ((GpuVisFrameDesc*)cam.vis_frame_bda)->feedback_bda;
+            auditSum(fb, FB_AUDIT_HW_COVERED, 1);
+            auditSum(fb, FB_AUDIT_HW_LOST, uint(lost));
         }
     }
 }
 
 [shader("fragment")]
-void fs_main(ClusterVisFragIn inp) { drawCluster<false,false>(inp); }
+void fs_main(ClusterVisFragIn inp) { drawClusterMasked<false>(inp); }
 [shader("fragment")]
-void fs_audit(ClusterVisFragIn inp) { drawCluster<true,false>(inp); }
+void fs_audit(ClusterVisFragIn inp) { drawClusterMasked<true>(inp); }
 
 // Depth may be written before shading only when no lane can discard.
+// Zero `GpuMaterial` fetch, zero UV interpolation!
 [shader("fragment")]
 [earlydepthstencil]
-void fs_opaque(ClusterVisFragIn inp) { drawCluster<false,true>(inp); }
+void fs_opaque(ClusterOpaqueFragIn inp) { drawClusterOpaque<false>(inp); }
 [shader("fragment")]
 [earlydepthstencil]
-void fs_opaque_audit(ClusterVisFragIn inp) { drawCluster<true,true>(inp); }
+void fs_opaque_audit(ClusterOpaqueFragIn inp) { drawClusterOpaque<true>(inp); }

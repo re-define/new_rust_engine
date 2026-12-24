@@ -40,13 +40,15 @@ pub(super) struct HiZPush {
     pub(super) src_width: u32,
     pub(super) src_height: u32,
     pub(super) src_offset: u32,
-    pub(super) dst_offset: u32,
     pub(super) footer_offset: u32,
     pub(super) mode: u32,
     pub(super) nearest_offset: u32,
-    pub(super) _pad1: u32,
+    pub(super) mip_count: u32,
+    pub(super) write_footer: u32,
+    pub(super) dst_offsets: [u32; 5],
+    pub(super) _pad: u32,
 }
-const _: () = assert!(std::mem::size_of::<HiZPush>() == 56);
+const _: () = assert!(std::mem::size_of::<HiZPush>() == 80);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]

@@ -29,6 +29,7 @@ struct Entry {
 pub(crate) struct SurfacePool {
     entries: HashMap<MaterialKey, Entry>,
     slot_double_sided: Vec<bool>,
+    slot_cutout: Vec<bool>,
     slot_touched: Vec<u64>,
     slot_textures: Vec<[TextureKey; 7]>,
     references: HashMap<TextureKey, usize>,
@@ -50,6 +51,11 @@ impl SurfacePool {
             .get(slot as usize)
             .copied()
             .unwrap_or(false)
+    }
+
+    #[inline]
+    pub(super) fn is_cutout(&self, slot: u32) -> bool {
+        self.slot_cutout.get(slot as usize).copied().unwrap_or(false)
     }
 
     #[inline]
@@ -311,8 +317,13 @@ impl GpuSceneCache {
             self.surfaces.slot_double_sided.resize(s_idx + 1, false);
         }
         self.surfaces.slot_double_sided[s_idx] = double_sided;
+        let is_cutout = m.alpha_cutoff > 0.;
+        if self.surfaces.slot_cutout.len() <= s_idx {
+            self.surfaces.slot_cutout.resize(s_idx + 1, false);
+        }
+        self.surfaces.slot_cutout[s_idx] = is_cutout;
         let entry = self.surfaces.entries.get_mut(&key).unwrap();
-        entry.cutout = m.alpha_cutoff > 0.;
+        entry.cutout = is_cutout;
         entry.interpreted = encoded.program != 0;
         entry.transmissive = m.shading == engine_assets::ShadingModel::PBR
             && m.layers.transmission > 0.

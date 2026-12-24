@@ -194,7 +194,7 @@ pub(super) fn lower_buffer_accesses(
                 if !sub.last_was_write && !usage.is_write() && already_visible {
                     continue;
                 }
-                if sub.last_was_atomic_overlap && is_atomic_overlap && sub.stage == dst_stage {
+                if sub.last_was_atomic_overlap && is_atomic_overlap {
                     continue;
                 }
                 if sub.last_batch_idx.is_some() || sub.ever_written {
@@ -298,7 +298,7 @@ pub(super) fn lower_buffer_accesses(
             usage,
             RdgBufferUsage::ComputeAtomicOverlap | RdgBufferUsage::GraphicsAtomicOverlap
         );
-        if same_queue && w.last_was_atomic_overlap && is_atomic_overlap && w.stage == dst_stage {
+        if same_queue && w.last_was_atomic_overlap && is_atomic_overlap {
             w.stage |= dst_stage;
             w.access |= dst_access;
             w.last_pass_in_batch = Some(local_pos);

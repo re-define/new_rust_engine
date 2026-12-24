@@ -29,13 +29,13 @@ struct ClusterOccPush {
 
 // Every lane in the wave must use the same indirect record. Its fourth word
 // retains uncapped demand for diagnostics. Publish and count accepted jobs only.
-uint reserveTriangles(uint* args, uint word, bool active, bool main, bool software) {
+uint reserveTriangles(uint* args, uint word, bool active, bool main, bool software, uint limit) {
     uint count = WaveActiveCountBits(active);
     uint offset = WavePrefixCountBits(active);
     uint base = 0u;
     if (WaveIsFirstLane() && count != 0u) {
         InterlockedAdd(args[word+3u], count, base);
-        uint accepted = min(count, DAG_TRI_LIMIT - min(base, DAG_TRI_LIMIT));
+        uint accepted = min(count, limit - min(base, limit));
         if (accepted != 0u) {
             publishGridIndirect(args + word, base + accepted - 1u);
             if (main) InterlockedAdd(args[CARGS_STAT_TRI_CLUSTERS_P1], accepted);
@@ -46,20 +46,20 @@ uint reserveTriangles(uint* args, uint word, bool active, bool main, bool softwa
     return WaveReadLaneFirst(base) + offset;
 }
 
-// Both hardware lists share the original allocation. Before independently
-// binning from opposite ends, grant at most DAG_TRI_LIMIT tickets in total.
-// Never let a full masked list overwrite an opaque job that is already live.
-bool admitHardware(uint* args, bool active, bool main) {
-    uint count=WaveActiveCountBits(active);
-    uint offset=WavePrefixCountBits(active);
-    uint base=0;
-    if (WaveIsFirstLane() && count!=0) {
-        InterlockedAdd(args[main ? CARGS_STAT_HW_DEMAND_P1 : CARGS_STAT_HW_DEMAND_P2],count,base);
-        uint accepted=min(count,DAG_TRI_LIMIT-min(base,DAG_TRI_LIMIT));
-        if (count!=accepted) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW],count-accepted);
+// Upper half `[DAG_TRI_LIMIT/2 .. DAG_TRI_LIMIT)` is shared by two-sided opaque (growing up)
+// and alpha-masked/HLOD clusters (growing down). Grant at most `DAG_TRI_LIMIT/2` tickets total.
+bool admitUpperHalf(uint* args, bool active, bool main) {
+    uint half_limit = DAG_TRI_LIMIT >> 1u;
+    uint count = WaveActiveCountBits(active);
+    uint offset = WavePrefixCountBits(active);
+    uint base = 0u;
+    if (WaveIsFirstLane() && count != 0u) {
+        InterlockedAdd(args[main ? CARGS_STAT_HW_DEMAND_P1 : CARGS_STAT_HW_DEMAND_P2], count, base);
+        uint accepted = min(count, half_limit - min(base, half_limit));
+        if (count != accepted) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], count - accepted);
     }
-    uint first=WaveReadLaneFirst(base);
-    return active && first+offset<DAG_TRI_LIMIT;
+    uint first = WaveReadLaneFirst(base);
+    return active && first + offset < half_limit;
 }
 
 [shader("compute")]
@@ -90,6 +90,11 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     float brickDiameter;
     float4 bounds = clusterBounds(d,inst,pc.skin_mats_bda,page_bda,hdr,m,brickDiameter);
     if (!sphereInView(cam,bounds)) return;
+
+    // Early pixel-center subpixel rejection BEFORE Hi-Z reads when residency feedback is not needed!
+    ClusterProjection projection = projectCluster(cam,bounds,d.simple && d.inflate==0,
+                                                  (float3x3)d.model,m.box_extent);
+    if (!finer && (cam.culling_flags & DAG_CULL_CLUSTER_SAMPLES)!=0u && !projection.touchesSample) return;
 
     if ((cam.culling_flags & DAG_CULL_CLUSTER_HIZ)!=0u && (!main || historyValid(cam,inst))) {
         float4 tested = bounds;
@@ -133,17 +138,16 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     bool is_brick = (m.flags & MESHLET_FLAG_VOXEL_BRICKS)!=0u;
     bool is_tri = !is_brick;
 
-    // Keep residency feedback above independent of subpixel jitter.
-    ClusterProjection projection=projectCluster(cam,bounds,d.simple && d.inflate==0,
-                                                  (float3x3)d.model,m.box_extent);
     if ((cam.culling_flags & DAG_CULL_CLUSTER_SAMPLES)!=0u && !projection.touchesSample) return;
     float cluster_max_px=projection.extentPx;
     float pixelsPerUnit=projection.pixelsPerUnit;
     bool all_in_front=projection.inFront;
 
     // Near-plane intersections and masked materials always use hardware.
-    // UE Nanite-style per-bin single/two-sided culling: route two-sided HW clusters
-    // to the unculled `cluster_mesh` bin so `cluster_opaque` runs with HW `CullMode::Back`.
+    // UE Nanite 3-bin split:
+    //  1) Opaque single-sided -> `cluster_opaque` (`[earlydepthstencil]` + `CullMode::Back`, slots [0 .. half))
+    //  2) Opaque two-sided    -> `cluster_opaque_twosided` (`[earlydepthstencil]` + `CullMode::None`, slots [half .. up))
+    //  3) Masked / HLOD fade  -> `cluster_mesh` (Late-Z `coverage()` + `hlodCovers()`, slots [limit-1 .. down))
     bool has_alpha_cutout = false;
     bool two_sided = (d.meshFlags & MESH_FLAG_BACKFACE_CULLABLE) == 0u;
     if (is_tri && pc.materials_bda != 0) {
@@ -154,16 +158,29 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     bool is_soft_tri = is_tri && all_in_front && (pc.out_soft_tri_bda != 0)
         && fitsMicroTriangleBudget(m.flags, cluster_max_px, cam.cull_limits.y, has_alpha_cutout,
                                    !d.simple && hasSkinPalette(inst,pc.skin_mats_bda));
-    bool hardware = admitHardware(args,is_tri && !is_soft_tri,main);
-    bool coverage = has_alpha_cutout || hlodMask(inst)!=0u || two_sided;
-    uint front = reserveTriangles(args, main ? CARGS_HW_TRI_PASS1 : CARGS_HW_TRI_PASS2,
-                                  hardware && !coverage,main,false);
-    uint back = reserveTriangles(args, main ? CARGS_HW_COVERAGE_PASS1 : CARGS_HW_COVERAGE_PASS2,
-                                 hardware && coverage,main,false);
+    bool hw_tri = is_tri && !is_soft_tri;
+    bool masked = has_alpha_cutout || hlodMask(inst)!=0u;
+    bool hw_single = hw_tri && !masked && !two_sided;
+    bool hw_upper = admitUpperHalf(args, hw_tri && (masked || two_sided), main);
+    bool hw_twosided = hw_upper && !masked;
+    bool hw_masked = hw_upper && masked;
+
+    uint half_limit = DAG_TRI_LIMIT >> 1u;
+    uint single_slot = reserveTriangles(args, main ? CARGS_HW_TRI_PASS1 : CARGS_HW_TRI_PASS2,
+                                        hw_single, main, false, half_limit);
+    uint two_slot = reserveTriangles(args, main ? CARGS_HW_TWOSIDED_PASS1 : CARGS_HW_TWOSIDED_PASS2,
+                                     hw_twosided, main, false, half_limit);
+    uint mask_slot = reserveTriangles(args, main ? CARGS_HW_COVERAGE_PASS1 : CARGS_HW_COVERAGE_PASS2,
+                                      hw_masked, main, false, half_limit);
     uint sw_slot = reserveTriangles(args, main ? CARGS_SW_TRI_PASS1 : CARGS_SW_TRI_PASS2,
-                                    is_soft_tri,main,true);
-    uint slot = is_soft_tri ? sw_slot : (coverage ? DAG_TRI_LIMIT-1u-back : front);
-    bool emitted_tri = (hardware || is_soft_tri) && slot < DAG_TRI_LIMIT;
+                                    is_soft_tri, main, true, DAG_TRI_LIMIT);
+
+    uint slot = is_soft_tri ? sw_slot
+              : (hw_masked ? (DAG_TRI_LIMIT - 1u - mask_slot)
+              : (hw_twosided ? (half_limit + two_slot) : single_slot));
+    bool emitted_tri = is_soft_tri ? (sw_slot < DAG_TRI_LIMIT)
+                     : (hw_single ? (single_slot < half_limit)
+                     : (hw_twosided || hw_masked));
     if (emitted_tri) {
         uint64_t dst = is_soft_tri ? pc.out_soft_tri_bda : pc.out_vis_tri_bda;
         ((uint2*)dst)[slot] = packTriangleJob(inst_idx, meshlet_idx, 0u, part_slot);

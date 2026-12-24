@@ -238,21 +238,26 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 float2 px_lo = screen_sz;
                 float2 px_hi = float2(0.0, 0.0);
                 bool behind = true;
+                // 1 matmul + 7 additions for the 8 brick AABB corners (replaces 8 full mat4 muls!).
+                float3 lo_f = float3(lo_u);
+                float3 span_f = float3(hi_u - lo_u);
+                float4 c000 = mul(clip, float4(lo_f, 1.0));
+                float4 dx_c = float4(clip[0][0], clip[1][0], clip[2][0], clip[3][0]) * span_f.x;
+                float4 dy_c = float4(clip[0][1], clip[1][1], clip[2][1], clip[3][1]) * span_f.y;
+                float4 dz_c = float4(clip[0][2], clip[1][2], clip[2][2], clip[3][2]) * span_f.z;
                 [unroll]
                 for (uint k = 0u; k < 8u; ++k) {
-                    float3 gp = float3(
-                        (k & 1u) != 0u ? float(hi_u.x) : float(lo_u.x),
-                        (k & 2u) != 0u ? float(hi_u.y) : float(lo_u.y),
-                        (k & 4u) != 0u ? float(hi_u.z) : float(lo_u.z)
-                    );
-                    float4 c = mul(clip, float4(gp, 1.0));
+                    float4 c = c000
+                        + ((k & 1u) != 0u ? dx_c : float4(0.0))
+                        + ((k & 2u) != 0u ? dy_c : float4(0.0))
+                        + ((k & 4u) != 0u ? dz_c : float4(0.0));
                     if (c.w > 0.05) {
                         behind = false;
-                        float3 ndc = c.xyz / c.w;
-                        float2 px = (ndc.xy * 0.5 + 0.5) * screen_sz;
+                        float inv_w = rcp(c.w);
+                        float2 px = (c.xy * (0.5 * inv_w) + 0.5) * screen_sz;
                         px_lo = min(px_lo, px);
                         px_hi = max(px_hi, px);
-                        nearest_z = max(nearest_z, saturate(ndc.z));
+                        nearest_z = max(nearest_z, saturate(c.z * inv_w));
                     }
                 }
 

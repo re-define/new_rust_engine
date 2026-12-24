@@ -13,7 +13,9 @@ struct DepthPrefixPush {
 
 [[vk::push_constant]] ConstantBuffer<DepthPrefixPush> pc;
 
-groupshared uint s_scan[64];
+// Single-barrier subgroup exclusive prefix sum over 64 Front-to-Back depth buckets
+// (replaces 12-barrier Blelloch LDS scan; works across Wave16/32/64 GPUs!).
+groupshared uint s_wave[4];
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -23,34 +25,18 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint tid = gtid.x;
     uint* buckets = (uint*)pc.depth_buckets_bda;
 
-    s_scan[tid] = buckets[base + tid];
-    GroupMemoryBarrierWithGroupSync();
-
-    // Exact Blelloch up-sweep + down-sweep exclusive prefix sum over 64 buckets (`0..63` Front-to-Back!)
-    [unroll]
-    for (uint stride = 1u; stride < 64u; stride <<= 1u) {
-        uint idx = (tid + 1u) * (stride << 1u) - 1u;
-        if (idx < 64u) {
-            s_scan[idx] += s_scan[idx - stride];
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-
-    if (tid == 0u) {
-        s_scan[63] = 0u;
+    uint val = buckets[base + tid];
+    uint excl = WavePrefixSum(val);
+    uint wave_size = WaveGetLaneCount();
+    uint wave_idx = tid / wave_size;
+    if (WaveGetLaneIndex() == wave_size - 1u) {
+        s_wave[wave_idx] = excl + val;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    [unroll]
-    for (uint stride = 32u; stride >= 1u; stride >>= 1u) {
-        uint idx = (tid + 1u) * (stride << 1u) - 1u;
-        if (idx < 64u) {
-            uint t = s_scan[idx - stride];
-            s_scan[idx - stride] = s_scan[idx];
-            s_scan[idx] += t;
-        }
-        GroupMemoryBarrierWithGroupSync();
+    uint carry = 0u;
+    for (uint w = 0u; w < wave_idx; ++w) {
+        carry += s_wave[w];
     }
-
-    buckets[base + tid] = s_scan[tid];
+    buckets[base + tid] = excl + carry;
 }

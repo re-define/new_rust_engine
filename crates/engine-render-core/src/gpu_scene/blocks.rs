@@ -35,6 +35,7 @@ pub(super) struct CachedResolve {
     pub mesh: MeshDrawInfo,
     pub material: u32,
     pub two_sided: bool,
+    pub has_discard: bool,
 }
 
 pub(super) struct Block<'a> {
@@ -83,11 +84,12 @@ impl GpuSceneCache {
                 && (!mesh.backface_cullable
                     || self.surfaces.is_double_sided(material)
                     || page.has_mirrored_rows());
+            let has_discard = mesh.dag.is_none() && self.surfaces.is_cutout(material);
             let binding = Binding {
                 mesh: mesh.mesh_idx,
                 material,
                 revision: mesh.revision,
-                group: trial.add(&mesh, flags, n, two_sided),
+                group: trial.add(&mesh, flags, n, two_sided, has_discard),
                 flags,
                 dag: mesh.dag.is_some(),
                 paired: masks.paired,
@@ -113,6 +115,9 @@ impl GpuSceneCache {
         for &(slot, code) in &masks.incoming {
             blocks[slot].binding.paired = masks.paired;
             blocks[slot].binding.flags |= u32::from(code) << 24;
+            if !blocks[slot].binding.dag && code != 0 {
+                trial.mark_discard(blocks[slot].binding.group);
+            }
         }
         *indexed = trial;
         Ok(Some(extra))
@@ -182,7 +187,7 @@ impl Blocks {
         page: &Arc<StaticPage>,
         mesh_edits: u64,
         surface_edits: u32,
-    ) -> Option<(MeshDrawInfo, u32, bool)> {
+    ) -> Option<(MeshDrawInfo, u32, bool, bool)> {
         let slot = if (page.id & crate::static_scene::FAST_GEO_PAGE_BIT) != 0 {
             let id = (page.id & !crate::static_scene::FAST_GEO_PAGE_BIT) as usize;
             self.fast_geo_lookup.get(id).copied().unwrap_or(ABSENT)
@@ -198,7 +203,7 @@ impl Blocks {
             && c.surface_edits == surface_edits
             && Arc::ptr_eq(&res.page, page)
         {
-            Some((c.mesh, c.material, c.two_sided))
+            Some((c.mesh, c.material, c.two_sided, c.has_discard))
         } else {
             None
         }

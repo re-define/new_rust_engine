@@ -40,12 +40,11 @@ pub(super) fn hardware(
         batches,
         Format::D32Sfloat,
         extent,
-        |b| {
-            if b.two_sided {
-                pipes.geometry_vis
-            } else {
-                pipes.geometry_vis_cull
-            }
+        |b| match (b.has_discard, b.two_sided) {
+            (false, false) => pipes.geometry_vis_opaque_cull,
+            (false, true) => pipes.geometry_vis_opaque,
+            (true, false) => pipes.geometry_vis_cull,
+            (true, true) => pipes.geometry_vis,
         },
         |rec, b| {
             let pc = GeometryPush {
@@ -91,12 +90,28 @@ pub(super) fn hardware(
             cluster_args::HW_COVERAGE_PASS1,
             cluster_args::HW_COVERAGE_PASS2,
         );
-        let (opaque, coverage) = if env.config.geometry.raster_audit {
-            (pipes.cluster_opaque_audit, pipes.cluster_mesh_audit)
+        let twosided_word = phase.choose(
+            cluster_args::HW_TWOSIDED_PASS1,
+            cluster_args::HW_TWOSIDED_PASS2,
+        );
+        let (opaque, opaque_twosided, coverage) = if env.config.geometry.raster_audit {
+            (
+                pipes.cluster_opaque_audit,
+                pipes.cluster_opaque_twosided_audit,
+                pipes.cluster_mesh_audit,
+            )
         } else {
-            (pipes.cluster_opaque, pipes.cluster_mesh)
+            (
+                pipes.cluster_opaque,
+                pipes.cluster_opaque_twosided,
+                pipes.cluster_mesh,
+            )
         };
-        for (word, pipeline) in [(tri_word, opaque), (coverage_word, coverage)] {
+        for (word, pipeline) in [
+            (tri_word, opaque),
+            (twosided_word, opaque_twosided),
+            (coverage_word, coverage),
+        ] {
             tri_pc.count_word_idx = word + 3;
             rec.bind_graphics_pipeline(pipeline);
             rec.push_constants(&tri_pc);
@@ -123,6 +138,12 @@ pub(super) fn hardware(
 
     let depth_view = rdg.image_info(dep_id).view;
     let clear_depth_rev_z = ClearValue::depth_stencil(0.0, 0);
+    // Pass 2 (`Recovery`) is the final consumer of `Depth_ReverseZ`: discard ROP write-back!
+    let depth_store_op = if phase == Phase::Recovery {
+        StoreOp::DontCare
+    } else {
+        StoreOp::Store
+    };
     let make_rendering = |load_op: LoadOp| DynamicRenderingPassDesc {
         render_area: Rect2D {
             offset: Offset2D { x: 0, y: 0 },
@@ -133,7 +154,7 @@ pub(super) fn hardware(
             view: depth_view,
             layout: ImageLayout::DepthAttachmentOptimal,
             load_op,
-            store_op: StoreOp::Store,
+            store_op: depth_store_op,
             clear_value: clear_depth_rev_z,
         }),
     };
@@ -272,8 +293,18 @@ impl Geometry<'_> {
         let targets = &self.scene.targets;
         let hiz = &targets.hiz_pyramid_buf;
         let layout = &targets.hiz_layout;
-        let mut source = (targets.width, targets.height, 0);
-        for (level, &(w, h, offset)) in layout.mips.iter().enumerate() {
+        let mut source = (targets.width, targets.height, 0u32);
+        let total_mips = layout.mips.len();
+        let mut start = 0usize;
+        let mut chunk_idx = 0usize;
+        while start < total_mips {
+            let end = (start + 5).min(total_mips);
+            let mip_count = (end - start) as u32;
+            let mut dst_offsets = [0u32; 5];
+            for (i, &(_, _, off)) in layout.mips[start..end].iter().enumerate() {
+                dst_offsets[i] = off;
+            }
+            let (first_w, first_h, _) = layout.mips[start];
             let pc = HiZPush {
                 hiz_bda: hiz.device_address,
                 camera_bda: self.fb.camera_buf.device_address,
@@ -281,19 +312,21 @@ impl Geometry<'_> {
                 src_width: source.0,
                 src_height: source.1,
                 src_offset: source.2,
-                dst_offset: offset,
                 footer_offset: layout.footer_offset,
-                mode: u32::from(level != 0),
+                mode: u32::from(start != 0),
                 nearest_offset: if include_nearest {
                     layout.nearest_offset
                 } else {
                     0
                 },
-                _pad1: 0,
+                mip_count,
+                write_footer: u32::from(end == total_mips),
+                dst_offsets,
+                _pad: 0,
             };
-            let name = mip_name(phase, level);
-            let dispatch = Direct([w.div_ceil(8), h.div_ceil(8), 1]);
-            if level == 0 {
+            let name = mip_chunk_name(phase, chunk_idx);
+            let dispatch = Direct([first_w.div_ceil(16), first_h.div_ceil(16), 1]);
+            if start == 0 {
                 self.emit(
                     name,
                     self.pipes.hiz_build,
@@ -313,7 +346,9 @@ impl Geometry<'_> {
                     [(hiz, ComputeStorageReadWrite)],
                 );
             }
-            source = (w, h, offset);
+            source = layout.mips[end - 1];
+            start = end;
+            chunk_idx += 1;
         }
         // In an empty view only the first build runs. It is still the history
         // for the next frame and must survive dead system elimination.
@@ -322,21 +357,18 @@ impl Geometry<'_> {
     }
 }
 
-// A u32 extent has at most 32 nonempty levels. Keep the names static so the
-// profiler can distinguish every mip without allocating strings each frame.
-fn mip_name(phase: Phase, level: usize) -> &'static str {
-    macro_rules! names {
-        ($prefix:literal, $($n:literal),+) => { [$(concat!($prefix, stringify!($n))),+] };
-    }
-    macro_rules! levels {
-        ($prefix:literal) => {
-            names!(
-                $prefix, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-                21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
-            )
-        };
-    }
-    const MID: [&str; 32] = levels!("HiZBuildMid_Mip");
-    const FINAL: [&str; 32] = levels!("HiZBuildFinal_Mip");
-    phase.choose(&MID, &FINAL)[level]
+fn mip_chunk_name(phase: Phase, chunk: usize) -> &'static str {
+    const MID: [&str; 4] = [
+        "HiZBuildMid_Mips0_4",
+        "HiZBuildMid_Mips5_9",
+        "HiZBuildMid_Mips10_14",
+        "HiZBuildMid_Mips15",
+    ];
+    const FINAL: [&str; 4] = [
+        "HiZBuildFinal_Mips0_4",
+        "HiZBuildFinal_Mips5_9",
+        "HiZBuildFinal_Mips10_14",
+        "HiZBuildFinal_Mips15",
+    ];
+    phase.choose(&MID, &FINAL)[chunk.min(3)]
 }

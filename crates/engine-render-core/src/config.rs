@@ -196,7 +196,7 @@ impl Default for GeometryTuning {
             node_hiz: true,
             cluster_hiz: true,
             cluster_samples: true,
-            expansion_groups: 256,
+            expansion_groups: 96,
             software_triangle_px: Self::MAX_TRIANGLE_PX,
             software_brick_px: Self::MAX_BRICK_PX,
             raster_audit: false,

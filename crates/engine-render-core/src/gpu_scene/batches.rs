@@ -64,13 +64,21 @@ pub(super) struct IndexedBatches {
 }
 impl IndexedBatches {
     #[inline]
-    pub fn add(&mut self, m: &MeshDrawInfo, flags: u32, count: u32, two_sided: bool) -> u32 {
+    pub fn add(
+        &mut self,
+        m: &MeshDrawInfo,
+        flags: u32,
+        count: u32,
+        two_sided: bool,
+        has_discard: bool,
+    ) -> u32 {
         if m.dag.is_some() {
             return 0;
         }
         let cast = flags & INST_FLAG_CAST_SHADOW_NEAR != 0;
         let far = flags & INST_FLAG_CAST_SHADOW_FAR != 0;
         debug_assert!(!far || cast);
+        let discard = has_discard || (flags >> 24) != 0;
         // Three policies per uploaded variant: no shadows, near, near+far.
         let group = m.mesh_idx * 3 + u32::from(cast) + u32::from(far);
         let g = group as usize;
@@ -80,6 +88,7 @@ impl IndexedBatches {
             let entry = &mut self.entries[slot as usize].2;
             entry.instance_count += count;
             entry.two_sided |= two_sided;
+            entry.has_discard |= discard;
             return group;
         }
         if g >= self.group_to_entry.len() {
@@ -100,9 +109,19 @@ impl IndexedBatches {
                 cast_shadow: cast,
                 far_shadow_caster: far,
                 two_sided,
+                has_discard: discard,
             },
         ));
         group
+    }
+
+    #[inline]
+    pub fn mark_discard(&mut self, group: u32) {
+        if let Some(&slot) = self.group_to_entry.get(group as usize)
+            && slot != u16::MAX
+        {
+            self.entries[slot as usize].2.has_discard = true;
+        }
     }
     /// Optional crossfades must fit all of their visibility slots, or none.
     pub fn fits(&self) -> bool {
@@ -130,7 +149,9 @@ impl IndexedBatches {
             GpuSceneCache::MAX_BATCHES
         );
         self.entries
-            .sort_unstable_by_key(|(encoding, group, draw)| (*encoding, draw.two_sided, *group));
+            .sort_unstable_by_key(|(encoding, group, draw)| {
+                (*encoding, draw.has_discard, draw.two_sided, *group)
+            });
         batches.clear();
         table.clear();
         let mut base = 0u32;
@@ -187,24 +208,25 @@ mod tests {
         let narrow = mesh(24, 36);
         let wide = mesh(8, 9000 * 3);
         let mut trial = IndexedBatches::default();
-        trial.add(&wide, 0, WIDE_SLOTS as u32, false);
+        trial.add(&wide, 0, WIDE_SLOTS as u32, false, false);
         assert!(trial.fits());
-        trial.add(&wide, 0, 1, false);
+        trial.add(&wide, 0, 1, false, false);
         assert!(!trial.fits());
         let mut table = Vec::new();
         let mut batches = Vec::new();
         for n in [10, 200, 1] {
             let mut frame = IndexedBatches::default();
-            let a = frame.add(&narrow, 0, 10000, false);
-            let b = frame.add(&narrow, INST_FLAG_CAST_SHADOW_NEAR, 12, false);
+            let a = frame.add(&narrow, 0, 10000, false, false);
+            let b = frame.add(&narrow, INST_FLAG_CAST_SHADOW_NEAR, 12, false, false);
             let c = frame.add(
                 &wide,
                 INST_FLAG_CAST_SHADOW_NEAR | INST_FLAG_CAST_SHADOW_FAR,
                 n,
                 false,
+                false,
             );
             assert_eq!((a, b, c), (72, 73, 26));
-            assert_eq!(frame.add(&narrow, 0, 9, false), a);
+            assert_eq!(frame.add(&narrow, 0, 9, false, false), a);
             frame.finish(&mut batches, &mut table)?;
             assert_eq!(table[c as usize], 0);
             assert_eq!(table[a as usize], 1 | (n << 12));

@@ -31,11 +31,27 @@ fn main() {
             &[],
         ),
         ShaderTarget::raster(
+            "GEOMETRY_VIS_OPAQUE_FRAG",
+            "geometry_vis",
+            "fs_opaque",
+            "fragment",
+            "geometry_vis_opaque.frag",
+            &[],
+        ),
+        ShaderTarget::raster(
             "CLUSTER_MESH_MESH",
             "cluster_mesh",
             "ms_main",
             "mesh",
             "cluster_mesh.mesh",
+            &[],
+        ),
+        ShaderTarget::raster(
+            "CLUSTER_OPAQUE_MESH",
+            "cluster_mesh",
+            "ms_opaque",
+            "mesh",
+            "cluster_opaque.mesh",
             &[],
         ),
         ShaderTarget::raster(
@@ -60,7 +76,7 @@ fn main() {
             "fs_opaque",
             "fragment",
             "vis_opaque.frag",
-            &[1],
+            &[0],
         ),
         ShaderTarget::raster(
             "VIS_OPAQUE_AUDIT_FRAG",
@@ -68,7 +84,7 @@ fn main() {
             "fs_opaque_audit",
             "fragment",
             "vis_opaque_audit.frag",
-            &[1],
+            &[0],
         ),
         ShaderTarget::raster(
             "BRICK_MESH_MESH",

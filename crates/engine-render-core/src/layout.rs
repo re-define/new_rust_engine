@@ -277,11 +277,13 @@ pub mod cluster_args {
         DAG_SHADOW_RANGES: u32 = DAG_SHADOW_NODES + 4 * BVH_LEVELS as u32;
         HW_COVERAGE_PASS1: u32 = DAG_SHADOW_RANGES + 4;
         HW_COVERAGE_PASS2: u32 = HW_COVERAGE_PASS1 + 4;
+        HW_TWOSIDED_PASS1: u32 = HW_COVERAGE_PASS2 + 4;
+        HW_TWOSIDED_PASS2: u32 = HW_TWOSIDED_PASS1 + 4;
     }
 
-    pub const WORD_COUNT: usize = HW_COVERAGE_PASS2 as usize + 4;
+    pub const WORD_COUNT: usize = HW_TWOSIDED_PASS2 as usize + 4;
     pub const BYTE_COUNT: usize = WORD_COUNT * size_of::<u32>();
-    const _: () = assert!(BYTE_COUNT == 880);
+    const _: () = assert!(BYTE_COUNT == 912);
     const _: () = assert!(
         STAT_MAT_BIN_PIXELS_BASE + super::MATERIAL_BIN_COUNT <= STAT_ROOT_EARLY_TERM_CLUSTERS
     );

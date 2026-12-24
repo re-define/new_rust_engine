@@ -142,6 +142,7 @@ pub struct DrawBatch {
     pub cast_shadow: bool,
     pub far_shadow_caster: bool,
     pub two_sided: bool,
+    pub has_discard: bool,
 }
 
 /// Central Render Thread GPU Cache holding uploaded meshes, decoupled `VirtualTextureSystem`,
