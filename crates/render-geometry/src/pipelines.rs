@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use engine_render_core::RenderContext;
 use engine_rhi::{
-    Format, PipelineHandle,
+    CullMode, Format, GraphicsPipelineDesc, PipelineHandle,
     RasterSource::{Mesh, Vertex},
 };
 use std::sync::Arc;
@@ -25,6 +25,7 @@ pub(crate) struct GeometryPipelines {
     pub brick_depth_scatter: PipelineHandle,
     pub brick_soft_rast: PipelineHandle,
     pub geometry_vis: PipelineHandle,
+    pub geometry_vis_cull: PipelineHandle,
     pub cluster_mesh: PipelineHandle,
     pub cluster_mesh_audit: PipelineHandle,
     pub cluster_opaque: PipelineHandle,
@@ -59,6 +60,7 @@ impl GeometryPipelines {
             let depth = Format::D32Sfloat;
             let (
                 geometry_vis,
+                geometry_vis_cull,
                 cluster_mesh,
                 cluster_mesh_audit,
                 cluster_opaque,
@@ -72,6 +74,16 @@ impl GeometryPipelines {
                         depth,
                     )
                     .context("geometry_vis")?;
+                let geometry_vis_cull = pool
+                    .graphics(
+                        &GraphicsPipelineDesc::depth_only(
+                            Vertex(shaders::GEOMETRY_VIS_VERT),
+                            Some(shaders::GEOMETRY_VIS_FRAG),
+                            depth,
+                        )
+                        .with_cull_mode(CullMode::Back),
+                    )
+                    .context("geometry_vis_cull")?;
                 let [cm, cma, co, coa, bm] = if mesh {
                     [
                         pool.raster(
@@ -86,16 +98,22 @@ impl GeometryPipelines {
                             depth,
                         )
                         .context("cluster_mesh_audit")?,
-                        pool.raster(
-                            Mesh(shaders::CLUSTER_MESH_MESH),
-                            Some(shaders::VIS_OPAQUE_FRAG),
-                            depth,
+                        pool.graphics(
+                            &GraphicsPipelineDesc::depth_only(
+                                Mesh(shaders::CLUSTER_MESH_MESH),
+                                Some(shaders::VIS_OPAQUE_FRAG),
+                                depth,
+                            )
+                            .with_cull_mode(CullMode::Back),
                         )
                         .context("cluster_opaque")?,
-                        pool.raster(
-                            Mesh(shaders::CLUSTER_MESH_MESH),
-                            Some(shaders::VIS_OPAQUE_AUDIT_FRAG),
-                            depth,
+                        pool.graphics(
+                            &GraphicsPipelineDesc::depth_only(
+                                Mesh(shaders::CLUSTER_MESH_MESH),
+                                Some(shaders::VIS_OPAQUE_AUDIT_FRAG),
+                                depth,
+                            )
+                            .with_cull_mode(CullMode::Back),
                         )
                         .context("cluster_opaque_audit")?,
                         pool.raster(
@@ -108,7 +126,7 @@ impl GeometryPipelines {
                 } else {
                     [PipelineHandle::null(); 5]
                 };
-                Ok((geometry_vis, cm, cma, co, coa, bm))
+                Ok((geometry_vis, geometry_vis_cull, cm, cma, co, coa, bm))
             })?;
             Ok(Self {
                 gpu_scene_scatter: h[0],
@@ -123,6 +141,7 @@ impl GeometryPipelines {
                 brick_depth_scatter: h[9],
                 brick_soft_rast: h[10],
                 geometry_vis,
+                geometry_vis_cull,
                 cluster_mesh,
                 cluster_mesh_audit,
                 cluster_opaque,

@@ -377,13 +377,31 @@ impl<'a> RenderContext<'a> {
         pipeline: PipelineHandle,
         draw: impl Fn(&SecondaryRecorder<'_>, &DrawBatch) + Sync,
     ) -> Result<Vec<CommandBufferHandle>> {
+        self.record_depth_batches_with_pipeline(batches, format, extent, |_| pipeline, draw)
+    }
+
+    /// Preserve draw order across workers while selecting a per-batch graphics pipeline
+    /// (e.g., single-sided `CullMode::Back` vs two-sided `CullMode::None`) with state-change dedup.
+    pub fn record_depth_batches_with_pipeline(
+        &self,
+        batches: &[DrawBatch],
+        format: Format,
+        extent: Extent2D,
+        pipeline_for: impl Fn(&DrawBatch) -> PipelineHandle + Sync,
+        draw: impl Fn(&SecondaryRecorder<'_>, &DrawBatch) + Sync,
+    ) -> Result<Vec<CommandBufferHandle>> {
         self.workers.try_map_chunks_with_priority(
             engine_jobs::JobPriority::High,
             batches,
             |chunk, ctx| {
                 let rec = self.begin_secondary(ctx.worker_index, format, extent)?;
-                rec.bind_graphics_pipeline(pipeline);
+                let mut bound = PipelineHandle::null();
                 for batch in chunk {
+                    let target = pipeline_for(batch);
+                    if target != bound {
+                        rec.bind_graphics_pipeline(target);
+                        bound = target;
+                    }
                     draw(&rec, batch);
                 }
                 rec.finish()

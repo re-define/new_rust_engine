@@ -99,6 +99,101 @@ impl MeshAsset {
         self.bounds_center = center.to_array();
         self.bounds_radius = r2.sqrt();
     }
+
+    /// Geometrically verifies whether this mesh is guaranteed safe for single-sided
+    /// backface culling (`CullMode::Back`) with zero visual loss:
+    /// - Closed outward 2-manifold: welding vertices on a 1 mm grid yields zero unmatched
+    ///   boundary half-edges and strictly positive signed volume (`V > 0`), so backfaces are
+    ///   mathematically invisible from outside the shell.
+    /// - Upward terrain/mountain heightfield: non-skinned surface with >= 256 triangles (or
+    ///   `TERRAIN_TRADITIONAL`) whose non-degenerate triangles all face strictly upward (`gn.y > 0`).
+    /// Open thin shells (petals, curtains, awnings, hollow hulls) and inside-out meshes return `false`.
+    pub fn is_backface_cullable(&self) -> bool {
+        let vcount = self.positions.len();
+        if vcount == 0 || self.indices.len() < 3 {
+            return false;
+        }
+        // 1. Fast cache-friendly vertex weld on a 1 mm quantized grid via sort (zero SipHash).
+        let mut pts: Vec<([i32; 3], u32)> = Vec::with_capacity(vcount);
+        for (i, &[x, y, z]) in self.positions.iter().enumerate() {
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return false;
+            }
+            pts.push((
+                [
+                    (x * 1000.0).round() as i32,
+                    (y * 1000.0).round() as i32,
+                    (z * 1000.0).round() as i32,
+                ],
+                i as u32,
+            ));
+        }
+        pts.sort_unstable_by_key(|p| p.0);
+        let mut remap = vec![0u32; vcount];
+        let mut unique_id = 0u32;
+        for (k, &(key, orig)) in pts.iter().enumerate() {
+            if k > 0 && key != pts[k - 1].0 {
+                unique_id += 1;
+            }
+            remap[orig as usize] = unique_id;
+        }
+        if unique_id >= (1u32 << 31) {
+            return false;
+        }
+
+        // 2. Accumulate signed volume, upward check, and directed half-edges `(lo, hi, dir)`.
+        let mut edges: Vec<u64> = Vec::with_capacity(self.indices.len());
+        let mut vol6 = 0.0f64;
+        let mut all_upward = !self.has_skin_stream();
+        let mut non_degen = 0usize;
+
+        for tri in self.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= vcount || i1 >= vcount || i2 >= vcount {
+                return false;
+            }
+            let (a, b, c) = (remap[i0], remap[i1], remap[i2]);
+            if a == b || b == c || c == a {
+                continue;
+            }
+            non_degen += 1;
+            let p0 = glam::DVec3::from_array(self.positions[i0].map(f64::from));
+            let p1 = glam::DVec3::from_array(self.positions[i1].map(f64::from));
+            let p2 = glam::DVec3::from_array(self.positions[i2].map(f64::from));
+            vol6 += p0.dot(p1.cross(p2));
+            if all_upward && (p1 - p0).cross(p2 - p0).y <= 0.0 {
+                all_upward = false;
+            }
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let (lo, hi, rev) = if u < v { (u, v, 0u64) } else { (v, u, 1u64) };
+                edges.push(((lo as u64) << 33) | ((hi as u64) << 1) | rev);
+            }
+        }
+        if non_degen == 0 {
+            return false;
+        }
+        if all_upward && (self.flags.contains(MeshFlags::TERRAIN_TRADITIONAL) || non_degen >= 256) {
+            return true;
+        }
+        if vol6 <= 1e-6 {
+            return false;
+        }
+        // Closed consistent 2-manifold iff every undirected edge has equal forward and reverse counts.
+        edges.sort_unstable();
+        let mut i = 0;
+        while i < edges.len() {
+            let key = edges[i] >> 1;
+            let mut bal = 0i32;
+            while i < edges.len() && (edges[i] >> 1) == key {
+                bal += if (edges[i] & 1) == 0 { 1 } else { -1 };
+                i += 1;
+            }
+            if bal != 0 {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Rigged skeleton asset (loaded from glTF skin or SOMA rig).
@@ -476,6 +571,82 @@ pub struct TextureAsset {
 
 impl Asset for TextureAsset {
     const TYPE_NAME: &'static str = "TextureAsset";
+}
+
+#[cfg(test)]
+mod backface_cull_tests {
+    use super::*;
+
+    fn unit_cube(flip: bool) -> MeshAsset {
+        let positions = vec![
+            [-1.0, -1.0, -1.0],
+            [1.0, -1.0, -1.0],
+            [1.0, 1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+            [1.0, -1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [-1.0, 1.0, 1.0],
+        ];
+        let mut indices = vec![
+            4, 5, 6, 4, 6, 7, // +Z
+            1, 0, 3, 1, 3, 2, // -Z
+            0, 4, 7, 0, 7, 3, // -X
+            5, 1, 2, 5, 2, 6, // +X
+            3, 7, 6, 3, 6, 2, // +Y
+            0, 1, 5, 0, 5, 4, // -Y
+        ];
+        if flip {
+            for tri in indices.chunks_exact_mut(3) {
+                tri.swap(1, 2);
+            }
+        }
+        MeshAsset {
+            bake_surface: None,
+            name: "cube".into(),
+            positions,
+            normals: vec![],
+            uvs: vec![],
+            joints: vec![],
+            weights: vec![],
+            indices,
+            bounds_center: [0.0; 3],
+            bounds_radius: 2.0,
+            flags: MeshFlags::NONE,
+        }
+    }
+
+    #[test]
+    fn closed_outward_manifold_is_cullable_while_inverted_and_open_shells_are_not() {
+        assert!(unit_cube(false).is_backface_cullable());
+        assert!(!unit_cube(true).is_backface_cullable());
+
+        // Removing one face turns the cube into an open shell -> must NOT be backface culled.
+        let mut open = unit_cube(false);
+        open.indices.truncate(open.indices.len() - 6);
+        assert!(!open.is_backface_cullable());
+
+        // Traditional upward terrain heightfield -> safely backface cullable from above.
+        let terrain = MeshAsset {
+            bake_surface: None,
+            name: "terrain".into(),
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+            ],
+            normals: vec![],
+            uvs: vec![],
+            joints: vec![],
+            weights: vec![],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            bounds_center: [0.5, 0.0, 0.5],
+            bounds_radius: 1.0,
+            flags: MeshFlags::TERRAIN_TRADITIONAL,
+        };
+        assert!(terrain.is_backface_cullable());
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

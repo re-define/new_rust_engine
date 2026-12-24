@@ -142,16 +142,20 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     bool all_in_front=projection.inFront;
 
     // Near-plane intersections and masked materials always use hardware.
+    // UE Nanite-style per-bin single/two-sided culling: route two-sided HW clusters
+    // to the unculled `cluster_mesh` bin so `cluster_opaque` runs with HW `CullMode::Back`.
     bool has_alpha_cutout = false;
+    bool two_sided = (d.meshFlags & MESH_FLAG_BACKFACE_CULLABLE) == 0u;
     if (is_tri && pc.materials_bda != 0) {
         GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[eff_mat_idx];
         has_alpha_cutout = (mat.pbr_params.z > 0.0);
+        two_sided = two_sided || (mat.extra_slots.w & MAT_FLAG_DOUBLE_SIDED) != 0u;
     }
     bool is_soft_tri = is_tri && all_in_front && (pc.out_soft_tri_bda != 0)
         && fitsMicroTriangleBudget(m.flags, cluster_max_px, cam.cull_limits.y, has_alpha_cutout,
                                    !d.simple && hasSkinPalette(inst,pc.skin_mats_bda));
     bool hardware = admitHardware(args,is_tri && !is_soft_tri,main);
-    bool coverage = has_alpha_cutout || hlodMask(inst)!=0u;
+    bool coverage = has_alpha_cutout || hlodMask(inst)!=0u || two_sided;
     uint front = reserveTriangles(args, main ? CARGS_HW_TRI_PASS1 : CARGS_HW_TRI_PASS2,
                                   hardware && !coverage,main,false);
     uint back = reserveTriangles(args, main ? CARGS_HW_COVERAGE_PASS1 : CARGS_HW_COVERAGE_PASS2,

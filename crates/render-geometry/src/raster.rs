@@ -36,11 +36,17 @@ pub(super) fn hardware(
     };
     let indirect_stride = std::mem::size_of::<DrawIndexedIndirectCmd>() as u32;
     let batches = &env.gpu_scene.draw_batches;
-    let indexed_cmds = env.record_depth_batches(
+    let indexed_cmds = env.record_depth_batches_with_pipeline(
         batches,
         Format::D32Sfloat,
         extent,
-        pipes.geometry_vis,
+        |b| {
+            if b.two_sided {
+                pipes.geometry_vis
+            } else {
+                pipes.geometry_vis_cull
+            }
+        },
         |rec, b| {
             let pc = GeometryPush {
                 camera_bda: cam_bda,
@@ -257,6 +263,7 @@ impl Geometry<'_> {
                 (&scene.targets.vis64_buf, ComputeAtomicOverlap),
             ]
             .into_iter()
+            .chain((!bricks).then_some((&scene.material_table_buf, ComputeStorageRead)))
             .chain((self.audit && !bricks).then_some((&fb.feedback_buf, ComputeAtomicOverlap))),
         );
     }

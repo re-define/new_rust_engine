@@ -187,6 +187,7 @@ pub mod draw_flags {
         PROBE_TRACE_SIDE: u32 = 8;
         DISPATCH_ROW_GROUPS: u32 = 65535;
         MESH_FLAG_INDEX_U16: u32 = 1;
+        MESH_FLAG_BACKFACE_CULLABLE: u32 = 1 << 1;
         INST_FLAG_CAST_SHADOW_NEAR: u32 = 1 << 4;
         INST_FLAG_CAST_SHADOW_FAR: u32 = 1 << 5;
         INST_FLAG_VSM_STATIC_SKIN: u32 = 1 << 6;

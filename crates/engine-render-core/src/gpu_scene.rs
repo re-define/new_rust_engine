@@ -6,8 +6,8 @@ use crate::snapshot::{
     FAR_SHADOW_MIN_RADIUS_M, GpuAssemblyPart, GpuCamera, GpuDrawInstance, GpuFeedbackPacket,
     GpuInstancePatch, GpuMaterial, GpuMeshTableEntry, GpuPrevModel, GpuVertex, GpuVisFrameDesc,
     GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_VSM_STATIC_SKIN,
-    MESH_FLAG_INDEX_U16, RenderSnapshot, encode_material_gpu, mat4_to_rows3,
-    pack_oct_normal_snorm16x2, pack_skin_vertex, pack_unorm8x4,
+    MESH_FLAG_BACKFACE_CULLABLE, MESH_FLAG_INDEX_U16, RenderSnapshot, encode_material_gpu,
+    mat4_to_rows3, pack_oct_normal_snorm16x2, pack_skin_vertex, pack_unorm8x4,
 };
 use crate::virtual_texture::VirtualTextureSystem;
 use anyhow::Result;
@@ -45,6 +45,7 @@ pub struct GpuMeshBuffers {
     pub mesh_idx: u32,
     pub bvh_depth: u32,
     pub dag_asset_id: Option<u32>,
+    pub backface_cullable: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +70,7 @@ impl Default for MeshL1Entry {
                 dag: None,
                 bvh_depth: 0,
                 revision: 0,
+                backface_cullable: false,
             },
         }
     }
@@ -90,6 +92,7 @@ struct MeshDrawInfo {
     dag: Option<u32>,
     bvh_depth: u32,
     revision: u32,
+    backface_cullable: bool,
 }
 impl GpuMeshBuffers {
     fn draw_info(&self) -> MeshDrawInfo {
@@ -104,6 +107,7 @@ impl GpuMeshBuffers {
             dag: self.dag_asset_id,
             bvh_depth: self.bvh_depth,
             revision: self.revision,
+            backface_cullable: self.backface_cullable,
         }
     }
 }
@@ -137,6 +141,7 @@ pub struct DrawBatch {
     pub instance_count: u32,
     pub cast_shadow: bool,
     pub far_shadow_caster: bool,
+    pub two_sided: bool,
 }
 
 /// Central Render Thread GPU Cache holding uploaded meshes, decoupled `VirtualTextureSystem`,
@@ -560,6 +565,12 @@ impl GpuSceneCache {
         let dag_eligible = dag && is_dag_eligible_mesh(&mesh);
         let allow_voxels = policy.allow_voxel_fallback && is_voxel_dag_mesh(&mesh);
         let count = mesh.indices.len() as u32;
+        let backface_cullable = mesh.is_backface_cullable();
+        let cull_flag = if backface_cullable {
+            MESH_FLAG_BACKFACE_CULLABLE
+        } else {
+            0
+        };
 
         // Paged meshes upload the hierarchy and pinned roots. Finer pages
         // arrive on demand without duplicating the source vertex/index buffers.
@@ -588,7 +599,7 @@ impl GpuSceneCache {
                         skin_verts_bda: 0,
                         index_bda: 0,
                         cluster_asset_bda: ca_bda,
-                        mesh_flags: 0,
+                        mesh_flags: cull_flag,
                         index_count: count,
                     },
                 );
@@ -605,6 +616,7 @@ impl GpuSceneCache {
                         mesh_idx,
                         bvh_depth,
                         dag_asset_id: Some(runtime_aid),
+                        backface_cullable,
                     },
                 );
                 return Ok(Some(self.meshes[&key].draw_info()));
@@ -711,7 +723,7 @@ impl GpuSceneCache {
                 skin_verts_bda: s_bda,
                 index_bda: i_bda,
                 cluster_asset_bda: 0,
-                mesh_flags: if use_u16 { MESH_FLAG_INDEX_U16 } else { 0 },
+                mesh_flags: (if use_u16 { MESH_FLAG_INDEX_U16 } else { 0 }) | cull_flag,
                 index_count: count,
             },
         );
@@ -728,6 +740,7 @@ impl GpuSceneCache {
                 mesh_idx,
                 bvh_depth: 1,
                 dag_asset_id: None,
+                backface_cullable,
             },
         );
         Ok(Some(self.meshes[&key].draw_info()))

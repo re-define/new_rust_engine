@@ -15,6 +15,7 @@ struct DagPart {
     float lodScale;
     float inflate;
     uint material;
+    uint meshFlags;
     bool simple;
 };
 
@@ -51,6 +52,7 @@ bool openPart(GpuCamera cam, GpuDrawInstance inst, uint64_t skins, uint part,
         resolveAssemblyEffective(cam,inst,skins,part,mesh,d.material,d.model,d.lod);
     }
     if (mesh.cluster_asset_bda == 0) return false;
+    d.meshFlags = mesh.mesh_flags;
     d.asset = *(GpuClusterAsset*)mesh.cluster_asset_bda;
     d.scale = extentScale(d.model);
     d.lodScale = part == ASSEMBLY_PART_NONE ? d.scale : extentScale(d.lod);

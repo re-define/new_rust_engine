@@ -104,6 +104,15 @@ impl StaticPage {
     pub fn is_fast_geo(&self) -> bool {
         (self.id & FAST_GEO_PAGE_BIT) != 0
     }
+    /// Returns true if any row in this static page has a negative-determinant (mirrored) 3×3 transform.
+    pub fn has_mirrored_rows(&self) -> bool {
+        self.rows.iter().any(|r| {
+            let r0 = Vec3::new(r.model[0][0], r.model[0][1], r.model[0][2]);
+            let r1 = Vec3::new(r.model[1][0], r.model[1][1], r.model[1][2]);
+            let r2 = Vec3::new(r.model[2][0], r.model[2][1], r.model[2][2]);
+            r0.cross(r1).dot(r2) < 0.0
+        })
+    }
 }
 
 pub struct StaticScene {

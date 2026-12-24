@@ -245,7 +245,11 @@ impl GpuSceneCache {
                 dag_inst_cnt += 1;
                 max_bvh_depth = max_bvh_depth.max(mesh.bvh_depth);
             }
-            let group = indexed.add(mesh, flags, 1);
+            let two_sided = mesh.dag.is_none()
+                && (!mesh.backface_cullable
+                    || self.surfaces.is_double_sided(mat_idx)
+                    || item.transform().rotation_scale.determinant() < 0.0);
+            let group = indexed.add(mesh, flags, 1, two_sided);
             tri_sum += (mesh.index_count as u64) / 3;
             prepared.push(PreparedMeta {
                 item,
@@ -370,11 +374,15 @@ impl GpuSceneCache {
                 skeletal_foliage_cnt += n;
             }
             tri_sum += u64::from(n) * u64::from(mesh.index_count / 3);
+            let two_sided = mesh.dag.is_none()
+                && (!mesh.backface_cullable
+                    || self.surfaces.is_double_sided(material)
+                    || page.has_mirrored_rows());
             let binding = blocks::Binding {
                 mesh: mesh.mesh_idx,
                 material,
                 revision: mesh.revision,
-                group: indexed.add(&mesh, flags, n),
+                group: indexed.add(&mesh, flags, n, two_sided),
                 flags,
                 dag: mesh.dag.is_some(),
                 wind: if page.wind { wind } else { None },
@@ -436,11 +444,15 @@ impl GpuSceneCache {
                 skeletal_foliage_cnt += n;
             }
             tri_sum += u64::from(n) * u64::from(mesh.index_count / 3);
+            let two_sided = mesh.dag.is_none()
+                && (!mesh.backface_cullable
+                    || self.surfaces.is_double_sided(material)
+                    || page.has_mirrored_rows());
             let binding = blocks::Binding {
                 mesh: mesh.mesh_idx,
                 material,
                 revision: mesh.revision,
-                group: indexed.add(&mesh, flags, n),
+                group: indexed.add(&mesh, flags, n, two_sided),
                 flags,
                 dag: mesh.dag.is_some(),
                 wind: if page.wind { wind } else { None },

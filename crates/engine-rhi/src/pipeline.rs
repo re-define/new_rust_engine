@@ -338,6 +338,12 @@ impl<'a> GraphicsPipelineDesc<'a> {
     }
 
     #[inline]
+    pub const fn with_cull_mode(mut self, cull_mode: CullMode) -> Self {
+        self.cull_mode = cull_mode;
+        self
+    }
+
+    #[inline]
     pub const fn with_specialization(mut self, entries: &'a [SpecializationEntry]) -> Self {
         self.specialization = entries;
         self

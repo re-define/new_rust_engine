@@ -73,10 +73,15 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Phase B: UE `SetupTriangle<256>` Fixed-Point 24.8 Subpixel Scanline Rasterizer!
+    // Phase B: UE `SetupTriangle<256, bBackFaceCull>` Fixed-Point 24.8 Subpixel Scanline Rasterizer!
     uint* m_tris = (uint*)(page_bda + uint64_t(hdr.triangles_off));
     uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
-
+    bool two_sided = (eff_mesh.mesh_flags & MESH_FLAG_BACKFACE_CULLABLE) == 0u
+        || cam.cull_materials_bda == 0ull
+        || (((GpuMaterial*)cam.cull_materials_bda)[eff_mat_idx].extra_slots.w & MAT_FLAG_DOUBLE_SIDED) != 0u;
+    // Vulkan Reverse-Z Y-flipped screen coordinates (+X right, +Y down):
+    // world-space CCW front faces have `area < 0` when `det(model) > 0`, and `area > 0` when mirrored.
+    bool flip_winding = determinant((float3x3)model) < 0.0;
 
     uint box=0, covered=0, lost=0;
     for (uint t = gtid.x; t < tcnt; t += 64u) {
@@ -87,6 +92,14 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
         if ((sBehind[i0] | sBehind[i1] | sBehind[i2]) != 0u) continue;
 
         int2 v0 = sSubPx[i0], v1 = sSubPx[i1], v2 = sSubPx[i2];
+        // GeometryTuning bounds each projected component and checks the
+        // i32 cross product at compile time. Use differences only so the
+        // viewport origin does not enter the product. Keep all 16 fractional bits.
+        int2 a = v1-v0, b = v2-v0;
+        int area = a.x*b.y-a.y*b.x;
+        if (area==0) continue;
+        if (!two_sided && (flip_winding ? (area < 0) : (area > 0))) continue;
+
         // Intersect the pixel-center bounding box with the viewport.
         int min_x = max((min(v0.x, min(v1.x, v2.x)) + 127) >> 8, 0);
         int max_x = min((max(v0.x, max(v1.x, v2.x)) - 128) >> 8, int(scr_w) - 1);
@@ -94,12 +107,6 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
         int max_y = min((max(v0.y, max(v1.y, v2.y)) - 128) >> 8, int(scr_h) - 1);
         if (min_x > max_x || min_y > max_y) continue;
 
-        // GeometryTuning bounds each projected component and checks the
-        // i32 cross product at compile time. Use differences only so the
-        // viewport origin does not enter the product. Keep all 16 fractional bits.
-        int2 a = v1-v0, b = v2-v0;
-        int area = a.x*b.y-a.y*b.x;
-        if (area==0) continue;
         int winding = area>0 ? 1 : -1;
         int2 e0 = (v2-v1)*winding, e1 = -b*winding, e2 = a*winding;
         int2 p = int2(min_x,min_y)*256+128;

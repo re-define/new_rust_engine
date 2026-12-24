@@ -87,9 +87,15 @@ void ms_main(
         verts[i] = o;
     }
 
+    // UE Nanite `bReverseWindingOrder`: mirrored instances (`det < 0`) swap (i1, i2) so
+    // hardware `CullMode::Back` always culls true geometric backfaces.
+    bool reverse_winding = determinant((float3x3)model) < 0.0;
     for (uint t = gtid.x; t < tcnt; t += 32u) {
         uint packed = page_tris[m.triangle_offset + t];
-        tris[t] = uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
+        uint i0 = packed & 0xFFu;
+        uint i1 = (packed >> 8u) & 0xFFu;
+        uint i2 = (packed >> 16u) & 0xFFu;
+        tris[t] = reverse_winding ? uint3(i0, i2, i1) : uint3(i0, i1, i2);
         ClusterPrimOut po;
         po.vis_meta = uint3(packVisDagTri(pc.pass_bit, slot, t), eff_mat_idx, hlodMask(inst));
         prims[t] = po;

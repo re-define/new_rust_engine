@@ -28,6 +28,7 @@ struct Entry {
 #[derive(Default)]
 pub(crate) struct SurfacePool {
     entries: HashMap<MaterialKey, Entry>,
+    slot_double_sided: Vec<bool>,
     references: HashMap<TextureKey, usize>,
     free: Vec<u32>,
     pub(super) epoch: u64,
@@ -36,6 +37,14 @@ pub(crate) struct SurfacePool {
 }
 
 impl SurfacePool {
+    #[inline]
+    pub(super) fn is_double_sided(&self, slot: u32) -> bool {
+        self.slot_double_sided
+            .get(slot as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
     pub(crate) fn slot(&self, key: MaterialKey) -> crate::ray_scene::RayMaterial {
         self.entries
             .get(&key)
@@ -254,6 +263,13 @@ impl GpuSceneCache {
         }
         self.surfaces.revision = self.surfaces.revision.wrapping_add(1).max(1);
         encoded.revision = self.surfaces.revision;
+        let double_sided =
+            (encoded.extra_slots[3] & engine_assets::MaterialFlags::DOUBLE_SIDED.0) != 0;
+        let s_idx = slot as usize;
+        if self.surfaces.slot_double_sided.len() <= s_idx {
+            self.surfaces.slot_double_sided.resize(s_idx + 1, false);
+        }
+        self.surfaces.slot_double_sided[s_idx] = double_sided;
         let entry = self.surfaces.entries.get_mut(&key).unwrap();
         entry.cutout = m.alpha_cutoff > 0.;
         entry.interpreted = encoded.program != 0;

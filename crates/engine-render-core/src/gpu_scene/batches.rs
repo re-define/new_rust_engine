@@ -64,7 +64,7 @@ pub(super) struct IndexedBatches {
 }
 impl IndexedBatches {
     #[inline]
-    pub fn add(&mut self, m: &MeshDrawInfo, flags: u32, count: u32) -> u32 {
+    pub fn add(&mut self, m: &MeshDrawInfo, flags: u32, count: u32, two_sided: bool) -> u32 {
         if m.dag.is_some() {
             return 0;
         }
@@ -77,7 +77,9 @@ impl IndexedBatches {
         if let Some(&slot) = self.group_to_entry.get(g)
             && slot != u16::MAX
         {
-            self.entries[slot as usize].2.instance_count += count;
+            let entry = &mut self.entries[slot as usize].2;
+            entry.instance_count += count;
+            entry.two_sided |= two_sided;
             return group;
         }
         if g >= self.group_to_entry.len() {
@@ -97,6 +99,7 @@ impl IndexedBatches {
                 instance_count: count,
                 cast_shadow: cast,
                 far_shadow_caster: far,
+                two_sided,
             },
         ));
         group
@@ -127,7 +130,7 @@ impl IndexedBatches {
             GpuSceneCache::MAX_BATCHES
         );
         self.entries
-            .sort_unstable_by_key(|(encoding, group, _)| (*encoding, *group));
+            .sort_unstable_by_key(|(encoding, group, draw)| (*encoding, draw.two_sided, *group));
         batches.clear();
         table.clear();
         let mut base = 0u32;
@@ -179,27 +182,29 @@ mod tests {
             dag: None,
             bvh_depth: 0,
             revision: 1,
+            backface_cullable: true,
         };
         let narrow = mesh(24, 36);
         let wide = mesh(8, 9000 * 3);
         let mut trial = IndexedBatches::default();
-        trial.add(&wide, 0, WIDE_SLOTS as u32);
+        trial.add(&wide, 0, WIDE_SLOTS as u32, false);
         assert!(trial.fits());
-        trial.add(&wide, 0, 1);
+        trial.add(&wide, 0, 1, false);
         assert!(!trial.fits());
         let mut table = Vec::new();
         let mut batches = Vec::new();
         for n in [10, 200, 1] {
             let mut frame = IndexedBatches::default();
-            let a = frame.add(&narrow, 0, 10000);
-            let b = frame.add(&narrow, INST_FLAG_CAST_SHADOW_NEAR, 12);
+            let a = frame.add(&narrow, 0, 10000, false);
+            let b = frame.add(&narrow, INST_FLAG_CAST_SHADOW_NEAR, 12, false);
             let c = frame.add(
                 &wide,
                 INST_FLAG_CAST_SHADOW_NEAR | INST_FLAG_CAST_SHADOW_FAR,
                 n,
+                false,
             );
             assert_eq!((a, b, c), (72, 73, 26));
-            assert_eq!(frame.add(&narrow, 0, 9), a);
+            assert_eq!(frame.add(&narrow, 0, 9, false), a);
             frame.finish(&mut batches, &mut table)?;
             assert_eq!(table[c as usize], 0);
             assert_eq!(table[a as usize], 1 | (n << 12));
