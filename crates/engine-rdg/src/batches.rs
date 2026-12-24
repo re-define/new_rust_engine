@@ -85,6 +85,7 @@ struct OffloadWave {
 ///    overlapping multi-wave execution without cyclic queue deadlocks!
 fn place_multi_wave(
     mut offload_queue: Vec<Option<RhiQueueKind>>,
+    systems: &[GpuSystem],
     deps: &Dependencies,
 ) -> (Vec<usize>, Vec<OffloadWave>) {
     let n = offload_queue.len();
@@ -122,11 +123,12 @@ fn place_multi_wave(
                 .unwrap_or(n);
         }
 
-        // Sort candidates by `(earliest[i], latest[i], i)`.
-        // Since any DAG edge `p -> c` implies `earliest[p] <= earliest[c]`, `latest[p] <= latest[c]`,
-        // and `p < c`, this key is guaranteed to be a valid topological order while clustering
-        // early-fork passes (e.g. RayScene, Sky, LightGrid) together before mid-frame passes (e.g. GTAO).
-        candidates.sort_unstable_by_key(|&i| (earliest[i], latest[i], i));
+        // Sort candidates by Earliest Deadline First `(latest[i], earliest[i], i)`.
+        // Since any DAG edge `p -> c` implies `latest[p] <= latest[c]`, `earliest[p] <= earliest[c]`,
+        // and `p < c`, this key is guaranteed to be a valid topological order while keeping
+        // earlier-joining waves (e.g. RayScene TLAS before RayShadows, MegaLights before Direct)
+        // ahead of later-joining waves (e.g. RadianceTrace overlapping Direct + WorldCache).
+        candidates.sort_unstable_by_key(|&i| (latest[i], earliest[i], i));
 
         let mut waves: Vec<OffloadWave> = Vec::new();
         let mut changed = false;
@@ -166,11 +168,19 @@ fn place_multi_wave(
                 let last = &mut waves[last_idx];
                 let merged_fork = last.fork.max(raw_fork);
                 let merged_join = last.join.min(raw_join);
-                // Start a fresh AsyncCompute wave instead of delaying an earlier wave's fork
-                // past significant graphics work (but keep end-of-frame Transfer readbacks
-                // coalesced into one batch to avoid fragmenting mid-frame Graphics submissions).
+                // Start a fresh AsyncCompute wave when:
+                // 1) `raw_fork > last.fork` (do not delay an earlier wave's fork past graphics work), OR
+                // 2) `raw_join > last.join` AND `last` contains an `Acceleration` build (TLAS/BLAS),
+                //    so TLAS signals `MegaGeometryRayShadows` immediately instead of being delayed by
+                //    later-joining ALU passes (e.g. `OccluderScanX`), without splitting mid-frame
+                //    bandwidth-heavy compute passes into L2-contention windows over `Temporal/SpatialDirect`.
+                // Keep Transfer readbacks coalesced into one batch.
+                let last_has_accel = last
+                    .members
+                    .iter()
+                    .any(|&m| matches!(systems[m].kind, GpuCommand::Acceleration(_)));
                 let can_split = q == RhiQueueKind::AsyncCompute
-                    && raw_fork > last.fork
+                    && (raw_fork > last.fork || (raw_join > last.join && last_has_accel))
                     && raw_fork.max(*cur_fork) + 1 < raw_join
                     && raw_join >= *cur_join;
                 if !can_split && merged_fork + 1 < merged_join && merged_join >= prev_same_join {
@@ -245,7 +255,7 @@ pub(super) fn schedule_batches(
         );
     }
 
-    let (graphics, waves) = place_multi_wave(initial, deps);
+    let (graphics, waves) = place_multi_wave(initial, systems, deps);
     if waves.is_empty() {
         return (
             vec![BatchPlan::new(Graphics, (0..systems.len()).collect())],
