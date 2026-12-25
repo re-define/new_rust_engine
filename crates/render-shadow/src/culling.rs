@@ -51,17 +51,17 @@ pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmCo
         static_low: s.world.active_static_low,
     };
     let buffers = [
-        (&s.world.instances_gpu_buf, Read),
-        (&vsm.mapping_buf, Read),
-        (&vsm.wanted_buf, Read),
-        (&fb.indirect_near_buf, Update),
-        (&fb.indirect_far_buf, Update),
-        (&vsm.visible_near_buf, Write),
-        (&vsm.visible_far_buf, Write),
-        (&fb.draw_groups_buf, Read),
+        (s.world.instances_gpu_buf.handle, Read),
+        (vsm.mapping_buf.handle, Read),
+        (vsm.wanted_buf.handle, Read),
+        (fb.indirect_near_buf.handle, Update),
+        (fb.indirect_far_buf.handle, Update),
+        (vsm.visible_near_buf.handle, Write),
+        (vsm.visible_far_buf.handle, Write),
+        (fb.draw_groups_buf.handle, Read),
     ]
     .into_iter()
-    .map(|(b, usage)| (rdg.track_buffer(b.handle), usage))
+    .map(|(h, usage)| (rdg.track_buffer(h), usage))
     .collect();
     rdg.add_system(
         "IndexedShadowCull",

@@ -48,19 +48,13 @@ struct Motion<'a> {
 }
 impl Motion<'_> {
     fn get(&self, id: EntityId) -> Option<SuspendedVelocity> {
-        let rows = &self.previous.dynamic_transforms;
+        let rows = &self.previous.bodies;
         let indices = self
             .indices
-            .get_or_init(|| rows.iter().enumerate().map(|(i, t)| (t.0, i)).collect());
+            .get_or_init(|| rows.iter().enumerate().map(|(i, s)| (s.entity, i)).collect());
         let &i = indices.get(&id)?;
-        Some(SuspendedVelocity(
-            rows[i].3,
-            self.previous
-                .angular_velocities
-                .get(i)
-                .copied()
-                .unwrap_or_default(),
-        ))
+        let s = rows[i];
+        Some(SuspendedVelocity(s.linear_velocity, s.angular_velocity))
     }
 }
 
@@ -139,10 +133,10 @@ impl BodyBindings {
             world.set_tags(id, tags);
             world.set_entity_domain_active(id, SimulationDomain::Physics, false);
         } else {
-            if world
-                .location(id)
-                .is_some_and(|l| l.activity.physics || (fixed && l.activity.mover))
-            {
+            if world.location(id).is_some_and(|l| {
+                let a = l.activity();
+                a.physics || (fixed && a.mover)
+            }) {
                 tags.insert(EntityTags::PHYSICS_ACTIVE);
             }
             world.set_tags(id, tags);
@@ -185,7 +179,7 @@ impl BodyBindings {
         let extras: Vec<DVec3> = world.simulation_origins().to_vec();
         let tracked_set = &mut self.tracked_set;
         self.tracked.retain(|&id| {
-            let Some(loc_physics) = world.location(id).map(|loc| loc.activity.physics) else {
+            let Some(loc_physics) = world.location(id).map(|loc| loc.activity().physics) else {
                 tracked_set.remove(&id);
                 return false;
             };
@@ -341,8 +335,8 @@ impl BodyBindings {
             {
                 let mut tags = row.tags | EntityTags::PHYSICS_CAPABLE;
                 if world.location(id).is_some_and(|loc| {
-                    loc.activity.physics
-                        || (loc.activity.mover && tags.contains(EntityTags::STATIC_COLLIDER))
+                    let a = loc.activity();
+                    a.physics || (a.mover && tags.contains(EntityTags::STATIC_COLLIDER))
                 }) {
                     tags.insert(EntityTags::PHYSICS_ACTIVE);
                 }

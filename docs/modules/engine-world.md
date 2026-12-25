@@ -35,7 +35,7 @@ crates/engine-world/src/
 ├── scene_graph.rs              # 双链表兄弟 O(1) 摘除与拓扑深度维护的 SceneGraph
 ├── light.rs                    # 7 类光源 LightKind 与 LightComponent
 ├── world.rs                    # World 主门面 (含 set_visible / is_visible 零迁移可见性切换)
-│   ├── registry.rs             # EntityLocation 与代际 EntityRegistry
+│   ├── registry.rs             # 32B 缓存行对齐 EntityLocation (半缓存行零分裂) 与代际 EntityRegistry
 │   ├── spatial.rs              # SpatialStore 64 KiB 块分配、滞回跨块迁移与 PromotedActor 晋升
 │   ├── hierarchy.rs            # ChildOf / BoneSocketAttachment 挂载与单趟拓扑深度变换传播
 │   ├── inspect.rs              # 块/实体零分配遍历器与 Studio UI 区块网格摘要
@@ -46,7 +46,7 @@ crates/engine-world/src/
 │   ├── index.rs                # Z/X 二分排序索引 + LooseHierarchicalGrid 联合候选集 StreamIndex
 │   ├── queue.rs                # StreamQueue 异步 IoPool 读取队列 (MAX_PENDING=32，支持提权与抢占取消)
 │   └── view.rs                 # StreamView 俯仰极点平滑扇形增益、速度调制优先级与量化位姿哈希
-└── ecs.rs                      # ECS 核心容器
+└── ecs.rs                      # ECS 核心容器与 16B 对齐线性字节带 Commands (零 Box 堆分配、跨帧容量复用、异常/Drop 零泄漏)
     ├── archetype.rs            # Column, Packed(512位脏掩码+last_added+ComponentTicks), PageContentionMask(256-bit+active), Table
     ├── pages.rs                # 32 KiB 分页 Archetype (流式 Cell 页与 Runtime 页物理隔离, ActivityMasks, RowMask 交集运算)
     ├── presentation.rs         # 内置组件与 7-bit 组合签名 O(1) 预建表缓存 (spawn_tables: [usize; 128])
@@ -59,10 +59,10 @@ crates/engine-world/src/
     ├── messages.rs             # MessageBus / MessageCursor<M> 双 Epoch 消息通道与 ObserverRegistry
     ├── resources.rs            # 单例资源 Resources 与惰性写刻度守卫 ResMut<R>
     ├── query_typed.rs          # Added<T>, Changed<T>, With<T>, Without<T>, ComponentDelta<T>
-    ├── select.rs               # 别名安全稀疏批量可变借用 select_mut / select_pair_mut 与 column_reader
+    ├── select.rs               # 别名安全稀疏批量可变借用 select_mut / select_pair_mut / select_pair_with_mut 与 column_reader (全对称支持 Table 与 Sparse)
     └── schedule.rs             # 10 阶段 Phase, SystemSet, 自适应 WaveCost 并行门控与读写冒险图编译
         ├── query.rs            # QueryBuilder 与页视图 PageView (含精确行级 matching_indices / contention_words)
-        └── execute.rs          # 基于 ScopedJobGraph 的无波次屏障并行 DAG 执行器（256-bit 无别名争用追踪 + 行级 Changed/Added 掩码）
+        └── execute.rs          # 基于 ScopedJobGraph 的无波次屏障并行 DAG 执行器（256-bit 无别名争用追踪 + Table/Sparse 全对称行级 With/Without/Changed/Added 掩码）
 ```
 
 ---

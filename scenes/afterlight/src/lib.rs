@@ -250,11 +250,12 @@ fn run_transit(
         )?;
         fleet.push((line.clone(), cars));
     }
+    use engine_runtime::{GraphProduct, GraphSystem, wprod, wsys};
     builder.world_graph().add(
         engine_runtime::SystemSpec::new("AfterlightTransit")
-            .after(&["StreamingCommit"])
-            .before(&["PreSimulation"])
-            .reads(&[<engine_runtime::wprod::FrameTime as engine_runtime::GraphProduct>::NAME])
+            .after(&[wsys::StreamingCommit::NAME])
+            .before(&[wsys::PreSimulation::NAME])
+            .reads(&[wprod::FrameTime::NAME])
             .writes(&["TransitTransform"]),
         move |_, ctx, cmd| {
             if ctx.time.input.game_s() == 0. {

@@ -443,7 +443,7 @@ impl World {
             for cb in &callbacks {
                 cb(&*boxed, self, &mut commands);
             }
-            if !commands.0.is_empty() {
+            if !commands.is_empty() {
                 let _ = commands.apply(self);
             }
         }

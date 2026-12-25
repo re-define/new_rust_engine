@@ -15,6 +15,7 @@
 | `AssetHandle<T>` | **8 B** | `{ id: AssetId, _marker: PhantomData<fn() -> T> }` | 零运行时开销强类型句柄，编译期自动具备 `Copy + Send + Sync`（不要求 `T: Copy`）。 |
 | `EntityTags` | **16 B** | `#[repr(transparent)] pub struct EntityTags(pub u128)` | 低位存核心空间/移动性/可见性标志，高位存仿真域活跃位。 |
 | `Transform` | **48 B** | `pos:[f32;3] + pad:4B + rot:[f32;4] + scale:[f32;3] + pad:4B` | 相对所属世界区块（128 m Cell）原点的局部单精度刚体/缩放变换，16B SIMD 对齐。 |
+| `EntityLocation` | **32 B** | `generation` + `block_id` + `page` + `source_packed(28b row\|4b layer)` + `chunk_xyz:[i16;3]` + `row_index:u16` + `table:u16` + `table_row:u16` + `flags:u8` + `activity_bits:u8` + `_reserved:u16` | 精确半个 64B 缓存行、零跨行分裂（`#[repr(C)]`，`±4,194 km @ 128 m`），单条 `EntityRegistry` 索引项从 44/48 B 紧缩至 32 B。 |
 
 ### 1.2 64 KiB `SpatialBlock` 缓存行对齐 SoA 布局（`engine-world/src/block_soa.rs`）
 

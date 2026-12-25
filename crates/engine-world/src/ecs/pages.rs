@@ -155,7 +155,7 @@ impl Archetype {
         self.pages.iter_mut().filter(|p| !p.ids.is_empty())
     }
     pub fn allocate(&mut self, loc: &EntityLocation) -> (usize, usize) {
-        let cell = loc.authored.then_some(loc.chunk_coord);
+        let cell = loc.is_authored().then_some(loc.chunk_coord());
         let owner = match cell {
             Some(k) => self.cells.entry(k).or_default(),
             None => &mut self.runtime,
@@ -217,7 +217,7 @@ impl Archetype {
         }
         for id in &page.ids {
             let loc = &mut registry.locations[id.index as usize];
-            loc.table = table as u32;
+            loc.table = u16::try_from(table).expect("archetype count fits in u16");
             loc.page = index as u32;
         }
         debug_assert_eq!(page.cols.keys, self.keys);
@@ -287,7 +287,7 @@ impl Archetype {
             }
             for id in page.ids.drain(..) {
                 let loc = &mut registry.locations[id.index as usize];
-                debug_assert!(loc.authored && loc.chunk_coord == cell);
+                debug_assert!(loc.is_authored() && loc.chunk_coord() == cell);
                 loc.table = 0;
                 loc.page = 0;
                 loc.table_row = 0;

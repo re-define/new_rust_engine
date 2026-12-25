@@ -1468,11 +1468,12 @@ pub(super) fn install(
     let mut fleet = agents;
     let mut scratch = TrafficSimScratch::with_capacity(vehicle_count);
 
+    use engine_runtime::{GraphProduct, GraphSystem, wprod, wsys};
     builder.world_graph().add(
         engine_runtime::SystemSpec::new("AfterlightTraffic")
-            .after(&["StreamingCommit"])
-            .before(&["PreSimulation"])
-            .reads(&[<engine_runtime::wprod::FrameTime as engine_runtime::GraphProduct>::NAME])
+            .after(&[wsys::StreamingCommit::NAME])
+            .before(&[wsys::PreSimulation::NAME])
+            .reads(&[wprod::FrameTime::NAME])
             .writes(&["TrafficTransform", "VehicleTrafficState"]),
         move |world, ctx, cmd| {
             let frame_id = ctx.time.frame_id;

@@ -352,6 +352,40 @@ impl AssetRegistry {
         storage.items.read().get(&handle.id).cloned()
     }
 
+    /// Replace an existing asset's backing `Arc<T>` in-place WITHOUT advancing the global or
+    /// per-type change journals (used for cold CPU payload compaction after GPU upload).
+    pub fn compact_in_place<T: Asset>(&self, id: AssetId, f: impl FnOnce(&T) -> Option<T>) -> bool {
+        let map = self.storages.read();
+        let Some(storage) = map
+            .get(&TypeId::of::<T>())
+            .and_then(|s| s.as_any().downcast_ref::<TypedStorage<T>>())
+        else {
+            return false;
+        };
+        let mut items = storage.items.write();
+        let Some(existing) = items.get(&id) else {
+            return false;
+        };
+        let Some(replacement) = f(existing.as_ref()) else {
+            return false;
+        };
+        items.insert(id, Arc::new(replacement));
+        true
+    }
+
+    /// Compact cold CPU geometry arrays on a static `MeshAsset` tagged with
+    /// [`crate::MeshCpuRetention::ReleaseAfterGpuUpload`]. Returns freed heap bytes without
+    /// advancing any asset change cursor.
+    pub fn release_mesh_cpu_geometry(&self, id: AssetId) -> usize {
+        let mut freed = 0usize;
+        self.compact_in_place::<crate::MeshAsset>(id, |mesh| {
+            let (compacted, bytes) = mesh.compacted_without_cpu_geometry()?;
+            freed = bytes;
+            Some(compacted)
+        });
+        freed
+    }
+
     pub fn iter<T: Asset>(&self) -> Vec<(AssetHandle<T>, Arc<T>)> {
         let map = self.storages.read();
         let Some(storage) = map

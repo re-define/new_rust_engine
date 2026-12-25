@@ -269,7 +269,17 @@ impl QueryBuilder {
         self
     }
 
-    /// Filter: matching archetypes must NOT carry `T`.
+    /// Filter: matching entities must carry `T` (supports both `Table` and `Sparse` components).
+    pub fn with<T: Component>(mut self) -> Self {
+        let ty = TypeId::of::<T>();
+        self.record::<T>();
+        if !self.access.with.contains(&ty) {
+            self.access.with.push(ty);
+        }
+        self
+    }
+
+    /// Filter: matching entities must NOT carry `T` (supports both `Table` and `Sparse` components).
     pub fn without<T: Component>(mut self) -> Self {
         let ty = TypeId::of::<T>();
         self.record::<T>();
@@ -412,18 +422,28 @@ impl Access {
         self.reads.is_empty() && self.writes.is_empty() && self.with.is_empty()
     }
 
-    pub(super) fn tables(&self, c: &Components) -> Arc<[usize]> {
+    pub(super) fn tables(
+        &self,
+        c: &Components,
+        meta: &crate::ecs::ComponentRegistry,
+    ) -> Arc<[usize]> {
         let mut required =
             Vec::with_capacity(self.reads.len() + self.writes.len() + self.with.len());
         for &ty in self.writes.iter().chain(&self.reads).chain(&self.with) {
-            if !required.contains(&ty) {
+            if !meta.is_sparse(ty) && !required.contains(&ty) {
                 required.push(ty);
             }
         }
         if required.is_empty() {
             return Arc::default();
         }
-        c.plan_filtered(&required, &self.without)
+        let excluded: Vec<TypeId> = self
+            .without
+            .iter()
+            .copied()
+            .filter(|&ty| !meta.is_sparse(ty))
+            .collect();
+        c.plan_filtered(&required, &excluded)
     }
 }
 

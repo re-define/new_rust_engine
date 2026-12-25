@@ -391,12 +391,12 @@ impl Components {
         }
         if to != 0 {
             let target = &mut registry.locations[id.index as usize];
-            target.table = to as u32;
+            target.table = u16::try_from(to).expect("archetype count fits in u16");
             target.page = dst_page as u32;
             target.table_row = new as u16;
             let page = &mut b.pages[dst_page];
             page.ids.push(id);
-            page.active.set(new, loc.activity);
+            page.active.set(new, loc.activity());
         }
         (dst_page, new)
     }
@@ -435,8 +435,8 @@ impl Components {
         self.tables[loc.table as usize].pages.get(loc.page as usize)
     }
     pub(crate) fn set_active(&mut self, loc: &mut EntityLocation, activity: crate::SystemActivity) {
-        let changed = loc.activity != activity;
-        loc.activity = activity;
+        let changed = loc.activity() != activity;
+        loc.set_activity(activity);
         if !changed {
             return;
         }
@@ -497,7 +497,7 @@ impl World {
             set.iter().filter(move |&(id, _)| {
                 self.registry
                     .location(id)
-                    .is_some_and(|loc| loc.activity.contains(domain))
+                    .is_some_and(|loc| loc.activity().contains(domain))
             })
         });
         table_iter.chain(sparse_iter)

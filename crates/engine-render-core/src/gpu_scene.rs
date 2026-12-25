@@ -1080,7 +1080,7 @@ impl GpuSceneCache {
         size: u64,
         usage: BufferUsage,
         location: MemoryLocation,
-    ) -> Result<GpuBuffer> {
+    ) -> Result<crate::RenderBuffer> {
         GpuBuffer::new(
             Arc::clone(&self.shared.device),
             class,
@@ -1089,6 +1089,34 @@ impl GpuSceneCache {
             usage,
             location,
         )
+        .map(crate::RenderBuffer::from_vulkan)
+    }
+
+    /// Compact cold CPU geometry arrays on static resident meshes opted into
+    /// [`engine_assets::MeshCpuRetention::ReleaseAfterGpuUpload`].
+    /// When `ray_tracing_active` is true, waits until the mesh's static BLAS is resident in
+    /// `RayScene` before releasing CPU geometry so lazy RT builds never lose source vertices.
+    pub fn release_cold_mesh_cpu_geometry(
+        &self,
+        assets: &AssetRegistry,
+        ray_tracing_active: bool,
+    ) -> usize {
+        let mut freed = 0usize;
+        for &(id, _, _) in self.world.meshes.keys() {
+            let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
+                continue;
+            };
+            if mesh.cpu_retention() != engine_assets::MeshCpuRetention::ReleaseAfterGpuUpload
+                || mesh.is_cpu_geometry_released()
+            {
+                continue;
+            }
+            if ray_tracing_active && !self.world.rays.has_static_blas(id) {
+                continue;
+            }
+            freed += assets.release_mesh_cpu_geometry(id);
+        }
+        freed
     }
 
     /// Backend-agnostic hardware capability summary (mesh shaders, ray tracing tiers, limits).
@@ -1119,7 +1147,7 @@ impl GpuSceneCache {
         usage: ImageUsage,
         aspect: ImageAspect,
         mip_levels: u32,
-    ) -> Result<engine_rhi_vulkan::GpuImage> {
+    ) -> Result<crate::RenderImage> {
         engine_rhi_vulkan::GpuImage::new_2d(
             Arc::clone(&self.shared.device),
             class,
@@ -1131,20 +1159,17 @@ impl GpuSceneCache {
             aspect,
             mip_levels,
         )
+        .map(crate::RenderImage::from_vulkan)
     }
 
-    pub fn register_sampled_image(
-        &self,
-        image: &engine_rhi_vulkan::GpuImage,
-        layout: ImageLayout,
-    ) -> u32 {
+    pub fn register_sampled_image(&self, image: &crate::RenderImage, layout: ImageLayout) -> u32 {
         self.shared
             .bindless
-            .register_sampled_image(image.view, layout)
+            .register_sampled_image(image.inner.view, layout)
     }
 
-    pub fn register_storage_image(&self, image: &engine_rhi_vulkan::GpuImage) -> u32 {
-        self.shared.bindless.register_storage_image(image.view)
+    pub fn register_storage_image(&self, image: &crate::RenderImage) -> u32 {
+        self.shared.bindless.register_storage_image(image.inner.view)
     }
 
     /// Submit one-shot synchronous initialization barriers/fills via backend-agnostic `ImmediateEncoder`.

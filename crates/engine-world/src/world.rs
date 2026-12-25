@@ -350,15 +350,15 @@ impl World {
     /// Return the stable authored chunk coordinate and slot key for a streamed entity.
     pub fn authored_slot_key(&self, id: EntityId) -> Option<(IVec3, crate::AuthoredSlotKey)> {
         let loc = self.registry.location(id)?;
-        if !loc.authored || loc.persistent {
+        if !loc.is_authored() || loc.is_persistent() {
             return None;
         }
-        let layer = crate::AuthoredLayerKind::from_u8(loc.source_layer)?;
+        let layer = crate::AuthoredLayerKind::from_u8(loc.source_layer())?;
         Some((
-            loc.chunk_coord,
+            loc.chunk_coord(),
             crate::AuthoredSlotKey {
                 layer,
-                index: loc.source_row,
+                index: loc.source_row(),
             },
         ))
     }
@@ -409,12 +409,12 @@ impl World {
             );
         }
         let loc = self.registry.location(id)?;
-        if loc.source_layer == RUNTIME_PERSISTED_SOURCE_LAYER {
+        if loc.source_layer() == RUNTIME_PERSISTED_SOURCE_LAYER {
             return self
                 .persistence
-                .chunk_delta(loc.chunk_coord)?
+                .chunk_delta(loc.chunk_coord())?
                 .runtime_entities
-                .get(loc.source_row as usize)
+                .get(loc.source_row() as usize)
                 .map(|r| r.custom_state.as_slice());
         }
         None
@@ -436,12 +436,12 @@ impl World {
         let Some(loc) = self.registry.location(id) else {
             return false;
         };
-        if loc.persistent || !loc.authored {
+        if loc.is_persistent() || !loc.is_authored() {
             return true;
         }
         self.spatial
             .chunks
-            .get(&loc.chunk_coord)
+            .get(&loc.chunk_coord())
             .is_some_and(|c| c.residency == ChunkResidency::Activated)
     }
 
@@ -483,8 +483,8 @@ impl World {
     /// runtime entities have no dependency on an authored layer.
     pub fn authored_cell(&self, id: EntityId) -> Option<IVec3> {
         let loc = self.registry.locations.get(id.index as usize)?;
-        (loc.alive && loc.generation == id.generation && !loc.persistent && loc.authored)
-            .then_some(loc.chunk_coord)
+        (loc.is_alive() && loc.generation == id.generation && !loc.is_persistent() && loc.is_authored())
+            .then_some(loc.chunk_coord())
     }
 
     /// Spawn an entity into its owning spatial chunk (or Persistent Layer if `PERSISTENT`/`LIGHT_INFINITE`).
@@ -570,21 +570,21 @@ impl World {
         };
 
         let loc = &mut self.registry.locations[id.index as usize];
-        loc.alive = true;
-        loc.authored = authored.is_some() && !is_persistent;
+        loc.set_alive(true);
+        let is_authored = authored.is_some() && !is_persistent;
+        loc.set_authored(is_authored);
         // Authored streamed cells start simulation-inert until Physics/UAF/Mover/AI
         // independently activate their own domains over Activated entities.
-        loc.activity = if loc.authored {
+        loc.set_activity(if is_authored {
             SystemActivity::NONE
         } else {
             SystemActivity::ALL
-        };
-        loc.persistent = is_persistent;
-        loc.chunk_coord = chunk_coord;
+        });
+        loc.set_persistent(is_persistent);
+        loc.set_chunk_coord(chunk_coord);
         loc.block_id = bid;
         loc.row_index = ridx;
-        loc.source_row = 0;
-        loc.source_layer = authored.map_or(0, |(_, layer)| layer.kind() as u8);
+        loc.set_source(0, authored.map_or(0, |(_, layer)| layer.kind() as u8));
 
         self.components
             .spawn_columns(&mut self.registry, id, &mut desc);
@@ -624,10 +624,10 @@ impl World {
                 self.activity.active_foliage_count.saturating_sub(1);
         }
         let location = self.registry.locations[id.index as usize];
-        if location.persistent {
+        if location.is_persistent() {
             self.spatial.persistent_positions.remove(&id);
         }
-        if !location.authored
+        if !location.is_authored()
             && !self.partition.promoted.is_empty()
             && let Some(actor) = self.component::<PromotedActor>(id)
         {
@@ -693,12 +693,12 @@ impl World {
             return None;
         }
         let loc = self.registry.locations[id.index as usize];
-        if loc.persistent {
+        if loc.is_persistent() {
             return self.spatial.persistent_positions.get(&id).copied();
         }
         let transform = block_soa::transforms(self.spatial.arena.block_bytes(loc.block_id))
             [loc.row_index as usize];
-        Some(self.chunk_origin(loc.chunk_coord) + transform.pos().as_dvec3())
+        Some(self.chunk_origin(loc.chunk_coord()) + transform.pos().as_dvec3())
     }
 
     pub fn get_row(&self, id: EntityId) -> Option<EntityRowData> {
@@ -723,7 +723,7 @@ impl World {
         if !self.is_alive(id) {
             return;
         }
-        let mut activity = self.registry.locations[id.index as usize].activity;
+        let mut activity = self.registry.locations[id.index as usize].activity();
         match domain {
             crate::SimulationDomain::Any => {
                 activity = if active {
@@ -756,7 +756,7 @@ impl World {
             return;
         }
         let loc = self.registry.locations[id.index as usize];
-        let prev_activity = loc.activity;
+        let prev_activity = loc.activity();
         let prev =
             block_soa::tags(self.spatial.arena.block_bytes(loc.block_id))[loc.row_index as usize];
         self.components
@@ -806,14 +806,14 @@ impl World {
         let loc = self.registry.locations[id.index as usize];
         let tags =
             block_soa::tags(self.spatial.arena.block_bytes(loc.block_id))[loc.row_index as usize];
-        let origin = if loc.persistent {
+        let origin = if loc.is_persistent() {
             self.spatial.persistent_positions.insert(id, world_pos);
             DVec3::ZERO
         } else {
             if tags.contains(EntityTags::MOVABLE) {
                 self.spatial.migration_dirty.insert(id);
             }
-            self.chunk_origin(loc.chunk_coord)
+            self.chunk_origin(loc.chunk_coord())
         };
         let local = (world_pos - origin).as_vec3();
         let xfs = block_soa::transforms_mut(self.spatial.arena.block_bytes_mut(loc.block_id));
@@ -870,7 +870,7 @@ impl World {
             }
         }
         cols[loc.row_index as usize] = tags;
-        if !loc.persistent
+        if !loc.is_persistent()
             && !prev.contains(EntityTags::MOVABLE)
             && tags.contains(EntityTags::MOVABLE)
         {

@@ -147,8 +147,10 @@ fn render_features_and_reconstruction_have_zero_vulkan_leaks() {
         ".gpu_scene.device",
         ".gpu_scene.shared.device",
         ".shared.device",
-        "GpuBuffer::new",
-        "GpuImage::new",
+        "GpuBuffer",
+        "GpuImage",
+        "cmd_pools",
+        "WorkerCommandPools",
         "PipelinePool",
         "SecondaryRecorder",
     ];
@@ -185,6 +187,12 @@ fn render_features_and_reconstruction_have_zero_vulkan_leaks() {
     assert!(
         !recon.contains("engine_rhi_vulkan") && !recon.contains("VulkanDevice"),
         "engine-render-core/src/reconstruction.rs must stay backend-agnostic"
+    );
+    let rc_lib = std::fs::read_to_string(crates_dir.join("engine-render-core/src/lib.rs"))
+        .expect("read engine-render-core/src/lib.rs");
+    assert!(
+        !rc_lib.contains("pub use engine_rhi_vulkan"),
+        "engine-render-core public API must not re-export engine_rhi_vulkan types"
     );
     // Verify zero `downcast_mut::<.*ResourceFrame>` calls remain in engine-render-core.
     fn scan_no_downcast(dir: &std::path::Path) {

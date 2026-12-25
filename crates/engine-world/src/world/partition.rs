@@ -544,8 +544,7 @@ impl World {
             }
             let id = self.spawn_inner(d, Some((coord, slot.0)))?;
             let loc = &mut self.registry.locations[id.index as usize];
-            loc.source_row = slot.1 as u32;
-            loc.source_layer = slot.0.kind() as u8;
+            loc.set_source(slot.1 as u32, slot.0.kind() as u8);
             if desired == ChunkResidency::Activated {
                 entered_ids.push(id);
             }
@@ -569,8 +568,7 @@ impl World {
             );
             let id = self.spawn_inner(d, Some((coord, Layer::Detail)))?;
             let loc = &mut self.registry.locations[id.index as usize];
-            loc.source_row = rt_idx as u32;
-            loc.source_layer = RUNTIME_PERSISTED_SOURCE_LAYER;
+            loc.set_source(rt_idx as u32, RUNTIME_PERSISTED_SOURCE_LAYER);
             if desired == ChunkResidency::Activated {
                 entered_ids.push(id);
             }

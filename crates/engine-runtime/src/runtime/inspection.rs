@@ -289,24 +289,21 @@ impl EngineRuntime {
             ));
         }
         if let Some(loc) = self.world.location(id) {
-            if loc.persistent {
+            let cc = loc.chunk_coord();
+            if loc.is_persistent() {
                 lines.push(format!(
                     "Layer: Persistent | Block#{} Row#{}",
                     loc.block_id.0, loc.row_index
                 ));
-            } else if loc.chunk_coord.y != 0 {
+            } else if cc.y != 0 {
                 lines.push(format!(
                     "Chunk: ({}, {}, {}) | Block#{} Row#{}",
-                    loc.chunk_coord.x,
-                    loc.chunk_coord.y,
-                    loc.chunk_coord.z,
-                    loc.block_id.0,
-                    loc.row_index
+                    cc.x, cc.y, cc.z, loc.block_id.0, loc.row_index
                 ));
             } else {
                 lines.push(format!(
                     "Chunk: ({}, {}) | Block#{} Row#{}",
-                    loc.chunk_coord.x, loc.chunk_coord.z, loc.block_id.0, loc.row_index
+                    cc.x, cc.z, loc.block_id.0, loc.row_index
                 ));
             }
         }

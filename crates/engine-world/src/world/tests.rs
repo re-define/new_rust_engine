@@ -57,7 +57,7 @@ fn chunk_migration_and_zero_fragmentation_unload() {
     world.hierarchy.attach(torch, hero);
 
     assert_eq!(
-        world.registry.locations[hero.index as usize].chunk_coord,
+        world.registry.locations[hero.index as usize].chunk_coord(),
         IVec3::new(0, 0, 0)
     );
 
@@ -91,11 +91,11 @@ fn chunk_migration_and_zero_fragmentation_unload() {
 
     // Handles remain 100% valid, positions accurate, SceneGraph intact!
     assert_eq!(
-        world.registry.locations[hero.index as usize].chunk_coord,
+        world.registry.locations[hero.index as usize].chunk_coord(),
         IVec3::new(1, 0, 0)
     );
     assert_eq!(
-        world.registry.locations[torch.index as usize].chunk_coord,
+        world.registry.locations[torch.index as usize].chunk_coord(),
         IVec3::new(1, 0, 0)
     );
     assert!((world.world_position(hero).unwrap().x - cross_x).abs() < 1e-4);

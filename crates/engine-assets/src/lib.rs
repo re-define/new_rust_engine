@@ -1,4 +1,4 @@
-//! Extensible type-erased `AssetRegistry`, paged NDAG v12 geometry assets,
+//! Extensible type-erased `AssetRegistry`, paged NDAG v13 geometry assets,
 //! `.pages`/`.index` packages, glTF 2.0 rigged characters/scenes,
 //! HDR/LDR textures, and procedural primitives.
 
@@ -58,6 +58,7 @@ pub use registry::{Asset, AssetCursor, AssetDelta, AssetRegistry, TypedAssetDelt
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use types::{
     ColliderShape, GpuSkinVertex, GpuVertex, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags,
+    MeshCpuRetention,
     MaterialSchemaRegistry, MeshAsset, MeshFlags, PhysicsProxyAsset, ShadingModel, SkeletonAsset,
     TextureAsset, material_schema_registry, pack_oct_normal_snorm16x2, pack_skin_vertex,
 };

@@ -118,6 +118,7 @@ pub struct SparseSet<T: Component> {
     values: Vec<T>,
     ticks: Vec<ComponentTicks>,
     last: u64,
+    last_added: u64,
 }
 
 impl<T: Component> Default for SparseSet<T> {
@@ -128,6 +129,7 @@ impl<T: Component> Default for SparseSet<T> {
             values: Vec::new(),
             ticks: Vec::new(),
             last: 0,
+            last_added: 0,
         }
     }
 }
@@ -154,7 +156,12 @@ impl<T: Component> SparseSet<T> {
     }
 
     #[inline]
-    fn dense_index(&self, id: EntityId) -> Option<usize> {
+    pub fn last_added_tick(&self) -> u64 {
+        self.last_added
+    }
+
+    #[inline]
+    pub(crate) fn dense_index(&self, id: EntityId) -> Option<usize> {
         let slot = self.sparse.get(id.index as usize);
         if slot == EMPTY_SLOT {
             return None;
@@ -215,6 +222,7 @@ impl<T: Component> SparseSet<T> {
                 added: tick,
                 changed: tick,
             };
+            self.last_added = self.last_added.max(tick);
             return (true, None);
         }
         let dense = self.ids.len();
@@ -225,6 +233,7 @@ impl<T: Component> SparseSet<T> {
             added: tick,
             changed: tick,
         });
+        self.last_added = self.last_added.max(tick);
         (true, None)
     }
 
@@ -269,6 +278,33 @@ impl<T: Component> SparseSet<T> {
         }
     }
 
+    /// Borrow mutable references to `values` at caller-selected unique `(dense_index, out_slot)`
+    /// pairs, stamping `ticks[dense].changed = tick` only for actually yielded entries.
+    pub(crate) fn gather_mut_by_dense<'a>(
+        &'a mut self,
+        entries: &mut [(usize, usize)],
+        out_len: usize,
+        tick: u64,
+    ) -> Vec<Option<&'a mut T>> {
+        let mut out = Vec::with_capacity(out_len);
+        out.resize_with(out_len, || None);
+        if entries.is_empty() {
+            return out;
+        }
+        entries.sort_unstable_by_key(|&(dense, _)| dense);
+        self.last = self.last.max(tick);
+        for &(dense, _) in entries.iter() {
+            self.ticks[dense].changed = tick;
+        }
+        let mut iter = self.values.iter_mut();
+        let mut start = 0usize;
+        for &(dense, out_idx) in entries.iter() {
+            out[out_idx] = iter.nth(dense - start);
+            start = dense + 1;
+        }
+        out
+    }
+
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (EntityId, &T)> {
         self.ids.iter().copied().zip(&self.values)
@@ -292,6 +328,9 @@ impl<T: Component> SparseSet<T> {
 
 pub(crate) trait TypeErasedSparse: Any + Send + Sync {
     fn contains_erased(&self, id: EntityId) -> bool;
+    fn ticks_of_erased(&self, id: EntityId) -> Option<ComponentTicks>;
+    fn last_tick_erased(&self) -> u64;
+    fn last_added_tick_erased(&self) -> u64;
     fn remove_erased(&mut self, id: EntityId) -> bool;
     fn len_erased(&self) -> usize;
     fn ids_and_ticks_erased(&self) -> Vec<(EntityId, ComponentTicks)>;
@@ -302,6 +341,15 @@ pub(crate) trait TypeErasedSparse: Any + Send + Sync {
 impl<T: Component> TypeErasedSparse for SparseSet<T> {
     fn contains_erased(&self, id: EntityId) -> bool {
         self.contains(id)
+    }
+    fn ticks_of_erased(&self, id: EntityId) -> Option<ComponentTicks> {
+        self.ticks_of(id)
+    }
+    fn last_tick_erased(&self) -> u64 {
+        self.last_tick()
+    }
+    fn last_added_tick_erased(&self) -> u64 {
+        self.last_added_tick()
     }
     fn remove_erased(&mut self, id: EntityId) -> bool {
         self.remove(id).is_some()
@@ -377,6 +425,50 @@ impl SparseStorage {
             .get_mut(&TypeId::of::<T>())?
             .as_any_mut()
             .downcast_mut::<SparseSet<T>>()
+    }
+
+    /// Borrow two distinct `SparseSet`s mutably in one safe pass (zero `unsafe`).
+    pub(crate) fn sets_pair_mut<A: Component, B: Component>(
+        &mut self,
+    ) -> (Option<&mut SparseSet<A>>, Option<&mut SparseSet<B>>) {
+        let ta = TypeId::of::<A>();
+        let tb = TypeId::of::<B>();
+        debug_assert_ne!(ta, tb);
+        let (mut a, mut b) = (None, None);
+        for (&ty, set) in &mut self.sets {
+            if ty == ta {
+                a = set.as_any_mut().downcast_mut::<SparseSet<A>>();
+            } else if ty == tb {
+                b = set.as_any_mut().downcast_mut::<SparseSet<B>>();
+            }
+        }
+        (a, b)
+    }
+
+    /// Borrow three distinct `SparseSet`s mutably in one safe pass (zero `unsafe`).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn sets_triple_mut<A: Component, B: Component, C: Component>(
+        &mut self,
+    ) -> (
+        Option<&mut SparseSet<A>>,
+        Option<&mut SparseSet<B>>,
+        Option<&mut SparseSet<C>>,
+    ) {
+        let ta = TypeId::of::<A>();
+        let tb = TypeId::of::<B>();
+        let tc = TypeId::of::<C>();
+        debug_assert!(ta != tb && ta != tc && tb != tc);
+        let (mut a, mut b, mut c) = (None, None, None);
+        for (&ty, set) in &mut self.sets {
+            if ty == ta {
+                a = set.as_any_mut().downcast_mut::<SparseSet<A>>();
+            } else if ty == tb {
+                b = set.as_any_mut().downcast_mut::<SparseSet<B>>();
+            } else if ty == tc {
+                c = set.as_any_mut().downcast_mut::<SparseSet<C>>();
+            }
+        }
+        (a, b, c)
     }
 
     pub(crate) fn ensure_set<T: Component>(&mut self) -> &mut SparseSet<T> {

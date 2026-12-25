@@ -82,9 +82,14 @@ pub struct TriggerEvent {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SweepHit {
     pub toi: f32,
+    /// Separation / contact normal on the swept query shape (or ray hit normal).
     pub normal: Vec3,
+    /// True geometric face normal on the impacted target collider (equals `normal` for raycasts).
+    pub surface_normal: Vec3,
     pub point: DVec3,
     pub hit_entity: Option<EntityId>,
+    /// True when the query shape was already penetrating or within target distance at `toi == 0`.
+    pub started_penetrating: bool,
 }
 
 /// A child may have one inbound spherical joint. Anchor positions are body-local.
@@ -145,13 +150,36 @@ impl PhysicsInputBuffer {
     }
 }
 
+/// Complete completed-step state for a single active (or newly settled) dynamic rigid body.
+/// Replaces three parallel vectors with one cache-friendly record per body.
+#[derive(Clone, Copy, Debug)]
+pub struct DynamicBodySample {
+    pub entity: EntityId,
+    pub position: DVec3,
+    pub rotation: Quat,
+    pub linear_velocity: Vec3,
+    pub angular_velocity: Vec3,
+    /// Pose immediately before the final solver step for presentation interpolation.
+    pub prev_position: DVec3,
+    pub prev_rotation: Quat,
+}
+
+impl DynamicBodySample {
+    /// Presentation-only interpolation between the previous and final fixed-step poses.
+    #[inline]
+    pub fn display_pose(&self, alpha: f32) -> (DVec3, Quat) {
+        let a = alpha.clamp(0.0, 1.0);
+        (
+            self.prev_position.lerp(self.position, f64::from(a)),
+            self.prev_rotation.slerp(self.rotation, a),
+        )
+    }
+}
+
 /// Only completed dynamics and events cross the simulation boundary.
 #[derive(Clone, Debug, Default)]
 pub struct PhysicsOutputBuffer {
-    pub dynamic_transforms: Vec<(EntityId, DVec3, Quat, Vec3)>,
-    pub angular_velocities: Vec<Vec3>,
-    /// Poses immediately before the final solver step, aligned with dynamic_transforms.
-    pub previous_dynamic: Vec<(DVec3, Quat)>,
+    pub bodies: Vec<DynamicBodySample>,
     pub contacts: Vec<ContactEvent>,
     pub trigger_events: Vec<TriggerEvent>,
     /// Timestamp and interpolation pair belong to this result, even if the game is ahead.
@@ -167,22 +195,12 @@ pub use engine_core::time::PhysicsStamp;
 impl PhysicsOutputBuffer {
     /// Presentation only. Gameplay and scene queries read the current simulation state.
     pub fn display_pose(&self, index: usize) -> (DVec3, Quat) {
-        let (_, pos, rot, _) = self.dynamic_transforms[index];
-        let Some(&(previous, orientation)) = self.previous_dynamic.get(index) else {
-            return (pos, rot);
-        };
-        let alpha = self.stamp.steps.alpha.clamp(0., 1.);
-        (
-            previous.lerp(pos, alpha as f64),
-            orientation.slerp(rot, alpha),
-        )
+        self.bodies[index].display_pose(self.stamp.steps.alpha)
     }
 
     pub fn clear(&mut self) {
         self.stamp = PhysicsStamp::default();
-        self.dynamic_transforms.clear();
-        self.previous_dynamic.clear();
-        self.angular_velocities.clear();
+        self.bodies.clear();
         self.contacts.clear();
         self.trigger_events.clear();
     }

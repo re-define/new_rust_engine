@@ -47,15 +47,13 @@ pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
         ),
         ..Default::default()
     })?;
+    use engine_runtime::{GraphProduct, GraphSystem, wprod, wsys};
     builder.world_graph().add(
         SystemSpec::new("AfterlightSky")
-            .after(&["StreamingCommit"])
-            .before(&["PreSimulation"])
-            .reads(&[<engine_runtime::wprod::CelestialFrame as engine_runtime::GraphProduct>::NAME])
-            .writes(&[
-                "SunTransform",
-                <engine_runtime::wprod::LightComponent as engine_runtime::GraphProduct>::NAME,
-            ]),
+            .after(&[wsys::StreamingCommit::NAME])
+            .before(&[wsys::PreSimulation::NAME])
+            .reads(&[wprod::CelestialFrame::NAME])
+            .writes(&["SunTransform", wprod::LightComponent::NAME]),
         move |world, _, cmd| {
             let Some(cel) = world.resource::<CelestialFrame>() else {
                 return;

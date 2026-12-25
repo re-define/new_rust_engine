@@ -57,6 +57,10 @@ struct NodeSlice<'a> {
     access: &'a Access,
     kernel: &'a Kernel,
     tables: Arc<[usize]>,
+    sparse_with: Vec<TypeId>,
+    sparse_without: Vec<TypeId>,
+    sparse_changed: Vec<TypeId>,
+    sparse_added: Vec<TypeId>,
     domain: Option<crate::SimulationDomain>,
     last_run_tick: u64,
     commands: &'a mut Commands,
@@ -130,7 +134,7 @@ impl Schedule {
                         pool,
                     ) {
                         for n in &mut self.nodes {
-                            n.commands.0.clear();
+                            n.commands.clear();
                         }
                         return Err(e);
                     }
@@ -139,7 +143,7 @@ impl Schedule {
         }
         // Respect deterministic wave & registration ordering when applying deferred commands.
         for &index in waves.iter().flatten() {
-            self.commands.0.append(&mut self.nodes[index].commands.0);
+            self.commands.append(&mut self.nodes[index].commands);
         }
         self.commands.apply(w)
     }
@@ -203,10 +207,34 @@ fn run_typed_region(
         for &key in &access.writes {
             w.components.changes.write(key);
         }
-        let tables = access.tables(&w.components);
+        let tables = access.tables(&w.components, &w.meta);
         for &arch_idx in tables.iter() {
             touched_archs[arch_idx] = true;
         }
+        let sparse_with: Vec<TypeId> = access
+            .with
+            .iter()
+            .copied()
+            .filter(|&ty| w.meta.is_sparse(ty))
+            .collect();
+        let sparse_without: Vec<TypeId> = access
+            .without
+            .iter()
+            .copied()
+            .filter(|&ty| w.meta.is_sparse(ty))
+            .collect();
+        let sparse_changed: Vec<TypeId> = access
+            .changed
+            .iter()
+            .copied()
+            .filter(|&ty| w.meta.is_sparse(ty))
+            .collect();
+        let sparse_added: Vec<TypeId> = access
+            .added
+            .iter()
+            .copied()
+            .filter(|&ty| w.meta.is_sparse(ty))
+            .collect();
         let domain = n.domain();
         let last_run_tick = n.last_run_tick;
         let name = n.name.unwrap_or("ecs_system");
@@ -218,6 +246,10 @@ fn run_typed_region(
             access,
             kernel,
             tables,
+            sparse_with,
+            sparse_without,
+            sparse_changed,
+            sparse_added,
             domain,
             last_run_tick,
             commands: &mut n.commands,
@@ -355,116 +387,214 @@ unsafe fn execute_node_disjoint(
             ..Default::default()
         });
     } else {
-        for page in &storage.pages {
-            if slice.tables.binary_search(&page.arch_idx).is_err() {
-                continue;
-            }
-            if let Some(d) = slice.domain
-                && !page.active.get(d).any()
-            {
-                continue;
-            }
-            let mut filter_mask: Option<RowMask> = None;
-            if !access.changed.is_empty() || !access.added.is_empty() {
-                let since = slice.last_run_tick;
-                // O(1) page-level coarse reject before building the exact row-level mask.
-                let changed_page_ok = access.changed.iter().all(|&ty| {
-                    page.cols
-                        .iter()
-                        .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
-                        .is_some_and(|ptr| unsafe { (*ptr.0).last > since })
-                });
-                if !changed_page_ok {
-                    continue;
-                }
-                let added_page_ok = access.added.iter().all(|&ty| {
-                    page.cols
-                        .iter()
-                        .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
-                        .is_some_and(|ptr| unsafe { (*ptr.0).last_added > since })
-                });
-                if !added_page_ok {
-                    continue;
-                }
+        let since = slice.last_run_tick;
+        // O(1) whole-system early-out if any required sparse filter set is missing or untouched.
+        let sparse_global_ok = slice
+            .sparse_with
+            .iter()
+            .all(|ty| storage.sparse.get(ty).is_some_and(|s| s.len_erased() > 0))
+            && slice.sparse_changed.iter().all(|ty| {
+                storage
+                    .sparse
+                    .get(ty)
+                    .is_some_and(|s| s.last_tick_erased() > since)
+            })
+            && slice.sparse_added.iter().all(|ty| {
+                storage
+                    .sparse
+                    .get(ty)
+                    .is_some_and(|s| s.last_added_tick_erased() > since)
+            });
 
-                // Exact row-level bitmask intersecting domain activity + all Changed/Added filters.
-                let mut mask = if let Some(d) = slice.domain {
-                    *page.active.get(d)
-                } else {
-                    RowMask::all()
-                };
-                mask.truncate(page.ids.len());
-                for &ty in &access.changed {
-                    let Some(ptr) = page
-                        .cols
+        let has_sparse_filters = !slice.sparse_with.is_empty()
+            || !slice.sparse_without.is_empty()
+            || !slice.sparse_changed.is_empty()
+            || !slice.sparse_added.is_empty();
+
+        if sparse_global_ok {
+            for page in &storage.pages {
+                if slice.tables.binary_search(&page.arch_idx).is_err() {
+                    continue;
+                }
+                if let Some(d) = slice.domain
+                    && !page.active.get(d).any()
+                {
+                    continue;
+                }
+                let mut filter_mask: Option<RowMask> = None;
+                let has_table_tick_filters = access
+                    .changed
+                    .iter()
+                    .any(|ty| !slice.sparse_changed.contains(ty))
+                    || access
+                        .added
                         .iter()
-                        .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
-                    else {
-                        mask = RowMask::default();
-                        break;
-                    };
-                    let ticks = unsafe { &(*ptr.0).ticks };
-                    let mut col_mask = RowMask::default();
-                    for (row, t) in ticks.iter().enumerate() {
-                        if t.changed > since {
-                            col_mask.set(row, true);
-                        }
+                        .any(|ty| !slice.sparse_added.contains(ty));
+
+                if has_table_tick_filters || has_sparse_filters {
+                    // O(1) page-level coarse reject for table columns before building row bitmask.
+                    let changed_page_ok = access
+                        .changed
+                        .iter()
+                        .filter(|ty| !slice.sparse_changed.contains(ty))
+                        .all(|&ty| {
+                            page.cols
+                                .iter()
+                                .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
+                                .is_some_and(|ptr| unsafe { (*ptr.0).last > since })
+                        });
+                    if !changed_page_ok {
+                        continue;
                     }
-                    mask.intersect_with(&col_mask);
-                }
-                for &ty in &access.added {
-                    let Some(ptr) = page
-                        .cols
+                    let added_page_ok = access
+                        .added
                         .iter()
-                        .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
-                    else {
-                        mask = RowMask::default();
-                        break;
-                    };
-                    let ticks = unsafe { &(*ptr.0).ticks };
-                    let mut col_mask = RowMask::default();
-                    for (row, t) in ticks.iter().enumerate() {
-                        if t.added > since {
-                            col_mask.set(row, true);
-                        }
+                        .filter(|ty| !slice.sparse_added.contains(ty))
+                        .all(|&ty| {
+                            page.cols
+                                .iter()
+                                .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
+                                .is_some_and(|ptr| unsafe { (*ptr.0).last_added > since })
+                        });
+                    if !added_page_ok {
+                        continue;
                     }
-                    mask.intersect_with(&col_mask);
-                }
-                if !mask.any() {
-                    continue;
-                }
-                filter_mask = Some(mask);
-            }
 
-            let mut view = PageView {
-                ids: page.ids,
-                active: slice.domain.map(|d| page.active.get(d)),
-                filter_mask,
-                contention: Some(page.contention),
-                fragments: Some(page.fragments),
-                last_run_tick: slice.last_run_tick,
-                ..Default::default()
-            };
-
-            for &(ty, ptr) in &page.cols {
-                if access.writes.contains(&ty) {
-                    let col: &mut Packed = unsafe { &mut *ptr.0 };
-                    if let Some(ref fm) = filter_mask {
-                        col.write_active(tick, fm);
-                    } else if let Some(domain) = slice.domain {
-                        col.write_active(tick, page.active.get(domain));
+                    // Exact row-level bitmask intersecting domain activity + Table & Sparse filters.
+                    let mut mask = if let Some(d) = slice.domain {
+                        *page.active.get(d)
                     } else {
-                        col.write_all(tick);
+                        RowMask::all()
+                    };
+                    mask.truncate(page.ids.len());
+                    for &ty in &access.changed {
+                        if slice.sparse_changed.contains(&ty) {
+                            continue;
+                        }
+                        let Some(ptr) = page
+                            .cols
+                            .iter()
+                            .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
+                        else {
+                            mask = RowMask::default();
+                            break;
+                        };
+                        let ticks = unsafe { &(*ptr.0).ticks };
+                        let mut col_mask = RowMask::default();
+                        for (row, t) in ticks.iter().enumerate() {
+                            if t.changed > since {
+                                col_mask.set(row, true);
+                            }
+                        }
+                        mask.intersect_with(&col_mask);
                     }
-                    view.ticks.push((ty, col.ticks.as_slice()));
-                    view.writes.push((ty, &mut *col.data));
-                } else if access.reads.contains(&ty) {
-                    let col: &Packed = unsafe { &*ptr.0 };
-                    view.ticks.push((ty, col.ticks.as_slice()));
-                    view.reads.push((ty, &*col.data));
+                    for &ty in &access.added {
+                        if slice.sparse_added.contains(&ty) {
+                            continue;
+                        }
+                        let Some(ptr) = page
+                            .cols
+                            .iter()
+                            .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
+                        else {
+                            mask = RowMask::default();
+                            break;
+                        };
+                        let ticks = unsafe { &(*ptr.0).ticks };
+                        let mut col_mask = RowMask::default();
+                        for (row, t) in ticks.iter().enumerate() {
+                            if t.added > since {
+                                col_mask.set(row, true);
+                            }
+                        }
+                        mask.intersect_with(&col_mask);
+                    }
+                    for &ty in &slice.sparse_with {
+                        let Some(&set) = storage.sparse.get(&ty) else {
+                            mask = RowMask::default();
+                            break;
+                        };
+                        let mut s_mask = RowMask::default();
+                        for (row, &id) in page.ids.iter().enumerate() {
+                            if set.contains_erased(id) {
+                                s_mask.set(row, true);
+                            }
+                        }
+                        mask.intersect_with(&s_mask);
+                    }
+                    for &ty in &slice.sparse_without {
+                        if let Some(&set) = storage.sparse.get(&ty) {
+                            let mut s_mask = RowMask::default();
+                            for (row, &id) in page.ids.iter().enumerate() {
+                                if !set.contains_erased(id) {
+                                    s_mask.set(row, true);
+                                }
+                            }
+                            mask.intersect_with(&s_mask);
+                        }
+                    }
+                    for &ty in &slice.sparse_changed {
+                        let Some(&set) = storage.sparse.get(&ty) else {
+                            mask = RowMask::default();
+                            break;
+                        };
+                        let mut s_mask = RowMask::default();
+                        for (row, &id) in page.ids.iter().enumerate() {
+                            if set.ticks_of_erased(id).is_some_and(|t| t.changed > since) {
+                                s_mask.set(row, true);
+                            }
+                        }
+                        mask.intersect_with(&s_mask);
+                    }
+                    for &ty in &slice.sparse_added {
+                        let Some(&set) = storage.sparse.get(&ty) else {
+                            mask = RowMask::default();
+                            break;
+                        };
+                        let mut s_mask = RowMask::default();
+                        for (row, &id) in page.ids.iter().enumerate() {
+                            if set.ticks_of_erased(id).is_some_and(|t| t.added > since) {
+                                s_mask.set(row, true);
+                            }
+                        }
+                        mask.intersect_with(&s_mask);
+                    }
+                    if !mask.any() {
+                        continue;
+                    }
+                    filter_mask = Some(mask);
                 }
+
+                let mut view = PageView {
+                    ids: page.ids,
+                    active: slice.domain.map(|d| page.active.get(d)),
+                    filter_mask,
+                    contention: Some(page.contention),
+                    fragments: Some(page.fragments),
+                    last_run_tick: slice.last_run_tick,
+                    ..Default::default()
+                };
+
+                for &(ty, ptr) in &page.cols {
+                    if access.writes.contains(&ty) {
+                        let col: &mut Packed = unsafe { &mut *ptr.0 };
+                        if let Some(ref fm) = filter_mask {
+                            col.write_active(tick, fm);
+                        } else if let Some(domain) = slice.domain {
+                            col.write_active(tick, page.active.get(domain));
+                        } else {
+                            col.write_all(tick);
+                        }
+                        view.ticks.push((ty, col.ticks.as_slice()));
+                        view.writes.push((ty, &mut *col.data));
+                    } else if access.reads.contains(&ty) {
+                        let col: &Packed = unsafe { &*ptr.0 };
+                        view.ticks.push((ty, col.ticks.as_slice()));
+                        view.reads.push((ty, &*col.data));
+                    }
+                }
+                batches.push(view);
             }
-            batches.push(view);
         }
     }
 
@@ -486,10 +616,17 @@ unsafe fn execute_node_disjoint(
             }
         }
     }
-    for &ty in &access.sparse_reads {
+    for &ty in access
+        .sparse_reads
+        .iter()
+        .chain(&slice.sparse_changed)
+        .chain(&slice.sparse_added)
+    {
         if let Some(&s) = storage.sparse.get(&ty) {
             for batch in &mut batches {
-                batch.sparse_reads.push((ty, s));
+                if !batch.sparse_reads.iter().any(|&(k, _)| k == ty) {
+                    batch.sparse_reads.push((ty, s));
+                }
             }
         }
     }
@@ -523,7 +660,7 @@ unsafe fn execute_node_disjoint(
             0
         });
         for (_, mut cmd) in work {
-            slice.commands.0.append(&mut cmd.0);
+            slice.commands.append(&mut cmd);
         }
     } else {
         for batch in batches {
@@ -711,6 +848,103 @@ mod tests {
         filter_sched.run(&mut world, SystemContext::default())?;
         assert_eq!(added_hits.swap(0, Ordering::Relaxed), 1);
         assert_eq!(changed_hits.swap(0, Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn query_builder_supports_sparse_with_without_changed_and_added_filters() -> anyhow::Result<()> {
+        use super::super::QueryBuilder;
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Clone, Copy, Debug)]
+        struct Base(u32);
+        #[derive(Clone, Copy, Debug)]
+        struct SparseMark(u32);
+
+        let mut world = World::new(Default::default(), 2)?;
+        world
+            .register_component::<SparseMark>()
+            .storage(crate::StoragePolicy::Sparse);
+
+        let e0 = world.spawn(EntitySpawnDesc::default())?;
+        let e1 = world.spawn(EntitySpawnDesc::default())?;
+        let e2 = world.spawn(EntitySpawnDesc::default())?;
+        world.insert_component(e0, Base(1));
+        world.insert_component(e1, Base(2));
+        world.insert_component(e2, Base(3));
+        world.insert_component(e0, SparseMark(10));
+        world.insert_component(e1, SparseMark(20));
+
+        let with_hits = Arc::new(AtomicUsize::new(0));
+        let without_hits = Arc::new(AtomicUsize::new(0));
+        let changed_hits = Arc::new(AtomicUsize::new(0));
+        let added_hits = Arc::new(AtomicUsize::new(0));
+
+        let (wh, woh, ch, ah) = (
+            Arc::clone(&with_hits),
+            Arc::clone(&without_hits),
+            Arc::clone(&changed_hits),
+            Arc::clone(&added_hits),
+        );
+
+        let mut sched = Schedule::default();
+        let s_with = sched.add_page_query(
+            QueryBuilder::new().read::<Base>().with::<SparseMark>(),
+            move |page, _, _| {
+                let bases = page.read::<Base>();
+                for row in page.matching_indices() {
+                    assert!(bases[row].0 > 0);
+                    wh.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+        );
+        let s_without = sched.add_page_query(
+            QueryBuilder::new().read::<Base>().without::<SparseMark>(),
+            move |page, _, _| {
+                woh.fetch_add(page.matching_indices().count(), Ordering::Relaxed);
+            },
+        );
+        let s_changed = sched.add_page_query(
+            QueryBuilder::new().read::<Base>().changed::<SparseMark>(),
+            move |page, _, _| {
+                let s = page.sparse::<SparseMark>().unwrap();
+                for row in page.matching_indices() {
+                    assert!(s.contains(page.ids()[row]));
+                    ch.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+        );
+        let s_added = sched.add_page_query(
+            QueryBuilder::new().read::<Base>().added::<SparseMark>(),
+            move |page, _, _| {
+                ah.fetch_add(page.matching_indices().count(), Ordering::Relaxed);
+            },
+        );
+        for id in [s_with, s_without, s_changed, s_added] {
+            sched.set_active_only(id, false);
+        }
+
+        sched.run(&mut world, SystemContext::default())?;
+        assert_eq!(with_hits.swap(0, Ordering::Relaxed), 2);
+        assert_eq!(without_hits.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(changed_hits.swap(0, Ordering::Relaxed), 2);
+        assert_eq!(added_hits.swap(0, Ordering::Relaxed), 2);
+
+        // Mutate e0's sparse mark: changed = 1, added = 0.
+        world.component_mut::<SparseMark>(e0).unwrap().0 = 11;
+        sched.run(&mut world, SystemContext::default())?;
+        assert_eq!(with_hits.swap(0, Ordering::Relaxed), 2);
+        assert_eq!(without_hits.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(changed_hits.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(added_hits.swap(0, Ordering::Relaxed), 0);
+
+        // Attach sparse mark to e2: with = 3, without = 0, changed = 1, added = 1.
+        world.insert_component(e2, SparseMark(30));
+        sched.run(&mut world, SystemContext::default())?;
+        assert_eq!(with_hits.swap(0, Ordering::Relaxed), 3);
+        assert_eq!(without_hits.swap(0, Ordering::Relaxed), 0);
+        assert_eq!(changed_hits.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(added_hits.swap(0, Ordering::Relaxed), 1);
         Ok(())
     }
 }

@@ -293,14 +293,26 @@ impl Geometry<'_> {
             pc,
             Indirect(word),
             [
-                (&scene.world.instances_gpu_buf, ComputeStorageRead),
+                (
+                    BufferRef::from(&scene.world.instances_gpu_buf),
+                    ComputeStorageRead,
+                ),
                 (jobs, ComputeStorageRead),
-                (&fb.cluster_args_buf, args),
-                (&scene.viewport.targets.vis64_buf, ComputeAtomicOverlap),
+                (BufferRef::from(&fb.cluster_args_buf), args),
+                (
+                    BufferRef::from(&scene.viewport.targets.vis64_buf),
+                    ComputeAtomicOverlap,
+                ),
             ]
             .into_iter()
-            .chain((!bricks).then_some((&scene.world.material_table_buf, ComputeStorageRead)))
-            .chain((self.audit && !bricks).then_some((&fb.feedback_buf, ComputeAtomicOverlap))),
+            .chain((!bricks).then_some((
+                BufferRef::from(&scene.world.material_table_buf),
+                ComputeStorageRead,
+            )))
+            .chain((self.audit && !bricks).then_some((
+                BufferRef::from(&fb.feedback_buf),
+                ComputeAtomicOverlap,
+            ))),
         );
     }
 

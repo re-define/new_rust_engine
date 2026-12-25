@@ -42,6 +42,24 @@ impl SystemActivity {
     };
 
     #[inline]
+    pub const fn to_bits(self) -> u8 {
+        (self.physics as u8)
+            | ((self.animation as u8) << 1)
+            | ((self.mover as u8) << 2)
+            | ((self.ai as u8) << 3)
+    }
+
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self {
+            physics: (bits & (1 << 0)) != 0,
+            animation: (bits & (1 << 1)) != 0,
+            mover: (bits & (1 << 2)) != 0,
+            ai: (bits & (1 << 3)) != 0,
+        }
+    }
+
+    #[inline]
     pub fn any(self) -> bool {
         self.physics || self.animation || self.mover || self.ai
     }

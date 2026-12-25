@@ -38,12 +38,12 @@ impl World {
             for i in 0..block_soa::block_count(bytes) {
                 let row = block_soa::read_row(bytes, i);
                 let loc = self.registry.locations[row.id.index as usize];
-                let base = if loc.persistent {
+                let base = if loc.is_persistent() {
                     self.spatial.persistent_positions[&row.id] - row.transform.pos().as_dvec3()
                 } else {
                     origin
                 };
-                f(loc.chunk_coord, base, residency, row);
+                f(loc.chunk_coord(), base, residency, row);
             }
         });
     }

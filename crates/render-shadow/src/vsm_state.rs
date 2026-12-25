@@ -6,8 +6,8 @@
 
 use anyhow::Result;
 use engine_render_core::{
-    FrameRenderTargets, GpuBuffer, GpuImage, GpuSceneCache, GpuSystemGraph, MemoryClass,
-    RenderBlackboard, RenderContext, VsmResources,
+    GpuSceneCache, GpuSystemGraph, MemoryClass, RenderBlackboard, RenderBuffer, RenderContext,
+    RenderImage, VsmResources,
 };
 use engine_rhi::{
     AccessFlags, BarrierPlan, BufferUsage, Format, ImageAspect, ImageBarrierDesc, ImageLayout,
@@ -16,19 +16,19 @@ use engine_rhi::{
 use std::sync::Arc;
 
 pub(crate) struct VsmShadowState {
-    pub depth_buf: GpuBuffer,
-    pub tags_buf: GpuBuffer,
-    pub mapping_buf: GpuBuffer,
-    pub dirty_buf: GpuBuffer,
-    pub args_buf: GpuBuffer,
-    pub wanted_buf: GpuBuffer,
-    pub dynamic_mask_buf: GpuBuffer,
-    pub visible_near_buf: GpuBuffer,
-    pub visible_far_buf: GpuBuffer,
-    pub shadow_near_bricks_buf: GpuBuffer,
-    pub shadow_far_bricks_buf: GpuBuffer,
-    pub vsm_pool: GpuImage,
-    pub shadow_map_far: GpuImage,
+    pub depth_buf: RenderBuffer,
+    pub tags_buf: RenderBuffer,
+    pub mapping_buf: RenderBuffer,
+    pub dirty_buf: RenderBuffer,
+    pub args_buf: RenderBuffer,
+    pub wanted_buf: RenderBuffer,
+    pub dynamic_mask_buf: RenderBuffer,
+    pub visible_near_buf: RenderBuffer,
+    pub visible_far_buf: RenderBuffer,
+    pub shadow_near_bricks_buf: RenderBuffer,
+    pub shadow_far_bricks_buf: RenderBuffer,
+    pub vsm_pool: RenderImage,
+    pub shadow_map_far: RenderImage,
     pub vsm_pool_s: u32,
     pub vsm_pool_u: u32,
     pub shadow_map_far_s: u32,
@@ -156,19 +156,11 @@ impl VsmShadowState {
             return Ok((state, res));
         }
         let far_map = rdg.register_image(
-            FrameRenderTargets::as_rdg_resource(
-                &state.shadow_map_far,
-                state.shadow_map_far_s,
-                u32::MAX,
-            ),
+            state.shadow_map_far.as_rdg_resource(state.shadow_map_far_s, u32::MAX),
             ImageLayout::Undefined,
         );
         let pool = rdg.register_image(
-            FrameRenderTargets::as_rdg_resource(
-                &state.vsm_pool,
-                state.vsm_pool_s,
-                state.vsm_pool_u,
-            ),
+            state.vsm_pool.as_rdg_resource(state.vsm_pool_s, state.vsm_pool_u),
             ImageLayout::ShaderReadOnlyOptimal,
         );
         rdg.name_image(far_map, "shadow_map_far");

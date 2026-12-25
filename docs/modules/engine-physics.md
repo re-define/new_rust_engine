@@ -24,7 +24,7 @@ crates/engine-physics/src/
 ├── lib.rs                    # 公共符号重导出门面
 ├── activation.rs             # PhysicsActivationConfig 刚体(128/144m)与带水平足迹半径扩展的查询(192/224m)双滞回带
 ├── geometry.rs               # PhysicsShape(SharedShape), xz_bounding_radius, 7 类形状防退化构建, 128m LWC 原点与子步插值
-├── backend.rs                # PhysicsBackend/PhysicsSceneQuery trait, PhysicsInputBuffer, PhysicsOutputBuffer, StepImpulses
+├── backend.rs                # PhysicsBackend/PhysicsSceneQuery trait, SweepHit(含真实 surface_normal 与 started_penetrating), DynamicBodySample, PhysicsInputBuffer, PhysicsOutputBuffer, StepImpulses
 ├── query.rs                  # QueryWorld 双分区 Qbvh<u32>, QueryView 无锁并发视图, SubstepQuery 与最佳优先扫掠
 ├── rapier_backend.rs         # RapierBackend LWC 重定基, 按需 CCD, 多子步运动学推进与休眠边沿输出过滤
 │   ├── contacts.rs           # OwnerFilterHooks 同归属骨骼互斥、求解期冲量捕获 Contacts 与触发冲量区
@@ -48,7 +48,7 @@ crates/engine-physics/src/
 
 ## 4. 跨线程帧同步契约
 
-1. **帧首回收（`PhysicsReceive`）**：主线程调用 `PhysicsThread::collect_previous_output()` 取得上一帧异步求解完成的 `PhysicsOutputBuffer`（内含按 `EntityId::to_u64()` 升序排列的 `dynamic_transforms`、`previous_dynamic` 与 `contacts`），调用 `QueryWorld::sync_dynamics(&output)` 更新动态查询树。
+1. **帧首回收（`PhysicsReceive`）**：主线程调用 `PhysicsThread::collect_previous_output()` 取得上一帧异步求解完成的 `PhysicsOutputBuffer`（内含按 `EntityId::to_u64()` 升序排列的统一 `bodies: Vec<DynamicBodySample>` 与 `contacts`，取代历史三路平行数组），调用 `QueryWorld::sync_dynamics(&output)` 更新动态查询树。
 2. **同步查询准备（`SceneQuery`）**：流式增删与已知平台轨迹写入 `PhysicsInputBuffer` 后，先调用 `QueryWorld::sync_inputs(&inputs, steps)` 构建本帧静态/运动学子步查询视图 `QueryView<'_>`。
 3. **并发移动与骨骼增量发布**：`Mover` 在 `WorkerPool` 中并发只读查询 `QueryView`；随后角色胶囊体与物理骨骼目标通过 `QueryWorld::sync_edits` 增量更新并写入同一份 `PhysicsInputBuffer`。
 4. **异步提交（`PhysicsSimulation`）**：调用 `PhysicsThread::submit_step(inputs, time)` 将缓冲移交后台物理线程，与主线程后半帧（`AnimationPostPhysics`、`BoneSockets`、`ExtractSnapshot`）完全并行执行。
@@ -63,7 +63,7 @@ $$\mathbf{O}_{\text{next}} = \left(\operatorname{round}\!\left(\frac{V_x}{128.0}
 重定基时对所有 Rapier 刚体施加平移 $\boldsymbol{\Delta} = \operatorname{vec3}(\mathbf{O}_{\text{old}} - \mathbf{O}_{\text{new}})$ 且传入 `wake_up = false`，绝不惊醒稳态休眠刚体；同步查询世界的静态 `Qbvh` 树使用独立 4 km 阈值的 `static_origin`，彻底消除跨越 128 m 边界时的静态树重平衡尖峰。
 
 ### 5.2 双分区最佳优先剪枝扫掠与按需 CCD
-- **静态遮挡剪枝（`best_partition_hit`）**：先遍历 `statics` QBVH；若在距离 $t_{\text{static}} < L$ 处命中，立即将 `max_time_of_impact` 收缩为 $t_{\text{static}}$ 再进入 `dynamics` 最佳优先遍历。`sweep_capsule_filtered` 采用 `target_distance = 0.005 m`，返回归一化步长比例 $\text{toi} \in [0, 1]$。
+- **静态遮挡剪枝（`best_partition_hit`）与几何面法线还原**：先遍历 `statics` QBVH；若在距离 $t_{\text{static}} < L$ 处命中，立即将 `max_time_of_impact` 收缩为 $t_{\text{static}}$ 再进入 `dynamics` 最佳优先遍历。`sweep_capsule_filtered` 采用 `target_distance = 0.005 m`，返回归一化步长比例 $\text{toi} \in [0, 1]$，并通过 `resolve_surface_normal` 在 `SweepHit::surface_normal` 暴露真实目标碰撞体面法线（解决胶囊半球触碰平踏步阶梯前缘时的法线偏斜，使 `Mover` 无需额外射线即可识别可走踏步）及 `started_penetrating` 标志。
 - **按需 CCD 速度滞回**：动态刚体满足 $\|\mathbf{v}\|^2 > 64.0\ (\text{即 } 8\text{ m/s})$ 时自动开启连续碰撞检测，降至 $\|\mathbf{v}\|^2 < 25.0\ (\text{即 } 5\text{ m/s})$ 时关闭。
 
 ### 5.3 球铰关节角电机映射与运动学父锚点硬投影（`rapier_backend/joints.rs`）

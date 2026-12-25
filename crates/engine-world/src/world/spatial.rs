@@ -103,18 +103,18 @@ impl World {
         if self.spatial.arena.header(loc.block_id).count != 0 {
             return;
         }
-        if loc.persistent {
+        if loc.is_persistent() {
             self.spatial
                 .persistent
                 .blocks
                 .retain(|id| *id != loc.block_id);
-        } else if let Some(chunk) = self.spatial.chunks.get_mut(&loc.chunk_coord) {
+        } else if let Some(chunk) = self.spatial.chunks.get_mut(&loc.chunk_coord()) {
             chunk.blocks.retain(|id| *id != loc.block_id);
             if chunk.blocks.is_empty()
                 && (chunk.residency == ChunkResidency::Unloaded
-                    || !self.partition.blueprints.contains_key(&loc.chunk_coord))
+                    || !self.partition.blueprints.contains_key(&loc.chunk_coord()))
             {
-                self.spatial.chunks.remove(&loc.chunk_coord);
+                self.spatial.chunks.remove(&loc.chunk_coord());
             }
         }
         self.spatial.arena.free_block(loc.block_id);
@@ -136,7 +136,7 @@ impl World {
             if p.x >= -h && p.x < size + h && p.z >= -h && p.z < size + h {
                 continue;
             }
-            let from_chunk = self.registry.locations[entity.index as usize].chunk_coord;
+            let from_chunk = self.registry.locations[entity.index as usize].chunk_coord();
             let position = self.chunk_origin(from_chunk) + p.as_dvec3();
             let to_chunk = self.chunk_coord_for_pos(position);
             if to_chunk != from_chunk {
@@ -170,7 +170,7 @@ impl World {
                 continue;
             }
             let src_loc = self.registry.locations[req.entity.index as usize];
-            if src_loc.persistent || src_loc.chunk_coord != req.from_chunk {
+            if src_loc.is_persistent() || src_loc.chunk_coord() != req.from_chunk {
                 continue;
             }
 
@@ -182,18 +182,18 @@ impl World {
 
             let (dst_bid, dst_row) = self.insert_spatial_row(req.to_chunk, row, 0)?;
 
-            if src_loc.authored {
+            if src_loc.is_authored() {
                 // Clear `authored` BEFORE `insert_component` so the one promotion transition
                 // relocates the optional ECS columns out of the source cell's page.
-                self.registry.locations[req.entity.index as usize].authored = false;
-                if crate::AuthoredLayerKind::from_u8(src_loc.source_layer).is_some() {
+                self.registry.locations[req.entity.index as usize].set_authored(false);
+                if crate::AuthoredLayerKind::from_u8(src_loc.source_layer()).is_some() {
                     let layer = if self.spatial.arena.header(src_loc.block_id).archetype_id == SHARED
                     {
                         Layer::Shared
                     } else {
                         Layer::Detail
                     };
-                    let slot = (layer, src_loc.source_row as usize);
+                    let slot = (layer, src_loc.source_row() as usize);
                     self.partition
                         .promoted
                         .entry(req.from_chunk)
@@ -220,7 +220,7 @@ impl World {
             self.release_empty_block(src_loc);
             // Update migrated entity's indirection entry
             let loc = &mut self.registry.locations[req.entity.index as usize];
-            loc.chunk_coord = req.to_chunk;
+            loc.set_chunk_coord(req.to_chunk);
             loc.block_id = dst_bid;
             loc.row_index = dst_row;
             migrated += 1;

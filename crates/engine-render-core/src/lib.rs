@@ -19,6 +19,7 @@ pub mod products;
 pub mod ray_scene;
 pub use engine_rdg as rdg;
 pub mod reconstruction;
+mod resources;
 pub mod snapshot;
 pub mod static_scene;
 pub mod streaming;
@@ -39,7 +40,9 @@ pub use config::{
 };
 pub use context::{RenderContext, RenderRequests, RenderSystem, SecondaryRenderEncoder};
 pub use engine_core::system_graph::{GraphProduct, SystemSpec, product};
-pub use engine_rhi_vulkan::{GpuBuffer, GpuImage, MemoryClass, MemoryLocation};
+pub use engine_rhi::MemoryLocation;
+pub use engine_telemetry::MemoryClass;
+pub use resources::{BufferRef, RenderBuffer, RenderImage};
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
 pub use gpu_scene::{
     AllocatedTransient, CullViewFrustum, CullWorkItem, FrameRenderTargets, GpuMeshBuffers,

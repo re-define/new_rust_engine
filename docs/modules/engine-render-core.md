@@ -25,7 +25,8 @@
 crates/engine-render-core/
 ├── build.rs                     # 内容哈希缓存烘焙 4 MiB STBN 图集 + 编译 5 个核心维护 Slang Compute Shader
 └── src/
-    ├── lib.rs                   # 顶层重导出门面 (含 pub use engine_gpu_abi as layout 与 pub use engine_rdg as rdg)
+    ├── lib.rs                   # 顶层重导出门面 (零 pub use engine_rhi_vulkan；统一暴露 RenderBuffer/RenderImage/BufferRef、engine_gpu_abi as layout 与 engine_rdg as rdg)
+    ├── resources.rs             # 不透明后端无关 RenderBuffer、RenderImage 与轻量 BufferRef 句柄封装
     ├── products.rs              # 80+ prod::* 强类型 GraphProduct、类型校验 BufferKey<T> 与栈内联 16 槽零分配开放 DemandSet
     ├── blackboard.rs            # RenderBlackboard 帧内 RDG 句柄交换板与 TypeId 扩展槽
     ├── context.rs               # RenderSystem 三阶段契约、RenderRequests、不透明 SecondaryRenderEncoder 与 RenderContext
@@ -51,7 +52,8 @@ crates/engine-render-core/
   - `GpuCamera` (**880 B**, 外包 `CameraPacket` **1072 B**，尾挂 `root_addresses: [u64; 16]` 与 `stream_addresses: [u64; 8]` 分 Bank 指针表)、`GpuDrawInstance` (**96 B**)、`GpuInstancePatch` (**100 B**, 零填充)、`GpuMaterial` (**240 B**)、`GpuMeshTableEntry` (**40 B**)、`GpuPrevModel` (**48 B**)、`GpuLight` (**64 B**, 64B 缓存行对齐)、`GpuAssemblyPart` (**80 B**)、`GpuVisFrameDesc` (**200 B**, 25 个根 BDA 指针)、`GpuVsmFrame` (**192 B**)、`GpuAtmosphereParams` (**96 B** `AtmosphereFrame`)、`GpuStylizedParams` (**112 B**)、`GpuRvtStamp` (**64 B**)、`GpuRvtVolume` (**96 B**) / `GpuRvtVolumeTable` (**400 B**)。
   - 间接调度核心表 `cluster_args` (**1296 B** = `324 × u32`)、遥测回读包 `GpuFeedbackPacket` (**568 B** = `142 × u32`)、流式开放寻址原子请求哈希表 `FEEDBACK_BYTES` (**32,776 B** = `1 + 4096` 个 8B 桶)。
   - **按需显存与瞬态队列架构（P1-1）**：12 条可见性中间队列与 5 条 VSM 阴影队列通过 `buf::*` 类型键由 `TransientBufferPool` 帧内别名装箱；`.ndag` 流式页池改为 `8 × 32 MiB` 按需增长 Bank（启动 0 分配）；`brick_vis/soft_pass1/2_buf` 启动挂载 64 B 共享哑缓冲，仅当场景存在体素资产（`has_voxel_bricks()`）时惰性分配；`DirtyPatches` 与 `SkinsBank` 从 `512 KiB` 起按 $2\times$ 动态扩容；`FrameRenderTargets::compute_buffers` 升级为 `CachedComputeBuffer`，支持尺寸/用途变化自动重分配与 32 帧未访问 LRU 自动 GC（实测 `meadow` 总 live VRAM 从 `1726.92 MiB` 直降至 **`1011.74 MiB`**）。
-- **Layer 2 → Layer 3 严格零 Vulkan 泄漏边界（P2-1）**：`PipelineRegistry::compile_graphics_batch` 通过 `&mut dyn engine_rhi::RhiPipelineBuilder` 编译，`SecondaryRenderEncoder<'a>` 对外隐藏 `SecondaryRecorder`，`reconstruction.rs` 通过 `NativeDeviceHandle` 零导入 `engine_rhi_vulkan`，全部 6 处 `ResourceFrame` 向下转型替换为 `ResourceAuditFrame::{audit_sampled_slot, audit_device_address}`，并由 `module_boundaries.rs` 源码扫描永久锁定。
+- **Layer 2 → Layer 3 严格零 Vulkan 泄漏边界（P2-1 + Batch 2 固化）**：`engine-render-core/src/lib.rs` 彻底移除 `pub use engine_rhi_vulkan::{GpuBuffer, GpuImage, MemoryClass, MemoryLocation}`，对外改用不透明 `RenderBuffer`、`RenderImage`、`BufferRef` 与 `pub(crate) cmd_pools`；`PipelineRegistry::compile_graphics_batch` 通过 `&mut dyn engine_rhi::RhiPipelineBuilder` 编译，`SecondaryRenderEncoder<'a>` 对外隐藏 `SecondaryRecorder`，`reconstruction.rs` 通过 `NativeDeviceHandle` 零导入 `engine_rhi_vulkan`，全部 6 处 `ResourceFrame` 向下转型替换为 `ResourceAuditFrame::{audit_sampled_slot, audit_device_address}`，并由 `module_boundaries.rs` 源码扫描永久锁定。
+- **冷静态网格 CPU 几何自动回收**：`GpuSceneCache::release_cold_mesh_cpu_geometry` 在 `Step::RayScene` 后扫描显存常驻且标记 `MeshCpuRetention::ReleaseAfterGpuUpload` 的静态网格（启用光追时强制等待 `RayScene::has_static_blas` 命中），调用 `AssetRegistry::release_mesh_cpu_geometry` 零日志递增原地释放冷顶点/索引内存。
 - **`RenderSystem` 去中心化三阶段生命周期**：
   1. `request_resources(&self, &mut RenderRequests)`：在 TLAS 与共享服务准备前直接写入栈内联 16 槽 `DemandSet` 声明跨特性需求（零特性间直接导入、零帧内 `HashSet` 堆分配）；
   2. `is_enabled(&self, &RenderContext) -> bool`：通过 `env.has_demand::<demand::*>()` 判定当帧是否激活；

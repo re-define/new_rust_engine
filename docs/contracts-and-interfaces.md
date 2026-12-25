@@ -10,7 +10,7 @@
 - **存储策略（`StoragePolicy`）**：
   - `StoragePolicy::Table`（默认）：存入 32 KiB `Archetype` 连续列页，最大化批量 SIMD 遍历局部性；
   - `StoragePolicy::Sparse`：存入二级 256 槽分页 `SparseSet<T>`，高频动态挂载/卸载（如临时状态标签、层级边）**零原型搬移**且对稀疏高实体索引免于巨型扁平空洞分配。
-- **多字无别名争用追踪与精确行级变更过滤**：每个 32 KiB 页维护 256-bit + 原子活跃计数的 `PageContentionMask`（`> 64` 系统无槽位别名）；`QueryBuilder::{changed, added}` 在 `execute_node_disjoint` 中同时执行页级（`last` / `last_added`）与精确行级 `RowMask` 交集过滤（`PageView::matching_indices()`）。
+- **多字无别名争用追踪、精确行级变更过滤与对称 `StoragePolicy::Sparse`**：每个 32 KiB 页维护 256-bit + 原子活跃计数的 `PageContentionMask`（`> 64` 系统无槽位别名）；`QueryBuilder::{with, without, changed, added}`、`World::column_reader` 以及 `World::{select_mut, select_pair_mut, select_pair_with_mut}` 均对 `StoragePolicy::Table` 与 `StoragePolicy::Sparse` 透明对称；`Commands` 采用 16B 对齐线性字节带（`TapeChunk([MaybeUninit<u8>; 16])`）实现标准对齐命令零 `Box` 堆分配与跨帧容量复用。
 - **传递 `requires`**：注册 `meta.require::<R>(Default::default)` 后，插入源组件时经带环路保护的 DFS 自动补齐缺失依赖组件（绝不覆盖实体上已存在的实例）。
 
 ### 1.2 严格只读延迟生命周期钩子（`HookQueue`）
@@ -99,7 +99,7 @@ pub trait RenderSystem: Send + Sync {
 
 1. **禁止场景反向依赖**：任何 `engine-*` 或 `render-*` 包不得依赖任何 `scene-*` 包。
 2. **禁止渲染特性横向互赖**：任何 `render-*` 包及 `engine-render-core` 不得依赖任何 `render-*` 包（仅允许在 `engine-runtime` 中统一组装）。
-3. **核心渲染特性零 Vulkan 绑定与源码级零泄漏扫描**：所有通配 `render-*`（`render-ngx` 除外）生产依赖严禁包含 `engine-rhi-vulkan` 或 `ash`，源码严禁出现 `engine_rhi_vulkan`、`ash::vk`、`.gpu_scene.device`、`.gpu_scene.shared.device`、`.shared.device`、`GpuBuffer::new`、`GpuImage::new`、`PipelinePool`、`SecondaryRecorder`；`engine-render-core/src/reconstruction.rs` 严禁导入 `engine_rhi_vulkan`（改用 `NativeDeviceHandle`），且 `engine-render-core` 零 `downcast_mut::<ResourceFrame>()`。
+3. **核心渲染特性零 Vulkan 绑定与源码级零泄漏扫描**：所有通配 `render-*`（`render-ngx` 除外）生产依赖严禁包含 `engine-rhi-vulkan` 或 `ash`，源码严禁出现 `engine_rhi_vulkan`、`ash::vk`、`.gpu_scene.device`、`.gpu_scene.shared.device`、`.shared.device`、`GpuBuffer`、`GpuImage`、`cmd_pools`、`WorkerCommandPools`、`PipelinePool`、`SecondaryRecorder`；`engine-render-core/src/lib.rs` 严禁 `pub use engine_rhi_vulkan`（对外统一暴露不透明 `RenderBuffer` / `RenderImage` / `BufferRef` 与 `pub(crate) cmd_pools`），`engine-render-core/src/reconstruction.rs` 严禁导入 `engine_rhi_vulkan`（改用 `NativeDeviceHandle`），且 `engine-render-core` 零 `downcast_mut::<ResourceFrame>()`。
 4. **UI 零引擎/零渲染器耦合**：`engine-ui` 在工作区内**唯独只能依赖 `engine-telemetry`**。
 5. **Telemetry 极简底座**：`engine-telemetry` 在工作区内**只能依赖 `engine-core` 或 `engine-jobs`**。
 6. **UAF 动画独立于物理与移动执行器**：`engine-uaf` 不得依赖 `engine-mover` 或 `engine-physics`。

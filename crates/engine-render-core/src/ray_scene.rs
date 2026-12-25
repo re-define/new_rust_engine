@@ -159,6 +159,11 @@ impl RayScene {
     pub fn far_field_instance_count(&self) -> u32 {
         self.far_field.instance_count()
     }
+    /// True once `id` has a static BLAS resident in either NV CLAS or standard KHR pools.
+    #[inline]
+    pub(crate) fn has_static_blas(&self, id: AssetId) -> bool {
+        self.bottom.contains_key(&id) || self.khr_pool.has_static(id)
+    }
     pub(crate) fn reset(&mut self, demand: crate::config::RayDemand) {
         self.demand = demand;
         self.reads.clear();

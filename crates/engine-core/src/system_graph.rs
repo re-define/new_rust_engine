@@ -122,6 +122,18 @@ pub const fn product<P: GraphProduct>() -> &'static str {
     P::NAME
 }
 
+/// Compile-time typed system-node identity token for `SystemGraph` (`before` / `after` edges)
+/// eliminating typo-prone raw node string literals across runtime and scene packages.
+pub trait GraphSystem: 'static {
+    const NAME: &'static str;
+}
+
+/// Const helper returning a [`GraphSystem`]'s canonical system name for `SystemSpec` slices.
+#[inline]
+pub const fn system<S: GraphSystem>() -> &'static str {
+    S::NAME
+}
+
 /// Resources describe logical products such as the current pose or a shadow mask.
 /// An external input has no writer in this frame. A dependency on a named system
 /// always requires that system to exist.

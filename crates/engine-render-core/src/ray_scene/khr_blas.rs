@@ -160,6 +160,11 @@ pub struct KhrBlasPool {
 }
 
 impl KhrBlasPool {
+    #[inline]
+    pub(crate) fn has_static(&self, id: AssetId) -> bool {
+        self.static_entries.contains_key(&id)
+    }
+
     /// Ensure a static `PREFER_FAST_TRACE` standard KHR BLAS exists for `(id, mesh)`.
     /// Any newly built BLAS appends its `AccelerationBuild` command to `builds`.
     pub(super) fn ensure_static(

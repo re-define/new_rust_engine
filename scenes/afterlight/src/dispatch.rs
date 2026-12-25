@@ -773,11 +773,12 @@ pub(super) fn install(
     // fresh crowd positions/velocities directly from ECS `MoverComponent`s every frame!
     let crowd_board = Arc::clone(&board);
     let mut ped_probes_scratch: Vec<PedProbe> = Vec::with_capacity(count);
+    use engine_runtime::{GraphProduct, GraphSystem, wprod, wsys};
     builder.world_graph().add(
         engine_runtime::SystemSpec::new("AfterlightCrowdGrid")
-            .after(&["SceneQuery"])
-            .before(&["NpcMover"])
-            .reads(&[<engine_runtime::wprod::MoverComponent as engine_runtime::GraphProduct>::NAME])
+            .after(&[wsys::SceneQuery::NAME])
+            .before(&[wsys::NpcMover::NAME])
+            .reads(&[wprod::MoverComponent::NAME])
             .writes(&["CrowdSpatialGrid"]),
         move |world, _ctx, _cmd| {
             ped_probes_scratch.clear();

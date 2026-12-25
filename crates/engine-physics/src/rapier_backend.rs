@@ -434,23 +434,25 @@ impl PhysicsBackend for RapierBackend {
                 }
                 let iso = body.position();
                 let av = body.angvel();
-                outputs.angular_velocities.push(Vec3::new(av.x, av.y, av.z));
                 let lv = body.linvel();
                 let pose = (
                     local_to_world(self.physics_origin, iso.translation.vector),
                     na_to_quat(&iso.rotation),
                 );
-                outputs.previous_dynamic.push(if is_sleep {
+                let prev = if is_sleep {
                     pose
                 } else {
                     rec.previous.map_or(pose, |s| s.pose)
-                });
-                outputs.dynamic_transforms.push((
+                };
+                outputs.bodies.push(crate::DynamicBodySample {
                     entity,
-                    pose.0,
-                    pose.1,
-                    Vec3::new(lv.x, lv.y, lv.z),
-                ));
+                    position: pose.0,
+                    rotation: pose.1,
+                    linear_velocity: Vec3::new(lv.x, lv.y, lv.z),
+                    angular_velocity: Vec3::new(av.x, av.y, av.z),
+                    prev_position: prev.0,
+                    prev_rotation: prev.1,
+                });
             }
         }
         outputs.contacts.extend_from_slice(&self.last_contacts);

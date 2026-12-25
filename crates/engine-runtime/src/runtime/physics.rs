@@ -196,15 +196,12 @@ impl EngineRuntime {
     }
     pub(super) fn writeback_physics(&mut self, _frame: &mut Frame<'_>) -> Result<()> {
         self.extraction_cache.display.clear();
-        for (i, &(entity, pos, rot, _)) in self
-            .last_physics_output
-            .dynamic_transforms
-            .iter()
-            .enumerate()
-        {
-            let pose = self.last_physics_output.display_pose(i);
-            self.extraction_cache.display.insert(entity, pose);
-            self.world.set_world_transform(entity, pos, rot, None);
+        let alpha = self.last_physics_output.stamp.steps.alpha;
+        for sample in &self.last_physics_output.bodies {
+            let pose = sample.display_pose(alpha);
+            self.extraction_cache.display.insert(sample.entity, pose);
+            self.world
+                .set_world_transform(sample.entity, sample.position, sample.rotation, None);
         }
 
         Ok(())
@@ -235,9 +232,12 @@ impl EngineRuntime {
             // Respawns and gameplay reactions still run at the next input boundary.
             self.receive_physics(frame)?;
             self.publish_feedback(frame)?;
-            for &(entity, pos, rot, _) in &self.last_physics_output.dynamic_transforms {
-                self.world.set_world_transform(entity, pos, rot, None);
-                self.extraction_cache.display.insert(entity, (pos, rot));
+            for sample in &self.last_physics_output.bodies {
+                self.world
+                    .set_world_transform(sample.entity, sample.position, sample.rotation, None);
+                self.extraction_cache
+                    .display
+                    .insert(sample.entity, (sample.position, sample.rotation));
             }
             self.single_step_consumed = true;
         }

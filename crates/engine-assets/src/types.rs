@@ -24,6 +24,13 @@ impl MeshFlags {
     /// Retain lightweight base vertex/index GPU buffers alongside the paged NDAG stream
     /// (used by NDAG meshes that also rasterize top-down into Runtime Virtual Textures).
     pub const RETAIN_BASE_BUFFERS: Self = Self(1 << 6);
+    /// Opt-in policy: static non-skinned CPU geometry arrays (`positions`, `normals`, `uvs`,
+    /// `indices`) may be compacted and freed after GPU + RayScene upload completes.
+    pub const RELEASE_CPU_AFTER_UPLOAD: Self = Self(1 << 7);
+    /// Set once cold CPU vertex/index buffers have been compacted after GPU upload.
+    pub const CPU_GEOMETRY_RELEASED: Self = Self(1 << 8);
+    /// Cached `is_backface_cullable()` verdict preserved across cold CPU geometry release.
+    pub const BACKFACE_CULLABLE_HINT: Self = Self(1 << 9);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -42,6 +49,18 @@ impl std::ops::BitOrAssign for MeshFlags {
     fn bitor_assign(&mut self, rhs: Self) {
         self.0 |= rhs.0;
     }
+}
+
+/// CPU-side geometry retention policy for static [`MeshAsset`] payloads after GPU upload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MeshCpuRetention {
+    /// Retain CPU vertex/index arrays resident (required for skinned meshes, runtime HLOD
+    /// aggregation, RVT base buffers, or CPU-side inspection).
+    #[default]
+    Keep,
+    /// Eligible to drop cold CPU vertex/index arrays once GPU + RayScene upload completes,
+    /// preserving bounds, flags, and cached backface-cullability metadata.
+    ReleaseAfterGpuUpload,
 }
 
 /// Triangle mesh asset supporting static meshes, skinned meshes, and Unified Tri+Voxel DAG assets.
@@ -70,6 +89,84 @@ impl MeshAsset {
         !self.joints.is_empty()
             && self.joints.len() == self.positions.len()
             && self.weights.len() == self.positions.len()
+    }
+
+    /// Effective CPU geometry retention policy for this mesh.
+    /// Skinned meshes and `RETAIN_BASE_BUFFERS` meshes always report [`MeshCpuRetention::Keep`].
+    #[inline]
+    pub fn cpu_retention(&self) -> MeshCpuRetention {
+        if self.flags.contains(MeshFlags::RELEASE_CPU_AFTER_UPLOAD)
+            && !self.has_skin_stream()
+            && !self.flags.contains(MeshFlags::RETAIN_BASE_BUFFERS)
+        {
+            MeshCpuRetention::ReleaseAfterGpuUpload
+        } else {
+            MeshCpuRetention::Keep
+        }
+    }
+
+    /// Opt this mesh into or out of post-upload cold CPU geometry compaction.
+    #[inline]
+    pub fn set_cpu_retention(&mut self, retention: MeshCpuRetention) {
+        match retention {
+            MeshCpuRetention::Keep => {
+                self.flags.0 &= !MeshFlags::RELEASE_CPU_AFTER_UPLOAD.0;
+            }
+            MeshCpuRetention::ReleaseAfterGpuUpload => {
+                self.flags |= MeshFlags::RELEASE_CPU_AFTER_UPLOAD;
+            }
+        }
+    }
+
+    /// True if cold CPU vertex/index buffers have already been released.
+    #[inline]
+    pub fn is_cpu_geometry_released(&self) -> bool {
+        self.flags.contains(MeshFlags::CPU_GEOMETRY_RELEASED)
+    }
+
+    /// Approximate heap bytes currently held by CPU geometry arrays.
+    pub fn cpu_geometry_bytes(&self) -> usize {
+        self.positions.capacity() * std::mem::size_of::<[f32; 3]>()
+            + self.normals.capacity() * std::mem::size_of::<[f32; 3]>()
+            + self.uvs.capacity() * std::mem::size_of::<[f32; 2]>()
+            + self.joints.capacity() * std::mem::size_of::<[u16; 4]>()
+            + self.weights.capacity() * std::mem::size_of::<[f32; 4]>()
+            + self.indices.capacity() * std::mem::size_of::<u32>()
+    }
+
+    /// Produce a cold metadata-only clone with CPU vertex/index buffers freed if eligible,
+    /// preserving `bounds_center`, `bounds_radius`, `flags`, `bake_surface`, and `is_backface_cullable()`.
+    pub fn compacted_without_cpu_geometry(&self) -> Option<(Self, usize)> {
+        if self.cpu_retention() != MeshCpuRetention::ReleaseAfterGpuUpload
+            || self.is_cpu_geometry_released()
+            || (self.positions.is_empty() && self.indices.is_empty())
+        {
+            return None;
+        }
+        let cullable = self.is_backface_cullable();
+        let freed = self.cpu_geometry_bytes();
+        let mut flags = self.flags | MeshFlags::CPU_GEOMETRY_RELEASED;
+        if cullable {
+            flags |= MeshFlags::BACKFACE_CULLABLE_HINT;
+        } else {
+            flags.0 &= !MeshFlags::BACKFACE_CULLABLE_HINT.0;
+        }
+        Some((
+            Self {
+                bake_surface: self.bake_surface.clone(),
+                name: self.name.clone(),
+                positions: Vec::new(),
+                normals: Vec::new(),
+                uvs: Vec::new(),
+                joints: Vec::new(),
+                weights: Vec::new(),
+                indices: Vec::new(),
+                bounds_center: self.bounds_center,
+                bounds_radius: self.bounds_radius,
+                flags,
+            },
+            freed,
+        ))
     }
 
     pub(crate) fn packed_vertex(&self, i: usize) -> GpuVertex {
@@ -113,6 +210,9 @@ impl MeshAsset {
     ///
     /// Open thin shells (petals, curtains, awnings, hollow hulls) and inside-out meshes return `false`.
     pub fn is_backface_cullable(&self) -> bool {
+        if self.flags.contains(MeshFlags::CPU_GEOMETRY_RELEASED) {
+            return self.flags.contains(MeshFlags::BACKFACE_CULLABLE_HINT);
+        }
         let vcount = self.positions.len();
         if vcount == 0 || self.indices.len() < 3 {
             return false;
@@ -716,6 +816,40 @@ mod backface_cull_tests {
             flags: MeshFlags::TERRAIN_TRADITIONAL,
         };
         assert!(terrain.is_backface_cullable());
+    }
+
+    #[test]
+    fn cold_cpu_geometry_release_preserves_bounds_and_cullability_without_bumping_revision() {
+        let reg = crate::AssetRegistry::new();
+        let mut cube = unit_cube(false);
+        cube.compute_bounds();
+        cube.set_cpu_retention(MeshCpuRetention::ReleaseAfterGpuUpload);
+        let handle = reg.insert_named("static_cube", cube.clone());
+        let rev_before = reg.revision();
+        let mesh_rev_before = reg.type_revision::<MeshAsset>();
+
+        let freed = reg.release_mesh_cpu_geometry(handle.id);
+        assert!(freed > 0);
+        assert_eq!(reg.revision(), rev_before);
+        assert_eq!(reg.type_revision::<MeshAsset>(), mesh_rev_before);
+
+        let compacted = reg.get(handle).unwrap();
+        assert!(compacted.is_cpu_geometry_released());
+        assert!(compacted.positions.is_empty() && compacted.indices.is_empty());
+        assert_eq!(compacted.bounds_center, cube.bounds_center);
+        assert_eq!(compacted.bounds_radius, cube.bounds_radius);
+        assert!(compacted.is_backface_cullable());
+        // Second call is an idempotent no-op.
+        assert_eq!(reg.release_mesh_cpu_geometry(handle.id), 0);
+
+        // Skinned meshes and default Keep meshes must never be compacted.
+        let mut skinned = unit_cube(false);
+        skinned.joints = vec![[0, 0, 0, 0]; skinned.positions.len()];
+        skinned.weights = vec![[1.0, 0.0, 0.0, 0.0]; skinned.positions.len()];
+        skinned.set_cpu_retention(MeshCpuRetention::ReleaseAfterGpuUpload);
+        assert_eq!(skinned.cpu_retention(), MeshCpuRetention::Keep);
+        let sh = reg.insert_named("skinned_cube", skinned);
+        assert_eq!(reg.release_mesh_cpu_geometry(sh.id), 0);
     }
 }
 

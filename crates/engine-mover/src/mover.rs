@@ -41,6 +41,12 @@ fn probe_walkable_tread(
     if hit.normal.y >= WALKABLE_FLOOR_NORMAL_Y {
         return Some(*hit);
     }
+    // Fast-path: true collider face normal (e.g., flat cuboid stair tread edge) avoids an extra raycast.
+    if hit.surface_normal.y >= WALKABLE_FLOOR_NORMAL_Y && hit.normal.y > 0.08 {
+        let mut resolved = *hit;
+        resolved.normal = hit.surface_normal;
+        return Some(resolved);
+    }
     if hit.normal.y <= 0.08 {
         return None;
     }

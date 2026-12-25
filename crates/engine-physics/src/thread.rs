@@ -161,8 +161,8 @@ mod tests {
         assert_eq!(out.stamp.steps, clock.current().steps);
         assert_eq!(out.stamp.submission_frame, 1);
         assert_eq!(out.stamp.steps.count, 2);
-        let current = out.dynamic_transforms[0].1;
-        let previous = out.previous_dynamic[0].0;
+        let current = out.bodies[0].position;
+        let previous = out.bodies[0].prev_position;
         assert!(previous.x > 0.09 && previous.x < 0.11);
         assert!((out.display_pose(0).0 - previous.lerp(current, 0.5)).length() < 1e-5);
         let mut input = PhysicsInputBuffer::default();
@@ -249,8 +249,8 @@ mod tests {
                 assert!(idle.trigger_events.is_empty() && idle.contacts.is_empty());
                 assert_eq!(idle.step_ms, 0.0);
             }
-            for &(e, _pos, _rot, vel) in &out.dynamic_transforms {
-                if e == ball && frame > 20 && vel.y > 4.0 {
+            for sample in &out.bodies {
+                if sample.entity == ball && frame > 20 && sample.linear_velocity.y > 4.0 {
                     hit_spring = true;
                 }
             }

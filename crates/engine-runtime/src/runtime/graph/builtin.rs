@@ -1,5 +1,5 @@
 use super::*;
-use engine_core::system_graph::GraphProduct;
+use engine_core::system_graph::{GraphProduct, GraphSystem};
 
 macro_rules! define_world_products {
     ($( $name:ident => $str:literal );* $(;)?) => {
@@ -11,6 +11,53 @@ macro_rules! define_world_products {
             }
         )*
     };
+}
+
+macro_rules! define_world_systems {
+    ($( $name:ident => $str:literal );* $(;)?) => {
+        $(
+            #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+            pub struct $name;
+            impl GraphSystem for $name {
+                const NAME: &'static str = $str;
+            }
+        )*
+    };
+}
+
+/// Compile-time typed built-in node labels for [`WorldSystemGraph`].
+pub mod wsys {
+    use super::*;
+
+    define_world_systems! {
+        PhysicsReceive       => "PhysicsReceive";
+        PhysicsFeedback      => "PhysicsFeedback";
+        PhysicsWriteback     => "PhysicsWriteback";
+        PostPhysics          => "PostPhysics";
+        PreStreaming         => "PreStreaming";
+        WorldStreaming       => "WorldStreaming";
+        StreamingCommit      => "StreamingCommit";
+        AgentActivity        => "AgentActivity";
+        PreSimulation        => "PreSimulation";
+        FixedSimulation      => "FixedSimulation";
+        PhysicsBindings      => "PhysicsBindings";
+        SceneQuery           => "SceneQuery";
+        PreMovement          => "PreMovement";
+        NpcMover             => "NpcMover";
+        CharacterQueries     => "CharacterQueries";
+        Animation            => "Animation";
+        EvaluateAnimation    => "EvaluateAnimation";
+        PhysicalPose         => "PhysicalPose";
+        BoneQueries          => "BoneQueries";
+        PhysicsSimulation    => "PhysicsSimulation";
+        AnimationPostPhysics => "AnimationPostPhysics";
+        BoneSockets          => "BoneSockets";
+        LateTransform        => "LateTransform";
+        Migration            => "Migration";
+        RenderExtraction     => "RenderExtraction";
+        ExtractSnapshot      => "ExtractSnapshot";
+        EndFrame             => "EndFrame";
+    }
 }
 
 /// Compile-time typed logical product tokens for [`WorldSystemGraph`].
@@ -58,21 +105,21 @@ impl Default for WorldSystemGraph {
         let mut graph = SystemGraph::default();
         let mut add = |spec, stage, task| graph.add(spec, Node::new(stage, task));
         add(
-            S::new("PhysicsReceive").writes(&[wprod::PhysicsOutput::NAME]),
+            S::new(wsys::PhysicsReceive::NAME).writes(&[wprod::PhysicsOutput::NAME]),
             Receive,
             Engine(EngineRuntime::receive_physics),
         );
         add(
-            S::new("PhysicsFeedback")
-                .after(&["PhysicsReceive"])
+            S::new(wsys::PhysicsFeedback::NAME)
+                .after(&[wsys::PhysicsReceive::NAME])
                 .reads(&[wprod::PhysicsOutput::NAME])
                 .writes(&[wprod::Queries::NAME, wprod::Impacts::NAME]),
             Other,
             Engine(EngineRuntime::publish_feedback),
         );
         add(
-            S::new("PhysicsWriteback")
-                .after(&["PhysicsReceive"])
+            S::new(wsys::PhysicsWriteback::NAME)
+                .after(&[wsys::PhysicsReceive::NAME])
                 .reads(&[wprod::PhysicsOutput::NAME])
                 .writes(&[
                     wprod::Transforms::NAME,
@@ -83,31 +130,32 @@ impl Default for WorldSystemGraph {
             Engine(EngineRuntime::writeback_physics),
         );
         add(
-            S::new("PostPhysics").after(&["PhysicsFeedback", "PhysicsWriteback"]),
+            S::new(wsys::PostPhysics::NAME)
+                .after(&[wsys::PhysicsFeedback::NAME, wsys::PhysicsWriteback::NAME]),
             Other,
             Components(Phase::PostPhysics),
         );
         add(
-            S::new("PreStreaming").after(&["PostPhysics"]),
+            S::new(wsys::PreStreaming::NAME).after(&[wsys::PostPhysics::NAME]),
             Streaming,
             Components(Phase::PreStreaming),
         );
         add(
-            S::new("WorldStreaming")
-                .after(&["PreStreaming"])
+            S::new(wsys::WorldStreaming::NAME)
+                .after(&[wsys::PreStreaming::NAME])
                 .reads(&[wprod::Transforms::NAME])
                 .writes(&[wprod::Residency::NAME]),
             Streaming,
             Engine(EngineRuntime::stream_world),
         );
         add(
-            S::new("StreamingCommit").after(&["WorldStreaming"]),
+            S::new(wsys::StreamingCommit::NAME).after(&[wsys::WorldStreaming::NAME]),
             Streaming,
             Components(Phase::StreamingCommit),
         );
         add(
-            S::new("AgentActivity")
-                .after(&["StreamingCommit"])
+            S::new(wsys::AgentActivity::NAME)
+                .after(&[wsys::StreamingCommit::NAME])
                 .reads(&[
                     wprod::Residency::NAME,
                     wprod::MoverComponent::NAME,
@@ -118,41 +166,41 @@ impl Default for WorldSystemGraph {
             Engine(EngineRuntime::refresh_agents),
         );
         add(
-            S::new("PreSimulation").after(&["AgentActivity"]),
+            S::new(wsys::PreSimulation::NAME).after(&[wsys::AgentActivity::NAME]),
             Streaming,
             Components(Phase::PreSimulation),
         );
         add(
-            S::new("FixedSimulation").after(&["PreSimulation"]),
+            S::new(wsys::FixedSimulation::NAME).after(&[wsys::PreSimulation::NAME]),
             Streaming,
             Components(Phase::FixedSimulation),
         );
         add(
-            S::new("PhysicsBindings")
-                .after(&["FixedSimulation"])
+            S::new(wsys::PhysicsBindings::NAME)
+                .after(&[wsys::FixedSimulation::NAME])
                 .reads(&[wprod::ActiveAgents::NAME, wprod::PhysicsOutput::NAME])
                 .writes(&[wprod::PhysicsInput::NAME, wprod::BodyBindings::NAME]),
             Streaming,
             Engine(EngineRuntime::bind_bodies),
         );
         add(
-            S::new("SceneQuery")
-                .after(&["PhysicsBindings"])
+            S::new(wsys::SceneQuery::NAME)
+                .after(&[wsys::PhysicsBindings::NAME])
                 .reads(&[wprod::PhysicsInput::NAME])
                 .writes(&[wprod::Queries::NAME]),
             Query,
             Engine(EngineRuntime::sync_queries),
         );
         add(
-            S::new("PreMovement")
-                .after(&["SceneQuery"])
+            S::new(wsys::PreMovement::NAME)
+                .after(&[wsys::SceneQuery::NAME])
                 .reads(&[wprod::Queries::NAME]),
             SceneJobs,
             Components(Phase::PreMovement),
         );
         add(
-            S::new("NpcMover")
-                .after(&["PreMovement"])
+            S::new(wsys::NpcMover::NAME)
+                .after(&[wsys::PreMovement::NAME])
                 .reads(&[
                     wprod::BodyBindings::NAME,
                     wprod::ActiveAgents::NAME,
@@ -173,23 +221,23 @@ impl Default for WorldSystemGraph {
             Engine(EngineRuntime::move_agents),
         );
         add(
-            S::new("CharacterQueries")
-                .after(&["NpcMover"])
+            S::new(wsys::CharacterQueries::NAME)
+                .after(&[wsys::NpcMover::NAME])
                 .reads(&[wprod::PhysicsInput::NAME])
                 .writes(&[wprod::Queries::NAME]),
             Query,
             Engine(EngineRuntime::sync_query_edits),
         );
         add(
-            S::new("Animation").after(&["CharacterQueries"]),
+            S::new(wsys::Animation::NAME).after(&[wsys::CharacterQueries::NAME]),
             Animation,
             Components(Phase::Animation),
         );
         // Live UAF PrePhysics evaluation & PostPhysics finalization nodes are registered below
         // through the compiled `UafModule::default_character()` TickGroup + dependency protocol.
         add(
-            S::new("EvaluateAnimation")
-                .after(&["Animation"])
+            S::new(wsys::EvaluateAnimation::NAME)
+                .after(&[wsys::Animation::NAME])
                 .reads(&[
                     wprod::Motion::NAME,
                     wprod::SkeletonComponent::NAME,
@@ -208,8 +256,8 @@ impl Default for WorldSystemGraph {
             Engine(EngineRuntime::evaluate_animation),
         );
         add(
-            S::new("PhysicalPose")
-                .after(&["EvaluateAnimation"])
+            S::new(wsys::PhysicalPose::NAME)
+                .after(&[wsys::EvaluateAnimation::NAME])
                 .reads(&[wprod::Poses::NAME])
                 .writes(&[
                     wprod::Transforms::NAME,
@@ -222,16 +270,16 @@ impl Default for WorldSystemGraph {
         );
         // After sealing the inputs, the solver may overlap sockets, migration and extraction.
         add(
-            S::new("BoneQueries")
-                .after(&["PhysicalPose"])
+            S::new(wsys::BoneQueries::NAME)
+                .after(&[wsys::PhysicalPose::NAME])
                 .reads(&[wprod::PhysicsInput::NAME])
                 .writes(&[wprod::Queries::NAME]),
             Query,
             Engine(EngineRuntime::sync_query_edits),
         );
         add(
-            S::new("PhysicsSimulation")
-                .after(&["BoneQueries"])
+            S::new(wsys::PhysicsSimulation::NAME)
+                .after(&[wsys::BoneQueries::NAME])
                 .reads(&[wprod::PhysicsInput::NAME])
                 // A debugger single step also joins the solver and publishes its state.
                 .writes(&[
@@ -246,41 +294,42 @@ impl Default for WorldSystemGraph {
             Engine(EngineRuntime::submit_physics),
         );
         add(
-            S::new("AnimationPostPhysics")
-                .after(&["PhysicalPose"])
+            S::new(wsys::AnimationPostPhysics::NAME)
+                .after(&[wsys::PhysicalPose::NAME])
                 .reads(&[wprod::Poses::NAME, wprod::PhysicsOutput::NAME])
                 .writes(&[wprod::SkinPalette::NAME, wprod::UafInstance::NAME]),
             Animation,
             Engine(EngineRuntime::finalize_post_physics_animation),
         );
         add(
-            S::new("BoneSockets")
+            S::new(wsys::BoneSockets::NAME)
                 .reads(&[wprod::SkinPalette::NAME])
                 .writes(&[wprod::Transforms::NAME, wprod::Display::NAME]),
             Animation,
             Engine(EngineRuntime::attach_sockets),
         );
         add(
-            S::new("LateTransform").after(&["BoneSockets"]),
+            S::new(wsys::LateTransform::NAME).after(&[wsys::BoneSockets::NAME]),
             Migration,
             Components(Phase::LateTransform),
         );
         add(
-            S::new("Migration")
-                .after(&["LateTransform"])
+            S::new(wsys::Migration::NAME)
+                .after(&[wsys::LateTransform::NAME])
                 .reads(&[wprod::Transforms::NAME])
                 .writes(&[wprod::SpatialIndex::NAME]),
             Migration,
             Engine(EngineRuntime::migrate),
         );
         add(
-            S::new("RenderExtraction").after(&["Migration", "PhysicsSimulation"]),
+            S::new(wsys::RenderExtraction::NAME)
+                .after(&[wsys::Migration::NAME, wsys::PhysicsSimulation::NAME]),
             Extraction,
             Components(Phase::RenderExtraction),
         );
         add(
-            S::new("ExtractSnapshot")
-                .after(&["RenderExtraction"])
+            S::new(wsys::ExtractSnapshot::NAME)
+                .after(&[wsys::RenderExtraction::NAME])
                 .reads(&[
                     wprod::SkinPalette::NAME,
                     wprod::Display::NAME,
@@ -291,7 +340,7 @@ impl Default for WorldSystemGraph {
             Engine(EngineRuntime::extract_render_snapshot),
         );
         add(
-            S::new("EndFrame").after(&["ExtractSnapshot"]),
+            S::new(wsys::EndFrame::NAME).after(&[wsys::ExtractSnapshot::NAME]),
             Extraction,
             Components(Phase::EndFrame),
         );
@@ -306,14 +355,14 @@ impl Default for WorldSystemGraph {
         let uaf_module = engine_uaf::UafModule::default_character();
         world_graph
             .apply_uaf_event_constraints(
-                "EvaluateAnimation",
+                wsys::EvaluateAnimation::NAME,
                 &uaf_module,
                 engine_uaf::ModuleEventKind::PRE_PHYSICS,
             )
             .expect("built-in UAF PrePhysics constraints valid");
         world_graph
             .apply_uaf_event_constraints(
-                "AnimationPostPhysics",
+                wsys::AnimationPostPhysics::NAME,
                 &uaf_module,
                 engine_uaf::ModuleEventKind::POST_PHYSICS,
             )

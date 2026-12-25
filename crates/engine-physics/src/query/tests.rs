@@ -150,9 +150,15 @@ fn dynamics_only_import_the_completed_gameplay_pose() {
     w.sync_inputs(&input, 0);
     let mut out = PhysicsOutputBuffer::default();
     for (e, x) in [(id, 6.), (stale, 9.), (floor, 12.)] {
-        out.dynamic_transforms
-            .push((e, DVec3::X * x, Quat::IDENTITY, Vec3::ZERO));
-        out.previous_dynamic.push((DVec3::ZERO, Quat::IDENTITY));
+        out.bodies.push(crate::DynamicBodySample {
+            entity: e,
+            position: DVec3::X * x,
+            rotation: Quat::IDENTITY,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            prev_position: DVec3::ZERO,
+            prev_rotation: Quat::IDENTITY,
+        });
     }
     w.sync_dynamics(&out);
     assert_eq!(down(w.view(), DVec3::X * 6.), Some(id));
@@ -381,8 +387,15 @@ fn dynamic_updates_do_not_dirty_static_partition() {
     assert!(!w.statics.dirty && !w.dynamics.dirty);
 
     let mut out = PhysicsOutputBuffer::default();
-    out.dynamic_transforms
-        .push((dyn_id, DVec3::X * 8., Quat::IDENTITY, Vec3::ZERO));
+    out.bodies.push(crate::DynamicBodySample {
+        entity: dyn_id,
+        position: DVec3::X * 8.,
+        rotation: Quat::IDENTITY,
+        linear_velocity: Vec3::ZERO,
+        angular_velocity: Vec3::ZERO,
+        prev_position: DVec3::X * 8.,
+        prev_rotation: Quat::IDENTITY,
+    });
     w.sync_dynamics(&out);
     assert!(!w.statics.dirty && !w.dynamics.dirty);
     assert_eq!(down(w.view(), DVec3::X * 8.), Some(dyn_id));
@@ -438,9 +451,15 @@ fn fast_dynamic_bodies_extrapolate_substep_poses_from_velocity() {
 
     // Ball moving at +60 m/s along X -> 1.0 m per 60 Hz substep!
     let mut out = PhysicsOutputBuffer::default();
-    out.dynamic_transforms
-        .push((ball, DVec3::ZERO, Quat::IDENTITY, Vec3::new(60.0, 0.0, 0.0)));
-    out.angular_velocities.push(Vec3::ZERO);
+    out.bodies.push(crate::DynamicBodySample {
+        entity: ball,
+        position: DVec3::ZERO,
+        rotation: Quat::IDENTITY,
+        linear_velocity: Vec3::new(60.0, 0.0, 0.0),
+        angular_velocity: Vec3::ZERO,
+        prev_position: DVec3::ZERO,
+        prev_rotation: Quat::IDENTITY,
+    });
     w.sync_dynamics(&out);
 
     // Substep 0 predicts X = 1.0 m; Substep 1 predicts X = 2.0 m.

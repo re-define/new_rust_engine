@@ -37,7 +37,7 @@ crates/engine-runtime/
 │   ├── simulation/                 # NpcAgent, World 原生 AgentRoster 资源, AgentSets 4 域迟滞激活集与刚体消息桥接器
 │   └── runtime.rs                  # EngineRuntime 主门面
 │       ├── types.rs & frame.rs     # EngineConfig, TimeMode (5 种时钟模式), FrameOutcome
-│       ├── graph.rs & builtin.rs   # WorldSystemGraph 28 个内置系统节点与 WaveCost 自适应并行调度器
+│       ├── graph.rs & builtin.rs   # WorldSystemGraph 27 个强类型 wsys::* 系统标签与 wprod::* 产品令牌及 WaveCost 自适应并行调度器
 │       ├── physics.rs              # PhysicsReceive / Feedback / Writeback / Simulation 跨线程同步
 │       ├── movement.rs & animation.rs # WorkerPool 并行 Mover + StepGraph UAF 固定步双向握手
 │       ├── animation/              # 屏幕高度迟滞分级、RigConsumers 末端裁剪与 N-2 调色板复用发布

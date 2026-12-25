@@ -20,7 +20,7 @@ pub struct RenderContext<'a> {
     pub config: &'a RenderConfig,
     pub gpu_scene: &'a GpuSceneCache,
     pub workers: &'a WorkerPool,
-    pub cmd_pools: &'a WorkerCommandPools,
+    pub(crate) cmd_pools: &'a WorkerCommandPools,
     pub(crate) frame_slot: usize,
     pub demands: &'a DemandSet,
 }

@@ -8,9 +8,9 @@ pub mod thread;
 
 pub use activation::PhysicsActivationConfig;
 pub use backend::{
-    BodyKind, ContactEvent, JointDrive, JointLink, PhysicsBackend, PhysicsBodySpawn,
-    PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsSceneQuery, PhysicsStamp, QueryFilter,
-    StepImpulses, SubstepQuery, SweepHit, TriggerEvent,
+    BodyKind, ContactEvent, DynamicBodySample, JointDrive, JointLink, PhysicsBackend,
+    PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsSceneQuery, PhysicsStamp,
+    QueryFilter, StepImpulses, SubstepQuery, SweepHit, TriggerEvent,
 };
 pub use geometry::PhysicsShape;
 pub use query::{QueryView, QueryWorld};

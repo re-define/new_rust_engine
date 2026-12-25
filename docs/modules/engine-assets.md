@@ -25,8 +25,8 @@
 ```text
 crates/engine-assets/src/
 ├── lib.rs                    # 公共 API 重导出门面
-├── types.rs                  # MeshFlags, MeshAsset, TextureAsset(惰性 OnceLock CRC32), MaterialAsset, ShadingModel, GpuVertex(24B), GpuSkinVertex(8B)
-├── registry.rs               # Asset trait, AssetRegistry, 全局/单类型双层环形变更日志与 AssetCursor
+├── types.rs                  # MeshFlags, MeshCpuRetention(冷 CPU 几何自动释放), MeshAsset, TextureAsset(惰性 OnceLock CRC32), MaterialAsset, ShadingModel, GpuVertex(24B), GpuSkinVertex(8B)
+├── registry.rs               # Asset trait, AssetRegistry (含零日志递增原地压缩 compact_in_place / release_mesh_cpu_geometry), 全局/单类型双层环形变更日志与 AssetCursor
 ├── material.rs               # MaterialKey, MaterialParameters, TextureBinding, TextureSet 8 槽贴图覆写解析
 ├── material_graph.rs         # OpticalLayers, MaterialGraph -> SurfaceProgram 16 寄存器 SSA 字节码编译器与求值器
 ├── appearance.rs             # BakeSurface 材质+8贴图 FNV-1a 指纹、双线性采样、光学条件矩与 RGB9E5 编码
@@ -72,7 +72,8 @@ crates/engine-assets/src/
   - `ALLOW_VOXEL_FALLBACK (1 << 1)`：粗层级允许向 SGGX `4×4×4` 稀疏体素砖块退化；
   - `TERRAIN_TRADITIONAL (1 << 2)` / `WATER (1 << 3)` / `PROXY_HLOD (1 << 4)`；
   - `UV_BAKED_VERTEX_ATTRS (1 << 5)`：`uv.xy` 烘焙 `(ao, surface_class)`；
-  - `RETAIN_BASE_BUFFERS (1 << 6)`：在分页 NDAG 之外保留基础顶点/索引缓冲供 RVT 俯视烘焙使用。
+  - `RETAIN_BASE_BUFFERS (1 << 6)`：在分页 NDAG 之外保留基础顶点/索引缓冲供 RVT 俯视烘焙使用；
+  - `RELEASE_CPU_AFTER_UPLOAD (1 << 7)` / `CPU_GEOMETRY_RELEASED (1 << 8)` / `BACKFACE_CULLABLE_HINT (1 << 9)`：静态非蒙皮网格冷 CPU 几何释放策略（`MeshCpuRetention::ReleaseAfterGpuUpload`）；在 GPU 与 `RayScene` 静态 BLAS 上传就绪后由 `AssetRegistry::release_mesh_cpu_geometry` 原地压缩 `Arc<MeshAsset>`（不推进变更游标），释放 `positions`/`normals`/`uvs`/`indices` 堆内存并保留包围球、标志与缓存的双面剔除判定。
 - **`GpuVertex`（24 B，`#[repr(C)]`）**：
   - `pos: [f32; 3]` (12 B) + `oct_normal: u32` (4 B，八面体投影 `snorm16x2`) + `uv: [f32; 2]` (8 B)。
 - **`GpuSkinVertex`（8 B，`#[repr(C)]`）**：仅对带骨骼网格分配侧流：`joints_u8x4: u32` + `weights_u8x4: u32`（4 路 `u8` 权重经 `quantize_weights_u8` 保证严格求和为 `255`）。

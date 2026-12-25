@@ -167,9 +167,9 @@ impl Build {
             block_soa::push_row(bytes, World::make_row(id, &desc, origin)).expect("reserved row");
             self.ids.push((id, source_row, source_layer));
             let loc = &mut w.registry.locations[id.index as usize];
-            loc.authored = true;
-            loc.chunk_coord = self.change.coord;
-            loc.activity = SystemActivity::NONE;
+            loc.set_authored(true);
+            loc.set_chunk_coord(self.change.coord);
+            loc.set_activity(SystemActivity::NONE);
             self.components
                 .spawn_columns(&mut w.registry, id, &mut desc);
             self.foliage += u32::from(is_foliage_entity(desc.tags));
@@ -217,17 +217,16 @@ impl Build {
         let mut entered_ids = Vec::new();
         for (i, (id, source_row, source_layer)) in self.ids.into_iter().enumerate() {
             let loc = &mut w.registry.locations[id.index as usize];
-            debug_assert!(!loc.alive && loc.generation == id.generation);
-            loc.alive = true;
-            loc.authored = true;
-            loc.activity = SystemActivity::NONE;
-            loc.persistent = false;
-            loc.chunk_coord = coord;
+            debug_assert!(!loc.is_alive() && loc.generation == id.generation);
+            loc.set_alive(true);
+            loc.set_authored(true);
+            loc.set_activity(SystemActivity::NONE);
+            loc.set_persistent(false);
+            loc.set_chunk_coord(coord);
             let (page, row) = self.count.location(i);
             loc.block_id = self.blocks[page];
             loc.row_index = row as u16;
-            loc.source_row = source_row;
-            loc.source_layer = source_layer;
+            loc.set_source(source_row, source_layer);
             if desired == ChunkResidency::Activated {
                 entered_ids.push(id);
             }
@@ -300,7 +299,7 @@ mod tests {
         let stats = wait(&mut w, near, |s| s.pending_builds > 0)?;
         assert_eq!((stats.staged_entities, stats.total_entities), (3, 0));
         assert_eq!(w.query::<LightComponent>().count(), 0);
-        assert_eq!(w.registry.slots().iter().filter(|l| l.alive).count(), 0);
+        assert_eq!(w.registry.slots().iter().filter(|l| l.is_alive()).count(), 0);
         assert!(w.query::<crate::AssemblyComponent>().next().is_none());
         assert!(w.peek_messages(&res_cursor).next().is_none());
         // Moving away cancels the staged build and reclaims every arena block.

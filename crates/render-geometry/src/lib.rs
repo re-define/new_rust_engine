@@ -10,7 +10,7 @@ mod tessellation;
 use RdgBufferUsage::*;
 use anyhow::Result;
 use engine_render_core::{
-    BufferKey, ComputeBuffer, DispatchSize, GpuBuffer, GpuCommand, GpuSceneCache, GpuSystemGraph,
+    BufferKey, BufferRef, ComputeBuffer, DispatchSize, GpuCommand, GpuSceneCache, GpuSystemGraph,
     RdgBufferId, RdgBufferUsage, RdgQueue, RenderBlackboard, RenderContext, RenderSystem, buf,
     cluster_args, gpu_scene::DynamicFrameBuffers,
 };
@@ -28,29 +28,29 @@ pub(crate) enum Phase {
     Recovery,
 }
 
-struct RasterLists<'a> {
-    visible: &'a GpuBuffer,
-    indirect: &'a GpuBuffer,
-    triangles: &'a GpuBuffer,
-    bricks: &'a GpuBuffer,
-    soft_triangles: &'a GpuBuffer,
-    soft_bricks: &'a GpuBuffer,
+struct RasterLists {
+    visible: BufferRef,
+    indirect: BufferRef,
+    triangles: BufferRef,
+    bricks: BufferRef,
+    soft_triangles: BufferRef,
+    soft_bricks: BufferRef,
     hw_words: [u32; 2],
     sw_words: [u32; 2],
     names: [&'static str; 3],
 }
 
 impl Phase {
-    fn lists(self, fb: &DynamicFrameBuffers) -> RasterLists<'_> {
+    fn lists(self, fb: &DynamicFrameBuffers) -> RasterLists {
         use cluster_args::*;
         match self {
             Self::Main => RasterLists {
-                visible: &fb.visible_main_buf,
-                indirect: &fb.indirect_main_buf,
-                triangles: &fb.cluster_vis_pass1_buf,
-                bricks: &fb.brick_vis_pass1_buf,
-                soft_triangles: &fb.cluster_soft_tri_pass1_buf,
-                soft_bricks: &fb.brick_soft_pass1_buf,
+                visible: BufferRef::from(&fb.visible_main_buf),
+                indirect: BufferRef::from(&fb.indirect_main_buf),
+                triangles: BufferRef::from(&fb.cluster_vis_pass1_buf),
+                bricks: BufferRef::from(&fb.brick_vis_pass1_buf),
+                soft_triangles: BufferRef::from(&fb.cluster_soft_tri_pass1_buf),
+                soft_bricks: BufferRef::from(&fb.brick_soft_pass1_buf),
                 hw_words: [HW_TRI_PASS1, HW_BRICK_PASS1],
                 sw_words: [SW_TRI_PASS1, SW_BRICK_PASS1],
                 names: [
@@ -60,12 +60,12 @@ impl Phase {
                 ],
             },
             Self::Recovery => RasterLists {
-                visible: &fb.visible_pass2_buf,
-                indirect: &fb.indirect_pass2_buf,
-                triangles: &fb.cluster_vis_pass2_buf,
-                bricks: &fb.brick_vis_pass2_buf,
-                soft_triangles: &fb.cluster_soft_tri_pass2_buf,
-                soft_bricks: &fb.brick_soft_pass2_buf,
+                visible: BufferRef::from(&fb.visible_pass2_buf),
+                indirect: BufferRef::from(&fb.indirect_pass2_buf),
+                triangles: BufferRef::from(&fb.cluster_vis_pass2_buf),
+                bricks: BufferRef::from(&fb.brick_vis_pass2_buf),
+                soft_triangles: BufferRef::from(&fb.cluster_soft_tri_pass2_buf),
+                soft_bricks: BufferRef::from(&fb.brick_soft_pass2_buf),
                 hw_words: [HW_TRI_PASS2, HW_BRICK_PASS2],
                 sw_words: [SW_TRI_PASS2, SW_BRICK_PASS2],
                 names: [
@@ -107,17 +107,17 @@ impl Geometry<'_> {
         self.env.transient_buffer_typed(self.gpu, key, count)
     }
 
-    fn emit<'a>(
+    fn emit(
         &mut self,
         name: &'static str,
         pipeline: PipelineHandle,
         pc: impl bytemuck::Pod,
         dispatch: Dispatch,
-        accesses: impl IntoIterator<Item = (&'a GpuBuffer, RdgBufferUsage)>,
+        accesses: impl IntoIterator<Item = (impl Into<BufferRef>, RdgBufferUsage)>,
     ) {
         let buffers = accesses
             .into_iter()
-            .map(|(b, u)| (self.gpu.track_buffer(b.handle), u))
+            .map(|(b, u)| (self.gpu.track_buffer(b.into().handle), u))
             .collect();
         self.emit_raw(name, pipeline, pc, dispatch, vec![], buffers);
     }

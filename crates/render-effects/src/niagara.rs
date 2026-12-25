@@ -10,8 +10,8 @@ use crate::pipelines::EffectsPipelines;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    DispatchSize, GpuBuffer, GpuCommand, GpuSystemGraph, MemoryClass, MemoryLocation,
-    RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard, RenderContext,
+    DispatchSize, GpuCommand, GpuSystemGraph, MemoryClass, MemoryLocation, RdgBufferUsage,
+    RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard, RenderBuffer, RenderContext,
     RenderSystem,
 };
 use engine_rhi::{
@@ -69,21 +69,21 @@ struct NiagaraRenderPush {
 const _: () = assert!(std::mem::size_of::<NiagaraRenderPush>() == 64);
 
 struct NiagaraUploads {
-    emitters_buf: [GpuBuffer; 2],
-    spawns_buf: [GpuBuffer; 2],
-    ribbons_buf: [GpuBuffer; 2],
+    emitters_buf: [RenderBuffer; 2],
+    spawns_buf: [RenderBuffer; 2],
+    ribbons_buf: [RenderBuffer; 2],
 }
 
 /// Persistent GPU particle pool & double-buffered upload ring stored inside `FeatureStorage`.
 struct NiagaraGpuState {
-    particles_buf: GpuBuffer,
-    emitter_table_buf: GpuBuffer,
-    state_buf: GpuBuffer,
-    alive_ping_pong: [GpuBuffer; 2],
-    alive_alpha_buf: GpuBuffer,
-    alive_alpha_unsorted_buf: GpuBuffer,
-    alpha_buckets_buf: GpuBuffer,
-    alive_add_buf: GpuBuffer,
+    particles_buf: RenderBuffer,
+    emitter_table_buf: RenderBuffer,
+    state_buf: RenderBuffer,
+    alive_ping_pong: [RenderBuffer; 2],
+    alive_alpha_buf: RenderBuffer,
+    alive_alpha_unsorted_buf: RenderBuffer,
+    alpha_buckets_buf: RenderBuffer,
+    alive_add_buf: RenderBuffer,
     uploads: Mutex<NiagaraUploads>,
     initialized: AtomicBool,
     ping_parity: AtomicU32,
@@ -102,7 +102,7 @@ impl NiagaraGpuState {
                     MemoryLocation::GpuOnly,
                 )
             };
-            let upload_pair = |base: &str, size: u64| -> Result<[GpuBuffer; 2]> {
+            let upload_pair = |base: &str, size: u64| -> Result<[RenderBuffer; 2]> {
                 let b0 = env.gpu_scene.create_buffer(
                     MemoryClass::Upload,
                     &format!("{base}_0"),

@@ -1,12 +1,12 @@
 //! World execution graph. Only a completed, immutable snapshot crosses to the render graph.
 mod builtin;
-pub use builtin::wprod;
+pub use builtin::{wprod, wsys};
 #[cfg(test)]
 mod tests;
 
 use super::*;
 use anyhow::Context;
-use engine_core::system_graph::{GraphEdge, GraphSnapshot, SystemGraph, SystemSpec};
+use engine_core::system_graph::{GraphEdge, GraphSnapshot, GraphSystem, SystemGraph, SystemSpec};
 use engine_world::Commands;
 use std::sync::OnceLock;
 
@@ -78,8 +78,8 @@ impl WorldSystemGraph {
     ) {
         self.batches.take();
         self.costs.clear();
-        self.graph.constrain("PhysicsReceive", spec.name);
-        self.graph.constrain(spec.name, "ExtractSnapshot");
+        self.graph.constrain(wsys::PhysicsReceive::NAME, spec.name);
+        self.graph.constrain(spec.name, wsys::ExtractSnapshot::NAME);
         self.graph.add(
             spec,
             Node::new(
@@ -107,20 +107,20 @@ impl WorldSystemGraph {
         let compiled = &module.events()[idx];
         match compiled.kind.tick_group() {
             engine_uaf::TickGroup::PrePhysics => {
-                self.graph.constrain("CharacterQueries", node_name);
-                self.graph.constrain(node_name, "PhysicsSimulation");
+                self.graph.constrain(wsys::CharacterQueries::NAME, node_name);
+                self.graph.constrain(node_name, wsys::PhysicsSimulation::NAME);
             }
             engine_uaf::TickGroup::StartPhysics => {
-                self.graph.constrain("BoneQueries", node_name);
-                self.graph.constrain(node_name, "PhysicsSimulation");
+                self.graph.constrain(wsys::BoneQueries::NAME, node_name);
+                self.graph.constrain(node_name, wsys::PhysicsSimulation::NAME);
             }
             engine_uaf::TickGroup::DuringPhysics => {
-                self.graph.constrain("PhysicsSimulation", node_name);
-                self.graph.constrain(node_name, "ExtractSnapshot");
+                self.graph.constrain(wsys::PhysicsSimulation::NAME, node_name);
+                self.graph.constrain(node_name, wsys::ExtractSnapshot::NAME);
             }
             engine_uaf::TickGroup::EndPhysics | engine_uaf::TickGroup::PostPhysics => {
-                self.graph.constrain("PhysicsSimulation", node_name);
-                self.graph.constrain(node_name, "BoneSockets");
+                self.graph.constrain(wsys::PhysicsSimulation::NAME, node_name);
+                self.graph.constrain(node_name, wsys::BoneSockets::NAME);
             }
         }
         // Honor explicit `FRigVMTrait_ModuleEventDependency` edges targeting World systems.
@@ -287,8 +287,8 @@ impl WorldSystemGraph {
         let plan = self.graph.plan()?;
         let name = |i: usize| self.graph.specs()[i].name;
         anyhow::ensure!(
-            plan.order.first().copied().map(name) == Some("PhysicsReceive")
-                && plan.order.last().copied().map(name) == Some("EndFrame"),
+            plan.order.first().copied().map(name) == Some(wsys::PhysicsReceive::NAME)
+                && plan.order.last().copied().map(name) == Some(wsys::EndFrame::NAME),
             "world systems must run between PhysicsReceive and EndFrame, specify before/after"
         );
         Ok(())
@@ -373,9 +373,9 @@ impl WorldSystemGraph {
                 .unwrap()
         };
         g.edges.push(GraphEdge {
-            from: id("PhysicsSimulation"),
-            to: id("PhysicsReceive"),
-            label: "PhysicsOutput".to_owned(),
+            from: id(wsys::PhysicsSimulation::NAME),
+            to: id(wsys::PhysicsReceive::NAME),
+            label: <wprod::PhysicsOutput as engine_core::system_graph::GraphProduct>::NAME.to_owned(),
             next_frame: true,
         });
         g.recompute_levels()?;

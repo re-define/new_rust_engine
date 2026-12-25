@@ -486,27 +486,21 @@ impl QueryWorld {
     /// Import the latest completed rigid bodies and their velocities. Never overwrite authored
     /// static/kinematic poses or interpolate the display pose into the gameplay world.
     pub fn sync_dynamics(&mut self, output: &PhysicsOutputBuffer) {
-        for (idx, &(id, position, rotation, linvel)) in output.dynamic_transforms.iter().enumerate()
-        {
-            let Some(&loc) = self.by_entity.get(&id) else {
+        for sample in &output.bodies {
+            let Some(&loc) = self.by_entity.get(&sample.entity) else {
                 continue;
             };
             if loc.is_static {
                 continue;
             }
-            let angvel = output
-                .angular_velocities
-                .get(idx)
-                .copied()
-                .unwrap_or(Vec3::ZERO);
             let p = &mut self.dynamics.proxies[loc.slot as usize];
             if p.kind != BodyKind::Dynamic {
                 continue;
             }
-            p.position = position;
-            p.rotation = rotation;
-            p.linvel = linvel;
-            p.angvel = angvel;
+            p.position = sample.position;
+            p.rotation = sample.rotation;
+            p.linvel = sample.linear_velocity;
+            p.angvel = sample.angular_velocity;
             self.apply_dynamic_extrapolation_for(loc.slot);
         }
         self.dynamics.refit(&self.samples, self.intermediate_steps);
@@ -544,9 +538,10 @@ impl QueryView<'_> {
         mut limit: f32,
         mut query: impl FnMut(&PartitionParts<'_>, DVec3, f32) -> Option<(u32, H)>,
         toi: impl Fn(&H) -> f32,
-    ) -> Option<(EntityId, H, DVec3)> {
-        let mut best: Option<(EntityId, H, DVec3)> = None;
-        for (partition, samples, part_origin) in self.partitions() {
+    ) -> Option<(EntityId, ProxySlot, H, DVec3)> {
+        let mut best: Option<(EntityId, ProxySlot, H, DVec3)> = None;
+        for (part_idx, (partition, samples, part_origin)) in self.partitions().into_iter().enumerate()
+        {
             if partition.proxies.is_empty() {
                 continue;
             }
@@ -557,9 +552,20 @@ impl QueryView<'_> {
             };
             if let Some((slot, hit)) = query(&parts, part_origin, limit) {
                 let hit_toi = toi(&hit);
-                if best.as_ref().is_none_or(|(_, prev, _)| hit_toi < toi(prev)) {
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, _, prev, _)| hit_toi < toi(prev))
+                {
                     limit = hit_toi;
-                    best = Some((partition.proxies[slot as usize].id, hit, part_origin));
+                    best = Some((
+                        partition.proxies[slot as usize].id,
+                        ProxySlot {
+                            is_static: part_idx == 0,
+                            slot,
+                        },
+                        hit,
+                        part_origin,
+                    ));
                 }
             }
         }
@@ -746,7 +752,7 @@ impl PhysicsSceneQuery for QueryView<'_> {
         let dir = direction.try_normalize()?;
         let resolved = self.resolve_filter(filter);
 
-        let (hit_id, h, _) = self.best_partition_hit(
+        let (hit_id, _, h, _) = self.best_partition_hit(
             resolved,
             max_dist,
             |parts, part_origin, limit| {
@@ -765,11 +771,14 @@ impl PhysicsSceneQuery for QueryView<'_> {
             },
             |h| h.time_of_impact,
         )?;
+        let normal = Vec3::new(h.normal.x, h.normal.y, h.normal.z);
         Some(SweepHit {
             toi: h.time_of_impact,
-            normal: Vec3::new(h.normal.x, h.normal.y, h.normal.z),
+            normal,
+            surface_normal: normal,
             point: origin + dir.as_dvec3() * f64::from(h.time_of_impact),
             hit_entity: Some(hit_id),
+            started_penetrating: h.time_of_impact == 0.0,
         })
     }
 
@@ -868,7 +877,7 @@ impl PhysicsSceneQuery for QueryView<'_> {
         let velocity = vector![dir.x, dir.y, dir.z];
         let resolved = self.resolve_filter(filter);
 
-        let (hit_id, h, hit_origin) = self.best_partition_hit(
+        let (hit_id, hit_slot, h, hit_origin) = self.best_partition_hit(
             resolved,
             len,
             |parts, part_origin, limit| {
@@ -899,13 +908,72 @@ impl PhysicsSceneQuery for QueryView<'_> {
             },
             |h| h.time_of_impact,
         )?;
+        let normal = Vec3::new(h.normal1.x, h.normal1.y, h.normal1.z);
+        let fallback_surface = Vec3::new(-h.normal2.x, -h.normal2.y, -h.normal2.z)
+            .try_normalize()
+            .unwrap_or(normal);
+        let p = self.world.proxy(hit_slot);
+        let hit_pose = match (p.samples, resolved.step) {
+            (Some(start), Some(step)) => &self.world.samples[start + step],
+            _ => &p.pose,
+        };
+        let surface_normal =
+            resolve_surface_normal(&*p.shape.0, hit_pose, h.witness1, fallback_surface);
+        let started_penetrating = h.status
+            == rapier3d::parry::query::ShapeCastStatus::PenetratingOrWithinTargetDist
+            || h.time_of_impact == 0.0;
         Some(SweepHit {
             toi: h.time_of_impact / len,
-            normal: Vec3::new(h.normal1.x, h.normal1.y, h.normal1.z),
+            normal,
+            surface_normal,
             point: local_to_world(hit_origin, h.witness1.coords),
             hit_entity: Some(hit_id),
+            started_penetrating,
         })
     }
+}
+
+/// Resolve the true geometric face normal on the impacted collider when a rounded capsule
+/// contacts a sharp cuboid edge (avoiding radial hemisphere tilt on flat stair/curb treads).
+fn resolve_surface_normal(
+    shape: &dyn Shape,
+    pose: &Isometry<f32>,
+    witness1: Point<f32>,
+    fallback: Vec3,
+) -> Vec3 {
+    if let Some(cuboid) = shape.as_cuboid() {
+        let local = pose.inverse_transform_point(&witness1);
+        let he = cuboid.half_extents;
+        let rot = na_to_quat(&pose.rotation);
+        let local_n = rot.inverse() * fallback;
+        // Prefer the cuboid's top face normal when the witness lies on a tread top edge
+        // (`|y - hy| <= 1.5 cm`, tread width >= 8 cm so razor barriers don't read as treads).
+        if he.x >= 0.04
+            && he.z >= 0.04
+            && local_n.y > 0.08
+            && (local.y - he.y).abs() <= 0.015
+            && local.x.abs() <= he.x + 0.015
+            && local.z.abs() <= he.z + 0.015
+        {
+            return (rot * Vec3::Y).normalize_or_zero();
+        }
+        // Otherwise pick the closest cuboid face aligned with the contact normal.
+        let dx = (local.x.abs() - he.x).abs();
+        let dy = (local.y.abs() - he.y).abs();
+        let dz = (local.z.abs() - he.z).abs();
+        let local_face = if dy <= dx && dy <= dz {
+            Vec3::Y * if local.y >= 0.0 { 1.0 } else { -1.0 }
+        } else if dx <= dz {
+            Vec3::X * if local.x >= 0.0 { 1.0 } else { -1.0 }
+        } else {
+            Vec3::Z * if local.z >= 0.0 { 1.0 } else { -1.0 }
+        };
+        let world_face = (rot * local_face).normalize_or_zero();
+        if world_face.dot(fallback) > 0.0 {
+            return world_face;
+        }
+    }
+    fallback
 }
 
 #[cfg(test)]

@@ -112,9 +112,15 @@ fn independent_rigid_body_resumes_with_both_velocities() -> anyhow::Result<()> {
     };
     let mut prev = PhysicsOutputBuffer::default();
     assert_eq!(step(0., &prev).spawn_bodies.len(), 1);
-    prev.dynamic_transforms
-        .push((id, DVec3::ZERO, Quat::IDENTITY, Vec3::Z * 2.));
-    prev.angular_velocities.push(Vec3::X);
+    prev.bodies.push(engine_physics::DynamicBodySample {
+        entity: id,
+        position: DVec3::ZERO,
+        rotation: Quat::IDENTITY,
+        linear_velocity: Vec3::Z * 2.,
+        angular_velocity: Vec3::X,
+        prev_position: DVec3::ZERO,
+        prev_rotation: Quat::IDENTITY,
+    });
     assert_eq!(step(15., &prev).remove_bodies, [id]);
     let resumed = step(0., &Default::default());
     assert_eq!(resumed.spawn_bodies[0].linear_velocity, Vec3::Z * 2.);
@@ -492,10 +498,15 @@ fn swapping_a_live_proxy_rebinds_its_joint_and_preserves_motion() -> anyhow::Res
     let initial = step(&mut w, &previous);
     assert_eq!(initial.spawn_bodies.len(), 2);
     assert_eq!(initial.joints, [(child, link)]);
-    previous
-        .dynamic_transforms
-        .push((child, DVec3::Y, Quat::IDENTITY, Vec3::X));
-    previous.angular_velocities.push(Vec3::Z);
+    previous.bodies.push(engine_physics::DynamicBodySample {
+        entity: child,
+        position: DVec3::Y,
+        rotation: Quat::IDENTITY,
+        linear_velocity: Vec3::X,
+        angular_velocity: Vec3::Z,
+        prev_position: DVec3::Y,
+        prev_rotation: Quat::IDENTITY,
+    });
     w.insert_component(child, PhysicsProxyComponent(ball));
     let unchanged = step(&mut w, &previous);
     assert!(unchanged.spawn_bodies.is_empty() && unchanged.remove_bodies.is_empty());
