@@ -49,7 +49,7 @@ fn only_the_new_sleeper_repairs_the_older_retired_buffer() -> Result<()> {
     let mut second = anim.prepare_palettes(&world, &ids, 2, 0, false, (None, vec![]))?;
     let source = &mut world.component_mut::<UafInstance>(ids[1]).unwrap().palette;
     source[0] = matrix(4.);
-    anim.publication.copy_current(1, source, &mut second);
+    anim.publication.copy_current(ids[1], 1, source, &mut second);
     // Active motion refers to a separate previous slice in frame two.
     anim.publication.previous.insert(ids[1], (3, 1));
     second.push(matrix(2.));
@@ -82,7 +82,7 @@ fn only_the_new_sleeper_repairs_the_older_retired_buffer() -> Result<()> {
     // Synchronous readback returns N-1. Wake an actor without moving others.
     anim.inputs.push(actor(0));
     let mut fifth = anim.prepare_palettes(&world, &ids, 5, 0, false, (Some(4), fourth))?;
-    anim.publication.copy_current(0, &[matrix(6.)], &mut fifth);
+    anim.publication.copy_current(ids[0], 0, &[matrix(6.)], &mut fifth);
     anim.publication.finish(&world);
     assert_eq!(fifth, [matrix(6.), matrix(5.), matrix(3.)]);
     assert_eq!(anim.publication.stats.reused, 2);
@@ -133,5 +133,52 @@ fn stale_storage_generation_external_edits_and_layout_changes_force_refill() -> 
     assert_eq!(anim.publication.previous.get(&next), Some(&(4, 2)));
     assert!(!anim.publication.size_changed(0, 2));
     assert!(anim.publication.size_changed(0, 3));
+    Ok(())
+}
+
+#[test]
+fn uaf_mass_distant_crowd_aliases_shared_skin_slices_and_restores_on_approach_or_sleep()
+-> Result<()> {
+    let mut world = World::new(Default::default(), 2)?;
+    let ids = [
+        spawn(&mut world, 1.)?,
+        spawn(&mut world, 2.)?,
+        spawn(&mut world, 3.)?,
+    ];
+    let mut anim = AnimationScratch::default();
+    let frame1 = anim.prepare_palettes(&world, &ids, 1, 0, false, (None, vec![]))?;
+    anim.publication.finish(&world);
+    assert_eq!(anim.publication.stats.restored, 3);
+
+    // Frame 2: actor 0 is the distant bucket leader; actors 1 & 2 alias actor 0's SkinMatrices slice.
+    anim.inputs.extend([actor(0), actor(1), actor(2)]);
+    let mut frame2 = anim.prepare_palettes(&world, &ids, 2, 0, false, (None, vec![]))?;
+    anim.publication.copy_current(ids[0], 0, &[matrix(10.)], &mut frame2);
+    anim.publication.alias_current(ids[1], 0);
+    anim.publication.alias_current(ids[2], 0);
+    anim.publication.finish(&world);
+    assert_eq!(anim.publication.current.get(&ids[0]), Some(&(0, 1)));
+    assert_eq!(anim.publication.current.get(&ids[1]), Some(&(0, 1)));
+    assert_eq!(anim.publication.current.get(&ids[2]), Some(&(0, 1)));
+    assert_eq!(anim.publication.stats.written, 1);
+    assert_eq!(anim.publication.stats.crowd_aliased, 2);
+    assert_eq!(anim.publication.stats.reused, 0);
+
+    // Frame 3: actor 1 walks closer (gets own palette copy), while actor 2 goes dormant (restores own slot).
+    anim.inputs.clear();
+    anim.inputs.extend([actor(0), actor(1)]);
+    let mut frame3 = anim.prepare_palettes(&world, &ids, 3, 0, false, (Some(1), frame1))?;
+    anim.publication.copy_current(ids[0], 0, &[matrix(11.)], &mut frame3);
+    anim.publication.copy_current(ids[1], 1, &[matrix(22.)], &mut frame3);
+    anim.publication.finish(&world);
+    assert_eq!(anim.publication.current.get(&ids[0]), Some(&(0, 1)));
+    assert_eq!(anim.publication.current.get(&ids[1]), Some(&(1, 1)));
+    assert_eq!(anim.publication.current.get(&ids[2]), Some(&(2, 1)));
+    assert_eq!(frame3[0], matrix(11.));
+    assert_eq!(frame3[1], matrix(22.));
+    assert_eq!(frame3[2], matrix(3.));
+    assert_eq!(anim.publication.stats.written, 2);
+    assert_eq!(anim.publication.stats.crowd_aliased, 0);
+    assert_eq!(anim.publication.stats.restored, 1);
     Ok(())
 }

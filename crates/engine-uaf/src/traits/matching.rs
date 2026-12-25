@@ -39,10 +39,58 @@ pub struct MotionDecision {
     pub database: Option<crate::DatabaseId>,
 }
 
+/// Piecewise-linear `(time_since_last_jump_s, continuing_pose_bias)` curve mirroring UE6
+/// PoseSearch continuing-pose cost bias scheduling: strongly favors keeping the current clip
+/// immediately after a cut to suppress thrashing, then relaxes smoothly over time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContinuingPoseBiasCurve {
+    keys: Vec<(f32, f32)>,
+}
+
+impl ContinuingPoseBiasCurve {
+    /// Construct from `(time_s, bias)` control points (automatically sorted by `time_s`).
+    pub fn new(mut keys: Vec<(f32, f32)>) -> Self {
+        keys.retain(|(t, b)| t.is_finite() && b.is_finite() && *t >= 0.0);
+        keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Self { keys }
+    }
+
+    pub fn constant(bias: f32) -> Self {
+        Self::new(vec![(0.0, bias)])
+    }
+
+    /// Convenience two-point decay from `initial_bias` at `t = 0` down to `steady_bias` at `decay_s`.
+    pub fn linear_decay(initial_bias: f32, steady_bias: f32, decay_s: f32) -> Self {
+        Self::new(vec![(0.0, initial_bias), (decay_s.max(0.01), steady_bias)])
+    }
+
+    pub fn evaluate(&self, time_since_last_jump_s: f32) -> f32 {
+        let Some(&(t0, b0)) = self.keys.first() else {
+            return 0.0;
+        };
+        let t = time_since_last_jump_s.max(0.0);
+        if t <= t0 || self.keys.len() == 1 {
+            return b0;
+        }
+        for win in self.keys.windows(2) {
+            let (ta, ba) = win[0];
+            let (tb, bb) = win[1];
+            if t <= tb {
+                let span = (tb - ta).max(1e-6);
+                let alpha = ((t - ta) / span).clamp(0.0, 1.0);
+                return ba + (bb - ba) * alpha;
+            }
+        }
+        self.keys.last().map_or(0.0, |&(_, b)| b)
+    }
+}
+
 /// Search policy for locomotion. On a hidden branch only the clip clock advances.
 pub struct MotionMatchingTrait {
     pub search_interval_s: f32,
     pub continuing_pose_bias: f32,
+    /// Optional time-varying continuing-pose cost bias curve overriding `continuing_pose_bias`.
+    pub continuing_pose_bias_curve: Option<ContinuingPoseBiasCurve>,
     pub pose_jump_threshold_time_s: f32,
 }
 
@@ -51,12 +99,22 @@ impl Default for MotionMatchingTrait {
         Self {
             search_interval_s: 0.20,
             continuing_pose_bias: 1.25,
+            continuing_pose_bias_curve: None,
             pose_jump_threshold_time_s: 0.18,
         }
     }
 }
 
 impl MotionMatchingTrait {
+    /// Evaluate the active continuing-pose cost bias for the actor's `time_since_last_jump_s`.
+    #[inline]
+    pub fn effective_continuing_bias(&self, time_since_last_jump_s: f32) -> f32 {
+        self.continuing_pose_bias_curve
+            .as_ref()
+            .map_or(self.continuing_pose_bias, |c| {
+                c.evaluate(time_since_last_jump_s)
+            })
+    }
     /// Pick from the usable part of each clip without allocating a temporary
     /// array per actor. Keep the authored phase distribution across clips.
     fn spread_initial_sample(bank: &MotionBank, style: &Range<usize>, phase: f32) -> usize {
@@ -101,7 +159,7 @@ impl MotionMatchingTrait {
         let bias = if style.is_some() {
             0.
         } else {
-            self.continuing_pose_bias
+            self.effective_continuing_bias(inst.time_since_last_jump_s)
         };
         if let Some(tree) = &bank.kd_tree {
             let mut query = bank.poses[current].features;
@@ -190,7 +248,7 @@ impl MotionMatchingTrait {
             {
                 0.
             } else {
-                self.continuing_pose_bias
+                self.effective_continuing_bias(inst.time_since_last_jump_s)
             },
             exclude_near: (end && !initial && !redirect && !changed && event_tag.is_none())
                 .then_some(inst.current_sample),

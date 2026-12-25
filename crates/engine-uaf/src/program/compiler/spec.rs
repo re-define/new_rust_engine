@@ -200,6 +200,36 @@ pub(super) enum Definition {
     Hit {
         input: String,
     },
+    /// UE6 `UAFWarping` `OffsetRootBoneTrait`: decouples root bone smoothing from capsule jitter.
+    OffsetRootBone {
+        input: String,
+        #[serde(flatten)]
+        config: crate::OffsetRootBoneConfig,
+    },
+    /// UE6 `UAFWarping` `SteeringTrait`: trajectory look-ahead angular root-motion steering.
+    Steering {
+        input: String,
+        #[serde(flatten)]
+        config: crate::SteeringConfig,
+    },
+    /// UE6 `UAFWarping` `StrafeWarpingTrait`: pelvis twist toward travel with counter-rotating spine.
+    StrafeWarping {
+        input: String,
+        #[serde(flatten)]
+        config: crate::StrafeWarpingConfig,
+    },
+    /// UE6 `FUAFInjectionSite`: named dynamic runtime subgraph/clip injection point.
+    InjectionSite {
+        input: String,
+        site: String,
+        mask: Option<String>,
+        #[serde(default)]
+        additive: bool,
+        #[serde(default = "default_inject_blend")]
+        blend_in_s: f32,
+        #[serde(default = "default_inject_blend")]
+        blend_out_s: f32,
+    },
     StateMachine {
         entry: String,
         states: Vec<machine::StateSpec>,
@@ -236,6 +266,8 @@ pub(super) enum Definition {
         layers: Vec<LayerSpec>,
         #[serde(default)]
         actions: BTreeMap<String, dynamic::Spec>,
+        #[serde(default = "default_max_active_layers")]
+        max_active_layers: usize,
     },
 }
 
@@ -256,4 +288,10 @@ fn default_max_trans_speed() -> f32 {
 }
 fn default_max_rot_speed() -> f32 {
     12.0
+}
+fn default_max_active_layers() -> usize {
+    super::dynamic::MAX_BLEND_STACK_LAYERS
+}
+fn default_inject_blend() -> f32 {
+    0.15
 }

@@ -7,7 +7,9 @@ mod simulation;
 pub use simulation::{GraphDrive, GraphResult, SimulationState, StepRig};
 mod branch;
 mod dynamic;
-pub use dynamic::{LayerId, LayerPhase, LayerView};
+pub use dynamic::{LayerId, LayerPhase, LayerView, MAX_BLEND_STACK_LAYERS};
+mod injection;
+pub use injection::{InjectionId, InjectionView};
 mod slot;
 mod walk;
 pub use slot::{ChooserSelectionMode, EvaluationFrequency, ProxyTable, SlotSelection};
@@ -118,6 +120,10 @@ enum Op {
     Decorate(usize),
     PoseHistory(usize, usize),
     InteractionAlign(usize, usize),
+    OffsetRootBone(usize, usize),
+    Steering(usize, usize),
+    StrafeWarping(usize, usize),
+    InjectionSite(usize, usize),
     Blend {
         dynamic: Option<usize>,
         base: usize,
@@ -157,6 +163,10 @@ pub struct EvaluationGraph {
     footsteps: Option<(usize, [Arc<str>; 2])>,
     history_nodes: Vec<PoseHistoryNode>,
     align_nodes: Vec<InteractionAlignNode>,
+    offset_root_nodes: Vec<crate::OffsetRootBoneConfig>,
+    steering_nodes: Vec<crate::SteeringConfig>,
+    strafe_nodes: Vec<crate::StrafeWarpingConfig>,
+    injection_sites: Vec<injection::SiteNode>,
     pub history: PoseStage,
     history_minimum: crate::HistoryScope,
 }
@@ -260,6 +270,7 @@ pub(crate) struct ProgramState {
     memory: registry::TraitMemory,
     routes: Vec<branch::Route>,
     layers: Option<Box<dynamic::State>>,
+    injections: Option<Box<injection::State>>,
     inputs: GraphInputs,
     changes: Vec<StateChange>,
     effects_scratch: machine::GraphEffects,

@@ -14,7 +14,8 @@ use glam::{DVec3, Mat4, Quat, Vec3};
 
 pub(crate) use matching::sample_pose;
 pub use matching::{
-    InertializationTrait, MotionDecision, MotionMatchingTrait, SearchOutcome, SelectionReason,
+    ContinuingPoseBiasCurve, InertializationTrait, MotionDecision, MotionMatchingTrait,
+    SearchOutcome, SelectionReason,
 };
 pub use modifiers::{FootIkTrait, UpperBodyOverlayTrait};
 use presentation::PoseCadence;
@@ -125,6 +126,10 @@ pub struct UafInstance {
     pub wanted_play_rate: Option<(f32, f32)>,
     /// Actor-local float variables queried by PoseSearch `variable_float` / `variable_bool` channels.
     pub pose_search_vars: std::collections::BTreeMap<String, f32>,
+    /// Active dot-hierarchical semantic gameplay tag names queried by JSON `Chooser` `gameplay_tag` columns.
+    pub gameplay_tags: std::collections::BTreeSet<String>,
+    /// Rollback-safe persistent root-offset smoothing state for `OffsetRootBoneTrait`.
+    pub offset_root: crate::OffsetRootState,
     /// Active target for `op: "interaction_align"` root alignment.
     pub interaction_align: Option<InteractionAlignTarget>,
     /// Optional action-family sample range constraining Motion Matching.
@@ -187,6 +192,8 @@ impl UafInstance {
             pending_event_tag: None,
             wanted_play_rate: None,
             pose_search_vars: std::collections::BTreeMap::new(),
+            gameplay_tags: std::collections::BTreeSet::new(),
+            offset_root: crate::OffsetRootState::default(),
             interaction_align: None,
             desired_clip_range: None,
             playback_speed: 1.0,
@@ -312,6 +319,33 @@ impl UafInstance {
             time_remaining_s: time_remaining_s.max(0.0),
             active: true,
         });
+    }
+
+    pub fn add_gameplay_tag(&mut self, tag: impl Into<String>) {
+        self.gameplay_tags.insert(tag.into());
+    }
+
+    pub fn remove_gameplay_tag(&mut self, tag: &str) -> bool {
+        self.gameplay_tags.remove(tag)
+    }
+
+    pub fn clear_gameplay_tags(&mut self) {
+        self.gameplay_tags.clear();
+    }
+
+    /// True if any active tag equals `query` (or is a hierarchical child `"query.*"` when `!exact`).
+    pub fn has_gameplay_tag(&self, query: &str, exact: bool) -> bool {
+        if self.gameplay_tags.contains(query) {
+            return true;
+        }
+        if exact {
+            return false;
+        }
+        self.gameplay_tags.iter().any(|t| {
+            t.len() > query.len()
+                && t.starts_with(query)
+                && t.as_bytes().get(query.len()) == Some(&b'.')
+        })
     }
 
     fn record_reselect(&mut self, sample_idx: usize) {

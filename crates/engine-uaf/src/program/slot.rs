@@ -52,6 +52,22 @@ pub(super) enum ChooserFilterSpec {
         min: f32,
         max: f32,
     },
+    /// Matches dot-hierarchical actor gameplay tags (e.g. `"Combat.Stance"` matches `"Combat.Stance.Guard"`).
+    GameplayTag {
+        tag: String,
+        #[serde(default)]
+        exact: bool,
+    },
+    /// Matches actor horizontal speed (`||velocity.xz||`) in `[min, max]` m/s directly.
+    SpeedRange {
+        min: f32,
+        max: f32,
+    },
+    /// Matches signed horizontal angle (degrees in `[-180, 180]`) between facing and velocity.
+    AngleSector {
+        min_deg: f32,
+        max_deg: f32,
+    },
     Condition {
         condition: Condition<String>,
     },
@@ -66,6 +82,18 @@ enum CompiledFilter {
         parameter: usize,
         min: f32,
         max: f32,
+    },
+    GameplayTag {
+        tag: String,
+        exact: bool,
+    },
+    SpeedRange {
+        min: f32,
+        max: f32,
+    },
+    AngleSector {
+        min_deg: f32,
+        max_deg: f32,
     },
     Condition(Condition<usize>),
 }
@@ -85,6 +113,37 @@ impl CompiledFilter {
                     eval.info.inputs.values[*parameter],
                     Parameter::Float(v) if v >= *min && v <= *max
                 )
+            }
+            Self::GameplayTag { tag, exact } => {
+                if eval.gameplay_tags.contains(tag) {
+                    return true;
+                }
+                if *exact {
+                    return false;
+                }
+                eval.gameplay_tags.iter().any(|t| {
+                    t.len() > tag.len()
+                        && t.starts_with(tag.as_str())
+                        && t.as_bytes().get(tag.len()) == Some(&b'.')
+                })
+            }
+            Self::SpeedRange { min, max } => {
+                let speed = eval.info.ctx.physics.velocity.with_y(0.0).length();
+                speed >= *min && speed <= *max
+            }
+            Self::AngleSector { min_deg, max_deg } => {
+                let v_local = (eval.info.ctx.world_rot.inverse() * eval.info.ctx.physics.velocity)
+                    .with_y(0.0);
+                let deg = if v_local.length_squared() > 1e-4 {
+                    crate::chooser::wrap_angle_deg(v_local.x.atan2(v_local.z).to_degrees())
+                } else {
+                    0.0
+                };
+                if min_deg <= max_deg {
+                    deg >= *min_deg && deg <= *max_deg
+                } else {
+                    deg >= *min_deg || deg <= *max_deg
+                }
             }
             Self::Condition(cond) => cond.matches(eval),
         }
@@ -257,6 +316,24 @@ impl Chooser {
                             min,
                             max,
                         }
+                    }
+                    ChooserFilterSpec::GameplayTag { tag, exact } => {
+                        ensure!(!tag.trim().is_empty(), "empty chooser gameplay_tag");
+                        CompiledFilter::GameplayTag { tag, exact }
+                    }
+                    ChooserFilterSpec::SpeedRange { min, max } => {
+                        ensure!(
+                            min.is_finite() && max.is_finite() && min <= max,
+                            "invalid chooser speed_range [{min}, {max}]"
+                        );
+                        CompiledFilter::SpeedRange { min, max }
+                    }
+                    ChooserFilterSpec::AngleSector { min_deg, max_deg } => {
+                        ensure!(
+                            min_deg.is_finite() && max_deg.is_finite(),
+                            "invalid chooser angle_sector [{min_deg}, {max_deg}]"
+                        );
+                        CompiledFilter::AngleSector { min_deg, max_deg }
                     }
                     ChooserFilterSpec::Condition { condition } => {
                         CompiledFilter::Condition(condition.bind(layout)?)

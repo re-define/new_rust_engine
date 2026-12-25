@@ -98,6 +98,10 @@ impl Definition {
             | Self::Traversal { input }
             | Self::DoubleJump { input }
             | Self::Hit { input }
+            | Self::OffsetRootBone { input, .. }
+            | Self::Steering { input, .. }
+            | Self::StrafeWarping { input, .. }
+            | Self::InjectionSite { input, .. }
             | Self::TraitStack { input }
             | Self::PoseHistory { input, .. }
             | Self::InteractionAlign { input, .. } => local(input),

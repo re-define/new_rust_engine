@@ -5,6 +5,21 @@ use demand::RigConsumers;
 pub(super) use publication::PosePublication;
 pub use publication::PosePublicationStats;
 
+/// UE6 `UAFMass`-modeled distant crowd phase-bucket key (`> 80 m`, `15 Hz` silhouette tier).
+/// Actors matching `(skeleton, clip_range, 16-bucket quantized phase, mirrored)` share one FK
+/// evaluation and alias the bucket leader's `SkinMatrices` slice in `frame.skins`.
+pub(super) const CROWD_PHASE_BUCKETS: u8 = 16;
+pub(super) const CROWD_ALIAS_MIN_DIST_SQ: f64 = 80.0 * 80.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct CrowdBucketKey {
+    pub skeleton: AssetId,
+    pub clip_start: u32,
+    pub clip_end: u32,
+    pub phase_bucket: u8,
+    pub mirrored: bool,
+}
+
 #[derive(Default)]
 pub(super) struct RigCache {
     pub(super) entries: HashMap<AssetId, RigBinding>,
@@ -189,6 +204,8 @@ impl EngineRuntime {
 
             // Copy the last displayed palettes directly into the immutable frame before
             // workers overwrite the actors' persistent palettes. Sleepers alias the resident slice.
+            anim.crowd_leaders.clear();
+            anim.crowd_aliases.clear();
             let entity_prev_skin_slices = &mut anim.publication.previous;
             let mut jobs = Vec::with_capacity(anim.inputs.len());
             let mut selected = self
@@ -205,49 +222,107 @@ impl EngineRuntime {
                 for (input, instance) in group.iter().zip(&mut selected) {
                     let Some(uaf) = instance else { continue };
                     let entity = roster.0[input.index];
-                let Some(rig) = binding else {
-                    if let Some(&slice) = anim.publication.current.get(&entity) {
+                    let Some(rig) = binding else {
+                        if let Some(&slice) = anim.publication.current.get(&entity) {
+                            entity_prev_skin_slices.insert(entity, slice);
+                        }
+                        continue;
+                    };
+                    let mut reset = input.reset;
+                    if uaf.simulation().is_none() {
+                        if input.reset || frame.ctx.time.resets_history() {
+                            uaf.history.clear();
+                        }
+                        if input.cold {
+                            if uaf.desired_clip_range.is_none() {
+                                uaf.desired_clip_range = rig.bank.sample_range_by_prefix("idle");
+                            }
+                        } else {
+                            reset |= set_gait(uaf, &rig.bank, input.clip, input.physics.velocity);
+                        }
+                    }
+                    let force_full = anim.rigs.consumers.needs_full_skeleton(entity);
+
+                    // `UAFMass` distant crowd phase-bucket deduplication:
+                    // Distant `> 80 m` low-cadence (`15 Hz`) silhouette actors without sockets,
+                    // physical bones, warp targets, simulation graphs, modules, or upper-body
+                    // overlays alias a single leader's evaluated `SkinMatrices` slice per 16-bucket phase.
+                    let can_crowd_alias = !reset
+                        && !frame.ctx.time.resets_history()
+                        && !force_full
+                        && input.interval >= 1.0 / 16.0
+                        && camera.world_pos.distance_squared(input.position) > CROWD_ALIAS_MIN_DIST_SQ
+                        && !anim.physical.contains_key(&entity)
+                        && input.targets.is_empty()
+                        && uaf.simulation().is_none()
+                        && !uaf.has_module()
+                        && !uaf.upper_body_overlay
+                        && !uaf.palette.is_empty()
+                        && uaf.palette.len() == rig.skeleton.joint_names.len();
+                    if can_crowd_alias
+                        && let Some(range) = uaf.desired_clip_range.as_ref()
+                        && !range.is_empty()
+                    {
+                        let clip_len = range.len().max(1);
+                        let rel = uaf.current_sample.saturating_sub(range.start) % clip_len;
+                        let frac = ((rel as f32 + uaf.sample_fraction) / clip_len as f32).fract();
+                        let phase_bucket = ((frac.clamp(0.0, 0.9999)
+                            * f32::from(CROWD_PHASE_BUCKETS))
+                            as u8)
+                            % CROWD_PHASE_BUCKETS;
+                        let bucket_key = CrowdBucketKey {
+                            skeleton,
+                            clip_start: range.start as u32,
+                            clip_end: range.end as u32,
+                            phase_bucket,
+                            mirrored: uaf.mirrored,
+                        };
+                        if let Some(&(leader_idx, leader_entity)) =
+                            anim.crowd_leaders.get(&bucket_key)
+                        {
+                            // Advance scalar playback clock lightly so phase walks smoothly across buckets.
+                            let adv = uaf.sample_fraction
+                                + dt.max(0.0) * rig.bank.fps * uaf.playback_speed.clamp(0.45, 1.85);
+                            let next_rel = (rel + adv.floor() as usize) % clip_len;
+                            uaf.current_sample = range.start + next_rel;
+                            uaf.sample_fraction = adv.fract();
+                            uaf.clip_time_s += dt.max(0.0);
+                            if let Some(&leader_prev) = entity_prev_skin_slices.get(&leader_entity)
+                            {
+                                entity_prev_skin_slices.insert(entity, leader_prev);
+                            } else if let Some(&slice) = anim.publication.current.get(&entity) {
+                                entity_prev_skin_slices.insert(entity, slice);
+                            }
+                            anim.crowd_aliases.push((input.index, entity, leader_idx));
+                            continue;
+                        }
+                        anim.crowd_leaders
+                            .insert(bucket_key, (input.index, entity));
+                    }
+
+                    // Pose cadence resets on state/clip changes. The last displayed
+                    // palette is still the source of vertex motion on those frames.
+                    if !frame.ctx.time.resets_history()
+                        && !uaf.palette.is_empty()
+                        && uaf.palette.len() == rig.skeleton.joint_names.len()
+                    {
+                        let slice = (skin_matrices.len() as u32, uaf.palette.len() as u32);
+                        let previous = anim
+                            .physical
+                            .get(&entity)
+                            .map(|p| p.previous.as_slice())
+                            .filter(|p| p.len() == uaf.palette.len())
+                            .unwrap_or(&uaf.palette);
+                        skin_matrices.extend_from_slice(previous);
                         entity_prev_skin_slices.insert(entity, slice);
-                    }
-                    continue;
-                };
-                let mut reset = input.reset;
-                if uaf.simulation().is_none() {
-                    if input.reset || frame.ctx.time.resets_history() {
-                        uaf.history.clear();
-                    }
-                    if input.cold {
-                        if uaf.desired_clip_range.is_none() {
-                            uaf.desired_clip_range = rig.bank.sample_range_by_prefix("idle");
+                    } else if frame.ctx.time.resets_history() {
+                        if let Some(&slice) = anim.publication.current.get(&entity) {
+                            entity_prev_skin_slices.insert(entity, slice);
                         }
                     } else {
-                        reset |= set_gait(uaf, &rig.bank, input.clip, input.physics.velocity);
+                        entity_prev_skin_slices.remove(&entity);
                     }
-                }
-                // Pose cadence resets on state/clip changes. The last displayed
-                // palette is still the source of vertex motion on those frames.
-                if !frame.ctx.time.resets_history()
-                    && !uaf.palette.is_empty()
-                    && uaf.palette.len() == rig.skeleton.joint_names.len()
-                {
-                    let slice = (skin_matrices.len() as u32, uaf.palette.len() as u32);
-                    let previous = anim
-                        .physical
-                        .get(&entity)
-                        .map(|p| p.previous.as_slice())
-                        .filter(|p| p.len() == uaf.palette.len())
-                        .unwrap_or(&uaf.palette);
-                    skin_matrices.extend_from_slice(previous);
-                    entity_prev_skin_slices.insert(entity, slice);
-                } else if frame.ctx.time.resets_history() {
-                    if let Some(&slice) = anim.publication.current.get(&entity) {
-                        entity_prev_skin_slices.insert(entity, slice);
-                    }
-                } else {
-                    entity_prev_skin_slices.remove(&entity);
-                }
-                let force_full = anim.rigs.consumers.needs_full_skeleton(entity);
-                jobs.push(PoseJob {
+                    jobs.push(PoseJob {
                     instance: uaf,
                     skeleton: &rig.skeleton,
                     binding: &rig.binding,
@@ -335,7 +410,15 @@ impl EngineRuntime {
                 .resource::<simulation::AgentRoster>()
                 .map_or(&[][..], |r| r.0.as_slice());
             let mut poses = self.world.column_reader::<UafInstance>();
+            let mut aliases = anim.crowd_aliases.iter().copied().peekable();
             for input in &anim.inputs {
+                while aliases.peek().is_some_and(|&(idx, _, _)| idx < input.index) {
+                    aliases.next();
+                }
+                if aliases.peek().is_some_and(|&(idx, _, _)| idx == input.index) {
+                    aliases.next();
+                    continue;
+                }
                 let entity = roster[input.index];
                 let Some(uaf) = poses(entity) else { continue };
                 if uaf.palette.is_empty() {
@@ -343,7 +426,7 @@ impl EngineRuntime {
                 }
                 let palette =
                     anim.publication
-                        .copy_current(input.index, &uaf.palette, skin_matrices);
+                        .copy_current(entity, input.index, &uaf.palette, skin_matrices);
                 if let Some(state) = anim.physical.get_mut(&entity)
                     && let Some(rig) = anim.rigs.entries.get(&input.skeleton)
                 {
@@ -355,6 +438,9 @@ impl EngineRuntime {
                         input.reset,
                     );
                 }
+            }
+            for &(_, follower_entity, leader_idx) in &anim.crowd_aliases {
+                anim.publication.alias_current(follower_entity, leader_idx);
             }
         }
         if !anim.physical.is_empty() {

@@ -4,6 +4,11 @@ use super::*;
 use anyhow::{Context, Result, ensure};
 use engine_core::EntityId;
 
+/// Default maximum concurrent live sub-layers per `BlendStack` node (mirrors UE6 `BlendStack`
+/// bounded layer budget). Pushing beyond this limit automatically collapses the oldest layer
+/// into an exponential `DeadBlend` residual so live FK & memory stay strictly `O(1)`.
+pub const MAX_BLEND_STACK_LAYERS: usize = 4;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Spec {
@@ -76,6 +81,7 @@ impl Action {
 }
 pub(super) struct Stack {
     pub node: usize,
+    pub max_active_layers: usize,
     pub actions: Vec<Action>,
 }
 
@@ -125,11 +131,20 @@ pub(super) struct Playing {
     pub ramp: blend::Ramp,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct StackDeadBlend {
+    pub capture: Box<transition::Capture>,
+    pub elapsed: f32,
+    pub duration: f32,
+}
+
 #[derive(Default, Clone, Debug)]
 pub(super) struct State {
     serial: u64,
     pub entries: Vec<Playing>,
     transitions: Vec<Transition>,
+    /// Per-stack `DeadBlend` residual seeded when overflowing `max_active_layers`.
+    pub overflow_blends: Vec<Option<StackDeadBlend>>,
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -381,6 +396,23 @@ impl State {
         self.transitions.clear();
         self.transitions
             .resize(graph.stacks.len(), Transition::Open);
+        if self.overflow_blends.len() < graph.stacks.len() {
+            self.overflow_blends.resize_with(graph.stacks.len(), || None);
+        }
+        let dt = ctx.dt.max(0.0);
+        for (slot, ob) in self.overflow_blends.iter_mut().enumerate() {
+            if let Some(blend) = ob.as_mut() {
+                blend.elapsed += dt;
+                refresh = true;
+                if !active.contains(graph.stacks[slot].node)
+                    || blend.duration <= 1e-4
+                    || blend.elapsed >= blend.duration
+                {
+                    *ob = None;
+                }
+            }
+        }
+        let mut live_counts = [0usize; 16];
         for p in self.entries.iter_mut().rev() {
             let slot = p.id.stack;
             if p.id.graph != graph.id || !active.contains(graph.stacks[slot].node) {
@@ -411,6 +443,29 @@ impl State {
                         } else {
                             Transition::Freeze
                         };
+                    }
+                    // Enforce bounded `max_active_layers` (default 4): collapse oldest overflowed
+                    // layer into a `DeadBlend` residual to avoid pops while bounding FK cost.
+                    if !p.retire && slot < live_counts.len() {
+                        let limit = graph.stacks[slot].max_active_layers.max(1);
+                        if live_counts[slot] >= limit {
+                            p.retire = true;
+                            let dur = 0.25f32;
+                            if let Some(cap) = transition::Capture::from_two_poses(
+                                &p.instance.prev_pose,
+                                &p.instance.current_pose,
+                                p.instance.prev_dt,
+                                dur,
+                            ) {
+                                self.overflow_blends[slot] = Some(StackDeadBlend {
+                                    capture: cap,
+                                    elapsed: 0.0,
+                                    duration: dur,
+                                });
+                            }
+                        } else {
+                            live_counts[slot] += 1;
+                        }
                     }
                 }
             }

@@ -106,6 +106,51 @@ impl Capture {
         matches!(self.state, Samples::Ready { .. })
     }
 
+    /// Seed an immediately ready `DeadBlend` capture from two consecutive evaluated poses
+    /// `(prev, cur)` separated by `dt` seconds. Used by `BlendStack` overflow collapse and
+    /// `InjectionSite` unmount/replacement to decay evicted poses smoothly without visual pop.
+    pub fn from_two_poses(
+        prev: &CompactPose,
+        cur: &CompactPose,
+        dt: f32,
+        duration_s: f32,
+    ) -> Option<Box<Self>> {
+        if duration_s <= 1e-4 || cur.rotations.is_empty() {
+            return None;
+        }
+        let dt = dt.max(1.0 / 240.0);
+        let residual = if prev.rotations.len() == cur.rotations.len() {
+            let hip_vel = (cur.hip - prev.hip) / dt;
+            let joints = cur
+                .rotations
+                .iter()
+                .zip(&prev.rotations)
+                .map(|(&x, &p)| Delta {
+                    offset: Vec3::ZERO,
+                    velocity: angular(x, p) / dt,
+                })
+                .collect();
+            Some(Motion {
+                hip: Delta {
+                    offset: Vec3::ZERO,
+                    velocity: hip_vel,
+                },
+                joints,
+            })
+        } else {
+            None
+        };
+        Some(Box::new(Self {
+            method: BlendMethod::DeadBlend,
+            duration: duration_s,
+            state: Samples::Ready {
+                time: 0.0,
+                pose: cur.clone(),
+                residual,
+            },
+        }))
+    }
+
     /// Store the *composite*, including other interrupted transitions. Take
     /// velocity from distinct times only. On capture the normal live blend is
     /// already applied, so the hand-off cannot introduce a positional jump.

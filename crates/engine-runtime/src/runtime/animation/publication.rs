@@ -8,6 +8,8 @@ mod tests;
 pub struct PosePublicationStats {
     /// Published after the worker stage, including interpolated displays.
     pub written: usize,
+    /// Distant `UAFMass` silhouette actors aliasing a phase-bucket leader's `SkinMatrices` slice.
+    pub crowd_aliased: usize,
     /// Dormant poses copied into cold, stale or newly laid-out storage.
     pub restored: usize,
     /// Dormant poses retained at their original addresses.
@@ -141,6 +143,7 @@ impl PosePublication {
                 .filter(|p| p.len() == slot.count as usize)
                 .unwrap_or(&pose.palette);
             scratch[slot.range()].copy_from_slice(previous);
+            self.current.insert(id, slot.slice());
             self.previous.insert(id, slot.slice());
             self.stats.restored += 1;
         };
@@ -162,6 +165,7 @@ impl PosePublication {
 
     pub(super) fn copy_current<'a>(
         &mut self,
+        entity: EntityId,
         index: usize,
         source: &[Mat4],
         matrices: &'a mut [Mat4],
@@ -169,12 +173,25 @@ impl PosePublication {
         let slot = self.slots[index];
         let target = &mut matrices[slot.range()];
         target.copy_from_slice(source);
+        self.current.insert(entity, slot.slice());
         self.stats.written += 1;
         target
     }
 
+    /// Alias a distant `UAFMass` crowd actor directly to its phase-bucket leader's `SkinMatrices` slice.
+    pub(super) fn alias_current(&mut self, entity: EntityId, leader_index: usize) {
+        let slice = self.slots[leader_index].slice();
+        if slice.1 > 0 {
+            self.current.insert(entity, slice);
+            self.stats.crowd_aliased += 1;
+        }
+    }
+
     pub(super) fn finish(&mut self, world: &World) {
-        self.stats.reused = self.current.len() - self.stats.written - self.stats.restored;
+        self.stats.reused = self
+            .current
+            .len()
+            .saturating_sub(self.stats.written + self.stats.crowd_aliased + self.stats.restored);
         self.tick = world.change_tick();
     }
 }

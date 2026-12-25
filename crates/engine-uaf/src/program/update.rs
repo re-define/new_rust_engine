@@ -89,6 +89,7 @@ impl EvaluationGraph {
                         clocks: &inst.program.clocks,
                         active_sequence: None,
                         interaction_target_dist,
+                        gameplay_tags: &inst.gameplay_tags,
                     };
                     let route = &mut inst.program.routes[slot];
                     let branch = &self.branches[slot];
@@ -151,7 +152,11 @@ impl EvaluationGraph {
                     }
                     walk.push(i);
                 }
-                Op::InteractionAlign(i, _) => walk.push(i),
+                Op::InteractionAlign(i, _)
+                | Op::OffsetRootBone(i, _)
+                | Op::Steering(i, _)
+                | Op::StrafeWarping(i, _)
+                | Op::InjectionSite(i, _) => walk.push(i),
                 Op::Mover(_) if signals.motion.is_some() => {}
                 Op::Traversal(_) if signals.traversal.is_some() => {}
                 Op::Modify(i, _) | Op::Mover(i) | Op::Traversal(i) | Op::Decorate(i) => {
@@ -220,11 +225,21 @@ impl EvaluationGraph {
             || inst.databases_changed
             || inst.pending_event_tag.is_some()
             || inst.interaction_align.as_ref().is_some_and(|t| t.active)
+            || !self.offset_root_nodes.is_empty()
+            || !self.steering_nodes.is_empty()
+            || !self.strafe_nodes.is_empty()
             || inst
                 .program
                 .layers
                 .as_ref()
-                .is_some_and(|l| !l.entries.is_empty())
+                .is_some_and(|l| {
+                    !l.entries.is_empty() || l.overflow_blends.iter().any(Option::is_some)
+                })
+            || inst
+                .program
+                .injections
+                .as_ref()
+                .is_some_and(|inj| inj.slots.iter().any(Option::is_some))
             || !inst.program.changes.is_empty()
             || ctx.physics.impact_impulse > 0.0
             || ctx.physics.landed
@@ -349,6 +364,20 @@ impl EvaluationGraph {
         } else if playing {
             root = stack.warping.warp_root_motion(ctx, inst, root);
         }
+        // Apply active UE6 `UAFWarping` `SteeringTrait` look-ahead angular steering.
+        if !self.steering_nodes.is_empty() {
+            for (nid, node) in self.nodes.iter().enumerate() {
+                if let Op::Steering(_, steer_idx) = node.op
+                    && inst.last_update.active.contains(nid)
+                {
+                    root = crate::SteeringTrait::steer_root_motion(
+                        &self.steering_nodes[steer_idx],
+                        ctx,
+                        root,
+                    );
+                }
+            }
+        }
         // Apply active UE6 `FUAFPoseSearchInteractionAlignNode` root-motion alignment.
         if !self.align_nodes.is_empty()
             && let Some(target) = inst.interaction_align.as_mut()
@@ -466,7 +495,7 @@ impl EvaluationGraph {
                 );
             }
         }
-        let blending = if let Some(layers) = &mut inst.program.layers {
+        let mut blending = if let Some(layers) = &mut inst.program.layers {
             layers.update(
                 self,
                 stack,
@@ -478,6 +507,15 @@ impl EvaluationGraph {
         } else {
             false
         };
+        if let Some(injections) = &mut inst.program.injections {
+            blending |= injections.update(
+                self,
+                stack,
+                ctx,
+                &inst.last_update.active,
+                &mut inst.program.clocks,
+            );
+        }
         self.post_update(ctx, inst);
         inst.program.clocks.finish();
         if signals.grounded

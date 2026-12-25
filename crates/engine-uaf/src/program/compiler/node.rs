@@ -49,6 +49,10 @@ pub(super) struct GraphBuilder<'a> {
     pub footsteps: Option<(usize, [Arc<str>; 2])>,
     pub history_nodes: Vec<PoseHistoryNode>,
     pub align_nodes: Vec<InteractionAlignNode>,
+    pub offset_root_nodes: Vec<crate::OffsetRootBoneConfig>,
+    pub steering_nodes: Vec<crate::SteeringConfig>,
+    pub strafe_nodes: Vec<crate::StrafeWarpingConfig>,
+    pub injection_sites: Vec<super::injection::SiteNode>,
 }
 
 impl<'a> GraphBuilder<'a> {
@@ -83,6 +87,10 @@ impl<'a> GraphBuilder<'a> {
             footsteps: None,
             history_nodes: Vec::new(),
             align_nodes: Vec::new(),
+            offset_root_nodes: Vec::new(),
+            steering_nodes: Vec::new(),
+            strafe_nodes: Vec::new(),
+            injection_sites: Vec::new(),
         }
     }
 
@@ -412,6 +420,55 @@ impl<'a> GraphBuilder<'a> {
                 Modifier::DoubleJump,
             ),
             Hit { input } => Op::Modify(self.link_child(index, &node_id, &input)?, Modifier::Hit),
+            OffsetRootBone { input, config } => {
+                let idx = self.offset_root_nodes.len();
+                self.offset_root_nodes.push(config);
+                Op::OffsetRootBone(self.link_child(index, &node_id, &input)?, idx)
+            }
+            Steering { input, config } => {
+                let idx = self.steering_nodes.len();
+                self.steering_nodes.push(config);
+                Op::Steering(self.link_child(index, &node_id, &input)?, idx)
+            }
+            StrafeWarping { input, config } => {
+                let idx = self.strafe_nodes.len();
+                self.strafe_nodes.push(config);
+                Op::StrafeWarping(self.link_child(index, &node_id, &input)?, idx)
+            }
+            InjectionSite {
+                input,
+                site,
+                mask,
+                additive,
+                blend_in_s,
+                blend_out_s,
+            } => {
+                ensure!(
+                    !site.trim().is_empty()
+                        && blend_in_s.is_finite()
+                        && blend_in_s >= 0.0
+                        && blend_out_s.is_finite()
+                        && blend_out_s >= 0.0,
+                    "invalid injection_site '{site}' on {node_id}"
+                );
+                ensure!(
+                    self.injection_sites.iter().all(|s| s.site.as_ref() != site),
+                    "duplicate injection_site '{site}'"
+                );
+                let resolved_mask = self
+                    .resolve_mask(mask.as_deref())?
+                    .unwrap_or(Mask::FullBody);
+                let idx = self.injection_sites.len();
+                self.injection_sites.push(super::injection::SiteNode {
+                    site: Arc::from(site),
+                    node: index,
+                    mask: resolved_mask,
+                    additive,
+                    default_blend_in_s: blend_in_s,
+                    default_blend_out_s: blend_out_s,
+                });
+                Op::InjectionSite(self.link_child(index, &node_id, &input)?, idx)
+            }
             StateMachine {
                 entry,
                 states,
@@ -494,7 +551,15 @@ impl<'a> GraphBuilder<'a> {
                 base,
                 layers: items,
                 actions,
-            } => self.compile_blend_stack(index, &node_id, base, items, actions)?,
+                max_active_layers,
+            } => self.compile_blend_stack(
+                index,
+                &node_id,
+                base,
+                items,
+                actions,
+                max_active_layers,
+            )?,
         };
         self.nodes.push(Node {
             name: Arc::from(node_id),
@@ -512,10 +577,11 @@ impl<'a> GraphBuilder<'a> {
         base: String,
         items: Vec<super::spec::LayerSpec>,
         actions: BTreeMap<String, dynamic::Spec>,
+        max_active_layers: usize,
     ) -> Result<Op> {
         ensure!(
-            !items.is_empty() || !actions.is_empty(),
-            "invalid blend stack size"
+            (!items.is_empty() || !actions.is_empty()) && max_active_layers >= 1,
+            "invalid blend stack size or max_active_layers"
         );
         let dynamic = if actions.is_empty() {
             None
@@ -544,6 +610,7 @@ impl<'a> GraphBuilder<'a> {
             let slot = self.stacks.len();
             self.stacks.push(dynamic::Stack {
                 node: index,
+                max_active_layers,
                 actions: compiled,
             });
             Some(slot)

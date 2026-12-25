@@ -88,11 +88,12 @@ sequenceDiagram
    - `WorldPartition` 根据俯仰极点平滑扇形视图 `StreamView` 与速度调制优先级推进区块在 `Unloaded <-> Loaded <-> Activated` 间迁移（大区块在 `Loaded` 态分多帧不可见构建，进入激活圈时 O(1) 零 I/O 切入世界）；
    - `HiGenRuntime` 推进多层级 `HiGenScheduler`，将新生成的植被/岩体挂载为零 ECS 实体的 `FastGeoPage`。
 3. **四域独立迟滞激活与 250 桶背景仿真（`AgentActivity`）**：所有代理实体句柄统一托管于 `World` 原生 `AgentRoster` 资源；Physics、Animation、Mover、AI 各自按独立的 `enter_m / exit_m` 水平滞回圈激活 `SystemActivity` 位掩码；远景非活跃个体由 `LodBucketScheduler` 按 250 桶硬数量配额与 $\pm 10\%$ 抖动周期错峰轮询。
-4. **同步空间查询与并行运动学（`SceneQuery -> NpcMover`）**：构建三维 128 m 动态原点与 4 km 宽容静态原点分离的只读 `QueryView`（含多子步运动学平台轨迹与高速动态刚体速度外推包络），在 `WorkerPool` 中并行执行角色移动平台基底刚体跟随（`support_delta`）、胶囊体 3 次迭代 Sweep & Slide、自动上台阶、四阶段 Vault/Mantle 探测以及 `StepGraph` 固定步 UAF 根运动握手。
-5. **屏幕像素高度自适应动画求值（`EvaluateAnimation -> PhysicalPose`）**：
+4. **同步空间查询与并行运动学（`SceneQuery -> NpcMover`）**：构建三维 128 m 动态原点与 4 km 宽容静态原点分离的只读 `QueryView`（含多子步运动学平台轨迹、高速动态刚体速度外推包络与 `SweepHit::{surface_normal, started_penetrating}`），在 `WorkerPool` 中并行执行移动平台基底刚体跟随（`support_delta` + 离地切向/抬升动量继承）、可插拔 `MovementTransition` 与步内 `RemainingMs` 时间退还、`InstantMovementEffect` / `MovementModifier`（含层级 `GameplayTag` 取消与 `StanceModifier`）/ `SimBlackboard`、胶囊体 4 次迭代 Sweep & Slide、自动上台阶、可选 `GroundReactionConfig` 动态刚体反作用冲量注入、四阶段 Vault/Mantle 探测、2.0 s 过去+模式推演未来轨迹预测以及经全 3D `mesh_root_rot` 共轭变换的 `StepGraph` 固定步 UAF 根运动握手。
+5. **屏幕像素高度自适应动画求值与 `UAFMass` 远景人群切片复用（`EvaluateAnimation -> PhysicalPose`）**：
    - 按角色投影像素高度迟滞分级：`Full (> 42/48 px)`、`30 Hz (> 16/20 px)`、`15 Hz`（自动切换至深度 $\le 2$ 的 16 骨轮廓 `distant_lod`）；
    - `RigConsumers` 自动识别无需挂件插槽或物理骨骼的角色并裁剪手指等末端骨骼 FK；
-   - `WorkerPool` 通过 `thread_local!` 栈式 `EvaluationVm` 无锁并行求值求值图、三次 Hermite 惯性化、Dead Blending 与 8 次迭代全身接触 IK。
+   - 对 `> 80 m`、`15 Hz` 无插槽/物理骨骼/扭曲/模拟图的远景人群按 `(skeleton, clip_range, 16 相位桶, mirrored)` 仅求值 1 个桶代表，其余角色直接零拷贝别名共享其 `SkinMatrices` 切片；
+   - `WorkerPool` 通过 `thread_local!` 栈式 `EvaluationVm` 无锁并行求值求值图、三次 Hermite 惯性化、有界 `BlendStack`（`N=4` 溢出 DeadBlend 折叠）、命名运行时 `InjectionSite`、`OffsetRootBone`/`Steering`/`StrafeWarping` 三件套、对称双人 `InteractionAlignment`、多列 `ChooserTable` 与 8 次迭代全身接触 IK。
 6. **异步物理分叉与渲染快照提取（`PhysicsSimulation || AnimationPostPhysics -> BoneSockets -> Migration -> ExtractSnapshot`）**：
    - 将封存的 `PhysicsInputBuffer` 送入后台 `PhysicsThread`；
    - 主线程并行完成 N-1 物理骨骼融合、插槽层级变换传播、跨 128 m 区块空间行滞回搬移、`VfxWorld` 相机相对帧包编译、`RvtWorld` 图章推进，最终提取列式 `FrameColumn<T>` 不可变 `RenderSnapshot`（并消费渲染线程回传的静态页驻留差集闭合 5 帧 HLOD 预热门控）。

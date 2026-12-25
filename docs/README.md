@@ -15,7 +15,7 @@
 3. [**跨模块接口契约与 CI 架构边界规范（`contracts-and-interfaces.md`）**](contracts-and-interfaces.md)
    - ECS 元数据/只读延迟 `HookQueue`/双向关系/多消费者 `MessageCursor`、物理-移动-UAF 零循环三层桥接契约、`RenderEncoder`/`RhiFramePacket`、去中心化 `RenderSystem` 三阶段托管协议、8 大开放扩展注册表与 `module_boundaries.rs` 强制执行的 10 条 CI 铁律。
 4. [**全工作区深度重构与改进审计报告（`architecture-audit.md`）**](architecture-audit.md)
-   - 覆盖全部 30 个 Crate 与着色器库的 **架构 / 数据结构 / 接口契约** 逐行代码审计（精确到 `file:line`）及 P0 $\to$ P3 分阶段重构路线图。
+   - 覆盖全部 31 个 Crate 与着色器库的 **架构 / 数据结构 / 接口契约** 逐行代码审计及 P0 $\to$ P3 + Batch 1A–4 分阶段闭环记录。
 
 ---
 
@@ -37,8 +37,8 @@
 | [`modules/engine-procgen.md`](modules/engine-procgen.md) | 黄金角纯 3D 植物与 12 骨骼风场蒙皮、多项式平滑 Voronoi 劈理岩体与 4D 环面无缝贴图、Poisson 生态散布与多尺度 `HiGenScheduler` |
 | [`modules/engine-world.md`](modules/engine-world.md) | 64 KiB `SpatialBlock` SoA + 32 KiB 隔离分页/稀疏并行 ECS、三态 World Partition、`.wcell` v3、`FastGeo`、5 帧预热 HLOD 与 250 桶仿真 LOD |
 | [`modules/engine-physics.md`](modules/engine-physics.md) | 静态/动态双 `Qbvh` 无锁同步 `QueryWorld`（含多子步平台包络）、128m LWC 异步 `RapierBackend`、按需 CCD 与球铰角电机/父锚点硬投影 |
-| [`modules/engine-mover.md`](modules/engine-mover.md) | Mover 2.0 权威 `MoverSyncState`、可回滚 `LayeredMove`、3 次迭代胶囊体扫掠与自动上台阶、四阶段 Vault/Mantle 探测与双模根运动握手 |
-| [`modules/engine-uaf.md`](modules/engine-uaf.md) | UE6 UAF 模块波次与三缓冲变量、`AbstractSkeleton`、Welford 共享方差 PCA-KD/VP 姿态搜索、栈式 `EvaluationVm`、Hermite/DeadBlend、`SkewWarp` 与 8 迭代全身 IK |
+| [`modules/engine-mover.md`](modules/engine-mover.md) | Mover 2.0 权威 `MoverSyncState`、可插拔转换与步内 `RemainingMs` 退还、`InstantMovementEffect`/`MovementModifier`/`SimBlackboard`、离地动量继承、`ChaosMover` 反作用冲量、4 次迭代跨阶扫掠与 2.0 s 模式推演轨迹 |
+| [`modules/engine-uaf.md`](modules/engine-uaf.md) | UE6 UAF 模块波次、抽象骨架、Welford 姿态搜索 + `ContinuingPoseBiasCurve`、多列 `ChooserTable`、栈式 `EvaluationVm`、有界 `BlendStack(N=4)`、命名 `InjectionSite`、`OffsetRootBone`/`Steering`/`StrafeWarping` 与 8 迭代全身 IK |
 | [`modules/engine-vfx.md`](modules/engine-vfx.md) | Niagara 风格模块化粒子资产、解耦 `VfxDataChannel`、三路发射累加器、零滞后双轨三次 Catmull-Rom 刀光丝带与相机相对 `VfxFramePacket` 编译 |
 
 ### Layer 2 — 渲染硬件接口与图编译层（4 Crates）

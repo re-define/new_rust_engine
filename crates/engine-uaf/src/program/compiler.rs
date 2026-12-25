@@ -132,6 +132,10 @@ impl EvaluationGraph {
             footsteps: builder.footsteps,
             history_nodes: builder.history_nodes,
             align_nodes: builder.align_nodes,
+            offset_root_nodes: builder.offset_root_nodes,
+            steering_nodes: builder.steering_nodes,
+            strafe_nodes: builder.strafe_nodes,
+            injection_sites: builder.injection_sites,
             history: description.history.unwrap_or_default(),
             history_minimum,
         })

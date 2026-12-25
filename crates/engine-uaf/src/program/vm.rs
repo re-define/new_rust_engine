@@ -16,6 +16,9 @@ enum Task {
     BranchRecord(usize),
     BranchApplyCapture(usize),
     CapturePoseHistory(usize),
+    OffsetRootBone(usize),
+    StrafeWarping(usize),
+    InjectionSite(usize),
     Layers(usize),
     Decorator(usize),
     Cache(usize),
@@ -173,7 +176,25 @@ impl EvaluationVm {
                             .push(Work::Run(Task::CapturePoseHistory(hist_idx)));
                     }
                 }
-                Op::InteractionAlign(_, _) => {}
+                Op::InteractionAlign(_, _) | Op::Steering(_, _) => {}
+                Op::OffsetRootBone(_, idx) => {
+                    self.pending.push(Work::Run(Task::OffsetRootBone(idx)));
+                }
+                Op::StrafeWarping(_, idx) => {
+                    self.pending.push(Work::Run(Task::StrafeWarping(idx)));
+                }
+                Op::InjectionSite(_, idx) => {
+                    if inst
+                        .program
+                        .injections
+                        .as_ref()
+                        .and_then(|s| s.slots.get(idx))
+                        .and_then(Option::as_ref)
+                        .is_some_and(|slot| slot.is_live())
+                    {
+                        self.pending.push(Work::Run(Task::InjectionSite(idx)));
+                    }
+                }
                 Op::Traversal(_) => {
                     if let Some(sample) = signals.traversal {
                         self.tasks.push(Task::Traversal(sample));
@@ -198,6 +219,10 @@ impl EvaluationVm {
                     s.entries
                         .iter()
                         .any(|p| p.id.stack == slot && p.needs_pose())
+                        || s.overflow_blends
+                            .get(slot)
+                            .and_then(Option::as_ref)
+                            .is_some()
                 }) =>
                 {
                     self.pending.push(Work::Run(Task::Layers(slot)));
@@ -380,6 +405,104 @@ impl EvaluationVm {
                             .filter_map(|(name, ch)| Some((name.clone(), ch.get(pose)?))),
                     );
                 }
+                Task::OffsetRootBone(idx) => {
+                    crate::OffsetRootBoneTrait::update_and_apply(
+                        &graph.offset_root_nodes[idx],
+                        ctx,
+                        inst,
+                    );
+                }
+                Task::StrafeWarping(idx) => {
+                    crate::StrafeWarpingTrait::apply(&graph.strafe_nodes[idx], ctx, inst);
+                }
+                Task::InjectionSite(site_idx) => {
+                    let site_def = &graph.injection_sites[site_idx];
+                    let Some(slot) = inst
+                        .program
+                        .injections
+                        .as_mut()
+                        .and_then(|s| s.slots.get_mut(site_idx))
+                        .and_then(Option::as_mut)
+                    else {
+                        continue;
+                    };
+                    if let Some(src) = slot.source.as_mut() {
+                        let target = pose_slot(&mut self.stack, depth, bones);
+                        match src {
+                            injection::InjectedSource::Subgraph {
+                                graph: sub_graph,
+                                instance,
+                            } => {
+                                let nested = self.nested.get_or_insert_with(Default::default);
+                                nested.evaluate_graph(sub_graph, stack, ctx, instance);
+                                let sub = &instance.last_evaluation;
+                                stats.task_count += sub.task_count + 1;
+                                stats.samples += sub.samples;
+                                stats.cache_hits += sub.cache_hits;
+                                stats.blend_depth = stats.blend_depth.max(depth + 1 + sub.blend_depth);
+                                target.copy_from(&instance.current_pose);
+                            }
+                            injection::InjectedSource::Clip {
+                                start,
+                                len,
+                                looping,
+                                frame,
+                                pose,
+                                prev_pose,
+                                prev_dt,
+                                ..
+                            } => {
+                                std::mem::swap(pose, prev_pose);
+                                *prev_dt = ctx.dt.max(1.0 / 120.0);
+                                let a = (frame.floor() as usize).min(len.saturating_sub(1));
+                                let b = if *looping {
+                                    (a + 1) % (*len).max(1)
+                                } else {
+                                    (a + 1).min(len.saturating_sub(1))
+                                };
+                                pose.values.reset(&graph.schema);
+                                sample_pose(
+                                    ctx.bank,
+                                    *start + a,
+                                    *start + b,
+                                    frame.fract() as f32,
+                                    inst.mirrored,
+                                    pose,
+                                );
+                                stats.samples += 1;
+                                target.copy_from(pose);
+                            }
+                        }
+                        if slot.weight > 1e-5 {
+                            let mut blend_ctx = BlendCtx {
+                                graph,
+                                bank: ctx.bank,
+                                mesh_a: &mut self.mesh_a,
+                                mesh_b: &mut self.mesh_b,
+                            };
+                            combine(
+                                &mut blend_ctx,
+                                &inst.current_pose,
+                                target,
+                                BlendSpec {
+                                    map: WeightMap::Uniform(slot.weight),
+                                    mask: site_def.mask,
+                                    additive: site_def.additive,
+                                    rotation_space: crate::BlendRotationSpace::Local,
+                                },
+                            );
+                            std::mem::swap(&mut inst.current_pose, target);
+                        }
+                    }
+                    if let Some(cap) = slot.dead_blend.as_ref()
+                        && slot.dead_duration > 1e-4
+                    {
+                        let norm_t = (slot.dead_elapsed / slot.dead_duration).clamp(0.0, 1.0);
+                        let profile =
+                            blend::Profile::uniform_with_curve(BlendMethod::DeadBlend, BlendCurve::Smooth);
+                        cap.apply(&profile, norm_t, &mut inst.current_pose);
+                    }
+                }
                 Task::Layers(slot) => {
                     let Some(layers) = inst.program.layers.as_mut() else {
                         continue;
@@ -425,6 +548,15 @@ impl EvaluationVm {
                             base.first(),
                         );
                         std::mem::swap(&mut inst.current_pose, target);
+                    }
+                    // Apply smoothly decaying `DeadBlend` residual from any overflowed layer.
+                    if let Some(Some(overflow)) = layers.overflow_blends.get(slot)
+                        && overflow.duration > 1e-4
+                    {
+                        let norm_t = (overflow.elapsed / overflow.duration).clamp(0.0, 1.0);
+                        let profile =
+                            blend::Profile::uniform_with_curve(BlendMethod::DeadBlend, BlendCurve::Smooth);
+                        overflow.capture.apply(&profile, norm_t, &mut inst.current_pose);
                     }
                 }
                 Task::Cache(slot) => {

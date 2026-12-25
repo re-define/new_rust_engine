@@ -4,6 +4,7 @@
 
 pub mod abstract_skeleton;
 pub mod activation;
+pub mod chooser;
 pub use abstract_skeleton::{
     AbstractBlendMask, AbstractLabel, AbstractSet, AbstractSetSpec, AbstractSkeletonConfig,
     AbstractSkeletonLabelBinding, AbstractSkeletonLabelCollection, AbstractSkeletonSetBinding,
@@ -14,6 +15,7 @@ pub use abstract_skeleton::{
     create_default_bindings,
 };
 pub use activation::UafActivationConfig;
+pub use chooser::{ChooserColumn, ChooserEvalContext, ChooserRow, ChooserTable, wrap_angle_deg};
 pub mod module;
 pub use module::{
     CompiledModuleEvent, CrossModuleDependency, DependencyTarget, EventDependencyOrdering,
@@ -28,8 +30,9 @@ pub mod program;
 pub use program::{
     ActiveState, AnimOp, AnimationNotify, AnimationTrait, BlendCurve, BlendMethod, Channel,
     ChannelType, ChooserSelectionMode, EvaluationFrequency, EvaluationGraph, EvaluationStats,
-    EventId, GraphDrive, GraphInputs, GraphResult, InterfaceQuery, LayerId, LayerPhase, LayerView,
-    LoopMode, NodeSet, NotifyKind, NotifyOutput, OpBindings, OpSignature, Parameter, ParameterId,
+    EventId, GraphDrive, GraphInputs, GraphResult, InjectionId, InjectionView, InterfaceQuery,
+    LayerId, LayerPhase, LayerView, LoopMode, MAX_BLEND_STACK_LAYERS, NodeSet, NotifyKind,
+    NotifyOutput, OpBindings, OpSignature, Parameter, ParameterId,
     PoseTrait, PoseValues, ProxyTable, SelectionBehavior, SequenceState, SimulationState,
     SlotSelection, StateChange, StateChangeKind, StateTaskContext, StateTreeTask, StepRig,
     SyncInputs, TaskTrigger, TraitRegistry, TraitUpdate, TraitView, TransitionPayloadSpec,
@@ -53,12 +56,16 @@ pub use motion_bank::{
     SearchHit, SkeletonBankBinding,
 };
 pub use traits::{
-    CompactPose, FootIkTrait, InertializationTrait, InteractionAlignTarget, MotionDecision,
-    MotionMatchingTrait, PhysicsAnimFeedback, PoseJob, SearchOutcome, SelectionReason, TraitStack,
-    UafEvalContext, UafInstance, UpperBodyOverlayTrait, bake_skin_matrices_bound,
-    evaluate_pose_jobs,
+    CompactPose, ContinuingPoseBiasCurve, FootIkTrait, InertializationTrait,
+    InteractionAlignTarget, MotionDecision, MotionMatchingTrait, PhysicsAnimFeedback, PoseJob,
+    SearchOutcome, SelectionReason, TraitStack, UafEvalContext, UafInstance,
+    UpperBodyOverlayTrait, bake_skin_matrices_bound, evaluate_pose_jobs,
 };
-pub use warping::{MotionWarpingTrait, WarpMode, WarpTarget, WarpWindow};
+pub use warping::{
+    ActorAlignState, MotionWarpingTrait, OffsetRootBoneConfig, OffsetRootBoneTrait, OffsetRootMode,
+    OffsetRootState, SteeringConfig, SteeringTrait, StrafeWarpingConfig, StrafeWarpingTrait,
+    TwoActorAlignResult, WarpMode, WarpTarget, WarpWindow, solve_two_actor_interaction_alignment,
+};
 
 #[inline]
 pub(crate) fn smoothstep(t: f32) -> f32 {

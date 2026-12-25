@@ -156,6 +156,8 @@ pub(super) struct AnimationScratch {
     pub(super) movement: Vec<MovementResult>,
     pub(super) warps: Vec<WarpTarget>,
     pub(super) children: Vec<EntityId>,
+    pub(super) crowd_leaders: HashMap<animation::CrowdBucketKey, (usize, EntityId)>,
+    pub(super) crowd_aliases: Vec<(usize, EntityId, usize)>,
     pub(super) publication: animation::PosePublication,
     pub(super) rigs: animation::RigCache,
 }

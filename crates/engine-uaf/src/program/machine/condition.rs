@@ -13,6 +13,7 @@ pub(in crate::program) struct ConditionEval<'a, 'b> {
     pub clocks: &'a timeline::Clocks,
     pub active_sequence: Option<usize>,
     pub interaction_target_dist: Option<f32>,
+    pub gameplay_tags: &'a std::collections::BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
