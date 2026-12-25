@@ -180,6 +180,14 @@ pub(super) fn hardware(
                 RdgBufferUsage::GraphicsStorageRead,
             ));
         }
+        let mut indexed_images = vec![RdgImageAccess::all(dep_id, RdgUsage::DepthAttachmentWrite)];
+        scene.rvt_read_accesses(
+            env.frame_slot(),
+            rdg,
+            &mut indexed_images,
+            &mut indexed_accesses,
+            RdgBufferUsage::GraphicsStorageRead,
+        );
         let load_op = if depth_cleared {
             LoadOp::Load
         } else {
@@ -189,7 +197,7 @@ pub(super) fn hardware(
         rdg.add_system(
             pass_name,
             RdgQueue::Graphics,
-            vec![RdgImageAccess::all(dep_id, RdgUsage::DepthAttachmentWrite)],
+            indexed_images,
             indexed_accesses,
             GpuCommand::GraphicsSecondary {
                 rendering: make_rendering(load_op),

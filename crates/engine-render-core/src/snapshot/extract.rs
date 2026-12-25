@@ -1031,6 +1031,10 @@ impl ExtractionCache {
             .resource::<engine_vfx::VfxFramePacket>()
             .cloned()
             .unwrap_or_default();
+        let rvt = world
+            .resource::<crate::virtual_texture::RvtFramePacket>()
+            .cloned()
+            .unwrap_or_default();
         RenderSnapshot {
             time,
             camera,
@@ -1048,6 +1052,7 @@ impl ExtractionCache {
                 primary_shadow_light_idx,
                 skin_matrices,
                 vfx,
+                rvt,
             },
             selected_entity,
         }

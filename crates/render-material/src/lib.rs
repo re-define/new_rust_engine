@@ -1,6 +1,7 @@
 //! Classify visible pixels and dispatch one compact list per shader variant.
 //! The shading model and pooled material identity survive dispatch unchanged.
 mod pipelines;
+mod rvt_bake;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_assets::ShadingModel;
@@ -162,6 +163,19 @@ pub fn add_material_systems(g: &mut RenderSystemGraph) {
 
 pub fn add_material_systems_with(g: &mut RenderSystemGraph, registry: &MaterialPassRegistry) {
     g.add(
+        S::new("RvtBake")
+            .after(&["InstancePatches"])
+            .before(&["HardwareRaster", "RecoveryHardwareRaster"])
+            .reads(&[
+                prod::View::NAME,
+                prod::Instances::NAME,
+                prod::Materials::NAME,
+                prod::TexturePages::NAME,
+            ])
+            .writes(&[prod::RvtPages::NAME]),
+        rvt_bake::RvtBakeStage,
+    );
+    g.add(
         S::new("MaterialClear").writes(&[prod::BinMetadata::NAME, prod::SvtFeedback::NAME]),
         Clear,
     );
@@ -203,6 +217,7 @@ pub fn add_material_systems_with(g: &mut RenderSystemGraph, registry: &MaterialP
                     prod::Instances::NAME,
                     prod::Materials::NAME,
                     prod::TexturePages::NAME,
+                    prod::RvtPages::NAME,
                     prod::SkinBuffer::NAME,
                     prod::BinArgs::NAME,
                     prod::PixelList::NAME,
@@ -361,6 +376,13 @@ impl RenderSystem for MaterialStage {
             }
             Shade(desc) => {
                 scene.material_reads(rdg, &mut buffers);
+                scene.rvt_read_accesses(
+                    env.frame_slot(),
+                    rdg,
+                    &mut images,
+                    &mut buffers,
+                    ComputeStorageRead,
+                );
                 buffers.push((rdg.track_buffer(t.surface_buf.handle), ComputeAtomicOverlap));
                 let pc = MaterialResolvePush {
                     // Use the display pixel footprint for primary shading.

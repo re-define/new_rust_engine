@@ -86,6 +86,19 @@ pub mod svt {
     const _: () = assert!(SLOT_SHIFT + SLOT_BITS < 32);
 }
 
+/// Systematic Runtime Virtual Texture (RVT) GPU constants sharing the unified VT feedback ring.
+pub mod rvt {
+    use super::svt;
+
+    shared_constants! {
+        "RVT_";
+        MAX_VOLUMES: u32 = 4;
+        FEEDBACK_SLOT_BASE: u32 = (1 << svt::SLOT_BITS) - MAX_VOLUMES;
+        MAX_STAMPS: u32 = 256;
+        MAX_BAKES_PER_FRAME: u32 = 8;
+    }
+}
+
 /// Byte strides of packed lighting records passed by device address. Host
 /// allocation and shader-side sizeof assertions consume this same table.
 pub mod lighting_stride {

@@ -142,6 +142,12 @@ impl GpuSceneCache {
             previous_eye: previous.eye.extend(0.).to_array(),
             previous_jitter: previous.jitter,
             atmosphere_bda: self.frame_bufs[slot].atmosphere_buf.device_address,
+            rvt_table_bda: if snapshot.scene.rvt.is_empty() {
+                0
+            } else {
+                self.frame_bufs[slot].rvt_table_buf.device_address
+            },
+            rvt_pad: 0,
             expansion_groups: config
                 .geometry
                 .expansion_groups

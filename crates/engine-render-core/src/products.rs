@@ -78,7 +78,8 @@ pub mod prod {
         SortedSoft          => "SortedSoft";
         SortedHardware      => "SortedHardware";
 
-        // Material Binning products
+        // Material Binning & Runtime Virtual Texturing products
+        RvtPages            => "RvtPages";
         BinMetadata         => "BinMetadata";
         SvtFeedback         => "SvtFeedback";
         ShadingMask         => "ShadingMask";

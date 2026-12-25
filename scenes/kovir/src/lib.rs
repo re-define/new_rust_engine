@@ -262,5 +262,54 @@ fn build(builder: &mut SceneBuilder, assets: &Path, count: usize) -> Result<Scen
         builder.publish_cells(cells.tiles.into_values());
     }
     procgen::install(builder, &doc, &library)?;
+
+    // Register UE6-modeled systematic RVT (`512m × 512m`, `8192²`) caching the 4-layer triplanar
+    // Valdrest Fjord mountain terrain into O(1) lookups + zero-overdraw muddy forest trail ruts!
+    let mut rvt_world = engine_render_core::RvtWorld::new();
+    let rvt_vol = rvt_world.register_volume(engine_render_core::RvtVolumeDesc {
+        name: "KovirFjordRvt".into(),
+        material_type: engine_render_core::RvtMaterialType::SurfaceAndHeight,
+        config: engine_render_core::RvtConfig {
+            world_origin_xz: [-256.0, -256.0],
+            world_size_m: 512.0,
+            virtual_resolution: 8192,
+            physical_tiles_per_row: 16,
+            max_bakes_per_frame: 8,
+        },
+        height_bounds_y: [-25.0, 140.0],
+        surface_blend_height_m: 0.45,
+    });
+    for ride in &doc.rides {
+        for pair in ride.points.windows(2) {
+            let a = yup(pair[0]);
+            let b = yup(pair[1]);
+            let dx = b.x - a.x;
+            let dz = b.z - a.z;
+            let len = (dx * dx + dz * dz).sqrt();
+            if len > 0.5 {
+                let steps = ((len / 3.5).ceil() as usize).clamp(1, 16);
+                for s in 0..steps {
+                    let t = (s as f32 + 0.5) / steps as f32;
+                    let cx = a.x + dx * t;
+                    let cz = a.z + dz * t;
+                    rvt_world.add_static_stamp(
+                        rvt_vol,
+                        engine_render_core::GpuRvtStamp::track_groove(
+                            rvt_vol,
+                            [cx, cz],
+                            [dx / len, dz / len],
+                            2.2,
+                            1.15,
+                            0.06,
+                            [0.48, 0.40, 0.32],
+                            0.90,
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    builder.world().insert_resource(rvt_world);
+
     sky::install(builder)
 }

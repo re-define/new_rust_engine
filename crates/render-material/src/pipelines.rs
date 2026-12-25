@@ -1,8 +1,11 @@
 //! Crate-local shaders and lazily compiled pipelines for `render-material`.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use engine_render_core::RenderContext;
-use engine_rhi::PipelineHandle;
+use engine_rhi::{
+    ColorBlendAttachment, CompareOp, CullMode, Format, FrontFace, GraphicsPipelineDesc,
+    GraphicsShaderStages, PipelineHandle, PolygonMode, SampleCount,
+};
 use std::sync::Arc;
 
 mod shaders {
@@ -21,6 +24,8 @@ pub(crate) struct MaterialPipelines {
     pub material_resolve_water: PipelineHandle,
     pub material_resolve_emitter: PipelineHandle,
     pub material_resolve_terrain: PipelineHandle,
+    pub rvt_raster: PipelineHandle,
+    pub rvt_finalize: PipelineHandle,
 }
 
 impl MaterialPipelines {
@@ -58,8 +63,40 @@ impl MaterialPipelines {
                         "material_resolve_terrain",
                         shaders::MATERIAL_RESOLVE_TERRAIN_COMP,
                     ),
+                    ("rvt_finalize", shaders::RVT_FINALIZE_COMP),
                 ],
             )?;
+            let rvt_formats = [
+                Format::R8G8B8A8Unorm,
+                Format::R8G8B8A8Unorm,
+                Format::R16G16B16A16Sfloat,
+            ];
+            let rvt_blends = [ColorBlendAttachment::opaque(); 3];
+            let rvt_raster = env
+                .gpu_scene
+                .pipeline_registry
+                .compile_graphics_batch("render_material_rvt", |pool| {
+                    pool.graphics(&GraphicsPipelineDesc {
+                        stages: GraphicsShaderStages::Vertex {
+                            vertex: shaders::RVT_BAKE_VERT,
+                            fragment: Some(shaders::RVT_BAKE_FRAG),
+                        },
+                        entry_point: "main",
+                        color_formats: &rvt_formats,
+                        color_blends: &rvt_blends,
+                        depth_format: Format::D32Sfloat,
+                        depth_test: true,
+                        depth_write: true,
+                        depth_compare: CompareOp::Greater,
+                        cull_mode: CullMode::None,
+                        front_face: FrontFace::CounterClockwise,
+                        polygon_mode: PolygonMode::Fill,
+                        samples: SampleCount::Type1,
+                        depth_bias: None,
+                        specialization: &[],
+                    })
+                    .context("rvt_raster")
+                })?;
             Ok(Self {
                 material_bin_count: h[0],
                 material_bin_count_audit: h[1],
@@ -72,6 +109,8 @@ impl MaterialPipelines {
                 material_resolve_water: h[8],
                 material_resolve_emitter: h[9],
                 material_resolve_terrain: h[10],
+                rvt_raster,
+                rvt_finalize: h[11],
             })
         })
     }

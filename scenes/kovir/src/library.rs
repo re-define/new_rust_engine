@@ -218,7 +218,10 @@ pub fn load(
                         mat.detail_tex_b = Some(strata_albedo);
                         mat.detail_tex_c = Some(ground_albedo);
                         mat.shading = ShadingModel::TERRAIN;
-                        mat.flags |= MaterialFlags::TRIPLANAR_LAYERS;
+                        mat.flags |= MaterialFlags::TRIPLANAR_LAYERS
+                            | MaterialFlags::RVT_WRITER
+                            | MaterialFlags::RVT_SAMPLE_SURFACE
+                            | MaterialFlags::RVT_SAMPLE_HEIGHT;
                         mat.coat_strength = 1.0;
                     }
                     if let Some(coat_strength) = info.top_coat {

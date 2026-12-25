@@ -97,10 +97,12 @@ void skinVertexDual(
         lp += ln * wave_cur;
         plp += prev_ln * wave_prev;
     }
-    // Generic world-space XZ heightmap vertex displacement (exact match with `geometry_vis.slang`!)
-    if ((mat.extra_slots.w & MAT_FLAG_WORLD_DISPLACEMENT) != 0u) {
+    // Systematic RVT Height/Displacement vertex offset (exact match with `geometry_vis.slang`!)
+    if ((mat.extra_slots.w & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
+        == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
+    {
         float3 abs_wp = mul(instModelRel(inst, cam), float4(lp, 1.0)).xyz + cam.camera_world_pos.xyz;
-        float dh = sampleWorldDisplacementHeight(vf.vt_table_bda, mat, abs_wp.xz);
+        float dh = rvtSampleDisplacementDelta(cam, abs_wp.xz);
         lp += ln * dh;
         plp += prev_ln * dh;
     }

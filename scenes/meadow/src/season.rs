@@ -2,10 +2,12 @@
 //! winter snow footprints), Niagara seasonal weather VFX, and UAF runner behavior.
 
 use crate::{lerp3, terrain::terrain_height};
-use engine_assets::{AssetRegistry, GpuWorldSurfaceParams, MaterialAsset, TextureAsset};
+use engine_assets::{AssetRegistry, GpuWorldSurfaceParams, MaterialAsset};
 use engine_core::{AssetId, EntityId};
 use engine_mover::MoverInputCmd;
-use engine_render_core::{GpuAtmosphereParams, GpuStylizedParams};
+use engine_render_core::{
+    GpuAtmosphereParams, GpuRvtStamp, GpuStylizedParams, RvtVolumeId, RvtWorld,
+};
 use engine_runtime::runtime::{AgentBehavior, AgentMotion, AgentUpdate};
 use engine_vfx::{
     ColorCurve4, EmitterSpawn, ForceModules, InitialVelocity, ShapeLocation, SizeCurve4,
@@ -97,140 +99,7 @@ struct TrailStamp {
     age_s: f32,
 }
 
-/// World-space footprint bounds of the live `128×128` Winter snow displacement map:
-/// `x ∈ [-10, +10]` (`20 m`), `z ∈ [-8, +10]` (`18 m`) -> ~0.15 m texel resolution!
-pub const SNOW_DISP_ORIGIN: [f32; 2] = [-10.0, -8.0];
-pub const SNOW_DISP_SIZE: [f32; 2] = [20.0, 18.0];
-pub const SNOW_DISP_MAX_AMP: f32 = 0.32;
-const DISP_RES: usize = 128;
-
-/// Live `128×128` linear heightmap driving true GPU vertex displacement & per-pixel normal
-/// perturbation (`MaterialFlags::WORLD_DISPLACEMENT`) for deep 3D Winter snow footprints!
-pub struct SnowDisplacementMap {
-    /// Signed normalized height in `[-1.0, +0.45]` (`0.0` = undisturbed snow, `-1.0` = deep boot pit, `+0.35` = raised snow rim).
-    height: Vec<f32>,
-    /// Per-texel cavity ambient occlusion (`0.42` inside deep trench -> `1.0` undisturbed snow).
-    ao: Vec<f32>,
-    dirty: bool,
-    has_carved_data: bool,
-}
-
-impl SnowDisplacementMap {
-    pub fn new() -> Self {
-        Self {
-            height: vec![0.0; DISP_RES * DISP_RES],
-            ao: vec![1.0; DISP_RES * DISP_RES],
-            dirty: false,
-            has_carved_data: false,
-        }
-    }
-
-    pub fn build_neutral_texture() -> TextureAsset {
-        let mut rgba8 = vec![0u8; DISP_RES * DISP_RES * 4];
-        for px in rgba8.chunks_exact_mut(4) {
-            px[0] = 128; // 0.50 -> 0.0 m neutral height
-            px[1] = 128;
-            px[2] = 128;
-            px[3] = 255; // 1.00 -> unoccluded snow
-        }
-        TextureAsset {
-            name: "Meadow_SnowDisplacement".into(),
-            width: DISP_RES as u32,
-            height: DISP_RES as u32,
-            srgb: false,
-            rgba8,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        if self.has_carved_data {
-            self.height.fill(0.0);
-            self.ao.fill(1.0);
-            self.has_carved_data = false;
-            self.dirty = true;
-        }
-    }
-
-    /// Carve one directional snow footprint (deep elliptical boot pit + pushed-up surrounding snow bank!)
-    /// plus a soft continuous ankle-drag groove along the stride vector.
-    pub fn stamp_footprint(&mut self, world_xz: Vec2, dir_xz: Vec2, is_left: bool) {
-        let dir = dir_xz.normalize_or(Vec2::X);
-        let side = Vec2::new(-dir.y, dir.x);
-        let center = world_xz + side * if is_left { 0.22 } else { -0.22 };
-
-        let radius_m = 0.88_f32;
-        let min_u = (((center.x - radius_m) - SNOW_DISP_ORIGIN[0]) / SNOW_DISP_SIZE[0]).clamp(0.0, 1.0);
-        let max_u = (((center.x + radius_m) - SNOW_DISP_ORIGIN[0]) / SNOW_DISP_SIZE[0]).clamp(0.0, 1.0);
-        let min_v = (((center.y - radius_m) - SNOW_DISP_ORIGIN[1]) / SNOW_DISP_SIZE[1]).clamp(0.0, 1.0);
-        let max_v = (((center.y + radius_m) - SNOW_DISP_ORIGIN[1]) / SNOW_DISP_SIZE[1]).clamp(0.0, 1.0);
-
-        let ix0 = (min_u * (DISP_RES - 1) as f32).floor() as usize;
-        let ix1 = (max_u * (DISP_RES - 1) as f32).ceil().min((DISP_RES - 1) as f32) as usize;
-        let iy0 = (min_v * (DISP_RES - 1) as f32).floor() as usize;
-        let iy1 = (max_v * (DISP_RES - 1) as f32).ceil().min((DISP_RES - 1) as f32) as usize;
-
-        for iy in iy0..=iy1 {
-            let wz = SNOW_DISP_ORIGIN[1] + (iy as f32 + 0.5) / DISP_RES as f32 * SNOW_DISP_SIZE[1];
-            for ix in ix0..=ix1 {
-                let wx = SNOW_DISP_ORIGIN[0] + (ix as f32 + 0.5) / DISP_RES as f32 * SNOW_DISP_SIZE[0];
-                let d = Vec2::new(wx - center.x, wz - center.y);
-                // Crisp elliptical boot indentation elongated along stride direction
-                let along = d.dot(dir);
-                let across = d.dot(side);
-                let r_boot = ((along / 0.38).powi(2) + (across / 0.25).powi(2)).sqrt();
-                let idx = iy * DISP_RES + ix;
-
-                if r_boot < 1.0 {
-                    // Deep concave boot pit (`-0.96 * amp ≈ -0.31 m`)
-                    let pit = (1.0 - r_boot * r_boot).powf(0.80);
-                    let target_h = -0.96 * pit;
-                    self.height[idx] = self.height[idx].min(target_h);
-                    self.ao[idx] = self.ao[idx].min(1.0 - 0.62 * pit);
-                    self.has_carved_data = true;
-                    self.dirty = true;
-                } else if r_boot < 1.85 {
-                    // Displaced snow pushed up into a crisp sunlit outer snow bank rim (`+0.38 * amp ≈ +0.12 m`)
-                    let u = (r_boot - 1.0) / 0.85;
-                    let rim = (u * std::f32::consts::PI).sin().powf(1.15) * 0.38;
-                    if self.height[idx] >= -0.05 {
-                        self.height[idx] = self.height[idx].max(rim);
-                        self.has_carved_data = true;
-                        self.dirty = true;
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn flush_if_dirty(&mut self, assets: &AssetRegistry, tex_id: AssetId) {
-        if !self.dirty {
-            return;
-        }
-        self.dirty = false;
-        let mut rgba8 = vec![0u8; DISP_RES * DISP_RES * 4];
-        for i in 0..DISP_RES * DISP_RES {
-            let h_u8 = ((self.height[i] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            let ao_u8 = (self.ao[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            let b = i * 4;
-            rgba8[b] = h_u8;
-            rgba8[b + 1] = h_u8;
-            rgba8[b + 2] = h_u8;
-            rgba8[b + 3] = ao_u8;
-        }
-        assets.insert_with_id(
-            tex_id,
-            TextureAsset {
-                name: "Meadow_SnowDisplacement".into(),
-                width: DISP_RES as u32,
-                height: DISP_RES as u32,
-                srgb: false,
-                rgba8,
-            },
-        );
-    }
-}
-
-/// Ring buffer tracking recent character footstep/run positions (CPU analogue of UE5 RVT trail).
+/// Ring buffer tracking recent character footstep/run positions for interactive meadow grass trails.
 #[derive(Default)]
 struct GroundTrailField {
     stamps: VecDeque<TrailStamp>,
@@ -597,7 +466,7 @@ pub(crate) struct SeasonControllerDesc {
     pub clock: Arc<MeadowClock>,
     pub assets: Arc<AssetRegistry>,
     pub materials: SeasonalMaterials,
-    pub snow_disp_tex_id: AssetId,
+    pub rvt_vol: RvtVolumeId,
     pub runner_entity: EntityId,
     pub interactive_grass: Vec<InteractiveGrass>,
     pub canopy_stages: [SeasonalProp; 3],
@@ -612,11 +481,37 @@ pub(crate) struct SeasonControllerDesc {
     pub vfx_step_puff: VfxSystemId,
 }
 
+/// Curved worn-earth footpath decals baked with zero overdraw into Meadow's RVT Surface stack
+/// during Summer & Autumn (blanketed cleanly by snow in Winter).
+pub(crate) fn meadow_footpath_stamps(vol: RvtVolumeId) -> Vec<GpuRvtStamp> {
+    let mut out = Vec::with_capacity(6);
+    for &(cx, cz, dx, dz, hl, hw, blend) in &[
+        (-3.10_f32, 1.70_f32, 0.96_f32, 0.28_f32, 1.55_f32, 0.85_f32, 0.62_f32),
+        (-1.15_f32, 2.08_f32, 0.96_f32, 0.27_f32, 1.65_f32, 0.92_f32, 0.66_f32),
+        (0.75_f32, 2.76_f32, 0.91_f32, 0.42_f32, 1.75_f32, 0.98_f32, 0.68_f32),
+        (2.55_f32, 3.70_f32, 0.85_f32, 0.53_f32, 1.80_f32, 1.00_f32, 0.64_f32),
+        (4.15_f32, 4.78_f32, 0.80_f32, 0.60_f32, 1.75_f32, 0.96_f32, 0.54_f32),
+    ] {
+        out.push(GpuRvtStamp::color_decal(
+            vol,
+            [cx, cz],
+            [dx, dz],
+            hl,
+            hw,
+            blend,
+            0.78,
+            [0.30, 0.23, 0.12],
+            0.94,
+        ));
+    }
+    out
+}
+
 pub(crate) struct SeasonController {
     clock: Arc<MeadowClock>,
     assets: Arc<AssetRegistry>,
     materials: SeasonalMaterials,
-    snow_disp_tex_id: AssetId,
+    rvt_vol: RvtVolumeId,
     runner_entity: EntityId,
     interactive_grass: Vec<InteractiveGrass>,
     canopy_stages: [SeasonalProp; 3],
@@ -630,7 +525,8 @@ pub(crate) struct SeasonController {
     vfx_snow: VfxSystemId,
     vfx_step_puff: VfxSystemId,
     trail: GroundTrailField,
-    snow_disp: SnowDisplacementMap,
+    has_winter_stamps: bool,
+    has_footpath_stamps: bool,
     last_time: f64,
     vfx_accum: f32,
     last_mat_key: (i32, i32),
@@ -642,7 +538,7 @@ impl SeasonController {
             clock: desc.clock,
             assets: desc.assets,
             materials: desc.materials,
-            snow_disp_tex_id: desc.snow_disp_tex_id,
+            rvt_vol: desc.rvt_vol,
             runner_entity: desc.runner_entity,
             interactive_grass: desc.interactive_grass,
             canopy_stages: desc.canopy_stages,
@@ -656,7 +552,8 @@ impl SeasonController {
             vfx_snow: desc.vfx_snow,
             vfx_step_puff: desc.vfx_step_puff,
             trail: GroundTrailField::default(),
-            snow_disp: SnowDisplacementMap::new(),
+            has_winter_stamps: false,
+            has_footpath_stamps: true,
             last_time: -1.0,
             vfx_accum: 0.0,
             last_mat_key: (-1, -1),
@@ -667,7 +564,12 @@ impl SeasonController {
         let t = self.clock.cycle_time(game_s) as f32;
         if self.last_time > t as f64 + 1.0 {
             self.trail.clear();
-            self.snow_disp.reset();
+            if self.has_winter_stamps {
+                if let Some(rvt) = world.resource_mut::<RvtWorld>() {
+                    rvt.clear_dynamic_stamps(self.rvt_vol);
+                }
+                self.has_winter_stamps = false;
+            }
         }
         self.last_time = t as f64;
 
@@ -745,6 +647,21 @@ impl SeasonController {
             atmosphere_globals: [0.18, 0.0, 0.0, 0.0],
         });
 
+        // Winter snow blankets summer/autumn dirt footpath decals cleanly; restore outside Winter!
+        if winter_w > 0.35 && self.has_footpath_stamps {
+            if let Some(rvt) = world.resource_mut::<RvtWorld>() {
+                rvt.clear_static_stamps(self.rvt_vol);
+            }
+            self.has_footpath_stamps = false;
+        } else if winter_w < 0.20 && !self.has_footpath_stamps {
+            if let Some(rvt) = world.resource_mut::<RvtWorld>() {
+                for stamp in meadow_footpath_stamps(self.rvt_vol) {
+                    rvt.add_static_stamp(self.rvt_vol, stamp);
+                }
+            }
+            self.has_footpath_stamps = true;
+        }
+
         // 4. Live Seasonal Material Color Palette updates (quantized to ~2% steps so static frames do zero churn!)
         let key = ((autumn_w * 50.0).round() as i32, (winter_w * 50.0).round() as i32);
         if key != self.last_mat_key {
@@ -790,6 +707,11 @@ impl SeasonController {
             let mut bush = self.materials.bush_base.clone();
             bush.base_color = [leaf_bsh[0], leaf_bsh[1], leaf_bsh[2], 1.0];
             self.assets.insert_with_id(self.materials.bush_id, bush);
+
+            // Invalidate RVT so baked terrain & grass-fusion tiles smoothly reflect the seasonal shift!
+            if let Some(rvt) = world.resource_mut::<RvtWorld>() {
+                rvt.invalidate_all(self.rvt_vol);
+            }
         }
 
         // 5. Progressive 3-Stage Seasonal Leaf Shedding (`秋季逐级减叶，入冬换成无叶模型`)!
@@ -859,21 +781,39 @@ impl SeasonController {
                 self.trail.update(dt.clamp(0.0, 0.05), Vec2::new(rx, rz), fwd2)
                 && winter_w > 0.55
             {
-                // Carve true 3D geometric boot pit + raised snow bank directly into the GPU displacement map!
-                self.snow_disp.stamp_footprint(step_xz, step_dir, is_left);
                 let side = Vec2::new(-step_dir.y, step_dir.x) * if is_left { 0.22 } else { -0.22 };
                 let fx = step_xz.x + side.x;
                 let fz = step_xz.y + side.y;
                 let fy = terrain_height(fx, fz);
+                // Stamp true 3D elliptical snow boot pit + displaced snow bank directly into systematic GPU RVT!
+                if let Some(rvt) = world.resource_mut::<RvtWorld>() {
+                    rvt.add_dynamic_stamp(
+                        self.rvt_vol,
+                        GpuRvtStamp::snow_footprint(
+                            self.rvt_vol,
+                            [fx, fz],
+                            [step_dir.x, step_dir.y],
+                            0.38,
+                            0.25,
+                            0.30,
+                            0.12,
+                            0.62,
+                        ),
+                    );
+                    rvt.request_preload(self.rvt_vol, [f64::from(fx), f64::from(fz)], 4.5, 0);
+                }
+                self.has_winter_stamps = true;
                 snow_step_pos = Some(DVec3::new(fx as f64, fy as f64, fz as f64));
             }
         }
 
-        // Reset snow displacement cleanly to flat outside Winter, and hot-upload GPU heightmap on edits!
-        if winter_w < 0.25 {
-            self.snow_disp.reset();
+        // Reset snow footprint stamps cleanly outside Winter!
+        if winter_w < 0.25 && self.has_winter_stamps {
+            if let Some(rvt) = world.resource_mut::<RvtWorld>() {
+                rvt.clear_dynamic_stamps(self.rvt_vol);
+            }
+            self.has_winter_stamps = false;
         }
-        self.snow_disp.flush_if_dirty(&self.assets, self.snow_disp_tex_id);
 
         // 7. Update interactive meadow grass tufts: breeze sway + real-time character trampling flatten + winter burial!
         let grass_season_h = 1.0 - smoothstep(11.3, 12.3, t);

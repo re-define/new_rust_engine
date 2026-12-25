@@ -5,11 +5,11 @@
 `scene-meadow`（仓库路径 `scenes/meadow/`，清单标题 **`Stylized Diving Bell Meadow | Four Seasons & Interactive Foliage`**）是 `NewRustEngine` 位于 **场景内容层（Layer 5 · Scene Package Layer）** 的风格化全流程展示场景，参照 UE5 风格化四季与交互演示工作流（[BV1FHCczFEpZ](https://www.bilibili.com/video/BV1FHCczFEpZ/)）构建。与写实都市压测场 `scene-afterlight` 及北欧峡湾自然场景 `scene-kovir` 形成互补，`scene-meadow` 专注验证引擎在非写实绘本风渲染、动态季相演进与实时地形/植被交互上的通用架构能力：
 
 - **全程序化风格化场景资产与纹理**：零外部大型静态模型依赖，全部环境几何（倾斜锈蚀潜水钟、破口大树与三级渐进树冠、18 株灌木、760 簇交互草丛、115 簇野花、晾衣绳与 4 件彩衣、警示牌、4 段倾斜铁丝网围栏、14 组切面巨岩、冬季雪人与旅行背包）与 5 张风格化 2D 纹理均在加载期确定性生成。
-- **数据驱动风格化渲染管线验证**：通过标准 ECS 资源 `GpuStylizedParams`、`GpuWorldSurfaceParams`、`GpuAtmosphereParams` 与材质标志 `ShadingModel::TOON`、`MaterialFlags::VERTEX_PALETTE | TOP_COAT | WORLD_DISPLACEMENT`，在不修改渲染器业务分支的前提下组合出卡通软明暗、后处理高饱和半影（`M_PP_SaturatedPenumbra`）、吉卜力高耸积云与无缝地平线雾。
-- **18 秒夏 $\to$ 秋 $\to$ 冬三季实时演进**：自定义 ECS 系统 `MeadowSeasonController`（`Phase::LateTransform`）统一编排天空/云层、半影色阶、顶面积雪、材质调色板、三级渐进落叶与 UE6 Niagara GPU 天气粒子。
-- **双模式角色地面交互**：复用 UAF 探索者骨架（`ShadingModel::TOON` + `BoneSocketAttachment` 武器箱），在夏/秋季经 `GroundTrailField` 实时压倒草丛并弹性回弹，在冬季经 `SnowDisplacementMap` 驱动真实 GPU 顶点位移与 4-tap 法线扰动雕刻 3D 雪地靴坑与挤出雪垄。
+- **数据驱动风格化渲染与系统性 RVT 验证**：通过标准 ECS 资源 `GpuStylizedParams`、`GpuWorldSurfaceParams`、`GpuAtmosphereParams`、`RvtWorld`（`256 m × 256 m` / `8192²` / `3.125 cm/texel`）与材质标志 `ShadingModel::TOON`、`MaterialFlags::VERTEX_PALETTE | TOP_COAT | RVT_WRITER | RVT_SAMPLE_SURFACE | RVT_SAMPLE_HEIGHT`，在不修改渲染器业务分支的前提下组合出卡通软明暗、高饱和半影（`M_PP_SaturatedPenumbra`）、吉卜力高耸积云、零 Overdraw 土路贴花、草地 RVT 融地与巨岩高度接触混合。
+- **18 秒夏 $\to$ 秋 $\to$ 冬三季实时演进**：自定义 ECS 系统 `MeadowSeasonController`（`Phase::LateTransform`）统一编排天空/云层、半影色阶、顶面积雪、材质调色板、RVT 季节全量失效、土路雪掩切换、三级渐进落叶与 UE6 Niagara GPU 天气粒子。
+- **双模式角色地面交互**：复用 UAF 探索者骨架（`ShadingModel::TOON` + `BoneSocketAttachment` 武器箱），在夏/秋季经 `GroundTrailField` 实时压倒草丛并弹性回弹，在冬季经 `GpuRvtStamp::snow_footprint` + `request_preload` 驱动系统性 RVT 分页 GPU 顶点位移与 4-Tap 法线扰动雕刻 3D 雪地靴坑与挤出雪垄。
 
-> 完整的渲染着色器数学推导、后处理半影公式与视觉迭代复盘请参阅专题手册：[风格化渲染管线与潜水钟草甸场景技术手册](../stylized-meadow.md)。
+> 完整的渲染着色器数学推导与视觉迭代复盘请参阅：[风格化渲染管线与潜水钟草甸场景技术手册](../stylized-meadow.md) · [系统性 RVT 技术手册](../rvt.md)。
 
 ---
 
@@ -19,11 +19,11 @@
 | :--- | :--- | :--- |
 | [Cargo.toml](../../scenes/meadow/Cargo.toml) | crate 清单 (`scene-meadow`) | 仅依赖 `engine-runtime`、`engine-render-core`、`engine-world`、`engine-assets`、`engine-mover`、`engine-physics`、`engine-uaf`、`engine-vfx` 等公共接口 |
 | [scene.json](../../scenes/meadow/scene.json) | 场景清单 (`version: 1`, `builder: "meadow"`, `npcs: 0`) | 配置 128 m 流送分区、物理/动画/Mover 激活距离迟滞，以及 9 关键帧 `18.0 s` 巡游镜头（$\text{FOV}_y = 50^\circ$） |
-| [src/lib.rs](../../scenes/meadow/src/lib.rs) | `register`、`build`、`spawn_stylized_runner`、`sample_meadow_sky` | 初始化夏日 `RenderConfig`、3/4 左上斜阳、静态物理地平面、程序化纹理/材质与全部场景实体，注册 UAF 探索者、Niagara 天气系统与 `MeadowSeasonController` |
+| [src/lib.rs](../../scenes/meadow/src/lib.rs) | `register`、`build`、`spawn_stylized_runner`、`sample_meadow_sky` | 初始化夏日 `RenderConfig`、3/4 左上斜阳、静态物理地平面、`MeadowWorldRvt` 体积与磨损土路 `ColorDecal`、程序化纹理/材质（标注 `RVT_*` 角色）与全部场景实体，注册 UAF 探索者、Niagara 天气系统与 `MeadowSeasonController` |
 | [src/terrain.rs](../../scenes/meadow/src/terrain.rs) | `terrain_height`、`terrain_normal`、`map_focused_axis`、`build_meadow_terrain_mesh` | 解析柔和丘陵高度场（中央 $r < 6.2\text{ m}$ 平滑归零至 $y = 0$）与非均匀聚焦 `192×192` 地形网格（核心区 `~0.15 m` 顶点间距） |
 | [src/textures.rs](../../scenes/meadow/src/textures.rs) | `build_rusted_metal_texture`、`build_leaf_cluster_alpha_texture`、`build_warning_sign_texture`、`build_no_walk_sign_texture`、`build_chainlink_fence_texture` | 程序化生成 512×512 厚涂锈蚀船板、256×256 九瓣有机 SDF 叶簇 Alpha-Cutout、警示牌与菱形铁丝网纹理 |
 | [src/assets.rs](../../scenes/meadow/src/assets.rs) | `MeshAcc`、`build_diving_bell_*`、`build_canopy_leaf_stages`、`build_stylized_bush_meshes`、`build_grass_tuft_mesh`、`build_winter_snowman_and_backpack_meshes` | 生成全部程序化网格，包含统一球顶法线传递（`push_unified_normal_leaf_cluster`）与 3 级渐进落叶拆分 |
-| [src/season.rs](../../scenes/meadow/src/season.rs) | `MeadowClock`、`SeasonController`、`GroundTrailField`、`SnowDisplacementMap`、`MeadowRunnerBehavior`、4 套 Niagara VFX 工厂 | 驱动 18 s 三季演进、2% 量化材质热更、3 级落叶与季节道具显隐、760 簇交互草地压倒、128×128 GPU 雪地足迹位移图雕刻与天气粒子突发 |
+| [src/season.rs](../../scenes/meadow/src/season.rs) | `MeadowClock`、`SeasonController`、`GroundTrailField`、`meadow_footpath_stamps`、`MeadowRunnerBehavior`、4 套 Niagara VFX 工厂 | 驱动 18 s 三季演进、2% 量化材质热更与 RVT 全量失效、土路雪掩切换、3 级落叶与季节道具显隐、760 簇交互草地压倒、冬季 `GpuRvtStamp::snow_footprint` 实时雕刻与天气粒子突发 |
 
 ---
 
@@ -53,20 +53,20 @@ $$
 
 535 簇树冠叶丛按 `i % 10` 切分为 `Stage0 (30%)` / `Stage1 (35%)` / `Stage2 (35%)`，在 `SeasonController` 中分别于 $t \in [6.2, 7.3]\text{ s}$、$[8.6, 9.8]\text{ s}$、$[11.1, 12.1]\text{ s}$ 渐进退场，入冬后仅留被 `MAT_FLAG_TOP_COAT` 积雪覆盖的裸枝。
 
-### 3.3 实时草地压倒与冬季 `128×128` 位移贴图雪地足迹（`season.rs`）
+### 3.3 实时草地压倒与系统性 RVT 3D 雪地足迹（`season.rs`）
 
-1. **草地压倒与 5 秒弹性恢复**：每步 $0.32\text{ m}$ 写入 `GroundTrailField`（上限 64 槽、寿命 $5.0\text{ s}$），对半径 $1.15\text{ m}$ 内的草丛施加 Smoothstep 径向压弯（最大 $1.28\text{ rad} \approx 73.3^\circ$）与 $1 - 0.35\,w$ 高度压缩，叠加世界行波微风。
-2. **冬季 3D 雪地靴坑与挤出雪垄**：当 `winter_w > 0.55` 且每步跨距 $\ge 0.48\text{ m}$ 时，`SnowDisplacementMap` 在覆盖 `20 m × 18 m`（振幅 $A_{\max} = 0.32\text{ m}$）的 `128×128` 线性 RGBA8 高度图上沿步向雕刻椭圆靴坑与外缘雪垄：
+1. **草地压倒与 5 秒弹性恢复**：每步 $0.32\text{ m}$ 写入 `GroundTrailField`（上限 64 槽、寿命 $5.0\text{ s}$），对半径 $1.15\text{ m}$ 内的草丛施加 Smoothstep 径向压弯（最大 $1.28\text{ rad} \approx 73.3^\circ$）与 $1 - 0.35\,w$ 高度压缩，叠加世界行波微风；草丛通过 `MAT_FLAG_RVT_SAMPLE_SURFACE` 实时继承脚下 RVT 地面色与土路边缘过渡。
+2. **冬季 RVT 分页 3D 雪地靴坑与挤出雪垄**：当 `winter_w > 0.55` 且每步跨距 $\ge 0.48\text{ m}$ 时，`SeasonController` 向 `RvtWorld` 提交 64 B `GpuRvtStamp::snow_footprint` 并调用 `request_preload`；GPU `cs_rvt_finalize` 在 `3.125 cm/texel` 的 Mip 0 物理瓦片中直接烘焙凹坑（`-0.30 m`）与挤出雪垄（`+0.12 m`）：
 
 $$
-r_{\text{boot}} = \sqrt{\left(\frac{d_{\parallel}}{0.38}\right)^2 + \left(\frac{d_{\perp}}{0.25}\right)^2}, \qquad
-h_{\text{norm}} = \begin{cases}
--0.96\,(1 - r_{\text{boot}}^2)^{0.80}, & r_{\text{boot}} < 1.0 \\
-+0.38\,\sin^{1.15}\!\left(\pi\frac{r_{\text{boot}} - 1.0}{0.85}\right), & 1.0 \le r_{\text{boot}} < 1.85 \land h_{\text{cur}} \ge -0.05
+r = \sqrt{\left(\frac{d_{\parallel}}{0.38}\right)^2 + \left(\frac{d_{\perp}}{0.25}\right)^2}, \qquad
+\Delta y(r) = \begin{cases}
+-0.30\,(1 - r^2)^{0.80}\text{ m}, & r < 1.0 \\
++0.12\,\sin^{1.15}\!\left(\pi\frac{r - 1.0}{0.85}\right)\text{ m}, & 1.0 \le r < 1.85 \land \Delta y_{\text{cur}} \ge -0.02
 \end{cases}
 $$
 
-随后以 `assets.insert_with_id` 原地热更新至 Direct-Bindless GPU 贴图，触发 `geometry_vis.slang` + `material_resolve.slang` 双阶段对称顶点位移与 `material_eval.slang` 4-tap 有限差分法线扰动和冰蓝凹坑着色。
+随后由 `geometry_vis.slang` + `material_resolve.slang` 同步执行 `rvtSampleDisplacementDelta` 顶点位移与 `material_eval.slang` `rvtApplyHeightDetail` 4-Tap 有限差分法线扰动（详见 [系统性 RVT 手册](../rvt.md)）。
 
 ---
 
@@ -75,16 +75,16 @@ $$
 ```mermaid
 flowchart TD
     M["scene.json (9 关键帧 18s 轨道 + 128m 分区)"] --> Build["scene_meadow::build"]
-    Build --> Tex["textures.rs: 5 张程序化纹理 + 128×128 中性雪地高度图"]
-    Build --> Geo["terrain.rs + assets.rs: 192×192 聚焦地形 + 潜水钟/树冠/灌木/760 草丛/叙事道具"]
+    Build --> Tex["textures.rs: 5 张程序化纹理 + RvtWorld (MeadowWorldRvt + 磨损土路 ColorDecal)"]
+    Build --> Geo["terrain.rs + assets.rs: 192×192 聚焦地形 + 潜水钟/树冠/灌木/760 草丛/巨岩/叙事道具"]
     Build --> Char["spawn_stylized_runner: Pico UAF 骨架 (SHADING_TOON) + GunCase BoneSocketAttachment"]
     Build --> Vfx["注册 4 套 Niagara GPU VFX (Pollen / AlphaBlend Leaves / Snow / StepPuff)"]
     Tex --> Sys["注册 MeadowSeasonController (Phase::LateTransform)"]
     Geo --> Sys
     Char --> Sys
     Vfx --> Sys
-    Sys --> Tick["每帧演化: GpuStylizedParams / WorldSurface / 量化材质热更 / 3级落叶 / 草地压倒 / 雪地高度图热上传 / Niagara 突发"]
-    Tick --> Sync["EngineRuntime::extract_render_snapshot 自动同步至 RenderConfig 与双缓冲 UBO"]
+    Sys --> Tick["每帧演化: GpuStylizedParams / WorldSurface / 量化材质热更 + RVT 失效 / 3级落叶 / 草地压倒 / 冬季 SnowFootprint 印章 / Niagara 突发"]
+    Tick --> Sync["EngineRuntime::extract_render_snapshot 自动同步 RenderConfig 与 RvtFramePacket -> RvtBakeStage GPU 烘焙"]
 ```
 
 ---
@@ -93,7 +93,7 @@ flowchart TD
 
 - **最小暴露接口**：仅对外导出 `scene_meadow::register(&mut SceneRegistry<SceneClock>)`，由 [`apps/citadel-studio/src/packages.rs`](../../apps/citadel-studio/src/packages.rs) 统一装配。
 - **零反向依赖红线**：严格遵守 [`crates/engine-runtime/tests/module_boundaries.rs`](../../crates/engine-runtime/tests/module_boundaries.rs) 约束，底层所有 `engine-*` 与 `render-*` crate 对 `scene-meadow` 完全无感知。
-- **通用资源驱动接口**：全部风格化视觉效果均通过通用 `GpuStylizedParams`、`GpuWorldSurfaceParams`、`GpuAtmosphereParams` 与 `MaterialFlags::WORLD_DISPLACEMENT` 驱动，任何其他场景包均可零侵入复用同一套能力。
+- **通用资源驱动接口**：全部风格化视觉与地形交互能力均通过通用 `GpuStylizedParams`、`GpuWorldSurfaceParams`、`GpuAtmosphereParams`、`RvtWorld` 与 `MaterialFlags::RVT_*` 驱动，任何其他场景包均可零侵入复用同一套能力。
 
 ---
 
@@ -105,8 +105,8 @@ flowchart TD
 # 交互式 GPUI Studio 漫游
 cargo run --release -p citadel-studio -- --scene meadow
 
-# Vulkan 资源与 Sync2 屏障完整性校验
-.\target\release\citadel-studio.exe --scene meadow --validate-resources
+# 60 帧零回读基准 + Vulkan 资源与 Sync2 屏障完整性校验
+.\target\release\citadel-studio.exe --scene meadow --benchmark 60 --validate-resources
 
 # 导出 3 个标准季节审计机位（summer_hero / autumn_hero / winter_hero）
 .\target\release\citadel-studio.exe --scene meadow --shots target/shots/meadow
@@ -115,11 +115,12 @@ cargo run --release -p citadel-studio -- --scene meadow
 .\target\release\citadel-studio.exe --scene meadow --record-video captures/stylized_meadow_showcase.mp4 --fps 30 --seconds 18
 ```
 
-### 6.2 实测性能数据（RTX 5070 · 1280×720 · 18 s 完整三季录屏）
+### 6.2 实测性能数据（RTX 5070 · 1280×720 · 系统性 RVT 升级后）
 
 | 实测维度 | 结果 |
 | :--- | :--- |
-| **平均帧耗时（GT / RT / RHI）** | **`0.35 ms` / `3.19 ms` / `4.24 ms`（≈ 235 FPS）** |
-| **帧间亮度跳变 (`Avg dLuma`)** | **`0.180 / 255`** |
-| **资源生命周期校验 (`--validate-resources`)** | **`faults: 0`**（`created: 666, live: 0, destroyed: 666, checked_references: 35688`） |
-| **Clippy & Studio 场景发现单测** | `clippy -D warnings` 零警告；`packages::tests` 通过 |
+| **零回读 60 帧基准吞吐 (`--benchmark 60`)** | **`214.0 FPS` (`4.67 ms/f`)**（`GT 0.14 ms / RT 1.20 ms / RHI 0.31 ms`） |
+| **18 s 三季完整录屏平均耗时 & 稳定性** | **GT `0.26 ms` / RT `1.10 ms` / RHI `4.17 ms`** · **`Avg dLuma = 0.167 / 255`** |
+| **RVT 物理池遥测 (`RVT Physical`)** | `Volumes 1 \| Writers 1 \| Resident 256/256 \| Baked 2/f \| Dirty 0 \| Evicted 2` |
+| **资源生命周期校验 (`--validate-resources`)** | **`faults: 0`**（`created: 726, live: 0, destroyed: 726, checked_references: 34141`） |
+| **Clippy & 单元/边界测试** | 全工作区 `clippy -D warnings` 零警告；`rvt::tests`、`module_boundaries`、`packages::tests` 全绿 |

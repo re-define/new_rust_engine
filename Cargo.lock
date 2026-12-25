@@ -4688,6 +4688,7 @@ dependencies = [
  "engine-mover",
  "engine-physics",
  "engine-procgen",
+ "engine-render-core",
  "engine-runtime",
  "engine-uaf",
  "engine-world",

@@ -75,16 +75,35 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
         wn = -wn;
     }
 
-    bool triplanar=SHADING_BIN==SHADING_TERRAIN && (mat_flags&MAT_FLAG_TRIPLANAR_LAYERS)!=0;
-    bool palette=(SHADING_BIN==SHADING_FOLIAGE || SHADING_BIN==SHADING_TOON) && (mat_flags&MAT_FLAG_VERTEX_PALETTE)!=0;
-    bool swatch=MODEL!=SHADING_PBR && (SHADING_BIN==SHADING_PBR || SHADING_BIN==SHADING_TOON)
-        && (mat_flags&MAT_FLAG_UV_LUT)!=0 && mat.tex_slots.y!=0xffffffffu && !is_voxel_brick;
 #ifdef PROBE_FAST_MATERIAL
     static const bool PROBE_FAST = true;
 #else
     static const bool PROBE_FAST = false;
 #endif
-    bool mapped=!triplanar && !palette && !swatch && SHADING_BIN!=SHADING_WATER;
+    bool rvt_cached_terrain = false;
+#ifndef RVT_BAKE_PASS
+    // Case 1 (UE6 O(1) RVT Terrain Cache): terrain writers with `MAT_FLAG_RVT_SAMPLE_SURFACE`
+    // read pre-baked multi-layer surface + decals directly from RVT in 1 lookup instead of 12+ VT samples!
+    if ((mat_flags & (MAT_FLAG_RVT_WRITER | MAT_FLAG_RVT_SAMPLE_SURFACE))
+            == (MAT_FLAG_RVT_WRITER | MAT_FLAG_RVT_SAMPLE_SURFACE)
+        && cam.rvt_table_bda != 0)
+    {
+        RvtSurfaceSample rvt = rvtSampleSurface<!PROBE_FAST>(cam, vf, abs_wp.xz, ddx_wp.xz, ddy_wp.xz, px);
+        if (rvt.valid) {
+            albedo = rvt.albedo;
+            wn = rvt.normal;
+            roughness = rvt.roughness;
+            metallic = rvt.metallic;
+            rvt_cached_terrain = true;
+        }
+    }
+#endif
+
+    bool triplanar = !rvt_cached_terrain && SHADING_BIN==SHADING_TERRAIN && (mat_flags&MAT_FLAG_TRIPLANAR_LAYERS)!=0;
+    bool palette = !rvt_cached_terrain && (SHADING_BIN==SHADING_FOLIAGE || SHADING_BIN==SHADING_TOON) && (mat_flags&MAT_FLAG_VERTEX_PALETTE)!=0;
+    bool swatch = !rvt_cached_terrain && MODEL!=SHADING_PBR && (SHADING_BIN==SHADING_PBR || SHADING_BIN==SHADING_TOON)
+        && (mat_flags&MAT_FLAG_UV_LUT)!=0 && mat.tex_slots.y!=0xffffffffu && !is_voxel_brick;
+    bool mapped = !rvt_cached_terrain && !triplanar && !palette && !swatch && SHADING_BIN!=SHADING_WATER;
     uint requests=MODEL!=SHADING_PBR && mat.program!=0?mat.texture_mask&7u:0;
     if(mapped) {
         requests|=MAP_ALBEDO;
@@ -92,7 +111,9 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
             requests|=MAP_ORM|((is_voxel_brick || PROBE_FAST)?0u:MAP_NORMAL);
     }
     SurfaceMaps tex=sampleSurfaceMaps<PROBE_FAST>(vf,cam,mat,uv,ddx_uv,ddy_uv,px,svt_mip_bias,requests);
-    if(triplanar) {
+    if (rvt_cached_terrain) {
+        // Already populated from O(1) RVT Surface cache above!
+    } else if(triplanar) {
         float macro_n = PROBE_FAST
             ? vnoise2(abs_wp.xz * 0.0042 + float2(3.1, 7.4))
             : fbm2(abs_wp.xz * 0.0042 + float2(3.1, 7.4));
@@ -174,10 +195,23 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
                 : fbm2(abs_wp.xz * 0.055 + float2(4.2, 1.9));
             float patch_w = smoothstep(0.24, 0.76, patch_n) * var_str;
             float3 base_patch = lerp(primary_c, secondary_c, patch_w);
-            float3 col = lerp(base_patch, tip_c, smoothstep(0.45, 0.98, cls_v) * saturate(mat.custom_vec0.w));
+            bool sampled_rvt_grass = false;
+#ifndef RVT_BAKE_PASS
+            // Case 2 (UE6 RVT Grass-to-Terrain Fusion): grass blades sample baked RVT terrain albedo
+            // underneath them (inheriting grass patches, dirt footpaths, mud tracks, & snow seamlessly!)
+            if ((mat_flags & MAT_FLAG_RVT_SAMPLE_SURFACE) != 0u && (mat_flags & MAT_FLAG_RVT_WRITER) == 0u && cam.rvt_table_bda != 0) {
+                RvtSurfaceSample rvt_g = rvtSampleSurface<!PROBE_FAST>(cam, vf, abs_wp.xz, ddx_wp.xz, ddy_wp.xz, px);
+                if (rvt_g.valid) {
+                    base_patch = rvt_g.albedo;
+                    sampled_rvt_grass = true;
+                }
+            }
+#endif
+            float3 tip_eff = sampled_rvt_grass ? lerp(base_patch * 1.24, tip_c, 0.45) : tip_c;
+            float3 col = lerp(base_patch, tip_eff, smoothstep(0.45, 0.98, cls_v) * saturate(mat.custom_vec0.w));
             albedo = col * ao_v;
             float coat_cov = saturate(ws.coat_altitude.z * mat.emissive_and_coat.w);
-            if ((mat_flags & MAT_FLAG_TOP_COAT) != 0u && coat_cov > 0.001) {
+            if (!sampled_rvt_grass && (mat_flags & MAT_FLAG_TOP_COAT) != 0u && coat_cov > 0.001) {
                 float coat_n = vnoise2(abs_wp.xz * 0.14 + float2(abs_wp.y * 0.12, 0.0));
                 float top_coat = smoothstep(0.46, 0.74, wn.y + (coat_n - 0.5) * 0.24)
                     * smoothstep(ws.ground_tint_prop_alt.w, ws.weather_and_globals.y, abs_wp.y)
@@ -276,15 +310,45 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
             }
         }
     }
-    // World-space displacement normal perturbation & recessed cavity tint (e.g. 3D carved snow footprints!)
-    if (!PROBE_FAST && (mat_flags & MAT_FLAG_WORLD_DISPLACEMENT) != 0u) {
+#ifndef RVT_BAKE_PASS
+    // Case 3 (UE6 RVT Mesh-to-Terrain Contact Blending): boulders, ruins, & roots smoothly melt into
+    // the baked terrain RVT color/normal within `surface_blend_height_m` of RVT WorldHeight!
+    if (!PROBE_FAST
+        && (mat_flags & (MAT_FLAG_RVT_SAMPLE_SURFACE | MAT_FLAG_RVT_SAMPLE_HEIGHT))
+            == (MAT_FLAG_RVT_SAMPLE_SURFACE | MAT_FLAG_RVT_SAMPLE_HEIGHT)
+        && (mat_flags & MAT_FLAG_RVT_WRITER) == 0u
+        && cam.rvt_table_bda != 0)
+    {
+        float blend_h;
+        RvtHeightSample rvt_h = rvtSampleHeight<true>(cam, vf, abs_wp.xz, ddx_wp.xz, ddy_wp.xz, px, blend_h);
+        if (rvt_h.valid && blend_h > 0.01) {
+            float above = abs_wp.y - (rvt_h.world_height + rvt_h.disp_delta);
+            if (above < blend_h) {
+                RvtSurfaceSample rvt_s = rvtSampleSurface<true>(cam, vf, abs_wp.xz, ddx_wp.xz, ddy_wp.xz, px);
+                if (rvt_s.valid) {
+                    float h_mask = 1.0 - smoothstep(-0.08, blend_h, above);
+                    float up_mask = smoothstep(-0.20, 0.65, wn.y);
+                    float contact = saturate(h_mask * lerp(0.55, 1.0, up_mask));
+                    albedo = lerp(albedo, rvt_s.albedo, contact * 0.88);
+                    roughness = lerp(roughness, rvt_s.roughness, contact * 0.88);
+                    wn = normalize(lerp(wn, rvt_s.normal, contact * 0.72));
+                }
+            }
+        }
+    }
+
+    // Case 4 (UE6 RVT Paged Height/Displacement Detail): 4-tap finite-difference normals + cavity AO!
+    if (!PROBE_FAST
+        && (mat_flags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
+            == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER)
+        && cam.rvt_table_bda != 0)
+    {
         float disp_depth;
         float disp_ao;
-        applyWorldDisplacementDetail(vf.vt_table_bda, mat, abs_wp.xz, wn, disp_depth, disp_ao);
-        float trench = saturate(-disp_depth / max(mat.displacement.y * 0.48, 0.02));
-        float3 cavity_tint = lerp(float3(1.0), float3(0.66, 0.78, 1.12), trench * 0.85);
-        albedo *= cavity_tint * lerp(0.74, 1.0, disp_ao);
+        rvtApplyHeightDetail(cam, vf, abs_wp.xz, ddx_wp.xz, ddy_wp.xz, px, wn, disp_depth, disp_ao);
+        albedo *= lerp(0.72, 1.0, disp_ao);
     }
+#endif
     s.base = albedo;
     s.rough = roughness;
 

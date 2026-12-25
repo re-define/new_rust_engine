@@ -80,10 +80,12 @@ pub use streaming::{DagTraversalStats, GpuStreamStats, GpuTransferStaging, Stati
 pub use systems::{RenderFrame, RenderSystemGraph};
 pub use viewport::{ViewportId, ViewportState};
 pub use virtual_texture::{
-    GpuVtDescriptor, RuntimeTileProducer, RuntimeTileRequest, RuntimeVirtualTexture, RvtBakeJob,
-    RvtConfig, RvtDirtyRect, RvtPageKey, RvtStats, SvtRuntimeStats, VT_FLAG_BC5, VT_FLAG_HW_SRGB,
-    VT_FLAG_NORMAL_MAP, VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT, VT_FLAG_UV_LUT,
-    VirtualTextureSystem,
+    GpuRvtStamp, GpuRvtVolume, GpuRvtVolumeTable, GpuVtDescriptor, RuntimeTileProducer,
+    RuntimeTileRequest, RuntimeVirtualTexture, RvtBakeJob, RvtConfig, RvtDirtyRect, RvtFramePacket,
+    RvtGpuRuntime, RvtMaterialType, RvtPageKey, RvtPreloadRequest, RvtScheduledBake,
+    RvtScratchTargets, RvtStampKind, RvtStats, RvtVolumeDesc, RvtVolumeId, RvtWorld,
+    RvtWriterDraw, SvtRuntimeStats, VT_FLAG_BC5, VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP,
+    VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT, VT_FLAG_UV_LUT, VirtualTextureSystem,
 };
 
 #[cfg(test)]

@@ -209,6 +209,10 @@ pub struct GpuStreamStats {
     /// GPU-Native Zero-Flattening Nanite Assemblies telemetry (`AssemblyTransforms` SSBO)
     pub assembly_instances_active: u32,
     pub assembly_parts_shared: u32,
+    /// Systematic Runtime Virtual Texture (RVT) telemetry (`RvtGpuRuntime`)
+    pub rvt_volumes: u32,
+    pub rvt_writers: u32,
+    pub rvt_stats: crate::virtual_texture::RvtStats,
 }
 
 /// Render-thread owner of the 64 MiB DMA `StagingRingBuffer` and unified GPU streaming stats.

@@ -169,6 +169,9 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.pooled_materials = gpu_scene.pooled_material_count() as u32;
     st.pooled_programs = gpu_scene.pooled_program_count() as u32;
     st.virtual_textures_registered = gpu_scene.vt.len() as u32;
+    st.rvt_volumes = gpu_scene.rvt.volume_count();
+    st.rvt_writers = gpu_scene.rvt.writers().len() as u32;
+    st.rvt_stats = gpu_scene.rvt.aggregate_stats();
     let gs = gpu_scene.geom_streaming.stats;
     st.geom_root_pages_resident = gs.root_pages_resident;
     st.geom_root_pages_capacity = gs.root_pages_capacity;

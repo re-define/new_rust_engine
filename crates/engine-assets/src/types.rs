@@ -411,8 +411,14 @@ impl MaterialFlags {
     pub const COVERAGE_PAIR: Self = Self(1 << 5);
     /// The uploaded parameter is a pre-evaluated base-color multiplier.
     pub const BASE_SCALE: Self = Self(1 << 6);
-    /// World-space XZ height displacement map bound in `detail_tex_a` (`parameter = [origin_x, origin_z, inv_size_x, inv_size_z]`, amplitude in `max_local_displacement`).
-    pub const WORLD_DISPLACEMENT: Self = Self(1 << 7);
+    /// Sample world-space Runtime Virtual Texture (RVT) Surface stack (BaseColor + Normal + Roughness)
+    /// for O(1) terrain shading, grass-to-terrain fusion, or mesh-to-terrain contact blending.
+    pub const RVT_SAMPLE_SURFACE: Self = Self(1 << 7);
+    /// Sample world-space Runtime Virtual Texture (RVT) Height/Displacement stack (WorldHeight + CarvedDelta + CavityAO)
+    /// for paged GPU vertex displacement, 4-tap finite-difference normals, and height-based contact blending.
+    pub const RVT_SAMPLE_HEIGHT: Self = Self(1 << 8);
+    /// Entity mesh renders top-down orthographically INTO active RVT physical tiles during `RvtBake`.
+    pub const RVT_WRITER: Self = Self(1 << 9);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {

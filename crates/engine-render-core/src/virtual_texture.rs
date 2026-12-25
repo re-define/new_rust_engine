@@ -11,6 +11,7 @@ mod encoding;
 mod pool;
 mod reads;
 pub mod rvt;
+pub mod rvt_gpu;
 mod upload;
 
 pub use encoding::{
@@ -20,7 +21,12 @@ pub use encoding::{
 };
 pub use pool::{RuntimeTileProducer, RuntimeTileRequest, TileFeedback};
 pub use reads::TileIoStats;
-pub use rvt::{RuntimeVirtualTexture, RvtBakeJob, RvtConfig, RvtDirtyRect, RvtPageKey, RvtStats};
+pub use rvt::{
+    GpuRvtStamp, GpuRvtVolume, GpuRvtVolumeTable, RuntimeVirtualTexture, RvtBakeJob, RvtConfig,
+    RvtDirtyRect, RvtFramePacket, RvtMaterialType, RvtPageKey, RvtPreloadRequest, RvtStampKind,
+    RvtStats, RvtVolumeDesc, RvtVolumeId, RvtWorld,
+};
+pub use rvt_gpu::{RvtGpuRuntime, RvtScheduledBake, RvtScratchTargets, RvtWriterDraw};
 
 use encoding::{FADE_SHIFT, TILE_GRACE, advance_refinement};
 #[cfg(test)]
@@ -31,7 +37,6 @@ use pool::{
 };
 use reads::TileReads;
 
-use crate::layout::svt::SLOT_BITS;
 use crate::paging::PageBudgets;
 use anyhow::Result;
 use engine_assets::{
@@ -86,7 +91,8 @@ pub struct VirtualTextureSystem {
 }
 
 impl VirtualTextureSystem {
-    pub const MAX_VIRTUAL_TEXTURES: usize = 1 << SLOT_BITS;
+    /// Reserve top `RVT_MAX_VOLUMES` VT slots for unified RVT GPU feedback routing.
+    pub const MAX_VIRTUAL_TEXTURES: usize = crate::layout::rvt::FEEDBACK_SLOT_BASE as usize;
     pub const SVT_PAGE_TABLE_CAPACITY: usize = 65_536;
 
     pub fn new(

@@ -17,7 +17,7 @@
 3. **双后端硬件光追场景（`RayScene`）**：依据设备能力自动分派 NVIDIA CLAS（含资产级 `SharedWindAsset` 模板共享）或跨厂商标准 KHR `KhrBlasPool`（静态 `PREFER_FAST_TRACE` + 动态 `ALLOW_UPDATE` 原地 Refit），并支持近/远场 `FarFieldTlas` 平滑衔接。
 4. **四阶段后端无关 RDG 编译器（`GpuSystemGraph`）**：**零 `engine-rhi-vulkan`/`ash` 导入**（由 CI `rdg_core_has_zero_vulkan_imports` 强制守护），全自动执行全覆盖感知死 Pass 裁剪与 `GpuCommand::Deferred` 延迟录制、支持 Compute RayQuery 与 `RdgQueue::Transfer` 的单调多波次三队列 Fork/Join 调度、`(Mip, ArrayLayer, Aspect)` 图像子资源 + 字节区间缓冲追踪、持久池化 + 16 帧 GC `PlacedResourceCache` 图像与缓冲双瞬态堆别名、序言屏障提升与共享附件消除的 `MergeRenderPasses`、Worker 并行二级命令缓冲录制（`ParallelSecondary`）以及 `--rdg-clobber` NaN 投毒 / `--rdg-extend-lifetimes` / 2D 甘特图诊断。
 5. **`.ndag` 虚拟几何流送（`GeometryStreamingSystem`）**：管理按需增长的 64 KiB 根页池与 256 MiB（2048×128 KiB）流送页池，结合投影误差领先预取、GPU Feedback 优先级驱动、父依赖引用计数保护与 `FixupChunk` 同批原子安装实现零撕裂 LOD 切换。
-6. **SVT + RVT 虚拟纹理引擎（`VirtualTextureSystem` & `RuntimeVirtualTexture`）**：驱动 3 组 $28\times 28$ 物理瓦片图集池（BC7_sRGB / BC5 / BC7_Unorm，每瓦片 $136\times 136$）、65,536 项无冲突线性页表、8 步精细化淡入（`advance_refinement`）以及世界空间脏区多 Mip 失效与祖先回退。
+6. **SVT + 系统性 RVT 虚拟纹理引擎（`VirtualTextureSystem`、`RvtWorld` & `RvtGpuRuntime`）**：SVT 驱动 3 组 $28\times 28$ 物理瓦片图集池（BC7_sRGB / BC5 / BC7_Unorm，每瓦片 $136\times 136$）、65,536 项无冲突线性页表与 8 步精细化淡入（`advance_refinement`）；系统性 RVT 完整对标 UE6（[`docs/rvt.md`](../rvt.md)），包含 `RvtWorld` ECS 资源、按需懒分配 3 层物理图集（非 RVT 场景 0 字节开销）、复用 `svt_feedback_buf` 的 `[2044..2047]` 统一反馈通道、`DirtyPagesKeptMapped` 8 帧原地重烘与防饥饿 `dirty_frame` 轮转老化、子先于父 `(frame << 4) + mip` LRU 淘汰、`RequestPreload` 预热以及 `RvtWriterDraw` 自动采集。
 7. **光学查找表与物理曝光**：构建期烘焙 $1024\times 1024$ 时空蓝噪声（STBN），启动期烘焙 $128\times 128$ Split-Sum GGX BRDF LUT 与 $64\times 64$ Heitz 2016 LTC LUT，提供统一 $\text{EV}_{100}$ 物理相机曝光模型。
 8. **面向全部 `render-*` 的去中心化托管契约**：通过 `GpuSceneCache::clusters_active()`、`RenderContext::read_exposure()`、`PipelineRegistry`、`FeatureStorage`、`RenderBlackboard` 与 `RenderRequests` 能力协商，确保所有特性包零互依赖且无需直连 Vulkan。
 
@@ -42,7 +42,7 @@
 | [`src/ray_scene.rs`](../../crates/engine-render-core/src/ray_scene.rs) + [`ray_scene/{khr_blas,skinned,static_emit,surfaces,wind,tests}.rs`](../../crates/engine-render-core/src/ray_scene/khr_blas.rs) | `RayScene` 双后端光追分派、`KhrBlasPool`、`FarFieldTlas`、`SharedWindAsset` 共享风动模板、关节刚体分片与蒙皮批处理、并行静态页 TLAS 发射 |
 | [`src/rdg.rs`](../../crates/engine-render-core/src/rdg.rs) + [`rdg/{plan,batches,transient,lower,validation,capture,tests}.rs`](../../crates/engine-render-core/src/rdg/plan.rs) + [`rdg/lower/{images,buffers,finalize}.rs`](../../crates/engine-render-core/src/rdg/lower/images.rs) | 零 Vulkan 耦合 `GpuSystemGraph`、`RdgDebugConfig`、`GpuCommand::Deferred`、`(Mip, Layer, Aspect)` 子资源与字节范围追踪、单调多波次三队列调度（Graphics / AsyncCompute+RayQuery / Transfer）、`PlacedResourceCache` & `RdgGanttBar`、序言屏障提升 `MergeRenderPasses`、三维向量时钟验证器 |
 | [`src/geometry_streaming.rs`](../../crates/engine-render-core/src/geometry_streaming.rs) + [`geometry_streaming/{requests,io,fixups,install,tests}.rs`](../../crates/engine-render-core/src/geometry_streaming/fixups.rs) | `GeometryStreamingSystem`、投影误差领先预取 `ViewHints`、CRC32 异步 I/O、`PageFlags` / `PageWrites` / `FixupChunk` 原子切页安装 |
-| [`src/virtual_texture.rs`](../../crates/engine-render-core/src/virtual_texture.rs) + [`virtual_texture/{encoding,pool,reads,upload,rvt,tests}.rs`](../../crates/engine-render-core/src/virtual_texture/rvt.rs) | `VirtualTextureSystem`、3 物理瓦片池、`advance_refinement` 精细化淡入、`TileReads` 合并范围读取、`RuntimeVirtualTexture` 脏区失效与页表祖先回退 |
+| [`src/virtual_texture.rs`](../../crates/engine-render-core/src/virtual_texture.rs) + [`virtual_texture/{encoding,pool,reads,upload,rvt,rvt_gpu,tests}.rs`](../../crates/engine-render-core/src/virtual_texture/rvt_gpu.rs) | `VirtualTextureSystem`、3 物理瓦片池、`advance_refinement`、`TileReads`；系统性 RVT：`RvtWorld`、`RuntimeVirtualTexture`、`RvtGpuRuntime`（懒分配物理池、`136×136` 暂存 MRT、统一反馈路由、`RvtWriterDraw` 采集与资源声明） |
 
 ---
 
@@ -73,7 +73,8 @@ $$
 
 | GPU 结构体 | 精确字节数 | 用途与关键对齐设计 |
 | :--- | :---: | :--- |
-| `GpuCamera` | **848 B** | 相机矩阵、Reverse-Z 视锥平面、LWC 原点残差、`cache_anchor`（4 m 格）、全子系统 BDA 句柄 |
+| `GpuCamera` | **864 B** | 相机矩阵、Reverse-Z 视锥平面、LWC 原点残差、`cache_anchor`（4 m 格）、`rvt_table_bda`、全子系统 BDA 句柄 |
+| `GpuRvtVolumeTable` / `GpuRvtVolume` / `GpuRvtStamp` | **400 / 96 / 64 B** | 4 体积系统性 RVT GPU 描述表、单体积物理图集槽与页表 BDA、4 类世界空间印章（足迹/贴花/车辙/雕刻） |
 | `GpuMaterial` | **208 B** | PBR + Clearcoat + Medium + Subsurface + CoverageProxy + Bindless/SVT 槽位与材质字节码指针 |
 | `GpuVisFrameDesc` | **200 B** | VisBuffer64、材质分箱列表、SVT 反馈、软/硬光栅工作队列与最近深度金字塔统一 BDA 描述表 |
 | `GpuVsmFrame` | **192 B** | 5 级相机中心 VSM Clipmap 变换矩阵与预算限流描述符 |
@@ -264,7 +265,7 @@ $$
 $$
 t_x \in \bigl[\operatorname{clamp}(\lfloor u_0 D_m \rfloor, 0, D_m - 1),\; \operatorname{clamp}(\lfloor u_1 D_m \rfloor, 0, D_m - 1)\bigr]
 $$
-并按“脏重烘优先 → 粗 Mip 优先 → 反馈权重降序”在 `max_bakes_per_frame` 限额内调度重烘。页表更新由粗到细递推，未常驻精细瓦片在 $O(1)$ 单次查表中自动回退到最近常驻祖先：
+并按“脏重烘优先 → `dirty_frame` 最久优先（防饥饿轮转老化）→ 粗 Mip 优先 → 反馈权重降序”在 `max_bakes_per_frame`（脏页积压时触发 $2\times$ 突发上限 32）限额内调度 GPU 烘焙；活跃脏页在 8 帧 `RVT_DIRTY_PAGES_KEPT_MAPPED_FRAMES` 窗口内保持页表映射原地重烘，冷门脏页直接回收槽位。完整 GPU 烘焙流水线与 4 类着色器消费详见 [系统性 RVT 技术手册](../rvt.md)。页表更新由粗到细递推，未常驻精细瓦片在 $O(1)$ 单次查表中自动回退到最近常驻祖先：
 $$
 \text{PT}[m, t_x, t_y] = \begin{cases}
 \operatorname{pack}(p_x, p_y, m), & (m, t_x, t_y) \in \text{Resident} \\

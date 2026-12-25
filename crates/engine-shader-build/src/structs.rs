@@ -179,11 +179,11 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::same("row2", T::Float4),
         ],
     },
-    // 5. 848-byte per-frame camera & scene table uniform header
+    // 5. 864-byte per-frame camera & scene table uniform header
     StructSpec {
         slang_name: "GpuCamera",
         rust_path: "crate::GpuCamera",
-        expected_size: 848,
+        expected_size: 864,
         fields: &[
             F::same("view", T::Float4x4),
             F::same("proj", T::Float4x4),
@@ -239,6 +239,8 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::mapped("previousEye", "previous_eye", T::Float4),
             F::mapped("previousJitter", "previous_jitter", T::Float2),
             F::mapped("atmosphere", "atmosphere_bda", T::U64),
+            F::same("rvt_table_bda", T::U64),
+            F::same("rvt_pad", T::U64),
         ],
     },
     // 6. 96-byte atmosphere & cloud frame descriptor (`AtmosphereFrame` in Rust)
@@ -569,6 +571,56 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::same("flags", T::U32),
         ],
     },
+    // 22. 64-byte dynamic RVT stamp/decal overlay record
+    StructSpec {
+        slang_name: "GpuRvtStamp",
+        rust_path: "crate::GpuRvtStamp",
+        expected_size: 64,
+        fields: &[
+            F::same("center_extents", T::Float4),
+            F::same("dir_strength", T::Float4),
+            F::same("color_rough", T::Float4),
+            F::same("meta", T::Float4),
+        ],
+    },
+    // 23. 96-byte Runtime Virtual Texture volume descriptor
+    StructSpec {
+        slang_name: "GpuRvtVolume",
+        rust_path: "crate::GpuRvtVolume",
+        expected_size: 96,
+        fields: &[
+            F::same("world_bounds", T::Float4),
+            F::same("dims_and_id", T::Uint4),
+            F::same("atlas_slots_flags", T::Uint4),
+            F::same("height_and_blend", T::Float4),
+            F::same("page_table_bda", T::U64),
+            F::same("stamps_bda", T::U64),
+            F::same("reserved0", T::U64),
+            F::same("reserved1", T::U64),
+        ],
+    },
+    // 24. 400-byte per-frame table of active RVT volumes (`cam.rvt_table_bda`)
+    StructSpec {
+        slang_name: "GpuRvtVolumeTable",
+        rust_path: "crate::GpuRvtVolumeTable",
+        expected_size: 400,
+        fields: &[
+            F::same("volume_count", T::U32),
+            F::same("active_surface_vol", T::U32),
+            F::same("active_height_vol", T::U32),
+            F::same("pad0", T::U32),
+            F::same(
+                "volumes",
+                T::Array {
+                    elem: "GpuRvtVolume",
+                    count_expr: "RVT_MAX_VOLUMES",
+                    count_val: crate::layout::rvt::MAX_VOLUMES as usize,
+                    elem_size: 96,
+                    elem_align: 8,
+                },
+            ),
+        ],
+    },
 ];
 
 /// Generate `engine_structs.slang` and `engine_struct_checks.rs` into `out_dir`.
@@ -658,7 +710,7 @@ mod tests {
     #[test]
     fn shared_struct_schema_is_packed_and_generates_both_slang_and_rust_checks() {
         let (slang, checks) = render_shared_structs();
-        assert_eq!(SHARED_STRUCTS.len(), 21);
+        assert_eq!(SHARED_STRUCTS.len(), 25);
         assert!(slang.contains("struct GpuCamera {"));
         assert!(slang.contains("struct GpuDrawInstance {"));
         assert!(slang.contains("struct GpuVisFrameDesc {"));

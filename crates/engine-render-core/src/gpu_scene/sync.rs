@@ -666,6 +666,48 @@ impl GpuSceneCache {
         self.max_scene_bvh_depth = max_bvh_depth.max(1);
         self.dirty_patch_count = dirty_patches.len() as u32;
 
+        // Collect traditional indexed RVT writer draws ONLY when the scene has active RVT volumes.
+        if !snapshot.scene.rvt.is_empty() {
+            let mut writers = Vec::new();
+            let dyn_end = (self.active_dyn_span as usize).min(cache.previous.len());
+            let st_start = (self.active_static_low as usize).min(cache.previous.len());
+            for (slot_idx, inst) in cache.previous[..dyn_end]
+                .iter()
+                .enumerate()
+                .chain(
+                    cache.previous[st_start..]
+                        .iter()
+                        .enumerate()
+                        .map(|(off, i)| (st_start + off, i)),
+                )
+            {
+                let bs = inst.bounds_sphere;
+                if bs[3] < 0.0 || !self.surfaces.is_rvt_writer(inst.material_idx) {
+                    continue;
+                }
+                if let Some(&(index_buffer, index_type, index_count)) = self
+                    .mesh_index_info
+                    .get(inst.mesh_idx as usize)
+                    .and_then(|o| o.as_ref())
+                {
+                    writers.push(crate::RvtWriterDraw {
+                        instance_slot: slot_idx as u32,
+                        index_buffer,
+                        index_type,
+                        index_count,
+                        world_center_xz: [
+                            scene_origin.x + f64::from(bs[0]),
+                            scene_origin.z + f64::from(bs[2]),
+                        ],
+                        world_radius: bs[3],
+                    });
+                }
+            }
+            self.rvt.set_writers(writers);
+        } else if !self.rvt.writers().is_empty() {
+            self.rvt.set_writers(Vec::new());
+        }
+
         // Culling atomically increments per-batch instance counts from zero.
         let init_indirect = &mut cache.indirect;
         init_indirect.extend(self.draw_batches.iter().map(|b| DrawIndexedIndirectCmd {

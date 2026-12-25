@@ -7,7 +7,7 @@
 - **高纬度峡湾自然与聚落资产规模**：由 Blender 离线管线生成 11 个 GLB 原型库（`terrain` / `peaks` / `geology` / `forest` / `water` / `town` / `market` / `harbor` / `props` / `kelpie` / `villagers`），包含 **76 个唯一模型（188,706 个唯一三角形）**，经 8 组递归装配体展开为 **2,210 个场景实例（464 万源三角形）**、**34 盏局部火盆/炉灶光源**，分布于 **21 个 $48\text{ m} \times 48\text{ m}$ 空间分区单元**。
 - **1,393 株 12 骨层次化风动与体素植被**：全场景针叶松林与灌木统一通过包围盒绑定 12 骨层次化蒙皮，共享 32 组空间去同步骨骼风场变体与双帧骨骼速度（零 WPO），并在远景无缝切换至 SGGX 体素植被回退。
 - **双骨架 65 名 UAF 角色并行演进**：同一场景同时运行两种完全独立的骨架与动作库——1 名骑乘战马的 26 骨主角 **`KelpieRider`**（根据坐标自动在林间疾驰与港镇小跑间切换）以及 64 名 13 骨 **`NordicVillager` / `NordicMerchant`** 村民与商贩。
-- **4 层三平面山地材质、高程积雪与峡湾水体**：通过 `GpuWorldSurfaceParams` 配置三平面玄武岩峭壁、苔藓松针地表、18–36 m 高程积雪与海岸微湿反光，配合低角度北欧午后黄金阳光与峡湾谷雾渲染神光效果。
+- **4 层三平面山地材质、系统性 RVT 缓存与林间马道车辙**：通过 `GpuWorldSurfaceParams` 配置三平面玄武岩峭壁、苔藓松针地表、18–36 m 高程积雪与海岸微湿反光，并接入 UE6 风格 **系统性 RVT（`KovirFjordRvt`：`512 m × 512 m` · `8192²` · `6.25 cm/texel`）**，将 48 块 `KovirTerrain` 地块（`RVT_WRITER | RVT_SAMPLE_SURFACE | RVT_SAMPLE_HEIGHT`）缓存为 O(1) 查表并在凯尔皮骑行林间马道（`doc.rides`）上以零 Overdraw `GpuRvtStamp::track_groove` 烘焙泥泞车辙与路肩（详见 [系统性 RVT 手册](../rvt.md)）。
 
 ---
 
@@ -17,8 +17,8 @@
 | :--- | :--- | :--- |
 | [Cargo.toml](../../scenes/kovir/Cargo.toml) | crate 清单 (`scene-kovir`) | 仅依赖 `engine-runtime`、`engine-world`、`engine-assets`、`engine-mover`、`engine-physics`、`engine-uaf` 等公共接口 |
 | [scene.json](../../scenes/kovir/scene.json) | 场景清单 (`version: 1`, `builder: "kovir"`, `npcs: 64`) | 定义 48 m 分区流式半径、3 级 HLOD 代理配置、高空地平线扩展与 12 关键帧 90 s 五幕巡游相机轨道 |
-| [src/lib.rs](../../scenes/kovir/src/lib.rs) | `register`、`build`、`Manifest`、`Pose`、`Lamp`、`expand`、`Inventory` | 解析 `assets/kovir/kovir.json`，执行 Blender Z-Up $\to$ Y-Up 变换、递归装配展开、光源缩放与 48 m 单元格分桶 |
-| [src/library.rs](../../scenes/kovir/src/library.rs) | `load`、`Source`、`Surface`、`TerrainLayers`、`Model`、`Part` | 导入 11 个 GLB 库，装配 4 层三平面 `TERRAIN` 材质、`TOP_COAT` 积雪、`WATER` 波浪与浪花、12 骨风动植被蒙皮及 `CLUSTER_LOD` / `TRADITIONAL_MESH` 分流 |
+| [src/lib.rs](../../scenes/kovir/src/lib.rs) | `register`、`build`、`Manifest`、`Pose`、`Lamp`、`expand`、`Inventory` | 解析 `assets/kovir/kovir.json`，执行 Blender Z-Up $\to$ Y-Up 变换、递归装配展开、光源缩放与分区装桶，并注册 `KovirFjordRvt` 系统性 RVT 体积与沿 `doc.rides` 的 `TrackGroove` 林间马道车辙 |
+| [src/library.rs](../../scenes/kovir/src/library.rs) | `load`、`Source`、`Surface`、`TerrainLayers`、`Model`、`Part` | 导入 11 个 GLB 库，装配 4 层三平面 `TERRAIN` 材质（含 `RVT_WRITER | RVT_SAMPLE_SURFACE | RVT_SAMPLE_HEIGHT`）、`TOP_COAT` 积雪、`WATER` 波浪与浪花、12 骨风动植被蒙皮及 `CLUSTER_LOD` / `TRADITIONAL_MESH` 分流 |
 | [src/actors.rs](../../scenes/kovir/src/actors.rs) | `install`、`HorseRide`、`MarketWalker`、`static_strip`、`spawn_skinned_actor` | 生成 1 名 26 骨 `KelpieRider` + 64 名 13 骨村民/商贩、绑定双独立 `MotionBank` 并铺设马道、广场与双码头静态碰撞甲板 |
 | [src/sky.rs](../../scenes/kovir/src/sky.rs) | `install`、`sample`、`KovirSky` | 写入 4 层山地/积雪/微湿 `GpuWorldSurfaceParams`、配置峡湾谷雾与云层参数、注册高纬度暖金太阳/冷月切换系统与 5 组审计机位 |
 | [blender/build.py](../../scenes/kovir/blender/build.py) | Blender 5.3.1 离线生成脚本 | 调度 `surfaces` / `nature` / `architecture` / `characters` / `world` / `geometry` / `catalog` 导出全部 GLB、贴图与 `kovir.json` |
@@ -156,12 +156,12 @@ cargo run --release -p citadel-studio -- --scene scenes/kovir
 cargo run --release -p citadel-studio -- --scene scenes/kovir --record-video target/kovir_tour.mp4 --fps 60 --seconds 20
 ```
 
-### 6.2 实测基准数据（RTX 5070 · 1280×720 · `--validate-resources`）
+### 6.2 实测基准数据（RTX 5070 · 1280×720 · `--benchmark 60 --validate-resources`）
 
 | 指标维度 | 实测数值 |
 | :--- | :--- |
-| **场景几何规模** | 76 模型 · 188,706 唯一三角 · 2,210 实例（4.64M 源三角） |
-| **灯光、分区与动态实体** | 34 局部灯 · 21 分区单元（48 m/cell）· 65 名 UAF 角色（1 骑手 + 64 村民/商贩）· 1,393 株 12 骨风动植被 |
-| **平均帧率 / 平均帧时** | **126.5 FPS / 7.90 ms** |
-| **Vulkan Sync2 屏障折叠** | `345 -> 181`（折叠 164 次屏障，折叠率 **47.5%**） |
-| **资源与屏障合法性 (`--validate-resources`)** | **`faults: 0`** |
+| **场景几何规模** | 76 模型 · 188,706 唯一三角 · 2,218 实例（4.65M 源三角） |
+| **灯光、动态实体与风动植被** | 34 局部灯 · 65 名 UAF 角色（1 骑手 + 64 村民/商贩）· 1,455 株 12 骨风动植被 |
+| **平均帧率 / 平均帧时** | **167.7 FPS / 5.96 ms**（`GT 0.40 ms \| RT 1.62 ms \| RHI submit 0.38 ms`） |
+| **系统性 RVT 物理缓存 (`RVT Physical`)** | `Volumes 1 \| Writers 48 \| Resident 256/256 \| Baked 16/f \| Dirty 96 \| Invalidations 691`（`TexturePool = 117.15 MiB`） |
+| **资源与屏障合法性 (`--validate-resources`)** | **`faults: 0`**（`created: 2159, live: 0, destroyed: 2159, checked_references: 85944`） |

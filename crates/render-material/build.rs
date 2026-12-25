@@ -17,6 +17,23 @@ fn main() {
         ShaderTarget::cs_entry("material_resolve_water", "material_resolve", "cs_water"),
         ShaderTarget::cs_entry("material_resolve_emitter", "material_resolve", "cs_emitter"),
         ShaderTarget::cs_entry("material_resolve_terrain", "material_resolve", "cs_terrain"),
+        ShaderTarget::raster(
+            "RVT_BAKE_VERT",
+            "rvt_bake",
+            "vs_rvt_bake",
+            "vertex",
+            "rvt_bake.vert",
+            &[],
+        ),
+        ShaderTarget::raster(
+            "RVT_BAKE_FRAG",
+            "rvt_bake",
+            "fs_rvt_bake",
+            "fragment",
+            "rvt_bake.frag",
+            &[],
+        ),
+        ShaderTarget::cs_entry("rvt_finalize", "rvt_bake", "cs_rvt_finalize"),
     ];
     compile_crate_shaders(&targets);
 }

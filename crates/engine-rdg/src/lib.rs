@@ -105,7 +105,9 @@ impl RdgUsage {
                 if is_async {
                     StageFlags::COMPUTE_SHADER
                 } else {
-                    StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER
+                    StageFlags::VERTEX_SHADER
+                        | StageFlags::FRAGMENT_SHADER
+                        | StageFlags::COMPUTE_SHADER
                 },
                 AccessFlags::SHADER_SAMPLED_READ,
             ),
@@ -750,6 +752,7 @@ pub struct GpuSystemGraph {
     group_ordinals: HashMap<&'static str, usize>,
     capture: Option<capture::Capture>,
     images: Vec<ImageStateTrack>,
+    image_lookup: HashMap<ImageHandle, RdgImageId>,
     buffers: Vec<BufferStateTrack>,
     buffer_lookup: HashMap<BufferHandle, RdgBufferId>,
     passes: Vec<GpuSystem>,
@@ -780,6 +783,7 @@ impl GpuSystemGraph {
             group_ordinals: HashMap::new(),
             capture: None,
             images: Vec::new(),
+            image_lookup: HashMap::new(),
             buffers: Vec::new(),
             buffer_lookup: HashMap::new(),
             passes: Vec::new(),
@@ -882,6 +886,20 @@ impl GpuSystemGraph {
         self.register_image_with_alias(res, initial_layout, None)
     }
 
+    /// Register (or look up existing) persistent `ImageHandle` as a deduplicated RDG resource
+    /// so multiple passes (e.g. RVT tile baking + vertex/fragment sampling) share one `RdgImageId`
+    /// and automatic Sync2 layout/memory barriers.
+    pub fn track_image(
+        &mut self,
+        res: RenderImageResource,
+        initial_layout: ImageLayout,
+    ) -> RdgImageId {
+        if let Some(&id) = self.image_lookup.get(&res.image) {
+            return id;
+        }
+        self.register_image_with_alias(res, initial_layout, None)
+    }
+
     /// Register a transient image backed by a shared `TransientMemoryHeap`.
     /// The RDG compiler validates zero byte-range lifetime overlap and inserts exact aliasing barriers.
     pub fn register_aliased_image(
@@ -934,6 +952,7 @@ impl GpuSystemGraph {
             alias,
             label: None,
         });
+        self.image_lookup.insert(res.image, id);
         id
     }
 
@@ -1043,7 +1062,15 @@ impl GpuSystemGraph {
     /// Mark an external image output AND declare its required final layout/usage at frame end.
     pub fn mark_external_output_with_usage(&mut self, id: RdgImageId, final_usage: RdgUsage) {
         self.external_outputs.insert(id);
-        self.external_final_usages.push((id, final_usage));
+        if let Some(entry) = self
+            .external_final_usages
+            .iter_mut()
+            .find(|(existing, _)| *existing == id)
+        {
+            entry.1 = final_usage;
+        } else {
+            self.external_final_usages.push((id, final_usage));
+        }
     }
 
     /// Mark a GPU buffer as a graph output so Dead-Pass Culling preserves its producer chain.

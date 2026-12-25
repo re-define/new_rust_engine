@@ -6,7 +6,8 @@
 
 1. **每像素材质分桶与紧凑重排（Per-Pixel Shading Binning）**：扫描 `vis64_buf`，在 $8\times 8$ 莫顿（Morton Z-Order）瓦片内将每个可见像素分类至 **7 个专用材质分桶**，并生成每像素仅占 `0.5 B` 的 4-bit `shading_mask_buf`，随后经前缀和与波前标量化散射将像素坐标紧凑打包至 `mat_pixel_list_buf`，保证下游每个材质计算分派均以 **100% SIMD 满载波前**运行同质着色器代码。
 2. **解析重心坐标、屏幕空间偏导数与 SVT 虚拟纹理反馈**：针对三角形（传统索引与 DAG Meshlet）解析计算透视校正重心坐标及其精确屏幕偏导数 $\partial \mathbf{u}/\partial x, \partial \mathbf{u}/\partial y$（并叠加超分梯度缩放系数 `gradient_scale`），直接驱动 8× 各向异性压缩流式虚拟纹理（SVT `SampleGrad`）、解析切线空间法线扰动与 Toksvig/几何曲率高光抗锯齿；针对体素砖按 `ReverseBrickBits` 秩解包 `GpuVoxelCell`（含烘焙材质直通路径与 SGGX 法线分布）。
-3. **精简 16 B/px 延迟 GBuffer、双帧运动矢量与有界材质图求值**：执行受控 SSA 材质字节码解释器、6 层三平面地形混合、6 倍频海浪水面、植被调色板与方向性覆盖率滤波，输出精简 `GBuf_Albedo`（8 B）、`GBuf_Normal`（8 B）、去抖动 `motion_vectors`（8 B）、辅助 `surface_buf`（4 B）及 SVT 缺页反馈哈希表 `svt_feedback_buf`。
+3. **精简 16 B/px 延迟 GBuffer、双帧运动矢量与有界材质图求值**：执行受控 SSA 材质字节码解释器、6 层三平面地形混合、6 倍频海浪水面、植被调色板与方向性覆盖率滤波，输出精简 `GBuf_Albedo`（8 B）、`GBuf_Normal`（8 B）、去抖动 `motion_vectors`（8 B）、辅助 `surface_buf`（4 B）及统一 SVT/RVT 缺页反馈哈希表 `svt_feedback_buf`。
+4. **系统性 RVT GPU 瓦片烘焙器（`RvtBakeStage`）**：零开销按需激活（无待烘瓦片时 `is_enabled() == false`），于 `InstancePatches` 之后、`HardwareRaster` 与 `RecoveryHardwareRaster` 之前执行两阶段烘焙——`RvtRasterTile_{i}` 将 `MAT_FLAG_RVT_WRITER` 网格顶视 Reverse-Z 光栅至 `136×136` 暂存 MRT（直接调用共享 `evaluateSurface()`），随后 `RvtFinalizeTile_{i}` 叠合 4 类 `GpuRvtStamp` 世界印章并写入持久 RVT 物理图集（详见 [系统性 RVT 技术手册](../rvt.md)）。
 
 > **架构设计边界**：`render-material` 通过 `MaterialPassRegistry` 与开放式 `MaterialBinId` 实现可扩展分桶注册；在 CI 规则（`module_boundaries.rs`）强制约束下**零依赖** `engine-rhi-vulkan` / `ash` 及任何兄弟 `render-*` crate。
 
@@ -19,9 +20,10 @@
 | 文件路径 | 职责与核心符号 |
 | :--- | :--- |
 | [`crates/render-material/Cargo.toml`](../../crates/render-material/Cargo.toml) | 生产依赖 `anyhow`、`bytemuck`、`engine-assets`（引入 `ShadingModel` 枚举）、`engine-render-core`、`engine-rhi`；构建依赖 `engine-shader-build`。 |
-| [`crates/render-material/build.rs`](../../crates/render-material/build.rs) | 编译 11 个 Compute 着色器入口：分桶计数（常规 + `cs_audit` 审计）、偏移预留、像素散射，以及 7 个特化材质解析入口（`cs_pbr`、`cs_pbr_extended`、`cs_toon`、`cs_foliage`、`cs_water`、`cs_emitter`、`cs_terrain`）。 |
-| [`crates/render-material/src/lib.rs`](../../crates/render-material/src/lib.rs) | 定义 4 个 `#[repr(C)]` Push Constant ABI、`MaterialBinId`、`MaterialBinDesc`、`MaterialPassRegistry::builtin()`、`MaterialStage` 及公开注册接口 [`add_material_systems`](../../crates/render-material/src/lib.rs#L159-L161) / [`add_material_systems_with`](../../crates/render-material/src/lib.rs#L163-L202)；通过黑板私有缓存 `VisibilityInputs([RdgBufferId; 12])` 避免在 8 个着色阶段重复追踪相同缓冲。 |
-| [`crates/render-material/src/pipelines.rs`](../../crates/render-material/src/pipelines.rs) | 定义 `MaterialPipelines`（11 个 Compute 管线句柄），由 `FeatureStorage::get_or_init` 借助 `WorkerPool` 一次性并行编译。 |
+| [`crates/render-material/build.rs`](../../crates/render-material/build.rs) | 编译 12 个 Compute 着色器入口（含 `rvt_finalize`）+ 2 个 RVT 光栅着色器入口（`vs_rvt_bake` / `fs_rvt_bake`）：分桶计数（常规 + `cs_audit` 审计）、偏移预留、像素散射、7 个特化材质解析入口以及 RVT 瓦片烘焙器。 |
+| [`crates/render-material/src/lib.rs`](../../crates/render-material/src/lib.rs) | 定义 4 个 `#[repr(C)]` Push Constant ABI、`MaterialBinId`、`MaterialBinDesc`、`MaterialPassRegistry::builtin()`、`MaterialStage` 及公开注册接口 [`add_material_systems`](../../crates/render-material/src/lib.rs#L159-L161) / [`add_material_systems_with`](../../crates/render-material/src/lib.rs#L163-L202)（含 `RvtBake` 产出 `prod::RvtPages` 与全分桶读取 `prod::RvtPages`）；通过黑板私有缓存 `VisibilityInputs([RdgBufferId; 12])` 避免重复追踪。 |
+| [`crates/render-material/src/rvt_bake.rs`](../../crates/render-material/src/rvt_bake.rs) | 实现 `RvtBakeStage`（`RenderSystem`）：为每个预算内 `RvtScheduledBake`（常规上限 16，脏刷新突发上限 32）录制 `RvtRasterTile_{i}`（`GraphicsSecondary`）与 `RvtFinalizeTile_{i}`（`Compute`），零 `engine-rhi-vulkan` 依赖。 |
+| [`crates/render-material/src/pipelines.rs`](../../crates/render-material/src/pipelines.rs) | 定义 `MaterialPipelines`（12 个 Compute 管线 + 1 个 `rvt_raster` 3-MRT Reverse-Z 图形管线句柄），由 `FeatureStorage::get_or_init` 借助 `WorkerPool` 一次性并行编译。 |
 
 #### Push Constant ABI 尺寸契约（`crates/render-material/src/lib.rs`）
 
@@ -43,7 +45,8 @@
 | [`shaders/material_eval.slang`](../../shaders/material_eval.slang) | 共享头文件 | 编译期特化 `evaluateSurface<MODEL>`（同时被二次光追命中路径复用）：包含 6 层三平面地形、植被调色板、6 倍频波浪水面、UV LUT 调色板、双面法线翻转、海拔/坡度霜雪顶层覆盖、字节码执行与潮湿物理调制。 |
 | [`shaders/material_ops.slang`](../../shaders/material_ops.slang) | 共享模块 | 有界 SSA 材质图字节码解释器 `runMaterial`（最多 16 条 SSA 指令、7 种操作码、4 路打包输出）。 |
 | [`shaders/surface.slang`](../../shaders/surface.slang) | 共享模块 | 逻辑表面 `SurfaceData`、潮湿与自发光收尾 `finishSurface`、27 向立方体面双线性方向覆盖率 `directionalCoverage` 与发光修边解析滤波 `filterCoverage`。 |
-| [`shaders/virtual_texture.slang`](../../shaders/virtual_texture.slang) | 共享模块 | 统一 SVT/直接 Bindless 采样器 `vtSampleGradEx<MASK>`、压缩 $136\times 136$ 物理瓦片（$128^2 + 4\text{ px}$ 边界）8× 各向异性映射、渐进上传父级平滑淡入 `vtReadPage`、校准 Alpha-Cutout 与 8×8 抖动缺页反馈。 |
+| [`shaders/rvt_bake.slang`](../../shaders/rvt_bake.slang) | `vs_rvt_bake` / `fs_rvt_bake` + `cs_rvt_finalize` `(8,8,1)` | 顶视 Reverse-Z 正交光栅 `MAT_FLAG_RVT_WRITER` 网格（`#define RVT_BAKE_PASS 1` 复用 `evaluateSurface()`）与 Compute 叠合 `SnowFootprint` / `ColorDecal` / `TrackGroove` / `HeightSculpt` 写入持久 RVT 物理图集。 |
+| [`shaders/virtual_texture.slang`](../../shaders/virtual_texture.slang) | 共享模块 | 统一 SVT/直接 Bindless 采样器 `vtSampleGradEx<MASK>` 与系统性 RVT 采样器（`rvtResolvePhysicalUv`、`rvtSampleSurface`、`rvtSampleHeight`、`rvtSampleDisplacementDelta`、`rvtApplyHeightDetail`），共享 `136×136` 带边界物理映射与 8×8 抖动统一缺页反馈。 |
 
 ---
 

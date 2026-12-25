@@ -18,7 +18,9 @@ use engine_assets::{
 use engine_core::{AssetId, EntityId, EntityTags as T};
 use engine_mover::MoverComponent;
 use engine_physics::{BodyKind, PhysicsBodySpawn};
-use engine_render_core::{GpuAtmosphereParams, GpuStylizedParams};
+use engine_render_core::{
+    GpuAtmosphereParams, GpuStylizedParams, RvtConfig, RvtMaterialType, RvtVolumeDesc, RvtWorld,
+};
 use engine_runtime::{
     AgentPart, NpcAgent,
     scene::{CelestialFrame, SceneBuilder, SceneClock, SceneRegistry},
@@ -322,11 +324,32 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     let warn_tex = assets.insert_named("meadow/tex/warn_sign", textures::build_warning_sign_texture());
     let nowalk_tex = assets.insert_named("meadow/tex/nowalk_sign", textures::build_no_walk_sign_texture());
     let fence_tex = assets.insert_named("meadow/tex/chainlink", textures::build_chainlink_fence_texture());
-    let snow_disp_tex = assets.insert_named(
-        "meadow/tex/snow_displacement",
-        season::SnowDisplacementMap::build_neutral_texture(),
-    );
     let leaf_cluster_tex = assets.insert_named("meadow/tex/leaf_sdf", textures::build_leaf_cluster_alpha_texture());
+
+    // Register UE6-modeled systematic Runtime Virtual Texture (`256m × 256m`, `8192²` -> `3.125 cm/texel`!)
+    // unifying O(1) terrain caching, zero-overdraw footpaths, RVT grass fusion, boulder contact blending,
+    // and infinite-range GPU height/displacement winter snow footprints!
+    let mut rvt_world = RvtWorld::new();
+    let rvt_vol = rvt_world.register_volume(RvtVolumeDesc {
+        name: "MeadowWorldRvt".into(),
+        material_type: RvtMaterialType::SurfaceAndHeight,
+        config: RvtConfig {
+            world_origin_xz: [-128.0, -128.0],
+            world_size_m: 256.0,
+            virtual_resolution: 8192,
+            physical_tiles_per_row: 16,
+            max_bakes_per_frame: 16,
+        },
+        height_bounds_y: [-20.0, 50.0],
+        surface_blend_height_m: 0.42,
+    });
+    // Zero-overdraw painterly worn-earth footpath decals baked directly into RVT Surface tiles!
+    for stamp in season::meadow_footpath_stamps(rvt_vol) {
+        rvt_world.add_static_stamp(rvt_vol, stamp);
+    }
+    // Proactively warm up crisp Mip-0 tiles around the Diving Bell & foreground runner clearing.
+    rvt_world.request_preload(rvt_vol, [0.0, 1.0], 14.0, 0);
+    builder.world().insert_resource(rvt_world);
 
     let terrain_base = MaterialAsset {
         name: "MeadowTerrainMat".into(),
@@ -338,16 +361,12 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         vertex_palette_variation: 0.92,
         roughness: 0.90,
         metallic: 0.0,
-        flags: MaterialFlags::VERTEX_PALETTE | MaterialFlags::TOP_COAT | MaterialFlags::WORLD_DISPLACEMENT,
+        flags: MaterialFlags::VERTEX_PALETTE
+            | MaterialFlags::TOP_COAT
+            | MaterialFlags::RVT_WRITER
+            | MaterialFlags::RVT_SAMPLE_SURFACE
+            | MaterialFlags::RVT_SAMPLE_HEIGHT,
         coat_strength: 1.0,
-        detail_tex_a: Some(snow_disp_tex),
-        parameter: [
-            season::SNOW_DISP_ORIGIN[0],
-            season::SNOW_DISP_ORIGIN[1],
-            1.0 / season::SNOW_DISP_SIZE[0],
-            1.0 / season::SNOW_DISP_SIZE[1],
-        ],
-        max_local_displacement: season::SNOW_DISP_MAX_AMP,
         ..Default::default()
     };
     let terrain_mat = assets.insert_named("meadow/mat/terrain", terrain_base.clone());
@@ -362,7 +381,10 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         vertex_palette_variation: 0.92,
         roughness: 0.85,
         metallic: 0.0,
-        flags: MaterialFlags::VERTEX_PALETTE | MaterialFlags::DOUBLE_SIDED | MaterialFlags::TOP_COAT,
+        flags: MaterialFlags::VERTEX_PALETTE
+            | MaterialFlags::DOUBLE_SIDED
+            | MaterialFlags::TOP_COAT
+            | MaterialFlags::RVT_SAMPLE_SURFACE,
         coat_strength: 1.0,
         ..Default::default()
     };
@@ -450,7 +472,9 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
             shading: ShadingModel::TOON,
             base_color: [0.34, 0.36, 0.40, 1.0],
             roughness: 0.82,
-            flags: MaterialFlags::TOP_COAT,
+            flags: MaterialFlags::TOP_COAT
+                | MaterialFlags::RVT_SAMPLE_SURFACE
+                | MaterialFlags::RVT_SAMPLE_HEIGHT,
             coat_strength: 1.0,
             ..Default::default()
         },
@@ -834,6 +858,12 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         if d_hatch < 1.85 {
             continue;
         }
+        // Thin dense grass along the curved RVT footpath centerline so the zero-overdraw dirt path
+        // & RVT grass-to-dirt edge fusion read clearly in Summer/Autumn.
+        let path_z = 2.45 + 0.38 * gx + 0.045 * gx * gx;
+        if (-3.4..=4.6).contains(&gx) && (gz - path_z).abs() < 0.78 && det_rand(&mut seed) < 0.82 {
+            continue;
+        }
         let gy = terrain_height(gx, gz) - 0.03;
         let gn = terrain_normal(gx, gz);
         let align = Quat::from_rotation_arc(Vec3::Y, gn);
@@ -928,7 +958,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
             bush_id: bush_mat.id,
             bush_base,
         },
-        snow_disp_tex_id: snow_disp_tex.id,
+        rvt_vol,
         runner_entity: runner_ent,
         interactive_grass,
         canopy_stages,

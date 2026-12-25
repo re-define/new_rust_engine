@@ -136,6 +136,11 @@ impl EngineRuntime {
             self.world.insert_resource(vfx);
             self.world.insert_resource(packet);
         }
+        if let Some(mut rvt) = self.world.remove_resource::<engine_render_core::RvtWorld>() {
+            let packet = rvt.drain_frame_packet(camera.world_pos);
+            self.world.insert_resource(rvt);
+            self.world.insert_resource(packet);
+        }
         let (foliage_skin_base, prev_foliage_skin_base) = frame.foliage;
         let entity_skin_slices = &self.animation.publication.current;
         let entity_prev_skin_slices = &self.animation.publication.previous;

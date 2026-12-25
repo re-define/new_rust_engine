@@ -55,11 +55,13 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
         local_pos += local_nrm * wave;
     }
 
-    // Generic world-space XZ heightmap vertex displacement (e.g. carved winter snow footprints & rims!)
+    // Systematic RVT Height/Displacement vertex offset (`MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER`)
     float4x4 model_rel = instModelRel(inst, cam);
-    if ((mat.extra_slots.w & MAT_FLAG_WORLD_DISPLACEMENT) != 0u) {
+    if ((mat.extra_slots.w & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
+        == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
+    {
         float3 abs_wp = mul(model_rel, float4(local_pos, 1.0)).xyz + cam.camera_world_pos.xyz;
-        float dh = sampleWorldDisplacementHeight(pc.vt_table_bda, mat, abs_wp.xz);
+        float dh = rvtSampleDisplacementDelta(cam, abs_wp.xz);
         local_pos += local_nrm * dh;
     }
 

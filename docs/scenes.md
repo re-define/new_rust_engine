@@ -1,7 +1,7 @@
 # 场景包架构、双旗舰场景对比与实测基准（Scene Packages & Benchmarks）
 
 > **覆盖层级**：[`engine-runtime`](./modules/engine-runtime.md)（`SceneRegistry` / `ScenePackage` / `SceneBuilder`）$\to$ [`scene-afterlight`](./modules/scene-afterlight.md)（Port Meridian）& [`scene-kovir`](./modules/scene-kovir.md)（Valdrest Fjord）& [`scene-meadow`](./modules/scene-meadow.md)（Stylized Diving Bell Meadow）$\to$ [`citadel-studio`](./modules/citadel-studio.md)（顶层装配根）  
-> **关联专题**：[渲染管线全景](./rendering.md) · [风格化渲染管线与潜水钟草甸手册](./stylized-meadow.md) · [连续 LOD（CLOD）](./clod.md) · [GPU 显存与瞬态别名](./gpu-memory.md) · [运维与诊断手册](./operations.md)
+> **关联专题**：[渲染管线全景](./rendering.md) · [系统性运行时虚拟纹理（RVT）手册](./rvt.md) · [风格化渲染管线与潜水钟草甸手册](./stylized-meadow.md) · [连续 LOD（CLOD）](./clod.md) · [GPU 显存与瞬态别名](./gpu-memory.md) · [运维与诊断手册](./operations.md)
 
 `NewRustEngine` 将场景内容完全解耦为独立的 `scene-*` 插件包：底层全部 `engine-*` 与 `render-*` crate 对任何具体场景**零感知、零依赖**，仅在顶层应用 [`apps/citadel-studio/src/packages.rs`](../apps/citadel-studio/src/packages.rs) 中向 `SceneRegistry<SceneClock>` 注册可用场景包。当前工作区内置三座定位互补的验证场景——极端城市高密度多灯压测场 **`scene-afterlight`（Port Meridian）**、自然生态双骨架开放峡湾展示场 **`scene-kovir`（Valdrest Fjord）**，以及全流程风格化四季与交互场景 **`scene-meadow`（Stylized Diving Bell Meadow）**。
 
@@ -78,9 +78,9 @@ $$
 
 ### 2.1 新增风格化全流程场景：`scene-meadow`（Stylized Diving Bell Meadow）
 
-- **仓库路径与手册**：[`scenes/meadow/`](../scenes/meadow/) · [模块手册](./modules/scene-meadow.md) · [**全技术专题手册**](./stylized-meadow.md)
-- **定位与验证特性**：全程序化吉卜力绘本风倾斜潜水钟草甸；驱动通用引擎扩展 `GpuStylizedParams`、`SHADING_TOON` 软明暗 BRDF、后处理高饱和半影 `M_PP_SaturatedPenumbra`、7 塔 SDF + `CA_Ramp` 积云天空、世界空间 FBM 草地融合、统一球顶法线与三级渐进落叶、760 簇草地实时压倒、`MaterialFlags::WORLD_DISPLACEMENT` + `192×192` 聚焦地形 + `128×128` 冬季 3D 雪地足迹位移贴图，以及 4 套 UE6 Niagara GPU 天气粒子。
-- **RTX 5070 实测（1280×720 · 18 s 三季实录）**：平均 **GT `0.35 ms` / RT `3.19 ms` / RHI `4.24 ms`（≈ 235 FPS）**、`Avg dLuma = 0.180/255`、`--validate-resources` **`faults: 0`**。
+- **仓库路径与手册**：[`scenes/meadow/`](../scenes/meadow/) · [模块手册](./modules/scene-meadow.md) · [**全技术专题手册**](./stylized-meadow.md) · [**系统性 RVT 手册**](./rvt.md)
+- **定位与验证特性**：全程序化吉卜力绘本风倾斜潜水钟草甸；驱动通用引擎扩展 `GpuStylizedParams`、`SHADING_TOON` 软明暗 BRDF、后处理高饱和半影 `M_PP_SaturatedPenumbra`、7 塔 SDF + `CA_Ramp` 积云天空、统一球顶法线与三级渐进落叶、760 簇交互草地实时压倒，以及系统性 UE6 风格 **RVT（`256 m × 256 m` · `8192²` · `3.125 cm/texel`）** 统一支撑 O(1) 地形缓存、零 Overdraw 土路贴花、草地 RVT 融地、巨岩高度接触混合与冬季 3D 雪地足迹 GPU 顶点位移，配合 4 套 UE6 Niagara GPU 天气粒子。
+- **RTX 5070 实测（1280×720）**：`--benchmark 60 --validate-resources` 达 **214.0 FPS（4.67 ms/frame）**，`RVT Physical` 256/256 物理池与 LRU 淘汰正常运行，`--validate-resources` **`faults: 0`**；18 s 三季完整实录平均 `GT 0.26 ms / RT 1.10 ms / RHI 4.17 ms`、`Avg dLuma = 0.167/255`。
 
 ---
 
@@ -88,15 +88,12 @@ $$
 
 以下基准均在 **NVIDIA GeForce RTX 5070（1280×720、`--benchmark 240 --validate-resources` 零回读四级流水线）** 上由当前重构分支实测采得：
 
-| 实测指标 | **Afterlight（Port Meridian）** | **Kovir（Valdrest Fjord）** |
-| :--- | :---: | :---: |
-| **平均帧率 / 平均帧耗时** | **92.2 FPS / 10.84 ms** | **126.5 FPS / 7.90 ms** |
-| **Sync2 全局屏障折叠 (`in -> sub`)** | **`386 -> 195`（-49.5%）** | **`345 -> 181`（-47.5%）** |
-| **RDG 瞬态显存别名节省** | **42.09 MiB**（物理堆 `30.00 MiB`） | **42.09 MiB**（物理堆 `30.00 MiB`） |
-| **GPU 活跃显存（Auto RT / VSM）** | **2,134.07 MiB** / **2,233.27 MiB** | **1,503.23 MiB**（`RayTracing = 32.19 MiB`） |
-| **驱动本地堆占用 / 总预算** | `2,598.52 / 11,175.00 MiB`（`Normal`） | `1,958.52 / 11,175.00 MiB`（`Normal`） |
-| **MegaGeometry 规模** | `647 meshes, 709 BLAS, 41,392 templates` | `161 meshes, 214 BLAS, 1,656 templates` |
-| **资源与屏障合法性 (`faults`)** | **`0`** | **`0`** |
+| 实测指标 | **Afterlight（Port Meridian）** | **Kovir（Valdrest Fjord）** | **Meadow（Stylized Meadow）** |
+| :--- | :---: | :---: | :---: |
+| **平均帧率 / 平均帧耗时** | **99.5 FPS / 10.05 ms** | **167.7 FPS / 5.96 ms** | **214.0 FPS / 4.67 ms** |
+| **系统性 RVT 物理缓存** | **0 体积 / +0 MiB**（零开销） | **1 体积 (`512 m` · `8192²`) / 48 Writers / 256 槽** | **1 体积 (`256 m` · `8192²`) / 1 Writer / 256 槽** |
+| **TexturePool 显存** | **44.88 MiB** | **117.15 MiB**（含 3 层 `2176²` RVT 物理图集） | **117.15 MiB**（含 3 层 `2176²` RVT 物理图集） |
+| **资源与屏障合法性 (`faults`)** | **`0`** (`343,963 refs`) | **`0`** (`85,944 refs`) | **`0`** (`34,141 refs`) |
 
 ---
 

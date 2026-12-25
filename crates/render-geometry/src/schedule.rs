@@ -153,6 +153,7 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
                     prod::SkinBuffer::NAME,
                     prod::Materials::NAME,
                     prod::TexturePages::NAME,
+                    prod::RvtPages::NAME,
                     prod::ClusterArgs::NAME,
                     prod::VisibleInstances::NAME,
                     prod::Triangles::NAME,

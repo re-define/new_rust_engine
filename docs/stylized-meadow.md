@@ -1,8 +1,8 @@
 # 风格化渲染管线与潜水钟草甸场景技术手册（Stylized Rendering & `scene-meadow`）
 
-> **覆盖层级**：[`engine-assets`](./modules/engine-assets.md)（`MaterialFlags::WORLD_DISPLACEMENT` / `ShadingModel::TOON`）$\to$ [`engine-render-core`](./modules/engine-render-core.md)（`GpuStylizedParams`）$\to$ [`render-geometry`](./modules/render-geometry.md) / [`render-material`](./modules/render-material.md) / [`render-lighting`](./modules/render-lighting.md) / [`render-effects`](./modules/render-effects.md) / [`render-post`](./modules/render-post.md) $\to$ [`engine-vfx`](../crates/engine-vfx/Cargo.toml) & [`engine-runtime`](./modules/engine-runtime.md) $\to$ [`scene-meadow`](./modules/scene-meadow.md)  
+> **覆盖层级**：[`engine-assets`](./modules/engine-assets.md)（`MaterialFlags::RVT_*` / `ShadingModel::TOON`）$\to$ [`engine-render-core`](./modules/engine-render-core.md)（`GpuStylizedParams` / `RvtWorld` / `RvtGpuRuntime`）$\to$ [`render-geometry`](./modules/render-geometry.md) / [`render-material`](./modules/render-material.md)（`RvtBakeStage`） / [`render-lighting`](./modules/render-lighting.md) / [`render-effects`](./modules/render-effects.md) / [`render-post`](./modules/render-post.md) $\to$ [`engine-vfx`](../crates/engine-vfx/Cargo.toml) & [`engine-runtime`](./modules/engine-runtime.md) $\to$ [`scene-meadow`](./modules/scene-meadow.md)  
 > **参考工作流**：UE5 风格化全流程（[BV1FHCczFEpZ](https://www.bilibili.com/video/BV1FHCczFEpZ/) · 概念设计源自 [ArtStation `4NBRnl`](https://www.artstation.com/artwork/4NBRnl)）  
-> **关联专题**：[全 GPU Pass 算法手册](./gpu-passes-algorithms.md) · [场景包架构与实测基准](./scenes.md) · [`scene-meadow` 模块手册](./modules/scene-meadow.md)
+> **关联专题**：[系统性 RVT 技术手册](./rvt.md) · [全 GPU Pass 算法手册](./gpu-passes-algorithms.md) · [场景包架构与实测基准](./scenes.md) · [`scene-meadow` 模块手册](./modules/scene-meadow.md)
 
 本文档系统阐述 `NewRustEngine` 为支撑动画电影 / 吉卜力绘本风风格化渲染而新增的**通用数据驱动引擎能力**，以及在此基础上构建的独立场景包 **`scene-meadow`（Stylized Diving Bell Meadow）** 的全部算法原理、数学公式、着色器管线、程序化资产与实时交互实现。
 
@@ -20,11 +20,11 @@
 | **后处理高饱和半影 (`M_PP_SaturatedPenumbra`)** | [`crates/render-post/src/lib.rs`](../crates/render-post/src/lib.rs) · [`shaders/post_taa_aces.slang`](../shaders/post_taa_aces.slang) | 在 `cs_tonemap`（Post-TAA CAS 后、ACES 前）从 `GBuffer::Albedo` 解耦辐照度，定位半影窄带并施加饱和度增益与冷暖色调分离 |
 | **积云雕塑轮廓与 `CA_Ramp` 阶梯着色** | [`crates/render-effects/src/lib.rs`](../crates/render-effects/src/lib.rs) · [`shaders/sky_effects.slang`](../shaders/sky_effects.slang) | 7 组多球瓣花椰菜积云塔极坐标 SDF + 双频 FBM + 沿太阳方向有限差分梯度 + 底部空腔 AO $\to$ 三段式 `CA_Ramp` 查找与地平线雾融合 |
 | **植被统一顶点法线 + SDF 叶簇剔除** | [`scenes/meadow/src/assets.rs`](../scenes/meadow/src/assets.rs) · [`scenes/meadow/src/textures.rs`](../scenes/meadow/src/textures.rs) | 交叉叶面片顶点法线从外包光滑穹顶解析传递；256×256 九瓣有机花簇 SDF Alpha-Cutout 贴图（`alpha_cutoff = 0.48`） |
-| **世界空间草地大色块融合（类 RVT）** | [`shaders/material_eval.slang`](../shaders/material_eval.slang) | `SHADING_TOON + MAT_FLAG_VERTEX_PALETTE` 基于世界 XZ 4-octave FBM 混合双主色，让地形与 760 簇交互草地共享完全一致的色彩斑块 |
+| **世界空间草地融地、巨岩贴合与零 Overdraw 土路（系统性 RVT）** | [`crates/engine-render-core/src/virtual_texture/rvt.rs`](../crates/engine-render-core/src/virtual_texture/rvt.rs) · [`shaders/rvt_bake.slang`](../shaders/rvt_bake.slang) · [`shaders/material_eval.slang`](../shaders/material_eval.slang) | 对标 UE6 的 `256 m × 256 m` / `8192²`（`3.125 cm/texel`）系统性 RVT：缓存地形表面 + 零 Overdraw 磨损土路 `ColorDecal`、760 簇草地实时采样脚下 RVT 融地、巨岩 `0.42 m` 高度接触混合 |
 | **自上而下季节积雪罩衣** | [`shaders/material_eval.slang`](../shaders/material_eval.slang) | `MAT_FLAG_TOP_COAT` 按世界法线 $n_y$ 与世界噪声动态覆盖潜水钟、巨岩、木柱、围栏与起伏山丘顶面 |
-| **季节总控 (`SeasonController`) 与三级渐进落叶** | [`scenes/meadow/src/season.rs`](../scenes/meadow/src/season.rs) · [`crates/engine-runtime/src/runtime/frame.rs`](../crates/engine-runtime/src/runtime/frame.rs) | 18 秒平滑演进（夏 $\to$ 秋 $\to$ 冬）；实时同步 ECS 环境资源、2% 量化热更材质调色板、`Stage2 -> Stage1 -> Stage0 -> 裸枝` 逐级减叶与冬季雪人出场 |
+| **季节总控 (`SeasonController`) 与三级渐进落叶** | [`scenes/meadow/src/season.rs`](../scenes/meadow/src/season.rs) · [`crates/engine-runtime/src/runtime/frame.rs`](../crates/engine-runtime/src/runtime/frame.rs) | 18 秒平滑演进（夏 $\to$ 秋 $\to$ 冬）；实时同步 ECS 环境资源、2% 量化热更材质调色板、防饥饿 RVT 全量脏刷新、`Stage2 -> Stage1 -> Stage0 -> 裸枝` 逐级减叶与冬季雪人出场 |
 | **场景交互：草地实时压倒轨迹** | [`scenes/meadow/src/season.rs`](../scenes/meadow/src/season.rs) | `GroundTrailField` 环形足迹队列驱动 760 簇草丛定向压弯（最高 $73.3^\circ$）并在 $5.0\text{ s}$ 内弹性复原，叠加世界行波微风 |
-| **场景交互：冬季 GPU 位移贴图雪地足迹** | [`shaders/virtual_texture.slang`](../shaders/virtual_texture.slang) · [`shaders/geometry_vis.slang`](../shaders/geometry_vis.slang) · [`shaders/material_resolve.slang`](../shaders/material_resolve.slang) | 通用 `MaterialFlags::WORLD_DISPLACEMENT` + 聚焦 `192×192` 地形网格 + 实时 `128×128` 高度图热上传，实现真 3D 顶点凹陷靴坑、挤出雪垄与 4-tap 法线扰动 |
+| **场景交互：冬季 RVT 分页 GPU 位移雪地足迹** | [`crates/render-material/src/rvt_bake.rs`](../crates/render-material/src/rvt_bake.rs) · [`shaders/virtual_texture.slang`](../shaders/virtual_texture.slang) · [`shaders/geometry_vis.slang`](../shaders/geometry_vis.slang) · [`shaders/material_resolve.slang`](../shaders/material_resolve.slang) | `GpuRvtStamp::snow_footprint` 实时写入 RVT 物理 `HeightDisp` 图集（`3.125 cm/texel` Mip 0）并主动 `request_preload`，驱动无限范围真 3D 顶点凹陷靴坑、挤出雪垄与 `4 px` 边界安全 4-Tap 法线扰动 |
 | **四季天气粒子与脚印扬雪特效** | [`crates/engine-vfx/`](../crates/engine-vfx/Cargo.toml) · [`scenes/meadow/src/season.rs`](../scenes/meadow/src/season.rs) | UE6 Niagara 风格 GPU 粒子系统：夏日花粉、秋季 `AlphaBlend` 枯橙落叶、冬季飞雪与脚步雪雾喷溅 |
 
 ### 1.2 单帧全链路数据流
@@ -34,32 +34,34 @@ flowchart LR
     subgraph GT["Game Thread (Phase::LateTransform)"]
         Runner["UAF Explorer + Mover 2.0\n(Pico 骨架 + GunCase Socket)"]
         Ctrl["SeasonController (18s 三季演进)\n• 更新 GpuStylizedParams / WorldSurface / Atmosphere\n• 2% 量化热更材质调色板\n• 3 级落叶 / 晾衣风摆 / 冬季雪人\n• 发布 Niagara 天气与脚步扬雪突发"]
-        Trail["GroundTrailField & SnowDisplacementMap\n• 760 簇草地实时压弯与 5s 回弹\n• 冬季 128×128 线性高度图雕刻靴坑+雪垄"]
+        Trail["GroundTrailField & RvtWorld\n• 760 簇草地实时压弯与 5s 回弹\n• 夏/秋土路 ColorDecal，入冬雪盖自动切换\n• 冬季 GpuRvtStamp::snow_footprint + request_preload"]
         Runner --> Trail
         Trail --> Ctrl
     end
 
-    subgraph Sync["快照提取与热上传 (EngineRuntime::extract_render_snapshot)"]
-        ResSync["同步 ECS 资源到 RenderConfig\n(world_surface / atmosphere / stylized)"]
-        AssetHot["AssetRegistry::insert_with_id\n热更 MaterialAsset & 128×128 Direct-Bindless 贴图"]
+    subgraph Sync["快照提取与 RVT 调度 (EngineRuntime::extract_render_snapshot)"]
+        ResSync["同步 ECS 资源到 RenderConfig\n(world_surface / atmosphere / stylized) + RvtFramePacket"]
+        AssetHot["AssetRegistry::insert_with_id\n2% 量化热更季节材质调色板"]
     end
 
     subgraph GPU["GPU 渲染管线 (Vulkan 1.3 RDG)"]
-        Vis["1. GeometryVis (vs_main)\nWORLD_DISPLACEMENT 顶点法向位移\n写入 64-bit Vis64"]
-        Mat["2. MaterialResolve + material_eval\n• skinVertexDual 同步位移保精确运动向量\n• 4-tap 有限差分法线扰动 + 钴蓝凹坑 AO\n• TOON 世界 FBM 草块 & TOP_COAT 顶面积雪"]
+        Rvt["0. RvtBake (RvtRasterTile + RvtFinalizeTile)\n顶视光栅 RVT_WRITER 地形 -> 叠合土路与雪坑印章\n写入持久 2176×2176 Color / NormalRough / HeightDisp 物理池"]
+        Vis["1. HardwareRaster (geometry_vis)\nCase 4: rvtSampleDisplacementDelta 顶点法向位移\n写入 64-bit Vis64"]
+        Mat["2. MaterialResolve + material_eval\n• skinVertexDual 同步 RVT 位移保精确运动向量\n• Case 1/2/3/4: 地形缓存 / 草地 RVT 融地 / 巨岩接触混合 / 4-Tap 法线"]
         Light["3. DirectLighting (direct_brdf)\nSHADING_TOON 软明暗交界 + 半影微光 + Rim"]
         Sky["4. AtmosphereComposite (sky_effects)\n7 塔 SDF 积云 + 有限差分光照 + CA_Ramp + 地平线雾"]
         Vfx["5. NiagaraStage (render-effects)\n花粉 / AlphaBlend 落叶 / 飞雪 / 脚步雪雾"]
         Post["6. TAA -> Post-TAA CAS -> cs_tonemap\nM_PP_SaturatedPenumbra 半影饱和增强\n-> Dual-Kawase Bloom -> 自动曝光 -> ACES sRGB"]
 
-        Vis --> Mat --> Light --> Sky --> Vfx --> Post
+        Rvt --> Vis --> Mat --> Light --> Sky --> Vfx --> Post
     end
 
     Ctrl --> ResSync
     Ctrl --> AssetHot
+    ResSync --> Rvt
     ResSync --> Sky
     ResSync --> Post
-    AssetHot --> Vis
+    AssetHot --> Rvt
     AssetHot --> Mat
 ```
 
@@ -229,46 +231,16 @@ $$
 
 ---
 
-### 2.6 通用 GPU 世界空间高度位移贴图（`MaterialFlags::WORLD_DISPLACEMENT`）
+### 2.6 系统性 UE6 风格 RVT 集成：草地融地、巨岩接触混合与分页 GPU 雪地足迹位移
 
-为响应**冬季雪地足迹必须使用真实位移贴图（Displacement Map）而非平面贴花**的要求，引擎在资产层与着色器层实现了完全场景无关的通用世界空间高度位移能力：
+早期单贴图 `128×128` `WORLD_DISPLACEMENT` 临时方案已完全清除并升级为**对标 UE6 的系统性 Runtime Virtual Texture（RVT）子系统**（完整数学原理与 GPU 烘焙管线详见 [系统性 RVT 技术手册](./rvt.md)）：
 
-- **资产标志与契约**：[`crates/engine-assets/src/types.rs`](../crates/engine-assets/src/types.rs) 与 [`shaders/common.slang`](../shaders/common.slang) 新增 `MaterialFlags::WORLD_DISPLACEMENT = 1 << 7`。
-  - 高度图槽位：`detail_tex_a`（`mat.extra_slots.x`），需为 Direct-Bindless 线性 UNORM 纹理（尺寸 $\le 128\times 128$，满足 `VT_FLAG_RESIDENT != 0 && VT_FLAG_TILED_SVT == 0`），编码规则为：`R = 0.5` 表示中性地面（$0\text{ m}$），`R < 0.5` 为凹陷雪坑，`R > 0.5` 为挤出雪垄，`A` 通道存储凹槽空腔 AO。
-  - 世界范围与振幅：`mat.parameter = [origin_x, origin_z, 1/size_x, 1/size_z]`，`mat.displacement.y = max_local_displacement`（单位：米）。
-
-- **双阶段对称顶点位移（保证 Vis64 / GBuffer / Motion Vector 零错位）**：
-  在 [`shaders/geometry_vis.slang`](../shaders/geometry_vis.slang)（`vs_main`）和 [`shaders/material_resolve.slang`](../shaders/material_resolve.slang)（`skinVertexDual`）两处完全同步调用 [`shaders/virtual_texture.slang`](../shaders/virtual_texture.slang) 中的 `sampleWorldDisplacementHeight`：
-
-$$
-\mathbf{u} = (\mathbf{p}_{\text{abs}, xz} - \mathbf{o}_{xz}) \odot \mathbf{s}^{-1}_{xz}, \qquad
-e(\mathbf{u}) = \prod_{k \in \{x, y\}} \operatorname{smoothstep}(0.005, 0.04, u_k)\cdot \operatorname{smoothstep}(0.995, 0.96, u_k)
-$$
-
-$$
-\Delta h = 2(h(\mathbf{u}) - 0.5)\cdot A_{\max}\cdot e(\mathbf{u}), \qquad
-\mathbf{p}_{\text{local}}' = \mathbf{p}_{\text{local}} + \mathbf{n}_{\text{local}}\cdot \Delta h
-$$
-
-  边缘 4% 柔化窗 $e(\mathbf{u})$ 确保位移区域与外部大地形零接缝过渡；两阶段严格使用完全相同的位移方程，使得光栅化写出的 `Vis64` 深度与计算着色器 `MaterialResolve` 反演的三维重心世界坐标、视差梯度以及历史重投影运动向量**逐像素精确对齐**。
-
-- **逐像素 4-Tap 有限差分法线扰动与凹坑钴蓝着色**：
-  在 [`shaders/material_eval.slang`](../shaders/material_eval.slang) 中（非 `PROBE_FAST` 主视口路径）调用 `applyWorldDisplacementDetail`，对高度图执行 4-tap 中心差分（步长 $\Delta x = \text{size}_x / W$、$\Delta z = \text{size}_z / H$），以 1.45 倍增益增强斜阳下雪坑边缘的立体受光反差：
-
-$$
-\frac{\partial h}{\partial x} = \frac{(h_R - h_L)\,A_{\max}\,e(\mathbf{u})}{\Delta x}, \qquad
-\frac{\partial h}{\partial z} = \frac{(h_U - h_D)\,A_{\max}\,e(\mathbf{u})}{\Delta z}
-$$
-
-$$
-\mathbf{n}'_w = \operatorname{normalize}\!\Bigl(\mathbf{n}_w + \bigl(-1.45\,\tfrac{\partial h}{\partial x},\; 0,\; -1.45\,\tfrac{\partial h}{\partial z}\bigr)\Bigr)
-$$
-
-  同时依据凹坑深度 $d_{\text{trench}} = \operatorname{saturate}\!\bigl(-\Delta h / (0.48\,A_{\max})\bigr)$ 与 `A` 通道空腔 AO，对被踩实压深的雪槽叠加手绘风格冰蓝阴影色调：
-
-$$
-\mathbf{a}' = \mathbf{a} \odot \operatorname{lerp}\!\bigl((1, 1, 1),\; (0.66, 0.78, 1.12),\; 0.85\,d_{\text{trench}}\bigr) \cdot \operatorname{lerp}(0.74,\; 1.0,\; \text{ao})
-$$
+- **`MeadowWorldRvt` 体积规格**：覆盖 `[-128, +128] m`（`256 m × 256 m`）、虚拟分辨率 `8192²`（Mip 0 精度高达 **`3.125 cm/texel`**，比旧 `128×128` 贴图精细 **5×** 且覆盖范围扩大 **160×**），物理缓存为 `16×16 = 256` 块 `136×136` 无缝带边界物理瓦片（`Color` + `NormalRough` + `HeightDisp` 三层）。
+- **四类 RVT 消费在草甸场景一站式落地**：
+  1. **O(1) 地形表面缓存 + 零 Overdraw 土路（`MeadowTerrainMat`）**：标记 `RVT_WRITER | RVT_SAMPLE_SURFACE | RVT_SAMPLE_HEIGHT`；夏/秋由 `meadow_footpath_stamps` 经 `GpuRvtStamp::color_decal` 在潜水钟前烘焙蜿蜒磨损土路，入冬（`winter_w > 0.35`）经 `clear_static_stamps` 被厚雪自然掩埋。
+  2. **草地与地形无缝色块融合（`MeadowGrassMat`）**：标记 `RVT_SAMPLE_SURFACE`；760 簇草丛采样脚下 RVT 地面色，自动继承绿草大色块、土路边缘暖黄过渡与季节演变，零草根硬接缝。
+  3. **巨岩与地形高度接触混合（`MeadowRockMat`）**：标记 `RVT_SAMPLE_SURFACE | RVT_SAMPLE_HEIGHT`；在距 RVT `WorldHeight` 高差 `< 0.42 m` 范围内平滑混合脚下草皮/雪层反照率、粗糙度与法线。
+  4. **分页高精度 3D 雪地足迹位移与 4-Tap 法线**：冬季角色每落脚即向 `RvtWorld` 提交 `GpuRvtStamp::snow_footprint` 并调用 `request_preload`，经 `RvtBakeStage` 原地无闪烁重烘重叠瓦片（`DirtyPagesKeptMapped`），随后 `geometry_vis.slang` + `material_resolve.slang` 同步执行 `rvtSampleDisplacementDelta` 顶点法向位移，`material_eval.slang` 在物理瓦片 `4 px` 安全边界内以 `1.5 texel` 步长执行 `rvtApplyHeightDetail` 4-Tap 中心差分法线扰动与冰蓝凹坑空腔 AO。
 
 ---
 
@@ -325,14 +297,14 @@ $$
 | :--- | :---: | :--- |
 | **`0.0 – 5.4 s` 盛夏** | `(0.0, 0.0)` | 钴蓝天顶 + 高耸白金积云（覆盖率 `0.72`、蓬松度 `1.24`）；翠绿/嫩黄草甸与野花盛开；翠绿半影染边；UAF 角色自 `t = 1.6 s` 起从右前景奔向左前方压倒草丛；夏日金色花粉漂浮 |
 | **`5.4 – 11.2 s` 金秋** | `(0 -> 1, 0.0)` | `5.4..6.8 s` 平滑转入暖橙琥珀草甸与火红/赭橙树冠；暖橙半影；野花淡出；云量降至 `0.42` 染暖夕光；`Stage2 -> Stage1` 渐进落叶；Niagara `AlphaBlend` 橙红落叶随强涡流阵风翻飞；角色暂退左侧山脊外让出秋景主画面 |
-| **`11.2 – 18.0 s` 隆冬** | `(1.0, 0 -> 1)` | `11.2..12.6 s` 切入深靛蓝冬空与冷钴蓝半影/暗部；`coat_altitude.z -> 1.0` 全场景顶面自动覆盖厚雪；`Stage0` 脱尽现出雪覆枯枝；晾衣收起、草丛埋入雪下；潜水钟旁浮现红围巾雪人与背包；角色自 `t = 12.6 s` 起斜穿前景雪原，每步触发 `SnowDisplacementMap` 3D 雪坑雕刻 + `MeadowSnowStepPuff` 脚步扬雪 |
+| **`11.2 – 18.0 s` 隆冬** | `(1.0, 0 -> 1)` | `11.2..12.6 s` 切入深靛蓝冬空与冷钴蓝半影/暗部；`coat_altitude.z -> 1.0` 全场景顶面自动覆盖厚雪，RVT 脏刷新突发在 1–2 帧内同步完成全草甸积雪过渡并雪掩土路；`Stage0` 脱尽现出雪覆枯枝；晾衣收起、草丛埋入雪下；潜水钟旁浮现红围巾雪人与背包；角色自 `t = 12.6 s` 起斜穿前景雪原，每步写入 `GpuRvtStamp::snow_footprint` 3D 雪坑 + `MeadowSnowStepPuff` 脚步扬雪 |
 
 为避免逐帧提交材质 asset 造成不必要 GPU 描述符与着色器缓存抖动，季节材质调色板更新以 `2%` 精度量化键 `((autumn_w * 50).round(), (winter_w * 50).round())` 节流——静态季相期间材质零重复上传。
 
-### 3.5 `GroundTrailField` 交互草地与 `SnowDisplacementMap` 3D 雪地足迹
+### 3.5 `GroundTrailField` 交互草地与系统性 RVT 3D 雪地足迹
 
 1. **草地实时压倒与弹性回弹**：
-   - 前景与潜水钟周边分布约 **760 簇** 9 叶片柔和弧形草丛（法线 `~90% +Y` 与地形无缝融合）。
+   - 前景与潜水钟周边分布约 **760 簇** 9 叶片柔和弧形草丛（沿磨损土路中心线自然稀疏化以突显 RVT 土路与草缘融合）。
    - 角色每移动 $0.32\text{ m}$，`GroundTrailField` 向最多 64 槽的环形队列压入一条 `TrailStamp { pos, dir, age_s }`，存活超过 $5.0\text{ s}$ 自动淘汰。
    - 每帧对每簇草评估半径 $R = 1.15\text{ m}$ 内的最大压倒权重 $w$：
 
@@ -343,24 +315,20 @@ $$
 
    - 推倒方向取向外散开 72% 与步进前向 28% 的合成向量 $\hat{\mathbf{d}}_{\text{bend}}$，绕正交水平轴旋转 $1.28\,w\text{ rad}$（最大约 **$73.3^\circ$**），同时竖直缩放压缩 $1 - 0.35\,w$，再与世界空间行波微风 $\sin(2.1t + 0.35x + 0.28z + \phi)\cdot 0.14$ 复合。
 
-2. **冬季 3D 位移贴图雪地足迹雕刻（`SnowDisplacementMap`）**：
-   - 覆盖范围：`origin = [-10.0, -8.0]`、`size = [20.0, 18.0]`，分辨率 `128×128` 线性 RGBA8（单像素 $\approx 0.156\text{ m} \times 0.141\text{ m}$，与聚焦地形中心顶点密度精确匹配），最大位移振幅 $A_{\max} = 0.32\text{ m}$。
-   - 当 `winter_w > 0.55` 且角色步进超过 $0.48\text{ m}$ 时，交替偏置左右脚（侧偏 $\pm 0.22\text{ m}$），沿步进方向 $\hat{\mathbf{d}}$ 与侧向 $\hat{\mathbf{s}}$ 计算椭圆靴印归一化半径：
+2. **冬季 RVT 分页 GPU 3D 雪地足迹雕刻（`GpuRvtStamp::snow_footprint`）**：
+   - 覆盖范围：`MeadowWorldRvt` 全 `256 m × 256 m` 世界、`8192²` 虚拟分辨率（Mip 0 单纹素 **`3.125 cm`**，彻底摆脱固定贴图边框与 CPU 逐像素写入瓶颈）。
+   - 当 `winter_w > 0.55` 且角色步进超过 $0.48\text{ m}$ 时，交替偏置左右脚（侧偏 $\pm 0.22\text{ m}$），向 `RvtWorld` 提交 64 B `GpuRvtStamp::snow_footprint`（半轴 `0.38 m × 0.25 m`、坑深 `-0.30 m`、雪垄高 `+0.12 m`、空腔 AO `0.62`）并调用 `request_preload(pos, 4.5 m, mip=0)`。
+   - GPU `cs_rvt_finalize` 在重烘受脏影响的 `136×136` 物理瓦片时按定向椭圆半径 $r$ 直接写入 `HeightDisp` 与 `Color` 物理池：
 
 $$
-r_{\text{boot}} = \sqrt{\left(\frac{(\mathbf{x} - \mathbf{c})\cdot \hat{\mathbf{d}}}{0.38}\right)^2 + \left(\frac{(\mathbf{x} - \mathbf{c})\cdot \hat{\mathbf{s}}}{0.25}\right)^2}
-$$
-
-   - 对区域内每个纹素执行凹坑下压与周围积雪挤出隆起，并以单调 `min`/`max` 保留多步重叠雕刻痕迹：
-
-$$
-h_{\text{norm}}(r_{\text{boot}}) = \begin{cases}
--0.96\,(1 - r_{\text{boot}}^2)^{0.80} \;\; (\text{坑深 } \approx -0.31\text{ m}), & r_{\text{boot}} < 1.0 \\
-+0.38\,\sin^{1.15}\!\left(\pi\,\frac{r_{\text{boot}} - 1.0}{0.85}\right) \;\; (\text{雪垄 } \approx +0.12\text{ m}), & 1.0 \le r_{\text{boot}} < 1.85 \land h_{\text{cur}} \ge -0.05
+r = \sqrt{\left(\frac{d_{\parallel}}{0.38}\right)^2 + \left(\frac{d_{\perp}}{0.25}\right)^2}, \qquad
+\Delta y(r) = \begin{cases}
+-0.30\,(1 - r^2)^{0.80}\text{ m}, & r < 1.0 \\
++0.12\,\sin^{1.15}\!\left(\pi\,\frac{r - 1.0}{0.85}\right)\text{ m}, & 1.0 \le r < 1.85 \land \Delta y_{\text{cur}} \ge -0.02
 \end{cases}
 $$
 
-   - 凹坑内部同步写入空腔遮蔽 $\text{ao} = \min(\text{ao},\; 1 - 0.62(1 - r_{\text{boot}}^2)^{0.80})$。仅当 `dirty == true` 时将 `128×128` 纹理经 `assets.insert_with_id` 原地热更上传至 GPU（64 KiB/次，仅在踩出新脚印的帧触发，零 GC 与管线重建开销）。
+   - 凹坑内部同步叠乘空腔遮蔽与冷蓝阴影色调，并由 `geometry_vis.slang` + `material_resolve.slang` 执行对称顶点位移及 `rvtApplyHeightDetail` 4-Tap 法线扰动。退出冬季（`winter_w < 0.25`）或周期回绕时调用 `rvt.clear_dynamic_stamps(rvt_vol)` 自动脏刷复原平整地面。
 
 ### 3.6 UE6 Niagara 四季天气粒子与 UAF 风格化角色
 
@@ -384,7 +352,8 @@ $$
 | 秋季落叶飞过亮空时呈现纯白色块 | `Additive` 混合将高亮度落叶直接叠加到亮天背景上过曝截断 | 将 `MeadowAutumnLeaves` 改为 `SpriteBlend::AlphaBlend`，保留饱满焦橙/赭红秋叶剪影 |
 | 场景受光偏平、缺乏立体光影层次 | 初期太阳偏正面平射 | 调整为戏剧性 3/4 左上方斜阳 `normalize(-0.78, 0.46, 0.42)`（`exposure_ev = -0.65`），投下宽阔清透的右后方冷阴影 |
 | 角色在前景奔跑时双脚下陷约 `0.55 m` | 静态物理底板位于 $y = 0.0$ 而前期前景丘陵延伸至角色路径 | `terrain_height` 在中央活动区 $r < 6.2\text{ m}$ 平滑阻尼归零至 $y = 0.0$，并确保前景土坡避开奔跑轨迹 |
-| 18 秒离线录屏最末帧出现单帧跳回盛夏 | 精确 `t = 18.000 s` 时 `elapsed % 18.0 == 0.0` | `MeadowClock::cycle_time` 对 `[17.999, 18.05] s` 钳位返回 `17.999 s` |
+| **18 秒离线录屏最末帧出现单帧跳回盛夏** | 精确 `t = 18.000 s` 时 `elapsed % 18.0 == 0.0` | `MeadowClock::cycle_time` 对 `[17.999, 18.05] s` 钳位返回 `17.999 s` |
+| **秋冬连续渐变期间 RVT 精细前景瓦片延迟翻转** | 连续每帧 `invalidate_all()` 固定优先粗 Mip 导致前景 Mip-0 瓦片饥饿 | `RuntimeVirtualTexture` 新增 `dirty_frame` 防饥饿轮转老化（最久脏页优先）与 $2\times$ 脏刷新突发预算（上限 32 瓦片/帧），1–2 帧同步完成全草甸变色 |
 
 ### 4.2 运行、录屏与全量校验命令
 
@@ -403,13 +372,13 @@ cargo clippy -p engine-assets -p engine-shader-build -p engine-render-core -p re
 cargo test -p citadel-studio --bin citadel-studio packages::tests
 ```
 
-### 4.3 RTX 5070 真机实测数据（1280×720 · 18 s 完整三季实录）
+### 4.3 RTX 5070 真机实测数据（1280×720 · 升级系统性 RVT 后实测）
 
 | 实测指标 | 实测结果 | 说明 |
 | :--- | :---: | :--- |
-| **平均 Game Thread 耗时 (`GT`)** | **`0.35 ms`** | 含 `SeasonController`、760 簇交互草地、`SnowDisplacementMap` 雕刻与 UAF 动画 |
-| **平均 Render Thread 耗时 (`RT`)** | **`3.19 ms`** | 含双缓冲 `GpuStylizedParams`、`SnowDisplacementMap` 增量上传与 RDG 编排 |
-| **平均 RHI / GPU 提交耗时 (`RHI`)** | **`4.24 ms`（≈ 235 FPS）** | 全开启光追阴影、GI、风格化积云天空、Niagara 天气粒子与 `M_PP_SaturatedPenumbra` |
-| **帧间亮度稳定性 (`Avg dLuma`)** | **`0.180 / 255`** | 跨越三季大幅色调/光照切换全程平滑无闪烁 |
-| **资源生命周期验证 (`--validate-resources`)** | **`faults: 0`** | `created: 666, live: 0, destroyed: 666, checked_references: 35688` |
-| **静态检查与单元测试** | **全部通过** | `clippy -D warnings` 零警告；`packages::tests` 3 场景发现断言通过 |
+| **零回读 60 帧基准吞吐 (`--benchmark 60`)** | **`214.0 FPS` (`4.67 ms/f`)** | `GT 0.14 ms \| RT 1.20 ms \| RHI submit 0.31 ms \| GPU slot-wait 3.29 ms` |
+| **18 s 三季完整录屏平均耗时** | **GT `0.26 ms` / RT `1.10 ms` / RHI `4.17 ms`** | 含 `SeasonController`、760 簇交互草地、系统性 RVT 实时烘焙与 Niagara 天气粒子 |
+| **RVT 物理池运行遥测 (`RVT Physical`)** | **`1 Vol \| 1 Writer \| 256/256 槽`** | `Baked 2/f \| Dirty 0 \| Evicted 2 \| Invalidations 102`，`TexturePool = 117.15 MiB` |
+| **帧间亮度稳定性 (`Avg dLuma`)** | **`0.167 / 255`** | 跨越夏 $\to$ 秋 $\to$ 冬三季切换全程丝滑无棋盘跳变 |
+| **资源生命周期验证 (`--validate-resources`)** | **`faults: 0`** | `created: 726, live: 0, destroyed: 726, checked_references: 34141` |
+| **静态检查与单元测试** | **全部通过** | 全工作区 `clippy -D warnings` 零警告；`rvt::tests` / `module_boundaries` / `render_systems::tests` / `packages::tests` 全绿 |

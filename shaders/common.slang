@@ -102,7 +102,18 @@ static const uint MAT_FLAG_TRIPLANAR_LAYERS = 1u << 3;
 static const uint MAT_FLAG_UV_LUT           = 1u << 4;
 static const uint MAT_FLAG_COVERAGE_PAIR      = 1u << 5;
 static const uint MAT_FLAG_BASE_SCALE         = 1u << 6;
-static const uint MAT_FLAG_WORLD_DISPLACEMENT = 1u << 7;
+static const uint MAT_FLAG_RVT_SAMPLE_SURFACE = 1u << 7;
+static const uint MAT_FLAG_RVT_SAMPLE_HEIGHT  = 1u << 8;
+static const uint MAT_FLAG_RVT_WRITER         = 1u << 9;
+
+static const uint RVT_VOL_FLAG_ACTIVE      = 1u << 0;
+static const uint RVT_VOL_FLAG_HAS_SURFACE = 1u << 1;
+static const uint RVT_VOL_FLAG_HAS_HEIGHT  = 1u << 2;
+
+static const uint RVT_STAMP_SNOW_FOOTPRINT = 0u;
+static const uint RVT_STAMP_COLOR_DECAL    = 1u;
+static const uint RVT_STAMP_TRACK_GROOVE   = 2u;
+static const uint RVT_STAMP_HEIGHT_SCULPT  = 3u;
 
 static const uint ASSEMBLY_PART_NONE = 0xFFFFFFFFu;
 

@@ -122,6 +122,9 @@ pub struct GpuCamera {
     pub previous_eye: [f32; 4],
     pub previous_jitter: [f32; 2],
     pub atmosphere_bda: u64,
+    /// BDA of per-frame `GpuRvtVolumeTable` (`0` when the scene has no active RVT volumes).
+    pub rvt_table_bda: u64,
+    pub rvt_pad: u64,
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -443,6 +446,7 @@ pub struct RenderScene {
     pub primary_shadow_light_idx: u32,
     pub skin_matrices: Vec<Mat4>,
     pub vfx: engine_vfx::VfxFramePacket,
+    pub rvt: crate::virtual_texture::RvtFramePacket,
 }
 #[derive(Clone, Debug)]
 enum RenderBatch {

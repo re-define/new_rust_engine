@@ -100,6 +100,10 @@ pub struct DynamicFrameBuffers {
     pub atmosphere_buf: GpuBuffer,
     /// Double-buffered 112-byte data-driven `GpuStylizedParams` uniform buffer.
     pub stylized_buf: GpuBuffer,
+    /// Double-buffered 400-byte active RVT volume descriptor table (`cam.rvt_table_bda`).
+    pub rvt_table_buf: GpuBuffer,
+    /// Double-buffered dynamic/static RVT stamp overlay array (`GpuRvtStamp[RVT_MAX_STAMPS]`).
+    pub rvt_stamps_buf: GpuBuffer,
     /// Feedback table of tile keys and sample counts.
     pub svt_feedback_buf: GpuBuffer,
     pub svt_feedback_readback_buf: GpuBuffer,
@@ -361,6 +365,25 @@ impl DynamicFrameBuffers {
                 b.write_mapped(0, bytemuck::bytes_of(&crate::GpuStylizedParams::default()))?;
                 b
             },
+            rvt_table_buf: {
+                let mut b = buffer(
+                    MemoryClass::Frame,
+                    "RvtVolumeTable",
+                    std::mem::size_of::<crate::GpuRvtVolumeTable>() as u64,
+                    usage,
+                    MemoryLocation::CpuToGpu,
+                )?;
+                b.write_mapped(0, bytemuck::bytes_of(&crate::GpuRvtVolumeTable::default()))?;
+                b
+            },
+            rvt_stamps_buf: buffer(
+                MemoryClass::Frame,
+                "RvtStamps",
+                (crate::layout::rvt::MAX_STAMPS as usize
+                    * std::mem::size_of::<crate::GpuRvtStamp>()) as u64,
+                Usage::STORAGE_BUFFER,
+                MemoryLocation::CpuToGpu,
+            )?,
             svt_feedback_buf: buffer(
                 MemoryClass::Frame,
                 "SvtFeedback",

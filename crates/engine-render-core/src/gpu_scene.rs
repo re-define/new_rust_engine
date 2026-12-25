@@ -159,7 +159,7 @@ pub struct GpuSceneCache {
     /// Persistent `GpuOnly` Mesh Table (`GpuMeshTableEntry[MAX_MESHES]`) replacing 3×8B BDAs per instance!
     pub mesh_table_buf: GpuBuffer,
     free_mesh_indices: Vec<u32>,
-    deletions: Arc<DeferredDeletionQueue>,
+    pub(crate) deletions: Arc<DeferredDeletionQueue>,
     memory: memory::MemoryMonitor,
     asset_changes: pools::AssetChanges,
     pending_mesh_uploads: BTreeMap<u32, GpuMeshTableEntry>,
@@ -193,6 +193,10 @@ pub struct GpuSceneCache {
     pub max_scene_bvh_depth: u32,
     /// Decoupled Virtual Texture & Physical Cache Subsystem (opaque `VirtualTextureId` -> `GpuVtDescriptor[]`)!
     pub vt: VirtualTextureSystem,
+    /// Systematic UE6-modeled Runtime Virtual Texture GPU runtime (lazy-allocated only when volumes exist).
+    pub rvt: crate::virtual_texture::RvtGpuRuntime,
+    /// Dense `mesh_idx -> (index_buffer, index_type, index_count)` lookup for traditional indexed RVT writers.
+    mesh_index_info: Vec<Option<(BufferHandle, IndexType, u32)>>,
     /// Real P2 Cluster-Page-Level On-Demand Virtual Geometry Streaming Engine (`64 KiB` Root + `128 KiB` Streaming)!
     pub geom_streaming: GeometryStreamingSystem,
     /// Persistent Dirty-Tracked `GpuOnly` Material Table (`GpuMaterial[MAX_MATERIALS]`, zero per-frame rewrite!)
@@ -427,6 +431,8 @@ impl GpuSceneCache {
             dirty_patch_count: 0,
             max_scene_bvh_depth: 1,
             vt,
+            rvt: crate::virtual_texture::RvtGpuRuntime::default(),
+            mesh_index_info: Vec::new(),
             geom_streaming,
             material_table_buf,
             surfaces: surfaces::SurfacePool::default(),
@@ -537,7 +543,26 @@ impl GpuSceneCache {
             }
         }
         self.geom_streaming.declare_resources(frame)?;
+        self.rvt.declare_resources(frame)?;
         self.vt.declare_resources(frame)
+    }
+
+    /// Track all active RVT physical atlases & page tables for read-only sampling in an RDG pass.
+    pub fn rvt_read_accesses(
+        &self,
+        slot: usize,
+        rdg: &mut crate::GpuSystemGraph,
+        images: &mut Vec<crate::RdgImageAccess>,
+        buffers: &mut Vec<(crate::RdgBufferId, crate::RdgBufferUsage)>,
+        buf_usage: crate::RdgBufferUsage,
+    ) {
+        self.rvt.track_read_accesses(
+            rdg,
+            self.frame_bufs[slot].rvt_table_buf.handle,
+            images,
+            buffers,
+            buf_usage,
+        );
     }
     fn next_geometry_revision(&mut self) -> u32 {
         self.geometry_revision = self.geometry_revision.wrapping_add(1);
@@ -610,6 +635,10 @@ impl GpuSceneCache {
                         index_count: count,
                     },
                 );
+                if (mesh_idx as usize) >= self.mesh_index_info.len() {
+                    self.mesh_index_info.resize(mesh_idx as usize + 1, None);
+                }
+                self.mesh_index_info[mesh_idx as usize] = None;
                 self.meshes.insert(
                     key,
                     GpuMeshBuffers {
@@ -734,6 +763,10 @@ impl GpuSceneCache {
                 index_count: count,
             },
         );
+        if (mesh_idx as usize) >= self.mesh_index_info.len() {
+            self.mesh_index_info.resize(mesh_idx as usize + 1, None);
+        }
+        self.mesh_index_info[mesh_idx as usize] = Some((index_buf.handle, index_type, count));
         self.meshes.insert(
             key,
             GpuMeshBuffers {

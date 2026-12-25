@@ -498,6 +498,17 @@ pub(super) fn print_summary(
         mib(last_stream.geom_total_streamable_bytes),
     );
     println!(
+        "RVT Physical    : Volumes {} | Writers {} | Resident {}/{} tiles | Baked {}/f | Dirty {} | Evicted {} | Invalidations {}",
+        last_stream.rvt_volumes,
+        last_stream.rvt_writers,
+        last_stream.rvt_stats.pages_resident,
+        last_stream.rvt_stats.physical_capacity,
+        last_stream.rvt_stats.pages_baked_this_frame,
+        last_stream.rvt_stats.pages_dirty_pending,
+        last_stream.rvt_stats.pages_evicted_this_frame,
+        last_stream.rvt_stats.dirty_invalidations_total,
+    );
+    println!(
         "Streaming/Sim   : Migrations {} | Chunks Loaded {} / Unloaded {} | Physics Contacts {}",
         cpu.sum_migrations, cpu.sum_chunks_loaded, cpu.sum_chunks_unloaded, cpu.sum_contacts
     );

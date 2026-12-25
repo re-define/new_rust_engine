@@ -30,6 +30,7 @@ pub(crate) struct SurfacePool {
     entries: HashMap<MaterialKey, Entry>,
     slot_double_sided: Vec<bool>,
     slot_cutout: Vec<bool>,
+    slot_rvt_writer: Vec<bool>,
     slot_touched: Vec<u64>,
     slot_textures: Vec<[TextureKey; 7]>,
     references: HashMap<TextureKey, usize>,
@@ -56,6 +57,14 @@ impl SurfacePool {
     #[inline]
     pub(super) fn is_cutout(&self, slot: u32) -> bool {
         self.slot_cutout.get(slot as usize).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub(super) fn is_rvt_writer(&self, slot: u32) -> bool {
+        self.slot_rvt_writer
+            .get(slot as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     #[inline]
@@ -322,6 +331,12 @@ impl GpuSceneCache {
             self.surfaces.slot_cutout.resize(s_idx + 1, false);
         }
         self.surfaces.slot_cutout[s_idx] = is_cutout;
+        let is_rvt_writer =
+            (encoded.extra_slots[3] & engine_assets::MaterialFlags::RVT_WRITER.0) != 0;
+        if self.surfaces.slot_rvt_writer.len() <= s_idx {
+            self.surfaces.slot_rvt_writer.resize(s_idx + 1, false);
+        }
+        self.surfaces.slot_rvt_writer[s_idx] = is_rvt_writer;
         let entry = self.surfaces.entries.get_mut(&key).unwrap();
         entry.cutout = is_cutout;
         entry.interpreted = encoded.program != 0;

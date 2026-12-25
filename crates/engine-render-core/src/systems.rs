@@ -521,6 +521,23 @@ impl RenderSystemGraph {
                     )?;
                     copies.extend(buffers);
                     image_copies = images;
+                    let fb = &mut scene.frame_bufs[slot];
+                    scene.rvt.tick_and_upload(
+                        &scene.device,
+                        &scene.bindless,
+                        &scene.deletions,
+                        &snapshot.scene.rvt,
+                        &scene.last_svt_requests,
+                        scene.surfaces.edits,
+                        scene.vt.stats.tiles_uploaded_this_frame,
+                        snapshot.time.frame_id,
+                        staging,
+                        current,
+                        completed,
+                        &mut fb.rvt_stamps_buf,
+                        &mut fb.rvt_table_buf,
+                        &mut copies,
+                    )?;
                 }
                 GeometryStreaming => {
                     copies.extend(scene.geom_streaming.install_ready_pages(
