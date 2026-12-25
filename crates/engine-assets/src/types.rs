@@ -21,6 +21,9 @@ impl MeshFlags {
     pub const PROXY_HLOD: Self = Self(1 << 4);
     /// Asset encodes `(ao, surface_class)` in `uv.xy` (read directly by voxelizer instead of heuristic height AO).
     pub const UV_BAKED_VERTEX_ATTRS: Self = Self(1 << 5);
+    /// Retain lightweight base vertex/index GPU buffers alongside the paged NDAG stream
+    /// (used by NDAG meshes that also rasterize top-down into Runtime Virtual Textures).
+    pub const RETAIN_BASE_BUFFERS: Self = Self(1 << 6);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -419,6 +422,13 @@ impl MaterialFlags {
     pub const RVT_SAMPLE_HEIGHT: Self = Self(1 << 8);
     /// Entity mesh renders top-down orthographically INTO active RVT physical tiles during `RvtBake`.
     pub const RVT_WRITER: Self = Self(1 << 9);
+    /// Enables UE6-modeled Nanite Tessellation (Immediate Dice + 6-level recursive PatchSplit + PatchRasterize)
+    /// and 2-iteration displaced barycentric resolve in `MaterialResolve`.
+    pub const TESSELLATE_DISPLACE: Self = Self(1 << 10);
+    /// Enables crack-free Phong / PN-Triangles curved surface smoothing during Nanite Tessellation.
+    pub const TESSELLATE_PN: Self = Self(1 << 11);
+    /// Enables texture or procedural heightmap micro-relief displacement during Nanite Tessellation.
+    pub const TESSELLATE_HEIGHT_MAP: Self = Self(1 << 12);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -468,6 +478,8 @@ pub struct MaterialAsset {
     pub detail_tex_a: Option<AssetHandle<TextureAsset>>,
     pub detail_tex_b: Option<AssetHandle<TextureAsset>>,
     pub detail_tex_c: Option<AssetHandle<TextureAsset>>,
+    /// Linear heightmap texture sampled during Nanite Tessellation (`MaterialFlags::TESSELLATE_HEIGHT_MAP`).
+    pub displacement_tex: Option<AssetHandle<TextureAsset>>,
     /// Secondary linear color for `MaterialFlags::VERTEX_PALETTE` (e.g. wood/bark when `uv.y < 0.25`).
     pub vertex_palette_secondary: [f32; 3],
     /// Tip/highlight linear color for `MaterialFlags::VERTEX_PALETTE` (`uv.y -> 1.0`).
@@ -486,6 +498,16 @@ pub struct MaterialAsset {
     /// Conservative NDAG displacement bounds, in world meters and mesh units respectively.
     pub max_world_offset: f32,
     pub max_local_displacement: f32,
+    /// Neutral height center in `[0..1]` for texture heightmap displacement (`0.5` = signed around mid-gray).
+    pub displacement_center: f32,
+    /// Projected pixel size threshold at which Nanite Tessellation fades out (`0.0` = no distance fade).
+    pub displacement_fade_px: f32,
+    /// Phong / PN-Triangles surface curvature smoothing factor in `[0..1]` (`MaterialFlags::TESSELLATE_PN`).
+    pub tessellation_pn_strength: f32,
+    /// UV tiling multiplier / uniform density scale for displacement heightmap sampling.
+    pub displacement_uv_scale: f32,
+    /// Target pixels per diced micro-triangle edge (UE6 default `2.0` px -> `InvDiceRate = 0.5`).
+    pub tessellation_dice_rate: f32,
 }
 
 impl Default for MaterialAsset {
@@ -511,6 +533,7 @@ impl Default for MaterialAsset {
             detail_tex_a: None,
             detail_tex_b: None,
             detail_tex_c: None,
+            displacement_tex: None,
             vertex_palette_secondary: [0.15, 0.10, 0.065],
             vertex_palette_tip: [0.55, 0.63, 0.71],
             vertex_palette_tip_blend: 0.0,
@@ -520,6 +543,11 @@ impl Default for MaterialAsset {
             water_wave_params: [1.0, 0.0, 0.0, 0.0],
             max_world_offset: 0.,
             max_local_displacement: 0.,
+            displacement_center: 0.5,
+            displacement_fade_px: 0.0,
+            tessellation_pn_strength: 0.65,
+            displacement_uv_scale: 1.0,
+            tessellation_dice_rate: 2.0,
         }
     }
 }

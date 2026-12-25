@@ -3,15 +3,15 @@
 use super::*;
 
 type TextureKey = (AssetId, TextureUsage);
-const EMPTY: [TextureKey; 7] = [(AssetId::INVALID, TextureUsage::Color); 7];
-fn bindings(ids: [AssetId; 7], albedo: TextureUsage) -> [TextureKey; 7] {
+const EMPTY: [TextureKey; 8] = [(AssetId::INVALID, TextureUsage::Color); 8];
+fn bindings(ids: [AssetId; 8], albedo: TextureUsage) -> [TextureKey; 8] {
     use TextureUsage::*;
     let roles = [
-        albedo, NormalMap, LinearData, LutPalette, Color, Color, Color,
+        albedo, NormalMap, LinearData, LutPalette, Color, Color, Color, LinearData,
     ];
     std::array::from_fn(|i| (ids[i], roles[i]))
 }
-fn active(keys: [TextureKey; 7]) -> impl Iterator<Item = TextureKey> {
+fn active(keys: [TextureKey; 8]) -> impl Iterator<Item = TextureKey> {
     keys.into_iter().filter(|(id, _)| id.is_valid())
 }
 #[derive(Clone, Copy)]
@@ -20,7 +20,7 @@ struct Entry {
     cutout: bool,
     interpreted: bool,
     transmissive: bool,
-    textures: [TextureKey; 7],
+    textures: [TextureKey; 8],
     touched: u64,
     assemblies: u32,
 }
@@ -32,7 +32,7 @@ pub(crate) struct SurfacePool {
     slot_cutout: Vec<bool>,
     slot_rvt_writer: Vec<bool>,
     slot_touched: Vec<u64>,
-    slot_textures: Vec<[TextureKey; 7]>,
+    slot_textures: Vec<[TextureKey; 8]>,
     references: HashMap<TextureKey, usize>,
     free: Vec<u32>,
     pub(super) epoch: u64,
@@ -127,7 +127,7 @@ impl SurfacePool {
     fn rebind(
         &mut self,
         key: MaterialKey,
-        ids: [TextureKey; 7],
+        ids: [TextureKey; 8],
         mut release: impl FnMut(TextureKey),
     ) {
         let entry = self.entries.get_mut(&key).unwrap();
@@ -159,7 +159,7 @@ impl SurfacePool {
         self.free.push(old.slot);
     }
     #[inline]
-    pub(super) fn textures_for_slot(&self, slot: u32) -> Option<&[TextureKey; 7]> {
+    pub(super) fn textures_for_slot(&self, slot: u32) -> Option<&[TextureKey; 8]> {
         self.slot_textures.get(slot as usize)
     }
     pub(super) fn pin(&mut self, key: MaterialKey) {
@@ -301,14 +301,14 @@ impl GpuSceneCache {
         self.surfaces.rebind(key, ids, |(id, usage)| {
             self.vt.release_asset(id, usage, retire)
         });
-        let mut textures = [u32::MAX; 7];
+        let mut textures = [u32::MAX; 8];
         for (out, (id, usage)) in textures.iter_mut().zip(ids) {
             if id.is_valid() {
                 *out = self.vt.resolve_or_upload(id, assets, usage)?;
             }
         }
-        let [albedo, normal, orm, lut, a, b, c] = textures;
-        let mut encoded = encode_material_gpu(&m, albedo, lut, normal, orm, a, b, c);
+        let [albedo, normal, orm, lut, a, b, c, disp] = textures;
+        let mut encoded = encode_material_gpu(&m, albedo, lut, normal, orm, a, b, c, disp);
         let tag = engine_assets::BakeSurface::new(&m, assets).voxel_tag();
         encoded.displacement[2] = (tag & 0xffff) as f32;
         encoded.displacement[3] = (tag >> 16) as f32;
@@ -359,7 +359,7 @@ mod tests {
         let tex = AssetId::from_path("tex");
         let mut released = Vec::new();
         let slot = pool.insert(a);
-        let mut ids = [AssetId::INVALID; 7];
+        let mut ids = [AssetId::INVALID; 8];
         ids[0] = tex;
         ids[4] = tex;
         ids[1] = tex;
@@ -388,7 +388,7 @@ mod tests {
         let key = MaterialKey::new(AssetId::from_path("masked"));
         pool.insert(key);
         let tex = AssetId::from_path("leaves");
-        let mut ids = [AssetId::INVALID; 7];
+        let mut ids = [AssetId::INVALID; 8];
         ids[0] = tex;
         ids[4] = tex;
         let mut dropped = Vec::new();

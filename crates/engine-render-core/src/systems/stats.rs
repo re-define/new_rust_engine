@@ -172,6 +172,12 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.rvt_volumes = gpu_scene.rvt.volume_count();
     st.rvt_writers = gpu_scene.rvt.writers().len() as u32;
     st.rvt_stats = gpu_scene.rvt.aggregate_stats();
+    st.tess_clusters = ca[cluster_args::STAT_TESS_CLUSTERS];
+    st.tess_immediate_tris = ca[cluster_args::STAT_TESS_IMMEDIATE_TRIS];
+    st.tess_split_patches = ca[cluster_args::STAT_TESS_SPLIT_PATCHES];
+    st.tess_visible_patches = ca[cluster_args::STAT_TESS_VISIBLE_PATCHES];
+    st.tess_patch_tris = ca[cluster_args::STAT_TESS_PATCH_TRIS];
+    st.tess_occluded_patches = ca[cluster_args::STAT_TESS_OCCLUDED_PATCHES];
     let gs = gpu_scene.geom_streaming.stats;
     st.geom_root_pages_resident = gs.root_pages_resident;
     st.geom_root_pages_capacity = gs.root_pages_capacity;

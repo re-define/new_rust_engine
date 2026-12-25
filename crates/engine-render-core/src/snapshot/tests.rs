@@ -15,7 +15,7 @@ fn material_culling_envelope_keeps_world_and_local_units_separate() {
         ..Default::default()
     };
     mat.water_wave_params[1] = 0.18;
-    let pack = |m| encode_material_gpu(m, 0, 0, 0, 0, 0, 0, 0).displacement;
+    let pack = |m| encode_material_gpu(m, 0, 0, 0, 0, 0, 0, 0, 0).displacement;
     assert_eq!(pack(&mat), [0.18, 0.35, 0., 0.]);
     assert_eq!(pack(&MaterialAsset::default()), [0.; 4]);
 }

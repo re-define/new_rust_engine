@@ -34,7 +34,7 @@ flowchart LR
     end
 
     subgraph RT["Render Thread (TextureStreaming & InstanceSync)"]
-        Sync["GpuSceneCache::sync_instances\n收集所有 MAT_FLAG_RVT_WRITER 传统索引绘制\n(RvtWriterDraw + 世界包围球)"]
+        Sync["GpuSceneCache::sync_instances\n收集所有 MAT_FLAG_RVT_WRITER 写入网格\n(传统索引网格 + 带 RETAIN_BASE_BUFFERS 的 NDAG 细分地形)"]
         Tick["RvtGpuRuntime::tick_and_upload\n1. 路由统一 VT 反馈 (vt_id >= 2044)\n2. 应用全量失效 / SurfacePool 编辑 / SVT 刷新 / 脏矩形 / Preload\n3. 调度预算内 RvtBakeJob (含 2× 脏刷新突发上限 32)\n4. Staging 上传页表 SSBO + 写 rvt_stamps_buf / rvt_table_buf"]
         Sync --> Tick
     end
@@ -42,7 +42,7 @@ flowchart LR
     subgraph GPU["GPU RDG 流水线 (Vulkan 1.3 · Sync2 全自动同步)"]
         BakeA["RvtBake::RvtRasterTile_i (GraphicsSecondary)\n136×136 共享暂存 MRT (Color/NormalRough/Height + Rev-Z Depth)\n顶视正交光栅 RVT_WRITER 网格并调用 evaluateSurface()"]
         BakeB["RvtBake::RvtFinalizeTile_i (Compute 17×17×1 WG)\n叠合 SnowFootprint / ColorDecal / TrackGroove / HeightSculpt\n写入持久 2176×2176 物理图集"]
-        Geo["HardwareRaster / RecoveryHardwareRaster (vs_main)\nCase 4: rvtSampleDisplacementDelta 驱动顶点法向位移"]
+        Geo["HardwareRaster / TessClusters + TessPatchRaster\nCase 4: rvtSampleDisplacementDelta 驱动传统顶点或 Nanite 微三角位移"]
         Mat["MaterialShadeBin_* (material_resolve + material_eval)\n• Case 1: O(1) 地形表面缓存\n• Case 2: 草地 RVT 融地着色\n• Case 3: 巨岩/道具 Mesh-to-Terrain 接触混合\n• Case 4: 4-Tap 有限差分法线 + Cavity AO\n• 写入统一 svt_feedback_buf (vt_id = 2044..2047)"]
         BakeA --> BakeB --> Geo --> Mat
     end

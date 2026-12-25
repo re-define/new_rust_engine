@@ -698,46 +698,122 @@ pub fn build_fence_segment_meshes(width: f32, height: f32) -> (MeshAsset, MeshAs
 }
 
 /// Faceted angular stylized boulder / weathered concrete rubble cluster (takes snow caps cleanly!).
+/// Watertight smooth-normal stylized boulder (`DAG_ELIGIBLE`) built for crack-free
+/// UE6 Nanite Tessellation (Phong/PN silhouette smoothing + heightmap micro-relief displacement).
 pub(crate) fn build_stylized_boulder_mesh(seed_in: u32) -> MeshAsset {
-    let mut acc = MeshAcc::default();
     let rings = 6u32;
-    let segs = 9u32;
-    let mut grid = vec![Vec3::ZERO; ((rings + 1) * (segs + 1)) as usize];
+    let segs = 10u32;
+    let stride = segs + 1;
+    let vert_count = ((rings + 1) * stride) as usize;
+    let mut grid = vec![Vec3::ZERO; vert_count];
 
     for r in 0..=rings {
         let vr = r as f32 / rings as f32;
         let phi = vr * PI;
+        let sp = phi.sin();
+        let cp = phi.cos();
         for s in 0..=segs {
-            let th = (s % segs) as f32 / segs as f32 * TAU;
-            let mut local_seed = seed_in ^ (r * 73856093) ^ ((s % segs) * 19349663);
-            let jitter = 0.72 + det_rand(&mut local_seed) * 0.56;
-            let sp = phi.sin();
-            let cp = phi.cos();
+            let s_wrap = s % segs;
+            // Poles share a single identical jittered position across all longitude slices!
+            let key_s = if r == 0 || r == rings { 0 } else { s_wrap };
+            let th = s_wrap as f32 / segs as f32 * TAU;
+            let mut local_seed = seed_in ^ (r * 73856093) ^ (key_s * 19349663);
+            let jitter = 0.74 + det_rand(&mut local_seed) * 0.50;
             let mut p = Vec3::new(sp * th.cos(), cp * 0.85, sp * th.sin()) * jitter;
             // Flatten underside slightly so boulders seat solidly on hillsides
             if p.y < -0.25 {
                 p.y = -0.25 + (p.y + 0.25) * 0.3;
             }
-            // Angular bevel pinch near upper ridge
             p.x *= 1.15;
             p.z *= 0.92;
-            grid[(r * (segs + 1) + s) as usize] = p;
+            grid[(r * stride + s) as usize] = p;
         }
     }
-    let stride = segs + 1;
+
+    // Build indexed triangles and accumulate smooth welded normals across longitude seams & poles
+    // so normal-aligned displacement is 100% watertight and crack-free!
+    let mut indices = Vec::with_capacity((rings * segs * 6) as usize);
+    let mut welded_nrm = vec![Vec3::ZERO; ((rings + 1) * segs) as usize];
+    let mut pole_top_n = Vec3::ZERO;
+    let mut pole_bot_n = Vec3::ZERO;
+
+    let mut accum_tri = |ia: u32, ib: u32, ic: u32| {
+        let pa = grid[ia as usize];
+        let pb = grid[ib as usize];
+        let pc = grid[ic as usize];
+        let fnrm = (pb - pa).cross(pc - pa);
+        if fnrm.length_squared() < 1e-10 {
+            return;
+        }
+        indices.extend_from_slice(&[ia, ib, ic]);
+        for idx in [ia, ib, ic] {
+            let r = idx / stride;
+            let s = (idx % stride) % segs;
+            if r == 0 {
+                pole_top_n += fnrm;
+            } else if r == rings {
+                pole_bot_n += fnrm;
+            } else {
+                welded_nrm[(r * segs + s) as usize] += fnrm;
+            }
+        }
+    };
+
     for r in 0..rings {
         for s in 0..segs {
-            let a = grid[(r * stride + s) as usize];
-            let b = grid[(r * stride + s + 1) as usize];
-            let c = grid[((r + 1) * stride + s) as usize];
-            let d = grid[((r + 1) * stride + s + 1) as usize];
-            let n1 = (b - a).cross(c - a).normalize_or(Vec3::Y);
-            let n2 = (d - b).cross(c - b).normalize_or(Vec3::Y);
-            acc.push_tri(a, b, c, n1, n1, n1, [0.85, 0.5], [0.85, 0.5], [0.85, 0.5]);
-            acc.push_tri(b, d, c, n2, n2, n2, [0.85, 0.5], [0.85, 0.5], [0.85, 0.5]);
+            let a = r * stride + s;
+            let b = a + 1;
+            let c = (r + 1) * stride + s;
+            let d = c + 1;
+            // Outward CCW winding matching `push_sphere`
+            if r > 0 {
+                accum_tri(a, b, c);
+            }
+            if r + 1 < rings {
+                accum_tri(b, d, c);
+            }
         }
     }
-    acc.finish("Meadow_StylizedBoulder")
+
+    let top_n = pole_top_n.normalize_or(Vec3::Y);
+    let bot_n = pole_bot_n.normalize_or(Vec3::NEG_Y);
+    let mut positions = Vec::with_capacity(vert_count);
+    let mut normals = Vec::with_capacity(vert_count);
+    let mut uvs = Vec::with_capacity(vert_count);
+
+    for r in 0..=rings {
+        let vr = r as f32 / rings as f32;
+        for s in 0..=segs {
+            let vs = s as f32 / segs as f32;
+            let idx = (r * stride + s) as usize;
+            positions.push(grid[idx].to_array());
+            let n = if r == 0 {
+                top_n
+            } else if r == rings {
+                bot_n
+            } else {
+                welded_nrm[(r * segs + (s % segs)) as usize].normalize_or(Vec3::Y)
+            };
+            normals.push(n.to_array());
+            uvs.push([vs, vr]);
+        }
+    }
+
+    let mut mesh = MeshAsset {
+        name: format!("Meadow_StylizedBoulder_{seed_in}"),
+        positions,
+        normals,
+        uvs,
+        joints: Vec::new(),
+        weights: Vec::new(),
+        indices,
+        bounds_center: [0.0; 3],
+        bounds_radius: 1.5,
+        flags: MeshFlags::DAG_ELIGIBLE,
+        bake_surface: None,
+    };
+    mesh.compute_bounds();
+    mesh
 }
 
 /// Cute Winter-only Snowman (snow body + crimson scarf + carrot nose/twig arms) & Traveler Backpack!

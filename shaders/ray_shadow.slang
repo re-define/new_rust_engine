@@ -50,7 +50,17 @@ void cs_main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
                 float radius = cam.shadow_direction_radius.w;
                 uint seed = mixBits(px.x + size.x * px.y) ^ cam.screen_and_counts.w;
                 float3 dir = normalize(sun + radius * sampleDisk(sun, seed));
-                visibility = shadowRay(cam, pc.tlas, pc.cutouts, offsetSurface(p, n, dir), dir, 10000.0) ? 0 : 1;
+                float3 ray_orig = offsetSurface(p, n, dir);
+                // Prevent displaced micro-geometry valleys from self-shadowing against undisplaced TLAS proxy meshes.
+                if (cam.surface_bda != 0 && cam.cull_materials_bda != 0) {
+                    uint mat_id = ((uint*)cam.surface_bda)[px.y * size.x + px.x] & 1023u;
+                    GpuMaterial smat = ((GpuMaterial*)cam.cull_materials_bda)[mat_id];
+                    if ((smat.extra_slots.w & MAT_FLAG_TESSELLATE_DISPLACE) != 0u) {
+                        float disp_bias = clamp(smat.displacement.x + smat.displacement.y, 0.0, 0.35);
+                        ray_orig += n * disp_bias;
+                    }
+                }
+                visibility = shadowRay(cam, pc.tlas, pc.cutouts, ray_orig, dir, 10000.0) ? 0 : 1;
             }
         }
     }

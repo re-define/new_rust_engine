@@ -30,7 +30,8 @@
 | 子系统 / 文件路径 | 核心职责与关键公开类型 |
 | :--- | :--- |
 | [`Cargo.toml`](../../crates/engine-render-core/Cargo.toml) / [`build.rs`](../../crates/engine-render-core/build.rs) / [`src/lib.rs`](../../crates/engine-render-core/src/lib.rs) | 依赖配置、构建期并行烘焙 `stbn.rgba8` + 编译 `ray_skin.comp.spv`、公共符号导出 |
-| [`src/layout.rs`](../../crates/engine-render-core/src/layout.rs) | Rust 与 `engine_layout.slang` 单一真源常量表（`cluster_args` 880B、`feedback` 142 槽、`svt`、`culling`、`draw_flags`、`lighting_stride`） |
+| [`src/layout.rs`](../../crates/engine-render-core/src/layout.rs) | Rust 与 `engine_layout.slang` 单一真源常量表（`cluster_args` 1296 B、`tess` 细分查表/队列常量、`feedback` 142 槽、`svt`、`rvt`、`culling`、`draw_flags`、`lighting_stride`） |
+| [`src/tessellation.rs`](../../crates/engine-render-core/src/tessellation.rs) | UE6 对标零裂缝 `TessellationTableData`（560 常规 `<= 14` + 120 立即 `<= 8` 模式，`snap_at_edges` + 32 槽 FIFO 窗口约束）与持久化 `GpuTessellationTable` 上传 |
 | [`src/context.rs`](../../crates/engine-render-core/src/context.rs) / [`src/blackboard.rs`](../../crates/engine-render-core/src/blackboard.rs) / [`src/pipeline_registry.rs`](../../crates/engine-render-core/src/pipeline_registry.rs) | `RenderContext`（含 `read_exposure`、`pixel_history`、`compute_buffer`、`record_depth_batches`）、`RenderRequests`、`RenderSystem`、`RenderBlackboard`、`PipelineRegistry`、`FeatureStorage` |
 | [`src/systems.rs`](../../crates/engine-render-core/src/systems.rs) + [`systems/output.rs`](../../crates/engine-render-core/src/systems/output.rs) / [`systems/stats.rs`](../../crates/engine-render-core/src/systems/stats.rs) | `RenderSystemGraph`（16 个内建帧系统 + 动态特性插槽、自动推导 `TransientLifetimePlan`）、帧尾读回与统计汇总 |
 | [`src/config.rs`](../../crates/engine-render-core/src/config.rs) / [`src/exposure.rs`](../../crates/engine-render-core/src/exposure.rs) / [`src/history.rs`](../../crates/engine-render-core/src/history.rs) / [`src/signals.rs`](../../crates/engine-render-core/src/signals.rs) / [`src/streaming.rs`](../../crates/engine-render-core/src/streaming.rs) / [`src/reconstruction.rs`](../../crates/engine-render-core/src/reconstruction.rs) + [`reconstruction/images.rs`](../../crates/engine-render-core/src/reconstruction/images.rs) | 渲染配置开关、`CameraExposure`（`EV100`）、`ViewHistory` / `HistorySignal` 细粒度历史失效矩阵、跨特性共享信号句柄、`Reconstruction` 分辨率与引导图像管理 |
@@ -73,9 +74,9 @@ $$
 
 | GPU 结构体 | 精确字节数 | 用途与关键对齐设计 |
 | :--- | :---: | :--- |
-| `GpuCamera` | **864 B** | 相机矩阵、Reverse-Z 视锥平面、LWC 原点残差、`cache_anchor`（4 m 格）、`rvt_table_bda`、全子系统 BDA 句柄 |
+| `GpuCamera` | **880 B** | 相机矩阵、Reverse-Z 视锥平面、LWC 原点残差、`cache_anchor`（4 m 格）、`rvt_table_bda`、`tess_offsets_bda` / `tess_verts_indices_bda`、全子系统 BDA 句柄 |
 | `GpuRvtVolumeTable` / `GpuRvtVolume` / `GpuRvtStamp` | **400 / 96 / 64 B** | 4 体积系统性 RVT GPU 描述表、单体积物理图集槽与页表 BDA、4 类世界空间印章（足迹/贴花/车辙/雕刻） |
-| `GpuMaterial` | **208 B** | PBR + Clearcoat + Medium + Subsurface + CoverageProxy + Bindless/SVT 槽位与材质字节码指针 |
+| `GpuMaterial` | **240 B** | PBR + Clearcoat + Medium + Subsurface + CoverageProxy + 8 槽 Bindless/SVT（含第 8 槽线性位移贴图 `displacement_tex`）+ `tess_params`/`tess_extra` 细分控制参数与材质字节码指针 |
 | `GpuVisFrameDesc` | **200 B** | VisBuffer64、材质分箱列表、SVT 反馈、软/硬光栅工作队列与最近深度金字塔统一 BDA 描述表 |
 | `GpuVsmFrame` | **192 B** | 5 级相机中心 VSM Clipmap 变换矩阵与预算限流描述符 |
 | `GpuInstancePatch` | **128 B** | 精确 2 条缓存行（`dst_slot` + padding + 112 B `GpuDrawInstance`），用于脏散射更新 |
@@ -381,6 +382,7 @@ cargo test -p engine-render-core rdg::transient::tests
 cargo test -p engine-render-core rdg::validation::tests
 cargo test -p engine-render-core rdg::tests
 cargo test -p engine-render-core geometry_streaming::tests
+cargo test -p engine-render-core tessellation::tests
 cargo test -p engine-render-core virtual_texture::rvt::tests
 cargo test -p engine-render-core virtual_texture::tests
 cargo test -p engine-render-core exposure::tests

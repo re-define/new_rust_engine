@@ -87,6 +87,12 @@ pub struct DynamicFrameBuffers {
     pub brick_soft_unsorted_buf: Arc<GpuBuffer>,
     pub brick_soft_pass1_buf: Arc<GpuBuffer>,
     pub brick_soft_pass2_buf: Arc<GpuBuffer>,
+    /// UE6-modeled Nanite Tessellation recursive PatchSplit & VisiblePatch GPU work queues.
+    pub tess_split_queue_p1_buf: Arc<GpuBuffer>,
+    pub tess_split_queue_p2_buf: Arc<GpuBuffer>,
+    pub tess_occluded_patches_buf: Arc<GpuBuffer>,
+    pub tess_visible_patches_p1_buf: Arc<GpuBuffer>,
+    pub tess_visible_patches_p2_buf: Arc<GpuBuffer>,
     /// 4 blocks × 64 logarithmic depth buckets (`uint[256] = 1024B`) for Front-to-Back Voxel Sort!
     pub brick_depth_buckets_buf: GpuBuffer,
     /// Per-bin counters, offsets and indirect dispatch dimensions.
@@ -304,6 +310,11 @@ impl DynamicFrameBuffers {
             brick_soft_unsorted_buf: Arc::clone(&shared.brick_soft_unsorted_buf),
             brick_soft_pass1_buf: Arc::clone(&shared.brick_soft_pass1_buf),
             brick_soft_pass2_buf: Arc::clone(&shared.brick_soft_pass2_buf),
+            tess_split_queue_p1_buf: Arc::clone(&shared.tess_split_queue_p1_buf),
+            tess_split_queue_p2_buf: Arc::clone(&shared.tess_split_queue_p2_buf),
+            tess_occluded_patches_buf: Arc::clone(&shared.tess_occluded_patches_buf),
+            tess_visible_patches_p1_buf: Arc::clone(&shared.tess_visible_patches_p1_buf),
+            tess_visible_patches_p2_buf: Arc::clone(&shared.tess_visible_patches_p2_buf),
             brick_depth_buckets_buf: buffer(
                 MemoryClass::Visibility,
                 "BrickDepthBuckets",
@@ -459,6 +470,11 @@ pub(super) struct SharedGpuScratch {
     brick_soft_unsorted_buf: Arc<GpuBuffer>,
     brick_soft_pass1_buf: Arc<GpuBuffer>,
     brick_soft_pass2_buf: Arc<GpuBuffer>,
+    tess_split_queue_p1_buf: Arc<GpuBuffer>,
+    tess_split_queue_p2_buf: Arc<GpuBuffer>,
+    tess_occluded_patches_buf: Arc<GpuBuffer>,
+    tess_visible_patches_p1_buf: Arc<GpuBuffer>,
+    tess_visible_patches_p2_buf: Arc<GpuBuffer>,
 }
 
 impl SharedGpuScratch {
@@ -603,6 +619,36 @@ impl SharedGpuScratch {
                 MemoryClass::Visibility,
                 "BrickSoftP2_Shared",
                 (GpuSceneCache::MAX_SOFT_BRICKS * 16) as u64,
+                Usage::STORAGE_BUFFER,
+            )?,
+            tess_split_queue_p1_buf: alloc(
+                MemoryClass::Visibility,
+                "TessSplitQueueP1_Shared",
+                u64::from(crate::layout::tess::MAX_CANDIDATE_PATCHES_P1) * 16,
+                Usage::STORAGE_BUFFER,
+            )?,
+            tess_split_queue_p2_buf: alloc(
+                MemoryClass::Visibility,
+                "TessSplitQueueP2_Shared",
+                u64::from(crate::layout::tess::MAX_CANDIDATE_PATCHES_P2) * 16,
+                Usage::STORAGE_BUFFER,
+            )?,
+            tess_occluded_patches_buf: alloc(
+                MemoryClass::Visibility,
+                "TessOccludedPatches_Shared",
+                u64::from(crate::layout::tess::MAX_OCCLUDED_PATCHES) * 16,
+                Usage::STORAGE_BUFFER,
+            )?,
+            tess_visible_patches_p1_buf: alloc(
+                MemoryClass::Visibility,
+                "TessVisiblePatchesP1_Shared",
+                u64::from(crate::layout::tess::MAX_VISIBLE_PATCHES_P1) * 8,
+                Usage::STORAGE_BUFFER,
+            )?,
+            tess_visible_patches_p2_buf: alloc(
+                MemoryClass::Visibility,
+                "TessVisiblePatchesP2_Shared",
+                u64::from(crate::layout::tess::MAX_VISIBLE_PATCHES_P2) * 8,
                 Usage::STORAGE_BUFFER,
             )?,
         })

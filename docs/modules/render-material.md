@@ -7,7 +7,8 @@
 1. **每像素材质分桶与紧凑重排（Per-Pixel Shading Binning）**：扫描 `vis64_buf`，在 $8\times 8$ 莫顿（Morton Z-Order）瓦片内将每个可见像素分类至 **7 个专用材质分桶**，并生成每像素仅占 `0.5 B` 的 4-bit `shading_mask_buf`，随后经前缀和与波前标量化散射将像素坐标紧凑打包至 `mat_pixel_list_buf`，保证下游每个材质计算分派均以 **100% SIMD 满载波前**运行同质着色器代码。
 2. **解析重心坐标、屏幕空间偏导数与 SVT 虚拟纹理反馈**：针对三角形（传统索引与 DAG Meshlet）解析计算透视校正重心坐标及其精确屏幕偏导数 $\partial \mathbf{u}/\partial x, \partial \mathbf{u}/\partial y$（并叠加超分梯度缩放系数 `gradient_scale`），直接驱动 8× 各向异性压缩流式虚拟纹理（SVT `SampleGrad`）、解析切线空间法线扰动与 Toksvig/几何曲率高光抗锯齿；针对体素砖按 `ReverseBrickBits` 秩解包 `GpuVoxelCell`（含烘焙材质直通路径与 SGGX 法线分布）。
 3. **精简 16 B/px 延迟 GBuffer、双帧运动矢量与有界材质图求值**：执行受控 SSA 材质字节码解释器、6 层三平面地形混合、6 倍频海浪水面、植被调色板与方向性覆盖率滤波，输出精简 `GBuf_Albedo`（8 B）、`GBuf_Normal`（8 B）、去抖动 `motion_vectors`（8 B）、辅助 `surface_buf`（4 B）及统一 SVT/RVT 缺页反馈哈希表 `svt_feedback_buf`。
-4. **系统性 RVT GPU 瓦片烘焙器（`RvtBakeStage`）**：零开销按需激活（无待烘瓦片时 `is_enabled() == false`），于 `InstancePatches` 之后、`HardwareRaster` 与 `RecoveryHardwareRaster` 之前执行两阶段烘焙——`RvtRasterTile_{i}` 将 `MAT_FLAG_RVT_WRITER` 网格顶视 Reverse-Z 光栅至 `136×136` 暂存 MRT（直接调用共享 `evaluateSurface()`），随后 `RvtFinalizeTile_{i}` 叠合 4 类 `GpuRvtStamp` 世界印章并写入持久 RVT 物理图集（详见 [系统性 RVT 技术手册](../rvt.md)）。
+4. **系统性 RVT GPU 瓦片烘焙器（`RvtBakeStage`）**：零开销按需激活（无待烘瓦片时 `is_enabled() == false`），于 `InstancePatches` 之后、`HardwareRaster`、`TessClusters` 与 `RecoveryHardwareRaster` 之前执行两阶段烘焙——`RvtRasterTile_{i}` 将 `MAT_FLAG_RVT_WRITER` 网格（含携带 `MeshFlags::RETAIN_BASE_BUFFERS` 保留轻量基础缓冲的 NDAG 地形）顶视 Reverse-Z 光栅至 `136×136` 暂存 MRT（直接调用共享 `evaluateSurface()`），随后 `RvtFinalizeTile_{i}` 叠合 4 类 `GpuRvtStamp` 世界印章并写入持久 RVT 物理图集（详见 [系统性 RVT 技术手册](../rvt.md)）。
+5. **Nanite Tessellation 位移重心反解与高度法线扰动**：对携带 `MAT_FLAG_TESSELLATE_DISPLACE | MAT_FLAG_TESSELLATE_PN` 的 `VIS_KIND_DAG_TRI` 像素，在不增加 `VisBuffer64` 位宽的前提下运行对标 UE6 `Barycentrics.ush` 的 2 次迭代法向投影反解器 `computeDisplacedBary`，从位移后的 3D 命中点精确还原 `(u, v, w)`、解析屏幕偏导数 `(ddx, ddy)`、局部命中点零抖动 TAA 运动矢量以及 `perturbDisplacedHeightNormal` 有限差分法线（同时为大图 SVT 高度贴图发射缺页反馈）。
 
 > **架构设计边界**：`render-material` 通过 `MaterialPassRegistry` 与开放式 `MaterialBinId` 实现可扩展分桶注册；在 CI 规则（`module_boundaries.rs`）强制约束下**零依赖** `engine-rhi-vulkan` / `ash` 及任何兄弟 `render-*` crate。
 
@@ -113,7 +114,9 @@ $$\frac{\partial \mathbf{u}}{\partial x} = \sum_{i=0}^{2} \mathbf{u}_i \frac{\pa
 
    $$r_{\text{filtered}} = \sqrt{\operatorname{sat}\!\Big(r^2 + \min\big(2\sigma_{\text{geo}}^2 + \sigma_{\text{cell}}^2 + \sigma_{\text{sggx}}^2,\; 0.18\big)\Big)}$$
 
-4. **深度锚定零漂移双帧运动矢量（`material_resolve.slang::surfaceMotion`）**：直接由 `vis64` 获胜深度反投影锚定当前世界点 $\mathbf{p}_w$（避免细长掠射三角形重心重建微小误差在静止画面产生假速度），仅用重心坐标插值**位姿位移差** $\Delta\mathbf{p} = \mathbf{M}_{\text{prev}}\mathbf{p}_{\text{local,prev}} - \mathbf{M}_{\text{curr}}\mathbf{p}_{\text{local,curr}}$ 得 $\mathbf{p}_{\text{prev}} = \mathbf{p}_w + \Delta\mathbf{p}$；对体素砖则以当前骨骼逆矩阵回推刚体局部点再经上帧骨骼矩阵变换。随后消除当前帧亚像素抖动输出去抖动 UV 位移、上帧视图深度 $p_w$（无效/越界归零以拒绝历史）及 11 位无冲突 `fp16` 表面签名（范围 $1..2048$，与流式页号/图元槽解耦）。
+4. **深度锚定零漂移双帧运动矢量与位移重心反解（`material_resolve.slang` + `tessellation.slang`）**：
+   - **常规三角形/体素砖**：直接由 `vis64` 获胜深度反投影锚定当前世界点 $\mathbf{p}_w$（避免细长掠射三角形重心重建微小误差在静止画面产生假速度），仅用重心坐标插值**位姿位移差** $\Delta\mathbf{p} = \mathbf{M}_{\text{prev}}\mathbf{p}_{\text{local,prev}} - \mathbf{M}_{\text{curr}}\mathbf{p}_{\text{local,curr}}$ 得 $\mathbf{p}_{\text{prev}} = \mathbf{p}_w + \Delta\mathbf{p}$；对体素砖则以当前骨骼逆矩阵回推刚体局部点再经上帧骨骼矩阵变换。
+   - **Nanite Tessellation 位移三角形（UE6 `Barycentrics.ush` 2 次迭代反解）**：令当前像素及右/下邻像素从 `vis64` 深度反投影至对象局部空间的点为 $\mathbf{p}_{\text{hit}}, \mathbf{p}_{x}, \mathbf{p}_{y}$；从原始未位移基三角形 $(\mathbf{p}_0,\mathbf{p}_1,\mathbf{p}_2)$ 与线性顶点法线 $(\mathbf{n}_0,\mathbf{n}_1,\mathbf{n}_2)$ 出发迭代 2 轮：每轮先将 $\mathbf{p}_{\text{hit}}$ 沿当前面法线投影并夹紧到单形得 $\boldsymbol{\lambda}^{(k)}$，沿线性插值法线 $\mathbf{n}_c = \sum \lambda_i^{(k)}\mathbf{n}_i$ 计算法向位移量 $d^{(k)} = \frac{(\mathbf{p}_{\text{hit}} - \mathbf{p}_c)\cdot\mathbf{n}_c}{\|\mathbf{n}_c\|^2}$，并将三顶点沿各自法线推进 $\mathbf{p}_i \gets \mathbf{p}_i + d^{(k)}\mathbf{n}_i$；收敛后通过相射线与收敛位移平面求交恢复解析梯度 $(\partial\boldsymbol{\lambda}/\partial x, \partial\boldsymbol{\lambda}/\partial y)$，并以位移局部命中点 $\mathbf{p}_{\text{hit}} + \Delta\mathbf{p}_{\text{skin}}$ 经 $\mathbf{M}_{\text{prev}}$ 计算零抖动运动矢量。随后消除当前帧亚像素抖动输出去抖动 UV 位移、上帧视图深度 $p_w$（无效/越界归零以拒绝历史）及 11 位无冲突 `fp16` 表面签名（范围 $1..2048$，与流式页号/图元槽解耦）。
 
 ---
 
@@ -199,7 +202,7 @@ flowchart TD
 | 逻辑产品 / 物理资源 | 生产者 | 消费方式 |
 | :--- | :--- | :--- |
 | `Visibility`（`vis64_buf` + 10 个 Pass1/Pass2 可见图元队列） | `render-geometry` | `MaterialCount` 解码实例与材质分桶；`MaterialShadeBin_*` 解码三角形顶点/体素砖体素单元并锚定世界坐标。 |
-| `Instances` / `Materials` / `SkinBuffer` / `TexturePages` | `engine-render-core` | 提供实例双帧模型矩阵、208 B `GpuMaterial`、骨骼调色板、材质字节码程序及 SVT 页表/物理图集（通过 `scene.material_reads` 统一声明）。 |
+| `Instances` / `Materials` / `SkinBuffer` / `TexturePages` | `engine-render-core` | 提供实例双帧模型矩阵、240 B `GpuMaterial`（含 8 槽贴图与细分参数）、骨骼调色板、材质字节码程序及 SVT 页表/物理图集（通过 `scene.material_reads` 统一声明）。 |
 | `scene.reconstruction.gradient_scale()` | `engine-render-core` / `render-ngx` | 为超分辨率模式传入显示分辨率等效纹理偏导数缩放系数。 |
 
 ### 5.2 下游输出

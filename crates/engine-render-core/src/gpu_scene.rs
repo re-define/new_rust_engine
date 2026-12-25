@@ -199,6 +199,8 @@ pub struct GpuSceneCache {
     mesh_index_info: Vec<Option<(BufferHandle, IndexType, u32)>>,
     /// Real P2 Cluster-Page-Level On-Demand Virtual Geometry Streaming Engine (`64 KiB` Root + `128 KiB` Streaming)!
     pub geom_streaming: GeometryStreamingSystem,
+    /// Persistent UE6-modeled crack-free Nanite Tessellation lookup tables (816 regular + 120 immediate patterns).
+    pub tess_table: crate::GpuTessellationTable,
     /// Persistent Dirty-Tracked `GpuOnly` Material Table (`GpuMaterial[MAX_MATERIALS]`, zero per-frame rewrite!)
     pub material_table_buf: GpuBuffer,
     pub(crate) surfaces: surfaces::SurfacePool,
@@ -386,8 +388,10 @@ impl GpuSceneCache {
             u32::MAX,
             u32::MAX,
             u32::MAX,
+            u32::MAX,
         );
 
+        let tess_table = crate::GpuTessellationTable::upload(&device)?;
         let frame_bufs = DynamicFrameBuffers::new_pair(&device)?;
 
         let tables = lighting_luts::StagedLuts::new(&device)?;
@@ -434,6 +438,7 @@ impl GpuSceneCache {
             rvt: crate::virtual_texture::RvtGpuRuntime::default(),
             mesh_index_info: Vec::new(),
             geom_streaming,
+            tess_table,
             material_table_buf,
             surfaces: surfaces::SurfacePool::default(),
             programs: Default::default(),
@@ -605,7 +610,8 @@ impl GpuSceneCache {
         };
 
         // Paged meshes upload the hierarchy and pinned roots. Finer pages
-        // arrive on demand without duplicating the source vertex/index buffers.
+        // arrive on demand without duplicating the source vertex/index buffers
+        // unless `MeshFlags::RETAIN_BASE_BUFFERS` is explicitly requested (e.g. RVT writer meshes).
         if dag_eligible
             && let Some((meta, cache_hit)) =
                 load_or_bake_paged_dag_metadata(&mesh, allow_voxels, self.dag_cache_dir.as_deref())
@@ -620,6 +626,73 @@ impl GpuSceneCache {
                     self.dag_cache_misses += 1;
                 }
                 self.dag_assets_baked += 1;
+                let retain_base = mesh
+                    .flags
+                    .contains(engine_assets::MeshFlags::RETAIN_BASE_BUFFERS);
+                let (vertex_buf, index_buf, index_type, v_bda, i_bda, idx_flag) = if retain_base {
+                    let mut verts = Vec::with_capacity(mesh.positions.len());
+                    for i in 0..mesh.positions.len() {
+                        let n = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+                        let uv = mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+                        verts.push(GpuVertex {
+                            pos: mesh.positions[i],
+                            oct_normal: pack_oct_normal_snorm16x2(n),
+                            uv,
+                        });
+                    }
+                    let use_u16 = mesh.positions.len() <= 65_535;
+                    let idx_u16: Vec<u16> = if use_u16 {
+                        let mut v: Vec<u16> = mesh.indices.iter().map(|&i| i as u16).collect();
+                        if !v.len().is_multiple_of(2) {
+                            v.push(0);
+                        }
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    let v_bytes = bytemuck::cast_slice::<_, u8>(&verts);
+                    let i_bytes: &[u8] = if use_u16 {
+                        bytemuck::cast_slice(&idx_u16)
+                    } else {
+                        bytemuck::cast_slice(&mesh.indices)
+                    };
+                    let vb = GpuBuffer::new(
+                        Arc::clone(&self.device),
+                        MemoryClass::Geometry,
+                        &format!("DagBaseV_{}", mesh.name),
+                        v_bytes.len() as u64,
+                        BufferUsage::TRANSFER_DST | BufferUsage::STORAGE_BUFFER,
+                        MemoryLocation::GpuOnly,
+                    )?;
+                    let ib = GpuBuffer::new(
+                        Arc::clone(&self.device),
+                        MemoryClass::Geometry,
+                        &format!("DagBaseI_{}", mesh.name),
+                        i_bytes.len() as u64,
+                        BufferUsage::TRANSFER_DST
+                            | BufferUsage::INDEX_BUFFER
+                            | BufferUsage::STORAGE_BUFFER,
+                        MemoryLocation::GpuOnly,
+                    )?;
+                    self.pending_mesh_data.push((vb.handle, v_bytes.to_vec()));
+                    self.pending_mesh_data.push((ib.handle, i_bytes.to_vec()));
+                    let vb_addr = vb.device_address;
+                    let ib_addr = ib.device_address;
+                    (
+                        Some(vb),
+                        Some(ib),
+                        if use_u16 {
+                            IndexType::Uint16
+                        } else {
+                            IndexType::Uint32
+                        },
+                        vb_addr,
+                        ib_addr,
+                        if use_u16 { MESH_FLAG_INDEX_U16 } else { 0 },
+                    )
+                } else {
+                    (None, None, IndexType::Uint32, 0, 0, 0)
+                };
                 let mesh_idx = self
                     .free_mesh_indices
                     .pop()
@@ -627,27 +700,28 @@ impl GpuSceneCache {
                 self.pending_mesh_uploads.insert(
                     mesh_idx,
                     GpuMeshTableEntry {
-                        vertex_bda: 0,
+                        vertex_bda: v_bda,
                         skin_verts_bda: 0,
-                        index_bda: 0,
+                        index_bda: i_bda,
                         cluster_asset_bda: ca_bda,
-                        mesh_flags: cull_flag,
+                        mesh_flags: cull_flag | idx_flag,
                         index_count: count,
                     },
                 );
                 if (mesh_idx as usize) >= self.mesh_index_info.len() {
                     self.mesh_index_info.resize(mesh_idx as usize + 1, None);
                 }
-                self.mesh_index_info[mesh_idx as usize] = None;
+                self.mesh_index_info[mesh_idx as usize] =
+                    index_buf.as_ref().map(|ib| (ib.handle, index_type, count));
                 self.meshes.insert(
                     key,
                     GpuMeshBuffers {
                         touched: self.frame_stamp,
                         revision,
-                        vertex_buf: None,
+                        vertex_buf,
                         skin_buf: None,
-                        index_buf: None,
-                        index_type: IndexType::Uint32,
+                        index_buf,
+                        index_type,
                         index_count: count,
                         mesh_idx,
                         bvh_depth,

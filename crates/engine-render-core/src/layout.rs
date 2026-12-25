@@ -99,6 +99,24 @@ pub mod rvt {
     }
 }
 
+/// UE6-modeled Nanite Tessellation constants (`NaniteDefinitions.h`).
+pub mod tess {
+    shared_constants! {
+        "TESS_";
+        TABLE_SIZE: u32 = 14;
+        TABLE_PO2_SIZE: u32 = 16;
+        TABLE_IMMEDIATE_SIZE: u32 = 8;
+        MAX_PATCH_SPLIT_LEVELS: u32 = 6;
+        PATCH_SPLIT_ARG_COUNT: u32 = 5;
+        BARYCENTRIC_MAX: u32 = 1 << 15;
+        MAX_CANDIDATE_PATCHES_P1: u32 = 524_288;
+        MAX_CANDIDATE_PATCHES_P2: u32 = 262_144;
+        MAX_OCCLUDED_PATCHES: u32 = 262_144;
+        MAX_VISIBLE_PATCHES_P1: u32 = 262_144;
+        MAX_VISIBLE_PATCHES_P2: u32 = 131_072;
+    }
+}
+
 /// Byte strides of packed lighting records passed by device address. Host
 /// allocation and shader-side sizeof assertions consume this same table.
 pub mod lighting_stride {
@@ -292,11 +310,27 @@ pub mod cluster_args {
         HW_COVERAGE_PASS2: u32 = HW_COVERAGE_PASS1 + 4;
         HW_TWOSIDED_PASS1: u32 = HW_COVERAGE_PASS2 + 4;
         HW_TWOSIDED_PASS2: u32 = HW_TWOSIDED_PASS1 + 4;
+        // UE6 Nanite Tessellation indirect queues, 6-level recursive PatchSplit args, and stats.
+        TESS_CLUSTER_PASS1: u32 = HW_TWOSIDED_PASS2 + 4;
+        TESS_CLUSTER_PASS2: u32 = TESS_CLUSTER_PASS1 + 4;
+        TESS_VISIBLE_PATCHES_P1: u32 = TESS_CLUSTER_PASS2 + 4;
+        TESS_VISIBLE_PATCHES_P2: u32 = TESS_VISIBLE_PATCHES_P1 + 4;
+        TESS_SPLIT_ARGS_P1: u32 = TESS_VISIBLE_PATCHES_P2 + 4;
+        TESS_SPLIT_ARGS_P2: u32 = TESS_SPLIT_ARGS_P1
+            + (super::tess::MAX_PATCH_SPLIT_LEVELS + 1) * super::tess::PATCH_SPLIT_ARG_COUNT;
+        TESS_QUEUE_STATE: u32 = TESS_SPLIT_ARGS_P2
+            + (super::tess::MAX_PATCH_SPLIT_LEVELS + 1) * super::tess::PATCH_SPLIT_ARG_COUNT;
+        STAT_TESS_CLUSTERS: usize = (TESS_QUEUE_STATE + 4) as usize;
+        STAT_TESS_IMMEDIATE_TRIS: usize = STAT_TESS_CLUSTERS + 1;
+        STAT_TESS_SPLIT_PATCHES: usize = STAT_TESS_IMMEDIATE_TRIS + 1;
+        STAT_TESS_VISIBLE_PATCHES: usize = STAT_TESS_SPLIT_PATCHES + 1;
+        STAT_TESS_PATCH_TRIS: usize = STAT_TESS_VISIBLE_PATCHES + 1;
+        STAT_TESS_OCCLUDED_PATCHES: usize = STAT_TESS_PATCH_TRIS + 1;
     }
 
-    pub const WORD_COUNT: usize = HW_TWOSIDED_PASS2 as usize + 4;
+    pub const WORD_COUNT: usize = STAT_TESS_OCCLUDED_PATCHES + 1;
     pub const BYTE_COUNT: usize = WORD_COUNT * size_of::<u32>();
-    const _: () = assert!(BYTE_COUNT == 912);
+    const _: () = assert!(BYTE_COUNT == 1296);
     const _: () = assert!(
         STAT_MAT_BIN_PIXELS_BASE + super::MATERIAL_BIN_COUNT <= STAT_ROOT_EARLY_TERM_CLUSTERS
     );

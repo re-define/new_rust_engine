@@ -124,7 +124,11 @@ pub struct GpuCamera {
     pub atmosphere_bda: u64,
     /// BDA of per-frame `GpuRvtVolumeTable` (`0` when the scene has no active RVT volumes).
     pub rvt_table_bda: u64,
-    pub rvt_pad: u64,
+    /// BDA of persistent UE6 `TessellationTable_Offsets` (`uint2[8192]`).
+    pub tess_offsets_bda: u64,
+    /// BDA of persistent UE6 `TessellationTable_VertsAndIndexes` (`uint[]`).
+    pub tess_verts_indices_bda: u64,
+    pub tess_pad: u64,
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -160,7 +164,7 @@ pub struct GpuLight {
     pub shape_params: [f32; 4],
 }
 
-/// 208-byte scene-agnostic GPU material record pointing to Bindless/SVT texture slots + generic custom params.
+/// 240-byte scene-agnostic GPU material record pointing to Bindless/SVT texture slots + generic custom params.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuMaterial {
@@ -190,6 +194,10 @@ pub struct GpuMaterial {
     pub program: u64,
     pub texture_mask: u32,
     pub visibility_offset: u32,
+    /// Nanite Tessellation parameters: `[magnitude, center, fade_px, pn_strength]`.
+    pub tess_params: [f32; 4],
+    /// Nanite Tessellation extra slots: `[disp_tex_slot, asuint(uv_scale), asuint(inv_dice_rate), mode_bits]`.
+    pub tess_extra: [u32; 4],
 }
 
 /// 80-byte persistent `GpuOnly` Nanite Assembly Part transform record (`AssemblyTransforms` SSBO),
@@ -559,6 +567,7 @@ pub fn encode_material_gpu(
     detail_a_slot: u32,
     detail_b_slot: u32,
     detail_c_slot: u32,
+    displacement_slot: u32,
 ) -> GpuMaterial {
     let shading_code = f32::from(mat.shading.id());
     // These two bits describe the encoding of `parameter`, not authored flags.
@@ -640,6 +649,18 @@ pub fn encode_material_gpu(
             mat.max_local_displacement.abs(),
             0.,
             0.,
+        ],
+        tess_params: [
+            mat.max_local_displacement.abs(),
+            mat.displacement_center.clamp(0.0, 1.0),
+            mat.displacement_fade_px.max(0.0),
+            mat.tessellation_pn_strength.clamp(0.0, 1.0),
+        ],
+        tess_extra: [
+            displacement_slot,
+            mat.displacement_uv_scale.max(1e-3).to_bits(),
+            (1.0 / mat.tessellation_dice_rate.clamp(0.5, 16.0)).to_bits(),
+            0,
         ],
     }
 }

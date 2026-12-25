@@ -260,6 +260,7 @@ fn write_engine_layout(out_dir: &Path) {
         .chain(layout::draw_flags::SLANG.iter().copied())
         .chain(layout::svt::SLANG.iter().copied())
         .chain(layout::rvt::SLANG.iter().copied())
+        .chain(layout::tess::SLANG.iter().copied())
         .chain(layout::lighting_stride::SLANG.iter().copied())
         .map(|(name, value)| format!("static const uint {name} = {value}u;\n"))
         .collect();

@@ -179,11 +179,11 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::same("row2", T::Float4),
         ],
     },
-    // 5. 864-byte per-frame camera & scene table uniform header
+    // 5. 880-byte per-frame camera & scene table uniform header
     StructSpec {
         slang_name: "GpuCamera",
         rust_path: "crate::GpuCamera",
-        expected_size: 864,
+        expected_size: 880,
         fields: &[
             F::same("view", T::Float4x4),
             F::same("proj", T::Float4x4),
@@ -240,7 +240,9 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::mapped("previousJitter", "previous_jitter", T::Float2),
             F::mapped("atmosphere", "atmosphere_bda", T::U64),
             F::same("rvt_table_bda", T::U64),
-            F::same("rvt_pad", T::U64),
+            F::same("tess_offsets_bda", T::U64),
+            F::same("tess_verts_indices_bda", T::U64),
+            F::same("tess_pad", T::U64),
         ],
     },
     // 6. 96-byte atmosphere & cloud frame descriptor (`AtmosphereFrame` in Rust)
@@ -286,11 +288,11 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::same("shape_params", T::Float4),
         ],
     },
-    // 8. 208-byte scene-agnostic GPU material record
+    // 8. 240-byte scene-agnostic GPU material record
     StructSpec {
         slang_name: "GpuMaterial",
         rust_path: "crate::GpuMaterial",
-        expected_size: 208,
+        expected_size: 240,
         fields: &[
             F::same("base_color", T::Float4),
             F::same("pbr_params", T::Float4),
@@ -308,6 +310,8 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::same("program", T::U64),
             F::same("texture_mask", T::U32),
             F::same("visibility_offset", T::U32),
+            F::same("tess_params", T::Float4),
+            F::same("tess_extra", T::Uint4),
         ],
     },
     // 9. 80-byte Nanite Assembly part placement

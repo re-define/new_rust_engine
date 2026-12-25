@@ -149,16 +149,33 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     //  2) Opaque two-sided    -> `cluster_opaque_twosided` (`[earlydepthstencil]` + `CullMode::None`, slots [half .. up))
     //  3) Masked / HLOD fade  -> `cluster_mesh` (Late-Z `coverage()` + `hlodCovers()`, slots [limit-1 .. down))
     bool has_alpha_cutout = false;
+    bool wants_tess = false;
     bool two_sided = (d.meshFlags & MESH_FLAG_BACKFACE_CULLABLE) == 0u;
     if (is_tri && pc.materials_bda != 0) {
         GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[eff_mat_idx];
         has_alpha_cutout = (mat.pbr_params.z > 0.0);
         two_sided = two_sided || (mat.extra_slots.w & MAT_FLAG_DOUBLE_SIDED) != 0u;
+        uint tflags = mat.extra_slots.w;
+        if ((tflags & (MAT_FLAG_TESSELLATE_DISPLACE | MAT_FLAG_TESSELLATE_PN)) != 0u
+            && !has_alpha_cutout
+            && pc.out_soft_tri_bda != 0
+            && cam.tess_offsets_bda != 0)
+        {
+            wants_tess = true;
+            // Pure displacement without PN smoothing fades smoothly to zero beyond 2*LowTessDistance.
+            if ((tflags & MAT_FLAG_TESSELLATE_PN) == 0u && mat.tess_params.z > 0.0 && all_in_front) {
+                float max_disp = max(mat.displacement.x + mat.displacement.y * d.scale, 0.02);
+                float low_tess_dist = (max_disp * cameraFocalPixels(cam)) / mat.tess_params.z;
+                if ((centerDepth - bounds.w) > low_tess_dist * 2.0) {
+                    wants_tess = false;
+                }
+            }
+        }
     }
-    bool is_soft_tri = is_tri && all_in_front && (pc.out_soft_tri_bda != 0)
+    bool is_soft_tri = is_tri && !wants_tess && all_in_front && (pc.out_soft_tri_bda != 0)
         && fitsMicroTriangleBudget(m.flags, cluster_max_px, cam.cull_limits.y, has_alpha_cutout,
                                    !d.simple && hasSkinPalette(inst,pc.skin_mats_bda));
-    bool hw_tri = is_tri && !is_soft_tri;
+    bool hw_tri = is_tri && !is_soft_tri && !wants_tess;
     bool masked = has_alpha_cutout || hlodMask(inst)!=0u;
     bool hw_single = hw_tri && !masked && !two_sided;
     bool hw_upper = admitUpperHalf(args, hw_tri && (masked || two_sided), main);
@@ -173,16 +190,24 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     uint mask_slot = reserveTriangles(args, main ? CARGS_HW_COVERAGE_PASS1 : CARGS_HW_COVERAGE_PASS2,
                                       hw_masked, main, false, half_limit);
     uint sw_slot = reserveTriangles(args, main ? CARGS_SW_TRI_PASS1 : CARGS_SW_TRI_PASS2,
-                                    is_soft_tri, main, true, DAG_TRI_LIMIT);
+                                    is_soft_tri, main, true, half_limit);
+    uint tess_slot = reserveTriangles(args, main ? CARGS_TESS_CLUSTER_PASS1 : CARGS_TESS_CLUSTER_PASS2,
+                                      wants_tess, main, false, half_limit);
+    uint tess_wave = WaveActiveCountBits(wants_tess && tess_slot < half_limit);
+    if (WaveIsFirstLane() && tess_wave > 0u) {
+        InterlockedAdd(args[CARGS_STAT_TESS_CLUSTERS], tess_wave);
+    }
 
-    uint slot = is_soft_tri ? sw_slot
+    uint slot = wants_tess ? (DAG_TRI_LIMIT - 1u - tess_slot)
+              : (is_soft_tri ? sw_slot
               : (hw_masked ? (DAG_TRI_LIMIT - 1u - mask_slot)
-              : (hw_twosided ? (half_limit + two_slot) : single_slot));
-    bool emitted_tri = is_soft_tri ? (sw_slot < DAG_TRI_LIMIT)
+              : (hw_twosided ? (half_limit + two_slot) : single_slot)));
+    bool emitted_tri = wants_tess ? (tess_slot < half_limit)
+                     : (is_soft_tri ? (sw_slot < half_limit)
                      : (hw_single ? (single_slot < half_limit)
-                     : (hw_twosided || hw_masked));
+                     : (hw_twosided || hw_masked)));
     if (emitted_tri) {
-        uint64_t dst = is_soft_tri ? pc.out_soft_tri_bda : pc.out_vis_tri_bda;
+        uint64_t dst = (is_soft_tri || wants_tess) ? pc.out_soft_tri_bda : pc.out_vis_tri_bda;
         ((uint2*)dst)[slot] = packTriangleJob(inst_idx, meshlet_idx, 0u, part_slot);
     }
     uint submitted = WaveActiveSum(emitted_tri ? m.triangle_count : 0u);

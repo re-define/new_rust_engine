@@ -105,6 +105,39 @@ fn spawn_mesh(
     Ok(id)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_dag_mesh(
+    builder: &mut SceneBuilder,
+    name: &str,
+    pos: DVec3,
+    rot: Quat,
+    scale: Vec3,
+    mesh: AssetId,
+    material: AssetId,
+    cast_shadow: bool,
+    bounds_radius: f32,
+) -> Result<EntityId> {
+    let mut tags = T::VISIBLE | T::CLUSTER_LOD | T::PERSISTENT;
+    if cast_shadow {
+        tags |= T::CAST_SHADOW;
+    }
+    let id = builder.world().spawn(EntitySpawnDesc {
+        name: name.to_owned(),
+        world_position: pos,
+        rotation: rot,
+        scale,
+        mesh,
+        material,
+        tags,
+        bounds_radius,
+        ..Default::default()
+    })?;
+    builder
+        .world()
+        .insert_component(id, DrawDistance::new(260.0, 380.0).unwrap());
+    Ok(id)
+}
+
 fn spawn_stylized_runner(
     builder: &mut SceneBuilder,
     assets_root: &Path,
@@ -325,6 +358,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     let nowalk_tex = assets.insert_named("meadow/tex/nowalk_sign", textures::build_no_walk_sign_texture());
     let fence_tex = assets.insert_named("meadow/tex/chainlink", textures::build_chainlink_fence_texture());
     let leaf_cluster_tex = assets.insert_named("meadow/tex/leaf_sdf", textures::build_leaf_cluster_alpha_texture());
+    let rock_disp_tex = assets.insert_named("meadow/tex/rock_height", textures::build_rock_displacement_texture());
 
     // Register UE6-modeled systematic Runtime Virtual Texture (`256m × 256m`, `8192²` -> `3.125 cm/texel`!)
     // unifying O(1) terrain caching, zero-overdraw footpaths, RVT grass fusion, boulder contact blending,
@@ -365,8 +399,14 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
             | MaterialFlags::TOP_COAT
             | MaterialFlags::RVT_WRITER
             | MaterialFlags::RVT_SAMPLE_SURFACE
-            | MaterialFlags::RVT_SAMPLE_HEIGHT,
+            | MaterialFlags::RVT_SAMPLE_HEIGHT
+            | MaterialFlags::TESSELLATE_DISPLACE
+            | MaterialFlags::TESSELLATE_PN,
         coat_strength: 1.0,
+        max_world_offset: 0.45,
+        displacement_fade_px: 0.75,
+        tessellation_pn_strength: 0.35,
+        tessellation_dice_rate: 2.0,
         ..Default::default()
     };
     let terrain_mat = assets.insert_named("meadow/mat/terrain", terrain_base.clone());
@@ -472,10 +512,20 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
             shading: ShadingModel::TOON,
             base_color: [0.34, 0.36, 0.40, 1.0],
             roughness: 0.82,
+            displacement_tex: Some(rock_disp_tex),
             flags: MaterialFlags::TOP_COAT
                 | MaterialFlags::RVT_SAMPLE_SURFACE
-                | MaterialFlags::RVT_SAMPLE_HEIGHT,
+                | MaterialFlags::RVT_SAMPLE_HEIGHT
+                | MaterialFlags::TESSELLATE_DISPLACE
+                | MaterialFlags::TESSELLATE_PN
+                | MaterialFlags::TESSELLATE_HEIGHT_MAP,
             coat_strength: 1.0,
+            max_local_displacement: 0.11,
+            displacement_center: 0.5,
+            displacement_fade_px: 1.0,
+            tessellation_pn_strength: 0.60,
+            displacement_uv_scale: 2.0,
+            tessellation_dice_rate: 2.5,
             ..Default::default()
         },
     );
@@ -588,9 +638,9 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         },
     );
 
-    // 4. Spawn Rolling Painterly Meadow Terrain (`192×192`, `0.15m` focused snow-displacement pitch!)
+    // 4. Spawn Lightweight Uniform `64×64` NDAG Terrain driven by UE6 Nanite Tessellation + RVT!
     let terrain_mesh = assets.insert_named("meadow/mesh/terrain", build_meadow_terrain_mesh());
-    spawn_mesh(
+    spawn_dag_mesh(
         builder,
         "MeadowTerrain",
         DVec3::ZERO,
@@ -783,7 +833,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     ];
     for (i, &(rx, rz, rs, ryaw)) in rock_placements.iter().enumerate() {
         let ry = terrain_height(rx, rz) + rs * 0.22;
-        spawn_mesh(
+        spawn_dag_mesh(
             builder,
             &format!("MeadowBoulder_{i}"),
             DVec3::new(rx as f64, ry as f64, rz as f64),

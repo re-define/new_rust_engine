@@ -336,3 +336,58 @@ pub fn build_leaf_cluster_alpha_texture() -> TextureAsset {
         rgba8,
     }
 }
+
+/// Periodic value noise seamlessly tileable across `[0, period)` in both axes.
+fn periodic_noise(x: f32, y: f32, period: i32) -> f32 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f32;
+    let fy = y - iy as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let wrap = |i: i32| i.rem_euclid(period);
+    let a = hash2(wrap(ix), wrap(iy));
+    let b = hash2(wrap(ix + 1), wrap(iy));
+    let c = hash2(wrap(ix), wrap(iy + 1));
+    let d = hash2(wrap(ix + 1), wrap(iy + 1));
+    (a + (b - a) * ux) + ((c + (d - c) * ux) - (a + (b - a) * ux)) * uy
+}
+
+/// Seamless tileable linear 256×256 stylized boulder heightmap (`srgb: false`) for UE6 Nanite
+/// Tessellation texture displacement (`MaterialFlags::TESSELLATE_HEIGHT_MAP`).
+/// Fades smoothly toward neutral `0.5` near poles (`v -> 0, 1`) so spherical UV poles remain watertight.
+pub fn build_rock_displacement_texture() -> TextureAsset {
+    let w = 256u32;
+    let h = 256u32;
+    let mut rgba8 = vec![0u8; (w * h * 4) as usize];
+
+    for y in 0..h {
+        let v = y as f32 / h as f32;
+        let pole_d = v.min(1.0 - v);
+        let pole_t = (pole_d / 0.12).clamp(0.0, 1.0);
+        let pole_fade = pole_t * pole_t * (3.0 - 2.0 * pole_t);
+        for x in 0..w {
+            let u = x as f32 / w as f32;
+            // Multi-octave tileable ridged stone strata + broad rock chunks
+            let r1 = 1.0 - (periodic_noise(u * 4.0, v * 4.0, 4) * 2.0 - 1.0).abs();
+            let r2 = 1.0 - (periodic_noise(u * 8.0, v * 8.0, 8) * 2.0 - 1.0).abs();
+            let r3 = periodic_noise(u * 16.0, v * 16.0, 16);
+            let raw = (r1 * r1 * 0.58 + r2 * r2 * 0.28 + r3 * 0.14).clamp(0.0, 1.0);
+            let height = 0.5 + (raw - 0.5) * pole_fade;
+            let q = to_u8(height);
+            let idx = ((y * w + x) * 4) as usize;
+            rgba8[idx] = q;
+            rgba8[idx + 1] = q;
+            rgba8[idx + 2] = q;
+            rgba8[idx + 3] = 255;
+        }
+    }
+
+    TextureAsset {
+        name: "Meadow_Boulder_HeightDisp".into(),
+        width: w,
+        height: h,
+        srgb: false,
+        rgba8,
+    }
+}

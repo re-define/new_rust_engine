@@ -165,7 +165,7 @@ pub fn add_material_systems_with(g: &mut RenderSystemGraph, registry: &MaterialP
     g.add(
         S::new("RvtBake")
             .after(&["InstancePatches"])
-            .before(&["HardwareRaster", "RecoveryHardwareRaster"])
+            .before(&["HardwareRaster", "TessClusters"])
             .reads(&[
                 prod::View::NAME,
                 prod::Instances::NAME,

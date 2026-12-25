@@ -105,6 +105,9 @@ static const uint MAT_FLAG_BASE_SCALE         = 1u << 6;
 static const uint MAT_FLAG_RVT_SAMPLE_SURFACE = 1u << 7;
 static const uint MAT_FLAG_RVT_SAMPLE_HEIGHT  = 1u << 8;
 static const uint MAT_FLAG_RVT_WRITER         = 1u << 9;
+static const uint MAT_FLAG_TESSELLATE_DISPLACE   = 1u << 10;
+static const uint MAT_FLAG_TESSELLATE_PN         = 1u << 11;
+static const uint MAT_FLAG_TESSELLATE_HEIGHT_MAP = 1u << 12;
 
 static const uint RVT_VOL_FLAG_ACTIVE      = 1u << 0;
 static const uint RVT_VOL_FLAG_HAS_SURFACE = 1u << 1;

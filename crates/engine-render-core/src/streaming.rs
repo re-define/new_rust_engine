@@ -213,6 +213,13 @@ pub struct GpuStreamStats {
     pub rvt_volumes: u32,
     pub rvt_writers: u32,
     pub rvt_stats: crate::virtual_texture::RvtStats,
+    /// UE6-modeled Nanite Tessellation telemetry (Immediate Dice + 6-level recursive PatchSplit + PatchRasterize)
+    pub tess_clusters: u32,
+    pub tess_immediate_tris: u32,
+    pub tess_split_patches: u32,
+    pub tess_visible_patches: u32,
+    pub tess_patch_tris: u32,
+    pub tess_occluded_patches: u32,
 }
 
 /// Render-thread owner of the 64 MiB DMA `StagingRingBuffer` and unified GPU streaming stats.

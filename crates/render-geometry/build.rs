@@ -11,6 +11,11 @@ fn main() {
         ShaderTarget::cs("cluster_soft_rast").precise(),
         ShaderTarget::cs_entry("cluster_soft_rast_audit", "cluster_soft_rast", "cs_audit")
             .precise(),
+        ShaderTarget::cs("cluster_tess_rast").precise(),
+        ShaderTarget::cs_entry("tess_seed_occluded", "tess_patch_split", "cs_seed_occluded"),
+        ShaderTarget::cs_entry("tess_init_split_args", "tess_patch_split", "cs_init_args"),
+        ShaderTarget::cs_entry("tess_patch_split", "tess_patch_split", "cs_patch_split").precise(),
+        ShaderTarget::cs("tess_patch_rasterize").precise(),
         ShaderTarget::cs("brick_depth_prefix"),
         ShaderTarget::cs("brick_depth_scatter"),
         ShaderTarget::cs("brick_soft_rast"),

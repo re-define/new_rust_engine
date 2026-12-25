@@ -202,3 +202,64 @@ pub(super) struct SoftRasterPush {
     pub(super) pass_bit: u32,
 }
 const _: () = assert!(std::mem::size_of::<SoftRasterPush>() == 56);
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub(super) struct ClusterTessPush {
+    pub(super) camera_bda: u64,
+    pub(super) instances_bda: u64,
+    pub(super) materials_bda: u64,
+    pub(super) skin_mats_bda: u64,
+    pub(super) vt_table_bda: u64,
+    pub(super) soft_tri_jobs_bda: u64,
+    pub(super) split_queue_bda: u64,
+    pub(super) vis64_bda: u64,
+    pub(super) cluster_args_bda: u64,
+    pub(super) count_word_idx: u32,
+    pub(super) pass_bit: u32,
+    pub(super) max_split_patches: u32,
+    pub(super) _pad0: u32,
+}
+const _: () = assert!(std::mem::size_of::<ClusterTessPush>() == 88);
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub(super) struct PatchSplitPush {
+    pub(super) camera_bda: u64,
+    pub(super) instances_bda: u64,
+    pub(super) materials_bda: u64,
+    pub(super) skin_mats_bda: u64,
+    pub(super) soft_tri_p1_bda: u64,
+    pub(super) soft_tri_p2_bda: u64,
+    pub(super) split_queue_bda: u64,
+    pub(super) occluded_patches_bda: u64,
+    pub(super) visible_patches_bda: u64,
+    pub(super) hiz_bda: u64,
+    pub(super) cluster_args_bda: u64,
+    pub(super) hiz_width: u32,
+    pub(super) hiz_height: u32,
+    pub(super) hiz_footer_offset: u32,
+    pub(super) level_pass_flags: u32,
+    pub(super) max_split_patches: u32,
+    pub(super) max_visible_patches: u32,
+}
+const _: () = assert!(std::mem::size_of::<PatchSplitPush>() == 112);
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub(super) struct PatchRastPush {
+    pub(super) camera_bda: u64,
+    pub(super) instances_bda: u64,
+    pub(super) materials_bda: u64,
+    pub(super) skin_mats_bda: u64,
+    pub(super) vt_table_bda: u64,
+    pub(super) soft_tri_p1_bda: u64,
+    pub(super) soft_tri_p2_bda: u64,
+    pub(super) split_queue_bda: u64,
+    pub(super) visible_patches_bda: u64,
+    pub(super) vis64_bda: u64,
+    pub(super) cluster_args_bda: u64,
+    pub(super) count_word_idx: u32,
+    pub(super) max_visible_patches: u32,
+}
+const _: () = assert!(std::mem::size_of::<PatchRastPush>() == 96);

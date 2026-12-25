@@ -5,6 +5,7 @@ mod pipelines;
 mod push;
 mod raster;
 mod schedule;
+mod tessellation;
 
 use RdgBufferUsage::*;
 use anyhow::Result;
@@ -112,6 +113,18 @@ impl Geometry<'_> {
             .into_iter()
             .map(|(b, u)| (self.gpu.track_buffer(b.handle), u))
             .collect();
+        self.emit_raw(name, pipeline, pc, dispatch, vec![], buffers);
+    }
+
+    fn emit_raw(
+        &mut self,
+        name: &'static str,
+        pipeline: PipelineHandle,
+        pc: impl bytemuck::Pod,
+        dispatch: Dispatch,
+        images: Vec<engine_render_core::RdgImageAccess>,
+        buffers: Vec<(engine_render_core::RdgBufferId, RdgBufferUsage)>,
+    ) {
         let size = match dispatch {
             Direct(groups) => DispatchSize::Groups(groups),
             Indirect(word) => DispatchSize::Indirect {
@@ -121,7 +134,7 @@ impl Geometry<'_> {
         };
         let command = size.command(pipeline, &pc, false);
         self.gpu
-            .add_system(name, RdgQueue::Graphics, vec![], buffers, command, false);
+            .add_system(name, RdgQueue::Graphics, images, buffers, command, false);
     }
 
     fn patches(&mut self) {

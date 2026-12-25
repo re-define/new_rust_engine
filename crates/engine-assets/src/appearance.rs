@@ -14,11 +14,11 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct BakeSurface {
     pub(crate) material: MaterialAsset,
-    maps: [Option<Arc<TextureAsset>>; 7],
+    maps: [Option<Arc<TextureAsset>>; 8],
     key: u64,
 }
 
-fn fingerprint(mat: &MaterialAsset, maps: &[Option<Arc<TextureAsset>>; 7]) -> u64 {
+fn fingerprint(mat: &MaterialAsset, maps: &[Option<Arc<TextureAsset>>; 8]) -> u64 {
     let mut h = engine_core::FNV1A_64_OFFSET;
     let mut append = |word: u32| {
         h = engine_core::fnv1a_64_extend(h, &word.to_le_bytes());
@@ -44,6 +44,11 @@ fn fingerprint(mat: &MaterialAsset, maps: &[Option<Arc<TextureAsset>>; 7]) -> u6
             mat.vertex_palette_variation,
             mat.max_world_offset,
             mat.max_local_displacement,
+            mat.displacement_center,
+            mat.displacement_fade_px,
+            mat.tessellation_pn_strength,
+            mat.displacement_uv_scale,
+            mat.tessellation_dice_rate,
             l.clearcoat,
             l.coat_roughness,
             l.anisotropy,

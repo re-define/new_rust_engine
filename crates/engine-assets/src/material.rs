@@ -38,12 +38,13 @@ pub struct TextureSet {
     pub orm: TextureBinding,
     pub uv_lut: TextureBinding,
     pub detail: [TextureBinding; 3],
+    pub displacement: TextureBinding,
 }
 impl Asset for TextureSet {
     const TYPE_NAME: &'static str = "TextureSet";
 }
 impl MaterialAsset {
-    pub fn texture_ids(&self) -> [AssetId; 7] {
+    pub fn texture_ids(&self) -> [AssetId; 8] {
         [
             self.albedo_tex,
             self.normal_tex,
@@ -52,6 +53,7 @@ impl MaterialAsset {
             self.detail_tex_a,
             self.detail_tex_b,
             self.detail_tex_c,
+            self.displacement_tex,
         ]
         .map(|h| h.map_or(AssetId::INVALID, |v| v.id))
     }
@@ -106,6 +108,7 @@ impl MaterialKey {
                 (set.detail[0], &mut m.detail_tex_a),
                 (set.detail[1], &mut m.detail_tex_b),
                 (set.detail[2], &mut m.detail_tex_c),
+                (set.displacement, &mut m.displacement_tex),
             ] {
                 match rule {
                     TextureBinding::Inherit => {}

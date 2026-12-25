@@ -23,6 +23,7 @@ pub mod snapshot;
 pub mod static_scene;
 pub mod streaming;
 pub mod systems;
+pub mod tessellation;
 pub mod viewport;
 pub mod virtual_texture;
 
@@ -78,6 +79,7 @@ pub use snapshot::{
 };
 pub use streaming::{DagTraversalStats, GpuStreamStats, GpuTransferStaging, StaticBlockStats};
 pub use systems::{RenderFrame, RenderSystemGraph};
+pub use tessellation::{GpuTessellationTable, TessellationTableData};
 pub use viewport::{ViewportId, ViewportState};
 pub use virtual_texture::{
     GpuRvtStamp, GpuRvtVolume, GpuRvtVolumeTable, GpuVtDescriptor, RuntimeTileProducer,

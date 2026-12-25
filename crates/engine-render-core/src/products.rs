@@ -77,6 +77,8 @@ pub mod prod {
         Bricks              => "Bricks";
         SortedSoft          => "SortedSoft";
         SortedHardware      => "SortedHardware";
+        TessPatches         => "TessPatches";
+        VisiblePatches      => "VisiblePatches";
 
         // Material Binning & Runtime Virtual Texturing products
         RvtPages            => "RvtPages";

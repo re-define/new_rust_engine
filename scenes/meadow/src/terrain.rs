@@ -55,33 +55,18 @@ pub fn terrain_normal(x: f32, z: f32) -> Vec3 {
     Vec3::new(hx0 - hx1, 2.0 * e, hz0 - hz1).normalize_or(Vec3::Y)
 }
 
-/// Smooth non-linear coordinate mapping that concentrates ~110 vertices across the central
-/// `[-10, +10]` interactive snow-footprint clearing (~0.15 m vertex spacing for true 3D carved
-/// snow trenches & rims!) while expanding smoothly out to the vast rolling horizon hills.
-fn map_focused_axis(u: f32, center: f32, focus_half: f32, far_neg: f32, far_pos: f32) -> f32 {
-    // Central `u ∈ [0.18, 0.82]` maps linearly across `[center - focus_half, center + focus_half]`
-    const LO: f32 = 0.18;
-    const HI: f32 = 0.82;
-    let c_lo = center - focus_half;
-    let c_hi = center + focus_half;
-    if u < LO {
-        let t = (LO - u) / LO; // 0 at boundary -> 1 at outer edge
-        c_lo - (c_lo - far_neg) * (0.20 * t + 0.80 * t * t * t)
-    } else if u > HI {
-        let t = (u - HI) / (1.0 - HI);
-        c_hi + (far_pos - c_hi) * (0.20 * t + 0.80 * t * t * t)
-    } else {
-        let t = (u - LO) / (HI - LO);
-        c_lo + (c_hi - c_lo) * t
-    }
-}
-
-/// Build the high-resolution rolling meadow terrain mesh (`192 × 192` vertices, `~0.15 m` vertex
-/// pitch across the interactive snow trail clearing so GPU vertex displacement physically carves
-/// deep 3D snow footprints and raised snow banks!).
+/// Build a lightweight uniform `64 × 64` rolling meadow terrain NDAG base mesh (`8,192` base
+/// triangles, ~9× lighter than pre-dense `192 × 192`!). UE6-modeled Nanite Tessellation
+/// (`ClusterTessRast` Immediate Dice + 6-level recursive `PatchSplit` + `PatchRasterize`)
+/// dynamically refines the surface to ~2 px micro-triangles anywhere around the camera/character
+/// to carve crisp 3D winter snow footprints from the systematic RVT `HeightDisp` stack!
 pub fn build_meadow_terrain_mesh() -> MeshAsset {
-    const NX: usize = 192;
-    const NZ: usize = 192;
+    const NX: usize = 64;
+    const NZ: usize = 64;
+    const X_MIN: f32 = -120.0;
+    const X_MAX: f32 = 120.0;
+    const Z_MIN: f32 = -165.0;
+    const Z_MAX: f32 = 55.0;
 
     let mut positions = Vec::with_capacity((NX + 1) * (NZ + 1));
     let mut normals = Vec::with_capacity((NX + 1) * (NZ + 1));
@@ -90,10 +75,10 @@ pub fn build_meadow_terrain_mesh() -> MeshAsset {
 
     for iz in 0..=NZ {
         let vz = iz as f32 / NZ as f32;
-        let z = map_focused_axis(vz, 1.0, 9.0, -165.0, 55.0);
+        let z = Z_MIN + (Z_MAX - Z_MIN) * vz;
         for ix in 0..=NX {
             let vx = ix as f32 / NX as f32;
-            let x = map_focused_axis(vx, 0.0, 10.0, -120.0, 120.0);
+            let x = X_MIN + (X_MAX - X_MIN) * vx;
             let y = terrain_height(x, z);
             let n = terrain_normal(x, z);
             positions.push([x, y, z]);
@@ -116,7 +101,7 @@ pub fn build_meadow_terrain_mesh() -> MeshAsset {
     }
 
     let mut mesh = MeshAsset {
-        name: "MeadowRollingTerrain".into(),
+        name: "MeadowRollingTerrain_NaniteTess".into(),
         positions,
         normals,
         uvs,
@@ -125,7 +110,7 @@ pub fn build_meadow_terrain_mesh() -> MeshAsset {
         indices,
         bounds_center: [0.0; 3],
         bounds_radius: 180.0,
-        flags: MeshFlags::NONE,
+        flags: MeshFlags::DAG_ELIGIBLE | MeshFlags::RETAIN_BASE_BUFFERS,
         bake_surface: None,
     };
     mesh.compute_bounds();

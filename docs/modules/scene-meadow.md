@@ -4,8 +4,8 @@
 
 `scene-meadow`（仓库路径 `scenes/meadow/`，清单标题 **`Stylized Diving Bell Meadow | Four Seasons & Interactive Foliage`**）是 `NewRustEngine` 位于 **场景内容层（Layer 5 · Scene Package Layer）** 的风格化全流程展示场景，参照 UE5 风格化四季与交互演示工作流（[BV1FHCczFEpZ](https://www.bilibili.com/video/BV1FHCczFEpZ/)）构建。与写实都市压测场 `scene-afterlight` 形成互补，`scene-meadow` 专注验证引擎在非写实绘本风渲染、系统性 RVT、动态季相演进与实时地形/植被交互上的通用架构能力：
 
-- **全程序化风格化场景资产与纹理**：零外部大型静态模型依赖，全部环境几何（倾斜锈蚀潜水钟、破口大树与三级渐进树冠、18 株灌木、760 簇交互草丛、115 簇野花、晾衣绳与 4 件彩衣、警示牌、4 段倾斜铁丝网围栏、14 组切面巨岩、冬季雪人与旅行背包）与 5 张风格化 2D 纹理均在加载期确定性生成。
-- **数据驱动风格化渲染与系统性 RVT 验证**：通过标准 ECS 资源 `GpuStylizedParams`、`GpuWorldSurfaceParams`、`GpuAtmosphereParams`、`RvtWorld`（`256 m × 256 m` / `8192²` / `3.125 cm/texel`）与材质标志 `ShadingModel::TOON`、`MaterialFlags::VERTEX_PALETTE | TOP_COAT | RVT_WRITER | RVT_SAMPLE_SURFACE | RVT_SAMPLE_HEIGHT`，在不修改渲染器业务分支的前提下组合出卡通软明暗、高饱和半影（`M_PP_SaturatedPenumbra`）、吉卜力高耸积云、零 Overdraw 土路贴花、草地 RVT 融地与巨岩高度接触混合。
+- **全程序化风格化场景资产与纹理**：零外部大型静态模型依赖，全部环境几何（倾斜锈蚀潜水钟、破口大树与三级渐进树冠、18 株灌木、760 簇交互草丛、115 簇野花、晾衣绳与 4 件彩衣、警示牌、4 段倾斜铁丝网围栏、14 组水密平滑法线 NDAG 巨岩、冬季雪人与旅行背包）与 6 张风格化 2D 纹理（含无缝可平铺 `256×256` 线性巨岩位移高度图）均在加载期确定性生成。
+- **数据驱动风格化渲染、系统性 RVT 与 UE6 Nanite Tessellation 验证**：通过标准 ECS 资源 `GpuStylizedParams`、`GpuWorldSurfaceParams`、`GpuAtmosphereParams`、`RvtWorld`（`256 m × 256 m` / `8192²` / `3.125 cm/texel`）与材质标志 `ShadingModel::TOON`、`MaterialFlags::VERTEX_PALETTE | TOP_COAT | RVT_* | TESSELLATE_DISPLACE | TESSELLATE_PN | TESSELLATE_HEIGHT_MAP`，在不修改渲染器业务分支的前提下组合出卡通软明暗、高饱和半影（`M_PP_SaturatedPenumbra`）、吉卜力高耸积云、零 Overdraw 土路贴花、草地 RVT 融地、巨岩高度贴图/PN 曲面细分雕塑与轻量 `64×64` NDAG 地形的动态 3D 雪地足迹细分。
 - **18 秒夏 $\to$ 秋 $\to$ 冬三季实时演进**：自定义 ECS 系统 `MeadowSeasonController`（`Phase::LateTransform`）统一编排天空/云层、半影色阶、顶面积雪、材质调色板、RVT 季节全量失效、土路雪掩切换、三级渐进落叶与 UE6 Niagara GPU 天气粒子。
 - **双模式角色地面交互**：复用 UAF 探索者骨架（`ShadingModel::TOON` + `BoneSocketAttachment` 武器箱），在夏/秋季经 `GroundTrailField` 实时压倒草丛并弹性回弹，在冬季经 `GpuRvtStamp::snow_footprint` + `request_preload` 驱动系统性 RVT 分页 GPU 顶点位移与 4-Tap 法线扰动雕刻 3D 雪地靴坑与挤出雪垄。
 
@@ -20,8 +20,8 @@
 | [Cargo.toml](../../scenes/meadow/Cargo.toml) | crate 清单 (`scene-meadow`) | 仅依赖 `engine-runtime`、`engine-render-core`、`engine-world`、`engine-assets`、`engine-mover`、`engine-physics`、`engine-uaf`、`engine-vfx` 等公共接口 |
 | [scene.json](../../scenes/meadow/scene.json) | 场景清单 (`version: 1`, `builder: "meadow"`, `npcs: 0`) | 配置 128 m 流送分区、物理/动画/Mover 激活距离迟滞，以及 9 关键帧 `18.0 s` 巡游镜头（$\text{FOV}_y = 50^\circ$） |
 | [src/lib.rs](../../scenes/meadow/src/lib.rs) | `register`、`build`、`spawn_stylized_runner`、`sample_meadow_sky` | 初始化夏日 `RenderConfig`、3/4 左上斜阳、静态物理地平面、`MeadowWorldRvt` 体积与磨损土路 `ColorDecal`、程序化纹理/材质（标注 `RVT_*` 角色）与全部场景实体，注册 UAF 探索者、Niagara 天气系统与 `MeadowSeasonController` |
-| [src/terrain.rs](../../scenes/meadow/src/terrain.rs) | `terrain_height`、`terrain_normal`、`map_focused_axis`、`build_meadow_terrain_mesh` | 解析柔和丘陵高度场（中央 $r < 6.2\text{ m}$ 平滑归零至 $y = 0$）与非均匀聚焦 `192×192` 地形网格（核心区 `~0.15 m` 顶点间距） |
-| [src/textures.rs](../../scenes/meadow/src/textures.rs) | `build_rusted_metal_texture`、`build_leaf_cluster_alpha_texture`、`build_warning_sign_texture`、`build_no_walk_sign_texture`、`build_chainlink_fence_texture` | 程序化生成 512×512 厚涂锈蚀船板、256×256 九瓣有机 SDF 叶簇 Alpha-Cutout、警示牌与菱形铁丝网纹理 |
+| [src/terrain.rs](../../scenes/meadow/src/terrain.rs) | `terrain_height`、`terrain_normal`、`build_meadow_terrain_mesh` | 解析柔和丘陵高度场（中央 $r < 6.2\text{ m}$ 平滑归零至 $y = 0$）与轻量均匀 `64×64` NDAG 地形基础网格（`DAG_ELIGIBLE \| RETAIN_BASE_BUFFERS`，8,192 基三角，较旧预加密方案轻 9×，由 UE6 Nanite Tessellation 实时细分至 ~2 px 微三角） |
+| [src/textures.rs](../../scenes/meadow/src/textures.rs) | `build_rusted_metal_texture`、`build_leaf_cluster_alpha_texture`、`build_warning_sign_texture`、`build_no_walk_sign_texture`、`build_chainlink_fence_texture`、`build_rock_displacement_texture` | 程序化生成 512×512 厚涂锈蚀船板、256×256 九瓣有机 SDF 叶簇 Alpha-Cutout、警示牌、菱形铁丝网与极点渐隐无缝 256×256 线性岩层位移高度图 |
 | [src/assets.rs](../../scenes/meadow/src/assets.rs) | `MeshAcc`、`build_diving_bell_*`、`build_canopy_leaf_stages`、`build_stylized_bush_meshes`、`build_grass_tuft_mesh`、`build_winter_snowman_and_backpack_meshes` | 生成全部程序化网格，包含统一球顶法线传递（`push_unified_normal_leaf_cluster`）与 3 级渐进落叶拆分 |
 | [src/season.rs](../../scenes/meadow/src/season.rs) | `MeadowClock`、`SeasonController`、`GroundTrailField`、`meadow_footpath_stamps`、`MeadowRunnerBehavior`、4 套 Niagara VFX 工厂 | 驱动 18 s 三季演进、2% 量化材质热更与 RVT 全量失效、土路雪掩切换、3 级落叶与季节道具显隐、760 簇交互草地压倒、冬季 `GpuRvtStamp::snow_footprint` 实时雕刻与天气粒子突发 |
 
@@ -29,17 +29,12 @@
 
 ## 3. 核心算法原理与数学公式
 
-### 3.1 非均匀聚焦 `192×192` 地形坐标映射（`terrain.rs`）
+### 3.1 轻量均匀 `64×64` NDAG 地形与 UE6 Nanite Tessellation 动态细分（`terrain.rs`）
 
-为兼顾远方 $\pm 120\text{ m}$ 宽阔山丘与前景雪地足迹的几何雕刻精度，`map_focused_axis` 将参数域 $u \in [0.18, 0.82]$ 线性聚焦至中央交互区（$x \in [-10, +10]\text{ m}$、$z \in [-8, +10]\text{ m}$，顶点间距 $\approx 0.15\text{ m}$），外侧以三次曲线拉伸至地平线：
-
-$$
-f(u) = \begin{cases}
-c_{\text{lo}} - (c_{\text{lo}} - x_{\text{neg}})(0.20\,t_1 + 0.80\,t_1^3), & u < 0.18,\; t_1 = \frac{0.18 - u}{0.18} \\
-c_{\text{lo}} + (c_{\text{hi}} - c_{\text{lo}})\frac{u - 0.18}{0.64}, & 0.18 \le u \le 0.82 \\
-c_{\text{hi}} + (x_{\text{pos}} - c_{\text{hi}})(0.20\,t_2 + 0.80\,t_2^3), & u > 0.82,\; t_2 = \frac{u - 0.82}{0.18}
-\end{cases}
-$$
+早期方案依赖静态非均匀加密的 `192×192` 传统网格（73,728 基三角）才能在主角周围雕刻雪坑。现在 `build_meadow_terrain_mesh` 直接生成均匀 `64×64`（仅 **8,192 基三角，减重 9×**）的 `DAG_ELIGIBLE | RETAIN_BASE_BUFFERS` 网格：
+- `RETAIN_BASE_BUFFERS` 保留轻量基础顶点/索引缓冲供 `RvtBake` 顶视光栅化；
+- 主视口则走完整 UE6 对标 Nanite Tessellation（`ClusterTessRast` Immediate Dice + 6 级递归 `TessPatchSplit` + `TessPatchRasterize`），在相机/角色附近任意位置自适应细分出 ~2 px 级微三角形并采样 RVT `HeightDisp.g` 雕刻 3D 雪地靴坑与 Phong/PN 丘陵曲面，远景自动折减至低细分。
+- 同理，14 组 `MeadowBoulder` 采用水密焊接平滑法线 NDAG 网格并启用 `TESSELLATE_DISPLACE | TESSELLATE_PN | TESSELLATE_HEIGHT_MAP` + `rock_disp_tex` 实现零裂缝 3D 岩层浮雕。
 
 中央活动区 $r = \sqrt{x^2 + (z - 1.2)^2} < 6.2\text{ m}$ 经 Smoothstep 阻尼平滑归零至 $y = 0.0\text{ m}$，保证物理底板、UAF 角色脚底与 GPU 位移贴图基准面精确重合。
 
@@ -66,7 +61,7 @@ r = \sqrt{\left(\frac{d_{\parallel}}{0.38}\right)^2 + \left(\frac{d_{\perp}}{0.2
 \end{cases}
 $$
 
-随后由 `geometry_vis.slang` + `material_resolve.slang` 同步执行 `rvtSampleDisplacementDelta` 顶点位移与 `material_eval.slang` `rvtApplyHeightDetail` 4-Tap 有限差分法线扰动（详见 [系统性 RVT 手册](../rvt.md)）。
+随后由 Nanite Tessellation（`evaluateTessDomain`）同步执行 `rvtSampleDisplacementDelta` 微三角位移、由 `material_resolve.slang` 运行 2 次迭代 `computeDisplacedBary` 还原重心坐标与零抖动运动矢量，并由 `material_eval.slang` `rvtApplyHeightDetail` 执行 4-Tap 有限差分法线扰动（详见 [系统性 RVT 手册](../rvt.md) 与 [`render-geometry` 手册](./render-geometry.md)）。
 
 ---
 
@@ -75,8 +70,8 @@ $$
 ```mermaid
 flowchart TD
     M["scene.json (9 关键帧 18s 轨道 + 128m 分区)"] --> Build["scene_meadow::build"]
-    Build --> Tex["textures.rs: 5 张程序化纹理 + RvtWorld (MeadowWorldRvt + 磨损土路 ColorDecal)"]
-    Build --> Geo["terrain.rs + assets.rs: 192×192 聚焦地形 + 潜水钟/树冠/灌木/760 草丛/巨岩/叙事道具"]
+    Build --> Tex["textures.rs: 6 张程序化纹理 (含岩层位移高度图) + RvtWorld (MeadowWorldRvt + 磨损土路 ColorDecal)"]
+    Build --> Geo["terrain.rs + assets.rs: 64×64 NDAG 细分地形 + 水密 NDAG 细分巨岩 + 潜水钟/树冠/灌木/760 草丛/叙事道具"]
     Build --> Char["spawn_stylized_runner: Pico UAF 骨架 (SHADING_TOON) + GunCase BoneSocketAttachment"]
     Build --> Vfx["注册 4 套 Niagara GPU VFX (Pollen / AlphaBlend Leaves / Snow / StepPuff)"]
     Tex --> Sys["注册 MeadowSeasonController (Phase::LateTransform)"]
@@ -115,12 +110,12 @@ cargo run --release -p citadel-studio -- --scene meadow
 .\target\release\citadel-studio.exe --scene meadow --record-video captures/stylized_meadow_showcase.mp4 --fps 30 --seconds 18
 ```
 
-### 6.2 实测性能数据（RTX 5070 · 1280×720 · 系统性 RVT 升级后）
+### 6.2 实测性能数据（RTX 5070 · 1280×720 · UE6 Nanite Tessellation + 系统性 RVT）
 
 | 实测维度 | 结果 |
 | :--- | :--- |
-| **零回读 60 帧基准吞吐 (`--benchmark 60`)** | **`214.0 FPS` (`4.67 ms/f`)**（`GT 0.14 ms / RT 1.20 ms / RHI 0.31 ms`） |
-| **18 s 三季完整录屏平均耗时 & 稳定性** | **GT `0.26 ms` / RT `1.10 ms` / RHI `4.17 ms`** · **`Avg dLuma = 0.167 / 255`** |
-| **RVT 物理池遥测 (`RVT Physical`)** | `Volumes 1 \| Writers 1 \| Resident 256/256 \| Baked 2/f \| Dirty 0 \| Evicted 2` |
-| **资源生命周期校验 (`--validate-resources`)** | **`faults: 0`**（`created: 726, live: 0, destroyed: 726, checked_references: 34141`） |
-| **Clippy & 单元/边界测试** | 全工作区 `clippy -D warnings` 零警告；`rvt::tests`、`module_boundaries`、`packages::tests` 全绿 |
+| **零回读 60 帧基准吞吐 (`--benchmark 60`)** | **`184.3 FPS` (`5.43 ms/f`)**（`GT 0.22 ms / RT 1.33 ms / RHI 0.69 ms`，含全套两级递归细分 2.70M 动态微三角/帧） |
+| **Nanite Tessellation 实测遥测 (`Nanite Tess`)** | `Clusters 57 \| Imm Tris 7184 \| Split Patches 62333 \| Vis Patches 28302 \| Patch Tris 2699770 \| HZB Occluded 4734`（GPU 全套细分耗时仅 **`0.45 ms`**，`overflow = 0`） |
+| **RVT 物理池遥测 (`RVT Physical`)** | `Volumes 1 \| Writers 1 \| Resident 256/256 \| Baked 1/f \| Dirty 0 \| Evicted 1` |
+| **资源生命周期校验 (`--validate-resources`)** | **`faults: 0`**（`created: 766, live: 0, destroyed: 766, checked_references: 37764`） |
+| **Clippy & 单元/边界测试** | 全工作区 `clippy -D warnings` 零警告；`tessellation::tests`（560+120 零裂缝证明）、`rvt::tests`、`module_boundaries` 全绿 |

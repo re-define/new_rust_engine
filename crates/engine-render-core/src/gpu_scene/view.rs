@@ -147,7 +147,9 @@ impl GpuSceneCache {
             } else {
                 self.frame_bufs[slot].rvt_table_buf.device_address
             },
-            rvt_pad: 0,
+            tess_offsets_bda: self.tess_table.offsets_buf.device_address,
+            tess_verts_indices_bda: self.tess_table.verts_and_indices_buf.device_address,
+            tess_pad: 0,
             expansion_groups: config
                 .geometry
                 .expansion_groups

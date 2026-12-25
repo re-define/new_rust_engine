@@ -4,7 +4,7 @@
 
 `render-geometry` 位于引擎渲染特性层（Render Feature Layer）的最前端，是整个 Visibility-Buffer 延迟着色管线的**几何可见性生产者**。它以完全解耦的 `RenderSystem` 插件形式注册进 `engine-render-core` 的 `RenderSystemGraph`，负责在每一帧将 `GpuSceneCache` 中的持久化实例表、传统索引网格（Traditional Indexed Mesh）与分页统一集群 DAG（Paged Unified Triangle + Voxel Cluster DAG，简称 `NDAG`）经过**两趟 Reverse-Z Hi-Z 遮挡剔除**、**8-Way BVH 自适应遍历**、**硬/软光栅动态分流**以及 **SGGX $4\times 4\times 4$ 体素砖深度分桶光栅化**，最终生成供下游全管线消费的核心几何缓冲：
 
-- **规范 64 位可见性缓冲（`vis64_buf`，`uint64_t[W × H]`）**：高 32 位存储 IEEE-754 Reverse-Z 深度，低 32 位编码 4 类几何图元 ID（DAG 硬件/软件三角形、硬件/软件体素砖体素单元、传统宽索引图元、传统直接图元），通过单条 64 位原子 `InterlockedMax`（或体素砖确定性 CAS）统一完成深度竞争与图元写入。
+- **规范 64 位可见性缓冲（`vis64_buf`，`uint64_t[W × H]`）**：高 32 位存储 IEEE-754 Reverse-Z 深度，低 32 位编码 4 类几何图元 ID（DAG 硬件/软件/细分三角形、硬件/软件体素砖体素单元、传统宽索引图元、传统直接图元），通过单条 64 位原子 `InterlockedMax`（或体素砖确定性 CAS）统一完成深度竞争与图元写入；UE6 对标 Nanite Tessellation 直接复用 `VIS_KIND_DAG_TRI` + `VIS_DAG_SOFT_BIT`，**零扩展 `VisBuffer64` 位宽**。
 - **Reverse-Z 硬件深度图（`depth_reverse_z`，`D32Sfloat`）**：在主趟（Pass 1）清零为 `0.0`（无穷远），恢复趟（Pass 2）以 `LoadOp::Load` 增量叠加，确保传统顶点管线、Mesh Shader 与 Early-Z 深度测试保持一致。
 - **两级保守层次深度金字塔（`hiz_pyramid_buf`）**：主趟后生成 `HiZMid` 供 Pass 2 遮挡恢复，恢复趟后生成 `HiZFinal` 作为下一帧 Pass 1 历史遮挡金字塔（若启用 `screen_first` 光追则同步生成最近深度 `nearest` 最大值金字塔）。
 - **GPU 流式反馈（`geom_feedback_buf`、`geom_page_used_bits_buf`）**：在簇裁剪阶段仅对通过视锥与 Hi-Z 剔除且需要更精细 LOD 的驻留后备簇发射按优先级排序的 128 KiB 流式页请求，并置位 LRU 保活掩码。
@@ -19,14 +19,15 @@
 
 | 文件路径 | 职责与核心符号 |
 | :--- | :--- |
-| [`crates/render-geometry/Cargo.toml`](../../crates/render-geometry/Cargo.toml) | 仅依赖 `anyhow`、`bytemuck`、`engine-render-core`、`engine-rhi`；构建期依赖 `engine-shader-build` 编译 20 个 SPIR-V 入口。 |
-| [`crates/render-geometry/build.rs`](../../crates/render-geometry/build.rs) | 编译 11 个 Compute 着色器目标（其中 `cluster_soft_rast` 与 `cs_audit` 启用 `.precise()` 精确浮点编译）及 9 个光栅化阶段目标（传统 VS/FS、Mesh Shader + 4 组不透明/覆盖率/审计 Fragment 变体、体素砖 Mesh/Frag）。 |
+| [`crates/render-geometry/Cargo.toml`](../../crates/render-geometry/Cargo.toml) | 仅依赖 `anyhow`、`bytemuck`、`engine-render-core`、`engine-rhi`；构建期依赖 `engine-shader-build` 编译 27 个 SPIR-V 入口。 |
+| [`crates/render-geometry/build.rs`](../../crates/render-geometry/build.rs) | 编译 16 个 Compute 着色器目标（其中 `cluster_soft_rast`、`cs_audit`、`cluster_tess_rast`、`tess_patch_split`、`tess_patch_rasterize` 启用 `.precise()` 精确浮点编译）及 11 个光栅化阶段目标（传统 VS/FS/OpaqueFS、Mesh Shader + 4 组不透明/覆盖率/审计 Fragment 变体、体素砖 Mesh/Frag）。 |
 | [`crates/render-geometry/src/lib.rs`](../../crates/render-geometry/src/lib.rs) | 定义 `Phase::{Main, Recovery}`、`RasterLists` 与 `Geometry` 上下文封装；实现脏实例补丁散射 `patches()`、帧初 6 缓冲清零 `clear()`、体素砖深度前缀和 `prefix()` 与波前标量化重排 `scatter()`。 |
-| [`crates/render-geometry/src/schedule.rs`](../../crates/render-geometry/src/schedule.rs) | 导出 [`add_visibility_systems`](../../crates/render-geometry/src/schedule.rs#L23-L157)，声明 `VisibilityStage`（13 类阶段，两趟共注册 23 个逻辑系统节点），控制传统网格与 DAG 集群的动态启用条件 `is_enabled`。 |
-| [`crates/render-geometry/src/culling.rs`](../../crates/render-geometry/src/culling.rs) | 实现传统实例两趟剔除 `instances()`、DAG 实例播种 `seed()`、8-Way BVH 多层间接遍历 `traverse()`（复用 `BvhPass::levels`）与簇级 LOD 裁切/Hi-Z/硬软分流 `occlusion()`。 |
-| [`crates/render-geometry/src/raster.rs`](../../crates/render-geometry/src/raster.rs) | 实现统一硬件动态渲染通道 `hardware()`（多线程录制传统 `DrawIndexedIndirect` 二级命令 + `VK_EXT_mesh_shader` 不透明/Alpha 覆盖/体素砖间接绘制）、计算软件光栅 `software()` 及逐级 Hi-Z 金字塔构建 `hiz()`。 |
-| [`crates/render-geometry/src/pipelines.rs`](../../crates/render-geometry/src/pipelines.rs) | 定义 `GeometryPipelines`（17 个管线句柄），通过 `FeatureStorage::get_or_init` 延迟并行编译并在不支持 `supports_mesh_shader` 的设备上将 5 个 Mesh 管线安全置空。 |
-| [`crates/render-geometry/src/push.rs`](../../crates/render-geometry/src/push.rs) | 12 个严格 `#[repr(C)]` Push Constant ABI 结构体及编译期尺寸断言（详见下表）。 |
+| [`crates/render-geometry/src/schedule.rs`](../../crates/render-geometry/src/schedule.rs) | 导出 [`add_visibility_systems`](../../crates/render-geometry/src/schedule.rs#L26-L310)，声明 `VisibilityStage`（16 类阶段，两趟共注册 29 个逻辑系统节点，含 Pass 1/Pass 2 完整 `TessClusters` / `TessPatchSplit` / `TessPatchRaster` 显式顺序链），控制传统网格与 DAG 集群的动态启用条件 `is_enabled`。 |
+| [`crates/render-geometry/src/culling.rs`](../../crates/render-geometry/src/culling.rs) | 实现传统实例两趟剔除 `instances()`、DAG 实例播种 `seed()`、8-Way BVH 多层间接遍历 `traverse()`（复用 `BvhPass::levels`）与簇级 LOD 裁切/Hi-Z/硬软与细分分流 `occlusion()`。 |
+| [`crates/render-geometry/src/raster.rs`](../../crates/render-geometry/src/raster.rs) | 实现统一硬件动态渲染通道 `hardware()`（多线程录制传统 `DrawIndexedIndirect` 二级命令 + `VK_EXT_mesh_shader` 不透明单双面/Alpha 覆盖/体素砖间接绘制）、计算软件光栅 `software()` 及逐级 Hi-Z 金字塔构建 `hiz()`。 |
+| [`crates/render-geometry/src/tessellation.rs`](../../crates/render-geometry/src/tessellation.rs) | 实现完整 UE6 对标 Nanite Tessellation 两级调度：`tess_clusters()`（Pass 2 先执行 `TessSeedOccludedPatchesP2`，随后执行 `ClusterTessRast` Immediate Dice + `FClusterSplitTask`）、`tess_patch_split()`（`TessInitSplitArgs` + 6 级递归 `TessPatchSplit` 含 Nießner–Loop 位移包围与双趟 HZB 延迟恢复）与 `tess_patch_rasterize()`（每可见叶 Patch 64 线程 SW 光栅写入 `VisBuffer64`）。 |
+| [`crates/render-geometry/src/pipelines.rs`](../../crates/render-geometry/src/pipelines.rs) | 定义 `GeometryPipelines`（27 个管线句柄：16 Compute + 11 Graphics），通过 `FeatureStorage::get_or_init` 延迟并行编译并在不支持 `supports_mesh_shader` 的设备上将 Mesh 管线安全置空。 |
+| [`crates/render-geometry/src/push.rs`](../../crates/render-geometry/src/push.rs) | 15 个严格 `#[repr(C)]` Push Constant ABI 结构体及编译期尺寸断言（详见下表）。 |
 
 #### Push Constant ABI 尺寸契约（`crates/render-geometry/src/push.rs`）
 
@@ -34,7 +35,7 @@
 | :--- | :---: | :--- | :--- |
 | `ScatterPush` | 24 B | `gpu_scene_scatter.slang` | `patches_bda`、`instances_bda`、`patch_count`、`max_instances` |
 | `CullPush` | 88 B | `cull_frustum.slang` | 相机/实例/间接绘制/可见索引/Hi-Z/延迟队列/统计/绘制组 BDA + `pass_mode` |
-| `HiZPush` | 56 B | `hiz_build.slang` | `hiz_bda`、`camera_bda`、`vis64_bda`、源/目标偏移、footer 偏移、`mode`、`nearest_offset` |
+| `HiZPush` | 80 B | `hiz_build.slang` | `hiz_bda`、`camera_bda`、`vis64_bda`、源/目标 5 级偏移、footer 偏移、`mode`、`nearest_offset` |
 | `GeometryPush` | 72 B | `geometry_vis.slang` | 相机/实例/材质/蒙皮/可见索引/`vis64`/VT 表 BDA + `base_instance`、`pass_bit`、`visible_stride` |
 | `ClusterInstPush` | 96 B | `cluster_instances.slang` | 相机/实例/蒙皮/BVH 队列 0/候选队列/参数/DAG 索引/延迟队列/Hi-Z BDA + 上限与 Hi-Z 尺寸 |
 | `ClusterBvhPush` | 104 B | `cluster_bvh.slang` | 乒乓节点队列 `in/out_nodes_bda`、候选/延迟队列、参数字偏移 `in/out_args_word`、`pass_mode` |
@@ -44,6 +45,9 @@
 | `ClusterMeshPush` | 72 B | `cluster_mesh.slang` / `vis_tri_frag.slang` | 相机/实例/材质/蒙皮/可见簇/`vis64`/VT/参数 BDA + `count_word_idx`、`pass_bit` |
 | `BrickMeshPush` | 56 B | `brick_mesh.slang` / `brick_frag.slang` | 相机/实例/蒙皮/排序砖队列/`vis64`/参数 BDA + `count_word_idx`、`pass_bit` |
 | `SoftRasterPush` | 56 B | `cluster_soft_rast.slang` / `brick_soft_rast.slang` | 相机/实例/蒙皮/软件任务队列/`vis64`/参数 BDA + `count_word_idx`、`pass_bit` |
+| `ClusterTessPush` | 88 B | `cluster_tess_rast.slang` | 相机/实例/材质/蒙皮/VT 表/`soft_tri_jobs`/`split_queue`/`vis64`/`cluster_args` BDA + `pass_bit`、`max_split_patches` |
+| `PatchSplitPush` | 112 B | `tess_patch_split.slang`（3 入口） | 相机/实例/材质/蒙皮/两趟 `soft_tri`/`split_queue`/`occluded_patches`/`visible_patches`/Hi-Z/`cluster_args` BDA + `level_pass_flags` |
+| `PatchRastPush` | 96 B | `tess_patch_rasterize.slang` | 相机/实例/材质/蒙皮/VT 表/两趟 `soft_tri`/`split_queue`/`visible_patches`/`vis64`/`cluster_args` BDA |
 
 ### 2.2 Slang 着色器清单（`shaders/`）
 
@@ -65,6 +69,10 @@
 | [`shaders/cluster_mesh.slang`](../../shaders/cluster_mesh.slang) | Mesh `(32,1,1)` | 硬件 `VK_EXT_mesh_shader` 三角簇光栅化（单簇上限 128 顶点 / 128 三角形），同缓冲两端分别读取不透明与覆盖测试任务。 |
 | [`shaders/vis_tri_frag.slang`](../../shaders/vis_tri_frag.slang) | Fragment（4 入口） | `fs_main` / `fs_audit`（含 Alpha 测试与 HLOD 抖动）及带 `[earlydepthstencil]` 的 `fs_opaque` / `fs_opaque_audit`。 |
 | [`shaders/cluster_soft_rast.slang`](../../shaders/cluster_soft_rast.slang) | Compute `(64,1,1)` | 微小不透明三角簇 24.8 定点精确边缘方程软件光栅化（`cs_main` 与 `cs_audit`，`.precise()` 严格浮点模式）。 |
+| [`shaders/tessellation.slang`](../../shaders/tessellation.slang) | 共享模块 | UE6 对标 Nanite Tessellation 核心算法库：15-bit `encodeBarycentrics`/`decodeBarycentrics`、`FTessellatedPatch`、`FSplitPatch`、`getTessFactors`、`calcDisplacementLowTessDistance`、Nießner & Loop (2021) `displaceBounds`、`evaluateTessDomain`（Phong/PN 平滑 + RVT 位移 + 显式 Mip 高度贴图/3D 程序浮雕）、`perturbDisplacedHeightNormal` 与 `computeDisplacedBary` 2 次迭代反解器。 |
+| [`shaders/cluster_tess_rast.slang`](../../shaders/cluster_tess_rast.slang) | Compute `(32,1,1)` | 跨 Wave16/32/64 便携 32 线程簇细分光栅化：`max(tf) <= 8` 且全在近平面前走 Immediate Dice（$2\times 32$ 滑动顶点缓存直写 `vis64_buf`，零全局队列）；粗/跨近平面三角形经 `FClusterSplitTask` 输出 16 B `FSplitPatch` 入 `SplitWorkQueue`。 |
+| [`shaders/tess_patch_split.slang`](../../shaders/tess_patch_split.slang) | Compute（3 入口） | `cs_seed_occluded`（Pass 2 将 Pass 1 HZB 遮挡 Patch 播入队列）、`cs_init_args`（初始化 6 级间接参数）与 `cs_patch_split`（6 级递归细分 + 法线锥 `displaceBounds` + 5 平面视锥与双趟 `prev_model` Hi-Z 遮挡剔除 + 8 B `VisiblePatches` 引用输出）。 |
+| [`shaders/tess_patch_rasterize.slang`](../../shaders/tess_patch_rasterize.slang) | Compute `(64,1,1)` | 每可见叶 Patch 1 个 64 线程工作组：并行求值位移顶点（24.8 亚像素量化入 LDS）并逐微三角形精确 Top-Left 软件光栅写入 `vis64_buf`。 |
 | [`shaders/brick_mesh.slang`](../../shaders/brick_mesh.slang) + [`shaders/brick_frag.slang`](../../shaders/brick_frag.slang) | Mesh `(32,1,1)` + Fragment | 硬件大体素砖光栅化：每工作组输出最多 8 块体素砖的紧凑屏幕外接矩形（32 顶点/16 三角形），片段着色器执行 `ReverseBrickBits` 3D DDA 并输出 `SV_DepthLessEqual`。 |
 | [`shaders/brick_soft_rast.slang`](../../shaders/brick_soft_rast.slang) | Compute `(32,1,1)` | 小体素砖软件光栅化：单波双半批处理 64 砖/WG、$\le 4\text{ px}$ 快速 Early-Z 预剔除、跨通道像素工作量重分配 + 64 槽环形队列满载 32 路 DDA。 |
 
@@ -248,6 +256,32 @@ $$\operatorname{int64}(\text{rev64} \ll \text{bit}) < 0$$
 
 ---
 
+### 3.6 UE6 对标 Nanite Tessellation（两级递归曲面细分与零裂缝位移光栅化）
+
+为在不修改 `VisBuffer64` 位布局、不依赖硬件 Tessellation Shader 且与 NDAG 两趟 Hi-Z 遮挡剔除完全正交的前提下支持高精度几何位移（RVT 3D 雪地足迹、显式 Mip 高度贴图、3D 程序浮雕与 Phong/PN-Triangles 轮廓平滑），引擎完整对标 UE6 `TessellationTable.cpp` + `NaniteTessellation.ush` + `NaniteSplit.usf` + `NaniteRasterizer.usf` 实现了两级细分流水线：
+
+1. **零裂缝预计算查表（[`engine-render-core/src/tessellation.rs`](../../crates/engine-render-core/src/tessellation.rs)）**：
+   - 启动期离线构建 `560` 个常规模式（$1 \le t_z \le t_y \le t_x \le 14$，$\binom{14+2}{3}=560$）与 `120` 个立即模式（$1 \le t_z \le t_y \le t_x \le 8$，$\binom{8+2}{3}=120$）。
+   - 不等边模式经严格保界面的 `Collapse -> Flip -> Split` 重网格化 + Gauss-Seidel 1-环质心松弛，所有边界顶点经镜像对称 `snap_at_edges` 量化至 15-bit 定点重心坐标（`BARYCENTRIC_MAX = 32768`），保证相邻三角形共享边无论朝向均 bit-identical 零裂缝。
+   - 120 个立即模式额外执行 `constrain_to_cache_window`（模拟退火 32 槽 FIFO 权重）与 `constrain_for_immediate_tessellation`（插入前导顶点预热退化三角形使 `num_verts == num_tris` 且每微三角引用顶点滞后 $\le 31$）。
+
+2. **屏幕空间细分因子与衰减距离（`shaders/tessellation.slang`）**：
+   对每条共享边 $(i_0, i_1)$，取严格对称视图深度尺度 $z_{\text{edge}} = \max(\max(\min(z_0, z_1), 0.35\max(z_0, z_1)), z_{\text{near}})$，在距离超过低细分淡出距离 $D_{\text{low}} = \frac{d_{\max}\cdot f_{\text{px}}}{\text{fade\_px}}$ 时平滑折减至 $0.25\times$：
+
+   $$\text{tf}_i = \frac{\|\mathbf{p}_{i_0} - \mathbf{p}_{i_1}\|}{z_{\text{edge}}} \cdot f_{\text{px}} \cdot \text{inv\_dice\_rate} \cdot \begin{cases} 0.25, & z_{\text{edge}} > D_{\text{low}} \\ 1.0, & \text{其他} \end{cases}$$
+
+3. **簇级路由与两级光栅化**：
+   - **路由零开销复用**：`cluster_occlusion.slang` 将带 `MAT_FLAG_TESSELLATE_DISPLACE | MAT_FLAG_TESSELLATE_PN` 的不透明 NDAG 簇写入 `cluster_soft_tri_pass{1,2}_buf` 顶端逆向区间 `[DAG_TRI_LIMIT - 1 .. down]`（与常规 `SoftTriangles` 正向槽互斥，下游 `loadVisTriangle` 与 `VisBuffer64` 零改动）。
+   - **第一级 `ClusterTessRast`（`cluster_tess_rast.slang`）**：32 线程便携工作分配；`max(tf) <= 8` 且全在近平面前直接执行 **Immediate Dice**（$2\times 32$ 滑动缓存求值并写入 `vis64_buf`）；其余三角形按 `split_tf = clamp(tf / 14, 1, 8)` 对称拆分为 16 B `FSplitPatch` 写入 `SplitWorkQueue`。
+   - **第二级 6 级递归 `TessPatchSplit`（`tess_patch_split.slang`）**：对每个子 Patch 计算局部法线锥 $(\bar{\mathbf{n}}, \cos\theta)$，应用 **Nießner & Loop (2021) `displaceBounds`** 紧致扩展局部 AABB：
+
+     $$\mathbf{A} = \cos\theta\,|\bar{\mathbf{n}}|,\quad \mathbf{B} = \sqrt{(1 - \cos^2\theta)(1 - \bar{\mathbf{n}}^2)},\quad \mathbf{c}_{\min} = \mathbf{A} - \mathbf{B},\quad \mathbf{c}_{\max} = \operatorname{select}(|\bar{\mathbf{n}}| \ge \cos\theta,\, \mathbf{1},\, \mathbf{A} + \mathbf{B})$$
+
+     随后执行逐 Patch 5 平面视锥裁剪与两趟 Hi-Z 遮挡剔除（Pass 1 使用 `prev_model` 测试历史 Hi-Z 并将被遮挡 Patch 存入 `OccludedPatches`；Pass 2 先由 `TessSeedOccludedPatchesP2` 播回队列再测本帧 `HiZMid`）；叶 Patch（`max(tf) <= 14` 或 `Level 5`）回写旋转编码并输出 8 B `(QueueOffset, Pattern)` 引用至 `VisiblePatches`。
+   - **叶光栅 `TessPatchRasterize`（`tess_patch_rasterize.slang`）**：每可见叶 Patch 调度 1 个 64 线程工作组，并行调用 `evaluateTessDomain`（Phong/PN 平滑 + 线性法线插值匹配 `Barycentrics.ush` + RVT `HeightDisp.g` 位移 + 统一 Mip 高度贴图/无缝 3D 程序浮雕）并在 LDS 中完成 24.8 亚像素软件光栅写入 `vis64_buf`。
+
+---
+
 ## 4. 运行时逻辑与执行流程
 
 `add_visibility_systems` 在 `RenderSystemGraph` 中注册了 1 个补丁散射节点、1 个清零节点以及主趟（`Phase::Main`）与恢复趟（`Phase::Recovery`）对称的两套完整剔除/排序/光栅/Hi-Z 节点链。所有任务均在 `RdgQueue::Graphics` 队列顺序编排；当场景中不含传统网格或不含 DAG 网格时，对应阶段通过 `RenderSystem::is_enabled` 自动跳过，实现零冗余调度。
@@ -268,6 +302,9 @@ flowchart TD
         HR1["HardwareRaster (DynamicRendering Clear=0.0: 传统 + Mesh不透明/覆盖 + HW砖)"]
         ST1["SoftTriangles (24.8 定点软件光栅)"]
         SB1["SoftBricks (32-lane 重分配 + 64槽队列 DDA)"]
+        TC1["TessClusters (Immediate Dice <= 8 + FClusterSplitTask)"]
+        TS1["TessPatchSplit (6级递归 + displaceBounds + Hi-Z 延迟)"]
+        TR1["TessPatchRaster (64线程叶 Patch SW 光栅)"]
         HIZ1["HiZMid (由本帧 Pass 1 vis64 构建中间最小深度金字塔)"]
 
         CS1 --> CT1 --> CO1 --> DP1 --> DS1
@@ -276,21 +313,26 @@ flowchart TD
         DS1 --> HR1
         CO1 --> ST1
         DS1 --> SB1
+        CO1 --> TC1 --> TS1 --> TR1
         HR1 --> HIZ1
         ST1 --> HIZ1
         SB1 --> HIZ1
+        TR1 --> HIZ1
     end
 
     subgraph P2 ["Phase::Recovery (恢复趟 — 消费本帧 HiZMid)"]
         direction TB
         IC2["InstanceRecovery (传统延迟实例重测)"]
         CT2["ClusterRecovery (bvh_deferred 延迟节点最多8层遍历)"]
-        CO2["ClusterRetest (cluster_deferred 重测 + 硬软分流)"]
+        CO2["ClusterRetest (cluster_deferred 重测 + 硬软/细分分流)"]
         DP2["RecoveryDepthPrefix"]
         DS2["RecoverySortSoftBricks & RecoverySortHardwareBricks"]
         HR2["RecoveryHardwareRaster (DynamicRendering LoadOp::Load 增量叠加)"]
         ST2["RecoverySoftTriangles"]
         SB2["RecoverySoftBricks"]
+        TC2["RecoveryTessClusters (TessSeedOccluded + Immediate Dice + Split)"]
+        TS2["RecoveryTessPatchSplit (6级递归重测 HiZMid)"]
+        TR2["RecoveryTessPatchRaster (64线程叶 Patch 恢复光栅)"]
         HIZ2["HiZFinal (最终最小深度 + 可选 nearest 最大深度金字塔)"]
 
         CT2 --> CO2 --> DP2 --> DS2
@@ -299,9 +341,11 @@ flowchart TD
         DS2 --> HR2
         CO2 --> ST2
         DS2 --> SB2
+        CO2 --> TC2 --> TS2 --> TR2
         HR2 --> HIZ2
         ST2 --> HIZ2
         SB2 --> HIZ2
+        TR2 --> HIZ2
     end
 
     Patches --> IC1

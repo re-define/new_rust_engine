@@ -509,6 +509,15 @@ pub(super) fn print_summary(
         last_stream.rvt_stats.dirty_invalidations_total,
     );
     println!(
+        "Nanite Tess     : Clusters {} | Imm Tris {} | Split Patches {} | Vis Patches {} | Patch Tris {} | HZB Occluded {}",
+        last_stream.tess_clusters,
+        last_stream.tess_immediate_tris,
+        last_stream.tess_split_patches,
+        last_stream.tess_visible_patches,
+        last_stream.tess_patch_tris,
+        last_stream.tess_occluded_patches,
+    );
+    println!(
         "Streaming/Sim   : Migrations {} | Chunks Loaded {} / Unloaded {} | Physics Contacts {}",
         cpu.sum_migrations, cpu.sum_chunks_loaded, cpu.sum_chunks_unloaded, cpu.sum_contacts
     );

@@ -17,6 +17,9 @@ pub(crate) enum VisibilityStage {
     Hardware(Phase),
     SoftTriangles(Phase),
     SoftBricks(Phase),
+    TessClusters(Phase),
+    TessPatchSplit(Phase),
+    TessPatchRaster(Phase),
     HiZ(Phase),
 }
 use VisibilityStage::*;
@@ -48,9 +51,13 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
         let raster = phase.choose("HardwareRaster", "RecoveryHardwareRaster");
         let triangles = phase.choose("SoftTriangles", "RecoverySoftTriangles");
         let bricks = phase.choose("SoftBricks", "RecoverySoftBricks");
+        let tess_clusters = phase.choose("TessClusters", "RecoveryTessClusters");
+        let tess_split = phase.choose("TessPatchSplit", "RecoveryTessPatchSplit");
+        let tess_raster = phase.choose("TessPatchRaster", "RecoveryTessPatchRaster");
         let hiz = phase.choose("HiZMid", "HiZFinal");
         g.add(
             S::new(instances)
+                .after(phase.choose(&["VisibilityClear"][..], &["HiZMid"][..]))
                 .reads(&[
                     prod::Instances::NAME,
                     prod::HiZ::NAME,
@@ -67,6 +74,7 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
         if phase == Phase::Main {
             g.add(
                 S::new("ClusterSeed")
+                    .after(&["VisibilityClear"])
                     .reads(&[
                         prod::Instances::NAME,
                         prod::View::NAME,
@@ -86,6 +94,7 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
         }
         g.add(
             S::new(traverse)
+                .after(phase.choose(&["ClusterSeed"][..], &["HiZMid"][..]))
                 .reads(&[
                     prod::Instances::NAME,
                     prod::View::NAME,
@@ -104,6 +113,7 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
         );
         g.add(
             S::new(cut)
+                .after(phase.choose(&["ClusterTraversal"][..], &["ClusterRecovery"][..]))
                 .reads(&[
                     prod::Candidates::NAME,
                     prod::Instances::NAME,
@@ -122,11 +132,14 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
             Occlusion(phase),
         );
         g.add(
-            S::new(prefix).writes(&[prod::DepthBuckets::NAME]),
+            S::new(prefix)
+                .after(phase.choose(&["ClusterOcclusion"][..], &["ClusterRetest"][..]))
+                .writes(&[prod::DepthBuckets::NAME]),
             Prefix(phase),
         );
         g.add(
             S::new(soft)
+                .after(phase.choose(&["DepthPrefix"][..], &["RecoveryDepthPrefix"][..]))
                 .reads(&[
                     prod::Bricks::NAME,
                     prod::DepthBuckets::NAME,
@@ -137,6 +150,7 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
         );
         g.add(
             S::new(hardware)
+                .after(phase.choose(&["DepthPrefix"][..], &["RecoveryDepthPrefix"][..]))
                 .reads(&[
                     prod::Bricks::NAME,
                     prod::DepthBuckets::NAME,
@@ -147,6 +161,10 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
         );
         g.add(
             S::new(raster)
+                .after(phase.choose(
+                    &["InstanceCull", "SortHardwareBricks"][..],
+                    &["InstanceRecovery", "RecoverySortHardwareBricks"][..],
+                ))
                 .reads(&[
                     prod::View::NAME,
                     prod::Instances::NAME,
@@ -164,6 +182,7 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
         );
         g.add(
             S::new(triangles)
+                .after(phase.choose(&["ClusterOcclusion"][..], &["ClusterRetest"][..]))
                 .reads(&[
                     prod::View::NAME,
                     prod::Instances::NAME,
@@ -176,6 +195,7 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
         );
         g.add(
             S::new(bricks)
+                .after(phase.choose(&["SortSoftBricks"][..], &["RecoverySortSoftBricks"][..]))
                 .reads(&[
                     prod::View::NAME,
                     prod::Instances::NAME,
@@ -186,7 +206,72 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
             SoftBricks(phase),
         );
         g.add(
+            S::new(tess_clusters)
+                .after(phase.choose(&["ClusterOcclusion"][..], &["ClusterRetest"][..]))
+                .reads(&[
+                    prod::View::NAME,
+                    prod::Instances::NAME,
+                    prod::SkinBuffer::NAME,
+                    prod::Materials::NAME,
+                    prod::TexturePages::NAME,
+                    prod::RvtPages::NAME,
+                    prod::Triangles::NAME,
+                ])
+                .writes(&[
+                    prod::Visibility::NAME,
+                    prod::TessPatches::NAME,
+                    prod::ClusterArgs::NAME,
+                ]),
+            TessClusters(phase),
+        );
+        g.add(
+            S::new(tess_split)
+                .after(phase.choose(&["TessClusters"][..], &["RecoveryTessClusters"][..]))
+                .reads(&[
+                    prod::View::NAME,
+                    prod::Instances::NAME,
+                    prod::SkinBuffer::NAME,
+                    prod::Materials::NAME,
+                    prod::HiZ::NAME,
+                    prod::Triangles::NAME,
+                    prod::TessPatches::NAME,
+                ])
+                .writes(&[
+                    prod::TessPatches::NAME,
+                    prod::VisiblePatches::NAME,
+                    prod::ClusterArgs::NAME,
+                ]),
+            TessPatchSplit(phase),
+        );
+        g.add(
+            S::new(tess_raster)
+                .after(phase.choose(&["TessPatchSplit"][..], &["RecoveryTessPatchSplit"][..]))
+                .reads(&[
+                    prod::View::NAME,
+                    prod::Instances::NAME,
+                    prod::SkinBuffer::NAME,
+                    prod::Materials::NAME,
+                    prod::TexturePages::NAME,
+                    prod::RvtPages::NAME,
+                    prod::Triangles::NAME,
+                    prod::TessPatches::NAME,
+                    prod::VisiblePatches::NAME,
+                    prod::ClusterArgs::NAME,
+                ])
+                .writes(&[prod::Visibility::NAME]),
+            TessPatchRaster(phase),
+        );
+        g.add(
             S::new(hiz)
+                .after(phase.choose(
+                    &["HardwareRaster", "SoftTriangles", "SoftBricks", "TessPatchRaster"][..],
+                    &[
+                        "RecoveryHardwareRaster",
+                        "RecoverySoftTriangles",
+                        "RecoverySoftBricks",
+                        "RecoveryTessPatchRaster",
+                    ][..],
+                ))
                 .reads(&[prod::Visibility::NAME, prod::View::NAME])
                 .writes(&[prod::HiZ::NAME]),
             HiZ(phase),
@@ -242,6 +327,9 @@ impl RenderSystem for VisibilityStage {
             )?,
             SoftTriangles(p) => ctx.software(p, false),
             SoftBricks(p) => ctx.software(p, true),
+            TessClusters(p) => ctx.tess_clusters(p, env.frame_slot()),
+            TessPatchSplit(p) => ctx.tess_patch_split(p),
+            TessPatchRaster(p) => ctx.tess_patch_rasterize(p, env.frame_slot()),
             HiZ(p) => ctx.hiz(
                 p,
                 p == Phase::Recovery
