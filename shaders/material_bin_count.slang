@@ -51,7 +51,7 @@ void classify<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
             decodeVisInstanceAndPart(vf, vis_id, inst_idx, part_slot);
             GpuDrawInstance inst = ((GpuDrawInstance*)vf.instances_bda)[inst_idx];
             casts=(instFlags(inst)&(INST_FLAG_CAST_SHADOW_NEAR|INST_FLAG_CAST_SHADOW_FAR))!=0;
-            uint mat_idx = inst.material_idx;
+            uint mat_idx = instMaterialIdx(inst);
             if (part_slot != ASSEMBLY_PART_NONE) {
                 GpuCamera cam = *(GpuCamera*)vf.camera_bda;
                 if (cam.assembly_transforms_bda != 0) {

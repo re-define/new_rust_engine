@@ -77,10 +77,12 @@ void cs_main(uint3 tid:SV_DispatchThreadID) {
     uint idx = ((uint*)pc.dag_indices_bda)[tid.x];
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
-    if (inst.assembly_transform_count == 0u) {
+    uint asm_cnt = instAssemblyCount(inst);
+    if (asm_cnt == 0u) {
         seed(cam,inst,idx,ASSEMBLY_PART_NONE,true);
     } else {
-        for (uint p=0u; p<inst.assembly_transform_count; ++p)
-            seed(cam,inst,idx,inst.assembly_transform_offset+p,false);
+        uint asm_off = instAssemblyOffset(inst);
+        for (uint p=0u; p<asm_cnt; ++p)
+            seed(cam,inst,idx,asm_off+p,false);
     }
 }

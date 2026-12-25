@@ -89,8 +89,10 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
     GpuGeomPageHeader hdr;
     GpuMeshlet m;
     fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
-    uint vcnt = min(m.vertex_count, DAG_MAX_VERTICES);
-    uint tcnt = min(m.triangle_count, DAG_MAX_TRIANGLES);
+    uint vcnt = min(meshletVertexCount(m), DAG_MAX_VERTICES);
+    uint tcnt = min(meshletTriangleCount(m), DAG_MAX_TRIANGLES);
+    uint m_voff = meshletVertexOffset(m);
+    uint m_toff = meshletTriangleOffset(m);
 
     uint scr_w = cam.screen_and_counts.x;
     uint scr_h = cam.screen_and_counts.y;
@@ -119,7 +121,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
 
     // Phase A: Load & skin all cluster vertices (`<= 64`) into LDS.
     for (uint i = lane; i < vcnt; i += 32u) {
-        uint pvi = m.vertex_offset + i;
+        uint pvi = m_voff + i;
         VertexData v = page_verts[pvi];
         float3 lp = v.pos;
         float3 ln = unpackVertexNormal(v.oct_normal);
@@ -155,7 +157,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
         pv[2] = float3(0, 0, 1);
 
         if (valid) {
-            uint packed = m_tris[m.triangle_offset + t];
+            uint packed = m_tris[m_toff + t];
             vi = uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
             pv[0] = sViewPos[vi.x];
             pv[1] = sViewPos[vi.y];

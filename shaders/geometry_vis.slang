@@ -33,7 +33,8 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
     uint inst_idx = ((uint*)pc.visible_indices_bda)[trad_slot];
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
     GpuMeshTableEntry mesh = instMesh(inst, cam);
-    GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[inst.material_idx];
+    uint mat_idx = instMaterialIdx(inst);
+    GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[mat_idx];
     VertexData v = ((VertexData*)mesh.vertex_bda)[vertex_id];
 
     float3 local_pos = v.pos;
@@ -84,7 +85,7 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
     VsOut o;
     o.clip_pos = mul(cam.view_proj, world4);
     o.uv = v.uv;
-    o.vis_meta = uint4(trad_slot, inst_idx, inst.material_idx, hlodMask(inst));
+    o.vis_meta = uint4(trad_slot, inst_idx, mat_idx, hlodMask(inst));
     return o;
 }
 

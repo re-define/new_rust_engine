@@ -58,7 +58,8 @@ void ms_main(
         job = ((uint4*)pc.visible_bricks_bda)[slot];
         inst = ((GpuDrawInstance*)pc.instances_bda)[job.x];
         fetchPagedCluster(cam, job.y, page_bda, hdr, m);
-        uint rem = (m.vertex_count > job.z) ? (m.vertex_count - job.z) : 0u;
+        uint m_vcnt = meshletVertexCount(m);
+        uint rem = (m_vcnt > job.z) ? (m_vcnt - job.z) : 0u;
         bricks = min(rem, 8u);
     }
 
@@ -69,15 +70,16 @@ void ms_main(
     uint lane = gtid.x % 4u;
     if (b_idx >= bricks) return;
 
-    GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[m.vertex_offset + job.z + b_idx];
+    GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[meshletVertexOffset(m) + job.z + b_idx];
 
     float4x4 model;
     float4x4 grid_to_world = brickGridToWorld(cam, inst, pc.skin_mats_bda, job.w, br, model);
     float s = br.origin_size.w;
     float4x4 clip = mul(cam.view_proj, grid_to_world);
 
-    uint3 lo = (uint3(br.bounds_packed) >> uint3(0u, 2u, 4u)) & 3u;
-    uint3 hi = ((uint3(br.bounds_packed) >> uint3(6u, 8u, 10u)) & 3u) + 1u;
+    uint b_packed = brickBoundsPacked(br);
+    uint3 lo = (uint3(b_packed) >> uint3(0u, 2u, 4u)) & 3u;
+    uint3 hi = ((uint3(b_packed) >> uint3(6u, 8u, 10u)) & 3u) + 1u;
     float2 screen_sz = float2(cam.screen_and_counts.xy);
 
     float2 px_lo = screen_sz;
@@ -154,7 +156,7 @@ void ms_main(
         po.ray_x = ray_x;
         po.ray_y = ray_y;
         po.ray_center = ray_center;
-        po.rev_occ_bounds_off = uint4(br.rev_occ_lo, br.rev_occ_hi, br.bounds_packed, br.cell_offset);
+        po.rev_occ_bounds_off = uint4(br.rev_occ_lo, br.rev_occ_hi, b_packed, br.cell_offset);
         po.vis_meta = uint2(packVisBrick(pc.pass_bit, 0u, slot, b_idx, 0u), hlodMask(inst));
         po.depth_row = clip[2];
         po.w_row = clip[3];

@@ -14,7 +14,7 @@
 2. **核心资产与开放材质 Schema**：定义 `MeshAsset`、`SkeletonAsset`、`MaterialAsset`、`TextureAsset`、`PhysicsProxyAsset`、`NaniteAssemblyAsset`、动态可扩展 `ShadingModel`（`MaterialSchemaRegistry`）以及写时复制材质变体键 `MaterialKey`。
 3. **有界 SSA 材质表达式字节码（`MaterialGraph` $\to$ `SurfaceProgram`）**：编译期执行无环校验、常量折叠、公共子表达式消除（CSE）、死代码消除（DCE）与 16 寄存器分配，自动切片出零贴图采样的 `Opacity` 可见性子程序，供 CPU 烘焙与 GPU 光栅/光追共享解释执行。
 4. **统一三角形 + `4×4×4` SGGX 稀疏体素 Cluster DAG 烘焙（`dag_bvh`）**：结合 Garland-Heckbert 有向体积约束与 5D 法线/UV 属性场消元 QEM 简化、16 射线 4D R-sequence 盒裁剪体素化、`TSGGX` $3\times 3$ 微片协方差 Jacobi 特征拟合、26 邻域投影面积加权 `CoverageHeap` 缩减、SAH 8-Way BVH（含 8/64-lane `frontier` 位掩码）以及双向 Hausdorff 几何误差上界与 7 视角辐射通量门控。
-5. **`.ndag` v12 虚拟几何分页归档（`dag_paging`）**：64 KiB 常驻 Root Page + 128 KiB 按需 Streaming Page、页内跨相邻 Meshlet 滑窗边界顶点去重（零格式/零着色器变更并同步反馈 `PageBuilderAcc` 提升页几何密度）、粗到细无环依赖分配（$\text{page}(\text{parent}) \le \text{page}(\text{child})$）、`FixupChunk` 水密驻留补丁、局部三角形第 4 零字节剥离（4B $\to$ 3B）+ LZ4 块压缩，启动期仅顺序读取元数据与 Root Page。
+5. **`.ndag` v13 虚拟几何分页归档（`dag_paging`）**：64 KiB 常驻 Root Page + 128 KiB 按需 Streaming Page、64 B 缓存行紧缩 `GpuBvhNode`/`GpuMeshlet` 与 32 B 零填充 `GpuVoxelBrick`、页内跨相邻 Meshlet 滑窗边界顶点去重（同步反馈 `PageBuilderAcc` 提升页几何密度）、粗到细无环依赖分配（$\text{page}(\text{parent}) \le \text{page}(\text{child})$）、`FixupChunk` 水密驻留补丁、局部三角形第 4 零字节剥离（4B $\to$ 3B）+ LZ4 块压缩，启动期仅顺序读取元数据与 Root Page。
 6. **`.vtex` v5 稀疏虚拟纹理与 BC5/BC7 压缩（`bcn`）**：纯 Rust 实现 BC5（RGTC2）与 BC7 Mode 6 4×4 块编码器、奇偶精确面积守恒线性/法线方差 Mip 链、解码态 Alpha Cutout 直方图 20 步二分覆盖率校准、`136×136`（`128 + 2×4` 环绕边框）SVT 物理瓦片金字塔及 Root Tile 置顶的独立 LZ4 归档。
 7. **植物 12 骨骼风场蒙皮（`foliage`）、glTF 2.0 导入（`gltf_loader`）、RT 集群拓扑模板（`cluster_templates`）、26 向双层刚体覆盖率代理（`coverage`）与同目录原子落盘（`cache`）**。
 
@@ -54,9 +54,9 @@ crates/engine-assets/src/
 │   ├── projection.rs         # 7 视角 32x32 正交轮廓掩码与辐射通量对比器
 │   ├── quality.rs            # 面积、法线二阶矩与材质反照率/自发光能量门控 CutError
 │   └── surface.rs            # 双向 BVH + 深度 6 递归四分三角形 Hausdorff 距离上界认证器
-└── dag_paging.rs             # .ndag v12 虚拟几何分页接口
+└── dag_paging.rs             # .ndag v13 虚拟几何分页接口
     ├── pack.rs               # 64 KiB Root / 128 KiB Streaming 自包含物理页打包与 FixupChunk 生成
-    ├── archive.rs            # .ndag v12 FNV-1a 内容哈希、序列化与仅元数据+Root 页打开
+    ├── archive.rs            # .ndag v13 FNV-1a 内容哈希、序列化与仅元数据+Root 页打开
     ├── codec.rs              # 局部三角形索引 4B->3B 剥离 + LZ4 压缩与原地逆向展开解码
     └── raster.rs             # Meshlet 软件光栅循环工作量提示 triangle_work 估算
 ```
@@ -88,17 +88,17 @@ crates/engine-assets/src/
 - 段头 `words[start]`（16 B = `[u32; 4]`）：`[count, packed_outputs_u8x4, texture_mask, visibility_offset]`。若定义了 `opacity` 输出，编译器在 `words[visibility_offset..]` 额外生成一段仅依赖 `Uv`、`Coverage`、`Parameter` 与常量的 **Visibility 子程序**，使阴影/裁剪无需采样漫反射与法线贴图。
 - 每条指令占 `2 × [u32; 4] = 32 B`（写入寄存器 `r = i + 1`），支持 7 种算子：`0 = CONSTANT`（下一 16B 存 4 个 `f32` 字面量）、`1 = INPUT(0..8)`、`2 = ADD`、`3 = MUL`、`4 = MIX`、`5 = CHANNEL`、`6 = SATURATE`。
 
-### 3.3 `.ndag` v12 虚拟几何分页格式
+### 3.3 `.ndag` v13 虚拟几何分页格式
 
 | 结构体 | 大小 | 核心字段与位域编码（`#[repr(C)]`） |
 | :--- | :---: | :--- |
-| `NdagHeader` | **80 B** | `magic = *b"NDAG"`, `version = 12`, `bvh_depth`, `lod_level_count`, `root_group_start/count`, `root_max_error`, `voxel_cluster_count`, `flags`, `header_crc32`, `bvh_nodes_len`, `groups_len`, `num_root_pages`, `num_streaming_pages`, `dependencies_len`, `total_meshlets`, `metadata_and_roots_bytes: u64`, `cuts: CutStats` |
+| `NdagHeader` | **80 B** | `magic = *b"NDAG"`, `version = 13`, `bvh_depth`, `lod_level_count`, `root_group_start/count`, `root_max_error`, `voxel_cluster_count`, `flags`, `header_crc32`, `bvh_nodes_len`, `groups_len`, `num_root_pages`, `num_streaming_pages`, `dependencies_len`, `total_meshlets`, `metadata_and_roots_bytes: u64`, `cuts: CutStats` |
 | `GpuClusterAsset` | **64 B** | `bvh_bda: u64`, `groups_bda: u64`, 节点/组/Meshlet 计数、`root_group_start/count`、`root_max_error`、`runtime_asset_id`、`num_root_pages`、`num_streaming_pages`、`flags` |
 | `GpuGeomPageHeader` | **64 B** | 每个 64 KiB Root / 128 KiB Streaming 物理页偏移 `0` 头部：`cluster_count` 及 16B 对齐的 `meshlets_off(=64)`、`vertices_off`、`skin_verts_off`、`triangles_off`、`bricks_off`、`cells_off`、`bone_inf_off`、`payload_bytes`、`page_flags`、`runtime_asset_id`、`resource_page_idx` |
-| `GpuBvhNode` | **80 B** | `bounds_sphere`, `lod_sphere`, `box_center`, `max_error`, `box_extent`, `bone_mask`, `first_child_or_group`, `child_count` (`0`=叶指向 Group, `1..=8`=内部节点), `level`, `frontier` (`starts \| valid_lanes<<8 \| expand_mask<<16 \| active_interior_mask<<24`) |
+| `GpuBvhNode` | **64 B** | 精确单 64B 缓存行：`lod_sphere`、`box_center` + `sphere_radius`、`max_error`、`box_extent`、`bone_mask`、`first_child_or_group`、`child_count_and_level` (`child_count_u16 \| level_u16<<16`)、`frontier` (`starts \| valid_lanes<<8 \| expand_mask<<16 \| active_interior_mask<<24`) |
 | `GpuPagedClusterGroup` | **32 B** | `bounds_sphere` (16 B), `geometric_error` (4 B), `parent_error` (4 B, Root 为 $+\infty$), `resident_page_cluster` (4 B: `(is_root<<31) \| ((phys_slot & 0x3F_FFFF)<<9) \| (first_local_cluster & 0x1FF)`), `count_and_page` (4 B: `count_u16 \| (resource_page_idx_u16 << 16)`) |
-| `GpuMeshlet` | **96 B** | `bounds_sphere`, `lod_sphere`, `box_center`, `cluster_error`, `box_extent`, `parent_error`, 页内偏移与计数，`group_idx`, `flags` (`bit0=VOXEL_BRICKS`, `bit1=STREAMING_LEAF`, `bits[15:2]=triangle_work`, `bits[31:16]=child_resource_page_idx`), 骨骼影响偏移/计数 |
-| `GpuVoxelBrick` | **48 B** | `origin_size: [f32; 4]`, `rev_occ_lo/hi: u32`（64-bit 占据掩码的 `reverse_bits()`，供 GPU `int64(rev64 << bit) < 0` 单指令判空）, `bounds_packed: u32`, `joint_idx: u32`, `cell_offset`, `cell_count` (`1..=64`) |
+| `GpuMeshlet` | **64 B** | 精确单 64B 缓存行（`BakedClusterDag::meshlets` 烘焙期使用 CPU `BakedMeshlet` 再页内紧缩）：`lod_sphere`、`box_center`/`box_extent` + `sphere_radius`、`cluster_error`、`vertex_off_and_cnt` (`voff_u16 \| vcnt_u8<<16 \| bicnt_u8<<24`)、`tri_off_and_cnt` (`toff_u16 \| tcnt_u16<<16`)、`bone_off_and_meta` (`bioff_u16 \| root_cut<<16`)、`flags` (`bit0=VOXEL_BRICKS`, `bit1=STREAMING_LEAF`, `bits[15:2]=triangle_work`, `bits[31:16]=child_resource_page_idx`) |
+| `GpuVoxelBrick` | **32 B** | 精确半 64B 缓存行（零填充）：`origin_size: [f32; 4]`, `rev_occ_lo/hi: u32`（64-bit 占据掩码的 `reverse_bits()`，供 GPU `int64(rev64 << bit) < 0` 单指令判空）, `bounds_and_meta: u32` (`[0..12] bounds_packed` / `[12..20] joint_idx` / `[20..27] cell_count`), `cell_offset: u32` |
 | `GpuVoxelCell` | **24 B** | `material`, `color_rough` (`[sqrt(RGB), rough]` unorm8×4), `emission` (RGB9E5), `properties` (`[ao, cls, metal, slope]`), `packed_normal` (`snorm8x3` SGGX 主轴 + `unorm8` `ndf_alpha`), `exposed_mask` (6 面暴露位 + 8-bit 覆盖率 + `2×9-bit` UV) |
 | `PageStreamingState` | **40 B** | `bulk_offset: u64`, `bulk_size`, `fixup_size`, `page_size`, `deps_start`, `deps_count: u16`, `lod_level: u8`, `flags: u8`, `page_crc32`, `cluster_count` |
 

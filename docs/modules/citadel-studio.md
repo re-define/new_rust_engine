@@ -28,7 +28,7 @@ apps/citadel-studio/
     ├── cli.rs               # 零第三方依赖参数解析、UiLaunchConfig、重构组合校验与输出路径防冲突检查
     ├── packages.rs          # 内置场景包注册 (afterlight, afterlight-combat, meadow) 与离屏运行时引导
     ├── interactive.rs       # #[cfg(feature = "ui")] GPUI 主线程 <-> engine-game-thread 双线程交互启动器
-    ├── bake.rs              # --bake-dags 纯 CPU 零 Vulkan 虚拟几何(.ndag v12)、RT 模板与虚拟纹理(.vtex v5)烘焙驱动
+    ├── bake.rs              # --bake-dags 纯 CPU 零 Vulkan 虚拟几何(.ndag v13)、RT 模板与虚拟纹理(.vtex v5)烘焙驱动
     └── capture.rs           # engine-harness 集成测试锚点
         └── tests/           # 12 个 GPU 集成与光学/采样/深度/连续性/NDAG 契约测试子模块
 ```
@@ -42,7 +42,7 @@ apps/citadel-studio/
 | **交互工作台** | 默认无模式（可选 `--scene <name>` `--ui-tab <id>` `--ui-frames <n>`） | 启动 GPUI 5 面板工作台与实时 Vulkan 1.3 视口 |
 | **CLI 帮助** | `--help` / `-h` | 打印全部命令行开关与重构/调优参数说明 |
 | **场景清单** | `--list-scenes` | 无需 GPU，扫描 `scenes/*/scene.json` 列出可用场景与默认 NPC 规模 |
-| **离线资产烘焙** | `--bake-dags [--scene <name>]` | **纯 CPU 零 Vulkan** 烘焙 `.ndag` v12 分页几何、RT 集群模板与 `.vtex` v5 BC5/BC7 虚拟纹理 |
+| **离线资产烘焙** | `--bake-dags [--scene <name>]` | **纯 CPU 零 Vulkan** 烘焙 `.ndag` v13 分页几何、RT 集群模板与 `.vtex` v5 BC5/BC7 虚拟纹理 |
 | **世界区块打包** | `--cook-cells <out_dir>` | **纯 CPU 零 Vulkan** 导出二进制 `cell_x_z.wcell`、静态渲染归档 `static.rpack` 与发布版 `scene.json` |
 | **性能基准评测** | `--benchmark <frames> [--validate-resources]` | 预热 10 帧 + `flush_gpu()` 后零回读测量 GT/PT/RT/RHI/GPU 吞吐；支持 `--gpu-profile`、`--stream-report`、`--gpu-memory-report` |
 | **系统图导出** | `--system-graphs <dir> [--graph-frame <n>]` | 校验 RDG 计划批次与实际队列提交/等待边 100% 一致，导出 `world.json`、`render.json`、`systems.html` |

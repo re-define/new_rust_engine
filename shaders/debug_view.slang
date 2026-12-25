@@ -61,7 +61,7 @@ float3 clodErrorColor(GpuMeshlet m) {
     if (relErr < 0.025) {
         return float3(0.18, 0.88, 0.28); // LOD 2 (mid CLOD)
     }
-    if (relErr < 0.075 && m.parent_error < 1e15) {
+    if (relErr < 0.075 && !meshletIsRootCut(m)) {
         return float3(0.98, 0.86, 0.12); // LOD 3 (coarse CLOD)
     }
     return float3(0.98, 0.32, 0.10); // LOD 4+ / root triangle cut

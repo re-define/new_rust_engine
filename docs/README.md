@@ -11,7 +11,7 @@
 1. [**系统架构全景（`architecture.md`）**](architecture.md)
    - 六层 31-Crate 无环依赖拓扑、5 线程 + 双隔离 `WorkerPool` + 后台 `IoPool` 流水线模型，以及从游戏主线程 ECS/UAF 到四阶段 RDG 编译与 Vulkan 1.3 4-Timeline 提交的单帧完整生命周期。
 2. [**核心数据结构、二进制归档与跨语言 GPU ABI（`data-structures-and-abi.md`）**](data-structures-and-abi.md)
-   - 代际句柄、64 KiB 缓存行对齐 `SpatialBlock` SoA、32 KiB `Archetype` 组件页、`FastGeo`、`.wcell` v3、`.ndag` v12、`.vtex` v5、`VisBuffer64`、16 B/px Slim GBuffer 以及由 `engine-shader-build` 单源生成的全部 **25 个跨 Rust $\leftrightarrow$ Slang `#[repr(C)]` GPU 结构体**精确字节表。
+   - 代际句柄、64 KiB 缓存行对齐 `SpatialBlock` SoA、32 KiB `Archetype` 组件页、`FastGeo`、`.wcell` v3、`.ndag` v13、`.vtex` v5、`VisBuffer64`、16 B/px Slim GBuffer 以及由 `engine-shader-build` 单源生成的全部 **25 个跨 Rust $\leftrightarrow$ Slang `#[repr(C)]` GPU 结构体**精确字节表。
 3. [**跨模块接口契约与 CI 架构边界规范（`contracts-and-interfaces.md`）**](contracts-and-interfaces.md)
    - ECS 元数据/只读延迟 `HookQueue`/双向关系/多消费者 `MessageCursor`、物理-移动-UAF 零循环三层桥接契约、`RenderEncoder`/`RhiFramePacket`、去中心化 `RenderSystem` 三阶段托管协议、8 大开放扩展注册表与 `module_boundaries.rs` 强制执行的 10 条 CI 铁律。
 4. [**全工作区深度重构与改进审计报告（`architecture-audit.md`）**](architecture-audit.md)
@@ -33,7 +33,7 @@
 ### Layer 1 — 资产与模拟领域层（7 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
-| [`modules/engine-assets.md`](modules/engine-assets.md) | 类型隔离双层游标 `AssetRegistry`、16 寄存器 SSA 材质字节码、体积约束 5D QEM + 16 射线 SGGX 体素 `.ndag` v12、BC5/BC7 与覆盖率校准 `.vtex` v5 |
+| [`modules/engine-assets.md`](modules/engine-assets.md) | 类型隔离双层游标 `AssetRegistry`、16 寄存器 SSA 材质字节码、体积约束 5D QEM + 16 射线 SGGX 体素 `.ndag` v13、BC5/BC7 与覆盖率校准 `.vtex` v5 |
 | [`modules/engine-procgen.md`](modules/engine-procgen.md) | 黄金角纯 3D 植物与 12 骨骼风场蒙皮、多项式平滑 Voronoi 劈理岩体与 4D 环面无缝贴图、Poisson 生态散布与多尺度 `HiGenScheduler` |
 | [`modules/engine-world.md`](modules/engine-world.md) | 64 KiB `SpatialBlock` SoA + 32 KiB 隔离分页/稀疏并行 ECS、三态 World Partition、`.wcell` v3、`FastGeo`、5 帧预热 HLOD 与 250 桶仿真 LOD |
 | [`modules/engine-physics.md`](modules/engine-physics.md) | 静态/动态双 `Qbvh` 无锁同步 `QueryWorld`（含多子步平台包络）、128m LWC 异步 `RapierBackend`、按需 CCD 与球铰角电机/父锚点硬投影 |
@@ -64,7 +64,7 @@
 ### Layer 4 — 运行时组装、编辑器与工具链层（4 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
-| [`modules/engine-baker.md`](modules/engine-baker.md) | 纯 CPU 零 GPU 依赖离线资产烘焙库（并行 `.ndag` v12 虚拟几何、RT 集群模板与 `.vtex` v5 BC5/BC7 虚拟纹理预编译） |
+| [`modules/engine-baker.md`](modules/engine-baker.md) | 纯 CPU 零 GPU 依赖离线资产烘焙库（并行 `.ndag` v13 虚拟几何、RT 集群模板与 `.vtex` v5 BC5/BC7 虚拟纹理预编译） |
 | [`modules/engine-harness.md`](modules/engine-harness.md) | 无头基准遥测表、`.ndag` 流式屏幕像素误差审计、交互式双图甘特可视化 `systems.html` 生成器与 22 Mbps OpenH264 MP4 录制器 |
 | [`modules/engine-runtime.md`](modules/engine-runtime.md) | 四线程流水线总装、`WorldSystemGraph` 28 节点与 `WaveCost` 自适应并行门控、屏幕高度自适应 UAF 调度、`ScenePackage` 运行时与 CI 边界测试 |
 | [`modules/engine-ui.md`](modules/engine-ui.md) | 仅依赖 `engine-telemetry` 的 GPUI 5 面板工作台（Chunks / Environment / 按需采样 GPU / Timeline 别名甘特图 / Controls）与 Win32 零闪烁原生 Vulkan 视口 |

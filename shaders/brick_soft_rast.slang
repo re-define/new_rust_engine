@@ -224,16 +224,17 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             GpuMeshlet m;
             fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
 
-            if (brick_local < m.vertex_count) {
-                GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[m.vertex_offset + brick_local];
+            if (brick_local < meshletVertexCount(m)) {
+                GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[meshletVertexOffset(m) + brick_local];
 
                 float4x4 model;
                 float4x4 grid_to_world = brickGridToWorld(cam, inst, pc.skin_mats_bda, job.w, br, model);
                 float s = br.origin_size.w;
                 float4x4 clip = mul(cam.view_proj, grid_to_world);
 
-                uint3 lo_u = (uint3(br.bounds_packed) >> uint3(0u, 2u, 4u)) & 3u;
-                uint3 hi_u = ((uint3(br.bounds_packed) >> uint3(6u, 8u, 10u)) & 3u) + 1u;
+                uint b_packed = brickBoundsPacked(br);
+                uint3 lo_u = (uint3(b_packed) >> uint3(0u, 2u, 4u)) & 3u;
+                uint3 hi_u = ((uint3(b_packed) >> uint3(6u, 8u, 10u)) & 3u) + 1u;
 
                 float2 px_lo = screen_sz;
                 float2 px_hi = float2(0.0, 0.0);
@@ -312,7 +313,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
                             BrickTraceParams bp;
                             bp.origin        = (mul(to_local, -m_trans) - br.origin_size.xyz) / s;
-                            bp.bounds_packed = br.bounds_packed;
+                            bp.bounds_packed = b_packed;
                             bp.ray_x         = rx * step_ndc.x;
                             bp.rev_occ_lo    = br.rev_occ_lo;
                             bp.ray_y         = ry * step_ndc.y;

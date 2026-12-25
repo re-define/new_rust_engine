@@ -133,6 +133,30 @@ bool hlodCovers(uint mask, uint2 px) {
 
 uint instFlags(GpuDrawInstance inst)        { return inst.flags_and_skin & 0xFFFFu; }
 uint instSkinCount(GpuDrawInstance inst)    { return (inst.flags_and_skin >> 16u) & 0xFFu; }
+uint instMeshIdx(GpuDrawInstance inst)      { return inst.mesh_and_material & 0xFFFFu; }
+uint instMaterialIdx(GpuDrawInstance inst)  { return inst.mesh_and_material >> 16u; }
+uint instPrevModelIdx(GpuDrawInstance inst) { return inst.prev_model_and_group & 0xFFFFu; }
+bool instHasPrevModel(GpuDrawInstance inst) { return instPrevModelIdx(inst) != PREV_MODEL_NONE; }
+uint instDrawGroup(GpuDrawInstance inst)    { return inst.prev_model_and_group >> 16u; }
+uint instAssemblyOffset(GpuDrawInstance inst) { return inst.assembly_slice & 0xFFFFu; }
+uint instAssemblyCount(GpuDrawInstance inst)  { return inst.assembly_slice >> 16u; }
+bool instMotionInvalid(GpuDrawInstance inst)  { return (inst.flags_and_skin & INST_FLAG_MOTION_INVALID) != 0u; }
+
+uint bvhChildCount(GpuBvhNode n)            { return n.child_count_and_level & 0xFFFFu; }
+float4 bvhBoundsSphere(GpuBvhNode n)        { return float4(n.box_center, n.sphere_radius); }
+
+float4 meshletBoundsSphere(GpuMeshlet m)    { return float4(m.box_center, m.sphere_radius); }
+uint meshletVertexOffset(GpuMeshlet m)      { return m.vertex_off_and_cnt & 0xFFFFu; }
+uint meshletVertexCount(GpuMeshlet m)       { return (m.vertex_off_and_cnt >> 16u) & 0xFFu; }
+uint meshletBoneInfCount(GpuMeshlet m)      { return m.vertex_off_and_cnt >> 24u; }
+uint meshletTriangleOffset(GpuMeshlet m)    { return m.tri_off_and_cnt & 0xFFFFu; }
+uint meshletTriangleCount(GpuMeshlet m)     { return m.tri_off_and_cnt >> 16u; }
+uint meshletBoneInfOffset(GpuMeshlet m)     { return m.bone_off_and_meta & 0xFFFFu; }
+bool meshletIsRootCut(GpuMeshlet m)         { return ((m.bone_off_and_meta >> 16u) & 1u) != 0u; }
+
+uint brickBoundsPacked(GpuVoxelBrick br)    { return br.bounds_and_meta & 0xFFFu; }
+uint brickJointIdx(GpuVoxelBrick br)        { return (br.bounds_and_meta >> 12u) & 0xFFu; }
+
 uint previousSkinOffset(GpuDrawInstance inst) {
     return inst.prev_skin_offset != 0xFFFFFFFFu ? inst.prev_skin_offset : inst.skin_offset;
 }
@@ -148,7 +172,7 @@ struct IndirectDrawCmd {
 };
 
 uint2 indexedDraw(uint64_t groups, GpuDrawInstance inst) {
-    uint word = ((uint*)groups)[inst.draw_group];
+    uint word = ((uint*)groups)[instDrawGroup(inst)];
     return uint2(word & 0xfffu, word >> 12u);
 }
 
@@ -217,7 +241,7 @@ void resolveAssemblyEffective(
     float4x4 base_model = instModelRel(inst, cam);
     if (part_slot == ASSEMBLY_PART_NONE || cam.assembly_transforms_bda == 0) {
         out_mesh = instMesh(inst, cam);
-        out_mat_idx = inst.material_idx;
+        out_mat_idx = instMaterialIdx(inst);
         out_model = base_model;
         out_lod_model = base_model;
         return;
@@ -255,7 +279,7 @@ void resolveAssemblyEffectiveDual(
     float4 base_tint = instTint(inst);
     if (part_slot == ASSEMBLY_PART_NONE || cam.assembly_transforms_bda == 0) {
         out_mesh = instMesh(inst, cam);
-        out_mat_idx = inst.material_idx;
+        out_mat_idx = instMaterialIdx(inst);
         out_model = base_model;
         out_prev_model = base_prev;
         out_tint = base_tint;
@@ -283,7 +307,7 @@ void resolveAssemblyEffectiveDual(
 }
 
 GpuMeshTableEntry instMesh(GpuDrawInstance inst, GpuCamera cam) {
-    return ((GpuMeshTableEntry*)cam.mesh_table_bda)[inst.mesh_idx];
+    return ((GpuMeshTableEntry*)cam.mesh_table_bda)[instMeshIdx(inst)];
 }
 
 float4x4 instModelRel(GpuDrawInstance inst, GpuCamera cam) {
@@ -296,8 +320,9 @@ float4x4 instModelRel(GpuDrawInstance inst, GpuCamera cam) {
 }
 
 float4x4 instPrevModelRel(GpuDrawInstance inst, GpuCamera cam) {
-    if (inst.prev_model_idx != 0xFFFFFFFFu && cam.prev_models_bda != 0) {
-        GpuPrevModel pm = ((GpuPrevModel*)cam.prev_models_bda)[inst.prev_model_idx];
+    uint pm_idx = instPrevModelIdx(inst);
+    if (pm_idx != PREV_MODEL_NONE && cam.prev_models_bda != 0) {
+        GpuPrevModel pm = ((GpuPrevModel*)cam.prev_models_bda)[pm_idx];
         return float4x4(pm.row0, pm.row1, pm.row2, float4(0.0, 0.0, 0.0, 1.0));
     }
     return instModelRel(inst, cam);
@@ -1123,7 +1148,7 @@ static const uint VSM_WRITE_STATIC = 0x20000u;
 static const uint VSM_WRITE_DYNAMIC = 0x40000u;
 
 bool vsmDynamic(GpuDrawInstance inst) {
-    return inst.prev_model_idx != 0xFFFFFFFFu ||
+    return instHasPrevModel(inst) ||
         (inst.skin_offset != 0xFFFFFFFFu && (instFlags(inst) & INST_FLAG_VSM_STATIC_SKIN) == 0u);
 }
 

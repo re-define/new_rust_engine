@@ -5,7 +5,10 @@
 //! `[static_low_water .. MAX_INSTANCES)` growing downward. Adding or removing dynamic
 //! entities never shifts or invalidates static GPU slots, eliminating cascading static
 //! dirty patches on every streaming/spawn frame.
-use super::{DrawIndexedIndirectCmd, GpuDrawInstance, GpuInstancePatch, GpuPrevModel};
+use super::{
+    DrawIndexedIndirectCmd, GpuDrawInstance, GpuInstancePatch, GpuPrevModel,
+    INST_FLAG_MOTION_INVALID, PREV_MODEL_NONE,
+};
 use crate::snapshot::FrameColumn;
 use anyhow::{Result, ensure};
 use engine_core::EntityId;
@@ -21,17 +24,13 @@ pub(super) const TOMBSTONE_INSTANCE: GpuDrawInstance = GpuDrawInstance {
     model_row2: [0.0; 4],
     bounds_sphere: [0.0, 0.0, 0.0, -1.0],
     tint_packed: 0,
-    mesh_idx: 0,
-    material_idx: 0,
-    prev_model_idx: u32::MAX,
+    mesh_and_material: 0,
+    prev_model_and_group: PREV_MODEL_NONE,
     skin_offset: u32::MAX,
     prev_skin_offset: u32::MAX,
-    flags_and_skin: 0,
-    draw_group: 0,
-    assembly_transform_offset: 0,
-    assembly_transform_count: 0,
+    flags_and_skin: INST_FLAG_MOTION_INVALID,
+    assembly_slice: 0,
     motion_key: 0,
-    motion_invalid: 1,
 };
 
 /// Neither a physical GPU slot nor an assembly table offset identifies a
@@ -82,9 +81,6 @@ impl PatchTracker {
             self.pos[s] = patches.len() as u32;
             patches.push(GpuInstancePatch {
                 dst_slot: slot,
-                _p0: 0,
-                _p1: 0,
-                _p2: 0,
                 inst,
             });
         }
@@ -295,10 +291,10 @@ impl DagOrder {
 
     pub fn add(&mut self, slot: u32, inst: &GpuDrawInstance) {
         let [x, _, z, _] = inst.bounds_sphere;
-        let class = if inst.assembly_transform_count > 0 {
+        let class = if inst.assembly_transform_count() > 0 {
             2u64
         } else {
-            u64::from(inst.skin_offset != u32::MAX || inst.prev_model_idx != u32::MAX)
+            u64::from(inst.skin_offset != u32::MAX || inst.prev_model_idx() != PREV_MODEL_NONE)
         };
         let key = (class << 32) | u64::from(Self::spread(x) | (Self::spread(z) << 1));
         let i = slot as usize;
@@ -400,7 +396,7 @@ mod tests {
         assert_eq!(insts.dyn_high_water, 3);
         let live4 = GpuDrawInstance {
             bounds_sphere: [5.0, 6.0, 7.0, 2.0],
-            material_idx: 9,
+            mesh_and_material: GpuDrawInstance::pack_mesh_and_material(0, 9),
             ..Default::default()
         };
         insts.previous[1] = live4;
@@ -412,7 +408,7 @@ mod tests {
         assert_eq!(insts.slots, [0, 2, 1]);
         let live5 = GpuDrawInstance {
             bounds_sphere: [8.0, 9.0, 10.0, 3.0],
-            material_idx: 12,
+            mesh_and_material: GpuDrawInstance::pack_mesh_and_material(0, 12),
             ..Default::default()
         };
         insts.previous[1] = live5;
@@ -428,7 +424,7 @@ mod tests {
         let mut order = DagOrder::default();
         let rigid = |x: f32| GpuDrawInstance {
             skin_offset: u32::MAX,
-            prev_model_idx: u32::MAX,
+            prev_model_and_group: PREV_MODEL_NONE,
             bounds_sphere: [x, 0., 0., 1.],
             ..Default::default()
         };
@@ -437,7 +433,7 @@ mod tests {
             ..rigid(-35.)
         };
         let assembly = GpuDrawInstance {
-            assembly_transform_count: 3,
+            assembly_slice: GpuDrawInstance::pack_assembly_slice(0, 3),
             ..rigid(-43.)
         };
         order.begin(16, 16);
@@ -495,7 +491,7 @@ mod tests {
                 let moving = (slot + frame / 13) % 7 == 0;
                 let inst = GpuDrawInstance {
                     skin_offset: u32::MAX,
-                    prev_model_idx: if moving { 0 } else { u32::MAX },
+                    prev_model_and_group: if moving { 0 } else { PREV_MODEL_NONE },
                     bounds_sphere: [x, 0., z, 1.],
                     ..Default::default()
                 };

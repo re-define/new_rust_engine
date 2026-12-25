@@ -59,11 +59,13 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     // Preserve stable membership for cached wind, include each attachment's
     // actual skin transforms and displacement for a moving caster.
     float r = max(inst.bounds_sphere.w,0.5)+0.75;
-    if (inst.assembly_transform_count==0u)
-        r += materialEnvelope(cam,inst.material_idx,extentScale(instModelRel(inst,cam)));
-    if (dynamic || inst.assembly_transform_count>0u) {
-        for (uint p=0u; p<max(1u,inst.assembly_transform_count); ++p) {
-            uint slot = inst.assembly_transform_count==0u ? ASSEMBLY_PART_NONE : inst.assembly_transform_offset+p;
+    uint asm_cnt = instAssemblyCount(inst);
+    uint asm_off = instAssemblyOffset(inst);
+    if (asm_cnt==0u)
+        r += materialEnvelope(cam,instMaterialIdx(inst),extentScale(instModelRel(inst,cam)));
+    if (dynamic || asm_cnt>0u) {
+        for (uint p=0u; p<max(1u,asm_cnt); ++p) {
+            uint slot = asm_cnt==0u ? ASSEMBLY_PART_NONE : asm_off+p;
             DagPart d;
             if (!openPart(cam,inst,pc.skin_mats_bda,slot,false,d)) continue;
             float4 b = nodeBounds(d,inst,pc.skin_mats_bda,dagNode(d,0u));
@@ -75,11 +77,11 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         // Physical slots and assembly offsets can move when an unrelated
         // cell retires. The key follows the entity generation and geometry.
         key = mixCaster(inst.motion_key);
-        if (inst.assembly_transform_count == 0u) {
-            key ^= meshRevision(cam, inst.mesh_idx) ^ casterMaterial(cam,inst.material_idx);
+        if (asm_cnt == 0u) {
+            key ^= meshRevision(cam, instMeshIdx(inst)) ^ casterMaterial(cam,instMaterialIdx(inst));
         } else {
-            for (uint p = 0u; p < inst.assembly_transform_count; ++p) {
-                GpuAssemblyPart part = ((GpuAssemblyPart*)cam.assembly_transforms_bda)[inst.assembly_transform_offset + p];
+            for (uint p = 0u; p < asm_cnt; ++p) {
+                GpuAssemblyPart part = ((GpuAssemblyPart*)cam.assembly_transforms_bda)[asm_off + p];
                 key = mixCaster(key ^ meshRevision(cam, part.part_mesh_idx) ^ casterMaterial(cam,part.part_material_idx));
             }
         }

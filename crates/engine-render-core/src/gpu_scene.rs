@@ -5,9 +5,10 @@ use crate::geometry_streaming::GeometryStreamingSystem;
 use crate::snapshot::{
     FAR_SHADOW_MIN_RADIUS_M, GpuAssemblyPart, GpuCamera, GpuDrawInstance, GpuFeedbackPacket,
     GpuInstancePatch, GpuMaterial, GpuMeshTableEntry, GpuPrevModel, GpuVertex, GpuVisFrameDesc,
-    GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_VSM_STATIC_SKIN,
-    MESH_FLAG_BACKFACE_CULLABLE, MESH_FLAG_INDEX_U16, RenderSnapshot, encode_material_gpu,
-    mat4_to_rows3, pack_oct_normal_snorm16x2, pack_skin_vertex, pack_unorm8x4,
+    GpuVsmFrame, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_MOTION_INVALID,
+    INST_FLAG_VSM_STATIC_SKIN, MESH_FLAG_BACKFACE_CULLABLE, MESH_FLAG_INDEX_U16, PREV_MODEL_NONE,
+    RenderSnapshot, encode_material_gpu, mat4_to_rows3, pack_oct_normal_snorm16x2, pack_skin_vertex,
+    pack_unorm8x4,
 };
 use crate::virtual_texture::VirtualTextureSystem;
 use anyhow::Result;
@@ -180,7 +181,7 @@ pub struct GpuWorldScene {
     /// Persistent `GpuOnly` `AssemblyTransforms` SSBO (`GpuAssemblyPart[MAX_ASSEMBLY_PARTS]`, 80B each)
     /// for 100% zero-flattening GPU-native Nanite Assemblies!
     pub assembly_transforms_buf: GpuBuffer,
-    /// Persistent `GpuOnly` GPUScene Instance Buffer (`GpuDrawInstance[MAX_INSTANCES]`, 112B each) updated via dirty-scatter!
+    /// Persistent `GpuOnly` GPUScene Instance Buffer (`GpuDrawInstance[MAX_INSTANCES]`, 96B each) updated via dirty-scatter!
     pub instances_gpu_buf: GpuBuffer,
     /// Persistent Dirty-Tracked `GpuOnly` Material Table (`GpuMaterial[MAX_MATERIALS]`, zero per-frame rewrite!)
     pub material_table_buf: GpuBuffer,
@@ -400,7 +401,7 @@ impl GpuSceneCache {
         let instances_gpu_buf = GpuBuffer::new(
             Arc::clone(&device),
             MemoryClass::Scene,
-            "PersistentInstances_GpuOnly_112B",
+            "PersistentInstances_GpuOnly_96B",
             (Self::MAX_INSTANCES * std::mem::size_of::<GpuDrawInstance>()) as u64,
             BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
             MemoryLocation::GpuOnly,

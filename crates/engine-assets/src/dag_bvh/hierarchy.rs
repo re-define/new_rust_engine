@@ -108,7 +108,7 @@ fn frontier(children: &[GpuBvhNode]) -> u32 {
     let mut expand = 0;
     for width in 1..=MAX_BVH_FANOUT {
         for (i, n) in children.iter().enumerate() {
-            if n.child_count as usize != width {
+            if n.child_count() as usize != width {
                 continue;
             }
             active |= 1 << i;
@@ -123,7 +123,7 @@ fn frontier(children: &[GpuBvhNode]) -> u32 {
     for (i, n) in children.iter().enumerate() {
         starts |= 1 << lanes;
         lanes += if expand & (1 << i) != 0 {
-            n.child_count
+            n.child_count()
         } else {
             1
         };
@@ -184,18 +184,15 @@ impl Builder<'_> {
             let g = self.groups[i];
             let (center, extent, bone_mask) = self.boxes[i];
             self.nodes[index] = GpuBvhNode {
-                bounds_sphere: Vec3::from(center)
-                    .extend(Vec3::from(extent).length())
-                    .to_array(),
                 lod_sphere: g.bounds_sphere,
                 box_center: center,
-                box_extent: extent,
                 max_error: g.parent_error,
+                box_extent: extent,
                 bone_mask,
                 first_child_or_group: i as u32,
-                child_count: 0,
-                level,
+                child_count_and_level: GpuBvhNode::pack_child_count_and_level(0, level),
                 frontier: 0,
+                sphere_radius: Vec3::from(extent).length(),
             };
             return;
         }
@@ -221,16 +218,15 @@ impl Builder<'_> {
         }
         let (center, extent) = aabb.center_extent();
         self.nodes[index] = GpuBvhNode {
-            bounds_sphere: center.extend(extent.length()).to_array(),
             lod_sphere: lod,
             box_center: center.to_array(),
-            box_extent: extent.to_array(),
             max_error: error,
+            box_extent: extent.to_array(),
             bone_mask: bones,
             first_child_or_group: first as u32,
-            child_count: count as u32,
-            level,
+            child_count_and_level: GpuBvhNode::pack_child_count_and_level(count as u32, level),
             frontier: frontier(children),
+            sphere_radius: extent.length(),
         };
     }
 }
@@ -292,7 +288,7 @@ mod tests {
 
     fn walk(nodes: &[GpuBvhNode], i: usize, mode: u32, seen: &mut [u8]) {
         let node = nodes[i];
-        if node.child_count == 0 {
+        if node.child_count() == 0 {
             seen[node.first_child_or_group as usize] += 1;
             return;
         }
@@ -316,16 +312,16 @@ mod tests {
                 local -= starts.ilog2();
                 deep = mask & (1 << (16 + lane)) != 0;
             }
-            if lane >= node.child_count {
+            if lane >= node.child_count() {
                 continue;
             }
             let mut j = (node.first_child_or_group + lane) as usize;
             if deep {
                 let child = nodes[j];
-                if local >= child.child_count.max(1) {
+                if local >= child.child_count().max(1) {
                     continue;
                 }
-                if child.child_count != 0 {
+                if child.child_count() != 0 {
                     j = (child.first_child_or_group + local) as usize;
                 }
             }
@@ -352,14 +348,14 @@ mod tests {
             let (nodes, depth) = scene(&bounds, &levels);
             assert!(depth <= 8);
             for node in &nodes {
-                assert!(node.level < depth && node.child_count <= 8);
-                if node.child_count == 0 {
+                assert!(node.level() < depth && node.child_count() <= 8);
+                if node.child_count() == 0 {
                     continue;
                 }
                 compact += usize::from(node.frontier & 0xff0000 != 0);
                 let start = node.first_child_or_group as usize;
-                for child in &nodes[start..start + node.child_count as usize] {
-                    assert_eq!(node.level + 1, child.level);
+                for child in &nodes[start..start + node.child_count() as usize] {
+                    assert_eq!(node.level() + 1, child.level());
                     assert_eq!(node.bone_mask & child.bone_mask, child.bone_mask);
                     assert!(node.max_error >= child.max_error);
                     let center = |s: [f32; 4]| Vec3::from_slice(&s);

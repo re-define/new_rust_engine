@@ -51,8 +51,8 @@ void ms_main(
         job = unpackTriangleJob(((uint2*)pc.shadow_clusters_bda)[slot]);
         inst = ((GpuDrawInstance*)pc.instances_bda)[job.x];
         fetchPagedCluster(cam, job.y, page_bda, hdr, m);
-        vcnt = min(m.vertex_count, DAG_MAX_VERTICES);
-        tcnt = min(m.triangle_count, DAG_MAX_TRIANGLES);
+        vcnt = min(meshletVertexCount(m), DAG_MAX_VERTICES);
+        tcnt = min(meshletTriangleCount(m), DAG_MAX_TRIANGLES);
     }
 
     SetMeshOutputCounts(vcnt, tcnt);
@@ -69,9 +69,11 @@ void ms_main(
     VertexData* page_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
     uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
     uint* page_tris = (uint*)(page_bda + uint64_t(hdr.triangles_off));
+    uint m_voff = meshletVertexOffset(m);
+    uint m_toff = meshletTriangleOffset(m);
 
     for (uint i = gtid.x; i < vcnt; i += 32u) {
-        uint pvi = m.vertex_offset + i;
+        uint pvi = m_voff + i;
         VertexData v = page_verts[pvi];
         float3 local_pos = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, v.pos);
         float4 world4 = mul(model, float4(local_pos, 1.0));
@@ -82,7 +84,7 @@ void ms_main(
     }
 
     for (uint t = gtid.x; t < tcnt; t += 32u) {
-        uint packed = page_tris[m.triangle_offset + t];
+        uint packed = page_tris[m_toff + t];
         tris[t] = uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
     }
 }

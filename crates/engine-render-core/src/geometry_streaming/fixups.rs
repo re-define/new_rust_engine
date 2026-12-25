@@ -28,21 +28,22 @@ impl PageFlags {
     /// Zero denotes a heterogeneous or unrepresentable range, walked per brick.
     fn brick_joint_bits(payload: &[u8], hdr: &GpuGeomPageHeader, m: &GpuMeshlet) -> u32 {
         let stride = size_of::<GpuVoxelBrick>();
-        let start = hdr.bricks_off as usize + m.vertex_offset as usize * stride;
-        let Some(bytes) = payload.get(start..start + m.vertex_count as usize * stride) else {
+        let start = hdr.bricks_off as usize + m.vertex_offset() as usize * stride;
+        let Some(bytes) = payload.get(start..start + m.vertex_count() as usize * stride) else {
             return 0;
         };
         let mut bits = 0;
         let mut side = 0.;
         for raw in bytes.chunks_exact(stride) {
             let brick = bytemuck::pod_read_unaligned::<GpuVoxelBrick>(raw);
-            if brick.joint_idx >= 16 - DAG_BRICK_JOINT_SHIFT
+            let joint_idx = brick.joint_idx();
+            if joint_idx >= 16 - DAG_BRICK_JOINT_SHIFT
                 || (bits != 0 && brick.origin_size[3] != side)
             {
                 return 0;
             }
             side = brick.origin_size[3];
-            bits |= 1 << (DAG_BRICK_JOINT_SHIFT + brick.joint_idx);
+            bits |= 1 << (DAG_BRICK_JOINT_SHIFT + joint_idx);
         }
         bits
     }
@@ -266,7 +267,7 @@ mod tests {
     fn runtime_brick_mask_keeps_child_links_and_only_encodes_complete_ranges() {
         let side = 0.0625;
         let brick = |joint_idx, s| GpuVoxelBrick {
-            joint_idx,
+            bounds_and_meta: GpuVoxelBrick::pack_bounds_and_meta(0, joint_idx, 0),
             origin_size: [0., 0., 0., s],
             ..Default::default()
         };
@@ -281,8 +282,11 @@ mod tests {
         ];
         let original = (0xf73a << 16) | MESHLET_FLAG_VOXEL_BRICKS | MESHLET_FLAG_STREAMING_LEAF;
         let mesh = |vertex_offset, vertex_count| GpuMeshlet {
-            vertex_offset,
-            vertex_count,
+            vertex_off_and_cnt: GpuMeshlet::pack_vertex_off_and_cnt(
+                vertex_offset,
+                vertex_count,
+                0,
+            ),
             flags: original,
             ..Default::default()
         };

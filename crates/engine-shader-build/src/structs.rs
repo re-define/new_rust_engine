@@ -330,45 +330,38 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::same("part_bounds_sphere", T::Float4),
         ],
     },
-    // 10. 112-byte persistent GPUScene instance record
+    // 10. 96-byte persistent GPUScene instance record
     StructSpec {
         slang_name: "GpuDrawInstance",
         rust_path: "crate::GpuDrawInstance",
-        expected_size: 112,
+        expected_size: 96,
         fields: &[
             F::same("model_row0", T::Float4),
             F::same("model_row1", T::Float4),
             F::same("model_row2", T::Float4),
             F::same("bounds_sphere", T::Float4),
             F::same("tint_packed", T::U32),
-            F::same("mesh_idx", T::U32),
-            F::same("material_idx", T::U32),
-            F::same("prev_model_idx", T::U32),
+            F::same("mesh_and_material", T::U32),
+            F::same("prev_model_and_group", T::U32),
             F::same("skin_offset", T::U32),
             F::same("prev_skin_offset", T::U32),
             F::same("flags_and_skin", T::U32),
-            F::same("draw_group", T::U32),
-            F::same("assembly_transform_offset", T::U32),
-            F::same("assembly_transform_count", T::U32),
+            F::same("assembly_slice", T::U32),
             F::same("motion_key", T::U32),
-            F::same("motion_invalid", T::U32),
         ],
     },
-    // 11. 128-byte dirty-slot GPUScene scatter patch
+    // 11. 100-byte tightly packed dirty-slot GPUScene scatter patch (zero dead padding)
     StructSpec {
         slang_name: "GpuInstancePatch",
         rust_path: "crate::GpuInstancePatch",
-        expected_size: 128,
+        expected_size: 100,
         fields: &[
             F::same("dst_slot", T::U32),
-            F::same("_p0", T::U32),
-            F::same("_p1", T::U32),
-            F::same("_p2", T::U32),
             F::same(
                 "inst",
                 T::Struct {
                     slang: "GpuDrawInstance",
-                    size: 112,
+                    size: 96,
                     align: 4,
                 },
             ),
@@ -445,22 +438,21 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::same("cascade_params", T::Float4),
         ],
     },
-    // 15. 80-byte NDAG 8-way BVH node
+    // 15. 64-byte (1x L2 cache line) NDAG 8-way BVH node
     StructSpec {
         slang_name: "GpuBvhNode",
         rust_path: "engine_assets::GpuBvhNode",
-        expected_size: 80,
+        expected_size: 64,
         fields: &[
-            F::same("bounds_sphere", T::Float4),
             F::same("lod_sphere", T::Float4),
             F::same("box_center", T::Float3),
             F::same("max_error", T::F32),
             F::same("box_extent", T::Float3),
             F::same("bone_mask", T::U32),
             F::same("first_child_or_group", T::U32),
-            F::same("child_count", T::U32),
-            F::same("level", T::U32),
+            F::same("child_count_and_level", T::U32),
             F::same("frontier", T::U32),
+            F::same("sphere_radius", T::F32),
         ],
     },
     // 16. 64-byte NDAG physical geometry page header
@@ -500,43 +492,34 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::same("count_and_page", T::U32),
         ],
     },
-    // 18. 96-byte unified triangle / voxel cluster descriptor
+    // 18. 64-byte (1x L2 cache line) unified triangle / voxel cluster descriptor
     StructSpec {
         slang_name: "GpuMeshlet",
         rust_path: "engine_assets::GpuMeshlet",
-        expected_size: 96,
+        expected_size: 64,
         fields: &[
-            F::same("bounds_sphere", T::Float4),
             F::same("lod_sphere", T::Float4),
             F::same("box_center", T::Float3),
             F::same("cluster_error", T::F32),
             F::same("box_extent", T::Float3),
-            F::same("parent_error", T::F32),
-            F::same("vertex_offset", T::U32),
-            F::same("vertex_count", T::U32),
-            F::same("triangle_offset", T::U32),
-            F::same("triangle_count", T::U32),
-            F::same("group_idx", T::U32),
+            F::same("sphere_radius", T::F32),
+            F::same("vertex_off_and_cnt", T::U32),
+            F::same("tri_off_and_cnt", T::U32),
+            F::same("bone_off_and_meta", T::U32),
             F::same("flags", T::U32),
-            F::same("bone_influence_offset", T::U32),
-            F::same("bone_influence_count", T::U32),
         ],
     },
-    // 19. 48-byte sparse 4x4x4 voxel brick
+    // 19. 32-byte (1/2 L2 cache line) sparse 4x4x4 voxel brick
     StructSpec {
         slang_name: "GpuVoxelBrick",
         rust_path: "engine_assets::GpuVoxelBrick",
-        expected_size: 48,
+        expected_size: 32,
         fields: &[
             F::same("origin_size", T::Float4),
             F::same("rev_occ_lo", T::U32),
             F::same("rev_occ_hi", T::U32),
-            F::same("bounds_packed", T::U32),
-            F::same("joint_idx", T::U32),
+            F::same("bounds_and_meta", T::U32),
             F::same("cell_offset", T::U32),
-            F::same("cell_count", T::U32),
-            F::same("_pad0", T::U32),
-            F::same("_pad1", T::U32),
         ],
     },
     // 20. 24-byte occupied voxel cell with SGGX normal distribution

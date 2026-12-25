@@ -45,10 +45,10 @@ Offset 64832  [ Tail Padding        (   704 B) — 对齐补齐至 65,536 B     
 - **Header（24 B LE）**：`magic: *b"NRECell\0"` (8 B) + `version: 3u32` (4 B，解码兼容 v1/v2/v3) + `coord: [i32; 3]` (12 B)。
 - **Layer Directory（4 × 12 B = 48 B，总头长 72 B）**：每项 `{ len: u64, crc32: u32 }`，依次对应 `[0 = shared, 1 = legacy_proxy, 2 = detail, 3 = fast_geo]`；v3 冷加载仅 Seek 读取并做 CRC32 校验槽 `0`、`2`、`3`。
 
-### 2.2 `.ndag` v12 虚拟几何与稀疏体素归档（`engine-assets/src/dag_paging/`）
+### 2.2 `.ndag` v13 虚拟几何与稀疏体素归档（`engine-assets/src/dag_paging/`）
 
-- **物理段结构**：`[NdagHeader (80 B, magic = "NDAG", version = 12)]` $\to$ `[Metadata + Root Pages 连续启动段（BvhNodes | PagedGroups | PageStreamingStates | u32 Dependencies | 64 KiB RootPage_0..R-1，整体受 header_crc32 保护）]` $\to$ `[128 KiB StreamingPage_0..S-1（各自带独立 page_crc32）]`。
-- **页块编码**：`[FixupChunk 明文 ("FXUP" 16B 头 + 32B GroupFixup[] + 16B PartFixup[] + 16B ParentFixup[])]` + `[页载荷：剥离局部三角形字第 4 零字节（4B/tri -> 3B/tri）后的 LZ4 压缩块；解码时在页缓冲尾部原地逆向展开]`。
+- **物理段结构**：`[NdagHeader (80 B, magic = "NDAG", version = 13)]` $\to$ `[Metadata + Root Pages 连续启动段（64 B BvhNodes | 32 B PagedGroups | PageStreamingStates | u32 Dependencies | 64 KiB RootPage_0..R-1，整体受 header_crc32 保护）]` $\to$ `[128 KiB StreamingPage_0..S-1（各自带独立 page_crc32）]`。
+- **页块编码**：`[FixupChunk 明文 ("FXUP" 16B 头 + 32B GroupFixup[] + 16B PartFixup[] + 16B ParentFixup[])]` + `[页载荷：64 B GpuMeshlet[] / 32 B GpuVoxelBrick[] 与剥离局部三角形字第 4 零字节（4B/tri -> 3B/tri）后的 LZ4 压缩块；解码时在页缓冲尾部原地逆向展开]`。
 
 ### 2.3 `.vtex` v5 稀疏虚拟纹理归档（`engine-assets/src/bcn/archive.rs`）
 
@@ -100,16 +100,16 @@ $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}}
 | 8 | `GpuLight` | `engine_render_core::GpuLight` | **64 B** | `align(64)`：`pos_and_range`, `dir_and_type`, `color_and_power`, `shape_params`（`.w` 无损位打包阴影/双面/动态位与 21-bit 稳定随机键） |
 | 9 | `GpuMaterial` | `engine_render_core::GpuMaterial` | **240 B** | 反照率/粗糙度/金属度、8 贴图/SVT 槽、清漆/折射/Beer-Lambert 吸收、SSA `program` BDA 与曲面细分参数 |
 | 10 | `GpuAssemblyPart` | `engine_render_core::GpuAssemblyPart` | **80 B** | `NaniteAssembly` 子部件局部 3×4 矩阵 (48B)、子网格/材质/父风场骨骼索引/染色与局部包围球 |
-| 11 | `GpuDrawInstance` | `engine_render_core::GpuDrawInstance` | **112 B** | 3×4 模型矩阵 (48B)、包围球 (16B)、网格/材质/上帧矩阵/蒙皮偏移、`flags_and_skin`（低 16b 标志、16..23b 骨骼数、高 8b HLOD 互补覆盖码）及 Assembly 切片 |
-| 12 | `GpuInstancePatch` | `engine_render_core::GpuInstancePatch` | **128 B** | `dst_slot: uint` + 12B 对齐填充 + 内嵌 `GpuDrawInstance` (112B) |
+| 11 | `GpuDrawInstance` | `engine_render_core::GpuDrawInstance` | **96 B** | 3×4 模型矩阵 (48B)、包围球 (16B)、`tint_packed`、`mesh_and_material` (u16×2)、`prev_model_and_group` (u16×2, `0xFFFF`=静态)、双帧蒙皮偏移、`flags_and_skin`（低 16b 含 `INST_FLAG_MOTION_INVALID` bit 7、16..23b 骨骼数、高 8b HLOD 覆盖码）、`assembly_slice` (u16×2) 与 `motion_key` |
+| 12 | `GpuInstancePatch` | `engine_render_core::GpuInstancePatch` | **100 B** | 零死填充紧致打包：`dst_slot: uint` (4B) + 内嵌 `GpuDrawInstance` (96B) |
 | 13 | `GpuWorldSurfaceParams` | `engine_assets::GpuWorldSurfaceParams` | **128 B** | 三平面贴图尺度、海拔覆雪、岩层倾角掩码、地表湿度与 SVT 全局偏置 |
 | 14 | `GpuVisFrameDesc` | `engine_render_core::GpuVisFrameDesc` | **200 B** | 25 个 `uint64_t` BDA 指针汇总表（`camera`, `vis64`, `instances`, `materials`, 双遍可见队列与分箱列表等） |
 | 15 | `GpuVsmFrame` | `engine_render_core::GpuVsmFrame` | **192 B** | `world_to_sun` 矩阵、5 级 Clipmap 环形页原点 `levels[5]`、物理池限制与级联参数 |
-| 16 | `GpuBvhNode` | `engine_assets::GpuBvhNode` | **80 B** | 包围球/LOD 球/AABB、`max_error`、`bone_mask`、`first_child_or_group`、`child_count`、`level` 与 64-lane `frontier` |
+| 16 | `GpuBvhNode` | `engine_assets::GpuBvhNode` | **64 B** | 精确单 64B 缓存行：`lod_sphere`、`box_center` + `sphere_radius`、`max_error`、`box_extent`、`bone_mask`、`first_child_or_group`、`child_count_and_level` (u16×2) 与 64-lane `frontier` |
 | 17 | `GpuGeomPageHeader` | `engine_assets::GpuGeomPageHeader` | **64 B** | 64 KiB / 128 KiB 物理几何页首部 7 条子流 16B 对齐偏移表与资产页标识 |
 | 18 | `GpuClusterGroup` | `engine_assets::GpuPagedClusterGroup` | **32 B** | `bounds_sphere`、`geometric_error`、`parent_error`、`resident_page_cluster` 与 `count_and_page` |
-| 19 | `GpuMeshlet` | `engine_assets::GpuMeshlet` | **96 B** | 统一三角形/SGGX 体素集群包围体、双端误差、页内偏移与 `flags`（含 `STREAMING_LEAF` 与 `child_page`） |
-| 20 | `GpuVoxelBrick` | `engine_assets::GpuVoxelBrick` | **48 B** | `[origin_xyz, voxel_size]`、反转占据位 `rev_occ_lo/hi`、紧致子盒、主导骨骼与 `cell_offset/count` |
+| 19 | `GpuMeshlet` | `engine_assets::GpuMeshlet` | **64 B** | 精确单 64B 缓存行：统一三角形/SGGX 体素集群 `lod_sphere`、`box_center`/`box_extent` + `sphere_radius`、`cluster_error`、页内紧致打包 `vertex_off_and_cnt`/`tri_off_and_cnt`/`bone_off_and_meta` 与 `flags`（含 `STREAMING_LEAF` 与 `child_page`） |
+| 20 | `GpuVoxelBrick` | `engine_assets::GpuVoxelBrick` | **32 B** | 精确半 64B 缓存行（零填充）：`[origin_xyz, voxel_size]`、反转占据位 `rev_occ_lo/hi`、`bounds_and_meta`（`[0..12] bounds_packed` / `[12..20] joint_idx` / `[20..27] cell_count`）与 `cell_offset` |
 | 21 | `GpuVoxelCell` | `engine_assets::GpuVoxelCell` | **24 B** | 材质标签、`sqrt(RGB)+rough`、RGB9E5 发光、`[ao,cls,metal,slope]`、SGGX 主轴+`ndf_alpha` 与 6 面暴露/覆盖率/UV |
 | 22 | `GpuClusterAsset` | `engine_assets::GpuClusterAsset` | **64 B** | 每资产 `bvh_bda`、`groups_bda`、层级统计与根/流式页计数描述符 |
 | 23 | `GpuRvtStamp` | `engine_render_core::GpuRvtStamp` | **64 B** | 动态 RVT 图章中心/半尺寸、方向/深度强度、颜色/粗糙度与类型元数据 |

@@ -97,7 +97,7 @@ fn prepare(
             );
             assert_eq!(v.bounds_sphere[0], v.model_row0[3]);
             assert_eq!(v.tint_packed, b.page.id);
-            assert_eq!(v.draw_group, b.binding.group);
+            assert_eq!(v.draw_group(), b.binding.group);
             if b.binding.dag {
                 dag.push(slot as u32);
             }
@@ -186,12 +186,12 @@ fn entering_and_replaced_pages_invalidate_only_one_frame_and_keep_wind_history()
         prepare(&mut cache, &blocks, 1, 0., false);
         let slot = cache.blocks.current[cache.blocks.lookup[17] as usize].ranges[0].start;
         let inst = &cache.previous[slot];
-        assert_eq!(inst.motion_invalid, 1);
+        assert!(inst.motion_invalid());
         assert_eq!(inst.skin_offset, 2 + FOLIAGE_BONE_COUNT as u32);
         assert_eq!(inst.prev_skin_offset, 400 + FOLIAGE_BONE_COUNT as u32);
         assert_eq!(inst.flags_and_skin >> 16, FOLIAGE_BONE_COUNT as u32);
         prepare(&mut cache, &blocks, 1, 0., false);
-        assert_eq!(cache.previous[slot].motion_invalid, 0);
+        assert!(!cache.previous[slot].motion_invalid());
         let stable = prepare(&mut cache, &blocks, 1, 0., false);
         assert_eq!(stable.reused_rows, 3);
         assert!(cache.patches.is_empty());

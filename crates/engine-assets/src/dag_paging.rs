@@ -69,8 +69,8 @@ pub const PAGE_FLAG_IS_ROOT: u32 = 1 << 2;
 /// `GroupFixup.flags` runtime installed bit.
 pub const FIXUP_FLAG_INSTALLED: u32 = 1 << 0;
 
-/// Canonical `NDAG` v12 archive version.
-pub const NDAG_VERSION: u32 = 12;
+/// Canonical `NDAG` v13 archive version (64 B cache-line `GpuBvhNode`/`GpuMeshlet` + 32 B `GpuVoxelBrick`).
+pub const NDAG_VERSION: u32 = 13;
 const FIXUP_MAGIC: u32 = 0x4658_5550; // "FXUP"
 
 #[inline]

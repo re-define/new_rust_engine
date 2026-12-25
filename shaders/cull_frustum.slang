@@ -68,7 +68,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     if (inst.bounds_sphere.w < 0.0) return;
     GpuMeshTableEntry mesh = instMesh(inst, cam);
 
-    if (inst.assembly_transform_count > 0u || mesh.cluster_asset_bda != 0) return;
+    if (instAssemblyCount(inst) > 0u || mesh.cluster_asset_bda != 0) return;
 
     float3 center = instBoundsCenterRel(inst, cam);
     float radius = max(inst.bounds_sphere.w, 1.5) + 1.25;

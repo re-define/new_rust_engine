@@ -36,7 +36,7 @@
 
 ### 3.2 Vulkan Scalar Layout (`-fvk-use-scalar-layout`) 严格零填充规则
 
-在 `structs.rs` 中，所有 `F32`、`U32`、`Float2`、`Float3`、`Float4`、`Int3`、`Uint4`、`Float4x4` 的标量对齐均为 **4 B**，唯独 `U64`（64 位 Buffer Device Address）对齐为 **8 B**。生成器对全部 **25 个共享结构体**（从 24 B `VertexData`、112 B `GpuDrawInstance`、240 B `GpuMaterial` 到 880 B `GpuCamera`，完整字节表见 [`docs/data-structures-and-abi.md`](../data-structures-and-abi.md)）强制执行两项静态不变量：
+在 `structs.rs` 中，所有 `F32`、`U32`、`Float2`、`Float3`、`Float4`、`Int3`、`Uint4`、`Float4x4` 的标量对齐均为 **4 B**，唯独 `U64`（64 位 Buffer Device Address）对齐为 **8 B**。生成器对全部 **25 个共享结构体**（从 24 B `VertexData`、32 B `GpuVoxelBrick`、64 B `GpuBvhNode`/`GpuMeshlet`、96 B `GpuDrawInstance`/100 B `GpuInstancePatch`、240 B `GpuMaterial` 到 880 B `GpuCamera`，完整字节表见 [`docs/data-structures-and-abi.md`](../data-structures-and-abi.md)）强制执行两项静态不变量：
 
 $$
 \forall f_k:\; \text{offset}(f_k) \bmod \text{align}(f_k) = 0, \qquad

@@ -47,7 +47,7 @@ float4x4 brickGridToWorld(GpuCamera cam, GpuDrawInstance inst, uint64_t matrices
     uint material;
     float4x4 lodModel;
     resolveAssemblyEffective(cam, inst, matrices, part, mesh, material, model, lodModel);
-    model = brickModel(inst, matrices, inst.skin_offset, br.joint_idx, model);
+    model = brickModel(inst, matrices, inst.skin_offset, brickJointIdx(br), model);
 
     float s = br.origin_size.w;
     float4x4 grid = float4x4(

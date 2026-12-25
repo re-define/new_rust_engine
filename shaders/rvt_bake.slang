@@ -88,7 +88,7 @@ RvtVsOut vs_rvt_bake(uint vertex_id : SV_VertexID) {
     o.world_rel = rel_wp;
     o.world_nrm = wn;
     o.uv = v.uv;
-    o.material_idx = inst.material_idx;
+    o.material_idx = instMaterialIdx(inst);
     o.tint_packed = inst.tint_packed;
     return o;
 }

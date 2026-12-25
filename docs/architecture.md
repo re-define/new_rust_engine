@@ -32,7 +32,7 @@ flowchart TD
 | 层级 | Crate 数量 | 包含模块 | 核心职责与架构隔离铁律 |
 | :--- | :---: | :--- | :--- |
 | **Layer 0** | **5** | `engine-core`, `engine-gpu-abi`, `engine-jobs`, `engine-telemetry`, `engine-shader-build` | 64 KiB 连续内存池、代际句柄、零依赖跨语言 GPU 布局常量单源真值、无波次屏障 DAG 任务池与异步 I/O 池、无锁遥测/UI 桥、编译期 Slang $\to$ SPIR-V 与 25 个跨语言 C-ABI 生成器。 |
-| **Layer 1** | **7** | `engine-assets`, `engine-procgen`, `engine-world`, `engine-physics`, `engine-mover`, `engine-uaf`, `engine-vfx` | 开放资产注册表、`.ndag` v12 / `.vtex` v5 烘焙、程序化植物/岩体/HiGen、三态 World Partition + 32 KiB 分页并行 ECS、同步双 `Qbvh` 查询 + 异步 Rapier 刚体、Mover 2.0 运动学、UE6 UAF 动画 VM、Niagara 特效帧包编译。**零渲染器 / 零 Vulkan 依赖；`engine-uaf` 与 `engine-mover`/`engine-physics` 零直接依赖**。 |
+| **Layer 1** | **7** | `engine-assets`, `engine-procgen`, `engine-world`, `engine-physics`, `engine-mover`, `engine-uaf`, `engine-vfx` | 开放资产注册表、`.ndag` v13 / `.vtex` v5 烘焙、程序化植物/岩体/HiGen、三态 World Partition + 32 KiB 分页并行 ECS、同步双 `Qbvh` 查询 + 异步 Rapier 刚体、Mover 2.0 运动学、UE6 UAF 动画 VM、Niagara 特效帧包编译。**零渲染器 / 零 Vulkan 依赖；`engine-uaf` 与 `engine-mover`/`engine-physics` 零直接依赖**。 |
 | **Layer 2** | **4** | `engine-rhi`, `engine-rhi-vulkan`, `engine-rdg`, `engine-render-core` | 零后端依赖的 `engine-rhi` 契约与 `engine-rdg` 四阶段多队列图编译器；Vulkan 1.3 单 Bindless + 64-bit BDA + 3 队列/4 Timeline 后端；`engine-render-core` 持久双端 `GPUScene`、混合 NV-CLAS/KHR `RayScene`、NDAG/SVT/RVT 流式与去中心化特性宿主。 |
 | **Layer 3** | **8** | `render-geometry`, `render-material`, `render-shadow`, `render-lighting`, `render-denoise`, `render-effects`, `render-post`, `render-ngx` | 每个渲染特性包各自编译私有 SPIR-V、通过 `PipelineRegistry` / `FeatureStorage` 自治管线与显存，仅通过 `RenderBlackboard` 与 `prod::*` 令牌交互。**特性包之间禁止互相依赖；除原生 C++ SDK 桥接器 `render-ngx` 外，其余 7 个特性包禁止依赖 `engine-rhi-vulkan` 或 `ash`**。 |
 | **Layer 4** | **4** | `engine-baker`, `engine-harness`, `engine-ui`, `engine-runtime` | 纯 CPU 无头烘焙器 `engine-baker`、无头基准/抓帧/闪烁审计/系统图/流式 MP4 录屏评测包 `engine-harness`、**仅依赖 `engine-telemetry`** 的 GPUI 桌面工作台 `engine-ui`，以及提供完整 GPU `EngineRuntime` 与纯 CPU 无头 `CpuSceneContext` 的 `engine-runtime`。 |
@@ -101,7 +101,7 @@ sequenceDiagram
 
 1. **反馈消费与持久 `GPUScene` 增量同步（`FeedbackReceive -> Upload -> SceneSync`）**：
    - 解析 GPU 回传的开放寻址请求表（`32,776 B`），在同一 Staging 批次内原子安装就绪的 `.ndag` 128 KiB 几何页（同步修补 `resident_page_cluster` 与父集群 `STREAMING_LEAF` 位）及 `.vtex` `136×136` SVT 瓦片（开启 8 步三线性跨 Mip 渐变）；
-   - 在 `1024 m` 量化浮动原点下，仅将本帧变动的动态实体打包为 128 B `GpuInstancePatch` 散射更新，静态/FastGeo 常驻块零重传；
+   - 在 `1024 m` 量化浮动原点下，仅将本帧变动的动态实体打包为 100 B 零填充 `GpuInstancePatch` 散射更新，静态/FastGeo 常驻块零重传；
    - `RayScene` 通过 `ray_scene_{clear,patch,compact}` 在 GPU 上直接压紧 64 B `RayInstance` 流并构建/Refit 顶层加速结构（TLAS）。
 2. **去中心化特性图录制（15 组内置特性包）**：
    - **可见性与 RVT**：`RvtBakeStage` 增量重绘脏地形页 $\to$ `render-geometry` 双遍 Reverse-Z Hi-Z + 8 叉双层融合 BVH + 硬件三分箱 Mesh Shader + 24.8 定点软光栅 + 双路径 Nanite 曲面细分 + 64 桶 SGGX 体素 3D DDA $\to$ 输出单一 64-bit `VisBuffer64`。

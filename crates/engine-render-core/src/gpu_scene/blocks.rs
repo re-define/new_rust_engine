@@ -506,22 +506,19 @@ fn draw(
     };
     let revision = b.revision.wrapping_mul(0x85eb_ca6b);
     let key = page.id.wrapping_mul(0x9e37_79b9) ^ index ^ revision ^ 0xa076_1d65;
+    let flags = b.flags | if invalid { INST_FLAG_MOTION_INVALID } else { 0 };
     GpuDrawInstance {
         model_row0: model[0],
         model_row1: model[1],
         model_row2: model[2],
         bounds_sphere: bounds,
         tint_packed: page.tint,
-        mesh_idx: b.mesh,
-        material_idx: b.material,
-        prev_model_idx: u32::MAX,
+        mesh_and_material: GpuDrawInstance::pack_mesh_and_material(b.mesh, b.material),
+        prev_model_and_group: GpuDrawInstance::pack_prev_model_and_group(PREV_MODEL_NONE, b.group),
         skin_offset,
         prev_skin_offset,
-        flags_and_skin: b.flags | (count << 16),
-        draw_group: b.group,
-        assembly_transform_offset: 0,
-        assembly_transform_count: 0,
+        flags_and_skin: flags | (count << 16),
+        assembly_slice: 0,
         motion_key: key,
-        motion_invalid: u32::from(invalid),
     }
 }

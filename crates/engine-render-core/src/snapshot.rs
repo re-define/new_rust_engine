@@ -28,7 +28,8 @@ pub struct GpuMeshTableEntry {
 
 pub use crate::layout::draw_flags::{
     CAMERA_FLAG_RESET_HISTORY, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR,
-    INST_FLAG_VSM_STATIC_SKIN, MESH_FLAG_BACKFACE_CULLABLE, MESH_FLAG_INDEX_U16,
+    INST_FLAG_MOTION_INVALID, INST_FLAG_VSM_STATIC_SKIN, MESH_FLAG_BACKFACE_CULLABLE,
+    MESH_FLAG_INDEX_U16, PREV_MODEL_NONE,
 };
 
 mod atmosphere;
@@ -220,8 +221,8 @@ pub struct GpuAssemblyPart {
     pub part_bounds_sphere: [f32; 4],
 }
 
-/// 112-byte persistent `GpuOnly` GPUScene Instance with native zero-flattening Nanite Assembly
-/// slice indexing (`assembly_transform_offset/count`), matching `GpuDrawInstance` in `shaders/common.slang`.
+/// 96-byte persistent `GpuOnly` GPUScene Instance with native zero-flattening Nanite Assembly
+/// slice indexing (`assembly_slice`), matching `GpuDrawInstance` in `shaders/common.slang`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuDrawInstance {
@@ -230,32 +231,82 @@ pub struct GpuDrawInstance {
     pub model_row2: [f32; 4],
     pub bounds_sphere: [f32; 4],
     pub tint_packed: u32,
-    pub mesh_idx: u32,
-    pub material_idx: u32,
-    pub prev_model_idx: u32,
+    /// Low 16 bits: `mesh_idx` (`0..4095`), High 16 bits: `material_idx` (`0..1023`).
+    pub mesh_and_material: u32,
+    /// Low 16 bits: `prev_model_idx` (`PREV_MODEL_NONE` = `0xFFFF` for static),
+    /// High 16 bits: stable `draw_group` (`0..12287`).
+    pub prev_model_and_group: u32,
     pub skin_offset: u32,
     pub prev_skin_offset: u32,
-    /// Low 16 bits hold instance flags, then 8 bits each for skin count and HLOD coverage.
+    /// Low 16 bits hold instance flags (including `INST_FLAG_MOTION_INVALID` at bit 7),
+    /// bits 16..24 hold `skin_count`, bits 24..32 hold HLOD `coverage`.
     pub flags_and_skin: u32,
-    /// Stable (uploaded mesh variant, caster policy) index in the per-frame draw table.
-    pub draw_group: u32,
-    /// Start index into persistent `AssemblyTransforms` SSBO (`0` when non-assembly).
-    pub assembly_transform_offset: u32,
-    /// Number of `GpuAssemblyPart` micro-instances (`0` = regular single-mesh instance!).
-    pub assembly_transform_count: u32,
+    /// Low 16 bits: `assembly_transform_offset`, High 16 bits: `assembly_transform_count`.
+    pub assembly_slice: u32,
     pub motion_key: u32,
-    pub motion_invalid: u32,
 }
 
-/// 128-byte (2 exact cache lines!) dirty patch record scattered into persistent `GpuOnly`
-/// `instances_gpu_buf` by `gpu_scene_scatter.slang`.
+impl GpuDrawInstance {
+    #[inline]
+    pub const fn pack_mesh_and_material(mesh_idx: u32, material_idx: u32) -> u32 {
+        debug_assert!(mesh_idx <= 0xFFFF && material_idx <= 0xFFFF);
+        (mesh_idx & 0xFFFF) | ((material_idx & 0xFFFF) << 16)
+    }
+
+    #[inline]
+    pub const fn pack_prev_model_and_group(prev_model_idx: u32, draw_group: u32) -> u32 {
+        debug_assert!(prev_model_idx <= 0xFFFF && draw_group <= 0xFFFF);
+        (prev_model_idx & 0xFFFF) | ((draw_group & 0xFFFF) << 16)
+    }
+
+    #[inline]
+    pub const fn pack_assembly_slice(offset: u32, count: u32) -> u32 {
+        debug_assert!(offset <= 0xFFFF && count <= 0xFFFF);
+        (offset & 0xFFFF) | ((count & 0xFFFF) << 16)
+    }
+
+    #[inline]
+    pub const fn mesh_idx(self) -> u32 {
+        self.mesh_and_material & 0xFFFF
+    }
+
+    #[inline]
+    pub const fn material_idx(self) -> u32 {
+        self.mesh_and_material >> 16
+    }
+
+    #[inline]
+    pub const fn prev_model_idx(self) -> u32 {
+        self.prev_model_and_group & 0xFFFF
+    }
+
+    #[inline]
+    pub const fn draw_group(self) -> u32 {
+        self.prev_model_and_group >> 16
+    }
+
+    #[inline]
+    pub const fn assembly_transform_offset(self) -> u32 {
+        self.assembly_slice & 0xFFFF
+    }
+
+    #[inline]
+    pub const fn assembly_transform_count(self) -> u32 {
+        self.assembly_slice >> 16
+    }
+
+    #[inline]
+    pub const fn motion_invalid(self) -> bool {
+        (self.flags_and_skin & INST_FLAG_MOTION_INVALID) != 0
+    }
+}
+
+/// 100-byte tightly packed (zero dead padding) dirty patch record scattered into persistent
+/// `GpuOnly` `instances_gpu_buf` by `gpu_scene_scatter.slang`.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuInstancePatch {
     pub dst_slot: u32,
-    pub _p0: u32,
-    pub _p1: u32,
-    pub _p2: u32,
     pub inst: GpuDrawInstance,
 }
 

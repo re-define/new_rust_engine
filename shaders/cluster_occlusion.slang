@@ -210,7 +210,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
         uint64_t dst = (is_soft_tri || wants_tess) ? pc.out_soft_tri_bda : pc.out_vis_tri_bda;
         ((uint2*)dst)[slot] = packTriangleJob(inst_idx, meshlet_idx, 0u, part_slot);
     }
-    uint submitted = WaveActiveSum(emitted_tri ? m.triangle_count : 0u);
+    uint submitted = WaveActiveSum(emitted_tri ? meshletTriangleCount(m) : 0u);
     if (WaveIsFirstLane() && submitted != 0u) InterlockedAdd(args[CARGS_STAT_MAIN_TRIS], submitted);
 
     // Bucket voxel jobs by depth before front-to-back rasterization.
@@ -221,7 +221,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     }
 
     if (is_brick) {
-        uint brick_count = m.vertex_count;
+        uint brick_count = meshletVertexCount(m);
         float max_brick_px = min(cluster_max_px,brickDiameter * pixelsPerUnit);
         uint depth_bucket = depthToBucket(max(centerDepth,0.5));
 

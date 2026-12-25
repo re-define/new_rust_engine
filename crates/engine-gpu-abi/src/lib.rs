@@ -239,6 +239,8 @@ pub mod draw_flags {
         INST_FLAG_CAST_SHADOW_NEAR: u32 = 1 << 4;
         INST_FLAG_CAST_SHADOW_FAR: u32 = 1 << 5;
         INST_FLAG_VSM_STATIC_SKIN: u32 = 1 << 6;
+        INST_FLAG_MOTION_INVALID: u32 = 1 << 7;
+        PREV_MODEL_NONE: u32 = 0xFFFF;
     }
 }
 

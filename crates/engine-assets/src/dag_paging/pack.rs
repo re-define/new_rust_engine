@@ -474,7 +474,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
                     for mut br in dag.voxel_bricks[bs..be].iter().copied() {
                         let new_cell_off = p_cells.len() as u32;
                         let cs = br.cell_offset as usize;
-                        let ce = (cs + br.cell_count as usize).min(dag.voxel_cells.len());
+                        let ce = (cs + br.cell_count() as usize).min(dag.voxel_cells.len());
                         p_cells.extend_from_slice(&dag.voxel_cells[cs..ce]);
                         br.cell_offset = new_cell_off;
                         p_bricks.push(br);
@@ -482,14 +482,25 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
                     let dst_brick_cnt = p_bricks.len() as u32 - dst_brick_off;
                     let dst_cell_cnt = p_cells.len() as u32 - dst_cell_base;
                     p_meshlets.push(GpuMeshlet {
-                        vertex_offset: dst_brick_off,
-                        vertex_count: dst_brick_cnt,
-                        triangle_offset: dst_cell_base,
-                        triangle_count: dst_cell_cnt,
+                        lod_sphere: src.lod_sphere,
+                        box_center: src.box_center,
+                        cluster_error: src.cluster_error,
+                        box_extent: src.box_extent,
+                        sphere_radius: src.bounds_sphere[3],
+                        vertex_off_and_cnt: GpuMeshlet::pack_vertex_off_and_cnt(
+                            dst_brick_off,
+                            dst_brick_cnt,
+                            bi_cnt,
+                        ),
+                        tri_off_and_cnt: GpuMeshlet::pack_tri_off_and_cnt(
+                            dst_cell_base,
+                            dst_cell_cnt,
+                        ),
+                        bone_off_and_meta: GpuMeshlet::pack_bone_off_and_meta(
+                            bi_off,
+                            src.parent_error >= 1e15,
+                        ),
                         flags: final_flags,
-                        bone_influence_offset: bi_off,
-                        bone_influence_count: bi_cnt,
-                        ..src
                     });
                 } else {
                     let vs = src.vertex_offset as usize;
@@ -571,19 +582,30 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
                     }
 
                     p_meshlets.push(GpuMeshlet {
-                        vertex_offset: dst_v_off,
-                        vertex_count: p_verts.len() as u32 - dst_v_off,
-                        triangle_offset: dst_t_off,
-                        triangle_count: p_tris.len() as u32 - dst_t_off,
+                        lod_sphere: src.lod_sphere,
+                        box_center: src.box_center,
+                        cluster_error: src.cluster_error,
+                        box_extent: src.box_extent,
+                        sphere_radius: src.bounds_sphere[3],
+                        vertex_off_and_cnt: GpuMeshlet::pack_vertex_off_and_cnt(
+                            dst_v_off,
+                            p_verts.len() as u32 - dst_v_off,
+                            bi_cnt,
+                        ),
+                        tri_off_and_cnt: GpuMeshlet::pack_tri_off_and_cnt(
+                            dst_t_off,
+                            p_tris.len() as u32 - dst_t_off,
+                        ),
+                        bone_off_and_meta: GpuMeshlet::pack_bone_off_and_meta(
+                            bi_off,
+                            src.parent_error >= 1e15,
+                        ),
                         flags: (final_flags & 0xffff0003)
                             | raster::triangle_work(
                                 &p_verts[dst_v_off as usize..],
                                 &p_tris[dst_t_off as usize..],
                                 src.bounds_sphere[3],
                             ),
-                        bone_influence_offset: bi_off,
-                        bone_influence_count: bi_cnt,
-                        ..src
                     });
                 }
             }

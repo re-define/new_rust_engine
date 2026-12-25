@@ -41,7 +41,7 @@ void emitShadowCluster(
         uint64_t dst_bda = is_near ? pc.shadow_near_bricks_bda : pc.shadow_far_bricks_bda;
         if (dst_bda == 0) return;
         uint args_base = is_near ? CARGS_SHADOW_NEAR_BRICK : CARGS_SHADOW_FAR_BRICK;
-        uint brick_count = m.vertex_count;
+        uint brick_count = meshletVertexCount(m);
         uint wg_count = (brick_count + SHADOW_BRICKS_PER_JOB - 1u) / SHADOW_BRICKS_PER_JOB;
         if (wg_count == 0u) return;
         uint bslot = 0u;
@@ -66,7 +66,7 @@ void emitShadowCluster(
         if (s < pc.max_shadow_clusters) {
             ((uint2*)dst_bda)[s] = packTriangleJob(inst_idx, mid, level, part_slot);
             publishGridIndirect(args + args_base, s);
-            local_shadow_tris += m.triangle_count;
+            local_shadow_tris += meshletTriangleCount(m);
         }
     }
 }
@@ -163,8 +163,10 @@ void cs_retry(uint3 tid : SV_DispatchThreadID) {
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuVsmFrame f = *(GpuVsmFrame*)pc.frame_bda;
     uint4 totals = 0u;
-    for (uint part=0u; part<max(1u,inst.assembly_transform_count); ++part) {
-        uint slot = inst.assembly_transform_count==0u ? ASSEMBLY_PART_NONE : inst.assembly_transform_offset+part;
+    uint asm_cnt = instAssemblyCount(inst);
+    uint asm_off = instAssemblyOffset(inst);
+    for (uint part=0u; part<max(1u,asm_cnt); ++part) {
+        uint slot = asm_cnt==0u ? ASSEMBLY_PART_NONE : asm_off+part;
         DagPart d;
         if (!openPart(cam,inst,pc.skin_mats_bda,slot,simpleInstance(inst,slot),d)) continue;
         float4 b = nodeBounds(d,inst,pc.skin_mats_bda,dagNode(d,0u));

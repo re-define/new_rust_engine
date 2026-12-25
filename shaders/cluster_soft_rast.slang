@@ -37,8 +37,10 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
     GpuGeomPageHeader hdr;
     GpuMeshlet m;
     fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
-    uint vcnt = min(m.vertex_count, DAG_MAX_VERTICES);
-    uint tcnt = min(m.triangle_count, DAG_MAX_TRIANGLES);
+    uint vcnt = min(meshletVertexCount(m), DAG_MAX_VERTICES);
+    uint tcnt = min(meshletTriangleCount(m), DAG_MAX_TRIANGLES);
+    uint m_voff = meshletVertexOffset(m);
+    uint m_toff = meshletTriangleOffset(m);
 
     uint scr_w = cam.screen_and_counts.x;
     uint scr_h = cam.screen_and_counts.y;
@@ -55,7 +57,7 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
 
     // Phase A: Transform & snap all vertices to exact 24.8 pixel grid (1/256 px).
     for (uint i = gtid.x; i < vcnt; i += 64u) {
-        uint pvi = m.vertex_offset + i;
+        uint pvi = m_voff + i;
         float3 lp = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, page_verts[pvi].pos);
         float4 clip = mul(mvp, float4(lp, 1.0));
         if (clip.w <= 0.05) {
@@ -81,7 +83,7 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
 
     uint box = 0u, covered = 0u, lost = 0u;
     for (uint t = gtid.x; t < tcnt; t += 64u) {
-        uint packed = m_tris[m.triangle_offset + t];
+        uint packed = m_tris[m_toff + t];
         uint i0 = packed & 0xFFu;
         uint i1 = (packed >> 8u) & 0xFFu;
         uint i2 = (packed >> 16u) & 0xFFu;

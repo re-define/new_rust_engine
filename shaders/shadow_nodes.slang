@@ -36,8 +36,10 @@ void cs_seed(uint3 tid : SV_DispatchThreadID) {
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuVsmFrame f = *(GpuVsmFrame*)pc.frame_bda;
     uint* args = (uint*)pc.args_bda;
-    for (uint part=0u; part<max(1u,inst.assembly_transform_count); ++part) {
-        uint slot = inst.assembly_transform_count==0u ? ASSEMBLY_PART_NONE : inst.assembly_transform_offset+part;
+    uint asm_cnt = instAssemblyCount(inst);
+    uint asm_off = instAssemblyOffset(inst);
+    for (uint part=0u; part<max(1u,asm_cnt); ++part) {
+        uint slot = asm_cnt==0u ? ASSEMBLY_PART_NONE : asm_off+part;
         DagPart d;
         if (!openPart(cam,inst,pc.skin_mats_bda,slot,simpleInstance(inst,slot),d)) continue;
         GpuBvhNode root = dagNode(d,0u);
@@ -73,7 +75,7 @@ void cs_nodes(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     uint sharedCount = WaveActiveCountBits(countbits(active)>1u);
     if (WaveIsFirstLane() && sharedCount!=0u) InterlockedAdd(args[CARGS_STAT_SHADOW_SHARED],sharedCount);
     uint flags = (active<<16u) | (job.w & DAG_PART_SIMPLE);
-    if (node.child_count!=0u) {
+    if (bvhChildCount(node)!=0u) {
         if (pc.out_word!=0xffffffffu) {
             queueNode(args,pc.out_word,pc.output_bda,uint4(job.x,index,job.z,flags),pc.max_nodes,cam.expansion_groups);
         } else InterlockedAdd(args[CARGS_STAT_SHADOW_SPILL],1u);

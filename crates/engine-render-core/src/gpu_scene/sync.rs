@@ -267,11 +267,15 @@ impl GpuSceneCache {
                                             resolve_skin_slice(&sk, uploaded_skin_count);
                                         inst.skin_offset = so;
                                         inst.prev_skin_offset = spo;
-                                        inst.flags_and_skin = (inst.flags_and_skin & 0xFF00_FFFF)
-                                            | (sc.min(255) << 16);
-                                        inst.motion_invalid = u32::from(
-                                            sc.min(255) != sk.count || spo != sk.previous,
-                                        );
+                                        let invalid = sc.min(255) != sk.count || spo != sk.previous;
+                                        let base = (inst.flags_and_skin
+                                            & !(0x00FF_0000 | INST_FLAG_MOTION_INVALID))
+                                            | if invalid {
+                                                INST_FLAG_MOTION_INVALID
+                                            } else {
+                                                0
+                                            };
+                                        inst.flags_and_skin = base | (sc.min(255) << 16);
                                     }
                                     w.sync_rows.push((is_dag, inst));
                                 }
@@ -434,26 +438,34 @@ impl GpuSceneCache {
 
                         let m_rows = mat4_to_rows3(item.model_at(scene_origin));
                         let bc_scene = item.bounds_center_at(scene_origin);
+                        let motion_invalid = safe_skin_cnt.min(255) != sk.count
+                            || safe_prev_skin_off != sk.previous;
                         let inst = GpuDrawInstance {
                             model_row0: m_rows[0],
                             model_row1: m_rows[1],
                             model_row2: m_rows[2],
                             bounds_sphere: [bc_scene.x, bc_scene.y, bc_scene.z, item.bounds().radius],
                             tint_packed: pack_unorm8x4(item.surface().tint),
-                            mesh_idx,
-                            material_idx: mat_idx,
-                            prev_model_idx: u32::MAX,
+                            mesh_and_material: GpuDrawInstance::pack_mesh_and_material(
+                                mesh_idx, mat_idx,
+                            ),
+                            prev_model_and_group: GpuDrawInstance::pack_prev_model_and_group(
+                                PREV_MODEL_NONE,
+                                group,
+                            ),
                             skin_offset: safe_skin_off,
                             prev_skin_offset: safe_prev_skin_off,
-                            flags_and_skin: flags | (safe_skin_cnt.min(255) << 16),
-                            draw_group: group,
-                            assembly_transform_offset: asm_offset,
-                            assembly_transform_count: asm_count,
-                            motion_key: instances::history_key(item.entity(), revision),
-                            motion_invalid: u32::from(
-                                safe_skin_cnt.min(255) != sk.count
-                                    || safe_prev_skin_off != sk.previous,
+                            flags_and_skin: flags
+                                | if motion_invalid {
+                                    INST_FLAG_MOTION_INVALID
+                                } else {
+                                    0
+                                }
+                                | (safe_skin_cnt.min(255) << 16),
+                            assembly_slice: GpuDrawInstance::pack_assembly_slice(
+                                asm_offset, asm_count,
                             ),
+                            motion_key: instances::history_key(item.entity(), revision),
                         };
                         entities.push(item.entity());
                         rows.push((is_dag, inst));
@@ -600,32 +612,40 @@ impl GpuSceneCache {
                             });
                             pm_idx
                         } else {
-                            u32::MAX
+                            PREV_MODEL_NONE
                         };
                         let m_rows = mat4_to_rows3(item.model_at(scene_origin));
                         let bc_scene = item.bounds_center_at(scene_origin);
+                        let motion_invalid = !item.motion_valid()
+                            || (item.dynamic() && prev_model_idx == PREV_MODEL_NONE)
+                            || safe_skin_cnt.min(255) != item.skin().count
+                            || safe_prev_skin_off != item.skin().previous;
                         let inst = GpuDrawInstance {
                             model_row0: m_rows[0],
                             model_row1: m_rows[1],
                             model_row2: m_rows[2],
                             bounds_sphere: [bc_scene.x, bc_scene.y, bc_scene.z, item.bounds().radius],
                             tint_packed: pack_unorm8x4(item.surface().tint),
-                            mesh_idx,
-                            material_idx: mat_idx,
-                            prev_model_idx,
+                            mesh_and_material: GpuDrawInstance::pack_mesh_and_material(
+                                mesh_idx, mat_idx,
+                            ),
+                            prev_model_and_group: GpuDrawInstance::pack_prev_model_and_group(
+                                prev_model_idx,
+                                group,
+                            ),
                             skin_offset: safe_skin_off,
                             prev_skin_offset: safe_prev_skin_off,
-                            flags_and_skin: flags | (safe_skin_cnt.min(255) << 16),
-                            draw_group: group,
-                            assembly_transform_offset: asm_offset,
-                            assembly_transform_count: asm_count,
-                            motion_key: instances::history_key(item.entity(), revision),
-                            motion_invalid: u32::from(
-                                !item.motion_valid()
-                                    || (item.dynamic() && prev_model_idx == u32::MAX)
-                                    || safe_skin_cnt.min(255) != item.skin().count
-                                    || safe_prev_skin_off != item.skin().previous,
+                            flags_and_skin: flags
+                                | if motion_invalid {
+                                    INST_FLAG_MOTION_INVALID
+                                } else {
+                                    0
+                                }
+                                | (safe_skin_cnt.min(255) << 16),
+                            assembly_slice: GpuDrawInstance::pack_assembly_slice(
+                                asm_offset, asm_count,
                             ),
+                            motion_key: instances::history_key(item.entity(), revision),
                         };
                         self.world.sync_entities.push(item.entity());
                         self.world.sync_rows.push((is_dag, inst));
@@ -996,7 +1016,7 @@ impl GpuSceneCache {
                     let Some(dag) = self
                         .world
                         .mesh_dag_handles
-                        .get(inst.mesh_idx as usize)
+                        .get(inst.mesh_idx() as usize)
                         .and_then(|o| *o)
                     else {
                         continue;
@@ -1048,13 +1068,13 @@ impl GpuSceneCache {
                 )
             {
                 let bs = inst.bounds_sphere;
-                if bs[3] < 0.0 || !self.world.surfaces.is_rvt_writer(inst.material_idx) {
+                if bs[3] < 0.0 || !self.world.surfaces.is_rvt_writer(inst.material_idx()) {
                     continue;
                 }
                 if let Some(&(index_buffer, index_type, index_count)) = self
                     .world
                     .mesh_index_info
-                    .get(inst.mesh_idx as usize)
+                    .get(inst.mesh_idx() as usize)
                     .and_then(|o| o.as_ref())
                 {
                     writers.push(crate::RvtWriterDraw {

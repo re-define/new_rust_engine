@@ -40,19 +40,25 @@ fn generated_vertices_keep_their_skin_and_attributes_in_every_page() {
                     h.meshlets_off,
                     (part.first_local_cluster + i) as usize,
                 );
-                assert_eq!(source.vertex_count, local.vertex_count);
-                assert_eq!(source.triangle_count, local.triangle_count);
-                raw_vert_sum += local.vertex_count as usize;
-                max_vert_end = max_vert_end.max((local.vertex_offset + local.vertex_count) as usize);
+                assert_eq!(source.vertex_count, local.vertex_count());
+                assert_eq!(source.triangle_count, local.triangle_count());
+                raw_vert_sum += local.vertex_count() as usize;
+                max_vert_end =
+                    max_vert_end.max((local.vertex_offset() + local.vertex_count()) as usize);
                 // Verify every triangle's 3 remapped corners match the source meshlet bit-for-bit!
                 for t in 0..source.triangle_count {
                     let src_tri = dag.meshlet_triangles[(source.triangle_offset + t) as usize];
-                    let dst_tri = *item::<u32>(bytes, h.triangles_off, (local.triangle_offset + t) as usize);
+                    let dst_tri = *item::<u32>(
+                        bytes,
+                        h.triangles_off,
+                        (local.triangle_offset() + t) as usize,
+                    );
                     for shift in [0u32, 8, 16] {
                         let s_local = ((src_tri >> shift) & 0xFF) as u32;
                         let d_local = ((dst_tri >> shift) & 0xFF) as u32;
-                        let gi = dag.meshlet_vertices[(source.vertex_offset + s_local) as usize] as usize;
-                        let dst = (local.vertex_offset + d_local) as usize;
+                        let gi =
+                            dag.meshlet_vertices[(source.vertex_offset + s_local) as usize] as usize;
+                        let dst = (local.vertex_offset() + d_local) as usize;
                         let vertex = item::<GpuVertex>(bytes, h.vertices_off, dst);
                         let skin = item::<GpuSkinVertex>(bytes, h.skin_verts_off, dst);
                         let expected = if gi < n {

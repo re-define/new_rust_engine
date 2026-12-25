@@ -24,7 +24,7 @@ void cs_main(uint3 id:SV_DispatchThreadID) {
     float3 local=inst.bounds_sphere.xyz-(cam.scene_origin_delta.xyz+gridOrigin(cam));
     // Quantize relative to a world-aligned origin. Do not include draw slot,
     // previous model offset, bone upload address or projected coverage.
-    bool dynamic=inst.prev_model_idx!=0xffffffffu || inst.skin_offset!=0xffffffffu;
+    bool dynamic=instHasPrevModel(inst) || inst.skin_offset!=0xffffffffu;
     int scale=dynamic?4:32;
     int3 q=int3(round(local*scale));
     local=float3(q)/scale;
@@ -33,7 +33,7 @@ void cs_main(uint3 id:SV_DispatchThreadID) {
     int3 hi=min(WORLD_GRID-1,int3(floor((local+reach)/step)));
     if(any(lo>hi))return;
     int3 global=q+(cam.cacheAnchor-WORLD_GRID/2)*int(WORLD_LIGHT_CELL*scale);
-    uint signature=inst.motion_key^(inst.material_idx*0x85ebca6bu)^inst.tint_packed;
+    uint signature=inst.motion_key^(instMaterialIdx(inst)*0x85ebca6bu)^inst.tint_packed;
     signature^=asuint(global.x)*73856093u ^ asuint(global.y)*19349663u ^ asuint(global.z)*83492791u;
     // Rotation and scale matter even for a door turning around its center.
     uint3 axes=asuint(int3(round((inst.model_row0.xyz*7+inst.model_row1.xyz*13+

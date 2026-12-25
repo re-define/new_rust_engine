@@ -138,12 +138,12 @@ void skinVertexDual(
 // signature independent of the streaming page, triangle and draw-job index.
 float4 surfaceMotion(GpuCamera cam, GpuDrawInstance inst, float2 ndc, float3 previous,
                      uint part, uint material) {
-    uint placement = part == ASSEMBLY_PART_NONE ? part : part - inst.assembly_transform_offset;
+    uint placement = part == ASSEMBLY_PART_NONE ? part : part - instAssemblyOffset(inst);
     uint key = inst.motion_key ^ (placement * 0x85ebca6bu) ^ (material * 0xc2b2ae35u);
     key = (key ^ (key >> 16)) * 0x7feb352du;
     float tag = float(((key ^ (key >> 15)) & 2047u) + 1u);
     float4 p = mul(cam.prev_view_proj, float4(previous,1));
-    if (inst.motion_invalid != 0 || (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) != 0
+    if (instMotionInvalid(inst) || (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) != 0
         || p.w <= 1e-5 || p.w > 65504 || any(!isfinite(p)) || any(abs(p.xy)>p.w))
         return float4(0,0,0,tag);
     float2 delta = (ndc + cam.jitter_and_flags.xy - p.xy/p.w)*0.5;
@@ -260,7 +260,7 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
         GpuGeomPageHeader hdr;
         GpuMeshlet m;
         fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
-        GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[m.vertex_offset + brick_local_idx];
+        GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[meshletVertexOffset(m) + brick_local_idx];
 
         uint occ_lo = reversebits(br.rev_occ_hi);
         uint occ_hi = reversebits(br.rev_occ_lo);
@@ -269,8 +269,9 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
         uint rank = countbits(word & (flag - 1u)) + ((brick_cell_bit >= 32u) ? countbits(occ_lo) : 0u);
         GpuVoxelCell vc = ((GpuVoxelCell*)(page_bda + uint64_t(hdr.cells_off)))[br.cell_offset + rank];
 
-        float4x4 curr_model = brickModel(inst, vf.skin_mats_bda, inst.skin_offset, br.joint_idx, inst_model);
-        float4x4 prev_model = brickModel(inst, vf.skin_mats_bda, previousSkinOffset(inst), br.joint_idx, inst_prev_model);
+        uint br_joint = brickJointIdx(br);
+        float4x4 curr_model = brickModel(inst, vf.skin_mats_bda, inst.skin_offset, br_joint, inst_model);
+        float4x4 prev_model = brickModel(inst, vf.skin_mats_bda, previousSkinOffset(inst), br_joint, inst_prev_model);
 
         float3 local_n;
         unpackNormalAndSggx(vc.packed_normal, local_n, vox_ndf_alpha);
@@ -305,10 +306,11 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
             fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
             raw_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
             skin_verts_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;
-            uint packed = ((uint*)(page_bda + uint64_t(hdr.triangles_off)))[m.triangle_offset + tri_idx];
-            i0 = m.vertex_offset + (packed & 0xFFu);
-            i1 = m.vertex_offset + ((packed >> 8u) & 0xFFu);
-            i2 = m.vertex_offset + ((packed >> 16u) & 0xFFu);
+            uint packed = ((uint*)(page_bda + uint64_t(hdr.triangles_off)))[meshletTriangleOffset(m) + tri_idx];
+            uint m_voff = meshletVertexOffset(m);
+            i0 = m_voff + (packed & 0xFFu);
+            i1 = m_voff + ((packed >> 8u) & 0xFFu);
+            i2 = m_voff + ((packed >> 16u) & 0xFFu);
         } else {
             raw_verts = (VertexData*)mesh.vertex_bda;
             skin_verts_bda = mesh.skin_verts_bda;

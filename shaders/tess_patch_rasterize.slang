@@ -87,11 +87,12 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
         GpuMeshlet m;
         fetchPagedCluster(cam, meshlet_idx, page_bda, hdr, m);
 
-        uint packed_tri = ((uint*)(page_bda + uint64_t(hdr.triangles_off)))[m.triangle_offset + sp.tri_idx];
+        uint packed_tri = ((uint*)(page_bda + uint64_t(hdr.triangles_off)))[meshletTriangleOffset(m) + sp.tri_idx];
+        uint m_voff = meshletVertexOffset(m);
         uint3 vi = uint3(
-            m.vertex_offset + (packed_tri & 0xFFu),
-            m.vertex_offset + ((packed_tri >> 8u) & 0xFFu),
-            m.vertex_offset + ((packed_tri >> 16u) & 0xFFu)
+            m_voff + (packed_tri & 0xFFu),
+            m_voff + ((packed_tri >> 8u) & 0xFFu),
+            m_voff + ((packed_tri >> 16u) & 0xFFu)
         );
         VertexData* page_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
         uint64_t skin_bda = (hdr.skin_verts_off != 0u) ? (page_bda + uint64_t(hdr.skin_verts_off)) : 0ull;

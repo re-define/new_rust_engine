@@ -165,7 +165,7 @@ fn disconnected_leaf_cards_need_multiple_brick_clusters() {
     assert!(
         dag.voxel_bricks
             .iter()
-            .all(|b| (b.joint_idx as usize) < FOLIAGE_BONE_COUNT)
+            .all(|b| (b.joint_idx() as usize) < FOLIAGE_BONE_COUNT)
     );
 }
 
@@ -289,8 +289,8 @@ fn unified_mixed_tri_voxel_dag_sggx_and_nanite_skinning_are_strictly_monotonic()
     for b in &dag.voxel_bricks {
         let rev64 = (b.rev_occ_lo as u64) | ((b.rev_occ_hi as u64) << 32);
         let occ64 = rev64.reverse_bits();
-        assert_eq!(occ64.count_ones(), b.cell_count);
-        assert!((b.joint_idx as usize) < FOLIAGE_BONE_COUNT);
+        assert_eq!(occ64.count_ones(), b.cell_count());
+        assert!((b.joint_idx() as usize) < FOLIAGE_BONE_COUNT);
     }
     // Verify exact DAG parent-cluster <-> child-group dependency links!
     let mut covered_non_root = vec![false; dag.root_group_start as usize];
@@ -322,7 +322,7 @@ fn voxel_skinning_preserves_bone_indices_at_or_above_cluster_influence_limit() {
     let dag = bake_mesh_dag_bvh(&sphere, true).expect("bake skinned high-bone voxel DAG");
     assert!(!dag.voxel_bricks.is_empty());
     assert!(
-        dag.voxel_bricks.iter().all(|b| b.joint_idx == 15),
+        dag.voxel_bricks.iter().all(|b| b.joint_idx() == 15),
         "dominant voxel brick bone must remain 15 instead of folding onto 11"
     );
     let voxel_cluster_bones: Vec<u32> = dag

@@ -43,7 +43,7 @@ ShadowVertex vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_Instanc
 
     float4 world4 = mul(instModelRel(inst, cam), float4(local_pos, 1.0));
     result.position = mul(svp, world4);
-    result.material = inst.material_idx;
+    result.material = instMaterialIdx(inst);
     result.uv = v.uv;
     return result;
 }

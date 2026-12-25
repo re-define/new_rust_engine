@@ -73,7 +73,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         reports.extend(summary.csv_rows);
 
         println!(
-            "  [{:<34}] {:3} unique NDAG v12 ({:3} baked, {:3} hits) | {:2} SGGX | {:3} root + {:4} stream pgs | {:2} VTEX ({} baked, {} hits) in {:.2}s",
+            "  [{:<34}] {:3} unique NDAG v13 ({:3} baked, {:3} hits) | {:2} SGGX | {:3} root + {:4} stream pgs | {:2} VTEX ({} baked, {} hits) in {:.2}s",
             scene.label(),
             summary.unique_dags,
             summary.baked_dags,
@@ -94,7 +94,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
     let (ndag_files, ndag_bytes) = engine_baker::count_cached_ext(&baked_dir, "ndag");
     let (vtex_files, vtex_bytes) = engine_baker::count_cached_ext(&vtex_dir, "vtex");
     println!(
-        "=== Offline Bake Complete in {:.2}s | NDAG v12 Fresh: {} Hits: {} | VTEX Fresh: {} Hits: {} | SGGX: {} | Pages: {} root + {} stream ===",
+        "=== Offline Bake Complete in {:.2}s | NDAG v13 Fresh: {} Hits: {} | VTEX Fresh: {} Hits: {} | SGGX: {} | Pages: {} root + {} stream ===",
         t_all.elapsed().as_secs_f32(),
         total_baked,
         total_hits,

@@ -88,7 +88,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
             return;
         }
     }
-    if (node.child_count!=0u) {
+    if (bvhChildCount(node)!=0u) {
         if (pc.out_args_word!=0xffffffffu) {
             queueNode(args,pc.out_args_word,pc.out_nodes_bda,uint4(job.x,index,job.z,job.w & DAG_SIMPLE),
                       pc.max_out_nodes,cam.expansion_groups);

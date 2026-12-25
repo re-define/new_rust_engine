@@ -28,7 +28,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[idx];
     if (inst.bounds_sphere.w < 0.0) return;
     uint flags = instFlags(inst);
-    if (inst.assembly_transform_count != 0u ||
+    if (instAssemblyCount(inst) != 0u ||
         (flags & (INST_FLAG_CAST_SHADOW_NEAR | INST_FLAG_CAST_SHADOW_FAR)) == 0u) return;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     if (instMesh(inst,cam).cluster_asset_bda != 0) return;

@@ -58,7 +58,8 @@ void ms_main(
         inst = ((GpuDrawInstance*)pc.instances_bda)[job.x];
         fetchPagedCluster(cam, job.y, page_bda, hdr, m);
         uint first = job.z & 0xffffu;
-        uint rem = (m.vertex_count > first) ? (m.vertex_count - first) : 0u;
+        uint m_vcnt = meshletVertexCount(m);
+        uint rem = (m_vcnt > first) ? (m_vcnt - first) : 0u;
         bricks = min(rem, SHADOW_BRICKS_PER_JOB);
     }
 
@@ -69,7 +70,7 @@ void ms_main(
     uint lane = gtid.x % 2u;
     if (b_idx >= bricks) return;
 
-    GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[m.vertex_offset + (job.z & 0xffffu) + b_idx];
+    GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[meshletVertexOffset(m) + (job.z & 0xffffu) + b_idx];
 
     float4x4 model;
     float4x4 grid_to_world = brickGridToWorld(cam, inst, pc.skin_mats_bda, job.w, br, model);
@@ -79,8 +80,9 @@ void ms_main(
     if (pc.raster.frame != 0) svp = vsmProjection(cam, *(GpuVsmFrame*)pc.raster.frame, level);
     float4x4 clip = mul(svp, grid_to_world);
 
-    uint3 lo = (uint3(br.bounds_packed) >> uint3(0u, 2u, 4u)) & 3u;
-    uint3 hi = ((uint3(br.bounds_packed) >> uint3(6u, 8u, 10u)) & 3u) + 1u;
+    uint b_packed = brickBoundsPacked(br);
+    uint3 lo = (uint3(b_packed) >> uint3(0u, 2u, 4u)) & 3u;
+    uint3 hi = ((uint3(b_packed) >> uint3(6u, 8u, 10u)) & 3u) + 1u;
     float res = float(res_u);
     float2 sz = float2(res, res);
 
@@ -135,7 +137,7 @@ void ms_main(
         po.orig_x  = mul(A_inv, float3(step_n, 0.0, 0.0));
         po.orig_y  = mul(A_inv, float3(0.0, step_n, 0.0));
         po.ray_dir = normalize(mul(A_inv, float3(0.0, 0.0, -1.0)));
-        po.rev_occ_bounds = uint4(br.rev_occ_lo, br.rev_occ_hi, br.bounds_packed, level | (vsmDynamic(inst) ? VSM_DYNAMIC : 0u));
+        po.rev_occ_bounds = uint4(br.rev_occ_lo, br.rev_occ_hi, b_packed, level | (vsmDynamic(inst) ? VSM_DYNAMIC : 0u));
         po.depth_row = clip[2];
         po.cull = false;
         prims[t_idx] = po;

@@ -65,6 +65,6 @@ $$A = \cos\alpha \cdot |c_n|, \quad B = \sqrt{(1 - \cos^2\alpha)(1 - c_n^2)}, \q
 
 ## 4. 相关文档
 
-- `.ndag` v12 几何与 SGGX 体素离线烘焙：[engine-assets.md](engine-assets.md)
+- `.ndag` v13 几何与 SGGX 体素离线烘焙：[engine-assets.md](engine-assets.md)
 - 无裂缝 `TessellationTable` 与流式页安装：[engine-render-core.md](engine-render-core.md)
 - 下游材质分箱与位移重心逆解：[render-material.md](render-material.md)

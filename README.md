@@ -3,7 +3,7 @@
 基于 **Rust 2024 + Vulkan 1.3 + Slang** 构建的现代模块化实时渲染与大世界模拟引擎（全工作区共 **31 个 Crate**）。
 
 核心技术特性涵盖：
-- **几何与虚拟纹理**：统一三角形 + `4×4×4` SGGX 稀疏体素 Cluster DAG（`.ndag` v12）、双遍无误剔除 Reverse-Z Hi-Z、8 叉 64-lane 双层融合 BVH、硬件 Mesh Shader 三分箱 + 24.8 定点软件微三角形光栅、**UE6 风格双路径无裂缝 Nanite 曲面细分**（Immediate Dice + 6 层递归 `PatchSplit` + 位移重心逆解）、64-bit `VisBuffer64`、16 B/px Slim GBuffer、8×8 Morton 7 分箱材质 VM、SVT 8 步时间淡入虚拟纹理（`.vtex` v5）与 3 层 **RVT 运行时地形虚拟纹理**。
+- **几何与虚拟纹理**：统一三角形 + `4×4×4` SGGX 稀疏体素 Cluster DAG（`.ndag` v13）、双遍无误剔除 Reverse-Z Hi-Z、8 叉 64-lane 双层融合 BVH、硬件 Mesh Shader 三分箱 + 24.8 定点软件微三角形光栅、**UE6 风格双路径无裂缝 Nanite 曲面细分**（Immediate Dice + 6 层递归 `PatchSplit` + 位移重心逆解）、64-bit `VisBuffer64`、16 B/px Slim GBuffer、8×8 Morton 7 分箱材质 VM、SVT 8 步时间淡入虚拟纹理（`.vtex` v5）与 3 层 **RVT 运行时地形虚拟纹理**。
 - **光照、阴影与重构**：硬件 `VK_NV_cluster_acceleration_structure`（rev 4）GPU 常驻压紧 `RayScene`（自动回退标准 `VK_KHR_acceleration_structure`）、双后端主阴影（`RayQuery` 圆盘软阴影 / 5 级联滚动双切片 VSM + SMRT）、Bruneton/Hillaire 物理天空、MegaLights 随机多光源、**24 级联空间哈希 `WorldCache` + 三段式波前方向缓存 + `Gi12` 屏幕探针二次弹射漫反射 GI**、截断 GGX 相位空间 ReSTIR 混合反射、Snell 电介质透射、GCS 5-tap Catmull-Rom TAA 以及可选原生 **NVIDIA NGX DLAA / DLSS-SR / DLSS-RR**。
 - **大世界、物理、运动学、动画与特效**：64 KiB 缓存行对齐空间 SoA + 32 KiB 隔离分页/稀疏并行 ECS（内置自适应 `WaveCost` 并发门控与原生 `AgentRoster`）、UE 风格三态 World Partition（`.wcell` v3）+ 零实体 `FastGeo` + 5 帧双向 GPU 预热 HLOD、三维 128 m LWC 同步双 `Qbvh` 无锁 `QueryWorld`（静/动原点解耦 + 高速刚体子步外推 + 移动平台刚体 `support_delta`）+ 异步 `Rapier3D` 物理线程、**Mover 2.0** 扫掠/平台基底跟随/四阶段翻越控制器、**UE6 UAF**（模块波次、抽象骨架、Welford 共享方差姿态搜索、栈式 `EvaluationVm`、三次 Hermite 惯性化/Dead Blending、`SkewWarp`、8 迭代全身接触 IK）以及 **65K 粒子 Niagara GPU Compute 特效与双边 Catmull-Rom 刀光丝带**。
 - **编译器级 RDG 与解耦工具链**：100% 零 Vulkan 导入的 `engine-rdg` 四阶段多队列（`Graphics / AsyncCompute / Transfer`）编译器（含 3D 向量时钟因果证明与双轨 1D 瞬态显存别名装箱——含帧内可见性/VSM 队列与按需 32 MiB `.ndag` Bank，实测 `meadow` 仅占 `1011.74 MiB` VRAM）、Sync2 全局单屏障折叠 `RhiThread`、纯 CPU 零 Vulkan `CpuSceneContext`（`--bake-dags` / `--cook-cells`）、独立无头评测/录屏包 `engine-harness`（流式 O(1) 内存 H.264 MP4），以及可选 `ui` 特性的零闪烁 GPUI 桌面工作台 `citadel-studio`。
@@ -37,7 +37,7 @@
 cargo run --release -p citadel-studio
 cargo run --release -p citadel-studio -- --scene meadow
 
-# 2. 纯 CPU 无头预烘焙 .ndag v12 虚拟几何、RT 集群模板与 .vtex v5 稀疏虚拟纹理（零 Vulkan 依赖，也支持 --no-default-features 无 UI 编译）
+# 2. 纯 CPU 无头预烘焙 .ndag v13 虚拟几何、RT 集群模板与 .vtex v5 稀疏虚拟纹理（零 Vulkan 依赖，也支持 --no-default-features 无 UI 编译）
 cargo run --release -p citadel-studio --no-default-features -- --bake-dags
 cargo run --release -p citadel-studio --no-default-features -- --scene meadow --cook-cells target/cooked_meadow
 

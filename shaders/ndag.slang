@@ -21,7 +21,7 @@ struct DagPart {
 
 bool simpleInstance(GpuDrawInstance inst, uint part) {
     return part == ASSEMBLY_PART_NONE && inst.skin_offset == 0xffffffffu &&
-           inst.prev_model_idx == 0xffffffffu;
+           !instHasPrevModel(inst);
 }
 
 // For a scaled rotation this is just the largest column length. Off-diagonal
@@ -46,7 +46,7 @@ bool openPart(GpuCamera cam, GpuDrawInstance inst, uint64_t skins, uint part,
     if (simple) {
         d.model = instModelRel(inst,cam);
         d.lod = d.model;
-        d.material = inst.material_idx;
+        d.material = instMaterialIdx(inst);
         mesh = instMesh(inst,cam);
     } else {
         resolveAssemblyEffective(cam,inst,skins,part,mesh,d.material,d.model,d.lod);
@@ -77,7 +77,7 @@ void previousPart(GpuCamera cam, inout GpuDrawInstance inst, uint64_t skins,
 }
 
 bool historyValid(GpuCamera cam, GpuDrawInstance inst) {
-    return (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) == 0u && inst.motion_invalid == 0u;
+    return (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) == 0u && !instMotionInvalid(inst);
 }
 
 // Min/max effective distance of the projected footprint. In the radial
@@ -128,7 +128,7 @@ GpuBvhNode dagNode(DagPart d, uint index) {
     return ((GpuBvhNode*)d.asset.bvh_bda)[index];
 }
 uint dagChild(GpuBvhNode parent, uint index, uint lane) {
-    return parent.child_count == 0u ? index : parent.first_child_or_group + lane;
+    return bvhChildCount(parent) == 0u ? index : parent.first_child_or_group + lane;
 }
 uint dagNodeSlot(uint count, uint expansion, uint3 groupID, uint ordinal, out bool deep) {
     // A fused group consumes one root instead of eight. Spending seven spare
@@ -162,12 +162,13 @@ bool dagFrontier(DagPart d, uint parentIndex, GpuBvhNode parent, bool deep, bool
         sub -= firstbithigh(starts);
         deep = (map & (1u << (16u+lane))) != 0u;
     }
-    if (lane>=max(parent.child_count,1u)) return false;
+    if (lane>=max(bvhChildCount(parent),1u)) return false;
     index = dagChild(parent,parentIndex,lane);
     node = dagNode(d,index);
     if (deep) {
-        if (sub>=max(node.child_count,1u)) return false;
-        if (node.child_count!=0u) {
+        uint nc = bvhChildCount(node);
+        if (sub>=max(nc,1u)) return false;
+        if (nc!=0u) {
             index = dagChild(node,index,sub);
             node = dagNode(d,index);
         }
@@ -228,7 +229,7 @@ float4 rigidBounds(DagPart d, float4 sphere) {
 }
 
 float4 nodeBounds(DagPart d, GpuDrawInstance inst, uint64_t matrices, GpuBvhNode n) {
-    if (d.simple || !hasSkinPalette(inst,matrices)) return rigidBounds(d,n.bounds_sphere);
+    if (d.simple || !hasSkinPalette(inst,matrices)) return rigidBounds(d,bvhBoundsSphere(n));
     float4x4* bones = ((float4x4*)matrices) + inst.skin_offset;
     uint count = instSkinCount(inst);
     // Joint masks say which joints move vertices, not whether *all* vertices
@@ -254,11 +255,15 @@ float4 clusterBounds(DagPart d, GpuDrawInstance inst, uint64_t matrices,
     bool voxel = (m.flags & MESHLET_FLAG_VOXEL_BRICKS) != 0u;
     uint mask = (m.flags & 0xffffu) >> DAG_BRICK_JOINT_SHIFT;
     GpuVoxelBrick* bricks = (GpuVoxelBrick*)(page + uint64_t(hdr.bricks_off));
+    uint m_voff = meshletVertexOffset(m);
+    uint m_vcnt = meshletVertexCount(m);
+    uint m_bi_off = meshletBoneInfOffset(m);
+    uint m_bi_cnt = meshletBoneInfCount(m);
     brickDiameter = 1e30;
     if (d.simple || !hasSkinPalette(inst,matrices)) {
         if (voxel && mask!=0u)
-            brickDiameter = d.scale * (4.0 * 1.73205081) * bricks[m.vertex_offset].origin_size.w;
-        return rigidBounds(d,m.bounds_sphere);
+            brickDiameter = d.scale * (4.0 * 1.73205081) * bricks[m_voff].origin_size.w;
+        return rigidBounds(d,meshletBoundsSphere(m));
     }
     float4x4* bones = ((float4x4*)matrices) + inst.skin_offset;
     uint count = instSkinCount(inst);
@@ -276,30 +281,30 @@ float4 clusterBounds(DagPart d, GpuDrawInstance inst, uint64_t matrices,
                 float3 axes = transformAabbExtent(skin,1.0.xxx);
                 diagonal2 = max(diagonal2,dot(axes,axes));
             }
-            brickDiameter = d.scale * 4.0 * bricks[m.vertex_offset].origin_size.w * sqrt(diagonal2);
+            brickDiameter = d.scale * 4.0 * bricks[m_voff].origin_size.w * sqrt(diagonal2);
         } else {
             // Heterogeneous bricks or a wider rig: bound each brick. Only the
             // complete projected cluster can qualify this range for software.
-            for (uint k=0u; k<m.vertex_count; ++k) {
-                GpuVoxelBrick b = bricks[m.vertex_offset+k];
+            for (uint k=0u; k<m_vcnt; ++k) {
+                GpuVoxelBrick b = bricks[m_voff+k];
                 float3 radius = 2.0*b.origin_size.w;
-                unionBone(bones[min(b.joint_idx,count-1u)],b.origin_size.xyz+radius,radius,lo,hi);
+                unionBone(bones[min(brickJointIdx(b),count-1u)],b.origin_size.xyz+radius,radius,lo,hi);
             }
         }
     } else if (hdr.skin_verts_off == 0u) {
         // A rigid assembly part already contains the parent joint in d.model.
-        return rigidBounds(d,m.bounds_sphere);
+        return rigidBounds(d,meshletBoundsSphere(m));
     } else {
         // The joint list omits the identity contribution of rigid vertices.
         lo = m.box_center-m.box_extent;
         hi = m.box_center+m.box_extent;
-        if (hdr.bone_inf_off == 0u || m.bone_influence_count == 0u ||
-            (count > 12u && m.bone_influence_count >= 12u)) {
+        if (hdr.bone_inf_off == 0u || m_bi_cnt == 0u ||
+            (count > 12u && m_bi_cnt >= 12u)) {
             for (uint i=0u; i<count; ++i) unionBone(bones[i],m.box_center,m.box_extent,lo,hi);
         } else {
             uint* influences = (uint*)(page+uint64_t(hdr.bone_inf_off));
-            for (uint i=0u; i<m.bone_influence_count; ++i) {
-                uint bone = influences[m.bone_influence_offset+i] >> 8u;
+            for (uint i=0u; i<m_bi_cnt; ++i) {
+                uint bone = influences[m_bi_off+i] >> 8u;
                 unionBone(bones[min(bone,count-1u)],m.box_center,m.box_extent,lo,hi);
             }
         }
