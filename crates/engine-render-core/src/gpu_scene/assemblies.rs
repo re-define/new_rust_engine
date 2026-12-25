@@ -17,9 +17,13 @@ pub(super) struct AssemblyEntry {
 }
 impl GpuSceneCache {
     pub(super) fn retire_assemblies(&mut self) {
-        let epoch = self.frame_stamp;
-        let changes = &self.asset_changes;
-        self.asset_to_assembly_slice.retain(|id, entry| {
+        let epoch = self.world.frame_stamp;
+        let changes = &self.world.asset_changes;
+        let dag = self.shared.device.supports_mesh_shader;
+        let surfaces = &mut self.world.surfaces;
+        let ranges = &mut self.world.assembly_ranges;
+        let meshes = &mut self.world.meshes;
+        self.world.asset_to_assembly_slice.retain(|id, entry| {
             if changes.all_assemblies
                 || changes.all_meshes
                 || entry.touched + (MAX_FRAMES_IN_FLIGHT as u64) < epoch
@@ -28,15 +32,13 @@ impl GpuSceneCache {
                     && entry.meshes.iter().any(|m| changes.meshes.contains(m)))
             {
                 for &key in &entry.materials {
-                    self.surfaces.unpin(key);
+                    surfaces.unpin(key);
                 }
-                self.assembly_ranges
-                    .release(entry.slice.offset, entry.slice.count);
+                ranges.release(entry.slice.offset, entry.slice.count);
                 false
             } else {
-                let dag = self.device.supports_mesh_shader;
                 for &mesh in &entry.meshes {
-                    if let Some(m) = self.meshes.get_mut(&(mesh, dag, dag)) {
+                    if let Some(m) = meshes.get_mut(&(mesh, dag, dag)) {
                         m.touched = epoch;
                     }
                 }
@@ -46,7 +48,7 @@ impl GpuSceneCache {
     }
 
     pub fn assembly_parts_used(&self) -> u32 {
-        self.assembly_ranges.used()
+        self.world.assembly_ranges.used()
     }
 
     /// Upload a `NaniteAssemblyAsset` ONCE into the persistent `GpuOnly` `AssemblyTransforms` SSBO!
@@ -57,8 +59,8 @@ impl GpuSceneCache {
         asm_id: AssetId,
         assets: &AssetRegistry,
     ) -> Result<Option<AssemblySlice>> {
-        let epoch = self.frame_stamp;
-        if let Some(cached) = self.asset_to_assembly_slice.get_mut(&asm_id) {
+        let epoch = self.world.frame_stamp;
+        if let Some(cached) = self.world.asset_to_assembly_slice.get_mut(&asm_id) {
             cached.touched = epoch;
             return Ok(Some(cached.slice));
         }
@@ -122,12 +124,13 @@ impl GpuSceneCache {
             return Ok(None);
         }
         let offset = self
+            .world
             .assembly_ranges
             .reserve(valid_parts.try_into()?)
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "assembly table needs {valid_parts} contiguous slots, {} of {} in use",
-                    self.assembly_ranges.used(),
+                    self.world.assembly_ranges.used(),
                     Self::MAX_ASSEMBLY_PARTS
                 )
             })?;
@@ -149,7 +152,8 @@ impl GpuSceneCache {
                 tint_packed: pack_unorm8x4(pl.tint),
                 part_bounds_sphere: rp.bounds_sphere,
             };
-            self.pending_assembly_uploads
+            self.world
+                .pending_assembly_uploads
                 .insert(offset + count, gpu_part);
             count += 1;
             max_depth = max_depth.max(rp.bvh_depth);
@@ -172,9 +176,9 @@ impl GpuSceneCache {
             })
             .collect::<Vec<_>>();
         for &key in &materials {
-            self.surfaces.pin(key);
+            self.world.surfaces.pin(key);
         }
-        self.asset_to_assembly_slice.insert(
+        self.world.asset_to_assembly_slice.insert(
             asm_id,
             AssemblyEntry {
                 slice: entry,

@@ -44,10 +44,10 @@ impl RenderSystem for Transmission {
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let scene = env.gpu_scene;
-        let targets = &scene.targets;
+        let targets = &scene.viewport.targets;
         let frame = env.frame_buffers();
         let tlas = if env.config.options.transmission == SurfaceMode::Hybrid {
-            scene.rays.surface()
+            scene.world.rays.surface()
         } else {
             0
         };
@@ -57,14 +57,14 @@ impl RenderSystem for Transmission {
             camera: frame.camera_buf.device_address,
             visibility: targets.vis64_buf.device_address,
             tlas,
-            bindings: scene.rays.bindings,
+            bindings: scene.world.rays.bindings,
             sky_sh: sky.sky_sh_bda,
             queue: 0,
             lighting: rdg.image_info(bb.resolved_lighting).sampled_slot,
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
             sky: rdg.image_info(sky.prefilter).sampled_slot,
-            brdf: scene.lighting_luts.brdf,
+            brdf: scene.shared.lighting_luts.brdf,
             output: rdg.image_info(bb.reflections).storage_slot,
             width,
             height,
@@ -96,7 +96,7 @@ impl RenderSystem for Transmission {
                     Buffer::ComputeStorageRead,
                 ),
                 (
-                    rdg.track_buffer(scene.material_table_buf.handle),
+                    rdg.track_buffer(scene.world.material_table_buf.handle),
                     Buffer::ComputeStorageRead,
                 ),
             ];
@@ -165,7 +165,7 @@ impl RenderSystem for Transmission {
             Buffer::ComputeStorageRead,
         ));
         buffers.push((
-            rdg.track_buffer(scene.material_table_buf.handle),
+            rdg.track_buffer(scene.world.material_table_buf.handle),
             Buffer::ComputeStorageRead,
         ));
         let cmd = DispatchSize::Groups(groups).command(pipes.transmission, &pc, false);

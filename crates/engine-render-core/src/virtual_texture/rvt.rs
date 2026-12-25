@@ -156,6 +156,32 @@ impl GpuRvtStamp {
         }
     }
 
+    /// Smooth grass / foliage trampling impression baked into RVT `HeightDisp.z` (`cavity_ao`)
+    /// without carving terrain height (`disp_delta = 0`), driving GPU foliage flattening along trails.
+    pub fn grass_trample(
+        vol: RvtVolumeId,
+        center_xz: [f32; 2],
+        dir_xz: [f32; 2],
+        radius_m: f32,
+        strength: f32,
+    ) -> Self {
+        let len = (dir_xz[0] * dir_xz[0] + dir_xz[1] * dir_xz[1])
+            .sqrt()
+            .max(1e-4);
+        let r = radius_m.max(0.15);
+        Self {
+            center_extents: [center_xz[0], center_xz[1], r, r * 0.85],
+            dir_strength: [dir_xz[0] / len, dir_xz[1] / len, 0.0, 0.0],
+            color_rough: [1.0, 1.0, 1.0, -1.0],
+            meta: [
+                RvtStampKind::HeightSculpt as u32 as f32,
+                (1u32 << (vol.0 & 3)) as f32,
+                strength.clamp(0.0, 0.92),
+                0.0,
+            ],
+        }
+    }
+
     /// Conservative world-space XZ dirty rectangle covering this stamp including outer rim/berm.
     pub fn world_dirty_rect(&self) -> RvtDirtyRect {
         let r = self.center_extents[2].max(self.center_extents[3]) * 2.1 + 0.25;

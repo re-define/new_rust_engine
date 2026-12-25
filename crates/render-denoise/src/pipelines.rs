@@ -17,8 +17,8 @@ pub(crate) struct DenoisePipelines {
 
 impl DenoisePipelines {
     pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
-        env.gpu_scene.features.get_or_init(|| {
-            let handles = env.gpu_scene.pipeline_registry.compile_compute_batch(
+        env.gpu_scene.shared.features.get_or_init(|| {
+            let handles = env.gpu_scene.shared.pipeline_registry.compile_compute_batch(
                 env.workers,
                 &[
                     ("denoise_atrous", shaders::DENOISE_ATROUS_COMP),

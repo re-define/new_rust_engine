@@ -184,19 +184,20 @@ impl SurfacePool {
 }
 impl GpuSceneCache {
     pub(super) fn retire_value(&self) -> u64 {
-        self.device
+        self.shared
+            .device
             .graphics_timeline_value
             .load(std::sync::atomic::Ordering::Acquire)
     }
     pub fn pooled_material_count(&self) -> usize {
-        self.surfaces.entries.len()
+        self.world.surfaces.entries.len()
     }
     /// Ignore unreferenced materials kept warm for a few frames.
     pub fn has_transmission(&self) -> bool {
-        self.surfaces.entries.values().any(|entry| {
+        self.world.surfaces.entries.values().any(|entry| {
             entry.transmissive
                 && (entry.assemblies != 0
-                    || self.surfaces.effective_touched(entry) == self.surfaces.epoch)
+                    || self.world.surfaces.effective_touched(entry) == self.world.surfaces.epoch)
         })
     }
     fn recycle_material(&mut self, key: MaterialKey) {
@@ -205,21 +206,24 @@ impl GpuSceneCache {
         // Recycling an off-screen material slot only invalidates cached slot bindings;
         // never bump `surfaces.edits` (`cam.surfaceEpoch`), which would flush all GI,
         // Radiance/World Cache, temporal denoiser, and TAA/DLSS-RR histories!
-        self.surfaces.pool_edits = self.surfaces.pool_edits.wrapping_add(1);
-        self.surfaces
-            .remove(key, |(id, usage)| self.vt.release_asset(id, usage, retire));
+        self.world.surfaces.pool_edits = self.world.surfaces.pool_edits.wrapping_add(1);
+        let vt = &mut self.world.vt;
+        self.world
+            .surfaces
+            .remove(key, |(id, usage)| vt.release_asset(id, usage, retire));
     }
     pub(crate) fn refresh_material_pool(&mut self, assets: &AssetRegistry) -> Result<()> {
-        let epoch = self.frame_stamp;
-        self.surfaces.epoch = epoch;
+        let epoch = self.world.frame_stamp;
+        self.world.surfaces.epoch = epoch;
         // Keep a short warm cache for transient visibility and cell changes.
         let expired = self
+            .world
             .surfaces
             .entries
             .iter()
             .filter_map(|(&key, entry)| {
                 (entry.assemblies == 0
-                    && self.surfaces.effective_touched(entry) + (MAX_FRAMES_IN_FLIGHT as u64)
+                    && self.world.surfaces.effective_touched(entry) + (MAX_FRAMES_IN_FLIGHT as u64)
                         < epoch)
                     .then_some(key)
             })
@@ -227,18 +231,23 @@ impl GpuSceneCache {
         for key in expired {
             self.recycle_material(key);
         }
-        let materials = &self.asset_changes.materials;
-        let textures = &self.asset_changes.textures;
-        let all_materials = self.asset_changes.all_materials;
-        let all_textures = self.asset_changes.all_textures;
-        if all_materials || all_textures || !materials.is_empty() || !textures.is_empty() {
+        let all_materials = self.world.asset_changes.all_materials;
+        let all_textures = self.world.asset_changes.all_textures;
+        if all_materials
+            || all_textures
+            || !self.world.asset_changes.materials.is_empty()
+            || !self.world.asset_changes.textures.is_empty()
+        {
             let retire = self.retire_value();
-            for &(id, usage) in self.surfaces.references.keys() {
-                if all_textures || textures.contains(&id) {
-                    self.vt.release_asset(id, usage, retire);
+            for &(id, usage) in self.world.surfaces.references.keys() {
+                if all_textures || self.world.asset_changes.textures.contains(&id) {
+                    self.world.vt.release_asset(id, usage, retire);
                 }
             }
+            let materials = &self.world.asset_changes.materials;
+            let textures = &self.world.asset_changes.textures;
             let mut dirty = self
+                .world
                 .surfaces
                 .entries
                 .iter()
@@ -253,8 +262,8 @@ impl GpuSceneCache {
                 })
                 .collect::<Vec<_>>();
             if !dirty.is_empty() {
-                self.surfaces.edits = self.surfaces.edits.wrapping_add(1);
-                self.surfaces.pool_edits = self.surfaces.pool_edits.wrapping_add(1);
+                self.world.surfaces.edits = self.world.surfaces.edits.wrapping_add(1);
+                self.world.surfaces.pool_edits = self.world.surfaces.pool_edits.wrapping_add(1);
             }
             dirty.sort_unstable_by_key(|p| p.0);
             for (slot, key) in dirty {
@@ -271,11 +280,11 @@ impl GpuSceneCache {
         if !key.base.is_valid() {
             return Ok(0);
         }
-        if let Some(slot) = self.surfaces.touch(key) {
+        if let Some(slot) = self.world.surfaces.touch(key) {
             return Ok(slot);
         }
-        if self.surfaces.entries.len() + 1 >= Self::MAX_MATERIALS {
-            let victim = self.surfaces.victim().ok_or_else(|| {
+        if self.world.surfaces.entries.len() + 1 >= Self::MAX_MATERIALS {
+            let victim = self.world.surfaces.victim().ok_or_else(|| {
                 anyhow::anyhow!(
                     "material table exhausted, {} simultaneous bindings",
                     Self::MAX_MATERIALS - 1
@@ -283,7 +292,7 @@ impl GpuSceneCache {
             })?;
             self.recycle_material(victim);
         }
-        let slot = self.surfaces.insert(key);
+        let slot = self.world.surfaces.insert(key);
         self.upload_material(key, assets, slot)?;
         Ok(slot)
     }
@@ -307,13 +316,14 @@ impl GpuSceneCache {
         let program = self.bind_program(key, m.program.as_ref().filter(|_| scale.is_none()))?;
         let ids = bindings(m.texture_ids(), m.albedo_usage());
         let retire = self.retire_value();
-        self.surfaces.rebind(key, ids, |(id, usage)| {
-            self.vt.release_asset(id, usage, retire)
-        });
+        let vt = &mut self.world.vt;
+        self.world
+            .surfaces
+            .rebind(key, ids, |(id, usage)| vt.release_asset(id, usage, retire));
         let mut textures = [u32::MAX; 8];
         for (out, (id, usage)) in textures.iter_mut().zip(ids) {
             if id.is_valid() {
-                *out = self.vt.resolve_or_upload(id, assets, usage)?;
+                *out = self.world.vt.resolve_or_upload(id, assets, usage)?;
             }
         }
         let [albedo, normal, orm, lut, a, b, c, disp] = textures;
@@ -326,27 +336,27 @@ impl GpuSceneCache {
             encoded.extra_slots[3] |= engine_assets::MaterialFlags::BASE_SCALE.0;
             encoded.parameter = factor;
         }
-        self.surfaces.revision = self.surfaces.revision.wrapping_add(1).max(1);
-        encoded.revision = self.surfaces.revision;
+        self.world.surfaces.revision = self.world.surfaces.revision.wrapping_add(1).max(1);
+        encoded.revision = self.world.surfaces.revision;
         let double_sided =
             (encoded.extra_slots[3] & engine_assets::MaterialFlags::DOUBLE_SIDED.0) != 0;
         let s_idx = slot as usize;
-        if self.surfaces.slot_double_sided.len() <= s_idx {
-            self.surfaces.slot_double_sided.resize(s_idx + 1, false);
+        if self.world.surfaces.slot_double_sided.len() <= s_idx {
+            self.world.surfaces.slot_double_sided.resize(s_idx + 1, false);
         }
-        self.surfaces.slot_double_sided[s_idx] = double_sided;
+        self.world.surfaces.slot_double_sided[s_idx] = double_sided;
         let is_cutout = m.alpha_cutoff > 0.;
-        if self.surfaces.slot_cutout.len() <= s_idx {
-            self.surfaces.slot_cutout.resize(s_idx + 1, false);
+        if self.world.surfaces.slot_cutout.len() <= s_idx {
+            self.world.surfaces.slot_cutout.resize(s_idx + 1, false);
         }
-        self.surfaces.slot_cutout[s_idx] = is_cutout;
+        self.world.surfaces.slot_cutout[s_idx] = is_cutout;
         let is_rvt_writer =
             (encoded.extra_slots[3] & engine_assets::MaterialFlags::RVT_WRITER.0) != 0;
-        if self.surfaces.slot_rvt_writer.len() <= s_idx {
-            self.surfaces.slot_rvt_writer.resize(s_idx + 1, false);
+        if self.world.surfaces.slot_rvt_writer.len() <= s_idx {
+            self.world.surfaces.slot_rvt_writer.resize(s_idx + 1, false);
         }
-        self.surfaces.slot_rvt_writer[s_idx] = is_rvt_writer;
-        let entry = self.surfaces.entries.get_mut(&key).unwrap();
+        self.world.surfaces.slot_rvt_writer[s_idx] = is_rvt_writer;
+        let entry = self.world.surfaces.entries.get_mut(&key).unwrap();
         entry.cutout = is_cutout;
         entry.interpreted = encoded.program != 0;
         entry.transmissive = m.shading == engine_assets::ShadingModel::PBR
@@ -356,7 +366,7 @@ impl GpuSceneCache {
             & (engine_assets::MaterialFlags::TESSELLATE_DISPLACE.0
                 | engine_assets::MaterialFlags::TESSELLATE_PN.0))
             != 0;
-        self.pending_mat_uploads.insert(slot, encoded);
+        self.world.pending_mat_uploads.insert(slot, encoded);
         Ok(())
     }
 }

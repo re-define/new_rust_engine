@@ -122,7 +122,7 @@ pub(crate) struct RvtBakeStage;
 
 impl RenderSystem for RvtBakeStage {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.gpu_scene.rvt.has_pending_bakes()
+        env.gpu_scene.world.rvt.has_pending_bakes()
     }
 
     fn record(
@@ -132,20 +132,20 @@ impl RenderSystem for RvtBakeStage {
         _bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let scene = env.gpu_scene;
-        let bakes = scene.rvt.pending_bakes();
+        let bakes = scene.world.rvt.pending_bakes();
         if bakes.is_empty() {
             return Ok(());
         }
-        let Some([sc_col, sc_nrm, sc_hgt, sc_dep]) = scene.rvt.track_scratch_images(rdg) else {
+        let Some([sc_col, sc_nrm, sc_hgt, sc_dep]) = scene.world.rvt.track_scratch_images(rdg) else {
             return Ok(());
         };
-        let Some(scratch) = scene.rvt.scratch() else {
+        let Some(scratch) = scene.world.rvt.scratch() else {
             return Ok(());
         };
         let pipes = MaterialPipelines::get(env)?;
         let fb = env.frame_buffers();
         let vis_frame_bda = fb.vis_frame_buf.device_address;
-        let writers = scene.rvt.writers();
+        let writers = scene.world.rvt.writers();
         let extent = Extent2D {
             width: 136,
             height: 136,
@@ -155,7 +155,7 @@ impl RenderSystem for RvtBakeStage {
             Format::R8G8B8A8Unorm,
             Format::R16G16B16A16Sfloat,
         ];
-        let inst_buf = rdg.track_buffer(scene.instances_gpu_buf.handle);
+        let inst_buf = rdg.track_buffer(scene.world.instances_gpu_buf.handle);
         let stamps_buf = rdg.track_buffer(fb.rvt_stamps_buf.handle);
 
         for (i, bake) in bakes.iter().enumerate() {
@@ -271,7 +271,7 @@ impl RenderSystem for RvtBakeStage {
                 RdgImageAccess::all(sc_nrm, RdgUsage::ShaderSampledRead),
                 RdgImageAccess::all(sc_hgt, RdgUsage::ShaderSampledRead),
             ];
-            scene.rvt.track_volume_write_images(bake.volume_idx, rdg, &mut fin_imgs);
+            scene.world.rvt.track_volume_write_images(bake.volume_idx, rdg, &mut fin_imgs);
             let fin_bufs = if bake.stamp_count > 0 {
                 vec![(stamps_buf, RdgBufferUsage::ComputeStorageRead)]
             } else {

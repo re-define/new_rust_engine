@@ -11,14 +11,14 @@ pub(super) struct Programs {
 }
 impl GpuSceneCache {
     pub(super) fn release_program(&mut self, key: MaterialKey) {
-        let Some(program) = self.programs.bindings.remove(&key) else {
+        let Some(program) = self.world.programs.bindings.remove(&key) else {
             return;
         };
-        let (_, count) = self.programs.resident.get_mut(&program).unwrap();
+        let (_, count) = self.world.programs.resident.get_mut(&program).unwrap();
         *count -= 1;
         if *count == 0 {
-            let (old, _) = self.programs.resident.remove(&program).unwrap();
-            self.deletions.push(self.retire_value(), old);
+            let (old, _) = self.world.programs.resident.remove(&program).unwrap();
+            self.shared.deletions.push(self.retire_value(), old);
         }
     }
     pub(super) fn bind_program(
@@ -26,17 +26,17 @@ impl GpuSceneCache {
         key: MaterialKey,
         program: Option<&Arc<SurfaceProgram>>,
     ) -> Result<u64> {
-        if self.programs.bindings.get(&key) == program {
-            return Ok(program.map_or(0, |p| self.programs.resident[p].0.device_address));
+        if self.world.programs.bindings.get(&key) == program {
+            return Ok(program.map_or(0, |p| self.world.programs.resident[p].0.device_address));
         }
         let mut address = 0;
         if let Some(p) = program {
-            let (buffer, count) = match self.programs.resident.entry(p.clone()) {
+            let (buffer, count) = match self.world.programs.resident.entry(p.clone()) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
                     let bytes = bytemuck::cast_slice(p.words());
                     let mut buffer = GpuBuffer::new(
-                        self.device.clone(),
+                        self.shared.device.clone(),
                         MemoryClass::Scene,
                         "Material program",
                         bytes.len() as u64,
@@ -52,7 +52,7 @@ impl GpuSceneCache {
         }
         self.release_program(key);
         if let Some(p) = program {
-            self.programs.bindings.insert(key, p.clone());
+            self.world.programs.bindings.insert(key, p.clone());
         }
         Ok(address)
     }
@@ -61,7 +61,7 @@ impl GpuSceneCache {
         frame: &mut dyn engine_rhi::ResourceAuditFrame,
         site: engine_rhi::ResourceSiteDesc,
     ) -> Result<()> {
-        for (buffer, _) in self.programs.resident.values() {
+        for (buffer, _) in self.world.programs.resident.values() {
             frame.audit_buffer(buffer.handle, site, false)?;
         }
         Ok(())
@@ -72,12 +72,12 @@ impl GpuSceneCache {
         access: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
     ) {
         for buffer in [
-            &self.material_table_buf,
-            &self.vt.vt_table_buf,
-            &self.vt.svt_page_table_buf,
+            &self.world.material_table_buf,
+            &self.world.vt.vt_table_buf,
+            &self.world.vt.svt_page_table_buf,
         ]
         .into_iter()
-        .chain(self.programs.resident.values().map(|(b, _)| b))
+        .chain(self.world.programs.resident.values().map(|(b, _)| b))
         {
             access.push((
                 rdg.track_buffer(buffer.handle),
@@ -86,6 +86,6 @@ impl GpuSceneCache {
         }
     }
     pub fn pooled_program_count(&self) -> usize {
-        self.programs.resident.len()
+        self.world.programs.resident.len()
     }
 }

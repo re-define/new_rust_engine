@@ -45,11 +45,6 @@ pub mod representation;
 pub mod scene_graph;
 pub mod spatial_hash;
 pub use spatial_hash::{SpatialEntry, SpatialGridMode, SpatialHashGrid, SpatialIndexed};
-pub mod state_stream;
-pub use state_stream::{
-    Interpolatable, Pow2ChunkedStorage, StateHandle, StateStream, StateStreamConsumer,
-    TickSnapshot, TransformState,
-};
 pub mod streaming;
 pub use representation::{
     PrewarmRequest, RepresentationConfig, RepresentationIndex, RepresentationNode,

@@ -61,7 +61,7 @@ impl RenderSystem for Reflections {
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let scene = &env.gpu_scene;
-        let targets = &scene.targets;
+        let targets = &scene.viewport.targets;
         let frame = env.frame_buffers();
         let (w, h) = (targets.width, targets.height);
         let pixels = u64::from(w) * u64::from(h);
@@ -101,7 +101,7 @@ impl RenderSystem for Reflections {
             .context("lighting provider must publish its SkySpecular term")?
             .0;
         let tlas = if self.trace_surfaces(env.config.options.reflections) {
-            scene.rays.surface()
+            scene.world.rays.surface()
         } else {
             0
         };
@@ -120,7 +120,7 @@ impl RenderSystem for Reflections {
         let normal = rdg.image_info(bb.gbuf_normal).sampled_slot;
         let albedo = rdg.image_info(bb.gbuf_albedo).sampled_slot;
         let sky_slot = rdg.image_info(sky.prefilter).sampled_slot;
-        let brdf_slot = scene.lighting_luts.brdf;
+        let brdf_slot = scene.shared.lighting_luts.brdf;
         let output_slot = rdg.image_info(bb.resolved_lighting).storage_slot;
         let motion_slot = rdg.image_info(bb.motion_vectors).sampled_slot;
         debug_assert!(w < 65536 && h < 65536);
@@ -134,7 +134,7 @@ impl RenderSystem for Reflections {
             environment: env_specular.address,
             signal: signal.address,
             tlas,
-            bindings: scene.rays.bindings,
+            bindings: scene.world.rays.bindings,
             sky_sh: sky.sky_sh_bda,
             previous: paths.map_or(0, |p| p.previous_address()),
             current: paths.map_or(0, |p| p.current.address),
@@ -190,7 +190,7 @@ impl RenderSystem for Reflections {
                     Buffer::ComputeStorageRead,
                 ),
                 (
-                    rdg.track_buffer(scene.material_table_buf.handle),
+                    rdg.track_buffer(scene.world.material_table_buf.handle),
                     Buffer::ComputeStorageRead,
                 ),
             ];
@@ -340,7 +340,7 @@ impl RenderSystem for Reflections {
                     ));
                 }
                 buffers.push((
-                    rdg.track_buffer(scene.material_table_buf.handle),
+                    rdg.track_buffer(scene.world.material_table_buf.handle),
                     Buffer::ComputeStorageRead,
                 ));
                 if paths.is_some() {

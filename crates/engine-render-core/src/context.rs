@@ -42,7 +42,7 @@ impl<'a> RenderContext<'a> {
 
     /// The scheduler selects one retired slot for all resources of this frame.
     pub fn frame_buffers(&self) -> &'a DynamicFrameBuffers {
-        &self.gpu_scene.frame_bufs[self.frame_slot]
+        &self.gpu_scene.slots.frame_bufs[self.frame_slot]
     }
 
     /// Surface queries share the hit-table, material and lighting inputs.
@@ -52,7 +52,7 @@ impl<'a> RenderContext<'a> {
         rdg: &mut GpuSystemGraph,
         access: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
     ) {
-        self.gpu_scene.rays.surface_reads(rdg, access);
+        self.gpu_scene.world.rays.surface_reads(rdg, access);
         self.gpu_scene.material_reads(rdg, access);
         let fb = self.frame_buffers();
         for buffer in [
@@ -73,9 +73,9 @@ impl<'a> RenderContext<'a> {
         rdg: &mut GpuSystemGraph,
         access: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
     ) -> u64 {
-        let cutouts = self.gpu_scene.rays.cutouts;
+        let cutouts = self.gpu_scene.world.rays.cutouts;
         if cutouts != 0 {
-            self.gpu_scene.rays.surface_reads(rdg, access);
+            self.gpu_scene.world.rays.surface_reads(rdg, access);
             self.gpu_scene.material_reads(rdg, access);
             access.push((
                 rdg.track_buffer(self.frame_buffers().vis_frame_buf.handle),
@@ -127,12 +127,17 @@ impl<'a> RenderContext<'a> {
         struct ResetIndirectPipeline(PipelineHandle);
         let pipe = self
             .gpu_scene
+            .shared
             .features
             .get_or_init::<ResetIndirectPipeline>(|| {
-                let handles = self.gpu_scene.pipeline_registry.compile_compute_batch(
-                    self.workers,
-                    &[("reset_indirect", crate::shaders::RESET_INDIRECT_COMP)],
-                )?;
+                let handles = self
+                    .gpu_scene
+                    .shared
+                    .pipeline_registry
+                    .compile_compute_batch(
+                        self.workers,
+                        &[("reset_indirect", crate::shaders::RESET_INDIRECT_COMP)],
+                    )?;
                 Ok(ResetIndirectPipeline(handles[0]))
             })?
             .0;
@@ -161,7 +166,7 @@ impl<'a> RenderContext<'a> {
         names: [&'static str; 2],
         stride: u64,
     ) -> Result<PixelHistory> {
-        let t = &self.gpu_scene.targets;
+        let t = &self.gpu_scene.viewport.targets;
         let bytes = u64::from(t.width) * u64::from(t.height) * stride + 16;
         self.compute_history(rdg, signal, names, bytes)
     }
@@ -179,8 +184,14 @@ impl<'a> RenderContext<'a> {
         let current = self.compute_buffer(rdg, names[ping], bytes)?;
         // Look up the previous allocation only. Allocating it on a cold
         // frame creates an uninitialized buffer which appears live on reuse.
-        let previous = if self.gpu_scene.view_history.accepts(signal) {
-            let mut pool = self.gpu_scene.targets.compute_buffers.lock().unwrap();
+        let previous = if self.gpu_scene.viewport.view_history.accepts(signal) {
+            let mut pool = self
+                .gpu_scene
+                .viewport
+                .targets
+                .compute_buffers
+                .lock()
+                .unwrap();
             pool.get_mut(names[ping ^ 1])
                 .filter(|b| b.buffer.size == bytes)
                 .map(|b| {
@@ -320,7 +331,13 @@ impl<'a> RenderContext<'a> {
     }
 
     fn verify_buffer_type(&self, name: &'static str, ty: TypeId) -> Result<()> {
-        let mut types = self.gpu_scene.targets.compute_buffer_types.lock().unwrap();
+        let mut types = self
+            .gpu_scene
+            .viewport
+            .targets
+            .compute_buffer_types
+            .lock()
+            .unwrap();
         let expected = *types.entry(name).or_insert(ty);
         anyhow::ensure!(
             expected == ty,
@@ -341,11 +358,12 @@ impl<'a> RenderContext<'a> {
             usage |= BufferUsage::INDIRECT_BUFFER;
         }
         self.gpu_scene
+            .viewport
             .targets
             .transient_buffers
             .lock()
             .unwrap()
-            .acquire(&self.gpu_scene.device, rdg, name, bytes, usage)
+            .acquire(&self.gpu_scene.shared.device, rdg, name, bytes, usage)
     }
 
     fn compute_allocation(
@@ -362,7 +380,13 @@ impl<'a> RenderContext<'a> {
             usage |= BufferUsage::INDIRECT_BUFFER;
         }
         let frame_id = self.snapshot.time.frame_id;
-        let mut pool = self.gpu_scene.targets.compute_buffers.lock().unwrap();
+        let mut pool = self
+            .gpu_scene
+            .viewport
+            .targets
+            .compute_buffers
+            .lock()
+            .unwrap();
         let (buf, fresh) = match pool.entry(name) {
             Entry::Occupied(e) => {
                 let entry = e.into_mut();
@@ -372,7 +396,7 @@ impl<'a> RenderContext<'a> {
                 } else {
                     // Auto-reallocate cleanly when a config toggle changes buffer size or usage.
                     let replacement = engine_rhi_vulkan::GpuBuffer::new(
-                        self.gpu_scene.device.clone(),
+                        self.gpu_scene.shared.device.clone(),
                         engine_rhi_vulkan::MemoryClass::Compute,
                         name,
                         bytes,
@@ -383,18 +407,19 @@ impl<'a> RenderContext<'a> {
                     entry.last_used_frame = frame_id;
                     let retire_tl = self
                         .gpu_scene
+                        .shared
                         .device
                         .graphics_timeline_value
                         .load(std::sync::atomic::Ordering::Relaxed)
                         + engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT as u64;
-                    self.gpu_scene.deletions.push(retire_tl, old);
+                    self.gpu_scene.shared.deletions.push(retire_tl, old);
                     (&entry.buffer, true)
                 }
             }
             Entry::Vacant(e) => {
                 let inserted = e.insert(CachedComputeBuffer {
                     buffer: engine_rhi_vulkan::GpuBuffer::new(
-                        self.gpu_scene.device.clone(),
+                        self.gpu_scene.shared.device.clone(),
                         engine_rhi_vulkan::MemoryClass::Compute,
                         name,
                         bytes,
@@ -444,8 +469,8 @@ impl<'a> RenderContext<'a> {
     ) -> Result<SecondaryRenderEncoder<'_>> {
         let cmd = self.cmd_pools.acquire_secondary(worker, self.frame_slot)?;
         SecondaryRecorder::begin_dynamic_rendering(
-            &self.gpu_scene.device,
-            &self.gpu_scene.bindless,
+            &self.gpu_scene.shared.device,
+            &self.gpu_scene.shared.bindless,
             cmd,
             color_formats,
             depth_format,
@@ -674,7 +699,7 @@ impl RenderRequests<'_> {
     /// which is unavailable still fails during final demand resolution.
     pub fn surface_queries(&mut self) -> bool {
         self.rays.surface = true;
-        self.scene.device.supports_ray_queries()
+        self.scene.shared.device.supports_ray_queries()
             && self.config.options.rays != crate::SecondaryRays::Screen
     }
     pub fn diffuse_exitance(&mut self) {

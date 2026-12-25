@@ -37,7 +37,7 @@ pub(crate) struct VsmShadowState {
 impl VsmShadowState {
     pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
         let scene = env.gpu_scene;
-        scene.features.get_or_init(|| {
+        scene.shared.features.get_or_init(|| {
             let buf = |name, size, usage| {
                 scene.create_buffer(
                     MemoryClass::Shadow,

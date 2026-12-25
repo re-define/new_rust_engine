@@ -13,7 +13,7 @@ mod textures;
 use anyhow::{Context, Result};
 use engine_assets::{
     AssetRegistry, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags, ShadingModel,
-    load_gltf_scene,
+    foliage::skin_foliage_mesh, load_gltf_scene,
 };
 use engine_core::{AssetId, EntityId, EntityTags as T};
 use engine_mover::MoverComponent;
@@ -28,11 +28,12 @@ use engine_runtime::{
 use engine_uaf::{MotionBank, TraitStack, UafInstance};
 use engine_vfx::VfxWorld;
 use engine_world::{
-    BoneSocketAttachment, DrawDistance, EntitySpawnDesc, LightComponent, Phase, SkinComponent,
+    BoneSocketAttachment, DataLayerEntry, DataLayerState, DrawDistance, EntitySpawnDesc,
+    FastGeoInstance, FastGeoPage, FastGeoTransformMode, LightComponent, Phase, SkinComponent,
 };
-use glam::{DVec3, Mat4, Quat, Vec3};
+use glam::{DVec3, IVec3, Mat4, Quat, Vec3};
 use season::{
-    HangingGarment, InteractiveGrass, MeadowClock, MeadowRunnerBehavior, SeasonController,
+    HangingGarment, MEADOW_GRASS_LAYER, MeadowClock, MeadowRunnerBehavior, SeasonController,
     SeasonControllerDesc, SeasonalMaterials, SeasonalProp,
 };
 use std::{f32::consts::TAU, path::Path, sync::Arc};
@@ -424,7 +425,8 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         flags: MaterialFlags::VERTEX_PALETTE
             | MaterialFlags::DOUBLE_SIDED
             | MaterialFlags::TOP_COAT
-            | MaterialFlags::RVT_SAMPLE_SURFACE,
+            | MaterialFlags::RVT_SAMPLE_SURFACE
+            | MaterialFlags::RVT_SAMPLE_HEIGHT,
         coat_strength: 1.0,
         ..Default::default()
     };
@@ -888,14 +890,18 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         bush_stage1.push(SeasonalProp { entity: e1, base_pos: bpos, base_rot: brot, base_scale: bscale });
     }
 
-    // 11. Dense Painterly Meadow Grass Tufts (interactive trampling in foreground + wildflower clusters!)
-    let grass_mesh = assets.insert_named("meadow/mesh/grass_tuft", assets::build_grass_tuft_mesh());
+    // 11. Dense Painterly Meadow Grass Tufts mounted as a zero-entity GPU `FastGeoPage` Data Layer!
+    //     12-bone botanical GPU wind skinning (`WIND_ANIMATED`) + GPU RVT runner trampling (`RVT_SAMPLE_HEIGHT`)
+    //     replace ~650 per-frame CPU `set_world_transform` calls with O(1) GPU-driven sway & seasonal toggling.
+    let mut grass_raw = assets::build_grass_tuft_mesh();
+    skin_foliage_mesh(&mut grass_raw);
+    let grass_mesh = assets.insert_named("meadow/mesh/grass_tuft", grass_raw);
     let flower_mesh = assets.insert_named("meadow/mesh/wildflower", assets::build_wildflower_cluster_mesh());
     let mut seed = 0x1357_9BDF_u32;
-    let mut interactive_grass = Vec::new();
+    let mut grass_page = FastGeoPage::new(IVec3::ZERO, 0);
     let mut wildflowers = Vec::new();
 
-    for i in 0..760 {
+    for _ in 0..760 {
         // Dense velvety meadow carpet across the foreground & around the Diving Bell (`x: -11..11, z: -10..9`)
         let gx = (det_rand(&mut seed) * 2.0 - 1.0) * 10.5;
         let gz = -8.5 + det_rand(&mut seed) * 17.2;
@@ -922,25 +928,35 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         let sc = 0.85 + det_rand(&mut seed) * 0.55;
         let base_scale = Vec3::new(sc * 1.18, sc, sc * 1.18);
         let base_pos = DVec3::new(gx as f64, gy as f64, gz as f64);
-        let ent = spawn_mesh(
-            builder,
-            &format!("MeadowGrass_{i}"),
-            base_pos,
-            base_rot,
-            base_scale,
-            grass_mesh.id,
-            grass_mat.id,
-            false,
-            1.2,
-        )?;
-        interactive_grass.push(InteractiveGrass {
-            entity: ent,
-            base_pos,
-            base_rot,
-            base_scale,
-            phase: det_rand(&mut seed) * TAU,
+        let _phase = det_rand(&mut seed);
+        grass_page.instances.push(FastGeoInstance {
+            world_position: base_pos,
+            rotation: base_rot,
+            scale: base_scale,
+            mesh: grass_mesh.id,
+            material: grass_mat.id,
+            assembly: AssetId::INVALID,
+            tint: [1.0; 4],
+            tags: T::VISIBLE | T::TRADITIONAL_MESH | T::WIND_ANIMATED,
+            bounds_radius: 1.2,
+            max_draw_distance_m: 260.0,
         });
     }
+    grass_page.compact_clusters(128.0, FastGeoTransformMode::Auto);
+    builder
+        .world()
+        .define_data_layer(MEADOW_GRASS_LAYER, "MeadowGrass");
+    builder.world().add_data_layer_content(
+        MEADOW_GRASS_LAYER,
+        DataLayerEntry {
+            coord: IVec3::ZERO,
+            fast_geo: Some(Arc::new(grass_page)),
+            entities: Vec::new(),
+        },
+    );
+    builder
+        .world()
+        .set_data_layer_state(MEADOW_GRASS_LAYER, DataLayerState::Activated)?;
 
     // Scattered Summer blue & sunshine-yellow wildflowers in the foreground meadow!
     for i in 0..115 {
@@ -974,9 +990,12 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     let pk_pos = DVec3::new(pk_x as f64, terrain_height(pk_x, pk_z) as f64, pk_z as f64);
     let pk_rot = Quat::from_euler(glam::EulerRot::YXZ, 0.45, 0.0, 0.12);
 
-    let sm_e0 = spawn_mesh(builder, "WinterSnowman_Body", sm_pos - DVec3::Y * 45.0, sm_rot, Vec3::splat(0.001), sm_body.id, snow_mat.id, true, 1.5)?;
-    let sm_e1 = spawn_mesh(builder, "WinterSnowman_Scarf", sm_pos - DVec3::Y * 45.0, sm_rot, Vec3::splat(0.001), sm_scarf.id, scarf_mat.id, true, 1.5)?;
-    let pk_e = spawn_mesh(builder, "WinterTraveler_Backpack", pk_pos - DVec3::Y * 45.0, pk_rot, Vec3::splat(0.001), pack_mesh.id, pack_mat.id, true, 1.2)?;
+    let sm_e0 = spawn_mesh(builder, "WinterSnowman_Body", sm_pos, sm_rot, Vec3::ONE, sm_body.id, snow_mat.id, true, 1.5)?;
+    let sm_e1 = spawn_mesh(builder, "WinterSnowman_Scarf", sm_pos, sm_rot, Vec3::ONE, sm_scarf.id, scarf_mat.id, true, 1.5)?;
+    let pk_e = spawn_mesh(builder, "WinterTraveler_Backpack", pk_pos, pk_rot, Vec3::ONE, pack_mesh.id, pack_mat.id, true, 1.2)?;
+    builder.world().set_visible(sm_e0, false);
+    builder.world().set_visible(sm_e1, false);
+    builder.world().set_visible(pk_e, false);
     let winter_props = vec![
         SeasonalProp { entity: sm_e0, base_pos: sm_pos, base_rot: sm_rot, base_scale: Vec3::ONE },
         SeasonalProp { entity: sm_e1, base_pos: sm_pos, base_rot: sm_rot, base_scale: Vec3::ONE },
@@ -1010,7 +1029,6 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         },
         rvt_vol,
         runner_entity: runner_ent,
-        interactive_grass,
         canopy_stages,
         bush_stage0,
         bush_stage1,

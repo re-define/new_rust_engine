@@ -80,15 +80,15 @@ impl RenderSystem for DirectFilter {
         };
         let scene = env.gpu_scene;
         let frame = env.frame_buffers();
-        let t = &scene.targets;
+        let t = &scene.viewport.targets;
         let mut pc = FilterPush {
             camera: frame.camera_buf.device_address,
             vis: t.vis64_buf.device_address,
             current: history.current.address,
             gbuf: bb.gbuffer_slots(rdg),
             stride,
-            noise: scene.lighting_luts.blue_noise,
-            brdf: scene.lighting_luts.brdf,
+            noise: scene.shared.lighting_luts.blue_noise,
+            brdf: scene.shared.lighting_luts.brdf,
             ..FilterPush::zeroed()
         };
         let mut images = vec![
@@ -99,7 +99,7 @@ impl RenderSystem for DirectFilter {
             (rdg.track_buffer(t.vis64_buf.handle), Read),
             (rdg.track_buffer(t.surface_buf.handle), Read),
             (rdg.track_buffer(frame.vis_frame_buf.handle), Read),
-            (rdg.track_buffer(scene.material_table_buf.handle), Read),
+            (rdg.track_buffer(scene.world.material_table_buf.handle), Read),
         ];
         pc.exposure = env.read_exposure(rdg, &mut buffers)?;
         let pipes = crate::pipelines::LightingPipelines::get(env)?;

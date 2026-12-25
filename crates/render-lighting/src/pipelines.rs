@@ -21,7 +21,7 @@ macro_rules! lighting_pipelines {
 
         impl LightingPipelines {
             pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
-                env.gpu_scene.features.get_or_init(|| {
+                env.gpu_scene.shared.features.get_or_init(|| {
                     let rays = env.gpu_scene.supports_ray_queries();
                     let mut programs: Vec<(&'static str, &'static [u8])> = vec![
                         $((stringify!($field), shaders::$sym),)*
@@ -33,7 +33,7 @@ macro_rules! lighting_pipelines {
                     }
                     let handles = env
                         .gpu_scene
-                        .pipeline_registry
+                        .shared.pipeline_registry
                         .compile_compute_batch(env.workers, &programs)?;
                     let mut iter = handles.into_iter();
                     Ok(Self {

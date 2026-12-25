@@ -45,14 +45,14 @@ impl RenderSystem for RelaxAtrousDenoiser {
         let nrm_id = bb.gbuf_normal;
         let out_id = bb.resolved_lighting;
 
-        let w = env.gpu_scene.targets.width;
-        let h = env.gpu_scene.targets.height;
+        let w = env.gpu_scene.viewport.targets.width;
+        let h = env.gpu_scene.viewport.targets.height;
 
         let specular = bb.get_custom::<engine_render_core::SkySpecular>();
         let pc = DenoisePush {
             environment: specular.map_or(0, |b| b.0.address),
             camera_bda: env.frame_buffers().camera_buf.device_address,
-            vis64_bda: env.gpu_scene.targets.vis64_buf.device_address,
+            vis64_bda: env.gpu_scene.viewport.targets.vis64_buf.device_address,
             in_direct_slot: rdg.image_info(dir_id).sampled_slot,
             in_indirect_slot: rdg.image_info(ind_id).sampled_slot,
             gbuf_normal_slot: rdg.image_info(nrm_id).sampled_slot,
@@ -63,7 +63,7 @@ impl RenderSystem for RelaxAtrousDenoiser {
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
         };
 
-        let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
+        let vis64_buf = rdg.track_buffer(env.gpu_scene.viewport.targets.vis64_buf.handle);
         let mut buffers = vec![(vis64_buf, RdgBufferUsage::ComputeStorageRead)];
         if let Some(b) = specular {
             buffers.push((b.0.id, RdgBufferUsage::ComputeStorageRead));

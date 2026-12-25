@@ -421,14 +421,15 @@ impl RenderSystemGraph {
         // Freeze one decision per graph. The RHI may signal failure while
         // the next frame is recording, so systems must not poll separately.
         let mut effective = *frame.config;
-        effective.options.reconstruction = frame.gpu_scene.reconstruction.effective_request();
+        effective.options.reconstruction =
+            frame.gpu_scene.viewport.reconstruction.effective_request();
         let frame = RenderFrame {
             config: &effective,
             ..frame
         };
         let config = frame.config;
-        frame.gpu_scene.targets.visibility_capture(
-            &frame.gpu_scene.device,
+        frame.gpu_scene.viewport.targets.visibility_capture(
+            &frame.gpu_scene.shared.device,
             frame.readback_rgba && config.capture_visibility,
         )?;
         let assets = frame.assets;
@@ -437,9 +438,14 @@ impl RenderSystemGraph {
         let mut rays = crate::config::RayDemand::default();
         let mut lighting = crate::LightingDemand::default();
         let mut demands = crate::DemandSet::default();
-        let completed = frame.gpu_scene.device.completed_graphics_timeline()?;
+        let completed = frame
+            .gpu_scene
+            .shared
+            .device
+            .completed_graphics_timeline()?;
         let current = frame
             .gpu_scene
+            .shared
             .device
             .graphics_timeline_value
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -448,12 +454,12 @@ impl RenderSystemGraph {
         frame
             .gpu_scene
             .ensure_transient_targets(&lifetime_plan, current)?;
-        frame.gpu_scene.targets.gc_compute_buffers(
+        frame.gpu_scene.viewport.targets.gc_compute_buffers(
             snapshot.time.frame_id,
             current,
-            &frame.gpu_scene.deletions,
+            &frame.gpu_scene.shared.deletions,
         );
-        let device = &frame.gpu_scene.device;
+        let device = &frame.gpu_scene.shared.device;
         frame.transfer.reclaim(completed);
         let mut copies = Vec::new();
         let mut image_copies = Vec::new();
@@ -462,7 +468,7 @@ impl RenderSystemGraph {
         gpu.validate_resources(
             device
                 .validation
-                .frame(snapshot.time.frame_id, frame.gpu_scene.bindless.set)
+                .frame(snapshot.time.frame_id, frame.gpu_scene.shared.bindless.set)
                 .map(|f| f as Box<dyn engine_rhi::ResourceAuditFrame>),
         );
         let mut rdg_debug = config.rdg;
@@ -485,7 +491,7 @@ impl RenderSystemGraph {
                 FeedbackReceive => {
                     scene.receive_feedback(slot)?;
                     frame.transfer.stats.feedback_frame_id =
-                        scene.frame_bufs[slot].feedback_frame_id;
+                        scene.slots.frame_bufs[slot].feedback_frame_id;
                 }
                 AssetChanges => scene.poll_asset_changes(assets),
                 GeometryPool => {
@@ -512,15 +518,15 @@ impl RenderSystemGraph {
                         }
                     }
                     rays = config.ray_demand(
-                        engine_rhi::RayTracingBackend::supports_ray_queries(&*scene.device),
+                        engine_rhi::RayTracingBackend::supports_ray_queries(&*scene.shared.device),
                         requested.rays,
                     )?;
                     lighting = requested.lighting;
                     demands = crate::DemandSet::from_set(requested.demands);
                 }
-                GeometryPrefetch => scene.geom_streaming.request_view_pages(
-                    &scene.last_geom_feedback_requests,
-                    &scene.last_geom_page_used_bits,
+                GeometryPrefetch => scene.world.geom_streaming.request_view_pages(
+                    &scene.slots.last_geom_feedback_requests,
+                    &scene.slots.last_geom_page_used_bits,
                     current,
                     config.page_budgets,
                     snapshot.time.frame_id,
@@ -528,10 +534,10 @@ impl RenderSystemGraph {
                 ViewUniforms => scene.write_view(slot, snapshot, config, rays, lighting)?,
                 SceneTransfer => scene.stage_scene_tables(staging, current, &mut copies)?,
                 TextureStreaming => {
-                    let (buffers, images) = scene.vt.tick_svt_feedback_and_uploads(
+                    let (buffers, images) = scene.world.vt.tick_svt_feedback_and_uploads(
                         crate::virtual_texture::TileFeedback {
-                            keys: &scene.last_svt_requests,
-                            serial: scene.frame_bufs[slot].feedback_vt_serial,
+                            keys: &scene.slots.last_svt_requests,
+                            serial: scene.slots.frame_bufs[slot].feedback_vt_serial,
                             frame: snapshot.time.frame_id,
                         },
                         staging,
@@ -541,15 +547,15 @@ impl RenderSystemGraph {
                     )?;
                     copies.extend(buffers);
                     image_copies = images;
-                    let fb = &mut scene.frame_bufs[slot];
-                    scene.rvt.tick_and_upload(
-                        &scene.device,
-                        &scene.bindless,
-                        &scene.deletions,
+                    let fb = &mut scene.slots.frame_bufs[slot];
+                    scene.world.rvt.tick_and_upload(
+                        &scene.shared.device,
+                        &scene.shared.bindless,
+                        &scene.shared.deletions,
                         &snapshot.scene.rvt,
-                        &scene.last_svt_requests,
-                        scene.surfaces.edits,
-                        scene.vt.stats.tiles_uploaded_this_frame,
+                        &scene.slots.last_svt_requests,
+                        scene.world.surfaces.edits,
+                        scene.world.vt.stats.tiles_uploaded_this_frame,
                         snapshot.time.frame_id,
                         staging,
                         current,
@@ -560,7 +566,7 @@ impl RenderSystemGraph {
                     )?;
                 }
                 GeometryStreaming => {
-                    copies.extend(scene.geom_streaming.install_ready_pages(
+                    copies.extend(scene.world.geom_streaming.install_ready_pages(
                         staging,
                         current,
                         completed,
@@ -570,17 +576,17 @@ impl RenderSystemGraph {
                 }
                 StreamingStats => stats::collect(scene, &mut frame.transfer.stats),
                 RayScene => {
-                    scene.rays.reset(rays);
+                    scene.world.rays.reset(rays);
                     enabled = rays.any();
                     if enabled {
                         struct RayCorePipelines {
                             skin: engine_rhi::PipelineHandle,
                             update: crate::ray_scene::RayUpdatePipelines,
                         }
-                        let pipes = scene.features.get_or_init::<RayCorePipelines>(|| {
+                        let pipes = scene.shared.features.get_or_init::<RayCorePipelines>(|| {
                             use engine_rhi::RayTracingBackend;
-                            if scene.device.supports_ray_queries() {
-                                let h = scene.pipeline_registry.compile_compute_batch(
+                            if scene.shared.device.supports_ray_queries() {
+                                let h = scene.shared.pipeline_registry.compile_compute_batch(
                                     frame.workers,
                                     &[
                                         ("ray_skin", crate::shaders::RAY_SKIN_COMP),
@@ -613,33 +619,34 @@ impl RenderSystemGraph {
                             }
                         })?;
                         let scene_origin = scene.scene_origin();
-                        scene.rays.prepare(
-                            &scene.device,
+                        let surfaces = &scene.world.surfaces;
+                        scene.world.rays.prepare(
+                            &scene.shared.device,
                             &mut gpu,
                             snapshot,
                             assets,
                             crate::ray_scene::RayInput {
-                                dir: scene.dag_cache_dir.as_deref(),
+                                dir: scene.shared.dag_cache_dir.as_deref(),
                                 scene_origin,
-                                surface_edits: scene.surfaces.pool_edits,
+                                surface_edits: surfaces.pool_edits,
                                 wind: config.options.ray_wind,
                                 skin: (
                                     pipes.skin,
-                                    scene.frame_bufs[slot].skins_gpu_buf.device_address,
+                                    scene.slots.frame_bufs[slot].skins_gpu_buf.device_address,
                                 ),
                                 update_pipes: pipes.update,
-                                materials: &|key| scene.surfaces.slot(key),
+                                materials: &|key| surfaces.slot(key),
                             },
                         )?;
                     }
-                    frame.transfer.stats.ray_wind = scene.rays.wind_stats;
+                    frame.transfer.stats.ray_wind = scene.world.rays.wind_stats;
                     frame.transfer.stats.fixed_opaque_surfaces =
-                        scene.rays.surface() != 0 && scene.rays.fixed_opaque_surfaces();
+                        scene.world.rays.surface() != 0 && scene.world.rays.fixed_opaque_surfaces();
                 }
                 BindTargets => {
                     frame.cmd_pools.reset_frame_slot(slot)?;
                     targets = Some(RenderBlackboard::register(
-                        &scene.targets,
+                        &scene.viewport.targets,
                         snapshot.time.frame_id,
                         &mut gpu,
                     ));
@@ -678,7 +685,7 @@ impl RenderSystemGraph {
             }
         }
         if let Some(resources) = gpu.resources_mut() {
-            let targets = &frame.gpu_scene.targets;
+            let targets = &frame.gpu_scene.viewport.targets;
             for item in &targets.transient.items {
                 for (&s, &u) in item
                     .mip_sampled_slots
@@ -696,7 +703,7 @@ impl RenderSystemGraph {
                 .inspect_err(|err| resources.record_rejection(err))?;
         }
         {
-            let t = &frame.gpu_scene.targets;
+            let t = &frame.gpu_scene.viewport.targets;
             let (img_hits, img_misses) = t.transient.cache_stats();
             let buf_pool = t.transient_buffers.lock().unwrap();
             let (buf_hits, buf_misses) = buf_pool.cache_stats();
@@ -723,10 +730,10 @@ impl RenderSystemGraph {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             lifetime_plan.topology_hash.hash(&mut h);
-            frame.gpu_scene.targets.width.hash(&mut h);
-            frame.gpu_scene.targets.height.hash(&mut h);
-            frame.gpu_scene.targets.display_width.hash(&mut h);
-            frame.gpu_scene.targets.display_height.hash(&mut h);
+            frame.gpu_scene.viewport.targets.width.hash(&mut h);
+            frame.gpu_scene.viewport.targets.height.hash(&mut h);
+            frame.gpu_scene.viewport.targets.display_width.hash(&mut h);
+            frame.gpu_scene.viewport.targets.display_height.hash(&mut h);
             config.enable_shadows.hash(&mut h);
             config.rdg.enable_async_compute.hash(&mut h);
             (config.options.shadow as u8).hash(&mut h);
@@ -765,8 +772,8 @@ impl RenderSystemGraph {
             parallel_record_compute_batches(
                 &mut packet,
                 &mut report,
-                &frame.gpu_scene.device,
-                &frame.gpu_scene.bindless,
+                &frame.gpu_scene.shared.device,
+                &frame.gpu_scene.shared.bindless,
                 frame.workers,
                 frame.cmd_pools,
                 slot,
@@ -774,12 +781,12 @@ impl RenderSystemGraph {
         }
 
         if frame.has_swapchain {
-            let t = &frame.gpu_scene.targets;
+            let t = &frame.gpu_scene.viewport.targets;
             packet.present_blit_src = Some((t.ldr_image().handle, t.display_extent()));
         }
-        frame.gpu_scene.frame_bufs[slot].feedback_vt_serial =
-            frame.gpu_scene.vt.registration_serial;
-        frame.gpu_scene.frame_bufs[slot].feedback_frame_id = Some(snapshot.time.frame_id);
+        frame.gpu_scene.slots.frame_bufs[slot].feedback_vt_serial =
+            frame.gpu_scene.world.vt.registration_serial;
+        frame.gpu_scene.slots.frame_bufs[slot].feedback_frame_id = Some(snapshot.time.frame_id);
         frame.gpu_scene.record_memory(
             snapshot.time.frame_id,
             config.gpu_memory_budget_bytes,
@@ -892,8 +899,9 @@ fn label_rdg_resources(
     scene: &GpuSceneCache,
     slot: usize,
 ) {
-    let targets = &scene.targets;
-    let frame = &scene.frame_bufs[slot];
+    let targets = &scene.viewport.targets;
+    let world = &scene.world;
+    let frame = &scene.slots.frame_bufs[slot];
     macro_rules! images { ($($name:ident),*) => {$(gpu.name_image(board.$name, stringify!($name));)*} }
     macro_rules! buffers { ($obj:ident,$($name:ident),*) => {$(gpu.name_buffer($obj.$name.handle, stringify!($name));)*} }
     // Transient images already carry their canonical `TransientImageDesc::name` registered by
@@ -914,7 +922,7 @@ fn label_rdg_resources(
         hiz_pyramid_buf
     );
     buffers!(
-        scene,
+        world,
         mesh_table_buf,
         assembly_transforms_buf,
         instances_gpu_buf,

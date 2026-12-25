@@ -19,7 +19,7 @@ use engine_assets::{
     AssetRegistry, MaterialKey, MeshAsset, NaniteAssemblyAsset, cluster_templates::ClusterTemplate,
 };
 use engine_core::{AssetHandle, AssetId};
-use engine_rhi::{BufferHandle, BufferUsage, GeometryInstanceFlags, PipelineHandle};
+use engine_rhi::{BufferHandle, BufferUsage, PipelineHandle};
 use engine_rhi_vulkan::{GpuBuffer, MAX_FRAMES_IN_FLIGHT, VulkanDevice, mega::*};
 use glam::Mat4;
 use skinned::{BindVertex, Pose, SkinPush, SkinnedBatch, instance_parts};
@@ -36,7 +36,6 @@ use crate::RdgQueue;
 #[derive(Default)]
 struct Slot {
     top: Option<RayTopLevel>,
-    bindings: Option<GpuBuffer>,
     skin: Option<SkinnedBatch>,
     wind: wind::Pool,
     wind_scratch: SharedScratchPool,

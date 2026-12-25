@@ -42,41 +42,13 @@ impl GpuSceneCache {
         Ok(Some((mesh, material)))
     }
 
-    /// Rebuild the hierarchical 8×8×8 `SpatialHashSceneIndex` on demand from currently active GPU
-    /// instance bounds (avoiding eager per-frame HashMap mutations when no pass consumes it).
-    pub fn sync_spatial_culling(&mut self) {
-        self.spatial_culling.clear();
-        let dyn_end = (self.active_dyn_span as usize).min(self.instances.previous.len());
-        let st_start = (self.active_static_low as usize).min(self.instances.previous.len());
-        for (slot, inst) in self.instances.previous[..dyn_end].iter().enumerate() {
-            let bs = inst.bounds_sphere;
-            if bs[3] >= 0.0 {
-                self.spatial_culling.upsert(
-                    slot as u32,
-                    glam::Vec3::new(bs[0], bs[1], bs[2]),
-                    bs[3],
-                );
-            }
-        }
-        for (offset, inst) in self.instances.previous[st_start..].iter().enumerate() {
-            let bs = inst.bounds_sphere;
-            if bs[3] >= 0.0 {
-                self.spatial_culling.upsert(
-                    (st_start + offset) as u32,
-                    glam::Vec3::new(bs[0], bs[1], bs[2]),
-                    bs[3],
-                );
-            }
-        }
-    }
-
     #[inline]
     fn touch_mesh_slot(&mut self, mesh_idx: u32) {
         let i = mesh_idx as usize;
-        if i >= self.mesh_slot_touched.len() {
-            self.mesh_slot_touched.resize(i + 1, 0);
+        if i >= self.world.mesh_slot_touched.len() {
+            self.world.mesh_slot_touched.resize(i + 1, 0);
         }
-        self.mesh_slot_touched[i] = self.frame_stamp;
+        self.world.mesh_slot_touched[i] = self.world.frame_stamp;
     }
 
     #[inline]
@@ -86,19 +58,19 @@ impl GpuSceneCache {
         policy: engine_world::ClusterGeometryComponent,
         assets: &AssetRegistry,
     ) -> Result<Option<MeshDrawInfo>> {
-        let epoch = self.sync_epoch;
+        let epoch = self.world.sync_epoch;
         let h = id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ (u64::from(policy.mode != engine_world::GeometryMode::Traditional) << 54)
             ^ (u64::from(policy.allow_voxel_fallback) << 53);
         let idx = (h >> 53) as usize & 2047;
-        let entry = self.mesh_l1[idx];
+        let entry = self.world.mesh_l1[idx];
         if entry.epoch == epoch && entry.id == id && entry.policy == policy {
             return Ok(Some(entry.info));
         }
         let Some(info) = self.ensure_mesh_uploaded(id, policy, assets)? else {
             return Ok(None);
         };
-        self.mesh_l1[idx] = MeshL1Entry {
+        self.world.mesh_l1[idx] = MeshL1Entry {
             epoch,
             id,
             policy,
@@ -112,9 +84,9 @@ impl GpuSceneCache {
         if !base.is_valid() {
             return Ok(0);
         }
-        let epoch = self.sync_epoch;
+        let epoch = self.world.sync_epoch;
         let idx = (base.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize & 1023;
-        let entry = self.mat_l1[idx];
+        let entry = self.world.mat_l1[idx];
         if entry.epoch == epoch && entry.base == base {
             return Ok(entry.slot);
         }
@@ -125,7 +97,7 @@ impl GpuSceneCache {
             },
             assets,
         )?;
-        self.mat_l1[idx] = MatL1Entry { epoch, base, slot };
+        self.world.mat_l1[idx] = MatL1Entry { epoch, base, slot };
         Ok(slot)
     }
 
@@ -135,17 +107,17 @@ impl GpuSceneCache {
         snapshot: &RenderSnapshot,
         assets: &AssetRegistry,
     ) -> Result<()> {
-        self.sync_epoch = self.sync_epoch.wrapping_add(1).max(1);
+        self.world.sync_epoch = self.world.sync_epoch.wrapping_add(1).max(1);
         // Quantizing the origin preserves bit-identical transforms on static pages.
         let cam_wp = snapshot.camera.world_pos;
-        if !self.scene_origin_initialized
-            || (cam_wp - self.scene_origin).abs().max_element() > 1024.0
+        if !self.world.scene_origin_initialized
+            || (cam_wp - self.world.scene_origin).abs().max_element() > 1024.0
         {
-            self.scene_origin = (cam_wp / 1024.0).floor() * 1024.0;
-            self.scene_origin_initialized = true;
-            self.force_full_instance_sync = true;
+            self.world.scene_origin = (cam_wp / 1024.0).floor() * 1024.0;
+            self.world.scene_origin_initialized = true;
+            self.world.force_full_instance_sync = true;
         }
-        let scene_origin = self.scene_origin;
+        let scene_origin = self.world.scene_origin;
         let forward = (snapshot.camera.target - cam_wp)
             .normalize_or_zero()
             .as_vec3();
@@ -247,7 +219,8 @@ impl GpuSceneCache {
                         .max(m.y_axis.length_squared())
                         .max(m.z_axis.length_squared())
                         .sqrt();
-                    self.geom_streaming
+                    self.world
+                        .geom_streaming
                         .hint_view(dag, focal_px * scale / (delta.length() - radius).max(0.25));
                 }
                 dag_inst_cnt += 1;
@@ -255,9 +228,9 @@ impl GpuSceneCache {
             }
             let two_sided = mesh.dag.is_none()
                 && (!mesh.backface_cullable
-                    || self.surfaces.is_double_sided(mat_idx)
+                    || self.world.surfaces.is_double_sided(mat_idx)
                     || item.transform().rotation_scale.determinant() < 0.0);
-            let has_discard = mesh.dag.is_none() && self.surfaces.is_cutout(mat_idx);
+            let has_discard = mesh.dag.is_none() && self.world.surfaces.is_cutout(mat_idx);
             let group = indexed.add(mesh, flags, 1, two_sided, has_discard);
             tri_sum += (mesh.index_count as u64) / 3;
             prepared.push(PreparedMeta {
@@ -286,24 +259,25 @@ impl GpuSceneCache {
         // streaming; CPU `hint_view` runs on newly mounted pages, `prewarm` pages, camera cuts,
         // and periodically every 32 frames to avoid ~15,000 redundant dot/sqrt ops every frame.
         let periodic_hint =
-            self.force_full_instance_sync || snapshot.time.frame_id.is_multiple_of(32);
+            self.world.force_full_instance_sync || snapshot.time.frame_id.is_multiple_of(32);
 
         // Incremental GPU residency tracking for `RepresentationIndex` HLOD warmup gates:
         // mark currently bound HLOD/prewarm pages in `resident_page_scratch`, then diff once
         // against `resident_page_bits` so GT receives only changed IDs instead of 15,000 IDs/frame.
         if snapshot.time.frame_id <= 1 {
-            self.resident_page_bits.clear();
+            self.world.resident_page_bits.clear();
         }
         let mut max_hlod_id = 0usize;
         for page in frame.pages.iter().chain(&frame.prewarm) {
             max_hlod_id = max_hlod_id.max(page.id as usize + 1);
         }
-        if self.resident_page_bits.len() < max_hlod_id {
-            self.resident_page_bits.resize(max_hlod_id, false);
+        if self.world.resident_page_bits.len() < max_hlod_id {
+            self.world.resident_page_bits.resize(max_hlod_id, false);
         }
-        self.resident_page_frame_mark.clear();
-        self.resident_page_frame_mark
-            .resize(self.resident_page_bits.len(), false);
+        self.world.resident_page_frame_mark.clear();
+        self.world
+            .resident_page_frame_mark
+            .resize(self.world.resident_page_bits.len(), false);
 
         // 1. Bind HLOD / representation pages first so `blocks[0..frame.pages.len()]` matches
         //    `frame.overlap` / `frame.boundary` incoming indices 1:1.
@@ -311,12 +285,13 @@ impl GpuSceneCache {
         //    skipping `HashMap` mesh/material resolves and `has_mirrored_rows()` scans.
         for page in &frame.pages {
             let (mesh, material, two_sided, has_discard, resolved) = if let Some((m, mat, ts, hd)) =
-                self.instances
-                    .blocks
-                    .lookup_cached(page, self.mesh_edits, self.surfaces.pool_edits)
-            {
+                self.world.instances.blocks.lookup_cached(
+                    page,
+                    self.world.mesh_edits,
+                    self.world.surfaces.pool_edits,
+                ) {
                 self.touch_mesh_slot(m.mesh_idx);
-                self.surfaces.touch_slot(mat);
+                self.world.surfaces.touch_slot(mat);
                 (m, mat, ts, hd, None)
             } else {
                 let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, assets)? else {
@@ -325,12 +300,12 @@ impl GpuSceneCache {
                 let material = self.resolve_base_material_l1(page.material, assets)?;
                 let two_sided = mesh.dag.is_none()
                     && (!mesh.backface_cullable
-                        || self.surfaces.is_double_sided(material)
+                        || self.world.surfaces.is_double_sided(material)
                         || page.has_mirrored_rows());
-                let has_discard = mesh.dag.is_none() && self.surfaces.is_cutout(material);
+                let has_discard = mesh.dag.is_none() && self.world.surfaces.is_cutout(material);
                 let res = blocks::CachedResolve {
-                    mesh_edits: self.mesh_edits,
-                    surface_edits: self.surfaces.pool_edits,
+                    mesh_edits: self.world.mesh_edits,
+                    surface_edits: self.world.surfaces.pool_edits,
                     mesh,
                     material,
                     two_sided,
@@ -338,14 +313,14 @@ impl GpuSceneCache {
                 };
                 (mesh, material, two_sided, has_discard, Some(res))
             };
-            let was_resident = self.resident_page_bits[page.id as usize];
-            self.resident_page_frame_mark[page.id as usize] = true;
+            let was_resident = self.world.resident_page_bits[page.id as usize];
+            self.world.resident_page_frame_mark[page.id as usize] = true;
             if let Some(dag) = mesh.dag
-                && (!was_resident || periodic_hint)
+                && !was_resident
             {
                 let delta = (page.center - cam_wp).as_vec3();
                 if delta.dot(forward) + page.radius > 0. {
-                    self.geom_streaming.hint_view(
+                    self.world.geom_streaming.hint_view(
                         dag,
                         focal_px * page.max_scale / (delta.length() - page.radius).max(0.25),
                     );
@@ -395,7 +370,7 @@ impl GpuSceneCache {
                 continue;
             };
             let mat_slot = self.resolve_base_material_l1(page.material, assets)?;
-            self.resident_page_frame_mark[page.id as usize] = true;
+            self.world.resident_page_frame_mark[page.id as usize] = true;
             let (screen_px, vt_requested_pixels) = frame
                 .prewarm_sizing
                 .get(idx)
@@ -409,7 +384,7 @@ impl GpuSceneCache {
                     0.0
                 };
                 let warm_ppu = screen_px / (2.0 * page.radius.max(0.5));
-                self.geom_streaming.hint_view(dag, base.max(warm_ppu));
+                self.world.geom_streaming.hint_view(dag, base.max(warm_ppu));
             }
             if mat_slot != 0 && vt_requested_pixels > 0.0 {
                 let s = mat_slot as usize;
@@ -427,10 +402,10 @@ impl GpuSceneCache {
         }
         for mat_slot in prewarm_vt_slots {
             let vt_px = prewarm_vt_px[mat_slot as usize];
-            if let Some(textures) = self.surfaces.textures_for_slot(mat_slot).copied() {
+            if let Some(textures) = self.world.surfaces.textures_for_slot(mat_slot).copied() {
                 for (tex_id, usage) in textures {
                     if tex_id.is_valid() {
-                        self.vt.prefetch_for_pixels(tex_id, usage, vt_px);
+                        self.world.vt.prefetch_for_pixels(tex_id, usage, vt_px);
                     }
                 }
             }
@@ -438,20 +413,21 @@ impl GpuSceneCache {
 
         // Diff HLOD page residency bits against the previous frame so RT transmits only
         // delta `(entered, exited)` IDs instead of cloning 15,000 IDs every frame.
-        self.resident_static_entered.clear();
-        self.resident_static_exited.clear();
+        self.world.resident_static_entered.clear();
+        self.world.resident_static_exited.clear();
         for (id, (prev, &curr)) in self
+            .world
             .resident_page_bits
             .iter_mut()
-            .zip(self.resident_page_frame_mark.iter())
+            .zip(self.world.resident_page_frame_mark.iter())
             .enumerate()
         {
             if *prev != curr {
                 *prev = curr;
                 if curr {
-                    self.resident_static_entered.push(id as u32);
+                    self.world.resident_static_entered.push(id as u32);
                 } else {
-                    self.resident_static_exited.push(id as u32);
+                    self.world.resident_static_exited.push(id as u32);
                 }
             }
         }
@@ -460,12 +436,13 @@ impl GpuSceneCache {
         //    pool (O(1) cached resolve + slot persistence across frames).
         for page in &frame.fast_geo_pages {
             let (mesh, material, two_sided, has_discard, resolved) = if let Some((m, mat, ts, hd)) =
-                self.instances
-                    .blocks
-                    .lookup_cached(page, self.mesh_edits, self.surfaces.pool_edits)
-            {
+                self.world.instances.blocks.lookup_cached(
+                    page,
+                    self.world.mesh_edits,
+                    self.world.surfaces.pool_edits,
+                ) {
                 self.touch_mesh_slot(m.mesh_idx);
-                self.surfaces.touch_slot(mat);
+                self.world.surfaces.touch_slot(mat);
                 (m, mat, ts, hd, None)
             } else {
                 let Some(mesh) = self.resolve_mesh_l1(page.mesh, page.policy, assets)? else {
@@ -474,12 +451,12 @@ impl GpuSceneCache {
                 let material = self.resolve_base_material_l1(page.material, assets)?;
                 let two_sided = mesh.dag.is_none()
                     && (!mesh.backface_cullable
-                        || self.surfaces.is_double_sided(material)
+                        || self.world.surfaces.is_double_sided(material)
                         || page.has_mirrored_rows());
-                let has_discard = mesh.dag.is_none() && self.surfaces.is_cutout(material);
+                let has_discard = mesh.dag.is_none() && self.world.surfaces.is_cutout(material);
                 let res = blocks::CachedResolve {
-                    mesh_edits: self.mesh_edits,
-                    surface_edits: self.surfaces.pool_edits,
+                    mesh_edits: self.world.mesh_edits,
+                    surface_edits: self.world.surfaces.pool_edits,
                     mesh,
                     material,
                     two_sided,
@@ -487,17 +464,6 @@ impl GpuSceneCache {
                 };
                 (mesh, material, two_sided, has_discard, Some(res))
             };
-            if let Some(dag) = mesh.dag
-                && periodic_hint
-            {
-                let delta = (page.center - cam_wp).as_vec3();
-                if delta.dot(forward) + page.radius > 0. {
-                    self.geom_streaming.hint_view(
-                        dag,
-                        focal_px * page.max_scale / (delta.length() - page.radius).max(0.25),
-                    );
-                }
-            }
             let n = page.rows.len() as u32;
             stats.pages += 1;
             stats.rows += n;
@@ -557,17 +523,18 @@ impl GpuSceneCache {
             "frame needs {total} GPU instances, capacity is {}",
             Self::MAX_INSTANCES
         );
-        self.instances.assign(
+        self.world.instances.assign(
             prepared.iter().map(|m| m.item.entity()),
             Self::MAX_INSTANCES,
         )?;
-        indexed.finish(&mut self.draw_batches, &mut self.instances.groups)?;
+        indexed.finish(&mut self.world.draw_batches, &mut self.world.instances.groups)?;
         let uploaded_skin_count = snapshot
             .scene
             .skin_matrices
             .len()
             .min(Self::MAX_SKIN_MATRICES);
-        let cache = &mut self.instances;
+        let force_full = self.world.force_full_instance_sync;
+        let cache = &mut self.world.instances;
         cache.ensure_previous_len(Self::MAX_INSTANCES);
         let dynamic_prev_models = &mut cache.motion;
         let dirty_patches = &mut cache.patches;
@@ -639,53 +606,115 @@ impl GpuSceneCache {
             if meta.dag {
                 cache.dag.add(slot_idx, &inst);
             }
-            if self.force_full_instance_sync || cache.previous[s_usize] != inst {
+            if force_full || cache.previous[s_usize] != inst {
                 cache.previous[s_usize] = inst;
                 patch_tracker.push(dirty_patches, slot_idx, inst);
             }
         }
 
-        blocks::sync(
-            cache,
-            &blocks,
-            scene_origin,
-            self.force_full_instance_sync,
-            &mut stats,
-        );
-        self.static_blocks = stats;
-        let dirty_patches = &cache.patches;
-        let dynamic_prev_models = &cache.motion;
-        self.force_full_instance_sync = false;
+        blocks::sync(cache, &blocks, scene_origin, force_full, &mut stats);
+        self.world.static_blocks = stats;
+        let dirty_patches = &self.world.instances.patches;
+        let dynamic_prev_models = &self.world.instances.motion;
 
-        self.active_instance_count = total as u32;
-        self.active_dyn_span = cache.dyn_high_water as u32;
-        self.active_static_low = cache.blocks.static_low_water() as u32;
-        self.active_dag_instance_count = dag_inst_cnt;
-        self.active_assembly_instance_count = asm_inst_cnt;
-        self.active_skeletal_foliage_count = skeletal_foliage_cnt;
-        self.max_scene_bvh_depth = max_bvh_depth.max(1);
-        self.dirty_patch_count = dirty_patches.len() as u32;
+        // Maintain hierarchical 8×8×8 `SpatialHashSceneIndex` incrementally in O(dirty_patches)
+        // (clearing only on origin rebase / full sync) and feed frustum-culled `.ndag` prefetch.
+        if force_full {
+            self.world.spatial_culling.clear();
+        }
+        for patch in dirty_patches {
+            let bs = patch.inst.bounds_sphere;
+            if bs[3] >= 0.0 {
+                self.world.spatial_culling.upsert(
+                    patch.dst_slot,
+                    glam::Vec3::new(bs[0], bs[1], bs[2]),
+                    bs[3],
+                );
+            } else {
+                self.world.spatial_culling.remove(patch.dst_slot);
+            }
+        }
+        if periodic_hint {
+            let cam_rel_origin = (cam_wp - scene_origin).as_vec3();
+            let vp_scene = snapshot.camera.proj_matrix_unjittered()
+                * snapshot.camera.view_matrix()
+                * glam::Mat4::from_translation(-cam_rel_origin);
+            let visible = self
+                .world
+                .spatial_culling
+                .cull_multi_view(&[CullViewFrustum::from_view_proj(vp_scene, 0)]);
+            for item in visible {
+                let Some(chunk) = self.world.spatial_culling.chunk(item.chunk_id) else {
+                    continue;
+                };
+                for &slot_idx in &chunk.instances {
+                    let Some(inst) = self.world.instances.previous.get(slot_idx as usize) else {
+                        continue;
+                    };
+                    let bs = inst.bounds_sphere;
+                    if bs[3] < 0.0 {
+                        continue;
+                    }
+                    let Some(dag) = self
+                        .world
+                        .mesh_dag_handles
+                        .get(inst.mesh_idx as usize)
+                        .and_then(|o| *o)
+                    else {
+                        continue;
+                    };
+                    let delta = glam::Vec3::new(bs[0], bs[1], bs[2]) - cam_rel_origin;
+                    let sx2 = inst.model_row0[0] * inst.model_row0[0]
+                        + inst.model_row1[0] * inst.model_row1[0]
+                        + inst.model_row2[0] * inst.model_row2[0];
+                    let sy2 = inst.model_row0[1] * inst.model_row0[1]
+                        + inst.model_row1[1] * inst.model_row1[1]
+                        + inst.model_row2[1] * inst.model_row2[1];
+                    let sz2 = inst.model_row0[2] * inst.model_row0[2]
+                        + inst.model_row1[2] * inst.model_row1[2]
+                        + inst.model_row2[2] * inst.model_row2[2];
+                    let scale = sx2.max(sy2).max(sz2).sqrt();
+                    self.world.geom_streaming.hint_view(
+                        dag,
+                        focal_px * scale / (delta.length() - bs[3]).max(0.25),
+                    );
+                }
+            }
+        }
+        self.world.force_full_instance_sync = false;
+
+        self.world.active_instance_count = total as u32;
+        self.world.active_dyn_span = self.world.instances.dyn_high_water as u32;
+        self.world.active_static_low = self.world.instances.blocks.static_low_water() as u32;
+        self.world.active_dag_instance_count = dag_inst_cnt;
+        self.world.active_assembly_instance_count = asm_inst_cnt;
+        self.world.active_skeletal_foliage_count = skeletal_foliage_cnt;
+        self.world.max_scene_bvh_depth = max_bvh_depth.max(1);
+        self.world.dirty_patch_count = dirty_patches.len() as u32;
 
         // Collect traditional indexed RVT writer draws ONLY when the scene has active RVT volumes.
         if !snapshot.scene.rvt.is_empty() {
             let mut writers = Vec::new();
-            let dyn_end = (self.active_dyn_span as usize).min(cache.previous.len());
-            let st_start = (self.active_static_low as usize).min(cache.previous.len());
-            for (slot_idx, inst) in cache.previous[..dyn_end]
+            let dyn_end =
+                (self.world.active_dyn_span as usize).min(self.world.instances.previous.len());
+            let st_start =
+                (self.world.active_static_low as usize).min(self.world.instances.previous.len());
+            for (slot_idx, inst) in self.world.instances.previous[..dyn_end]
                 .iter()
                 .enumerate()
                 .chain(
-                    cache.previous[st_start..]
+                    self.world.instances.previous[st_start..]
                         .iter()
                         .enumerate()
                         .map(|(off, i)| (st_start + off, i)),
                 )
             {
                 let bs = inst.bounds_sphere;
-                if bs[3] < 0.0 || !self.surfaces.is_rvt_writer(inst.material_idx) {
+                if bs[3] < 0.0 || !self.world.surfaces.is_rvt_writer(inst.material_idx) {
                     continue;
                 }
                 if let Some(&(index_buffer, index_type, index_count)) = self
+                    .world
                     .mesh_index_info
                     .get(inst.mesh_idx as usize)
                     .and_then(|o| o.as_ref())
@@ -703,90 +732,106 @@ impl GpuSceneCache {
                     });
                 }
             }
-            self.rvt.set_writers(writers);
-        } else if !self.rvt.writers().is_empty() {
-            self.rvt.set_writers(Vec::new());
+            self.world.rvt.set_writers(writers);
+        } else if !self.world.rvt.writers().is_empty() {
+            self.world.rvt.set_writers(Vec::new());
         }
 
         // Culling atomically increments per-batch instance counts from zero.
-        let init_indirect = &mut cache.indirect;
-        init_indirect.extend(self.draw_batches.iter().map(|b| DrawIndexedIndirectCmd {
-            index_count: b.index_count,
-            instance_count: 0,
-            first_index: 0,
-            vertex_offset: 0,
-            first_instance: 0,
-        }));
+        self.world
+            .instances
+            .indirect
+            .extend(
+                self.world
+                    .draw_batches
+                    .iter()
+                    .map(|b| DrawIndexedIndirectCmd {
+                        index_count: b.index_count,
+                        instance_count: 0,
+                        first_index: 0,
+                        vertex_offset: 0,
+                        first_instance: 0,
+                    }),
+            );
 
         let indexed = self
+            .world
             .draw_batches
             .iter()
             .map(|b| u64::from(b.index_count / 3) * u64::from(b.instance_count))
             .sum::<u64>();
-        self.candidate_triangles = crate::streaming::TriangleCandidates {
+        self.world.candidate_triangles = crate::streaming::TriangleCandidates {
             indexed,
             clustered: tri_sum - indexed,
         };
 
-        let (slots, dag_ver) = cache.dag.finish_with_version();
+        let (slots, dag_ver) = self.world.instances.dag.finish_with_version();
         debug_assert_eq!(slots.len(), dag_inst_cnt as usize);
-        if !slots.is_empty() && self.dag_slot_version[slot] != dag_ver {
-            self.frame_bufs[slot]
+        if !slots.is_empty() && self.slots.dag_slot_version[slot] != dag_ver {
+            self.slots.frame_bufs[slot]
                 .dag_indices_buf
                 .write_mapped(0, bytemuck::cast_slice(slots))?;
-            self.dag_slot_version[slot] = dag_ver;
+            self.slots.dag_slot_version[slot] = dag_ver;
         }
-        if !dirty_patches.is_empty() {
-            let bytes = bytemuck::cast_slice(dirty_patches);
+        if !self.world.instances.patches.is_empty() {
+            let bytes = bytemuck::cast_slice(&self.world.instances.patches);
             let retire_tl = self
+                .shared
                 .device
                 .graphics_timeline_value
                 .load(std::sync::atomic::Ordering::Acquire);
-            self.frame_bufs[slot].ensure_dirty_patches_capacity(
-                &self.device,
-                &self.deletions,
+            self.slots.frame_bufs[slot].ensure_dirty_patches_capacity(
+                &self.shared.device,
+                &self.shared.deletions,
                 retire_tl,
                 slot,
                 bytes.len() as u64,
             )?;
-            self.frame_bufs[slot]
+            self.slots.frame_bufs[slot]
                 .dirty_patches_buf
                 .write_mapped(0, bytes)?;
         }
         if !dynamic_prev_models.is_empty() {
-            self.frame_bufs[slot]
+            self.slots.frame_bufs[slot]
                 .prev_models_buf
                 .write_mapped(0, bytemuck::cast_slice(dynamic_prev_models))?;
         }
+        let init_indirect = &self.world.instances.indirect;
         if !init_indirect.is_empty() {
-            if self.cached_groups != cache.groups {
-                self.cached_groups.clear();
-                self.cached_groups.extend_from_slice(&cache.groups);
-                self.draw_groups_version = self.draw_groups_version.wrapping_add(1).max(1);
+            if self.slots.cached_groups != self.world.instances.groups {
+                self.slots.cached_groups.clear();
+                self.slots
+                    .cached_groups
+                    .extend_from_slice(&self.world.instances.groups);
+                self.slots.draw_groups_version =
+                    self.slots.draw_groups_version.wrapping_add(1).max(1);
             }
-            if self.draw_groups_slot_version[slot] != self.draw_groups_version {
-                self.frame_bufs[slot]
+            if self.slots.draw_groups_slot_version[slot] != self.slots.draw_groups_version {
+                self.slots.frame_bufs[slot]
                     .draw_groups_buf
-                    .write_mapped(0, bytemuck::cast_slice(&self.cached_groups))?;
-                self.draw_groups_slot_version[slot] = self.draw_groups_version;
+                    .write_mapped(0, bytemuck::cast_slice(&self.slots.cached_groups))?;
+                self.slots.draw_groups_slot_version[slot] = self.slots.draw_groups_version;
             }
-            let ind_changed = self.cached_init_indirect.len() != init_indirect.len()
+            let ind_changed = self.slots.cached_init_indirect.len() != init_indirect.len()
                 || self
+                    .slots
                     .cached_init_indirect
                     .iter()
                     .zip(init_indirect.iter())
                     .any(|(a, b)| a.index_count != b.index_count);
             if ind_changed {
-                self.cached_init_indirect.clear();
-                self.cached_init_indirect.extend_from_slice(init_indirect);
-                self.indirect_template_version =
-                    self.indirect_template_version.wrapping_add(1).max(1);
+                self.slots.cached_init_indirect.clear();
+                self.slots
+                    .cached_init_indirect
+                    .extend_from_slice(init_indirect);
+                self.slots.indirect_template_version =
+                    self.slots.indirect_template_version.wrapping_add(1).max(1);
             }
-            if self.indirect_slot_version[slot] != self.indirect_template_version {
-                self.frame_bufs[slot]
+            if self.slots.indirect_slot_version[slot] != self.slots.indirect_template_version {
+                self.slots.frame_bufs[slot]
                     .indirect_template_buf
-                    .write_mapped(0, bytemuck::cast_slice(&self.cached_init_indirect))?;
-                self.indirect_slot_version[slot] = self.indirect_template_version;
+                    .write_mapped(0, bytemuck::cast_slice(&self.slots.cached_init_indirect))?;
+                self.slots.indirect_slot_version[slot] = self.slots.indirect_template_version;
             }
         }
         Ok(())

@@ -38,7 +38,7 @@ pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmCo
     let dispatch_span = s.active_dispatch_span();
     let pc = IndexedShadowPush {
         camera: fb.camera_buf.device_address,
-        instances: s.instances_gpu_buf.device_address,
+        instances: s.world.instances_gpu_buf.device_address,
         frame: fb.vsm_frame_buf.device_address,
         mapping: vsm.mapping_buf.device_address,
         wanted: vsm.wanted_buf.device_address,
@@ -47,11 +47,11 @@ pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmCo
         near_visible: vsm.visible_near_buf.device_address,
         far_visible: vsm.visible_far_buf.device_address,
         draw_groups: fb.draw_groups_buf.device_address,
-        dyn_count: s.active_dyn_span,
-        static_low: s.active_static_low,
+        dyn_count: s.world.active_dyn_span,
+        static_low: s.world.active_static_low,
     };
     let buffers = [
-        (&s.instances_gpu_buf, Read),
+        (&s.world.instances_gpu_buf, Read),
         (&vsm.mapping_buf, Read),
         (&vsm.wanted_buf, Read),
         (&fb.indirect_near_buf, Update),
@@ -115,18 +115,18 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmConte
         buf::VSM_CLUSTER_CANDIDATES,
         GpuSceneCache::MAX_CLUSTERS as u64,
     )?;
-    let levels = BvhPass::Shadow.levels([bvh_a, bvh_b], None, scene.max_scene_bvh_depth)?;
+    let levels = BvhPass::Shadow.levels([bvh_a, bvh_b], None, scene.world.max_scene_bvh_depth)?;
     let args = rdg.track_buffer(fb.cluster_args_buf.handle);
     let common = [
-        (rdg.track_buffer(scene.instances_gpu_buf.handle), Read),
-        (rdg.track_buffer(scene.material_table_buf.handle), Read),
+        (rdg.track_buffer(scene.world.instances_gpu_buf.handle), Read),
+        (rdg.track_buffer(scene.world.material_table_buf.handle), Read),
         (rdg.track_buffer(fb.skins_gpu_buf.handle), Read),
         (rdg.track_buffer(vsm.mapping_buf.handle), Read),
         (args, Update),
     ];
     let mut pc = ShadowWalkPush {
         camera_bda: fb.camera_buf.device_address,
-        instances_bda: scene.instances_gpu_buf.device_address,
+        instances_bda: scene.world.instances_gpu_buf.device_address,
         skin_mats_bda: fb.skins_gpu_buf.device_address,
         frame_bda: fb.vsm_frame_buf.device_address,
         mapping_bda: vsm.mapping_buf.device_address,
@@ -135,7 +135,7 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmConte
         input_bda: fb.dag_indices_buf.device_address,
         output_bda: bvh_a.address,
         ranges_bda: candidates.address,
-        instance_count: scene.active_dag_instance_count,
+        instance_count: scene.world.active_dag_instance_count,
         max_nodes: GpuSceneCache::MAX_BVH_QUEUE as u32,
         max_ranges: GpuSceneCache::MAX_CLUSTERS as u32,
         in_word: 0,
@@ -238,7 +238,7 @@ pub(super) fn resolve(
         (
             rdg.track_buffer(fb.dag_indices_buf.handle),
             fb.dag_indices_buf.device_address,
-            scene.active_dag_instance_count,
+            scene.world.active_dag_instance_count,
         )
     } else {
         let candidates = env.transient_buffer_typed(
@@ -255,7 +255,7 @@ pub(super) fn resolve(
     let limit = env.config.page_budgets.shadow_job_limit;
     let cull = ShadowCullPush {
         camera_bda: fb.camera_buf.device_address,
-        instances_bda: scene.instances_gpu_buf.device_address,
+        instances_bda: scene.world.instances_gpu_buf.device_address,
         skin_mats_bda: fb.skins_gpu_buf.device_address,
         shadow_near_buf_bda: near_clusters.address,
         shadow_far_buf_bda: far_clusters.address,
@@ -293,11 +293,11 @@ pub(super) fn resolve(
     }
     let list_access = if retry { Update } else { Write };
     buffers.extend([
-        (rdg.track_buffer(scene.instances_gpu_buf.handle), Read),
+        (rdg.track_buffer(scene.world.instances_gpu_buf.handle), Read),
         (work_id, Read),
         (rdg.track_buffer(vsm.wanted_buf.handle), Read),
         (rdg.track_buffer(fb.skins_gpu_buf.handle), Read),
-        (rdg.track_buffer(scene.material_table_buf.handle), Read),
+        (rdg.track_buffer(scene.world.material_table_buf.handle), Read),
         (mapping, Read),
         (near_clusters.id, list_access),
         (far_clusters.id, list_access),

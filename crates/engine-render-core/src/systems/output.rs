@@ -2,8 +2,8 @@ use super::RenderFrame;
 use crate::{GpuSystemGraph, RdgQueue, RdgUsage, RenderBlackboard};
 
 pub(super) fn record(frame: &RenderFrame<'_>, bb: &RenderBlackboard, rdg: &mut GpuSystemGraph) {
-    let fb = &frame.gpu_scene.frame_bufs[frame.slot()];
-    let t = &frame.gpu_scene.targets;
+    let fb = &frame.gpu_scene.slots.frame_bufs[frame.slot()];
+    let t = &frame.gpu_scene.viewport.targets;
     let ldr_id = bb.ldr_output;
     let readback_rgba = frame.readback_rgba;
     let has_swapchain = frame.has_swapchain;

@@ -1,13 +1,13 @@
-//! Multi-viewport / multi-camera RDG parameterization (`ViewportId`, `ViewportState`).
+//! Multi-viewport / multi-camera RDG parameterization (`ViewportId`, `RenderViewport`).
 //!
 //! Encapsulates all viewport-scoped GPU targets, temporal histories (`ViewHistory`),
-//! light key histories (`KeyHistory`), and display reconstruction sessions (`Reconstruction`)
-//! so multiple independent cameras (primary view, picture-in-picture, editor panels, portals,
-//! or reflection probes) can execute through the same `RenderSystemGraph` without clobbering
-//! each other's temporal history or transient render targets.
+//! light key histories (`KeyHistory`), viewport-isolated feature state (`FeatureStorage`),
+//! and display reconstruction sessions (`Reconstruction`) so multiple independent cameras
+//! (primary view, picture-in-picture, editor panels, portals, or reflection probes) execute
+//! through the same `RenderSystemGraph` without clobbering each other's history or targets.
 
 use crate::{
-    TransientLifetimePlan,
+    FeatureStorage, TransientLifetimePlan,
     gpu_scene::{FrameRenderTargets, light_history::KeyHistory},
     history::ViewHistory,
     reconstruction::Reconstruction,
@@ -35,28 +35,28 @@ impl ViewportId {
     }
 }
 
-/// Self-contained per-viewport GPU targets and temporal history state.
-pub struct ViewportState {
+/// Self-contained per-viewport GPU targets, temporal histories, reconstruction session,
+/// and viewport-scoped `FeatureStorage` (e.g. per-camera auto-exposure adaptation).
+pub struct RenderViewport {
     pub id: ViewportId,
     pub targets: FrameRenderTargets,
     pub(crate) view_history: ViewHistory,
     pub(crate) key_history: KeyHistory,
     pub reconstruction: Reconstruction,
     pub reset_reconstruction: bool,
+    pub features: FeatureStorage,
 }
 
-impl ViewportState {
-    /// Allocate an independent secondary viewport with its own targets, temporal histories,
-    /// and native reconstruction session at `extent`.
-    pub fn new(
+impl RenderViewport {
+    /// Construct a `RenderViewport` wrapping an already-created `Reconstruction` session
+    /// (used for `ViewportId::PRIMARY` where external providers like DLSS may be attached).
+    pub fn from_reconstruction(
         id: ViewportId,
         device: &Arc<VulkanDevice>,
         bindless: &BindlessHeap,
-        extent: [u32; 2],
+        reconstruction: Reconstruction,
         transient_plan: Option<&TransientLifetimePlan>,
     ) -> Result<Self> {
-        let output = [extent[0].max(16), extent[1].max(16)];
-        let reconstruction = Reconstruction::native(output);
         let targets = FrameRenderTargets::new(
             Arc::clone(device),
             bindless,
@@ -70,11 +70,32 @@ impl ViewportState {
             key_history: KeyHistory::default(),
             reconstruction,
             reset_reconstruction: true,
+            features: FeatureStorage::default(),
         })
     }
 
-    /// Retire all GPU images owned by this viewport onto the deferred deletion queue.
+    /// Allocate an independent secondary viewport with its own targets, temporal histories,
+    /// and native reconstruction session at `extent`.
+    pub fn new(
+        id: ViewportId,
+        device: &Arc<VulkanDevice>,
+        bindless: &BindlessHeap,
+        extent: [u32; 2],
+        transient_plan: Option<&TransientLifetimePlan>,
+    ) -> Result<Self> {
+        let output = [extent[0].max(16), extent[1].max(16)];
+        Self::from_reconstruction(
+            id,
+            device,
+            bindless,
+            Reconstruction::native(output),
+            transient_plan,
+        )
+    }
+
+    /// Retire all GPU images and viewport-scoped feature resources onto the deferred deletion queue.
     pub fn retire(self, retire_timeline: u64, deletions: &DeferredDeletionQueue) {
+        self.features.retire_all(deletions, retire_timeline);
         deletions.push(retire_timeline, self.targets);
     }
 }

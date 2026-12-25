@@ -596,4 +596,48 @@ mod tests {
         assert_eq!(index.stats().total_instances, 79);
         assert_eq!(index.packed_chunk_attributes().len(), 3);
     }
+
+    #[test]
+    fn incremental_dirty_patch_updates_match_full_rebuild() {
+        let mut inc = SpatialHashSceneIndex::default();
+        let mut slots: Vec<[f32; 4]> = (0..128)
+            .map(|i| {
+                let x = (i % 16) as f32 * 5.0;
+                let z = (i / 16) as f32 * 5.0;
+                [x, 2.0, z, 1.5]
+            })
+            .collect();
+        for (s, &bs) in slots.iter().enumerate() {
+            inc.upsert(s as u32, Vec3::new(bs[0], bs[1], bs[2]), bs[3]);
+        }
+        // Apply moves + tombstone removals (`w = -1.0`) incrementally.
+        for s in (0..128).step_by(3) {
+            slots[s] = [0.0, 0.0, 0.0, -1.0];
+            inc.remove(s as u32);
+        }
+        for s in (1..128).step_by(5) {
+            slots[s] = [240.0 + s as f32, 8.0, -120.0, 6.0];
+            let bs = slots[s];
+            inc.upsert(s as u32, Vec3::new(bs[0], bs[1], bs[2]), bs[3]);
+        }
+
+        let mut fresh = SpatialHashSceneIndex::default();
+        for (s, &bs) in slots.iter().enumerate() {
+            if bs[3] >= 0.0 {
+                fresh.upsert(s as u32, Vec3::new(bs[0], bs[1], bs[2]), bs[3]);
+            }
+        }
+
+        assert_eq!(inc.stats().total_instances, fresh.stats().total_instances);
+        let view = CullViewFrustum::from_aabb(Vec3::new(-10.0, -10.0, -10.0), Vec3::new(90.0, 20.0, 90.0), 0);
+        let collect_visible = |idx: &SpatialHashSceneIndex| -> Vec<u32> {
+            let mut ids = Vec::new();
+            for item in idx.cull_multi_view(&[view]) {
+                ids.extend_from_slice(&idx.chunk(item.chunk_id).unwrap().instances);
+            }
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(collect_visible(&inc), collect_visible(&fresh));
+    }
 }

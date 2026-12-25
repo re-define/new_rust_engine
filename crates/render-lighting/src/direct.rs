@@ -59,7 +59,7 @@ struct LightProposals {
 
 impl LightProposals {
     fn allocate(env: &RenderContext, rdg: &mut GpuSystemGraph) -> Result<Self> {
-        let t = &env.gpu_scene.targets;
+        let t = &env.gpu_scene.viewport.targets;
         let stride = env.config.options.direct.sample_stride();
         let cells = u64::from(t.width.div_ceil(stride)) * u64::from(t.height.div_ceil(stride));
         const _: () = assert!(engine_render_core::layout::LIGHT_INDEX_BITS <= 12);
@@ -184,7 +184,7 @@ impl RenderSystem for DirectLighting {
         use RdgBufferUsage::{ComputeStorageRead as Read, ComputeStorageWrite as Write};
         use RdgUsage::{ComputeStorageWrite, ShaderSampledRead};
         let scene = &env.gpu_scene;
-        let t = &scene.targets;
+        let t = &scene.viewport.targets;
         let fb = env.frame_buffers();
         let opts = env.config.options;
         let sampled = opts.direct.sampled();
@@ -201,7 +201,7 @@ impl RenderSystem for DirectLighting {
         ];
         let mut images = vec![];
         let tlas = if matches!(self, Visibility) || (matches!(self, Shade) && !sampled) {
-            scene.rays.local()
+            scene.world.rays.local()
         } else {
             0
         };
@@ -220,7 +220,7 @@ impl RenderSystem for DirectLighting {
         if cutouts == 0 {
             buffers.push((rdg.track_buffer(fb.vis_frame_buf.handle), Read));
             if !matches!(self, Visibility) {
-                buffers.push((rdg.track_buffer(scene.material_table_buf.handle), Read));
+                buffers.push((rdg.track_buffer(scene.world.material_table_buf.handle), Read));
             }
         }
         let mut light_grid_bda = 0;
@@ -256,11 +256,11 @@ impl RenderSystem for DirectLighting {
             cutouts,
             gbuf: bb.gbuffer_slots(rdg),
             ltc: slots(
-                scene.lighting_luts.ltc_matrix,
-                scene.lighting_luts.ltc_amplitude,
+                scene.shared.lighting_luts.ltc_matrix,
+                scene.shared.lighting_luts.ltc_amplitude,
             ),
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
-            noise: scene.lighting_luts.blue_noise,
+            noise: scene.shared.lighting_luts.blue_noise,
             flags: u32::from(env.config.shadows_enabled())
                 | (u32::from(env.config.local_shadows_enabled()) << 1)
                 | (u32::from(screen_first) << 2)
@@ -348,7 +348,7 @@ impl RenderSystem for DirectLighting {
                 pc.shadow_ao = slots(shadow, rdg.image_info(bb.gtao_filtered).sampled_slot);
                 pc.sky_brdf = slots(
                     rdg.image_info(sky_res.prefilter).sampled_slot,
-                    scene.lighting_luts.brdf,
+                    scene.shared.lighting_luts.brdf,
                 );
                 pc.outputs = slots(
                     rdg.image_info(bb.raw_direct).storage_slot,
@@ -413,7 +413,7 @@ impl RenderSystem for FilterLightVisibility {
             .get_custom::<LightProposals>()
             .context("missing MegaLights observations")?;
         let scene = env.gpu_scene;
-        let t = &scene.targets;
+        let t = &scene.viewport.targets;
         let pc = FilterLightVisibilityPush {
             camera: env.frame_buffers().camera_buf.device_address,
             votes: raw.address,

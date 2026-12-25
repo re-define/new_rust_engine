@@ -92,12 +92,20 @@
 
 ---
 
-## 四、P3 级演进方向（跨硬件对称光追、四层 `GpuSceneCache` 拆解与场景示范优化）
+## 四、P3 级演进（✅ 已全部闭环：跨硬件对称光追、四层 `GpuSceneCache` 拆解与场景示范优化）
 
-1. **拆解 65+ 字段 `GpuSceneCache` 上帝对象（`engine-render-core/src/gpu_scene.rs:129-243`）**：按真实生命周期拆为 `RenderDeviceShared`（管线/细分表/光学 LUT）、`GpuWorldScene`（持久实例/流式几何/SVT/RVT/RayScene）、`InFlightSlotPool`（按提交号轮转）与 `RenderViewport`（含视口级隔离 `FeatureStorage`）。
-2. **用 `PersistentRayPool` 统一赋能标准 KHR 光追路径（`ray_scene/khr_blas.rs:321-428`）**：64 B `VkAccelerationStructureInstanceKHR` 在 NV CLAS 与 AMD/Intel 标准 KHR 路径完全同构——复用 GPU 端持久实例池与 `ray_scene_compact` 可消除非 NV 显卡每帧 CPU 全量拼装静态 TLAS 的瓶颈，同时在 `prepare_standard_khr` 中补齐 `NaniteAssembly` 部件展开与动态蒙皮 BLAS Refit。
-3. **打通或精简游离模块（`StateStream` 与 `SpatialHashSceneIndex`）**：将 `engine-world/src/state_stream.rs` 正式接入跨固定步长渲染插值（或清理孤立死代码）；将 `gpu_scene/spatial_culling.rs` 接入 `PatchTracker` 增量脏槽用于 CPU `.ndag` 视锥候选快速筛选，消除 `sync.rs:45` 每帧清空全量重插但零下游消费的空转开销。
-4. **场景层最佳实践清理**：在 `scenes/meadow/src/season.rs:820-861, 902` 中用 `World::set_visible` 替代“平移至地下 `-45 m` + 缩放 `0.001`”伪隐藏，并将 760 株 CPU 逐帧 `set_world_transform` 交互草下沉为读取 RVT/轨迹缓冲的 GPU `FastGeo` 实例；在 `engine-procgen/src/biome.rs:218` 中以 3×3 Halo 邻居采样替代硬编码 `1.0 m` 区块边缘死区走廊。
+### P3-1. ✅ 已修复：拆解 65+ 字段 `GpuSceneCache` 上帝对象
+- **闭环改动**：`GpuSceneCache` 按真实生命周期拆为 `shared: RenderDeviceShared`（设备/bindless/管线注册表/设备共享 `FeatureStorage`/延迟删除/细分表/光学 LUT）、`world: GpuWorldScene`（RayScene/SVT/RVT/`.ndag` 流式/持久表/空间哈希/统计）、`slots: InFlightSlotPool`（帧缓冲环/上传版本/`N-2` 回读）与 `viewport: RenderViewport`（取代旧 `ViewportState`，新增视口隔离 `FeatureStorage`，`ExposureState` 迁入）。视口切换由 5 次逐字段 `mem::swap` 简化为整体 `RenderViewport` 交换；全部 `render-*`、`engine-runtime` 共 218 处字段访问按编译器诊断精确迁移，零兼容层；`module_boundaries.rs` 进一步禁止 `.shared.device` 泄漏到特性包。
+
+### P3-2. ✅ 已修复：`PersistentRayPool` 统一赋能标准 KHR 光追路径
+- **闭环改动**：`prepare_standard_khr` 改为复用 `self.persistent`（`begin_frame` / `emit_dynamic[_animated]` / `sync_static_pages` / `flush_to_gpu` + `RayTopLevel::prepare_from_gpu_buffer` 跨槽 `ALLOW_UPDATE` Refit），静态页不再每帧 CPU 全量拼装；补齐 `NaniteAssemblyAsset` 部件展开；蒙皮动态体经新增 `skin_mesh_positions` CPU 线性蒙皮后由 `ensure_or_refit_dynamic` 原地 Refit，动态 BLAS 自带表面属性缓冲；`KhrBlasPool` 新增 `static_blas_map` 直接喂给持久池。仅旧 KHR 路径使用的 CPU `Instances` 拼装器与 `Slot::bindings` 已删除。
+
+### P3-3. ✅ 已修复：游离模块闭环（`StateStream` 删除 / `SpatialHashSceneIndex` 增量接线）
+- **闭环改动**：全仓零生产调用的 `engine-world/src/state_stream.rs` 删除（展示插值由 `PreviousTransform`/Mover/UAF 承担）；删除每帧清空重插的 `sync_spatial_culling`，改为按 `dirty_patches` $O(\text{脏槽})$ 增量 `upsert/remove`，并用 `cull_multi_view` 驱动 `.ndag` 视锥预取（新增 `mesh_dag_handles` 密集表），常驻 HLOD 页不再周期性全扫描；新增单测验证增量结果与全量重建一致。
+
+### P3-4. ✅ 已修复：场景层最佳实践与 PCG 边缘死区
+- **闭环改动**：新增 `World::set_visible` / `is_visible`；`scene-meadow` 全部季节道具与晾衣改用它，删除“地下 `-45/-40 m` + `0.001` 缩放”伪隐藏；约 650 株草丛从 ECS 实体改为一个 `FastGeoPage`（Data Layer `MeadowGrass`，12 骨 GPU 风场蒙皮），删除 `InteractiveGrass` 与 CPU 逐帧变换循环；踩踏改为 `GpuRvtStamp::grass_trample` + 顶点阶段 `rvtSampleFoliageTrample`；冬季以 `DataLayerState::Loaded` O(1) 卸载草地。`engine-procgen/src/biome.rs` 以逐候选确定性 RNG + 3×3 三级边界分解取代 `1.0 m` 死区，跨缝零 Poisson 违例。
+- **实测（RTX 5070，Release，`--validate-resources`）**：`meadow` 实体 **209**（FastGeo 641 实例），**197.7 FPS**（P2 时 186.9）；`afterlight` **93.0 FPS**（P2 时 85.4）；`afterlight-combat` **145.4 FPS**；三场景 `faults: 0`、`overflow_frames = 0`。
 
 ---
 
@@ -108,4 +116,4 @@
 | **Phase 0 (P0)** ✅ | 构建缓存修复、多视口/并行录制验证闭环、UAF `nlerp` & 重定向接线、持久化/流式/烘焙/VFX 断路修复 | `engine-gpu-abi`, `engine-shader-build`, `engine-render-core`, `engine-rhi-vulkan`, `engine-uaf`, `engine-world`, `engine-vfx`, `engine-baker`, `engine-harness` | 二次增量构建 0 重编 `build.rs`；多视口 & `--validate-resources` `faults: 0`；全套新增单测通过 |
 | **Phase 1 (P1)** ✅ | 显存按需瞬态化、Chase-Lev 本地窃取激活、纯 CPU 无头烘焙解耦、`AgentRoster`/`WaveCost` 统一、物理子步外推与平台跟随 | `engine-gpu-abi`, `engine-render-core`, `render-geometry`, `render-shadow`, `engine-jobs`, `engine-world`, `engine-runtime`, `engine-physics`, `engine-mover`, `engine-harness`, `citadel-studio` | `meadow` live VRAM 直降 **715.18 MiB**（`1726.92 -> 1011.74 MiB`）；VSM 瞬态别名省 `315.38 MiB`；纯 CPU `--bake-dags`/`--cook-cells` 与 `--no-default-features` 零 UI 构建通过；`stolen_jobs > 0`；全场景 `faults: 0` |
 | **Phase 2 (P2)** ✅ | Layer 2→3 零 Vulkan 边界闭合、粒子 64 B + 间接派发瘦身、UAF/`MotionBank`/ECS/资产精细化、Slang 去重与 SPIR-V Push 反射校验 | `engine-rhi`, `engine-rhi-vulkan`, `engine-render-core`, `engine-shader-build`, `engine-vfx`, `render-effects`, `engine-uaf`, `engine-world`, `engine-assets`, `render-geometry`, `render-lighting`, `shaders/*` | `module_boundaries` 源码级零 Vulkan 泄漏扫描通过；粒子池 `13.0 → 4.0 MiB` + 间接派发；UAF/流式热路径零堆分配；全场景真机 `faults: 0` |
-| **Phase 3 (P3)** | `GpuSceneCache` 四层拆解、KHR 光追对等化、`StateStream`/`SpatialHash` 闭环与场景 GPU 实例化 | `engine-render-core`, `engine-world`, `scene-meadow`, `scene-afterlight`, `engine-procgen` | KHR 路径支持 Assembly + 蒙皮 Refit + GPU TLAS 压紧；`meadow` 草地 CPU 更新归零 |
+| **Phase 3 (P3)** ✅ | `GpuSceneCache` 四层拆解、KHR 光追对等化、`StateStream` 删除/`SpatialHash` 增量闭环与场景 GPU 实例化 | `engine-render-core`, `render-*`, `engine-runtime`, `engine-world`, `scene-meadow`, `engine-procgen`, `shaders/*` | KHR 路径支持 Assembly + 蒙皮 Refit + GPU TLAS 压紧；`meadow` 草地 CPU 更新归零（实体 209，197.7 FPS）；三场景真机 `faults: 0` |

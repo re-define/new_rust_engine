@@ -5,41 +5,40 @@ use super::*;
 impl GpuSceneCache {
     /// The render thread already waited for the retired slot's timeline value.
     pub(crate) fn receive_feedback(&mut self, slot: usize) -> Result<()> {
-        self.last_svt_requests.clear();
-        if self.frame_bufs[slot].feedback_frame_id.is_some() {
-            if let Ok(bytes) = self.frame_bufs[slot].feedback_readback_buf.read_mapped()
+        let s = &mut self.slots;
+        s.last_svt_requests.clear();
+        if s.frame_bufs[slot].feedback_frame_id.is_some() {
+            if let Ok(bytes) = s.frame_bufs[slot].feedback_readback_buf.read_mapped()
                 && bytes.len() >= std::mem::size_of::<GpuFeedbackPacket>()
             {
-                self.last_gpu_feedback = *bytemuck::from_bytes::<GpuFeedbackPacket>(
+                s.last_gpu_feedback = *bytemuck::from_bytes::<GpuFeedbackPacket>(
                     &bytes[..std::mem::size_of::<GpuFeedbackPacket>()],
                 );
             }
-            let args_bytes = std::mem::size_of_val(&self.last_cluster_args);
-            if let Ok(cbytes) = self.frame_bufs[slot]
-                .cluster_args_readback_buf
-                .read_mapped()
+            let args_bytes = std::mem::size_of_val(&s.last_cluster_args);
+            if let Ok(cbytes) = s.frame_bufs[slot].cluster_args_readback_buf.read_mapped()
                 && cbytes.len() >= args_bytes
             {
-                self.last_cluster_args
+                s.last_cluster_args
                     .copy_from_slice(bytemuck::cast_slice(&cbytes[..args_bytes]));
             }
-            let fb = &self.frame_bufs[slot];
-            self.svt_feedback_probe_failures = crate::paging::read_feedback(
+            let fb = &s.frame_bufs[slot];
+            s.svt_feedback_probe_failures = crate::paging::read_feedback(
                 fb.svt_feedback_readback_buf.read_mapped()?,
-                &mut self.last_svt_requests,
+                &mut s.last_svt_requests,
             );
-            self.geom_feedback_probe_failures = crate::paging::read_feedback(
+            s.geom_feedback_probe_failures = crate::paging::read_feedback(
                 fb.geom_feedback_readback_buf.read_mapped()?,
-                &mut self.last_geom_feedback_requests,
+                &mut s.last_geom_feedback_requests,
             );
-            self.last_geom_page_used_bits = [0u32; GeometryStreamingSystem::USED_BITS_WORDS];
+            s.last_geom_page_used_bits = [0u32; GeometryStreamingSystem::USED_BITS_WORDS];
             let used_bytes = GeometryStreamingSystem::USED_BITS_WORDS * 4;
-            if let Ok(ubytes) = self.frame_bufs[slot]
+            if let Ok(ubytes) = s.frame_bufs[slot]
                 .geom_page_used_bits_readback_buf
                 .read_mapped()
                 && ubytes.len() >= used_bytes
             {
-                self.last_geom_page_used_bits
+                s.last_geom_page_used_bits
                     .copy_from_slice(bytemuck::cast_slice(&ubytes[..used_bytes]));
             }
         }
@@ -49,17 +48,17 @@ impl GpuSceneCache {
 
     pub(crate) fn write_lights(&mut self, slot: usize, snapshot: &RenderSnapshot) -> Result<()> {
         let count = snapshot.scene.lights.len().min(Self::MAX_LIGHTS);
-        self.active_light_count = count as u32;
-        self.light_load = snapshot.scene.light_load;
+        self.world.active_light_count = count as u32;
+        self.world.light_load = snapshot.scene.light_load;
         if !snapshot.scene.secondary_lights.is_empty() {
-            self.frame_bufs[slot]
+            self.slots.frame_bufs[slot]
                 .world_lights
                 .write_mapped(0, bytemuck::cast_slice(&snapshot.scene.secondary_lights))?;
         }
         if count > 0 {
             // The optional proposal column follows only the live prefix.
             // Keep the shared 64-byte GpuLight stride and secondary ABI.
-            let buf = &mut self.frame_bufs[slot].lights_buf;
+            let buf = &mut self.slots.frame_bufs[slot].lights_buf;
             let lights = bytemuck::cast_slice(&snapshot.scene.lights[..count]);
             buf.write_mapped(0, lights)?;
             buf.write_mapped(
@@ -84,9 +83,9 @@ impl GpuSceneCache {
         if !matrices.is_empty() {
             let n = matrices.len().min(Self::MAX_SKIN_MATRICES);
             let bytes = bytemuck::cast_slice(&matrices[..n]);
-            self.frame_bufs[slot].ensure_skins_capacity(
-                &self.device,
-                &self.deletions,
+            self.slots.frame_bufs[slot].ensure_skins_capacity(
+                &self.shared.device,
+                &self.shared.deletions,
                 cur_tl,
                 slot,
                 bytes.len() as u64,
@@ -97,7 +96,7 @@ impl GpuSceneCache {
             copies.push(StagingCopyCmd {
                 src_buffer: alloc.buffer,
                 src_offset: alloc.offset,
-                dst_buffer: self.frame_bufs[slot].skins_gpu_buf.handle,
+                dst_buffer: self.slots.frame_bufs[slot].skins_gpu_buf.handle,
                 dst_offset: 0,
                 size: alloc.size,
             });

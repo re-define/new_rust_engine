@@ -56,13 +56,28 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
     }
 
     // Systematic RVT Height/Displacement vertex offset (`MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER`)
+    // or GPU foliage trampling flatten (`MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE`, non-writer).
     float4x4 model_rel = instModelRel(inst, cam);
-    if ((mat.extra_slots.w & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
+    uint mflags = mat.extra_slots.w;
+    if ((mflags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
         == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
     {
         float3 abs_wp = mul(model_rel, float4(local_pos, 1.0)).xyz + cam.camera_world_pos.xyz;
         float dh = rvtSampleDisplacementDelta(cam, abs_wp.xz);
         local_pos += local_nrm * dh;
+    } else if ((mflags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE))
+               == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE)
+               && v.uv.y > 0.05)
+    {
+        float3 abs_wp = mul(model_rel, float4(local_pos, 1.0)).xyz + cam.camera_world_pos.xyz;
+        float2 push_xz;
+        float trample = rvtSampleFoliageTrample(cam, abs_wp.xz, push_xz);
+        if (trample > 0.01) {
+            float bend = trample * v.uv.y;
+            local_pos.y *= (1.0 - 0.72 * bend);
+            float3 push_local = mul(transpose((float3x3)model_rel), float3(push_xz.x, 0.0, push_xz.y));
+            local_pos += push_local * (0.28 * bend);
+        }
     }
 
     float4 world4 = mul(model_rel, float4(local_pos, 1.0));

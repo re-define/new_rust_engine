@@ -8,28 +8,28 @@ impl Geometry<'_> {
         let deferred_occ =
             self.transient(buf::VIS_DEFERRED_OCC, GpuSceneCache::MAX_INSTANCES as u64)?;
         let (fb, scene) = (self.fb, self.scene);
-        let (t, lists) = (&scene.targets, phase.lists(fb));
+        let (t, lists) = (&scene.viewport.targets, phase.lists(fb));
         let layout = &t.hiz_layout;
         let dispatch_span = scene.active_dispatch_span();
         let pc = CullPush {
             camera_bda: fb.camera_buf.device_address,
-            instances_bda: scene.instances_gpu_buf.device_address,
+            instances_bda: scene.world.instances_gpu_buf.device_address,
             indirect_main_bda: lists.indirect.device_address,
             draw_groups_bda: fb.draw_groups_buf.device_address,
             visible_main_bda: lists.visible.device_address,
             hiz_bda: t.hiz_pyramid_buf.device_address,
             deferred_occ_bda: deferred_occ.address,
             stats_bda: fb.feedback_buf.device_address,
-            dyn_count: scene.active_dyn_span,
+            dyn_count: scene.world.active_dyn_span,
             hiz_width: layout.mip0_width,
             hiz_height: layout.mip0_height,
             hiz_footer_offset: layout.footer_offset,
             pass_mode: phase.bit(),
-            static_low: scene.active_static_low,
+            static_low: scene.world.active_static_low,
         };
         let buffers = vec![
             (
-                self.gpu.track_buffer(scene.instances_gpu_buf.handle),
+                self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
                 ComputeStorageRead,
             ),
             (
@@ -79,11 +79,11 @@ impl Geometry<'_> {
             GpuSceneCache::MAX_CLUSTERS as u64,
         )?;
         let (fb, scene) = (self.fb, self.scene);
-        let t = &scene.targets;
+        let t = &scene.viewport.targets;
         let layout = &t.hiz_layout;
         let pc = ClusterInstPush {
             camera_bda: fb.camera_buf.device_address,
-            instances_bda: scene.instances_gpu_buf.device_address,
+            instances_bda: scene.world.instances_gpu_buf.device_address,
             skin_mats_bda: fb.skins_gpu_buf.device_address,
             bvh_nodes_0_bda: bvh_a.address,
             out_candidates_bda: candidates.address,
@@ -91,7 +91,7 @@ impl Geometry<'_> {
             dag_indices_bda: fb.dag_indices_buf.device_address,
             deferred_bda: bvh_deferred.address,
             hiz_bda: t.hiz_pyramid_buf.device_address,
-            instance_count: scene.active_dag_instance_count,
+            instance_count: scene.world.active_dag_instance_count,
             max_bvh_nodes: GpuSceneCache::MAX_BVH_QUEUE as u32,
             max_candidates: GpuSceneCache::MAX_CLUSTERS as u32,
             hiz_width: layout.mip0_width,
@@ -100,11 +100,11 @@ impl Geometry<'_> {
         };
         let buffers = vec![
             (
-                self.gpu.track_buffer(scene.instances_gpu_buf.handle),
+                self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
                 ComputeStorageRead,
             ),
             (
-                self.gpu.track_buffer(scene.material_table_buf.handle),
+                self.gpu.track_buffer(scene.world.material_table_buf.handle),
                 ComputeStorageRead,
             ),
             (
@@ -156,14 +156,14 @@ impl Geometry<'_> {
             GpuSceneCache::MAX_CLUSTERS as u64,
         )?;
         let (fb, scene) = (self.fb, self.scene);
-        let t = &scene.targets;
+        let t = &scene.viewport.targets;
         let layout = &t.hiz_layout;
         let pass = phase.choose(BvhPass::Main, BvhPass::Recovery);
         let deferred = phase == Phase::Main;
-        for level in pass.levels([bvh_a, bvh_b], Some(bvh_deferred), scene.max_scene_bvh_depth)? {
+        for level in pass.levels([bvh_a, bvh_b], Some(bvh_deferred), scene.world.max_scene_bvh_depth)? {
             let pc = ClusterBvhPush {
                 camera_bda: fb.camera_buf.device_address,
-                instances_bda: scene.instances_gpu_buf.device_address,
+                instances_bda: scene.world.instances_gpu_buf.device_address,
                 skin_mats_bda: fb.skins_gpu_buf.device_address,
                 in_nodes_bda: level.input.address,
                 out_nodes_bda: level.output.map_or(0, |out| out.address),
@@ -182,7 +182,7 @@ impl Geometry<'_> {
             };
             let mut buffers = vec![
                 (
-                    self.gpu.track_buffer(scene.instances_gpu_buf.handle),
+                    self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
                     ComputeStorageRead,
                 ),
                 (level.input.id, ComputeStorageRead),
@@ -204,7 +204,7 @@ impl Geometry<'_> {
                     ComputeStorageRead,
                 ),
                 (
-                    self.gpu.track_buffer(scene.material_table_buf.handle),
+                    self.gpu.track_buffer(scene.world.material_table_buf.handle),
                     ComputeStorageRead,
                 ),
             ];
@@ -262,11 +262,11 @@ impl Geometry<'_> {
             };
 
         let (fb, scene) = (self.fb, self.scene);
-        let (t, lists) = (&scene.targets, phase.lists(fb));
+        let (t, lists) = (&scene.viewport.targets, phase.lists(fb));
         let layout = &t.hiz_layout;
         let pc = ClusterOccPush {
             camera_bda: fb.camera_buf.device_address,
-            instances_bda: scene.instances_gpu_buf.device_address,
+            instances_bda: scene.world.instances_gpu_buf.device_address,
             skin_mats_bda: fb.skins_gpu_buf.device_address,
             in_candidates_bda: candidates.address,
             out_deferred_bda: cluster_deferred.address,
@@ -277,7 +277,7 @@ impl Geometry<'_> {
             hiz_bda: t.hiz_pyramid_buf.device_address,
             cluster_args_bda: fb.cluster_args_buf.device_address,
             depth_buckets_bda: fb.brick_depth_buckets_buf.device_address,
-            materials_bda: scene.material_table_buf.device_address,
+            materials_bda: scene.world.material_table_buf.device_address,
             hiz_width: layout.mip0_width,
             hiz_height: layout.mip0_height,
             hiz_footer_offset: layout.footer_offset,
@@ -287,7 +287,7 @@ impl Geometry<'_> {
         };
         let mut buffers = vec![
             (
-                self.gpu.track_buffer(scene.instances_gpu_buf.handle),
+                self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
                 ComputeStorageRead,
             ),
             (candidates.id, ComputeStorageRead),
@@ -308,7 +308,7 @@ impl Geometry<'_> {
                 ComputeStorageRead,
             ),
             (
-                self.gpu.track_buffer(scene.material_table_buf.handle),
+                self.gpu.track_buffer(scene.world.material_table_buf.handle),
                 ComputeStorageRead,
             ),
             (

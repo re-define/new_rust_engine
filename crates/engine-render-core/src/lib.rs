@@ -46,9 +46,9 @@ pub use engine_rhi_vulkan::{GpuBuffer, GpuImage, MemoryClass, MemoryLocation};
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};
 pub use gpu_scene::{
     AllocatedTransient, CullViewFrustum, CullWorkItem, FrameRenderTargets, GpuMeshBuffers,
-    GpuSceneCache, HiZLayout, InstanceChunk, MemoryPressure, PackedChunkAttributes,
-    RenderMemoryStats, SpatialCellCoord, SpatialCullingStats, SpatialHashSceneIndex,
-    TransientBufferPool, TransientTargetPool,
+    GpuSceneCache, GpuWorldScene, HiZLayout, InFlightSlotPool, InstanceChunk, MemoryPressure,
+    PackedChunkAttributes, RenderDeviceShared, RenderMemoryStats, SpatialCellCoord,
+    SpatialCullingStats, SpatialHashSceneIndex, TransientBufferPool, TransientTargetPool,
 };
 pub use layout::cluster_args;
 pub use paging::PageBudgets;
@@ -83,7 +83,7 @@ pub use snapshot::{
 pub use streaming::{DagTraversalStats, GpuStreamStats, GpuTransferStaging, StaticBlockStats};
 pub use systems::{RenderFrame, RenderSystemGraph};
 pub use tessellation::{GpuTessellationTable, TessellationTableData};
-pub use viewport::{ViewportId, ViewportState};
+pub use viewport::{RenderViewport, ViewportId};
 pub use virtual_texture::{
     GpuRvtStamp, GpuRvtVolume, GpuRvtVolumeTable, GpuVtDescriptor, RuntimeTileProducer,
     RuntimeTileRequest, RuntimeVirtualTexture, RvtBakeJob, RvtConfig, RvtDirtyRect, RvtFramePacket,

@@ -49,27 +49,27 @@ impl GpuSceneCache {
     ) -> Result<()> {
         let before_ring = copies.len();
         stage_table(
-            &mut self.pending_mat_uploads,
-            self.material_table_buf.handle,
+            &mut self.world.pending_mat_uploads,
+            self.world.material_table_buf.handle,
             staging,
             copies,
         )?;
         stage_table(
-            &mut self.pending_mesh_uploads,
-            self.mesh_table_buf.handle,
+            &mut self.world.pending_mesh_uploads,
+            self.world.mesh_table_buf.handle,
             staging,
             copies,
         )?;
         stage_table(
-            &mut self.pending_assembly_uploads,
-            self.assembly_transforms_buf.handle,
+            &mut self.world.pending_assembly_uploads,
+            self.world.assembly_transforms_buf.handle,
             staging,
             copies,
         )?;
         let mut ring_used = copies.len() != before_ring;
         // Drain non-blocking mesh vertex/index/skin uploads through the staging ring
         // (or a timeline-retired one-shot upload buffer if a mesh exceeds free ring space).
-        for (dst_buffer, bytes) in self.pending_mesh_data.drain(..) {
+        for (dst_buffer, bytes) in self.world.pending_mesh_data.drain(..) {
             if bytes.is_empty() {
                 continue;
             }
@@ -84,7 +84,7 @@ impl GpuSceneCache {
                 });
             } else {
                 let mut overflow = GpuBuffer::new(
-                    Arc::clone(&self.device),
+                    Arc::clone(&self.shared.device),
                     MemoryClass::Upload,
                     "MeshStageOverflow",
                     bytes.len() as u64,
@@ -99,7 +99,7 @@ impl GpuSceneCache {
                     dst_offset: 0,
                     size: bytes.len() as u64,
                 });
-                self.deletions.push(cur_tl, overflow);
+                self.shared.deletions.push(cur_tl, overflow);
             }
         }
         if ring_used {

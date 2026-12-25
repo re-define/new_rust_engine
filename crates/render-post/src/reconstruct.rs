@@ -35,7 +35,7 @@ struct Inputs {
 }
 
 pub(super) fn external_or_scaled(env: &RenderContext) -> bool {
-    let r = &env.gpu_scene.reconstruction;
+    let r = &env.gpu_scene.viewport.reconstruction;
     env.config.options.reconstruction.mode != ReconstructionMode::Native || r.input != r.output
 }
 
@@ -57,7 +57,7 @@ impl RenderSystem for ReconstructionGuides {
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let gpu = env.gpu_scene;
-        let t = &gpu.targets;
+        let t = &gpu.viewport.targets;
         let (depth, motion, rays) = t
             .guides
             .as_ref()
@@ -80,7 +80,7 @@ impl RenderSystem for ReconstructionGuides {
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
             normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
-            brdf: gpu.lighting_luts.brdf,
+            brdf: gpu.shared.lighting_luts.brdf,
             depth_out: rdg.image_info(depth).storage_slot,
             motion_out: rdg.image_info(motion).storage_slot,
             rays: [u32::MAX; 6],
@@ -97,7 +97,7 @@ impl RenderSystem for ReconstructionGuides {
                 Buffer::ComputeStorageRead,
             ));
             buffers.push((
-                rdg.track_buffer(gpu.material_table_buf.handle),
+                rdg.track_buffer(gpu.world.material_table_buf.handle),
                 Buffer::ComputeStorageRead,
             ));
             if let Some(signal) = bb.get_custom::<engine_render_core::DiffuseSignal>() {
@@ -145,7 +145,7 @@ pub(super) fn resolve(
     let gpu = env.gpu_scene;
     let input = &env.snapshot;
     let camera = &input.camera;
-    let resolve = &gpu.reconstruction;
+    let resolve = &gpu.viewport.reconstruction;
     let mut images = vec![
         (bb.hdr_color, Access::ShaderSampledRead),
         (bb.taa_history_next, Access::ExternalWrite),
@@ -205,7 +205,7 @@ pub(super) fn resolve(
         } else {
             1000. / 60.
         },
-        reset: gpu.reset_reconstruction,
+        reset: gpu.viewport.reset_reconstruction,
     };
     let (name, command) = resolve.dispatch(
         frame,

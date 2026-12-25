@@ -158,8 +158,8 @@ impl Geometry<'_> {
         let scene = self.scene;
         let pc = ScatterPush {
             patches_bda: self.fb.dirty_patches_buf.device_address,
-            instances_bda: scene.instances_gpu_buf.device_address,
-            patch_count: scene.dirty_patch_count,
+            instances_bda: scene.world.instances_gpu_buf.device_address,
+            patch_count: scene.world.dirty_patch_count,
             max_instances: GpuSceneCache::MAX_INSTANCES as u32,
         };
         self.emit(
@@ -169,16 +169,16 @@ impl Geometry<'_> {
             Direct([pc.patch_count.div_ceil(64), 1, 1]),
             [
                 (&self.fb.dirty_patches_buf, ComputeStorageRead),
-                (&scene.instances_gpu_buf, ComputeStorageWrite),
+                (&scene.world.instances_gpu_buf, ComputeStorageWrite),
             ],
         );
-        let id = self.gpu.track_buffer(scene.instances_gpu_buf.handle);
+        let id = self.gpu.track_buffer(scene.world.instances_gpu_buf.handle);
         self.gpu.mark_external_buffer_output(id);
     }
     fn clear(&mut self) {
         let fb = self.fb;
         for (name, buffer) in [
-            ("ClearVisBuffer64", &self.scene.targets.vis64_buf),
+            ("ClearVisBuffer64", &self.scene.viewport.targets.vis64_buf),
             ("ClearBrickDepthBucketsBuf", &fb.brick_depth_buckets_buf),
             ("ClearGpuFeedbackBuf", &fb.feedback_buf),
             ("ClearClusterArgsBuf", &fb.cluster_args_buf),
@@ -190,8 +190,8 @@ impl Geometry<'_> {
         }
         // Reset the 4 `GpuOnly` indirect draw argument buffers directly on GPU from the
         // cached template (zero per-frame CPU `write_mapped` and fast GDDR7 atomics!).
-        if !self.scene.draw_batches.is_empty() {
-            let byte_len = (self.scene.draw_batches.len()
+        if !self.scene.world.draw_batches.is_empty() {
+            let byte_len = (self.scene.world.draw_batches.len()
                 * std::mem::size_of::<engine_render_core::gpu_scene::DrawIndexedIndirectCmd>())
                 as u64;
             let tmpl = self.gpu.track_buffer(fb.indirect_template_buf.handle);

@@ -35,7 +35,7 @@ impl RenderSystem for LightGrid {
         let fb = env.frame_buffers();
         let grid = rdg.track_buffer(fb.light_grid_buf.handle);
         let pipeline = crate::pipelines::LightingPipelines::get(env)?.light_grid_cull;
-        let two_level = env.gpu_scene.active_light_count > 128;
+        let two_level = env.gpu_scene.world.active_light_count > 128;
         let pc = LightGridPush {
             camera_bda: fb.camera_buf.device_address,
             light_grid_bda: fb.light_grid_buf.device_address,

@@ -44,8 +44,8 @@ pub(crate) struct GeometryPipelines {
 
 impl GeometryPipelines {
     pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
-        env.gpu_scene.features.get_or_init(|| {
-            let reg = &env.gpu_scene.pipeline_registry;
+        env.gpu_scene.shared.features.get_or_init(|| {
+            let reg = &env.gpu_scene.shared.pipeline_registry;
             let h = reg.compile_compute_batch(
                 env.workers,
                 &[

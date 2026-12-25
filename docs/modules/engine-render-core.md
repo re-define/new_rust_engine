@@ -12,8 +12,8 @@
 
 1. **去中心化特性编排框架（`RenderSystemGraph` / `RenderContext` / `RenderBlackboard` / `PipelineRegistry` / `FeatureStorage`）**：基于 80+ 个强类型 `prod::*` 令牌对高层 `RenderSystem` 做拓扑排序，支持开放式 `RenderDemand` 跨特性资源协商、LPT 负载均衡并行管线编译、按特性隔离的 `TypeId` 持久资源仓以及编译后并行 Secondary Compute 录制。
 2. **零拷贝列式快照与静态 HLOD/`FastGeo` 交接（`snapshot` & `static_scene`）**：从 `World` 提取 `FrameColumn<T>` 不可变 `RenderSnapshot`，统一调度 `Instancing / MergedMesh / SimplifiedMesh` 三类 HLOD 页与零实体 `FastGeoPage`，并提供 `0.15 s` 可逆互补覆盖度平滑过渡（`Handoffs`）。
-3. **1024m 量化 LWC 与双端持久 `GpuSceneCache`**：在 `131,072` 容量的持久 GPU 实例表中，动态实体从 `0` 向上按 128 B `GpuInstancePatch` 脏槽增量修补，静态/FastGeo 页从 `131,072` 向下常驻分配（视野未变页跨帧 **0 字节上传**）。
-4. **混合硬件光线追踪场景（`RayScene`）**：在支持 `VK_NV_cluster_acceleration_structure` 的硬件上维护 GPU 常驻 64 B `RayInstance` 池，通过 `ray_scene_{clear,patch,compact}` 三个 Compute Pass 在 GPU 端直接压紧生成活跃 TLAS 实例流；在非 NV 硬件上自动回退至标准 `VK_KHR_acceleration_structure`（含时间预算 `FarFieldTlas`）。
+3. **1024m 量化 LWC 与四层生命周期 `GpuSceneCache`（P3）**：`GpuSceneCache` 由 4 个按生命周期对齐的子结构组成——`shared: RenderDeviceShared`（设备级：`device`、`bindless`、`pipeline_registry`、设备共享 `features`、`deletions`、细分表、光学 LUT、`.ndag` 缓存目录）、`world: GpuWorldScene`（世界级：`RayScene`、SVT、RVT、`.ndag` 流式、网格/装配/实例/材质持久表、`SpatialHashSceneIndex` 与全部统计）、`slots: InFlightSlotPool`（`MAX_FRAMES_IN_FLIGHT` 帧缓冲环、逐槽上传版本与 `N-2` 回读反馈）、`viewport: RenderViewport`（目标、历史、重建会话与视口隔离 `features`，次视口存于 `secondary_viewports` 并 O(1) 整体交换）。在 `131,072` 容量的持久 GPU 实例表中，动态实体从 `0` 向上按 128 B `GpuInstancePatch` 脏槽增量修补，静态/FastGeo 页从 `131,072` 向下常驻分配（视野未变页跨帧 **0 字节上传**）。
+4. **混合硬件光线追踪场景（`RayScene`）**：NV CLAS 与标准 `VK_KHR_acceleration_structure` 两条路径**共享同一个 GPU 常驻 64 B `RayInstance` 池 `PersistentRayPool`**，通过 `ray_scene_{clear,patch,compact}` 三个 Compute Pass 在 GPU 端压紧活跃 TLAS 实例流，并支持跨槽 `ALLOW_UPDATE` TLAS Refit。P3 起 KHR 路径补齐 `NaniteAssemblyAsset` 部件展开（部件变换、材质、色调与父骨骼挂接）、CPU 线性蒙皮 + `ALLOW_UPDATE` 动态 BLAS 原地 Refit（每个动态 BLAS 自带表面属性缓冲以支持命中重建），并保留时间预算 `FarFieldTlas`。
 5. **虚拟几何（`.ndag` v12）与双虚拟纹理系统（SVT + RVT）**：驱动超前 20% 屏幕误差预取与同批次原子 `FixupChunk` 水密页安装，以及 SVT 8 步跨 Mip 时间淡入与 RVT 3 层地形图集 8 帧脏页原地旋转更新。
 6. **UE6 无裂缝细分查表器（`TessellationTable`）与光学 LUT 烘焙**：生成 $560 + 120$ 套镜像对称边界吸附重网格化细分表、`128×128×64` 模拟退火时空蓝噪声（STBN）、Karis Split-Sum BRDF/Heitz LTC 表与 ISO 12232 EV100 物理曝光模型。
 
@@ -31,14 +31,14 @@ crates/engine-render-core/
     ├── context.rs               # RenderSystem 三阶段契约、RenderRequests、不透明 SecondaryRenderEncoder 与 RenderContext
     ├── pipeline_registry.rs     # PipelineRegistry (RhiPipelineBuilder + WorkerPool LPT 并行编译 + .vkcache) 与 FeatureStorage
     ├── systems.rs & systems/    # RenderSystemGraph 拓扑执行、显式 frame_slot、瞬态池 Pass 级反馈与零 downcast 资源审计
-    ├── config.rs & viewport.rs  # RenderConfig、多视口 ViewportState 与基于 NativeDeviceHandle 的零 Vulkan ReconstructionProvider
+    ├── config.rs & viewport.rs  # RenderConfig、多视口 RenderViewport (含视口隔离 FeatureStorage) 与基于 NativeDeviceHandle 的零 Vulkan ReconstructionProvider
     ├── exposure.rs              # ISO 12232 EV100 物理相机曝光与预曝光增益计算
     ├── lighting_luts/           # STBN 8-帧分层模拟退火蓝噪声、Karis Split-Sum BRDF 与 Heitz 逆 LTC 表
     ├── tessellation.rs          # 560+120 规范三角形非等边欧氏嵌入重网格化与 snap_at_edges 无裂缝查表器
     ├── snapshot/                # RenderSnapshot 列式提取器 (几何、骨骼、光源、大气、VSM、RVT、VFX)
     ├── static_scene/            # StaticPage (含 FAST_GEO_PAGE_BIT)、三类 HLOD 归档与 0.15s 可逆 Handoffs
-    ├── gpu_scene/               # 双端 131,072 持久实例池、8x8x8 多分辨率空间哈希、帧缓冲与瞬态堆池
-    ├── ray_scene/               # PersistentRayPool GPU 压紧 NV CLAS 路径、风场/蒙皮变形 CLAS 与 KHR BLAS 回退
+    ├── gpu_scene.rs & gpu_scene/ # 四层 GpuSceneCache、双端 131,072 持久实例池、增量 8x8x8 多分辨率空间哈希、帧缓冲与瞬态堆池
+    ├── ray_scene/               # 共享 PersistentRayPool GPU 压紧 (NV CLAS + KHR)、风场/蒙皮变形 CLAS 与 KHR 静态/动态 BLAS 池
     ├── geometry_streaming/      # .ndag v12 投射误差前瞻预取、异步解码与原子 FixupChunk 水密割集更新
     └── virtual_texture/         # SVT 8 步时间渐进页表编码 + RVT 3 层地形虚拟纹理 8 帧脏页旋转与图章管理
 ```
@@ -66,6 +66,7 @@ crates/engine-render-core/
 
 ### 4.2 `.ndag` 前瞻预取、原子水密割集安装与 `QualityScale` 迟滞
 - `ViewHints` 自底向上沿 `page_dependencies` 传播子页最大投射像素误差，以超前 GPU 裁剪阈值（`0.375 px`）20% 的门限 $E_{\text{prefetch}} = 0.375 / 1.2 = 0.3125\text{ px}$ 提前触发异步 I/O。
+- **增量空间哈希视锥预取（P3）**：`sync_instances` 在 `blocks::sync` 产出 `dirty_patches` 后，按 $O(\text{脏槽数})$ 增量维护 `world.spatial_culling`（包围球 $w \ge 0$ 时 `upsert`，墓碑 $w < 0$ 时 `remove`；仅在原点重锚/全量同步时清空）。每 32 帧或相机跳切时，用场景原点空间视锥 $\mathbf{VP}_{\text{scene}} = \mathbf{P}\,\mathbf{V}\,\mathbf{T}(-\Delta\mathbf{O})$ 调用 `cull_multi_view` 只遍历可见块，对可见槽位经 `mesh_dag_handles[mesh_idx]` 查到 `.ndag` 句柄并发出 `hint_view(dag, f \cdot s / \max(d - r, 0.25))`；常驻静态 HLOD 页只在首次驻留时提示，不再每 32 帧扫描全部 1.5 万页。
 - `PageWrites::update_cut` 在同一帧同一 Staging 批次内原子执行：**物理页几何 DMA 写入 + `GpuPagedClusterGroup.resident_page_cluster` 更新 + 父集群 `MESHLET_FLAG_STREAMING_LEAF` 位翻转**。
 - 当流式池压力超载时按四分之一倍频程平滑提升误差容忍倍率 $\text{quality\_scale} = 2^{\text{step}/4} \in [1.0, 8.0]$，仅在连续 30 帧压力 $< 0.70$ 后才降档防止呼吸抖动。
 

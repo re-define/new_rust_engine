@@ -61,7 +61,7 @@ impl RenderSystem for IrradianceField {
     }
 
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.config.options.indirect == IndirectMode::Irradiance && env.gpu_scene.rays.surface() != 0
+        env.config.options.indirect == IndirectMode::Irradiance && env.gpu_scene.world.rays.surface() != 0
     }
 
     fn record(
@@ -82,14 +82,14 @@ impl RenderSystem for IrradianceField {
             return Ok(());
         }
         let scene = &env.gpu_scene;
-        let t = &scene.targets;
+        let t = &scene.viewport.targets;
         let pipes = crate::pipelines::LightingPipelines::get(env)?;
         let f = env.frame_buffers();
         let mut pc = FieldPush {
             camera: f.camera_buf.device_address,
             vis: t.vis64_buf.device_address,
             data: atlas.data.address,
-            noise: scene.lighting_luts.blue_noise,
+            noise: scene.shared.lighting_luts.blue_noise,
             gbuf: bb.gbuffer_slots(rdg),
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
             ..FieldPush::zeroed()
@@ -103,7 +103,7 @@ impl RenderSystem for IrradianceField {
             (atlas.data.id, Read),
             (rdg.track_buffer(t.vis64_buf.handle), Read),
             (rdg.track_buffer(t.surface_buf.handle), Read),
-            (rdg.track_buffer(scene.material_table_buf.handle), Read),
+            (rdg.track_buffer(scene.world.material_table_buf.handle), Read),
         ];
         let (name, kernel, w, h) = if matches!(self, Self::Interpolate) {
             let w = t.width.div_ceil(FIELD_GATHER_STRIDE);

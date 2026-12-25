@@ -148,72 +148,121 @@ pub struct DrawBatch {
     pub has_discard: bool,
 }
 
-/// Central Render Thread GPU Cache holding uploaded meshes, decoupled `VirtualTextureSystem`,
-/// pipelines, render targets, and per-frame prepared `DrawBatch`es.
-pub struct GpuSceneCache {
-    pub rays: crate::ray_scene::RayScene,
+/// Device-lifetime shared GPU infrastructure (`gpu_scene.shared`).
+/// Owned once per Vulkan device and shared across all worlds, viewports, and in-flight slots.
+pub struct RenderDeviceShared {
     pub device: Arc<VulkanDevice>,
     pub bindless: Arc<BindlessHeap>,
     pub pipeline_registry: crate::PipelineRegistry,
+    /// Device-shared compiled feature pipelines and stateless shared GPU LUTs (e.g. `SkyState`).
     pub features: crate::FeatureStorage,
-    pub targets: FrameRenderTargets,
-    pub reconstruction: crate::reconstruction::Reconstruction,
-    meshes: HashMap<(AssetId, bool, bool), GpuMeshBuffers>,
-    /// Persistent `GpuOnly` Mesh Table (`GpuMeshTableEntry[MAX_MESHES]`) replacing 3×8B BDAs per instance!
-    pub mesh_table_buf: GpuBuffer,
-    free_mesh_indices: Vec<u32>,
     pub(crate) deletions: Arc<DeferredDeletionQueue>,
     memory: memory::MemoryMonitor,
+    /// Persistent UE6-modeled crack-free Nanite Tessellation lookup tables (560 regular + 120 immediate patterns).
+    pub tess_table: crate::GpuTessellationTable,
+    pub lighting_luts: LightingLuts,
+    /// Optional offline `.ndag` disk cache directory (zero runtime re-baking when populated!).
+    pub dag_cache_dir: Option<PathBuf>,
+}
+
+/// World-lifetime persistent GPU scene pools & streaming caches (`gpu_scene.world`).
+/// Shared across all viewports rendering the same world (primary, PiP, reflection, editor).
+pub struct GpuWorldScene {
+    pub rays: crate::ray_scene::RayScene,
+    /// Decoupled Virtual Texture & Physical Cache Subsystem (opaque `VirtualTextureId` -> `GpuVtDescriptor[]`)!
+    pub vt: VirtualTextureSystem,
+    /// Systematic UE6-modeled Runtime Virtual Texture GPU runtime (lazy-allocated only when volumes exist).
+    pub rvt: crate::virtual_texture::RvtGpuRuntime,
+    /// Real P2 Cluster-Page-Level On-Demand Virtual Geometry Streaming Engine (`64 KiB` Root + `128 KiB` Streaming)!
+    pub geom_streaming: GeometryStreamingSystem,
+    /// Persistent `GpuOnly` Mesh Table (`GpuMeshTableEntry[MAX_MESHES]`) replacing 3×8B BDAs per instance!
+    pub mesh_table_buf: GpuBuffer,
+    /// Persistent `GpuOnly` `AssemblyTransforms` SSBO (`GpuAssemblyPart[MAX_ASSEMBLY_PARTS]`, 80B each)
+    /// for 100% zero-flattening GPU-native Nanite Assemblies!
+    pub assembly_transforms_buf: GpuBuffer,
+    /// Persistent `GpuOnly` GPUScene Instance Buffer (`GpuDrawInstance[MAX_INSTANCES]`, 112B each) updated via dirty-scatter!
+    pub instances_gpu_buf: GpuBuffer,
+    /// Persistent Dirty-Tracked `GpuOnly` Material Table (`GpuMaterial[MAX_MATERIALS]`, zero per-frame rewrite!)
+    pub material_table_buf: GpuBuffer,
+    pub(crate) surfaces: surfaces::SurfacePool,
+    programs: programs::Programs,
+    instances: instances::Instances,
+    /// Hierarchical 8×8×8 spatial hash index incrementally synced from `dirty_patches`.
+    pub spatial_culling: SpatialHashSceneIndex,
+    pub draw_batches: Vec<DrawBatch>,
+    pub active_instance_count: u32,
+    /// Upper bound of the bottom-up dynamic ECS region (`[0 .. active_dyn_span)`).
+    pub active_dyn_span: u32,
+    /// Lower bound of the top-down static/FastGeo region (`[active_static_low .. MAX_INSTANCES)`).
+    pub active_static_low: u32,
+    pub active_dag_instance_count: u32,
+    pub active_assembly_instance_count: u32,
+    pub active_skeletal_foliage_count: u32,
+    pub active_light_count: u32,
+    pub light_load: [u32; 2],
+    pub dirty_patch_count: u32,
+    pub max_scene_bvh_depth: u32,
+    pub dag_assets_baked: u32,
+    pub dag_cache_hits: u32,
+    pub dag_cache_misses: u32,
+    pub static_blocks: crate::StaticBlockStats,
+    /// Incremental HLOD page IDs that became GPU-resident on this frame.
+    pub resident_static_entered: Vec<u32>,
+    /// Incremental HLOD page IDs that ceased being GPU-resident on this frame.
+    pub resident_static_exited: Vec<u32>,
+    /// Bitset tracking previously confirmed GPU-resident HLOD representation pages.
+    resident_page_bits: Vec<bool>,
+    /// Reusable per-frame mark buffer diffed against `resident_page_bits`.
+    resident_page_frame_mark: Vec<bool>,
+    pub(crate) candidate_triangles: crate::streaming::TriangleCandidates,
+    meshes: HashMap<(AssetId, bool, bool), GpuMeshBuffers>,
+    free_mesh_indices: Vec<u32>,
     asset_changes: pools::AssetChanges,
     pending_mesh_uploads: BTreeMap<u32, GpuMeshTableEntry>,
     /// Queued traditional mesh vertex/index/skin payloads uploaded asynchronously on the
     /// Dedicated Transfer Queue in `SceneTransfer` (zero CPU fence stalls in `InstanceSync`!).
     pending_mesh_data: Vec<(BufferHandle, Vec<u8>)>,
-    /// Persistent `GpuOnly` `AssemblyTransforms` SSBO (`GpuAssemblyPart[MAX_ASSEMBLY_PARTS]`, 80B each)
-    /// for 100% zero-flattening GPU-native Nanite Assemblies!
-    pub assembly_transforms_buf: GpuBuffer,
     asset_to_assembly_slice: HashMap<AssetId, assemblies::AssemblyEntry>,
     assembly_ranges: crate::paging::TableRanges,
     pending_assembly_uploads: BTreeMap<u32, GpuAssemblyPart>,
-    pub active_assembly_instance_count: u32,
-    /// Persistent `GpuOnly` GPUScene Instance Buffer (`GpuDrawInstance[MAX_INSTANCES]`, 112B each) updated via dirty-scatter!
-    pub instances_gpu_buf: GpuBuffer,
     /// Chunk-quantized LWC scene origin (1024m snap) keeping static instances bit-identical in `instances_gpu_buf`!
     scene_origin: glam::DVec3,
     scene_origin_initialized: bool,
-    pub(crate) view_history: crate::history::ViewHistory,
-    pub reset_reconstruction: bool,
-    key_history: light_history::KeyHistory,
-    /// Active viewport currently bound into `targets` / `view_history` / `key_history` / `reconstruction`.
-    active_viewport: crate::ViewportId,
-    /// Isolated secondary viewports (PiP, editor panels, portals, reflection cameras) swapped in O(1).
-    secondary_viewports: HashMap<crate::ViewportId, crate::ViewportState>,
-    instances: instances::Instances,
     frame_stamp: u64,
     geometry_revision: u32,
     force_full_instance_sync: bool,
-    pub dirty_patch_count: u32,
-    pub max_scene_bvh_depth: u32,
-    /// Decoupled Virtual Texture & Physical Cache Subsystem (opaque `VirtualTextureId` -> `GpuVtDescriptor[]`)!
-    pub vt: VirtualTextureSystem,
-    /// Systematic UE6-modeled Runtime Virtual Texture GPU runtime (lazy-allocated only when volumes exist).
-    pub rvt: crate::virtual_texture::RvtGpuRuntime,
     /// Dense `mesh_idx -> (index_buffer, index_type, index_count)` lookup for traditional indexed RVT writers.
     mesh_index_info: Vec<Option<(BufferHandle, IndexType, u32)>>,
-    /// Real P2 Cluster-Page-Level On-Demand Virtual Geometry Streaming Engine (`64 KiB` Root + `128 KiB` Streaming)!
-    pub geom_streaming: GeometryStreamingSystem,
-    /// Persistent UE6-modeled crack-free Nanite Tessellation lookup tables (816 regular + 120 immediate patterns).
-    pub tess_table: crate::GpuTessellationTable,
-    /// Persistent Dirty-Tracked `GpuOnly` Material Table (`GpuMaterial[MAX_MATERIALS]`, zero per-frame rewrite!)
-    pub material_table_buf: GpuBuffer,
-    pub(crate) surfaces: surfaces::SurfacePool,
-    programs: programs::Programs,
+    /// Dense `mesh_idx -> dag_asset_id` lookup for frustum-culled `.ndag` `SpatialHashSceneIndex` prefetch.
+    mesh_dag_handles: Vec<Option<u32>>,
     pending_mat_uploads: BTreeMap<u32, GpuMaterial>,
+    /// Per-`sync_instances` monotonic epoch for zero-hash direct-mapped L1 mesh/material caches.
+    sync_epoch: u64,
+    /// Direct-mapped 2048-entry Fibonacci-hashed L1 mesh cache for cold/prewarm static pages.
+    mesh_l1: Vec<MeshL1Entry>,
+    /// Direct-mapped 1024-entry Fibonacci-hashed L1 base-material cache.
+    mat_l1: Vec<MatL1Entry>,
+    /// Monotonic counter bumped on mesh insert/eviction to invalidate `Blocks::Resident` caches.
+    mesh_edits: u64,
+    /// O(1) dense per-mesh-slot LRU touch stamp synced in `refresh_geometry_pool`.
+    mesh_slot_touched: Vec<u64>,
+}
+
+/// Per-in-flight-frame-slot (`MAX_FRAMES_IN_FLIGHT = 2`) staging/uniform rings and `N - 2`
+/// retired GPU feedback packets (`gpu_scene.slots`).
+pub struct InFlightSlotPool {
     pub(crate) frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT],
+    /// Per-slot upload versions avoiding redundant `write_mapped` on steady frames.
+    dag_slot_version: [u64; MAX_FRAMES_IN_FLIGHT],
+    draw_groups_version: u64,
+    draw_groups_slot_version: [u64; MAX_FRAMES_IN_FLIGHT],
+    indirect_template_version: u64,
+    indirect_slot_version: [u64; MAX_FRAMES_IN_FLIGHT],
+    cached_groups: Vec<u32>,
+    cached_init_indirect: Vec<DrawIndexedIndirectCmd>,
     shadow_quality: crate::paging::QualityScale,
     geometry_quality: crate::paging::QualityScale,
     pub geometry_error_scale: f32,
-    pub lighting_luts: LightingLuts,
     /// Latest zero-stall GPU->CPU feedback packet retired from frame `N - 2`.
     pub last_gpu_feedback: GpuFeedbackPacket,
     /// Latest zero-stall GPU-deduplicated SVT tile feedback keys retired from frame `N - 2` (up to 256/frame!).
@@ -226,51 +275,20 @@ pub struct GpuSceneCache {
     pub last_geom_page_used_bits: [u32; GeometryStreamingSystem::USED_BITS_WORDS],
     /// Latest zero-stall GPU->CPU Cluster DAG + BVH8 + Depth-Bucket Brick + Per-Pixel Bin counters retired from frame `N - 2`.
     pub last_cluster_args: [u32; cluster_args::WORD_COUNT],
-    /// Optional offline `.ndag` disk cache directory (zero runtime re-baking when populated!).
-    pub dag_cache_dir: Option<PathBuf>,
-    pub dag_assets_baked: u32,
-    pub dag_cache_hits: u32,
-    pub dag_cache_misses: u32,
-    pub active_dag_instance_count: u32,
-    pub draw_batches: Vec<DrawBatch>,
-    pub active_instance_count: u32,
-    /// Upper bound of the bottom-up dynamic ECS region (`[0 .. active_dyn_span)`).
-    pub active_dyn_span: u32,
-    /// Lower bound of the top-down static/FastGeo region (`[active_static_low .. MAX_INSTANCES)`).
-    pub active_static_low: u32,
-    /// Per-slot upload versions avoiding redundant `write_mapped` on steady frames.
-    dag_slot_version: [u64; MAX_FRAMES_IN_FLIGHT],
-    draw_groups_version: u64,
-    draw_groups_slot_version: [u64; MAX_FRAMES_IN_FLIGHT],
-    indirect_template_version: u64,
-    indirect_slot_version: [u64; MAX_FRAMES_IN_FLIGHT],
-    cached_groups: Vec<u32>,
-    cached_init_indirect: Vec<DrawIndexedIndirectCmd>,
-    pub static_blocks: crate::StaticBlockStats,
-    /// Bitset tracking previously confirmed GPU-resident HLOD representation pages.
-    pub(crate) resident_page_bits: Vec<bool>,
-    /// Reusable per-frame mark buffer diffed against `resident_page_bits`.
-    pub(crate) resident_page_frame_mark: Vec<bool>,
-    /// Incremental HLOD page IDs that became GPU-resident on this frame.
-    pub resident_static_entered: Vec<u32>,
-    /// Incremental HLOD page IDs that ceased being GPU-resident on this frame.
-    pub resident_static_exited: Vec<u32>,
-    pub active_skeletal_foliage_count: u32,
-    pub active_light_count: u32,
-    pub light_load: [u32; 2],
-    pub(crate) candidate_triangles: crate::streaming::TriangleCandidates,
-    /// Hierarchical 8×8×8 spatial hash index populated on demand via `sync_spatial_culling`.
-    pub spatial_culling: SpatialHashSceneIndex,
-    /// Per-`sync_instances` monotonic epoch for zero-hash direct-mapped L1 mesh/material caches.
-    sync_epoch: u64,
-    /// Direct-mapped 2048-entry Fibonacci-hashed L1 mesh cache for cold/prewarm static pages.
-    mesh_l1: Vec<MeshL1Entry>,
-    /// Direct-mapped 1024-entry Fibonacci-hashed L1 base-material cache.
-    mat_l1: Vec<MatL1Entry>,
-    /// Monotonic counter bumped on mesh insert/eviction to invalidate `Blocks::Resident` caches.
-    mesh_edits: u64,
-    /// O(1) dense per-mesh-slot LRU touch stamp synced in `refresh_geometry_pool`.
-    mesh_slot_touched: Vec<u64>,
+}
+
+/// Central Render Thread GPU Scene coordinator composed of 4 lifecycle-aligned subsystems:
+/// - `shared`: device-lifetime shared Vulkan device, bindless heap, compiled pipelines, LUTs & deletions
+/// - `world`: world-lifetime persistent GPU scene buffers, `RayScene`, SVT, RVT, `.ndag` streaming & `SpatialHashSceneIndex`
+/// - `slots`: `MAX_FRAMES_IN_FLIGHT` dynamic per-slot uniform/queue rings and `N - 2` retired feedback
+/// - `viewport`: active per-viewport `RenderViewport` (targets, histories, reconstruction, viewport features) + O(1) swappable secondaries
+pub struct GpuSceneCache {
+    pub shared: RenderDeviceShared,
+    pub world: GpuWorldScene,
+    pub slots: InFlightSlotPool,
+    pub viewport: crate::RenderViewport,
+    /// Isolated secondary viewports (PiP, editor panels, portals, reflection cameras) swapped in O(1).
+    secondary_viewports: HashMap<crate::ViewportId, crate::RenderViewport>,
 }
 
 impl GpuSceneCache {
@@ -332,10 +350,11 @@ impl GpuSceneCache {
             pipeline_cache_dir,
         );
         let features = crate::FeatureStorage::default();
-        let targets = FrameRenderTargets::new(
-            Arc::clone(&device),
+        let viewport = crate::RenderViewport::from_reconstruction(
+            crate::ViewportId::PRIMARY,
+            &device,
             &bindless,
-            &reconstruction,
+            reconstruction,
             transient_plan,
         )?;
         let vtex_cache_dir = dag_cache_dir
@@ -404,92 +423,94 @@ impl GpuSceneCache {
         let lighting_luts = tables.publish(&bindless);
 
         Ok(Self {
-            device,
-            bindless,
-            pipeline_registry,
-            features,
-            targets,
-            reconstruction,
-            meshes: HashMap::new(),
-            mesh_table_buf,
-            free_mesh_indices: Vec::new(),
-            deletions,
-            asset_changes: pools::AssetChanges::default(),
-            pending_mesh_uploads: BTreeMap::new(),
-            pending_mesh_data: Vec::new(),
-            assembly_transforms_buf,
-            asset_to_assembly_slice: HashMap::new(),
-            assembly_ranges: crate::paging::TableRanges::new(Self::MAX_ASSEMBLY_PARTS as u32),
-            pending_assembly_uploads: BTreeMap::new(),
-            active_assembly_instance_count: 0,
-            instances_gpu_buf,
-            scene_origin: glam::DVec3::ZERO,
-            scene_origin_initialized: false,
-            view_history: Default::default(),
-            reset_reconstruction: true,
-            key_history: Default::default(),
-            active_viewport: crate::ViewportId::PRIMARY,
+            shared: RenderDeviceShared {
+                device,
+                bindless,
+                pipeline_registry,
+                features,
+                deletions,
+                memory: Default::default(),
+                tess_table,
+                lighting_luts,
+                dag_cache_dir,
+            },
+            world: GpuWorldScene {
+                rays: Default::default(),
+                vt,
+                rvt: crate::virtual_texture::RvtGpuRuntime::default(),
+                geom_streaming,
+                mesh_table_buf,
+                assembly_transforms_buf,
+                instances_gpu_buf,
+                material_table_buf,
+                surfaces: surfaces::SurfacePool::default(),
+                programs: Default::default(),
+                instances: instances::Instances::default(),
+                spatial_culling: SpatialHashSceneIndex::default(),
+                draw_batches: Vec::new(),
+                active_instance_count: 0,
+                active_dyn_span: 0,
+                active_static_low: Self::MAX_INSTANCES as u32,
+                active_dag_instance_count: 0,
+                active_assembly_instance_count: 0,
+                active_skeletal_foliage_count: 0,
+                active_light_count: 0,
+                light_load: [0; 2],
+                dirty_patch_count: 0,
+                max_scene_bvh_depth: 1,
+                dag_assets_baked: 0,
+                dag_cache_hits: 0,
+                dag_cache_misses: 0,
+                static_blocks: Default::default(),
+                resident_static_entered: Vec::new(),
+                resident_static_exited: Vec::new(),
+                resident_page_bits: Vec::new(),
+                resident_page_frame_mark: Vec::new(),
+                candidate_triangles: Default::default(),
+                meshes: HashMap::new(),
+                free_mesh_indices: Vec::new(),
+                asset_changes: pools::AssetChanges::default(),
+                pending_mesh_uploads: BTreeMap::new(),
+                pending_mesh_data: Vec::new(),
+                asset_to_assembly_slice: HashMap::new(),
+                assembly_ranges: crate::paging::TableRanges::new(Self::MAX_ASSEMBLY_PARTS as u32),
+                pending_assembly_uploads: BTreeMap::new(),
+                scene_origin: glam::DVec3::ZERO,
+                scene_origin_initialized: false,
+                frame_stamp: 0,
+                geometry_revision: 0,
+                force_full_instance_sync: false,
+                mesh_index_info: Vec::new(),
+                mesh_dag_handles: Vec::new(),
+                pending_mat_uploads: BTreeMap::from([(0, default_mat)]),
+                sync_epoch: 0,
+                mesh_l1: vec![MeshL1Entry::default(); 2048],
+                mat_l1: vec![MatL1Entry::default(); 1024],
+                mesh_edits: 1,
+                mesh_slot_touched: Vec::new(),
+            },
+            slots: InFlightSlotPool {
+                frame_bufs,
+                dag_slot_version: [0; MAX_FRAMES_IN_FLIGHT],
+                draw_groups_version: 0,
+                draw_groups_slot_version: [0; MAX_FRAMES_IN_FLIGHT],
+                indirect_template_version: 0,
+                indirect_slot_version: [0; MAX_FRAMES_IN_FLIGHT],
+                cached_groups: Vec::new(),
+                cached_init_indirect: Vec::new(),
+                shadow_quality: Default::default(),
+                geometry_quality: Default::default(),
+                geometry_error_scale: 1.0,
+                last_gpu_feedback: GpuFeedbackPacket::default(),
+                last_svt_requests: Vec::with_capacity(512),
+                svt_feedback_probe_failures: 0,
+                geom_feedback_probe_failures: 0,
+                last_geom_feedback_requests: Vec::with_capacity(512),
+                last_geom_page_used_bits: [0u32; GeometryStreamingSystem::USED_BITS_WORDS],
+                last_cluster_args: [0u32; cluster_args::WORD_COUNT],
+            },
+            viewport,
             secondary_viewports: HashMap::new(),
-            instances: instances::Instances::default(),
-            frame_stamp: 0,
-            memory: Default::default(),
-            geometry_revision: 0,
-            force_full_instance_sync: false,
-            dirty_patch_count: 0,
-            max_scene_bvh_depth: 1,
-            vt,
-            rvt: crate::virtual_texture::RvtGpuRuntime::default(),
-            mesh_index_info: Vec::new(),
-            geom_streaming,
-            tess_table,
-            material_table_buf,
-            surfaces: surfaces::SurfacePool::default(),
-            programs: Default::default(),
-            pending_mat_uploads: BTreeMap::from([(0, default_mat)]),
-            frame_bufs,
-            shadow_quality: Default::default(),
-            geometry_quality: Default::default(),
-            geometry_error_scale: 1.0,
-            lighting_luts,
-            last_gpu_feedback: GpuFeedbackPacket::default(),
-            last_svt_requests: Vec::with_capacity(512),
-            svt_feedback_probe_failures: 0,
-            geom_feedback_probe_failures: 0,
-            last_geom_feedback_requests: Vec::with_capacity(512),
-            last_geom_page_used_bits: [0u32; GeometryStreamingSystem::USED_BITS_WORDS],
-            last_cluster_args: [0u32; cluster_args::WORD_COUNT],
-            rays: Default::default(),
-            dag_cache_dir,
-            dag_assets_baked: 0,
-            dag_cache_hits: 0,
-            dag_cache_misses: 0,
-            active_dag_instance_count: 0,
-            draw_batches: Vec::new(),
-            active_instance_count: 0,
-            active_dyn_span: 0,
-            active_static_low: Self::MAX_INSTANCES as u32,
-            dag_slot_version: [0; MAX_FRAMES_IN_FLIGHT],
-            draw_groups_version: 0,
-            draw_groups_slot_version: [0; MAX_FRAMES_IN_FLIGHT],
-            indirect_template_version: 0,
-            indirect_slot_version: [0; MAX_FRAMES_IN_FLIGHT],
-            cached_groups: Vec::new(),
-            cached_init_indirect: Vec::new(),
-            static_blocks: Default::default(),
-            resident_page_bits: Vec::new(),
-            resident_page_frame_mark: Vec::new(),
-            resident_static_entered: Vec::new(),
-            resident_static_exited: Vec::new(),
-            active_skeletal_foliage_count: 0,
-            active_light_count: 0,
-            light_load: [0; 2],
-            candidate_triangles: Default::default(),
-            spatial_culling: SpatialHashSceneIndex::default(),
-            sync_epoch: 0,
-            mesh_l1: vec![MeshL1Entry::default(); 2048],
-            mat_l1: vec![MatL1Entry::default(); 1024],
-            mesh_edits: 1,
-            mesh_slot_touched: Vec::new(),
         })
     }
 
@@ -499,10 +520,10 @@ impl GpuSceneCache {
         plan: &crate::TransientLifetimePlan,
         retire_timeline: u64,
     ) -> Result<()> {
-        self.targets.ensure_transient_plan(
-            &self.device,
-            &self.bindless,
-            &self.deletions,
+        self.viewport.targets.ensure_transient_plan(
+            &self.shared.device,
+            &self.shared.bindless,
+            &self.shared.deletions,
             plan,
             retire_timeline,
         )
@@ -517,22 +538,23 @@ impl GpuSceneCache {
         base_plan: &crate::TransientLifetimePlan,
         observed: &crate::ObservedPassLifetimes,
     ) -> Result<()> {
-        self.targets.observe_transient_images(
-            &self.device,
-            &self.bindless,
-            &self.deletions,
+        self.viewport.targets.observe_transient_images(
+            &self.shared.device,
+            &self.shared.bindless,
+            &self.shared.deletions,
             base_plan,
             retire_timeline,
             config_hash,
             observed,
         )?;
-        self.targets
+        self.viewport
+            .targets
             .transient_buffers
             .lock()
             .unwrap()
             .observe_and_repack(
-                &self.device,
-                &self.deletions,
+                &self.shared.device,
+                &self.shared.deletions,
                 retire_timeline,
                 config_hash,
                 base_plan.extend_lifetimes,
@@ -549,10 +571,10 @@ impl GpuSceneCache {
         frame: &mut dyn engine_rhi::ResourceAuditFrame,
     ) -> Result<()> {
         let site = engine_rhi::ResourceSiteDesc::new("InstanceSync", "Mesh table", "Graphics");
-        frame.audit_buffer(self.mesh_table_buf.handle, site, false)?;
-        frame.audit_buffer(self.material_table_buf.handle, site, false)?;
+        frame.audit_buffer(self.world.mesh_table_buf.handle, site, false)?;
+        frame.audit_buffer(self.world.material_table_buf.handle, site, false)?;
         self.declare_programs(frame, site)?;
-        for mesh in self.meshes.values() {
+        for mesh in self.world.meshes.values() {
             for buf in [&mesh.vertex_buf, &mesh.skin_buf, &mesh.index_buf]
                 .into_iter()
                 .flatten()
@@ -560,9 +582,9 @@ impl GpuSceneCache {
                 frame.audit_buffer(buf.handle, site, false)?;
             }
         }
-        self.geom_streaming.declare_resources(frame)?;
-        self.rvt.declare_resources(frame)?;
-        self.vt.declare_resources(frame)
+        self.world.geom_streaming.declare_resources(frame)?;
+        self.world.rvt.declare_resources(frame)?;
+        self.world.vt.declare_resources(frame)
     }
 
     /// Track all active RVT physical atlases & page tables for read-only sampling in an RDG pass.
@@ -574,17 +596,17 @@ impl GpuSceneCache {
         buffers: &mut Vec<(crate::RdgBufferId, crate::RdgBufferUsage)>,
         buf_usage: crate::RdgBufferUsage,
     ) {
-        self.rvt.track_read_accesses(
+        self.world.rvt.track_read_accesses(
             rdg,
-            self.frame_bufs[slot].rvt_table_buf.handle,
+            self.slots.frame_bufs[slot].rvt_table_buf.handle,
             images,
             buffers,
             buf_usage,
         );
     }
     fn next_geometry_revision(&mut self) -> u32 {
-        self.geometry_revision = self.geometry_revision.wrapping_add(1);
-        self.geometry_revision
+        self.world.geometry_revision = self.world.geometry_revision.wrapping_add(1);
+        self.world.geometry_revision
     }
 
     fn ensure_mesh_uploaded(
@@ -593,10 +615,11 @@ impl GpuSceneCache {
         policy: ClusterGeometryComponent,
         assets: &AssetRegistry,
     ) -> Result<Option<MeshDrawInfo>> {
-        let dag = self.device.supports_mesh_shader && policy.mode != GeometryMode::Traditional;
+        let dag =
+            self.shared.device.supports_mesh_shader && policy.mode != GeometryMode::Traditional;
         let key = (id, dag, dag && policy.allow_voxel_fallback);
-        if let Some(m) = self.meshes.get_mut(&key) {
-            m.touched = self.frame_stamp;
+        if let Some(m) = self.world.meshes.get_mut(&key) {
+            m.touched = self.world.frame_stamp;
             return Ok(Some(m.draw_info()));
         }
         let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
@@ -606,7 +629,7 @@ impl GpuSceneCache {
             return Ok(None);
         }
         anyhow::ensure!(
-            self.meshes.len() < Self::MAX_MESHES,
+            self.world.meshes.len() < Self::MAX_MESHES,
             "mesh table exhausted ({} variants)",
             Self::MAX_MESHES
         );
@@ -626,19 +649,22 @@ impl GpuSceneCache {
         // arrive on demand without duplicating the source vertex/index buffers
         // unless `MeshFlags::RETAIN_BASE_BUFFERS` is explicitly requested (e.g. RVT writer meshes).
         if dag_eligible
-            && let Some((meta, cache_hit)) =
-                load_or_bake_paged_dag_metadata(&mesh, allow_voxels, self.dag_cache_dir.as_deref())
+            && let Some((meta, cache_hit)) = load_or_bake_paged_dag_metadata(
+                &mesh,
+                allow_voxels,
+                self.shared.dag_cache_dir.as_deref(),
+            )
         {
             let bvh_depth = meta.bvh_depth.max(1);
             if let Some((runtime_aid, ca_bda)) =
-                self.geom_streaming.register_asset(&mesh.name, meta)?
+                self.world.geom_streaming.register_asset(&mesh.name, meta)?
             {
                 if cache_hit {
-                    self.dag_cache_hits += 1;
+                    self.world.dag_cache_hits += 1;
                 } else {
-                    self.dag_cache_misses += 1;
+                    self.world.dag_cache_misses += 1;
                 }
-                self.dag_assets_baked += 1;
+                self.world.dag_assets_baked += 1;
                 let retain_base = mesh
                     .flags
                     .contains(engine_assets::MeshFlags::RETAIN_BASE_BUFFERS);
@@ -670,7 +696,7 @@ impl GpuSceneCache {
                         bytemuck::cast_slice(&mesh.indices)
                     };
                     let vb = GpuBuffer::new(
-                        Arc::clone(&self.device),
+                        Arc::clone(&self.shared.device),
                         MemoryClass::Geometry,
                         &format!("DagBaseV_{}", mesh.name),
                         v_bytes.len() as u64,
@@ -678,7 +704,7 @@ impl GpuSceneCache {
                         MemoryLocation::GpuOnly,
                     )?;
                     let ib = GpuBuffer::new(
-                        Arc::clone(&self.device),
+                        Arc::clone(&self.shared.device),
                         MemoryClass::Geometry,
                         &format!("DagBaseI_{}", mesh.name),
                         i_bytes.len() as u64,
@@ -687,8 +713,12 @@ impl GpuSceneCache {
                             | BufferUsage::STORAGE_BUFFER,
                         MemoryLocation::GpuOnly,
                     )?;
-                    self.pending_mesh_data.push((vb.handle, v_bytes.to_vec()));
-                    self.pending_mesh_data.push((ib.handle, i_bytes.to_vec()));
+                    self.world
+                        .pending_mesh_data
+                        .push((vb.handle, v_bytes.to_vec()));
+                    self.world
+                        .pending_mesh_data
+                        .push((ib.handle, i_bytes.to_vec()));
                     let vb_addr = vb.device_address;
                     let ib_addr = ib.device_address;
                     (
@@ -707,10 +737,11 @@ impl GpuSceneCache {
                     (None, None, IndexType::Uint32, 0, 0, 0)
                 };
                 let mesh_idx = self
+                    .world
                     .free_mesh_indices
                     .pop()
-                    .unwrap_or(self.meshes.len() as u32);
-                self.pending_mesh_uploads.insert(
+                    .unwrap_or(self.world.meshes.len() as u32);
+                self.world.pending_mesh_uploads.insert(
                     mesh_idx,
                     GpuMeshTableEntry {
                         vertex_bda: v_bda,
@@ -721,15 +752,23 @@ impl GpuSceneCache {
                         index_count: count,
                     },
                 );
-                if (mesh_idx as usize) >= self.mesh_index_info.len() {
-                    self.mesh_index_info.resize(mesh_idx as usize + 1, None);
+                if (mesh_idx as usize) >= self.world.mesh_index_info.len() {
+                    self.world
+                        .mesh_index_info
+                        .resize(mesh_idx as usize + 1, None);
                 }
-                self.mesh_index_info[mesh_idx as usize] =
+                self.world.mesh_index_info[mesh_idx as usize] =
                     index_buf.as_ref().map(|ib| (ib.handle, index_type, count));
-                self.meshes.insert(
+                if (mesh_idx as usize) >= self.world.mesh_dag_handles.len() {
+                    self.world
+                        .mesh_dag_handles
+                        .resize(mesh_idx as usize + 1, None);
+                }
+                self.world.mesh_dag_handles[mesh_idx as usize] = Some(runtime_aid);
+                self.world.meshes.insert(
                     key,
                     GpuMeshBuffers {
-                        touched: self.frame_stamp,
+                        touched: self.world.frame_stamp,
                         revision,
                         vertex_buf,
                         skin_buf: None,
@@ -742,7 +781,7 @@ impl GpuSceneCache {
                         backface_cullable,
                     },
                 );
-                return Ok(Some(self.meshes[&key].draw_info()));
+                return Ok(Some(self.world.meshes[&key].draw_info()));
             }
         }
 
@@ -795,21 +834,23 @@ impl GpuSceneCache {
         let skin_buf = if has_skin {
             let s_bytes: &[u8] = bytemuck::cast_slice(&skin_verts);
             let dst = GpuBuffer::new(
-                Arc::clone(&self.device),
+                Arc::clone(&self.shared.device),
                 MemoryClass::Geometry,
                 &format!("MeshSkin_{}", mesh.name),
                 s_bytes.len() as u64,
                 BufferUsage::TRANSFER_DST | BufferUsage::STORAGE_BUFFER,
                 MemoryLocation::GpuOnly,
             )?;
-            self.pending_mesh_data.push((dst.handle, s_bytes.to_vec()));
+            self.world
+                .pending_mesh_data
+                .push((dst.handle, s_bytes.to_vec()));
             Some(dst)
         } else {
             None
         };
 
         let vertex_buf = GpuBuffer::new(
-            Arc::clone(&self.device),
+            Arc::clone(&self.shared.device),
             MemoryClass::Geometry,
             &format!("MeshV_{}", mesh.name),
             v_bytes.len() as u64,
@@ -817,7 +858,7 @@ impl GpuSceneCache {
             MemoryLocation::GpuOnly,
         )?;
         let index_buf = GpuBuffer::new(
-            Arc::clone(&self.device),
+            Arc::clone(&self.shared.device),
             MemoryClass::Geometry,
             &format!("MeshI_{}", mesh.name),
             i_bytes.len() as u64,
@@ -826,9 +867,11 @@ impl GpuSceneCache {
         )?;
         // Queue async DMA uploads for `SceneTransfer` (Transfer Queue + timeline semaphore)
         // rather than blocking the Render Thread on `immediate_transfer_submit` / `vkWaitForFences`.
-        self.pending_mesh_data
+        self.world
+            .pending_mesh_data
             .push((vertex_buf.handle, v_bytes.to_vec()));
-        self.pending_mesh_data
+        self.world
+            .pending_mesh_data
             .push((index_buf.handle, i_bytes.to_vec()));
 
         let v_bda = vertex_buf.device_address;
@@ -836,10 +879,11 @@ impl GpuSceneCache {
         let i_bda = index_buf.device_address;
 
         let mesh_idx = self
+            .world
             .free_mesh_indices
             .pop()
-            .unwrap_or(self.meshes.len() as u32);
-        self.pending_mesh_uploads.insert(
+            .unwrap_or(self.world.meshes.len() as u32);
+        self.world.pending_mesh_uploads.insert(
             mesh_idx,
             GpuMeshTableEntry {
                 vertex_bda: v_bda,
@@ -850,14 +894,22 @@ impl GpuSceneCache {
                 index_count: count,
             },
         );
-        if (mesh_idx as usize) >= self.mesh_index_info.len() {
-            self.mesh_index_info.resize(mesh_idx as usize + 1, None);
+        if (mesh_idx as usize) >= self.world.mesh_index_info.len() {
+            self.world
+                .mesh_index_info
+                .resize(mesh_idx as usize + 1, None);
         }
-        self.mesh_index_info[mesh_idx as usize] = Some((index_buf.handle, index_type, count));
-        self.meshes.insert(
+        self.world.mesh_index_info[mesh_idx as usize] = Some((index_buf.handle, index_type, count));
+        if (mesh_idx as usize) >= self.world.mesh_dag_handles.len() {
+            self.world
+                .mesh_dag_handles
+                .resize(mesh_idx as usize + 1, None);
+        }
+        self.world.mesh_dag_handles[mesh_idx as usize] = None;
+        self.world.meshes.insert(
             key,
             GpuMeshBuffers {
-                touched: self.frame_stamp,
+                touched: self.world.frame_stamp,
                 revision,
                 vertex_buf: Some(vertex_buf),
                 skin_buf,
@@ -870,13 +922,13 @@ impl GpuSceneCache {
                 backface_cullable,
             },
         );
-        Ok(Some(self.meshes[&key].draw_info()))
+        Ok(Some(self.world.meshes[&key].draw_info()))
     }
 
     /// Currently active viewport whose targets and temporal histories are bound for RDG recording.
     #[inline]
     pub fn active_viewport(&self) -> crate::ViewportId {
-        self.active_viewport
+        self.viewport.id
     }
 
     /// Number of configured viewports (`1` primary + any created secondary viewports).
@@ -885,39 +937,44 @@ impl GpuSceneCache {
         1 + self.secondary_viewports.len()
     }
 
-    /// Ensure an isolated secondary `ViewportState` exists for `id` at `extent`.
+    /// Ensure an isolated secondary `RenderViewport` exists for `id` at `extent`.
     pub fn ensure_viewport(
         &mut self,
         id: crate::ViewportId,
         extent: [u32; 2],
         transient_plan: Option<&crate::TransientLifetimePlan>,
     ) -> Result<()> {
-        if id == self.active_viewport || self.secondary_viewports.contains_key(&id) {
+        if id == self.viewport.id || self.secondary_viewports.contains_key(&id) {
             return Ok(());
         }
-        let state =
-            crate::ViewportState::new(id, &self.device, &self.bindless, extent, transient_plan)?;
-        self.secondary_viewports.insert(id, state);
+        let vp = crate::RenderViewport::new(
+            id,
+            &self.shared.device,
+            &self.shared.bindless,
+            extent,
+            transient_plan,
+        )?;
+        self.secondary_viewports.insert(id, vp);
         Ok(())
     }
 
     /// Retire and remove a secondary viewport (`ViewportId::PRIMARY` cannot be destroyed).
     pub fn destroy_viewport(&mut self, id: crate::ViewportId, retire_timeline: u64) -> bool {
-        if id.is_primary() || id == self.active_viewport {
+        if id.is_primary() || id == self.viewport.id {
             return false;
         }
-        if let Some(state) = self.secondary_viewports.remove(&id) {
-            state.retire(retire_timeline, &self.deletions);
+        if let Some(vp) = self.secondary_viewports.remove(&id) {
+            vp.retire(retire_timeline, &self.shared.deletions);
             true
         } else {
             false
         }
     }
 
-    /// O(1) zero-allocation swap activating `id`'s isolated `FrameRenderTargets`,
-    /// `ViewHistory`, `KeyHistory`, and `Reconstruction` session. Returns the previous viewport ID.
+    /// O(1) zero-allocation swap activating `id`'s isolated `RenderViewport` (targets, histories,
+    /// reconstruction session, and viewport-scoped `FeatureStorage`). Returns the previous viewport ID.
     pub fn switch_active_viewport(&mut self, id: crate::ViewportId) -> Result<crate::ViewportId> {
-        let prev = self.active_viewport;
+        let prev = self.viewport.id;
         if id == prev {
             return Ok(prev);
         }
@@ -925,17 +982,8 @@ impl GpuSceneCache {
             .secondary_viewports
             .remove(&id)
             .ok_or_else(|| anyhow::anyhow!("unknown secondary viewport {id:?}"))?;
-        std::mem::swap(&mut self.targets, &mut incoming.targets);
-        std::mem::swap(&mut self.view_history, &mut incoming.view_history);
-        std::mem::swap(&mut self.key_history, &mut incoming.key_history);
-        std::mem::swap(&mut self.reconstruction, &mut incoming.reconstruction);
-        std::mem::swap(
-            &mut self.reset_reconstruction,
-            &mut incoming.reset_reconstruction,
-        );
-        incoming.id = prev;
+        std::mem::swap(&mut self.viewport, &mut incoming);
         self.secondary_viewports.insert(prev, incoming);
-        self.active_viewport = id;
         Ok(prev)
     }
 
@@ -949,39 +997,58 @@ impl GpuSceneCache {
         retire_timeline: u64,
     ) -> Result<bool> {
         let output = [display_extent[0].max(16), display_extent[1].max(16)];
-        if output == [self.targets.display_width, self.targets.display_height] {
+        if output
+            == [
+                self.viewport.targets.display_width,
+                self.viewport.targets.display_height,
+            ]
+        {
             return Ok(false);
         }
         // External reconstruction providers (e.g. DLSS) bind fixed NGX handles at init;
         // keep their negotiated internal/output extent instead of corrupting provider state.
-        if !self.reconstruction.resize_native(output) {
+        if !self.viewport.reconstruction.resize_native(output) {
             return Ok(false);
         }
-        self.features
-            .retire_extent_dependent(&self.deletions, retire_timeline);
+        self.shared
+            .features
+            .retire_extent_dependent(&self.shared.deletions, retire_timeline);
+        self.viewport
+            .features
+            .retire_extent_dependent(&self.shared.deletions, retire_timeline);
         let new_targets = FrameRenderTargets::new(
-            Arc::clone(&self.device),
-            &self.bindless,
-            &self.reconstruction,
+            Arc::clone(&self.shared.device),
+            &self.shared.bindless,
+            &self.viewport.reconstruction,
             transient_plan,
         )?;
-        let old_targets = std::mem::replace(&mut self.targets, new_targets);
-        self.deletions.push(retire_timeline, old_targets);
-        self.view_history = crate::history::ViewHistory::default();
-        self.key_history = light_history::KeyHistory::default();
-        self.reset_reconstruction = true;
+        let old_targets = std::mem::replace(&mut self.viewport.targets, new_targets);
+        self.shared.deletions.push(retire_timeline, old_targets);
+        self.viewport.view_history = crate::history::ViewHistory::default();
+        self.viewport.key_history = light_history::KeyHistory::default();
+        self.viewport.reset_reconstruction = true;
         Ok(true)
     }
 
     /// Retire all feature-owned pipeline bundles and pipeline pools safely behind `retire_timeline`
     /// so every render feature recompiles and re-initializes cleanly on the next frame.
     pub fn reload_pipelines(&mut self, retire_timeline: u64) {
-        self.features.retire_all(&self.deletions, retire_timeline);
-        self.pipeline_registry
-            .retire_all(&self.deletions, retire_timeline);
-        self.view_history = crate::history::ViewHistory::default();
-        self.key_history = light_history::KeyHistory::default();
-        self.reset_reconstruction = true;
+        self.shared
+            .features
+            .retire_all(&self.shared.deletions, retire_timeline);
+        self.viewport
+            .features
+            .retire_all(&self.shared.deletions, retire_timeline);
+        for vp in self.secondary_viewports.values() {
+            vp.features
+                .retire_all(&self.shared.deletions, retire_timeline);
+        }
+        self.shared
+            .pipeline_registry
+            .retire_all(&self.shared.deletions, retire_timeline);
+        self.viewport.view_history = crate::history::ViewHistory::default();
+        self.viewport.key_history = light_history::KeyHistory::default();
+        self.viewport.reset_reconstruction = true;
     }
 
     /// Allocate a feature-owned GPU buffer without exposing concrete RHI backend types to callers.
@@ -993,25 +1060,31 @@ impl GpuSceneCache {
         usage: BufferUsage,
         location: MemoryLocation,
     ) -> Result<GpuBuffer> {
-        GpuBuffer::new(Arc::clone(&self.device), class, name, size, usage, location)
+        GpuBuffer::new(
+            Arc::clone(&self.shared.device),
+            class,
+            name,
+            size,
+            usage,
+            location,
+        )
     }
 
-    /// Allocate a feature-owned 2D GPU image without exposing concrete RHI backend types to callers.
     /// Backend-agnostic hardware capability summary (mesh shaders, ray tracing tiers, limits).
     #[inline]
     pub fn capabilities(&self) -> engine_rhi::DeviceCapabilities {
-        self.device.capabilities()
+        self.shared.device.capabilities()
     }
 
     #[inline]
     pub fn supports_mesh_shader(&self) -> bool {
-        self.device.supports_mesh_shader
+        self.shared.device.supports_mesh_shader
     }
 
     #[inline]
     pub fn supports_ray_queries(&self) -> bool {
         use engine_rhi::RayTracingBackend;
-        self.device.supports_ray_queries()
+        self.shared.device.supports_ray_queries()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1027,7 +1100,7 @@ impl GpuSceneCache {
         mip_levels: u32,
     ) -> Result<engine_rhi_vulkan::GpuImage> {
         engine_rhi_vulkan::GpuImage::new_2d(
-            Arc::clone(&self.device),
+            Arc::clone(&self.shared.device),
             class,
             name,
             width,
@@ -1044,11 +1117,13 @@ impl GpuSceneCache {
         image: &engine_rhi_vulkan::GpuImage,
         layout: ImageLayout,
     ) -> u32 {
-        self.bindless.register_sampled_image(image.view, layout)
+        self.shared
+            .bindless
+            .register_sampled_image(image.view, layout)
     }
 
     pub fn register_storage_image(&self, image: &engine_rhi_vulkan::GpuImage) -> u32 {
-        self.bindless.register_storage_image(image.view)
+        self.shared.bindless.register_storage_image(image.view)
     }
 
     /// Submit one-shot synchronous initialization barriers/fills via backend-agnostic `ImmediateEncoder`.
@@ -1056,53 +1131,53 @@ impl GpuSceneCache {
         &self,
         f: impl FnOnce(&dyn engine_rhi::ImmediateEncoder),
     ) -> Result<()> {
-        self.device.immediate_submit(|enc| f(enc))
+        self.shared.device.immediate_submit(|enc| f(enc))
     }
 
     /// Current 1024m quantized persistent LWC scene origin shared by `GpuScene` and `RayScene`.
     #[inline]
     pub fn scene_origin(&self) -> glam::DVec3 {
-        self.scene_origin
+        self.world.scene_origin
     }
 
     /// Total thread count required to scan both dynamic (`0..active_dyn_span`) and static
     /// (`active_static_low..MAX_INSTANCES`) partitions without scanning the unused middle gap.
     #[inline]
     pub fn active_dispatch_span(&self) -> u32 {
-        self.active_dyn_span + (Self::MAX_INSTANCES as u32 - self.active_static_low)
+        self.world.active_dyn_span + (Self::MAX_INSTANCES as u32 - self.world.active_static_low)
     }
 
     /// True when the GPU cluster DAG / mesh-shader pipeline has active work this frame.
     #[inline]
     pub fn clusters_active(&self) -> bool {
-        self.device.supports_mesh_shader
-            && self.active_dag_instance_count > 0
-            && self.active_instance_count > 0
+        self.shared.device.supports_mesh_shader
+            && self.world.active_dag_instance_count > 0
+            && self.world.active_instance_count > 0
     }
 
     /// True when at least one registered DAG asset contains sparse 4×4×4 voxel bricks.
     #[inline]
     pub fn has_voxel_bricks(&self) -> bool {
-        self.geom_streaming.has_voxel_bricks()
+        self.world.geom_streaming.has_voxel_bricks()
     }
 
     /// True when at least one active pooled material enables Nanite Tessellation.
     #[inline]
     pub fn has_tessellation(&self) -> bool {
-        self.surfaces.has_tessellation()
+        self.world.surfaces.has_tessellation()
     }
 
     /// Lazily allocate the persistent visibility brick output queues (~136 MiB) on first voxel
     /// asset registration so non-voxel scenes pay zero brick queue VRAM.
     pub(crate) fn ensure_brick_output_buffers(&mut self, retire_tl: u64) -> Result<()> {
-        if !self.has_voxel_bricks() || self.frame_bufs[0].brick_outputs_allocated {
+        if !self.has_voxel_bricks() || self.slots.frame_bufs[0].brick_outputs_allocated {
             return Ok(());
         }
         frame_buffers::DynamicFrameBuffers::allocate_brick_outputs(
-            &self.device,
-            &self.deletions,
+            &self.shared.device,
+            &self.shared.deletions,
             retire_tl,
-            &mut self.frame_bufs,
+            &mut self.slots.frame_bufs,
         )
     }
 
@@ -1110,14 +1185,16 @@ impl GpuSceneCache {
     /// in `CameraPacket` if `install_ready_pages` allocated a new 32 MiB stream bank this frame.
     pub fn publish_geometry_revisions(&mut self, frame_slot: usize) -> Result<()> {
         // Only write the retired slot, after staging this frame's geometry fixups.
-        self.frame_bufs[frame_slot].camera_buf.write_mapped(
+        self.slots.frame_bufs[frame_slot].camera_buf.write_mapped(
             std::mem::offset_of!(crate::snapshot::CameraPacket, stream_addresses),
-            bytemuck::bytes_of(&self.geom_streaming.stream_addresses()),
+            bytemuck::bytes_of(&self.world.geom_streaming.stream_addresses()),
         )?;
-        self.frame_bufs[frame_slot].vsm_frame_buf.write_mapped(
-            std::mem::size_of::<GpuVsmFrame>(),
-            bytemuck::cast_slice(&self.geom_streaming.revisions),
-        )
+        self.slots.frame_bufs[frame_slot]
+            .vsm_frame_buf
+            .write_mapped(
+                std::mem::size_of::<GpuVsmFrame>(),
+                bytemuck::cast_slice(&self.world.geom_streaming.revisions),
+            )
     }
 }
 

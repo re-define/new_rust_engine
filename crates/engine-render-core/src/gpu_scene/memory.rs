@@ -12,7 +12,7 @@ pub(super) struct MemoryMonitor {
 impl GpuSceneCache {
     /// Last successfully recorded frame. No GPU wait or allocator traversal.
     pub fn memory_stats(&self) -> &RenderMemoryStats {
-        &self.memory.last
+        &self.shared.memory.last
     }
 
     pub(crate) fn record_memory(
@@ -21,23 +21,23 @@ impl GpuSceneCache {
         local_budget_bytes: u64,
         transfer: &crate::GpuTransferStaging,
     ) {
-        let monitor = &mut self.memory;
+        let monitor = &mut self.shared.memory;
         let stats = &mut monitor.last;
         if monitor.sample_in == 0 || frame_id < stats.frame_id {
-            stats.heaps = self.device.memory_budget();
+            stats.heaps = self.shared.device.memory_budget();
             stats.heaps_frame_id = frame_id;
             monitor.sample_in = 30;
         }
         monitor.sample_in -= 1;
         stats.frame_id = frame_id;
-        stats.allocations = self.device.memory_stats();
+        stats.allocations = self.shared.device.memory_stats();
         stats.local_budget_bytes = local_budget_bytes;
         stats.pressure = stats.pressure.next(
             stats.heaps,
             stats.allocations.live.device_local_bytes,
             local_budget_bytes,
         );
-        stats.deletions = self.deletions.stats();
+        stats.deletions = self.shared.deletions.stats();
         let staging = &transfer.staging;
         stats.staging_capacity_bytes = staging.capacity;
         stats.staging_used_bytes = staging.capacity - staging.available_bytes();

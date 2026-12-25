@@ -82,9 +82,9 @@ impl GpuSceneCache {
             let flags = super::sync::draw_flags(false, false, page.wind) | (u32::from(*code) << 24);
             let two_sided = mesh.dag.is_none()
                 && (!mesh.backface_cullable
-                    || self.surfaces.is_double_sided(material)
+                    || self.world.surfaces.is_double_sided(material)
                     || page.has_mirrored_rows());
-            let has_discard = mesh.dag.is_none() && self.surfaces.is_cutout(material);
+            let has_discard = mesh.dag.is_none() && self.world.surfaces.is_cutout(material);
             let binding = Binding {
                 mesh: mesh.mesh_idx,
                 material,

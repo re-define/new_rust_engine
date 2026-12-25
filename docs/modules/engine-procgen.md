@@ -12,7 +12,7 @@
 
 1. **零 Alpha Card 纯三维植物合成（`foliage`）**：基于黄金角叶序学（Phyllotaxis）、三维 V 折立体针叶簇、凹槽根部扩张树干与 12 骨骼无 WPO 层级风场蒙皮，生成独立高精度树木网格及 6×–12× 显存压缩的 `NaniteAssembly` 模块化树木。
 2. **3D Voronoi 脆性劈理岩体与无缝 PBR/16-bit 位移贴图（`geology` & `pbr`）**：在二十面体细分网格上结合多项式平滑最小值 Voronoi 半空间切削、倾斜沉积岩层与双频 3D 脊状分形噪声生成岩体，并通过 4D 环面周期投影合成 100% 无缝平铺的 PBR 贴图与 16-bit 高度位移图。
-3. **声明式生物群落散布（`biome`）**：结合海拔、坡度连续概率衰减、海岸距离与跨层二维空间哈希 Poisson 排斥求解区块内植物/岩石落位。
+3. **声明式生物群落散布（`biome`）**：结合海拔、坡度连续概率衰减、海岸距离与跨层二维空间哈希 Poisson 排斥求解区块内植物/岩石落位；P3 起以逐候选确定性 RNG + 3×3 邻域三级边界分解在区块全域 `[0, L)` 采样，彻底消除旧版硬编码 `1.0 m` 边缘死区走廊且跨缝零 Poisson 违例。
 4. **多层级运行时生成调度器（`HiGenScheduler`）**：按相机视线前向加权评分、每帧毫秒预算与向外滞回半径增量产出 `HiGenDelta::{Generated, Cleaned}`，由 `engine-runtime::HiGenRuntime` 桥接挂载为零 ECS 实体的 `FastGeoPage`。
 
 ---
@@ -63,6 +63,12 @@ crates/engine-procgen/src/
 
 ### 4.3 连续坡度密度、Poisson 空间哈希排斥与 `HiGen` 视线加权评分（`biome.rs`, `higen.rs`）
 - **坡度连续概率剔除**：令 $t = \operatorname{clamp}\!\left(\frac{n_y - n_{y,\min}}{w_s},\ 0,\ 1\right)$，以三次 Hermite 密度 $\rho = t^2(3 - 2t)$ 接受采样点；二维空间哈希网格上对任意两实例强制对称最大冠幅排斥 $\|\mathbf{x}_1 - \mathbf{x}_2\|_2 \ge \max(r_1, r_2)$。
+- **逐候选确定性 RNG（P3）**：候选 $k$ 的抖动、坡度接受、偏航与缩放全部由 `biome_candidate_rng(seed, cx, cz, rule, k)` 独立派生，与求值顺序及是否被裁剪无关，因此相邻区块对同一候选的计算逐比特一致。
+- **3×3 无缝三级边界分解（P3）**：令最大竞争半径 $h = \max r$、$c = 1.75h$，区块边长 $L \ge 4.5h$（不满足时退化为单块求值）。按候选到所属区块边缘的距离 $(d_x, d_z)$ 分层：
+  - Tier 0（内部）：$d_x \ge h \wedge d_z \ge h$，不同区块内部间距 $\ge 2h > r$，互不干扰；
+  - Tier 1（边带）：仅靠近一条缝，任意 X 边带与 Z 边带间距 $\ge \sqrt{0.75^2+0.75^2}\,h \approx 1.06h > h$，彼此独立且只依赖 Tier 0；
+  - Tier 2（角块）：$d_x < c \wedge d_z < c$，相邻角块间距 $L - 2c \ge h$，只依赖相邻 Tier 0/1。
+  按 Tier 0 → 1 → 2 顺序向同一 Poisson 网格插入 3×3 邻域候选（只保留与本区块四缝/四角相关者），仅输出本区块候选。由于每一层的接受结果只依赖更低层且各区块计算相同，全局点集与区块划分无关，跨缝无重叠、无死区。
 - **`HiGenScheduler` 评分与滞回卸载**：
   $$\text{score} = \|\boldsymbol{\Delta}_{xz}\|_2 \cdot \Big(1 - w_{\text{dir}}\max\!\big(0,\ \widehat{\boldsymbol{\Delta}_{xz}} \cdot \widehat{\mathbf{f}_{xz}}\big)\Big), \qquad w_{\text{dir}} \in [0.0, 0.9]$$
   按 `score` 升序在 `max_cells_per_frame` 与 `max_budget_ms` 双预算内增量生成；当已驻留 Cell 距相机超过 $\max(r_{\text{cleanup}}, r_{\text{gen}}) + 0.75 s$ 时发出 `HiGenDelta::Cleaned`。

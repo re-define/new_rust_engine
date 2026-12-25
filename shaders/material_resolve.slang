@@ -101,14 +101,32 @@ void skinVertexDual(
     }
     // Systematic RVT Height/Displacement vertex offset (traditional indexed meshes only;
     // Nanite-tessellated NDAG meshes keep base vertices undisplaced for UE6's 2-iteration inverse solver!).
+    uint mflags = mat.extra_slots.w;
     if (!skip_rvt_vert_disp
-        && (mat.extra_slots.w & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
+        && (mflags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
             == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
     {
         float3 abs_wp = mul(instModelRel(inst, cam), float4(lp, 1.0)).xyz + cam.camera_world_pos.xyz;
         float dh = rvtSampleDisplacementDelta(cam, abs_wp.xz);
         lp += ln * dh;
         plp += prev_ln * dh;
+    } else if (!skip_rvt_vert_disp
+               && (mflags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE))
+                   == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE)
+               && v.uv.y > 0.05)
+    {
+        float4x4 model_rel = instModelRel(inst, cam);
+        float3 abs_wp = mul(model_rel, float4(lp, 1.0)).xyz + cam.camera_world_pos.xyz;
+        float2 push_xz;
+        float trample = rvtSampleFoliageTrample(cam, abs_wp.xz, push_xz);
+        if (trample > 0.01) {
+            float bend = trample * v.uv.y;
+            float3 push_local = mul(transpose((float3x3)model_rel), float3(push_xz.x, 0.0, push_xz.y));
+            lp.y *= (1.0 - 0.72 * bend);
+            lp += push_local * (0.28 * bend);
+            plp.y *= (1.0 - 0.72 * bend);
+            plp += push_local * (0.28 * bend);
+        }
     }
     out_pos = lp;
     out_prev_pos = plp;

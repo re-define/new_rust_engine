@@ -191,7 +191,7 @@ pub fn add_post_systems(g: &mut RenderSystemGraph) {
 
 impl RenderSystem for PostStage {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        let levels = env.gpu_scene.targets.bloom_mip_levels() as usize;
+        let levels = env.gpu_scene.viewport.targets.bloom_mip_levels() as usize;
         match *self {
             Self::Adapt | Self::Histogram => env.config.options.exposure.automatic(),
             Self::BloomDown(i) => i < levels,
@@ -229,7 +229,7 @@ impl RenderSystem for PostStage {
 
         let cam_bda = env.frame_buffers().camera_buf.device_address;
         let pipes = pipelines::PostPipelines::get(env)?;
-        let output = env.gpu_scene.targets.display_extent();
+        let output = env.gpu_scene.viewport.targets.display_extent();
         let (w, h) = (output.width, output.height);
 
         use PostStage::*;
@@ -456,7 +456,7 @@ impl RenderSystem for PostStage {
                 let debug_mode = env.config.debug_view;
                 if debug_mode != engine_telemetry::DebugViewMode::Lit {
                     let fb = env.frame_buffers();
-                    let t = &env.gpu_scene.targets;
+                    let t = &env.gpu_scene.viewport.targets;
                     let dv_pc = DebugViewPush {
                         camera_bda: cam_bda,
                         vis_frame_bda: fb.vis_frame_buf.device_address,

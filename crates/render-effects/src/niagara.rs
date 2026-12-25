@@ -92,7 +92,7 @@ struct NiagaraGpuState {
 
 impl NiagaraGpuState {
     fn get_or_init(env: &RenderContext) -> Result<Arc<Self>> {
-        env.gpu_scene.features.get_or_init(|| {
+        env.gpu_scene.shared.features.get_or_init(|| {
             let gpu_buf = |name: &str, size: u64, usage: BufferUsage| {
                 env.gpu_scene.create_buffer(
                     MemoryClass::Compute,
@@ -444,7 +444,7 @@ impl RenderSystem for NiagaraStage {
                 let Some(&info) = bb.get_custom::<NiagaraFrameInfo>() else {
                     return Ok(());
                 };
-                let t = &env.gpu_scene.targets;
+                let t = &env.gpu_scene.viewport.targets;
                 let hdr = bb.hdr_color;
                 let extent = Extent2D {
                     width: t.width,

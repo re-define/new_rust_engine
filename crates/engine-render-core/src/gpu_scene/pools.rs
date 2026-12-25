@@ -23,8 +23,8 @@ pub(super) struct AssetChanges {
 
 impl GpuSceneCache {
     pub(crate) fn poll_asset_changes(&mut self, assets: &AssetRegistry) {
-        self.frame_stamp = self.frame_stamp.wrapping_add(1).max(1);
-        let delta = &mut self.asset_changes;
+        self.world.frame_stamp = self.world.frame_stamp.wrapping_add(1).max(1);
+        let delta = &mut self.world.asset_changes;
         delta.meshes.clear();
         delta.assemblies.clear();
         delta.materials.clear();
@@ -62,23 +62,24 @@ impl GpuSceneCache {
     }
 
     pub fn pooled_mesh_count(&self) -> usize {
-        self.meshes.len()
+        self.world.meshes.len()
     }
 
     pub(crate) fn refresh_geometry_pool(&mut self, idle_frames: u32) {
         self.retire_assemblies();
         // Sync O(1) dense per-slot touches written by the cached static page fast path.
-        for m in self.meshes.values_mut() {
-            if let Some(&t) = self.mesh_slot_touched.get(m.mesh_idx as usize) {
+        for m in self.world.meshes.values_mut() {
+            if let Some(&t) = self.world.mesh_slot_touched.get(m.mesh_idx as usize) {
                 m.touched = m.touched.max(t);
             }
         }
         let retire = self.retire_value();
-        let epoch = self.frame_stamp;
-        let all = self.asset_changes.all_meshes;
-        let changed = &self.asset_changes.meshes;
+        let epoch = self.world.frame_stamp;
+        let all = self.world.asset_changes.all_meshes;
+        let changed = &self.world.asset_changes.meshes;
         let gap = u64::from(idle_frames.max(MAX_FRAMES_IN_FLIGHT as u32));
         let mut expired = self
+            .world
             .meshes
             .iter()
             .filter(|((id, ..), m)| {
@@ -87,22 +88,30 @@ impl GpuSceneCache {
             .map(|(&key, m)| (m.mesh_idx, key))
             .collect::<Vec<_>>();
         if !expired.is_empty() {
-            self.mesh_edits = self.mesh_edits.wrapping_add(1);
+            self.world.mesh_edits = self.world.mesh_edits.wrapping_add(1);
         }
         expired.sort_unstable_by_key(|p| std::cmp::Reverse(p.0));
         for (slot, key) in expired {
-            let m = self.meshes.remove(&key).unwrap();
+            let m = self.world.meshes.remove(&key).unwrap();
             if let Some(dag) = m.dag_asset_id {
-                self.geom_streaming
-                    .unregister_asset(dag, retire, &self.deletions);
+                self.world
+                    .geom_streaming
+                    .unregister_asset(dag, retire, &self.shared.deletions);
             } else {
-                self.deletions.push(retire, m);
+                self.shared.deletions.push(retire, m);
             }
-            self.free_mesh_indices.push(slot);
+            if let Some(entry) = self.world.mesh_index_info.get_mut(slot as usize) {
+                *entry = None;
+            }
+            if let Some(entry) = self.world.mesh_dag_handles.get_mut(slot as usize) {
+                *entry = None;
+            }
+            self.world.free_mesh_indices.push(slot);
         }
         // A template can still shadow an aggregate even after the original
         // raster mesh expires. Share asset invalidation, keep independent ages.
-        self.rays
-            .retire_meshes(all, changed, gap, retire, &self.deletions);
+        self.world
+            .rays
+            .retire_meshes(all, changed, gap, retire, &self.shared.deletions);
     }
 }

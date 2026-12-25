@@ -66,7 +66,7 @@ pub trait RenderSystem: Send + Sync {
 ```
 
 - **跨特性零耦合资源协商**：特性 A 在 `request_resources` 中调用 `requests.request::<DemandToken>()`（底层开放 `HashSet<TypeId>`），特性 B 或 `RayScene` 在 `is_enabled` / `record` 中通过 `ctx.has_demand::<DemandToken>()` 按需激活生产者，无需硬编码枚举耦合。
-- **管线与持久状态自治**：每个特性包通过 `ctx.gpu_scene.features.get_or_init(|| ...)` 在 `FeatureStorage`（`TypeId` 索引）中懒加载私有管线集与持久缓冲；跨特性按名共享持久 Compute Buffer 必须使用 `BufferKey<T>`（运行时强制断言 `TypeId::of::<T>()` 一致，尺寸/用途变更时自动重分配并受 32 帧 LRU GC 管理）。
+- **管线与持久状态自治**：每个特性包通过 `ctx.gpu_scene.shared.features.get_or_init(|| ...)` 在设备共享 `FeatureStorage`（`TypeId` 索引）中懒加载私有管线集与持久缓冲，需要按视口隔离的状态（如自动曝光直方图 `ExposureState`）改用 `ctx.gpu_scene.viewport.features`；`GpuSceneCache` 的字段按生命周期分为 `shared` / `world` / `slots` / `viewport` 四层，特性包只能经这四个入口访问；跨特性按名共享持久 Compute Buffer 必须使用 `BufferKey<T>`（运行时强制断言 `TypeId::of::<T>()` 一致，尺寸/用途变更时自动重分配并受 32 帧 LRU GC 管理）。
 
 ### 3.3 纯 CPU 场景构建与无 UI 裁剪契约（`engine-runtime` / `engine-harness` / `citadel-studio`）
 - `SceneBuilder<'a>` 通过内部 `BuildTarget::{Runtime(&mut EngineRuntime), Cpu(&mut CpuSceneContext)}` 统一服务实时运行与纯 CPU 离线管线；`ScenePackage::build_cpu` 仅初始化 `World + AssetRegistry + IoPool + WorkerPool`，`ScenePackage::cook_cells(&World, &AssetRegistry, ...)` 与 `--bake-dags` 全程零 Vulkan 设备/线程依赖。
@@ -98,7 +98,7 @@ pub trait RenderSystem: Send + Sync {
 
 1. **禁止场景反向依赖**：任何 `engine-*` 或 `render-*` 包不得依赖任何 `scene-*` 包。
 2. **禁止渲染特性横向互赖**：任何 `render-*` 包及 `engine-render-core` 不得依赖任何 `render-*` 包（仅允许在 `engine-runtime` 中统一组装）。
-3. **核心渲染特性零 Vulkan 绑定与源码级零泄漏扫描**：所有通配 `render-*`（`render-ngx` 除外）生产依赖严禁包含 `engine-rhi-vulkan` 或 `ash`，源码严禁出现 `engine_rhi_vulkan`、`ash::vk`、`.gpu_scene.device`、`GpuBuffer::new`、`GpuImage::new`、`PipelinePool`、`SecondaryRecorder`；`engine-render-core/src/reconstruction.rs` 严禁导入 `engine_rhi_vulkan`（改用 `NativeDeviceHandle`），且 `engine-render-core` 零 `downcast_mut::<ResourceFrame>()`。
+3. **核心渲染特性零 Vulkan 绑定与源码级零泄漏扫描**：所有通配 `render-*`（`render-ngx` 除外）生产依赖严禁包含 `engine-rhi-vulkan` 或 `ash`，源码严禁出现 `engine_rhi_vulkan`、`ash::vk`、`.gpu_scene.device`、`.gpu_scene.shared.device`、`.shared.device`、`GpuBuffer::new`、`GpuImage::new`、`PipelinePool`、`SecondaryRecorder`；`engine-render-core/src/reconstruction.rs` 严禁导入 `engine_rhi_vulkan`（改用 `NativeDeviceHandle`），且 `engine-render-core` 零 `downcast_mut::<ResourceFrame>()`。
 4. **UI 零引擎/零渲染器耦合**：`engine-ui` 在工作区内**唯独只能依赖 `engine-telemetry`**。
 5. **Telemetry 极简底座**：`engine-telemetry` 在工作区内**只能依赖 `engine-core` 或 `engine-jobs`**。
 6. **UAF 动画独立于物理与移动执行器**：`engine-uaf` 不得依赖 `engine-mover` 或 `engine-physics`。

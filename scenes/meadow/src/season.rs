@@ -14,16 +14,15 @@ use engine_vfx::{
     SpriteAlign, SpriteBlend, SpriteRendererSpec, SpriteShape, VfxBurstEvent, VfxEmitterAsset,
     VfxRenderer, VfxSystemAsset, VfxSystemId, VfxWorld,
 };
+use engine_world::{DataLayerId, DataLayerState};
 use glam::{DVec3, Quat, Vec2, Vec3};
-use std::{
-    collections::VecDeque,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 pub const SEASON_CYCLE_SECONDS: f64 = 18.0;
+pub const MEADOW_GRASS_LAYER: DataLayerId = DataLayerId(1);
 
 #[inline]
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -64,16 +63,6 @@ impl MeadowClock {
     }
 }
 
-/// Interactive grass tuft record driven by wind sway + `GroundTrailField` character trampling.
-#[derive(Clone, Copy)]
-pub struct InteractiveGrass {
-    pub entity: EntityId,
-    pub base_pos: DVec3,
-    pub base_rot: Quat,
-    pub base_scale: Vec3,
-    pub phase: f32,
-}
-
 /// Wind-animated garment on the clothesline.
 #[derive(Clone, Copy)]
 pub struct HangingGarment {
@@ -92,87 +81,54 @@ pub struct SeasonalProp {
     pub base_scale: Vec3,
 }
 
-#[derive(Clone, Copy)]
-struct TrailStamp {
-    pos: Vec2,
-    dir: Vec2,
-    age_s: f32,
+/// Per-frame stride events: optional grass-trample stamp `(pos, dir)` and optional snow step `(pos, dir, is_left)`.
+struct TrailEvents {
+    trample: Option<(Vec2, Vec2)>,
+    step: Option<(Vec2, Vec2, bool)>,
 }
 
-/// Ring buffer tracking recent character footstep/run positions for interactive meadow grass trails.
+/// Stride tracker emitting GPU RVT grass-trample and winter snow-footprint stamps along the runner's path.
 #[derive(Default)]
 struct GroundTrailField {
-    stamps: VecDeque<TrailStamp>,
-    last_stamp_pos: Option<Vec2>,
+    last_trample_pos: Option<Vec2>,
     last_footprint_pos: Option<Vec2>,
     left_foot: bool,
 }
 
 impl GroundTrailField {
     fn clear(&mut self) {
-        self.stamps.clear();
-        self.last_stamp_pos = None;
+        self.last_trample_pos = None;
         self.last_footprint_pos = None;
     }
 
-    fn update(&mut self, dt: f32, runner_xz: Vec2, runner_dir: Vec2) -> Option<(Vec2, Vec2, bool)> {
-        for s in &mut self.stamps {
-            s.age_s += dt;
-        }
-        while self.stamps.back().is_some_and(|s| s.age_s > 5.0) {
-            self.stamps.pop_back();
-        }
-        // Record grass-bending trail stamp every ~0.35 m of motion
-        let should_stamp = self
-            .last_stamp_pos
-            .is_none_or(|prev| prev.distance_squared(runner_xz) >= 0.32 * 0.32);
-        if should_stamp {
-            self.last_stamp_pos = Some(runner_xz);
-            self.stamps.push_front(TrailStamp {
-                pos: runner_xz,
-                dir: runner_dir.normalize_or(Vec2::X),
-                age_s: 0.0,
-            });
-            while self.stamps.len() > 64 {
-                self.stamps.pop_back();
-            }
-        }
-        // Record discrete boot footprint every ~0.48 m for continuous sculpted Winter snow trenches!
-        let should_step = self
+    /// Returns `(optional_grass_trample_stamp, optional_snow_footstep)` based on runner stride distance.
+    fn update(
+        &mut self,
+        runner_xz: Vec2,
+        runner_dir: Vec2,
+    ) -> TrailEvents {
+        let dir = runner_dir.normalize_or(Vec2::X);
+        let trample = if self
+            .last_trample_pos
+            .is_none_or(|prev| prev.distance_squared(runner_xz) >= 0.32 * 0.32)
+        {
+            self.last_trample_pos = Some(runner_xz);
+            Some((runner_xz, dir))
+        } else {
+            None
+        };
+        let step = if self
             .last_footprint_pos
-            .is_none_or(|prev| prev.distance_squared(runner_xz) >= 0.48 * 0.48);
-        if should_step {
+            .is_none_or(|prev| prev.distance_squared(runner_xz) >= 0.48 * 0.48)
+        {
             self.last_footprint_pos = Some(runner_xz);
             let is_left = self.left_foot;
             self.left_foot = !self.left_foot;
-            Some((runner_xz, runner_dir.normalize_or(Vec2::X), is_left))
+            Some((runner_xz, dir, is_left))
         } else {
             None
-        }
-    }
-
-    /// Evaluate grass bend vector `(direction_xz, strength_0_to_1)` at a tuft position.
-    fn sample_grass_bend(&self, tuft_xz: Vec2) -> (Vec2, f32) {
-        let mut best_strength = 0.0_f32;
-        let mut best_dir = Vec2::X;
-        let radius = 1.15_f32;
-        for s in &self.stamps {
-            let d = tuft_xz - s.pos;
-            let dist_sq = d.length_squared();
-            if dist_sq < radius * radius {
-                let dist = dist_sq.sqrt();
-                let radial = 1.0 - (dist / radius);
-                let fade = (1.0 - s.age_s / 5.0).clamp(0.0, 1.0);
-                let w = radial * radial * (3.0 - 2.0 * radial) * fade;
-                if w > best_strength {
-                    best_strength = w;
-                    // Push blades outward away from trail centerline + slightly forward along stride
-                    let out = if dist > 0.05 { d / dist } else { s.dir };
-                    best_dir = (out * 0.72 + s.dir * 0.28).normalize_or(Vec2::X);
-                }
-            }
-        }
-        (best_dir, best_strength)
+        };
+        TrailEvents { trample, step }
     }
 }
 
@@ -468,7 +424,6 @@ pub(crate) struct SeasonControllerDesc {
     pub materials: SeasonalMaterials,
     pub rvt_vol: RvtVolumeId,
     pub runner_entity: EntityId,
-    pub interactive_grass: Vec<InteractiveGrass>,
     pub canopy_stages: [SeasonalProp; 3],
     pub bush_stage0: Vec<SeasonalProp>,
     pub bush_stage1: Vec<SeasonalProp>,
@@ -513,7 +468,6 @@ pub(crate) struct SeasonController {
     materials: SeasonalMaterials,
     rvt_vol: RvtVolumeId,
     runner_entity: EntityId,
-    interactive_grass: Vec<InteractiveGrass>,
     canopy_stages: [SeasonalProp; 3],
     bush_stage0: Vec<SeasonalProp>,
     bush_stage1: Vec<SeasonalProp>,
@@ -525,7 +479,8 @@ pub(crate) struct SeasonController {
     vfx_snow: VfxSystemId,
     vfx_step_puff: VfxSystemId,
     trail: GroundTrailField,
-    has_winter_stamps: bool,
+    /// `0` = none, `1` = Summer/Autumn RVT grass trampling, `2` = Winter RVT snow footprints.
+    active_stamp_mode: u8,
     has_footpath_stamps: bool,
     last_time: f64,
     vfx_accum: f32,
@@ -540,7 +495,6 @@ impl SeasonController {
             materials: desc.materials,
             rvt_vol: desc.rvt_vol,
             runner_entity: desc.runner_entity,
-            interactive_grass: desc.interactive_grass,
             canopy_stages: desc.canopy_stages,
             bush_stage0: desc.bush_stage0,
             bush_stage1: desc.bush_stage1,
@@ -552,7 +506,7 @@ impl SeasonController {
             vfx_snow: desc.vfx_snow,
             vfx_step_puff: desc.vfx_step_puff,
             trail: GroundTrailField::default(),
-            has_winter_stamps: false,
+            active_stamp_mode: 0,
             has_footpath_stamps: true,
             last_time: -1.0,
             vfx_accum: 0.0,
@@ -564,11 +518,11 @@ impl SeasonController {
         let t = self.clock.cycle_time(game_s) as f32;
         if self.last_time > t as f64 + 1.0 {
             self.trail.clear();
-            if self.has_winter_stamps {
+            if self.active_stamp_mode != 0 {
                 if let Some(rvt) = world.resource_mut::<RvtWorld>() {
                     rvt.clear_dynamic_stamps(self.rvt_vol);
                 }
-                self.has_winter_stamps = false;
+                self.active_stamp_mode = 0;
             }
         }
         self.last_time = t as f64;
@@ -735,17 +689,13 @@ impl SeasonController {
             apply_prop_visibility(world, fl, flower_vis);
         }
 
-        // Clothesline garments flutter in Summer/Autumn breeze, taken down in Winter
+        // Clothesline garments flutter in Summer/Autumn breeze, hidden cleanly via `VisibilityComponent` in Winter.
         let clothes_vis = 1.0 - smoothstep(10.8, 11.7, t);
         for &g in &self.garments {
             if clothes_vis < 0.02 {
-                world.set_world_transform(
-                    g.entity,
-                    g.base_pos - DVec3::Y * 40.0,
-                    g.base_rot,
-                    Some(Vec3::splat(0.001)),
-                );
+                world.set_visible(g.entity, false);
             } else {
+                world.set_visible(g.entity, true);
                 let sway = (t * 2.8 + g.phase).sin() * 0.16 + (t * 5.1 + g.phase * 1.7).sin() * 0.05;
                 let rot = g.base_rot * Quat::from_rotation_x(sway);
                 world.set_world_transform(g.entity, g.base_pos, rot, Some(Vec3::splat(clothes_vis)));
@@ -758,7 +708,26 @@ impl SeasonController {
             apply_prop_visibility(world, wp, snowman_vis);
         }
 
-        // 6. Keep runner seated smoothly on the rolling hillside & update `GroundTrailField`!
+        // O(1) GPU Data Layer toggle for zero-entity `FastGeo` Meadow Grass (buried in Winter snow!).
+        let target_grass_state = if winter_w > 0.65 {
+            DataLayerState::Loaded
+        } else {
+            DataLayerState::Activated
+        };
+        if world.data_layer_state(MEADOW_GRASS_LAYER) != target_grass_state {
+            let _ = world.set_data_layer_state(MEADOW_GRASS_LAYER, target_grass_state);
+        }
+
+        // Clear stale dynamic RVT stamps when transitioning between Summer/Autumn grass trample and Winter snow.
+        let desired_stamp_mode = if winter_w > 0.55 { 2u8 } else { 1u8 };
+        if self.active_stamp_mode != 0 && self.active_stamp_mode != desired_stamp_mode {
+            if let Some(rvt) = world.resource_mut::<RvtWorld>() {
+                rvt.clear_dynamic_stamps(self.rvt_vol);
+            }
+            self.active_stamp_mode = 0;
+        }
+
+        // 6. Keep runner seated smoothly on the rolling hillside & stamp GPU RVT grass trample / snow boot prints!
         let mut snow_step_pos: Option<DVec3> = None;
         if let Some(rpos) = world.world_position(self.runner_entity) {
             let rx = rpos.x as f32;
@@ -777,10 +746,27 @@ impl SeasonController {
             }
             let fwd3 = rrot * Vec3::Z;
             let fwd2 = Vec2::new(fwd3.x, fwd3.z).normalize_or(Vec2::X);
-            if let Some((step_xz, step_dir, is_left)) =
-                self.trail.update(dt.clamp(0.0, 0.05), Vec2::new(rx, rz), fwd2)
-                && winter_w > 0.55
-            {
+            let TrailEvents {
+                trample: trample_opt,
+                step: step_opt,
+            } = self.trail.update(Vec2::new(rx, rz), fwd2);
+            if desired_stamp_mode == 1 {
+                if let Some((pos_xz, dir_xz)) = trample_opt
+                    && let Some(rvt) = world.resource_mut::<RvtWorld>()
+                {
+                    rvt.add_dynamic_stamp(
+                        self.rvt_vol,
+                        GpuRvtStamp::grass_trample(
+                            self.rvt_vol,
+                            [pos_xz.x, pos_xz.y],
+                            [dir_xz.x, dir_xz.y],
+                            0.95,
+                            0.62,
+                        ),
+                    );
+                    self.active_stamp_mode = 1;
+                }
+            } else if let Some((step_xz, step_dir, is_left)) = step_opt {
                 let side = Vec2::new(-step_dir.y, step_dir.x) * if is_left { 0.22 } else { -0.22 };
                 let fx = step_xz.x + side.x;
                 let fz = step_xz.y + side.y;
@@ -802,61 +788,12 @@ impl SeasonController {
                     );
                     rvt.request_preload(self.rvt_vol, [f64::from(fx), f64::from(fz)], 4.5, 0);
                 }
-                self.has_winter_stamps = true;
+                self.active_stamp_mode = 2;
                 snow_step_pos = Some(DVec3::new(fx as f64, fy as f64, fz as f64));
             }
         }
 
-        // Reset snow footprint stamps cleanly outside Winter!
-        if winter_w < 0.25 && self.has_winter_stamps {
-            if let Some(rvt) = world.resource_mut::<RvtWorld>() {
-                rvt.clear_dynamic_stamps(self.rvt_vol);
-            }
-            self.has_winter_stamps = false;
-        }
-
-        // 7. Update interactive meadow grass tufts: breeze sway + real-time character trampling flatten + winter burial!
-        let grass_season_h = 1.0 - smoothstep(11.3, 12.3, t);
-        for g in &self.interactive_grass {
-            if grass_season_h < 0.02 {
-                world.set_world_transform(
-                    g.entity,
-                    g.base_pos - DVec3::Y * 1.5,
-                    g.base_rot,
-                    Some(Vec3::splat(0.001)),
-                );
-                continue;
-            }
-            let gx = g.base_pos.x as f32;
-            let gz = g.base_pos.z as f32;
-            let (bend_dir, bend_str) = self.trail.sample_grass_bend(Vec2::new(gx, gz));
-
-            // Gentle rolling meadow wind wave across world XZ
-            let wave = (t * 2.1 + gx * 0.35 + gz * 0.28 + g.phase).sin() * 0.14;
-            let wind_rot = Quat::from_rotation_z(-wave) * Quat::from_rotation_x(wave * 0.45);
-
-            // Real-time trampling push-down away from runner path (`up to 74 deg` flat!)
-            let trample_rot = if bend_str > 0.01 {
-                let axis = Vec3::new(-bend_dir.y, 0.0, bend_dir.x).normalize_or(Vec3::X);
-                Quat::from_axis_angle(axis, bend_str * 1.28)
-            } else {
-                Quat::IDENTITY
-            };
-
-            let scale = Vec3::new(
-                g.base_scale.x,
-                g.base_scale.y * grass_season_h * (1.0 - 0.35 * bend_str),
-                g.base_scale.z,
-            );
-            world.set_world_transform(
-                g.entity,
-                g.base_pos,
-                trample_rot * wind_rot * g.base_rot,
-                Some(scale),
-            );
-        }
-
-        // 8. Drive UE6 Niagara Seasonal Weather VFX (Summer Pollen / Autumn Leaves / Winter Snow + Step Puffs)!
+        // 7. Drive UE6 Niagara Seasonal Weather VFX (Summer Pollen / Autumn Leaves / Winter Snow + Step Puffs)!
         self.vfx_accum += dt.clamp(0.0, 0.05);
         if let Some(vfx) = world.resource_mut::<VfxWorld>() {
             if let Some(step_p) = snow_step_pos {
@@ -898,18 +835,17 @@ impl SeasonController {
 
 fn apply_prop_visibility(world: &mut engine_world::World, prop: SeasonalProp, vis: f32) {
     if vis < 0.02 {
-        world.set_world_transform(
-            prop.entity,
-            prop.base_pos - DVec3::Y * 45.0,
-            prop.base_rot,
-            Some(Vec3::splat(0.001)),
-        );
+        world.set_visible(prop.entity, false);
     } else {
-        world.set_world_transform(
-            prop.entity,
-            prop.base_pos,
-            prop.base_rot,
-            Some(prop.base_scale * vis),
-        );
+        let was_visible = world.is_visible(prop.entity);
+        world.set_visible(prop.entity, true);
+        if !was_visible || vis < 0.999 {
+            world.set_world_transform(
+                prop.entity,
+                prop.base_pos,
+                prop.base_rot,
+                Some(prop.base_scale * vis),
+            );
+        }
     }
 }

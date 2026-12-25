@@ -125,7 +125,7 @@ impl SkyLut {
 
 impl RenderSystem for SkyLut {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        let state = env.gpu_scene.features.get::<engine_render_core::SkyState>();
+        let state = env.gpu_scene.shared.features.get::<engine_render_core::SkyState>();
         match self {
             Self::Clouds => {
                 if !env.config.clouds_enabled() {
@@ -298,7 +298,7 @@ impl RenderSystem for Gtao {
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let t = &env.gpu_scene.targets;
+        let t = &env.gpu_scene.viewport.targets;
         let mut images = vec![RdgImageAccess::all(
             bb.gbuf_normal,
             RdgUsage::ShaderSampledRead,

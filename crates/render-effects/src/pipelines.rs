@@ -69,8 +69,8 @@ fn hdr_vfx_pipeline_desc<'a>(
 
 impl EffectsPipelines {
     pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
-        env.gpu_scene.features.get_or_init(|| {
-            let reg = &env.gpu_scene.pipeline_registry;
+        env.gpu_scene.shared.features.get_or_init(|| {
+            let reg = &env.gpu_scene.shared.pipeline_registry;
             let rays = env.gpu_scene.supports_ray_queries();
             let mut programs: Vec<(&'static str, &'static [u8])> = vec![
                 ("pcg_points", shaders::PCG_POINTS_COMP),

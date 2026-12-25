@@ -54,7 +54,7 @@ impl RenderSystem for Temporal {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         self.enabled(env.config)
             && (!matches!(self, Self::Shadow)
-                || env.snapshot.scene.primary_shadow_light_idx < env.gpu_scene.active_light_count)
+                || env.snapshot.scene.primary_shadow_light_idx < env.gpu_scene.world.active_light_count)
     }
 
     fn record(
@@ -65,7 +65,7 @@ impl RenderSystem for Temporal {
     ) -> Result<()> {
         let scene = env.gpu_scene;
         let frame = env.frame_buffers();
-        let t = &scene.targets;
+        let t = &scene.viewport.targets;
         let mut images = vec![
             Image::all(bb.motion_vectors, Access::ShaderSampledRead),
             Image::all(bb.gbuf_normal, Access::ShaderSampledRead),

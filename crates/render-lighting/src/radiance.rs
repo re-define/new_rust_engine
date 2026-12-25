@@ -222,7 +222,7 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
         } else {
             env.lighting.directional
         };
-        requested && env.gpu_scene.rays.surface() != 0
+        requested && env.gpu_scene.world.rays.surface() != 0
     }
 
     fn record(
@@ -260,7 +260,7 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
         let world = bb.get_custom::<LightingCacheFrame>().map(|f| f.cache);
         let scene = &env.gpu_scene;
         let f = env.frame_buffers();
-        let t = &scene.targets;
+        let t = &scene.viewport.targets;
         let pipes = crate::pipelines::LightingPipelines::get(env)?;
         // An independent consumer can request the volume without running a
         // diffuse gather. Sample visible receivers directly in that case.
@@ -287,8 +287,8 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
             cache: world.map_or(0, |c| c.address),
             feedback: f.feedback_buf.device_address,
             vis: t.vis64_buf.device_address,
-            tlas: scene.rays.surface(),
-            bindings: scene.rays.bindings,
+            tlas: scene.world.rays.surface(),
+            bindings: scene.world.rays.bindings,
             sky_sh: sky.sky_sh_bda,
             exitance: 0,
             gbuf: bb.gbuffer_slots(rdg),

@@ -168,7 +168,7 @@ impl RenderSystem for RayShadows {
         r.primary_shadows();
     }
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.config.shadows_enabled() && env.gpu_scene.rays.primary() != 0
+        env.config.shadows_enabled() && env.gpu_scene.world.rays.primary() != 0
     }
     fn record(
         &self,
@@ -189,7 +189,7 @@ impl RenderSystem for RayShadows {
             _pad: u32,
         }
         const _: () = assert!(std::mem::size_of::<RayShadowPush>() == 48);
-        let targets = &env.gpu_scene.targets;
+        let targets = &env.gpu_scene.viewport.targets;
         let fb = env.frame_buffers();
         let normal = bb.gbuf_normal;
         let mask = bb.shadow_mask;
@@ -201,14 +201,14 @@ impl RenderSystem for RayShadows {
         ];
         let cutouts = env.shadow_reads(rdg, &mut buffers);
         if cutouts == 0 {
-            let material = rdg.track_buffer(env.gpu_scene.material_table_buf.handle);
+            let material = rdg.track_buffer(env.gpu_scene.world.material_table_buf.handle);
             buffers.push((material, RdgBufferUsage::ComputeStorageRead));
         }
         let pc = RayShadowPush {
             cutouts,
             camera: fb.camera_buf.device_address,
             vis64: targets.vis64_buf.device_address,
-            tlas: env.gpu_scene.rays.primary(),
+            tlas: env.gpu_scene.world.rays.primary(),
             normal: rdg.image_info(normal).sampled_slot,
             mask: rdg.image_info(mask).storage_slot,
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
@@ -257,10 +257,10 @@ impl RenderSystem for Vsm {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         let scene = env.gpu_scene;
         env.config.shadows_enabled()
-            && scene.rays.primary() == 0
+            && scene.world.rays.primary() == 0
             && match self {
-                Self::Indexed => scene.draw_batches.iter().any(|b| b.cast_shadow),
-                Self::Invalidate => scene.active_instance_count > 0,
+                Self::Indexed => scene.world.draw_batches.iter().any(|b| b.cast_shadow),
+                Self::Invalidate => scene.world.active_instance_count > 0,
                 Self::Traverse | Self::Cull | Self::Check | Self::Retry | Self::CheckRetry => {
                     scene.clusters_active()
                 }
@@ -285,20 +285,20 @@ impl RenderSystem for Vsm {
             Invalidate => {
                 let fb = env.frame_buffers();
                 let cam_bda = fb.camera_buf.device_address;
-                let inst_bda = env.gpu_scene.instances_gpu_buf.device_address;
-                let inst_buf = rdg.track_buffer(env.gpu_scene.instances_gpu_buf.handle);
+                let inst_bda = env.gpu_scene.world.instances_gpu_buf.device_address;
+                let inst_buf = rdg.track_buffer(env.gpu_scene.world.instances_gpu_buf.handle);
                 let vsm_dyn_buf = rdg.track_buffer(vsm.dynamic_mask_buf.handle);
                 let dispatch_span = env.gpu_scene.active_dispatch_span();
                 let skins = rdg.track_buffer(fb.skins_gpu_buf.handle);
-                let materials = rdg.track_buffer(env.gpu_scene.material_table_buf.handle);
+                let materials = rdg.track_buffer(env.gpu_scene.world.material_table_buf.handle);
                 let inv_pc = VsmInvalidPush {
                     skin_mats_bda: fb.skins_gpu_buf.device_address,
                     camera_bda: cam_bda,
                     instances_bda: inst_bda,
                     vsm_frame_bda: fb.vsm_frame_buf.device_address,
                     vsm_dynamic_mask_bda: vsm.dynamic_mask_buf.device_address,
-                    dyn_count: env.gpu_scene.active_dyn_span,
-                    static_low: env.gpu_scene.active_static_low,
+                    dyn_count: env.gpu_scene.world.active_dyn_span,
+                    static_low: env.gpu_scene.world.active_static_low,
                 };
                 rdg.add_system(
                     "VsmInvalidateDynamicPass",
@@ -319,16 +319,16 @@ impl RenderSystem for Vsm {
                 );
             }
             Mark => {
-                let vis64_bda = env.gpu_scene.targets.vis64_buf.device_address;
+                let vis64_bda = env.gpu_scene.viewport.targets.vis64_buf.device_address;
                 let fb = env.frame_buffers();
                 let cam_bda = fb.camera_buf.device_address;
-                let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
+                let vis64_buf = rdg.track_buffer(env.gpu_scene.viewport.targets.vis64_buf.handle);
                 let vsm_wanted_buf = rdg.track_buffer(vsm.wanted_buf.handle);
                 // Mark uses atomic OR. Its request mask belongs to the VSM
                 // backend even when visibility comes from a custom renderer.
                 rdg.fill_buffer("ClearVsmWantedBuf", vsm_wanted_buf, 0);
-                let w = env.gpu_scene.targets.width;
-                let h = env.gpu_scene.targets.height;
+                let w = env.gpu_scene.viewport.targets.width;
+                let h = env.gpu_scene.viewport.targets.height;
                 let mark_pc = VsmMarkPush {
                     camera_bda: cam_bda,
                     vsm_frame_bda: fb.vsm_frame_buf.device_address,
@@ -441,15 +441,15 @@ impl RenderSystem for Vsm {
                 let vsm_pool_id = ctx.res.pool;
                 let smask_id = bb.shadow_mask;
                 let nrm_id = bb.gbuf_normal;
-                let vis64_bda = env.gpu_scene.targets.vis64_buf.device_address;
+                let vis64_bda = env.gpu_scene.viewport.targets.vis64_buf.device_address;
                 let fb = env.frame_buffers();
                 let cam_bda = fb.camera_buf.device_address;
-                let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
+                let vis64_buf = rdg.track_buffer(env.gpu_scene.viewport.targets.vis64_buf.handle);
                 let vsm_depth_buf = rdg.track_buffer(vsm.depth_buf.handle);
                 let vsm_tags_buf = rdg.track_buffer(vsm.tags_buf.handle);
                 let vsm_mapping_buf = rdg.track_buffer(vsm.mapping_buf.handle);
-                let w = env.gpu_scene.targets.width;
-                let h = env.gpu_scene.targets.height;
+                let w = env.gpu_scene.viewport.targets.width;
+                let h = env.gpu_scene.viewport.targets.height;
                 let smap_far_info = rdg.image_info(smap_far_id);
                 let inv_shadow_far_res = 1.0 / (smap_far_info.extent.width.max(1) as f32);
                 let mask_pc = ShadowMaskPush {

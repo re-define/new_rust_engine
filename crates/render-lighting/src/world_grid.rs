@@ -37,7 +37,7 @@ const _: () = assert!(std::mem::size_of::<OcclusionScanPush>() == shaders::OCCLU
 pub(crate) struct WorldLightGrid;
 impl RenderSystem for WorldLightGrid {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.gpu_scene.rays.surface() != 0 || env.lighting.grid != WorldGridDemand::None
+        env.gpu_scene.world.rays.surface() != 0 || env.lighting.grid != WorldGridDemand::None
     }
     fn record(
         &self,
@@ -95,12 +95,12 @@ impl RenderSystem for WorldOccluders {
         let grid = rdg.track_buffer(fb.world_light_grid.handle);
         let pipes = crate::pipelines::LightingPipelines::get(env)?;
         if dispatch_span > 0 {
-            let instances = rdg.track_buffer(scene.instances_gpu_buf.handle);
+            let instances = rdg.track_buffer(scene.world.instances_gpu_buf.handle);
             let packed_spans =
-                u64::from(scene.active_dyn_span) | (u64::from(scene.active_static_low) << 32);
+                u64::from(scene.world.active_dyn_span) | (u64::from(scene.world.active_static_low) << 32);
             let push = WorldOccludersPush {
                 camera: fb.camera_buf.device_address,
-                instances: scene.instances_gpu_buf.device_address,
+                instances: scene.world.instances_gpu_buf.device_address,
                 packed_spans,
             };
             rdg.add_system(

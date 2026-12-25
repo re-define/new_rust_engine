@@ -281,9 +281,9 @@ pub fn add_visibility_systems(g: &mut RenderSystemGraph) {
 impl RenderSystem for VisibilityStage {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         let scene = env.gpu_scene;
-        let has_traditional = scene.active_instance_count > 0 && !scene.draw_batches.is_empty();
+        let has_traditional = scene.world.active_instance_count > 0 && !scene.world.draw_batches.is_empty();
         match *self {
-            InstancePatches => scene.dirty_patch_count > 0,
+            InstancePatches => scene.world.dirty_patch_count > 0,
             Clear | Hardware(Phase::Main) | HiZ(Phase::Main) => true,
             Hardware(Phase::Recovery) | HiZ(Phase::Recovery) => {
                 has_traditional || scene.clusters_active()
@@ -344,7 +344,7 @@ impl RenderSystem for VisibilityStage {
                         .config
                         .options
                         .rays
-                        .screen_first(scene.rays.surface() != 0),
+                        .screen_first(scene.world.rays.surface() != 0),
             ),
         }
         Ok(())

@@ -145,6 +145,8 @@ fn render_features_and_reconstruction_have_zero_vulkan_leaks() {
         "engine_rhi_vulkan",
         "ash::vk",
         ".gpu_scene.device",
+        ".gpu_scene.shared.device",
+        ".shared.device",
         "GpuBuffer::new",
         "GpuImage::new",
         "PipelinePool",

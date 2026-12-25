@@ -1,3 +1,4 @@
+use crate::VisibilityComponent;
 use crate::block_soa::{self, BLOCK_ENTITY_CAPACITY, EntityRowData};
 use crate::light::LightComponent;
 use crate::scene_graph::SceneGraph;
@@ -822,6 +823,30 @@ impl World {
             self.hierarchy.mark_dirty(id);
         }
         self.emit_structural(crate::StructuralEvent::TransformChanged { entity: id, tags });
+    }
+
+    /// Toggle an entity's render visibility via `VisibilityComponent` without relocating it.
+    pub fn set_visible(&mut self, id: EntityId, visible: bool) -> bool {
+        if !self.is_alive(id) {
+            return false;
+        }
+        if let Some(vis) = self.component::<VisibilityComponent>(id)
+            && vis.0 == visible
+        {
+            return true;
+        }
+        if let Some(vis) = self.component_mut::<VisibilityComponent>(id) {
+            vis.0 = visible;
+            true
+        } else {
+            self.insert_component(id, VisibilityComponent(visible))
+        }
+    }
+
+    /// Return whether `id` is currently marked visible by `VisibilityComponent`.
+    pub fn is_visible(&self, id: EntityId) -> bool {
+        self.component::<VisibilityComponent>(id)
+            .is_some_and(|v| v.0)
     }
 
     /// Simulation and spatial bits. Render flags in scene descriptions become

@@ -2,20 +2,20 @@
 use crate::{GpuSceneCache, GpuStreamStats, cluster_args, layout::feedback};
 
 pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
-    let gpu_fb = &gpu_scene.last_gpu_feedback;
-    let ca = &gpu_scene.last_cluster_args;
+    let gpu_fb = &gpu_scene.slots.last_gpu_feedback;
+    let ca = &gpu_scene.slots.last_cluster_args;
 
-    st.svt_io = gpu_scene.vt.io_stats();
-    st.svt_tiles_resident = gpu_scene.vt.stats.tiles_resident;
-    st.svt_tiles_capacity = gpu_scene.vt.stats.tiles_capacity;
-    st.svt_tiles_uploaded_this_frame = gpu_scene.vt.stats.tiles_uploaded_this_frame;
-    st.svt_cache_hits = gpu_scene.vt.stats.cache_hits;
-    st.svt_cache_misses = gpu_scene.vt.stats.misses;
-    st.svt_tiles_evicted = gpu_scene.vt.stats.evicted;
-    st.svt_feedback_probe_failures = gpu_scene.svt_feedback_probe_failures;
-    st.svt_feedback_requests = gpu_scene.vt.stats.feedback_unique_requests;
-    st.svt_residency_mip_bias = gpu_scene.vt.stats.residency_mip_bias;
-    st.candidate_triangles = gpu_scene.candidate_triangles;
+    st.svt_io = gpu_scene.world.vt.io_stats();
+    st.svt_tiles_resident = gpu_scene.world.vt.stats.tiles_resident;
+    st.svt_tiles_capacity = gpu_scene.world.vt.stats.tiles_capacity;
+    st.svt_tiles_uploaded_this_frame = gpu_scene.world.vt.stats.tiles_uploaded_this_frame;
+    st.svt_cache_hits = gpu_scene.world.vt.stats.cache_hits;
+    st.svt_cache_misses = gpu_scene.world.vt.stats.misses;
+    st.svt_tiles_evicted = gpu_scene.world.vt.stats.evicted;
+    st.svt_feedback_probe_failures = gpu_scene.slots.svt_feedback_probe_failures;
+    st.svt_feedback_requests = gpu_scene.world.vt.stats.feedback_unique_requests;
+    st.svt_residency_mip_bias = gpu_scene.world.vt.stats.residency_mip_bias;
+    st.candidate_triangles = gpu_scene.world.candidate_triangles;
     st.effective_indexed_tris_main = gpu_fb.raw[feedback::INDEXED_TRIS];
     st.frustum_visible = gpu_fb.raw[feedback::FRUSTUM_VISIBLE];
     st.hiz_culled_pass1 = gpu_fb.raw[feedback::HIZ_DEFERRED];
@@ -75,11 +75,11 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.vsm_cache_hits = gpu_fb.raw[feedback::VSM_CACHE_HITS];
     st.vsm_dirty_updates = gpu_fb.raw[feedback::VSM_DIRTY];
     st.vsm_pool_used = gpu_fb.raw[feedback::VSM_ADMITTED];
-    st.mesh_shader_active = gpu_scene.device.supports_mesh_shader;
-    st.dag_assets_baked = gpu_scene.dag_assets_baked;
-    st.dag_cache_hits = gpu_scene.dag_cache_hits;
-    st.dag_cache_misses = gpu_scene.dag_cache_misses;
-    st.dag_instances_active = gpu_scene.active_dag_instance_count;
+    st.mesh_shader_active = gpu_scene.shared.device.supports_mesh_shader;
+    st.dag_assets_baked = gpu_scene.world.dag_assets_baked;
+    st.dag_cache_hits = gpu_scene.world.dag_cache_hits;
+    st.dag_cache_misses = gpu_scene.world.dag_cache_misses;
+    st.dag_instances_active = gpu_scene.world.active_dag_instance_count;
     use cluster_args as key;
     let demand = |record: u32| ca[record as usize + 3];
     let peak = |levels: [u32; key::BVH_LEVELS]| levels.map(demand).into_iter().max().unwrap_or(0);
@@ -114,14 +114,14 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.tri_clusters_recovered = ca[cluster_args::STAT_CLUSTERS_RECOVERED];
     st.soft_tri_clusters_rendered = ca[cluster_args::STAT_SW_TRI_CLUSTERS];
     st.bvh_nodes_hiz_culled = ca[cluster_args::STAT_BVH_HIZ_CULLED];
-    st.gpu_scene_instances = gpu_scene.active_instance_count;
+    st.gpu_scene_instances = gpu_scene.world.active_instance_count;
     st.lights = [
-        gpu_scene.light_load[0],
-        gpu_scene.active_light_count,
-        gpu_scene.light_load[1],
+        gpu_scene.world.light_load[0],
+        gpu_scene.world.active_light_count,
+        gpu_scene.world.light_load[1],
     ];
-    st.static_blocks = gpu_scene.static_blocks;
-    st.gpu_scene_dirty_patches = gpu_scene.dirty_patch_count;
+    st.static_blocks = gpu_scene.world.static_blocks;
+    st.gpu_scene_dirty_patches = gpu_scene.world.dirty_patch_count;
     st.voxel_bricks_rendered = ca[cluster_args::STAT_HW_BRICKS];
     st.soft_bricks_rendered = ca[cluster_args::STAT_SW_BRICKS];
     st.voxel_clusters_visible = ca[cluster_args::STAT_VOXEL_CLUSTERS];
@@ -168,17 +168,17 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.pooled_meshes = gpu_scene.pooled_mesh_count() as u32;
     st.pooled_materials = gpu_scene.pooled_material_count() as u32;
     st.pooled_programs = gpu_scene.pooled_program_count() as u32;
-    st.virtual_textures_registered = gpu_scene.vt.len() as u32;
-    st.rvt_volumes = gpu_scene.rvt.volume_count();
-    st.rvt_writers = gpu_scene.rvt.writers().len() as u32;
-    st.rvt_stats = gpu_scene.rvt.aggregate_stats();
+    st.virtual_textures_registered = gpu_scene.world.vt.len() as u32;
+    st.rvt_volumes = gpu_scene.world.rvt.volume_count();
+    st.rvt_writers = gpu_scene.world.rvt.writers().len() as u32;
+    st.rvt_stats = gpu_scene.world.rvt.aggregate_stats();
     st.tess_clusters = ca[cluster_args::STAT_TESS_CLUSTERS];
     st.tess_immediate_tris = ca[cluster_args::STAT_TESS_IMMEDIATE_TRIS];
     st.tess_split_patches = ca[cluster_args::STAT_TESS_SPLIT_PATCHES];
     st.tess_visible_patches = ca[cluster_args::STAT_TESS_VISIBLE_PATCHES];
     st.tess_patch_tris = ca[cluster_args::STAT_TESS_PATCH_TRIS];
     st.tess_occluded_patches = ca[cluster_args::STAT_TESS_OCCLUDED_PATCHES];
-    let gs = gpu_scene.geom_streaming.stats;
+    let gs = gpu_scene.world.geom_streaming.stats;
     st.geom_root_pages_resident = gs.root_pages_resident;
     st.geom_root_pages_capacity = gs.root_pages_capacity;
     st.geom_stream_pages_resident = gs.stream_pages_resident;
@@ -192,11 +192,11 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.geom_prefetched_pages = gs.prefetched_pages;
     st.geom_shadow_requests = gs.shadow_requests;
     st.geom_shadow_installs = gs.shadow_installs;
-    st.geom_feedback_probe_failures = gpu_scene.geom_feedback_probe_failures;
+    st.geom_feedback_probe_failures = gpu_scene.slots.geom_feedback_probe_failures;
     st.geom_active_used_pages = gs.active_used_pages;
     st.geom_io_pending = gs.io_pending;
     st.geom_total_streamable_bytes = gs.total_streamable_bytes;
     st.geom_resident_vram_bytes = gs.resident_vram_bytes;
-    st.assembly_instances_active = gpu_scene.active_assembly_instance_count;
+    st.assembly_instances_active = gpu_scene.world.active_assembly_instance_count;
     st.assembly_parts_shared = gpu_scene.assembly_parts_used();
 }

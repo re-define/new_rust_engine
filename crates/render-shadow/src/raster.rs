@@ -36,7 +36,7 @@ pub(super) fn record(
     };
     let mut buffer_accesses = vec![
         (
-            rdg.track_buffer(scene.instances_gpu_buf.handle),
+            rdg.track_buffer(scene.world.instances_gpu_buf.handle),
             RdgBufferUsage::GraphicsStorageRead,
         ),
         (
@@ -71,7 +71,7 @@ pub(super) fn record(
         VsmRaster::zeroed()
     };
     let casters: Vec<_> = scene
-        .draw_batches
+        .world.draw_batches
         .iter()
         .copied()
         .filter(|b| {
@@ -83,7 +83,7 @@ pub(super) fn record(
         })
         .collect();
     let cam_bda = fb.camera_buf.device_address;
-    let inst_bda = scene.instances_gpu_buf.device_address;
+    let inst_bda = scene.world.instances_gpu_buf.device_address;
     let skin_bda = fb.skins_gpu_buf.device_address;
     let dag_active = scene.clusters_active();
     let depth_format = if virtual_pages {

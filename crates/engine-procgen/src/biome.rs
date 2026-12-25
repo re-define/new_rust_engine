@@ -46,8 +46,13 @@ pub struct PcgPlacement {
     pub density: f32,
 }
 
-fn biome_rng(seed: u64) -> crate::rng::Rng {
-    crate::rng::Rng::with_salt(seed, 0x517c_c1b7_2722_0a95)
+fn biome_candidate_rng(seed: u64, cx: i32, cz: i32, rule_idx: usize, k: usize) -> crate::rng::Rng {
+    let mixed = seed
+        ^ (cx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (cz as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ (rule_idx as u64).wrapping_mul(0x94d0_49bb_1331_11eb)
+        ^ (k as u64).wrapping_mul(0xd6e8_feb8_6659_fd93);
+    crate::rng::Rng::with_salt(mixed, 0x517c_c1b7_2722_0a95)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -166,7 +171,8 @@ where
     )
 }
 
-/// Extended PCG evaluator with O(1) cross-layer Poisson exclusion and continuous steepness density.
+/// Extended PCG evaluator with O(1) cross-layer Poisson exclusion, continuous steepness density,
+/// and 3×3 deterministic halo neighbor seeding eliminating chunk-border dead-zone corridors.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_pcg_chunk_ex<H, N, S, E>(
     pattern: &dyn PointPattern,
@@ -189,86 +195,198 @@ where
         size: chunk_size,
         seed,
     } = chunk;
-    let mut rng = biome_rng(seed);
-    let mut out = Vec::new();
+    let cx = (origin_x / chunk_size.max(1e-4)).round() as i32;
+    let cz = (origin_z / chunk_size.max(1e-4)).round() as i32;
+
     let max_rule_r = rules
         .iter()
         .map(|r| r.competition_radius)
-        .fold(1.0_f32, f32::max);
+        .fold(0.0_f32, f32::max);
+    // Exact 3-tier boundary decomposition (`Tier 0 Interiors -> Tier 1 Decoupled Edges -> Tier 2 Corners`):
+    // - Tier 0: `dist_x >= h && dist_z >= h` (separated from other chunks' interiors by >= 2h > r)
+    // - Tier 1: `(dist_x < h && dist_z >= c)` or `(dist_z < h && dist_x >= c)` where `c = 1.75 * h`.
+    //   Any X-edge and Z-edge are separated by >= sqrt(0.75^2 + 0.75^2) * h = 1.0607 * h > h, so every
+    //   edge strip in the infinite 2D plane is 100% mutually independent and depends ONLY on Tier 0!
+    // - Tier 2: corner patches (`dist_x < c && dist_z < c` outside Tier 0), separated by `L - 2c >= h`
+    //   and depending ONLY on the 4 adjacent Tier 0 interiors + 4 adjacent Tier 1 edges inside the 3×3!
+    let use_halo = max_rule_r > 0.1 && chunk_size >= max_rule_r * 4.5;
+    let h = max_rule_r;
+    let c = 1.75 * h;
+
     let mut shared_grid = if options.cross_layer_exclusion {
-        Some(PoissonHashGrid::new(max_rule_r))
+        Some(PoissonHashGrid::new(max_rule_r.max(1.0)))
     } else {
         None
     };
+    let mut local_grids: Vec<Option<PoissonHashGrid>> = rules
+        .iter()
+        .map(|r| {
+            if options.cross_layer_exclusion {
+                None
+            } else {
+                Some(PoissonHashGrid::new(r.competition_radius.max(1.0)))
+            }
+        })
+        .collect();
 
-    for rule in rules {
-        let mut local_grid = if options.cross_layer_exclusion {
-            None
-        } else {
-            Some(PoissonHashGrid::new(rule.competition_radius.max(1.0)))
-        };
+    #[derive(Clone, Copy)]
+    struct Candidate {
+        ncx: i32,
+        ncz: i32,
+        k: usize,
+        x: f32,
+        y: f32,
+        z: f32,
+        yaw: f32,
+        scale: f32,
+        density: f32,
+    }
+
+    let x0 = origin_x;
+    let x1 = origin_x + chunk_size;
+    let z0 = origin_z;
+    let z1 = origin_z + chunk_size;
+
+    let mut out = Vec::new();
+    let offsets: &[(i32, i32)] = if use_halo {
+        &[
+            (-1, -1),
+            (0, -1),
+            (1, -1),
+            (-1, 0),
+            (0, 0),
+            (1, 0),
+            (-1, 1),
+            (0, 1),
+            (1, 1),
+        ]
+    } else {
+        &[(0, 0)]
+    };
+
+    for (rule_idx, rule) in rules.iter().enumerate() {
         let grid_side = ((rule.candidates_per_chunk as f32).sqrt().ceil() as usize).max(2);
-        let cell_w = (chunk_size - 2.0) / grid_side as f32;
+        let cell_w = chunk_size / grid_side as f32;
         let has_radius = rule.competition_radius > 0.1;
 
-        for k in 0..rule.candidates_per_chunk {
-            let gx = k % grid_side;
-            let gz = (k / grid_side) % grid_side;
-            let [dx, dz] = pattern.offset([gx, gz], [rng.range(0.08, 0.92), rng.range(0.08, 0.92)]);
-            let x = origin_x + 1.0 + (gx as f32 + dx) * cell_w;
-            let z = origin_z + 1.0 + (gz as f32 + dz) * cell_w;
-            if exclude_fn(x, z) {
-                continue;
-            }
-            if shore_dist_fn(x, z) < rule.min_shore_dist {
-                continue;
-            }
-            let y = height_fn(x, z);
-            if y < rule.min_altitude || y > rule.max_altitude {
-                continue;
-            }
-            let n = normal_fn(x, z);
-            if n.y < rule.min_normal_y || n.y > rule.max_normal_y {
-                continue;
-            }
-            // Continuous steepness density field (smoothstep ramp near min_normal_y).
-            let density = if options.steepness_falloff > 1e-4 {
-                let t = ((n.y - rule.min_normal_y) / options.steepness_falloff).clamp(0.0, 1.0);
-                let smooth = t * t * (3.0 - 2.0 * t);
-                if rng.range(0.0, 1.0) > smooth {
-                    continue;
-                }
-                smooth
-            } else {
-                1.0
-            };
+        let mut tiers: [Vec<Candidate>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for &(ox, oz) in offsets {
+            let ncx = cx + ox;
+            let ncz = cz + oz;
+            let n_origin_x = origin_x + ox as f32 * chunk_size;
+            let n_origin_z = origin_z + oz as f32 * chunk_size;
 
-            if let Some(ref mut g) = shared_grid {
-                if g.conflicts(x, z, rule.competition_radius) {
+            for k in 0..rule.candidates_per_chunk {
+                let mut rng = biome_candidate_rng(seed, ncx, ncz, rule_idx, k);
+                let gx = k % grid_side;
+                let gz = (k / grid_side) % grid_side;
+                let jx = rng.range(0.08, 0.92);
+                let jz = rng.range(0.08, 0.92);
+                let [dx, dz] = pattern.offset([gx, gz], [jx, jz]);
+                let x = n_origin_x + (gx as f32 + dx) * cell_w;
+                let z = n_origin_z + (gz as f32 + dz) * cell_w;
+
+                let tier = if use_halo {
+                    let lx = (x - n_origin_x).clamp(0.0, chunk_size);
+                    let lz = (z - n_origin_z).clamp(0.0, chunk_size);
+                    let dist_x = lx.min(chunk_size - lx);
+                    let dist_z = lz.min(chunk_size - lz);
+                    if dist_x >= h && dist_z >= h {
+                        0usize
+                    } else if dist_x < c && dist_z < c {
+                        // Only the 4 corners of chunk `(0, 0)` can affect or belong to `(0, 0)`.
+                        let near_x = (x - x0).abs() < c || (x - x1).abs() < c;
+                        let near_z = (z - z0).abs() < c || (z - z1).abs() < c;
+                        if !near_x || !near_z {
+                            continue;
+                        }
+                        2usize
+                    } else {
+                        // Only the 4 seams touching `(0, 0)` (vertical `x0`/`x1` and horizontal `z0`/`z1`)
+                        // can interact with `(0, 0)`'s edges or corners.
+                        let on_x_seam =
+                            dist_x < h && ((x - x0).abs() < h || (x - x1).abs() < h);
+                        let on_z_seam =
+                            dist_z < h && ((z - z0).abs() < h || (z - z1).abs() < h);
+                        if !on_x_seam && !on_z_seam {
+                            continue;
+                        }
+                        1usize
+                    }
+                } else {
+                    0usize
+                };
+
+                if exclude_fn(x, z) || shore_dist_fn(x, z) < rule.min_shore_dist {
                     continue;
                 }
-                if has_radius {
-                    g.insert(x, z, rule.competition_radius);
-                }
-            } else if let Some(ref mut g) = local_grid {
-                if has_radius && g.conflicts(x, z, rule.competition_radius) {
+                let y = height_fn(x, z);
+                if y < rule.min_altitude || y > rule.max_altitude {
                     continue;
                 }
-                if has_radius {
-                    g.insert(x, z, rule.competition_radius);
+                let n = normal_fn(x, z);
+                if n.y < rule.min_normal_y || n.y > rule.max_normal_y {
+                    continue;
+                }
+                let density = if options.steepness_falloff > 1e-4 {
+                    let t = ((n.y - rule.min_normal_y) / options.steepness_falloff)
+                        .clamp(0.0, 1.0);
+                    let smooth = t * t * (3.0 - 2.0 * t);
+                    if rng.range(0.0, 1.0) > smooth {
+                        continue;
+                    }
+                    smooth
+                } else {
+                    1.0
+                };
+                let yaw = rng.range(0.0, std::f32::consts::TAU);
+                let scale = rng.range(rule.scale_range[0], rule.scale_range[1]);
+                tiers[tier].push(Candidate {
+                    ncx,
+                    ncz,
+                    k,
+                    x,
+                    y,
+                    z,
+                    yaw,
+                    scale,
+                    density,
+                });
+            }
+        }
+
+        for tier_cands in &tiers {
+            for cand in tier_cands {
+                if let Some(ref mut g) = shared_grid {
+                    if g.conflicts(cand.x, cand.z, rule.competition_radius) {
+                        continue;
+                    }
+                    if has_radius {
+                        g.insert(cand.x, cand.z, rule.competition_radius);
+                    }
+                } else if let Some(ref mut g) = local_grids[rule_idx] {
+                    if has_radius && g.conflicts(cand.x, cand.z, rule.competition_radius) {
+                        continue;
+                    }
+                    if has_radius {
+                        g.insert(cand.x, cand.z, rule.competition_radius);
+                    }
+                }
+
+                if cand.ncx == cx && cand.ncz == cz {
+                    out.push(PcgPlacement {
+                        layer_id: rule.layer_id,
+                        position: Vec3::new(cand.x, cand.y, cand.z),
+                        yaw: cand.yaw,
+                        scale: cand.scale,
+                        variant: cand.k,
+                        density: cand.density,
+                    });
                 }
             }
-
-            out.push(PcgPlacement {
-                layer_id: rule.layer_id,
-                position: Vec3::new(x, y, z),
-                yaw: rng.range(0.0, std::f32::consts::TAU),
-                scale: rng.range(rule.scale_range[0], rule.scale_range[1]),
-                variant: k,
-                density,
-            });
         }
     }
+
     out
 }
 
@@ -313,10 +431,61 @@ mod tests {
         };
         assert_eq!(
             scatter(&Grid, 1),
-            [Vec3::new(2., 0., -2.), Vec3::new(2., 0., 2.)]
+            [Vec3::new(2.5, 0., -2.5), Vec3::new(2.5, 0., 2.5)]
         );
         assert_eq!(scatter(&Scatter, 5), scatter(&Scatter, 5));
         assert_ne!(scatter(&Scatter, 5), scatter(&Scatter, 6));
+    }
+
+    #[test]
+    fn halo_neighbor_sampling_eliminates_border_dead_zone_without_cross_seam_overlaps() {
+        let rule = BiomeLayerRule {
+            layer_id: 1,
+            min_altitude: 0.0,
+            max_altitude: 100.0,
+            min_normal_y: 0.5,
+            max_normal_y: 1.0,
+            min_shore_dist: 0.0,
+            competition_radius: 4.0,
+            scale_range: [1.0, 1.0],
+            candidates_per_chunk: 256,
+        };
+        let mut all = Vec::new();
+        for cz in 0..2 {
+            for cx in 0..2 {
+                let chunk_pts = evaluate_pcg_chunk(
+                    &Scatter,
+                    PcgChunk {
+                        origin: [cx as f32 * 32.0, cz as f32 * 32.0],
+                        size: 32.0,
+                        seed: 42,
+                    },
+                    std::slice::from_ref(&rule),
+                    |_, _| 10.0,
+                    |_, _| Vec3::Y,
+                    |_, _| 50.0,
+                    |_, _| false,
+                );
+                all.extend(chunk_pts);
+            }
+        }
+        // Verify placements populate within the old 1.0 m chunk border dead-zone!
+        assert!(
+            all.iter().any(|p| (p.position.x - 32.0).abs() < 1.0 || (p.position.z - 32.0).abs() < 1.0),
+            "expected seamless placements inside former 1.0 m chunk-border corridor"
+        );
+        // Verify NO two placements across the 2×2 chunk seams violate the 4.0 m exclusion radius!
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                let d2 = (all[i].position.x - all[j].position.x).powi(2)
+                    + (all[i].position.z - all[j].position.z).powi(2);
+                assert!(
+                    d2 >= 4.0 * 4.0 - 1e-3,
+                    "cross-chunk seam Poisson overlap violated: dist = {}",
+                    d2.sqrt()
+                );
+            }
+        }
     }
 
     #[test]

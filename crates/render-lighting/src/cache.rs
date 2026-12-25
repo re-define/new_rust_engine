@@ -71,7 +71,7 @@ fn prepare(
     bb: &mut RenderBlackboard,
 ) -> Result<Work> {
     let scene = &env.gpu_scene;
-    let t = &scene.targets;
+    let t = &scene.viewport.targets;
     let f = env.frame_buffers();
     // One blue-noise path per tile. A G-buffer seed is not a material
     // vertex. The final slot is reserved for a cache or sky continuation.
@@ -96,17 +96,17 @@ fn prepare(
         vertices: vertices.address,
         sums: sums.address,
         vis: t.vis64_buf.device_address,
-        tlas: scene.rays.surface(),
-        bindings: scene.rays.bindings,
+        tlas: scene.world.rays.surface(),
+        bindings: scene.world.rays.bindings,
         feedback: f.feedback_buf.device_address,
         exitance: 0,
         gbuf: bb.gbuffer_slots(rdg),
         motion: rdg.image_info(bb.motion_vectors).sampled_slot,
         paths,
         exposure: 0,
-        noise: scene.lighting_luts.blue_noise,
+        noise: scene.shared.lighting_luts.blue_noise,
         sky: rdg.image_info(sky.prefilter).sampled_slot,
-        brdf: scene.lighting_luts.brdf,
+        brdf: scene.shared.lighting_luts.brdf,
         reflections: u32::from(env.config.options.reflections == SurfaceMode::Hybrid),
         _pad: 0,
     };
@@ -148,7 +148,7 @@ impl RenderSystem for LightingCache {
                 .context("missing world cache resources")?
         };
         let scene = &env.gpu_scene;
-        let t = &scene.targets;
+        let t = &scene.viewport.targets;
         let f = env.frame_buffers();
         let p = crate::pipelines::LightingPipelines::get(env)?;
         let mut buffers = vec![(
@@ -203,7 +203,7 @@ impl RenderSystem for LightingCache {
                     buffers.push((rdg.track_buffer(b.handle), Read));
                 }
                 if !ray {
-                    buffers.push((rdg.track_buffer(scene.material_table_buf.handle), Read));
+                    buffers.push((rdg.track_buffer(scene.world.material_table_buf.handle), Read));
                 }
                 for i in [bb.gbuf_normal, bb.gbuf_albedo, bb.motion_vectors] {
                     images.push(Image::all(i, RdgUsage::ShaderSampledRead));

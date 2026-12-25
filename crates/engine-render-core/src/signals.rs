@@ -220,7 +220,11 @@ pub struct SkyState {
 
 impl SkyState {
     pub fn get(scene: &GpuSceneCache) -> Result<Arc<Self>> {
-        Self::get_from(&scene.device, &scene.bindless, &scene.features)
+        Self::get_from(
+            &scene.shared.device,
+            &scene.shared.bindless,
+            &scene.shared.features,
+        )
     }
 
     pub fn get_from(
@@ -418,16 +422,16 @@ pub struct ExposureState {
 
 impl ExposureState {
     pub fn get(scene: &GpuSceneCache) -> Result<Arc<Self>> {
-        scene.features.get_or_init(|| {
+        scene.viewport.features.get_or_init(|| {
             let buffer = GpuBuffer::new(
-                Arc::clone(&scene.device),
+                Arc::clone(&scene.shared.device),
                 MemoryClass::Scene,
                 "AutoExposureHistogram64_272B",
                 272,
                 BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
             )?;
-            scene.device.immediate_submit(|enc| {
+            scene.shared.device.immediate_submit(|enc| {
                 enc.fill_buffer(buffer.handle, 0, WHOLE_SIZE, 0);
             })?;
             Ok(Self { buffer })

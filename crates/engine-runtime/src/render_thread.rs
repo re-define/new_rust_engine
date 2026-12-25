@@ -403,6 +403,7 @@ impl RenderWorker {
             self.slot_in_flight_tl[frame_slot] = 0;
             let bytes = self
                 .gpu_scene
+                .viewport
                 .targets
                 .readback_rgba8
                 .read_mapped()?
@@ -447,8 +448,9 @@ impl RenderWorker {
                 ],
             );
         }
-        let visibility =
-            if readback_rgba && let Some(buffer) = &gpu_scene.targets.readback_visibility {
+        let visibility = if readback_rgba
+            && let Some(buffer) = &gpu_scene.viewport.targets.readback_visibility
+        {
                 Some(
                     buffer
                         .read_mapped()?
@@ -471,11 +473,11 @@ impl RenderWorker {
                 rdg: rdg_report,
                 gpu_stream: self.transfer.stats,
                 gpu_memory: *gpu_scene.memory_stats(),
-                width: gpu_scene.targets.display_extent().width,
-                height: gpu_scene.targets.display_extent().height,
-                skeletal_foliage_entities: gpu_scene.active_skeletal_foliage_count,
-                resident_static_entered: gpu_scene.resident_static_entered.clone(),
-                resident_static_exited: gpu_scene.resident_static_exited.clone(),
+                width: gpu_scene.viewport.targets.display_extent().width,
+                height: gpu_scene.viewport.targets.display_extent().height,
+                skeletal_foliage_entities: gpu_scene.world.active_skeletal_foliage_count,
+                resident_static_entered: gpu_scene.world.resident_static_entered.clone(),
+                resident_static_exited: gpu_scene.world.resident_static_exited.clone(),
             },
             rgba,
         ))

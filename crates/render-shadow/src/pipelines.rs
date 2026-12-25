@@ -36,8 +36,8 @@ pub(crate) struct ShadowPipelines {
 
 impl ShadowPipelines {
     pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
-        env.gpu_scene.features.get_or_init(|| {
-            let reg = &env.gpu_scene.pipeline_registry;
+        env.gpu_scene.shared.features.get_or_init(|| {
+            let reg = &env.gpu_scene.shared.pipeline_registry;
             let rays = env.gpu_scene.supports_ray_queries();
             let mut programs: Vec<(&'static str, &'static [u8])> = vec![
                 ("vsm_check", shaders::VSM_CHECK_COMP),

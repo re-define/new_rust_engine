@@ -60,19 +60,19 @@ impl Geometry<'_> {
             let (fb, scene) = (self.fb, self.scene);
             let seed_pc = PatchSplitPush {
                 camera_bda: fb.camera_buf.device_address,
-                instances_bda: scene.instances_gpu_buf.device_address,
-                materials_bda: scene.material_table_buf.device_address,
+                instances_bda: scene.world.instances_gpu_buf.device_address,
+                materials_bda: scene.world.material_table_buf.device_address,
                 skin_mats_bda: fb.skins_gpu_buf.device_address,
                 soft_tri_p1_bda: fb.cluster_soft_tri_pass1_buf.device_address,
                 soft_tri_p2_bda: fb.cluster_soft_tri_pass2_buf.device_address,
                 split_queue_bda: split_queue.address,
                 occluded_patches_bda: occluded.address,
                 visible_patches_bda: visible_p2.address,
-                hiz_bda: scene.targets.hiz_pyramid_buf.device_address,
+                hiz_bda: scene.viewport.targets.hiz_pyramid_buf.device_address,
                 cluster_args_bda: fb.cluster_args_buf.device_address,
-                hiz_width: scene.targets.hiz_layout.mip0_width,
-                hiz_height: scene.targets.hiz_layout.mip0_height,
-                hiz_footer_offset: scene.targets.hiz_layout.footer_offset,
+                hiz_width: scene.viewport.targets.hiz_layout.mip0_width,
+                hiz_height: scene.viewport.targets.hiz_layout.mip0_height,
+                hiz_footer_offset: scene.viewport.targets.hiz_layout.footer_offset,
                 level_pass_flags: 1 << 9,
                 max_split_patches,
                 max_visible_patches: max_vis_p2,
@@ -102,13 +102,13 @@ impl Geometry<'_> {
         );
         let pc = ClusterTessPush {
             camera_bda: fb.camera_buf.device_address,
-            instances_bda: scene.instances_gpu_buf.device_address,
-            materials_bda: scene.material_table_buf.device_address,
+            instances_bda: scene.world.instances_gpu_buf.device_address,
+            materials_bda: scene.world.material_table_buf.device_address,
             skin_mats_bda: fb.skins_gpu_buf.device_address,
-            vt_table_bda: scene.vt.table_bda(),
+            vt_table_bda: scene.world.vt.table_bda(),
             soft_tri_jobs_bda: lists.soft_triangles.device_address,
             split_queue_bda: split_queue.address,
-            vis64_bda: scene.targets.vis64_buf.device_address,
+            vis64_bda: scene.viewport.targets.vis64_buf.device_address,
             cluster_args_bda: fb.cluster_args_buf.device_address,
             count_word_idx: word + 3,
             pass_bit: phase.bit(),
@@ -119,11 +119,11 @@ impl Geometry<'_> {
         let mut images: Vec<RdgImageAccess> = Vec::new();
         let mut buffers = vec![
             (
-                self.gpu.track_buffer(scene.instances_gpu_buf.handle),
+                self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
                 ComputeStorageRead,
             ),
             (
-                self.gpu.track_buffer(scene.material_table_buf.handle),
+                self.gpu.track_buffer(scene.world.material_table_buf.handle),
                 ComputeStorageRead,
             ),
             (
@@ -131,12 +131,12 @@ impl Geometry<'_> {
                 ComputeStorageRead,
             ),
             (
-                self.gpu.track_buffer(scene.tess_table.offsets_buf.handle),
+                self.gpu.track_buffer(scene.shared.tess_table.offsets_buf.handle),
                 ComputeStorageRead,
             ),
             (
                 self.gpu
-                    .track_buffer(scene.tess_table.verts_and_indices_buf.handle),
+                    .track_buffer(scene.shared.tess_table.verts_and_indices_buf.handle),
                 ComputeStorageRead,
             ),
             (
@@ -149,7 +149,7 @@ impl Geometry<'_> {
                 ComputeStorageReadWrite,
             ),
             (
-                self.gpu.track_buffer(scene.targets.vis64_buf.handle),
+                self.gpu.track_buffer(scene.viewport.targets.vis64_buf.handle),
                 ComputeAtomicOverlap,
             ),
         ];
@@ -178,7 +178,7 @@ impl Geometry<'_> {
         let (visible_patches, max_visible_patches) = self.tess_visible_patches(phase)?;
         let occluded = self.tess_occluded_patches()?;
         let (fb, scene) = (self.fb, self.scene);
-        let t = &scene.targets;
+        let t = &scene.viewport.targets;
         let layout = &t.hiz_layout;
         let split_args_base = phase.choose(
             cluster_args::TESS_SPLIT_ARGS_P1,
@@ -187,8 +187,8 @@ impl Geometry<'_> {
 
         let base_pc = PatchSplitPush {
             camera_bda: fb.camera_buf.device_address,
-            instances_bda: scene.instances_gpu_buf.device_address,
-            materials_bda: scene.material_table_buf.device_address,
+            instances_bda: scene.world.instances_gpu_buf.device_address,
+            materials_bda: scene.world.material_table_buf.device_address,
             skin_mats_bda: fb.skins_gpu_buf.device_address,
             soft_tri_p1_bda: fb.cluster_soft_tri_pass1_buf.device_address,
             soft_tri_p2_bda: fb.cluster_soft_tri_pass2_buf.device_address,
@@ -223,11 +223,11 @@ impl Geometry<'_> {
 
             let mut buffers = vec![
                 (
-                    self.gpu.track_buffer(scene.instances_gpu_buf.handle),
+                    self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
                     ComputeStorageRead,
                 ),
                 (
-                    self.gpu.track_buffer(scene.material_table_buf.handle),
+                    self.gpu.track_buffer(scene.world.material_table_buf.handle),
                     ComputeStorageRead,
                 ),
                 (
@@ -235,12 +235,12 @@ impl Geometry<'_> {
                     ComputeStorageRead,
                 ),
                 (
-                    self.gpu.track_buffer(scene.tess_table.offsets_buf.handle),
+                    self.gpu.track_buffer(scene.shared.tess_table.offsets_buf.handle),
                     ComputeStorageRead,
                 ),
                 (
                     self.gpu
-                        .track_buffer(scene.tess_table.verts_and_indices_buf.handle),
+                        .track_buffer(scene.shared.tess_table.verts_and_indices_buf.handle),
                     ComputeStorageRead,
                 ),
                 (
@@ -290,15 +290,15 @@ impl Geometry<'_> {
 
         let pc = PatchRastPush {
             camera_bda: fb.camera_buf.device_address,
-            instances_bda: scene.instances_gpu_buf.device_address,
-            materials_bda: scene.material_table_buf.device_address,
+            instances_bda: scene.world.instances_gpu_buf.device_address,
+            materials_bda: scene.world.material_table_buf.device_address,
             skin_mats_bda: fb.skins_gpu_buf.device_address,
-            vt_table_bda: scene.vt.table_bda(),
+            vt_table_bda: scene.world.vt.table_bda(),
             soft_tri_p1_bda: fb.cluster_soft_tri_pass1_buf.device_address,
             soft_tri_p2_bda: fb.cluster_soft_tri_pass2_buf.device_address,
             split_queue_bda: split_queue.address,
             visible_patches_bda: visible_patches.address,
-            vis64_bda: scene.targets.vis64_buf.device_address,
+            vis64_bda: scene.viewport.targets.vis64_buf.device_address,
             cluster_args_bda: fb.cluster_args_buf.device_address,
             count_word_idx: word + 3,
             max_visible_patches,
@@ -307,11 +307,11 @@ impl Geometry<'_> {
         let mut images: Vec<RdgImageAccess> = Vec::new();
         let mut buffers = vec![
             (
-                self.gpu.track_buffer(scene.instances_gpu_buf.handle),
+                self.gpu.track_buffer(scene.world.instances_gpu_buf.handle),
                 ComputeStorageRead,
             ),
             (
-                self.gpu.track_buffer(scene.material_table_buf.handle),
+                self.gpu.track_buffer(scene.world.material_table_buf.handle),
                 ComputeStorageRead,
             ),
             (
@@ -319,12 +319,12 @@ impl Geometry<'_> {
                 ComputeStorageRead,
             ),
             (
-                self.gpu.track_buffer(scene.tess_table.offsets_buf.handle),
+                self.gpu.track_buffer(scene.shared.tess_table.offsets_buf.handle),
                 ComputeStorageRead,
             ),
             (
                 self.gpu
-                    .track_buffer(scene.tess_table.verts_and_indices_buf.handle),
+                    .track_buffer(scene.shared.tess_table.verts_and_indices_buf.handle),
                 ComputeStorageRead,
             ),
             (
@@ -338,7 +338,7 @@ impl Geometry<'_> {
                 ComputeStorageRead,
             ),
             (
-                self.gpu.track_buffer(scene.targets.vis64_buf.handle),
+                self.gpu.track_buffer(scene.viewport.targets.vis64_buf.handle),
                 ComputeAtomicOverlap,
             ),
         ];

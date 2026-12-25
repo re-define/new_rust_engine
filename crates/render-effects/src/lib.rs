@@ -59,15 +59,15 @@ impl RenderSystem for Atmosphere {
         let cam_bda = fb.camera_buf.device_address;
         let atmo_bda = fb.atmosphere_buf.device_address;
         let styl_bda = fb.stylized_buf.device_address;
-        let w = env.gpu_scene.targets.width;
-        let h = env.gpu_scene.targets.height;
+        let w = env.gpu_scene.viewport.targets.width;
+        let h = env.gpu_scene.viewport.targets.height;
         let pipes = EffectsPipelines::get(env)?;
 
-        let vis64_buf = rdg.track_buffer(env.gpu_scene.targets.vis64_buf.handle);
+        let vis64_buf = rdg.track_buffer(env.gpu_scene.viewport.targets.vis64_buf.handle);
         let styl_buf = rdg.track_buffer(fb.stylized_buf.handle);
         let pc = EffectsPush {
             camera_bda: cam_bda,
-            vis64_bda: env.gpu_scene.targets.vis64_buf.device_address,
+            vis64_bda: env.gpu_scene.viewport.targets.vis64_buf.device_address,
             atmosphere_bda: atmo_bda,
             stylized_bda: styl_bda,
             resolved_lighting_slot: rdg.image_info(res_id).sampled_slot,

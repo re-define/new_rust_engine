@@ -89,7 +89,7 @@ impl RenderSystem for ParticleStage {
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let t = &env.gpu_scene.targets;
+        let t = &env.gpu_scene.viewport.targets;
         let points = bb.get_custom::<PcgPoints>().copied();
         if points.is_some_and(|p| p.count == 0) {
             return Ok(());

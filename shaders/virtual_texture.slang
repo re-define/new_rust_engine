@@ -654,6 +654,42 @@ float rvtSampleDisplacementDelta(GpuCamera cam, float2 world_xz) {
     return (h.w > 0.25) ? (h.y * edge) : 0.0;
 }
 
+// Vertex-stage RVT foliage trampling field (`1 - HeightDisp.z` cavity AO + 4-tap outward bend direction).
+float rvtSampleFoliageTrample(GpuCamera cam, float2 world_xz, out float2 out_push_xz) {
+    out_push_xz = float2(0.0, 0.0);
+    if (cam.rvt_table_bda == 0) return 0.0;
+    GpuRvtVolumeTable tbl = *(GpuRvtVolumeTable*)cam.rvt_table_bda;
+    if (tbl.active_height_vol >= tbl.volume_count || tbl.active_height_vol >= RVT_MAX_VOLUMES) return 0.0;
+    GpuRvtVolume vol = tbl.volumes[tbl.active_height_vol];
+    if ((vol.atlas_slots_flags.w & RVT_VOL_FLAG_HAS_HEIGHT) == 0u) return 0.0;
+
+    float2 uv = (world_xz - vol.world_bounds.xy) * vol.world_bounds.z;
+    if (any(uv <= 0.002) || any(uv >= 0.998)) return 0.0;
+
+    float2 phys_uv;
+    float res_dim;
+    float inv_atlas;
+    uint2 tile;
+    if (!rvtResolvePhysicalUv(vol, uv, 0u, phys_uv, res_dim, inv_atlas, tile)) return 0.0;
+
+    uint slot = vol.atlas_slots_flags.z;
+    float4 c = gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[3], phys_uv, 0);
+    if (c.w <= 0.25) return 0.0;
+    float trample = saturate((1.0 - c.z) * 1.45);
+    if (trample <= 0.01) return 0.0;
+
+    float step_uv = 2.0 * inv_atlas;
+    float aL = gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[3], phys_uv - float2(step_uv, 0.0), 0).z;
+    float aR = gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[3], phys_uv + float2(step_uv, 0.0), 0).z;
+    float aD = gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[3], phys_uv - float2(0.0, step_uv), 0).z;
+    float aU = gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[3], phys_uv + float2(0.0, step_uv), 0).z;
+    // Higher cavity_ao = less trampled -> push blades along +grad(cavity_ao) away from trail centerline.
+    float2 g = float2(aR - aL, aU - aD);
+    float glen = length(g);
+    out_push_xz = (glen > 1e-4) ? (g / glen) : float2(1.0, 0.0);
+    return trample;
+}
+
 // Per-pixel 4-tap finite-difference normal perturbation & cavity AO from paged RVT HeightDisp layer!
 // Uses the physical tile's 4px seamless border so all 4 neighbor taps never bleed across atlas pages.
 void rvtApplyHeightDetail(

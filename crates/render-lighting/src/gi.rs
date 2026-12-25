@@ -85,7 +85,7 @@ pub(crate) fn diffuse_guide(
     if !env.lighting.diffuse_hit_guide {
         return Ok(0);
     }
-    let t = &env.gpu_scene.targets;
+    let t = &env.gpu_scene.viewport.targets;
     let guide = env.transient_buffer_typed(
         rdg,
         engine_render_core::buf::DIFFUSE_HIT_GUIDE,
@@ -97,7 +97,7 @@ pub(crate) fn diffuse_guide(
 }
 
 fn prepare(env: &RenderContext, rdg: &mut GpuSystemGraph, bb: &mut RenderBlackboard) -> Result<()> {
-    let t = &env.gpu_scene.targets;
+    let t = &env.gpu_scene.viewport.targets;
     let tiles = t.width.div_ceil(PROBE_SPACING) * t.height.div_ceil(PROBE_SPACING);
     let count = tiles + tiles / 2;
     anyhow::ensure!(
@@ -219,7 +219,7 @@ impl RenderSystem for Gi12 {
         let cache = bb.get_custom::<LightingCacheFrame>().map(|f| f.cache);
         let scene = &env.gpu_scene;
         let fb = env.frame_buffers();
-        let t = &scene.targets;
+        let t = &scene.viewport.targets;
         let pipes = crate::pipelines::LightingPipelines::get(env)?;
         let tiles = [
             t.width.div_ceil(PROBE_SPACING * 8),
@@ -232,21 +232,21 @@ impl RenderSystem for Gi12 {
         let mut pc = GiPush {
             camera: fb.camera_buf.device_address,
             vis: t.vis64_buf.device_address,
-            tlas: scene.rays.surface(),
+            tlas: scene.world.rays.surface(),
             probes: probes.address,
             scratch: scratch.address,
             work: work.address,
             ray_lights: rays.address,
             cache: cache.map_or(0, |b| b.address),
             directional: far.map_or(0, |b| b.address),
-            bindings: scene.rays.bindings,
+            bindings: scene.world.rays.bindings,
             history_src: 0,
             history_dst: 0,
             exitance: 0,
             indirect: rdg.image_info(bb.raw_indirect).storage_slot,
             gbuf: bb.gbuffer_slots(rdg),
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
-            noise: scene.lighting_luts.blue_noise,
+            noise: scene.shared.lighting_luts.blue_noise,
             _pad: 0,
             phase: 0,
         };
@@ -264,7 +264,7 @@ impl RenderSystem for Gi12 {
             buffers.push((rdg.track_buffer(t.vis64_buf.handle), Read));
             buffers.push((rdg.track_buffer(t.surface_buf.handle), Read));
             if !ray_query {
-                buffers.push((rdg.track_buffer(scene.material_table_buf.handle), Read));
+                buffers.push((rdg.track_buffer(scene.world.material_table_buf.handle), Read));
             }
         }
         if matches!(
@@ -380,7 +380,7 @@ impl RenderSystem for Gi12 {
                         &[shade_jobs],
                     )?;
                     buffers.push((shade_jobs.id, Both));
-                    let trace_pipe = if scene.rays.fixed_opaque_surfaces() {
+                    let trace_pipe = if scene.world.rays.fixed_opaque_surfaces() {
                         pipes.gi_fixed_rt
                     } else {
                         pipes.gi_rt
@@ -405,7 +405,7 @@ impl RenderSystem for Gi12 {
                         ),
                     ];
                     env.secondary_reads(rdg, &mut shade_bufs);
-                    let shade_pipe = if scene.rays.fixed_opaque_surfaces() {
+                    let shade_pipe = if scene.world.rays.fixed_opaque_surfaces() {
                         pipes.gi_fixed_shade_rt
                     } else {
                         pipes.gi_shade_rt

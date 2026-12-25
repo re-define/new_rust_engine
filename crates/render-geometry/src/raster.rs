@@ -18,25 +18,25 @@ pub(super) fn hardware(
     let clear_targets = phase == Phase::Main;
     let pass_bit = u32::from(!clear_targets);
     let cam_bda = fb.camera_buf.device_address;
-    let inst_bda = scene.instances_gpu_buf.device_address;
+    let inst_bda = scene.world.instances_gpu_buf.device_address;
     let skin_bda = fb.skins_gpu_buf.device_address;
-    let mat_bda = scene.material_table_buf.device_address;
-    let vt_table_bda = scene.vt.table_bda();
-    let vis64_bda = scene.targets.vis64_buf.device_address;
+    let mat_bda = scene.world.material_table_buf.device_address;
+    let vt_table_bda = scene.world.vt.table_bda();
+    let vis64_bda = scene.viewport.targets.vis64_buf.device_address;
     let visible_bda = lists.visible.device_address;
     let indirect_buf = lists.indirect.handle;
     let cluster_args_buf = fb.cluster_args_buf.handle;
     let cluster_args_bda = fb.cluster_args_buf.device_address;
 
-    let inst_buf_id = rdg.track_buffer(scene.instances_gpu_buf.handle);
-    let vis64_buf_id = rdg.track_buffer(scene.targets.vis64_buf.handle);
+    let inst_buf_id = rdg.track_buffer(scene.world.instances_gpu_buf.handle);
+    let vis64_buf_id = rdg.track_buffer(scene.viewport.targets.vis64_buf.handle);
     let cluster_args_buf_id = rdg.track_buffer(cluster_args_buf);
     let extent = Extent2D {
-        width: env.gpu_scene.targets.width,
-        height: env.gpu_scene.targets.height,
+        width: env.gpu_scene.viewport.targets.width,
+        height: env.gpu_scene.viewport.targets.height,
     };
     let indirect_stride = std::mem::size_of::<DrawIndexedIndirectCmd>() as u32;
-    let batches = &env.gpu_scene.draw_batches;
+    let batches = &env.gpu_scene.world.draw_batches;
     let indexed_cmds = env.record_depth_batches_with_pipeline(
         batches,
         Format::D32Sfloat,
@@ -279,10 +279,10 @@ impl Geometry<'_> {
         let word = lists.sw_words[i];
         let pc = SoftRasterPush {
             camera_bda: fb.camera_buf.device_address,
-            instances_bda: scene.instances_gpu_buf.device_address,
+            instances_bda: scene.world.instances_gpu_buf.device_address,
             skin_mats_bda: fb.skins_gpu_buf.device_address,
             jobs_bda: jobs.device_address,
-            vis64_bda: scene.targets.vis64_buf.device_address,
+            vis64_bda: scene.viewport.targets.vis64_buf.device_address,
             cluster_args_bda: fb.cluster_args_buf.device_address,
             count_word_idx: word + 3,
             pass_bit: phase.bit(),
@@ -293,19 +293,19 @@ impl Geometry<'_> {
             pc,
             Indirect(word),
             [
-                (&scene.instances_gpu_buf, ComputeStorageRead),
+                (&scene.world.instances_gpu_buf, ComputeStorageRead),
                 (jobs, ComputeStorageRead),
                 (&fb.cluster_args_buf, args),
-                (&scene.targets.vis64_buf, ComputeAtomicOverlap),
+                (&scene.viewport.targets.vis64_buf, ComputeAtomicOverlap),
             ]
             .into_iter()
-            .chain((!bricks).then_some((&scene.material_table_buf, ComputeStorageRead)))
+            .chain((!bricks).then_some((&scene.world.material_table_buf, ComputeStorageRead)))
             .chain((self.audit && !bricks).then_some((&fb.feedback_buf, ComputeAtomicOverlap))),
         );
     }
 
     pub(super) fn hiz(&mut self, phase: Phase, include_nearest: bool) {
-        let targets = &self.scene.targets;
+        let targets = &self.scene.viewport.targets;
         let hiz = &targets.hiz_pyramid_buf;
         let layout = &targets.hiz_layout;
         let mut source = (targets.width, targets.height, 0u32);

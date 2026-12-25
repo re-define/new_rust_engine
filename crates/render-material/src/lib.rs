@@ -251,7 +251,7 @@ impl RenderSystem for MaterialStage {
             rdg.fill_buffer("ClearSvtFeedback", feedback, 0);
             return Ok(());
         }
-        let t = &scene.targets;
+        let t = &scene.viewport.targets;
         let p = MaterialPipelines::get(env)?;
         let (width, height) = (t.width, t.height);
         let tiles_x = width.div_ceil(8);
@@ -276,7 +276,7 @@ impl RenderSystem for MaterialStage {
                 VisibilityInputs(
                     [
                         &t.vis64_buf,
-                        &scene.instances_gpu_buf,
+                        &scene.world.instances_gpu_buf,
                         &fb.visible_main_buf,
                         &fb.visible_pass2_buf,
                         &fb.cluster_vis_pass1_buf,
@@ -387,7 +387,7 @@ impl RenderSystem for MaterialStage {
                 let pc = MaterialResolvePush {
                     // Use the display pixel footprint for primary shading.
                     // VT pressure and geometric visibility stay independent.
-                    gradient_scale: scene.reconstruction.gradient_scale(),
+                    gradient_scale: scene.viewport.reconstruction.gradient_scale(),
                     vis_frame_bda,
                     width,
                     height,
