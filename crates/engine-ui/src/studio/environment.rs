@@ -2,7 +2,7 @@
 //! Debug View Mode switcher, and live Shader Reload trigger).
 
 use super::{StudioView, UiCommand};
-use engine_telemetry::{DebugViewMode, EnvironmentControls};
+use engine_telemetry::{EnvironmentControls, debug_view_registry};
 use gpui::{Context, IntoElement, div, prelude::*, px, rgb};
 
 impl StudioView {
@@ -73,30 +73,30 @@ impl StudioView {
             );
         }
 
-        let mut debug_row_a = div().flex().gap(px(4.0));
-        let mut debug_row_b = div().flex().gap(px(4.0));
-        for (idx, mode) in DebugViewMode::ALL.into_iter().enumerate() {
-            let active = env.debug_view == mode;
-            let item = div()
-                .id(mode.label())
-                .flex_1()
-                .cursor_pointer()
-                .rounded(px(4.0))
-                .px(px(5.0))
-                .py(px(4.0))
-                .bg(rgb(if active { 0x2a5a85 } else { 0x1a2230 }))
-                .hover(|s| s.bg(rgb(0x334d6e)))
-                .text_color(rgb(0xe2e8f0))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.env_controls.debug_view = mode;
-                    this.command(UiCommand::set_debug_view(mode), cx);
-                }))
-                .child(mode.label());
-            if idx < 4 {
-                debug_row_a = debug_row_a.child(item);
-            } else {
-                debug_row_b = debug_row_b.child(item);
+        let mut debug_rows = div().flex().flex_col().gap(px(4.0));
+        for chunk in debug_view_registry().all().chunks(4) {
+            let mut row = div().flex().gap(px(4.0));
+            for desc in chunk {
+                let mode = desc.id;
+                let active = env.debug_view == mode;
+                let item = div()
+                    .id(("debug-view", mode.as_u32() as usize))
+                    .flex_1()
+                    .cursor_pointer()
+                    .rounded(px(4.0))
+                    .px(px(5.0))
+                    .py(px(4.0))
+                    .bg(rgb(if active { 0x2a5a85 } else { 0x1a2230 }))
+                    .hover(|s| s.bg(rgb(0x334d6e)))
+                    .text_color(rgb(0xe2e8f0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.env_controls.debug_view = mode;
+                        this.command(UiCommand::set_debug_view(mode), cx);
+                    }))
+                    .child(desc.label.clone());
+                row = row.child(item);
             }
+            debug_rows = debug_rows.child(row);
         }
 
         div()
@@ -182,8 +182,7 @@ impl StudioView {
                     .text_color(rgb(0x7cc4fa))
                     .child("DEBUG VISUALIZATION (Keys 1-8, V)"),
             )
-            .child(debug_row_a)
-            .child(debug_row_b)
+            .child(debug_rows)
             .child(
                 div()
                     .p(px(5.0))

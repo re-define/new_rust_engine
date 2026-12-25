@@ -162,7 +162,7 @@ impl GpuSystemGraph {
         }
         for system in &self.passes {
             let name = system.name;
-            for access in &system.image_accesses {
+            for access in system.image_slice(&self.pass_images) {
                 let Some(image) = self.images.get(access.id.0 as usize) else {
                     anyhow::bail!("{name} uses unknown image {:?}", access.id);
                 };
@@ -192,7 +192,7 @@ impl GpuSystemGraph {
                     access.id.0
                 );
             }
-            for br in &system.buffer_accesses {
+            for br in system.buffer_slice(&self.pass_buffers) {
                 ensure!(
                     (br.id.0 as usize) < self.buffers.len(),
                     "{name} uses unknown buffer {:?}",
@@ -213,13 +213,16 @@ impl GpuSystemGraph {
                         "{name} indirect offset is not word aligned"
                     );
                     ensure!(
-                        system.buffer_accesses.iter().any(|r| r.id == args_buffer
-                            && matches!(
-                                r.usage,
-                                RdgBufferUsage::IndirectArgsRead
-                                    | RdgBufferUsage::IndirectAndComputeRead
-                                    | RdgBufferUsage::IndirectAndComputeReadWrite
-                            )),
+                        system
+                            .buffer_slice(&self.pass_buffers)
+                            .iter()
+                            .any(|r| r.id == args_buffer
+                                && matches!(
+                                    r.usage,
+                                    RdgBufferUsage::IndirectArgsRead
+                                        | RdgBufferUsage::IndirectAndComputeRead
+                                        | RdgBufferUsage::IndirectAndComputeReadWrite
+                                )),
                         "{name} uses conflicting indirect arguments on {args_buffer:?}"
                     );
                 }
@@ -264,7 +267,9 @@ impl GpuSystemGraph {
         let mut systems = Vec::with_capacity(total);
         let mut deferred_skipped = 0usize;
         for system in self.passes.drain(..).rev() {
-            let writes_live_image = system.image_accesses.iter().any(|&a| {
+            let img_acc = system.image_slice(&self.pass_images);
+            let buf_acc = system.buffer_slice(&self.pass_buffers);
+            let writes_live_image = img_acc.iter().any(|&a| {
                 if !a.usage.is_write() {
                     return false;
                 }
@@ -276,13 +281,12 @@ impl GpuSystemGraph {
                 });
                 hit
             });
-            let writes_live_buffer = system
-                .buffer_accesses
+            let writes_live_buffer = buf_acc
                 .iter()
                 .any(|br| br.usage.is_write() && live[slots.buffer(br.id)]);
             if system.pinned || writes_live_image || writes_live_buffer {
                 // First clear subresources completely overwritten by this pass (before marking reads!).
-                for &a in &system.image_accesses {
+                for &a in img_acc {
                     if a.full_overwrite
                         && a.usage.is_write()
                         && !matches!(
@@ -293,7 +297,7 @@ impl GpuSystemGraph {
                         slots.for_each_image_slot(&self.images, a, |s| live[s] = false);
                     }
                 }
-                for br in &system.buffer_accesses {
+                for br in buf_acc {
                     if br.full_overwrite
                         && br.is_whole()
                         && br.usage.is_write()
@@ -309,7 +313,7 @@ impl GpuSystemGraph {
                     }
                 }
                 // Then mark all reads and non-overwrite writes live for earlier producers.
-                for &a in &system.image_accesses {
+                for &a in img_acc {
                     let is_pure_overwrite = a.full_overwrite
                         && a.usage.is_write()
                         && !matches!(
@@ -320,7 +324,7 @@ impl GpuSystemGraph {
                         slots.for_each_image_slot(&self.images, a, |s| live[s] = true);
                     }
                 }
-                for br in &system.buffer_accesses {
+                for br in buf_acc {
                     let is_pure_overwrite = br.full_overwrite
                         && br.is_whole()
                         && br.usage.is_write()
@@ -369,7 +373,7 @@ impl GpuSystemGraph {
                 } => acceleration.access(&mut dependencies, i, false),
                 _ => {}
             }
-            for &a in &system.image_accesses {
+            for &a in system.image_slice(&self.pass_images) {
                 slots.for_each_image_slot(&self.images, a, |slot| {
                     image_history[slot].access(&mut dependencies, i, a.usage.is_write());
                 });
@@ -382,7 +386,7 @@ impl GpuSystemGraph {
                     image_users[image].push(i);
                 }
             }
-            for &br in &system.buffer_accesses {
+            for &br in system.buffer_slice(&self.pass_buffers) {
                 let buf = br.id.0 as usize;
                 buffer_history[buf].access(&mut dependencies, i, br);
                 all_buffer_span[buf] = Some(match all_buffer_span[buf] {
@@ -418,8 +422,13 @@ impl GpuSystemGraph {
             self.debug.enable_async_compute || self.debug.enable_transfer_queue,
         )?;
 
-        let (batches, async_count, transfer_count, cross_queue_fences) =
-            schedule_batches(&systems, &dependencies, self.debug);
+        let (batches, async_count, transfer_count, cross_queue_fences) = schedule_batches(
+            &systems,
+            &self.pass_images,
+            &self.pass_buffers,
+            &dependencies,
+            self.debug,
+        );
 
         // Compute observed Pass-level lifetimes (with dual-pipe AsyncCompute widening) for
         // feeding back into Pass-granularity `TransientTargetPool` & `TransientBufferPool`!
@@ -463,7 +472,10 @@ impl GpuSystemGraph {
             let mut iv = TransientInterval::new(of, ol, ext);
             for (p, sys) in systems.iter().enumerate() {
                 if pass_queue[p] != RhiQueueKind::Graphics
-                    && sys.image_accesses.iter().any(|a| a.id.0 as usize == idx)
+                    && sys
+                        .image_slice(&self.pass_images)
+                        .iter()
+                        .any(|a| a.id.0 as usize == idx)
                 {
                     iv = iv.with_async_range(of, ol);
                     break;
@@ -488,7 +500,10 @@ impl GpuSystemGraph {
             let mut iv = TransientInterval::new(of, ol, ext);
             for (p, sys) in systems.iter().enumerate() {
                 if pass_queue[p] != RhiQueueKind::Graphics
-                    && sys.buffer_accesses.iter().any(|br| br.id.0 as usize == idx)
+                    && sys
+                        .buffer_slice(&self.pass_buffers)
+                        .iter()
+                        .any(|br| br.id.0 as usize == idx)
                 {
                     iv = iv.with_async_range(of, ol);
                     break;

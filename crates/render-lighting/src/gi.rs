@@ -82,7 +82,7 @@ pub(crate) fn diffuse_guide(
     bb: &mut RenderBlackboard,
     buffers: &mut Vec<(engine_render_core::RdgBufferId, Buffer)>,
 ) -> Result<u64> {
-    if !env.lighting.diffuse_hit_guide {
+    if !env.has_demand::<engine_render_core::demand::DiffuseHitGuideDemand>() {
         return Ok(0);
     }
     let t = &env.gpu_scene.viewport.targets;

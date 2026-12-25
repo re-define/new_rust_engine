@@ -122,7 +122,7 @@ fn prepare(
 
 impl RenderSystem for LightingCache {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.lighting.world
+        env.has_demand::<engine_render_core::demand::WorldRadianceCacheDemand>()
     }
 
     fn record(

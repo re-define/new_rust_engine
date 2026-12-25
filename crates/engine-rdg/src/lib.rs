@@ -631,11 +631,23 @@ pub enum GpuCommand {
 struct GpuSystem {
     group: &'static str,
     name: &'static str,
-    image_accesses: Vec<RdgImageAccess>,
-    buffer_accesses: Vec<RdgBufferRange>,
+    image_accesses: std::ops::Range<u32>,
+    buffer_accesses: std::ops::Range<u32>,
     kind: GpuCommand,
     queue: RdgQueue,
     pinned: bool,
+}
+
+impl GpuSystem {
+    #[inline]
+    pub(crate) fn image_slice<'a>(&self, arena: &'a [RdgImageAccess]) -> &'a [RdgImageAccess] {
+        &arena[self.image_accesses.start as usize..self.image_accesses.end as usize]
+    }
+
+    #[inline]
+    pub(crate) fn buffer_slice<'a>(&self, arena: &'a [RdgBufferRange]) -> &'a [RdgBufferRange] {
+        &arena[self.buffer_accesses.start as usize..self.buffer_accesses.end as usize]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -655,8 +667,8 @@ struct SubresourceTrack {
 
 struct ImageStateTrack {
     res: RenderImageResource,
-    /// Indexed as `layer * mips + mip` (length = `array_layers.max(1) * mip_levels.max(1)`).
-    subresources: Vec<SubresourceTrack>,
+    /// Slice into `GpuSystemGraph::image_subresources`, indexed as `start + layer * mips + mip`.
+    subresources: std::ops::Range<u32>,
     alias: Option<RdgAliasRegion>,
     label: Option<&'static str>,
 }
@@ -674,7 +686,17 @@ impl ImageStateTrack {
 
     #[inline]
     fn sub_index(&self, layer: u32, mip: u32) -> usize {
-        (layer as usize) * self.mip_count() + (mip as usize)
+        self.subresources.start as usize + (layer as usize) * self.mip_count() + (mip as usize)
+    }
+
+    #[inline]
+    fn sub_slice<'a>(&self, arena: &'a [SubresourceTrack]) -> &'a [SubresourceTrack] {
+        &arena[self.subresources.start as usize..self.subresources.end as usize]
+    }
+
+    #[inline]
+    fn sub_slice_mut<'a>(&self, arena: &'a mut [SubresourceTrack]) -> &'a mut [SubresourceTrack] {
+        &mut arena[self.subresources.start as usize..self.subresources.end as usize]
     }
 }
 
@@ -753,9 +775,15 @@ pub struct GpuSystemGraph {
     capture: Option<capture::Capture>,
     images: Vec<ImageStateTrack>,
     image_lookup: HashMap<ImageHandle, RdgImageId>,
+    /// Linear subresource-state arena shared by all registered images (zero per-image Vec allocs).
+    image_subresources: Vec<SubresourceTrack>,
     buffers: Vec<BufferStateTrack>,
     buffer_lookup: HashMap<BufferHandle, RdgBufferId>,
     passes: Vec<GpuSystem>,
+    /// Linear per-pass image access arena (zero per-pass Vec allocs).
+    pass_images: Vec<RdgImageAccess>,
+    /// Linear per-pass buffer access arena (zero per-pass Vec allocs).
+    pass_buffers: Vec<RdgBufferRange>,
     external_outputs: HashSet<RdgImageId>,
     external_final_usages: Vec<(RdgImageId, RdgUsage)>,
     external_buffer_outputs: HashSet<RdgBufferId>,
@@ -784,9 +812,12 @@ impl GpuSystemGraph {
             capture: None,
             images: Vec::new(),
             image_lookup: HashMap::new(),
+            image_subresources: Vec::new(),
             buffers: Vec::new(),
             buffer_lookup: HashMap::new(),
             passes: Vec::new(),
+            pass_images: Vec::new(),
+            pass_buffers: Vec::new(),
             external_outputs: HashSet::new(),
             external_final_usages: Vec::new(),
             external_buffer_outputs: HashSet::new(),
@@ -802,6 +833,34 @@ impl GpuSystemGraph {
             placed_cache_misses: 0,
             gantt_bars: Vec::new(),
         }
+    }
+
+    /// Clear all per-frame passes, resources, and linear arenas while retaining backing heap
+    /// capacities so the render thread reuses a single `GpuSystemGraph` across frames with
+    /// zero per-pass/per-image heap allocations.
+    pub fn reset(&mut self) {
+        self.resources = None;
+        self.group = "Unassigned";
+        self.group_ordinals.clear();
+        self.capture = None;
+        self.images.clear();
+        self.image_lookup.clear();
+        self.image_subresources.clear();
+        self.buffers.clear();
+        self.buffer_lookup.clear();
+        self.passes.clear();
+        self.pass_images.clear();
+        self.pass_buffers.clear();
+        self.external_outputs.clear();
+        self.external_final_usages.clear();
+        self.external_buffer_outputs.clear();
+        self.transient_image_physical_bytes = 0;
+        self.transient_image_saved_bytes = 0;
+        self.transient_buffer_physical_bytes = 0;
+        self.transient_buffer_saved_bytes = 0;
+        self.placed_cache_hits = 0;
+        self.placed_cache_misses = 0;
+        self.gantt_bars.clear();
     }
 
     /// Record the owner of the following commands without allocating per-system strings.
@@ -942,13 +1001,17 @@ impl GpuSystemGraph {
             last_batch_idx: None,
             last_queue: RhiQueueKind::Graphics,
         };
+        let sub_start = self.image_subresources.len() as u32;
+        self.image_subresources
+            .resize(self.image_subresources.len() + mips * layers, init_sub);
+        let sub_end = self.image_subresources.len() as u32;
         self.images.push(ImageStateTrack {
             res: RenderImageResource {
                 mip_levels: res.mip_levels.max(1),
                 array_layers: res.array_layers.max(1),
                 ..res
             },
-            subresources: vec![init_sub; mips * layers],
+            subresources: sub_start..sub_end,
             alias,
             label: None,
         });
@@ -1049,7 +1112,7 @@ impl GpuSystemGraph {
     pub fn writes_image(&self, id: RdgImageId) -> bool {
         self.passes.iter().rev().any(|system| {
             system
-                .image_accesses
+                .image_slice(&self.pass_images)
                 .iter()
                 .any(|a| a.id == id && a.usage.is_write())
         })
@@ -1244,19 +1307,23 @@ impl GpuSystemGraph {
         &mut self,
         name: &'static str,
         queue: RdgQueue,
-        mut image_accesses: Vec<RdgImageAccess>,
-        mut buffer_accesses: Vec<RdgBufferRange>,
+        image_accesses: Vec<RdgImageAccess>,
+        buffer_accesses: Vec<RdgBufferRange>,
         kind: GpuCommand,
         pinned: bool,
     ) {
         use RdgBufferUsage::*;
+        let img_start = self.pass_images.len() as u32;
+        self.pass_images.extend(image_accesses);
+        let buf_start = self.pass_buffers.len() as u32;
+        self.pass_buffers.extend(buffer_accesses);
         match kind {
             GpuCommand::FillBuffer {
                 buffer,
                 offset,
                 size,
                 ..
-            } => buffer_accesses.push(
+            } => self.pass_buffers.push(
                 RdgBufferRange::range(buffer, TransferDst, offset, size)
                     .with_overwrite(offset == 0 && size == WHOLE_SIZE),
             ),
@@ -1267,7 +1334,7 @@ impl GpuSystemGraph {
                 dst_offset,
                 size,
             } => {
-                buffer_accesses.extend([
+                self.pass_buffers.extend([
                     RdgBufferRange::range(src, TransferSrc, src_offset, size),
                     RdgBufferRange::range(dst, TransferDst, dst_offset, size),
                 ]);
@@ -1276,14 +1343,19 @@ impl GpuSystemGraph {
                 src_image,
                 dst_buffer,
             } => {
-                image_accesses.push(RdgImageAccess::all(src_image, RdgUsage::TransferSrc));
-                buffer_accesses.push(RdgBufferRange::whole(dst_buffer, TransferDst));
+                self.pass_images
+                    .push(RdgImageAccess::all(src_image, RdgUsage::TransferSrc));
+                self.pass_buffers
+                    .push(RdgBufferRange::whole(dst_buffer, TransferDst));
             }
             GpuCommand::Dispatch {
                 size: DispatchSize::Indirect { args_buffer, .. },
                 ..
             } => {
-                if let Some(entry) = buffer_accesses.iter_mut().find(|r| r.id == args_buffer) {
+                if let Some(entry) = self.pass_buffers[buf_start as usize..]
+                    .iter_mut()
+                    .find(|r| r.id == args_buffer)
+                {
                     entry.usage = match entry.usage {
                         ComputeStorageRead | AllShaderStorageRead => IndirectAndComputeRead,
                         ComputeStorageWrite | ComputeStorageReadWrite | ComputeAtomicOverlap => {
@@ -1292,16 +1364,19 @@ impl GpuSystemGraph {
                         other => other,
                     };
                 } else {
-                    buffer_accesses.push(RdgBufferRange::whole(args_buffer, IndirectArgsRead));
+                    self.pass_buffers
+                        .push(RdgBufferRange::whole(args_buffer, IndirectArgsRead));
                 }
             }
             _ => {}
         }
+        let img_end = self.pass_images.len() as u32;
+        let buf_end = self.pass_buffers.len() as u32;
         self.passes.push(GpuSystem {
             group: self.group,
             name,
-            image_accesses,
-            buffer_accesses,
+            image_accesses: img_start..img_end,
+            buffer_accesses: buf_start..buf_end,
             kind,
             queue,
             pinned,
@@ -1309,9 +1384,10 @@ impl GpuSystemGraph {
     }
 
     /// Cull unused systems, place independent workloads on AsyncCompute/Transfer queues,
-    /// and lower surviving systems into synchronized backend-agnostic RHI batches.
-    pub fn compile(
-        mut self,
+    /// and lower surviving systems into synchronized backend-agnostic RHI batches, retaining
+    /// all arena capacities inside `self` for subsequent frames via [`Self::reset`].
+    pub fn compile_in_place(
+        &mut self,
         frame_index: u64,
         transfer_copies: Vec<StagingCopyCmd>,
     ) -> anyhow::Result<(RhiFramePacket, RdgCompileReport)> {
@@ -1322,9 +1398,25 @@ impl GpuSystemGraph {
             }
         })?;
         let graph = self.capture.take().map(|systems| {
-            Arc::new(plan.describe(frame_index, systems, &self.images, &self.gantt_bars))
+            Arc::new(plan.describe(
+                frame_index,
+                systems,
+                &self.images,
+                &self.pass_images,
+                &self.pass_buffers,
+                &self.gantt_bars,
+            ))
         });
         Ok(self.lower(frame_index, transfer_copies, plan, graph))
+    }
+
+    /// Consuming convenience wrapper around [`Self::compile_in_place`].
+    pub fn compile(
+        mut self,
+        frame_index: u64,
+        transfer_copies: Vec<StagingCopyCmd>,
+    ) -> anyhow::Result<(RhiFramePacket, RdgCompileReport)> {
+        self.compile_in_place(frame_index, transfer_copies)
     }
 }
 

@@ -24,7 +24,7 @@ struct LowerMetrics {
 
 impl GpuSystemGraph {
     pub(super) fn lower(
-        mut self,
+        &mut self,
         frame_index: u64,
         transfer_copies: Vec<StagingCopyCmd>,
         plan: GpuPlan,
@@ -70,7 +70,8 @@ impl GpuSystemGraph {
                 // 5A. Per-Subresource Image Barriers + Read->Read Elision + Transient Aliasing + Clobber
                 images::lower_image_accesses(
                     &mut self.images,
-                    &pass.image_accesses,
+                    &mut self.image_subresources,
+                    pass.image_slice(&self.pass_images),
                     queue,
                     b_idx,
                     local_pos,
@@ -85,7 +86,7 @@ impl GpuSystemGraph {
                 // 5B. First-Class Byte-Range Buffer Barriers + Buffer Aliasing Handoff + Clobber
                 buffers::lower_buffer_accesses(
                     &mut self.buffers,
-                    &pass.buffer_accesses,
+                    pass.buffer_slice(&self.pass_buffers),
                     queue,
                     b_idx,
                     local_pos,
@@ -97,8 +98,15 @@ impl GpuSystemGraph {
                 );
 
                 // 5C. Evaluate Deferred callback (if any) and emit LoweredPass
-                let compiled =
-                    finalize::lower_command(&self.images, &self.buffers, pass, barriers, clobbers);
+                let compiled = finalize::lower_command(
+                    &self.images,
+                    &self.buffers,
+                    &self.pass_images,
+                    &self.pass_buffers,
+                    pass,
+                    barriers,
+                    clobbers,
+                );
                 local_compiled.push(compiled);
             }
 
@@ -114,6 +122,7 @@ impl GpuSystemGraph {
             // 5E. Per-Subresource/Usage Cross-Queue Epilogue Transitions (before Fork/Join Signal!)
             finalize::emit_cross_queue_epilogue(
                 &mut self.images,
+                &mut self.image_subresources,
                 &mut self.buffers,
                 bplan,
                 b_idx,
@@ -126,6 +135,7 @@ impl GpuSystemGraph {
             if b_idx == last_gfx_batch_idx {
                 finalize::emit_external_final_transitions(
                     &mut self.images,
+                    &mut self.image_subresources,
                     &self.external_final_usages,
                     b_idx,
                     &mut batch_passes,
@@ -179,11 +189,11 @@ impl GpuSystemGraph {
             transient_buffer_saved_bytes: self.transient_buffer_saved_bytes,
             placed_cache_hits: self.placed_cache_hits,
             placed_cache_misses: self.placed_cache_misses,
-            gantt: self.gantt_bars,
+            gantt: std::mem::take(&mut self.gantt_bars),
             observed_lifetimes,
         };
         let packet = RhiFramePacket {
-            resources: self.resources,
+            resources: self.resources.take(),
             frame_index,
             transfer_copies,
             image_copies: Vec::new(),

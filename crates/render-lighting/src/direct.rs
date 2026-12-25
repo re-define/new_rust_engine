@@ -317,7 +317,7 @@ impl RenderSystem for DirectLighting {
                 buffers.push((sky.id, Write));
                 bb.insert_custom(SkySpecular(sky));
                 pc.environment = sky.address;
-                if env.lighting.diffuse_exitance {
+                if env.has_demand::<engine_render_core::demand::DiffuseExitanceDemand>() {
                     let diffuse = env.transient_buffer_typed(
                         rdg,
                         engine_render_core::buf::DIFFUSE_EXITANCE,

@@ -55,6 +55,7 @@ impl SplitEvents {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn lower_image_accesses(
     images: &mut [ImageStateTrack],
+    subresources: &mut [SubresourceTrack],
     accesses: &[RdgImageAccess],
     queue: RhiQueueKind,
     b_idx: usize,
@@ -124,7 +125,7 @@ pub(super) fn lower_image_accesses(
                     barriers.memory_barriers.push(alias_mem);
                 }
                 metrics.generated_aliasing_barriers += 1;
-                for sub in &mut images[img_idx].subresources {
+                for sub in images[img_idx].sub_slice_mut(subresources) {
                     sub.layout = ImageLayout::Undefined;
                     sub.stage = prev_stage | StageFlags::TOP_OF_PIPE;
                     sub.access = AccessFlags::NONE;
@@ -140,7 +141,7 @@ pub(super) fn lower_image_accesses(
                 && is_write
                 && aspect == ImageAspect::COLOR
                 && queue != RhiQueueKind::Transfer
-                && !images[img_idx].subresources[images[img_idx].sub_index(lb, mb)].ever_written
+                && !subresources[images[img_idx].sub_index(lb, mb)].ever_written
             {
                 clobber_this_image = true;
             }
@@ -196,7 +197,7 @@ pub(super) fn lower_image_accesses(
             for l in lb..le {
                 for m in mb..me {
                     let sidx = images[img_idx].sub_index(l, m);
-                    let sub = &mut images[img_idx].subresources[sidx];
+                    let sub = &mut subresources[sidx];
                     sub.layout = ImageLayout::General;
                     sub.stage = StageFlags::ALL_TRANSFER;
                     sub.access = AccessFlags::TRANSFER_WRITE;
@@ -210,10 +211,10 @@ pub(super) fn lower_image_accesses(
         }
 
         let full_range = mb == 0 && me == total_mips && lb == 0 && le == total_layers;
-        let uniform_state = full_range
-            && images[img_idx].subresources[1..]
-                .iter()
-                .all(|s| *s == images[img_idx].subresources[0]);
+        let uniform_state = full_range && {
+            let subs = images[img_idx].sub_slice(subresources);
+            subs[1..].iter().all(|s| *s == subs[0])
+        };
 
         let mut emit_img_transition = |sub: &mut SubresourceTrack,
                                        base_mip: u32,
@@ -355,16 +356,16 @@ pub(super) fn lower_image_accesses(
         };
 
         if uniform_state {
-            let mut rep = images[img_idx].subresources[0];
+            let mut rep = images[img_idx].sub_slice(subresources)[0];
             emit_img_transition(&mut rep, 0, REMAINING_MIP_LEVELS, 0, REMAINING_ARRAY_LAYERS);
-            for sub in &mut images[img_idx].subresources {
+            for sub in images[img_idx].sub_slice_mut(subresources) {
                 *sub = rep;
             }
         } else {
             for l in lb..le {
                 for m in mb..me {
                     let sidx = images[img_idx].sub_index(l, m);
-                    let sub = &mut images[img_idx].subresources[sidx];
+                    let sub = &mut subresources[sidx];
                     emit_img_transition(sub, m, 1, l, 1);
                 }
             }

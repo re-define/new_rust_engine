@@ -10,8 +10,8 @@
 
 `engine-render-core` 是渲染线程的主干运行时与所有 `render-*` 特性包的去中心化宿主：
 
-1. **去中心化特性编排框架（`RenderSystemGraph` / `RenderContext` / `RenderBlackboard` / `PipelineRegistry` / `FeatureStorage`）**：基于 80+ 个强类型 `prod::*` 令牌对高层 `RenderSystem` 做拓扑排序，支持开放式 `RenderDemand` 跨特性资源协商、LPT 负载均衡并行管线编译、按特性隔离的 `TypeId` 持久资源仓以及编译后并行 Secondary Compute 录制。
-2. **零拷贝列式快照与静态 HLOD/`FastGeo` 交接（`snapshot` & `static_scene`）**：从 `World` 提取 `FrameColumn<T>` 不可变 `RenderSnapshot`，统一调度 `Instancing / MergedMesh / SimplifiedMesh` 三类 HLOD 页与零实体 `FastGeoPage`，并提供 `0.15 s` 可逆互补覆盖度平滑过渡（`Handoffs`）。
+1. **去中心化特性编排框架（`RenderSystemGraph` / `RenderContext` / `RenderBlackboard` / `PipelineRegistry` / `FeatureStorage`）**：基于 80+ 个强类型 `prod::*` 令牌对高层 `RenderSystem` 做拓扑排序，采用纯开放栈内联 16 槽零堆分配 `DemandSet`（`RenderDemand` 标记，彻底移除历史双轨 `LightingDemand` / `WorldGridDemand`）完成跨特性资源协商，结合跨帧复用的线性竞技场 `rdg_scratch: Mutex<GpuSystemGraph>`（`get_mut()` 零锁访问）、LPT 负载均衡并行管线编译、按特性隔离的 `TypeId` 持久资源仓以及编译后并行 Secondary Compute 录制。
+2. **零拷贝列式快照、共享静态页解析缓存与静态 HLOD/`FastGeo` 交接（`snapshot` & `static_scene` & `gpu_scene/sync.rs`）**：从 `World` 提取 `FrameColumn<T>` 不可变 `RenderSnapshot`，并在渲染线程 `GpuWorldScene::shared_page_cache` 中按 `Arc::as_ptr` + `Weak::strong_count` + `(mesh_edits, surface_edits, assembly_edits, scene_origin)` 缓存静态 `RenderBatch::Shared(Arc<RenderColumns>)` 预解析行、传统批组与唯一资源 LRU 集合（稳态零矩阵/材质解析，两段 `extend_from_slice` 直接拷贝至跨帧复用 `sync_entities`/`sync_rows`/`sync_motion` 暂存表）；同时统一调度 `Instancing / MergedMesh / SimplifiedMesh` 三类 HLOD 页与零实体 `FastGeoPage`，并提供 `0.15 s` 可逆互补覆盖度平滑过渡（`Handoffs`）。
 3. **1024m 量化 LWC 与四层生命周期 `GpuSceneCache`（P3）**：`GpuSceneCache` 由 4 个按生命周期对齐的子结构组成——`shared: RenderDeviceShared`（设备级：`device`、`bindless`、`pipeline_registry`、设备共享 `features`、`deletions`、细分表、光学 LUT、`.ndag` 缓存目录）、`world: GpuWorldScene`（世界级：`RayScene`、SVT、RVT、`.ndag` 流式、网格/装配/实例/材质持久表、`SpatialHashSceneIndex` 与全部统计）、`slots: InFlightSlotPool`（`MAX_FRAMES_IN_FLIGHT` 帧缓冲环、逐槽上传版本与 `N-2` 回读反馈）、`viewport: RenderViewport`（目标、历史、重建会话与视口隔离 `features`，次视口存于 `secondary_viewports` 并 O(1) 整体交换）。在 `131,072` 容量的持久 GPU 实例表中，动态实体从 `0` 向上按 128 B `GpuInstancePatch` 脏槽增量修补，静态/FastGeo 页从 `131,072` 向下常驻分配（视野未变页跨帧 **0 字节上传**）。
 4. **混合硬件光线追踪场景（`RayScene`）**：NV CLAS 与标准 `VK_KHR_acceleration_structure` 两条路径**共享同一个 GPU 常驻 64 B `RayInstance` 池 `PersistentRayPool`**，通过 `ray_scene_{clear,patch,compact}` 三个 Compute Pass 在 GPU 端压紧活跃 TLAS 实例流，并支持跨槽 `ALLOW_UPDATE` TLAS Refit。P3 起 KHR 路径补齐 `NaniteAssemblyAsset` 部件展开（部件变换、材质、色调与父骨骼挂接）、CPU 线性蒙皮 + `ALLOW_UPDATE` 动态 BLAS 原地 Refit（每个动态 BLAS 自带表面属性缓冲以支持命中重建），并保留时间预算 `FarFieldTlas`。
 5. **虚拟几何（`.ndag` v12）与双虚拟纹理系统（SVT + RVT）**：驱动超前 20% 屏幕误差预取与同批次原子 `FixupChunk` 水密页安装，以及 SVT 8 步跨 Mip 时间淡入与 RVT 3 层地形图集 8 帧脏页原地旋转更新。
@@ -26,7 +26,7 @@ crates/engine-render-core/
 ├── build.rs                     # 内容哈希缓存烘焙 4 MiB STBN 图集 + 编译 5 个核心维护 Slang Compute Shader
 └── src/
     ├── lib.rs                   # 顶层重导出门面 (含 pub use engine_gpu_abi as layout 与 pub use engine_rdg as rdg)
-    ├── products.rs              # 80+ prod::* 强类型 GraphProduct、类型校验 BufferKey<T> 与开放 DemandSet
+    ├── products.rs              # 80+ prod::* 强类型 GraphProduct、类型校验 BufferKey<T> 与栈内联 16 槽零分配开放 DemandSet
     ├── blackboard.rs            # RenderBlackboard 帧内 RDG 句柄交换板与 TypeId 扩展槽
     ├── context.rs               # RenderSystem 三阶段契约、RenderRequests、不透明 SecondaryRenderEncoder 与 RenderContext
     ├── pipeline_registry.rs     # PipelineRegistry (RhiPipelineBuilder + WorkerPool LPT 并行编译 + .vkcache) 与 FeatureStorage
@@ -53,9 +53,9 @@ crates/engine-render-core/
   - **按需显存与瞬态队列架构（P1-1）**：12 条可见性中间队列与 5 条 VSM 阴影队列通过 `buf::*` 类型键由 `TransientBufferPool` 帧内别名装箱；`.ndag` 流式页池改为 `8 × 32 MiB` 按需增长 Bank（启动 0 分配）；`brick_vis/soft_pass1/2_buf` 启动挂载 64 B 共享哑缓冲，仅当场景存在体素资产（`has_voxel_bricks()`）时惰性分配；`DirtyPatches` 与 `SkinsBank` 从 `512 KiB` 起按 $2\times$ 动态扩容；`FrameRenderTargets::compute_buffers` 升级为 `CachedComputeBuffer`，支持尺寸/用途变化自动重分配与 32 帧未访问 LRU 自动 GC（实测 `meadow` 总 live VRAM 从 `1726.92 MiB` 直降至 **`1011.74 MiB`**）。
 - **Layer 2 → Layer 3 严格零 Vulkan 泄漏边界（P2-1）**：`PipelineRegistry::compile_graphics_batch` 通过 `&mut dyn engine_rhi::RhiPipelineBuilder` 编译，`SecondaryRenderEncoder<'a>` 对外隐藏 `SecondaryRecorder`，`reconstruction.rs` 通过 `NativeDeviceHandle` 零导入 `engine_rhi_vulkan`，全部 6 处 `ResourceFrame` 向下转型替换为 `ResourceAuditFrame::{audit_sampled_slot, audit_device_address}`，并由 `module_boundaries.rs` 源码扫描永久锁定。
 - **`RenderSystem` 去中心化三阶段生命周期**：
-  1. `request_resources(&self, &mut RenderRequests)`：在 TLAS 与共享服务准备前通过开放 `TypeId` 集合声明跨特性需求（零特性间直接导入）；
-  2. `is_enabled(&self, &RenderContext) -> bool`：判定当帧是否激活；
-  3. `record(&self, &RenderContext, &mut GpuSystemGraph, &mut RenderBlackboard)`：向底层 `engine-rdg` 发射 GPU Pass。
+  1. `request_resources(&self, &mut RenderRequests)`：在 TLAS 与共享服务准备前直接写入栈内联 16 槽 `DemandSet` 声明跨特性需求（零特性间直接导入、零帧内 `HashSet` 堆分配）；
+  2. `is_enabled(&self, &RenderContext) -> bool`：通过 `env.has_demand::<demand::*>()` 判定当帧是否激活；
+  3. `record(&self, &RenderContext, &mut GpuSystemGraph, &mut RenderBlackboard)`：向跨帧复用的线性竞技场 `engine-rdg` 发射 GPU Pass。
 
 ---
 

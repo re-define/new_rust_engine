@@ -242,16 +242,28 @@ pub struct GpuWorldScene {
     mesh_l1: Vec<MeshL1Entry>,
     /// Direct-mapped 1024-entry Fibonacci-hashed L1 base-material cache.
     mat_l1: Vec<MatL1Entry>,
-    /// Monotonic counter bumped on mesh insert/eviction to invalidate `Blocks::Resident` caches.
+    /// Monotonic counter bumped on mesh insert/eviction to invalidate `Blocks::Resident` & shared-page caches.
     mesh_edits: u64,
+    /// Monotonic counter bumped on Nanite Assembly insert/retire to invalidate shared-page caches.
+    assembly_edits: u64,
     /// O(1) dense per-mesh-slot LRU touch stamp synced in `refresh_geometry_pool`.
     mesh_slot_touched: Vec<u64>,
+    /// Pre-resolved static `RenderBatch::Shared(Arc<RenderColumns>)` cache keyed by `Arc::as_ptr`
+    /// and validated via `Weak::strong_count() > 0` + `(mesh_edits, surface_edits, assembly_edits, scene_origin)`.
+    shared_page_cache: HashMap<usize, sync::CachedSharedPage>,
+    /// Reusable per-frame entity/row/motion scratch vectors avoiding RT heap churn in `sync_instances`.
+    sync_entities: Vec<engine_core::EntityId>,
+    sync_rows: Vec<(bool, GpuDrawInstance)>,
+    sync_motion: Vec<GpuPrevModel>,
 }
 
 /// Per-in-flight-frame-slot (`MAX_FRAMES_IN_FLIGHT = 2`) staging/uniform rings and `N - 2`
 /// retired GPU feedback packets (`gpu_scene.slots`).
 pub struct InFlightSlotPool {
     pub(crate) frame_bufs: [DynamicFrameBuffers; MAX_FRAMES_IN_FLIGHT],
+    /// Reusable linear-arena `GpuSystemGraph` retained across frames for zero per-pass heap churn.
+    /// Wrapped in `Mutex` solely to preserve `GpuSceneCache: Sync` (accessed lock-free via `get_mut`).
+    pub(crate) rdg_scratch: std::sync::Mutex<crate::GpuSystemGraph>,
     /// Per-slot upload versions avoiding redundant `write_mapped` on steady frames.
     dag_slot_version: [u64; MAX_FRAMES_IN_FLIGHT],
     draw_groups_version: u64,
@@ -487,10 +499,16 @@ impl GpuSceneCache {
                 mesh_l1: vec![MeshL1Entry::default(); 2048],
                 mat_l1: vec![MatL1Entry::default(); 1024],
                 mesh_edits: 1,
+                assembly_edits: 1,
                 mesh_slot_touched: Vec::new(),
+                shared_page_cache: HashMap::new(),
+                sync_entities: Vec::new(),
+                sync_rows: Vec::new(),
+                sync_motion: Vec::new(),
             },
             slots: InFlightSlotPool {
                 frame_bufs,
+                rdg_scratch: std::sync::Mutex::new(crate::GpuSystemGraph::new()),
                 dag_slot_version: [0; MAX_FRAMES_IN_FLIGHT],
                 draw_groups_version: 0,
                 draw_groups_slot_version: [0; MAX_FRAMES_IN_FLIGHT],
@@ -781,6 +799,7 @@ impl GpuSceneCache {
                         backface_cullable,
                     },
                 );
+                self.world.mesh_edits = self.world.mesh_edits.wrapping_add(1);
                 return Ok(Some(self.world.meshes[&key].draw_info()));
             }
         }
@@ -922,6 +941,7 @@ impl GpuSceneCache {
                 backface_cullable,
             },
         );
+        self.world.mesh_edits = self.world.mesh_edits.wrapping_add(1);
         Ok(Some(self.world.meshes[&key].draw_info()))
     }
 

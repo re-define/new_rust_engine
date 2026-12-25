@@ -37,10 +37,7 @@ pub use config::{
     ParticleMode, PcgMode, RadianceMode, RayWind, ReflectionCache, RenderConfig, RenderOptions,
     SecondaryRays, ShadowMode, SurfaceMode,
 };
-pub use context::{
-    LightingDemand, RenderContext, RenderRequests, RenderSystem, SecondaryRenderEncoder,
-    WorldGridDemand,
-};
+pub use context::{RenderContext, RenderRequests, RenderSystem, SecondaryRenderEncoder};
 pub use engine_core::system_graph::{GraphProduct, SystemSpec, product};
 pub use engine_rhi_vulkan::{GpuBuffer, GpuImage, MemoryClass, MemoryLocation};
 pub use geometry_streaming::{GeomStreamStats, GeometryStreamingSystem};

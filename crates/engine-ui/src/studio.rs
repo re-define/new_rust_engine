@@ -6,7 +6,7 @@ mod timeline;
 
 use crate::viewport::{ViewportSurface, create_viewport_surface};
 use engine_telemetry::{
-    CommandSender, DebugViewMode, EnvironmentControls, InputEvent, StudioControlState,
+    CommandSender, DebugViewId, EnvironmentControls, InputEvent, StudioControlState,
     TelemetrySnapshot, UiBridge, UiCommand, input_keys,
 };
 use gpui::{
@@ -199,14 +199,14 @@ impl StudioView {
         let key = event.keystroke.key.to_ascii_lowercase();
         self.send_modifiers(event.keystroke.modifiers);
         let debug_choice = match key.as_str() {
-            "1" => Some(DebugViewMode::Lit),
-            "2" => Some(DebugViewMode::Clusters),
-            "3" => Some(DebugViewMode::Clod),
-            "4" => Some(DebugViewMode::Voxels),
-            "5" => Some(DebugViewMode::VisBuffer),
-            "6" => Some(DebugViewMode::Normals),
-            "7" => Some(DebugViewMode::Roughness),
-            "8" => Some(DebugViewMode::MotionVectors),
+            "1" => Some(DebugViewId::LIT),
+            "2" => Some(DebugViewId::CLUSTERS),
+            "3" => Some(DebugViewId::CLOD),
+            "4" => Some(DebugViewId::VOXELS),
+            "5" => Some(DebugViewId::VIS_BUFFER),
+            "6" => Some(DebugViewId::NORMALS),
+            "7" => Some(DebugViewId::ROUGHNESS),
+            "8" => Some(DebugViewId::MOTION_VECTORS),
             "v" => Some(self.env_controls.debug_view.next()),
             _ => None,
         };

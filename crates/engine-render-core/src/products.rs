@@ -4,9 +4,7 @@
 
 use engine_core::system_graph::GraphProduct;
 use std::any::TypeId;
-use std::collections::HashSet;
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 macro_rules! define_products {
     ($( $name:ident => $str:literal $(, async = $is_async:expr)? );* $(;)?) => {
@@ -420,30 +418,74 @@ pub mod demand {
     impl RenderDemand for DirectionalRadianceCacheDemand {}
 }
 
-/// Immutable, cheaply cloneable set of active `RenderDemand` `TypeId`s collected before frame recording.
-#[derive(Clone, Debug, Default)]
+/// Stack-inline, zero-allocation set of active `RenderDemand` `TypeId`s collected before frame recording.
+/// Covers up to 16 active demand markers inline on the stack (zero heap allocations on steady frames)
+/// and overflows seamlessly to a `Vec<TypeId>` if plugins register more.
+#[derive(Clone, Debug)]
 pub struct DemandSet {
-    ids: Arc<HashSet<TypeId>>,
+    inline: [TypeId; Self::INLINE_CAP],
+    inline_len: u8,
+    overflow: Vec<TypeId>,
+}
+
+impl Default for DemandSet {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DemandSet {
-    pub fn from_set(ids: HashSet<TypeId>) -> Self {
-        Self { ids: Arc::new(ids) }
+    const INLINE_CAP: usize = 16;
+
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            inline: [TypeId::of::<()>(); Self::INLINE_CAP],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn insert<D: RenderDemand>(&mut self) {
+        self.insert_id(TypeId::of::<D>());
+    }
+
+    #[inline]
+    pub fn insert_id(&mut self, id: TypeId) {
+        let len = self.inline_len as usize;
+        if self.inline[..len].contains(&id) || self.overflow.contains(&id) {
+            return;
+        }
+        if len < Self::INLINE_CAP {
+            self.inline[len] = id;
+            self.inline_len = (len + 1) as u8;
+        } else {
+            self.overflow.push(id);
+        }
     }
 
     #[inline]
     pub fn contains<D: RenderDemand>(&self) -> bool {
-        self.ids.contains(&TypeId::of::<D>())
+        let id = TypeId::of::<D>();
+        let len = self.inline_len as usize;
+        self.inline[..len].contains(&id) || self.overflow.contains(&id)
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.ids.len()
+        self.inline_len as usize + self.overflow.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
+        self.inline_len == 0 && self.overflow.is_empty()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.inline_len = 0;
+        self.overflow.clear();
     }
 }
 
@@ -468,10 +510,11 @@ mod tests {
         assert!(prod::ASYNC_COMPUTE_PRODUCTS.contains(&product::<prod::LightGrid>()));
         assert!(!prod::ASYNC_COMPUTE_PRODUCTS.contains(&product::<prod::Hdr>()));
 
-        let mut set = HashSet::new();
-        set.insert(TypeId::of::<CustomCausticsDemand>());
-        set.insert(TypeId::of::<demand::DiffuseExitanceDemand>());
-        let demands = DemandSet::from_set(set);
+        let mut demands = DemandSet::new();
+        demands.insert::<CustomCausticsDemand>();
+        demands.insert::<demand::DiffuseExitanceDemand>();
+        demands.insert::<demand::DiffuseExitanceDemand>();
+        assert_eq!(demands.len(), 2);
         assert!(demands.contains::<CustomCausticsDemand>());
         assert!(demands.contains::<demand::DiffuseExitanceDemand>());
         assert!(!demands.contains::<demand::WorldLightsDemand>());

@@ -220,7 +220,7 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
         let requested = if IRRADIANCE {
             env.config.options.indirect == IndirectMode::Irradiance
         } else {
-            env.lighting.directional
+            env.has_demand::<engine_render_core::demand::DirectionalRadianceCacheDemand>()
         };
         requested && env.gpu_scene.world.rays.surface() != 0
     }

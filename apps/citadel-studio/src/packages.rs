@@ -93,7 +93,7 @@ pub struct StudioRun {
     pub npcs: usize,
     pub hour: Option<f32>,
     pub render: engine_render_core::RenderOptions,
-    pub debug_view: engine_runtime::telemetry::DebugViewMode,
+    pub debug_view: engine_runtime::telemetry::DebugViewId,
     pub overrides: EffectOverrides,
     pub rdg: engine_render_core::RdgDebugConfig,
     #[cfg(feature = "ui")]

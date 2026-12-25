@@ -65,7 +65,7 @@ pub trait RenderSystem: Send + Sync {
 }
 ```
 
-- **跨特性零耦合资源协商**：特性 A 在 `request_resources` 中调用 `requests.request::<DemandToken>()`（底层开放 `HashSet<TypeId>`），特性 B 或 `RayScene` 在 `is_enabled` / `record` 中通过 `ctx.has_demand::<DemandToken>()` 按需激活生产者，无需硬编码枚举耦合。
+- **跨特性零耦合资源协商**：特性 A 在 `request_resources` 中调用 `requests.request::<DemandToken>()`（底层栈内联 16 槽 `[TypeId; 16]` + 溢出 `Vec<TypeId>` 零堆分配 `DemandSet`，已彻底删除双轨 `LightingDemand` / `WorldGridDemand`），特性 B 或 `RayScene` 在 `is_enabled` / `record` 中通过 `ctx.has_demand::<DemandToken>()`（持有只读 `&DemandSet` 零克隆）按需激活生产者，无需硬编码枚举耦合。
 - **管线与持久状态自治**：每个特性包通过 `ctx.gpu_scene.shared.features.get_or_init(|| ...)` 在设备共享 `FeatureStorage`（`TypeId` 索引）中懒加载私有管线集与持久缓冲，需要按视口隔离的状态（如自动曝光直方图 `ExposureState`）改用 `ctx.gpu_scene.viewport.features`；`GpuSceneCache` 的字段按生命周期分为 `shared` / `world` / `slots` / `viewport` 四层，特性包只能经这四个入口访问；跨特性按名共享持久 Compute Buffer 必须使用 `BufferKey<T>`（运行时强制断言 `TypeId::of::<T>()` 一致，尺寸/用途变更时自动重分配并受 32 帧 LRU GC 管理）。
 
 ### 3.3 纯 CPU 场景构建与无 UI 裁剪契约（`engine-runtime` / `engine-harness` / `citadel-studio`）
@@ -86,6 +86,7 @@ pub trait RenderSystem: Send + Sync {
 | **延迟材质分箱** | `MaterialBinId(pub u8)` | `MaterialPassRegistry` | 内置 `0..=6` 共 7 个分箱，支持注入自定义 Compute 解析管线 |
 | **角色运动模式** | `ModeId(pub u32)` / `MovementMode` | `MoverComponent::custom_modes` | 内置 `0..=4`，自定义模式 `>= 1024`（支持编译期 FNV-1a `ModeId::from_name`） |
 | **动画状态与算子** | `AnimState(pub u32)` / `AnimOp` / `PoseTrait` | `ProgramRegistry` | 内置状态 `0..=10`，自定义 `>= 1024`；支持自定义 JSON 求值图节点与 StateTree 任务 |
+| **可视化调试视图** | `DebugViewId(pub u32)` / `DebugViewDesc` | `debug_view_registry()` (`engine-telemetry`) | 内置 `0..=7`，任意 `render-*` 插件动态注册 `>= 8` 自定义视图并自动暴露到 UI/CLI |
 | **编辑器控制命令** | `UiCommand::custom(cmd)` | `UiCommandRegistry` (`EnginePlugin`) | 14 类内置命令之外支持任意 `TypeId` 强类型命令处理器 |
 | **编辑器工作台面板** | `PanelId(&'static str)` / `StudioPanel` | `launch_gpui_studio_with_panels` | 5 个内置面板之外支持宿主注入任意 GPUI 遥测面板 |
 | **超分与光线重构** | `trait ReconstructionProvider` + `ExtensionRequest` | `EngineConfig::reconstruction_factory` | 无缝切换原生 GCS TAA 与外部 `render-ngx` DLAA/DLSS-SR/DLSS-RR |

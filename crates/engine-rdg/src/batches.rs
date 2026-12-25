@@ -216,6 +216,8 @@ fn place_multi_wave(
 
 pub(super) fn schedule_batches(
     systems: &[GpuSystem],
+    pass_images: &[RdgImageAccess],
+    pass_buffers: &[RdgBufferRange],
     deps: &Dependencies,
     debug: RdgDebugConfig,
 ) -> (Vec<BatchPlan>, usize, usize, CrossQueueFencePlan) {
@@ -339,6 +341,8 @@ pub(super) fn schedule_batches(
             // Compute exact per-subresource/usage cross-queue epilogue transitions & wait stages.
             let join_stages = handoff(
                 systems,
+                pass_images,
+                pass_buffers,
                 &graphics[w.join..],
                 &mut batches[gfx_batch_idx],
                 &mut off,
@@ -427,6 +431,8 @@ fn push_epilogue_image(list: &mut Vec<EpilogueImageTransition>, entry: EpilogueI
 
 fn handoff(
     systems: &[GpuSystem],
+    pass_images: &[RdgImageAccess],
+    pass_buffers: &[RdgBufferRange],
     tail: &[usize],
     fork: &mut BatchPlan,
     offload: &mut BatchPlan,
@@ -437,7 +443,7 @@ fn handoff(
     let mut read_buffers = HashSet::new();
 
     for &i in &offload.pass_indices {
-        for &a in &systems[i].image_accesses {
+        for &a in systems[i].image_slice(pass_images) {
             if a.usage.is_write() {
                 written_images.insert(a.id);
             } else if !written_images.contains(&a.id) {
@@ -455,7 +461,7 @@ fn handoff(
                 );
             }
         }
-        for &br in &systems[i].buffer_accesses {
+        for &br in systems[i].buffer_slice(pass_buffers) {
             if br.usage.is_write() {
                 written_buffers.insert(br.id);
             } else if !written_buffers.contains(&br.id) {
@@ -476,7 +482,7 @@ fn handoff(
         stages |= StageFlags::COMPUTE_SHADER | StageFlags::ACCELERATION_STRUCTURE_BUILD;
     }
     for &i in tail {
-        for &a in &systems[i].image_accesses {
+        for &a in systems[i].image_slice(pass_images) {
             if written_images.contains(&a.id)
                 || (a.usage.is_write() && read_image_ids.contains(&a.id))
             {
@@ -500,7 +506,7 @@ fn handoff(
                 }
             }
         }
-        for &br in &systems[i].buffer_accesses {
+        for &br in systems[i].buffer_slice(pass_buffers) {
             if written_buffers.contains(&br.id)
                 || (br.usage.is_write() && read_buffers.contains(&br.id))
             {

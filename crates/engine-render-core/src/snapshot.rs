@@ -421,7 +421,7 @@ impl CameraSnapshot {
 
 mod columns;
 mod shadow;
-use columns::RenderColumns;
+pub(crate) use columns::RenderColumns;
 pub use columns::{
     RenderBounds, RenderGeometry, RenderItem, RenderMotion, RenderSkin, RenderSurface,
     RenderTransform, RenderView,
@@ -462,6 +462,12 @@ enum RenderBatch {
     Shared(std::sync::Arc<RenderColumns>),
     Transient(std::ops::Range<usize>),
 }
+
+pub(crate) enum RenderBatchRef<'a> {
+    Shared(&'a std::sync::Arc<RenderColumns>),
+    Transient(&'a RenderColumns, std::ops::Range<usize>),
+}
+
 impl RenderScene {
     /// All GPU input rows, including blocks without entity handles.
     pub fn instance_count(&self) -> usize {
@@ -469,6 +475,12 @@ impl RenderScene {
     }
     pub fn entity_instance_count(&self) -> usize {
         self.instance_count
+    }
+    pub(crate) fn batch_refs(&self) -> impl Iterator<Item = RenderBatchRef<'_>> {
+        self.batches.iter().map(|b| match b {
+            RenderBatch::Shared(p) => RenderBatchRef::Shared(p),
+            RenderBatch::Transient(r) => RenderBatchRef::Transient(&self.transient, r.clone()),
+        })
     }
     pub fn instance_batches(&self) -> impl Iterator<Item = RenderView<'_>> {
         self.batches.iter().map(|b| match b {

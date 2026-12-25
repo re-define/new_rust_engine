@@ -429,8 +429,8 @@ fn queue_waits_preserve_all_edges_through_repeated_fallback_and_multiple_waves()
             systems.push(GpuSystem {
                 name: "Test",
                 group: "",
-                image_accesses: vec![],
-                buffer_accesses: vec![],
+                image_accesses: 0..0,
+                buffer_accesses: 0..0,
                 kind: dispatch(),
                 queue,
                 pinned: true,
@@ -443,6 +443,8 @@ fn queue_waits_preserve_all_edges_through_repeated_fallback_and_multiple_waves()
         }
         let (batches, count, _xfer, fence_plan) = batches::schedule_batches(
             &systems,
+            &[],
+            &[],
             &deps,
             RdgDebugConfig {
                 enable_async_compute: true,
@@ -576,7 +578,7 @@ fn indirect_ray_queries_consume_arguments_and_shader_data() {
         true,
     );
     assert_eq!(
-        g.passes[1].buffer_accesses[0].usage,
+        g.passes[1].buffer_slice(&g.pass_buffers)[0].usage,
         RdgBufferUsage::IndirectAndComputeRead
     );
     let (_, report) = g.compile(0, vec![]).unwrap();
@@ -1254,4 +1256,58 @@ fn rdg_headless_mock_rhi_multi_queue_audit() {
     assert_eq!(audit.imported_buffers.len(), 2);
     assert_eq!(audit.image_audits.len(), 5);
     assert_eq!(audit.buffer_audits.len(), 4);
+}
+
+#[test]
+fn rdg_linear_arena_reset_and_compile_in_place_reuses_capacity_across_frames() {
+    let mut g = GpuSystemGraph::new();
+    let mut prev_barriers = None;
+    let mut cap_imgs = 0usize;
+    let mut cap_bufs = 0usize;
+    let mut cap_subs = 0usize;
+
+    for frame in 1..=4u64 {
+        g.reset();
+        let a = g.register_image(dummy_img(10, 4), ImageLayout::Undefined);
+        let b = g.register_image(dummy_img(11, 1), ImageLayout::Undefined);
+        let buf = g.track_buffer(BufferHandle::from_raw(99));
+        g.add_system(
+            "ProduceA",
+            RdgQueue::Graphics,
+            vec![RdgImageAccess::mip(a, 0, RdgUsage::ComputeStorageWrite)],
+            vec![(buf, RdgBufferUsage::ComputeStorageWrite)],
+            dispatch(),
+            false,
+        );
+        g.add_system(
+            "ConsumeA",
+            RdgQueue::Graphics,
+            vec![
+                RdgImageAccess::mip(a, 0, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(b, RdgUsage::ComputeStorageWrite),
+            ],
+            vec![(buf, RdgBufferUsage::ComputeStorageRead)],
+            dispatch(),
+            false,
+        );
+        g.mark_external_output(b);
+
+        let (pkt, rep) = g.compile_in_place(frame, vec![]).expect("compile_in_place");
+        assert_eq!(pkt.frame_index, frame);
+        assert_eq!(rep.executed_passes, 2);
+        if let Some(expected) = prev_barriers {
+            assert_eq!(rep.generated_barriers, expected);
+            assert!(g.pass_images.capacity() >= cap_imgs);
+            assert!(g.pass_buffers.capacity() >= cap_bufs);
+            assert!(g.image_subresources.capacity() >= cap_subs);
+        } else {
+            prev_barriers = Some(rep.generated_barriers);
+            cap_imgs = g.pass_images.capacity();
+            cap_bufs = g.pass_buffers.capacity();
+            cap_subs = g.image_subresources.capacity();
+            assert!(cap_imgs >= 3);
+            assert!(cap_bufs >= 2);
+            assert!(cap_subs >= 5);
+        }
+    }
 }

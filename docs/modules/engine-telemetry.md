@@ -9,7 +9,7 @@
 
 `engine-telemetry` 采用**双模态编译特征**设计，将底层渲染器诊断数据与顶层 `gpui` 工作台彻底解耦：
 
-1. **默认无 Feature 模式（零外部依赖）**：供 `engine-rhi-vulkan`、`engine-render-core`、`render-post` 引入，定义 8 种着色器可视化视图 `DebugViewMode`、多队列 GPU 时间戳剖析模型（`GpuQueue` / `GpuPass` / `GpuBatch` / `GpuFrame`）、14 类显存分类账本（`MemoryClass` / `GpuMemoryStats`）以及带迟滞环的双量表显存压力状态机（`MemoryPressure`）。
+1. **默认无 Feature 模式（零外部依赖）**：供 `engine-rhi-vulkan`、`engine-render-core`、`render-post` 引入，定义开放式着色器可视化视图标识符 `DebugViewId(pub u32)` 与线程安全开放注册表 `DebugViewRegistry`（内置 `0..=7`，插件从 `>= 8` 动态注册）、多队列 GPU 时间戳剖析模型（`GpuQueue` / `GpuPass` / `GpuBatch` / `GpuFrame`）、14 类显存分类账本（`MemoryClass` / `GpuMemoryStats`）以及带迟滞环的双量表显存压力状态机（`MemoryPressure`）。
 2. **`bridge` Feature 模式**：供 `engine-runtime` 与 `engine-ui` 启用（仅依赖 `engine-core`、`engine-jobs`、`crossbeam-channel`），提供主线程 Studio UI 与后台游戏线程之间的无锁双向通道 `UiBridge` / `EngineBridgeEnd`、类型擦除开放命令信封 `UiCommand`、开放遥测扩展表 `TelemetrySections` 以及 120 帧滚动卡顿与 RDG 甘特图历史 `FrameTimelineHistory`。
 
 > **CI 边界红线**（[`module_boundaries.rs`](../../crates/engine-runtime/tests/module_boundaries.rs)）：`engine-telemetry` 严禁依赖任何 `render-*`、`engine-render-core`、`engine-world` 或 `gpui`，确保 `engine-ui` 仅需依赖 `engine-telemetry` 即可独立编译全部检视面板。
@@ -22,7 +22,7 @@
 
 | 源码文件 | 核心公开类型 | 职责说明 |
 | :--- | :--- | :--- |
-| [`src/lib.rs`](../../crates/engine-telemetry/src/lib.rs) | `DebugViewMode` | 8 种可视化调试模式（`#[repr(u32)]` `0..=7`）、CLI 字符串解析、UI 色彩图例与快捷键循环 |
+| [`src/lib.rs`](../../crates/engine-telemetry/src/lib.rs) | `DebugViewId`、`DebugViewDesc`、`DebugViewRegistry`、`debug_view_registry()` | 开放式可视化调试视图 ID（`#[repr(transparent)] struct DebugViewId(pub u32)`，内置 `0..=7`，插件 `>= 8` 动态注册）、CLI 解析、UI 色彩图例与快捷键循环 |
 | [`src/gpu.rs`](../../crates/engine-telemetry/src/gpu.rs) | `GpuQueue`、`GpuPassKind`、`GpuPass`、`GpuBatch`、`GpuProfileMode`、`GpuFrame` | Graphics / AsyncCompute / Transfer 三硬件队列剖析记录与 `Isolated` / `Overlap` 计时模式契约 |
 | [`src/memory.rs`](../../crates/engine-telemetry/src/memory.rs) | `MemoryClass` (14 类)、`MemoryUsage`、`GpuMemoryStats`、`DeviceMemoryBudget`、`DeletionStats`、`MemoryPressure`、`RenderMemoryStats` | 14 类显存实时/峰值账本与防溢出整数迟滞压力评估器 |
 | [`src/bridge.rs`](../../crates/engine-telemetry/src/bridge.rs) | `InputEvent`、`UiCommand`、`commands::*`、`RdgGanttEntry`、`RdgTelemetrySummary`、`FrameTimelineHistory`、`TelemetrySections`、`TelemetrySnapshot`、`UiBridge`、`EngineBridgeEnd`、`create_ui_bridge` | `#[cfg(feature = "bridge")]`：输入流、开放命令总线、120 帧滚动时间轴与三缓冲遥测快照 |
@@ -31,7 +31,7 @@
 
 ## 3. 核心数据结构与内存布局
 
-- **`DebugViewMode`（`#[repr(u32)]`）**：与着色器 `cam.debug_view_mode` 一一对应：`Lit=0`、`Clusters=1`、`Clod=2`、`Voxels=3`、`VisBuffer=4`、`Normals=5`、`Roughness=6`、`MotionVectors=7`。
+- **`DebugViewId`（`#[repr(transparent)] pub struct DebugViewId(pub u32)`）与 `DebugViewRegistry`**：内置常量 `LIT=0`、`CLUSTERS=1`、`CLOD=2`、`VOXELS=3`、`VIS_BUFFER=4`、`NORMALS=5`、`ROUGHNESS=6`、`MOTION_VECTORS=7` 与着色器 `DebugViewPush.mode` 一一对应；任意 `render-*` 特性包或插件可通过 `debug_view_registry().register(...)` 注册自定义可视化视图（自动分配 `>= 8` ID），Studio UI 环境面板与 `--debug-view` CLI 自动发现并渲染全部已注册视图。
 - **`MemoryClass`（`#[repr(u8)]`，14 类）**：`Scene(0)`、`Geometry(1)`、`GeometryPool(2)`、`Texture(3)`、`TexturePool(4)`、`Shadow(5)`、`Visibility(6)`、`Frame(7)`、`Target(8)`、`Transient(9)`、`RayTracing(10)`、`Compute(11)`、`Upload(12)`、`Readback(13)`。`GpuMemoryStats` 内嵌定长 `[MemoryUsage; 14]`（528 B `Copy` 值类型，零堆分配）。
 - **开放命令信封 `UiCommand`**：`{ type_id: TypeId, name: &'static str, payload: Box<dyn Any + Send + Sync> }`，支持任意插件或场景定义自有命令结构体并通过 `cmd.downcast::<MyCmd>()` 链式匹配消费，无需修改核心枚举。
 - **开放遥测分段 `TelemetrySections`**：`HashMap<TypeId, Arc<dyn Any + Send + Sync>>`，允许任意子系统向 `TelemetrySnapshot` 注入自定义只读面板数据并由自定义 `StudioPanel` 读取。

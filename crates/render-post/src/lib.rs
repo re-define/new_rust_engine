@@ -454,7 +454,7 @@ impl RenderSystem for PostStage {
                     false,
                 );
                 let debug_mode = env.config.debug_view;
-                if debug_mode != engine_telemetry::DebugViewMode::Lit {
+                if debug_mode != engine_telemetry::DebugViewId::LIT {
                     let fb = env.frame_buffers();
                     let t = &env.gpu_scene.viewport.targets;
                     let dv_pc = DebugViewPush {

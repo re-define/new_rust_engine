@@ -56,7 +56,7 @@ pub struct RenderSkin {
 }
 
 #[derive(Clone, Default, Debug)]
-pub(super) struct RenderColumns {
+pub(crate) struct RenderColumns {
     pub entities: Vec<EntityId>,
     pub geometry: Vec<RenderGeometry>,
     pub surfaces: Vec<RenderSurface>,
@@ -89,10 +89,10 @@ impl RenderColumns {
             history: reuse_vec(self.history, n),
         }
     }
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entities.len()
     }
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.entities.is_empty()
     }
     pub(super) fn freeze_tail(&mut self, i: usize) -> Self {
@@ -118,7 +118,7 @@ impl RenderColumns {
             history: (!self.history.is_empty()).then(|| &self.history[r]),
         }
     }
-    pub(super) fn item(&self, index: usize) -> RenderItem<'_> {
+    pub(crate) fn item(&self, index: usize) -> RenderItem<'_> {
         RenderItem { page: self, index }
     }
 }

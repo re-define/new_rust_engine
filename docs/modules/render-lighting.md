@@ -21,6 +21,8 @@
    - **远场方向层 `ProbeUpdate`**：泛型三段式波前追踪（`Trace -> DecodeHits -> ShadeHits`）同时驱动 32×32 八面体自适应方向性 `RadianceCache` 与带 Chebyshev 矩的 `IrradianceVolume`；
    - **近场屏幕层 `Gi12`**：$16\times 16$ 均匀屏幕探针 + $0.5\times$ 几何突变自适应探针池、恒定 64 射线立体角 1-拆-4 PDF 重分配、俄罗斯轮盘赌二次弹射（`GiTraceBounces`）以及寄存器内融合 L2 SH 卷积的 3 遍空间一致性滤波。
 
+- **跨特性零耦合激活**：全部照明生产系统（`LightGrid`、`WorldLightGrid`、`WorldOccluders`、`LightingCache`、`ProbeUpdate`、`Direct`、`Gi12`）均统一通过 `env.has_demand::<engine_render_core::demand::*>()` 响应开放式栈内联 `DemandSet` 需求，零封闭照明枚举依赖。
+
 ---
 
 ## 2. 真实源码目录结构

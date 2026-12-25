@@ -2,6 +2,58 @@
 
 use super::batches::IndexedBatches;
 use super::*;
+use crate::snapshot::RenderBatchRef;
+
+struct CachedSharedGroup {
+    mesh: MeshDrawInfo,
+    flags: u32,
+    count: u32,
+    two_sided: bool,
+    has_discard: bool,
+}
+
+pub(super) struct CachedSharedPage {
+    weak: std::sync::Weak<crate::snapshot::RenderColumns>,
+    mesh_edits: u64,
+    surface_edits: u32,
+    assembly_edits: u64,
+    scene_origin: glam::DVec3,
+    last_used_frame: u64,
+    skeletal_foliage_cnt: u32,
+    dag_inst_cnt: u32,
+    asm_inst_cnt: u32,
+    max_bvh_depth: u32,
+    tri_sum: u64,
+    any_skin: bool,
+    touched_meshes: Vec<u32>,
+    touched_materials: Vec<u32>,
+    touched_assemblies: Vec<AssetId>,
+    indexed_groups: Vec<CachedSharedGroup>,
+    entities: Vec<engine_core::EntityId>,
+    rows: Vec<(bool, GpuDrawInstance)>,
+    skins: Vec<crate::RenderSkin>,
+}
+
+#[inline]
+fn resolve_skin_slice(
+    skin: &crate::RenderSkin,
+    uploaded_skin_count: usize,
+) -> (u32, u32, u32) {
+    if skin.offset != u32::MAX
+        && (skin.offset as usize).saturating_add(skin.count as usize) <= uploaded_skin_count
+    {
+        let p_off = if skin.previous != u32::MAX
+            && (skin.previous as usize).saturating_add(skin.count as usize) <= uploaded_skin_count
+        {
+            skin.previous
+        } else {
+            skin.offset
+        };
+        (skin.offset, p_off, skin.count)
+    } else {
+        (u32::MAX, u32::MAX, 0)
+    }
+}
 
 /// Both mesh paths use the same caster policy, independent of CPU activity.
 pub(super) fn draw_flags(cast: bool, far: bool, static_wind: bool) -> u32 {
@@ -124,125 +176,469 @@ impl GpuSceneCache {
         let focal_px =
             0.5 * snapshot.camera.height as f32 / (0.5 * snapshot.camera.fov_y_rad).tan();
 
-        // Keep snapshot order and group only traditional draws by mesh and shadow policy.
-        struct PreparedMeta<'a> {
-            item: crate::RenderItem<'a>,
-            dag: bool,
-            mesh_idx: u32,
-            mat_idx: u32,
-            revision: u32,
-            flags: u32,
-            group: u32,
-            asm_offset: u32,
-            asm_count: u32,
-        }
-        let mut prepared: Vec<PreparedMeta> =
-            Vec::with_capacity(snapshot.scene.entity_instance_count());
+        let uploaded_skin_count = snapshot
+            .scene
+            .skin_matrices
+            .len()
+            .min(Self::MAX_SKIN_MATRICES);
+        let entity_cap = snapshot.scene.entity_instance_count();
+        self.world.sync_entities.clear();
+        self.world.sync_entities.reserve(entity_cap);
+        self.world.sync_rows.clear();
+        self.world.sync_rows.reserve(entity_cap);
+        self.world.sync_motion.clear();
+
         let mut indexed = IndexedBatches::default();
         let mut skeletal_foliage_cnt = 0u32;
         let mut dag_inst_cnt = 0u32;
         let mut asm_inst_cnt = 0u32;
         let mut max_bvh_depth = 1u32;
         let mut tri_sum = 0u64;
-        // FastGeo clusters emit contiguous runs of identical (mesh, policy, material).
-        // A 1-entry run-length cache skips 90%+ of repeated HashMap/asset lookups per frame.
+        // 1-entry run-length cache skips repeated HashMap/asset lookups on contiguous runs.
         let mut last_mesh_key: Option<(AssetId, engine_world::ClusterGeometryComponent)> = None;
         let mut last_mesh_val = None;
         let mut last_mat_key: Option<MaterialKey> = None;
         let mut last_mat_idx: u32 = 0;
 
-        for item in snapshot.scene.instances() {
-            let geometry = item.geometry();
-            skeletal_foliage_cnt += u32::from(geometry.wind);
-            let flags = draw_flags(
-                geometry.cast_shadow,
-                item.bounds().radius >= FAR_SHADOW_MIN_RADIUS_M,
-                geometry.wind && !item.dynamic(),
-            ) | (u32::from(geometry.coverage) << 24);
+        for batch in snapshot.scene.batch_refs() {
+            match batch {
+                RenderBatchRef::Shared(arc_cols) => {
+                    if arc_cols.is_empty() {
+                        continue;
+                    }
+                    debug_assert!(
+                        arc_cols.history.is_empty(),
+                        "RenderBatch::Shared pages must contain immutable static rows only"
+                    );
+                    let ptr_key = Arc::as_ptr(arc_cols) as usize;
+                    let frame_stamp = self.world.frame_stamp;
+                    let mesh_edits = self.world.mesh_edits;
+                    let surface_edits = self.world.surfaces.pool_edits;
+                    let assembly_edits = self.world.assembly_edits;
 
-            if item.geometry().assembly.is_valid() {
-                let Some(assembly) =
-                    self.ensure_assembly_uploaded(item.geometry().assembly, assets)?
-                else {
-                    continue;
-                };
-                dag_inst_cnt += 1;
-                asm_inst_cnt += 1;
-                max_bvh_depth = max_bvh_depth.max(assembly.depth);
-                tri_sum += assembly.triangles;
-                prepared.push(PreparedMeta {
-                    item,
-                    dag: true,
-                    mesh_idx: 0,
-                    mat_idx: 0,
-                    flags,
-                    group: 0,
-                    asm_offset: assembly.offset,
-                    asm_count: assembly.count,
-                    revision: assembly.revision,
-                });
-                continue;
-            }
+                    let cache_hit = {
+                        let w = &mut self.world;
+                        if let Some(entry) = w.shared_page_cache.get_mut(&ptr_key).filter(|e| {
+                            e.weak.strong_count() > 0
+                                && std::ptr::eq(e.weak.as_ptr(), Arc::as_ptr(arc_cols))
+                                && e.mesh_edits == mesh_edits
+                                && e.surface_edits == surface_edits
+                                && e.assembly_edits == assembly_edits
+                                && e.scene_origin == scene_origin
+                        }) {
+                            entry.last_used_frame = frame_stamp;
+                            skeletal_foliage_cnt += entry.skeletal_foliage_cnt;
+                            dag_inst_cnt += entry.dag_inst_cnt;
+                            asm_inst_cnt += entry.asm_inst_cnt;
+                            max_bvh_depth = max_bvh_depth.max(entry.max_bvh_depth);
+                            tri_sum += entry.tri_sum;
+                            for grp in &entry.indexed_groups {
+                                let _ = indexed.add(
+                                    &grp.mesh,
+                                    grp.flags,
+                                    grp.count,
+                                    grp.two_sided,
+                                    grp.has_discard,
+                                );
+                            }
+                            for &mesh_idx in &entry.touched_meshes {
+                                let i = mesh_idx as usize;
+                                if i >= w.mesh_slot_touched.len() {
+                                    w.mesh_slot_touched.resize(i + 1, 0);
+                                }
+                                w.mesh_slot_touched[i] = frame_stamp;
+                            }
+                            for &mat_idx in &entry.touched_materials {
+                                w.surfaces.touch_slot(mat_idx);
+                            }
+                            for &asm_id in &entry.touched_assemblies {
+                                if let Some(a) = w.asset_to_assembly_slice.get_mut(&asm_id) {
+                                    a.touched = frame_stamp;
+                                }
+                            }
+                            w.sync_entities.extend_from_slice(&entry.entities);
+                            if !entry.any_skin {
+                                w.sync_rows.extend_from_slice(&entry.rows);
+                            } else {
+                                for (idx, &(is_dag, mut inst)) in entry.rows.iter().enumerate() {
+                                    let sk = entry.skins[idx];
+                                    if sk.count > 0 {
+                                        let (so, spo, sc) =
+                                            resolve_skin_slice(&sk, uploaded_skin_count);
+                                        inst.skin_offset = so;
+                                        inst.prev_skin_offset = spo;
+                                        inst.flags_and_skin = (inst.flags_and_skin & 0xFF00_FFFF)
+                                            | (sc.min(255) << 16);
+                                        inst.motion_invalid = u32::from(
+                                            sc.min(255) != sk.count || spo != sk.previous,
+                                        );
+                                    }
+                                    w.sync_rows.push((is_dag, inst));
+                                }
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if cache_hit {
+                        continue;
+                    }
 
-            let mesh_key = (item.geometry().mesh.id, item.geometry().policy);
-            if last_mesh_key != Some(mesh_key) {
-                last_mesh_val = self.ensure_mesh_uploaded(mesh_key.0, mesh_key.1, assets)?;
-                last_mesh_key = Some(mesh_key);
-            }
-            let Some(ref mesh) = last_mesh_val else {
-                continue;
-            };
-            let key = item.surface().material;
-            let mat_idx = if key.base.is_valid() {
-                if last_mat_key == Some(key) {
-                    last_mat_idx
-                } else {
-                    let resolved = self.ensure_material_slot(key, assets)?;
-                    last_mat_key = Some(key);
-                    last_mat_idx = resolved;
-                    resolved
+                    // Cold static `Arc<RenderColumns>` page: resolve once and cache across frames.
+                    let n = arc_cols.len();
+                    let mut c_foliage = 0u32;
+                    let mut c_dag = 0u32;
+                    let mut c_asm = 0u32;
+                    let mut c_depth = 1u32;
+                    let mut c_tris = 0u64;
+                    let mut any_skin = false;
+                    let mut touched_meshes = Vec::<u32>::new();
+                    let mut touched_materials = Vec::<u32>::new();
+                    let mut touched_assemblies = Vec::<AssetId>::new();
+                    let mut indexed_groups = Vec::<CachedSharedGroup>::new();
+                    let mut entities = Vec::with_capacity(n);
+                    let mut rows = Vec::with_capacity(n);
+                    let mut skins = Vec::new();
+
+                    for row_idx in 0..n {
+                        let item = arc_cols.item(row_idx);
+                        let geometry = item.geometry();
+                        c_foliage += u32::from(geometry.wind);
+                        let flags = draw_flags(
+                            geometry.cast_shadow,
+                            item.bounds().radius >= FAR_SHADOW_MIN_RADIUS_M,
+                            geometry.wind,
+                        ) | (u32::from(geometry.coverage) << 24);
+                        let sk = *item.skin();
+                        let (safe_skin_off, safe_prev_skin_off, safe_skin_cnt) =
+                            resolve_skin_slice(&sk, uploaded_skin_count);
+                        if (sk.count > 0 || sk.offset != u32::MAX) && !any_skin {
+                            any_skin = true;
+                            skins.resize(
+                                rows.len(),
+                                crate::RenderSkin {
+                                    offset: u32::MAX,
+                                    previous: u32::MAX,
+                                    count: 0,
+                                },
+                            );
+                        }
+
+                        let (is_dag, mesh_idx, mat_idx, revision, group, asm_offset, asm_count) =
+                            if geometry.assembly.is_valid() {
+                                let Some(assembly) =
+                                    self.ensure_assembly_uploaded(geometry.assembly, assets)?
+                                else {
+                                    continue;
+                                };
+                                if !touched_assemblies.contains(&geometry.assembly) {
+                                    touched_assemblies.push(geometry.assembly);
+                                }
+                                c_dag += 1;
+                                c_asm += 1;
+                                c_depth = c_depth.max(assembly.depth);
+                                c_tris += assembly.triangles;
+                                (
+                                    true,
+                                    0,
+                                    0,
+                                    assembly.revision,
+                                    0,
+                                    assembly.offset,
+                                    assembly.count,
+                                )
+                            } else {
+                                let mesh_key = (geometry.mesh.id, geometry.policy);
+                                if last_mesh_key != Some(mesh_key) {
+                                    last_mesh_val =
+                                        self.ensure_mesh_uploaded(mesh_key.0, mesh_key.1, assets)?;
+                                    last_mesh_key = Some(mesh_key);
+                                }
+                                let Some(mesh) = last_mesh_val else {
+                                    continue;
+                                };
+                                if !touched_meshes.contains(&mesh.mesh_idx) {
+                                    touched_meshes.push(mesh.mesh_idx);
+                                }
+                                let key = item.surface().material;
+                                let mat_idx = if key.base.is_valid() {
+                                    if last_mat_key == Some(key) {
+                                        last_mat_idx
+                                    } else {
+                                        let resolved = self.ensure_material_slot(key, assets)?;
+                                        last_mat_key = Some(key);
+                                        last_mat_idx = resolved;
+                                        resolved
+                                    }
+                                } else {
+                                    0
+                                };
+                                if mat_idx != 0 && !touched_materials.contains(&mat_idx) {
+                                    touched_materials.push(mat_idx);
+                                }
+                                if let Some(dag) = mesh.dag {
+                                    let delta = item.bounds_center_at(cam_wp);
+                                    let radius = item.bounds().radius;
+                                    if delta.dot(forward) + radius > 0.0 {
+                                        let m = item.transform().rotation_scale;
+                                        let scale = m
+                                            .x_axis
+                                            .length_squared()
+                                            .max(m.y_axis.length_squared())
+                                            .max(m.z_axis.length_squared())
+                                            .sqrt();
+                                        self.world.geom_streaming.hint_view(
+                                            dag,
+                                            focal_px * scale / (delta.length() - radius).max(0.25),
+                                        );
+                                    }
+                                    c_dag += 1;
+                                    c_depth = c_depth.max(mesh.bvh_depth);
+                                }
+                                let two_sided = mesh.dag.is_none()
+                                    && (!mesh.backface_cullable
+                                        || self.world.surfaces.is_double_sided(mat_idx)
+                                        || item.transform().rotation_scale.determinant() < 0.0);
+                                let has_discard =
+                                    mesh.dag.is_none() && self.world.surfaces.is_cutout(mat_idx);
+                                let group = indexed.add(&mesh, flags, 1, two_sided, has_discard);
+                                if mesh.dag.is_none() {
+                                    if let Some(grp) = indexed_groups.iter_mut().find(|g| {
+                                        g.mesh.mesh_idx == mesh.mesh_idx && g.flags == flags
+                                    }) {
+                                        grp.count += 1;
+                                        grp.two_sided |= two_sided;
+                                        grp.has_discard |= has_discard;
+                                    } else {
+                                        indexed_groups.push(CachedSharedGroup {
+                                            mesh,
+                                            flags,
+                                            count: 1,
+                                            two_sided,
+                                            has_discard,
+                                        });
+                                    }
+                                }
+                                c_tris += (mesh.index_count as u64) / 3;
+                                (
+                                    mesh.dag.is_some(),
+                                    mesh.mesh_idx,
+                                    mat_idx,
+                                    mesh.revision,
+                                    group,
+                                    0,
+                                    0,
+                                )
+                            };
+
+                        let m_rows = mat4_to_rows3(item.model_at(scene_origin));
+                        let bc_scene = item.bounds_center_at(scene_origin);
+                        let inst = GpuDrawInstance {
+                            model_row0: m_rows[0],
+                            model_row1: m_rows[1],
+                            model_row2: m_rows[2],
+                            bounds_sphere: [bc_scene.x, bc_scene.y, bc_scene.z, item.bounds().radius],
+                            tint_packed: pack_unorm8x4(item.surface().tint),
+                            mesh_idx,
+                            material_idx: mat_idx,
+                            prev_model_idx: u32::MAX,
+                            skin_offset: safe_skin_off,
+                            prev_skin_offset: safe_prev_skin_off,
+                            flags_and_skin: flags | (safe_skin_cnt.min(255) << 16),
+                            draw_group: group,
+                            assembly_transform_offset: asm_offset,
+                            assembly_transform_count: asm_count,
+                            motion_key: instances::history_key(item.entity(), revision),
+                            motion_invalid: u32::from(
+                                safe_skin_cnt.min(255) != sk.count
+                                    || safe_prev_skin_off != sk.previous,
+                            ),
+                        };
+                        entities.push(item.entity());
+                        rows.push((is_dag, inst));
+                        if any_skin {
+                            skins.push(sk);
+                        }
+                    }
+
+                    skeletal_foliage_cnt += c_foliage;
+                    dag_inst_cnt += c_dag;
+                    asm_inst_cnt += c_asm;
+                    max_bvh_depth = max_bvh_depth.max(c_depth);
+                    tri_sum += c_tris;
+                    self.world.sync_entities.extend_from_slice(&entities);
+                    self.world.sync_rows.extend_from_slice(&rows);
+                    self.world.shared_page_cache.insert(
+                        ptr_key,
+                        CachedSharedPage {
+                            weak: Arc::downgrade(arc_cols),
+                            mesh_edits: self.world.mesh_edits,
+                            surface_edits: self.world.surfaces.pool_edits,
+                            assembly_edits: self.world.assembly_edits,
+                            scene_origin,
+                            last_used_frame: frame_stamp,
+                            skeletal_foliage_cnt: c_foliage,
+                            dag_inst_cnt: c_dag,
+                            asm_inst_cnt: c_asm,
+                            max_bvh_depth: c_depth,
+                            tri_sum: c_tris,
+                            any_skin,
+                            touched_meshes,
+                            touched_materials,
+                            touched_assemblies,
+                            indexed_groups,
+                            entities,
+                            rows,
+                            skins,
+                        },
+                    );
                 }
-            } else {
-                0
-            };
+                RenderBatchRef::Transient(cols, range) => {
+                    for row_idx in range {
+                        let item = cols.item(row_idx);
+                        let geometry = item.geometry();
+                        skeletal_foliage_cnt += u32::from(geometry.wind);
+                        let flags = draw_flags(
+                            geometry.cast_shadow,
+                            item.bounds().radius >= FAR_SHADOW_MIN_RADIUS_M,
+                            geometry.wind && !item.dynamic(),
+                        ) | (u32::from(geometry.coverage) << 24);
 
-            if let Some(dag) = mesh.dag {
-                // Aggregate the closest projected footprint for a shared DAG. This
-                // also runs on the first snapshot containing a newly published cell.
-                let delta = item.bounds_center_at(cam_wp);
-                let radius = item.bounds().radius;
-                if delta.dot(forward) + radius > 0.0 {
-                    let m = item.transform().rotation_scale;
-                    let scale = m
-                        .x_axis
-                        .length_squared()
-                        .max(m.y_axis.length_squared())
-                        .max(m.z_axis.length_squared())
-                        .sqrt();
-                    self.world
-                        .geom_streaming
-                        .hint_view(dag, focal_px * scale / (delta.length() - radius).max(0.25));
+                        let (is_dag, mesh_idx, mat_idx, revision, group, asm_offset, asm_count) =
+                            if geometry.assembly.is_valid() {
+                                let Some(assembly) =
+                                    self.ensure_assembly_uploaded(geometry.assembly, assets)?
+                                else {
+                                    continue;
+                                };
+                                dag_inst_cnt += 1;
+                                asm_inst_cnt += 1;
+                                max_bvh_depth = max_bvh_depth.max(assembly.depth);
+                                tri_sum += assembly.triangles;
+                                (
+                                    true,
+                                    0,
+                                    0,
+                                    assembly.revision,
+                                    0,
+                                    assembly.offset,
+                                    assembly.count,
+                                )
+                            } else {
+                                let mesh_key = (geometry.mesh.id, geometry.policy);
+                                if last_mesh_key != Some(mesh_key) {
+                                    last_mesh_val =
+                                        self.ensure_mesh_uploaded(mesh_key.0, mesh_key.1, assets)?;
+                                    last_mesh_key = Some(mesh_key);
+                                }
+                                let Some(mesh) = last_mesh_val else {
+                                    continue;
+                                };
+                                let key = item.surface().material;
+                                let mat_idx = if key.base.is_valid() {
+                                    if last_mat_key == Some(key) {
+                                        last_mat_idx
+                                    } else {
+                                        let resolved = self.ensure_material_slot(key, assets)?;
+                                        last_mat_key = Some(key);
+                                        last_mat_idx = resolved;
+                                        resolved
+                                    }
+                                } else {
+                                    0
+                                };
+                                if let Some(dag) = mesh.dag {
+                                    let delta = item.bounds_center_at(cam_wp);
+                                    let radius = item.bounds().radius;
+                                    if delta.dot(forward) + radius > 0.0 {
+                                        let m = item.transform().rotation_scale;
+                                        let scale = m
+                                            .x_axis
+                                            .length_squared()
+                                            .max(m.y_axis.length_squared())
+                                            .max(m.z_axis.length_squared())
+                                            .sqrt();
+                                        self.world.geom_streaming.hint_view(
+                                            dag,
+                                            focal_px * scale / (delta.length() - radius).max(0.25),
+                                        );
+                                    }
+                                    dag_inst_cnt += 1;
+                                    max_bvh_depth = max_bvh_depth.max(mesh.bvh_depth);
+                                }
+                                let two_sided = mesh.dag.is_none()
+                                    && (!mesh.backface_cullable
+                                        || self.world.surfaces.is_double_sided(mat_idx)
+                                        || item.transform().rotation_scale.determinant() < 0.0);
+                                let has_discard =
+                                    mesh.dag.is_none() && self.world.surfaces.is_cutout(mat_idx);
+                                let group = indexed.add(&mesh, flags, 1, two_sided, has_discard);
+                                tri_sum += (mesh.index_count as u64) / 3;
+                                (
+                                    mesh.dag.is_some(),
+                                    mesh.mesh_idx,
+                                    mat_idx,
+                                    mesh.revision,
+                                    group,
+                                    0,
+                                    0,
+                                )
+                            };
+
+                        let (safe_skin_off, safe_prev_skin_off, safe_skin_cnt) =
+                            resolve_skin_slice(item.skin(), uploaded_skin_count);
+                        let prev_model_idx = if item.dynamic()
+                            && self.world.sync_motion.len() < Self::MAX_DYNAMIC_PREV_MODELS
+                        {
+                            let pm_idx = self.world.sync_motion.len() as u32;
+                            let pr = mat4_to_rows3(item.previous_model_at(cam_wp));
+                            self.world.sync_motion.push(GpuPrevModel {
+                                row0: pr[0],
+                                row1: pr[1],
+                                row2: pr[2],
+                            });
+                            pm_idx
+                        } else {
+                            u32::MAX
+                        };
+                        let m_rows = mat4_to_rows3(item.model_at(scene_origin));
+                        let bc_scene = item.bounds_center_at(scene_origin);
+                        let inst = GpuDrawInstance {
+                            model_row0: m_rows[0],
+                            model_row1: m_rows[1],
+                            model_row2: m_rows[2],
+                            bounds_sphere: [bc_scene.x, bc_scene.y, bc_scene.z, item.bounds().radius],
+                            tint_packed: pack_unorm8x4(item.surface().tint),
+                            mesh_idx,
+                            material_idx: mat_idx,
+                            prev_model_idx,
+                            skin_offset: safe_skin_off,
+                            prev_skin_offset: safe_prev_skin_off,
+                            flags_and_skin: flags | (safe_skin_cnt.min(255) << 16),
+                            draw_group: group,
+                            assembly_transform_offset: asm_offset,
+                            assembly_transform_count: asm_count,
+                            motion_key: instances::history_key(item.entity(), revision),
+                            motion_invalid: u32::from(
+                                !item.motion_valid()
+                                    || (item.dynamic() && prev_model_idx == u32::MAX)
+                                    || safe_skin_cnt.min(255) != item.skin().count
+                                    || safe_prev_skin_off != item.skin().previous,
+                            ),
+                        };
+                        self.world.sync_entities.push(item.entity());
+                        self.world.sync_rows.push((is_dag, inst));
+                    }
                 }
-                dag_inst_cnt += 1;
-                max_bvh_depth = max_bvh_depth.max(mesh.bvh_depth);
             }
-            let two_sided = mesh.dag.is_none()
-                && (!mesh.backface_cullable
-                    || self.world.surfaces.is_double_sided(mat_idx)
-                    || item.transform().rotation_scale.determinant() < 0.0);
-            let has_discard = mesh.dag.is_none() && self.world.surfaces.is_cutout(mat_idx);
-            let group = indexed.add(mesh, flags, 1, two_sided, has_discard);
-            tri_sum += (mesh.index_count as u64) / 3;
-            prepared.push(PreparedMeta {
-                item,
-                dag: mesh.dag.is_some(),
-                mesh_idx: mesh.mesh_idx,
-                revision: mesh.revision,
-                mat_idx,
-                flags,
-                group,
-                asm_offset: 0,
-                asm_count: 0,
+        }
+
+        // Periodically prune retired `Arc<RenderColumns>` cache entries so unloaded cells free promptly.
+        if self.world.shared_page_cache.len() > 256 || self.world.frame_stamp.is_multiple_of(64) {
+            let stamp = self.world.frame_stamp;
+            self.world.shared_page_cache.retain(|_, entry| {
+                entry.weak.strong_count() > 0 && stamp.saturating_sub(entry.last_used_frame) <= 32
             });
         }
 
@@ -498,8 +894,9 @@ impl GpuSceneCache {
         // Give tree-cut replacements first claim on the shared overlap budget.
         // When a cold page is absent, target indices no longer match the slots.
         let complete = hlod_complete;
+        let prepared_len = self.world.sync_entities.len();
         for masks in [&frame.overlap, &frame.boundary].into_iter().flatten() {
-            let capacity = Self::MAX_INSTANCES.saturating_sub(prepared.len() + stats.rows as usize);
+            let capacity = Self::MAX_INSTANCES.saturating_sub(prepared_len + stats.rows as usize);
             let extra = if complete {
                 self.stage_overlap(masks, &mut blocks, &mut indexed, assets, capacity, wind)?
             } else {
@@ -517,100 +914,41 @@ impl GpuSceneCache {
                 stats.skipped_transitions = 1;
             }
         }
-        let total = prepared.len() + stats.rows as usize;
+        let total = prepared_len + stats.rows as usize;
         anyhow::ensure!(
             total <= Self::MAX_INSTANCES,
             "frame needs {total} GPU instances, capacity is {}",
             Self::MAX_INSTANCES
         );
-        self.world.instances.assign(
-            prepared.iter().map(|m| m.item.entity()),
-            Self::MAX_INSTANCES,
-        )?;
+        {
+            let world = &mut self.world;
+            world.instances.assign(
+                world.sync_entities.iter().copied(),
+                Self::MAX_INSTANCES,
+            )?;
+            std::mem::swap(&mut world.instances.motion, &mut world.sync_motion);
+        }
         indexed.finish(&mut self.world.draw_batches, &mut self.world.instances.groups)?;
-        let uploaded_skin_count = snapshot
-            .scene
-            .skin_matrices
-            .len()
-            .min(Self::MAX_SKIN_MATRICES);
         let force_full = self.world.force_full_instance_sync;
-        let cache = &mut self.world.instances;
-        cache.ensure_previous_len(Self::MAX_INSTANCES);
-        let dynamic_prev_models = &mut cache.motion;
-        let dirty_patches = &mut cache.patches;
-        let patch_tracker = &mut cache.patch_tracker;
+        {
+            let world = &mut self.world;
+            let cache = &mut world.instances;
+            cache.ensure_previous_len(Self::MAX_INSTANCES);
+            let dirty_patches = &mut cache.patches;
+            let patch_tracker = &mut cache.patch_tracker;
 
-        for (meta, &slot_idx) in prepared.iter().zip(&cache.slots) {
-            let item = meta.item;
-            let s_usize = slot_idx as usize;
-            let (safe_skin_off, safe_prev_skin_off, safe_skin_cnt) = if item.skin().offset
-                != u32::MAX
-                && (item.skin().offset as usize).saturating_add(item.skin().count as usize)
-                    <= uploaded_skin_count
-            {
-                let p_off = if item.skin().previous != u32::MAX
-                    && (item.skin().previous as usize).saturating_add(item.skin().count as usize)
-                        <= uploaded_skin_count
-                {
-                    item.skin().previous
-                } else {
-                    item.skin().offset
-                };
-                (item.skin().offset, p_off, item.skin().count)
-            } else {
-                (u32::MAX, u32::MAX, 0)
-            };
-
-            let prev_model_idx =
-                if item.dynamic() && dynamic_prev_models.len() < Self::MAX_DYNAMIC_PREV_MODELS {
-                    let pm_idx = dynamic_prev_models.len() as u32;
-                    let pr = mat4_to_rows3(item.previous_model_at(cam_wp));
-                    dynamic_prev_models.push(GpuPrevModel {
-                        row0: pr[0],
-                        row1: pr[1],
-                        row2: pr[2],
-                    });
-                    pm_idx
-                } else {
-                    u32::MAX
-                };
-
-            let m_scene = item.model_at(scene_origin);
-            let rows = mat4_to_rows3(m_scene);
-            let bc_scene = item.bounds_center_at(scene_origin);
-            let inst = GpuDrawInstance {
-                model_row0: rows[0],
-                model_row1: rows[1],
-                model_row2: rows[2],
-                bounds_sphere: [bc_scene.x, bc_scene.y, bc_scene.z, item.bounds().radius],
-                tint_packed: pack_unorm8x4(item.surface().tint),
-                mesh_idx: meta.mesh_idx,
-                material_idx: meta.mat_idx,
-                prev_model_idx,
-                skin_offset: safe_skin_off,
-                prev_skin_offset: safe_prev_skin_off,
-                flags_and_skin: meta.flags | (safe_skin_cnt.min(255) << 16),
-                draw_group: meta.group,
-                assembly_transform_offset: meta.asm_offset,
-                assembly_transform_count: meta.asm_count,
-                // Shared by motion history and the static shadow caster signature.
-                motion_key: instances::history_key(item.entity(), meta.revision),
-                motion_invalid: u32::from(
-                    !item.motion_valid()
-                        || (item.dynamic() && prev_model_idx == u32::MAX)
-                        || safe_skin_cnt.min(255) != item.skin().count
-                        || safe_prev_skin_off != item.skin().previous,
-                ),
-            };
-
-            if meta.dag {
-                cache.dag.add(slot_idx, &inst);
-            }
-            if force_full || cache.previous[s_usize] != inst {
-                cache.previous[s_usize] = inst;
-                patch_tracker.push(dirty_patches, slot_idx, inst);
+            for (&(is_dag, inst), &slot_idx) in world.sync_rows.iter().zip(&cache.slots) {
+                let s_usize = slot_idx as usize;
+                if is_dag {
+                    cache.dag.add(slot_idx, &inst);
+                }
+                if force_full || cache.previous[s_usize] != inst {
+                    cache.previous[s_usize] = inst;
+                    patch_tracker.push(dirty_patches, slot_idx, inst);
+                }
             }
         }
+        let cache = &mut self.world.instances;
 
         blocks::sync(cache, &blocks, scene_origin, force_full, &mut stats);
         self.world.static_blocks = stats;

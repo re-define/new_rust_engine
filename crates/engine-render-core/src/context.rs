@@ -13,7 +13,6 @@ use engine_rhi::{
 };
 use engine_rhi_vulkan::{SecondaryRecorder, WorkerCommandPools};
 use std::any::TypeId;
-use std::collections::HashSet;
 
 /// Immutable render ECS access. Writes are declared on GPU systems.
 pub struct RenderContext<'a> {
@@ -23,8 +22,7 @@ pub struct RenderContext<'a> {
     pub workers: &'a WorkerPool,
     pub cmd_pools: &'a WorkerCommandPools,
     pub(crate) frame_slot: usize,
-    pub lighting: LightingDemand,
-    pub demands: DemandSet,
+    pub demands: &'a DemandSet,
 }
 
 impl<'a> RenderContext<'a> {
@@ -640,53 +638,23 @@ impl engine_rhi::RenderEncoder for SecondaryRenderEncoder<'_> {
     }
 }
 
-/// A revision consumer also needs the light grid that owns its revision words.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum WorldGridDemand {
-    #[default]
-    None,
-    Lights,
-    LightsAndOccluders,
-}
-
-/// Union of reads declared by active consumers. Providers check availability
-/// separately, e.g. the directional cache needs hardware surface queries.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LightingDemand {
-    pub camera_light_grid: bool,
-    pub grid: WorldGridDemand,
-    pub diffuse_exitance: bool,
-    pub diffuse_hit_guide: bool,
-    pub world: bool,
-    pub directional: bool,
-}
-
-impl LightingDemand {
-    fn include(&mut self, mode: crate::RadianceMode) {
-        use crate::RadianceMode::*;
-        self.world |= matches!(mode, Auto | World);
-        self.directional |= matches!(mode, Auto | Directional);
-    }
-}
-
 /// Collected once after instance and material sync, before choosing a ray backend.
 /// Requests are additive and open via [`Self::request`]. No feature needs to know its peers.
 pub struct RenderRequests<'a> {
     pub config: &'a RenderConfig,
     pub scene: &'a GpuSceneCache,
     pub(crate) rays: crate::config::RayDemand,
-    pub(crate) lighting: LightingDemand,
-    pub(crate) demands: HashSet<TypeId>,
+    pub(crate) demands: DemandSet,
 }
 impl RenderRequests<'_> {
     /// Register an open, extensible typed demand marker consumable via `RenderContext::has_demand`.
     pub fn request<D: RenderDemand>(&mut self) {
-        self.demands.insert(TypeId::of::<D>());
+        self.demands.insert::<D>();
     }
 
     /// Check whether a typed demand marker has already been requested this frame.
     pub fn has<D: RenderDemand>(&self) -> bool {
-        self.demands.contains(&TypeId::of::<D>())
+        self.demands.contains::<D>()
     }
 
     pub fn primary_shadows(&mut self) {
@@ -703,27 +671,22 @@ impl RenderRequests<'_> {
             && self.config.options.rays != crate::SecondaryRays::Screen
     }
     pub fn diffuse_exitance(&mut self) {
-        self.lighting.diffuse_exitance = true;
         self.request::<demand::DiffuseExitanceDemand>();
     }
     /// The indirect provider can publish a hit distance and occlusion bias.
     /// Requesting this signal alone never forces a tracing mode or enables GI.
     pub fn diffuse_hit_guide(&mut self) {
-        self.lighting.diffuse_hit_guide = true;
         self.request::<demand::DiffuseHitGuideDemand>();
     }
     /// Ordered, depth-sliced lights for camera receivers, independent of
     /// secondary lighting and the visibility backend.
     pub fn camera_light_grid(&mut self) {
-        self.lighting.camera_light_grid = true;
         self.request::<demand::CameraLightGridDemand>();
     }
     pub fn world_lights(&mut self) {
-        self.lighting.grid = self.lighting.grid.max(WorldGridDemand::Lights);
         self.request::<demand::WorldLightsDemand>();
     }
     pub fn occluder_revisions(&mut self) {
-        self.lighting.grid = WorldGridDemand::LightsAndOccluders;
         self.request::<demand::WorldLightsDemand>();
         self.request::<demand::OccluderRevisionsDemand>();
     }
@@ -735,7 +698,6 @@ impl RenderRequests<'_> {
             self.surface_queries();
             self.occluder_revisions();
             self.diffuse_exitance();
-            self.lighting.include(mode);
             if matches!(mode, crate::RadianceMode::Auto | crate::RadianceMode::World) {
                 self.request::<demand::WorldRadianceCacheDemand>();
             }

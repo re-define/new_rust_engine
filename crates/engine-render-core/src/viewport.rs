@@ -103,7 +103,7 @@ impl RenderViewport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CameraSnapshot, LightingDemand, RenderConfig, config::RayDemand, history::Inputs};
+    use crate::{CameraSnapshot, DemandSet, RenderConfig, config::RayDemand, history::Inputs};
     use engine_core::time::{EngineClock, FrameInput};
     use glam::{DVec3, Vec3};
 
@@ -131,7 +131,8 @@ mod tests {
         let t0 = clock.advance(FrameInput::WARMUP);
         let t1 = clock.advance(FrameInput::WARMUP);
         let cfg = RenderConfig::default();
-        let inputs = Inputs::new(&cfg, RayDemand::default(), LightingDemand::default(), 0, 1);
+        let demands = DemandSet::new();
+        let inputs = Inputs::new(&cfg, RayDemand::default(), &demands, 0, 1);
 
         let mut primary_hist = ViewHistory::default();
         let mut pip_hist = ViewHistory::default();

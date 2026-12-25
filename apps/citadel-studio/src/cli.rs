@@ -7,7 +7,7 @@ use engine_render_core::{
     ParticleMode, PcgMode, RadianceMode, RayWind, RdgDebugConfig, ReflectionCache, RenderOptions,
     SecondaryRays, ShadowMode, SurfaceMode,
 };
-use engine_runtime::{GpuProfileMode, telemetry::DebugViewMode};
+use engine_runtime::{GpuProfileMode, telemetry::DebugViewId};
 use std::{path::PathBuf, str::FromStr};
 
 pub(super) const HELP: &str =
@@ -63,7 +63,7 @@ pub(super) struct Options {
     pub assets: Option<PathBuf>,
     pub camera: Option<PathBuf>,
     pub render: RenderOptions,
-    pub debug_view: DebugViewMode,
+    pub debug_view: DebugViewId,
     pub overrides: crate::packages::EffectOverrides,
     pub rdg: RdgDebugConfig,
     pub ui: crate::packages::UiLaunchConfig,
@@ -135,7 +135,7 @@ impl Options {
             assets: None,
             camera: None,
             render: Default::default(),
-            debug_view: DebugViewMode::Lit,
+            debug_view: DebugViewId::LIT,
             overrides: Default::default(),
             rdg: RdgDebugConfig::default(),
             ui: crate::packages::UiLaunchConfig::default(),
@@ -507,9 +507,10 @@ impl Options {
             "--at" => self.positions.push(value(args, flag)?),
             "--debug-view" => {
                 let raw = value::<String>(args, flag)?;
-                self.debug_view = DebugViewMode::parse_cli(&raw).ok_or_else(|| {
+                self.debug_view = DebugViewId::parse_cli(&raw).ok_or_else(|| {
                     anyhow::anyhow!(
-                        "--debug-view expects lit|clusters|clod|voxels|visbuf|normals|roughness|motion"
+                        "--debug-view expects {}",
+                        engine_runtime::telemetry::debug_view_registry().cli_names_joined()
                     )
                 })?;
             }

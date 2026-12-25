@@ -19,18 +19,20 @@ pub(super) struct LoweredPass {
 pub(super) fn lower_command(
     images: &[ImageStateTrack],
     buffers: &[BufferStateTrack],
+    pass_images: &[RdgImageAccess],
+    pass_buffers: &[RdgBufferRange],
     mut pass: GpuSystem,
     barriers: BarrierPlan,
     clobbers: Vec<CompiledPassSubmit>,
 ) -> LoweredPass {
-    let written_images: Vec<engine_rhi::ImageHandle> = pass
-        .image_accesses
+    let pass_imgs = pass.image_slice(pass_images);
+    let pass_bufs = pass.buffer_slice(pass_buffers);
+    let written_images: Vec<engine_rhi::ImageHandle> = pass_imgs
         .iter()
         .filter(|a| a.usage.is_write())
         .map(|a| images[a.id.0 as usize].res.image)
         .collect();
-    let written_buffers: Vec<BufferHandle> = pass
-        .buffer_accesses
+    let written_buffers: Vec<BufferHandle> = pass_bufs
         .iter()
         .filter(|b| b.usage.is_write())
         .map(|b| buffers[b.id.0 as usize].handle)
@@ -46,8 +48,7 @@ pub(super) fn lower_command(
             name: pass.name,
             barriers,
             dispatch,
-            images: pass
-                .image_accesses
+            images: pass_imgs
                 .iter()
                 .map(|a| {
                     let image = images[a.id.0 as usize].res;
@@ -348,7 +349,8 @@ pub(super) fn splice_and_merge_passes(
 /// and frame-end external output final transitions (5F).
 #[allow(clippy::too_many_arguments)]
 fn transition_image_epilogue_range(
-    img: &mut ImageStateTrack,
+    img: &ImageStateTrack,
+    subresources: &mut [SubresourceTrack],
     base_mip: u32,
     mip_count: u32,
     base_layer: u32,
@@ -377,10 +379,10 @@ fn transition_image_epilogue_range(
         (base_layer, (base_layer + layer_count).min(total_layers))
     };
     let full = mb == 0 && me == total_mips && lb == 0 && le == total_layers;
-    let uniform = full
-        && img.subresources[1..]
-            .iter()
-            .all(|s| *s == img.subresources[0]);
+    let uniform = full && {
+        let subs = img.sub_slice(subresources);
+        subs[1..].iter().all(|s| *s == subs[0])
+    };
     let make_barrier = |sub: &SubresourceTrack, bm: u32, mc: u32, bl: u32, lc: u32| {
         let same_scope = in_scope(sub);
         let src_stage = if same_scope {
@@ -409,7 +411,7 @@ fn transition_image_epilogue_range(
         }
     };
     if uniform {
-        let sub0 = img.subresources[0];
+        let sub0 = img.sub_slice(subresources)[0];
         if needs(&sub0) {
             barriers.image_barriers.push(make_barrier(
                 &sub0,
@@ -419,7 +421,7 @@ fn transition_image_epilogue_range(
                 REMAINING_ARRAY_LAYERS,
             ));
             *generated_image_barriers += 1;
-            for sub in &mut img.subresources {
+            for sub in img.sub_slice_mut(subresources) {
                 update(sub);
             }
         }
@@ -427,7 +429,7 @@ fn transition_image_epilogue_range(
         for l in lb..le {
             for m in mb..me {
                 let sidx = img.sub_index(l, m);
-                let sub = &mut img.subresources[sidx];
+                let sub = &mut subresources[sidx];
                 if needs(sub) {
                     barriers.image_barriers.push(make_barrier(sub, m, 1, l, 1));
                     *generated_image_barriers += 1;
@@ -439,8 +441,10 @@ fn transition_image_epilogue_range(
 }
 
 /// 5E. Per-Subresource / Per-Usage Cross-Queue Epilogue Transitions (before Fork/Join Signal!).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_cross_queue_epilogue(
     images: &mut [ImageStateTrack],
+    subresources: &mut [SubresourceTrack],
     buffers: &mut [BufferStateTrack],
     bplan: &BatchPlan,
     b_idx: usize,
@@ -453,10 +457,11 @@ pub(super) fn emit_cross_queue_epilogue(
     }
     let mut epi_bar = BarrierPlan::default();
     for tr in &bplan.epilogue_read_images {
-        let img = &mut images[tr.id.0 as usize];
+        let img = &images[tr.id.0 as usize];
         let (dst_layout, epi_img_stage, epi_img_access) = tr.target_usage.vk_state_for_queue(queue);
         transition_image_epilogue_range(
             img,
+            subresources,
             tr.base_mip,
             tr.mip_count,
             tr.base_layer,
@@ -518,6 +523,7 @@ pub(super) fn emit_cross_queue_epilogue(
 /// 5F. Frame-End External Output Final Transitions (on the last Graphics batch).
 pub(super) fn emit_external_final_transitions(
     images: &mut [ImageStateTrack],
+    subresources: &mut [SubresourceTrack],
     external_final_usages: &[(RdgImageId, RdgUsage)],
     b_idx: usize,
     batch_passes: &mut Vec<CompiledPassSubmit>,
@@ -528,11 +534,12 @@ pub(super) fn emit_external_final_transitions(
     }
     let mut final_bar = BarrierPlan::default();
     for &(img_id, final_usage) in external_final_usages {
-        let img = &mut images[img_id.0 as usize];
+        let img = &images[img_id.0 as usize];
         let (dst_layout, dst_stage, dst_access) =
             final_usage.vk_state_for_queue(RhiQueueKind::Graphics);
         transition_image_epilogue_range(
             img,
+            subresources,
             0,
             0,
             0,

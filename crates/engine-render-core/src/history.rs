@@ -3,7 +3,7 @@
 //! check the submitted frame, jitter and receiver on the GPU.
 use crate::config::RayDemand;
 use crate::layout::draw_flags::*;
-use crate::{CameraSnapshot, LightingDemand, RayWind, RenderConfig, RenderOptions};
+use crate::{CameraSnapshot, DemandSet, RayWind, RenderConfig, RenderOptions, demand};
 use engine_core::time::FrameTime;
 use glam::{DVec3, Vec3};
 
@@ -59,7 +59,7 @@ impl Inputs {
     pub fn new(
         config: &RenderConfig,
         rays: RayDemand,
-        lighting: LightingDemand,
+        demands: &DemandSet,
         surface: u32,
         atmosphere: u32,
     ) -> Self {
@@ -85,7 +85,10 @@ impl Inputs {
             surface,
             atmosphere,
             taa: config.enable_taa,
-            caches: [lighting.world, lighting.directional && rays.surface],
+            caches: [
+                demands.contains::<demand::WorldRadianceCacheDemand>(),
+                demands.contains::<demand::DirectionalRadianceCacheDemand>() && rays.surface,
+            ],
         }
     }
 
@@ -224,6 +227,9 @@ mod tests {
 
     fn active() -> Inputs {
         let config = RenderConfig::default();
+        let mut demands = DemandSet::new();
+        demands.insert::<demand::WorldRadianceCacheDemand>();
+        demands.insert::<demand::DirectionalRadianceCacheDemand>();
         Inputs::new(
             &config,
             RayDemand {
@@ -231,11 +237,7 @@ mod tests {
                 local: true,
                 surface: true,
             },
-            LightingDemand {
-                world: true,
-                directional: true,
-                ..Default::default()
-            },
+            &demands,
             15,
             7,
         )

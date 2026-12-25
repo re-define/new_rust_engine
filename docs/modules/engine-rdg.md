@@ -11,6 +11,7 @@
 `engine-rdg` 是纯粹的底层 GPU Pass 图编译器与瞬态内存数学规划器：
 
 - **与 `engine-render-core` 的精确边界**：`engine-rdg` 不感知相机、网格、材质或 Vulkan 分配器；它仅接收不透明 `engine-rhi` 句柄、图像二维子资源范围 `(mip, layer, aspect, full_overwrite)`、Buffer 字节子区间 `(offset, size, full_overwrite)`、满足交换律的原子重叠语义（`ComputeAtomicOverlap` / `GraphicsAtomicOverlap` / `ComputeStorageOverlap`）与延迟录制闭包 `GpuCommand::Deferred`，经四阶段确定性编译产出纯数据 `RhiFramePacket`、`RdgCompileReport` 与瞬态 1D 装箱偏移表。
+- **线性竞技场与跨帧零分配复用**：`GpuSystemGraph` 将所有 Pass 的图像/缓冲访问列表与图像子资源追踪表展平存储于图级线性竞技场 `pass_images: Vec<RdgImageAccess>`、`pass_buffers: Vec<RdgBufferRange>` 与 `image_subresources: Vec<SubresourceTrack>`（每个 `GpuSystem` 与 `ImageStateTrack` 仅保存 `Range<u32>` 切片，彻底消除单帧 400+ 次逐 Pass/逐图像堆分配），并通过 `reset()` + `compile_in_place()` 跨帧保留全部后端容量。
 
 ---
 
@@ -18,7 +19,7 @@
 
 ```text
 crates/engine-rdg/src/
-├── lib.rs          # GpuSystemGraph, RdgImageAccess, RdgBufferRange, RdgBufferUsage, GpuCommand 与组锚定逻辑时钟
+├── lib.rs          # GpuSystemGraph (线性竞技场 pass_images/pass_buffers/image_subresources + reset/compile_in_place), RdgImageAccess, RdgBufferRange, RdgBufferUsage, GpuCommand 与组锚定逻辑时钟
 ├── plan.rs         # 二维子资源槽 Slots、字节区间历史 RangedBufferHistory、覆盖感知死 Pass 剔除与生命周期采样
 ├── batches.rs      # 双趟窗口收紧 + EDF 单调多波次 3 队列 (Graphics/AsyncCompute/Transfer) Fork/Join 调度器
 ├── validation.rs   # 3D 向量时钟等待链因果证明器 verify_waits 与 ResourceAuditFrame 导出

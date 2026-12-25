@@ -13,7 +13,7 @@ pub(super) struct AssemblyEntry {
     slice: AssemblySlice,
     materials: Vec<MaterialKey>,
     meshes: Vec<AssetId>,
-    touched: u64,
+    pub(super) touched: u64,
 }
 impl GpuSceneCache {
     pub(super) fn retire_assemblies(&mut self) {
@@ -23,6 +23,7 @@ impl GpuSceneCache {
         let surfaces = &mut self.world.surfaces;
         let ranges = &mut self.world.assembly_ranges;
         let meshes = &mut self.world.meshes;
+        let before = self.world.asset_to_assembly_slice.len();
         self.world.asset_to_assembly_slice.retain(|id, entry| {
             if changes.all_assemblies
                 || changes.all_meshes
@@ -45,6 +46,9 @@ impl GpuSceneCache {
                 true
             }
         });
+        if self.world.asset_to_assembly_slice.len() != before {
+            self.world.assembly_edits = self.world.assembly_edits.wrapping_add(1);
+        }
     }
 
     pub fn assembly_parts_used(&self) -> u32 {
@@ -187,6 +191,7 @@ impl GpuSceneCache {
                 touched: epoch,
             },
         );
+        self.world.assembly_edits = self.world.assembly_edits.wrapping_add(1);
         Ok(Some(entry))
     }
 }

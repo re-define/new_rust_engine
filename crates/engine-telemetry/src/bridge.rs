@@ -1,4 +1,4 @@
-use crate::DebugViewMode;
+use crate::DebugViewId;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use engine_core::EntityId;
 use engine_core::time::{PhysicsStamp, QueryStamp};
@@ -130,7 +130,7 @@ impl UiCommand {
         Self::new(commands::SetEnvironment(controls))
     }
 
-    pub fn set_debug_view(mode: DebugViewMode) -> Self {
+    pub fn set_debug_view(mode: DebugViewId) -> Self {
         Self::new(commands::SetDebugView(mode))
     }
 
@@ -150,7 +150,7 @@ pub struct EnvironmentControls {
     pub exposure_ev: f32,
     pub cloud_coverage: f32,
     pub wind_strength: f32,
-    pub debug_view: DebugViewMode,
+    pub debug_view: DebugViewId,
     pub shader_reload_count: u32,
 }
 
@@ -161,7 +161,7 @@ impl Default for EnvironmentControls {
             exposure_ev: 0.0,
             cloud_coverage: 0.35,
             wind_strength: 1.0,
-            debug_view: DebugViewMode::Lit,
+            debug_view: DebugViewId::LIT,
             shader_reload_count: 0,
         }
     }
@@ -341,7 +341,7 @@ impl FrameTimelineHistory {
 
 /// Built-in Studio & engine control commands carried inside [`UiCommand`].
 pub mod commands {
-    use super::{DebugViewMode, EnvironmentControls};
+    use super::{DebugViewId, EnvironmentControls};
     use engine_core::EntityId;
 
     #[derive(Clone, Copy, Debug)]
@@ -367,7 +367,7 @@ pub mod commands {
     #[derive(Clone, Copy, Debug)]
     pub struct SetEnvironment(pub EnvironmentControls);
     #[derive(Clone, Copy, Debug)]
-    pub struct SetDebugView(pub DebugViewMode);
+    pub struct SetDebugView(pub DebugViewId);
     #[derive(Clone, Copy, Debug)]
     pub struct ReloadShaders;
     #[derive(Clone, Copy, Debug)]

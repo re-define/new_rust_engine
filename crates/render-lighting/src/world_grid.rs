@@ -4,7 +4,7 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue, RenderBlackboard, RenderContext,
-    RenderSystem, WorldGridDemand,
+    RenderSystem, demand,
 };
 
 #[repr(C)]
@@ -37,7 +37,9 @@ const _: () = assert!(std::mem::size_of::<OcclusionScanPush>() == shaders::OCCLU
 pub(crate) struct WorldLightGrid;
 impl RenderSystem for WorldLightGrid {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.gpu_scene.world.rays.surface() != 0 || env.lighting.grid != WorldGridDemand::None
+        env.gpu_scene.world.rays.surface() != 0
+            || env.has_demand::<demand::WorldLightsDemand>()
+            || env.has_demand::<demand::OccluderRevisionsDemand>()
     }
     fn record(
         &self,
@@ -78,7 +80,7 @@ impl RenderSystem for WorldLightGrid {
 pub(crate) struct WorldOccluders;
 impl RenderSystem for WorldOccluders {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.lighting.grid == WorldGridDemand::LightsAndOccluders
+        env.has_demand::<demand::OccluderRevisionsDemand>()
     }
     fn record(
         &self,

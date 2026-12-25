@@ -42,7 +42,7 @@ impl RenderFrame<'_> {
         );
         self.frame_slot % MAX_FRAMES_IN_FLIGHT
     }
-    fn env(&self, lighting: crate::LightingDemand, demands: crate::DemandSet) -> RenderContext<'_> {
+    fn env<'b>(&'b self, demands: &'b crate::DemandSet) -> RenderContext<'b> {
         RenderContext {
             snapshot: self.snapshot,
             config: self.config,
@@ -50,7 +50,6 @@ impl RenderFrame<'_> {
             workers: self.workers,
             cmd_pools: self.cmd_pools,
             frame_slot: self.slot(),
-            lighting,
             demands,
         }
     }
@@ -436,7 +435,6 @@ impl RenderSystemGraph {
         let slot = frame.slot();
         let mut capture = config.capture_graph.then(|| self.describe()).transpose()?;
         let mut rays = crate::config::RayDemand::default();
-        let mut lighting = crate::LightingDemand::default();
         let mut demands = crate::DemandSet::default();
         let completed = frame
             .gpu_scene
@@ -463,7 +461,15 @@ impl RenderSystemGraph {
         frame.transfer.reclaim(completed);
         let mut copies = Vec::new();
         let mut image_copies = Vec::new();
-        let mut gpu = GpuSystemGraph::new();
+        let mut gpu = std::mem::take(
+            frame
+                .gpu_scene
+                .slots
+                .rdg_scratch
+                .get_mut()
+                .expect("rdg_scratch mutex poisoned"),
+        );
+        gpu.reset();
         gpu.set_group_order(plan.order.iter().map(|&idx| self.graph.specs()[idx].name));
         gpu.validate_resources(
             device
@@ -509,7 +515,6 @@ impl RenderSystemGraph {
                         config,
                         scene,
                         rays: Default::default(),
-                        lighting: Default::default(),
                         demands: Default::default(),
                     };
                     for step in self.graph.tasks() {
@@ -521,8 +526,7 @@ impl RenderSystemGraph {
                         engine_rhi::RayTracingBackend::supports_ray_queries(&*scene.shared.device),
                         requested.rays,
                     )?;
-                    lighting = requested.lighting;
-                    demands = crate::DemandSet::from_set(requested.demands);
+                    demands = requested.demands;
                 }
                 GeometryPrefetch => scene.world.geom_streaming.request_view_pages(
                     &scene.slots.last_geom_feedback_requests,
@@ -531,7 +535,7 @@ impl RenderSystemGraph {
                     config.page_budgets,
                     snapshot.time.frame_id,
                 )?,
-                ViewUniforms => scene.write_view(slot, snapshot, config, rays, lighting)?,
+                ViewUniforms => scene.write_view(slot, snapshot, config, rays, &demands)?,
                 SceneTransfer => scene.stage_scene_tables(staging, current, &mut copies)?,
                 TextureStreaming => {
                     let (buffers, images) = scene.world.vt.tick_svt_feedback_and_uploads(
@@ -652,7 +656,7 @@ impl RenderSystemGraph {
                     ));
                 }
                 Feature(system) => {
-                    let env = frame.env(lighting, demands.clone());
+                    let env = frame.env(&demands);
                     enabled = system.is_enabled(&env);
                     if enabled {
                         system
@@ -721,7 +725,14 @@ impl RenderSystemGraph {
             );
         }
         let _compile = trace.span("Render", "CompileGPU");
-        let (mut packet, mut report) = gpu.compile(snapshot.time.frame_id, copies)?;
+        let compiled = gpu.compile_in_place(snapshot.time.frame_id, copies);
+        *frame
+            .gpu_scene
+            .slots
+            .rdg_scratch
+            .get_mut()
+            .expect("rdg_scratch mutex poisoned") = gpu;
+        let (mut packet, mut report) = compiled?;
         packet.image_copies = image_copies;
 
         // Pass-level observed lifetime feedback -> repack both transient image & buffer pools

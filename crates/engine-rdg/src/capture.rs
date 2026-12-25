@@ -57,7 +57,14 @@ impl GpuSystemGraph {
 }
 
 impl GpuSystem {
-    fn describe(&self, images: &[ImageStateTrack], capture: &Capture, skipped: bool) -> GraphNode {
+    fn describe(
+        &self,
+        images: &[ImageStateTrack],
+        pass_images: &[RdgImageAccess],
+        pass_buffers: &[RdgBufferRange],
+        capture: &Capture,
+        skipped: bool,
+    ) -> GraphNode {
         let op = match self.kind {
             GpuCommand::External(_) => "External",
             GpuCommand::Acceleration(_) => "Acceleration",
@@ -102,7 +109,7 @@ impl GpuSystem {
             } => access("Acceleration structures".into(), false, true),
             _ => {}
         }
-        for &a in &self.image_accesses {
+        for &a in self.image_slice(pass_images) {
             let img = &images[a.id.0 as usize];
             let (lo, hi) = a.resolved_mip_range(img.res.mip_levels);
             let (llo, lhi) = a.resolved_layer_range(img.res.array_layers);
@@ -123,7 +130,7 @@ impl GpuSystem {
                 }
             }
         }
-        for br in &self.buffer_accesses {
+        for br in self.buffer_slice(pass_buffers) {
             let read = !br.usage.is_write()
                 || !matches!(
                     br.usage,
@@ -145,18 +152,20 @@ impl GpuPlan {
         frame_index: u64,
         capture: Capture,
         images: &[ImageStateTrack],
+        pass_images: &[RdgImageAccess],
+        pass_buffers: &[RdgBufferRange],
         gantt: &[RdgGanttBar],
     ) -> RenderGraphCapture {
         let mut gpu = GraphSnapshot::default();
         gpu.nodes.extend(
             self.systems
                 .iter()
-                .map(|s| s.describe(images, &capture, false)),
+                .map(|s| s.describe(images, pass_images, pass_buffers, &capture, false)),
         );
         gpu.nodes.extend(
             self.culled
                 .iter()
-                .map(|s| s.describe(images, &capture, true)),
+                .map(|s| s.describe(images, pass_images, pass_buffers, &capture, true)),
         );
         for to in 0..self.systems.len() {
             for &from in self.dependencies.predecessors(to) {

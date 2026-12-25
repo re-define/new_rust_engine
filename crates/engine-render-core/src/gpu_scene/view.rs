@@ -11,7 +11,7 @@ impl GpuSceneCache {
         snapshot: &RenderSnapshot,
         config: &crate::RenderConfig,
         rays: crate::config::RayDemand,
-        lighting: crate::LightingDemand,
+        demands: &crate::DemandSet,
     ) -> Result<()> {
         let budgets = config.page_budgets;
         let cam_wp = snapshot.camera.world_pos;
@@ -49,7 +49,7 @@ impl GpuSceneCache {
         let inputs = crate::history::Inputs::new(
             config,
             rays,
-            lighting,
+            demands,
             self.world.surfaces.edits,
             weather_revision,
         );

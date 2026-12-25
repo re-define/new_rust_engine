@@ -81,11 +81,11 @@ impl GpuSystemGraph {
             for &i in &batch.pass_indices {
                 let sys = &plan.systems[i];
                 let site = ResourceSiteDesc::new(sys.group, sys.name, queue);
-                for access in &sys.image_accesses {
+                for access in sys.image_slice(&self.pass_images) {
                     let image = self.images[access.id.0 as usize].res;
                     frame.audit_image(image.image, site, access.usage.is_write())?;
                 }
-                for br in &sys.buffer_accesses {
+                for br in sys.buffer_slice(&self.pass_buffers) {
                     frame.audit_buffer(
                         self.buffers[br.id.0 as usize].handle,
                         site,

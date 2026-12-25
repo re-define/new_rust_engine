@@ -22,7 +22,7 @@ mod tests;
 pub struct LightGrid;
 impl RenderSystem for LightGrid {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.lighting.camera_light_grid
+        env.has_demand::<engine_render_core::demand::CameraLightGridDemand>()
     }
     fn record(
         &self,
