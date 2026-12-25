@@ -1,5 +1,5 @@
 ---
-description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代码清理、文档同步更新与远端交付准则
+description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代码清理、文档同步更新、远端交付与构建缓存清理准则
 ---
 
 # NewRustEngine Agent 工程与重构准则 (`agent.md`)
@@ -54,12 +54,13 @@ description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代�
     - 凡修复或演进了已登记的审计项，同步更新 [`docs/architecture-audit.md`](docs/architecture-audit.md)，绝不保留与现实代码脱节的过时描述；
   - **文档契约与仓库整洁**：凡改动动画/移动文档必须重跑 `cargo test -p engine-uaf` 确认内嵌 JSON 图示例通过编译测试；禁止向仓库提交临时基准 `.csv` 文件。
 
-### 6. 原子化提交并推送到远端（Commit & Push to Remote）
-- **每次重构或改进任务结束前必须推送到远端**：
+### 6. 原子化提交、推送到远端并清理本地无用编译缓存（Commit, Push & Clean Build Cache）
+- **每次重构或改进任务结束前必须推送到远端，并在推送成功后清理本地无用编译缓存**：
   1. 运行 `git status --short` 与 `git diff --stat` 逐文件核查变更集（确认代码清理与**所有相关文档更新**均已包含在内）；
   2. **显式按文件路径执行 `git add <paths...>`**（严禁盲目 `git add -A` / `git add .` 误将本地未跟踪目录、`target/`、临时截图视频或 `.csv` 纳入版本库）；
   3. 提交清晰的原子化 Commit Message；
-  4. 执行 **`git push origin main`**（或当前工作分支）推送至远端，确认远端同步成功后再向用户汇报。
+  4. 执行 **`git push origin main`**（或当前工作分支）推送至远端，确认远端同步成功；
+  5. **推送成功后立即清理本地无用编译缓存**：删除 `target/debug`（含大量 `clippy`/单测/增量编译产物）、`target/release/{deps,build,incremental,.fingerprint}` 以及 `target/` 下的临时抓帧/测试输出目录（如 `target/tmp`、`target/shots`、`target/graphs` 等），**但必须保留 `target/ngx-sdk`、`target/release/citadel-studio.exe`（最新可直接运行的宿主可执行文件）与 `assets/baked_dag/` 离线烘焙缓存**，随后再向用户汇报。
 
 ---
 
@@ -68,7 +69,7 @@ description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代�
 | 层级 | 模块（共 31 个 Workspace Crate） | 核心职责边界 |
 | :--- | :--- | :--- |
 | **Layer 0 · 核心底座与构建** (5) | `engine-core` · `engine-gpu-abi` · `engine-jobs` · `engine-telemetry` · `engine-shader-build` | 64 KiB `WorldMemoryArena`、代次句柄、双层标签、60 Hz 时钟、`SystemGraph<T>`、运动契约、`Trace`；零依赖 GPU 布局常量与 `dag_limits` 真源；优先级工作窃取 DAG `WorkerPool`、防饥饿 `IoPool`、`PageStreamer`、`TripleBuffer`；显存压力迟滞与无锁 `UiBridge`；Slang→SPIR-V 1.6 编译、25 结构体 C-ABI 生成与 `PerPrimitiveEXT` 字节码修补 |
-| **Layer 1 · 资产、世界与仿真** (7) | `engine-assets` · `engine-procgen` · `engine-world` · `engine-physics` · `engine-mover` · `engine-uaf` · `engine-vfx` | `.ndag` v13 统一三角+SGGX 体素簇、`.vtex` v5 BC5/BC7、16 指令 SSA 材质 VM；程序化植被/岩体/`HiGen`；64 KiB SoA 分块 + 32 KiB 原型 ECS、三态 128 m 流送、`FastGeo`、`StateStream`、组件钩子与关系；同步双 `Qbvh` `QueryWorld` + 异步 LWC `RapierBackend`；Mover 2.0 确定性胶囊移动与翻越；UE6 UAF 抽象骨架、模块事件波次、Pose Search、字节码 VM、惯性/Dead 混合与全身 IK；UE6 Niagara 风格粒子系统 |
+| **Layer 1 · 资产、世界与仿真** (7) | `engine-assets` · `engine-procgen` · `engine-world` · `engine-physics` · `engine-mover` · `engine-uaf` · `engine-vfx` | `.ndag` v13 统一三角+SGGX 体素簇、`.vtex` v5 BC5/BC7、16 指令 SSA 材质 VM；程序化植被/岩体/`HiGen`；64 KiB SoA 分块 + 32 B `EntityLocation` + 16 B 字节带 `Commands` + 32 KiB 原型/对称稀疏 ECS、三态 128 m 流送、`FastGeo`、组件钩子与关系；同步双 `Qbvh` `QueryWorld` + 异步 LWC `RapierBackend`；Mover 2.0 确定性胶囊移动、步内 `RemainingMs`、修改器/黑板、反作用冲量与翻越；UE6 UAF 抽象骨架、模块事件波次、Pose Search、多列 `ChooserTable`、有界 `BlendStack`、`InjectionSite`、`UAFWarping` 与全身 IK；UE6 Niagara 风格粒子系统 |
 | **Layer 2 · RHI、RDG 与渲染内核** (4) | `engine-rhi` · `engine-rhi-vulkan` · `engine-rdg` · `engine-render-core` | 零 `ash` 抽象硬件契约；Vulkan 1.3 三队列四时间线、Sync2 屏障折叠、KHR BLAS / NV CLAS、`ResourceValidation`；零 Vulkan 四阶段自动同步与双瞬态堆别名 RDG 编译器；1024 m LWC `GpuSceneCache`、空间哈希剔除、`RayScene`、`.ndag` 流送、SVT/系统性 RVT、560+120 `TessellationTable`、光学 LUT 与物理曝光 |
 | **Layer 3 · 去中心化渲染特性** (8) | `render-geometry` · `render-material` · `render-shadow` · `render-lighting` · `render-denoise` · `render-effects` · `render-post` · `render-ngx` | 两趟 Hi-Z + BVH8 + Mesh/SW/Nanite Tessellation/体素 DDA `VisBuffer64`；7 桶材质分箱 + 解析/位移重心反解 + 16 B/px GBuffer + `RvtBake`；光追主阴影 / 5 级滚动 VSM；大气 LUT + HZB GTAO + MegaLights + 24 级 `WorldCache` + `Gi12`；阴影/直接光/GI/虚像反射时空降噪；混合光追反射、电介质透射、SDF 积云、PCG 与 Niagara 渲染；TAA、自动曝光、Bloom、CAS + ACES 及可选 NVIDIA NGX |
 | **Layer 4 · 总装编排、UI 与离线工具** (4) | `engine-runtime` · `engine-ui` · `engine-baker` · `engine-harness` | `WorldSystemGraph` + `WaveCost` 并行帧编排与五线程协同；非阻塞 `gpui` 主线程工作台与开放 `StudioPanel`；纯 CPU 离线 `.ndag`/`.vtex`/`ClusterTemplate` 烘焙器；无头 GPU/显存/流送剖析、系统图 HTML 导出与原生 OpenH264 MP4 录制 |
@@ -95,6 +96,11 @@ cargo test -p engine-core -p engine-jobs -p engine-world -p engine-physics -p en
 cargo build --release -p citadel-studio
 .\target\release\citadel-studio.exe --scene meadow --validate-resources --benchmark 60
 .\target\release\citadel-studio.exe --scene afterlight --validate-resources --benchmark 40
+
+# 5. 推送远端成功后清理本地无用编译缓存（保留 target/ngx-sdk、target/release/citadel-studio.exe 与 assets/baked_dag）
+foreach ($p in @('target/debug','target/release/deps','target/release/build','target/release/incremental','target/release/.fingerprint','target/release/examples','target/tmp','target/shots','target/graphs')) {
+    if (Test-Path $p) { Remove-Item -Recurse -Force $p }
+}
 ```
 
 ---

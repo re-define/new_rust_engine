@@ -60,7 +60,7 @@ cargo test --workspace --lib
 
 ## 文档与 Agent 工程规范导航
 
-- [**`agent.md`**](agent.md)：AI Agent 架构重构、100% 新接口迁移核查、冗余代码清理、每次改进后同步更新相关文档与远端推送强制工程守则。
+- [**`agent.md`**](agent.md)：AI Agent 架构重构、100% 新接口迁移核查、冗余代码清理、每次改进后同步更新相关文档、远端推送与推送后清理本地无用编译缓存的强制工程守则。
 - [**`docs/README.md`**](docs/README.md)：技术文档总目录（索引全部 31 个模块的详细手册）。
 - [**`docs/architecture.md`**](docs/architecture.md)：六层 31-Crate 系统架构、跨线程并发流水线与单帧端到端数据流。
 - [**`docs/data-structures-and-abi.md`**](docs/data-structures-and-abi.md)：内存池布局、二进制归档格式与 25 个跨语言 GPU C-ABI 精确字节字典。
