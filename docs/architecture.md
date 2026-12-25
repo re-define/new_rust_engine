@@ -8,7 +8,7 @@
 
 ## 1. 设计哲学与核心架构支柱
 
-`NewRustEngine` 面向超大规模开放世界与高密度动态场景（如 Afterlight 175,481 实例 / 14.43 亿源三角 / 13,992 局部灯，以及 Kovir 1,393 株 12 骨风动植被与 65 名双骨架 UAF 角色），确立了五条贯通全栈的架构第一性原理：
+`NewRustEngine` 面向超大规模开放世界与高密度动态场景（如 Afterlight 180,001 实例 / 15.48 亿源三角 / 14,048 局部灯，以及风格化全流程与系统性 RVT 交互草甸 Meadow），确立了五条贯通全栈的架构第一性原理：
 
 1. **双 ECS 读写隔离（World ECS $\neq$ Render ECS）**：游戏逻辑存储（[`engine-world`](./modules/engine-world.md)）严禁引入任何物理、动画、移动或渲染执行器；渲染侧（[`engine-render-core`](./modules/engine-render-core.md)）绝不直接持有 `&World` 或实体裸指针，双方仅通过块版本号缓存的不可变 `RenderSnapshot` 与可回收 `SnapshotBuffers` 跨线程交接。
 2. **去中心化渲染特性装配**：全部 8 个 `render-*` 特性包彼此**零直接依赖**，核心 7 包各自通过 `build.rs` + [`engine-shader-build`](./modules/engine-shader-build.md) 独立编译所属 Slang 着色器；其中 6 个包生产零 `engine-rhi-vulkan` / `ash` 依赖，全部管线由 [`engine-runtime`](./modules/engine-runtime.md) 在 `default_render_systems()` 中按逻辑产品读写契约装配。
@@ -27,7 +27,7 @@ flowchart TB
     subgraph L5["Layer 5 · 场景包与顶层总装宿主 (3 Crates)"]
         CS["citadel-studio (唯一 Composition Root)"]
         SA["scene-afterlight"]
-        SK["scene-kovir"]
+        SM["scene-meadow"]
     end
 
     subgraph L4["Layer 4 · 运行时编排与非阻塞 Studio UI (2 Crates)"]
@@ -271,25 +271,23 @@ flowchart TD
 
 以下为当前重构主干在 **NVIDIA GeForce RTX 5070**（1280×720，10 帧预热后连续 240 帧零回读基准，全程开启 `--validate-resources` 单调代次资源/BDA/屏障生命周期审计）的权威实测结果：
 
-| 评测指标 | **Afterlight（Port Meridian）** | **Kovir（Valdrest Fjord）** |
+| 评测指标 | **Afterlight（Port Meridian）** | **Meadow（Stylized Diving Bell Meadow）** |
 | :--- | :---: | :---: |
-| **实测命令** | `--scene scenes/afterlight --benchmark 240 --validate-resources` | `--scene scenes/kovir --benchmark 240 --validate-resources` |
-| **唯一模型 / 三角形** | 84 模型 · 4,748,726 唯一三角 | 76 模型 · 188,706 唯一三角 |
-| **场景实例 / 源三角形** | 175,481 实例（14.43 亿源三角） | 2,210 实例（4.64M 源三角） |
-| **光源 / 分区 / 角色与植被** | 13,992 局部灯 · 2,390 单元（48 m）· 3 级 HLOD · 48 名 7 部件 Pico NPC | 34 局部灯 · 21 单元（48 m）· 65 名双骨架 UAF 角色 · 1,393 株 12 骨风动与 SGGX 植被 |
-| **平均吞吐帧率（FPS）** | **92.2 FPS** | **126.5 FPS** |
-| **平均单帧壁钟耗时** | **10.84 ms** | **7.90 ms** |
-| **Vulkan Sync2 屏障折叠** | **`386 -> 195`**（节省 191 屏障，**-49.5%**） | **`345 -> 181`**（节省 164 屏障，**-47.5%**） |
-| **资源与屏障审计故障 (`faults`)** | **`0`**（零 UAF、零泄漏、零 BDA 越界） | **`0`**（零 UAF、零泄漏、零 BDA 越界） |
+| **实测命令** | `--scene scenes/afterlight --benchmark 60 --validate-resources` | `--scene scenes/meadow --benchmark 60 --validate-resources` |
+| **场景规模与核心特性** | 84 模型 · 4.75M 唯一三角 · 180,001 实例（15.48 亿源三角）· 14,048 局部灯 · 640 名 Pico NPC | 全程序化倾斜潜水钟、192×192 聚焦地形、760 簇交互草地、系统性 RVT（`8192²` / `3.125 cm/texel`）、4 套 Niagara 天气粒子 |
+| **平均吞吐帧率（FPS）** | **99.5 FPS** | **214.0 FPS** |
+| **平均单帧壁钟耗时** | **10.05 ms** | **4.67 ms** |
+| **系统性 RVT 物理缓存** | **`0 体积 / +0 MiB`**（零开销） | **`1 体积 / 256 槽`**（`TexturePool = 117.15 MiB`） |
+| **资源与屏障审计故障 (`faults`)** | **`0`**（`343,963` 次引用校验） | **`0`**（`34,141` 次引用校验） |
 
 ---
 
 ## 7. 全链路复现与诊断命令
 
 ```powershell
-# 1. 复现 Afterlight 与 Kovir 240 帧基准与全量资源审计
-cargo run --release -p citadel-studio -- --scene scenes/afterlight --benchmark 240 --validate-resources
-cargo run --release -p citadel-studio -- --scene scenes/kovir --benchmark 240 --validate-resources
+# 1. 复现 Afterlight 与 Meadow 基准与全量资源审计
+cargo run --release -p citadel-studio -- --scene scenes/afterlight --benchmark 60 --validate-resources
+cargo run --release -p citadel-studio -- --scene scenes/meadow --benchmark 60 --validate-resources
 
 # 2. 冻结第 12 帧，导出单帧 CPU World + Render ECS + RDG 瞬态别名 + RHI 多队列 HTML 可视化图
 cargo run --release -p citadel-studio -- --scene scenes/afterlight --system-graphs target/graphs/afterlight --graph-frame 12

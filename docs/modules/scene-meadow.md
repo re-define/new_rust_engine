@@ -2,7 +2,7 @@
 
 ## 1. 模块定位与核心职责
 
-`scene-meadow`（仓库路径 `scenes/meadow/`，清单标题 **`Stylized Diving Bell Meadow | Four Seasons & Interactive Foliage`**）是 `NewRustEngine` 位于 **场景内容层（Layer 5 · Scene Package Layer）** 的风格化全流程展示场景，参照 UE5 风格化四季与交互演示工作流（[BV1FHCczFEpZ](https://www.bilibili.com/video/BV1FHCczFEpZ/)）构建。与写实都市压测场 `scene-afterlight` 及北欧峡湾自然场景 `scene-kovir` 形成互补，`scene-meadow` 专注验证引擎在非写实绘本风渲染、动态季相演进与实时地形/植被交互上的通用架构能力：
+`scene-meadow`（仓库路径 `scenes/meadow/`，清单标题 **`Stylized Diving Bell Meadow | Four Seasons & Interactive Foliage`**）是 `NewRustEngine` 位于 **场景内容层（Layer 5 · Scene Package Layer）** 的风格化全流程展示场景，参照 UE5 风格化四季与交互演示工作流（[BV1FHCczFEpZ](https://www.bilibili.com/video/BV1FHCczFEpZ/)）构建。与写实都市压测场 `scene-afterlight` 形成互补，`scene-meadow` 专注验证引擎在非写实绘本风渲染、系统性 RVT、动态季相演进与实时地形/植被交互上的通用架构能力：
 
 - **全程序化风格化场景资产与纹理**：零外部大型静态模型依赖，全部环境几何（倾斜锈蚀潜水钟、破口大树与三级渐进树冠、18 株灌木、760 簇交互草丛、115 簇野花、晾衣绳与 4 件彩衣、警示牌、4 段倾斜铁丝网围栏、14 组切面巨岩、冬季雪人与旅行背包）与 5 张风格化 2D 纹理均在加载期确定性生成。
 - **数据驱动风格化渲染与系统性 RVT 验证**：通过标准 ECS 资源 `GpuStylizedParams`、`GpuWorldSurfaceParams`、`GpuAtmosphereParams`、`RvtWorld`（`256 m × 256 m` / `8192²` / `3.125 cm/texel`）与材质标志 `ShadingModel::TOON`、`MaterialFlags::VERTEX_PALETTE | TOP_COAT | RVT_WRITER | RVT_SAMPLE_SURFACE | RVT_SAMPLE_HEIGHT`，在不修改渲染器业务分支的前提下组合出卡通软明暗、高饱和半影（`M_PP_SaturatedPenumbra`）、吉卜力高耸积云、零 Overdraw 土路贴花、草地 RVT 融地与巨岩高度接触混合。

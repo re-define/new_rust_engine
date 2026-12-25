@@ -443,7 +443,7 @@
     <span class="rm"><span class="dot" style="background:var(--l1)"></span><strong>143,484</strong> Rust LOC</span>
     <span class="rm"><span class="dot" style="background:var(--l2)"></span><strong>162</strong> Slang / <strong>143</strong> SPIR-V</span>
     <span class="rm"><span class="dot" style="background:var(--emerald)"></span>Afterlight 640人+320车: <strong>85.1–89.0 FPS</strong></span>
-    <span class="rm"><span class="dot" style="background:var(--l4)"></span>Kovir DLSS-RR: <strong>137.5 FPS</strong></span>
+    <span class="rm"><span class="dot" style="background:var(--l4)"></span>Meadow RVT: <strong>214.0 FPS</strong></span>
     <span class="rm"><span class="dot" style="background:var(--l5)"></span>ResourceValidation: <strong>0 faults</strong></span>
   </div>
   <div class="filter-bar" id="filterBar">
@@ -542,7 +542,7 @@ const CRATES = [
     id: "citadel-studio", layer: 5, path: "apps/citadel-studio", files: 30, loc: 11123, shaders: 0,
     short: "唯一可执行总装根与 10 模式工程工具链",
     tags: ["core", "recent"],
-    deps: ["engine-assets","engine-core","engine-render-core","engine-runtime","engine-uaf","engine-ui","engine-world","render-ngx","scene-afterlight","scene-kovir"],
+    deps: ["engine-assets","engine-core","engine-render-core","engine-runtime","engine-uaf","engine-ui","engine-world","render-ngx","scene-afterlight","scene-meadow"],
     bdeps: [],
     summary: "工作区唯一二进制 Composition Root，聚合全部场景包、非阻塞 GPUI 编辑器以及可选 NVIDIA NGX 扩展，提供交互、压测、审计、录制、离线烘焙等 10 种运行模式。",
     capabilities: [
@@ -551,8 +551,8 @@ const CRATES = [
       "视觉与稳定性工具链：收敛静帧（--shots）、16 帧三帧亮度反转闪烁审计（--flicker-audit）、零外部依赖 OpenH264 MP4 录制（--record-video）",
       "系统图导出（--system-graphs）与离线资产工具：跨场景去重并行 --bake-dags 与二进制分区打包 --cook-cells"
     ],
-    formulas: "Composition Root = SceneRegistry(afterlight, kovir)\n  + EngineRuntime(GT || RT || RHI || Physics || IoPool)\n  + Option<render_ngx::create> (--features dlss)\n  + engine_ui::run_studio(UiBridge)",
-    recent: "已完成 --features dlss 下 Afterlight 640+320 / 1200+320 实机压测、10 秒动态视频关键帧与 Kovir DLSS-RR 全量验证。",
+    formulas: "Composition Root = SceneRegistry(afterlight, meadow)\n  + EngineRuntime(GT || RT || RHI || Physics || IoPool)\n  + Option<render_ngx::create> (--features dlss)\n  + engine_ui::run_studio(UiBridge)",
+    recent: "已完成 Afterlight 640+320 实机压测与 Meadow 系统性 RVT 三季实录全量验证。",
     guard: "顶层二进制，绝不被任何库 Crate 反向依赖；是唯一允许同时连接 engine-ui、engine-runtime、render-ngx 与全部 scene-* 的节点。",
     doc: "./modules/citadel-studio.md"
   },
@@ -575,21 +575,21 @@ const CRATES = [
     doc: "./modules/scene-afterlight.md"
   },
   {
-    id: "scene-kovir", layer: 5, path: "scenes/kovir", files: 5, loc: 1789, shaders: 0,
-    short: "北欧峡湾自然地貌与 HiGen 生态场景",
-    tags: ["sim"],
-    deps: ["engine-assets","engine-core","engine-mover","engine-physics","engine-procgen","engine-runtime","engine-uaf","engine-world"],
+    id: "scene-meadow", layer: 5, path: "scenes/meadow", files: 5, loc: 1980, shaders: 0,
+    short: "风格化四季交互草甸与系统性 RVT 场景",
+    tags: ["sim", "recent"],
+    deps: ["engine-assets","engine-core","engine-mover","engine-physics","engine-render-core","engine-runtime","engine-uaf","engine-vfx","engine-world"],
     bdeps: [],
-    summary: "Valdrest Fjord 北欧峡湾与中世纪港镇自然场景：融合 4 层三平面山地、18–36 m 高程积雪、HiGen 运行时程序化生态（FastGeo 岩体与云杉 Nanite Assembly）以及 65 名双骨架 UAF 角色。",
+    summary: "Stylized Diving Bell Meadow 全流程风格化四季交互场景：全程序化倾斜潜水钟、192×192 聚焦地形、统一球顶法线三级落叶、760 簇交互草地、系统性 UE6 风格 RVT 与 4 套 Niagara GPU 天气粒子。",
     capabilities: [
-      "运行时多尺度 HiGen 驱动 3D Voronoi 玄武岩/花岗岩与黄金角云杉 NaniteAssembly，零实体挂载至 FastGeo 持久化页",
-      "65 名双骨架 UAF 角色（26 骨 KelpieRider 骑手 + 64 名 13 骨村民），验证跨骨架 AbstractSkeleton 重定向与步行/奔跑状态切换",
-      "1,455 株 12 骨分层双帧风动植被 + SGGX 体素远景回退，验证混合三角/体素无缝过渡与 DLSS-RR 重建"
+      "系统性 RVT（256 m × 256 m · 8192² · 3.125 cm/texel）：O(1) 地形缓存、夏/秋零 Overdraw 土路 ColorDecal、草地 RVT 融地、巨岩高度接触混合、冬季 3D SnowFootprint 位移",
+      "GpuStylizedParams 数据驱动绘本风渲染：SHADING_TOON 软明暗、M_PP_SaturatedPenumbra 后处理高饱和半影与 7 塔 SDF + CA_Ramp 积云天空",
+      "18 秒夏→秋→冬三季实时演进与 UAF 探索者双模式交互（草地实时压弯回弹 + 冬季 3D 雪坑与扬雪粒子）"
     ],
-    formulas: "HiGen 挂载: 44 驻留单元 -> 352 物理碰撞体 + 62 GPU Zero-Flatten Assemblies\nRTX 5070 DLSS-RR Quality: 137.5 FPS (7.27 ms/frame), faults = 0",
-    recent: "持续作为 DLSS-RR、HiGen FastGeo 与双骨架 UAF 的核心零回归基准（137.5 FPS，0 资源故障）。",
+    formulas: "RVT 精度: 256 m / 8192 px = 3.125 cm/texel (256 物理槽, 3×2176² 图集)\nRTX 5070 实测: 214.0 FPS (4.67 ms/frame), faults = 0",
+    recent: "全面切换至对标 UE6 的系统性 RVT 子系统（防饥饿脏老化刷新 + 零 Overdraw 土路 + 3D 雪坑位移），214.0 FPS 零故障。",
     guard: "仅导出 register()；与 scene-afterlight 完全隔离，仅由 citadel-studio 链接。",
-    doc: "./modules/scene-kovir.md"
+    doc: "./modules/scene-meadow.md"
   },
 
   // Layer 4
@@ -1156,14 +1156,14 @@ const BENCHMARKS = [
     ]
   },
   {
-    title: "Kovir · 北欧峡湾 DLSS-RR", badge: "65 双骨架 UAF + HiGen FastGeo", fps: "137.5 FPS", ms: "7.27 ms",
+    title: "Meadow · 风格化四季与系统性 RVT", badge: "UE6 RVT 8192² + Niagara 四季 VFX", fps: "214.0 FPS", ms: "4.67 ms",
     color: "var(--violet)",
     rows: [
-      "DLSS Ray Reconstruction Quality (853×480 -> 1280×720)",
-      "GT 0.38 ms | RT 1.22 ms | RHI submit 0.40 ms",
-      "HiGen 44 驻留单元 -> 352 碰撞体 | GPU Assemblies 62 insts",
-      "1,455 株 12 骨风动与 SGGX 体素植被 | Sync2 118 -> 90",
-      "ResourceValidation: 84,452 引用校验 | live: 0 | faults: 0"
+      "1280×720 零回读基准 | GT 0.14 ms | RT 1.20 ms | RHI 0.31 ms",
+      "RVT Physical: 1 体积 · 256/256 物理槽 · 3.125 cm/texel Mip 0",
+      "O(1) 地形缓存 + 零 Overdraw 土路 + 草地融地 + 巨岩接触混合 + 3D 雪坑",
+      "18 s 三季完整录屏 Avg dLuma = 0.167/255（零闪烁过渡）",
+      "ResourceValidation: 34,141 引用校验 | live: 0 | faults: 0"
     ]
   }
 ];

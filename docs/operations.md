@@ -51,9 +51,9 @@ cargo build --release --locked -p citadel-studio --features dlss
 
 | 标志 | 可选值与默认值 | 说明与内部映射 |
 | :--- | :--- | :--- |
-| `--scene <name\|folder\|scene.json>` | 如 `afterlight`、`kovir`、`scenes/afterlight`、`scenes/kovir` | 选择加载的场景包 |
+| `--scene <name\|folder\|scene.json>` | 如 `afterlight`、`meadow`、`scenes/afterlight`、`scenes/meadow` | 选择加载的场景包 |
 | `--assets <dir>` | 自定义资产目录 | 覆盖默认资产根路径 |
-| `--npcs <count>` | 正整数（覆盖 `scene.json` 默认配额） | 动态指定 NPC 数量（Afterlight 默认 48，Kovir 默认 64） |
+| `--npcs <count>` | 正整数（覆盖 `scene.json` 默认配额） | 动态指定 NPC 数量 |
 | `--camera <path.json>` | 自定义机位轨道 JSON | 替换本次运行的相机轨（如 `scenes/afterlight/cameras/pico-preview.json`） |
 | `--width <px>` / `--height <px>` | 默认 `1280` × `720`（最小 `16×16`，视频需正偶数） | 设置输出视口分辨率 |
 | `--hour <0..24>` | `[0.0, 24.0]` | 在运行时模式下锁定昼夜时钟时刻 |
@@ -108,7 +108,7 @@ cargo build --release --locked -p citadel-studio --features dlss
 
 ## 3. 交互式 GPUI Studio 操作与 5 大检视面板
 
-执行 `cargo run --release -p citadel-studio -- --scene scenes/afterlight`（或 `scenes/kovir`）启动非阻塞 GPUI Studio（主线程 `gpui 0.2.2` + `WS_POPUP` 零撕裂 Vulkan 子视口，UI 重绘对渲染零阻塞）：
+执行 `cargo run --release -p citadel-studio -- --scene scenes/afterlight`（或 `scenes/meadow`）启动非阻塞 GPUI Studio（主线程 `gpui 0.2.2` + `WS_POPUP` 零撕裂 Vulkan 子视口，UI 重绘对渲染零阻塞）：
 
 ### 3.1 视口与仿真快捷键
 
@@ -137,7 +137,7 @@ cargo build --release --locked -p citadel-studio --features dlss
 ```powershell
 # A. 标准双场景发布前回归（零回读 240 帧 + 全量资源生命周期审计）
 cargo run --release -p citadel-studio -- --scene scenes/afterlight --benchmark 240 --validate-resources
-cargo run --release -p citadel-studio -- --scene scenes/kovir --benchmark 240 --validate-resources
+cargo run --release -p citadel-studio -- --scene scenes/meadow --benchmark 60 --validate-resources
 
 # B. 全维度性能/显存/流送/Trace 联采（注意：测纯吞吐时应关闭 CSV 与 Trace）
 cargo run --release -p citadel-studio -- --scene scenes/afterlight --benchmark 240 --gpu-profile target/qa/gpu.csv --gpu-overlap --gpu-memory-report target/qa/mem.csv --stream-report target/qa/stream.csv --trace target/qa/trace.json --trace-stride 4 --validate-resources --resource-report target/qa/resources.json
@@ -147,7 +147,7 @@ cargo run --release -p citadel-studio -- --scene scenes/afterlight --shots targe
 cargo run --release -p citadel-studio -- --scene scenes/afterlight --flicker-audit target/qa/flicker_afterlight
 
 # D. 录制 1280x720 60 FPS OpenH264 MP4 审查视频（同时导出代表关键帧 PNG）
-cargo run --release -p citadel-studio -- --scene scenes/kovir --record-video target/qa/kovir.mp4 --keyframes-dir target/qa/kovir_kf --fps 60 --seconds 20
+cargo run --release -p citadel-studio -- --scene scenes/meadow --record-video target/qa/meadow.mp4 --keyframes-dir target/qa/meadow_kf --fps 30 --seconds 18
 
 # E. 冻结第 12 帧审查 RDG / WorldSystemGraph / VRAM 物理块分布
 cargo run --release -p citadel-studio -- --scene scenes/afterlight --system-graphs target/qa/graphs_afterlight --graph-frame 12

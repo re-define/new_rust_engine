@@ -11,7 +11,7 @@
 在大型多 Crate 引擎仓库中，仅靠口头约定几乎必然发生“为了省事引入一个反向依赖”导致的架构腐化。`NewRustEngine` 将架构红线直接固化为自动化集成测试 [`feature_packages_do_not_import_their_consumers_or_peers`](../crates/engine-runtime/tests/module_boundaries.rs#L23-L94)：
 
 1. **审计数据源**：测试执行 `cargo metadata --no-deps --format-version=1 --offline --locked`，直接解析 Cargo 真实依赖图 JSON，避免手工维护依赖清单漂移。
-2. **受审计包集合（23 个库 Crate）**：覆盖所有名称以 `engine-`（15 个）或 `render-`（8 个）开头的库包；顶层消费包（`scene-afterlight`、`scene-kovir`、`citadel-studio`）处于依赖图顶端，不受反向禁止约束。
+2. **受审计包集合（23 个库 Crate）**：覆盖所有名称以 `engine-`（15 个）或 `render-`（8 个）开头的库包；顶层消费包（`scene-afterlight`、`scene-meadow`、`citadel-studio`）处于依赖图顶端，不受反向禁止约束。
 3. **仅审计生产依赖（`dep.kind.is_none()`）**：
    - 严格拦截 `[dependencies]` 下的架构越界；
    - 刻意放行 `[dev-dependencies]`（允许子系统在集成测试中装配真实对端验证端到端闭环，如 `engine-uaf` 测试引入 `engine-mover` + `engine-physics`、`render-lighting` 测试引入 `engine-rhi-vulkan`、`engine-ui` 测试引入 `engine-runtime`）；
@@ -76,12 +76,12 @@ flowchart LR
 | 22 | L4 | [`engine-runtime`](../crates/engine-runtime/Cargo.toml) | `engine-assets`, `engine-core`, `engine-jobs`, `engine-mover`, `engine-physics`, `engine-render-core`, `engine-rhi-vulkan`, `engine-telemetry`, `engine-uaf`, `engine-world`, `render-denoise`, `render-effects`, `render-geometry`, `render-lighting`, `render-material`, `render-post`, `render-shadow` | *（无内部；ext: `tempfile`）* | *（无）* | `anyhow`, `crossbeam-channel`, `glam`, `raw-window-handle`, `serde`, `serde_json` |
 | 23 | L4 | [`engine-ui`](../crates/engine-ui/Cargo.toml) | `engine-telemetry` (`bridge`) | `engine-runtime` | *（无）* | `anyhow`, `gpui (=0.2.2)`, `raw-window-handle`, `windows-sys` |
 | 24 | L5 | [`scene-afterlight`](../scenes/afterlight/Cargo.toml) | `engine-assets`, `engine-core`, `engine-mover`, `engine-physics`, `engine-runtime`, `engine-uaf`, `engine-world` | *（无）* | *（无）* | `anyhow`, `glam`, `serde`, `serde_json` |
-| 25 | L5 | [`scene-kovir`](../scenes/kovir/Cargo.toml) | `engine-assets`, `engine-core`, `engine-mover`, `engine-physics`, `engine-runtime`, `engine-uaf`, `engine-world` | *（无）* | *（无）* | `anyhow`, `glam`, `serde`, `serde_json` |
-| 26 | L5 | [`citadel-studio`](../apps/citadel-studio/Cargo.toml) | `engine-assets`, `engine-core`, `engine-render-core`, `engine-runtime`, `engine-uaf`, `engine-ui`, `engine-world`, `render-ngx`, `scene-afterlight`, `scene-kovir` | `engine-mover`, `engine-rhi-vulkan` | *（无）* | `anyhow`, `crossbeam-channel`, `glam`, `image`, `mp4`, `openh264`, `serde_json` |
+| 25 | L5 | [`scene-meadow`](../scenes/meadow/Cargo.toml) | `engine-assets`, `engine-core`, `engine-mover`, `engine-physics`, `engine-render-core`, `engine-runtime`, `engine-uaf`, `engine-vfx`, `engine-world` | *（无）* | *（无）* | `anyhow`, `glam` |
+| 26 | L5 | [`citadel-studio`](../apps/citadel-studio/Cargo.toml) | `engine-assets`, `engine-baker`, `engine-core`, `engine-harness`, `engine-render-core`, `engine-runtime`, `engine-uaf`, `engine-ui`, `engine-world`, `render-ngx`, `scene-afterlight`, `scene-meadow` | `engine-mover`, `engine-rhi-vulkan` | *（无）* | `anyhow`, `crossbeam-channel`, `glam`, `image`, `serde_json` |
 
 > **关键观察**：
 > - `engine-runtime` 不依赖 `engine-ui`、`render-ngx`、`engine-procgen` 或任何 `scene-*`；
-> - `citadel-studio` 是全仓库**唯一**同时装配 `engine-runtime`、`engine-ui`、`render-ngx`、`scene-afterlight` 与 `scene-kovir` 的顶层组合根（Composition Root）。
+> - `citadel-studio` 是全仓库**唯一**同时装配 `engine-runtime`、`engine-ui`、`render-ngx`、`scene-afterlight` 与 `scene-meadow` 的顶层组合根（Composition Root）。
 
 ---
 

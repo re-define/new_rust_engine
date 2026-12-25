@@ -24,7 +24,6 @@ pub fn scene_view(
 pub fn catalog() -> Result<SceneRegistry<SceneClock>> {
     let mut registry = SceneRegistry::default();
     scene_afterlight::register(&mut registry)?;
-    scene_kovir::register(&mut registry)?;
     scene_meadow::register(&mut registry)?;
     Ok(registry)
 }
@@ -143,9 +142,8 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenes");
         let registry = catalog()?;
         let discovered = registry.discover(&root)?;
-        assert_eq!(discovered.len(), 3);
+        assert_eq!(discovered.len(), 2);
         assert!(registry.open(root.join("afterlight")).is_ok());
-        assert!(registry.open(root.join("kovir")).is_ok());
         assert!(registry.open(root.join("meadow")).is_ok());
         for package in &discovered {
             let name = package.directory().file_name().unwrap().to_str().unwrap();

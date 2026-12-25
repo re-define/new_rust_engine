@@ -747,7 +747,6 @@ dependencies = [
  "raw-window-handle",
  "render-ngx",
  "scene-afterlight",
- "scene-kovir",
  "scene-meadow",
  "serde_json",
  "tempfile",
@@ -4672,25 +4671,6 @@ dependencies = [
  "engine-runtime",
  "engine-uaf",
  "engine-vfx",
- "engine-world",
- "glam",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "scene-kovir"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "engine-assets",
- "engine-core",
- "engine-mover",
- "engine-physics",
- "engine-procgen",
- "engine-render-core",
- "engine-runtime",
- "engine-uaf",
  "engine-world",
  "glam",
  "serde",

@@ -29,7 +29,6 @@ members = [
     "crates/engine-runtime",
     "crates/engine-ui",
     "scenes/afterlight",
-    "scenes/kovir",
     "scenes/meadow",
     "apps/citadel-studio",
 ]

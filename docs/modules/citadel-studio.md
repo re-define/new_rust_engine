@@ -2,7 +2,7 @@
 
 ## 1. 模块定位与核心职责
 
-`citadel-studio`（仓库路径 `apps/citadel-studio/`）是 `NewRustEngine` 整个工作区**唯一的顶层可执行二进制组装入口（Composition Root）**。它是全工程中唯一同时链接引擎运行时（`engine-runtime`）、交互式界面（`engine-ui`）、硬件超分重建插件（`render-ngx`，通过可选 feature `dlss = ["render-ngx/sdk"]` 启用）以及全部内置场景包（`scene-afterlight`、`scene-kovir`）的终端应用。
+`citadel-studio`（仓库路径 `apps/citadel-studio/`）是 `NewRustEngine` 整个工作区**唯一的顶层可执行二进制组装入口（Composition Root）**。它是全工程中唯一同时链接引擎运行时（`engine-runtime`）、交互式界面（`engine-ui`）、硬件超分重建插件（`render-ngx`，通过可选 feature `dlss = ["render-ngx/sdk"]` 启用）以及全部内置场景包（`scene-afterlight`、`scene-meadow`）的终端应用。
 
 通过统一的强校验 CLI 调度器，`citadel-studio` 承担八大运行与工程管线职责：
 
@@ -21,12 +21,12 @@
 
 | 模块 / 文件路径 | 核心类型与函数 | 职责说明 |
 | :--- | :--- | :--- |
-| [Cargo.toml](../../apps/citadel-studio/Cargo.toml) | 应用清单与 `dlss` 特性 | 唯一同时链接 `engine-runtime`、`engine-ui`、`render-ngx`、`scene-afterlight`、`scene-kovir`、`openh264`、`mp4`、`image` 的顶层二进制 |
+| [Cargo.toml](../../apps/citadel-studio/Cargo.toml) | 应用清单与 `dlss` 特性 | 唯一同时链接 `engine-runtime`、`engine-ui`、`render-ngx`、`scene-afterlight`、`scene-meadow`、`openh264`、`mp4`、`image` 的顶层二进制 |
 | [build.rs](../../apps/citadel-studio/build.rs) / [windows.manifest](../../apps/citadel-studio/windows.manifest) | MSVC 构建脚本与清单 | 在 Windows MSVC 目标嵌入 Common-Controls v6 清单 |
 | [src/main.rs](../../apps/citadel-studio/src/main.rs) | `main`、`p95_index`、`mib`、`ensure_parent_dir` | 顶层入口：解析 `Options`、构建 `SceneRegistry`、配置 `Trace`/`ResourceValidation`、分发 10 种 `Mode` 并在收尾导出追踪与资源验证报告 |
 | [src/cli.rs](../../apps/citadel-studio/src/cli.rs) | `Options`、`Mode`、`BenchmarkOptions`、`Timing`、`enum_arg`、`validate_and_finalize`、`finalize_reconstruction` | 统一 CLI 解析器、枚举表匹配、互斥模式校验、输出路径去重与 DLSS/DLAA/RR 组合合法化 |
 | [src/cli/tests.rs](../../apps/citadel-studio/src/cli/tests.rs) | CLI 完整单测套件 | 覆盖 50+ 非法参数拦截、输出路径冲突检测、顺序无关重建选项与独立渲染后端组合 |
-| [src/packages.rs](../../apps/citadel-studio/src/packages.rs) | `StudioScene`、`StudioRun`、`catalog`、`resolve_root`、`resolve_scene`、`load_offscreen` | 场景装配根（注册 `afterlight` 与 `kovir`）、路径解析、`EngineConfig` 组装（挂接 `render_ngx::create` 与 `assets/baked_dag`） |
+| [src/packages.rs](../../apps/citadel-studio/src/packages.rs) | `StudioScene`、`StudioRun`、`catalog`、`resolve_root`、`resolve_scene`、`load_offscreen` | 场景装配根（注册 `afterlight` 与 `meadow`）、路径解析、`EngineConfig` 组装（挂接 `render_ngx::create` 与 `assets/baked_dag`） |
 | [src/camera.rs](../../apps/citadel-studio/src/camera.rs) | `prime_view`、`jitter`、`make_camera` | 初始流式视锥预热、Halton/TAA 抖动相位生成与 `CameraSnapshot` 构造 |
 | [src/interactive.rs](../../apps/citadel-studio/src/interactive.rs) | `run_interactive_studio` | 交互式宿主：创建 `UiBridge`、主线程 `prepare_surface` 移交后台 `engine-game-thread`、处理 `P`/`N` 暂停单步与相机输入路由 |
 | [src/benchmark.rs](../../apps/citadel-studio/src/benchmark.rs) | `run_benchmark`、`WARMUP_FRAMES` | 10 帧预热 + 零回读多帧流水线压测主循环、重建评估完整性断言与多报告联采 |
@@ -145,7 +145,7 @@ $$
 ```mermaid
 flowchart TD
     Args["std::env::args -> Options::parse"] --> Val["validate_and_finalize (互斥模式 / 路径去重 / 重建组合检查)"]
-    Val --> Cat["packages::catalog (注册 scene-afterlight + scene-kovir)"]
+    Val --> Cat["packages::catalog (注册 scene-afterlight + scene-meadow)"]
     Cat --> Switch{"args.mode 分发"}
     Switch -- "Interactive (默认)" --> Inter["interactive::run_interactive_studio (主线程 GPUI + 后台 GT)"]
     Switch -- "Benchmark(N)" --> Bench["benchmark::run_benchmark (10 帧预热 -> N 帧零回读 -> flush -> 汇总/CSV)"]
@@ -189,7 +189,7 @@ sequenceDiagram
 
 ## 5. 跨模块交互契约与 CI 依赖边界
 
-- **唯一顶层组装根（Composition Root）**：全工作区仅 [apps/citadel-studio/src/packages.rs](../../apps/citadel-studio/src/packages.rs) 同时引入 `scene-afterlight` 与 `scene-kovir`，并把 `render_ngx::create` 注入 `EngineConfig::reconstruction_factory`。其他所有库 crate 均对场景实现和宿主形态完全无知。
+- **唯一顶层组装根（Composition Root）**：全工作区仅 [apps/citadel-studio/src/packages.rs](../../apps/citadel-studio/src/packages.rs) 同时引入 `scene-afterlight` 与 `scene-meadow`，并把 `render_ngx::create` 注入 `EngineConfig::reconstruction_factory`。其他所有库 crate 均对场景实现和宿主形态完全无知。
 - **反方向绝对隔离**：`citadel-studio` 是二进制应用包（`src/main.rs`），不被任何库 crate 依赖；`engine-ui` 与 `engine-runtime` 之间通过 `engine-telemetry::UiBridge` 解耦，只在 `interactive.rs` 中装配对接。
 - **诊断零侵入契约**：`gpu_report.rs`、`memory_report.rs`、`stream_report.rs`、`graphs.rs`、`capture/audit.rs` 均驻留在应用层，确保 `engine-rhi-vulkan` 与 `engine-runtime` 不承担 CSV/HTML/PNG/MP4 格式依赖。
 
@@ -209,9 +209,9 @@ cargo run --release -p citadel-studio -- --list-scenes
 # 3. 离线并行烘焙全部场景的 .ndag v12 簇几何与 .vtex 压缩虚拟纹理
 cargo run --release -p citadel-studio -- --bake-dags
 
-# 4. 零回读 240 帧基准压测 + Vulkan 资源与 Sync2 屏障合法性校验
-cargo run --release -p citadel-studio -- --scene scenes/afterlight --benchmark 240 --validate-resources
-cargo run --release -p citadel-studio -- --scene scenes/kovir --benchmark 240 --validate-resources
+# 4. 零回读基准压测 + Vulkan 资源与 Sync2 屏障合法性校验
+cargo run --release -p citadel-studio -- --scene scenes/afterlight --benchmark 60 --validate-resources
+cargo run --release -p citadel-studio -- --scene scenes/meadow --benchmark 60 --validate-resources
 
 # 5. 基准压测叠加逐帧 GPU 时间戳、VRAM 报告、流式覆盖审计与 Chrome Trace 导出
 cargo run --release -p citadel-studio -- --scene scenes/afterlight --benchmark 240 --gpu-profile target/gpu.csv --gpu-memory-report target/mem.csv --stream-report target/stream.csv --trace target/trace.json --validate-resources
@@ -223,8 +223,8 @@ cargo run --release -p citadel-studio -- --scene scenes/afterlight --system-grap
 cargo run --release -p citadel-studio -- --scene scenes/afterlight --shots target/shots/afterlight
 cargo run --release -p citadel-studio -- --scene scenes/afterlight --flicker-audit target/audit/afterlight
 
-# 8. 录制 1280x720 60fps OpenH264 MP4 视频并输出代表关键帧 PNG
-cargo run --release -p citadel-studio -- --scene scenes/kovir --record-video target/kovir.mp4 --keyframes-dir target/kovir_kf --fps 60 --seconds 20
+# 8. 录制 1280x720 30fps OpenH264 MP4 视频并输出代表关键帧 PNG
+cargo run --release -p citadel-studio -- --scene scenes/meadow --record-video target/meadow.mp4 --keyframes-dir target/meadow_kf --fps 30 --seconds 18
 
 # 9. 启动交互式 GPUI Studio
 cargo run --release -p citadel-studio -- --scene scenes/afterlight
@@ -234,5 +234,5 @@ cargo run --release -p citadel-studio -- --scene scenes/afterlight
 
 | 场景 (`--scene`) | 基准命令 | 实测帧率 | 平均帧耗时 | Sync2 屏障折叠 (`in -> sub`) | 资源/屏障故障 (`faults`) |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Afterlight（Port Meridian）** | `--scene scenes/afterlight --benchmark 240 --validate-resources` | **92.2 FPS** | **10.84 ms** | `386 -> 195`（49.5%） | **`0`** |
-| **Kovir（Valdrest Fjord）** | `--scene scenes/kovir --benchmark 240 --validate-resources` | **126.5 FPS** | **7.90 ms** | `345 -> 181`（47.5%） | **`0`** |
+| **Afterlight（Port Meridian）** | `--scene scenes/afterlight --benchmark 60 --validate-resources` | **99.5 FPS** | **10.05 ms** | `RVT 0 体积`（零开销） | **`0`** |
+| **Meadow（Stylized Meadow）** | `--scene scenes/meadow --benchmark 60 --validate-resources` | **214.0 FPS** | **4.67 ms** | `RVT 1 体积 / 256 槽` | **`0`** |

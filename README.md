@@ -6,20 +6,20 @@
 
 [文档总导航](docs/README.md) · [**交互式可视化架构网页**](docs/architecture.html) · [引擎全景架构与帧流水线](docs/architecture.md) · [全部 26 个模块总索引](docs/modules.md) · [模块依赖边界与 CI 守卫](docs/module-boundaries.md) · [基础设施与并发原语](docs/infrastructure.md) · [UE6 文档中心（29 模块）](docs/ue6-audit/README.md) · [光照原理文档集](docs/lighting/README.md) · [开发与贡献指南](CONTRIBUTING.md)
 
-| Afterlight · 龙门天台 | Afterlight · 汐见食堂 | Kovir · 松林马道 | Kovir · 峡湾港镇 |
-| :---: | :---: | :---: | :---: |
-| ![龙门天台](captures/afterlight/longmen.png) | ![汐见食堂](captures/afterlight/shio.png) | ![Kovir 松林](captures/kovir/shots/shot_00.png) | ![Kovir 港镇](captures/kovir/shots/shot_03.png) |
+| Afterlight · 龙门天台 | Afterlight · 汐见食堂 |
+| :---: | :---: |
+| ![龙门天台](captures/afterlight/longmen.png) | ![汐见食堂](captures/afterlight/shio.png) |
 
 ---
 
 ## 旗舰基准与真机实测表现
 
-以下数据采自当前重构主干在 **NVIDIA GeForce RTX 5070 · 1280×720**、开启完整 Vulkan 资源/BDA/屏障单调代次审计（`--validate-resources`）下的 240 帧零回读基准实测：
+以下数据采自当前重构主干在 **NVIDIA GeForce RTX 5070 · 1280×720**、开启完整 Vulkan 资源/BDA/屏障单调代次审计（`--validate-resources`）下的零回读基准实测：
 
-| 旗舰演示场景 | 场景资产与实体规模 | 实测帧率 / 平均帧时 | Sync2 屏障折叠（输入 → 提交） | 资源与屏障故障 |
+| 旗舰演示场景 | 场景资产与实体规模 | 实测帧率 / 平均帧时 | RVT 物理缓存 | 资源与屏障故障 |
 | :--- | :--- | :---: | :---: | :---: |
-| **[Afterlight · Port Meridian](docs/modules/scene-afterlight.md)** | 84 模型 · 4.75M 唯一三角 · 175,481 实例（14.43 亿源三角）· 13,992 局部灯 · 2,390 分区（48 m）· 3 级 HLOD · 48 名 7 部件 Pico NPC | **92.2 FPS / 10.84 ms** | `386 -> 195`（**-49.5%**） | **`faults: 0`** |
-| **[Kovir · Valdrest Fjord](docs/modules/scene-kovir.md)** | 76 模型 · 188,706 唯一三角 · 2,210 实例（4.64M 源三角）· 34 局部灯 · 21 分区（48 m）· 1,393 株 12 骨风动与 SGGX 体素植被 · 65 名双骨架 UAF 角色 | **126.5 FPS / 7.90 ms** | `345 -> 181`（**-47.5%**） | **`faults: 0`** |
+| **[Afterlight · Port Meridian](docs/modules/scene-afterlight.md)** | 84 模型 · 4.75M 唯一三角 · 180,001 实例（15.48 亿源三角）· 14,048 局部灯 · 128 m 分区 · 3 级 HLOD · 640 名 7 部件 Pico NPC | **99.5 FPS / 10.05 ms** | `0 体积 / +0 MiB`（零开销） | **`faults: 0`** |
+| **[Stylized Diving Bell Meadow](docs/modules/scene-meadow.md)** | 全程序化风格化四季草甸 · 192×192 聚焦地形 · 统一球顶法线三级落叶 · 760 簇交互草地 · 系统性 RVT（`8192²` / `3.125 cm/texel`）土路/融地/3D 雪坑 · 4 套 Niagara 天气粒子 | **214.0 FPS / 4.67 ms** | `1 体积 / 256 槽` | **`faults: 0`** |
 
 ---
 
@@ -32,7 +32,7 @@
 
 ```mermaid
 flowchart TB
-    L5["Layer 5 · 场景包与顶层宿主 (3 Crates): scene-afterlight · scene-kovir · citadel-studio"]
+    L5["Layer 5 · 场景包与顶层宿主 (3 Crates): scene-afterlight · scene-meadow · citadel-studio"]
     L4["Layer 4 · 总装编排与非阻塞 UI (2 Crates): engine-runtime · engine-ui (gpui 0.2.2)"]
     L3["Layer 3 · 去中心化渲染特性包 (8 Crates · 零互依赖): geometry · material · shadow · lighting · denoise · effects · post · ngx"]
     L2["Layer 2 · RHI 抽象、Vulkan 1.3 后端与渲染内核 (3 Crates): engine-rhi · engine-rhi-vulkan · engine-render-core"]
@@ -58,7 +58,7 @@ flowchart TB
 | **Layer 2 · RHI 与渲染内核**（3） | [engine-rhi](docs/modules/engine-rhi.md)、[engine-rhi-vulkan](docs/modules/engine-rhi-vulkan.md)、[engine-render-core](docs/modules/engine-render-core.md) | 零 `ash`/WSI 抽象契约与 4 级 `RayTracingTier`；Vulkan 1.3 三硬件队列 + 四条时间线信号量 DAG、Sync2 全局屏障折叠、跨厂商 KHR BLAS + NV CLAS 共享模板、100 ms 防拖放死锁交换链与单调代次 `ResourceValidation`；1024 m 量化 LWC `GpuSceneCache`、$8\times 8\times 8$ 分层空间哈希多视图剔除、`RayScene` + `FarFieldTlas`、四阶段自动别名 RDG 编译器、`.ndag` 流送、SVT/RVT、STBN/BRDF/LTC LUT 与 $\text{EV}_{100}$ 物理曝光。 |
 | **Layer 3 · 渲染特性包**（8） | [render-geometry](docs/modules/render-geometry.md)、[render-material](docs/modules/render-material.md)、[render-shadow](docs/modules/render-shadow.md)、[render-lighting](docs/modules/render-lighting.md)、[render-denoise](docs/modules/render-denoise.md)、[render-effects](docs/modules/render-effects.md)、[render-post](docs/modules/render-post.md)、[render-ngx](docs/modules/render-ngx.md) | 两趟 Reverse-Z Hi-Z + 8-Way BVH + Mesh Shader / 24.8 定点微三角 / 64 桶 SGGX 体素砖 VisBuffer64；7 桶 Per-Pixel Shading Binning + 解析重心偏导 + 16 B/px GBuffer；互斥硬件光追主阴影或 5 级绝对坐标滚动缓存 VSM + SMRT；大气 LUT + HZB GTAO + MegaLights + 24 级 `WorldCache` + `Gi12` / `IrradianceField`；三点热切换时空降噪（阴影 / À-Trous / 虚像视差反射）；160×90×64 体积雾、混合光追反射/ReSTIR、Snell 电介质透射、无状态 PCG 粒子；GCS Catmull-Rom TAA、64 桶自动曝光、6 级辉光、CAS + ACES 及可选 NVIDIA NGX（DLAA / DLSS-SR / DLSS-RR）。 |
 | **Layer 4 · 编排与 UI**（2） | [engine-runtime](docs/modules/engine-runtime.md)、[engine-ui](docs/modules/engine-ui.md) | 25 节点声明式 `WorldSystemGraph` + `WaveCost` 自适应并行准入、四级滞回活动集、屏幕高度迟滞降频、`PosePublication` 休眠调色板复用、帧 $N-1$ 根一致性 `PhysicalPose`；非阻塞 `gpui 0.2.2` 主线程窗口、Win32 `WS_POPUP` 零抢焦视口宿主、5 大检视面板（Chunks / Controls / Look-Dev / GPU / Timeline）与开放 `StudioPanel` 插件口。 |
-| **Layer 5 · 场景与宿主**（3） | [scene-afterlight](docs/modules/scene-afterlight.md)、[scene-kovir](docs/modules/scene-kovir.md)、[citadel-studio](docs/modules/citadel-studio.md) | 赛博港湾城市场景 `Afterlight` 与北欧峡湾自然场景 `Kovir`；唯一顶层总装二进制 `citadel-studio`（交互 Studio、基准测试、静帧、三帧反转闪烁审计、OpenH264 MP4 录制、全系统图 HTML、离线 `.ndag`/`.vtex`/`.wcell` 烘焙）。 |
+| **Layer 5 · 场景与宿主**（3） | [scene-afterlight](docs/modules/scene-afterlight.md)、[scene-meadow](docs/modules/scene-meadow.md)、[citadel-studio](docs/modules/citadel-studio.md) | 赛博港湾城市场景 `Afterlight` 与风格化四季交互草甸 `Meadow`；唯一顶层总装二进制 `citadel-studio`（交互 Studio、基准测试、静帧、三帧反转闪烁审计、OpenH264 MP4 录制、全系统图 HTML、离线 `.ndag`/`.vtex`/`.wcell` 烘焙）。 |
 
 > 完整本引擎 26 模块文档索引见 [docs/modules.md](docs/modules.md)；对标的 Unreal Engine 5.10 / 6.0 源码全景与 29 模块独立手册见 [UE6 文档中心](docs/ue6-audit/README.md)（[全景架构](docs/ue6-audit/architecture.md) · [29 模块索引](docs/ue6-audit/modules.md) · [模块边界](docs/ue6-audit/module-boundaries.md) · [全 26 模块差距路线图](docs/ue6-audit/05-engine-gap-analysis-and-roadmap.md)）。
 
@@ -85,8 +85,8 @@ $studio = '.\target\release\citadel-studio.exe'
 # 启动 Afterlight（赛博港湾）交互式 GPUI Studio（默认 1280x720）
 & $studio --scene scenes/afterlight
 
-# 启动 Kovir（北欧峡湾）交互式 GPUI Studio
-& $studio --scene scenes/kovir
+# 启动 Meadow（风格化四季草甸）交互式 GPUI Studio
+& $studio --scene scenes/meadow
 ```
 
 若希望提前离线并行烘焙跨场景去重的 `.ndag` v12 虚拟几何与 `.vtex` v5 稀疏虚拟纹理缓存，可执行：
@@ -116,8 +116,8 @@ $studio = '.\target\release\citadel-studio.exe'
 # Afterlight 240 帧基准 + 全量 Vulkan 资源/BDA/Sync2 生命周期审计
 cargo run --release -p citadel-studio -- --scene scenes/afterlight --benchmark 240 --validate-resources
 
-# Kovir 240 帧基准 + 全量资源生命周期审计
-cargo run --release -p citadel-studio -- --scene scenes/kovir --benchmark 240 --validate-resources
+# Meadow 60 帧基准 + 全量资源生命周期审计
+cargo run --release -p citadel-studio -- --scene scenes/meadow --benchmark 60 --validate-resources
 
 # 叠加逐帧 GPU 硬件时间戳、14 类 VRAM 显存报表、视锥流送审计与 Chrome Trace 导出
 & $studio --scene scenes/afterlight --benchmark 240 --gpu-profile target/gpu.csv --gpu-overlap --gpu-memory-report target/mem.csv --stream-report target/stream.csv --trace target/trace.json --validate-resources
@@ -148,7 +148,7 @@ cargo build --release --locked -p citadel-studio --features dlss
 & $studio --scene scenes/afterlight --flicker-audit target/audit/afterlight
 
 # 零外部依赖 OpenH264 编码标准 MP4 视频并输出关键帧 PNG
-& $studio --scene scenes/kovir --record-video target/kovir_tour.mp4 --keyframes-dir target/kovir_kf --fps 60 --seconds 20
+& $studio --scene scenes/meadow --record-video target/meadow_tour.mp4 --keyframes-dir target/meadow_kf --fps 30 --seconds 18
 
 # 离线导出二进制世界分区包（static.rpack + cell_*.wcell + scene.json）
 & $studio --scene scenes/afterlight --cook-cells target/cooked_afterlight

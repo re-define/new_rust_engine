@@ -20,7 +20,7 @@
 
 ## 按工程问题选择阅读路线
 
-第一次接触代码库时，建议在 [Afterlight · Port Meridian](./modules/scene-afterlight.md) 或 [Kovir · Valdrest Fjord](./modules/scene-kovir.md) 中选定一个具体实体（例如街角的 7 部件 Pico 派送员或林间松树），沿着数据流跨模块追踪其生命周期：
+第一次接触代码库时，建议在 [Afterlight · Port Meridian](./modules/scene-afterlight.md) 或 [Stylized Diving Bell Meadow](./modules/scene-meadow.md) 中选定一个具体实体（例如街角的 7 部件 Pico 派送员或草甸探索者），沿着数据流跨模块追踪其生命周期：
 
 | 想弄清的工程问题 | 推荐阅读路径 |
 | :--- | :--- |

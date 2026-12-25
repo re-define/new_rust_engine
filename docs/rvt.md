@@ -1,10 +1,10 @@
 # 系统性运行时虚拟纹理（UE6-Modeled Runtime Virtual Texture · RVT）技术手册
 
-> **覆盖层级**：[`engine-assets`](./modules/engine-assets.md)（`MaterialFlags::RVT_*`）$\to$ [`engine-shader-build`](./modules/engine-shader-build.md)（25 个 Rust↔Slang 共享 ABI 结构体）$\to$ [`engine-rdg`](./modules/engine-render-core.md)（`GpuSystemGraph::track_image` + `VERTEX_SHADER` Sync2 屏障）$\to$ [`engine-render-core`](./modules/engine-render-core.md)（`RvtWorld` / `RuntimeVirtualTexture` / `RvtGpuRuntime`）$\to$ [`render-material`](./modules/render-material.md)（`RvtBakeStage` + `shaders/rvt_bake.slang`）$\to$ [`render-geometry`](./modules/render-geometry.md)（顶点位移消费）$\to$ [`scene-meadow`](./modules/scene-meadow.md) & [`scene-kovir`](./modules/scene-kovir.md)  
+> **覆盖层级**：[`engine-assets`](./modules/engine-assets.md)（`MaterialFlags::RVT_*`）$\to$ [`engine-shader-build`](./modules/engine-shader-build.md)（25 个 Rust↔Slang 共享 ABI 结构体）$\to$ [`engine-rdg`](./modules/engine-render-core.md)（`GpuSystemGraph::track_image` + `VERTEX_SHADER` Sync2 屏障）$\to$ [`engine-render-core`](./modules/engine-render-core.md)（`RvtWorld` / `RuntimeVirtualTexture` / `RvtGpuRuntime`）$\to$ [`render-material`](./modules/render-material.md)（`RvtBakeStage` + `shaders/rvt_bake.slang`）$\to$ [`render-geometry`](./modules/render-geometry.md)（顶点位移消费）$\to$ [`scene-meadow`](./modules/scene-meadow.md)  
 > **虚幻 6 源码对照**：`Engine/Source/Runtime/Engine/Public/VT/RuntimeVirtualTextureEnum.h` · `Engine/Source/Runtime/Renderer/Private/VT/{RuntimeVirtualTextureProducer,RuntimeVirtualTextureSceneProxy,RuntimeVirtualTextureRender}.*`（详见 [UE6 Virtual Texturing 源码审计](./ue6-audit/modules/virtual-texturing.md)）  
 > **关联专题**：[风格化渲染管线与 `scene-meadow` 手册](./stylized-meadow.md) · [`render-material` 模块手册](./modules/render-material.md) · [`engine-render-core` 模块手册](./modules/engine-render-core.md)
 
-本文档系统阐述 `NewRustEngine` 严格参照 **Unreal Engine 5.10 / 6.0 RVT 架构**实现的一整套**通用、零耦合、按需懒分配的系统性 Runtime Virtual Texture（RVT）子系统**。在未注册 `RvtWorld` 的写实城市等场景（如 `scene-afterlight`）中，RVT 分配 **0 字节显存**、记录 **0 个 RDG Pass**、保持 **0 额外开销**；在自然开放世界与风格化交互场景（`scene-kovir`、`scene-meadow`）中，它以同一套分页基础设施统一承载 **O(1) 地形着色缓存、零 Overdraw 贴花与车辙/马道、草地与地形无缝色块融合、巨石/遗迹 Mesh-to-Terrain 高度接触混合，以及无限范围高精度 3D 雪地足迹 GPU 顶点位移与 4-Tap 有限差分法线**。
+本文档系统阐述 `NewRustEngine` 严格参照 **Unreal Engine 5.10 / 6.0 RVT 架构**实现的一整套**通用、零耦合、按需懒分配的系统性 Runtime Virtual Texture（RVT）子系统**。在未注册 `RvtWorld` 的写实城市等场景（如 `scene-afterlight`）中，RVT 分配 **0 字节显存**、记录 **0 个 RDG Pass**、保持 **0 额外开销**；在开放地形与风格化交互场景（如 `scene-meadow`）中，它以同一套分页基础设施统一承载 **O(1) 地形着色缓存、零 Overdraw 贴花与车辙、草地与地形无缝色块融合、巨石/遗迹 Mesh-to-Terrain 高度接触混合，以及无限范围高精度 3D 雪地足迹 GPU 顶点位移与 4-Tap 有限差分法线**。
 
 ---
 
@@ -176,7 +176,6 @@ $$
 | 场景包 | RVT 体积规格与消费用例 | 帧率 / 平均帧时 | `TexturePool` 显存 | RVT 运行时遥测（`RVT Physical`） | 资源生命周期验证 |
 | :--- | :--- | :---: | :---: | :--- | :---: |
 | **`afterlight`**（Port Meridian） | 未注册 `RvtWorld`（零侵入基准对照） | **99.5 FPS** (`10.05 ms`) | **`44.88 MiB`**（+0 MiB） | `Volumes 0 \| Writers 0 \| Resident 0/0 \| Baked 0/f` | `343,963 refs`, **`faults: 0`** |
-| **`kovir`**（Valdrest Fjord） | `512 m × 512 m` · `8192²`（`6.25 cm/texel`）：缓存 4 层三平面雪峰山地 + 凯尔皮马道 `TrackGroove` 泥泞车辙 | **167.7 FPS** (`5.96 ms`) | **`117.15 MiB`**（+72.27 MiB） | `Volumes 1 \| Writers 48 \| Resident 256/256 \| Baked 16/f \| Invalidations 691` | `85,944 refs`, **`faults: 0`** |
 | **`meadow`**（Stylized Diving Bell Meadow） | `256 m × 256 m` · `8192²`（`3.125 cm/texel`）：O(1) 地形 + 零 Overdraw 土路 `ColorDecal` + 760 簇草地 RVT 融地 + 巨岩接触混合 + 冬季 3D `SnowFootprint` 位移 | **214.0 FPS** (`4.67 ms`) | **`117.15 MiB`**（+72.27 MiB） | `Volumes 1 \| Writers 1 \| Resident 256/256 \| Baked 2/f \| Dirty 0 \| Evicted 2` | `34,141 refs`, **`faults: 0`** |
 
 ### 验证与回归命令
@@ -190,8 +189,7 @@ cargo test -p engine-shader-build -p engine-rdg
 cargo test -p engine-runtime --test module_boundaries
 cargo test -p engine-runtime render_systems::tests
 
-# 3. 三场景 RTX 5070 实机资源验证与 RVT 遥测基准
+# 3. 双场景 RTX 5070 实机资源验证与 RVT 遥测基准
 .\target\release\citadel-studio.exe --scene afterlight --benchmark 60 --validate-resources
-.\target\release\citadel-studio.exe --scene kovir --benchmark 60 --validate-resources
 .\target\release\citadel-studio.exe --scene meadow --benchmark 60 --validate-resources
 ```
