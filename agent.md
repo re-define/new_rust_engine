@@ -1,14 +1,14 @@
 ---
-description: NewRustEngine AI Agent 工程规范、重构全量迁移与清理铁律、架构边界与远端交付准则
+description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代码清理、文档同步更新与远端交付准则
 ---
 
 # NewRustEngine Agent 工程与重构准则 (`agent.md`)
 
-本文件是所有在本仓库工作的 AI Agent 必须无条件遵守的最高工程契约。每次执行重构、架构演进、数据结构调整或跨模块功能开发时，必须按以下五条铁律逐项闭环，缺一不可。
+本文件是所有在本仓库工作的 AI Agent 必须无条件遵守的最高工程契约。每次执行重构、性能优化、架构演进、数据结构调整或功能改进时，必须按以下**六条铁律**逐项闭环，缺一不可。
 
 ---
 
-## 一、 每次重构与交付的五条强制铁律
+## 一、 每次重构、改进与交付的六条强制铁律
 
 ### 1. 确认所有相关实现 100% 迁移到新接口（Zero Partial Migrations）
 - 每当新增、修改或替换任何接口、数据结构、协议或布局（包括但不限于 Rust Trait、ECS `Component` / `Relationship` / `Message`、GPU C-ABI 结构体、Push Constant、材质纹理槽位、位掩码标志、RDG `GraphProduct` 名称、离线归档格式）时，**必须全仓检索所有关联代码**：
@@ -37,17 +37,26 @@ description: NewRustEngine AI Agent 工程规范、重构全量迁移与清理�
 - **开放扩展优先**：新增着色分桶、实体标签、语义 GameplayTag、UI 控制命令、遥测面板或 Studio 检视器时，优先使用现有开放注册表（`TagRegistry`、`GameplayTagRegistry`、`MaterialPassRegistry`、`UiCommand`、`TelemetrySections`、`StudioPanel`），不在底层包堆砌封闭业务枚举。
 - **Rust ↔ Slang C-ABI 锁步一致**：凡修改跨 CPU/GPU 共享结构体或布局常量，必须同步更新 [`crates/engine-render-core/src/layout.rs`](crates/engine-render-core/src/layout.rs) 与 [`crates/engine-shader-build/src/structs.rs`](crates/engine-shader-build/src/structs.rs)，确保 Vulkan Scalar Layout 下零隐式填充并通过全部编译期 `size_of` 与 `offset_of!` 断言。
 
-### 4. 编译、测试、真机资源校验与文档同步（Verification & Documentation Sync）
-- 代码清理后必须依次通过：
+### 4. 编译、测试与真机资源零故障校验（Build, Test & GPU Resource Validation）
+- 代码改进与清理后必须依次通过：
   1. `cargo clippy --workspace --all-targets -- -D warnings`（零警告）
   2. `cargo test -p engine-runtime --test module_boundaries`（架构边界零违规）
   3. 受影响模块及全工作区单元/集成测试（注意 `engine-uaf` 测试通过 `include_str!` 直接编译验证 `docs/modules/engine-uaf.md` 与 `docs/modules/engine-mover.md` 中的 JSON 动画图示例）
   4. 凡涉及 RHI、RDG、GPUScene、流送或着色器的改动，必须在真机运行 `citadel-studio --scene afterlight --validate-resources --benchmark 40` 与 `--scene meadow --validate-resources --benchmark 60`，确认 **`faults: 0`** 且队列 `overflow = 0`；涉及画面表现的改动须导出静帧或关键帧目视核验无裂缝/闪烁/伪影。
-- **文档以现实代码为唯一依据**：凡改变模块架构、核心数据结构、接口契约或算法公式，必须同步更新 `README.md`、`docs/architecture.md`、`docs/data-structures-and-abi.md`、`docs/contracts-and-interfaces.md` 及对应 `docs/modules/<crate>.md`，绝不保留与代码脱节的过时描述，也不要向仓库提交临时基准 `.csv` 文件。
 
-### 5. 原子化提交并推送到远端（Commit & Push to Remote）
-- **每次重构或开发任务结束前必须推送到远端**：
-  1. 运行 `git status --short` 与 `git diff --stat` 逐文件核查变更集；
+### 5. 每次改进后必须同步更新所有相关文档（Mandatory Documentation Sync After Every Improvement）
+- **代码与文档同批次强制闭环**：每次完成架构重构、性能优化、算法升级、数据结构/ABI 调整或功能改进后，**必须在同一提交批次内同步更新所有相关技术文档**，严禁“只改代码、不改文档”或留待后续补写：
+  - **受影响的模块手册**：逐一更新对应 Crate 的 `docs/modules/<crate>.md`（同步修正职责定位、真实源码文件树、数据结构字节大小与位域、接口签名、算法流程与数学公式；新增或删除 Crate 时同步增删模块手册）；
+  - **全局架构、ABI、契约与审计文档**：
+    - 凡改变模块分层、线程并发、帧流水线或 Pass 拓扑，同步更新 [`docs/architecture.md`](docs/architecture.md)、[`README.md`](README.md) 与 [`docs/README.md`](docs/README.md)；
+    - 凡改变内存池布局、磁盘归档格式（`.wcell` / `.ndag` / `.vtex`）或跨 CPU/GPU 结构体定义，同步更新 [`docs/data-structures-and-abi.md`](docs/data-structures-and-abi.md)；
+    - 凡改变跨模块 Trait、ECS 钩子/关系/消息协议、RDG/RenderSystem 托管契约、开放注册表或 CI 边界规则，同步更新 [`docs/contracts-and-interfaces.md`](docs/contracts-and-interfaces.md)；
+    - 凡修复或演进了已登记的审计项，同步更新 [`docs/architecture-audit.md`](docs/architecture-audit.md)，绝不保留与现实代码脱节的过时描述；
+  - **文档契约与仓库整洁**：凡改动动画/移动文档必须重跑 `cargo test -p engine-uaf` 确认内嵌 JSON 图示例通过编译测试；禁止向仓库提交临时基准 `.csv` 文件。
+
+### 6. 原子化提交并推送到远端（Commit & Push to Remote）
+- **每次重构或改进任务结束前必须推送到远端**：
+  1. 运行 `git status --short` 与 `git diff --stat` 逐文件核查变更集（确认代码清理与**所有相关文档更新**均已包含在内）；
   2. **显式按文件路径执行 `git add <paths...>`**（严禁盲目 `git add -A` / `git add .` 误将本地未跟踪目录、`target/`、临时截图视频或 `.csv` 纳入版本库）；
   3. 提交清晰的原子化 Commit Message；
   4. 执行 **`git push origin main`**（或当前工作分支）推送至远端，确认远端同步成功后再向用户汇报。
