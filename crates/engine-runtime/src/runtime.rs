@@ -72,7 +72,6 @@ pub struct EngineRuntime {
     pub render_config: RenderConfig,
     pub reconstruction: Reconstruction,
     clock: EngineClock,
-    agent_ids: Vec<EntityId>,
     agents: simulation::AgentSets,
     pub systems: Schedule,
     pub world_graph: WorldSystemGraph,
@@ -281,7 +280,6 @@ impl EngineRuntime {
                 ..Default::default()
             },
             clock: EngineClock::default(),
-            agent_ids: Vec::new(),
             agents: Default::default(),
             world_graph: WorldSystemGraph::default(),
             contact_scratch: Default::default(),
@@ -374,7 +372,7 @@ impl EngineRuntime {
     /// with other bodies. Deferred scene edits use NpcAgent::enqueue.
     pub fn add_agent(&mut self, npc: NpcAgent) -> bool {
         let id = npc.entity;
-        if !simulation::bind_agent(&mut self.world, npc, &mut self.agent_ids) {
+        if !simulation::bind_agent(&mut self.world, npc) {
             return false;
         }
         self.bodies.queue_spawn(id);
@@ -399,23 +397,23 @@ impl EngineRuntime {
     /// Stable registration order for deterministic outputs. Each id still
     /// requires a generation check when the world is edited between ticks.
     pub fn agent_ids(&self) -> &[EntityId] {
-        &self.agent_ids
+        self.world
+            .resource::<simulation::AgentRoster>()
+            .map_or(&[], |r| r.0.as_slice())
     }
     pub fn npcs(&self) -> impl Iterator<Item = AgentView<'_>> {
+        let ids = self.agent_ids();
         let mut activity = self.world.column_reader::<AgentActivity>();
         let mut movers = self.world.column_reader::<MoverComponent>();
         let mut poses = self.world.column_reader::<UafInstance>();
-        self.agent_ids
-            .iter()
-            .enumerate()
-            .filter_map(move |(slot, &id)| {
-                (activity(id)?.slot == slot).then_some(())?;
-                Some(AgentView {
-                    entity: id,
-                    mover: movers(id)?,
-                    uaf: poses(id)?,
-                })
+        ids.iter().enumerate().filter_map(move |(slot, &id)| {
+            (activity(id)?.slot == slot).then_some(())?;
+            Some(AgentView {
+                entity: id,
+                mover: movers(id)?,
+                uaf: poses(id)?,
             })
+        })
     }
     pub fn pose_publication(&self) -> PosePublicationStats {
         self.animation.publication.stats
@@ -425,7 +423,7 @@ impl EngineRuntime {
     }
     pub fn agent(&self, id: EntityId) -> Option<AgentView<'_>> {
         let slot = self.world.component::<AgentActivity>(id)?.slot;
-        (self.agent_ids.get(slot) == Some(&id)).then_some(())?;
+        (self.agent_ids().get(slot) == Some(&id)).then_some(())?;
         Some(AgentView {
             entity: id,
             mover: self.world.component(id)?,

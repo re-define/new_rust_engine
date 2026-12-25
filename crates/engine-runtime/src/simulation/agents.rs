@@ -81,6 +81,19 @@ impl AgentSets {
     pub fn refresh(
         &mut self,
         w: &mut World,
+        origin: DVec3,
+        sim_cfg: &SimulationActivationConfig,
+    ) {
+        let mut roster = w
+            .remove_resource::<AgentRoster>()
+            .unwrap_or_default();
+        self.refresh_with_roster(w, &mut roster.0, origin, sim_cfg);
+        w.insert_resource(roster);
+    }
+
+    fn refresh_with_roster(
+        &mut self,
+        w: &mut World,
         npcs: &mut Vec<EntityId>,
         origin: DVec3,
         sim_cfg: &SimulationActivationConfig,
@@ -325,7 +338,19 @@ impl AgentSets {
         };
         self.tick = w.change_tick();
     }
-    pub fn tick_background(&mut self, w: &mut World, npcs: &[EntityId], elapsed_s: f32, dt: f32) {
+    pub fn tick_background(&mut self, w: &mut World, elapsed_s: f32, dt: f32) {
+        let roster = w.remove_resource::<AgentRoster>().unwrap_or_default();
+        self.tick_background_with_roster(w, &roster.0, elapsed_s, dt);
+        w.insert_resource(roster);
+    }
+
+    fn tick_background_with_roster(
+        &mut self,
+        w: &mut World,
+        npcs: &[EntityId],
+        elapsed_s: f32,
+        dt: f32,
+    ) {
         // Full-rate AI without locomotion may update internal decisions but
         // cannot integrate transforms or enqueue physics actions.
         if dt > 0. {

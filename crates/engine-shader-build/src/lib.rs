@@ -270,6 +270,7 @@ fn write_engine_layout(out_dir: &Path) {
         ),
         ("MATERIAL_BIN_COUNT", layout::MATERIAL_BIN_COUNT as u32),
         ("GEOM_ROOT_BANK_PAGES", layout::GEOM_ROOT_BANK_PAGES),
+        ("GEOM_STREAM_BANK_PAGES", layout::GEOM_STREAM_BANK_PAGES),
         ("GEOM_MAX_STREAM_PAGES", layout::GEOM_MAX_STREAM_PAGES),
         ("DAG_CELL_WIDTH", layout::DAG_CELL_WIDTH),
         ("DAG_ROW_GROUPS", layout::DAG_ROW_GROUPS),

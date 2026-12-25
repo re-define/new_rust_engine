@@ -4,7 +4,7 @@ use super::*;
 use RdgBufferUsage::{
     ComputeStorageRead as Read, ComputeStorageReadWrite as Update, ComputeStorageWrite as Write,
 };
-use engine_render_core::gpu_scene::BvhPass;
+use engine_render_core::{buf, gpu_scene::BvhPass};
 
 // Pack the clipmap in the low three bits. Each batch owns VSM_LEVELS
 // entries per instance in the near list and one in the far list.
@@ -100,7 +100,22 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmConte
     let vsm = &ctx.vsm;
     let pipes = &ctx.pipes;
     let fb = env.frame_buffers();
-    let levels = BvhPass::Shadow.levels(fb, scene.max_scene_bvh_depth)?;
+    let bvh_a = env.transient_buffer_typed(
+        rdg,
+        buf::VSM_BVH_NODES_A,
+        GpuSceneCache::MAX_BVH_QUEUE as u64,
+    )?;
+    let bvh_b = env.transient_buffer_typed(
+        rdg,
+        buf::VSM_BVH_NODES_B,
+        GpuSceneCache::MAX_BVH_QUEUE as u64,
+    )?;
+    let candidates = env.transient_buffer_typed(
+        rdg,
+        buf::VSM_CLUSTER_CANDIDATES,
+        GpuSceneCache::MAX_CLUSTERS as u64,
+    )?;
+    let levels = BvhPass::Shadow.levels([bvh_a, bvh_b], None, scene.max_scene_bvh_depth)?;
     let args = rdg.track_buffer(fb.cluster_args_buf.handle);
     let common = [
         (rdg.track_buffer(scene.instances_gpu_buf.handle), Read),
@@ -118,8 +133,8 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmConte
         wanted_bda: vsm.wanted_buf.device_address,
         args_bda: fb.cluster_args_buf.device_address,
         input_bda: fb.dag_indices_buf.device_address,
-        output_bda: fb.bvh_nodes_a_buf.device_address,
-        ranges_bda: fb.cluster_candidates_buf.device_address,
+        output_bda: bvh_a.address,
+        ranges_bda: candidates.address,
         instance_count: scene.active_dag_instance_count,
         max_nodes: GpuSceneCache::MAX_BVH_QUEUE as u32,
         max_ranges: GpuSceneCache::MAX_CLUSTERS as u32,
@@ -131,7 +146,7 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmConte
     seed.extend([
         (rdg.track_buffer(vsm.wanted_buf.handle), Read),
         (rdg.track_buffer(fb.dag_indices_buf.handle), Read),
-        (rdg.track_buffer(fb.bvh_nodes_a_buf.handle), Write),
+        (bvh_a.id, Write),
     ]);
     rdg.add_system(
         "ShadowInstanceSeed",
@@ -142,15 +157,15 @@ pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmConte
         false,
     );
     for level in levels {
-        pc.input_bda = level.input.device_address;
-        pc.output_bda = level.output.map_or(0, |out| out.device_address);
+        pc.input_bda = level.input.address;
+        pc.output_bda = level.output.map_or(0, |out| out.address);
         pc.in_word = level.in_word;
         pc.out_word = level.out_word;
         let mut access = common.to_vec();
-        access.push((rdg.track_buffer(level.input.handle), Read));
-        access.push((rdg.track_buffer(fb.cluster_candidates_buf.handle), Update));
+        access.push((level.input.id, Read));
+        access.push((candidates.id, Update));
         if let Some(output) = level.output {
-            access.push((rdg.track_buffer(output.handle), Write));
+            access.push((output.id, Write));
         }
         rdg.add_system(
             level.name,
@@ -197,7 +212,7 @@ pub(super) fn resolve(
     env: &RenderContext,
     rdg: &mut GpuSystemGraph,
     ctx: &VsmContext,
-) {
+) -> Result<()> {
     let scene = env.gpu_scene;
     let vsm = &ctx.vsm;
     let pipes = &ctx.pipes;
@@ -207,24 +222,43 @@ pub(super) fn resolve(
     let stats = rdg.track_buffer(fb.feedback_buf.handle);
     let retry = matches!(stage, Vsm::Retry | Vsm::CheckRetry);
     let check = matches!(stage, Vsm::Check | Vsm::CheckRetry);
+    let near_clusters = env.transient_buffer_typed(
+        rdg,
+        buf::VSM_NEAR_TRIANGLES,
+        GpuSceneCache::MAX_SHADOW_CLUSTERS as u64,
+    )?;
+    let far_clusters = env.transient_buffer_typed(
+        rdg,
+        buf::VSM_FAR_TRIANGLES,
+        GpuSceneCache::MAX_SHADOW_CLUSTERS as u64,
+    )?;
     // Queue validation and direct root retries need the number of instances.
     // Only the indirect full cut indexes the compact candidate ranges.
-    let (work, work_count): (&GpuBuffer, u32) = if retry || check {
-        (&fb.dag_indices_buf, scene.active_dag_instance_count)
-    } else {
+    let (work_id, work_bda, work_count) = if retry || check {
         (
-            &*fb.cluster_candidates_buf,
+            rdg.track_buffer(fb.dag_indices_buf.handle),
+            fb.dag_indices_buf.device_address,
+            scene.active_dag_instance_count,
+        )
+    } else {
+        let candidates = env.transient_buffer_typed(
+            rdg,
+            buf::VSM_CLUSTER_CANDIDATES,
+            GpuSceneCache::MAX_CLUSTERS as u64,
+        )?;
+        (
+            candidates.id,
+            candidates.address,
             GpuSceneCache::MAX_CLUSTERS as u32,
         )
     };
     let limit = env.config.page_budgets.shadow_job_limit;
-    let [near_clusters, far_clusters] = fb.shadow_triangle_queues();
     let cull = ShadowCullPush {
         camera_bda: fb.camera_buf.device_address,
         instances_bda: scene.instances_gpu_buf.device_address,
         skin_mats_bda: fb.skins_gpu_buf.device_address,
-        shadow_near_buf_bda: near_clusters.device_address,
-        shadow_far_buf_bda: far_clusters.device_address,
+        shadow_near_buf_bda: near_clusters.address,
+        shadow_far_buf_bda: far_clusters.address,
         shadow_near_bricks_bda: vsm.shadow_near_bricks_buf.device_address,
         shadow_far_bricks_bda: vsm.shadow_far_bricks_buf.device_address,
         cluster_args_bda: fb.cluster_args_buf.device_address,
@@ -237,7 +271,7 @@ pub(super) fn resolve(
         tags_bda: vsm.tags_buf.device_address,
         stats_bda: fb.feedback_buf.device_address,
         wanted_bda: vsm.wanted_buf.device_address,
-        work_bda: work.device_address,
+        work_bda,
     };
     let mut buffers = vec![(args, Update), (stats, Update)];
     if check {
@@ -255,18 +289,18 @@ pub(super) fn resolve(
             GpuCommand::compute(pipes.vsm_check, &cull, [1, 1, 1]),
             false,
         );
-        return;
+        return Ok(());
     }
     let list_access = if retry { Update } else { Write };
     buffers.extend([
         (rdg.track_buffer(scene.instances_gpu_buf.handle), Read),
-        (rdg.track_buffer(work.handle), Read),
+        (work_id, Read),
         (rdg.track_buffer(vsm.wanted_buf.handle), Read),
         (rdg.track_buffer(fb.skins_gpu_buf.handle), Read),
         (rdg.track_buffer(scene.material_table_buf.handle), Read),
         (mapping, Read),
-        (rdg.track_buffer(near_clusters.handle), list_access),
-        (rdg.track_buffer(far_clusters.handle), list_access),
+        (near_clusters.id, list_access),
+        (far_clusters.id, list_access),
         (
             rdg.track_buffer(vsm.shadow_near_bricks_buf.handle),
             list_access,
@@ -303,4 +337,5 @@ pub(super) fn resolve(
         .command(pipeline, &cull, false),
         false,
     );
+    Ok(())
 }

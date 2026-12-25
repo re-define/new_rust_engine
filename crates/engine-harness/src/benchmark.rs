@@ -1,46 +1,71 @@
+//! Headless live GPU/CPU benchmark driver, telemetry accumulators, and summary printer.
+
 mod report;
 mod stats;
 
-use crate::gpu_report;
-use crate::packages::StudioScene;
-use crate::{
-    camera::{jitter, make_camera},
-    packages,
-};
+use crate::camera::{jitter, make_camera, prime_view, scene_view};
+use crate::{gpu_report, memory_report, stream_report};
 use anyhow::Result;
-use engine_runtime::FrameInput;
+use engine_render_core::GeometryTuning;
+use engine_runtime::{
+    EngineRuntime, FrameInput, GpuProfileMode, Trace,
+    scene::{SceneClock, ScenePackage},
+};
 use report::SummaryParams;
 use stats::{CpuSimAccum, RenderAccum};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-pub(crate) const WARMUP_FRAMES: u64 = 10;
+pub const WARMUP_FRAMES: u64 = 10;
+
+pub struct BenchmarkOptions {
+    pub profile: Option<PathBuf>,
+    pub profile_mode: GpuProfileMode,
+    pub shadow_limit: u32,
+    pub geometry: GeometryTuning,
+    pub memory_report: Option<PathBuf>,
+    pub gpu_budget_bytes: u64,
+}
+
+impl Default for BenchmarkOptions {
+    fn default() -> Self {
+        Self {
+            profile: None,
+            profile_mode: GpuProfileMode::Isolated,
+            shadow_limit: u32::MAX,
+            geometry: GeometryTuning::default(),
+            memory_report: None,
+            gpu_budget_bytes: 0,
+        }
+    }
+}
 
 /// Measure pure live Vulkan GPU/CPU rendering throughput (no RGBA8 GPU->CPU readback or video encode).
-pub(super) fn run_benchmark(
-    scene: StudioScene,
-    assets_root: &Path,
-    run: packages::StudioRun,
+#[allow(clippy::too_many_arguments)]
+pub fn run_benchmark(
+    engine: &mut EngineRuntime,
+    clock: &mut SceneClock,
+    scene: &ScenePackage<SceneClock>,
+    size: [u32; 2],
+    trace: &Trace,
+    boot_s: f32,
     frames: u32,
-    options: crate::cli::BenchmarkOptions,
-    stream_report: Option<&Path>,
+    options: BenchmarkOptions,
+    stream_report_path: Option<&Path>,
 ) -> Result<()> {
-    let [width, height] = run.size;
-    let t_boot = Instant::now();
-    println!("=== NewRustEngine Live Benchmark ({}) ===", scene.label());
-    let (mut engine, mut clock) = packages::load_offscreen(&scene, assets_root, &run)?;
+    let [width, height] = size;
     engine.render_config.page_budgets.shadow_job_limit = options.shadow_limit;
     engine.render_config.gpu_memory_budget_bytes = options.gpu_budget_bytes;
     let geometry = options.geometry;
     engine.render_config.geometry = geometry;
     println!("NDAG settings {geometry:?}");
     engine.use_scene_camera = true;
-    let start = packages::scene_view(&scene, &engine, 0.);
+    let start = scene_view(scene, engine, 0.);
     {
-        let _scope = run.trace.startup().span("Startup", "PrimeView");
-        crate::camera::prime_view(&mut engine.world, scene.camera(), start, run.size)?;
+        let _scope = trace.startup().span("Startup", "PrimeView");
+        prime_view(&mut engine.world, scene.camera(), start, size)?;
     }
-    report::print_header(&engine, run.size, t_boot.elapsed().as_secs_f32());
+    report::print_header(engine, size, boot_s);
 
     let t_warm = Instant::now();
     let input = FrameInput::BENCHMARK;
@@ -83,15 +108,15 @@ pub(super) fn run_benchmark(
     let mut memory = options
         .memory_report
         .as_deref()
-        .map(|path| crate::memory_report::Report::start(path, first_frame))
+        .map(|path| memory_report::Report::start(path, first_frame))
         .transpose()?;
-    let mut streaming = stream_report
-        .map(|path| crate::stream_report::Report::start(path, &engine.world))
+    let mut streaming = stream_report_path
+        .map(|path| stream_report::Report::start(path, &engine.world))
         .transpose()?;
 
     let t0 = Instant::now();
     let mut render = RenderAccum::default();
-    let mut cpu = CpuSimAccum::new(&engine, frames);
+    let mut cpu = CpuSimAccum::new(engine, frames);
     for f in 0..frames {
         let progress = f as f32 / frames.max(1) as f32;
         let cel = clock.publish_daylight(
@@ -100,7 +125,7 @@ pub(super) fn run_benchmark(
             engine.day_cycle_enabled,
             input,
         );
-        let (eye, target) = crate::packages::scene_view(&scene, &engine, progress);
+        let (eye, target) = scene_view(scene, engine, progress);
         let offset = jitter(f, width, height);
         let cam = make_camera(
             scene.camera(),
@@ -114,7 +139,7 @@ pub(super) fn run_benchmark(
         let lens = streaming.as_ref().map(|_| cam.clone());
         let out = engine.step_frame(cam, input, false, None, cel.phase)?;
         if let (Some(report), Some(cam)) = (&mut streaming, lens) {
-            let view = crate::stream_report::View::rendered(&cam, out.rendered_view);
+            let view = stream_report::View::rendered(&cam, out.rendered_view);
             report.record(out.time.frame_id, &engine.world, view, None)?;
         }
         if f > 0 {
@@ -129,7 +154,7 @@ pub(super) fn run_benchmark(
         if let Some(report) = &mut gpu_profile {
             report.collect()?;
         }
-        cpu.record_frame(&engine, &out);
+        cpu.record_frame(engine, &out);
     }
     // Wait for all in-flight pipelined frames to complete on GPU before stopping the benchmark clock!
     engine.flush_gpu()?;
@@ -191,12 +216,12 @@ pub(super) fn run_benchmark(
         );
     }
     report::print_summary(
-        &engine,
+        engine,
         last,
         &render,
         &mut cpu,
         SummaryParams {
-            size: run.size,
+            size,
             frames,
             warmup_s,
             wall_s,

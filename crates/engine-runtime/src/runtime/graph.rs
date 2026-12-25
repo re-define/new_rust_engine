@@ -58,56 +58,7 @@ impl Node {
     }
 }
 
-/// Admission control applies only inside an already independent wave.
-/// The minimum parallel span is the longest task or total work per worker,
-/// whichever is larger. Measure the remaining cost of dispatch and imbalance.
-#[derive(Clone, Copy, Default)]
-struct WaveCost {
-    samples: u64,
-    saving_ms: f32,
-    overhead_ms: f32,
-    workers: bool,
-}
-impl WaveCost {
-    fn dispatch(&self, slots: usize) -> bool {
-        if slots < 2 {
-            return false;
-        }
-        // Measure startup and periodically re-sample after going inline.
-        if self.samples < 3 || self.samples.is_multiple_of(64) {
-            return true;
-        }
-        let margin = if self.workers { 0.8 } else { 1.2 };
-        self.saving_ms > self.overhead_ms * margin
-    }
-    fn observe(
-        &mut self,
-        slots: usize,
-        workers: bool,
-        wall_ms: f32,
-        times: impl Iterator<Item = f32>,
-    ) {
-        let (total, longest) = times.fold((0., 0f32), |(sum, m), t| (sum + t, m.max(t)));
-        let span = longest.max(total / slots.max(1) as f32);
-        let gain = (total - span).max(0.);
-        self.saving_ms = if self.samples == 0 {
-            gain
-        } else {
-            0.75 * self.saving_ms + 0.25 * gain
-        };
-        if workers {
-            let overhead = (wall_ms - span).max(0.);
-            // Recover quickly from initial worker wakeup or a scheduling spike.
-            self.overhead_ms = if self.samples == 0 || overhead < self.overhead_ms {
-                overhead
-            } else {
-                0.75 * self.overhead_ms + 0.25 * overhead
-            };
-        }
-        self.samples += 1;
-        self.workers = workers;
-    }
-}
+use engine_world::WaveCost;
 
 pub struct WorldSystemGraph {
     graph: SystemGraph<Node>,

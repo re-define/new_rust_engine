@@ -174,8 +174,7 @@ impl Audit {
     }
 }
 
-#[cfg(test)]
-pub(super) fn oscillation(frames: &[Vec<u8>], pixel: usize) -> (f32, f32) {
+pub fn oscillation(frames: &[Vec<u8>], pixel: usize) -> (f32, f32) {
     let mut t = Track::default();
     for (i, fr) in frames.iter().enumerate() {
         t.add(i as u32, Sample::new(&fr[4 * pixel..], 0));

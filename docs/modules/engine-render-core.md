@@ -48,8 +48,9 @@ crates/engine-render-core/
 ## 3. 核心 GPU ABI 与架构契约
 
 - **25 个跨 Rust $\leftrightarrow$ Slang 单源编译期校验结构体**（完整字段偏移见 [../data-structures-and-abi.md](../data-structures-and-abi.md)）：
-  - `GpuCamera` (**880 B**, 外包 `CameraPacket` **1008 B**)、`GpuDrawInstance` (**112 B**)、`GpuInstancePatch` (**128 B**)、`GpuMaterial` (**240 B**)、`GpuMeshTableEntry` (**40 B**)、`GpuPrevModel` (**48 B**)、`GpuLight` (**64 B**, 64B 缓存行对齐)、`GpuAssemblyPart` (**80 B**)、`GpuVisFrameDesc` (**200 B**, 25 个根 BDA 指针)、`GpuVsmFrame` (**192 B**)、`GpuAtmosphereParams` (**96 B** `AtmosphereFrame`)、`GpuStylizedParams` (**112 B**)、`GpuRvtStamp` (**64 B**)、`GpuRvtVolume` (**96 B**) / `GpuRvtVolumeTable` (**400 B**)。
+  - `GpuCamera` (**880 B**, 外包 `CameraPacket` **1072 B**，尾挂 `root_addresses: [u64; 16]` 与 `stream_addresses: [u64; 8]` 分 Bank 指针表)、`GpuDrawInstance` (**112 B**)、`GpuInstancePatch` (**128 B**)、`GpuMaterial` (**240 B**)、`GpuMeshTableEntry` (**40 B**)、`GpuPrevModel` (**48 B**)、`GpuLight` (**64 B**, 64B 缓存行对齐)、`GpuAssemblyPart` (**80 B**)、`GpuVisFrameDesc` (**200 B**, 25 个根 BDA 指针)、`GpuVsmFrame` (**192 B**)、`GpuAtmosphereParams` (**96 B** `AtmosphereFrame`)、`GpuStylizedParams` (**112 B**)、`GpuRvtStamp` (**64 B**)、`GpuRvtVolume` (**96 B**) / `GpuRvtVolumeTable` (**400 B**)。
   - 间接调度核心表 `cluster_args` (**1296 B** = `324 × u32`)、遥测回读包 `GpuFeedbackPacket` (**568 B** = `142 × u32`)、流式开放寻址原子请求哈希表 `FEEDBACK_BYTES` (**32,776 B** = `1 + 4096` 个 8B 桶)。
+  - **按需显存与瞬态队列架构（P1-1）**：12 条可见性中间队列与 5 条 VSM 阴影队列通过 `buf::*` 类型键由 `TransientBufferPool` 帧内别名装箱；`.ndag` 流式页池改为 `8 × 32 MiB` 按需增长 Bank（启动 0 分配）；`brick_vis/soft_pass1/2_buf` 启动挂载 64 B 共享哑缓冲，仅当场景存在体素资产（`has_voxel_bricks()`）时惰性分配；`DirtyPatches` 与 `SkinsBank` 从 `512 KiB` 起按 $2\times$ 动态扩容；`FrameRenderTargets::compute_buffers` 升级为 `CachedComputeBuffer`，支持尺寸/用途变化自动重分配与 32 帧未访问 LRU 自动 GC（实测 `meadow` 总 live VRAM 从 `1726.92 MiB` 直降至 **`1011.74 MiB`**）。
 - **`RenderSystem` 去中心化三阶段生命周期**：
   1. `request_resources(&self, &mut RenderRequests)`：在 TLAS 与共享服务准备前通过开放 `TypeId` 集合声明跨特性需求（零特性间直接导入）；
   2. `is_enabled(&self, &RenderContext) -> bool`：判定当帧是否激活；

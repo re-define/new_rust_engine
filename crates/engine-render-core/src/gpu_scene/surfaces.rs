@@ -20,6 +20,7 @@ struct Entry {
     cutout: bool,
     interpreted: bool,
     transmissive: bool,
+    tessellated: bool,
     textures: [TextureKey; 8],
     touched: u64,
     assemblies: u32,
@@ -117,6 +118,7 @@ impl SurfacePool {
                 cutout: false,
                 interpreted: false,
                 transmissive: false,
+                tessellated: false,
                 touched: self.epoch,
                 textures: EMPTY,
                 assemblies: 0,
@@ -171,6 +173,13 @@ impl SurfacePool {
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.assemblies -= 1;
         }
+    }
+
+    pub(crate) fn has_tessellation(&self) -> bool {
+        self.entries.values().any(|entry| {
+            entry.tessellated
+                && (entry.assemblies != 0 || self.effective_touched(entry) == self.epoch)
+        })
     }
 }
 impl GpuSceneCache {
@@ -343,6 +352,10 @@ impl GpuSceneCache {
         entry.transmissive = m.shading == engine_assets::ShadingModel::PBR
             && m.layers.transmission > 0.
             && m.layers.subsurface == 0.;
+        entry.tessellated = (encoded.extra_slots[3]
+            & (engine_assets::MaterialFlags::TESSELLATE_DISPLACE.0
+                | engine_assets::MaterialFlags::TESSELLATE_PN.0))
+            != 0;
         self.pending_mat_uploads.insert(slot, encoded);
         Ok(())
     }

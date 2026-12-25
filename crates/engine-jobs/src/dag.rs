@@ -133,7 +133,7 @@ impl PendingJob {
         if self.pending_deps.fetch_sub(1, Ordering::AcqRel) == 1
             && let Some(job) = self.job.lock().take()
         {
-            self.shared.enqueue_global(job);
+            self.shared.enqueue_local_or_global(job);
         }
     }
 }
@@ -224,7 +224,7 @@ impl WorkerPool {
         };
 
         if prerequisites.is_empty() {
-            self.shared.enqueue_global(job);
+            self.shared.enqueue_local_or_global(job);
         } else {
             // Start with `1 + prerequisites.len()` so registration finishes before dispatch can race.
             let pending = Arc::new(PendingJob {
@@ -444,7 +444,7 @@ impl<'scope, 'env> ScopedJobGraph<'scope, 'env> {
                         }
                     }
                     if !unlocked.is_empty() {
-                        shared_c.enqueue_batch(unlocked);
+                        shared_c.enqueue_batch_local_or_global(unlocked);
                     }
                     dag_c.latch.complete_one();
                 }),

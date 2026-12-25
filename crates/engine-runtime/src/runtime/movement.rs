@@ -158,15 +158,10 @@ impl EngineRuntime {
         // `PhysicsActivityEvent` through its own non-destructive `MessageCursor`.
         self.bodies
             .refresh_activity(&mut self.world, frame.ctx.simulation_origin, &sim.physics);
-        self.agents.refresh(
-            &mut self.world,
-            &mut self.agent_ids,
-            frame.ctx.simulation_origin,
-            &sim,
-        );
+        self.agents
+            .refresh(&mut self.world, frame.ctx.simulation_origin, &sim);
         self.agents.tick_background(
             &mut self.world,
-            &self.agent_ids,
             frame.ctx.time.game_end_s as f32,
             frame.ctx.dt(),
         );
@@ -194,6 +189,10 @@ impl EngineRuntime {
         anim.movement.clear();
         anim.selection.clear();
         {
+            let roster = self
+                .world
+                .resource::<simulation::AgentRoster>()
+                .map_or(&[][..], |r| r.0.as_slice());
             let mut activity = self.world.column_reader::<AgentActivity>();
             let mut movers = self.world.column_reader::<MoverComponent>();
             let mut skeletons = self
@@ -201,7 +200,7 @@ impl EngineRuntime {
                 .column_reader::<engine_world::SkeletonComponent>();
             let mut poses = self.world.column_reader::<UafInstance>();
             for &npc_idx in &self.agents.work {
-                let id = self.agent_ids[npc_idx];
+                let id = roster[npc_idx];
                 let Some(activity) = activity(id) else {
                     continue;
                 };
@@ -330,6 +329,10 @@ impl EngineRuntime {
         };
         // Release mutable column borrows before applying transforms in scene order.
         drop(jobs);
+        let roster = self
+            .world
+            .remove_resource::<simulation::AgentRoster>()
+            .unwrap_or_default();
         for MovementResult {
             npc_idx,
             skeleton,
@@ -345,7 +348,7 @@ impl EngineRuntime {
             fixed_targets,
         } in anim.movement.drain(..)
         {
-            let id = self.agent_ids[npc_idx];
+            let id = roster.0[npc_idx];
             let Some(mover) = self.world.component::<MoverComponent>(id) else {
                 continue;
             };
@@ -524,6 +527,7 @@ impl EngineRuntime {
                 }
             }
         }
+        self.world.insert_resource(roster);
 
         frame.active = active_npc_count;
         Ok(())

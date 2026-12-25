@@ -1,12 +1,13 @@
 //! Game-side scene queries. The only shared data with a running solver are immutable shapes.
-//! Static and dynamic/kinematic proxies live in separate `Qbvh` trees so moving bodies never
-//! trigger refits or rebalances across static world geometry.
-use crate::geometry::{local_pose, local_to_world, next_origin, substep_pose};
+//! Static and dynamic/kinematic proxies live in separate `Qbvh` trees with independent floating
+//! origins so moving bodies and 128 m boundary crossings never trigger refits or rebalances across
+//! static world geometry.
+use crate::geometry::{local_pose, local_to_world, na_to_quat, next_origin, substep_pose};
 use crate::{
     BodyKind, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsSceneQuery, PhysicsShape,
     QueryFilter, SweepHit,
 };
-use engine_core::EntityId;
+use engine_core::{EntityId, time::FIXED_DT};
 use glam::{DVec3, Quat, Vec3};
 use rapier3d::parry::{
     bounding_volume::BoundingVolume,
@@ -25,6 +26,13 @@ use rapier3d::parry::{
 use rapier3d::prelude::*;
 use std::collections::HashMap;
 
+/// Static QBVH floating-origin slack (4 km -> f32 precision < 0.25 mm) so routine 128 m/256 m
+/// dynamic origin rebases never dirty or rebalance the static world QBVH.
+const STATIC_ORIGIN_REBASE_THRESHOLD_M: f64 = 4096.0;
+/// Thresholds above which a dynamic body generates velocity-extrapolated substep query poses.
+const DYNAMIC_EXTRAP_LIN_STEP_M: f32 = 0.02;
+const DYNAMIC_EXTRAP_ANG_STEP_RAD: f32 = 0.01;
+
 struct Proxy {
     id: EntityId,
     kind: BodyKind,
@@ -33,9 +41,19 @@ struct Proxy {
     filter: u32,
     surface: Option<Vec3>,
     shape: PhysicsShape,
+    /// Authoritative world position (completed solver pose for `Dynamic`, target for `Kinematic`/`Static`).
     position: DVec3,
+    /// Authoritative world rotation (completed solver pose for `Dynamic`, target for `Kinematic`/`Static`).
+    rotation: Quat,
+    /// Current final local pose in its partition's floating origin (`static_origin` or `origin`).
     pose: Isometry<f32>,
-    // Intermediate kinematic poses only. The final pose is always in `pose`.
+    /// Pose at the start of the current frame (before `Kinematic` target motion or `Dynamic`
+    /// velocity extrapolation) for exact per-substep `support_delta` calculation.
+    prev_pose: Isometry<f32>,
+    /// Latest linear/angular velocities for `Dynamic` bodies (used for predictive substep queries).
+    linvel: Vec3,
+    angvel: Vec3,
+    // Intermediate substep poses (`0..intermediate_steps`). The final substep pose is always in `pose`.
     samples: Option<usize>,
 }
 
@@ -49,6 +67,31 @@ impl Proxy {
         }
         bounds
     }
+
+    #[inline]
+    fn needs_dynamic_extrapolation(&self, dt: f32) -> bool {
+        self.kind == BodyKind::Dynamic
+            && (self.linvel.length() * dt > DYNAMIC_EXTRAP_LIN_STEP_M
+                || self.angvel.length() * dt > DYNAMIC_EXTRAP_ANG_STEP_RAD)
+    }
+}
+
+fn extrapolate_pose(
+    origin: DVec3,
+    base_pos: DVec3,
+    base_rot: Quat,
+    linvel: Vec3,
+    angvel: Vec3,
+    dt: f32,
+) -> Isometry<f32> {
+    let pos = base_pos + linvel.as_dvec3() * f64::from(dt);
+    let ang_speed = angvel.length();
+    let rot = if ang_speed > 1e-5 {
+        (Quat::from_axis_angle(angvel / ang_speed, ang_speed * dt) * base_rot).normalize()
+    } else {
+        base_rot
+    };
+    local_pose(origin, pos, rot)
 }
 
 #[derive(Default)]
@@ -59,6 +102,7 @@ struct ProxyPartition {
     dirty: bool,
     rebalance_needed: bool,
     edits_since_rebalance: u32,
+    rebalance_count: u64,
 }
 
 impl ProxyPartition {
@@ -87,15 +131,18 @@ impl ProxyPartition {
             self.tree.rebalance(0.01, &mut self.workspace);
             self.rebalance_needed = false;
             self.edits_since_rebalance = 0;
+            self.rebalance_count += 1;
         }
         self.dirty = false;
     }
 
-    fn rebase(&mut self, origin: DVec3) {
+    fn rebase(&mut self, old_origin: DVec3, new_origin: DVec3) {
+        let shift = (old_origin - new_origin).as_vec3();
+        let shift_v = vector![shift.x, shift.y, shift.z];
         for i in 0..self.proxies.len() {
             let p = &mut self.proxies[i];
-            let d = (p.position - origin).as_vec3();
-            p.pose.translation = Translation::new(d.x, d.y, d.z);
+            p.pose.translation.vector += shift_v;
+            p.prev_pose.translation.vector += shift_v;
             self.mark(i as u32);
         }
     }
@@ -124,11 +171,13 @@ struct ProxySlot {
 #[derive(Default)]
 pub struct QueryWorld {
     origin: DVec3,
+    static_origin: DVec3,
     statics: ProxyPartition,
     dynamics: ProxyPartition,
     by_entity: HashMap<EntityId, ProxySlot>,
     samples: Vec<Isometry<f32>>,
     sampled: Vec<u32>,
+    frame_steps: u32,
     intermediate_steps: usize,
 }
 
@@ -148,6 +197,9 @@ impl QueryWorld {
     }
     pub fn origin(&self) -> DVec3 {
         self.origin
+    }
+    pub fn static_origin(&self) -> DVec3 {
+        self.static_origin
     }
 
     fn proxy(&self, loc: ProxySlot) -> &Proxy {
@@ -193,6 +245,52 @@ impl QueryWorld {
         }
     }
 
+    fn apply_dynamic_extrapolation_for(&mut self, slot: u32) {
+        let steps = self.frame_steps;
+        let origin = self.origin;
+        let p = &mut self.dynamics.proxies[slot as usize];
+        if p.kind != BodyKind::Dynamic {
+            return;
+        }
+        let base_pose = local_pose(origin, p.position, p.rotation);
+        p.prev_pose = base_pose;
+        if steps == 0 || !p.needs_dynamic_extrapolation(FIXED_DT) {
+            if p.pose != base_pose || p.samples.is_some() {
+                p.pose = base_pose;
+                p.samples = None;
+                self.dynamics.mark(slot);
+            }
+            return;
+        }
+        let final_pose = extrapolate_pose(
+            origin,
+            p.position,
+            p.rotation,
+            p.linvel,
+            p.angvel,
+            FIXED_DT * steps as f32,
+        );
+        if self.intermediate_steps > 0 {
+            let start = self.samples.len();
+            self.samples.extend((1..steps).map(|k| {
+                extrapolate_pose(
+                    origin,
+                    p.position,
+                    p.rotation,
+                    p.linvel,
+                    p.angvel,
+                    FIXED_DT * k as f32,
+                )
+            }));
+            p.samples = Some(start);
+            self.sampled.push(slot);
+        } else {
+            p.samples = None;
+        }
+        p.pose = final_pose;
+        self.dynamics.mark(slot);
+    }
+
     /// Apply streaming, scene edits, and already known platform trajectories before movement.
     /// Works on the very first frame and on frames without a fixed step.
     pub fn sync_inputs(&mut self, input: &PhysicsInputBuffer, steps: u32) {
@@ -204,16 +302,30 @@ impl QueryWorld {
             }
         }
         self.samples.clear();
+        self.frame_steps = steps;
         self.intermediate_steps = steps.saturating_sub(1) as usize;
+        // Reset start-of-frame poses so stationary platforms report zero `support_delta`.
+        for p in &mut self.dynamics.proxies {
+            p.prev_pose = p.pose;
+        }
         for &id in &input.remove_bodies {
             self.remove(id);
         }
         if let Some(viewer) = input.viewer_origin {
-            let origin = next_origin(self.origin, viewer);
-            if origin != self.origin {
-                self.origin = origin;
-                self.statics.rebase(origin);
-                self.dynamics.rebase(origin);
+            let new_origin = next_origin(self.origin, viewer);
+            if new_origin != self.origin {
+                let old_origin = self.origin;
+                self.origin = new_origin;
+                self.dynamics.rebase(old_origin, new_origin);
+            }
+            if self.statics.proxies.is_empty() {
+                self.static_origin = self.origin;
+            } else if viewer.is_finite()
+                && (viewer - self.static_origin).length() > STATIC_ORIGIN_REBASE_THRESHOLD_M
+            {
+                let old_static = self.static_origin;
+                self.static_origin = self.origin;
+                self.statics.rebase(old_static, self.static_origin);
             }
         }
         for spawn in &input.spawn_bodies {
@@ -223,6 +335,12 @@ impl QueryWorld {
                 continue;
             };
             let is_static = spawn.kind == BodyKind::Static;
+            let part_origin = if is_static {
+                self.static_origin
+            } else {
+                self.origin
+            };
+            let pose = local_pose(part_origin, spawn.position, spawn.rotation);
             let partition = if is_static {
                 &mut self.statics
             } else {
@@ -239,7 +357,11 @@ impl QueryWorld {
                 surface: None,
                 shape: spawn.shape.clone(),
                 position: spawn.position,
-                pose: local_pose(self.origin, spawn.position, spawn.rotation),
+                rotation: spawn.rotation,
+                pose,
+                prev_pose: pose,
+                linvel: spawn.linear_velocity,
+                angvel: spawn.angular_velocity,
                 samples: None,
             });
             partition.mark_structural(slot);
@@ -259,6 +381,12 @@ impl QueryWorld {
         for &(id, impulse) in &input.trigger_zones {
             if let Some(&loc) = self.by_entity.get(&id) {
                 self.proxy_mut(loc).surface = Some(impulse);
+            }
+        }
+        // Build velocity-predicted substep samples for fast-moving dynamic rigid bodies.
+        for slot in 0..self.dynamics.proxies.len() as u32 {
+            if self.dynamics.proxies[slot as usize].kind == BodyKind::Dynamic {
+                self.apply_dynamic_extrapolation_for(slot);
             }
         }
         self.apply_edits(
@@ -296,22 +424,28 @@ impl QueryWorld {
             let Some(&loc) = self.by_entity.get(&id) else {
                 continue;
             };
-            let pose = local_pose(self.origin, position, rotation);
             if loc.is_static {
+                let pose = local_pose(self.static_origin, position, rotation);
                 let p = &mut self.statics.proxies[loc.slot as usize];
                 if p.pose == pose && p.position == position {
                     continue;
                 }
                 p.position = position;
+                p.rotation = rotation;
                 p.pose = pose;
+                p.prev_pose = pose;
                 self.statics.mark(loc.slot);
             } else {
+                let pose = local_pose(self.origin, position, rotation);
                 let p = &mut self.dynamics.proxies[loc.slot as usize];
                 if p.kind == BodyKind::Dynamic {
                     continue;
                 }
                 if p.pose == pose && p.position == position {
                     continue;
+                }
+                if sample {
+                    p.prev_pose = p.pose;
                 }
                 if sample && p.kind == BodyKind::Kinematic && self.intermediate_steps > 0 {
                     let count = self.intermediate_steps as u32 + 1;
@@ -323,16 +457,25 @@ impl QueryWorld {
                     p.samples = None;
                 }
                 p.position = position;
+                p.rotation = rotation;
                 p.pose = pose;
                 self.dynamics.mark(loc.slot);
             }
         }
         for &(id, position) in teleports {
             if let Some(&loc) = self.by_entity.get(&id) {
-                let d = (position - self.origin).as_vec3();
+                let part_origin = if loc.is_static {
+                    self.static_origin
+                } else {
+                    self.origin
+                };
+                let d = (position - part_origin).as_vec3();
                 let p = self.proxy_mut(loc);
                 p.position = position;
                 p.pose.translation = Translation::new(d.x, d.y, d.z);
+                p.prev_pose = p.pose;
+                p.linvel = Vec3::ZERO;
+                p.angvel = Vec3::ZERO;
                 p.samples = None;
                 self.mark(loc);
             }
@@ -340,26 +483,31 @@ impl QueryWorld {
         self.refit();
     }
 
-    /// Import the latest completed rigid bodies. Never overwrite authored static/kinematic poses
-    /// or interpolate the display pose into the gameplay world.
+    /// Import the latest completed rigid bodies and their velocities. Never overwrite authored
+    /// static/kinematic poses or interpolate the display pose into the gameplay world.
     pub fn sync_dynamics(&mut self, output: &PhysicsOutputBuffer) {
-        for &(id, position, rotation, _) in &output.dynamic_transforms {
+        for (idx, &(id, position, rotation, linvel)) in output.dynamic_transforms.iter().enumerate()
+        {
             let Some(&loc) = self.by_entity.get(&id) else {
                 continue;
             };
             if loc.is_static {
                 continue;
             }
+            let angvel = output
+                .angular_velocities
+                .get(idx)
+                .copied()
+                .unwrap_or(Vec3::ZERO);
             let p = &mut self.dynamics.proxies[loc.slot as usize];
             if p.kind != BodyKind::Dynamic {
                 continue;
             }
-            let pose = local_pose(self.origin, position, rotation);
-            if p.pose != pose || p.position != position {
-                p.position = position;
-                p.pose = pose;
-                self.dynamics.mark(loc.slot);
-            }
+            p.position = position;
+            p.rotation = rotation;
+            p.linvel = linvel;
+            p.angvel = angvel;
+            self.apply_dynamic_extrapolation_for(loc.slot);
         }
         self.dynamics.refit(&self.samples, self.intermediate_steps);
     }
@@ -379,10 +527,14 @@ impl QueryView<'_> {
         Self { step, ..self }
     }
 
-    fn partitions(&self) -> [(&ProxyPartition, &[Isometry<f32>]); 2] {
+    fn partitions(&self) -> [(&ProxyPartition, &[Isometry<f32>], DVec3); 2] {
         [
-            (&self.world.statics, &[][..]),
-            (&self.world.dynamics, &self.world.samples[..]),
+            (&self.world.statics, &[][..], self.world.static_origin),
+            (
+                &self.world.dynamics,
+                &self.world.samples[..],
+                self.world.origin,
+            ),
         ]
     }
 
@@ -390,11 +542,11 @@ impl QueryView<'_> {
         &self,
         resolved: ResolvedFilter,
         mut limit: f32,
-        mut query: impl FnMut(&PartitionParts<'_>, f32) -> Option<(u32, H)>,
+        mut query: impl FnMut(&PartitionParts<'_>, DVec3, f32) -> Option<(u32, H)>,
         toi: impl Fn(&H) -> f32,
-    ) -> Option<(EntityId, H)> {
-        let mut best: Option<(EntityId, H)> = None;
-        for (partition, samples) in self.partitions() {
+    ) -> Option<(EntityId, H, DVec3)> {
+        let mut best: Option<(EntityId, H, DVec3)> = None;
+        for (partition, samples, part_origin) in self.partitions() {
             if partition.proxies.is_empty() {
                 continue;
             }
@@ -403,11 +555,11 @@ impl QueryView<'_> {
                 samples,
                 filter: resolved,
             };
-            if let Some((slot, hit)) = query(&parts, limit) {
+            if let Some((slot, hit)) = query(&parts, part_origin, limit) {
                 let hit_toi = toi(&hit);
-                if best.as_ref().is_none_or(|(_, prev)| hit_toi < toi(prev)) {
+                if best.as_ref().is_none_or(|(_, prev, _)| hit_toi < toi(prev)) {
                     limit = hit_toi;
-                    best = Some((partition.proxies[slot as usize].id, hit));
+                    best = Some((partition.proxies[slot as usize].id, hit, part_origin));
                 }
             }
         }
@@ -519,6 +671,58 @@ impl PhysicsSceneQuery for QueryView<'_> {
         self.world.proxy(*self.world.by_entity.get(&id)?).surface
     }
 
+    fn support_delta_at(
+        &self,
+        entity: EntityId,
+        point: DVec3,
+        substep: Option<u32>,
+    ) -> Option<(DVec3, f32)> {
+        let &loc = self.world.by_entity.get(&entity)?;
+        if loc.is_static {
+            return None;
+        }
+        let p = &self.world.dynamics.proxies[loc.slot as usize];
+        let (before, after) = match (p.samples, substep.map(|s| s as usize).or(self.step)) {
+            (Some(start), Some(step)) => {
+                let prev = if step == 0 {
+                    p.prev_pose
+                } else {
+                    self.world.samples[start + step - 1]
+                };
+                let cur = if step < self.world.intermediate_steps {
+                    self.world.samples[start + step]
+                } else {
+                    p.pose
+                };
+                (prev, cur)
+            }
+            (Some(start), None) => (
+                self.world.samples[start + self.world.intermediate_steps - 1],
+                p.pose,
+            ),
+            (None, _) => (p.prev_pose, p.pose),
+        };
+        if before == after {
+            return Some((DVec3::ZERO, 0.0));
+        }
+        let local_d = (point - self.world.origin).as_vec3();
+        if !local_d.is_finite() {
+            return None;
+        }
+        let p_local = point![local_d.x, local_d.y, local_d.z];
+        let on_support = before.inverse_transform_point(&p_local);
+        let p_after = after.transform_point(&on_support);
+        let delta = DVec3::new(
+            f64::from(p_after.x - p_local.x),
+            f64::from(p_after.y - p_local.y),
+            f64::from(p_after.z - p_local.z),
+        );
+        let dq = na_to_quat(&after.rotation) * na_to_quat(&before.rotation).inverse();
+        let fwd = dq * Vec3::Z;
+        let yaw_delta = fwd.x.atan2(fwd.z);
+        Some((delta, yaw_delta))
+    }
+
     fn raycast(
         &self,
         origin: DVec3,
@@ -536,18 +740,21 @@ impl PhysicsSceneQuery for QueryView<'_> {
         max_dist: f32,
         filter: QueryFilter,
     ) -> Option<SweepHit> {
-        let o = (origin - self.world.origin).as_vec3();
-        if !o.is_finite() || !max_dist.is_finite() || max_dist < 0. {
+        if !origin.is_finite() || !max_dist.is_finite() || max_dist < 0. {
             return None;
         }
         let dir = direction.try_normalize()?;
-        let ray = Ray::new(point![o.x, o.y, o.z], vector![dir.x, dir.y, dir.z]);
         let resolved = self.resolve_filter(filter);
 
-        let (hit_id, h) = self.best_partition_hit(
+        let (hit_id, h, _) = self.best_partition_hit(
             resolved,
             max_dist,
-            |parts, limit| {
+            |parts, part_origin, limit| {
+                let o = (origin - part_origin).as_vec3();
+                if !o.is_finite() {
+                    return None;
+                }
+                let ray = Ray::new(point![o.x, o.y, o.z], vector![dir.x, dir.y, dir.z]);
                 let mut visitor =
                     RayCompositeShapeToiAndNormalBestFirstVisitor::new(parts, &ray, limit, true);
                 parts
@@ -584,19 +791,22 @@ impl PhysicsSceneQuery for QueryView<'_> {
         hits: &mut Vec<EntityId>,
     ) {
         hits.clear();
-        let o = (origin - self.world.origin).as_vec3();
-        if !o.is_finite() || !radius.is_finite() || radius <= 0. {
+        if !origin.is_finite() || !radius.is_finite() || radius <= 0. {
             return;
         }
         let ball = Ball::new(radius);
-        let pose = Isometry::translation(o.x, o.y, o.z);
-        let bounds = ball.compute_aabb(&pose);
         let resolved = self.resolve_filter(filter);
 
-        for (partition, samples) in self.partitions() {
+        for (partition, samples, part_origin) in self.partitions() {
             if partition.proxies.is_empty() {
                 continue;
             }
+            let o = (origin - part_origin).as_vec3();
+            if !o.is_finite() {
+                continue;
+            }
+            let pose = Isometry::translation(o.x, o.y, o.z);
+            let bounds = ball.compute_aabb(&pose);
             let parts = PartitionParts {
                 partition,
                 samples,
@@ -641,9 +851,8 @@ impl PhysicsSceneQuery for QueryView<'_> {
         delta: Vec3,
         filter: QueryFilter,
     ) -> Option<SweepHit> {
-        let o = (origin - self.world.origin).as_vec3();
         let len = delta.length();
-        if !o.is_finite()
+        if !origin.is_finite()
             || !len.is_finite()
             || len < 1e-6
             || !half_height.is_finite()
@@ -656,14 +865,18 @@ impl PhysicsSceneQuery for QueryView<'_> {
         let capsule = Capsule::new_y(half_height.max(0.), radius);
         let ball = Ball::new(radius);
         let shape: &dyn Shape = if half_height <= 0. { &ball } else { &capsule };
-        let pose = Isometry::translation(o.x, o.y, o.z);
         let velocity = vector![dir.x, dir.y, dir.z];
         let resolved = self.resolve_filter(filter);
 
-        let (hit_id, h) = self.best_partition_hit(
+        let (hit_id, h, hit_origin) = self.best_partition_hit(
             resolved,
             len,
-            |parts, limit| {
+            |parts, part_origin, limit| {
+                let o = (origin - part_origin).as_vec3();
+                if !o.is_finite() {
+                    return None;
+                }
+                let pose = Isometry::translation(o.x, o.y, o.z);
                 let opts = ShapeCastOptions {
                     max_time_of_impact: limit,
                     target_distance: 0.005,
@@ -689,7 +902,7 @@ impl PhysicsSceneQuery for QueryView<'_> {
         Some(SweepHit {
             toi: h.time_of_impact / len,
             normal: Vec3::new(h.normal1.x, h.normal1.y, h.normal1.z),
-            point: local_to_world(self.world.origin, h.witness1.coords),
+            point: local_to_world(hit_origin, h.witness1.coords),
             hit_entity: Some(hit_id),
         })
     }

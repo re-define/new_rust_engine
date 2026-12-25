@@ -267,10 +267,11 @@ impl GeometryStreamingSystem {
             )?;
         }
 
-        // Limit speculation to unclaimed pool space. Never displace a visible
-        // page just to look ahead while the pool is under pressure.
+        // Limit speculation to unclaimed pool space (free + growable banks). Never displace a
+        // visible page just to look ahead while the pool is under pressure.
         let reserved = self.streamer.in_flight_count() + self.ready_stream_pages.len();
-        let spare = self.free_stream_slots.len().saturating_sub(reserved);
+        let total_free = self.free_stream_slots.len() + self.stream_unallocated_slots();
+        let spare = total_free.saturating_sub(reserved);
         self.prefetch_view(cur_tl, budgets.geometry_installs.min(spare))
     }
 }

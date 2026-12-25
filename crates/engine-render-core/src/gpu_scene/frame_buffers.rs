@@ -11,9 +11,16 @@ use crate::{
 use anyhow::Result;
 use engine_assets::GpuWorldSurfaceParams;
 use engine_rhi::BufferUsage as Usage;
-use engine_rhi_vulkan::{GpuBuffer, MAX_FRAMES_IN_FLIGHT, VulkanDevice};
-use engine_rhi_vulkan::{MemoryClass, MemoryLocation};
+use engine_rhi_vulkan::{
+    DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation,
+    VulkanDevice,
+};
 use std::sync::Arc;
+
+/// Initial capacity for dynamic 2× growing `dirty_patches_buf` (`4,096 × 128 B = 512 KiB`).
+const INITIAL_DIRTY_PATCHES: usize = 4_096;
+/// Initial capacity for dynamic 2× growing `skins_gpu_buf` (`8,192 × 64 B = 512 KiB`).
+const INITIAL_SKIN_MATRICES: usize = 8_192;
 
 /// Standard 20-byte Vulkan `VkDrawIndexedIndirectCommand` populated atomically by `cull_frustum.slang`.
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -28,23 +35,24 @@ pub struct DrawIndexedIndirectCmd {
 const _: () = assert!(std::mem::size_of::<DrawIndexedIndirectCmd>() == 20);
 
 /// Per-frame dynamic GPU buffers (double-buffered by `frame_slot`).
+/// Purely intra-frame visibility scratch queues (BVH ping-pong, cluster candidates/deferred,
+/// unsorted brick scratch, and tessellation patch queues) are allocated on demand through
+/// `TransientBufferPool` so they alias directly with downstream Lighting/GI/Post buffers.
 pub struct DynamicFrameBuffers {
     /// Producer of the feedback in this slot. Never infer it from the current frame.
     pub(crate) feedback_frame_id: Option<u64>,
     pub(crate) feedback_vt_serial: u64,
     pub camera_buf: GpuBuffer,
-    /// Host-visible sparse dirty instance patch upload buffer (`GpuInstancePatch[]`) scattered into `instances_gpu_buf`!
+    /// Host-visible sparse dirty instance patch upload buffer (`GpuInstancePatch[]`, starts at 512 KiB, grows 2×).
     pub dirty_patches_buf: GpuBuffer,
     /// Dynamic-only previous-frame affine transforms (`GpuPrevModel[]`, allocated ONLY for moving entities!)
     pub prev_models_buf: GpuBuffer,
-    /// Per-frame-slot `GpuOnly` Skinning Matrix Bank (`Mat4[MAX_SKIN_MATRICES]`, DMA'd via Dedicated Transfer Queue!)
+    /// Per-frame-slot `GpuOnly` Skinning Matrix Bank (`Mat4[]`, starts at 512 KiB, grows 2× on demand).
     pub skins_gpu_buf: GpuBuffer,
     pub lights_buf: GpuBuffer,
     pub world_lights: GpuBuffer,
     pub world_light_grid: Arc<GpuBuffer>,
     /// GPU-driven indirect draw commands populated atomically by Two-Pass `cull_frustum.slang`.
-    /// Templates are written on CPU only when `draw_batches` changes; `VisibilityClear` resets
-    /// the four `GpuOnly` indirect buffers on GPU via `vkCmdCopyBuffer` so GPU atomics stay in VRAM.
     pub draw_groups_buf: GpuBuffer,
     pub indirect_template_buf: GpuBuffer,
     pub indirect_main_buf: GpuBuffer,
@@ -52,12 +60,8 @@ pub struct DynamicFrameBuffers {
     pub indirect_near_buf: GpuBuffer,
     pub indirect_far_buf: GpuBuffer,
     /// Compacted visible instance index tables written by `cull_frustum.slang` and read by vertex shaders.
-    /// Purely `GpuOnly` buffers are shared across frame slots because `RhiThread` orders
-    /// frame `N` Graphics/AsyncCompute after `last_submitted_tl`.
     pub visible_main_buf: Arc<GpuBuffer>,
     pub visible_pass2_buf: Arc<GpuBuffer>,
-    /// Pass-1 Hi-Z deferred occluded candidates re-tested in Pass-2 against current-frame Hi-Z!
-    pub deferred_occ_buf: Arc<GpuBuffer>,
     /// 5-Level Virtual Shadow Map clipmap descriptor for this frame.
     pub vsm_frame_buf: GpuBuffer,
     /// Packed local light indices per cluster, followed by a global light header.
@@ -66,33 +70,19 @@ pub struct DynamicFrameBuffers {
     pub feedback_buf: GpuBuffer,
     /// Host-visible mirror, read after the producing frame slot retires.
     pub feedback_readback_buf: GpuBuffer,
-    /// GPU Cluster DAG + 8-Way Indirect BVH Traversal & `VK_EXT_mesh_shader` + SW Micro-Triangle work queues
-    /// (shared across frame slots: purely GPU-only, serialized across frames via `graphics_timeline`).
+    /// Ordered NDAG instance indices uploaded on topology change.
     pub dag_indices_buf: GpuBuffer,
-    pub bvh_nodes_a_buf: Arc<GpuBuffer>,
-    pub bvh_nodes_b_buf: Arc<GpuBuffer>,
-    /// Pass-1 Hi-Z deferred occluded internal BVH8 nodes recovered in Pass 2!
-    pub bvh_deferred_buf: Arc<GpuBuffer>,
-    pub cluster_candidates_buf: Arc<GpuBuffer>,
-    pub cluster_deferred_buf: Arc<GpuBuffer>,
+    /// Visible triangle cluster lists referenced by `GpuVisFrameDesc` across shading & debug passes.
     pub cluster_vis_pass1_buf: Arc<GpuBuffer>,
     pub cluster_vis_pass2_buf: Arc<GpuBuffer>,
-    /// Software rasterizer. Same packed triangle format as the hardware pass.
     pub cluster_soft_tri_pass1_buf: Arc<GpuBuffer>,
     pub cluster_soft_tri_pass2_buf: Arc<GpuBuffer>,
-    pub brick_vis_unsorted_buf: Arc<GpuBuffer>,
+    /// Lazily allocated visible voxel-brick lists (64 B sentinel until a voxel asset is registered!).
     pub brick_vis_pass1_buf: Arc<GpuBuffer>,
     pub brick_vis_pass2_buf: Arc<GpuBuffer>,
-    /// Compute Software Brick Rasterizer Front-to-Back depth-bucketed work queues (`<= 6.5 px` bricks)
-    pub brick_soft_unsorted_buf: Arc<GpuBuffer>,
     pub brick_soft_pass1_buf: Arc<GpuBuffer>,
     pub brick_soft_pass2_buf: Arc<GpuBuffer>,
-    /// UE6-modeled Nanite Tessellation recursive PatchSplit & VisiblePatch GPU work queues.
-    pub tess_split_queue_p1_buf: Arc<GpuBuffer>,
-    pub tess_split_queue_p2_buf: Arc<GpuBuffer>,
-    pub tess_occluded_patches_buf: Arc<GpuBuffer>,
-    pub tess_visible_patches_p1_buf: Arc<GpuBuffer>,
-    pub tess_visible_patches_p2_buf: Arc<GpuBuffer>,
+    pub(crate) brick_outputs_allocated: bool,
     /// 4 blocks × 64 logarithmic depth buckets (`uint[256] = 1024B`) for Front-to-Back Voxel Sort!
     pub brick_depth_buckets_buf: GpuBuffer,
     /// Per-bin counters, offsets and indirect dispatch dimensions.
@@ -100,7 +90,7 @@ pub struct DynamicFrameBuffers {
     pub mat_args_buf: GpuBuffer,
     /// Address table shared by visibility, shading, and screen traces.
     pub vis_frame_buf: GpuBuffer,
-    /// Double-buffered 128-byte scene-agnostic `GpuWorldSurfaceParams` uniform buffer (zero Frame N-1 race!).
+    /// Double-buffered 128-byte scene-agnostic `GpuWorldSurfaceParams` uniform buffer.
     pub world_surface_buf: GpuBuffer,
     /// Double-buffered data-driven `AtmosphereFrame` uniform buffer.
     pub atmosphere_buf: GpuBuffer,
@@ -125,16 +115,117 @@ pub struct DynamicFrameBuffers {
 }
 
 impl DynamicFrameBuffers {
-    /// Resolve runs after both main-view culls and brick sorting. The shadow
-    /// walk still owns its node lists and candidate ranges, while the deferred
-    /// main cut and unsorted SW bricks are dead. Track their actual handles in
-    /// both systems so the graph enforces the last read before the new write.
-    pub fn shadow_triangle_queues(&self) -> [&GpuBuffer; 2] {
-        [&self.cluster_deferred_buf, &self.brick_soft_unsorted_buf]
+    /// Grow `dirty_patches_buf` by 2× (capped at `MAX_INSTANCES`) when a frame produces more
+    /// dirty patches than current capacity, retiring the replaced buffer safely behind `retire_tl`.
+    pub(crate) fn ensure_dirty_patches_capacity(
+        &mut self,
+        device: &Arc<VulkanDevice>,
+        deletions: &DeferredDeletionQueue,
+        retire_tl: u64,
+        slot: usize,
+        needed_bytes: u64,
+    ) -> Result<()> {
+        if needed_bytes <= self.dirty_patches_buf.size {
+            return Ok(());
+        }
+        let max_bytes =
+            (GpuSceneCache::MAX_INSTANCES * std::mem::size_of::<GpuInstancePatch>()) as u64;
+        let next_bytes = (self.dirty_patches_buf.size.saturating_mul(2))
+            .max(needed_bytes)
+            .min(max_bytes);
+        let fresh = GpuBuffer::new(
+            Arc::clone(device),
+            MemoryClass::Frame,
+            &format!("DirtyPatches_{slot}"),
+            next_bytes,
+            Usage::STORAGE_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
+        let old = std::mem::replace(&mut self.dirty_patches_buf, fresh);
+        deletions.push(retire_tl, old);
+        Ok(())
+    }
+
+    /// Grow `skins_gpu_buf` by 2× (capped at `MAX_SKIN_MATRICES`) on demand, retiring the old
+    /// buffer behind `retire_tl`.
+    pub(crate) fn ensure_skins_capacity(
+        &mut self,
+        device: &Arc<VulkanDevice>,
+        deletions: &DeferredDeletionQueue,
+        retire_tl: u64,
+        slot: usize,
+        needed_bytes: u64,
+    ) -> Result<()> {
+        if needed_bytes <= self.skins_gpu_buf.size {
+            return Ok(());
+        }
+        let max_bytes =
+            (GpuSceneCache::MAX_SKIN_MATRICES * std::mem::size_of::<[[f32; 4]; 4]>()) as u64;
+        let next_bytes = (self.skins_gpu_buf.size.saturating_mul(2))
+            .max(needed_bytes)
+            .min(max_bytes);
+        let fresh = GpuBuffer::new(
+            Arc::clone(device),
+            MemoryClass::Frame,
+            &format!("SkinsBank_GpuOnly_{slot}"),
+            next_bytes,
+            Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )?;
+        let old = std::mem::replace(&mut self.skins_gpu_buf, fresh);
+        deletions.push(retire_tl, old);
+        Ok(())
+    }
+
+    /// Lazily promote the shared voxel-brick visibility output queues from the 64 B dummy sentinel
+    /// to full capacity once the scene actually registers a voxel-brick NDAG asset.
+    pub(crate) fn allocate_brick_outputs(
+        device: &Arc<VulkanDevice>,
+        deletions: &DeferredDeletionQueue,
+        retire_tl: u64,
+        slots: &mut [Self; MAX_FRAMES_IN_FLIGHT],
+    ) -> Result<()> {
+        let alloc = |name: &str, size: u64| -> Result<Arc<GpuBuffer>> {
+            Ok(Arc::new(GpuBuffer::new(
+                Arc::clone(device),
+                MemoryClass::Visibility,
+                name,
+                size,
+                Usage::STORAGE_BUFFER,
+                MemoryLocation::GpuOnly,
+            )?))
+        };
+        let hw_p1 = alloc(
+            "BrickVisP1_Shared",
+            (GpuSceneCache::MAX_BRICK_JOBS * 16) as u64,
+        )?;
+        let hw_p2 = alloc(
+            "BrickVisP2_Shared",
+            (GpuSceneCache::MAX_BRICK_JOBS * 16) as u64,
+        )?;
+        let sw_p1 = alloc(
+            "BrickSoftP1_Shared",
+            (GpuSceneCache::MAX_SOFT_BRICKS * 16) as u64,
+        )?;
+        let sw_p2 = alloc(
+            "BrickSoftP2_Shared",
+            (GpuSceneCache::MAX_SOFT_BRICKS * 16) as u64,
+        )?;
+        for fb in slots.iter_mut() {
+            let old = (
+                std::mem::replace(&mut fb.brick_vis_pass1_buf, Arc::clone(&hw_p1)),
+                std::mem::replace(&mut fb.brick_vis_pass2_buf, Arc::clone(&hw_p2)),
+                std::mem::replace(&mut fb.brick_soft_pass1_buf, Arc::clone(&sw_p1)),
+                std::mem::replace(&mut fb.brick_soft_pass2_buf, Arc::clone(&sw_p2)),
+            );
+            deletions.push(retire_tl, old);
+            fb.brick_outputs_allocated = true;
+        }
+        Ok(())
     }
 
     /// Allocate `MAX_FRAMES_IN_FLIGHT` slots sharing one set of purely `GpuOnly`
-    /// visibility & light-grid scratch buffers (avoiding ~386 MiB of duplicate VRAM).
+    /// persistent visibility output & light-grid buffers.
     pub(super) fn new_pair(device: &Arc<VulkanDevice>) -> Result<[Self; MAX_FRAMES_IN_FLIGHT]> {
         let shared = SharedGpuScratch::new(device)?;
         Ok([
@@ -188,7 +279,7 @@ impl DynamicFrameBuffers {
             dirty_patches_buf: buffer(
                 MemoryClass::Frame,
                 "DirtyPatches",
-                (GpuSceneCache::MAX_INSTANCES * std::mem::size_of::<GpuInstancePatch>()) as u64,
+                (INITIAL_DIRTY_PATCHES * std::mem::size_of::<GpuInstancePatch>()) as u64,
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::CpuToGpu,
             )?,
@@ -203,7 +294,7 @@ impl DynamicFrameBuffers {
             skins_gpu_buf: buffer(
                 MemoryClass::Frame,
                 "SkinsBank_GpuOnly",
-                (GpuSceneCache::MAX_SKIN_MATRICES * std::mem::size_of::<[[f32; 4]; 4]>()) as u64,
+                (INITIAL_SKIN_MATRICES * std::mem::size_of::<[[f32; 4]; 4]>()) as u64,
                 Usage::STORAGE_BUFFER | Usage::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
             )?,
@@ -267,7 +358,6 @@ impl DynamicFrameBuffers {
             )?,
             visible_main_buf: Arc::clone(&shared.visible_main_buf),
             visible_pass2_buf: Arc::clone(&shared.visible_pass2_buf),
-            deferred_occ_buf: Arc::clone(&shared.deferred_occ_buf),
             vsm_frame_buf: buffer(
                 MemoryClass::Shadow,
                 "VsmFrame",
@@ -295,26 +385,15 @@ impl DynamicFrameBuffers {
                 Usage::STORAGE_BUFFER,
                 MemoryLocation::CpuToGpu,
             )?,
-            bvh_nodes_a_buf: Arc::clone(&shared.bvh_nodes_a_buf),
-            bvh_nodes_b_buf: Arc::clone(&shared.bvh_nodes_b_buf),
-            bvh_deferred_buf: Arc::clone(&shared.bvh_deferred_buf),
-            cluster_candidates_buf: Arc::clone(&shared.cluster_candidates_buf),
-            cluster_deferred_buf: Arc::clone(&shared.cluster_deferred_buf),
             cluster_vis_pass1_buf: Arc::clone(&shared.cluster_vis_pass1_buf),
             cluster_vis_pass2_buf: Arc::clone(&shared.cluster_vis_pass2_buf),
             cluster_soft_tri_pass1_buf: Arc::clone(&shared.cluster_soft_tri_pass1_buf),
             cluster_soft_tri_pass2_buf: Arc::clone(&shared.cluster_soft_tri_pass2_buf),
-            brick_vis_unsorted_buf: Arc::clone(&shared.brick_vis_unsorted_buf),
-            brick_vis_pass1_buf: Arc::clone(&shared.brick_vis_pass1_buf),
-            brick_vis_pass2_buf: Arc::clone(&shared.brick_vis_pass2_buf),
-            brick_soft_unsorted_buf: Arc::clone(&shared.brick_soft_unsorted_buf),
-            brick_soft_pass1_buf: Arc::clone(&shared.brick_soft_pass1_buf),
-            brick_soft_pass2_buf: Arc::clone(&shared.brick_soft_pass2_buf),
-            tess_split_queue_p1_buf: Arc::clone(&shared.tess_split_queue_p1_buf),
-            tess_split_queue_p2_buf: Arc::clone(&shared.tess_split_queue_p2_buf),
-            tess_occluded_patches_buf: Arc::clone(&shared.tess_occluded_patches_buf),
-            tess_visible_patches_p1_buf: Arc::clone(&shared.tess_visible_patches_p1_buf),
-            tess_visible_patches_p2_buf: Arc::clone(&shared.tess_visible_patches_p2_buf),
+            brick_vis_pass1_buf: Arc::clone(&shared.brick_dummy_buf),
+            brick_vis_pass2_buf: Arc::clone(&shared.brick_dummy_buf),
+            brick_soft_pass1_buf: Arc::clone(&shared.brick_dummy_buf),
+            brick_soft_pass2_buf: Arc::clone(&shared.brick_dummy_buf),
+            brick_outputs_allocated: false,
             brick_depth_buckets_buf: buffer(
                 MemoryClass::Visibility,
                 "BrickDepthBuckets",
@@ -446,7 +525,7 @@ impl DynamicFrameBuffers {
     }
 }
 
-/// Purely GPU-only per-frame scratch buffers shared across frame slots.
+/// Purely GPU-only persistent per-frame output buffers shared across frame slots.
 /// Safe because `RhiThread` serializes each frame's root Graphics/AsyncCompute
 /// batches behind `last_submitted_tl` on `graphics_timeline`.
 pub(super) struct SharedGpuScratch {
@@ -454,27 +533,11 @@ pub(super) struct SharedGpuScratch {
     light_grid_buf: Arc<GpuBuffer>,
     visible_main_buf: Arc<GpuBuffer>,
     visible_pass2_buf: Arc<GpuBuffer>,
-    deferred_occ_buf: Arc<GpuBuffer>,
-    bvh_nodes_a_buf: Arc<GpuBuffer>,
-    bvh_nodes_b_buf: Arc<GpuBuffer>,
-    bvh_deferred_buf: Arc<GpuBuffer>,
-    cluster_candidates_buf: Arc<GpuBuffer>,
-    cluster_deferred_buf: Arc<GpuBuffer>,
     cluster_vis_pass1_buf: Arc<GpuBuffer>,
     cluster_vis_pass2_buf: Arc<GpuBuffer>,
     cluster_soft_tri_pass1_buf: Arc<GpuBuffer>,
     cluster_soft_tri_pass2_buf: Arc<GpuBuffer>,
-    brick_vis_unsorted_buf: Arc<GpuBuffer>,
-    brick_vis_pass1_buf: Arc<GpuBuffer>,
-    brick_vis_pass2_buf: Arc<GpuBuffer>,
-    brick_soft_unsorted_buf: Arc<GpuBuffer>,
-    brick_soft_pass1_buf: Arc<GpuBuffer>,
-    brick_soft_pass2_buf: Arc<GpuBuffer>,
-    tess_split_queue_p1_buf: Arc<GpuBuffer>,
-    tess_split_queue_p2_buf: Arc<GpuBuffer>,
-    tess_occluded_patches_buf: Arc<GpuBuffer>,
-    tess_visible_patches_p1_buf: Arc<GpuBuffer>,
-    tess_visible_patches_p2_buf: Arc<GpuBuffer>,
+    brick_dummy_buf: Arc<GpuBuffer>,
 }
 
 impl SharedGpuScratch {
@@ -525,42 +588,6 @@ impl SharedGpuScratch {
                 draw_bytes,
                 Usage::STORAGE_BUFFER,
             )?,
-            deferred_occ_buf: alloc(
-                MemoryClass::Visibility,
-                "DeferredOcc_Shared",
-                vis_bytes,
-                Usage::STORAGE_BUFFER,
-            )?,
-            bvh_nodes_a_buf: alloc(
-                MemoryClass::Visibility,
-                "BvhNodesA_Shared",
-                GpuSceneCache::NODE_QUEUE_BYTES as u64,
-                Usage::STORAGE_BUFFER,
-            )?,
-            bvh_nodes_b_buf: alloc(
-                MemoryClass::Visibility,
-                "BvhNodesB_Shared",
-                GpuSceneCache::NODE_QUEUE_BYTES as u64,
-                Usage::STORAGE_BUFFER,
-            )?,
-            bvh_deferred_buf: alloc(
-                MemoryClass::Visibility,
-                "BvhDeferred_Shared",
-                GpuSceneCache::NODE_QUEUE_BYTES as u64,
-                Usage::STORAGE_BUFFER,
-            )?,
-            cluster_candidates_buf: alloc(
-                MemoryClass::Visibility,
-                "ClusterCandidates_Shared",
-                (GpuSceneCache::MAX_CLUSTERS * 16) as u64,
-                Usage::STORAGE_BUFFER,
-            )?,
-            cluster_deferred_buf: alloc(
-                MemoryClass::Visibility,
-                "ClusterDeferred_Shared",
-                GpuSceneCache::DEFERRED_CLUSTERS_BYTES as u64,
-                Usage::STORAGE_BUFFER,
-            )?,
             cluster_vis_pass1_buf: alloc(
                 MemoryClass::Visibility,
                 "ClusterVisP1_Shared",
@@ -585,70 +612,10 @@ impl SharedGpuScratch {
                 GpuSceneCache::TRIANGLE_QUEUE_BYTES as u64,
                 Usage::STORAGE_BUFFER,
             )?,
-            brick_vis_unsorted_buf: alloc(
+            brick_dummy_buf: alloc(
                 MemoryClass::Visibility,
-                "BrickVisUnsorted_Shared",
-                (GpuSceneCache::MAX_BRICK_JOBS * 16) as u64,
-                Usage::STORAGE_BUFFER,
-            )?,
-            brick_vis_pass1_buf: alloc(
-                MemoryClass::Visibility,
-                "BrickVisP1_Shared",
-                (GpuSceneCache::MAX_BRICK_JOBS * 16) as u64,
-                Usage::STORAGE_BUFFER,
-            )?,
-            brick_vis_pass2_buf: alloc(
-                MemoryClass::Visibility,
-                "BrickVisP2_Shared",
-                (GpuSceneCache::MAX_BRICK_JOBS * 16) as u64,
-                Usage::STORAGE_BUFFER,
-            )?,
-            brick_soft_unsorted_buf: alloc(
-                MemoryClass::Visibility,
-                "BrickSoftUnsorted_Shared",
-                GpuSceneCache::UNSORTED_SOFT_BRICKS_BYTES as u64,
-                Usage::STORAGE_BUFFER,
-            )?,
-            brick_soft_pass1_buf: alloc(
-                MemoryClass::Visibility,
-                "BrickSoftP1_Shared",
-                (GpuSceneCache::MAX_SOFT_BRICKS * 16) as u64,
-                Usage::STORAGE_BUFFER,
-            )?,
-            brick_soft_pass2_buf: alloc(
-                MemoryClass::Visibility,
-                "BrickSoftP2_Shared",
-                (GpuSceneCache::MAX_SOFT_BRICKS * 16) as u64,
-                Usage::STORAGE_BUFFER,
-            )?,
-            tess_split_queue_p1_buf: alloc(
-                MemoryClass::Visibility,
-                "TessSplitQueueP1_Shared",
-                u64::from(crate::layout::tess::MAX_CANDIDATE_PATCHES_P1) * 16,
-                Usage::STORAGE_BUFFER,
-            )?,
-            tess_split_queue_p2_buf: alloc(
-                MemoryClass::Visibility,
-                "TessSplitQueueP2_Shared",
-                u64::from(crate::layout::tess::MAX_CANDIDATE_PATCHES_P2) * 16,
-                Usage::STORAGE_BUFFER,
-            )?,
-            tess_occluded_patches_buf: alloc(
-                MemoryClass::Visibility,
-                "TessOccludedPatches_Shared",
-                u64::from(crate::layout::tess::MAX_OCCLUDED_PATCHES) * 16,
-                Usage::STORAGE_BUFFER,
-            )?,
-            tess_visible_patches_p1_buf: alloc(
-                MemoryClass::Visibility,
-                "TessVisiblePatchesP1_Shared",
-                u64::from(crate::layout::tess::MAX_VISIBLE_PATCHES_P1) * 8,
-                Usage::STORAGE_BUFFER,
-            )?,
-            tess_visible_patches_p2_buf: alloc(
-                MemoryClass::Visibility,
-                "TessVisiblePatchesP2_Shared",
-                u64::from(crate::layout::tess::MAX_VISIBLE_PATCHES_P2) * 8,
+                "BrickQueueDummy_Shared",
+                64,
                 Usage::STORAGE_BUFFER,
             )?,
         })

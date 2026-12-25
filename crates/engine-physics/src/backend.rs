@@ -290,6 +290,19 @@ pub trait PhysicsSceneQuery: Send + Sync {
     fn surface_impulse(&self, _entity: EntityId) -> Option<Vec3> {
         None
     }
+    /// Rigid-body per-substep `(world_translation_delta, yaw_delta_rad)` at `point` for a
+    /// moving/rotating kinematic (or dynamic) support surface so grounded characters ride along.
+    fn support_delta(&self, entity: EntityId, point: DVec3) -> Option<(DVec3, f32)> {
+        self.support_delta_at(entity, point, None)
+    }
+    fn support_delta_at(
+        &self,
+        _entity: EntityId,
+        _point: DVec3,
+        _substep: Option<u32>,
+    ) -> Option<(DVec3, f32)> {
+        None
+    }
     fn support(
         &self,
         feet: DVec3,
@@ -413,6 +426,21 @@ impl PhysicsSceneQuery for SubstepQuery<'_> {
 
     fn surface_impulse(&self, entity: EntityId) -> Option<Vec3> {
         self.inner.surface_impulse(entity)
+    }
+
+    fn support_delta(&self, entity: EntityId, point: DVec3) -> Option<(DVec3, f32)> {
+        self.inner
+            .support_delta_at(entity, point, Some(self.substep))
+    }
+
+    fn support_delta_at(
+        &self,
+        entity: EntityId,
+        point: DVec3,
+        substep: Option<u32>,
+    ) -> Option<(DVec3, f32)> {
+        self.inner
+            .support_delta_at(entity, point, substep.or(Some(self.substep)))
     }
 
     fn sweep_capsule(

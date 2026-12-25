@@ -366,6 +366,26 @@ pub mod buf {
     pub const GI_RAY_LIGHTS: BufferKey<[u32; 2]> = BufferKey::new("GiRayLights");
     pub const IRRADIANCE_SAMPLES: BufferKey<[u8; lighting_stride::FIELD_SAMPLE as usize]> =
         BufferKey::new("IrradianceSamples");
+
+    // Intra-frame Visibility, Tessellation & VSM Shadow scratch queues (TransientBufferPool-aliased)
+    pub const VIS_DEFERRED_OCC: BufferKey<u32> = BufferKey::new("VisDeferredOcc");
+    pub const VIS_BVH_NODES_A: BufferKey<[u32; 4]> = BufferKey::new("VisBvhNodesA");
+    pub const VIS_BVH_NODES_B: BufferKey<[u32; 4]> = BufferKey::new("VisBvhNodesB");
+    pub const VIS_BVH_DEFERRED: BufferKey<[u32; 4]> = BufferKey::new("VisBvhDeferred");
+    pub const VIS_CLUSTER_CANDIDATES: BufferKey<[u32; 4]> = BufferKey::new("VisClusterCandidates");
+    pub const VIS_CLUSTER_DEFERRED: BufferKey<[u32; 4]> = BufferKey::new("VisClusterDeferred");
+    pub const VIS_BRICK_VIS_UNSORTED: BufferKey<[u32; 4]> = BufferKey::new("VisBrickVisUnsorted");
+    pub const VIS_BRICK_SOFT_UNSORTED: BufferKey<[u32; 4]> = BufferKey::new("VisBrickSoftUnsorted");
+    pub const TESS_SPLIT_QUEUE_P1: BufferKey<[u32; 4]> = BufferKey::new("TessSplitQueueP1");
+    pub const TESS_SPLIT_QUEUE_P2: BufferKey<[u32; 4]> = BufferKey::new("TessSplitQueueP2");
+    pub const TESS_OCCLUDED_PATCHES: BufferKey<[u32; 4]> = BufferKey::new("TessOccludedPatches");
+    pub const TESS_VISIBLE_PATCHES_P1: BufferKey<[u32; 2]> = BufferKey::new("TessVisiblePatchesP1");
+    pub const TESS_VISIBLE_PATCHES_P2: BufferKey<[u32; 2]> = BufferKey::new("TessVisiblePatchesP2");
+    pub const VSM_BVH_NODES_A: BufferKey<[u32; 4]> = BufferKey::new("VsmBvhNodesA");
+    pub const VSM_BVH_NODES_B: BufferKey<[u32; 4]> = BufferKey::new("VsmBvhNodesB");
+    pub const VSM_CLUSTER_CANDIDATES: BufferKey<[u32; 4]> = BufferKey::new("VsmClusterCandidates");
+    pub const VSM_NEAR_TRIANGLES: BufferKey<[u32; 2]> = BufferKey::new("VsmNearTriangles");
+    pub const VSM_FAR_TRIANGLES: BufferKey<[u32; 2]> = BufferKey::new("VsmFarTriangles");
 }
 
 /// Marker trait for open, extensible render-feature capability / signal demands registered via

@@ -289,6 +289,12 @@ impl RenderSystem for VisibilityStage {
                 has_traditional || scene.clusters_active()
             }
             Instances(_) => has_traditional,
+            Prefix(_) | ScatterSoft(_) | ScatterHardware(_) | SoftBricks(_) => {
+                scene.clusters_active() && scene.has_voxel_bricks()
+            }
+            TessClusters(_) | TessPatchSplit(_) | TessPatchRaster(_) => {
+                scene.clusters_active() && scene.has_tessellation()
+            }
             _ => scene.clusters_active(),
         }
     }
@@ -301,6 +307,7 @@ impl RenderSystem for VisibilityStage {
         let scene = env.gpu_scene;
         let pipes = crate::pipelines::GeometryPipelines::get(env)?;
         let mut ctx = Geometry {
+            env,
             scene,
             fb: env.frame_buffers(),
             pipes,
@@ -310,13 +317,13 @@ impl RenderSystem for VisibilityStage {
         match *self {
             InstancePatches => ctx.patches(),
             Clear => ctx.clear(),
-            Instances(p) => ctx.instances(p),
-            Seed => ctx.seed(),
+            Instances(p) => ctx.instances(p)?,
+            Seed => ctx.seed()?,
             Traverse(p) => ctx.traverse(p)?,
-            Occlusion(p) => ctx.occlusion(p),
+            Occlusion(p) => ctx.occlusion(p)?,
             Prefix(p) => ctx.prefix(p),
-            ScatterSoft(p) => ctx.scatter(p, false),
-            ScatterHardware(p) => ctx.scatter(p, true),
+            ScatterSoft(p) => ctx.scatter(p, false)?,
+            ScatterHardware(p) => ctx.scatter(p, true)?,
             Hardware(p) => raster::hardware(
                 env,
                 ctx.gpu,
@@ -327,9 +334,9 @@ impl RenderSystem for VisibilityStage {
             )?,
             SoftTriangles(p) => ctx.software(p, false),
             SoftBricks(p) => ctx.software(p, true),
-            TessClusters(p) => ctx.tess_clusters(p, env.frame_slot()),
-            TessPatchSplit(p) => ctx.tess_patch_split(p),
-            TessPatchRaster(p) => ctx.tess_patch_rasterize(p, env.frame_slot()),
+            TessClusters(p) => ctx.tess_clusters(p, env.frame_slot())?,
+            TessPatchSplit(p) => ctx.tess_patch_split(p)?,
+            TessPatchRaster(p) => ctx.tess_patch_rasterize(p, env.frame_slot())?,
             HiZ(p) => ctx.hiz(
                 p,
                 p == Phase::Recovery

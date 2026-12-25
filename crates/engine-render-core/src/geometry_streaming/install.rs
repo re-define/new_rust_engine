@@ -34,11 +34,14 @@ impl GeometryStreamingSystem {
         completed: u64,
         budget: u64,
         writes: &mut PageWrites,
-    ) -> Option<(u32, u64)> {
-        if let Some(slot) = self.free_stream_slots.pop() {
-            return Some((slot, 0));
+    ) -> Result<Option<(u32, u64)>> {
+        if self.free_stream_slots.is_empty() && self.ensure_stream_bank()? {
+            writes.set_stream_banks(self.stream_bank_handles());
         }
-        let slot = self.lru.take_oldest(completed, |slot| {
+        if let Some(slot) = self.free_stream_slots.pop() {
+            return Ok(Some((slot, 0)));
+        }
+        let Some(slot) = self.lru.take_oldest(completed, |slot| {
             self.resident_stream[slot as usize]
                 .as_ref()
                 .is_some_and(|p| {
@@ -46,7 +49,9 @@ impl GeometryStreamingSystem {
                         && !self.pending_parents.contains(&slot)
                         && patch_cost(&p.fixup) <= budget
                 })
-        })?;
+        }) else {
+            return Ok(None);
+        };
         let mut old = self.resident_stream[slot as usize].take().unwrap();
         let aid = old.runtime_asset_id as usize;
         let asset = self.assets[aid].as_mut().unwrap();
@@ -60,7 +65,7 @@ impl GeometryStreamingSystem {
         self.revisions[aid] = self.revisions[aid].wrapping_add(1);
         self.stats.pages_evicted_this_frame += 1;
         self.stats.total_pages_evicted += 1;
-        Some((slot, patch_cost(&old.fixup)))
+        Ok(Some((slot, patch_cost(&old.fixup))))
     }
 
     fn upload_roots(&mut self, writes: &mut PageWrites, budget: &mut u64) {
@@ -109,6 +114,8 @@ impl GeometryStreamingSystem {
         incoming.retain_mut(|ready| {
             let aid = ready.runtime_asset_id as usize;
             let page = ready.resource_page_idx;
+            let can_grow = self.stats.stream_pages_capacity < self.max_stream_pages
+                && self.stream_banks.len() < GEOM_STREAM_BANKS;
             let asset = self.assets[aid].as_mut().unwrap();
             let i = (page - asset.num_root_pages) as usize;
             let priority = asset.stream_priority[i];
@@ -122,7 +129,7 @@ impl GeometryStreamingSystem {
             // A visible request can take the last slot while speculative IO
             // is running. Check again before reaching the eviction path.
             if asset.stream_to_phys[i].is_some()
-                || (speculative && self.free_stream_slots.is_empty())
+                || (speculative && self.free_stream_slots.is_empty() && !can_grow)
                 || (expired && !asset.hints.still_needed(i))
                 // A failed or cancelled read must not pin already decoded
                 // descendants forever. Real feedback can reissue the chain.
@@ -145,7 +152,10 @@ impl GeometryStreamingSystem {
             {
                 return true;
             }
-            let Some((slot, eviction)) = self.acquire_slot(completed, available - cost, writes)
+            let Some((slot, eviction)) = self
+                .acquire_slot(completed, available - cost, writes)
+                .ok()
+                .flatten()
             else {
                 return true;
             };
@@ -214,7 +224,7 @@ impl GeometryStreamingSystem {
                 .get(i)
                 .map_or(engine_rhi::BufferHandle::null(), |b| b.handle)
         });
-        let mut writes = PageWrites::new(banks, self.stream_pool_buf.handle);
+        let mut writes = PageWrites::new(banks, self.stream_bank_handles());
         // Allow the ring to wrap at the largest possible page in this batch.
         let mut available = staging
             .available_bytes()

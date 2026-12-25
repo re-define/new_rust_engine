@@ -10,14 +10,13 @@
 
 `engine-runtime` 是引擎所有独立领域层与去中心化渲染特性包的唯一组装根（Composition Root）：
 
-1. **四主线程 + 双隔离线程池 + 异步 I/O 池并发拓扑**：
-   - `Game Thread`（推进 `WorldSystemGraph` 与 `engine_world::Schedule`，挂载 `WorkerPool #1`）；
+1. **四主线程 + 统一 Chase-Lev `WorkerPool` + 异步 I/O 池并发拓扑**：
+   - `Game Thread`（推进 `WorldSystemGraph` 与 `engine_world::Schedule`）与 `Render Thread`（消费不可变 `RenderSnapshot`，编译 `RenderSystemGraph` + `engine-rdg` 并行录制次级命令缓冲）共享同一引擎级 `WorkerPool`（避免双池线程超配，Worker 子任务通过 Chase-Lev 本地 LIFO 双端队列窃取执行）；
    - `Physics Thread`（异步推进 `RapierBackend` 固定步长刚体与关节，单步在途 `bounded(1)`）；
-   - `Render Thread`（消费不可变 `RenderSnapshot`，编译 `RenderSystemGraph` + `engine-rdg`，挂载独立 `WorkerPool #2` 并行录制次级命令缓冲）；
    - `Rhi Thread`（独占 Vulkan 3 队列 `vkQueueSubmit2`、`vkQueuePresentKHR` 与时间线延迟回收）；
    - `IoPool`（后台无阻塞加载 `.wcell`、`.ndag` 流式页与 `.vtex` SVT 瓦片）。
-2. **`WorldSystemGraph` 28 节点单帧编排与 `WaveCost` 自适应并行准入**：将流式加载、4 域独立迟滞激活、同步空间查询、并行 `NpcMover` + `StepGraph`、屏幕像素高度自适应 UAF 求值、异步物理分叉、插槽传播与渲染快照提取统一编排为确定性有向无环图。
-3. **声明式场景包架构（`ScenePackage<S>` / `SceneBuilder`）与插件命令总线（`EnginePlugin` / `UiCommandRegistry`）**：支持从源码构建或直接挂载离线烘焙的 `static.rpack` + `.wcell` 二进制区块，并以开放 `TypeId` 注册表路由所有 UI/控制命令。
+2. **`WorldSystemGraph` 28 节点单帧编排、统一 `WaveCost` 与原生 `AgentRoster`**：复用 `engine_world::WaveCost` 对 `WorldSystemGraph` 与 `engine_world::Schedule` 实施一致的自适应并行门控；全部 NPC 代理实体句柄统一托管于 `World` 原生 `AgentRoster` 资源（彻底消除 `EngineRuntime` 旁路 `agent_ids` 数组）。
+3. **声明式场景包架构（`ScenePackage<S>` / `SceneBuilder` / `CpuSceneContext`）与插件命令总线（`EnginePlugin` / `UiCommandRegistry`）**：`SceneBuilder` 支持 `BuildTarget::{Runtime, Cpu}` 双目标，`ScenePackage::build_cpu` 仅构建纯 CPU `CpuSceneContext`（`World + AssetRegistry + IoPool + WorkerPool`）驱动 `cook_cells(&World, &AssetRegistry, ...)` 与离线烘焙，**零 Vulkan 设备/线程依赖**。
 4. **CI 架构边界守卫（`tests/module_boundaries.rs`）**：在每次 `cargo test` 中通过 `cargo metadata` 与源码扫描强制执行全工作区 10 条模块隔离铁律。
 
 ---
@@ -30,12 +29,12 @@ crates/engine-runtime/
 │   ├── lib.rs                      # 公共运行时类型重导出
 │   ├── render_systems.rs           # default_render_systems() 组装 7 个核心 render-* 特性包
 │   ├── render_thread.rs            # RenderThread bounded(1) 异步帧循环、单调提交号 frame_slot 轮转、着色器热重载与截帧回读
-│   ├── scene.rs & scene/clock.rs   # ScenePackage, SceneRegistry, SceneBuilder, cook_cells 与 SceneClock
+│   ├── scene.rs & scene/clock.rs   # ScenePackage, SceneRegistry, SceneBuilder, 纯 CPU CpuSceneContext (build_cpu/cook_cells) 与 SceneClock
 │   ├── higen.rs                    # HiGenRuntime 桥接 engine-procgen::HiGenScheduler -> 零实体 FastGeoPage
 │   ├── physical.rs                 # 物理动画骨骼绑定、运动学目标与 JointDrive 关节电机驱动器
 │   ├── camera.rs & controls.rs     # 自由飞行/漫游轨迹相机与无锁输入环消费器
 │   ├── plugin.rs                   # EnginePlugin trait 与 TypeId 开放式 UiCommandRegistry
-│   ├── simulation/                 # NpcAgent, AgentSets 4 域迟滞激活集与刚体消息桥接器
+│   ├── simulation/                 # NpcAgent, World 原生 AgentRoster 资源, AgentSets 4 域迟滞激活集与刚体消息桥接器
 │   └── runtime.rs                  # EngineRuntime 主门面
 │       ├── types.rs & frame.rs     # EngineConfig, TimeMode (5 种时钟模式), FrameOutcome
 │       ├── graph.rs & builtin.rs   # WorldSystemGraph 28 个内置系统节点与 WaveCost 自适应并行调度器
@@ -61,7 +60,7 @@ crates/engine-runtime/
    - 分支 A：`PhysicsSimulation` 封存 `PhysicsInputBuffer` 送入后台 `PhysicsThread`；
    - 分支 B（主线程并发推进）：`AnimationPostPhysics`（融合 N-1 物理骨骼姿态 + UAF `PostPhysics`）$\to$ `BoneSockets` $\to$ `Phase::LateTransform` $\to$ `Migration` $\to$ `Phase::RenderExtraction` $\to$ `ExtractSnapshot`（推进 `VfxWorld` 与 `RvtWorld`，向 `RenderThread` 发送不可变 `RenderSnapshot`，并回填 GPU 静态页驻留差集闭合 5 帧 HLOD 预热门控）$\to$ `Phase::EndFrame`。
 
-### 3.2 `WaveCost` 在线关键路径自适应并行门控（`runtime/graph.rs`）
+### 3.2 `WaveCost` 在线关键路径自适应并行门控（`engine_world::WaveCost` & `runtime/graph.rs`）
 对同一拓扑波前内的多个场景系统，在线统计单任务耗时 $t_i$ 与实测墙钟耗时 $t_{\text{wall}}$：
 $$\text{span} = \max\!\left(\max_i t_i,\ \frac{\sum_i t_i}{\text{worker\_slots}}\right), \quad \text{gain} = \max\!\left(0,\ \sum_i t_i - \text{span}\right), \quad \text{overhead} = \max(0,\ t_{\text{wall}} - \text{span})$$
 以指数滑动平均（$0.75\text{ old} + 0.25\text{ new}$）跟踪 `saving_ms` 与 `overhead_ms`，仅在满足迟滞判据 $\text{saving\_ms} > \text{overhead\_ms}\times (0.8\text{ [当前并行]}\ \text{或}\ 1.2\text{ [当前串行]})$ 时才派发至 `WorkerPool::scoped_dag`（每 64 帧自动重采样探测负载变化），并在波前汇合后**严格按注册顺序确定性回放 `Commands`**，兼顾微任务零调度损耗与重负载多核线性扩展。

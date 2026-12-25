@@ -191,3 +191,33 @@ fn cancellation_after_dispatch_holds_quota_until_the_reader_leaves() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn repeated_read_range_calls_cannot_exceed_cumulative_reserved_bytes() -> Result<()> {
+    let pool = IoPool::new(1, Trace::default())?;
+    let lane = pool.lane("quota", 2, 128);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    // Permit reserves 6 bytes: two 4-byte reads total 8 > 6, so the second must be rejected.
+    let ticket = lane
+        .try_submit(
+            IoRequest {
+                frame: 1,
+                generation: 1,
+                priority: 1,
+                estimated_bytes: 6,
+            },
+            move |ctx| {
+                let first = ctx.read_range(&path, 1, 0, 4)?;
+                assert_eq!(first.len(), 4);
+                let second = ctx.read_range(&path, 1, 4, 4);
+                assert!(second.is_err(), "second read must reject cumulative overflow");
+                let third = ctx.read_range(&path, 1, 4, 2)?;
+                assert_eq!(third.len(), 2);
+                Ok(())
+            },
+        )?
+        .unwrap();
+    take(ticket)?;
+    assert_eq!(lane.stats().bytes_read, 6);
+    Ok(())
+}

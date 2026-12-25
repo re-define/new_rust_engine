@@ -1,8 +1,6 @@
 //! Dispatch order and buffer ownership shared by camera and light traversal.
-use super::DynamicFrameBuffers;
 use crate::cluster_args::{self, BVH_LEVELS, BVH_MAIN, BVH_RECOVERY};
 use anyhow::{Result, ensure};
-use engine_rhi_vulkan::GpuBuffer;
 
 #[derive(Clone, Copy)]
 pub enum BvhPass {
@@ -11,10 +9,11 @@ pub enum BvhPass {
     Shadow,
 }
 
-pub struct BvhLevel<'a> {
+#[derive(Clone, Copy)]
+pub struct BvhLevel<T> {
     pub name: &'static str,
-    pub input: &'a GpuBuffer,
-    pub output: Option<&'a GpuBuffer>,
+    pub input: T,
+    pub output: Option<T>,
     pub in_word: u32,
     pub out_word: u32,
 }
@@ -36,18 +35,22 @@ macro_rules! labels {
 }
 
 impl BvhPass {
-    /// The main and shadow seeds write A. Recovery starts from the deferred
-    /// queue and can immediately reuse A. No level writes past the last one.
-    pub fn levels(
+    /// The main and shadow seeds write `queues[0]`. Recovery starts from `deferred`
+    /// and can immediately reuse `queues[0]`. No level writes past the last one.
+    pub fn levels<T: Copy>(
         self,
-        fb: &DynamicFrameBuffers,
+        queues: [T; 2],
+        deferred: Option<T>,
         depth: u32,
-    ) -> Result<impl Iterator<Item = BvhLevel<'_>>> {
+    ) -> Result<impl Iterator<Item = BvhLevel<T>>> {
         let depth = depth as usize;
         ensure!(
             (1..=BVH_LEVELS).contains(&depth),
             "unsupported scene BVH depth {depth}"
         );
+        if matches!(self, Self::Recovery) {
+            ensure!(deferred.is_some(), "Recovery BVH pass requires deferred queue");
+        }
         let names: [&'static str; BVH_LEVELS] = match self {
             Self::Main => labels!("ClusterBvhLevel"),
             Self::Recovery => labels!("ClusterBvhRecover"),
@@ -58,10 +61,9 @@ impl BvhPass {
             Self::Recovery => BVH_RECOVERY[i],
             Self::Shadow => cluster_args::DAG_SHADOW_NODES + i as u32 * 4,
         };
-        let queues: [&GpuBuffer; 2] = [&fb.bvh_nodes_a_buf, &fb.bvh_nodes_b_buf];
-        let input = move |i: usize| -> &GpuBuffer {
+        let input = move |i: usize| -> T {
             match self {
-                Self::Recovery if i == 0 => &fb.bvh_deferred_buf,
+                Self::Recovery if i == 0 => deferred.unwrap(),
                 Self::Recovery => queues[(i - 1) % 2],
                 _ => queues[i % 2],
             }

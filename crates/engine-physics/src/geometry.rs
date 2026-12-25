@@ -39,11 +39,11 @@ impl PhysicsShape {
 
 pub(crate) fn next_origin(origin: DVec3, viewer: DVec3) -> DVec3 {
     let offset = viewer - origin;
-    if !viewer.is_finite() || offset.x.hypot(offset.z) <= LWC_REBASE_THRESHOLD_M {
+    if !viewer.is_finite() || offset.length() <= LWC_REBASE_THRESHOLD_M {
         return origin;
     }
     let quantize = |x: f64| (x / LWC_ORIGIN_QUANT_M).round() * LWC_ORIGIN_QUANT_M;
-    DVec3::new(quantize(viewer.x), 0., quantize(viewer.z))
+    DVec3::new(quantize(viewer.x), quantize(viewer.y), quantize(viewer.z))
 }
 
 pub(crate) fn quat_to_na(rotation: Quat) -> nalgebra::UnitQuaternion<f32> {

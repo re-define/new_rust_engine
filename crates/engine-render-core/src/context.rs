@@ -179,13 +179,16 @@ impl<'a> RenderContext<'a> {
         // Look up the previous allocation only. Allocating it on a cold
         // frame creates an uninitialized buffer which appears live on reuse.
         let previous = if self.gpu_scene.view_history.accepts(signal) {
-            let pool = self.gpu_scene.targets.compute_buffers.lock().unwrap();
-            pool.get(names[ping ^ 1])
-                .filter(|b| b.size == bytes)
-                .map(|b| ComputeBuffer {
-                    id: rdg.import_graphics_compute(b.handle, false),
-                    address: b.device_address,
-                    fresh: false,
+            let mut pool = self.gpu_scene.targets.compute_buffers.lock().unwrap();
+            pool.get_mut(names[ping ^ 1])
+                .filter(|b| b.buffer.size == bytes)
+                .map(|b| {
+                    b.last_used_frame = self.snapshot.time.frame_id;
+                    ComputeBuffer {
+                        id: rdg.import_graphics_compute(b.buffer.handle, false),
+                        address: b.buffer.device_address,
+                        fresh: false,
+                    }
                 })
         } else {
             None
@@ -351,30 +354,57 @@ impl<'a> RenderContext<'a> {
         bytes: u64,
         indirect: bool,
     ) -> Result<ComputeBuffer> {
+        use crate::gpu_scene::CachedComputeBuffer;
         use std::collections::hash_map::Entry;
         let mut usage = BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST;
         if indirect {
             usage |= BufferUsage::INDIRECT_BUFFER;
         }
+        let frame_id = self.snapshot.time.frame_id;
         let mut pool = self.gpu_scene.targets.compute_buffers.lock().unwrap();
         let (buf, fresh) = match pool.entry(name) {
-            Entry::Occupied(e) => (e.into_mut(), false),
-            Entry::Vacant(e) => (
-                e.insert(engine_rhi_vulkan::GpuBuffer::new(
-                    self.gpu_scene.device.clone(),
-                    engine_rhi_vulkan::MemoryClass::Compute,
-                    name,
-                    bytes,
-                    usage,
-                    engine_rhi_vulkan::MemoryLocation::GpuOnly,
-                )?),
-                true,
-            ),
+            Entry::Occupied(e) => {
+                let entry = e.into_mut();
+                if entry.buffer.size == bytes && entry.buffer.usage.contains(usage) {
+                    entry.last_used_frame = frame_id;
+                    (&entry.buffer, false)
+                } else {
+                    // Auto-reallocate cleanly when a config toggle changes buffer size or usage.
+                    let replacement = engine_rhi_vulkan::GpuBuffer::new(
+                        self.gpu_scene.device.clone(),
+                        engine_rhi_vulkan::MemoryClass::Compute,
+                        name,
+                        bytes,
+                        usage,
+                        engine_rhi_vulkan::MemoryLocation::GpuOnly,
+                    )?;
+                    let old = std::mem::replace(&mut entry.buffer, replacement);
+                    entry.last_used_frame = frame_id;
+                    let retire_tl = self
+                        .gpu_scene
+                        .device
+                        .graphics_timeline_value
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        + engine_rhi_vulkan::MAX_FRAMES_IN_FLIGHT as u64;
+                    self.gpu_scene.deletions.push(retire_tl, old);
+                    (&entry.buffer, true)
+                }
+            }
+            Entry::Vacant(e) => {
+                let inserted = e.insert(CachedComputeBuffer {
+                    buffer: engine_rhi_vulkan::GpuBuffer::new(
+                        self.gpu_scene.device.clone(),
+                        engine_rhi_vulkan::MemoryClass::Compute,
+                        name,
+                        bytes,
+                        usage,
+                        engine_rhi_vulkan::MemoryLocation::GpuOnly,
+                    )?,
+                    last_used_frame: frame_id,
+                });
+                (&inserted.buffer, true)
+            }
         };
-        anyhow::ensure!(
-            buf.size == bytes && buf.usage.contains(usage),
-            "inconsistent compute allocation for {name}"
-        );
         let id = if fresh {
             rdg.track_buffer(buf.handle)
         } else {

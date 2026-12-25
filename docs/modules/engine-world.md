@@ -60,7 +60,7 @@ crates/engine-world/src/
     ├── resources.rs            # 单例资源 Resources 与惰性写刻度守卫 ResMut<R>
     ├── query_typed.rs          # Added<T>, Changed<T>, With<T>, Without<T>, ComponentDelta<T>
     ├── select.rs               # 别名安全稀疏批量可变借用 select_mut / select_pair_mut 与 column_reader
-    └── schedule.rs             # 10 阶段 Phase, SystemSet 与读写冒险图编译
+    └── schedule.rs             # 10 阶段 Phase, SystemSet, 自适应 WaveCost 并行门控与读写冒险图编译
         ├── query.rs            # QueryBuilder 与页视图 PageView
         └── execute.rs          # 基于 ScopedJobGraph 的无波次屏障并行 DAG 执行器
 ```
@@ -103,8 +103,9 @@ crates/engine-world/src/
 - **量化位姿早退哈希（`StreamPlan::quantized_hash`）**：除主相机位置/朝向与额外原点外，同步纳入每个 `StreamingSource` 的量化 `forward` 航向/俯仰桶与 `sector_half_angle_rad`，原地旋转锥形流式源可即时失效缓存并触发新扇区加载。
 - **只读延迟钩子契约（`HookQueue`）**：
   - `OnAdd / OnInsert / OnReplace / OnRemove` 钩子签名固定为 `Fn(&World, HookContext, &mut HookQueue)`——物理上无法在原型迁移中途重入获取 `&mut World`；所有级联结构操作排入 `HookQueue`，在最外层结构作用域退出（`flush_depth == 0`）时 FIFO 统一冲刷。
-- **多消费者消息契约（`MessageCursor<M>`）**：
+- **多消费者消息契约（`MessageCursor<M>`）与自适应并行门控（`WaveCost`）**：
   - 发送方写入 `world.send_message(msg)`；任意数量独立子系统各自持有 `MessageCursor<M>` 非破坏性读取并可调用 `world.messages_missed(&cursor)` 检测环形纪元溢出。
+  - `engine_world::WaveCost` 为 `Schedule::run_typed_region`（以及 `engine-runtime` 的 `WorldSystemGraph`）提供统一的 EMA 自适应多线程分派门控：仅当历史平滑耗时超过阈值时才将类型化区间送入 `WorkerPool` 并行执行，消除微任务调度开销。
 
 ---
 

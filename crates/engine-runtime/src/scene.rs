@@ -48,18 +48,46 @@ impl CellBatch {
     }
 }
 
+/// Pure-CPU scene build context for offline asset baking (`--bake-dags`) and world cell
+/// cooking (`--cook-cells`) without initializing Vulkan, swapchains, render threads, or
+/// physics threads.
+pub struct CpuSceneContext {
+    pub world: World,
+    pub assets: Arc<AssetRegistry>,
+    pub io: engine_jobs::io::IoPool,
+    pub workers: Arc<engine_jobs::WorkerPool>,
+    pub render_config: RenderConfig,
+    pub world_graph: crate::WorldSystemGraph,
+    pub systems: engine_world::Schedule,
+    pub(crate) bodies: crate::simulation::BodyBindings,
+    pub locomotion_sets:
+        std::collections::HashMap<engine_core::AssetId, (Arc<MotionBank>, TraitStack)>,
+    pub higen: Option<crate::HiGenRuntime>,
+}
+
+enum BuildTarget<'a> {
+    Runtime(&'a mut EngineRuntime),
+    Cpu(&'a mut CpuSceneContext),
+}
+
 /// Content creation API. Render, physics and job threads stay private to the runtime.
 pub struct SceneBuilder<'a> {
-    runtime: &'a mut EngineRuntime,
+    target: BuildTarget<'a>,
     cells: Option<CellBatch>,
 }
 
 impl SceneBuilder<'_> {
     pub fn world(&mut self) -> &mut World {
-        &mut self.runtime.world
+        match &mut self.target {
+            BuildTarget::Runtime(rt) => &mut rt.world,
+            BuildTarget::Cpu(ctx) => &mut ctx.world,
+        }
     }
     pub fn assets(&self) -> Arc<AssetRegistry> {
-        Arc::clone(&self.runtime.assets)
+        match &self.target {
+            BuildTarget::Runtime(rt) => Arc::clone(&rt.assets),
+            BuildTarget::Cpu(ctx) => Arc::clone(&ctx.assets),
+        }
     }
     /// Cooked render archives provide the original placements. Builders can
     /// still register their mesh library, but can skip expanding the world.
@@ -74,43 +102,77 @@ impl SceneBuilder<'_> {
         }
     }
     pub fn render_config(&mut self) -> &mut RenderConfig {
-        &mut self.runtime.render_config
+        match &mut self.target {
+            BuildTarget::Runtime(rt) => &mut rt.render_config,
+            BuildTarget::Cpu(ctx) => &mut ctx.render_config,
+        }
     }
     pub fn register_physics_body(&mut self, body: PhysicsBodySpawn) {
-        self.runtime.register_physics_body(body);
+        match &mut self.target {
+            BuildTarget::Runtime(rt) => rt.register_physics_body(body),
+            BuildTarget::Cpu(ctx) => ctx.bodies.register(&mut ctx.world, body),
+        }
     }
     /// Install a runtime `engine-procgen` `HiGen` multi-tier procedural scatter layer mounting into `FastGeoPage`s.
     pub fn install_higen(&mut self, runtime: crate::HiGenRuntime) {
-        self.runtime.install_higen(runtime);
+        match &mut self.target {
+            BuildTarget::Runtime(rt) => rt.install_higen(runtime),
+            BuildTarget::Cpu(ctx) => ctx.higen = Some(runtime),
+        }
     }
     /// Register named world tasks with dependencies on engine systems.
     pub fn world_graph(&mut self) -> &mut crate::WorldSystemGraph {
-        &mut self.runtime.world_graph
+        match &mut self.target {
+            BuildTarget::Runtime(rt) => &mut rt.world_graph,
+            BuildTarget::Cpu(ctx) => &mut ctx.world_graph,
+        }
     }
     /// Register ECS schedule systems executing within a specific [`engine_world::Phase`].
     pub fn systems(&mut self) -> &mut engine_world::Schedule {
-        &mut self.runtime.systems
+        match &mut self.target {
+            BuildTarget::Runtime(rt) => &mut rt.systems,
+            BuildTarget::Cpu(ctx) => &mut ctx.systems,
+        }
     }
-    /// Install an [`crate::EnginePlugin`] onto the underlying runtime.
+    /// Install an [`crate::EnginePlugin`] onto the underlying runtime (no-op in pure-CPU build mode).
     pub fn add_plugin(&mut self, plugin: impl crate::EnginePlugin) -> Result<()> {
-        self.runtime.add_plugin(plugin)
+        match &mut self.target {
+            BuildTarget::Runtime(rt) => rt.add_plugin(plugin),
+            BuildTarget::Cpu(_) => Ok(()),
+        }
     }
-    /// Register a typed [`crate::UiCommand`] handler on the underlying runtime.
+    /// Register a typed [`crate::UiCommand`] handler on the underlying runtime (no-op in pure-CPU build mode).
     pub fn register_ui_command_handler<T: Send + Sync + 'static>(
         &mut self,
         handler: impl FnMut(&mut EngineRuntime, T) + Send + Sync + 'static,
     ) {
-        self.runtime.register_ui_command_handler::<T>(handler);
+        if let BuildTarget::Runtime(rt) = &mut self.target {
+            rt.register_ui_command_handler::<T>(handler);
+        }
     }
     pub fn add_agent(&mut self, npc: NpcAgent) {
-        self.runtime.add_agent(npc);
+        match &mut self.target {
+            BuildTarget::Runtime(rt) => {
+                rt.add_agent(npc);
+            }
+            BuildTarget::Cpu(ctx) => {
+                crate::simulation::bind_agent(&mut ctx.world, npc);
+            }
+        }
     }
     /// Override per-module simulation activation bands (Physics, UAF, Mover, AI) for this scene.
     pub fn set_simulation_activation(
         &mut self,
         activation: crate::SimulationActivationConfig,
     ) -> Result<()> {
-        self.runtime.set_simulation(activation)
+        match &mut self.target {
+            BuildTarget::Runtime(rt) => rt.set_simulation(activation),
+            BuildTarget::Cpu(ctx) => {
+                activation.validate()?;
+                ctx.world.insert_resource(activation);
+                Ok(())
+            }
+        }
     }
     /// Optional skeleton-specific bank and graph. Other rigs keep using the scene default.
     pub fn set_locomotion_for_skeleton(
@@ -119,9 +181,14 @@ impl SceneBuilder<'_> {
         bank: Arc<MotionBank>,
         stack: TraitStack,
     ) {
-        self.runtime
-            .locomotion_sets
-            .insert(skeleton.id, (bank, stack));
+        match &mut self.target {
+            BuildTarget::Runtime(rt) => {
+                rt.locomotion_sets.insert(skeleton.id, (bank, stack));
+            }
+            BuildTarget::Cpu(ctx) => {
+                ctx.locomotion_sets.insert(skeleton.id, (bank, stack));
+            }
+        }
     }
 }
 
@@ -332,8 +399,13 @@ impl<S> ScenePackage<S> {
 
     /// Export the current registered sources, never the simulated live rows.
     /// Publish the manifest last so an incomplete cook cannot be discovered.
-    pub fn cook_cells(mut self, runtime: &EngineRuntime, out: &Path, npcs: usize) -> Result<usize> {
-        let world = &runtime.world;
+    pub fn cook_cells(
+        mut self,
+        world: &World,
+        assets: &AssetRegistry,
+        out: &Path,
+        npcs: usize,
+    ) -> Result<usize> {
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -341,12 +413,9 @@ impl<S> ScenePackage<S> {
             .with_context(|| format!("create new package {}", out.display()))?;
         self.manifest.chunks.clear();
         let catalog = PathBuf::from("static.rpack");
-        self.manifest.render_blocks = engine_render_core::static_scene::archive::cook(
-            world,
-            &runtime.assets,
-            &out.join(&catalog),
-        )?
-        .then_some(catalog);
+        self.manifest.render_blocks =
+            engine_render_core::static_scene::archive::cook(world, assets, &out.join(&catalog))?
+                .then_some(catalog);
         self.manifest.npcs = npcs;
         let mut cells: Vec<_> = world.blueprints().iter().collect();
         cells.sort_unstable_by_key(|(c, _)| (c.z, c.x, c.y));
@@ -370,6 +439,73 @@ impl<S> ScenePackage<S> {
         Ok(self.manifest.chunks.len())
     }
 
+    /// Build a scene package purely on the CPU without creating a Vulkan device,
+    /// swapchain, render thread, or physics thread. Used by headless `--bake-dags`
+    /// and `--cook-cells` in zero-GPU environments.
+    pub fn build_cpu(
+        &self,
+        assets: &Path,
+        npcs: usize,
+        dag_cache_dir: Option<PathBuf>,
+    ) -> Result<(CpuSceneContext, S)> {
+        let defaults = EngineConfig::default();
+        self.manifest.simulation.validate()?;
+        let io = engine_jobs::io::IoPool::new(self.manifest.streaming.io_workers, Default::default())?;
+        let workers = Arc::new(engine_jobs::WorkerPool::from_config(
+            engine_jobs::PoolConfig::new("cpu-scene-worker", defaults.worker_threads),
+        ));
+        let mut world = World::new(self.manifest.streaming, defaults.world_arena_mib)?;
+        crate::simulation::register_runtime_ecs_metadata(&mut world);
+        world.set_io_pool(&io);
+        if let Some(dir) = &dag_cache_dir {
+            world.insert_resource(engine_render_core::static_scene::ReductionCache::new(dir));
+        }
+        world.insert_resource(self.manifest.simulation);
+        world.insert_resource(crate::SceneQueries::default());
+
+        let mut ctx = CpuSceneContext {
+            world,
+            assets: AssetRegistry::new(),
+            io,
+            workers,
+            render_config: RenderConfig::default(),
+            world_graph: crate::WorldSystemGraph::default(),
+            systems: engine_world::Schedule::default(),
+            bodies: crate::simulation::BodyBindings::default(),
+            locomotion_sets: std::collections::HashMap::new(),
+            higen: None,
+        };
+        let mut builder = SceneBuilder {
+            target: BuildTarget::Cpu(&mut ctx),
+            cells: self
+                .manifest
+                .render_blocks
+                .is_none()
+                .then(CellBatch::default),
+        };
+        let state = (self.build)(&mut builder, assets, npcs)
+            .with_context(|| format!("building scene {} (pure CPU)", self.label()))?;
+        if let Some(cells) = builder.cells {
+            cells
+                .install(&mut ctx.world, &ctx.assets, &self.manifest.chunks)
+                .with_context(|| format!("publishing cells for {}", self.label()))?;
+        }
+        if let Some(file) = &self.manifest.render_blocks {
+            engine_render_core::static_scene::archive::install(
+                &mut ctx.world,
+                &ctx.assets,
+                &ctx.io,
+                self.directory.join(file),
+            )?;
+        }
+        for chunk in &self.manifest.chunks {
+            let [x, y, z] = chunk.coord;
+            ctx.world
+                .register_chunk_file(glam::IVec3::new(x, y, z), self.directory.join(&chunk.file));
+        }
+        Ok((ctx, state))
+    }
+
     /// Each load gets a fresh world. A failed build drops the incomplete runtime.
     pub fn load(
         &self,
@@ -388,7 +524,7 @@ impl<S> ScenePackage<S> {
             create(config)?
         };
         let mut builder = SceneBuilder {
-            runtime: &mut runtime,
+            target: BuildTarget::Runtime(&mut runtime),
             cells: self
                 .manifest
                 .render_blocks
@@ -554,6 +690,54 @@ mod tests {
             *bad.pointer_mut(key).unwrap() = value;
             assert!(parse(&bad).is_err(), "{key}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn build_cpu_and_cook_cells_run_without_vulkan() -> Result<()> {
+        let mut r = SceneRegistry::default();
+        let build: Build<usize> = |b, _, npcs| {
+            let mesh = b
+                .assets()
+                .insert_named("cpu_cube", engine_assets::primitives::unit_cube())
+                .id;
+            b.publish_cells([ChunkBlueprint {
+                coord: glam::IVec3::ZERO,
+                detail_entities: vec![engine_world::EntitySpawnDesc {
+                    mesh,
+                    world_position: DVec3::new(2.0, 0.0, 2.0),
+                    tags: engine_core::EntityTags::SPATIALLY_LOADED
+                        | engine_core::EntityTags::VISIBLE,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }]);
+            Ok(npcs)
+        };
+        r.register("cpu_demo", build, |eye| eye)?;
+        let spec = serde_json::json!({
+            "version": 1, "title": "CpuDemo", "builder": "cpu_demo", "npcs": 3,
+            "camera": {"tour_seconds": 1, "fly_speed": 2, "fov_y_degrees": 60, "near": 0.1, "keys": [
+                {"t": 0, "eye": [0, 0, 1], "target": [0, 0, 0]},
+                {"t": 1, "eye": [1, 0, 1], "target": [1, 0, 0]}
+            ]}
+        });
+        let pkg = r.parse(&spec.to_string(), Path::new("cpu_demo/scene.json"))?;
+        let (ctx, count) = pkg.build_cpu(Path::new("."), 3, None)?;
+        assert_eq!(count, 3);
+        assert_eq!(ctx.world.blueprints().len(), 1);
+        assert!(ctx.assets.type_revision::<engine_assets::MeshAsset>() >= 1);
+
+        let dir = std::env::temp_dir().join(format!(
+            "new_rust_engine_cpu_cook_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cooked = pkg.cook_cells(&ctx.world, &ctx.assets, &dir, 3)?;
+        assert_eq!(cooked, 1);
+        assert!(dir.join("scene.json").is_file());
+        assert!(dir.join("cell_0_0.wcell").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

@@ -136,6 +136,7 @@ pub struct GpuCamera {
 pub(crate) struct CameraPacket {
     pub camera: GpuCamera,
     pub root_addresses: [u64; crate::geometry_streaming::GEOM_ROOT_BANKS],
+    pub stream_addresses: [u64; crate::geometry_streaming::GEOM_STREAM_BANKS],
 }
 
 /// Previous projection in current primary-light order. Local indices are

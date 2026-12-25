@@ -589,7 +589,8 @@ uint64_t geomPageBda(GpuCamera cam, uint packed) {
         uint64_t base = ((uint64_t*)cam.geom_root_table_bda)[phys_slot / GEOM_ROOT_BANK_PAGES];
         return base + uint64_t(phys_slot % GEOM_ROOT_BANK_PAGES) * uint64_t(ROOT_PAGE_BYTES);
     }
-    return cam.geom_stream_pool_bda + uint64_t(phys_slot) * uint64_t(STREAMING_PAGE_BYTES);
+    uint64_t base = ((uint64_t*)cam.geom_stream_pool_bda)[phys_slot / GEOM_STREAM_BANK_PAGES];
+    return base + uint64_t(phys_slot % GEOM_STREAM_BANK_PAGES) * uint64_t(STREAMING_PAGE_BYTES);
 }
 
 uint geomPageLocalCluster(uint packed) {

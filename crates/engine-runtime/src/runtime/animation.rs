@@ -112,90 +112,99 @@ impl EngineRuntime {
     pub(super) fn evaluate_animation(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let camera = frame.camera;
         let dt = frame.ctx.dt();
-        let anim = &mut self.animation;
-        anim.rigs.invalidate_changed(&self.assets);
-        anim.selection.clear();
-        let mut resize = false;
-        // Neighbouring actors usually share a skeleton. Refresh the binding once
-        // per contiguous run, preserving selection order and all per-actor slots.
-        for group in anim.inputs.chunk_by(same_skeleton) {
-            let skeleton = group[0].skeleton;
-            let bank = self.locomotion_sets.get(&skeleton).map(|s| &s.0);
-            anim.rigs.ensure(&self.assets, skeleton, bank);
-            let rig = anim.rigs.entries.get(&skeleton);
-            for input in group {
-                anim.selection.push(self.agent_ids[input.index]);
-                if let Some(rig) = rig {
-                    resize |= anim
-                        .publication
-                        .size_changed(input.index, rig.skeleton.joint_names.len());
+        let roster = self
+            .world
+            .remove_resource::<simulation::AgentRoster>()
+            .unwrap_or_default();
+        let res = (|| -> Result<()> {
+            let anim = &mut self.animation;
+            anim.rigs.invalidate_changed(&self.assets);
+            anim.selection.clear();
+            let mut resize = false;
+            // Neighbouring actors usually share a skeleton. Refresh the binding once
+            // per contiguous run, preserving selection order and all per-actor slots.
+            for group in anim.inputs.chunk_by(same_skeleton) {
+                let skeleton = group[0].skeleton;
+                let bank = self.locomotion_sets.get(&skeleton).map(|s| &s.0);
+                anim.rigs.ensure(&self.assets, skeleton, bank);
+                let rig = anim.rigs.entries.get(&skeleton);
+                for input in group {
+                    anim.selection.push(roster.0[input.index]);
+                    if let Some(rig) = rig {
+                        resize |= anim
+                            .publication
+                            .size_changed(input.index, rig.skeleton.joint_names.len());
+                    }
                 }
             }
-        }
-        anim.rigs.consumers.refresh(
-            &mut self.world,
-            &self.assets,
-            &self.agent_ids,
-            None,
-            &mut anim.rigs.entries,
-        )?;
-        // Keep both foliage palettes at fixed offsets before character data.
-        // Keep the actual wind pose, including the previous wind strength.
-        let has_wind = self.world.has_foliage_entities()
-            || self
-                .world
-                .resource::<engine_render_core::static_scene::StaticScene>()
-                .is_some_and(|scene| scene.has_wind);
-        let foliage = has_wind.then(|| {
-            evaluate_foliage_wind_palettes(frame.ctx.time.game_end_s as f32, camera.wind_strength)
-        });
-        let foliage_size = foliage.as_ref().map_or(0, |m| m.len() * 2);
-        let recycled = self
-            .extraction_cache
-            .resume_frame(self.render_thread.take_buffers());
-        let mut skin_matrices = anim.prepare_palettes(
-            &self.world,
-            &self.agent_ids,
-            frame.ctx.time.frame_id,
-            foliage_size,
-            resize,
-            recycled,
-        )?;
-        let (foliage_skin_base, prev_foliage_skin_base) = if let Some(curr) = foliage {
-            let curr_len = curr.len() as u32;
-            skin_matrices[..curr.len()].copy_from_slice(&curr);
-            let previous =
-                if !frame.ctx.time.resets_history() && self.last_foliage_pose.len() == curr.len() {
+            anim.rigs.consumers.refresh(
+                &mut self.world,
+                &self.assets,
+                &roster.0,
+                None,
+                &mut anim.rigs.entries,
+            )?;
+            // Keep both foliage palettes at fixed offsets before character data.
+            // Keep the actual wind pose, including the previous wind strength.
+            let has_wind = self.world.has_foliage_entities()
+                || self
+                    .world
+                    .resource::<engine_render_core::static_scene::StaticScene>()
+                    .is_some_and(|scene| scene.has_wind);
+            let foliage = has_wind.then(|| {
+                evaluate_foliage_wind_palettes(
+                    frame.ctx.time.game_end_s as f32,
+                    camera.wind_strength,
+                )
+            });
+            let foliage_size = foliage.as_ref().map_or(0, |m| m.len() * 2);
+            let recycled = self
+                .extraction_cache
+                .resume_frame(self.render_thread.take_buffers());
+            let mut skin_matrices = anim.prepare_palettes(
+                &self.world,
+                &roster.0,
+                frame.ctx.time.frame_id,
+                foliage_size,
+                resize,
+                recycled,
+            )?;
+            let (foliage_skin_base, prev_foliage_skin_base) = if let Some(curr) = foliage {
+                let curr_len = curr.len() as u32;
+                skin_matrices[..curr.len()].copy_from_slice(&curr);
+                let previous = if !frame.ctx.time.resets_history()
+                    && self.last_foliage_pose.len() == curr.len()
+                {
                     &self.last_foliage_pose
                 } else {
                     &curr
                 };
-            skin_matrices[curr.len()..foliage_size].copy_from_slice(previous);
-            self.last_foliage_pose = curr;
-            (Some(0), Some(curr_len))
-        } else {
-            self.last_foliage_pose.clear();
-            (None, None)
-        };
+                skin_matrices[curr.len()..foliage_size].copy_from_slice(previous);
+                self.last_foliage_pose = curr;
+                (Some(0), Some(curr_len))
+            } else {
+                self.last_foliage_pose.clear();
+                (None, None)
+            };
 
-        // Copy the last displayed palettes directly into the immutable frame before
-        // workers overwrite the actors' persistent palettes. Sleepers alias the resident slice.
-        let entity_prev_skin_slices = &mut anim.publication.previous;
-        let mut jobs = Vec::with_capacity(anim.inputs.len());
-        let mut selected = self
-            .world
-            .select_mut::<UafInstance>(&anim.selection)?
-            .into_iter();
-        for group in anim.inputs.chunk_by(same_skeleton) {
-            let skeleton = group[0].skeleton;
-            let binding = anim.rigs.entries.get(&skeleton);
-            let stack = self
-                .locomotion_sets
-                .get(&skeleton)
-                .map_or(&self.uaf_stack, |s| &s.1);
-            for (input, instance) in group.iter().zip(&mut selected) {
-                let Some(uaf) = instance else { continue };
-                let entity = self.agent_ids[input.index];
+            // Copy the last displayed palettes directly into the immutable frame before
+            // workers overwrite the actors' persistent palettes. Sleepers alias the resident slice.
+            let entity_prev_skin_slices = &mut anim.publication.previous;
+            let mut jobs = Vec::with_capacity(anim.inputs.len());
+            let mut selected = self
+                .world
+                .select_mut::<UafInstance>(&anim.selection)?
+                .into_iter();
+            for group in anim.inputs.chunk_by(same_skeleton) {
+                let skeleton = group[0].skeleton;
+                let binding = anim.rigs.entries.get(&skeleton);
+                let stack = self
+                    .locomotion_sets
+                    .get(&skeleton)
+                    .map_or(&self.uaf_stack, |s| &s.1);
+                for (input, instance) in group.iter().zip(&mut selected) {
+                    let Some(uaf) = instance else { continue };
+                    let entity = roster.0[input.index];
                 let Some(rig) = binding else {
                     if let Some(&slice) = anim.publication.current.get(&entity) {
                         entity_prev_skin_slices.insert(entity, slice);
@@ -310,6 +319,9 @@ impl EngineRuntime {
         frame.foliage = (foliage_skin_base, prev_foliage_skin_base);
         frame.skins = skin_matrices;
         Ok(())
+        })();
+        self.world.insert_resource(roster);
+        res
     }
     /// PrePhysics pose publication: copies evaluated UAF palettes into `frame.skins`
     /// and prepares kinematic bone targets / dynamic `JointDrive` motors before `PhysicsSimulation`.
@@ -318,9 +330,13 @@ impl EngineRuntime {
         let phys_in = &mut frame.physics;
         let skin_matrices = &mut frame.skins;
         {
+            let roster = self
+                .world
+                .resource::<simulation::AgentRoster>()
+                .map_or(&[][..], |r| r.0.as_slice());
             let mut poses = self.world.column_reader::<UafInstance>();
             for input in &anim.inputs {
-                let entity = self.agent_ids[input.index];
+                let entity = roster[input.index];
                 let Some(uaf) = poses(entity) else { continue };
                 if uaf.palette.is_empty() {
                     continue;
@@ -362,10 +378,14 @@ impl EngineRuntime {
         let dt = frame.ctx.dt();
         let anim = &mut self.animation;
         let skin_matrices = &mut frame.skins;
+        let roster = self
+            .world
+            .remove_resource::<simulation::AgentRoster>()
+            .unwrap_or_default();
         if !anim.physical.is_empty() {
             let entity_skin_slices = &anim.publication.current;
             for input in &anim.inputs {
-                let entity = self.agent_ids[input.index];
+                let entity = roster.0[input.index];
                 let Some(state) = anim.physical.get_mut(&entity) else {
                     continue;
                 };
@@ -406,7 +426,7 @@ impl EngineRuntime {
             }
         }
         for input in &anim.inputs {
-            let entity = self.agent_ids[input.index];
+            let entity = roster.0[input.index];
             // Check read-only before calling `component_mut` so actors without a `UafModule`
             // do not bump ECS `change_tick` and invalidate `PosePublication`'s dormant cache!
             if !self
@@ -424,6 +444,7 @@ impl EngineRuntime {
                 module.flush_main_thread_actions();
             }
         }
+        self.world.insert_resource(roster);
         Ok(())
     }
     pub(super) fn attach_sockets(&mut self, frame: &mut Frame<'_>) -> Result<()> {

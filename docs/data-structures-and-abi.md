@@ -76,6 +76,10 @@ $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}}
 - **`GBuf_Normal`（`RGBA16F`，8 B/px）**：`.xy = octEncode(world_normal)`，`.z = clamp(filtered_roughness, 0.08, 0.99)`，`.w = -1.0` (天空) / `0.0` (网格) / `> 0.0` (体素 SGGX 因子)。
 - **`MotionVectors`（`RGBA16F`，8 B/px）**：`.xy` 去抖动 UV 速度，`.z` 预期历史视空间 `w`，`.w` 表面哈希标签 (`1..=2048`)。
 - **`cluster_args`（1,296 B = `324 × u32`）**：集中承载双遍 BVH 遍历、实例/集群遮挡剔除、软硬三角形/体素砖块分派、6 层递归曲面细分与 VSM 重试的全部 GPU 间接绘制/派发参数字。
+- **帧内可见性 & VSM 瞬态队列与按需显存池（`engine-render-core`）**：
+  - 12 条可见性中间队列（`DEFERRED_OCCLUDED`、`BVH_NODES_A/B`、`BVH_DEFERRED`、`CLUSTER_CANDIDATES/DEFERRED`、`BRICK_VIS/SOFT_UNSORTED`、`TESS_*`）与 5 条 VSM 阴影队列（`VSM_BVH_NODES_A/B`、`VSM_CLUSTER_CANDIDATES`、`VSM_NEAR/FAR_TRIANGLES`）全部由 `TransientBufferPool` 按单帧 Pass 区间别名装箱（与 Lighting/GI/Post 缓冲共享物理堆）；
+  - `.ndag` 流式页池采用 `8 × 32 MiB` 按需分段 Bank（`GEOM_STREAM_BANK_PAGES = 256`），着色器 `geomPageBda` 经 `stream_addresses[phys_slot / 256]` 寻址；
+  - `brick_vis/soft_pass1/2_buf` 启动仅挂载 64 B 共享哑缓冲，仅当存在体素资产时惰性升级；`DirtyPatches` 与 `SkinsBank` 从 `512 KiB` 起按 $2\times$ 动态扩容；`FrameRenderTargets::compute_buffers` 附带 32 帧未访问 LRU 自动 GC 与尺寸变更自动重分配。
 - **`GpuFeedbackPacket`（568 B = `142 × u32`）** 与 **流式请求哈希表 `FEEDBACK_BYTES`（32,776 B = `1 + 4096` 个 8B 开放寻址原子桶）**。
 
 ---
@@ -90,7 +94,7 @@ $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}}
 | 2 | `GpuSkinVertex` | `engine_assets::GpuSkinVertex` | **8 B** | `joints_u8x4: uint` (+0), `weights_u8x4: uint` (+4, 精确和 255) |
 | 3 | `GpuMeshTableEntry` | `engine_render_core::GpuMeshTableEntry` | **40 B** | `vertex_bda`, `skin_verts_bda`, `index_bda`, `cluster_asset_bda` (4×8B), `mesh_flags`, `index_count` |
 | 4 | `GpuPrevModel` | `engine_render_core::GpuPrevModel` | **48 B** | 3×4 行主序上一帧相机/场景原点相对仿射矩阵 `row0..2` |
-| 5 | `GpuCamera` | `engine_render_core::GpuCamera` | **880 B** | 相机矩阵组、6 视锥平面、太阳/风场/曝光响应、`scene_origin_delta` 及全局表 BDA 根指针（外包 `CameraPacket` = **1,008 B**） |
+| 5 | `GpuCamera` | `engine_render_core::GpuCamera` | **880 B** | 相机矩阵组、6 视锥平面、太阳/风场/曝光响应、`scene_origin_delta` 及全局表 BDA 根指针（外包 `CameraPacket` = **1,072 B**，尾挂 `root_addresses: [u64; 16]` + `stream_addresses: [u64; 8]` 按需分 Bank 表，`geom_stream_pool_bda` 指向 `stream_addresses`） |
 | 6 | `GpuAtmosphereParams` | `snapshot::AtmosphereFrame` | **96 B** | 空中透视/气辉、地平线薄雾、云层高度/风速、大气全局参数与云图槽位 |
 | 7 | `GpuStylizedParams` | `engine_render_core::GpuStylizedParams` | **112 B** | 高饱和明暗交界线 `penumbra_*`、阴影冷暖着色、天顶/地平线渐变与多瓣积云受光参数 |
 | 8 | `GpuLight` | `engine_render_core::GpuLight` | **64 B** | `align(64)`：`pos_and_range`, `dir_and_type`, `color_and_power`, `shape_params`（`.w` 无损位打包阴影/双面/动态位与 21-bit 稳定随机键） |

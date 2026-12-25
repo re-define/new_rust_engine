@@ -35,8 +35,8 @@ flowchart TD
 | **Layer 1** | **7** | `engine-assets`, `engine-procgen`, `engine-world`, `engine-physics`, `engine-mover`, `engine-uaf`, `engine-vfx` | 开放资产注册表、`.ndag` v12 / `.vtex` v5 烘焙、程序化植物/岩体/HiGen、三态 World Partition + 32 KiB 分页并行 ECS、同步双 `Qbvh` 查询 + 异步 Rapier 刚体、Mover 2.0 运动学、UE6 UAF 动画 VM、Niagara 特效帧包编译。**零渲染器 / 零 Vulkan 依赖；`engine-uaf` 与 `engine-mover`/`engine-physics` 零直接依赖**。 |
 | **Layer 2** | **4** | `engine-rhi`, `engine-rhi-vulkan`, `engine-rdg`, `engine-render-core` | 零后端依赖的 `engine-rhi` 契约与 `engine-rdg` 四阶段多队列图编译器；Vulkan 1.3 单 Bindless + 64-bit BDA + 3 队列/4 Timeline 后端；`engine-render-core` 持久双端 `GPUScene`、混合 NV-CLAS/KHR `RayScene`、NDAG/SVT/RVT 流式与去中心化特性宿主。 |
 | **Layer 3** | **8** | `render-geometry`, `render-material`, `render-shadow`, `render-lighting`, `render-denoise`, `render-effects`, `render-post`, `render-ngx` | 每个渲染特性包各自编译私有 SPIR-V、通过 `PipelineRegistry` / `FeatureStorage` 自治管线与显存，仅通过 `RenderBlackboard` 与 `prod::*` 令牌交互。**特性包之间禁止互相依赖；除原生 C++ SDK 桥接器 `render-ngx` 外，其余 7 个特性包禁止依赖 `engine-rhi-vulkan` 或 `ash`**。 |
-| **Layer 4** | **4** | `engine-baker`, `engine-harness`, `engine-ui`, `engine-runtime` | 纯 CPU 无头烘焙器 `engine-baker`、无头评测/录屏工具 `engine-harness`、**仅依赖 `engine-telemetry`** 的 GPUI 桌面工作台 `engine-ui`，以及唯一负责将所有模拟与渲染模块接线组装的 `engine-runtime`。 |
-| **Layer 5** | **3** | `scene-afterlight`, `scene-meadow`, `citadel-studio` | 声明式 `ScenePackage` 场景内容包（赛博朋克都市/武术竞技场、吉卜力四季草甸）与 10 模式可执行宿主 `citadel-studio`。任何 `engine-*` 或 `render-*` 严禁反向依赖 `scene-*`。 |
+| **Layer 4** | **4** | `engine-baker`, `engine-harness`, `engine-ui`, `engine-runtime` | 纯 CPU 无头烘焙器 `engine-baker`、无头基准/抓帧/闪烁审计/系统图/流式 MP4 录屏评测包 `engine-harness`、**仅依赖 `engine-telemetry`** 的 GPUI 桌面工作台 `engine-ui`，以及提供完整 GPU `EngineRuntime` 与纯 CPU 无头 `CpuSceneContext` 的 `engine-runtime`。 |
+| **Layer 5** | **3** | `scene-afterlight`, `scene-meadow`, `citadel-studio` | 声明式 `ScenePackage` 场景内容包（赛博朋克都市/武术竞技场、吉卜力四季草甸）与 10 模式可执行宿主 `citadel-studio`（`ui` 为可选 Cargo Feature，`--no-default-features` 可零 `gpui` 纯无头编译）。任何 `engine-*` 或 `render-*` 严禁反向依赖 `scene-*`。 |
 
 ---
 
@@ -73,7 +73,7 @@ sequenceDiagram
 
 ### 并发隔离与防死锁不变量
 
-1. **双计算 `WorkerPool` 物理隔离**：模拟侧（`NpcMover`、UAF `evaluate_pose_jobs`、ECS `Schedule`）与渲染侧（`PipelineRegistry` 并行编译、硬件光栅批次与连续 $\ge 8$ 个 Compute Pass 的并行次级命令缓冲录制）拥有**各自独立的 `WorkerPool`**，从物理上根除游戏线程与渲染线程互相争抢工作线程导致的帧时间抖动或嵌套等待死锁。
+1. **统一引擎级 Chase-Lev 工作窃取 `WorkerPool`**：GT 模拟侧（`NpcMover`、UAF `evaluate_pose_jobs`、ECS `Schedule` 带 `WaveCost` 自适应门控）与 RT 渲染侧（`PipelineRegistry` 并行编译、并行次级命令缓冲录制与光追任务）共享统一 `WorkerPool`，消除 8 核机器上的双池线程超配；Worker 线程派生的子任务与 `ScopedJobGraph` 解锁后继通过线程局部 `ActiveWorker` 直推 Chase-Lev 本地 LIFO 双端队列（其他空闲 Worker 经 `Stealer` 偷取），`parallel_for` 基于栈上 `AtomicUsize` 区间游标实现零装箱负载均衡；`IoPool` 强制累计字节配额防超读。
 2. **背压有界单步通道（`bounded(1)`）**：`GT -> PT`、`GT -> RT` 与 `RT -> RHI` 均采用有界深度控制（GPU 端严格限制 `MAX_FRAMES_IN_FLIGHT = 2`），既实现 CPU-GPU 全重叠吞吐，又防止输入到显示的帧延迟失控累积。
 3. **无锁输入/遥测隔离**：UI 主线程仅操作原子 `InputRingBuffer` 与 `TripleBuffer<TelemetrySnapshot>`，窗口拖拽、面板重绘或失焦消息泵绝不阻塞引擎模拟或 Vulkan 呈现。
 
@@ -87,8 +87,8 @@ sequenceDiagram
 2. **三态空间流式与程序化生态（`WorldStreaming`）**：
    - `WorldPartition` 根据俯仰极点平滑扇形视图 `StreamView` 与速度调制优先级推进区块在 `Unloaded <-> Loaded <-> Activated` 间迁移（大区块在 `Loaded` 态分多帧不可见构建，进入激活圈时 O(1) 零 I/O 切入世界）；
    - `HiGenRuntime` 推进多层级 `HiGenScheduler`，将新生成的植被/岩体挂载为零 ECS 实体的 `FastGeoPage`。
-3. **四域独立迟滞激活与 250 桶背景仿真（`AgentActivity`）**：Physics、Animation、Mover、AI 各自按独立的 `enter_m / exit_m` 水平滞回圈激活 `SystemActivity` 位掩码；远景非活跃个体由 `LodBucketScheduler` 按 250 桶硬数量配额与 $\pm 10\%$ 抖动周期错峰轮询。
-4. **同步空间查询与并行运动学（`SceneQuery -> NpcMover`）**：构建包含多子步运动学平台包络的只读 `QueryView`，在 `WorkerPool` 中并行执行角色胶囊体 3 次迭代 Sweep & Slide、自动上台阶、四阶段 Vault/Mantle 探测以及 `StepGraph` 固定步 UAF 根运动握手。
+3. **四域独立迟滞激活与 250 桶背景仿真（`AgentActivity`）**：所有代理实体句柄统一托管于 `World` 原生 `AgentRoster` 资源；Physics、Animation、Mover、AI 各自按独立的 `enter_m / exit_m` 水平滞回圈激活 `SystemActivity` 位掩码；远景非活跃个体由 `LodBucketScheduler` 按 250 桶硬数量配额与 $\pm 10\%$ 抖动周期错峰轮询。
+4. **同步空间查询与并行运动学（`SceneQuery -> NpcMover`）**：构建三维 128 m 动态原点与 4 km 宽容静态原点分离的只读 `QueryView`（含多子步运动学平台轨迹与高速动态刚体速度外推包络），在 `WorkerPool` 中并行执行角色移动平台基底刚体跟随（`support_delta`）、胶囊体 3 次迭代 Sweep & Slide、自动上台阶、四阶段 Vault/Mantle 探测以及 `StepGraph` 固定步 UAF 根运动握手。
 5. **屏幕像素高度自适应动画求值（`EvaluateAnimation -> PhysicalPose`）**：
    - 按角色投影像素高度迟滞分级：`Full (> 42/48 px)`、`30 Hz (> 16/20 px)`、`15 Hz`（自动切换至深度 $\le 2$ 的 16 骨轮廓 `distant_lod`）；
    - `RigConsumers` 自动识别无需挂件插槽或物理骨骼的角色并裁剪手指等末端骨骼 FK；
@@ -126,4 +126,4 @@ sequenceDiagram
 - 全局内存布局、二进制归档与 25 个跨语言 GPU ABI 规范：[data-structures-and-abi.md](data-structures-and-abi.md)
 - 跨模块 Trait 契约、消息协议与 10 条 CI 边界规则：[contracts-and-interfaces.md](contracts-and-interfaces.md)
 - 架构、数据结构与接口深度重构审计报告：[architecture-audit.md](architecture-audit.md)
-- 全部 30 个模块逐包技术手册索引：[README.md](README.md)
+- 全部 31 个模块逐包技术手册索引：[README.md](README.md)

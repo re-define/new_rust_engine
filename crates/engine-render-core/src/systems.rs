@@ -448,6 +448,11 @@ impl RenderSystemGraph {
         frame
             .gpu_scene
             .ensure_transient_targets(&lifetime_plan, current)?;
+        frame.gpu_scene.targets.gc_compute_buffers(
+            snapshot.time.frame_id,
+            current,
+            &frame.gpu_scene.deletions,
+        );
         let device = &frame.gpu_scene.device;
         frame.transfer.reclaim(completed);
         let mut copies = Vec::new();
@@ -491,6 +496,7 @@ impl RenderSystemGraph {
                 LightUpload => scene.write_lights(slot, snapshot)?,
                 InstanceSync => {
                     scene.sync_instances(slot, snapshot, assets)?;
+                    scene.ensure_brick_output_buffers(current)?;
                     // Resolve feature demand after instantiation and material edits. Both
                     // RayScene and ViewUniforms depend on this step.
                     let mut requested = crate::RenderRequests {
@@ -742,6 +748,8 @@ impl RenderSystemGraph {
             config.options.reflection_resampling.hash(&mut h);
             (config.options.reconstruction.mode as u8).hash(&mut h);
             (config.options.reconstruction.quality as u8).hash(&mut h);
+            frame.gpu_scene.has_voxel_bricks().hash(&mut h);
+            frame.gpu_scene.has_tessellation().hash(&mut h);
             frame.gpu_scene.update_transient_pools(
                 current,
                 h.finish().max(1),
@@ -927,23 +935,15 @@ fn label_rdg_resources(
         world_light_grid,
         world_surface_buf,
         cluster_args_buf,
-        bvh_nodes_a_buf,
-        bvh_nodes_b_buf,
-        bvh_deferred_buf,
-        cluster_candidates_buf,
-        cluster_deferred_buf,
         cluster_vis_pass1_buf,
         cluster_vis_pass2_buf,
         cluster_soft_tri_pass1_buf,
         cluster_soft_tri_pass2_buf,
-        brick_vis_unsorted_buf,
         brick_vis_pass1_buf,
         brick_vis_pass2_buf,
-        brick_soft_unsorted_buf,
         brick_soft_pass1_buf,
         brick_soft_pass2_buf,
         brick_depth_buckets_buf,
-        deferred_occ_buf,
         visible_main_buf,
         visible_pass2_buf,
         indirect_template_buf,
@@ -958,8 +958,8 @@ fn label_rdg_resources(
         feedback_buf,
         feedback_readback_buf
     );
-    for (&name, buf) in targets.compute_buffers.lock().unwrap().iter() {
-        gpu.name_buffer(buf.handle, name);
+    for (&name, entry) in targets.compute_buffers.lock().unwrap().iter() {
+        gpu.name_buffer(entry.buffer.handle, name);
     }
     if let Some(buf) = &targets.readback_visibility {
         gpu.name_buffer(buf.handle, "visibility_readback");

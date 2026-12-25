@@ -41,45 +41,33 @@
 
 ---
 
-## 二、P1 级架构与性能重构（显存直降、线程池激活与双轨调度收敛）
+## 二、P1 级架构与性能重构（✅ Phase 1 已全部闭环修复）
 
-### P1-1. 消除静态最坏情况显存预分配（小/中场景起步可立省 ~500+ MiB VRAM）
-- **精确位置**：
-  - `crates/engine-render-core/src/gpu_scene/frame_buffers.rs:173-196, 479-655`
-  - `crates/engine-render-core/src/geometry_streaming.rs:372-383`
-  - `crates/engine-render-core/src/context.rs:367-412`
-- **现状账单**：
-  1. `SharedGpuScratch::new` 在启动时无条件持久分配 **~376.6 MiB** 可见性队列——其中仅 `BrickVis + 3×BrickSoft*` 就占 **204 MiB**、`Tess*` 占 **19 MiB**（哪怕场景中零体素资产、零细分材质！），且这些仅在单帧可见性阶段存活的中间队列完全未接入已有的 `TransientBufferPool`。
-  2. `GeometryStreamingSystem::new` 一次性静态分配 **256 MiB** `stream_pool_buf`（而同文件的 `root_banks` 已采用 32 MiB 按需分 Bank 增长）。
-  3. `DynamicFrameBuffers` 双帧槽静态占用 `2 × 16 MiB` BAR `DirtyPatches` + `2 × 16 MiB` `SkinsBank` = **64 MiB**。
-  4. `FrameRenderTargets::compute_buffers` 只增不减（切换关闭 GI / RadianceCache 后 **~409 MiB** 持久缓冲永不释放直至窗口缩放），且同名 Buffer 尺寸变化时直接 `ensure!(buf.size == bytes)` 报错崩溃。
-- **重构方案**：将帧内可见性队列迁入 `TransientBufferPool` 并按资产特性标志惰性启用 Brick/Tess 缓冲；将 `stream_pool_buf` 改为 `8 × 32 MiB` 按需分段 Bank；`DirtyPatches` 与 `SkinsBank` 从 `512 KiB` 起按 $2\times$ 水位动态扩容；为 `compute_buffers` 引入 32 帧未访问 LRU 延迟回收与尺寸变更自动重分配。
+### P1-1. ✅ 已修复：消除静态最坏情况显存预分配（`meadow` 实测 VRAM 直降 **715.18 MiB / -41.4%**）
+- **闭环改动**：
+  1. **帧内可见性 & VSM 阴影队列全面瞬态化**：将 12 条帧内可见性中间队列与 5 条 VSM 阴影遍历/三角形队列从 `SharedGpuScratch` / `DynamicFrameBuffers` 迁入 `TransientBufferPool`（`buf::*` 类型键），与 Lighting/GI/Post 缓冲实现同帧物理别名复用（RTX 5070 实测 `meadow` 瞬态 Buffer 别名节省 **218.13 MiB**，VSM 模式达 **315.38 MiB**）；
+  2. **体素砖块 & 曲面细分按需惰性启用**：`brick_vis/soft_pass1/2_buf` 启动仅挂载 64 B 共享哑缓冲，仅当场景含体素资产（`has_voxel_bricks()`）时按需分配（为 `meadow` 立省 136 MiB）；Brick 与 Tessellation Pass 按 `has_voxel_bricks()` / `has_tessellation()` 门控跳过；
+  3. **`.ndag` 流式页池 8×32 MiB 按需分 Bank**：在 `engine-gpu-abi` 新增 `GEOM_STREAM_BANK_PAGES = 256`，将 `CameraPacket.stream_addresses: [u64; 8]` 尾挂至 `CameraPacket`（保持 `GpuCamera` 精确 880 B 零 ABI 破坏），`GeometryStreamingSystem` 启动零分配、按需增长 32 MiB Bank（`meadow` 仅占 `64 MiB`，`afterlight` 按需升至 `224 MiB`）；
+  4. **动态扩容与 Compute 缓冲 LRU 回收**：`DirtyPatches` 与 `SkinsBank` 从 `512 KiB` 起按 $2\times$ 扩容并延迟回收旧缓冲；`FrameRenderTargets::compute_buffers` 升级为 `CachedComputeBuffer`，支持尺寸变更自动重分配与 32 帧未访问 LRU 自动 GC。
+  - **真机验收（RTX 5070, 1280×720, `--validate-resources`）**：`meadow` live VRAM 从 P0 基线 `1726.92 MiB` 降至 **`1011.74 MiB`**（`-715.18 MiB`），`meadow`/`afterlight`/`afterlight-combat`/`meadow --shadows vsm` 全部 **`faults: 0`** 且队列 `overflow = 0`。
 
-### P1-2. `engine-jobs` 本地工作窃取双端队列死代码激活与 `Mp4VideoRecorder` 流式落盘
-- **精确位置**：`crates/engine-jobs/src/pool.rs:234-354, 436-438`；`crates/engine-jobs/src/io/worker.rs:65-89`；`crates/engine-harness/src/video.rs:25, 95-166`。
-- **问题根因**：
-  1. `WorkerPool` 分配了每线程 Chase-Lev LIFO `Worker<JobBox>` 与 `Stealer`，**但全库没有任何代码调用 `local.push(...)`**（`stolen_jobs` 恒为 `0`），所有任务与 DAG 解锁后继全部争抢全局 `Injector` + `SeqCst` 栅栏，且 `parallel_for` 每次堆分配 `4W` 个 `Box<dyn FnOnce>`。
-  2. `IoContext::read_range` 按单次 slice 长度检查 `max_read_bytes`，多次分段调用可绕过累计字节配额。
-  3. `Mp4VideoRecorder` 将所有已编码 H.264 帧缓存在内存 `Vec<EncodedFrame>` 中直到 `finish()` 才写盘（长录屏耗尽数 GiB 内存）。
-- **重构方案**：在 Worker 线程内产生的子任务与 `ScopedJobGraph` 解锁的首个就绪后继直接推入当前 Worker 的本地 LIFO 队列（零全局 CAS 争用，天然保持 L1/L2 缓存热度），并为 `parallel_for` 使用栈上共享 `AtomicUsize` 区间窃取消除逐块装箱；`Mp4VideoRecorder::push_rgba8_frame` 改为逐帧直接流式调用 `mp4_writer.write_sample`。
+### P1-2. ✅ 已修复：`engine-jobs` Chase-Lev 本地工作窃取激活、I/O 累计配额与 `Mp4VideoRecorder` 流式落盘
+- **闭环改动**：
+  1. 在 `WorkerPool` 引入线程局部 `ActiveWorker` 与 RAII `WorkerThreadGuard`，通过 `enqueue_local_or_global` / `enqueue_batch_local_or_global` 将 Worker 线程派生的 `High`/`Normal` 子任务及 `ScopedJobGraph` / `PendingJob` 解锁后继直接推入本地 Chase-Lev LIFO 队列，嵌套协助 `pop_for_nested` 优先弹本地 LIFO，并删除废弃 `enqueue_global`；重构 `parallel_for_with_priority` 为栈上 `AtomicUsize` 游标无装箱分块窃取（单测断言 `pool.stats().stolen_jobs > 0`）；
+  2. `IoContext::read_range` 改为累计追踪已读字节数（`self.bytes.checked_add(len) <= self.permit.bytes`），杜绝多次分段读绕过配额；
+  3. `Mp4VideoRecorder` 改为首帧延迟打开 `Mp4Writer<BufWriter<File>>`，每帧 `push_rgba8_frame` 编码后直接流式写盘（$O(1)$ 常驻内存）。
 
-### P1-3. 收敛 `engine-runtime` 双轨世界调度器、`NpcAgent` 旁路数组与无头烘焙的 GPU 硬依赖
-- **精确位置**：
-  - `crates/engine-runtime/src/runtime.rs:58-115`、`src/simulation/agents.rs:25-68`、`src/scene.rs:88-95`
-  - `apps/citadel-studio/src/bake.rs:34-44`、`src/main.rs:91-93`
-- **问题根因**：
-  1. `NpcAgent`（含 `MoverComponent`、`UafInstance`、`Box<dyn AgentBehavior>`）存储在 `World` 原型表之外的旁路 `Vec` 中，每帧需手工与 ECS 行双向同步变换；同时 `SceneBuilder` 并存 `WorldSystemGraph`（只读 `&World` + 串行 `Commands`）与 `engine_world::Schedule`（`&mut World` 并行列访问）两套调度图。
-  2. `engine-baker` 虽然在 Cargo 层严守零 GPU 依赖，但 `citadel-studio --bake-dags` 与 `--cook-cells` 却通过启动完整 `EngineRuntime`（初始化 Vulkan 设备、编译上百条管线、拉起渲染与物理线程）来提取场景资产，导致无 GPU 的 CI 容器无法执行纯离线烘焙与区块打包！
-- **重构方案**：
-  1. 将 `UafInstance` 与角色行为组件迁入 `engine_world::World` 原生组件列，将 `WorldSystemGraph` 的 `WaveCost` 自适应门控下沉合并进统一的 `engine_world::Schedule`；
-  2. 从 `SceneBuilder` 解耦出纯 CPU `SceneBuildContext`（`World + AssetRegistry + WorkerPool`），使 `--bake-dags` 与 `--cook-cells` 真正实现零 Vulkan 秒级无头运行，并将 `benchmark / capture / graphs` 下沉至 `engine-harness`（`citadel-studio` 的 `engine-ui` 设为可选 feature `ui`）。
+### P1-3. ✅ 已修复：收敛双轨调度 `WaveCost`、`World` 原生 `AgentRoster`、纯 CPU `CpuSceneContext` 与无 UI 裁剪构建
+- **闭环改动**：
+  1. 在 `engine-world` 提炼统一 `WaveCost` 并接入 `Schedule::run_typed_region` 自适应并行门控，`WorldSystemGraph` 复用同一 `engine_world::WaveCost`；将 `EngineRuntime` 旁路 `agent_ids: Vec<EntityId>` 收敛为 `World` 原生 `AgentRoster` 资源；
+  2. 为 `SceneBuilder` 引入 `BuildTarget::{Runtime, Cpu}` 与纯 CPU `CpuSceneContext`（`ScenePackage::build_cpu` + `cook_cells(&World, &AssetRegistry, ...)`），使 `citadel-studio --bake-dags` 与 `--cook-cells` 实现 **100% 零 Vulkan / 零 GPU 线程**无头运行；
+  3. 将 `camera`、`benchmark`（含 `stats`/`report`）、`graphs::capture_system_graphs` 与 `capture`（含 `audit`）下沉至 `engine-harness`，`citadel-studio` 的 `engine-ui` 改为可选 feature `ui`（通过 `cargo clippy -p citadel-studio --no-default-features -- -D warnings` 零警告校验）。
 
-### P1-4. 同步 `QueryWorld` 动态刚体子步外推、移动平台基底跟随与物理 LWC Y 轴解耦
-- **精确位置**：`crates/engine-physics/src/query.rs:93-100, 208-215, 286-340`、`src/geometry.rs:39-46`；`crates/engine-mover/src/mover.rs:354-408, 545-560`。
-- **重构方案**：
-  1. 在 `QueryWorld::sync_dynamics` 中利用 `PhysicsOutputBuffer` 已携带的线速度/角速度为高速 `Dynamic` 刚体生成预测子步采样，消除角色与高速物理道具的 1 帧碰撞滞后；
-  2. 在 `PhysicsSceneQuery` 中提供 `support_delta(entity)`，使站在水平移动或旋转运动学平台上的 `Mover` 角色自动继承支撑面刚体位移与偏航增量；
-  3. 将物理 LWC 原点扩展至三维 128 m 量化，并为 `QueryWorld::statics` 维护独立偏移（查询射线作一次向量平移即可，彻底消除跨越 128 m 边界时的整棵静态 QBVH 重平衡尖峰）。
+### P1-4. ✅ 已修复：`QueryWorld` 动态刚体子步外推、移动平台基底跟随与 3D LWC 静/动 QBVH 原点解耦
+- **闭环改动**：
+  1. `next_origin` 扩展至三维 128 m 量化；`QueryWorld` 拆分动态 `origin`（128 m/256 m 量化）与静态 `static_origin`（4 km 宽容阈值 `STATIC_ORIGIN_REBASE_THRESHOLD_M`），跨 128 m 边界零静态 QBVH 重平衡尖峰；
+  2. `QueryWorld` 为高速 `Dynamic` 刚体按 `linvel`/`angvel` 预计算每固定子步外推包络（`apply_dynamic_extrapolation_for`），消除高速碰撞 1 帧滞后；
+  3. 在 `PhysicsSceneQuery` 新增 `support_delta` / `support_delta_at`，`MoverComponent::apply_support_carry` 在接地时自动继承移动/旋转运动学与动态平台的单步刚体位移与偏航角增量（含顶棚扫掠防穿透且不污染角色自主速度）。
 
 ---
 
@@ -125,6 +113,6 @@
 | 阶段 | 核心目标 | 主要涉及模块 | 验收指标 |
 | :---: | :--- | :--- | :--- |
 | **Phase 0 (P0)** ✅ | 构建缓存修复、多视口/并行录制验证闭环、UAF `nlerp` & 重定向接线、持久化/流式/烘焙/VFX 断路修复 | `engine-gpu-abi`, `engine-shader-build`, `engine-render-core`, `engine-rhi-vulkan`, `engine-uaf`, `engine-world`, `engine-vfx`, `engine-baker`, `engine-harness` | 二次增量构建 0 重编 `build.rs`；多视口 & `--validate-resources` `faults: 0`；全套新增单测通过 |
-| **Phase 1 (P1)** | 显存按需瞬态化、Chase-Lev 本地窃取激活、纯 CPU 无头烘焙解耦、`NpcAgent`/双调度图统一、物理子步外推与平台跟随 | `engine-render-core`, `engine-jobs`, `engine-runtime`, `engine-physics`, `engine-mover`, `engine-harness`, `citadel-studio` | `meadow` 启动 VRAM 直降 `> 450 MiB`；无 GPU 环境可执行 `--bake-dags` / `--cook-cells`；`stolen_jobs > 0` |
+| **Phase 1 (P1)** ✅ | 显存按需瞬态化、Chase-Lev 本地窃取激活、纯 CPU 无头烘焙解耦、`AgentRoster`/`WaveCost` 统一、物理子步外推与平台跟随 | `engine-gpu-abi`, `engine-render-core`, `render-geometry`, `render-shadow`, `engine-jobs`, `engine-world`, `engine-runtime`, `engine-physics`, `engine-mover`, `engine-harness`, `citadel-studio` | `meadow` live VRAM 直降 **715.18 MiB**（`1726.92 -> 1011.74 MiB`）；VSM 瞬态别名省 `315.38 MiB`；纯 CPU `--bake-dags`/`--cook-cells` 与 `--no-default-features` 零 UI 构建通过；`stolen_jobs > 0`；全场景 `faults: 0` |
 | **Phase 2 (P2)** | `engine-render-core` 零 Vulkan 依赖、粒子 64B 瘦身、UAF/`MotionBank`/流式零分配、Slang 光栅/SSR 去重与 Push 单源化 | `engine-rhi`, `engine-render-core`, `engine-vfx`, `engine-uaf`, `engine-world`, `engine-assets`, `shaders/*` | `engine-render-core` 零 `engine-rhi-vulkan` 依赖；粒子池降至 `4.0 MiB`；热路径稳态 0 堆分配 |
 | **Phase 3 (P3)** | `GpuSceneCache` 四层拆解、KHR 光追对等化、`StateStream`/`SpatialHash` 闭环与场景 GPU 实例化 | `engine-render-core`, `engine-world`, `scene-meadow`, `scene-afterlight`, `engine-procgen` | KHR 路径支持 Assembly + 蒙皮 Refit + GPU TLAS 压紧；`meadow` 草地 CPU 更新归零 |

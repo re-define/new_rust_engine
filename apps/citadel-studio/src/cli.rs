@@ -54,18 +54,8 @@ pub(super) enum Mode {
     Graphs(PathBuf),
     Record(PathBuf),
 }
-pub(super) struct Timing {
-    pub fps: u32,
-    pub seconds: f32,
-}
-pub(super) struct BenchmarkOptions {
-    pub profile: Option<PathBuf>,
-    pub profile_mode: GpuProfileMode,
-    pub shadow_limit: u32,
-    pub geometry: GeometryTuning,
-    pub memory_report: Option<PathBuf>,
-    pub gpu_budget_bytes: u64,
-}
+pub(super) use engine_harness::benchmark::BenchmarkOptions;
+pub(super) use engine_harness::capture::VideoTiming as Timing;
 
 pub(super) struct Options {
     pub mode: Mode,
@@ -76,7 +66,7 @@ pub(super) struct Options {
     pub debug_view: DebugViewMode,
     pub overrides: crate::packages::EffectOverrides,
     pub rdg: RdgDebugConfig,
-    pub ui: engine_ui::StudioLaunchOptions,
+    pub ui: crate::packages::UiLaunchConfig,
     pub npcs: Option<usize>,
     pub size: [u32; 2],
     pub validation: bool,
@@ -148,7 +138,7 @@ impl Options {
             debug_view: DebugViewMode::Lit,
             overrides: Default::default(),
             rdg: RdgDebugConfig::default(),
-            ui: engine_ui::StudioLaunchOptions::default(),
+            ui: crate::packages::UiLaunchConfig::default(),
             npcs: None,
             size: [1280, 720],
             validation: false,
@@ -157,14 +147,7 @@ impl Options {
             trace: None,
             trace_stride: None,
             graph_frame: None,
-            benchmark: BenchmarkOptions {
-                profile: None,
-                profile_mode: GpuProfileMode::Isolated,
-                shadow_limit: u32::MAX,
-                geometry: GeometryTuning::default(),
-                memory_report: None,
-                gpu_budget_bytes: 0,
-            },
+            benchmark: BenchmarkOptions::default(),
             keyframes: None,
             positions: Vec::new(),
             hour: None,
@@ -432,16 +415,15 @@ impl Options {
                 self.ui.auto_close_after_frames = Some(n);
             }
             "--ui-tab" => {
-                use engine_ui::PanelId;
                 self.ui.initial_tab = enum_arg(
                     args,
                     flag,
                     &[
-                        ("chunks", PanelId::CHUNKS),
-                        ("controls", PanelId::CONTROLS),
-                        ("environment", PanelId::ENVIRONMENT),
-                        ("gpu", PanelId::GPU),
-                        ("timeline", PanelId::TIMELINE),
+                        ("chunks", "chunks"),
+                        ("controls", "controls"),
+                        ("environment", "environment"),
+                        ("gpu", "gpu"),
+                        ("timeline", "timeline"),
                     ],
                 )?;
             }
@@ -615,8 +597,7 @@ impl Options {
             "video options require --record-video"
         );
         ensure!(
-            (self.ui.auto_close_after_frames.is_none()
-                && self.ui.initial_tab == engine_ui::PanelId::CHUNKS)
+            (self.ui.auto_close_after_frames.is_none() && self.ui.initial_tab == "chunks")
                 || matches!(self.mode, Mode::Interactive),
             "--ui-frames and --ui-tab require interactive mode"
         );

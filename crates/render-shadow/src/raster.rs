@@ -11,14 +11,13 @@ pub(super) fn record(
     let vsm = &ctx.vsm;
     let vsm_res = ctx.res;
     let fb = env.frame_buffers();
-    let [near_clusters, far_clusters] = fb.shadow_triangle_queues();
     let smap_id = (!virtual_pages).then_some(vsm_res.far_map);
-    let (pass_name, indirect, visible, clusters, bricks, tri, brick) = if virtual_pages {
+    let (pass_name, indirect, visible, tri_key, bricks, tri, brick) = if virtual_pages {
         (
             "VsmRasterDirtyPages",
             &fb.indirect_near_buf,
             &vsm.visible_near_buf,
-            near_clusters,
+            engine_render_core::buf::VSM_NEAR_TRIANGLES,
             &vsm.shadow_near_bricks_buf,
             cluster_args::SHADOW_NEAR_TRI,
             cluster_args::SHADOW_NEAR_BRICK,
@@ -28,7 +27,7 @@ pub(super) fn record(
             "ShadowDepthPass_Far",
             &fb.indirect_far_buf,
             &vsm.visible_far_buf,
-            far_clusters,
+            engine_render_core::buf::VSM_FAR_TRIANGLES,
             &vsm.shadow_far_bricks_buf,
             cluster_args::SHADOW_FAR_TRI,
             cluster_args::SHADOW_FAR_BRICK,
@@ -138,15 +137,17 @@ pub(super) fn record(
 
     // Append Coarse-LOD Mesh Shader Cluster DAG Shadow Casters!
     if dag_active {
+        let clusters = env.transient_buffer_typed(
+            rdg,
+            tri_key,
+            GpuSceneCache::MAX_SHADOW_CLUSTERS as u64,
+        )?;
         buffer_accesses.extend([
             (
                 rdg.track_buffer(fb.cluster_args_buf.handle),
                 RdgBufferUsage::IndirectAndGraphicsRead,
             ),
-            (
-                rdg.track_buffer(clusters.handle),
-                RdgBufferUsage::GraphicsStorageRead,
-            ),
+            (clusters.id, RdgBufferUsage::GraphicsStorageRead),
             (
                 rdg.track_buffer(bricks.handle),
                 RdgBufferUsage::GraphicsStorageRead,
@@ -158,7 +159,7 @@ pub(super) fn record(
             camera_bda: cam_bda,
             instances_bda: inst_bda,
             skin_mats_bda: skin_bda,
-            shadow_clusters_bda: clusters.device_address,
+            shadow_clusters_bda: clusters.address,
             cluster_args_bda: fb.cluster_args_buf.device_address,
             count_word_idx: tri + 3,
             capacity: GpuSceneCache::MAX_SHADOW_CLUSTERS as u32,

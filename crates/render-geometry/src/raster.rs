@@ -118,19 +118,21 @@ pub(super) fn hardware(
             rec.draw_mesh_tasks_indirect(cluster_args_buf, u64::from(word) * 4, 1, 16);
         }
 
-        let brk_pc = BrickMeshPush {
-            camera_bda: cam_bda,
-            instances_bda: inst_bda,
-            skin_mats_bda: skin_bda,
-            visible_bricks_bda: lists.bricks.device_address,
-            vis64_bda,
-            cluster_args_bda,
-            count_word_idx: brick_word + 3,
-            pass_bit,
-        };
-        rec.bind_graphics_pipeline(pipes.brick_mesh);
-        rec.push_constants(&brk_pc);
-        rec.draw_mesh_tasks_indirect(cluster_args_buf, u64::from(brick_word) * 4, 1, 16);
+        if scene.has_voxel_bricks() {
+            let brk_pc = BrickMeshPush {
+                camera_bda: cam_bda,
+                instances_bda: inst_bda,
+                skin_mats_bda: skin_bda,
+                visible_bricks_bda: lists.bricks.device_address,
+                vis64_bda,
+                cluster_args_bda,
+                count_word_idx: brick_word + 3,
+                pass_bit,
+            };
+            rec.bind_graphics_pipeline(pipes.brick_mesh);
+            rec.push_constants(&brk_pc);
+            rec.draw_mesh_tasks_indirect(cluster_args_buf, u64::from(brick_word) * 4, 1, 16);
+        }
         Some(rec.finish()?)
     } else {
         None
@@ -219,9 +221,13 @@ pub(super) fn hardware(
                 RdgBufferUsage::GraphicsStorageReadWrite,
             ));
         }
-        for buf in [lists.triangles, lists.bricks] {
+        dag_accesses.push((
+            rdg.track_buffer(lists.triangles.handle),
+            RdgBufferUsage::GraphicsStorageRead,
+        ));
+        if scene.has_voxel_bricks() {
             dag_accesses.push((
-                rdg.track_buffer(buf.handle),
+                rdg.track_buffer(lists.bricks.handle),
                 RdgBufferUsage::GraphicsStorageRead,
             ));
         }

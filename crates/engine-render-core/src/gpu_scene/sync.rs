@@ -737,9 +737,21 @@ impl GpuSceneCache {
             self.dag_slot_version[slot] = dag_ver;
         }
         if !dirty_patches.is_empty() {
+            let bytes = bytemuck::cast_slice(dirty_patches);
+            let retire_tl = self
+                .device
+                .graphics_timeline_value
+                .load(std::sync::atomic::Ordering::Acquire);
+            self.frame_bufs[slot].ensure_dirty_patches_capacity(
+                &self.device,
+                &self.deletions,
+                retire_tl,
+                slot,
+                bytes.len() as u64,
+            )?;
             self.frame_bufs[slot]
                 .dirty_patches_buf
-                .write_mapped(0, bytemuck::cast_slice(dirty_patches))?;
+                .write_mapped(0, bytes)?;
         }
         if !dynamic_prev_models.is_empty() {
             self.frame_bufs[slot]

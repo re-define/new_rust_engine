@@ -69,8 +69,12 @@ pub const DAG_MAX_TRIANGLES: u32 = dag_limits::MAX_MESHLET_TRIS as u32;
 const _: () = assert!(DAG_FANOUT * DAG_FANOUT == 64 && 64u32.is_multiple_of(DAG_RANGE_WIDTH));
 
 pub const GEOM_ROOT_BANK_PAGES: u32 = 512;
+pub const GEOM_STREAM_BANK_PAGES: u32 = 256;
 pub const GEOM_MAX_STREAM_PAGES: u32 = 2048;
-const _: () = assert!(GEOM_MAX_STREAM_PAGES.is_multiple_of(32));
+const _: () = assert!(
+    GEOM_MAX_STREAM_PAGES.is_multiple_of(32)
+        && GEOM_MAX_STREAM_PAGES.is_multiple_of(GEOM_STREAM_BANK_PAGES)
+);
 pub const MATERIAL_MODEL_COUNT: usize = 6;
 pub const MATERIAL_PBR_EXTENDED: usize = MATERIAL_MODEL_COUNT;
 pub const MATERIAL_BIN_COUNT: usize = MATERIAL_MODEL_COUNT + 1;

@@ -1,20 +1,22 @@
 use crate::packages::StudioScene;
 use anyhow::Result;
-use engine_runtime::{EngineConfig, EngineRuntime};
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
 /// Offline Unified Tri+SGGX Voxel Cluster DAG Baker (`--bake-dags`):
-/// Builds the selected packages, deduplicates all DAG-eligible `MeshAsset`s
-/// by content hash, and delegates parallel `.ndag`/`.vtex` baking to `engine-baker`.
+/// Builds the selected packages purely on CPU (zero Vulkan device or GPU threads),
+/// deduplicates all DAG-eligible `MeshAsset`s by content hash, and delegates parallel
+/// `.ndag`/`.vtex` baking to `engine-baker`.
 pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Result<()> {
     let t_all = Instant::now();
     let baked_dir = assets_root.join("baked_dag");
     let vtex_dir = assets_root.join("baked_vtex");
     std::fs::create_dir_all(&baked_dir)?;
     std::fs::create_dir_all(&vtex_dir)?;
-    println!("=== NewRustEngine Offline Unified SGGX DAG + Compressed SVT (.vtex) Baker ===");
+    println!(
+        "=== NewRustEngine Offline Unified SGGX DAG + Compressed SVT (.vtex) Baker (Pure CPU) ==="
+    );
     println!("DAG Dir : {}", baked_dir.display());
     println!("VTEX Dir: {}", vtex_dir.display());
 
@@ -30,19 +32,9 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
 
     for scene in scenes {
         let t_scene = Instant::now();
-        let (engine, _) = scene.load(
-            EngineConfig {
-                width: 128,
-                height: 128,
-                dag_cache_dir: Some(baked_dir.clone()),
-                ..Default::default()
-            },
-            assets_root,
-            scene.default_npcs(),
-            |cfg| EngineRuntime::new(cfg, None),
-        )?;
+        let (ctx, _) = scene.build_cpu(assets_root, scene.default_npcs(), Some(baked_dir.clone()))?;
 
-        if let Some(cache) = engine
+        if let Some(cache) = ctx
             .world
             .resource::<engine_render_core::static_scene::ReductionCache>()
         {
@@ -58,8 +50,8 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         }
 
         let summary = engine_baker::bake_assets_for_registry(
-            &engine.assets,
-            &engine.workers,
+            &ctx.assets,
+            &ctx.workers,
             &baked_dir,
             &vtex_dir,
             &mut seen_hashes,

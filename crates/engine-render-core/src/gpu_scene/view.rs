@@ -122,7 +122,8 @@ impl GpuSceneCache {
             camera_flags,
             geom_root_table_bda: self.frame_bufs[slot].camera_buf.device_address
                 + std::mem::offset_of!(CameraPacket, root_addresses) as u64,
-            geom_stream_pool_bda: self.geom_streaming.stream_pool_bda(),
+            geom_stream_pool_bda: self.frame_bufs[slot].camera_buf.device_address
+                + std::mem::offset_of!(CameraPacket, stream_addresses) as u64,
             feedback_mask: crate::paging::FEEDBACK_MASK,
             shadow_streaming: u32::from(
                 config.shadows_enabled() && !rays.primary && budgets.shadow_geometry_installs > 0,
@@ -238,6 +239,7 @@ impl GpuSceneCache {
             bytemuck::bytes_of(&CameraPacket {
                 camera: gpu_cam,
                 root_addresses: self.geom_streaming.root_addresses(),
+                stream_addresses: self.geom_streaming.stream_addresses(),
             }),
         )?;
         fb.vsm_frame_buf

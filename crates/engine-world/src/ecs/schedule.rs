@@ -51,6 +51,60 @@ pub struct SystemId(usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SystemSet(pub &'static str);
 
+/// Adaptive EMA admission gate deciding whether an independent wave / DAG region benefits
+/// from `WorkerPool` dispatch vs inline execution on the calling thread.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WaveCost {
+    pub samples: u64,
+    saving_ms: f32,
+    overhead_ms: f32,
+    pub workers: bool,
+}
+
+impl WaveCost {
+    /// Returns `true` when dispatching onto `WorkerPool` is expected to beat inline execution.
+    pub fn dispatch(&self, slots: usize) -> bool {
+        if slots < 2 {
+            return false;
+        }
+        // Measure startup and periodically re-sample after dropping inline.
+        if self.samples < 3 || self.samples.is_multiple_of(64) {
+            return true;
+        }
+        let margin = if self.workers { 0.8 } else { 1.2 };
+        self.saving_ms > self.overhead_ms * margin
+    }
+
+    /// Record observed wall time and per-task execution times (in ms) to update the EMA gate.
+    pub fn observe(
+        &mut self,
+        slots: usize,
+        workers: bool,
+        wall_ms: f32,
+        times: impl Iterator<Item = f32>,
+    ) {
+        let (total, longest) = times.fold((0.0_f32, 0.0_f32), |(sum, m), t| (sum + t, m.max(t)));
+        let span = longest.max(total / slots.max(1) as f32);
+        let gain = (total - span).max(0.0);
+        self.saving_ms = if self.samples == 0 {
+            gain
+        } else {
+            0.75 * self.saving_ms + 0.25 * gain
+        };
+        if workers {
+            let overhead = (wall_ms - span).max(0.0);
+            // Recover quickly from initial worker wakeup or an OS scheduling spike.
+            self.overhead_ms = if self.samples == 0 || overhead < self.overhead_ms {
+                overhead
+            } else {
+                0.75 * self.overhead_ms + 0.25 * overhead
+            };
+        }
+        self.samples += 1;
+        self.workers = workers;
+    }
+}
+
 type Exclusive = Box<dyn FnMut(&mut World, SystemContext, &mut Commands) + Send + Sync>;
 type Kernel = Box<dyn Fn(PageView<'_>, SystemContext, &mut Commands) + Send + Sync>;
 
@@ -113,12 +167,20 @@ pub struct Schedule {
     set_edges: Vec<(SystemSet, SystemSet)>,
     types: std::collections::HashMap<TypeId, &'static str>,
     plan: OnceLock<Result<Plan, String>>,
+    region_costs: [Vec<WaveCost>; Phase::ALL.len()],
     commands: Commands,
 }
 
 impl Schedule {
-    fn register(&mut self, callback: Callback) -> SystemId {
+    fn invalidate_plan(&mut self) {
         self.plan.take();
+        for costs in &mut self.region_costs {
+            costs.clear();
+        }
+    }
+
+    fn register(&mut self, callback: Callback) -> SystemId {
+        self.invalidate_plan();
         let id = SystemId(self.nodes.len());
         self.nodes.push(Node {
             name: None,
@@ -152,18 +214,18 @@ impl Schedule {
     }
 
     pub fn set_phase(&mut self, system: SystemId, phase: Phase) {
-        self.plan.take();
+        self.invalidate_plan();
         self.nodes[system.0].phase = phase;
     }
 
     pub fn after(&mut self, system: SystemId, dependency: SystemId) {
-        self.plan.take();
+        self.invalidate_plan();
         self.nodes[system.0].after.push(dependency);
     }
 
     /// Assign `system` to a named [`SystemSet`] for decoupled cross-plugin ordering.
     pub fn in_set(&mut self, system: SystemId, set: SystemSet) {
-        self.plan.take();
+        self.invalidate_plan();
         let sets = &mut self.nodes[system.0].sets;
         if !sets.contains(&set) {
             sets.push(set);
@@ -173,7 +235,7 @@ impl Schedule {
     /// Constrain every system in `before` to run strictly before every system in `after`
     /// within the same [`Phase`].
     pub fn order_sets(&mut self, before: SystemSet, after: SystemSet) {
-        self.plan.take();
+        self.invalidate_plan();
         if before != after && !self.set_edges.contains(&(before, after)) {
             self.set_edges.push((before, after));
         }

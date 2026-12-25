@@ -13,7 +13,7 @@
 2. **88 列帧对齐显存与流送池追踪及堆布局快照（`memory_report`）**：统一输出驱动预算、14 类 `MemoryClass` 实时/峰值分配、RDG 瞬态别名节省及 NDAG/SVT/VSM 物理页池状态。
 3. **零外链单文件交互式系统图与显存块检查器（`graphs` + `graphs.html`）**：生成带严格 CSP (`default-src 'none'`) 的离线 HTML，支持 World ECS、Render ECS、GPU RDG、RHI 硬件批与物理显存块五维交互检视。
 4. **图像无关的逻辑静态放置流送与 HLOD 覆盖率审计（`stream_report`）**：在解析相机视锥内对 authored ECS 实体、`FastGeo` 页与 `StaticScene` HLOD 树割做跨帧对称差分，精准捕获流送漏载、表达跳变与最大可见像素误差。
-5. **零外部依赖原生 H.264 MP4 视频编码混流（`video`）**：基于源码内置 `openh264` + `mp4` 实现 RGBA8 $\to$ YUV420 $\to$ Annex-B NALU 切分 $\to$ AVCC `.mp4` 封装，无需系统安装 `ffmpeg` 或 `libclang`。
+5. **完整无头评测/抓帧/闪烁审计/录屏执行器（`benchmark`、`capture`、`camera`、`graphs::capture_system_graphs`、`video`）**：承接无头基准测试主循环、收敛静帧抓取（`run_shots`）、4 组对照 16 帧亮度反转闪烁审计（`run_flicker_audit`）、系统图帧冻结导出以及 **O(1) 常驻内存流式落盘**的原生 H.264 MP4 录制（`Mp4VideoRecorder` 首帧延迟开启 `Mp4Writer<BufWriter<File>>` 逐帧直接写盘，无需 `ffmpeg` 或 `libclang`）。
 
 > **CI 边界红线**（[`module_boundaries.rs`](../../crates/engine-runtime/tests/module_boundaries.rs)）：`engine-harness` 严禁依赖 `engine-ui` 或 `gpui`。
 
@@ -21,16 +21,19 @@
 
 ## 2. 依赖关系与真实源码布局
 
-- **`Cargo.toml` 生产依赖**：`anyhow`、`engine-core`、`engine-render-core`、`engine-runtime`、`engine-world`、`glam`、`mp4`、`openh264`、`serde_json`。
+- **`Cargo.toml` 生产依赖**：`anyhow`、`engine-assets`、`engine-core`、`engine-render-core`、`engine-runtime`、`engine-uaf`、`engine-world`、`glam`、`image`、`mp4`、`openh264`、`serde_json`。
 
 | 源码文件 | 核心公开类型与函数 | 职责说明 |
 | :--- | :--- | :--- |
 | [`src/lib.rs`](../../crates/engine-harness/src/lib.rs) | `ensure_parent_dir`、`mib`、`p95_index` | 顶层导出、字节转 MiB 与分位数下标计算 |
+| [`src/camera.rs`](../../crates/engine-harness/src/camera.rs) | `scene_view`、`prime_view`、`jitter`、`make_camera` | 共享相机视口投影、TAA 抖动与初始流送预热辅助 |
+| [`src/benchmark.rs`](../../crates/engine-harness/src/benchmark.rs) + [`benchmark/{stats,report}.rs`](../../crates/engine-harness/src/benchmark/) | `WARMUP_FRAMES`、`BenchmarkOptions`、`run_benchmark` | 预热 10 帧 + 零回读实时 GPU/CPU 吞吐与全链路遥测汇总 |
+| [`src/capture.rs`](../../crates/engine-harness/src/capture.rs) + [`capture/audit.rs`](../../crates/engine-harness/src/capture/audit.rs) | `VideoTiming`、`settle_view`、`oscillation`、`run_shots`、`run_flicker_audit`、`run_video_capture` | 收敛静帧抓取、O(1)/px 三元组亮度反转闪烁审计与离线 H.264 MP4 视频录制 |
 | [`src/gpu_report.rs`](../../crates/engine-harness/src/gpu_report.rs) | `gpu_report::Report`、`csv_writer` | 连续帧号校验、按 `(queue, family, kind, name, occurrence)` 建桶统计与 Top-15 GPU 耗时汇总 |
 | [`src/memory_report.rs`](../../crates/engine-harness/src/memory_report.rs) | `memory_report::Report`、`summary`、`graph` | 88 列显存追踪器与帧末物理分配器内存块 JSON 导出 |
-| [`src/graphs.rs`](../../crates/engine-harness/src/graphs.rs) + [`src/graphs.html`](../../crates/engine-harness/src/graphs.html) | `render_html` | 防 `<` 脚本逃逸注入的自包含 SVG DAG 与显存块前端渲染器 |
+| [`src/graphs.rs`](../../crates/engine-harness/src/graphs.rs) + [`src/graphs.html`](../../crates/engine-harness/src/graphs.html) | `render_html`、`capture_system_graphs` | 冻结单帧并校验 RDG/RHI 队列一致性，生成防 `<` 注入的自包含 SVG DAG 与显存块前端 |
 | [`src/stream_report.rs`](../../crates/engine-harness/src/stream_report.rs) | `stream_report::Report`、`VideoSample` | 解析视锥球体表面距离裁剪、三源统一量化目录 `Catalog` 与跨帧对称差分 |
-| [`src/video.rs`](../../crates/engine-harness/src/video.rs) | `Mp4VideoRecorder` | 偶数 16 位分辨率校验、OpenH264 软编码、Annex-B 起始码解析与 ISO-BMFF 混流 |
+| [`src/video.rs`](../../crates/engine-harness/src/video.rs) | `Mp4VideoRecorder` | 偶数 16 位分辨率校验、OpenH264 软编码、Annex-B 解析与 O(1) 内存逐帧流式 ISO-BMFF 落盘 |
 
 ---
 
@@ -64,6 +67,6 @@ $$
 
 当用户在可视化前端隐藏本帧被跳过的系统节点（`skipped == true`）时，`project(g, ids)` 沿帧内边（`!e.next_frame`）执行反向 DFS 穿透所有非活跃中间节点，搜集每个活跃节点的最近活跃前驱集合 `sources`（保持因果连通性不断链），随后基于记忆化可达集 `ancestors(q)` 删去满足 $\exists q \in \text{sources}: u \in \text{ancestors}(q)$ 的冗余传递边（Transitive Reduction），使简化后的 DAG 清晰可读。
 
-### 4.3 Annex-B 起始码切分转 AVCC MP4 封装（`video.rs`）
+### 4.3 Annex-B 起始码切分与 O(1) 内存流式 AVCC MP4 封装（`video.rs`）
 
-OpenH264 输出 `00 00 01` / `00 00 00 01` 分隔的 Annex-B 字节流；`split_annex_b_nals` 线性提取各 NALU 并按 `nal_type = header & 0x1F` 分流：缓存首个 `7`（SPS）与 `8`（PPS）构造 `AvcConfig`，丢弃 `9`（AUD 分隔符），其余图像切片（`5` 标记为 IDR 同步关键帧）前置 4 字节大端长度拼为 AVCC Sample，最终以 `timescale = fps * 1000`、`sample_duration = 1000` 无时间漂移封装进 `.mp4` 文件。
+OpenH264 输出 `00 00 01` / `00 00 00 01` 分隔的 Annex-B 字节流；`split_annex_b_nals` 线性提取各 NALU 并按 `nal_type = header & 0x1F` 分流：首帧捕获 `7`（SPS）与 `8`（PPS）立即构造 `AvcConfig` 并延迟打开 `Mp4Writer<BufWriter<File>>`，丢弃 `9`（AUD 分隔符），其余图像切片（`5` 标记为 IDR 同步关键帧）前置 4 字节大端长度拼为 AVCC Sample 后**逐帧即时调用 `write_sample` 流式落盘**（常驻内存恒定 $O(1)$，不再缓存整段视频），最终 `finish(self)` 以 `timescale = fps * 1000`、`sample_duration = 1000` 写入 `moov` 尾部完成封装。

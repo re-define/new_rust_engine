@@ -122,9 +122,39 @@ pub(crate) struct JobBox {
 
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Copy)]
+struct ActiveWorker {
+    pool_id: u64,
+    index: usize,
+    /// Valid for the lifetime of `worker_loop` on this OS thread (cleared by `WorkerThreadGuard`).
+    local: *const Worker<JobBox>,
+}
+
 thread_local! {
-    /// Identifies `(pool_id, worker_index)` when running inside one of our worker threads.
-    static CURRENT_WORKER: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
+    /// Identifies the active worker and its thread-owned Chase-Lev LIFO deque when executing on a
+    /// `WorkerPool` thread.
+    static CURRENT_WORKER: Cell<Option<ActiveWorker>> = const { Cell::new(None) };
+}
+
+struct WorkerThreadGuard;
+
+impl WorkerThreadGuard {
+    fn enter(pool_id: u64, index: usize, local: &Worker<JobBox>) -> Self {
+        CURRENT_WORKER.with(|cell| {
+            cell.set(Some(ActiveWorker {
+                pool_id,
+                index,
+                local: local as *const Worker<JobBox>,
+            }));
+        });
+        Self
+    }
+}
+
+impl Drop for WorkerThreadGuard {
+    fn drop(&mut self) {
+        CURRENT_WORKER.with(|cell| cell.set(None));
+    }
 }
 
 pub(crate) struct PoolShared {
@@ -152,7 +182,23 @@ impl PoolShared {
     pub(crate) fn current_worker_index(&self) -> Option<usize> {
         CURRENT_WORKER.with(|cell| {
             cell.get()
-                .and_then(|(pid, idx)| (pid == self.id).then_some(idx))
+                .and_then(|w| (w.pool_id == self.id).then_some(w.index))
+        })
+    }
+
+    #[inline]
+    fn with_current_local<R>(&self, f: impl FnOnce(&Worker<JobBox>) -> R) -> Option<R> {
+        CURRENT_WORKER.with(|cell| {
+            let w = cell.get()?;
+            if w.pool_id != self.id {
+                return None;
+            }
+            // SAFETY: `CURRENT_WORKER` is thread-local and only set inside `worker_loop` on the
+            // thread that exclusively owns `local`, and cleared by `WorkerThreadGuard::drop`
+            // before `local` is dropped. `Worker<T>::push` / `pop` take `&self` safely from the
+            // owning thread.
+            let local = unsafe { &*w.local };
+            Some(f(local))
         })
     }
 
@@ -165,17 +211,56 @@ impl PoolShared {
         }
     }
 
+    /// Push a job onto the executing worker's local Chase-Lev LIFO deque when called from within
+    /// this pool (for `High` / `Normal` priority), keeping L1/L2 cache hot and avoiding global
+    /// injector CAS contention while idle siblings can work-steal from the FIFO bottom.
+    /// Falls back to the global priority injector from external threads or for `Background` work.
     #[inline]
-    pub(crate) fn enqueue_global(&self, job: JobBox) {
+    pub(crate) fn enqueue_local_or_global(&self, job: JobBox) {
         let prio = job.priority.index();
         self.priority_counts[prio].fetch_add(1, Ordering::Relaxed);
-        self.injectors[prio].push(job);
+        if job.priority != JobPriority::Background {
+            let mut job = Some(job);
+            if self
+                .with_current_local(|local| local.push(job.take().unwrap()))
+                .is_some()
+            {
+                self.wake_one();
+                return;
+            }
+            self.injectors[prio].push(job.unwrap());
+        } else {
+            self.injectors[prio].push(job);
+        }
         self.wake_one();
     }
 
-    pub(crate) fn enqueue_batch(&self, jobs: impl IntoIterator<Item = JobBox>) {
+    pub(crate) fn enqueue_batch_local_or_global(&self, jobs: impl IntoIterator<Item = JobBox>) {
         let mut count = 0usize;
-        for job in jobs {
+        let mut jobs = Some(jobs);
+        if self
+            .with_current_local(|local| {
+                for job in jobs.take().unwrap() {
+                    let prio = job.priority.index();
+                    self.priority_counts[prio].fetch_add(1, Ordering::Relaxed);
+                    if job.priority != JobPriority::Background {
+                        local.push(job);
+                    } else {
+                        self.injectors[prio].push(job);
+                    }
+                    count += 1;
+                }
+            })
+            .is_some()
+        {
+            if count == 1 {
+                self.wake_one();
+            } else if count > 1 {
+                self.wake_all();
+            }
+            return;
+        }
+        for job in jobs.unwrap() {
             let prio = job.priority.index();
             self.priority_counts[prio].fetch_add(1, Ordering::Relaxed);
             self.injectors[prio].push(job);
@@ -186,6 +271,10 @@ impl PoolShared {
         } else if count > 1 {
             self.wake_all();
         }
+    }
+
+    pub(crate) fn enqueue_batch(&self, jobs: impl IntoIterator<Item = JobBox>) {
+        self.enqueue_batch_local_or_global(jobs);
     }
 
     #[inline]
@@ -254,9 +343,7 @@ impl PoolShared {
         if let Some(job) = steal_one(&self.injectors[JobPriority::High.index()]) {
             return Some(job);
         }
-        if let Some(stealers) = self.stealers.get()
-            && let Some(job) = steal_from_stealer(&stealers[worker_index])
-        {
+        if let Some(Some(job)) = self.with_current_local(|local| local.pop()) {
             return Some(job);
         }
         if let Some(job) = steal_one(&self.injectors[JobPriority::Normal.index()]) {
@@ -332,7 +419,7 @@ fn worker_loop(
     {
         shared.pinned_cores.fetch_add(1, Ordering::Relaxed);
     }
-    CURRENT_WORKER.with(|cell| cell.set(Some((shared.id, worker_index))));
+    let _worker_guard = WorkerThreadGuard::enter(shared.id, worker_index, &local);
 
     // Wait until `stealers` vector is published by the pool constructor.
     while shared.stealers.get().is_none() {
@@ -381,8 +468,6 @@ fn worker_loop(
             break;
         }
     }
-
-    CURRENT_WORKER.with(|cell| cell.set(None));
 }
 
 /// Multi-priority Chase-Lev work-stealing job pool with optional OS core pinning.
@@ -552,30 +637,33 @@ impl WorkerPool {
         if len == 0 {
             return;
         }
-        let target_chunks = self.total_slots().saturating_mul(4).max(1);
+        let slots = self.total_slots().max(1);
+        let target_chunks = slots.saturating_mul(4).max(1);
         let grain = min_chunk.max(1).max(len.div_ceil(target_chunks));
+        let chunk_count = len.div_ceil(grain);
+        let worker_tasks = slots.min(chunk_count).max(1);
+        let next_chunk = AtomicUsize::new(0);
+        let next_ref = &next_chunk;
         let frame = self.shared.frame.load(Ordering::Relaxed);
         let f_ref = &f;
         let trace = &self.trace;
         self.scope_with_priority(priority, |s| {
-            let mut ranges = Vec::with_capacity(len.div_ceil(grain));
-            let mut start = 0usize;
-            while start < len {
-                let end = (start + grain).min(len);
-                ranges.push(start..end);
-                start = end;
-            }
-            s.spawn_batch_with_priority(
-                priority,
-                ranges.into_iter().map(|range| {
-                    move |ctx| {
-                        let _span = trace.frame(frame).span("Job", "parallel_for");
-                        for i in range {
+            s.spawn_n_with_priority(priority, worker_tasks, |_| {
+                move |ctx| {
+                    let _span = trace.frame(frame).span("Job", "parallel_for");
+                    loop {
+                        let chunk = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if chunk >= chunk_count {
+                            break;
+                        }
+                        let start = chunk * grain;
+                        let end = (start + grain).min(len);
+                        for i in start..end {
                             f_ref(i, ctx);
                         }
                     }
-                }),
-            );
+                }
+            });
         });
     }
 
@@ -831,7 +919,24 @@ impl<'scope, 'env> JobScope<'scope, 'env> {
     ) {
         let job = self.wrap_job(priority, f);
         self.latch.add(1);
-        self.shared.enqueue_global(job);
+        self.shared.enqueue_local_or_global(job);
+    }
+
+    /// Spawn `count` jobs without intermediate `Vec` collection before a single coalesced wake.
+    pub fn spawn_n_with_priority<F>(
+        &self,
+        priority: JobPriority,
+        count: usize,
+        mut make: impl FnMut(usize) -> F,
+    ) where
+        F: FnOnce(TaskContext) + Send + 'scope,
+    {
+        if count == 0 {
+            return;
+        }
+        self.latch.add(count);
+        self.shared
+            .enqueue_batch_local_or_global((0..count).map(|i| self.wrap_job(priority, make(i))));
     }
 
     /// Enqueue a batch of scoped jobs before issuing a single coalesced worker wake (`wake_all`).
@@ -850,7 +955,7 @@ impl<'scope, 'env> JobScope<'scope, 'env> {
             return;
         }
         self.latch.add(boxed.len());
-        self.shared.enqueue_batch(boxed);
+        self.shared.enqueue_batch_local_or_global(boxed);
     }
 
     fn wrap_job(
@@ -991,5 +1096,36 @@ mod tests {
         assert_eq!(stats.high_priority_jobs, 1);
         assert_eq!(stats.background_priority_jobs, 1);
         assert!(stats.executed_jobs >= 3);
+    }
+
+    #[test]
+    fn worker_spawned_children_use_local_deque_and_trigger_work_stealing() {
+        let pool = WorkerPool::new("steal", 4);
+        let done = AtomicUsize::new(0);
+        // Launch a single root job on one worker that fans out a heavy batch of child tasks onto
+        // its own Chase-Lev local deque while busy-working so sibling workers steal from its FIFO end.
+        pool.scope(|outer| {
+            outer.spawn(|_| {
+                pool.scope(|s| {
+                    for _ in 0..64 {
+                        s.spawn(|_| {
+                            let mut acc = 0u64;
+                            for k in 0..20_000u64 {
+                                acc = acc.wrapping_add(std::hint::black_box(k));
+                            }
+                            std::hint::black_box(acc);
+                            done.fetch_add(1, Ordering::Relaxed);
+                        });
+                    }
+                });
+            });
+        });
+
+        assert_eq!(done.load(Ordering::SeqCst), 64);
+        assert!(
+            pool.stats().stolen_jobs > 0,
+            "expected sibling workers to steal jobs pushed onto producer's local deque, stats={:?}",
+            pool.stats()
+        );
     }
 }

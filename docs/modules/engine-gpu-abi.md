@@ -11,7 +11,7 @@
 
 1. **彻底根除跨 Crate `#[path = "..."]` 源码偷渡**：取代历史遗留的 `engine-shader-build` 与 `engine-render-core/build.rs` 跨包 `#[path = "../../engine-render-core/src/layout.rs"]` 引用，使 Cargo 通过原生依赖 DAG 自动追踪常量变更并触发精确重编。
 2. **Cluster DAG 拓扑硬限制单源化（`dag_limits`）**：统一定义 `MAX_MESHLET_VERTS = 128`、`MAX_MESHLET_TRIS = 128` 与 `MAX_BVH_FANOUT = 8`，同步约束离线 `.ndag` 烘焙器、Mesh Shader 共享内存布局与 24.8 软光栅。
-3. **跨语言 GPU 缓冲区、间接参数、反馈表与标志位常量字典**：定义 `GPU_MAX_INSTANCES (131_072)`、Froxel 光源网格、5 级 VSM 宽度、1,296 B `cluster_args` 间接字偏移表、`GpuFeedbackPacket`、开放寻址流式反馈哈希表 `FEEDBACK_BYTES (32,776 B)`、`draw_flags`、`culling` 开关位、SVT/RVT、Nanite 细分查表与 `emit_slang()` Slang 头文件导出函数。
+3. **跨语言 GPU 缓冲区、间接参数、反馈表与标志位常量字典**：定义 `GPU_MAX_INSTANCES (131_072)`、`GEOM_STREAM_BANK_PAGES = 256`（支撑 `8 × 32 MiB` 按需 `.ndag` 流式页池 Bank 表寻址）、Froxel 光源网格、5 级 VSM 宽度、1,296 B `cluster_args` 间接字偏移表、`GpuFeedbackPacket`、开放寻址流式反馈哈希表 `FEEDBACK_BYTES (32,776 B)`、`draw_flags`、`culling` 开关位、SVT/RVT、Nanite 细分查表与 `emit_slang()` Slang 头文件导出函数。
 
 ---
 

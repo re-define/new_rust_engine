@@ -56,7 +56,9 @@ mod schedule;
 mod select;
 #[cfg(test)]
 mod tests_architecture;
-pub use schedule::{Access, PageView, Phase, QueryBuilder, Schedule, SystemId, SystemSet};
+pub use schedule::{
+    Access, PageView, Phase, QueryBuilder, Schedule, SystemId, SystemSet, WaveCost,
+};
 
 impl World {
     /// Filter the built-in SoA columns without copying a full EntityRowData.

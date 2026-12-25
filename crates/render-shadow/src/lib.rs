@@ -8,7 +8,7 @@ mod vsm_state;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    DispatchSize, GpuBuffer, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue,
+    DispatchSize, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue,
     RdgUsage, RenderBlackboard, RenderContext, RenderRequests, RenderSystem, VsmResources,
     cluster_args,
     gpu_scene::{DrawIndexedIndirectCmd, GpuSceneCache},
@@ -391,7 +391,7 @@ impl RenderSystem for Vsm {
             }
             Indexed => culling::indexed(env, rdg, &ctx),
             Traverse => culling::walk(env, rdg, &ctx)?,
-            Cull | Check | Retry | CheckRetry => culling::resolve(self, env, rdg, &ctx),
+            Cull | Check | Retry | CheckRetry => culling::resolve(self, env, rdg, &ctx)?,
             ClearTiles | Merge => {
                 let vsm_pool_id = ctx.res.pool;
                 let vsm_depth_buf = rdg.track_buffer(vsm.depth_buf.handle);

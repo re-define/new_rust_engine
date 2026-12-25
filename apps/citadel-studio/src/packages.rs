@@ -10,15 +10,13 @@ use std::path::{Path, PathBuf};
 pub type StudioScene = ScenePackage<SceneClock>;
 
 /// Interactive, recorded and benchmark frames share the scene's active camera.
+#[cfg(any(test, feature = "ui"))]
 pub fn scene_view(
     scene: &StudioScene,
     engine: &EngineRuntime,
     progress: f32,
 ) -> (glam::DVec3, glam::DVec3) {
-    engine
-        .world
-        .resource::<engine_runtime::SceneControls>()
-        .map_or_else(|| scene.sample_camera(progress), |c| c.view)
+    engine_harness::camera::scene_view(scene, engine, progress)
 }
 
 pub fn catalog() -> Result<SceneRegistry<SceneClock>> {
@@ -72,6 +70,23 @@ pub struct EffectOverrides {
     pub pcg: Option<engine_render_core::PcgMode>,
 }
 
+/// Lightweight UI launch options decoupled from `engine-ui` so headless builds
+/// (`--no-default-features`) can parse CLI flags without compiling `gpui`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiLaunchConfig {
+    pub auto_close_after_frames: Option<u64>,
+    pub initial_tab: &'static str,
+}
+
+impl Default for UiLaunchConfig {
+    fn default() -> Self {
+        Self {
+            auto_close_after_frames: None,
+            initial_tab: "chunks",
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct StudioRun {
     pub size: [u32; 2],
@@ -81,7 +96,8 @@ pub struct StudioRun {
     pub debug_view: engine_runtime::telemetry::DebugViewMode,
     pub overrides: EffectOverrides,
     pub rdg: engine_render_core::RdgDebugConfig,
-    pub ui: engine_ui::StudioLaunchOptions,
+    #[cfg(feature = "ui")]
+    pub ui: UiLaunchConfig,
     pub trace: engine_runtime::Trace,
     pub validation: engine_runtime::ResourceValidation,
 }

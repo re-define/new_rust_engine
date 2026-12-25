@@ -64,9 +64,14 @@ impl<'a> IoContext<'a> {
         len: usize,
     ) -> Result<Vec<u8>> {
         ensure!(!self.cancelled(), "IO cancelled");
+        let next_bytes = self
+            .bytes
+            .checked_add(len as u64)
+            .ok_or_else(|| anyhow::anyhow!("read byte accounting overflow"))?;
         ensure!(
-            (len as u64) <= self.permit.bytes,
-            "read exceeds reserved bytes"
+            next_bytes <= self.permit.bytes,
+            "cumulative read ({next_bytes} B) exceeds reserved bytes ({} B)",
+            self.permit.bytes
         );
         let _read = self.trace().span("IO", "ReadRange");
         let cache = &mut self.files;

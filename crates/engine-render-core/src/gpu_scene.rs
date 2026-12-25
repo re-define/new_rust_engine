@@ -127,7 +127,10 @@ mod targets;
 pub mod transient_pools;
 mod traversal;
 pub use frame_buffers::{DrawIndexedIndirectCmd, DynamicFrameBuffers};
-pub use targets::{BuiltInTransient, FrameRenderTargets, HiZLayout, TargetBindlessSlots};
+pub use targets::{
+    BuiltInTransient, FrameRenderTargets, HiZLayout, TargetBindlessSlots,
+};
+pub(crate) use targets::CachedComputeBuffer;
 pub use transient_pools::{AllocatedTransient, TransientBufferPool, TransientTargetPool};
 pub use traversal::{BvhLevel, BvhPass};
 
@@ -281,7 +284,7 @@ impl GpuSceneCache {
     pub const MAX_SKIN_MATRICES: usize = 262_144;
     pub const MAX_BVH_QUEUE: usize = 524_288;
     pub const MAX_CLUSTERS: usize = 2_097_152;
-    const TRIANGLE_QUEUE_BYTES: usize =
+    pub const TRIANGLE_QUEUE_BYTES: usize =
         crate::layout::DAG_TRI_LIMIT as usize * Self::TRIANGLE_JOB_BYTES;
     pub const MAX_BRICK_JOBS: usize = crate::layout::DAG_BRICK_LIMIT as usize;
     /// Queue entries per cascade, in mesh workgroups (not individual bricks).
@@ -290,9 +293,9 @@ impl GpuSceneCache {
     pub const INDEXED_DRAW_SLOT_BYTES: u64 =
         ((Self::MAX_INSTANCES + batches::WIDE_SLOTS) * std::mem::size_of::<u32>()) as u64;
     pub const MAX_SOFT_BRICKS: usize = 3_932_160; // 61,440 WGs (< 65,535 min Vulkan dispatch X) & fits 22-bit packVisBrick!
-    const NODE_QUEUE_BYTES: usize = Self::MAX_BVH_QUEUE * std::mem::size_of::<[u32; 4]>();
-    const DEFERRED_CLUSTERS_BYTES: usize = Self::MAX_CLUSTERS * size_of::<[u32; 4]>();
-    const UNSORTED_SOFT_BRICKS_BYTES: usize = Self::MAX_SOFT_BRICKS * size_of::<[u32; 4]>();
+    pub const NODE_QUEUE_BYTES: usize = Self::MAX_BVH_QUEUE * std::mem::size_of::<[u32; 4]>();
+    pub const DEFERRED_CLUSTERS_BYTES: usize = Self::MAX_CLUSTERS * size_of::<[u32; 4]>();
+    pub const UNSORTED_SOFT_BRICKS_BYTES: usize = Self::MAX_SOFT_BRICKS * size_of::<[u32; 4]>();
     // Main and shadow views share the two-word triangle job encoding in common.slang.
     const TRIANGLE_JOB_BYTES: usize = {
         assert!(Self::MAX_INSTANCES <= 1 << 17);
@@ -1060,9 +1063,40 @@ impl GpuSceneCache {
             && self.active_instance_count > 0
     }
 
-    /// Publish per-asset page revisions to the shadow cache for this frame.
+    /// True when at least one registered DAG asset contains sparse 4×4×4 voxel bricks.
+    #[inline]
+    pub fn has_voxel_bricks(&self) -> bool {
+        self.geom_streaming.has_voxel_bricks()
+    }
+
+    /// True when at least one active pooled material enables Nanite Tessellation.
+    #[inline]
+    pub fn has_tessellation(&self) -> bool {
+        self.surfaces.has_tessellation()
+    }
+
+    /// Lazily allocate the persistent visibility brick output queues (~136 MiB) on first voxel
+    /// asset registration so non-voxel scenes pay zero brick queue VRAM.
+    pub(crate) fn ensure_brick_output_buffers(&mut self, retire_tl: u64) -> Result<()> {
+        if !self.has_voxel_bricks() || self.frame_bufs[0].brick_outputs_allocated {
+            return Ok(());
+        }
+        frame_buffers::DynamicFrameBuffers::allocate_brick_outputs(
+            &self.device,
+            &self.deletions,
+            retire_tl,
+            &mut self.frame_bufs,
+        )
+    }
+
+    /// Publish per-asset page revisions to the shadow cache and refresh streaming bank BDAs
+    /// in `CameraPacket` if `install_ready_pages` allocated a new 32 MiB stream bank this frame.
     pub fn publish_geometry_revisions(&mut self, frame_slot: usize) -> Result<()> {
         // Only write the retired slot, after staging this frame's geometry fixups.
+        self.frame_bufs[frame_slot].camera_buf.write_mapped(
+            std::mem::offset_of!(crate::snapshot::CameraPacket, stream_addresses),
+            bytemuck::bytes_of(&self.geom_streaming.stream_addresses()),
+        )?;
         self.frame_bufs[frame_slot].vsm_frame_buf.write_mapped(
             std::mem::size_of::<GpuVsmFrame>(),
             bytemuck::cast_slice(&self.geom_streaming.revisions),

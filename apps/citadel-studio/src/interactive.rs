@@ -15,7 +15,16 @@ pub(super) fn run_interactive_studio(
     assets_root: PathBuf,
     run: packages::StudioRun,
 ) -> Result<()> {
-    let ui_options = run.ui;
+    let ui_options = engine_ui::StudioLaunchOptions {
+        auto_close_after_frames: run.ui.auto_close_after_frames,
+        initial_tab: match run.ui.initial_tab {
+            "controls" => engine_ui::PanelId::CONTROLS,
+            "environment" => engine_ui::PanelId::ENVIRONMENT,
+            "gpu" => engine_ui::PanelId::GPU,
+            "timeline" => engine_ui::PanelId::TIMELINE,
+            _ => engine_ui::PanelId::CHUNKS,
+        },
+    };
     let [width, height] = run.size;
     let npcs = run.npcs;
     let (ui_bridge, mut engine_bridge) = create_ui_bridge();

@@ -1,19 +1,18 @@
 //! Studio composes the scene registry and dispatches one requested operation.
 mod bake;
-mod benchmark;
-mod camera;
 mod capture;
 mod cli;
-mod graphs;
+#[cfg(feature = "ui")]
 mod interactive;
 mod packages;
 
 use anyhow::{Context, Result};
 use cli::{Mode, Options};
-pub(crate) use engine_harness::{
-    ensure_parent_dir, gpu_report, memory_report, mib, p95_index, stream_report, video,
-};
+#[cfg(any(test, feature = "ui"))]
+pub(crate) use engine_harness::camera;
+pub(crate) use engine_harness::{ensure_parent_dir, mib, video};
 use packages::{catalog, resolve_root};
+use std::time::Instant;
 
 fn main() -> Result<()> {
     let args = Options::parse(std::env::args().skip(1))?;
@@ -60,7 +59,7 @@ fn main() -> Result<()> {
     }
     let npcs = args.npcs.unwrap_or_else(|| scene.default_npcs());
     let first = if matches!(args.mode, Mode::Benchmark(_)) {
-        benchmark::WARMUP_FRAMES + 1
+        engine_harness::benchmark::WARMUP_FRAMES + 1
     } else {
         1
     };
@@ -84,44 +83,102 @@ fn main() -> Result<()> {
         debug_view: args.debug_view,
         overrides: args.overrides,
         rdg: args.rdg,
+        #[cfg(feature = "ui")]
         ui: args.ui,
     };
     let result = match args.mode {
         Mode::Bake => bake::run_bake_dags(&assets, vec![scene]),
         Mode::CookCells(path) => {
-            let (engine, _) = packages::load_offscreen(&scene, &assets, &run)?;
-            let count = scene.cook_cells(&engine, &path, npcs)?;
-            let rows = engine
+            let (ctx, _) = scene.build_cpu(&assets, npcs, Some(assets.join("baked_dag")))?;
+            let count = scene.cook_cells(&ctx.world, &ctx.assets, &path, npcs)?;
+            let rows = ctx
                 .world
                 .resource::<engine_render_core::static_scene::StaticScene>()
                 .map_or(0, |s| s.original_rows());
             println!(
-                "Cooked {count} world cells and {rows} render-only instances in {}",
+                "Cooked {count} world cells and {rows} render-only instances in {} (pure CPU, zero Vulkan)",
                 path.display()
             );
             Ok(())
         }
-        Mode::Benchmark(frames) => benchmark::run_benchmark(
-            scene,
-            &assets,
-            run,
-            frames,
-            args.benchmark,
-            args.stream_report.as_deref(),
-        ),
-        Mode::Graphs(dir) => graphs::run(scene, &assets, &dir, run, args.graph_frame.unwrap_or(12)),
-        Mode::Shots(dir) => capture::shots(scene, &assets, &dir, run, args.positions),
-        Mode::Audit(dir) => capture::run_flicker_audit(scene, &assets, &dir, run),
-        Mode::Record(out) => capture::run_video_capture(
-            scene,
-            &assets,
-            &out,
-            args.keyframes.as_deref(),
-            args.stream_report.as_deref(),
-            run,
-            args.timing,
-        ),
-        Mode::Interactive => interactive::run_interactive_studio(scene, assets, run),
+        Mode::Benchmark(frames) => {
+            let t_boot = Instant::now();
+            println!("=== NewRustEngine Live Benchmark ({}) ===", scene.label());
+            let (mut engine, mut clock) = packages::load_offscreen(&scene, &assets, &run)?;
+            engine_harness::benchmark::run_benchmark(
+                &mut engine,
+                &mut clock,
+                &scene,
+                run.size,
+                &run.trace,
+                t_boot.elapsed().as_secs_f32(),
+                frames,
+                args.benchmark,
+                args.stream_report.as_deref(),
+            )
+        }
+        Mode::Graphs(dir) => {
+            let (mut engine, mut clock) = packages::load_offscreen(&scene, &assets, &run)?;
+            engine_harness::graphs::capture_system_graphs(
+                &mut engine,
+                &mut clock,
+                &scene,
+                run.size,
+                &dir,
+                args.graph_frame.unwrap_or(12),
+            )
+        }
+        Mode::Shots(dir) => {
+            let (mut engine, mut clock) = packages::load_offscreen(&scene, &assets, &run)?;
+            engine_harness::capture::run_shots(
+                &mut engine,
+                &mut clock,
+                &scene,
+                run.size,
+                &dir,
+                args.positions,
+            )
+        }
+        Mode::Audit(dir) => {
+            let (mut engine, mut clock) = packages::load_offscreen(&scene, &assets, &run)?;
+            engine_harness::capture::run_flicker_audit(
+                &mut engine,
+                &mut clock,
+                &scene,
+                run.size,
+                &dir,
+            )
+        }
+        Mode::Record(out) => {
+            let t_boot = Instant::now();
+            let (mut engine, mut clock) = packages::load_offscreen(&scene, &assets, &run)?;
+            engine_harness::capture::run_video_capture(
+                &mut engine,
+                &mut clock,
+                &scene,
+                run.size,
+                run.npcs,
+                t_boot.elapsed().as_secs_f32(),
+                &assets,
+                &out,
+                args.keyframes.as_deref(),
+                args.stream_report.as_deref(),
+                args.timing,
+            )
+        }
+        Mode::Interactive => {
+            #[cfg(feature = "ui")]
+            {
+                interactive::run_interactive_studio(scene, assets, run)
+            }
+            #[cfg(not(feature = "ui"))]
+            {
+                let _ = (scene, assets, run);
+                anyhow::bail!(
+                    "citadel-studio was built without the `ui` feature; rebuild with `--features ui` or pass a headless mode (--benchmark, --shots, --bake-dags, --cook-cells, ...)"
+                )
+            }
+        }
         Mode::Help | Mode::List => unreachable!(),
     };
     if let Some(path) = args.trace {

@@ -11,7 +11,7 @@
 `render-shadow`（共编译 **20 个着色器目标**：13 Compute + 7 Raster）向黑板统一交付 `prod::ShadowMask`，并根据硬件光追激活态在两条互斥路径间零浪费切换：
 
 1. **硬件光追阴影路径（`RayShadow`，当 `rays.primary() != 0` 时启用）**：单 Pass 8×8 Morton 瓦片 `RayQuery` 太阳圆盘软阴影，此时**完全不初始化 `VsmShadowState`，立省 ~118 MiB VSM 持久池显存**。
-2. **5 级联滚动 Clipmap 虚拟阴影图路径（15 阶段 VSM 流水线，无光追时启用）**：5 层级联（物理页宽 `[8, 16, 32, 64, 128] m`）$\times 8 \times 8 = 320$ 个虚拟页映射至 256 个物理瓦片池（`2048×4096 R32Sfloat`，上下双切片分离静态缓存与动态重绘），结合队列溢出根簇自愈回退、SMRT 接触硬化软阴影、远景 $\pm 720\text{ m}$ 级联 PCF 与近距 `VisBuffer64` 屏幕空间接触阴影。
+2. **5 级联滚动 Clipmap 虚拟阴影图路径（15 阶段 VSM 流水线，无光追时启用）**：5 层级联（物理页宽 `[8, 16, 32, 64, 128] m`）$\times 8 \times 8 = 320$ 个虚拟页映射至 256 个物理瓦片池（`2048×4096 R32Sfloat`，上下双切片分离静态缓存与动态重绘），5 条 VSM 帧内遍历与三角形队列（`VSM_BVH_NODES_A/B`、`VSM_CLUSTER_CANDIDATES`、`VSM_NEAR/FAR_TRIANGLES`）全部经 `env.transient_buffer_typed(...)` 迁入 `TransientBufferPool`（与主可见性及 Lighting/GI 物理堆别名复用，实测 VSM 瞬态缓冲别名节省 **315.38 MiB** 且在光追模式下零占用），结合队列溢出根簇自愈回退、SMRT 接触硬化软阴影、远景 $\pm 720\text{ m}$ 级联 PCF 与近距 `VisBuffer64` 屏幕空间接触阴影。
 
 ---
 

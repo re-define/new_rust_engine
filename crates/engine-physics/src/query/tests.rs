@@ -388,3 +388,108 @@ fn dynamic_updates_do_not_dirty_static_partition() {
     assert_eq!(down(w.view(), DVec3::X * 8.), Some(dyn_id));
     assert_eq!(down(w.view(), DVec3::ZERO), Some(st));
 }
+
+#[test]
+fn lwc_origin_quantizes_3d_without_rebalancing_static_qbvh_on_128m_crossings() {
+    let mut w = QueryWorld::default();
+    let floor = EntityId::new(41, 1);
+    let dyn_id = EntityId::new(42, 1);
+    let mut input = PhysicsInputBuffer::default();
+    input
+        .spawn_bodies
+        .push(body(floor, BodyKind::Static, DVec3::ZERO));
+    input
+        .spawn_bodies
+        .push(body(dyn_id, BodyKind::Dynamic, DVec3::Y * 10.));
+    w.sync_inputs(&input, 1);
+    let static_rebalances_before = w.statics.rebalance_count;
+    assert_eq!(w.origin(), DVec3::ZERO);
+    assert_eq!(w.static_origin(), DVec3::ZERO);
+
+    // Move viewer vertically > 256 m (elevator / skyscraper) -> 3D dynamic origin rebases in Y,
+    // while `static_origin` stays put and `statics` QBVH suffers ZERO rebalances!
+    input.clear();
+    input.viewer_origin = Some(DVec3::new(384.0, 512.0, -256.0));
+    w.sync_inputs(&input, 1);
+    assert_eq!(w.origin(), DVec3::new(384.0, 512.0, -256.0));
+    assert_eq!(w.static_origin(), DVec3::ZERO);
+    assert_eq!(w.statics.rebalance_count, static_rebalances_before);
+
+    // Queries against BOTH partitions still return exact world hits despite split origins!
+    assert_eq!(down(w.view(), DVec3::ZERO), Some(floor));
+    assert_eq!(down(w.view(), DVec3::Y * 10.), Some(dyn_id));
+    let hit = w
+        .view()
+        .sweep_sphere(DVec3::new(-2.0, 0.0, 0.0), 0.25, Vec3::X * 4.0, None)
+        .expect("static sweep hit across split origins");
+    assert_eq!(hit.hit_entity, Some(floor));
+    assert!((hit.point.x - (-0.5)).abs() < 0.02);
+}
+
+#[test]
+fn fast_dynamic_bodies_extrapolate_substep_poses_from_velocity() {
+    let mut w = QueryWorld::default();
+    let ball = EntityId::new(50, 1);
+    let mut input = PhysicsInputBuffer::default();
+    input
+        .spawn_bodies
+        .push(body(ball, BodyKind::Dynamic, DVec3::ZERO));
+    w.sync_inputs(&input, 2);
+
+    // Ball moving at +60 m/s along X -> 1.0 m per 60 Hz substep!
+    let mut out = PhysicsOutputBuffer::default();
+    out.dynamic_transforms
+        .push((ball, DVec3::ZERO, Quat::IDENTITY, Vec3::new(60.0, 0.0, 0.0)));
+    out.angular_velocities.push(Vec3::ZERO);
+    w.sync_dynamics(&out);
+
+    // Substep 0 predicts X = 1.0 m; Substep 1 predicts X = 2.0 m.
+    assert_eq!(down(w.view().at_substep(0), DVec3::X * 1.0), Some(ball));
+    assert_eq!(down(w.view().at_substep(1), DVec3::X * 2.0), Some(ball));
+    assert_eq!(down(w.view().at_substep(1), DVec3::ZERO), None);
+}
+
+#[test]
+fn kinematic_support_delta_carries_translation_and_rotation_per_substep() {
+    let mut w = QueryWorld::default();
+    let plat = EntityId::new(60, 1);
+    let mut input = PhysicsInputBuffer::default();
+    input
+        .spawn_bodies
+        .push(body(plat, BodyKind::Kinematic, DVec3::ZERO));
+    w.sync_inputs(&input, 1);
+
+    // Move platform +2 m in X and rotate +0.4 rad around Y across 2 substeps.
+    input.clear();
+    input.pose_targets.push((
+        plat,
+        DVec3::new(2.0, 0.0, 0.0),
+        Quat::from_rotation_y(0.4),
+    ));
+    w.sync_inputs(&input, 2);
+
+    let (d0, y0) = w
+        .view()
+        .at_substep(0)
+        .support_delta(plat, DVec3::new(0.0, 0.5, 0.0))
+        .expect("substep 0 support delta");
+    assert!((d0.x - 1.0).abs() < 1e-4);
+    assert!((y0 - 0.2).abs() < 1e-4);
+
+    let (d1, y1) = w
+        .view()
+        .at_substep(1)
+        .support_delta(plat, DVec3::new(1.0, 0.5, 0.0))
+        .expect("substep 1 support delta");
+    assert!((d1.x - 1.0).abs() < 1e-4);
+    assert!((y1 - 0.2).abs() < 1e-4);
+
+    // Next frame platform stops -> delta is zero.
+    input.clear();
+    w.sync_inputs(&input, 1);
+    let (d_idle, y_idle) = w
+        .view()
+        .support_delta(plat, DVec3::new(2.0, 0.5, 0.0))
+        .expect("idle support delta");
+    assert!(d_idle.length() < 1e-6 && y_idle.abs() < 1e-6);
+}

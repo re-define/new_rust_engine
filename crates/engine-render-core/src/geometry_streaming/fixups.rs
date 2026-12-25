@@ -1,8 +1,8 @@
 //! Prepare GPU page images and coalesce all residency changes in a transfer batch.
 //! The group table lives on the GPU. Only meshlet flags need a CPU mirror.
-use super::GEOM_ROOT_BANKS;
+use super::{GEOM_ROOT_BANKS, GEOM_STREAM_BANKS};
 use super::{RegisteredDagAsset, ResidentStreamingPage};
-use crate::layout::{DAG_BRICK_JOINT_SHIFT, GEOM_ROOT_BANK_PAGES};
+use crate::layout::{DAG_BRICK_JOINT_SHIFT, GEOM_ROOT_BANK_PAGES, GEOM_STREAM_BANK_PAGES};
 use anyhow::{Context, Result};
 use engine_assets::{
     FIXUP_FLAG_INSTALLED, FixupChunk, GpuGeomPageHeader, GpuMeshlet, GpuPagedClusterGroup,
@@ -109,13 +109,16 @@ impl Slot {
 
 pub(super) struct PageWrites {
     root: [BufferHandle; GEOM_ROOT_BANKS],
-    streaming: BufferHandle,
+    streaming: [BufferHandle; GEOM_STREAM_BANKS],
     pages: BTreeMap<(BufferHandle, u64), Vec<u8>>,
     words: BTreeMap<(BufferHandle, u64), u32>,
 }
 
 impl PageWrites {
-    pub(super) fn new(root: [BufferHandle; GEOM_ROOT_BANKS], streaming: BufferHandle) -> Self {
+    pub(super) fn new(
+        root: [BufferHandle; GEOM_ROOT_BANKS],
+        streaming: [BufferHandle; GEOM_STREAM_BANKS],
+    ) -> Self {
         Self {
             root,
             streaming,
@@ -124,13 +127,20 @@ impl PageWrites {
         }
     }
 
+    pub(super) fn set_stream_banks(&mut self, streaming: [BufferHandle; GEOM_STREAM_BANKS]) {
+        self.streaming = streaming;
+    }
+
     fn address(&self, slot: Slot) -> (BufferHandle, u64) {
         match slot {
             Slot::Root(i) => (
                 self.root[(i / GEOM_ROOT_BANK_PAGES) as usize],
                 u64::from(i % GEOM_ROOT_BANK_PAGES) * ROOT_PAGE_BYTES as u64,
             ),
-            Slot::Stream(i) => (self.streaming, u64::from(i) * STREAMING_PAGE_BYTES as u64),
+            Slot::Stream(i) => (
+                self.streaming[(i / GEOM_STREAM_BANK_PAGES) as usize],
+                u64::from(i % GEOM_STREAM_BANK_PAGES) * STREAMING_PAGE_BYTES as u64,
+            ),
         }
     }
 
@@ -313,12 +323,19 @@ mod tests {
         let root = BufferHandle::from_raw(1);
         let stream = BufferHandle::from_raw(2);
         let second = BufferHandle::from_raw(3);
+        let stream2 = BufferHandle::from_raw(4);
         let mut banks = [root; GEOM_ROOT_BANKS];
         banks[1] = second;
-        let mut writes = PageWrites::new(banks, stream);
+        let mut sbanks = [stream; GEOM_STREAM_BANKS];
+        sbanks[1] = stream2;
+        let mut writes = PageWrites::new(banks, sbanks);
         assert_eq!(
             writes.address(Slot::Root(GEOM_ROOT_BANK_PAGES + 2)),
             (second, 2 * ROOT_PAGE_BYTES as u64)
+        );
+        assert_eq!(
+            writes.address(Slot::Stream(GEOM_STREAM_BANK_PAGES + 3)),
+            (stream2, 3 * STREAMING_PAGE_BYTES as u64)
         );
         let slot = Slot::Stream(4);
         let offset = STREAMING_PAGE_BYTES as u64 * 4;

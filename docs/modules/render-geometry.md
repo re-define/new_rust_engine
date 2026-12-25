@@ -14,7 +14,7 @@
 2. **8 叉 BVH 64 线程双层融合遍历（`cluster_bvh`）**：在烘焙 `frontier` 位掩码引导下将单根节点一步寄存器展开至 $8 \times 8 = 64$ 个孙节点，结合抗剪切最大奇异值与轮廓切线锥误差选择水密 DAG 割集。
 3. **硬件 Mesh Shader 三分箱 + 24.8 定点软件微三角形混合光栅化**：硬件路径按单面不透明、双面不透明、Alpha Cutout/HLOD 抖动三分箱并由 RDG `MergeRenderPasses` 融合进单个 `vkCmdBeginRendering`；亚像素微三角形走 Compute 24.8 定点扫描线/包围盒光栅化。
 4. **UE6 风格双路径 Nanite Tessellation**：低倍细分（$\max(\text{tf}) \le 8$）直接走 `ClusterTessRast` 滑动缓存 Immediate Dice；高倍特写走 6 层递归 `TessPatchSplit`（Nießner & Loop 法线锥位移包围盒双遍 Hi-Z 剔除）+ `TessPatchRasterize`，零额外 ID 位开销写回基底三角形 `VisBuffer64`。
-5. **64 对数深度桶 SGGX `4×4×4` 稀疏体素砖块 3D DDA**：Subgroup 前缀和从前向后排序，按 $14\text{ px}$ 投影跨度分流硬件 Mesh Shader 与软件 32 路锁步存活环队列 12 步 DDA。
+5. **64 对数深度桶 SGGX `4×4×4` 稀疏体素砖块 3D DDA 与按需瞬态队列**：Subgroup 前缀和从前向后排序，按 $14\text{ px}$ 投影跨度分流硬件 Mesh Shader 与软件 32 路锁步存活环队列 12 步 DDA；全部 12 条帧内中间队列（`DEFERRED_OCCLUDED`、`BVH_NODES_A/B`、`BVH_DEFERRED`、`CLUSTER_CANDIDATES/DEFERRED`、`BRICK_VIS/SOFT_UNSORTED`、5 条 `TESS_*`）统一经 `env.transient_buffer_typed(...)` 接入 `TransientBufferPool` 与下游 Lighting/GI/Post 物理别名复用，且体素砖块（`Prefix / Scatter* / SoftBricks / brick_mesh`）与曲面细分 Pass 分别由 `scene.has_voxel_bricks()` / `scene.has_tessellation()` 按需门控跳过。
 
 ---
 

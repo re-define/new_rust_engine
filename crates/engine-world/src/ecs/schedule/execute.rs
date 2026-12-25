@@ -1,6 +1,6 @@
 //! Wave-free counter-driven DAG execution and per-page disjoint column borrowing for `Schedule`.
 
-use super::{Access, Callback, Kernel, Node, PageView, Phase, Region, Schedule};
+use super::{Access, Callback, Kernel, Node, PageView, Phase, Region, Schedule, WaveCost};
 use crate::{
     World,
     ecs::{
@@ -101,8 +101,12 @@ impl Schedule {
         if regions.is_empty() {
             return Ok(());
         }
+        let costs = &mut self.region_costs[phase as usize];
+        if costs.len() < regions.len() {
+            costs.resize(regions.len(), WaveCost::default());
+        }
         let waves = &plan.phases[phase as usize];
-        for region in regions {
+        for (region_idx, region) in regions.iter().enumerate() {
             match region {
                 Region::Exclusive(idx) => {
                     let node = &mut self.nodes[*idx];
@@ -117,6 +121,7 @@ impl Schedule {
                         &plan.dependencies,
                         &plan.levels,
                         &mut self.nodes,
+                        &mut costs[region_idx],
                         w,
                         ctx,
                         pool,
@@ -137,11 +142,13 @@ impl Schedule {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_typed_region(
     dag_nodes: &[usize],
     dependencies: &Dependencies,
     levels: &[usize],
     nodes: &mut [Node],
+    cost: &mut WaveCost,
     w: &mut World,
     ctx: SystemContext,
     pool: Option<&WorkerPool>,
@@ -260,16 +267,20 @@ fn run_typed_region(
         .map(|s| (s.node_idx, base_tick + (s.level - min_level) as u64))
         .collect();
 
-    if let Some(pool) = pool
-        && slices.len() > 1
-        && pool.total_slots() > 1
-    {
+    let slots = pool.map_or(1, WorkerPool::total_slots);
+    let use_workers = pool.is_some() && slices.len() > 1 && cost.dispatch(slots);
+    let node_times: Vec<AtomicU64> = (0..slices.len()).map(|_| AtomicU64::new(0)).collect();
+    let wall_start = std::time::Instant::now();
+
+    if use_workers {
+        let pool = pool.unwrap();
         // True wave-free counter-driven DAG execution: each system dispatches immediately when
         // its own data-hazard/explicit prerequisites complete, without global inter-wave barriers.
         let mut dag_ids: Vec<JobNodeId> = Vec::with_capacity(slices.len());
         let storage_ref = &storage;
+        let times_ref = &node_times;
         pool.scoped_dag(|dag| {
-            for slice in slices {
+            for (pos, slice) in slices.into_iter().enumerate() {
                 let dep_ids: Vec<JobNodeId> = dependencies
                     .predecessors(slice.node_idx)
                     .iter()
@@ -277,6 +288,7 @@ fn run_typed_region(
                     .collect();
                 let node_tick = base_tick + (slice.level - min_level) as u64;
                 let id = dag.add_after(slice.name, JobPriority::Normal, &dep_ids, move |_| {
+                    let t0 = std::time::Instant::now();
                     // SAFETY: `Schedule::compile` adds a directed dependency edge for every
                     // read-write or write-write conflict on Component, Resource, or SparseSet,
                     // and `ScopedJobGraph` establishes AcqRel happens-before synchronization
@@ -284,18 +296,35 @@ fn run_typed_region(
                     unsafe {
                         execute_node_disjoint(storage_ref, slice, node_tick, ctx, Some(pool));
                     }
+                    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    times_ref[pos].store(u64::from(ms.to_bits()), Ordering::Relaxed);
                 });
                 dag_ids.push(id);
             }
         })?;
     } else {
-        for slice in slices {
+        for (pos, slice) in slices.into_iter().enumerate() {
+            let t0 = std::time::Instant::now();
             let node_tick = base_tick + (slice.level - min_level) as u64;
             // SAFETY: Executing sequentially in topological order guarantees exclusive access.
             unsafe {
                 execute_node_disjoint(&storage, slice, node_tick, ctx, pool);
             }
+            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+            node_times[pos].store(u64::from(ms.to_bits()), Ordering::Relaxed);
         }
+    }
+
+    if pool.is_some() && executed_ticks.len() > 1 {
+        let wall_ms = wall_start.elapsed().as_secs_f32() * 1000.0;
+        cost.observe(
+            slots,
+            use_workers,
+            wall_ms,
+            node_times
+                .iter()
+                .map(|t| f32::from_bits(t.load(Ordering::Relaxed) as u32)),
+        );
     }
 
     for (node_idx, node_tick) in executed_ticks {

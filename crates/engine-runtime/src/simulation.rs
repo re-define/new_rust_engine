@@ -106,6 +106,11 @@ impl AgentPolicy {
     }
 }
 
+/// Authoritative deterministic registration-order agent handle table stored directly as a
+/// `World` resource so `EngineRuntime` and pure-CPU `CpuSceneContext` share one ECS source of truth.
+#[derive(Default)]
+pub struct AgentRoster(pub Vec<EntityId>);
+
 /// Slot in the dense handle list, valid after lifecycle reconciliation.
 pub struct AgentActivity {
     pub(crate) slot: usize,
@@ -198,12 +203,16 @@ impl NpcAgent {
         true
     }
 }
-pub(crate) fn bind_agent(world: &mut World, npc: NpcAgent, roster: &mut Vec<EntityId>) -> bool {
+pub(crate) fn bind_agent(world: &mut World, npc: NpcAgent) -> bool {
     let id = npc.entity;
-    if !npc.install_at(world, roster.len()) {
+    if world.resource::<AgentRoster>().is_none() {
+        world.insert_resource(AgentRoster::default());
+    }
+    let slot = world.resource::<AgentRoster>().unwrap().0.len();
+    if !npc.install_at(world, slot) {
         return false;
     }
-    roster.push(id);
+    world.resource_mut::<AgentRoster>().unwrap().0.push(id);
     true
 }
 /// Owned attachments are retired automatically with the owner's generation via the generic
@@ -277,6 +286,9 @@ impl engine_world::InverseLinkList for JointChildren {
 /// (`AgentPart` <-> `AgentParts` + auto-`ChildOf`, `BoneCollider` <-> `BoneColliders`,
 /// and `JointLink` <-> `JointChildren`) on `World`.
 pub(crate) fn register_runtime_ecs_metadata(world: &mut World) {
+    if world.resource::<AgentRoster>().is_none() {
+        world.insert_resource(AgentRoster::default());
+    }
     world.register_relationship_with_storage::<AgentPart>(
         engine_world::StoragePolicy::Table,
         engine_world::StoragePolicy::Sparse,

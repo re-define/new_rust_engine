@@ -4,6 +4,15 @@ use engine_assets::{
 };
 
 impl GeometryStreamingSystem {
+    fn limit_stream_slots_for_test(&mut self, slots: Vec<u32>) -> Result<()> {
+        if self.stream_banks.is_empty() {
+            self.ensure_stream_bank()?;
+        }
+        self.max_stream_pages = self.stats.stream_pages_capacity;
+        self.free_stream_slots = slots;
+        Ok(())
+    }
+
     fn tick_streaming_and_uploads(
         &mut self,
         feedback_requests: &[(u32, u32)],
@@ -214,7 +223,7 @@ fn speculative_geometry_does_not_replace_a_visible_page_that_took_the_last_slot(
         GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
     let (a, _) = system.register_asset("prediction", pack())?.unwrap();
     let (b, _) = system.register_asset("visible", pack())?.unwrap();
-    system.free_stream_slots = vec![0];
+    system.limit_stream_slots_for_test(vec![0])?;
     let first = system.assets[b as usize].as_ref().unwrap().num_root_pages;
     let budgets = PageBudgets::default();
     system.hint_view(a, 1e6);
@@ -263,7 +272,7 @@ fn deferred_child_cannot_evict_its_parent_or_publish_a_partial_cut() -> Result<(
     let mut system =
         GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
     let (aid, _) = system.register_asset("test/sphere", meta)?.unwrap();
-    system.free_stream_slots = vec![0];
+    system.limit_stream_slots_for_test(vec![0])?;
     let request = [(((aid << 16) | child) + 1, 32768)];
     let mut tiny = StagingRingBuffer::new(device.clone(), 128 << 10)?;
     let budgets = PageBudgets::default();
@@ -337,7 +346,7 @@ fn retired_dag_rejects_old_io_and_feedback_after_slot_reuse() -> Result<()> {
     );
     assert_eq!(
         system.free_stream_slots.len(),
-        GeometryStreamingSystem::MAX_STREAMING_PAGES as usize
+        system.stats.stream_pages_capacity as usize
     );
     assert!(system.resident_stream.iter().all(Option::is_none));
     assert_eq!(deletion.collect(0), 0);
@@ -378,7 +387,7 @@ fn insufficient_budget_for_eviction_does_not_publish_or_lose_the_old_slot() -> R
         GeometryStreamingSystem::new(device.clone(), &IoPool::new(1, Default::default())?)?;
     let (a, _) = system.register_asset("first", pack())?.unwrap();
     let (b, _) = system.register_asset("second", pack())?.unwrap();
-    system.free_stream_slots = vec![0];
+    system.limit_stream_slots_for_test(vec![0])?;
     let first_stream = system.assets[a as usize].as_ref().unwrap().num_root_pages;
     let request = |id: u32| {
         [(
@@ -507,5 +516,27 @@ fn root_growth_preserves_in_flight_addresses_and_slot_identity() -> Result<()> {
     assert_eq!(system.stats.root_pages_capacity, GEOM_ROOT_BANK_PAGES * 2);
     assert!(!system.reserve_roots(GeometryStreamingSystem::MAX_ROOT_PAGES as usize)?);
     assert_eq!(system.root_addresses(), new);
+    Ok(())
+}
+
+#[test]
+fn stream_banks_start_empty_and_grow_lazily_preserving_addresses() -> Result<()> {
+    let device = VulkanDevice::new(false)?;
+    let mut system = GeometryStreamingSystem::new(device, &IoPool::new(1, Default::default())?)?;
+    assert_eq!(system.stats.stream_pages_capacity, 0);
+    assert_eq!(system.stream_addresses(), [0u64; GEOM_STREAM_BANKS]);
+    assert!(system.ensure_stream_bank()?);
+    let first = system.stream_addresses();
+    assert_ne!(first[0], 0);
+    assert_eq!(first[1], 0);
+    assert_eq!(system.stats.stream_pages_capacity, GEOM_STREAM_BANK_PAGES);
+    assert!(system.ensure_stream_bank()?);
+    let second = system.stream_addresses();
+    assert_eq!(second[0], first[0]);
+    assert_ne!(second[1], 0);
+    assert_eq!(
+        system.stats.stream_pages_capacity,
+        GEOM_STREAM_BANK_PAGES * 2
+    );
     Ok(())
 }

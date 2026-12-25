@@ -73,7 +73,7 @@ impl GpuSceneCache {
     /// Borrow the palette column directly. Reserve it before optional streaming
     /// uploads. Falling back to a stale slot would mix poses from different frames.
     pub(crate) fn stage_skins(
-        &self,
+        &mut self,
         slot: usize,
         snapshot: &RenderSnapshot,
         staging: &mut StagingRingBuffer,
@@ -83,8 +83,16 @@ impl GpuSceneCache {
         let matrices = &snapshot.scene.skin_matrices;
         if !matrices.is_empty() {
             let n = matrices.len().min(Self::MAX_SKIN_MATRICES);
+            let bytes = bytemuck::cast_slice(&matrices[..n]);
+            self.frame_bufs[slot].ensure_skins_capacity(
+                &self.device,
+                &self.deletions,
+                cur_tl,
+                slot,
+                bytes.len() as u64,
+            )?;
             let alloc = staging
-                .allocate_and_write(bytemuck::cast_slice(&matrices[..n]), 64)?
+                .allocate_and_write(bytes, 64)?
                 .ok_or_else(|| anyhow::anyhow!("staging ring exhausted for {n} skin matrices"))?;
             copies.push(StagingCopyCmd {
                 src_buffer: alloc.buffer,

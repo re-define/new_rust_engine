@@ -8,7 +8,7 @@ mod requests;
 #[cfg(test)]
 mod tests;
 
-use crate::layout::GEOM_ROOT_BANK_PAGES;
+use crate::layout::{GEOM_ROOT_BANK_PAGES, GEOM_STREAM_BANK_PAGES};
 use crate::paging::{PageBudgets, PageLru};
 use anyhow::Result;
 use engine_assets::{
@@ -32,6 +32,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub(crate) const GEOM_ROOT_BANKS: usize = 16;
+pub(crate) const GEOM_STREAM_BANKS: usize =
+    (crate::layout::GEOM_MAX_STREAM_PAGES / GEOM_STREAM_BANK_PAGES) as usize;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GeomStreamStats {
@@ -168,6 +170,7 @@ struct RegisteredDagAsset {
     page_dependencies: Vec<u32>,
     num_root_pages: u32,
     num_streaming_pages: u32,
+    has_voxel_bricks: bool,
     file_path: Option<PathBuf>,
     in_memory_streaming_blobs: Option<Vec<Vec<u8>>>,
     roots: Vec<RootPage>,
@@ -262,11 +265,12 @@ impl ReadyStreamingPage {
 pub struct GeometryStreamingSystem {
     device: Arc<VulkanDevice>,
     streamer: PageStreamer<PageTarget, ReadyStreamingPage>,
-    /// Append-only slabs preserve every published physical slot and BDA.
+    /// Append-only 32 MiB root slabs preserve every published physical slot and BDA.
     root_banks: Vec<GpuBuffer>,
-    /// `GpuOnly` 128 KiB on-demand Streaming Geometry Page Pool (`MAX_STREAMING_PAGES × 128 KiB = 256 MiB`,
-    /// matching the scale of UE `r.Nanite.Streaming.StreamingPoolSize`).
-    pub stream_pool_buf: GpuBuffer,
+    /// Append-only 32 MiB on-demand streaming slabs (`up to GEOM_STREAM_BANKS × 32 MiB = 256 MiB`).
+    stream_banks: Vec<GpuBuffer>,
+    max_stream_pages: u32,
+    voxel_asset_count: u32,
     free_root_slots: Vec<u32>,
     free_stream_slots: Vec<u32>,
     resident_stream: Vec<Option<ResidentStreamingPage>>,
@@ -308,7 +312,10 @@ impl GeometryStreamingSystem {
         for bank in &self.root_banks {
             frame.buffer(bank.handle, site, false)?;
         }
-        frame.buffer(self.stream_pool_buf.handle, site, false)
+        for bank in &self.stream_banks {
+            frame.buffer(bank.handle, site, false)?;
+        }
+        Ok(())
     }
 
     // Geometric tolerance in screen pixels before feedback pressure. Keep
@@ -341,20 +348,6 @@ impl GeometryStreamingSystem {
                 max_installs_per_tick: Self::MAX_PENDING_PAGES as usize,
             },
         );
-        let stream_bytes = (Self::MAX_STREAMING_PAGES as u64) * (STREAMING_PAGE_BYTES as u64);
-        let usage = BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST;
-        let stream_pool_buf = GpuBuffer::new(
-            Arc::clone(&device),
-            MemoryClass::GeometryPool,
-            "GeomStreamPagePool_128KiB_GpuOnly",
-            stream_bytes,
-            usage,
-            MemoryLocation::GpuOnly,
-        )?;
-        let mut free_stream_slots = Vec::with_capacity(Self::MAX_STREAMING_PAGES as usize);
-        for s in (0..Self::MAX_STREAMING_PAGES).rev() {
-            free_stream_slots.push(s);
-        }
         let mut resident_stream = Vec::with_capacity(Self::MAX_STREAMING_PAGES as usize);
         resident_stream.resize_with(Self::MAX_STREAMING_PAGES as usize, || None);
 
@@ -362,9 +355,11 @@ impl GeometryStreamingSystem {
             device,
             streamer,
             root_banks: Vec::new(),
-            stream_pool_buf,
+            stream_banks: Vec::new(),
+            max_stream_pages: Self::MAX_STREAMING_PAGES,
+            voxel_asset_count: 0,
             free_root_slots: Vec::new(),
-            free_stream_slots,
+            free_stream_slots: Vec::new(),
             resident_stream,
             lru: PageLru::default(),
             assets: Vec::with_capacity(128),
@@ -378,10 +373,61 @@ impl GeometryStreamingSystem {
             revisions: vec![0; Self::MAX_REGISTERED_ASSETS],
             frame_id: 0,
             frame_counter: 0,
-            stats: GeomStreamStats {
-                stream_pages_capacity: Self::MAX_STREAMING_PAGES,
-                ..Default::default()
-            },
+            stats: GeomStreamStats::default(),
+        })
+    }
+
+    #[inline]
+    pub fn has_voxel_bricks(&self) -> bool {
+        self.voxel_asset_count > 0
+    }
+
+    #[inline]
+    pub(crate) fn can_grow_stream_pool(&self) -> bool {
+        self.stats.stream_pages_capacity < self.max_stream_pages
+            && self.stream_banks.len() < GEOM_STREAM_BANKS
+    }
+
+    #[inline]
+    pub(crate) fn stream_unallocated_slots(&self) -> usize {
+        self.max_stream_pages
+            .saturating_sub(self.stats.stream_pages_capacity) as usize
+    }
+
+    /// Grow the streaming page pool by one 32 MiB bank (`GEOM_STREAM_BANK_PAGES = 256` slots)
+    /// when free slots are exhausted and capacity remains below `max_stream_pages`.
+    pub(crate) fn ensure_stream_bank(&mut self) -> Result<bool> {
+        if !self.can_grow_stream_pool() {
+            return Ok(false);
+        }
+        let first = self.stats.stream_pages_capacity;
+        let end = (first + GEOM_STREAM_BANK_PAGES).min(self.max_stream_pages);
+        if end <= first {
+            return Ok(false);
+        }
+        let bank_idx = self.stream_banks.len();
+        self.stream_banks.push(GpuBuffer::new(
+            Arc::clone(&self.device),
+            MemoryClass::GeometryPool,
+            &format!("GeomStreamPagePool_{bank_idx}"),
+            u64::from(GEOM_STREAM_BANK_PAGES) * STREAMING_PAGE_BYTES as u64,
+            BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )?);
+        self.free_stream_slots.extend((first..end).rev());
+        self.stats.stream_pages_capacity = end;
+        Ok(true)
+    }
+
+    pub(crate) fn stream_addresses(&self) -> [u64; GEOM_STREAM_BANKS] {
+        std::array::from_fn(|i| self.stream_banks.get(i).map_or(0, |b| b.device_address))
+    }
+
+    pub(crate) fn stream_bank_handles(&self) -> [engine_rhi::BufferHandle; GEOM_STREAM_BANKS] {
+        std::array::from_fn(|i| {
+            self.stream_banks
+                .get(i)
+                .map_or(engine_rhi::BufferHandle::null(), |b| b.handle)
         })
     }
 
@@ -415,11 +461,6 @@ impl GeometryStreamingSystem {
 
     pub(crate) fn root_addresses(&self) -> [u64; GEOM_ROOT_BANKS] {
         std::array::from_fn(|i| self.root_banks.get(i).map_or(0, |b| b.device_address))
-    }
-
-    #[inline]
-    pub fn stream_pool_bda(&self) -> u64 {
-        self.stream_pool_buf.device_address
     }
 
     /// Upload immutable metadata, then queue root pages for the next transfer batch.
@@ -549,6 +590,10 @@ impl GeometryStreamingSystem {
         self.stats.total_streamable_bytes += streamable_bytes;
         self.stats.root_pages_resident += nr as u32;
 
+        let has_voxel_bricks = meta.has_voxel_bricks || meta.voxel_cluster_count > 0;
+        if has_voxel_bricks {
+            self.voxel_asset_count += 1;
+        }
         let asset_bda = asset_desc_buf.device_address;
         self.generation += 1;
         let asset = RegisteredDagAsset {
@@ -569,6 +614,7 @@ impl GeometryStreamingSystem {
             page_dependencies: meta.page_dependencies,
             num_root_pages: meta.num_root_pages,
             num_streaming_pages: meta.num_streaming_pages,
+            has_voxel_bricks,
             file_path: meta.file_path,
             in_memory_streaming_blobs: meta.in_memory_streaming_blobs,
             roots,
@@ -598,6 +644,9 @@ impl GeometryStreamingSystem {
         let Some(asset) = self.assets.get_mut(id as usize).and_then(Option::take) else {
             return;
         };
+        if asset.has_voxel_bricks {
+            self.voxel_asset_count = self.voxel_asset_count.saturating_sub(1);
+        }
         self.pending_root_uploads
             .retain(|r| r.runtime_asset_id != id);
         self.streamer.cancel_where(|key| key.unit_id == id);

@@ -12,7 +12,7 @@
 
 1. **纯值权威同步状态与开放式运动模式状态机（`MoverSyncState` & `MovementMode`）**：以纯数据 `MoverSyncState` 承载角色脚底大世界坐标、朝向、速度、接地法线与支撑实体，内置 `WalkingMode`、`FallingMode`、`SlidingMode`、`TraversalMode`，并支持通过 `ModeId(u32)`（自定义 `>= 1024`）注册任意扩展运动模式。
 2. **可回滚分层运动合成（`LayeredMove`）**：支持带持续时长与语义标志位（`LayerFlags`）的瞬态叠加层（如冲刺 `DashMove`），按 `MixMode::{Additive, Override, Blend(w)}` 与基础模式合成提议速度 `ProposedMove`。
-3. **确定性子步扫掠滑移与四阶段几何翻越（`sweep_and_slide` & `traversal`）**：基于无锁只读 `PhysicsSceneQuery`（及子步插值视图 `SubstepQuery`）执行 3 次迭代胶囊体扫掠、接地台阶自动抬升（Auto Step-Up）、滑铲缩高净空球检测、四阶段 Vault/Mantle 几何探测与全路径逐帧胶囊体无碰撞预演。
+3. **确定性子步扫掠滑移、移动平台基底跟随与四阶段几何翻越（`apply_support_carry` / `sweep_and_slide` & `traversal`）**：基于无锁只读 `PhysicsSceneQuery`（及子步插值视图 `SubstepQuery`）在接地非翻越步首调用 `apply_support_carry` 继承移动/旋转平台的刚体位移（带顶棚防穿透垂直抬升 + 水平扫掠）与偏航增量（不污染角色自主速度 `velocity`），随后执行 3 次迭代胶囊体扫掠、接地台阶自动抬升（Auto Step-Up）、滑铲缩高净空球检测、四阶段 Vault/Mantle 几何探测与全路径逐帧胶囊体无碰撞预演。
 4. **轨迹预测与双模根运动桥接**：输出角色局部空间未来 `[0.2s, 0.4s, 0.6s]` 轨迹预测 `TrajectoryPrediction` 供 Motion Matching 消费，并同时支持无状态 `MotionProgram`（`mover_actions`）与有状态固定步 `StepGraph` 双阶段根运动握手及本地回滚快照 `MoverCheckpoint`。
 
 ---

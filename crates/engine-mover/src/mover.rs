@@ -362,6 +362,33 @@ impl MoverComponent {
         };
     }
 
+    fn apply_support_carry(&mut self, query: Option<&dyn PhysicsSceneQuery>) {
+        let (Some(support), Some(q)) = (self.state.support, query) else {
+            return;
+        };
+        let Some((carry, yaw_delta)) = q.support_delta(support, self.state.position) else {
+            return;
+        };
+        if carry.y > 1e-6 {
+            let hh = self.current_half_height();
+            let rad = self.capsule_radius;
+            let head = self.state.position + DVec3::Y * f64::from(2.0 * (hh + rad));
+            let up = q
+                .raycast(head, Vec3::Y, carry.y as f32 + 0.02, Some(self.entity))
+                .map_or(carry.y, |h| (f64::from(h.toi) - 0.02).clamp(0.0, carry.y));
+            self.state.position.y += up;
+        }
+        let horiz_or_down = Vec3::new(carry.x as f32, carry.y.min(0.0) as f32, carry.z as f32);
+        if horiz_or_down.length_squared() > 1e-10 {
+            let carried = self.sweep_and_slide(horiz_or_down, query, false, false);
+            self.state.position += carried.as_dvec3();
+        }
+        if yaw_delta.abs() > 1e-6 {
+            self.state.orientation =
+                (Quat::from_rotation_y(yaw_delta) * self.state.orientation).normalize();
+        }
+    }
+
     fn integrate(
         &mut self,
         input: &MoverInputCmd,
@@ -372,6 +399,9 @@ impl MoverComponent {
         let motion = sources.traversal;
         let dt = dt.clamp(1e-4, 0.05);
         let was_grounded = self.state.grounded;
+        if was_grounded && self.state.traversal.is_none() {
+            self.apply_support_carry(query);
+        }
         self.update_traversal(input, query, motion);
         let mut cmd = *input;
         if self.state.traversal.is_some() {
@@ -921,6 +951,84 @@ mod tests {
             mover.state.position.x < 3.9,
             "walker must stop at the 1.2 m wall (x = {})",
             mover.state.position.x
+        );
+    }
+
+    #[test]
+    fn grounded_character_rides_moving_and_rotating_kinematic_platform() {
+        use engine_physics::{
+            BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsShape, QueryWorld,
+        };
+
+        let mut world = QueryWorld::default();
+        let plat = EntityId::new(90, 1);
+        let mut input = PhysicsInputBuffer::default();
+        input.spawn_bodies.push(PhysicsBodySpawn {
+            entity: plat,
+            position: DVec3::new(0.0, -0.25, 0.0),
+            rotation: Quat::IDENTITY,
+            kind: BodyKind::Kinematic,
+            shape: PhysicsShape::cuboid([3.0, 0.25, 3.0]),
+            mass: 0.0,
+            friction: 0.8,
+            restitution: 0.0,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        });
+        world.sync_inputs(&input, 1);
+
+        // Stand off-center at (1.5, 0.0, 0.0) so platform rotation exercises orbital carry + yaw.
+        let mut mover =
+            MoverComponent::new(EntityId::new(1, 1), DVec3::new(1.5, 0.0, 0.0), Quat::IDENTITY);
+        let mut clock = EngineClock::default();
+        // Establish initial ground contact.
+        mover.simulate_frame(
+            &MoverInputCmd::default(),
+            Some(&world.view()),
+            clock.advance(FrameInput::BENCHMARK).steps,
+        );
+        assert!(mover.state.grounded);
+        assert_eq!(mover.state.support, Some(plat));
+
+        // Translate platform +6 m in X and rotate +PI/2 around Y across 60 steps.
+        let total_steps = 60u32;
+        for step in 1..=total_steps {
+            let t = step as f64 / total_steps as f64;
+            let px = 6.0 * t;
+            let yaw = (std::f32::consts::FRAC_PI_2 as f64 * t) as f32;
+            let mut batch = PhysicsInputBuffer::default();
+            batch
+                .pose_targets
+                .push((plat, DVec3::new(px, -0.25, 0.0), Quat::from_rotation_y(yaw)));
+            let plan = clock.advance(FrameInput::BENCHMARK).steps;
+            world.sync_inputs(&batch, plan.count);
+            mover.simulate_frame(&MoverInputCmd::default(), Some(&world.view()), plan);
+            assert!(
+                mover.state.grounded && mover.state.support == Some(plat),
+                "character slipped off platform on step {step}: pos={:?}",
+                mover.state.position
+            );
+        }
+
+        // Local offset (1.5, 0, 0) rotated by +PI/2 around Y is (0, 0, -1.5), shifted by +6 m in X -> (6.0, 0.0, -1.5).
+        let expected = DVec3::new(6.0, 0.0, -1.5);
+        assert!(
+            (mover.state.position - expected).length() < 0.08,
+            "expected character carried to {expected:?}, got {:?}",
+            mover.state.position
+        );
+        // Character yaw followed platform rotation (+PI/2).
+        let fwd = mover.state.orientation * Vec3::Z;
+        let yaw = fwd.x.atan2(fwd.z);
+        assert!(
+            (yaw - std::f32::consts::FRAC_PI_2).abs() < 0.05,
+            "expected yaw ~PI/2, got {yaw}"
+        );
+        // Standing still on the platform must NOT report spurious locomotion speed.
+        assert!(
+            mover.state.velocity.length() < 0.05,
+            "idle rider must report ~0 own velocity, got {:?}",
+            mover.state.velocity
         );
     }
 }

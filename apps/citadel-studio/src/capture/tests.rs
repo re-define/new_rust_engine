@@ -966,16 +966,16 @@ fn afterlight_cooked_cells_retire_and_recreate_the_same_street_lights() -> Resul
         ..Default::default()
     };
     {
-        let (engine, _) = packages::load_offscreen(&source, &assets, &run)?;
-        let info = *engine
+        let (ctx, _) = source.build_cpu(&assets, 0, Some(assets.join("baked_dag")))?;
+        let info = *ctx
             .world
             .resource::<scene_afterlight::Inventory>()
             .unwrap();
         assert!(info.cells > 2000 && info.unique_triangles > 1_000_000);
         assert!(info.instanced_triangles > 500_000_000 && info.lamps > 10000);
-        let cells = source.cook_cells(&engine, &folder, 0)?;
+        let cells = source.cook_cells(&ctx.world, &ctx.assets, &folder, 0)?;
         // Geometry-only tiles are packed in static.rpack and need no ECS file.
-        assert_eq!(cells, engine.world.blueprints().len());
+        assert_eq!(cells, ctx.world.blueprints().len());
         assert!(cells > 2000 && cells <= info.cells);
     }
     let scene = registry.open(&folder)?;

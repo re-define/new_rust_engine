@@ -1,6 +1,10 @@
-//! Headless benchmark reporting, GPU/memory/streaming CSV telemetry, RDG HTML report
-//! generation, and native H.264 MP4 recording harness decoupled from interactive Studio UI.
+//! Headless benchmark, capture, flicker-audit, GPU/memory/streaming CSV telemetry,
+//! RDG HTML system-graph export, and native H.264 MP4 recording harness completely
+//! decoupled from interactive Studio UI (`engine-ui` / `gpui`).
 
+pub mod benchmark;
+pub mod camera;
+pub mod capture;
 pub mod gpu_report;
 pub mod graphs;
 pub mod memory_report;

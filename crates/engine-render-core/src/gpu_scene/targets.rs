@@ -206,10 +206,16 @@ pub struct TargetBindlessSlots {
     pub taa_u: [u32; 2],
 }
 
+/// Persistent named compute buffer paired with its last-accessed frame ID for 32-frame LRU GC.
+pub(crate) struct CachedComputeBuffer {
+    pub buffer: GpuBuffer,
+    pub last_used_frame: u64,
+}
+
 /// Resolution-dependent persistent images, dynamically packed transient image & buffer pools,
 /// and visibility buffers.
 pub struct FrameRenderTargets {
-    pub(crate) compute_buffers: std::sync::Mutex<HashMap<&'static str, GpuBuffer>>,
+    pub(crate) compute_buffers: std::sync::Mutex<HashMap<&'static str, CachedComputeBuffer>>,
     /// Runtime type guard ensuring two features never alias a named buffer with incompatible element types.
     pub(crate) compute_buffer_types: std::sync::Mutex<HashMap<&'static str, std::any::TypeId>>,
     /// Pass-level dynamically aliased single-frame scratch buffers (shared linear `TransientMemoryHeap`).
@@ -242,6 +248,34 @@ pub struct FrameRenderTargets {
 }
 
 impl FrameRenderTargets {
+    /// Retire any persistent `compute_buffers` entry untouched for more than `IDLE_FRAMES` frames
+    /// (e.g., after toggling off GI / Radiance Cache / Denoiser) without waiting for window resize.
+    pub(crate) fn gc_compute_buffers(
+        &self,
+        current_frame: u64,
+        retire_timeline: u64,
+        deletions: &DeferredDeletionQueue,
+    ) {
+        const IDLE_FRAMES: u64 = 32;
+        let mut pool = self.compute_buffers.lock().unwrap();
+        let expired: Vec<&'static str> = pool
+            .iter()
+            .filter_map(|(&name, entry)| {
+                (current_frame.saturating_sub(entry.last_used_frame) > IDLE_FRAMES).then_some(name)
+            })
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        let mut types = self.compute_buffer_types.lock().unwrap();
+        for name in expired {
+            if let Some(entry) = pool.remove(name) {
+                deletions.push(retire_timeline, entry.buffer);
+            }
+            types.remove(name);
+        }
+    }
+
     /// Use the actual output image for presentation, readback and post effects.
     /// Geometry and lighting remain at the input width and height.
     pub fn display_extent(&self) -> Extent2D {

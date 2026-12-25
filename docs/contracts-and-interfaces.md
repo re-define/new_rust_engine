@@ -30,8 +30,8 @@
 `engine-physics`、`engine-mover` 与 `engine-uaf` 严禁形成双向或三角编译依赖，仅通过以下三条窄契约协同：
 
 1. **同步只读空间查询契约（`PhysicsSceneQuery`）**：
-   - `QueryView<'a>` 受 `&'a QueryWorld` 共享借用保护，编译期阻断查询期间的任何写操作，内部双 `Qbvh` 无锁供任意数量 Worker 线程并发执行 `Mover` 扫掠；
-   - `SubstepQuery::new(&view, substep_idx)` 将当前固定步序号透明注入 `QueryFilter`，自动在预采样的多子步运动学平台轨迹上插值求交。
+   - `QueryView<'a>` 受 `&'a QueryWorld` 共享借用保护，编译期阻断查询期间的任何写操作，内部静/动分离双 `Qbvh`（静态原点 4 km 宽容阈值、动态原点三维 128 m 量化）无锁供任意数量 Worker 线程并发执行 `Mover` 扫掠；
+   - `SubstepQuery::new(&view, substep_idx)` 将当前固定步序号透明注入 `QueryFilter`，自动在预采样的多子步运动学平台轨迹与高速 `Dynamic` 刚体速度外推包络上求交，并通过 `support_delta(entity, world_point)` / `support_delta_at(entity, world_point, substep)` 返回支撑面单步刚体位移与偏航角增量，驱动 `MoverComponent::apply_support_carry` 实现移动/旋转平台零滑移基底跟随。
 2. **只读几何翻越选择契约（`engine_core::motion::TraversalMotion`）**：
    - `Mover` 独立完成四阶段障碍几何探测产出 `TraversalProbe`，调用 `motion.choose(&probe, &mut |path| mover.admissible(path))`；UAF 仅负责按姿态代价排序候选变体并采样扭曲根轨迹，**碰撞准入裁决权 100% 归 `Mover`**。
 3. **固定步根运动双阶段握手契约（`MotionProgram` & `engine_mover::StepGraph`）**：
@@ -65,7 +65,12 @@ pub trait RenderSystem: Send + Sync {
 ```
 
 - **跨特性零耦合资源协商**：特性 A 在 `request_resources` 中调用 `requests.request::<DemandToken>()`（底层开放 `HashSet<TypeId>`），特性 B 或 `RayScene` 在 `is_enabled` / `record` 中通过 `ctx.has_demand::<DemandToken>()` 按需激活生产者，无需硬编码枚举耦合。
-- **管线与持久状态自治**：每个特性包通过 `ctx.gpu_scene.features.get_or_init(|| ...)` 在 `FeatureStorage`（`TypeId` 索引）中懒加载私有管线集与持久缓冲；跨特性按名共享持久 Compute Buffer 必须使用 `BufferKey<T>`（运行时强制断言 `TypeId::of::<T>()` 一致）。
+- **管线与持久状态自治**：每个特性包通过 `ctx.gpu_scene.features.get_or_init(|| ...)` 在 `FeatureStorage`（`TypeId` 索引）中懒加载私有管线集与持久缓冲；跨特性按名共享持久 Compute Buffer 必须使用 `BufferKey<T>`（运行时强制断言 `TypeId::of::<T>()` 一致，尺寸/用途变更时自动重分配并受 32 帧 LRU GC 管理）。
+
+### 3.3 纯 CPU 场景构建与无 UI 裁剪契约（`engine-runtime` / `engine-harness` / `citadel-studio`）
+- `SceneBuilder<'a>` 通过内部 `BuildTarget::{Runtime(&mut EngineRuntime), Cpu(&mut CpuSceneContext)}` 统一服务实时运行与纯 CPU 离线管线；`ScenePackage::build_cpu` 仅初始化 `World + AssetRegistry + IoPool + WorkerPool`，`ScenePackage::cook_cells(&World, &AssetRegistry, ...)` 与 `--bake-dags` 全程零 Vulkan 设备/线程依赖。
+- `engine-world::WaveCost` 为 `Schedule` 与 `WorldSystemGraph` 提供共享的自适应并行成本门控；所有代理实体句柄统一托管于 `World` 原生 `AgentRoster` 资源。
+- `engine-harness` 承接全部无头评测与采集流程（`camera`、`benchmark`、`graphs::capture_system_graphs`、`capture::{run_shots, run_flicker_audit, run_video_capture}`），`citadel-studio` 的 `engine-ui` 为可选 Cargo Feature `ui`（`--no-default-features` 编译零 `gpui` 纯无头二进制）。
 
 ---
 
