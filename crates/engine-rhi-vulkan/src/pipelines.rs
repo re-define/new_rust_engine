@@ -333,6 +333,16 @@ impl PipelinePool {
     }
 }
 
+impl engine_rhi::RhiPipelineBuilder for PipelinePool {
+    fn compute_desc(&mut self, desc: &ComputePipelineDesc<'_>) -> Result<PipelineHandle> {
+        PipelinePool::compute_desc(self, desc)
+    }
+
+    fn graphics(&mut self, desc: &GraphicsPipelineDesc<'_>) -> Result<PipelineHandle> {
+        PipelinePool::graphics(self, desc)
+    }
+}
+
 impl Drop for PipelinePool {
     fn drop(&mut self) {
         let _ = self.save_cache();

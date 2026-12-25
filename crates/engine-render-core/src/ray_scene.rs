@@ -784,12 +784,9 @@ impl RayScene {
         for (_, batch) in &self.resident {
             self.reads.extend(batch.handles());
         }
-        if let Some(frame) = rdg.resources_mut().and_then(|r| {
-            r.as_any_mut()
-                .downcast_mut::<engine_rhi_vulkan::ResourceFrame>()
-        }) {
+        if let Some(frame) = rdg.resources_mut() {
             let site =
-                engine_rhi_vulkan::ResourceSite::new("RayScene", "ClusterAddresses", "Graphics");
+                engine_rhi::ResourceSiteDesc::new("RayScene", "ClusterAddresses", "Graphics");
             slot.resources.declare(frame, site)?;
             slot.wind_scratch.declare(frame, site)?;
             for (_, resident) in &self.resident {

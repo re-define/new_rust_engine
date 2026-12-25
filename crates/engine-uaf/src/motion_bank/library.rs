@@ -19,6 +19,7 @@ pub(super) struct Linked {
     pub clips: Vec<(Range<usize>, String)>,
     pub features: Vec<Feature24>,
     pub poses: Vec<MotionPose>,
+    pub pose_rotations: Vec<Quat>,
     pub primary_samples: usize,
 }
 
@@ -45,6 +46,7 @@ impl Linked {
             clips: Vec::new(),
             features: Vec::new(),
             poses: Vec::new(),
+            pose_rotations: Vec::new(),
             primary_samples: 0,
         };
         data.append(dir, main, None, None)?;
@@ -148,6 +150,8 @@ impl Linked {
         );
         self.features.reserve(len);
         self.poses.reserve(len);
+        let dst_bones = self.manifest.bones.len();
+        self.pose_rotations.reserve(len * dst_bones);
         let mut f = vec![0.; width];
         for chunk in bytes.chunks_exact(width * 4) {
             for (v, w) in f.iter_mut().zip(chunk.chunks_exact(4)) {
@@ -162,29 +166,25 @@ impl Linked {
             let feet: [f32; 12] = f[12..24].try_into().unwrap();
             let heading = f[24];
             let hip = Vec3::new(f[25], f[26], f[27]);
-            let rotations: Vec<Quat> = if let Some((_, map)) = remap {
-                let mut out = vec![Quat::IDENTITY; self.manifest.bones.len()];
+            let rot_start = self.pose_rotations.len();
+            if let Some((_, map)) = remap {
+                self.pose_rotations
+                    .resize(rot_start + dst_bones, Quat::IDENTITY);
                 for (src_idx, dst_opt) in map.iter().enumerate() {
                     let b = 28 + src_idx * 4;
                     let q = Quat::from_xyzw(f[b], f[b + 1], f[b + 2], f[b + 3]).normalize();
                     ensure!(q.is_finite(), "invalid rotation in {}", path.display());
                     if let Some(dst) = *dst_opt {
-                        out[dst] = q;
+                        self.pose_rotations[rot_start + dst] = q;
                     }
                 }
-                out
             } else {
-                let out: Vec<Quat> = f[28..]
-                    .chunks_exact(4)
-                    .map(|q| Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize())
-                    .collect();
-                ensure!(
-                    out.iter().all(|q| q.is_finite()),
-                    "invalid rotation in {}",
-                    path.display()
-                );
-                out
-            };
+                for q in f[28..].chunks_exact(4) {
+                    let rot = Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize();
+                    ensure!(rot.is_finite(), "invalid rotation in {}", path.display());
+                    self.pose_rotations.push(rot);
+                }
+            }
             let ground_velocity = Vec2::new(f[0], f[1]) / 0.2;
             let left_planted = feet[1] < 0.085
                 && (Vec2::new(feet[6], feet[8]) + ground_velocity).length_squared() < 0.32 * 0.32;
@@ -197,7 +197,6 @@ impl Linked {
                 planted: [right_planted, left_planted],
                 heading,
                 hip,
-                rotations,
                 ground_velocity,
             });
         }

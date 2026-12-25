@@ -13,10 +13,10 @@ use crate::{GpuCommand, GpuSystemGraph, RenderSnapshot, snapshot::pack_unorm8x4}
 use anyhow::Result;
 use engine_assets::{AssetRegistry, MaterialKey, MeshAsset};
 use engine_core::{AssetHandle, AssetId};
-use engine_rhi::{BufferHandle, BufferUsage};
+use engine_rhi::{BufferHandle, BufferUsage, ResourceAuditFrame, ResourceSiteDesc};
 use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, KhrBlas, KhrBlasInput, MAX_FRAMES_IN_FLIGHT, MemoryClass,
-    MemoryLocation, ResourceFrame, ResourceSite, VulkanDevice,
+    MemoryLocation, VulkanDevice,
     mega::{AccelerationBuild, BuildResources, RayInstance, RayTopLevel},
 };
 use std::collections::HashMap;
@@ -209,9 +209,9 @@ impl KhrBlasPool {
         })
     }
 
-    pub fn declare(&self, frame: &mut ResourceFrame, site: ResourceSite) -> Result<()> {
+    pub fn declare(&self, frame: &mut dyn ResourceAuditFrame, site: ResourceSiteDesc) -> Result<()> {
         for entry in self.static_entries.values() {
-            frame.buffer(entry.surface_data.handle, site, false)?;
+            frame.audit_buffer(entry.surface_data.handle, site, false)?;
             entry.blas.declare(frame, site)?;
         }
         for blas in self.dynamic_entries.values() {
@@ -385,12 +385,9 @@ impl RayScene {
         self.cutouts = if instances.needs_coverage { address } else { 0 };
         self.reads.push(buffer);
         self.reads.extend(self.khr_pool.handles());
-        if let Some(frame) = rdg
-            .resources_mut()
-            .and_then(|r| r.as_any_mut().downcast_mut::<ResourceFrame>())
-        {
-            let site = ResourceSite::new("RayScene", "KhrBlasPool", "Graphics");
-            frame.buffer(buffer, site, false)?;
+        if let Some(frame) = rdg.resources_mut() {
+            let site = ResourceSiteDesc::new("RayScene", "KhrBlasPool", "Graphics");
+            frame.audit_buffer(buffer, site, false)?;
             self.khr_pool.declare(frame, site)?;
         }
         let build = RayTopLevel::prepare(d, &mut slot.top, instances.tlas_slice())?;

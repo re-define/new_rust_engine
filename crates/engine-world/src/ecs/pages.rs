@@ -55,6 +55,31 @@ impl RowMask {
     pub fn any(&self) -> bool {
         self.0.iter().any(|&w| w != 0)
     }
+    #[inline]
+    pub fn word(&self, idx: usize) -> u64 {
+        self.0[idx]
+    }
+    pub fn intersect_with(&mut self, other: &Self) {
+        for (a, &b) in self.0.iter_mut().zip(&other.0) {
+            *a &= b;
+        }
+    }
+    pub fn truncate(&mut self, len: usize) {
+        let full_words = len / 64;
+        let rem = len % 64;
+        if full_words < self.0.len() {
+            if rem != 0 {
+                self.0[full_words] &= (1u64 << rem) - 1;
+                for w in &mut self.0[full_words + 1..] {
+                    *w = 0;
+                }
+            } else {
+                for w in &mut self.0[full_words..] {
+                    *w = 0;
+                }
+            }
+        }
+    }
     pub fn full(&self, len: usize) -> bool {
         self.0[..len / 64].iter().all(|&w| w == u64::MAX)
             && (len.is_multiple_of(64) || self.0[len / 64].trailing_ones() as usize >= len % 64)
@@ -199,6 +224,7 @@ impl Archetype {
         page.cols.keys = self.keys.clone();
         for c in &mut page.cols.data {
             c.write_all(tick);
+            c.last_added = tick;
             for t in &mut c.ticks {
                 t.added = tick;
             }
@@ -240,12 +266,12 @@ impl Archetype {
                 col.data.clear_rows();
                 col.ticks.clear();
                 col.last = 0;
+                col.last_added = 0;
             }
             t.active = ActivityMasks::default();
             t.owner = None;
             t.fragments.clear();
-            t.contention_mask
-                .store(0, std::sync::atomic::Ordering::Relaxed);
+            t.contention_mask.reset();
         }
         self.free.push(index);
     }

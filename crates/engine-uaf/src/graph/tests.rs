@@ -113,9 +113,9 @@ fn movement_selects_traversal_then_landing_with_independent_hit_layer() {
     let bank = crate::test_motion::bank();
     assert!(bank.graph.jump.is_some() && bank.graph.variants.len() == 4);
     let mut player = GraphPlayer::default();
-    let mut pose = bank.poses[0].clone();
+    let pose = bank.poses[0];
     let mut last = CompactPose {
-        rotations: std::mem::take(&mut pose.rotations),
+        rotations: bank.pose_rotations(0).to_vec(),
         values: Default::default(),
         hip: pose.hip,
     };

@@ -2,7 +2,9 @@
 #ifndef NIAGARA_COMMON_INCLUDED
 #define NIAGARA_COMMON_INCLUDED
 
-static const uint VFX_MAX_PARTICLES = 65536u;
+static const uint VFX_MAX_PARTICLES       = 65536u;
+static const uint VFX_PERSISTENT_EMITTERS = 1024u;
+static const uint VFX_EMITTER_SLOT_MASK   = VFX_PERSISTENT_EMITTERS - 1u;
 
 static const uint VFX_SHAPE_SOFT_GLOW      = 0u;
 static const uint VFX_SHAPE_SPARK_NEEDLE   = 1u;
@@ -31,21 +33,13 @@ static const uint VFX_FLAG_GROUND_BOUNCE  = 1u << 16u;
 static const uint VFX_FLAG_LOCAL_SPACE    = 1u << 17u;
 static const uint VFX_FLAG_STATELESS      = 1u << 18u;
 
-// 208-byte self-contained persistent GPU particle (matches `engine_vfx::GpuVfxParticle`)
+// 64-byte cache-line-aligned persistent GPU particle (matches `engine_vfx::GpuVfxParticle`)
+// Immutable forces & curves live in persistent `emitter_table[meta.x & 1023]`.
 struct GpuVfxParticle {
-    float4 pos_age;          // xyz = cam-rel pos, w = age (<0 dead)
-    float4 vel_life;         // xyz = vel (m/s), w = lifetime
-    float4 size_rot;         // x = base_size, y = angle, z = ang_vel, w = vel_stretch
-    float4 size_stops;       // 4-stop size multiplier curve
-    uint4  color_01;         // packed half4 stops 0 and 1
-    uint4  color_23;         // packed half4 stops 2 and 3
-    float4 gravity_drag;     // xyz = gravity, w = drag
-    float4 curl_ground;      // x = curl_str, y = curl_freq, z = curl_speed, w = ground_y_rel
-    float4 vortex_origin;    // xyz = emitter origin (cam-rel), w = vortex_strength (around Y)
-    float4 attractor_params; // xyz = attractor pos (cam-rel), w = attractor_strength
-    float4 orient_quat;      // emitter quaternion (xyzw)
-    float4 render_misc;      // x = restitution, y = soft_fade_m, z = ring_inner_ratio, w = uv_scroll
-    uint4  flags_seed;       // x = packed shape|blend|align|ground, y = seed, z = asuint(vortex_pull_in), w = asuint(emissive_boost)
+    float4 pos_age;   // xyz = cam-rel world pos (or emitter-local pos), w = age (<0 dead)
+    float4 vel_life;  // xyz = vel (m/s), w = lifetime
+    float4 size_rot;  // x = base_size, y = angle, z = ang_vel, w = reserved
+    uint4  meta;      // x = emitter_slot (0..1023) | (flags << 16), y = seed, z = packHalf2(tint.rg), w = packHalf2(tint.b, 1)
 };
 
 // 256-byte GPU emitter runtime descriptor (matches `engine_vfx::GpuVfxEmitterDesc`)
@@ -61,13 +55,13 @@ struct GpuVfxEmitterDesc {
     float4 color_stops[4];
     float4 size_stops;
     float4 extra;
-    float4 pad0;
+    float4 pad0; // pad0.x bits = persistent emitter_slot (0..1023)
     float4 pad1;
 };
 
 // 112-byte GPU spawn batch command (matches `engine_vfx::GpuVfxSpawnBatch`)
 struct GpuVfxSpawnBatch {
-    uint4  header;         // x=emitter_idx, y=count, z=shape_kind, w=vel_kind
+    uint4  header;         // x=persistent emitter_slot, y=count, z=shape_kind, w=vel_kind
     float4 shape_a;
     float4 shape_b;
     float4 vel_dir_spread;
@@ -95,16 +89,21 @@ struct VfxDrawIndirectCmd {
     uint first_instance;
 };
 
-// Persistent Niagara state header (64 bytes):
-// [0] = ring_cursor, [4..7] = draw_alpha, [8..11] = draw_additive, [12..15] = alpha_scatter_dispatch
+// Persistent Niagara state header (80 bytes; buffer allocated as 128 B):
+// [0..15]  = ring_cursor, alive_in_count, alive_out_count, pad0
+// [16..31] = draw_alpha (VkDrawIndirectCommand)
+// [32..47] = draw_additive (VkDrawIndirectCommand)
+// [48..63] = alpha_scatter_dispatch (VkDispatchIndirectCommand + pad)
+// [64..79] = sim_dispatch (VkDispatchIndirectCommand + pad)
 struct VfxStateHeader {
     uint ring_cursor;
+    uint alive_in_count;
+    uint alive_out_count;
     uint pad0;
-    uint pad1;
-    uint pad2;
     VfxDrawIndirectCmd draw_alpha;
     VfxDrawIndirectCmd draw_additive;
     uint alpha_scatter_dispatch[4];
+    uint sim_dispatch[4];
 };
 
 // 256-bucket back-to-front logarithmic depth counting sort scratch (2048 bytes)
@@ -113,36 +112,22 @@ struct VfxAlphaBuckets {
     uint offsets[VFX_ALPHA_DEPTH_BUCKETS];
 };
 
-uint2 packHalf4(float4 c) {
-    float4 clamped = clamp(c, float4(-65000.0), float4(65000.0));
-    uint r = f32tof16(clamped.x);
-    uint g = f32tof16(clamped.y);
-    uint b = f32tof16(clamped.z);
-    uint a = f32tof16(clamped.w);
-    return uint2((r & 0xFFFFu) | (g << 16u), (b & 0xFFFFu) | (a << 16u));
+uint packHalf2(float2 v) {
+    float2 c = clamp(v, float2(-65000.0), float2(65000.0));
+    return (f32tof16(c.x) & 0xFFFFu) | (f32tof16(c.y) << 16u);
 }
 
-float4 unpackHalf4(uint2 p) {
-    return float4(
-        f16tof32(p.x & 0xFFFFu),
-        f16tof32(p.x >> 16u),
-        f16tof32(p.y & 0xFFFFu),
-        f16tof32(p.y >> 16u)
-    );
+float2 unpackHalf2(uint p) {
+    return float2(f16tof32(p & 0xFFFFu), f16tof32(p >> 16u));
 }
 
-float4 sampleColorCurve4(uint4 c01, uint4 c23, float u) {
+float4 sampleEmitterColorCurve4(float4 stops[4], float3 tint, float u) {
     float t = saturate(u) * 3.0;
     uint idx = min(uint(floor(t)), 2u);
     float f = frac(t);
     if (u >= 1.0) { idx = 2u; f = 1.0; }
-    float4 s[4] = {
-        unpackHalf4(c01.xy),
-        unpackHalf4(c01.zw),
-        unpackHalf4(c23.xy),
-        unpackHalf4(c23.zw)
-    };
-    return lerp(s[idx], s[idx + 1u], f);
+    float4 col = lerp(stops[idx], stops[idx + 1u], f);
+    return float4(col.rgb * tint, col.a);
 }
 
 float sampleSizeCurve4(float4 s, float u) {

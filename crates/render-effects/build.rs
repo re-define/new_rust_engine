@@ -24,6 +24,11 @@ fn main() {
         ShaderTarget::cs_entry("niagara_reset", "niagara_sim", "cs_reset"),
         ShaderTarget::cs_entry("niagara_spawn", "niagara_sim", "cs_spawn"),
         ShaderTarget::cs_entry("niagara_clear_indirect", "niagara_sim", "cs_clear_indirect"),
+        ShaderTarget::cs_entry(
+            "niagara_finalize_sim_args",
+            "niagara_sim",
+            "cs_finalize_sim_args",
+        ),
         ShaderTarget::cs_entry("niagara_simulate", "niagara_sim", "cs_simulate"),
         ShaderTarget::cs_entry("niagara_alpha_prefix", "niagara_sim", "cs_alpha_prefix"),
         ShaderTarget::cs_entry("niagara_alpha_scatter", "niagara_sim", "cs_alpha_scatter"),

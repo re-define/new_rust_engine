@@ -169,8 +169,12 @@ impl EngineRuntime {
                     cfg.validation.clone(),
                     Some(provider.as_mut()),
                 )?;
-                let resolve =
-                    Reconstruction::initialize(provider, device.clone(), request, output)?;
+                let resolve = Reconstruction::initialize(
+                    provider,
+                    engine_render_core::reconstruction::NativeDeviceHandle::new(device.clone()),
+                    request,
+                    output,
+                )?;
                 Ok((device, resolve))
             };
             match open() {

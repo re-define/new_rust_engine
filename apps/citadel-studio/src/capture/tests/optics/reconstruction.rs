@@ -7,8 +7,7 @@ use engine_render_core::{
         ReconstructionProvider, ReconstructionQuality as Quality, ReconstructionRequest,
     },
 };
-use engine_rhi_vulkan::{CommandBufferHandle, ExtensionRequest, VulkanDevice};
-use std::sync::Arc;
+use engine_rhi_vulkan::{CommandBufferHandle, ExtensionRequest};
 
 const DISPLAY: [u32; 2] = [483, 271];
 
@@ -132,7 +131,11 @@ impl ReconstructionProvider for Failing {
     fn name(&self) -> &'static str {
         "FailOnRecord"
     }
-    fn initialize(&mut self, _device: Arc<VulkanDevice>, output: [u32; 2]) -> Result<[u32; 2]> {
+    fn initialize(
+        &mut self,
+        _device: engine_render_core::reconstruction::NativeDeviceHandle,
+        output: [u32; 2],
+    ) -> Result<[u32; 2]> {
         Ok(output.map(|n| n.div_ceil(2)))
     }
     unsafe fn record(&self, _cmd: CommandBufferHandle, f: &ReconstructionFrame) -> Result<()> {

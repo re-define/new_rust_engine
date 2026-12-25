@@ -2,6 +2,7 @@
 #define REFLECTIONS_COMMON_INCLUDED
 
 #include "sampling/dispatch_queue.slang"
+#include "reflection_filter.slang"
 
 struct ReflectionPush {
     uint64_t camera, visibility, environment, signal;
@@ -116,6 +117,93 @@ float reflFarWeight(float rough, float energy, float originW) {
 
 float reflExtent(float rough) {
     return lerp(94.0, 18.0, saturate(rough * rough * 4.0));
+}
+
+float reflDepthAt(float2 uv) {
+    uint w = reflWidth(), h = reflHeight();
+    uint2 sz = uint2(w, h);
+    uint2 pixel = min(uint2(saturate(uv) * float2(sz)), sz - 1);
+    uint64_t v = ((uint64_t*)pc.visibility)[pixel.y * w + pixel.x];
+    return asfloat(uint(v >> 32ull));
+}
+
+float3 reflProjectToScreen(float4 clip) {
+    float3 ndc = clip.xyz / clip.w;
+    return float3(ndc.xy * 0.5 + 0.5, ndc.z);
+}
+
+float reflConeRadius(float pixels, float rough) {
+    return clamp(pixels * rough * rough * 0.38, 0.5, 5.5);
+}
+
+// Project once, then linearly interpolate reciprocal depth along the screen segment.
+// Reject depth discontinuities instead of reflecting a foreground silhouette onto
+// the surface behind it. Only read the G-buffer where the ray remains on screen.
+float3 traceSsr(float4 origin, float4 step, float rough, float2 size, out float cone) {
+    cone = 0;
+    float lengthLimit = reflExtent(rough);
+    if (step.w < 0.0)
+        lengthLimit = min(lengthLimit, (origin.w - 0.12) / -step.w);
+    if (lengthLimit <= 0.1) return 0;
+    float3 p = reflProjectToScreen(origin);
+    float3 ray = reflProjectToScreen(origin + step * lengthLimit) - p;
+    float2 edge = lerp(p.xy, 1.0 - p.xy, float2(ray.x >= 0.0 ? 1.0 : 0.0, ray.y >= 0.0 ? 1.0 : 0.0));
+    float2 limits = edge / max(abs(ray.xy), 1e-6);
+    ray *= saturate(min(limits.x, limits.y));
+    float pixels = length(ray.xy * size);
+    if (pixels < 2) return 0;
+    float previous = 0;
+    bool inFront = false;
+    uint count = clamp(uint(pixels * 0.52), 6u, 36u);
+    [loop]
+    for (uint i = 1; i <= count; ++i) {
+        float f = float(i) / float(count);
+        float s = f * (0.22 + 0.78 * f);
+        float3 samplePos = p + ray * s;
+        float surface = reflDepthAt(samplePos.xy);
+        if (surface <= samplePos.z) {
+            previous = s;
+            inFront = true;
+            continue;
+        }
+        if (!inFront) continue;
+        float low = previous, high = s;
+        [unroll]
+        for (uint j = 0; j < 5; ++j) {
+            float mid = (low + high) * 0.5;
+            float3 at = p + ray * mid;
+            if (reflDepthAt(at.xy) <= at.z) low = mid;
+            else high = mid;
+        }
+        float3 hit = p + ray * high;
+        float hitDepth = reflDepthAt(hit.xy);
+        float relativeError = (hitDepth - hit.z) / max(hitDepth, 1e-7);
+        float thickness = 0.032 + 0.07 / max(origin.w, 0.5);
+        inFront = false;
+        if (relativeError > thickness || high * pixels < 1.8) continue;
+        float2 border = min(hit.xy, 1.0 - hit.xy);
+        float fade = smoothstep(0.002, 0.072, min(border.x, border.y));
+        float confidence = fade * (1.0 - smoothstep(thickness * 0.35, thickness, relativeError));
+        cone = reflConeRadius(high * pixels, rough);
+        return float3(hit.xy, confidence);
+    }
+    return 0;
+}
+
+float3 reflRadiance(float2 uv) {
+    return gTextures[pc.lighting].SampleLevel(gSamplers[3], uv, 0).rgb;
+}
+
+float3 reflScreenLight(float2 uv, float cone) {
+    float2 dx = float2(cone / float(reflWidth()), 0);
+    float2 dy = float2(0, cone / float(reflHeight()));
+    return reflectionCone(
+        reflRadiance(uv),
+        reflRadiance(uv - dx),
+        reflRadiance(uv + dx),
+        reflRadiance(uv - dy),
+        reflRadiance(uv + dy)
+    );
 }
 
 #endif

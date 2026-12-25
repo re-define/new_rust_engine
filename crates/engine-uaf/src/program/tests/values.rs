@@ -214,14 +214,14 @@ fn additive_delta_keeps_the_base_and_does_not_modify_the_cached_input() {
     TraitStack::default().tick(&ctx, &mut a);
     assert_eq!(a.last_evaluation.samples, 1);
     assert_eq!(a.last_evaluation.cache_hits, 1);
-    let q = bank.poses[bank
-        .clips()
-        .iter()
-        .find(|(_, n)| n == "walk_42")
-        .unwrap()
-        .0
-        .start]
-        .rotations[13];
+    let q = bank.pose_rotations(
+        bank.clips()
+            .iter()
+            .find(|(_, n)| n == "walk_42")
+            .unwrap()
+            .0
+            .start,
+    )[13];
     assert!(a.current_pose.rotations[13].abs_diff_eq(q * q, 1e-5));
     assert_eq!(
         bank.graph

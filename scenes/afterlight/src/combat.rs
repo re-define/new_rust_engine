@@ -235,7 +235,7 @@ fn bake_combat_clip(
     duration_s: f32,
     keys: &[BoneFrame],
     ground_vel: Vec2,
-) -> Vec<MotionPose> {
+) -> (Vec<MotionPose>, Vec<Quat>) {
     let base_hip = bank.poses.first().map_or(Vec3::new(0.0, 0.65, 0.0), |p| p.hip);
     let n_bones = bank.bone_names.len();
     let idx = |name: &str| bank.bank_bone_index(name);
@@ -257,6 +257,7 @@ fn bake_combat_clip(
 
     let frames = ((duration_s * bank.fps).round() as usize).max(4);
     let mut out = Vec::with_capacity(frames);
+    let mut out_rots = Vec::with_capacity(frames * n_bones);
     for f in 0..frames {
         let u = f as f32 / (frames - 1).max(1) as f32;
         let seg = keys
@@ -268,7 +269,9 @@ fn bake_combat_clip(
         let span = (kb.t - ka.t).max(1e-4);
         let alpha = smoothstep((u - ka.t) / span);
 
-        let mut rots = vec![Quat::IDENTITY; n_bones];
+        let rot_start = out_rots.len();
+        out_rots.resize(rot_start + n_bones, Quat::IDENTITY);
+        let rots = &mut out_rots[rot_start..rot_start + n_bones];
         let mut set = |opt: Option<usize>, a: [f32; 3], b: [f32; 3]| {
             if let Some(bi) = opt {
                 rots[bi] = deg_quat(lerp3(a, b, alpha));
@@ -297,11 +300,10 @@ fn bake_combat_clip(
             planted: [hip_off.y < 0.08, hip_off.y < 0.08],
             heading: 0.0,
             hip: base_hip + hip_off,
-            rotations: rots,
             ground_velocity: ground_vel,
         });
     }
-    out
+    (out, out_rots)
 }
 
 fn stance_pose(t: f32) -> BoneFrame {
@@ -335,8 +337,8 @@ fn append_combat_clips(bank: &mut MotionBank) {
     st1.upperarm_r[0] = -40.0;
     st1.upperarm_l[0] = -46.0;
     let st2 = stance_pose(1.0);
-    let poses = bake_combat_clip(bank, 1.4, &[st0, st1, st2], Vec2::ZERO);
-    bank.append_procedural_clip("combat_stance", true, poses);
+    let (poses, rots) = bake_combat_clip(bank, 1.4, &[st0, st1, st2], Vec2::ZERO);
+    bank.append_procedural_clip("combat_stance", true, poses, &rots);
 
     // 2. Skill 1: Blazing Horizon Slash (wind-up right -> explosive 240° sweep left -> follow-through)
     let slash_keys = [
@@ -394,8 +396,8 @@ fn append_combat_clips(bank: &mut MotionBank) {
         },
         stance_pose(1.0),
     ];
-    let poses = bake_combat_clip(bank, 1.75, &slash_keys, Vec2::ZERO);
-    bank.append_procedural_clip("combat_slash", false, poses);
+    let (poses, rots) = bake_combat_clip(bank, 1.75, &slash_keys, Vec2::ZERO);
+    bank.append_procedural_clip("combat_slash", false, poses, &rots);
 
     // 3. Skill 2: Volt Dash-Blink & Rising Uppercut Slash
     let dash_keys = [
@@ -453,8 +455,8 @@ fn append_combat_clips(bank: &mut MotionBank) {
         },
         stance_pose(1.0),
     ];
-    let poses = bake_combat_clip(bank, 1.9, &dash_keys, Vec2::new(0.0, 1.4));
-    bank.append_procedural_clip("combat_dash", false, poses);
+    let (poses, rots) = bake_combat_clip(bank, 1.9, &dash_keys, Vec2::new(0.0, 1.4));
+    bank.append_procedural_clip("combat_dash", false, poses, &rots);
 
     // 4. Skill 3A: Arcane Nova Charge (feet planted wide, raising glowing blade & left palm skyward)
     let charge_keys = [
@@ -511,8 +513,8 @@ fn append_combat_clips(bank: &mut MotionBank) {
             ..Default::default()
         },
     ];
-    let poses = bake_combat_clip(bank, 1.4, &charge_keys, Vec2::ZERO);
-    bank.append_procedural_clip("combat_charge", false, poses);
+    let (poses, rots) = bake_combat_clip(bank, 1.4, &charge_keys, Vec2::ZERO);
+    bank.append_procedural_clip("combat_charge", false, poses, &rots);
 
     // 5. Skill 3B: Airborne Leap & Overhead Orbital Ground Slam!
     let slam_keys = [
@@ -585,8 +587,8 @@ fn append_combat_clips(bank: &mut MotionBank) {
         },
         stance_pose(1.0),
     ];
-    let poses = bake_combat_clip(bank, 1.55, &slam_keys, Vec2::ZERO);
-    bank.append_procedural_clip("combat_slam", false, poses);
+    let (poses, rots) = bake_combat_clip(bank, 1.55, &slam_keys, Vec2::ZERO);
+    bank.append_procedural_clip("combat_slam", false, poses, &rots);
 
     // 6. Skill 4: Twin-Spiral 360° Tornado Slash (2 full continuous pelvis revolutions!)
     let mut spiral_keys = Vec::new();
@@ -614,8 +616,8 @@ fn append_combat_clips(bank: &mut MotionBank) {
             ..Default::default()
         });
     }
-    let poses = bake_combat_clip(bank, 2.0, &spiral_keys, Vec2::ZERO);
-    bank.append_procedural_clip("combat_spiral", false, poses);
+    let (poses, rots) = bake_combat_clip(bank, 2.0, &spiral_keys, Vec2::ZERO);
+    bank.append_procedural_clip("combat_spiral", false, poses, &rots);
 
     // 7. Rival Guard / Parry Stance
     let guard_keys = [
@@ -639,8 +641,8 @@ fn append_combat_clips(bank: &mut MotionBank) {
         },
         stance_pose(1.0),
     ];
-    let poses = bake_combat_clip(bank, 1.5, &guard_keys, Vec2::ZERO);
-    bank.append_procedural_clip("combat_guard", true, poses);
+    let (poses, rots) = bake_combat_clip(bank, 1.5, &guard_keys, Vec2::ZERO);
+    bank.append_procedural_clip("combat_guard", true, poses, &rots);
 
     // 8. Rival Impact Stagger / Knockback Recovery
     let stagger_keys = [
@@ -663,8 +665,8 @@ fn append_combat_clips(bank: &mut MotionBank) {
         },
         stance_pose(1.0),
     ];
-    let poses = bake_combat_clip(bank, 1.15, &stagger_keys, Vec2::ZERO);
-    bank.append_procedural_clip("combat_stagger", false, poses);
+    let (poses, rots) = bake_combat_clip(bank, 1.15, &stagger_keys, Vec2::ZERO);
+    bank.append_procedural_clip("combat_stagger", false, poses, &rots);
 }
 
 // =============================================================================

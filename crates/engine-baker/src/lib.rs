@@ -251,23 +251,11 @@ mod tests {
         let assets = AssetRegistry::new();
         let albedo = assets.insert_named(
             "albedo",
-            TextureAsset {
-                name: "albedo".into(),
-                width: 4,
-                height: 4,
-                rgba8: vec![200u8; 4 * 4 * 4],
-                srgb: true,
-            },
+            TextureAsset::new("albedo", 4, 4, true, vec![200u8; 4 * 4 * 4]),
         );
         let disp = assets.insert_named(
             "disp",
-            TextureAsset {
-                name: "disp".into(),
-                width: 4,
-                height: 4,
-                rgba8: vec![128u8; 4 * 4 * 4],
-                srgb: false,
-            },
+            TextureAsset::new("disp", 4, 4, false, vec![128u8; 4 * 4 * 4]),
         );
         let mat = MaterialAsset {
             albedo_tex: Some(albedo),

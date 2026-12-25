@@ -217,6 +217,14 @@ pub trait ResourceAuditFrame: Send + Sync {
         site: ResourceSiteDesc,
         write: bool,
     ) -> anyhow::Result<()>;
+    fn audit_sampled_slot(&mut self, slot: u32, site: ResourceSiteDesc) -> anyhow::Result<()>;
+    fn audit_device_address(
+        &mut self,
+        address: u64,
+        size: u64,
+        site: ResourceSiteDesc,
+        write: bool,
+    ) -> anyhow::Result<()>;
     /// Validate a compiled pass prior to execution or parallel secondary-command folding.
     fn audit_pass(&mut self, queue: RhiQueueKind, pass: &CompiledPassSubmit) -> anyhow::Result<()> {
         let _ = (queue, pass);

@@ -3,11 +3,13 @@
 // straight into `HdrColor` with `vis64` soft depth-fade, feeding ACES Tonemap + 6-Mip Bloom!
 import common;
 #include "niagara_common.slang"
+#include "noise.slang"
 
 struct NiagaraRenderPush {
     uint64_t camera_bda;
     uint64_t vis64_bda;
     uint64_t particles_bda;
+    uint64_t emitter_table_bda;
     uint64_t alive_indices_bda;
     uint64_t ribbons_bda;
     float    time_s;
@@ -17,36 +19,6 @@ struct NiagaraRenderPush {
 };
 
 [[vk::push_constant]] ConstantBuffer<NiagaraRenderPush> pc;
-
-// 2D procedural FBM noise for plasma erosion, smoke clouds & shockwave ripples
-float hash21(float2 p) {
-    p = frac(p * float2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return frac(p.x * p.y);
-}
-
-float noise2(float2 p) {
-    float2 i = floor(p);
-    float2 f = frac(p);
-    f = f * f * (3.0 - 2.0 * f);
-    float a = hash21(i);
-    float b = hash21(i + float2(1.0, 0.0));
-    float c = hash21(i + float2(0.0, 1.0));
-    float d = hash21(i + float2(1.0, 1.0));
-    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
-}
-
-float fbm2(float2 p) {
-    float v = 0.0;
-    float a = 0.5;
-    float2x2 rot = float2x2(0.80, -0.60, 0.60, 0.80);
-    [unroll] for (int i = 0; i < 4; ++i) {
-        v += a * noise2(p);
-        p = mul(rot, p) * 2.05 + float2(1.7, 9.2);
-        a *= 0.5;
-    }
-    return v;
-}
 
 float sdEquilateralTriangle(float2 p, float r) {
     const float k = 1.7320508;
@@ -87,21 +59,24 @@ SpriteVertOut vs_sprite(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     uint pIdx = ((uint*)pc.alive_indices_bda)[iid];
     GpuVfxParticle p = ((GpuVfxParticle*)pc.particles_bda)[pIdx];
+    uint emSlot = p.meta.x & VFX_EMITTER_SLOT_MASK;
+    GpuVfxEmitterDesc em = ((GpuVfxEmitterDesc*)pc.emitter_table_bda)[emSlot];
 
     float normAge = saturate(p.pos_age.w / max(p.vel_life.w, 0.01));
-    float size = p.size_rot.x * sampleSizeCurve4(p.size_stops, normAge);
-    float4 col = sampleColorCurve4(p.color_01, p.color_23, normAge);
+    float size = p.size_rot.x * sampleSizeCurve4(em.size_stops, normAge);
+    float2 tintRG = unpackHalf2(p.meta.z);
+    float2 tintB1 = unpackHalf2(p.meta.w);
+    float4 col = sampleEmitterColorCurve4(em.color_stops, float3(tintRG.x, tintRG.y, tintB1.x), normAge);
 
-    uint flags = p.flags_seed.x;
-    uint shape = flags & 0xFFu;
-    uint blend = (flags >> 8u) & 0xFu;
-    uint align = (flags >> 12u) & 0xFu;
-    bool isLocal = (flags & VFX_FLAG_LOCAL_SPACE) != 0u;
+    uint shape = em.render_flags.x & 0xFFu;
+    uint blend = em.render_flags.y & 0xFu;
+    uint align = em.render_flags.z & 0xFu;
+    bool isLocal = (p.meta.x & VFX_FLAG_LOCAL_SPACE) != 0u;
     float3 worldCenter = isLocal
-        ? (p.vortex_origin.xyz + quatRotate(p.orient_quat, p.pos_age.xyz))
+        ? (em.origin_scale.xyz + quatRotate(em.rotation, p.pos_age.xyz))
         : p.pos_age.xyz;
     float3 worldVel = isLocal
-        ? quatRotate(p.orient_quat, p.vel_life.xyz)
+        ? quatRotate(em.rotation, p.vel_life.xyz)
         : p.vel_life.xyz;
 
     // 2 triangles per quad: 0,1,2 and 2,1,3
@@ -128,7 +103,7 @@ SpriteVertOut vs_sprite(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
         if (length(side) < 1e-4) side = camRight;
         rightAxis = normalize(side);
         upAxis = vDir;
-        halfH = size * 0.5 + speed * p.size_rot.w;
+        halfH = size * 0.5 + speed * em.bounce_render.z;
     } else if (align == VFX_ALIGN_GROUND) {
         float c = cos(p.size_rot.y);
         float s = sin(p.size_rot.y);
@@ -138,11 +113,11 @@ SpriteVertOut vs_sprite(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
         float3 toCam = normalize(float3(-worldCenter.x, 0.0, -worldCenter.z) + float3(1e-4, 0, 0));
         rightAxis = normalize(cross(float3(0, 1, 0), toCam));
         upAxis    = float3(0, 1, 0);
-        halfH     = size * 0.5 * max(1.0, p.size_rot.w);
+        halfH     = size * 0.5 * max(1.0, em.bounce_render.z);
     } else if (align == VFX_ALIGN_EMITTER) {
         // Horizontal sweeping slash crescent plane tilted slightly along emitter orientation
-        rightAxis = normalize(quatRotate(p.orient_quat, float3(1.0, 0.18, 0.0)));
-        upAxis    = normalize(quatRotate(p.orient_quat, float3(0.0, 0.0, 1.0)));
+        rightAxis = normalize(quatRotate(em.rotation, float3(1.0, 0.18, 0.0)));
+        upAxis    = normalize(quatRotate(em.rotation, float3(0.0, 0.0, 1.0)));
         halfW     = size * 0.65;
         halfH     = size * 0.50;
     } else {
@@ -157,8 +132,8 @@ SpriteVertOut vs_sprite(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     o.pos   = mul(cam.view_proj, float4(worldPos, 1.0));
     o.uv    = uv;
     o.color = col;
-    o.misc  = float4(normAge, p.render_misc.y, p.render_misc.z, p.render_misc.w);
-    o.meta  = uint4(shape, blend, p.flags_seed.y, p.flags_seed.w);
+    o.misc  = float4(normAge, em.bounce_render.y, em.extra.z, em.extra.w);
+    o.meta  = uint4(shape, blend, p.meta.y, asuint(em.bounce_render.w));
     return o;
 }
 

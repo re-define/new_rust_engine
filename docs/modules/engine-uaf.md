@@ -13,7 +13,7 @@
 1. **骨架无关抽象骨骼层（`abstract_skeleton`）**：通过 128 位语义 GUID（`LabelGuid` / `SetGuid`）、5 种位移重定向模式（`TranslationRetargetMode`）、多 LOD 扁平烘焙 `AttributeSchema`、拓扑继承 `AbstractBlendMask` 与网格旋转空间 `BoneSpace`，使同一套动作库与求值图无需重新编译即可跨异构角色骨架运行。
 2. **UAF 模块事件与三缓冲变量编排（`module`）**：编译期注入 `ExecuteBindings_GT` / `ExecuteBindings_WT` / `Initialize` / `EndTick`，使用四元优先级 Kahn 算法线性化模块内事件并由 `schedule_module_waves` 生成跨实例拓扑并行波次；依托 `ModuleVariableContainer` 三缓冲隔离主线程暂存输入、Worker 工作区与已发布输出。
 3. **多数据库可配置姿态搜索（`motion_bank` & `pose_search`）**：采用 Welford 在线算法与同通道各轴共享平均方差实现各向同性 Z-Score 归一化，同时提供 Parseval 下界剪枝的 `PcaKdTreeIndex`（$K \le 8$）与度量球三角不等式剪枝的 `VpTreeIndex`。
-4. **Update / Evaluate 严格分离的编译式求值图与栈式虚拟机（`program`）**：支持命名空间子图展开、层级 `StateTree` / `StateMachine`、多列 `Chooser`、`ProxyTable`、动态叠加 `BlendStack`、Leader-Follower 标记相位对齐同步组与写时复制类型化通道 `PoseValues`；`Update` 每帧单次锁定相关性边快照 `Walk`，`Evaluate` 在 `WorkerPool` 的 `thread_local!` 栈式 `EvaluationVm` 中无锁并行求值。
+4. **Update / Evaluate 严格分离的编译式求值图与零分配热路径虚拟机（`program`）**：支持命名空间子图展开、层级 `StateTree` / `StateMachine`、多列 `Chooser`（2-pass 零分配 `RandomWeighted`）、`ProxyTable`、轻量动态叠加 `BlendStack`（`UafInstance::new_layer` 跳过冗余 `PoseHistory`/`palette` 分配）、Leader-Follower 标记相位对齐同步组与写时复制类型化通道 `PoseValues`；`Update` 复用 `ProgramState::effects_scratch` 锁定相关性边快照 `Walk`，`Evaluate` 在 `WorkerPool` 的 `thread_local!` 栈式 `EvaluationVm`（复用 `sources_scratch`）中稳态零堆分配无锁并行求值。
 5. **过渡混合、根运动扭曲、全身接触 IK 与人群降频 LOD（`traits` / `warping` / `full_body_ik` / `history`）**：集成三次 Hermite 惯性化、双帧速度捕获指数衰减 Dead Blending、`SkewWarp` 斜切根运动扭曲、8 次迭代脊柱/骨盆协同延展 + 解析双骨 `FullBodyRig` + LWC `DVec3` 脚部防滑锁定，以及黄金比例错峰节流器 `PoseCadence` + 远景祖先闭包关节裁剪 `JointPlan`。
 
 ---
@@ -36,7 +36,7 @@ crates/engine-uaf/src/
 │   ├── definition.rs             # UafModule::compile 优先级 Kahn 线性化与 default_character 模板
 │   ├── instance.rs               # UafModuleInstance 事件推进、前置/后置任务队列与主线程延迟动作刷新
 │   └── waves.rs                  # schedule_module_waves 跨 Actor 依赖波次编排器
-├── motion_bank.rs                # MotionBank 共享只读动作库、镜像表与累积水平根位移积分表
+├── motion_bank.rs                # MotionBank 共享只读动作库（Copy MotionPose + 扁平单分配 pose_rotations: Box<[Quat]>）、镜像表与累积水平根位移积分表
 │   ├── library.rs                # 多库命名空间链接与跨骨架旋转通道自动重映射
 │   ├── lod.rs                    # 祖先闭包关节裁剪计划 JointPlan (lod & 深度<=2 distant_lod)
 │   ├── search.rs & validation.rs # 离线 24D->6D PcaKdTree 搜索与正交基/包围盒完整性校验

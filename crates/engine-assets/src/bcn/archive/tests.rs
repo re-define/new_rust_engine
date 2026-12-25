@@ -3,13 +3,7 @@ use crate::{TextureAsset, TextureUsage, bake_texture, load_or_compress_texture};
 use std::fs;
 
 fn pattern(width: u32, height: u32) -> TextureAsset {
-    let mut tex = TextureAsset {
-        name: "odd".into(),
-        width,
-        height,
-        srgb: true,
-        rgba8: vec![0; (width * height * 4) as usize],
-    };
+    let mut tex = TextureAsset::new("odd", width, height, true, vec![0; (width * height * 4) as usize]);
     let mut state = 0x6412_395fu32;
     for p in tex.rgba8.chunks_exact_mut(4) {
         state ^= state << 13;

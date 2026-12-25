@@ -328,8 +328,15 @@ impl ReconstructionProvider for Provider {
     fn jitter_phases(&self) -> u32 {
         32
     }
-    fn initialize(&mut self, device: Arc<VulkanDevice>, output: [u32; 2]) -> Result<[u32; 2]> {
-        self.session.get_mut().unwrap().initialize(device, output)
+    fn initialize(
+        &mut self,
+        device: engine_render_core::reconstruction::NativeDeviceHandle,
+        output: [u32; 2],
+    ) -> Result<[u32; 2]> {
+        let vk_dev = device
+            .downcast_arc::<VulkanDevice>()
+            .ok_or_else(|| anyhow::anyhow!("NGX requires a VulkanDevice"))?;
+        self.session.get_mut().unwrap().initialize(vk_dev, output)
     }
     unsafe fn record(&self, cmd: CommandBufferHandle, f: &ReconstructionFrame) -> Result<()> {
         let mut frame = Frame {

@@ -1,10 +1,10 @@
 //! Renderer-facing contract for optional temporal image reconstruction.
 use crate::blackboard::RenderImageResource;
 use anyhow::{Result, ensure};
+pub use engine_rhi::NativeDeviceHandle;
 use engine_rhi::{
     CommandBufferHandle, ExtensionRequest, ExternalDispatch, ExternalKernel, PipelineHandle,
 };
-use engine_rhi_vulkan::VulkanDevice;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -74,7 +74,7 @@ pub trait ReconstructionProvider: ExtensionRequest + Send + Sync {
     fn jitter_phases(&self) -> u32 {
         TAA_JITTER_PHASES
     }
-    fn initialize(&mut self, device: Arc<VulkanDevice>, output: [u32; 2]) -> Result<[u32; 2]>;
+    fn initialize(&mut self, device: NativeDeviceHandle, output: [u32; 2]) -> Result<[u32; 2]>;
     /// # Safety
     /// Caller must own the recording primary buffer and provide graph-declared
     /// sampled inputs and a storage output on the initialized device.
@@ -107,7 +107,7 @@ impl Reconstruction {
     }
     pub fn initialize(
         mut provider: Box<dyn ReconstructionProvider>,
-        device: Arc<VulkanDevice>,
+        device: NativeDeviceHandle,
         request: ReconstructionRequest,
         output: [u32; 2],
     ) -> Result<Self> {

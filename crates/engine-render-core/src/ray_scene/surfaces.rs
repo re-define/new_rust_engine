@@ -133,10 +133,10 @@ impl Batch {
     }
     pub(super) fn declare(
         &self,
-        frame: &mut engine_rhi_vulkan::ResourceFrame,
-        site: engine_rhi_vulkan::ResourceSite,
+        frame: &mut dyn engine_rhi::ResourceAuditFrame,
+        site: engine_rhi::ResourceSiteDesc,
     ) -> Result<()> {
-        frame.buffer(self.data.handle, site, false)?;
+        frame.audit_buffer(self.data.handle, site, false)?;
         self.geometry.declare(frame, site)
     }
 }

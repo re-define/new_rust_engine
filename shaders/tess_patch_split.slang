@@ -15,6 +15,7 @@ import common;
 import ndag;
 import skinning;
 import tessellation;
+#include "work_distribute_32.slang"
 
 struct PatchSplitPush {
     uint64_t camera_bda;
@@ -94,58 +95,8 @@ void cs_init_args(uint3 gtid : SV_GroupThreadID) {
 // =============================================================================
 // Entry 3: Recursive 32-Thread PatchSplit Level (exact UE6 `NaniteSplit.usf`)
 // =============================================================================
-groupshared uint  sWorkAccum[32];
-groupshared uint  sWorkSource[32];
-groupshared uint  sWorkBoundary[32];
 groupshared uint4 sParentEnc[32];
 groupshared uint2 sParentPatch[32];
-
-uint prepareDistributionSplit32(uint lane, uint num_items, out uint out_active_producers) {
-    sWorkAccum[lane] = num_items;
-    sWorkBoundary[lane] = (num_items > 0u) ? 1u : 0u;
-    GroupMemoryBarrierWithGroupSync();
-
-    [unroll]
-    for (uint stride = 1u; stride < 32u; stride <<= 1u) {
-        uint va = (lane >= stride) ? sWorkAccum[lane - stride] : 0u;
-        uint vb = (lane >= stride) ? sWorkBoundary[lane - stride] : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        sWorkAccum[lane] += va;
-        sWorkBoundary[lane] += vb;
-        GroupMemoryBarrierWithGroupSync();
-    }
-
-    uint work_tail = sWorkAccum[31];
-    out_active_producers = sWorkBoundary[31];
-    uint my_accum = sWorkAccum[lane];
-    uint compact_idx = sWorkBoundary[lane] - 1u;
-    GroupMemoryBarrierWithGroupSync();
-
-    sWorkSource[lane] = 0u;
-    sWorkAccum[lane] = work_tail + 32u;
-    GroupMemoryBarrierWithGroupSync();
-
-    if (num_items > 0u) {
-        sWorkSource[compact_idx] = lane;
-        sWorkAccum[compact_idx] = my_accum;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    return work_tail;
-}
-
-uint prefixSumBoundarySplit32(uint lane, out uint out_total) {
-    uint my_flag = sWorkBoundary[lane];
-    GroupMemoryBarrierWithGroupSync();
-    [unroll]
-    for (uint stride = 1u; stride < 32u; stride <<= 1u) {
-        uint v = (lane >= stride) ? sWorkBoundary[lane - stride] : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        sWorkBoundary[lane] += v;
-        GroupMemoryBarrierWithGroupSync();
-    }
-    out_total = sWorkBoundary[31];
-    return sWorkBoundary[lane] - my_flag;
-}
 
 [shader("compute")]
 [numthreads(32, 1, 1)]
@@ -380,35 +331,17 @@ void cs_patch_split(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) 
 
     // Distribute recursive child patches into `SplitWorkQueue` for `Level + 1`!
     uint producers = 0u;
-    uint work_tail = prepareDistributionSplit32(lane, num_children, producers);
+    uint work_tail = prepareDistribution32(lane, num_children, producers);
     if (work_tail == 0u) return;
 
     uint src_head = 0u;
     for (uint work_head = 0u; work_head < work_tail; work_head += 32u) {
-        sWorkBoundary[lane] = 0u;
-        GroupMemoryBarrierWithGroupSync();
-
-        if (lane < producers) {
-            uint acc = sWorkAccum[lane];
-            if (acc > work_head) {
-                uint last_item = acc - work_head - 1u;
-                if (last_item < 32u) {
-                    sWorkBoundary[last_item] = 1u;
-                }
-            }
-        }
-        GroupMemoryBarrierWithGroupSync();
-
-        uint boundary_count = 0u;
-        uint prefix = prefixSumBoundarySplit32(lane, boundary_count);
-
-        bool active = (work_head + lane) < work_tail;
+        uint src_lane, local_item, boundary_count;
+        bool active = beginWorkSlice32(
+            lane, work_head, work_tail, producers, src_head,
+            src_lane, local_item, boundary_count
+        );
         if (active) {
-            uint q_idx = min(src_head + prefix, producers - 1u);
-            uint src_lane = sWorkSource[q_idx];
-            uint first_item = (q_idx > 0u) ? sWorkAccum[q_idx - 1u] : 0u;
-            uint local_item = work_head + lane - first_item;
-
             uint4 parent_enc = sParentEnc[src_lane];
             SplitPatch sp;
             sp.decode(parent_enc);

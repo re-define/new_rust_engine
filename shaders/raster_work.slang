@@ -1,3 +1,6 @@
+#ifndef RASTER_WORK_INCLUDED
+#define RASTER_WORK_INCLUDED
+
 // Used only by dedicated audit entries. Normal variants use the no-result
 // atomic and do not issue subgroup ballots or touch the feedback buffer.
 void auditSum(uint64_t feedback, uint word, uint value) {
@@ -17,3 +20,5 @@ bool submitVisibility<let AUDIT : bool>(uint64_t* vis, uint i, uint64_t key) {
     InterlockedMax(vis[i],key);
     return false;
 }
+
+#endif

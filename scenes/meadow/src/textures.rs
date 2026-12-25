@@ -105,13 +105,7 @@ pub fn build_rusted_metal_texture() -> TextureAsset {
         }
     }
 
-    TextureAsset {
-        name: "Meadow_DivingBell_Metal".into(),
-        width: w,
-        height: h,
-        srgb: true,
-        rgba8,
-    }
+    TextureAsset::new("Meadow_DivingBell_Metal", w, h, true, rgba8)
 }
 
 /// Weathered bright yellow triangle warning sign (`!`) with painted rust chips (256×256).
@@ -161,13 +155,7 @@ pub fn build_warning_sign_texture() -> TextureAsset {
         }
     }
 
-    TextureAsset {
-        name: "Meadow_WarningSign_Exclaim".into(),
-        width: w,
-        height: h,
-        srgb: true,
-        rgba8,
-    }
+    TextureAsset::new("Meadow_WarningSign_Exclaim", w, h, true, rgba8)
 }
 
 /// Weathered circular red "No Pedestrians" sign (256×256) matching the lower right foreground sign.
@@ -221,13 +209,7 @@ pub fn build_no_walk_sign_texture() -> TextureAsset {
         }
     }
 
-    TextureAsset {
-        name: "Meadow_WarningSign_NoWalk".into(),
-        width: w,
-        height: h,
-        srgb: true,
-        rgba8,
-    }
+    TextureAsset::new("Meadow_WarningSign_NoWalk", w, h, true, rgba8)
 }
 
 /// Crisp alpha-cutout diamond chain-link wire fence texture (256×256).
@@ -261,13 +243,7 @@ pub fn build_chainlink_fence_texture() -> TextureAsset {
         }
     }
 
-    TextureAsset {
-        name: "Meadow_Chainlink_Fence".into(),
-        width: w,
-        height: h,
-        srgb: true,
-        rgba8,
-    }
+    TextureAsset::new("Meadow_Chainlink_Fence", w, h, true, rgba8)
 }
 
 /// Painterly scalloped multi-leaf foliage cluster SDF cutout texture (256×256 RGBA8)
@@ -328,13 +304,7 @@ pub fn build_leaf_cluster_alpha_texture() -> TextureAsset {
         }
     }
 
-    TextureAsset {
-        name: "Meadow_LeafCluster_SDF".into(),
-        width: w,
-        height: h,
-        srgb: true,
-        rgba8,
-    }
+    TextureAsset::new("Meadow_LeafCluster_SDF", w, h, true, rgba8)
 }
 
 /// Periodic value noise seamlessly tileable across `[0, period)` in both axes.
@@ -383,11 +353,5 @@ pub fn build_rock_displacement_texture() -> TextureAsset {
         }
     }
 
-    TextureAsset {
-        name: "Meadow_Boulder_HeightDisp".into(),
-        width: w,
-        height: h,
-        srgb: false,
-        rgba8,
-    }
+    TextureAsset::new("Meadow_Boulder_HeightDisp", w, h, false, rgba8)
 }

@@ -245,6 +245,197 @@ fn inject_per_primitive_ext(bytes: &[u8], locations: &[u32]) -> Result<Vec<u8>, 
     Ok(patched)
 }
 
+/// Reflect the exact byte span of a shader's `StorageClass::PushConstant` block directly from
+/// compiled SPIR-V (`OpVariable` -> `OpTypePointer` -> `OpTypeStruct` + `OpMemberDecorate Offset`),
+/// enabling compile-time Rust↔Slang push-constant ABI verification and enforcing Vulkan's 128 B cap.
+fn reflect_push_constant_bytes(bytes: &[u8]) -> Result<usize, String> {
+    if bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
+        return Err("invalid SPIR-V byte length".into());
+    }
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return Err("invalid SPIR-V magic".into());
+    }
+
+    const OP_TYPE_INT: u16 = 21;
+    const OP_TYPE_FLOAT: u16 = 22;
+    const OP_TYPE_VECTOR: u16 = 23;
+    const OP_TYPE_MATRIX: u16 = 24;
+    const OP_TYPE_ARRAY: u16 = 28;
+    const OP_TYPE_STRUCT: u16 = 30;
+    const OP_TYPE_POINTER: u16 = 32;
+    const OP_CONSTANT: u16 = 43;
+    const OP_VARIABLE: u16 = 59;
+    const OP_DECORATE: u16 = 71;
+    const OP_MEMBER_DECORATE: u16 = 72;
+    const STORAGE_PUSH_CONSTANT: u32 = 9;
+    const DEC_ARRAY_STRIDE: u32 = 6;
+    const DEC_MATRIX_STRIDE: u32 = 7;
+    const DEC_OFFSET: u32 = 35;
+
+    #[derive(Clone)]
+    enum SpvType {
+        Scalar(usize),
+        Vector(u32, usize),
+        Matrix(u32, usize),
+        Array(u32, u32),
+        Struct(Vec<u32>),
+        Pointer(u32), // pointee type id
+    }
+
+    let mut types = HashMap::<u32, SpvType>::new();
+    let mut constants = HashMap::<u32, u64>::new();
+    let mut array_strides = HashMap::<u32, usize>::new();
+    let mut member_offsets = HashMap::<(u32, usize), usize>::new();
+    let mut member_mat_strides = HashMap::<(u32, usize), usize>::new();
+    let mut push_ptr_types = Vec::<u32>::new();
+
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        if wc == 0 || i + wc > words.len() {
+            return Err("corrupt SPIR-V stream".into());
+        }
+        let args = &words[i + 1..i + wc];
+        match op {
+            OP_TYPE_INT | OP_TYPE_FLOAT if args.len() >= 2 => {
+                types.insert(args[0], SpvType::Scalar((args[1] as usize).div_ceil(8)));
+            }
+            OP_TYPE_VECTOR if args.len() >= 3 => {
+                types.insert(args[0], SpvType::Vector(args[1], args[2] as usize));
+            }
+            OP_TYPE_MATRIX if args.len() >= 3 => {
+                types.insert(args[0], SpvType::Matrix(args[1], args[2] as usize));
+            }
+            OP_TYPE_ARRAY if args.len() >= 3 => {
+                types.insert(args[0], SpvType::Array(args[1], args[2]));
+            }
+            OP_TYPE_STRUCT if !args.is_empty() => {
+                types.insert(args[0], SpvType::Struct(args[1..].to_vec()));
+            }
+            OP_TYPE_POINTER if args.len() >= 3 => {
+                types.insert(args[0], SpvType::Pointer(args[2]));
+            }
+            OP_CONSTANT if args.len() >= 3 => {
+                let lo = u64::from(args[2]);
+                let hi = args.get(3).map_or(0, |&w| u64::from(w) << 32);
+                constants.insert(args[1], lo | hi);
+            }
+            OP_VARIABLE if args.len() >= 3 && args[2] == STORAGE_PUSH_CONSTANT => {
+                push_ptr_types.push(args[0]);
+            }
+            OP_DECORATE if args.len() >= 3 && args[1] == DEC_ARRAY_STRIDE => {
+                array_strides.insert(args[0], args[2] as usize);
+            }
+            OP_MEMBER_DECORATE if args.len() >= 4 && args[2] == DEC_OFFSET => {
+                member_offsets.insert((args[0], args[1] as usize), args[3] as usize);
+            }
+            OP_MEMBER_DECORATE if args.len() >= 4 && args[2] == DEC_MATRIX_STRIDE => {
+                member_mat_strides.insert((args[0], args[1] as usize), args[3] as usize);
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+
+    fn size_of_type(
+        ty_id: u32,
+        types: &HashMap<u32, SpvType>,
+        constants: &HashMap<u32, u64>,
+        array_strides: &HashMap<u32, usize>,
+        member_offsets: &HashMap<(u32, usize), usize>,
+        member_mat_strides: &HashMap<(u32, usize), usize>,
+    ) -> Result<usize, String> {
+        let Some(ty) = types.get(&ty_id) else {
+            return Err(format!("unknown SPIR-V type id {ty_id}"));
+        };
+        match ty {
+            SpvType::Scalar(b) => Ok(*b),
+            SpvType::Vector(elem, n) => {
+                Ok(size_of_type(
+                    *elem,
+                    types,
+                    constants,
+                    array_strides,
+                    member_offsets,
+                    member_mat_strides,
+                )? * *n)
+            }
+            SpvType::Matrix(col, cols) => {
+                Ok(size_of_type(
+                    *col,
+                    types,
+                    constants,
+                    array_strides,
+                    member_offsets,
+                    member_mat_strides,
+                )? * *cols)
+            }
+            SpvType::Array(elem, len_id) => {
+                let len = *constants
+                    .get(len_id)
+                    .ok_or_else(|| format!("unknown SPIR-V array length constant {len_id}"))?
+                    as usize;
+                let stride = match array_strides.get(&ty_id) {
+                    Some(&s) => s,
+                    None => size_of_type(
+                        *elem,
+                        types,
+                        constants,
+                        array_strides,
+                        member_offsets,
+                        member_mat_strides,
+                    )?,
+                };
+                Ok(stride * len)
+            }
+            SpvType::Pointer(_) => Ok(8),
+            SpvType::Struct(members) => {
+                let mut max_end = 0usize;
+                for (m_idx, &m_ty) in members.iter().enumerate() {
+                    let off = member_offsets.get(&(ty_id, m_idx)).copied().unwrap_or(0);
+                    let sz = if let Some(SpvType::Matrix(_, cols)) = types.get(&m_ty)
+                        && let Some(&stride) = member_mat_strides.get(&(ty_id, m_idx))
+                    {
+                        stride * *cols
+                    } else {
+                        size_of_type(
+                            m_ty,
+                            types,
+                            constants,
+                            array_strides,
+                            member_offsets,
+                            member_mat_strides,
+                        )?
+                    };
+                    max_end = max_end.max(off + sz);
+                }
+                Ok(max_end)
+            }
+        }
+    }
+
+    let mut max_push = 0usize;
+    for ptr_ty in push_ptr_types {
+        if let Some(SpvType::Pointer(pointee)) = types.get(&ptr_ty) {
+            let sz = size_of_type(
+                *pointee,
+                &types,
+                &constants,
+                &array_strides,
+                &member_offsets,
+                &member_mat_strides,
+            )?;
+            max_push = max_push.max(sz);
+        }
+    }
+    Ok(max_push)
+}
+
 /// Write the shared `engine_layout.slang` header into `out_dir`.
 fn write_engine_layout(out_dir: &Path) {
     let constants = [
@@ -450,9 +641,21 @@ pub fn compile_crate_shaders(targets: &[ShaderTarget]) {
 
     let mut code = String::new();
     for t in targets {
+        let spv_bytes = fs::read(out_dir.join(&t.output)).expect("read compiled SPIR-V");
+        let push_bytes = reflect_push_constant_bytes(&spv_bytes).unwrap_or_else(|e| {
+            panic!(
+                "SPIR-V push-constant reflection failed for {} ({}): {e}",
+                t.symbol, t.output
+            )
+        });
+        assert!(
+            push_bytes <= 128,
+            "shader {} push constant block ({push_bytes} B) exceeds Vulkan 128 B limit",
+            t.symbol
+        );
         code.push_str(&format!(
-            "pub const {}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{}\"));\n",
-            t.symbol, t.output
+            "pub const {}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{}\"));\n#[allow(dead_code)]\npub const {}_PUSH_BYTES: usize = {};\n",
+            t.symbol, t.output, t.symbol, push_bytes
         ));
     }
     fs::write(out_dir.join("compiled_shaders.rs"), code).unwrap();
@@ -496,5 +699,23 @@ mod tests {
         assert!(inject_per_primitive_ext(&raw, &[0]).is_ok());
         let err = inject_per_primitive_ext(&raw, &[1]).unwrap_err();
         assert!(err.contains("not found"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn reflect_push_constant_bytes_computes_exact_struct_span() {
+        // Struct { u64 @0, u64 @8, u32 @16 } -> 20 bytes
+        let words: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 20, 0,
+            (4 << 16) | 21, 1, 64, 0, // OpTypeInt %1 64 0
+            (4 << 16) | 21, 2, 32, 0, // OpTypeInt %2 32 0
+            (5 << 16) | 30, 3, 1, 1, 2, // OpTypeStruct %3 %1 %1 %2
+            (4 << 16) | 32, 4, 9, 3, // OpTypePointer %4 PushConstant %3
+            (4 << 16) | 59, 4, 5, 9, // OpVariable %4 %5 PushConstant
+            (5 << 16) | 72, 3, 0, 35, 0, // MemberDecorate %3 0 Offset 0
+            (5 << 16) | 72, 3, 1, 35, 8, // MemberDecorate %3 1 Offset 8
+            (5 << 16) | 72, 3, 2, 35, 16, // MemberDecorate %3 2 Offset 16
+        ];
+        let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(reflect_push_constant_bytes(&raw).unwrap(), 20);
     }
 }

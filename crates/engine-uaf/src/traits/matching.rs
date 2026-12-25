@@ -403,12 +403,14 @@ pub(crate) fn sample_pose(
 ) {
     let pa = &bank.poses[a];
     let pb = &bank.poses[b];
+    let ra = bank.pose_rotations(a);
+    let rb = bank.pose_rotations(b);
     // Swap left/right sources during sampling. Reflection across the YZ
     // plane negates hip X and the Y/Z components of each quaternion.
     pose.hip = crate::MirrorBoneTable::mirror_hip(pa.hip.lerp(pb.hip, t), mirrored);
     for (i, dst) in pose.rotations.iter_mut().enumerate() {
         let src = bank.mirror_table.source_bone(i, mirrored);
-        let (Some(a), Some(b)) = (pa.rotations.get(src), pb.rotations.get(src)) else {
+        let (Some(a), Some(b)) = (ra.get(src), rb.get(src)) else {
             continue;
         };
         *dst = crate::MirrorBoneTable::mirror_rotation(a.slerp(*b, t), mirrored);
@@ -465,30 +467,26 @@ impl InertializationTrait {
         };
         let target_pose = &bank.poses[target_idx];
         let target_next = &bank.poses[next_idx];
+        let target_rots = bank.pose_rotations(target_idx);
+        let target_next_rots = bank.pose_rotations(next_idx);
         let inv_dt = 1.0 / inst.prev_dt.max(1.0 / 120.0);
         let effective_fps = bank.fps.max(1.0) * inst.playback_speed.clamp(0.45, 1.85);
         let d = self.default_duration_s.clamp(0.08, 0.45);
         let mirrored = inst.mirrored;
-        let n = inst
-            .current_pose
-            .rotations
-            .len()
-            .min(target_pose.rotations.len());
+        let n = inst.current_pose.rotations.len().min(target_rots.len());
         if inst.hermite_rot_x0.len() < n {
             inst.hermite_rot_x0.resize(n, Vec3::ZERO);
             inst.hermite_rot_v0.resize(n, Vec3::ZERO);
         }
         for i in 0..n {
-            let dst_q = bank
-                .mirror_table
-                .sample_rotation(&target_pose.rotations, i, mirrored);
+            let dst_q = bank.mirror_table.sample_rotation(target_rots, i, mirrored);
             let dst_next_q = bank
                 .mirror_table
-                .sample_rotation(&target_next.rotations, i, mirrored);
-            let x0 = quat_delta_axis_angle(inst.current_pose.rotations[i], dst_q);
-            let src_vel =
-                quat_delta_axis_angle(inst.current_pose.rotations[i], inst.prev_pose.rotations[i])
-                    * inv_dt;
+                .sample_rotation(target_next_rots, i, mirrored);
+            let cur_q = inst.current_pose.rotations[i];
+            let prev_q = inst.prev_pose.rotations.get(i).copied().unwrap_or(cur_q);
+            let x0 = quat_delta_axis_angle(cur_q, dst_q);
+            let src_vel = quat_delta_axis_angle(cur_q, prev_q) * inv_dt;
             let dst_vel = quat_delta_axis_angle(dst_next_q, dst_q) * effective_fps;
             // Limit overshoot when crossing between clips with different speeds.
             let rel_v = (src_vel - dst_vel).clamp_length_max((x0.length() * 2.5 / d).max(1.5));

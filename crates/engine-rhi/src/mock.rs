@@ -558,6 +558,20 @@ impl ResourceAuditFrame for MockResourceAudit {
         Ok(())
     }
 
+    fn audit_sampled_slot(&mut self, _slot: u32, _site: ResourceSiteDesc) -> Result<()> {
+        Ok(())
+    }
+
+    fn audit_device_address(
+        &mut self,
+        _address: u64,
+        _size: u64,
+        _site: ResourceSiteDesc,
+        _write: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn before_execute(&self, signal: u64) -> Result<()> {
         self.executed_signals.lock().unwrap().push(signal);
         Ok(())

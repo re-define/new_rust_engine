@@ -311,3 +311,34 @@ fn unified_mixed_tri_voxel_dag_sggx_and_nanite_skinning_are_strictly_monotonic()
         "every non-root DAG group must have at least one parent cluster"
     );
 }
+
+#[test]
+fn voxel_skinning_preserves_bone_indices_at_or_above_cluster_influence_limit() {
+    let mut sphere = primitives::uv_sphere(32, 24);
+    sphere.flags |= crate::types::MeshFlags::ALLOW_VOXEL_FALLBACK;
+    let n = sphere.positions.len();
+    sphere.joints = vec![[15, 23, 0, 0]; n];
+    sphere.weights = vec![[0.7, 0.3, 0.0, 0.0]; n];
+    let dag = bake_mesh_dag_bvh(&sphere, true).expect("bake skinned high-bone voxel DAG");
+    assert!(!dag.voxel_bricks.is_empty());
+    assert!(
+        dag.voxel_bricks.iter().all(|b| b.joint_idx == 15),
+        "dominant voxel brick bone must remain 15 instead of folding onto 11"
+    );
+    let voxel_cluster_bones: Vec<u32> = dag
+        .meshlets
+        .iter()
+        .filter(|m| (m.flags & MESHLET_FLAG_VOXEL_BRICKS) != 0)
+        .flat_map(|m| {
+            let s = m.bone_influence_offset as usize;
+            let e = s + m.bone_influence_count as usize;
+            dag.cluster_bone_influences[s..e]
+                .iter()
+                .map(|&packed| packed >> 8)
+        })
+        .collect();
+    assert!(!voxel_cluster_bones.is_empty());
+    assert!(voxel_cluster_bones.contains(&15));
+    assert!(voxel_cluster_bones.contains(&23));
+    assert!(!voxel_cluster_bones.contains(&11));
+}

@@ -105,13 +105,24 @@ enum CompiledTask {
 
 /// Side effects emitted by StateTree tasks and Chooser output parameters during a walk,
 /// applied immediately back onto `GraphInputs` / `Clocks` right after the node updates.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(in crate::program) struct GraphEffects {
     pub param_writes: Vec<(usize, Parameter)>,
     pub event_pulses: Vec<usize>,
     pub notifies: Vec<(Arc<str>, Arc<str>)>,
     pub sequence_rates: Vec<(usize, f32)>,
     pub mirrored: Option<bool>,
+}
+
+impl GraphEffects {
+    #[inline]
+    pub fn clear(&mut self) {
+        self.param_writes.clear();
+        self.event_pulses.clear();
+        self.notifies.clear();
+        self.sequence_rates.clear();
+        self.mirrored = None;
+    }
 }
 
 #[derive(Deserialize)]

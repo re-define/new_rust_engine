@@ -48,6 +48,8 @@ pub(super) struct WorldPartition {
     stream_index: crate::streaming::StreamIndex,
     stream_queue: StreamQueue,
     changes: Vec<Transition>,
+    /// Reusable sorted `(z, x)` unready cell list for zero-alloc HLOD handoff queries.
+    unready_scratch: Vec<(i32, i32)>,
     representations: Option<crate::RepresentationIndex>,
     building: Option<build::Build>,
     last_stream_hash: Option<u64>,
@@ -659,20 +661,9 @@ impl World {
         let plan = cfg.plan(sources, view);
         stats.hlod_horizon_m = plan.hlod_horizon();
 
-        let active_sources: Vec<crate::StreamingSource> = if transient_sources.is_empty() {
-            self.streaming_sources().to_vec()
-        } else {
-            let base = self.streaming_sources();
-            let mut combined = Vec::with_capacity(base.len() + transient_sources.len());
-            combined.extend_from_slice(base);
-            combined.extend_from_slice(transient_sources);
-            combined
-        };
-        let active_origins: Vec<DVec3> = self.simulation_origins().to_vec();
-
         // UE `UWorldPartitionStreamingPolicy::ComputeUpdateStreamingHash` quantized pose skip:
-        // resource change ticks (`StreamingConfig`, `SimulationOrigins`, `StreamingSources`) fold
-        // directly into `hash_epoch` so config edits automatically invalidate without manual calls.
+        // compute hash zero-copy BEFORE allocating merged source/origin slices so stationary
+        // frames return from `can_skip` with 0 heap allocations.
         let rep_version = self
             .partition
             .representations
@@ -683,7 +674,12 @@ impl World {
             ^ config_tick.rotate_left(23)
             ^ origins_tick.rotate_left(37)
             ^ sources_tick.rotate_left(49);
-        let pose_hash = plan.quantized_hash(&active_origins, &active_sources, hash_epoch);
+        let pose_hash = plan.quantized_hash(
+            self.simulation_origins(),
+            self.streaming_sources(),
+            transient_sources,
+            hash_epoch,
+        );
         let hlod_needs_tick = self
             .partition
             .representations
@@ -703,6 +699,17 @@ impl World {
             self.last_streaming_stats = stats;
             return Ok(stats);
         }
+
+        let active_sources: Vec<crate::StreamingSource> = if transient_sources.is_empty() {
+            self.streaming_sources().to_vec()
+        } else {
+            let base = self.streaming_sources();
+            let mut combined = Vec::with_capacity(base.len() + transient_sources.len());
+            combined.extend_from_slice(base);
+            combined.extend_from_slice(transient_sources);
+            combined
+        };
+        let active_origins: Vec<DVec3> = self.simulation_origins().to_vec();
 
         let mut changes = std::mem::take(&mut self.partition.changes);
         changes.clear();
@@ -873,63 +880,60 @@ impl World {
 
         // Resolve HLOD representations AFTER cell transitions complete so newly Activated
         // 128 m cells immediately hand off cleanly while unready cells keep HLOD visible.
-        // Build a compact 2D dense grid of unready blueprint cells ONCE per frame instead of
-        // doing two HashMap lookups (`blueprints` + `chunks`) inside every HLOD node visit.
-        if let Some(index) = &mut self.partition.representations {
-            let blueprints = &self.partition.blueprints;
-            let chunks = &self.spatial.chunks;
-            let cell_size = cfg.chunk_size_m;
-            let mut min_x = i32::MAX;
-            let mut max_x = i32::MIN;
-            let mut min_z = i32::MAX;
-            let mut max_z = i32::MIN;
-            let mut unready_coords = Vec::new();
-            for &coord in blueprints.keys() {
-                if chunks
+        // Maintain a reusable sorted `(z, x)` list of unready cells and binary-search per
+        // HLOD box instead of allocating a dense `w * h` grid (immune to sparse multi-km islands).
+        if self.partition.representations.is_some() {
+            let mut unready = std::mem::take(&mut self.partition.unready_scratch);
+            unready.clear();
+            for &coord in self.partition.blueprints.keys() {
+                if self
+                    .spatial
+                    .chunks
                     .get(&coord)
                     .is_none_or(|c| c.residency != ChunkResidency::Activated)
                 {
-                    min_x = min_x.min(coord.x);
-                    max_x = max_x.max(coord.x);
-                    min_z = min_z.min(coord.z);
-                    max_z = max_z.max(coord.z);
-                    unready_coords.push(coord);
+                    unready.push((coord.z, coord.x));
                 }
             }
-            let (width, height, grid) = if unready_coords.is_empty() {
-                (0usize, 0usize, Vec::new())
-            } else {
-                let w = (max_x - min_x + 1) as usize;
-                let h = (max_z - min_z + 1) as usize;
-                let mut g = vec![false; w * h];
-                for c in unready_coords {
-                    g[(c.z - min_z) as usize * w + (c.x - min_x) as usize] = true;
-                }
-                (w, h, g)
-            };
-            index.resolve_with_cells(&plan, dt, |bmin, bmax| {
-                if grid.is_empty() {
-                    return false;
-                }
-                let cmin = crate::streaming::chunk_coord(bmin, cell_size);
-                let cmax = crate::streaming::chunk_coord(bmax, cell_size);
-                let x0 = cmin.x.max(min_x);
-                let x1 = cmax.x.min(min_x + width as i32 - 1);
-                let z0 = cmin.z.max(min_z);
-                let z1 = cmax.z.min(min_z + height as i32 - 1);
-                if x0 > x1 || z0 > z1 {
-                    return false;
-                }
-                for cz in z0..=z1 {
-                    let row = (cz - min_z) as usize * width;
-                    for cx in x0..=x1 {
-                        if grid[row + (cx - min_x) as usize] {
-                            return true;
-                        }
+            unready.sort_unstable();
+            if let Some(index) = &mut self.partition.representations {
+                let cell_size = cfg.chunk_size_m;
+                index.resolve_with_cells(&plan, dt, |bmin, bmax| {
+                    if unready.is_empty() {
+                        return false;
                     }
-                }
-                false
-            });
+                    let cmin = crate::streaming::chunk_coord(bmin, cell_size);
+                    let cmax = crate::streaming::chunk_coord(bmax, cell_size);
+                    if cmin.x > cmax.x || cmin.z > cmax.z {
+                        return false;
+                    }
+                    let row_span = (cmax.z - cmin.z + 1) as usize;
+                    if row_span <= 8 {
+                        for cz in cmin.z..=cmax.z {
+                            let pos = unready.partition_point(|&(z, x)| (z, x) < (cz, cmin.x));
+                            if let Some(&(z, x)) = unready.get(pos)
+                                && z == cz
+                                && x <= cmax.x
+                            {
+                                return true;
+                            }
+                        }
+                        false
+                    } else {
+                        let start = unready.partition_point(|&(z, _)| z < cmin.z);
+                        for &(z, x) in &unready[start..] {
+                            if z > cmax.z {
+                                break;
+                            }
+                            if x >= cmin.x && x <= cmax.x {
+                                return true;
+                            }
+                        }
+                        false
+                    }
+                });
+            }
+            self.partition.unready_scratch = unready;
         }
 
         self.partition.changes = changes;

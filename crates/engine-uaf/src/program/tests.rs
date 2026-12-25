@@ -302,7 +302,7 @@ fn full_weight_mask_keeps_lower_body_and_blends_upper_bones() {
     let mut bank = bank();
     let stack = TraitStack::default();
     let (range, clip) = bank.clips().iter().find(|(r, _)| r.len() > 10).unwrap();
-    let other = bank.poses[range.start].clone();
+    let other_sample = range.start;
     let json = serde_json::json!({"root":"layer","nodes":[
         {"id":"layer","op":"blend","a":"base","b":"action","weight":1.0,"mask":"upper_body"},
         {"id":"base","op":"motion_match"},
@@ -318,6 +318,7 @@ fn full_weight_mask_keeps_lower_body_and_blends_upper_bones() {
     base.sample_current(&bank);
     assert_eq!(inst.last_evaluation.samples, 2);
     assert_eq!(inst.current_pose.hip, base.current_pose.hip);
+    let other_rotations = bank.pose_rotations(other_sample);
     let mut changed = false;
     for (i, &weight) in bank.upper_body_mask.weights.iter().enumerate() {
         let original = base.current_pose.rotations[i];
@@ -325,7 +326,7 @@ fn full_weight_mask_keeps_lower_body_and_blends_upper_bones() {
         if weight == 0. {
             assert_eq!(result, original);
         } else {
-            assert!(result.abs_diff_eq(original.slerp(other.rotations[i], weight), 1e-5));
+            assert!(result.abs_diff_eq(original.slerp(other_rotations[i], weight), 1e-5));
             changed |= !result.abs_diff_eq(original, 1e-4);
         }
     }
@@ -595,9 +596,10 @@ fn stack_prunes_covered_layers_and_resolves_named_masks_before_playback() {
     assert!(a.last_update.locomotion_background && a.search_cooldown_s < 0.);
     assert_eq!(a.last_evaluation.samples, 1);
     let pose = &bank.poses[range.start];
+    let pose_rots = bank.pose_rotations(range.start);
     assert_eq!(a.current_pose.rotations[0], Quat::IDENTITY);
     assert!(
-        a.current_pose.rotations[3].abs_diff_eq(Quat::IDENTITY.slerp(pose.rotations[3], 0.3), 1e-6)
+        a.current_pose.rotations[3].abs_diff_eq(Quat::IDENTITY.slerp(pose_rots[3], 0.3), 1e-6)
     );
     assert!(a.current_pose.hip.abs_diff_eq(pose.hip * 0.2, 1e-6));
     json["masks"]["neck"]["bones"]["bad"] = 1.into();

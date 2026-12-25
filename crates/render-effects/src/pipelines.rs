@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use engine_render_core::RenderContext;
 use engine_rhi::{
     ColorBlendAttachment, CompareOp, CullMode, Format, FrontFace, GraphicsPipelineDesc,
-    GraphicsShaderStages, PipelineHandle, PolygonMode, RayTracingBackend, SampleCount,
+    GraphicsShaderStages, PipelineHandle, PolygonMode, SampleCount,
 };
 use std::sync::Arc;
 
@@ -31,6 +31,7 @@ pub(crate) struct EffectsPipelines {
     pub niagara_reset: PipelineHandle,
     pub niagara_spawn: PipelineHandle,
     pub niagara_clear_indirect: PipelineHandle,
+    pub niagara_finalize_sim_args: PipelineHandle,
     pub niagara_simulate: PipelineHandle,
     pub niagara_alpha_prefix: PipelineHandle,
     pub niagara_alpha_scatter: PipelineHandle,
@@ -70,7 +71,7 @@ impl EffectsPipelines {
     pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
         env.gpu_scene.features.get_or_init(|| {
             let reg = &env.gpu_scene.pipeline_registry;
-            let rays = env.gpu_scene.device.supports_ray_queries();
+            let rays = env.gpu_scene.supports_ray_queries();
             let mut programs: Vec<(&'static str, &'static [u8])> = vec![
                 ("pcg_points", shaders::PCG_POINTS_COMP),
                 ("particle_splat", shaders::PARTICLE_SPLAT_COMP),
@@ -87,6 +88,10 @@ impl EffectsPipelines {
                 (
                     "niagara_clear_indirect",
                     shaders::NIAGARA_CLEAR_INDIRECT_COMP,
+                ),
+                (
+                    "niagara_finalize_sim_args",
+                    shaders::NIAGARA_FINALIZE_SIM_ARGS_COMP,
                 ),
                 ("niagara_simulate", shaders::NIAGARA_SIMULATE_COMP),
                 ("niagara_alpha_prefix", shaders::NIAGARA_ALPHA_PREFIX_COMP),
@@ -110,7 +115,7 @@ impl EffectsPipelines {
                 reflections_rt_shade,
                 transmission_rt,
             ) = if rays {
-                (h[16], h[17], h[18], h[19])
+                (h[17], h[18], h[19], h[20])
             } else {
                 (
                     PipelineHandle::null(),
@@ -166,9 +171,10 @@ impl EffectsPipelines {
                 niagara_reset: h[10],
                 niagara_spawn: h[11],
                 niagara_clear_indirect: h[12],
-                niagara_simulate: h[13],
-                niagara_alpha_prefix: h[14],
-                niagara_alpha_scatter: h[15],
+                niagara_finalize_sim_args: h[13],
+                niagara_simulate: h[14],
+                niagara_alpha_prefix: h[15],
+                niagara_alpha_scatter: h[16],
                 reflections_rt_trace,
                 resampled_reflections_rt_trace,
                 reflections_rt_shade,

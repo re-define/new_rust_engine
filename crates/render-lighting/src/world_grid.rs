@@ -1,9 +1,37 @@
 //! World-space candidates and the local revisions used by lighting histories.
+use crate::pipelines::shaders;
 use anyhow::Result;
+use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue, RenderBlackboard, RenderContext,
     RenderSystem, WorldGridDemand,
 };
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct WorldLightGridPush {
+    camera: u64,
+    count: u64,
+}
+const _: () = assert!(std::mem::size_of::<WorldLightGridPush>() == shaders::WORLD_LIGHT_GRID_COMP_PUSH_BYTES);
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct WorldOccludersPush {
+    camera: u64,
+    instances: u64,
+    packed_spans: u64,
+}
+const _: () = assert!(std::mem::size_of::<WorldOccludersPush>() == shaders::WORLD_OCCLUDERS_COMP_PUSH_BYTES);
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OcclusionScanPush {
+    camera: u64,
+    _unused: u64,
+    axis: u64,
+}
+const _: () = assert!(std::mem::size_of::<OcclusionScanPush>() == shaders::OCCLUSION_SCAN_COMP_PUSH_BYTES);
 
 /// View-frustum froxels cannot supply lights for a hit behind the eye.
 pub(crate) struct WorldLightGrid;
@@ -25,7 +53,10 @@ impl RenderSystem for WorldLightGrid {
         if count > 0 {
             let pipes = crate::pipelines::LightingPipelines::get(env)?;
             let lights = rdg.track_buffer(fb.world_lights.handle);
-            let push = [cam_bda, u64::from(count)];
+            let push = WorldLightGridPush {
+                camera: cam_bda,
+                count: u64::from(count),
+            };
             rdg.add_system(
                 "WorldLightGrid",
                 RdgQueue::AsyncCompute,
@@ -67,11 +98,11 @@ impl RenderSystem for WorldOccluders {
             let instances = rdg.track_buffer(scene.instances_gpu_buf.handle);
             let packed_spans =
                 u64::from(scene.active_dyn_span) | (u64::from(scene.active_static_low) << 32);
-            let push = [
-                fb.camera_buf.device_address,
-                scene.instances_gpu_buf.device_address,
+            let push = WorldOccludersPush {
+                camera: fb.camera_buf.device_address,
+                instances: scene.instances_gpu_buf.device_address,
                 packed_spans,
-            ];
+            };
             rdg.add_system(
                 "WorldOccluders",
                 RdgQueue::AsyncCompute,
@@ -95,7 +126,11 @@ impl RenderSystem for WorldOccluders {
             .into_iter()
             .enumerate()
         {
-            let scan = [fb.camera_buf.device_address, 0, axis as u64];
+            let scan = OcclusionScanPush {
+                camera: fb.camera_buf.device_address,
+                _unused: 0,
+                axis: axis as u64,
+            };
             rdg.add_system(
                 name,
                 RdgQueue::AsyncCompute,

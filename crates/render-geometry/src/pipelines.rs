@@ -70,7 +70,7 @@ impl GeometryPipelines {
                     ("brick_soft_rast", shaders::BRICK_SOFT_RAST_COMP),
                 ],
             )?;
-            let mesh = env.gpu_scene.device.supports_mesh_shader;
+            let mesh = env.gpu_scene.supports_mesh_shader();
             let depth = Format::D32Sfloat;
             let (
                 geometry_vis,

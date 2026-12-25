@@ -47,12 +47,12 @@ crates/engine-world/src/
 │   ├── queue.rs                # StreamQueue 异步 IoPool 读取队列 (MAX_PENDING=32，支持提权与抢占取消)
 │   └── view.rs                 # StreamView 俯仰极点平滑扇形增益、速度调制优先级与量化位姿哈希
 └── ecs.rs                      # ECS 核心容器
-    ├── archetype.rs            # Column, Packed(512位脏掩码+ComponentTicks), Columns, Table, Components
-    ├── pages.rs                # 32 KiB 分页 Archetype (流式 Cell 页与 Runtime 页物理隔离, ActivityMasks)
+    ├── archetype.rs            # Column, Packed(512位脏掩码+last_added+ComponentTicks), PageContentionMask(256-bit+active), Table
+    ├── pages.rs                # 32 KiB 分页 Archetype (流式 Cell 页与 Runtime 页物理隔离, ActivityMasks, RowMask 交集运算)
     ├── presentation.rs         # 内置组件与 7-bit 组合签名 O(1) 预建表缓存 (spawn_tables: [usize; 128])
     ├── bundle.rs               # 1..=6 元组 Bundle 单次迁移写入
     ├── changes.rs              # 全局单调 change_tick 与每组件 4,096 容量移除环形日志 Removed
-    ├── sparse.rs               # SparseSet<T> / SparseStorage 零原型迁移存储
+    ├── sparse.rs               # 二级 256 槽分页 SparseSet<T> / SparseStorage 零原型迁移存储
     ├── metadata.rs             # StoragePolicy, 传递防环 requires, 严格延迟 HookQueue 与 ComponentRegistry
     ├── relationship.rs         # Relationship / RelationshipTarget, ForeignRelationshipSpec 与内置层级/插槽关系
     ├── events.rs               # StructuralEvent 与 8,192 容量统一出口 StructuralEventBus
@@ -61,8 +61,8 @@ crates/engine-world/src/
     ├── query_typed.rs          # Added<T>, Changed<T>, With<T>, Without<T>, ComponentDelta<T>
     ├── select.rs               # 别名安全稀疏批量可变借用 select_mut / select_pair_mut 与 column_reader
     └── schedule.rs             # 10 阶段 Phase, SystemSet, 自适应 WaveCost 并行门控与读写冒险图编译
-        ├── query.rs            # QueryBuilder 与页视图 PageView
-        └── execute.rs          # 基于 ScopedJobGraph 的无波次屏障并行 DAG 执行器
+        ├── query.rs            # QueryBuilder 与页视图 PageView (含精确行级 matching_indices / contention_words)
+        └── execute.rs          # 基于 ScopedJobGraph 的无波次屏障并行 DAG 执行器（256-bit 无别名争用追踪 + 行级 Changed/Added 掩码）
 ```
 
 ---
@@ -100,7 +100,7 @@ crates/engine-world/src/
 - **三态流式驻留契约（`ChunkResidency`）**：
   - `Unloaded (0)` $\leftrightarrow$ `Loaded (1)`（完成异步读取与多帧不可见 `Build`，占内存但对渲染与所有仿真系统隐藏，不发 `ResidencyEvent`）$\leftrightarrow$ `Activated (2)`（O(1) 零 I/O 切换可见性、挂载 `FastGeoPage` 并广播 `ResidencyEvent`，各仿真执行器按自身距离滞回带独立管理 `SystemActivity`）。
 - **差分持久化完整闭环（`WorldPersistenceStore`）**：区块在同步 `publish_rows` 与多帧不可见暂存 `Build` 加载时，除应用 `destroyed_slots` 与 `mutated_slots` 外，自动恢复 `ChunkDelta::runtime_entities`（分配独立 `RUNTIME_PERSISTED_SOURCE_LAYER = 4` 与 `persisted_custom_state` 查询支持，卸载时随 `AUTHORED` 块干净回收且不与 authored 槽 0 冲突）。
-- **量化位姿早退哈希（`StreamPlan::quantized_hash`）**：除主相机位置/朝向与额外原点外，同步纳入每个 `StreamingSource` 的量化 `forward` 航向/俯仰桶与 `sector_half_angle_rad`，原地旋转锥形流式源可即时失效缓存并触发新扇区加载。
+- **零分配量化位姿早退哈希与排序二分 HLOD 交接（`StreamPlan::quantized_hash` & `partition.rs`）**：`quantized_hash` 零拷贝接收基础/瞬态流式源，使静止帧在 `can_skip` 早退前实现 0 堆分配（并纳入量化 `forward` 航向/俯仰与 `sector_half_angle_rad`）；HLOD 未就绪区块查询改用可复用排序 `unready_scratch: Vec<(i32, i32)>` + `partition_point` 二分扫描，杜绝相距数公里孤岛触发稠密 `w * h` 网格分配。
 - **只读延迟钩子契约（`HookQueue`）**：
   - `OnAdd / OnInsert / OnReplace / OnRemove` 钩子签名固定为 `Fn(&World, HookContext, &mut HookQueue)`——物理上无法在原型迁移中途重入获取 `&mut World`；所有级联结构操作排入 `HookQueue`，在最外层结构作用域退出（`flush_depth == 0`）时 FIFO 统一冲刷。
 - **多消费者消息契约（`MessageCursor<M>`）与自适应并行门控（`WaveCost`）**：

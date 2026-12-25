@@ -79,8 +79,8 @@ fn diagnostics_use_the_same_hip_feet_phase_bone_and_normalized_rows_as_selection
     let mut a = actor(&bank, 2);
     a.current_sample = bank.sample_range_by_prefix("walk").unwrap().start + 15;
     a.current_pose.hip = bank.poses[a.current_sample].hip;
-    a.current_pose.rotations = bank.poses[a.current_sample]
-        .rotations
+    a.current_pose.rotations = bank
+        .pose_rotations(a.current_sample)
         .iter()
         .map(|q| -*q)
         .collect();
@@ -154,7 +154,7 @@ fn independent_libraries_link_to_disjoint_samples_and_graph_players() {
     let b = bank.sample_range_by_prefix("park/run").unwrap();
     assert!(b.start > a.end);
     assert!(bank.is_looped(b.start));
-    assert_eq!(bank.poses[a.start].rotations, bank.poses[b.start].rotations);
+    assert_eq!(bank.pose_rotations(a.start), bank.pose_rotations(b.start));
     bank.set_pose_search(channels().to_string().as_bytes())
         .unwrap();
     let mut ctx = context(&bank);
@@ -174,7 +174,7 @@ fn independent_libraries_link_to_disjoint_samples_and_graph_players() {
             .current_pose
             .rotations
             .iter()
-            .zip(&bank.poses[b.start].rotations)
+            .zip(bank.pose_rotations(b.start))
             .all(|(x, y)| x.abs_diff_eq(*y, 1e-6))
     );
 

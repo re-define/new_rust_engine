@@ -53,6 +53,8 @@ pub struct UafModuleSpec {
 #[derive(Clone, Debug)]
 pub struct CompiledModuleEvent {
     pub kind: ModuleEventKind,
+    /// Pre-allocated event name shared across ticks (zero per-frame `Arc<str>` allocation).
+    pub name: Arc<str>,
     pub is_first_user_event: bool,
     pub is_last_user_event: bool,
     pub runs_initialize: bool,
@@ -274,9 +276,11 @@ impl UafModule {
                 }
                 last_user_idx = Some(pos);
             }
-            by_name.insert(Arc::from(kind.name()), pos);
+            let event_name: Arc<str> = Arc::from(kind.name());
+            by_name.insert(Arc::clone(&event_name), pos);
             events.push(CompiledModuleEvent {
                 kind,
+                name: event_name,
                 is_first_user_event: false,
                 is_last_user_event: false,
                 runs_initialize: false,

@@ -470,13 +470,13 @@ impl KhrBlas {
 
     pub fn declare(
         &self,
-        frame: &mut crate::ResourceFrame,
-        site: crate::ResourceSite,
+        frame: &mut dyn engine_rhi::ResourceAuditFrame,
+        site: engine_rhi::ResourceSiteDesc,
     ) -> Result<()> {
-        frame.buffer(self.vertices.handle, site, false)?;
-        frame.buffer(self.indices.handle, site, false)?;
-        frame.buffer(self.scratch.handle, site, true)?;
-        frame.buffer(self.storage.handle, site, true)
+        frame.audit_buffer(self.vertices.handle, site, false)?;
+        frame.audit_buffer(self.indices.handle, site, false)?;
+        frame.audit_buffer(self.scratch.handle, site, true)?;
+        frame.audit_buffer(self.storage.handle, site, true)
     }
 }
 

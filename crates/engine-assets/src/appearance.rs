@@ -70,7 +70,7 @@ fn fingerprint(mat: &MaterialAsset, maps: &[Option<Arc<TextureAsset>>; 8]) -> u6
             append(t.width);
             append(t.height);
             append(t.srgb as u32);
-            append(crate::crc32(&t.rgba8));
+            append(t.crc32());
         } else {
             append(0);
         }
@@ -333,16 +333,7 @@ mod tests {
     fn immutable_source_and_texture_pixels_participate_in_cut_identity() -> anyhow::Result<()> {
         let registry = AssetRegistry::new();
         let upload = |v| {
-            registry.insert_named(
-                "shared",
-                TextureAsset {
-                    name: "a".into(),
-                    width: 1,
-                    height: 1,
-                    srgb: true,
-                    rgba8: vec![v, 0, 0, 255],
-                },
-            )
+            registry.insert_named("shared", TextureAsset::new("a", 1, 1, true, vec![v, 0, 0, 255]))
         };
         let mut m = MaterialAsset {
             albedo_tex: Some(upload(255)),

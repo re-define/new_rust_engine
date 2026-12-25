@@ -11,7 +11,7 @@
 
 1. **单一真源常量导出（`write_engine_layout`）**：将 Rust 侧 GPU 缓冲区尺寸、间接参数字偏移、SVT/RVT/细分查表常量导出至 `OUT_DIR/engine_layout.slang`。
 2. **25 个跨语言 GPU 结构体 C-ABI 生成与编译期校验（`write_engine_structs`）**：从声明式 `SHARED_STRUCTS` 表同时生成 `OUT_DIR/engine_structs.slang` 与 `OUT_DIR/engine_struct_checks.rs`（逐结构体 `size_of` 与逐字段 `offset_of!` 编译期静态断言）。
-3. **传递依赖扫描与多线程 `slangc` 编译（`compile_crate_shaders`）**：递归追踪 `.slang` 的 `#include` / `import` 依赖闭包，按 `spirv_1_6` + Vulkan Scalar Layout 并行编译，并生成 `OUT_DIR/compiled_shaders.rs` 常量字节切片。
+3. **传递依赖扫描、多线程 `slangc` 编译与 SPIR-V Push Constant 反射校验（`compile_crate_shaders` / `reflect_push_constant_bytes`）**：递归追踪 `.slang` 的 `#include` / `import` 依赖闭包，按 `spirv_1_6` + Vulkan Scalar Layout 并行编译，从每个编译后的 SPIR-V 二进制直接反射 `StorageClass::PushConstant` 字节跨度、强制断言 `<= 128 B`，并在 `OUT_DIR/compiled_shaders.rs` 同步导出字节切片与 `<SYM>_PUSH_BYTES` 编译期常量。
 4. **SPIR-V 二进制级 `PerPrimitiveEXT` 修补（`inject_per_primitive_ext`）**：为消费 Mesh Shader 逐图元属性的 Fragment Shader 自动注入 `SPV_EXT_mesh_shader` 扩展、`MeshShadingEXT` 能力与 `PerPrimitiveEXT` 输入修饰符。
 
 ---
@@ -22,7 +22,7 @@
 
 | 源码文件 | 核心公开类型与函数 | 职责说明 |
 | :--- | :--- | :--- |
-| [`src/lib.rs`](../../crates/engine-shader-build/src/lib.rs) | `ShaderTarget`、`compile_crate_shaders`、`inject_per_primitive_ext` | 编译目标 DSL（`cs` / `cs_entry` / `raster` / `.precise()`）、依赖追踪、并行 `slangc` 驱动与 SPIR-V 字节码重写器 |
+| [`src/lib.rs`](../../crates/engine-shader-build/src/lib.rs) | `ShaderTarget`、`compile_crate_shaders`、`inject_per_primitive_ext`、`reflect_push_constant_bytes` | 编译目标 DSL（`cs` / `cs_entry` / `raster` / `.precise()`）、依赖追踪、并行 `slangc` 驱动、SPIR-V Push Constant 字节跨度反射与 `PerPrimitiveEXT` 字节码重写器 |
 | [`src/structs.rs`](../../crates/engine-shader-build/src/structs.rs) | `FieldType`、`FieldSpec`、`StructSpec`、`SHARED_STRUCTS` (25 项)、`write_engine_structs` | Vulkan Scalar Layout 对齐规则检验、Slang 结构体头文件与 Rust `offset_of!` 断言生成 |
 
 ---

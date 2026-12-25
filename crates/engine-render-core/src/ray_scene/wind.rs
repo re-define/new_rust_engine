@@ -197,13 +197,13 @@ impl SharedWindAsset {
 
     fn declare(
         &self,
-        frame: &mut engine_rhi_vulkan::ResourceFrame,
-        site: engine_rhi_vulkan::ResourceSite,
+        frame: &mut dyn engine_rhi::ResourceAuditFrame,
+        site: engine_rhi::ResourceSiteDesc,
         compiled_this_frame: bool,
     ) -> Result<()> {
         self.nv.declare(frame, site, compiled_this_frame)?;
-        frame.buffer(self.bind.handle, site, false)?;
-        frame.buffer(self.topology.handle, site, false)
+        frame.audit_buffer(self.bind.handle, site, false)?;
+        frame.audit_buffer(self.topology.handle, site, false)
     }
 }
 
@@ -339,16 +339,16 @@ impl WindSlotBatch {
             false,
         );
 
-        if let Some(frame) = rdg.resources_mut().and_then(|r| {
-            r.as_any_mut()
-                .downcast_mut::<engine_rhi_vulkan::ResourceFrame>()
-        }) {
-            let site =
-                engine_rhi_vulkan::ResourceSite::new("RayScene", "SharedWindClusters", "Graphics");
-            frame.device_address(matrices, 1, site, false)?;
+        if let Some(frame) = rdg.resources_mut() {
+            let site = engine_rhi::ResourceSiteDesc::new(
+                "RayScene",
+                "SharedWindClusters",
+                "Graphics",
+            );
+            frame.audit_device_address(matrices, 1, site, false)?;
             self.shared.declare(frame, site, compiled_this_frame)?;
-            frame.buffer(self.pose_meta.handle, site, false)?;
-            frame.buffer(self.positions.handle, site, true)?;
+            frame.audit_buffer(self.pose_meta.handle, site, false)?;
+            frame.audit_buffer(self.positions.handle, site, true)?;
             self.instances.declare(frame, site)?;
         }
         reads.push(self.pose_meta.handle);

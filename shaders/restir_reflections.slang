@@ -25,7 +25,7 @@ struct GlossyCone {
         if(any(uv<0) || any(uv>=1))return 1;
         // Last distance predicts a *proposal*, never a hit. Keep positive
         // support even when the projection crosses a disocclusion.
-        float power=lightingDensity(radiance(uv));
+        float power=lightingDensity(reflRadiance(uv));
         return 0.85+0.3*power/(0.5+power);
     }
 };

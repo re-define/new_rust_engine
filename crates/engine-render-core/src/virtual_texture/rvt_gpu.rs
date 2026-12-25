@@ -17,11 +17,11 @@ use anyhow::Result;
 use engine_assets::SVT_TILE_STRIDE;
 use engine_rhi::{
     AccessFlags, BarrierPlan, BufferHandle, BufferUsage, Format, ImageAspect, ImageBarrierDesc,
-    ImageLayout, ImageUsage, IndexType, StageFlags,
+    ImageLayout, ImageUsage, IndexType, ResourceAuditFrame, ResourceSiteDesc, StageFlags,
 };
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MemoryClass, MemoryLocation,
-    ResourceFrame, ResourceSite, StagingCopyCmd, StagingRingBuffer, VulkanDevice,
+    StagingCopyCmd, StagingRingBuffer, VulkanDevice,
 };
 use std::sync::Arc;
 
@@ -472,18 +472,18 @@ impl RvtGpuRuntime {
     /// Declare all active RVT persistent GPU buffers & bindless atlas slots for `--validate-resources`.
     /// (Transient `RvtScratchTargets` are imported & validated automatically by `RvtBakeStage` via
     /// `rdg.track_image` only on frames with pending tile bakes.)
-    pub(crate) fn declare_resources(&self, frame: &mut ResourceFrame) -> Result<()> {
+    pub(crate) fn declare_resources(&self, frame: &mut dyn ResourceAuditFrame) -> Result<()> {
         if self.volumes.is_empty() {
             return Ok(());
         }
-        let site = ResourceSite::new("RvtBake", "RVT physical cache & page tables", "Graphics");
+        let site = ResourceSiteDesc::new("RvtBake", "RVT physical cache & page tables", "Graphics");
         for vol in &self.volumes {
-            frame.buffer(vol.page_table_buf.handle, site, false)?;
+            frame.audit_buffer(vol.page_table_buf.handle, site, false)?;
             for (img, s_slot, u_slot) in vol.atlases().into_iter().flatten() {
                 frame.import_image(img.handle, img.view, None);
                 frame.image_slot(img.handle, 0, s_slot);
                 frame.image_slot(img.handle, 1, u_slot);
-                frame.sampled_slot(s_slot, site)?;
+                frame.audit_sampled_slot(s_slot, site)?;
             }
         }
         Ok(())

@@ -380,6 +380,18 @@ impl RenderSystem for DirectLighting {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FilterLightVisibilityPush {
+    camera: u64,
+    votes: u64,
+    history: u64,
+}
+const _: () = assert!(
+    std::mem::size_of::<FilterLightVisibilityPush>()
+        == crate::pipelines::shaders::FILTER_LIGHT_VISIBILITY_COMP_PUSH_BYTES
+);
+
 /// Publish the cross-tile union for the next frame. No shading stage
 /// reads this frame's hash or treats a previous shadow as a ray result.
 pub(crate) struct FilterLightVisibility;
@@ -402,11 +414,11 @@ impl RenderSystem for FilterLightVisibility {
             .context("missing MegaLights observations")?;
         let scene = env.gpu_scene;
         let t = &scene.targets;
-        let pc = [
-            env.frame_buffers().camera_buf.device_address,
-            raw.address,
-            history.current.address,
-        ];
+        let pc = FilterLightVisibilityPush {
+            camera: env.frame_buffers().camera_buf.device_address,
+            votes: raw.address,
+            history: history.current.address,
+        };
         let pipes = crate::pipelines::LightingPipelines::get(env)?;
         rdg.add_system(
             "FilterLightVisibility",

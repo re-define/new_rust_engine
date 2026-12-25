@@ -194,6 +194,23 @@ pub enum NativeDeviceProbe {
     },
 }
 
+/// Type-erased handle to the underlying native RHI device passed to external SDK
+/// bridges (e.g. NVIDIA NGX) without leaking concrete Vulkan types into `engine-render-core`.
+#[derive(Clone)]
+pub struct NativeDeviceHandle(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+impl NativeDeviceHandle {
+    #[inline]
+    pub fn new<T: Send + Sync + 'static>(device: std::sync::Arc<T>) -> Self {
+        Self(device)
+    }
+
+    #[inline]
+    pub fn downcast_arc<T: Send + Sync + 'static>(&self) -> Option<std::sync::Arc<T>> {
+        std::sync::Arc::clone(&self.0).downcast::<T>().ok()
+    }
+}
+
 /// Optional device bootstrap hook for external SDK plugins (e.g. DLSS/NGX, FSR, XeSS).
 pub trait ExtensionRequest {
     fn instance_extensions(&mut self) -> Result<Vec<CString>> {

@@ -218,6 +218,17 @@ impl UafInstance {
         }
     }
 
+    /// Lightweight sub-layer instance for dynamic `BlendStack` entries: skips eager
+    /// `prev_pose`, `hermite_rot_x0/v0`, `palette`, and `PoseHistory` heap allocations
+    /// (they remain empty unless the sub-layer graph explicitly triggers inertialization).
+    pub(crate) fn new_layer(
+        entity: EntityId,
+        phase_offset: f32,
+        upper_body_overlay: bool,
+    ) -> Self {
+        Self::new(entity, 0, phase_offset, upper_body_overlay)
+    }
+
     /// Attaches a UE6-style `UafModule` instance to this actor for multi-phase
     /// (`PrePhysics` / `PostPhysics` / custom) event scheduling and scoped variables.
     pub fn attach_module(

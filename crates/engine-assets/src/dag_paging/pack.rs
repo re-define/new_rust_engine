@@ -129,6 +129,64 @@ struct PageBuilderAcc {
     bone_infs: usize,
 }
 
+/// Count exact deduplicated page vertices produced by sliding-window boundary overlap across
+/// consecutive triangle meshlets in `groups` (mirrors the page emitter 1:1).
+fn count_dedup_page_verts(dag: &BakedClusterDag, groups: &[usize], extra_group: Option<usize>) -> usize {
+    let mut tri_cids: Vec<usize> = Vec::new();
+    for &g_idx in groups.iter().chain(extra_group.iter()) {
+        let g = dag.groups[g_idx];
+        let s = g.first_cluster as usize;
+        let e = (s + g.cluster_count as usize).min(dag.meshlets.len());
+        for cid in s..e {
+            if (dag.meshlets[cid].flags & MESHLET_FLAG_VOXEL_BRICKS) == 0 {
+                tri_cids.push(cid);
+            }
+        }
+    }
+    let mut page_gvis: Vec<u32> = Vec::new();
+    for (ti, &cid) in tri_cids.iter().enumerate() {
+        let src = dag.meshlets[cid];
+        let vs = src.vertex_offset as usize;
+        let ve = (vs + src.vertex_count as usize).min(dag.meshlet_vertices.len());
+        let gvis = &dag.meshlet_vertices[vs..ve];
+        let next_gvis: &[u32] = tri_cids.get(ti + 1).map_or(&[], |&ncid| {
+            let nsrc = dag.meshlets[ncid];
+            let nvs = nsrc.vertex_offset as usize;
+            let nve = (nvs + nsrc.vertex_count as usize).min(dag.meshlet_vertices.len());
+            &dag.meshlet_vertices[nvs..nve]
+        });
+
+        let mut overlap = 0usize;
+        let max_back = page_gvis.len().min(gvis.len());
+        let mut matched = [false; 256];
+        for back in 1..=max_back {
+            let g = page_gvis[page_gvis.len() - back];
+            let Some(local) = gvis.iter().position(|&x| x == g) else {
+                break;
+            };
+            if local >= matched.len() || matched[local] {
+                break;
+            }
+            matched[local] = true;
+            overlap = back;
+        }
+        let mut shared_tail: Vec<u32> = Vec::new();
+        for (local, &g) in gvis.iter().enumerate() {
+            if local < matched.len() && matched[local] {
+                continue;
+            }
+            if next_gvis.contains(&g) {
+                shared_tail.push(g);
+            } else {
+                page_gvis.push(g);
+            }
+        }
+        page_gvis.extend_from_slice(&shared_tail);
+        let _ = overlap;
+    }
+    page_gvis.len()
+}
+
 impl PageBuilderAcc {
     fn new() -> Self {
         Self {
@@ -142,7 +200,14 @@ impl PageBuilderAcc {
         }
     }
 
-    fn can_fit(&self, gm: &GroupMetrics, has_skin: bool, max_bytes: usize) -> bool {
+    fn can_fit(
+        &self,
+        dag: &BakedClusterDag,
+        g_idx: usize,
+        gm: &GroupMetrics,
+        has_skin: bool,
+        max_bytes: usize,
+    ) -> bool {
         if self.clusters + (gm.cluster_count as usize) > MAX_CLUSTERS_PER_PAGE as usize {
             return false;
         }
@@ -155,7 +220,24 @@ impl PageBuilderAcc {
             self.bone_infs + gm.bone_infs,
             has_skin,
         );
-        next_bytes <= max_bytes
+        if next_bytes <= max_bytes {
+            return true;
+        }
+        if self.tri_verts == 0 && gm.tri_verts == 0 {
+            return false;
+        }
+        // Conservative raw sum exceeded `max_bytes`: compute exact sliding-window deduplicated
+        // vertex count across adjacent meshlets so pages pack tighter without risking overflow.
+        let dedup_verts = count_dedup_page_verts(dag, &self.groups, Some(g_idx));
+        compute_page_bytes(
+            self.clusters + gm.cluster_count as usize,
+            dedup_verts,
+            self.tri_indices + gm.tri_indices,
+            self.voxel_bricks + gm.voxel_bricks,
+            self.voxel_cells + gm.voxel_cells,
+            self.bone_infs + gm.bone_infs,
+            has_skin,
+        ) <= max_bytes
     }
 
     fn push(&mut self, g_idx: usize, gm: &GroupMetrics) {
@@ -181,7 +263,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
     let mut whole_acc = PageBuilderAcc::new();
     let mut fits_single_root = true;
     for (g_idx, gm) in metrics.iter().enumerate() {
-        if whole_acc.can_fit(gm, has_skin, ROOT_PAGE_BYTES) {
+        if whole_acc.can_fit(dag, g_idx, gm, has_skin, ROOT_PAGE_BYTES) {
             whole_acc.push(g_idx, gm);
         } else {
             fits_single_root = false;
@@ -197,7 +279,9 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
         let root_start = (dag.root_group_start as usize).min(num_groups);
         let mut cur_root = PageBuilderAcc::new();
         for (g_idx, gm) in metrics.iter().enumerate().take(num_groups).skip(root_start) {
-            if !cur_root.groups.is_empty() && !cur_root.can_fit(gm, has_skin, ROOT_PAGE_BYTES) {
+            if !cur_root.groups.is_empty()
+                && !cur_root.can_fit(dag, g_idx, gm, has_skin, ROOT_PAGE_BYTES)
+            {
                 page_group_lists.push((true, std::mem::take(&mut cur_root.groups)));
                 cur_root = PageBuilderAcc::new();
             }
@@ -232,7 +316,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
         for (_, _, g_idx) in stream_groups {
             let gm = &metrics[g_idx];
             if !cur_stream.groups.is_empty()
-                && !cur_stream.can_fit(gm, has_skin, STREAMING_PAGE_BYTES)
+                && !cur_stream.can_fit(dag, g_idx, gm, has_skin, STREAMING_PAGE_BYTES)
             {
                 page_group_lists.push((false, std::mem::take(&mut cur_stream.groups)));
                 cur_stream = PageBuilderAcc::new();
@@ -314,6 +398,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
 
         let mut p_meshlets: Vec<GpuMeshlet> = Vec::new();
         let mut p_verts: Vec<GpuVertex> = Vec::new();
+        let mut p_vert_gvis: Vec<u32> = Vec::new();
         let mut p_skins: Vec<GpuSkinVertex> = Vec::new();
         let mut p_tris: Vec<u32> = Vec::new();
         let mut p_bricks: Vec<GpuVoxelBrick> = Vec::new();
@@ -321,6 +406,20 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
         let mut p_bone_infs: Vec<u32> = Vec::new();
         let mut page_has_voxels = false;
         let mut min_lod = u8::MAX;
+
+        // Collect ordered triangle cluster IDs on this page for 1-step lookahead boundary vertex dedup.
+        let mut page_tri_cids: Vec<usize> = Vec::new();
+        for &g_idx in glist {
+            let g = dag.groups[g_idx];
+            let s = g.first_cluster as usize;
+            let e = (s + g.cluster_count as usize).min(dag.meshlets.len());
+            for cid in s..e {
+                if (dag.meshlets[cid].flags & MESHLET_FLAG_VOXEL_BRICKS) == 0 {
+                    page_tri_cids.push(cid);
+                }
+            }
+        }
+        let mut tri_cursor = 0usize;
 
         let mut fixup = FixupChunk::default();
         let mut page_dep_set: BTreeSet<u32> = BTreeSet::new();
@@ -393,20 +492,83 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
                         ..src
                     });
                 } else {
-                    let dst_v_off = p_verts.len() as u32;
                     let vs = src.vertex_offset as usize;
                     let ve = (vs + src.vertex_count as usize).min(dag.meshlet_vertices.len());
-                    for &gvi in &dag.meshlet_vertices[vs..ve] {
+                    let gvis = &dag.meshlet_vertices[vs..ve];
+                    let next_gvis: &[u32] = page_tri_cids.get(tri_cursor + 1).map_or(&[], |&ncid| {
+                        let nsrc = dag.meshlets[ncid];
+                        let nvs = nsrc.vertex_offset as usize;
+                        let nve =
+                            (nvs + nsrc.vertex_count as usize).min(dag.meshlet_vertices.len());
+                        &dag.meshlet_vertices[nvs..nve]
+                    });
+                    tri_cursor += 1;
+
+                    // 1. Reuse the maximal suffix of `p_verts` shared with this meshlet's boundary!
+                    let max_back = p_vert_gvis.len().min(gvis.len());
+                    let mut overlap = 0usize;
+                    let mut matched = [false; 256];
+                    for back in 1..=max_back {
+                        let g = p_vert_gvis[p_vert_gvis.len() - back];
+                        let Some(local) = gvis.iter().position(|&x| x == g) else {
+                            break;
+                        };
+                        if local >= matched.len() || matched[local] {
+                            break;
+                        }
+                        matched[local] = true;
+                        overlap = back;
+                    }
+                    let dst_v_off = (p_verts.len() - overlap) as u32;
+                    let mut old_to_new = [0u8; 256];
+                    for s_idx in 0..overlap {
+                        let g = p_vert_gvis[dst_v_off as usize + s_idx];
+                        let orig_local = gvis.iter().position(|&x| x == g).unwrap();
+                        old_to_new[orig_local] = s_idx as u8;
+                    }
+
+                    // 2. Append remaining vertices, placing vertices shared with the NEXT meshlet
+                    //    at the very tail so the next meshlet reuses them with zero format changes!
+                    let mut next_local = overlap as u8;
+                    let mut shared_tail: Vec<(usize, u32)> = Vec::new();
+                    for (orig_local, &gvi) in gvis.iter().enumerate() {
+                        if orig_local < matched.len() && matched[orig_local] {
+                            continue;
+                        }
+                        if next_gvis.contains(&gvi) {
+                            shared_tail.push((orig_local, gvi));
+                        } else {
+                            let gi = gvi as usize;
+                            p_verts.push(packed_verts[gi]);
+                            p_vert_gvis.push(gvi);
+                            if has_skin {
+                                p_skins.push(packed_skins[gi]);
+                            }
+                            old_to_new[orig_local] = next_local;
+                            next_local += 1;
+                        }
+                    }
+                    for (orig_local, gvi) in shared_tail {
                         let gi = gvi as usize;
                         p_verts.push(packed_verts[gi]);
+                        p_vert_gvis.push(gvi);
                         if has_skin {
                             p_skins.push(packed_skins[gi]);
                         }
+                        old_to_new[orig_local] = next_local;
+                        next_local += 1;
                     }
+
+                    // 3. Remap packed 8-bit local triangle indices into the permuted meshlet window.
                     let dst_t_off = p_tris.len() as u32;
                     let ts = src.triangle_offset as usize;
                     let te = (ts + src.triangle_count as usize).min(dag.meshlet_triangles.len());
-                    p_tris.extend_from_slice(&dag.meshlet_triangles[ts..te]);
+                    for &packed in &dag.meshlet_triangles[ts..te] {
+                        let i0 = old_to_new[(packed & 0xFF) as usize] as u32;
+                        let i1 = old_to_new[((packed >> 8) & 0xFF) as usize] as u32;
+                        let i2 = old_to_new[((packed >> 16) & 0xFF) as usize] as u32;
+                        p_tris.push(i0 | (i1 << 8) | (i2 << 16) | (packed & 0xFF00_0000));
+                    }
 
                     p_meshlets.push(GpuMeshlet {
                         vertex_offset: dst_v_off,
@@ -416,7 +578,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
                         flags: (final_flags & 0xffff0003)
                             | raster::triangle_work(
                                 &p_verts[dst_v_off as usize..],
-                                &dag.meshlet_triangles[ts..te],
+                                &p_tris[dst_t_off as usize..],
                                 src.bounds_sphere[3],
                             ),
                         bone_influence_offset: bi_off,

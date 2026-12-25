@@ -7,9 +7,22 @@ use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec3};
 use std::collections::{HashMap, VecDeque};
 
-/// Opaque handle to a live spawned VFX system instance in `VfxWorld`.
+/// Opaque generational handle to a live spawned VFX system instance in `VfxWorld`.
+/// Low 32 bits = slot index; high 32 bits = non-zero generation counter (O(1) lookup).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VfxInstanceHandle(pub u64);
+
+impl VfxInstanceHandle {
+    #[inline]
+    fn from_parts(slot: u32, generation: u32) -> Self {
+        Self((u64::from(generation) << 32) | u64::from(slot))
+    }
+
+    #[inline]
+    fn parts(self) -> (usize, u32) {
+        ((self.0 & 0xFFFF_FFFF) as usize, (self.0 >> 32) as u32)
+    }
+}
 
 /// Ribbon shader styling selector (matches `niagara_render.slang`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,8 +83,9 @@ pub struct VfxEmitterState {
     pub fired_bursts: Vec<bool>,
     pub prev_origin: DVec3,
     pub distance_accum: f32,
-    /// Stable non-zero 16-bit UID used by `SimSpace::Local` GPU particles to track live transforms.
-    pub emitter_uid: u16,
+    /// Persistent GPU emitter constant table slot (`0..GPU_VFX_PERSISTENT_EMITTERS`)
+    /// indexed by 64-byte GPU particles (`meta.x & 1023`).
+    pub emitter_slot: u16,
     /// Stable internal ribbon trail ID used when `em.renderer` is `VfxRenderer::Ribbon`.
     pub ribbon_trail_id: u64,
 }
@@ -138,17 +152,30 @@ pub struct VfxAttachedRibbon {
     pub active: bool,
 }
 
+#[derive(Clone, Debug)]
+struct InstanceSlot {
+    generation: u32,
+    instance: Option<VfxSystemInstance>,
+}
+
 /// World-level UE6 Niagara VFX runtime resource (ECS `World::insert_resource(VfxWorld::new())`).
 pub struct VfxWorld {
     assets: Vec<VfxSystemAsset>,
     name_to_id: HashMap<String, VfxSystemId>,
-    instances: Vec<VfxSystemInstance>,
+    /// O(1) generational instance slot table.
+    slots: Vec<InstanceSlot>,
+    free_slots: Vec<u32>,
+    /// Dense list of live slot indices for cache-friendly ticking.
+    active_slots: Vec<u32>,
+    /// Pinned mask for the persistent 1024-slot GPU emitter constant table.
+    emitter_slots_in_use: Box<[bool; GPU_VFX_PERSISTENT_EMITTERS as usize]>,
+    next_emitter_slot: u16,
+    /// Upper bound (s) until the longest-lived spawned GPU particle expires.
+    max_particle_life_remaining_s: f32,
     ribbons: HashMap<u64, RibbonTrail>,
     attached_ribbons: HashMap<u64, VfxAttachedRibbon>,
     lightning_arcs: Vec<LiveLightningArc>,
     pub channel: VfxDataChannel,
-    next_handle: u64,
-    next_emitter_uid: u16,
     next_ribbon_trail_id: u64,
     rng_counter: u32,
     clock_s: f32,
@@ -166,13 +193,16 @@ impl VfxWorld {
         Self {
             assets: Vec::new(),
             name_to_id: HashMap::new(),
-            instances: Vec::new(),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            active_slots: Vec::new(),
+            emitter_slots_in_use: Box::new([false; GPU_VFX_PERSISTENT_EMITTERS as usize]),
+            next_emitter_slot: 0,
+            max_particle_life_remaining_s: 0.0,
             ribbons: HashMap::new(),
             attached_ribbons: HashMap::new(),
             lightning_arcs: Vec::new(),
             channel: VfxDataChannel::default(),
-            next_handle: 1,
-            next_emitter_uid: 1,
             next_ribbon_trail_id: 1u64 << 60,
             rng_counter: 0x9E37_79B9,
             clock_s: 0.0,
@@ -225,10 +255,32 @@ impl VfxWorld {
         self.spawn_system_inner(system, Some(entity), position, rotation, scale, color_tint)
     }
 
-    fn alloc_emitter_uid(&mut self) -> u16 {
-        let uid = self.next_emitter_uid;
-        self.next_emitter_uid = self.next_emitter_uid.wrapping_add(1).max(1);
-        uid
+    /// Allocate a FIFO ring slot in the persistent 1024-slot GPU emitter constant table,
+    /// skipping pinned slots owned by currently active emitters so lingering particles from
+    /// recently retired bursts retain intact curve/force constants for ~1000 subsequent spawns.
+    fn alloc_emitter_slot(&mut self) -> u16 {
+        let cap = GPU_VFX_PERSISTENT_EMITTERS as usize;
+        for _ in 0..cap {
+            let slot = self.next_emitter_slot as usize;
+            self.next_emitter_slot = ((slot + 1) % cap) as u16;
+            if !self.emitter_slots_in_use[slot] {
+                self.emitter_slots_in_use[slot] = true;
+                return slot as u16;
+            }
+        }
+        // Saturated: fall back to advancing ring cursor.
+        let slot = self.next_emitter_slot;
+        self.next_emitter_slot = ((slot as usize + 1) % cap) as u16;
+        slot
+    }
+
+    fn release_emitter_slots(&mut self, inst: &VfxSystemInstance) {
+        for es in &inst.emitter_states {
+            let slot = es.emitter_slot as usize;
+            if slot < self.emitter_slots_in_use.len() {
+                self.emitter_slots_in_use[slot] = false;
+            }
+        }
     }
 
     fn alloc_ribbon_trail_id(&mut self) -> u64 {
@@ -253,8 +305,18 @@ impl VfxWorld {
             .iter()
             .map(|em| em.spawn.bursts.len())
             .collect();
-        let handle = VfxInstanceHandle(self.next_handle);
-        self.next_handle += 1;
+        let (slot_idx, generation) = if let Some(free) = self.free_slots.pop() {
+            let s = &mut self.slots[free as usize];
+            (free, s.generation)
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(InstanceSlot {
+                generation: 1,
+                instance: None,
+            });
+            (idx, 1)
+        };
+        let handle = VfxInstanceHandle::from_parts(slot_idx, generation);
         let emitter_states = burst_counts
             .into_iter()
             .map(|n_bursts| VfxEmitterState {
@@ -262,11 +324,11 @@ impl VfxWorld {
                 fired_bursts: vec![false; n_bursts],
                 prev_origin: position,
                 distance_accum: 0.0,
-                emitter_uid: self.alloc_emitter_uid(),
+                emitter_slot: self.alloc_emitter_slot(),
                 ribbon_trail_id: self.alloc_ribbon_trail_id(),
             })
             .collect();
-        self.instances.push(VfxSystemInstance {
+        self.slots[slot_idx as usize].instance = Some(VfxSystemInstance {
             handle,
             system,
             position,
@@ -279,7 +341,28 @@ impl VfxWorld {
             alive: true,
             emitter_states,
         });
+        self.active_slots.push(slot_idx);
         Some(handle)
+    }
+
+    #[inline]
+    fn get_instance_mut(&mut self, handle: VfxInstanceHandle) -> Option<&mut VfxSystemInstance> {
+        let (idx, generation) = handle.parts();
+        let slot = self.slots.get_mut(idx)?;
+        if slot.generation != generation {
+            return None;
+        }
+        slot.instance.as_mut()
+    }
+
+    fn retire_active_slot(&mut self, active_pos: usize) {
+        let slot_idx = self.active_slots.swap_remove(active_pos);
+        if let Some(inst) = self.slots[slot_idx as usize].instance.take() {
+            self.release_emitter_slots(&inst);
+        }
+        let slot = &mut self.slots[slot_idx as usize];
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        self.free_slots.push(slot_idx);
     }
 
     /// Synchronize transforms of all entity-attached VFX system instances with live ECS rows.
@@ -288,8 +371,10 @@ impl VfxWorld {
         &mut self,
         mut lookup: impl FnMut(EntityId) -> Option<(DVec3, Quat)>,
     ) {
-        for inst in &mut self.instances {
-            if let Some(entity) = inst.attached_entity {
+        for &slot_idx in &self.active_slots {
+            if let Some(inst) = self.slots[slot_idx as usize].instance.as_mut()
+                && let Some(entity) = inst.attached_entity
+            {
                 if let Some((pos, rot)) = lookup(entity) {
                     inst.position = pos;
                     inst.rotation = rot;
@@ -300,21 +385,22 @@ impl VfxWorld {
         }
     }
 
-    /// Update transform of an active VFX instance (e.g. following a moving character or socket).
+    /// Update transform of an active VFX instance in O(1) via its generational slot handle.
     pub fn set_instance_transform(
         &mut self,
         handle: VfxInstanceHandle,
         position: DVec3,
         rotation: Quat,
     ) {
-        if let Some(inst) = self.instances.iter_mut().find(|i| i.handle == handle) {
+        if let Some(inst) = self.get_instance_mut(handle) {
             inst.position = position;
             inst.rotation = rotation;
         }
     }
 
+    /// Stop an active VFX instance in O(1) via its generational slot handle.
     pub fn stop_instance(&mut self, handle: VfxInstanceHandle) {
-        if let Some(inst) = self.instances.iter_mut().find(|i| i.handle == handle) {
+        if let Some(inst) = self.get_instance_mut(handle) {
             inst.alive = false;
         }
     }
@@ -488,26 +574,33 @@ impl VfxWorld {
             self.spawn_lightning_arc(a);
         }
 
+        self.max_particle_life_remaining_s = (self.max_particle_life_remaining_s - dt).max(0.0);
+
         let mut packet = VfxFramePacket {
             dt,
             time_s: self.clock_s,
+            max_particle_life_remaining_s: self.max_particle_life_remaining_s,
             reset_pool: std::mem::take(&mut self.needs_pool_reset),
             ..Default::default()
         };
 
         // 2. Tick system instances, emit GPU emitter descriptors, spawn batches, and dynamic lights.
-        let mut i = 0;
-        while i < self.instances.len() {
-            let sys_id = self.instances[i].system;
+        let mut active_i = 0;
+        while active_i < self.active_slots.len() {
+            let slot_idx = self.active_slots[active_i] as usize;
+            let Some(sys_id) = self.slots[slot_idx].instance.as_ref().map(|i| i.system) else {
+                self.retire_active_slot(active_i);
+                continue;
+            };
             let Some(asset) = self.assets.get(sys_id.0 as usize) else {
-                self.instances.swap_remove(i);
+                self.retire_active_slot(active_i);
                 continue;
             };
             let duration = asset.duration_s.max(0.01);
             let loop_behavior = asset.loop_behavior;
             let max_dist_sq = (asset.max_distance_m as f64).powi(2);
 
-            let inst = &mut self.instances[i];
+            let inst = self.slots[slot_idx].instance.as_mut().unwrap();
             let prev_age = inst.age_s;
             inst.age_s += dt;
             if inst.age_s >= duration {
@@ -554,7 +647,8 @@ impl VfxWorld {
                     let local_off = self.assets[sys_id.0 as usize].emitters[em_i].local_offset;
                     let world_origin =
                         inst_pos + (inst_rot * (local_off * inst_scale)).as_dvec3();
-                    let es = &mut self.instances[i].emitter_states[em_i];
+                    let es = &mut self.slots[slot_idx].instance.as_mut().unwrap().emitter_states
+                        [em_i];
                     for (bi, &(burst_t, _)) in self.assets[sys_id.0 as usize].emitters[em_i]
                         .spawn
                         .bursts
@@ -599,10 +693,14 @@ impl VfxWorld {
                             if packet.emitters.len() >= GPU_VFX_MAX_EMITTERS as usize {
                                 continue;
                             }
-                            let emitter_gpu_idx = packet.emitters.len() as u32;
                             let is_local = em.sim_space == SimSpace::Local;
                             let is_stateless = em.sim_target == SimTarget::Stateless;
-                            let emitter_uid = self.instances[i].emitter_states[em_i].emitter_uid;
+                            let emitter_slot = self.slots[slot_idx]
+                                .instance
+                                .as_ref()
+                                .unwrap()
+                                .emitter_states[em_i]
+                                .emitter_slot;
                             let vortex_axis = if is_local {
                                 em.forces.vortex_axis.normalize_or_zero()
                             } else {
@@ -674,12 +772,16 @@ impl VfxWorld {
                                     sprite_spec.ring_inner_ratio,
                                     sprite_spec.uv_scroll_speed,
                                 ],
-                                pad0: [f32::from_bits(u32::from(emitter_uid)), 0.0, 0.0, 0.0],
+                                pad0: [f32::from_bits(u32::from(emitter_slot)), 0.0, 0.0, 0.0],
                                 pad1: [0.0; 4],
                             });
 
                             // Compute total spawn count for this emitter this frame (bursts + rate + per-meter).
-                            let es = &mut self.instances[i].emitter_states[em_i];
+                            let es = &mut self.slots[slot_idx]
+                                .instance
+                                .as_mut()
+                                .unwrap()
+                                .emitter_states[em_i];
                             let mut spawn_count: u32 = 0;
                             for (bi, &(burst_t, count)) in em.spawn.bursts.iter().enumerate() {
                                 if !es.fired_bursts[bi] && inst_age >= burst_t {
@@ -707,8 +809,11 @@ impl VfxWorld {
                             {
                                 let seed = self.next_seed();
                                 let em = &self.assets[sys_id.0 as usize].emitters[em_i];
+                                let max_life = em.lifetime_range[0].max(em.lifetime_range[1]).max(0.05);
+                                self.max_particle_life_remaining_s =
+                                    self.max_particle_life_remaining_s.max(max_life);
                                 packet.spawns.push(encode_spawn_batch(
-                                    emitter_gpu_idx,
+                                    u32::from(emitter_slot),
                                     spawn_count,
                                     em,
                                     inst_rot,
@@ -747,8 +852,13 @@ impl VfxWorld {
                                 RibbonBlend::Additive => VfxRibbonStyle::BladeSlash,
                                 RibbonBlend::AlphaBlend => VfxRibbonStyle::SmokeTrail,
                             };
-                            let trail_id = self.instances[i].emitter_states[em_i].ribbon_trail_id;
-                            self.instances[i].emitter_states[em_i].prev_origin = world_origin;
+                            let es = &mut self.slots[slot_idx]
+                                .instance
+                                .as_mut()
+                                .unwrap()
+                                .emitter_states[em_i];
+                            let trail_id = es.ribbon_trail_id;
+                            es.prev_origin = world_origin;
                             self.push_ribbon_sample_full(
                                 trail_id,
                                 base,
@@ -766,12 +876,13 @@ impl VfxWorld {
                 }
             }
 
-            if !self.instances[i].alive {
-                self.instances.swap_remove(i);
+            if self.slots[slot_idx].instance.as_ref().is_none_or(|i| !i.alive) {
+                self.retire_active_slot(active_i);
             } else {
-                i += 1;
+                active_i += 1;
             }
         }
+        packet.max_particle_life_remaining_s = self.max_particle_life_remaining_s;
 
         // 3. Age & Catmull-Rom tessellate all active Ribbon trails into GPU quads!
         let mut dead_trails = Vec::new();
@@ -903,7 +1014,7 @@ impl VfxWorld {
     }
 
     pub fn active_instance_count(&self) -> usize {
-        self.instances.len()
+        self.active_slots.len()
     }
 
     fn next_seed(&mut self) -> u32 {
@@ -1175,10 +1286,9 @@ mod tests {
             0,
             "SimTarget::Stateless flag bit must be set"
         );
-        assert_ne!(
-            p_near.emitters[0].pad0[0].to_bits(),
-            0,
-            "emitter_uid must be non-zero"
+        assert!(
+            p_near.emitters[0].pad0[0].to_bits() < GPU_VFX_PERSISTENT_EMITTERS,
+            "persistent emitter_slot must be in bounds"
         );
 
         // 3. Moving the attached entity emits VfxRenderer::Ribbon quads!
@@ -1190,10 +1300,20 @@ mod tests {
             "VfxRenderer::Ribbon emitter must produce ribbon quads as it moves"
         );
 
-        // 4. Despawning attached entity stops the attached VFX instance automatically.
-        let _ = handle;
+        // 4. Despawning attached entity stops the attached VFX instance and increments slot generation.
         world.sync_attached_instances(|_| None);
         let _ = world.tick_and_compile(0.03, entity_pos);
+        assert_eq!(world.active_instance_count(), 0);
+        // Re-spawning reuses the freed slot with a higher generation; stale handle cannot mutate it.
+        let handle2 = world
+            .spawn_system(ribbon_sys, DVec3::X * 3.0, Quat::IDENTITY, 1.0, [1.0; 3])
+            .unwrap();
+        assert_ne!(handle, handle2);
+        world.set_instance_transform(handle, DVec3::Y * 99.0, Quat::IDENTITY);
+        world.stop_instance(handle);
+        assert_eq!(world.active_instance_count(), 1);
+        world.stop_instance(handle2);
+        let _ = world.tick_and_compile(0.03, DVec3::ZERO);
         assert_eq!(world.active_instance_count(), 0);
     }
 }

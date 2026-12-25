@@ -47,11 +47,11 @@ impl SharedScratchPool {
 
     pub fn declare(
         &self,
-        frame: &mut crate::ResourceFrame,
-        site: crate::ResourceSite,
+        frame: &mut dyn engine_rhi::ResourceAuditFrame,
+        site: engine_rhi::ResourceSiteDesc,
     ) -> Result<()> {
         if let Some(buf) = &self.buffer {
-            frame.buffer(buf.handle, site, true)?;
+            frame.audit_buffer(buf.handle, site, true)?;
         }
         Ok(())
     }
@@ -290,12 +290,12 @@ impl SharedClusterTemplate {
 
     pub fn declare(
         &self,
-        frame: &mut crate::ResourceFrame,
-        site: crate::ResourceSite,
+        frame: &mut dyn engine_rhi::ResourceAuditFrame,
+        site: engine_rhi::ResourceSiteDesc,
         written: bool,
     ) -> Result<()> {
-        frame.buffer(self.templates.handle, site, written)?;
-        frame.buffer(self.indices.handle, site, false)
+        frame.audit_buffer(self.templates.handle, site, written)?;
+        frame.audit_buffer(self.indices.handle, site, false)
     }
 }
 
@@ -401,9 +401,9 @@ impl SharedClusterInstances {
 
     pub fn declare(
         &self,
-        frame: &mut crate::ResourceFrame,
-        site: crate::ResourceSite,
+        frame: &mut dyn engine_rhi::ResourceAuditFrame,
+        site: engine_rhi::ResourceSiteDesc,
     ) -> Result<()> {
-        frame.buffer(self.storage.handle, site, true)
+        frame.audit_buffer(self.storage.handle, site, true)
     }
 }

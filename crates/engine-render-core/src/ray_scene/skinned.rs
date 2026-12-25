@@ -218,16 +218,13 @@ impl SkinnedBatch {
                 true,
             );
         }
-        if let Some(frame) = rdg.resources_mut().and_then(|r| {
-            r.as_any_mut()
-                .downcast_mut::<engine_rhi_vulkan::ResourceFrame>()
-        }) {
+        if let Some(frame) = rdg.resources_mut() {
             let site =
-                engine_rhi_vulkan::ResourceSite::new("RayScene", "SkinnedClusters", "Graphics");
-            frame.device_address(matrices, 1, site, false)?;
-            frame.buffer(self.bind.handle, site, false)?;
-            frame.buffer(self.actors.handle, site, false)?;
-            frame.buffer(self.positions.handle, site, true)?;
+                engine_rhi::ResourceSiteDesc::new("RayScene", "SkinnedClusters", "Graphics");
+            frame.audit_device_address(matrices, 1, site, false)?;
+            frame.audit_buffer(self.bind.handle, site, false)?;
+            frame.audit_buffer(self.actors.handle, site, false)?;
+            frame.audit_buffer(self.positions.handle, site, true)?;
             self.resources.declare(frame, site)?;
             self.resident.declare(frame, site)?;
         }

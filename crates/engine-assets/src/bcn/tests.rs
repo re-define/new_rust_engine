@@ -169,13 +169,13 @@ fn odd_mips_cover_the_full_image_in_linear_space() {
 #[test]
 fn long_strip_has_a_single_svt_root_and_matching_pool_format() {
     for (width, height) in [(4097, 1), (1, 8192)] {
-        let t = TextureAsset {
-            name: "strip".into(),
+        let t = TextureAsset::new(
+            "strip",
             width,
             height,
-            srgb: true,
-            rgba8: vec![255; (width * height * 4) as usize],
-        };
+            true,
+            vec![255; (width * height * 4) as usize],
+        );
         let (c, _) = load_or_compress_texture(&t, TextureUsage::Color, true, None).unwrap();
         let pages = c.tiled_svt.unwrap();
         let root = pages.mips.last().unwrap();
@@ -217,13 +217,7 @@ fn svt_tiled_pyramid_and_border_wrap() {
             rgba[o + 3] = 255;
         }
     }
-    let tex = TextureAsset {
-        name: "test_svt".into(),
-        width: 512,
-        height: 256,
-        srgb: true,
-        rgba8: rgba,
-    };
+    let tex = TextureAsset::new("test_svt", 512, 256, true, rgba);
     let (comp, hit) = load_or_compress_texture(&tex, TextureUsage::Color, true, None).unwrap();
     assert!(!hit);
     assert_eq!(comp.format, CompressedFormat::Bc7Srgb);

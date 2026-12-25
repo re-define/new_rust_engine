@@ -334,46 +334,54 @@ impl UafModuleInstance {
         dt: f32,
         handler: &mut impl FnMut(&str, &mut ModuleTaskContext<'_>),
     ) {
-        let event_name: Arc<str> = compiled.kind.name().into();
-        let pre_tasks: Vec<ModuleTask> = self.tick_functions[idx]
-            .pre_execute_tasks
-            .drain(..)
-            .collect();
-        for task in pre_tasks {
-            let mut ctx = self.make_context(&event_name, tick_group, dt);
-            task(&mut ctx);
+        static INIT_TRACE_NAME: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+        static WT_TRACE_NAME: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+
+        if !self.tick_functions[idx].pre_execute_tasks.is_empty() {
+            let mut pre_tasks = std::mem::take(&mut self.tick_functions[idx].pre_execute_tasks);
+            for task in pre_tasks.drain(..) {
+                let mut ctx = self.make_context(&compiled.name, tick_group, dt);
+                task(&mut ctx);
+            }
+            if self.tick_functions[idx].pre_execute_tasks.is_empty() {
+                self.tick_functions[idx].pre_execute_tasks = pre_tasks;
+            }
         }
 
         if compiled.is_first_user_event {
             if compiled.runs_initialize && self.init_state == ModuleInitState::FirstUpdate {
-                self.frame_trace
-                    .push(Arc::from(ModuleEventKind::INITIALIZE));
+                let name = INIT_TRACE_NAME
+                    .get_or_init(|| Arc::from(ModuleEventKind::INITIALIZE));
+                self.frame_trace.push(Arc::clone(name));
                 let mut ctx = self.make_context(ModuleEventKind::INITIALIZE, tick_group, dt);
                 handler(ModuleEventKind::INITIALIZE, &mut ctx);
             }
             if compiled.runs_wt_bindings {
                 self.variables.apply_staged_bindings();
-                self.frame_trace
-                    .push(Arc::from(ModuleEventKind::EXECUTE_BINDINGS_WT));
+                let name = WT_TRACE_NAME
+                    .get_or_init(|| Arc::from(ModuleEventKind::EXECUTE_BINDINGS_WT));
+                self.frame_trace.push(Arc::clone(name));
                 let mut ctx =
                     self.make_context(ModuleEventKind::EXECUTE_BINDINGS_WT, tick_group, dt);
                 handler(ModuleEventKind::EXECUTE_BINDINGS_WT, &mut ctx);
             }
         }
 
-        self.frame_trace.push(event_name.clone());
+        self.frame_trace.push(Arc::clone(&compiled.name));
         {
-            let mut ctx = self.make_context(&event_name, tick_group, dt);
-            handler(&event_name, &mut ctx);
+            let mut ctx = self.make_context(&compiled.name, tick_group, dt);
+            handler(&compiled.name, &mut ctx);
         }
 
-        let post_tasks: Vec<ModuleTask> = self.tick_functions[idx]
-            .post_execute_tasks
-            .drain(..)
-            .collect();
-        for task in post_tasks {
-            let mut ctx = self.make_context(&event_name, tick_group, dt);
-            task(&mut ctx);
+        if !self.tick_functions[idx].post_execute_tasks.is_empty() {
+            let mut post_tasks = std::mem::take(&mut self.tick_functions[idx].post_execute_tasks);
+            for task in post_tasks.drain(..) {
+                let mut ctx = self.make_context(&compiled.name, tick_group, dt);
+                task(&mut ctx);
+            }
+            if self.tick_functions[idx].post_execute_tasks.is_empty() {
+                self.tick_functions[idx].post_execute_tasks = post_tasks;
+            }
         }
 
         self.tick_functions[idx].run_count += 1;

@@ -37,13 +37,7 @@ pub fn load_image_texture(
     let (width, height) = img.dimensions();
     Ok(registry.insert_named(
         key,
-        TextureAsset {
-            name: key.into(),
-            width,
-            height,
-            srgb,
-            rgba8: img.into_raw(),
-        },
+        TextureAsset::new(key, width, height, srgb, img.into_raw()),
     ))
 }
 
@@ -250,13 +244,13 @@ pub fn load_gltf_scene_with_options(
         };
         let handle = registry.insert_named(
             &format!("{prefix}::tex::{idx}"),
-            TextureAsset {
-                name: format!("{prefix}_tex_{idx}"),
-                width: img.width,
-                height: img.height,
-                srgb: !linear_images.contains(&idx),
+            TextureAsset::new(
+                format!("{prefix}_tex_{idx}"),
+                img.width,
+                img.height,
+                !linear_images.contains(&idx),
                 rgba8,
-            },
+            ),
         );
         tex_handles.push(handle);
         tex_has_alpha.push(has_alpha);

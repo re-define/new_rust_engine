@@ -1,13 +1,19 @@
-// UE6 Niagara GPU Compute Simulator (`cs_reset`, `cs_spawn`, `cs_simulate`)
-// Runs on AsyncCompute with zero CPU readback; outputs GPU-driven `VkDrawIndirectCommand`s!
+// UE6 Niagara GPU Compute Simulator (`cs_reset`, `cs_clear_indirect`, `cs_spawn`,
+// `cs_finalize_sim_args`, `cs_simulate`, `cs_alpha_prefix`, `cs_alpha_scatter`).
+// Runs on AsyncCompute with 64-byte particles, persistent 1024-slot emitter constant table,
+// and Ping-Pong alive indirect dispatch (zero full-pool 65K scans when idle/light)!
 import common;
 #include "niagara_common.slang"
+#include "noise.slang"
 
 struct NiagaraSimPush {
     uint64_t particles_bda;
     uint64_t state_bda;
-    uint64_t emitters_bda;
+    uint64_t emitter_table_bda;
+    uint64_t frame_emitters_bda;
     uint64_t spawns_bda;
+    uint64_t alive_in_bda;
+    uint64_t alive_out_bda;
     uint64_t alive_alpha_bda;
     uint64_t alive_add_bda;
     uint64_t alive_alpha_unsorted_bda;
@@ -21,50 +27,6 @@ struct NiagaraSimPush {
 };
 
 [[vk::push_constant]] ConstantBuffer<NiagaraSimPush> pc;
-
-// Smooth 3D value noise & analytic finite-difference Curl Noise for organic turbulence.
-float hash31(float3 p) {
-    p = frac(p * 0.1031);
-    p += dot(p, p.yzx + 33.33);
-    return frac((p.x + p.y) * p.z);
-}
-
-float noise3(float3 x) {
-    float3 i = floor(x);
-    float3 f = frac(x);
-    f = f * f * (3.0 - 2.0 * f);
-    float n000 = hash31(i + float3(0, 0, 0));
-    float n100 = hash31(i + float3(1, 0, 0));
-    float n010 = hash31(i + float3(0, 1, 0));
-    float n110 = hash31(i + float3(1, 1, 0));
-    float n001 = hash31(i + float3(0, 0, 1));
-    float n101 = hash31(i + float3(1, 0, 1));
-    float n011 = hash31(i + float3(0, 1, 1));
-    float n111 = hash31(i + float3(1, 1, 1));
-    float nx00 = lerp(n000, n100, f.x);
-    float nx10 = lerp(n010, n110, f.x);
-    float nx01 = lerp(n001, n101, f.x);
-    float nx11 = lerp(n011, n111, f.x);
-    float nxy0 = lerp(nx00, nx10, f.y);
-    float nxy1 = lerp(nx01, nx11, f.y);
-    return lerp(nxy0, nxy1, f.z) * 2.0 - 1.0;
-}
-
-float3 potential3(float3 p) {
-    return float3(
-        noise3(p),
-        noise3(p + float3(19.19, 47.31, 11.73)),
-        noise3(p + float3(73.13, 29.41, 61.17))
-    );
-}
-
-float3 curlNoise3(float3 p) {
-    const float e = 0.08;
-    float3 dx = (potential3(p + float3(e, 0, 0)) - potential3(p - float3(e, 0, 0))) / (2.0 * e);
-    float3 dy = (potential3(p + float3(0, e, 0)) - potential3(p - float3(0, e, 0))) / (2.0 * e);
-    float3 dz = (potential3(p + float3(0, 0, e)) - potential3(p - float3(0, 0, e))) / (2.0 * e);
-    return float3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x);
-}
 
 float3 randomUnitDir(inout uint s) {
     float z = vfxRand01(s) * 2.0 - 1.0;
@@ -91,6 +53,9 @@ void cs_reset(uint3 id : SV_DispatchThreadID) {
     if (id.x == 0u) {
         VfxStateHeader* hdr = (VfxStateHeader*)pc.state_bda;
         hdr->ring_cursor = 0u;
+        hdr->alive_in_count = 0u;
+        hdr->alive_out_count = 0u;
+        hdr->pad0 = 0u;
         hdr->draw_alpha.vertex_count = 6u;
         hdr->draw_alpha.instance_count = 0u;
         hdr->draw_alpha.first_vertex = 0u;
@@ -103,32 +68,96 @@ void cs_reset(uint3 id : SV_DispatchThreadID) {
         hdr->alpha_scatter_dispatch[1] = 1u;
         hdr->alpha_scatter_dispatch[2] = 1u;
         hdr->alpha_scatter_dispatch[3] = 0u;
+        hdr->sim_dispatch[0] = 0u;
+        hdr->sim_dispatch[1] = 1u;
+        hdr->sim_dispatch[2] = 1u;
+        hdr->sim_dispatch[3] = 0u;
+    }
+    if (id.x < VFX_PERSISTENT_EMITTERS) {
+        GpuVfxEmitterDesc zeroEm = (GpuVfxEmitterDesc)0;
+        ((GpuVfxEmitterDesc*)pc.emitter_table_bda)[id.x] = zeroEm;
     }
     if (id.x >= VFX_MAX_PARTICLES) return;
     GpuVfxParticle* pool = (GpuVfxParticle*)pc.particles_bda;
     pool[id.x].pos_age = float4(0.0, 0.0, 0.0, -1.0);
 }
 
+// Single 256-thread workgroup (`[1, 1, 1]`):
+// 1. Swaps Ping-Pong survivor count into `alive_in_count`, clears indirect draw counters & 256 depth buckets.
+// 2. Shifts all 1024 persistent emitter slots' LWC camera-relative coordinates by `pc.cam_shift`.
+// 3. Synchronizes, then scatters this frame's fresh `frame_emitters` into their persistent slots.
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void cs_clear_indirect(uint tid : SV_GroupIndex) {
+    if (tid == 0u) {
+        VfxStateHeader* hdr = (VfxStateHeader*)pc.state_bda;
+        hdr->alive_in_count = min(hdr->alive_out_count, VFX_MAX_PARTICLES);
+        hdr->alive_out_count = 0u;
+        hdr->draw_alpha.vertex_count = 6u;
+        hdr->draw_alpha.instance_count = 0u;
+        hdr->draw_alpha.first_vertex = 0u;
+        hdr->draw_alpha.first_instance = 0u;
+        hdr->draw_additive.vertex_count = 6u;
+        hdr->draw_additive.instance_count = 0u;
+        hdr->draw_additive.first_vertex = 0u;
+        hdr->draw_additive.first_instance = 0u;
+        hdr->alpha_scatter_dispatch[0] = 0u;
+        hdr->alpha_scatter_dispatch[1] = 1u;
+        hdr->alpha_scatter_dispatch[2] = 1u;
+        hdr->alpha_scatter_dispatch[3] = 0u;
+        hdr->sim_dispatch[0] = 0u;
+        hdr->sim_dispatch[1] = 1u;
+        hdr->sim_dispatch[2] = 1u;
+        hdr->sim_dispatch[3] = 0u;
+    }
+
+    VfxAlphaBuckets* buckets = (VfxAlphaBuckets*)pc.alpha_buckets_bda;
+    buckets->counts[tid] = 0u;
+    buckets->offsets[tid] = 0u;
+
+    GpuVfxEmitterDesc* table = (GpuVfxEmitterDesc*)pc.emitter_table_bda;
+    [unroll] for (uint k = 0u; k < 4u; ++k) {
+        uint slot = tid + k * 256u;
+        GpuVfxEmitterDesc em = table[slot];
+        bool isLocal = (em.render_flags.w & 2u) != 0u;
+        em.origin_scale.xyz += pc.cam_shift;
+        if (!isLocal) {
+            em.attractor_pos_strength.xyz += pc.cam_shift;
+        }
+        em.curl_ground.w += pc.cam_shift.y;
+        table[slot] = em;
+    }
+
+    AllMemoryBarrierWithGroupSync();
+
+    if (tid < pc.emitter_count) {
+        GpuVfxEmitterDesc fresh = ((GpuVfxEmitterDesc*)pc.frame_emitters_bda)[tid];
+        uint dstSlot = asuint(fresh.pad0.x) & VFX_EMITTER_SLOT_MASK;
+        table[dstSlot] = fresh;
+    }
+}
+
 // One workgroup per spawn batch; loops if count > 64.
+// Writes compact 64-byte particles and appends newly alive indices to `alive_in_bda`.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cs_spawn(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     if (group.x >= pc.spawn_count) return;
     GpuVfxSpawnBatch b = ((GpuVfxSpawnBatch*)pc.spawns_bda)[group.x];
-    uint emIdx = b.header.x;
+    uint emSlot = b.header.x & VFX_EMITTER_SLOT_MASK;
     uint count = b.header.y;
-    if (emIdx >= pc.emitter_count || count == 0u) return;
+    if (count == 0u) return;
 
-    GpuVfxEmitterDesc em = ((GpuVfxEmitterDesc*)pc.emitters_bda)[emIdx];
+    GpuVfxEmitterDesc em = ((GpuVfxEmitterDesc*)pc.emitter_table_bda)[emSlot];
     GpuVfxParticle* pool = (GpuVfxParticle*)pc.particles_bda;
     VfxStateHeader* hdr = (VfxStateHeader*)pc.state_bda;
+    uint* aliveIn = (uint*)pc.alive_in_bda;
 
     uint baseSeed = asuint(b.tint_seed.w) ^ (group.x * 2654435761u);
     uint shapeKind = b.header.z;
     uint velKind = b.header.w;
     bool isLocal = (em.render_flags.w & 2u) != 0u;
     bool isStateless = (em.render_flags.w & 4u) != 0u;
-    uint emitterUid = asuint(em.pad0.x) & 0xFFFFu;
 
     for (uint i = lane; i < count; i += 64u) {
         uint slot;
@@ -141,30 +170,25 @@ void cs_spawn(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         float3 localOff = float3(0.0);
 
         if (shapeKind == 1u) {
-            // Sphere
             float3 d = randomUnitDir(s);
             float rad = b.shape_a.w * (b.shape_b.w > 0.5 ? 1.0 : pow(vfxRand01(s), 0.3333));
             localOff = d * rad;
         } else if (shapeKind == 2u) {
-            // Ring in XZ (rotated by emitter quaternion only in world space)
             float ang = vfxRand01(s) * 6.2831853;
             float r = b.shape_a.w + (vfxRand01(s) * 2.0 - 1.0) * b.shape_b.w;
             float y = (vfxRand01(s) * 2.0 - 1.0) * b.shape_b.w * 0.35;
             float3 ringPt = float3(cos(ang) * r, y, sin(ang) * r);
             localOff = isLocal ? ringPt : quatRotate(em.rotation, ringPt);
         } else if (shapeKind == 3u) {
-            // Cone volume
             float h = vfxRand01(s);
             float ang = vfxRand01(s) * 6.2831853;
             float r = sqrt(vfxRand01(s)) * b.shape_a.w * h;
             float3 conePt = float3(cos(ang) * r, h * b.shape_a.y, sin(ang) * r);
             localOff = isLocal ? conePt : quatRotate(em.rotation, conePt);
         } else if (shapeKind == 4u) {
-            // Box
             float3 u = float3(vfxRand01(s), vfxRand01(s), vfxRand01(s)) * 2.0 - 1.0;
             localOff = isLocal ? (u * b.shape_a.xyz) : quatRotate(em.rotation, u * b.shape_a.xyz);
         } else if (shapeKind == 5u) {
-            // LineSegment (world-rotated on CPU for world space, local for local space)
             localOff = lerp(b.shape_b.xyz, b.shape_a.xyz, vfxRand01(s));
         }
 
@@ -173,14 +197,11 @@ void cs_spawn(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         float3 vel = float3(0.0);
 
         if (velKind == 0u) {
-            // Radial outward from emitter origin
             float3 radial = length(localOff) > 1e-4 ? normalize(localOff) : randomUnitDir(s);
             vel = radial * speed;
         } else if (velKind == 1u || velKind == 2u) {
-            // Directional / Cone
             vel = sampleConeDir(b.vel_dir_spread.xyz, b.vel_dir_spread.w, s) * speed;
         } else if (velKind == 3u) {
-            // Tangential vortex swirl + upward boost
             float3 axis = normalize(length(b.vel_dir_spread.xyz) > 1e-4 ? b.vel_dir_spread.xyz : float3(0, 1, 0));
             float3 tang = cross(axis, localOff);
             tang = length(tang) > 1e-4 ? normalize(tang) : randomUnitDir(s);
@@ -192,71 +213,55 @@ void cs_spawn(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         float rotSpeed = lerp(b.size_rot.z, b.size_rot.w, vfxRand01(s));
         float initAngle = (em.render_flags.z == VFX_ALIGN_EMITTER) ? 0.0 : (vfxRand01(s) * 6.2831853);
 
-        float3 tint = b.tint_seed.xyz;
-        float4 c0 = float4(em.color_stops[0].rgb * tint, em.color_stops[0].a);
-        float4 c1 = float4(em.color_stops[1].rgb * tint, em.color_stops[1].a);
-        float4 c2 = float4(em.color_stops[2].rgb * tint, em.color_stops[2].a);
-        float4 c3 = float4(em.color_stops[3].rgb * tint, em.color_stops[3].a);
-
-        // Preserve signed vortex strength around Y (positive or negative spin)
-        float vortexSign = em.vortex_axis_strength.y < 0.0 ? -1.0 : 1.0;
+        bool wasAlive = pool[slot].pos_age.w >= 0.0;
 
         GpuVfxParticle p;
-        p.pos_age          = float4(pos, 0.0001);
-        p.vel_life         = float4(vel, life);
-        p.size_rot         = float4(size, initAngle, rotSpeed, em.bounce_render.z);
-        p.size_stops       = em.size_stops;
-        p.color_01         = uint4(packHalf4(c0), packHalf4(c1));
-        p.color_23         = uint4(packHalf4(c2), packHalf4(c3));
-        p.gravity_drag     = em.gravity_drag;
-        p.curl_ground      = em.curl_ground;
-        p.vortex_origin    = float4(em.origin_scale.xyz, em.vortex_axis_strength.w * vortexSign);
-        p.attractor_params = em.attractor_pos_strength;
-        p.orient_quat      = em.rotation;
-        p.render_misc      = float4(em.bounce_render.x, em.bounce_render.y, em.extra.z, em.extra.w);
-        uint packedFlags   = (em.render_flags.x & 0xFFu)
-                           | ((em.render_flags.y & 0xFu) << 8u)
-                           | ((em.render_flags.z & 0xFu) << 12u)
-                           | ((em.render_flags.w & 0x7u) << 16u)
-                           | ((emIdx & 0xFFu) << 20u);
-        uint packedSeedUid = (s & 0xFFFFu) | (emitterUid << 16u);
-        p.flags_seed       = uint4(packedFlags, packedSeedUid, asuint(em.extra.x), asuint(em.bounce_render.w));
+        p.pos_age  = float4(pos, 0.0001);
+        p.vel_life = float4(vel, life);
+        p.size_rot = float4(size, initAngle, rotSpeed, 0.0);
+        uint packedMeta = (emSlot & VFX_EMITTER_SLOT_MASK) | ((em.render_flags.w & 0x7u) << 16u);
+        p.meta     = uint4(
+            packedMeta,
+            s,
+            packHalf2(b.tint_seed.xy),
+            packHalf2(float2(b.tint_seed.z, 1.0))
+        );
         pool[slot] = p;
+
+        if (!wasAlive) {
+            uint dst;
+            InterlockedAdd(hdr->alive_in_count, 1u, dst);
+            if (dst < VFX_MAX_PARTICLES) {
+                aliveIn[dst] = slot;
+            }
+        }
     }
 }
 
+// 1-thread compute pass computing indirect workgroup count for `cs_simulate` from `alive_in_count`.
 [shader("compute")]
-[numthreads(64, 1, 1)]
-void cs_clear_indirect(uint3 id : SV_DispatchThreadID) {
-    if (id.x == 0u) {
-        VfxStateHeader* hdr = (VfxStateHeader*)pc.state_bda;
-        hdr->draw_alpha.vertex_count = 6u;
-        hdr->draw_alpha.instance_count = 0u;
-        hdr->draw_alpha.first_vertex = 0u;
-        hdr->draw_alpha.first_instance = 0u;
-        hdr->draw_additive.vertex_count = 6u;
-        hdr->draw_additive.instance_count = 0u;
-        hdr->draw_additive.first_vertex = 0u;
-        hdr->draw_additive.first_instance = 0u;
-        hdr->alpha_scatter_dispatch[0] = 0u;
-        hdr->alpha_scatter_dispatch[1] = 1u;
-        hdr->alpha_scatter_dispatch[2] = 1u;
-        hdr->alpha_scatter_dispatch[3] = 0u;
-    }
-    if (id.x < VFX_ALPHA_DEPTH_BUCKETS) {
-        VfxAlphaBuckets* buckets = (VfxAlphaBuckets*)pc.alpha_buckets_bda;
-        buckets->counts[id.x] = 0u;
-        buckets->offsets[id.x] = 0u;
-    }
+[numthreads(1, 1, 1)]
+void cs_finalize_sim_args(uint3 id : SV_DispatchThreadID) {
+    VfxStateHeader* hdr = (VfxStateHeader*)pc.state_bda;
+    uint live = min(hdr->alive_in_count, VFX_MAX_PARTICLES);
+    hdr->alive_in_count = live;
+    hdr->sim_dispatch[0] = (live + 63u) / 64u;
+    hdr->sim_dispatch[1] = 1u;
+    hdr->sim_dispatch[2] = 1u;
+    hdr->sim_dispatch[3] = 0u;
 }
 
-// Integrate all 65,536 GPU particles in parallel, apply LWC camera shift, SimSpace::Local live
-// emitter tracking, CurlNoise, Vortex, PointAttractor & Ground Bounce, and bin alpha particles
-// into 256 logarithmic back-to-front depth buckets for O(N) flicker-free sorting!
+// Indirect-dispatched simulator touching ONLY currently alive particles in `alive_in_bda`!
+// Reads immutable force/render curves from `emitter_table[emitter_slot]`, integrates, compacts
+// survivors into `alive_out_bda`, and emits indirect draw / 256-bucket alpha depth-sort indices.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cs_simulate(uint3 id : SV_DispatchThreadID) {
-    uint idx = id.x;
+    VfxStateHeader* hdr = (VfxStateHeader*)pc.state_bda;
+    uint liveCount = hdr->alive_in_count;
+    if (id.x >= liveCount) return;
+
+    uint idx = ((uint*)pc.alive_in_bda)[id.x];
     if (idx >= VFX_MAX_PARTICLES) return;
 
     GpuVfxParticle* pool = (GpuVfxParticle*)pc.particles_bda;
@@ -271,79 +276,45 @@ void cs_simulate(uint3 id : SV_DispatchThreadID) {
         return;
     }
 
-    uint flags = p.flags_seed.x;
-    bool isLocal = (flags & VFX_FLAG_LOCAL_SPACE) != 0u;
-    bool isStateless = (flags & VFX_FLAG_STATELESS) != 0u;
+    uint emSlot = p.meta.x & VFX_EMITTER_SLOT_MASK;
+    GpuVfxEmitterDesc em = ((GpuVfxEmitterDesc*)pc.emitter_table_bda)[emSlot];
+    bool hasGround   = (p.meta.x & VFX_FLAG_GROUND_BOUNCE) != 0u;
+    bool isLocal     = (p.meta.x & VFX_FLAG_LOCAL_SPACE) != 0u;
+    bool isStateless = (p.meta.x & VFX_FLAG_STATELESS) != 0u;
 
-    float3 pos;
-    float3 vortexOrigin;
-    float3 attractorPos;
-    float  groundY = p.curl_ground.w + pc.cam_shift.y;
-
-    if (isLocal) {
-        pos = p.pos_age.xyz;
-        vortexOrigin = p.vortex_origin.xyz + pc.cam_shift;
-        attractorPos = p.attractor_params.xyz;
-        uint uid = (p.flags_seed.y >> 16u) & 0xFFFFu;
-        if (uid != 0u && pc.emitter_count > 0u) {
-            GpuVfxEmitterDesc* emitters = (GpuVfxEmitterDesc*)pc.emitters_bda;
-            uint hint = (flags >> 20u) & 0xFFu;
-            uint matched = 0xFFFFFFFFu;
-            if (hint < pc.emitter_count && (asuint(emitters[hint].pad0.x) & 0xFFFFu) == uid) {
-                matched = hint;
-            } else {
-                for (uint ei = 0u; ei < pc.emitter_count; ++ei) {
-                    if ((asuint(emitters[ei].pad0.x) & 0xFFFFu) == uid) {
-                        matched = ei;
-                        break;
-                    }
-                }
-            }
-            if (matched != 0xFFFFFFFFu) {
-                vortexOrigin = emitters[matched].origin_scale.xyz;
-                p.orient_quat = emitters[matched].rotation;
-                p.flags_seed.x = (flags & ~(0xFFu << 20u)) | ((matched & 0xFFu) << 20u);
-            }
-        }
-    } else {
-        // LWC camera-relative recentering keeps every world-space particle rock-steady during orbit!
-        pos = p.pos_age.xyz + pc.cam_shift;
-        vortexOrigin = p.vortex_origin.xyz + pc.cam_shift;
-        attractorPos = p.attractor_params.xyz + pc.cam_shift;
-    }
+    float3 pos = isLocal ? p.pos_age.xyz : (p.pos_age.xyz + pc.cam_shift);
+    float3 vortexOrigin = em.origin_scale.xyz;
+    float3 attractorPos = em.attractor_pos_strength.xyz;
+    float  groundY = em.curl_ground.w;
+    float  vortexSign = em.vortex_axis_strength.y < 0.0 ? -1.0 : 1.0;
 
     float3 vel = p.vel_life.xyz;
-    float3 acc = p.gravity_drag.xyz;
+    float3 acc = em.gravity_drag.xyz;
 
     if (isStateless) {
-        // Deterministic analytic kinematic step (no stochastic turbulence drift).
         pos += vel * dt + acc * (0.5 * dt * dt);
         vel += acc * dt;
-        float drag = max(p.gravity_drag.w, 0.0);
+        float drag = max(em.gravity_drag.w, 0.0);
         if (drag > 1e-4) {
             vel *= exp(-drag * dt);
         }
     } else {
-        // 1. Curl Noise Turbulence
-        if (p.curl_ground.x > 1e-4) {
-            float3 np = pos * p.curl_ground.y + float3(0.0, pc.time_s * p.curl_ground.z, pc.time_s * 0.37);
-            acc += curlNoise3(np) * p.curl_ground.x;
+        if (em.curl_ground.x > 1e-4) {
+            float3 np = pos * em.curl_ground.y + float3(0.0, pc.time_s * em.curl_ground.z, pc.time_s * 0.37);
+            acc += curlNoise3(np) * em.curl_ground.x;
         }
 
-        // 2. Vortex Swirl around Y axis
-        float vortexStr = p.vortex_origin.w;
+        float vortexStr = em.vortex_axis_strength.w * vortexSign;
         if (abs(vortexStr) > 1e-4) {
             float3 toP = isLocal ? pos : (pos - vortexOrigin);
             float2 horiz = float2(toP.x, toP.z);
             float r = max(length(horiz), 0.15);
             float3 tang = float3(-horiz.y / r, 0.0, horiz.x / r);
             float3 inward = float3(-horiz.x / r, 0.0, -horiz.y / r);
-            float pullIn = asfloat(p.flags_seed.z);
-            acc += tang * vortexStr + inward * pullIn;
+            acc += tang * vortexStr + inward * em.extra.x;
         }
 
-        // 3. Point Attractor / Repulsor
-        float attStr = p.attractor_params.w;
+        float attStr = em.attractor_pos_strength.w;
         if (abs(attStr) > 1e-4) {
             float3 toAtt = attractorPos - pos;
             float dist = length(toAtt);
@@ -351,41 +322,38 @@ void cs_simulate(uint3 id : SV_DispatchThreadID) {
             acc += dir * (attStr / (0.35 + dist * dist * 0.45));
         }
 
-        // Semi-implicit Euler + exponential drag
         vel += acc * dt;
-        float drag = max(p.gravity_drag.w, 0.0);
+        float drag = max(em.gravity_drag.w, 0.0);
         if (drag > 1e-4) {
             vel *= exp(-drag * dt);
         }
         pos += vel * dt;
 
-        // 4. Analytic Ground Plane Bounce (sparks ricochet off the wet plaza floor!)
-        bool hasGround = (flags & VFX_FLAG_GROUND_BOUNCE) != 0u;
         if (hasGround && !isLocal && pos.y < groundY && vel.y < 0.0) {
             pos.y = groundY + (groundY - pos.y) * 0.25;
-            vel.y = -vel.y * p.render_misc.x;
+            vel.y = -vel.y * em.bounce_render.x;
             vel.x *= 0.80;
             vel.z *= 0.80;
         }
     }
 
-    p.pos_age              = float4(pos, age);
-    p.vel_life             = float4(vel, life);
-    p.size_rot.y          += p.size_rot.z * dt;
-    p.curl_ground.w        = groundY;
-    p.vortex_origin.xyz    = vortexOrigin;
-    p.attractor_params.xyz = attractorPos;
+    p.pos_age     = float4(pos, age);
+    p.vel_life    = float4(vel, life);
+    p.size_rot.y += p.size_rot.z * dt;
     pool[idx] = p;
 
-    // Compact live index into indirect draw queue:
-    // - AlphaBlend: record `(idx, depthBucket)` & increment 256-bucket histogram for back-to-front sort.
-    // - Additive: commutative, emit directly into `alive_add_bda`.
-    uint blend = (flags >> 8u) & 0xFu;
-    VfxStateHeader* hdr = (VfxStateHeader*)pc.state_bda;
+    // Emit surviving slot into Ping-Pong output list for next frame!
+    uint outIdx;
+    InterlockedAdd(hdr->alive_out_count, 1u, outIdx);
+    if (outIdx < VFX_MAX_PARTICLES) {
+        ((uint*)pc.alive_out_bda)[outIdx] = idx;
+    }
+
+    // Emit into render indirect draw list
+    uint blend = em.render_flags.y & 0xFu;
     if (blend == VFX_BLEND_ALPHA) {
-        float3 worldRel = isLocal ? (vortexOrigin + quatRotate(p.orient_quat, pos)) : pos;
+        float3 worldRel = isLocal ? (vortexOrigin + quatRotate(em.rotation, pos)) : pos;
         float dist = length(worldRel);
-        // Logarithmic range [0.25 m .. 256.0 m] -> bucket 0 (farthest) .. 255 (nearest)
         float normLog = saturate(log2(clamp(dist, 0.25, 256.0) * 4.0) * 0.1);
         uint bucket = (VFX_ALPHA_DEPTH_BUCKETS - 1u)
                     - min(uint(normLog * float(VFX_ALPHA_DEPTH_BUCKETS - 1u) + 0.5),

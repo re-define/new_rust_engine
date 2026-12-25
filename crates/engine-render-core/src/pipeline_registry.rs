@@ -105,12 +105,12 @@ impl PipelineRegistry {
         Ok(handle)
     }
 
-    /// Compile a batch of graphics/raster pipelines inside one shared `PipelinePool`
-    /// backed by a named persistent `VkPipelineCache`.
+    /// Compile a batch of graphics/raster pipelines inside one shared backend-agnostic
+    /// [`engine_rhi::RhiPipelineBuilder`] backed by a named persistent pipeline cache.
     pub fn compile_graphics_batch<T>(
         &self,
         cache_name: &str,
-        build: impl FnOnce(&mut PipelinePool) -> Result<T>,
+        build: impl FnOnce(&mut dyn engine_rhi::RhiPipelineBuilder) -> Result<T>,
     ) -> Result<T> {
         let mut pool = self.make_pool(Some(cache_name));
         let result = build(&mut pool)?;

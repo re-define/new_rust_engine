@@ -5,7 +5,6 @@ use engine_render_core::RenderContext;
 use engine_rhi::{
     Format, PipelineHandle,
     RasterSource::{Mesh, Vertex},
-    RayTracingBackend,
 };
 use std::sync::Arc;
 
@@ -39,7 +38,7 @@ impl ShadowPipelines {
     pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
         env.gpu_scene.features.get_or_init(|| {
             let reg = &env.gpu_scene.pipeline_registry;
-            let rays = env.gpu_scene.device.supports_ray_queries();
+            let rays = env.gpu_scene.supports_ray_queries();
             let mut programs: Vec<(&'static str, &'static [u8])> = vec![
                 ("vsm_check", shaders::VSM_CHECK_COMP),
                 ("vsm_indexed", shaders::VSM_INDEXED_COMP),
@@ -60,7 +59,7 @@ impl ShadowPipelines {
             let h = reg.compile_compute_batch(env.workers, &programs)?;
             let ray_shadow = if rays { h[12] } else { PipelineHandle::null() };
 
-            let mesh = env.gpu_scene.device.supports_mesh_shader;
+            let mesh = env.gpu_scene.supports_mesh_shader();
             let depth = Format::D32Sfloat;
             let atlas = Format::Undefined;
             let (

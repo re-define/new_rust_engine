@@ -163,25 +163,25 @@ pub struct BuildResources(Vec<(GpuBuffer, bool)>);
 impl ResidentClusters {
     pub fn declare(
         &self,
-        frame: &mut crate::ResourceFrame,
-        site: crate::ResourceSite,
+        frame: &mut dyn engine_rhi::ResourceAuditFrame,
+        site: engine_rhi::ResourceSiteDesc,
     ) -> Result<()> {
-        frame.buffer(self.indices.handle, site, false)?;
+        frame.audit_buffer(self.indices.handle, site, false)?;
         if let Some(p) = &self.positions {
-            frame.buffer(p.handle, site, false)?;
+            frame.audit_buffer(p.handle, site, false)?;
         }
-        frame.buffer(self.storage.handle, site, false)
+        frame.audit_buffer(self.storage.handle, site, false)
     }
 }
 impl BuildResources {
     /// Addresses nested inside the NV build input records are opaque to RDG.
     pub fn declare(
         &self,
-        frame: &mut crate::ResourceFrame,
-        site: crate::ResourceSite,
+        frame: &mut dyn engine_rhi::ResourceAuditFrame,
+        site: engine_rhi::ResourceSiteDesc,
     ) -> Result<()> {
         for (buffer, written) in &self.0 {
-            frame.buffer(buffer.handle, site, *written)?;
+            frame.audit_buffer(buffer.handle, site, *written)?;
         }
         Ok(())
     }

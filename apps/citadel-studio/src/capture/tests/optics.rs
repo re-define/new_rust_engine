@@ -348,13 +348,7 @@ fn material_program_matches_baked_value_and_respects_visibility_slice() -> Resul
     let cube = assets.insert_named("optics/tile", primitives::unit_cube());
     let tex = assets.insert_named(
         "optics/layer",
-        TextureAsset {
-            name: "layer".into(),
-            width: 4,
-            height: 4,
-            srgb: false,
-            rgba8: [255, 0, 0, 255].repeat(16),
-        },
+        TextureAsset::new("layer", 4, 4, false, [255, 0, 0, 255].repeat(16)),
     );
     let graph = MaterialGraph {
         nodes: vec![

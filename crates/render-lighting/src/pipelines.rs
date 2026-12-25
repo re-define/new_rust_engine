@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use engine_render_core::RenderContext;
-use engine_rhi::{PipelineHandle, RayTracingBackend};
+use engine_rhi::PipelineHandle;
 use std::sync::Arc;
 
 pub(crate) mod shaders {
@@ -22,7 +22,7 @@ macro_rules! lighting_pipelines {
         impl LightingPipelines {
             pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
                 env.gpu_scene.features.get_or_init(|| {
-                    let rays = env.gpu_scene.device.supports_ray_queries();
+                    let rays = env.gpu_scene.supports_ray_queries();
                     let mut programs: Vec<(&'static str, &'static [u8])> = vec![
                         $((stringify!($field), shaders::$sym),)*
                     ];

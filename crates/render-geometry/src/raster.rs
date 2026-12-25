@@ -1,6 +1,7 @@
 //! One dynamic rendering scope per phase for traditional and mesh shader draws.
 use super::*;
 use engine_render_core::{RdgImageAccess, RdgImageId, RdgUsage, gpu_scene::DrawIndexedIndirectCmd};
+use engine_rhi::RenderEncoder;
 
 pub(super) fn hardware(
     env: &RenderContext,
@@ -71,7 +72,7 @@ pub(super) fn hardware(
         },
     )?;
 
-    let dag_cmd = if dag_active && env.gpu_scene.device.supports_mesh_shader {
+    let dag_cmd = if dag_active && env.gpu_scene.supports_mesh_shader() {
         let [tri_word, brick_word] = lists.hw_words;
         let rec = env.begin_secondary(0, Format::D32Sfloat, extent)?;
         let mut tri_pc = ClusterMeshPush {

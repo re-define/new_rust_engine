@@ -3,35 +3,34 @@
 
 use bytemuck::{Pod, Zeroable};
 
-/// Persistent GPU particle pool capacity (64K active stateful particles = 4 MiB VRAM).
+/// Persistent GPU particle pool capacity (64K active stateful particles = 4.0 MiB VRAM at 64 B/particle).
 pub const GPU_VFX_MAX_PARTICLES: u32 = 65_536;
-/// Max unique emitter parameter descriptors active in one frame.
+/// Max unique emitter parameter updates uploaded per frame.
 pub const GPU_VFX_MAX_EMITTERS: u32 = 256;
+/// Persistent GPU emitter constant table slots indexed by `emitter_slot: u16` (1024 × 256 B = 256 KiB).
+/// Lets expired one-shot bursts keep their curve/force constants resident while particles finish flying.
+pub const GPU_VFX_PERSISTENT_EMITTERS: u32 = 1_024;
 /// Max GPU spawn commands submitted in one frame.
 pub const GPU_VFX_MAX_SPAWN_BATCHES: u32 = 512;
 /// Max hardware-rasterized ribbon quads (blade slash arcs, lightning bolts, energy trails) per frame.
 pub const GPU_VFX_MAX_RIBBON_QUADS: u32 = 16_384;
 
-/// 208-byte self-contained persistent GPU particle record (`shaders/niagara_common.slang::GpuVfxParticle`).
-/// Self-contained per-particle curves & forces guarantee zero lifetime hazards when emitters expire.
+/// 64-byte cache-line-aligned persistent GPU particle record (`shaders/niagara_common.slang::GpuVfxParticle`).
+/// Immutable emitter curves & force parameters live in the persistent GPU emitter table indexed by
+/// `meta[0] & 0xFFFF` (`emitter_slot`), shrinking the 65,536-particle pool from 13.0 MiB to 4.0 MiB.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuVfxParticle {
+    /// `xyz` = cam-relative world pos (or emitter-local pos), `w` = age (`< 0` dead).
     pub pos_age: [f32; 4],
+    /// `xyz` = velocity (m/s), `w` = lifetime (s).
     pub vel_life: [f32; 4],
+    /// `x` = base_size, `y` = roll angle (rad), `z` = angular velocity (rad/s), `w` = reserved.
     pub size_rot: [f32; 4],
-    pub size_stops: [f32; 4],
-    pub color_01: [u32; 4],
-    pub color_23: [u32; 4],
-    pub gravity_drag: [f32; 4],
-    pub curl_ground: [f32; 4],
-    pub vortex_origin: [f32; 4],
-    pub attractor_params: [f32; 4],
-    pub orient_quat: [f32; 4],
-    pub render_misc: [f32; 4],
-    pub flags_seed: [u32; 4],
+    /// `x` = `emitter_slot | (flags << 16)`, `y` = RNG seed, `z` = packed half2 `tint.rg`, `w` = packed half2 `tint.b, 1.0`.
+    pub meta: [u32; 4],
 }
-const _: () = assert!(std::mem::size_of::<GpuVfxParticle>() == 208);
+const _: () = assert!(std::mem::size_of::<GpuVfxParticle>() == 64);
 
 /// 256-byte GPU emitter runtime descriptor (`shaders/niagara_common.slang::GpuVfxEmitterDesc`).
 /// Mirrors UE Niagara `FNiagaraEmitterGPUParams` + `NiagaraStateless` force/curve parameters.
@@ -52,7 +51,7 @@ pub struct GpuVfxEmitterDesc {
     pub attractor_pos_strength: [f32; 4],
     /// Bounce & rendering parameters: `x`=restitution, `y`=soft_fade_m, `z`=velocity_stretch, `w`=emissive_boost.
     pub bounce_render: [f32; 4],
-    /// Rendering flags & enums: `x`=sprite_shape, `y`=blend_mode (0=additive, 1=alpha), `z`=alignment (0=cam, 1=vel, 2=ground_xz, 3=axis_y), `w`=flags.
+    /// Rendering flags & enums: `x`=sprite_shape, `y`=blend_mode (0=additive, 1=alpha), `z`=alignment (0=cam, 1=vel, 2=ground_xz, 3=axis_y, 4=emitter), `w`=flags.
     pub render_flags: [u32; 4],
     /// 4-stop HDR RGBA Color-Over-Life LUT (stops at normalized age `0.0, 0.33, 0.66, 1.0`).
     pub color_stops: [[f32; 4]; 4],
@@ -60,7 +59,7 @@ pub struct GpuVfxEmitterDesc {
     pub size_stops: [f32; 4],
     /// Extra per-emitter tuning: `x`=vortex_pull_in, `y`=attractor_radius, `z`=ring_inner_ratio, `w`=uv_scroll_speed.
     pub extra: [f32; 4],
-    /// Reserved for alignment to exact 256 bytes (16 x float4).
+    /// `pad0[0]` stores the persistent `emitter_slot: u16` as `f32::from_bits(slot)`.
     pub pad0: [f32; 4],
     pub pad1: [f32; 4],
 }
@@ -90,7 +89,7 @@ impl Default for GpuVfxEmitterDesc {
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuVfxSpawnBatch {
-    /// `x`=emitter_idx, `y`=count, `z`=shape_kind, `w`=vel_kind.
+    /// `x`=persistent emitter_slot (0..1023), `y`=count, `z`=shape_kind, `w`=vel_kind.
     pub header: [u32; 4],
     /// Shape parameters (`xyz`=extents/axis/end, `w`=radius/angle).
     pub shape_a: [f32; 4],
@@ -146,6 +145,9 @@ pub struct VfxFramePacket {
     pub dt: f32,
     /// Monotonic VFX clock (seconds).
     pub time_s: f32,
+    /// Conservative upper bound (seconds) until the longest-lived spawned GPU particle expires.
+    /// Replaces hard-coded linger frame guesses so GPU simulation retires promptly once all particles die.
+    pub max_particle_life_remaining_s: f32,
     /// True on scene cut / first frame to reset GPU particle pool cleanly.
     pub reset_pool: bool,
     pub emitters: Vec<GpuVfxEmitterDesc>,
@@ -157,6 +159,9 @@ pub struct VfxFramePacket {
 impl VfxFramePacket {
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.emitters.is_empty() && self.spawns.is_empty() && self.ribbon_quads.is_empty()
+        self.emitters.is_empty()
+            && self.spawns.is_empty()
+            && self.ribbon_quads.is_empty()
+            && self.max_particle_life_remaining_s <= 0.0
     }
 }

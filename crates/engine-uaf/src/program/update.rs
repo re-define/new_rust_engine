@@ -75,7 +75,8 @@ impl EvaluationGraph {
                     }
                 }
                 Op::Branch(slot) => {
-                    let mut effects = machine::GraphEffects::default();
+                    let mut effects = std::mem::take(&mut inst.program.effects_scratch);
+                    effects.clear();
                     let interaction_target_dist = inst
                         .interaction_align
                         .filter(|t| t.active)
@@ -107,17 +108,17 @@ impl EvaluationGraph {
                         }
                     }
                     walk.mix(branch, route);
-                    for (param, val) in effects.param_writes {
+                    for (param, val) in effects.param_writes.drain(..) {
                         if let Some(slot_val) = inst.program.inputs.values.get_mut(param) {
                             *slot_val = val;
                         }
                     }
-                    for ev in effects.event_pulses {
+                    for ev in effects.event_pulses.drain(..) {
                         if let Some(flag) = inst.program.inputs.events.get_mut(ev) {
                             *flag = true;
                         }
                     }
-                    for (node_name, notify_name) in effects.notifies {
+                    for (node_name, notify_name) in effects.notifies.drain(..) {
                         inst.program.clocks.emit(
                             &node_name,
                             &notify_name,
@@ -132,15 +133,16 @@ impl EvaluationGraph {
                                 .controls
                                 .resize(self.sequences.len(), Default::default());
                         }
-                        for (seq_id, rate) in effects.sequence_rates {
+                        for (seq_id, rate) in effects.sequence_rates.drain(..) {
                             if let Some(ctrl) = inst.program.clocks.controls.get_mut(seq_id) {
                                 ctrl.rate = Some(rate);
                             }
                         }
                     }
-                    if let Some(m) = effects.mirrored {
+                    if let Some(m) = effects.mirrored.take() {
                         inst.mirrored = m;
                     }
+                    inst.program.effects_scratch = effects;
                 }
                 Op::PoseHistory(i, hist_idx) => {
                     let desired = &self.history_nodes[hist_idx].config;

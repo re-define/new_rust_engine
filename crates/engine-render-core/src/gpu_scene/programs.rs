@@ -58,11 +58,11 @@ impl GpuSceneCache {
     }
     pub(super) fn declare_programs(
         &self,
-        frame: &mut engine_rhi_vulkan::ResourceFrame,
-        site: engine_rhi_vulkan::ResourceSite,
+        frame: &mut dyn engine_rhi::ResourceAuditFrame,
+        site: engine_rhi::ResourceSiteDesc,
     ) -> Result<()> {
         for (buffer, _) in self.programs.resident.values() {
-            frame.buffer(buffer.handle, site, false)?;
+            frame.audit_buffer(buffer.handle, site, false)?;
         }
         Ok(())
     }

@@ -297,23 +297,23 @@ pub struct GeometryStreamingSystem {
 impl GeometryStreamingSystem {
     pub(crate) fn declare_resources(
         &self,
-        frame: &mut engine_rhi_vulkan::ResourceFrame,
+        frame: &mut dyn engine_rhi::ResourceAuditFrame,
     ) -> Result<()> {
-        let site = engine_rhi_vulkan::ResourceSite::new(
+        let site = engine_rhi::ResourceSiteDesc::new(
             "GeometryStreaming",
             "NDAG descriptor table",
             "Graphics",
         );
         for asset in self.assets.iter().flatten() {
             for buf in [&asset.asset_desc_buf, &asset.bvh_buf, &asset.groups_buf] {
-                frame.buffer(buf.handle, site, false)?;
+                frame.audit_buffer(buf.handle, site, false)?;
             }
         }
         for bank in &self.root_banks {
-            frame.buffer(bank.handle, site, false)?;
+            frame.audit_buffer(bank.handle, site, false)?;
         }
         for bank in &self.stream_banks {
-            frame.buffer(bank.handle, site, false)?;
+            frame.audit_buffer(bank.handle, site, false)?;
         }
         Ok(())
     }

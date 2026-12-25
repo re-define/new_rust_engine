@@ -4,7 +4,10 @@ use super::{Access, Callback, Kernel, Node, PageView, Phase, Region, Schedule, W
 use crate::{
     World,
     ecs::{
-        Commands, SystemContext, archetype::Packed, pages::ActivityMasks, resources::ResourceSlot,
+        Commands, SystemContext,
+        archetype::{Packed, PageContentionMask},
+        pages::{ActivityMasks, RowMask},
+        resources::ResourceSlot,
         sparse::TypeErasedSparse,
     },
 };
@@ -35,7 +38,7 @@ struct PageStorage<'a> {
     arch_idx: usize,
     ids: &'a [EntityId],
     active: &'a ActivityMasks,
-    contention: &'a AtomicU64,
+    contention: &'a PageContentionMask,
     fragments: &'a HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     cols: Vec<(TypeId, SyncPtr<Packed>)>,
 }
@@ -50,7 +53,7 @@ struct NodeSlice<'a> {
     node_idx: usize,
     name: &'static str,
     level: usize,
-    slot_bit: u64,
+    slot_index: usize,
     access: &'a Access,
     kernel: &'a Kernel,
     tables: Arc<[usize]>,
@@ -211,7 +214,7 @@ fn run_typed_region(
             node_idx: i,
             name,
             level: levels[i],
-            slot_bit: 1u64 << (pos % 64),
+            slot_index: pos,
             access,
             kernel,
             tables,
@@ -361,31 +364,82 @@ unsafe fn execute_node_disjoint(
             {
                 continue;
             }
+            let mut filter_mask: Option<RowMask> = None;
             if !access.changed.is_empty() || !access.added.is_empty() {
                 let since = slice.last_run_tick;
-                let changed_ok = access.changed.iter().all(|&ty| {
+                // O(1) page-level coarse reject before building the exact row-level mask.
+                let changed_page_ok = access.changed.iter().all(|&ty| {
                     page.cols
                         .iter()
                         .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
                         .is_some_and(|ptr| unsafe { (*ptr.0).last > since })
                 });
-                if !changed_ok {
+                if !changed_page_ok {
                     continue;
                 }
-                let added_ok = access.added.iter().all(|&ty| {
+                let added_page_ok = access.added.iter().all(|&ty| {
                     page.cols
                         .iter()
                         .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
-                        .is_some_and(|ptr| unsafe { (*ptr.0).last > since })
+                        .is_some_and(|ptr| unsafe { (*ptr.0).last_added > since })
                 });
-                if !added_ok {
+                if !added_page_ok {
                     continue;
                 }
+
+                // Exact row-level bitmask intersecting domain activity + all Changed/Added filters.
+                let mut mask = if let Some(d) = slice.domain {
+                    *page.active.get(d)
+                } else {
+                    RowMask::all()
+                };
+                mask.truncate(page.ids.len());
+                for &ty in &access.changed {
+                    let Some(ptr) = page
+                        .cols
+                        .iter()
+                        .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
+                    else {
+                        mask = RowMask::default();
+                        break;
+                    };
+                    let ticks = unsafe { &(*ptr.0).ticks };
+                    let mut col_mask = RowMask::default();
+                    for (row, t) in ticks.iter().enumerate() {
+                        if t.changed > since {
+                            col_mask.set(row, true);
+                        }
+                    }
+                    mask.intersect_with(&col_mask);
+                }
+                for &ty in &access.added {
+                    let Some(ptr) = page
+                        .cols
+                        .iter()
+                        .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
+                    else {
+                        mask = RowMask::default();
+                        break;
+                    };
+                    let ticks = unsafe { &(*ptr.0).ticks };
+                    let mut col_mask = RowMask::default();
+                    for (row, t) in ticks.iter().enumerate() {
+                        if t.added > since {
+                            col_mask.set(row, true);
+                        }
+                    }
+                    mask.intersect_with(&col_mask);
+                }
+                if !mask.any() {
+                    continue;
+                }
+                filter_mask = Some(mask);
             }
 
             let mut view = PageView {
                 ids: page.ids,
                 active: slice.domain.map(|d| page.active.get(d)),
+                filter_mask,
                 contention: Some(page.contention),
                 fragments: Some(page.fragments),
                 last_run_tick: slice.last_run_tick,
@@ -395,7 +449,9 @@ unsafe fn execute_node_disjoint(
             for &(ty, ptr) in &page.cols {
                 if access.writes.contains(&ty) {
                     let col: &mut Packed = unsafe { &mut *ptr.0 };
-                    if let Some(domain) = slice.domain {
+                    if let Some(ref fm) = filter_mask {
+                        col.write_active(tick, fm);
+                    } else if let Some(domain) = slice.domain {
                         col.write_active(tick, page.active.get(domain));
                     } else {
                         col.write_all(tick);
@@ -441,7 +497,7 @@ unsafe fn execute_node_disjoint(
     let count = batches.len();
     let total_rows: usize = batches.iter().map(|b| b.ids.len()).sum();
     let kernel = slice.kernel;
-    let slot_bit = slice.slot_bit;
+    let slot_index = slice.slot_index;
 
     if let Some(pool) = pool
         && count > 1
@@ -457,11 +513,11 @@ unsafe fn execute_node_disjoint(
                 let page = std::mem::take(batch);
                 let mask = page.contention;
                 if let Some(m) = mask {
-                    m.fetch_or(slot_bit, Ordering::Relaxed);
+                    m.enter(slot_index);
                 }
                 kernel(page, ctx, commands);
                 if let Some(m) = mask {
-                    m.fetch_and(!slot_bit, Ordering::Relaxed);
+                    m.leave(slot_index);
                 }
             }
             0
@@ -473,11 +529,11 @@ unsafe fn execute_node_disjoint(
         for batch in batches {
             let mask = batch.contention;
             if let Some(m) = mask {
-                m.fetch_or(slot_bit, Ordering::Relaxed);
+                m.enter(slot_index);
             }
             kernel(batch, ctx, slice.commands);
             if let Some(m) = mask {
-                m.fetch_and(!slot_bit, Ordering::Relaxed);
+                m.leave(slot_index);
             }
         }
     }
@@ -574,6 +630,87 @@ mod tests {
         let pool = WorkerPool::new("set-order-test", 2);
         sched.run_parallel(&mut world, ctx, &pool)?;
         assert_eq!(world.component::<u32>(e), Some(&30));
+        Ok(())
+    }
+
+    #[test]
+    fn over_64_systems_do_not_alias_contention_bits_and_added_changed_filter_exact_rows()
+    -> anyhow::Result<()> {
+        use super::super::QueryBuilder;
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Clone, Copy, Debug)]
+        struct TagVal(u32);
+
+        let mut world = World::new(Default::default(), 2)?;
+        let e0 = world.spawn(EntitySpawnDesc::default())?;
+        let e1 = world.spawn(EntitySpawnDesc::default())?;
+        world.insert_component(e0, TagVal(1));
+        world.insert_component(e1, TagVal(2));
+
+        // 70 read-only systems in one TypedDag region -> slots 0..70 span words[0] & words[1].
+        let seen_word1 = Arc::new(AtomicBool::new(false));
+        let mut sched = Schedule::default();
+        for i in 0..70 {
+            let flag = Arc::clone(&seen_word1);
+            let id = sched.add_page_query(QueryBuilder::new().read::<TagVal>(), move |page, _, _| {
+                assert!(page.active_system_count() >= 1);
+                if i >= 64 {
+                    let words = page.contention_words();
+                    assert_ne!(words[1], 0, "system {i} must occupy word 1 without aliasing word 0");
+                    flag.store(true, Ordering::Relaxed);
+                }
+            });
+            sched.set_active_only(id, false);
+        }
+        let pool = WorkerPool::new("contention-70-test", 4);
+        sched.run_parallel(&mut world, SystemContext::default(), &pool)?;
+        assert!(seen_word1.load(Ordering::Relaxed));
+
+        // Verify exact row-level `added` vs `changed` filtering.
+        let added_hits = Arc::new(AtomicUsize::new(0));
+        let changed_hits = Arc::new(AtomicUsize::new(0));
+        let ah = Arc::clone(&added_hits);
+        let ch = Arc::clone(&changed_hits);
+
+        let mut filter_sched = Schedule::default();
+        let s_add = filter_sched.add_page_query(
+            QueryBuilder::new().added::<TagVal>(),
+            move |page, _, _| {
+                ah.fetch_add(page.matching_indices().count(), Ordering::Relaxed);
+            },
+        );
+        filter_sched.set_active_only(s_add, false);
+        let s_chg = filter_sched.add_page_query(
+            QueryBuilder::new().changed::<TagVal>(),
+            move |page, _, _| {
+                ch.fetch_add(page.matching_indices().count(), Ordering::Relaxed);
+            },
+        );
+        filter_sched.set_active_only(s_chg, false);
+
+        // First run: both rows were added & changed since tick 0.
+        filter_sched.run(&mut world, SystemContext::default())?;
+        assert_eq!(added_hits.swap(0, Ordering::Relaxed), 2);
+        assert_eq!(changed_hits.swap(0, Ordering::Relaxed), 2);
+
+        // Second run with no edits: neither system should match any rows.
+        filter_sched.run(&mut world, SystemContext::default())?;
+        assert_eq!(added_hits.swap(0, Ordering::Relaxed), 0);
+        assert_eq!(changed_hits.swap(0, Ordering::Relaxed), 0);
+
+        // Mutate ONLY e0: `changed` matches exactly 1 row; `added` matches 0 rows!
+        world.component_mut::<TagVal>(e0).unwrap().0 = 99;
+        filter_sched.run(&mut world, SystemContext::default())?;
+        assert_eq!(added_hits.swap(0, Ordering::Relaxed), 0);
+        assert_eq!(changed_hits.swap(0, Ordering::Relaxed), 1);
+
+        // Spawn e2 with TagVal: both `added` and `changed` match exactly 1 row!
+        let e2 = world.spawn(EntitySpawnDesc::default())?;
+        world.insert_component(e2, TagVal(3));
+        filter_sched.run(&mut world, SystemContext::default())?;
+        assert_eq!(added_hits.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(changed_hits.swap(0, Ordering::Relaxed), 1);
         Ok(())
     }
 }

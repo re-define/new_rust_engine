@@ -51,13 +51,7 @@ fn unresolved_cutout_retains_area_for_direct_and_paged_images() -> Result<()> {
         }
         let tex = assets.insert_named(
             &format!("filter/mask{size}"),
-            TextureAsset {
-                name: "mask".into(),
-                width: size,
-                height: size,
-                srgb: true,
-                rgba8,
-            },
+            TextureAsset::new("mask", size, size, true, rgba8),
         );
         assets.insert_with_id(
             mat.id,

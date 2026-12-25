@@ -1,5 +1,6 @@
 //! Near physical pages and the far cascade share draw encoding.
 use super::*;
+use engine_rhi::RenderEncoder;
 
 pub(super) fn record(
     env: &RenderContext,

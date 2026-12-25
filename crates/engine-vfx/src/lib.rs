@@ -19,8 +19,8 @@ pub use asset::{
 };
 pub use gpu_types::{
     GPU_VFX_MAX_EMITTERS, GPU_VFX_MAX_PARTICLES, GPU_VFX_MAX_RIBBON_QUADS,
-    GPU_VFX_MAX_SPAWN_BATCHES, GpuVfxEmitterDesc, GpuVfxParticle, GpuVfxRibbonQuad,
-    GpuVfxSpawnBatch, VfxDynamicLight, VfxFramePacket,
+    GPU_VFX_MAX_SPAWN_BATCHES, GPU_VFX_PERSISTENT_EMITTERS, GpuVfxEmitterDesc, GpuVfxParticle,
+    GpuVfxRibbonQuad, GpuVfxSpawnBatch, VfxDynamicLight, VfxFramePacket,
 };
 pub use runtime::{
     VfxAttachedRibbon, VfxBurstEvent, VfxDataChannel, VfxEmitterState, VfxInstanceHandle,

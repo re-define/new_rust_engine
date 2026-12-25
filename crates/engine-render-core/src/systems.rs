@@ -677,10 +677,7 @@ impl RenderSystemGraph {
                 label_rdg_resources(&mut gpu, board, frame.gpu_scene, slot);
             }
         }
-        if let Some(resources) = gpu.resources_mut().and_then(|r| {
-            r.as_any_mut()
-                .downcast_mut::<engine_rhi_vulkan::ResourceFrame>()
-        }) {
+        if let Some(resources) = gpu.resources_mut() {
             let targets = &frame.gpu_scene.targets;
             for item in &targets.transient.items {
                 for (&s, &u) in item

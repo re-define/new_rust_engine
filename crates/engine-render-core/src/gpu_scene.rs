@@ -546,18 +546,18 @@ impl GpuSceneCache {
     /// individual RDG resource handles. Conservatively protect their targets.
     pub(crate) fn declare_resources(
         &self,
-        frame: &mut engine_rhi_vulkan::ResourceFrame,
+        frame: &mut dyn engine_rhi::ResourceAuditFrame,
     ) -> Result<()> {
-        let site = engine_rhi_vulkan::ResourceSite::new("InstanceSync", "Mesh table", "Graphics");
-        frame.buffer(self.mesh_table_buf.handle, site, false)?;
-        frame.buffer(self.material_table_buf.handle, site, false)?;
+        let site = engine_rhi::ResourceSiteDesc::new("InstanceSync", "Mesh table", "Graphics");
+        frame.audit_buffer(self.mesh_table_buf.handle, site, false)?;
+        frame.audit_buffer(self.material_table_buf.handle, site, false)?;
         self.declare_programs(frame, site)?;
         for mesh in self.meshes.values() {
             for buf in [&mesh.vertex_buf, &mesh.skin_buf, &mesh.index_buf]
                 .into_iter()
                 .flatten()
             {
-                frame.buffer(buf.handle, site, false)?;
+                frame.audit_buffer(buf.handle, site, false)?;
             }
         }
         self.geom_streaming.declare_resources(frame)?;
@@ -997,6 +997,23 @@ impl GpuSceneCache {
     }
 
     /// Allocate a feature-owned 2D GPU image without exposing concrete RHI backend types to callers.
+    /// Backend-agnostic hardware capability summary (mesh shaders, ray tracing tiers, limits).
+    #[inline]
+    pub fn capabilities(&self) -> engine_rhi::DeviceCapabilities {
+        self.device.capabilities()
+    }
+
+    #[inline]
+    pub fn supports_mesh_shader(&self) -> bool {
+        self.device.supports_mesh_shader
+    }
+
+    #[inline]
+    pub fn supports_ray_queries(&self) -> bool {
+        use engine_rhi::RayTracingBackend;
+        self.device.supports_ray_queries()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn create_image_2d(
         &self,

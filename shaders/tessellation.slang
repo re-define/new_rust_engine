@@ -12,6 +12,7 @@
 //   in `VisBuffer64`!
 import common;
 import virtual_texture;
+#include "noise.slang"
 
 // =============================================================================
 // 1. Exact 15-bit Fixed-Point Barycentric Encoding (`NaniteTessellation.ush:13-43`)
@@ -260,37 +261,13 @@ void materialDisplacementRange(
 // =============================================================================
 // 6. Crack-Free Explicit-Mip Heightmap + Procedural Micro-Relief Sampling
 // =============================================================================
-float tessHash31(float3 p) {
-    p = frac(p * 0.1031);
-    p += dot(p, p.yzx + 33.33);
-    return frac((p.x + p.y) * p.z);
-}
-
-float tessNoise3(float3 p) {
-    float3 i = floor(p);
-    float3 f = frac(p);
-    f = f * f * (3.0 - 2.0 * f);
-    float n000 = tessHash31(i + float3(0, 0, 0));
-    float n100 = tessHash31(i + float3(1, 0, 0));
-    float n010 = tessHash31(i + float3(0, 1, 0));
-    float n110 = tessHash31(i + float3(1, 1, 0));
-    float n001 = tessHash31(i + float3(0, 0, 1));
-    float n101 = tessHash31(i + float3(1, 0, 1));
-    float n011 = tessHash31(i + float3(0, 1, 1));
-    float n111 = tessHash31(i + float3(1, 1, 1));
-    return lerp(
-        lerp(lerp(n000, n100, f.x), lerp(n010, n110, f.x), f.y),
-        lerp(lerp(n001, n101, f.x), lerp(n011, n111, f.x), f.y),
-        f.z
-    );
-}
 
 /// Deterministic 3D ridge-stone procedural relief in `[0..1]` (100% seamless across UV seams!).
 float proceduralMicroRelief3D(float3 p, float freq) {
     float3 q = p * freq;
-    float n1 = 1.0 - abs(tessNoise3(q) * 2.0 - 1.0);
-    float n2 = 1.0 - abs(tessNoise3(q * 2.13 + float3(11.3, 5.7, 19.1)) * 2.0 - 1.0);
-    float n3 = tessNoise3(q * 4.31 + float3(3.1, 27.9, 7.4));
+    float n1 = 1.0 - abs(noise3_01(q) * 2.0 - 1.0);
+    float n2 = 1.0 - abs(noise3_01(q * 2.13 + float3(11.3, 5.7, 19.1)) * 2.0 - 1.0);
+    float n3 = noise3_01(q * 4.31 + float3(3.1, 27.9, 7.4));
     return saturate(n1 * n1 * 0.56 + n2 * n2 * 0.28 + n3 * 0.16);
 }
 

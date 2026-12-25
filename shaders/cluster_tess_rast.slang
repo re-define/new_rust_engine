@@ -11,6 +11,8 @@ import common;
 import ndag;
 import skinning;
 import tessellation;
+#include "soft_rast_24_8.slang"
+#include "work_distribute_32.slang"
 
 struct ClusterTessPush {
     uint64_t camera_bda;
@@ -36,19 +38,12 @@ groupshared float3 sLocalNrm[DAG_MAX_VERTICES];
 groupshared float2 sUv[DAG_MAX_VERTICES];
 groupshared float3 sViewPos[DAG_MAX_VERTICES];
 
-// Portable 32-lane WorkDistribution & Immediate-Dice sliding vertex cache (works on Wave16/32/64!).
-groupshared uint   sWorkAccum[32];
-groupshared uint   sWorkSource[32];
-groupshared uint   sWorkBoundary[32];
+// Immediate-Dice sliding vertex cache & task payload buffers.
 groupshared uint   sTaskVertData[32];  // packed (v0 | (v1<<8) | (v2<<16) | (tri<<24))
 groupshared uint2  sTaskPatch[32];     // (table_offset, pattern_verts_tris)
 groupshared uint4  sSplitEnc[32];      // initial encoded patch for FClusterSplitTask
 groupshared float4 sPrevVert[32];      // (subpx_x, subpx_y, rev_z, clip_w)
 groupshared float4 sCurrVert[32];
-
-float edgeBiasTess(float2 e) {
-    return (e.y < 0.0 || (e.y == 0.0 && e.x > 0.0)) ? 0.0 : (-1.0 / 65536.0);
-}
 
 void rasterizeMicroTri(
     uint64_t* vis64,
@@ -65,145 +60,12 @@ void rasterizeMicroTri(
     if (min(vt0.w, min(vt1.w, vt2.w)) <= 0.05 || min(vt0.z, min(vt1.z, vt2.z)) <= 0.0) {
         return;
     }
-    float2 v0 = vt0.xy, v1 = vt1.xy, v2 = vt2.xy;
-    float2 a = v1 - v0;
-    float2 b = v2 - v0;
-    float area = a.x * b.y - a.y * b.x;
-    if (area == 0.0) return;
-    if (!two_sided && (flip_winding ? (area < 0.0) : (area > 0.0))) return;
-
-    int min_x = max(int(ceil(min(v0.x, min(v1.x, v2.x)) - 0.5)), 0);
-    int max_x = min(int(floor(max(v0.x, max(v1.x, v2.x)) - 0.5)), int(scr_w) - 1);
-    int min_y = max(int(ceil(min(v0.y, min(v1.y, v2.y)) - 0.5)), 0);
-    int max_y = min(int(floor(max(v0.y, max(v1.y, v2.y)) - 0.5)), int(scr_h) - 1);
-    if (min_x > max_x || min_y > max_y) return;
-
-    float winding = (area > 0.0) ? 1.0 : -1.0;
-    float2 e0 = (v2 - v1) * winding;
-    float2 e1 = -b * winding;
-    float2 e2 = a * winding;
-
-    float2 origin = float2(float(min_x), float(min_y)) + 0.5;
-    float2 r0 = origin - v0;
-    float2 r1 = origin - v1;
-    float2 r2 = origin - v2;
-
-    float3 bias = float3(edgeBiasTess(e0), edgeBiasTess(e1), edgeBiasTess(e2));
-    float3 row = float3(
-        e0.x * r1.y - e0.y * r1.x,
-        e1.x * r2.y - e1.y * r2.x,
-        e2.x * r0.y - e2.y * r0.x
-    ) + bias;
-    float3 dx = -float3(e0.y, e1.y, e2.y);
-    float3 dy =  float3(e0.x, e1.x, e2.x);
-    float inv_area = rcp(abs(area));
-    float2 dz = (float2(vt0.z, vt1.z) - vt2.z) * inv_area;
-    int span_x = max_x - min_x;
-
-    if (span_x > 4) {
-        float3 inv_dx = float3(
-            (dx.x != 0.0) ? rcp(dx.x) : 0.0,
-            (dx.y != 0.0) ? rcp(dx.y) : 0.0,
-            (dx.z != 0.0) ? rcp(dx.z) : 0.0
-        );
-        for (int py = min_y; py <= max_y; ++py) {
-            int x_lo = 0;
-            int x_hi = span_x;
-            bool empty = false;
-            [unroll]
-            for (int j = 0; j < 3; ++j) {
-                if (dx[j] > 0.0) {
-                    x_lo = max(x_lo, int(ceil(-row[j] * inv_dx[j])) - 1);
-                } else if (dx[j] < 0.0) {
-                    x_hi = min(x_hi, int(floor(-row[j] * inv_dx[j])) + 1);
-                } else if (row[j] < 0.0) {
-                    empty = true;
-                }
-            }
-            if (!empty && x_lo <= x_hi) {
-                float3 c = row + dx * float(x_lo);
-                uint offset = uint(py) * scr_w;
-                for (int lx = x_lo; lx <= x_hi; ++lx) {
-                    if (all(c >= 0.0)) {
-                        float depth = vt2.z + fma(c.x, dz.x, c.y * dz.y);
-                        int px = min_x + lx;
-                        if (depth > 0.0 && depth <= 1.0 && hlodCovers(hlod, uint2(px, py))) {
-                            InterlockedMax(vis64[offset + uint(px)], packVis64(depth, vis_id));
-                        }
-                    }
-                    c += dx;
-                }
-            }
-            row += dy;
-        }
-    } else {
-        for (int py = min_y; py <= max_y; ++py) {
-            float3 c = row;
-            uint offset = uint(py) * scr_w;
-            for (int px = min_x; px <= max_x; ++px) {
-                if (all(c >= 0.0)) {
-                    float depth = vt2.z + fma(c.x, dz.x, c.y * dz.y);
-                    if (depth > 0.0 && depth <= 1.0 && hlodCovers(hlod, uint2(px, py))) {
-                        InterlockedMax(vis64[offset + uint(px)], packVis64(depth, vis_id));
-                    }
-                }
-                c += dx;
-            }
-            row += dy;
-        }
-    }
-}
-
-/// Portable 32-thread inclusive scan + compaction over `sWorkAccum` / `sWorkSource`.
-/// Returns total work items across the 32 threads (`work_tail`) and number of active producers.
-uint prepareDistribution32(uint lane, uint num_items, out uint out_active_producers) {
-    sWorkAccum[lane] = num_items;
-    sWorkBoundary[lane] = (num_items > 0u) ? 1u : 0u;
-    GroupMemoryBarrierWithGroupSync();
-
-    // Hillis-Steele inclusive prefix sum over 32 lanes in LDS (5 steps, wave-size agnostic!)
-    [unroll]
-    for (uint stride = 1u; stride < 32u; stride <<= 1u) {
-        uint va = (lane >= stride) ? sWorkAccum[lane - stride] : 0u;
-        uint vb = (lane >= stride) ? sWorkBoundary[lane - stride] : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        sWorkAccum[lane] += va;
-        sWorkBoundary[lane] += vb;
-        GroupMemoryBarrierWithGroupSync();
-    }
-
-    uint work_tail = sWorkAccum[31];
-    out_active_producers = sWorkBoundary[31];
-    uint my_accum = sWorkAccum[lane];
-    uint compact_idx = sWorkBoundary[lane] - 1u;
-    GroupMemoryBarrierWithGroupSync();
-
-    // Compact active producers into dense prefix `[0 .. active_producers)`.
-    sWorkSource[lane] = 0u;
-    sWorkAccum[lane] = work_tail + 32u;
-    GroupMemoryBarrierWithGroupSync();
-
-    if (num_items > 0u) {
-        sWorkSource[compact_idx] = lane;
-        sWorkAccum[compact_idx] = my_accum;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    return work_tail;
-}
-
-/// Portable 32-thread exclusive prefix sum of binary `flag` in `sWorkBoundary`.
-uint prefixSumBoundary32(uint lane, out uint out_total) {
-    uint my_flag = sWorkBoundary[lane];
-    GroupMemoryBarrierWithGroupSync();
-    [unroll]
-    for (uint stride = 1u; stride < 32u; stride <<= 1u) {
-        uint v = (lane >= stride) ? sWorkBoundary[lane - stride] : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        sWorkBoundary[lane] += v;
-        GroupMemoryBarrierWithGroupSync();
-    }
-    out_total = sWorkBoundary[31];
-    return sWorkBoundary[lane] - my_flag;
+    rasterizeTri24_8_fast(
+        vis64, scr_w, scr_h,
+        vt0.xy, vt1.xy, vt2.xy,
+        vt0.z, vt1.z, vt2.z,
+        two_sided, flip_winding, hlod, vis_id
+    );
 }
 
 [shader("compute")]
@@ -338,28 +200,11 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
 
             uint src_head = 0u;
             for (uint work_head = 0u; work_head < dice_tail; work_head += 32u) {
-                sWorkBoundary[lane] = 0u;
-                GroupMemoryBarrierWithGroupSync();
-
-                if (lane < dice_producers) {
-                    uint acc = sWorkAccum[lane];
-                    if (acc > work_head) {
-                        uint last_item = acc - work_head - 1u;
-                        if (last_item < 32u) {
-                            sWorkBoundary[last_item] = 1u;
-                        }
-                    }
-                }
-                GroupMemoryBarrierWithGroupSync();
-
-                uint boundary_count = 0u;
-                uint prefix = prefixSumBoundary32(lane, boundary_count);
-
-                bool active = (work_head + lane) < dice_tail;
-                uint q_idx = active ? min(src_head + prefix, dice_producers - 1u) : 0u;
-                uint src_lane = sWorkSource[q_idx];
-                uint first_item = (q_idx > 0u) ? sWorkAccum[q_idx - 1u] : 0u;
-                uint local_item = active ? (work_head + lane - first_item) : 0u;
+                uint src_lane, local_item, boundary_count;
+                bool active = beginWorkSlice32(
+                    lane, work_head, dice_tail, dice_producers, src_head,
+                    src_lane, local_item, boundary_count
+                );
 
                 uint pdata = sTaskVertData[src_lane];
                 uint v_i0 = pdata & 0xFFu;
@@ -446,30 +291,12 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
         if (split_tail > 0u) {
             uint src_head = 0u;
             for (uint work_head = 0u; work_head < split_tail; work_head += 32u) {
-                sWorkBoundary[lane] = 0u;
-                GroupMemoryBarrierWithGroupSync();
-
-                if (lane < split_producers) {
-                    uint acc = sWorkAccum[lane];
-                    if (acc > work_head) {
-                        uint last_item = acc - work_head - 1u;
-                        if (last_item < 32u) {
-                            sWorkBoundary[last_item] = 1u;
-                        }
-                    }
-                }
-                GroupMemoryBarrierWithGroupSync();
-
-                uint boundary_count = 0u;
-                uint prefix = prefixSumBoundary32(lane, boundary_count);
-
-                bool active = (work_head + lane) < split_tail;
+                uint src_lane, local_item, boundary_count;
+                bool active = beginWorkSlice32(
+                    lane, work_head, split_tail, split_producers, src_head,
+                    src_lane, local_item, boundary_count
+                );
                 if (active) {
-                    uint q_idx = min(src_head + prefix, split_producers - 1u);
-                    uint src_lane = sWorkSource[q_idx];
-                    uint first_item = (q_idx > 0u) ? sWorkAccum[q_idx - 1u] : 0u;
-                    uint local_item = work_head + lane - first_item;
-
                     uint4 parent_enc = sSplitEnc[src_lane];
                     SplitPatch sp;
                     sp.decode(parent_enc);

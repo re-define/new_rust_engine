@@ -125,11 +125,73 @@ pub(super) fn inverse_direction(dir: Vec3) -> Vec3 {
     })
 }
 
+/// Sparse weighted bone-vote container preserving true `u16` skeleton bone indices
+/// (`0..=u16::MAX`) up to `MAX_CLUSTER_BONE_INFLUENCES` distinct bones per triangle/voxel,
+/// preventing bone indices `>= MAX_CLUSTER_BONE_INFLUENCES` from folding onto slot 11.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct BoneVotes {
+    entries: [(u16, f32); MAX_CLUSTER_BONE_INFLUENCES],
+    len: u8,
+}
+
+impl BoneVotes {
+    #[inline]
+    pub(super) fn add(&mut self, bone: u16, weight: f32) {
+        if weight <= 0.0 || !weight.is_finite() {
+            return;
+        }
+        let n = self.len as usize;
+        for i in 0..n {
+            if self.entries[i].0 == bone {
+                self.entries[i].1 += weight;
+                return;
+            }
+        }
+        if n < MAX_CLUSTER_BONE_INFLUENCES {
+            self.entries[n] = (bone, weight);
+            self.len += 1;
+            return;
+        }
+        // Replace the weakest slot only when the incoming vote is stronger.
+        let mut min_i = 0usize;
+        let mut min_w = self.entries[0].1;
+        for i in 1..MAX_CLUSTER_BONE_INFLUENCES {
+            if self.entries[i].1 < min_w {
+                min_w = self.entries[i].1;
+                min_i = i;
+            }
+        }
+        if weight > min_w {
+            self.entries[min_i] = (bone, weight);
+        }
+    }
+
+    #[inline]
+    pub(super) fn scale(&mut self, factor: f32) {
+        for i in 0..self.len as usize {
+            self.entries[i].1 *= factor;
+        }
+    }
+
+    #[inline]
+    pub(super) fn merge_scaled(&mut self, other: &Self, self_scale: f32, other_scale: f32) {
+        self.scale(self_scale);
+        for &(bone, weight) in other.as_slice() {
+            self.add(bone, weight * other_scale);
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[(u16, f32)] {
+        &self.entries[..self.len as usize]
+    }
+}
+
 pub(super) struct MeshTriRecord {
     pub(super) p: [Vec3; 3],
     normals: [Vec3; 3],
     uvs: [Vec2; 3],
-    pub(super) bones: [f32; MAX_CLUSTER_BONE_INFLUENCES],
+    pub(super) bones: BoneVotes,
 }
 
 impl MeshTriRecord {
@@ -190,7 +252,7 @@ impl MeshRayGrid {
                     .map_or(raw_n, |&n| Vec3::from(n).normalize_or(raw_n))
             });
             let mut tri_uvs = [Vec2::ZERO; 3];
-            let mut bones = [0.0f32; MAX_CLUSTER_BONE_INFLUENCES];
+            let mut bones = BoneVotes::default();
             for k in 0..3 {
                 let vi = t[k] as usize;
                 if let Some(&uv) = mesh.uvs.get(vi) {
@@ -201,8 +263,7 @@ impl MeshRayGrid {
                     let jj = mesh.joints[vi];
                     let ww = mesh.weights[vi];
                     for lane in 0..4 {
-                        let b = (jj[lane] as usize).min(MAX_CLUSTER_BONE_INFLUENCES - 1);
-                        bones[b] += ww[lane] * (1.0 / 3.0);
+                        bones.add(jj[lane], ww[lane] * (1.0 / 3.0));
                     }
                 }
             }

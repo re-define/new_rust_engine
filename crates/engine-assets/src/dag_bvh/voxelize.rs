@@ -1,9 +1,9 @@
 //! SGGX multi-ray voxelization, CoverageHeap reduction, and 4×4×4 brick packing.
 
-use super::ray_grid::{MeshRayGrid, inverse_direction, tri_intersects_box};
+use super::ray_grid::{BoneVotes, MeshRayGrid, inverse_direction, tri_intersects_box};
 use super::{
-    GpuVoxelBrick, GpuVoxelCell, MAX_BRICKS_PER_VOXEL_CLUSTER, MAX_CLUSTER_BONE_INFLUENCES,
-    cluster_bounds, morton3d, rank_influences,
+    GpuVoxelBrick, GpuVoxelCell, MAX_BRICKS_PER_VOXEL_CLUSTER, cluster_bounds, morton3d,
+    rank_influences,
 };
 use crate::sggx::{Sggx, quantize_weights_u8};
 use crate::types::MeshAsset;
@@ -46,8 +46,8 @@ pub(super) struct DagVoxel {
     pub(super) ao: f32,
     pub(super) cls: f32,
     pub(super) sample: crate::appearance::Sample,
-    /// Dominant skeletal bone votes (top 12 bones for botanical foliage!).
-    pub(super) bone_votes: [f32; MAX_CLUSTER_BONE_INFLUENCES],
+    /// Dominant skeletal bone votes preserving true skeleton joint IDs.
+    pub(super) bone_votes: BoneVotes,
 }
 
 impl DagVoxel {
@@ -81,9 +81,8 @@ impl DagVoxel {
         self.sample.add(src.sample, w);
         self.ao += (src.ao - self.ao) * w;
         self.cls += (src.cls - self.cls) * w;
-        for b in 0..MAX_CLUSTER_BONE_INFLUENCES {
-            self.bone_votes[b] = self.bone_votes[b] * dst_blend + src.bone_votes[b] * ndf_src_w;
-        }
+        self.bone_votes
+            .merge_scaled(&src.bone_votes, dst_blend, ndf_src_w);
         self.coverage = (src_cov + dst_cov - src_cov * dst_cov).clamp(0.0, 1.0);
     }
 }
@@ -91,17 +90,18 @@ impl DagVoxel {
 /// Exact UE `NaniteEncodeSkinning.cpp::CalculateInfluences` for a voxel cluster (`VoxelBoneInfluences`):
 /// aggregates bone votes across all voxels in the cluster and quantizes the top 4 weights strictly to 255!
 pub(super) fn compute_voxel_cluster_bone_influences(voxels: &[DagVoxel]) -> (Vec<u32>, u32) {
-    let mut sums = [0.0f32; MAX_CLUSTER_BONE_INFLUENCES];
+    let mut sums: BTreeMap<u16, f32> = BTreeMap::new();
     for v in voxels {
-        for (sum, &vote) in sums.iter_mut().zip(&v.bone_votes) {
-            *sum += vote;
+        for &(bone, vote) in v.bone_votes.as_slice() {
+            if vote > 0.0 {
+                *sums.entry(bone).or_default() += vote;
+            }
         }
     }
     let mut pairs: Vec<(u32, f32)> = sums
-        .iter()
-        .enumerate()
-        .filter(|&(_, &w)| w > 1e-6)
-        .map(|(b, &w)| (b as u32, w))
+        .into_iter()
+        .filter(|&(_, w)| w > 1e-6)
+        .map(|(b, w)| (u32::from(b), w))
         .collect();
     if pairs.is_empty() {
         return (Vec::new(), 0);
@@ -306,7 +306,7 @@ fn voxelize_cells_sggx_ue57(
         let mut moments = crate::appearance::Sample::default();
         let mut ao_sum = 0.0f32;
         let mut cls_sum = 0.0f32;
-        let mut bone_votes = [0.0f32; MAX_CLUSTER_BONE_INFLUENCES];
+        let mut bone_votes = BoneVotes::default();
         let mut hit_count = 0u32;
         let mut ray_count = 0u32;
 
@@ -366,8 +366,8 @@ fn voxelize_cells_sggx_ue57(
                     ao_sum += uv.x.clamp(0.22, 1.);
                     cls_sum += uv.y.clamp(0., 1.);
                 }
-                for (sum, &vote) in bone_votes.iter_mut().zip(&tri.bones) {
-                    *sum += vote;
+                for &(bone, vote) in tri.bones.as_slice() {
+                    bone_votes.add(bone, vote);
                 }
             }
         }
@@ -385,7 +385,7 @@ fn voxelize_cells_sggx_ue57(
                 uv: Vec2::ZERO,
                 ao: 0.8,
                 cls: 0.5,
-                bone_votes: [0.0; MAX_CLUSTER_BONE_INFLUENCES],
+                bone_votes: BoneVotes::default(),
             });
             continue;
         }
@@ -401,9 +401,7 @@ fn voxelize_cells_sggx_ue57(
         ndf.scale(inv_rays);
         let coverage = (hit_count as f32 * inv_rays).clamp(0.0, 1.0);
         coverage_sum += f64::from(coverage);
-        for vote in &mut bone_votes {
-            *vote *= inv_hits;
-        }
+        bone_votes.scale(inv_hits);
 
         grid.insert(
             g,
@@ -651,7 +649,7 @@ pub(super) fn pack_voxels_into_clusters(
         let mut occ: u64 = 0;
         let mut lo = [3u32; 3];
         let mut hi = [0u32; 3];
-        let mut brick_bone_votes = [0.0f32; MAX_CLUSTER_BONE_INFLUENCES];
+        let mut brick_bone_votes: BTreeMap<u16, f32> = BTreeMap::new();
 
         let mut coords = coords;
         coords.sort_unstable();
@@ -671,8 +669,8 @@ pub(super) fn pack_voxels_into_clusters(
                 hi[2] = hi[2].max(lz);
                 if let Some(v) = grid.get(&g) {
                     let w = v.coverage.max(0.05);
-                    for (sum, &vote) in brick_bone_votes.iter_mut().zip(&v.bone_votes) {
-                        *sum += vote * w;
+                    for &(bone, vote) in v.bone_votes.as_slice() {
+                        *brick_bone_votes.entry(bone).or_default() += vote * w;
                     }
                 }
             }
@@ -682,10 +680,10 @@ pub(super) fn pack_voxels_into_clusters(
         }
         let mut bone_idx = 0u32;
         let mut best_vote = -1.0f32;
-        for (b, &v) in brick_bone_votes.iter().enumerate() {
+        for (b, v) in brick_bone_votes {
             if v > best_vote {
                 best_vote = v;
-                bone_idx = b as u32;
+                bone_idx = u32::from(b);
             }
         }
 

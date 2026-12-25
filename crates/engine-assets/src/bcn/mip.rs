@@ -250,13 +250,7 @@ mod tests {
         let mut m = MaterialAsset {
             albedo_tex: Some(AssetRegistry::new().insert_named(
                 "leaf",
-                TextureAsset {
-                    name: "leaf".into(),
-                    width: 1,
-                    height: 1,
-                    srgb: true,
-                    rgba8: vec![255; 4],
-                },
+                TextureAsset::new("leaf", 1, 1, true, vec![255; 4]),
             )),
             alpha_cutoff: 0.25,
             base_color: [1., 1., 1., 0.5],

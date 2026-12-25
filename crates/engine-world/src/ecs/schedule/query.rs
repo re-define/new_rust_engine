@@ -2,7 +2,7 @@
 
 use crate::ecs::{
     Component, ComponentTicks, Components,
-    archetype::{Column, values, values_mut},
+    archetype::{Column, PageContentionMask, values, values_mut},
     pages,
     sparse::{SparseSet, TypeErasedSparse},
 };
@@ -10,10 +10,7 @@ use engine_core::EntityId;
 use std::{
     any::{Any, TypeId},
     collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,7 +55,9 @@ fn write_index(writes: &[(TypeId, &mut dyn Column)], ty: TypeId) -> usize {
 pub struct PageView<'a> {
     pub(super) ids: &'a [EntityId],
     pub(super) active: Option<&'a pages::RowMask>,
-    pub(super) contention: Option<&'a AtomicU64>,
+    /// Exact row-level intersection of domain `active` + `QueryBuilder::{changed, added}` filters.
+    pub(super) filter_mask: Option<pages::RowMask>,
+    pub(super) contention: Option<&'a PageContentionMask>,
     pub(super) fragments: Option<&'a HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
     pub(super) last_run_tick: u64,
     pub(super) ticks: Vec<(TypeId, &'a [ComponentTicks])>,
@@ -87,6 +86,41 @@ impl<'a> PageView<'a> {
         self.ticks.iter().find_map(|&(k, t)| (k == ty).then_some(t))
     }
 
+    /// Iterate exact row indices matching this system's domain `active` mask AND every
+    /// `QueryBuilder::changed` / `QueryBuilder::added` filter declared on the query.
+    pub fn matching_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        let len = self.ids.len();
+        let (mask, all) = match (&self.filter_mask, self.active) {
+            (Some(m), _) => (*m, false),
+            (None, Some(a)) if !a.full(len) => (*a, false),
+            _ => (pages::RowMask::all(), true),
+        };
+        let mut word_idx = 0usize;
+        let words = len.div_ceil(64);
+        let mut bits = if words > 0 {
+            if all { u64::MAX } else { mask.word(0) }
+        } else {
+            0
+        };
+        std::iter::from_fn(move || {
+            loop {
+                if bits != 0 {
+                    let row = 64 * word_idx + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if row < len {
+                        return Some(row);
+                    }
+                    bits = 0;
+                }
+                word_idx += 1;
+                if word_idx >= words {
+                    return None;
+                }
+                bits = if all { u64::MAX } else { mask.word(word_idx) };
+            }
+        })
+    }
+
     /// Iterate row indices on this page where `T` changed since `last_run_tick()`.
     pub fn changed_indices<T: Component>(&self) -> impl Iterator<Item = usize> + 'a {
         let since = self.last_run_tick;
@@ -101,10 +135,22 @@ impl<'a> PageView<'a> {
         (0..ticks.len()).filter(move |&i| ticks[i].added > since)
     }
 
-    /// Snapshot of the page's live `AtomicU64` contention bitmask.
+    /// Snapshot of the page's live contention bitmask summary (non-zero whenever any worker is active).
     #[inline]
     pub fn contention_mask(&self) -> u64 {
-        self.contention.map_or(0, |m| m.load(Ordering::Relaxed))
+        self.contention.map_or(0, PageContentionMask::summary_u64)
+    }
+
+    /// Full 256-bit non-aliasing contention bitset snapshot for slots `0..256`.
+    #[inline]
+    pub fn contention_words(&self) -> [u64; 4] {
+        self.contention.map_or([0; 4], PageContentionMask::words)
+    }
+
+    /// Exact number of concurrent systems currently accessing this archetype page.
+    #[inline]
+    pub fn active_system_count(&self) -> u32 {
+        self.contention.map_or(0, PageContentionMask::active_count)
     }
 
     /// Read a per-page `ChunkFragment` attached to this archetype page.

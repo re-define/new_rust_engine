@@ -52,13 +52,7 @@ fn disk_tiles_keep_root_fallback_and_discard_an_uninstalled_generation() -> Resu
         assets
             .insert_named(
                 name,
-                TextureAsset {
-                    name: name.into(),
-                    width: 512,
-                    height: 128,
-                    srgb: false,
-                    rgba8: vec![v; 512 * 128 * 4],
-                },
+                TextureAsset::new(name, 512, 128, false, vec![v; 512 * 128 * 4]),
             )
             .id
     };

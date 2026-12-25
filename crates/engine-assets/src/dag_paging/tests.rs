@@ -26,8 +26,11 @@ fn generated_vertices_keep_their_skin_and_attributes_in_every_page() {
     let paged = pack_dag_into_pages(&mesh, &dag);
     assert!(paged.has_skin_stream);
     let mut generated = 0;
+    let mut raw_vert_sum = 0usize;
+    let mut dedup_vert_sum = 0usize;
     for (fixup, bytes) in &paged.pages {
         let h = item::<GpuGeomPageHeader>(bytes, 0, 0);
+        let mut max_vert_end = 0usize;
         for part in &fixup.part_fixups {
             let group = dag.groups[part.group_idx as usize];
             for i in 0..part.cluster_count {
@@ -38,25 +41,40 @@ fn generated_vertices_keep_their_skin_and_attributes_in_every_page() {
                     (part.first_local_cluster + i) as usize,
                 );
                 assert_eq!(source.vertex_count, local.vertex_count);
-                for j in 0..source.vertex_count {
-                    let gi = dag.meshlet_vertices[(source.vertex_offset + j) as usize] as usize;
-                    let dst = (local.vertex_offset + j) as usize;
-                    let vertex = item::<GpuVertex>(bytes, h.vertices_off, dst);
-                    let skin = item::<GpuSkinVertex>(bytes, h.skin_verts_off, dst);
-                    let expected = if gi < n {
-                        mesh.packed_vertex(gi)
-                    } else {
-                        generated += 1;
-                        dag.generated_vertices[gi - n]
-                    };
-                    assert_eq!(bytemuck::bytes_of(vertex), bytemuck::bytes_of(&expected));
-                    let expected_skin = pack_skin_vertex(mesh.joints[0], mesh.weights[0]);
-                    assert_eq!(bytemuck::bytes_of(skin), bytemuck::bytes_of(&expected_skin));
+                assert_eq!(source.triangle_count, local.triangle_count);
+                raw_vert_sum += local.vertex_count as usize;
+                max_vert_end = max_vert_end.max((local.vertex_offset + local.vertex_count) as usize);
+                // Verify every triangle's 3 remapped corners match the source meshlet bit-for-bit!
+                for t in 0..source.triangle_count {
+                    let src_tri = dag.meshlet_triangles[(source.triangle_offset + t) as usize];
+                    let dst_tri = *item::<u32>(bytes, h.triangles_off, (local.triangle_offset + t) as usize);
+                    for shift in [0u32, 8, 16] {
+                        let s_local = ((src_tri >> shift) & 0xFF) as u32;
+                        let d_local = ((dst_tri >> shift) & 0xFF) as u32;
+                        let gi = dag.meshlet_vertices[(source.vertex_offset + s_local) as usize] as usize;
+                        let dst = (local.vertex_offset + d_local) as usize;
+                        let vertex = item::<GpuVertex>(bytes, h.vertices_off, dst);
+                        let skin = item::<GpuSkinVertex>(bytes, h.skin_verts_off, dst);
+                        let expected = if gi < n {
+                            mesh.packed_vertex(gi)
+                        } else {
+                            generated += 1;
+                            dag.generated_vertices[gi - n]
+                        };
+                        assert_eq!(bytemuck::bytes_of(vertex), bytemuck::bytes_of(&expected));
+                        let expected_skin = pack_skin_vertex(mesh.joints[0], mesh.weights[0]);
+                        assert_eq!(bytemuck::bytes_of(skin), bytemuck::bytes_of(&expected_skin));
+                    }
                 }
             }
         }
+        dedup_vert_sum += max_vert_end;
     }
     assert!(generated > 0);
+    assert!(
+        dedup_vert_sum < raw_vert_sum,
+        "expected cross-meshlet boundary vertex dedup to shrink page vertices ({dedup_vert_sum} < {raw_vert_sum})"
+    );
 }
 
 /// Helper: simulate CPU `FFixupChunk` install/uninstall and formally verify that EVERY single

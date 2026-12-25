@@ -34,6 +34,8 @@ pub(super) struct Packed {
     pub data: Box<dyn Column>,
     pub ticks: Vec<ComponentTicks>,
     pub last: u64,
+    /// High-water tick at which any row on this page was added (`ComponentTicks::added`).
+    pub last_added: u64,
     // Row mask is a fast path for recent readers. Older readers fall back to stamps.
     dirty: RowMask,
     since: u64,
@@ -44,6 +46,7 @@ impl Packed {
             data,
             ticks: Vec::with_capacity(capacity),
             last: 0,
+            last_added: 0,
             since: 0,
             dirty: RowMask::default(),
         }
@@ -92,6 +95,7 @@ impl Packed {
                 added: tick,
                 changed: tick,
             });
+            self.last_added = self.last_added.max(tick);
         } else {
             v[row] = value;
             self.ticks[row].changed = tick;
@@ -145,6 +149,71 @@ impl Columns {
     }
 }
 
+/// Multi-word lock-free contention tracker supporting up to 256 non-aliasing system slot bits
+/// plus an exact atomic active-worker counter for regions exceeding 256 systems.
+#[derive(Default)]
+pub(super) struct PageContentionMask {
+    words: [std::sync::atomic::AtomicU64; 4],
+    active: std::sync::atomic::AtomicU32,
+}
+
+impl PageContentionMask {
+    #[inline]
+    pub fn enter(&self, slot: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.active.fetch_add(1, Relaxed);
+        if slot < 256 {
+            self.words[slot >> 6].fetch_or(1u64 << (slot & 63), Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn leave(&self, slot: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if slot < 256 {
+            self.words[slot >> 6].fetch_and(!(1u64 << (slot & 63)), Relaxed);
+        }
+        self.active.fetch_sub(1, Relaxed);
+    }
+
+    #[inline]
+    pub fn reset(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for w in &self.words {
+            w.store(0, Relaxed);
+        }
+        self.active.store(0, Relaxed);
+    }
+
+    #[inline]
+    pub fn words(&self) -> [u64; 4] {
+        use std::sync::atomic::Ordering::Relaxed;
+        [
+            self.words[0].load(Relaxed),
+            self.words[1].load(Relaxed),
+            self.words[2].load(Relaxed),
+            self.words[3].load(Relaxed),
+        ]
+    }
+
+    #[inline]
+    pub fn active_count(&self) -> u32 {
+        self.active.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Collapsed non-zero summary mask for diagnostics (non-zero whenever any worker is active).
+    #[inline]
+    pub fn summary_u64(&self) -> u64 {
+        let [w0, w1, w2, w3] = self.words();
+        let combined = w0 | w1 | w2 | w3;
+        if combined != 0 {
+            combined
+        } else {
+            u64::from(self.active_count() != 0)
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Table {
     pub owner: Option<IVec3>,
@@ -153,8 +222,8 @@ pub(super) struct Table {
     pub cols: Columns,
     /// Per-page shared metadata fragments (UE 5.10 Mass `FMassChunkFragment` analogue).
     pub fragments: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
-    /// Per-page atomic contention bitmask tracking concurrent multi-system wave accesses.
-    pub contention_mask: std::sync::atomic::AtomicU64,
+    /// Per-page multi-word atomic contention tracker for concurrent wave-free DAG accesses.
+    pub contention_mask: PageContentionMask,
 }
 impl Table {
     pub fn get<T: Component>(&self) -> Option<&Vec<T>> {
@@ -313,6 +382,7 @@ impl Components {
                         col.data.transfer(row, &mut *dst.data);
                         let ticks = col.remove(row);
                         dst.mark(new, ticks.changed);
+                        dst.last_added = dst.last_added.max(ticks.added);
                         dst.ticks.push(ticks);
                     }
                 }

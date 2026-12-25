@@ -262,6 +262,7 @@ pub(crate) struct ProgramState {
     layers: Option<Box<dynamic::State>>,
     inputs: GraphInputs,
     changes: Vec<StateChange>,
+    effects_scratch: machine::GraphEffects,
 }
 
 impl UafInstance {

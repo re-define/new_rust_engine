@@ -8,7 +8,8 @@ use crate::{
 use anyhow::Result;
 use engine_jobs::WorkerPool;
 use engine_rhi::{
-    BufferUsage, CommandBufferHandle, Extent2D, Format, PipelineHandle, RayTracingBackend,
+    BufferHandle, BufferUsage, CommandBufferHandle, Extent2D, Format, PipelineHandle,
+    RayTracingBackend, RenderEncoder,
 };
 use engine_rhi_vulkan::{SecondaryRecorder, WorkerCommandPools};
 use std::any::TypeId;
@@ -430,7 +431,7 @@ impl<'a> RenderContext<'a> {
         worker: usize,
         depth_format: Format,
         extent: Extent2D,
-    ) -> Result<SecondaryRecorder<'_>> {
+    ) -> Result<SecondaryRenderEncoder<'_>> {
         self.begin_color_secondary(worker, &[], depth_format, extent)
     }
 
@@ -440,7 +441,7 @@ impl<'a> RenderContext<'a> {
         color_formats: &[Format],
         depth_format: Format,
         extent: Extent2D,
-    ) -> Result<SecondaryRecorder<'_>> {
+    ) -> Result<SecondaryRenderEncoder<'_>> {
         let cmd = self.cmd_pools.acquire_secondary(worker, self.frame_slot)?;
         SecondaryRecorder::begin_dynamic_rendering(
             &self.gpu_scene.device,
@@ -450,6 +451,7 @@ impl<'a> RenderContext<'a> {
             depth_format,
             extent,
         )
+        .map(SecondaryRenderEncoder)
     }
 
     /// Preserve draw order across workers. A failed chunk invalidates the entire pass.
@@ -459,7 +461,7 @@ impl<'a> RenderContext<'a> {
         format: Format,
         extent: Extent2D,
         pipeline: PipelineHandle,
-        draw: impl Fn(&SecondaryRecorder<'_>, &DrawBatch) + Sync,
+        draw: impl Fn(&SecondaryRenderEncoder<'_>, &DrawBatch) + Sync,
     ) -> Result<Vec<CommandBufferHandle>> {
         self.record_depth_batches_with_pipeline(batches, format, extent, |_| pipeline, draw)
     }
@@ -472,7 +474,7 @@ impl<'a> RenderContext<'a> {
         format: Format,
         extent: Extent2D,
         pipeline_for: impl Fn(&DrawBatch) -> PipelineHandle + Sync,
-        draw: impl Fn(&SecondaryRecorder<'_>, &DrawBatch) + Sync,
+        draw: impl Fn(&SecondaryRenderEncoder<'_>, &DrawBatch) + Sync,
     ) -> Result<Vec<CommandBufferHandle>> {
         self.workers.try_map_chunks_with_priority(
             engine_jobs::JobPriority::High,
@@ -491,6 +493,125 @@ impl<'a> RenderContext<'a> {
                 rec.finish()
             },
         )
+    }
+}
+
+/// Opaque secondary graphics command encoder returned by [`RenderContext::begin_secondary`]
+/// and [`RenderContext::begin_color_secondary`]. Exposes only backend-agnostic
+/// [`engine_rhi::RenderEncoder`] methods so `render-*` crates never observe Vulkan recorders.
+pub struct SecondaryRenderEncoder<'a>(SecondaryRecorder<'a>);
+
+impl SecondaryRenderEncoder<'_> {
+    #[inline]
+    pub fn finish(self) -> Result<CommandBufferHandle> {
+        self.0.finish()
+    }
+}
+
+impl engine_rhi::RenderEncoder for SecondaryRenderEncoder<'_> {
+    #[inline]
+    fn bind_graphics_pipeline(&self, pipeline: PipelineHandle) {
+        self.0.bind_graphics_pipeline(pipeline);
+    }
+    #[inline]
+    fn push_constants_bytes(&self, bytes: &[u8]) {
+        self.0.push_constants_bytes(bytes);
+    }
+    #[inline]
+    fn bind_index_buffer(
+        &self,
+        buffer: BufferHandle,
+        offset: u64,
+        index_type: engine_rhi::IndexType,
+    ) {
+        self.0.bind_index_buffer(buffer, offset, index_type);
+    }
+    #[inline]
+    fn draw(
+        &self,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) {
+        self.0
+            .draw(vertex_count, instance_count, first_vertex, first_instance);
+    }
+    #[inline]
+    fn draw_indirect(
+        &self,
+        buffer: BufferHandle,
+        offset: engine_rhi::DeviceSize,
+        draw_count: u32,
+        stride: u32,
+    ) {
+        self.0.draw_indirect(buffer, offset, draw_count, stride);
+    }
+    #[inline]
+    fn draw_indexed(
+        &self,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) {
+        self.0.draw_indexed(
+            index_count,
+            instance_count,
+            first_index,
+            vertex_offset,
+            first_instance,
+        );
+    }
+    #[inline]
+    fn draw_indexed_indirect(
+        &self,
+        buffer: BufferHandle,
+        offset: engine_rhi::DeviceSize,
+        draw_count: u32,
+        stride: u32,
+    ) {
+        self.0
+            .draw_indexed_indirect(buffer, offset, draw_count, stride);
+    }
+    #[inline]
+    fn draw_indexed_indirect_count(
+        &self,
+        buffer: BufferHandle,
+        offset: engine_rhi::DeviceSize,
+        count_buffer: BufferHandle,
+        count_offset: engine_rhi::DeviceSize,
+        max_draw_count: u32,
+        stride: u32,
+    ) {
+        self.0.draw_indexed_indirect_count(
+            buffer,
+            offset,
+            count_buffer,
+            count_offset,
+            max_draw_count,
+            stride,
+        );
+    }
+    #[inline]
+    fn supports_draw_indirect_count(&self) -> bool {
+        self.0.supports_draw_indirect_count()
+    }
+    #[inline]
+    fn draw_mesh_tasks_indirect(
+        &self,
+        buffer: BufferHandle,
+        offset: engine_rhi::DeviceSize,
+        draw_count: u32,
+        stride: u32,
+    ) {
+        self.0
+            .draw_mesh_tasks_indirect(buffer, offset, draw_count, stride);
+    }
+    #[inline]
+    fn supports_mesh_tasks(&self) -> bool {
+        self.0.supports_mesh_tasks()
     }
 }
 

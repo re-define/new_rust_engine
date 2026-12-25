@@ -1,36 +1,7 @@
 // One authored surface for raster gradients and secondary ray cones. The
 // compiler specializes shading for raster bins; traced hits select at run time.
 #include "surface.slang"
-float hash21(int2 p) {
-    uint2 q = uint2(p) * uint2(1597334677u, 3812015801u);
-    uint n = (q.x ^ q.y) * 1597334677u;
-    n = (n ^ (n >> 16u)) * 0x45d9f3bu;
-    n ^= (n >> 16u);
-    return float(n & 0x00FFFFFFu) * (1.0 / 16777216.0);
-}
-
-float vnoise2(float2 p) {
-    float2 fl = floor(p);
-    int2 i = int2(fl);
-    float2 f = saturate(p - fl);
-    f = f * f * (3.0 - 2.0 * f);
-    float a = hash21(i);
-    float b = hash21(i + int2(1, 0));
-    float c = hash21(i + int2(0, 1));
-    float d = hash21(i + int2(1, 1));
-    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
-}
-
-float fbm2(float2 p) {
-    float v = 0.0;
-    float a = 0.5;
-    for (int k = 0; k < 4; ++k) {
-        v += a * vnoise2(p);
-        p = p * 2.03 + float2(17.1, 31.7);
-        a *= 0.5;
-    }
-    return v;
-}
+#include "noise.slang"
 
 float3 perturbNormalAnalytic(float3 N, float3 dp1, float3 dp2, float2 duv1, float2 duv2, float3 mapN) {
     float3 dp2perp = cross(dp2, N);
@@ -116,10 +87,10 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
     } else if(triplanar) {
         float macro_n = PROBE_FAST
             ? vnoise2(abs_wp.xz * 0.0042 + float2(3.1, 7.4))
-            : fbm2(abs_wp.xz * 0.0042 + float2(3.1, 7.4));
+            : fbm2i(abs_wp.xz * 0.0042 + float2(3.1, 7.4));
         float detail_n = PROBE_FAST
             ? vnoise2(abs_wp.xz * 0.028 + float2(abs_wp.y * 0.015, 0.0))
-            : fbm2(abs_wp.xz * 0.028 + float2(abs_wp.y * 0.015, 0.0));
+            : fbm2i(abs_wp.xz * 0.028 + float2(abs_wp.y * 0.015, 0.0));
         float strata_n = sin(abs_wp.y * 0.085 + macro_n * 5.2) * 0.5 + 0.5;
 
         float coat_cov = saturate(ws.coat_altitude.z * mat.emissive_and_coat.w);
@@ -192,7 +163,7 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
             float var_str = saturate(mat.custom_vec1.w);
             float patch_n = PROBE_FAST
                 ? vnoise2(abs_wp.xz * 0.055 + float2(4.2, 1.9))
-                : fbm2(abs_wp.xz * 0.055 + float2(4.2, 1.9));
+                : fbm2i(abs_wp.xz * 0.055 + float2(4.2, 1.9));
             float patch_w = smoothstep(0.24, 0.76, patch_n) * var_str;
             float3 base_patch = lerp(primary_c, secondary_c, patch_w);
             bool sampled_rvt_grass = false;

@@ -1,7 +1,10 @@
-//! UE6 Niagara GPU Compute Simulator & Hardware HDR Rasterizer (`RenderSystem`).
+//! UE6 Niagara GPU Compute Particle Simulator & Hardware HDR Sprite/Ribbon Rasterizer.
 //!
-//! Zero-overhead when unused: buffers and passes are lazily created & executed only once
-//! a scene actually emits Niagara VFX bursts or ribbons via `engine_vfx::VfxWorld`.
+//! - 64-byte cache-line-aligned `GpuVfxParticle` (`4.0 MiB` for 65,536 particles) indexing
+//!   a persistent 1024-slot GPU emitter constant table (`256 KiB`).
+//! - Ping-Pong alive particle lists + GPU indirect compute dispatch (`NiagaraSimulate`
+//!   dispatches `ceil(alive_in / 64)` workgroups instead of scanning all 65,536 slots).
+//! - 256-bucket back-to-front logarithmic depth sort for flicker-free `AlphaBlend` smoke/dust.
 
 use crate::pipelines::EffectsPipelines;
 use anyhow::Result;
@@ -17,8 +20,8 @@ use engine_rhi::{
 };
 use engine_vfx::{
     GPU_VFX_MAX_EMITTERS, GPU_VFX_MAX_PARTICLES, GPU_VFX_MAX_RIBBON_QUADS,
-    GPU_VFX_MAX_SPAWN_BATCHES, GpuVfxEmitterDesc, GpuVfxParticle, GpuVfxRibbonQuad,
-    GpuVfxSpawnBatch,
+    GPU_VFX_MAX_SPAWN_BATCHES, GPU_VFX_PERSISTENT_EMITTERS, GpuVfxEmitterDesc, GpuVfxParticle,
+    GpuVfxRibbonQuad, GpuVfxSpawnBatch,
 };
 use glam::DVec3;
 use std::sync::{
@@ -31,8 +34,11 @@ use std::sync::{
 struct NiagaraSimPush {
     particles_bda: u64,
     state_bda: u64,
-    emitters_bda: u64,
+    emitter_table_bda: u64,
+    frame_emitters_bda: u64,
     spawns_bda: u64,
+    alive_in_bda: u64,
+    alive_out_bda: u64,
     alive_alpha_bda: u64,
     alive_add_bda: u64,
     alive_alpha_unsorted_bda: u64,
@@ -44,7 +50,7 @@ struct NiagaraSimPush {
     emitter_count: u32,
     pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<NiagaraSimPush>() == 96);
+const _: () = assert!(std::mem::size_of::<NiagaraSimPush>() == 120);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -52,6 +58,7 @@ struct NiagaraRenderPush {
     camera_bda: u64,
     vis64_bda: u64,
     particles_bda: u64,
+    emitter_table_bda: u64,
     alive_indices_bda: u64,
     ribbons_bda: u64,
     time_s: f32,
@@ -59,7 +66,7 @@ struct NiagaraRenderPush {
     pad0: u32,
     pad1: u32,
 }
-const _: () = assert!(std::mem::size_of::<NiagaraRenderPush>() == 56);
+const _: () = assert!(std::mem::size_of::<NiagaraRenderPush>() == 64);
 
 struct NiagaraUploads {
     emitters_buf: [GpuBuffer; 2],
@@ -67,27 +74,27 @@ struct NiagaraUploads {
     ribbons_buf: [GpuBuffer; 2],
 }
 
+/// Persistent GPU particle pool & double-buffered upload ring stored inside `FeatureStorage`.
 struct NiagaraGpuState {
     particles_buf: GpuBuffer,
+    emitter_table_buf: GpuBuffer,
     state_buf: GpuBuffer,
+    alive_ping_pong: [GpuBuffer; 2],
     alive_alpha_buf: GpuBuffer,
     alive_alpha_unsorted_buf: GpuBuffer,
     alpha_buckets_buf: GpuBuffer,
     alive_add_buf: GpuBuffer,
     uploads: Mutex<NiagaraUploads>,
     initialized: AtomicBool,
-    /// Remaining frames to keep simulating lingering particles after the last non-empty packet.
-    linger_frames: AtomicU32,
+    ping_parity: AtomicU32,
     prev_cam_pos: Mutex<Option<DVec3>>,
 }
 
 impl NiagaraGpuState {
     fn get_or_init(env: &RenderContext) -> Result<Arc<Self>> {
         env.gpu_scene.features.get_or_init(|| {
-            let dev = Arc::clone(&env.gpu_scene.device);
             let gpu_buf = |name: &str, size: u64, usage: BufferUsage| {
-                GpuBuffer::new(
-                    Arc::clone(&dev),
+                env.gpu_scene.create_buffer(
                     MemoryClass::Compute,
                     name,
                     size,
@@ -96,16 +103,14 @@ impl NiagaraGpuState {
                 )
             };
             let upload_pair = |base: &str, size: u64| -> Result<[GpuBuffer; 2]> {
-                let b0 = GpuBuffer::new(
-                    Arc::clone(&dev),
+                let b0 = env.gpu_scene.create_buffer(
                     MemoryClass::Upload,
                     &format!("{base}_0"),
                     size,
                     BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
                     MemoryLocation::CpuToGpu,
                 )?;
-                let b1 = GpuBuffer::new(
-                    Arc::clone(&dev),
+                let b1 = env.gpu_scene.create_buffer(
                     MemoryClass::Upload,
                     &format!("{base}_1"),
                     size,
@@ -117,6 +122,8 @@ impl NiagaraGpuState {
 
             let particles_bytes =
                 u64::from(GPU_VFX_MAX_PARTICLES) * std::mem::size_of::<GpuVfxParticle>() as u64;
+            let emitter_table_bytes = u64::from(GPU_VFX_PERSISTENT_EMITTERS)
+                * std::mem::size_of::<GpuVfxEmitterDesc>() as u64;
             let index_bytes = u64::from(GPU_VFX_MAX_PARTICLES) * 4;
             let emitters_bytes =
                 u64::from(GPU_VFX_MAX_EMITTERS) * std::mem::size_of::<GpuVfxEmitterDesc>() as u64;
@@ -127,17 +134,34 @@ impl NiagaraGpuState {
 
             Ok(Self {
                 particles_buf: gpu_buf(
-                    "NiagaraParticles",
+                    "NiagaraParticles64B",
                     particles_bytes,
+                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
+                )?,
+                emitter_table_buf: gpu_buf(
+                    "NiagaraEmitterTable",
+                    emitter_table_bytes,
                     BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
                 )?,
                 state_buf: gpu_buf(
                     "NiagaraStateHeader",
-                    64,
+                    128,
                     BufferUsage::STORAGE_BUFFER
                         | BufferUsage::INDIRECT_BUFFER
                         | BufferUsage::SHADER_DEVICE_ADDRESS,
                 )?,
+                alive_ping_pong: [
+                    gpu_buf(
+                        "NiagaraAlivePing",
+                        index_bytes,
+                        BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
+                    )?,
+                    gpu_buf(
+                        "NiagaraAlivePong",
+                        index_bytes,
+                        BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
+                    )?,
+                ],
                 alive_alpha_buf: gpu_buf(
                     "NiagaraAliveAlpha",
                     index_bytes,
@@ -164,7 +188,7 @@ impl NiagaraGpuState {
                     ribbons_buf: upload_pair("NiagaraRibbons", ribbons_bytes)?,
                 }),
                 initialized: AtomicBool::new(false),
-                linger_frames: AtomicU32::new(0),
+                ping_parity: AtomicU32::new(0),
                 prev_cam_pos: Mutex::new(None),
             })
         })
@@ -187,14 +211,7 @@ pub(crate) enum NiagaraStage {
 
 impl RenderSystem for NiagaraStage {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        if !env.snapshot.scene.vfx.is_empty() {
-            return true;
-        }
-        // Keep running while previously spawned particles are still alive & bouncing.
-        env.gpu_scene
-            .features
-            .get::<NiagaraGpuState>()
-            .is_some_and(|st| st.linger_frames.load(Ordering::Relaxed) > 0)
+        !env.snapshot.scene.vfx.is_empty()
     }
 
     fn record(
@@ -210,16 +227,6 @@ impl RenderSystem for NiagaraStage {
 
         match *self {
             Self::Simulate => {
-                if !vfx.is_empty() {
-                    // Keep simulating for 180 frames (~3s) after last burst so sparks finish falling.
-                    state.linger_frames.store(180, Ordering::Relaxed);
-                } else {
-                    let prev = state.linger_frames.load(Ordering::Relaxed);
-                    if prev > 0 {
-                        state.linger_frames.store(prev - 1, Ordering::Relaxed);
-                    }
-                }
-
                 let emitter_count = vfx.emitters.len().min(GPU_VFX_MAX_EMITTERS as usize);
                 let spawn_count = vfx.spawns.len().min(GPU_VFX_MAX_SPAWN_BATCHES as usize);
                 let ribbon_count = vfx
@@ -227,7 +234,14 @@ impl RenderSystem for NiagaraStage {
                     .len()
                     .min(GPU_VFX_MAX_RIBBON_QUADS as usize);
 
-                let (emitters_handle, emitters_bda, spawns_handle, spawns_bda, ribbons_handle, ribbons_bda) = {
+                let (
+                    emitters_handle,
+                    emitters_bda,
+                    spawns_handle,
+                    spawns_bda,
+                    ribbons_handle,
+                    ribbons_bda,
+                ) = {
                     let mut uploads = state.uploads.lock().unwrap();
                     if emitter_count > 0 {
                         uploads.emitters_buf[slot].write_mapped(
@@ -271,8 +285,16 @@ impl RenderSystem for NiagaraStage {
                     shift
                 };
 
+                let in_idx = (state.ping_parity.fetch_xor(1, Ordering::AcqRel) & 1) as usize;
+                let out_idx = in_idx ^ 1;
+                let alive_in_buf = &state.alive_ping_pong[in_idx];
+                let alive_out_buf = &state.alive_ping_pong[out_idx];
+
                 let p_id = rdg.track_buffer(state.particles_buf.handle);
+                let et_id = rdg.track_buffer(state.emitter_table_buf.handle);
                 let s_id = rdg.track_buffer(state.state_buf.handle);
+                let ain_id = rdg.track_buffer(alive_in_buf.handle);
+                let aout_id = rdg.track_buffer(alive_out_buf.handle);
                 let a_id = rdg.track_buffer(state.alive_alpha_buf.handle);
                 let au_id = rdg.track_buffer(state.alive_alpha_unsorted_buf.handle);
                 let b_id = rdg.track_buffer(state.alpha_buckets_buf.handle);
@@ -283,8 +305,11 @@ impl RenderSystem for NiagaraStage {
                 let pc = NiagaraSimPush {
                     particles_bda: state.particles_buf.device_address,
                     state_bda: state.state_buf.device_address,
-                    emitters_bda,
+                    emitter_table_bda: state.emitter_table_buf.device_address,
+                    frame_emitters_bda: emitters_bda,
                     spawns_bda,
+                    alive_in_bda: alive_in_buf.device_address,
+                    alive_out_bda: alive_out_buf.device_address,
                     alive_alpha_bda: state.alive_alpha_buf.device_address,
                     alive_add_bda: state.alive_add_buf.device_address,
                     alive_alpha_unsorted_bda: state.alive_alpha_unsorted_buf.device_address,
@@ -304,6 +329,7 @@ impl RenderSystem for NiagaraStage {
                         vec![],
                         vec![
                             (p_id, RdgBufferUsage::ComputeStorageWrite),
+                            (et_id, RdgBufferUsage::ComputeStorageWrite),
                             (s_id, RdgBufferUsage::ComputeStorageWrite),
                         ],
                         GpuCommand::compute(
@@ -320,22 +346,25 @@ impl RenderSystem for NiagaraStage {
                     RdgQueue::AsyncCompute,
                     vec![],
                     vec![
+                        (em_id, RdgBufferUsage::ComputeStorageRead),
+                        (et_id, RdgBufferUsage::ComputeStorageReadWrite),
                         (s_id, RdgBufferUsage::ComputeStorageReadWrite),
                         (b_id, RdgBufferUsage::ComputeStorageWrite),
                     ],
-                    GpuCommand::compute(pipes.niagara_clear_indirect, &pc, [4, 1, 1]),
+                    GpuCommand::compute(pipes.niagara_clear_indirect, &pc, [1, 1, 1]),
                     false,
                 );
 
-                if spawn_count > 0 && emitter_count > 0 {
+                if spawn_count > 0 {
                     rdg.add_system(
                         "NiagaraSpawn",
                         RdgQueue::AsyncCompute,
                         vec![],
                         vec![
-                            (em_id, RdgBufferUsage::ComputeStorageRead),
+                            (et_id, RdgBufferUsage::ComputeStorageRead),
                             (sp_id, RdgBufferUsage::ComputeStorageRead),
                             (p_id, RdgBufferUsage::ComputeStorageReadWrite),
+                            (ain_id, RdgBufferUsage::ComputeStorageReadWrite),
                             (s_id, RdgBufferUsage::ComputeStorageReadWrite),
                         ],
                         GpuCommand::compute(pipes.niagara_spawn, &pc, [spawn_count as u32, 1, 1]),
@@ -344,22 +373,33 @@ impl RenderSystem for NiagaraStage {
                 }
 
                 rdg.add_system(
+                    "NiagaraFinalizeSimArgs",
+                    RdgQueue::AsyncCompute,
+                    vec![],
+                    vec![(s_id, RdgBufferUsage::ComputeStorageReadWrite)],
+                    GpuCommand::compute(pipes.niagara_finalize_sim_args, &pc, [1, 1, 1]),
+                    false,
+                );
+
+                rdg.add_system(
                     "NiagaraSimulate",
                     RdgQueue::AsyncCompute,
                     vec![],
                     vec![
-                        (em_id, RdgBufferUsage::ComputeStorageRead),
+                        (et_id, RdgBufferUsage::ComputeStorageRead),
+                        (ain_id, RdgBufferUsage::ComputeStorageRead),
+                        (aout_id, RdgBufferUsage::ComputeStorageWrite),
                         (p_id, RdgBufferUsage::ComputeStorageReadWrite),
                         (s_id, RdgBufferUsage::ComputeStorageReadWrite),
                         (b_id, RdgBufferUsage::ComputeStorageReadWrite),
                         (au_id, RdgBufferUsage::ComputeStorageWrite),
                         (add_id, RdgBufferUsage::ComputeStorageWrite),
                     ],
-                    GpuCommand::compute(
-                        pipes.niagara_simulate,
-                        &pc,
-                        [GPU_VFX_MAX_PARTICLES.div_ceil(64), 1, 1],
-                    ),
+                    DispatchSize::Indirect {
+                        args_buffer: s_id,
+                        args_offset: 64,
+                    }
+                    .command(pipes.niagara_simulate, &pc, false),
                     false,
                 );
 
@@ -425,6 +465,7 @@ impl RenderSystem for NiagaraStage {
                     camera_bda: cam_bda,
                     vis64_bda,
                     particles_bda: state.particles_buf.device_address,
+                    emitter_table_bda: state.emitter_table_buf.device_address,
                     alive_indices_bda: state.alive_alpha_buf.device_address,
                     ribbons_bda: info.ribbons_bda,
                     time_s: info.time_s,
@@ -476,6 +517,10 @@ impl RenderSystem for NiagaraStage {
                     ),
                     (
                         rdg.track_buffer(state.particles_buf.handle),
+                        RdgBufferUsage::GraphicsStorageRead,
+                    ),
+                    (
+                        rdg.track_buffer(state.emitter_table_buf.handle),
                         RdgBufferUsage::GraphicsStorageRead,
                     ),
                     (

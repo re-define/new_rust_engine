@@ -181,10 +181,13 @@ impl StreamPlan {
     }
 
     /// Quantized state hash matching UE `UWorldPartitionStreamingPolicy::ComputeUpdateStreamingHash`.
+    /// Accepts base and transient streaming sources as separate slices to avoid per-frame allocations
+    /// before the `can_skip` fast path.
     pub(crate) fn quantized_hash(
         &self,
         extra: &[DVec3],
-        weighted: &[StreamingSource],
+        weighted_base: &[StreamingSource],
+        weighted_transient: &[StreamingSource],
         epoch: u64,
     ) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -213,7 +216,7 @@ impl StreamPlan {
         for &p in extra {
             qpos(p).hash(&mut h);
         }
-        weighted.len().hash(&mut h);
+        (weighted_base.len() + weighted_transient.len()).hash(&mut h);
         let rot_deg = f64::from(self.cfg.rotation_quantization_deg);
         let qdir = |dir: DVec3| -> (u8, i32, i32) {
             let unit = dir.normalize_or_zero();
@@ -235,7 +238,7 @@ impl StreamPlan {
                 (pitch / rot_deg).floor() as i32,
             )
         };
-        for &s in weighted {
+        for &s in weighted_base.iter().chain(weighted_transient.iter()) {
             qpos(s.position).hash(&mut h);
             qdir(s.forward).hash(&mut h);
             s.sector_half_angle_rad.to_bits().hash(&mut h);
@@ -766,12 +769,12 @@ mod tests {
             lens(DVec3::X),
         );
         assert_eq!(
-            p0.quantized_hash(&[], &[], 1),
-            p1.quantized_hash(&[], &[], 1)
+            p0.quantized_hash(&[], &[], &[], 1),
+            p1.quantized_hash(&[], &[], &[], 1)
         );
         assert_ne!(
-            p0.quantized_hash(&[], &[], 1),
-            p2.quantized_hash(&[], &[], 1)
+            p0.quantized_hash(&[], &[], &[], 1),
+            p2.quantized_hash(&[], &[], &[], 1)
         );
 
         let sector_east = StreamingSource {
@@ -791,14 +794,19 @@ mod tests {
             ..sector_east
         };
         assert_ne!(
-            p0.quantized_hash(&[], &[sector_east], 1),
-            p0.quantized_hash(&[], &[sector_north], 1),
+            p0.quantized_hash(&[], &[sector_east], &[], 1),
+            p0.quantized_hash(&[], &[sector_north], &[], 1),
             "rotating a sector streaming source in place must invalidate quantized_hash"
         );
         assert_ne!(
-            p0.quantized_hash(&[], &[sector_east], 1),
-            p0.quantized_hash(&[], &[sector_wide], 1),
+            p0.quantized_hash(&[], &[sector_east], &[], 1),
+            p0.quantized_hash(&[], &[sector_wide], &[], 1),
             "changing sector_half_angle_rad must invalidate quantized_hash"
+        );
+        // Base + transient split must hash identically to a single concatenated slice.
+        assert_eq!(
+            p0.quantized_hash(&[], &[sector_east], &[sector_north], 1),
+            p0.quantized_hash(&[], &[sector_east, sector_north], &[], 1),
         );
     }
 }

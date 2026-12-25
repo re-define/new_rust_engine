@@ -200,9 +200,8 @@ impl EvaluationGraph {
             .iter()
             .position(|a| a.name.as_ref() == action)
             .with_context(|| format!("unknown action '{action}' on '{stack}'"))?;
-        let mut child = Box::new(UafInstance::new(
+        let mut child = Box::new(UafInstance::new_layer(
             actor.entity,
-            actor.current_pose.rotations.len(),
             actor.phase_offset,
             actor.upper_body_overlay,
         ));

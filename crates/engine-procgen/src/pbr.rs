@@ -61,26 +61,8 @@ pub(crate) fn synthesize_heightmap_pbr(
 
     let dim = size as u32;
     (
-        TextureAsset {
-            name: format!("{prefix}_alb"),
-            width: dim,
-            height: dim,
-            srgb: true,
-            rgba8: alb,
-        },
-        TextureAsset {
-            name: format!("{prefix}_nor"),
-            width: dim,
-            height: dim,
-            srgb: false,
-            rgba8: nrm,
-        },
-        TextureAsset {
-            name: format!("{prefix}_orm"),
-            width: dim,
-            height: dim,
-            srgb: false,
-            rgba8: orm,
-        },
+        TextureAsset::new(format!("{prefix}_alb"), dim, dim, true, alb),
+        TextureAsset::new(format!("{prefix}_nor"), dim, dim, false, nrm),
+        TextureAsset::new(format!("{prefix}_orm"), dim, dim, false, orm),
     )
 }

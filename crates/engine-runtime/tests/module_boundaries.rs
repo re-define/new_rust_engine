@@ -58,14 +58,13 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
                     "assemble features in runtime: {name} -> {to}"
                 );
             }
+            if render && name != "render-ngx" {
+                assert!(
+                    !matches!(to, "engine-rhi-vulkan" | "ash"),
+                    "use render-core / engine-rhi abstractions: {name} -> {to}"
+                );
+            }
             match name {
-                "render-geometry" | "render-shadow" | "render-lighting" | "render-denoise"
-                | "render-effects" | "render-material" | "render-post" => {
-                    assert!(
-                        !matches!(to, "engine-rhi-vulkan" | "ash"),
-                        "use render-core commands: {name} -> {to}"
-                    );
-                }
                 "engine-ui" | "engine-telemetry"
                     if to.starts_with("engine-") || to.starts_with("render-") =>
                 {
@@ -137,4 +136,70 @@ fn rdg_core_has_zero_vulkan_imports() {
     }
     let rdg_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine-rdg/src");
     check_dir(&rdg_src);
+}
+
+#[test]
+fn render_features_and_reconstruction_have_zero_vulkan_leaks() {
+    let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let forbidden = [
+        "engine_rhi_vulkan",
+        "ash::vk",
+        ".gpu_scene.device",
+        "GpuBuffer::new",
+        "GpuImage::new",
+        "PipelinePool",
+        "SecondaryRecorder",
+    ];
+    fn scan_dir(dir: &std::path::Path, forbidden: &[&str]) {
+        for entry in std::fs::read_dir(dir).expect("read render feature directory") {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan_dir(&path, forbidden);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs")
+                && path.file_name().and_then(|s| s.to_str()) != Some("tests.rs")
+            {
+                let text = std::fs::read_to_string(&path).expect("read render feature source");
+                for token in forbidden {
+                    assert!(
+                        !text.contains(token),
+                        "render feature crate leaked Vulkan token `{token}` in {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    for entry in std::fs::read_dir(&crates_dir).expect("read crates directory") {
+        let path = entry.unwrap().path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with("render-") && name != "render-ngx" {
+            scan_dir(&path.join("src"), &forbidden);
+        }
+    }
+    let recon = std::fs::read_to_string(crates_dir.join("engine-render-core/src/reconstruction.rs"))
+        .expect("read reconstruction.rs");
+    assert!(
+        !recon.contains("engine_rhi_vulkan") && !recon.contains("VulkanDevice"),
+        "engine-render-core/src/reconstruction.rs must stay backend-agnostic"
+    );
+    // Verify zero `downcast_mut::<.*ResourceFrame>` calls remain in engine-render-core.
+    fn scan_no_downcast(dir: &std::path::Path) {
+        for entry in std::fs::read_dir(dir).expect("read render-core directory") {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan_no_downcast(&path);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                let text = std::fs::read_to_string(&path).expect("read render-core source");
+                assert!(
+                    !text.contains("downcast_mut::<engine_rhi_vulkan::ResourceFrame>")
+                        && !text.contains("downcast_mut::<ResourceFrame>"),
+                    "use ResourceAuditFrame directly instead of downcasting to ResourceFrame: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    scan_no_downcast(&crates_dir.join("engine-render-core/src"));
 }

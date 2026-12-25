@@ -14,7 +14,7 @@
 2. **核心资产与开放材质 Schema**：定义 `MeshAsset`、`SkeletonAsset`、`MaterialAsset`、`TextureAsset`、`PhysicsProxyAsset`、`NaniteAssemblyAsset`、动态可扩展 `ShadingModel`（`MaterialSchemaRegistry`）以及写时复制材质变体键 `MaterialKey`。
 3. **有界 SSA 材质表达式字节码（`MaterialGraph` $\to$ `SurfaceProgram`）**：编译期执行无环校验、常量折叠、公共子表达式消除（CSE）、死代码消除（DCE）与 16 寄存器分配，自动切片出零贴图采样的 `Opacity` 可见性子程序，供 CPU 烘焙与 GPU 光栅/光追共享解释执行。
 4. **统一三角形 + `4×4×4` SGGX 稀疏体素 Cluster DAG 烘焙（`dag_bvh`）**：结合 Garland-Heckbert 有向体积约束与 5D 法线/UV 属性场消元 QEM 简化、16 射线 4D R-sequence 盒裁剪体素化、`TSGGX` $3\times 3$ 微片协方差 Jacobi 特征拟合、26 邻域投影面积加权 `CoverageHeap` 缩减、SAH 8-Way BVH（含 8/64-lane `frontier` 位掩码）以及双向 Hausdorff 几何误差上界与 7 视角辐射通量门控。
-5. **`.ndag` v12 虚拟几何分页归档（`dag_paging`）**：64 KiB 常驻 Root Page + 128 KiB 按需 Streaming Page、粗到细无环依赖分配（$\text{page}(\text{parent}) \le \text{page}(\text{child})$）、`FixupChunk` 水密驻留补丁、局部三角形第 4 零字节剥离（4B $\to$ 3B）+ LZ4 块压缩，启动期仅顺序读取元数据与 Root Page。
+5. **`.ndag` v12 虚拟几何分页归档（`dag_paging`）**：64 KiB 常驻 Root Page + 128 KiB 按需 Streaming Page、页内跨相邻 Meshlet 滑窗边界顶点去重（零格式/零着色器变更并同步反馈 `PageBuilderAcc` 提升页几何密度）、粗到细无环依赖分配（$\text{page}(\text{parent}) \le \text{page}(\text{child})$）、`FixupChunk` 水密驻留补丁、局部三角形第 4 零字节剥离（4B $\to$ 3B）+ LZ4 块压缩，启动期仅顺序读取元数据与 Root Page。
 6. **`.vtex` v5 稀疏虚拟纹理与 BC5/BC7 压缩（`bcn`）**：纯 Rust 实现 BC5（RGTC2）与 BC7 Mode 6 4×4 块编码器、奇偶精确面积守恒线性/法线方差 Mip 链、解码态 Alpha Cutout 直方图 20 步二分覆盖率校准、`136×136`（`128 + 2×4` 环绕边框）SVT 物理瓦片金字塔及 Root Tile 置顶的独立 LZ4 归档。
 7. **植物 12 骨骼风场蒙皮（`foliage`）、glTF 2.0 导入（`gltf_loader`）、RT 集群拓扑模板（`cluster_templates`）、26 向双层刚体覆盖率代理（`coverage`）与同目录原子落盘（`cache`）**。
 
@@ -25,7 +25,7 @@
 ```text
 crates/engine-assets/src/
 ├── lib.rs                    # 公共 API 重导出门面
-├── types.rs                  # MeshFlags, MeshAsset, MaterialAsset, ShadingModel, GpuVertex(24B), GpuSkinVertex(8B)
+├── types.rs                  # MeshFlags, MeshAsset, TextureAsset(惰性 OnceLock CRC32), MaterialAsset, ShadingModel, GpuVertex(24B), GpuSkinVertex(8B)
 ├── registry.rs               # Asset trait, AssetRegistry, 全局/单类型双层环形变更日志与 AssetCursor
 ├── material.rs               # MaterialKey, MaterialParameters, TextureBinding, TextureSet 8 槽贴图覆写解析
 ├── material_graph.rs         # OpticalLayers, MaterialGraph -> SurfaceProgram 16 寄存器 SSA 字节码编译器与求值器
@@ -47,7 +47,7 @@ crates/engine-assets/src/
 │   ├── limits.rs             # MAX_MESHLET_VERTS=128, MAX_MESHLET_TRIS=128, MAX_BVH_FANOUT=8
 │   ├── partition.rs          # Morton3D + 边邻接贪心 Meshlet 划分与带权图递归二分 Cluster Group 聚类
 │   ├── qem.rs & qem/fit.rs   # 体积约束 + 5D 法线/UV 仿射场消元 Garland-Heckbert 简化器 (Rev 11)
-│   ├── ray_grid.rs           # 13 轴 SAT 三角形-AABB 测试、<=64^3 3D CSR 网格与 Amanatides-Woo DDA
+│   ├── ray_grid.rs           # 13 轴 SAT 三角形-AABB 测试、<=64^3 3D CSR 网格、稀疏 BoneVotes (无>=12骨骼钳制) 与 Amanatides-Woo DDA
 │   ├── voxelize.rs           # 16 射线 4D R-sequence 盒裁剪体素化、CoverageHeap 26 邻域缩减与 4x4x4 砖块打包
 │   ├── reduction.rs          # 三角形简化切口与 SGGX 体素砖块切口竞争择优
 │   ├── hierarchy.rs          # SAH 8-Way BVH 构建与 8/64-lane frontier 掩码编码

@@ -348,26 +348,33 @@ impl Chooser {
                 best.map(|(i, _)| i)
             }
             ChooserSelectionMode::RandomWeighted => {
+                // Zero-allocation two-pass weighted selection.
                 let mut total = 0.0f32;
-                let mut candidates = Vec::new();
-                for (i, row) in self.rows.iter().enumerate() {
+                let mut any = false;
+                for row in &self.rows {
                     if row.passes(eval) {
                         total += row.weight;
-                        candidates.push((i, total));
+                        any = true;
                     }
                 }
-                if candidates.is_empty() || total <= 0.0 {
+                if !any || total <= 0.0 {
                     return None;
                 }
                 // Deterministic splitmix64 draw in [0, total).
                 let h = splitmix64(seed);
                 let u = ((h >> 11) as f64 / ((1u64 << 53) as f64)) as f32 * total;
-                for (i, cumulative) in candidates {
-                    if u < cumulative {
-                        return Some(i);
+                let mut cumulative = 0.0f32;
+                let mut last_passing = None;
+                for (i, row) in self.rows.iter().enumerate() {
+                    if row.passes(eval) {
+                        cumulative += row.weight;
+                        last_passing = Some(i);
+                        if u < cumulative {
+                            return Some(i);
+                        }
                     }
                 }
-                None
+                last_passing
             }
         }
     }

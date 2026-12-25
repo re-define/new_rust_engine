@@ -25,8 +25,8 @@ crates/engine-rhi/src/
 ├── handles.rs   # define_handle! 8 类 64-bit 不透明句柄与 WHOLE_SIZE / REMAINING_* 哨兵常量
 ├── types.rs     # Extent/Rect, 25 种像素 Format, BufferUsage/ImageUsage, 64-bit StageFlags/AccessFlags, 128B PushConstants
 ├── commands.rs  # BarrierPlan, DynamicRenderingPassDesc, 13 种 CompiledPassSubmit, RhiFramePacket 与 ResourceAuditFrame
-├── encoder.rs   # RenderEncoder, ImmediateEncoder, RayTracingTier/RayTracingBackend, DeviceCapabilities, ExtensionRequest
-├── pipeline.rs  # GraphicsPipelineDesc (默认 Reverse-Z GreaterOrEqual), ComputePipelineDesc, 4B SpecializationEntry
+├── encoder.rs   # RenderEncoder, ImmediateEncoder, NativeDeviceHandle, RayTracingTier/RayTracingBackend, DeviceCapabilities
+├── pipeline.rs  # RhiPipelineBuilder, GraphicsPipelineDesc (默认 Reverse-Z GreaterOrEqual), ComputePipelineDesc, SpecializationEntry
 ├── surface.rs   # AcquireStatus, PresentMode (默认 Mailbox), SurfaceColorSpace, SDR/HDR10 SwapchainConfig
 └── mock.rs      # MockRenderEncoder, MockImmediateEncoder, MockRayTracingBackend 与严格导入校验 MockResourceAudit
 ```
@@ -46,7 +46,7 @@ crates/engine-rhi/src/
   - `PathTracingSer`：同时具备硬件光追管线与着色器执行重排序（Shader Execution Reordering）。
 - **`CompiledPassSubmit` 13 类执行原语（`commands.rs`）**：
   `External`（DLSS/NGX 等原生内核 + 计算回退）、`Acceleration`、`GraphicsSecondary`、`ParallelSecondary`、`ComputeDispatch`、`ComputeDispatchIndirect`、`CopyImageToBuffer`、`BarrierOnly`、`ClearColorImage`、`FillBuffer`、`CopyBuffer`、`SetSplitEvent`、`WaitSplitEvent`。
-- **帧资源审计契约（`ResourceAuditFrame`）**：提供 `import_image` / `image_slot` / `import_buffer` / `audit_image` / `audit_buffer` / `audit_pass(queue, pass)` / `before_execute`，使上层并行录制器在将多条命令折叠为 `ParallelSecondary` 前即可完成全量句柄与字节区间审计。
+- **帧资源审计与管线构建契约（`ResourceAuditFrame` / `RhiPipelineBuilder` / `NativeDeviceHandle`）**：`ResourceAuditFrame` 提供 `import_image` / `image_slot` / `import_buffer` / `audit_image` / `audit_buffer` / `audit_sampled_slot` / `audit_device_address` / `audit_pass(queue, pass)` / `before_execute`（消除上层对具体后端 `ResourceFrame` 的 `downcast_mut`）；`RhiPipelineBuilder` 封装计算与光栅管线编译（消除向 Layer 3 泄漏 `PipelinePool`）；`NativeDeviceHandle` 以类型擦除 `Arc<dyn Any + Send + Sync>` 安全桥接外部原生插件（如 `render-ngx`）。
 
 ---
 

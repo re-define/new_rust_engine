@@ -22,10 +22,11 @@ use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use engine_assets::MaterialKey;
 use engine_core::AssetId;
-use engine_rhi::{BufferHandle, BufferUsage, GeometryInstanceFlags, PipelineHandle};
+use engine_rhi::{
+    BufferHandle, BufferUsage, GeometryInstanceFlags, PipelineHandle, ResourceSiteDesc,
+};
 use engine_rhi_vulkan::{
-    GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation, ResourceFrame, ResourceSite,
-    VulkanDevice, mega::RayInstance,
+    GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation, VulkanDevice, mega::RayInstance,
 };
 use glam::{DVec3, Mat4};
 use std::collections::HashMap;
@@ -996,22 +997,19 @@ impl PersistentRayPool {
         rdg.mark_external_buffer_output(tlas_id);
         rdg.mark_external_buffer_output(bindings_id);
 
-        if let Some(frame) = rdg
-            .resources_mut()
-            .and_then(|r| r.as_any_mut().downcast_mut::<ResourceFrame>())
-        {
-            let site = ResourceSite::new("RayScene", "PersistentRayPool", "Graphics");
-            frame.buffer(gpu.tlas.handle, site, true)?;
-            frame.buffer(gpu.bindings.handle, site, true)?;
-            frame.buffer(gpu.compact_tlas.handle, site, true)?;
+        if let Some(frame) = rdg.resources_mut() {
+            let site = ResourceSiteDesc::new("RayScene", "PersistentRayPool", "Graphics");
+            frame.audit_buffer(gpu.tlas.handle, site, true)?;
+            frame.audit_buffer(gpu.bindings.handle, site, true)?;
+            frame.audit_buffer(gpu.compact_tlas.handle, site, true)?;
             if let Some(b) = &upload.patches {
-                frame.buffer(b.handle, site, false)?;
+                frame.audit_buffer(b.handle, site, false)?;
             }
             if let Some(b) = &upload.clears {
-                frame.buffer(b.handle, site, false)?;
+                frame.audit_buffer(b.handle, site, false)?;
             }
             if let Some(b) = &upload.motion {
-                frame.buffer(b.handle, site, false)?;
+                frame.audit_buffer(b.handle, site, false)?;
             }
         }
 

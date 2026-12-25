@@ -374,6 +374,31 @@ impl<'a> ComputePipelineDesc<'a> {
     }
 }
 
+/// Backend-agnostic graphics and compute pipeline builder passed to `render-*` feature
+/// crates by `PipelineRegistry::compile_graphics_batch`, eliminating direct Vulkan `PipelinePool` exposure.
+pub trait RhiPipelineBuilder {
+    fn compute_desc(&mut self, desc: &ComputePipelineDesc<'_>) -> anyhow::Result<crate::PipelineHandle>;
+
+    fn compute(&mut self, code: &[u8]) -> anyhow::Result<crate::PipelineHandle> {
+        self.compute_desc(&ComputePipelineDesc::new(code))
+    }
+
+    fn graphics(&mut self, desc: &GraphicsPipelineDesc<'_>) -> anyhow::Result<crate::PipelineHandle>;
+
+    fn raster(
+        &mut self,
+        source: RasterSource<'_>,
+        fragment: Option<&[u8]>,
+        depth_format: Format,
+    ) -> anyhow::Result<crate::PipelineHandle> {
+        self.graphics(&GraphicsPipelineDesc::depth_only(
+            source,
+            fragment,
+            depth_format,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

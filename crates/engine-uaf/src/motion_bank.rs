@@ -314,14 +314,13 @@ struct SearchJsonFile {
     tree: PcaKdTree,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct MotionPose {
     pub features: Feature24,
     pub feet: [f32; 12],
     pub planted: [bool; 2],
     pub heading: f32,
     pub hip: Vec3,
-    pub rotations: Vec<Quat>,
     pub ground_velocity: Vec2,
 }
 
@@ -354,6 +353,8 @@ pub struct MotionBank {
     cycle_travel: Vec<Option<Vec2>>,
     style_ranges: HashMap<String, Range<usize>>,
     pub poses: Vec<MotionPose>,
+    /// Flat row-major pose rotations (`poses.len() * bone_names.len()` quaternions in a single allocation).
+    pub pose_rotations: Box<[Quat]>,
     pub features: Vec<Feature24>,
     /// Precomputed per-sample cumulative local XZ root travel within each clip (for exact SkewWarp!).
     pub cumulative_root_xz: Vec<Vec2>,
@@ -417,6 +418,7 @@ impl MotionBank {
             manifest,
             clips,
             poses,
+            pose_rotations,
             features,
             primary_samples,
         } = library::Linked::load(dir)?;
@@ -511,6 +513,7 @@ impl MotionBank {
             bone_names: manifest.bones,
             clips,
             poses,
+            pose_rotations: pose_rotations.into_boxed_slice(),
             features,
             cumulative_root_xz,
             valid_runway,
@@ -611,6 +614,26 @@ impl MotionBank {
             })
     }
 
+    /// Flat slice of local bone rotations for `sample_idx` (`bone_names.len()` quaternions).
+    #[inline]
+    pub fn pose_rotations(&self, sample_idx: usize) -> &[Quat] {
+        let stride = self.bone_names.len();
+        let start = sample_idx.saturating_mul(stride);
+        self.pose_rotations
+            .get(start..start.saturating_add(stride))
+            .unwrap_or(&[])
+    }
+
+    /// Mutable flat slice of local bone rotations for `sample_idx`.
+    #[inline]
+    pub fn pose_rotations_mut(&mut self, sample_idx: usize) -> &mut [Quat] {
+        let stride = self.bone_names.len();
+        let start = sample_idx.saturating_mul(stride);
+        self.pose_rotations
+            .get_mut(start..start.saturating_add(stride))
+            .unwrap_or(&mut [])
+    }
+
     /// Append a procedurally authored clip directly into this `MotionBank` so UAF
     /// `MotionMatchingTrait` / `InertializationTrait` / `BoneSocketAttachment` evaluate it natively.
     pub fn append_procedural_clip(
@@ -618,7 +641,14 @@ impl MotionBank {
         name: &str,
         looped: bool,
         clip_poses: Vec<MotionPose>,
+        clip_rotations: &[Quat],
     ) -> Range<usize> {
+        let stride = self.bone_names.len();
+        assert_eq!(
+            clip_rotations.len(),
+            clip_poses.len().saturating_mul(stride),
+            "procedural clip '{name}' rotation count must equal poses.len() * bone_names.len()"
+        );
         let start = self.poses.len();
         let len = clip_poses.len();
         let end = start + len;
@@ -635,6 +665,9 @@ impl MotionBank {
             self.clip_by_sample.push(clip_idx);
             self.poses.push(pose);
         }
+        let mut rots = std::mem::take(&mut self.pose_rotations).into_vec();
+        rots.extend_from_slice(clip_rotations);
+        self.pose_rotations = rots.into_boxed_slice();
         self.cycle_travel.push(looped.then_some(acc));
         let range = start..end;
         self.clips.push((range.clone(), name.to_owned()));
@@ -662,13 +695,14 @@ impl MotionBank {
         let mut rk_max = 0.0f32;
         let mut lk_min = f32::MAX;
         let mut lk_max = 0.0f32;
-        for p in &self.poses[range.start.min(self.poses.len())..range.end.min(self.poses.len())] {
-            if let Some(&q) = p.rotations.get(rk_idx) {
+        for idx in range.start.min(self.poses.len())..range.end.min(self.poses.len()) {
+            let rots = self.pose_rotations(idx);
+            if let Some(&q) = rots.get(rk_idx) {
                 let deg = (2.0 * q.w.abs().clamp(0.0, 1.0).acos()).to_degrees();
                 rk_min = rk_min.min(deg);
                 rk_max = rk_max.max(deg);
             }
-            if let Some(&q) = p.rotations.get(lk_idx) {
+            if let Some(&q) = rots.get(lk_idx) {
                 let deg = (2.0 * q.w.abs().clamp(0.0, 1.0).acos()).to_degrees();
                 lk_min = lk_min.min(deg);
                 lk_max = lk_max.max(deg);

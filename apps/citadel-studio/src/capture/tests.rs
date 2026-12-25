@@ -459,12 +459,14 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
         ..Default::default()
     };
     let param = assets.insert_named("swap_test/glow", params([8., 0., 0.]));
-    let image = |value, size| TextureAsset {
-        name: "swap".into(),
-        width: size,
-        height: size,
-        srgb: true,
-        rgba8: [value, value, value, 255].repeat((size * size) as usize),
+    let image = |value, size| {
+        TextureAsset::new(
+            "swap",
+            size,
+            size,
+            true,
+            [value, value, value, 255].repeat((size * size) as usize),
+        )
     };
     let tex = assets.insert_named("swap_test/texture", image(255, 4));
     let set = assets.insert_named(

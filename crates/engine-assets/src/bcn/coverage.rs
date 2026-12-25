@@ -133,13 +133,7 @@ fn uniform_mip_preserves_coverage_after_quantization() {
                 0
             };
         }
-        let t = TextureAsset {
-            name: "quarter".into(),
-            width: size,
-            height: size,
-            srgb: true,
-            rgba8: pixels,
-        };
+        let t = TextureAsset::new("quarter", size, size, true, pixels);
         for bc in [true, false] {
             let (tex, _) =
                 load_or_compress_texture(&t, TextureUsage::Cutout(128), bc, None).unwrap();

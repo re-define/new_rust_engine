@@ -74,33 +74,7 @@ float4 sampleAerialLutTrilinear(uint aerial_slot, float2 uv, float dist_km) {
     return lerp(a0, a1, f);
 }
 
-// Smooth 2D value noise & painterly cauliflower FBM for Ramp-shaded stylized Ghibli cumulus clouds.
-float styHash21(float2 p) {
-    p = frac(p * float2(127.1, 311.7));
-    p += dot(p, p + 34.12);
-    return frac(p.x * p.y);
-}
-float styNoise2(float2 p) {
-    float2 i = floor(p);
-    float2 f = frac(p);
-    f = f * f * (3.0 - 2.0 * f);
-    float a = styHash21(i);
-    float b = styHash21(i + float2(1.0, 0.0));
-    float c = styHash21(i + float2(0.0, 1.0));
-    float d = styHash21(i + float2(1.0, 1.0));
-    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
-}
-float styFbm(float2 p) {
-    float v = 0.0;
-    float a = 0.5;
-    float2x2 rot = float2x2(0.80, -0.60, 0.60, 0.80);
-    [unroll] for (int i = 0; i < 4; ++i) {
-        v += a * styNoise2(p);
-        p = mul(rot, p) * 2.04 + float2(3.7, 7.1);
-        a *= 0.5;
-    }
-    return v;
-}
+#include "noise.slang"
 
 // Sculptural towering cumulus cloud SDF field on horizon panorama coordinates `(az, elev)`.
 float evalCumulusDensity(float2 q, float coverage, float puffiness, float drift) {
@@ -131,8 +105,8 @@ float evalCumulusDensity(float2 q, float coverage, float puffiness, float drift)
         d = max(d, tower);
     }
     // Crisp cauliflower billow perturbation (Houdini VDB-like sculpted edges!)
-    float billow = styFbm(float2(qp.x * 5.8, qp.y * 11.5));
-    float detail = styFbm(float2(qp.x * 15.0 + 4.1, qp.y * 28.0));
+    float billow = fbm2(float2(qp.x * 5.8, qp.y * 11.5));
+    float detail = fbm2(float2(qp.x * 15.0 + 4.1, qp.y * 28.0));
     float cloud = d + (billow - 0.48) * 0.56 + (detail - 0.5) * 0.20;
     cloud *= smoothstep(-0.005, 0.045, q.y);
     return cloud - lerp(0.56, 0.04, saturate(coverage));
@@ -193,7 +167,7 @@ float3 evalStylizedSky(GpuCamera cam, GpuStylizedParams sty, float3 viewDir) {
 
         // Delicate high-altitude stylized cirrus wisps
         float wispElev = smoothstep(0.16, 0.42, viewDir.y) * (1.0 - smoothstep(0.65, 0.92, viewDir.y));
-        float wispN = styFbm(float2(az * 2.6 + drift * 1.4, viewDir.y * 8.5));
+        float wispN = fbm2(float2(az * 2.6 + drift * 1.4, viewDir.y * 8.5));
         float wispMask = smoothstep(0.58, 0.80, wispN) * wispElev * saturate(0.28 + cov * 0.35) * 0.24;
         sky = lerp(sky, lerp(sty.cloud_shadow_drift.rgb, sty.cloud_lit_params.rgb, 0.82), wispMask);
     }

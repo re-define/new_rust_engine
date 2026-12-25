@@ -9,7 +9,8 @@
 ### 1.1 组件元数据与传递依赖（`ComponentRegistry`）
 - **存储策略（`StoragePolicy`）**：
   - `StoragePolicy::Table`（默认）：存入 32 KiB `Archetype` 连续列页，最大化批量 SIMD 遍历局部性；
-  - `StoragePolicy::Sparse`：存入 `SparseSet<T>`，高频动态挂载/卸载（如临时状态标签、层级边）**零原型搬移**。
+  - `StoragePolicy::Sparse`：存入二级 256 槽分页 `SparseSet<T>`，高频动态挂载/卸载（如临时状态标签、层级边）**零原型搬移**且对稀疏高实体索引免于巨型扁平空洞分配。
+- **多字无别名争用追踪与精确行级变更过滤**：每个 32 KiB 页维护 256-bit + 原子活跃计数的 `PageContentionMask`（`> 64` 系统无槽位别名）；`QueryBuilder::{changed, added}` 在 `execute_node_disjoint` 中同时执行页级（`last` / `last_added`）与精确行级 `RowMask` 交集过滤（`PageView::matching_indices()`）。
 - **传递 `requires`**：注册 `meta.require::<R>(Default::default)` 后，插入源组件时经带环路保护的 DFS 自动补齐缺失依赖组件（绝不覆盖实体上已存在的实例）。
 
 ### 1.2 严格只读延迟生命周期钩子（`HookQueue`）
@@ -97,7 +98,7 @@ pub trait RenderSystem: Send + Sync {
 
 1. **禁止场景反向依赖**：任何 `engine-*` 或 `render-*` 包不得依赖任何 `scene-*` 包。
 2. **禁止渲染特性横向互赖**：任何 `render-*` 包及 `engine-render-core` 不得依赖任何 `render-*` 包（仅允许在 `engine-runtime` 中统一组装）。
-3. **核心渲染特性零 Vulkan 绑定**：`render-{geometry, material, shadow, lighting, denoise, effects, post}` 的生产依赖严禁包含 `engine-rhi-vulkan` 或 `ash`。
+3. **核心渲染特性零 Vulkan 绑定与源码级零泄漏扫描**：所有通配 `render-*`（`render-ngx` 除外）生产依赖严禁包含 `engine-rhi-vulkan` 或 `ash`，源码严禁出现 `engine_rhi_vulkan`、`ash::vk`、`.gpu_scene.device`、`GpuBuffer::new`、`GpuImage::new`、`PipelinePool`、`SecondaryRecorder`；`engine-render-core/src/reconstruction.rs` 严禁导入 `engine_rhi_vulkan`（改用 `NativeDeviceHandle`），且 `engine-render-core` 零 `downcast_mut::<ResourceFrame>()`。
 4. **UI 零引擎/零渲染器耦合**：`engine-ui` 在工作区内**唯独只能依赖 `engine-telemetry`**。
 5. **Telemetry 极简底座**：`engine-telemetry` 在工作区内**只能依赖 `engine-core` 或 `engine-jobs`**。
 6. **UAF 动画独立于物理与移动执行器**：`engine-uaf` 不得依赖 `engine-mover` 或 `engine-physics`。

@@ -156,7 +156,12 @@ struct Frame<'a> {
     actor: Option<&'a UafInstance>,
 }
 impl<'a> Frame<'a> {
-    fn sample(pose: &'a MotionPose, phase: f32, clip_name: Option<&'a str>) -> Self {
+    fn sample(
+        pose: &'a MotionPose,
+        rotations: &'a [Quat],
+        phase: f32,
+        clip_name: Option<&'a str>,
+    ) -> Self {
         let mut path = [Waypoint::START; 4];
         for ((p, f), t) in path[1..]
             .iter_mut()
@@ -173,7 +178,7 @@ impl<'a> Frame<'a> {
             path,
             feet: pose.feet,
             hip: pose.hip,
-            rotations: &pose.rotations,
+            rotations,
             mirrored: false,
             phase,
             speed: pose.ground_velocity.length(),
@@ -391,7 +396,12 @@ impl Schema {
                 .clips
                 .get(bank.clip_by_sample[i])
                 .map(|(_, name)| name.as_str());
-            let frame = Frame::sample(&bank.poses[i], phase(bank, i, 0.), clip_name);
+            let frame = Frame::sample(
+                &bank.poses[i],
+                bank.pose_rotations(i),
+                phase(bank, i, 0.),
+                clip_name,
+            );
             for ch in &bound {
                 ch.write(&frame, bank, row);
             }
@@ -453,6 +463,7 @@ impl Schema {
             .map(|(_, name)| name.as_str());
         let mut frame = Frame::sample(
             bank.poses.get(i)?,
+            bank.pose_rotations(i),
             phase(bank, i, actor.sample_fraction),
             clip_name,
         );

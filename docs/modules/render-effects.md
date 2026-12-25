@@ -8,14 +8,14 @@
 
 ## 1. 模块职责与系统定位
 
-`render-effects`（共编译 **24 个着色器目标**：20 Compute + 4 Raster）负责主表面光照解析后的所有高阶光学层、大气体积合成与粒子特效渲染：
+`render-effects`（共编译 **25 个着色器目标**：21 Compute + 4 Raster，SSR 二次步进追踪器收敛至共享 `reflections_common.slang`，噪声收敛至 `noise.slang`）负责主表面光照解析后的所有高阶光学层、大气体积合成与粒子特效渲染：
 
 1. **三段式混合光线追踪反射与镜面相位空间 ReSTIR（`add_reflection_trace` + `ReflectionComposite`）**：融合二次步进 SSR、远场 `DirectionalCache` 与硬件 `RayQuery` + `WorldCache` 命中着色，并对中高粗糙度表面（`rough > 0.20`）启用截断 GGX 相位空间时空重采样（ReSTIR）。
 2. **原地更新 Snell 电介质折射透射（`Transmission`）**：波前分类后直接在 `SceneColorHdr` 上原地计算精确非偏振 Fresnel 透射、Beer-Lambert 体积吸收、最多 3 层透明穿透与闭合介质最多 2 次全内反射（TIR），省去整幅背景颜色拷贝。
 3. **物理空中透视与吉卜力风格多瓣积云天穹（`add_atmosphere`）**：融合三线性 `AerialPerspective` 3D LUT、海拔指数地平线薄雾、反走样星空以及 7 塔花椰菜 FBM 体积积云 SDF 三色阶着色。
 4. **无状态 PCG 环境粒子与 UE6 Niagara GPU 特效管线（`add_particle_systems`）**：
    - 无状态环境粒子在 `AsyncCompute` 上求值相机跟随 $13^3$ 格点的萤火虫/飞雪轨迹并通过定点原子累加实现顺序无关发光混合；
-   - `NiagaraStage`（懒加载分配，未发射特效时 **0 显存 / 0 Pass 开销**）在 `AsyncCompute` 上驱动 65,536 粒子环形自由表模拟（LWC 平移补偿、`SimSpace::Local` 实时局部追踪、`SimTarget::Stateless` 确定性解析积分、有限差分 3D Curl Noise、涡旋、吸引子、解析地面反弹），并对 `AlphaBlend` 烟雾粒子执行 **O(N) 256 桶对数距离深度计数排序**（`NiagaraAlphaPrefix` + 间接派发 `NiagaraAlphaScatter`）消除重叠半透明闪烁，最终输出 `VkDrawIndirectCommand` 硬件光栅化 7 类程序化 SDF 精灵与双边刀光/闪电/烟雾丝带。
+   - `NiagaraStage`（懒加载分配，未发射特效时 **0 显存 / 0 Pass 开销**）在 `AsyncCompute` 上以 **64 B 瘦身粒子（4.0 MiB）+ 1,024 槽持久发射器表（256 KiB）+ Ping-Pong 存活列表间接模拟派发（`cs_finalize_sim_args` + `DispatchSize::Indirect`）**驱动 65,536 粒子模拟（消除空闲/轻量场景的全池盲扫，支持 LWC 平移补偿、`SimSpace::Local` 实时局部追踪、`SimTarget::Stateless` 确定性解析积分、有限差分 3D Curl Noise、涡旋、吸引子、解析地面反弹），并对 `AlphaBlend` 烟雾粒子执行 **O(N) 256 桶对数距离深度计数排序**（`NiagaraAlphaPrefix` + 间接派发 `NiagaraAlphaScatter`）消除重叠半透明闪烁，最终输出 `VkDrawIndirectCommand` 硬件光栅化 7 类程序化 SDF 精灵与双边刀光/闪电/烟雾丝带。
 
 ---
 
@@ -34,7 +34,7 @@ crates/render-effects/
     └── schedule.rs     # 4 组公共 RenderSystemGraph 注册入口
 ```
 
-- **Push Constants**：`particles::Push` (48 B)、`EffectsPush` (56 B)、`NiagaraRenderPush` (56 B)、`NiagaraSimPush` (96 B)、`transmission::Push` (80 B)、`reflections::Push` (128 B)。
+- **Push Constants**：`particles::Push` (48 B)、`EffectsPush` (56 B)、`NiagaraRenderPush` (64 B)、`NiagaraSimPush` (120 B)、`transmission::Push` (80 B)、`reflections::Push` (128 B)。
 
 ---
 

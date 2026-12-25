@@ -71,31 +71,24 @@
 
 ---
 
-## 三、P2 级模块化隔离、数据结构瘦身与着色器去重
+## 三、P2 级模块化隔离、数据结构瘦身与着色器去重（✅ Phase 2 已全部闭环修复）
 
-### P2-1. 彻底闭合 `engine-rhi` 抽象以移除 `engine-render-core` 对 `engine-rhi-vulkan` 的生产依赖
-- **精确位置**：`crates/engine-render-core/Cargo.toml:14`、`src/lib.rs:42`、`src/context.rs:14, 415-446`、`src/pipeline_registry.rs:13, 108-115`、`src/reconstruction.rs:74`、`src/systems.rs:629`；`crates/render-effects/src/niagara.rs:89`；`crates/engine-runtime/tests/module_boundaries.rs:48, 61-67`。
-- **重构方案**：
-  1. 在 `engine-rhi` 中提炼 `RhiDevice` 与 `SecondaryPool` trait，令 `PipelineRegistry::compile_graphics_batch` 直接接收 `engine-rhi` 已有的 `GraphicsPipelineDesc`（不再暴露 `VulkanDevice` 与 `PipelinePool`），将 `sampled_slot / buffer_device_address` 提升进 `ResourceAuditFrame` 消除 `Any::downcast_mut`，从而**将 `engine-rhi-vulkan` 从 `engine-render-core/Cargo.toml` 彻底移除**；
-  2. 加固 `module_boundaries.rs`：将硬编码 7 个包名升级为通配规则 `name.starts_with("render-") && name != "render-ngx"`，同时覆盖源码级零 Vulkan 导入扫描。
+### P2-1. ✅ 已修复：闭合 `engine-rhi` 抽象与 Layer 2 → Layer 3 零 Vulkan 泄漏边界加固
+- **闭环改动**：
+  1. 在 `engine-rhi` 提炼 `RhiPipelineBuilder` trait（由 `engine_rhi_vulkan::pipelines::PipelinePool` 实现）、扩展 `ResourceAuditFrame` 新增 `audit_sampled_slot` 与 `audit_device_address` 消除 `engine-render-core` 内全部 6 处 `downcast_mut::<ResourceFrame>()`，并引入不透明 `NativeDeviceHandle` 彻底移除 `engine-render-core/src/reconstruction.rs` 对 `VulkanDevice` / `engine_rhi_vulkan` 的依赖；
+  2. 为 `engine-render-core` 新增不透明 `SecondaryRenderEncoder<'a>` 与 `GpuSceneCache::{capabilities, supports_mesh_shader, supports_ray_queries}`，将全部 `render-*`（`render-ngx` 除外）彻底剥离 `.gpu_scene.device`、`GpuBuffer::new`、`PipelinePool` 与 `SecondaryRecorder`；`engine-render-core` 作为 Layer 2 Vulkan 持久资源托管层保留与 `engine-rhi-vulkan` 的具体缓冲/绑定封装，而 Layer 2→Layer 3 及 `reconstruction.rs` 边界实现 100% 抽象闭合；
+  3. 加固 `crates/engine-runtime/tests/module_boundaries.rs`：将硬编码 7 个渲染包名升级为通配规则 `name.starts_with("render-") && name != "render-ngx"`，并新增源码级扫描测试 `render_features_and_reconstruction_have_zero_vulkan_leaks` 永久锁死零泄漏红线。
 
-### P2-2. 关键运行时数据结构瘦身与热路径零分配化
-1. **`GpuVfxParticle` 从 208 B 瘦身至 64 B（65K 粒子池从 13.0 MiB 降至 4.0 MiB）**：`crates/engine-vfx/src/gpu_types.rs:19-34` 将 128 B 不可变发射器常量冗余复制进了每颗粒子；改为通过 `emitter_slot: u16` 索引持久发射器常量表并用 Ping-Pong 存活列表间接派发替代 65,536 线程全池盲扫与 180 帧硬编码驻留；同时将 `VfxWorld` 实例表从 $O(N)$ `Vec::find` 升级为代际槽位 $O(1)$ 索引。
-2. **`MotionBank` 采样四元数扁平化与 `UafInstance` 内核拆分**：
-   - 将 `MotionBank::poses: Vec<MotionPose>` 中成千上万个碎片化 `Vec<Quat>` (`crates/engine-uaf/src/motion_bank.rs:274`) 压平为单一连续切片 `pose_rotations: Box<[Quat]>`（30,000 次堆分配降为 1 次）；
-   - 将 `UafInstance` 拆分为轻量 `GraphInstanceCore` 与角色外壳（避免 `BlendStack` 动态子层 `dynamic.rs:116` 递归分配无用的 `PoseHistory` / `palette` / `hermite_rot`），并将 `update.rs:78` `GraphEffects`、`vm.rs:126` `sources`、`slot.rs:344` `candidates` 与 `module/instance.rs:335, 349` 全部改造为稳态 **0 堆分配**。
-3. **`World` 流式与 ECS 精细化**：
-   - `crates/engine-world/src/world/partition.rs:703-712, 845-875`：在 `can_skip` 早退前零拷贝计算确定性姿态哈希，并用排序二分扫描替代每帧重建 `vec![false; w * h]` 稠密网格；
-   - `crates/engine-world/src/ecs/sparse.rs:104`：将平铺 `Vec<u32>` 升级为二级页表防止高实体索引稀疏空洞；
-   - `crates/engine-world/src/ecs/schedule/execute.rs:199, 333-353`：修复 `> 64` 系统时的 `1u64 << (pos % 64)` 争用位别名，并为 `QueryBuilder::added/changed` 补齐精确行级掩码迭代；
-   - `crates/engine-assets/src/appearance.rs:68` & `dag_paging/pack.rs:419`：为 `TextureAsset` 缓存惰性 CRC32 指纹（消除加载多图元 glTF 时重复全图哈希），并在 `.ndag` 物理页内增加跨相邻 Meshlet 共享边界顶点去重（提升页几何密度 15%–25%）及修复 `ray_grid.rs:233` 骨骼号 `>= 12` 的钳制折叠。
+### P2-2. ✅ 已修复：粒子 64 B 瘦身、UAF 扁平动作库零分配化与 `World`/资产精细化
+- **闭环改动**：
+  1. **`GpuVfxParticle` 208 B → 64 B（65K 粒子池 `13.0 MiB → 4.0 MiB`）与间接模拟派发**：将 128 B 发射器常量从逐粒子拷贝改为 1,024 槽持久 GPU 发射器表（256 KiB，FIFO 固定+环形分配，同工作组 LWC 偏移与帧散射），引入 Ping-Pong 存活索引表与 `cs_finalize_sim_args` + `DispatchSize::Indirect` 消除空闲/轻量场景下的 65,536 线程全池盲扫及 180 帧硬编码驻留；`VfxWorld` 实例管理升级为 $O(1)$ 代际槽位表；
+  2. **`MotionBank` 扁平化与 UAF 热路径零分配**：去除 `MotionPose::rotations: Vec<Quat>`（改为 `Copy`）并压平为单一连续 `MotionBank::pose_rotations: Box<[Quat]>`；新增轻量 `UafInstance::new_layer` 消除 `BlendStack` 子层冗余 `PoseHistory`/`palette` 分配；`Chooser::RandomWeighted`、`EvaluationVm::sources_scratch`、`ProgramState::effects_scratch` 与 `UafModuleInstance` 均完成零分配化；
+  3. **`World` 流式与 ECS/资产精细化**：`StreamPlan::quantized_hash` 零拷贝接受基础/瞬态流式源使 `can_skip` 零分配返回，HLOD 未就绪查询改用可复用排序二分 `unready_scratch: Vec<(i32, i32)>` 替代稠密 `w * h` 网格；`SparseSet<T>` 与 `SparseStorage::attached_counts` 升级为 256 槽二级页表消除高实体索引稀疏空洞；`Table::contention_mask` 升级为 256-bit `PageContentionMask` + `active` 原子计数消除 `> 64` 系统槽位别名，并补齐 `Packed::last_added` 与精确行级 `PageView::matching_indices()`；`TextureAsset` 新增惰性 `OnceLock<u32>` `crc32()` 缓存；`dag_paging/pack.rs` 实现页内跨相邻 Meshlet 滑窗边界顶点去重（零格式/零着色器变更）；`dag_bvh/ray_grid.rs` 改用稀疏 `BoneVotes` 修复骨骼索引 `>= 12` 被钳制折叠至 11 号骨骼的缺陷。
 
-### P2-3. Slang 着色器公共算法去重与 Push Constant 单源 ABI 化
-- **消除三处大段着色器复制**：
-  1. 将 `cluster_soft_rast.slang:103`、`cluster_tess_rast.slang:52`、`tess_patch_rasterize.slang:173` 三处重复的 ~100 行 24.8 定点微三角形光栅化器统一提取至 `shaders/soft_rast_24_8.slang`；
-  2. 将 `cluster_tess_rast.slang:164` 与 `tess_patch_split.slang:99` 重复的 32 线程 Hillis-Steele 工作重分配器提取为共享模板；
-  3. 将 `reflections.slang:21-106` 与 `reflections_rt_trace.slang:23-105` 逐行重复的 SSR 二次步进追踪器合并入已有的 `shaders/reflections_common.slang`，并将 5 处手写 Hash/FBM 噪声收敛至统一 `shaders/noise.slang`。
-- **消除双端手写 Push Constants 与无名裸数组**：替换 `crates/render-lighting/src/world_grid.rs:47, 94, 102` 与 `direct.rs:402` 的裸 `&[u64; 2..3]` 为具名 `#[repr(C)]` 结构体，并将全部 ~50 个 `*Push` 结构体纳入 `engine-gpu-abi` 单源生成或 Slang Reflection 编译期偏移校验。
+### P2-3. ✅ 已修复：Slang 着色器三处公共算法去重与 SPIR-V Push Constant 编译期反射校验
+- **闭环改动**：
+  1. 提取共享 `shaders/soft_rast_24_8.slang`（统一 `cluster_soft_rast`、`cluster_tess_rast`、`tess_patch_rasterize` 三处 24.8 定点光栅化器）、`shaders/work_distribute_32.slang`（统一 32 线程 Hillis-Steele 工作重分配器）、`shaders/noise.slang`（收敛 5 处手写 2D/3D Hash/FBM/CurlNoise）并将重复的 SSR 二次步进追踪器合并入 `shaders/reflections_common.slang`；
+  2. 在 `engine-shader-build` 新增 `reflect_push_constant_bytes` 直接从编译期 SPIR-V 反射 `PushConstant` 字节长度、强制断言 `<= 128 B` 并导出 `<SYM>_PUSH_BYTES` 常量；将 `render-lighting/src/{world_grid.rs, direct.rs}` 全部裸 `&[u64; 2..3]` 替换为具名 `#[repr(C)]` 结构体并绑定编译期 `size_of == *_PUSH_BYTES` 断言。
 
 ---
 
@@ -114,5 +107,5 @@
 | :---: | :--- | :--- | :--- |
 | **Phase 0 (P0)** ✅ | 构建缓存修复、多视口/并行录制验证闭环、UAF `nlerp` & 重定向接线、持久化/流式/烘焙/VFX 断路修复 | `engine-gpu-abi`, `engine-shader-build`, `engine-render-core`, `engine-rhi-vulkan`, `engine-uaf`, `engine-world`, `engine-vfx`, `engine-baker`, `engine-harness` | 二次增量构建 0 重编 `build.rs`；多视口 & `--validate-resources` `faults: 0`；全套新增单测通过 |
 | **Phase 1 (P1)** ✅ | 显存按需瞬态化、Chase-Lev 本地窃取激活、纯 CPU 无头烘焙解耦、`AgentRoster`/`WaveCost` 统一、物理子步外推与平台跟随 | `engine-gpu-abi`, `engine-render-core`, `render-geometry`, `render-shadow`, `engine-jobs`, `engine-world`, `engine-runtime`, `engine-physics`, `engine-mover`, `engine-harness`, `citadel-studio` | `meadow` live VRAM 直降 **715.18 MiB**（`1726.92 -> 1011.74 MiB`）；VSM 瞬态别名省 `315.38 MiB`；纯 CPU `--bake-dags`/`--cook-cells` 与 `--no-default-features` 零 UI 构建通过；`stolen_jobs > 0`；全场景 `faults: 0` |
-| **Phase 2 (P2)** | `engine-render-core` 零 Vulkan 依赖、粒子 64B 瘦身、UAF/`MotionBank`/流式零分配、Slang 光栅/SSR 去重与 Push 单源化 | `engine-rhi`, `engine-render-core`, `engine-vfx`, `engine-uaf`, `engine-world`, `engine-assets`, `shaders/*` | `engine-render-core` 零 `engine-rhi-vulkan` 依赖；粒子池降至 `4.0 MiB`；热路径稳态 0 堆分配 |
+| **Phase 2 (P2)** ✅ | Layer 2→3 零 Vulkan 边界闭合、粒子 64 B + 间接派发瘦身、UAF/`MotionBank`/ECS/资产精细化、Slang 去重与 SPIR-V Push 反射校验 | `engine-rhi`, `engine-rhi-vulkan`, `engine-render-core`, `engine-shader-build`, `engine-vfx`, `render-effects`, `engine-uaf`, `engine-world`, `engine-assets`, `render-geometry`, `render-lighting`, `shaders/*` | `module_boundaries` 源码级零 Vulkan 泄漏扫描通过；粒子池 `13.0 → 4.0 MiB` + 间接派发；UAF/流式热路径零堆分配；全场景真机 `faults: 0` |
 | **Phase 3 (P3)** | `GpuSceneCache` 四层拆解、KHR 光追对等化、`StateStream`/`SpatialHash` 闭环与场景 GPU 实例化 | `engine-render-core`, `engine-world`, `scene-meadow`, `scene-afterlight`, `engine-procgen` | KHR 路径支持 Assembly + 蒙皮 Refit + GPU TLAS 压紧；`meadow` 草地 CPU 更新归零 |

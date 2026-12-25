@@ -16,90 +16,7 @@ import common;
 #include "secondary_radiance.slang"
 #include "world_cache.slang"
 #include "radiance_cache.slang"
-#include "reflection_filter.slang"
 #include "reflections_common.slang"
-
-float depthAt(float2 uv) {
-    uint w = reflWidth(), h = reflHeight();
-    uint2 sz = uint2(w, h);
-    uint2 pixel = min(uint2(saturate(uv) * float2(sz)), sz - 1);
-    uint64_t v = ((uint64_t*)pc.visibility)[pixel.y * w + pixel.x];
-    return asfloat(uint(v >> 32ull));
-}
-
-float3 projectToScreen(float4 clip) {
-    float3 ndc = clip.xyz / clip.w;
-    return float3(ndc.xy * 0.5 + 0.5, ndc.z);
-}
-
-// Project once, then linearly interpolate reciprocal depth along the screen segment.
-// Reject depth discontinuities instead of reflecting a foreground silhouette onto
-// the surface behind it. Only read the G-buffer where the ray remains on screen.
-float coneRadius(float pixels,float rough) {
-    return clamp(pixels*rough*rough*0.38,0.5,5.5);
-}
-
-float3 trace(float4 origin, float4 step, float rough, float2 size, out float cone) {
-    cone = 0;
-    float lengthLimit = lerp(94.0, 18.0, saturate(rough*rough*4.0));
-    if (step.w < 0.0)
-        lengthLimit = min(lengthLimit, (origin.w - 0.12) / -step.w);
-    if (lengthLimit <= 0.1) return 0;
-    float3 p = projectToScreen(origin);
-    float3 ray = projectToScreen(origin + step * lengthLimit) - p;
-    float2 edge = lerp(p.xy, 1.0 - p.xy, float2(ray.x >= 0.0 ? 1.0 : 0.0, ray.y >= 0.0 ? 1.0 : 0.0));
-    float2 limits = edge / max(abs(ray.xy), 1e-6);
-    ray *= saturate(min(limits.x, limits.y));
-    float pixels = length(ray.xy * size);
-    if (pixels < 2) return 0;
-    float previous = 0;
-    bool inFront = false;
-    uint count = clamp(uint(pixels * 0.52), 6u, 36u);
-    [loop]
-    for (uint i = 1; i <= count; ++i) {
-        float f = float(i) / float(count);
-        float s = f * (0.22 + 0.78*f);
-        float3 samplePos = p + ray * s;
-        float surface = depthAt(samplePos.xy);
-        if (surface <= samplePos.z) {
-            previous = s;
-            inFront = true;
-            continue;
-        }
-        if (!inFront) continue;
-        float low = previous, high = s;
-        [unroll]
-        for (uint j = 0; j < 5; ++j) {
-            float mid = (low + high) * 0.5;
-            float3 at = p + ray * mid;
-            if (depthAt(at.xy) <= at.z) low = mid;
-            else high = mid;
-        }
-        float3 hit = p + ray * high;
-        float hitDepth = depthAt(hit.xy);
-        float relativeError = (hitDepth - hit.z) / max(hitDepth, 1e-7);
-        float thickness = 0.032 + 0.07 / max(origin.w, 0.5);
-        inFront = false;
-        if (relativeError > thickness || high * pixels < 1.8) continue;
-        float2 border = min(hit.xy, 1.0-hit.xy);
-        float fade = smoothstep(0.002,0.072,min(border.x,border.y));
-        float confidence = fade * (1.0-smoothstep(thickness * 0.35, thickness, relativeError));
-        cone = coneRadius(high*pixels,rough);
-        return float3(hit.xy, confidence);
-    }
-    return 0;
-}
-
-float3 radiance(float2 uv) {
-    return gTextures[pc.lighting].SampleLevel(gSamplers[3], uv, 0).rgb;
-}
-
-float3 screenLight(float2 uv,float cone) {
-    float2 dx = float2(cone / float(reflWidth()),0);
-    float2 dy = float2(0,cone / float(reflHeight()));
-    return reflectionCone(radiance(uv), radiance(uv-dx), radiance(uv+dx),
-                          radiance(uv-dy), radiance(uv+dy));
-}
 
 SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,float energy) {
     SpecularHit hit=(SpecularHit)0;
@@ -112,7 +29,7 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
 #ifdef USE_RAY_QUERY
     if((cam.camera_flags&CAMERA_FLAG_HARDWARE_TRACE)==0)
 #endif
-        ssr=trace(origin,mul(cam.view_proj,float4(dir,0)),rough,float2(w,h),cone);
+        ssr=traceSsr(origin,mul(cam.view_proj,float4(dir,0)),rough,float2(w,h),cone);
     float extent=reflExtent(rough);
     if(ssr.z>0) {
         float3 q;
@@ -122,7 +39,7 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
             float error=length(q-start-t*dir);
             float limit=0.035+length(q)*2.5/float(h);
             if(t>0.02 && error<limit) {
-                hit.light=screenLight(ssr.xy,cone);
+                hit.light=reflScreenLight(ssr.xy,cone);
                 hit.confidence=ssr.z*(1-smoothstep(0.3*limit,limit,error))*(1-smoothstep(0.6*extent,extent,t));
                 hit.distance=t;
                 hit.source=1;
@@ -171,8 +88,8 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
                 if(onScreen) {
                     // A change of visibility provider must not change the
                     // reconstruction footprint on the same hit.
-                    float pixels=length((uv-projectToScreen(origin).xy)*cam.screen_and_counts.xy);
-                    value=screenLight(uv,coneRadius(pixels,rough));
+                    float pixels=length((uv-reflProjectToScreen(origin).xy)*cam.screen_and_counts.xy);
+                    value=reflScreenLight(uv,reflConeRadius(pixels,rough));
                 }
             }
             if(found && !onScreen){

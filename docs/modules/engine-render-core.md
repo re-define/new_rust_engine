@@ -28,10 +28,10 @@ crates/engine-render-core/
     ├── lib.rs                   # 顶层重导出门面 (含 pub use engine_gpu_abi as layout 与 pub use engine_rdg as rdg)
     ├── products.rs              # 80+ prod::* 强类型 GraphProduct、类型校验 BufferKey<T> 与开放 DemandSet
     ├── blackboard.rs            # RenderBlackboard 帧内 RDG 句柄交换板与 TypeId 扩展槽
-    ├── context.rs               # RenderSystem 三阶段契约、RenderRequests 与录制上下文 RenderContext
-    ├── pipeline_registry.rs     # PipelineRegistry (WorkerPool LPT 并行编译 + .vkcache) 与 FeatureStorage
-    ├── systems.rs & systems/    # RenderSystemGraph 拓扑执行、显式 frame_slot、瞬态池 Pass 级反馈与并行 Secondary 审计录制
-    ├── config.rs & viewport.rs  # RenderConfig、多视口 ViewportState 与 ReconstructionProvider 抽象
+    ├── context.rs               # RenderSystem 三阶段契约、RenderRequests、不透明 SecondaryRenderEncoder 与 RenderContext
+    ├── pipeline_registry.rs     # PipelineRegistry (RhiPipelineBuilder + WorkerPool LPT 并行编译 + .vkcache) 与 FeatureStorage
+    ├── systems.rs & systems/    # RenderSystemGraph 拓扑执行、显式 frame_slot、瞬态池 Pass 级反馈与零 downcast 资源审计
+    ├── config.rs & viewport.rs  # RenderConfig、多视口 ViewportState 与基于 NativeDeviceHandle 的零 Vulkan ReconstructionProvider
     ├── exposure.rs              # ISO 12232 EV100 物理相机曝光与预曝光增益计算
     ├── lighting_luts/           # STBN 8-帧分层模拟退火蓝噪声、Karis Split-Sum BRDF 与 Heitz 逆 LTC 表
     ├── tessellation.rs          # 560+120 规范三角形非等边欧氏嵌入重网格化与 snap_at_edges 无裂缝查表器
@@ -51,6 +51,7 @@ crates/engine-render-core/
   - `GpuCamera` (**880 B**, 外包 `CameraPacket` **1072 B**，尾挂 `root_addresses: [u64; 16]` 与 `stream_addresses: [u64; 8]` 分 Bank 指针表)、`GpuDrawInstance` (**112 B**)、`GpuInstancePatch` (**128 B**)、`GpuMaterial` (**240 B**)、`GpuMeshTableEntry` (**40 B**)、`GpuPrevModel` (**48 B**)、`GpuLight` (**64 B**, 64B 缓存行对齐)、`GpuAssemblyPart` (**80 B**)、`GpuVisFrameDesc` (**200 B**, 25 个根 BDA 指针)、`GpuVsmFrame` (**192 B**)、`GpuAtmosphereParams` (**96 B** `AtmosphereFrame`)、`GpuStylizedParams` (**112 B**)、`GpuRvtStamp` (**64 B**)、`GpuRvtVolume` (**96 B**) / `GpuRvtVolumeTable` (**400 B**)。
   - 间接调度核心表 `cluster_args` (**1296 B** = `324 × u32`)、遥测回读包 `GpuFeedbackPacket` (**568 B** = `142 × u32`)、流式开放寻址原子请求哈希表 `FEEDBACK_BYTES` (**32,776 B** = `1 + 4096` 个 8B 桶)。
   - **按需显存与瞬态队列架构（P1-1）**：12 条可见性中间队列与 5 条 VSM 阴影队列通过 `buf::*` 类型键由 `TransientBufferPool` 帧内别名装箱；`.ndag` 流式页池改为 `8 × 32 MiB` 按需增长 Bank（启动 0 分配）；`brick_vis/soft_pass1/2_buf` 启动挂载 64 B 共享哑缓冲，仅当场景存在体素资产（`has_voxel_bricks()`）时惰性分配；`DirtyPatches` 与 `SkinsBank` 从 `512 KiB` 起按 $2\times$ 动态扩容；`FrameRenderTargets::compute_buffers` 升级为 `CachedComputeBuffer`，支持尺寸/用途变化自动重分配与 32 帧未访问 LRU 自动 GC（实测 `meadow` 总 live VRAM 从 `1726.92 MiB` 直降至 **`1011.74 MiB`**）。
+- **Layer 2 → Layer 3 严格零 Vulkan 泄漏边界（P2-1）**：`PipelineRegistry::compile_graphics_batch` 通过 `&mut dyn engine_rhi::RhiPipelineBuilder` 编译，`SecondaryRenderEncoder<'a>` 对外隐藏 `SecondaryRecorder`，`reconstruction.rs` 通过 `NativeDeviceHandle` 零导入 `engine_rhi_vulkan`，全部 6 处 `ResourceFrame` 向下转型替换为 `ResourceAuditFrame::{audit_sampled_slot, audit_device_address}`，并由 `module_boundaries.rs` 源码扫描永久锁定。
 - **`RenderSystem` 去中心化三阶段生命周期**：
   1. `request_resources(&self, &mut RenderRequests)`：在 TLAS 与共享服务准备前通过开放 `TypeId` 集合声明跨特性需求（零特性间直接导入）；
   2. `is_enabled(&self, &RenderContext) -> bool`：判定当帧是否激活；

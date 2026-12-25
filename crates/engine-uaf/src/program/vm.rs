@@ -30,6 +30,7 @@ pub(crate) struct EvaluationVm {
     cache: Vec<CompactPose>,
     mesh_a: Vec<glam::Quat>,
     mesh_b: Vec<glam::Quat>,
+    sources_scratch: Vec<walk::Edge>,
 }
 enum Work {
     Visit(usize),
@@ -128,7 +129,7 @@ impl EvaluationVm {
                         let target_node = graph.branches[slot].inputs[route.blend.target];
                         if edges.iter().any(|e| e.child == target_node) {
                             let mut sum = 0.0f32;
-                            let mut sources = Vec::new();
+                            self.sources_scratch.clear();
                             for (idx, (&child, &w)) in graph.branches[slot]
                                 .inputs
                                 .iter()
@@ -137,7 +138,7 @@ impl EvaluationVm {
                             {
                                 if idx != route.blend.target && w > 0. {
                                     sum += w;
-                                    sources.push(walk::Edge {
+                                    self.sources_scratch.push(walk::Edge {
                                         child,
                                         alpha: w / sum,
                                         mask: Mask::FullBody,
@@ -146,7 +147,7 @@ impl EvaluationVm {
                                     });
                                 }
                             }
-                            if let Some((first_src, rest_src)) = sources.split_first() {
+                            if let Some((first_src, rest_src)) = self.sources_scratch.split_first() {
                                 self.pending.push(Work::Run(Task::BranchRecord(slot)));
                                 self.pending.push(Work::Visit(target_node));
                                 self.pending.push(Work::Run(Task::Push));
