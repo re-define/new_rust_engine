@@ -12,7 +12,9 @@
 
 1. **`System -> Emitter -> Module Stack -> Renderer` 声明式特效模型（`asset`）**：支持循环/单次发射器、三路发射率（瞬时 Burst / 每秒 Rate / 每米移动 Per-Meter）、6 类生成形状（点/球/环面/圆锥/盒/圆柱）、4 节点颜色与尺寸曲线、力场模块栈（重力、阻尼、3D Curl Noise、绕轴漩涡、点吸引子、地面弹性反弹）以及 Sprite（7 种程序化 SDF 形态）、Ribbon 与动态光源三类渲染器。
 2. **零耦合事件通道（`VfxDataChannel`）**：动画通知（UAF）、移动与战斗逻辑仅向通道压入 `VfxBurstEvent` 或 `VfxLightningEvent`，无需直接持有渲染或 GPU 资源引用。
-3. **零延迟绑骨双边刀光丝带与正弦包络闪电弧（`runtime`）**：在 `BoneSockets` 更新后同步采样武器根部与剑尖双轨大世界坐标，执行均匀三次 Catmull-Rom 曲面细分生成平滑刀光网格，并在 `tick_and_compile` 中统一转换为相机相对 FP32 坐标交付 `render-effects::NiagaraStage`。
+3. **完整声明式资产管线与零延迟绑骨丝带（`runtime`）**：
+   - `VfxWorld` 完整支持 `VfxRenderer::Sprite` / `VfxRenderer::Ribbon`（含双边线段或宽度展开轨迹采样）/ `VfxRenderer::Light`、`SimSpace::World / Local`（附 16-bit 稳定 `emitter_uid` 驱动 GPU 端实时局部空间追踪）、`SimTarget::GpuCompute / Stateless`、实体挂载系统（`spawn_attached_system` + `sync_attached_instances`）以及视距外裁剪时同步推进 `fired_bursts` 与 `prev_origin` 防止靠近瞬间过期 Burst 炸开；
+   - 在 `BoneSockets` 更新后同步采样附着实体与武器根部/剑尖双轨大世界坐标，执行均匀三次 Catmull-Rom 曲面细分生成平滑刀光网格，并在 `tick_and_compile` 中统一转换为相机相对 FP32 坐标交付 `render-effects::NiagaraStage`。
 4. **内置战斗技能特效预设库（`presets`）**：提供烈焰斩击、雷霆冲刺、奥术蓄力法阵、新星震地与双螺旋风涡 5 套多发射器组合特效。
 
 ---
@@ -41,7 +43,7 @@ crates/engine-vfx/src/
 | `#[repr(C)]` 结构体 | 精确大小 | 核心布局说明 |
 | :--- | :---: | :--- |
 | `GpuVfxParticle` | **208 B** (`13 × 16 B`) | 含相机相对 `pos_age`、`vel_life`、`size_rot`、曲线节点、力场参数、朝向四元数与 `flags_seed` |
-| `GpuVfxEmitterDesc` | **256 B** (`16 × 16 B`) | 相机相对 `origin_scale`、`rotation`、重力/阻力、Curl Noise/相对地面高度、漩涡轴、吸引子、反弹恢复系数、`color_stops: [[f32; 4]; 4]` 与 `size_stops` |
+| `GpuVfxEmitterDesc` | **256 B** (`16 × 16 B`) | 相机相对 `origin_scale`、`rotation`、重力/阻力、Curl Noise/相对地面高度、漩涡轴、吸引子、反弹恢复系数、`render_flags[3]`（bit0 地面反弹 / bit1 `SimSpace::Local` / bit2 `SimTarget::Stateless`）、`pad0[0]`（16-bit `emitter_uid`）、`color_stops: [[f32; 4]; 4]` 与 `size_stops` |
 | `GpuVfxSpawnBatch` | **112 B** (`7 × 16 B`) | `header: [emitter_idx, count, shape_kind, vel_kind]`、形状参数、初始速度锥、寿命/尺寸范围与随机种子 |
 | `GpuVfxRibbonQuad` | **112 B** (`7 × 16 B`) | 双边四边形四个相机相对顶点 `(p0, p1, p2, p3)` + `u0/u1`、噪声侵蚀、UV 滚动速度、首尾颜色与材质风格参数 |
 | `VfxDynamicLight` | **48 B** | `world_pos: DVec3` (24 B) + `color: [f32; 3]` + `intensity` + `radius`（自动注入当帧场景点光源列表） |

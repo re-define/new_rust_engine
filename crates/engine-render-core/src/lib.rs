@@ -11,7 +11,7 @@ mod signals;
 pub use exposure::CameraExposure;
 pub mod geometry_streaming;
 pub mod gpu_scene;
-pub mod layout;
+pub use engine_gpu_abi as layout;
 pub mod lighting_luts;
 pub mod paging;
 pub mod pipeline_registry;

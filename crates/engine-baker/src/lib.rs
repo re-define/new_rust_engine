@@ -82,11 +82,11 @@ pub fn bake_assets_for_registry(
         report.csv_rows.push(cost.row);
     }
 
-    // Pre-bake the material texture set with its declared usage.
+    // Pre-bake the material texture set with its declared usage in parallel on `workers`.
     let mut tex_jobs: Vec<(Arc<TextureAsset>, TextureUsage)> = Vec::new();
     let mut seen_tex_usage: HashSet<(u64, TextureUsage)> = HashSet::new();
     for (_, mat) in assets.iter::<MaterialAsset>() {
-        let slots: [(Option<_>, TextureUsage); 7] = [
+        let slots: [(Option<_>, TextureUsage); 8] = [
             (mat.albedo_tex, mat.albedo_usage()),
             (mat.uv_lut_tex, TextureUsage::LutPalette),
             (mat.normal_tex, TextureUsage::NormalMap),
@@ -94,6 +94,7 @@ pub fn bake_assets_for_registry(
             (mat.detail_tex_a, TextureUsage::Color),
             (mat.detail_tex_b, TextureUsage::Color),
             (mat.detail_tex_c, TextureUsage::Color),
+            (mat.displacement_tex, TextureUsage::LinearData),
         ];
         for (opt_h, usage) in slots {
             if let Some(th) = opt_h
@@ -105,8 +106,13 @@ pub fn bake_assets_for_registry(
         }
     }
     report.vtex_total = tex_jobs.len();
-    for (tex, usage) in &tex_jobs {
-        let hit = bake_texture(tex, *usage, true, vtex_dir)?;
+    let tex_results: Vec<_> = (0..tex_jobs.len()).map(|_| OnceLock::new()).collect();
+    workers.parallel_for_with_priority(JobPriority::Background, tex_jobs.len(), 1, |idx, _| {
+        let (ref tex, usage) = tex_jobs[idx];
+        tex_results[idx].get_or_init(|| bake_texture(tex, usage, true, vtex_dir));
+    });
+    for result in tex_results {
+        let hit = result.into_inner().context("missing vtex worker result")??;
         if hit {
             report.vtex_hits += 1;
         } else {
@@ -234,6 +240,53 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert!(lines[1].starts_with("\"a\""));
         assert!(lines[2].starts_with("\"b\""));
+        Ok(())
+    }
+
+    #[test]
+    fn bake_assets_includes_eighth_displacement_texture_slot_in_parallel() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let baked_dir = dir.path().join("baked");
+        let vtex_dir = dir.path().join("vtex");
+        let assets = AssetRegistry::new();
+        let albedo = assets.insert_named(
+            "albedo",
+            TextureAsset {
+                name: "albedo".into(),
+                width: 4,
+                height: 4,
+                rgba8: vec![200u8; 4 * 4 * 4],
+                srgb: true,
+            },
+        );
+        let disp = assets.insert_named(
+            "disp",
+            TextureAsset {
+                name: "disp".into(),
+                width: 4,
+                height: 4,
+                rgba8: vec![128u8; 4 * 4 * 4],
+                srgb: false,
+            },
+        );
+        let mat = MaterialAsset {
+            albedo_tex: Some(albedo),
+            displacement_tex: Some(disp),
+            ..Default::default()
+        };
+        assets.insert_named("test_mat", mat);
+
+        let workers = WorkerPool::new("baker-test", 2);
+        let mut seen = HashSet::new();
+        let rep1 = bake_assets_for_registry(&assets, &workers, &baked_dir, &vtex_dir, &mut seen)?;
+        assert_eq!(rep1.vtex_total, 2, "must bake both albedo and displacement_tex");
+        assert_eq!(rep1.vtex_baked, 2);
+        assert_eq!(rep1.vtex_hits, 0);
+
+        let rep2 = bake_assets_for_registry(&assets, &workers, &baked_dir, &vtex_dir, &mut seen)?;
+        assert_eq!(rep2.vtex_total, 2);
+        assert_eq!(rep2.vtex_baked, 0);
+        assert_eq!(rep2.vtex_hits, 2);
         Ok(())
     }
 }

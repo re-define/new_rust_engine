@@ -34,7 +34,7 @@ crates/engine-rhi-vulkan/src/
 ├── commands/                   # WorkerCommandPools 无锁二维池、SecondaryRecorder 与 ImmediateCommands
 ├── convert.rs & barriers.rs    # RHI <-> ash::vk 映射与 Sync2 全局单 VkMemoryBarrier2 折叠器
 ├── rhi_thread/                 # 独立提交线程、4-Timeline 同步状态机、双路径纹理上传、状态去重与 Present
-├── validation/                 # ResourceValidation 代际资源存活账本、BDA 区间树、别名与 BC 块边界逐帧审计
+├── validation/                 # ResourceValidation 代际资源存活账本、BDA 区间树、audit_pass 预折叠校验、别名与 BC 块边界逐帧审计
 ├── ray_tracing.rs              # VK_KHR_acceleration_structure RayBottomLevel 与 64B RayInstance
 ├── mega/                       # VK_NV_cluster_acceleration_structure rev 4 ABI、CLAS 模板批量实例化与 RayTopLevel
 └── vulkan_interop.rs           # 供 render-ngx 原生 SDK 使用的窄原始句柄桥接层

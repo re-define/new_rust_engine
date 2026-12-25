@@ -56,5 +56,5 @@ B_{\text{stream\_disk}} = \sum_{p \in \text{StreamPages}} p.\text{bulk\_size}, \
 B_{\text{decoded}} = \sum_{p} \bigl(p.\text{page\_size} + p.\text{fixup\_size}\bigr)
 $$
 
-3. **材质语义二元组 `(AssetId, TextureUsage)` 纹理烘焙**：
-   扫描所有 `MaterialAsset` 的纹理引用及各自对应的 `TextureUsage`（同一张贴图若同时作为普通颜色与特定阈值 `Cutout(threshold)` 使用会拥有独立校准 Mip 链），去重后调用 `bake_texture(tex, usage, /*force_persist*/ true, vtex_dir)` 写入 `.vtex` 缓存。
+3. **全 8 槽材质语义二元组 `(AssetId, TextureUsage)` 并行纹理烘焙**：
+   扫描所有 `MaterialAsset` 的全部 **8 个纹理槽**（`albedo_tex`、`uv_lut_tex`、`normal_tex`、`orm_tex`、`detail_tex_a/b/c` 以及 `displacement_tex [LinearData]`）及各自对应的 `TextureUsage`（同一张贴图若同时作为普通颜色与特定阈值 `Cutout(threshold)` 使用会拥有独立校准 Mip 链），去重后通过 `workers.parallel_for_with_priority(JobPriority::Background, ...)` 并行调用 `bake_texture(tex, usage, /*force_persist*/ true, vtex_dir)` 写入 `.vtex` 缓存。

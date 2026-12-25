@@ -160,6 +160,7 @@ impl RenderThread {
                     rhi,
                     pipeline,
                     slot_in_flight_tl: [0u64; MAX_FRAMES_IN_FLIGHT],
+                    submission_seq: 0,
                     has_swapchain,
                     applied_reload_epoch: 0,
                 };
@@ -347,6 +348,10 @@ struct RenderWorker {
     rhi: RhiThread,
     pipeline: RenderSystemGraph,
     slot_in_flight_tl: [u64; MAX_FRAMES_IN_FLIGHT],
+    /// Monotonic RHI submission counter driving `frame_slot = submission_seq % MAX_FRAMES_IN_FLIGHT`.
+    /// Decoupled from `snapshot.time.frame_id` so multi-viewport recording on the same frame never
+    /// clashes on `WorkerCommandPools` or host-mapped `frame_bufs`.
+    submission_seq: u64,
     has_swapchain: bool,
     applied_reload_epoch: u64,
 }
@@ -360,11 +365,12 @@ impl RenderWorker {
     ) -> Result<FrameOutput> {
         let tr = self.workers.trace.frame(snapshot.time.frame_id);
         let _frame = tr.span("Frame", "Render");
-        let frame_slot = (snapshot.time.frame_id as usize) % MAX_FRAMES_IN_FLIGHT;
         self.workers.set_frame_index(snapshot.time.frame_id);
 
-        // 0. Wait ONLY for THIS frame slot's previous GPU execution (Frame N - MAX_FRAMES_IN_FLIGHT),
-        //    NEVER waiting for Frame N - 1 currently executing on the GPU!
+        // 0. Acquire the next monotonic submission slot and wait ONLY for its previous GPU timeline
+        //    (never waiting on the other in-flight slot and never clashing across same-frame viewports).
+        let frame_slot = (self.submission_seq as usize) % MAX_FRAMES_IN_FLIGHT;
+        self.submission_seq = self.submission_seq.wrapping_add(1);
         let t_wait = Instant::now();
         if self.slot_in_flight_tl[frame_slot] > 0 {
             let _wait = tr.span("Render", "WaitGPUSlot");
@@ -382,6 +388,7 @@ impl RenderWorker {
             gpu_scene: &mut self.gpu_scene,
             assets: &self.assets,
             transfer: &mut self.transfer,
+            frame_slot,
             readback_rgba,
             has_swapchain: self.has_swapchain,
             gpu_profiler_active: self.rhi.gpu_profiler.is_enabled(),

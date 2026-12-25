@@ -18,7 +18,7 @@
 
 ### 1.2 64 KiB `SpatialBlock` 缓存行对齐 SoA 布局（`engine-world/src/block_soa.rs`）
 
-`WorldMemoryArena` 一次性预分配 64B 对齐的连续物理块池，每块固定 **`65,536 B`（64 KiB）**，容纳 **`736` 个实体**，每条 SoA 列首地址严格对齐 64-byte CPU Cache Line：
+`WorldMemoryArena` 一次性预分配 64B 对齐的连续物理块池（附 `allocated_bitmap: Vec<u64>` 实现 $O(1)$ 双重释放强断言，并提供排除头 64 B `BlockHeader` 的安全载荷视图 `block_payload` / `block_payload_mut`），每块固定 **`65,536 B`（64 KiB）**，容纳 **`736` 个实体**，每条 SoA 列首地址严格对齐 64-byte CPU Cache Line：
 
 ```text
 Offset 0      [ BlockHeader (64 B, align 64): block_id, chunk_slot, archetype_id, count, next_block, version ]
@@ -82,7 +82,7 @@ $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}}
 
 ## 4. 跨 Rust $\leftrightarrow$ Slang 单源生成的 25 个 GPU C-ABI 结构体总表
 
-以下 25 个结构体由 `crates/engine-shader-build/src/structs.rs` 单一真相源定义，在编译期同时生成 `OUT_DIR/engine_structs.slang`（供 Slang `-fvk-use-scalar-layout` 直接包含）与 `OUT_DIR/engine_struct_checks.rs`（逐字段校验 Rust `size_of` 与 `offset_of!`）：
+跨语言布局常量与 Cluster DAG 硬限制由零依赖 Layer 0 Crate `crates/engine-gpu-abi/src/lib.rs` 统一定义（导出 `OUT_DIR/engine_layout.slang`）；以下 25 个结构体由 `crates/engine-shader-build/src/structs.rs` 单一真相源定义，在编译期同时生成 `OUT_DIR/engine_structs.slang`（供 Slang `-fvk-use-scalar-layout` 直接包含）与 `OUT_DIR/engine_struct_checks.rs`（逐字段校验 Rust `size_of` 与 `offset_of!`）：
 
 | # | Slang 结构体名 | Rust 对应路径 | 精确字节数 | 核心字段与位域摘要 |
 | :-: | :--- | :--- | :---: | :--- |
@@ -120,5 +120,5 @@ $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}}
 | :--- | :--- | :---: | :--- |
 | **硬件光追 (`engine-rhi-vulkan`)** | `RayInstance` | **64 B** | 标准 `VkAccelerationStructureInstanceKHR`（3×4 行矩阵 48B + 自定义索引/掩码/SBT/标志 8B + BLAS/CLAS 地址 8B） |
 | **NV CLAS rev 4 (`mega/abi.rs`)** | `Template / Instantiate / Bottom` | **72 / 32 / 16 B** | `VK_NV_cluster_acceleration_structure` 间接模板构建、实例化与集群 BLAS 构建参数 |
-| **Niagara VFX (`engine-vfx`)** | `GpuVfxParticle / EmitterDesc / SpawnBatch / RibbonQuad` | **208 / 256 / 112 / 112 B** | 65K GPU 粒子池、发射器常量、生成批次与双边 Catmull-Rom 刀光/闪电四边形（`bytemuck::Pod` 静态大小断言） |
+| **Niagara VFX (`engine-vfx` / `render-effects`)** | `GpuVfxParticle / EmitterDesc / SpawnBatch / RibbonQuad / VfxStateHeader / VfxAlphaBuckets / NiagaraSimPush` | **208 / 256 / 112 / 112 / 64 / 2048 / 96 B** | 65K GPU 粒子池、发射器常量（含 `SimSpace::Local` / `SimTarget::Stateless` 位与 `emitter_uid`）、生成批次、双边 Catmull-Rom 刀光/闪电四边形与 256 桶对数深度计数排序缓冲（`bytemuck::Pod` 静态大小断言） |
 | **NVIDIA NGX (`render-ngx`)** | `native::Image` / `native::Frame` | **32 B / 464 B** | Rust `native.rs` 与 C++17 `bridge.cpp` 双端 `static_assert` 锁定的 DLSS-SR / DLSS-RR 评估帧包 |

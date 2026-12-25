@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 2 — 渲染硬件接口与图编译层（Render-Thread Framework, Persistent GPUScene, Hybrid RayScene, NDAG & SVT/RVT Runtime）
 - **Crate 路径**：`crates/engine-render-core`
-- **工作区依赖**：`engine-core`、`engine-jobs`、`engine-assets`、`engine-world`、`engine-vfx`、`engine-telemetry`、`engine-rhi`、`engine-rhi-vulkan`、`engine-rdg`（构建依赖 `engine-shader-build`）。
+- **工作区依赖**：`engine-core`、`engine-gpu-abi`、`engine-jobs`、`engine-assets`、`engine-world`、`engine-vfx`、`engine-telemetry`、`engine-rhi`、`engine-rhi-vulkan`、`engine-rdg`（构建依赖 `engine-gpu-abi`、`engine-shader-build`）。
 
 ---
 
@@ -25,13 +25,12 @@
 crates/engine-render-core/
 ├── build.rs                     # 内容哈希缓存烘焙 4 MiB STBN 图集 + 编译 5 个核心维护 Slang Compute Shader
 └── src/
-    ├── lib.rs                   # 顶层重导出门面 (含 pub use engine_rdg as rdg)
-    ├── layout.rs                # 跨 Rust/Slang 单一真相源常量表、cluster_args(1296B) 与 GpuFeedbackPacket(568B)
+    ├── lib.rs                   # 顶层重导出门面 (含 pub use engine_gpu_abi as layout 与 pub use engine_rdg as rdg)
     ├── products.rs              # 80+ prod::* 强类型 GraphProduct、类型校验 BufferKey<T> 与开放 DemandSet
     ├── blackboard.rs            # RenderBlackboard 帧内 RDG 句柄交换板与 TypeId 扩展槽
     ├── context.rs               # RenderSystem 三阶段契约、RenderRequests 与录制上下文 RenderContext
     ├── pipeline_registry.rs     # PipelineRegistry (WorkerPool LPT 并行编译 + .vkcache) 与 FeatureStorage
-    ├── systems.rs & systems/    # RenderSystemGraph 拓扑执行、瞬态池绑定与并行 Secondary Compute 录制
+    ├── systems.rs & systems/    # RenderSystemGraph 拓扑执行、显式 frame_slot、瞬态池 Pass 级反馈与并行 Secondary 审计录制
     ├── config.rs & viewport.rs  # RenderConfig、多视口 ViewportState 与 ReconstructionProvider 抽象
     ├── exposure.rs              # ISO 12232 EV100 物理相机曝光与预曝光增益计算
     ├── lighting_luts/           # STBN 8-帧分层模拟退火蓝噪声、Karis Split-Sum BRDF 与 Heitz 逆 LTC 表

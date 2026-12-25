@@ -188,12 +188,14 @@ crates/engine-uaf/src/
 
 ## 4. 核心算法与数学公式
 
-### 4.1 5 模式骨骼位移重定向与网格旋转空间混合（`abstract_skeleton`）
-- **5 模式位移重定向**：记采样平移 $\mathbf{t}_{\text{anim}}$、源绑定平移 $\mathbf{t}_{\text{src}}$（长 $L_s$）、目标绑定平移 $\mathbf{t}_{\text{tgt}}$（长 $L_t$）：
-  - `Animation`：$\mathbf{t}_{\text{anim}}$；`Skeleton`：$\mathbf{t}_{\text{tgt}}$；
-  - `AnimationScaled`：$\mathbf{t}_{\text{anim}}\cdot (L_t / L_s)$；
+### 4.1 5 模式骨骼位移重定向、最短弧 `nlerp` 展示插值与网格旋转空间混合（`abstract_skeleton` & `traits/presentation`）
+- **5 模式位移重定向（已接入 FK 热路径 `local_matrix`）**：`SkeletonBankBinding::build` 从 `AbstractSkeletonSetBinding` 与可选 `MotionBank::bind_translations` 预提取每骨 `retarget_modes` 与 `source_bind_translations`。记采样平移 $\mathbf{t}_{\text{anim}}$、源绑定平移 $\mathbf{t}_{\text{src}}$（长 $L_s$）、目标绑定平移 $\mathbf{t}_{\text{tgt}}$（长 $L_t$）：
+  - `Animation`：$\mathbf{t}_{\text{anim}}$；`Skeleton`：$\mathbf{t}_{\text{tgt}}$（保留显式臀部/附加通道位移）；
+  - `AnimationScaled`：$\mathbf{t}_{\text{anim}}\cdot (L_t / L_s)$（零长退化骨自动回退增量平移）；
   - `AnimationRelative`：$\mathbf{t}_{\text{tgt}} + (\mathbf{t}_{\text{anim}} - \mathbf{t}_{\text{src}})$；
   - `OrientAndScale`：$(q_{\text{arc}}\cdot\mathbf{t}_{\text{anim}})\cdot (L_t / L_s)$，其中 $q_{\text{arc}} = \operatorname{rotation\_arc}(\mathbf{t}_{\text{src}}/L_s,\ \mathbf{t}_{\text{tgt}}/L_t)$。
+- **远景降频最短弧单位 `nlerp` 与稳态快路径（`presentation.rs`）**：`display_pose` 对节流端点四元数执行带半球符号对齐（`a.dot(b) < 0` 取 `-b`）与归一化的 `nlerp_shortest`，杜绝大角度摆动中间帧的肢体缩放畸变；`advance_display` 在稳态无输入/事件/受击变更的节流帧走 `EvaluationGraph::try_advance_throttled_steady_state` 轻量时钟推进快路径，保留受击/着地/状态跳变零延迟唤醒。
+- **稀疏 `PoseHistory` 与 `root_bone_recovery_time_s`（`history.rs`）**：当 `PoseHistoryConfig::collected_bones` 非空且外部未强制 `HistoryScope::Full` 时自动启用稀疏 `Samples::Subset`（合并 `foot_joints` 保证 `foot_features()` 等价）；`InteractionAlign` 结束残留误差通过 `inject_root_offset` / `tick_root_recovery` 按指数衰减在 `root_bone_recovery_time_s` 内平滑回收。
 - **`MeshSpace` Slerp**：先按拓扑序累积 $Q_i^{\text{mesh}} = Q_{p(i)}^{\text{mesh}}\cdot q_i^{\text{local}}$，逐关节球面插值 $Q_i^{\text{out}} = \operatorname{slerp}(Q_{a,i}^{\text{mesh}}, Q_{b,i}^{\text{mesh}}, \alpha_i)$ 后，按逆拓扑序还原局部旋转 $q_i^{\text{local}} = (Q_{p(i)}^{\text{out}})^* \cdot Q_i^{\text{out}}$，彻底消除下半身脊柱扭转对上半身瞄准/持握层的连带偏航。
 
 ### 4.2 Welford 共享通道方差 Z-Score 归一化与 PCA KD-Tree / VP-Tree 剪枝

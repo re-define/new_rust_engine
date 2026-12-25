@@ -127,6 +127,11 @@ impl EngineRuntime {
             self.render_config.stylized = styl;
         }
         if let Some(mut vfx) = self.world.remove_resource::<engine_vfx::VfxWorld>() {
+            vfx.sync_attached_instances(|entity| {
+                let pos = self.world.world_position(entity)?;
+                let rot = self.world.get_row(entity)?.transform.rot();
+                Some((pos, rot))
+            });
             vfx.sample_attached_ribbons(|entity| {
                 let pos = self.world.world_position(entity)?;
                 let rot = self.world.get_row(entity)?.transform.rot();

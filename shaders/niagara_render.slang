@@ -96,6 +96,13 @@ SpriteVertOut vs_sprite(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     uint shape = flags & 0xFFu;
     uint blend = (flags >> 8u) & 0xFu;
     uint align = (flags >> 12u) & 0xFu;
+    bool isLocal = (flags & VFX_FLAG_LOCAL_SPACE) != 0u;
+    float3 worldCenter = isLocal
+        ? (p.vortex_origin.xyz + quatRotate(p.orient_quat, p.pos_age.xyz))
+        : p.pos_age.xyz;
+    float3 worldVel = isLocal
+        ? quatRotate(p.orient_quat, p.vel_life.xyz)
+        : p.vel_life.xyz;
 
     // 2 triangles per quad: 0,1,2 and 2,1,3
     static const float2 kCorners[6] = {
@@ -114,9 +121,9 @@ SpriteVertOut vs_sprite(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     float halfH = size * 0.5;
 
     if (align == VFX_ALIGN_VELOCITY) {
-        float speed = length(p.vel_life.xyz);
-        float3 vDir = speed > 0.05 ? (p.vel_life.xyz / speed) : camUp;
-        float3 toCam = normalize(-p.pos_age.xyz + float3(0, 1e-4, 0));
+        float speed = length(worldVel);
+        float3 vDir = speed > 0.05 ? (worldVel / speed) : camUp;
+        float3 toCam = normalize(-worldCenter + float3(0, 1e-4, 0));
         float3 side = cross(vDir, toCam);
         if (length(side) < 1e-4) side = camRight;
         rightAxis = normalize(side);
@@ -128,7 +135,7 @@ SpriteVertOut vs_sprite(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
         rightAxis = float3(c, 0.0, s);
         upAxis    = float3(-s, 0.0, c);
     } else if (align == VFX_ALIGN_AXIS_Y) {
-        float3 toCam = normalize(float3(-p.pos_age.x, 0.0, -p.pos_age.z) + float3(1e-4, 0, 0));
+        float3 toCam = normalize(float3(-worldCenter.x, 0.0, -worldCenter.z) + float3(1e-4, 0, 0));
         rightAxis = normalize(cross(float3(0, 1, 0), toCam));
         upAxis    = float3(0, 1, 0);
         halfH     = size * 0.5 * max(1.0, p.size_rot.w);
@@ -146,7 +153,7 @@ SpriteVertOut vs_sprite(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
         upAxis    = camRight * s + camUp * c;
     }
 
-    float3 worldPos = p.pos_age.xyz + rightAxis * (corner.x * halfW) + upAxis * (corner.y * halfH);
+    float3 worldPos = worldCenter + rightAxis * (corner.x * halfW) + upAxis * (corner.y * halfH);
     o.pos   = mul(cam.view_proj, float4(worldPos, 1.0));
     o.uv    = uv;
     o.color = col;
@@ -326,6 +333,15 @@ float4 fs_ribbon(RibbonVertOut inp) : SV_Target0 {
         float3 col = inp.color.rgb * energy + float3(core * coreBoost * 0.65) * max(inp.color.r, max(inp.color.g, inp.color.b)) * endFade * depthFade;
         if (energy <= 1e-4) discard;
         return float4(max(col, 0.0), 1.0);
+    }
+
+    if (style == VFX_RIBBON_SMOKE) {
+        float edge = sin(saturate(v) * 3.14159265);
+        float n = fbm2(float2(u * 4.5 - timeS * uvScroll, v * 3.0));
+        float tailFade = pow(saturate(1.0 - u), 1.4) * smoothstep(0.0, 0.06, u);
+        float density = saturate(edge * (0.45 + 0.75 * n) * tailFade * inp.color.a * depthFade);
+        if (density <= 1e-3) discard;
+        return float4(max(inp.color.rgb * density, 0.0), density);
     }
 
     // BladeSlash / EnergyBeam: razor-sharp cutting edge along blade tip (v -> 1), tapering wispy plasma tail (u -> 1)

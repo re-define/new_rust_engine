@@ -25,6 +25,10 @@ pub struct SkeletonBankBinding {
     pub full_body: Option<crate::FullBodyRig>,
     /// Scale and translation never change for rotation-only animation channels.
     pub bind_trs: Vec<(Vec3, Vec3)>,
+    /// Per-joint UE6 `TranslationRetargetMode` baked from `AbstractSkeletonSetBinding`.
+    pub retarget_modes: Vec<crate::TranslationRetargetMode>,
+    /// Source clip bind-pose translations mapped to each concrete skeleton joint (defaults to target bind translation).
+    pub source_bind_translations: Vec<Vec3>,
     /// Bind-pose leg segment lengths `[[r_upper, r_lower], [l_upper, l_lower]]` in meters.
     pub leg_bone_lengths: [[f32; 2]; 2],
     /// UE6 AbstractSkeleton label binding resolved for this concrete skeleton.
@@ -105,6 +109,37 @@ impl SkeletonBankBinding {
             [bank_to_joint(r_ankle), bank_to_joint(l_ankle)],
         );
         let ankles_left_right = [bank_to_joint(l_ankle), bank_to_joint(r_ankle)];
+        let bind_trs: Vec<(Vec3, Vec3)> = skeleton
+            .bind_local_transforms
+            .iter()
+            .map(|m| {
+                let (scale, _, translation) = m.to_scale_rotation_translation();
+                (scale, translation)
+            })
+            .collect();
+        let retarget_lookup: HashMap<&str, crate::TranslationRetargetMode> = skeleton_abs
+            .set_binding
+            .bone_bindings()
+            .iter()
+            .map(|b| (b.bone_name.as_ref(), b.retarget_mode))
+            .collect();
+        let retarget_modes: Vec<crate::TranslationRetargetMode> = skeleton
+            .joint_names
+            .iter()
+            .map(|name| {
+                retarget_lookup
+                    .get(name.as_str())
+                    .copied()
+                    .unwrap_or(crate::TranslationRetargetMode::Skeleton)
+            })
+            .collect();
+        let source_bind_translations: Vec<Vec3> = (0..n)
+            .map(|j| {
+                joint_to_bank_bone[j]
+                    .and_then(|bi| bank.bind_translations.get(bi as usize).copied())
+                    .unwrap_or(bind_trs[j].1)
+            })
+            .collect();
         let mut binding = Self {
             lod: None,
             distant_lod: None,
@@ -115,14 +150,9 @@ impl SkeletonBankBinding {
                 .map(|m| m.inverse())
                 .collect(),
             joint_to_bank_bone,
-            bind_trs: skeleton
-                .bind_local_transforms
-                .iter()
-                .map(|m| {
-                    let (scale, _, translation) = m.to_scale_rotation_translation();
-                    (scale, translation)
-                })
-                .collect(),
+            bind_trs,
+            retarget_modes,
+            source_bind_translations,
             hip_joint_idx,
             full_body,
             leg_bone_lengths,
@@ -132,6 +162,13 @@ impl SkeletonBankBinding {
         };
         binding.rebuild_distant_lod(skeleton);
         binding
+    }
+
+    /// Override one joint's `TranslationRetargetMode` at runtime or in tests.
+    pub fn set_retarget_mode(&mut self, joint: usize, mode: crate::TranslationRetargetMode) {
+        if let Some(slot) = self.retarget_modes.get_mut(joint) {
+            *slot = mode;
+        }
     }
 
     /// Precomputed inverse of each joint's `inverse_bind_matrix` (model-space bind pose).
@@ -260,6 +297,8 @@ struct BankManifest {
     clips: Vec<BankClipEntry>,
     #[serde(default)]
     libraries: Vec<library::Library>,
+    #[serde(default)]
+    bind_translations: Vec<[f32; 3]>,
 }
 
 mod library;
@@ -337,6 +376,8 @@ pub struct MotionBank {
     pub attribute_schema: std::sync::Arc<crate::AttributeSchema>,
     /// Optional bank-space parent indices for `BlendRotationSpace::MeshSpace` conversion.
     pub bone_parents: Option<Vec<Option<u16>>>,
+    /// Optional source-rig local bind translations per bank bone (used for UE6 5-mode retargeting).
+    pub bind_translations: Vec<Vec3>,
 }
 
 impl Asset for MotionBank {
@@ -456,6 +497,11 @@ impl MotionBank {
         let graph = crate::AnimationGraph::load(dir, profile.as_ref(), fps, compile_env)?;
         let bone_parents =
             infer_default_bone_parents(&abstract_skeleton.label_binding, &manifest.bones);
+        let bind_translations: Vec<Vec3> = manifest
+            .bind_translations
+            .into_iter()
+            .map(Vec3::from)
+            .collect();
         let mut bank = Self {
             graph,
             clip_by_sample: vec![0; poses.len()],
@@ -478,6 +524,7 @@ impl MotionBank {
             abstract_skeleton,
             attribute_schema,
             bone_parents,
+            bind_translations,
         };
         // Compile the same prefix policy once, including low-motion fallback.
         let mut healthy = HashMap::new();

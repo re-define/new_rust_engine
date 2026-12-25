@@ -2,9 +2,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-#[path = "src/layout.rs"]
-#[allow(dead_code)]
-mod layout;
+use engine_gpu_abi as layout;
 
 #[path = "src/lighting_luts/blue_noise.rs"]
 mod blue_noise;

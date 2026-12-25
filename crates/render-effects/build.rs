@@ -25,6 +25,8 @@ fn main() {
         ShaderTarget::cs_entry("niagara_spawn", "niagara_sim", "cs_spawn"),
         ShaderTarget::cs_entry("niagara_clear_indirect", "niagara_sim", "cs_clear_indirect"),
         ShaderTarget::cs_entry("niagara_simulate", "niagara_sim", "cs_simulate"),
+        ShaderTarget::cs_entry("niagara_alpha_prefix", "niagara_sim", "cs_alpha_prefix"),
+        ShaderTarget::cs_entry("niagara_alpha_scatter", "niagara_sim", "cs_alpha_scatter"),
         ShaderTarget::raster(
             "NIAGARA_SPRITE_VERT",
             "niagara_render",

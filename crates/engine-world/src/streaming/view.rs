@@ -214,8 +214,31 @@ impl StreamPlan {
             qpos(p).hash(&mut h);
         }
         weighted.len().hash(&mut h);
+        let rot_deg = f64::from(self.cfg.rotation_quantization_deg);
+        let qdir = |dir: DVec3| -> (u8, i32, i32) {
+            let unit = dir.normalize_or_zero();
+            if unit == DVec3::ZERO {
+                return (0, 0, 0);
+            }
+            if rot_deg <= 1e-4 {
+                return (
+                    1,
+                    (unit.x * 1e6).round() as i32,
+                    (unit.z * 1e6).round() as i32,
+                );
+            }
+            let yaw = unit.z.atan2(unit.x).to_degrees();
+            let pitch = unit.y.clamp(-1.0, 1.0).asin().to_degrees();
+            (
+                2,
+                (yaw / rot_deg).floor() as i32,
+                (pitch / rot_deg).floor() as i32,
+            )
+        };
         for &s in weighted {
             qpos(s.position).hash(&mut h);
+            qdir(s.forward).hash(&mut h);
+            s.sector_half_angle_rad.to_bits().hash(&mut h);
             s.priority.hash(&mut h);
             s.target_state.hash(&mut h);
             s.radius_override_m.to_bits().hash(&mut h);
@@ -749,6 +772,33 @@ mod tests {
         assert_ne!(
             p0.quantized_hash(&[], &[], 1),
             p2.quantized_hash(&[], &[], 1)
+        );
+
+        let sector_east = StreamingSource {
+            position: DVec3::ZERO,
+            forward: DVec3::X,
+            priority: 10,
+            radius_override_m: 128.0,
+            sector_half_angle_rad: std::f32::consts::FRAC_PI_4,
+            target_state: Activated,
+        };
+        let sector_north = StreamingSource {
+            forward: DVec3::Z,
+            ..sector_east
+        };
+        let sector_wide = StreamingSource {
+            sector_half_angle_rad: std::f32::consts::FRAC_PI_2,
+            ..sector_east
+        };
+        assert_ne!(
+            p0.quantized_hash(&[], &[sector_east], 1),
+            p0.quantized_hash(&[], &[sector_north], 1),
+            "rotating a sector streaming source in place must invalidate quantized_hash"
+        );
+        assert_ne!(
+            p0.quantized_hash(&[], &[sector_east], 1),
+            p0.quantized_hash(&[], &[sector_wide], 1),
+            "changing sector_half_angle_rad must invalidate quantized_hash"
         );
     }
 }

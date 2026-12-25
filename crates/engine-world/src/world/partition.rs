@@ -64,7 +64,7 @@ impl WorldPartition {
             .configure_cell_grid(chunk_size_m, chunk_height_m);
     }
 
-    fn bump_structural_epoch(&mut self) {
+    pub(super) fn bump_structural_epoch(&mut self) {
         self.structural_epoch = self.structural_epoch.wrapping_add(1);
         self.last_stream_hash = None;
     }
@@ -389,6 +389,7 @@ impl World {
                     count.detail = count.detail.saturating_sub(1);
                 }
             }
+            count.detail += delta.runtime_entities.len();
         }
         count
     }
@@ -543,6 +544,31 @@ impl World {
             let loc = &mut self.registry.locations[id.index as usize];
             loc.source_row = slot.1 as u32;
             loc.source_layer = slot.0.kind() as u8;
+            if desired == ChunkResidency::Activated {
+                entered_ids.push(id);
+            }
+            stats.committed_entities += 1;
+        }
+        let runtime_descs: Vec<EntitySpawnDesc> = self
+            .persistence
+            .chunk_delta(coord)
+            .map(|delta| {
+                delta
+                    .runtime_entities
+                    .iter()
+                    .map(|rt| rt.desc.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (rt_idx, mut d) in runtime_descs.into_iter().enumerate() {
+            d.tags.insert(EntityTags::SPATIALLY_LOADED);
+            d.tags.remove(
+                EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE | EntityTags::PROXY_LAYER,
+            );
+            let id = self.spawn_inner(d, Some((coord, Layer::Detail)))?;
+            let loc = &mut self.registry.locations[id.index as usize];
+            loc.source_row = rt_idx as u32;
+            loc.source_layer = RUNTIME_PERSISTED_SOURCE_LAYER;
             if desired == ChunkResidency::Activated {
                 entered_ids.push(id);
             }
@@ -763,6 +789,13 @@ impl World {
                 self.toggle_residency(coord, desired);
             } else {
                 if !change.needs_rows(&self.partition.blueprints[&coord]) {
+                    let rt_count = self.spawn_count(coord, CellCounts::default());
+                    if !self.has_room(coord, rt_count.blocks()) {
+                        if budgeted {
+                            continue;
+                        }
+                        anyhow::bail!("no space for chunk {coord:?}");
+                    }
                     self.publish_rows(change, CellRows::default(), &mut stats)?;
                 } else {
                     if !self.commit_layer(change, &mut stats, budgeted.then_some(start))? {

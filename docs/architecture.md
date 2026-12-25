@@ -1,10 +1,10 @@
 # NewRustEngine 系统架构全景（System Architecture）
 
-本文档以工作区真实源码（Rust Edition `2024`、**30 个 Workspace Crates**、Vulkan 1.3 + Slang）为唯一事实基准，阐述引擎的分层拓扑、跨线程并发模型与单帧端到端数据流。
+本文档以工作区真实源码（Rust Edition `2024`、**31 个 Workspace Crates**、Vulkan 1.3 + Slang）为唯一事实基准，阐述引擎的分层拓扑、跨线程并发模型与单帧端到端数据流。
 
 ---
 
-## 1. 六层 30-Crate 单向依赖拓扑
+## 1. 六层 31-Crate 单向依赖拓扑
 
 引擎严格遵循自底向上的六层无环依赖架构，由 `crates/engine-runtime/tests/module_boundaries.rs` 在每次测试时强制校验：
 
@@ -15,7 +15,7 @@ flowchart TD
     L3["Layer 3 — 去中心化渲染特性层 (8 Crates, 互不依赖)<br/>render-geometry · render-material · render-shadow · render-lighting<br/>render-denoise · render-effects · render-post · render-ngx"]
     L2["Layer 2 — 渲染硬件接口与图编译层 (4 Crates)<br/>engine-render-core · engine-rdg · engine-rhi-vulkan · engine-rhi"]
     L1["Layer 1 — 资产与模拟领域层 (7 Crates)<br/>engine-assets · engine-procgen · engine-world<br/>engine-physics · engine-mover · engine-uaf · engine-vfx"]
-    L0["Layer 0 — 基础原语、任务调度与构建底座 (4 Crates)<br/>engine-core · engine-jobs · engine-telemetry · engine-shader-build"]
+    L0["Layer 0 — 基础原语、任务调度与构建底座 (5 Crates)<br/>engine-core · engine-gpu-abi · engine-jobs · engine-telemetry · engine-shader-build"]
 
     L5 --> L4
     L4 --> L3
@@ -31,7 +31,7 @@ flowchart TD
 
 | 层级 | Crate 数量 | 包含模块 | 核心职责与架构隔离铁律 |
 | :--- | :---: | :--- | :--- |
-| **Layer 0** | **4** | `engine-core`, `engine-jobs`, `engine-telemetry`, `engine-shader-build` | 64 KiB 连续内存池、代际句柄、无波次屏障 DAG 任务池与异步 I/O 池、无锁遥测/UI 桥、编译期 Slang $\to$ SPIR-V 与 25 个跨语言 C-ABI 生成器。 |
+| **Layer 0** | **5** | `engine-core`, `engine-gpu-abi`, `engine-jobs`, `engine-telemetry`, `engine-shader-build` | 64 KiB 连续内存池、代际句柄、零依赖跨语言 GPU 布局常量单源真值、无波次屏障 DAG 任务池与异步 I/O 池、无锁遥测/UI 桥、编译期 Slang $\to$ SPIR-V 与 25 个跨语言 C-ABI 生成器。 |
 | **Layer 1** | **7** | `engine-assets`, `engine-procgen`, `engine-world`, `engine-physics`, `engine-mover`, `engine-uaf`, `engine-vfx` | 开放资产注册表、`.ndag` v12 / `.vtex` v5 烘焙、程序化植物/岩体/HiGen、三态 World Partition + 32 KiB 分页并行 ECS、同步双 `Qbvh` 查询 + 异步 Rapier 刚体、Mover 2.0 运动学、UE6 UAF 动画 VM、Niagara 特效帧包编译。**零渲染器 / 零 Vulkan 依赖；`engine-uaf` 与 `engine-mover`/`engine-physics` 零直接依赖**。 |
 | **Layer 2** | **4** | `engine-rhi`, `engine-rhi-vulkan`, `engine-rdg`, `engine-render-core` | 零后端依赖的 `engine-rhi` 契约与 `engine-rdg` 四阶段多队列图编译器；Vulkan 1.3 单 Bindless + 64-bit BDA + 3 队列/4 Timeline 后端；`engine-render-core` 持久双端 `GPUScene`、混合 NV-CLAS/KHR `RayScene`、NDAG/SVT/RVT 流式与去中心化特性宿主。 |
 | **Layer 3** | **8** | `render-geometry`, `render-material`, `render-shadow`, `render-lighting`, `render-denoise`, `render-effects`, `render-post`, `render-ngx` | 每个渲染特性包各自编译私有 SPIR-V、通过 `PipelineRegistry` / `FeatureStorage` 自治管线与显存，仅通过 `RenderBlackboard` 与 `prod::*` 令牌交互。**特性包之间禁止互相依赖；除原生 C++ SDK 桥接器 `render-ngx` 外，其余 7 个特性包禁止依赖 `engine-rhi-vulkan` 或 `ash`**。 |

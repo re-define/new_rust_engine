@@ -26,7 +26,7 @@
 | 源码文件 | 核心公开类型与函数 | 职责说明 |
 | :--- | :--- | :--- |
 | [`src/lib.rs`](../../crates/engine-core/src/lib.rs) | `ClusterRange`、`GeometryInput`、`splitmix64`、`ActivationBand` | 顶层导出、簇几何区间描述符、SplitMix64 混洗函数与多观察点水平迟滞激活带 |
-| [`src/arena.rs`](../../crates/engine-core/src/arena.rs) | `CHUNK_BLOCK_BYTES (65536)`、`CHUNK_BLOCK_ALIGN (64)`、`BlockId`、`BlockHeader`、`WorldMemoryArena` | 64B 缓存行对齐块头与连续预分配 64 KiB 块池 |
+| [`src/arena.rs`](../../crates/engine-core/src/arena.rs) | `CHUNK_BLOCK_BYTES (65536)`、`CHUNK_BLOCK_HEADER_BYTES (64)`、`CHUNK_BLOCK_PAYLOAD_BYTES (65472)`、`CHUNK_BLOCK_ALIGN (64)`、`BlockId`、`BlockHeader`、`WorldMemoryArena` | 64B 缓存行对齐块头、位图防双重释放与安全载荷视图的连续预分配 64 KiB 块池 |
 | [`src/handles.rs`](../../crates/engine-core/src/handles.rs) | `EntityId`、`AssetId`、`AssetHandle<T>`、`UntypedAssetRef`、`Transform`、`fnv1a_64`、`fnv1a_64_extend` | 代次句柄、64 位 FNV-1a 确定性哈希、协变强类型资产句柄与 48B Pod `Transform` |
 | [`src/tags.rs`](../../crates/engine-core/src/tags.rs) | `EntityTags`、`TagRegistry`、`tag_registry()` | 128 位实体位掩码与进程级线程安全自定义位分配器 |
 | [`src/gameplay_tags.rs`](../../crates/engine-core/src/gameplay_tags.rs) | `GameplayTag`、`GameplayTagRegistry`、`GameplayTagContainer` | 开放式点分层级语义标签驻留表与二分有序标签容器 |
@@ -42,7 +42,7 @@
 | 类型 | 布局 / 大小 | 字段偏移、位级编码与内存不变量 |
 | :--- | :---: | :--- |
 | `BlockHeader` | `#[repr(C, align(64))]` · **64 B** | 驻留于每个 64 KiB 块首条缓存行（`0..64`）：`block_id: BlockId` (`+0`, 4B)、`chunk_slot: u32` (`+4`, 4B)、`archetype_id: u32` (`+8`, 4B)、`count: u16` (`+12`, 2B)、`capacity: u16` (`+14`, 2B)、`next_block: u32` (`+16`, 4B，链尾 `u32::MAX`)、`_pad0: u32` (`+20`, 4B)、`version: u64` (`+24`, 8B)、`_reserved: [u64; 4]` (`+32..64`, 32B) |
-| `WorldMemoryArena` | 宿主独占连续堆 | `alloc_zeroed` 一次性分配 `total_blocks * 65536` 字节（64B 对齐）；`free_list` 初始逆序填入 `(0..total_blocks).rev()`，保证首次 `pop()` 从 `BlockId(0)` 顺序递增分配 |
+| `WorldMemoryArena` | 宿主独占连续堆 | `alloc_zeroed` 一次性分配 `total_blocks * 65536` 字节（64B 对齐）；`free_list` 逆序填入 `(0..total_blocks).rev()`，并维护 `allocated_bitmap: Vec<u64>`（每块 1 bit）在 `free_block` 强断言防双重释放、释放时递增 `header.version`，在访问器上做 `debug_assert!(is_allocated(id))` |
 | `EntityId` | `#[repr(C)]` · **8 B** | `index: u32` (`+0`)、`generation: u32` (`+4`)；`INVALID = { index: u32::MAX, generation: 0 }`；`to_u64() = (generation << 32) \| index` |
 | `AssetHandle<T>` | `#[repr(transparent)]` · **8 B** | 封装 `AssetId(u64)`（`INVALID = 0`）+ `PhantomData<fn() -> T>`，无需 `T: Clone + Copy + Send + Sync` 即可自由复制与跨线程传递 |
 | `Transform` | `#[repr(C)]` · **48 B** | `position: [f32; 3]` + `_pad0: f32` (`0..16`)、`rotation: [f32; 4]` (`16..32`, 归一化 `xyzw` 四元数)、`scale: [f32; 3]` + `_pad1: f32` (`32..48`) |
@@ -55,8 +55,8 @@
 ## 4. 关键接口契约
 
 1. **`WorldMemoryArena` 版本号与双块可变借用契约**：
-   - `alloc_block` 在历史 `header.version` 上 `wrapping_add(1)`，保持跨回收周期单调递增，避免提取缓存 ABA 误命中。
-   - **渲染脏追踪红线**：凡修改行身份、变换、可见性、材质或骨骼数据的写入，必须通过 `block_bytes_mut` 或 `block_bytes_pair_mut`（自动递增 `header.version`）；仅非渲染模拟活动元数据允许调用 `block_metadata_mut`（不触发渲染快照块重提取）。
+   - `alloc_block` 与 `free_block` 均在历史 `header.version` 上 `wrapping_add(1)`，保持跨回收周期单调递增，避免提取缓存 ABA 误命中；`free_block` 依据 `allocated_bitmap` 对越界或双重释放直接 `panic!`。
+   - **渲染脏追踪与块头保护红线**：凡修改行身份、变换、可见性、材质或骨骼数据的写入，必须通过 `block_bytes_mut` / `block_payload_mut`（排除前 64 B `BlockHeader` 的 `[u8; 65472]` 载荷视图）或 `block_bytes_pair_mut`（自动递增 `header.version`）；仅非渲染模拟活动元数据允许调用 `block_metadata_mut`（不触发渲染快照块重提取）。
    - `block_bytes_pair_mut(a, b)` 强断言 `a != b`，基于两块 64 KiB 地址区间严格不交叠的不变量同时返回双可变切片，实现跨 Chunk 实体零堆拷贝迁移。
 2. **`TraversalMotion` 与 `MotionProgram` 无状态共享契约**：
    - 两者均要求 `Sync`，动画图与运动库作为只读共享资产被多线程并发读取；帧游标 `frame: f64` 与请求序号 `Playback.serial: u64` 完全存放在角色实例上。

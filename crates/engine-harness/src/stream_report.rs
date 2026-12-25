@@ -25,8 +25,13 @@ pub struct View {
 }
 impl View {
     pub fn rendered(camera: &CameraSnapshot, (eye, target): (DVec3, DVec3)) -> Self {
-        let forward = (target - eye).normalize();
-        let right = forward.cross(DVec3::Y).normalize();
+        let forward = (target - eye).normalize_or(DVec3::NEG_Z);
+        let ref_up = if forward.y.abs() > 0.999 {
+            DVec3::Z
+        } else {
+            DVec3::Y
+        };
+        let right = forward.cross(ref_up).normalize();
         let tan_y = f64::from(camera.fov_y_rad * 0.5).tan();
         Self {
             eye,
@@ -528,5 +533,41 @@ mod tests {
         let extended = compare(&a, &b, &view);
         assert_eq!(extended.events, ch.events);
         assert_eq!(extended.surfaces_within, [2, 3]);
+    }
+
+    #[test]
+    fn vertical_overhead_view_stays_finite_and_detects_visible_targets() {
+        let camera = CameraSnapshot {
+            world_pos: DVec3::new(0.0, 50.0, 0.0),
+            target: DVec3::ZERO,
+            fov_y_rad: std::f32::consts::FRAC_PI_3,
+            aspect: 16.0 / 9.0,
+            near: 0.1,
+            width: 1920,
+            height: 1080,
+            hour_of_day: 12.0,
+            sun_toward_sky: glam::Vec3::Y,
+            moon_toward_sky: glam::Vec3::NEG_Y,
+            wind_strength: 0.0,
+            exposure_ev: 0.0,
+            jitter_ndc: [0.0; 2],
+        };
+        for target in [
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(0.0, 100.0, 0.0),
+            DVec3::new(0.0, 50.0, 0.0),
+        ] {
+            let eye = DVec3::new(0.0, 50.0, 0.0);
+            let v = View::rendered(&camera, (eye, target));
+            assert!(v.forward.is_finite());
+            assert!(v.right.is_finite());
+            assert!(v.up.is_finite());
+            assert!((v.forward.length() - 1.0).abs() < 1e-6);
+            assert!((v.right.length() - 1.0).abs() < 1e-6);
+            assert!((v.up.length() - 1.0).abs() < 1e-6);
+        }
+        let down = View::rendered(&camera, (DVec3::new(0.0, 50.0, 0.0), DVec3::ZERO));
+        assert!(down.distance(DVec3::ZERO).is_some());
+        assert!(down.near_surface(DVec4::new(0.0, 0.0, 0.0, 2.0)).is_some());
     }
 }

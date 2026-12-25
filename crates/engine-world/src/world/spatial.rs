@@ -183,27 +183,30 @@ impl World {
             let (dst_bid, dst_row) = self.insert_spatial_row(req.to_chunk, row, 0)?;
 
             if src_loc.authored {
-                let layer = if self.spatial.arena.header(src_loc.block_id).archetype_id == SHARED {
-                    Layer::Shared
-                } else {
-                    Layer::Detail
-                };
-                let slot = (layer, src_loc.source_row as usize);
-                self.partition
-                    .promoted
-                    .entry(req.from_chunk)
-                    .or_default()
-                    .insert(slot, req.entity);
-                // The one promotion transition also moves the optional columns
-                // out of the source cell. Later migrations touch only the spatial index.
+                // Clear `authored` BEFORE `insert_component` so the one promotion transition
+                // relocates the optional ECS columns out of the source cell's page.
                 self.registry.locations[req.entity.index as usize].authored = false;
-                self.insert_component(
-                    req.entity,
-                    PromotedActor {
-                        source: req.from_chunk,
-                        slot,
-                    },
-                );
+                if crate::AuthoredLayerKind::from_u8(src_loc.source_layer).is_some() {
+                    let layer = if self.spatial.arena.header(src_loc.block_id).archetype_id == SHARED
+                    {
+                        Layer::Shared
+                    } else {
+                        Layer::Detail
+                    };
+                    let slot = (layer, src_loc.source_row as usize);
+                    self.partition
+                        .promoted
+                        .entry(req.from_chunk)
+                        .or_default()
+                        .insert(slot, req.entity);
+                    self.insert_component(
+                        req.entity,
+                        PromotedActor {
+                            source: req.from_chunk,
+                            slot,
+                        },
+                    );
+                }
             }
             // Swap-remove from source 64 KiB block
             let moved_tail = block_soa::swap_remove_row(

@@ -25,13 +25,22 @@ pub struct RenderFrame<'a> {
     pub gpu_scene: &'a mut GpuSceneCache,
     pub assets: &'a AssetRegistry,
     pub transfer: &'a mut GpuTransferStaging,
+    /// Monotonic in-flight submission slot (`0..MAX_FRAMES_IN_FLIGHT`), owned by the caller
+    /// and synchronized against `slot_in_flight_tl[frame_slot]` so multiple viewports on the
+    /// same `frame_id` never clash on `WorkerCommandPools` or host-mapped `frame_bufs`.
+    pub frame_slot: usize,
     pub readback_rgba: bool,
     pub has_swapchain: bool,
     pub gpu_profiler_active: bool,
 }
 impl RenderFrame<'_> {
     fn slot(&self) -> usize {
-        self.snapshot.time.frame_id as usize % MAX_FRAMES_IN_FLIGHT
+        debug_assert!(
+            self.frame_slot < MAX_FRAMES_IN_FLIGHT,
+            "RenderFrame::frame_slot {} >= MAX_FRAMES_IN_FLIGHT ({MAX_FRAMES_IN_FLIGHT})",
+            self.frame_slot
+        );
+        self.frame_slot % MAX_FRAMES_IN_FLIGHT
     }
     fn env(&self, lighting: crate::LightingDemand, demands: crate::DemandSet) -> RenderContext<'_> {
         RenderContext {
@@ -287,14 +296,19 @@ impl RenderSystemGraph {
         for (pos, &idx) in order.iter().enumerate() {
             let spec = &specs[idx];
             spec.name.hash(&mut hasher);
+            // Scale system ordinals into the exact 256-tick coordinate space used by
+            // `ObservedPassLifetimes` (`group_ord * 256 + sub_pass`) so fallback
+            // `product_intervals` and refined `pass_image_intervals` live in one timeline.
+            let tick_start = pos * 256;
+            let tick_end = pos * 256 + 255;
             for &p in spec.reads.iter().chain(spec.writes.iter()) {
                 intervals
                     .entry(p)
                     .and_modify(|(first, last)| {
-                        *first = (*first).min(pos);
-                        *last = (*last).max(pos);
+                        *first = (*first).min(tick_start);
+                        *last = (*last).max(tick_end);
                     })
-                    .or_insert((pos, pos));
+                    .or_insert((tick_start, tick_end));
             }
         }
         self.custom_transients.len().hash(&mut hasher);
@@ -700,21 +714,38 @@ impl RenderSystemGraph {
         let (mut packet, mut report) = gpu.compile(snapshot.time.frame_id, copies)?;
         packet.image_copies = image_copies;
 
-        // Pass-level observed lifetime feedback -> repack shared linear transient buffer heap for steady state.
+        // Pass-level observed lifetime feedback -> repack both transient image & buffer pools
+        // for steady state using a full configuration hash covering all pass-enabling toggles.
         {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
+            lifetime_plan.topology_hash.hash(&mut h);
             frame.gpu_scene.targets.width.hash(&mut h);
             frame.gpu_scene.targets.height.hash(&mut h);
+            frame.gpu_scene.targets.display_width.hash(&mut h);
+            frame.gpu_scene.targets.display_height.hash(&mut h);
             config.enable_shadows.hash(&mut h);
             config.rdg.enable_async_compute.hash(&mut h);
             (config.options.shadow as u8).hash(&mut h);
             (config.options.rays as u8).hash(&mut h);
             (config.options.local_shadows as u8).hash(&mut h);
-            frame.gpu_scene.update_transient_buffers(
+            (config.options.direct as u8).hash(&mut h);
+            (config.options.indirect as u8).hash(&mut h);
+            (config.options.reflections as u8).hash(&mut h);
+            (config.options.transmission as u8).hash(&mut h);
+            (config.options.clouds as u8).hash(&mut h);
+            (config.options.radiance_cache as u8).hash(&mut h);
+            (config.options.reflection_cache as u8).hash(&mut h);
+            (config.options.denoise as u8).hash(&mut h);
+            (config.options.particles as u8).hash(&mut h);
+            (config.options.pcg as u8).hash(&mut h);
+            config.options.reflection_resampling.hash(&mut h);
+            (config.options.reconstruction.mode as u8).hash(&mut h);
+            (config.options.reconstruction.quality as u8).hash(&mut h);
+            frame.gpu_scene.update_transient_pools(
                 current,
                 h.finish().max(1),
-                config.rdg.extend_lifetimes,
+                &lifetime_plan,
                 &report.observed_lifetimes,
             )?;
         }
@@ -779,21 +810,33 @@ fn parallel_record_compute_batches(
     cmd_pools: &WorkerCommandPools,
     frame_slot: usize,
 ) -> Result<()> {
+    let resources = &mut packet.resources;
     for batch in &mut packet.batches {
         if batch.queue != RhiQueueKind::Graphics || batch.passes.len() < MIN_PARALLEL_COMPUTE_RUN {
             continue;
         }
+        let queue = batch.queue;
         let old_passes = std::mem::take(&mut batch.passes);
         let mut new_passes = Vec::with_capacity(old_passes.len());
         let mut run_buf: Vec<CompiledPassSubmit> = Vec::new();
 
-        let flush_run = |run: &mut Vec<CompiledPassSubmit>,
-                         out: &mut Vec<CompiledPassSubmit>,
-                         report: &mut RdgCompileReport|
+        let mut flush_run = |run: &mut Vec<CompiledPassSubmit>,
+                             out: &mut Vec<CompiledPassSubmit>,
+                             report: &mut RdgCompileReport|
          -> Result<()> {
             if run.len() < MIN_PARALLEL_COMPUTE_RUN {
                 out.append(run);
                 return Ok(());
+            }
+            // Audit every folded pass BEFORE replacing the run with `ParallelSecondary`,
+            // so indirect args buffers, CopyBuffer, and FillBuffer never bypass validation.
+            if let Some(audit) = resources.as_deref_mut() {
+                for pass in run.iter() {
+                    if let Err(err) = audit.audit_pass(queue, pass) {
+                        audit.record_rejection(&err);
+                        return Err(err);
+                    }
+                }
             }
             let recorded = workers.try_map_chunks_with_priority(
                 engine_jobs::JobPriority::High,
@@ -848,23 +891,14 @@ fn label_rdg_resources(
     let frame = &scene.frame_bufs[slot];
     macro_rules! images { ($($name:ident),*) => {$(gpu.name_image(board.$name, stringify!($name));)*} }
     macro_rules! buffers { ($obj:ident,$($name:ident),*) => {$(gpu.name_buffer($obj.$name.handle, stringify!($name));)*} }
+    // Transient images already carry their canonical `TransientImageDesc::name` registered by
+    // `RenderBlackboard::register` so Pass-level interval lookup always matches `desc.name`.
     images!(
-        gbuf_albedo,
         gbuf_normal,
         depth_reverse_z,
         motion_vectors,
-        shadow_mask,
-        gtao_raw,
-        gtao_filtered,
-        raw_direct,
-        raw_indirect,
-        resolved_lighting,
-        reflections,
-        hdr_color,
-        bloom_pyramid,
         taa_history_prev,
-        taa_history_next,
-        ldr_output
+        taa_history_next
     );
     buffers!(
         targets,

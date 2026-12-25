@@ -4,12 +4,23 @@
 
 use super::*;
 
+enum StagedRow {
+    Authored {
+        slot: (Layer, usize),
+        desc: EntitySpawnDesc,
+    },
+    Runtime {
+        index: u32,
+        desc: EntitySpawnDesc,
+    },
+}
+
 pub(super) struct Build {
     receipt: engine_jobs::io::IoReceipt,
     pub change: Transition,
     pub total: CellCounts,
     pub count: CellCounts,
-    rows: std::iter::Enumerate<std::vec::IntoIter<EntitySpawnDesc>>,
+    rows: std::vec::IntoIter<StagedRow>,
     blocks: Vec<BlockId>,
     // Only the part that must reuse an existing layer's blocks needs a temporary arena.
     extra: Option<WorldMemoryArena>,
@@ -49,12 +60,41 @@ impl Build {
         let blocks = (0..direct)
             .map(|_| allocate(&mut w.spatial.arena))
             .collect();
+        let total = rows.counts();
+        let runtime_len = w
+            .persistence
+            .chunk_delta(change.coord)
+            .map_or(0, |d| d.runtime_entities.len());
+        let mut staged = Vec::with_capacity(total.total() + runtime_len);
+        let mut raw = rows.into_rows().into_iter();
+        for idx in 0..total.detail {
+            if let Some(desc) = raw.next() {
+                staged.push(StagedRow::Authored {
+                    slot: (Layer::Detail, idx),
+                    desc,
+                });
+            }
+        }
+        if let Some(delta) = w.persistence.chunk_delta(change.coord) {
+            for (idx, rt) in delta.runtime_entities.iter().enumerate() {
+                staged.push(StagedRow::Runtime {
+                    index: idx as u32,
+                    desc: rt.desc.clone(),
+                });
+            }
+        }
+        for (idx, desc) in raw.enumerate() {
+            staged.push(StagedRow::Authored {
+                slot: (Layer::Shared, idx),
+                desc,
+            });
+        }
         Ok(Self {
             receipt,
             change,
-            total: rows.counts(),
+            total,
             count,
-            rows: rows.into_rows().into_iter().enumerate(),
+            rows: staged.into_iter(),
             blocks,
             extra,
             extra_blocks,
@@ -94,11 +134,23 @@ impl Build {
             {
                 return false;
             }
-            let (index, mut desc) = self.rows.next().unwrap();
-            let slot = self.total.slot(index);
-            if !w.prepare_row(self.change.coord, slot, &mut desc) {
-                continue;
-            }
+            let (mut desc, source_row, source_layer) = match self.rows.next().unwrap() {
+                StagedRow::Authored { slot, mut desc } => {
+                    if !w.prepare_row(self.change.coord, slot, &mut desc) {
+                        continue;
+                    }
+                    (desc, slot.1 as u32, slot.0.kind() as u8)
+                }
+                StagedRow::Runtime { index, mut desc } => {
+                    desc.tags.insert(EntityTags::SPATIALLY_LOADED);
+                    desc.tags.remove(
+                        EntityTags::PHYSICS_ACTIVE
+                            | EntityTags::UAF_ACTIVE
+                            | EntityTags::PROXY_LAYER,
+                    );
+                    (desc, index, RUNTIME_PERSISTED_SOURCE_LAYER)
+                }
+            };
             if desc.light.is_some() {
                 desc.tags.insert(EntityTags::LIGHT);
             }
@@ -113,7 +165,7 @@ impl Build {
                     .block_bytes_mut(self.extra_blocks[page - self.blocks.len()])
             };
             block_soa::push_row(bytes, World::make_row(id, &desc, origin)).expect("reserved row");
-            self.ids.push((id, slot.1 as u32, slot.0.kind() as u8));
+            self.ids.push((id, source_row, source_layer));
             let loc = &mut w.registry.locations[id.index as usize];
             loc.authored = true;
             loc.chunk_coord = self.change.coord;
@@ -148,8 +200,9 @@ impl Build {
         if let Some(extra) = self.extra {
             for source in self.extra_blocks {
                 let dest = allocate(arena);
-                let bytes = arena.block_bytes_mut(dest);
-                bytes[64..].copy_from_slice(&extra.block_bytes(source)[64..]);
+                arena
+                    .block_payload_mut(dest)
+                    .copy_from_slice(extra.block_payload(source));
                 arena.header_mut(dest).count = extra.header(source).count;
                 self.blocks.push(dest);
             }

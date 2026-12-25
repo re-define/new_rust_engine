@@ -47,7 +47,7 @@
 
 ### 4.1 解析视锥球面距离与可见有损 HLOD 像素误差（`stream_report.rs`）
 
-设相机视点为 $\mathbf{e}$，正交标架为 $(\mathbf{R}, \mathbf{U}, \mathbf{F})$，半视场切线 $t_y = \tan(\text{fov}_y / 2)$、$t_x = t_y \cdot \text{aspect}$，像素焦距 $f_{\text{px}} = \frac{H}{2 t_y}$。对包围球 $(\mathbf{c}, r)$，记 $\boldsymbol{\Delta} = \mathbf{c} - \mathbf{e}$、轴向深度 $z = \boldsymbol{\Delta}\cdot\mathbf{F}$，保守球-视锥相交判据为：
+设相机视点为 $\mathbf{e}$，正交标架为 $(\mathbf{R}, \mathbf{U}, \mathbf{F})$（其中 $\mathbf{F} = \operatorname{normalize\_or}(\mathbf{t} - \mathbf{e},\ -\hat{\mathbf{z}})$；当 $|F_y| > 0.999$ 垂直俯视/仰视时自动将参考上向量从 $+\hat{\mathbf{y}}$ 切换为 $+\hat{\mathbf{z}}$，彻底消除极点叉乘 `NaN` 奇点），半视场切线 $t_y = \tan(\text{fov}_y / 2)$、$t_x = t_y \cdot \text{aspect}$，像素焦距 $f_{\text{px}} = \frac{H}{2 t_y}$。对包围球 $(\mathbf{c}, r)$，记 $\boldsymbol{\Delta} = \mathbf{c} - \mathbf{e}$、轴向深度 $z = \boldsymbol{\Delta}\cdot\mathbf{F}$，保守球-视锥相交判据为：
 
 $$
 z + r \ge z_{\text{near}} \;\land\; |\boldsymbol{\Delta}\cdot\mathbf{R}| \le z t_x + r\sqrt{1 + t_x^2} \;\land\; |\boldsymbol{\Delta}\cdot\mathbf{U}| \le z t_y + r\sqrt{1 + t_y^2}

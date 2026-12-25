@@ -32,6 +32,8 @@ pub(crate) struct EffectsPipelines {
     pub niagara_spawn: PipelineHandle,
     pub niagara_clear_indirect: PipelineHandle,
     pub niagara_simulate: PipelineHandle,
+    pub niagara_alpha_prefix: PipelineHandle,
+    pub niagara_alpha_scatter: PipelineHandle,
     pub niagara_sprite_alpha: PipelineHandle,
     pub niagara_sprite_additive: PipelineHandle,
     pub niagara_ribbon_additive: PipelineHandle,
@@ -87,6 +89,8 @@ impl EffectsPipelines {
                     shaders::NIAGARA_CLEAR_INDIRECT_COMP,
                 ),
                 ("niagara_simulate", shaders::NIAGARA_SIMULATE_COMP),
+                ("niagara_alpha_prefix", shaders::NIAGARA_ALPHA_PREFIX_COMP),
+                ("niagara_alpha_scatter", shaders::NIAGARA_ALPHA_SCATTER_COMP),
             ];
             if rays {
                 programs.extend([
@@ -106,7 +110,7 @@ impl EffectsPipelines {
                 reflections_rt_shade,
                 transmission_rt,
             ) = if rays {
-                (h[14], h[15], h[16], h[17])
+                (h[16], h[17], h[18], h[19])
             } else {
                 (
                     PipelineHandle::null(),
@@ -163,6 +167,8 @@ impl EffectsPipelines {
                 niagara_spawn: h[11],
                 niagara_clear_indirect: h[12],
                 niagara_simulate: h[13],
+                niagara_alpha_prefix: h[14],
+                niagara_alpha_scatter: h[15],
                 reflections_rt_trace,
                 resampled_reflections_rt_trace,
                 reflections_rt_shade,

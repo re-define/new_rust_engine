@@ -1,6 +1,6 @@
 # NewRustEngine 技术文档中心（Documentation Index）
 
-本目录收录 **NewRustEngine**（全工作区 **30 个 Crate** + **179 个 Slang 着色器**）的完整源码级技术规范与架构审计文档。所有字节布局、接口契约与算法公式均直接依据当前线上代码编写。
+本目录收录 **NewRustEngine**（全工作区 **31 个 Crate** + **179 个 Slang 着色器**）的完整源码级技术规范与架构审计文档。所有字节布局、接口契约与算法公式均直接依据当前线上代码编写。
 
 - AI Agent 重构、全量接口迁移、死代码清理、每次改进后同步更新相关文档与远端推送强制工程规范请先阅读根目录：[**`../agent.md`**](../agent.md)
 
@@ -9,7 +9,7 @@
 ## 一、全局顶层设计、数据布局、契约与审计文档
 
 1. [**系统架构全景（`architecture.md`）**](architecture.md)
-   - 六层 30-Crate 无环依赖拓扑、5 线程 + 双隔离 `WorkerPool` + 后台 `IoPool` 流水线模型，以及从游戏主线程 ECS/UAF 到四阶段 RDG 编译与 Vulkan 1.3 4-Timeline 提交的单帧完整生命周期。
+   - 六层 31-Crate 无环依赖拓扑、5 线程 + 双隔离 `WorkerPool` + 后台 `IoPool` 流水线模型，以及从游戏主线程 ECS/UAF 到四阶段 RDG 编译与 Vulkan 1.3 4-Timeline 提交的单帧完整生命周期。
 2. [**核心数据结构、二进制归档与跨语言 GPU ABI（`data-structures-and-abi.md`）**](data-structures-and-abi.md)
    - 代际句柄、64 KiB 缓存行对齐 `SpatialBlock` SoA、32 KiB `Archetype` 组件页、`FastGeo`、`.wcell` v3、`.ndag` v12、`.vtex` v5、`VisBuffer64`、16 B/px Slim GBuffer 以及由 `engine-shader-build` 单源生成的全部 **25 个跨 Rust $\leftrightarrow$ Slang `#[repr(C)]` GPU 结构体**精确字节表。
 3. [**跨模块接口契约与 CI 架构边界规范（`contracts-and-interfaces.md`）**](contracts-and-interfaces.md)
@@ -19,15 +19,16 @@
 
 ---
 
-## 二、全 30 个 Workspace Crate 逐模块详细技术手册
+## 二、全 31 个 Workspace Crate 逐模块详细技术手册
 
-### Layer 0 — 基础原语、任务调度与构建底座（4 Crates）
+### Layer 0 — 基础原语、任务调度与构建底座（5 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
-| [`modules/engine-core.md`](modules/engine-core.md) | 64 KiB 对齐 `WorldMemoryArena`、代际句柄、确定性哈希、定点帧步长 `StepPlan`、拓扑 `SystemGraph` 与 `TraversalMotion`/`MotionProgram` 桥接原语 |
+| [`modules/engine-core.md`](modules/engine-core.md) | 64 KiB 对齐 `WorldMemoryArena`（含位图防重释与安全载荷视图）、代际句柄、确定性哈希、定点帧步长 `StepPlan`、拓扑 `SystemGraph` 与 `TraversalMotion`/`MotionProgram` 桥接原语 |
+| [`modules/engine-gpu-abi.md`](modules/engine-gpu-abi.md) | 零依赖跨 CPU/GPU 布局常量与 Cluster DAG 硬限制（`dag_limits`）单一真相源，消除跨包 `#[path]` 源码偷渡 |
 | [`modules/engine-jobs.md`](modules/engine-jobs.md) | `core_affinity` 绑核计算池、无波次屏障原子计数器 DAG `ScopedJobGraph`、4 级优先级带抢占取消异步 `IoPool` |
 | [`modules/engine-telemetry.md`](modules/engine-telemetry.md) | 零锁原子 `TripleBuffer`、`InputRingBuffer`、开放式 `TypeId` `UiCommand` / `TelemetrySections` 与 JSON/CSV 追踪基础设施 |
-| [`modules/engine-shader-build.md`](modules/engine-shader-build.md) | 构建期 `slangc` SPIR-V 编译、传递 `#include` 追踪、`FragmentShaderBarycentricKHR` 字节码补丁与 25 个跨语言 GPU ABI 生成器 |
+| [`modules/engine-shader-build.md`](modules/engine-shader-build.md) | 构建期 `slangc` SPIR-V 编译、存在性过滤传递 `#include` 追踪、严格 `PerPrimitiveEXT` 字节码补丁与 25 个跨语言 GPU ABI 生成器 |
 
 ### Layer 1 — 资产与模拟领域层（7 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |

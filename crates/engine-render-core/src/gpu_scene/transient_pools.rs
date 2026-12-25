@@ -107,12 +107,18 @@ impl Drop for AllocatedTransient {
 }
 
 /// Dynamically packed pool of aliased transient images backed by persistent pooled
-/// `TransientMemoryHeap`s and a 16-frame GC `PlacedResourceCache`.
+/// `TransientMemoryHeap`s, a 16-frame GC `PlacedResourceCache`, and Pass-level observed
+/// lifetime interval refinement.
 pub struct TransientTargetPool {
     pub topology_hash: u64,
     pub items: Vec<AllocatedTransient>,
     heaps: Vec<Arc<TransientMemoryHeap>>,
     cache: PlacedResourceCache<PlacedImageKey, AllocatedTransient>,
+    observed_intervals: HashMap<&'static str, TransientInterval>,
+    packed_intervals: HashMap<&'static str, TransientInterval>,
+    last_config_hash: u64,
+    last_extend: bool,
+    needs_repack: bool,
     epoch: u64,
     pub physical_bytes: u64,
     pub unaliased_bytes: u64,
@@ -135,6 +141,11 @@ impl TransientTargetPool {
             items: Vec::new(),
             heaps: Vec::new(),
             cache: PlacedResourceCache::new(64, 16),
+            observed_intervals: HashMap::new(),
+            packed_intervals: HashMap::new(),
+            last_config_hash: 0,
+            last_extend: false,
+            needs_repack: false,
             epoch: 0,
             physical_bytes: 0,
             unaliased_bytes: 0,
@@ -154,6 +165,80 @@ impl TransientTargetPool {
             0,
         )?;
         Ok(pool)
+    }
+
+    /// Clear cached Pass-level observed intervals when the logical system topology changes.
+    pub fn reset_observed_intervals(&mut self) {
+        self.observed_intervals.clear();
+        self.packed_intervals.clear();
+        self.last_config_hash = 0;
+        self.needs_repack = false;
+    }
+
+    /// Refine transient image heap packing using exact Pass-level intervals observed from
+    /// the compiled `GpuPlan` (monotonically unioned per config hash to guard intermittent passes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_and_repack(
+        &mut self,
+        device: &Arc<VulkanDevice>,
+        bindless: &BindlessHeap,
+        deletions: &DeferredDeletionQueue,
+        input_extent: [u32; 2],
+        display_extent: [u32; 2],
+        descs: &[TransientImageDesc],
+        base_plan: &TransientLifetimePlan,
+        retire_tl: u64,
+        config_hash: u64,
+        observed: &ObservedPassLifetimes,
+    ) -> Result<()> {
+        let extend_lifetimes = base_plan.extend_lifetimes;
+        let mode_changed =
+            self.last_config_hash != config_hash || self.last_extend != extend_lifetimes;
+        if mode_changed {
+            self.observed_intervals.clear();
+            self.last_config_hash = config_hash;
+            self.last_extend = extend_lifetimes;
+            self.needs_repack = true;
+        }
+        if extend_lifetimes {
+            self.needs_repack = false;
+            return Ok(());
+        }
+        for desc in descs {
+            if let Some(&obs) = observed.image_intervals.get(desc.name) {
+                let obs = TransientInterval {
+                    external_output: obs.external_output || desc.external_output,
+                    ..obs
+                };
+                let merged = match self.observed_intervals.get(desc.name).copied() {
+                    Some(prev) => prev.union(obs),
+                    None => obs,
+                };
+                if self.observed_intervals.get(desc.name).copied() != Some(merged) {
+                    self.observed_intervals.insert(desc.name, merged);
+                    if self.packed_intervals.get(desc.name).copied() != Some(merged) {
+                        self.needs_repack = true;
+                    }
+                }
+            }
+        }
+        if !self.needs_repack || self.observed_intervals.is_empty() {
+            return Ok(());
+        }
+        let mut refined = base_plan.clone();
+        refined.pass_image_intervals = self.observed_intervals.clone();
+        self.repack(
+            device,
+            bindless,
+            deletions,
+            input_extent,
+            display_extent,
+            descs,
+            Some(&refined),
+            retire_tl,
+        )?;
+        self.needs_repack = false;
+        Ok(())
     }
 
     /// Repack transient images in place using persistent pooled physical heaps and
@@ -341,6 +426,10 @@ impl TransientTargetPool {
         }
 
         self.topology_hash = plan.map_or(0, |p| p.topology_hash);
+        self.packed_intervals.clear();
+        for (desc, spec) in descs.iter().zip(&specs) {
+            self.packed_intervals.insert(desc.name, spec.interval);
+        }
         self.items = items;
         self.physical_bytes = selected_heaps.iter().map(|h| h.size_bytes).sum();
         self.unaliased_bytes = packed.unaliased_bytes;

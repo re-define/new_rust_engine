@@ -25,7 +25,7 @@ description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代�
   - 删除未使用的着色器入口、废弃常量、未引用的 Push Constant 填充字段、冗余缓存以及孤立源文件；
   - **严禁使用 `#[allow(dead_code)]` 掩盖废弃实现**（平台条件编译或 FFI 绑定除外）。
 
-### 3. 严守六层 30-Crate 架构边界与跨语言 ABI 一致性（Architecture & ABI Guardrails）
+### 3. 严守六层 31-Crate 架构边界与跨语言 ABI 一致性（Architecture & ABI Guardrails）
 - **单向依赖 DAG（由 `crates/engine-runtime/tests/module_boundaries.rs` 强制守护）**：
   - `engine-*` 与 `render-*` **严禁**反向依赖任何 `scene-*` 或 `citadel-studio`；
   - `engine-render-core` 与 8 个 `render-*` 特性包之间**严禁互相依赖**（特性统一在 `engine-runtime` 组装）；
@@ -35,7 +35,7 @@ description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代�
   - `engine-uaf` 生产依赖**严禁**引入 `engine-mover` 或 `engine-physics`（跨模块交互仅通过 `engine_core::motion::{MotionProgram, TraversalMotion}` 契约完成）；
   - `engine-baker` 必须保持纯 CPU 无头零 GPU/UI/视频依赖；`engine-harness` 与 `engine-telemetry` / `engine-ui` 必须严守各自 UI 隔离契约。
 - **开放扩展优先**：新增着色分桶、实体标签、语义 GameplayTag、UI 控制命令、遥测面板或 Studio 检视器时，优先使用现有开放注册表（`TagRegistry`、`GameplayTagRegistry`、`MaterialPassRegistry`、`UiCommand`、`TelemetrySections`、`StudioPanel`），不在底层包堆砌封闭业务枚举。
-- **Rust ↔ Slang C-ABI 锁步一致**：凡修改跨 CPU/GPU 共享结构体或布局常量，必须同步更新 [`crates/engine-render-core/src/layout.rs`](crates/engine-render-core/src/layout.rs) 与 [`crates/engine-shader-build/src/structs.rs`](crates/engine-shader-build/src/structs.rs)，确保 Vulkan Scalar Layout 下零隐式填充并通过全部编译期 `size_of` 与 `offset_of!` 断言。
+- **Rust ↔ Slang C-ABI 锁步一致**：凡修改跨 CPU/GPU 共享结构体或布局常量，必须同步更新 [`crates/engine-gpu-abi/src/lib.rs`](crates/engine-gpu-abi/src/lib.rs) 与 [`crates/engine-shader-build/src/structs.rs`](crates/engine-shader-build/src/structs.rs)，确保 Vulkan Scalar Layout 下零隐式填充并通过全部编译期 `size_of` 与 `offset_of!` 断言。
 
 ### 4. 编译、测试与真机资源零故障校验（Build, Test & GPU Resource Validation）
 - 代码改进与清理后必须依次通过：
@@ -63,11 +63,11 @@ description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代�
 
 ---
 
-## 二、 工作区六层 30-Crate 拓扑速查
+## 二、 工作区六层 31-Crate 拓扑速查
 
-| 层级 | 模块（共 30 个 Workspace Crate） | 核心职责边界 |
+| 层级 | 模块（共 31 个 Workspace Crate） | 核心职责边界 |
 | :--- | :--- | :--- |
-| **Layer 0 · 核心底座与构建** (4) | `engine-core` · `engine-jobs` · `engine-telemetry` · `engine-shader-build` | 64 KiB `WorldMemoryArena`、代次句柄、双层标签、60 Hz 时钟、`SystemGraph<T>`、运动契约、`Trace`；优先级工作窃取 DAG `WorkerPool`、防饥饿 `IoPool`、`PageStreamer`、`TripleBuffer`；显存压力迟滞与无锁 `UiBridge`；Slang→SPIR-V 1.6 编译、25 结构体 C-ABI 生成与 `PerPrimitiveEXT` 字节码修补 |
+| **Layer 0 · 核心底座与构建** (5) | `engine-core` · `engine-gpu-abi` · `engine-jobs` · `engine-telemetry` · `engine-shader-build` | 64 KiB `WorldMemoryArena`、代次句柄、双层标签、60 Hz 时钟、`SystemGraph<T>`、运动契约、`Trace`；零依赖 GPU 布局常量与 `dag_limits` 真源；优先级工作窃取 DAG `WorkerPool`、防饥饿 `IoPool`、`PageStreamer`、`TripleBuffer`；显存压力迟滞与无锁 `UiBridge`；Slang→SPIR-V 1.6 编译、25 结构体 C-ABI 生成与 `PerPrimitiveEXT` 字节码修补 |
 | **Layer 1 · 资产、世界与仿真** (7) | `engine-assets` · `engine-procgen` · `engine-world` · `engine-physics` · `engine-mover` · `engine-uaf` · `engine-vfx` | `.ndag` v12 统一三角+SGGX 体素簇、`.vtex` v5 BC5/BC7、16 指令 SSA 材质 VM；程序化植被/岩体/`HiGen`；64 KiB SoA 分块 + 32 KiB 原型 ECS、三态 128 m 流送、`FastGeo`、`StateStream`、组件钩子与关系；同步双 `Qbvh` `QueryWorld` + 异步 LWC `RapierBackend`；Mover 2.0 确定性胶囊移动与翻越；UE6 UAF 抽象骨架、模块事件波次、Pose Search、字节码 VM、惯性/Dead 混合与全身 IK；UE6 Niagara 风格粒子系统 |
 | **Layer 2 · RHI、RDG 与渲染内核** (4) | `engine-rhi` · `engine-rhi-vulkan` · `engine-rdg` · `engine-render-core` | 零 `ash` 抽象硬件契约；Vulkan 1.3 三队列四时间线、Sync2 屏障折叠、KHR BLAS / NV CLAS、`ResourceValidation`；零 Vulkan 四阶段自动同步与双瞬态堆别名 RDG 编译器；1024 m LWC `GpuSceneCache`、空间哈希剔除、`RayScene`、`.ndag` 流送、SVT/系统性 RVT、560+120 `TessellationTable`、光学 LUT 与物理曝光 |
 | **Layer 3 · 去中心化渲染特性** (8) | `render-geometry` · `render-material` · `render-shadow` · `render-lighting` · `render-denoise` · `render-effects` · `render-post` · `render-ngx` | 两趟 Hi-Z + BVH8 + Mesh/SW/Nanite Tessellation/体素 DDA `VisBuffer64`；7 桶材质分箱 + 解析/位移重心反解 + 16 B/px GBuffer + `RvtBake`；光追主阴影 / 5 级滚动 VSM；大气 LUT + HZB GTAO + MegaLights + 24 级 `WorldCache` + `Gi12`；阴影/直接光/GI/虚像反射时空降噪；混合光追反射、电介质透射、SDF 积云、PCG 与 Niagara 渲染；TAA、自动曝光、Bloom、CAS + ACES 及可选 NVIDIA NGX |
@@ -103,8 +103,8 @@ cargo build --release -p citadel-studio
 
 - [README.md](README.md)：项目概览、快速构建运行与真机基线
 - [docs/README.md](docs/README.md)：全套技术文档总导航
-- [docs/architecture.md](docs/architecture.md)：六层 30-Crate 系统架构、五线程双池并发模型与端到端单帧数据流
+- [docs/architecture.md](docs/architecture.md)：六层 31-Crate 系统架构、五线程双池并发模型与端到端单帧数据流
 - [docs/data-structures-and-abi.md](docs/data-structures-and-abi.md)：核心内存数据结构、二进制资产格式与 25 项 Rust↔Slang GPU C-ABI 精确布局字典
 - [docs/contracts-and-interfaces.md](docs/contracts-and-interfaces.md)：跨模块 Trait 接口契约、ECS 钩子/关系/消息协议、RDG/RenderSystem 托管契约与 CI 边界矩阵
 - [docs/architecture-audit.md](docs/architecture-audit.md)：全项目架构、数据结构与接口深度审计及分级重构路线图
-- `docs/modules/<crate>.md`：全部 **30 个 Workspace Crate** 逐模块源码级算法、数学公式与实现手册
+- `docs/modules/<crate>.md`：全部 **31 个 Workspace Crate** 逐模块源码级算法、数学公式与实现手册

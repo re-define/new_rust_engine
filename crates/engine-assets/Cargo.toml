@@ -9,6 +9,7 @@ bytemuck.workspace = true
 crc32fast.workspace = true
 lz4_flex.workspace = true
 engine-core.workspace = true
+engine-gpu-abi.workspace = true
 glam.workspace = true
 gltf.workspace = true
 image.workspace = true

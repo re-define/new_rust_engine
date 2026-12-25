@@ -8,14 +8,14 @@
 
 ## 1. 模块职责与系统定位
 
-`render-effects`（共编译 **22 个着色器目标**：18 Compute + 4 Raster）负责主表面光照解析后的所有高阶光学层、大气体积合成与粒子特效渲染：
+`render-effects`（共编译 **24 个着色器目标**：20 Compute + 4 Raster）负责主表面光照解析后的所有高阶光学层、大气体积合成与粒子特效渲染：
 
 1. **三段式混合光线追踪反射与镜面相位空间 ReSTIR（`add_reflection_trace` + `ReflectionComposite`）**：融合二次步进 SSR、远场 `DirectionalCache` 与硬件 `RayQuery` + `WorldCache` 命中着色，并对中高粗糙度表面（`rough > 0.20`）启用截断 GGX 相位空间时空重采样（ReSTIR）。
 2. **原地更新 Snell 电介质折射透射（`Transmission`）**：波前分类后直接在 `SceneColorHdr` 上原地计算精确非偏振 Fresnel 透射、Beer-Lambert 体积吸收、最多 3 层透明穿透与闭合介质最多 2 次全内反射（TIR），省去整幅背景颜色拷贝。
 3. **物理空中透视与吉卜力风格多瓣积云天穹（`add_atmosphere`）**：融合三线性 `AerialPerspective` 3D LUT、海拔指数地平线薄雾、反走样星空以及 7 塔花椰菜 FBM 体积积云 SDF 三色阶着色。
 4. **无状态 PCG 环境粒子与 UE6 Niagara GPU 特效管线（`add_particle_systems`）**：
    - 无状态环境粒子在 `AsyncCompute` 上求值相机跟随 $13^3$ 格点的萤火虫/飞雪轨迹并通过定点原子累加实现顺序无关发光混合；
-   - `NiagaraStage`（懒加载分配，未发射特效时 **0 显存 / 0 Pass 开销**）在 `AsyncCompute` 上驱动 65,536 粒子环形自由表模拟（LWC 平移补偿、有限差分 3D Curl Noise、涡旋、吸引子、解析地面反弹），输出 `VkDrawIndirectCommand` 硬件光栅化 7 类程序化 SDF 精灵与双边刀光/闪电丝带。
+   - `NiagaraStage`（懒加载分配，未发射特效时 **0 显存 / 0 Pass 开销**）在 `AsyncCompute` 上驱动 65,536 粒子环形自由表模拟（LWC 平移补偿、`SimSpace::Local` 实时局部追踪、`SimTarget::Stateless` 确定性解析积分、有限差分 3D Curl Noise、涡旋、吸引子、解析地面反弹），并对 `AlphaBlend` 烟雾粒子执行 **O(N) 256 桶对数距离深度计数排序**（`NiagaraAlphaPrefix` + 间接派发 `NiagaraAlphaScatter`）消除重叠半透明闪烁，最终输出 `VkDrawIndirectCommand` 硬件光栅化 7 类程序化 SDF 精灵与双边刀光/闪电/烟雾丝带。
 
 ---
 
@@ -23,18 +23,18 @@
 
 ```text
 crates/render-effects/
-├── build.rs            # 22 个 Slang 目标 (含 3 个硬件 RayQuery RT 目标与 4 个 Niagara 光栅目标)
+├── build.rs            # 24 个 Slang 目标 (含 3 个硬件 RayQuery RT 目标、2 个 Alpha 深度排序目标与 4 个 Niagara 光栅目标)
 └── src/
     ├── lib.rs          # Atmosphere 天穹/积云/空中透视合成与表面波动矩写入
     ├── reflections.rs  # ReflectionClassify -> Hybrid/ReSTIR Trace -> Shade -> ReflectionComposite
     ├── transmission.rs # 透明像素波前分类与 Snell + Beer-Lambert 原地透射折射
     ├── particles.rs    # AsyncCompute 无状态环境发光粒子散射与能量网格合成
-    ├── niagara.rs      # NiagaraGpuState 65K 粒子池异步计算模拟与 Alpha/Additive/Ribbon 间接绘制
-    ├── pipelines.rs    # EffectsPipelines 22 条管线懒加载管理
+    ├── niagara.rs      # NiagaraGpuState 65K 粒子池异步计算模拟、256 桶 Alpha 深度排序与间接绘制
+    ├── pipelines.rs    # EffectsPipelines 24 条管线懒加载管理
     └── schedule.rs     # 4 组公共 RenderSystemGraph 注册入口
 ```
 
-- **Push Constants**：`particles::Push` (48 B)、`EffectsPush` (56 B)、`NiagaraRenderPush` (56 B)、`NiagaraSimPush` (80 B)、`transmission::Push` (80 B)、`reflections::Push` (128 B)。
+- **Push Constants**：`particles::Push` (48 B)、`EffectsPush` (56 B)、`NiagaraRenderPush` (56 B)、`NiagaraSimPush` (96 B)、`transmission::Push` (80 B)、`reflections::Push` (128 B)。
 
 ---
 

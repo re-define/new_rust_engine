@@ -394,114 +394,8 @@ impl ResourceFrame {
             }
         }
         for batch in &packet.batches {
-            let queue = match batch.queue {
-                crate::RhiQueueKind::Graphics => "Graphics",
-                crate::RhiQueueKind::AsyncCompute => "Compute",
-                crate::RhiQueueKind::Transfer => "Transfer",
-            };
-            let site = |name| ResourceSite::new("RHI", name, queue);
             for pass in &batch.passes {
-                use CompiledPassSubmit::*;
-                match pass {
-                    External { name, images, .. } => {
-                        for &(image, view, write) in images {
-                            self.image(image, site(name), write)?;
-                            self.touch(Key::View(view.as_raw()), site(name), write)?;
-                        }
-                    }
-                    Acceleration { name, build, .. } => {
-                        let vk_build = build
-                            .as_any()
-                            .downcast_ref::<AccelerationBuild>()
-                            .context("expected Vulkan AccelerationBuild")?;
-                        vk_build.validate(self, site(name))?;
-                    }
-                    GraphicsSecondary { rendering, .. } => {
-                        for a in rendering
-                            .color_attachments
-                            .iter()
-                            .chain(rendering.depth_attachment.iter())
-                        {
-                            self.touch(Key::View(a.view.as_raw()), site("Attachment"), true)?;
-                        }
-                    }
-                    ComputeDispatchIndirect {
-                        name,
-                        args_buffer,
-                        args_offset,
-                        ..
-                    } => {
-                        self.range(
-                            Key::Buffer(args_buffer.as_raw()),
-                            *args_offset,
-                            12,
-                            site(name),
-                            false,
-                        )?;
-                    }
-                    CopyImageToBuffer {
-                        name,
-                        src_image,
-                        dst_buffer,
-                        extent,
-                        ..
-                    } => {
-                        self.image(*src_image, site(name), false)?;
-                        let bytes = self.image_info(*src_image)?.bytes(0, [0; 3], *extent)?;
-                        self.range(Key::Buffer(dst_buffer.as_raw()), 0, bytes, site(name), true)?;
-                    }
-                    ClearColorImage { name, image, .. } => {
-                        self.image(*image, site(name), true)?;
-                    }
-                    CopyBuffer {
-                        name,
-                        src,
-                        src_offset,
-                        dst,
-                        dst_offset,
-                        size,
-                        ..
-                    } => {
-                        self.range(
-                            Key::Buffer(src.as_raw()),
-                            *src_offset,
-                            *size,
-                            site(name),
-                            false,
-                        )?;
-                        self.range(
-                            Key::Buffer(dst.as_raw()),
-                            *dst_offset,
-                            *size,
-                            site(name),
-                            true,
-                        )?;
-                    }
-                    FillBuffer {
-                        name,
-                        buffer,
-                        offset,
-                        size,
-                        ..
-                    } => {
-                        if *offset == 0 && *size == WHOLE_SIZE {
-                            self.buffer(*buffer, site(name), true)?;
-                        } else {
-                            self.range(
-                                Key::Buffer(buffer.as_raw()),
-                                *offset,
-                                *size,
-                                site(name),
-                                true,
-                            )?;
-                        }
-                    }
-                    ComputeDispatch { .. }
-                    | ParallelSecondary { .. }
-                    | BarrierOnly { .. }
-                    | SetSplitEvent { .. }
-                    | WaitSplitEvent { .. } => {}
-                }
+                self.audit_compiled_pass(batch.queue, pass)?;
             }
         }
         if let Some((image, _)) = packet.present_blit_src {
@@ -510,6 +404,121 @@ impl ResourceFrame {
                 ResourceSite::new("Present", "Blit", "Graphics"),
                 false,
             )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn audit_compiled_pass(
+        &mut self,
+        queue_kind: crate::RhiQueueKind,
+        pass: &CompiledPassSubmit,
+    ) -> Result<()> {
+        let queue = match queue_kind {
+            crate::RhiQueueKind::Graphics => "Graphics",
+            crate::RhiQueueKind::AsyncCompute => "Compute",
+            crate::RhiQueueKind::Transfer => "Transfer",
+        };
+        let site = |name| ResourceSite::new("RHI", name, queue);
+        use CompiledPassSubmit::*;
+        match pass {
+            External { name, images, .. } => {
+                for &(image, view, write) in images {
+                    self.image(image, site(name), write)?;
+                    self.touch(Key::View(view.as_raw()), site(name), write)?;
+                }
+            }
+            Acceleration { name, build, .. } => {
+                let vk_build = build
+                    .as_any()
+                    .downcast_ref::<AccelerationBuild>()
+                    .context("expected Vulkan AccelerationBuild")?;
+                vk_build.validate(self, site(name))?;
+            }
+            GraphicsSecondary { rendering, .. } => {
+                for a in rendering
+                    .color_attachments
+                    .iter()
+                    .chain(rendering.depth_attachment.iter())
+                {
+                    self.touch(Key::View(a.view.as_raw()), site("Attachment"), true)?;
+                }
+            }
+            ComputeDispatchIndirect {
+                name,
+                args_buffer,
+                args_offset,
+                ..
+            } => {
+                self.range(
+                    Key::Buffer(args_buffer.as_raw()),
+                    *args_offset,
+                    12,
+                    site(name),
+                    false,
+                )?;
+            }
+            CopyImageToBuffer {
+                name,
+                src_image,
+                dst_buffer,
+                extent,
+                ..
+            } => {
+                self.image(*src_image, site(name), false)?;
+                let bytes = self.image_info(*src_image)?.bytes(0, [0; 3], *extent)?;
+                self.range(Key::Buffer(dst_buffer.as_raw()), 0, bytes, site(name), true)?;
+            }
+            ClearColorImage { name, image, .. } => {
+                self.image(*image, site(name), true)?;
+            }
+            CopyBuffer {
+                name,
+                src,
+                src_offset,
+                dst,
+                dst_offset,
+                size,
+                ..
+            } => {
+                self.range(
+                    Key::Buffer(src.as_raw()),
+                    *src_offset,
+                    *size,
+                    site(name),
+                    false,
+                )?;
+                self.range(
+                    Key::Buffer(dst.as_raw()),
+                    *dst_offset,
+                    *size,
+                    site(name),
+                    true,
+                )?;
+            }
+            FillBuffer {
+                name,
+                buffer,
+                offset,
+                size,
+                ..
+            } => {
+                if *offset == 0 && *size == WHOLE_SIZE {
+                    self.buffer(*buffer, site(name), true)?;
+                } else {
+                    self.range(
+                        Key::Buffer(buffer.as_raw()),
+                        *offset,
+                        *size,
+                        site(name),
+                        true,
+                    )?;
+                }
+            }
+            ComputeDispatch { .. }
+            | ParallelSecondary { .. }
+            | BarrierOnly { .. }
+            | SetSplitEvent { .. }
+            | WaitSplitEvent { .. } => {}
         }
         Ok(())
     }
@@ -621,6 +630,10 @@ impl ResourceAuditFrame for ResourceFrame {
             ResourceSite::new(site.system, site.pass, site.queue),
             write,
         )
+    }
+
+    fn audit_pass(&mut self, queue: crate::RhiQueueKind, pass: &CompiledPassSubmit) -> Result<()> {
+        ResourceFrame::audit_compiled_pass(self, queue, pass)
     }
 
     fn before_execute(&self, signal: u64) -> Result<()> {

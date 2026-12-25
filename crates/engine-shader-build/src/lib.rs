@@ -10,9 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[path = "../../engine-render-core/src/layout.rs"]
-#[allow(dead_code)]
-mod layout;
+use engine_gpu_abi as layout;
 mod structs;
 
 pub use structs::write_engine_structs;
@@ -74,7 +72,11 @@ impl ShaderTarget {
     }
 
     pub fn output_stem(mut self, stem: &'static str) -> Self {
-        self.output = format!("{stem}.comp.spv");
+        self.output = if self.stage == "compute" {
+            format!("{stem}.comp.spv")
+        } else {
+            format!("{stem}.spv")
+        };
         self
     }
 }
@@ -101,6 +103,7 @@ fn inject_per_primitive_ext(bytes: &[u8], locations: &[u32]) -> Result<Vec<u8>, 
     const OP_EXT_INST_IMPORT: u16 = 11;
     const OP_MEMORY_MODEL: u16 = 14;
     const OP_DECORATE: u16 = 71;
+    const OP_MEMBER_DECORATE: u16 = 72;
     const OP_VARIABLE: u16 = 59;
     const CAP_MESH_SHADING_EXT: u32 = 5283;
     const DEC_LOCATION: u32 = 30;
@@ -111,6 +114,7 @@ fn inject_per_primitive_ext(bytes: &[u8], locations: &[u32]) -> Result<Vec<u8>, 
     let mut has_ext = false;
     let mut input_vars = HashSet::new();
     let mut var_location = HashMap::<u32, u32>::new();
+    let mut member_locations = HashSet::<u32>::new();
     let mut already_per_prim = HashSet::new();
 
     let mut i = 5usize;
@@ -146,20 +150,46 @@ fn inject_per_primitive_ext(bytes: &[u8], locations: &[u32]) -> Result<Vec<u8>, 
             OP_DECORATE if args.len() >= 2 && args[1] == DEC_PER_PRIMITIVE_EXT => {
                 already_per_prim.insert(args[0]);
             }
+            OP_MEMBER_DECORATE if args.len() >= 4 && args[2] == DEC_LOCATION => {
+                member_locations.insert(args[3]);
+            }
             _ => {}
         }
         i += wc;
     }
 
-    let mut targets: Vec<u32> = input_vars
-        .into_iter()
-        .filter(|id| {
-            var_location
-                .get(id)
-                .is_some_and(|loc| locations.contains(loc))
-                && !already_per_prim.contains(id)
-        })
+    let mut matched_locations = HashSet::new();
+    let mut targets: Vec<u32> = Vec::new();
+    for id in input_vars {
+        if let Some(&loc) = var_location.get(&id)
+            && locations.contains(&loc)
+        {
+            matched_locations.insert(loc);
+            if !already_per_prim.contains(&id) {
+                targets.push(id);
+            }
+        }
+    }
+    let missing: Vec<u32> = locations
+        .iter()
+        .copied()
+        .filter(|loc| !matched_locations.contains(loc))
         .collect();
+    if !missing.is_empty() {
+        let in_struct: Vec<u32> = missing
+            .iter()
+            .copied()
+            .filter(|loc| member_locations.contains(loc))
+            .collect();
+        if !in_struct.is_empty() {
+            return Err(format!(
+                "PerPrimitiveEXT locations {in_struct:?} are inside OpMemberDecorate structs instead of standalone input OpVariables"
+            ));
+        }
+        return Err(format!(
+            "requested PerPrimitiveEXT location(s) {missing:?} not found among SPIR-V fragment input variables"
+        ));
+    }
     targets.sort_unstable();
     if targets.is_empty() {
         return Ok(bytes.to_vec());
@@ -280,19 +310,25 @@ fn clean_watch_path(path: &Path) -> PathBuf {
 }
 
 /// Walk `#include "..."` and `import <module>;` references so each crate's `build.rs`
-/// only watches its own shaders and transitive dependencies instead of all 160+ `.slang` files.
-fn emit_transitive_shader_watches(shader_dir: &Path, targets: &[ShaderTarget]) {
+/// only watches real existing shader files on disk (never emitting Cargo watch paths for
+/// `OUT_DIR`-generated headers such as `engine_layout.slang` or `engine_structs.slang`,
+/// which would otherwise force Cargo to treat `build.rs` as permanently dirty).
+fn collect_transitive_shader_watches(shader_dir: &Path, targets: &[ShaderTarget]) -> Vec<PathBuf> {
     let mut visited = HashSet::<PathBuf>::new();
+    let mut watched = Vec::new();
     let mut queue: Vec<PathBuf> = targets
         .iter()
         .map(|t| shader_dir.join(format!("{}.slang", t.source)))
         .collect();
     while let Some(path) = queue.pop() {
+        if !path.is_file() {
+            continue;
+        }
         let clean = clean_watch_path(&path);
         if !visited.insert(clean.clone()) {
             continue;
         }
-        println!("cargo:rerun-if-changed={}", clean.display());
+        watched.push(clean.clone());
         let Ok(src) = fs::read_to_string(&clean) else {
             continue;
         };
@@ -303,23 +339,33 @@ fn emit_transitive_shader_watches(shader_dir: &Path, targets: &[ShaderTarget]) {
                 let rest = rest.trim();
                 if let Some(quoted) = rest.strip_prefix('"').and_then(|s| s.split('"').next()) {
                     let local = parent.join(quoted);
-                    queue.push(if local.exists() {
-                        local
+                    if local.is_file() {
+                        queue.push(local);
                     } else {
-                        shader_dir.join(quoted)
-                    });
+                        let global = shader_dir.join(quoted);
+                        if global.is_file() {
+                            queue.push(global);
+                        }
+                    }
                 }
             } else if let Some(rest) = trimmed.strip_prefix("import ") {
                 let module = rest.split(';').next().unwrap_or("").trim();
                 if !module.is_empty() && !module.contains(' ') {
                     let rel = format!("{}.slang", module.replace('.', "/"));
                     let candidate = shader_dir.join(&rel);
-                    if candidate.exists() {
+                    if candidate.is_file() {
                         queue.push(candidate);
                     }
                 }
             }
         }
+    }
+    watched
+}
+
+fn emit_transitive_shader_watches(shader_dir: &Path, targets: &[ShaderTarget]) {
+    for clean in collect_transitive_shader_watches(shader_dir, targets) {
+        println!("cargo:rerun-if-changed={}", clean.display());
     }
 }
 
@@ -331,18 +377,6 @@ pub fn compile_crate_shaders(targets: &[ShaderTarget]) {
 
     emit_transitive_shader_watches(&shader_dir, targets);
     println!("cargo:rerun-if-changed=build.rs");
-    println!(
-        "cargo:rerun-if-changed={}",
-        manifest_dir
-            .join("../engine-render-core/src/layout.rs")
-            .display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        manifest_dir
-            .join("../engine-assets/src/dag_bvh/limits.rs")
-            .display()
-    );
     println!("cargo:rerun-if-env-changed=SLANGC");
 
     write_engine_layout(&out_dir);
@@ -421,4 +455,45 @@ pub fn compile_crate_shaders(targets: &[ShaderTarget]) {
         ));
     }
     fs::write(out_dir.join("compiled_shaders.rs"), code).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_stem_preserves_raster_vs_compute_extension() {
+        let cs = ShaderTarget::cs("foo").output_stem("bar");
+        assert_eq!(cs.output, "bar.comp.spv");
+        let fs = ShaderTarget::raster("FS", "foo", "fs_main", "fragment", "foo.frag", &[])
+            .output_stem("bar.frag");
+        assert_eq!(fs.output, "bar.frag.spv");
+    }
+
+    #[test]
+    fn transitive_watches_ignore_missing_generated_headers() {
+        let shader_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
+        let watched = collect_transitive_shader_watches(&shader_dir, &[ShaderTarget::cs("hiz_build")]);
+        assert!(!watched.is_empty());
+        assert!(watched.iter().all(|p| p.is_file()));
+        assert!(!watched.iter().any(|p| {
+            p.file_name()
+                .is_some_and(|n| n == "engine_layout.slang" || n == "engine_structs.slang")
+        }));
+    }
+
+    #[test]
+    fn per_primitive_patch_errors_when_location_is_missing() {
+        // Minimal valid SPIR-V header + OpMemoryModel + OpDecorate(Location=0) + Input OpVariable(%10)
+        let words: Vec<u32> = vec![
+            0x0723_0203, 0x0001_0600, 0, 20, 0,
+            (3 << 16) | 14, 0, 1, // OpMemoryModel Logical GLSL450
+            (4 << 16) | 71, 10, 30, 0, // OpDecorate %10 Location 0
+            (4 << 16) | 59, 9, 10, 1, // OpVariable %9 %10 Input
+        ];
+        let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert!(inject_per_primitive_ext(&raw, &[0]).is_ok());
+        let err = inject_per_primitive_ext(&raw, &[1]).unwrap_err();
+        assert!(err.contains("not found"), "unexpected error: {err}");
+    }
 }

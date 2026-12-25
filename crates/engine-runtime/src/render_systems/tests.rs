@@ -302,6 +302,46 @@ fn dynamic_transient_packing_aliases_disjoint_and_repacks_extended_lifetimes() -
         !gbuf.overlaps(hdr),
         "dynamic packer must separate GBuf_Albedo ({gbuf:?}) and HdrColor ({hdr:?}) when a plugin extends GBuffer past Atmosphere"
     );
+
+    // 3. Pass-level `pass_image_intervals` live in the exact same 256-tick coordinate space
+    //    as `product_intervals`, allowing disjoint sub-passes within the same system group to alias!
+    let mut refined_plan = g_default.transient_lifetimes()?;
+    let gbuf_sys = refined_plan
+        .interval_for(&["GBuffer"], false)
+        .expect("GBuffer interval");
+    assert_eq!(gbuf_sys.first_use % 256, 0);
+    assert_eq!(gbuf_sys.last_use % 256, 255);
+    let base_tick = gbuf_sys.first_use;
+    refined_plan.pass_image_intervals.insert(
+        "SubPassA",
+        engine_render_core::TransientInterval::new(base_tick, base_tick + 1, false),
+    );
+    refined_plan.pass_image_intervals.insert(
+        "SubPassB",
+        engine_render_core::TransientInterval::new(base_tick + 2, base_tick + 3, false),
+    );
+    let iv_a = refined_plan
+        .interval_for_image("SubPassA", &["GBuffer"], false)
+        .unwrap();
+    let iv_b = refined_plan
+        .interval_for_image("SubPassB", &["GBuffer"], false)
+        .unwrap();
+    assert!(!iv_a.conflicts_with(iv_b));
+    let sub_packed = pack_transient_intervals(&[
+        IntervalPackSpec {
+            size: 1024 * 1024,
+            alignment: 65536,
+            memory_type_bits: 0b1,
+            interval: iv_a,
+        },
+        IntervalPackSpec {
+            size: 1024 * 1024,
+            alignment: 65536,
+            memory_type_bits: 0b1,
+            interval: iv_b,
+        },
+    ]);
+    assert_eq!(sub_packed.heap_sizes, vec![1024 * 1024]);
     Ok(())
 }
 

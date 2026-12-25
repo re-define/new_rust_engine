@@ -282,4 +282,93 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn runtime_entities_in_chunk_delta_restore_on_sync_and_staged_reload() -> Result<()> {
+        for max_spawns in [256usize, 1usize] {
+            let mut world = World::new(
+                crate::StreamingConfig {
+                    max_spawns_per_frame: max_spawns,
+                    ..Default::default()
+                },
+                2,
+            )?;
+            world.persistence_mut().add_runtime_entity(
+                IVec3::ZERO,
+                EntitySpawnDesc {
+                    name: "DroppedSword".into(),
+                    world_position: DVec3::new(14.0, 1.5, 9.0),
+                    tags: EntityTags::VISIBLE,
+                    ..Default::default()
+                },
+                b"durability=77".to_vec(),
+            );
+            let save_bytes = world.persistence().to_bytes()?;
+            let restored = WorldPersistenceStore::from_bytes(&save_bytes)?;
+
+            let mut world2 = World::new(
+                crate::StreamingConfig {
+                    max_spawns_per_frame: max_spawns,
+                    ..Default::default()
+                },
+                2,
+            )?;
+            world2.load_persistence(restored);
+            world2.register_chunk_blueprint(ChunkBlueprint {
+                coord: IVec3::ZERO,
+                detail_entities: vec![EntitySpawnDesc {
+                    name: "AuthoredRock".into(),
+                    world_position: DVec3::new(5.0, 0.0, 5.0),
+                    tags: EntityTags::VISIBLE,
+                    ..Default::default()
+                }],
+                shared_entities: vec![EntitySpawnDesc {
+                    name: "SharedLamp".into(),
+                    world_position: DVec3::new(8.0, 2.0, 8.0),
+                    tags: EntityTags::VISIBLE,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+
+            if max_spawns == 256 {
+                world2.stream_sync(StreamSources::camera(DVec3::ZERO))?;
+            } else {
+                loop {
+                    let s = world2.stream_frame(StreamSources::camera(DVec3::ZERO))?;
+                    if s.deferred_transitions == 0 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+
+            assert_eq!(world2.last_streaming_stats.total_entities, 3);
+            let mut found_sword = None;
+            world2.for_each_entity(|_, _, _, row| {
+                if world2.name(row.id) == Some("DroppedSword") {
+                    found_sword = Some(row.id);
+                }
+            });
+            let sword_id = found_sword.expect("persisted runtime entity must be spawned");
+            assert!(
+                (world2.world_position(sword_id).unwrap() - DVec3::new(14.0, 1.5, 9.0)).length()
+                    < 1e-4
+            );
+            assert_eq!(
+                world2.persisted_custom_state(sword_id),
+                Some(b"durability=77".as_slice())
+            );
+            // Must NOT collide with authored slot 0 when record_authored_destroyed is called.
+            assert!(!world2.record_authored_destroyed(sword_id));
+            assert!(world2.is_alive(sword_id));
+
+            // Unload and reload must cleanly retire and restore exactly once (no duplication).
+            world2.stream_sync(StreamSources::camera(DVec3::X * 5000.0))?;
+            assert_eq!(world2.last_streaming_stats.total_entities, 0);
+            world2.stream_sync(StreamSources::camera(DVec3::ZERO))?;
+            assert_eq!(world2.last_streaming_stats.total_entities, 3);
+        }
+        Ok(())
+    }
 }

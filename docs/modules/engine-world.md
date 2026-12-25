@@ -99,6 +99,8 @@ crates/engine-world/src/
 
 - **三态流式驻留契约（`ChunkResidency`）**：
   - `Unloaded (0)` $\leftrightarrow$ `Loaded (1)`（完成异步读取与多帧不可见 `Build`，占内存但对渲染与所有仿真系统隐藏，不发 `ResidencyEvent`）$\leftrightarrow$ `Activated (2)`（O(1) 零 I/O 切换可见性、挂载 `FastGeoPage` 并广播 `ResidencyEvent`，各仿真执行器按自身距离滞回带独立管理 `SystemActivity`）。
+- **差分持久化完整闭环（`WorldPersistenceStore`）**：区块在同步 `publish_rows` 与多帧不可见暂存 `Build` 加载时，除应用 `destroyed_slots` 与 `mutated_slots` 外，自动恢复 `ChunkDelta::runtime_entities`（分配独立 `RUNTIME_PERSISTED_SOURCE_LAYER = 4` 与 `persisted_custom_state` 查询支持，卸载时随 `AUTHORED` 块干净回收且不与 authored 槽 0 冲突）。
+- **量化位姿早退哈希（`StreamPlan::quantized_hash`）**：除主相机位置/朝向与额外原点外，同步纳入每个 `StreamingSource` 的量化 `forward` 航向/俯仰桶与 `sector_half_angle_rad`，原地旋转锥形流式源可即时失效缓存并触发新扇区加载。
 - **只读延迟钩子契约（`HookQueue`）**：
   - `OnAdd / OnInsert / OnReplace / OnRemove` 钩子签名固定为 `Fn(&World, HookContext, &mut HookQueue)`——物理上无法在原型迁移中途重入获取 `&mut World`；所有级联结构操作排入 `HookQueue`，在最外层结构作用域退出（`flush_depth == 0`）时 FIFO 统一冲刷。
 - **多消费者消息契约（`MessageCursor<M>`）**：

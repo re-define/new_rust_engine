@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/engine-core",
+    "crates/engine-gpu-abi",
     "crates/engine-jobs",
     "crates/engine-assets",
     "crates/engine-procgen",
@@ -73,6 +74,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 engine-core = { path = "crates/engine-core" }
+engine-gpu-abi = { path = "crates/engine-gpu-abi" }
 engine-jobs = { path = "crates/engine-jobs" }
 engine-assets = { path = "crates/engine-assets" }
 engine-procgen = { path = "crates/engine-procgen" }

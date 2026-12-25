@@ -5,6 +5,10 @@ use std::ptr::NonNull;
 
 /// Fixed 64 KiB pre-allocated block size for chunk SoA storage.
 pub const CHUNK_BLOCK_BYTES: usize = 64 * 1024;
+/// Byte size of the cache-line-aligned `BlockHeader` at offset 0 of every block.
+pub const CHUNK_BLOCK_HEADER_BYTES: usize = 64;
+/// Usable SoA payload bytes after the 64-byte `BlockHeader`.
+pub const CHUNK_BLOCK_PAYLOAD_BYTES: usize = CHUNK_BLOCK_BYTES - CHUNK_BLOCK_HEADER_BYTES;
 /// Cache-line alignment for block base pointers and headers.
 pub const CHUNK_BLOCK_ALIGN: usize = 64;
 
@@ -42,6 +46,7 @@ pub struct WorldMemoryArena {
     layout: Layout,
     total_blocks: u32,
     free_list: Vec<BlockId>,
+    allocated_bitmap: Vec<u64>,
 }
 
 // SAFETY: `WorldMemoryArena` exclusively owns its allocation; access is governed by `&self`/`&mut self`.
@@ -69,12 +74,14 @@ impl WorldMemoryArena {
         for i in (0..total_blocks).rev() {
             free_list.push(BlockId(i));
         }
+        let bitmap_words = (total_blocks as usize).div_ceil(64);
 
         Ok(Self {
             base,
             layout,
             total_blocks,
             free_list,
+            allocated_bitmap: vec![0u64; bitmap_words],
         })
     }
 
@@ -98,6 +105,15 @@ impl WorldMemoryArena {
         self.total_blocks - self.free_blocks_count()
     }
 
+    #[inline]
+    pub fn is_allocated(&self, id: BlockId) -> bool {
+        if id.0 >= self.total_blocks {
+            return false;
+        }
+        let idx = id.0 as usize;
+        (self.allocated_bitmap[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
     /// O(1) borrow a pre-allocated 64 KiB block with a zeroed header.
     pub fn alloc_block(
         &mut self,
@@ -106,6 +122,14 @@ impl WorldMemoryArena {
         capacity: u16,
     ) -> Option<BlockId> {
         let id = self.free_list.pop()?;
+        let idx = id.0 as usize;
+        let bit = 1u64 << (idx % 64);
+        assert!(
+            (self.allocated_bitmap[idx / 64] & bit) == 0,
+            "WorldMemoryArena internal error: free_list contained already-allocated BlockId {}",
+            id.0
+        );
+        self.allocated_bitmap[idx / 64] |= bit;
         let header = self.header_mut(id);
         *header = BlockHeader {
             block_id: id,
@@ -122,11 +146,27 @@ impl WorldMemoryArena {
     }
 
     /// O(1) return a single block to the free-list without touching the OS heap.
+    ///
+    /// Panics if `id` is out of bounds or was already freed (double-free guard).
     pub fn free_block(&mut self, id: BlockId) {
-        debug_assert!(id.0 < self.total_blocks, "BlockId out of bounds");
+        assert!(
+            id.0 < self.total_blocks,
+            "BlockId {} out of bounds ({})",
+            id.0,
+            self.total_blocks
+        );
+        let idx = id.0 as usize;
+        let bit = 1u64 << (idx % 64);
+        assert!(
+            (self.allocated_bitmap[idx / 64] & bit) != 0,
+            "WorldMemoryArena double-free detected for BlockId {}",
+            id.0
+        );
         let header = self.header_mut(id);
         header.count = 0;
         header.next_block = u32::MAX;
+        header.version = header.version.wrapping_add(1);
+        self.allocated_bitmap[idx / 64] &= !bit;
         self.free_list.push(id);
     }
 
@@ -151,18 +191,48 @@ impl WorldMemoryArena {
 
     #[inline]
     pub fn header(&self, id: BlockId) -> &BlockHeader {
+        debug_assert!(self.is_allocated(id), "reading unallocated BlockId {}", id.0);
         // SAFETY: Every block is 64-byte aligned and begins with `BlockHeader`.
         unsafe { &*(self.block_ptr(id) as *const BlockHeader) }
     }
 
     #[inline]
     pub fn header_mut(&mut self, id: BlockId) -> &mut BlockHeader {
+        debug_assert!(
+            self.is_allocated(id),
+            "mutating unallocated BlockId {}",
+            id.0
+        );
         // SAFETY: Exclusive borrow of arena; block is 64-byte aligned.
         unsafe { &mut *(self.block_ptr(id) as *mut BlockHeader) }
     }
 
+    /// Read-only access to the 64 KiB - 64 B SoA payload region (excluding `BlockHeader`).
+    #[inline]
+    pub fn block_payload(&self, id: BlockId) -> &[u8; CHUNK_BLOCK_PAYLOAD_BYTES] {
+        debug_assert!(self.is_allocated(id), "reading unallocated BlockId {}", id.0);
+        // SAFETY: Payload starts at offset `CHUNK_BLOCK_HEADER_BYTES` inside the 64 KiB block.
+        unsafe {
+            &*(self.block_ptr(id).add(CHUNK_BLOCK_HEADER_BYTES)
+                as *const [u8; CHUNK_BLOCK_PAYLOAD_BYTES])
+        }
+    }
+
+    /// Mutable access to the SoA payload region (excluding `BlockHeader`) while bumping `version`.
+    #[inline]
+    pub fn block_payload_mut(&mut self, id: BlockId) -> &mut [u8; CHUNK_BLOCK_PAYLOAD_BYTES] {
+        let header = self.header_mut(id);
+        header.version = header.version.wrapping_add(1);
+        // SAFETY: Exclusive borrow; payload is disjoint from the 64-byte header.
+        unsafe {
+            &mut *(self.block_ptr(id).add(CHUNK_BLOCK_HEADER_BYTES)
+                as *mut [u8; CHUNK_BLOCK_PAYLOAD_BYTES])
+        }
+    }
+
     #[inline]
     pub fn block_bytes(&self, id: BlockId) -> &[u8; CHUNK_BLOCK_BYTES] {
+        debug_assert!(self.is_allocated(id), "reading unallocated BlockId {}", id.0);
         // SAFETY: Valid initialized memory of size `CHUNK_BLOCK_BYTES`.
         unsafe { &*(self.block_ptr(id) as *const [u8; CHUNK_BLOCK_BYTES]) }
     }
@@ -179,6 +249,11 @@ impl WorldMemoryArena {
     /// transforms, visibility, motion or material state must use `block_bytes_mut`.
     #[inline]
     pub fn block_metadata_mut(&mut self, id: BlockId) -> &mut [u8; CHUNK_BLOCK_BYTES] {
+        debug_assert!(
+            self.is_allocated(id),
+            "mutating unallocated BlockId {}",
+            id.0
+        );
         // SAFETY: Exclusive borrow of arena.
         unsafe { &mut *(self.block_ptr(id) as *mut [u8; CHUNK_BLOCK_BYTES]) }
     }
@@ -235,5 +310,35 @@ mod tests {
 
         arena.free_blocks(&[b0, b1]);
         assert_eq!(arena.free_blocks_count(), 8);
+        assert!(!arena.is_allocated(b0));
+        assert!(!arena.is_allocated(b1));
+    }
+
+    #[test]
+    fn arena_payload_preserves_header_and_bumps_version_on_free_realloc() {
+        let mut arena = WorldMemoryArena::new(4).unwrap();
+        let b0 = arena.alloc_block(7, 2, 128).unwrap();
+        assert!(arena.is_allocated(b0));
+        let v0 = arena.header(b0).version;
+        arena.block_payload_mut(b0)[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(arena.header(b0).chunk_slot, 7);
+        assert_eq!(arena.header(b0).version, v0 + 1);
+        assert_eq!(
+            u32::from_le_bytes(arena.block_payload(b0)[0..4].try_into().unwrap()),
+            0xDEAD_BEEF
+        );
+        arena.free_block(b0);
+        let b0_again = arena.alloc_block(9, 2, 128).unwrap();
+        assert_eq!(b0_again, b0);
+        assert!(arena.header(b0_again).version > v0 + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "double-free")]
+    fn arena_panics_on_double_free() {
+        let mut arena = WorldMemoryArena::new(2).unwrap();
+        let b0 = arena.alloc_block(0, 0, 64).unwrap();
+        arena.free_block(b0);
+        arena.free_block(b0);
     }
 }

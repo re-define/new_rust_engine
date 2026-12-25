@@ -57,6 +57,12 @@ enum Samples {
     #[default]
     Disabled,
     Feet(Vec<[Vec3; 3]>),
+    /// Sparse subset of concrete skeleton joints requested via `PoseHistoryConfig::collected_bones`
+    /// (sorted, deduplicated, and always unioned with `foot_joints` so `foot_features()` works).
+    Subset {
+        joints: Vec<usize>,
+        frames: Vec<Mat4>,
+    },
     Full(Vec<Mat4>),
 }
 
@@ -76,6 +82,8 @@ pub struct PoseHistory {
     mounts: Vec<Quat>,
     curves: Vec<Vec<(String, f32)>>,
     pending_curves: Vec<(String, f32)>,
+    root_recovery_offset: Vec3,
+    root_recovery_rot: Quat,
     stage: PoseStage,
 }
 
@@ -127,7 +135,72 @@ impl PoseHistory {
         match &mut self.samples {
             Samples::Disabled => {}
             Samples::Feet(frames) => frames.resize(cap, [Vec3::ZERO; 3]),
+            Samples::Subset { joints, frames } => frames.resize(joints.len() * cap, Mat4::IDENTITY),
             Samples::Full(frames) => frames.resize(self.joints * cap, Mat4::IDENTITY),
+        }
+    }
+
+    /// Inject a transient root offset/rotation (e.g. from `InteractionAlign` or inertialization)
+    /// that smoothly decays back to identity over `config.root_bone_recovery_time_s`.
+    pub fn inject_root_offset(&mut self, offset: Vec3, rot: Quat) {
+        if self.config.root_bone_recovery_time_s <= 1e-6 {
+            self.root_recovery_offset = Vec3::ZERO;
+            self.root_recovery_rot = Quat::IDENTITY;
+            return;
+        }
+        if offset.is_finite() {
+            self.root_recovery_offset += offset;
+        }
+        if rot.is_finite() {
+            let q = if rot.length_squared() > 1e-8 {
+                rot.normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            self.root_recovery_rot = (self.root_recovery_rot * q).normalize();
+        }
+    }
+
+    /// Advance root recovery by `dt` seconds and return the active residual `(offset, rot)`.
+    pub fn tick_root_recovery(&mut self, dt: f32) -> (Vec3, Quat) {
+        let t = self.config.root_bone_recovery_time_s;
+        if t <= 1e-6 || !dt.is_finite() {
+            self.root_recovery_offset = Vec3::ZERO;
+            self.root_recovery_rot = Quat::IDENTITY;
+            return (Vec3::ZERO, Quat::IDENTITY);
+        }
+        if dt > 0.0 {
+            // Exponential half-life tuned so ~99% of residual root error recovers within `t` seconds.
+            let decay = (-dt * (4.605_17 / t)).exp();
+            self.root_recovery_offset *= decay;
+            if self.root_recovery_offset.length_squared() < 1e-8 {
+                self.root_recovery_offset = Vec3::ZERO;
+            }
+            let r = self.root_recovery_rot;
+            let target = if r.w < 0.0 { -Quat::IDENTITY } else { Quat::IDENTITY };
+            self.root_recovery_rot = r.lerp(target, (1.0 - decay).clamp(0.0, 1.0)).normalize();
+            if self.root_recovery_rot.w.abs() > 0.999_999 {
+                self.root_recovery_rot = Quat::IDENTITY;
+            }
+        }
+        (self.root_recovery_offset, self.root_recovery_rot)
+    }
+
+    #[inline]
+    pub fn root_recovery_offset(&self) -> Vec3 {
+        self.root_recovery_offset
+    }
+
+    #[inline]
+    pub fn root_recovery_rot(&self) -> Quat {
+        self.root_recovery_rot
+    }
+
+    /// Concrete skeleton joint indices tracked when sparse `collected_bones` mode is active.
+    pub fn collected_subset_joints(&self) -> Option<&[usize]> {
+        match &self.samples {
+            Samples::Subset { joints, .. } => Some(joints.as_slice()),
+            _ => None,
         }
     }
 
@@ -142,6 +215,8 @@ impl PoseHistory {
         self.latest = 0;
         self.time = 0.;
         self.sample_accum_s = 0.;
+        self.root_recovery_offset = Vec3::ZERO;
+        self.root_recovery_rot = Quat::IDENTITY;
         for slot in &mut self.curves {
             slot.clear();
         }
@@ -156,7 +231,7 @@ impl PoseHistory {
         match self.samples {
             Samples::Disabled => HistoryScope::Disabled,
             Samples::Feet(_) => HistoryScope::Feet,
-            Samples::Full(_) => HistoryScope::Full,
+            Samples::Subset { .. } | Samples::Full(_) => HistoryScope::Full,
         }
     }
     fn index(&self, back: usize) -> Option<usize> {
@@ -184,6 +259,10 @@ impl PoseHistory {
             Samples::Feet(frames) => {
                 let slot = self.foot_joints?.iter().position(|&i| i == joint)?;
                 Some(frames[index][slot])
+            }
+            Samples::Subset { joints, frames } => {
+                let pos = joints.binary_search(&joint).ok()?;
+                Some(frames[index * joints.len() + pos].w_axis.truncate())
             }
             Samples::Full(samples) => (joint < self.joints)
                 .then(|| samples[index * self.joints + joint].w_axis.truncate()),
@@ -322,10 +401,51 @@ impl PoseHistory {
         if scope == HistoryScope::Feet && feet.is_none() {
             scope = HistoryScope::Disabled;
         }
+        // When `collected_bones` is explicitly configured and no external caller forced full
+        // skeleton snapshots (`self.requested != Full`), collect only the requested concrete
+        // joints (plus `foot_joints` if available so `foot_features()` stays exact).
+        let desired_subset: Option<Vec<usize>> = if scope == HistoryScope::Full
+            && self.requested != HistoryScope::Full
+            && !self.config.collected_bones.is_empty()
+        {
+            let mut subset = Vec::with_capacity(self.config.collected_bones.len() + 3);
+            for &bank_idx in &self.config.collected_bones {
+                if let Some(j) = binding
+                    .joint_to_bank_bone
+                    .iter()
+                    .position(|&opt| opt == Some(bank_idx as u16))
+                {
+                    if j < count {
+                        subset.push(j);
+                    }
+                } else if binding.joint_to_bank_bone.is_empty() && bank_idx < count {
+                    subset.push(bank_idx);
+                }
+            }
+            if let Some(f) = feet {
+                subset.extend(f);
+            }
+            subset.sort_unstable();
+            subset.dedup();
+            if !subset.is_empty() && subset.len() < count {
+                Some(subset)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let layout_matches = match (&self.samples, &desired_subset, scope) {
+            (Samples::Disabled, _, HistoryScope::Disabled) => true,
+            (Samples::Feet(_), _, HistoryScope::Feet) => true,
+            (Samples::Subset { joints, .. }, Some(want), HistoryScope::Full) => joints == want,
+            (Samples::Full(_), None, HistoryScope::Full) => true,
+            _ => false,
+        };
         if self.joints == count
             && self.stage == stage
             && self.foot_joints == feet
-            && self.scope() == scope
+            && layout_matches
             && self.times.len() == self.capacity()
         {
             return;
@@ -334,13 +454,15 @@ impl PoseHistory {
         self.stage = stage;
         self.foot_joints = feet;
         self.joints = count;
-        if self.scope() != scope {
-            self.samples = match scope {
-                HistoryScope::Disabled => Samples::Disabled,
-                HistoryScope::Feet => Samples::Feet(Vec::new()),
-                HistoryScope::Full => Samples::Full(Vec::new()),
-            };
-        }
+        self.samples = match (scope, desired_subset) {
+            (HistoryScope::Disabled, _) => Samples::Disabled,
+            (HistoryScope::Feet, _) => Samples::Feet(Vec::new()),
+            (HistoryScope::Full, Some(joints)) => Samples::Subset {
+                joints,
+                frames: Vec::new(),
+            },
+            (HistoryScope::Full, None) => Samples::Full(Vec::new()),
+        };
         self.resize_buffers();
     }
 
@@ -383,6 +505,13 @@ impl PoseHistory {
                 let start = self.latest * self.joints;
                 frames[start..start + self.joints].copy_from_slice(model);
             }
+            Samples::Subset { joints, frames } => {
+                let stride = joints.len();
+                let start = self.latest * stride;
+                for (slot, &j) in joints.iter().enumerate() {
+                    frames[start + slot] = model[j];
+                }
+            }
             Samples::Feet(frames) => {
                 frames[self.latest] = self
                     .foot_joints
@@ -410,6 +539,13 @@ impl PoseHistory {
                     .zip(&binding.bind_model)
                 {
                     *dst = *skin * *bind;
+                }
+            }
+            Samples::Subset { joints, frames } => {
+                let stride = joints.len();
+                let start = self.latest * stride;
+                for (slot, &j) in joints.iter().enumerate() {
+                    frames[start + slot] = palette[j] * binding.bind_model[j];
                 }
             }
             Samples::Feet(frames) => {
@@ -440,6 +576,8 @@ mod tests {
             ankles_left_right: [Some(1), Some(2)],
             joint_to_bank_bone: vec![],
             bind_trs: vec![],
+            retarget_modes: vec![],
+            source_bind_translations: vec![],
             full_body: None,
             leg_bone_lengths: [[0.4; 2]; 2],
             bind_model: vec![Mat4::IDENTITY; 3],
@@ -574,5 +712,42 @@ mod tests {
         assert_eq!(latest_speed, 11.0);
         let older_speed = h.curve_value("speed", 0.05).unwrap();
         assert!(older_speed < latest_speed);
+    }
+
+    #[test]
+    fn sparse_collected_bones_subset_and_root_bone_recovery() {
+        let mut binding = test_binding();
+        binding.hip_joint_idx = Some(0);
+        binding.ankles_left_right = [None, None];
+        binding.joint_to_bank_bone = vec![Some(0), Some(1), Some(2), Some(3), Some(4)];
+        binding.bind_model = vec![Mat4::IDENTITY; 5];
+
+        let mut h = PoseHistory::default();
+        h.configure(PoseHistoryConfig {
+            pose_count: 4,
+            sampling_interval_s: 0.0,
+            collected_bones: vec![0, 3],
+            collected_curves: Vec::new(),
+            root_bone_recovery_time_s: 0.2,
+        });
+        h.prepare(PoseStage::PostIk, HistoryScope::Full, &binding, 5);
+        assert_eq!(h.collected_subset_joints(), Some(&[0, 3][..]));
+        assert!(h.frame(0).is_none());
+
+        let model = std::array::from_fn::<_, 5, _>(|j| {
+            Mat4::from_translation(Vec3::new(j as f32 * 2.0, 1.0, 0.0))
+        });
+        h.record(0.05, Quat::IDENTITY, &model);
+        assert_eq!(h.joint_position(0, 0.0), Some(Vec3::new(0.0, 1.0, 0.0)));
+        assert_eq!(h.joint_position(3, 0.0), Some(Vec3::new(6.0, 1.0, 0.0)));
+        assert_eq!(h.joint_position(2, 0.0), None);
+
+        // Root bone recovery decays smoothly over `root_bone_recovery_time_s = 0.2`.
+        h.inject_root_offset(Vec3::new(0.4, 0.0, 0.0), Quat::from_rotation_y(0.5));
+        let (off_mid, rot_mid) = h.tick_root_recovery(0.1);
+        assert!(off_mid.x > 0.01 && off_mid.x < 0.35);
+        assert!(rot_mid.angle_between(Quat::IDENTITY) < 0.45);
+        let (off_end, _) = h.tick_root_recovery(0.5);
+        assert!(off_end.length() < 1e-3);
     }
 }

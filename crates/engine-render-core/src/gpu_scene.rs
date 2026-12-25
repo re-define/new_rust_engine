@@ -505,14 +505,24 @@ impl GpuSceneCache {
         )
     }
 
-    /// Update observed Pass-level lifetimes and repack the shared linear transient buffer heap.
-    pub(crate) fn update_transient_buffers(
+    /// Update observed Pass-level lifetimes and repack both the transient image heap
+    /// (`TransientTargetPool`) and the shared linear transient buffer heap (`TransientBufferPool`).
+    pub(crate) fn update_transient_pools(
         &mut self,
         retire_timeline: u64,
         config_hash: u64,
-        extend_lifetimes: bool,
+        base_plan: &crate::TransientLifetimePlan,
         observed: &crate::ObservedPassLifetimes,
     ) -> Result<()> {
+        self.targets.observe_transient_images(
+            &self.device,
+            &self.bindless,
+            &self.deletions,
+            base_plan,
+            retire_timeline,
+            config_hash,
+            observed,
+        )?;
         self.targets
             .transient_buffers
             .lock()
@@ -522,7 +532,7 @@ impl GpuSceneCache {
                 &self.deletions,
                 retire_timeline,
                 config_hash,
-                extend_lifetimes,
+                base_plan.extend_lifetimes,
                 observed,
             )
     }

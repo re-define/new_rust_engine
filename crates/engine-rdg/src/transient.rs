@@ -473,8 +473,13 @@ pub fn pack_transient_intervals(specs: &[IntervalPackSpec]) -> PackResult {
 
 /// UE `TRHITransientResourceCache`-style Placed Resource hash cache with configurable
 /// garbage-collection latency (default 16 cycles) and hit/miss counters.
+///
+/// Stores a per-key bucket `Vec<(V, u64)>` because multiple disjoint-lifetime aliased
+/// resources legitimately share the exact same `(extent, format, usage, heap_id, byte_start)`
+/// key — `release` MUST NEVER overwrite/drop an existing live GPU resource in-place!
 pub struct PlacedResourceCache<K: Eq + Hash, V> {
-    entries: HashMap<K, (V, u64)>,
+    entries: HashMap<K, Vec<(V, u64)>>,
+    count: usize,
     gc_latency: u64,
     max_entries: usize,
     pub hits: u32,
@@ -491,6 +496,7 @@ impl<K: Eq + Hash, V> PlacedResourceCache<K, V> {
     pub fn new(max_entries: usize, gc_latency: u64) -> Self {
         Self {
             entries: HashMap::new(),
+            count: 0,
             gc_latency: gc_latency.max(1),
             max_entries: max_entries.max(1),
             hits: 0,
@@ -500,7 +506,20 @@ impl<K: Eq + Hash, V> PlacedResourceCache<K, V> {
 
     /// Acquire a cached placed resource matching `key`.
     pub fn acquire(&mut self, key: &K) -> Option<V> {
-        if let Some((val, _)) = self.entries.remove(key) {
+        let remove_key;
+        let result = if let Some(bucket) = self.entries.get_mut(key) {
+            let val = bucket.pop().map(|(v, _)| v);
+            remove_key = bucket.is_empty();
+            val
+        } else {
+            remove_key = false;
+            None
+        };
+        if remove_key {
+            self.entries.remove(key);
+        }
+        if let Some(val) = result {
+            self.count -= 1;
             self.hits += 1;
             Some(val)
         } else {
@@ -509,46 +528,55 @@ impl<K: Eq + Hash, V> PlacedResourceCache<K, V> {
         }
     }
 
-    /// Return a placed resource to the cache for future reuse.
+    /// Return a placed resource to the cache for future reuse without ever dropping
+    /// another aliased resource that shares the same placement key.
     pub fn release(&mut self, key: K, value: V, epoch: u64) {
-        self.entries.insert(key, (value, epoch));
+        self.entries.entry(key).or_default().push((value, epoch));
+        self.count += 1;
     }
 
     /// Evict entries older than `gc_latency` epochs (or oldest entries past `max_entries`),
     /// returning evicted values so the caller can retire them through the deferred deletion queue.
     pub fn collect_garbage(&mut self, current_epoch: u64) -> Vec<V> {
         let mut evicted = Vec::new();
-        let mut keep = HashMap::with_capacity(self.entries.len());
-        for (k, (v, last)) in self.entries.drain() {
-            if current_epoch.saturating_sub(last) > self.gc_latency {
-                evicted.push(v);
-            } else {
-                keep.insert(k, (v, last));
-            }
-        }
-        self.entries = keep;
-        while self.entries.len() > self.max_entries {
-            let oldest = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, last))| *last)
-                .map(|(k, _)| k as *const K);
-            // Safe bounded eviction by taking minimum epoch key via rebuild.
-            if oldest.is_none() {
-                break;
-            }
-            let min_epoch = self.entries.values().map(|(_, e)| *e).min().unwrap_or(0);
-            let mut removed_one = false;
-            let mut next = HashMap::with_capacity(self.entries.len());
-            for (k, (v, e)) in self.entries.drain() {
-                if !removed_one && e == min_epoch {
+        let gc_latency = self.gc_latency;
+        self.entries.retain(|_, bucket| {
+            let mut i = 0;
+            while i < bucket.len() {
+                if current_epoch.saturating_sub(bucket[i].1) > gc_latency {
+                    let (v, _) = bucket.swap_remove(i);
                     evicted.push(v);
-                    removed_one = true;
+                    self.count -= 1;
                 } else {
-                    next.insert(k, (v, e));
+                    i += 1;
                 }
             }
-            self.entries = next;
+            !bucket.is_empty()
+        });
+        while self.count > self.max_entries {
+            let Some(min_epoch) = self
+                .entries
+                .values()
+                .flat_map(|b| b.iter().map(|(_, e)| *e))
+                .min()
+            else {
+                break;
+            };
+            let mut removed_one = false;
+            self.entries.retain(|_, bucket| {
+                if !removed_one
+                    && let Some(pos) = bucket.iter().position(|(_, e)| *e == min_epoch)
+                {
+                    let (v, _) = bucket.swap_remove(pos);
+                    evicted.push(v);
+                    self.count -= 1;
+                    removed_one = true;
+                }
+                !bucket.is_empty()
+            });
+            if !removed_one {
+                break;
+            }
         }
         evicted
     }
@@ -558,11 +586,12 @@ impl<K: Eq + Hash, V> PlacedResourceCache<K, V> {
     pub fn evict_where(&mut self, mut pred: impl FnMut(&K) -> bool) -> Vec<V> {
         let mut evicted = Vec::new();
         let mut keep = HashMap::with_capacity(self.entries.len());
-        for (k, (v, last)) in self.entries.drain() {
+        for (k, bucket) in self.entries.drain() {
             if pred(&k) {
-                evicted.push(v);
+                self.count -= bucket.len();
+                evicted.extend(bucket.into_iter().map(|(v, _)| v));
             } else {
-                keep.insert(k, (v, last));
+                keep.insert(k, bucket);
             }
         }
         self.entries = keep;
@@ -570,15 +599,19 @@ impl<K: Eq + Hash, V> PlacedResourceCache<K, V> {
     }
 
     pub fn drain_all(&mut self) -> Vec<V> {
-        self.entries.drain().map(|(_, (v, _))| v).collect()
+        self.count = 0;
+        self.entries
+            .drain()
+            .flat_map(|(_, bucket)| bucket.into_iter().map(|(v, _)| v))
+            .collect()
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.count == 0
     }
 }
 
@@ -742,8 +775,12 @@ mod tests {
         assert_eq!(cache.acquire(&1), None);
         assert_eq!(cache.misses, 1);
         cache.release(1, "img_a", 1);
-        assert_eq!(cache.acquire(&1), Some("img_a"));
-        assert_eq!(cache.hits, 1);
+        cache.release(1, "img_b", 1);
+        assert_eq!(cache.len(), 2, "duplicate placement keys must never overwrite/drop live entries");
+        let first = cache.acquire(&1).unwrap();
+        let second = cache.acquire(&1).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(cache.hits, 2);
         cache.release(1, "img_a", 2);
         assert!(cache.collect_garbage(18).is_empty());
         let evicted = cache.collect_garbage(19);

@@ -178,6 +178,8 @@ fn is_foliage_entity(tags: EntityTags) -> bool {
     tags.intersects(EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE)
 }
 
+pub(super) const RUNTIME_PERSISTED_SOURCE_LAYER: u8 = 4;
+
 impl World {
     pub fn new(config: StreamingConfig, arena_mib: u32) -> Result<Self> {
         config.validate()?;
@@ -341,6 +343,7 @@ impl World {
     }
     pub fn load_persistence(&mut self, store: crate::WorldPersistenceStore) {
         self.persistence = store;
+        self.partition.bump_structural_epoch();
     }
 
     /// Return the stable authored chunk coordinate and slot key for a streamed entity.
@@ -394,15 +397,26 @@ impl World {
         true
     }
 
-    /// Retrieve persisted custom gameplay state bytes for an authored entity if recorded.
+    /// Retrieve persisted custom gameplay state bytes for an authored or persisted runtime entity.
     pub fn persisted_custom_state(&self, id: EntityId) -> Option<&[u8]> {
-        let (coord, key) = self.authored_slot_key(id)?;
-        Some(
-            self.persistence
-                .mutated_state(coord, key)?
-                .custom_state
-                .as_slice(),
-        )
+        if let Some((coord, key)) = self.authored_slot_key(id) {
+            return Some(
+                self.persistence
+                    .mutated_state(coord, key)?
+                    .custom_state
+                    .as_slice(),
+            );
+        }
+        let loc = self.registry.location(id)?;
+        if loc.source_layer == RUNTIME_PERSISTED_SOURCE_LAYER {
+            return self
+                .persistence
+                .chunk_delta(loc.chunk_coord)?
+                .runtime_entities
+                .get(loc.source_row as usize)
+                .map(|r| r.custom_state.as_slice());
+        }
+        None
     }
 
     pub fn name(&self, id: EntityId) -> Option<&str> {

@@ -342,6 +342,7 @@ impl FrameRenderTargets {
         if self.transient.topology_hash == plan.topology_hash {
             return Ok(());
         }
+        self.transient.reset_observed_intervals();
         let descs = Self::all_transient_descs(device, Some(plan));
         self.transient.repack(
             device,
@@ -352,6 +353,35 @@ impl FrameRenderTargets {
             &descs,
             Some(plan),
             retire_timeline,
+        )?;
+        self.transient_vram_saved_bytes = self.transient.saved_bytes;
+        Ok(())
+    }
+
+    /// Refine transient target aliasing using exact Pass-level intervals observed from `GpuPlan`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_transient_images(
+        &mut self,
+        device: &Arc<VulkanDevice>,
+        bindless: &BindlessHeap,
+        deletions: &DeferredDeletionQueue,
+        base_plan: &TransientLifetimePlan,
+        retire_timeline: u64,
+        config_hash: u64,
+        observed: &crate::ObservedPassLifetimes,
+    ) -> Result<()> {
+        let descs = Self::all_transient_descs(device, Some(base_plan));
+        self.transient.observe_and_repack(
+            device,
+            bindless,
+            deletions,
+            [self.width, self.height],
+            [self.display_width, self.display_height],
+            &descs,
+            base_plan,
+            retire_timeline,
+            config_hash,
+            observed,
         )?;
         self.transient_vram_saved_bytes = self.transient.saved_bytes;
         Ok(())

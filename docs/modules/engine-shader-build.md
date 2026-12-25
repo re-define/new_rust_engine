@@ -18,8 +18,7 @@
 
 ## 2. 依赖关系与真实源码布局
 
-- **`Cargo.toml` 依赖**：**无任何外部依赖**。
-- **跨文件常量共享**：通过 `#[path = "../../engine-render-core/src/layout.rs"] mod layout;`（内部含 `dag_limits.rs`）在构建期直接读取常量真源而无需编译完整 `engine-render-core`。
+- **`Cargo.toml` 依赖**：工作区内仅依赖零外部依赖的 Layer 0 常量包 `engine-gpu-abi`（彻底移除历史 `#[path = "../../engine-render-core/src/layout.rs"]` 跨包偷渡，使 Cargo 通过原生依赖 DAG 自动追踪常量变更）。
 
 | 源码文件 | 核心公开类型与函数 | 职责说明 |
 | :--- | :--- | :--- |
@@ -52,7 +51,7 @@ $$
 
 ### 4.1 传递着色器依赖闭包扫描与并行 `slangc` 调度
 
-1. **DFS 依赖扫描（`emit_transitive_shader_watches`）**：从目标列表的根 `.slang` 文件出发，逐行解析 `#include "..."`（优先当前目录，回退至 `shaders/` 根目录）与 `import foo.bar;`（映射为 `shaders/foo/bar.slang`），在 Windows 下剥离 `canonicalize()` 产生的 `\\?\` Verbatim 前缀后输出 `cargo:rerun-if-changed=`。
+1. **DFS 依赖扫描（`collect_transitive_shader_watches` / `emit_transitive_shader_watches`）**：从目标列表的根 `.slang` 文件出发，逐行解析 `#include "..."`（优先当前目录，回退至 `shaders/` 根目录）与 `import foo.bar;`（映射为 `shaders/foo/bar.slang`），**仅对物理存在的源码文件（`path.is_file()`）** 剥离 Windows `\\?\` Verbatim 前缀后输出 `cargo:rerun-if-changed=`，跳过生成于 `OUT_DIR` 的虚拟头文件 `engine_layout.slang` 与 `engine_structs.slang`，彻底消除增量构建 `build.rs` 永久脏化；同时 `ShaderTarget::output_stem` 严格按阶段输出 `.comp.spv`（Compute）与 `.spv`（Raster）。
 2. **交错工作线程编译**：读取 `NUM_JOBS`（夹紧至 `1..=6`），在 `std::thread::scope` 内派生工作线程，以 `targets.iter().skip(worker_id).step_by(workers)` 交错调用 `slangc`：
    ```text
    slangc <src> [-fp-mode precise] -I shaders -I <OUT_DIR> -target spirv -profile spirv_1_6 \
@@ -67,7 +66,4 @@ $$
    - 检测是否已存在 `OpCapability(17) MeshShadingEXT(5283)` 与 `OpExtension(10) "SPV_EXT_mesh_shader"`；
    - 记录所有 `StorageClass == Input(1)` 的 `OpVariable(59)` 结果 `%id`；
    - 记录所有 `OpDecorate(71)` 上的 `Location(30)` 映射 `%id -> loc` 及已有 `PerPrimitiveEXT(5271)` 集合。
-2. **第二遍保段序重写**：筛选出命中 `per_primitive` 目标 Location 列表且尚未标记的输入变量 `%id`，严格遵照 SPIR-V 规范指令段顺序插入：
-   - 在离开 `OpCapability` 段的首条指令前插入 `OpCapability MeshShadingEXT`（2 字）；
-   - 在 `OpExtInstImport(11)` / `OpMemoryModel(14)` 前插入 4 字节零填充对齐的 `OpExtension "SPV_EXT_mesh_shader\0"`（7 字）；
-   - 在首条 `OpDecorate(71)` 处为每个目标 `%id` 插入 `OpDecorate %id PerPrimitiveEXT`（3 字）。
+2. **第二遍保段序重写与严格缺失拦截**：对 `per_primitive` 列表中的每个目标 `Location`，若检测到位于接口块结构体成员上的 `OpMemberDecorate` 或未匹配到独立输入 `OpVariable`，直接返回显式编译错误并阻断构建（严禁静默返回未补丁 SPIR-V）；否则严格遵照 SPIR-V 指令段序插入 `OpCapability MeshShadingEXT`（2 字）、4 字节对齐的 `OpExtension "SPV_EXT_mesh_shader\0"`（7 字）以及各目标 `%id` 的 `OpDecorate %id PerPrimitiveEXT`（3 字）。

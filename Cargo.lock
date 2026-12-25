@@ -1300,6 +1300,7 @@ dependencies = [
  "bytemuck",
  "crc32fast",
  "engine-core",
+ "engine-gpu-abi",
  "glam",
  "gltf",
  "image",
@@ -1331,6 +1332,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "engine-gpu-abi"
+version = "0.1.0"
 
 [[package]]
 name = "engine-harness"
@@ -1411,6 +1416,7 @@ dependencies = [
  "bytemuck",
  "engine-assets",
  "engine-core",
+ "engine-gpu-abi",
  "engine-jobs",
  "engine-rdg",
  "engine-rhi",
@@ -1485,6 +1491,9 @@ dependencies = [
 [[package]]
 name = "engine-shader-build"
 version = "0.1.0"
+dependencies = [
+ "engine-gpu-abi",
+]
 
 [[package]]
 name = "engine-telemetry"

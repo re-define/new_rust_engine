@@ -30,6 +30,20 @@ pub fn bake_skin_matrices_bound(
     skin_palette(skeleton, model, out, lod);
 }
 
+/// Shortest-arc normalized linear interpolation between two unit quaternions (`nlerp`).
+/// Aligns hemisphere (`dot < 0`) and normalizes so `Mat4::from_scale_rotation_translation`
+/// never receives a shrunken non-unit quaternion on throttled interpolation frames.
+#[inline]
+fn nlerp_shortest(a: glam::Quat, b: glam::Quat, alpha: f32) -> glam::Quat {
+    let target = if a.dot(b) < 0.0 { -b } else { b };
+    let q = a.lerp(target, alpha);
+    if q.length_squared() > 1e-12 {
+        q.normalize()
+    } else {
+        a.normalize()
+    }
+}
+
 #[inline]
 fn local_matrix(
     skeleton: &SkeletonAsset,
@@ -42,16 +56,45 @@ fn local_matrix(
     if let Some(b_idx) = binding.joint_to_bank_bone.get(j).copied().flatten()
         && let Some(&anim_q) = pose.rotations.get(b_idx as usize)
     {
-        let (mut s, mut t) = binding.bind_trs[j];
+        let (mut s, target_bind_t) = binding.bind_trs[j];
+        let source_bind_t = binding
+            .source_bind_translations
+            .get(j)
+            .copied()
+            .unwrap_or(target_bind_t);
+        let mode = binding
+            .retarget_modes
+            .get(j)
+            .copied()
+            .unwrap_or(crate::TranslationRetargetMode::Skeleton);
+        let mut authored_t = source_bind_t;
+        let mut additive_offset = glam::Vec3::ZERO;
         if let Some((offset, scale)) = pose.values.transform(b_idx as usize) {
             s *= scale;
-            t += offset;
+            additive_offset = offset;
+            authored_t += offset;
         }
+        let mut hip_delta = glam::Vec3::ZERO;
         if hip_j == Some(j) {
             // Use the rig's own hip height for long vertical offsets (slides and climbs).
             // A constant 25 cm limit left low poses visibly floating above the ground.
-            t += pose.hip.clamp_length_max(t.length().max(0.35));
+            let limit = source_bind_t.length().max(target_bind_t.length()).max(0.35);
+            hip_delta = pose.hip.clamp_length_max(limit);
+            authored_t += hip_delta;
         }
+        let t = match mode {
+            crate::TranslationRetargetMode::Skeleton => {
+                // Keep target skeleton bind proportions while preserving explicit hip / additive channels.
+                target_bind_t + additive_offset + hip_delta
+            }
+            crate::TranslationRetargetMode::AnimationScaled
+            | crate::TranslationRetargetMode::OrientAndScale
+                if source_bind_t.length_squared() <= 1e-10 =>
+            {
+                target_bind_t + (authored_t - source_bind_t)
+            }
+            other => other.apply(authored_t, source_bind_t, target_bind_t),
+        };
         Mat4::from_scale_rotation_translation(s, anim_q, t)
     } else {
         bind_local
@@ -119,9 +162,43 @@ pub(crate) struct PoseCadence {
     warm: bool,
     alpha: f32,
     plan: Option<Arc<JointPlan>>,
+    steady_valid: bool,
+    last_grounded: bool,
+    last_dashing: bool,
+    last_sliding: bool,
+    last_vel: glam::Vec3,
+    last_desired_speed: f32,
+    last_rot: glam::Quat,
 }
 
 impl PoseCadence {
+    #[inline]
+    fn will_skip_steady(&self, ctx: &UafEvalContext, interval: f32) -> bool {
+        self.warm
+            && self.steady_valid
+            && interval > 0.0
+            && ctx.dt < interval
+            && (self.interval - interval).abs() <= 1e-6
+            && self.until_next - ctx.dt > 0.0
+            && self.last_grounded == ctx.physics.grounded
+            && self.last_dashing == ctx.physics.dashing
+            && self.last_sliding == ctx.physics.slide_phase.is_some()
+            && ctx.physics.jumps == 0
+            && self.last_vel.distance_squared(ctx.physics.velocity) <= 1e-6
+            && (self.last_desired_speed - ctx.trajectory.desired_speed).abs() <= 1e-3
+            && self.last_rot.dot(ctx.world_rot).abs() >= 0.999_999
+    }
+
+    #[inline]
+    fn record_inputs(&mut self, ctx: &UafEvalContext) {
+        self.steady_valid = true;
+        self.last_grounded = ctx.physics.grounded;
+        self.last_dashing = ctx.physics.dashing;
+        self.last_sliding = ctx.physics.slide_phase.is_some();
+        self.last_vel = ctx.physics.velocity;
+        self.last_desired_speed = ctx.trajectory.desired_speed;
+        self.last_rot = ctx.world_rot;
+    }
     pub(super) fn tick(
         &mut self,
         dt: f32,
@@ -247,7 +324,7 @@ fn display_pose<'a>(
             let to = &current.rotations;
             blended.rotations.resize(to.len(), glam::Quat::IDENTITY);
             for &channel in &plan.channels {
-                blended.rotations[channel] = from[channel].lerp(to[channel], alpha);
+                blended.rotations[channel] = nlerp_shortest(from[channel], to[channel], alpha);
             }
         } else {
             blended.rotations.clear();
@@ -256,7 +333,7 @@ fn display_pose<'a>(
                     .rotations
                     .iter()
                     .zip(&current.rotations)
-                    .map(|(from, to)| from.lerp(*to, alpha)),
+                    .map(|(from, to)| nlerp_shortest(*from, *to, alpha)),
             );
         }
         &*blended
@@ -347,7 +424,23 @@ impl PoseWorker {
             count,
         );
         let was_hit = inst.graph.hit_weight > 0.;
+        let pre_active_blend = inst.graph.transition_weight(task.ctx.bank) < 1.
+            || was_hit
+            || inst.graph.state == AnimState::LAND;
+        if !task.reset
+            && !resized
+            && !pre_active_blend
+            && inst.cadence.will_skip_steady(&task.ctx, task.interval)
+            && graph.try_advance_throttled_steady_state(&task.ctx, inst)
+        {
+            let (step, alpha) =
+                inst.cadence
+                    .tick(task.ctx.dt, task.interval, inst.entity.index, false);
+            debug_assert!(step.is_none());
+            return (0, alpha);
+        }
         let changed = task.stack.update(&task.ctx, inst);
+        inst.cadence.record_inputs(&task.ctx);
         // A one-shot refresh must not change the configured interval:
         // otherwise returning to it would force a second refresh next tick.
         // A throttled actor must also publish the first neutral frame after a hit.
@@ -455,6 +548,15 @@ impl PoseAssembly<'_> {
             global,
             self.lod,
         );
+        if let Some(history) = self.history.as_mut() {
+            let (rec_off, rec_rot) = history.tick_root_recovery(ctx.dt);
+            if rec_off != glam::Vec3::ZERO || rec_rot != glam::Quat::IDENTITY {
+                let corr = Mat4::from_rotation_translation(rec_rot, rec_off);
+                for m in global.iter_mut() {
+                    *m = corr * *m;
+                }
+            }
+        }
         let mount = ctx.world_rot.inverse() * ctx.mesh_to_world;
         let stage = ctx.bank.graph.evaluation().history;
         if stage == PoseStage::Evaluated
@@ -526,4 +628,93 @@ pub(crate) fn evaluate_simulation(
         }
         .solve(model);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TranslationRetargetMode;
+    use glam::{Quat, Vec3};
+
+    #[test]
+    fn display_pose_uses_shortest_arc_unit_nlerp_without_limb_shrinkage() {
+        let mut prev = CompactPose::identity(2);
+        let mut curr = CompactPose::identity(2);
+        // Opposite-hemisphere representation (-q) of a 140-degree swing around Y.
+        prev.rotations[0] = Quat::IDENTITY;
+        curr.rotations[0] = -Quat::from_rotation_y(140_f32.to_radians());
+        prev.rotations[1] = Quat::from_rotation_x(-1.0);
+        curr.rotations[1] = -Quat::from_rotation_x(1.0);
+
+        let mut scratch = CompactPose::identity(2);
+        let mid = display_pose(&mut scratch, &prev, &curr, 0.5, None);
+        for (i, &q) in mid.rotations.iter().enumerate() {
+            assert!(
+                (q.length() - 1.0).abs() < 1e-5,
+                "joint {i} quaternion must stay unit length, got {}",
+                q.length()
+            );
+        }
+        // Midpoint of 0 -> 140 deg along shortest arc must be 70 deg (NOT 110 deg long way!).
+        let expected = Quat::from_rotation_y(70_f32.to_radians());
+        assert!(
+            mid.rotations[0].angle_between(expected) < 1e-4,
+            "expected shortest-arc midpoint ~70 deg, got {:.2} deg",
+            mid.rotations[0].angle_between(Quat::IDENTITY).to_degrees()
+        );
+        let m = Mat4::from_scale_rotation_translation(Vec3::ONE, mid.rotations[0], Vec3::ZERO);
+        let det = glam::Mat3::from_mat4(m).determinant();
+        assert!(
+            (det - 1.0).abs() < 1e-4,
+            "rotation matrix determinant must stay 1.0 (no shrinkage), got {det}"
+        );
+    }
+
+    #[test]
+    fn five_mode_translation_retargeting_is_applied_in_fk_local_matrix() {
+        let dir = crate::test_motion::directory();
+        let mut bank = crate::MotionBank::load_from_dir(dir.path()).unwrap();
+        let bone_names: Vec<String> = bank.bone_names.iter().take(5).cloned().collect();
+        bank.bind_translations = vec![Vec3::new(0.0, 1.0, 0.0); bank.bone_names.len()];
+
+        let skeleton = SkeletonAsset {
+            name: "tall_rig".into(),
+            joint_names: bone_names,
+            parents: vec![None, Some(0), Some(1), Some(2), Some(3)],
+            inverse_bind_matrices: vec![Mat4::IDENTITY; 5],
+            bind_local_transforms: vec![
+                Mat4::from_translation(Vec3::new(0.0, 1.5, 0.0)),
+                Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0)),
+                Mat4::from_translation(Vec3::new(0.0, 1.5, 0.0)),
+                Mat4::from_translation(Vec3::new(0.0, 1.5, 0.0)),
+                Mat4::from_translation(Vec3::new(1.5, 0.0, 0.0)),
+            ],
+        };
+        let mut binding = SkeletonBankBinding::build(&skeleton, &bank);
+        binding.hip_joint_idx = Some(1);
+        binding.set_retarget_mode(0, TranslationRetargetMode::Skeleton);
+        binding.set_retarget_mode(1, TranslationRetargetMode::AnimationScaled);
+        binding.set_retarget_mode(2, TranslationRetargetMode::Animation);
+        binding.set_retarget_mode(3, TranslationRetargetMode::AnimationRelative);
+        binding.set_retarget_mode(4, TranslationRetargetMode::OrientAndScale);
+
+        let mut pose = CompactPose::identity(bank.bone_names.len());
+        pose.hip = Vec3::new(0.2, 0.3, 0.0);
+
+        let t0 = local_matrix(&skeleton, &binding, &pose, 0).w_axis.truncate();
+        let t1 = local_matrix(&skeleton, &binding, &pose, 1).w_axis.truncate();
+        let t2 = local_matrix(&skeleton, &binding, &pose, 2).w_axis.truncate();
+        let t3 = local_matrix(&skeleton, &binding, &pose, 3).w_axis.truncate();
+        let t4 = local_matrix(&skeleton, &binding, &pose, 4).w_axis.truncate();
+
+        assert!(t0.abs_diff_eq(Vec3::new(0.0, 1.5, 0.0), 1e-5));
+        // AnimationScaled: authored = (0,1,0) + (0.2,0.3,0) = (0.2,1.3,0); tgt/src = 2.0 -> (0.4, 2.6, 0).
+        assert!(t1.abs_diff_eq(Vec3::new(0.4, 2.6, 0.0), 1e-5));
+        // Animation: uses source bind directly (0,1,0).
+        assert!(t2.abs_diff_eq(Vec3::new(0.0, 1.0, 0.0), 1e-5));
+        // AnimationRelative: target + (authored - source) = (0,1.5,0).
+        assert!(t3.abs_diff_eq(Vec3::new(0.0, 1.5, 0.0), 1e-5));
+        // OrientAndScale: source (0,1,0) rotated to target (1.5,0,0) and scaled by 1.5 -> (1.5,0,0).
+        assert!(t4.abs_diff_eq(Vec3::new(1.5, 0.0, 0.0), 1e-4));
+    }
 }

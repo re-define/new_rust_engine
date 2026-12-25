@@ -201,6 +201,47 @@ impl EvaluationGraph {
         }
     }
 
+    /// Lightweight clock-only advancement for steady-state throttled distant actors.
+    /// Preserves exact playback time and sequence clocks while skipping full graph traversal,
+    /// StateTree/Chooser evaluation, and Pose Search KD-tree queries when no inputs changed.
+    pub(crate) fn try_advance_throttled_steady_state(
+        &self,
+        ctx: &UafEvalContext,
+        inst: &mut UafInstance,
+    ) -> bool {
+        if inst.program.graph_id != self.id
+            || !inst.initialized
+            || !self.bindings.is_empty()
+            || !self.operations.is_empty()
+            || self.footsteps.is_some()
+            || (self.has_inertialization && inst.hermite_elapsed_s < inst.hermite_duration_s)
+            || inst.databases_changed
+            || inst.pending_event_tag.is_some()
+            || inst.interaction_align.as_ref().is_some_and(|t| t.active)
+            || inst
+                .program
+                .layers
+                .as_ref()
+                .is_some_and(|l| !l.entries.is_empty())
+            || !inst.program.changes.is_empty()
+            || ctx.physics.impact_impulse > 0.0
+            || ctx.physics.landed
+            || ctx.physics.traversal.is_some()
+            || ctx.physics.motion.is_some()
+        {
+            return false;
+        }
+        let dt = ctx.dt.max(0.0);
+        inst.graph.time += dt;
+        inst.program.clocks.events.clear();
+        inst.program.clocks.update(
+            self,
+            &inst.program.walk.weights,
+            dt as f64 * ctx.bank.fps as f64,
+        );
+        true
+    }
+
     pub(crate) fn update(
         &self,
         stack: &TraitStack,
@@ -341,6 +382,23 @@ impl EvaluationGraph {
                         target.time_remaining_s = (target.time_remaining_s - dt).max(0.0);
                         if target.time_remaining_s <= 1e-5 {
                             target.active = false;
+                            if inst.history.config().root_bone_recovery_time_s > 1e-6 {
+                                let residual_pos = if cfg.warp_translation {
+                                    (target.target_pos - ctx.world_pos).as_vec3() - root.translation
+                                } else {
+                                    glam::Vec3::ZERO
+                                };
+                                let residual_rot = if cfg.warp_rotation {
+                                    let dyaw =
+                                        crate::shortest_yaw_delta(ctx.world_rot, target.target_rot)
+                                            - root.yaw_delta;
+                                    glam::Quat::from_rotation_y(dyaw)
+                                } else {
+                                    glam::Quat::IDENTITY
+                                };
+                                inst.history
+                                    .inject_root_offset(residual_pos.clamp_length_max(0.5), residual_rot);
+                            }
                         }
                     }
                     break;

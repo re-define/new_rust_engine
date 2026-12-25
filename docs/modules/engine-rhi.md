@@ -46,6 +46,7 @@ crates/engine-rhi/src/
   - `PathTracingSer`：同时具备硬件光追管线与着色器执行重排序（Shader Execution Reordering）。
 - **`CompiledPassSubmit` 13 类执行原语（`commands.rs`）**：
   `External`（DLSS/NGX 等原生内核 + 计算回退）、`Acceleration`、`GraphicsSecondary`、`ParallelSecondary`、`ComputeDispatch`、`ComputeDispatchIndirect`、`CopyImageToBuffer`、`BarrierOnly`、`ClearColorImage`、`FillBuffer`、`CopyBuffer`、`SetSplitEvent`、`WaitSplitEvent`。
+- **帧资源审计契约（`ResourceAuditFrame`）**：提供 `import_image` / `image_slot` / `import_buffer` / `audit_image` / `audit_buffer` / `audit_pass(queue, pass)` / `before_execute`，使上层并行录制器在将多条命令折叠为 `ParallelSecondary` 前即可完成全量句柄与字节区间审计。
 
 ---
 

@@ -7,8 +7,9 @@ use crate::pipelines::EffectsPipelines;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuBuffer, GpuCommand, GpuSystemGraph, MemoryClass, MemoryLocation, RdgBufferUsage,
-    RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard, RenderContext, RenderSystem,
+    DispatchSize, GpuBuffer, GpuCommand, GpuSystemGraph, MemoryClass, MemoryLocation,
+    RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard, RenderContext,
+    RenderSystem,
 };
 use engine_rhi::{
     BufferUsage, ClearValue, DynamicAttachmentDesc, DynamicRenderingPassDesc, Extent2D, Format,
@@ -34,6 +35,8 @@ struct NiagaraSimPush {
     spawns_bda: u64,
     alive_alpha_bda: u64,
     alive_add_bda: u64,
+    alive_alpha_unsorted_bda: u64,
+    alpha_buckets_bda: u64,
     cam_shift: [f32; 3],
     dt: f32,
     time_s: f32,
@@ -41,7 +44,7 @@ struct NiagaraSimPush {
     emitter_count: u32,
     pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<NiagaraSimPush>() == 80);
+const _: () = assert!(std::mem::size_of::<NiagaraSimPush>() == 96);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -68,6 +71,8 @@ struct NiagaraGpuState {
     particles_buf: GpuBuffer,
     state_buf: GpuBuffer,
     alive_alpha_buf: GpuBuffer,
+    alive_alpha_unsorted_buf: GpuBuffer,
+    alpha_buckets_buf: GpuBuffer,
     alive_add_buf: GpuBuffer,
     uploads: Mutex<NiagaraUploads>,
     initialized: AtomicBool,
@@ -136,6 +141,16 @@ impl NiagaraGpuState {
                 alive_alpha_buf: gpu_buf(
                     "NiagaraAliveAlpha",
                     index_bytes,
+                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
+                )?,
+                alive_alpha_unsorted_buf: gpu_buf(
+                    "NiagaraAliveAlphaUnsorted",
+                    index_bytes * 2,
+                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
+                )?,
+                alpha_buckets_buf: gpu_buf(
+                    "NiagaraAlphaDepthBuckets",
+                    256 * 2 * 4,
                     BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
                 )?,
                 alive_add_buf: gpu_buf(
@@ -259,6 +274,8 @@ impl RenderSystem for NiagaraStage {
                 let p_id = rdg.track_buffer(state.particles_buf.handle);
                 let s_id = rdg.track_buffer(state.state_buf.handle);
                 let a_id = rdg.track_buffer(state.alive_alpha_buf.handle);
+                let au_id = rdg.track_buffer(state.alive_alpha_unsorted_buf.handle);
+                let b_id = rdg.track_buffer(state.alpha_buckets_buf.handle);
                 let add_id = rdg.track_buffer(state.alive_add_buf.handle);
                 let em_id = rdg.track_buffer(emitters_handle);
                 let sp_id = rdg.track_buffer(spawns_handle);
@@ -270,6 +287,8 @@ impl RenderSystem for NiagaraStage {
                     spawns_bda,
                     alive_alpha_bda: state.alive_alpha_buf.device_address,
                     alive_add_bda: state.alive_add_buf.device_address,
+                    alive_alpha_unsorted_bda: state.alive_alpha_unsorted_buf.device_address,
+                    alpha_buckets_bda: state.alpha_buckets_buf.device_address,
                     cam_shift: cam_shift.to_array(),
                     dt: vfx.dt.clamp(0.0, 0.05),
                     time_s: vfx.time_s,
@@ -300,8 +319,11 @@ impl RenderSystem for NiagaraStage {
                     "NiagaraClearIndirect",
                     RdgQueue::AsyncCompute,
                     vec![],
-                    vec![(s_id, RdgBufferUsage::ComputeStorageReadWrite)],
-                    GpuCommand::compute(pipes.niagara_clear_indirect, &pc, [1, 1, 1]),
+                    vec![
+                        (s_id, RdgBufferUsage::ComputeStorageReadWrite),
+                        (b_id, RdgBufferUsage::ComputeStorageWrite),
+                    ],
+                    GpuCommand::compute(pipes.niagara_clear_indirect, &pc, [4, 1, 1]),
                     false,
                 );
 
@@ -326,9 +348,11 @@ impl RenderSystem for NiagaraStage {
                     RdgQueue::AsyncCompute,
                     vec![],
                     vec![
+                        (em_id, RdgBufferUsage::ComputeStorageRead),
                         (p_id, RdgBufferUsage::ComputeStorageReadWrite),
                         (s_id, RdgBufferUsage::ComputeStorageReadWrite),
-                        (a_id, RdgBufferUsage::ComputeStorageWrite),
+                        (b_id, RdgBufferUsage::ComputeStorageReadWrite),
+                        (au_id, RdgBufferUsage::ComputeStorageWrite),
                         (add_id, RdgBufferUsage::ComputeStorageWrite),
                     ],
                     GpuCommand::compute(
@@ -336,6 +360,36 @@ impl RenderSystem for NiagaraStage {
                         &pc,
                         [GPU_VFX_MAX_PARTICLES.div_ceil(64), 1, 1],
                     ),
+                    false,
+                );
+
+                rdg.add_system(
+                    "NiagaraAlphaPrefix",
+                    RdgQueue::AsyncCompute,
+                    vec![],
+                    vec![
+                        (s_id, RdgBufferUsage::ComputeStorageReadWrite),
+                        (b_id, RdgBufferUsage::ComputeStorageReadWrite),
+                    ],
+                    GpuCommand::compute(pipes.niagara_alpha_prefix, &pc, [1, 1, 1]),
+                    false,
+                );
+
+                rdg.add_system(
+                    "NiagaraAlphaScatter",
+                    RdgQueue::AsyncCompute,
+                    vec![],
+                    vec![
+                        (s_id, RdgBufferUsage::ComputeStorageRead),
+                        (au_id, RdgBufferUsage::ComputeStorageRead),
+                        (b_id, RdgBufferUsage::ComputeStorageReadWrite),
+                        (a_id, RdgBufferUsage::ComputeStorageWrite),
+                    ],
+                    DispatchSize::Indirect {
+                        args_buffer: s_id,
+                        args_offset: 48,
+                    }
+                    .command(pipes.niagara_alpha_scatter, &pc, false),
                     false,
                 );
 

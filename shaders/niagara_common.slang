@@ -26,6 +26,11 @@ static const uint VFX_RIBBON_LIGHTNING = 1u;
 static const uint VFX_RIBBON_BEAM      = 2u;
 static const uint VFX_RIBBON_SMOKE     = 3u;
 
+static const uint VFX_ALPHA_DEPTH_BUCKETS = 256u;
+static const uint VFX_FLAG_GROUND_BOUNCE  = 1u << 16u;
+static const uint VFX_FLAG_LOCAL_SPACE    = 1u << 17u;
+static const uint VFX_FLAG_STATELESS      = 1u << 18u;
+
 // 208-byte self-contained persistent GPU particle (matches `engine_vfx::GpuVfxParticle`)
 struct GpuVfxParticle {
     float4 pos_age;          // xyz = cam-rel pos, w = age (<0 dead)
@@ -91,7 +96,7 @@ struct VfxDrawIndirectCmd {
 };
 
 // Persistent Niagara state header (64 bytes):
-// [0] = ring_cursor, [1..3] = reserved, [4..7] = indirect_alpha, [8..11] = indirect_additive
+// [0] = ring_cursor, [4..7] = draw_alpha, [8..11] = draw_additive, [12..15] = alpha_scatter_dispatch
 struct VfxStateHeader {
     uint ring_cursor;
     uint pad0;
@@ -99,6 +104,13 @@ struct VfxStateHeader {
     uint pad2;
     VfxDrawIndirectCmd draw_alpha;
     VfxDrawIndirectCmd draw_additive;
+    uint alpha_scatter_dispatch[4];
+};
+
+// 256-bucket back-to-front logarithmic depth counting sort scratch (2048 bytes)
+struct VfxAlphaBuckets {
+    uint counts[VFX_ALPHA_DEPTH_BUCKETS];
+    uint offsets[VFX_ALPHA_DEPTH_BUCKETS];
 };
 
 uint2 packHalf4(float4 c) {

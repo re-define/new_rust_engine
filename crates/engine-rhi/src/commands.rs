@@ -217,6 +217,11 @@ pub trait ResourceAuditFrame: Send + Sync {
         site: ResourceSiteDesc,
         write: bool,
     ) -> anyhow::Result<()>;
+    /// Validate a compiled pass prior to execution or parallel secondary-command folding.
+    fn audit_pass(&mut self, queue: RhiQueueKind, pass: &CompiledPassSubmit) -> anyhow::Result<()> {
+        let _ = (queue, pass);
+        Ok(())
+    }
     fn before_execute(&self, signal: u64) -> anyhow::Result<()>;
 }
 

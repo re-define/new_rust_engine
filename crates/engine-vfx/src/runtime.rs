@@ -70,6 +70,10 @@ pub struct VfxEmitterState {
     pub fired_bursts: Vec<bool>,
     pub prev_origin: DVec3,
     pub distance_accum: f32,
+    /// Stable non-zero 16-bit UID used by `SimSpace::Local` GPU particles to track live transforms.
+    pub emitter_uid: u16,
+    /// Stable internal ribbon trail ID used when `em.renderer` is `VfxRenderer::Ribbon`.
+    pub ribbon_trail_id: u64,
 }
 
 /// Active spawned Niagara system instance in the world.
@@ -144,6 +148,8 @@ pub struct VfxWorld {
     lightning_arcs: Vec<LiveLightningArc>,
     pub channel: VfxDataChannel,
     next_handle: u64,
+    next_emitter_uid: u16,
+    next_ribbon_trail_id: u64,
     rng_counter: u32,
     clock_s: f32,
     needs_pool_reset: bool,
@@ -166,6 +172,8 @@ impl VfxWorld {
             lightning_arcs: Vec::new(),
             channel: VfxDataChannel::default(),
             next_handle: 1,
+            next_emitter_uid: 1,
+            next_ribbon_trail_id: 1u64 << 60,
             rng_counter: 0x9E37_79B9,
             clock_s: 0.0,
             needs_pool_reset: true,
@@ -200,17 +208,62 @@ impl VfxWorld {
         scale: f32,
         color_tint: [f32; 3],
     ) -> Option<VfxInstanceHandle> {
-        let asset = self.assets.get(system.0 as usize)?;
-        let handle = VfxInstanceHandle(self.next_handle);
-        self.next_handle += 1;
-        let emitter_states = asset
+        self.spawn_system_inner(system, None, position, rotation, scale, color_tint)
+    }
+
+    /// Spawn a live VFX system instance attached to an ECS entity; its transform is kept
+    /// synchronized automatically via [`Self::sync_attached_instances`] until the entity despawns.
+    pub fn spawn_attached_system(
+        &mut self,
+        system: VfxSystemId,
+        entity: EntityId,
+        position: DVec3,
+        rotation: Quat,
+        scale: f32,
+        color_tint: [f32; 3],
+    ) -> Option<VfxInstanceHandle> {
+        self.spawn_system_inner(system, Some(entity), position, rotation, scale, color_tint)
+    }
+
+    fn alloc_emitter_uid(&mut self) -> u16 {
+        let uid = self.next_emitter_uid;
+        self.next_emitter_uid = self.next_emitter_uid.wrapping_add(1).max(1);
+        uid
+    }
+
+    fn alloc_ribbon_trail_id(&mut self) -> u64 {
+        let id = self.next_ribbon_trail_id;
+        self.next_ribbon_trail_id = self.next_ribbon_trail_id.wrapping_add(1);
+        id
+    }
+
+    fn spawn_system_inner(
+        &mut self,
+        system: VfxSystemId,
+        attached_entity: Option<EntityId>,
+        position: DVec3,
+        rotation: Quat,
+        scale: f32,
+        color_tint: [f32; 3],
+    ) -> Option<VfxInstanceHandle> {
+        let burst_counts: Vec<usize> = self
+            .assets
+            .get(system.0 as usize)?
             .emitters
             .iter()
-            .map(|em| VfxEmitterState {
+            .map(|em| em.spawn.bursts.len())
+            .collect();
+        let handle = VfxInstanceHandle(self.next_handle);
+        self.next_handle += 1;
+        let emitter_states = burst_counts
+            .into_iter()
+            .map(|n_bursts| VfxEmitterState {
                 spawn_accumulator: 0.0,
-                fired_bursts: vec![false; em.spawn.bursts.len()],
+                fired_bursts: vec![false; n_bursts],
                 prev_origin: position,
                 distance_accum: 0.0,
+                emitter_uid: self.alloc_emitter_uid(),
+                ribbon_trail_id: self.alloc_ribbon_trail_id(),
             })
             .collect();
         self.instances.push(VfxSystemInstance {
@@ -220,13 +273,31 @@ impl VfxWorld {
             rotation,
             scale: scale.max(0.01),
             color_tint,
-            attached_entity: None,
+            attached_entity,
             age_s: 0.0,
             loops_completed: 0,
             alive: true,
             emitter_states,
         });
         Some(handle)
+    }
+
+    /// Synchronize transforms of all entity-attached VFX system instances with live ECS rows.
+    /// Instances whose attached entity has despawned are cleanly stopped.
+    pub fn sync_attached_instances(
+        &mut self,
+        mut lookup: impl FnMut(EntityId) -> Option<(DVec3, Quat)>,
+    ) {
+        for inst in &mut self.instances {
+            if let Some(entity) = inst.attached_entity {
+                if let Some((pos, rot)) = lookup(entity) {
+                    inst.position = pos;
+                    inst.rotation = rot;
+                } else {
+                    inst.alive = false;
+                }
+            }
+        }
     }
 
     /// Update transform of an active VFX instance (e.g. following a moving character or socket).
@@ -263,17 +334,47 @@ impl VfxWorld {
         noise_erosion: f32,
         core_boost: f32,
     ) {
+        self.push_ribbon_sample_full(
+            trail_id,
+            base,
+            tip,
+            color_hdr,
+            max_age_s,
+            style,
+            noise_erosion,
+            2.5,
+            0.12,
+            core_boost,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_ribbon_sample_full(
+        &mut self,
+        trail_id: u64,
+        base: DVec3,
+        tip: DVec3,
+        color_hdr: [f32; 4],
+        max_age_s: f32,
+        style: VfxRibbonStyle,
+        noise_erosion: f32,
+        uv_scroll: f32,
+        soft_fade_m: f32,
+        core_boost: f32,
+    ) {
         let trail = self.ribbons.entry(trail_id).or_insert_with(|| RibbonTrail {
             samples: VecDeque::with_capacity(64),
             style,
             noise_erosion,
-            uv_scroll: 2.5,
-            soft_fade_m: 0.12,
+            uv_scroll,
+            soft_fade_m,
             core_boost,
             active_this_frame: true,
         });
         trail.style = style;
         trail.noise_erosion = noise_erosion;
+        trail.uv_scroll = uv_scroll;
+        trail.soft_fade_m = soft_fade_m;
         trail.core_boost = core_boost;
         trail.active_this_frame = true;
         // Skip stationary/micro-jitter blade samples (matches UE6 Niagara Ribbon MinSegmentLength)
@@ -445,8 +546,28 @@ impl VfxWorld {
             let inst_alive = inst.alive;
             let norm_age = (inst_age / duration).clamp(0.0, 1.0);
 
-            if in_range && (inst_alive || prev_age < duration) {
-                let emitter_count = asset.emitters.len();
+            let emitter_count = self.assets[sys_id.0 as usize].emitters.len();
+            if !in_range {
+                // Keep burst triggers and `prev_origin` synchronized while culled out of range so
+                // approaching the system never dumps expired bursts or teleports `per_meter` spawns.
+                for em_i in 0..emitter_count {
+                    let local_off = self.assets[sys_id.0 as usize].emitters[em_i].local_offset;
+                    let world_origin =
+                        inst_pos + (inst_rot * (local_off * inst_scale)).as_dvec3();
+                    let es = &mut self.instances[i].emitter_states[em_i];
+                    for (bi, &(burst_t, _)) in self.assets[sys_id.0 as usize].emitters[em_i]
+                        .spawn
+                        .bursts
+                        .iter()
+                        .enumerate()
+                    {
+                        if inst_age >= burst_t {
+                            es.fired_bursts[bi] = true;
+                        }
+                    }
+                    es.prev_origin = world_origin;
+                }
+            } else if inst_alive || prev_age < duration {
                 for em_i in 0..emitter_count {
                     let em = &self.assets[sys_id.0 as usize].emitters[em_i];
                     let world_origin =
@@ -479,12 +600,25 @@ impl VfxWorld {
                                 continue;
                             }
                             let emitter_gpu_idx = packet.emitters.len() as u32;
-                            let world_vortex_axis = (inst_rot * em.forces.vortex_axis)
-                                .normalize_or_zero();
-                            let world_attractor = world_origin
-                                + (inst_rot * (em.forces.attractor_offset * inst_scale))
-                                    .as_dvec3();
-                            let rel_attractor = (world_attractor - camera_world_pos).as_vec3();
+                            let is_local = em.sim_space == SimSpace::Local;
+                            let is_stateless = em.sim_target == SimTarget::Stateless;
+                            let emitter_uid = self.instances[i].emitter_states[em_i].emitter_uid;
+                            let vortex_axis = if is_local {
+                                em.forces.vortex_axis.normalize_or_zero()
+                            } else {
+                                (inst_rot * em.forces.vortex_axis).normalize_or_zero()
+                            };
+                            let rel_attractor = if is_local {
+                                em.forces.attractor_offset * inst_scale
+                            } else {
+                                let world_attractor = world_origin
+                                    + (inst_rot * (em.forces.attractor_offset * inst_scale))
+                                        .as_dvec3();
+                                (world_attractor - camera_world_pos).as_vec3()
+                            };
+                            let flags_w = u32::from(em.forces.ground_bounce_y.is_some())
+                                | (u32::from(is_local) << 1)
+                                | (u32::from(is_stateless) << 2);
 
                             packet.emitters.push(GpuVfxEmitterDesc {
                                 origin_scale: [
@@ -509,9 +643,9 @@ impl VfxWorld {
                                         .map_or(-10000.0, |gy| gy - camera_world_pos.y as f32),
                                 ],
                                 vortex_axis_strength: [
-                                    world_vortex_axis.x,
-                                    world_vortex_axis.y,
-                                    world_vortex_axis.z,
+                                    vortex_axis.x,
+                                    vortex_axis.y,
+                                    vortex_axis.z,
                                     em.forces.vortex_strength,
                                 ],
                                 attractor_pos_strength: [
@@ -530,7 +664,7 @@ impl VfxWorld {
                                     sprite_spec.shape as u32,
                                     sprite_spec.blend as u32,
                                     sprite_spec.alignment as u32,
-                                    u32::from(em.forces.ground_bounce_y.is_some()),
+                                    flags_w,
                                 ],
                                 color_stops: em.color_over_life.stops,
                                 size_stops: em.size_over_life.stops,
@@ -540,7 +674,7 @@ impl VfxWorld {
                                     sprite_spec.ring_inner_ratio,
                                     sprite_spec.uv_scroll_speed,
                                 ],
-                                pad0: [0.0; 4],
+                                pad0: [f32::from_bits(u32::from(emitter_uid)), 0.0, 0.0, 0.0],
                                 pad1: [0.0; 4],
                             });
 
@@ -584,7 +718,50 @@ impl VfxWorld {
                                 ));
                             }
                         }
-                        VfxRenderer::Ribbon(_) => {}
+                        VfxRenderer::Ribbon(ribbon_spec) => {
+                            let shape = em.shape;
+                            let size_mult = em.size_over_life.sample(norm_age).max(0.01);
+                            let c = em.color_over_life.sample(norm_age);
+                            let color_hdr = [
+                                c[0] * inst_tint[0],
+                                c[1] * inst_tint[1],
+                                c[2] * inst_tint[2],
+                                c[3],
+                            ];
+                            let max_age_s = em.lifetime_range[1].max(em.lifetime_range[0]).max(0.05);
+                            let (base, tip) = match shape {
+                                ShapeLocation::LineSegment { start, end } => (
+                                    world_origin + (inst_rot * (start * inst_scale)).as_dvec3(),
+                                    world_origin + (inst_rot * (end * inst_scale)).as_dvec3(),
+                                ),
+                                _ => {
+                                    let half_w = 0.5 * ribbon_spec.width * size_mult * inst_scale;
+                                    let axis = (inst_rot * Vec3::Y).normalize_or(Vec3::Y) * half_w;
+                                    (
+                                        world_origin - axis.as_dvec3(),
+                                        world_origin + axis.as_dvec3(),
+                                    )
+                                }
+                            };
+                            let style = match ribbon_spec.blend {
+                                RibbonBlend::Additive => VfxRibbonStyle::BladeSlash,
+                                RibbonBlend::AlphaBlend => VfxRibbonStyle::SmokeTrail,
+                            };
+                            let trail_id = self.instances[i].emitter_states[em_i].ribbon_trail_id;
+                            self.instances[i].emitter_states[em_i].prev_origin = world_origin;
+                            self.push_ribbon_sample_full(
+                                trail_id,
+                                base,
+                                tip,
+                                color_hdr,
+                                max_age_s,
+                                style,
+                                ribbon_spec.noise_erosion,
+                                ribbon_spec.uv_scroll_speed,
+                                ribbon_spec.soft_fade_m,
+                                ribbon_spec.core_boost,
+                            );
+                        }
                     }
                 }
             }
@@ -747,6 +924,11 @@ fn encode_spawn_batch(
     tint: [f32; 3],
     seed: u32,
 ) -> GpuVfxSpawnBatch {
+    let rot_for_space = if em.sim_space == SimSpace::Local {
+        Quat::IDENTITY
+    } else {
+        rot
+    };
     let (shape_kind, shape_a, shape_b) = match em.shape {
         ShapeLocation::Point => (0u32, [0.0; 4], [0.0; 4]),
         ShapeLocation::Sphere {
@@ -772,8 +954,8 @@ fn encode_spawn_batch(
             (4u32, [e.x, e.y, e.z, 0.0], [0.0; 4])
         }
         ShapeLocation::LineSegment { start, end } => {
-            let ws = rot * (start * scale);
-            let we = rot * (end * scale);
+            let ws = rot_for_space * (start * scale);
+            let we = rot_for_space * (end * scale);
             (
                 5u32,
                 [we.x, we.y, we.z, 0.0],
@@ -793,7 +975,7 @@ fn encode_spawn_batch(
             speed_min,
             speed_max,
         } => {
-            let wd = (rot * dir).normalize_or_zero();
+            let wd = (rot_for_space * dir).normalize_or_zero();
             (
                 1u32,
                 [wd.x, wd.y, wd.z, spread_deg.to_radians()],
@@ -807,7 +989,7 @@ fn encode_spawn_batch(
             speed_min,
             speed_max,
         } => {
-            let wa = (rot * axis).normalize_or_zero();
+            let wa = (rot_for_space * axis).normalize_or_zero();
             (
                 2u32,
                 [wa.x, wa.y, wa.z, angle_deg.to_radians()],
@@ -821,7 +1003,7 @@ fn encode_spawn_batch(
             speed_max,
             upward_boost,
         } => {
-            let wa = (rot * axis).normalize_or_zero();
+            let wa = (rot_for_space * axis).normalize_or_zero();
             (
                 3u32,
                 [wa.x, wa.y, wa.z, upward_boost * scale],
@@ -933,5 +1115,85 @@ mod tests {
         assert!(!packet.spawns.is_empty());
         assert!(!packet.dynamic_lights.is_empty());
         assert!(packet.ribbon_quads.len() >= 14); // 4 Catmull-Rom blade quads + 10 lightning quads
+    }
+
+    #[test]
+    fn ribbon_renderer_local_space_attached_sync_and_out_of_range_burst_guard() {
+        let mut world = VfxWorld::new();
+        let ribbon_sys = world.register_system(
+            VfxSystemAsset::new("RibbonAndLocal", 2.0)
+                .with_emitter(VfxEmitterAsset {
+                    name: "Trail".into(),
+                    renderer: VfxRenderer::Ribbon(RibbonRendererSpec {
+                        width: 0.6,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .with_emitter(VfxEmitterAsset {
+                    name: "LocalStateless".into(),
+                    sim_space: SimSpace::Local,
+                    sim_target: SimTarget::Stateless,
+                    spawn: EmitterSpawn {
+                        bursts: vec![(0.05, 16)],
+                        per_meter: 10.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+        );
+
+        let ent = EntityId {
+            index: 9,
+            generation: 1,
+        };
+        let handle = world
+            .spawn_attached_system(ribbon_sys, ent, DVec3::ZERO, Quat::IDENTITY, 1.0, [1.0; 3])
+            .unwrap();
+
+        // 1. Out of range (> 120m): burst at 0.05s expires silently & prev_origin updates.
+        let mut entity_pos = DVec3::new(0.0, 0.0, 0.0);
+        for step in 0..4 {
+            entity_pos.x = step as f64 * 5.0;
+            world.sync_attached_instances(|e| (e == ent).then_some((entity_pos, Quat::IDENTITY)));
+            let p = world.tick_and_compile(0.03, DVec3::new(500.0, 0.0, 0.0));
+            assert!(p.spawns.is_empty());
+        }
+
+        // 2. Camera approaches immediately: expired burst MUST NOT explode and prev_origin
+        //    has already caught up so per_meter does not see a 15m teleport spike.
+        let p_near = world.tick_and_compile(0.03, entity_pos);
+        assert!(
+            p_near.spawns.is_empty(),
+            "expired out-of-range burst must not dump on approach"
+        );
+        assert_eq!(p_near.emitters.len(), 1);
+        let flags = p_near.emitters[0].render_flags[3];
+        assert_ne!(flags & (1 << 1), 0, "SimSpace::Local flag bit must be set");
+        assert_ne!(
+            flags & (1 << 2),
+            0,
+            "SimTarget::Stateless flag bit must be set"
+        );
+        assert_ne!(
+            p_near.emitters[0].pad0[0].to_bits(),
+            0,
+            "emitter_uid must be non-zero"
+        );
+
+        // 3. Moving the attached entity emits VfxRenderer::Ribbon quads!
+        entity_pos.x += 1.0;
+        world.sync_attached_instances(|e| (e == ent).then_some((entity_pos, Quat::IDENTITY)));
+        let p_move = world.tick_and_compile(0.03, entity_pos);
+        assert!(
+            !p_move.ribbon_quads.is_empty(),
+            "VfxRenderer::Ribbon emitter must produce ribbon quads as it moves"
+        );
+
+        // 4. Despawning attached entity stops the attached VFX instance automatically.
+        let _ = handle;
+        world.sync_attached_instances(|_| None);
+        let _ = world.tick_and_compile(0.03, entity_pos);
+        assert_eq!(world.active_instance_count(), 0);
     }
 }

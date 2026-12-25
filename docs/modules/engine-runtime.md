@@ -29,7 +29,7 @@ crates/engine-runtime/
 ├── src/
 │   ├── lib.rs                      # 公共运行时类型重导出
 │   ├── render_systems.rs           # default_render_systems() 组装 7 个核心 render-* 特性包
-│   ├── render_thread.rs            # RenderThread bounded(1) 异步帧循环、着色器热重载与截帧回读
+│   ├── render_thread.rs            # RenderThread bounded(1) 异步帧循环、单调提交号 frame_slot 轮转、着色器热重载与截帧回读
 │   ├── scene.rs & scene/clock.rs   # ScenePackage, SceneRegistry, SceneBuilder, cook_cells 与 SceneClock
 │   ├── higen.rs                    # HiGenRuntime 桥接 engine-procgen::HiGenScheduler -> 零实体 FastGeoPage
 │   ├── physical.rs                 # 物理动画骨骼绑定、运动学目标与 JointDrive 关节电机驱动器

@@ -1,4 +1,19 @@
-//! Constants consumed by both device allocations and the Slang build.
+//! Zero-dependency single-source-of-truth GPU ABI layout constants shared across
+//! `engine-assets`, `engine-shader-build`, `engine-render-core`, and all `render-*` crates.
+//!
+//! Eliminates cross-crate `#[path = "..."]` source smuggling and lets Cargo track
+//! shader layout constant changes natively through the crate dependency graph.
+
+/// Canonical cluster DAG limits shared by the offline baker, page budgets,
+/// mesh shaders, and software compute rasterizers.
+/// Local indices are `u8`; visibility stores 7 bits of triangle ID.
+pub mod dag_limits {
+    pub const MAX_MESHLET_VERTS: usize = 128;
+    pub const MAX_MESHLET_TRIS: usize = 128;
+    pub const MAX_BVH_FANOUT: usize = 8;
+    const _: () = assert!(MAX_MESHLET_VERTS <= 256 && MAX_MESHLET_TRIS <= 128);
+}
+
 // Traditional visibility has 30 payload bits. Direct entries carry the
 // GPUScene index. Wide entries use one pass bit and a compacted draw slot.
 pub const VIS_DIRECT_PRIM_BITS: u32 = 13;
@@ -48,8 +63,6 @@ pub const DAG_ROW_GROUPS: u32 = 32_768;
 /// VisBuffer64 reserves 21 bits per triangle queue (pass and HW/SW are separate).
 pub const DAG_TRI_LIMIT: u32 = 1 << 21;
 pub const DAG_BRICK_LIMIT: u32 = 524_288;
-#[path = "../../engine-assets/src/dag_bvh/limits.rs"]
-mod dag_limits;
 pub const DAG_FANOUT: u32 = dag_limits::MAX_BVH_FANOUT as u32;
 pub const DAG_MAX_VERTICES: u32 = dag_limits::MAX_MESHLET_VERTS as u32;
 pub const DAG_MAX_TRIANGLES: u32 = dag_limits::MAX_MESHLET_TRIS as u32;
@@ -171,17 +184,17 @@ pub mod draw_flags {
     shared_constants! {
         "";
         CAMERA_FLAG_RESET_HISTORY: u32 = 1;
-        CAMERA_FLAG_CAMERA_CUT: u32 = 1<<3;
-        CAMERA_FLAG_HARDWARE_TRACE: u32 = 1<<4;
-        CAMERA_FLAG_RESET_DISPLAY: u32 = 1<<5;
-        CAMERA_FLAG_RESET_SKY: u32 = 1<<6;
-        CAMERA_FLAG_STATIC_RAYS: u32 = 1<<7;
-        CAMERA_FLAG_RESET_PROBES: u32 = 1<<8;
-        CAMERA_FLAG_SUN_SHADOW:u32=1<<1;
-        CAMERA_FLAG_LOCAL_SHADOW:u32=1<<2;
-        WORLD_LIGHT_XZ:u32=48;
-        WORLD_LIGHT_Y:u32=24;
-        WORLD_LIGHT_CELL:u32=4;
+        CAMERA_FLAG_CAMERA_CUT: u32 = 1 << 3;
+        CAMERA_FLAG_HARDWARE_TRACE: u32 = 1 << 4;
+        CAMERA_FLAG_RESET_DISPLAY: u32 = 1 << 5;
+        CAMERA_FLAG_RESET_SKY: u32 = 1 << 6;
+        CAMERA_FLAG_STATIC_RAYS: u32 = 1 << 7;
+        CAMERA_FLAG_RESET_PROBES: u32 = 1 << 8;
+        CAMERA_FLAG_SUN_SHADOW: u32 = 1 << 1;
+        CAMERA_FLAG_LOCAL_SHADOW: u32 = 1 << 2;
+        WORLD_LIGHT_XZ: u32 = 48;
+        WORLD_LIGHT_Y: u32 = 24;
+        WORLD_LIGHT_CELL: u32 = 4;
         WORLD_LIGHT_ANCHORS: u32 = 4;
         WORLD_LIGHT_TAIL: u32 = 12;
         WORLD_LIGHT_STRIDE: u32 = WORLD_LIGHT_ANCHORS + WORLD_LIGHT_TAIL + 1;
@@ -205,7 +218,7 @@ pub mod draw_flags {
         RC_COST_BUDGET: u32 = RC_BUDGET * 4;
         RC_CONTROL_WORDS: u32 = 48;
         RC_PAGES: u32 = 128 * 128;
-        RC_MAX_UPDATES: u32 = temporary_probes(RC_PAGES,RC_COST_BUDGET);
+        RC_MAX_UPDATES: u32 = temporary_probes(RC_PAGES, RC_COST_BUDGET);
         RC_UNUSED_FRAMES: u32 = 8;
         FIELD_SIDE: u32 = 64;
         FIELD_LEVELS: u32 = 6;

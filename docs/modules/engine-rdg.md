@@ -51,7 +51,7 @@ crates/engine-rdg/src/
 
 ### 3.3 阶段 3：组锚定生命周期与双轨 1D 瞬态显存别名装箱（`transient.rs`）
 
-- **抗漂移组锚定逻辑刻度**：每个高层 `RenderSystem` 绑定固定 `group_ordinal`，子 Pass 刻度编码为 $\text{tick} = \text{group\_ordinal} \times 256 + \min(\text{sub\_pass}, 255)$；跨异步波次的资源自动拓宽生命周期以包络完整 Graphics $[\text{fork\_tick}, \text{join\_tick}]$ 窗口。即使某中间特性在相邻帧增删可选子 Pass，后续所有特性的刻度锚点仍保持恒定，保障 `PlacedResourceCache<(DescKey, heap_gen, offset), V>` 跨帧 O(1) 零重绑命中。
+- **抗漂移组锚定逻辑刻度**：每个高层 `RenderSystem` 绑定固定 `group_ordinal`，子 Pass 刻度编码为 $\text{tick} = \text{group\_ordinal} \times 256 + \min(\text{sub\_pass}, 255)$（系统级回退 `product_intervals` 同属 256-tick 坐标系 `[pos*256, pos*256+255]`）；跨异步波次的资源自动拓宽生命周期以包络完整 Graphics $[\text{fork\_tick}, \text{join\_tick}]$ 窗口。`PlacedResourceCache<K, V>` 采用每键多槽位桶 `HashMap<K, Vec<(V, u64)>>`，防止共享同一物理偏移 `(extent, format, usage, heap_id, byte_start)` 的多个不交叠瞬态资源在 `repack()` 释放回缓存时互相覆写触发提前 `Drop`。
 - **最大体积优先 1D 区间装箱（`pack_transient_intervals`）**：在同一物理内存类型桶内按 `(size_bytes DESC, effective_first_tick ASC, index ASC)` 排序，扫描时间有交集的已放置字节区间 $\{[a_k, b_k)\}$，取首个满足 $\operatorname{align\_up}(\text{cursor}, \text{align}_i) + \text{size}_i \le a_k$ 的空隙落位，并在交接处由区间分裂追踪器 `AliasOccupant` 自动注入精确 Alias Handoff 屏障。
 
 ### 3.4 阶段 4：Split-Barrier 提升与 `MergeRenderPasses` 动态渲染融合（`lower/finalize.rs`）
