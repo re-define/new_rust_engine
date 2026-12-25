@@ -1,5 +1,5 @@
 //! Rust animation runtime using a shared pose graph, per-actor playback state,
-//! and worker-local evaluation programs. See `docs/uaf.md` for graph authoring,
+//! and worker-local evaluation programs. See `docs/modules/engine-uaf.md` for graph authoring,
 //! update/evaluation boundaries and the supported subset of UAF concepts.
 
 pub mod abstract_skeleton;

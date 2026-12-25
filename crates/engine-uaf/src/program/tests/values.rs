@@ -237,7 +237,7 @@ fn additive_delta_keeps_the_base_and_does_not_modify_the_cached_input() {
 fn documented_mover_and_vm_examples_play_through_the_public_api() {
     let mut bank = bank();
     for doc in [
-        include_str!("../../../../../docs/uaf.md")
+        include_str!("../../../../../docs/modules/engine-uaf.md")
             .split("### 动画 VM 的姿态包与算子")
             .nth(1)
             .unwrap(),

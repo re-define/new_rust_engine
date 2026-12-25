@@ -1,0 +1,67 @@
+# `engine-rdg` — 零后端依赖的多队列 Render Dependency Graph 编译器
+
+- **所属层级**：Layer 2 — 渲染硬件接口与图编译层（Deterministic Multi-Queue Render Dependency Graph Compiler）
+- **Crate 路径**：`crates/engine-rdg`
+- **工作区依赖**：仅 `engine-core`、`engine-rhi`（及 `anyhow`、`bytemuck`、`serde`）；由 CI `module_boundaries.rs` 从 Cargo 依赖与 `src/**/*.rs` 源码文本双重强制保证**零 `engine-rhi-vulkan`、零 `ash::vk` 导入**。
+
+---
+
+## 1. 模块职责与边界划分
+
+`engine-rdg` 是纯粹的底层 GPU Pass 图编译器与瞬态内存数学规划器：
+
+- **与 `engine-render-core` 的精确边界**：`engine-rdg` 不感知相机、网格、材质或 Vulkan 分配器；它仅接收不透明 `engine-rhi` 句柄、图像二维子资源范围 `(mip, layer, aspect, full_overwrite)`、Buffer 字节子区间 `(offset, size, full_overwrite)`、满足交换律的原子重叠语义（`ComputeAtomicOverlap` / `GraphicsAtomicOverlap` / `ComputeStorageOverlap`）与延迟录制闭包 `GpuCommand::Deferred`，经四阶段确定性编译产出纯数据 `RhiFramePacket`、`RdgCompileReport` 与瞬态 1D 装箱偏移表。
+
+---
+
+## 2. 真实源码目录结构
+
+```text
+crates/engine-rdg/src/
+├── lib.rs          # GpuSystemGraph, RdgImageAccess, RdgBufferRange, RdgBufferUsage, GpuCommand 与组锚定逻辑时钟
+├── plan.rs         # 二维子资源槽 Slots、字节区间历史 RangedBufferHistory、覆盖感知死 Pass 剔除与生命周期采样
+├── batches.rs      # 双趟窗口收紧 + EDF 单调多波次 3 队列 (Graphics/AsyncCompute/Transfer) Fork/Join 调度器
+├── validation.rs   # 3D 向量时钟等待链因果证明器 verify_waits 与 ResourceAuditFrame 导出
+├── transient.rs    # TransientLifetimePlan, pack_transient_intervals 1D 区间装箱与泛型 PlacedResourceCache<K, V>
+├── capture.rs      # RenderGraphCapture, QueueBatch 与 2D 显存别名甘特图诊断快照导出
+└── lower.rs        # 屏障与指令下降主入口
+    ├── images.rs   # 子资源级布局转换、物理别名交接屏障与调试 Quiet-NaN Clobber 注入
+    ├── buffers.rs  # 字节子区间级读写屏障、原子重叠免除 WAW 与 Buffer 别名交接
+    └── finalize.rs # 32 槽 Split-Barrier 自动提升、Deferred 惰性求值、MergeRenderPasses 序言上提/尾声下沉
+```
+
+---
+
+## 3. 四阶段确定性编译流水线与数学原理
+
+### 3.1 阶段 1：子资源/字节区间追踪与覆盖感知死 Pass 剔除（`plan.rs`）
+
+- 图像按展开槽位 $s = \text{layer} \cdot N_{\text{mips}} + \text{mip}$ 独立追踪写者历史；Buffer 通过 `RangedBufferHistory` 维护整缓冲快路径与任意半开字节区间 $[o, o + \text{size})$ 写历史。
+- 从带副作用（`has_side_effects`）或写入外部导出资源（如 Swapchain、跨帧历史缓冲）的根 Pass 出发执行反向 BFS：当活跃消费者读取槽 $s$ 时沿写链反向激活生产者，**一旦遇到 `full_overwrite == true` 的覆盖写者，立即截断更早的被覆盖写者**。
+- 所有未标记为 `live` 的死 Pass 被彻底剥离，其 `GpuCommand::Deferred(closure)` **永不求值**，被关闭的渲染特性零 CPU 二级命令录制开销。
+
+### 3.2 阶段 2：双趟单调多波次 3 队列 Fork/Join 调度与 3D 向量时钟证明（`batches.rs`, `validation.rs`）
+
+1. **双趟 Graphics 锚点窗口收紧**：记主轴 `Graphics` Pass 序号为 $0, 1, \dots, G - 1$。对每个异步 Pass $u \in \{\text{AsyncCompute}, \text{Transfer}\}$：
+   $$\text{earliest}[u] = \max_{(p \to u)} \text{gfx\_anchor}(p), \qquad \text{latest}[u] = \min_{(u \to c)} \text{gfx\_anchor}(c)$$
+2. **EDF 单调多波次切分**：按 $(\text{latest}[u], \text{earliest}[u], u)$ 排序，分别为 `AsyncCompute` 与 `Transfer` 维护**相互独立的单调不减游标** $(\text{cur\_fork}, \text{cur\_join})$（使 DMA 上传绝不阻塞或拉长异步计算波次）。仅当满足真重叠不变量 $\text{fork} + 1 < \text{join}$（中间至少夹有 1 个可并发执行的 Graphics Pass）时才派发至异步队列，否则自动内联回 Graphics 队列消除无效跨队列信号量开销。
+3. **3D 向量时钟因果完备性验证（`verify_waits`）**：为每个批次 $b$ 递推三维已知进度向量 $\mathbf{C}[b] \in \mathbb{N}^3$（对应 `[Graphics, AsyncCompute, Transfer]`）：
+   $$\mathbf{C}[b][q] = \max\!\Big(\text{prev\_on\_same\_queue}[q],\ \max_{w \in \text{waits}(b)} \mathbf{C}[w.\text{source}][q]\Big)$$
+   对图中任意跨队列依赖边 $(p \to c)$，编译期断言 $\mathbf{C}[b_c][q_p] \ge \text{seq}(b_p)$，从数学上杜绝漏等信号量与跨队列环路死锁。
+
+### 3.3 阶段 3：组锚定生命周期与双轨 1D 瞬态显存别名装箱（`transient.rs`）
+
+- **抗漂移组锚定逻辑刻度**：每个高层 `RenderSystem` 绑定固定 `group_ordinal`，子 Pass 刻度编码为 $\text{tick} = \text{group\_ordinal} \times 256 + \min(\text{sub\_pass}, 255)$；跨异步波次的资源自动拓宽生命周期以包络完整 Graphics $[\text{fork\_tick}, \text{join\_tick}]$ 窗口。即使某中间特性在相邻帧增删可选子 Pass，后续所有特性的刻度锚点仍保持恒定，保障 `PlacedResourceCache<(DescKey, heap_gen, offset), V>` 跨帧 O(1) 零重绑命中。
+- **最大体积优先 1D 区间装箱（`pack_transient_intervals`）**：在同一物理内存类型桶内按 `(size_bytes DESC, effective_first_tick ASC, index ASC)` 排序，扫描时间有交集的已放置字节区间 $\{[a_k, b_k)\}$，取首个满足 $\operatorname{align\_up}(\text{cursor}, \text{align}_i) + \text{size}_i \le a_k$ 的空隙落位，并在交接处由区间分裂追踪器 `AliasOccupant` 自动注入精确 Alias Handoff 屏障。
+
+### 3.4 阶段 4：Split-Barrier 提升与 `MergeRenderPasses` 动态渲染融合（`lower/finalize.rs`）
+
+- **Split-Barrier 自动提升**：同批内当图像生产者 $p$ 与首次消费者 $c$ 间距 $c - p \ge 2$ 且批内空闲事件槽 $< 32$ 时，自动拆分为 $p$ 后的 `SetSplitEvent` 与 $c$ 前的 `WaitSplitEvent` 隐藏转换延迟。
+- **`MergeRenderPasses`**：当相邻 `GraphicsSecondary` Pass 共享相同 `render_area` 与附件视图且后继 `LoadOp` 为 `Load | DontCare` 时，将其次级命令缓冲列表合并进单个 `vkCmdBeginRendering` 实例，消去冗余 ROP 屏障，并将无前置写依赖的**序言屏障上提（Prologue Hoisting）**至合并范围之前、将前缀产出的 **`SetSplitEvent` 下沉（Epilogue Sinking）**至合并范围之后。
+
+---
+
+## 4. 相关文档
+
+- 底层提交包与无头测试桩：[engine-rhi.md](engine-rhi.md)
+- 高层 `RenderSystemGraph` 与物理瞬态池宿主：[engine-render-core.md](engine-render-core.md)

@@ -122,8 +122,12 @@ def build(folder):
         "columns": COLUMNS,
         "frames": trace(folder / "film.csv"),
         "shots": SHOTS,
-        "culling": read_rows(MEASUREMENTS / "afterlight-culling.csv"),
-        "layers": read_rows(MEASUREMENTS / "afterlight-layers.csv"),
+        "culling": read_rows(MEASUREMENTS / "afterlight-culling.csv")
+        if (MEASUREMENTS / "afterlight-culling.csv").is_file()
+        else [],
+        "layers": read_rows(MEASUREMENTS / "afterlight-layers.csv")
+        if (MEASUREMENTS / "afterlight-layers.csv").is_file()
+        else [],
     }
     page = (HERE / "index.html").read_text(encoding="utf8")
     for key in ("review.css", "player.js"):

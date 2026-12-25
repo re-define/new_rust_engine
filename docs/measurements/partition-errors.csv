@@ -1,7 +1,0 @@
-scene,max_error_px,hlod_enabled,mean_abs_rgb,above8,above22,lower320_above8,max_delta,simplified_changes,max_visible_error_px,main_dag_mtris,shadow_dag_mtris
-highpass,1.5,1,0.00973,6,0,0,22,0,0.0,3.06,9.36
-greenreach,1.5,1,0.49406,19701,7541,0,130,891,1.4999,3.11,6.22
-greenreach,1.25,1,0.23303,10132,3616,0,130,1008,1.25,5.23,11.58
-greenreach,1.0,1,0.15035,6464,2646,0,130,641,0.9999,7.28,16.89
-greenreach,0.75,1,0.13298,5594,2418,0,130,487,0.7499,8.54,19.80
-greenreach,,0,0.0,0,0,0,0,0,0.0,10.65,23.10

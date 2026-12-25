@@ -174,7 +174,7 @@ fn malformed_machines_fail_during_compilation() {
 #[test]
 fn documented_state_graph_selects_sequence_and_returns_to_locomotion() {
     let mut bank = bank();
-    let json = include_str!("../../../../../docs/uaf.md")
+    let json = include_str!("../../../../../docs/modules/engine-uaf.md")
         .split("### 场景自定义状态机")
         .nth(1)
         .unwrap()

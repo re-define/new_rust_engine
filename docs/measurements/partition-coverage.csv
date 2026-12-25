@@ -1,6 +1,0 @@
-scene,shadows,npcs,version,frames,avg_logical_static,added,removed,within_160m,within_320m,residency_layer_changes,entity_changes,nearest_added_m,nearest_removed_m,avg_live_entities,representation_changes,nearest_representation_m,nearest_simplified_m,simplified_changes,max_visible_error_px,peak_cold_aggregates,peak_pending_reads,peak_coincident_keys
-highpass,vsm,240,base,600,4243.67,3223,410,537,3633,1680,1680,124.38,124.38,5221.28,,,,,,,,
-highpass,vsm,240,new,600,6378.58,1140,77,0,0,,0,338.33,348.69,999.31,98,145.23,,0,0.0,0,4,0
-greenreach,vsm,384,base,600,8850.49,2899,1467,228,1754,1055,1055,138.84,147.28,10434.49,,,,,,,,
-greenreach,vsm,384,new,600,12165.06,1084,492,0,0,,0,375.4,381.05,1650.0,1217,111.41,112.17,891,1.4999,0,0,0
-traversal,vsm,1,new,600,1020.93,0,0,0,0,,0,,,62.0,0,,,0,0.0,0,0,0

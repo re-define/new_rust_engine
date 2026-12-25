@@ -1,7 +1,7 @@
 use super::*;
 
 fn example() -> &'static str {
-    include_str!("../../../../../docs/uaf.md")
+    include_str!("../../../../../docs/modules/engine-uaf.md")
         .split("### 可复用子图、动作槽与 Chooser")
         .nth(1)
         .unwrap()

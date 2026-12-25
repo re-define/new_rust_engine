@@ -1,62 +1,76 @@
-# `NewRustEngine` 技术文档中心
+# NewRustEngine 技术文档中心（Documentation Index）
 
-> 面向引擎架构师、图形程序员、动画/物理仿真工程师与技术美术的系统级工程参考手册。全部核心文档基于当前 **Rust 2024 · Vulkan 1.3 · 6 层 26 Crate** 重构主干源码逐行校核。
+本目录收录 **NewRustEngine**（全工作区 **30 个 Crate** + **179 个 Slang 着色器**）的完整源码级技术规范与架构审计文档。所有字节布局、接口契约与算法公式均直接依据当前线上代码编写。
 
-[项目主页与快速上手](../README.md#构建与运行) · [**交互式可视化架构网页**](./architecture.html) · [引擎全景架构与帧流水线](./architecture.md) · [26 个模块总索引](./modules.md) · [模块依赖边界与 CI 守卫](./module-boundaries.md) · [基础设施与并发原语](./infrastructure.md) · [UE6 文档中心与 29 模块手册](./ue6-audit/README.md) · [光照与辐射输运文档集](./lighting/README.md) · [开发与验证](../CONTRIBUTING.md)
+- AI Agent 重构、全量接口迁移、死代码清理与远端推送强制工程规范请先阅读根目录：[**`../agent.md`**](../agent.md)
 
 ---
 
-## 核心全景文档（推荐优先阅读）
+## 一、全局顶层设计、数据布局、契约与审计文档
 
-| 文档 | 覆盖范围与核心价值 |
+1. [**系统架构全景（`architecture.md`）**](architecture.md)
+   - 六层 30-Crate 无环依赖拓扑、5 线程 + 双隔离 `WorkerPool` + 后台 `IoPool` 流水线模型，以及从游戏主线程 ECS/UAF 到四阶段 RDG 编译与 Vulkan 1.3 4-Timeline 提交的单帧完整生命周期。
+2. [**核心数据结构、二进制归档与跨语言 GPU ABI（`data-structures-and-abi.md`）**](data-structures-and-abi.md)
+   - 代际句柄、64 KiB 缓存行对齐 `SpatialBlock` SoA、32 KiB `Archetype` 组件页、`FastGeo`、`.wcell` v3、`.ndag` v12、`.vtex` v5、`VisBuffer64`、16 B/px Slim GBuffer 以及由 `engine-shader-build` 单源生成的全部 **25 个跨 Rust $\leftrightarrow$ Slang `#[repr(C)]` GPU 结构体**精确字节表。
+3. [**跨模块接口契约与 CI 架构边界规范（`contracts-and-interfaces.md`）**](contracts-and-interfaces.md)
+   - ECS 元数据/只读延迟 `HookQueue`/双向关系/多消费者 `MessageCursor`、物理-移动-UAF 零循环三层桥接契约、`RenderEncoder`/`RhiFramePacket`、去中心化 `RenderSystem` 三阶段托管协议、8 大开放扩展注册表与 `module_boundaries.rs` 强制执行的 10 条 CI 铁律。
+4. [**全工作区深度重构与改进审计报告（`architecture-audit.md`）**](architecture-audit.md)
+   - 覆盖全部 30 个 Crate 与着色器库的 **架构 / 数据结构 / 接口契约** 逐行代码审计（精确到 `file:line`）及 P0 $\to$ P3 分阶段重构路线图。
+
+---
+
+## 二、全 30 个 Workspace Crate 逐模块详细技术手册
+
+### Layer 0 — 基础原语、任务调度与构建底座（4 Crates）
+| 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
-| [**交互式可视化架构网页**](./architecture.html) | 零外链纯离线单页应用：可点击探索 6 层 26 Crate 依赖连线与每个模块的职责/算法公式/CI 边界、五线程与单帧四阶段数据流、架构支柱及 RTX 5070 实机压测看板（直接用浏览器打开即可交互）。 |
-| [**引擎全景架构**](./architecture.md) | 6 层 26 Crate 依赖 DAG、五线程 + 双隔离工作池帧重叠流水线（`UI \|\| GT \|\| RT \|\| RHI \|\| Physics + IoPool`）、端到端单帧全链路数据流、全子系统核心数学基础与 RTX 5070 真机实测基线。 |
-| [**26 个模块总索引**](./modules.md) | 按 6 大架构层级完整索引全部 26 个 Workspace Crate，汇总每个模块的核心职责、代表性算法与 CI 边界红线，并直达对应独立深度技术手册。 |
-| [**模块依赖边界与 CI 守卫**](./module-boundaries.md) | 逐条对照 [`crates/engine-runtime/tests/module_boundaries.rs`](../crates/engine-runtime/tests/module_boundaries.rs) 的 6 条静态审计红线，给出全部 26 Crate 真实生产/测试/构建依赖表、禁止依赖矩阵与开放扩展接口映射。 |
-| [**基础设施、并发、遥测与 UI**](./infrastructure.md) | 深度解析 `engine-core`、`engine-jobs`、`engine-telemetry`、`engine-shader-build`、`engine-ui` 五大底座模块的算法公式、无锁内存序证明、SPIR-V 字节码修补与非阻塞主线程交互协议。 |
+| [`modules/engine-core.md`](modules/engine-core.md) | 64 KiB 对齐 `WorldMemoryArena`、代际句柄、确定性哈希、定点帧步长 `StepPlan`、拓扑 `SystemGraph` 与 `TraversalMotion`/`MotionProgram` 桥接原语 |
+| [`modules/engine-jobs.md`](modules/engine-jobs.md) | `core_affinity` 绑核计算池、无波次屏障原子计数器 DAG `ScopedJobGraph`、4 级优先级带抢占取消异步 `IoPool` |
+| [`modules/engine-telemetry.md`](modules/engine-telemetry.md) | 零锁原子 `TripleBuffer`、`InputRingBuffer`、开放式 `TypeId` `UiCommand` / `TelemetrySections` 与 JSON/CSV 追踪基础设施 |
+| [`modules/engine-shader-build.md`](modules/engine-shader-build.md) | 构建期 `slangc` SPIR-V 编译、传递 `#include` 追踪、`FragmentShaderBarycentricKHR` 字节码补丁与 25 个跨语言 GPU ABI 生成器 |
 
----
-
-## 按工程问题选择阅读路线
-
-第一次接触代码库时，建议在 [Afterlight · Port Meridian](./modules/scene-afterlight.md) 或 [Stylized Diving Bell Meadow](./modules/scene-meadow.md) 中选定一个具体实体（例如街角的 7 部件 Pico 派送员或草甸探索者），沿着数据流跨模块追踪其生命周期：
-
-| 想弄清的工程问题 | 推荐阅读路径 |
+### Layer 1 — 资产与模拟领域层（7 Crates）
+| 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
-| **整体结构**：26 个 Crate 如何分层解耦，单帧五个线程怎么协同零阻塞运行？ | [引擎全景架构](./architecture.md) → [26 个模块总索引](./modules.md) → [模块边界与 CI 守卫](./module-boundaries.md) |
-| **开放世界与 ECS**：为什么远景街区能以 HLOD 显示，而仅近处角色触发物理与动画模拟？ | [engine-world](./modules/engine-world.md) → [场景装配](./scenes.md) → [驻留、激活与表示](./streaming.md) → [组件与快照](./world-ecs.md) |
-| **物理、移动与动画同步**：角色踩上移动平台后如何无抖动求解碰撞、驱动骨骼并在高速转身时零拖影？ | [时钟与步号](./engine-time.md) → [engine-physics](./modules/engine-physics.md) → [engine-mover](./modules/engine-mover.md) → [engine-uaf](./modules/engine-uaf.md) → [动画物理同步](./animation-physics-sync.md) |
-| **虚拟几何与虚拟纹理**：网格如何烘焙成 `.ndag` v12 混合三角 + SGGX 体素簇与 `.vtex` v5 瓦片，并在 GPU 两趟 Hi-Z 光栅化与系统性 RVT 烘焙？ | [engine-assets](./modules/engine-assets.md) → [CLOD 与 Nanite 对照](./clod.md) → [系统性 RVT 手册](./rvt.md) → [render-geometry](./modules/render-geometry.md) → [render-material](./modules/render-material.md) → [NDAG 剔除与阴影遍历](./ndag-culling.md) |
-| **RHI、着色器与 RDG**：Vulkan 1.3 三队列四时间线、Sync2 屏障折叠（-49.5%）与 1D 区间瞬态堆别名如何工作？ | [engine-rhi](./modules/engine-rhi.md) → [engine-rhi-vulkan](./modules/engine-rhi-vulkan.md) → [engine-shader-build](./modules/engine-shader-build.md) → [engine-render-core](./modules/engine-render-core.md) → [GPU 内存与瞬态别名](./gpu-memory.md) |
-| **实时光追、阴影、全局光照与后处理**：MegaLights、24 级 `WorldCache`、`Gi12`、VSM、虚像视差反射滤波与 DLSS-RR 如何串联？ | [光照原理总览](./lighting/README.md) → [render-shadow](./modules/render-shadow.md) → [render-lighting](./modules/render-lighting.md) → [render-denoise](./modules/render-denoise.md) → [render-effects](./modules/render-effects.md) → [render-post](./modules/render-post.md) → [render-ngx](./modules/render-ngx.md) |
-| **并发、IO、遥测与 Studio UI**：如何实现无锁三缓冲、防饥饿多车道 IO、Win32 零抢焦视口与 120 帧卡顿检测？ | [基础设施与并发原语](./infrastructure.md) → [系统依赖与执行图](./system-graphs.md) → [engine-ui](./modules/engine-ui.md) → [citadel-studio](./modules/citadel-studio.md) |
-| **新增扩展能力**：新增实体标签、着色模型、移动模式、动画状态、渲染系统或 Studio 面板应该把代码放在哪里？ | [模块边界与扩展点](./module-boundaries.md) → [故障排查与操作指南](./operations.md) |
+| [`modules/engine-assets.md`](modules/engine-assets.md) | 类型隔离双层游标 `AssetRegistry`、16 寄存器 SSA 材质字节码、体积约束 5D QEM + 16 射线 SGGX 体素 `.ndag` v12、BC5/BC7 与覆盖率校准 `.vtex` v5 |
+| [`modules/engine-procgen.md`](modules/engine-procgen.md) | 黄金角纯 3D 植物与 12 骨骼风场蒙皮、多项式平滑 Voronoi 劈理岩体与 4D 环面无缝贴图、Poisson 生态散布与多尺度 `HiGenScheduler` |
+| [`modules/engine-world.md`](modules/engine-world.md) | 64 KiB `SpatialBlock` SoA + 32 KiB 隔离分页/稀疏并行 ECS、三态 World Partition、`.wcell` v3、`FastGeo`、5 帧预热 HLOD 与 250 桶仿真 LOD |
+| [`modules/engine-physics.md`](modules/engine-physics.md) | 静态/动态双 `Qbvh` 无锁同步 `QueryWorld`（含多子步平台包络）、128m LWC 异步 `RapierBackend`、按需 CCD 与球铰角电机/父锚点硬投影 |
+| [`modules/engine-mover.md`](modules/engine-mover.md) | Mover 2.0 权威 `MoverSyncState`、可回滚 `LayeredMove`、3 次迭代胶囊体扫掠与自动上台阶、四阶段 Vault/Mantle 探测与双模根运动握手 |
+| [`modules/engine-uaf.md`](modules/engine-uaf.md) | UE6 UAF 模块波次与三缓冲变量、`AbstractSkeleton`、Welford 共享方差 PCA-KD/VP 姿态搜索、栈式 `EvaluationVm`、Hermite/DeadBlend、`SkewWarp` 与 8 迭代全身 IK |
+| [`modules/engine-vfx.md`](modules/engine-vfx.md) | Niagara 风格模块化粒子资产、解耦 `VfxDataChannel`、三路发射累加器、零滞后双轨三次 Catmull-Rom 刀光丝带与相机相对 `VfxFramePacket` 编译 |
 
----
+### Layer 2 — 渲染硬件接口与图编译层（4 Crates）
+| 模块手册 | 核心职责与关键算法摘要 |
+| :--- | :--- |
+| [`modules/engine-rhi.md`](modules/engine-rhi.md) | 100% 零后端依赖的 64-bit 透明句柄、128B 栈内联 `PushConstants`、`RenderEncoder`/`ImmediateEncoder`、`RhiFramePacket` 因果校验与无头 `Mock` 桩 |
+| [`modules/engine-rhi-vulkan.md`](modules/engine-rhi-vulkan.md) | Vulkan 1.3 Dynamic Rendering、3 队列 + 4 Timeline `RhiThread`、单全局 Bindless Set 0 + 64-bit BDA、Sync2 全局单屏障折叠、`ResourceValidation` 与 NV CLAS rev 4 |
+| [`modules/engine-rdg.md`](modules/engine-rdg.md) | 零 Vulkan 导入的四阶段多队列图编译器：子资源覆盖死 Pass 剔除、EDF 单调多波次 Fork/Join + 3D 向量时钟证明、双轨 1D 瞬态别名装箱与 `MergeRenderPasses` |
+| [`modules/engine-render-core.md`](modules/engine-render-core.md) | 去中心化 `RenderSystemGraph`、1024m LWC 双端 131K 持久 `GPUScene`、GPU 压紧混合 `RayScene`、`.ndag` 原子割集流式、SVT 8 步淡入/RVT 8 帧脏页旋转与 560+120 无裂缝细分表 |
 
-## 专题深度文档目录
+### Layer 3 — 去中心化渲染特性层（8 Crates）
+| 模块手册 | 核心职责与关键算法摘要 |
+| :--- | :--- |
+| [`modules/render-geometry.md`](modules/render-geometry.md) | 双遍无误剔除 Reverse-Z Hi-Z、8 叉 64-lane 融合 BVH、硬件三分箱 Mesh Shader + 24.8 定点软光栅、双路径 Nanite 曲面细分与 64 桶 SGGX 体素 3D DDA |
+| [`modules/render-material.md`](modules/render-material.md) | `RvtBakeStage` 俯视烘焙、8×8 Morton Z 序 7 分箱、解析重心微分 + 2 次迭代位移重心逆解、16 寄存器 SSA 材质 VM 与 16 B/px Slim GBuffer |
+| [`modules/render-shadow.md`](modules/render-shadow.md) | 互斥双后端主阴影：硬件 `RayQuery` 圆盘抖动阴影（省 118 MiB VSM）与 15 阶段 5 级联双切片滚动 VSM + 溢出自愈 + SMRT 接触硬化软阴影 |
+| [`modules/render-lighting.md`](modules/render-lighting.md) | Hillaire 物理大气 LUT、半分辨率 HZB GTAO、两级 Froxel 光源网格、MegaLights 随机多光源、24 级联空间哈希 `WorldCache`、波前方向缓存与 `Gi12` 屏幕探针二次弹射 |
+| [`modules/render-denoise.md`](modules/render-denoise.md) | 半影方差扩张太阳阴影时间滤波、植被透射特化漫反射 3×3 À-Trous 滤波、以及镜面虚像点（Virtual-Point）视差重投影反射时间滤波 |
+| [`modules/render-effects.md`](modules/render-effects.md) | 截断 GGX 相位空间 ReSTIR 混合光追反射、原地 Snell + Beer-Lambert 电介质折射透射、吉卜力 7 塔花椰菜积云天穹、无状态发光粒子与 65K Niagara GPU 粒子/刀光 |
+| [`modules/render-post.md`](modules/render-post.md) | 6 张重构引导图、GCS 感知域 5-tap Catmull-Rom TAA（含单帧反向抖动高光豁免）、64 桶自动曝光、5 象限 Karis 6-Mip Bloom、高饱和半影、CAS 与 ACES Tonemap |
+| [`modules/render-ngx.md`](modules/render-ngx.md) | NVIDIA NGX C++17 原生 FFI 桥接器（DLAA / DLSS-SR / DLSS-RR Preset E），支持启动前 Vulkan 扩展注入与无 SDK 环境无缝回退原生 TAA |
 
-### 仿真、世界与内存架构
-- **世界存储与内存布局**：[世界 ECS 与快照](./world-ecs.md) · [内存布局与拷贝边界](./memory-layout.md) · [流式驻留与表示](./streaming.md) · [系统依赖与执行图](./system-graphs.md) · [ECS 架构评审](./ecs-review.md)
-- **物理与角色运动**：[物理基础](./physics-basics.md) · [物理查询与异步模拟](./physics.md) · [Mover 角色控制](./mover.md) · [Chaos 与骨骼物理对照](./unreal-physics.md)
-- **动画与 UAF 运行时**：[动画基础](./animation-basics.md) · [动画批量求值](./animation-runtime.md) · [UAF 图编译与运行时](./uaf.md) · [动画与物理因果同步](./animation-physics-sync.md) · [虚幻动画蓝图与 UAF 对照](./unreal-animation.md)
+### Layer 4 — 运行时组装、编辑器与工具链层（4 Crates）
+| 模块手册 | 核心职责与关键算法摘要 |
+| :--- | :--- |
+| [`modules/engine-baker.md`](modules/engine-baker.md) | 纯 CPU 零 GPU 依赖离线资产烘焙库（并行 `.ndag` v12 虚拟几何、RT 集群模板与 `.vtex` v5 BC5/BC7 虚拟纹理预编译） |
+| [`modules/engine-harness.md`](modules/engine-harness.md) | 无头基准遥测表、`.ndag` 流式屏幕像素误差审计、交互式双图甘特可视化 `systems.html` 生成器与 22 Mbps OpenH264 MP4 录制器 |
+| [`modules/engine-runtime.md`](modules/engine-runtime.md) | 四线程流水线总装、`WorldSystemGraph` 28 节点与 `WaveCost` 自适应并行门控、屏幕高度自适应 UAF 调度、`ScenePackage` 运行时与 CI 边界测试 |
+| [`modules/engine-ui.md`](modules/engine-ui.md) | 仅依赖 `engine-telemetry` 的 GPUI 5 面板工作台（Chunks / Environment / 按需采样 GPU / Timeline 别名甘特图 / Controls）与 Win32 零闪烁原生 Vulkan 视口 |
 
-### 渲染、几何、光照与显存
-- **几何、材质与渲染管线**：[渲染全景与光追场景](./rendering.md) · [**系统性运行时虚拟纹理（RVT）技术手册**](./rvt.md) · [**全 GPU Pass 算法、数学原理与性能手册**](./gpu-passes-algorithms.md) · [**风格化渲染管线与潜水钟草甸场景技术手册**](./stylized-meadow.md) · [CLOD 算法与 Nanite 对照](./clod.md) · [NDAG 遍历与阴影视图](./ndag-culling.md) · [几何、材质与贴图专题](./geometry-material-texture.md) · [GPU 内存分配与瞬态别名](./gpu-memory.md)
-- **光照与辐射输运文档集（`docs/lighting/`）**：[导读](./lighting/README.md) · [光路与辐射传输](./lighting/transport.md) · [表面解析](./lighting/surface.md) · [物理天空与大气](./lighting/sky.md) · [主阴影与局部阴影](./lighting/shadows.md) · [直接光与 MegaLights](./lighting/direct.md) · [直接光解调滤波](./lighting/direct-filter.md) · [随机采样与复用](./lighting/sampling.md) · [世界空间辐射度缓存](./lighting/world-cache.md) · [屏幕探针与采集](./lighting/gather.md) · [探针体设计](./lighting/probes.md) · [方向性辐射度缓存](./lighting/radiance-cache.md) · [二次命中着色](./lighting/hit-lighting.md) · [镜面反射](./lighting/reflection.md) · [电介质透射](./lighting/transmission.md) · [时域重建与历史](./lighting/reconstruction.md) · [色调映射与输出](./lighting/output.md) · [帧流程](./lighting/frame.md) · [光照 Pass 清单](./lighting/passes.md) · [验证与排查](./lighting/validation.md) · [与 Lumen / MegaLights 对照](./lighting/comparison.md) · [虚幻源码对照索引](./lighting/sources.md)
-
-### UE 5.10 / 6.0 源码全景审计与路线图
-- **UE6 模块化文档中心（29 个核心模块独立手册）**：[UE6 文档中心](./ue6-audit/README.md) · [UE6 全景架构与帧流水线](./ue6-audit/architecture.md) · [UE6 29 个核心模块总索引](./ue6-audit/modules.md) · [UE6 模块边界与 .Build.cs 依赖](./ue6-audit/module-boundaries.md)
-- **源码深度专题审计与路线图**：
-  - [01 · Core / StateStream / FastGeo / Mass / PCG](./ue6-audit/01-core-world-streaming-crowd.md)
-  - [02 · Chaos / Mover / UAF](./ue6-audit/02-physics-mover-uaf.md)
-  - [03 · Nanite / Substrate / VT / VSM / RDG / VulkanRHI](./ue6-audit/03-geometry-material-shadow-rhi.md)
-  - [04 · LumenPT / Lumen / MegaLights / 后处理](./ue6-audit/04-lighting-lumen-lumenpt-megalights-post.md)
-  - [05 · 全 26 模块差距分析与改进路线图](./ue6-audit/05-engine-gap-analysis-and-roadmap.md)
-  - [06 · 《巫师 4》演示还原可行性与场景蓝图](./ue6-audit/06-witcher4-demo-feasibility-and-scene-plan.md)
-
-### 场景资产、实验测量与历史归档
-- **场景与离线资产**：[场景装配指南](./scenes.md) · [制作与重建离线资产](../assets/README.md) · [操作与故障排查](./operations.md)
-- **基准与实验测量**：[Afterlight 潮汐港实验记录](./afterlight.md) · [原始测量数据目录](./measurements/README.md) · [双 ECS 基准对比](./dual-ecs-benchmark.md) · [世界分区验收](./partition-validation.md)
-- **历史演进归档**：[早期整帧工程评审](./engineering-review.md) · [Highpass 回归分析](./highpass.md) · [World 与快照演进](./highpass-p03.md) · [角色调度与分区演进](./highpass-p45.md) · [Traversal 动作训练场](./traversal.md) · [历史场景归档（Shared / Highpass / Greenreach）](./archive/scene-shared.md)（[Highpass](./archive/scene-highpass.md) · [Greenreach](./archive/scene-greenreach.md)）
+### Layer 5 — 场景包与宿主应用层（3 Crates）
+| 模块手册 | 核心职责与关键算法摘要 |
+| :--- | :--- |
+| [`modules/scene-afterlight.md`](modules/scene-afterlight.md) | 赛博朋克海滨都市（320 辆 Zero-Flatten `NaniteAssembly` IDM 无死锁车流 + 260 名社会力避障 UAF 行人）与 12 秒四幕 Niagara 武术对决舞台 |
+| [`modules/scene-meadow.md`](modules/scene-meadow.md) | 吉卜力风格 18 秒夏秋冬三季流转、外包球面法线传递三级落叶、草丛风浪踩踏恢复与 `3.125 cm/texel` RVT + Nanite 曲面细分 3D 雪地足迹 |
+| [`modules/citadel-studio.md`](modules/citadel-studio.md) | 唯一下游可执行程序与 10 模式 CLI 入口（交互 Studio、离线烘焙、`.wcell` 打包、零回读基准、系统图导出、收敛静帧、闪烁审计与离线录屏） |

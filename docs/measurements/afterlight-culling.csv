@@ -1,5 +1,0 @@
-run,dag_hiz,frames,width,height,npcs,hour,shadows,fps,candidates_M,ndag_M,indexed_M,main_submitted_M,main_ndag_M,main_indexed_M,ndag_overflow_frames,shadow_overflow_frames,hlod_switches,mean_overlap_rows,skipped_frames
-1,all,1200,1920,1080,48,20.65,auto,144.7,356.655,341.259,15.396,14.904,11.705,3.199,0,0,1210,256.6,0
-2,none,1200,1920,1080,48,20.65,auto,134.8,356.655,341.259,15.396,26.256,23.057,3.199,0,0,1210,256.6,0
-3,none,1200,1920,1080,48,20.65,auto,133.4,356.655,341.259,15.396,26.257,23.058,3.199,0,0,1210,256.6,0
-4,all,1200,1920,1080,48,20.65,auto,149.2,356.655,341.259,15.396,14.904,11.705,3.199,0,0,1210,256.6,0

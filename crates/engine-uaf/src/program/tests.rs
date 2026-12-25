@@ -335,7 +335,7 @@ fn full_weight_mask_keeps_lower_body_and_blends_upper_bones() {
 #[test]
 fn documented_layer_graph_loads_and_prunes_the_overlay() {
     let mut bank = bank();
-    let example = include_str!("../../../../docs/uaf.md")
+    let example = include_str!("../../../../docs/modules/engine-uaf.md")
         .split_once("```json")
         .unwrap()
         .1
@@ -363,7 +363,7 @@ fn documented_layer_graph_loads_and_prunes_the_overlay() {
 #[test]
 fn documented_stride_graph_follows_the_same_fraction_of_the_marker_interval() {
     let mut bank = bank();
-    let example = include_str!("../../../../docs/uaf.md")
+    let example = include_str!("../../../../docs/modules/engine-uaf.md")
         .split("```json")
         .nth(2)
         .unwrap()
