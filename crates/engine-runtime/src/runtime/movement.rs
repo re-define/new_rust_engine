@@ -111,7 +111,16 @@ impl<'a> ControllerJob<'a> {
             .grounded
             .then(|| query.support(pos, 0.28, 0.35, mover.entity))
             .flatten()
-            .map_or(0., |h| (h.point.y - pos.y).clamp(-0.35, 0.35) as f32);
+            .map_or(0., |h| {
+                let raw = (h.point.y - pos.y).clamp(-0.35, 0.35) as f32;
+                // When the capsule is elevated onto a step edge while its center still overhangs
+                // the lower tread, attenuate downward hip shift so the mesh never sinks into stairs.
+                if raw < -0.01 {
+                    (raw * 0.35).max(-0.08)
+                } else {
+                    raw
+                }
+            });
     }
 }
 

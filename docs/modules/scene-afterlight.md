@@ -45,8 +45,8 @@ $$\Delta x(t) = L - \Big|\big((x_0 + L + v t) \bmod 4L\big) - 2L\Big| - x_0$$
   其中 $a = 3.4\text{ m/s}^2,\ b = 4.2\text{ m/s}^2,\ s_0 = 2.8\text{ m},\ T = 1.05\text{ s}$，并由纵向加速度与转向曲率合成车身俯仰/侧倾悬挂四元数。
 - **绿波带与数学无死锁交叉口**：周期 $24\text{ s}$，路口相位偏移 $\Delta\phi = 3.5(i_x + i_z)\text{ s}$；精确右行二次 Bézier 转向冲突矩阵 `paths_conflict` 允许对向直行、对角右转与对向左转并发通行，交叉流线按严格全序键 `(progress_u, Reverse(vehicle_idx))` 裁决路权，配合出口防溢流（Clear-the-Box）与 `1.2 s` 清场看门狗彻底杜绝十字路口互锁。
 
-### 3.3 Helbing 社会力行人避障与来车闪避（`src/dispatch.rs`）
-并行 `NpcMover` 线程无锁读取 `TrafficBoard` 快照，叠加 $2\text{ m}$ 邻域行人平方排斥力 $1.35(1 - d/2)^2$、迎面右行切向偏置，以及 $10\text{ m}$ 内来车包络横向闪避冲量与斑马线加速冲刺。
+### 3.3 全城双层人行道碰撞基座、Helbing 社会力避障与来车闪避（`src/dispatch.rs` & `src/traffic.rs`）
+`install_city_ground` 铺设全城连续沥青路面（$y = 0.0\text{ m}$，$\pm 640\text{ m}$）及覆盖内外环全部街区的 $10 \times 10$ 抬升人行道台基（$y = 0.161\text{ m}$，含 $\pm\text{GRID\_HALF}$ 外侧街沿），行人通过斑马线时由 `MoverComponent` 自动跨上 `0.161 m` 路肩台阶。并行 `NpcMover` 线程无锁读取 `TrafficBoard` 快照，叠加 $2\text{ m}$ 邻域行人平方排斥力 $1.35(1 - d/2)^2$、对迎面及前方路肩驻足等候行人的右行切向绕行偏置，以及 $10\text{ m}$ 内来车包络横向闪避冲量与斑马线加速冲刺。
 
 ---
 

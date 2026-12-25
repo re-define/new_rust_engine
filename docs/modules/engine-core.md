@@ -77,12 +77,12 @@ $$
 z_1 = z_0 + \text{0x9E3779B97F4A7C15},\quad z_2 = (z_1 \oplus (z_1 \gg 30))\cdot\text{0xBF58476D1CE4E5B9},\quad z_3 = (z_2 \oplus (z_2 \gg 27))\cdot\text{0x94D049BB133111EB},\quad \text{out} = z_3 \oplus (z_3 \gg 31)
 $$
 
-- **多观察点水平迟滞激活带**：要求 $0 \le r_{\text{enter}} \le r_{\text{exit}} < \infty$，对主观察点与附加观察点集合 $O$ 计算最近水平平方距离 $d_{\min}^2 = \min_{\mathbf{o}\in O}\bigl((p_x - o_x)^2 + (p_z - o_z)^2\bigr)$，状态更新为：
+- **多观察点水平迟滞激活带（含水平包围半径扩展 `contains_xz_with_radius`）**：要求 $0 \le r_{\text{enter}} \le r_{\text{exit}} < \infty$，对主观察点与附加观察点集合 $O$ 计算最近水平平方距离 $d_{\min}^2 = \min_{\mathbf{o}\in O}\bigl((p_x - o_x)^2 + (p_z - o_z)^2\bigr)$，对水平覆盖半径为 $R_{\text{ext}} \ge 0$ 的实体（点实体 $R_{\text{ext}} = 0$，大型静态地面/街区碰撞体传入自身 XZ 包围半径），状态更新为：
 
 $$
 \text{active}' = \begin{cases}
-d_{\min}^2 \le r_{\text{exit}}^2, & \text{was\_active} = \text{true} \\
-d_{\min}^2 \le r_{\text{enter}}^2, & \text{was\_active} = \text{false}
+d_{\min}^2 \le (r_{\text{exit}} + R_{\text{ext}})^2, & \text{was\_active} = \text{true} \\
+d_{\min}^2 \le (r_{\text{enter}} + R_{\text{ext}})^2, & \text{was\_active} = \text{false}
 \end{cases}
 $$
 

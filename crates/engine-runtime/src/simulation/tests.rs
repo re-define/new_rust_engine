@@ -747,3 +747,57 @@ fn runtime_relationships_cascade_despawn_and_resource_ticks_wake_sleeping_agents
     assert_eq!(sets.counts.active, 1);
     Ok(())
 }
+
+#[test]
+fn large_static_ground_slab_remains_query_active_when_viewer_moves_across_city() -> anyhow::Result<()>
+{
+    let mut w = World::new(Default::default(), 2)?;
+    crate::simulation::register_runtime_ecs_metadata(&mut w);
+    let mut bindings = BodyBindings::default();
+    let assets = AssetRegistry::new();
+    let road = w.spawn(EntitySpawnDesc {
+        world_position: DVec3::new(0.0, -0.25, 0.0),
+        tags: EntityTags::PERSISTENT | EntityTags::PHYSICS_CAPABLE | EntityTags::STATIC_COLLIDER,
+        ..Default::default()
+    })?;
+    bindings.register(
+        &mut w,
+        PhysicsBodySpawn {
+            entity: road,
+            position: DVec3::new(0.0, -0.25, 0.0),
+            rotation: Quat::IDENTITY,
+            kind: BodyKind::Static,
+            shape: ColliderShape::Box {
+                half_extents: [640.0, 0.25, 640.0],
+            }
+            .into(),
+            mass: 0.0,
+            friction: 0.8,
+            restitution: 0.0,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        },
+    );
+
+    let cfg = PhysicsActivationConfig {
+        body: engine_core::ActivationBand::new(96.0, 112.0),
+        query: engine_core::ActivationBand::new(160.0, 184.0),
+    };
+    let prev = PhysicsOutputBuffer::default();
+
+    // Activate at city origin (0, 0, 0).
+    bindings.refresh_activity(&mut w, DVec3::ZERO, &cfg);
+    let mut input = PhysicsInputBuffer::default();
+    bindings.sync(&mut w, &assets, &prev, &mut input);
+    assert_eq!(input.spawn_bodies.len(), 1);
+
+    // Move viewer to (-360, 244, 10) — well outside 184 m from (0, 0), yet still inside the 640 m road slab.
+    bindings.refresh_activity(&mut w, DVec3::new(-360.0, 244.0, 10.0), &cfg);
+    let mut input2 = PhysicsInputBuffer::default();
+    bindings.sync(&mut w, &assets, &prev, &mut input2);
+    assert!(
+        input2.remove_bodies.is_empty(),
+        "citywide ground slab must stay resident while viewer is within its horizontal footprint"
+    );
+    Ok(())
+}

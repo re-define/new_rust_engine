@@ -80,6 +80,21 @@ impl ActivationBand {
         extra: &[glam::DVec3],
         was_active: bool,
     ) -> bool {
+        self.contains_xz_with_radius(pos, 0.0, primary, extra, was_active)
+    }
+
+    /// Evaluate XZ hysteresis membership for an entity whose horizontal footprint extends by
+    /// `extent_radius_m` around `pos` (so large static ground/plaza colliders stay active
+    /// whenever any part of their footprint lies inside the activation band).
+    #[inline]
+    pub fn contains_xz_with_radius(
+        self,
+        pos: glam::DVec3,
+        extent_radius_m: f32,
+        primary: glam::DVec3,
+        extra: &[glam::DVec3],
+        was_active: bool,
+    ) -> bool {
         let dist_sq = |o: glam::DVec3| {
             let d = pos - o;
             d.x * d.x + d.z * d.z
@@ -89,7 +104,13 @@ impl ActivationBand {
             .copied()
             .map(dist_sq)
             .fold(dist_sq(primary), f64::min);
-        self.contains_dist_sq(nearest, was_active)
+        let base = if was_active {
+            self.exit_m
+        } else {
+            self.enter_m
+        };
+        let limit = f64::from(base + extent_radius_m.max(0.0));
+        nearest <= limit * limit
     }
 
     pub fn validate(self) -> anyhow::Result<()> {

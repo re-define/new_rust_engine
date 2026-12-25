@@ -12,7 +12,7 @@
 
 1. **纯值权威同步状态与开放式运动模式状态机（`MoverSyncState` & `MovementMode`）**：以纯数据 `MoverSyncState` 承载角色脚底大世界坐标、朝向、速度、接地法线与支撑实体，内置 `WalkingMode`、`FallingMode`、`SlidingMode`、`TraversalMode`，并支持通过 `ModeId(u32)`（自定义 `>= 1024`）注册任意扩展运动模式。
 2. **可回滚分层运动合成（`LayeredMove`）**：支持带持续时长与语义标志位（`LayerFlags`）的瞬态叠加层（如冲刺 `DashMove`），按 `MixMode::{Additive, Override, Blend(w)}` 与基础模式合成提议速度 `ProposedMove`。
-3. **确定性子步扫掠滑移、移动平台基底跟随与四阶段几何翻越（`apply_support_carry` / `sweep_and_slide` & `traversal`）**：基于无锁只读 `PhysicsSceneQuery`（及子步插值视图 `SubstepQuery`）在接地非翻越步首调用 `apply_support_carry` 继承移动/旋转平台的刚体位移（带顶棚防穿透垂直抬升 + 水平扫掠）与偏航增量（不污染角色自主速度 `velocity`），随后执行 3 次迭代胶囊体扫掠、接地台阶自动抬升（Auto Step-Up）、滑铲缩高净空球检测、四阶段 Vault/Mantle 几何探测与全路径逐帧胶囊体无碰撞预演。
+3. **确定性子步扫掠滑移、移动平台基底跟随、胶囊体地面支撑与四阶段几何翻越（`apply_support_carry` / `sweep_and_slide` / `resolve_ground_support` & `traversal`）**：基于无锁只读 `PhysicsSceneQuery`（及子步插值视图 `SubstepQuery`）在接地非翻越步首调用 `apply_support_carry` 继承移动/旋转平台的刚体位移（带顶棚防穿透垂直抬升 + 水平扫掠）与偏航增量（不污染角色自主速度 `velocity`）；随后对标 UE6 `UGroundMovementUtils` + `UFloorQueryUtils` + `FMovementRecord` 执行 4 次迭代胶囊体扫掠（分离 `total_delta` 与 `relevant_delta`）、斜坡切面偏转、兼容胶囊下半球边缘接触与扶手侧滑的接地自动跨阶（`TryMoveToStepUp` + 踏面法线探针 `probe_walkable_tread`）、带立面缩径防刮蹭与悬崖栖息半径（Perch Radius）判定的胶囊体向下地面支撑扫掠、滑铲缩高净空球检测、四阶段 Vault/Mantle 几何探测与全路径逐帧胶囊体无碰撞预演。
 4. **轨迹预测与双模根运动桥接**：输出角色局部空间未来 `[0.2s, 0.4s, 0.6s]` 轨迹预测 `TrajectoryPrediction` 供 Motion Matching 消费，并同时支持无状态 `MotionProgram`（`mover_actions`）与有状态固定步 `StepGraph` 双阶段根运动握手及本地回滚快照 `MoverCheckpoint`。
 
 ---
@@ -74,11 +74,13 @@ crates/engine-mover/src/
 
 ## 5. 核心算法与数学公式
 
-### 5.1 3 次迭代胶囊体 Sweep & Slide 与自动上台阶（`mover.rs`）
-- 以 $\mathbf{O} = \mathbf{p}_{\text{feet}} + (h + r + 0.01)\hat{\mathbf{y}}$ 为起点最多扫掠 3 次，命中时留出 `1 mm` 安全皮肤裕量：
+### 5.1 4 次迭代胶囊体 Sweep & Slide、下半球跨阶与胶囊体地面支撑（`mover.rs`）
+- **扫掠起点与双账本位移记录（对标 UE6 `FMovementRecord`）**：以 $\mathbf{O} = \mathbf{p}_{\text{feet}} + (h + r + 0.01)\hat{\mathbf{y}}$ 为起点最多迭代 4 次，同时累积更新位置的 `total_delta` 与更新自主速度的 `relevant_delta`（离散跨阶抬升与皮肤退穿仅计入 `total_delta`，绝不向 `velocity.y` 注入伪垂直速度尖峰）。命中 `toi > 0` 时留出 `1 mm` 安全裕量：
   $$\Delta\mathbf{p}_{\text{safe}} = \mathbf{d}_{\text{rem}} \cdot \operatorname{clamp}\!\left(\text{toi} - \frac{0.001}{\|\mathbf{d}_{\text{rem}}\|},\ 0,\ 1\right)$$
-- **Auto Step-Up**：接地状态下撞击近垂直立面（$|n_y| < 0.35$）时，依次执行 ① 向上扫掠 $H_{\text{step}}$ 得净空 $L$；② 从抬升位置沿水平剩余位移前探（仅当水平前进距离严格优于原高度时继续）；③ 向下压落 $L + 0.02$，若落面法线 $n_y \ge 0.65$（坡度 $\le 49.46^\circ$）则一步跨上台阶。
-- **掠面微推与法向投影**：当剩余位移与碰撞法线内积 $v_{\text{in}} = \mathbf{d}_{\text{rem}}\cdot\hat{\mathbf{n}} \ge -10^{-6}$ 时沿法线微推 `1~2 mm` 防止卡死；否则切向滑移 $\mathbf{d}_{\text{rem}} \leftarrow \mathbf{d}_{\text{rem}} - v_{\text{in}}\hat{\mathbf{n}}$。
+- **斜坡切面偏转（`ComputeDeflectedMoveOntoRamp`）**：接地且 `toi > 0`、`n_y >= 0.65` 时先推进 $\Delta\mathbf{p}_{\text{safe}}$，再将剩余水平位移 $\Delta\mathbf{h} = (d_x, 0, d_z)$ 保持水平分量投影至斜坡切平面 $\Delta y = -(n_x d_x + n_z d_z)/n_y$（并对 $H_{\text{step}}$ 限幅）。
+- **接地自动跨阶与踏面法线探针（`TryMoveToStepUp` + `probe_walkable_tread`）**：当胶囊体下半球撞击高度 $H \le r$ 的路肩或窄踏步台阶棱边时，球面径向法线 $n_y = (Y_{\text{bot}} - H)/r_{\text{eff}}$ 可落在 $(0, 0.65)$ 甚至更高。凡接地受阻（$n_y < 0.65$ 或 $\text{toi} = 0$）且接触点高度位于 $(y_{\text{feet}} + 0.002,\ y_{\text{feet}} + r + 2h]$ 内，先推进 $\Delta\mathbf{p}_{\text{safe}}$ 贴近阶面，再依次执行：① 向上扫掠 $H_{\text{step}}$ 得净空 $L$；② 沿水平剩余位移前探（若撞击楼梯侧墙/扶手则按水平投影法线在抬升态侧滑推进）；③ 向下扫掠 $L + 0.03$，并通过 `probe_walkable_tread` 向接触棱边内侧推进 `1.5 cm` 垂直采样真实踏面法线（确认 $n_{\text{tread},y} \ge 0.65$ 且抬升高度 $\le H_{\text{step}}$，严格区分平坦阶面、不可走陡坡与薄立板），以精确切点高度 $y_{\text{new}} = y_{\text{bot}} - (r + 0.005)$ 平滑攀升。
+- **不可走立面水平投影滑移与 `5 mm` 皮肤退穿（`TryWalkToSlideAlongSurface`）**：跨阶被拒的高墙或陡坡若满足 $0 < n_y < 0.65$，将滑移法线水平投影并归一化，防止将角色推上陡壁后再被地面支撑拉回；当起始处于 Parry `target_distance = 0.005 m` 皮肤带内（$\text{toi} = 0$ 且 $\mathbf{d}_{\text{rem}}\cdot\hat{\mathbf{n}}_{\text{slide}} \ge -10^{-6}$）时，同步向 `origin` 与 `total_delta` 施加 `5.5 mm` 退穿微推，彻底消除零 `toi` 死区。
+- **胶囊体向下地面扫掠、立面缩径回退与悬崖栖息判定（`resolve_ground_support`）**：取代易在窄踏步（踏深 $D < r$）上悬挑穿模的中心零半径射线，以完整胶囊体向下扫掠 `down + 0.015`（接地时 $\text{down} = \max(H_{\text{step}}, 0.22) + 0.02$ 实现上下楼梯对称吸附）：① 若外缘接触点超出内栖息半径 $r_{\text{perch}} = \operatorname{clamp}(0.60 r, 0.08, r)$，追加 $r_{\text{perch}}$ 内核向下扫掠验证下方 `max_step_height` 内存在下级踏面（跨阶过渡保持接地，走出高崖外缘则准时脱离进入 `FALLING`）；② 若完整胶囊体刮蹭相邻垂直墙面导致踏面校验失败，自动缩径 $r - 0.04\text{ m}$ 重试一次（对标 UE6 `SWEEP_EDGE_REJECT_DISTANCE`）。
 
 ### 5.2 四阶段几何翻越探测与无漂移差分步进（`traversal.rs`）
 1. **Stage 1（迎面与吊顶过滤）**：前向胶囊体扫掠命中迎面墙体（$\hat{\mathbf{n}}\cdot\hat{\mathbf{f}} \le -0.55$）后，在膝盖高度 $y = r + 0.04$ 追加球扫掠排除下方可滑铲穿过的悬空梁，再向下射线确认顶面高度 $H \in [0.25, 1.60]\text{ m}$。

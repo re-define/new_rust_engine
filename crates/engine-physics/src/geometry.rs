@@ -35,6 +35,15 @@ impl PhysicsShape {
         let c = self.0.as_capsule()?;
         Some((c.half_height(), c.radius))
     }
+    /// Horizontal (XZ) bounding radius around the shape origin when oriented by `rotation`.
+    pub fn xz_bounding_radius(&self, rotation: Quat) -> f32 {
+        let iso = Isometry::from_parts(Translation::identity(), quat_to_na(rotation));
+        let aabb = self.0.compute_aabb(&iso);
+        let rx = aabb.mins.x.abs().max(aabb.maxs.x.abs());
+        let rz = aabb.mins.z.abs().max(aabb.maxs.z.abs());
+        let r = rx.hypot(rz);
+        if r.is_finite() { r } else { 0.0 }
+    }
 }
 
 pub(crate) fn next_origin(origin: DVec3, viewer: DVec3) -> DVec3 {

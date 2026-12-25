@@ -58,7 +58,20 @@ impl PhysicsActivationConfig {
         extras: &[DVec3],
         was_active: bool,
     ) -> bool {
-        self.query.contains_xz(pos, primary, extras, was_active)
+        self.query_active_with_radius(pos, 0.0, primary, extras, was_active)
+    }
+
+    #[inline]
+    pub fn query_active_with_radius(
+        &self,
+        pos: DVec3,
+        extent_radius_m: f32,
+        primary: DVec3,
+        extras: &[DVec3],
+        was_active: bool,
+    ) -> bool {
+        self.query
+            .contains_xz_with_radius(pos, extent_radius_m, primary, extras, was_active)
     }
 }
 
@@ -77,5 +90,13 @@ mod tests {
         // Static query band remains active beyond dynamic body exit!
         assert!(cfg.query_active(DVec3::X * 180.0, DVec3::ZERO, &[], false));
         assert!(!cfg.query_active(DVec3::X * 230.0, DVec3::ZERO, &[], true));
+        // Large static ground slab (640 m half-extent -> ~905 m XZ radius) stays active across city blocks.
+        assert!(cfg.query_active_with_radius(
+            DVec3::ZERO,
+            905.0,
+            DVec3::X * 360.0,
+            &[],
+            false,
+        ));
     }
 }

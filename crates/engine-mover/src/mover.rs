@@ -16,6 +16,47 @@ pub use simulation::{GraphMove, GraphStep, MotionSources, ResolvedStep, StepGrap
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Minimum surface normal Y component considered walkable (~49.5 deg max slope).
+const WALKABLE_FLOOR_NORMAL_Y: f32 = 0.65;
+/// Vertical hover offset used when starting horizontal capsule sweeps above a walkable floor.
+const CAPSULE_SWEEP_HOVER_M: f32 = 0.01;
+/// Shape-cast target skin distance used by `QueryWorld::sweep_capsule_filtered`.
+const SHAPE_CAST_TARGET_DIST_M: f32 = 0.005;
+/// Radius reduction for adjacent-wall rejection during downward floor sweeps (`UFloorQueryUtils`).
+const FLOOR_EDGE_REJECT_M: f32 = 0.04;
+
+/// Verify whether a capsule-hemisphere contact `hit` lies on a walkable surface or step tread edge.
+/// When a rounded capsule bottom contacts a sharp horizontal step edge at offset `d`, the capsule's
+/// radial normal has `normal.y = sqrt(R^2 - d^2) / R < WALKABLE_FLOOR_NORMAL_Y` even though the
+/// step's top tread face is completely flat (`face_normal = +Y`). Probing `1.5 cm` inward across
+/// the contacted edge distinguishes real walkable stair/curb treads from steep unwalkable wedges
+/// and thin vertical barriers.
+fn probe_walkable_tread(
+    q: &dyn PhysicsSceneQuery,
+    capsule_center: DVec3,
+    hit: &engine_physics::SweepHit,
+    fallback_horiz_dir: Vec3,
+    ignore: EntityId,
+) -> Option<engine_physics::SweepHit> {
+    if hit.normal.y >= WALKABLE_FLOOR_NORMAL_Y {
+        return Some(*hit);
+    }
+    if hit.normal.y <= 0.08 {
+        return None;
+    }
+    let to_edge = Vec3::new(
+        (hit.point.x - capsule_center.x) as f32,
+        0.0,
+        (hit.point.z - capsule_center.z) as f32,
+    );
+    let dir = to_edge
+        .try_normalize()
+        .or_else(|| fallback_horiz_dir.with_y(0.0).try_normalize())?;
+    let probe_origin = hit.point + DVec3::new(f64::from(dir.x) * 0.015, 0.025, f64::from(dir.z) * 0.015);
+    let tread = q.raycast_down(probe_origin, 0.06, Some(ignore))?;
+    (tread.normal.y >= WALKABLE_FLOOR_NORMAL_Y && (tread.point.y - hit.point.y).abs() <= 0.03)
+        .then_some(tread)
+}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MovementEvents {
     pub jump: u8,
@@ -380,7 +421,7 @@ impl MoverComponent {
         }
         let horiz_or_down = Vec3::new(carry.x as f32, carry.y.min(0.0) as f32, carry.z as f32);
         if horiz_or_down.length_squared() > 1e-10 {
-            let carried = self.sweep_and_slide(horiz_or_down, query, false, false);
+            let (carried, _) = self.sweep_and_slide(horiz_or_down, query, false, false);
             self.state.position += carried.as_dvec3();
         }
         if yaw_delta.abs() > 1e-6 {
@@ -421,14 +462,14 @@ impl MoverComponent {
         let (proposed, graph_motion) = self.propose_move(input, sources, dt, traversing);
         let step_start = (self.state.position, self.state.orientation);
 
-        let delta = self.sweep_and_slide(
+        let (total_delta, relevant_delta) = self.sweep_and_slide(
             proposed.linear_velocity * dt,
             query,
             traversing,
             was_grounded,
         );
-        self.state.position += delta.as_dvec3();
-        self.state.velocity = delta / dt;
+        self.state.position += total_delta.as_dvec3();
+        self.state.velocity = relevant_delta / dt;
         self.resolve_ground_support(query, proposed.linear_velocity.y, dt, was_grounded);
 
         if traversing {
@@ -537,109 +578,225 @@ impl MoverComponent {
         (proposed, graph_motion)
     }
 
-    /// Resolve only inward velocity, with automatic grounded step-up over curbs/stairs up to
-    /// `self.max_step_height`. A second sweep prevents sliding through a corner.
+    /// UE6-modeled (`UWalkingMode` + `UGroundMovementUtils` + `FMovementRecord`) sweep, ramp
+    /// deflection, grounded `TryMoveToStepUp`, and horizontal surface slide.
+    ///
+    /// Returns `(total_delta, relevant_delta)` so discrete step-up / skin-clearance adjustments
+    /// update actor position without injecting artificial vertical velocity spikes.
     fn sweep_and_slide(
         &mut self,
         initial_delta: Vec3,
         query: Option<&dyn PhysicsSceneQuery>,
         traversing: bool,
         was_grounded: bool,
-    ) -> Vec3 {
+    ) -> (Vec3, Vec3) {
         let Some(q) = query else {
-            return initial_delta;
+            return (initial_delta, initial_delta);
         };
         let hh = self.current_half_height();
         let rad = self.capsule_radius;
-        let mut origin = self.state.position + DVec3::Y * f64::from(hh + rad + 0.01);
+        let hover_offset = f64::from(hh + rad + CAPSULE_SWEEP_HOVER_M);
+        let mut origin = self.state.position + DVec3::Y * hover_offset;
         let mut remaining = initial_delta;
-        let mut delta = Vec3::ZERO;
-        let mut stepped = false;
-        for _ in 0..3 {
+        let mut total_delta = Vec3::ZERO;
+        let mut relevant_delta = Vec3::ZERO;
+
+        for _ in 0..4 {
             if remaining.length_squared() < 1e-10 {
                 break;
             }
             let Some(hit) = q.sweep_capsule(origin, hh, rad, remaining, Some(self.entity)) else {
-                delta += remaining;
+                total_delta += remaining;
+                relevant_delta += remaining;
                 break;
             };
-            let safe = remaining * (hit.toi - 0.001 / remaining.length()).clamp(0., 1.);
+            let safe = if hit.toi > 0.0 {
+                remaining * (hit.toi - 0.001 / remaining.length()).clamp(0.0, 1.0)
+            } else {
+                Vec3::ZERO
+            };
 
-            // Grounded auto step-up (UE `StepUp` / Quake stair-slide): when hitting a low
-            // vertical face (curb, stair riser) while grounded, test lifting up to
-            // `max_step_height`, advancing horizontally, and settling onto a walkable top surface.
+            // 1. Walkable ramp deflection (`UGroundMovementUtils::ComputeDeflectedMoveOntoRamp`):
+            // preserve horizontal direction projected onto the walkable ramp plane.
             if was_grounded
                 && !traversing
-                && !stepped
-                && self.max_step_height > 0.01
-                && hit.normal.y.abs() < 0.35
+                && hit.toi > 0.0
+                && hit.normal.y >= WALKABLE_FLOOR_NORMAL_Y
             {
-                let horiz = remaining.with_y(0.0);
-                if horiz.length_squared() > 1e-8 {
+                total_delta += safe;
+                relevant_delta += safe;
+                origin += safe.as_dvec3();
+                let rem = remaining - safe;
+                let rem_h = rem.with_y(0.0);
+                if rem_h.length_squared() > 1e-10 {
+                    let ramp_y = -(hit.normal.x * rem_h.x + hit.normal.z * rem_h.z) / hit.normal.y;
+                    let mut deflected = Vec3::new(rem_h.x, ramp_y, rem_h.z);
+                    if self.max_step_height > 0.01 && deflected.y > self.max_step_height {
+                        deflected *= self.max_step_height / deflected.y;
+                    }
+                    remaining = deflected;
+                    continue;
+                }
+                break;
+            }
+
+            // 2. Grounded auto step-up (`UGroundMovementUtils::TryMoveToStepUp`):
+            // handles both vertical risers and rounded lower-hemisphere contacts on low curbs/stairs
+            // where `0 < hit.normal.y < WALKABLE_FLOOR_NORMAL_Y` (or `hit.toi == 0.0`).
+            let current_feet_y = origin.y - hover_offset;
+            let upper_cyl_top_y = current_feet_y + f64::from(rad + 2.0 * hh);
+            if was_grounded
+                && !traversing
+                && self.max_step_height > 0.01
+                && hit.point.y > current_feet_y + 0.002
+                && hit.point.y <= upper_cyl_top_y
+            {
+                let step_origin = origin + safe.as_dvec3();
+                let rem_after_safe = remaining - safe;
+                let horiz = rem_after_safe.with_y(0.0);
+                if horiz.length_squared() > 1e-10 {
                     let max_step = self.max_step_height;
                     let lift = q
-                        .sweep_capsule(origin, hh, rad, Vec3::Y * max_step, Some(self.entity))
+                        .sweep_capsule(step_origin, hh, rad, Vec3::Y * max_step, Some(self.entity))
                         .map_or(max_step, |up| (max_step * up.toi - 0.002).max(0.0));
-                    if lift > 0.02 {
-                        let lifted_origin = origin + DVec3::Y * f64::from(lift);
-                        let step_fwd = q
-                            .sweep_capsule(lifted_origin, hh, rad, horiz, Some(self.entity))
-                            .map_or(horiz, |fwd| {
-                                horiz * (fwd.toi - 0.001 / horiz.length()).clamp(0., 1.)
-                            });
-                        if step_fwd.length_squared() > safe.with_y(0.0).length_squared() + 1e-6 {
+                    if lift > 0.015 {
+                        let lifted_origin = step_origin + DVec3::Y * f64::from(lift);
+                        let mut step_fwd = match q.sweep_capsule(
+                            lifted_origin,
+                            hh,
+                            rad,
+                            horiz,
+                            Some(self.entity),
+                        ) {
+                            None => horiz,
+                            Some(fwd_hit) => {
+                                let first = if fwd_hit.toi > 0.0 {
+                                    horiz * (fwd_hit.toi - 0.001 / horiz.length()).clamp(0.0, 1.0)
+                                } else {
+                                    Vec3::ZERO
+                                };
+                                // Lifted lateral wall-slide (`GroundMovementUtils.cpp:200`) so diagonal
+                                // stair climbing along a handrail or side wall still advances up the stairs.
+                                let rem_fwd = horiz - first;
+                                let wall_n = fwd_hit.normal.with_y(0.0).normalize_or_zero();
+                                let slide_h = if wall_n.length_squared() > 0.25 {
+                                    let inward = rem_fwd.dot(wall_n);
+                                    if inward < 0.0 {
+                                        rem_fwd - wall_n * inward
+                                    } else {
+                                        Vec3::ZERO
+                                    }
+                                } else {
+                                    Vec3::ZERO
+                                };
+                                if slide_h.length_squared() > 1e-10
+                                    && slide_h.dot(horiz) > 0.0
+                                {
+                                    let mid = lifted_origin + first.as_dvec3();
+                                    let second = q
+                                        .sweep_capsule(mid, hh, rad, slide_h, Some(self.entity))
+                                        .map_or(slide_h, |h2| {
+                                            if h2.toi > 0.0 {
+                                                slide_h
+                                                    * (h2.toi - 0.001 / slide_h.length())
+                                                        .clamp(0.0, 1.0)
+                                            } else {
+                                                Vec3::ZERO
+                                            }
+                                        });
+                                    first + second
+                                } else {
+                                    first
+                                }
+                            }
+                        };
+                        if step_fwd.length_squared() > 1e-8 {
                             let settled_top = lifted_origin + step_fwd.as_dvec3();
-                            let drop_dist = lift + 0.02;
+                            let drop_dist = lift + CAPSULE_SWEEP_HOVER_M + 0.02;
                             if let Some(down) = q.sweep_capsule(
                                 settled_top,
                                 hh,
                                 rad,
                                 -Vec3::Y * drop_dist,
                                 Some(self.entity),
-                            ) && down.normal.y >= 0.65
+                            ) && let Some(tread) =
+                                probe_walkable_tread(q, settled_top, &down, step_fwd, self.entity)
                             {
-                                let rise =
-                                    (lift - drop_dist * down.toi + 0.002).clamp(0.0, max_step);
-                                let step_delta = Vec3::new(step_fwd.x, rise, step_fwd.z);
-                                delta += step_delta;
-                                origin += step_delta.as_dvec3();
-                                remaining = Vec3::new(
-                                    remaining.x - step_fwd.x,
-                                    remaining.y.max(0.0),
-                                    remaining.z - step_fwd.z,
-                                );
-                                stepped = true;
-                                continue;
+                                let tread_step = (tread.point.y - current_feet_y) as f32;
+                                let center_bot_y = (settled_top.y - f64::from(hh))
+                                    - f64::from(drop_dist * down.toi);
+                                let new_feet_y =
+                                    center_bot_y - f64::from(rad + SHAPE_CAST_TARGET_DIST_M);
+                                let rise = (new_feet_y - current_feet_y) as f32;
+                                if tread_step <= max_step + 0.015
+                                    && rise >= -0.01
+                                    && rise <= max_step + 0.01
+                                {
+                                    step_fwd.y = 0.0;
+                                    let step_total =
+                                        safe + Vec3::new(step_fwd.x, rise.max(0.0), step_fwd.z);
+                                    let step_relevant = safe + step_fwd;
+                                    total_delta += step_total;
+                                    relevant_delta += step_relevant;
+                                    origin += step_total.as_dvec3();
+                                    remaining = Vec3::new(
+                                        rem_after_safe.x - step_fwd.x,
+                                        rem_after_safe.y.max(0.0),
+                                        rem_after_safe.z - step_fwd.z,
+                                    );
+                                    continue;
+                                }
                             }
                         }
                     }
                 }
             }
 
-            delta += safe;
+            // 3. Surface slide (`UGroundMovementUtils::TryWalkToSlideAlongSurface`):
+            // never push a grounded walker upward along an unwalkable barrier that rejected StepUp.
+            total_delta += safe;
+            relevant_delta += safe;
             origin += safe.as_dvec3();
             remaining -= safe;
-            let inward = remaining.dot(hit.normal);
+
+            let slide_normal = if was_grounded
+                && !traversing
+                && hit.normal.y > 0.0
+                && hit.normal.y < WALKABLE_FLOOR_NORMAL_Y
+            {
+                hit.normal
+                    .with_y(0.0)
+                    .try_normalize()
+                    .unwrap_or(hit.normal)
+            } else {
+                hit.normal
+            };
+
+            let inward = remaining.dot(slide_normal);
             if inward >= -1e-6 {
-                // Touching or grazing a parallel surface: nudge slightly clear along its normal
-                // and continue sweeping so another obstacle further along `remaining` is never skipped.
-                let nudge = if safe.length_squared() < 1e-12 {
-                    0.002
+                // Resting inside the shape-cast `target_distance` skin (`5 mm`): nudge both
+                // `origin` and `total_delta` clear so subsequent frames never trap at `toi == 0`.
+                let nudge_dist = if safe.length_squared() < 1e-12 {
+                    SHAPE_CAST_TARGET_DIST_M + 0.0005
                 } else {
                     0.001
                 };
-                origin += (hit.normal * nudge).as_dvec3();
+                let nudge = slide_normal * nudge_dist;
+                origin += nudge.as_dvec3();
+                total_delta += nudge;
                 continue;
             }
-            remaining -= hit.normal * inward;
-            if traversing && hit.normal.y < 0.65 {
+            remaining -= slide_normal * inward;
+            if traversing && hit.normal.y < WALKABLE_FLOOR_NORMAL_Y {
                 self.cancel_traversal();
                 break;
             }
         }
-        delta
+        (total_delta, relevant_delta)
     }
 
+    /// UE6-modeled (`UFloorQueryUtils::FindFloor` + `TryMoveToAdjustHeightAboveFloor`) capsule
+    /// floor sweep with adjacent-wall edge rejection and perch radius validation.
     fn resolve_ground_support(
         &mut self,
         query: Option<&dyn PhysicsSceneQuery>,
@@ -655,22 +812,111 @@ impl MoverComponent {
                 .traversal
                 .is_none_or(|path| self.state.mode_time + dt >= path.duration_s);
         if let Some(q) = query {
-            let down = if was_grounded { 0.22 } else { 0.04 };
-            if can_snap && let Some(hit) = q.support(self.state.position, 0.20, down, self.entity) {
-                self.state.position.y = hit.point.y;
-                self.state.grounded = true;
-                self.state.ground_normal = hit.normal;
-                self.state.support = hit.hit_entity;
-                if let Some(kick) = hit.hit_entity.and_then(|e| q.surface_impulse(e))
-                    && kick.y > 0.
+            let down = if was_grounded {
+                self.max_step_height.max(0.22) + 0.02
+            } else {
+                0.04
+            };
+            if can_snap {
+                let hh = self.current_half_height();
+                let rad = self.capsule_radius;
+                let origin =
+                    self.state.position + DVec3::Y * f64::from(hh + rad + CAPSULE_SWEEP_HOVER_M);
+                let sweep_dist = down + CAPSULE_SWEEP_HOVER_M + SHAPE_CAST_TARGET_DIST_M;
+                let perch_rad = (rad * 0.60).clamp(0.08, rad);
+
+                let mut resolved_floor: Option<(f64, Vec3, Option<EntityId>)> = None;
+
+                if let Some(full_hit) =
+                    q.sweep_capsule(origin, hh, rad, -Vec3::Y * sweep_dist, Some(self.entity))
                 {
-                    self.state.velocity.y = 0.;
-                    self.state.velocity += kick;
-                    self.state.support = None;
-                    self.state.grounded = false;
-                    self.enter_mode(ModeId::FALLING);
-                    self.state.jumps = 1;
-                    self.events.jump = 1;
+                    if full_hit.toi == 0.0
+                        && let Some(pop) = q.support(self.state.position, 0.20, 0.02, self.entity)
+                        && pop.point.y > self.state.position.y
+                    {
+                        // Depenetrate upward if a rising floor or spawn embedded the feet slightly.
+                        resolved_floor = Some((pop.point.y, pop.normal, pop.hit_entity));
+                    } else if let Some(tread) =
+                        probe_walkable_tread(q, origin, &full_hit, Vec3::ZERO, self.entity)
+                    {
+                        let center_bot_y = (origin.y - f64::from(hh))
+                            - f64::from(sweep_dist * full_hit.toi);
+                        let floor_y =
+                            center_bot_y - f64::from(rad + SHAPE_CAST_TARGET_DIST_M);
+                        let horiz_dist_sq = ((full_hit.point.x - origin.x).powi(2)
+                            + (full_hit.point.z - origin.z).powi(2))
+                            as f32;
+                        let valid_perch = if horiz_dist_sq <= perch_rad * perch_rad {
+                            true
+                        } else {
+                            // Contact is near the outer capsule rim: accept if an inner perch sweep
+                            // confirms a lower stair tread/road within `max_step_height` (straddling
+                            // a step), otherwise reject so characters cleanly fall off tall cliffs.
+                            let perch_dist =
+                                self.max_step_height.max(0.22) + 0.08 + CAPSULE_SWEEP_HOVER_M;
+                            q.sweep_capsule(
+                                origin,
+                                hh,
+                                perch_rad,
+                                -Vec3::Y * perch_dist,
+                                Some(self.entity),
+                            )
+                            .and_then(|ph| {
+                                probe_walkable_tread(q, origin, &ph, Vec3::ZERO, self.entity)
+                            })
+                            .is_some()
+                        };
+                        if valid_perch {
+                            resolved_floor = Some((
+                                floor_y,
+                                tread.normal,
+                                tread.hit_entity.or(full_hit.hit_entity),
+                            ));
+                        }
+                    } else {
+                        // Full-radius sweep grazed an adjacent vertical wall or unwalkable obstacle:
+                        // retry with a slightly narrower capsule (`SWEEP_EDGE_REJECT_DISTANCE`).
+                        let inner_rad = (rad - FLOOR_EDGE_REJECT_M).max(0.08);
+                        if inner_rad < rad
+                            && let Some(inner_hit) = q.sweep_capsule(
+                                origin,
+                                hh,
+                                inner_rad,
+                                -Vec3::Y * sweep_dist,
+                                Some(self.entity),
+                            )
+                            && let Some(tread) =
+                                probe_walkable_tread(q, origin, &inner_hit, Vec3::ZERO, self.entity)
+                        {
+                            let inner_bot_y = (origin.y - f64::from(hh))
+                                - f64::from(sweep_dist * inner_hit.toi);
+                            let floor_y =
+                                inner_bot_y - f64::from(inner_rad + SHAPE_CAST_TARGET_DIST_M);
+                            resolved_floor = Some((
+                                floor_y,
+                                tread.normal,
+                                tread.hit_entity.or(inner_hit.hit_entity),
+                            ));
+                        }
+                    }
+                }
+
+                if let Some((floor_y, normal, support_entity)) = resolved_floor {
+                    self.state.position.y = floor_y;
+                    self.state.grounded = true;
+                    self.state.ground_normal = normal;
+                    self.state.support = support_entity;
+                    if let Some(kick) = support_entity.and_then(|e| q.surface_impulse(e))
+                        && kick.y > 0.
+                    {
+                        self.state.velocity.y = 0.;
+                        self.state.velocity += kick;
+                        self.state.support = None;
+                        self.state.grounded = false;
+                        self.enter_mode(ModeId::FALLING);
+                        self.state.jumps = 1;
+                        self.events.jump = 1;
+                    }
                 }
             }
         } else if can_snap && self.state.position.y <= 0. {
@@ -1029,6 +1275,232 @@ mod tests {
             mover.state.velocity.length() < 0.05,
             "idle rider must report ~0 own velocity, got {:?}",
             mover.state.velocity
+        );
+    }
+
+    #[test]
+    fn slow_and_diagonal_walkers_climb_and_descend_narrow_tread_staircase_without_sticking() {
+        use engine_physics::{
+            BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsShape, QueryWorld,
+        };
+
+        let mut world = QueryWorld::default();
+        let mut input = PhysicsInputBuffer::default();
+        // Ground floor at y = 0.0
+        input.spawn_bodies.push(PhysicsBodySpawn {
+            entity: EntityId::new(100, 1),
+            position: DVec3::new(0.0, -0.25, 0.0),
+            rotation: Quat::IDENTITY,
+            kind: BodyKind::Static,
+            shape: PhysicsShape::cuboid([25.0, 0.25, 25.0]),
+            mass: 0.0,
+            friction: 0.8,
+            restitution: 0.0,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        });
+        // 8-step narrow-tread staircase: tread depth 0.26 m (< capsule_radius 0.34 m!), riser 0.18 m.
+        let step_count = 8usize;
+        let tread = 0.26f64;
+        let riser = 0.18f64;
+        let start_x = 1.0f64;
+        for s in 0..step_count {
+            let top_y = (s + 1) as f64 * riser;
+            let x0 = start_x + s as f64 * tread;
+            // Extend top landing for 3.0 m so character can turn around and walk back down.
+            let width = if s + 1 == step_count { 3.0 } else { tread };
+            input.spawn_bodies.push(PhysicsBodySpawn {
+                entity: EntityId::new(101 + s as u32, 1),
+                position: DVec3::new(x0 + width * 0.5, top_y * 0.5, 0.0),
+                rotation: Quat::IDENTITY,
+                kind: BodyKind::Static,
+                shape: PhysicsShape::cuboid([(width * 0.5) as f32, (top_y * 0.5) as f32, 8.0]),
+                mass: 0.0,
+                friction: 0.8,
+                restitution: 0.0,
+                linear_velocity: Vec3::ZERO,
+                angular_velocity: Vec3::ZERO,
+            });
+        }
+        // Unclimbable 0.38 m barrier (> max_step_height 0.28 m) at the far end of the top landing
+        let top_y = step_count as f64 * riser;
+        let barrier_x = start_x + (step_count - 1) as f64 * tread + 2.6;
+        input.spawn_bodies.push(PhysicsBodySpawn {
+            entity: EntityId::new(130, 1),
+            position: DVec3::new(barrier_x + 0.25, top_y + 0.19, 0.0),
+            rotation: Quat::IDENTITY,
+            kind: BodyKind::Static,
+            shape: PhysicsShape::cuboid([0.25, 0.19, 8.0]),
+            mass: 0.0,
+            friction: 0.8,
+            restitution: 0.0,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        });
+        world.sync_inputs(&input, 1);
+        let view = world.view();
+
+        // Test both slow pedestrian speed (0.96 m/s, which previously froze in the 5 mm target_distance
+        // band on 0.161 m curbs!) and diagonal 22-degree approach angle.
+        for (speed, z_bias) in [(0.96f32, 0.0f32), (1.17f32, 0.40f32), (3.2f32, -0.25f32)] {
+            let mut mover = MoverComponent::new(EntityId::new(1, 1), DVec3::ZERO, Quat::IDENTITY);
+            mover.capsule_radius = 0.34;
+            mover.capsule_half_height = 0.45;
+            mover.max_step_height = 0.28;
+            mover.set_speeds(speed, speed * 1.4);
+            let dir = Vec3::new(1.0, 0.0, z_bias).normalize();
+            let mut clock = EngineClock::default();
+
+            // Ascend all 8 steps up onto the top landing (`y = 1.44 m`).
+            for frame in 0..420 {
+                mover.simulate_frame(
+                    &MoverInputCmd {
+                        move_intent: dir,
+                        look_dir: dir,
+                        ..Default::default()
+                    },
+                    Some(&view),
+                    clock.advance(FrameInput::BENCHMARK).steps,
+                );
+                assert!(
+                    mover.state.grounded,
+                    "lost grounded while ascending stairs at speed={speed} frame={frame} pos={:?}",
+                    mover.state.position
+                );
+            }
+            assert!(
+                (mover.state.position.y - top_y).abs() < 0.02,
+                "expected top landing y={top_y} at speed={speed}, got pos={:?}",
+                mover.state.position
+            );
+            assert!(
+                mover.state.position.x < barrier_x - 0.25,
+                "must NOT climb the 0.38 m > max_step_height barrier (x={}, barrier_x={barrier_x})",
+                mover.state.position.x
+            );
+
+            // Walk back DOWN all 8 steps to y = 0.0 while remaining grounded on every step.
+            let back_dir = Vec3::new(-1.0, 0.0, -z_bias * 0.5).normalize();
+            for frame in 0..420 {
+                mover.simulate_frame(
+                    &MoverInputCmd {
+                        move_intent: back_dir,
+                        look_dir: back_dir,
+                        ..Default::default()
+                    },
+                    Some(&view),
+                    clock.advance(FrameInput::BENCHMARK).steps,
+                );
+                assert!(
+                    mover.state.grounded,
+                    "lost grounded while descending stairs at speed={speed} frame={frame} pos={:?}",
+                    mover.state.position
+                );
+                if mover.state.position.x < 0.1 {
+                    break;
+                }
+            }
+            assert!(
+                mover.state.position.x < 0.25 && mover.state.position.y.abs() < 0.02,
+                "expected clean descent back to ground floor at speed={speed}, got pos={:?}",
+                mover.state.position
+            );
+        }
+    }
+
+    #[test]
+    fn unwalkable_steep_slope_is_rejected_and_cliff_edge_drops_past_perch() {
+        use engine_physics::{
+            BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsShape, QueryWorld,
+        };
+
+        let mut world = QueryWorld::default();
+        let mut input = PhysicsInputBuffer::default();
+        // Elevated 2.5 m cliff platform ending at x = 2.0 m (spanning x in [-4.0, 2.0])
+        input.spawn_bodies.push(PhysicsBodySpawn {
+            entity: EntityId::new(200, 1),
+            position: DVec3::new(-1.0, 1.25, 0.0),
+            rotation: Quat::IDENTITY,
+            kind: BodyKind::Static,
+            shape: PhysicsShape::cuboid([3.0, 1.25, 4.0]),
+            mass: 0.0,
+            friction: 0.8,
+            restitution: 0.0,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        });
+        // Steep 65-degree unwalkable ramp leaning against x = -2.2 m on top of the platform
+        let slope_angle = 65.0f32.to_radians();
+        input.spawn_bodies.push(PhysicsBodySpawn {
+            entity: EntityId::new(201, 1),
+            position: DVec3::new(-2.8, 2.5 + 0.6, 0.0),
+            rotation: Quat::from_rotation_z(-slope_angle),
+            kind: BodyKind::Static,
+            shape: PhysicsShape::cuboid([2.0, 0.12, 3.0]),
+            mass: 0.0,
+            friction: 0.8,
+            restitution: 0.0,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        });
+        // Lower abyss floor at y = 0.0
+        input.spawn_bodies.push(PhysicsBodySpawn {
+            entity: EntityId::new(202, 1),
+            position: DVec3::new(0.0, -0.25, 0.0),
+            rotation: Quat::IDENTITY,
+            kind: BodyKind::Static,
+            shape: PhysicsShape::cuboid([20.0, 0.25, 20.0]),
+            mass: 0.0,
+            friction: 0.8,
+            restitution: 0.0,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        });
+        world.sync_inputs(&input, 1);
+        let view = world.view();
+
+        let mut mover =
+            MoverComponent::new(EntityId::new(1, 1), DVec3::new(-0.5, 2.5, 0.0), Quat::IDENTITY);
+        mover.capsule_radius = 0.34;
+        mover.capsule_half_height = 0.45;
+        mover.max_step_height = 0.28;
+        mover.set_speeds(2.2, 3.0);
+        let mut clock = EngineClock::default();
+
+        // 1. Walk -X into the 65-degree steep slope: must NOT scale it above platform height + 0.05 m.
+        for _ in 0..120 {
+            mover.simulate_frame(
+                &MoverInputCmd {
+                    move_intent: -Vec3::X,
+                    look_dir: -Vec3::X,
+                    ..Default::default()
+                },
+                Some(&view),
+                clock.advance(FrameInput::BENCHMARK).steps,
+            );
+        }
+        assert!(
+            mover.state.position.y < 2.58,
+            "walker must not climb 65-deg unwalkable slope (pos={:?})",
+            mover.state.position
+        );
+
+        // 2. Walk +X off the 2.5 m cliff edge at x = 2.0 m: must detach past perch radius and land on y = 0.0.
+        for _ in 0..180 {
+            mover.simulate_frame(
+                &MoverInputCmd {
+                    move_intent: Vec3::X,
+                    look_dir: Vec3::X,
+                    ..Default::default()
+                },
+                Some(&view),
+                clock.advance(FrameInput::BENCHMARK).steps,
+            );
+        }
+        assert!(
+            mover.state.position.x > 2.5 && mover.state.position.y.abs() < 0.03 && mover.state.grounded,
+            "walker should drop off the 2.5 m cliff and land on y = 0.0, got pos={:?}",
+            mover.state.position
         );
     }
 }

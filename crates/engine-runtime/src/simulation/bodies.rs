@@ -17,6 +17,7 @@ pub(super) struct BodyRecipe {
     body: PhysicsBodySpawn,
     offset: DVec3,
     relative_rotation: Quat,
+    xz_radius: f32,
     first_submission: bool,
 }
 impl BodyRecipe {
@@ -24,10 +25,13 @@ impl BodyRecipe {
         let row = world.get_row(body.entity)?;
         let offset = body.position - world.world_position(body.entity)?;
         let relative_rotation = row.transform.rot().inverse() * body.rotation;
+        let xz_radius = body.shape.xz_bounding_radius(body.rotation)
+            + Vec3::new(offset.x as f32, 0.0, offset.z as f32).length();
         Some(Self {
             body,
             offset,
             relative_rotation,
+            xz_radius,
             first_submission: true,
         })
     }
@@ -217,7 +221,11 @@ impl BodyBindings {
             let is_static = tags.contains(EntityTags::STATIC_COLLIDER)
                 || !tags.intersects(EntityTags::DYNAMIC_BODY | EntityTags::KINEMATIC);
             let want_active = if is_static {
-                cfg.query_active(pos, origin, &extras, was_active)
+                let row_radius = world.get_row(id).map_or(0.0, |r| r.bounds[3].max(0.0));
+                let extent_xz = world
+                    .component::<BodyRecipe>(id)
+                    .map_or(row_radius, |r| r.xz_radius.max(row_radius));
+                cfg.query_active_with_radius(pos, extent_xz, origin, &extras, was_active)
             } else {
                 cfg.body_active(pos, origin, &extras, was_active)
             };

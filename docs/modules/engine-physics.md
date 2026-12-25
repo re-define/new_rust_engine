@@ -13,7 +13,7 @@
 1. **同步双分区查询世界（`QueryWorld`）**：与后台求解器仅共享不可变 `PhysicsShape(SharedShape)`，将静态几何（独立 `static_origin` 附 `4 km` 宽容重定基阈值）与动态/运动学代理（`origin` 附三维 128 m 量化）分置两棵独立的 Parry `Qbvh<u32>` 树中（移动物体及跨越 128 m 边界均不触发静态世界树重平衡），同时为运动学平台与高速 `Dynamic` 刚体预采样/外推多子步姿态包络并提供 `support_delta_at` 平台刚体位移/偏航增量，供 `WorkerPool` 多线程并发运行 `Mover 2.0` 胶囊体扫掠与平台跟随。
 2. **确定性 Rapier 刚体后端（`RapierBackend`）**：提供 `128 m` 块量化大世界浮动原点（LWC Floating Origin）、7 类几何形状、速度平方滞回按需 CCD、稳态休眠刚体输出过滤、球铰关节角电机与运动学父锚点硬投影，以及通用触发冲量区（Trigger Impulse Zones）。
 3. **零分配循环缓冲物理线程（`PhysicsThread`）**：通过容量为 `1` 的有界通道与游戏主线程流水线并行推进固定步长 `FIXED_DT`，双向循环复用 `PhysicsInputBuffer` 与 `PhysicsOutputBuffer` 的底层堆容量。
-4. **双频距离滞回激活策略（`PhysicsActivationConfig`）**：独立于 World Partition 单元格驻留，分别裁决刚体求解带（默认 `128 m / 144 m`）与静态查询驻留带（默认 `192 m / 224 m`）。
+4. **双频距离滞回激活策略（`PhysicsActivationConfig`）**：独立于 World Partition 单元格驻留，分别裁决刚体求解带（默认 `128 m / 144 m`）与静态查询驻留带（默认 `192 m / 224 m`），并通过 `PhysicsShape::xz_bounding_radius` + `query_active_with_radius` 按碰撞体真实水平足迹半径扩展静态查询驻留边界，防止全域路面/大型街区台基在镜头远离中心点时提前卸载。
 
 ---
 
@@ -22,8 +22,8 @@
 ```text
 crates/engine-physics/src/
 ├── lib.rs                    # 公共符号重导出门面
-├── activation.rs             # PhysicsActivationConfig 刚体(128/144m)与查询(192/224m)双滞回带
-├── geometry.rs               # PhysicsShape(SharedShape), 7 类形状防退化构建, 128m LWC 原点与子步插值
+├── activation.rs             # PhysicsActivationConfig 刚体(128/144m)与带水平足迹半径扩展的查询(192/224m)双滞回带
+├── geometry.rs               # PhysicsShape(SharedShape), xz_bounding_radius, 7 类形状防退化构建, 128m LWC 原点与子步插值
 ├── backend.rs                # PhysicsBackend/PhysicsSceneQuery trait, PhysicsInputBuffer, PhysicsOutputBuffer, StepImpulses
 ├── query.rs                  # QueryWorld 双分区 Qbvh<u32>, QueryView 无锁并发视图, SubstepQuery 与最佳优先扫掠
 ├── rapier_backend.rs         # RapierBackend LWC 重定基, 按需 CCD, 多子步运动学推进与休眠边沿输出过滤

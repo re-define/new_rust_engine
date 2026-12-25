@@ -426,9 +426,11 @@ impl TrafficBoard {
                     steer.x += nx * weight;
                     steer.y += nz * weight;
                     let rel_dot = heading.x * other.vx + heading.y * other.vz;
-                    if rel_dot < -0.25 && d < 1.8 {
-                        // Right-hand passing bias (`right = (-heading.y, heading.x)` in XZ).
-                        let side = (1.8 - d) * 0.42;
+                    let ahead_ped = (-rx) * heading.x + (-rz) * heading.y;
+                    if d < 1.8 && (rel_dot < -0.25 || (ahead_ped > 0.0 && rel_dot < 0.15)) {
+                        // Right-hand passing bias (`right = (-heading.y, heading.x)` in XZ) around
+                        // both oncoming and stationary curb-waiting pedestrians ahead.
+                        let side = (1.8 - d) * 0.48;
                         steer.x += -heading.y * side;
                         steer.y += heading.x * side;
                     }
