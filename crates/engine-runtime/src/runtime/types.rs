@@ -67,29 +67,48 @@ pub struct AgentView<'a> {
     pub uaf: &'a UafInstance,
 }
 
-/// An opt-in, in-process checkpoint for resimulating a character against a
-/// supplied input/query stream. Does not roll back the physics scene or AI.
+/// Atomic opt-in rollback checkpoint uniting a character's `MoverComponent` (including
+/// `SimBlackboard`, `TrajectoryHistory`, `MovementModifier`s, `LayeredMove`s, and pending effects)
+/// with its `UafInstance` (graph node state, pose history, and dual fixed-step endpoints).
+/// Validates compatibility before mutating either component so rollback is strictly all-or-nothing.
 #[derive(Clone)]
-pub struct AgentCheckpoint {
+pub struct MoverUafCheckpoint {
     mover: engine_mover::MoverCheckpoint,
     animation: UafInstance,
+    step_id: Option<u64>,
 }
+
+/// Backwards-compatible alias for [`MoverUafCheckpoint`].
+pub type AgentCheckpoint = MoverUafCheckpoint;
+
 impl AgentView<'_> {
-    pub fn checkpoint(&self) -> AgentCheckpoint {
-        AgentCheckpoint {
+    pub fn checkpoint(&self) -> MoverUafCheckpoint {
+        MoverUafCheckpoint {
+            step_id: self.mover.last_step_id(),
             mover: self.mover.checkpoint(),
             animation: self.uaf.clone(),
         }
     }
 }
-impl AgentCheckpoint {
+impl MoverUafCheckpoint {
+    #[inline]
+    pub fn step_id(&self) -> Option<u64> {
+        self.step_id
+    }
+
+    #[inline]
+    pub fn can_restore(&self, mover: &MoverComponent, animation: &UafInstance) -> bool {
+        mover.entity == animation.entity
+            && mover.entity == self.animation.entity
+            && animation.can_restore(&self.animation)
+    }
+
     pub fn restore(&self, mover: &mut MoverComponent, animation: &mut UafInstance) -> bool {
-        if mover.entity != animation.entity
-            || !animation.can_restore(&self.animation)
-            || !mover.restore(&self.mover)
-        {
+        if !self.can_restore(mover, animation) {
             return false;
         }
+        let restored = mover.restore(&self.mover);
+        debug_assert!(restored);
         animation.clone_from(&self.animation);
         true
     }
@@ -217,6 +236,7 @@ pub(super) struct MovementResult {
     pub(super) motion: AgentMotion,
     pub(super) ground_offset: f32,
     pub(super) fixed_targets: Option<std::ops::Range<usize>>,
+    pub(super) reactions: Vec<(EntityId, Vec3)>,
 }
 
 pub struct NpcMoverSystem;

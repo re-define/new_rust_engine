@@ -35,9 +35,9 @@
    - `SubstepQuery::new(&view, substep_idx)` 将当前固定步序号透明注入 `QueryFilter`，自动在预采样的多子步运动学平台轨迹与高速 `Dynamic` 刚体速度外推包络上求交，并通过 `support_delta(entity, world_point)` / `support_delta_at(entity, world_point, substep)` 返回支撑面单步刚体位移与偏航角增量，驱动 `MoverComponent::apply_support_carry` 实现移动/旋转平台零滑移基底跟随。
 2. **只读几何翻越选择契约（`engine_core::motion::TraversalMotion`）**：
    - `Mover` 独立完成四阶段障碍几何探测产出 `TraversalProbe`，调用 `motion.choose(&probe, &mut |path| mover.admissible(path))`；UAF 仅负责按姿态代价排序候选变体并采样扭曲根轨迹，**碰撞准入裁决权 100% 归 `Mover`**。
-3. **固定步根运动双阶段握手契约（`MotionProgram` & `engine_mover::StepGraph`）**：
-   - 简单覆盖动作走无状态 `MotionProgram`（游标由 `MoverCheckpoint` 完整托管支持回滚）；
-   - 完整有状态 UAF 求值图走 `StepGraph`：扫掠前 `propose(GraphStep) -> Option<GraphMove>` 提议根运动，扫掠与地面吸附裁决后**每个固定子步精确调用一次** `resolve(ResolvedStep)` 回传真实碰撞接受位移 `accepted` 与单步着地事件，驱动 UAF 推进固定步姿态与 `PoseHistory`。
+3. **固定步根运动双阶段握手、空间变换与成对原子回滚契约（`MotionProgram`、`engine_mover::StepGraph` & `MoverUafCheckpoint`）**：
+   - 简单覆盖动作走无状态 `MotionProgram`（游标与 `SimBlackboard` / `TrajectoryHistory` / `MovementModifier` 由 `MoverCheckpoint` 完整托管支持回滚）；
+   - 完整有状态 UAF 求值图走 `StepGraph`：扫掠前 `propose(GraphStep) -> Option<GraphMove>` 在首个子片提议根运动并经全 3D `mesh_root_rot` 共轭（$R_{\text{world}} R_{\text{mount}} R_{\text{world}}^{-1}\Delta$）转换至 Mover 世界空间，扫掠与地面吸附（及步内 `RemainingMs` 退还）裁决后**每个固定子步精确调用一次** `resolve(ResolvedStep)` 逆变换回传真实碰撞接受位移 `accepted`、单步着地事件与含过去+未来及启停/急转分析的 `TrajectoryPrediction`，驱动 UAF 推进固定步双端点姿态（展示端通过 `UafInstance::interpolated_simulation_pose` 按 `display_alpha()` 最短弧 `nlerp`）与 `PoseHistory`；双向动力交互通过 `MoverComponent::drain_reactions()` 汇入 `PhysicsInputBuffer::impulses`，跨模块预测回滚统一使用原子校验的 `MoverUafCheckpoint`。
 
 ---
 

@@ -96,6 +96,7 @@ fn pose_search_pca_kd_tree_and_vp_tree_match_brute_force_exactly() {
                 },
             ],
             desired_speed: speed,
+            ..Default::default()
         };
         let mut q = PoseQuery::new(&inst, &traj);
         q.continuing_bias = 0.2;

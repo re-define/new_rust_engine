@@ -80,6 +80,7 @@ fn controller_batch_preserves_actor_order_and_honors_serial_behaviors() {
                 motion: AgentMotion::default(),
                 ground_offset: 0.,
                 fixed_targets: None,
+                reactions: Vec::new(),
             })
             .collect();
         let mut jobs: Vec<_> = actors

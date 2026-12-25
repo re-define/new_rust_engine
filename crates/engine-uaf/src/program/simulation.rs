@@ -105,6 +105,41 @@ impl UafInstance {
             self.cadence = Default::default();
         }
     }
+
+    /// Interpolate the dual fixed-step pose endpoints (`prev_pose` -> `current_pose`) by the
+    /// current simulation frame's `display_alpha()` (`[0, 1]`) in joint space using shortest-arc
+    /// unit `nlerp`. Returns `true` when simulation mode is active and `out` was populated.
+    pub fn interpolated_simulation_pose(&self, out: &mut CompactPose) -> bool {
+        let Some(sim) = self.simulation.as_deref() else {
+            return false;
+        };
+        let alpha = sim.display_alpha();
+        if alpha >= 1.0 || self.prev_pose.rotations.len() != self.current_pose.rotations.len() {
+            out.copy_from(&self.current_pose);
+            return true;
+        }
+        out.hip = self.prev_pose.hip.lerp(self.current_pose.hip, alpha);
+        out.values.clone_from(&self.current_pose.values);
+        out.values
+            .interpolate(&self.prev_pose.values, |_| alpha, false);
+        out.rotations.clear();
+        out.rotations.extend(
+            self.prev_pose
+                .rotations
+                .iter()
+                .zip(&self.current_pose.rotations)
+                .map(|(&a, &b)| {
+                    let target = if a.dot(b) < 0.0 { -b } else { b };
+                    let q = a.lerp(target, alpha);
+                    if q.length_squared() > 1e-12 {
+                        q.normalize()
+                    } else {
+                        a.normalize()
+                    }
+                }),
+        );
+        true
+    }
     /// Once per display frame, even when no simulation steps were scheduled.
     /// A discontinuity discards interpolation and contact history, not node state.
     pub fn begin_simulation_frame(&mut self, alpha: f32, reset: bool) {

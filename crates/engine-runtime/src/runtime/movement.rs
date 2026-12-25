@@ -105,6 +105,8 @@ impl<'a> ControllerJob<'a> {
                     .map(|s| s as &mut dyn engine_mover::StepGraph),
             },
         );
+        job.reactions.clear();
+        job.reactions.extend(mover.drain_reactions());
         let pos = mover.state.position;
         job.ground_offset = mover
             .state
@@ -256,6 +258,7 @@ impl EngineRuntime {
                     motion: AgentMotion::default(),
                     ground_offset: 0.,
                     fixed_targets,
+                    reactions: Vec::new(),
                 });
             }
         }
@@ -355,6 +358,7 @@ impl EngineRuntime {
             impact_end,
             ground_offset,
             fixed_targets,
+            reactions,
         } in anim.movement.drain(..)
         {
             let id = roster.0[npc_idx];
@@ -533,6 +537,7 @@ impl EngineRuntime {
                 }
                 if systems.physics {
                     phys_in.pose_targets.push((id, pos + body_offset, rot));
+                    phys_in.impulses.extend(reactions);
                 }
             }
         }

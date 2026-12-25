@@ -3,7 +3,7 @@
 use super::*;
 use engine_core::motion::{MotionCommand, MotionProgram, MotionSample, MotionStep, Playback};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct StepReport {
     pub step_id: u64,
     pub sample: Option<MotionSample>,
@@ -16,6 +16,58 @@ pub struct StepReport {
     /// After sweep, slide, support correction and facing.
     pub accepted: RootMotionDelta,
     pub support: Option<EntityId>,
+}
+
+/// Zero-heap inline storage for steady-state `<= 1` fixed-step frames (`>= 60 FPS`), reusing a
+/// persistent overflow buffer (zero per-frame allocation after warmup) when frames span `>= 2`
+/// fixed substeps (`< 60 FPS`).
+#[derive(Clone, Default)]
+pub(super) struct ReportStorage {
+    first: StepReport,
+    len: u8,
+    overflow: Vec<StepReport>,
+}
+
+impl ReportStorage {
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+        self.overflow.clear();
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, report: StepReport) {
+        match self.len {
+            0 => {
+                self.first = report;
+                self.len = 1;
+            }
+            1 => {
+                self.overflow.clear();
+                self.overflow.push(self.first);
+                self.overflow.push(report);
+                self.len = 2;
+            }
+            _ => {
+                self.overflow.push(report);
+                self.len = self.len.saturating_add(1);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[StepReport] {
+        match self.len {
+            0 => &[],
+            1 => std::slice::from_ref(&self.first),
+            _ => self.overflow.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn last(&self) -> Option<&StepReport> {
+        self.as_slice().last()
+    }
 }
 #[derive(Clone, Default)]
 pub(super) struct Player {
@@ -121,7 +173,7 @@ impl MoverComponent {
 
     /// Substep records for this frame, with no duplicates for overlapping plans.
     pub fn steps(&self) -> &[StepReport] {
-        &self.frame.reports
+        self.frame.reports.as_slice()
     }
     pub fn motion_sample(&self) -> Option<MotionSample> {
         self.frame.player.current

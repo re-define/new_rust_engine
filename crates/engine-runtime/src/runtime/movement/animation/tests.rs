@@ -132,6 +132,7 @@ impl<'a> Run<'a> {
             motion: Default::default(),
             ground_offset: 0.,
             fixed_targets: None,
+            reactions: Vec::new(),
         };
         let stack = TraitStack::default();
         let mut fixed = FixedJob {
@@ -279,4 +280,91 @@ fn checkpoint_mid_interruption_replays_node_state_contacts_and_events_after_paus
     assert!(expected.iter().any(|row| !row.3.is_empty()));
     assert!(at.restore(&mut run.mover, &mut run.actor));
     assert_eq!(expected, replay(&mut run));
+}
+
+#[test]
+fn mesh_root_rot_transforms_step_graph_root_motion_dual_pose_and_atomic_checkpoint() {
+    let bank = bank();
+    let id = EntityId::new(7, 1);
+    let mut actor = UafInstance::new(id, bank.bone_names.len(), 0., false);
+    actor.enable_simulation(GraphDrive::RootMotion {
+        mix: MotionMix::Override,
+        drive_facing: true,
+    });
+    let mut mover = MoverComponent::new(id, DVec3::ZERO, Quat::IDENTITY);
+    let pool = WorkerPool::new("mount-test", 1);
+    let world = arena();
+    let mut script = Script::default();
+    let mut clock = EngineClock::default();
+
+    // Mount skeleton rotated +90 deg around Y: authored +Z root motion maps to +X capsule motion.
+    let mount = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+    let stack = TraitStack::default();
+    for _ in 0..10 {
+        let time = clock.advance(FrameInput::BENCHMARK);
+        let mut output = MovementResult {
+            npc_idx: 0,
+            skeleton: AssetId::INVALID,
+            prediction: Default::default(),
+            impact_now: 0.,
+            impact_end: None,
+            active: true,
+            systems: engine_world::SystemActivity::ALL,
+            pose_reset: false,
+            reset: false,
+            motion: Default::default(),
+            ground_offset: 0.,
+            fixed_targets: None,
+            reactions: Vec::new(),
+        };
+        let mut fixed = FixedJob {
+            actor: &mut actor,
+            rig: None,
+            stack: &stack,
+            mount,
+            targets: &[],
+        };
+        let job = ControllerJob {
+            mover: &mut mover,
+            behavior: &mut script,
+            output: &mut output,
+            motion_bank: Some(&bank),
+            fixed: Some(&mut fixed),
+        };
+        let mut jobs = [job];
+        NpcMoverSystem::run(&pool, &mut jobs, world.view(), time, None);
+    }
+    assert!(
+        mover.state.position.x > 0.2 && mover.state.position.z.abs() < 0.05,
+        "90-deg mesh_root_rot should steer authored +Z root motion along +X, got {:?}",
+        mover.state.position
+    );
+
+    // Dual-pose alpha interpolation blends smoothly between prev_pose and current_pose.
+    actor.prev_pose.rotations[1] = Quat::IDENTITY;
+    actor.current_pose.rotations[1] = Quat::from_rotation_x(0.8);
+    let mid_time = clock.advance(FrameInput::interactive(1.0 / 120.0, 1.0));
+    actor.begin_simulation_frame(mid_time.steps.alpha, false);
+    let mut interp = engine_uaf::CompactPose::identity(bank.bone_names.len());
+    assert!(actor.interpolated_simulation_pose(&mut interp));
+    assert!((interp.rotations[1].length() - 1.0).abs() < 1e-5);
+    let expected_rot = actor.prev_pose.rotations[1].slerp(
+        actor.current_pose.rotations[1],
+        actor.simulation().unwrap().display_alpha(),
+    );
+    assert!(interp.rotations[1].dot(expected_rot).abs() > 0.999);
+
+    // Atomic MoverUafCheckpoint rejects mismatched entity without mutating either side.
+    let cp = AgentView {
+        entity: mover.entity,
+        mover: &mover,
+        uaf: &actor,
+    }
+    .checkpoint();
+    assert!(cp.step_id().is_some_and(|s| s > 0));
+    let mut wrong_mover = MoverComponent::new(EntityId::new(99, 1), DVec3::new(9., 0., 0.), Quat::IDENTITY);
+    let mut wrong_actor = UafInstance::new(EntityId::new(99, 1), bank.bone_names.len(), 0., false);
+    assert!(!cp.can_restore(&wrong_mover, &wrong_actor));
+    assert!(!cp.restore(&mut wrong_mover, &mut wrong_actor));
+    assert_eq!(wrong_mover.state.position, DVec3::new(9., 0., 0.));
 }

@@ -14,8 +14,8 @@ use types::{
 };
 pub use types::{
     AgentBehavior, AgentCheckpoint, AgentController, AgentMotion, AgentUpdate, AgentView,
-    AnimationEvents, EngineConfig, FrameOutcome, FrameTimings, NpcAgent, NpcMoverSystem,
-    PreparedSurface,
+    AnimationEvents, EngineConfig, FrameOutcome, FrameTimings, MoverUafCheckpoint, NpcAgent,
+    NpcMoverSystem, PreparedSurface,
 };
 
 use crate::render_thread::{RenderThread, RenderThreadMetrics};

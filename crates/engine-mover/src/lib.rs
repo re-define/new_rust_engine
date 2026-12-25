@@ -1,27 +1,38 @@
-//! Mover 2.0 character & entity locomotion framework (inspired by Unreal Engine Mover 2.0):
-//! - Pure-data `MoverSyncState` (rollback & prediction friendly)
-//! - Mutually exclusive `MovementMode` trait (`WalkingMode`, `FallingMode`, `SlidingMode`, `TraversalMode`)
-//! - Stackable, time-bounded `LayeredMove` trait (`DashMove`)
-//! - Deterministic Sweep & Slide collision adjudication against `PhysicsSceneQuery`
-//! - Future `TrajectoryPrediction` output consumed by UAF `MotionMatchingTrait`.
+//! Mover 2.0 character & entity locomotion framework (modeled on UE6 Mover / ChaosMover / MoverAnimNext):
+//! - Pure-data `MoverSyncState` + rollback-safe `SimBlackboard` & `2.0 s` `TrajectoryHistory`
+//! - Mutually exclusive `MovementMode` + decoupled `MovementTransition` with `RemainingMs` time refunding
+//! - Stackable `LayeredMove`, atomic `InstantMovementEffect`, & tag-cancellable `MovementModifier` (`StanceModifier`)
+//! - Optional `ChaosMover`-inspired `GroundReactionConfig` physical reaction impulses on dynamic bodies
+//! - Deterministic Sweep & Slide + moving-platform velocity inheritance (`BasedMovementUtils`)
+//! - Mode-simulated past+future `TrajectoryPrediction` & `TrajectoryAnalysis` for UAF Motion Matching.
 
 pub mod activation;
 pub mod layered;
 pub mod modes;
+pub mod modifiers;
 pub mod mover;
+pub mod trajectory;
+pub mod transitions;
 mod traversal;
 
 pub use activation::MoverActivationConfig;
 pub use engine_core::motion::{
-    MotionAction, MotionCommand, MotionProgram, MotionSample, Playback, TraversalKind,
-    TraversalMotion, TraversalPath, TraversalProbe,
+    MotionAction, MotionCommand, MotionProgram, MotionSample, Playback, TrajectoryAnalysis,
+    TraversalKind, TraversalMotion, TraversalPath, TraversalProbe,
 };
 pub use layered::{DashMove, LayerFlags, LayeredMove, MixMode};
 pub use modes::{
     FallingMode, ModeId, MoveContext, MovementMode, SlidingMode, TraversalMode, WalkingMode,
 };
-pub use mover::{
-    GraphMove, GraphStep, MotionSources, MovementEvents, MoverCheckpoint, MoverComponent,
-    MoverInputCmd, MoverSyncState, ProposedMove, ResolvedStep, RootMotionDelta, StepGraph,
-    StepReport, TrajectoryPoint, TrajectoryPrediction,
+pub use modifiers::{
+    FloorCheckResult, InstantMovementEffect, JumpImpulseEffect, KnockbackImpulseEffect,
+    ModifierHandle, MovementModifier, RelativeBaseAnchor, SimBlackboard, SnapshotInstantEffect,
+    SnapshotModifier, StanceModifier, TeleportEffect,
 };
+pub use mover::{
+    GraphMove, GraphStep, GroundReactionConfig, MotionSources, MovementEvents, MoverCheckpoint,
+    MoverComponent, MoverInputCmd, MoverSyncState, ProposedMove, ResolvedStep, RootMotionDelta,
+    StepGraph, StepReport, TrajectoryPoint, TrajectoryPrediction,
+};
+pub use trajectory::{TRAJECTORY_HISTORY_CAPACITY, TrajectoryHistory, TrajectorySample};
+pub use transitions::{MAX_SUBSTEP_REFUNDS, MovementTransition, TransitionEvalResult};

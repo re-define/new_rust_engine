@@ -18,13 +18,14 @@ impl MoverComponent {
     }
 
     pub fn current_half_height(&self) -> f32 {
-        if self.sliding() {
-            self.sliding
-                .capsule_half_height
-                .min(self.capsule_half_height)
-        } else {
-            self.capsule_half_height
+        let mut hh = self.capsule_half_height;
+        if let Some(override_hh) = self.blackboard.capsule_half_height_override {
+            hh = hh.min(override_hh);
         }
+        if self.sliding() {
+            hh = hh.min(self.sliding.capsule_half_height);
+        }
+        hh
     }
 
     pub fn slide_phase(&self) -> Option<f32> {

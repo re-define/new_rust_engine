@@ -16,18 +16,40 @@ pub struct RootMotionDelta {
     pub yaw_delta: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TrajectoryPoint {
     pub time_offset_s: f32,
     pub local_offset: Vec3,
     pub facing_dir: Vec3,
 }
 
-/// Future trajectory in character-local space for motion matching.
-#[derive(Clone, Copy, Debug, Default)]
+/// High-level locomotion trajectory classification derived from past history and
+/// mode-simulated future rollout (mirrors UE6 `MoverAnimNext` trajectory analysis).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TrajectoryAnalysis {
+    /// True when the actor is decelerating toward rest within the prediction horizon.
+    pub is_stopping: bool,
+    /// True when desired horizontal travel opposes current velocity (`|angle| > 110 deg`).
+    pub is_pivoting: bool,
+    /// Signed horizontal angle (radians, `[-pi, pi]`) from current velocity to desired velocity.
+    pub pivot_angle_rad: f32,
+    /// Estimated time until planar speed drops below `0.1 m/s` (`0.0` when not stopping).
+    pub time_to_stop_s: f32,
+    /// Character-local predicted stopping position offset when `is_stopping` is true.
+    pub projected_stop_offset: Vec3,
+    /// True if future look-ahead deflected around a static/kinematic obstacle wall.
+    pub wall_deflected: bool,
+}
+
+/// Past & future trajectory in character-local space for UE6 Motion Matching and Warping.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TrajectoryPrediction {
+    /// Future character-local samples at `[+0.2 s, +0.4 s, +0.6 s]`.
     pub points: [TrajectoryPoint; 3],
+    /// Past character-local samples at `[-0.6 s, -0.4 s, -0.2 s]` from `TrajectoryHistory`.
+    pub past_points: [TrajectoryPoint; 3],
     pub desired_speed: f32,
+    pub analysis: TrajectoryAnalysis,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

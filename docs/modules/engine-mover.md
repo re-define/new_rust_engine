@@ -10,10 +10,10 @@
 
 `engine-mover` 对标 Unreal Engine Mover 2.0 数据驱动运动架构，承担四项核心职责：
 
-1. **纯值权威同步状态与开放式运动模式状态机（`MoverSyncState` & `MovementMode`）**：以纯数据 `MoverSyncState` 承载角色脚底大世界坐标、朝向、速度、接地法线与支撑实体，内置 `WalkingMode`、`FallingMode`、`SlidingMode`、`TraversalMode`，并支持通过 `ModeId(u32)`（自定义 `>= 1024`）注册任意扩展运动模式。
-2. **可回滚分层运动合成（`LayeredMove`）**：支持带持续时长与语义标志位（`LayerFlags`）的瞬态叠加层（如冲刺 `DashMove`），按 `MixMode::{Additive, Override, Blend(w)}` 与基础模式合成提议速度 `ProposedMove`。
-3. **确定性子步扫掠滑移、移动平台基底跟随、胶囊体地面支撑与四阶段几何翻越（`apply_support_carry` / `sweep_and_slide` / `resolve_ground_support` & `traversal`）**：基于无锁只读 `PhysicsSceneQuery`（及子步插值视图 `SubstepQuery`）在接地非翻越步首调用 `apply_support_carry` 继承移动/旋转平台的刚体位移（带顶棚防穿透垂直抬升 + 水平扫掠）与偏航增量（不污染角色自主速度 `velocity`）；随后对标 UE6 `UGroundMovementUtils` + `UFloorQueryUtils` + `FMovementRecord` 执行 4 次迭代胶囊体扫掠（分离 `total_delta` 与 `relevant_delta`）、斜坡切面偏转、兼容胶囊下半球边缘接触与扶手侧滑的接地自动跨阶（`TryMoveToStepUp` + 踏面法线探针 `probe_walkable_tread`）、带立面缩径防刮蹭与悬崖栖息半径（Perch Radius）判定的胶囊体向下地面支撑扫掠、滑铲缩高净空球检测、四阶段 Vault/Mantle 几何探测与全路径逐帧胶囊体无碰撞预演。
-4. **轨迹预测与双模根运动桥接**：输出角色局部空间未来 `[0.2s, 0.4s, 0.6s]` 轨迹预测 `TrajectoryPrediction` 供 Motion Matching 消费，并同时支持无状态 `MotionProgram`（`mover_actions`）与有状态固定步 `StepGraph` 双阶段根运动握手及本地回滚快照 `MoverCheckpoint`。
+1. **纯值权威同步状态、开放式运动模式状态机、可插拔转换与子步时间退还（`MoverSyncState` / `MovementMode` / `MovementTransition` / `RemainingMs`）**：以纯数据 `MoverSyncState` 承载角色脚底大世界坐标、朝向、速度、接地法线与支撑实体，内置 `WalkingMode`、`FallingMode`、`SlidingMode`、`TraversalMode` 并支持开放 `ModeId(u32)`（`>= 1024`）；提供全局与按模式可插拔 `MovementTransition` 管线与 `RemainingMs` 步内时间退还循环（每固定步最多 `MAX_SUBSTEP_REFUNDS = 3` 次模式交接，严格守恒单步总时长 `FIXED_DT` 且每固定步至多触发一次 `StepGraph` 握手）。
+2. **即时效应、持久化修改器、回滚安全黑板与可回滚分层运动（`InstantMovementEffect` / `MovementModifier` / `SimBlackboard` / `LayeredMove`）**：提供步前原子执行的 `InstantMovementEffect`（内置 `JumpImpulseEffect`、`KnockbackImpulseEffect`、`TeleportEffect`）、支持基于 `GameplayTagRegistry` 精确/层级取消的持久或定时 `MovementModifier`（内置统一姿态缩高与速度缩放的 `StanceModifier`）、可随 `MoverCheckpoint` 原子回滚的 `SimBlackboard`（缓存 `FloorCheckResult`、`RelativeBaseAnchor`、`active_tags`、`speed_scale`、`capsule_half_height_override` 与确定性哈希标量表），以及按 `MixMode::{Additive, Override, Blend(w)}` 叠加的 `LayeredMove`（`DashMove`）。
+3. **确定性子步扫掠滑移、移动平台离地动量继承、动态刚体反作用力与四阶段几何翻越（`apply_support_carry` / `sweep_and_slide` / `resolve_ground_support` / `GroundReactionConfig` & `traversal`）**：基于无锁只读 `PhysicsSceneQuery`（及 `SubstepQuery`）在接地步首调用 `apply_support_carry` 继承移动/旋转平台的刚体位移与偏航增量并记录 `RelativeBaseAnchor`，起跳或走出平台边缘时按 `inherit_moving_base_velocity` 自动继承切向线速度与向上抬升速度（对标 UE6 `BasedMovementUtils`）；随后对标 UE6 `UGroundMovementUtils` + `UFloorQueryUtils` + `FMovementRecord` 执行 4 次迭代胶囊体扫掠（分离 `total_delta` 与 `relevant_delta`）、斜坡切面偏转、接地自动跨阶与踏面法线探针、立面缩径防刮蹭与悬崖栖息半径判定、滑铲与 `StanceModifier` 净空球检测、四阶段 Vault/Mantle 探测与全路径胶囊体预演，并支持可选 `GroundReactionConfig`（对标 UE6 `ChaosMover`）向所站立或顶推的 `BodyKind::Dynamic` 刚体发射受 `radial_force_limit` 限幅的双向重力/水平反作用冲量。
+4. **2.0 秒回滚安全轨迹历史、模式推演未来预测与双模根运动桥接**：维护 120 帧（`2.0 s`）回滚安全 `TrajectoryHistory` 环形缓冲，利用当前活跃 `MovementMode::generate_move` 执行 36 步（`0.6 s`）前向推演与可选贴墙偏转预判（`predict_wall_deflection`），输出包含过去 `[-0.6, -0.4, -0.2] s`、未来 `[+0.2, +0.4, +0.6] s` 与 `TrajectoryAnalysis`（`is_stopping` / `is_pivoting > 110°` / `projected_stop_offset` / `wall_deflected`）的完整 `TrajectoryPrediction`，同时支持无状态 `MotionProgram`（`mover_actions`）、有状态固定步 `StepGraph` 与零堆稳态 `ReportStorage`。
 
 ---
 
@@ -24,10 +24,13 @@ crates/engine-mover/src/
 ├── lib.rs              # 公共类型与 engine_core::motion::* 重导出
 ├── activation.rs       # MoverActivationConfig (默认 128 m / 144 m XZ 滞回激活带)
 ├── modes.rs            # ModeId(u32), MoveContext, MovementMode trait 及 Walking/Falling/Traversal/Sliding 实现
+├── transitions.rs      # MAX_SUBSTEP_REFUNDS(3), TransitionEvalResult, 可插拔 MovementTransition trait
+├── modifiers.rs        # FloorCheckResult, RelativeBaseAnchor, SimBlackboard, InstantMovementEffect, MovementModifier 与 StanceModifier
+├── trajectory.rs       # 2.0 s TrajectoryHistory 环形缓冲, 36 步模式推演 predict_with_query, 贴墙预判与 TrajectoryAnalysis
 ├── layered.rs          # SnapshotLayer, LayerFlags, LayeredMove trait 与内置 DashMove
-├── traversal.rs        # can_stand 滑铲起身净空球检测, probe_traversal 四阶段探测, admissible 预演与差分根步进
-└── mover.rs            # MoverSyncState, MoverInputCmd, MovementFrame, MoverComponent 主状态机与轨迹预测
-    ├── playback.rs     # 固定步动作播放器 Player, StepReport, display_motion 插值与回滚快照 MoverCheckpoint
+├── traversal.rs        # can_stand 滑铲/Stance 起身净空球检测, probe_traversal 四阶段探测, admissible 预演与差分根步进
+└── mover.rs            # MoverSyncState, MoverInputCmd, GroundReactionConfig, MovementFrame, MoverComponent 主状态机
+    ├── playback.rs     # 稳态零堆内联 ReportStorage, 动作播放器 Player, StepReport, display_motion 插值与 MoverCheckpoint
     └── simulation.rs   # MotionSources, GraphStep, ResolvedStep, GraphMove 与固定步动画图握手契约 StepGraph
 ```
 
@@ -40,8 +43,11 @@ crates/engine-mover/src/
   - `orientation: Quat`, `velocity: Vec3`, `active_mode: ModeId`, `grounded: bool`, `ground_normal: Vec3`, `support: Option<EntityId>`, `mode_time: f32`, `jumps: u8`, `traversal: Option<TraversalPath>`, `dashing: bool`。
 - **`MoverComponent` 与 `MovementFrame`**：
   - 默认站立胶囊体 `capsule_half_height = 0.55 m`、`capsule_radius = 0.30 m`（总高 `1.70 m`；滑铲时半高缩至 `0.20 m`），`max_step_height = 0.28 m`，`max_jumps = 2`，`jump_speed = 5.6 m/s`。
-  - `MovementFrame` 维护跨 0 步高刷渲染帧的 3 位按键上升沿锁存器 `pending_buttons`（`jump | vault | slide`，确保高帧率下按键边沿绝不漏触发或重触发）、未消费外部根位移 `pending_root`、单步审计日志 `reports: Vec<StepReport>`、动作游标 `Player` 以及供渲染插值 `display_pose(alpha)` 使用的上一子步姿态 `previous`。
-- **`MoverCheckpoint`**：深拷贝 `MoverComponent` 的全部同步状态、活跃 `LayeredMove` 快照与 `Player` 动画游标（零物理句柄持有），支持 `checkpoint()` / `restore()` 本地预测回滚重演。
+  - `MovementFrame` 维护跨 0 步高刷渲染帧的 3 位按键上升沿锁存器 `pending_buttons`（`jump | vault | slide`，确保高帧率下按键边沿绝不漏触发或重触发）、未消费外部根位移 `pending_root`、稳态 `>= 60 FPS` 零堆内联存储 + 溢出复用的 `ReportStorage`、动作游标 `Player` 以及供渲染插值 `display_pose(alpha)` 使用的上一子步姿态 `previous`。
+- **`SimBlackboard`、`GroundReactionConfig` 与 `MoverCheckpoint`**：
+  - `SimBlackboard` 集中存储当前地面探测 `FloorCheckResult`、移动平台锚点 `RelativeBaseAnchor`、聚合标签 `active_tags: GameplayTagContainer`、`speed_scale`、`capsule_half_height_override` 与确定性哈希标量表；
+  - `GroundReactionConfig`（默认关闭，`character_mass_kg = 80.0`、`fractional_ground_reaction = 0.5`、`radial_force_limit = 1200.0 N`）控制向 `BodyKind::Dynamic` 支撑面与顶推刚体发射受限幅的反作用冲量（由 `drain_reactions()` 汇总并经 `engine-runtime` 注入 `PhysicsInputBuffer::impulses`）；
+  - `MoverCheckpoint` 深拷贝 `MoverSyncState`、`SimBlackboard`、2.0 s `TrajectoryHistory`、活跃 `LayeredMove`、队列中的 `InstantMovementEffect`、全部 `MovementModifier` 与 `Player` 动画游标（零物理句柄持有），支持本地预测回滚完全重演。
 
 ---
 
@@ -90,8 +96,12 @@ crates/engine-mover/src/
    $$\Delta\mathbf{p} = \mathbf{T}_{\text{anim}}(\phi_{\text{next}}) - (\mathbf{p}_{\text{current}} - \mathbf{p}_{\text{start}})$$
    从数学上消除多子步浮点累加漂移。
 
-### 5.3 未来轨迹预测（`predict`）
-在 $t \in \{0.2, 0.4, 0.6\}\text{ s}$ 三个未来采样点，将当前水平碰撞后速度 $\mathbf{v}$ 向期望输入速度 $\mathbf{v}_{\text{desired}}$ 按权重 $w(t) = \min(2.5 t, 1.0)$ 线性混合，转换至角色局部水平坐标系输出 `TrajectoryPrediction`。
+### 5.3 步内 `RemainingMs` 时间退还与 2.0 s 过去/未来模式推演轨迹（`mover.rs` & `trajectory.rs`）
+- **步内时间退还（`RemainingMs`）**：单固定步 $\Delta t = 1/60\text{ s}$ 内，若空中角色在 $\text{toi} \in (0.05, 0.95)$ 触地转入 `WalkingMode`，或可插拔 `MovementTransition` 返回 `refund_time = true`，仅消费 $\Delta t_{\text{used}} = \max(\Delta t \cdot \text{toi},\ 10^{-4})$，剩余 $\Delta t_{\text{rem}} = \Delta t - \Delta t_{\text{used}}$ 立即在同一固定步内由新模式继续积分（上限 `MAX_SUBSTEP_REFUNDS = 3`，`StepGraph::propose` 仅在首个子片 `refunds == 0` 触发一次）。
+- **过去 + 未来模式推演与运动意图分类（`predict_with_query`）**：
+  - 过去轨：`TrajectoryHistory`（120 帧 = `2.0 s` 环形缓冲）按历史步时回溯线性插值出 `[-0.6, -0.4, -0.2] s` 三个角色局部样本 `past_points`；
+  - 未来轨：复制当前 `MoverSyncState`，调用当前活跃 `MovementMode::generate_move` 与 `blackboard.speed_scale` 以 `FIXED_DT` 前向滚动 36 步（`0.6 s`），采样 `[+0.2, +0.4, +0.6] s` 的 `points`；开启 `predict_wall_deflection` 时每 4 步执行一次前向球体扫掠，遇阻时将预测速度切向投影并标记 `wall_deflected = true`；
+  - 运动意图分析（`TrajectoryAnalysis`）：在当前水平速度 $> 0.5\text{ m/s}$ 且期望速度 $< 0.15\text{ m/s}$ 时标记 `is_stopping` 并记录 `time_to_stop_s` 与局部急停落点 `projected_stop_offset`；当期望水平方向与当前速度夹角 $|\theta| > 110^\circ$ 时标记 `is_pivoting` 并输出带符号转角 `pivot_angle_rad`。
 
 ---
 

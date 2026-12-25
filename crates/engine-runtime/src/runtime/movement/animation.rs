@@ -118,9 +118,17 @@ impl StepGraph for Driver<'_, '_> {
         }
         let mut ctx = self.inputs().context(s.state, s.trajectory);
         let delta = self.update(s.step_id, &mut ctx)?;
+        // Convert root-motion translation from authored mesh space into Mover world space
+        // via full 3D conjugation `R_world * R_mount * R_world^-1 * delta`, preserving exact
+        // SO(3) mapping for both yaw offsets and Z-up/Y-up `mesh_root_rot` mounts.
+        let mover_delta = engine_mover::RootMotionDelta {
+            translation: s.state.orientation
+                * (self.job.mount * (s.state.orientation.inverse() * delta.translation)),
+            yaw_delta: delta.yaw_delta,
+        };
         self.pending = true;
         Some(GraphMove {
-            delta,
+            delta: mover_delta,
             mix,
             drive_facing,
             preserve_vertical: true,
@@ -148,10 +156,16 @@ impl StepGraph for Driver<'_, '_> {
         if !self.pending && self.update(id, &mut ctx).is_none() {
             return;
         }
+        let accepted_mesh = engine_mover::RootMotionDelta {
+            translation: s.state.orientation
+                * (self.job.mount.inverse()
+                    * (s.state.orientation.inverse() * s.report.accepted.translation)),
+            yaw_delta: s.report.accepted.yaw_delta,
+        };
         let committed =
             self.job
                 .stack
-                .evaluate_step(id, &ctx, self.job.actor, self.job.rig, s.report.accepted);
+                .evaluate_step(id, &ctx, self.job.actor, self.job.rig, accepted_mesh);
         debug_assert!(committed);
         self.pending = false;
     }

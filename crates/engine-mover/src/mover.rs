@@ -5,10 +5,16 @@ use crate::layered::{LayerFlags, LayeredMove, MixMode};
 use crate::modes::{
     FallingMode, ModeId, MoveContext, MovementMode, SlidingMode, TraversalMode, WalkingMode,
 };
-use engine_core::EntityId;
+use crate::modifiers::{
+    ActiveModifier, FloorCheckResult, InstantMovementEffect, ModifierHandle, MovementModifier,
+    RelativeBaseAnchor, SimBlackboard,
+};
+use crate::trajectory::TrajectoryHistory;
+use crate::transitions::{MAX_SUBSTEP_REFUNDS, MovementTransition, TransitionEvalResult};
+use engine_core::{EntityId, GameplayTag, GameplayTagRegistry};
 use engine_core::motion::{MotionCommand, MotionProgram};
 pub use engine_core::motion::{RootMotionDelta, TrajectoryPoint, TrajectoryPrediction};
-use engine_physics::PhysicsSceneQuery;
+use engine_physics::{BodyKind, PhysicsSceneQuery};
 use glam::{DVec3, Quat, Vec3};
 pub use playback::{MoverCheckpoint, StepReport};
 use serde::{Deserialize, Serialize};
@@ -136,10 +142,35 @@ pub struct ProposedMove {
     pub delta_yaw: f32,
 }
 
+/// Optional UE6 ChaosMover-inspired physical reaction parameters for dynamic body contacts.
+/// When enabled, standing on or pushing into `BodyKind::Dynamic` rigid bodies emits clamped
+/// reaction impulses into [`MoverComponent::pending_reactions`] for `PhysicsInputBuffer::impulses`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroundReactionConfig {
+    pub enabled: bool,
+    /// Simulated character mass (kg) used for downward gravitational support reaction.
+    pub character_mass_kg: f32,
+    /// Fraction `[0.0, 1.0]` of character weight transferred onto dynamic support surfaces.
+    pub fractional_ground_reaction: f32,
+    /// Maximum horizontal radial push force (N) exerted when walking into a dynamic body.
+    pub radial_force_limit: f32,
+}
+
+impl Default for GroundReactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            character_mass_kg: 75.0,
+            fractional_ground_reaction: 0.85,
+            radial_force_limit: 400.0,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct MovementFrame {
     player: playback::Player,
-    reports: Vec<StepReport>,
+    reports: playback::ReportStorage,
     last_step: u64,
     previous: Option<(DVec3, Quat)>,
     prediction: TrajectoryPrediction,
@@ -154,18 +185,32 @@ pub struct MoverComponent {
     pub entity: EntityId,
     pub state: MoverSyncState,
     pub events: MovementEvents,
+    pub blackboard: SimBlackboard,
+    pub trajectory_history: TrajectoryHistory,
     pub max_jumps: u8,
     pub jump_speed: f32,
     /// Maximum vertical curb/stair height (meters) a grounded walker automatically steps onto.
     pub max_step_height: f32,
     pub capsule_half_height: f32,
     pub capsule_radius: f32,
+    /// Inherit tangential velocity when jumping or stepping off a moving/rotating platform (`BasedMovementUtils`).
+    pub inherit_moving_base_velocity: bool,
+    /// Enable horizontal wall-deflection look-ahead during future trajectory rollout.
+    pub predict_wall_deflection: bool,
+    /// Optional ChaosMover-inspired clamped reaction impulses emitted onto dynamic bodies.
+    pub ground_reaction: GroundReactionConfig,
     pub layered_moves: Vec<Box<dyn LayeredMove>>,
+    instant_effects: Vec<Box<dyn InstantMovementEffect>>,
+    modifiers: Vec<ActiveModifier>,
+    next_modifier_handle: u64,
+    pending_reactions: Vec<(EntityId, Vec3)>,
     frame: MovementFrame,
-    walking: WalkingMode,
-    falling: FallingMode,
+    pub(crate) walking: WalkingMode,
+    pub(crate) falling: FallingMode,
     pub(crate) sliding: SlidingMode,
     custom_modes: HashMap<ModeId, Arc<dyn MovementMode>>,
+    global_transitions: Vec<Arc<dyn MovementTransition>>,
+    mode_transitions: HashMap<ModeId, Vec<Arc<dyn MovementTransition>>>,
 }
 
 impl MoverComponent {
@@ -173,6 +218,8 @@ impl MoverComponent {
         Self {
             entity,
             events: MovementEvents::default(),
+            blackboard: SimBlackboard::default(),
+            trajectory_history: TrajectoryHistory::default(),
             max_jumps: 2,
             jump_speed: 5.6,
             max_step_height: 0.28,
@@ -183,18 +230,169 @@ impl MoverComponent {
             },
             capsule_half_height: 0.55,
             capsule_radius: 0.30,
+            inherit_moving_base_velocity: true,
+            predict_wall_deflection: false,
+            ground_reaction: GroundReactionConfig::default(),
             layered_moves: Vec::new(),
+            instant_effects: Vec::new(),
+            modifiers: Vec::new(),
+            next_modifier_handle: 1,
+            pending_reactions: Vec::new(),
             frame: MovementFrame::default(),
             walking: WalkingMode::default(),
             falling: FallingMode::default(),
             sliding: SlidingMode::default(),
             custom_modes: HashMap::new(),
+            global_transitions: Vec::new(),
+            mode_transitions: HashMap::new(),
         }
     }
 
     /// Register a custom (or replacement) `MovementMode` under an open `ModeId`.
     pub fn register_mode(&mut self, id: ModeId, mode: Arc<dyn MovementMode>) {
         self.custom_modes.insert(id, mode);
+    }
+
+    /// Register a pluggable global [`MovementTransition`] evaluated regardless of active mode.
+    pub fn add_global_transition(&mut self, transition: Arc<dyn MovementTransition>) {
+        self.global_transitions.push(transition);
+    }
+
+    /// Register a pluggable [`MovementTransition`] evaluated whenever `mode` is active.
+    pub fn add_mode_transition(&mut self, mode: ModeId, transition: Arc<dyn MovementTransition>) {
+        self.mode_transitions
+            .entry(mode)
+            .or_default()
+            .push(transition);
+    }
+
+    /// Queue a single-tick rollback-safe [`InstantMovementEffect`] applied at the next fixed step.
+    pub fn queue_instant_effect(&mut self, effect: Box<dyn InstantMovementEffect>) {
+        self.instant_effects.push(effect);
+    }
+
+    /// Attach a timed or indefinite [`MovementModifier`] (e.g. [`crate::StanceModifier`]) and
+    /// immediately refresh `SimBlackboard` aggregates.
+    pub fn add_modifier(&mut self, modifier: Box<dyn MovementModifier>) -> ModifierHandle {
+        let handle = ModifierHandle(self.next_modifier_handle);
+        self.next_modifier_handle = self.next_modifier_handle.wrapping_add(1).max(1);
+        self.modifiers.push(ActiveModifier { handle, modifier });
+        self.refresh_modifier_blackboard();
+        handle
+    }
+
+    /// Cancel an active modifier by [`ModifierHandle`].
+    pub fn cancel_modifier(&mut self, handle: ModifierHandle) -> bool {
+        if let Some(pos) = self.modifiers.iter().position(|m| m.handle == handle) {
+            let mut active = self.modifiers.remove(pos);
+            active
+                .modifier
+                .on_end(&mut self.state, &mut self.blackboard);
+            self.refresh_modifier_blackboard();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Hierarchically cancel every active modifier matching `tag` in `registry`
+    /// (e.g. cancelling `"Movement.Stance"` cancels `"Movement.Stance.Crouch"`).
+    pub fn cancel_modifiers_by_tag(
+        &mut self,
+        tag: GameplayTag,
+        registry: &GameplayTagRegistry,
+    ) -> usize {
+        let mut removed = 0usize;
+        let mut i = 0;
+        while i < self.modifiers.len() {
+            if self.modifiers[i].matches_tag_hierarchical(tag, registry) {
+                let mut active = self.modifiers.remove(i);
+                active
+                    .modifier
+                    .on_end(&mut self.state, &mut self.blackboard);
+                removed += 1;
+            } else {
+                i += 1;
+            }
+        }
+        if removed > 0 {
+            self.refresh_modifier_blackboard();
+        }
+        removed
+    }
+
+    /// Cancel every active modifier carrying the exact `GameplayTag` without requiring a registry lookup.
+    pub fn cancel_modifiers_by_exact_tag(&mut self, tag: GameplayTag) -> usize {
+        let mut removed = 0usize;
+        let mut i = 0;
+        while i < self.modifiers.len() {
+            if self.modifiers[i].matches_exact_tag(tag) {
+                let mut active = self.modifiers.remove(i);
+                active
+                    .modifier
+                    .on_end(&mut self.state, &mut self.blackboard);
+                removed += 1;
+            } else {
+                i += 1;
+            }
+        }
+        if removed > 0 {
+            self.refresh_modifier_blackboard();
+        }
+        removed
+    }
+
+    #[inline]
+    pub fn active_modifier_count(&self) -> usize {
+        self.modifiers.len()
+    }
+
+    /// Pending clamped dynamic-body reaction impulses collected during this frame's fixed steps.
+    #[inline]
+    pub fn pending_reactions(&self) -> &[(EntityId, Vec3)] {
+        &self.pending_reactions
+    }
+
+    /// Drain collected dynamic-body reaction impulses to submit into `PhysicsInputBuffer::impulses`.
+    pub fn drain_reactions(&mut self) -> std::vec::Drain<'_, (EntityId, Vec3)> {
+        self.pending_reactions.drain(..)
+    }
+
+    fn push_reaction(&mut self, entity: EntityId, impulse: Vec3) {
+        if !impulse.is_finite() || impulse.length_squared() < 1e-10 {
+            return;
+        }
+        if let Some((_, existing)) = self
+            .pending_reactions
+            .iter_mut()
+            .find(|(id, _)| *id == entity)
+        {
+            *existing += impulse;
+        } else {
+            self.pending_reactions.push((entity, impulse));
+        }
+    }
+
+    fn refresh_modifier_blackboard(&mut self) {
+        self.blackboard.reset_modifier_aggregates();
+        for active in &self.modifiers {
+            active.modifier.contribute_blackboard(&mut self.blackboard);
+        }
+    }
+
+    fn tick_modifiers(&mut self, dt: f32) {
+        let mut i = 0;
+        while i < self.modifiers.len() {
+            if self.modifiers[i].modifier.tick(&self.state, dt) {
+                let mut active = self.modifiers.remove(i);
+                active
+                    .modifier
+                    .on_end(&mut self.state, &mut self.blackboard);
+            } else {
+                i += 1;
+            }
+        }
+        self.refresh_modifier_blackboard();
     }
 
     pub(crate) fn enter_mode(&mut self, mode: ModeId) {
@@ -246,7 +444,7 @@ impl MoverComponent {
         self.layered_moves.push(lm);
     }
 
-    fn active_mode_ref(&self) -> &dyn MovementMode {
+    pub(crate) fn active_mode_ref(&self) -> &dyn MovementMode {
         if let Some(custom) = self.custom_modes.get(&self.state.active_mode) {
             return custom.as_ref();
         }
@@ -384,11 +582,13 @@ impl MoverComponent {
     pub fn clear_step_events(&mut self) {
         self.events = MovementEvents::default();
         self.frame.reports.clear();
+        self.pending_reactions.clear();
     }
 
     pub fn reset_frame(&mut self) {
         self.events = MovementEvents::default();
         self.frame = MovementFrame::default();
+        self.pending_reactions.clear();
     }
 
     pub fn display_pose(&self, alpha: f32) -> Option<(DVec3, Quat)> {
@@ -402,6 +602,9 @@ impl MoverComponent {
     pub fn teleport(&mut self, feet: DVec3) {
         self.reset_frame();
         self.layered_moves.clear();
+        self.instant_effects.clear();
+        self.trajectory_history.clear();
+        self.blackboard.relative_base = None;
         self.state = MoverSyncState {
             position: feet,
             orientation: self.state.orientation,
@@ -409,13 +612,22 @@ impl MoverComponent {
         };
     }
 
-    fn apply_support_carry(&mut self, query: Option<&dyn PhysicsSceneQuery>) {
+    fn apply_support_carry(&mut self, query: Option<&dyn PhysicsSceneQuery>, dt: f32) {
         let (Some(support), Some(q)) = (self.state.support, query) else {
+            self.blackboard.relative_base = None;
             return;
         };
         let Some((carry, yaw_delta)) = q.support_delta(support, self.state.position) else {
+            self.blackboard.relative_base = None;
             return;
         };
+        let base_vel = carry.as_vec3() / dt.max(1e-4);
+        let base_yaw_rate = yaw_delta / dt.max(1e-4);
+        self.blackboard.relative_base = Some(RelativeBaseAnchor {
+            support,
+            base_velocity: base_vel,
+            base_yaw_rate,
+        });
         if carry.y > 1e-6 {
             let hh = self.current_half_height();
             let rad = self.capsule_radius;
@@ -427,13 +639,58 @@ impl MoverComponent {
         }
         let horiz_or_down = Vec3::new(carry.x as f32, carry.y.min(0.0) as f32, carry.z as f32);
         if horiz_or_down.length_squared() > 1e-10 {
-            let (carried, _) = self.sweep_and_slide(horiz_or_down, query, false, false);
+            let (carried, _, _) = self.sweep_and_slide(horiz_or_down, query, false, false, dt);
             self.state.position += carried.as_dvec3();
         }
         if yaw_delta.abs() > 1e-6 {
             self.state.orientation =
                 (Quat::from_rotation_y(yaw_delta) * self.state.orientation).normalize();
         }
+    }
+
+    fn apply_instant_effects(&mut self) {
+        if self.instant_effects.is_empty() {
+            return;
+        }
+        let effects = std::mem::take(&mut self.instant_effects);
+        for effect in effects {
+            effect.apply(&mut self.state, &mut self.blackboard);
+        }
+    }
+
+    fn evaluate_pluggable_transitions(
+        &mut self,
+        input: &MoverInputCmd,
+        dt: f32,
+    ) -> TransitionEvalResult {
+        if let Some((tr, res)) = self.global_transitions.iter().find_map(|tr| {
+            let res = tr.evaluate(input, &self.state, &self.blackboard, dt);
+            res.next_mode
+                .filter(|&next| next != self.state.active_mode)
+                .map(|_| (Arc::clone(tr), res))
+        }) {
+            tr.on_trigger(&mut self.state, &mut self.blackboard);
+            if let Some(next) = res.next_mode {
+                self.enter_mode(next);
+            }
+            return res;
+        }
+        let active = self.state.active_mode;
+        if let Some((tr, res)) = self.mode_transitions.get(&active).and_then(|list| {
+            list.iter().find_map(|tr| {
+                let res = tr.evaluate(input, &self.state, &self.blackboard, dt);
+                res.next_mode
+                    .filter(|&next| next != self.state.active_mode)
+                    .map(|_| (Arc::clone(tr), res))
+            })
+        }) {
+            tr.on_trigger(&mut self.state, &mut self.blackboard);
+            if let Some(next) = res.next_mode {
+                self.enter_mode(next);
+            }
+            return res;
+        }
+        TransitionEvalResult::NONE
     }
 
     fn integrate(
@@ -445,9 +702,13 @@ impl MoverComponent {
     ) -> TrajectoryPrediction {
         let motion = sources.traversal;
         let dt = dt.clamp(1e-4, 0.05);
-        let was_grounded = self.state.grounded;
-        if was_grounded && self.state.traversal.is_none() {
-            self.apply_support_carry(query);
+        self.apply_instant_effects();
+        self.tick_modifiers(dt);
+        let initial_grounded = self.state.grounded;
+        if initial_grounded && self.state.traversal.is_none() {
+            self.apply_support_carry(query, dt);
+        } else if !initial_grounded {
+            self.blackboard.relative_base = None;
         }
         self.update_traversal(input, query, motion);
         let mut cmd = *input;
@@ -458,45 +719,111 @@ impl MoverComponent {
             }
         }
         let input = &cmd;
-        self.try_consume_jump(input, was_grounded);
+        self.try_consume_jump(input, initial_grounded);
 
         let traversal = self.state.traversal;
         let traversing = traversal.is_some();
         let traversal_phase = traversal.map_or(0., |path| {
             ((self.state.mode_time + dt) / path.duration_s).min(1.)
         });
-        let (proposed, graph_motion) = self.propose_move(input, sources, dt, traversing);
         let step_start = (self.state.position, self.state.orientation);
 
-        let (total_delta, relevant_delta) = self.sweep_and_slide(
-            proposed.linear_velocity * dt,
-            query,
-            traversing,
-            was_grounded,
-        );
-        self.state.position += total_delta.as_dvec3();
-        self.state.velocity = relevant_delta / dt;
-        self.resolve_ground_support(query, proposed.linear_velocity.y, dt, was_grounded);
+        // UE6-modeled `RemainingMs` substep refund loop (up to `MAX_SUBSTEP_REFUNDS = 3` intra-tick
+        // mode handoffs per 16.67 ms fixed tick, strictly conserving total simulated time `dt`).
+        let mut remaining_dt = dt;
+        let mut refunds = 0u8;
+        let mut total_proposed = RootMotionDelta::default();
+        let mut first_graph_motion: Option<(RootMotionDelta, bool)> = None;
+        let mut was_grounded = self.state.grounded;
+
+        loop {
+            // Allow pre-step pluggable transitions before proposing the sub-slice move.
+            if !traversing {
+                let pre_tr = self.evaluate_pluggable_transitions(input, remaining_dt);
+                if pre_tr.next_mode.is_some() {
+                    was_grounded = self.state.grounded;
+                }
+            }
+
+            let (proposed, graph_motion) =
+                self.propose_move(input, sources, remaining_dt, traversing, refunds == 0, query);
+            if refunds == 0 {
+                first_graph_motion = graph_motion;
+            }
+            let slice_prop = proposed.delta(remaining_dt);
+            total_proposed.translation += slice_prop.translation;
+            total_proposed.yaw_delta += slice_prop.yaw_delta;
+
+            let (total_delta, relevant_delta, landing_toi) = self.sweep_and_slide(
+                proposed.linear_velocity * remaining_dt,
+                query,
+                traversing,
+                was_grounded,
+                remaining_dt,
+            );
+            self.state.position += total_delta.as_dvec3();
+            let consumed_dt = match landing_toi {
+                Some(t) if !was_grounded && !traversing && refunds < MAX_SUBSTEP_REFUNDS => {
+                    (remaining_dt * t).max(1e-4)
+                }
+                _ => remaining_dt,
+            };
+            self.state.velocity = relevant_delta / consumed_dt;
+            self.resolve_ground_support(query, proposed.linear_velocity.y, consumed_dt, was_grounded);
+
+            // Departing moving-platform walk-off momentum inheritance (`BasedMovementUtils`).
+            if was_grounded
+                && !self.state.grounded
+                && !traversing
+                && self.inherit_moving_base_velocity
+                && let Some(base) = self.blackboard.relative_base.take()
+            {
+                self.state.velocity.x += base.base_velocity.x;
+                self.state.velocity.z += base.base_velocity.z;
+                if base.base_velocity.y > 0.0 {
+                    self.state.velocity.y += base.base_velocity.y;
+                }
+            }
+
+            let drive_facing = traversing || graph_motion.is_some_and(|(_, facing)| facing);
+            self.update_orientation(input, proposed.delta_yaw, drive_facing, consumed_dt);
+
+            let refunded_dt = (remaining_dt - consumed_dt).max(0.0);
+            let transitioned = self.evaluate_mode_transition(input, consumed_dt);
+
+            if !traversing
+                && refunds < MAX_SUBSTEP_REFUNDS
+                && refunded_dt > 1e-4
+                && (transitioned.next_mode.is_some()
+                    || (landing_toi.is_some() && self.state.grounded))
+                && (transitioned.refund_time || (landing_toi.is_some() && self.state.grounded))
+            {
+                refunds += 1;
+                remaining_dt = refunded_dt;
+                was_grounded = self.state.grounded;
+                continue;
+            }
+            break;
+        }
 
         if traversing {
             // Include any support correction in the final accepted root delta.
             self.events.traversal_root.translation +=
                 (self.state.position - step_start.0).as_vec3();
-            self.events.traversal_root.yaw_delta += proposed.delta_yaw;
+            self.events.traversal_root.yaw_delta += total_proposed.yaw_delta;
         }
 
-        let drive_facing = traversing || graph_motion.is_some_and(|(_, facing)| facing);
-        self.update_orientation(input, proposed.delta_yaw, drive_facing, dt);
+        self.trajectory_history
+            .push(self.state.position, self.state.orientation, self.state.velocity, dt);
 
         self.record_step_report(
             step_start,
             (traversal, traversal_phase),
-            graph_motion,
+            first_graph_motion,
             input.warped_root_motion,
-            proposed.delta(dt),
+            total_proposed,
         );
-        self.evaluate_mode_transition(input, dt);
-        self.predict(input)
+        self.predict_with_query(input, query)
     }
 
     fn try_consume_jump(&mut self, input: &MoverInputCmd, was_grounded: bool) {
@@ -512,9 +839,19 @@ impl MoverComponent {
             self.state.jumps.max(1)
         };
         if used < self.max_jumps {
+            let mut upward_lift = 0.0f32;
+            if was_grounded
+                && self.inherit_moving_base_velocity
+                && let Some(base) = self.blackboard.relative_base.take()
+            {
+                self.state.velocity.x += base.base_velocity.x;
+                self.state.velocity.z += base.base_velocity.z;
+                upward_lift = base.base_velocity.y.max(0.0);
+            }
             self.state.jumps = used + 1;
-            self.state.velocity.y = self.jump_speed;
+            self.state.velocity.y = self.jump_speed + upward_lift;
             self.state.grounded = false;
+            self.state.support = None;
             self.enter_mode(ModeId::FALLING);
             self.events.jump = self.state.jumps;
         }
@@ -526,6 +863,8 @@ impl MoverComponent {
         sources: &mut MotionSources<'_>,
         dt: f32,
         traversing: bool,
+        allow_graph_drive: bool,
+        query: Option<&dyn PhysicsSceneQuery>,
     ) -> (ProposedMove, Option<(RootMotionDelta, bool)>) {
         self.state.dashing = false;
         let move_ctx = MoveContext {
@@ -536,6 +875,13 @@ impl MoverComponent {
         let mut proposed = self
             .active_mode_ref()
             .generate_move(input, &self.state, move_ctx);
+
+        // 1b. Apply active MovementModifiers (e.g. StanceModifier speed scaling)
+        if !traversing {
+            for active in &self.modifiers {
+                active.modifier.modify_move(&self.state, &mut proposed);
+            }
+        }
 
         // 2. Mix active Layered Moves (Dash / Knockback / custom)
         let layered = !self.layered_moves.is_empty();
@@ -553,15 +899,19 @@ impl MoverComponent {
         }
 
         // Apply optional warped root motion directly from UAF when present
-        if !traversing && let Some(rm) = input.warped_root_motion {
+        if !traversing && allow_graph_drive && let Some(rm) = input.warped_root_motion {
             if rm.translation.length_squared() > 1e-8 {
                 proposed.linear_velocity = rm.translation / dt;
             }
             proposed.delta_yaw += rm.yaw_delta;
         }
 
-        let mut graph_motion = self.graph_step(sources.actions, &mut proposed, dt);
-        if let Some(graph) = &mut sources.graph {
+        let mut graph_motion = if allow_graph_drive {
+            self.graph_step(sources.actions, &mut proposed, dt)
+        } else {
+            None
+        };
+        if allow_graph_drive && let Some(graph) = &mut sources.graph {
             let can_drive = !traversing
                 && !layered
                 && graph_motion.is_none()
@@ -572,7 +922,7 @@ impl MoverComponent {
                 dt,
                 state: &self.state,
                 command: input,
-                trajectory: self.predict(input),
+                trajectory: self.predict_with_query(input, query),
                 proposed: proposed.delta(dt),
                 previous_accepted: self.frame.player.accepted,
                 can_drive,
@@ -585,19 +935,22 @@ impl MoverComponent {
     }
 
     /// UE6-modeled (`UWalkingMode` + `UGroundMovementUtils` + `FMovementRecord`) sweep, ramp
-    /// deflection, grounded `TryMoveToStepUp`, and horizontal surface slide.
+    /// deflection, grounded `TryMoveToStepUp`, horizontal surface slide, and optional `ChaosMover`
+    /// dynamic-body push reaction impulse emission.
     ///
-    /// Returns `(total_delta, relevant_delta)` so discrete step-up / skin-clearance adjustments
-    /// update actor position without injecting artificial vertical velocity spikes.
+    /// Returns `(total_delta, relevant_delta, landing_toi)` where `landing_toi` reports the
+    /// fraction `t in (0.05, 0.95)` of an airborne walkable landing so the caller can refund
+    /// unconsumed `RemainingMs` to the newly entered `WalkingMode`.
     fn sweep_and_slide(
         &mut self,
         initial_delta: Vec3,
         query: Option<&dyn PhysicsSceneQuery>,
         traversing: bool,
         was_grounded: bool,
-    ) -> (Vec3, Vec3) {
+        dt: f32,
+    ) -> (Vec3, Vec3, Option<f32>) {
         let Some(q) = query else {
-            return (initial_delta, initial_delta);
+            return (initial_delta, initial_delta, None);
         };
         let hh = self.current_half_height();
         let rad = self.capsule_radius;
@@ -606,8 +959,9 @@ impl MoverComponent {
         let mut remaining = initial_delta;
         let mut total_delta = Vec3::ZERO;
         let mut relevant_delta = Vec3::ZERO;
+        let mut landing_toi: Option<f32> = None;
 
-        for _ in 0..4 {
+        for iter in 0..4 {
             if remaining.length_squared() < 1e-10 {
                 break;
             }
@@ -621,6 +975,39 @@ impl MoverComponent {
             } else {
                 Vec3::ZERO
             };
+
+            // Optional ChaosMover-inspired horizontal push reaction impulse on dynamic bodies.
+            if self.ground_reaction.enabled
+                && !traversing
+                && let Some(hit_entity) = hit.hit_entity
+                && q.body_kind(hit_entity) == Some(BodyKind::Dynamic)
+            {
+                let push_dir = (-hit.normal).with_y(0.).normalize_or_zero();
+                let approach_speed = (remaining / dt.max(1e-4)).dot(push_dir).max(0.0);
+                if approach_speed > 0.05 && push_dir.length_squared() > 0.25 {
+                    let desired_force =
+                        self.ground_reaction.character_mass_kg * (approach_speed / dt.max(1e-4));
+                    let clamped_force = desired_force.min(self.ground_reaction.radial_force_limit);
+                    self.push_reaction(hit_entity, push_dir * (clamped_force * dt));
+                }
+            }
+
+            // Airborne walkable landing mid-step: stop vertical descent cleanly and report `toi`
+            // so `integrate` can refund `remaining_dt * (1.0 - toi)` into `WalkingMode`.
+            if !was_grounded
+                && !traversing
+                && iter == 0
+                && remaining.y < -1e-4
+                && hit.toi > 0.05
+                && hit.toi < 0.95
+                && (hit.normal.y >= WALKABLE_FLOOR_NORMAL_Y
+                    || hit.surface_normal.y >= WALKABLE_FLOOR_NORMAL_Y)
+            {
+                total_delta += safe;
+                relevant_delta += safe;
+                landing_toi = Some(hit.toi);
+                break;
+            }
 
             // 1. Walkable ramp deflection (`UGroundMovementUtils::ComputeDeflectedMoveOntoRamp`):
             // preserve horizontal direction projected onto the walkable ramp plane.
@@ -798,7 +1185,7 @@ impl MoverComponent {
                 break;
             }
         }
-        (total_delta, relevant_delta)
+        (total_delta, relevant_delta, landing_toi)
     }
 
     /// UE6-modeled (`UFloorQueryUtils::FindFloor` + `TryMoveToAdjustHeightAboveFloor`) capsule
@@ -908,10 +1295,32 @@ impl MoverComponent {
                 }
 
                 if let Some((floor_y, normal, support_entity)) = resolved_floor {
+                    let prev_y = self.state.position.y;
                     self.state.position.y = floor_y;
                     self.state.grounded = true;
                     self.state.ground_normal = normal;
                     self.state.support = support_entity;
+                    self.blackboard.last_floor = FloorCheckResult {
+                        blocking_hit: true,
+                        walkable_floor: true,
+                        floor_dist: (prev_y - floor_y).max(0.0) as f32,
+                        hit_normal: normal,
+                        surface_normal: normal,
+                        hit_point: DVec3::new(self.state.position.x, floor_y, self.state.position.z),
+                        support_entity,
+                    };
+                    // Optional ChaosMover-inspired downward gravitational reaction on dynamic floors.
+                    if self.ground_reaction.enabled
+                        && let Some(sup) = support_entity
+                        && q.body_kind(sup) == Some(BodyKind::Dynamic)
+                    {
+                        let weight = self.ground_reaction.character_mass_kg
+                            * self.falling.gravity.abs()
+                            * self.ground_reaction.fractional_ground_reaction.clamp(0.0, 1.0);
+                        let impulse = (-normal * (weight * dt))
+                            .clamp_length_max(self.ground_reaction.radial_force_limit * dt);
+                        self.push_reaction(sup, impulse);
+                    }
                     if let Some(kick) = support_entity.and_then(|e| q.surface_impulse(e))
                         && kick.y > 0.
                     {
@@ -919,16 +1328,32 @@ impl MoverComponent {
                         self.state.velocity += kick;
                         self.state.support = None;
                         self.state.grounded = false;
+                        self.blackboard.relative_base = None;
                         self.enter_mode(ModeId::FALLING);
                         self.state.jumps = 1;
                         self.events.jump = 1;
                     }
+                } else {
+                    self.blackboard.last_floor = FloorCheckResult::default();
                 }
+            } else {
+                self.blackboard.last_floor = FloorCheckResult::default();
             }
         } else if can_snap && self.state.position.y <= 0. {
             self.state.position.y = 0.;
             self.state.grounded = true;
             self.state.ground_normal = Vec3::Y;
+            self.blackboard.last_floor = FloorCheckResult {
+                blocking_hit: true,
+                walkable_floor: true,
+                floor_dist: 0.0,
+                hit_normal: Vec3::Y,
+                surface_normal: Vec3::Y,
+                hit_point: self.state.position,
+                support_entity: None,
+            };
+        } else {
+            self.blackboard.last_floor = FloorCheckResult::default();
         }
         if self.state.grounded {
             if !was_grounded {
@@ -998,8 +1423,12 @@ impl MoverComponent {
         });
     }
 
-    fn evaluate_mode_transition(&mut self, input: &MoverInputCmd, dt: f32) {
+    fn evaluate_mode_transition(&mut self, input: &MoverInputCmd, dt: f32) -> TransitionEvalResult {
         self.state.mode_time += dt;
+        let pluggable = self.evaluate_pluggable_transitions(input, dt);
+        if pluggable.next_mode.is_some() {
+            return pluggable;
+        }
         let next_mode = self
             .active_mode_ref()
             .evaluate_transition(input, &self.state);
@@ -1007,40 +1436,9 @@ impl MoverComponent {
             && m != self.state.active_mode
         {
             self.enter_mode(m);
+            return TransitionEvalResult::to(m, true);
         }
-    }
-
-    // The proposal sees pre-sweep velocity. The resolved prediction instead
-    // reflects collision and the final orientation of this step.
-    fn predict(&self, input: &MoverInputCmd) -> TrajectoryPrediction {
-        let inv_rot = self.state.orientation.inverse();
-        let target_speed = if input.sprint_down {
-            self.walking.sprint_speed
-        } else {
-            self.walking.walk_speed
-        };
-        let desired_vel = input.move_intent.with_y(0.) * target_speed;
-        let mut pts = [TrajectoryPoint::default(); 3];
-        for (idx, t) in [0.2f32, 0.4, 0.6].into_iter().enumerate() {
-            let pred_vel = self.state.velocity.lerp(desired_vel, (t * 2.5).min(1.0));
-            let world_off = (pred_vel * t).with_y(0.);
-            let local_off = inv_rot * world_off;
-            let facing_w = if desired_vel.length_squared() > 0.01 {
-                desired_vel.normalize()
-            } else {
-                self.state.orientation * Vec3::Z
-            };
-            pts[idx] = TrajectoryPoint {
-                time_offset_s: t,
-                local_offset: local_off,
-                facing_dir: (inv_rot * facing_w).normalize_or_zero(),
-            };
-        }
-
-        TrajectoryPrediction {
-            points: pts,
-            desired_speed: desired_vel.length(),
-        }
+        TransitionEvalResult::NONE
     }
 }
 
@@ -1507,6 +1905,474 @@ mod tests {
             mover.state.position.x > 2.5 && mover.state.position.y.abs() < 0.03 && mover.state.grounded,
             "walker should drop off the 2.5 m cliff and land on y = 0.0, got pos={:?}",
             mover.state.position
+        );
+    }
+
+    #[test]
+    fn pluggable_transition_and_remaining_ms_refund_advance_new_mode_same_tick() {
+        use engine_physics::{
+            BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsShape, QueryWorld,
+        };
+
+        // 1. Mid-tick landing refund: airborne falling character touches floor at ~40% of FIXED_DT
+        //    and spends the remaining ~60% of the same fixed tick advancing in WALKING mode.
+        let mut world = QueryWorld::default();
+        let mut phys_in = PhysicsInputBuffer::default();
+        phys_in.spawn_bodies.push(PhysicsBodySpawn {
+            entity: EntityId::new(300, 1),
+            position: DVec3::new(0.0, -0.25, 0.0),
+            rotation: Quat::IDENTITY,
+            kind: BodyKind::Static,
+            shape: PhysicsShape::cuboid([20.0, 0.25, 20.0]),
+            mass: 0.0,
+            friction: 0.8,
+            restitution: 0.0,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        });
+        world.sync_inputs(&phys_in, 1);
+        let view = world.view();
+
+        let mut mover =
+            MoverComponent::new(EntityId::new(1, 1), DVec3::new(0.0, 0.04, 0.0), Quat::IDENTITY);
+        mover.state.grounded = false;
+        mover.state.active_mode = ModeId::FALLING;
+        mover.state.velocity = Vec3::new(0.0, -6.0, 0.0);
+        mover.set_speeds(6.0, 8.0);
+        mover.walking.accel = 200.0;
+        let mut clock = EngineClock::default();
+
+        mover.simulate_frame(
+            &MoverInputCmd {
+                move_intent: Vec3::X,
+                ..Default::default()
+            },
+            Some(&view),
+            clock.advance(FrameInput::BENCHMARK).steps,
+        );
+        assert!(mover.state.grounded, "should land on the floor");
+        assert_eq!(mover.state.active_mode, ModeId::WALKING);
+        assert!(mover.events.landed);
+        assert_eq!(mover.steps().len(), 1, "one fixed step yields one StepReport");
+        assert!(
+            mover.state.position.x > 0.015,
+            "refunded slice should advance horizontally in WALKING same tick, got x={}",
+            mover.state.position.x
+        );
+
+        // 2. Pluggable MovementTransition into a custom mode with blackboard trigger & on_trigger.
+        const FLYING: ModeId = ModeId::from_name("flying");
+        struct SimpleFlyMode;
+        impl MovementMode for SimpleFlyMode {
+            fn generate_move(
+                &self,
+                input: &MoverInputCmd,
+                _state: &MoverSyncState,
+                _ctx: MoveContext,
+            ) -> ProposedMove {
+                ProposedMove {
+                    linear_velocity: input.move_intent * 6.0,
+                    delta_yaw: 0.0,
+                }
+            }
+            fn evaluate_transition(
+                &self,
+                _input: &MoverInputCmd,
+                _state: &MoverSyncState,
+            ) -> Option<ModeId> {
+                None
+            }
+        }
+        struct BoostFlyTransition;
+        impl MovementTransition for BoostFlyTransition {
+            fn evaluate(
+                &self,
+                _input: &MoverInputCmd,
+                _state: &MoverSyncState,
+                blackboard: &SimBlackboard,
+                _dt: f32,
+            ) -> TransitionEvalResult {
+                if blackboard.get_scalar("boost").unwrap_or(0.0) > 0.5 {
+                    TransitionEvalResult::to(FLYING, true)
+                } else {
+                    TransitionEvalResult::NONE
+                }
+            }
+
+            fn on_trigger(&self, state: &mut MoverSyncState, blackboard: &mut SimBlackboard) {
+                state.grounded = false;
+                blackboard.set_scalar("boost_triggered", 1.0);
+            }
+        }
+
+        mover.register_mode(FLYING, Arc::new(SimpleFlyMode));
+        mover.add_mode_transition(ModeId::WALKING, Arc::new(BoostFlyTransition));
+        mover.blackboard.set_scalar("boost", 1.0);
+        mover.simulate_frame(
+            &MoverInputCmd {
+                move_intent: Vec3::Y,
+                ..Default::default()
+            },
+            Some(&view),
+            clock.advance(FrameInput::BENCHMARK).steps,
+        );
+        assert_eq!(mover.state.active_mode, FLYING);
+        assert_eq!(mover.blackboard.get_scalar("boost_triggered"), Some(1.0));
+    }
+
+    #[test]
+    fn instant_effects_modifiers_stance_and_hierarchical_gameplay_tag_cancellation() {
+        use crate::{JumpImpulseEffect, KnockbackImpulseEffect, StanceModifier};
+
+        let mut reg = engine_core::GameplayTagRegistry::new();
+        let stance_parent = reg.register("Movement.Stance");
+        let crouch_tag = reg.register("Movement.Stance.Crouch");
+        let hit_tag = reg.register("Combat.HitReact");
+
+        let mut mover = MoverComponent::new(EntityId::new(2, 1), DVec3::ZERO, Quat::IDENTITY);
+        mover.set_speeds(6.0, 8.0);
+        mover.walking.accel = 200.0;
+        let mut clock = EngineClock::default();
+
+        // Mount crouch stance modifier + verify capsule height, speed scaling, and active tag.
+        let handle = mover.add_modifier(Box::new(StanceModifier::crouch(0.28, 0.5, crouch_tag)));
+        mover.blackboard.set_scalar("stamina", 42.0);
+        for _ in 0..10 {
+            mover.simulate_frame(
+                &MoverInputCmd {
+                    move_intent: Vec3::X,
+                    ..Default::default()
+                },
+                None,
+                clock.advance(FrameInput::BENCHMARK).steps,
+            );
+        }
+        assert!((mover.current_half_height() - 0.28).abs() < 1e-5);
+        assert!((mover.blackboard.speed_scale - 0.5).abs() < 1e-5);
+        assert!(mover.blackboard.active_tags.has_exact(crouch_tag));
+        assert!(
+            (mover.state.velocity.x - 3.0).abs() < 0.2,
+            "crouch speed_scale=0.5 should cap speed near 3.0 m/s, got {}",
+            mover.state.velocity.x
+        );
+
+        let cp = mover.checkpoint();
+        // Hierarchical cancellation by parent tag "Movement.Stance" cancels "Movement.Stance.Crouch".
+        assert_eq!(mover.cancel_modifiers_by_tag(hit_tag, &reg), 0);
+        assert_eq!(mover.cancel_modifiers_by_tag(stance_parent, &reg), 1);
+        assert!(!mover.cancel_modifier(handle));
+        assert!((mover.current_half_height() - mover.capsule_half_height).abs() < 1e-5);
+
+        // Queue instant effects (knockback + jump) and apply on next step.
+        mover.queue_instant_effect(Box::new(KnockbackImpulseEffect {
+            impulse_velocity: Vec3::new(-4.0, 0.0, 0.0),
+            override_existing: true,
+        }));
+        mover.queue_instant_effect(Box::new(JumpImpulseEffect { upward_speed: 7.5 }));
+        mover.simulate_frame(
+            &MoverInputCmd::default(),
+            None,
+            clock.advance(FrameInput::BENCHMARK).steps,
+        );
+        assert_eq!(mover.state.active_mode, ModeId::FALLING);
+        assert!(mover.state.position.y > 0.05);
+
+        // Atomic rollback restores modifier, capsule height, blackboard tags, and scalars.
+        mover.restore(&cp);
+        assert!((mover.current_half_height() - 0.28).abs() < 1e-5);
+        assert!(mover.blackboard.active_tags.has_exact(crouch_tag));
+        assert_eq!(mover.blackboard.get_scalar("stamina"), Some(42.0));
+    }
+
+    #[test]
+    fn departing_moving_platform_inherits_tangential_velocity_on_jump_and_walkoff() {
+        use engine_physics::{
+            BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsShape, QueryWorld,
+        };
+
+        let platform_id = EntityId::new(400, 1);
+        let speed_x = 6.0f32;
+        let dt = engine_core::time::FIXED_DT;
+
+        let setup_mover_on_platform = || {
+            let mut world = QueryWorld::default();
+            let mut phys_in = PhysicsInputBuffer::default();
+            phys_in.spawn_bodies.push(PhysicsBodySpawn {
+                entity: platform_id,
+                position: DVec3::new(0.0, -0.25, 0.0),
+                rotation: Quat::IDENTITY,
+                kind: BodyKind::Kinematic,
+                shape: PhysicsShape::cuboid([1.5, 0.25, 2.0]),
+                mass: 0.0,
+                friction: 0.8,
+                restitution: 0.0,
+                linear_velocity: Vec3::ZERO,
+                angular_velocity: Vec3::ZERO,
+            });
+            world.sync_inputs(&phys_in, 1);
+            let mut mover =
+                MoverComponent::new(EntityId::new(3, 1), DVec3::new(0.0, 0.0, 0.0), Quat::IDENTITY);
+            mover.inherit_moving_base_velocity = true;
+            mover.falling.air_control = 0.0;
+            let mut clock = EngineClock::default();
+            let mut plat_x = 0.0f64;
+            // Ride platform for 6 ticks to establish support & relative_base velocity.
+            for _ in 0..6 {
+                plat_x += f64::from(speed_x * dt);
+                let mut step_in = PhysicsInputBuffer::default();
+                step_in
+                    .pose_targets
+                    .push((platform_id, DVec3::new(plat_x, -0.25, 0.0), Quat::IDENTITY));
+                world.sync_inputs(&step_in, 1);
+                let view = world.view();
+                mover.simulate_frame(
+                    &MoverInputCmd::default(),
+                    Some(&view),
+                    clock.advance(FrameInput::BENCHMARK).steps,
+                );
+            }
+            assert_eq!(mover.state.support, Some(platform_id));
+            (world, mover, clock, plat_x)
+        };
+
+        // Case 1: Jump straight up off the moving platform -> must inherit +6 m/s along X!
+        let (mut world, mut mover, mut clock, mut plat_x) = setup_mover_on_platform();
+        plat_x += f64::from(speed_x * dt);
+        let mut step_in = PhysicsInputBuffer::default();
+        step_in
+            .pose_targets
+            .push((platform_id, DVec3::new(plat_x, -0.25, 0.0), Quat::IDENTITY));
+        world.sync_inputs(&step_in, 1);
+        let view = world.view();
+        mover.simulate_frame(
+            &MoverInputCmd {
+                jump_pressed: true,
+                ..Default::default()
+            },
+            Some(&view),
+            clock.advance(FrameInput::BENCHMARK).steps,
+        );
+        assert!(!mover.state.grounded);
+        assert!(
+            (mover.state.velocity.x - speed_x).abs() < 0.35,
+            "jump off moving platform must inherit tangential +6 m/s, got vx={}",
+            mover.state.velocity.x
+        );
+
+        // Case 2: Walk off the side edge (+Z) of the moving platform -> must inherit +6 m/s X!
+        let (mut world, mut mover, mut clock, mut plat_x) = setup_mover_on_platform();
+        mover.set_speeds(5.0, 5.0);
+        mover.walking.accel = 200.0;
+        let mut walked_off_vx = None;
+        for _ in 0..60 {
+            plat_x += f64::from(speed_x * dt);
+            let mut step_in = PhysicsInputBuffer::default();
+            step_in
+                .pose_targets
+                .push((platform_id, DVec3::new(plat_x, -0.25, 0.0), Quat::IDENTITY));
+            world.sync_inputs(&step_in, 1);
+            let view = world.view();
+            mover.simulate_frame(
+                &MoverInputCmd {
+                    move_intent: Vec3::Z,
+                    ..Default::default()
+                },
+                Some(&view),
+                clock.advance(FrameInput::BENCHMARK).steps,
+            );
+            if !mover.state.grounded {
+                walked_off_vx = Some(mover.state.velocity.x);
+                break;
+            }
+        }
+        let vx = walked_off_vx.expect("walker should walk off the +Z edge of platform");
+        assert!(
+            (vx - speed_x).abs() < 0.5,
+            "walk-off from moving platform must inherit tangential +6 m/s, got vx={vx}"
+        );
+    }
+
+    #[test]
+    fn ground_reaction_emits_clamped_impulses_on_dynamic_support_and_push() {
+        use engine_physics::{
+            BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsShape, QueryWorld,
+        };
+
+        let floor_id = EntityId::new(500, 1);
+        let crate_id = EntityId::new(501, 1);
+        let mut world = QueryWorld::default();
+        let mut phys_in = PhysicsInputBuffer::default();
+        phys_in.spawn_bodies.push(PhysicsBodySpawn {
+            entity: floor_id,
+            position: DVec3::new(0.0, -0.25, 0.0),
+            rotation: Quat::IDENTITY,
+            kind: BodyKind::Dynamic,
+            shape: PhysicsShape::cuboid([8.0, 0.25, 8.0]),
+            mass: 500.0,
+            friction: 0.8,
+            restitution: 0.0,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        });
+        phys_in.spawn_bodies.push(PhysicsBodySpawn {
+            entity: crate_id,
+            position: DVec3::new(0.85, 0.6, 0.0),
+            rotation: Quat::IDENTITY,
+            kind: BodyKind::Dynamic,
+            shape: PhysicsShape::cuboid([0.45, 0.6, 0.8]),
+            mass: 40.0,
+            friction: 0.5,
+            restitution: 0.0,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        });
+        world.sync_inputs(&phys_in, 1);
+        let view = world.view();
+
+        let mut mover = MoverComponent::new(EntityId::new(4, 1), DVec3::ZERO, Quat::IDENTITY);
+        mover.ground_reaction = GroundReactionConfig {
+            enabled: true,
+            character_mass_kg: 80.0,
+            fractional_ground_reaction: 0.5,
+            radial_force_limit: 500.0,
+        };
+        mover.set_speeds(5.0, 6.0);
+        mover.walking.accel = 200.0;
+        let mut clock = EngineClock::default();
+
+        let mut saw_floor_weight = false;
+        let mut saw_crate_push = false;
+        let max_impulse =
+            mover.ground_reaction.radial_force_limit * engine_core::time::FIXED_DT + 1e-4;
+        for _ in 0..8 {
+            mover.simulate_frame(
+                &MoverInputCmd {
+                    move_intent: Vec3::X,
+                    ..Default::default()
+                },
+                Some(&view),
+                clock.advance(FrameInput::BENCHMARK).steps,
+            );
+            for (ent, imp) in mover.drain_reactions() {
+                assert!(
+                    imp.length() <= max_impulse,
+                    "reaction impulse {} exceeded clamp {max_impulse}",
+                    imp.length()
+                );
+                if ent == floor_id && imp.y < -0.5 {
+                    saw_floor_weight = true;
+                }
+                if ent == crate_id && imp.x > 0.1 {
+                    saw_crate_push = true;
+                }
+            }
+        }
+        assert!(
+            saw_floor_weight,
+            "expected downward weight impulse on dynamic floor"
+        );
+        assert!(
+            saw_crate_push,
+            "expected horizontal push impulse on dynamic crate"
+        );
+    }
+
+    #[test]
+    fn trajectory_history_mode_prediction_wall_deflection_and_stop_pivot_analysis() {
+        use engine_physics::{
+            BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsShape, QueryWorld,
+        };
+
+        let mut mover = MoverComponent::new(EntityId::new(5, 1), DVec3::ZERO, Quat::IDENTITY);
+        mover.set_speeds(4.0, 6.0);
+        mover.walking.accel = 12.0;
+        let mut clock = EngineClock::default();
+
+        // 1. Walk steadily +Z for 45 ticks (0.75 s) to populate past_points [-0.6, -0.4, -0.2].
+        let mut last_pred = TrajectoryPrediction::default();
+        for _ in 0..45 {
+            last_pred = mover.simulate_frame(
+                &MoverInputCmd {
+                    move_intent: Vec3::Z,
+                    ..Default::default()
+                },
+                None,
+                clock.advance(FrameInput::BENCHMARK).steps,
+            );
+        }
+        assert_eq!(mover.trajectory_history.len(), 45);
+        assert!(last_pred.past_points[0].local_offset.z < last_pred.past_points[1].local_offset.z);
+        assert!(last_pred.past_points[1].local_offset.z < last_pred.past_points[2].local_offset.z);
+        assert!(last_pred.past_points[2].local_offset.z < -0.5);
+        assert!(!last_pred.analysis.is_stopping);
+        assert!(!last_pred.analysis.is_pivoting);
+
+        // Checkpoint & rollback verifies TrajectoryHistory restores cleanly.
+        let cp = mover.checkpoint();
+        for _ in 0..5 {
+            mover.simulate_frame(
+                &MoverInputCmd {
+                    move_intent: Vec3::Z,
+                    ..Default::default()
+                },
+                None,
+                clock.advance(FrameInput::BENCHMARK).steps,
+            );
+        }
+        assert_eq!(mover.trajectory_history.len(), 50);
+        mover.restore(&cp);
+        assert_eq!(mover.trajectory_history.len(), 45);
+
+        // 2. Stopping analysis when move_intent drops to zero.
+        let stop_pred = mover.predict_with_query(&MoverInputCmd::default(), None);
+        assert!(stop_pred.analysis.is_stopping);
+        assert!(stop_pred.analysis.time_to_stop_s > 0.0);
+        assert!(stop_pred.analysis.projected_stop_offset.z > 0.1);
+
+        // 3. Pivot analysis (> 110 deg reversal).
+        let pivot_pred = mover.predict_with_query(
+            &MoverInputCmd {
+                move_intent: -Vec3::Z,
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(pivot_pred.analysis.is_pivoting);
+        assert!(pivot_pred.analysis.pivot_angle_rad.abs() > 110.0f32.to_radians());
+
+        // 4. Optional wall-deflection look-ahead against an angled wall ahead.
+        let mut world = QueryWorld::default();
+        let mut phys_in = PhysicsInputBuffer::default();
+        phys_in.spawn_bodies.push(PhysicsBodySpawn {
+            entity: EntityId::new(600, 1),
+            position: mover.state.position + DVec3::new(0.0, 1.0, 0.9),
+            rotation: Quat::IDENTITY,
+            kind: BodyKind::Static,
+            shape: PhysicsShape::cuboid([4.0, 2.0, 0.1]),
+            mass: 0.0,
+            friction: 0.8,
+            restitution: 0.0,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+        });
+        world.sync_inputs(&phys_in, 1);
+        let view = world.view();
+        mover.predict_wall_deflection = true;
+        let wall_pred = mover.predict_with_query(
+            &MoverInputCmd {
+                move_intent: Vec3::new(0.6, 0.0, 0.8).normalize(),
+                ..Default::default()
+            },
+            Some(&view),
+        );
+        assert!(
+            wall_pred.analysis.wall_deflected,
+            "expected future trajectory look-ahead to detect and deflect along the wall"
+        );
+        assert!(
+            wall_pred.points[2].local_offset.z < 1.1,
+            "deflected future point should not penetrate deep past the wall: {:?}",
+            wall_pred.points[2].local_offset
         );
     }
 }
