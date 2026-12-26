@@ -1,6 +1,6 @@
 # NewRustEngine 技术文档中心（Documentation Index）
 
-本目录收录 **NewRustEngine**（全工作区 **33 个 Crate** + **182 个 Slang 着色器**）的完整源码级技术规范与架构审计文档。所有字节布局、接口契约与算法公式均直接依据当前线上代码编写。
+本目录收录 **NewRustEngine**（全工作区 **33 个 Crate** + **184 个 Slang 着色器**）的完整源码级技术规范与架构审计文档。所有字节布局、接口契约与算法公式均直接依据当前线上代码编写。
 
 - AI Agent 重构、全量接口迁移、死代码清理、每次改进后同步更新相关文档、远端推送与推送后清理本地无用编译缓存的强制工程规范请先阅读根目录：[**`../AGENTS.md`**](../AGENTS.md)
 
@@ -45,10 +45,10 @@
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
 | [`modules/engine-rhi.md`](modules/engine-rhi.md) | 100% 零后端依赖的 `RhiDevice`/`RhiBuffer`/`RhiImage`、64-bit 透明句柄、128B 栈内联 `PushConstants`、`RenderEncoder`/`ImmediateEncoder`、`RhiFramePacket` 因果校验与无头 `MockRhiDevice` |
-| [`modules/engine-rhi-vulkan.md`](modules/engine-rhi-vulkan.md) | Vulkan 1.3 Dynamic Rendering、生产端 `VulkanRhiDevice`、3 队列 + 4 Timeline `RhiThread`、单全局 Bindless Set 0 + 64-bit BDA、Sync2 全局单屏障折叠、`ResourceValidation` 与 NV CLAS rev 4 |
+| [`modules/engine-rhi-vulkan.md`](modules/engine-rhi-vulkan.md) | Vulkan 1.3 Dynamic Rendering、生产端 `VulkanRhiDevice`、3 队列 + 4 Timeline `RhiThread`、单全局 Bindless Set 0 + 64-bit BDA、Sync2 全局单屏障折叠、`ResourceValidation`、NV CLAS rev 4 全原语与 PTLAS rev 1 空间分区 |
 | [`modules/engine-rdg.md`](modules/engine-rdg.md) | 零 Vulkan 导入的四阶段多队列图编译器：子资源覆盖死 Pass 剔除、EDF 单调多波次 Fork/Join + 3D 向量时钟证明、双轨 1D 瞬态别名装箱与 `MergeRenderPasses` |
 | [`modules/engine-render-api.md`](modules/engine-render-api.md) | 零 Vulkan/零 World 渲染公共契约：`RenderSnapshot`/`RenderColumns`/`FrameColumn`、渲染开关配置、物理曝光、大气/SVT/RVT、`BlackboardSlot`、`SnapshotExtensions`/`DynamicLightPacket` 与重建接口 |
-| [`modules/engine-render-core.md`](modules/engine-render-core.md) | 零 `engine-world`/零 `engine-vfx` 去中心化 `RenderSystemGraph`、全 9 信号 `BlackboardSlot` 写审计、1024m LWC 持久 `GPUScene`、65K 动态预算混合 `RayScene`、`.ndag` 流式、SVT/RVT 与 560+120 细分表 |
+| [`modules/engine-render-core.md`](modules/engine-render-core.md) | 零 `engine-world`/零 `engine-vfx` 去中心化 `RenderSystemGraph`、全 9 信号 `BlackboardSlot` 写审计、1024m LWC 持久 `GPUScene`、全统一 `.ndag` MegaGeometry + PTLAS `RayScene`、共享 `RootPage` `.ndag` 流式、SVT/RVT 与 560+120 细分表 |
 
 ### Layer 3 — 去中心化渲染特性层（8 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
@@ -66,7 +66,7 @@
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
 | [`modules/engine-sim.md`](modules/engine-sim.md) | 纯 CPU 零 GPU 完整仿真与提取运行时：`SimRuntime`（物理/Mover/UAF/流送/提取）、`ExtractionCache`/`RenderWorld`、`SceneHost`/`SceneBuilder`/`CpuSceneContext`、`WorldSystemGraph`、`WorldExtractor` 与 `HiGenRuntime` |
-| [`modules/engine-baker.md`](modules/engine-baker.md) | 纯 CPU 零 GPU 依赖离线资产烘焙库（并行 `.ndag` v13 虚拟几何、RT 集群模板与 `.vtex` v5 BC5/BC7 虚拟纹理预编译） |
+| [`modules/engine-baker.md`](modules/engine-baker.md) | 纯 CPU 零 GPU 依赖离线资产烘焙库（并行 `.ndag` v13 虚拟几何与 `.vtex` v5 BC5/BC7 虚拟纹理预编译） |
 | [`modules/engine-harness.md`](modules/engine-harness.md) | 无头基准遥测表、`.ndag` 流式像素误差审计、交互式甘特 `systems.html` 生成器与 22 Mbps OpenH264 MP4 录制器（零 UI/UAF/Assets/RenderCore 依赖） |
 | [`modules/engine-runtime.md`](modules/engine-runtime.md) | 组合式四线程 GPU 总装根（`SimRuntime` + `RenderThread` + `StudioState`）、全生命周期 `EnginePlugin`（`build_render` + `build`）与传递闭包 CI 边界测试 |
 | [`modules/engine-ui.md`](modules/engine-ui.md) | 仅依赖 `engine-telemetry` 的 GPUI 5 面板工作台（Chunks / Environment / 按需采样 GPU / Timeline 别名甘特图 / Controls）与 Win32 零闪烁原生 Vulkan 视口 |
