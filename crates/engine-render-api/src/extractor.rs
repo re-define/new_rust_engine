@@ -8,6 +8,21 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Transient world-space point light injected by non-ECS producers (e.g., Niagara VFX bursts)
+/// via [`SnapshotExtensions`], decoupling `engine-render-core` from `engine-vfx`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DynamicPointLight {
+    pub position: [f64; 3],
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+    pub radius: f32,
+}
+
+/// Ordered per-frame transient dynamic point lights published into [`SnapshotExtensions`].
+#[derive(Clone, Debug, Default)]
+pub struct DynamicLightPacket(pub Vec<DynamicPointLight>);
+
 /// Cheaply cloneable (`Arc`-backed) map of immutable per-frame subsystem packets.
 #[derive(Clone, Default)]
 pub struct SnapshotExtensions {

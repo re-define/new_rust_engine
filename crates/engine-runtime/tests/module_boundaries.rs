@@ -151,6 +151,12 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
                     "assemble features in runtime: {name} -> {to}"
                 );
             }
+            if name == "engine-render-core" {
+                assert!(
+                    to != "engine-vfx",
+                    "engine-render-core must receive VFX payloads via SnapshotExtensions, not depend on engine-vfx"
+                );
+            }
             if render && name != "render-ngx" {
                 assert!(
                     !matches!(to, "engine-rhi-vulkan" | "ash"),

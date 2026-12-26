@@ -211,7 +211,10 @@ pub(crate) enum NiagaraStage {
 
 impl RenderSystem for NiagaraStage {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        !env.snapshot.scene.vfx.is_empty()
+        env.snapshot
+            .extensions
+            .get::<engine_vfx::VfxFramePacket>()
+            .is_some_and(|vfx| !vfx.is_empty())
     }
 
     fn record(
@@ -220,7 +223,9 @@ impl RenderSystem for NiagaraStage {
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let vfx = &env.snapshot.scene.vfx;
+        let Some(vfx) = env.snapshot.extensions.get::<engine_vfx::VfxFramePacket>() else {
+            return Ok(());
+        };
         let state = NiagaraGpuState::get_or_init(env)?;
         let pipes = EffectsPipelines::get(env)?;
         let slot = env.frame_slot() & 1;

@@ -34,6 +34,8 @@ pub struct RenderBlackboard {
     pub resolved_lighting: RdgImageId,
     pub hdr_color: RdgImageId,
     pub ldr_output: RdgImageId,
+    /// Named transient images (all built-ins + custom `RenderSystemGraph::declare_transient_image` entries).
+    named_transients: HashMap<&'static str, RdgImageId>,
     custom: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     /// Logical `GraphProduct::NAME` tokens published via `insert_slot::<S>` during the current system.
     step_written_products: Vec<&'static str>,
@@ -51,6 +53,7 @@ impl RenderBlackboard {
         let pong = 1 - ping;
 
         let mut transient_ids = Vec::with_capacity(t.transient.items.len());
+        let mut named_transients = HashMap::with_capacity(t.transient.items.len());
         for item in &t.transient.items {
             let id = rdg.register_aliased_image(
                 item.as_rdg_resource(),
@@ -58,6 +61,7 @@ impl RenderBlackboard {
                 item.region,
             );
             rdg.name_image(id, item.name);
+            named_transients.insert(item.name, id);
             transient_ids.push(id);
         }
         let tr = |which: BuiltInTransient| transient_ids[which.index()];
@@ -104,6 +108,7 @@ impl RenderBlackboard {
             resolved_lighting: tr(BuiltInTransient::ResolvedLighting),
             hdr_color: tr(BuiltInTransient::HdrColor),
             ldr_output: tr(BuiltInTransient::LdrOutput),
+            named_transients,
             custom: HashMap::new(),
             step_written_products: Vec::new(),
         };
@@ -126,6 +131,21 @@ impl RenderBlackboard {
             BuiltInTransient::Reflections,
         )));
         board
+    }
+
+    /// Look up any built-in or plugin-declared (`RenderSystemGraph::declare_transient_image`)
+    /// transient image registered in this frame by its descriptor name.
+    #[inline]
+    pub fn transient_image(&self, name: &str) -> Option<RdgImageId> {
+        self.named_transients.get(name).copied()
+    }
+
+    /// Look up a required transient image declared via `RenderSystemGraph::declare_transient_image`.
+    #[inline]
+    pub fn require_transient_image(&self, name: &str) -> Result<RdgImageId> {
+        self.transient_image(name).ok_or_else(|| {
+            anyhow::anyhow!("missing declared transient image `{name}` on RenderBlackboard")
+        })
     }
 
     /// Pre-seed a typed slot during frame target binding (not attributed to a feature system).

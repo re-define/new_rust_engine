@@ -141,7 +141,11 @@ impl GpuSceneCache {
             previous_eye: previous.eye.extend(0.).to_array(),
             previous_jitter: previous.jitter,
             atmosphere_bda: self.slots.frame_bufs[slot].atmosphere_buf.device_address,
-            rvt_table_bda: if snapshot.scene.rvt.is_empty() {
+            rvt_table_bda: if snapshot
+                .extensions
+                .get::<crate::RvtFramePacket>()
+                .is_none_or(|rvt| rvt.is_empty())
+            {
                 0
             } else {
                 self.slots.frame_bufs[slot].rvt_table_buf.device_address

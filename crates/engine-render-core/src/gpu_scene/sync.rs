@@ -1051,7 +1051,11 @@ impl GpuSceneCache {
         self.world.dirty_patch_count = dirty_patches.len() as u32;
 
         // Collect traditional indexed RVT writer draws ONLY when the scene has active RVT volumes.
-        if !snapshot.scene.rvt.is_empty() {
+        if snapshot
+            .extensions
+            .get::<crate::RvtFramePacket>()
+            .is_some_and(|rvt| !rvt.is_empty())
+        {
             let mut writers = Vec::new();
             let dyn_end =
                 (self.world.active_dyn_span as usize).min(self.world.instances.previous.len());

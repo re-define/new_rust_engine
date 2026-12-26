@@ -1424,7 +1424,6 @@ dependencies = [
  "engine-rhi",
  "engine-telemetry",
  "glam",
- "serde",
 ]
 
 [[package]]
@@ -1443,10 +1442,8 @@ dependencies = [
  "engine-rhi-vulkan",
  "engine-shader-build",
  "engine-telemetry",
- "engine-vfx",
  "engine-world",
  "glam",
- "serde",
  "tempfile",
 ]
 
@@ -1492,7 +1489,6 @@ dependencies = [
  "engine-sim",
  "engine-telemetry",
  "engine-uaf",
- "engine-vfx",
  "engine-world",
  "glam",
  "raw-window-handle",

@@ -243,7 +243,6 @@ pub struct FrameRenderTargets {
     /// Flat BDA Hi-Z pyramid buffer (`mips[0..N]` + camera footer) for Two-Pass Hi-Z Occlusion Culling.
     pub hiz_pyramid_buf: GpuBuffer,
     pub hiz_layout: HiZLayout,
-    pub transient_vram_saved_bytes: u64,
     pub slots: TargetBindlessSlots,
 }
 
@@ -388,7 +387,6 @@ impl FrameRenderTargets {
             Some(plan),
             retire_timeline,
         )?;
-        self.transient_vram_saved_bytes = self.transient.saved_bytes;
         Ok(())
     }
 
@@ -417,7 +415,6 @@ impl FrameRenderTargets {
             config_hash,
             observed,
         )?;
-        self.transient_vram_saved_bytes = self.transient.saved_bytes;
         Ok(())
     }
 
@@ -473,7 +470,6 @@ impl FrameRenderTargets {
         let descs = Self::all_transient_descs(&device, plan);
         let transient =
             TransientTargetPool::allocate(&device, bindless, full, display, &descs, plan)?;
-        let transient_vram_saved_bytes = transient.saved_bytes;
 
         let hiz_layout = HiZLayout::for_extent(w, h);
         let vis64_buf = GpuBuffer::new(
@@ -604,7 +600,6 @@ impl FrameRenderTargets {
             mat_pixel_list_buf,
             hiz_pyramid_buf,
             hiz_layout,
-            transient_vram_saved_bytes,
             slots,
         })
     }

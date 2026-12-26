@@ -17,7 +17,6 @@ engine-rhi-vulkan.workspace = true
 engine-sim.workspace = true
 engine-telemetry = { workspace = true, features = ["bridge"] }
 engine-uaf.workspace = true
-engine-vfx.workspace = true
 engine-world.workspace = true
 glam.workspace = true
 raw-window-handle.workspace = true
@@ -28,8 +27,8 @@ render-lighting.workspace = true
 render-material.workspace = true
 render-post.workspace = true
 render-shadow.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 
 [dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true

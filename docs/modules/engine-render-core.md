@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 2 — 渲染硬件接口与图编译层（Render-Thread Framework, Persistent GPUScene, Hybrid RayScene, NDAG & SVT/RVT Runtime）
 - **Crate 路径**：`crates/engine-render-core`
-- **工作区依赖**：`engine-core`、`engine-gpu-abi`、`engine-jobs`、`engine-assets`、`engine-world`、`engine-vfx`、`engine-telemetry`、`engine-rhi`、`engine-rhi-vulkan`、`engine-rdg`、`engine-render-api`（构建依赖 `engine-gpu-abi`、`engine-shader-build`）。
+- **工作区依赖**：`engine-core`、`engine-gpu-abi`、`engine-jobs`、`engine-assets`、`engine-world`、`engine-telemetry`、`engine-rhi`、`engine-rhi-vulkan`、`engine-rdg`、`engine-render-api`（**零 `engine-vfx` 依赖**，VFX 粒子包与动态光源均经 `SnapshotExtensions` 传递；构建依赖 `engine-gpu-abi`、`engine-shader-build`）。
 
 ---
 
@@ -10,7 +10,7 @@
 
 `engine-render-core` 是渲染线程的主干运行时与所有 `render-*` 特性包的去中心化宿主：
 
-1. **去中心化特性编排框架（`RenderSystemGraph` / `RenderContext` / `RenderBlackboard` / `PipelineRegistry` / `FeatureStorage`）**：基于 80+ 个强类型 `prod::*` 令牌对高层 `RenderSystem` 做拓扑排序；`RenderBlackboard` 剥离全部特性私有硬编码字段（GTAO / Bloom / TAA History / Reflections 统一迁移为强类型 `BlackboardSlot`），并在 `RenderSystemGraph` 执行时自动审计特性发布的槽位是否均声明于 `SystemSpec::writes`；采用纯开放栈内联 16 槽零堆分配 `DemandSet`（`RenderDemand` 标记）完成跨特性资源协商，结合跨帧复用的线性竞技场 `rdg_scratch`、LPT 负载均衡并行管线编译、按特性隔离的 `TypeId` 持久资源仓以及编译后并行 Secondary Compute 录制。
+1. **去中心化特性编排框架（`RenderSystemGraph` / `RenderContext` / `RenderBlackboard` / `PipelineRegistry` / `FeatureStorage`）**：基于 80+ 个强类型 `prod::*` 令牌对高层 `RenderSystem` 做拓扑排序；`RenderBlackboard` 剥离全部特性私有硬编码字段（GTAO / Bloom / TAA History / Reflections 统一迁移为强类型 `BlackboardSlot`），并通过 `transient_image` / `require_transient_image` 暴露全部内置及插件声明（`declare_transient_image`）的瞬态图像；在 `RenderSystemGraph` 执行时自动审计特性发布的槽位是否均声明于 `SystemSpec::writes`；采用纯开放栈内联 16 槽零堆分配 `DemandSet`（`RenderDemand` 标记）完成跨特性资源协商，结合跨帧复用的线性竞技场 `rdg_scratch`、LPT 负载均衡并行管线编译、按特性隔离的 `TypeId` 持久资源仓以及编译后并行 Secondary Compute 录制。
 2. **零拷贝列式快照、共享静态页解析缓存与统一 `engine-world::static_scene` 消费（`snapshot` & `gpu_scene/sync.rs`）**：只读消费 `engine-world::static_scene` 产出的 `StaticFrame`（含三类 HLOD 页、零实体 `FastGeoPage` 与 `0.15 s` 可逆 `Handoffs`，`engine-render-core` 不再向 `World` 回写静态资源），从 `World` 提取 `FrameColumn<T>` 不可变 `RenderSnapshot`，并在渲染线程 `GpuWorldScene::shared_page_cache` 中按 `Arc::as_ptr` + `Weak::strong_count` + `(mesh_edits, surface_edits, assembly_edits, scene_origin)` 缓存静态 `RenderBatch::Shared(Arc<RenderColumns>)` 预解析行、传统批组与唯一资源 LRU 集合（稳态零矩阵/材质解析，两段 `extend_from_slice` 直接拷贝至跨帧复用 `sync_entities`/`sync_rows`/`sync_motion` 暂存表）。
 3. **1024m 量化 LWC 与四层生命周期 `GpuSceneCache`（P3）**：`GpuSceneCache` 由 4 个按生命周期对齐的子结构组成——`shared: RenderDeviceShared`（设备级：`device`、`bindless`、`pipeline_registry`、设备共享 `features`、`deletions`、细分表、光学 LUT、`.ndag` 缓存目录）、`world: GpuWorldScene`（世界级：`RayScene`、SVT、RVT、`.ndag` 流式、网格/装配/实例/材质持久表、`SpatialHashSceneIndex` 与全部统计）、`slots: InFlightSlotPool`（`MAX_FRAMES_IN_FLIGHT` 帧缓冲环、逐槽上传版本与 `N-2` 回读反馈）、`viewport: RenderViewport`（目标、历史、重建会话与视口隔离 `features`，次视口存于 `secondary_viewports` 并 O(1) 整体交换）。在 `131,072` 容量的持久 GPU 实例表中，动态实体从 `0` 向上按 100 B `GpuInstancePatch` 脏槽增量修补，静态/FastGeo 页从 `131,072` 向下常驻分配（视野未变页跨帧 **0 字节上传**）。
 4. **混合硬件光线追踪场景（`RayScene`）**：NV CLAS 与标准 `VK_KHR_acceleration_structure` 两条路径**共享同一个 GPU 常驻 64 B `RayInstance` 池 `PersistentRayPool`**（动态前缀容量 `RAY_DYN_RESERVED = 65_536`、静态后缀 `65_536`，动态角色/车辆按距相机由近及远优先发射，且暴露 `ray_dyn_instances = [emitted, capacity, dropped]` 溢出遥测杜绝静默截断），通过 `ray_scene_{clear,patch,compact}` 三个 Compute Pass 在 GPU 端压紧活跃 TLAS 实例流，并支持跨槽 `ALLOW_UPDATE` TLAS Refit。标准 KHR 路径同样完整支持 `NaniteAssemblyAsset` 部件展开（部件变换、材质、色调与父骨骼挂接）、CPU 线性蒙皮 + `ALLOW_UPDATE` 动态 BLAS 原地 Refit（每个动态 BLAS 自带表面属性缓冲以支持命中重建），并统一提交至主持久 TLAS。

@@ -999,6 +999,7 @@ impl ExtractionCache {
             world,
             &camera,
             &frustum,
+            &extensions,
             &mut secondary_lights,
             &mut light_history,
         );
@@ -1029,20 +1030,6 @@ impl ExtractionCache {
         } else {
             self.handoffs = Default::default();
         }
-        let vfx = extensions
-            .get::<engine_vfx::VfxFramePacket>()
-            .cloned()
-            .or_else(|| world.resource::<engine_vfx::VfxFramePacket>().cloned())
-            .unwrap_or_default();
-        let rvt = extensions
-            .get::<crate::virtual_texture::RvtFramePacket>()
-            .cloned()
-            .or_else(|| {
-                world
-                    .resource::<crate::virtual_texture::RvtFramePacket>()
-                    .cloned()
-            })
-            .unwrap_or_default();
         RenderSnapshot {
             time,
             camera,
@@ -1059,8 +1046,6 @@ impl ExtractionCache {
                 light_load,
                 primary_shadow_light_idx,
                 skin_matrices,
-                vfx,
-                rvt,
             },
             selected_entity,
             extensions,

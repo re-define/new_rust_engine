@@ -21,6 +21,7 @@ impl ExtractionCache {
         world: &World,
         camera: &CameraSnapshot,
         view: &ViewFrustum,
+        extensions: &engine_render_api::SnapshotExtensions,
         secondary: &mut Vec<GpuLight>,
         history: &mut Vec<GpuLightHistory>,
     ) -> (Vec<GpuLight>, Vec<EntityId>, u32, [u32; 2]) {
@@ -162,9 +163,9 @@ impl ExtractionCache {
                 ));
             }
         }
-        // Inject dynamic point lights emitted by UE6 Niagara `LightRenderer` VFX bursts.
-        if let Some(vfx) = world.resource::<engine_vfx::VfxFramePacket>() {
-            for (vi, dl) in vfx.dynamic_lights.iter().enumerate() {
+        // Inject transient dynamic point lights published via `SnapshotExtensions` (e.g., Niagara VFX bursts).
+        if let Some(dyn_lights) = extensions.get::<engine_render_api::DynamicLightPacket>() {
+            for (vi, dl) in dyn_lights.0.iter().enumerate() {
                 if dl.intensity <= 0.0 || dl.range <= 0.0 {
                     continue;
                 }

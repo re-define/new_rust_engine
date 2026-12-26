@@ -1271,3 +1271,42 @@ fn fast_geo_zero_entity_extraction_reuses_shared_batch_and_unmounts_cleanly() ->
     assert_eq!(c3.scene.instance_count(), 0);
     Ok(())
 }
+
+#[test]
+fn snapshot_extensions_dynamic_lights_project_into_scene_lights() -> anyhow::Result<()> {
+    let assets = AssetRegistry::new();
+    let world = World::new(Default::default(), 1)?;
+    let mut cache = ExtractionCache::default();
+    let empty_slices = SkinSlices::default();
+    let cam = test_camera();
+    let mut extensions = engine_render_api::SnapshotExtensions::new();
+    extensions.insert(engine_render_api::DynamicLightPacket(vec![
+        engine_render_api::DynamicPointLight {
+            position: (cam.world_pos + (cam.target - cam.world_pos).normalize() * 4.0).to_array(),
+            color: [1.0, 0.4, 0.1],
+            intensity: 42.0,
+            range: 14.0,
+            radius: 0.3,
+        },
+    ]));
+    let snap = cache.extract(
+        &world,
+        &assets,
+        SnapshotInput {
+            time: test_time(1),
+            camera: cam,
+            prev_view_proj: Mat4::IDENTITY,
+            entity_skin_slices: &empty_slices,
+            entity_prev_skin_slices: &empty_slices,
+            foliage_skin_base: None,
+            prev_foliage_skin_base: None,
+            skin_matrices: Vec::new(),
+            selected_entity: None,
+            extensions,
+        },
+    );
+    assert_eq!(snap.scene.lights.len(), 1);
+    assert_eq!(snap.scene.lights[0].color_and_power[3], 42.0);
+    assert_eq!(snap.scene.secondary_lights.len(), 1);
+    Ok(())
+}

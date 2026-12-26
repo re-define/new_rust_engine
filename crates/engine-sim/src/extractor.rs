@@ -74,6 +74,21 @@ impl WorldExtractor for VfxExtractor {
             });
             let packet = vfx.tick_and_compile(ctx.dt, ctx.camera.world_pos);
             world.insert_resource(vfx);
+            if !packet.dynamic_lights.is_empty() {
+                let lights = packet
+                    .dynamic_lights
+                    .iter()
+                    .map(|dl| engine_render_api::DynamicPointLight {
+                        position: dl.position,
+                        color: dl.color,
+                        intensity: dl.intensity,
+                        range: dl.range,
+                        radius: dl.radius,
+                    })
+                    .collect();
+                ctx.extensions
+                    .insert(engine_render_api::DynamicLightPacket(lights));
+            }
             ctx.extensions.insert(packet);
         }
         Ok(())

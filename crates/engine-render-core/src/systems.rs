@@ -552,11 +552,16 @@ impl RenderSystemGraph {
                     copies.extend(buffers);
                     image_copies = images;
                     let fb = &mut scene.slots.frame_bufs[slot];
+                    let empty_rvt = crate::RvtFramePacket::default();
+                    let rvt_packet = snapshot
+                        .extensions
+                        .get::<crate::RvtFramePacket>()
+                        .unwrap_or(&empty_rvt);
                     scene.world.rvt.tick_and_upload(
                         &scene.shared.device,
                         &scene.shared.bindless,
                         &scene.shared.deletions,
-                        &snapshot.scene.rvt,
+                        rvt_packet,
                         &scene.slots.last_svt_requests,
                         scene.world.surfaces.edits,
                         scene.world.vt.stats.tiles_uploaded_this_frame,

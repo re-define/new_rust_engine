@@ -32,7 +32,7 @@ pub use config::{
     RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
 };
 pub use exposure::CameraExposure;
-pub use extractor::SnapshotExtensions;
+pub use extractor::{DynamicLightPacket, DynamicPointLight, SnapshotExtensions};
 pub use paging::{
     FEEDBACK_BYTES, FEEDBACK_MASK, FEEDBACK_SLOTS, PageBudgets, PageLru, QualityScale, TableRanges,
     read_feedback,
