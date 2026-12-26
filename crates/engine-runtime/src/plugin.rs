@@ -1,22 +1,88 @@
-//! Open runtime plugin protocol (`EnginePlugin`) and type-erased `UiCommandRegistry`.
+//! Full-lifecycle runtime plugin protocol (`EnginePlugin` + `PluginApp`) and type-erased
+//! `UiCommandRegistry`.
 //!
-//! Replaces hardcoded `if-else` command chains and ad-hoc startup wiring so games,
-//! Studio panels, and engine extensions can register ECS systems, `WorldSystemGraph`
-//! jobs, relationships, resources, and custom `UiCommand` handlers through one protocol.
+//! A single plugin can now register across both threads cleanly:
+//! - `build_render(&mut RenderSystemGraph)`: runs before `RenderThread` validates & packs
+//!   transient lifetimes, allowing custom `RenderSystem`s and `declare_transient_image` slots.
+//! - `build(&mut PluginApp)`: runs on the Game Thread to install ECS systems/relationships,
+//!   `WorldSystemGraph` nodes, `WorldExtractor`s, resources, and typed `UiCommand` handlers.
 
 use crate::EngineRuntime;
+use crate::studio::StudioState;
 use crate::telemetry::{UiCommand, commands as ui_cmd};
 use anyhow::Result;
+use engine_render_core::RenderSystemGraph;
+use engine_sim::{WorldExtractor, WorldSystemGraph};
+use engine_world::{Schedule, World};
 use std::any::TypeId;
 use std::collections::HashMap;
 
-/// Composable engine extension installed on an [`EngineRuntime`] (or [`crate::scene::SceneBuilder`]).
-///
-/// Plugins can register ECS components/relationships, schedule systems into [`engine_world::SystemSet`]s,
-/// install [`crate::WorldSystemGraph`] nodes, insert resources, and register typed [`UiCommand`] handlers.
+/// Fluent registration handle handed to [`EnginePlugin::build`] on the Game Thread.
+pub struct PluginApp<'a> {
+    runtime: &'a mut EngineRuntime,
+}
+
+impl<'a> PluginApp<'a> {
+    pub(crate) fn new(runtime: &'a mut EngineRuntime) -> Self {
+        Self { runtime }
+    }
+
+    pub fn world_mut(&mut self) -> &mut World {
+        &mut self.runtime.sim.world
+    }
+
+    pub fn world_graph_mut(&mut self) -> &mut WorldSystemGraph {
+        &mut self.runtime.sim.world_graph
+    }
+
+    pub fn systems_mut(&mut self) -> &mut Schedule {
+        &mut self.runtime.sim.systems
+    }
+
+    pub fn studio_mut(&mut self) -> &mut StudioState {
+        &mut self.runtime.studio
+    }
+
+    pub fn add_extractor(&mut self, extractor: impl WorldExtractor) -> &mut Self {
+        self.runtime.sim.add_extractor(extractor);
+        self
+    }
+
+    pub fn register_ui_command<T: Send + Sync + 'static>(
+        &mut self,
+        handler: impl FnMut(&mut EngineRuntime, T) + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.runtime.ui_commands.register::<T>(handler);
+        self
+    }
+
+    pub fn register_ui_control<T: Send + Sync + 'static>(
+        &mut self,
+        handler: impl FnMut(&mut EngineRuntime, T) -> bool + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.runtime.ui_commands.register_control::<T>(handler);
+        self
+    }
+
+    pub fn runtime_mut(&mut self) -> &mut EngineRuntime {
+        self.runtime
+    }
+}
+
+/// Composable full-lifecycle engine extension installed on [`crate::EngineConfig`] (for both
+/// GT + RT hooks) or dynamically on a live [`EngineRuntime`] (for GT/UI hooks).
 pub trait EnginePlugin: Send + Sync {
     fn name(&self) -> &'static str;
-    fn build(&self, runtime: &mut EngineRuntime) -> Result<()>;
+
+    /// Game-Thread registration: ECS metadata/systems, `WorldSystemGraph` nodes,
+    /// `WorldExtractor`s, resources, and typed `UiCommand` handlers.
+    fn build(&self, app: &mut PluginApp<'_>) -> Result<()>;
+
+    /// Optional Render-Thread registration executed on the `RenderSystemGraph` BEFORE
+    /// `RenderThread` validates dependencies and packs transient lifetimes.
+    fn build_render(&self, _graph: &mut RenderSystemGraph) -> Result<()> {
+        Ok(())
+    }
 }
 
 type UiCommandHandler = Box<dyn FnMut(&mut EngineRuntime, UiCommand) -> bool + Send + Sync>;
@@ -98,19 +164,19 @@ impl UiCommandRegistry {
         self.register_control::<ui_cmd::Shutdown>(|_, _| false);
 
         self.register::<ui_cmd::SelectEntity>(|rt, c| {
-            rt.selected_entity = c.0;
+            rt.studio.selected_entity = c.0;
         });
 
         self.register::<ui_cmd::InspectChunk>(|rt, c| {
-            rt.inspected_chunk_target = c.0.map(|[x, z]| Some([x, 0, z]));
+            rt.studio.inspected_chunk_target = c.0.map(|[x, z]| Some([x, 0, z]));
         });
 
         self.register::<ui_cmd::InspectChunk3D>(|rt, c| {
-            rt.inspected_chunk_target = c.0.map(Some);
+            rt.studio.inspected_chunk_target = c.0.map(Some);
         });
 
         self.register::<ui_cmd::InspectPersistentLayer>(|rt, _| {
-            rt.inspected_chunk_target = Some(None);
+            rt.studio.inspected_chunk_target = Some(None);
         });
 
         self.register::<ui_cmd::SetGpuProfile>(|rt, c| {
@@ -134,17 +200,17 @@ impl UiCommandRegistry {
         });
 
         self.register::<ui_cmd::SetDayCycleEnabled>(|rt, c| {
-            rt.day_cycle_enabled = c.0;
+            rt.studio.day_cycle_enabled = c.0;
             if c.0 {
-                rt.hour_override = None;
+                rt.studio.hour_override = None;
             }
         });
 
         self.register::<ui_cmd::SetEnvironment>(|rt, c| {
             let env = c.0;
-            if (env.hour_of_day - rt.environment_controls.hour_of_day).abs() > 1e-3 {
-                rt.day_cycle_enabled = false;
-                rt.hour_override = Some(env.hour_of_day.rem_euclid(24.0));
+            if (env.hour_of_day - rt.studio.environment_controls.hour_of_day).abs() > 1e-3 {
+                rt.studio.day_cycle_enabled = false;
+                rt.studio.hour_override = Some(env.hour_of_day.rem_euclid(24.0));
             }
             rt.render_config.options.exposure = if env.exposure_ev.abs() < 1e-3 {
                 engine_render_core::CameraExposure::Auto
@@ -160,18 +226,19 @@ impl UiCommandRegistry {
                 engine_render_core::CloudMode::Clear
             };
             rt.render_config.debug_view = env.debug_view;
-            let reload_count = rt.environment_controls.shader_reload_count;
-            rt.environment_controls = env;
-            rt.environment_controls.shader_reload_count = reload_count;
+            let reload_count = rt.studio.environment_controls.shader_reload_count;
+            rt.studio.environment_controls = env;
+            rt.studio.environment_controls.shader_reload_count = reload_count;
         });
 
         self.register::<ui_cmd::SetDebugView>(|rt, c| {
-            rt.environment_controls.debug_view = c.0;
+            rt.studio.environment_controls.debug_view = c.0;
             rt.render_config.debug_view = c.0;
         });
 
         self.register::<ui_cmd::ReloadShaders>(|rt, _| {
-            rt.environment_controls.shader_reload_count = rt
+            rt.studio.environment_controls.shader_reload_count = rt
+                .studio
                 .environment_controls
                 .shader_reload_count
                 .saturating_add(1);
@@ -182,7 +249,7 @@ impl UiCommandRegistry {
         self.register::<ui_cmd::SetViewportExtent>(|rt, c| {
             let ext = c.0;
             if ext[0] > 0 && ext[1] > 0 {
-                rt.viewport_extent = ext;
+                rt.studio.viewport_extent = ext;
                 rt.render_thread.resize_swapchain(ext);
             }
         });
@@ -197,8 +264,8 @@ impl EnginePlugin for DefaultUiPlugin {
         "engine::default_ui"
     }
 
-    fn build(&self, runtime: &mut EngineRuntime) -> Result<()> {
-        runtime.ui_commands.register_builtins();
+    fn build(&self, app: &mut PluginApp<'_>) -> Result<()> {
+        app.runtime_mut().ui_commands.register_builtins();
         Ok(())
     }
 }
@@ -206,6 +273,11 @@ impl EnginePlugin for DefaultUiPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine_render_core::{
+        GpuSystemGraph, GraphProduct, RenderBlackboard, RenderContext, RenderSystem, SystemSpec,
+        TransientExtent, TransientImageDesc,
+    };
+    use engine_rhi::{Format, ImageUsage};
 
     #[test]
     fn builtin_registry_covers_all_standard_commands_and_custom_types() {
@@ -232,5 +304,59 @@ mod tests {
             let _ = cmd.0;
         });
         assert!(reg.has_handler::<CustomToggle>());
+    }
+
+    #[test]
+    fn plugin_build_render_registers_custom_system_and_transient_image() -> Result<()> {
+        struct CustomOverlayPass;
+        impl RenderSystem for CustomOverlayPass {
+            fn record(
+                &self,
+                _ctx: &RenderContext<'_>,
+                _graph: &mut GpuSystemGraph,
+                _bb: &mut RenderBlackboard,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct OverlayPlugin;
+        impl EnginePlugin for OverlayPlugin {
+            fn name(&self) -> &'static str {
+                "test::overlay"
+            }
+            fn build(&self, _app: &mut PluginApp<'_>) -> Result<()> {
+                Ok(())
+            }
+            fn build_render(&self, graph: &mut RenderSystemGraph) -> Result<()> {
+                graph.declare_transient_image(TransientImageDesc::color_2d(
+                    "PluginOverlayTex",
+                    TransientExtent::FullInput,
+                    Format::R16G16B16A16Sfloat,
+                    ImageUsage::STORAGE | ImageUsage::SAMPLED,
+                    &["PluginOverlayTex"],
+                ));
+                graph.add(
+                    SystemSpec::new("PluginCustomOverlay")
+                        .reads(&[engine_render_core::prod::Ldr::NAME])
+                        .writes(&["PluginOverlayTex"]),
+                    CustomOverlayPass,
+                );
+                Ok(())
+            }
+        }
+
+        let mut graph = crate::default_render_systems();
+        OverlayPlugin.build_render(&mut graph)?;
+        graph.validate()?;
+        let lifetimes = graph.transient_lifetimes()?;
+        assert!(
+            lifetimes
+                .custom_images
+                .iter()
+                .any(|i| i.name == "PluginOverlayTex"),
+            "plugin-declared transient image must enter RDG transient lifetime plan"
+        );
+        Ok(())
     }
 }

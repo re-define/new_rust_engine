@@ -123,7 +123,7 @@ fn same_skeleton(a: &ActorInput, b: &ActorInput) -> bool {
     a.skeleton == b.skeleton
 }
 
-impl EngineRuntime {
+impl SimRuntime {
     pub(super) fn evaluate_animation(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let camera = frame.camera;
         let dt = frame.ctx.dt();
@@ -175,7 +175,7 @@ impl EngineRuntime {
             let foliage_size = foliage.as_ref().map_or(0, |m| m.len() * 2);
             let recycled = self
                 .extraction_cache
-                .resume_frame(self.render_thread.take_buffers());
+                .resume_frame(std::mem::take(&mut frame.recycled_buffers));
             let mut skin_matrices = anim.prepare_palettes(
                 &self.world,
                 &roster.0,

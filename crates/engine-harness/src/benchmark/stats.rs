@@ -7,7 +7,7 @@ pub(super) fn add_u32<const N: usize>(dst: &mut [u64; N], src: [u32; N]) {
     }
 }
 
-fn traversal_counters(dag: engine_render_core::DagTraversalStats) -> [(&'static str, u32); 14] {
+fn traversal_counters(dag: engine_runtime::DagTraversalStats) -> [(&'static str, u32); 14] {
     [
         ("cell_frustum", dag.cell_frustum),
         ("cell_hiz", dag.cell_hiz),
@@ -109,7 +109,7 @@ pub(super) struct RenderAccum {
     pub(super) fixed_opaque_frames: u32,
     pub(super) peak_tiles: u32,
     pub(super) peak_ready: u64,
-    pub(super) sum_bin_pixels: [u64; engine_render_core::layout::MATERIAL_BIN_COUNT],
+    pub(super) sum_bin_pixels: [u64; engine_render_api::layout::MATERIAL_BIN_COUNT],
 }
 
 impl Default for RenderAccum {
@@ -197,7 +197,7 @@ impl Default for RenderAccum {
             fixed_opaque_frames: 0,
             peak_tiles: 0,
             peak_ready: 0,
-            sum_bin_pixels: [0; engine_render_core::layout::MATERIAL_BIN_COUNT],
+            sum_bin_pixels: [0; engine_render_api::layout::MATERIAL_BIN_COUNT],
         }
     }
 }
@@ -390,7 +390,7 @@ pub(super) struct CpuSimAccum {
     pub(super) sum_migrations: u64,
     pub(super) sum_chunks_loaded: u64,
     pub(super) sum_chunks_unloaded: u64,
-    actor_rows: engine_render_core::snapshot::FrameColumn<usize>,
+    actor_rows: engine_render_api::FrameColumn<usize>,
     pub(super) visited: Vec<(u16, u64, u64)>,
     pub(super) animation_events: usize,
     pub(super) tasks: u64,
@@ -403,7 +403,7 @@ impl CpuSimAccum {
     pub(super) fn new(engine: &engine_runtime::EngineRuntime, frames: u32) -> Self {
         // A streamed actor can enter after the benchmark starts or reuse a
         // departed actor's index. Keep historical counters by full generation.
-        let mut actor_rows = engine_render_core::snapshot::FrameColumn::default();
+        let mut actor_rows = engine_render_api::FrameColumn::default();
         let mut visited = Vec::with_capacity(engine.agent_ids().len());
         for actor in engine.npcs() {
             actor_rows.insert(actor.entity, visited.len());

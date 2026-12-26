@@ -54,8 +54,8 @@ fn memory_telemetry_tracks_frames_and_readback_without_affecting_residency() -> 
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;
     let cel = clock.publish_daylight(
-        &mut engine.world,
-        engine.hour_override,
+        &mut engine.sim.world,
+        engine.studio.hour_override,
         false,
         FrameInput::WARMUP,
     );
@@ -194,8 +194,8 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
     engine.synchronous_streaming = true;
     engine.render_config.enable_taa = false;
     let cel = clock.publish_daylight(
-        &mut engine.world,
-        engine.hour_override,
+        &mut engine.sim.world,
+        engine.studio.hour_override,
         false,
         FrameInput::WARMUP,
     );
@@ -280,8 +280,8 @@ fn vsm_retries_only_the_overloaded_view_and_recovers() -> Result<()> {
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;
     let cel = clock.publish_daylight(
-        &mut engine.world,
-        engine.hour_override,
+        &mut engine.sim.world,
+        engine.studio.hour_override,
         false,
         FrameInput::WARMUP,
     );
@@ -417,8 +417,8 @@ fn render_ecs_swaps_shared_surfaces_and_cluster_policy_in_flight() -> Result<()>
     engine.synchronous_streaming = true;
     engine.render_config.enable_taa = false;
     let cel = clock.publish_daylight(
-        &mut engine.world,
-        engine.hour_override,
+        &mut engine.sim.world,
+        engine.studio.hour_override,
         false,
         FrameInput::WARMUP,
     );

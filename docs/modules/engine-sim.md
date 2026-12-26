@@ -19,7 +19,7 @@
    - 定义 27 个强类型 `wsys::*` 系统标签、对应 `wprod::*` 产品令牌以及 17 个纯数据枚举 `BuiltinStep`；
    - 通过 `engine_world::WaveCost` 在线关键路径自适应门控并行派发至 `WorkerPool::scoped_dag`，由上游宿主（`engine-runtime`）在 `run_world` 中分发执行具体 GPU/物理桥接步骤。
 4. **完整纯 CPU 渲染快照投影器（`extract`）与开放式 `WorldExtractor` 契约**：`ExtractionCache`、`RenderWorld`、`SnapshotInput` 将 `World` 空间块、ECS 组件增量（`bindings`）、资产包围球池（`geometry`）、光源重要性裁剪与 VFX 动态点光源（`lights`）、`FastGeoDelta` 增量编译以及 `StaticScene` HLOD 过渡（`Handoffs`）在纯 CPU 端完整投影为不可变 `engine-render-api::RenderSnapshot`，彻底解除 `engine-render-core` 对 `engine-world` 的耦合；配套 `WorldExtractor` / `ExtractContext` / `default_world_extractors()` 向 `SnapshotExtensions` 发布子系统帧包。
-5. **全套纯 CPU 仿真组件与控制器**：承载 `NpcAgent` / `AgentRoster` / `AgentActivity` / `AgentSets` / `BodyBindings`（含 4 域迟滞激活圈与 250 桶错峰背景 AI）、`MoverUafCheckpoint`、`HiGenRuntime`（桥接 `engine-procgen::HiGenScheduler` $\to$ 零实体 `FastGeoPage`）、`PhysicalPose` / `BoneColliders`、`CameraController` 与 `SceneControls`。
+5. **独立纯 CPU 多帧仿真运行时（`SimRuntime`）与全套仿真组件**：承载完整的零 GPU 游戏线程仿真闭环 `SimRuntime`（含 `SimConfig`、`SimStepOptions`、`SimFrameOutcome`、`SimRuntime::step_frame` / `step_cpu` / `load_scene`，以及异步 `PhysicsThread` 回传/提交、并行 `NpcMoverSystem`、`StepGraph` 根运动握手、屏幕高度自适应 UAF 动画 + `UAFMass` 16 桶相位别名、`BoneSockets`、`HiGenRuntime` 零实体生态散布、`WorldExtractor` 与 `ExtractionCache`），支持在无 Vulkan/无 GPU 环境下完整推进物理 + Mover + UAF + 流送并产出 `RenderSnapshot`，同时聚合 `NpcAgent` / `AgentRoster` / `AgentActivity` / `AgentSets` / `BodyBindings`（4 域迟滞激活圈与 250 桶错峰背景 AI）、`PhysicalPose` / `BoneColliders`、`CameraController` 与 `SceneControls`。
 
 ---
 
@@ -44,6 +44,11 @@ crates/engine-sim/
     │   └── tests.rs           # 依赖拓扑、并行波次与产品覆盖单元测试
     ├── scene.rs               # SceneHost trait, ScenePackage<S>, SceneRegistry, SceneBuilder, CpuSceneContext
     │   └── clock.rs           # SceneClock 昼夜节律与可锁定时间控制器
+    ├── sim_runtime.rs         # SimRuntime, SimConfig, SimStepOptions, SimFrameOutcome 纯 CPU 零 GPU 完整单帧仿真/提取引擎
+    │   ├── types.rs & frame.rs # NpcMoverSystem, AnimationScratch, WorldStreaming / Migration / ExtractSnapshot
+    │   ├── physics.rs         # PhysicsReceive / Feedback / Writeback / Simulation 跨线程同步
+    │   ├── movement.rs & movement/ # WorkerPool 并行 Mover 扫掠、反作用冲量与 StepGraph 固定步根运动双向握手
+    │   └── animation.rs & animation/ # EvaluateAnimation、RigConsumers 末端骨骼裁剪与 PosePublication / UAFMass 相位桶别名
     └── simulation.rs          # AgentRoster, AgentActivity, AgentSets 4 域迟滞激活集与 ECS 元数据注册
         ├── agents.rs          # NpcAgent 绑定 (bind_agent) 与代理部件关系 (AgentPart / AgentParts)
         ├── bodies.rs          # BodyBindings 静态/动态刚体生命周期及 PhysicsShape::xz_bounding_radius 大地基保护

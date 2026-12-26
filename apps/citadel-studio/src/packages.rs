@@ -131,11 +131,11 @@ pub fn load_offscreen(
 impl StudioRun {
     pub fn set_clock(&self, engine: &mut EngineRuntime) {
         if let Some(hour) = self.hour {
-            engine.hour_override = Some(hour.rem_euclid(24.));
-            engine.day_cycle_enabled = false;
+            engine.studio.hour_override = Some(hour.rem_euclid(24.));
+            engine.studio.day_cycle_enabled = false;
         }
         engine.render_config.debug_view = self.debug_view;
-        engine.environment_controls.debug_view = self.debug_view;
+        engine.studio.environment_controls.debug_view = self.debug_view;
         // Apply explicit CLI effect overrides on top of scene-authored defaults.
         let opts = &mut engine.render_config.options;
         if let Some(clouds) = self.overrides.clouds {

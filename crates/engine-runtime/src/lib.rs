@@ -16,18 +16,25 @@ pub use engine_sim::{
     CoreAffinityPolicy, EnvironmentConfigExtractor, ExtractContext, FrameInput, FrameTime,
     GraphProduct, GraphSystem, HiGenAssetSpec, HiGenRuntime, HiGenRuntimeStats, HiGenSurface,
     JobDep, JobHandle, JobPriority, JointChildren, PlayerInput, PoolConfig, PoolStats,
-    RvtExtractor, SceneControls, ScopedJobGraph, SimulationActivationConfig, SystemSpec, TimeMode,
-    Trace, VfxExtractor, WorkerPool, WorldExtractor, default_world_extractors, product, system,
+    RvtExtractor, SceneControls, ScopedJobGraph, SimConfig, SimFrameOutcome, SimRuntime,
+    SimStepOptions, SimulationActivationConfig, SystemSpec, TimeMode, Trace, VfxExtractor,
+    WorkerPool, WorldExtractor, default_world_extractors, format_visited_anim_states, product,
+    system,
 };
 
 pub mod plugin;
-pub use plugin::{DefaultUiPlugin, EnginePlugin, UiCommandRegistry};
+pub use plugin::{DefaultUiPlugin, EnginePlugin, PluginApp, UiCommandRegistry};
 mod render_systems;
 pub use render_systems::default_render_systems;
 pub mod render_thread;
 pub mod runtime;
+pub mod studio;
+pub use studio::StudioState;
 
-pub use engine_render_core::{CloudMode, MemoryPressure, ParticleMode, PcgMode, RenderMemoryStats};
+pub use engine_render_core::{
+    CloudMode, DagTraversalStats, GpuStreamStats, MemoryPressure, ParticleMode, PcgMode,
+    RenderMemoryStats,
+};
 pub use engine_rhi_vulkan::{
     GpuAllocationReport, GpuProfiler, ResourceValidation, SwapchainConfig,
 };

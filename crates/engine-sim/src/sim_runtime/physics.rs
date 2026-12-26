@@ -100,7 +100,7 @@ impl QueryCursor {
         }
     }
 }
-impl EngineRuntime {
+impl SimRuntime {
     pub(super) fn receive_physics(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         if let Some(out) = self.physics_thread.collect_previous_output()? {
             frame.timings.physics_solve += out.step_ms;

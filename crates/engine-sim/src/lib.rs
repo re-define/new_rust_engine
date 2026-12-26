@@ -12,6 +12,7 @@ pub mod graph;
 pub mod higen;
 pub mod physical;
 pub mod scene;
+pub mod sim_runtime;
 pub mod simulation;
 pub use engine_telemetry as telemetry;
 pub use engine_telemetry::InputEvent;
@@ -44,6 +45,10 @@ pub use physical::{BoneCollider, BoneColliders, PhysicalPose};
 pub use scene::{
     AuditShot, CelestialFrame, CpuSceneContext, SceneBuilder, SceneClock, SceneHost, ScenePackage,
     SceneRegistry,
+};
+pub use sim_runtime::{
+    NpcMoverSystem, PosePublicationStats, SimConfig, SimFrameOutcome, SimRuntime, SimStepOptions,
+    format_visited_anim_states,
 };
 pub use simulation::{
     AgentActivity, AgentCounts, AgentPart, AgentParts, AgentPolicy, AgentRoster, AgentSets,

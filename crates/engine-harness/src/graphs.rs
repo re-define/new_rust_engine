@@ -39,9 +39,9 @@ pub fn capture_system_graphs(
             profiler.configure(1, GpuProfileMode::Overlap);
         }
         let sky = clock.publish_daylight(
-            &mut engine.world,
-            engine.hour_override,
-            engine.day_cycle_enabled,
+            &mut engine.sim.world,
+            engine.studio.hour_override,
+            engine.studio.day_cycle_enabled,
             input,
         );
         let cam = make_camera(

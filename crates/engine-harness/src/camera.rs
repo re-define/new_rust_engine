@@ -1,7 +1,7 @@
 //! Shared camera projection, TAA jitter, and initial streaming priming helpers
 //! used by both headless harness runners and interactive Studio.
 
-use engine_render_core::CameraSnapshot;
+use engine_render_api::CameraSnapshot;
 use engine_runtime::{
     EngineRuntime,
     camera::CameraPath,
@@ -44,7 +44,7 @@ pub fn prime_view(
 
 /// Halton sub-pixel jitter in NDC space for native TAA / reconstruction phases.
 pub fn jitter(frame: u32, width: u32, height: u32) -> [f32; 2] {
-    use engine_render_core::reconstruction;
+    use engine_render_api::reconstruction;
     reconstruction::jitter(
         u64::from(frame),
         [width, height],

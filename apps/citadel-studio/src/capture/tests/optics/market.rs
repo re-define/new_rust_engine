@@ -114,7 +114,7 @@ fn check_neon_floor(scenario: Scenario) -> Result<()> {
     };
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;
-    engine.use_scene_camera = true;
+    engine.studio.use_scene_camera = true;
     let view = scene.sample_camera(0.);
     let (_, settled, _) = settle_view(&mut engine, &mut clock, &scene, view, EXTENT, false)?;
     assert!(settled, "streaming must settle before measuring lighting");
@@ -152,9 +152,9 @@ fn check_neon_floor(scenario: Scenario) -> Result<()> {
         };
         let input = if cut { step.with_camera_cut() } else { step };
         let cel = clock.publish_daylight(
-            &mut engine.world,
-            engine.hour_override,
-            engine.day_cycle_enabled,
+            &mut engine.sim.world,
+            engine.studio.hour_override,
+            engine.studio.day_cycle_enabled,
             input,
         );
         let cam = make_camera(

@@ -1342,11 +1342,9 @@ name = "engine-harness"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine-assets",
  "engine-core",
- "engine-render-core",
+ "engine-render-api",
  "engine-runtime",
- "engine-uaf",
  "engine-world",
  "glam",
  "image",
@@ -1480,10 +1478,10 @@ dependencies = [
  "engine-assets",
  "engine-core",
  "engine-jobs",
- "engine-mover",
  "engine-physics",
  "engine-render-api",
  "engine-render-core",
+ "engine-rhi",
  "engine-rhi-vulkan",
  "engine-sim",
  "engine-telemetry",
@@ -1500,7 +1498,6 @@ dependencies = [
  "render-shadow",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]

@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 4B — GPU 运行时总装层（Engine GPU Composition Root & Pipelined Frame Orchestrator）
 - **Crate 路径**：`crates/engine-runtime`
-- **工作区依赖**：汇聚纯 CPU 仿真层 `engine-sim` 与底层 `engine-core`、`engine-jobs`、`engine-assets`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-vfx`、`engine-telemetry`、`engine-render-api`、`engine-rhi-vulkan`、`engine-render-core` 及 7 个核心 `render-*` 特性包（`render-ngx` 通过 `EngineConfig::reconstruction_factory` 动态注入；**场景包不再依赖 `engine-runtime`**）。
+- **工作区依赖**：汇聚纯 CPU 仿真运行时 `engine-sim`（`SimRuntime`）与 `engine-core`、`engine-jobs`、`engine-assets`、`engine-world`、`engine-physics`、`engine-uaf`、`engine-telemetry`、`engine-render-api`、`engine-rhi-vulkan`、`engine-render-core` 及 7 个核心 `render-*` 特性包（已移除未使用的 `engine-mover` / `engine-vfx` 依赖；`render-ngx` 通过 `EngineConfig::reconstruction_factory` 动态注入；**场景包不再依赖 `engine-runtime`**）。
 
 ---
 
@@ -15,9 +15,9 @@
    - `Physics Thread`（异步推进 `RapierBackend` 固定步长刚体与关节，单步在途 `bounded(1)`）；
    - `Rhi Thread`（独占 Vulkan 3 队列 `vkQueueSubmit2`、`vkQueuePresentKHR` 与时间线延迟回收）；
    - `IoPool`（后台无阻塞加载 `.wcell`、`.ndag` 流式页与 `.vtex` SVT 瓦片）。
-2. **`SceneHost` 实机宿主与 `WorldSystemGraph` GPU/物理分发**：实现 `engine_sim::SceneHost` 与统一入口 `engine_runtime::load_scene(...)`，在 `run_world` 中分发 `engine_sim::BuiltinStep`（17 个内置阶段）驱动物理回传、并行 Mover/UAF 握手与快照提取，全部纯 CPU 场景契约（`ScenePackage`、`SceneBuilder`、`WorldSystemGraph`、`WorldExtractor`、`HiGenRuntime`、`AgentRoster` 等）下沉并由 `engine-sim` 独立承载且由 `engine-runtime` 透明重导出。
-3. **插件与 UI 命令总线（`EnginePlugin` / `UiCommandRegistry`）**：提供 `TypeId` 开放命令路由与交互式工作室实时检查快照。
-4. **CI 全工作区架构边界守卫（`tests/module_boundaries.rs`）**：在每次 `cargo test` 中通过 `cargo metadata` 传递依赖闭包计算与源码静态扫描，强制守护零 Vulkan 泄漏与 `engine-sim`/`scene-*`/`engine-render-api` 的传递零 GPU 隔离。
+2. **瘦身组合式 `EngineRuntime`（`SimRuntime` + `RenderThread` + `StudioState`）**：`EngineRuntime` 将全部纯 CPU 仿真、物理回传、并行 Mover/UAF 握手与快照提取完整委托给内嵌 `pub sim: engine_sim::SimRuntime`（实现 `Deref<Target = SimRuntime>` 与 `SceneHost` 转发），将全部交互式工作室/编辑器状态（实体选中、区块检视目标、昼夜覆写、视口尺寸、环境控制与帧时间线历史）独立抽离至 `pub studio: StudioState`，自身专注于 Vulkan 设备/交换链、异步 `RenderThread` 帧派发、HLOD GPU 驻留差集反馈闭环与遥测桥接发布。
+3. **全生命周期插件与 UI 命令总线（`EnginePlugin` / `PluginApp` / `UiCommandRegistry`）**：`EnginePlugin` 现同时支持渲染线程前置钩子 `build_render(&mut RenderSystemGraph)`（通过 `EngineConfig::with_plugin` 在 `RenderThread` 校验和瞬态生命周期打包前注册自定义 `RenderSystem` 与 `declare_transient_image`）与游戏线程钩子 `build(&mut PluginApp)`（统一注册 ECS 系统、`WorldSystemGraph` 节点、`WorldExtractor` 与 `TypeId` 开放 `UiCommand` 处理器）。
+4. **CI 全工作区架构边界守卫（`tests/module_boundaries.rs`）**：在每次 `cargo test` 中通过 `cargo metadata` 传递依赖闭包计算与源码静态扫描，强制守护零 Vulkan 泄漏、`engine-sim`/`scene-*`/`engine-render-api` 传递零 GPU 隔离、`engine-render-core` 与全 `render-*` 子树传递零 `engine-world`（及 `engine-render-core` 零 `engine-vfx`）隔离，以及 `engine-harness` 仅经 `engine-runtime` / `engine-render-api` 门面隔离（零 `engine-ui`/`gpui`/`engine-uaf`/`engine-assets`/`engine-render-core`）。
 
 ---
 
@@ -26,21 +26,16 @@
 ```text
 crates/engine-runtime/
 ├── src/
-│   ├── lib.rs                      # 公共运行时类型与 engine-sim 透明重导出
-│   ├── plugin.rs                   # EnginePlugin trait 与 TypeId 开放式 UiCommandRegistry
+│   ├── lib.rs                      # 公共运行时类型与 engine-sim / GpuStreamStats 透明重导出
+│   ├── plugin.rs                   # 全生命周期 EnginePlugin (build_render + build)、PluginApp 与 TypeId 开放式 UiCommandRegistry
+│   ├── studio.rs                   # StudioState (从核心仿真解耦的编辑器/UI 选中、区块检视、环境控制与帧时间线状态)
 │   ├── render_systems.rs           # default_render_systems() 组装 7 个核心 render-* 特性包 (含 tests.rs)
-│   ├── render_thread.rs            # RenderThread bounded(1) 异步帧循环、单调提交号 frame_slot 轮转、着色器热重载与截帧回读
-│   └── runtime.rs                  # EngineRuntime 主门面、SceneHost 实现、load_scene() 与 BuiltinStep 分发 (含 tests.rs)
-│       ├── types.rs & frame.rs     # EngineConfig, FrameOutcome, 帧推进与 WorldExtractor 驱动的 RenderSnapshot 提取
-│       ├── physics.rs              # PhysicsReceive / Feedback / Writeback / Simulation 跨线程同步
-│       ├── movement.rs             # WorkerPool 并行 Mover 扫掠与地面反作用冲量汇聚
-│       │   └── animation.rs        # StepGraph 固定步根运动双向握手与 MoverUafCheckpoint 单元测试
-│       ├── animation.rs            # EvaluateAnimation 主调度入口
-│       │   ├── demand.rs           # 屏幕像素高度迟滞分级、RigConsumers 末端骨骼裁剪与 UAFMass 远景人群判定
-│       │   └── publication.rs      # 调色板写入、N-2 切片复用与 UAFMass 相位桶共享发布
-│       └── inspection.rs           # Studio UI 区块/实体实时检查快照生成
+│   ├── render_thread.rs            # RenderThread bounded(1) 异步帧循环（接收插件增强后的 RenderSystemGraph）、单调 frame_slot 轮转与热重载
+│   └── runtime.rs                  # 瘦身组合根 EngineRuntime (sim: SimRuntime + render_thread + reconstruction + studio)、SceneHost 与 load_scene()
+│       ├── types.rs                # EngineConfig (含 plugins 列表与 with_plugin), FrameOutcome, PreparedSurface
+│       └── inspection.rs           # Studio UI 命令分派与区块/实体实时检查遥测发布
 └── tests/
-    └── module_boundaries.rs        # 强制验证全工作区单向依赖、传递零 GPU 隔离与零 Vulkan 泄漏边界测试
+    └── module_boundaries.rs        # 强制验证全工作区单向依赖、零 GPU/零 engine-world 传递隔离与零 Vulkan 泄漏边界测试
 ```
 
 ---

@@ -6,7 +6,7 @@ mod tests;
 use engine_mover::{GraphMove, GraphStep, ModeId, MoverSyncState, ResolvedStep, StepGraph};
 use engine_uaf::{GraphDrive, StepRig};
 
-pub use engine_sim::AgentGraphStep;
+pub use crate::AgentGraphStep;
 
 pub(crate) struct FixedJob<'a> {
     pub actor: &'a mut UafInstance,
@@ -91,7 +91,7 @@ impl StepGraph for Driver<'_, '_> {
     fn propose(&mut self, s: GraphStep<'_>) -> Option<GraphMove> {
         let actor = &mut *self.job.actor;
         let mode = actor.simulation()?.drive();
-        crate::runtime::animation::set_gait(actor, self.bank, self.hint, s.state.velocity);
+        crate::sim_runtime::animation::set_gait(actor, self.bank, self.hint, s.state.velocity);
         self.behavior.animation_step(AgentGraphStep {
             id: s.step_id,
             dt: s.dt,

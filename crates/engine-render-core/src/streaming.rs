@@ -224,6 +224,15 @@ pub struct GpuStreamStats {
     pub tess_occluded_patches: u32,
 }
 
+impl GpuStreamStats {
+    /// Total allocated `.ndag` v13 geometry pool bytes (Root 64 KiB + Streaming 128 KiB pages).
+    pub fn geom_pool_bytes(&self) -> u64 {
+        u64::from(self.geom_root_pages_capacity) * engine_assets::ROOT_PAGE_BYTES as u64
+            + u64::from(self.geom_stream_pages_capacity)
+                * engine_assets::STREAMING_PAGE_BYTES as u64
+    }
+}
+
 /// Render-thread owner of the 64 MiB DMA `StagingRingBuffer` and unified GPU streaming stats.
 pub struct GpuTransferStaging {
     pub staging: StagingRingBuffer,

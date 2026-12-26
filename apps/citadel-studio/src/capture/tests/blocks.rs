@@ -183,8 +183,8 @@ fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
         )
         .id;
     static_scene::install_cells(
-        &mut engine.world,
-        &engine.assets,
+        &mut engine.sim.world,
+        &engine.sim.assets,
         [ChunkBlueprint {
             shared_entities: [(2., 1.5, 0.), (4., 1.5, 0.47), (6., -1.5, -0.2)]
                 .map(|(x, scale_x, yaw)| EntitySpawnDesc {

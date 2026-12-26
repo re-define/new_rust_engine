@@ -87,7 +87,7 @@ fn compare_hlod_cuts(local_shadows: LocalShadows) -> Result<()> {
             } else {
                 FrameInput::WARMUP
             };
-            let cel = sky.publish_daylight(&mut engine.world, engine.hour_override, false, input);
+            let cel = sky.publish_daylight(&mut engine.sim.world, engine.studio.hour_override, false, input);
             let camera = make_camera(scene.camera(), view, run.size, run.size, &cel, [0.; 2]);
             let out = engine.step_frame(camera, input, step >= -1, None, cel.phase)?;
             if step < -1 {

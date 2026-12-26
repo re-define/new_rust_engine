@@ -1,5 +1,5 @@
 use super::*;
-use engine_render_core::RenderSnapshot;
+use engine_render_api::{RenderSnapshot, SnapshotBuffers};
 use engine_world::StreamingStats;
 
 /// Only transient products live here. Large allocations are returned via the
@@ -18,12 +18,21 @@ pub(super) struct Frame<'a> {
     pub(super) skins: Vec<Mat4>,
     pub(super) foliage: (Option<u32>, Option<u32>),
     pub(super) snapshot: Option<RenderSnapshot>,
+    pub(super) selected_entity: Option<EntityId>,
+    pub(super) use_scene_camera: bool,
+    pub(super) recycled_buffers: SnapshotBuffers,
+    pub(super) prepare_camera: &'a mut dyn FnMut(&mut CameraSnapshot, u64),
 }
+
 impl<'a> Frame<'a> {
     pub(super) fn new(
         ctx: SystemContext,
         camera: &'a CameraSnapshot,
         mut physics: PhysicsInputBuffer,
+        selected_entity: Option<EntityId>,
+        use_scene_camera: bool,
+        recycled_buffers: SnapshotBuffers,
+        prepare_camera: &'a mut dyn FnMut(&mut CameraSnapshot, u64),
     ) -> Self {
         physics.clear();
         physics.viewer_origin = Some(ctx.simulation_origin);
@@ -41,10 +50,15 @@ impl<'a> Frame<'a> {
             skins: vec![],
             foliage: (None, None),
             snapshot: None,
+            selected_entity,
+            use_scene_camera,
+            recycled_buffers,
+            prepare_camera,
         }
     }
 }
-impl EngineRuntime {
+
+impl SimRuntime {
     pub(super) fn stream_world(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let ctx = frame.ctx;
         let dt = ctx.time.input.view_dt();
@@ -94,6 +108,7 @@ impl EngineRuntime {
         }
         Ok(())
     }
+
     pub(super) fn migrate(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         self.world.propagate_hierarchy_transforms();
         let late = self.world.migrate_dirty()?;
@@ -101,11 +116,11 @@ impl EngineRuntime {
         self.world.last_streaming_stats.migrations_this_frame = frame.stream.migrations_this_frame;
         Ok(())
     }
+
     pub(super) fn extract_render_snapshot(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let mut camera = frame.camera.clone();
-        self.reconstruction
-            .prepare_camera(&mut camera, frame.ctx.time.frame_id);
-        if self.use_scene_camera
+        (frame.prepare_camera)(&mut camera, frame.ctx.time.frame_id);
+        if frame.use_scene_camera
             && let Some(controls) = self.world.resource::<crate::SceneControls>()
         {
             (camera.world_pos, camera.target) = controls.view;
@@ -145,7 +160,7 @@ impl EngineRuntime {
                 foliage_skin_base,
                 prev_foliage_skin_base,
                 skin_matrices,
-                selected_entity: self.selected_entity,
+                selected_entity: frame.selected_entity,
                 extensions,
             },
         );

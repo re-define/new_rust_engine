@@ -159,7 +159,7 @@ fn targets(
     first..dst.len()
 }
 
-impl EngineRuntime {
+impl SimRuntime {
     pub(super) fn refresh_agents(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         // Authoritative activation bands live directly in `World` resources (single source of
         // truth with automatic resource change-tick invalidation).
@@ -492,7 +492,7 @@ impl EngineRuntime {
                 };
                 // The animation worker handles transitions and hit/landing deadlines.
                 let critical = simulated
-                    || self.selected_entity == Some(id)
+                    || frame.selected_entity == Some(id)
                     || !controller.warp_targets.is_empty()
                     || !mover.state.grounded
                     || mover.sliding()

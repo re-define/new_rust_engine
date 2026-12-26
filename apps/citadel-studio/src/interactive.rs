@@ -103,16 +103,16 @@ pub(super) fn run_interactive_studio(
                 let view = controller.step(input.view_dt(), scene.camera().tour_seconds, |t| {
                     packages::scene_view(&scene, &engine, t)
                 });
-                engine.tour_enabled = controller.touring();
-                engine.use_scene_camera = controller.following_scene();
-                engine.camera_fly_speed = controller.speed();
+                engine.studio.tour_enabled = controller.touring();
+                engine.studio.use_scene_camera = controller.following_scene();
+                engine.studio.camera_fly_speed = controller.speed();
 
                 let cel = clock.publish_daylight(
-                    &mut engine.world, engine.hour_override, engine.day_cycle_enabled, input,
+                    &mut engine.sim.world, engine.studio.hour_override, engine.studio.day_cycle_enabled, input,
                 );
                 let offset = jitter(engine.frame_time().frame_id as u32, width, height);
                 let cam = make_camera(
-                    scene.camera(), view, run.size, engine.viewport_extent, &cel, offset,
+                    scene.camera(), view, run.size, engine.studio.viewport_extent, &cel, offset,
                 );
                 if let Err(e) = engine.step_frame(cam, input, false, Some(&mut engine_bridge), cel.phase) {
                     eprintln!("step_frame error: {e:#}");

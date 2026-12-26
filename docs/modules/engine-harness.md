@@ -7,7 +7,7 @@
 
 ## 1. 模块定位与核心职责
 
-`engine-harness` 位于 `engine-runtime`、`engine-render-core` 与 `engine-world` 之上，但**零依赖 `engine-ui` 与 `gpui`**，专职承载无窗口自动化评测、可复现诊断导出与纯 Rust 视频录制能力：
+`engine-harness` 位于 `engine-runtime`、`engine-render-api` 与 `engine-world` 之上，**零依赖 `engine-ui`、`gpui`、`engine-uaf`、`engine-assets` 与 `engine-render-core`**，专职承载无窗口自动化评测、可复现诊断导出与纯 Rust 视频录制能力：
 
 1. **多队列 GPU 时间戳剖析与分位数聚合（`gpu_report`）**：按硬件队列、命令族与帧内出现次序（1-based `occurrence`）聚合每个 GPU Pass 的均值 / P95 / 峰值耗时。
 2. **88 列帧对齐显存与流送池追踪及堆布局快照（`memory_report`）**：统一输出驱动预算、14 类 `MemoryClass` 实时/峰值分配、RDG 瞬态别名节省及 NDAG/SVT/VSM 物理页池状态。
@@ -15,13 +15,13 @@
 4. **图像无关的逻辑静态放置流送与 HLOD 覆盖率审计（`stream_report`）**：在解析相机视锥内对 authored ECS 实体、`FastGeo` 页与 `StaticScene` HLOD 树割做跨帧对称差分，精准捕获流送漏载、表达跳变与最大可见像素误差。
 5. **完整无头评测/抓帧/闪烁审计/录屏执行器（`benchmark`、`capture`、`camera`、`graphs::capture_system_graphs`、`video`）**：承接无头基准测试主循环、收敛静帧抓取（`run_shots`）、4 组对照 16 帧亮度反转闪烁审计（`run_flicker_audit`）、系统图帧冻结导出以及 **O(1) 常驻内存流式落盘**的原生 H.264 MP4 录制（`Mp4VideoRecorder` 首帧延迟开启 `Mp4Writer<BufWriter<File>>` 逐帧直接写盘，无需 `ffmpeg` 或 `libclang`）。
 
-> **CI 边界红线**（[`module_boundaries.rs`](../../crates/engine-runtime/tests/module_boundaries.rs)）：`engine-harness` 严禁依赖 `engine-ui` 或 `gpui`。
+> **CI 边界红线**（[`module_boundaries.rs`](../../crates/engine-runtime/tests/module_boundaries.rs)）：`engine-harness` 严禁依赖 `engine-ui`、`gpui`、`engine-uaf`、`engine-assets` 或 `engine-render-core`，统一通过 `engine-runtime` 与零 Vulkan `engine-render-api` 门面采集指标。
 
 ---
 
 ## 2. 依赖关系与真实源码布局
 
-- **`Cargo.toml` 生产依赖**：`anyhow`、`engine-assets`、`engine-core`、`engine-render-core`、`engine-runtime`、`engine-uaf`、`engine-world`、`glam`、`image`、`mp4`、`openh264`、`serde_json`。
+- **`Cargo.toml` 生产依赖**：`anyhow`、`engine-core`、`engine-render-api`、`engine-runtime`、`engine-world`、`glam`、`image`、`mp4`、`openh264`、`serde_json`。
 
 | 源码文件 | 核心公开类型与函数 | 职责说明 |
 | :--- | :--- | :--- |

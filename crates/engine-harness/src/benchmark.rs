@@ -6,7 +6,7 @@ mod stats;
 use crate::camera::{jitter, make_camera, prime_view, scene_view};
 use crate::{gpu_report, memory_report, stream_report};
 use anyhow::Result;
-use engine_render_core::GeometryTuning;
+use engine_render_api::GeometryTuning;
 use engine_runtime::{
     EngineRuntime, FrameInput, GpuProfileMode, Trace,
     scene::{SceneClock, ScenePackage},
@@ -59,7 +59,7 @@ pub fn run_benchmark(
     let geometry = options.geometry;
     engine.render_config.geometry = geometry;
     println!("NDAG settings {geometry:?}");
-    engine.use_scene_camera = true;
+    engine.studio.use_scene_camera = true;
     let start = scene_view(scene, engine, 0.);
     {
         let _scope = trace.startup().span("Startup", "PrimeView");
@@ -72,9 +72,9 @@ pub fn run_benchmark(
     // Warmup 10 frames so pipelines, meshes, mipmaps & streaming settle, then flush cleanly before timing
     for _ in 0..WARMUP_FRAMES {
         let cel = clock.publish_daylight(
-            &mut engine.world,
-            engine.hour_override,
-            engine.day_cycle_enabled,
+            &mut engine.sim.world,
+            engine.studio.hour_override,
+            engine.studio.day_cycle_enabled,
             input,
         );
         let (eye, target) = scene.sample_camera(0.0);
@@ -120,9 +120,9 @@ pub fn run_benchmark(
     for f in 0..frames {
         let progress = f as f32 / frames.max(1) as f32;
         let cel = clock.publish_daylight(
-            &mut engine.world,
-            engine.hour_override,
-            engine.day_cycle_enabled,
+            &mut engine.sim.world,
+            engine.studio.hour_override,
+            engine.studio.day_cycle_enabled,
             input,
         );
         let (eye, target) = scene_view(scene, engine, progress);

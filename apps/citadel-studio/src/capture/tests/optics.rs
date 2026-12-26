@@ -42,11 +42,11 @@ fn fixture_sized(
     };
     let (mut engine, mut clock) = packages::load_offscreen(&scene, &root.join("assets"), &run)?;
     engine.synchronous_streaming = true;
-    engine.use_scene_camera = true;
+    engine.studio.use_scene_camera = true;
     engine.render_config.enable_taa = false;
     let cel = clock.publish_daylight(
-        &mut engine.world,
-        engine.hour_override,
+        &mut engine.sim.world,
+        engine.studio.hour_override,
         false,
         FrameInput::WARMUP,
     );

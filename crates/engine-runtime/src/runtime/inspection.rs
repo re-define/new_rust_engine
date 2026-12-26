@@ -2,9 +2,12 @@
 //! No chunk collection or formatting is needed in a headless frame.
 use super::*;
 use crate::telemetry::{
-    ChunkEntityEntry, ChunkInspectorSnapshot, FrameTimingSample, StudioControlState,
-    TelemetrySections, TelemetrySnapshot, UiCommand,
+    ChunkEntityEntry, ChunkInspectorSnapshot, ChunkSummaryItem, FrameTimingSample,
+    StudioControlState, TelemetrySections, TelemetrySnapshot, UiCommand,
 };
+use engine_core::{EntityId, EntityTags};
+use engine_world::StreamingStats;
+use std::time::Instant;
 
 impl EngineRuntime {
     pub fn drain_ui_commands(&mut self, bridge: &mut EngineBridgeEnd) -> bool {
@@ -37,22 +40,24 @@ impl EngineRuntime {
         keep_running
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn publish_telemetry(
         &mut self,
         br: &mut EngineBridgeEnd,
-        frame: &Frame<'_>,
+        stream_stats: &StreamingStats,
+        hour_of_day: f32,
+        active_npcs: u32,
         outcome: &FrameOutcome,
         active_lights: u32,
         celestial_phase: &str,
     ) {
         let now = Instant::now();
-        let mut raw_wall_ms = self.smoothed_wall_ms;
-        if let Some(prev) = self.last_frame_instant.replace(now) {
+        let mut raw_wall_ms = self.studio.smoothed_wall_ms;
+        if let Some(prev) = self.studio.last_frame_instant.replace(now) {
             let wall_ms = (now.duration_since(prev).as_secs_f32() * 1000.0).clamp(0.5, 250.0);
             raw_wall_ms = wall_ms;
-            self.smoothed_wall_ms = self.smoothed_wall_ms * 0.85 + wall_ms * 0.15;
+            self.studio.smoothed_wall_ms = self.studio.smoothed_wall_ms * 0.85 + wall_ms * 0.15;
         }
-        let stream_stats = &frame.stream;
         let metrics = &outcome.metrics;
         let gpu_profile = self.render_thread.gpu_profiler.latest();
         let gpu_ms = gpu_profile
@@ -64,13 +69,14 @@ impl EngineRuntime {
                     .sum::<f64>() as f32
             })
             .unwrap_or(0.0);
-        self.frame_timeline.push(FrameTimingSample {
+        let phys_out = self.sim.last_physics_output();
+        self.studio.frame_timeline.push(FrameTimingSample {
             frame_id: outcome.time.frame_id,
             gt_ms: outcome.gt_ms,
             rt_ms: metrics.rt_ms,
             rhi_ms: metrics.rhi.last_submit_ms,
             gpu_ms,
-            phys_ms: self.last_physics_output.step_ms,
+            phys_ms: phys_out.step_ms,
             frame_ms: raw_wall_ms,
             hitch: false,
         });
@@ -94,7 +100,8 @@ impl EngineRuntime {
                 touches_async: b.async_start.is_some(),
             })
             .collect();
-        self.frame_timeline
+        self.studio
+            .frame_timeline
             .update_rdg_summary(engine_telemetry::RdgTelemetrySummary {
                 transient_physical_bytes: transient_physical,
                 transient_saved_bytes: metrics.rdg.transient_heap_saved_bytes,
@@ -115,15 +122,16 @@ impl EngineRuntime {
                 barriers_submitted: metrics.rhi.barriers_submitted,
                 gantt,
             });
-        self.environment_controls.hour_of_day = frame.camera.hour_of_day;
-        let controls = self.world.resource::<crate::SceneControls>();
+        self.studio.environment_controls.hour_of_day = hour_of_day;
+        let controls = self.sim.world.resource::<crate::SceneControls>();
         // Refresh the full World Partition grid summary every 4 frames or on chunk transition
-        if self.cached_chunk_summary.is_empty()
+        if self.studio.cached_chunk_summary.is_empty()
             || outcome.time.frame_id.is_multiple_of(4)
             || stream_stats.chunks_loaded_this_frame > 0
             || stream_stats.chunks_unloaded_this_frame > 0
         {
-            self.cached_chunk_summary = self
+            self.studio.cached_chunk_summary = self
+                .sim
                 .world
                 .chunk_grid_summary()
                 .into_iter()
@@ -136,10 +144,10 @@ impl EngineRuntime {
                 })
                 .collect();
         }
-        let cam_cc = self.world.chunk_coord_for_pos(outcome.rendered_view.0);
+        let cam_cc = self.sim.world.chunk_coord_for_pos(outcome.rendered_view.0);
         let inspected_chunk = self.build_inspected_chunk_snapshot();
         let slot = br.telemetry_tx.write_slot_mut();
-        let frame_ms = self.smoothed_wall_ms.max(0.1);
+        let frame_ms = self.studio.smoothed_wall_ms.max(0.1);
         *slot = TelemetrySnapshot {
             time: outcome.time,
             query_stamp: outcome.query_stamp,
@@ -150,7 +158,7 @@ impl EngineRuntime {
             rhi_ms: metrics.rhi.last_submit_ms,
             gpu_profile,
             gpu_memory: metrics.gpu_memory,
-            phys_ms: self.last_physics_output.step_ms,
+            phys_ms: phys_out.step_ms,
             cpu_blocks_used: self.world.arena().used_blocks_count(),
             cpu_blocks_total: self.world.arena().total_blocks(),
             activated_chunks: stream_stats.activated_chunks,
@@ -169,21 +177,21 @@ impl EngineRuntime {
             svt_tiles_resident: metrics.gpu_stream.svt_tiles_resident,
             svt_tiles_uploaded: metrics.gpu_stream.svt_tiles_uploaded_this_frame,
             active_lights,
-            active_npcs: frame.active,
-            active_physics_bodies: self.last_physics_output.active_body_count,
+            active_npcs,
+            active_physics_bodies: phys_out.active_body_count,
             rdg_executed_passes: metrics.rdg.executed_passes as u32,
             rdg_culled_passes: metrics.rdg.culled_dead_passes as u32,
             secondary_cmdbufs: metrics.rhi.secondary_cmdbufs_executed,
-            hour_of_day: frame.camera.hour_of_day,
+            hour_of_day,
             celestial_phase: celestial_phase.to_owned(),
             gpu_name: self.render_thread.device_name.clone(),
-            tour_enabled: self.tour_enabled,
+            tour_enabled: self.studio.tour_enabled,
             scene_hints: controls.map(|c| c.hints),
             scene_status: controls.map(|c| c.status),
-            camera_fly_speed: self.camera_fly_speed,
-            chunks: Arc::clone(&self.cached_chunk_summary),
+            camera_fly_speed: self.studio.camera_fly_speed,
+            chunks: Arc::clone(&self.studio.cached_chunk_summary),
             inspected_chunk,
-            selected_entity: self.selected_entity,
+            selected_entity: self.studio.selected_entity,
             selected_details: self.describe_selected_entity(),
             sections: {
                 let mut sections = TelemetrySections::default();
@@ -194,10 +202,10 @@ impl EngineRuntime {
                         engine_render_core::DenoiseMode::Off
                     ),
                     taa_enabled: self.render_config.enable_taa,
-                    day_cycle_enabled: self.day_cycle_enabled,
+                    day_cycle_enabled: self.studio.day_cycle_enabled,
                 });
-                sections.insert(self.environment_controls);
-                sections.insert(self.frame_timeline.clone());
+                sections.insert(self.studio.environment_controls);
+                sections.insert(self.studio.frame_timeline.clone());
                 sections
             },
         };
@@ -243,7 +251,7 @@ impl EngineRuntime {
     }
 
     fn build_inspected_chunk_snapshot(&self) -> Option<ChunkInspectorSnapshot> {
-        let target = self.inspected_chunk_target?;
+        let target = self.studio.inspected_chunk_target?;
         let (coord_ivec, coord_arr, coord_y, is_persistent) = match target {
             Some([gx, gy, gz]) => (Some(glam::IVec3::new(gx, gy, gz)), [gx, gz], gy, false),
             None => (None, [0, 0], 0, true),
@@ -275,7 +283,7 @@ impl EngineRuntime {
     }
 
     fn describe_selected_entity(&self) -> Vec<String> {
-        let Some(id) = self.selected_entity else {
+        let Some(id) = self.studio.selected_entity else {
             return vec!["Click any entity in a chunk to inspect".into()];
         };
         let mut lines = Vec::new();

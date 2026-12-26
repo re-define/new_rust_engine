@@ -26,7 +26,7 @@ pub fn luma(rgba: &[u8]) -> f64 {
     0.2126 * rgba[0] as f64 + 0.7152 * rgba[1] as f64 + 0.0722 * rgba[2] as f64
 }
 
-pub fn settled(stream: &engine_render_core::GpuStreamStats) -> bool {
+pub fn settled(stream: &engine_runtime::GpuStreamStats) -> bool {
     stream.geom_pages_uploaded_this_frame == 0
         && stream.geom_io_pending == 0
         && stream.svt_tiles_uploaded_this_frame == 0
@@ -55,7 +55,7 @@ pub fn settle_view(
         } else {
             FrameInput::WARMUP
         };
-        let cel = sky.publish_daylight(&mut engine.world, engine.hour_override, false, input);
+        let cel = sky.publish_daylight(&mut engine.sim.world, engine.studio.hour_override, false, input);
         let camera = make_camera(
             scene.camera(),
             view,
@@ -88,7 +88,7 @@ pub fn run_shots(
     let [w, h] = size;
     std::fs::create_dir_all(dir)?;
     engine.synchronous_streaming = true;
-    engine.use_scene_camera = true;
+    engine.studio.use_scene_camera = true;
     if positions.is_empty() {
         positions.extend(clock.audit_shots.iter().map(|s| s.1));
     }
@@ -153,7 +153,7 @@ pub fn run_flicker_audit(
         } else {
             FrameInput::offline(30)?
         };
-        engine.day_cycle_enabled = moving_sun;
+        engine.studio.day_cycle_enabled = moving_sun;
         let (eye, target) = scene.sample_camera(progress);
         prime_view(&mut engine.world, scene.camera(), (eye, target), size)?;
         let warmup = if held || matches!(sampling, Sampling::Steady) {
@@ -168,9 +168,9 @@ pub fn run_flicker_audit(
                 input
             };
             let cel = clock.publish_daylight(
-                &mut engine.world,
-                engine.hour_override,
-                engine.day_cycle_enabled,
+                &mut engine.sim.world,
+                engine.studio.hour_override,
+                engine.studio.day_cycle_enabled,
                 input,
             );
             let cam = make_camera(
@@ -195,9 +195,9 @@ pub fn run_flicker_audit(
         );
         for f in 0..16u32 {
             let cel = clock.publish_daylight(
-                &mut engine.world,
-                engine.hour_override,
-                engine.day_cycle_enabled,
+                &mut engine.sim.world,
+                engine.studio.hour_override,
+                engine.studio.day_cycle_enabled,
                 input,
             );
             let offset = if !matches!(sampling, Sampling::Fixed) {
@@ -283,7 +283,7 @@ pub fn run_video_capture(
 
     let start = scene_view(scene, engine, 0.);
     engine.synchronous_streaming = true;
-    engine.use_scene_camera = true;
+    engine.studio.use_scene_camera = true;
     clock.apply_video_duration(seconds);
     println!(
         "Built {} in {:.2}s | GPU: {} | Entities: {} | 64KiB Blocks: {}/{}",
@@ -340,9 +340,9 @@ pub fn run_video_capture(
     for f in 0..total_frames {
         let progress = f as f32 / (total_frames.saturating_sub(1).max(1) as f32);
         let cel = clock.publish_daylight(
-            &mut engine.world,
-            engine.hour_override,
-            engine.day_cycle_enabled,
+            &mut engine.sim.world,
+            engine.studio.hour_override,
+            engine.studio.day_cycle_enabled,
             input,
         );
         let (eye, target) = scene_view(scene, engine, progress);

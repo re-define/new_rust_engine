@@ -184,23 +184,9 @@ pub(super) fn print_summary(
         );
     }
     if !cpu.visited.is_empty() {
-        let counts = engine_uaf::AnimState::ALL.map(|state| {
-            let n = cpu
-                .visited
-                .iter()
-                .filter(|&&(v, ..)| v & (1 << state.id()) != 0)
-                .count();
-            format!("{state:?} {n}")
-        });
-        let hits = cpu
-            .visited
-            .iter()
-            .filter(|&&(v, ..)| v & (1 << 15) != 0)
-            .count();
         println!(
-            "Animation actors: {} | Hit {hits} / {}",
-            counts.join(" | "),
-            cpu.visited.len()
+            "Animation actors: {}",
+            engine_runtime::format_visited_anim_states(&cpu.visited)
         );
     }
     println!(
@@ -458,7 +444,7 @@ pub(super) fn print_summary(
         (r.sum_bin_pixels[3] as f64 / n) / 1e3,
         (r.sum_bin_pixels[4] as f64 / n) / 1e3,
         (r.sum_bin_pixels[5] as f64 / n) / 1e3,
-        (r.sum_bin_pixels[engine_render_core::layout::MATERIAL_PBR_EXTENDED] as f64 / n) / 1e3,
+        (r.sum_bin_pixels[engine_render_api::layout::MATERIAL_PBR_EXTENDED] as f64 / n) / 1e3,
         last_stream.pooled_meshes,
         last_stream.pooled_materials,
         last_stream.virtual_textures_registered,
@@ -481,10 +467,7 @@ pub(super) fn print_summary(
         r.page_peaks,
         r.peak_bias,
     );
-    let pool_bytes = u64::from(last_stream.geom_root_pages_capacity)
-        * engine_assets::ROOT_PAGE_BYTES as u64
-        + u64::from(last_stream.geom_stream_pages_capacity)
-            * engine_assets::STREAMING_PAGE_BYTES as u64;
+    let pool_bytes = last_stream.geom_pool_bytes();
     println!(
         "GPU Streaming   : BC7/BC5 SVT Tiles {}/{} (hits {}, mipBias {:.2}) | NDAG v13 GeomPages Root {}/{} + Stream {}/{} (active {}, streamed {}, retired {}, evicted {}, ioPend {}, VRAM slots {:.1}/{:.1} MiB, stream payload {:.1} MiB)",
         last_stream.svt_tiles_resident,

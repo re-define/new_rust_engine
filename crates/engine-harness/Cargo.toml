@@ -5,11 +5,9 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-engine-assets.workspace = true
 engine-core.workspace = true
-engine-render-core.workspace = true
+engine-render-api.workspace = true
 engine-runtime.workspace = true
-engine-uaf.workspace = true
 engine-world.workspace = true
 glam.workspace = true
 image.workspace = true

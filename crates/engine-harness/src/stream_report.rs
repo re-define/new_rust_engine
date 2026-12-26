@@ -3,7 +3,7 @@
 //! the current camera against both sets, so merely panning is not a removal.
 use anyhow::Result;
 use engine_core::{AssetId, EntityId, EntityTags as T};
-use engine_render_core::CameraSnapshot;
+use engine_render_api::CameraSnapshot;
 use engine_world::static_scene::StaticScene;
 use engine_world::{MaterialComponent, MeshComponent, VisibilityComponent, World};
 use glam::{DVec3, DVec4, Mat3};

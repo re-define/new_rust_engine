@@ -58,7 +58,7 @@ fn afterlight_delivery_motion() -> Result<()> {
         } else {
             FrameInput::offline(30)?
         };
-        let cel = sky.publish_daylight(&mut engine.world, engine.hour_override, false, input);
+        let cel = sky.publish_daylight(&mut engine.sim.world, engine.studio.hour_override, false, input);
         let camera = make_camera(scene.camera(), view, run.size, run.size, &cel, [0.; 2]);
         let out = engine.step_frame(camera, input, false, None, cel.phase)?;
         assert_eq!(out.metrics.gpu_stream.static_blocks.skipped_transitions, 0);
@@ -146,7 +146,7 @@ fn afterlight_mixed_graph_clocks_count_actual_work() -> Result<()> {
     let mut advance =
         |engine: &mut engine_runtime::EngineRuntime, input: FrameInput| -> Result<_> {
             let before: u64 = engine.npcs().map(|a| a.uaf.last_evaluation.revision).sum();
-            let cel = sky.publish_daylight(&mut engine.world, engine.hour_override, false, input);
+            let cel = sky.publish_daylight(&mut engine.sim.world, engine.studio.hour_override, false, input);
             let camera = make_camera(scene.camera(), view, run.size, run.size, &cel, [0.; 2]);
             let out = engine.step_frame(camera, input, false, None, cel.phase)?;
             let after: u64 = engine.npcs().map(|a| a.uaf.last_evaluation.revision).sum();

@@ -223,8 +223,11 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
                     "engine-baker must remain pure-CPU headless with zero GPU/UI/video deps: {name} -> {to}"
                 ),
                 "engine-harness" => assert!(
-                    !matches!(to, "engine-ui" | "gpui"),
-                    "engine-harness must remain headless with zero UI deps: {name} -> {to}"
+                    !matches!(
+                        to,
+                        "engine-ui" | "gpui" | "engine-uaf" | "engine-assets" | "engine-render-core"
+                    ),
+                    "engine-harness must remain headless and use engine-runtime / engine-render-api facades: {name} -> {to}"
                 ),
                 "engine-world" => assert!(
                     !matches!(

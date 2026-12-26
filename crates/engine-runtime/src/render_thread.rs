@@ -80,17 +80,18 @@ pub struct RenderThread {
 }
 
 impl RenderThread {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         device: Arc<VulkanDevice>,
         assets: Arc<AssetRegistry>,
         workers: Arc<WorkerPool>,
         cfg: &crate::EngineConfig,
+        pipeline: RenderSystemGraph,
         swapchain: Option<VulkanSwapchain>,
         io: engine_jobs::io::IoPool,
         reconstruction: engine_render_core::reconstruction::Reconstruction,
     ) -> Result<Self> {
         let (width, height) = (cfg.width, cfg.height);
-        let make_pipeline = cfg.pipeline;
         let dag_cache_dir = cfg.dag_cache_dir.clone();
         let device_name = device.device_name.clone();
         let render_device = Arc::clone(&device);
@@ -111,7 +112,6 @@ impl RenderThread {
                 let init = (|| -> Result<_> {
                     let trace = device.trace.clone();
                     let _scope = trace.startup().span("Startup", "RenderThread");
-                    let pipeline = make_pipeline();
                     pipeline.validate()?;
                     let transient_plan = pipeline.transient_lifetimes()?;
                     let bindless = BindlessHeap::new(Arc::clone(&device))?;

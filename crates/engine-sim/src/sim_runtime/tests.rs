@@ -117,3 +117,97 @@ fn controller_batch_preserves_actor_order_and_honors_serial_behaviors() {
     assert_eq!(serial[5].2, None);
     assert_eq!(serial, simulate(true));
 }
+
+#[test]
+fn sim_runtime_steps_physics_mover_and_extracts_snapshot_pure_cpu() -> Result<()> {
+    struct WalkForward;
+    impl AgentBehavior for WalkForward {
+        fn update(&mut self, _agent: AgentUpdate<'_>) -> AgentMotion {
+            AgentMotion {
+                input: engine_mover::MoverInputCmd {
+                    move_intent: Vec3::Z,
+                    look_dir: Vec3::Z,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+    }
+
+    let mut sim = SimRuntime::new(SimConfig {
+        worker_threads: 2,
+        world_arena_mib: 8,
+        ..Default::default()
+    })?;
+    sim.synchronous_streaming = true;
+    let floor_mesh = sim
+        .assets
+        .insert_named("cpu_floor", engine_assets::primitives::unit_cube());
+    let floor = sim.world.spawn(engine_world::EntitySpawnDesc {
+        mesh: floor_mesh.id,
+        world_position: DVec3::new(0.0, -0.5, 0.0),
+        scale: Vec3::new(40.0, 1.0, 40.0),
+        tags: EntityTags::VISIBLE | EntityTags::PHYSICS_CAPABLE,
+        ..Default::default()
+    })?;
+    sim.register_physics_body(PhysicsBodySpawn {
+        entity: floor,
+        kind: engine_physics::BodyKind::Static,
+        position: DVec3::new(0.0, -0.5, 0.0),
+        rotation: Quat::IDENTITY,
+        shape: engine_physics::PhysicsShape::cuboid([20.0, 0.5, 20.0]),
+        mass: 0.0,
+        friction: 0.8,
+        restitution: 0.0,
+        linear_velocity: Vec3::ZERO,
+        angular_velocity: Vec3::ZERO,
+    });
+
+    let actor = sim.world.spawn(engine_world::EntitySpawnDesc {
+        mesh: floor_mesh.id,
+        world_position: DVec3::new(0.0, 0.05, 0.0),
+        tags: EntityTags::VISIBLE | EntityTags::MOVABLE | EntityTags::PHYSICS_CAPABLE,
+        ..Default::default()
+    })?;
+    assert!(sim.add_agent(NpcAgent {
+        entity: actor,
+        mover: MoverComponent::new(actor, DVec3::new(0.0, 0.05, 0.0), Quat::IDENTITY),
+        uaf: UafInstance::new(actor, 1, 0.0, false),
+        mesh_root_rot: Quat::IDENTITY,
+        behavior: Box::new(WalkForward),
+        warp_targets: Vec::new(),
+    }));
+
+    let cam = CameraSnapshot {
+        world_pos: DVec3::new(0.0, 4.0, -8.0),
+        target: DVec3::new(0.0, 1.0, 0.0),
+        fov_y_rad: 1.0,
+        near: 0.1,
+        aspect: 16.0 / 9.0,
+        width: 1280,
+        height: 720,
+        hour_of_day: 12.0,
+        sun_toward_sky: Vec3::Y,
+        moon_toward_sky: Vec3::NEG_Y,
+        wind_strength: 0.25,
+        exposure_ev: 0.0,
+        jitter_ndc: [0.0, 0.0],
+    };
+
+    let mut last_instances = 0usize;
+    for _ in 0..8 {
+        let out = sim.step_cpu(cam.clone(), FrameInput::BENCHMARK)?;
+        last_instances = out.snapshot.scene.instance_count();
+        sim.recycle_snapshot_buffers(out.snapshot.into_buffers());
+    }
+    let moved_z = sim.agent(actor).expect("live actor").mover.state.position.z;
+    assert!(
+        moved_z > 0.1,
+        "pure-CPU SimRuntime must advance Mover forward on static floor, got z={moved_z}"
+    );
+    assert!(
+        last_instances >= 2,
+        "pure-CPU SimRuntime must emit extracted RenderSnapshot instances, got {last_instances}"
+    );
+    Ok(())
+}

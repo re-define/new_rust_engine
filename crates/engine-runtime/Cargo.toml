@@ -9,7 +9,6 @@ crossbeam-channel.workspace = true
 engine-assets.workspace = true
 engine-core.workspace = true
 engine-jobs.workspace = true
-engine-mover.workspace = true
 engine-physics.workspace = true
 engine-render-api.workspace = true
 engine-render-core.workspace = true
@@ -29,6 +28,6 @@ render-post.workspace = true
 render-shadow.workspace = true
 
 [dev-dependencies]
+engine-rhi.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
