@@ -416,6 +416,13 @@ pub(super) fn print_summary(
         r.wind[3]
     );
     println!(
+        "Ray TLAS dyn    : {:.0}/f (peak {} / cap {}) | dropped {}",
+        r.ray_dyn_sum as f64 / n,
+        r.ray_dyn_peak,
+        r.ray_dyn_cap,
+        r.ray_dyn_dropped,
+    );
+    println!(
         "Static blocks   : {pages:.1} pages/f | {rows:.0} rows/f (indexed {indexed:.0}) | HLOD {aggregates:.1}/f saved {saved:.0} rows/f | warm {warm:.1}/f | reused {reused:.0}/f patched {patches:.1}/f | {} switches | crossfade {transition:.1} extra rows/f, {} skipped frames",
         r.blocks[8], r.blocks[10]
     );

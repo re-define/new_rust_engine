@@ -304,7 +304,19 @@ impl RayScene {
 
         self.persistent.begin_frame(origin);
 
-        for item in snapshot.scene.instances() {
+        // Order dynamic instances nearest-to-camera first (prioritizing skinned characters) so
+        // near-camera actors never lose shadows or reflections under extreme crowd counts.
+        let cam_in_origin = (snapshot.camera.world_pos - origin).as_vec3();
+        let mut ordered_items: Vec<_> = snapshot.scene.instances().collect();
+        ordered_items.sort_unstable_by(|a, b| {
+            let a_char = a.skin().count > 0 && !a.geometry().wind;
+            let b_char = b.skin().count > 0 && !b.geometry().wind;
+            let da = (a.model_at(origin).w_axis.truncate() - cam_in_origin).length_squared();
+            let db = (b.model_at(origin).w_axis.truncate() - cam_in_origin).length_squared();
+            b_char.cmp(&a_char).then_with(|| da.total_cmp(&db))
+        });
+
+        for item in ordered_items {
             let model = item.model_at(origin);
 
             let asm_id = item.geometry().assembly;
@@ -513,6 +525,7 @@ impl RayScene {
             );
         }
 
+        self.dyn_stats = self.persistent.dyn_stats();
         let prepared_gpu = self.persistent.flush_to_gpu(
             d,
             rdg,

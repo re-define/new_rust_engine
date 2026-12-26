@@ -4,7 +4,7 @@
 //! and `FastGeoStaticCluster` pages stay bit-identical across camera motion.
 //!
 //! Layout (`MAX_RAY_INSTANCES = 131_072`):
-//! - `[0 .. RAY_DYN_RESERVED)` (`0 .. 16_384`): dynamic rigid, articulated, skinned, and
+//! - `[0 .. RAY_DYN_RESERVED)` (`0 .. 65_536`): dynamic rigid, articulated, skinned, and
 //!   dynamic wind entities written per frame via compact staging patches.
 //! - `[RAY_DYN_RESERVED .. static_high_water)`: persistent static/FastGeo ray slots
 //!   allocated per `StaticPage` with O(1) free-range reuse. Steady frames emit ZERO
@@ -35,7 +35,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub(crate) const MAX_RAY_INSTANCES: usize = crate::layout::GPU_MAX_INSTANCES as usize;
-pub(crate) const RAY_DYN_RESERVED: usize = 16_384;
+pub(crate) const RAY_DYN_RESERVED: usize = 65_536;
 const MOTION_TAIL_OFFSET: u64 = ((MAX_RAY_INSTANCES + 1) * std::mem::size_of::<Binding>()) as u64;
 const MOTION_TAIL_CAPACITY: u64 = (RAY_DYN_RESERVED * (4 + 48) + 64) as u64;
 const BINDINGS_TOTAL_BYTES: u64 = MOTION_TAIL_OFFSET + MOTION_TAIL_CAPACITY;
@@ -196,6 +196,7 @@ pub(super) struct PersistentRayPool {
     emit_indices: Vec<usize>,
     wind_check_indices: Vec<usize>,
     dyn_count: usize,
+    dyn_dropped: u32,
     dyn_blas_hash: u64,
     dyn_needs_coverage: bool,
     dyn_fixed_opaque: bool,
@@ -234,6 +235,7 @@ impl Default for PersistentRayPool {
             emit_indices: Vec::new(),
             wind_check_indices: Vec::new(),
             dyn_count: 0,
+            dyn_dropped: 0,
             dyn_blas_hash: 0,
             dyn_needs_coverage: false,
             dyn_fixed_opaque: true,
@@ -287,6 +289,7 @@ impl PersistentRayPool {
         self.motion.clear();
         self.deltas.clear();
         self.dyn_count = 0;
+        self.dyn_dropped = 0;
         self.dyn_blas_hash = 0;
         self.dyn_needs_coverage = false;
         self.dyn_fixed_opaque = true;
@@ -348,9 +351,20 @@ impl PersistentRayPool {
         });
     }
 
+    /// `[emitted_dyn, capacity, dropped_dyn]` for the current frame.
+    #[inline]
+    pub(super) fn dyn_stats(&self) -> [u32; 3] {
+        [
+            self.dyn_count as u32,
+            RAY_DYN_RESERVED as u32,
+            self.dyn_dropped,
+        ]
+    }
+
     #[inline]
     pub(super) fn emit_dynamic(&mut self, model: Mat4, blas: Blas, surface: Surface) {
         if self.dyn_count >= RAY_DYN_RESERVED {
+            self.dyn_dropped = self.dyn_dropped.saturating_add(1);
             return;
         }
         let slot = self.dyn_count as u32;
@@ -391,6 +405,7 @@ impl PersistentRayPool {
         surface: Surface,
     ) {
         if self.dyn_count >= RAY_DYN_RESERVED {
+            self.dyn_dropped = self.dyn_dropped.saturating_add(1);
             return;
         }
         if previous != model && previous.is_finite() {
@@ -1079,5 +1094,28 @@ mod tests {
             .collect();
         got.sort_unstable();
         assert_eq!(got, vec![(10, 0x2000), (12, 0x1200), (13, 0x2300)]);
+    }
+
+    #[test]
+    fn dynamic_overflow_is_counted_and_static_budget_remains_ample() {
+        let mut pool = PersistentRayPool::default();
+        pool.begin_frame(DVec3::ZERO);
+        let blas = Blas {
+            address: 0x1000,
+            data: 0x2000,
+        };
+        let surf = Surface {
+            material: RayMaterial::default(),
+            tint: 0,
+            casts: true,
+        };
+        for _ in 0..(RAY_DYN_RESERVED + 5) {
+            pool.emit_dynamic(Mat4::IDENTITY, blas, surf);
+        }
+        assert_eq!(
+            pool.dyn_stats(),
+            [RAY_DYN_RESERVED as u32, RAY_DYN_RESERVED as u32, 5]
+        );
+        const { assert!(MAX_RAY_INSTANCES - RAY_DYN_RESERVED >= 65_536) };
     }
 }

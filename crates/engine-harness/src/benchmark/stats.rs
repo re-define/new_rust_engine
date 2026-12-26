@@ -70,6 +70,10 @@ pub(super) struct RenderAccum {
     pub(super) sum_instances: u64,
     pub(super) blocks: [u64; 11],
     pub(super) wind: [u64; 4],
+    pub(super) ray_dyn_sum: u64,
+    pub(super) ray_dyn_peak: u32,
+    pub(super) ray_dyn_cap: u32,
+    pub(super) ray_dyn_dropped: u64,
     pub(super) light_sum: [u64; 3],
     pub(super) peak_lights: [u32; 3],
     pub(super) peak_traditional: u32,
@@ -154,6 +158,10 @@ impl Default for RenderAccum {
             sum_instances: 0,
             blocks: [0; 11],
             wind: [0; 4],
+            ray_dyn_sum: 0,
+            ray_dyn_peak: 0,
+            ray_dyn_cap: 0,
+            ray_dyn_dropped: 0,
             light_sum: [0; 3],
             peak_lights: [0; 3],
             peak_traditional: 0,
@@ -275,6 +283,11 @@ impl RenderAccum {
             *peak = (*peak).max(v);
         }
         add_u32(&mut self.wind, gs.ray_wind);
+        let [dyn_emitted, dyn_cap, dyn_drop] = gs.ray_dyn_instances;
+        self.ray_dyn_sum += u64::from(dyn_emitted);
+        self.ray_dyn_peak = self.ray_dyn_peak.max(dyn_emitted);
+        self.ray_dyn_cap = self.ray_dyn_cap.max(dyn_cap);
+        self.ray_dyn_dropped += u64::from(dyn_drop);
         let b = gs.static_blocks;
         add_u32(
             &mut self.blocks,

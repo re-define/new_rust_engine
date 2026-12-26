@@ -71,6 +71,8 @@ pub struct GpuStreamStats {
     pub static_blocks: StaticBlockStats,
     /// Unique deformed plant poses, their triangle count, placements and cold builds.
     pub ray_wind: [u32; 4],
+    /// `[emitted_dyn, capacity, dropped_dyn]` in `PersistentRayPool`.
+    pub ray_dyn_instances: [u32; 3],
     /// Every surface in this frame's hardware TLAS is opaque and uses a fixed program.
     pub fixed_opaque_surfaces: bool,
     /// Resident, selected and rejected by the visible-light budget.

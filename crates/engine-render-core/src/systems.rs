@@ -645,6 +645,7 @@ impl RenderSystemGraph {
                     }
                     let _ = scene.release_cold_mesh_cpu_geometry(assets, enabled);
                     frame.transfer.stats.ray_wind = scene.world.rays.wind_stats;
+                    frame.transfer.stats.ray_dyn_instances = scene.world.rays.dyn_stats;
                     frame.transfer.stats.fixed_opaque_surfaces =
                         scene.world.rays.surface() != 0 && scene.world.rays.fixed_opaque_surfaces();
                 }

@@ -68,6 +68,8 @@ pub struct RayScene {
     reads: Vec<BufferHandle>,
     selected_wind: HashSet<(AssetId, u32)>,
     pub(crate) wind_stats: [u32; 4],
+    /// `[emitted_dyn, capacity, dropped_dyn]` for `PersistentRayPool`.
+    pub(crate) dyn_stats: [u32; 3],
     /// Per-`prepare` monotonic epoch for direct-mapped L1 touch/BLAS/material caches.
     prepare_epoch: u64,
     touch_l1: Vec<(u64, AssetId)>,
@@ -159,6 +161,7 @@ impl RayScene {
         self.demand = demand;
         self.reads.clear();
         self.wind_stats = [0; 4];
+        self.dyn_stats = [0, persistent::RAY_DYN_RESERVED as u32, 0];
         if !demand.any() {
             self.selected_wind.clear();
         }
@@ -660,24 +663,16 @@ impl RayScene {
                     .emit_dynamic_animated(model, previous, blas, surface);
             }
         }
-        // Dynamic & ECS placements write into the compact dynamic prefix `[0..RAY_DYN_RESERVED)`.
-        for (id, model, surface) in static_placements {
-            if let Some(blas) = self
-                .static_emit_cache
-                .lookup_blas(prep_epoch, id, &self.bottom)
-            {
-                self.persistent.emit_dynamic(model, blas, surface);
-            }
-        }
-        for (id, model, previous, surface) in placements {
-            if let Some(blas) = self
-                .static_emit_cache
-                .lookup_blas(prep_epoch, id, &self.bottom)
-            {
-                self.persistent
-                    .emit_dynamic_animated(model, previous, blas, surface);
-            }
-        }
+        // Dynamic & ECS placements write into `[0..RAY_DYN_RESERVED)`.
+        // Sort dynamic actors & vehicles nearest-to-camera first and emit articulated/skinned
+        // characters ahead of distant traffic so near-camera characters NEVER lose shadows or
+        // reflections even under extreme crowd stress tests.
+        let cam_in_origin = (cam_world_pos - origin).as_vec3();
+        let dist2 = |m: &Mat4| (m.w_axis.truncate() - cam_in_origin).length_squared();
+        articulated_draws.sort_unstable_by(|a, b| dist2(&a.1).total_cmp(&dist2(&b.1)));
+        placements.sort_unstable_by(|a, b| dist2(&a.1).total_cmp(&dist2(&b.1)));
+        static_placements.sort_unstable_by(|a, b| dist2(&a.1).total_cmp(&dist2(&b.1)));
+
         // Fast path for pre-classified articulated rigid-part actors (hoisted surface + prev_model,
         // zero per-bone HashMap lookups or AssetRegistry RwLock reads!).
         for (item, model, prev_m, surface) in articulated_draws {
@@ -722,7 +717,7 @@ impl RayScene {
             )
         });
         if !animated.is_empty() {
-            // Keep the batch ordering independent of entity iteration order.
+            // Keep the batch ordering independent of entity iteration order for `SkinnedBatch::matches`.
             animated.sort_by_key(|(item, _)| item.geometry().mesh.id);
             let poses = animated
                 .iter()
@@ -740,13 +735,34 @@ impl RayScene {
             }
             let batch = slot.skin.as_mut().unwrap();
             batch.record(rdg, &poses, skin, changed, &mut self.reads)?;
-            for ((item, _), blas) in animated.iter().zip(batch.resident.addresses()) {
+            let mut order: Vec<_> = animated.iter().zip(batch.resident.addresses()).collect();
+            order.sort_unstable_by(|((a, _), _), ((b, _), _)| {
+                dist2(&a.model_at(origin)).total_cmp(&dist2(&b.model_at(origin)))
+            });
+            for ((item, _), blas) in order {
                 self.persistent.emit_dynamic_animated(
                     item.model_at(origin),
                     previous_model(*item),
                     blas,
                     binding(*item),
                 );
+            }
+        }
+        for (id, model, previous, surface) in placements {
+            if let Some(blas) = self
+                .static_emit_cache
+                .lookup_blas(prep_epoch, id, &self.bottom)
+            {
+                self.persistent
+                    .emit_dynamic_animated(model, previous, blas, surface);
+            }
+        }
+        for (id, model, surface) in static_placements {
+            if let Some(blas) = self
+                .static_emit_cache
+                .lookup_blas(prep_epoch, id, &self.bottom)
+            {
+                self.persistent.emit_dynamic(model, blas, surface);
             }
         }
         let (static_topology_changed, static_wind_hits) = self.persistent.sync_static_pages(
@@ -760,6 +776,7 @@ impl RayScene {
             &mut self.static_emit_cache,
         )?;
         self.wind_stats[2] += static_wind_hits;
+        self.dyn_stats = self.persistent.dyn_stats();
         let prepared_gpu = self.persistent.flush_to_gpu(
             d,
             rdg,
