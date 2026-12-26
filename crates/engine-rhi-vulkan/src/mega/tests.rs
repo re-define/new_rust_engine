@@ -568,5 +568,68 @@ fn ptlas_partitioned_build_update_and_ray_query_hit() -> Result<()> {
             0x1111, 0, 0, 0x4040, 0x1111, 0, 1, 0x8040, 0, 0, 0, 0, 0x3333, 1, 0, 0x4040
         ],
     );
+
+    // Verify double-buffered ping-pong out-of-place incremental update (`src_as = ptlas_a -> dst_as = ptlas_b`)!
+    let mut ptlas_b = None;
+    let pp_writes = [PtlasWriteInstance {
+        transform: identity,
+        explicit_aabb: [0.; 6],
+        instance_id: 0x4444,
+        instance_mask: 0x02,
+        sbt_offset: 0,
+        instance_flags: 0,
+        instance_index: 1,
+        partition_index: PTLAS_PARTITION_GLOBAL,
+        blas: blases[1],
+    }];
+    let pp_buf = super::abi::upload(&device, "PtlasPingPongWrites", &pp_writes)?;
+    let pp_cmds = [PtlasIndirectCommand {
+        op_type: PtlasOp::WriteInstance as u32,
+        arg_count: 1,
+        arg_start_address: pp_buf.device_address,
+        arg_stride_bytes: size_of::<PtlasWriteInstance>() as u64,
+    }];
+    let pp_cmds_buf = super::abi::upload(&device, "PtlasPingPongCmds", &pp_cmds)?;
+    let pp_cnt_buf = super::abi::upload(&device, "PtlasPingPongCnt", &[1u32])?;
+    let (pp_cmd, pp_inc) = PtlasTopLevel::prepare_indirect_from(
+        &device,
+        &mut ptlas_b,
+        cfg,
+        pp_cmds_buf.device_address,
+        size_of::<PtlasIndirectCommand>() as u64,
+        pp_cnt_buf.device_address,
+        Some((ptlas_addr, cfg)),
+        false,
+    )?;
+    assert!(pp_inc);
+    device.immediate_submit_raw(|cmd| pp_cmd.record(&device, cmd))?;
+    let hits3 = dispatch_test_ray(&device, ptlas_b.as_ref().unwrap().address)?;
+    assert_eq!(
+        hits3,
+        [
+            0x1111, 0, 0, 0x4040, 0x1111, 0, 1, 0x8040, 0, 0, 0, 0, 0x4444, 1, 0, 0x4040
+        ],
+        "PTLAS ping-pong out-of-place incremental update failed"
+    );
+
+    // Measure production 131k-instance 256-partition PTLAS storage & scratch size on this GPU.
+    let mut prod = None;
+    PtlasTopLevel::ensure_allocated(
+        &device,
+        &mut prod,
+        PtlasConfig {
+            instance_count: 131_072,
+            max_instance_per_partition: 16_384,
+            partition_count: 256,
+            max_instance_in_global_partition: 65_536,
+            fast_build: false,
+        },
+    )?;
+    let p = prod.as_ref().unwrap();
+    println!(
+        "PTLAS 131k/256-part storage={:.2} MiB scratch={:.2} MiB",
+        p.storage_bytes() as f64 / (1024.0 * 1024.0),
+        p.scratch_bytes() as f64 / (1024.0 * 1024.0),
+    );
     Ok(())
 }

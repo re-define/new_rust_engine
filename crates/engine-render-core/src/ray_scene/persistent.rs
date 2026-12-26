@@ -27,7 +27,8 @@ use engine_rhi::{
     BufferHandle, BufferUsage, GeometryInstanceFlags, PipelineHandle, ResourceSiteDesc,
 };
 use engine_rhi_vulkan::{
-    GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation, VulkanDevice, mega::RayInstance,
+    GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation, VulkanDevice,
+    mega::{PtlasConfig, PtlasWriteInstance, RayInstance},
 };
 use glam::{DVec3, Mat4};
 use std::collections::HashMap;
@@ -90,11 +91,39 @@ struct CompactPush {
 }
 const _: () = assert!(std::mem::size_of::<CompactPush>() == 80);
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PtlasEmitPush {
+    src_tlas_bda: u64,
+    dst_writes_bda: u64,
+    dst_cmds_bda: u64,
+    bindings_bda: u64,
+    asset_blas_table_bda: u64,
+    deform_blas_table_bda: u64,
+    dirty_static_slots_bda: u64,
+    dyn_emit_count: u32,
+    static_emit_count: u32,
+    static_base: u32,
+    ptlas_dyn_cap: u32,
+    partition_mask: u32,
+    partition_shift: u32,
+    max_slots: u32,
+    motion_len: u32,
+    clod_tier_count: u32,
+    cam_x: f32,
+    cam_y: f32,
+    cam_z: f32,
+    _pad0: u32,
+    _pad1: u32,
+}
+const _: () = assert!(std::mem::size_of::<PtlasEmitPush>() == 112);
+
 #[derive(Clone, Copy)]
 pub(crate) struct RayUpdatePipelines {
     pub patch: PipelineHandle,
     pub clear: PipelineHandle,
     pub compact: PipelineHandle,
+    pub ptlas_emit: PipelineHandle,
 }
 
 #[derive(Default)]
@@ -102,12 +131,15 @@ struct SlotUpload {
     patches: Option<GpuBuffer>,
     clears: Option<GpuBuffer>,
     motion: Option<GpuBuffer>,
+    ptlas_writes: Option<GpuBuffer>,
+    ptlas_cmds: Option<GpuBuffer>,
+    ptlas_dirty_static: Option<GpuBuffer>,
 }
 
 struct RayGpuBuffers {
     tlas: GpuBuffer,
     bindings: GpuBuffer,
-    compact_tlas: GpuBuffer,
+    compact_tlas: Option<GpuBuffer>,
     uploads: [SlotUpload; MAX_FRAMES_IN_FLIGHT],
 }
 
@@ -132,14 +164,6 @@ impl RayGpuBuffers {
             BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
-        let compact_tlas = GpuBuffer::new(
-            Arc::clone(d),
-            MemoryClass::RayTracing,
-            "CompactRayTlas_GpuOnly",
-            tlas_bytes,
-            BufferUsage::STORAGE_BUFFER | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
-            MemoryLocation::GpuOnly,
-        )?;
         // Initialize all persistent `tlas` slots to zero (`blas == 0` -> hardware-skipped) once.
         d.immediate_submit(|enc| {
             enc.fill_buffer(tlas.handle, 0, tlas_bytes, 0);
@@ -148,9 +172,25 @@ impl RayGpuBuffers {
         Ok(Self {
             tlas,
             bindings,
-            compact_tlas,
+            compact_tlas: None,
             uploads: Default::default(),
         })
+    }
+
+    fn ensure_compact_tlas(&mut self, d: &Arc<VulkanDevice>) -> Result<&GpuBuffer> {
+        if self.compact_tlas.is_none() {
+            let tlas_bytes = (MAX_RAY_INSTANCES * std::mem::size_of::<RayInstance>()) as u64;
+            self.compact_tlas = Some(GpuBuffer::new(
+                Arc::clone(d),
+                MemoryClass::RayTracing,
+                "CompactRayTlas_GpuOnly",
+                tlas_bytes,
+                BufferUsage::STORAGE_BUFFER
+                    | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
+                MemoryLocation::GpuOnly,
+            )?);
+        }
+        Ok(self.compact_tlas.as_ref().unwrap())
     }
 }
 
@@ -191,6 +231,11 @@ pub(super) struct PersistentRayPool {
     /// Last 16m quantized camera anchor used for GPU-driven CLOD tier selection (prevents refit
     /// instability and forces a clean TLAS `BUILD` only when crossing a 16m cell boundary).
     last_clod_anchor: Option<[i32; 3]>,
+    /// Monotonic adaptive PTLAS dynamic & static capacity bounds.
+    ptlas_dyn_cap: u32,
+    ptlas_static_cap: u32,
+    ptlas_initialized: bool,
+    ptlas_dirty_static_scratch: Vec<u32>,
     /// Reusable per-frame staging scratch (zero steady-state heap allocations).
     patches: Vec<RayPatch>,
     clear_slots: Vec<u32>,
@@ -236,6 +281,10 @@ impl Default for PersistentRayPool {
             prev_tlas_count: 0,
             consecutive_refits: 0,
             last_clod_anchor: None,
+            ptlas_dyn_cap: 0,
+            ptlas_static_cap: 0,
+            ptlas_initialized: false,
+            ptlas_dirty_static_scratch: Vec::new(),
             patches: Vec::new(),
             clear_slots: Vec::new(),
             slot_stamp: Vec::new(),
@@ -267,6 +316,19 @@ pub(super) struct PreparedGpuTlas {
     pub(super) can_refit: bool,
 }
 
+pub(super) struct PreparedGpuPtlas {
+    pub(super) config: PtlasConfig,
+    pub(super) cmds_bda: u64,
+    pub(super) count_bda: u64,
+    pub(super) cmds_handle: BufferHandle,
+    pub(super) writes_handle: BufferHandle,
+    pub(super) bindings_bda: u64,
+    pub(super) bindings_handle: BufferHandle,
+    pub(super) needs_coverage: bool,
+    pub(super) fixed_opaque: bool,
+    pub(super) force_rebuild: bool,
+}
+
 #[inline]
 fn mix_u64(acc: u64, v: u64) -> u64 {
     acc.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ v.rotate_left(17)
@@ -279,6 +341,7 @@ impl PersistentRayPool {
         self.consecutive_refits = 0;
         self.prev_tlas_count = 0;
         self.last_clod_anchor = None;
+        self.ptlas_initialized = false;
     }
 
     pub(super) fn begin_frame(&mut self, scene_origin: DVec3) {
@@ -287,6 +350,7 @@ impl PersistentRayPool {
             self.origin_initialized = true;
             self.force_full_static_rebuild = true;
             self.last_clod_anchor = None;
+            self.ptlas_initialized = false;
         }
         self.patches.clear();
         self.clear_slots.clear();
@@ -544,6 +608,9 @@ impl PersistentRayPool {
         let force = std::mem::take(&mut self.force_full_static_rebuild)
             || self.last_surface_edits != surface_edits;
         self.last_surface_edits = surface_edits;
+        if force {
+            self.ptlas_initialized = false;
+        }
         let mut topology_changed = force;
 
         // Collect at most 16 active near-field wind meshes so non-wind pages skip all probes.
@@ -833,39 +900,13 @@ impl PersistentRayPool {
         Ok((topology_changed, wind_hits))
     }
 
-    /// Upload dirty patches/clears/motion and record the GPU Compute update & compaction passes.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn flush_to_gpu(
+    /// Compute 16m quantized CLOD reference position and whether the camera crossed a 16m cell boundary.
+    fn resolve_clod_anchor(
         &mut self,
-        d: &Arc<VulkanDevice>,
-        rdg: &mut GpuSystemGraph,
-        frame_slot: usize,
-        pipelines: RayUpdatePipelines,
-        static_topology_changed: bool,
         asset_blas_table: Option<(u64, BufferHandle, u32)>,
-        deform_blas_table: Option<(u64, BufferHandle)>,
         cam_in_origin: glam::Vec3,
-    ) -> Result<PreparedGpuTlas> {
-        if self.gpu.is_none() {
-            self.gpu = Some(RayGpuBuffers::new(d)?);
-        }
-        // Clear any trailing dynamic slots from last frame that are no longer active.
-        if self.dyn_count < self.prev_dyn_count {
-            for slot in self.dyn_count..self.prev_dyn_count {
-                self.push_clear(slot as u32);
-            }
-        }
-        self.finalize_slot_ops();
-        let dyn_topology_changed =
-            self.dyn_count != self.prev_dyn_count || self.dyn_blas_hash != self.prev_dyn_blas_hash;
-        self.prev_dyn_count = self.dyn_count;
-        self.prev_dyn_blas_hash = self.dyn_blas_hash;
-
-        // Quantize GPU CLOD reference position to a 16m cell so static instances keep bit-stable
-        // tiers across sub-cell camera motion (100% refit-safe!) and trigger a clean TLAS BUILD
-        // only on cell transitions.
-        let (clod_anchor_pos, clod_tier_shifted) = if asset_blas_table.is_some_and(|(_, _, t)| t >= 3)
-        {
+    ) -> (glam::Vec3, bool) {
+        if asset_blas_table.is_some_and(|(_, _, t)| t >= 3) {
             const CELL_M: f32 = 16.0;
             let cell = [
                 (cam_in_origin.x / CELL_M).floor() as i32,
@@ -884,31 +925,33 @@ impl PersistentRayPool {
             )
         } else {
             (cam_in_origin, false)
-        };
-
-        let static_count = self.static_high_water.saturating_sub(RAY_DYN_RESERVED) as u32;
-        let dyn_count = self.dyn_count as u32;
-        let total_count = dyn_count + static_count;
-
-        let can_refit = !static_topology_changed
-            && !dyn_topology_changed
-            && !clod_tier_shifted
-            && total_count > 0
-            && total_count == self.prev_tlas_count
-            && self.consecutive_refits < 16;
-        if can_refit {
-            self.consecutive_refits += 1;
-        } else {
-            self.consecutive_refits = 0;
         }
-        self.prev_tlas_count = total_count;
+    }
+
+    /// Shared steps 1-3: upload and dispatch `RaySceneClearPass`, `RayScenePatchPass`, and `RaySceneMotionUpload`.
+    /// Returns `(tlas_id, bindings_id, motion_len)`.
+    fn flush_patches_and_motion(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        rdg: &mut GpuSystemGraph,
+        frame_slot: usize,
+        pipelines: RayUpdatePipelines,
+    ) -> Result<(crate::RdgBufferId, crate::RdgBufferId, u32)> {
+        if self.gpu.is_none() {
+            self.gpu = Some(RayGpuBuffers::new(d)?);
+        }
+        // Clear any trailing dynamic slots from last frame that are no longer active.
+        if self.dyn_count < self.prev_dyn_count {
+            for slot in self.dyn_count..self.prev_dyn_count {
+                self.push_clear(slot as u32);
+            }
+        }
+        self.finalize_slot_ops();
 
         let gpu = self.gpu.as_mut().unwrap();
         let upload = &mut gpu.uploads[frame_slot % MAX_FRAMES_IN_FLIGHT];
-
         let tlas_id = rdg.track_buffer(gpu.tlas.handle);
         let bindings_id = rdg.track_buffer(gpu.bindings.handle);
-        let compact_id = rdg.track_buffer(gpu.compact_tlas.handle);
 
         // 1. Clear retired static/dynamic slots (`blas = 0`) in GpuOnly VRAM first.
         if !self.clear_slots.is_empty() {
@@ -946,8 +989,7 @@ impl PersistentRayPool {
             );
         }
 
-        // 2. Scatter deduplicated dirty `RayPatch`es (dynamic + newly added static + wind overrides)
-        //    into GpuOnly VRAM. Every slot in `self.patches` is unique and disjoint from `clear_slots`.
+        // 2. Scatter deduplicated dirty `RayPatch`es into GpuOnly VRAM.
         if !self.patches.is_empty() {
             let bytes = bytemuck::cast_slice::<_, u8>(&self.patches);
             let need = bytes.len() as u64;
@@ -1025,11 +1067,292 @@ impl PersistentRayPool {
             );
         }
 
+        Ok((tlas_id, bindings_id, motion_len))
+    }
+
+    /// Upload dirty patches/clears/motion and emit 128m spatial-partitioned PTLAS writes/commands
+    /// (`VK_NV_partitioned_acceleration_structure`). Steady frames touch ONLY `PTLAS_PARTITION_GLOBAL`
+    /// plus the dirty static slots' 128m partitions!
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn flush_to_ptlas(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        rdg: &mut GpuSystemGraph,
+        frame_slot: usize,
+        pipelines: RayUpdatePipelines,
+        force_full_rebuild: bool,
+        asset_blas_table: Option<(u64, BufferHandle, u32)>,
+        deform_blas_table: Option<(u64, BufferHandle)>,
+        cam_in_origin: glam::Vec3,
+    ) -> Result<PreparedGpuPtlas> {
+        let prev_dyn = self.prev_dyn_count;
+        let (tlas_id, bindings_id, motion_len) =
+            self.flush_patches_and_motion(d, rdg, frame_slot, pipelines)?;
+        self.prev_dyn_count = self.dyn_count;
+        self.prev_dyn_blas_hash = self.dyn_blas_hash;
+
+        let (clod_anchor_pos, clod_tier_shifted) =
+            self.resolve_clod_anchor(asset_blas_table, cam_in_origin);
+
+        let static_count = self.static_high_water.saturating_sub(RAY_DYN_RESERVED) as u32;
+        let dyn_count = self.dyn_count as u32;
+        let need_dyn_cap = dyn_count
+            .max(prev_dyn as u32)
+            .max(1024)
+            .next_power_of_two()
+            .min(RAY_DYN_RESERVED as u32);
+        let need_static_cap = static_count
+            .max(2048)
+            .next_power_of_two()
+            .min((MAX_RAY_INSTANCES - RAY_DYN_RESERVED) as u32);
+        let cap_grew = need_dyn_cap > self.ptlas_dyn_cap || need_static_cap > self.ptlas_static_cap;
+        if cap_grew {
+            self.ptlas_dyn_cap = self.ptlas_dyn_cap.max(need_dyn_cap);
+            self.ptlas_static_cap = self.ptlas_static_cap.max(need_static_cap);
+        }
+        let (partition_count, partition_mask, partition_shift) = if self.ptlas_static_cap > 4096 {
+            (256u32, 15u32, 4u32)
+        } else {
+            (64u32, 7u32, 3u32)
+        };
+        let config = PtlasConfig {
+            instance_count: self.ptlas_dyn_cap + self.ptlas_static_cap,
+            max_instance_per_partition: self.ptlas_static_cap.min(16_384),
+            partition_count,
+            max_instance_in_global_partition: self.ptlas_dyn_cap,
+            fast_build: false,
+        };
+
+        let force_rebuild =
+            !self.ptlas_initialized || force_full_rebuild || clod_tier_shifted || cap_grew;
+        self.ptlas_initialized = true;
+
+        let (dyn_emit_count, static_emit_count, dirty_static_buf) = if force_rebuild {
+            (dyn_count, static_count, None)
+        } else {
+            self.ptlas_dirty_static_scratch.clear();
+            let base = RAY_DYN_RESERVED as u32;
+            for p in &self.patches {
+                let s = p.inst.id_and_mask & 0x00FF_FFFF;
+                if s >= base {
+                    self.ptlas_dirty_static_scratch.push(s);
+                }
+            }
+            for &s in &self.clear_slots {
+                if s >= base {
+                    self.ptlas_dirty_static_scratch.push(s);
+                }
+            }
+            let gpu = self.gpu.as_mut().unwrap();
+            let upload = &mut gpu.uploads[frame_slot % MAX_FRAMES_IN_FLIGHT];
+            let dirty_buf = if !self.ptlas_dirty_static_scratch.is_empty() {
+                let bytes = bytemuck::cast_slice::<_, u8>(&self.ptlas_dirty_static_scratch);
+                let need = bytes.len() as u64;
+                if upload
+                    .ptlas_dirty_static
+                    .as_ref()
+                    .is_none_or(|b| b.size < need)
+                {
+                    upload.ptlas_dirty_static = Some(GpuBuffer::new(
+                        Arc::clone(d),
+                        MemoryClass::RayTracing,
+                        "PtlasDirtyStaticSlots",
+                        need.max(1024).next_power_of_two(),
+                        BufferUsage::STORAGE_BUFFER,
+                        MemoryLocation::CpuToGpu,
+                    )?);
+                }
+                let b = upload.ptlas_dirty_static.as_mut().unwrap();
+                b.write_mapped(0, bytes)?;
+                Some((b.device_address, b.handle))
+            } else {
+                None
+            };
+            (
+                dyn_count.max(prev_dyn as u32),
+                self.ptlas_dirty_static_scratch.len() as u32,
+                dirty_buf,
+            )
+        };
+
+        let emit_total = dyn_emit_count + static_emit_count;
+        let gpu = self.gpu.as_mut().unwrap();
+        let upload = &mut gpu.uploads[frame_slot % MAX_FRAMES_IN_FLIGHT];
+        let writes_need =
+            (u64::from(emit_total.max(1))) * (std::mem::size_of::<PtlasWriteInstance>() as u64);
+        if upload
+            .ptlas_writes
+            .as_ref()
+            .is_none_or(|b| b.size < writes_need)
+        {
+            upload.ptlas_writes = Some(GpuBuffer::new(
+                Arc::clone(d),
+                MemoryClass::RayTracing,
+                "PtlasWriteInstances",
+                writes_need.max(4096).next_power_of_two(),
+                BufferUsage::STORAGE_BUFFER
+                    | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY,
+                MemoryLocation::GpuOnly,
+            )?);
+        }
+        if upload.ptlas_cmds.is_none() {
+            upload.ptlas_cmds = Some(GpuBuffer::new(
+                Arc::clone(d),
+                MemoryClass::RayTracing,
+                "PtlasIndirectCmds",
+                32,
+                BufferUsage::STORAGE_BUFFER
+                    | BufferUsage::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY
+                    | BufferUsage::INDIRECT_BUFFER,
+                MemoryLocation::GpuOnly,
+            )?);
+        }
+        let writes_buf = upload.ptlas_writes.as_ref().unwrap();
+        let cmds_buf = upload.ptlas_cmds.as_ref().unwrap();
+        let writes_id = rdg.track_buffer(writes_buf.handle);
+        let cmds_id = rdg.track_buffer(cmds_buf.handle);
+
+        let emit_pc = PtlasEmitPush {
+            src_tlas_bda: gpu.tlas.device_address,
+            dst_writes_bda: writes_buf.device_address,
+            dst_cmds_bda: cmds_buf.device_address,
+            bindings_bda: gpu.bindings.device_address,
+            asset_blas_table_bda: asset_blas_table.map_or(0, |(bda, _, _)| bda),
+            deform_blas_table_bda: deform_blas_table.map_or(0, |(bda, _)| bda),
+            dirty_static_slots_bda: dirty_static_buf.map_or(0, |(bda, _)| bda),
+            dyn_emit_count,
+            static_emit_count,
+            static_base: RAY_DYN_RESERVED as u32,
+            ptlas_dyn_cap: self.ptlas_dyn_cap,
+            partition_mask,
+            partition_shift,
+            max_slots: MAX_RAY_INSTANCES as u32,
+            motion_len,
+            clod_tier_count: asset_blas_table.map_or(1, |(_, _, t)| t),
+            cam_x: clod_anchor_pos.x,
+            cam_y: clod_anchor_pos.y,
+            cam_z: clod_anchor_pos.z,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let mut emit_deps = vec![
+            (tlas_id, RdgBufferUsage::ComputeStorageRead),
+            (writes_id, RdgBufferUsage::ComputeStorageWrite),
+            (cmds_id, RdgBufferUsage::ComputeStorageWrite),
+            (bindings_id, RdgBufferUsage::ComputeStorageWrite),
+        ];
+        if let Some((_, handle, _)) = asset_blas_table {
+            emit_deps.push((rdg.track_buffer(handle), RdgBufferUsage::ComputeStorageRead));
+        }
+        if let Some((_, handle)) = deform_blas_table {
+            emit_deps.push((rdg.track_buffer(handle), RdgBufferUsage::ComputeStorageRead));
+        }
+        if let Some((_, handle)) = dirty_static_buf {
+            emit_deps.push((rdg.track_buffer(handle), RdgBufferUsage::ComputeStorageRead));
+        }
+        rdg.add_system(
+            "RayScenePtlasEmitPass",
+            RdgQueue::AsyncCompute,
+            vec![],
+            emit_deps,
+            GpuCommand::compute(
+                pipelines.ptlas_emit,
+                &emit_pc,
+                [emit_total.max(1).div_ceil(64), 1, 1],
+            ),
+            false,
+        );
+        rdg.mark_external_buffer_output(tlas_id);
+        rdg.mark_external_buffer_output(bindings_id);
+
+        if let Some(frame) = rdg.resources_mut() {
+            let site = ResourceSiteDesc::new("RayScene", "PersistentRayPool", "Graphics");
+            frame.audit_buffer(gpu.tlas.handle, site, true)?;
+            frame.audit_buffer(gpu.bindings.handle, site, true)?;
+            frame.audit_buffer(writes_buf.handle, site, true)?;
+            frame.audit_buffer(cmds_buf.handle, site, true)?;
+            if let Some(b) = &upload.patches {
+                frame.audit_buffer(b.handle, site, false)?;
+            }
+            if let Some(b) = &upload.clears {
+                frame.audit_buffer(b.handle, site, false)?;
+            }
+            if let Some(b) = &upload.motion {
+                frame.audit_buffer(b.handle, site, false)?;
+            }
+            if let Some(b) = &upload.ptlas_dirty_static {
+                frame.audit_buffer(b.handle, site, false)?;
+            }
+        }
+
+        Ok(PreparedGpuPtlas {
+            config,
+            cmds_bda: cmds_buf.device_address,
+            count_bda: cmds_buf.device_address + 24,
+            cmds_handle: cmds_buf.handle,
+            writes_handle: writes_buf.handle,
+            bindings_bda: gpu.bindings.device_address,
+            bindings_handle: gpu.bindings.handle,
+            needs_coverage: self.dyn_needs_coverage || self.static_coverage_pages > 0,
+            fixed_opaque: self.dyn_fixed_opaque && self.static_non_fixed_pages == 0,
+            force_rebuild,
+        })
+    }
+
+    /// Upload dirty patches/clears/motion and record the GPU Compute update & compaction passes
+    /// for standard KHR TLAS build / `ALLOW_UPDATE` refit fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn flush_to_gpu(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        rdg: &mut GpuSystemGraph,
+        frame_slot: usize,
+        pipelines: RayUpdatePipelines,
+        static_topology_changed: bool,
+        asset_blas_table: Option<(u64, BufferHandle, u32)>,
+        deform_blas_table: Option<(u64, BufferHandle)>,
+        cam_in_origin: glam::Vec3,
+    ) -> Result<PreparedGpuTlas> {
+        let (tlas_id, bindings_id, motion_len) =
+            self.flush_patches_and_motion(d, rdg, frame_slot, pipelines)?;
+        let dyn_topology_changed =
+            self.dyn_count != self.prev_dyn_count || self.dyn_blas_hash != self.prev_dyn_blas_hash;
+        self.prev_dyn_count = self.dyn_count;
+        self.prev_dyn_blas_hash = self.dyn_blas_hash;
+
+        let (clod_anchor_pos, clod_tier_shifted) =
+            self.resolve_clod_anchor(asset_blas_table, cam_in_origin);
+
+        let static_count = self.static_high_water.saturating_sub(RAY_DYN_RESERVED) as u32;
+        let dyn_count = self.dyn_count as u32;
+        let total_count = dyn_count + static_count;
+
+        let can_refit = !static_topology_changed
+            && !dyn_topology_changed
+            && !clod_tier_shifted
+            && total_count > 0
+            && total_count == self.prev_tlas_count
+            && self.consecutive_refits < 16;
+        if can_refit {
+            self.consecutive_refits += 1;
+        } else {
+            self.consecutive_refits = 0;
+        }
+        self.prev_tlas_count = total_count;
+
+        let gpu = self.gpu.as_mut().unwrap();
+        let compact_buf_info = {
+            let cb = gpu.ensure_compact_tlas(d)?;
+            (cb.device_address, cb.handle)
+        };
+        let upload = &gpu.uploads[frame_slot % MAX_FRAMES_IN_FLIGHT];
+        let compact_id = rdg.track_buffer(compact_buf_info.1);
+
         // 4. Deterministically compact `[0..dyn_count)` + `[RAY_DYN_RESERVED..static_high_water)`
         //    into `compact_tlas_buf` (`GpuOnly`), resolving indirect `.ndag` static & deformed BLAS handles!
         let compact_pc = CompactPush {
             src_tlas_bda: gpu.tlas.device_address,
-            dst_tlas_bda: gpu.compact_tlas.device_address,
+            dst_tlas_bda: compact_buf_info.0,
             bindings_bda: gpu.bindings.device_address,
             asset_blas_table_bda: asset_blas_table.map_or(0, |(bda, _, _)| bda),
             deform_blas_table_bda: deform_blas_table.map_or(0, |(bda, _)| bda),
@@ -1074,7 +1397,7 @@ impl PersistentRayPool {
             let site = ResourceSiteDesc::new("RayScene", "PersistentRayPool", "Graphics");
             frame.audit_buffer(gpu.tlas.handle, site, true)?;
             frame.audit_buffer(gpu.bindings.handle, site, true)?;
-            frame.audit_buffer(gpu.compact_tlas.handle, site, true)?;
+            frame.audit_buffer(compact_buf_info.1, site, true)?;
             if let Some(b) = &upload.patches {
                 frame.audit_buffer(b.handle, site, false)?;
             }
@@ -1087,8 +1410,8 @@ impl PersistentRayPool {
         }
 
         Ok(PreparedGpuTlas {
-            compact_tlas_bda: gpu.compact_tlas.device_address,
-            compact_tlas_handle: gpu.compact_tlas.handle,
+            compact_tlas_bda: compact_buf_info.0,
+            compact_tlas_handle: compact_buf_info.1,
             bindings_bda: gpu.bindings.device_address,
             bindings_handle: gpu.bindings.handle,
             total_count,

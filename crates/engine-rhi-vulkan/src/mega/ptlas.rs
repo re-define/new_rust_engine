@@ -373,18 +373,17 @@ impl PtlasTopLevel {
         Ok(())
     }
 
-    /// Record a GPU-indirect PTLAS build or incremental in-place partition update.
-    ///
-    /// When `self.initialized && !force_rebuild`, sets `src_as = self.address` so the GPU
-    /// only updates partitions touched by `src_infos[0..*src_infos_count]`, leaving all other
-    /// spatial partitions untouched!
-    pub fn prepare_indirect(
+    /// Record a GPU-indirect PTLAS build or incremental partition update (supports both in-place
+    /// `prev_src == None` and double-buffered ping-pong `prev_src == Some((addr, config))`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_indirect_from(
         d: &Arc<VulkanDevice>,
         slot: &mut Option<Self>,
         cfg: PtlasConfig,
         src_infos_bda: u64,
         src_infos_bytes: u64,
         src_infos_count_bda: u64,
+        prev_src: Option<(u64, PtlasConfig)>,
         force_rebuild: bool,
     ) -> Result<(AccelerationBuild, bool)> {
         let ext = d
@@ -393,8 +392,18 @@ impl PtlasTopLevel {
             .context("VK_NV_partitioned_acceleration_structure unavailable")?;
         Self::ensure_allocated(d, slot, cfg)?;
         let s = slot.as_mut().unwrap();
-        let incremental = s.initialized && !force_rebuild;
-        let src_as = if incremental { s.address } else { 0 };
+        let (src_as, incremental) = if force_rebuild {
+            (0, false)
+        } else if let Some((prev_addr, prev_cfg)) = prev_src
+            && prev_addr != 0
+            && prev_cfg == s.config
+        {
+            (prev_addr, true)
+        } else if s.initialized && prev_src.is_none() {
+            (s.address, true)
+        } else {
+            (0, false)
+        };
         s.initialized = true;
         Ok((
             AccelerationBuild(Build::Ptlas(PtlasBuild {
@@ -413,6 +422,43 @@ impl PtlasTopLevel {
             })),
             incremental,
         ))
+    }
+
+    /// Record a GPU-indirect PTLAS build or incremental in-place partition update.
+    pub fn prepare_indirect(
+        d: &Arc<VulkanDevice>,
+        slot: &mut Option<Self>,
+        cfg: PtlasConfig,
+        src_infos_bda: u64,
+        src_infos_bytes: u64,
+        src_infos_count_bda: u64,
+        force_rebuild: bool,
+    ) -> Result<(AccelerationBuild, bool)> {
+        Self::prepare_indirect_from(
+            d,
+            slot,
+            cfg,
+            src_infos_bda,
+            src_infos_bytes,
+            src_infos_count_bda,
+            None,
+            force_rebuild,
+        )
+    }
+
+    #[inline]
+    pub fn storage_handle(&self) -> engine_rhi::BufferHandle {
+        self.storage.handle
+    }
+
+    #[inline]
+    pub fn storage_bytes(&self) -> u64 {
+        self.storage_bytes
+    }
+
+    #[inline]
+    pub fn scratch_bytes(&self) -> u64 {
+        self.scratch_bytes
     }
 
     /// Host-convenience builder: uploads `commands` + `[commands.len() as u32]` into `temp`

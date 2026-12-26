@@ -76,8 +76,14 @@ pub struct RayScene {
     static_emit_cache: static_emit::StaticEmitCache,
     /// Persistent `GpuOnly` static+dynamic RayScene pool eliminating per-frame 50k CPU rebuilds.
     persistent: persistent::PersistentRayPool,
-    /// Previous frame slot index for cross-slot `ALLOW_UPDATE` TLAS refit.
+    /// Persistent in-place `VK_NV_partitioned_acceleration_structure` (128m spatial partitions + global).
+    ptlas: Option<PtlasTopLevel>,
+    /// Previous frame slot index for cross-slot `ALLOW_UPDATE` KHR TLAS refit fallback.
     last_tlas_slot: Option<usize>,
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 #[inline]
@@ -190,8 +196,11 @@ impl RayScene {
         input: RayInput<'_>,
     ) -> Result<()> {
         use engine_rhi::RayTracingBackend;
-        // Dispatch to vendor-agnostic standard KHR triangle BLAS path on AMD/Intel/non-CLAS GPUs.
-        if !d.supports_cluster_acceleration()
+        let force_khr = env_flag_enabled("NRE_FORCE_KHR_RAY");
+        let disable_ptlas = env_flag_enabled("NRE_DISABLE_PTLAS");
+        // Dispatch to vendor-agnostic standard KHR triangle BLAS path on AMD/Intel/non-CLAS GPUs
+        // (or when `NRE_FORCE_KHR_RAY=1` is set for deterministic fallback testing).
+        if (force_khr || !d.supports_cluster_acceleration())
             && d.supports_ray_queries()
             && d.supports_acceleration_structures()
         {
@@ -741,6 +750,85 @@ impl RayScene {
         let deform_table = deform_out
             .as_ref()
             .map(|o| (o.blas_table_bda, o.blas_table_handle));
+
+        let use_ptlas = !disable_ptlas && d.supports_partitioned_acceleration();
+        if use_ptlas {
+            let prepared = self.persistent.flush_to_ptlas(
+                d,
+                rdg,
+                frame_slot,
+                update_pipes,
+                dag_blas_rebuilt,
+                dag_table,
+                deform_table,
+                cam_in_origin,
+            )?;
+            self.bindings = prepared.bindings_bda;
+            self.fixed_opaque = prepared.fixed_opaque;
+            self.cutouts = if prepared.needs_coverage {
+                prepared.bindings_bda
+            } else {
+                0
+            };
+            self.reads.push(prepared.bindings_handle);
+            self.reads.extend(geom_streaming.root_bank_handles());
+            self.reads.extend(geom_streaming.stream_bank_handles_live());
+            self.reads.extend(self.khr_pool.handles());
+            if let Some(out) = &deform_out {
+                self.reads.extend(out.read_handles);
+            }
+            let (build, _did_incremental) = PtlasTopLevel::prepare_indirect(
+                d,
+                &mut self.ptlas,
+                prepared.config,
+                prepared.cmds_bda,
+                std::mem::size_of::<PtlasIndirectCommand>() as u64,
+                prepared.count_bda,
+                prepared.force_rebuild,
+            )?;
+            if let Some(frame) = rdg.resources_mut() {
+                let site =
+                    engine_rhi::ResourceSiteDesc::new("RayScene", "ClusterAddresses", "Graphics");
+                slot.resources.declare(frame, site)?;
+                self.clas_pool.declare(frame, site)?;
+                self.dag_blas.declare(frame, site)?;
+                self.khr_pool.declare(frame, site)?;
+                if let Some(ptlas) = &self.ptlas {
+                    ptlas.declare(frame, site, true)?;
+                }
+            }
+            let mut ptlas_deps = vec![
+                (
+                    rdg.track_buffer(prepared.cmds_handle),
+                    RdgBufferUsage::AccelerationInput,
+                ),
+                (
+                    rdg.track_buffer(prepared.writes_handle),
+                    RdgBufferUsage::AccelerationInput,
+                ),
+            ];
+            for h in self.dag_blas.slab_handles() {
+                ptlas_deps.push((rdg.track_buffer(h), RdgBufferUsage::AccelerationInput));
+            }
+            if let Some(out) = &deform_out {
+                ptlas_deps.push((
+                    rdg.track_buffer(out.blas_storage_handle),
+                    RdgBufferUsage::AccelerationInput,
+                ));
+            }
+            rdg.add_system(
+                "MegaGeometryBuildPTLAS",
+                RdgQueue::AsyncCompute,
+                vec![],
+                ptlas_deps,
+                GpuCommand::acceleration(build),
+                true,
+            );
+            self.tlas = self.ptlas.as_ref().unwrap().address;
+            self.last_tlas_slot = None;
+            return Ok(());
+        }
+
         let prepared_gpu = self.persistent.flush_to_gpu(
             d,
             rdg,

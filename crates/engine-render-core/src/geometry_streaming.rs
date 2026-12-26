@@ -819,11 +819,13 @@ impl GeometryStreamingSystem {
             }
         }
 
-        // On vendor-agnostic KHR GPUs without NV CLAS, unpack triangle geometry from `RootPage`s
-        // once so `KhrBlasPool` can build static BLASes even after `ReleaseAfterGpuUpload`.
-        let khr_root_triangles = if !engine_rhi::RayTracingBackend::supports_cluster_acceleration(
-            self.device.as_ref(),
-        ) && !meta.has_voxel_bricks
+        // On vendor-agnostic KHR GPUs without NV CLAS (or `NRE_FORCE_KHR_RAY=1`), unpack triangle
+        // geometry from `RootPage`s once so `KhrBlasPool` can build static BLASes even after `ReleaseAfterGpuUpload`.
+        let force_khr = std::env::var("NRE_FORCE_KHR_RAY")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let khr_root_triangles = if (force_khr
+            || !engine_rhi::RayTracingBackend::supports_cluster_acceleration(self.device.as_ref()))
+            && !meta.has_voxel_bricks
         {
             let mut unpacked = engine_assets::UnpackedPageTriangles::default();
             for (_, payload) in &meta.root_pages {

@@ -607,6 +607,10 @@ impl RenderSystemGraph {
                                             crate::shaders::RAY_SCENE_COMPACT_COMP,
                                         ),
                                         (
+                                            "ray_scene_ptlas_emit",
+                                            crate::shaders::RAY_SCENE_PTLAS_EMIT_COMP,
+                                        ),
+                                        (
                                             "clas_clear_pages",
                                             crate::shaders::CLAS_CLEAR_PAGES_COMP,
                                         ),
@@ -628,21 +632,22 @@ impl RenderSystemGraph {
                                         patch: h[0],
                                         clear: h[1],
                                         compact: h[2],
+                                        ptlas_emit: h[3],
                                     },
                                     clas: crate::geometry_streaming::ClasPipelines {
-                                        clear_pages: h[3],
-                                        prepare: h[4],
-                                        prepare_templates: h[5],
-                                        plan_move: h[6],
+                                        clear_pages: h[4],
+                                        prepare: h[5],
+                                        prepare_templates: h[6],
+                                        plan_move: h[7],
                                     },
                                     blas: crate::ray_scene::BlasPipelines {
-                                        select: h[7],
-                                        plan_move: h[8],
+                                        select: h[8],
+                                        plan_move: h[9],
                                     },
                                     deform: crate::ray_scene::DeformPipelines {
-                                        select: h[9],
-                                        skin: h[10],
-                                        publish: h[11],
+                                        select: h[10],
+                                        skin: h[11],
+                                        publish: h[12],
                                     },
                                 })
                             } else {
@@ -652,6 +657,7 @@ impl RenderSystemGraph {
                                         patch: null,
                                         clear: null,
                                         compact: null,
+                                        ptlas_emit: null,
                                     },
                                     clas: crate::geometry_streaming::ClasPipelines {
                                         clear_pages: null,

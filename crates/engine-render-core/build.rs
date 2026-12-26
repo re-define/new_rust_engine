@@ -51,6 +51,11 @@ fn main() {
                 "cs_compact_tlas",
             ),
             engine_shader_build::ShaderTarget::cs_entry(
+                "ray_scene_ptlas_emit",
+                "ray_scene_update",
+                "cs_ptlas_emit",
+            ),
+            engine_shader_build::ShaderTarget::cs_entry(
                 "clas_clear_pages",
                 "clas_page_build",
                 "cs_clas_clear_pages",
