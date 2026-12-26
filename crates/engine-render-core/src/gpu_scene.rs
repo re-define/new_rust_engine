@@ -154,6 +154,9 @@ pub struct DrawBatch {
 pub struct RenderDeviceShared {
     pub device: Arc<VulkanDevice>,
     pub bindless: Arc<BindlessHeap>,
+    /// Backend-agnostic [`engine_rhi::RhiDevice`] handle used by `SkyState`, `ExposureState`,
+    /// and all feature-owned buffer/image allocations.
+    pub rhi: Arc<dyn engine_rhi::RhiDevice>,
     pub pipeline_registry: crate::PipelineRegistry,
     /// Device-shared compiled feature pipelines and stateless shared GPU LUTs (e.g. `SkyState`).
     pub features: crate::FeatureStorage,
@@ -435,10 +438,15 @@ impl GpuSceneCache {
         })?;
         let lighting_luts = tables.publish(&bindless);
 
+        let rhi: Arc<dyn engine_rhi::RhiDevice> = Arc::new(engine_rhi_vulkan::VulkanRhiDevice::new(
+            Arc::clone(&device),
+            Arc::clone(&bindless),
+        ));
         Ok(Self {
             shared: RenderDeviceShared {
                 device,
                 bindless,
+                rhi,
                 pipeline_registry,
                 features,
                 deletions,
@@ -1072,7 +1080,7 @@ impl GpuSceneCache {
         self.viewport.reset_reconstruction = true;
     }
 
-    /// Allocate a feature-owned GPU buffer without exposing concrete RHI backend types to callers.
+    /// Allocate a feature-owned GPU buffer through backend-agnostic [`engine_rhi::RhiDevice`].
     pub fn create_buffer(
         &self,
         class: MemoryClass,
@@ -1081,15 +1089,16 @@ impl GpuSceneCache {
         usage: BufferUsage,
         location: MemoryLocation,
     ) -> Result<crate::RenderBuffer> {
-        GpuBuffer::new(
-            Arc::clone(&self.shared.device),
-            class,
-            name,
-            size,
-            usage,
-            location,
-        )
-        .map(|b| crate::RenderBuffer::from_rhi(Box::new(b)))
+        self.shared
+            .rhi
+            .create_buffer(engine_rhi::RhiBufferDesc {
+                name,
+                size,
+                usage,
+                location,
+                memory_class: class as u8,
+            })
+            .map(crate::RenderBuffer::from_rhi)
     }
 
     /// Compact cold CPU geometry arrays on static resident meshes opted into
@@ -1122,18 +1131,17 @@ impl GpuSceneCache {
     /// Backend-agnostic hardware capability summary (mesh shaders, ray tracing tiers, limits).
     #[inline]
     pub fn capabilities(&self) -> engine_rhi::DeviceCapabilities {
-        self.shared.device.capabilities()
+        self.shared.rhi.capabilities()
     }
 
     #[inline]
     pub fn supports_mesh_shader(&self) -> bool {
-        self.shared.device.supports_mesh_shader
+        self.shared.rhi.capabilities().mesh_shader
     }
 
     #[inline]
     pub fn supports_ray_queries(&self) -> bool {
-        use engine_rhi::RayTracingBackend;
-        self.shared.device.supports_ray_queries()
+        self.shared.rhi.capabilities().ray_tracing.ray_query
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1148,36 +1156,42 @@ impl GpuSceneCache {
         aspect: ImageAspect,
         mip_levels: u32,
     ) -> Result<crate::RenderImage> {
-        engine_rhi_vulkan::GpuImage::new_2d(
-            Arc::clone(&self.shared.device),
-            class,
-            name,
-            width,
-            height,
-            format,
-            usage,
-            aspect,
-            mip_levels,
-        )
-        .map(|img| crate::RenderImage::from_rhi(Box::new(img)))
+        self.shared
+            .rhi
+            .create_image_2d(engine_rhi::RhiImageDesc {
+                name,
+                width,
+                height,
+                format,
+                usage,
+                aspect,
+                mip_levels,
+                memory_class: class as u8,
+            })
+            .map(crate::RenderImage::from_rhi)
     }
 
     pub fn register_sampled_image(&self, image: &crate::RenderImage, layout: ImageLayout) -> u32 {
         self.shared
-            .bindless
+            .rhi
             .register_sampled_image(image.view(), layout)
     }
 
     pub fn register_storage_image(&self, image: &crate::RenderImage) -> u32 {
-        self.shared.bindless.register_storage_image(image.view())
+        self.shared.rhi.register_storage_image(image.view())
     }
 
-    /// Submit one-shot synchronous initialization barriers/fills via backend-agnostic `ImmediateEncoder`.
+    /// Submit one-shot synchronous initialization barriers/fills via backend-agnostic `RhiDevice`.
     pub fn immediate_submit(
         &self,
         f: impl FnOnce(&dyn engine_rhi::ImmediateEncoder),
     ) -> Result<()> {
-        self.shared.device.immediate_submit(|enc| f(enc))
+        let mut f = Some(f);
+        self.shared.rhi.immediate_submit(&mut |enc| {
+            if let Some(cb) = f.take() {
+                cb(enc);
+            }
+        })
     }
 
     /// Current 1024m quantized persistent LWC scene origin shared by `GpuScene` and `RayScene`.

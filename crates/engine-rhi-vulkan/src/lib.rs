@@ -33,7 +33,7 @@ pub use commands::{
     CompiledPassSubmit, RhiFramePacket, RhiSubmitBatch, SecondaryRecorder, VulkanImmediateEncoder,
     WorkerCommandPools,
 };
-pub use device::{MAX_FRAMES_IN_FLIGHT, QueueFamilyIndices, VulkanDevice};
+pub use device::{MAX_FRAMES_IN_FLIGHT, QueueFamilyIndices, VulkanDevice, VulkanRhiDevice};
 pub use memory::{
     DeviceMemoryBudget, GpuAllocationReport, GpuMemoryBlock, GpuMemoryChunk, GpuMemoryStats,
     MemoryClass, MemoryUsage,

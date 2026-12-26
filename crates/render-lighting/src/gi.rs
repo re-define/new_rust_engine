@@ -92,7 +92,7 @@ pub(crate) fn diffuse_guide(
         u64::from(t.width) * u64::from(t.height),
     )?;
     buffers.push((guide.id, Buffer::ComputeStorageWrite));
-    bb.insert_custom(engine_render_core::DiffuseSignal(guide));
+    bb.insert_slot::<engine_render_core::DiffuseSignal>(engine_render_core::DiffuseSignal(guide));
     Ok(guide.address)
 }
 
@@ -215,8 +215,8 @@ impl RenderSystem for Gi12 {
             samples: probes,
             count,
         } = seeds;
-        let far = bb.get_custom::<DirectionalCache>().map(|f| f.0);
-        let cache = bb.get_custom::<LightingCacheFrame>().map(|f| f.cache);
+        let far = bb.slot::<DirectionalCache>().map(|f| f.0);
+        let cache = bb.slot::<LightingCacheFrame>().map(|f| f.cache);
         let scene = &env.gpu_scene;
         let fb = env.frame_buffers();
         let t = &scene.viewport.targets;
@@ -328,7 +328,7 @@ impl RenderSystem for Gi12 {
                     buffers.push((old.id, Read));
                     buffers.push((rdg.track_buffer(fb.world_light_grid.handle), Read));
                 }
-                bb.insert_custom(seeds);
+                bb.insert_slot::<ScreenProbeSeeds>(seeds);
                 bb.insert_custom(ScreenBrdf(brdf));
                 (
                     "GiProjectBrdf",

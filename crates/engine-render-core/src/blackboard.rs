@@ -37,8 +37,8 @@ pub struct RenderBlackboard {
     /// Named transient images (all built-ins + custom `RenderSystemGraph::declare_transient_image` entries).
     named_transients: HashMap<&'static str, RdgImageId>,
     custom: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
-    /// Logical `GraphProduct::NAME` tokens published via `insert_slot::<S>` during the current system.
-    step_written_products: Vec<&'static str>,
+    /// Typed [`BlackboardSlot`] writes (`(slot_product, allowed_writers)`) recorded during the active system.
+    step_written_slots: Vec<(&'static str, &'static [&'static str])>,
 }
 
 impl RenderBlackboard {
@@ -110,7 +110,7 @@ impl RenderBlackboard {
             ldr_output: tr(BuiltInTransient::LdrOutput),
             named_transients,
             custom: HashMap::new(),
-            step_written_products: Vec::new(),
+            step_written_slots: Vec::new(),
         };
         // Register feature-private targets through strongly-typed BlackboardSlots
         // (seeded before feature recording so `step_written_products` starts empty).
@@ -153,13 +153,13 @@ impl RenderBlackboard {
         self.custom.insert(TypeId::of::<S>(), Box::new(val));
     }
 
-    /// Publish a strongly-typed blackboard slot and record its logical `S::Product::NAME`
+    /// Publish a strongly-typed blackboard slot and record its allowed `S::ALLOWED_WRITERS`
     /// for automatic write-declaration audit by `RenderSystemGraph`.
     pub fn insert_slot<S: BlackboardSlot>(&mut self, val: S::Value) {
         self.custom.insert(TypeId::of::<S>(), Box::new(val));
         let product = S::Product::NAME;
-        if !self.step_written_products.contains(&product) {
-            self.step_written_products.push(product);
+        if !self.step_written_slots.iter().any(|&(p, _)| p == product) {
+            self.step_written_slots.push((product, S::ALLOWED_WRITERS));
         }
     }
 
@@ -194,25 +194,25 @@ impl RenderBlackboard {
 
     /// Begin tracking typed slot writes for one `RenderSystem::record` invocation.
     pub(crate) fn begin_system_writes(&mut self) {
-        self.step_written_products.clear();
+        self.step_written_slots.clear();
     }
 
-    /// Verify that every typed [`BlackboardSlot`] written during `system_name` matches a
-    /// product declared in its `SystemSpec::writes`.
+    /// Verify that every typed [`BlackboardSlot`] written during `system_name` matches at least
+    /// one product declared in its `SystemSpec::writes`.
     pub(crate) fn verify_system_writes(
         &mut self,
         system_name: &str,
         declared_writes: &[&str],
     ) -> Result<()> {
-        for &product in &self.step_written_products {
-            if !declared_writes.contains(&product) {
+        for &(product, allowed) in &self.step_written_slots {
+            if !allowed.iter().any(|w| declared_writes.contains(w)) {
                 bail!(
                     "render system `{system_name}` published typed blackboard slot `{product}` \
-                     without declaring it in SystemSpec::writes ({declared_writes:?})"
+                     (allowed writers: {allowed:?}) without declaring any of them in SystemSpec::writes ({declared_writes:?})"
                 );
             }
         }
-        self.step_written_products.clear();
+        self.step_written_slots.clear();
         Ok(())
     }
 
@@ -235,5 +235,85 @@ impl RenderBlackboard {
         self.custom
             .get(&TypeId::of::<T>())
             .and_then(|b| b.downcast_ref::<T>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::products::prod;
+
+    fn dummy_board() -> RenderBlackboard {
+        let mut rdg = crate::GpuSystemGraph::default();
+        let make = |rdg: &mut crate::GpuSystemGraph, id: u64, name: &'static str| {
+            let img = rdg.register_image(
+                RenderImageResource {
+                    image: engine_rhi::ImageHandle::from_raw(id),
+                    view: engine_rhi::ImageViewHandle::from_raw(id),
+                    format: engine_rhi::Format::R16G16B16A16Sfloat,
+                    aspect: engine_rhi::ImageAspect::COLOR,
+                    extent: engine_rhi::Extent3D {
+                        width: 16,
+                        height: 16,
+                        depth: 1,
+                    },
+                    mip_levels: 1,
+                    array_layers: 1,
+                    sampled_slot: 0,
+                    storage_slot: 0,
+                },
+                ImageLayout::Undefined,
+            );
+            rdg.name_image(img, name);
+            img
+        };
+        let core = make(&mut rdg, 1, "core");
+        let custom_img = make(&mut rdg, 2, "CustomCaustics");
+        let mut named_transients = HashMap::new();
+        named_transients.insert("CustomCaustics", custom_img);
+        RenderBlackboard {
+            gbuf_albedo: core,
+            gbuf_normal: core,
+            depth_reverse_z: core,
+            motion_vectors: core,
+            shadow_mask: core,
+            raw_direct: core,
+            raw_indirect: core,
+            resolved_lighting: core,
+            hdr_color: core,
+            ldr_output: core,
+            named_transients,
+            custom: HashMap::new(),
+            step_written_slots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn blackboard_enforces_declared_slot_writes_and_resolves_custom_transients() {
+        let mut bb = dummy_board();
+        assert!(bb.transient_image("CustomCaustics").is_some());
+        assert!(bb.require_transient_image("CustomCaustics").is_ok());
+        assert!(bb.require_transient_image("MissingImage").is_err());
+
+        // Undeclared typed slot write must fail audit.
+        bb.begin_system_writes();
+        bb.insert_slot::<crate::FilteredShadow>(crate::FilteredShadow(crate::ComputeBuffer {
+            id: crate::GpuSystemGraph::default().track_buffer(engine_rhi::BufferHandle::from_raw(1)),
+            address: 0x1000,
+            fresh: true,
+        }));
+        assert!(bb.verify_system_writes("SneakyPass", &[prod::Hdr::NAME]).is_err());
+
+        // Declared write passes audit.
+        bb.begin_system_writes();
+        bb.insert_slot::<crate::FilteredShadow>(crate::FilteredShadow(crate::ComputeBuffer {
+            id: crate::GpuSystemGraph::default().track_buffer(engine_rhi::BufferHandle::from_raw(1)),
+            address: 0x1000,
+            fresh: true,
+        }));
+        assert!(
+            bb.verify_system_writes("TemporalShadow", &[prod::FilteredShadow::NAME])
+                .is_ok()
+        );
     }
 }

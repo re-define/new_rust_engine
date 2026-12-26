@@ -1,9 +1,10 @@
 //! Typed data exchanged through the render blackboard. Only shared signal
 //! contracts belong here. Producer-private resources stay in their feature.
 use crate::{
-    GpuSceneCache, GpuSystemGraph, MemoryClass, MemoryLocation, RdgBufferId, RdgBufferUsage,
-    RdgImageId, RenderBlackboard, RenderBuffer, RenderImage,
+    BlackboardSlot, GpuSceneCache, GpuSystemGraph, MemoryClass, MemoryLocation, RdgBufferId,
+    RdgBufferUsage, RdgImageId, RenderBlackboard, RenderBuffer, RenderImage, prod,
 };
+use engine_core::system_graph::GraphProduct;
 use anyhow::Result;
 use engine_rhi::{
     AccessFlags, BarrierPlan, BufferHandle, BufferUsage, Format, ImageAspect, ImageBarrierDesc,
@@ -28,18 +29,28 @@ pub struct CameraLightGrid {
     pub address: u64,
 }
 
+impl BlackboardSlot for CameraLightGrid {
+    type Product = prod::LightGrid;
+    type Value = Self;
+}
+
 /// Scene-linear reflected diffuse light plus emission (RGB9E5 per pixel).
 /// Never contains camera-facing highlights, ambient or indirect light. Only
 /// published when a secondary lighting consumer requests screen hit shading.
 #[derive(Clone, Copy)]
 pub struct DiffuseExitance(pub ComputeBuffer);
 
+impl BlackboardSlot for DiffuseExitance {
+    type Product = prod::DiffuseExitance;
+    type Value = Self;
+}
+
 impl crate::RenderBlackboard {
     pub fn read_light_grid(
         &self,
         buffers: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
     ) -> anyhow::Result<u64> {
-        let grid = self.get_custom::<CameraLightGrid>().ok_or_else(|| {
+        let grid = self.slot::<CameraLightGrid>().ok_or_else(|| {
             anyhow::anyhow!("light grid provider must publish the requested camera grid")
         })?;
         buffers.push((grid.id, RdgBufferUsage::ComputeStorageRead));
@@ -50,7 +61,7 @@ impl crate::RenderBlackboard {
         &self,
         buffers: &mut Vec<(RdgBufferId, RdgBufferUsage)>,
     ) -> anyhow::Result<u64> {
-        let signal = self.get_custom::<DiffuseExitance>().ok_or_else(|| {
+        let signal = self.slot::<DiffuseExitance>().ok_or_else(|| {
             anyhow::anyhow!("lighting provider must publish the requested diffuse exitance")
         })?;
         buffers.push((signal.0.id, RdgBufferUsage::ComputeStorageRead));
@@ -70,13 +81,29 @@ impl crate::RenderBlackboard {
 #[derive(Clone, Copy)]
 pub struct SkySpecular(pub ComputeBuffer);
 
+impl BlackboardSlot for SkySpecular {
+    type Product = prod::SkySpecular;
+    type Value = Self;
+}
+
 #[derive(Clone, Copy)]
 pub struct FilteredShadow(pub ComputeBuffer);
+
+impl BlackboardSlot for FilteredShadow {
+    type Product = prod::FilteredShadow;
+    type Value = Self;
+}
+
 /// Optional per-pixel diffuse guide, packed as two half floats.
 /// X is the effective first-hit distance in meters (65504 for none).
 /// Y is an occlusion-change response in [0, 1], independent of vendor.
 #[derive(Clone, Copy)]
 pub struct DiffuseSignal(pub ComputeBuffer);
+
+impl BlackboardSlot for DiffuseSignal {
+    type Product = prod::DiffuseSignal;
+    type Value = Self;
+}
 
 #[derive(Clone, Copy)]
 pub struct SpecularSignal {
@@ -86,6 +113,13 @@ pub struct SpecularSignal {
     /// Optional 32-byte paths including each measured ray direction. The
     /// temporal pass can verify endpoints when rays differ from a mirror.
     pub paths: Option<PixelHistory>,
+}
+
+impl BlackboardSlot for SpecularSignal {
+    type Product = prod::SpecularSignal;
+    type Value = Self;
+    const ALLOWED_WRITERS: &'static [&'static str] =
+        &[prod::SpecularSignal::NAME, prod::FilteredSpecular::NAME];
 }
 
 #[derive(Clone, Copy)]
@@ -128,6 +162,11 @@ pub struct ScreenProbeSeeds {
     pub count: u32,
 }
 
+impl BlackboardSlot for ScreenProbeSeeds {
+    type Product = prod::GiSeeds;
+    type Value = Self;
+}
+
 /// Read-only handle published after the world-space light update.
 /// The directory, geometry and lighting records share one GPU allocation.
 #[derive(Clone, Copy)]
@@ -135,9 +174,19 @@ pub struct LightingCacheFrame {
     pub cache: ComputeBuffer,
 }
 
+impl BlackboardSlot for LightingCacheFrame {
+    type Product = prod::WorldCache;
+    type Value = Self;
+}
+
 /// Available only when directional probes have finished updating.
 #[derive(Clone, Copy)]
 pub struct DirectionalCache(pub ComputeBuffer);
+
+impl BlackboardSlot for DirectionalCache {
+    type Product = prod::DirectionalCache;
+    type Value = Self;
+}
 
 impl ComputeBuffer {
     pub fn clear(&self, rdg: &mut GpuSystemGraph, pass: &'static str) {

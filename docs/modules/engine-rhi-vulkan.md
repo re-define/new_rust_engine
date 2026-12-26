@@ -24,7 +24,7 @@
 ```text
 crates/engine-rhi-vulkan/src/
 ├── lib.rs                      # 公共导出门面与 MAX_FRAMES_IN_FLIGHT = 2
-├── device.rs                   # VulkanDevice 物理设备评分、扩展协商、3 队列与 3 设备级 Timeline 初始化
+├── device.rs                   # VulkanDevice 物理设备评分、扩展协商、3 队列与 3 设备级 Timeline，及生产 VulkanRhiDevice: RhiDevice 适配器
 ├── batch_pool.rs               # 按 (queue_family, frame_slot) 管理的 Primary CB 与 32 槽 DEVICE_ONLY Event 池
 ├── memory.rs & inventory.rs    # 单锁 DeviceMemory (gpu-allocator)、VK_EXT_memory_budget 与 MemoryClass 统计账单
 ├── pipelines.rs                # PipelinePool (Vertex/Task+Mesh, 4B Specialization, 原子重命名磁盘 .vkcache)

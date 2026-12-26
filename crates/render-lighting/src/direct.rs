@@ -306,7 +306,7 @@ impl RenderSystem for DirectLighting {
                 env.read_clouds(bb, &mut images);
                 buffers.push((rdg.track_buffer(sky_res.sky_sh_handle), Read));
                 let mut shadow = 0;
-                if let Some(&FilteredShadow(filtered)) = bb.get_custom::<FilteredShadow>() {
+                if let Some(&FilteredShadow(filtered)) = bb.slot::<FilteredShadow>() {
                     buffers.push((filtered.id, Read));
                     pc.filtered_shadow = filtered.address;
                 } else if env.config.shadows_enabled() {
@@ -316,7 +316,7 @@ impl RenderSystem for DirectLighting {
                 let sky =
                     env.transient_buffer_typed(rdg, engine_render_core::buf::SKY_SPECULAR, pixels)?;
                 buffers.push((sky.id, Write));
-                bb.insert_custom(SkySpecular(sky));
+                bb.insert_slot::<SkySpecular>(SkySpecular(sky));
                 pc.environment = sky.address;
                 if env.has_demand::<engine_render_core::demand::DiffuseExitanceDemand>() {
                     let diffuse = env.transient_buffer_typed(
@@ -325,7 +325,7 @@ impl RenderSystem for DirectLighting {
                         pixels,
                     )?;
                     buffers.push((diffuse.id, Write));
-                    bb.insert_custom(DiffuseExitance(diffuse));
+                    bb.insert_slot::<DiffuseExitance>(DiffuseExitance(diffuse));
                     pc.work = diffuse.address;
                 }
                 let history = match resources {

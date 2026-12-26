@@ -250,14 +250,14 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                 .context("probe volume preparation")?
         };
         let seeds = bb
-            .get_custom::<ScreenProbeSeeds>()
+            .slot::<ScreenProbeSeeds>()
             .copied()
             .filter(|_| !IRRADIANCE);
         let brdf = bb
             .get_custom::<ScreenBrdf>()
             .copied()
             .filter(|_| !IRRADIANCE);
-        let world = bb.get_custom::<LightingCacheFrame>().map(|f| f.cache);
+        let world = bb.slot::<LightingCacheFrame>().map(|f| f.cache);
         let scene = &env.gpu_scene;
         let f = env.frame_buffers();
         let t = &scene.viewport.targets;
@@ -509,7 +509,7 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                     bb.insert_custom(FieldAtlas { data, jobs: work });
                     ("IrradianceFilter", pipes.field_filter, probes)
                 } else {
-                    bb.insert_custom(DirectionalCache(data));
+                    bb.insert_slot::<DirectionalCache>(DirectionalCache(data));
                     ("RadianceFilter", pipes.rc_filter, probes)
                 }
             }

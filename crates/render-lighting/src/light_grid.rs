@@ -72,7 +72,7 @@ impl RenderSystem for LightGrid {
             GpuCommand::compute(pipeline, &pc, LIGHT_GRID),
             false,
         );
-        bb.insert_custom(CameraLightGrid {
+        bb.insert_slot::<CameraLightGrid>(CameraLightGrid {
             id: grid,
             address: pc.light_grid_bda,
         });

@@ -129,7 +129,7 @@ impl RenderSystem for IrradianceField {
                 (rdg.track_buffer(f.world_light_grid.handle), Read),
                 (rdg.track_buffer(f.feedback_buf.handle), Both),
             ]);
-            if let Some(world) = bb.get_custom::<LightingCacheFrame>() {
+            if let Some(world) = bb.slot::<LightingCacheFrame>() {
                 pc.cache = world.cache.address;
                 buffers.push((world.cache.id, Read));
             }

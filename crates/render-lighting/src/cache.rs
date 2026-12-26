@@ -234,7 +234,7 @@ impl RenderSystem for LightingCache {
             Publish => {
                 buffers.push((sums.id, Read));
                 rdg.mark_external_buffer_output(cache.id);
-                bb.insert_custom(LightingCacheFrame { cache });
+                bb.insert_slot::<LightingCacheFrame>(LightingCacheFrame { cache });
                 (
                     "PublishWorldCache",
                     p.wc_resolve,

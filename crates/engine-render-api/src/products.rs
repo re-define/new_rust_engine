@@ -397,6 +397,9 @@ pub const MAX_BLOOM_MIPS: usize = 6;
 pub trait BlackboardSlot: Send + Sync + 'static {
     type Product: GraphProduct;
     type Value: Send + Sync + 'static;
+    /// Logical `GraphProduct::NAME` tokens allowed to publish or refine this slot.
+    /// Defaults to `[Self::Product::NAME]`; temporal filters refining a raw signal may list both.
+    const ALLOWED_WRITERS: &'static [&'static str] = &[Self::Product::NAME];
 }
 
 /// Half-resolution HZB GTAO raw + bilateral-filtered RDG targets (`render-lighting`).

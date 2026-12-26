@@ -48,7 +48,7 @@ impl RenderSystem for RelaxAtrousDenoiser {
         let w = env.gpu_scene.viewport.targets.width;
         let h = env.gpu_scene.viewport.targets.height;
 
-        let specular = bb.get_custom::<engine_render_core::SkySpecular>();
+        let specular = bb.slot::<engine_render_core::SkySpecular>();
         let pc = DenoisePush {
             environment: specular.map_or(0, |b| b.0.address),
             camera_bda: env.frame_buffers().camera_buf.device_address,

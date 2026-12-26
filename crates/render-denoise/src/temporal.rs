@@ -98,7 +98,7 @@ impl RenderSystem for Temporal {
                     samples,
                     paths: path_data,
                     ..
-                }) = bb.get_custom::<SpecularSignal>()
+                }) = bb.slot::<SpecularSignal>()
                 else {
                     return Ok(());
                 };
@@ -147,8 +147,8 @@ impl RenderSystem for Temporal {
             false,
         );
         match self {
-            Self::Shadow => bb.insert_custom(FilteredShadow(history.current)),
-            Self::Reflection => bb.insert_custom(SpecularSignal {
+            Self::Shadow => bb.insert_slot::<FilteredShadow>(FilteredShadow(history.current)),
+            Self::Reflection => bb.insert_slot::<SpecularSignal>(SpecularSignal {
                 samples: history.current,
                 temporal: true,
                 paths: None,

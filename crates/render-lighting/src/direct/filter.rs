@@ -122,7 +122,7 @@ impl RenderSystem for DirectFilter {
             }
             Self::Spatial => {
                 buffers.push((history.current.id, Read));
-                if let Some(DiffuseExitance(output)) = bb.get_custom::<DiffuseExitance>() {
+                if let Some(DiffuseExitance(output)) = bb.slot::<DiffuseExitance>() {
                     buffers.push((output.id, Both));
                     pc.exitance = output.address;
                 }

@@ -1,6 +1,6 @@
 //! A screen trace and optional surface queries produce an independent specular
 //! signal. The receiver only replaces the part of the sky that was actually hit.
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     DispatchSize, GpuSystemGraph, RdgBufferUsage as Buffer, RdgImageAccess as Image, RdgQueue,
@@ -83,7 +83,7 @@ impl RenderSystem for Reflections {
                     engine_render_core::buf::SPECULAR_SIGNAL,
                     pixels,
                 )?;
-                bb.insert_custom(SpecularSignal {
+                bb.insert_slot::<SpecularSignal>(SpecularSignal {
                     samples: buffer,
                     temporal: false,
                     paths,
@@ -91,15 +91,10 @@ impl RenderSystem for Reflections {
                 buffer
             }
             Self::Composite => {
-                bb.get_custom::<SpecularSignal>()
-                    .context("missing reflection trace")?
-                    .samples
+                bb.require_slot::<SpecularSignal>()?.samples
             }
         };
-        let env_specular = bb
-            .get_custom::<SkySpecular>()
-            .context("lighting provider must publish its SkySpecular term")?
-            .0;
+        let env_specular = bb.require_slot::<SkySpecular>()?.0;
         let tlas = if self.trace_surfaces(env.config.options.reflections) {
             scene.world.rays.surface()
         } else {
@@ -108,10 +103,9 @@ impl RenderSystem for Reflections {
         let (cache, directional) =
             if tlas != 0 && env.config.options.reflection_cache != ReflectionCache::Off {
                 (
-                    bb.get_custom::<engine_render_core::LightingCacheFrame>()
+                    bb.slot::<engine_render_core::LightingCacheFrame>()
                         .map(|f| f.cache),
-                    bb.get_custom::<engine_render_core::DirectionalCache>()
-                        .map(|f| f.0),
+                    bb.slot::<engine_render_core::DirectionalCache>().map(|f| f.0),
                 )
             } else {
                 (None, None)
@@ -143,10 +137,7 @@ impl RenderSystem for Reflections {
             lighting: rdg.image_info(bb.resolved_lighting).sampled_slot,
             gbuf: (normal << 16) | (albedo & 0xffff),
             luts: (sky_slot << 16) | (brdf_slot & 0xffff),
-            temporal: u32::from(
-                bb.get_custom::<SpecularSignal>()
-                    .is_some_and(|s| s.temporal),
-            ),
+            temporal: u32::from(bb.slot::<SpecularSignal>().is_some_and(|s| s.temporal)),
             output_motion: (motion_slot << 16) | (output_slot & 0xffff),
             width_height: (h << 16) | (w & 0xffff),
         };

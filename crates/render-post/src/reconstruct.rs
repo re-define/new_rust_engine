@@ -100,11 +100,11 @@ impl RenderSystem for ReconstructionGuides {
                 rdg.track_buffer(gpu.world.material_table_buf.handle),
                 Buffer::ComputeStorageRead,
             ));
-            if let Some(signal) = bb.get_custom::<engine_render_core::DiffuseSignal>() {
+            if let Some(signal) = bb.slot::<engine_render_core::DiffuseSignal>() {
                 buffers.push((signal.0.id, Buffer::ComputeStorageRead));
                 pc.indirect = signal.0.address;
             }
-            if let Some(signal) = bb.get_custom::<SpecularSignal>() {
+            if let Some(signal) = bb.slot::<SpecularSignal>() {
                 ensure!(
                     !signal.temporal,
                     "ray reconstruction requires unfiltered reflections"
