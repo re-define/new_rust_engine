@@ -862,7 +862,7 @@ impl RayScene {
         let dag_table = self
             .dag_blas
             .table_handle()
-            .map(|h| (self.dag_blas.table_bda(), h));
+            .map(|h| (self.dag_blas.table_bda(), h, dag_blas::DAG_CLOD_TIERS));
         let prepared_gpu = self.persistent.flush_to_gpu(
             d,
             rdg,
@@ -870,6 +870,7 @@ impl RayScene {
             update_pipes,
             static_topology_changed || dag_blas_rebuilt,
             dag_table,
+            cam_in_origin,
         )?;
         self.bindings = prepared_gpu.bindings_bda;
         self.fixed_opaque = prepared_gpu.fixed_opaque;

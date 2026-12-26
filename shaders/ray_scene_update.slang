@@ -79,6 +79,10 @@ struct CompactPush {
     uint static_count;
     uint max_slots;
     uint motion_len;
+    uint clod_tier_count;
+    float cam_x;
+    float cam_y;
+    float cam_z;
     uint _pad0;
 };
 
@@ -98,10 +102,26 @@ void cs_compact_tlas(uint3 tid : SV_DispatchThreadID) {
         ? i
         : (pc_compact.static_base + (i - pc_compact.dyn_count));
     RayInstance inst = ((RayInstance*)pc_compact.src_tlas_bda)[src_slot];
-    // Indirect `.ndag` MegaGeometry BLAS slot resolution (`bit 63` tag -> `asset_blas_table[slot]`).
+    // Indirect `.ndag` MegaGeometry BLAS resolution with GPU-driven 3-tier distance CLOD!
     if (pc_compact.asset_blas_table_bda != 0ull && (inst.blas & 0x8000000000000000ull) != 0ull) {
-        uint blas_slot = uint(inst.blas & 0x7FFFFFFFull);
-        inst.blas = ((uint64_t*)pc_compact.asset_blas_table_bda)[blas_slot];
+        uint aid = uint(inst.blas & 0x7FFFFFFFull);
+        uint tiers = max(pc_compact.clod_tier_count, 1u);
+        uint tier = 0u;
+        if (tiers >= 3u) {
+            float dx = inst.transform[3] - pc_compact.cam_x;
+            float dy = inst.transform[7] - pc_compact.cam_y;
+            float dz = inst.transform[11] - pc_compact.cam_z;
+            float d2 = dx * dx + dy * dy + dz * dz;
+            // Near < 35 m -> Tier 0 (finest), Mid 35..100 m -> Tier 1, Far >= 100 m -> Tier 2.
+            tier = (d2 < 1225.0) ? 0u : ((d2 < 10000.0) ? 1u : 2u);
+        }
+        uint64_t* tbl = (uint64_t*)pc_compact.asset_blas_table_bda;
+        uint base = aid * tiers;
+        uint64_t resolved = tbl[base + tier];
+        if (resolved == 0ull && tier != 0u) {
+            resolved = tbl[base];
+        }
+        inst.blas = resolved;
     }
     ((RayInstance*)pc_compact.dst_tlas_bda)[i] = inst;
 }

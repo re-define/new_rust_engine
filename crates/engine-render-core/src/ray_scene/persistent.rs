@@ -81,8 +81,13 @@ struct CompactPush {
     static_count: u32,
     max_slots: u32,
     motion_len: u32,
+    clod_tier_count: u32,
+    cam_x: f32,
+    cam_y: f32,
+    cam_z: f32,
     _pad0: u32,
 }
+const _: () = assert!(std::mem::size_of::<CompactPush>() == 72);
 
 #[derive(Clone, Copy)]
 pub(crate) struct RayUpdatePipelines {
@@ -182,6 +187,9 @@ pub(super) struct PersistentRayPool {
     prev_dyn_blas_hash: u64,
     prev_tlas_count: u32,
     consecutive_refits: u32,
+    /// Last 16m quantized camera anchor used for GPU-driven CLOD tier selection (prevents refit
+    /// instability and forces a clean TLAS `BUILD` only when crossing a 16m cell boundary).
+    last_clod_anchor: Option<[i32; 3]>,
     /// Reusable per-frame staging scratch (zero steady-state heap allocations).
     patches: Vec<RayPatch>,
     clear_slots: Vec<u32>,
@@ -226,6 +234,7 @@ impl Default for PersistentRayPool {
             prev_dyn_blas_hash: 0,
             prev_tlas_count: 0,
             consecutive_refits: 0,
+            last_clod_anchor: None,
             patches: Vec::new(),
             clear_slots: Vec::new(),
             slot_stamp: Vec::new(),
@@ -268,6 +277,7 @@ impl PersistentRayPool {
         self.force_full_static_rebuild = true;
         self.consecutive_refits = 0;
         self.prev_tlas_count = 0;
+        self.last_clod_anchor = None;
     }
 
     pub(super) fn begin_frame(&mut self, scene_origin: DVec3) {
@@ -275,6 +285,7 @@ impl PersistentRayPool {
             self.scene_origin = scene_origin;
             self.origin_initialized = true;
             self.force_full_static_rebuild = true;
+            self.last_clod_anchor = None;
         }
         self.patches.clear();
         self.clear_slots.clear();
@@ -822,6 +833,7 @@ impl PersistentRayPool {
     }
 
     /// Upload dirty patches/clears/motion and record the GPU Compute update & compaction passes.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn flush_to_gpu(
         &mut self,
         d: &Arc<VulkanDevice>,
@@ -829,7 +841,8 @@ impl PersistentRayPool {
         frame_slot: usize,
         pipelines: RayUpdatePipelines,
         static_topology_changed: bool,
-        asset_blas_table: Option<(u64, BufferHandle)>,
+        asset_blas_table: Option<(u64, BufferHandle, u32)>,
+        cam_in_origin: glam::Vec3,
     ) -> Result<PreparedGpuTlas> {
         if self.gpu.is_none() {
             self.gpu = Some(RayGpuBuffers::new(d)?);
@@ -846,12 +859,38 @@ impl PersistentRayPool {
         self.prev_dyn_count = self.dyn_count;
         self.prev_dyn_blas_hash = self.dyn_blas_hash;
 
+        // Quantize GPU CLOD reference position to a 16m cell so static instances keep bit-stable
+        // tiers across sub-cell camera motion (100% refit-safe!) and trigger a clean TLAS BUILD
+        // only on cell transitions.
+        let (clod_anchor_pos, clod_tier_shifted) = if asset_blas_table.is_some_and(|(_, _, t)| t >= 3)
+        {
+            const CELL_M: f32 = 16.0;
+            let cell = [
+                (cam_in_origin.x / CELL_M).floor() as i32,
+                (cam_in_origin.y / CELL_M).floor() as i32,
+                (cam_in_origin.z / CELL_M).floor() as i32,
+            ];
+            let shifted = self.last_clod_anchor != Some(cell);
+            self.last_clod_anchor = Some(cell);
+            (
+                glam::Vec3::new(
+                    (cell[0] as f32 + 0.5) * CELL_M,
+                    (cell[1] as f32 + 0.5) * CELL_M,
+                    (cell[2] as f32 + 0.5) * CELL_M,
+                ),
+                shifted,
+            )
+        } else {
+            (cam_in_origin, false)
+        };
+
         let static_count = self.static_high_water.saturating_sub(RAY_DYN_RESERVED) as u32;
         let dyn_count = self.dyn_count as u32;
         let total_count = dyn_count + static_count;
 
         let can_refit = !static_topology_changed
             && !dyn_topology_changed
+            && !clod_tier_shifted
             && total_count > 0
             && total_count == self.prev_tlas_count
             && self.consecutive_refits < 16;
@@ -985,17 +1024,21 @@ impl PersistentRayPool {
         }
 
         // 4. Deterministically compact `[0..dyn_count)` + `[RAY_DYN_RESERVED..static_high_water)`
-        //    into `compact_tlas_buf` (`GpuOnly`), resolving indirect `.ndag` BLAS handles on GPU!
+        //    into `compact_tlas_buf` (`GpuOnly`), resolving indirect `.ndag` BLAS handles & CLOD tiers!
         let compact_pc = CompactPush {
             src_tlas_bda: gpu.tlas.device_address,
             dst_tlas_bda: gpu.compact_tlas.device_address,
             bindings_bda: gpu.bindings.device_address,
-            asset_blas_table_bda: asset_blas_table.map_or(0, |(bda, _)| bda),
+            asset_blas_table_bda: asset_blas_table.map_or(0, |(bda, _, _)| bda),
             dyn_count,
             static_base: RAY_DYN_RESERVED as u32,
             static_count,
             max_slots: MAX_RAY_INSTANCES as u32,
             motion_len,
+            clod_tier_count: asset_blas_table.map_or(1, |(_, _, t)| t),
+            cam_x: clod_anchor_pos.x,
+            cam_y: clod_anchor_pos.y,
+            cam_z: clod_anchor_pos.z,
             _pad0: 0,
         };
         let mut compact_deps = vec![
@@ -1003,7 +1046,7 @@ impl PersistentRayPool {
             (compact_id, RdgBufferUsage::ComputeStorageWrite),
             (bindings_id, RdgBufferUsage::ComputeStorageWrite),
         ];
-        if let Some((_, handle)) = asset_blas_table {
+        if let Some((_, handle, _)) = asset_blas_table {
             compact_deps.push((rdg.track_buffer(handle), RdgBufferUsage::ComputeStorageRead));
         }
         rdg.add_system(

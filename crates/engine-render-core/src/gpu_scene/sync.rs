@@ -997,14 +997,23 @@ impl GpuSceneCache {
             let vp_scene = snapshot.camera.proj_matrix_unjittered()
                 * snapshot.camera.view_matrix()
                 * glam::Mat4::from_translation(-cam_rel_origin);
-            let visible = self
-                .world
-                .spatial_culling
-                .cull_multi_view(&[CullViewFrustum::from_view_proj(vp_scene, 0)]);
+            // View 0: primary frustum; View 1: 360-degree near-field (< 40m) sphere AABB so
+            // off-frustum nearby assets prefetch medium/fine triangle pages for shadows & reflections.
+            let near_half = glam::Vec3::splat(40.0);
+            let visible = self.world.spatial_culling.cull_multi_view(&[
+                CullViewFrustum::from_view_proj(vp_scene, 0),
+                CullViewFrustum::from_aabb(
+                    cam_rel_origin - near_half,
+                    cam_rel_origin + near_half,
+                    1,
+                ),
+            ]);
             for item in visible {
                 let Some(chunk) = self.world.spatial_culling.chunk(item.chunk_id) else {
                     continue;
                 };
+                let in_primary = (item.active_view_mask & 1) != 0;
+                let weight = if in_primary { 1.0 } else { 0.35 };
                 for &slot_idx in &chunk.instances {
                     let Some(inst) = self.world.instances.previous.get(slot_idx as usize) else {
                         continue;
@@ -1022,6 +1031,10 @@ impl GpuSceneCache {
                         continue;
                     };
                     let delta = glam::Vec3::new(bs[0], bs[1], bs[2]) - cam_rel_origin;
+                    let dist = (delta.length() - bs[3]).max(0.25);
+                    if !in_primary && dist > 40.0 {
+                        continue;
+                    }
                     let sx2 = inst.model_row0[0] * inst.model_row0[0]
                         + inst.model_row1[0] * inst.model_row1[0]
                         + inst.model_row2[0] * inst.model_row2[0];
@@ -1032,10 +1045,9 @@ impl GpuSceneCache {
                         + inst.model_row1[2] * inst.model_row1[2]
                         + inst.model_row2[2] * inst.model_row2[2];
                     let scale = sx2.max(sy2).max(sz2).sqrt();
-                    self.world.geom_streaming.hint_view(
-                        dag,
-                        focal_px * scale / (delta.length() - bs[3]).max(0.25),
-                    );
+                    self.world
+                        .geom_streaming
+                        .hint_view(dag, focal_px * weight * scale / dist);
                 }
             }
         }

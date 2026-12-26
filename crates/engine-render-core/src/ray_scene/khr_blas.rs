@@ -599,6 +599,7 @@ impl RayScene {
         }
 
         self.dyn_stats = self.persistent.dyn_stats();
+        let cam_in_origin = (snapshot.camera.world_pos - input.scene_origin).as_vec3();
         let prepared_gpu = self.persistent.flush_to_gpu(
             d,
             rdg,
@@ -606,6 +607,7 @@ impl RayScene {
             input.update_pipes,
             static_topology_changed,
             None,
+            cam_in_origin,
         )?;
         self.bindings = prepared_gpu.bindings_bda;
         self.fixed_opaque = prepared_gpu.fixed_opaque;

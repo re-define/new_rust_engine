@@ -15,10 +15,10 @@ import common;
 
 struct BlasSelectJob {
     uint64_t asset_desc_bda;
-    uint asset_slot;        // destination slot in `asset_blas_table_bda`
+    uint asset_slot;        // base destination slot in `asset_blas_table_bda` (aid * 3 + tier)
     float error_threshold;  // object-space cut error (0.0 = finest resident cut)
     float min_voxel_error;  // +INF if no voxel clusters; otherwise clamps eff_err below voxel cut
-    uint _pad0;
+    uint write_count;       // 1 for normal tier, 3 for single-LOD mirror (writes slot..slot+3)
 };
 
 // Matches `VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV` (16 B).
@@ -123,8 +123,12 @@ void cs_blas_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     if (tid == 0u) {
         s_out_idx = 0xFFFFFFFFu;
         s_ref_base = 0u;
+        uint wcnt = max(job.write_count, 1u);
         if (total == 0u) {
-            ((uint64_t*)pc_sel.asset_blas_table_bda)[job.asset_slot] = 0ull;
+            uint64_t* tbl = (uint64_t*)pc_sel.asset_blas_table_bda;
+            for (uint w = 0u; w < wcnt; ++w) {
+                tbl[job.asset_slot + w] = 0ull;
+            }
         } else {
             uint* counters = (uint*)pc_sel.counters_bda;
             uint ref_base;
@@ -139,7 +143,8 @@ void cs_blas_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 b.stride = 8u;
                 b.clusters = pc_sel.cluster_refs_bda + uint64_t(ref_base) * 8ull;
                 ((NvClusterBottomInfo*)pc_sel.blas_infos_bda)[out_idx] = b;
-                ((uint*)pc_sel.blas_slots_bda)[out_idx] = job.asset_slot;
+                ((uint*)pc_sel.blas_slots_bda)[out_idx] =
+                    (job.asset_slot & 0x0FFFFFFFu) | ((wcnt & 0xFu) << 28u);
             }
         }
     }
@@ -257,8 +262,13 @@ void cs_blas_plan_move(uint3 gtid : SV_GroupThreadID) {
             ((uint64_t*)pc_bmove.move_srcs_bda)[idx] = src_addr;
             ((uint64_t*)pc_bmove.move_dsts_bda)[idx] = dst_addr;
 
-            uint slot = ((uint*)pc_bmove.blas_slots_bda)[idx];
-            ((uint64_t*)pc_bmove.asset_blas_table_bda)[slot] = dst_addr;
+            uint packed_slot = ((uint*)pc_bmove.blas_slots_bda)[idx];
+            uint slot = packed_slot & 0x0FFFFFFFu;
+            uint wcnt = max(packed_slot >> 28u, 1u);
+            uint64_t* tbl = (uint64_t*)pc_bmove.asset_blas_table_bda;
+            for (uint w = 0u; w < wcnt; ++w) {
+                tbl[slot + w] = dst_addr;
+            }
         }
         GroupMemoryBarrierWithGroupSync();
         if (tid == 0u) {

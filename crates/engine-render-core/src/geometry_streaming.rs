@@ -168,8 +168,10 @@ pub(crate) struct DagAssetRayInfo {
     pub(crate) asset_desc_bda: u64,
     pub(crate) revision: u32,
     pub(crate) min_voxel_error: f32,
+    pub(crate) bounds_radius: f32,
     pub(crate) root_uploaded: bool,
     pub(crate) resident_clusters: u32,
+    pub(crate) multi_tier: bool,
 }
 
 struct RegisteredDagAsset {
@@ -188,6 +190,8 @@ struct RegisteredDagAsset {
     num_streaming_pages: u32,
     has_voxel_bricks: bool,
     min_voxel_error: f32,
+    bounds_radius: f32,
+    multi_tier: bool,
     /// Streaming page indices (`0..num_streaming_pages`) pinned in VRAM to guarantee a 100%
     /// watertight triangle cut beneath every voxel branch for 360-degree MegaGeometry ray tracing.
     pinned_ray_pages: Vec<bool>,
@@ -564,8 +568,10 @@ impl GeometryStreamingSystem {
             asset_desc_bda: asset.asset_desc_buf.device_address,
             revision: self.revisions[aid as usize],
             min_voxel_error: asset.min_voxel_error,
+            bounds_radius: asset.bounds_radius,
             root_uploaded: asset.root_pages_uploaded >= asset.num_root_pages,
             resident_clusters: asset.resident_clusters.max(1),
+            multi_tier: asset.multi_tier,
         })
     }
 
@@ -889,6 +895,11 @@ impl GeometryStreamingSystem {
             .iter()
             .map(|s| s.cluster_count)
             .sum();
+        let bounds_radius = meta
+            .bvh_nodes
+            .first()
+            .map_or(1.0, |n| n.lod_sphere[3].max(0.25));
+        let multi_tier = meta.num_streaming_pages > 0 || meta.lod_level_count > 1;
         let asset_bda = asset_desc_buf.device_address;
         self.generation += 1;
         let asset = RegisteredDagAsset {
@@ -913,6 +924,8 @@ impl GeometryStreamingSystem {
             num_streaming_pages: meta.num_streaming_pages,
             has_voxel_bricks,
             min_voxel_error,
+            bounds_radius,
+            multi_tier,
             pinned_ray_pages,
             khr_root_triangles,
             file_path: meta.file_path,

@@ -28,6 +28,8 @@ use std::sync::Arc;
 /// High-bit sentinel in `PersistentRayPool::src_tlas[slot].blas` indicating an indirect
 /// `.ndag` Cluster-BLAS slot resolved on GPU by `cs_compact_tlas`.
 pub(crate) const DAG_BLAS_TAG_BIT: u64 = 1u64 << 63;
+/// Number of GPU-selected CLOD distance tiers per `.ndag` asset (`Near < 35m`, `Mid 35..100m`, `Far >= 100m`).
+pub(crate) const DAG_CLOD_TIERS: u32 = 3;
 
 const BLAS_FIRST_SLAB_BYTES: u64 = 4 * 1024 * 1024;
 const BLAS_SLAB_BYTES: u64 = 16 * 1024 * 1024;
@@ -48,7 +50,7 @@ struct BlasSelectJob {
     asset_slot: u32,
     error_threshold: f32,
     min_voxel_error: f32,
-    _pad0: u32,
+    write_count: u32,
 }
 const _: () = assert!(size_of::<BlasSelectJob>() == 24);
 
@@ -342,8 +344,9 @@ impl DagBlasPool {
         if self.asset_blas_table.is_some() {
             return Ok(());
         }
-        let max_slots = GeometryStreamingSystem::MAX_REGISTERED_ASSETS;
-        let bytes = (max_slots * 8) as u64;
+        let max_assets = GeometryStreamingSystem::MAX_REGISTERED_ASSETS;
+        let total_slots = max_assets * (DAG_CLOD_TIERS as usize);
+        let bytes = (total_slots * 8) as u64;
         let buf = GpuBuffer::new(
             Arc::clone(d),
             MemoryClass::RayTracing,
@@ -362,8 +365,8 @@ impl DagBlasPool {
             0,
         );
         self.asset_blas_table = Some(buf);
-        self.built_revisions.resize(max_slots, u32::MAX);
-        self.slot_slab.resize(max_slots, None);
+        self.built_revisions.resize(max_assets, u32::MAX);
+        self.slot_slab.resize(total_slots, None);
         Ok(())
     }
 
@@ -441,7 +444,8 @@ impl DagBlasPool {
             slab.poll_completed_slot(frame_slot);
         }
 
-        let mut jobs: Vec<(BlasSelectJob, u32, u32)> = Vec::new();
+        // `(job, runtime_asset_id, revision, est_clusters)`
+        let mut jobs: Vec<(BlasSelectJob, u32, u32, u32)> = Vec::new();
         let mut total_refs_est: usize = 0;
         for &aid in active_aids {
             let idx = aid as usize;
@@ -461,18 +465,45 @@ impl DagBlasPool {
             let est_clusters = info
                 .resident_clusters
                 .clamp(1, MAX_CLUSTERS_PER_SINGLE_BLAS);
-            total_refs_est = total_refs_est.saturating_add(est_clusters as usize);
-            jobs.push((
-                BlasSelectJob {
-                    asset_desc_bda: info.asset_desc_bda,
-                    asset_slot: aid,
-                    error_threshold: 0.0,
-                    min_voxel_error: info.min_voxel_error,
-                    _pad0: 0,
-                },
-                info.revision,
-                est_clusters,
-            ));
+            let base_slot = aid * DAG_CLOD_TIERS;
+            if !info.multi_tier {
+                // Single-page / single-LOD small asset: build 1 Cluster-BLAS and mirror into all 3 tiers!
+                total_refs_est = total_refs_est.saturating_add(est_clusters as usize);
+                jobs.push((
+                    BlasSelectJob {
+                        asset_desc_bda: info.asset_desc_bda,
+                        asset_slot: base_slot,
+                        error_threshold: 0.0,
+                        min_voxel_error: info.min_voxel_error,
+                        write_count: DAG_CLOD_TIERS,
+                    },
+                    aid,
+                    info.revision,
+                    est_clusters,
+                ));
+            } else {
+                // Multi-LOD asset: build 3 GPU-selected distance tiers (Near / Mid / Far).
+                let tier_errors = [
+                    0.0_f32,
+                    (info.bounds_radius * 0.012).max(0.02),
+                    (info.bounds_radius * 0.045).max(0.08),
+                ];
+                for (tier, &err) in tier_errors.iter().enumerate() {
+                    total_refs_est = total_refs_est.saturating_add(est_clusters as usize);
+                    jobs.push((
+                        BlasSelectJob {
+                            asset_desc_bda: info.asset_desc_bda,
+                            asset_slot: base_slot + tier as u32,
+                            error_threshold: err,
+                            min_voxel_error: info.min_voxel_error,
+                            write_count: 1,
+                        },
+                        aid,
+                        info.revision,
+                        est_clusters,
+                    ));
+                }
+            }
         }
 
         if jobs.is_empty() {
@@ -507,7 +538,7 @@ impl DagBlasPool {
             }
         }
 
-        let raw_jobs: Vec<BlasSelectJob> = jobs.iter().map(|(j, _, _)| *j).collect();
+        let raw_jobs: Vec<BlasSelectJob> = jobs.iter().map(|(j, _, _, _)| *j).collect();
         let mut jobs_buf = GpuBuffer::new(
             Arc::clone(d),
             MemoryClass::RayTracing,
@@ -546,7 +577,7 @@ impl DagBlasPool {
             let mut chunk_refs = 0u32;
             let mut chunk_max_per_asset = 1u32;
             while offset + chunk_len < jobs.len() && chunk_len < MAX_BLAS_BATCH {
-                let est = jobs[offset + chunk_len].2;
+                let est = jobs[offset + chunk_len].3;
                 if chunk_len > 0 && chunk_refs.saturating_add(est) > scratch_max_refs {
                     break;
                 }
@@ -569,15 +600,18 @@ impl DagBlasPool {
                 self.slabs[slab_idx].in_flight_upper_blocks[frame_slot % MAX_FRAMES_IN_FLIGHT]
                     .saturating_add(upper_blocks);
 
-            for &(job, rev, _) in &jobs[offset..offset + chunk_len] {
-                let s = job.asset_slot as usize;
-                if let Some(old_slab_id) = self.slot_slab[s].replace(slab_id)
-                    && let Some(old_slab) = self.slabs.iter_mut().find(|x| x.id == old_slab_id)
-                {
-                    old_slab.live_slots = old_slab.live_slots.saturating_sub(1);
+            for &(job, aid, rev, _) in &jobs[offset..offset + chunk_len] {
+                let wcnt = job.write_count.max(1) as usize;
+                for w in 0..wcnt {
+                    let s = job.asset_slot as usize + w;
+                    if let Some(old_slab_id) = self.slot_slab[s].replace(slab_id)
+                        && let Some(old_slab) = self.slabs.iter_mut().find(|x| x.id == old_slab_id)
+                    {
+                        old_slab.live_slots = old_slab.live_slots.saturating_sub(1);
+                    }
+                    self.slabs[slab_idx].live_slots += 1;
                 }
-                self.slabs[slab_idx].live_slots += 1;
-                self.built_revisions[s] = rev;
+                self.built_revisions[aid as usize] = rev;
             }
 
             let sc = self.scratch.as_ref().unwrap();
