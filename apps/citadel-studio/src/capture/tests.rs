@@ -697,7 +697,7 @@ fn vsm_cache_tracks_the_caster_across_dense_slot_reuse_and_mesh_reload() -> Resu
 #[test]
 #[ignore = "requires Vulkan and Afterlight assets"]
 fn afterlight_climb_streams_tree_blocks_without_growing_the_simulation() -> Result<()> {
-    use engine_render_core::static_scene::StaticScene;
+    use engine_world::static_scene::StaticScene;
     use engine_render_core::{RenderOptions, ShadowMode};
     use std::collections::BTreeSet;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

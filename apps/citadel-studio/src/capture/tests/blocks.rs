@@ -3,10 +3,12 @@ use super::*;
 use engine_assets::{MaterialAsset, MeshFlags, primitives};
 use engine_core::EntityTags as T;
 use engine_render_core::{
-    CameraSnapshot, IndirectMode, ParticleMode, PcgMode, RenderOptions, ShadowMode, static_scene,
+    CameraSnapshot, IndirectMode, ParticleMode, PcgMode, RenderOptions, ShadowMode,
 };
 use engine_runtime::{EngineConfig, EngineRuntime};
-use engine_world::{ChunkBlueprint, EntitySpawnDesc, RepresentationConfig, StreamingConfig};
+use engine_world::{
+    ChunkBlueprint, EntitySpawnDesc, RepresentationConfig, StreamingConfig, static_scene,
+};
 use glam::{DVec3, Vec3};
 
 fn fixture(

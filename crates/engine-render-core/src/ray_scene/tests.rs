@@ -41,7 +41,7 @@ fn removing_a_sibling_cannot_invalidate_a_reloaded_blas() {
 
 #[test]
 fn fast_static_row_transform_matches_mat4_roundtrip() {
-    use crate::static_scene::StaticRow;
+    use engine_world::static_scene::StaticRow;
     use glam::{DVec3, Quat, Vec3};
     let rot = Mat4::from_scale_rotation_translation(
         Vec3::new(1.2, 0.85, 2.1),

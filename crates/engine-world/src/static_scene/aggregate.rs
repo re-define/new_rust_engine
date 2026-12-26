@@ -22,8 +22,8 @@ pub enum HlodLayerType {
     SimplifiedMesh,
 }
 
-const MAX_MERGED_TRIANGLES: usize = 1 << crate::layout::VIS_DIRECT_PRIM_BITS;
-const MAX_MERGED_ASSETS: usize = crate::GpuSceneCache::MAX_MESHES / 8;
+const MAX_MERGED_TRIANGLES: usize = 1 << engine_gpu_abi::VIS_DIRECT_PRIM_BITS;
+const MAX_MERGED_ASSETS: usize = engine_gpu_abi::GPU_MAX_MESHES / 8;
 /// Minimum source triangle count before QEM reduction runs (smaller meshes merge directly).
 const MIN_SIMPLIFY_TRIANGLES: usize = 256;
 /// Minimum source triangle count to replace unmerged per-instance NDAG draws with a

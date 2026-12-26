@@ -248,7 +248,7 @@ impl EngineRuntime {
         simulation::register_runtime_ecs_metadata(&mut world);
         world.set_io_pool(&io);
         if let Some(dir) = &cfg.dag_cache_dir {
-            world.insert_resource(engine_render_core::static_scene::ReductionCache::new(dir));
+            world.insert_resource(engine_world::static_scene::ReductionCache::new(dir));
         }
         world.insert_resource(cfg.simulation);
         world.insert_resource(SceneQueries::default());

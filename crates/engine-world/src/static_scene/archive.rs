@@ -67,7 +67,7 @@ impl Chunk {
                 && g.uvs.len() == n
                 && !g.indices.is_empty()
                 && g.indices.len().is_multiple_of(3)
-                && g.indices.len() <= 3 << crate::layout::VIS_DIRECT_PRIM_BITS
+                && g.indices.len() <= 3 << engine_gpu_abi::VIS_DIRECT_PRIM_BITS
                 && g.indices.iter().all(|&i| (i as usize) < n)
                 && g.positions
                     .iter()

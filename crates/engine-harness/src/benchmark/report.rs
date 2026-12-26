@@ -8,7 +8,7 @@ pub(super) fn print_header(
 ) {
     if let Some(cache) = engine
         .world
-        .resource::<engine_render_core::static_scene::ReductionCache>()
+        .resource::<engine_world::static_scene::ReductionCache>()
     {
         println!(
             "HLOD templates  hits={} misses={} rejected={} write_errors={}",

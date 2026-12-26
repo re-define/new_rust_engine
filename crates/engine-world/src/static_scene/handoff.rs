@@ -21,7 +21,7 @@ fn extra_budget(selected: usize) -> usize {
 }
 
 #[derive(Default, Clone)]
-pub(crate) struct Overlap {
+pub struct Overlap {
     /// False when blending into empty space at the streaming horizon.
     pub paired: bool,
     /// Page index in the target snapshot and its complementary coverage code.
@@ -86,7 +86,7 @@ struct Change {
 }
 
 #[derive(Default)]
-pub(crate) struct Handoffs {
+pub struct Handoffs {
     directory: Weak<StaticPage>,
     previous: Cut,
     next: Cut,
@@ -311,7 +311,7 @@ impl Handoffs {
 
 // Ease both endpoints without losing the phase on reversal. At 240 Hz
 // the first eased step is smaller than half a quantization level.
-pub(crate) fn threshold(x: f32) -> Option<u8> {
+pub fn threshold(x: f32) -> Option<u8> {
     (x > 1e-6 && x < 1. - 1e-6)
         .then(|| (x * x * (3. - 2. * x) * 128.).round().clamp(1., 127.) as u8)
 }

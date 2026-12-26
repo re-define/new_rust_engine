@@ -1,6 +1,6 @@
 use super::*;
 use engine_assets::{primitives, skin_foliage_mesh};
-use engine_world::{StreamSources, StreamingConfig};
+use crate::{StreamSources, StreamingConfig};
 fn config() -> StreamingConfig {
     StreamingConfig {
         representation: Some(RepresentationConfig {

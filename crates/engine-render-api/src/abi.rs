@@ -11,8 +11,7 @@ pub use engine_gpu_abi::draw_flags::{
 };
 use glam::{DVec3, Mat4, Vec3, Vec4};
 
-/// Minimum world bounding radius for Far Shadow Cascade casters (consistent across CPU & GPU).
-pub const FAR_SHADOW_MIN_RADIUS_M: f32 = 5.0;
+pub use engine_gpu_abi::FAR_SHADOW_MIN_RADIUS_M;
 
 /// 40-byte persistent Mesh Table Entry (`GpuMeshTableEntry` in `shaders/common.slang`).
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]

@@ -21,7 +21,6 @@ pub use engine_rdg as rdg;
 pub mod reconstruction;
 mod resources;
 pub mod snapshot;
-pub mod static_scene;
 pub mod streaming;
 pub mod systems;
 pub mod tessellation;

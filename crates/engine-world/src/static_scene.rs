@@ -5,27 +5,46 @@ pub use aggregate::HlodLayerType;
 pub use aggregate::cache::ReductionCache;
 pub mod archive;
 mod build;
-pub(crate) mod handoff;
+pub mod handoff;
 #[cfg(test)]
 mod tests;
 
-use crate::FAR_SHADOW_MIN_RADIUS_M;
-use crate::snapshot::{foliage_wind_variant, mat4_to_rows3, pack_unorm8x4};
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use engine_assets::{
     AssetCursor, AssetRegistry, FOLIAGE_BONE_COUNT, MaterialAsset, MeshAsset, MeshFlags,
+    foliage_wind_variant,
 };
 use engine_core::{AssetHandle, AssetId, EntityTags as T};
-use engine_world::{
-    ChunkBlueprint, ClusterGeometryComponent, EntitySpawnDesc, GeometryMode, RepresentationConfig,
-    RepresentationIndex, RepresentationNode, RepresentationStats, World,
+use engine_gpu_abi::FAR_SHADOW_MIN_RADIUS_M;
+use crate::{
+    ChunkBlueprint, ClusterGeometryComponent, EntitySpawnDesc, FastGeoCellTransformer,
+    FastGeoTransformMode, GeometryMode, RepresentationConfig, RepresentationIndex,
+    RepresentationNode, RepresentationStats, World,
 };
 use glam::{DVec3, Mat4, Vec3};
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
 };
+
+#[inline]
+fn pack_unorm8x4(c: [f32; 4]) -> u32 {
+    let r = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let g = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let b = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let a = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
+#[inline]
+fn mat4_to_rows3(m: Mat4) -> [[f32; 4]; 3] {
+    [
+        [m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x],
+        [m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y],
+        [m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z],
+    ]
+}
 
 /// High bit set on `StaticPage::id` for zero-entity `FastGeoStaticCluster` pages so they
 /// share the persistent GPU `Blocks` slot allocator and parallel `RayScene` static emitter
@@ -53,7 +72,7 @@ impl StaticRow {
     pub fn center(&self) -> Vec3 {
         Vec3::from_slice(&self.bounds)
     }
-    pub(crate) fn from_model(model: Mat4, mesh: &MeshAsset, floor: f32, wind_offset: u32) -> Self {
+    pub fn from_model(model: Mat4, mesh: &MeshAsset, floor: f32, wind_offset: u32) -> Self {
         let center = model.transform_point3(Vec3::from_array(mesh.bounds_center));
         let radius = (max_scale(model) * mesh.bounds_radius).max(floor);
         Self {
@@ -64,7 +83,7 @@ impl StaticRow {
         }
     }
 }
-pub(crate) fn max_scale(m: Mat4) -> f32 {
+pub fn max_scale(m: Mat4) -> f32 {
     m.x_axis
         .length_squared()
         .max(m.y_axis.length_squared())
@@ -157,27 +176,27 @@ pub struct StaticFrame {
     pub prewarm: Vec<Arc<StaticPage>>,
     /// Per-prewarm-page UE 5.10 screen-pixel & VT mip sizing `(screen_pixels, vt_requested_pixels)`.
     pub prewarm_sizing: Vec<(f32, f32)>,
-    pub(crate) overlap: Option<Box<handoff::Overlap>>,
-    pub(crate) boundary: Option<Box<handoff::Overlap>>,
+    pub overlap: Option<Box<handoff::Overlap>>,
+    pub boundary: Option<Box<handoff::Overlap>>,
     /// A visibility-only fade was shortened to respect the presentation budget.
-    pub(crate) clipped_transitions: bool,
+    pub clipped_transitions: bool,
     pub row_count: usize,
     pub stats: RepresentationStats,
     pub fallback_pages: u32,
     pub wind: Option<(u32, u32)>,
 }
 impl StaticFrame {
-    pub(crate) fn valid_wind(&self, uploaded: usize) -> Option<(u32, u32)> {
+    pub fn valid_wind(&self, uploaded: usize) -> Option<(u32, u32)> {
         let palette =
             (engine_assets::FOLIAGE_WIND_VARIANTS * engine_assets::FOLIAGE_BONE_COUNT) as u32;
         self.wind.filter(|&(a, b)| {
             a.max(b).saturating_add(palette) as usize
-                <= uploaded.min(crate::GpuSceneCache::MAX_SKIN_MATRICES)
+                <= uploaded.min(engine_gpu_abi::GPU_MAX_SKIN_MATRICES)
         })
     }
     /// Iterate just one side of each cut. Prewarm pages only prepare mesh
     /// templates and the optional screen-door overlap never enters the TLAS.
-    pub(crate) fn sources<'a>(
+    pub fn sources<'a>(
         &'a self,
         page: &'a StaticPage,
     ) -> impl Iterator<Item = &'a StaticPage> {
@@ -191,13 +210,13 @@ impl StaticFrame {
 
     /// All canonical static ray-tracing source pages: resolved HLOD originals plus all mounted
     /// `FastGeoStaticCluster` pages.
-    pub(crate) fn all_ray_sources(&self) -> impl Iterator<Item = &StaticPage> {
+    pub fn all_ray_sources(&self) -> impl Iterator<Item = &StaticPage> {
         self.all_ray_source_arcs().map(|p| p.as_ref())
     }
 
     /// Strong-referenced variant of `all_ray_sources` allowing persistent ray pools to compare
     /// page identity by `Arc::ptr_eq` without ABA pointer-recycling risk.
-    pub(crate) fn all_ray_source_arcs(&self) -> impl Iterator<Item = &Arc<StaticPage>> {
+    pub fn all_ray_source_arcs(&self) -> impl Iterator<Item = &Arc<StaticPage>> {
         self.pages
             .iter()
             .flat_map(|p| {
@@ -211,7 +230,7 @@ impl StaticFrame {
             .chain(self.fast_geo_pages.iter())
     }
 
-    pub(crate) fn snapshot(world: &World, base: Option<u32>, prev: Option<u32>) -> Self {
+    pub fn snapshot(world: &World, base: Option<u32>, prev: Option<u32>) -> Self {
         let (Some(scene), Some(selection)) = (
             world.resource::<StaticScene>(),
             world.representation_selection(),
@@ -274,9 +293,9 @@ pub fn install_cells(
 ) -> Result<()> {
     let chunk_size_m = world.config().chunk_size_m;
     let Some(cfg) = world.config().representation else {
-        let transformer = engine_world::FastGeoCellTransformer {
+        let transformer = FastGeoCellTransformer {
             chunk_size_m,
-            transform_mode: engine_world::FastGeoTransformMode::Auto,
+            transform_mode: FastGeoTransformMode::Auto,
             pack_detail_visuals: true,
             pack_shared_visuals: true,
         };
@@ -291,9 +310,9 @@ pub fn install_cells(
         }
         return Ok(());
     };
-    let transformer = engine_world::FastGeoCellTransformer {
+    let transformer = FastGeoCellTransformer {
         chunk_size_m,
-        transform_mode: engine_world::FastGeoTransformMode::Auto,
+        transform_mode: FastGeoTransformMode::Auto,
         pack_detail_visuals: true,
         // Horizon `shared_entities` visuals build into the multi-level HLOD hierarchy below;
         // their static colliders & NaniteAssembly props still migrate cleanly into `FastGeoPage`.

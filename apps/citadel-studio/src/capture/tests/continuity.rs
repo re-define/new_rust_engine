@@ -4,9 +4,8 @@ use super::*;
 use crate::camera::prime_view;
 use engine_render_core::{
     DirectMode, IndirectMode, LocalShadows, RenderOptions, ShadowMode, SurfaceMode,
-    static_scene::StaticScene,
 };
-use engine_world::{RepresentationConfig, RepresentationIndex, World};
+use engine_world::{RepresentationConfig, RepresentationIndex, World, static_scene::StaticScene};
 
 fn install_cut(world: &mut World, config: RepresentationConfig) -> Result<()> {
     let nodes = world.representation_index().unwrap().nodes().to_vec();

@@ -36,7 +36,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
 
         if let Some(cache) = ctx
             .world
-            .resource::<engine_render_core::static_scene::ReductionCache>()
+            .resource::<engine_world::static_scene::ReductionCache>()
         {
             println!(
                 "HLOD templates  hits={} misses={} rejected={}",

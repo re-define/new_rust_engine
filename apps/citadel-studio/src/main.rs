@@ -93,7 +93,7 @@ fn main() -> Result<()> {
             let count = scene.cook_cells(&ctx.world, &ctx.assets, &path, npcs)?;
             let rows = ctx
                 .world
-                .resource::<engine_render_core::static_scene::StaticScene>()
+                .resource::<engine_world::static_scene::StaticScene>()
                 .map_or(0, |s| s.original_rows());
             println!(
                 "Cooked {count} world cells and {rows} render-only instances in {} (pure CPU, zero Vulkan)",

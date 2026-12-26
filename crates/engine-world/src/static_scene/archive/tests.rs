@@ -1,6 +1,6 @@
 use super::*;
 use engine_assets::primitives;
-use engine_world::{StreamSources, StreamingConfig};
+use crate::{StreamSources, StreamingConfig};
 
 fn world() -> Result<World> {
     World::new(

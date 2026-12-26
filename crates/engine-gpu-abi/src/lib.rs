@@ -21,6 +21,12 @@ pub const VIS_INDEXED_PRIM_BITS: u32 = 16;
 /// Persistent Two-Ended GPUScene capacity: dynamic entities grow up from `0`,
 /// static/FastGeo blocks grow down from `GPU_MAX_INSTANCES`.
 pub const GPU_MAX_INSTANCES: u32 = 131_072;
+/// Persistent Mesh Table capacity (`GpuMeshTableEntry[GPU_MAX_MESHES]`).
+pub const GPU_MAX_MESHES: usize = 4_096;
+/// Maximum GPU skin palette matrices uploaded per frame slot.
+pub const GPU_MAX_SKIN_MATRICES: usize = 262_144;
+/// Minimum world bounding radius for Far Shadow Cascade casters (consistent across CPU & GPU).
+pub const FAR_SHADOW_MIN_RADIUS_M: f32 = 5.0;
 /// Square atlas of 32x32 slices. The 8x8 frame layout covers a full Sobol net.
 pub const NOISE_TILE_SIDE: u32 = 128;
 pub const NOISE_FRAMES_PER_ROW: u32 = 8;

@@ -27,6 +27,14 @@ pub const FOLIAGE_BONE_COUNT: usize = 12;
 /// bone skinning + exact dual-frame skeletal velocity (ZERO WPO!).
 pub const FOLIAGE_WIND_VARIANTS: usize = 32;
 
+/// Deterministic world-position hash picking one of `FOLIAGE_WIND_VARIANTS` shared botanical wind palettes.
+#[inline]
+pub fn foliage_wind_variant(world_pos: glam::DVec3) -> usize {
+    let h = ((world_pos.x.floor() as i64).wrapping_mul(73_856_093)
+        ^ (world_pos.z.floor() as i64).wrapping_mul(19_349_663)) as usize;
+    h % FOLIAGE_WIND_VARIANTS
+}
+
 const LOWER_BOUGH_ANGLES: [f32; 4] = [0.0, TAU * 0.25, TAU * 0.50, TAU * 0.75];
 const UPPER_BOUGH_ANGLES: [f32; 3] = [TAU * 0.125, TAU * 0.4583333, TAU * 0.7916667];
 

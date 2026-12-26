@@ -50,7 +50,7 @@ impl EngineRuntime {
         let dt = ctx.time.input.view_dt();
         let camera = frame.camera;
         let cam_pos = ctx.simulation_origin;
-        engine_render_core::static_scene::refresh(&mut self.world, &self.assets)?;
+        engine_world::static_scene::refresh(&mut self.world, &self.assets)?;
         let cfg = self.world.config();
         let view = camera.world_pos;
         // Both samples must come from the early view, before LateTransform.
@@ -82,7 +82,7 @@ impl EngineRuntime {
             self.world
                 .stream_frame_view(sources, lens, ctx.time.frame_id, elapsed)?
         };
-        engine_render_core::static_scene::archive::prepare(
+        engine_world::static_scene::archive::prepare(
             &mut self.world,
             &self.assets,
             ctx.time.frame_id,

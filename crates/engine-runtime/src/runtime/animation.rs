@@ -164,7 +164,7 @@ impl EngineRuntime {
             let has_wind = self.world.has_foliage_entities()
                 || self
                     .world
-                    .resource::<engine_render_core::static_scene::StaticScene>()
+                    .resource::<engine_world::static_scene::StaticScene>()
                     .is_some_and(|scene| scene.has_wind);
             let foliage = has_wind.then(|| {
                 evaluate_foliage_wind_palettes(

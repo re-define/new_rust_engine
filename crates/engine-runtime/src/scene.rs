@@ -44,7 +44,7 @@ impl CellBatch {
         if self.0.is_empty() {
             return Ok(());
         }
-        engine_render_core::static_scene::install_cells(world, assets, self.0.into_values())
+        engine_world::static_scene::install_cells(world, assets, self.0.into_values())
     }
 }
 
@@ -414,7 +414,7 @@ impl<S> ScenePackage<S> {
         self.manifest.chunks.clear();
         let catalog = PathBuf::from("static.rpack");
         self.manifest.render_blocks =
-            engine_render_core::static_scene::archive::cook(world, assets, &out.join(&catalog))?
+            engine_world::static_scene::archive::cook(world, assets, &out.join(&catalog))?
                 .then_some(catalog);
         self.manifest.npcs = npcs;
         let mut cells: Vec<_> = world.blueprints().iter().collect();
@@ -458,7 +458,7 @@ impl<S> ScenePackage<S> {
         crate::simulation::register_runtime_ecs_metadata(&mut world);
         world.set_io_pool(&io);
         if let Some(dir) = &dag_cache_dir {
-            world.insert_resource(engine_render_core::static_scene::ReductionCache::new(dir));
+            world.insert_resource(engine_world::static_scene::ReductionCache::new(dir));
         }
         world.insert_resource(self.manifest.simulation);
         world.insert_resource(crate::SceneQueries::default());
@@ -491,7 +491,7 @@ impl<S> ScenePackage<S> {
                 .with_context(|| format!("publishing cells for {}", self.label()))?;
         }
         if let Some(file) = &self.manifest.render_blocks {
-            engine_render_core::static_scene::archive::install(
+            engine_world::static_scene::archive::install(
                 &mut ctx.world,
                 &ctx.assets,
                 &ctx.io,
@@ -544,7 +544,7 @@ impl<S> ScenePackage<S> {
         }
         if let Some(file) = &self.manifest.render_blocks {
             let _scope = startup.span("Startup", "ReadRenderCatalog");
-            engine_render_core::static_scene::archive::install(
+            engine_world::static_scene::archive::install(
                 &mut runtime.world,
                 &runtime.assets,
                 &runtime.io,
@@ -572,7 +572,7 @@ mod tests {
     #[test]
     fn source_replacement_precedes_render_tile_extraction() -> Result<()> {
         use engine_core::EntityTags as T;
-        use engine_render_core::static_scene::StaticScene;
+        use engine_world::static_scene::StaticScene;
         let assets = AssetRegistry::new();
         let mesh = assets
             .insert_named("block", engine_assets::primitives::unit_cube())

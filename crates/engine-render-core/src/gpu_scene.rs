@@ -306,13 +306,13 @@ pub struct GpuSceneCache {
 
 impl GpuSceneCache {
     pub const MAX_INSTANCES: usize = crate::layout::GPU_MAX_INSTANCES as usize;
-    pub const MAX_MESHES: usize = 4_096;
+    pub const MAX_MESHES: usize = engine_gpu_abi::GPU_MAX_MESHES;
     pub const MAX_ASSEMBLY_PARTS: usize = 16_384;
     pub const MAX_DYNAMIC_PREV_MODELS: usize = 16_384;
     pub const MAX_BATCHES: usize = 4_096;
     pub const MAX_LIGHTS: usize = crate::layout::MAX_LIGHTS as usize;
     pub const MAX_MATERIALS: usize = 1_024;
-    pub const MAX_SKIN_MATRICES: usize = 262_144;
+    pub const MAX_SKIN_MATRICES: usize = engine_gpu_abi::GPU_MAX_SKIN_MATRICES;
     pub const MAX_BVH_QUEUE: usize = 524_288;
     pub const MAX_CLUSTERS: usize = 2_097_152;
     pub const TRIANGLE_QUEUE_BYTES: usize =

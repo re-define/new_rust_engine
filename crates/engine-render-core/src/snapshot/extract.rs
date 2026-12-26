@@ -172,15 +172,15 @@ impl FastGeoPageIdAllocator {
                 .next_id
                 .checked_add(1)
                 .expect("FastGeo static page ID space exhausted");
-            debug_assert!(id < crate::static_scene::FAST_GEO_PAGE_BIT);
+            debug_assert!(id < engine_world::static_scene::FAST_GEO_PAGE_BIT);
             id
         };
-        raw | crate::static_scene::FAST_GEO_PAGE_BIT
+        raw | engine_world::static_scene::FAST_GEO_PAGE_BIT
     }
 
     fn free_all(&mut self, ids: &[u32]) {
         for &id in ids {
-            self.free.push(id & !crate::static_scene::FAST_GEO_PAGE_BIT);
+            self.free.push(id & !engine_world::static_scene::FAST_GEO_PAGE_BIT);
         }
     }
 }
@@ -192,7 +192,7 @@ struct FastGeoCacheEntry {
     slot_range: (u32, u32),
     slot_gen: u32,
     static_page_ids: Vec<u32>,
-    static_pages: Vec<Arc<crate::static_scene::StaticPage>>,
+    static_pages: Vec<Arc<engine_world::static_scene::StaticPage>>,
     static_page_rows: usize,
     columns: Arc<RenderColumns>,
 }
@@ -200,7 +200,7 @@ struct FastGeoCacheEntry {
 #[derive(Default)]
 pub struct ExtractionCache {
     spare: SnapshotBuffers,
-    handoffs: crate::static_scene::handoff::Handoffs,
+    handoffs: engine_world::static_scene::handoff::Handoffs,
     last_frame: Option<u64>,
     current_models: FrameColumn<(DVec3, Mat4)>,
     previous_models: FrameColumn<(DVec3, Mat4)>,
@@ -401,7 +401,7 @@ impl ExtractionCache {
                     if phase <= 1e-6 {
                         continue;
                     }
-                    if let Some(code) = crate::static_scene::handoff::threshold(phase) {
+                    if let Some(code) = engine_world::static_scene::handoff::threshold(phase) {
                         coverage = code | 128;
                     }
                 }
@@ -547,7 +547,7 @@ impl ExtractionCache {
         //   feeding `StaticFrame::fast_geo_pages` (O(1) GPU persistent `Blocks` slots + parallel `RayScene` emit!).
         // - Steady frames with no `FastGeoDelta` messages and unchanged asset/foliage stamps emit cached
         //   entries directly with zero `world.fast_geo_pages()` scan or `HashSet` allocations.
-        let mut fast_geo_static_pages: Vec<Arc<crate::static_scene::StaticPage>> = Vec::new();
+        let mut fast_geo_static_pages: Vec<Arc<engine_world::static_scene::StaticPage>> = Vec::new();
         let mut fast_geo_static_rows = 0usize;
         let current_asset_rev = render
             .mesh_cursor
@@ -646,7 +646,7 @@ impl ExtractionCache {
                     cols.bounds.reserve(col_needed);
                     cols.skins.reserve(col_needed);
                 }
-                let mut page_static_pages: Vec<Arc<crate::static_scene::StaticPage>> =
+                let mut page_static_pages: Vec<Arc<engine_world::static_scene::StaticPage>> =
                     Vec::with_capacity(page.clusters.len());
                 let mut page_static_ids: Vec<u32> = Vec::with_capacity(page.clusters.len());
                 let mut page_static_rows = 0usize;
@@ -711,7 +711,7 @@ impl ExtractionCache {
                                 } else {
                                     u32::MAX
                                 };
-                                let row = crate::static_scene::StaticRow::from_model(
+                                let row = engine_world::static_scene::StaticRow::from_model(
                                     model,
                                     &mesh,
                                     bounds_radius,
@@ -722,7 +722,7 @@ impl ExtractionCache {
                                 let c = row.center().as_dvec3();
                                 lo = lo.min(c - f64::from(r));
                                 hi = hi.max(c + f64::from(r));
-                                max_scl = max_scl.max(crate::static_scene::max_scale(model));
+                                max_scl = max_scl.max(engine_world::static_scene::max_scale(model));
                                 rows.push(row);
                             },
                         );
@@ -738,7 +738,7 @@ impl ExtractionCache {
                         let id = alloc_page_id();
                         page_static_ids.push(id);
                         page_static_rows += row_count;
-                        page_static_pages.push(Arc::new(crate::static_scene::StaticPage {
+                        page_static_pages.push(Arc::new(engine_world::static_scene::StaticPage {
                             id,
                             origin,
                             mesh: mesh_id,
@@ -755,7 +755,7 @@ impl ExtractionCache {
                             center: origin + center_local.as_dvec3(),
                             radius,
                             max_scale: max_scl,
-                            layer_type: crate::static_scene::HlodLayerType::Instancing,
+                            layer_type: engine_world::static_scene::HlodLayerType::Instancing,
                         }));
                         continue;
                     }
@@ -1000,7 +1000,7 @@ impl ExtractionCache {
             &mut secondary_lights,
             &mut light_history,
         );
-        let mut static_frame = crate::static_scene::StaticFrame::snapshot(
+        let mut static_frame = engine_world::static_scene::StaticFrame::snapshot(
             world,
             foliage_skin_base,
             prev_foliage_skin_base,
@@ -1013,7 +1013,7 @@ impl ExtractionCache {
                     foliage_skin_base.map(|b| (b, prev_foliage_skin_base.unwrap_or(b)));
             }
         }
-        if let Some(scene) = world.resource::<crate::static_scene::StaticScene>() {
+        if let Some(scene) = world.resource::<engine_world::static_scene::StaticScene>() {
             self.handoffs
                 .advance(scene.pages(), &mut static_frame, time, |page| {
                     // Only budget visibility fades for potentially visible pages.

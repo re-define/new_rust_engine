@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 1 — 资产与模拟领域层（World Partition, Paged/Sparse ECS & State Synchronization Layer）
 - **Crate 路径**：`crates/engine-world`
-- **工作区依赖**：仅 `engine-core`、`engine-jobs`（及 `glam`、`bytemuck`、`postcard`、`crc32fast`、`serde`、`serde_json`）；由 CI `module_boundaries.rs` 强制保证**零 `engine-physics`、`engine-mover`、`engine-uaf`、`engine-render-core` 依赖**。
+- **工作区依赖**：仅 `engine-core`、`engine-gpu-abi`、`engine-jobs`、`engine-assets`（及 `glam`、`bytemuck`、`postcard`、`crc32fast`、`serde`、`serde_json`、`tempfile`）；由 CI `module_boundaries.rs` 强制保证**零 `engine-physics`、`engine-mover`、`engine-uaf`、`engine-render-core`、`engine-rhi-vulkan` 依赖**。
 
 ---
 
@@ -11,7 +11,7 @@
 `engine-world` 是引擎的世界状态真相源（Single Source of Truth），集成四大核心子系统：
 
 1. **64 KiB 空间 SoA 内存池与 32 KiB 分页 ECS 双轨存储**：将高频空间变换/包围球/标签存放在 `WorldMemoryArena` 的 64 KiB 缓存行对齐 SoA 块（`block_soa`）中，将可选组件存放在按流式区块与运行时池物理隔离的 32 KiB `Archetype` 页（或零迁移 `SparseSet<T>`）中——实体跨区块移动仅搬移 64 KiB 空间行，ECS 组件页地址保持稳定，区块卸载直接整页 O(1) 回收。
-2. **UE 风格三态 World Partition 与 `FastGeo` / HLOD 协同流式引擎**：维护 `Unloaded / Loaded / Activated` 三态状态机、`.wcell` v3 分层二进制区块按需解码、多帧不可见暂存构建（`Build`）、零实体静态几何簇 `FastGeoPage` / `FastGeoStaticCluster`、运行时叠加层 `DataLayerManager`、差分持久化 `WorldPersistenceStore`、松散层级网格 `LooseHierarchicalGrid` 以及带 5 帧双向 GPU 驻留预热门控的后序 HLOD 树 `RepresentationIndex`。
+2. **UE 风格三态 World Partition 与统一 `FastGeo` / `StaticScene` HLOD 流式引擎**：维护 `Unloaded / Loaded / Activated` 三态状态机、`.wcell` v3 分层二进制区块按需解码、多帧不可见暂存构建（`Build`）、零实体静态几何簇 `FastGeoPage` / `FastGeoStaticCluster`、统一托管在同一世界层的不可变远景 HLOD 静态页与归档流送（`static_scene`：`StaticScene` / `StaticPage` / `StaticFrame` / `HlodLayerType` / `ReductionCache` / `archive` / `0.15 s` 可逆 `handoff`）、运行时叠加层 `DataLayerManager`、差分持久化 `WorldPersistenceStore`、松散层级网格 `LooseHierarchicalGrid` 以及带 5 帧双向 GPU 驻留预热门控的后序 HLOD 树 `RepresentationIndex`。
 3. **现代元数据驱动 ECS 与无波次屏障（Wave-Free）并行 `Schedule`**：支持 `StoragePolicy`、传递防环 `requires`、只读延迟生命周期钩子 `HookQueue`、泛型双向关系（`Relationship` + `CASCADE_DESPAWN` + `ACYCLIC`）、统一结构事件总线 `StructuralEventBus`、多消费者双 Epoch 消息通道 `MessageCursor<M>`、响应式观察者 `ObserverRegistry`、资源变更刻度 `ResMut<R>`，以及基于 `ScopedJobGraph` 原子前驱计数器的 10 阶段并行系统 DAG 调度器。
 4. **大规模仿真 LOD 与空间索引**：提供 250 桶硬配额 + $\pm 10\%$ 抖动错峰 Tick 控制器 `LodBucketScheduler`、2D/3D `SpatialHashGrid` 与拓扑深度有序 `SceneGraph`（跨固定步长展示插值由 `PreviousTransform` / Mover / UAF 原生承担，旧 `StateStream` 孤立通道已在 P3 删除）。
 5. **零迁移可见性切换（P3）**：`World::set_visible(id, visible) -> bool` / `World::is_visible(id)` 直接读写 `VisibilityComponent`；状态未变时提前返回不污染 ECS 变更刻度，渲染提取据此剔除实体，取代“平移至地下 + 缩放 0.001”的伪隐藏。
@@ -32,6 +32,7 @@ crates/engine-world/src/
 ├── lh_grid.rs                  # LooseHierarchicalGrid 0.25 悬挑容差多级松散层级网格
 ├── lod_buckets.rs              # LodBucketScheduler O(N) 250 桶硬数量封顶与 ±10% 错峰变步长仿真 LOD
 ├── spatial_hash.rs             # SpatialHashGrid 2D XZ / 3D 均匀空间哈希与 SpatialIndexed 自动钩子
+├── static_scene.rs & static_scene/ # 统一纯 CPU 不可变静态页 StaticScene / StaticPage / StaticFrame、三类 HLOD 归并/磁盘烘焙缓存与 0.15s 可逆 Handoffs
 ├── scene_graph.rs              # 双链表兄弟 O(1) 摘除与拓扑深度维护的 SceneGraph
 ├── light.rs                    # 7 类光源 LightKind 与 LightComponent
 ├── world.rs                    # World 主门面 (含 set_visible / is_visible 零迁移可见性切换)

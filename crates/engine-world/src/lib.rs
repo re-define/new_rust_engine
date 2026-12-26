@@ -45,6 +45,7 @@ pub mod representation;
 pub mod scene_graph;
 pub mod spatial_hash;
 pub use spatial_hash::{SpatialEntry, SpatialGridMode, SpatialHashGrid, SpatialIndexed};
+pub mod static_scene;
 pub mod streaming;
 pub use representation::{
     PrewarmRequest, RepresentationConfig, RepresentationIndex, RepresentationNode,

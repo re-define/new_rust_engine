@@ -11,7 +11,7 @@
 `engine-render-core` 是渲染线程的主干运行时与所有 `render-*` 特性包的去中心化宿主：
 
 1. **去中心化特性编排框架（`RenderSystemGraph` / `RenderContext` / `RenderBlackboard` / `PipelineRegistry` / `FeatureStorage`）**：基于 80+ 个强类型 `prod::*` 令牌对高层 `RenderSystem` 做拓扑排序，采用纯开放栈内联 16 槽零堆分配 `DemandSet`（`RenderDemand` 标记，彻底移除历史双轨 `LightingDemand` / `WorldGridDemand`）完成跨特性资源协商，结合跨帧复用的线性竞技场 `rdg_scratch: Mutex<GpuSystemGraph>`（`get_mut()` 零锁访问）、LPT 负载均衡并行管线编译、按特性隔离的 `TypeId` 持久资源仓以及编译后并行 Secondary Compute 录制。
-2. **零拷贝列式快照、共享静态页解析缓存与静态 HLOD/`FastGeo` 交接（`snapshot` & `static_scene` & `gpu_scene/sync.rs`）**：从 `World` 提取 `FrameColumn<T>` 不可变 `RenderSnapshot`，并在渲染线程 `GpuWorldScene::shared_page_cache` 中按 `Arc::as_ptr` + `Weak::strong_count` + `(mesh_edits, surface_edits, assembly_edits, scene_origin)` 缓存静态 `RenderBatch::Shared(Arc<RenderColumns>)` 预解析行、传统批组与唯一资源 LRU 集合（稳态零矩阵/材质解析，两段 `extend_from_slice` 直接拷贝至跨帧复用 `sync_entities`/`sync_rows`/`sync_motion` 暂存表）；同时统一调度 `Instancing / MergedMesh / SimplifiedMesh` 三类 HLOD 页与零实体 `FastGeoPage`，并提供 `0.15 s` 可逆互补覆盖度平滑过渡（`Handoffs`）。
+2. **零拷贝列式快照、共享静态页解析缓存与统一 `engine-world::static_scene` 消费（`snapshot` & `gpu_scene/sync.rs`）**：只读消费 `engine-world::static_scene` 产出的 `StaticFrame`（含三类 HLOD 页、零实体 `FastGeoPage` 与 `0.15 s` 可逆 `Handoffs`，`engine-render-core` 不再向 `World` 回写静态资源），从 `World` 提取 `FrameColumn<T>` 不可变 `RenderSnapshot`，并在渲染线程 `GpuWorldScene::shared_page_cache` 中按 `Arc::as_ptr` + `Weak::strong_count` + `(mesh_edits, surface_edits, assembly_edits, scene_origin)` 缓存静态 `RenderBatch::Shared(Arc<RenderColumns>)` 预解析行、传统批组与唯一资源 LRU 集合（稳态零矩阵/材质解析，两段 `extend_from_slice` 直接拷贝至跨帧复用 `sync_entities`/`sync_rows`/`sync_motion` 暂存表）。
 3. **1024m 量化 LWC 与四层生命周期 `GpuSceneCache`（P3）**：`GpuSceneCache` 由 4 个按生命周期对齐的子结构组成——`shared: RenderDeviceShared`（设备级：`device`、`bindless`、`pipeline_registry`、设备共享 `features`、`deletions`、细分表、光学 LUT、`.ndag` 缓存目录）、`world: GpuWorldScene`（世界级：`RayScene`、SVT、RVT、`.ndag` 流式、网格/装配/实例/材质持久表、`SpatialHashSceneIndex` 与全部统计）、`slots: InFlightSlotPool`（`MAX_FRAMES_IN_FLIGHT` 帧缓冲环、逐槽上传版本与 `N-2` 回读反馈）、`viewport: RenderViewport`（目标、历史、重建会话与视口隔离 `features`，次视口存于 `secondary_viewports` 并 O(1) 整体交换）。在 `131,072` 容量的持久 GPU 实例表中，动态实体从 `0` 向上按 100 B `GpuInstancePatch` 脏槽增量修补，静态/FastGeo 页从 `131,072` 向下常驻分配（视野未变页跨帧 **0 字节上传**）。
 4. **混合硬件光线追踪场景（`RayScene`）**：NV CLAS 与标准 `VK_KHR_acceleration_structure` 两条路径**共享同一个 GPU 常驻 64 B `RayInstance` 池 `PersistentRayPool`**，通过 `ray_scene_{clear,patch,compact}` 三个 Compute Pass 在 GPU 端压紧活跃 TLAS 实例流，并支持跨槽 `ALLOW_UPDATE` TLAS Refit。标准 KHR 路径同样完整支持 `NaniteAssemblyAsset` 部件展开（部件变换、材质、色调与父骨骼挂接）、CPU 线性蒙皮 + `ALLOW_UPDATE` 动态 BLAS 原地 Refit（每个动态 BLAS 自带表面属性缓冲以支持命中重建），并统一提交至主持久 TLAS。
 5. **虚拟几何（`.ndag` v13）与双虚拟纹理系统（SVT + RVT）**：驱动超前 20% 屏幕误差预取与同批次原子 `FixupChunk` 水密页安装，以及 SVT 8 步跨 Mip 时间淡入与 RVT 3 层地形图集 8 帧脏页原地旋转更新。
@@ -36,8 +36,7 @@ crates/engine-render-core/
     ├── exposure.rs              # ISO 12232 EV100 物理相机曝光与预曝光增益计算
     ├── lighting_luts/           # STBN 8-帧分层模拟退火蓝噪声、Karis Split-Sum BRDF 与 Heitz 逆 LTC 表
     ├── tessellation.rs          # 560+120 规范三角形非等边欧氏嵌入重网格化与 snap_at_edges 无裂缝查表器
-    ├── snapshot/                # RenderSnapshot 列式提取器 (几何、骨骼、光源、大气、VSM、RVT、VFX)
-    ├── static_scene/            # StaticPage (含 FAST_GEO_PAGE_BIT)、三类 HLOD 归档与 0.15s 可逆 Handoffs
+    ├── snapshot/                # RenderSnapshot 列式提取器 (几何、骨骼、光源、大气、VSM、RVT、VFX；只读消费 engine_world::static_scene)
     ├── gpu_scene.rs & gpu_scene/ # 四层 GpuSceneCache、双端 131,072 持久实例池、增量 8x8x8 多分辨率空间哈希、帧缓冲与瞬态堆池
     ├── ray_scene/               # 共享 PersistentRayPool GPU 压紧 (NV CLAS + KHR)、风场/蒙皮变形 CLAS 与 KHR 静态/动态 BLAS 池
     ├── geometry_streaming/      # .ndag v13 投射误差前瞻预取、异步解码与原子 FixupChunk 水密割集更新

@@ -1,8 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use engine_assets::{
-    AssetRegistry, FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, MaterialAsset, MeshAsset,
-    ShadingModel,
-};
+use engine_assets::{AssetRegistry, FOLIAGE_BONE_COUNT, MaterialAsset, MeshAsset, ShadingModel};
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 pub use engine_render_api::abi::{
     CAMERA_FLAG_RESET_HISTORY, CameraSnapshot, FAR_SHADOW_MIN_RADIUS_M, GpuAssemblyPart, GpuCamera,
@@ -67,7 +64,7 @@ pub struct RenderSnapshot {
 /// Render-facing data only. No ECS row addresses, archetype IDs or World references.
 #[derive(Clone)]
 pub struct RenderScene {
-    pub static_frame: crate::static_scene::StaticFrame,
+    pub static_frame: engine_world::static_scene::StaticFrame,
     transient: RenderColumns,
     batches: Vec<RenderBatch>,
     instance_count: usize,
@@ -126,12 +123,7 @@ impl RenderScene {
     }
 }
 /// Deterministic spatial foliage wind-variant index shared by GPU skinning & CPU bone sockets.
-#[inline]
-pub fn foliage_wind_variant(world_pos: DVec3) -> usize {
-    let h = ((world_pos.x.floor() as i64).wrapping_mul(73856093)
-        ^ (world_pos.z.floor() as i64).wrapping_mul(19349663)) as usize;
-    h % FOLIAGE_WIND_VARIANTS
-}
+pub use engine_assets::foliage_wind_variant;
 
 /// CPU storage returned only after the render thread has finished reading
 /// the immutable snapshot. No GPU resource or simulation reference is retained.

@@ -1446,7 +1446,6 @@ dependencies = [
  "engine-vfx",
  "engine-world",
  "glam",
- "postcard",
  "serde",
  "tempfile",
 ]
@@ -1569,12 +1568,15 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "crc32fast",
+ "engine-assets",
  "engine-core",
+ "engine-gpu-abi",
  "engine-jobs",
  "glam",
  "postcard",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

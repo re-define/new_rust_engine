@@ -50,8 +50,8 @@ pub use dag_paging::{
 pub use engine_core::splitmix64;
 pub use foliage::{
     FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, evaluate_foliage_wind_palettes,
-    evaluate_foliage_wind_palettes_dual, merge_foliage_wood_canopy, skin_foliage_mesh,
-    skin_foliage_mesh_in_bounds,
+    evaluate_foliage_wind_palettes_dual, foliage_wind_variant, merge_foliage_wood_canopy,
+    skin_foliage_mesh, skin_foliage_mesh_in_bounds,
 };
 pub use gltf_loader::{GltfSceneData, load_gltf_scene, load_gltf_scene_with_options};
 pub use registry::{Asset, AssetCursor, AssetDelta, AssetRegistry, TypedAssetDelta};

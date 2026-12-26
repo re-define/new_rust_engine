@@ -17,7 +17,8 @@
 use super::RayMaterial;
 use super::static_emit::{StaticEmitCache, static_row_transform};
 use super::surfaces::{Binding, Blas, Surface};
-use crate::{GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue, static_scene::StaticPage};
+use crate::{GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue};
+use engine_world::static_scene::StaticPage;
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use engine_assets::MaterialKey;
@@ -402,8 +403,8 @@ impl PersistentRayPool {
 
     #[inline]
     fn get_slot(&self, page_id: u32) -> u32 {
-        if (page_id & crate::static_scene::FAST_GEO_PAGE_BIT) != 0 {
-            let id = (page_id & !crate::static_scene::FAST_GEO_PAGE_BIT) as usize;
+        if (page_id & engine_world::static_scene::FAST_GEO_PAGE_BIT) != 0 {
+            let id = (page_id & !engine_world::static_scene::FAST_GEO_PAGE_BIT) as usize;
             self.fast_geo_lookup.get(id).copied().unwrap_or(ABSENT)
         } else {
             self.lookup.get(page_id as usize).copied().unwrap_or(ABSENT)
@@ -412,8 +413,8 @@ impl PersistentRayPool {
 
     #[inline]
     fn slot_mut(&mut self, page_id: u32) -> &mut u32 {
-        if (page_id & crate::static_scene::FAST_GEO_PAGE_BIT) != 0 {
-            let id = (page_id & !crate::static_scene::FAST_GEO_PAGE_BIT) as usize;
+        if (page_id & engine_world::static_scene::FAST_GEO_PAGE_BIT) != 0 {
+            let id = (page_id & !engine_world::static_scene::FAST_GEO_PAGE_BIT) as usize;
             if id >= self.fast_geo_lookup.len() {
                 self.fast_geo_lookup.resize(id + 1, ABSENT);
             }
@@ -429,8 +430,8 @@ impl PersistentRayPool {
 
     #[inline]
     fn set_slot(&mut self, page_id: u32, val: u32) {
-        if (page_id & crate::static_scene::FAST_GEO_PAGE_BIT) != 0 {
-            let id = (page_id & !crate::static_scene::FAST_GEO_PAGE_BIT) as usize;
+        if (page_id & engine_world::static_scene::FAST_GEO_PAGE_BIT) != 0 {
+            let id = (page_id & !engine_world::static_scene::FAST_GEO_PAGE_BIT) as usize;
             self.fast_geo_lookup[id] = val;
         } else {
             self.lookup[page_id as usize] = val;
@@ -500,7 +501,7 @@ impl PersistentRayPool {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sync_static_pages(
         &mut self,
-        blocks: &crate::static_scene::StaticFrame,
+        blocks: &engine_world::static_scene::StaticFrame,
         bottom: &HashMap<AssetId, Blas>,
         wind_map: &HashMap<(AssetId, u32), Blas>,
         wind_base: Option<u32>,

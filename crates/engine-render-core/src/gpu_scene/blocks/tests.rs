@@ -1,5 +1,5 @@
 use super::*;
-use crate::static_scene::StaticRow;
+use engine_world::static_scene::StaticRow;
 use engine_core::EntityId;
 use glam::{Mat4, Vec3};
 
@@ -7,7 +7,7 @@ fn make_page(id: u32, size: usize) -> Arc<StaticPage> {
     let rows = (0..size)
         .map(|i| {
             let p = Vec3::new(
-                ((id & !crate::static_scene::FAST_GEO_PAGE_BIT) * 100 + i as u32) as f32,
+                ((id & !engine_world::static_scene::FAST_GEO_PAGE_BIT) * 100 + i as u32) as f32,
                 0.,
                 0.,
             );
@@ -68,7 +68,7 @@ fn prepare(
     let mut seen = vec![false; cap];
     let mut dag = Vec::new();
     for b in blocks {
-        let raw_id = (b.page.id & !crate::static_scene::FAST_GEO_PAGE_BIT) as usize;
+        let raw_id = (b.page.id & !engine_world::static_scene::FAST_GEO_PAGE_BIT) as usize;
         let index = if b.page.is_fast_geo() {
             cache.blocks.fast_geo_lookup[raw_id] as usize
         } else {
@@ -204,7 +204,7 @@ fn entering_and_replaced_pages_invalidate_only_one_frame_and_keep_wind_history()
 fn fast_geo_pages_share_persistent_blocks_without_colliding_with_hlod_ids() {
     let mut cache = instances::Instances::with_capacity(256);
     let hlod_page = make_page(0, 4);
-    let fg_page = make_page(crate::static_scene::FAST_GEO_PAGE_BIT, 5);
+    let fg_page = make_page(engine_world::static_scene::FAST_GEO_PAGE_BIT, 5);
     assert!(!hlod_page.is_fast_geo());
     assert!(fg_page.is_fast_geo());
 

@@ -1,7 +1,7 @@
 use super::*;
 use engine_assets::{
-    AssemblyPartPlacement, MaterialAsset, NaniteAssemblyAsset, NaniteAssemblyPart, primitives,
-    skin_foliage_mesh,
+    AssemblyPartPlacement, FOLIAGE_WIND_VARIANTS, MaterialAsset, NaniteAssemblyAsset,
+    NaniteAssemblyPart, primitives, skin_foliage_mesh,
 };
 use engine_world::{EntitySpawnDesc, StreamingConfig, World};
 use glam::Quat;

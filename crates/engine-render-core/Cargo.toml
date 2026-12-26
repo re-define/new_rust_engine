@@ -19,8 +19,9 @@ engine-vfx.workspace = true
 engine-world.workspace = true
 glam.workspace = true
 serde.workspace = true
-postcard.workspace = true
-tempfile = "3"
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [build-dependencies]
 engine-gpu-abi.workspace = true

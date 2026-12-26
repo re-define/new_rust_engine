@@ -74,7 +74,7 @@ pub(super) fn draw_flags(cast: bool, far: bool, static_wind: bool) -> u32 {
 impl GpuSceneCache {
     pub(super) fn static_binding(
         &mut self,
-        page: &crate::static_scene::StaticPage,
+        page: &engine_world::static_scene::StaticPage,
         assets: &AssetRegistry,
     ) -> Result<Option<(MeshDrawInfo, u32)>> {
         let Some(mesh) = self.ensure_mesh_uploaded(page.mesh, page.policy, assets)? else {
