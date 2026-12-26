@@ -178,7 +178,7 @@ pub struct GpuWorldScene {
     pub geom_streaming: GeometryStreamingSystem,
     /// Persistent `GpuOnly` Mesh Table (`GpuMeshTableEntry[MAX_MESHES]`) replacing 3×8B BDAs per instance!
     pub mesh_table_buf: GpuBuffer,
-    /// Persistent `GpuOnly` `AssemblyTransforms` SSBO (`GpuAssemblyPart[MAX_ASSEMBLY_PARTS]`, 80B each)
+    /// Persistent `GpuOnly` `AssemblyTransforms` SSBO (`GpuAssemblyPart[MAX_ASSEMBLY_PARTS]`, 64B each)
     /// for 100% zero-flattening GPU-native Nanite Assemblies!
     pub assembly_transforms_buf: GpuBuffer,
     /// Persistent `GpuOnly` GPUScene Instance Buffer (`GpuDrawInstance[MAX_INSTANCES]`, 96B each) updated via dirty-scatter!

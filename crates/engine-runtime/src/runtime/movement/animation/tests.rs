@@ -340,19 +340,52 @@ fn mesh_root_rot_transforms_step_graph_root_motion_dual_pose_and_atomic_checkpoi
         mover.state.position
     );
 
-    // Dual-pose alpha interpolation blends smoothly between prev_pose and current_pose.
+    // Dual-pose alpha interpolation blends smoothly between prev_pose and current_pose
+    // inside `evaluate_pose_jobs` (`PoseWorker::run`).
     actor.prev_pose.rotations[1] = Quat::IDENTITY;
     actor.current_pose.rotations[1] = Quat::from_rotation_x(0.8);
     let mid_time = clock.advance(FrameInput::interactive(1.0 / 120.0, 1.0));
     actor.begin_simulation_frame(mid_time.steps.alpha, false);
-    let mut interp = engine_uaf::CompactPose::identity(bank.bone_names.len());
-    assert!(actor.interpolated_simulation_pose(&mut interp));
-    assert!((interp.rotations[1].length() - 1.0).abs() < 1e-5);
+    let skel = engine_assets::SkeletonAsset {
+        name: "test_rig".into(),
+        joint_names: bank.bone_names.clone(),
+        parents: vec![None, Some(0)],
+        inverse_bind_matrices: vec![Mat4::IDENTITY; 2],
+        bind_local_transforms: vec![Mat4::IDENTITY; 2],
+    };
+    let binding = engine_uaf::SkeletonBankBinding::build(&skel, &bank);
     let expected_rot = actor.prev_pose.rotations[1].slerp(
         actor.current_pose.rotations[1],
         actor.simulation().unwrap().display_alpha(),
     );
-    assert!(interp.rotations[1].dot(expected_rot).abs() > 0.999);
+    let mut pose_jobs = [engine_uaf::PoseJob {
+        instance: &mut actor,
+        skeleton: &skel,
+        binding: &binding,
+        stack: &stack,
+        interval: 0.0,
+        reset: false,
+        force_full_skeleton: true,
+        bone_lod: 0,
+        mover_active: true,
+        ctx: engine_uaf::UafEvalContext {
+            dt: mid_time.input.dt(),
+            world_pos: mover.state.position,
+            world_rot: mover.state.orientation,
+            mesh_to_world: mount,
+            trajectory: Default::default(),
+            warp_targets: &[],
+            physics: Default::default(),
+            bank: &bank,
+            leg_bone_lengths: binding.leg_bone_lengths,
+        },
+    }];
+    engine_uaf::evaluate_pose_jobs(&pool, &mut pose_jobs);
+    let rendered_arm_rot = Quat::from_mat4(&actor.palette[1]);
+    assert!(
+        rendered_arm_rot.dot(expected_rot).abs() > 0.999,
+        "expected PoseWorker to interpolate prev_pose -> current_pose at display_alpha"
+    );
 
     // Atomic MoverUafCheckpoint rejects mismatched entity without mutating either side.
     let cp = AgentView {

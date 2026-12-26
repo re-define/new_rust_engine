@@ -13,9 +13,9 @@ use types::{
     ActorInput, AnimationScratch, ControllerJob, MovementResult, RigBinding, pose_interval,
 };
 pub use types::{
-    AgentBehavior, AgentCheckpoint, AgentController, AgentMotion, AgentUpdate, AgentView,
-    AnimationEvents, EngineConfig, FrameOutcome, FrameTimings, MoverUafCheckpoint, NpcAgent,
-    NpcMoverSystem, PreparedSurface,
+    AgentBehavior, AgentController, AgentMotion, AgentUpdate, AgentView, AnimationEvents,
+    EngineConfig, FrameOutcome, FrameTimings, MoverUafCheckpoint, NpcAgent, NpcMoverSystem,
+    PreparedSurface,
 };
 
 use crate::render_thread::{RenderThread, RenderThreadMetrics};

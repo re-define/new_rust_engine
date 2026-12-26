@@ -78,9 +78,6 @@ pub struct MoverUafCheckpoint {
     step_id: Option<u64>,
 }
 
-/// Backwards-compatible alias for [`MoverUafCheckpoint`].
-pub type AgentCheckpoint = MoverUafCheckpoint;
-
 impl AgentView<'_> {
     pub fn checkpoint(&self) -> MoverUafCheckpoint {
         MoverUafCheckpoint {

@@ -113,7 +113,6 @@ impl<'a> ShadowView<'a> {
             levels,
             limits: [8, 128, 256, crate::PageBudgets::default().shadow_updates],
             view_center: [center_lx as f32, center_ly as f32, focus_sun_z, focus_sun_z],
-            cascade_params: [380.0, 820.0, 460.0, 1250.0],
         }
     }
 }

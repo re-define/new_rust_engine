@@ -179,11 +179,11 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::same("row2", T::Float4),
         ],
     },
-    // 5. 880-byte per-frame camera & scene table uniform header
+    // 5. 864-byte per-frame camera & scene table uniform header
     StructSpec {
         slang_name: "GpuCamera",
         rust_path: "crate::GpuCamera",
-        expected_size: 880,
+        expected_size: 864,
         fields: &[
             F::same("view", T::Float4x4),
             F::same("proj", T::Float4x4),
@@ -204,7 +204,6 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             ),
             F::same("camera_world_pos", T::Float4),
             F::same("sun_dir_and_hour", T::Float4),
-            F::same("moon_dir_and_wind", T::Float4),
             F::same("camera_response", T::Float4),
             F::same("screen_and_counts", T::Uint4),
             F::same("jitter_and_flags", T::Float4),
@@ -314,11 +313,11 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::same("tess_extra", T::Uint4),
         ],
     },
-    // 9. 80-byte Nanite Assembly part placement
+    // 9. 64-byte (1x L2 cache line) Nanite Assembly part placement
     StructSpec {
         slang_name: "GpuAssemblyPart",
         rust_path: "crate::GpuAssemblyPart",
-        expected_size: 80,
+        expected_size: 64,
         fields: &[
             F::same("local_row0", T::Float4),
             F::same("local_row1", T::Float4),
@@ -327,7 +326,6 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::same("part_material_idx", T::U32),
             F::same("parent_bone_idx", T::U32),
             F::same("tint_packed", T::U32),
-            F::same("part_bounds_sphere", T::Float4),
         ],
     },
     // 10. 96-byte persistent GPUScene instance record
@@ -416,11 +414,11 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             F::same("nearest_depth_bda", T::U64),
         ],
     },
-    // 14. 192-byte Virtual Shadow Map clipmap frame descriptor
+    // 14. 176-byte Virtual Shadow Map clipmap frame descriptor
     StructSpec {
         slang_name: "GpuVsmFrame",
         rust_path: "crate::GpuVsmFrame",
-        expected_size: 192,
+        expected_size: 176,
         fields: &[
             F::same("world_to_sun", T::Float4x4),
             F::same(
@@ -435,7 +433,6 @@ const SHARED_STRUCTS: &[StructSpec] = &[
             ),
             F::same("limits", T::Uint4),
             F::same("view_center", T::Float4),
-            F::same("cascade_params", T::Float4),
         ],
     },
     // 15. 64-byte (1x L2 cache line) NDAG 8-way BVH node

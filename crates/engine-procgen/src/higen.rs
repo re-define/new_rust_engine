@@ -29,7 +29,7 @@ impl HiGenCellKey {
         let seed = (self.coord[0] as u64 & 0xffff_ffff)
             ^ ((self.coord[1] as u64 & 0xffff_ffff) << 32)
             ^ (u64::from(self.tier).wrapping_mul(0x9e37_79b9));
-        let h = engine_assets::splitmix64(seed);
+        let h = engine_core::splitmix64(seed);
         0x2000_0000u32 | ((h as u32) & 0x1fff_ffff)
     }
 }

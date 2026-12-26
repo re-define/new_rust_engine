@@ -95,17 +95,17 @@ $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}}
 | 2 | `GpuSkinVertex` | `engine_assets::GpuSkinVertex` | **8 B** | `joints_u8x4: uint` (+0), `weights_u8x4: uint` (+4, 精确和 255) |
 | 3 | `GpuMeshTableEntry` | `engine_render_core::GpuMeshTableEntry` | **40 B** | `vertex_bda`, `skin_verts_bda`, `index_bda`, `cluster_asset_bda` (4×8B), `mesh_flags`, `index_count` |
 | 4 | `GpuPrevModel` | `engine_render_core::GpuPrevModel` | **48 B** | 3×4 行主序上一帧相机/场景原点相对仿射矩阵 `row0..2` |
-| 5 | `GpuCamera` | `engine_render_core::GpuCamera` | **880 B** | 相机矩阵组、6 视锥平面、太阳/风场/曝光响应、`scene_origin_delta` 及全局表 BDA 根指针（外包 `CameraPacket` = **1,072 B**，尾挂 `root_addresses: [u64; 16]` + `stream_addresses: [u64; 8]` 按需分 Bank 表，`geom_stream_pool_bda` 指向 `stream_addresses`） |
+| 5 | `GpuCamera` | `engine_render_core::GpuCamera` | **864 B** | 相机矩阵组、6 视锥平面、太阳/风场/曝光响应、`scene_origin_delta` 及全局表 BDA 根指针（外包 `CameraPacket` = **1,056 B**，尾挂 `root_addresses: [u64; 16]` + `stream_addresses: [u64; 8]` 按需分 Bank 表，`geom_stream_pool_bda` 指向 `stream_addresses`） |
 | 6 | `GpuAtmosphereParams` | `snapshot::AtmosphereFrame` | **96 B** | 空中透视/气辉、地平线薄雾、云层高度/风速、大气全局参数与云图槽位 |
 | 7 | `GpuStylizedParams` | `engine_render_core::GpuStylizedParams` | **112 B** | 高饱和明暗交界线 `penumbra_*`、阴影冷暖着色、天顶/地平线渐变与多瓣积云受光参数 |
 | 8 | `GpuLight` | `engine_render_core::GpuLight` | **64 B** | `align(64)`：`pos_and_range`, `dir_and_type`, `color_and_power`, `shape_params`（`.w` 无损位打包阴影/双面/动态位与 21-bit 稳定随机键） |
 | 9 | `GpuMaterial` | `engine_render_core::GpuMaterial` | **240 B** | 反照率/粗糙度/金属度、8 贴图/SVT 槽、清漆/折射/Beer-Lambert 吸收、SSA `program` BDA 与曲面细分参数 |
-| 10 | `GpuAssemblyPart` | `engine_render_core::GpuAssemblyPart` | **80 B** | `NaniteAssembly` 子部件局部 3×4 矩阵 (48B)、子网格/材质/父风场骨骼索引/染色与局部包围球 |
+| 10 | `GpuAssemblyPart` | `engine_render_core::GpuAssemblyPart` | **64 B** | 精确单 64B 缓存行：`NaniteAssembly` 子部件局部 3×4 矩阵 (48B)、子网格/材质/父风场骨骼索引与染色 (16B) |
 | 11 | `GpuDrawInstance` | `engine_render_core::GpuDrawInstance` | **96 B** | 3×4 模型矩阵 (48B)、包围球 (16B)、`tint_packed`、`mesh_and_material` (u16×2)、`prev_model_and_group` (u16×2, `0xFFFF`=静态)、双帧蒙皮偏移、`flags_and_skin`（低 16b 含 `INST_FLAG_MOTION_INVALID` bit 7、16..23b 骨骼数、高 8b HLOD 覆盖码）、`assembly_slice` (u16×2) 与 `motion_key` |
 | 12 | `GpuInstancePatch` | `engine_render_core::GpuInstancePatch` | **100 B** | 零死填充紧致打包：`dst_slot: uint` (4B) + 内嵌 `GpuDrawInstance` (96B) |
 | 13 | `GpuWorldSurfaceParams` | `engine_assets::GpuWorldSurfaceParams` | **128 B** | 三平面贴图尺度、海拔覆雪、岩层倾角掩码、地表湿度与 SVT 全局偏置 |
 | 14 | `GpuVisFrameDesc` | `engine_render_core::GpuVisFrameDesc` | **200 B** | 25 个 `uint64_t` BDA 指针汇总表（`camera`, `vis64`, `instances`, `materials`, 双遍可见队列与分箱列表等） |
-| 15 | `GpuVsmFrame` | `engine_render_core::GpuVsmFrame` | **192 B** | `world_to_sun` 矩阵、5 级 Clipmap 环形页原点 `levels[5]`、物理池限制与级联参数 |
+| 15 | `GpuVsmFrame` | `engine_render_core::GpuVsmFrame` | **176 B** | `world_to_sun` 矩阵、5 级 Clipmap 环形页原点 `levels[5]`、物理池限制与太阳视点中心 |
 | 16 | `GpuBvhNode` | `engine_assets::GpuBvhNode` | **64 B** | 精确单 64B 缓存行：`lod_sphere`、`box_center` + `sphere_radius`、`max_error`、`box_extent`、`bone_mask`、`first_child_or_group`、`child_count_and_level` (u16×2) 与 64-lane `frontier` |
 | 17 | `GpuGeomPageHeader` | `engine_assets::GpuGeomPageHeader` | **64 B** | 64 KiB / 128 KiB 物理几何页首部 7 条子流 16B 对齐偏移表与资产页标识 |
 | 18 | `GpuClusterGroup` | `engine_assets::GpuPagedClusterGroup` | **32 B** | `bounds_sphere`、`geometric_error`、`parent_error`、`resident_page_cluster` 与 `count_and_page` |

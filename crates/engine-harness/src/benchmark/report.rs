@@ -138,7 +138,7 @@ pub(super) fn print_summary(
         cpu.animation_events
     );
     println!(
-        "UAF publication : written/restored/reused per frame {:.1?}",
+        "UAF publication : written/aliased/restored/reused per frame {:.1?}",
         cpu.publication.map(|count| count as f64 / n)
     );
     println!(

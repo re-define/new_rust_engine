@@ -10,7 +10,7 @@ mod surfaces;
 mod tests;
 mod wind;
 
-pub use khr_blas::{FarFieldTlas, FarFieldTlasConfig, KhrBlasPool};
+pub use khr_blas::KhrBlasPool;
 pub(crate) use persistent::RayUpdatePipelines;
 
 use crate::{GpuCommand, GpuSystemGraph, RdgBufferUsage, RenderSnapshot, snapshot::pack_unorm8x4};
@@ -54,9 +54,6 @@ pub struct RayScene {
     shared_wind: HashMap<AssetId, Arc<wind::SharedWindAsset>>,
     /// Vendor-agnostic standard KHR triangle BLAS cache used when NV CLAS is unavailable.
     khr_pool: khr_blas::KhrBlasPool,
-    /// Secondary far-field TLAS for HLOD / proxy aggregates beyond `far_field_config.handoff_start_m`.
-    far_field: khr_blas::FarFieldTlas,
-    pub far_field_config: khr_blas::FarFieldTlasConfig,
     // Empty lists memoize meshes that require per-vertex skinning.
     articulated: HashMap<AssetId, Vec<(u32, Blas)>>,
     epoch: u64,
@@ -153,12 +150,6 @@ impl RayScene {
     pub fn surface(&self) -> u64 {
         if self.demand.surface { self.tlas } else { 0 }
     }
-    pub fn far_field_tlas(&self) -> u64 {
-        self.far_field.address()
-    }
-    pub fn far_field_instance_count(&self) -> u32 {
-        self.far_field.instance_count()
-    }
     /// True once `id` has a static BLAS resident in either NV CLAS or standard KHR pools.
     #[inline]
     pub(crate) fn has_static_blas(&self, id: AssetId) -> bool {
@@ -175,7 +166,6 @@ impl RayScene {
         self.cutouts = 0;
         self.fixed_opaque = false;
         self.tlas = 0;
-        self.far_field.reset();
     }
     /// Consumers that reconstruct a surface, unlike any-hit shadow queries,
     /// read the vertex and material data behind these device addresses.

@@ -81,7 +81,6 @@ pub struct GpuCamera {
     pub frustum_planes: [[f32; 4]; 6],
     pub camera_world_pos: [f32; 4],
     pub sun_dir_and_hour: [f32; 4],
-    pub moon_dir_and_wind: [f32; 4],
     /// Display gain (stops), automatic key, adaptation range, reserved.
     pub camera_response: [f32; 4],
     pub screen_and_counts: [u32; 4],
@@ -202,8 +201,8 @@ pub struct GpuMaterial {
     pub tess_extra: [u32; 4],
 }
 
-/// 80-byte persistent `GpuOnly` Nanite Assembly Part transform record (`AssemblyTransforms` SSBO),
-/// shared ONCE per unique `NaniteAssemblyAsset` across all GPU instances referencing it!
+/// 64-byte (1x L2 cache line) persistent `GpuOnly` Nanite Assembly Part transform record
+/// (`AssemblyTransforms` SSBO), shared ONCE per unique `NaniteAssemblyAsset` across all GPU instances!
 /// Matches `GpuAssemblyPart` in `shaders/common.slang`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
@@ -217,8 +216,6 @@ pub struct GpuAssemblyPart {
     pub parent_bone_idx: u32,
     /// `unorm8x4` per-placement RGBA tint (multiplied with parent `GpuDrawInstance.tint_packed`).
     pub tint_packed: u32,
-    /// Shared part local bounding sphere (`xyz` center, `w` radius) in part-local coordinates.
-    pub part_bounds_sphere: [f32; 4],
 }
 
 /// 96-byte persistent `GpuOnly` GPUScene Instance with native zero-flattening Nanite Assembly
@@ -312,7 +309,7 @@ pub struct GpuInstancePatch {
 
 use crate::layout::VSM_PAGE_WIDTHS;
 
-/// 192-byte GPU Virtual Shadow Map (VSM) 5-Level Camera-Centered Clipmap Frame Descriptor
+/// 176-byte GPU Virtual Shadow Map (VSM) 5-Level Camera-Centered Clipmap Frame Descriptor
 /// matching `GpuVsmFrame` in `shaders/common.slang`.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
@@ -321,7 +318,6 @@ pub struct GpuVsmFrame {
     pub levels: [[i32; 4]; VSM_PAGE_WIDTHS.len()],
     pub limits: [u32; 4],
     pub view_center: [f32; 4],
-    pub cascade_params: [f32; 4],
 }
 
 /// Per-frame visibility, depth bounds, shading bins and material inputs

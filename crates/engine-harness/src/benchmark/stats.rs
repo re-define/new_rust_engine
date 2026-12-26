@@ -356,7 +356,7 @@ pub(super) struct CpuSimAccum {
     pub(super) poses: u64,
     pub(super) pose_counts: Vec<usize>,
     pub(super) display_age: (f64, usize, f32),
-    pub(super) publication: [u64; 3],
+    pub(super) publication: [u64; 4],
     pub(super) joints: [u64; 2],
     pub(super) agents: [usize; 11],
     pub(super) pages: [usize; 4],
@@ -405,7 +405,7 @@ impl CpuSimAccum {
             poses: 0,
             pose_counts: Vec::with_capacity(frames as usize),
             display_age: (0.0, 0, 0.0),
-            publication: [0; 3],
+            publication: [0; 4],
             joints: [0; 2],
             agents: [0; 11],
             pages: [0; 4],
@@ -507,6 +507,7 @@ impl CpuSimAccum {
         self.joints[1] += published.total_joints as u64;
         for (total, value) in self.publication.iter_mut().zip([
             published.written,
+            published.crowd_aliased,
             published.restored,
             published.reused,
         ]) {

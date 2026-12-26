@@ -18,11 +18,12 @@ use engine_assets::{
 use engine_core::{AssetId, EntityId, EntityTags as T};
 use engine_mover::MoverComponent;
 use engine_physics::{BodyKind, PhysicsBodySpawn};
+use engine_procgen::{BiomeEvaluationOptions, BiomeLayerRule, HiGenConfig, HiGenTier};
 use engine_render_core::{
     GpuAtmosphereParams, GpuStylizedParams, RvtConfig, RvtMaterialType, RvtVolumeDesc, RvtWorld,
 };
 use engine_runtime::{
-    AgentPart, NpcAgent,
+    AgentPart, HiGenAssetSpec, HiGenRuntime, HiGenSurface, NpcAgent,
     scene::{CelestialFrame, SceneBuilder, SceneClock, SceneRegistry},
 };
 use engine_uaf::{MotionBank, TraitStack, UafInstance};
@@ -974,6 +975,75 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         let ent = spawn_mesh(builder, &format!("Wildflower_{i}"), fpos, frot, fscale, flower_mesh.id, mat_id, false, 0.6)?;
         wildflowers.push(SeasonalProp { entity: ent, base_pos: fpos, base_rot: frot, base_scale: fscale });
     }
+
+    // 11b. Live UE 5.10 PCG `HiGen` -> Zero-Entity `FastGeoPage` rolling-hill stone micro-scatter
+    //      populating distant hilltops around the camera outside the foreground hero clearing.
+    struct MeadowHillSurface {
+        bell_xz: [f32; 2],
+    }
+    impl HiGenSurface for MeadowHillSurface {
+        fn height(&self, x: f32, z: f32) -> f32 {
+            terrain_height(x, z)
+        }
+        fn normal(&self, x: f32, z: f32) -> Vec3 {
+            terrain_normal(x, z)
+        }
+        fn shore_distance(&self, _x: f32, _z: f32) -> f32 {
+            50.0
+        }
+        fn is_excluded(&self, x: f32, z: f32) -> bool {
+            let dx = x - self.bell_xz[0];
+            let dz = z - self.bell_xz[1];
+            dx * dx + dz * dz < 14.0 * 14.0 || x.abs() > 110.0 || z.abs() > 110.0
+        }
+    }
+    let mut higen_catalog = std::collections::HashMap::new();
+    higen_catalog.insert(
+        1,
+        HiGenAssetSpec {
+            mesh: boulder_meshes[0].id,
+            material: rock_mat.id,
+            assembly: AssetId::INVALID,
+            bounds_radius: 1.4,
+            tags: T::VISIBLE | T::CAST_SHADOW | T::CLUSTER_LOD,
+            max_draw_distance_m: 160.0,
+            collider_shape: None,
+            sink_y: 0.14,
+            slope_align: 0.45,
+        },
+    );
+    builder.install_higen(HiGenRuntime::new(
+        HiGenConfig {
+            world_seed: 0x4D45_4144,
+            tiers: vec![HiGenTier {
+                grid_size_m: 32.0,
+                generation_radius_m: 64.0,
+                cleanup_radius_m: 84.0,
+                max_cells_per_frame: 6,
+                rules: vec![BiomeLayerRule {
+                    layer_id: 1,
+                    min_altitude: -12.0,
+                    max_altitude: 42.0,
+                    min_normal_y: 0.65,
+                    max_normal_y: 1.0,
+                    min_shore_dist: 1.0,
+                    competition_radius: 4.5,
+                    scale_range: [0.22, 0.52],
+                    candidates_per_chunk: 48,
+                }],
+                options: BiomeEvaluationOptions {
+                    cross_layer_exclusion: false,
+                    steepness_falloff: 0.15,
+                },
+            }],
+            direction_weight: 0.55,
+            max_budget_ms: 2.0,
+        },
+        Arc::new(MeadowHillSurface {
+            bell_xz: [bell_x, bell_z],
+        }),
+        higen_catalog,
+    ));
 
     // 12. Winter-Only Snowman + Red Scarf + Traveler's Backpack right beside Diving Bell base!
     let (sm_body_raw, sm_scarf_raw, pack_raw) = assets::build_winter_snowman_and_backpack_meshes();

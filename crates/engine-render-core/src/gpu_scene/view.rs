@@ -90,12 +90,6 @@ impl GpuSceneCache {
                 cam.sun_toward_sky.z,
                 cam.hour_of_day,
             ],
-            moon_dir_and_wind: [
-                cam.moon_toward_sky.x,
-                cam.moon_toward_sky.y,
-                cam.moon_toward_sky.z,
-                cam.wind_strength,
-            ],
             camera_response: [
                 config.options.exposure.gain_ev(cam.exposure_ev)?,
                 0.24,

@@ -54,7 +54,7 @@ pub use layout::cluster_args;
 pub use paging::PageBudgets;
 pub use pipeline_registry::{FeatureStorage, PipelineRegistry};
 pub use products::{BufferKey, DemandSet, RenderDemand, buf, demand, prod};
-pub use ray_scene::{FarFieldTlas, FarFieldTlasConfig, KhrBlasPool};
+pub use ray_scene::KhrBlasPool;
 pub use rdg::{
     DispatchSize, GpuCommand, GpuSystemGraph, ObservedPassLifetimes, QueueBatch, RdgAliasRegion,
     RdgBufferId, RdgBufferRange, RdgBufferUsage, RdgCompileReport, RdgDebugConfig, RdgGanttBar,

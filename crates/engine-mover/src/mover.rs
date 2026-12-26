@@ -970,7 +970,7 @@ impl MoverComponent {
                 relevant_delta += remaining;
                 break;
             };
-            let safe = if hit.toi > 0.0 {
+            let safe = if !hit.started_penetrating && hit.toi > 0.0 {
                 remaining * (hit.toi - 0.001 / remaining.length()).clamp(0.0, 1.0)
             } else {
                 Vec3::ZERO
@@ -1011,10 +1011,18 @@ impl MoverComponent {
 
             // 1. Walkable ramp deflection (`UGroundMovementUtils::ComputeDeflectedMoveOntoRamp`):
             // preserve horizontal direction projected onto the walkable ramp plane.
+            let ramp_normal = if hit.normal.y >= WALKABLE_FLOOR_NORMAL_Y {
+                Some(hit.normal)
+            } else if hit.surface_normal.y >= WALKABLE_FLOOR_NORMAL_Y && hit.normal.y > 0.08 {
+                Some(hit.surface_normal)
+            } else {
+                None
+            };
             if was_grounded
                 && !traversing
+                && !hit.started_penetrating
                 && hit.toi > 0.0
-                && hit.normal.y >= WALKABLE_FLOOR_NORMAL_Y
+                && let Some(rn) = ramp_normal
             {
                 total_delta += safe;
                 relevant_delta += safe;
@@ -1022,7 +1030,7 @@ impl MoverComponent {
                 let rem = remaining - safe;
                 let rem_h = rem.with_y(0.0);
                 if rem_h.length_squared() > 1e-10 {
-                    let ramp_y = -(hit.normal.x * rem_h.x + hit.normal.z * rem_h.z) / hit.normal.y;
+                    let ramp_y = -(rn.x * rem_h.x + rn.z * rem_h.z) / rn.y;
                     let mut deflected = Vec3::new(rem_h.x, ramp_y, rem_h.z);
                     if self.max_step_height > 0.01 && deflected.y > self.max_step_height {
                         deflected *= self.max_step_height / deflected.y;
@@ -1166,10 +1174,10 @@ impl MoverComponent {
             };
 
             let inward = remaining.dot(slide_normal);
-            if inward >= -1e-6 {
-                // Resting inside the shape-cast `target_distance` skin (`5 mm`): nudge both
-                // `origin` and `total_delta` clear so subsequent frames never trap at `toi == 0`.
-                let nudge_dist = if safe.length_squared() < 1e-12 {
+            if inward >= -1e-6 || hit.started_penetrating {
+                // Resting inside the shape-cast `target_distance` skin (`5 mm`) or embedded:
+                // nudge both `origin` and `total_delta` clear so subsequent frames never trap.
+                let nudge_dist = if hit.started_penetrating || safe.length_squared() < 1e-12 {
                     SHAPE_CAST_TARGET_DIST_M + 0.0005
                 } else {
                     0.001
@@ -1177,6 +1185,9 @@ impl MoverComponent {
                 let nudge = slide_normal * nudge_dist;
                 origin += nudge.as_dvec3();
                 total_delta += nudge;
+                if inward < -1e-6 {
+                    remaining -= slide_normal * inward;
+                }
                 continue;
             }
             remaining -= slide_normal * inward;
@@ -1223,7 +1234,7 @@ impl MoverComponent {
                 if let Some(full_hit) =
                     q.sweep_capsule(origin, hh, rad, -Vec3::Y * sweep_dist, Some(self.entity))
                 {
-                    if full_hit.toi == 0.0
+                    if (full_hit.started_penetrating || full_hit.toi == 0.0)
                         && let Some(pop) = q.support(self.state.position, 0.20, 0.02, self.entity)
                         && pop.point.y > self.state.position.y
                     {

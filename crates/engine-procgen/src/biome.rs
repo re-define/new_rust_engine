@@ -393,10 +393,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        FoliageRecipe, GeologyRecipe, bake_cluster_lod_and_voxels, generate_high_precision_rock,
-        generate_high_precision_tree,
-    };
 
     #[test]
     fn patterns_keep_terrain_constraints_and_world_seed() {
@@ -542,38 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn procgen_foliage_geology_baker_and_pcg_all_work() {
-        // 1. High-precision 3D botanical conifer + 12-bone skinning + bark PBR
-        let tree =
-            generate_high_precision_tree(&FoliageRecipe::alpine_spruce("test_spruce", 16.0, 42));
-        assert!(
-            tree.unified_mesh.indices.len() >= 3000,
-            "high-precision 3D branches & needle sprays"
-        );
-        assert_eq!(
-            tree.unified_mesh.joints.len(),
-            tree.unified_mesh.positions.len()
-        );
-        assert_eq!(tree.bark_albedo.width, 256);
-
-        // 2. High-precision 3D Voronoi fractured crimson ironstone cliff + 16-bit displacement
-        let rock = generate_high_precision_rock(&GeologyRecipe::crimson_ironstone_cliff(
-            "test_cliff",
-            [12.0, 18.0, 9.0],
-            77,
-        ));
-        assert_eq!(rock.mesh.indices.len(), 5120 * 3);
-        assert_eq!(rock.displacement_u16.len(), 256 * 256);
-
-        // 3. Unified UE 5.7+ Mixed Tri+Voxel SGGX Paged DAG (NDAG v12) Baker roundtrip
-        let baked =
-            bake_cluster_lod_and_voxels(&tree.unified_mesh, true, None).expect("unified DAG");
-        assert!(baked.dag.total_meshlets > 0);
-        assert!(baked.dag.has_voxel_bricks && baked.dag.voxel_cluster_count > 0);
-        assert!(baked.dag.num_root_pages >= 1);
-        assert!(baked.dag.root_group_count >= 1);
-
-        // 4. Rule-based PCG Biome scatter
+    fn procgen_biome_pcg_scatter_respects_density_and_spacing() {
         let rules = vec![BiomeLayerRule {
             layer_id: 0,
             min_altitude: 2.0,
@@ -599,19 +564,5 @@ mod tests {
             |_, _| false,
         );
         assert!(placements.len() >= 40);
-
-        // 5. UE 5.7 Nanite Assembly modular conifer compression verification
-        let asm = crate::foliage::generate_conifer_assembly(&FoliageRecipe::alpine_spruce(
-            "test_asm_spruce",
-            16.0,
-            77,
-        ));
-        assert_eq!(asm.part_meshes.len(), 4);
-        assert!(asm.placements.len() >= 30);
-        assert!(
-            asm.compression_ratio() >= 5.0,
-            "expected >= 5x Nanite Assembly geometry compression, got {:.2}x",
-            asm.compression_ratio()
-        );
     }
 }

@@ -5,11 +5,11 @@ use demand::RigConsumers;
 pub(super) use publication::PosePublication;
 pub use publication::PosePublicationStats;
 
-/// UE6 `UAFMass`-modeled distant crowd phase-bucket key (`> 80 m`, `15 Hz` silhouette tier).
+/// UE6 `UAFMass`-modeled distant crowd phase-bucket key (`> 56 m`, reduced cadence silhouette tier).
 /// Actors matching `(skeleton, clip_range, 16-bucket quantized phase, mirrored)` share one FK
 /// evaluation and alias the bucket leader's `SkinMatrices` slice in `frame.skins`.
 pub(super) const CROWD_PHASE_BUCKETS: u8 = 16;
-pub(super) const CROWD_ALIAS_MIN_DIST_SQ: f64 = 80.0 * 80.0;
+pub(super) const CROWD_ALIAS_MIN_DIST_SQ: f64 = 56.0 * 56.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct CrowdBucketKey {
@@ -244,13 +244,13 @@ impl EngineRuntime {
                     let force_full = anim.rigs.consumers.needs_full_skeleton(entity);
 
                     // `UAFMass` distant crowd phase-bucket deduplication:
-                    // Distant `> 80 m` low-cadence (`15 Hz`) silhouette actors without sockets,
+                    // Distant `> 56 m` reduced-cadence (`<= 30 Hz`) silhouette actors without sockets,
                     // physical bones, warp targets, simulation graphs, modules, or upper-body
                     // overlays alias a single leader's evaluated `SkinMatrices` slice per 16-bucket phase.
                     let can_crowd_alias = !reset
                         && !frame.ctx.time.resets_history()
                         && !force_full
-                        && input.interval >= 1.0 / 16.0
+                        && input.interval >= 1.0 / 31.0
                         && camera.world_pos.distance_squared(input.position) > CROWD_ALIAS_MIN_DIST_SQ
                         && !anim.physical.contains_key(&entity)
                         && input.targets.is_empty()

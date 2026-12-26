@@ -1395,7 +1395,7 @@ dependencies = [
 name = "engine-procgen"
 version = "0.1.0"
 dependencies = [
- "engine-assets",
+ "engine-core",
  "glam",
  "serde",
 ]
@@ -4698,6 +4698,7 @@ dependencies = [
  "engine-core",
  "engine-mover",
  "engine-physics",
+ "engine-procgen",
  "engine-render-core",
  "engine-runtime",
  "engine-uaf",

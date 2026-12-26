@@ -1,7 +1,4 @@
-//! Deterministic 64-bit LCG pseudo-random generator shared by procedural generators.
-
-use glam::Vec3;
-use std::f32::consts::TAU;
+//! Deterministic 64-bit LCG pseudo-random generator shared by procedural scatter evaluators.
 
 pub(crate) struct Rng(u64);
 
@@ -23,13 +20,5 @@ impl Rng {
     #[inline]
     pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
         lo + (hi - lo) * self.next_f32()
-    }
-
-    #[inline]
-    pub fn unit_dir(&mut self) -> Vec3 {
-        let z = self.next_f32() * 2.0 - 1.0;
-        let a = self.next_f32() * TAU;
-        let r = (1.0 - z * z).max(0.0).sqrt();
-        Vec3::new(r * a.cos(), z, r * a.sin()).normalize()
     }
 }

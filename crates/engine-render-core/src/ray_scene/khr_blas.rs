@@ -1,14 +1,13 @@
-//! Vendor-agnostic standard Vulkan KHR triangle BLAS pool and dual Near/Far-Field TLAS.
+//! Vendor-agnostic standard Vulkan KHR triangle BLAS pool and persistent TLAS.
 //!
 //! When `VK_NV_cluster_acceleration_structure` is unavailable (AMD RDNA2/3/4, Intel Arc,
 //! RTX 20/30), `KhrBlasPool` caches per-`AssetId` standard KHR triangle BLASes
 //! (`PREFER_FAST_TRACE` static + `ALLOW_UPDATE` dynamic skinned refit) and shares the exact
 //! same persistent `GpuOnly` `PersistentRayPool` (GPU clear/patch/compact + cross-slot
 //! `ALLOW_UPDATE` TLAS refit) and `NaniteAssemblyAsset` part expansion as the NV CLAS path.
-//! `FarFieldTlas` manages distant HLOD/proxy aggregate instances beyond `[180, 220] m`.
 
 use super::surfaces::{Attribute, Blas, Header, Surface};
-use super::{RayInput, RayScene, is_valid_affine, transform};
+use super::{RayInput, RayScene, is_valid_affine};
 use crate::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue, RenderSnapshot, snapshot::pack_unorm8x4,
 };
@@ -19,57 +18,11 @@ use engine_rhi::{BufferHandle, BufferUsage, ResourceAuditFrame, ResourceSiteDesc
 use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, KhrBlas, KhrBlasInput, MAX_FRAMES_IN_FLIGHT, MemoryClass,
     MemoryLocation, VulkanDevice,
-    mega::{AccelerationBuild, BuildResources, RayInstance, RayTopLevel},
+    mega::{AccelerationBuild, BuildResources, RayTopLevel},
 };
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::sync::Arc;
-
-/// Configuration for dual Near/Far-Field TLAS handoff (UE 5.10 Lumen Far Field equivalent).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FarFieldTlasConfig {
-    /// Enable separate far-field HLOD/proxy TLAS beyond the near ray-tracing radius.
-    pub enabled: bool,
-    /// Distance (meters) where near TLAS begins dithering into the far-field TLAS.
-    pub handoff_start_m: f32,
-    /// Distance (meters) where rays transition 100% to the far-field TLAS.
-    pub handoff_end_m: f32,
-    /// Maximum far-field ray-tracing extent (meters).
-    pub max_far_distance_m: f32,
-}
-
-impl Default for FarFieldTlasConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            handoff_start_m: 180.0,
-            handoff_end_m: 220.0,
-            max_far_distance_m: 2_000.0,
-        }
-    }
-}
-
-impl FarFieldTlasConfig {
-    /// Smooth `[0.0, 1.0]` blend factor across `[handoff_start_m, handoff_end_m]` for
-    /// near-to-far TLAS dither handoff.
-    #[inline]
-    pub fn handoff_weight(self, distance_m: f32) -> f32 {
-        if !self.enabled || distance_m <= self.handoff_start_m {
-            return 0.0;
-        }
-        let span = (self.handoff_end_m - self.handoff_start_m).max(1e-3);
-        let t = ((distance_m - self.handoff_start_m) / span).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    }
-
-    /// True if an instance centered at `distance_m` with `radius_m` overlaps the far-field range.
-    #[inline]
-    pub fn includes_far(self, distance_m: f32, radius_m: f32) -> bool {
-        self.enabled
-            && distance_m + radius_m >= self.handoff_start_m
-            && distance_m - radius_m <= self.max_far_distance_m
-    }
-}
 
 struct KhrBlasEntry {
     blas: KhrBlas,
@@ -297,62 +250,12 @@ impl KhrBlasPool {
     }
 }
 
-/// Secondary Far-Field TLAS storing HLOD / distant aggregate instances beyond `handoff_start_m`.
-#[derive(Default)]
-pub struct FarFieldTlas {
-    slots: [Option<RayTopLevel>; MAX_FRAMES_IN_FLIGHT],
-    active_address: u64,
-    active_instances: u32,
-}
-
-impl FarFieldTlas {
-    #[inline]
-    pub fn address(&self) -> u64 {
-        self.active_address
-    }
-
-    #[inline]
-    pub fn instance_count(&self) -> u32 {
-        self.active_instances
-    }
-
-    pub fn reset(&mut self) {
-        self.active_address = 0;
-        self.active_instances = 0;
-    }
-
-    /// Prepare and record the far-field TLAS build into the RDG when far instances are present.
-    pub fn prepare(
-        &mut self,
-        d: &Arc<VulkanDevice>,
-        rdg: &mut GpuSystemGraph,
-        frame_slot: usize,
-        instances: &[RayInstance],
-    ) -> Result<()> {
-        if instances.is_empty() {
-            self.reset();
-            return Ok(());
-        }
-        let slot = &mut self.slots[frame_slot % MAX_FRAMES_IN_FLIGHT];
-        let build = RayTopLevel::prepare(d, slot, instances)?;
-        rdg.add_image_system(
-            "RaySceneBuildFarFieldTLAS",
-            vec![],
-            GpuCommand::acceleration(build),
-            true,
-        );
-        self.active_address = slot.as_ref().map_or(0, |s| s.address);
-        self.active_instances = instances.len() as u32;
-        Ok(())
-    }
-}
-
 impl RayScene {
     /// Standard Vulkan KHR triangle BLAS + TLAS path for GPUs without
     /// `VK_NV_cluster_acceleration_structure` (AMD RDNA2/3/4, Intel Arc, RTX 20/30).
     /// Shares the persistent `GpuOnly` `PersistentRayPool` (GPU clear/patch/compact +
     /// cross-slot `ALLOW_UPDATE` TLAS refit), `NaniteAssemblyAsset` part expansion,
-    /// dynamic skinned KHR BLAS refit, and dual Near/Far-Field TLAS handoff.
+    /// and dynamic skinned KHR BLAS refit.
     pub(super) fn prepare_standard_khr(
         &mut self,
         d: &Arc<VulkanDevice>,
@@ -376,7 +279,6 @@ impl RayScene {
         slot.resources = BuildResources::default();
 
         let origin = input.scene_origin;
-        let cam_world_pos = snapshot.camera.world_pos;
         let matrices = &snapshot.scene.skin_matrices;
         let uploaded = matrices.len().min(crate::GpuSceneCache::MAX_SKIN_MATRICES);
         let previous_model = |item: crate::RenderItem| {
@@ -397,7 +299,6 @@ impl RayScene {
         };
 
         let mut blas_builds = Vec::new();
-        let mut far_instances = Vec::new();
         let mut skinned_scratch = Vec::new();
         let mut asm_cache: Vec<(AssetId, Option<Arc<NaniteAssemblyAsset>>)> = Vec::new();
 
@@ -405,12 +306,6 @@ impl RayScene {
 
         for item in snapshot.scene.instances() {
             let model = item.model_at(origin);
-            let dist = item.model_at(cam_world_pos).w_axis.truncate().length();
-            let in_far = self
-                .far_field_config
-                .includes_far(dist, item.bounds().radius);
-            let in_near =
-                dist <= self.far_field_config.handoff_end_m || !self.far_field_config.enabled;
 
             let asm_id = item.geometry().assembly;
             if asm_id.is_valid() {
@@ -497,22 +392,11 @@ impl RayScene {
                         tint: pack_unorm8x4(std::array::from_fn(|i| tint[i] * p.tint[i])),
                         casts,
                     };
-                    if in_far {
-                        let mask = 2 | u32::from(casts);
-                        far_instances.push(RayInstance {
-                            transform: transform(part_model),
-                            id_and_mask: (far_instances.len() as u32) | (mask << 24),
-                            flags: 0,
-                            blas: blas.address,
-                        });
-                    }
-                    if in_near {
-                        if is_dynamic {
-                            self.persistent
-                                .emit_dynamic_animated(part_model, part_prev, blas, surface);
-                        } else {
-                            self.persistent.emit_dynamic(part_model, blas, surface);
-                        }
+                    if is_dynamic {
+                        self.persistent
+                            .emit_dynamic_animated(part_model, part_prev, blas, surface);
+                    } else {
+                        self.persistent.emit_dynamic(part_model, blas, surface);
                     }
                 }
                 continue;
@@ -566,26 +450,15 @@ impl RayScene {
                 b
             };
 
-            if in_far {
-                let mask = 2 | u32::from(surface.casts);
-                far_instances.push(RayInstance {
-                    transform: transform(model),
-                    id_and_mask: (far_instances.len() as u32) | (mask << 24),
-                    flags: 0,
-                    blas: blas.address,
-                });
-            }
-            if in_near {
-                if item.dynamic() || is_skinned {
-                    self.persistent.emit_dynamic_animated(
-                        model,
-                        previous_model(item),
-                        blas,
-                        surface,
-                    );
-                } else {
-                    self.persistent.emit_dynamic(model, blas, surface);
-                }
+            if item.dynamic() || is_skinned {
+                self.persistent.emit_dynamic_animated(
+                    model,
+                    previous_model(item),
+                    blas,
+                    surface,
+                );
+            } else {
+                self.persistent.emit_dynamic(model, blas, surface);
             }
         }
 
@@ -680,7 +553,6 @@ impl RayScene {
         );
         self.tlas = slot.top.as_ref().unwrap().address;
         self.last_tlas_slot = Some(frame_slot);
-        self.far_field.prepare(d, rdg, frame_slot, &far_instances)?;
         Ok(())
     }
 }
@@ -689,20 +561,6 @@ impl RayScene {
 mod tests {
     use super::*;
     use engine_rhi::RayTracingBackend;
-
-    #[test]
-    fn far_field_handoff_weight_ramps_smoothly_across_band() {
-        let cfg = FarFieldTlasConfig::default();
-        assert_eq!(cfg.handoff_weight(0.0), 0.0);
-        assert_eq!(cfg.handoff_weight(180.0), 0.0);
-        assert!((cfg.handoff_weight(200.0) - 0.5).abs() < 1e-6);
-        assert_eq!(cfg.handoff_weight(220.0), 1.0);
-        assert_eq!(cfg.handoff_weight(500.0), 1.0);
-        assert!(!cfg.includes_far(50.0, 10.0));
-        assert!(cfg.includes_far(175.0, 10.0));
-        assert!(cfg.includes_far(450.0, 25.0));
-        assert!(!cfg.includes_far(2500.0, 50.0));
-    }
 
     #[test]
     fn cpu_skin_mesh_positions_matches_blended_palette() {
@@ -780,23 +638,6 @@ mod tests {
         assert_eq!(dyn0.address, dyn1.address);
         assert_eq!(dyn0.data, dyn1.data);
         assert_eq!(builds.len(), 3);
-
-        // Verify far-field TLAS prepare with KHR BLAS instance.
-        let mut rdg = GpuSystemGraph::new();
-        let mut far = FarFieldTlas::default();
-        far.prepare(
-            &device,
-            &mut rdg,
-            0,
-            &[RayInstance {
-                transform: [1., 0., 0., 300., 0., 1., 0., 0., 0., 0., 1., 0.],
-                id_and_mask: 0x0300_0000,
-                flags: 0,
-                blas: first.address,
-            }],
-        )?;
-        assert_ne!(far.address(), 0);
-        assert_eq!(far.instance_count(), 1);
         Ok(())
     }
 }

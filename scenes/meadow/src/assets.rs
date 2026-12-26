@@ -136,6 +136,7 @@ impl MeshAcc {
             bake_surface: None,
         };
         mesh.compute_bounds();
+        mesh.set_cpu_retention(engine_assets::MeshCpuRetention::ReleaseAfterGpuUpload);
         mesh
     }
 }

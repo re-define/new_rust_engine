@@ -79,7 +79,6 @@ impl GpuSceneCache {
         struct ResolvedPart {
             mesh_idx: u32,
             mat_idx: u32,
-            bounds_sphere: [f32; 4],
             bvh_depth: u32,
             tri_count: u64,
         }
@@ -95,21 +94,9 @@ impl GpuSceneCache {
                 continue;
             }
             let mat_idx = self.ensure_material_slot(MaterialKey::new(part.material.id), assets)?;
-            let bounds_sphere = assets
-                .get(part.mesh)
-                .map(|m| {
-                    [
-                        m.bounds_center[0],
-                        m.bounds_center[1],
-                        m.bounds_center[2],
-                        m.bounds_radius,
-                    ]
-                })
-                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
             resolved_parts.push(Some(ResolvedPart {
                 mesh_idx: mesh.mesh_idx,
                 mat_idx,
-                bounds_sphere,
                 bvh_depth: mesh.bvh_depth,
                 tri_count: (mesh.index_count as u64) / 3,
             }));
@@ -154,7 +141,6 @@ impl GpuSceneCache {
                 part_material_idx: rp.mat_idx,
                 parent_bone_idx: pl.bone_index,
                 tint_packed: pack_unorm8x4(pl.tint),
-                part_bounds_sphere: rp.bounds_sphere,
             };
             self.world
                 .pending_assembly_uploads
