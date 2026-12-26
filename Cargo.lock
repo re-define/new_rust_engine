@@ -736,6 +736,7 @@ dependencies = [
  "engine-core",
  "engine-harness",
  "engine-mover",
+ "engine-render-api",
  "engine-render-core",
  "engine-rhi-vulkan",
  "engine-runtime",
@@ -743,7 +744,6 @@ dependencies = [
  "engine-ui",
  "engine-world",
  "glam",
- "image",
  "raw-window-handle",
  "render-ngx",
  "scene-afterlight",
@@ -1486,10 +1486,10 @@ dependencies = [
  "engine-jobs",
  "engine-mover",
  "engine-physics",
- "engine-procgen",
  "engine-render-api",
  "engine-render-core",
  "engine-rhi-vulkan",
+ "engine-sim",
  "engine-telemetry",
  "engine-uaf",
  "engine-vfx",
@@ -1513,6 +1513,28 @@ name = "engine-shader-build"
 version = "0.1.0"
 dependencies = [
  "engine-gpu-abi",
+]
+
+[[package]]
+name = "engine-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "engine-assets",
+ "engine-core",
+ "engine-jobs",
+ "engine-mover",
+ "engine-physics",
+ "engine-procgen",
+ "engine-render-api",
+ "engine-telemetry",
+ "engine-uaf",
+ "engine-vfx",
+ "engine-world",
+ "glam",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -4700,7 +4722,7 @@ dependencies = [
  "engine-core",
  "engine-mover",
  "engine-physics",
- "engine-runtime",
+ "engine-sim",
  "engine-uaf",
  "engine-vfx",
  "engine-world",
@@ -4720,7 +4742,7 @@ dependencies = [
  "engine-physics",
  "engine-procgen",
  "engine-render-api",
- "engine-runtime",
+ "engine-sim",
  "engine-uaf",
  "engine-vfx",
  "engine-world",

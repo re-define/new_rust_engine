@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail, ensure};
-use engine_render_core::reconstruction::{
+use engine_render_api::reconstruction::{
     ReconstructionMode as Resolve, ReconstructionQuality as Quality,
 };
-use engine_render_core::{
+use engine_render_api::{
     CloudMode, DenoiseMode, DirectMode, GeometryTuning, IndirectMode, LightSamples, LocalShadows,
     ParticleMode, PcgMode, RadianceMode, RayWind, RdgDebugConfig, ReflectionCache, RenderOptions,
     SecondaryRays, ShadowMode, SurfaceMode,
@@ -203,7 +203,7 @@ impl Options {
                 self.overrides.clouds = Some(r.clouds);
             }
             "--exposure" => {
-                use engine_render_core::CameraExposure;
+                use engine_render_api::CameraExposure;
                 r.exposure = match value::<String>(args, flag)?.as_str() {
                     "auto" => CameraExposure::Auto,
                     "fixed" => CameraExposure::Fixed {

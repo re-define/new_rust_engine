@@ -60,7 +60,7 @@ impl RelationshipTarget for BoneColliders {
 }
 
 #[derive(Default)]
-pub(crate) struct PhysicalPose {
+pub struct PhysicalPose {
     bindings: Vec<(EntityId, BoneCollider)>,
     source: Vec<Mat4>,
     displayed: Vec<Mat4>,
@@ -139,7 +139,7 @@ fn fill_topological_order(parents: &[Option<u16>], out: &mut Vec<usize>) {
     }
 }
 
-pub(crate) fn reconcile(
+pub fn reconcile(
     world: &mut World,
     poses: &mut HashMap<EntityId, PhysicalPose>,
     tick: &mut u64,
@@ -226,7 +226,7 @@ pub(crate) fn reconcile(
     poses.retain(|_, p| !p.bindings.is_empty());
 }
 
-pub(crate) struct PoseConstraints<'a> {
+pub struct PoseConstraints<'a> {
     pub rig: Option<&'a FullBodyRig>,
     pub contacts: &'a ContactReport,
     pub reset: bool,

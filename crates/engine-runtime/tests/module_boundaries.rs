@@ -39,7 +39,85 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
         String::from_utf8_lossy(&output.stderr)
     );
     let graph: Workspace = serde_json::from_slice(&output.stdout).unwrap();
-    for package in graph.packages {
+    let deps_by_pkg: std::collections::HashMap<&str, Vec<&str>> = graph
+        .packages
+        .iter()
+        .map(|p| {
+            (
+                p.name.as_str(),
+                p.dependencies
+                    .iter()
+                    .filter(|d| d.kind.is_none())
+                    .map(|d| d.name.as_str())
+                    .collect(),
+            )
+        })
+        .collect();
+    let transitive_deps = |root: &str| -> std::collections::HashSet<&str> {
+        let mut visited = std::collections::HashSet::new();
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if let Some(children) = deps_by_pkg.get(cur) {
+                for &child in children {
+                    if visited.insert(child) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        visited
+    };
+
+    // Transitive zero-GPU / zero-renderer isolation guarantees for pure-CPU crates and scene packages.
+    for package in &graph.packages {
+        let name = package.name.as_str();
+        if name == "engine-sim" || name.starts_with("scene-") {
+            let closure = transitive_deps(name);
+            for forbidden in [
+                "engine-runtime",
+                "engine-render-core",
+                "engine-rhi-vulkan",
+                "ash",
+                "render-geometry",
+                "render-material",
+                "render-shadow",
+                "render-lighting",
+                "render-denoise",
+                "render-effects",
+                "render-post",
+                "render-ngx",
+            ] {
+                assert!(
+                    !closure.contains(forbidden),
+                    "pure-CPU crate / scene package `{name}` transitively depends on `{forbidden}`!"
+                );
+            }
+        }
+        if name == "engine-render-api" {
+            let closure = transitive_deps(name);
+            for forbidden in [
+                "engine-rhi-vulkan",
+                "ash",
+                "engine-world",
+                "engine-render-core",
+                "render-geometry",
+                "render-material",
+                "render-shadow",
+                "render-lighting",
+                "render-denoise",
+                "render-effects",
+                "render-post",
+                "render-ngx",
+            ] {
+                assert!(
+                    !closure.contains(forbidden),
+                    "`engine-render-api` transitively depends on `{forbidden}`!"
+                );
+            }
+        }
+    }
+
+    for package in &graph.packages {
         let name = package.name.as_str();
         let render = name.starts_with("render-");
         let engine = name.starts_with("engine-");
@@ -53,9 +131,13 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
                 assert!(
                     !matches!(
                         to,
-                        "engine-render-core" | "engine-rhi-vulkan" | "ash" | "engine-rdg"
+                        "engine-runtime"
+                            | "engine-render-core"
+                            | "engine-rhi-vulkan"
+                            | "ash"
+                            | "engine-rdg"
                     ) && !to.starts_with("render-"),
-                    "scenes must depend on engine-render-api (not renderer internals): {name} -> {to}"
+                    "scenes must depend on engine-sim + engine-render-api (not renderer/runtime internals): {name} -> {to}"
                 );
                 continue;
             }

@@ -8,7 +8,7 @@ use engine_mover::MoverInputCmd;
 use engine_render_api::{
     GpuAtmosphereParams, GpuRvtStamp, GpuStylizedParams, RvtVolumeId, RvtWorld,
 };
-use engine_runtime::runtime::{AgentBehavior, AgentMotion, AgentUpdate};
+use engine_sim::{AgentBehavior, AgentMotion, AgentUpdate};
 use engine_vfx::{
     ColorCurve4, EmitterSpawn, ForceModules, InitialVelocity, ShapeLocation, SizeCurve4,
     SpriteAlign, SpriteBlend, SpriteRendererSpec, SpriteShape, VfxBurstEvent, VfxEmitterAsset,

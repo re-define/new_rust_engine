@@ -4,16 +4,40 @@ pub use builtin::{wprod, wsys};
 #[cfg(test)]
 mod tests;
 
-use super::*;
-use anyhow::Context;
+use crate::FrameTimings;
+use anyhow::{Context, Result};
 use engine_core::system_graph::{GraphEdge, GraphSnapshot, GraphSystem, SystemGraph, SystemSpec};
-use engine_world::Commands;
-use std::sync::OnceLock;
+use engine_jobs::WorkerPool;
+use engine_world::{Commands, Phase, Schedule, SystemContext, WaveCost, World};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 type Callback = dyn FnMut(&World, SystemContext, &mut Commands) + Send + Sync;
-type EngineTask = fn(&mut EngineRuntime, &mut Frame<'_>) -> Result<()>;
+
+/// Built-in engine orchestration steps executed by the runtime host inside [`WorldSystemGraph`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinStep {
+    PhysicsReceive,
+    PhysicsFeedback,
+    PhysicsWriteback,
+    WorldStreaming,
+    AgentActivity,
+    PhysicsBindings,
+    SceneQuery,
+    NpcMover,
+    CharacterQueries,
+    EvaluateAnimation,
+    PhysicalPose,
+    BoneQueries,
+    PhysicsSimulation,
+    AnimationPostPhysics,
+    BoneSockets,
+    Migration,
+    ExtractSnapshot,
+}
+
 enum Task {
-    Engine(EngineTask),
+    Engine(BuiltinStep),
     Components(Phase),
     Scene(SceneJob),
 }
@@ -57,8 +81,6 @@ impl Node {
         }
     }
 }
-
-use engine_world::WaveCost;
 
 pub struct WorldSystemGraph {
     graph: SystemGraph<Node>,
@@ -174,7 +196,7 @@ impl WorldSystemGraph {
     /// Engine tasks and undeclared callbacks are fences. Within a run of
     /// declared scene jobs, schedule every job in its earliest legal wave,
     /// including jobs registered after one that depends on a previous wave.
-    fn batches(&self) -> Result<&Arc<Vec<Vec<usize>>>> {
+    pub fn batches(&self) -> Result<&Arc<Vec<Vec<usize>>>> {
         let plan = self.graph.plan()?;
         Ok(self.batches.get_or_init(|| {
             let mut runs: Vec<Vec<usize>> = Vec::new();
@@ -207,7 +229,7 @@ impl WorldSystemGraph {
         }))
     }
 
-    fn run_shared(
+    pub fn run_shared(
         &mut self,
         batch: &[usize],
         world: &mut World,
@@ -381,89 +403,79 @@ impl WorldSystemGraph {
         g.recompute_levels()?;
         Ok(g)
     }
-}
-
-impl EngineRuntime {
-    pub fn validate_systems(&self) -> Result<()> {
-        self.systems.validate()?;
-        self.world_graph.validate()
-    }
-    pub fn world_system_graph(&self) -> Result<GraphSnapshot> {
-        self.world_graph.describe(&self.systems)
+    /// Node name at `index` in topological graph storage.
+    #[inline]
+    pub fn node_name(&self, index: usize) -> &'static str {
+        self.graph.specs()[index].name
     }
 
-    pub(super) fn run_world(&mut self, frame: &mut Frame<'_>) -> Result<()> {
-        let batches = self.world_graph.batches()?.clone();
-        let trace = self.workers.trace.clone();
-        let tr = trace.frame(frame.ctx.time.frame_id);
-        let mut start = Instant::now();
-        for batch in batches.iter() {
-            let ctx = frame.ctx;
-            if batch.len() > 1 {
-                self.world_graph
-                    .run_shared(batch, &mut self.world, ctx, &self.workers)?;
-                let now = Instant::now();
-                frame.timings.scene_systems += (now - start).as_secs_f32() * 1000.;
-                start = now;
-                continue;
-            }
-            let i = batch[0];
-            let name = self.world_graph.graph.specs()[i].name;
-            let _scope = tr.span("World", name);
-            let node = self.world_graph.graph.task_mut(i);
-            let result = match &mut node.task {
-                Task::Engine(f) => {
-                    let run = *f;
-                    run(self, frame)
-                }
-                Task::Components(Phase::FixedSimulation) => {
-                    if self.systems.has_phase(Phase::FixedSimulation) {
-                        for step_id in ctx.time.steps.ids() {
-                            let _step = tr.step(step_id).span("World", "FixedSimulation");
-                            self.systems.run_phase(
-                                Phase::FixedSimulation,
-                                &mut self.world,
-                                SystemContext {
-                                    step_id: Some(step_id),
-                                    ..ctx
-                                },
-                                &self.workers,
-                            )?;
-                        }
+    /// Return `Some(step)` if node `index` is a built-in engine step executed by the host.
+    #[inline]
+    pub fn node_builtin(&self, index: usize) -> Option<BuiltinStep> {
+        match self.graph.tasks()[index].task {
+            Task::Engine(step) => Some(step),
+            _ => None,
+        }
+    }
+
+    /// Execute a single non-builtin node (ECS `Phase` or single `SceneJob`) in place.
+    pub fn run_non_builtin_node(
+        &mut self,
+        index: usize,
+        world: &mut World,
+        systems: &mut Schedule,
+        workers: &WorkerPool,
+        ctx: SystemContext,
+    ) -> Result<()> {
+        let tr = workers.trace.frame(ctx.time.frame_id);
+        let node = self.graph.task_mut(index);
+        match &mut node.task {
+            Task::Engine(_) => unreachable!("host must dispatch BuiltinStep directly"),
+            Task::Components(Phase::FixedSimulation) => {
+                if systems.has_phase(Phase::FixedSimulation) {
+                    for step_id in ctx.time.steps.ids() {
+                        let _step = tr.step(step_id).span("World", "FixedSimulation");
+                        systems.run_phase(
+                            Phase::FixedSimulation,
+                            world,
+                            SystemContext {
+                                step_id: Some(step_id),
+                                ..ctx
+                            },
+                            workers,
+                        )?;
                     }
+                }
+                Ok(())
+            }
+            Task::Components(phase) => {
+                if systems.has_phase(*phase) {
+                    systems.run_phase(*phase, world, ctx, workers)
+                } else {
                     Ok(())
                 }
-                Task::Components(phase) => {
-                    if self.systems.has_phase(*phase) {
-                        self.systems
-                            .run_phase(*phase, &mut self.world, ctx, &self.workers)
-                    } else {
-                        Ok(())
-                    }
-                }
-                Task::Scene(job) => {
-                    job.record(&self.world, ctx);
-                    job.commands.apply(&mut self.world)
-                }
-            };
-            result.with_context(|| format!("World system {name}"))?;
-            let now = Instant::now();
-            let node = self.world_graph.graph.task_mut(i);
-            node.elapsed = (now - start).as_secs_f32() * 1000.;
-            start = now;
-            let t = &mut frame.timings;
-            match node.stage {
-                Stage::Receive => t.physics_receive += node.elapsed,
-                Stage::Query => t.physics_query_sync += node.elapsed,
-                Stage::Streaming => t.streaming += node.elapsed,
-                Stage::SceneJobs => t.scene_systems += node.elapsed,
-                Stage::Movement => t.movement += node.elapsed,
-                Stage::Animation => t.animation += node.elapsed,
-                Stage::Migration => t.migration += node.elapsed,
-                Stage::Extraction => t.extraction += node.elapsed,
-                Stage::Other => {}
+            }
+            Task::Scene(job) => {
+                job.record(world, ctx);
+                job.commands.apply(world)
             }
         }
-        Ok(())
+    }
+
+    /// Record elapsed milliseconds on node `index` and accumulate into the matching [`FrameTimings`] bucket.
+    pub fn record_node_elapsed(&mut self, index: usize, elapsed_ms: f32, timings: &mut FrameTimings) {
+        let node = self.graph.task_mut(index);
+        node.elapsed = elapsed_ms;
+        match node.stage {
+            Stage::Receive => timings.physics_receive += elapsed_ms,
+            Stage::Query => timings.physics_query_sync += elapsed_ms,
+            Stage::Streaming => timings.streaming += elapsed_ms,
+            Stage::SceneJobs => timings.scene_systems += elapsed_ms,
+            Stage::Movement => timings.movement += elapsed_ms,
+            Stage::Animation => timings.animation += elapsed_ms,
+            Stage::Migration => timings.migration += elapsed_ms,
+            Stage::Extraction => timings.extraction += elapsed_ms,
+            Stage::Other => {}
+        }
     }
 }

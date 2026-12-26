@@ -60,7 +60,7 @@ impl SceneControls {
             _ => {}
         }
     }
-    pub(crate) fn sample(&self) -> PlayerInput {
+    pub fn sample(&self) -> PlayerInput {
         let forward = self
             .input
             .forward
@@ -78,7 +78,7 @@ impl SceneControls {
             ..self.input
         }
     }
-    pub(crate) fn finish_frame(&mut self, playing: bool) {
+    pub fn finish_frame(&mut self, playing: bool) {
         if playing {
             self.input.pressed = 0;
         }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::{AgentBehavior, AgentMotion, AgentUpdate};
+use crate::{AgentBehavior, AgentMotion, AgentUpdate};
 use engine_assets::{AssetRegistry, ColliderShape, PhysicsProxyAsset};
 use engine_core::AssetId;
 use engine_core::EntityTags;

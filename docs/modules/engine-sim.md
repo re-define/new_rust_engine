@@ -1,0 +1,73 @@
+# `engine-sim` — 纯 CPU 仿真运行时、声明式场景构建 API 与世界执行图
+
+- **所属层级**：Layer 4A — 纯 CPU 仿真与场景契约层（Pure-CPU Simulation Runtime, Scene Authoring API & World Execution Graph）
+- **Crate 路径**：`crates/engine-sim`
+- **工作区依赖**：`engine-core`、`engine-jobs`、`engine-assets`、`engine-procgen`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-vfx`、`engine-telemetry`、`engine-render-api`（**CI 传递闭包强制断言零 `engine-runtime`、`engine-render-core`、`engine-rhi-vulkan`、`ash` 与全部 `render-*` 着色器/GPU 依赖**）。
+
+---
+
+## 1. 模块职责与架构价值
+
+`engine-sim` 将场景作者接口与纯 CPU 世界仿真契约从 `engine-runtime` 中完整解耦，构成所有场景包（`scene-afterlight`、`scene-meadow` 等）与离线构建工具的零 GPU 底座：
+
+1. **零 Vulkan / 零着色器传递编译隔离**：修改 `engine-render-core`、`engine-rhi-vulkan` 或任一 `render-*` / `.slang` 着色器时，`engine-sim` 及所有 `scene-*` 包完全无需重新编译，同时离线烘焙（`--bake-dags` / `--cook-cells`）与无头单元测试可直接通过 `CpuSceneContext` 在无 GPU 环境下完整构建和验证世界。
+2. **宿主无关的 `SceneHost` / `SceneBuilder` / `ScenePackage<S>`**：
+   - `SceneHost` 抽象了场景装配目标所需的最小状态访问器（`world_mut`、`assets_mut`、`workers`、`io`、`register_extractor`、`schedule_system` 等）；
+   - `CpuSceneContext`（纯 CPU 实现）与 `engine_runtime::EngineRuntime`（GPU 完整运行时）均实现 `SceneHost`，确保 `--bake-dags` / `--cook-cells` 与实机渲染共享 100% 同一套场景装配路径；
+   - `ScenePackage<S>::load_into(...)` 与 `ScenePackage<S>::build_cpu(...)` 统一驱动配置解析、程序化构建与二进制区块烘焙。
+3. **无宿主耦合的 `WorldSystemGraph` 与 `BuiltinStep`**：
+   - 定义 27 个强类型 `wsys::*` 系统标签、对应 `wprod::*` 产品令牌以及 17 个纯数据枚举 `BuiltinStep`；
+   - 通过 `engine_world::WaveCost` 在线关键路径自适应门控并行派发至 `WorkerPool::scoped_dag`，由上游宿主（`engine-runtime`）在 `run_world` 中分发执行具体 GPU/物理桥接步骤。
+4. **开放式 `WorldExtractor` 渲染提取契约**：定义 `WorldExtractor`、`ExtractContext` 与默认注册集 `default_world_extractors()`（`EnvironmentConfigExtractor`、`VfxExtractor`、`RvtExtractor`），直接向 `engine_render_api::SnapshotExtensions` 写入子系统帧包，彻底消除 `EngineRuntime` 内的手动资源搬运样板代码。
+5. **全套纯 CPU 仿真组件与控制器**：承载 `NpcAgent` / `AgentRoster` / `AgentActivity` / `AgentSets` / `BodyBindings`（含 4 域迟滞激活圈与 250 桶错峰背景 AI）、`MoverUafCheckpoint`、`HiGenRuntime`（桥接 `engine-procgen::HiGenScheduler` $\to$ 零实体 `FastGeoPage`）、`PhysicalPose` / `BoneColliders`、`CameraController` 与 `SceneControls`。
+
+---
+
+## 2. 真实源码目录结构
+
+```text
+crates/engine-sim/
+└── src/
+    ├── lib.rs                 # 公共纯 CPU 仿真 API 汇总与重导出
+    ├── agent.rs               # NpcAgent, AgentBehavior, AgentController, MoverUafCheckpoint, FrameTimings 等代理核心类型
+    ├── camera.rs              # 自由飞行 / 预设漫游轨迹相机控制器 (CameraController)
+    ├── controls.rs            # 无锁输入事件消费与场景控制状态 (PlayerInput, SceneControls)
+    ├── extractor.rs           # WorldExtractor trait、ExtractContext 与默认 EnvironmentConfig / Vfx / Rvt 提取器
+    ├── higen.rs               # HiGenRuntime 桥接 engine-procgen::HiGenScheduler -> 零实体 FastGeoPage
+    ├── physical.rs            # 物理动画骨骼碰撞绑定与 JointDrive 目标 (BoneCollider, PhysicalPose)
+    ├── graph.rs               # WorldSystemGraph、wsys::* / wprod::* 强类型令牌与 WaveCost 自适应并行调度器
+    │   ├── builtin.rs         # BuiltinStep (17 个内置帧阶段枚举) 与默认 28 节点 DAG 拓扑装配
+    │   └── tests.rs           # 依赖拓扑、并行波次与产品覆盖单元测试
+    ├── scene.rs               # SceneHost trait, ScenePackage<S>, SceneRegistry, SceneBuilder, CpuSceneContext
+    │   └── clock.rs           # SceneClock 昼夜节律与可锁定时间控制器
+    └── simulation.rs          # AgentRoster, AgentActivity, AgentSets 4 域迟滞激活集与 ECS 元数据注册
+        ├── agents.rs          # NpcAgent 绑定 (bind_agent) 与代理部件关系 (AgentPart / AgentParts)
+        ├── bodies.rs          # BodyBindings 静态/动态刚体生命周期及 PhysicsShape::xz_bounding_radius 大地基保护
+        └── tests.rs           # 4 域迟滞激活、刚体绑定与元数据钩子单元测试
+```
+
+---
+
+## 3. 核心算法与协作契约
+
+### 3.1 `SceneHost` 双目标零分支装配协议
+- 场景包仅实现一次构造闭包 `|b: &mut SceneBuilder<'_>| -> Result<S>`，通过 `SceneBuilder` 统一向宿主写入 ECS 实体、`AssetRegistry` 资产、`FastGeoPage`、`StaticScene`、`RvtWorld`、`WorldExtractor` 与 `WorldSystemGraph` 自定义系统。
+- 当执行离线烘焙（`ScenePackage::build_cpu`）时，宿主为 `CpuSceneContext`（仅持有 `World + AssetRegistry + IoPool + WorkerPool`）；当运行实机或无头 GPU 基准（`engine_runtime::load_scene`）时，宿主为 `EngineRuntime`。
+
+### 3.2 `WaveCost` 自适应并行门控（`src/graph.rs`）
+对同一拓扑波前内的多个场景系统，复用 `engine_world::WaveCost` 在线跟踪单任务耗时 $t_i$ 与实测墙钟耗时 $t_{\text{wall}}$：
+$$\text{span} = \max\!\left(\max_i t_i,\ \frac{\sum_i t_i}{\text{worker\_slots}}\right), \quad \text{gain} = \max\!\left(0,\ \sum_i t_i - \text{span}\right), \quad \text{overhead} = \max(0,\ t_{\text{wall}} - \text{span})$$
+以指数滑动平均（$0.75\text{ old} + 0.25\text{ new}$）维护 `saving_ms` 与 `overhead_ms`，仅在满足迟滞判据 $\text{saving\_ms} > \text{overhead\_ms}\times (0.8\text{ [当前并行]}\ \text{或}\ 1.2\text{ [当前串行]})$ 时派发至 `WorkerPool::scoped_dag`，汇合后按注册顺序确定性回放 `Commands`。
+
+### 3.3 四域独立激活圈与 `HiGenRuntime` 零实体生态散布
+- **`AgentSets` 4 域迟滞激活**：对 Physics、Animation、Mover、AI 分别维护进/出距离迟滞阈值，防止角色在边界抖动；`BodyBindings` 使用 `PhysicsShape::xz_bounding_radius` 扩展大尺寸地面/路面静态刚体流式保护足迹。
+- **`HiGenRuntime`**：每帧由 `WorldStreaming` 驱动，将 `engine_procgen::HiGenScheduler` 产出的程序化微散布直接装入 `FastGeoPage` 挂载至 `World`，全程零 ECS 实体开销。
+
+---
+
+## 4. 相关文档
+
+- 上游 GPU 总装运行时：[engine-runtime.md](engine-runtime.md)
+- 零 Vulkan 渲染配置与快照扩展契约：[engine-render-api.md](engine-render-api.md)
+- 场景包消费端示例：[scene-afterlight.md](scene-afterlight.md)、[scene-meadow.md](scene-meadow.md)
+- 全引擎架构与 CI 传递边界规则：[../architecture.md](../architecture.md)、[../contracts-and-interfaces.md](../contracts-and-interfaces.md)

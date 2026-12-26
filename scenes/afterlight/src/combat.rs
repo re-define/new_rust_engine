@@ -17,10 +17,8 @@ use engine_assets::{MaterialAsset, MeshAsset, MeshFlags, ShadingModel};
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags as T};
 use engine_mover::{MoverComponent, MoverInputCmd};
 use engine_physics::{BodyKind, PhysicsBodySpawn};
-use engine_runtime::{
-    AgentPart, NpcAgent,
-    runtime::{AgentBehavior, AgentMotion, AgentUpdate},
-    scene::SceneBuilder,
+use engine_sim::{
+    AgentBehavior, AgentMotion, AgentPart, AgentUpdate, NpcAgent, scene::SceneBuilder,
 };
 use engine_uaf::{MotionBank, MotionPose, TraitStack, UafInstance};
 use engine_vfx::{

@@ -24,7 +24,7 @@ pub struct CameraPath {
 }
 
 impl CameraPath {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(
             self.tour_seconds.is_finite() && self.tour_seconds > 0.0,
             "tour_seconds must be positive"
@@ -57,7 +57,7 @@ impl CameraPath {
         Ok(())
     }
 
-    pub(crate) fn sample(&self, progress: f32) -> (DVec3, DVec3) {
+    pub fn sample(&self, progress: f32) -> (DVec3, DVec3) {
         let t = progress.clamp(0.0, 1.0);
         let last = self.keys.len() - 1;
         let seg = self

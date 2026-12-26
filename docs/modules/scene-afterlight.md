@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 5 — 场景包与宿主应用层（Flagship Urban District, Traffic/Crowd Simulation & Niagara Combat Arena Scene Crate）
 - **Crate 路径**：`scenes/afterlight`
-- **工作区依赖**：`engine-core`、`engine-assets`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-vfx`、`engine-runtime`（**零 `engine-render-core` 或 RHI 直接依赖**）。
+- **工作区依赖**：`engine-core`、`engine-assets`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-vfx`、`engine-sim`（**CI 传递闭包强制断言零 `engine-runtime`、`engine-render-core`、`engine-rhi-vulkan`、`ash` 及任何 `render-*` 着色器依赖**）。
 
 ---
 
@@ -53,4 +53,5 @@ $$\Delta x(t) = L - \Big|\big((x_0 + L + v t) \bmod 4L\big) - 2L\Big| - x_0$$
 ## 4. 相关文档
 
 - 风格化四季与 RVT/曲面细分展示场景：[scene-meadow.md](scene-meadow.md)
-- 运行时场景包加载与区块烘焙契约：[engine-runtime.md](engine-runtime.md)
+- 纯 CPU 场景包构建契约与区块烘焙：[engine-sim.md](engine-sim.md)
+- GPU 实机总装运行时：[engine-runtime.md](engine-runtime.md)

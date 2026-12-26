@@ -24,10 +24,8 @@ use engine_assets::{ColliderShape, MaterialAsset};
 use engine_core::{AssetHandle, AssetId, EntityTags as T};
 use engine_mover::{MoverComponent, MoverInputCmd};
 use engine_physics::{BodyKind, PhysicsBodySpawn};
-use engine_runtime::{
-    AgentPart, NpcAgent,
-    runtime::{AgentBehavior, AgentMotion, AgentUpdate},
-    scene::SceneBuilder,
+use engine_sim::{
+    AgentBehavior, AgentMotion, AgentPart, AgentUpdate, NpcAgent, scene::SceneBuilder,
 };
 use engine_uaf::{MotionBank, TraitStack, UafInstance};
 use engine_world::{DrawDistance, EntitySpawnDesc, SkinComponent};
@@ -773,9 +771,9 @@ pub(super) fn install(
     // fresh crowd positions/velocities directly from ECS `MoverComponent`s every frame!
     let crowd_board = Arc::clone(&board);
     let mut ped_probes_scratch: Vec<PedProbe> = Vec::with_capacity(count);
-    use engine_runtime::{GraphProduct, GraphSystem, wprod, wsys};
+    use engine_sim::{GraphProduct, GraphSystem, wprod, wsys};
     builder.world_graph().add(
-        engine_runtime::SystemSpec::new("AfterlightCrowdGrid")
+        engine_sim::SystemSpec::new("AfterlightCrowdGrid")
             .after(&[wsys::SceneQuery::NAME])
             .before(&[wsys::NpcMover::NAME])
             .reads(&[wprod::MoverComponent::NAME])

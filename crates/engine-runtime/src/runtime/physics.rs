@@ -1,34 +1,4 @@
 use super::*;
-use engine_physics::{PhysicsStamp, QueryWorld};
-
-pub use engine_core::time::QueryStamp;
-
-/// Game-side collision data. Views are borrowed, so a system cannot retain an old
-/// tree across a write boundary. Only the scoped controller jobs hold an Arc.
-#[derive(Default)]
-pub struct SceneQueries {
-    pub(super) spatial: Arc<QueryWorld>,
-}
-impl SceneQueries {
-    fn writer(&mut self) -> &mut QueryWorld {
-        Arc::get_mut(&mut self.spatial).expect("controller jobs must join before query edits")
-    }
-}
-
-/// Events belong to the last *completed* solve, independently of scene query freshness.
-#[derive(Default)]
-pub struct PhysicsFeedback {
-    source: Option<PhysicsStamp>,
-    impulses: HashMap<EntityId, engine_physics::StepImpulses>,
-}
-impl PhysicsFeedback {
-    pub fn stamp(&self) -> Option<PhysicsStamp> {
-        self.source
-    }
-    pub(super) fn samples(&self, id: EntityId) -> engine_physics::StepImpulses {
-        self.impulses.get(&id).copied().unwrap_or_default()
-    }
-}
 
 fn collect_impacts(
     world: &World,

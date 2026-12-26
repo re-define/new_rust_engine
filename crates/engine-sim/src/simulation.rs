@@ -7,7 +7,7 @@ use engine_uaf::UafActivationConfig;
 use engine_world::{Commands, SystemActivity, World};
 use glam::{DVec3, Vec3};
 mod bodies;
-pub(crate) use bodies::BodyBindings;
+pub use bodies::BodyBindings;
 
 /// Composite per-module simulation activation policies completely decoupled from
 /// `engine-world` 3-state spatial cell residency (`Unloaded / Loaded / Activated`).
@@ -95,7 +95,7 @@ impl Default for AgentPolicy {
     }
 }
 impl AgentPolicy {
-    pub(crate) fn interval(self, base: f32, critical: bool) -> f32 {
+    pub fn interval(self, base: f32, critical: bool) -> f32 {
         if critical {
             0.
         } else if self.max_pose_hz.is_finite() && self.max_pose_hz > 0. {
@@ -113,7 +113,7 @@ pub struct AgentRoster(pub Vec<EntityId>);
 
 /// Slot in the dense handle list, valid after lifecycle reconciliation.
 pub struct AgentActivity {
-    pub(crate) slot: usize,
+    pub slot: usize,
     pub systems: SystemActivity,
     pub resumed: bool,
     pub pose_resumed: bool,
@@ -203,7 +203,7 @@ impl NpcAgent {
         true
     }
 }
-pub(crate) fn bind_agent(world: &mut World, npc: NpcAgent) -> bool {
+pub fn bind_agent(world: &mut World, npc: NpcAgent) -> bool {
     let id = npc.entity;
     if world.resource::<AgentRoster>().is_none() {
         world.insert_resource(AgentRoster::default());
@@ -285,7 +285,7 @@ impl engine_world::InverseLinkList for JointChildren {
 /// Register runtime ECS component metadata, storage policies, and cascading relationships
 /// (`AgentPart` <-> `AgentParts` + auto-`ChildOf`, `BoneCollider` <-> `BoneColliders`,
 /// and `JointLink` <-> `JointChildren`) on `World`.
-pub(crate) fn register_runtime_ecs_metadata(world: &mut World) {
+pub fn register_runtime_ecs_metadata(world: &mut World) {
     if world.resource::<AgentRoster>().is_none() {
         world.insert_resource(AgentRoster::default());
     }
@@ -332,7 +332,7 @@ pub(crate) fn register_runtime_ecs_metadata(world: &mut World) {
 }
 mod agents;
 pub use agents::AgentCounts;
-pub(crate) use agents::AgentSets;
+pub use agents::AgentSets;
 
 #[cfg(test)]
 mod tests;

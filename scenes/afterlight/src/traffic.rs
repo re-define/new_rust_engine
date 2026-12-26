@@ -21,7 +21,7 @@ use engine_assets::{
     NaniteAssemblyPart,
 };
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags as T};
-use engine_runtime::scene::SceneBuilder;
+use engine_sim::scene::SceneBuilder;
 use engine_world::{DrawDistance, EntitySpawnDesc, LightComponent, LightKind};
 use glam::{DVec3, Mat4, Quat, Vec2, Vec3};
 use std::{
@@ -1468,9 +1468,9 @@ pub(super) fn install(
     let mut fleet = agents;
     let mut scratch = TrafficSimScratch::with_capacity(vehicle_count);
 
-    use engine_runtime::{GraphProduct, GraphSystem, wprod, wsys};
+    use engine_sim::{GraphProduct, GraphSystem, wprod, wsys};
     builder.world_graph().add(
-        engine_runtime::SystemSpec::new("AfterlightTraffic")
+        engine_sim::SystemSpec::new("AfterlightTraffic")
             .after(&[wsys::StreamingCommit::NAME])
             .before(&[wsys::PreSimulation::NAME])
             .reads(&[wprod::FrameTime::NAME])

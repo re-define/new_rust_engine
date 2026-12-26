@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 5 — 场景包与宿主应用层（Stylized 3-Season Transition, Unified-Normal Foliage, RVT & Nanite Tessellation Showcase Scene Crate）
 - **Crate 路径**：`scenes/meadow`
-- **工作区依赖**：`engine-core`、`engine-assets`、`engine-procgen`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-vfx`、`engine-render-api`、`engine-runtime`（**零 `engine-render-core` 直接依赖**）。
+- **工作区依赖**：`engine-core`、`engine-assets`、`engine-procgen`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-vfx`、`engine-render-api`、`engine-sim`（**CI 传递闭包强制断言零 `engine-runtime`、`engine-render-core`、`engine-rhi-vulkan`、`ash` 及任何 `render-*` 着色器依赖**）。
 
 ---
 
@@ -52,6 +52,8 @@ $$\mathbf{n}_i = \operatorname{normalize}\!\left(\frac{\mathbf{p}_i - \mathbf{c}
 
 ## 4. 相关文档
 
+- 纯 CPU 场景包构建契约：[engine-sim.md](engine-sim.md)
+- 零 Vulkan 渲染配置与 RVT API：[engine-render-api.md](engine-render-api.md)
 - GPU Nanite 曲面细分管线（`ClusterTessRast` / `TessPatchSplit`）：[render-geometry.md](render-geometry.md)
 - RVT 俯视烘焙与 `GpuRvtStamp` 终态合成：[render-material.md](render-material.md)
 - 风格化积云天穹与高饱和半影后处理：[render-effects.md](render-effects.md)、[render-post.md](render-post.md)

@@ -1,4 +1,6 @@
 use super::*;
+use engine_core::time::{EngineClock, FrameInput};
+use glam::DVec3;
 
 #[test]
 fn ready_jobs_move_to_the_first_legal_wave_without_crossing_a_fence() -> Result<()> {

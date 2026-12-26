@@ -10,7 +10,7 @@ pub use traffic::VehicleTrafficState;
 
 use anyhow::{Context, Result, ensure};
 use engine_core::EntityTags as T;
-use engine_runtime::scene::{SceneBuilder, SceneClock, SceneRegistry};
+use engine_sim::scene::{SceneBuilder, SceneClock, SceneRegistry};
 use engine_world::{ChunkBlueprint, EntitySpawnDesc, LightComponent, LightKind};
 use glam::{DVec3, IVec3, Quat, Vec3};
 use serde::Deserialize;
@@ -250,9 +250,9 @@ fn run_transit(
         )?;
         fleet.push((line.clone(), cars));
     }
-    use engine_runtime::{GraphProduct, GraphSystem, wprod, wsys};
+    use engine_sim::{GraphProduct, GraphSystem, wprod, wsys};
     builder.world_graph().add(
-        engine_runtime::SystemSpec::new("AfterlightTransit")
+        engine_sim::SystemSpec::new("AfterlightTransit")
             .after(&[wsys::StreamingCommit::NAME])
             .before(&[wsys::PreSimulation::NAME])
             .reads(&[wprod::FrameTime::NAME])

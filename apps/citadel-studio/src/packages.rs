@@ -65,9 +65,9 @@ pub fn resolve_scene(root: &Path, arg: &str) -> PathBuf {
 
 #[derive(Clone, Copy, Default)]
 pub struct EffectOverrides {
-    pub clouds: Option<engine_render_core::CloudMode>,
-    pub particles: Option<engine_render_core::ParticleMode>,
-    pub pcg: Option<engine_render_core::PcgMode>,
+    pub clouds: Option<engine_render_api::CloudMode>,
+    pub particles: Option<engine_render_api::ParticleMode>,
+    pub pcg: Option<engine_render_api::PcgMode>,
 }
 
 /// Lightweight UI launch options decoupled from `engine-ui` so headless builds
@@ -92,10 +92,10 @@ pub struct StudioRun {
     pub size: [u32; 2],
     pub npcs: usize,
     pub hour: Option<f32>,
-    pub render: engine_render_core::RenderOptions,
+    pub render: engine_render_api::RenderOptions,
     pub debug_view: engine_runtime::telemetry::DebugViewId,
     pub overrides: EffectOverrides,
-    pub rdg: engine_render_core::RdgDebugConfig,
+    pub rdg: engine_render_api::RdgDebugConfig,
     #[cfg(feature = "ui")]
     pub ui: UiLaunchConfig,
     pub trace: engine_runtime::Trace,
@@ -120,9 +120,10 @@ pub fn load_offscreen(
     assets: &Path,
     run: &StudioRun,
 ) -> Result<(EngineRuntime, SceneClock)> {
-    let (mut engine, clock) = scene.load(config(assets, run), assets, run.npcs, |cfg| {
-        EngineRuntime::new(cfg, None)
-    })?;
+    let (mut engine, clock) =
+        engine_runtime::load_scene(scene, config(assets, run), assets, run.npcs, |cfg| {
+            EngineRuntime::new(cfg, None)
+        })?;
     run.set_clock(&mut engine);
     Ok((engine, clock))
 }

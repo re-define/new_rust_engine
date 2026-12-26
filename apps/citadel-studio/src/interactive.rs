@@ -47,8 +47,11 @@ pub(super) fn run_interactive_studio(
                     return;
                 }
             };
-            let (mut engine, mut clock) = match scene.load(
-                packages::config(&assets_root, &run), &assets_root, npcs,
+            let (mut engine, mut clock) = match engine_runtime::load_scene(
+                &scene,
+                packages::config(&assets_root, &run),
+                &assets_root,
+                npcs,
                 |cfg| EngineRuntime::new_with_prepared_surface(cfg, surface),
             ) {
                 Ok(result) => result,

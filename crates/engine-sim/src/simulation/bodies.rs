@@ -59,7 +59,7 @@ impl Motion<'_> {
 }
 
 #[derive(Default)]
-pub(crate) struct BodyBindings {
+pub struct BodyBindings {
     /// Non-agent, non-bone physics entities tracked independently by the physics module
     /// across both streamed `Activated` cells and persistent/runtime spawns.
     tracked: Vec<EntityId>,

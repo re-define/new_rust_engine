@@ -1,10 +1,9 @@
 mod animation;
 pub use animation::PosePublicationStats;
 mod frame;
-mod graph;
 mod inspection;
 mod movement;
-pub use movement::AgentGraphStep;
+pub use engine_sim::AgentGraphStep;
 mod physics;
 #[cfg(test)]
 mod tests;
@@ -21,10 +20,11 @@ pub use types::{
 use crate::render_thread::{RenderThread, RenderThreadMetrics};
 use crate::simulation::{self, AgentActivity, BodyBindings};
 use crate::telemetry::{ChunkSummaryItem, EngineBridgeEnd};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use engine_assets::{
     AssetRegistry, FOLIAGE_BONE_COUNT, SkeletonAsset, evaluate_foliage_wind_palettes,
 };
+use engine_core::system_graph::GraphSnapshot;
 use engine_core::time::{EngineClock, FrameInput, FrameTime, TimeMode};
 use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
 use engine_jobs::{CoreAffinityPolicy, PoolConfig, WorkerPool};
@@ -39,17 +39,18 @@ use engine_render_core::{
     snapshot::{ExtractionCache, SkinSlices, SnapshotInput, foliage_wind_variant},
 };
 use engine_rhi_vulkan::{SwapchainConfig, VulkanDevice, VulkanSwapchain};
+pub use engine_sim::graph::{BuiltinStep, WorldSystemGraph, wprod, wsys};
+pub use engine_sim::{PhysicsFeedback, QueryStamp, SceneQueries};
 use engine_uaf::{
     MotionBank, PhysicsAnimFeedback, PoseJob, SkeletonBankBinding, TraitStack, UafEvalContext,
     UafInstance, WarpTarget, evaluate_pose_jobs,
 };
-use engine_world::{Phase, Schedule, StreamingConfig, SystemContext, World};
+use engine_world::{Schedule, StreamingConfig, SystemContext, World};
 use frame::Frame;
 use glam::{DVec3, Mat4, Quat, Vec3};
-pub use graph::{WorldSystemGraph, wprod, wsys};
-pub use physics::{PhysicsFeedback, QueryStamp, SceneQueries};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -121,6 +122,75 @@ impl EngineRuntime {
     /// Register an extensible `WorldExtractor` executed during `extract_render_snapshot`.
     pub fn add_extractor(&mut self, extractor: impl crate::WorldExtractor) {
         self.extractors.push(Box::new(extractor));
+    }
+
+    pub fn validate_systems(&self) -> Result<()> {
+        self.systems.validate()?;
+        self.world_graph.validate()
+    }
+
+    pub fn world_system_graph(&self) -> Result<GraphSnapshot> {
+        self.world_graph.describe(&self.systems)
+    }
+
+    fn run_world(&mut self, frame: &mut Frame<'_>) -> Result<()> {
+        let batches = self.world_graph.batches()?.clone();
+        let trace = self.workers.trace.clone();
+        let tr = trace.frame(frame.ctx.time.frame_id);
+        let mut start = Instant::now();
+        for batch in batches.iter() {
+            let ctx = frame.ctx;
+            if batch.len() > 1 {
+                self.world_graph
+                    .run_shared(batch, &mut self.world, ctx, &self.workers)?;
+                let now = Instant::now();
+                frame.timings.scene_systems += (now - start).as_secs_f32() * 1000.;
+                start = now;
+                continue;
+            }
+            let i = batch[0];
+            let name = self.world_graph.node_name(i);
+            let _scope = tr.span("World", name);
+            let result = if let Some(step) = self.world_graph.node_builtin(i) {
+                match step {
+                    BuiltinStep::PhysicsReceive => self.receive_physics(frame),
+                    BuiltinStep::PhysicsFeedback => self.publish_feedback(frame),
+                    BuiltinStep::PhysicsWriteback => self.writeback_physics(frame),
+                    BuiltinStep::WorldStreaming => self.stream_world(frame),
+                    BuiltinStep::AgentActivity => self.refresh_agents(frame),
+                    BuiltinStep::PhysicsBindings => self.bind_bodies(frame),
+                    BuiltinStep::SceneQuery => self.sync_queries(frame),
+                    BuiltinStep::NpcMover => self.move_agents(frame),
+                    BuiltinStep::CharacterQueries | BuiltinStep::BoneQueries => {
+                        self.sync_query_edits(frame)
+                    }
+                    BuiltinStep::EvaluateAnimation => self.evaluate_animation(frame),
+                    BuiltinStep::PhysicalPose => self.publish_poses(frame),
+                    BuiltinStep::PhysicsSimulation => self.submit_physics(frame),
+                    BuiltinStep::AnimationPostPhysics => {
+                        self.finalize_post_physics_animation(frame)
+                    }
+                    BuiltinStep::BoneSockets => self.attach_sockets(frame),
+                    BuiltinStep::Migration => self.migrate(frame),
+                    BuiltinStep::ExtractSnapshot => self.extract_render_snapshot(frame),
+                }
+            } else {
+                self.world_graph.run_non_builtin_node(
+                    i,
+                    &mut self.world,
+                    &mut self.systems,
+                    &self.workers,
+                    ctx,
+                )
+            };
+            result.with_context(|| format!("World system {name}"))?;
+            let now = Instant::now();
+            let elapsed = (now - start).as_secs_f32() * 1000.;
+            start = now;
+            self.world_graph
+                .record_node_elapsed(i, elapsed, &mut frame.timings);
+        }
+        Ok(())
     }
 
     /// Create the device and presentation swapchain on the thread that owns `window_handle`/`display_handle`.
@@ -561,4 +631,74 @@ impl EngineRuntime {
         self.world.advance_message_epoch();
         Ok(outcome)
     }
+}
+
+impl engine_sim::SceneHost for EngineRuntime {
+    fn world(&mut self) -> &mut World {
+        &mut self.world
+    }
+    fn assets(&self) -> Arc<AssetRegistry> {
+        Arc::clone(&self.assets)
+    }
+    fn render_config(&mut self) -> &mut RenderConfig {
+        &mut self.render_config
+    }
+    fn register_physics_body(&mut self, body: PhysicsBodySpawn) {
+        self.register_physics_body(body);
+    }
+    fn install_higen(&mut self, runtime: crate::HiGenRuntime) {
+        self.install_higen(runtime);
+    }
+    fn world_graph(&mut self) -> &mut WorldSystemGraph {
+        &mut self.world_graph
+    }
+    fn systems(&mut self) -> &mut Schedule {
+        &mut self.systems
+    }
+    fn add_agent(&mut self, npc: NpcAgent) {
+        self.add_agent(npc);
+    }
+    fn set_simulation_activation(
+        &mut self,
+        activation: crate::SimulationActivationConfig,
+    ) -> Result<()> {
+        self.set_simulation(activation)
+    }
+    fn set_locomotion_for_skeleton(
+        &mut self,
+        skeleton: AssetHandle<SkeletonAsset>,
+        bank: Arc<MotionBank>,
+        stack: TraitStack,
+    ) {
+        self.locomotion_sets.insert(skeleton.id, (bank, stack));
+    }
+    fn add_extractor(&mut self, extractor: Box<dyn crate::WorldExtractor>) {
+        self.extractors.push(extractor);
+    }
+}
+
+/// Load a [`engine_sim::ScenePackage`] into a fresh GPU-backed [`EngineRuntime`].
+/// A failed build cleanly drops the incomplete runtime.
+pub fn load_scene<S>(
+    package: &crate::scene::ScenePackage<S>,
+    mut config: EngineConfig,
+    assets: &Path,
+    npcs: usize,
+    create: impl FnOnce(EngineConfig) -> Result<EngineRuntime>,
+) -> Result<(EngineRuntime, S)> {
+    config.streaming = package.streaming_config();
+    config.simulation = package.simulation_config();
+    let trace = config.trace.clone();
+    let startup = trace.startup();
+    let _total = startup.span("Startup", "LoadScene");
+    let mut runtime = {
+        let _scope = startup.span("Startup", "CreateRuntime");
+        create(config)?
+    };
+    let io = runtime.io.clone();
+    let state = package.load_into(&mut runtime, &io, assets, npcs, Some(&trace))?;
+    runtime
+        .validate_systems()
+        .with_context(|| format!("compiling scene {}", package.label()))?;
+    Ok((runtime, state))
 }

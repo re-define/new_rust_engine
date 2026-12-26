@@ -1,7 +1,7 @@
 //! Blue hour into night. The moon and sun share one VSM directional caster.
 use anyhow::Result;
 use engine_core::EntityTags as T;
-use engine_runtime::{
+use engine_sim::{
     SystemSpec,
     scene::{CelestialFrame, SceneBuilder, SceneClock},
 };
@@ -36,9 +36,9 @@ pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
     // Activate Port Meridian's authored clouds, evening fireflies, and GPU PCG scatter
     // as scene defaults (explicit CLI flags override these after scene load).
     let opts = &mut builder.render_config().options;
-    opts.clouds = engine_runtime::CloudMode::Scene;
-    opts.particles = engine_runtime::ParticleMode::Fireflies;
-    opts.pcg = engine_runtime::PcgMode::Scatter;
+    opts.clouds = engine_sim::CloudMode::Scene;
+    opts.particles = engine_sim::ParticleMode::Fireflies;
+    opts.pcg = engine_sim::PcgMode::Scatter;
     let sun = builder.world().spawn(EntitySpawnDesc {
         name: "Celestial key".into(),
         tags: T::PERSISTENT | T::LIGHT | T::LIGHT_INFINITE,
@@ -47,7 +47,7 @@ pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
         ),
         ..Default::default()
     })?;
-    use engine_runtime::{GraphProduct, GraphSystem, wprod, wsys};
+    use engine_sim::{GraphProduct, GraphSystem, wprod, wsys};
     builder.world_graph().add(
         SystemSpec::new("AfterlightSky")
             .after(&[wsys::StreamingCommit::NAME])

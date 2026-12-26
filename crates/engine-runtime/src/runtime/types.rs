@@ -43,73 +43,10 @@ impl Default for EngineConfig {
     }
 }
 
-/// Scene construction bundle. The runtime stores each component in the World.
-pub struct NpcAgent {
-    pub entity: EntityId,
-    pub mover: MoverComponent,
-    pub uaf: UafInstance,
-    pub mesh_root_rot: Quat,
-    pub behavior: Box<dyn AgentBehavior>,
-    pub warp_targets: Vec<WarpTarget>,
-}
-
-/// Scene intent and visual attachment configuration. Mover and UAF state
-/// live in their own typed World columns and have independent change ticks.
-pub struct AgentController {
-    pub behavior: Box<dyn AgentBehavior>,
-    pub mesh_root_rot: Quat,
-    pub warp_targets: Vec<WarpTarget>,
-}
-
-pub struct AgentView<'a> {
-    pub entity: EntityId,
-    pub mover: &'a MoverComponent,
-    pub uaf: &'a UafInstance,
-}
-
-/// Atomic opt-in rollback checkpoint uniting a character's `MoverComponent` (including
-/// `SimBlackboard`, `TrajectoryHistory`, `MovementModifier`s, `LayeredMove`s, and pending effects)
-/// with its `UafInstance` (graph node state, pose history, and dual fixed-step endpoints).
-/// Validates compatibility before mutating either component so rollback is strictly all-or-nothing.
-#[derive(Clone)]
-pub struct MoverUafCheckpoint {
-    mover: engine_mover::MoverCheckpoint,
-    animation: UafInstance,
-    step_id: Option<u64>,
-}
-
-impl AgentView<'_> {
-    pub fn checkpoint(&self) -> MoverUafCheckpoint {
-        MoverUafCheckpoint {
-            step_id: self.mover.last_step_id(),
-            mover: self.mover.checkpoint(),
-            animation: self.uaf.clone(),
-        }
-    }
-}
-impl MoverUafCheckpoint {
-    #[inline]
-    pub fn step_id(&self) -> Option<u64> {
-        self.step_id
-    }
-
-    #[inline]
-    pub fn can_restore(&self, mover: &MoverComponent, animation: &UafInstance) -> bool {
-        mover.entity == animation.entity
-            && mover.entity == self.animation.entity
-            && animation.can_restore(&self.animation)
-    }
-
-    pub fn restore(&self, mover: &mut MoverComponent, animation: &mut UafInstance) -> bool {
-        if !self.can_restore(mover, animation) {
-            return false;
-        }
-        let restored = mover.restore(&self.mover);
-        debug_assert!(restored);
-        animation.clone_from(&self.animation);
-        true
-    }
-}
+pub use engine_sim::agent::{
+    AgentBehavior, AgentController, AgentMotion, AgentUpdate, AgentView, AnimationEvents,
+    FrameTimings, MoverUafCheckpoint, NpcAgent,
+};
 
 pub(super) struct RigBinding {
     pub(super) skeleton: Arc<SkeletonAsset>,
@@ -133,13 +70,7 @@ pub(super) struct ActorInput {
     pub(super) reset: bool,
 }
 
-/// Stable per-frame output, grouped by entity then ordered by sub-frame crossing time.
-#[derive(Default)]
-pub struct AnimationEvents {
-    pub frame_id: u64,
-    pub entries: Vec<(EntityId, engine_uaf::AnimationNotify)>,
-}
-
+/// Stable per-frame output re-exported from `engine-sim`.
 #[derive(Default)]
 pub(super) struct AnimationScratch {
     pub(super) fixed_evaluations: usize,
@@ -178,40 +109,6 @@ pub(super) fn pose_interval(projected_height: f32, critical: bool, prev_interval
     } else {
         1.0 / 15.0
     }
-}
-
-/// The application supplies intent, clip choices and any custom movement.
-pub trait AgentBehavior: Send + Sync {
-    /// Opt in only if update has no cross-actor side effects or ordering dependencies.
-    fn parallel_safe(&self) -> bool {
-        false
-    }
-    /// Low-rate planning for actors outside simulation. This callback has no
-    /// mutable access to the Mover or to physics.
-    fn background(&mut self, _feet: DVec3, _elapsed_s: f32, _dt: f32) {}
-    /// Optional input hook for fixed-step graphs. Only the actor's own row
-    /// is writable. Side effects outside the graph must be replay-safe.
-    fn animation_step(&mut self, _step: AgentGraphStep<'_>) {}
-    fn update(&mut self, agent: AgentUpdate<'_>) -> AgentMotion;
-}
-
-pub struct AgentUpdate<'a> {
-    pub mover: &'a MoverComponent,
-    pub motion_graph: Option<&'a engine_uaf::EvaluationGraph>,
-    pub query: Option<&'a dyn engine_physics::PhysicsSceneQuery>,
-    pub time: FrameTime,
-    pub impact: f32,
-    pub player: Option<crate::PlayerInput>,
-}
-
-/// Scene decisions contain intent only. The fixed-step Mover resolves the motion.
-#[derive(Default)]
-pub struct AgentMotion {
-    pub input: engine_mover::MoverInputCmd,
-    pub speeds: Option<(f32, f32)>,
-    pub clip: Option<(&'static str, f32)>,
-    pub dash: Option<engine_mover::DashMove>,
-    pub teleport: Option<DVec3>,
 }
 
 pub(super) struct ControllerJob<'a> {
@@ -289,22 +186,6 @@ impl NpcMoverSystem {
             run_refs(&mut serial_jobs);
         }
     }
-}
-
-/// CPU stages in milliseconds. The physics solve runs on a separate thread
-/// and belongs to the previous submission. It overlaps game and render work.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct FrameTimings {
-    pub physics_receive: f32,
-    pub physics_solve: f32,
-    pub physics_query_sync: f32,
-    pub streaming: f32,
-    /// Wall time of named scene waves including the ordered command commits.
-    pub scene_systems: f32,
-    pub movement: f32,
-    pub animation: f32,
-    pub migration: f32,
-    pub extraction: f32,
 }
 
 pub struct FrameOutcome {

@@ -107,7 +107,7 @@ impl Default for WorldSystemGraph {
         add(
             S::new(wsys::PhysicsReceive::NAME).writes(&[wprod::PhysicsOutput::NAME]),
             Receive,
-            Engine(EngineRuntime::receive_physics),
+            Engine(BuiltinStep::PhysicsReceive),
         );
         add(
             S::new(wsys::PhysicsFeedback::NAME)
@@ -115,7 +115,7 @@ impl Default for WorldSystemGraph {
                 .reads(&[wprod::PhysicsOutput::NAME])
                 .writes(&[wprod::Queries::NAME, wprod::Impacts::NAME]),
             Other,
-            Engine(EngineRuntime::publish_feedback),
+            Engine(BuiltinStep::PhysicsFeedback),
         );
         add(
             S::new(wsys::PhysicsWriteback::NAME)
@@ -127,7 +127,7 @@ impl Default for WorldSystemGraph {
                     wprod::PhysicsInput::NAME,
                 ]),
             Other,
-            Engine(EngineRuntime::writeback_physics),
+            Engine(BuiltinStep::PhysicsWriteback),
         );
         add(
             S::new(wsys::PostPhysics::NAME)
@@ -146,7 +146,7 @@ impl Default for WorldSystemGraph {
                 .reads(&[wprod::Transforms::NAME])
                 .writes(&[wprod::Residency::NAME]),
             Streaming,
-            Engine(EngineRuntime::stream_world),
+            Engine(BuiltinStep::WorldStreaming),
         );
         add(
             S::new(wsys::StreamingCommit::NAME).after(&[wsys::WorldStreaming::NAME]),
@@ -163,7 +163,7 @@ impl Default for WorldSystemGraph {
                 ])
                 .writes(&[wprod::ActiveAgents::NAME]),
             Streaming,
-            Engine(EngineRuntime::refresh_agents),
+            Engine(BuiltinStep::AgentActivity),
         );
         add(
             S::new(wsys::PreSimulation::NAME).after(&[wsys::AgentActivity::NAME]),
@@ -181,7 +181,7 @@ impl Default for WorldSystemGraph {
                 .reads(&[wprod::ActiveAgents::NAME, wprod::PhysicsOutput::NAME])
                 .writes(&[wprod::PhysicsInput::NAME, wprod::BodyBindings::NAME]),
             Streaming,
-            Engine(EngineRuntime::bind_bodies),
+            Engine(BuiltinStep::PhysicsBindings),
         );
         add(
             S::new(wsys::SceneQuery::NAME)
@@ -189,7 +189,7 @@ impl Default for WorldSystemGraph {
                 .reads(&[wprod::PhysicsInput::NAME])
                 .writes(&[wprod::Queries::NAME]),
             Query,
-            Engine(EngineRuntime::sync_queries),
+            Engine(BuiltinStep::SceneQuery),
         );
         add(
             S::new(wsys::PreMovement::NAME)
@@ -218,7 +218,7 @@ impl Default for WorldSystemGraph {
                     wprod::Motion::NAME,
                 ]),
             Movement,
-            Engine(EngineRuntime::move_agents),
+            Engine(BuiltinStep::NpcMover),
         );
         add(
             S::new(wsys::CharacterQueries::NAME)
@@ -226,7 +226,7 @@ impl Default for WorldSystemGraph {
                 .reads(&[wprod::PhysicsInput::NAME])
                 .writes(&[wprod::Queries::NAME]),
             Query,
-            Engine(EngineRuntime::sync_query_edits),
+            Engine(BuiltinStep::CharacterQueries),
         );
         add(
             S::new(wsys::Animation::NAME).after(&[wsys::CharacterQueries::NAME]),
@@ -253,7 +253,7 @@ impl Default for WorldSystemGraph {
                     wprod::AnimationEvents::NAME,
                 ]),
             Animation,
-            Engine(EngineRuntime::evaluate_animation),
+            Engine(BuiltinStep::EvaluateAnimation),
         );
         add(
             S::new(wsys::PhysicalPose::NAME)
@@ -266,7 +266,7 @@ impl Default for WorldSystemGraph {
                     wprod::UafInstance::NAME,
                 ]),
             Animation,
-            Engine(EngineRuntime::publish_poses),
+            Engine(BuiltinStep::PhysicalPose),
         );
         // After sealing the inputs, the solver may overlap sockets, migration and extraction.
         add(
@@ -275,7 +275,7 @@ impl Default for WorldSystemGraph {
                 .reads(&[wprod::PhysicsInput::NAME])
                 .writes(&[wprod::Queries::NAME]),
             Query,
-            Engine(EngineRuntime::sync_query_edits),
+            Engine(BuiltinStep::CharacterQueries),
         );
         add(
             S::new(wsys::PhysicsSimulation::NAME)
@@ -291,7 +291,7 @@ impl Default for WorldSystemGraph {
                     wprod::Display::NAME,
                 ]),
             Other,
-            Engine(EngineRuntime::submit_physics),
+            Engine(BuiltinStep::PhysicsSimulation),
         );
         add(
             S::new(wsys::AnimationPostPhysics::NAME)
@@ -299,14 +299,14 @@ impl Default for WorldSystemGraph {
                 .reads(&[wprod::Poses::NAME, wprod::PhysicsOutput::NAME])
                 .writes(&[wprod::SkinPalette::NAME, wprod::UafInstance::NAME]),
             Animation,
-            Engine(EngineRuntime::finalize_post_physics_animation),
+            Engine(BuiltinStep::AnimationPostPhysics),
         );
         add(
             S::new(wsys::BoneSockets::NAME)
                 .reads(&[wprod::SkinPalette::NAME])
                 .writes(&[wprod::Transforms::NAME, wprod::Display::NAME]),
             Animation,
-            Engine(EngineRuntime::attach_sockets),
+            Engine(BuiltinStep::BoneSockets),
         );
         add(
             S::new(wsys::LateTransform::NAME).after(&[wsys::BoneSockets::NAME]),
@@ -319,7 +319,7 @@ impl Default for WorldSystemGraph {
                 .reads(&[wprod::Transforms::NAME])
                 .writes(&[wprod::SpatialIndex::NAME]),
             Migration,
-            Engine(EngineRuntime::migrate),
+            Engine(BuiltinStep::Migration),
         );
         add(
             S::new(wsys::RenderExtraction::NAME)
@@ -337,7 +337,7 @@ impl Default for WorldSystemGraph {
                 ])
                 .writes(&[wprod::RenderSnapshot::NAME]),
             Extraction,
-            Engine(EngineRuntime::extract_render_snapshot),
+            Engine(BuiltinStep::ExtractSnapshot),
         );
         add(
             S::new(wsys::EndFrame::NAME).after(&[wsys::ExtractSnapshot::NAME]),

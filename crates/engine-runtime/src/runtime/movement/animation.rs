@@ -6,16 +6,7 @@ mod tests;
 use engine_mover::{GraphMove, GraphStep, ModeId, MoverSyncState, ResolvedStep, StepGraph};
 use engine_uaf::{GraphDrive, StepRig};
 
-/// Scene input hook. Called once for each admitted tick, before graph Update.
-/// Use the graph's handles to drive parameters, events or dynamic layers.
-pub struct AgentGraphStep<'a> {
-    pub id: u64,
-    pub dt: f32,
-    pub state: &'a MoverSyncState,
-    pub command: &'a engine_mover::MoverInputCmd,
-    pub bank: &'a MotionBank,
-    pub actor: &'a mut UafInstance,
-}
+pub use engine_sim::AgentGraphStep;
 
 pub(crate) struct FixedJob<'a> {
     pub actor: &'a mut UafInstance,

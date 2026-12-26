@@ -1,7 +1,6 @@
 use super::*;
 use engine_physics::PhysicsSceneQuery;
 mod animation;
-pub use animation::AgentGraphStep;
 pub(super) use animation::{Driver, FixedJob};
 
 impl<'a> ControllerJob<'a> {

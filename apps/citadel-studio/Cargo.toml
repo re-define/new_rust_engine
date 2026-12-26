@@ -5,33 +5,33 @@ edition.workspace = true
 
 [features]
 default = ["ui"]
-ui = ["dep:engine-ui"]
+ui = ["dep:engine-ui", "dep:crossbeam-channel"]
 dlss = ["render-ngx/sdk"]
 
 [dependencies]
-render-ngx.workspace = true
 anyhow.workspace = true
-crossbeam-channel.workspace = true
-engine-assets.workspace = true
+crossbeam-channel = { workspace = true, optional = true }
 engine-baker.workspace = true
-engine-core.workspace = true
 engine-harness.workspace = true
-engine-render-core.workspace = true
+engine-render-api.workspace = true
 engine-runtime.workspace = true
-engine-uaf.workspace = true
 engine-ui = { workspace = true, optional = true }
 engine-world.workspace = true
 glam.workspace = true
-image.workspace = true
+render-ngx.workspace = true
 scene-afterlight = { path = "../../scenes/afterlight" }
 scene-meadow = { path = "../../scenes/meadow" }
 serde_json.workspace = true
 
 [dev-dependencies]
+engine-assets.workspace = true
+engine-core.workspace = true
+engine-mover.workspace = true
+engine-render-core.workspace = true
 engine-rhi-vulkan.workspace = true
+engine-uaf.workspace = true
 raw-window-handle.workspace = true
 tempfile.workspace = true
-engine-mover.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys.workspace = true

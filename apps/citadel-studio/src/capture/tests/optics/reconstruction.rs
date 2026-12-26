@@ -39,7 +39,7 @@ fn view_with(
     };
     let mut cfg = packages::config(&assets, &run);
     cfg.reconstruction_factory = Some(factory);
-    let (mut engine, mut clock) = scene.load(cfg, &assets, 0, create)?;
+    let (mut engine, mut clock) = engine_runtime::load_scene(&scene, cfg, &assets, 0, create)?;
     run.set_clock(&mut engine);
     engine.synchronous_streaming = true;
     engine.render_config.capture_graph = true;

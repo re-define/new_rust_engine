@@ -22,7 +22,7 @@ use engine_procgen::{BiomeEvaluationOptions, BiomeLayerRule, HiGenConfig, HiGenT
 use engine_render_api::{
     GpuAtmosphereParams, GpuStylizedParams, RvtConfig, RvtMaterialType, RvtVolumeDesc, RvtWorld,
 };
-use engine_runtime::{
+use engine_sim::{
     AgentPart, HiGenAssetSpec, HiGenRuntime, HiGenSurface, NpcAgent,
     scene::{CelestialFrame, SceneBuilder, SceneClock, SceneRegistry},
 };
@@ -315,9 +315,9 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         cloud_lit_params: [4.20, 4.10, 3.85, 1.24],
         cloud_shadow_drift: [0.72, 1.18, 2.15, 0.0],
     };
-    builder.render_config().options.particles = engine_runtime::ParticleMode::Off;
-    builder.render_config().options.pcg = engine_runtime::PcgMode::Off;
-    builder.render_config().options.clouds = engine_runtime::CloudMode::Clear;
+    builder.render_config().options.particles = engine_sim::ParticleMode::Off;
+    builder.render_config().options.pcg = engine_sim::PcgMode::Off;
+    builder.render_config().options.clouds = engine_sim::CloudMode::Clear;
 
     // 2. Dramatic 3/4 upper-left raking directional sunlight casting crisp rich cool shadows!
     let sun_dir = Vec3::new(-0.78, 0.46, 0.42).normalize();

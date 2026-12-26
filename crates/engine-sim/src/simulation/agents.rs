@@ -24,7 +24,7 @@ pub struct AgentCounts {
 }
 
 #[derive(Default)]
-pub(crate) struct AgentSets {
+pub struct AgentSets {
     world_id: u64,
     tick: u64,
     size: usize,

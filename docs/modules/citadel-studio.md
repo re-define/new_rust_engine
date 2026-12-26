@@ -2,8 +2,8 @@
 
 - **所属层级**：Layer 5 — 场景包与宿主应用层（Top-Level Executable Application & 10-Mode CLI Toolchain Entry）
 - **Crate 路径**：`apps/citadel-studio`
-- **编译特性**：`default = ["ui"]`、`ui = ["dep:engine-ui"]`（`--no-default-features` 可编译零 `gpui` 纯无头 CLI）、`dlss = ["render-ngx/sdk"]`
-- **工作区依赖**：组装 `engine-core`、`engine-assets`、`engine-world`、`engine-uaf`、`engine-render-core`、`engine-runtime`、`engine-ui`（可选）、`engine-baker`、`engine-harness`、`render-ngx` 以及内置场景包 `scene-afterlight`、`scene-meadow`。
+- **编译特性**：`default = ["ui"]`、`ui = ["dep:engine-ui", "dep:crossbeam-channel"]`（`--no-default-features` 可编译零 `gpui` 纯无头 CLI）、`dlss = ["render-ngx/sdk"]`
+- **工作区依赖**：生产依赖仅组装 `engine-world`、`engine-render-api`、`engine-runtime`、`engine-ui`（可选）、`engine-baker`、`engine-harness`、`render-ngx` 以及内置场景包 `scene-afterlight`、`scene-meadow`（`engine-assets`、`engine-core`、`engine-uaf`、`engine-mover`、`engine-render-core`、`engine-rhi-vulkan` 全部下沉至 `[dev-dependencies]` 供 `capture/tests` 集成测试使用）。
 
 ---
 

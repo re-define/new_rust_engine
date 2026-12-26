@@ -18,6 +18,7 @@ members = [
     "crates/engine-rdg",
     "crates/engine-render-api",
     "crates/engine-render-core",
+    "crates/engine-sim",
     "crates/engine-baker",
     "crates/engine-harness",
     "crates/render-geometry",
@@ -91,6 +92,7 @@ engine-shader-build = { path = "crates/engine-shader-build" }
 engine-rdg = { path = "crates/engine-rdg" }
 engine-render-api = { path = "crates/engine-render-api" }
 engine-render-core = { path = "crates/engine-render-core" }
+engine-sim = { path = "crates/engine-sim" }
 engine-baker = { path = "crates/engine-baker" }
 engine-harness = { path = "crates/engine-harness" }
 render-geometry = { path = "crates/render-geometry" }
