@@ -286,7 +286,6 @@ void cs_simulate(uint3 id : SV_DispatchThreadID) {
     float3 vortexOrigin = em.origin_scale.xyz;
     float3 attractorPos = em.attractor_pos_strength.xyz;
     float  groundY = em.curl_ground.w;
-    float  vortexSign = em.vortex_axis_strength.y < 0.0 ? -1.0 : 1.0;
 
     float3 vel = p.vel_life.xyz;
     float3 acc = em.gravity_drag.xyz;
@@ -304,14 +303,17 @@ void cs_simulate(uint3 id : SV_DispatchThreadID) {
             acc += curlNoise3(np) * em.curl_ground.x;
         }
 
-        float vortexStr = em.vortex_axis_strength.w * vortexSign;
+        float vortexStr = em.vortex_axis_strength.w;
         if (abs(vortexStr) > 1e-4) {
+            float3 axisRaw = em.vortex_axis_strength.xyz;
+            float axisLen = length(axisRaw);
+            float3 axis = axisLen > 1e-4 ? (axisRaw / axisLen) : float3(0.0, 1.0, 0.0);
             float3 toP = isLocal ? pos : (pos - vortexOrigin);
-            float2 horiz = float2(toP.x, toP.z);
-            float r = max(length(horiz), 0.15);
-            float3 tang = float3(-horiz.y / r, 0.0, horiz.x / r);
-            float3 inward = float3(-horiz.x / r, 0.0, -horiz.y / r);
-            acc += tang * vortexStr + inward * em.extra.x;
+            float3 radial = toP - axis * dot(toP, axis);
+            float r = max(length(radial), 0.15);
+            float3 radialDir = radial / r;
+            float3 tang = cross(axis, radialDir);
+            acc += tang * vortexStr - radialDir * em.extra.x;
         }
 
         float attStr = em.attractor_pos_strength.w;
@@ -319,7 +321,8 @@ void cs_simulate(uint3 id : SV_DispatchThreadID) {
             float3 toAtt = attractorPos - pos;
             float dist = length(toAtt);
             float3 dir = toAtt / max(dist, 0.05);
-            acc += dir * (attStr / (0.35 + dist * dist * 0.45));
+            float softRadius = max(em.extra.y, 0.15);
+            acc += dir * (attStr / (softRadius * softRadius + dist * dist * 0.45));
         }
 
         vel += acc * dt;

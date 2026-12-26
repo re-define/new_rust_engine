@@ -393,24 +393,6 @@ impl RenderSystemGraph {
         Ok(g)
     }
 
-    /// Record this render graph targeting an explicit isolated `ViewportId` (e.g. PiP,
-    /// reflection camera, or editor secondary viewport), restoring the previous viewport afterward.
-    pub fn record_viewport(
-        &self,
-        viewport: crate::ViewportId,
-        frame: RenderFrame<'_>,
-    ) -> Result<(RhiFramePacket, RdgCompileReport)> {
-        let prev = frame.gpu_scene.switch_active_viewport(viewport)?;
-        let res = self.record(RenderFrame {
-            gpu_scene: frame.gpu_scene,
-            ..frame
-        });
-        let restore = frame.gpu_scene.switch_active_viewport(prev);
-        let out = res?;
-        restore?;
-        Ok(out)
-    }
-
     /// The caller owns the frame slot fence. This consumes CPU components and
     /// produces a self-contained packet which the RHI thread can execute later.
     pub fn record(&self, frame: RenderFrame<'_>) -> Result<(RhiFramePacket, RdgCompileReport)> {
@@ -595,11 +577,9 @@ impl RenderSystemGraph {
                             deform: crate::ray_scene::DeformPipelines,
                         }
                         let pipes = scene.shared.features.get_or_init::<RayCorePipelines>(|| {
-                            use engine_rhi::RayTracingBackend;
-                            if scene.shared.device.supports_ray_queries() {
-                                let h = scene.shared.pipeline_registry.compile_compute_batch(
-                                    frame.workers,
-                                    &[
+                            let h = scene.shared.pipeline_registry.compile_compute_batch(
+                                frame.workers,
+                                &[
                                         ("ray_scene_patch", crate::shaders::RAY_SCENE_PATCH_COMP),
                                         ("ray_scene_clear", crate::shaders::RAY_SCENE_CLEAR_COMP),
                                         (
@@ -650,33 +630,7 @@ impl RenderSystemGraph {
                                         publish: h[12],
                                     },
                                 })
-                            } else {
-                                let null = engine_rhi::PipelineHandle::null();
-                                Ok(RayCorePipelines {
-                                    update: crate::ray_scene::RayUpdatePipelines {
-                                        patch: null,
-                                        clear: null,
-                                        compact: null,
-                                        ptlas_emit: null,
-                                    },
-                                    clas: crate::geometry_streaming::ClasPipelines {
-                                        clear_pages: null,
-                                        prepare: null,
-                                        prepare_templates: null,
-                                        plan_move: null,
-                                    },
-                                    blas: crate::ray_scene::BlasPipelines {
-                                        select: null,
-                                        plan_move: null,
-                                    },
-                                    deform: crate::ray_scene::DeformPipelines {
-                                        select: null,
-                                        skin: null,
-                                        publish: null,
-                                    },
-                                })
-                            }
-                        })?;
+                            })?;
                         let scene_origin = scene.scene_origin();
                         let cam_bda = scene.slots.frame_bufs[slot].camera_buf.device_address;
                         let root_table_bda = cam_bda
@@ -946,16 +900,21 @@ fn parallel_record_compute_batches(
             let pass_count = run.len() as u32;
             let mut secondary_cmds = Vec::with_capacity(recorded.len());
             let mut bind_calls_saved = 0u32;
-            for (cmd, saved) in recorded {
+            let mut barriers_input = 0u32;
+            let mut barriers_submitted = 0u32;
+            for (cmd, saved, b_in, b_out) in recorded {
                 secondary_cmds.push(cmd);
                 bind_calls_saved += saved;
+                barriers_input += b_in;
+                barriers_submitted += b_out;
             }
             report.parallel_recorded_passes += pass_count as usize;
             report.parallel_secondary_cmds += secondary_cmds.len();
             out.push(CompiledPassSubmit::ParallelSecondary {
                 name: format!("ParallelCompute({pass_count} passes)").into(),
                 barriers: BarrierPlan::default(),
-                pass_count,
+                barriers_input,
+                barriers_submitted,
                 bind_calls_saved,
                 secondary_cmds,
             });

@@ -11,9 +11,6 @@ use std::rc::Rc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewportPlatform {
     Win32Popup,
-    LinuxWayland,
-    LinuxX11,
-    MacOsMetal,
     HeadlessFallback,
 }
 
@@ -21,9 +18,6 @@ impl ViewportPlatform {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Win32Popup => "Win32 Vulkan Child Popup",
-            Self::LinuxWayland => "Linux Wayland Subsurface",
-            Self::LinuxX11 => "Linux X11 Child Window",
-            Self::MacOsMetal => "macOS CAMetalLayer Subview",
             Self::HeadlessFallback => "Headless / Offscreen Fallback",
         }
     }

@@ -51,7 +51,7 @@ crates/engine-procgen/src/
 
 ### 4.2 `HiGenScheduler` 视线加权评分与滞回卸载（`higen.rs`）
 $$\text{score} = \|\boldsymbol{\Delta}_{xz}\|_2 \cdot \Big(1 - w_{\text{dir}}\max\!\big(0,\ \widehat{\boldsymbol{\Delta}_{xz}} \cdot \widehat{\mathbf{f}_{xz}}\big)\Big), \qquad w_{\text{dir}} \in [0.0, 0.9]$$
-按 `score` 升序在 `max_cells_per_frame` 与 `max_budget_ms` 双预算内增量生成；当已驻留 Cell 距相机超过 $\max(r_{\text{cleanup}}, r_{\text{gen}}) + 0.75 s$ 时发出 `HiGenDelta::Cleaned`。
+同一 Tier 下所有 Cell 共享一致的 `tier_seed`（不混入 Cell 坐标），确保 `biome.rs` 3×3 邻域分解在跨 Cell 边界处生成完全相同的候选点与零违例 Poisson 间距；按 `score` 升序在 `max_cells_per_frame` 与 `max_budget_ms` 双预算内增量生成；当已驻留 Cell 距相机超过 $\max(r_{\text{cleanup}}, r_{\text{gen}}) + 0.75 s$ 时发出 `HiGenDelta::Cleaned`。
 
 ---
 

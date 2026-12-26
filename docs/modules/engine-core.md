@@ -10,7 +10,7 @@
 `engine-core` 是全工作区最底层的纯计算与类型契约底座（不依赖任何 OS 线程库、文件系统或图形 API），为上层仿真、资产、并发、RDG 与渲染模块提供七项核心基础设施：
 
 1. **确定性 64 KiB 块内存池（`WorldMemoryArena`）**：支撑空间分块（Chunk）SoA 组件列的 $O(1)$ 借出与批量归还，流式加载/卸载期间零 OS 堆分配、零外部碎片。
-2. **跨子系统代次与哈希句柄（`EntityId`、`AssetId`、`AssetHandle<T>`、`UntypedAssetRef`）**：保证实体跨 Chunk 迁移、卸载与槽位复用后外部引用不悬挂。
+2. **跨子系统代次与哈希句柄（`EntityId`、`AssetId`、`AssetHandle<T>`）**：保证实体跨 Chunk 迁移、卸载与槽位复用后外部引用不悬挂。
 3. **双层实体标签体系**：高频热路径 128 位掩码 `EntityTags`（前 40 位引擎保留 + 后 88 位 `TagRegistry` 动态分配）与无上限层级化点分语义标签 `GameplayTag(u32)`（`GameplayTagRegistry` + `GameplayTagContainer`）。
 4. **60 Hz 双精度防漂移固定步长时钟（`EngineClock` / `FrameTime` / `StepPlan`）**：统一协调世界仿真、物理查询戳 `QueryStamp`、异步物理戳 `PhysicsStamp` 与渲染插值因子 `alpha`。
 5. **声明式系统依赖图编译器（`SystemGraph<T>`）**：供 World ECS 系统、组件批调度与 `RenderSystemGraph` 共用的确定性拓扑排序、读写 Hazard 自动定向、并行波次分层与增量前缀锁定引擎。
@@ -27,7 +27,7 @@
 | :--- | :--- | :--- |
 | [`src/lib.rs`](../../crates/engine-core/src/lib.rs) | `splitmix64`、`ActivationBand` | 顶层导出、SplitMix64 混洗函数与多观察点水平迟滞激活带 |
 | [`src/arena.rs`](../../crates/engine-core/src/arena.rs) | `CHUNK_BLOCK_BYTES (65536)`、`CHUNK_BLOCK_HEADER_BYTES (64)`、`CHUNK_BLOCK_PAYLOAD_BYTES (65472)`、`CHUNK_BLOCK_ALIGN (64)`、`BlockId`、`BlockHeader`、`WorldMemoryArena` | 64B 缓存行对齐块头、位图防双重释放与安全载荷视图的连续预分配 64 KiB 块池 |
-| [`src/handles.rs`](../../crates/engine-core/src/handles.rs) | `EntityId`、`AssetId`、`AssetHandle<T>`、`UntypedAssetRef`、`Transform`、`fnv1a_64`、`fnv1a_64_extend` | 代次句柄、64 位 FNV-1a 确定性哈希、协变强类型资产句柄与 48B Pod `Transform` |
+| [`src/handles.rs`](../../crates/engine-core/src/handles.rs) | `EntityId`、`AssetId`、`AssetHandle<T>`、`Transform`、`fnv1a_64`、`fnv1a_64_extend` | 代次句柄、64 位 FNV-1a 确定性哈希、协变强类型资产句柄与 48B Pod `Transform` |
 | [`src/tags.rs`](../../crates/engine-core/src/tags.rs) | `EntityTags`、`TagRegistry`、`tag_registry()` | 128 位实体位掩码与进程级线程安全自定义位分配器 |
 | [`src/gameplay_tags.rs`](../../crates/engine-core/src/gameplay_tags.rs) | `GameplayTag`、`GameplayTagRegistry`、`GameplayTagContainer` | 开放式点分层级语义标签驻留表与二分有序标签容器 |
 | [`src/motion.rs`](../../crates/engine-core/src/motion.rs) + [`src/motion/program.rs`](../../crates/engine-core/src/motion/program.rs) | `RootMotionDelta`、`TrajectoryPoint`、`TrajectoryAnalysis`、`TrajectoryPrediction`（含过去/未来各 3 采样点与启停/急转/贴墙分析）、`TraversalProbe`、`TraversalPath`、`TraversalMotion`、`Playback`、`MotionStep`、`MotionProposal`、`MotionProgram` | 角色固定步长根运动、过去+未来轨迹预测与四阶段翻越抽象协议 |
@@ -46,7 +46,7 @@
 | `EntityId` | `#[repr(C)]` · **8 B** | `index: u32` (`+0`)、`generation: u32` (`+4`)；`INVALID = { index: u32::MAX, generation: 0 }`；`to_u64() = (generation << 32) \| index` |
 | `AssetHandle<T>` | `#[repr(transparent)]` · **8 B** | 封装 `AssetId(u64)`（`INVALID = 0`）+ `PhantomData<fn() -> T>`，无需 `T: Clone + Copy + Send + Sync` 即可自由复制与跨线程传递 |
 | `Transform` | `#[repr(C)]` · **48 B** | `position: [f32; 3]` + `_pad0: f32` (`0..16`)、`rotation: [f32; 4]` (`16..32`, 归一化 `xyzw` 四元数)、`scale: [f32; 3]` + `_pad1: f32` (`32..48`) |
-| `EntityTags` | `#[repr(transparent)]` · **16 B** | `u128` 位图：位 `0..7` 空间流送（`MOVABLE=0`, `SPATIALLY_LOADED=1`, `PROXY_LAYER=2`, `PERSISTENT=3`）；位 `8..15` 物理（`PHYSICS_CAPABLE=8`, `PHYSICS_ACTIVE=9`, `KINEMATIC=10`, `DYNAMIC_BODY=11`, `STATIC_COLLIDER=12`）；位 `16..23` 动画移动（`HAS_SKELETON=16`, `UAF_ACTIVE=17`, `MOVER_ENABLED=18`）；位 `24..39` 渲染光照（`VISIBLE=24`, `CAST_SHADOW=25`, `TRADITIONAL_MESH=26`, `CLUSTER_LOD=27`, `VOXEL_FOLIAGE=28`, `LIGHT=29`, `LIGHT_INFINITE=30`, `WIND_ANIMATED=35`）；位 `40..128` 共 88 位由 `TagRegistry` 动态分配 |
+| `EntityTags` | `#[repr(transparent)]` · **16 B** | `u128` 位图：位 `0..7` 空间流送（`MOVABLE=0`, `SPATIALLY_LOADED=1`, `PERSISTENT=3`）；位 `8..15` 物理（`PHYSICS_CAPABLE=8`, `PHYSICS_ACTIVE=9`, `KINEMATIC=10`, `DYNAMIC_BODY=11`, `STATIC_COLLIDER=12`）；位 `16..23` 动画移动（`HAS_SKELETON=16`, `UAF_ACTIVE=17`, `MOVER_ENABLED=18`）；位 `24..39` 渲染光照（`VISIBLE=24`, `CAST_SHADOW=25`, `TRADITIONAL_MESH=26`, `CLUSTER_LOD=27`, `VOXEL_FOLIAGE=28`, `LIGHT=29`, `WIND_ANIMATED=35`）；位 `40..128` 共 88 位由 `TagRegistry` 动态分配 |
 | `GameplayTag` | Newtype · **4 B** | `u32` 驻留句柄（`INVALID = u32::MAX`）；内部 `TagEntry` 预存 `ancestors: Vec<GameplayTag>`（`[self, parent, ...]`）实现零字符串切分层级匹配 |
 
 ---

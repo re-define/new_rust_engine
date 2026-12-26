@@ -45,14 +45,3 @@ impl Default for SwapchainConfig {
         }
     }
 }
-
-impl SwapchainConfig {
-    pub fn hdr10() -> Self {
-        Self {
-            preferred_format: Format::A2B10G10R10UnormPack32,
-            preferred_color_space: SurfaceColorSpace::Hdr10St2084,
-            preferred_present_mode: PresentMode::Mailbox,
-            hdr: true,
-        }
-    }
-}

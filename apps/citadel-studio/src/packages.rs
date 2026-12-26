@@ -147,6 +147,24 @@ impl StudioRun {
         if let Some(pcg) = self.overrides.pcg {
             opts.pcg = pcg;
         }
+        engine.studio.environment_controls.cloud_coverage =
+            if engine.render_config.stylized.shadow_tint_sky[3] > 0.5 {
+                engine.render_config.stylized.sky_zenith_cloud[3].clamp(0.0, 1.0)
+            } else {
+                match engine.render_config.options.clouds {
+                    engine_render_api::CloudMode::Clear => 0.0,
+                    engine_render_api::CloudMode::Scene => {
+                        engine.render_config.atmosphere.cloud_layer[2].clamp(0.0, 1.0)
+                    }
+                    engine_render_api::CloudMode::Overcast => 1.0,
+                }
+            };
+        engine.studio.environment_controls.exposure_ev = match engine.render_config.options.exposure
+        {
+            engine_render_api::CameraExposure::Auto
+            | engine_render_api::CameraExposure::Physical { .. } => 0.0,
+            engine_render_api::CameraExposure::Fixed { gain_ev } => gain_ev,
+        };
     }
 }
 

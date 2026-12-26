@@ -13,7 +13,6 @@ use std::{ops::Range, sync::Arc};
 pub struct TransientMemoryHeap {
     pub(crate) allocation: DeviceAllocation,
     pub size_bytes: u64,
-    pub unaliased_total_bytes: u64,
     pub memory_type_bits: u32,
     pub linear: bool,
 }
@@ -48,7 +47,6 @@ impl TransientMemoryHeap {
         Ok(Arc::new(Self {
             allocation,
             size_bytes,
-            unaliased_total_bytes: size_bytes,
             memory_type_bits,
             linear,
         }))
@@ -64,13 +62,11 @@ impl TransientMemoryHeap {
         targets: &[TransientImage<'_>],
     ) -> Result<Arc<Self>> {
         let mut total_size = 0u64;
-        let mut unaliased = 0u64;
         let mut max_align = 1u64;
         let mut mem_type_bits = u32::MAX;
         for target in targets {
             let reqs = target.requirements;
             total_size = total_size.max(target.range().end);
-            unaliased += reqs.size;
             max_align = max_align.max(reqs.alignment.max(1));
             mem_type_bits &= reqs.memory_type_bits;
         }
@@ -93,7 +89,6 @@ impl TransientMemoryHeap {
         Ok(Arc::new(Self {
             allocation,
             size_bytes: total_size,
-            unaliased_total_bytes: unaliased,
             memory_type_bits: mem_type_bits,
             linear: false,
         }))
@@ -498,15 +493,6 @@ impl<'a> TransientImage<'a> {
     ) -> Result<(Arc<TransientMemoryHeap>, [GpuImage; N])> {
         let heap = Self::bind_slice(name, &mut targets)?;
         Ok((heap, targets.map(|t| t.image)))
-    }
-
-    /// Bind a dynamic list of transient images into a single aliased heap (used by RDG dynamic packing).
-    pub fn bind_vec(
-        name: &str,
-        mut targets: Vec<Self>,
-    ) -> Result<(Arc<TransientMemoryHeap>, Vec<GpuImage>)> {
-        let heap = Self::bind_slice(name, &mut targets)?;
-        Ok((heap, targets.into_iter().map(|t| t.image).collect()))
     }
 
     /// Place and bind this unbound transient image at its configured offset inside an

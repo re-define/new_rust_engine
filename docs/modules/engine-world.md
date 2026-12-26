@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 1 — 资产与模拟领域层（World Partition, Paged/Sparse ECS & State Synchronization Layer）
 - **Crate 路径**：`crates/engine-world`
-- **工作区依赖**：仅 `engine-core`、`engine-gpu-abi`、`engine-jobs`、`engine-assets`（及 `glam`、`bytemuck`、`postcard`、`crc32fast`、`serde`、`serde_json`、`tempfile`）；由 CI `module_boundaries.rs` 强制保证**零 `engine-physics`、`engine-mover`、`engine-uaf`、`engine-render-core`、`engine-rhi-vulkan` 依赖**。
+- **工作区依赖**：仅 `engine-core`、`engine-gpu-abi`、`engine-jobs`、`engine-assets`（及 `glam`、`bytemuck`、`postcard`、`serde`、`serde_json`、`tempfile`，复用 `engine_assets::crc32` 零重复 `crc32fast` 依赖）；由 CI `module_boundaries.rs` 强制保证**零 `engine-physics`、`engine-mover`、`engine-uaf`、`engine-render-core`、`engine-rhi-vulkan` 依赖**。
 
 ---
 
@@ -11,7 +11,7 @@
 `engine-world` 是引擎的世界状态真相源（Single Source of Truth），集成四大核心子系统：
 
 1. **64 KiB 空间 SoA 内存池与 32 KiB 分页 ECS 双轨存储**：将高频空间变换/包围球/标签存放在 `WorldMemoryArena` 的 64 KiB 缓存行对齐 SoA 块（`block_soa`）中，将可选组件存放在按流式区块与运行时池物理隔离的 32 KiB `Archetype` 页（或零迁移 `SparseSet<T>`）中——实体跨区块移动仅搬移 64 KiB 空间行，ECS 组件页地址保持稳定，区块卸载直接整页 O(1) 回收。
-2. **UE 风格三态 World Partition 与统一 `FastGeo` / `StaticScene` HLOD 流式引擎**：维护 `Unloaded / Loaded / Activated` 三态状态机、`.wcell` v3 分层二进制区块按需解码、多帧不可见暂存构建（`Build`）、零实体静态几何簇 `FastGeoPage` / `FastGeoStaticCluster`、统一托管在同一世界层的不可变远景 HLOD 静态页与归档流送（`static_scene`：`StaticScene` / `StaticPage` / `StaticFrame` / `HlodLayerType` / `ReductionCache` / `archive` / `0.15 s` 可逆 `handoff`）、运行时叠加层 `DataLayerManager`、差分持久化 `WorldPersistenceStore`、松散层级网格 `LooseHierarchicalGrid` 以及带 5 帧双向 GPU 驻留预热门控的后序 HLOD 树 `RepresentationIndex`。
+2. **UE 风格三态 World Partition 与统一 `FastGeo` / `StaticScene` HLOD 流式引擎**：维护 `Unloaded / Loaded / Activated` 三态状态机、`.wcell` v3 分层二进制区块按需解码、多帧不可见暂存构建（`Build`）、零实体静态几何簇 `FastGeoPage` / `FastGeoStaticCluster`（含 $O(1)$ `wind_pages` 风场计数与 `has_wind()`）、统一托管在同一世界层的不可变远景 HLOD 静态页与归档流送（`static_scene`：`StaticScene` / `StaticPage` / `StaticFrame` / `ReductionCache` / `archive` v5 / `0.15 s` 可逆 `handoff`）、运行时叠加层 `DataLayerManager`、差分持久化 `WorldPersistenceStore`、松散层级网格 `LooseHierarchicalGrid` 以及带正交 `cold_archive_pages` 与 5 帧双向 GPU 驻留预热门控的后序 HLOD 树 `RepresentationIndex`。
 3. **现代元数据驱动 ECS 与无波次屏障（Wave-Free）并行 `Schedule`**：支持 `StoragePolicy`、传递防环 `requires`、只读延迟生命周期钩子 `HookQueue`、泛型双向关系（`Relationship` + `CASCADE_DESPAWN` + `ACYCLIC`）、统一结构事件总线 `StructuralEventBus`、多消费者双 Epoch 消息通道 `MessageCursor<M>`、响应式观察者 `ObserverRegistry`、资源变更刻度 `ResMut<R>`，以及基于 `ScopedJobGraph` 原子前驱计数器的 10 阶段并行系统 DAG 调度器。
 4. **大规模仿真 LOD 与空间索引**：提供 250 桶硬配额 + $\pm 10\%$ 抖动错峰 Tick 控制器 `LodBucketScheduler`、2D/3D `SpatialHashGrid` 与拓扑深度有序 `SceneGraph`（跨固定步长展示插值由 `PreviousTransform` / Mover / UAF 原生承担，旧 `StateStream` 孤立通道已在 P3 删除）。
 5. **零迁移可见性切换（P3）**：`World::set_visible(id, visible) -> bool` / `World::is_visible(id)` 直接读写 `VisibilityComponent`；状态未变时提前返回不污染 ECS 变更刻度，渲染提取据此剔除实体，取代“平移至地下 + 缩放 0.001”的伪隐藏。
@@ -32,7 +32,7 @@ crates/engine-world/src/
 ├── lh_grid.rs                  # LooseHierarchicalGrid 0.25 悬挑容差多级松散层级网格
 ├── lod_buckets.rs              # LodBucketScheduler O(N) 250 桶硬数量封顶与 ±10% 错峰变步长仿真 LOD
 ├── spatial_hash.rs             # SpatialHashGrid 2D XZ / 3D 均匀空间哈希与 SpatialIndexed 自动钩子
-├── static_scene.rs & static_scene/ # 统一纯 CPU 不可变静态页 StaticScene (含 StaticScene::snapshot 构建 engine-assets::StaticFrame)、统一 Cluster-LOD HLOD 归并/磁盘烘焙缓存 (archive v4，PROXY_HLOD | DAG_ELIGIBLE) 与 0.15s 可逆 Handoffs（纯数据 DTO 由 engine-assets::static_page 定义并重导出）
+├── static_scene.rs & static_scene/ # 统一纯 CPU 不可变静态页 StaticScene (含 StaticScene::snapshot 构建 engine-assets::StaticFrame)、统一 Cluster-LOD HLOD 归并 (上限 32,768 三角) / 磁盘烘焙缓存 (archive v5，PROXY_HLOD | DAG_ELIGIBLE) 与 0.15s 可逆 Handoffs（纯数据 DTO 由 engine-assets::static_page 定义并重导出）
 ├── scene_graph.rs              # 双链表兄弟 O(1) 摘除与拓扑深度维护的 SceneGraph
 ├── light.rs                    # 7 类光源 LightKind 与 LightComponent
 ├── world.rs                    # World 主门面 (含 set_visible / is_visible 零迁移可见性切换)
@@ -92,7 +92,7 @@ crates/engine-world/src/
   - 24 B 头部（`*b"NRECell\0"` + `version = 3` + `coord: [i32; 3]`）+ `4 × 12 B` 层目录（`{ len: u64, crc32: u32 }` 对应 `[0=shared, 1=proxy, 2=detail, 3=fast_geo]`）= **72 B 总头长**。v3 冷加载仅按偏移读取并校验槽 `0`、`2`、`3`，完全跳过历史槽 `1`。
 - **`FastGeoStaticCluster` 自适应变换压缩（`fast_geo.rs`）**：
   - 零 ECS 实体开销聚合静态网格实例与代理碰撞体（`surrogate_key` 置最高位 `1u64 << 63` 与 `EntityId` 隔离）。
-  - `FastGeoTransformMode::Auto` 优先尝试相对于区块水平中心的 **44 B** FP32 `FastGeoCompressedInstance`，逐实例验证位置往返误差 $\le 0.05\text{ cm}$、旋转与缩放分量误差 $\le 10^{-4}$；超限簇自动升级为 **64 B** FP64 `FastGeoUncompressedInstance`。
+  - `FastGeoTransformMode::Auto` 优先尝试相对于区块水平中心的 **44 B** FP32 `FastGeoCompressedInstance`，逐实例验证位置往返误差 $\le 0.05\text{ cm}$；超限簇自动升级为 **64 B** FP64 `FastGeoUncompressedInstance`。
 
 ---
 

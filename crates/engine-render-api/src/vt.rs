@@ -6,7 +6,6 @@ use engine_assets::SVT_TILE_INNER;
 
 pub const VT_FLAG_SRGB: u32 = 1 << 0;
 pub const VT_FLAG_NORMAL_MAP: u32 = 1 << 1;
-pub const VT_FLAG_UV_LUT: u32 = 1 << 2;
 pub const VT_FLAG_RESIDENT: u32 = 1 << 3;
 pub const VT_FLAG_HW_SRGB: u32 = 1 << 4;
 pub const VT_FLAG_BC5: u32 = 1 << 5;
@@ -123,12 +122,9 @@ pub struct SvtRuntimeStats {
     pub tiles_resident: u32,
     pub tiles_capacity: u32,
     pub tiles_uploaded_this_frame: u32,
-    pub runtime_tiles_uploaded: u32,
     pub cache_hits: u64,
     pub misses: u32,
     pub evicted: u32,
     pub feedback_unique_requests: u32,
     pub residency_mip_bias: f32,
-    pub vtex_cache_hits: u32,
-    pub vtex_cache_misses: u32,
 }

@@ -18,7 +18,7 @@ mod streaming;
 mod tests;
 pub use streaming::prepare;
 const MAGIC: [u8; 8] = *b"NREHLOD\0";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const HEADER: u64 = 24;
 const MAX_CHUNK: u64 = 8 * 1024 * 1024;
 const MAX_DIRECTORY: u64 = 512 * 1024 * 1024;
@@ -67,7 +67,7 @@ impl Chunk {
                 && g.uvs.len() == n
                 && !g.indices.is_empty()
                 && g.indices.len().is_multiple_of(3)
-                && g.indices.len() <= 3 << engine_gpu_abi::VIS_DIRECT_PRIM_BITS
+                && g.indices.len() <= 3 * super::aggregate::MAX_MERGED_TRIANGLES
                 && g.indices.iter().all(|&i| (i as usize) < n)
                 && g.positions
                     .iter()

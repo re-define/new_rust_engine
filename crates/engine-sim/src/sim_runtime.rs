@@ -405,9 +405,7 @@ impl SimRuntime {
                     BuiltinStep::PhysicsBindings => self.bind_bodies(frame),
                     BuiltinStep::SceneQuery => self.sync_queries(frame),
                     BuiltinStep::NpcMover => self.move_agents(frame),
-                    BuiltinStep::CharacterQueries | BuiltinStep::BoneQueries => {
-                        self.sync_query_edits(frame)
-                    }
+                    BuiltinStep::CharacterQueries => self.sync_query_edits(frame),
                     BuiltinStep::EvaluateAnimation => self.evaluate_animation(frame),
                     BuiltinStep::PhysicalPose => self.publish_poses(frame),
                     BuiltinStep::PhysicsSimulation => self.submit_physics(frame),

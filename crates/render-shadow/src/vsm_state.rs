@@ -179,12 +179,7 @@ impl VsmShadowState {
             "shadow_near_bricks_buf",
         );
         rdg.name_buffer(state.shadow_far_bricks_buf.handle, "shadow_far_bricks_buf");
-        let res = VsmResources {
-            pool,
-            far_map,
-            mapping_buf: state.mapping_buf.handle,
-            mapping_bda: state.mapping_buf.device_address,
-        };
+        let res = VsmResources { pool, far_map };
         bb.insert_custom(res);
         Ok((state, res))
     }

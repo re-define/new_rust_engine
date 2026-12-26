@@ -429,6 +429,10 @@ impl World {
         self.activity.active_foliage_count > 0
     }
 
+    pub fn has_fast_geo_wind(&self) -> bool {
+        self.fast_geo.has_wind()
+    }
+
     /// True when an entity is live in the world (persistent, runtime/promoted, or inside an `Activated` cell).
     /// Entities in staged `Loaded` cells return `false` and remain hidden from rendering and simulation.
     #[inline]
@@ -487,7 +491,7 @@ impl World {
             .then_some(loc.chunk_coord())
     }
 
-    /// Spawn an entity into its owning spatial chunk (or Persistent Layer if `PERSISTENT`/`LIGHT_INFINITE`).
+    /// Spawn an entity into its owning spatial chunk (or Persistent Layer if `PERSISTENT` / infinite light).
     pub fn spawn(&mut self, desc: EntitySpawnDesc) -> Result<EntityId> {
         let tags = desc.tags;
         let id = self.spawn_inner(desc, None)?;
@@ -507,8 +511,7 @@ impl World {
         if let Some(ref light) = desc.light {
             desc.tags.insert(EntityTags::LIGHT);
             if light.kind.is_infinite() {
-                desc.tags
-                    .insert(EntityTags::LIGHT_INFINITE | EntityTags::PERSISTENT);
+                desc.tags.insert(EntityTags::PERSISTENT);
             }
         }
 

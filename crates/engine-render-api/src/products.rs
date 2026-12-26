@@ -112,7 +112,6 @@ pub mod prod {
         FilteredSpecular    => "FilteredSpecular";
         FilteredShadow      => "FilteredShadow";
         DiffuseSignal       => "DiffuseSignal";
-        ReconstructionGuides => "ReconstructionGuides";
         ReconstructionInputs => "ReconstructionInputs";
 
         // GI Screen Probes & Radiance / Irradiance Volumes
@@ -228,6 +227,7 @@ pub mod prod {
         WorldAllocator::NAME,
         WorldRetired::NAME,
         WorldDirectory::NAME,
+        NiagaraVfx::NAME,
         PcgPoints::NAME,
         ParticleEnergy::NAME,
         Histogram::NAME,
@@ -578,6 +578,7 @@ mod tests {
         assert_eq!(product::<prod::GBuffer>(), "GBuffer");
         assert_eq!(product::<CustomCausticsProduct>(), "CustomCaustics");
         assert!(prod::ASYNC_COMPUTE_PRODUCTS.contains(&product::<prod::LightGrid>()));
+        assert!(prod::ASYNC_COMPUTE_PRODUCTS.contains(&product::<prod::NiagaraVfx>()));
         assert!(!prod::ASYNC_COMPUTE_PRODUCTS.contains(&product::<prod::Hdr>()));
 
         let mut demands = DemandSet::new();

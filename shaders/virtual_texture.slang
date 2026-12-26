@@ -10,9 +10,7 @@
 import common;
 import material_ops;
 
-static const uint VT_FLAG_SRGB       = 1u << 0;
 static const uint VT_FLAG_NORMAL_MAP = 1u << 1;
-static const uint VT_FLAG_UV_LUT     = 1u << 2;
 static const uint VT_FLAG_RESIDENT   = 1u << 3;
 static const uint VT_FLAG_HW_SRGB    = 1u << 4;
 static const uint VT_FLAG_BC5        = 1u << 5;

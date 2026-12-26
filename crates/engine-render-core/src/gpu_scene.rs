@@ -122,7 +122,7 @@ pub use memory::{MemoryPressure, RenderMemoryStats};
 pub mod spatial_culling;
 pub use spatial_culling::{
     CullViewFrustum, CullWorkItem, InstanceChunk, PackedChunkAttributes, SpatialCellCoord,
-    SpatialCullingStats, SpatialHashSceneIndex,
+    SpatialHashSceneIndex,
 };
 mod targets;
 pub mod transient_pools;
@@ -305,8 +305,6 @@ pub struct GpuSceneCache {
     pub world: GpuWorldScene,
     pub slots: InFlightSlotPool,
     pub viewport: crate::RenderViewport,
-    /// Isolated secondary viewports (PiP, editor panels, portals, reflection cameras) swapped in O(1).
-    secondary_viewports: HashMap<crate::ViewportId, crate::RenderViewport>,
 }
 
 impl GpuSceneCache {
@@ -329,7 +327,6 @@ impl GpuSceneCache {
     pub const INDEXED_DRAW_SLOT_BYTES: u64 =
         ((Self::MAX_INSTANCES + batches::WIDE_SLOTS) * std::mem::size_of::<u32>()) as u64;
     pub const MAX_SOFT_BRICKS: usize = 3_932_160; // 61,440 WGs (< 65,535 min Vulkan dispatch X) & fits 22-bit packVisBrick!
-    pub const NODE_QUEUE_BYTES: usize = Self::MAX_BVH_QUEUE * std::mem::size_of::<[u32; 4]>();
     pub const DEFERRED_CLUSTERS_BYTES: usize = Self::MAX_CLUSTERS * size_of::<[u32; 4]>();
     pub const UNSORTED_SOFT_BRICKS_BYTES: usize = Self::MAX_SOFT_BRICKS * size_of::<[u32; 4]>();
     // Main and shadow views share the two-word triangle job encoding in common.slang.
@@ -540,7 +537,6 @@ impl GpuSceneCache {
                 last_cluster_args: [0u32; cluster_args::WORD_COUNT],
             },
             viewport,
-            secondary_viewports: HashMap::new(),
         })
     }
 
@@ -964,62 +960,6 @@ impl GpuSceneCache {
         self.viewport.id
     }
 
-    /// Number of configured viewports (`1` primary + any created secondary viewports).
-    #[inline]
-    pub fn viewport_count(&self) -> usize {
-        1 + self.secondary_viewports.len()
-    }
-
-    /// Ensure an isolated secondary `RenderViewport` exists for `id` at `extent`.
-    pub fn ensure_viewport(
-        &mut self,
-        id: crate::ViewportId,
-        extent: [u32; 2],
-        transient_plan: Option<&crate::TransientLifetimePlan>,
-    ) -> Result<()> {
-        if id == self.viewport.id || self.secondary_viewports.contains_key(&id) {
-            return Ok(());
-        }
-        let vp = crate::RenderViewport::new(
-            id,
-            &self.shared.device,
-            &self.shared.bindless,
-            extent,
-            transient_plan,
-        )?;
-        self.secondary_viewports.insert(id, vp);
-        Ok(())
-    }
-
-    /// Retire and remove a secondary viewport (`ViewportId::PRIMARY` cannot be destroyed).
-    pub fn destroy_viewport(&mut self, id: crate::ViewportId, retire_timeline: u64) -> bool {
-        if id.is_primary() || id == self.viewport.id {
-            return false;
-        }
-        if let Some(vp) = self.secondary_viewports.remove(&id) {
-            vp.retire(retire_timeline, &self.shared.deletions);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// O(1) zero-allocation swap activating `id`'s isolated `RenderViewport` (targets, histories,
-    /// reconstruction session, and viewport-scoped `FeatureStorage`). Returns the previous viewport ID.
-    pub fn switch_active_viewport(&mut self, id: crate::ViewportId) -> Result<crate::ViewportId> {
-        let prev = self.viewport.id;
-        if id == prev {
-            return Ok(prev);
-        }
-        let mut incoming = self
-            .secondary_viewports
-            .remove(&id)
-            .ok_or_else(|| anyhow::anyhow!("unknown secondary viewport {id:?}"))?;
-        std::mem::swap(&mut self.viewport, &mut incoming);
-        self.secondary_viewports.insert(prev, incoming);
-        Ok(prev)
-    }
-
     /// Synchronize the active viewport's `FrameRenderTargets`, extent-dependent `FeatureStorage`,
     /// temporal histories, and native `Reconstruction` session to `display_extent`.
     /// Old GPU images and extent-scoped feature resources are retired safely on `retire_timeline`.
@@ -1072,10 +1012,6 @@ impl GpuSceneCache {
         self.viewport
             .features
             .retire_all(&self.shared.deletions, retire_timeline);
-        for vp in self.secondary_viewports.values() {
-            vp.features
-                .retire_all(&self.shared.deletions, retire_timeline);
-        }
         self.shared
             .pipeline_registry
             .retire_all(&self.shared.deletions, retire_timeline);

@@ -329,8 +329,6 @@ fn bound_revisions_cut_only_affected_meshes_and_assembly_parts() -> anyhow::Resu
                 name: "part".into(),
                 mesh,
                 material: assets.insert_named("part-mat", MaterialAsset::default()),
-                is_foliage: false,
-                triangle_count: 12,
             }],
             placements: vec![AssemblyPartPlacement {
                 part_index: 0,
@@ -713,15 +711,11 @@ fn gpu_native_zero_flattening_assembly_extracts_single_item_with_skin_and_tight_
                     name: "trunk".into(),
                     mesh: trunk_h,
                     material: mat_h,
-                    is_foliage: false,
-                    triangle_count: 12,
                 },
                 NaniteAssemblyPart {
                     name: "bough".into(),
                     mesh: bough_h,
                     material: mat_h,
-                    is_foliage: true,
-                    triangle_count: 12,
                 },
             ],
             placements: vec![

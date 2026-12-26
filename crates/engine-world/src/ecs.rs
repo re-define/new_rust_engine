@@ -28,7 +28,7 @@ pub use bundle::Bundle;
 pub use changes::ComponentTicks;
 pub(crate) use events::StructuralEventBus;
 pub use events::{
-    EntityLifecycleEvent, KinematicPoseEvent, PhysicsActivityEvent, ResidencyEvent, StructuralEvent,
+    KinematicPoseEvent, PhysicsActivityEvent, ResidencyEvent, StructuralEvent,
 };
 pub(crate) use messages::{MessageBus, ObserverRegistry};
 pub use messages::{
@@ -706,7 +706,7 @@ mod tests {
         assert_eq!(events.iter().filter(|e| !e.activated).count(), 0);
         assert_eq!(w.component::<u32>(ids[2]), Some(&17));
         let mut live_movable = Vec::new();
-        w.for_each_tagged(EntityTags::MOVABLE, EntityTags::PROXY_LAYER, |id| {
+        w.for_each_tagged(EntityTags::MOVABLE, EntityTags::PERSISTENT, |id| {
             live_movable.push(id)
         });
         assert_eq!(live_movable.len(), 3);

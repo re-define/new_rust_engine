@@ -74,20 +74,6 @@ impl Default for ClusterGeometryComponent {
     }
 }
 
-/// UE 5.10 HLOD layer strategy recorded on each `StaticPage`.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub enum HlodLayerType {
-    /// Original or reduced per-instance drawing (hardware instancing / GPU-driven cluster culling).
-    #[default]
-    Instancing,
-    /// Multiple sibling static placements merged into one cell-local indexed HLOD mesh.
-    MergedMesh,
-    /// QEM-simplified distant proxy mesh (instanced or merged across coarse tiles).
-    SimplifiedMesh,
-}
-
 /// High bit set on `StaticPage::id` for zero-entity `FastGeoStaticCluster` pages so they
 /// share the persistent GPU `Blocks` slot allocator and parallel `RayScene` static emitter
 /// without colliding with `StaticScene` HLOD page directory indices.
@@ -159,9 +145,6 @@ pub struct StaticPage {
     pub center: DVec3,
     pub radius: f32,
     pub max_scale: f32,
-    /// UE 5.10 HLOD layer type (`Instancing`, `MergedMesh`, or `SimplifiedMesh`).
-    #[serde(default)]
-    pub layer_type: HlodLayerType,
 }
 
 impl StaticPage {

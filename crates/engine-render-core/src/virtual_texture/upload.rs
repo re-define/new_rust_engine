@@ -64,7 +64,6 @@ impl VirtualTextureSystem {
             self.stage_tile(key, Origin::Ready(generation), &mut tiles)?;
         }
         self.reads.issue(feedback.frame, budgets.texture_uploads)?;
-        self.stats.runtime_tiles_uploaded = tiles.runtime;
         self.stats.tiles_uploaded_this_frame = tiles.uploaded;
         for (pool, regions) in self.pools.iter().zip(tiles.regions) {
             if !regions.is_empty() {

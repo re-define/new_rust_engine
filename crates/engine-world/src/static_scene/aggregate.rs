@@ -1,5 +1,5 @@
-//! Build real indexed HLOD meshes. A compatible instanced proxy can reuse one
-//! simplified source when a merged mesh would cost more than the draw it saves.
+//! Build Cluster-LOD HLOD meshes (`PROXY_HLOD | DAG_ELIGIBLE`). A compatible instanced
+//! proxy can reuse one simplified source when a merged mesh would cost more than the draw it saves.
 pub(super) mod cache;
 use super::{build::Family, *};
 use engine_assets::{
@@ -8,9 +8,8 @@ use engine_assets::{
 };
 use std::collections::HashMap;
 
-pub use engine_assets::HlodLayerType;
-
-const MAX_MERGED_TRIANGLES: usize = 1 << engine_gpu_abi::VIS_DIRECT_PRIM_BITS;
+/// Max triangles per merged Cluster-LOD HLOD proxy mesh (256 meshlets @ 128 tris = 32,768 tris).
+pub(super) const MAX_MERGED_TRIANGLES: usize = MAX_MESHLET_TRIS * 256;
 const MAX_MERGED_ASSETS: usize = engine_gpu_abi::GPU_MAX_MESHES / 8;
 /// Minimum source triangle count before QEM reduction runs (smaller meshes merge directly).
 const MIN_SIMPLIFY_TRIANGLES: usize = 256;
@@ -41,7 +40,6 @@ pub(super) struct Proxy {
     pub origin: DVec3,
     pub rows: Vec<StaticRow>,
     pub error: f32,
-    pub layer_type: HlodLayerType,
 }
 
 impl Templates {
@@ -87,9 +85,7 @@ impl Templates {
         let triangles = mesh.indices.len() / 3;
         let candidate = if !mesh.joints.is_empty()
             || !mesh.weights.is_empty()
-            || mesh.flags.0
-                & (MeshFlags::PROXY_HLOD | MeshFlags::WATER | MeshFlags::TERRAIN_TRADITIONAL).0
-                != 0
+            || mesh.flags.0 & (MeshFlags::PROXY_HLOD | MeshFlags::WATER).0 != 0
             || mesh.indices.is_empty()
         {
             None
@@ -213,11 +209,6 @@ impl Template {
                     origin,
                     rows: vec![row],
                     error,
-                    layer_type: if self.reduced.is_some() {
-                        HlodLayerType::SimplifiedMesh
-                    } else {
-                        HlodLayerType::MergedMesh
-                    },
                 });
             }
             if merged.0.len() < MAX_MERGED_ASSETS {
@@ -241,11 +232,6 @@ impl Template {
                     origin,
                     rows: vec![row],
                     error,
-                    layer_type: if self.reduced.is_some() {
-                        HlodLayerType::SimplifiedMesh
-                    } else {
-                        HlodLayerType::MergedMesh
-                    },
                 });
             }
         }
@@ -281,7 +267,6 @@ impl Template {
             origin: page.origin,
             rows,
             error,
-            layer_type: HlodLayerType::SimplifiedMesh,
         })
     }
 }

@@ -35,7 +35,7 @@ crates/render-lighting/
     ├── pipelines.rs      # LightingPipelines 67 条计算管线并行编译与持久化缓存
     ├── light_grid.rs     # 两级对数 Froxel 视锥光源裁剪 (400B LDS 双索引位弹出)
     ├── world_grid.rs     # WorldLightGrid 与 WorldOccluders 世界空间体素光源/遮挡索引（具名 Pod Push + SPIR-V PUSH_BYTES 断言）
-    ├── direct.rs         # MegaLights 分层重要性提案、可见性追踪（具名 FilterLightVisibilityPush）、主直接光与 filter.rs 时空重构
+    ├── direct.rs         # MegaLights 分层重要性提案、可见性追踪（具名 FilterLightVisibilityPush）、主直接光与 filter.rs 时空重构 (72 B 零填充 FilterPush)
     ├── cache.rs          # 24 级联空间哈希 WorldCache (探测、尾部紧缩、多弹射追踪与父级联冷启动回填)
     ├── radiance.rs       # 泛型 ProbeUpdate<IRRADIANCE> 16 桶年龄直方图预算器与三段式波前方向辐射缓存
     ├── irradiance.rs     # 带探针重定位与 Chebyshev 方差遮挡矩的世界辐照度体积封装

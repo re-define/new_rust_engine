@@ -31,7 +31,6 @@ pub enum VfxRibbonStyle {
     #[default]
     BladeSlash = 0,
     LightningArc = 1,
-    EnergyBeam = 2,
     SmokeTrail = 3,
 }
 
@@ -123,7 +122,6 @@ struct RibbonTrail {
     uv_scroll: f32,
     soft_fade_m: f32,
     core_boost: f32,
-    active_this_frame: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -219,14 +217,6 @@ impl VfxWorld {
         self.name_to_id.insert(asset.name.clone(), id);
         self.assets.push(asset);
         id
-    }
-
-    pub fn system_id(&self, name: &str) -> Option<VfxSystemId> {
-        self.name_to_id.get(name).copied()
-    }
-
-    pub fn asset(&self, id: VfxSystemId) -> Option<&VfxSystemAsset> {
-        self.assets.get(id.0 as usize)
     }
 
     /// Spawn a live VFX system instance at a world transform.
@@ -455,14 +445,12 @@ impl VfxWorld {
             uv_scroll,
             soft_fade_m,
             core_boost,
-            active_this_frame: true,
         });
         trail.style = style;
         trail.noise_erosion = noise_erosion;
         trail.uv_scroll = uv_scroll;
         trail.soft_fade_m = soft_fade_m;
         trail.core_boost = core_boost;
-        trail.active_this_frame = true;
         // Skip stationary/micro-jitter blade samples (matches UE6 Niagara Ribbon MinSegmentLength)
         // so held weapons never pile up static bright blocks.
         if let Some(front) = trail.samples.front()
@@ -893,7 +881,6 @@ impl VfxWorld {
             while trail.samples.back().is_some_and(|s| s.age_s >= s.max_age_s) {
                 trail.samples.pop_back();
             }
-            trail.active_this_frame = false;
             if trail.samples.len() < 2 {
                 if trail.samples.is_empty() {
                     dead_trails.push(id);

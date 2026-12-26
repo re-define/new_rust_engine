@@ -35,7 +35,7 @@ Offset 64832  [ Tail Padding        (   704 B) — 对齐补齐至 65,536 B     
 - **32 KiB `Archetype` 组件页**：给定原型组件集合单行开销 $B_{\text{row}} = 8 + \sum_k (\operatorname{sizeof}(T_k) + 16\text{ [`ComponentTicks`]})$，每页容量取 $\le \lfloor 32768 / B_{\text{row}} \rfloor$ 的最大 2 的幂（上限 `512` 行）。每页附带 5 组 `[u64; 8]`（512-bit）`ActivityMasks` 与每列 512-bit 快速脏行掩码 `RowMask`；流式区块页与动态运行时页物理隔离，区块卸载直接整页 O(1) 回收。
 - **`FastGeoStaticCluster` 零实体静态簇**：
   - `FastGeoCompressedInstance`（**44 B**）：相对区块水平中心局部 `pos:[f32;3]` (12 B) + `rot:[f32;4]` (16 B) + `scale:[f32;3]` (12 B) + `bounds_radius:f32` (4 B)。
-  - 当任一实例往返重建位置误差 $> 0.05\text{ cm}$ 或旋转/缩放分量误差 $> 10^{-4}$ 时，`FastGeoTransformMode::Auto` 自动将整簇无损升级为 **64 B** FP64 `FastGeoUncompressedInstance`。
+  - 当任一实例往返重建位置误差 $> 0.05\text{ cm}$ 时，`FastGeoTransformMode::Auto` 自动将整簇无损升级为 **64 B** FP64 `FastGeoUncompressedInstance`。
 
 ---
 
@@ -50,7 +50,7 @@ Offset 64832  [ Tail Padding        (   704 B) — 对齐补齐至 65,536 B     
 
 - **物理段结构**：`[NdagHeader (80 B, magic = "NDAG", version = 13)]` $\to$ `[Metadata + Root Pages 连续启动段（64 B BvhNodes | 32 B PagedGroups | PageStreamingStates | u32 Dependencies | 64 KiB RootPage_0..R-1，整体受 header_crc32 保护）]` $\to$ `[128 KiB StreamingPage_0..S-1（各自带独立 page_crc32）]`。
 - **页块编码**：`[FixupChunk 明文 ("FXUP" 16B 头 + 32B GroupFixup[] + 16B PartFixup[] + 16B ParentFixup[])]` + `[页载荷：64 B GpuMeshlet[] / 32 B GpuVoxelBrick[] 与剥离局部三角形字第 4 零字节（4B/tri -> 3B/tri）后的 LZ4 压缩块；解码时在页缓冲尾部原地逆向展开]`。
-- **小网格共享 64 KiB `RootPage` 与静态/HLOD 统一流送**：所有非地形/非水体网格（包括 `>= 1` 三角形的小道具与 `StaticScene` archive v4 `PROXY_HLOD | DAG_ELIGIBLE` 远景 HLOD 代理网格）全部进入统一 `.ndag` Cluster DAG；单 Root 小网格在 GPU 侧由 `SharedRootPool` 按零竞态固定偏移区段（无蒙皮 128 簇/1664 顶/4336 三角 = 精确 64 KiB；蒙皮 96 簇/1200 顶/4400 三角/832 骨影响 = 精确 64 KiB）合装共享同一 64 KiB 物理 Root 页；所有静/动光追直接零拷贝复用驻留 `.ndag` 物理页，彻底移除历史 `RT01` `.rtpl` 离线模板缓存。
+- **小网格共享 64 KiB `RootPage` 与静态/HLOD 统一流送**：所有非水体网格（包括 `>= 1` 三角形的小道具与 `StaticScene` archive v5 `PROXY_HLOD | DAG_ELIGIBLE` 远景 HLOD 代理网格）全部进入统一 `.ndag` Cluster DAG；单 Root 小网格在 GPU 侧由 `SharedRootPool` 按零竞态固定偏移区段（无蒙皮 128 簇/1664 顶/4336 三角 = 精确 64 KiB；蒙皮 96 簇/1200 顶/4400 三角/832 骨影响 = 精确 64 KiB）合装共享同一 64 KiB 物理 Root 页；所有静/动光追直接零拷贝复用驻留 `.ndag` 物理页，彻底移除历史 `RT01` `.rtpl` 离线模板缓存。
 
 ### 2.3 `.vtex` v5 稀疏虚拟纹理归档（`engine-assets/src/bcn/archive.rs`）
 
@@ -125,8 +125,8 @@ $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}}
 | 所属子系统 | 结构体名称 | 精确大小 | 用途与校验方式 |
 | :--- | :--- | :---: | :--- |
 | **硬件光追 (`engine-rhi-vulkan`)** | `RayInstance` | **64 B** | 标准 `VkAccelerationStructureInstanceKHR`（3×4 行矩阵 48B + 自定义索引/掩码/SBT/标志 8B + BLAS/CLAS 地址 8B） |
-| **NV CLAS rev 4 (`mega/abi.rs`)** | `TriangleClusterInfo / Template / Instantiate / Bottom / MoveObjectsInfo` | **64 / 72 / 32 / 16 / 8 B** | `VK_NV_cluster_acceleration_structure` rev 4 全原语间接描述符（支持 `IMPLICIT_DESTINATIONS`、`COMPUTE_SIZES`、`MOVE_OBJECTS`、自定义 `clusterID` 与间接 `count_address`） |
-| **NV PTLAS rev 1 (`mega/ptlas.rs` + `ray_scene_update.slang`)** | `PtlasWriteInstance / PtlasIndirectCommand / PtlasUpdateInstance / PtlasEmitPush / CompactPush` | **104 / 24 / 16 / 112 / 80 B** | `VK_NV_partitioned_acceleration_structure` rev 1 128 m 空间分区顶层加速结构写入指令、间接发射参数与 `cs_ptlas_emit` / `cs_compact_tlas` 推送常量（`PTLAS_PARTITION_GLOBAL = 0xFFFF_FFFF`） |
-| **统一变形 MegaGeometry (`ray_scene/deformed_mega.rs` + `ray_mega_deform.slang`)** | `DeformedVertex / DeformedClusterMeta / DeformSlotDesc / DeformSelectPush` | **32 / 16 / 96 / 56 B** | 蒙皮角色与近场风场植被统一 GPU 变形顶点（`pos + oct_normal + prev_delta_xyz + pad`）、每簇元数据（`packed_page_cluster + vert_offset + tri_count + pad`）与每槽只读描述符缓冲 |
+| **NV CLAS rev 4 (`mega/abi.rs`)** | `TriangleClusterInfo / Template / Instantiate / Bottom / MoveObjectsInfo` | **64 / 72 / 32 / 16 / 8 B** | `VK_NV_cluster_acceleration_structure` rev 4 全原语间接描述符（支持 `IMPLICIT_DESTINATIONS`、`MOVE_OBJECTS`、自定义 `clusterID` 与间接 `count_address`） |
+| **NV PTLAS rev 1 (`mega/ptlas.rs` + `ray_scene_update.slang`)** | `PtlasWriteInstance / PtlasIndirectCommand / PtlasEmitPush / CompactPush` | **104 / 24 / 112 / 80 B** | `VK_NV_partitioned_acceleration_structure` rev 1 128 m 空间分区顶层加速结构写入指令、间接发射参数与 `cs_ptlas_emit` / `cs_compact_tlas` 推送常量（`PTLAS_PARTITION_GLOBAL = 0xFFFF_FFFF`） |
+| **统一变形 MegaGeometry (`ray_scene/{surfaces,deformed_mega}.rs` + `ray_mega_deform.slang`)** | `RayGeometry / DeformedPoseHeader / DeformedVertex / DeformedClusterMeta / DeformSlotDesc / DeformSelectPush` | **32 / 32 / 32 / 16 / 96 / 56 B** | 精确半缓存行 32 B 表面/变形头、蒙皮角色与近场风场植被统一 GPU 变形顶点（`pos + oct_normal + prev_delta_xyz + pad`）、每簇元数据（`packed_page_cluster + vert_offset + tri_count + pad`）与每槽只读描述符缓冲 |
 | **Niagara VFX (`engine-vfx` / `render-effects`)** | `GpuVfxParticle / EmitterDesc / SpawnBatch / RibbonQuad / VfxStateHeader / VfxAlphaBuckets / NiagaraSimPush` | **64 / 256 / 112 / 112 / 80 / 2048 / 120 B** | 65K 瘦身粒子池（`4.0 MiB`，以 `emitter_slot: u16` 索引 1,024 槽持久发射器表 `256 KiB`）、Ping-Pong 存活列表间接模拟参数（`sim_dispatch` @64 B）、生成批次、双边 Catmull-Rom 刀光/闪电四边形与 256 桶对数深度计数排序缓冲（`bytemuck::Pod` + SPIR-V `*_PUSH_BYTES` 静态断言） |
 | **NVIDIA NGX (`render-ngx`)** | `native::Image` / `native::Frame` | **32 B / 464 B** | Rust `native.rs` 与 C++17 `bridge.cpp` 双端 `static_assert` 锁定的 DLSS-SR / DLSS-RR 评估帧包 |

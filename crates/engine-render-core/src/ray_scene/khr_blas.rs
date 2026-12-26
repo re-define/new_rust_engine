@@ -57,11 +57,9 @@ fn build_khr_surface_data_slices(
     let header = Header {
         indices: blas.index_address(),
         positions: blas.vertex_address(),
-        dynamic_normals: 0,
         topology: surface_data.device_address + std::mem::size_of::<Header>() as u64,
         clusters: 0,
         vertices: blas.vertex_count,
-        _pad: [0; 2],
     };
     surface_data.write_mapped(0, bytemuck::bytes_of(&header))?;
     surface_data.write_mapped(std::mem::size_of::<Header>(), attrs_bytes)?;
@@ -310,10 +308,6 @@ impl KhrBlasPool {
 
     pub fn static_count(&self) -> usize {
         self.static_entries.len()
-    }
-
-    pub fn dynamic_count(&self) -> usize {
-        self.dynamic_entries.len()
     }
 }
 

@@ -579,62 +579,6 @@ impl StreamPlan {
     }
 }
 
-/// Concurrent multi-viewport streaming plan (split-screen, picture-in-picture, portals,
-/// or security cameras): takes the union across N active `(StreamSources, StreamView)` cameras.
-pub struct MultiViewStreamPlan {
-    plans: Vec<StreamPlan>,
-}
-
-impl MultiViewStreamPlan {
-    pub fn new(cfg: StreamingConfig, views: &[(StreamSources, StreamView)]) -> Self {
-        let plans = views
-            .iter()
-            .map(|&(sources, view)| cfg.plan(sources, view))
-            .collect();
-        Self { plans }
-    }
-
-    pub fn plans(&self) -> &[StreamPlan] {
-        &self.plans
-    }
-
-    /// Union 3-state residency target across all N concurrent viewports.
-    pub fn target(&self, coord: IVec3, current: ChunkResidency, extra: &[DVec3]) -> ChunkResidency {
-        self.plans
-            .iter()
-            .map(|p| p.target(coord, current, extra))
-            .max()
-            .unwrap_or(ChunkResidency::Unloaded)
-    }
-
-    /// Union HLOD representation signed reach across all N concurrent viewports.
-    pub fn representation_reach(
-        &self,
-        center: DVec2,
-        half: DVec2,
-        horizon: bool,
-        was: bool,
-    ) -> f64 {
-        self.plans
-            .iter()
-            .map(|p| p.representation_reach(center, half, horizon, was))
-            .fold(f64::NEG_INFINITY, f64::max)
-    }
-
-    /// Bounding union of all viewports' HLOD broad-phase bounds.
-    pub fn render_bounds(&self, prewarm: f32) -> (DVec2, DVec2) {
-        let mut iter = self.plans.iter().map(|p| p.render_bounds(prewarm));
-        let Some((mut lo, mut hi)) = iter.next() else {
-            return (DVec2::ZERO, DVec2::ZERO);
-        };
-        for (a, b) in iter {
-            lo = lo.min(a);
-            hi = hi.max(b);
-        }
-        (lo, hi)
-    }
-}
-
 #[derive(Default, Clone, Copy)]
 pub(super) struct Retention {
     activated: f32,

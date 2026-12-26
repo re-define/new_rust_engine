@@ -16,7 +16,7 @@ impl Attribute {
     }
 }
 
-/// Shared with `RayGeometry` in `shaders/ray_coverage.slang` (48 B).
+/// Shared with `RayGeometry` in `shaders/ray_coverage.slang` (32 B = exact half cache line).
 /// - Mode 2 (`clusters == 0`): Standard KHR triangle BLAS (`uint32` indices, `[Attribute]` at `topology`).
 /// - Mode 3 (`clusters > 0`): Unified `.ndag` Deformed MegaGeometry (`DeformedClusterMeta*` at `indices`,
 ///   32 B `DeformedVertex*` at `positions`).
@@ -25,13 +25,11 @@ impl Attribute {
 pub(super) struct Header {
     pub(super) indices: u64,
     pub(super) positions: u64,
-    pub(super) dynamic_normals: u64,
     pub(super) topology: u64,
     pub(super) clusters: u32,
     pub(super) vertices: u32,
-    pub(super) _pad: [u32; 2],
 }
-const _: () = assert!(size_of::<Header>() == 48 && size_of::<Attribute>() == 12);
+const _: () = assert!(size_of::<Header>() == 32 && size_of::<Attribute>() == 12);
 
 #[derive(Clone, Copy)]
 pub(super) struct Blas {

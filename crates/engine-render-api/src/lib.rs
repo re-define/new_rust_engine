@@ -62,6 +62,6 @@ pub use snapshot::{
 pub use vt::{
     FADE_SHIFT, FADE_STEPS, GpuVtDescriptor, PRIOR_MIP_SHIFT, SvtRuntimeStats, TILE_GRACE,
     VT_FLAG_BC5, VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP, VT_FLAG_RESIDENT, VT_FLAG_SRGB,
-    VT_FLAG_TILED_SVT, VT_FLAG_UV_LUT, advance_refinement, next_bias, pack_svt_page_entry,
-    pack_svt_tile_key, pack_vt_flags, unpack_svt_tile_key,
+    VT_FLAG_TILED_SVT, advance_refinement, next_bias, pack_svt_page_entry, pack_svt_tile_key,
+    pack_vt_flags, unpack_svt_tile_key,
 };

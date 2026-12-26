@@ -131,7 +131,7 @@ void cs_direct_spatial(uint3 gid:SV_GroupID,uint3 tid:SV_GroupThreadID,uint lane
         uint* dst=(uint*)pc.exitance;
         dst[index]=packRadiance(unpackRadiance(dst[index])+diffuse);
     }
-    float4 direct=gStorageImages[pc.image][px];
+    float4 direct=gStorageImages[pc.io_slot][px];
     direct.rgb+=diffuse+specular;
-    gStorageImages[pc.image][px]=direct;
+    gStorageImages[pc.io_slot][px]=direct;
 }

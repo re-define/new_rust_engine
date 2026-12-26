@@ -13,7 +13,7 @@ engine-mover.workspace = true
 engine-physics.workspace = true
 engine-procgen.workspace = true
 engine-render-api.workspace = true
-engine-telemetry.workspace = true
+engine-telemetry = { workspace = true, features = ["bridge"] }
 engine-uaf.workspace = true
 engine-vfx.workspace = true
 engine-world.workspace = true

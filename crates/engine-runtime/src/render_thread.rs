@@ -19,8 +19,6 @@ use std::time::Instant;
 pub struct RenderThreadMetrics {
     /// Producer of this result. RHI and GPU feedback each have their own stamp.
     pub frame_id: u64,
-    /// Monotonic counter incremented on every newly received RT reply (`0` on placeholder metrics).
-    pub delivery_seq: u64,
     /// True iff this metrics snapshot was freshly collected during this `render_frame` call.
     pub fresh_delivery: bool,
     pub rt_ms: f32,
@@ -68,7 +66,6 @@ pub struct RenderThread {
     replies: Receiver<FrameReply>,
     retired: SnapshotBuffers,
     in_flight: Option<u64>,
-    delivery_seq: u64,
     last_metrics: RenderThreadMetrics,
     /// Wait-free coalesced swapchain extent `(width << 32) | height` so drag-resizing never blocks!
     desired_extent: Arc<std::sync::atomic::AtomicU64>,
@@ -228,7 +225,6 @@ impl RenderThread {
             tx,
             replies,
             in_flight: None,
-            delivery_seq: 0,
             last_metrics: RenderThreadMetrics::default(),
             retired: SnapshotBuffers::default(),
             desired_extent,
@@ -301,8 +297,6 @@ impl RenderThread {
         };
         let _reply = self.device.trace.frame(frame).span("Frame", "WaitRTReply");
         let ((mut metrics, pixels), retired) = self.replies.recv()??;
-        self.delivery_seq += 1;
-        metrics.delivery_seq = self.delivery_seq;
         metrics.fresh_delivery = true;
         self.retired = retired;
         self.last_metrics = metrics;
@@ -464,7 +458,6 @@ impl RenderWorker {
         Ok((
             RenderThreadMetrics {
                 frame_id: snapshot.time.frame_id,
-                delivery_seq: 0,
                 fresh_delivery: false,
                 visibility,
                 rt_ms,

@@ -1479,7 +1479,6 @@ dependencies = [
  "engine-core",
  "engine-jobs",
  "engine-physics",
- "engine-render-api",
  "engine-render-core",
  "engine-rhi",
  "engine-rhi-vulkan",
@@ -1582,7 +1581,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
- "crc32fast",
  "engine-assets",
  "engine-core",
  "engine-gpu-abi",

@@ -186,7 +186,7 @@ struct FastGeoCacheEntry {
     slot_range: (u32, u32),
     slot_gen: u32,
     static_page_ids: Vec<u32>,
-    static_pages: Vec<Arc<engine_world::static_scene::StaticPage>>,
+    static_pages: Vec<(Arc<engine_world::static_scene::StaticPage>, f32)>,
     static_page_rows: usize,
     columns: Arc<RenderColumns>,
 }
@@ -642,7 +642,7 @@ impl ExtractionCache {
                     cols.bounds.reserve(col_needed);
                     cols.skins.reserve(col_needed);
                 }
-                let mut page_static_pages: Vec<Arc<engine_world::static_scene::StaticPage>> =
+                let mut page_static_pages: Vec<(Arc<engine_world::static_scene::StaticPage>, f32)> =
                     Vec::with_capacity(page.clusters.len());
                 let mut page_static_ids: Vec<u32> = Vec::with_capacity(page.clusters.len());
                 let mut page_static_rows = 0usize;
@@ -734,25 +734,27 @@ impl ExtractionCache {
                         let id = alloc_page_id();
                         page_static_ids.push(id);
                         page_static_rows += row_count;
-                        page_static_pages.push(Arc::new(engine_world::static_scene::StaticPage {
-                            id,
-                            origin,
-                            mesh: mesh_id,
-                            material: cluster.material,
-                            tint: pack_unorm8x4(cluster.tint),
-                            policy,
-                            wind: wind && has_joints,
-                            cast_shadow,
-                            far_shadow,
-                            horizon: false,
-                            rows: rows.into_boxed_slice(),
-                            sources: Box::new([]),
-                            original_rows: row_count as u32,
-                            center: origin + center_local.as_dvec3(),
-                            radius,
-                            max_scale: max_scl,
-                            layer_type: engine_world::static_scene::HlodLayerType::Instancing,
-                        }));
+                        page_static_pages.push((
+                            Arc::new(engine_world::static_scene::StaticPage {
+                                id,
+                                origin,
+                                mesh: mesh_id,
+                                material: cluster.material,
+                                tint: pack_unorm8x4(cluster.tint),
+                                policy,
+                                wind: wind && has_joints,
+                                cast_shadow,
+                                far_shadow,
+                                horizon: false,
+                                rows: rows.into_boxed_slice(),
+                                sources: Box::new([]),
+                                original_rows: row_count as u32,
+                                center: origin + center_local.as_dvec3(),
+                                radius,
+                                max_scale: max_scl,
+                            }),
+                            cluster.max_draw_distance_m,
+                        ));
                         continue;
                     }
 
@@ -967,8 +969,17 @@ impl ExtractionCache {
                     self.reused_items += entry.columns.len() + entry.static_page_rows;
                 }
                 if !entry.static_pages.is_empty() {
-                    fast_geo_static_pages.extend(entry.static_pages.iter().cloned());
-                    fast_geo_static_rows += entry.static_page_rows;
+                    for (sp, max_dist) in &entry.static_pages {
+                        if *max_dist > 0.0 {
+                            let edge_dist =
+                                (sp.center - camera.world_pos).length() - f64::from(sp.radius);
+                            if edge_dist > f64::from(*max_dist) {
+                                continue;
+                            }
+                        }
+                        fast_geo_static_rows += sp.rows.len();
+                        fast_geo_static_pages.push(sp.clone());
+                    }
                 }
                 if !entry.columns.is_empty() {
                     batches.push(RenderBatch::Shared(entry.columns.clone()));

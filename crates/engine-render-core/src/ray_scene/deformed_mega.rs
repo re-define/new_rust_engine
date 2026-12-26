@@ -45,7 +45,7 @@ const MAX_DEFORMED_VERTS: usize = 1_048_576;
 const MAX_MESHLET_VERTS_U32: u32 = engine_gpu_abi::dag_limits::MAX_MESHLET_VERTS as u32;
 const MAX_MESHLET_TRIS_U32: u32 = engine_gpu_abi::dag_limits::MAX_MESHLET_TRIS as u32;
 const DEFORMED_VERTEX_BYTES: u64 = 32;
-const POSE_HEADER_BYTES: u64 = 48;
+const POSE_HEADER_BYTES: u64 = 32;
 
 #[derive(Clone, Copy)]
 pub(crate) struct DeformPipelines {

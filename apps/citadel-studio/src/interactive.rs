@@ -25,7 +25,6 @@ pub(super) fn run_interactive_studio(
             _ => engine_ui::PanelId::CHUNKS,
         },
     };
-    let [width, height] = run.size;
     let npcs = run.npcs;
     let (ui_bridge, mut engine_bridge) = create_ui_bridge();
     let (surf_tx, surf_rx) = crossbeam_channel::bounded::<Result<PreparedSurface>>(1);
@@ -107,12 +106,20 @@ pub(super) fn run_interactive_studio(
                 engine.studio.use_scene_camera = controller.following_scene();
                 engine.studio.camera_fly_speed = controller.speed();
 
-                let cel = clock.publish_daylight(
+                let mut cel = clock.publish_daylight(
                     &mut engine.sim.world, engine.studio.hour_override, engine.studio.day_cycle_enabled, input,
                 );
-                let offset = jitter(engine.frame_time().frame_id as u32, width, height);
+                if let Some(wind) = engine.studio.wind_override {
+                    cel.wind_strength = wind;
+                }
+                let live_size = if engine.studio.viewport_extent[0] > 0 && engine.studio.viewport_extent[1] > 0 {
+                    engine.studio.viewport_extent
+                } else {
+                    run.size
+                };
+                let offset = jitter(engine.frame_time().frame_id as u32, live_size[0], live_size[1]);
                 let cam = make_camera(
-                    scene.camera(), view, run.size, engine.studio.viewport_extent, &cel, offset,
+                    scene.camera(), view, live_size, live_size, &cel, offset,
                 );
                 if let Err(e) = engine.step_frame(cam, input, false, Some(&mut engine_bridge), cel.phase) {
                     eprintln!("step_frame error: {e:#}");

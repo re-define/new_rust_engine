@@ -4,20 +4,8 @@
 use crate::modes::ModeId;
 use crate::mover::{MoverSyncState, ProposedMove};
 use engine_core::{EntityId, GameplayTag, GameplayTagContainer, GameplayTagRegistry};
-use glam::{DVec3, Vec3};
+use glam::Vec3;
 use serde::{Deserialize, Serialize};
-
-/// Cached ground sweep result stored on [`SimBlackboard`] (mirrors UE6 `FFloorCheckResult`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct FloorCheckResult {
-    pub blocking_hit: bool,
-    pub walkable_floor: bool,
-    pub floor_dist: f32,
-    pub hit_normal: Vec3,
-    pub surface_normal: Vec3,
-    pub hit_point: DVec3,
-    pub support_entity: Option<EntityId>,
-}
 
 /// Cached moving-platform base state for tangential velocity inheritance on departure
 /// (mirrors UE6 `FRelativeBaseInfo` / `UBasedMovementUtils`).
@@ -32,7 +20,6 @@ pub struct RelativeBaseAnchor {
 /// Snapshotted and restored atomically with `MoverCheckpoint`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimBlackboard {
-    pub last_floor: FloorCheckResult,
     pub relative_base: Option<RelativeBaseAnchor>,
     pub active_tags: GameplayTagContainer,
     pub speed_scale: f32,
@@ -43,7 +30,6 @@ pub struct SimBlackboard {
 impl Default for SimBlackboard {
     fn default() -> Self {
         Self {
-            last_floor: FloorCheckResult::default(),
             relative_base: None,
             active_tags: GameplayTagContainer::new(),
             speed_scale: 1.0,
@@ -70,17 +56,6 @@ impl SimBlackboard {
         self.scalars
             .iter()
             .find_map(|&(k, v)| (k == hash).then_some(v))
-    }
-
-    #[inline]
-    pub fn remove_scalar(&mut self, key: &str) -> bool {
-        let hash = engine_core::fnv1a_64(key.as_bytes());
-        if let Some(pos) = self.scalars.iter().position(|&(k, _)| k == hash) {
-            self.scalars.swap_remove(pos);
-            true
-        } else {
-            false
-        }
     }
 
     /// Recompute aggregate modifier outputs (`active_tags`, `speed_scale`, `capsule_half_height_override`).
@@ -119,13 +94,12 @@ pub struct JumpImpulseEffect {
 }
 
 impl InstantMovementEffect for JumpImpulseEffect {
-    fn apply(&self, state: &mut MoverSyncState, blackboard: &mut SimBlackboard) {
+    fn apply(&self, state: &mut MoverSyncState, _blackboard: &mut SimBlackboard) {
         state.velocity.y = self.upward_speed;
         state.grounded = false;
         state.support = None;
         state.active_mode = ModeId::FALLING;
         state.mode_time = 0.0;
-        blackboard.last_floor.walkable_floor = false;
     }
 }
 
@@ -149,28 +123,6 @@ impl InstantMovementEffect for KnockbackImpulseEffect {
             state.active_mode = ModeId::FALLING;
             state.mode_time = 0.0;
         }
-    }
-}
-
-/// Built-in instant rollback-safe position/orientation teleport effect.
-#[derive(Clone, Copy, Debug)]
-pub struct TeleportEffect {
-    pub position: DVec3,
-    pub orientation: Option<glam::Quat>,
-    pub reset_velocity: bool,
-}
-
-impl InstantMovementEffect for TeleportEffect {
-    fn apply(&self, state: &mut MoverSyncState, blackboard: &mut SimBlackboard) {
-        state.position = self.position;
-        if let Some(rot) = self.orientation {
-            state.orientation = rot.normalize();
-        }
-        if self.reset_velocity {
-            state.velocity = Vec3::ZERO;
-        }
-        state.support = None;
-        blackboard.relative_base = None;
     }
 }
 

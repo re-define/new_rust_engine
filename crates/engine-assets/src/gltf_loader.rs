@@ -41,22 +41,6 @@ pub fn load_image_texture(
     ))
 }
 
-pub fn load_gltf_scene(
-    registry: &AssetRegistry,
-    prefix: &str,
-    path: &Path,
-    default_shading: ShadingModel,
-) -> Result<GltfSceneData> {
-    load_gltf_scene_with_options(
-        registry,
-        prefix,
-        path,
-        default_shading,
-        false,
-        MaterialFlags::NONE,
-    )
-}
-
 #[derive(Clone, Copy, Debug)]
 struct UvTransform2D {
     offset: [f32; 2],
@@ -184,16 +168,12 @@ fn import_gltf_with_khr_uv(path: &Path) -> Result<ImportedGltf> {
     Ok((doc, buffers, images, mat_uv_xforms))
 }
 
-/// Extended glTF 2.0 loader supporting automatic 12-bone skeletal foliage wind rigging
-/// (`skin_as_foliage = true`, zero vertex WPO!), native `KHR_texture_transform` UV baking,
-/// and generic extra `MaterialFlags` (e.g. `MaterialFlags::TOP_COAT`).
-pub fn load_gltf_scene_with_options(
+/// Load a glTF 2.0 scene with native `KHR_texture_transform` UV baking into `AssetRegistry`.
+pub fn load_gltf_scene(
     registry: &AssetRegistry,
     prefix: &str,
     path: &Path,
     default_shading: ShadingModel,
-    skin_as_foliage: bool,
-    extra_mat_flags: MaterialFlags,
 ) -> Result<GltfSceneData> {
     let (doc, buffers, images, mat_uv_xforms) = import_gltf_with_khr_uv(path)?;
 
@@ -294,7 +274,7 @@ pub fn load_gltf_scene_with_options(
         } else {
             default_shading
         };
-        let mut flags = extra_mat_flags;
+        let mut flags = MaterialFlags::NONE;
         if mat.double_sided() || shading == ShadingModel::FOLIAGE {
             flags |= MaterialFlags::DOUBLE_SIDED;
         }
@@ -376,25 +356,8 @@ pub fn load_gltf_scene_with_options(
         skeletons.push(skel);
     }
 
-    // Compute foliage bounds per mesh so variants in one file can use different bind poses.
     let mut mesh_prims = MeshPrimitives::new();
     for mesh in doc.meshes() {
-        let mut foliage_bounds = (f32::INFINITY, f32::NEG_INFINITY, 0.05f32);
-        if skin_as_foliage {
-            for prim in mesh.primitives() {
-                let reader = prim.reader(|b| Some(&buffers[b.index()]));
-                if let Some(positions) = reader.read_positions() {
-                    for p in positions {
-                        foliage_bounds.0 = foliage_bounds.0.min(p[1]);
-                        foliage_bounds.1 = foliage_bounds.1.max(p[1]);
-                        foliage_bounds.2 = foliage_bounds.2.max(p[0].hypot(p[2]));
-                    }
-                }
-            }
-            if !foliage_bounds.0.is_finite() {
-                foliage_bounds = (0.0, 1.0, 0.5);
-            }
-        }
         let mut prim_list = Vec::new();
         for (pidx, prim) in mesh.primitives().enumerate() {
             let reader = prim.reader(|b| Some(&buffers[b.index()]));
@@ -440,22 +403,9 @@ pub fn load_gltf_scene_with_options(
                 indices,
                 bounds_center: [0.0; 3],
                 bounds_radius: 0.0,
-                flags: if skin_as_foliage {
-                    crate::types::MeshFlags::DAG_ELIGIBLE
-                        | crate::types::MeshFlags::ALLOW_VOXEL_FALLBACK
-                } else {
-                    crate::types::MeshFlags::DAG_ELIGIBLE
-                },
+                flags: crate::types::MeshFlags::DAG_ELIGIBLE,
                 bake_surface: None,
             };
-            if skin_as_foliage && asset.joints.is_empty() {
-                crate::foliage::skin_foliage_mesh_in_bounds(
-                    &mut asset,
-                    foliage_bounds.0,
-                    foliage_bounds.1,
-                    foliage_bounds.2,
-                );
-            }
             asset.compute_bounds();
             let mat_h = prim
                 .material()

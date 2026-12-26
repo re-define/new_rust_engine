@@ -29,8 +29,8 @@ pub struct BakeSceneReport {
 }
 
 /// Deduplicate all DAG-eligible meshes in `assets` against `seen_hashes`, bake canonical
-/// CRC32-verified `.ndag` caches in parallel on `workers`, generate MegaGeometry cluster
-/// templates, and bake all referenced material textures into `.vtex` archives.
+/// CRC32-verified `.ndag` caches in parallel on `workers`, and bake all referenced material
+/// textures into `.vtex` archives.
 pub fn bake_assets_for_registry(
     assets: &AssetRegistry,
     workers: &WorkerPool,

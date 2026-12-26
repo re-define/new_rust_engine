@@ -1,7 +1,6 @@
 //! The render partition owns immutable blocks, independently of the ECS cells.
 //! Only the selected block handles cross the game/render thread boundary.
 mod aggregate;
-pub use aggregate::HlodLayerType;
 pub use aggregate::cache::ReductionCache;
 pub mod archive;
 mod build;

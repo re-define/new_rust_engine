@@ -99,10 +99,6 @@ pub struct StudioView {
 }
 
 impl StudioView {
-    pub fn new(bridge: UiBridge, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::new_with_options(bridge, StudioLaunchOptions::default(), window, cx)
-    }
-
     pub fn new_with_options(
         bridge: UiBridge,
         options: StudioLaunchOptions,
@@ -509,14 +505,6 @@ impl Render for StudioView {
             .child(header)
             .child(body)
     }
-}
-
-/// Launch interactive `gpui` Studio window hosting the Vulkan ViewportSurface, Free-Fly Camera & HUD.
-pub fn launch_gpui_studio(
-    bridge: UiBridge,
-    on_viewport_ready: impl FnOnce(Rc<dyn ViewportSurface>) + 'static,
-) {
-    launch_gpui_studio_with_options(bridge, StudioLaunchOptions::default(), on_viewport_ready);
 }
 
 /// Launch interactive `gpui` Studio window with custom initial panel & optional auto-close frame count.

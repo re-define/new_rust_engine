@@ -260,7 +260,8 @@ pub enum CompiledPassSubmit {
     ParallelSecondary {
         name: Cow<'static, str>,
         barriers: BarrierPlan,
-        pass_count: u32,
+        barriers_input: u32,
+        barriers_submitted: u32,
         bind_calls_saved: u32,
         secondary_cmds: Vec<CommandBufferHandle>,
     },

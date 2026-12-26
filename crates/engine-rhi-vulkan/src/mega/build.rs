@@ -225,10 +225,4 @@ impl BuildResources {
         self.0.push((b, false));
         address
     }
-
-    pub fn keep_writable(&mut self, b: GpuBuffer) -> u64 {
-        let address = b.device_address;
-        self.0.push((b, true));
-        address
-    }
 }

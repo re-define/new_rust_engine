@@ -333,14 +333,6 @@ impl ScratchBuffers {
     }
 }
 
-/// Summary returned by `ClasPagePool::sync_pages` for downstream pools.
-#[derive(Default)]
-pub(crate) struct ClasSyncResult {
-    pub built_clusters: u32,
-    pub built_templates: u32,
-    pub cleared_pages: u32,
-}
-
 #[derive(Default)]
 struct CompactArena {
     slabs: Vec<ClasSlab>,
@@ -453,7 +445,6 @@ pub(crate) struct ClasPagePool {
     stream_tpl_pages: u32,
     tpl_arena: CompactArena,
     has_any_skin_pages: bool,
-    total_clusters_built: u64,
 }
 
 impl ClasPagePool {
@@ -906,9 +897,9 @@ impl ClasPagePool {
         frame_slot: usize,
         cur_tl: u64,
         deferred: &DeferredDeletionQueue,
-    ) -> Result<ClasSyncResult> {
+    ) -> Result<()> {
         if d.mega_device().is_none() {
-            return Ok(ClasSyncResult::default());
+            return Ok(());
         }
         let retire_tl = cur_tl + MAX_FRAMES_IN_FLIGHT as u64;
 
@@ -970,7 +961,7 @@ impl ClasPagePool {
         }
 
         if events.is_empty() {
-            return Ok(ClasSyncResult::default());
+            return Ok(());
         }
 
         let mut evictions: Vec<u32> = Vec::new();
@@ -1000,7 +991,6 @@ impl ClasPagePool {
         self.clas_arena.retire_empty(retire_tl, deferred);
         self.tpl_arena.retire_empty(retire_tl, deferred);
 
-        let mut res = ClasSyncResult::default();
         let root_clas_bda = self.root_clas_bda();
         let stream_clas_bda = self.stream_clas_bda();
         let root_tpl_bda = self.root_tpl_bda();
@@ -1048,7 +1038,6 @@ impl ClasPagePool {
                 GpuCommand::compute(pipes.clear_pages, &pc, [evictions.len() as u32, 1, 1]),
                 false,
             );
-            res.cleared_pages = evictions.len() as u32;
         }
 
         let mut clas_jobs: Vec<ClasClusterJob> = Vec::new();
@@ -1086,7 +1075,7 @@ impl ClasPagePool {
         }
 
         if clas_jobs.is_empty() && tpl_jobs.is_empty() {
-            return Ok(res);
+            return Ok(());
         }
 
         let bank_ids: Vec<_> = geom
@@ -1134,10 +1123,6 @@ impl ClasPagePool {
             retire_tl,
             deferred,
         )?;
-
-        res.built_clusters = clas_jobs.len() as u32;
-        res.built_templates = tpl_jobs.len() as u32;
-        self.total_clusters_built += u64::from(res.built_clusters);
-        Ok(res)
+        Ok(())
     }
 }

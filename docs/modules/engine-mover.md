@@ -11,7 +11,7 @@
 `engine-mover` 对标 Unreal Engine Mover 2.0 数据驱动运动架构，承担四项核心职责：
 
 1. **纯值权威同步状态、开放式运动模式状态机、可插拔转换与子步时间退还（`MoverSyncState` / `MovementMode` / `MovementTransition` / `RemainingMs`）**：以纯数据 `MoverSyncState` 承载角色脚底大世界坐标、朝向、速度、接地法线与支撑实体，内置 `WalkingMode`、`FallingMode`、`SlidingMode`、`TraversalMode` 并支持开放 `ModeId(u32)`（`>= 1024`）；提供全局与按模式可插拔 `MovementTransition` 管线与 `RemainingMs` 步内时间退还循环（每固定步最多 `MAX_SUBSTEP_REFUNDS = 3` 次模式交接，严格守恒单步总时长 `FIXED_DT` 且每固定步至多触发一次 `StepGraph` 握手）。
-2. **即时效应、持久化修改器、回滚安全黑板与可回滚分层运动（`InstantMovementEffect` / `MovementModifier` / `SimBlackboard` / `LayeredMove`）**：提供步前原子执行的 `InstantMovementEffect`（内置 `JumpImpulseEffect`、`KnockbackImpulseEffect`、`TeleportEffect`）、支持基于 `GameplayTagRegistry` 精确/层级取消的持久或定时 `MovementModifier`（内置统一姿态缩高与速度缩放的 `StanceModifier`）、可随 `MoverCheckpoint` 原子回滚的 `SimBlackboard`（缓存 `FloorCheckResult`、`RelativeBaseAnchor`、`active_tags`、`speed_scale`、`capsule_half_height_override` 与确定性哈希标量表），以及按 `MixMode::{Additive, Override, Blend(w)}` 叠加的 `LayeredMove`（`DashMove`）。
+2. **即时效应、持久化修改器、回滚安全黑板与可回滚分层运动（`InstantMovementEffect` / `MovementModifier` / `SimBlackboard` / `LayeredMove`）**：提供步前原子执行的 `InstantMovementEffect`（内置 `JumpImpulseEffect`、`KnockbackImpulseEffect`）、支持基于 `GameplayTagRegistry` 精确/层级取消的持久或定时 `MovementModifier`（内置统一姿态缩高与速度缩放的 `StanceModifier`）、可随 `MoverCheckpoint` 原子回滚的 `SimBlackboard`（缓存 `RelativeBaseAnchor`、`active_tags`、`speed_scale`、`capsule_half_height_override` 与确定性哈希标量表），以及按 `MixMode::{Additive, Override, Blend(w)}` 叠加的 `LayeredMove`（`DashMove`）。
 3. **确定性子步扫掠滑移、移动平台离地动量继承、动态刚体反作用力与四阶段几何翻越（`apply_support_carry` / `sweep_and_slide` / `resolve_ground_support` / `GroundReactionConfig` & `traversal`）**：基于无锁只读 `PhysicsSceneQuery`（及 `SubstepQuery`）在接地步首调用 `apply_support_carry` 继承移动/旋转平台的刚体位移与偏航增量并记录 `RelativeBaseAnchor`，起跳或走出平台边缘时按 `inherit_moving_base_velocity` 自动继承切向线速度与向上抬升速度（对标 UE6 `BasedMovementUtils`）；随后对标 UE6 `UGroundMovementUtils` + `UFloorQueryUtils` + `FMovementRecord` 执行 4 次迭代胶囊体扫掠（分离 `total_delta` 与 `relevant_delta`）、斜坡切面偏转、接地自动跨阶与踏面法线探针、立面缩径防刮蹭与悬崖栖息半径判定、滑铲与 `StanceModifier` 净空球检测、四阶段 Vault/Mantle 探测与全路径胶囊体预演，并支持可选 `GroundReactionConfig`（对标 UE6 `ChaosMover`）向所站立或顶推的 `BodyKind::Dynamic` 刚体发射受 `radial_force_limit` 限幅的双向重力/水平反作用冲量。
 4. **2.0 秒回滚安全轨迹历史、模式推演未来预测与双模根运动桥接**：维护 120 帧（`2.0 s`）回滚安全 `TrajectoryHistory` 环形缓冲，利用当前活跃 `MovementMode::generate_move` 执行 36 步（`0.6 s`）前向推演与可选贴墙偏转预判（`predict_wall_deflection`），输出包含过去 `[-0.6, -0.4, -0.2] s`、未来 `[+0.2, +0.4, +0.6] s` 与 `TrajectoryAnalysis`（`is_stopping` / `is_pivoting > 110°` / `projected_stop_offset` / `wall_deflected`）的完整 `TrajectoryPrediction`，同时支持无状态 `MotionProgram`（`mover_actions`）、有状态固定步 `StepGraph` 与零堆稳态 `ReportStorage`。
 
@@ -25,7 +25,7 @@ crates/engine-mover/src/
 ├── activation.rs       # MoverActivationConfig (默认 128 m / 144 m XZ 滞回激活带)
 ├── modes.rs            # ModeId(u32), MoveContext, MovementMode trait 及 Walking/Falling/Traversal/Sliding 实现
 ├── transitions.rs      # MAX_SUBSTEP_REFUNDS(3), TransitionEvalResult, 可插拔 MovementTransition trait
-├── modifiers.rs        # FloorCheckResult, RelativeBaseAnchor, SimBlackboard, InstantMovementEffect, MovementModifier 与 StanceModifier
+├── modifiers.rs        # RelativeBaseAnchor, SimBlackboard, InstantMovementEffect, MovementModifier 与 StanceModifier
 ├── trajectory.rs       # 2.0 s TrajectoryHistory 环形缓冲, 36 步模式推演 predict_with_query, 贴墙预判与 TrajectoryAnalysis
 ├── layered.rs          # SnapshotLayer, LayerFlags, LayeredMove trait 与内置 DashMove
 ├── traversal.rs        # can_stand 滑铲/Stance 起身净空球检测, probe_traversal 四阶段探测, admissible 预演与差分根步进
@@ -45,7 +45,7 @@ crates/engine-mover/src/
   - 默认站立胶囊体 `capsule_half_height = 0.55 m`、`capsule_radius = 0.30 m`（总高 `1.70 m`；滑铲时半高缩至 `0.20 m`），`max_step_height = 0.28 m`，`max_jumps = 2`，`jump_speed = 5.6 m/s`。
   - `MovementFrame` 维护跨 0 步高刷渲染帧的 3 位按键上升沿锁存器 `pending_buttons`（`jump | vault | slide`，确保高帧率下按键边沿绝不漏触发或重触发）、未消费外部根位移 `pending_root`、稳态 `>= 60 FPS` 零堆内联存储 + 溢出复用的 `ReportStorage`、动作游标 `Player` 以及供渲染插值 `display_pose(alpha)` 使用的上一子步姿态 `previous`。
 - **`SimBlackboard`、`GroundReactionConfig` 与 `MoverCheckpoint`**：
-  - `SimBlackboard` 集中存储当前地面探测 `FloorCheckResult`、移动平台锚点 `RelativeBaseAnchor`、聚合标签 `active_tags: GameplayTagContainer`、`speed_scale`、`capsule_half_height_override` 与确定性哈希标量表；
+  - `SimBlackboard` 集中存储移动平台锚点 `RelativeBaseAnchor`、聚合标签 `active_tags: GameplayTagContainer`、`speed_scale`、`capsule_half_height_override` 与确定性哈希标量表；
   - `GroundReactionConfig`（默认关闭，`character_mass_kg = 80.0`、`fractional_ground_reaction = 0.5`、`radial_force_limit = 1200.0 N`）控制向 `BodyKind::Dynamic` 支撑面与顶推刚体发射受限幅的反作用冲量（由 `drain_reactions()` 汇总并经 `engine-runtime` 注入 `PhysicsInputBuffer::impulses`）；
   - `MoverCheckpoint` 深拷贝 `MoverSyncState`、`SimBlackboard`、2.0 s `TrajectoryHistory`、活跃 `LayeredMove`、队列中的 `InstantMovementEffect`、全部 `MovementModifier` 与 `Player` 动画游标（零物理句柄持有），支持本地预测回滚完全重演。
 

@@ -372,12 +372,6 @@ impl RdgImageAccess {
     }
 
     #[inline]
-    pub const fn with_aspect(mut self, aspect: ImageAspect) -> Self {
-        self.aspect = Some(aspect);
-        self
-    }
-
-    #[inline]
     pub const fn with_overwrite(mut self, overwrite: bool) -> Self {
         self.full_overwrite = overwrite;
         self
@@ -885,36 +879,16 @@ impl GpuSystemGraph {
         self.debug = debug;
     }
 
-    pub fn debug_config(&self) -> RdgDebugConfig {
-        self.debug
-    }
-
     pub fn set_async_compute_enabled(&mut self, enabled: bool) {
         self.debug.enable_async_compute = enabled;
-    }
-
-    pub fn set_compute_ray_query_enabled(&mut self, enabled: bool) {
-        self.debug.enable_compute_ray_query = enabled;
-    }
-
-    pub fn set_transfer_queue_enabled(&mut self, enabled: bool) {
-        self.debug.enable_transfer_queue = enabled;
     }
 
     pub fn set_split_barriers_enabled(&mut self, enabled: bool) {
         self.debug.enable_split_barriers = enabled;
     }
 
-    pub fn set_render_pass_merge_enabled(&mut self, enabled: bool) {
-        self.debug.enable_render_pass_merge = enabled;
-    }
-
     pub fn set_clobber_resources(&mut self, enabled: bool) {
         self.debug.clobber_resources = enabled;
-    }
-
-    pub fn set_transient_saved_bytes(&mut self, saved_bytes: u64) {
-        self.transient_image_saved_bytes = saved_bytes;
     }
 
     #[allow(clippy::too_many_arguments)]

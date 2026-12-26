@@ -69,8 +69,8 @@ pub struct GpuStreamStats {
     /// Retired feedback for traditional main-view draws, including Hi-Z recovery.
     pub effective_indexed_tris_main: u32,
     pub static_blocks: StaticBlockStats,
-    /// Unique deformed plant poses, their triangle count, placements and cold builds.
-    pub ray_wind: [u32; 4],
+    /// Unique deformed plant poses, their triangle count, and matched placements.
+    pub ray_wind: [u32; 3],
     /// `[emitted_dyn, capacity, dropped_dyn]` in `PersistentRayPool`.
     pub ray_dyn_instances: [u32; 3],
     /// Every surface in this frame's hardware TLAS is opaque and uses a fixed program.
@@ -195,7 +195,6 @@ pub struct GpuStreamStats {
     pub geom_stream_pages_resident: u32,
     pub geom_stream_pages_capacity: u32,
     pub geom_pages_uploaded_this_frame: u32,
-    pub geom_pages_evicted_this_frame: u32,
     pub geom_total_pages_streamed: u64,
     pub geom_total_pages_evicted: u64,
     pub geom_total_pages_retired: u64,

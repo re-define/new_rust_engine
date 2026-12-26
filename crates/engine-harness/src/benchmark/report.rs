@@ -396,10 +396,9 @@ pub(super) fn print_summary(
         transition,
         _,
     ] = r.blocks.map(|v| v as f64 / n);
-    let [poses, triangles, plants, _] = r.wind.map(|v| v as f64 / n);
+    let [poses, triangles, plants] = r.wind.map(|v| v as f64 / n);
     println!(
-        "Ray wind        : {poses:.2} poses/f | {triangles:.0} triangles/f | {plants:.1} placements/f | {} cold builds",
-        r.wind[3]
+        "Ray wind        : {poses:.2} poses/f | {triangles:.0} triangles/f | {plants:.1} placements/f"
     );
     println!(
         "Ray TLAS dyn    : {:.0}/f (peak {} / cap {}) | dropped {}",

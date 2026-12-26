@@ -13,7 +13,7 @@ fn indirect_blas_tags_and_wind_strength_are_disjoint_and_monotonic() {
     assert_eq!(static_tag & DEFORM_BLAS_TAG_BIT, 0);
     assert_ne!(deform_tag & DEFORM_BLAS_TAG_BIT, 0);
     assert_eq!(deform_tag & DAG_BLAS_TAG_BIT, 0);
-    assert_eq!(DeformedMegaPool::pose_header_bda(0x1000, 3), 0x1000 + 3 * 48);
+    assert_eq!(DeformedMegaPool::pose_header_bda(0x1000, 3), 0x1000 + 3 * 32);
 
     assert_eq!(wind_strength(0.0), 1.0);
     assert_eq!(wind_strength(WIND_INNER_M), 1.0);

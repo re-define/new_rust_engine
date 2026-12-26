@@ -34,7 +34,6 @@ fn directory() -> Vec<Arc<StaticPage>> {
             center: DVec3::ZERO,
             radius: 1.,
             max_scale: 1.,
-            layer_type: Default::default(),
         })
     })
     .collect()

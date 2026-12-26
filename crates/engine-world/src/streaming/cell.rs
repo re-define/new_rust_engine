@@ -19,15 +19,15 @@ const MAX_LAYER: u64 = 512 * 1024 * 1024;
 impl ChunkBlueprint {
     pub fn write_binary(&self, mut dst: impl Write) -> Result<()> {
         validate_shared(self.coord, &self.shared_entities)?;
-        validate_rows(self.coord, &self.proxy_entities)?;
         validate_rows(self.coord, &self.detail_entities)?;
         if let Some(ref fg) = self.fast_geo {
             ensure!(fg.coord == self.coord, "FastGeoPage coordinate mismatch");
             fg.validate()?;
         }
+        let empty_legacy_proxy: &[EntitySpawnDesc] = &[];
         let layers = [
             postcard::to_stdvec(&self.shared_entities)?,
-            postcard::to_stdvec(&self.proxy_entities)?,
+            postcard::to_stdvec(empty_legacy_proxy)?,
             postcard::to_stdvec(&self.detail_entities)?,
             postcard::to_stdvec(&self.fast_geo.as_deref())?,
         ];
@@ -40,7 +40,7 @@ impl ChunkBlueprint {
             let len = payload.len() as u64;
             ensure!(len <= MAX_LAYER, "chunk layer too large");
             dst.write_all(&len.to_le_bytes())?;
-            dst.write_all(&crc32fast::hash(payload).to_le_bytes())?;
+            dst.write_all(&engine_assets::crc32(payload).to_le_bytes())?;
         }
         for layer in layers {
             dst.write_all(&layer)?;
@@ -146,7 +146,7 @@ fn decode(
         drop(read);
         let _decode = trace.and_then(|t| t.span("IO", "DecodeCell"));
         ensure!(
-            crc32fast::hash(&payload) == crc,
+            engine_assets::crc32(&payload) == crc,
             "chunk layer {index} checksum failed"
         );
         Ok(payload)
@@ -215,7 +215,6 @@ mod tests {
         let bp = ChunkBlueprint {
             coord: IVec3::NEG_X,
             shared_entities: vec![EntitySpawnDesc::default()],
-            proxy_entities: vec![EntitySpawnDesc::default()],
             detail_entities: vec![EntitySpawnDesc {
                 name: "杉木🌲".into(),
                 world_position: DVec3::new(12345678.125, 3., -4.3),

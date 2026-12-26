@@ -43,7 +43,7 @@ crates/engine-rhi/src/
 - **四级光线追踪能力阶梯 `RayTracingTier` 与 `RayTracingCapabilities`（`encoder.rs`）**：
   - `None`：不支持 `ray_query` 或 `acceleration_structure`；
   - `StandardKhr`：标准 `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`（兼容 AMD RDNA / Intel Arc / NVIDIA）；
-  - `ClusterAccelerated`：额外支持集群级底层加速结构（`VK_NV_cluster_acceleration_structure`）与可选空间分区顶层加速结构（`partitioned_acceleration` / `max_partition_count`，对应 `VK_NV_partitioned_acceleration_structure`）；
+  - `ClusterAccelerated`：额外支持集群级底层加速结构（`VK_NV_cluster_acceleration_structure`）与可选空间分区顶层加速结构（`partitioned_acceleration`，对应 `VK_NV_partitioned_acceleration_structure`）；
   - `PathTracingSer`：同时具备硬件光追管线与着色器执行重排序（Shader Execution Reordering）。
 - **`CompiledPassSubmit` 13 类执行原语（`commands.rs`）**：
   `External`（DLSS/NGX 等原生内核 + 计算回退）、`Acceleration`、`GraphicsSecondary`、`ParallelSecondary`、`ComputeDispatch`、`ComputeDispatchIndirect`、`CopyImageToBuffer`、`BarrierOnly`、`ClearColorImage`、`FillBuffer`、`CopyBuffer`、`SetSplitEvent`、`WaitSplitEvent`。

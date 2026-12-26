@@ -111,32 +111,8 @@ impl HiGenScheduler {
         }
     }
 
-    pub fn config(&self) -> &HiGenConfig {
-        &self.config
-    }
-
-    pub fn resident_cell_count(&self) -> usize {
-        self.resident.len()
-    }
-
-    pub fn is_resident(&self, key: HiGenCellKey) -> bool {
-        self.resident.contains(&key)
-    }
-
     pub fn last_stats(&self) -> HiGenStats {
         self.last_stats
-    }
-
-    pub fn clear(&mut self) -> Vec<HiGenDelta> {
-        let mut out = Vec::with_capacity(self.resident.len());
-        for key in self.resident.drain() {
-            out.push(HiGenDelta::Cleaned {
-                key,
-                page_tag: key.fast_geo_page_tag(),
-            });
-        }
-        self.last_stats = HiGenStats::default();
-        out
     }
 
     /// Advance runtime generation & cleanup around `(camera_pos, camera_forward)`.
@@ -264,16 +240,19 @@ impl HiGenScheduler {
                     break;
                 }
                 let origin = [key.coord[0] as f32 * s, key.coord[1] as f32 * s];
-                let cell_seed = self.config.world_seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                    ^ ((key.tier as u64) << 56)
-                    ^ ((key.coord[0] as u64 & 0xffff_ffff) << 24)
-                    ^ (key.coord[1] as u64 & 0xffff_ffff);
+                // Keep a tier-shared world seed (WITHOUT mixing `key.coord`) so `evaluate_pcg_chunk_ex`'s
+                // 3x3 halo neighborhood derives identical neighbor candidates via `(ncx, ncz)` across seams!
+                let tier_seed = self
+                    .config
+                    .world_seed
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ ((key.tier as u64) << 56);
                 let placements = evaluate_pcg_chunk_ex(
                     pattern,
                     PcgChunk {
                         origin,
                         size: s,
-                        seed: cell_seed,
+                        seed: tier_seed,
                     },
                     &tier.rules,
                     tier.options,
@@ -391,5 +370,64 @@ mod tests {
                 .count()
                 >= 2
         );
+    }
+
+    #[test]
+    fn adjacent_higen_cells_preserve_cross_seam_poisson_spacing() {
+        let radius = 4.5f32;
+        let rule = BiomeLayerRule {
+            layer_id: 1,
+            min_altitude: 0.0,
+            max_altitude: 100.0,
+            min_normal_y: 0.5,
+            max_normal_y: 1.0,
+            min_shore_dist: 0.0,
+            scale_range: [1.0, 1.0],
+            competition_radius: radius,
+            candidates_per_chunk: 48,
+        };
+        let mut sched = HiGenScheduler::new(HiGenConfig {
+            world_seed: 0x1234_5678,
+            tiers: vec![HiGenTier {
+                grid_size_m: 32.0,
+                generation_radius_m: 64.0,
+                cleanup_radius_m: 96.0,
+                max_cells_per_frame: 16,
+                rules: vec![rule],
+                options: BiomeEvaluationOptions::default(),
+            }],
+            direction_weight: 0.0,
+            max_budget_ms: 100.0,
+        });
+        let deltas = sched.tick(
+            DVec3::new(16.0, 0.0, 16.0),
+            Vec3::X,
+            |_, _| 5.0,
+            |_, _| Vec3::Y,
+            |_, _| 20.0,
+            |_, _| false,
+        );
+        let pts: Vec<Vec3> = deltas
+            .into_iter()
+            .filter_map(|d| match d {
+                HiGenDelta::Generated(b) => Some(b.placements),
+                HiGenDelta::Cleaned { .. } => None,
+            })
+            .flatten()
+            .map(|p| p.position)
+            .collect();
+        assert!(pts.len() >= 20);
+        let min_d2 = (radius - 1e-3).powi(2);
+        for i in 0..pts.len() {
+            for j in (i + 1)..pts.len() {
+                let d2 = (pts[i].x - pts[j].x).powi(2) + (pts[i].z - pts[j].z).powi(2);
+                assert!(
+                    d2 >= min_d2,
+                    "cross-seam Poisson violation: dist={} < {}",
+                    d2.sqrt(),
+                    radius
+                );
+            }
+        }
     }
 }

@@ -75,7 +75,7 @@ pub trait RenderSystem: Send + Sync {
   - 顶层加速结构默认启用单份常驻原地 **PTLAS**（128 m 空间分区 + `PTLAS_PARTITION_GLOBAL` 动态分区，依赖 `rhi_thread/submit.rs` 帧首 `graphics_timeline` 等待确保零数据竞争），并通过环境变量提供双级确定性诊断/跨厂商回退：`NRE_DISABLE_PTLAS=1`（NV CLAS + 共享 `PersistentRayPool` KHR TLAS Refit）与 `NRE_FORCE_KHR_RAY=1`（全量厂商无关 `VK_KHR_acceleration_structure` BLAS + TLAS，经 `.ndag` `RootPage` 解包支撑 `ReleaseAfterGpuUpload`）。
 
 ### 3.3 纯 CPU `SimRuntime` / `SceneHost`、全生命周期 `EnginePlugin` 与无 UI 裁剪契约（`engine-sim` / `engine-runtime` / `engine-harness` / `citadel-studio`）
-- `engine-sim` 现承载完整的纯 CPU 零 GPU 仿真与提取引擎 `SimRuntime`（含 `SimConfig`、`SimStepOptions`、`SimFrameOutcome`、`step_frame`、`step_cpu`、`load_scene`、`ExtractionCache` 与 `WorldSystemGraph` 17 阶段 `BuiltinStep` 分发），以及宿主无关的 `SceneHost` trait（由 `CpuSceneContext`、`SimRuntime` 与 `EngineRuntime` 共同实现）与 `SceneBuilder<'a>`；场景包仅依赖 `engine-sim` + `engine-render-api`，`ScenePackage::build_cpu`、`SimRuntime::load_scene` 与 `engine_runtime::load_scene` 100% 复用同一装配闭包。
+- `engine-sim` 现承载完整的纯 CPU 零 GPU 仿真与提取引擎 `SimRuntime`（含 `SimConfig`、`SimStepOptions`、`SimFrameOutcome`、`step_frame`、`step_cpu`、`load_scene`、`ExtractionCache` 与 `WorldSystemGraph` 16 阶段 `BuiltinStep` 分发），以及宿主无关的 `SceneHost` trait（由 `CpuSceneContext`、`SimRuntime` 与 `EngineRuntime` 共同实现）与 `SceneBuilder<'a>`；场景包仅依赖 `engine-sim` + `engine-render-api`，`ScenePackage::build_cpu`、`SimRuntime::load_scene` 与 `engine_runtime::load_scene` 100% 复用同一装配闭包。
 - `EngineRuntime` 瘦身为组合式 GPU 总装根（`sim: SimRuntime` + `render_thread: RenderThread` + `reconstruction: Reconstruction` + `studio: StudioState`），将编辑器/UI 状态剥离至 `StudioState`；`EnginePlugin` 升级为全生命周期协议（`build_render(&mut RenderSystemGraph)` 通过 `EngineConfig::with_plugin` 在 `RenderThread` 校验和瞬态装箱前注入自定义 `RenderSystem` 与 `declare_transient_image`，`build(&mut PluginApp)` 在游戏线程注册 ECS/Extractor/`UiCommand`）。
 - `engine-harness` 承接全部无头评测与采集流程（`camera`、`benchmark`、`graphs::capture_system_graphs`、`capture::{run_shots, run_flicker_audit, run_video_capture}`），且仅依赖 `engine-runtime` + 零 Vulkan `engine-render-api`（移除 `engine-uaf`/`engine-assets`/`engine-render-core` 直连）；`citadel-studio` 的 `engine-ui` 与 `crossbeam-channel` 均为可选 Cargo Feature `ui`（`--no-default-features` 编译零 `gpui` 纯无头二进制）。
 
@@ -93,8 +93,8 @@ pub trait RenderSystem: Send + Sync {
 | **角色运动模式** | `ModeId(pub u32)` / `MovementMode` | `MoverComponent::custom_modes` | 内置 `0..=4`，自定义模式 `>= 1024`（支持编译期 FNV-1a `ModeId::from_name`） |
 | **动画状态与算子** | `AnimState(pub u32)` / `AnimOp` / `PoseTrait` | `ProgramRegistry` | 内置状态 `0..=10`，自定义 `>= 1024`；支持自定义 JSON 求值图节点与 StateTree 任务 |
 | **可视化调试视图** | `DebugViewId(pub u32)` / `DebugViewDesc` | `debug_view_registry()` (`engine-telemetry`) | 内置 `0..=7`，任意 `render-*` 插件动态注册 `>= 8` 自定义视图并自动暴露到 UI/CLI |
-| **编辑器控制命令** | `UiCommand::custom(cmd)` | `UiCommandRegistry` (`EnginePlugin`) | 14 类内置命令之外支持任意 `TypeId` 强类型命令处理器 |
-| **编辑器工作台面板** | `PanelId(&'static str)` / `StudioPanel` | `launch_gpui_studio_with_panels` | 5 个内置面板之外支持宿主注入任意 GPUI 遥测面板 |
+| **编辑器控制命令** | `UiCommand::new(cmd)` | `UiCommandRegistry` (`EnginePlugin`) | 13 类内置命令之外支持任意 `TypeId` 强类型命令处理器 |
+| **编辑器工作台面板** | `PanelId(&'static str)` / `StudioPanel` | `StudioView::register_panel` | 5 个内置面板之外支持宿主注入任意 GPUI 遥测面板 |
 | **渲染黑板中间图槽** | `trait BlackboardSlot` | `RenderBlackboard` (`engine-render-api`) | 任意 `render-*` 插件声明强类型槽位并绑定 `prod::*` 写审计，不再膨胀核心结构体字段 |
 | **世界渲染快照扩展** | `trait WorldExtractor` | `SnapshotExtensions` (`engine-sim` / `engine-render-api`) | 任意子系统/场景插件按 `TypeId` 向不可变渲染快照注入只读帧包 |
 | **超分与光线重构** | `trait ReconstructionProvider` + `ExtensionRequest` | `EngineConfig::reconstruction_factory` | 无缝切换原生 GCS TAA 与外部 `render-ngx` DLAA/DLSS-SR/DLSS-RR |

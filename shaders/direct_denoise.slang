@@ -148,7 +148,7 @@ void cs_direct(uint3 gid:SV_GroupID,uint3 tid:SV_GroupThreadID,uint lane:SV_Grou
         output[index]=(DirectRecord)0;
         return;
     }
-    float4 motion=gTextures[pc.motion].Load(int3(px,0));
+    float4 motion=gTextures[pc.io_slot].Load(int3(px,0));
     uint lights=directRevision(cam,s.p);
     float shading=directConfidence(raw);
     DirectHistory history;

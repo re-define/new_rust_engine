@@ -67,7 +67,7 @@ pub struct RayScene {
     fixed_opaque: bool,
     reads: Vec<BufferHandle>,
     selected_wind: HashSet<(AssetId, u32)>,
-    pub(crate) wind_stats: [u32; 4],
+    pub(crate) wind_stats: [u32; 3],
     /// `[emitted_dyn, capacity, dropped_dyn]` for `PersistentRayPool`.
     pub(crate) dyn_stats: [u32; 3],
     /// Per-`prepare` monotonic epoch for direct-mapped L1 touch/BLAS/material caches.
@@ -142,7 +142,7 @@ impl RayScene {
     pub(crate) fn reset(&mut self, demand: crate::config::RayDemand) {
         self.demand = demand;
         self.reads.clear();
-        self.wind_stats = [0; 4];
+        self.wind_stats = [0; 3];
         self.dyn_stats = [0, persistent::RAY_DYN_RESERVED as u32, 0];
         if !demand.any() {
             self.selected_wind.clear();
@@ -238,7 +238,7 @@ impl RayScene {
         slot.resources = BuildResources::default();
 
         // 1. Synchronize Per-Page NV CLAS & Template compacted pool with `.ndag` pages!
-        let _clas_sync = self.clas_pool.sync_pages(
+        self.clas_pool.sync_pages(
             d,
             rdg,
             geom_streaming,

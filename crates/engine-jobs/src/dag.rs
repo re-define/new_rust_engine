@@ -173,15 +173,6 @@ impl<T: Send + 'static> JobHandle<T> {
             Err(payload) => resume_unwind(payload),
         }
     }
-
-    /// Non-blocking poll consuming `T` if already completed; returns `Err(self)` if still running.
-    pub fn try_take(self) -> std::result::Result<T, Self> {
-        if self.is_done() {
-            Ok(self.wait())
-        } else {
-            Err(self)
-        }
-    }
 }
 
 impl WorkerPool {

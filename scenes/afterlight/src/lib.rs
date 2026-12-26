@@ -6,8 +6,6 @@ mod library;
 mod sky;
 mod traffic;
 
-pub use traffic::VehicleTrafficState;
-
 use anyhow::{Context, Result, ensure};
 use engine_core::EntityTags as T;
 use engine_sim::scene::{SceneBuilder, SceneClock, SceneRegistry};

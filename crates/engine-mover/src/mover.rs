@@ -6,8 +6,8 @@ use crate::modes::{
     FallingMode, ModeId, MoveContext, MovementMode, SlidingMode, TraversalMode, WalkingMode,
 };
 use crate::modifiers::{
-    ActiveModifier, FloorCheckResult, InstantMovementEffect, ModifierHandle, MovementModifier,
-    RelativeBaseAnchor, SimBlackboard,
+    ActiveModifier, InstantMovementEffect, ModifierHandle, MovementModifier, RelativeBaseAnchor,
+    SimBlackboard,
 };
 use crate::trajectory::TrajectoryHistory;
 use crate::transitions::{MAX_SUBSTEP_REFUNDS, MovementTransition, TransitionEvalResult};
@@ -340,17 +340,6 @@ impl MoverComponent {
             self.refresh_modifier_blackboard();
         }
         removed
-    }
-
-    #[inline]
-    pub fn active_modifier_count(&self) -> usize {
-        self.modifiers.len()
-    }
-
-    /// Pending clamped dynamic-body reaction impulses collected during this frame's fixed steps.
-    #[inline]
-    pub fn pending_reactions(&self) -> &[(EntityId, Vec3)] {
-        &self.pending_reactions
     }
 
     /// Drain collected dynamic-body reaction impulses to submit into `PhysicsInputBuffer::impulses`.
@@ -1306,20 +1295,10 @@ impl MoverComponent {
                 }
 
                 if let Some((floor_y, normal, support_entity)) = resolved_floor {
-                    let prev_y = self.state.position.y;
                     self.state.position.y = floor_y;
                     self.state.grounded = true;
                     self.state.ground_normal = normal;
                     self.state.support = support_entity;
-                    self.blackboard.last_floor = FloorCheckResult {
-                        blocking_hit: true,
-                        walkable_floor: true,
-                        floor_dist: (prev_y - floor_y).max(0.0) as f32,
-                        hit_normal: normal,
-                        surface_normal: normal,
-                        hit_point: DVec3::new(self.state.position.x, floor_y, self.state.position.z),
-                        support_entity,
-                    };
                     // Optional ChaosMover-inspired downward gravitational reaction on dynamic floors.
                     if self.ground_reaction.enabled
                         && let Some(sup) = support_entity
@@ -1344,27 +1323,12 @@ impl MoverComponent {
                         self.state.jumps = 1;
                         self.events.jump = 1;
                     }
-                } else {
-                    self.blackboard.last_floor = FloorCheckResult::default();
                 }
-            } else {
-                self.blackboard.last_floor = FloorCheckResult::default();
             }
         } else if can_snap && self.state.position.y <= 0. {
             self.state.position.y = 0.;
             self.state.grounded = true;
             self.state.ground_normal = Vec3::Y;
-            self.blackboard.last_floor = FloorCheckResult {
-                blocking_hit: true,
-                walkable_floor: true,
-                floor_dist: 0.0,
-                hit_normal: Vec3::Y,
-                surface_normal: Vec3::Y,
-                hit_point: self.state.position,
-                support_entity: None,
-            };
-        } else {
-            self.blackboard.last_floor = FloorCheckResult::default();
         }
         if self.state.grounded {
             if !was_grounded {

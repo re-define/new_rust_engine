@@ -184,7 +184,6 @@ pub(super) fn collect(gpu_scene: &GpuSceneCache, st: &mut GpuStreamStats) {
     st.geom_stream_pages_resident = gs.stream_pages_resident;
     st.geom_stream_pages_capacity = gs.stream_pages_capacity;
     st.geom_pages_uploaded_this_frame = gs.pages_uploaded_this_frame;
-    st.geom_pages_evicted_this_frame = gs.pages_evicted_this_frame;
     st.geom_total_pages_streamed = gs.total_pages_streamed_in;
     st.geom_total_pages_evicted = gs.total_pages_evicted;
     st.geom_total_pages_retired = gs.total_pages_retired;

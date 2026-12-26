@@ -294,7 +294,6 @@ struct ClasPlanMovePush {
 [[vk::push_constant]] ConstantBuffer<ClasPlanMovePush> pc_move;
 
 groupshared uint s_scan[256];
-groupshared uint s_base_blocks;
 groupshared uint s_running_blocks;
 
 [shader("compute")]
@@ -324,7 +323,6 @@ void cs_clas_plan_move(uint3 gtid : SV_GroupThreadID) {
         } else {
             base = ((uint*)pc_move.slab_cursor_bda)[0];
         }
-        s_base_blocks = base;
         s_running_blocks = base;
         if (pc_move.readback_cursor_bda != 0ull) {
             ((uint*)pc_move.readback_cursor_bda)[0] = base + total_blocks;

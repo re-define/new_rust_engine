@@ -11,7 +11,7 @@ use crate::vt::pack_svt_page_entry;
 use crate::layout::rvt::{MAX_BAKES_PER_FRAME, MAX_STAMPS, MAX_VOLUMES};
 use crate::paging::PageLru;
 use bytemuck::{Pod, Zeroable};
-use engine_assets::{SVT_TILE_BORDER, SVT_TILE_INNER, SVT_TILE_STRIDE};
+use engine_assets::{SVT_TILE_BORDER, SVT_TILE_INNER};
 use glam::DVec3;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -130,32 +130,6 @@ impl GpuRvtStamp {
         }
     }
 
-    /// Oriented mud / cart / horse-hoof track groove with edge berms and surface darkening.
-    #[allow(clippy::too_many_arguments)]
-    pub fn track_groove(
-        vol: RvtVolumeId,
-        center_xz: [f32; 2],
-        dir_xz: [f32; 2],
-        half_length_m: f32,
-        half_width_m: f32,
-        depth_m: f32,
-        mud_tint: [f32; 3],
-        roughness: f32,
-    ) -> Self {
-        let len = (dir_xz[0] * dir_xz[0] + dir_xz[1] * dir_xz[1]).sqrt().max(1e-4);
-        Self {
-            center_extents: [center_xz[0], center_xz[1], half_length_m.max(0.05), half_width_m.max(0.05)],
-            dir_strength: [dir_xz[0] / len, dir_xz[1] / len, -depth_m.abs(), (depth_m.abs() * 0.35).min(0.08)],
-            color_rough: [mud_tint[0], mud_tint[1], mud_tint[2], roughness],
-            meta: [
-                RvtStampKind::TrackGroove as u32 as f32,
-                (1u32 << (vol.0 & 3)) as f32,
-                0.35,
-                0.0,
-            ],
-        }
-    }
-
     /// Smooth grass / foliage trampling impression baked into RVT `HeightDisp.z` (`cavity_ao`)
     /// without carving terrain height (`disp_delta = 0`), driving GPU foliage flattening along trails.
     pub fn grass_trample(
@@ -263,21 +237,6 @@ impl Default for RvtConfig {
 }
 
 impl RvtConfig {
-    #[inline]
-    pub const fn tile_inner_px(&self) -> u32 {
-        SVT_TILE_INNER
-    }
-
-    #[inline]
-    pub const fn tile_border_px(&self) -> u32 {
-        SVT_TILE_BORDER
-    }
-
-    #[inline]
-    pub const fn tile_stride_px(&self) -> u32 {
-        SVT_TILE_STRIDE
-    }
-
     #[inline]
     pub fn mip0_tiles(&self) -> u32 {
         (self.virtual_resolution / SVT_TILE_INNER)
@@ -435,11 +394,6 @@ impl RvtWorld {
         for s in self.dynamic_stamps.drain(..) {
             self.pending_dirty.push((vol, s.world_dirty_rect()));
         }
-    }
-
-    /// Mark an explicit world XZ rectangle dirty on `vol` across all mip levels.
-    pub fn invalidate_rect(&mut self, vol: RvtVolumeId, rect: RvtDirtyRect) {
-        self.pending_dirty.push((vol, rect));
     }
 
     /// Mark all resident tiles in `vol` dirty (e.g. seasonal palette or global top-coat snow shift).

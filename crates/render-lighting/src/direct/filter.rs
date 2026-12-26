@@ -37,13 +37,11 @@ struct FilterPush {
     exitance: u64,
     exposure: u64,
     gbuf: u32,
-    motion: u32,
-    image: u32,
-    noise: u32,
+    io_slot: u32,
     stride: u32,
     brdf: u32,
 }
-const _: () = assert!(size_of::<FilterPush>() == 80);
+const _: () = assert!(size_of::<FilterPush>() == 72);
 
 pub(crate) enum DirectFilter {
     Temporal,
@@ -87,7 +85,6 @@ impl RenderSystem for DirectFilter {
             current: history.current.address,
             gbuf: bb.gbuffer_slots(rdg),
             stride,
-            noise: scene.shared.lighting_luts.blue_noise,
             brdf: scene.shared.lighting_luts.brdf,
             ..FilterPush::zeroed()
         };
@@ -116,7 +113,7 @@ impl RenderSystem for DirectFilter {
                 ]);
                 history.declare(rdg, &mut buffers);
                 pc.previous = history.previous_address();
-                pc.motion = rdg.image_info(bb.motion_vectors).sampled_slot;
+                pc.io_slot = rdg.image_info(bb.motion_vectors).sampled_slot;
                 pc.source = samples.address;
                 ("TemporalDirect", pipes.temporal_direct)
             }
@@ -126,7 +123,7 @@ impl RenderSystem for DirectFilter {
                     buffers.push((output.id, Both));
                     pc.exitance = output.address;
                 }
-                pc.image = rdg.image_info(bb.raw_direct).storage_slot;
+                pc.io_slot = rdg.image_info(bb.raw_direct).storage_slot;
                 images.push(Image::all(bb.raw_direct, Access::ComputeStorageReadWrite));
                 ("SpatialDirect", pipes.spatial_direct)
             }

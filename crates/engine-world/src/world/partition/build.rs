@@ -143,11 +143,8 @@ impl Build {
                 }
                 StagedRow::Runtime { index, mut desc } => {
                     desc.tags.insert(EntityTags::SPATIALLY_LOADED);
-                    desc.tags.remove(
-                        EntityTags::PHYSICS_ACTIVE
-                            | EntityTags::UAF_ACTIVE
-                            | EntityTags::PROXY_LAYER,
-                    );
+                    desc.tags
+                        .remove(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE);
                     (desc, index, RUNTIME_PERSISTED_SOURCE_LAYER)
                 }
             };

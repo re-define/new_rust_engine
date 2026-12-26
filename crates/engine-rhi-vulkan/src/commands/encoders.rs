@@ -103,30 +103,6 @@ impl<'a> SecondaryRecorder<'a> {
         RenderEncoder::draw_indexed_indirect(self, buffer, offset, draw_count, stride);
     }
 
-    pub fn draw_indexed_indirect_count(
-        &self,
-        buffer: BufferHandle,
-        offset: DeviceSize,
-        count_buffer: BufferHandle,
-        count_offset: DeviceSize,
-        max_draw_count: u32,
-        stride: u32,
-    ) {
-        RenderEncoder::draw_indexed_indirect_count(
-            self,
-            buffer,
-            offset,
-            count_buffer,
-            count_offset,
-            max_draw_count,
-            stride,
-        );
-    }
-
-    pub fn supports_draw_indirect_count(&self) -> bool {
-        RenderEncoder::supports_draw_indirect_count(self)
-    }
-
     pub fn draw_mesh_tasks_indirect(
         &self,
         buffer: BufferHandle,
@@ -241,36 +217,6 @@ impl RenderEncoder for SecondaryRecorder<'_> {
                 stride,
             );
         }
-    }
-
-    fn draw_indexed_indirect_count(
-        &self,
-        buffer: BufferHandle,
-        offset: DeviceSize,
-        count_buffer: BufferHandle,
-        count_offset: DeviceSize,
-        max_draw_count: u32,
-        stride: u32,
-    ) {
-        if self.device.supports_draw_indirect_count {
-            unsafe {
-                self.device.device.cmd_draw_indexed_indirect_count(
-                    self.cmd,
-                    vk_buffer(buffer),
-                    offset,
-                    vk_buffer(count_buffer),
-                    count_offset,
-                    max_draw_count,
-                    stride,
-                );
-            }
-        } else {
-            self.draw_indexed_indirect(buffer, offset, max_draw_count, stride);
-        }
-    }
-
-    fn supports_draw_indirect_count(&self) -> bool {
-        self.device.supports_draw_indirect_count
     }
 
     fn draw_mesh_tasks_indirect(

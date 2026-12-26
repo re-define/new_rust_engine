@@ -303,42 +303,6 @@ impl<'a> TransientBuffer<'a> {
         );
         Ok(self.buffer)
     }
-
-    /// Bind a dynamic list of transient buffers into a freshly allocated linear aliased heap.
-    pub fn bind_vec(
-        name: &str,
-        targets: Vec<Self>,
-    ) -> Result<(Arc<TransientMemoryHeap>, Vec<GpuBuffer>)> {
-        let first = targets.first().context("empty transient buffer group")?;
-        let device = Arc::clone(&first.buffer.device);
-        let mut total_size = 0u64;
-        let mut unaliased = 0u64;
-        let mut max_align = 1u64;
-        let mut mem_type_bits = u32::MAX;
-        for t in &targets {
-            total_size = total_size.max(t.range().end);
-            unaliased += t.requirements.size;
-            max_align = max_align.max(t.requirements.alignment.max(1));
-            mem_type_bits &= t.requirements.memory_type_bits;
-        }
-        let mut heap = Arc::try_unwrap(TransientMemoryHeap::allocate_raw(
-            &device,
-            name,
-            total_size,
-            max_align,
-            mem_type_bits,
-            true,
-        )?)
-        .ok()
-        .expect("unique freshly allocated heap");
-        heap.unaliased_total_bytes = unaliased;
-        let heap = Arc::new(heap);
-        let mut out = Vec::with_capacity(targets.len());
-        for t in targets {
-            out.push(t.bind_into_heap(Arc::clone(&heap))?);
-        }
-        Ok((heap, out))
-    }
 }
 
 impl Drop for GpuBuffer {

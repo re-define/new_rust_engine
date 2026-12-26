@@ -1067,9 +1067,6 @@ pub fn is_dag_eligible_mesh(mesh: &MeshAsset) -> bool {
     mesh.indices.len() >= 3
         && !mesh.positions.is_empty()
         && mesh.flags.contains(crate::types::MeshFlags::DAG_ELIGIBLE)
-        && !mesh
-            .flags
-            .contains(crate::types::MeshFlags::TERRAIN_TRADITIONAL)
         && !mesh.flags.contains(crate::types::MeshFlags::WATER)
 }
 

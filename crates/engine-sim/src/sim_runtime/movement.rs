@@ -142,20 +142,9 @@ fn collect_simulation(
     evaluations
 }
 
-fn targets(
-    world: &World,
-    dst: &mut Vec<WarpTarget>,
-    controller: &AgentController,
-) -> std::ops::Range<usize> {
+fn targets(dst: &mut Vec<WarpTarget>, controller: &AgentController) -> std::ops::Range<usize> {
     let first = dst.len();
     dst.extend_from_slice(&controller.warp_targets);
-    for wt in &mut dst[first..] {
-        if let Some(anchor) = wt.anchor_entity
-            && let Some(position) = world.world_position(anchor)
-        {
-            wt.world_pos = position;
-        }
-    }
     first..dst.len()
 }
 
@@ -238,7 +227,7 @@ impl SimRuntime {
                     anim.rigs.ensure(&self.assets, skeleton, bank);
                     self.world
                         .component::<AgentController>(id)
-                        .map(|c| targets(&self.world, &mut anim.warps, c))
+                        .map(|c| targets(&mut anim.warps, c))
                 } else {
                     None
                 };
@@ -446,7 +435,7 @@ impl SimRuntime {
             if systems.animation || cold {
                 let simulated = fixed_targets.is_some();
                 let warp_range = fixed_targets
-                    .unwrap_or_else(|| targets(&self.world, &mut anim.warps, controller));
+                    .unwrap_or_else(|| targets(&mut anim.warps, controller));
                 let alpha = frame.ctx.time.steps.alpha;
                 let physics = PhysicsAnimFeedback {
                     grounded: mover.state.grounded,

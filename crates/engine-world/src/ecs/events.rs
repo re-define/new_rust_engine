@@ -91,13 +91,6 @@ pub struct KinematicPoseEvent {
     pub entity: EntityId,
 }
 
-/// Typed cross-module message: an entity was spawned or despawned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EntityLifecycleEvent {
-    pub entity: EntityId,
-    pub spawned: bool,
-}
-
 /// Unified structural event hub owned by `World`.
 /// Holds the deferred hook action queue, re-entrancy flush depth guard, and bounded event journal.
 #[derive(Default)]
@@ -202,10 +195,6 @@ impl World {
                 activated,
                 tags,
             } => {
-                self.messages.send(EntityLifecycleEvent {
-                    entity,
-                    spawned: true,
-                });
                 if activated {
                     self.events.residency_epoch = self.events.residency_epoch.wrapping_add(1);
                     self.messages.send(ResidencyEvent {
@@ -225,10 +214,6 @@ impl World {
                 was_activated,
                 tags,
             } => {
-                self.messages.send(EntityLifecycleEvent {
-                    entity,
-                    spawned: false,
-                });
                 if was_activated {
                     self.events.residency_epoch = self.events.residency_epoch.wrapping_add(1);
                     self.messages.send(ResidencyEvent {

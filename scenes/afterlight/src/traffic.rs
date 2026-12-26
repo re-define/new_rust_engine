@@ -483,17 +483,6 @@ impl TrafficBoard {
     }
 }
 
-/// ECS component attached to each traffic vehicle root entity for live inspection & queries.
-#[derive(Clone, Copy, Debug)]
-pub struct VehicleTrafficState {
-    pub speed_mps: f32,
-    pub target_speed_mps: f32,
-    pub braking: bool,
-    pub turning: bool,
-    pub yielding_to_pedestrian: bool,
-    pub junction: (i32, i32),
-}
-
 #[derive(Clone, Copy, Debug)]
 enum Segment {
     /// Driving straight from junction `from` toward junction `to` in direction `dir`,
@@ -526,7 +515,6 @@ struct VehicleAgent {
     segment: Segment,
     speed: f64,
     desired_speed: f64,
-    accel: f64,
     pitch_rad: f32,
     roll_rad: f32,
     lateral_shift: f64,
@@ -534,8 +522,6 @@ struct VehicleAgent {
     pos: DVec3,
     heading: Vec2,
     last_chunk: (i32, i32),
-    braking: bool,
-    yielding: bool,
     /// Continuous time (s) spent nearly stationary when not legitimately waiting on a red signal.
     stall_s: f64,
 }
@@ -773,8 +759,6 @@ fn register_vehicle_assemblies(
                     name: format!("FireflyEV_part_{part_idx:02}"),
                     mesh: shared_meshes[part_idx],
                     material,
-                    is_foliage: false,
-                    triangle_count: part.triangles as u32,
                 }
             })
             .collect();
@@ -808,7 +792,6 @@ struct TrafficSimScratch {
     speeds: Vec<f64>,
     positions: Vec<DVec3>,
     accels: Vec<f64>,
-    yield_flags: Vec<bool>,
     legit_red_wait: Vec<bool>,
     probes: Vec<VehicleProbe>,
 }
@@ -821,7 +804,6 @@ impl TrafficSimScratch {
             speeds: Vec::with_capacity(n),
             positions: Vec::with_capacity(n),
             accels: Vec::with_capacity(n),
-            yield_flags: Vec::with_capacity(n),
             legit_red_wait: Vec::with_capacity(n),
             probes: Vec::with_capacity(n),
         }
@@ -887,8 +869,6 @@ fn step_fleet(
 
     scratch.accels.clear();
     scratch.accels.resize(fleet.len(), 0.0);
-    scratch.yield_flags.clear();
-    scratch.yield_flags.resize(fleet.len(), false);
     scratch.legit_red_wait.clear();
     scratch.legit_red_wait.resize(fleet.len(), false);
 
@@ -934,9 +914,6 @@ fn step_fleet(
                 };
                 if must_stop_signal && dist_to_stop < 26.0 {
                     scratch.legit_red_wait[idx] = true;
-                }
-                if ped_in_crosswalk && dist_to_stop < 24.0 {
-                    scratch.yield_flags[idx] = true;
                 }
                 if (must_stop_signal || ped_in_crosswalk) && dist_to_stop < best_gap {
                     best_gap = dist_to_stop.max(0.08);
@@ -1011,7 +988,6 @@ fn step_fleet(
                 let exit_ped =
                     !clearing_box && board.is_crosswalk_occupied(frame_id, at.0, at.1, out_dir);
                 if exit_ped && u < 0.72 {
-                    scratch.yield_flags[idx] = true;
                     let remain = ((0.76 - u) * arc_len).max(0.35);
                     if remain < best_gap {
                         best_gap = remain;
@@ -1098,10 +1074,7 @@ fn step_fleet(
     scratch.probes.clear();
     for (idx, v) in fleet.iter_mut().enumerate() {
         let a = scratch.accels[idx];
-        v.accel = a;
         v.speed = (v.speed + a * dt).clamp(0.0, v.desired_speed);
-        v.braking = a < -1.2 || v.speed < 0.25;
-        v.yielding = scratch.yield_flags[idx];
         if v.speed < 0.35 && !scratch.legit_red_wait[idx] {
             v.stall_s += dt;
         } else if v.speed >= 0.75 || scratch.legit_red_wait[idx] {
@@ -1300,7 +1273,6 @@ fn build_initial_segments(
             },
             speed: 0.0,
             desired_speed: 10.0,
-            accel: 0.0,
             pitch_rad: 0.0,
             roll_rad: 0.0,
             lateral_shift: shift,
@@ -1308,8 +1280,6 @@ fn build_initial_segments(
             pos: DVec3::ZERO,
             heading,
             last_chunk: (0, 0),
-            braking: false,
-            yielding: false,
             stall_s: 0.0,
         };
         let next_out = tmp_agent.choose_next_dir(to, dir);
@@ -1363,10 +1333,6 @@ pub(super) fn install(
     {
         let rot = vehicle_quat(heading, 0.0, 0.0);
         let asm_id = livery_assemblies[i % livery_assemblies.len()];
-        let to_junction = match segment {
-            Segment::Straight { to, .. } => to,
-            Segment::Intersection { at, .. } => at,
-        };
 
         // ONE Zero-Flatten `NaniteAssembly` entity replaces 20 per-part ECS entities!
         let desc = EntitySpawnDesc {
@@ -1385,17 +1351,6 @@ pub(super) fn install(
         let world = builder.world();
         let root = world.spawn(desc)?;
         world.insert_component(root, draw);
-        world.insert_component(
-            root,
-            VehicleTrafficState {
-                speed_mps: desired_speed as f32 * 0.72,
-                target_speed_mps: desired_speed as f32,
-                braking: false,
-                turning: false,
-                yielding_to_pedestrian: false,
-                junction: to_junction,
-            },
-        );
 
         let mut lights = Vec::new();
         if use_hero && hero_lights_spawned < HERO_LIGHT_VEHICLE_COUNT {
@@ -1439,7 +1394,6 @@ pub(super) fn install(
             segment,
             speed: desired_speed * 0.72,
             desired_speed,
-            accel: 0.0,
             pitch_rad: 0.0,
             roll_rad: 0.0,
             lateral_shift: shift,
@@ -1447,8 +1401,6 @@ pub(super) fn install(
             pos: world_pos,
             heading,
             last_chunk,
-            braking: false,
-            yielding: false,
             stall_s: 0.0,
         });
     }
@@ -1474,7 +1426,7 @@ pub(super) fn install(
             .after(&[wsys::StreamingCommit::NAME])
             .before(&[wsys::PreSimulation::NAME])
             .reads(&[wprod::FrameTime::NAME])
-            .writes(&["TrafficTransform", "VehicleTrafficState"]),
+            .writes(&["TrafficTransform"]),
         move |world, ctx, cmd| {
             let frame_id = ctx.time.frame_id;
             board.begin_crosswalk_frame(frame_id);
@@ -1488,7 +1440,7 @@ pub(super) fn install(
             step_fleet(&mut fleet, &parked, &board, frame_id, now, dt, &mut scratch);
 
             let sim_origin = ctx.simulation_origin;
-            for (idx, v) in fleet.iter_mut().enumerate() {
+            for v in &mut fleet {
                 let rot = vehicle_quat(v.heading, v.pitch_rad, v.roll_rad);
                 let cur_chunk = (
                     (v.pos.x / chunk_size).floor() as i32,
@@ -1509,34 +1461,6 @@ pub(super) fn install(
                             None,
                         );
                     }
-                }
-                let (junc_for_state, turning) = match v.segment {
-                    Segment::Straight { to, .. } => (to, false),
-                    Segment::Intersection {
-                        at,
-                        in_dir,
-                        out_dir,
-                        ..
-                    } => (at, out_dir != in_dir),
-                };
-                if dist_sq <= 220.0 * 220.0
-                    && (chunk_changed
-                        || frame_id.wrapping_add(idx as u64).is_multiple_of(8)
-                        || v.braking
-                        || v.yielding
-                        || turning)
-                {
-                    cmd.insert(
-                        v.root,
-                        VehicleTrafficState {
-                            speed_mps: v.speed as f32,
-                            target_speed_mps: v.desired_speed as f32,
-                            braking: v.braking,
-                            turning,
-                            yielding_to_pedestrian: v.yielding,
-                            junction: junc_for_state,
-                        },
-                    );
                 }
             }
 
@@ -1641,7 +1565,6 @@ mod tests {
                         segment,
                         speed: desired_speed * 0.72,
                         desired_speed,
-                        accel: 0.0,
                         pitch_rad: 0.0,
                         roll_rad: 0.0,
                         lateral_shift,
@@ -1649,8 +1572,6 @@ mod tests {
                         pos,
                         heading,
                         last_chunk: (0, 0),
-                        braking: false,
-                        yielding: false,
                         stall_s: 0.0,
                     }
                 },

@@ -24,8 +24,6 @@ impl EntityTags {
     // Spatial & Streaming (bits 0..7)
     pub const MOVABLE: Self = Self(1 << 0);
     pub const SPATIALLY_LOADED: Self = Self(1 << 1);
-    /// An authored World cell overlay. Render HLOD pages have no entity tags.
-    pub const PROXY_LAYER: Self = Self(1 << 2);
     pub const PERSISTENT: Self = Self(1 << 3);
 
     // Physics (bits 8..15)
@@ -48,14 +46,12 @@ impl EntityTags {
     pub const CLUSTER_LOD: Self = Self(1 << 27);
     pub const VOXEL_FOLIAGE: Self = Self(1 << 28);
     pub const LIGHT: Self = Self(1 << 29);
-    pub const LIGHT_INFINITE: Self = Self(1 << 30);
     pub const WIND_ANIMATED: Self = Self(1 << 35);
 
     /// Built-in core engine tags with their canonical diagnostic names.
     pub const BUILTIN_NAMES: &'static [(Self, &'static str)] = &[
         (Self::MOVABLE, "MOVABLE"),
         (Self::SPATIALLY_LOADED, "SPATIALLY_LOADED"),
-        (Self::PROXY_LAYER, "PROXY_LAYER"),
         (Self::PERSISTENT, "PERSISTENT"),
         (Self::PHYSICS_CAPABLE, "PHYSICS_CAPABLE"),
         (Self::PHYSICS_ACTIVE, "PHYSICS_ACTIVE"),
@@ -71,7 +67,6 @@ impl EntityTags {
         (Self::CLUSTER_LOD, "CLUSTER_LOD"),
         (Self::VOXEL_FOLIAGE, "VOXEL_FOLIAGE"),
         (Self::LIGHT, "LIGHT"),
-        (Self::LIGHT_INFINITE, "LIGHT_INFINITE"),
         (Self::WIND_ANIMATED, "WIND_ANIMATED"),
     ];
 

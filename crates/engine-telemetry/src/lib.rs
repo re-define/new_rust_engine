@@ -40,17 +40,6 @@ impl DebugViewId {
     /// Screen-space motion vectors (amplified RG velocity).
     pub const MOTION_VECTORS: Self = Self(7);
 
-    pub const BUILTINS: [Self; 8] = [
-        Self::LIT,
-        Self::CLUSTERS,
-        Self::CLOD,
-        Self::VOXELS,
-        Self::VIS_BUFFER,
-        Self::NORMALS,
-        Self::ROUGHNESS,
-        Self::MOTION_VECTORS,
-    ];
-
     #[inline]
     pub const fn as_u32(self) -> u32 {
         self.0
@@ -61,13 +50,6 @@ impl DebugViewId {
             .describe(self)
             .map(|d| d.label)
             .unwrap_or_else(|| format!("View {}", self.0))
-    }
-
-    pub fn cli_name(self) -> String {
-        debug_view_registry()
-            .describe(self)
-            .map(|d| d.cli_name)
-            .unwrap_or_else(|| self.0.to_string())
     }
 
     pub fn legend(self) -> String {

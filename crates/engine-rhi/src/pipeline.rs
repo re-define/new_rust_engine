@@ -456,7 +456,6 @@ mod tests {
         assert_eq!(ser.tier(), RayTracingTier::PathTracingSer);
 
         let caps = DeviceCapabilities {
-            draw_indirect_count: true,
             max_push_constants_size: 256,
             ray_tracing: ser,
             ..Default::default()

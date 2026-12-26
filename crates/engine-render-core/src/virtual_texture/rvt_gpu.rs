@@ -318,11 +318,6 @@ pub struct RvtGpuRuntime {
 
 impl RvtGpuRuntime {
     #[inline]
-    pub fn is_active(&self) -> bool {
-        !self.volumes.is_empty()
-    }
-
-    #[inline]
     pub fn volume_count(&self) -> u32 {
         self.volumes.len() as u32
     }

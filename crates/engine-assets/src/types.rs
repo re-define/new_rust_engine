@@ -13,11 +13,9 @@ impl MeshFlags {
     pub const DAG_ELIGIBLE: Self = Self(1 << 0);
     /// Asset's coarse DAG levels transition into SGGX `4×4×4` Voxel Clusters (`ShapePreservation::Voxelize`).
     pub const ALLOW_VOXEL_FALLBACK: Self = Self(1 << 1);
-    /// Asset is a traditional terrain heightfield chunk (rendered via traditional VS/FS + 16-bit prim_id).
-    pub const TERRAIN_TRADITIONAL: Self = Self(1 << 2);
     /// Asset is an animated water surface / ribbon.
     pub const WATER: Self = Self(1 << 3);
-    /// Asset is a low-poly HLOD proxy mesh (not re-baked into a multi-level DAG).
+    /// Asset is a distant HLOD proxy mesh (paired with `DAG_ELIGIBLE` for unified Cluster-LOD + MegaGeometry CLAS).
     pub const PROXY_HLOD: Self = Self(1 << 4);
     /// Asset encodes `(ao, surface_class)` in `uv.xy` (read directly by voxelizer instead of heuristic height AO).
     pub const UV_BAKED_VERTEX_ATTRS: Self = Self(1 << 5);
@@ -205,8 +203,8 @@ impl MeshAsset {
     /// - Closed outward 2-manifold: welding vertices on a 1 mm grid yields zero unmatched
     ///   boundary half-edges and strictly positive signed volume (`V > 0`), so backfaces are
     ///   mathematically invisible from outside the shell.
-    /// - Upward terrain/mountain heightfield: non-skinned surface with >= 256 triangles (or
-    ///   `TERRAIN_TRADITIONAL`) whose non-degenerate triangles all face strictly upward (`gn.y > 0`).
+    /// - Upward terrain/mountain heightfield: non-skinned surface with >= 256 triangles
+    ///   whose non-degenerate triangles all face strictly upward (`gn.y > 0`).
     ///
     /// Open thin shells (petals, curtains, awnings, hollow hulls) and inside-out meshes return `false`.
     pub fn is_backface_cullable(&self) -> bool {
@@ -276,7 +274,7 @@ impl MeshAsset {
         if non_degen == 0 {
             return false;
         }
-        if all_upward && (self.flags.contains(MeshFlags::TERRAIN_TRADITIONAL) || non_degen >= 256) {
+        if all_upward && non_degen >= 256 {
             return true;
         }
         if vol6 <= 1e-6 {
@@ -731,12 +729,6 @@ impl TextureAsset {
     pub fn crc32(&self) -> u32 {
         *self.crc32_cache.get_or_init(|| crate::crc32(&self.rgba8))
     }
-
-    /// Clears the cached CRC32 after in-place mutation of `rgba8`.
-    #[inline]
-    pub fn invalidate_crc32(&mut self) {
-        self.crc32_cache.take();
-    }
 }
 
 impl Asset for TextureAsset {
@@ -796,24 +788,36 @@ mod backface_cull_tests {
         open.indices.truncate(open.indices.len() - 6);
         assert!(!open.is_backface_cullable());
 
-        // Traditional upward terrain heightfield -> safely backface cullable from above.
+        // Upward terrain heightfield (>= 256 triangles) -> safely backface cullable from above.
+        let mut t_pos = Vec::new();
+        let mut t_idx = Vec::new();
+        let n = 16u32;
+        for z in 0..=n {
+            for x in 0..=n {
+                t_pos.push([x as f32, 0.0, z as f32]);
+            }
+        }
+        for z in 0..n {
+            for x in 0..n {
+                let i0 = z * (n + 1) + x;
+                let i1 = i0 + (n + 1);
+                let i2 = i1 + 1;
+                let i3 = i0 + 1;
+                t_idx.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
+            }
+        }
         let terrain = MeshAsset {
             bake_surface: None,
             name: "terrain".into(),
-            positions: vec![
-                [0.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0],
-                [1.0, 0.0, 1.0],
-                [1.0, 0.0, 0.0],
-            ],
+            positions: t_pos,
             normals: vec![],
             uvs: vec![],
             joints: vec![],
             weights: vec![],
-            indices: vec![0, 1, 2, 0, 2, 3],
-            bounds_center: [0.5, 0.0, 0.5],
-            bounds_radius: 1.0,
-            flags: MeshFlags::TERRAIN_TRADITIONAL,
+            indices: t_idx,
+            bounds_center: [8.0, 0.0, 8.0],
+            bounds_radius: 12.0,
+            flags: MeshFlags::DAG_ELIGIBLE,
         };
         assert!(terrain.is_backface_cullable());
     }

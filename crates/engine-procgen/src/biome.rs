@@ -42,8 +42,6 @@ pub struct PcgPlacement {
     pub yaw: f32,
     pub scale: f32,
     pub variant: usize,
-    /// Continuous ecological suitability density in `[0.0, 1.0]`.
-    pub density: f32,
 }
 
 fn biome_candidate_rng(seed: u64, cx: i32, cz: i32, rule_idx: usize, k: usize) -> crate::rng::Rng {
@@ -239,7 +237,6 @@ where
         z: f32,
         yaw: f32,
         scale: f32,
-        density: f32,
     }
 
     let x0 = origin_x;
@@ -328,17 +325,14 @@ where
                 if n.y < rule.min_normal_y || n.y > rule.max_normal_y {
                     continue;
                 }
-                let density = if options.steepness_falloff > 1e-4 {
+                if options.steepness_falloff > 1e-4 {
                     let t = ((n.y - rule.min_normal_y) / options.steepness_falloff)
                         .clamp(0.0, 1.0);
                     let smooth = t * t * (3.0 - 2.0 * t);
                     if rng.range(0.0, 1.0) > smooth {
                         continue;
                     }
-                    smooth
-                } else {
-                    1.0
-                };
+                }
                 let yaw = rng.range(0.0, std::f32::consts::TAU);
                 let scale = rng.range(rule.scale_range[0], rule.scale_range[1]);
                 tiers[tier].push(Candidate {
@@ -350,7 +344,6 @@ where
                     z,
                     yaw,
                     scale,
-                    density,
                 });
             }
         }
@@ -380,7 +373,6 @@ where
                         yaw: cand.yaw,
                         scale: cand.scale,
                         variant: cand.k,
-                        density: cand.density,
                     });
                 }
             }

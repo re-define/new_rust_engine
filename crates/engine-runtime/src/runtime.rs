@@ -296,6 +296,7 @@ impl EngineRuntime {
         celestial_phase: &str,
     ) -> Result<FrameOutcome> {
         let hour_of_day = camera.hour_of_day;
+        let wind_strength = camera.wind_strength;
         let recycled_buffers = self.render_thread.take_buffers();
         let reconstruction = &self.reconstruction;
         let sim_out = self.sim.step_frame(
@@ -315,10 +316,23 @@ impl EngineRuntime {
         );
         let active_lights = sim_out.snapshot.scene.lights.len() as u32;
 
+        let mut render_config = self.sim.render_config;
+        if let Some(cov) = self.studio.cloud_override {
+            render_config.atmosphere.cloud_layer[2] = cov;
+            render_config.options.clouds = if cov > 0.01 {
+                engine_render_core::CloudMode::Scene
+            } else {
+                engine_render_core::CloudMode::Clear
+            };
+            if render_config.stylized.shadow_tint_sky[3] > 0.5 {
+                render_config.stylized.sky_zenith_cloud[3] = cov;
+            }
+        }
+
         // Readback waits for this frame. Interactive frames can overlap the renderer.
         let (metrics, rgba8) =
             self.render_thread
-                .render_frame(sim_out.snapshot, self.sim.render_config, readback_rgba)?;
+                .render_frame(sim_out.snapshot, render_config, readback_rgba)?;
 
         // Close the GT <-> RT HLOD GPU residency feedback loop incrementally (UE 5.10 5-frame warmup),
         // strictly gated on `fresh_delivery` so stale cached metrics are never applied twice after flush.
@@ -348,6 +362,7 @@ impl EngineRuntime {
                 bridge,
                 &sim_out.stream,
                 hour_of_day,
+                wind_strength,
                 sim_out.active_npcs,
                 &outcome,
                 active_lights,

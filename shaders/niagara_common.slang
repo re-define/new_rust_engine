@@ -14,18 +14,14 @@ static const uint VFX_SHAPE_SMOKE_PUFF     = 4u;
 static const uint VFX_SHAPE_SLASH_CRESCENT = 5u;
 static const uint VFX_SHAPE_STAR_FLARE     = 6u;
 
-static const uint VFX_BLEND_ADDITIVE = 0u;
 static const uint VFX_BLEND_ALPHA    = 1u;
 
-static const uint VFX_ALIGN_CAMERA   = 0u;
 static const uint VFX_ALIGN_VELOCITY = 1u;
 static const uint VFX_ALIGN_GROUND   = 2u;
 static const uint VFX_ALIGN_AXIS_Y   = 3u;
 static const uint VFX_ALIGN_EMITTER  = 4u;
 
-static const uint VFX_RIBBON_BLADE     = 0u;
 static const uint VFX_RIBBON_LIGHTNING = 1u;
-static const uint VFX_RIBBON_BEAM      = 2u;
 static const uint VFX_RIBBON_SMOKE     = 3u;
 
 static const uint VFX_ALPHA_DEPTH_BUCKETS = 256u;

@@ -99,21 +99,20 @@ pub fn prepare(world: &mut World, assets: &AssetRegistry, frame: u64, sync: bool
         .unwrap()
         .update(assets, frame, sync, demand)?;
 
-    // Report confirmed-resident representation page IDs back into RepresentationIndex so
-    // continuous HLOD cuts hold the previous representation up to `warmup_frames` frames
-    // until target pages finish streaming in (preventing pop-in / holes).
-    let resident_pages: Vec<u32> = {
+    // Report still-cold CPU archive pages into `RepresentationIndex` without touching GPU
+    // `resident_pages`, preserving incremental GPU HLOD residency deltas from `RenderThread`.
+    let cold_pages: Vec<u32> = {
         let scene = world.resource::<StaticScene>().unwrap();
         let archive = scene.archive.as_ref().unwrap();
         scene
             .pages()
             .iter()
             .enumerate()
-            .filter_map(|(i, p)| (!archive.cold(p)).then_some(i as u32))
+            .filter_map(|(i, p)| archive.cold(p).then_some(i as u32))
             .collect()
     };
     if let Some(index) = world.representation_index_mut() {
-        index.report_pages_resident(&resident_pages);
+        index.report_cold_archive_pages(&cold_pages);
     }
     Ok(())
 }

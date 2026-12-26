@@ -22,7 +22,7 @@ use engine_assets::{
 #[cfg(test)]
 use engine_jobs::io::IoRequest;
 use engine_jobs::io::{IoPool, IoReceipt};
-use engine_jobs::{PageStreamer, PageStreamerConfig, PageStreamerStats};
+use engine_jobs::{PageStreamer, PageStreamerConfig};
 use engine_rhi::{BufferCopy, BufferUsage};
 use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, StagingCopyCmd, StagingRingBuffer,
@@ -483,10 +483,6 @@ impl GeometryStreamingSystem {
                 .get(i)
                 .map_or(engine_rhi::BufferHandle::null(), |b| b.handle)
         })
-    }
-
-    pub fn io_streamer_stats(&self) -> PageStreamerStats {
-        self.streamer.stats()
     }
 
     fn reserve_roots(&mut self, count: usize) -> Result<bool> {

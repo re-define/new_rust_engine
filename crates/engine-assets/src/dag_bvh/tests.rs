@@ -370,9 +370,7 @@ fn tiny_quad_and_proxy_hlod_meshes_bake_into_cluster_dag() {
     assert!(is_dag_eligible_mesh(&quad));
     assert!(bake_mesh_dag_bvh(&quad, false).is_some());
 
-    // Water and traditional terrain remain excluded.
+    // Water remains excluded from Cluster DAG.
     quad.flags = MeshFlags::DAG_ELIGIBLE | MeshFlags::WATER;
-    assert!(!is_dag_eligible_mesh(&quad));
-    quad.flags = MeshFlags::DAG_ELIGIBLE | MeshFlags::TERRAIN_TRADITIONAL;
     assert!(!is_dag_eligible_mesh(&quad));
 }

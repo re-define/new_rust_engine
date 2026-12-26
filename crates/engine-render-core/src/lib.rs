@@ -52,7 +52,7 @@ pub use gpu_scene::{
     AllocatedTransient, CullViewFrustum, CullWorkItem, FrameRenderTargets, GpuMeshBuffers,
     GpuSceneCache, GpuWorldScene, HiZLayout, InFlightSlotPool, InstanceChunk, MemoryPressure,
     PackedChunkAttributes, RenderDeviceShared, RenderMemoryStats, SpatialCellCoord,
-    SpatialCullingStats, SpatialHashSceneIndex, TransientBufferPool, TransientTargetPool,
+    SpatialHashSceneIndex, TransientBufferPool, TransientTargetPool,
 };
 pub use layout::cluster_args;
 pub use paging::PageBudgets;
@@ -94,7 +94,7 @@ pub use virtual_texture::{
     RvtGpuRuntime, RvtMaterialType, RvtPageKey, RvtPreloadRequest, RvtScheduledBake,
     RvtScratchTargets, RvtStampKind, RvtStats, RvtVolumeDesc, RvtVolumeId, RvtWorld,
     RvtWriterDraw, SvtRuntimeStats, VT_FLAG_BC5, VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP,
-    VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT, VT_FLAG_UV_LUT, VirtualTextureSystem,
+    VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT, VirtualTextureSystem,
 };
 
 #[cfg(test)]

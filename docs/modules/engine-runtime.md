@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 4B — GPU 运行时总装层（Engine GPU Composition Root & Pipelined Frame Orchestrator）
 - **Crate 路径**：`crates/engine-runtime`
-- **工作区依赖**：汇聚纯 CPU 仿真运行时 `engine-sim`（`SimRuntime`）与 `engine-core`、`engine-jobs`、`engine-assets`、`engine-world`、`engine-physics`、`engine-uaf`、`engine-telemetry`、`engine-render-api`、`engine-rhi-vulkan`、`engine-render-core` 及 7 个核心 `render-*` 特性包（已移除未使用的 `engine-mover` / `engine-vfx` 依赖；`render-ngx` 通过 `EngineConfig::reconstruction_factory` 动态注入；**场景包不再依赖 `engine-runtime`**）。
+- **工作区依赖**：汇聚纯 CPU 仿真运行时 `engine-sim`（`SimRuntime`）与 `engine-core`、`engine-jobs`、`engine-assets`、`engine-world`、`engine-physics`、`engine-uaf`、`engine-telemetry`、`engine-rhi-vulkan`、`engine-render-core` 及 7 个核心 `render-*` 特性包（已移除未使用的 `engine-mover` / `engine-vfx` / `engine-render-api` 依赖；`render-ngx` 通过 `EngineConfig::reconstruction_factory` 动态注入；**场景包不再依赖 `engine-runtime`**）。
 
 ---
 
@@ -40,14 +40,14 @@ crates/engine-runtime/
 
 ---
 
-## 3. 单帧 28 节点执行拓扑与核心算法
+## 3. 单帧 27 节点执行拓扑与核心算法
 
 ### 3.1 `WorldSystemGraph` 端到端单帧数据流
 1. **上一帧物理回收**：`PhysicsReceive` $\to$ (`PhysicsFeedback`, `PhysicsWriteback`) $\to$ `Phase::PostPhysics`。
 2. **世界分区与生态流式**：`Phase::PreStreaming` $\to$ `WorldStreaming`（推进三态区块加载并调用 `HiGenRuntime::tick` 挂载零实体 `FastGeoPage`）$\to$ `Phase::StreamingCommit`。
 3. **4 域独立激活与 250 桶背景 LOD**：`AgentActivity`（Physics / Animation / Mover / AI 四套独立进出迟滞圈 + `BodyBindings` 基于 `PhysicsShape::xz_bounding_radius` 的大尺寸静态地面碰撞体足迹驻留保护 + 250 桶错峰背景 AI）$\to$ `Phase::PreSimulation`。
 4. **固定步空间查询与并行运动学**：`Phase::FixedSimulation` $\to$ `PhysicsBindings` $\to$ `SceneQuery` $\to$ `Phase::PreMovement` $\to$ `NpcMover`（`WorkerPool` 并行扫掠 + `StepGraph` 经全 3D `mesh_root_rot` 共轭空间变换双向根运动握手 + `GroundReactionConfig` 动态反作用冲量汇聚注入 `PhysicsInputBuffer::impulses` + 跨阶悬挑骨盆下沉衰减 `ground_offset` + 原子成对回滚快照 `MoverUafCheckpoint`）$\to$ `CharacterQueries`。
-5. **屏幕像素高度自适应动画求值与 `UAFMass` 远景人群相位桶去重**：`Phase::Animation` $\to$ `EvaluateAnimation`（按屏幕高度迟滞切分：`Full > 42/48 px`、`30 Hz > 16/20 px`、`15 Hz` 远景 16 骨轮廓；无插槽/物理骨骼消费者的角色自动裁剪手指等末端 FK；对 `> 80 m`、`15 Hz` 且无插槽/无物理骨骼/无 `WarpTarget`/无 `StepGraph`/无 `UafModule` 的远景人群按 `(skeleton, clip_range, 16 桶量化相位, mirrored)` 共享单次 FK 与 `SkinMatrices` 切片，由 `PosePublicationStats::crowd_aliased` 统计，靠近或休眠时无缝还原独立槽位）$\to$ `PhysicalPose` $\to$ `BoneQueries`。
+5. **屏幕像素高度自适应动画求值与 `UAFMass` 远景人群相位桶去重**：`Phase::Animation` $\to$ `EvaluateAnimation`（按屏幕高度迟滞切分：`Full > 42/48 px`、`30 Hz > 16/20 px`、`15 Hz` 远景 16 骨轮廓；无插槽/物理骨骼消费者的角色自动裁剪手指等末端 FK；对 `> 80 m`、`15 Hz` 且无插槽/无物理骨骼/无 `WarpTarget`/无 `StepGraph` 的远景人群按 `(skeleton, clip_range, 16 桶量化相位, mirrored)` 共享单次 FK 与 `SkinMatrices` 切片，由 `PosePublicationStats::crowd_aliased` 统计，靠近或休眠时无缝还原独立槽位）$\to$ `PhysicalPose`。
 6. **物理线程异步分叉 || 后半帧渲染提取并发**：
    - 分支 A：`PhysicsSimulation` 封存 `PhysicsInputBuffer` 送入后台 `PhysicsThread`；
    - 分支 B（主线程并发推进）：`AnimationPostPhysics`（融合 N-1 物理骨骼姿态 + UAF `PostPhysics`）$\to$ `BoneSockets` $\to$ `Phase::LateTransform` $\to$ `Migration` $\to$ `Phase::RenderExtraction` $\to$ `ExtractSnapshot`（按注册顺序执行全部 `WorldExtractor` 将环境/VFX/RVT 及自定义子系统包直写 `SnapshotExtensions`，向 `RenderThread` 发送不可变 `RenderSnapshot`，并回填 GPU 静态页驻留差集闭合 5 帧 HLOD 预热门控）$\to$ `Phase::EndFrame`。

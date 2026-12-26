@@ -9,8 +9,6 @@ use engine_rhi::BarrierPlan;
 pub struct BarrierFoldStats {
     pub input_barriers: usize,
     pub output_barriers: usize,
-    pub folded_buffer_barriers: usize,
-    pub folded_image_barriers: usize,
 }
 
 impl BarrierFoldStats {
@@ -49,22 +47,18 @@ pub(crate) fn build_vk_barriers_with_stats(
         g_dst_access |= vk_access_flags(b.dst_access);
     }
 
-    let mut folded_buffer_barriers = 0usize;
     for b in &plan.buffer_barriers {
         has_global = true;
-        folded_buffer_barriers += 1;
         g_src_stage |= vk_stage_flags(b.src_stage);
         g_src_access |= vk_access_flags(b.src_access);
         g_dst_stage |= vk_stage_flags(b.dst_stage);
         g_dst_access |= vk_access_flags(b.dst_access);
     }
 
-    let mut folded_image_barriers = 0usize;
     let mut img_barriers = Vec::with_capacity(plan.image_barriers.len());
     for b in &plan.image_barriers {
         if b.old_layout == b.new_layout {
             has_global = true;
-            folded_image_barriers += 1;
             g_src_stage |= vk_stage_flags(b.src_stage);
             g_src_access |= vk_access_flags(b.src_access);
             g_dst_stage |= vk_stage_flags(b.dst_stage);
@@ -106,8 +100,6 @@ pub(crate) fn build_vk_barriers_with_stats(
     let stats = BarrierFoldStats {
         input_barriers,
         output_barriers,
-        folded_buffer_barriers,
-        folded_image_barriers,
     };
     (mem_barriers, img_barriers, stats)
 }
@@ -188,8 +180,6 @@ mod tests {
         let (mem, img, stats) = build_vk_barriers_with_stats(&plan);
         assert_eq!(stats.input_barriers, 5);
         assert_eq!(stats.output_barriers, 2);
-        assert_eq!(stats.folded_buffer_barriers, 2);
-        assert_eq!(stats.folded_image_barriers, 1);
         assert_eq!(stats.saved_barriers(), 3);
         assert_eq!(mem.len(), 1);
         assert_eq!(img.len(), 1);

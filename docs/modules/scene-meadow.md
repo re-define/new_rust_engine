@@ -13,7 +13,7 @@
 1. **解析丘陵基底 + `3.125 cm/texel` RVT + Nanite 曲面细分 3D 雪地足迹**：仅用 $64\times 64$（8,192 三角形）轻量 `DAG_ELIGIBLE` 地形基底配合覆盖 $256\text{ m}\times 256\text{ m}$、虚拟分辨率 $8192^2$ 的 `SurfaceAndHeight` `RvtWorld`。夏秋两季将磨损泥土步道以 `ColorDecal` 图章零重绘烘焙进 RVT；入冬后角色每奔跑 $0.48\text{ m}$ 向 RVT 压入椭圆凹坑与正弦隆起雪堤 `GpuRvtStamp::snow_footprint`，由 GPU `ClusterTessRast` / `TessPatchSplit` 实时细分为 ~2 px 微三角形雕刻出真实立体雪印并激发 Niagara 踏雪烟尘。
 2. **外包球面法线传递叶簇与三级渐进落叶**：交叉叶簇网格从外包树冠球体解析传递光滑法线并配合九瓣扇形 SDF Alpha Cutout 纹理，营造蓬松手绘团块光影；入秋至入冬分 `30% / 35% / 35%` 三批渐进凋落直至显露覆雪枯枝。
 3. **岩石 4D 无缝位移曲面细分、零实体 GPU 草地（风浪 + RVT 踩踏倒伏）与风格化高饱和明暗交界线（`M_PP_SaturatedPenumbra`）**。
-4. **场景层最佳实践**：约 650 株草丛压缩进一个 `FastGeoPage` 并挂载到 Data Layer `MEADOW_GRASS_LAYER = DataLayerId(1)`（"MeadowGrass"），每帧 CPU 草丛变换更新为 **0**；远景起伏丘陵碎石微散布通过 `engine-procgen` + `HiGenRuntime` 按相机动态增量挂载零实体 `FastGeoPage`；静态程序化网格自动启用 `MeshCpuRetention::ReleaseAfterGpuUpload` 在上传后释放冷 CPU 几何内存；季节道具统一用 `World::set_visible` 隐藏。
+4. **场景层最佳实践**：约 650 株草丛压缩进一个 `FastGeoPage` 并挂载到 Data Layer `MEADOW_GRASS_LAYER = DataLayerId(1)`（"MeadowGrass"），每帧 CPU 草丛变换更新为 **0**；潜水钟本体、告示牌、栅栏与灌木枝干等静止地标以无 `MOVABLE` 标记的 `spawn_dag_mesh` 挂载（零每帧 `GpuPrevModel` 写入，稳定态 `DirtyPatches = 13/f`）；远景起伏丘陵碎石微散布通过 `engine-procgen` + `HiGenRuntime` 按相机动态增量挂载零实体 `FastGeoPage`；静态程序化网格自动启用 `MeshCpuRetention::ReleaseAfterGpuUpload` 在上传后释放冷 CPU 几何内存；季节道具统一用 `World::set_visible` 隐藏。
 
 ---
 

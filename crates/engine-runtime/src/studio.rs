@@ -21,6 +21,8 @@ pub struct StudioState {
     /// the supplied camera by default, including while blending back to follow.
     pub use_scene_camera: bool,
     pub hour_override: Option<f32>,
+    pub wind_override: Option<f32>,
+    pub cloud_override: Option<f32>,
     pub viewport_extent: [u32; 2],
     pub camera_fly_speed: f32,
     pub environment_controls: EnvironmentControls,
@@ -39,6 +41,8 @@ impl StudioState {
             tour_enabled: true,
             use_scene_camera: false,
             hour_override: None,
+            wind_override: None,
+            cloud_override: None,
             viewport_extent,
             camera_fly_speed: 24.0,
             environment_controls: EnvironmentControls::default(),

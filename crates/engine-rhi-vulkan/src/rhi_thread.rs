@@ -42,13 +42,6 @@ pub struct RhiStats {
     pub present_source: Option<[u32; 2]>,
 }
 
-impl RhiStats {
-    #[inline]
-    pub const fn barriers_folded(self) -> u32 {
-        self.barriers_input.saturating_sub(self.barriers_submitted)
-    }
-}
-
 enum RhiMsg {
     SubmitFrame {
         packet: RhiFramePacket,

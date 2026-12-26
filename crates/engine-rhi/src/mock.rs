@@ -48,14 +48,6 @@ pub enum MockCmd {
         draw_count: u32,
         stride: u32,
     },
-    DrawIndexedIndirectCount {
-        buffer: BufferHandle,
-        offset: DeviceSize,
-        count_buffer: BufferHandle,
-        count_offset: DeviceSize,
-        max_draw_count: u32,
-        stride: u32,
-    },
     DrawMeshTasksIndirect {
         buffer: BufferHandle,
         offset: DeviceSize,
@@ -95,15 +87,13 @@ pub enum MockCmd {
 pub struct MockRenderEncoder {
     commands: Mutex<Vec<MockCmd>>,
     mesh_tasks: bool,
-    draw_indirect_count: bool,
 }
 
 impl MockRenderEncoder {
-    pub fn new(mesh_tasks: bool, draw_indirect_count: bool) -> Self {
+    pub fn new(mesh_tasks: bool) -> Self {
         Self {
             commands: Mutex::new(Vec::new()),
             mesh_tasks,
-            draw_indirect_count,
         }
     }
 
@@ -126,7 +116,6 @@ impl MockRenderEncoder {
                     MockCmd::Draw { .. }
                         | MockCmd::DrawIndexed { .. }
                         | MockCmd::DrawIndexedIndirect { .. }
-                        | MockCmd::DrawIndexedIndirectCount { .. }
                         | MockCmd::DrawMeshTasksIndirect { .. }
                 )
             })
@@ -211,32 +200,6 @@ impl RenderEncoder for MockRenderEncoder {
                 draw_count,
                 stride,
             });
-    }
-
-    fn draw_indexed_indirect_count(
-        &self,
-        buffer: BufferHandle,
-        offset: DeviceSize,
-        count_buffer: BufferHandle,
-        count_offset: DeviceSize,
-        max_draw_count: u32,
-        stride: u32,
-    ) {
-        self.commands
-            .lock()
-            .unwrap()
-            .push(MockCmd::DrawIndexedIndirectCount {
-                buffer,
-                offset,
-                count_buffer,
-                count_offset,
-                max_draw_count,
-                stride,
-            });
-    }
-
-    fn supports_draw_indirect_count(&self) -> bool {
-        self.draw_indirect_count
     }
 
     fn draw_mesh_tasks_indirect(
@@ -392,11 +355,6 @@ impl MockRayTracingBackend {
                 partitioned_acceleration: false,
                 ray_tracing_pipeline: false,
                 invocation_reorder: false,
-                opacity_micromap: false,
-                max_ray_recursion_depth: 0,
-                max_cluster_triangles: 0,
-                max_cluster_vertices: 0,
-                max_partition_count: 0,
             },
         }
     }
@@ -410,11 +368,6 @@ impl MockRayTracingBackend {
                 partitioned_acceleration: false,
                 ray_tracing_pipeline: false,
                 invocation_reorder: false,
-                opacity_micromap: false,
-                max_ray_recursion_depth: 1,
-                max_cluster_triangles: 0,
-                max_cluster_vertices: 0,
-                max_partition_count: 0,
             },
         }
     }
@@ -428,11 +381,6 @@ impl MockRayTracingBackend {
                 partitioned_acceleration: true,
                 ray_tracing_pipeline: false,
                 invocation_reorder: false,
-                opacity_micromap: false,
-                max_ray_recursion_depth: 1,
-                max_cluster_triangles: 128,
-                max_cluster_vertices: 256,
-                max_partition_count: 4096,
             },
         }
     }
@@ -446,11 +394,6 @@ impl MockRayTracingBackend {
                 partitioned_acceleration: true,
                 ray_tracing_pipeline: true,
                 invocation_reorder: true,
-                opacity_micromap: true,
-                max_ray_recursion_depth: 8,
-                max_cluster_triangles: 128,
-                max_cluster_vertices: 256,
-                max_partition_count: 4096,
             },
         }
     }
@@ -781,9 +724,8 @@ mod tests {
 
     #[test]
     fn mock_encoders_record_graphics_and_compute_commands() {
-        let gfx = MockRenderEncoder::new(true, true);
+        let gfx = MockRenderEncoder::new(true);
         assert!(gfx.supports_mesh_tasks());
-        assert!(gfx.supports_draw_indirect_count());
         gfx.bind_graphics_pipeline(PipelineHandle::from_raw(7));
         gfx.push_constants(&[1u32, 2u32]);
         gfx.draw(3, 1, 0, 0);

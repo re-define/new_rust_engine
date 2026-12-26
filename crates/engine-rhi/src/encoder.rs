@@ -28,22 +28,6 @@ pub trait RenderEncoder {
         draw_count: u32,
         stride: u32,
     );
-    /// Indirect indexed draw whose draw count is read from a GPU buffer (`vkCmdDrawIndexedIndirectCount`).
-    fn draw_indexed_indirect_count(
-        &self,
-        buffer: BufferHandle,
-        offset: DeviceSize,
-        count_buffer: BufferHandle,
-        count_offset: DeviceSize,
-        max_draw_count: u32,
-        stride: u32,
-    ) {
-        let _ = (count_buffer, count_offset);
-        self.draw_indexed_indirect(buffer, offset, max_draw_count, stride);
-    }
-    fn supports_draw_indirect_count(&self) -> bool {
-        false
-    }
     fn draw_mesh_tasks_indirect(
         &self,
         buffer: BufferHandle,
@@ -120,11 +104,6 @@ pub struct RayTracingCapabilities {
     pub partitioned_acceleration: bool,
     pub ray_tracing_pipeline: bool,
     pub invocation_reorder: bool,
-    pub opacity_micromap: bool,
-    pub max_ray_recursion_depth: u32,
-    pub max_cluster_triangles: u32,
-    pub max_cluster_vertices: u32,
-    pub max_partition_count: u32,
 }
 
 impl RayTracingCapabilities {
@@ -185,9 +164,6 @@ pub struct DeviceCapabilities {
     pub task_shader: bool,
     pub int64_atomics: bool,
     pub bc_compression: bool,
-    pub draw_indirect_count: bool,
-    pub descriptor_buffer: bool,
-    pub shader_object: bool,
     pub max_push_constants_size: u32,
     pub ray_tracing: RayTracingCapabilities,
 }

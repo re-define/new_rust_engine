@@ -23,10 +23,8 @@ use std::{
 /// disjointness from normal `EntityId` indices.
 pub const FAST_GEO_SURROGATE_BIT: u64 = 1u64 << 63;
 
-/// UE 5.10 `Auto` FP32 transform validation tolerances (`0.05 cm = 5e-4 m`, `1e-4` rot/scale).
+/// UE 5.10 `Auto` FP32 position round-trip validation tolerance (`0.05 cm = 5e-4 m`).
 pub const FAST_GEO_POS_TOLERANCE_M: f64 = 5e-4;
-pub const FAST_GEO_ROT_TOLERANCE: f32 = 1e-4;
-pub const FAST_GEO_SCALE_TOLERANCE: f32 = 1e-4;
 
 /// Transform storage policy matching UE 5.10 `EFastGeoTransformStorageMode`.
 #[derive(
@@ -100,18 +98,7 @@ impl FastGeoTransformStorage {
                         f64::from(rel_f32[2]),
                     );
                 let pos_err = (recon - inst.world_position).abs().max_element();
-                let rot_recon = Quat::from_array(rot_arr).normalize();
-                let rot_err = (rot.x - rot_recon.x)
-                    .abs()
-                    .max((rot.y - rot_recon.y).abs())
-                    .max((rot.z - rot_recon.z).abs())
-                    .max((rot.w - rot_recon.w).abs());
-                let scl_err = (inst.scale - Vec3::from_array(scl_arr)).abs().max_element();
-                if !rel_f32.iter().all(|v| v.is_finite())
-                    || pos_err > FAST_GEO_POS_TOLERANCE_M
-                    || rot_err > FAST_GEO_ROT_TOLERANCE
-                    || scl_err > FAST_GEO_SCALE_TOLERANCE
-                {
+                if !rel_f32.iter().all(|v| v.is_finite()) || pos_err > FAST_GEO_POS_TOLERANCE_M {
                     fits_fp32 = false;
                     break;
                 }
@@ -701,7 +688,19 @@ pub struct FastGeoRegistry {
     total_colliders: usize,
     total_clusters: usize,
     total_compressed_clusters: usize,
+    wind_pages: usize,
     version: u64,
+}
+
+fn page_has_wind(page: &FastGeoPage) -> bool {
+    let mask = EntityTags::WIND_ANIMATED | EntityTags::VOXEL_FOLIAGE;
+    page.clusters
+        .iter()
+        .any(|c| c.tags.contains(EntityTags::VISIBLE) && c.tags.intersects(mask) && !c.is_empty())
+        || page
+            .instances
+            .iter()
+            .any(|i| i.tags.contains(EntityTags::VISIBLE) && i.tags.intersects(mask))
 }
 
 impl FastGeoRegistry {
@@ -718,6 +717,9 @@ impl FastGeoRegistry {
             self.total_colliders -= old.colliders.len();
             self.total_clusters -= old.cluster_count();
             self.total_compressed_clusters -= old.compressed_cluster_count();
+            if page_has_wind(&old) {
+                self.wind_pages = self.wind_pages.saturating_sub(1);
+            }
             unmounted = Some(FastGeoDelta::Unmounted { key, page: old });
         }
         let mut mounted = None;
@@ -726,6 +728,9 @@ impl FastGeoRegistry {
             self.total_colliders += page.colliders.len();
             self.total_clusters += page.cluster_count();
             self.total_compressed_clusters += page.compressed_cluster_count();
+            if page_has_wind(&page) {
+                self.wind_pages += 1;
+            }
             mounted = Some(FastGeoDelta::Mounted {
                 key,
                 page: page.clone(),
@@ -742,8 +747,16 @@ impl FastGeoRegistry {
         self.total_colliders -= old.colliders.len();
         self.total_clusters -= old.cluster_count();
         self.total_compressed_clusters -= old.compressed_cluster_count();
+        if page_has_wind(&old) {
+            self.wind_pages = self.wind_pages.saturating_sub(1);
+        }
         self.version = self.version.wrapping_add(1);
         Some(FastGeoDelta::Unmounted { key, page: old })
+    }
+
+    #[inline]
+    pub fn has_wind(&self) -> bool {
+        self.wind_pages > 0
     }
 
     #[inline]

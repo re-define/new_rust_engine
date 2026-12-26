@@ -39,14 +39,12 @@ pub enum ClusterOp {
 pub enum ClusterOpMode {
     ImplicitDestinations = 0,
     ExplicitDestinations = 1,
-    ComputeSizes = 2,
 }
 
 /// Returned build-size query (backend-agnostic wrapper over `VkAccelerationStructureBuildSizesInfoKHR`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ClusterBuildSizes {
     pub acceleration_structure_size: u64,
-    pub update_scratch_size: u64,
     pub build_scratch_size: u64,
 }
 
@@ -168,7 +166,6 @@ type Record = unsafe extern "system" fn(vk::CommandBuffer, *const Commands);
 pub struct MegaDevice {
     sizes: Sizes,
     pub(super) record: Record,
-    pub alignment: u64,
     pub cluster_alignment: u64,
     pub template_alignment: u64,
     pub blas_alignment: u64,
@@ -209,14 +206,9 @@ impl MegaDevice {
         let cluster_alignment = u64::from(p.cluster.max(128));
         let template_alignment = u64::from(p.template.max(128));
         let blas_alignment = u64::from(p.blas.max(128));
-        let alignment = cluster_alignment
-            .max(template_alignment)
-            .max(blas_alignment)
-            .max(256);
         Ok(Self {
             sizes,
             record,
-            alignment,
             cluster_alignment,
             template_alignment,
             blas_alignment,
@@ -373,7 +365,6 @@ impl ClusterBuildLimits {
         let s = self.sizes(d);
         ClusterBuildSizes {
             acceleration_structure_size: s.acceleration_structure_size,
-            update_scratch_size: s.update_scratch_size,
             build_scratch_size: s.build_scratch_size,
         }
     }

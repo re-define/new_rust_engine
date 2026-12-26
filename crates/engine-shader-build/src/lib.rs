@@ -13,8 +13,6 @@ use std::process::Command;
 use engine_gpu_abi as layout;
 mod structs;
 
-pub use structs::write_engine_structs;
-
 /// Descriptor for one Slang shader entry point compiled into SPIR-V.
 #[derive(Clone, Debug)]
 pub struct ShaderTarget {

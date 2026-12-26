@@ -11,7 +11,7 @@ import common;
 
 struct FilterPush {
     uint64_t camera,vis,previous,current,source,exitance,exposure;
-    uint gbuf,motion,image,noise,stride,brdf;
+    uint gbuf,io_slot,stride,brdf;
 };
 [[vk::push_constant]] ConstantBuffer<FilterPush> pc;
 

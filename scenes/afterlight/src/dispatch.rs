@@ -125,8 +125,6 @@ struct UrbanPedestrian {
     hurry_speed: f32,
     is_jogger: bool,
     rng_state: u64,
-    /// Virtual progress updated during MassLOD `background()` ticks when > 112 m away.
-    bg_phase: f32,
     /// Anti-stuck monitor: tracks horizontal displacement while intending to move so a
     /// pedestrian pinched in a crowd corner smoothly sidesteps or reroutes instead of freezing.
     last_progress_pos: DVec3,
@@ -287,11 +285,6 @@ impl UrbanPedestrian {
 impl AgentBehavior for UrbanPedestrian {
     fn parallel_safe(&self) -> bool {
         true
-    }
-
-    fn background(&mut self, _position: DVec3, _elapsed_s: f32, dt: f32) {
-        // Keep virtual decision state evolving on staggered 250-bucket MassLOD background ticks.
-        self.bg_phase = (self.bg_phase + dt * self.walk_speed * 0.05).fract();
     }
 
     fn update(&mut self, agent: AgentUpdate<'_>) -> AgentMotion {
@@ -993,7 +986,6 @@ pub(super) fn install(
                 hurry_speed,
                 is_jogger,
                 rng_state: seed,
-                bg_phase: phase as f32,
                 last_progress_pos: home,
                 stuck_s: 0.0,
             }),
@@ -1180,7 +1172,6 @@ mod tests {
             hurry_speed: 2.35,
             is_jogger: false,
             rng_state: 42,
-            bg_phase: 0.0,
             last_progress_pos: start,
             stuck_s: 0.0,
         };

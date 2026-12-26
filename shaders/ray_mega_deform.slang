@@ -53,16 +53,13 @@ struct DeformedVertex {
     uint _pad0;
 };
 
-// 48 B header matching `RayGeometry` in `ray_coverage.slang` (Mode 3 when `clusters > 0`).
+// 32 B header matching `RayGeometry` in `ray_coverage.slang` (Mode 3 when `clusters > 0`).
 struct DeformedPoseHeader {
     uint64_t cluster_meta_bda;
     uint64_t deformed_verts_bda;
-    uint64_t dynamic_normals; // non-zero sentinel (1ull)
     uint64_t topology;        // unused (0ull)
     uint clusters;
     uint vertices;
-    uint _pad0;
-    uint _pad1;
 };
 
 // Matches `VkClusterAccelerationStructureInstantiateClusterInfoNV` (32 B).
@@ -227,12 +224,9 @@ void cs_deform_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                     DeformedPoseHeader ph;
                     ph.cluster_meta_bda = desc.cluster_meta_bda + uint64_t(cbase) * 16ull;
                     ph.deformed_verts_bda = desc.deformed_verts_bda;
-                    ph.dynamic_normals = 1ull;
                     ph.topology = 0ull;
                     ph.clusters = total_c;
                     ph.vertices = desc.max_deformed_verts;
-                    ph._pad0 = 0u;
-                    ph._pad1 = 0u;
                     ((DeformedPoseHeader*)desc.pose_headers_bda)[job.pose_slot] = ph;
 
                     NvClusterBottomInfo bi;

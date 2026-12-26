@@ -1,7 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
-use std::any::TypeId;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
@@ -151,27 +150,6 @@ impl<T: 'static> AssetHandle<T> {
             id,
             _marker: PhantomData,
         }
-    }
-
-    #[inline]
-    pub fn untyped(self) -> UntypedAssetRef {
-        UntypedAssetRef {
-            type_id: TypeId::of::<T>(),
-            id: self.id,
-        }
-    }
-}
-
-/// Type-erased asset reference slot stored on entities for open extensibility.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct UntypedAssetRef {
-    pub type_id: TypeId,
-    pub id: AssetId,
-}
-
-impl UntypedAssetRef {
-    pub fn cast<T: 'static>(self) -> Option<AssetHandle<T>> {
-        (self.type_id == TypeId::of::<T>()).then_some(AssetHandle::new(self.id))
     }
 }
 

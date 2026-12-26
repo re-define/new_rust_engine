@@ -29,17 +29,6 @@ pub const PTLAS_PARTITION_GLOBAL: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PtlasOp {
     WriteInstance = 0,
-    UpdateInstance = 1,
-    WritePartitionTranslation = 2,
-}
-
-/// `VkPartitionedAccelerationStructureInstanceFlagBitsNV`.
-pub mod ptlas_instance_flags {
-    pub const TRIANGLE_FACING_CULL_DISABLE: u32 = 0x0000_0001;
-    pub const TRIANGLE_FLIP_FACING: u32 = 0x0000_0002;
-    pub const FORCE_OPAQUE: u32 = 0x0000_0004;
-    pub const FORCE_NO_OPAQUE: u32 = 0x0000_0008;
-    pub const ENABLE_EXPLICIT_AABB: u32 = 0x0000_0010;
 }
 
 #[repr(C)]
@@ -139,30 +128,11 @@ pub struct PtlasWriteInstance {
     pub blas: u64,
 }
 
-/// `VkPartitionedAccelerationStructureUpdateInstanceDataNV` (16 B).
-#[repr(C)]
-#[derive(Clone, Copy, Zeroable, Pod)]
-pub struct PtlasUpdateInstance {
-    pub instance_index: u32,
-    pub sbt_offset: u32,
-    pub blas: u64,
-}
-
-/// `VkPartitionedAccelerationStructureWritePartitionTranslationDataNV` (16 B).
-#[repr(C)]
-#[derive(Clone, Copy, Zeroable, Pod)]
-pub struct PtlasWritePartitionTranslation {
-    pub partition_index: u32,
-    pub translation: [f32; 3],
-}
-
 const _: () = assert!(
     size_of::<PtlasInstancesInput>() == 40
         && size_of::<PtlasBuildInfo>() == 96
         && size_of::<PtlasIndirectCommand>() == 24
         && size_of::<PtlasWriteInstance>() == 104
-        && size_of::<PtlasUpdateInstance>() == 16
-        && size_of::<PtlasWritePartitionTranslation>() == 16
 );
 
 type PtlasSizesFn = unsafe extern "system" fn(
@@ -444,11 +414,6 @@ impl PtlasTopLevel {
             None,
             force_rebuild,
         )
-    }
-
-    #[inline]
-    pub fn storage_handle(&self) -> engine_rhi::BufferHandle {
-        self.storage.handle
     }
 
     #[inline]

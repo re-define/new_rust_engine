@@ -67,18 +67,6 @@ impl SpatialCellCoord {
         1u64 << bit
     }
 
-    /// World-space AABB `(min, max)` of this single cell.
-    #[inline]
-    pub fn cell_bounds(self, base_cell_size: f32) -> (Vec3, Vec3) {
-        let cell_size = base_cell_size.max(0.25) * (1u32 << (self.level.max(0) as u32)) as f32;
-        let min = Vec3::new(
-            self.x as f32 * cell_size,
-            self.y as f32 * cell_size,
-            self.z as f32 * cell_size,
-        );
-        (min, min + Vec3::splat(cell_size))
-    }
-
     /// World-space AABB `(min, max)` of an $8\times 8\times 8$ block coordinate.
     #[inline]
     pub fn block_bounds(self, base_cell_size: f32) -> (Vec3, Vec3) {
@@ -225,14 +213,6 @@ pub struct CullWorkItem {
     /// Bitmask of views (`0..32`) whose frustum intersects this chunk.
     pub active_view_mask: u32,
     pub instance_count: u32,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SpatialCullingStats {
-    pub total_instances: usize,
-    pub active_chunks: usize,
-    pub active_blocks: usize,
-    pub max_level: i8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -501,23 +481,6 @@ impl SpatialHashSceneIndex {
     pub fn chunk(&self, chunk_id: u32) -> Option<&InstanceChunk> {
         self.chunks.get(chunk_id as usize).and_then(|c| c.as_ref())
     }
-
-    pub fn stats(&self) -> SpatialCullingStats {
-        let mut active_chunks = 0usize;
-        let mut max_level = 0i8;
-        for c in self.chunks.iter().flatten() {
-            if !c.instances.is_empty() {
-                active_chunks += 1;
-                max_level = max_level.max(c.cell.level);
-            }
-        }
-        SpatialCullingStats {
-            total_instances: self.instance_count,
-            active_chunks,
-            active_blocks: self.blocks.len(),
-            max_level,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -556,10 +519,9 @@ mod tests {
         for i in 100..110u32 {
             index.upsert(i, Vec3::new(500.0, 0.0, 500.0), 2.0);
         }
-        let stats = index.stats();
-        assert_eq!(stats.total_instances, 80);
-        assert_eq!(stats.active_chunks, 3);
-        assert_eq!(stats.active_blocks, 2);
+        assert_eq!(index.instance_count, 80);
+        assert_eq!(index.packed_chunk_attributes().len(), 3);
+        assert_eq!(index.blocks.len(), 2);
 
         // View 0 sees origin; View 1 sees +500m; View 2 sees both.
         let views = [
@@ -593,7 +555,7 @@ mod tests {
         // Relocate an instance from far cluster back to origin and verify removal/re-insertion.
         index.upsert(100, Vec3::new(0.0, 0.0, 0.0), 1.0);
         assert!(index.remove(101));
-        assert_eq!(index.stats().total_instances, 79);
+        assert_eq!(index.instance_count, 79);
         assert_eq!(index.packed_chunk_attributes().len(), 3);
     }
 
@@ -628,7 +590,7 @@ mod tests {
             }
         }
 
-        assert_eq!(inc.stats().total_instances, fresh.stats().total_instances);
+        assert_eq!(inc.instance_count, fresh.instance_count);
         let view = CullViewFrustum::from_aabb(Vec3::new(-10.0, -10.0, -10.0), Vec3::new(90.0, 20.0, 90.0), 0);
         let collect_visible = |idx: &SpatialHashSceneIndex| -> Vec<u32> {
             let mut ids = Vec::new();

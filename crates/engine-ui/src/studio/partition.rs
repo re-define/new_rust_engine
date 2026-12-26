@@ -507,8 +507,6 @@ impl StudioView {
                                                 rgb(0xfbbf24)
                                             } else if ent.has_physics {
                                                 rgb(0x4ade80)
-                                            } else if ent.is_proxy {
-                                                rgb(0xf59e0b)
                                             } else {
                                                 rgb(0x7cc4fa)
                                             })

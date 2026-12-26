@@ -25,9 +25,9 @@ pub use modes::{
     FallingMode, ModeId, MoveContext, MovementMode, SlidingMode, TraversalMode, WalkingMode,
 };
 pub use modifiers::{
-    FloorCheckResult, InstantMovementEffect, JumpImpulseEffect, KnockbackImpulseEffect,
-    ModifierHandle, MovementModifier, RelativeBaseAnchor, SimBlackboard, SnapshotInstantEffect,
-    SnapshotModifier, StanceModifier, TeleportEffect,
+    InstantMovementEffect, JumpImpulseEffect, KnockbackImpulseEffect, ModifierHandle,
+    MovementModifier, RelativeBaseAnchor, SimBlackboard, SnapshotInstantEffect, SnapshotModifier,
+    StanceModifier,
 };
 pub use mover::{
     GraphMove, GraphStep, GroundReactionConfig, MotionSources, MovementEvents, MoverCheckpoint,

@@ -28,7 +28,6 @@ pub enum BuiltinStep {
     CharacterQueries,
     EvaluateAnimation,
     PhysicalPose,
-    BoneQueries,
     PhysicsSimulation,
     AnimationPostPhysics,
     BoneSockets,

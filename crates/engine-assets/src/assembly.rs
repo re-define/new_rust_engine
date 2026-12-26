@@ -19,8 +19,6 @@ pub struct NaniteAssemblyPart {
     pub name: String,
     pub mesh: AssetHandle<MeshAsset>,
     pub material: AssetHandle<MaterialAsset>,
-    pub is_foliage: bool,
-    pub triangle_count: u32,
 }
 
 /// Lightweight micro-instance placement of a `NaniteAssemblyPart` inside the assembly's local space.
@@ -44,26 +42,4 @@ pub struct NaniteAssemblyAsset {
 
 impl Asset for NaniteAssemblyAsset {
     const TYPE_NAME: &'static str = "NaniteAssemblyAsset";
-}
-
-impl NaniteAssemblyAsset {
-    /// Total unique triangles stored once in GPU DAG/BVH VRAM across all distinct parts.
-    pub fn unique_triangles(&self) -> u32 {
-        self.parts.iter().map(|p| p.triangle_count).sum()
-    }
-
-    /// Total effective triangles projected into the world across all micro-instance placements.
-    pub fn effective_triangles(&self) -> u32 {
-        self.placements
-            .iter()
-            .filter_map(|pl| self.parts.get(pl.part_index as usize))
-            .map(|p| p.triangle_count)
-            .sum()
-    }
-
-    /// Memory compression ratio (`effective_triangles / unique_triangles`, typically 6×–12× for trees!).
-    pub fn compression_ratio(&self) -> f32 {
-        let u = self.unique_triangles().max(1) as f32;
-        self.effective_triangles() as f32 / u
-    }
 }

@@ -171,10 +171,6 @@ impl UiCommandRegistry {
             rt.studio.inspected_chunk_target = c.0.map(|[x, z]| Some([x, 0, z]));
         });
 
-        self.register::<ui_cmd::InspectChunk3D>(|rt, c| {
-            rt.studio.inspected_chunk_target = c.0.map(Some);
-        });
-
         self.register::<ui_cmd::InspectPersistentLayer>(|rt, _| {
             rt.studio.inspected_chunk_target = Some(None);
         });
@@ -185,6 +181,10 @@ impl UiCommandRegistry {
 
         self.register::<ui_cmd::SetShadowsEnabled>(|rt, c| {
             rt.render_config.enable_shadows = c.0;
+            if c.0 && matches!(rt.render_config.options.shadow, engine_render_core::ShadowMode::Off)
+            {
+                rt.render_config.options.shadow = engine_render_core::ShadowMode::Auto;
+            }
         });
 
         self.register::<ui_cmd::SetDenoiseEnabled>(|rt, c| {
@@ -208,25 +208,37 @@ impl UiCommandRegistry {
 
         self.register::<ui_cmd::SetEnvironment>(|rt, c| {
             let env = c.0;
-            if (env.hour_of_day - rt.studio.environment_controls.hour_of_day).abs() > 1e-3 {
+            let prev = rt.studio.environment_controls;
+            if (env.hour_of_day - prev.hour_of_day).abs() > 1e-3 {
                 rt.studio.day_cycle_enabled = false;
                 rt.studio.hour_override = Some(env.hour_of_day.rem_euclid(24.0));
             }
-            rt.render_config.options.exposure = if env.exposure_ev.abs() < 1e-3 {
-                engine_render_core::CameraExposure::Auto
-            } else {
-                engine_render_core::CameraExposure::Fixed {
-                    gain_ev: env.exposure_ev.clamp(-8.0, 8.0),
-                }
-            };
-            rt.render_config.atmosphere.cloud_layer[2] = env.cloud_coverage.clamp(0.0, 1.0);
-            rt.render_config.options.clouds = if env.cloud_coverage > 0.01 {
-                engine_render_core::CloudMode::Scene
-            } else {
-                engine_render_core::CloudMode::Clear
-            };
-            rt.render_config.debug_view = env.debug_view;
-            let reload_count = rt.studio.environment_controls.shader_reload_count;
+            if (env.exposure_ev - prev.exposure_ev).abs() > 1e-3 {
+                rt.render_config.options.exposure = if env.exposure_ev.abs() < 1e-3 {
+                    engine_render_core::CameraExposure::Auto
+                } else {
+                    engine_render_core::CameraExposure::Fixed {
+                        gain_ev: env.exposure_ev.clamp(-8.0, 8.0),
+                    }
+                };
+            }
+            if (env.cloud_coverage - prev.cloud_coverage).abs() > 1e-3 {
+                let cov = env.cloud_coverage.clamp(0.0, 1.0);
+                rt.studio.cloud_override = Some(cov);
+                rt.render_config.atmosphere.cloud_layer[2] = cov;
+                rt.render_config.options.clouds = if cov > 0.01 {
+                    engine_render_core::CloudMode::Scene
+                } else {
+                    engine_render_core::CloudMode::Clear
+                };
+            }
+            if (env.wind_strength - prev.wind_strength).abs() > 1e-3 {
+                rt.studio.wind_override = Some(env.wind_strength.clamp(0.0, 3.0));
+            }
+            if env.debug_view != prev.debug_view {
+                rt.render_config.debug_view = env.debug_view;
+            }
+            let reload_count = prev.shader_reload_count;
             rt.studio.environment_controls = env;
             rt.studio.environment_controls.shader_reload_count = reload_count;
         });
@@ -242,7 +254,6 @@ impl UiCommandRegistry {
                 .environment_controls
                 .shader_reload_count
                 .saturating_add(1);
-            rt.render_config.capture_graph = true;
             rt.render_thread.request_shader_reload();
         });
 
@@ -285,7 +296,6 @@ mod tests {
         assert!(reg.has_handler::<ui_cmd::Shutdown>());
         assert!(reg.has_handler::<ui_cmd::SelectEntity>());
         assert!(reg.has_handler::<ui_cmd::InspectChunk>());
-        assert!(reg.has_handler::<ui_cmd::InspectChunk3D>());
         assert!(reg.has_handler::<ui_cmd::InspectPersistentLayer>());
         assert!(reg.has_handler::<ui_cmd::SetGpuProfile>());
         assert!(reg.has_handler::<ui_cmd::SetShadowsEnabled>());

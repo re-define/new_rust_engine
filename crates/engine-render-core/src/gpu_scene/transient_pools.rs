@@ -51,7 +51,6 @@ pub struct AllocatedTransient {
     pub mip_sampled_slots: Vec<u32>,
     pub mip_storage_slots: Vec<u32>,
     pub region: RdgAliasRegion,
-    pub heap_alloc_id: u64,
     key: PlacedImageKey,
 }
 
@@ -121,9 +120,7 @@ pub struct TransientTargetPool {
     needs_repack: bool,
     epoch: u64,
     pub physical_bytes: u64,
-    pub unaliased_bytes: u64,
     pub saved_bytes: u64,
-    pub heap_count: usize,
     pub gantt: Vec<RdgGanttBar>,
 }
 
@@ -148,9 +145,7 @@ impl TransientTargetPool {
             needs_repack: false,
             epoch: 0,
             physical_bytes: 0,
-            unaliased_bytes: 0,
             saved_bytes: 0,
-            heap_count: 0,
             gantt: Vec::new(),
         };
         let dummy_del = DeferredDeletionQueue::default();
@@ -399,7 +394,6 @@ impl TransientTargetPool {
                     mip_sampled_slots,
                     mip_storage_slots,
                     region: p.as_rdg_region(),
-                    heap_alloc_id: heap.allocation_id(),
                     key,
                 }
             };
@@ -432,9 +426,7 @@ impl TransientTargetPool {
         }
         self.items = items;
         self.physical_bytes = selected_heaps.iter().map(|h| h.size_bytes).sum();
-        self.unaliased_bytes = packed.unaliased_bytes;
         self.saved_bytes = packed.unaliased_bytes.saturating_sub(self.physical_bytes);
-        self.heap_count = heap_count;
         self.gantt = gantt;
         Ok(())
     }
@@ -487,7 +479,6 @@ pub struct TransientBufferPool {
     needs_repack: bool,
     epoch: u64,
     pub physical_bytes: u64,
-    pub unaliased_bytes: u64,
     pub saved_bytes: u64,
     pub gantt: Vec<RdgGanttBar>,
 }
@@ -509,7 +500,6 @@ impl Default for TransientBufferPool {
             needs_repack: false,
             epoch: 0,
             physical_bytes: 0,
-            unaliased_bytes: 0,
             saved_bytes: 0,
             gantt: Vec::new(),
         }
@@ -671,7 +661,6 @@ impl TransientBufferPool {
         if active_specs.is_empty() {
             self.needs_repack = false;
             self.physical_bytes = 0;
-            self.unaliased_bytes = 0;
             self.saved_bytes = 0;
             self.gantt.clear();
             return Ok(());
@@ -792,7 +781,6 @@ impl TransientBufferPool {
         }
 
         self.physical_bytes = selected_heaps.iter().map(|h| h.size_bytes).sum();
-        self.unaliased_bytes = packed.unaliased_bytes;
         self.saved_bytes = packed.unaliased_bytes.saturating_sub(self.physical_bytes);
         self.gantt = gantt;
         self.needs_repack = false;

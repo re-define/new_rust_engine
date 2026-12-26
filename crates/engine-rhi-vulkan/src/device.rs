@@ -83,9 +83,6 @@ pub struct VulkanDevice {
     pub supports_task_shader: bool,
     pub supports_int64_atomics: bool,
     pub supports_bc_compression: bool,
-    pub supports_draw_indirect_count: bool,
-    pub supports_descriptor_buffer: bool,
-    pub supports_shader_object: bool,
     pub supports_r11g11b10_storage: bool,
     pub max_push_constants_size: u32,
     pub(crate) host_query_reset: bool,
@@ -96,26 +93,13 @@ impl RayTracingBackend for VulkanDevice {
         let Some(khr) = &self.rt_khr else {
             return RayTracingCapabilities::default();
         };
-        let (cluster_acceleration, max_cluster_triangles, max_cluster_vertices) = match &self.mega {
-            Some(m) => (true, m.max_triangles, m.max_vertices),
-            None => (false, 0, 0),
-        };
-        let (partitioned_acceleration, max_partition_count) = match &self.ptlas {
-            Some(p) => (true, p.max_partition_count),
-            None => (false, 0),
-        };
         RayTracingCapabilities {
             ray_query: true,
             acceleration_structure: true,
-            cluster_acceleration,
-            partitioned_acceleration,
+            cluster_acceleration: self.mega.is_some(),
+            partitioned_acceleration: self.ptlas.is_some(),
             ray_tracing_pipeline: khr.ray_tracing_pipeline,
             invocation_reorder: khr.invocation_reorder,
-            opacity_micromap: khr.opacity_micromap,
-            max_ray_recursion_depth: khr.max_ray_recursion_depth,
-            max_cluster_triangles,
-            max_cluster_vertices,
-            max_partition_count,
         }
     }
 }
@@ -137,9 +121,6 @@ impl VulkanDevice {
             task_shader: self.supports_task_shader,
             int64_atomics: self.supports_int64_atomics,
             bc_compression: self.supports_bc_compression,
-            draw_indirect_count: self.supports_draw_indirect_count,
-            descriptor_buffer: self.supports_descriptor_buffer,
-            shader_object: self.supports_shader_object,
             max_push_constants_size: self.max_push_constants_size,
             ray_tracing: self.ray_tracing_capabilities(),
         }
@@ -347,10 +328,6 @@ impl VulkanDevice {
         let supports_geometry_shader = feat12_query.features.geometry_shader == vk::TRUE;
         let host_query_reset = v12_query.host_query_reset == vk::TRUE;
         let supports_int64_atomics = v12_query.shader_buffer_int64_atomics == vk::TRUE;
-        let supports_draw_indirect_count = v12_query.draw_indirect_count == vk::TRUE;
-        let supports_descriptor_buffer =
-            has_extension(&available_exts, c"VK_EXT_descriptor_buffer");
-        let supports_shader_object = has_extension(&available_exts, c"VK_EXT_shader_object");
         let r11_props = unsafe {
             instance.get_physical_device_format_properties(
                 physical_device,
@@ -435,7 +412,6 @@ impl VulkanDevice {
             .shader_sampled_image_array_non_uniform_indexing(true)
             .shader_storage_image_array_non_uniform_indexing(true)
             .shader_buffer_int64_atomics(supports_int64_atomics)
-            .draw_indirect_count(supports_draw_indirect_count)
             .scalar_block_layout(true);
 
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
@@ -563,9 +539,6 @@ impl VulkanDevice {
             supports_task_shader: task_shader_supported,
             supports_int64_atomics,
             supports_bc_compression,
-            supports_draw_indirect_count,
-            supports_descriptor_buffer,
-            supports_shader_object,
             supports_r11g11b10_storage,
             max_push_constants_size,
             host_query_reset,

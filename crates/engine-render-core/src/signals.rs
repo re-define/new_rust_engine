@@ -200,8 +200,6 @@ impl ComputeBuffer {
 pub struct VsmResources {
     pub pool: RdgImageId,
     pub far_map: RdgImageId,
-    pub mapping_buf: BufferHandle,
-    pub mapping_bda: u64,
 }
 
 /// Frame-local RDG handles for the fixed-resolution SkyAtmosphere LUTs and L2 SH irradiance.

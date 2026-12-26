@@ -16,9 +16,9 @@
    - `CpuSceneContext`（纯 CPU 实现）与 `engine_runtime::EngineRuntime`（GPU 完整运行时）均实现 `SceneHost`，确保 `--bake-dags` / `--cook-cells` 与实机渲染共享 100% 同一套场景装配路径；
    - `ScenePackage<S>::load_into(...)` 与 `ScenePackage<S>::build_cpu(...)` 统一驱动配置解析、程序化构建与二进制区块烘焙。
 3. **无宿主耦合的 `WorldSystemGraph` 与 `BuiltinStep`**：
-   - 定义 27 个强类型 `wsys::*` 系统标签、对应 `wprod::*` 产品令牌以及 17 个纯数据枚举 `BuiltinStep`；
+   - 定义 27 个强类型 `wsys::*` 系统标签、对应 `wprod::*` 产品令牌以及 16 个纯数据枚举 `BuiltinStep`；
    - 通过 `engine_world::WaveCost` 在线关键路径自适应门控并行派发至 `WorkerPool::scoped_dag`，由上游宿主（`engine-runtime`）在 `run_world` 中分发执行具体 GPU/物理桥接步骤。
-4. **完整纯 CPU 渲染快照投影器（`extract`）与开放式 `WorldExtractor` 契约**：`ExtractionCache`、`RenderWorld`、`SnapshotInput` 将 `World` 空间块、ECS 组件增量（`bindings`）、资产包围球池（`geometry`）、光源重要性裁剪与 VFX 动态点光源（`lights`）、`FastGeoDelta` 增量编译以及 `StaticScene` HLOD 过渡（`Handoffs`）在纯 CPU 端完整投影为不可变 `engine-render-api::RenderSnapshot`，彻底解除 `engine-render-core` 对 `engine-world` 的耦合；配套 `WorldExtractor` / `ExtractContext` / `default_world_extractors()` 向 `SnapshotExtensions` 发布子系统帧包。
+4. **完整纯 CPU 渲染快照投影器（`extract`）与开放式 `WorldExtractor` 契约**：`ExtractionCache`、`RenderWorld`、`SnapshotInput` 将 `World` 空间块、ECS 组件增量（`bindings`）、资产包围球池（`geometry`）、光源重要性裁剪与 VFX 动态点光源（`lights`）、`FastGeoDelta` 增量编译（含每簇 `max_draw_distance_m` 相机距离剔除与 `world.has_fast_geo_wind()` 风场激活）以及 `StaticScene` HLOD 过渡（`Handoffs`）在纯 CPU 端完整投影为不可变 `engine-render-api::RenderSnapshot`，彻底解除 `engine-render-core` 对 `engine-world` 的耦合；配套 `WorldExtractor` / `ExtractContext` / `default_world_extractors()` 向 `SnapshotExtensions` 发布子系统帧包。
 5. **独立纯 CPU 多帧仿真运行时（`SimRuntime`）与全套仿真组件**：承载完整的零 GPU 游戏线程仿真闭环 `SimRuntime`（含 `SimConfig`、`SimStepOptions`、`SimFrameOutcome`、`SimRuntime::step_frame` / `step_cpu` / `load_scene`，以及异步 `PhysicsThread` 回传/提交、并行 `NpcMoverSystem`、`StepGraph` 根运动握手、屏幕高度自适应 UAF 动画 + `UAFMass` 16 桶相位别名、`BoneSockets`、`HiGenRuntime` 零实体生态散布、`WorldExtractor` 与 `ExtractionCache`），支持在无 Vulkan/无 GPU 环境下完整推进物理 + Mover + UAF + 流送并产出 `RenderSnapshot`，同时聚合 `NpcAgent` / `AgentRoster` / `AgentActivity` / `AgentSets` / `BodyBindings`（4 域迟滞激活圈与 250 桶错峰背景 AI）、`PhysicalPose` / `BoneColliders`、`CameraController` 与 `SceneControls`。
 
 ---
@@ -40,7 +40,7 @@ crates/engine-sim/
     ├── higen.rs               # HiGenRuntime 桥接 engine-procgen::HiGenScheduler -> 零实体 FastGeoPage
     ├── physical.rs            # 物理动画骨骼碰撞绑定与 JointDrive 目标 (BoneCollider, PhysicalPose)
     ├── graph.rs               # WorldSystemGraph、wsys::* / wprod::* 强类型令牌与 WaveCost 自适应并行调度器
-    │   ├── builtin.rs         # BuiltinStep (17 个内置帧阶段枚举) 与默认 28 节点 DAG 拓扑装配
+    │   ├── builtin.rs         # BuiltinStep (16 个内置帧阶段枚举) 与默认 27 节点 DAG 拓扑装配
     │   └── tests.rs           # 依赖拓扑、并行波次与产品覆盖单元测试
     ├── scene.rs               # SceneHost trait, ScenePackage<S>, SceneRegistry, SceneBuilder, CpuSceneContext
     │   └── clock.rs           # SceneClock 昼夜节律与可锁定时间控制器

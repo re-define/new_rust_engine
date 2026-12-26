@@ -1,7 +1,6 @@
 use crate::DebugViewId;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use engine_core::EntityId;
-use engine_core::time::{PhysicsStamp, QueryStamp};
 use engine_jobs::{TripleBuffer, TripleReader, TripleWriter};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -66,18 +65,6 @@ impl UiCommand {
         self.type_id
     }
 
-    pub fn name(&self) -> &'static str {
-        self.name
-    }
-
-    pub fn is<T: Send + Sync + 'static>(&self) -> bool {
-        self.type_id == TypeId::of::<T>()
-    }
-
-    pub fn downcast_ref<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.payload.downcast_ref::<T>()
-    }
-
     pub fn downcast<T: Send + Sync + 'static>(self) -> Result<T, Self> {
         if self.type_id == TypeId::of::<T>() {
             Ok(*self.payload.downcast::<T>().expect("matched TypeId"))
@@ -92,10 +79,6 @@ impl UiCommand {
 
     pub fn inspect_chunk(coord: Option<[i32; 2]>) -> Self {
         Self::new(commands::InspectChunk(coord))
-    }
-
-    pub fn inspect_chunk_3d(coord: Option<[i32; 3]>) -> Self {
-        Self::new(commands::InspectChunk3D(coord))
     }
 
     pub fn inspect_persistent_layer() -> Self {
@@ -170,12 +153,6 @@ impl Default for EnvironmentControls {
 /// Single frame timing sample stored inside `FrameTimelineHistory`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameTimingSample {
-    pub frame_id: u64,
-    pub gt_ms: f32,
-    pub rt_ms: f32,
-    pub rhi_ms: f32,
-    pub gpu_ms: f32,
-    pub phys_ms: f32,
     pub frame_ms: f32,
     pub hitch: bool,
 }
@@ -185,7 +162,6 @@ pub struct FrameTimingSample {
 pub struct RdgGanttEntry {
     pub name: String,
     pub is_buffer: bool,
-    pub heap_id: u32,
     pub byte_start: u64,
     pub byte_end: u64,
     pub first_use: u32,
@@ -198,7 +174,6 @@ pub struct RdgGanttEntry {
 pub struct RdgTelemetrySummary {
     pub transient_physical_bytes: u64,
     pub transient_saved_bytes: u64,
-    pub buffer_transient_physical_bytes: u64,
     pub buffer_transient_saved_bytes: u64,
     pub executed_passes: u32,
     pub merged_render_passes: u32,
@@ -228,7 +203,6 @@ pub struct FrameTimelineHistory {
     pub latest_hitch: bool,
     pub rdg_transient_physical_bytes: u64,
     pub rdg_transient_saved_bytes: u64,
-    pub rdg_buffer_transient_physical_bytes: u64,
     pub rdg_buffer_transient_saved_bytes: u64,
     pub rdg_executed_passes: u32,
     pub rdg_merged_render_passes: u32,
@@ -268,27 +242,9 @@ impl FrameTimelineHistory {
         self.recompute_stats();
     }
 
-    pub fn update_rdg_metrics(
-        &mut self,
-        transient_physical_bytes: u64,
-        transient_saved_bytes: u64,
-        executed_passes: u32,
-        cross_queue_forks: u32,
-        barriers_input: u32,
-        barriers_submitted: u32,
-    ) {
-        self.rdg_transient_physical_bytes = transient_physical_bytes;
-        self.rdg_transient_saved_bytes = transient_saved_bytes;
-        self.rdg_executed_passes = executed_passes;
-        self.rdg_cross_queue_forks = cross_queue_forks;
-        self.rdg_barriers_input = barriers_input;
-        self.rdg_barriers_submitted = barriers_submitted;
-    }
-
     pub fn update_rdg_summary(&mut self, s: RdgTelemetrySummary) {
         self.rdg_transient_physical_bytes = s.transient_physical_bytes;
         self.rdg_transient_saved_bytes = s.transient_saved_bytes;
-        self.rdg_buffer_transient_physical_bytes = s.buffer_transient_physical_bytes;
         self.rdg_buffer_transient_saved_bytes = s.buffer_transient_saved_bytes;
         self.rdg_executed_passes = s.executed_passes;
         self.rdg_merged_render_passes = s.merged_render_passes;
@@ -348,8 +304,6 @@ pub mod commands {
     pub struct SelectEntity(pub Option<EntityId>);
     #[derive(Clone, Copy, Debug)]
     pub struct InspectChunk(pub Option<[i32; 2]>);
-    #[derive(Clone, Copy, Debug)]
-    pub struct InspectChunk3D(pub Option<[i32; 3]>);
     #[derive(Clone, Copy, Debug)]
     pub struct InspectPersistentLayer;
     #[derive(Clone, Copy, Debug)]
@@ -416,10 +370,6 @@ impl TelemetrySections {
         self.entries.insert(TypeId::of::<T>(), Arc::new(value));
     }
 
-    pub fn insert_arc<T: Send + Sync + 'static>(&mut self, value: Arc<T>) {
-        self.entries.insert(TypeId::of::<T>(), value);
-    }
-
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
         self.entries
             .get(&TypeId::of::<T>())
@@ -431,8 +381,6 @@ impl TelemetrySections {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChunkSummaryItem {
     pub coord: [i32; 2],
-    /// Vertical chunk coordinate (`0` for planar 2D worlds; arbitrary signed floor for 3D grids).
-    pub coord_y: i32,
     /// UE 3-state World Partition residency: `0 = Unloaded, 1 = Loaded, 2 = Activated`
     pub residency: u8,
     pub entity_count: u32,
@@ -448,14 +396,12 @@ pub struct ChunkEntityEntry {
     pub world_pos: [f64; 3],
     pub has_physics: bool,
     pub is_light: bool,
-    pub is_proxy: bool,
 }
 
 /// Live entity-list snapshot for the currently clicked/inspected World Partition chunk.
 #[derive(Clone, Debug, Default)]
 pub struct ChunkInspectorSnapshot {
     pub coord: [i32; 2],
-    pub coord_y: i32,
     pub is_persistent: bool,
     pub residency: u8,
     pub block_count: u32,
@@ -467,8 +413,6 @@ pub struct ChunkInspectorSnapshot {
 #[derive(Clone, Debug, Default)]
 pub struct TelemetrySnapshot {
     pub time: crate::FrameTime,
-    pub query_stamp: Option<QueryStamp>,
-    pub simulation_stamp: Option<PhysicsStamp>,
     pub fps: f32,
     pub gt_ms: f32,
     pub rt_ms: f32,
@@ -488,7 +432,6 @@ pub struct TelemetrySnapshot {
     pub fast_geo_instances: u32,
     pub chunk_size_m: f32,
     pub camera_chunk: [i32; 2],
-    pub camera_world_pos: [f64; 3],
     pub persistent_entities: u32,
     pub total_entities: u32,
     pub migrations_this_frame: u32,
@@ -561,22 +504,24 @@ mod tests {
         for i in 1..=130u64 {
             let ms = if i == 50 { 42.0 } else { 8.0 };
             h.push(FrameTimingSample {
-                frame_id: i,
-                gt_ms: 2.0,
-                rt_ms: 3.0,
-                rhi_ms: 0.5,
-                gpu_ms: ms,
-                phys_ms: 0.4,
                 frame_ms: ms,
                 hitch: false,
             });
         }
         assert_eq!(h.samples.len(), FrameTimelineHistory::CAPACITY);
         assert_eq!(h.hitch_count, 1);
-        assert!(h.samples.iter().any(|s| s.frame_id == 50 && s.hitch));
+        assert_eq!(h.samples.iter().filter(|s| s.hitch).count(), 1);
         assert!(h.p99_frame_ms >= 8.0);
 
-        h.update_rdg_metrics(64 * 1024 * 1024, 64 * 1024 * 1024, 82, 2, 372, 110);
+        h.update_rdg_summary(RdgTelemetrySummary {
+            transient_physical_bytes: 64 * 1024 * 1024,
+            transient_saved_bytes: 64 * 1024 * 1024,
+            executed_passes: 82,
+            cross_queue_forks: 2,
+            barriers_input: 372,
+            barriers_submitted: 110,
+            ..Default::default()
+        });
         assert!((h.transient_saved_percent() - 50.0).abs() < 0.01);
         assert_eq!(h.barriers_folded(), 262);
     }

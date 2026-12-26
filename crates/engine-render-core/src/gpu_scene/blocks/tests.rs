@@ -36,7 +36,6 @@ fn make_page(id: u32, size: usize) -> Arc<StaticPage> {
         center: DVec3::ZERO,
         radius: 100.,
         max_scale: 1.,
-        layer_type: Default::default(),
     })
 }
 

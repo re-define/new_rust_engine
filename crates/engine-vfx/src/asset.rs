@@ -410,9 +410,4 @@ impl VfxSystemAsset {
         self.emitters.push(emitter);
         self
     }
-
-    pub fn with_loop(mut self, loop_behavior: LoopBehavior) -> Self {
-        self.loop_behavior = loop_behavior;
-        self
-    }
 }

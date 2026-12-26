@@ -16,8 +16,8 @@ pub use engine_render_api::vt as encoding;
 
 pub use encoding::{
     GpuVtDescriptor, SvtRuntimeStats, VT_FLAG_BC5, VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP,
-    VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT, VT_FLAG_UV_LUT, pack_svt_page_entry,
-    pack_svt_tile_key, pack_vt_flags, unpack_svt_tile_key,
+    VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT, pack_svt_page_entry, pack_svt_tile_key,
+    pack_vt_flags, unpack_svt_tile_key,
 };
 pub use pool::{RuntimeTileProducer, RuntimeTileRequest, TileFeedback};
 pub use reads::TileIoStats;
@@ -377,7 +377,7 @@ impl VirtualTextureSystem {
             return Ok(u32::MAX);
         };
 
-        let (mut compressed, cache_hit) = load_or_compress_texture(
+        let (mut compressed, _cache_hit) = load_or_compress_texture(
             &tex,
             usage,
             self.device.supports_bc_compression,
@@ -386,11 +386,6 @@ impl VirtualTextureSystem {
         let Some(vt_id) = self.allocate_id() else {
             return Ok(u32::MAX);
         };
-        if cache_hit {
-            self.stats.vtex_cache_hits += 1;
-        } else {
-            self.stats.vtex_cache_misses += 1;
-        }
 
         let mut base_flags = 0u32;
         if usage.is_color() && tex.srgb {
@@ -398,9 +393,6 @@ impl VirtualTextureSystem {
         }
         if usage == TextureUsage::NormalMap {
             base_flags |= VT_FLAG_NORMAL_MAP;
-        }
-        if usage == TextureUsage::LutPalette {
-            base_flags |= VT_FLAG_UV_LUT;
         }
         let extra_fmt_flags = match compressed.format {
             CompressedFormat::Rgba8Unorm => 0,

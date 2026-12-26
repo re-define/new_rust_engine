@@ -82,12 +82,13 @@ unsafe fn record_compute_bind(
 
 /// Record a self-contained slice of compute/fill/copy/barrier passes on a worker thread into
 /// a Vulkan Secondary Command Buffer (outside any RenderPass) for `vkCmdExecuteCommands`.
+/// Returns `(secondary_cmd, bind_calls_saved, barriers_input, barriers_submitted)`.
 pub fn record_parallel_secondary_slice(
     device: &VulkanDevice,
     bindless: &BindlessHeap,
     secondary: CommandBufferHandle,
     passes: &[CompiledPassSubmit],
-) -> Result<(CommandBufferHandle, u32)> {
+) -> Result<(CommandBufferHandle, u32, u32, u32)> {
     let cmd = vk_cmd(secondary);
     let inheritance = vk::CommandBufferInheritanceInfo::default();
     let begin_info = vk::CommandBufferBeginInfo::default()
@@ -97,13 +98,22 @@ pub fn record_parallel_secondary_slice(
         device.device.begin_command_buffer(cmd, &begin_info)?;
     }
     let mut state = RecordState::default();
+    let mut barriers_input = 0u32;
+    let mut barriers_submitted = 0u32;
     for pass in passes {
-        let _ = record_pass(device, bindless, cmd, &[], pass, &mut state);
+        let (_, _, fold) = record_pass(device, bindless, cmd, &[], pass, &mut state);
+        barriers_input += fold.input_barriers as u32;
+        barriers_submitted += fold.output_barriers as u32;
     }
     unsafe {
         device.device.end_command_buffer(cmd)?;
     }
-    Ok((secondary, state.bind_calls_saved))
+    Ok((
+        secondary,
+        state.bind_calls_saved,
+        barriers_input,
+        barriers_submitted,
+    ))
 }
 
 /// Returns `(secondary_cmdbufs_executed, parallel_secondary_cmds, barrier_fold_stats)`.
@@ -123,8 +133,6 @@ pub(super) fn record_pass(
         let s = record_sync(&device.device, cmd, plan, op);
         fold_stats.input_barriers += s.input_barriers;
         fold_stats.output_barriers += s.output_barriers;
-        fold_stats.folded_buffer_barriers += s.folded_buffer_barriers;
-        fold_stats.folded_image_barriers += s.folded_image_barriers;
     };
     unsafe {
         match pass {
@@ -231,11 +239,15 @@ pub(super) fn record_pass(
             }
             CompiledPassSubmit::ParallelSecondary {
                 barriers,
+                barriers_input,
+                barriers_submitted,
                 secondary_cmds,
                 bind_calls_saved,
                 ..
             } => {
                 sync(barriers, BarrierOp::Pipeline);
+                fold_stats.input_barriers += *barriers_input as usize;
+                fold_stats.output_barriers += *barriers_submitted as usize;
                 if !secondary_cmds.is_empty() {
                     let mut stack_cmds = [vk::CommandBuffer::null(); 16];
                     if secondary_cmds.len() <= stack_cmds.len() {

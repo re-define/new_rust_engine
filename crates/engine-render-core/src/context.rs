@@ -599,29 +599,6 @@ impl engine_rhi::RenderEncoder for SecondaryRenderEncoder<'_> {
             .draw_indexed_indirect(buffer, offset, draw_count, stride);
     }
     #[inline]
-    fn draw_indexed_indirect_count(
-        &self,
-        buffer: BufferHandle,
-        offset: engine_rhi::DeviceSize,
-        count_buffer: BufferHandle,
-        count_offset: engine_rhi::DeviceSize,
-        max_draw_count: u32,
-        stride: u32,
-    ) {
-        self.0.draw_indexed_indirect_count(
-            buffer,
-            offset,
-            count_buffer,
-            count_offset,
-            max_draw_count,
-            stride,
-        );
-    }
-    #[inline]
-    fn supports_draw_indirect_count(&self) -> bool {
-        self.0.supports_draw_indirect_count()
-    }
-    #[inline]
     fn draw_mesh_tasks_indirect(
         &self,
         buffer: BufferHandle,

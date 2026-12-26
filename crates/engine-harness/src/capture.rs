@@ -88,7 +88,7 @@ pub fn run_shots(
     let [w, h] = size;
     std::fs::create_dir_all(dir)?;
     engine.synchronous_streaming = true;
-    engine.studio.use_scene_camera = true;
+    engine.studio.use_scene_camera = false;
     if positions.is_empty() {
         positions.extend(clock.audit_shots.iter().map(|s| s.1));
     }

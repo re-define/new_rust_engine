@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 const EXT_INVOCATION_REORDER_NV: &CStr = c"VK_NV_ray_tracing_invocation_reorder";
 const EXT_INVOCATION_REORDER_EXT: &CStr = c"VK_EXT_ray_tracing_invocation_reorder";
-const EXT_OPACITY_MICROMAP: &CStr = c"VK_EXT_opacity_micromap";
 const STYPE_INVOCATION_REORDER_FEATURES_NV: i32 = 1_000_490_000;
 const STYPE_INVOCATION_REORDER_FEATURES_EXT: i32 = 1_000_581_000;
 
@@ -43,14 +42,12 @@ fn query_invocation_reorder(
     ser_probe.ray_tracing_invocation_reorder != 0
 }
 
-/// Feature probe for standard KHR ray tracing plus optional SER / RT pipeline / OMM queries.
+/// Feature probe for standard KHR ray tracing plus optional SER / RT pipeline queries.
 #[derive(Default)]
 pub(crate) struct KhrRayTracingProbe {
     pub khr_rt_enabled: bool,
     pub ray_tracing_pipeline: bool,
     pub invocation_reorder: bool,
-    pub opacity_micromap: bool,
-    pub max_ray_recursion_depth: u32,
 }
 
 impl KhrRayTracingProbe {
@@ -74,7 +71,6 @@ impl KhrRayTracingProbe {
         let has_rt_pipe_ext = has_extension(available, ash::khr::ray_tracing_pipeline::NAME);
         let has_ser_ext = has_extension(available, EXT_INVOCATION_REORDER_EXT);
         let has_ser_nv = has_extension(available, EXT_INVOCATION_REORDER_NV);
-        let has_omm_ext = has_extension(available, EXT_OPACITY_MICROMAP);
 
         let mut f = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut accel)
@@ -93,13 +89,6 @@ impl KhrRayTracingProbe {
         }
 
         let ray_tracing_pipeline = has_rt_pipe_ext && rt_pipe.ray_tracing_pipeline != 0;
-        let mut max_ray_recursion_depth = 0;
-        if ray_tracing_pipeline {
-            let mut pipe_props = vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
-            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut pipe_props);
-            unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
-            max_ray_recursion_depth = pipe_props.max_ray_recursion_depth;
-        }
 
         // Query SER feature flag accurately using the matching EXT/NV structure type.
         let invocation_reorder = (has_ser_ext
@@ -115,8 +104,6 @@ impl KhrRayTracingProbe {
             khr_rt_enabled: true,
             ray_tracing_pipeline,
             invocation_reorder,
-            opacity_micromap: has_omm_ext,
-            max_ray_recursion_depth,
         }
     }
 }
@@ -127,8 +114,6 @@ pub struct KhrRayTracingDevice {
     pub(crate) scratch_alignment: u64,
     pub ray_tracing_pipeline: bool,
     pub invocation_reorder: bool,
-    pub opacity_micromap: bool,
-    pub max_ray_recursion_depth: u32,
 }
 
 impl KhrRayTracingDevice {
@@ -149,8 +134,6 @@ impl KhrRayTracingDevice {
             ),
             ray_tracing_pipeline: probe.ray_tracing_pipeline,
             invocation_reorder: probe.invocation_reorder,
-            opacity_micromap: probe.opacity_micromap,
-            max_ray_recursion_depth: probe.max_ray_recursion_depth,
         }
     }
 }

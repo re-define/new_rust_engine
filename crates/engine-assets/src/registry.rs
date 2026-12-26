@@ -1,11 +1,11 @@
-use engine_core::{AssetHandle, AssetId, UntypedAssetRef};
+use engine_core::{AssetHandle, AssetId};
 use parking_lot::RwLock;
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Default ring capacity for both the global and per-type change journals.
+/// Default ring capacity for per-type change journals.
 pub const DEFAULT_JOURNAL_CAPACITY: usize = 16_384;
 
 /// Any new asset category implements `Asset` and registers dynamically with `AssetRegistry`
@@ -77,7 +77,7 @@ impl<T: Asset> ErasedStorage for TypedStorage<T> {
     }
 }
 
-/// Independent per-consumer revision cursor into `AssetRegistry`'s global or per-type change journal.
+/// Independent per-consumer revision cursor into a per-type `AssetRegistry` change journal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AssetCursor {
     revision: u64,
@@ -102,61 +102,6 @@ impl AssetCursor {
     #[inline]
     pub fn reset(&mut self) {
         self.revision = 0;
-    }
-}
-
-/// Typed result of polling `AssetRegistry::poll_changes(&mut cursor)` on the global journal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AssetDelta {
-    /// No assets changed since `cursor`.
-    Unchanged,
-    /// Exact ordered sequence of assets inserted or replaced since `cursor`.
-    Changed(Vec<UntypedAssetRef>),
-    /// Change journal overflowed before `cursor` caught up; consumer must conservatively rebuild.
-    Overflowed,
-}
-
-impl AssetDelta {
-    #[inline]
-    pub fn is_unchanged(&self) -> bool {
-        matches!(self, Self::Unchanged)
-    }
-
-    #[inline]
-    pub fn is_overflowed(&self) -> bool {
-        matches!(self, Self::Overflowed)
-    }
-
-    #[inline]
-    pub fn has_changes(&self) -> bool {
-        !self.is_unchanged()
-    }
-
-    /// Returns `Some(&[])` when unchanged, `Some(slice)` when changed, or `None` on overflow.
-    #[inline]
-    pub fn as_slice(&self) -> Option<&[UntypedAssetRef]> {
-        match self {
-            Self::Unchanged => Some(&[]),
-            Self::Changed(v) => Some(v.as_slice()),
-            Self::Overflowed => None,
-        }
-    }
-
-    /// Iterate `AssetId`s matching asset type `T`, or `None` on journal overflow.
-    pub fn ids_of<T: Asset>(&self) -> Option<impl Iterator<Item = AssetId> + '_> {
-        self.as_slice()
-            .map(|slice| slice.iter().filter_map(|r| r.cast::<T>().map(|h| h.id)))
-    }
-
-    /// True if journal overflowed or any changed asset of type `T` satisfies `pred`.
-    pub fn any_of<T: Asset>(&self, pred: impl Fn(AssetId) -> bool) -> bool {
-        match self.as_slice() {
-            Some(slice) => slice
-                .iter()
-                .filter_map(|r| r.cast::<T>().map(|h| h.id))
-                .any(pred),
-            None => true,
-        }
     }
 }
 
@@ -199,13 +144,11 @@ impl TypedAssetDelta {
 }
 
 /// Open, thread-safe, type-erased Asset Registry backed by `parking_lot::RwLock` and
-/// both a global journal and isolated per-type change journals.
+/// isolated per-type change journals.
 /// Entities store only `AssetHandle<T>` / `AssetId`; payloads live here behind `Arc<T>`.
 pub struct AssetRegistry {
     revision: AtomicU64,
     journal_capacity: usize,
-    // Independent render, animation and physics readers never consume each other's updates.
-    journal: RwLock<VecDeque<UntypedAssetRef>>,
     storages: RwLock<HashMap<TypeId, Box<dyn ErasedStorage>>>,
 }
 
@@ -220,7 +163,6 @@ impl AssetRegistry {
         Self {
             revision: AtomicU64::new(0),
             journal_capacity: journal_capacity.max(1),
-            journal: RwLock::new(VecDeque::new()),
             storages: RwLock::new(HashMap::new()),
         }
     }
@@ -253,42 +195,10 @@ impl AssetRegistry {
         storage.revision.load(Ordering::Acquire)
     }
 
-    /// Capture an `AssetCursor` positioned at the current global registry revision.
-    #[inline]
-    pub fn cursor_now(&self) -> AssetCursor {
-        AssetCursor::at(self.revision())
-    }
-
     /// Capture an `AssetCursor` positioned at the current per-type revision for `T`.
     #[inline]
     pub fn cursor_now_of<T: Asset>(&self) -> AssetCursor {
         AssetCursor::at(self.type_revision::<T>())
-    }
-
-    /// Poll incremental asset insertions/replacements since `cursor` across all asset types.
-    pub fn poll_changes(&self, cursor: &mut AssetCursor) -> AssetDelta {
-        if self.revision() == cursor.revision {
-            return AssetDelta::Unchanged;
-        }
-        let journal = self.journal.read();
-        let current = self.revision();
-        let since = cursor.revision;
-        cursor.revision = current;
-        let Some(distance) = current
-            .checked_sub(since)
-            .filter(|&n| n <= journal.len() as u64)
-        else {
-            return AssetDelta::Overflowed;
-        };
-        if distance == 0 {
-            return AssetDelta::Unchanged;
-        }
-        AssetDelta::Changed(
-            journal
-                .range(journal.len() - distance as usize..)
-                .copied()
-                .collect(),
-        )
     }
 
     /// Poll incremental insertions/replacements strictly for asset type `T`.
@@ -334,11 +244,6 @@ impl AssetRegistry {
             .unwrap();
         storage.items.write().insert(id, Arc::new(asset));
         storage.record_change(id);
-        let mut journal = self.journal.write();
-        if journal.len() >= self.journal_capacity {
-            journal.pop_front();
-        }
-        journal.push_back(AssetHandle::<T>::new(id).untyped());
         self.revision.fetch_add(1, Ordering::Release);
         AssetHandle::new(id)
     }
@@ -417,51 +322,20 @@ mod tests {
     }
 
     #[test]
-    fn asset_changes_are_typed_bounded_and_repeatable() {
-        let r = AssetRegistry::with_journal_capacity(64);
-        let a = r.insert_named("same", A);
-        let mut c_first = r.cursor_now();
-        let mut c_zero = AssetCursor::new();
-        let b = r.insert_named("same", B);
-
-        let delta = r.poll_changes(&mut c_first);
-        assert_eq!(delta, AssetDelta::Changed(vec![b.untyped()]));
-        assert_eq!(delta.ids_of::<B>().unwrap().collect::<Vec<_>>(), vec![b.id]);
-        assert!(delta.ids_of::<A>().unwrap().next().is_none());
-        assert!(r.poll_changes(&mut c_first).is_unchanged());
-
-        let from_zero = r.poll_changes(&mut c_zero);
-        assert_eq!(
-            from_zero,
-            AssetDelta::Changed(vec![a.untyped(), b.untyped()])
-        );
-
-        let mut c_stale = AssetCursor::at(1);
-        let mut c_end = r.cursor_now();
-        for _ in 0..64 {
-            r.insert_named("same", A);
-        }
-        let overflow = r.poll_changes(&mut c_stale);
-        assert!(overflow.is_overflowed());
-        assert!(overflow.any_of::<B>(|_| false));
-        assert_eq!(r.poll_changes(&mut c_end).as_slice().unwrap().len(), 64);
-    }
-
-    #[test]
-    fn per_type_journal_isolates_bursts_of_other_asset_types() {
+    fn per_type_journal_is_bounded_and_isolates_bursts_of_other_asset_types() {
         let r = AssetRegistry::with_journal_capacity(32);
-        let mut c_global = r.cursor_now();
+        let mut c_a = AssetCursor::new();
         let mut c_b = r.cursor_now_of::<B>();
 
         let b1 = r.insert_named("mat/one", B);
-        // Flood unrelated type A past global ring capacity.
+        // Flood unrelated type A past ring capacity.
         for i in 0..128 {
             r.insert_named(&format!("mesh/{i}"), A);
         }
         let b2 = r.insert_named("mat/two", B);
 
-        // Global cursor overflowed, while type-scoped cursor for B kept every single B change intact!
-        assert!(r.poll_changes(&mut c_global).is_overflowed());
+        // Type A cursor overflowed, while type-scoped cursor for B kept every single B change intact!
+        assert!(r.poll_changes_of::<A>(&mut c_a).is_overflowed());
         assert_eq!(
             r.poll_changes_of::<B>(&mut c_b),
             TypedAssetDelta::Changed(vec![b1.id, b2.id])

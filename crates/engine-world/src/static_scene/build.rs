@@ -90,10 +90,14 @@ impl Sources {
             };
             let row = StaticRow::from_model(model, mesh, d.bounds_radius, offset);
             let cast = d.tags.contains(T::CAST_SHADOW);
+            let mut policy = ClusterGeometryComponent::from_tags(d.tags);
+            if policy.mode == GeometryMode::Auto {
+                policy.mode = GeometryMode::ClusterLod;
+            }
             let key = Family {
                 mesh: d.mesh,
                 material: d.material,
-                policy: ClusterGeometryComponent::from_tags(d.tags),
+                policy,
                 tint: pack_unorm8x4(d.tint),
                 wind,
                 cast,
@@ -165,8 +169,7 @@ impl Sources {
             let mut layer = BTreeMap::new();
             for (coord, rows) in tiles {
                 let pos = origin(coord, cfg.leaf_m);
-                let (page, min, max) =
-                    out.add_page(family, pos, rows, Vec::new(), HlodLayerType::Instancing);
+                let (page, min, max) = out.add_page(family, pos, rows, Vec::new());
                 let node = RepresentationNode {
                     level: 0,
                     min,
@@ -250,7 +253,6 @@ impl Catalog {
         origin: DVec3,
         rows: Vec<StaticRow>,
         sources: Vec<u32>,
-        layer_type: HlodLayerType,
     ) -> (u32, DVec3, DVec3) {
         // Keep the union of the individual bounds for partition and error
         // tests. Boxing the enclosing sphere again inflates long thin pages.
@@ -293,7 +295,6 @@ impl Catalog {
             center: origin + center.as_dvec3(),
             radius,
             max_scale: scale,
-            layer_type,
         }));
         (id, origin + lo, origin + hi)
     }
@@ -318,13 +319,7 @@ impl Catalog {
                 },
                 ..family
             };
-            let (id, _, _) = self.add_page(
-                f,
-                proxy.origin,
-                proxy.rows,
-                sources.clone(),
-                proxy.layer_type,
-            );
+            let (id, _, _) = self.add_page(f, proxy.origin, proxy.rows, sources.clone());
             node.aggregate = id..id + 1;
             node.error_m = proxy.error;
         }

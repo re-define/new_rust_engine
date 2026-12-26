@@ -12,8 +12,7 @@ pub mod time;
 pub use arena::{BlockHeader, BlockId, CHUNK_BLOCK_ALIGN, CHUNK_BLOCK_BYTES, WorldMemoryArena};
 pub use gameplay_tags::{GameplayTag, GameplayTagContainer, GameplayTagRegistry};
 pub use handles::{
-    AssetHandle, AssetId, EntityId, FNV1A_64_OFFSET, Transform, UntypedAssetRef, fnv1a_64,
-    fnv1a_64_extend,
+    AssetHandle, AssetId, EntityId, FNV1A_64_OFFSET, Transform, fnv1a_64, fnv1a_64_extend,
 };
 pub use tags::{EntityTags, TagRegistry, tag_registry};
 pub mod trace;
@@ -41,16 +40,6 @@ impl ActivationBand {
     #[inline]
     pub const fn new(enter_m: f32, exit_m: f32) -> Self {
         Self { enter_m, exit_m }
-    }
-
-    #[inline]
-    pub fn contains_dist_sq(self, distance_sq: f64, was_active: bool) -> bool {
-        let limit = f64::from(if was_active {
-            self.exit_m
-        } else {
-            self.enter_m
-        });
-        distance_sq <= limit * limit
     }
 
     #[inline]

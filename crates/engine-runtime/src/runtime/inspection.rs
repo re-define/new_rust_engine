@@ -46,6 +46,7 @@ impl EngineRuntime {
         br: &mut EngineBridgeEnd,
         stream_stats: &StreamingStats,
         hour_of_day: f32,
+        wind_strength: f32,
         active_npcs: u32,
         outcome: &FrameOutcome,
         active_lights: u32,
@@ -60,23 +61,8 @@ impl EngineRuntime {
         }
         let metrics = &outcome.metrics;
         let gpu_profile = self.render_thread.gpu_profiler.latest();
-        let gpu_ms = gpu_profile
-            .as_ref()
-            .map(|g| {
-                g.batches
-                    .iter()
-                    .filter_map(|b| b.duration_ms())
-                    .sum::<f64>() as f32
-            })
-            .unwrap_or(0.0);
         let phys_out = self.sim.last_physics_output();
         self.studio.frame_timeline.push(FrameTimingSample {
-            frame_id: outcome.time.frame_id,
-            gt_ms: outcome.gt_ms,
-            rt_ms: metrics.rt_ms,
-            rhi_ms: metrics.rhi.last_submit_ms,
-            gpu_ms,
-            phys_ms: phys_out.step_ms,
             frame_ms: raw_wall_ms,
             hitch: false,
         });
@@ -92,7 +78,6 @@ impl EngineRuntime {
             .map(|b| engine_telemetry::RdgGanttEntry {
                 name: b.name.clone(),
                 is_buffer: b.is_buffer,
-                heap_id: b.heap_id,
                 byte_start: b.byte_start,
                 byte_end: b.byte_end,
                 first_use: b.first_use,
@@ -105,7 +90,6 @@ impl EngineRuntime {
             .update_rdg_summary(engine_telemetry::RdgTelemetrySummary {
                 transient_physical_bytes: transient_physical,
                 transient_saved_bytes: metrics.rdg.transient_heap_saved_bytes,
-                buffer_transient_physical_bytes: metrics.rdg.transient_buffer_physical_bytes,
                 buffer_transient_saved_bytes: metrics.rdg.transient_buffer_saved_bytes,
                 executed_passes: metrics.rdg.executed_passes as u32,
                 merged_render_passes: metrics.rdg.merged_render_passes as u32,
@@ -123,6 +107,7 @@ impl EngineRuntime {
                 gantt,
             });
         self.studio.environment_controls.hour_of_day = hour_of_day;
+        self.studio.environment_controls.wind_strength = wind_strength;
         let controls = self.sim.world.resource::<crate::SceneControls>();
         // Refresh the full World Partition grid summary every 4 frames or on chunk transition
         if self.studio.cached_chunk_summary.is_empty()
@@ -137,7 +122,6 @@ impl EngineRuntime {
                 .into_iter()
                 .map(|(coord, res, entity_count, block_count)| ChunkSummaryItem {
                     coord: [coord.x, coord.z],
-                    coord_y: coord.y,
                     residency: res as u8,
                     entity_count,
                     block_count,
@@ -150,8 +134,6 @@ impl EngineRuntime {
         let frame_ms = self.studio.smoothed_wall_ms.max(0.1);
         *slot = TelemetrySnapshot {
             time: outcome.time,
-            query_stamp: outcome.query_stamp,
-            simulation_stamp: outcome.simulation_stamp,
             fps: 1000.0 / frame_ms,
             gt_ms: outcome.gt_ms,
             rt_ms: metrics.rt_ms,
@@ -170,7 +152,6 @@ impl EngineRuntime {
             fast_geo_instances: stream_stats.fast_geo_instances,
             chunk_size_m: self.world.config().chunk_size_m,
             camera_chunk: [cam_cc.x, cam_cc.z],
-            camera_world_pos: outcome.rendered_view.0.to_array(),
             persistent_entities: self.world.persistent_entity_count(),
             total_entities: stream_stats.total_entities,
             migrations_this_frame: self.world.last_streaming_stats.migrations_this_frame,
@@ -196,9 +177,9 @@ impl EngineRuntime {
             sections: {
                 let mut sections = TelemetrySections::default();
                 sections.insert(StudioControlState {
-                    shadows_enabled: self.render_config.enable_shadows,
+                    shadows_enabled: self.render_config.shadows_enabled(),
                     denoise_enabled: !matches!(
-                        self.render_config.options.denoise,
+                        self.render_config.denoiser(),
                         engine_render_core::DenoiseMode::Off
                     ),
                     taa_enabled: self.render_config.enable_taa,
@@ -214,9 +195,6 @@ impl EngineRuntime {
 
     fn format_tags_short(&self, id: EntityId, tags: EntityTags) -> String {
         let mut parts: Vec<&'static str> = Vec::with_capacity(6);
-        if tags.contains(EntityTags::PROXY_LAYER) {
-            parts.push("PROXY");
-        }
         if tags.contains(EntityTags::VOXEL_FOLIAGE) {
             parts.push("VOX");
         } else if tags.contains(EntityTags::WIND_ANIMATED) {
@@ -239,7 +217,7 @@ impl EngineRuntime {
         if self
             .world
             .component::<engine_world::ClusterGeometryComponent>(id)
-            .is_some_and(|c| c.mode == engine_world::GeometryMode::ClusterLod)
+            .is_some_and(|c| c.mode != engine_world::GeometryMode::Traditional)
         {
             parts.push("DAG");
         }
@@ -252,9 +230,9 @@ impl EngineRuntime {
 
     fn build_inspected_chunk_snapshot(&self) -> Option<ChunkInspectorSnapshot> {
         let target = self.studio.inspected_chunk_target?;
-        let (coord_ivec, coord_arr, coord_y, is_persistent) = match target {
-            Some([gx, gy, gz]) => (Some(glam::IVec3::new(gx, gy, gz)), [gx, gz], gy, false),
-            None => (None, [0, 0], 0, true),
+        let (coord_ivec, coord_arr, is_persistent) = match target {
+            Some([gx, gy, gz]) => (Some(glam::IVec3::new(gx, gy, gz)), [gx, gz], false),
+            None => (None, [0, 0], true),
         };
         let (residency, block_count, total_entities, rows) =
             self.world.inspect_chunk_entities(coord_ivec, 160);
@@ -268,12 +246,10 @@ impl EngineRuntime {
                 has_physics: row.tags.contains(EntityTags::PHYSICS_ACTIVE)
                     || row.tags.contains(EntityTags::PHYSICS_CAPABLE),
                 is_light: row.tags.contains(EntityTags::LIGHT),
-                is_proxy: row.tags.contains(EntityTags::PROXY_LAYER),
             })
             .collect();
         Some(ChunkInspectorSnapshot {
             coord: coord_arr,
-            coord_y,
             is_persistent,
             residency: residency as u8,
             block_count,

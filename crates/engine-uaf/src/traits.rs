@@ -163,7 +163,6 @@ pub struct UafInstance {
     pub history: crate::PoseHistory,
     pub(crate) program: crate::program::ProgramState,
     pub(crate) simulation: Option<Box<crate::SimulationState>>,
-    pub(crate) module: Option<Box<crate::UafModuleInstance>>,
     pub(crate) cadence: PoseCadence,
 }
 
@@ -220,7 +219,6 @@ impl UafInstance {
             history: Default::default(),
             program: Default::default(),
             simulation: None,
-            module: None,
             cadence: PoseCadence::default(),
         }
     }
@@ -234,29 +232,6 @@ impl UafInstance {
         upper_body_overlay: bool,
     ) -> Self {
         Self::new(entity, 0, phase_offset, upper_body_overlay)
-    }
-
-    /// Attaches a UE6-style `UafModule` instance to this actor for multi-phase
-    /// (`PrePhysics` / `PostPhysics` / custom) event scheduling and scoped variables.
-    pub fn attach_module(
-        &mut self,
-        module: std::sync::Arc<crate::UafModule>,
-        init_method: crate::ModuleInitMethod,
-    ) -> &mut crate::UafModuleInstance {
-        self.module = Some(Box::new(crate::UafModuleInstance::new(
-            self.entity,
-            module,
-            init_method,
-        )));
-        self.module.as_deref_mut().unwrap()
-    }
-
-    pub fn module_instance_mut(&mut self) -> Option<&mut crate::UafModuleInstance> {
-        self.module.as_deref_mut()
-    }
-
-    pub fn has_module(&self) -> bool {
-        self.module.is_some()
     }
 
     pub fn cadence_interval(&self) -> f32 {
@@ -280,31 +255,11 @@ impl UafInstance {
     }
 
     pub fn pose_search_float_var(&self, name: &str) -> Option<f32> {
-        if let Some(&v) = self.pose_search_vars.get(name) {
-            return Some(v);
-        }
-        let module = self.module.as_deref()?;
-        let handle = module.module().variables().handle(name)?;
-        match module.variables().get(handle)? {
-            crate::VariableValue::Float(v) => Some(*v),
-            crate::VariableValue::Int(v) => Some(*v as f32),
-            crate::VariableValue::Bool(v) => Some(if *v { 1.0 } else { 0.0 }),
-            _ => None,
-        }
+        self.pose_search_vars.get(name).copied()
     }
 
     pub fn pose_search_bool_var(&self, name: &str) -> Option<bool> {
-        if let Some(&v) = self.pose_search_vars.get(name) {
-            return Some(v >= 0.5);
-        }
-        let module = self.module.as_deref()?;
-        let handle = module.module().variables().handle(name)?;
-        match module.variables().get(handle)? {
-            crate::VariableValue::Bool(v) => Some(*v),
-            crate::VariableValue::Float(v) => Some(*v >= 0.5),
-            crate::VariableValue::Int(v) => Some(*v != 0),
-            _ => None,
-        }
+        self.pose_search_vars.get(name).map(|&v| v >= 0.5)
     }
 
     pub fn set_interaction_align_target(

@@ -453,7 +453,7 @@ impl World {
         d.tags.insert(EntityTags::SPATIALLY_LOADED);
         // Streaming never activates simulation flags; Physics / UAF / Mover / AI own activation.
         d.tags
-            .remove(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE | EntityTags::PROXY_LAYER);
+            .remove(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE);
         true
     }
 
@@ -563,9 +563,8 @@ impl World {
             .unwrap_or_default();
         for (rt_idx, mut d) in runtime_descs.into_iter().enumerate() {
             d.tags.insert(EntityTags::SPATIALLY_LOADED);
-            d.tags.remove(
-                EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE | EntityTags::PROXY_LAYER,
-            );
+            d.tags
+                .remove(EntityTags::PHYSICS_ACTIVE | EntityTags::UAF_ACTIVE);
             let id = self.spawn_inner(d, Some((coord, Layer::Detail)))?;
             let loc = &mut self.registry.locations[id.index as usize];
             loc.set_source(rt_idx as u32, RUNTIME_PERSISTED_SOURCE_LAYER);

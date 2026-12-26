@@ -41,7 +41,7 @@ pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
     opts.pcg = engine_sim::PcgMode::Scatter;
     let sun = builder.world().spawn(EntitySpawnDesc {
         name: "Celestial key".into(),
-        tags: T::PERSISTENT | T::LIGHT | T::LIGHT_INFINITE,
+        tags: T::PERSISTENT | T::LIGHT,
         light: Some(
             LightComponent::directional([0.48, 0.65, 1.], 0.55, 0.32, 0.).with_casts_shadows(true),
         ),

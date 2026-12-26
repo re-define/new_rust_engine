@@ -101,6 +101,10 @@ pub struct RepresentationIndex {
     roots: Roots,
     history: Vec<History>,
     resident_pages: Vec<bool>,
+    /// Pages whose CPU static archive mesh is still cold on disk (orthogonal to GPU `resident_pages`
+    /// so archive streaming never overwrites incremental GPU HLOD residency deltas!).
+    cold_archive_pages: Vec<bool>,
+    has_cold_archive_pages: bool,
     residency_gate_enabled: bool,
     residency_version: u64,
     has_active_retention: bool,
@@ -127,13 +131,6 @@ impl RepresentationIndex {
         self.selection.stats.warmup_held > 0 || self.has_active_retention
     }
 
-    /// Enable or disable the GPU residency warmup gate explicitly.
-    /// Automatically enabled whenever `report_pages_resident` is invoked.
-    pub fn set_residency_gate(&mut self, enabled: bool) {
-        self.residency_gate_enabled = enabled;
-        self.residency_version = self.residency_version.wrapping_add(1);
-    }
-
     /// Report the complete set of GPU-resident representation page indices for the current frame.
     /// Activates the HLOD warmup gate so switches wait up to `config.warmup_frames` frames for
     /// target pages to become resident before cutting over (camera cuts `dt == None` switch immediately).
@@ -151,6 +148,24 @@ impl RepresentationIndex {
             changed = true;
         }
         if changed {
+            self.residency_version = self.residency_version.wrapping_add(1);
+        }
+    }
+
+    /// Report pages whose CPU static archive geometry is still cold on disk without touching
+    /// GPU `resident_pages`. Cold archive pages hold the previous cut up to `warmup_frames`.
+    pub fn report_cold_archive_pages(&mut self, cold_page_ids: &[u32]) {
+        let mut next = vec![false; self.cold_archive_pages.len()];
+        let mut any_cold = false;
+        for &id in cold_page_ids {
+            if let Some(slot) = next.get_mut(id as usize) {
+                *slot = true;
+                any_cold = true;
+            }
+        }
+        if next != self.cold_archive_pages || any_cold != self.has_cold_archive_pages {
+            self.cold_archive_pages = next;
+            self.has_cold_archive_pages = any_cold;
             self.residency_version = self.residency_version.wrapping_add(1);
         }
     }
@@ -180,22 +195,6 @@ impl RepresentationIndex {
         if changed {
             self.residency_version = self.residency_version.wrapping_add(1);
         }
-    }
-
-    /// Mark an individual representation page's GPU residency state.
-    pub fn set_page_resident(&mut self, page_id: u32, resident: bool) {
-        self.residency_gate_enabled = true;
-        if let Some(slot) = self.resident_pages.get_mut(page_id as usize) {
-            *slot = resident;
-        }
-        self.residency_version = self.residency_version.wrapping_add(1);
-    }
-
-    pub fn is_page_resident(&self, page_id: u32) -> bool {
-        self.resident_pages
-            .get(page_id as usize)
-            .copied()
-            .unwrap_or(false)
     }
 
     pub fn new(
@@ -265,6 +264,8 @@ impl RepresentationIndex {
             roots,
             history,
             resident_pages: vec![false; pages as usize],
+            cold_archive_pages: vec![false; pages as usize],
+            has_cold_archive_pages: false,
             residency_gate_enabled: false,
             residency_version: 0,
             has_active_retention: false,
@@ -299,6 +300,8 @@ impl RepresentationIndex {
             nodes: &self.nodes,
             history: &mut self.history,
             resident_pages: &self.resident_pages,
+            cold_archive_pages: &self.cold_archive_pages,
+            has_cold_archive_pages: self.has_cold_archive_pages,
             residency_gate_enabled: self.residency_gate_enabled,
             output: &mut self.selection,
             frame: self.frame,
@@ -319,6 +322,8 @@ struct Visitor<'a, F> {
     nodes: &'a [RepresentationNode],
     history: &'a mut [History],
     resident_pages: &'a [bool],
+    cold_archive_pages: &'a [bool],
+    has_cold_archive_pages: bool,
     residency_gate_enabled: bool,
     output: &'a mut RepresentationSelection,
     frame: u64,
@@ -358,10 +363,11 @@ impl<F: Fn(DVec3, DVec3) -> bool> Visitor<'_, F> {
 
     fn range_resident(&self, range: &Range<u32>) -> bool {
         range.clone().all(|p| {
-            self.resident_pages
-                .get(p as usize)
-                .copied()
-                .unwrap_or(false)
+            let idx = p as usize;
+            let cpu_ok = !self.cold_archive_pages.get(idx).copied().unwrap_or(false);
+            let gpu_ok = !self.residency_gate_enabled
+                || self.resident_pages.get(idx).copied().unwrap_or(false);
+            cpu_ok && gpu_ok
         })
     }
     fn target_cut_resident(&self, n: &RepresentationNode, want_merged: bool) -> bool {
@@ -507,7 +513,7 @@ impl<F: Fn(DVec3, DVec3) -> bool> Visitor<'_, F> {
             merged = true;
             held_for_warmup = true;
             self.output.stats.warmup_held += 1;
-        } else if self.residency_gate_enabled
+        } else if (self.residency_gate_enabled || self.has_cold_archive_pages)
             && was
             && desired_merged != history.aggregate
             && cfg.warmup_frames > 0

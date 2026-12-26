@@ -16,7 +16,7 @@ use glam::{DVec3, IVec3};
 pub(crate) use index::{StreamIndex, Transition};
 pub(crate) use queue::StreamQueue;
 use view::Demand;
-pub use view::{MultiViewStreamPlan, StreamPlan, StreamView, ViewCoverage};
+pub use view::{StreamPlan, StreamView, ViewCoverage};
 
 /// Spatial chunk ownership for both scene authoring and live migration (2D horizontal default).
 pub fn chunk_coord(position: DVec3, chunk_size_m: f32) -> IVec3 {
@@ -337,9 +337,6 @@ pub struct ChunkBlueprint {
     /// Static visuals/colliders shared across residency transitions.
     #[serde(default)]
     pub shared_entities: Vec<EntitySpawnDesc>,
-    /// Retained for `.wcell` v1–v3 schema backward compatibility; distant visuals use HLOD.
-    #[serde(default)]
-    pub proxy_entities: Vec<EntitySpawnDesc>,
     /// Cell-local dynamic/scripted/light/actor entities resident while `Loaded`/`Activated`.
     #[serde(default)]
     pub detail_entities: Vec<EntitySpawnDesc>,
@@ -455,7 +452,6 @@ impl ChunkSource {
             coord,
             shared_entities: rows.shared,
             detail_entities: rows.detail,
-            proxy_entities: Vec::new(),
             fast_geo: rows.fast_geo,
             content_bounds: self.content_bounds(),
         })
@@ -504,7 +500,6 @@ impl EntitySpawnDesc {
                     | T::MOVER_ENABLED
                     | T::HAS_SKELETON
                     | T::UAF_ACTIVE
-                    | T::PROXY_LAYER
                     | T::PERSISTENT
                     | T::LIGHT,
             )

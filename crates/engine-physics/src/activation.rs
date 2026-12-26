@@ -35,11 +35,6 @@ impl PhysicsActivationConfig {
     }
 
     #[inline]
-    pub fn max_enter_m(&self) -> f32 {
-        self.body.enter_m.max(self.query.enter_m)
-    }
-
-    #[inline]
     pub fn body_active(
         &self,
         pos: DVec3,

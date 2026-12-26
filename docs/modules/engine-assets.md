@@ -10,13 +10,13 @@
 
 `engine-assets` 是全引擎的数据模型与离线/按需资产编译核心，承担七项核心职责：
 
-1. **开放式类型擦除资产注册表（`AssetRegistry`）**：通过 `Arc<T>` 线程安全地托管任意实现 `Asset` trait 的资产类型，并提供全局与按类型隔离的双层有界环形变更日志（`AssetCursor` / `AssetDelta` / `TypedAssetDelta`）。
+1. **开放式类型擦除资产注册表（`AssetRegistry`）**：通过 `Arc<T>` 线程安全地托管任意实现 `Asset` trait 的资产类型，并提供按类型隔离的有界环形变更日志（`AssetCursor` / `TypedAssetDelta`，无全局写锁争用）。
 2. **核心资产与开放材质 Schema**：定义 `MeshAsset`、`SkeletonAsset`、`MaterialAsset`、`TextureAsset`、`PhysicsProxyAsset`、`NaniteAssemblyAsset`、动态可扩展 `ShadingModel`（`MaterialSchemaRegistry`）以及写时复制材质变体键 `MaterialKey`。
 3. **有界 SSA 材质表达式字节码（`MaterialGraph` $\to$ `SurfaceProgram`）**：编译期执行无环校验、常量折叠、公共子表达式消除（CSE）、死代码消除（DCE）与 16 寄存器分配，自动切片出零贴图采样的 `Opacity` 可见性子程序，供 CPU 烘焙与 GPU 光栅/光追共享解释执行。
 4. **统一三角形 + `4×4×4` SGGX 稀疏体素 Cluster DAG 烘焙（`dag_bvh`）**：结合 Garland-Heckbert 有向体积约束与 5D 法线/UV 属性场消元 QEM 简化、16 射线 4D R-sequence 盒裁剪体素化、`TSGGX` $3\times 3$ 微片协方差 Jacobi 特征拟合、26 邻域投影面积加权 `CoverageHeap` 缩减、SAH 8-Way BVH（含 8/64-lane `frontier` 位掩码）以及双向 Hausdorff 几何误差上界与 7 视角辐射通量门控。
 5. **`.ndag` v13 虚拟几何分页归档（`dag_paging`）**：64 KiB 常驻 Root Page + 128 KiB 按需 Streaming Page、64 B 缓存行紧缩 `GpuBvhNode`/`GpuMeshlet` 与 32 B 零填充 `GpuVoxelBrick`、页内跨相邻 Meshlet 滑窗边界顶点去重（同步反馈 `PageBuilderAcc` 提升页几何密度）、粗到细无环依赖分配（$\text{page}(\text{parent}) \le \text{page}(\text{child})$）、`FixupChunk` 水密驻留补丁、局部三角形第 4 零字节剥离（4B $\to$ 3B）+ LZ4 块压缩，启动期仅顺序读取元数据与 Root Page。
 6. **`.vtex` v5 稀疏虚拟纹理与 BC5/BC7 压缩（`bcn`）**：纯 Rust 实现 BC5（RGTC2）与 BC7 Mode 6 4×4 块编码器、奇偶精确面积守恒线性/法线方差 Mip 链、解码态 Alpha Cutout 直方图 20 步二分覆盖率校准、`136×136`（`128 + 2×4` 环绕边框）SVT 物理瓦片金字塔及 Root Tile 置顶的独立 LZ4 归档。
-7. **植物 12 骨骼风场蒙皮（`foliage`）、glTF 2.0 导入（`gltf_loader`）、26 向双层刚体覆盖率代理（`coverage`）、纯数据静态页/HLOD 契约（`static_page`：`StaticRow`/`StaticPage`/`StaticFrame`/`StaticOverlap`/`ClusterGeometryComponent`/`GeometryMode`/`HlodLayerType`/`RepresentationStats`）与同目录原子落盘（`cache`）**（Phase 4 起所有静态、蒙皮与风场光追均原生消费 `.ndag` 物理页，历史 `cluster_templates.rs` 与 `RT01` 离线模板已彻底移除）。
+7. **植物 12 骨骼风场蒙皮（`foliage`）、glTF 2.0 导入（`gltf_loader`）、26 向双层刚体覆盖率代理（`coverage`）、纯数据静态页/HLOD 契约（`static_page`：`StaticRow`/`StaticPage`/`StaticFrame`/`StaticOverlap`/`ClusterGeometryComponent`/`GeometryMode`/`RepresentationStats`）与同目录原子落盘（`cache`）**（Phase 4 起所有静态、蒙皮与风场光追均原生消费 `.ndag` 物理页，历史 `cluster_templates.rs` 与 `RT01` 离线模板已彻底移除）。
 
 ---
 
@@ -26,14 +26,14 @@
 crates/engine-assets/src/
 ├── lib.rs                    # 公共 API 重导出门面
 ├── types.rs                  # MeshFlags, MeshCpuRetention(冷 CPU 几何自动释放), MeshAsset, TextureAsset(惰性 OnceLock CRC32), MaterialAsset, ShadingModel, GpuVertex(24B) + unpack_oct_normal_snorm16x2, GpuSkinVertex(8B)
-├── registry.rs               # Asset trait, AssetRegistry (含零日志递增原地压缩 compact_in_place / release_mesh_cpu_geometry), 全局/单类型双层环形变更日志与 AssetCursor
+├── registry.rs               # Asset trait, AssetRegistry (含零日志递增原地压缩 compact_in_place / release_mesh_cpu_geometry), 单类型隔离环形变更日志与 AssetCursor
 ├── material.rs               # MaterialKey, MaterialParameters, TextureBinding, TextureSet 8 槽贴图覆写解析
 ├── material_graph.rs         # OpticalLayers, MaterialGraph -> SurfaceProgram 16 寄存器 SSA 字节码编译器与求值器
 ├── appearance.rs             # BakeSurface 材质+8贴图 FNV-1a 指纹、双线性采样、光学条件矩与 RGB9E5 编码
 ├── assembly.rs               # NaniteAssemblyPart, AssemblyPartPlacement, NaniteAssemblyAsset (6x-12x 几何复用)
 ├── primitives.rs             # unit_cube(), uv_sphere() 程序化基础几何体
 ├── sggx.rs                   # Heitz 2015 TSGGX 3x3 微片法线协方差、Jacobi 特征分解与精确和 255 权重量化
-├── static_page.rs            # 纯零 ECS 静态页与几何策略契约 (GeometryMode, ClusterGeometryComponent, StaticRow 72B, StaticPage, StaticFrame, StaticOverlap, HlodLayerType, RepresentationStats)
+├── static_page.rs            # 纯零 ECS 静态页与几何策略契约 (GeometryMode, ClusterGeometryComponent, StaticRow 72B, StaticPage, StaticFrame, StaticOverlap, RepresentationStats)
 ├── foliage.rs                # 12 骨骼植物层级风场自动蒙皮与 32 变体双帧风场矩阵调色板求值
 ├── coverage.rs               # 192x192 正交深度 26 方向双层遮挡与发光背板 CoverageProxy 烘焙
 ├── cache.rs                  # publish() 同目录 NamedTempFile + persist 原子缓存发布
@@ -68,9 +68,9 @@ crates/engine-assets/src/
 ### 3.1 顶点、网格与材质模型
 
 - **`MeshFlags(pub u32)`**：显式几何分类掩码（零字符串启发式）：
-  - `DAG_ELIGIBLE (1 << 0)`：进入统一 Cluster DAG + 8-Way BVH + Mesh Shader 管线（`is_dag_eligible_mesh` 放宽至任意 `>= 1` 三角形小网格与 `PROXY_HLOD | DAG_ELIGIBLE` 远景代理网格，仅排除 `TERRAIN_TRADITIONAL` 与 `WATER`）；
+  - `DAG_ELIGIBLE (1 << 0)`：进入统一 Cluster DAG + 8-Way BVH + Mesh Shader 管线（`is_dag_eligible_mesh` 放宽至任意 `>= 1` 三角形小网格与 `PROXY_HLOD | DAG_ELIGIBLE` 远景代理网格，仅排除 `WATER`）；
   - `ALLOW_VOXEL_FALLBACK (1 << 1)`：粗层级允许向 SGGX `4×4×4` 稀疏体素砖块退化；
-  - `TERRAIN_TRADITIONAL (1 << 2)` / `WATER (1 << 3)` / `PROXY_HLOD (1 << 4)`（远景合并/简化 HLOD 代理标记，配合 `DAG_ELIGIBLE` 走统一 Cluster-LOD 光栅与 MegaGeometry CLAS）；
+  - `WATER (1 << 3)` / `PROXY_HLOD (1 << 4)`（远景合并/简化 HLOD 代理标记，配合 `DAG_ELIGIBLE` 走统一 Cluster-LOD 光栅与 MegaGeometry CLAS）；
   - `UV_BAKED_VERTEX_ATTRS (1 << 5)`：`uv.xy` 烘焙 `(ao, surface_class)`；
   - `RETAIN_BASE_BUFFERS (1 << 6)`：在分页 NDAG 之外保留基础顶点/索引缓冲供 RVT 俯视烘焙使用；
   - `RELEASE_CPU_AFTER_UPLOAD (1 << 7)` / `CPU_GEOMETRY_RELEASED (1 << 8)` / `BACKFACE_CULLABLE_HINT (1 << 9)`：静态非蒙皮网格冷 CPU 几何释放策略（`MeshCpuRetention::ReleaseAfterGpuUpload`）；在 GPU 与 `RayScene` 静态 BLAS 上传就绪后由 `AssetRegistry::release_mesh_cpu_geometry` 原地压缩 `Arc<MeshAsset>`（不推进变更游标），释放 `positions`/`normals`/`uvs`/`indices` 堆内存并保留包围球、标志与缓存的双面剔除判定。

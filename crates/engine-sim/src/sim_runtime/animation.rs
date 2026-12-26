@@ -162,6 +162,7 @@ impl SimRuntime {
             // Keep both foliage palettes at fixed offsets before character data.
             // Keep the actual wind pose, including the previous wind strength.
             let has_wind = self.world.has_foliage_entities()
+                || self.world.has_fast_geo_wind()
                 || self
                     .world
                     .resource::<engine_world::static_scene::StaticScene>()
@@ -255,7 +256,6 @@ impl SimRuntime {
                         && !anim.physical.contains_key(&entity)
                         && input.targets.is_empty()
                         && uaf.simulation().is_none()
-                        && !uaf.has_module()
                         && !uaf.upper_body_overlay
                         && !uaf.palette.is_empty()
                         && uaf.palette.len() == rig.skeleton.joint_names.len();
@@ -344,26 +344,6 @@ impl SimRuntime {
                         leg_bone_lengths: rig.binding.leg_bone_lengths,
                     },
                 });
-            }
-        }
-        // Run PreExecute (`ExecuteBindings_GT`) AND Execute (`ExecuteBindings_WT`, committing staged
-        // Input variables into `working`) BEFORE dispatching worker pose jobs so Input bindings take
-        // effect on Frame N without 1-frame delay.
-        for job in &mut jobs {
-            if let Some(module) = job.instance.module_instance_mut() {
-                module.begin_frame();
-                module.run_tick_group_phase(
-                    engine_uaf::TickGroup::PrePhysics,
-                    engine_uaf::ScriptEventPhase::PreExecute,
-                    dt,
-                    |_, _| {},
-                );
-                module.run_tick_group_phase(
-                    engine_uaf::TickGroup::PrePhysics,
-                    engine_uaf::ScriptEventPhase::Execute,
-                    dt,
-                    |_, _| {},
-                );
             }
         }
         if anim.rigs.entries.len() > 1 {
@@ -461,7 +441,6 @@ impl SimRuntime {
     /// 3. Runs `TickGroup::PostPhysics` UAF module events, triggers `EndTick` output variable
     ///    publication, and flushes deferred game-thread `ModuleActionEvent`s.
     pub(super) fn finalize_post_physics_animation(&mut self, frame: &mut Frame<'_>) -> Result<()> {
-        let dt = frame.ctx.dt();
         let anim = &mut self.animation;
         let skin_matrices = &mut frame.skins;
         let roster = self
@@ -509,25 +488,6 @@ impl SimRuntime {
                 } else if state.previous.len() == palette.len() {
                     palette.copy_from_slice(&state.previous);
                 }
-            }
-        }
-        for input in &anim.inputs {
-            let entity = roster.0[input.index];
-            // Check read-only before calling `component_mut` so actors without a `UafModule`
-            // do not bump ECS `change_tick` and invalidate `PosePublication`'s dormant cache!
-            if !self
-                .world
-                .component::<UafInstance>(entity)
-                .is_some_and(|inst| inst.has_module())
-            {
-                continue;
-            }
-            if let Some(inst) = self.world.component_mut::<UafInstance>(entity)
-                && let Some(module) = inst.module_instance_mut()
-            {
-                module.run_tick_group(engine_uaf::TickGroup::EndPhysics, dt, |_, _| {});
-                module.run_tick_group(engine_uaf::TickGroup::PostPhysics, dt, |_, _| {});
-                module.flush_main_thread_actions();
             }
         }
         self.world.insert_resource(roster);

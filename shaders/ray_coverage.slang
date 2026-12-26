@@ -13,9 +13,8 @@
 import virtual_texture;
 
 struct RayGeometry {
-    uint64_t indices, positions, dynamicNormals, topology;
+    uint64_t indices, positions, topology;
     uint clusters, vertices;
-    uint _pad0, _pad1;
 };
 struct RayBinding {
     uint64_t batch;
@@ -129,18 +128,11 @@ bool fetchRayTriangle(
     }
 
     RayAttribute* attr = (RayAttribute*)g.topology;
-    hasDeformation = g.dynamicNormals != 0ull;
     [unroll] for (uint i = 0; i < 3; ++i) {
         uint v = vertices[i];
         pos[i] = ((float3*)g.positions)[v];
         uv[i] = attr[v].uv;
-        normalOct[i] = hasDeformation ? ((uint*)g.dynamicNormals)[v] : attr[v].normal;
-    }
-    if (hasDeformation) {
-        float3* steps = (float3*)(g.dynamicNormals + uint64_t(g.vertices) * 4ull);
-        [unroll] for (uint i = 0; i < 3; ++i) {
-            deformation[i] = steps[vertices[i]];
-        }
+        normalOct[i] = attr[v].normal;
     }
     return true;
 }

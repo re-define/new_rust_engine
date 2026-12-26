@@ -323,7 +323,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     let sun_dir = Vec3::new(-0.78, 0.46, 0.42).normalize();
     builder.world().spawn(EntitySpawnDesc {
         name: "MeadowSun".into(),
-        tags: T::PERSISTENT | T::LIGHT | T::LIGHT_INFINITE,
+        tags: T::PERSISTENT | T::LIGHT,
         rotation: LightComponent::aiming_rotation(-sun_dir),
         light: Some(
             LightComponent::directional([1.0, 0.94, 0.84], 9.5, 0.55, 0.0).with_casts_shadows(true),
@@ -672,10 +672,10 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     let leaf_m1 = assets.insert_named("meadow/mesh/canopy_s1", leaf_s1);
     let leaf_m2 = assets.insert_named("meadow/mesh/canopy_s2", leaf_s2);
 
-    spawn_mesh(builder, "DivingBell_Hull", bell_pos, bell_rot, Vec3::ONE, bell_mesh.id, bell_mat.id, true, 8.0)?;
-    spawn_mesh(builder, "DivingBell_Cavity", bell_pos, bell_rot, Vec3::ONE, cav_mesh.id, cavity_mat.id, false, 4.0)?;
-    spawn_mesh(builder, "DivingBell_Glass", bell_pos, bell_rot, Vec3::ONE, glass_mesh.id, glass_mat.id, false, 4.0)?;
-    spawn_mesh(builder, "DivingBell_Branches", bell_pos, bell_rot, Vec3::ONE, branches_mesh.id, bark_mat.id, true, 9.0)?;
+    spawn_dag_mesh(builder, "DivingBell_Hull", bell_pos, bell_rot, Vec3::ONE, bell_mesh.id, bell_mat.id, true, 8.0)?;
+    spawn_dag_mesh(builder, "DivingBell_Cavity", bell_pos, bell_rot, Vec3::ONE, cav_mesh.id, cavity_mat.id, false, 4.0)?;
+    spawn_dag_mesh(builder, "DivingBell_Glass", bell_pos, bell_rot, Vec3::ONE, glass_mesh.id, glass_mat.id, false, 4.0)?;
+    spawn_dag_mesh(builder, "DivingBell_Branches", bell_pos, bell_rot, Vec3::ONE, branches_mesh.id, bark_mat.id, true, 9.0)?;
 
     let canopy_e0 = spawn_mesh(builder, "DivingBell_Leaves0", bell_pos, bell_rot, Vec3::ONE, leaf_m0.id, canopy_mat.id, true, 9.0)?;
     let canopy_e1 = spawn_mesh(builder, "DivingBell_Leaves1", bell_pos, bell_rot, Vec3::ONE, leaf_m1.id, canopy_mat.id, true, 9.0)?;
@@ -691,7 +691,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     let hx = 5.4_f32;
     let hz = 5.4_f32;
     let hy = terrain_height(hx, hz) - 0.42;
-    spawn_mesh(
+    spawn_dag_mesh(
         builder,
         "BuriedHullHatch",
         DVec3::new(hx as f64, hy as f64, hz as f64),
@@ -714,7 +714,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         "meadow/mesh/clothesline",
         assets::build_clothesline_pole_and_rope_mesh(pole_top_local, anchor_local),
     );
-    spawn_mesh(builder, "Clothesline_PoleRope", pole_base, Quat::IDENTITY, Vec3::ONE, line_mesh.id, bark_mat.id, true, 6.0)?;
+    spawn_dag_mesh(builder, "Clothesline_PoleRope", pole_base, Quat::IDENTITY, Vec3::ONE, line_mesh.id, bark_mat.id, true, 6.0)?;
 
     let shirt_mesh = assets.insert_named("meadow/mesh/shirt", assets::build_garment_mesh(false));
     let pants_mesh = assets.insert_named("meadow/mesh/pants", assets::build_garment_mesh(true));
@@ -769,8 +769,8 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     let post_mesh = assets.insert_named("meadow/mesh/sign_post", assets::build_sign_post_mesh());
     let plate_tri = assets.insert_named("meadow/mesh/sign_plate_tri", assets::build_sign_plate_mesh(0.95));
     let plate_cir = assets.insert_named("meadow/mesh/sign_plate_cir", assets::build_sign_plate_mesh(0.86));
-    spawn_mesh(builder, "WarningSign_Post", sign_base, sign_rot, Vec3::ONE, post_mesh.id, fence_pipe_mat.id, true, 3.0)?;
-    spawn_mesh(
+    spawn_dag_mesh(builder, "WarningSign_Post", sign_base, sign_rot, Vec3::ONE, post_mesh.id, fence_pipe_mat.id, true, 3.0)?;
+    spawn_dag_mesh(
         builder,
         "WarningSign_YellowTri",
         sign_base + (sign_rot * Vec3::new(0.0, 2.02, 0.06)).as_dvec3(),
@@ -781,7 +781,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         true,
         1.5,
     )?;
-    spawn_mesh(
+    spawn_dag_mesh(
         builder,
         "WarningSign_NoWalk",
         sign_base + (sign_rot * Vec3::new(-0.04, 1.18, 0.06)).as_dvec3(),
@@ -808,8 +808,8 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     {
         let fpos = DVec3::new(fx as f64, terrain_height(fx, fz) as f64, fz as f64);
         let frot = Quat::from_euler(glam::EulerRot::YXZ, yaw, 0.08, tilt);
-        spawn_mesh(builder, &format!("FenceFrame_{i}"), fpos, frot, Vec3::ONE, fence_frame.id, fence_pipe_mat.id, true, 3.0)?;
-        spawn_mesh(builder, &format!("FenceWire_{i}"), fpos, frot, Vec3::ONE, fence_wire.id, fence_wire_mat.id, false, 3.0)?;
+        spawn_dag_mesh(builder, &format!("FenceFrame_{i}"), fpos, frot, Vec3::ONE, fence_frame.id, fence_pipe_mat.id, true, 3.0)?;
+        spawn_dag_mesh(builder, &format!("FenceWire_{i}"), fpos, frot, Vec3::ONE, fence_wire.id, fence_wire_mat.id, false, 3.0)?;
     }
 
     // 9. Faceted Stylized Boulders / Rubble Clusters (left foreground, right rubble, & rolling hills)
@@ -884,7 +884,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         let bpos = DVec3::new(bx as f64, terrain_height(bx, bz) as f64 - 0.12, bz as f64);
         let brot = Quat::from_rotation_y(i as f32 * 1.17);
         let bscale = Vec3::splat(bs);
-        spawn_mesh(builder, &format!("BushTwigs_{i}"), bpos, brot, bscale, bush_twig_mesh.id, bark_mat.id, true, bs * 1.8)?;
+        spawn_dag_mesh(builder, &format!("BushTwigs_{i}"), bpos, brot, bscale, bush_twig_mesh.id, bark_mat.id, true, bs * 1.8)?;
         let e0 = spawn_mesh(builder, &format!("BushLeaf0_{i}"), bpos, brot, bscale, bush_s0_mesh.id, bush_mat.id, true, bs * 1.8)?;
         let e1 = spawn_mesh(builder, &format!("BushLeaf1_{i}"), bpos, brot, bscale, bush_s1_mesh.id, bush_mat.id, true, bs * 1.8)?;
         bush_stage0.push(SeasonalProp { entity: e0, base_pos: bpos, base_rot: brot, base_scale: bscale });

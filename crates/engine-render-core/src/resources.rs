@@ -52,14 +52,6 @@ impl RenderBuffer {
         }
     }
 
-    #[inline]
-    pub fn as_ref_handle(&self) -> BufferRef {
-        BufferRef {
-            handle: self.handle,
-            device_address: self.device_address,
-        }
-    }
-
     /// Write raw bytes into a host-visible (`CpuToGpu`) buffer at `offset`.
     #[inline]
     pub fn write_mapped(&mut self, offset: usize, data: &[u8]) -> Result<()> {

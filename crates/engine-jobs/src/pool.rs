@@ -45,8 +45,6 @@ pub enum CoreAffinityPolicy {
     None,
     /// Pin workers round-robin sequentially starting at OS core index `0`.
     PinAll,
-    /// Pin workers round-robin sequentially starting at OS core index `offset`.
-    PinOffset(usize),
     /// Spread workers across distinct physical cores first (stride-2 even logical IDs on SMT CPUs,
     /// falling back to odd SMT siblings only after all physical cores are covered), starting at
     /// physical-core index `offset`. Eliminates intra-pool SMT ALU/L1 contention on Zen/Intel CPUs.
@@ -82,11 +80,6 @@ impl PoolConfig {
 
     pub fn with_affinity(mut self, affinity: CoreAffinityPolicy) -> Self {
         self.affinity = affinity;
-        self
-    }
-
-    pub fn with_spin_iters(mut self, spin_iters: u32) -> Self {
-        self.spin_iters = spin_iters;
         self
     }
 }
@@ -482,10 +475,6 @@ impl WorkerPool {
         Self::from_config(PoolConfig::new(name_prefix, num_workers))
     }
 
-    pub fn with_trace(name_prefix: &str, num_workers: usize, trace: Trace) -> Self {
-        Self::from_config(PoolConfig::new(name_prefix, num_workers).with_trace(trace))
-    }
-
     pub fn from_config(cfg: PoolConfig) -> Self {
         let num_workers = cfg.num_workers.max(1);
         let shared = Arc::new(PoolShared {
@@ -508,9 +497,7 @@ impl WorkerPool {
 
         let available_cores = match cfg.affinity {
             CoreAffinityPolicy::None => None,
-            CoreAffinityPolicy::PinAll
-            | CoreAffinityPolicy::PinOffset(_)
-            | CoreAffinityPolicy::SpreadPhysical(_) => {
+            CoreAffinityPolicy::PinAll | CoreAffinityPolicy::SpreadPhysical(_) => {
                 core_affinity::get_core_ids().filter(|c| !c.is_empty())
             }
         };
@@ -528,7 +515,6 @@ impl WorkerPool {
         for (idx, local) in local_workers.into_iter().enumerate() {
             let pin_core = available_cores.as_ref().map(|cores| match cfg.affinity {
                 CoreAffinityPolicy::PinAll => cores[idx % cores.len()],
-                CoreAffinityPolicy::PinOffset(off) => cores[(off + idx) % cores.len()],
                 CoreAffinityPolicy::SpreadPhysical(phys_off) => {
                     // On SMT CPUs (even logical count >= 4), visit all even logical IDs (one per
                     // physical core) before wrapping onto odd SMT sibling threads.

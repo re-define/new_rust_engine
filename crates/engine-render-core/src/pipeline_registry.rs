@@ -95,16 +95,6 @@ impl PipelineRegistry {
         Ok(pipelines)
     }
 
-    /// Compile a single compute shader synchronously.
-    pub fn compile_compute(&self, name: &'static str, code: &[u8]) -> Result<PipelineHandle> {
-        let mut pool = self.make_pool(Some(name));
-        let _span = self.device.trace.startup().span("ComputePipeline", name);
-        let handle = pool.compute(code).with_context(|| name)?;
-        let _ = pool.save_cache();
-        self.owners.lock().unwrap().push(pool);
-        Ok(handle)
-    }
-
     /// Compile a batch of graphics/raster pipelines inside one shared backend-agnostic
     /// [`engine_rhi::RhiPipelineBuilder`] backed by a named persistent pipeline cache.
     pub fn compile_graphics_batch<T>(

@@ -2,7 +2,6 @@
 //! responsible for capsule travel, collision tests and traversal.
 
 use crate::{InteractionAlignTarget, UafEvalContext, UafInstance};
-use engine_core::EntityId;
 use engine_core::motion::RootMotionDelta;
 use glam::{DVec3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -20,7 +19,6 @@ pub struct WarpTarget {
     pub name_hash: u64,
     pub world_pos: DVec3,
     pub world_rot: Quat,
-    pub anchor_entity: Option<EntityId>,
 }
 
 impl WarpTarget {
@@ -29,7 +27,6 @@ impl WarpTarget {
             name_hash: hash_name(name),
             world_pos,
             world_rot: world_rot.normalize(),
-            anchor_entity: None,
         }
     }
 }
