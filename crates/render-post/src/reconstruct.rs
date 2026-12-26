@@ -146,9 +146,10 @@ pub(super) fn resolve(
     let input = &env.snapshot;
     let camera = &input.camera;
     let resolve = &gpu.viewport.reconstruction;
+    let taa_next = bb.require_slot::<engine_render_core::TaaHistorySlot>()?.next;
     let mut images = vec![
         (bb.hdr_color, Access::ShaderSampledRead),
-        (bb.taa_history_next, Access::ExternalWrite),
+        (taa_next, Access::ExternalWrite),
     ];
     let groups = [pc.width.div_ceil(8), pc.height.div_ceil(8), 1];
     if env.config.options.reconstruction.mode == ReconstructionMode::Native {
@@ -191,7 +192,7 @@ pub(super) fn resolve(
     let delta_ms = (1000. * dt.real_s().max(dt.game_s())) as f32;
     let frame = ReconstructionFrame {
         color: rdg.image_info(bb.hdr_color),
-        output: rdg.image_info(bb.taa_history_next),
+        output: rdg.image_info(taa_next),
         reverse_z: rdg.image_info(depth),
         motion: rdg.image_info(motion),
         guides,

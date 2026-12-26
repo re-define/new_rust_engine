@@ -660,13 +660,12 @@ impl RenderSystemGraph {
                     let env = frame.env(&demands);
                     enabled = system.is_enabled(&env);
                     if enabled {
+                        let board = targets.as_mut().context("targets not bound")?;
+                        board.begin_system_writes();
                         system
-                            .record(
-                                &env,
-                                &mut gpu,
-                                targets.as_mut().context("targets not bound")?,
-                            )
+                            .record(&env, &mut gpu, board)
                             .with_context(|| format!("render system {name}"))?;
+                        board.verify_system_writes(name, self.graph.specs()[i].writes)?;
                     }
                 }
                 FrameOutput => {
@@ -918,13 +917,11 @@ fn label_rdg_resources(
     macro_rules! buffers { ($obj:ident,$($name:ident),*) => {$(gpu.name_buffer($obj.$name.handle, stringify!($name));)*} }
     // Transient images already carry their canonical `TransientImageDesc::name` registered by
     // `RenderBlackboard::register` so Pass-level interval lookup always matches `desc.name`.
-    images!(
-        gbuf_normal,
-        depth_reverse_z,
-        motion_vectors,
-        taa_history_prev,
-        taa_history_next
-    );
+    images!(gbuf_normal, depth_reverse_z, motion_vectors);
+    if let Some(taa) = board.slot::<crate::TaaHistorySlot>() {
+        gpu.name_image(taa.prev, "taa_history_prev");
+        gpu.name_image(taa.next, "taa_history_next");
+    }
     buffers!(
         targets,
         readback_rgba8,

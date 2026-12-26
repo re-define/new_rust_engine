@@ -32,11 +32,7 @@ impl GpuSceneCache {
         };
         let primary = lights.get(key as usize);
         let shadow = crate::snapshot::ShadowView::new(cam, primary);
-        let sky = crate::SkyState::get_from(
-            &self.shared.device,
-            &self.shared.bindless,
-            &self.shared.features,
-        )?;
+        let sky = crate::SkyState::get(self)?;
         let atmosphere =
             config.atmosphere_frame(cam_wp, snapshot.time.game_end_s, sky.cloud_field_s, key)?;
         let weather_revision = atmosphere.revision();

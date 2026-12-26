@@ -139,6 +139,33 @@ pub struct GpuImage {
     pub device: Arc<VulkanDevice>,
 }
 
+impl engine_rhi::RhiImage for GpuImage {
+    #[inline]
+    fn handle(&self) -> ImageHandle {
+        self.handle
+    }
+    #[inline]
+    fn view(&self) -> ImageViewHandle {
+        self.view
+    }
+    #[inline]
+    fn extent(&self) -> Extent3D {
+        self.extent
+    }
+    #[inline]
+    fn format(&self) -> Format {
+        self.format
+    }
+    #[inline]
+    fn aspect(&self) -> ImageAspect {
+        self.aspect
+    }
+    #[inline]
+    fn mip_levels(&self) -> u32 {
+        self.mip_levels
+    }
+}
+
 fn image_queue_families(device: &VulkanDevice, usage: ImageUsage) -> ([u32; 3], usize) {
     let mut qfams = [0u32; 3];
     let mut len = 0usize;

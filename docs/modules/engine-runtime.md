@@ -27,6 +27,7 @@
 crates/engine-runtime/
 ├── src/
 │   ├── lib.rs                      # 公共运行时类型重导出
+│   ├── extractor.rs                # WorldExtractor 开放提取插件接口与内置 EnvironmentConfig / Vfx / Rvt 提取器
 │   ├── render_systems.rs           # default_render_systems() 组装 7 个核心 render-* 特性包
 │   ├── render_thread.rs            # RenderThread bounded(1) 异步帧循环、单调提交号 frame_slot 轮转、着色器热重载与截帧回读
 │   ├── scene.rs & scene/clock.rs   # ScenePackage, SceneRegistry, SceneBuilder, 纯 CPU CpuSceneContext (build_cpu/cook_cells) 与 SceneClock
@@ -58,7 +59,7 @@ crates/engine-runtime/
 5. **屏幕像素高度自适应动画求值与 `UAFMass` 远景人群相位桶去重**：`Phase::Animation` $\to$ `EvaluateAnimation`（按屏幕高度迟滞切分：`Full > 42/48 px`、`30 Hz > 16/20 px`、`15 Hz` 远景 16 骨轮廓；无插槽/物理骨骼消费者的角色自动裁剪手指等末端 FK；对 `> 80 m`、`15 Hz` 且无插槽/无物理骨骼/无 `WarpTarget`/无 `StepGraph`/无 `UafModule` 的远景人群按 `(skeleton, clip_range, 16 桶量化相位, mirrored)` 共享单次 FK 与 `SkinMatrices` 切片，由 `PosePublicationStats::crowd_aliased` 统计，靠近或休眠时无缝还原独立槽位）$\to$ `PhysicalPose` $\to$ `BoneQueries`。
 6. **物理线程异步分叉 || 后半帧渲染提取并发**：
    - 分支 A：`PhysicsSimulation` 封存 `PhysicsInputBuffer` 送入后台 `PhysicsThread`；
-   - 分支 B（主线程并发推进）：`AnimationPostPhysics`（融合 N-1 物理骨骼姿态 + UAF `PostPhysics`）$\to$ `BoneSockets` $\to$ `Phase::LateTransform` $\to$ `Migration` $\to$ `Phase::RenderExtraction` $\to$ `ExtractSnapshot`（推进 `VfxWorld` 与 `RvtWorld`，向 `RenderThread` 发送不可变 `RenderSnapshot`，并回填 GPU 静态页驻留差集闭合 5 帧 HLOD 预热门控）$\to$ `Phase::EndFrame`。
+   - 分支 B（主线程并发推进）：`AnimationPostPhysics`（融合 N-1 物理骨骼姿态 + UAF `PostPhysics`）$\to$ `BoneSockets` $\to$ `Phase::LateTransform` $\to$ `Migration` $\to$ `Phase::RenderExtraction` $\to$ `ExtractSnapshot`（按注册顺序执行全部 `WorldExtractor` 将环境/VFX/RVT 及自定义子系统包直写 `SnapshotExtensions`，向 `RenderThread` 发送不可变 `RenderSnapshot`，并回填 GPU 静态页驻留差集闭合 5 帧 HLOD 预热门控）$\to$ `Phase::EndFrame`。
 
 ### 3.2 `WaveCost` 在线关键路径自适应并行门控（`engine_world::WaveCost` & `runtime/graph.rs`）
 对同一拓扑波前内的多个场景系统，在线统计单任务耗时 $t_i$ 与实测墙钟耗时 $t_{\text{wall}}$：

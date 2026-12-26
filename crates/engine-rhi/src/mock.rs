@@ -578,10 +578,198 @@ impl ResourceAuditFrame for MockResourceAudit {
     }
 }
 
+/// Headless mock buffer implementing [`crate::RhiBuffer`] for zero-GPU unit tests.
+pub struct MockRhiBuffer {
+    pub name: String,
+    pub handle: BufferHandle,
+    pub device_address: u64,
+    pub bytes: Vec<u8>,
+}
+
+impl crate::RhiBuffer for MockRhiBuffer {
+    fn handle(&self) -> BufferHandle {
+        self.handle
+    }
+    fn device_address(&self) -> u64 {
+        self.device_address
+    }
+    fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+    fn write_mapped(&mut self, offset: usize, data: &[u8]) -> Result<()> {
+        ensure!(
+            offset.saturating_add(data.len()) <= self.bytes.len(),
+            "MockRhiBuffer '{}' write out of bounds: {offset}..{} > {}",
+            self.name,
+            offset + data.len(),
+            self.bytes.len()
+        );
+        self.bytes[offset..offset + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+}
+
+/// Headless mock 2D image implementing [`crate::RhiImage`] for zero-GPU unit tests.
+pub struct MockRhiImage {
+    pub name: String,
+    pub handle: ImageHandle,
+    pub view: ImageViewHandle,
+    pub extent: crate::Extent3D,
+    pub format: crate::Format,
+    pub aspect: crate::ImageAspect,
+    pub mip_levels: u32,
+}
+
+impl crate::RhiImage for MockRhiImage {
+    fn handle(&self) -> ImageHandle {
+        self.handle
+    }
+    fn view(&self) -> ImageViewHandle {
+        self.view
+    }
+    fn extent(&self) -> crate::Extent3D {
+        self.extent
+    }
+    fn format(&self) -> crate::Format {
+        self.format
+    }
+    fn aspect(&self) -> crate::ImageAspect {
+        self.aspect
+    }
+    fn mip_levels(&self) -> u32 {
+        self.mip_levels
+    }
+}
+
+/// Headless mock [`crate::RhiDevice`] assigning deterministic handles, BDAs, and bindless slots.
+pub struct MockRhiDevice {
+    capabilities: crate::DeviceCapabilities,
+    next_id: std::sync::atomic::AtomicU64,
+    next_sampled: std::sync::atomic::AtomicU32,
+    next_storage: std::sync::atomic::AtomicU32,
+    pub immediate_cmds: Mutex<Vec<MockCmd>>,
+}
+
+impl Default for MockRhiDevice {
+    fn default() -> Self {
+        Self::new(crate::DeviceCapabilities::default())
+    }
+}
+
+impl MockRhiDevice {
+    pub fn new(capabilities: crate::DeviceCapabilities) -> Self {
+        Self {
+            capabilities,
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            next_sampled: std::sync::atomic::AtomicU32::new(0),
+            next_storage: std::sync::atomic::AtomicU32::new(0),
+            immediate_cmds: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl crate::RhiDevice for MockRhiDevice {
+    fn capabilities(&self) -> crate::DeviceCapabilities {
+        self.capabilities
+    }
+
+    fn create_buffer(&self, desc: crate::RhiBufferDesc<'_>) -> Result<Box<dyn crate::RhiBuffer>> {
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let size = desc.size.max(16) as usize;
+        Ok(Box::new(MockRhiBuffer {
+            name: desc.name.to_owned(),
+            handle: BufferHandle::from_raw(id),
+            device_address: 0x1000_0000 + id * 0x1000,
+            bytes: vec![0u8; size],
+        }))
+    }
+
+    fn create_image_2d(&self, desc: crate::RhiImageDesc<'_>) -> Result<Box<dyn crate::RhiImage>> {
+        let id = self
+            .next_id
+            .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        Ok(Box::new(MockRhiImage {
+            name: desc.name.to_owned(),
+            handle: ImageHandle::from_raw(id),
+            view: ImageViewHandle::from_raw(id + 1),
+            extent: crate::Extent3D {
+                width: desc.width,
+                height: desc.height,
+                depth: 1,
+            },
+            format: desc.format,
+            aspect: desc.aspect,
+            mip_levels: desc.mip_levels,
+        }))
+    }
+
+    fn register_sampled_image(&self, _view: ImageViewHandle, _layout: ImageLayout) -> u32 {
+        self.next_sampled
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn register_storage_image(&self, _view: ImageViewHandle) -> u32 {
+        self.next_storage
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn immediate_submit(&self, record: &mut dyn FnMut(&dyn ImmediateEncoder)) -> Result<()> {
+        let enc = MockImmediateEncoder::new();
+        record(&enc);
+        self.immediate_cmds
+            .lock()
+            .unwrap()
+            .extend(enc.take_commands());
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::encoder::RayTracingTier;
+
+    #[test]
+    fn mock_rhi_device_allocates_resources_and_records_immediate_submits() -> Result<()> {
+        use crate::{
+            BufferUsage, Format, ImageAspect, ImageUsage, MemoryLocation, RhiBufferDesc, RhiDevice,
+            RhiImageDesc,
+        };
+        let dev = MockRhiDevice::default();
+        let mut buf = dev.create_buffer(RhiBufferDesc {
+            name: "test_buf",
+            size: 64,
+            usage: BufferUsage::STORAGE_BUFFER,
+            location: MemoryLocation::CpuToGpu,
+            memory_class: 0,
+        })?;
+        buf.write_mapped(0, &[1, 2, 3, 4])?;
+        assert_eq!(buf.size(), 64);
+        assert_ne!(buf.device_address(), 0);
+
+        let img = dev.create_image_2d(RhiImageDesc {
+            name: "test_img",
+            width: 32,
+            height: 16,
+            format: Format::R16G16B16A16Sfloat,
+            usage: ImageUsage::SAMPLED | ImageUsage::STORAGE,
+            aspect: ImageAspect::COLOR,
+            mip_levels: 1,
+            memory_class: 0,
+        })?;
+        let s = dev.register_sampled_image(img.view(), ImageLayout::ShaderReadOnlyOptimal);
+        let u = dev.register_storage_image(img.view());
+        assert_eq!((s, u), (0, 0));
+
+        let handle = buf.handle();
+        dev.immediate_submit(&mut |enc| {
+            enc.fill_buffer(handle, 0, 64, 0);
+        })?;
+        assert_eq!(dev.immediate_cmds.lock().unwrap().len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn mock_encoders_record_graphics_and_compute_commands() {

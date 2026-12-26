@@ -1,16 +1,13 @@
 //! Typed data exchanged through the render blackboard. Only shared signal
 //! contracts belong here. Producer-private resources stay in their feature.
 use crate::{
-    FeatureStorage, FrameRenderTargets, GpuSceneCache, GpuSystemGraph, RdgBufferId, RdgBufferUsage,
-    RdgImageId, RenderBlackboard,
+    GpuSceneCache, GpuSystemGraph, MemoryClass, MemoryLocation, RdgBufferId, RdgBufferUsage,
+    RdgImageId, RenderBlackboard, RenderBuffer, RenderImage,
 };
 use anyhow::Result;
 use engine_rhi::{
     AccessFlags, BarrierPlan, BufferHandle, BufferUsage, Format, ImageAspect, ImageBarrierDesc,
     ImageLayout, ImageUsage, StageFlags, WHOLE_SIZE,
-};
-use engine_rhi_vulkan::{
-    BindlessHeap, GpuBuffer, GpuImage, MemoryClass, MemoryLocation, VulkanDevice,
 };
 use std::sync::{
     Arc, Mutex,
@@ -190,15 +187,15 @@ pub struct SkyDynamicCache {
 }
 
 /// Persistent fixed-resolution SkyAtmosphere LUTs + L2 SH buffer stored in `FeatureStorage`.
-/// Survives viewport resize without reallocation.
+/// Survives viewport resize without reallocation. Zero Vulkan backend imports!
 pub struct SkyState {
-    pub transmittance: GpuImage,
-    pub multiscatter: GpuImage,
-    pub cloud_field: GpuImage,
-    pub view: GpuImage,
-    pub aerial: GpuImage,
-    pub prefilter: GpuImage,
-    pub sky_sh_buf: GpuBuffer,
+    pub transmittance: RenderImage,
+    pub multiscatter: RenderImage,
+    pub cloud_field: RenderImage,
+    pub view: RenderImage,
+    pub aerial: RenderImage,
+    pub prefilter: RenderImage,
+    pub sky_sh_buf: RenderBuffer,
     pub transmittance_s: u32,
     pub transmittance_u: u32,
     pub multiscatter_s: u32,
@@ -220,24 +217,11 @@ pub struct SkyState {
 
 impl SkyState {
     pub fn get(scene: &GpuSceneCache) -> Result<Arc<Self>> {
-        Self::get_from(
-            &scene.shared.device,
-            &scene.shared.bindless,
-            &scene.shared.features,
-        )
-    }
-
-    pub fn get_from(
-        device: &Arc<VulkanDevice>,
-        bindless: &BindlessHeap,
-        features: &FeatureStorage,
-    ) -> Result<Arc<Self>> {
-        features.get_or_init(|| {
+        scene.shared.features.get_or_init(|| {
             let usage = ImageUsage::SAMPLED | ImageUsage::STORAGE;
             let rgba = Format::R16G16B16A16Sfloat;
             let make = |name, [w, h]: [u32; 2]| {
-                GpuImage::new_2d(
-                    Arc::clone(device),
+                scene.create_image_2d(
                     MemoryClass::Target,
                     name,
                     w,
@@ -254,8 +238,7 @@ impl SkyState {
             let view = make("SkyViewLut_192x108", [192, 108])?;
             let aerial = make("SkyAerialLut_1024x32", [1024, 32])?;
             let prefilter = make("SkyPrefilterEnv_256x64", [256, 64])?;
-            let sky_sh_buf = GpuBuffer::new(
-                Arc::clone(device),
+            let sky_sh_buf = scene.create_buffer(
                 MemoryClass::Scene,
                 "RealTimeSkyLightSH_256B",
                 256,
@@ -263,7 +246,7 @@ impl SkyState {
                 MemoryLocation::GpuOnly,
             )?;
 
-            device.immediate_submit(|enc| {
+            scene.immediate_submit(|enc| {
                 enc.fill_buffer(sky_sh_buf.handle, 0, WHOLE_SIZE, 0);
                 let plan = BarrierPlan {
                     image_barriers: [
@@ -295,18 +278,18 @@ impl SkyState {
 
             let ro = ImageLayout::ShaderReadOnlyOptimal;
             Ok(Self {
-                transmittance_s: bindless.register_sampled_image(transmittance.view, ro),
-                transmittance_u: bindless.register_storage_image(transmittance.view),
-                multiscatter_s: bindless.register_sampled_image(multiscatter.view, ro),
-                multiscatter_u: bindless.register_storage_image(multiscatter.view),
-                cloud_field_s: bindless.register_sampled_image(cloud_field.view, ro),
-                cloud_field_u: bindless.register_storage_image(cloud_field.view),
-                view_s: bindless.register_sampled_image(view.view, ro),
-                view_u: bindless.register_storage_image(view.view),
-                aerial_s: bindless.register_sampled_image(aerial.view, ro),
-                aerial_u: bindless.register_storage_image(aerial.view),
-                prefilter_s: bindless.register_sampled_image(prefilter.view, ro),
-                prefilter_u: bindless.register_storage_image(prefilter.view),
+                transmittance_s: scene.register_sampled_image(&transmittance, ro),
+                transmittance_u: scene.register_storage_image(&transmittance),
+                multiscatter_s: scene.register_sampled_image(&multiscatter, ro),
+                multiscatter_u: scene.register_storage_image(&multiscatter),
+                cloud_field_s: scene.register_sampled_image(&cloud_field, ro),
+                cloud_field_u: scene.register_storage_image(&cloud_field),
+                view_s: scene.register_sampled_image(&view, ro),
+                view_u: scene.register_storage_image(&view),
+                aerial_s: scene.register_sampled_image(&aerial, ro),
+                aerial_u: scene.register_storage_image(&aerial),
+                prefilter_s: scene.register_sampled_image(&prefilter, ro),
+                prefilter_u: scene.register_storage_image(&prefilter),
                 transmittance,
                 multiscatter,
                 cloud_field,
@@ -333,43 +316,32 @@ impl SkyState {
         let state = Self::get(scene)?;
         let ro = ImageLayout::ShaderReadOnlyOptimal;
         let transmittance = rdg.register_image(
-            FrameRenderTargets::as_rdg_resource(
-                &state.transmittance,
-                state.transmittance_s,
-                state.transmittance_u,
-            ),
+            state
+                .transmittance
+                .as_rdg_resource(state.transmittance_s, state.transmittance_u),
             ro,
         );
         let multiscatter = rdg.register_image(
-            FrameRenderTargets::as_rdg_resource(
-                &state.multiscatter,
-                state.multiscatter_s,
-                state.multiscatter_u,
-            ),
+            state
+                .multiscatter
+                .as_rdg_resource(state.multiscatter_s, state.multiscatter_u),
             ro,
         );
         let cloud_field = rdg.register_image(
-            FrameRenderTargets::as_rdg_resource(
-                &state.cloud_field,
-                state.cloud_field_s,
-                state.cloud_field_u,
-            ),
+            state
+                .cloud_field
+                .as_rdg_resource(state.cloud_field_s, state.cloud_field_u),
             ro,
         );
-        let view = rdg.register_image(
-            FrameRenderTargets::as_rdg_resource(&state.view, state.view_s, state.view_u),
-            ro,
-        );
+        let view = rdg.register_image(state.view.as_rdg_resource(state.view_s, state.view_u), ro);
         let aerial = rdg.register_image(
-            FrameRenderTargets::as_rdg_resource(&state.aerial, state.aerial_s, state.aerial_u),
+            state.aerial.as_rdg_resource(state.aerial_s, state.aerial_u),
             ro,
         );
         let prefilter = rdg.register_image(
-            FrameRenderTargets::as_rdg_resource(
-                &state.prefilter,
-                state.prefilter_s,
-                state.prefilter_u,
-            ),
+            state
+                .prefilter
+                .as_rdg_resource(state.prefilter_s, state.prefilter_u),
             ro,
         );
         rdg.name_image(transmittance, "sky_transmittance");
@@ -417,21 +389,20 @@ impl SkyState {
 /// Persistent 64-bin log-luminance auto-exposure histogram & adapted EV buffer (272 B),
 /// lazily allocated in `FeatureStorage` only when automatic exposure is enabled.
 pub struct ExposureState {
-    pub buffer: GpuBuffer,
+    pub buffer: RenderBuffer,
 }
 
 impl ExposureState {
     pub fn get(scene: &GpuSceneCache) -> Result<Arc<Self>> {
         scene.viewport.features.get_or_init(|| {
-            let buffer = GpuBuffer::new(
-                Arc::clone(&scene.shared.device),
+            let buffer = scene.create_buffer(
                 MemoryClass::Scene,
                 "AutoExposureHistogram64_272B",
                 272,
                 BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
             )?;
-            scene.shared.device.immediate_submit(|enc| {
+            scene.immediate_submit(|enc| {
                 enc.fill_buffer(buffer.handle, 0, WHOLE_SIZE, 0);
             })?;
             Ok(Self { buffer })

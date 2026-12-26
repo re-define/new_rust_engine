@@ -278,6 +278,7 @@ pub struct SnapshotInput<'a> {
     pub prev_foliage_skin_base: Option<u32>,
     pub skin_matrices: Vec<Mat4>,
     pub selected_entity: Option<EntityId>,
+    pub extensions: engine_render_api::SnapshotExtensions,
 }
 
 impl ExtractionCache {
@@ -297,6 +298,7 @@ impl ExtractionCache {
             prev_foliage_skin_base,
             skin_matrices,
             selected_entity,
+            extensions,
         } = input;
         let frame_index = time.frame_id;
         let render = &mut self.render_world;
@@ -1027,13 +1029,19 @@ impl ExtractionCache {
         } else {
             self.handoffs = Default::default();
         }
-        let vfx = world
-            .resource::<engine_vfx::VfxFramePacket>()
+        let vfx = extensions
+            .get::<engine_vfx::VfxFramePacket>()
             .cloned()
+            .or_else(|| world.resource::<engine_vfx::VfxFramePacket>().cloned())
             .unwrap_or_default();
-        let rvt = world
-            .resource::<crate::virtual_texture::RvtFramePacket>()
+        let rvt = extensions
+            .get::<crate::virtual_texture::RvtFramePacket>()
             .cloned()
+            .or_else(|| {
+                world
+                    .resource::<crate::virtual_texture::RvtFramePacket>()
+                    .cloned()
+            })
             .unwrap_or_default();
         RenderSnapshot {
             time,
@@ -1055,6 +1063,7 @@ impl ExtractionCache {
                 rvt,
             },
             selected_entity,
+            extensions,
         }
     }
 }

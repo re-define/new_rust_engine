@@ -59,6 +59,8 @@ pub struct RenderSnapshot {
     pub prev_view_proj: Mat4,
     pub selected_entity: Option<EntityId>,
     pub scene: RenderScene,
+    /// Extensible typed immutable frame packets populated by registered `WorldExtractor`s.
+    pub extensions: engine_render_api::SnapshotExtensions,
 }
 
 /// Render-facing data only. No ECS row addresses, archetype IDs or World references.

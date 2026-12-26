@@ -5,6 +5,11 @@
 pub mod camera;
 mod controls;
 pub use controls::{PlayerInput, SceneControls};
+pub mod extractor;
+pub use extractor::{
+    EnvironmentConfigExtractor, ExtractContext, RvtExtractor, VfxExtractor, WorldExtractor,
+    default_world_extractors,
+};
 pub mod higen;
 pub use higen::{HiGenAssetSpec, HiGenRuntime, HiGenRuntimeStats, HiGenSurface};
 mod physical;

@@ -116,6 +116,7 @@ fn dynamic_history_requires_consecutive_visible_frames() -> anyhow::Result<()> {
                 prev_foliage_skin_base: None,
                 skin_matrices: vec![],
                 selected_entity: None,
+                extensions: Default::default(),
             },
         );
         snap.scene.instances().next().map(|i| i.motion_valid())
@@ -173,6 +174,7 @@ fn mesh_draw_distance_fades_before_omission_and_resets_motion_on_return() -> any
                 prev_foliage_skin_base: None,
                 skin_matrices: vec![],
                 selected_entity: None,
+                extensions: Default::default(),
             },
         );
         snapshot
@@ -235,6 +237,7 @@ fn skin_motion_reprojects_into_previous_jittered_frame_after_rebase() {
                     vec![Mat4::from_translation(Vec3::Y * 0.1), Mat4::IDENTITY]
                 },
                 selected_entity: None,
+                extensions: Default::default(),
             },
         )
     };
@@ -307,6 +310,7 @@ fn ecs_projection_replaces_cached_geometry_and_lights_without_aliasing() {
                     prev_foliage_skin_base: None,
                     skin_matrices: vec![],
                     selected_entity: None,
+                extensions: Default::default(),
                 },
             )
             .scene
@@ -433,6 +437,7 @@ fn bound_revisions_cut_only_affected_meshes_and_assembly_parts() -> anyhow::Resu
                     prev_foliage_skin_base: None,
                     skin_matrices: vec![],
                     selected_entity: None,
+                extensions: Default::default(),
                 },
             )
             .scene
@@ -511,6 +516,7 @@ fn static_pages_outlive_unload_and_track_overrides_per_world() -> anyhow::Result
                 prev_foliage_skin_base: None,
                 skin_matrices: vec![],
                 selected_entity: None,
+                extensions: Default::default(),
             },
         )
         .scene
@@ -606,6 +612,7 @@ fn cached_blocks_rebase_and_invalidate_on_transform_asset_and_slot_reuse() {
                 prev_foliage_skin_base: None,
                 skin_matrices: vec![Mat4::IDENTITY],
                 selected_entity: None,
+                extensions: Default::default(),
             },
         );
         assert_eq!(frame.scene.instance_count(), 1);
@@ -701,6 +708,7 @@ fn typed_skin_and_surface_columns_are_independent_of_parent_and_history() -> any
                 prev_foliage_skin_base: None,
                 skin_matrices: vec![Mat4::IDENTITY; 4],
                 selected_entity: None,
+                extensions: Default::default(),
             },
         )
     };
@@ -852,6 +860,7 @@ fn gpu_native_zero_flattening_assembly_extracts_single_item_with_skin_and_tight_
             prev_foliage_skin_base: Some((FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT) as u32),
             skin_matrices: vec![Mat4::IDENTITY; FOLIAGE_WIND_VARIANTS * FOLIAGE_BONE_COUNT * 2],
             selected_entity: None,
+                extensions: Default::default(),
         },
     );
     assert_eq!(
@@ -888,6 +897,7 @@ fn gpu_native_zero_flattening_assembly_extracts_single_item_with_skin_and_tight_
             prev_foliage_skin_base: Some(count as u32),
             skin_matrices: vec![Mat4::IDENTITY; count * 2],
             selected_entity: None,
+                extensions: Default::default(),
         },
     );
     assert_eq!(rigid.scene.instance_count(), 2);
@@ -964,6 +974,7 @@ fn static_mesh_and_cluster_handles_share_their_page_through_physics_activation()
                 prev_foliage_skin_base: None,
                 skin_matrices: vec![],
                 selected_entity: None,
+                extensions: Default::default(),
             },
         );
         let scene = frame.scene;
@@ -1047,6 +1058,7 @@ fn local_lights_compete_by_influence_and_keep_stable_membership() -> anyhow::Res
                     prev_foliage_skin_base: None,
                     skin_matrices: vec![],
                     selected_entity: None,
+                extensions: Default::default(),
                 },
             )
             .scene
@@ -1196,6 +1208,7 @@ fn fast_geo_zero_entity_extraction_reuses_shared_batch_and_unmounts_cleanly() ->
         prev_foliage_skin_base: None,
         skin_matrices: vec![],
         selected_entity: None,
+                extensions: Default::default(),
     };
 
     let s1 = cache.extract(&world, &assets, make_input(1));

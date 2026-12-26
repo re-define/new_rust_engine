@@ -7,7 +7,9 @@ pub(super) fn record(frame: &RenderFrame<'_>, bb: &RenderBlackboard, rdg: &mut G
     let ldr_id = bb.ldr_output;
     let readback_rgba = frame.readback_rgba;
     let has_swapchain = frame.has_swapchain;
-    rdg.mark_external_output_with_usage(bb.taa_history_next, RdgUsage::ShaderSampledRead);
+    if let Some(taa) = bb.slot::<crate::TaaHistorySlot>() {
+        rdg.mark_external_output_with_usage(taa.next, RdgUsage::ShaderSampledRead);
+    }
     for (name, src, dst) in [
         (
             "CopyGpuFeedbackToHost",

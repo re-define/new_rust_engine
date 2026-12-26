@@ -1,11 +1,11 @@
-//! Backend-agnostic owned GPU resource handles exposed by `engine-render-core` to
-//! `render-*` feature crates without leaking `engine_rhi_vulkan::{GpuBuffer, GpuImage}`.
+//! Pure backend-agnostic owned GPU resource handles backed by `engine-rhi` traits
+//! (`RhiBuffer` / `RhiImage`) — zero concrete graphics backend imports!
 
-use crate::blackboard::RenderImageResource;
-use crate::gpu_scene::FrameRenderTargets;
 use anyhow::Result;
-use engine_rhi::{BufferHandle, Extent3D, Format, ImageHandle};
-use engine_rhi_vulkan::{GpuBuffer, GpuImage};
+use engine_rdg::RenderImageResource;
+use engine_rhi::{
+    BufferHandle, Extent3D, Format, ImageHandle, ImageViewHandle, RhiBuffer, RhiImage,
+};
 
 /// Lightweight non-owning reference to any GPU buffer's RHI handle and 64-bit BDA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,26 +24,6 @@ impl BufferRef {
     }
 }
 
-impl From<&GpuBuffer> for BufferRef {
-    #[inline]
-    fn from(buf: &GpuBuffer) -> Self {
-        Self {
-            handle: buf.handle,
-            device_address: buf.device_address,
-        }
-    }
-}
-
-impl From<&std::sync::Arc<GpuBuffer>> for BufferRef {
-    #[inline]
-    fn from(buf: &std::sync::Arc<GpuBuffer>) -> Self {
-        Self {
-            handle: buf.handle,
-            device_address: buf.device_address,
-        }
-    }
-}
-
 impl From<&RenderBuffer> for BufferRef {
     #[inline]
     fn from(buf: &RenderBuffer) -> Self {
@@ -54,20 +34,20 @@ impl From<&RenderBuffer> for BufferRef {
     }
 }
 
-/// Opaque feature-owned GPU buffer concealing concrete Vulkan memory/device details.
+/// Opaque feature-owned GPU buffer backed by `Box<dyn RhiBuffer>` (zero Vulkan coupling).
 pub struct RenderBuffer {
     pub handle: BufferHandle,
     pub device_address: u64,
     pub size: u64,
-    inner: GpuBuffer,
+    inner: Box<dyn RhiBuffer>,
 }
 
 impl RenderBuffer {
-    pub(crate) fn from_vulkan(inner: GpuBuffer) -> Self {
+    pub fn from_rhi(inner: Box<dyn RhiBuffer>) -> Self {
         Self {
-            handle: inner.handle,
-            device_address: inner.device_address,
-            size: inner.size,
+            handle: inner.handle(),
+            device_address: inner.device_address(),
+            size: inner.size(),
             inner,
         }
     }
@@ -87,29 +67,44 @@ impl RenderBuffer {
     }
 }
 
-/// Opaque feature-owned 2D/3D GPU image concealing concrete Vulkan image/view details.
+/// Opaque feature-owned 2D/3D GPU image backed by `Box<dyn RhiImage>` (zero Vulkan coupling).
 pub struct RenderImage {
     pub handle: ImageHandle,
     pub extent: Extent3D,
     pub format: Format,
     pub mip_levels: u32,
-    pub(crate) inner: GpuImage,
+    inner: Box<dyn RhiImage>,
 }
 
 impl RenderImage {
-    pub(crate) fn from_vulkan(inner: GpuImage) -> Self {
+    pub fn from_rhi(inner: Box<dyn RhiImage>) -> Self {
         Self {
-            handle: inner.handle,
-            extent: inner.extent,
-            format: inner.format,
-            mip_levels: inner.mip_levels,
+            handle: inner.handle(),
+            extent: inner.extent(),
+            format: inner.format(),
+            mip_levels: inner.mip_levels(),
             inner,
         }
+    }
+
+    #[inline]
+    pub fn view(&self) -> ImageViewHandle {
+        self.inner.view()
     }
 
     /// Build a backend-agnostic `RenderImageResource` descriptor for `GpuSystemGraph::register_image`.
     #[inline]
     pub fn as_rdg_resource(&self, sampled_slot: u32, storage_slot: u32) -> RenderImageResource {
-        FrameRenderTargets::as_rdg_resource(&self.inner, sampled_slot, storage_slot)
+        RenderImageResource {
+            image: self.handle,
+            view: self.inner.view(),
+            extent: self.extent,
+            format: self.format,
+            aspect: self.inner.aspect(),
+            mip_levels: self.mip_levels,
+            array_layers: 1,
+            sampled_slot,
+            storage_slot,
+        }
     }
 }

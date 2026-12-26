@@ -7,6 +7,7 @@ pub mod abi;
 pub mod atmosphere;
 pub mod config;
 pub mod exposure;
+pub mod extractor;
 pub mod paging;
 pub mod products;
 pub mod reconstruction;
@@ -31,11 +32,16 @@ pub use config::{
     RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
 };
 pub use exposure::CameraExposure;
+pub use extractor::SnapshotExtensions;
 pub use paging::{
     FEEDBACK_BYTES, FEEDBACK_MASK, FEEDBACK_SLOTS, PageBudgets, PageLru, QualityScale, TableRanges,
     read_feedback,
 };
-pub use products::{BufferKey, DemandSet, RenderDemand, buf, demand, prod};
+pub use products::{
+    BlackboardSlot, BloomSlot, BloomTargets, BufferKey, DemandSet, GtaoSlot, GtaoTargets,
+    MAX_BLOOM_MIPS, ReflectionScratchSlot, ReflectionTarget, RenderDemand, TaaHistorySlot,
+    TaaHistoryTargets, buf, demand, prod,
+};
 pub use reconstruction::{
     NativeDeviceHandle, RayGuides, Reconstruction, ReconstructionFactory, ReconstructionFrame,
     ReconstructionMode, ReconstructionProvider, ReconstructionQuality, ReconstructionRequest,

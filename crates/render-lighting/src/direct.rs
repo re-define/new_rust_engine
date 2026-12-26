@@ -296,8 +296,9 @@ impl RenderSystem for DirectLighting {
             ),
             Shade => {
                 let sky_res = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
+                let gtao_filtered = bb.require_slot::<engine_render_core::GtaoSlot>()?.filtered;
                 images.extend([
-                    RdgImageAccess::all(bb.gtao_filtered, ShaderSampledRead),
+                    RdgImageAccess::all(gtao_filtered, ShaderSampledRead),
                     RdgImageAccess::all(sky_res.prefilter, ShaderSampledRead),
                     RdgImageAccess::all(bb.raw_direct, ComputeStorageWrite),
                     RdgImageAccess::all(bb.raw_indirect, ComputeStorageWrite),
@@ -345,7 +346,7 @@ impl RenderSystem for DirectLighting {
                         stride,
                     });
                 }
-                pc.shadow_ao = slots(shadow, rdg.image_info(bb.gtao_filtered).sampled_slot);
+                pc.shadow_ao = slots(shadow, rdg.image_info(gtao_filtered).sampled_slot);
                 pc.sky_brdf = slots(
                     rdg.image_info(sky_res.prefilter).sampled_slot,
                     scene.shared.lighting_luts.brdf,

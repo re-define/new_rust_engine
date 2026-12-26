@@ -1089,7 +1089,7 @@ impl GpuSceneCache {
             usage,
             location,
         )
-        .map(crate::RenderBuffer::from_vulkan)
+        .map(|b| crate::RenderBuffer::from_rhi(Box::new(b)))
     }
 
     /// Compact cold CPU geometry arrays on static resident meshes opted into
@@ -1159,17 +1159,17 @@ impl GpuSceneCache {
             aspect,
             mip_levels,
         )
-        .map(crate::RenderImage::from_vulkan)
+        .map(|img| crate::RenderImage::from_rhi(Box::new(img)))
     }
 
     pub fn register_sampled_image(&self, image: &crate::RenderImage, layout: ImageLayout) -> u32 {
         self.shared
             .bindless
-            .register_sampled_image(image.inner.view, layout)
+            .register_sampled_image(image.view(), layout)
     }
 
     pub fn register_storage_image(&self, image: &crate::RenderImage) -> u32 {
-        self.shared.bindless.register_storage_image(image.inner.view)
+        self.shared.bindless.register_storage_image(image.view())
     }
 
     /// Submit one-shot synchronous initialization barriers/fills via backend-agnostic `ImmediateEncoder`.
@@ -1241,6 +1241,20 @@ impl GpuSceneCache {
                 std::mem::size_of::<GpuVsmFrame>(),
                 bytemuck::cast_slice(&self.world.geom_streaming.revisions),
             )
+    }
+}
+
+impl From<&GpuBuffer> for crate::BufferRef {
+    #[inline]
+    fn from(buf: &GpuBuffer) -> Self {
+        Self::new(buf.handle, buf.device_address)
+    }
+}
+
+impl From<&Arc<GpuBuffer>> for crate::BufferRef {
+    #[inline]
+    fn from(buf: &Arc<GpuBuffer>) -> Self {
+        Self::new(buf.handle, buf.device_address)
     }
 }
 

@@ -304,18 +304,16 @@ impl RenderSystem for Gtao {
             RdgUsage::ShaderSampledRead,
         )];
         let p = pipelines::LightingPipelines::get(env)?;
+        let gtao = *bb.require_slot::<engine_render_core::GtaoSlot>()?;
         let (name, pipeline, in_gtao_slot, out) = match self {
-            Self::Sample => ("HalfResHzbGtaoPass", p.gtao, 0, bb.gtao_raw),
+            Self::Sample => ("HalfResHzbGtaoPass", p.gtao, 0, gtao.raw),
             Self::Bilateral => {
-                images.push(RdgImageAccess::all(
-                    bb.gtao_raw,
-                    RdgUsage::ShaderSampledRead,
-                ));
+                images.push(RdgImageAccess::all(gtao.raw, RdgUsage::ShaderSampledRead));
                 (
                     "HalfResGtaoBilateralBlurPass",
                     p.gtao_blur,
-                    rdg.image_info(bb.gtao_raw).sampled_slot,
-                    bb.gtao_filtered,
+                    rdg.image_info(gtao.raw).sampled_slot,
+                    gtao.filtered,
                 )
             }
         };

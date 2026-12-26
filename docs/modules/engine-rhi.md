@@ -12,7 +12,7 @@
 
 1. **64 位类型安全透明句柄与格式/状态掩码**：以 8 类 `#[repr(transparent)] u64` 句柄隐藏底层图形 API 指针，并提供对齐现代 Sync2 语义的 64 位 `StageFlags` / `AccessFlags` 及零堆分配 128 B 内联 `PushConstants`。
 2. **纯数据帧提交中间表示（`RhiFramePacket`）**：将整帧多队列批次、13 类 `CompiledPassSubmit` 原语、跨批次信号量等待边与批内 32 槽 Split-Barrier 事件编码为可静态校验的数据结构，并在 `prepare_submission` 中自动闭合因果不变量。
-3. **窄命令编码器与光追分级契约（`RenderEncoder` / `ImmediateEncoder` / `RayTracingTier`）**：统一抽象 Vertex / Task+Mesh 光栅绘制、间接计数绘制降级以及从无光追到标准 KHR、集群加速（CLAS）与路径追踪 SER 的四级硬件能力探测。
+3. **设备资源与命令编码契约（`RhiDevice` / `RhiBuffer` / `RhiImage` / `RenderEncoder` / `ImmediateEncoder` / `RayTracingTier`）**：以 `RhiDevice` + `RhiBuffer` + `RhiImage` 统一抽象缓冲/2D 图像创建、主机映射写入、Bindless 槽注册与即时提交（由 `engine-rhi-vulkan` 与 `MockRhiDevice` 双端实现），彻底解耦 `engine-render-core` 资源与信号模块对具体驱动类型的依赖；统一抽象 Vertex / Task+Mesh 光栅绘制与四级光追硬件能力探测。
 4. **完整无头 Mock RHI 实现（`mock`）**：无需安装显卡驱动或 Vulkan Loader 即可在纯 CPU 单元测试中验证 RDG 编译器、特性命令录制与资源生命周期审计。
 
 ---
@@ -25,10 +25,11 @@ crates/engine-rhi/src/
 ├── handles.rs   # define_handle! 8 类 64-bit 不透明句柄与 WHOLE_SIZE / REMAINING_* 哨兵常量
 ├── types.rs     # Extent/Rect, 25 种像素 Format, BufferUsage/ImageUsage, 64-bit StageFlags/AccessFlags, 128B PushConstants
 ├── commands.rs  # BarrierPlan, DynamicRenderingPassDesc, 13 种 CompiledPassSubmit, RhiFramePacket 与 ResourceAuditFrame
+├── device.rs    # RhiBufferDesc, RhiImageDesc, RhiBuffer, RhiImage 与 RhiDevice 后端无关设备分配契约
 ├── encoder.rs   # RenderEncoder, ImmediateEncoder, NativeDeviceHandle, RayTracingTier/RayTracingBackend, DeviceCapabilities
 ├── pipeline.rs  # RhiPipelineBuilder, GraphicsPipelineDesc (默认 Reverse-Z GreaterOrEqual), ComputePipelineDesc, SpecializationEntry
 ├── surface.rs   # AcquireStatus, PresentMode (默认 Mailbox), SurfaceColorSpace, SDR/HDR10 SwapchainConfig
-└── mock.rs      # MockRenderEncoder, MockImmediateEncoder, MockRayTracingBackend 与严格导入校验 MockResourceAudit
+└── mock.rs      # MockRhiDevice, MockRhiBuffer, MockRhiImage, MockRenderEncoder, MockImmediateEncoder 与严格导入校验 MockResourceAudit
 ```
 
 ---

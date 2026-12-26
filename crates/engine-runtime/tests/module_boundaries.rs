@@ -200,12 +200,19 @@ fn render_features_and_reconstruction_have_zero_vulkan_leaks() {
             scan_dir(&path.join("src"), &forbidden);
         }
     }
-    let recon = std::fs::read_to_string(crates_dir.join("engine-render-core/src/reconstruction.rs"))
-        .expect("read reconstruction.rs");
-    assert!(
-        !recon.contains("engine_rhi_vulkan") && !recon.contains("VulkanDevice"),
-        "engine-render-core/src/reconstruction.rs must stay backend-agnostic"
-    );
+    for rel in [
+        "engine-render-core/src/reconstruction.rs",
+        "engine-render-core/src/resources.rs",
+        "engine-render-core/src/signals.rs",
+        "engine-render-core/src/blackboard.rs",
+    ] {
+        let txt = std::fs::read_to_string(crates_dir.join(rel)).expect("read backend-agnostic file");
+        assert!(
+            !txt.contains("engine_rhi_vulkan") && !txt.contains("VulkanDevice"),
+            "{rel} must stay backend-agnostic (zero Vulkan imports)"
+        );
+    }
+    scan_dir(&crates_dir.join("engine-render-api/src"), &["engine_rhi_vulkan", "ash::vk", "VulkanDevice"]);
     let rc_lib = std::fs::read_to_string(crates_dir.join("engine-render-core/src/lib.rs"))
         .expect("read engine-render-core/src/lib.rs");
     assert!(

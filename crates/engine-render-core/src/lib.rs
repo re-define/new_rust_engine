@@ -31,7 +31,12 @@ pub(crate) mod shaders {
     include!(concat!(env!("OUT_DIR"), "/compiled_shaders.rs"));
 }
 
-pub use blackboard::{RenderBlackboard, RenderImageResource};
+pub use blackboard::{
+    BlackboardSlot, BloomSlot, BloomTargets, GtaoSlot, GtaoTargets, MAX_BLOOM_MIPS,
+    ReflectionScratchSlot, ReflectionTarget, RenderBlackboard, RenderImageResource,
+    TaaHistorySlot, TaaHistoryTargets,
+};
+pub use engine_render_api::SnapshotExtensions;
 pub use config::{
     CloudMode, DenoiseMode, DirectMode, GeometryTuning, IndirectMode, LightSamples, LocalShadows,
     ParticleMode, PcgMode, RadianceMode, RayWind, ReflectionCache, RenderConfig, RenderOptions,

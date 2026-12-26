@@ -40,6 +40,25 @@ pub struct GpuBuffer {
     pub device: Arc<VulkanDevice>,
 }
 
+impl engine_rhi::RhiBuffer for GpuBuffer {
+    #[inline]
+    fn handle(&self) -> BufferHandle {
+        self.handle
+    }
+    #[inline]
+    fn device_address(&self) -> u64 {
+        self.device_address
+    }
+    #[inline]
+    fn size(&self) -> u64 {
+        self.size
+    }
+    #[inline]
+    fn write_mapped(&mut self, offset: usize, data: &[u8]) -> Result<()> {
+        GpuBuffer::write_mapped(self, offset, data)
+    }
+}
+
 impl GpuBuffer {
     fn create_raw_buffer(
         device: &VulkanDevice,

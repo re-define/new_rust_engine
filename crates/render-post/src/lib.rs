@@ -206,13 +206,15 @@ impl RenderSystem for PostStage {
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
         let hdr_id = bb.hdr_color;
-        let hist_prev = bb.taa_history_prev;
-        let hist_next = bb.taa_history_next;
+        let taa = *bb.require_slot::<engine_render_core::TaaHistorySlot>()?;
+        let hist_prev = taa.prev;
+        let hist_next = taa.next;
         let mot_id = bb.motion_vectors;
         let ldr_id = bb.ldr_output;
-        let bloom_id = bb.bloom_pyramid;
-        let bloom_mip_s = bb.bloom_mip_slots_s;
-        let bloom_mip_u = bb.bloom_mip_slots_u;
+        let bloom_targets = *bb.require_slot::<engine_render_core::BloomSlot>()?;
+        let bloom_id = bloom_targets.pyramid;
+        let bloom_mip_s = bloom_targets.mip_slots_s;
+        let bloom_mip_u = bloom_targets.mip_slots_u;
         let bloom = rdg.image_info(bloom_id);
         let levels = bloom.mip_levels as usize;
         anyhow::ensure!(

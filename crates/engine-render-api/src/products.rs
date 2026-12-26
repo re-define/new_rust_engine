@@ -386,6 +386,73 @@ pub mod buf {
     pub const VSM_FAR_TRIANGLES: BufferKey<[u32; 2]> = BufferKey::new("VsmFarTriangles");
 }
 
+/// Maximum Dual-Kawase bloom mip chain depth exposed via [`BloomSlot`].
+pub const MAX_BLOOM_MIPS: usize = 6;
+
+/// Compile-time typed blackboard slot binding a logical [`GraphProduct`] token to its
+/// concrete frame-local payload type.
+///
+/// Downstream plugins may define arbitrary new `BlackboardSlot` types to publish and consume
+/// feature-private RDG image/buffer handles without modifying `RenderBlackboard`.
+pub trait BlackboardSlot: Send + Sync + 'static {
+    type Product: GraphProduct;
+    type Value: Send + Sync + 'static;
+}
+
+/// Half-resolution HZB GTAO raw + bilateral-filtered RDG targets (`render-lighting`).
+#[derive(Clone, Copy, Debug)]
+pub struct GtaoTargets {
+    pub raw: engine_rdg::RdgImageId,
+    pub filtered: engine_rdg::RdgImageId,
+}
+
+/// Typed blackboard slot for half-resolution GTAO targets (`prod::AO`).
+pub struct GtaoSlot;
+impl BlackboardSlot for GtaoSlot {
+    type Product = prod::AO;
+    type Value = GtaoTargets;
+}
+
+/// 6-mip Dual-Kawase HDR Bloom pyramid RDG image and per-mip bindless descriptors (`render-post`).
+#[derive(Clone, Copy, Debug)]
+pub struct BloomTargets {
+    pub pyramid: engine_rdg::RdgImageId,
+    pub mip_slots_s: [u32; MAX_BLOOM_MIPS],
+    pub mip_slots_u: [u32; MAX_BLOOM_MIPS],
+}
+
+/// Typed blackboard slot for the Dual-Kawase bloom pyramid (`prod::Bloom0`).
+pub struct BloomSlot;
+impl BlackboardSlot for BloomSlot {
+    type Product = prod::Bloom0;
+    type Value = BloomTargets;
+}
+
+/// Ping-pong temporal resolve / TAA history targets (`render-post`).
+#[derive(Clone, Copy, Debug)]
+pub struct TaaHistoryTargets {
+    pub prev: engine_rdg::RdgImageId,
+    pub next: engine_rdg::RdgImageId,
+}
+
+/// Typed blackboard slot for temporal resolve history targets (`prod::ResolvedHdr`).
+pub struct TaaHistorySlot;
+impl BlackboardSlot for TaaHistorySlot {
+    type Product = prod::ResolvedHdr;
+    type Value = TaaHistoryTargets;
+}
+
+/// Feature-private ping-pong scratch image used by screen-space reflections/transmission (`render-effects`).
+#[derive(Clone, Copy, Debug)]
+pub struct ReflectionTarget(pub engine_rdg::RdgImageId);
+
+/// Typed blackboard slot for the reflections/transmission scratch target (`prod::ReflectedLighting`).
+pub struct ReflectionScratchSlot;
+impl BlackboardSlot for ReflectionScratchSlot {
+    type Product = prod::ReflectedLighting;
+    type Value = ReflectionTarget;
+}
+
 /// Marker trait for open, extensible render-feature capability / signal demands registered via
 /// `RenderRequests::request::<D>()` and queried via `RenderContext::has_demand::<D>()`.
 pub trait RenderDemand: Send + Sync + 'static {}

@@ -6,6 +6,7 @@
 //! with zero dependency on `ash`, `gpu-allocator`, or any platform WSI crate.
 
 pub mod commands;
+pub mod device;
 pub mod encoder;
 pub mod handles;
 pub mod mock;
@@ -20,6 +21,7 @@ pub use commands::{
     RhiFramePacket, RhiQueueKind, RhiSubmitBatch, StagingCopyCmd, StagingImageCopyCmd,
     StagingImageRegion,
 };
+pub use device::{RhiBuffer, RhiBufferDesc, RhiDevice, RhiImage, RhiImageDesc};
 pub use encoder::{
     DeviceCapabilities, ExtensionRequest, ImmediateEncoder, NativeDeviceHandle, NativeDeviceProbe,
     RayTracingBackend, RayTracingCapabilities, RayTracingTier, RenderEncoder,

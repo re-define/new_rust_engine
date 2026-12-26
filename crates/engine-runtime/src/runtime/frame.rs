@@ -110,41 +110,17 @@ impl EngineRuntime {
         {
             (camera.world_pos, camera.target) = controls.view;
         }
-        // Sync dynamic scene-authored environment resources (e.g. SeasonController) onto RenderConfig.
-        if let Some(&ws) = self.world.resource::<engine_assets::GpuWorldSurfaceParams>() {
-            self.render_config.world_surface = ws;
-        }
-        if let Some(&atmo) = self
-            .world
-            .resource::<engine_render_core::GpuAtmosphereParams>()
+        let mut extensions = engine_render_api::SnapshotExtensions::new();
         {
-            self.render_config.atmosphere = atmo;
-        }
-        if let Some(&styl) = self
-            .world
-            .resource::<engine_render_core::GpuStylizedParams>()
-        {
-            self.render_config.stylized = styl;
-        }
-        if let Some(mut vfx) = self.world.remove_resource::<engine_vfx::VfxWorld>() {
-            vfx.sync_attached_instances(|entity| {
-                let pos = self.world.world_position(entity)?;
-                let rot = self.world.get_row(entity)?.transform.rot();
-                Some((pos, rot))
-            });
-            vfx.sample_attached_ribbons(|entity| {
-                let pos = self.world.world_position(entity)?;
-                let rot = self.world.get_row(entity)?.transform.rot();
-                Some((pos, rot))
-            });
-            let packet = vfx.tick_and_compile(frame.ctx.dt(), camera.world_pos);
-            self.world.insert_resource(vfx);
-            self.world.insert_resource(packet);
-        }
-        if let Some(mut rvt) = self.world.remove_resource::<engine_render_core::RvtWorld>() {
-            let packet = rvt.drain_frame_packet(camera.world_pos);
-            self.world.insert_resource(rvt);
-            self.world.insert_resource(packet);
+            let mut ext_ctx = crate::ExtractContext {
+                dt: frame.ctx.dt(),
+                camera: &camera,
+                render_config: &mut self.render_config,
+                extensions: &mut extensions,
+            };
+            for extractor in &mut self.extractors {
+                extractor.extract(&mut self.world, &mut ext_ctx)?;
+            }
         }
         let (foliage_skin_base, prev_foliage_skin_base) = frame.foliage;
         let entity_skin_slices = &self.animation.publication.current;
@@ -170,6 +146,7 @@ impl EngineRuntime {
                 prev_foliage_skin_base,
                 skin_matrices,
                 selected_entity: self.selected_entity,
+                extensions,
             },
         );
         self.prev_view_proj = cur_vp_unjittered;

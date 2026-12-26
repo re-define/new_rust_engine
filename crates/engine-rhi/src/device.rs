@@ -1,0 +1,63 @@
+//! Backend-agnostic GPU resource ownership and device allocation traits (`RhiBuffer`, `RhiImage`, `RhiDevice`).
+//!
+//! Enables `engine-render-core` (`RenderBuffer`, `RenderImage`, `SkyState`, `ExposureState`)
+//! and unit tests (`MockRhiDevice`) to allocate and manage GPU buffers/images without importing
+//! concrete backend types (`engine_rhi_vulkan::{GpuBuffer, GpuImage, VulkanDevice}`).
+
+use crate::encoder::{DeviceCapabilities, ImmediateEncoder};
+use crate::handles::{BufferHandle, ImageHandle, ImageViewHandle};
+use crate::types::{BufferUsage, Extent3D, Format, ImageAspect, ImageLayout, ImageUsage, MemoryLocation};
+use anyhow::Result;
+
+/// Backend-agnostic GPU buffer creation descriptor.
+#[derive(Clone, Copy, Debug)]
+pub struct RhiBufferDesc<'a> {
+    pub name: &'a str,
+    pub size: u64,
+    pub usage: BufferUsage,
+    pub location: MemoryLocation,
+    /// Opaque telemetry memory-class discriminant (mapped by the backend allocator).
+    pub memory_class: u8,
+}
+
+/// Backend-agnostic 2D GPU image creation descriptor.
+#[derive(Clone, Copy, Debug)]
+pub struct RhiImageDesc<'a> {
+    pub name: &'a str,
+    pub width: u32,
+    pub height: u32,
+    pub format: Format,
+    pub usage: ImageUsage,
+    pub aspect: ImageAspect,
+    pub mip_levels: u32,
+    /// Opaque telemetry memory-class discriminant (mapped by the backend allocator).
+    pub memory_class: u8,
+}
+
+/// Backend-agnostic owned GPU buffer.
+pub trait RhiBuffer: Send + Sync + 'static {
+    fn handle(&self) -> BufferHandle;
+    fn device_address(&self) -> u64;
+    fn size(&self) -> u64;
+    fn write_mapped(&mut self, offset: usize, data: &[u8]) -> Result<()>;
+}
+
+/// Backend-agnostic owned GPU image and default view.
+pub trait RhiImage: Send + Sync + 'static {
+    fn handle(&self) -> ImageHandle;
+    fn view(&self) -> ImageViewHandle;
+    fn extent(&self) -> Extent3D;
+    fn format(&self) -> Format;
+    fn aspect(&self) -> ImageAspect;
+    fn mip_levels(&self) -> u32;
+}
+
+/// Backend-agnostic GPU resource allocation, bindless registration, and immediate-command interface.
+pub trait RhiDevice: Send + Sync + 'static {
+    fn capabilities(&self) -> DeviceCapabilities;
+    fn create_buffer(&self, desc: RhiBufferDesc<'_>) -> Result<Box<dyn RhiBuffer>>;
+    fn create_image_2d(&self, desc: RhiImageDesc<'_>) -> Result<Box<dyn RhiImage>>;
+    fn register_sampled_image(&self, view: ImageViewHandle, layout: ImageLayout) -> u32;
+    fn register_storage_image(&self, view: ImageViewHandle) -> u32;
+    fn immediate_submit(&self, record: &mut dyn FnMut(&dyn ImmediateEncoder)) -> Result<()>;
+}

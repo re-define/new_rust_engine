@@ -65,7 +65,9 @@ impl RenderSystem for Transmission {
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
             sky: rdg.image_info(sky.prefilter).sampled_slot,
             brdf: scene.shared.lighting_luts.brdf,
-            output: rdg.image_info(bb.reflections).storage_slot,
+            output: rdg
+                .image_info(bb.require_slot::<engine_render_core::ReflectionScratchSlot>()?.0)
+                .storage_slot,
             width,
             height,
         };
@@ -146,7 +148,10 @@ impl RenderSystem for Transmission {
             return Ok(());
         }
 
-        let mut images = vec![Image::all(bb.reflections, Access::ComputeStorageWrite)];
+        let refl_scratch = bb
+            .require_slot::<engine_render_core::ReflectionScratchSlot>()?
+            .0;
+        let mut images = vec![Image::all(refl_scratch, Access::ComputeStorageWrite)];
         for input in [
             bb.resolved_lighting,
             bb.gbuf_normal,
@@ -177,7 +182,11 @@ impl RenderSystem for Transmission {
             cmd,
             false,
         );
-        std::mem::swap(&mut bb.resolved_lighting, &mut bb.reflections);
+        let prev = bb.resolved_lighting;
+        bb.resolved_lighting = refl_scratch;
+        if let Some(slot) = bb.slot_mut::<engine_render_core::ReflectionScratchSlot>() {
+            slot.0 = prev;
+        }
         Ok(())
     }
 }

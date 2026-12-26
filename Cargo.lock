@@ -1487,6 +1487,7 @@ dependencies = [
  "engine-mover",
  "engine-physics",
  "engine-procgen",
+ "engine-render-api",
  "engine-render-core",
  "engine-rhi-vulkan",
  "engine-telemetry",

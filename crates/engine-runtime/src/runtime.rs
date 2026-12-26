@@ -86,6 +86,7 @@ pub struct EngineRuntime {
     last_physics_output: PhysicsOutputBuffer,
     single_step_consumed: bool,
     pub extraction_cache: ExtractionCache,
+    extractors: Vec<Box<dyn crate::WorldExtractor>>,
     prev_view_proj: Mat4,
     prev_camera_world_pos: DVec3,
     prev_stream_view: DVec3,
@@ -115,6 +116,11 @@ impl EngineRuntime {
         let enable_surface = swapchain.is_some();
         let (device, resolve) = Self::create_device(&cfg, enable_surface)?;
         Self::new_with_device(cfg, device, swapchain, resolve)
+    }
+
+    /// Register an extensible `WorldExtractor` executed during `extract_render_snapshot`.
+    pub fn add_extractor(&mut self, extractor: impl crate::WorldExtractor) {
+        self.extractors.push(Box::new(extractor));
     }
 
     /// Create the device and presentation swapchain on the thread that owns `window_handle`/`display_handle`.
@@ -296,6 +302,7 @@ impl EngineRuntime {
             last_physics_output: PhysicsOutputBuffer::default(),
             single_step_consumed: false,
             extraction_cache: ExtractionCache::default(),
+            extractors: crate::default_world_extractors(),
             prev_view_proj: Mat4::IDENTITY,
             prev_camera_world_pos: DVec3::ZERO,
             prev_stream_view: DVec3::ZERO,

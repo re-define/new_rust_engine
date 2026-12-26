@@ -12,6 +12,7 @@ engine-jobs.workspace = true
 engine-mover.workspace = true
 engine-physics.workspace = true
 engine-procgen.workspace = true
+engine-render-api.workspace = true
 engine-render-core.workspace = true
 engine-rhi-vulkan.workspace = true
 engine-telemetry = { workspace = true, features = ["bridge"] }
