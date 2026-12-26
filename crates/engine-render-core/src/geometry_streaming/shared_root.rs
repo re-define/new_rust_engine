@@ -251,6 +251,8 @@ pub(super) struct SharedSliceUpload {
 pub(super) struct SharedRootPlacement {
     pub(super) bin_id: u32,
     pub(super) phys_slot: u32,
+    pub(super) cluster_base: u32,
+    pub(super) cluster_count: u32,
     pub(super) slices: Vec<SharedSliceUpload>,
 }
 
@@ -296,6 +298,7 @@ impl SharedRootBin {
         let v_base = self.used_verts as u32;
         let t_base = self.used_tris as u32;
         let b_base = self.used_bone_infs as u32;
+        let c_cnt = parsed.meshlets.len() as u32;
 
         // Relocate page-local vertex/triangle/bone offsets in every appended meshlet.
         let mut relocated = parsed.meshlets;
@@ -391,6 +394,8 @@ impl SharedRootBin {
         SharedRootPlacement {
             bin_id: 0,
             phys_slot: self.phys_slot,
+            cluster_base: c_base,
+            cluster_count: c_cnt,
             slices,
         }
     }

@@ -935,6 +935,26 @@ pub fn pack_oct_normal_snorm16x2(n: [f32; 3]) -> u32 {
 }
 
 #[inline]
+pub fn unpack_oct_normal_snorm16x2(packed: u32) -> [f32; 3] {
+    let ix = (packed & 0xFFFF) as i16;
+    let iy = (packed >> 16) as i16;
+    let ox = (ix as f32 / 32767.0).clamp(-1.0, 1.0);
+    let oy = (iy as f32 / 32767.0).clamp(-1.0, 1.0);
+    let mut z = 1.0 - ox.abs() - oy.abs();
+    let (mut x, mut y) = (ox, oy);
+    if z < 0.0 {
+        let sx = if x >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if y >= 0.0 { 1.0 } else { -1.0 };
+        let nx = (1.0 - y.abs()) * sx;
+        let ny = (1.0 - x.abs()) * sy;
+        x = nx;
+        y = ny;
+        z = -z;
+    }
+    Vec3::new(x, y, z).normalize_or(Vec3::Y).to_array()
+}
+
+#[inline]
 pub fn pack_skin_vertex(joints: [u16; 4], weights: [f32; 4]) -> GpuSkinVertex {
     let j = joints.map(|v| v.min(255) as u8);
     let w = if weights.iter().map(|w| w.max(0.0)).sum::<f32>() > 1e-5 {

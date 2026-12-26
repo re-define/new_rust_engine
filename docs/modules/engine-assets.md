@@ -16,7 +16,7 @@
 4. **统一三角形 + `4×4×4` SGGX 稀疏体素 Cluster DAG 烘焙（`dag_bvh`）**：结合 Garland-Heckbert 有向体积约束与 5D 法线/UV 属性场消元 QEM 简化、16 射线 4D R-sequence 盒裁剪体素化、`TSGGX` $3\times 3$ 微片协方差 Jacobi 特征拟合、26 邻域投影面积加权 `CoverageHeap` 缩减、SAH 8-Way BVH（含 8/64-lane `frontier` 位掩码）以及双向 Hausdorff 几何误差上界与 7 视角辐射通量门控。
 5. **`.ndag` v13 虚拟几何分页归档（`dag_paging`）**：64 KiB 常驻 Root Page + 128 KiB 按需 Streaming Page、64 B 缓存行紧缩 `GpuBvhNode`/`GpuMeshlet` 与 32 B 零填充 `GpuVoxelBrick`、页内跨相邻 Meshlet 滑窗边界顶点去重（同步反馈 `PageBuilderAcc` 提升页几何密度）、粗到细无环依赖分配（$\text{page}(\text{parent}) \le \text{page}(\text{child})$）、`FixupChunk` 水密驻留补丁、局部三角形第 4 零字节剥离（4B $\to$ 3B）+ LZ4 块压缩，启动期仅顺序读取元数据与 Root Page。
 6. **`.vtex` v5 稀疏虚拟纹理与 BC5/BC7 压缩（`bcn`）**：纯 Rust 实现 BC5（RGTC2）与 BC7 Mode 6 4×4 块编码器、奇偶精确面积守恒线性/法线方差 Mip 链、解码态 Alpha Cutout 直方图 20 步二分覆盖率校准、`136×136`（`128 + 2×4` 环绕边框）SVT 物理瓦片金字塔及 Root Tile 置顶的独立 LZ4 归档。
-7. **植物 12 骨骼风场蒙皮（`foliage`）、glTF 2.0 导入（`gltf_loader`）、RT 集群拓扑模板（`cluster_templates`）、26 向双层刚体覆盖率代理（`coverage`）、纯数据静态页/HLOD 契约（`static_page`：`StaticRow`/`StaticPage`/`StaticFrame`/`StaticOverlap`/`ClusterGeometryComponent`/`GeometryMode`/`HlodLayerType`/`RepresentationStats`）与同目录原子落盘（`cache`）**。
+7. **植物 12 骨骼风场蒙皮（`foliage`）、glTF 2.0 导入（`gltf_loader`）、纯内存动态光追簇模板（`cluster_templates`，Phase 2 起移除 `RT01` `.rtpl` 磁盘缓存；Phase 4 将随统一蒙皮/风场 MegaGeometry 移除）、26 向双层刚体覆盖率代理（`coverage`）、纯数据静态页/HLOD 契约（`static_page`：`StaticRow`/`StaticPage`/`StaticFrame`/`StaticOverlap`/`ClusterGeometryComponent`/`GeometryMode`/`HlodLayerType`/`RepresentationStats`）与同目录原子落盘（`cache`）**。
 
 ---
 
@@ -25,7 +25,7 @@
 ```text
 crates/engine-assets/src/
 ├── lib.rs                    # 公共 API 重导出门面
-├── types.rs                  # MeshFlags, MeshCpuRetention(冷 CPU 几何自动释放), MeshAsset, TextureAsset(惰性 OnceLock CRC32), MaterialAsset, ShadingModel, GpuVertex(24B), GpuSkinVertex(8B)
+├── types.rs                  # MeshFlags, MeshCpuRetention(冷 CPU 几何自动释放), MeshAsset, TextureAsset(惰性 OnceLock CRC32), MaterialAsset, ShadingModel, GpuVertex(24B) + unpack_oct_normal_snorm16x2, GpuSkinVertex(8B)
 ├── registry.rs               # Asset trait, AssetRegistry (含零日志递增原地压缩 compact_in_place / release_mesh_cpu_geometry), 全局/单类型双层环形变更日志与 AssetCursor
 ├── material.rs               # MaterialKey, MaterialParameters, TextureBinding, TextureSet 8 槽贴图覆写解析
 ├── material_graph.rs         # OpticalLayers, MaterialGraph -> SurfaceProgram 16 寄存器 SSA 字节码编译器与求值器
@@ -36,7 +36,7 @@ crates/engine-assets/src/
 ├── static_page.rs            # 纯零 ECS 静态页与几何策略契约 (GeometryMode, ClusterGeometryComponent, StaticRow 72B, StaticPage, StaticFrame, StaticOverlap, HlodLayerType, RepresentationStats)
 ├── foliage.rs                # 12 骨骼植物层级风场自动蒙皮与 32 变体双帧风场矩阵调色板求值
 ├── coverage.rs               # 192x192 正交深度 26 方向双层遮挡与发光背板 CoverageProxy 烘焙
-├── cluster_templates.rs      # RT01 (.rtpl) 128顶/128三角形光追集群拓扑分割与刚体关节拆分
+├── cluster_templates.rs      # 纯内存 128顶/128三角形动态风场/蒙皮光追簇划分与刚体关节拆分（Phase 2 起已移除静态 RT01 .rtpl 磁盘缓存）
 ├── cache.rs                  # publish() 同目录 NamedTempFile + persist 原子缓存发布
 ├── gltf_loader.rs            # glTF 2.0 / GLB 场景、骨骼、KHR_texture_transform 与可选植物蒙皮加载
 ├── bcn.rs                    # 纹理压缩与 SVT 虚拟纹理顶层接口
@@ -55,7 +55,7 @@ crates/engine-assets/src/
 │   ├── projection.rs         # 7 视角 32x32 正交轮廓掩码与辐射通量对比器
 │   ├── quality.rs            # 面积、法线二阶矩与材质反照率/自发光能量门控 CutError
 │   └── surface.rs            # 双向 BVH + 深度 6 递归四分三角形 Hausdorff 距离上界认证器
-└── dag_paging.rs             # .ndag v13 虚拟几何分页接口
+└── dag_paging.rs             # .ndag v13 虚拟几何分页接口 + UnpackedPageTriangles / append_page_triangles (供 KHR 光追回退从 RootPage 直接解包三角面)
     ├── pack.rs               # 64 KiB Root / 128 KiB Streaming 自包含物理页打包与 FixupChunk 生成
     ├── archive.rs            # .ndag v13 FNV-1a 内容哈希、序列化与仅元数据+Root 页打开
     ├── codec.rs              # 局部三角形索引 4B->3B 剥离 + LZ4 压缩与原地逆向展开解码

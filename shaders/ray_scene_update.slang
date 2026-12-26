@@ -73,6 +73,7 @@ struct CompactPush {
     uint64_t src_tlas_bda;
     uint64_t dst_tlas_bda;
     uint64_t bindings_bda;
+    uint64_t asset_blas_table_bda;
     uint dyn_count;
     uint static_base;
     uint static_count;
@@ -96,5 +97,11 @@ void cs_compact_tlas(uint3 tid : SV_DispatchThreadID) {
     uint src_slot = (i < pc_compact.dyn_count)
         ? i
         : (pc_compact.static_base + (i - pc_compact.dyn_count));
-    ((RayInstance*)pc_compact.dst_tlas_bda)[i] = ((RayInstance*)pc_compact.src_tlas_bda)[src_slot];
+    RayInstance inst = ((RayInstance*)pc_compact.src_tlas_bda)[src_slot];
+    // Indirect `.ndag` MegaGeometry BLAS slot resolution (`bit 63` tag -> `asset_blas_table[slot]`).
+    if (pc_compact.asset_blas_table_bda != 0ull && (inst.blas & 0x8000000000000000ull) != 0ull) {
+        uint blas_slot = uint(inst.blas & 0x7FFFFFFFull);
+        inst.blas = ((uint64_t*)pc_compact.asset_blas_table_bda)[blas_slot];
+    }
+    ((RayInstance*)pc_compact.dst_tlas_bda)[i] = inst;
 }

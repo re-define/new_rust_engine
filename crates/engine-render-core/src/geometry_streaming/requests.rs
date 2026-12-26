@@ -159,8 +159,19 @@ impl GeometryStreamingSystem {
             return Ok(());
         }
         let mut requested = Vec::new();
+        // Ensure any pinned voxel-to-triangle fallback pages that were not yet resident
+        // (e.g. if staging ring wrapped on startup) are unconditionally requested at high priority.
+        let mut pinned_missing: Vec<(u32, u32)> = Vec::new();
         for (aid, slot) in self.assets.iter_mut().enumerate() {
             if let Some(a) = slot {
+                if a.has_voxel_bricks && self.frame_counter >= a.accept_requests_at {
+                    for (s_idx, &pinned) in a.pinned_ray_pages.iter().enumerate() {
+                        if pinned && a.stream_to_phys[s_idx].is_none() && !a.stream_pending_io[s_idx]
+                        {
+                            pinned_missing.push((aid as u32, a.num_root_pages + s_idx as u32));
+                        }
+                    }
+                }
                 a.hints.collect(
                     aid as u32,
                     &a.stream_to_phys,
@@ -168,6 +179,15 @@ impl GeometryStreamingSystem {
                     &mut requested,
                 );
             }
+        }
+        for (aid, page) in pinned_missing {
+            self.request_streaming_page_with_parents(
+                aid,
+                page,
+                u16::MAX,
+                cur_tl,
+                Self::MAX_PENDING_PAGES,
+            )?;
         }
         // Page numbers only express dependency order within one asset. A
         // close-up fallback should refine before a distant asset's first

@@ -51,6 +51,31 @@ fn main() {
                 "ray_scene_update",
                 "cs_compact_tlas",
             ),
+            engine_shader_build::ShaderTarget::cs_entry(
+                "clas_clear_pages",
+                "clas_page_build",
+                "cs_clas_clear_pages",
+            ),
+            engine_shader_build::ShaderTarget::cs_entry(
+                "clas_prepare",
+                "clas_page_build",
+                "cs_clas_prepare",
+            ),
+            engine_shader_build::ShaderTarget::cs_entry(
+                "clas_plan_move",
+                "clas_page_build",
+                "cs_clas_plan_move",
+            ),
+            engine_shader_build::ShaderTarget::cs_entry(
+                "blas_select",
+                "ray_blas_assemble",
+                "cs_blas_select",
+            ),
+            engine_shader_build::ShaderTarget::cs_entry(
+                "blas_plan_move",
+                "ray_blas_assemble",
+                "cs_blas_plan_move",
+            ),
             engine_shader_build::ShaderTarget::cs("reset_indirect"),
         ]);
     });

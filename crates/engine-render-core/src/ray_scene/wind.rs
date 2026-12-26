@@ -415,7 +415,7 @@ impl Pool {
             let shared = if let Some(existing) = shared_assets.get(&asset_id) {
                 Arc::clone(existing)
             } else {
-                let tpl = cached_template(templates, asset_id, mesh, input.dir)?;
+                let tpl = cached_template(templates, asset_id, mesh)?;
                 let (built, compile_cmd) =
                     SharedWindAsset::compile(device, slot_resources, scratch_pool, mesh, &tpl)?;
                 graph.add_system(

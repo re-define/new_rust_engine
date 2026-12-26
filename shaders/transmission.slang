@@ -84,17 +84,17 @@ bool findEntry(GpuCamera cam,float3 dir,inout Boundary entry) {
 
 // Read the interpolated geometric interface without fetching textures or
 // evaluating an entire surface graph just to find a dielectric exit.
-bool boundaryNormal(RayHit hit,float3 dir,out float3 n) {
+bool boundaryNormal(GpuCamera cam,RayHit hit,float3 dir,out float3 n) {
     n=0;
     RayBinding row;
-    RayGeometry g;
-    uint3 v;
-    if(!triangleData(pc.bindings,hit.instance,hit.cluster,hit.primitive,row,g,v))return false;
-    RayAttribute* attr=(RayAttribute*)(g.topology+uint64_t(g.clusters)*16);
+    float3 pos[3];
+    float2 vuv[3];
+    uint normalOct[3];
+    bool hasDef;
+    float3 def[3];
+    if(!fetchRayTriangle(cam,pc.bindings,hit.instance,hit.cluster,hit.primitive,row,pos,vuv,normalOct,hasDef,def)) return false;
     [unroll] for(uint i=0;i<3;i++) {
-        uint oct=attr[v[i]].normal;
-        if(g.dynamicNormals!=0) oct=((uint*)g.dynamicNormals)[v[i]];
-        n+=unpackVertexNormal(oct)*hit.weights[i];
+        n+=unpackVertexNormal(normalOct[i])*hit.weights[i];
     }
     n=unitOr(mul(hit.normalToWorld,n),-dir);
     if(dot(n,dir)>0) n=-n;
@@ -124,7 +124,7 @@ bool traverseMedium(GpuCamera cam,Boundary entry,GpuMaterial m,inout float3 dir,
         float3 ray=inner.direction;
         [loop] for(uint bounce=0;bounce<3;++bounce) {
             float3 normal;
-            if(!findExit(cam,entry,start,ray,back) || !boundaryNormal(back,ray,normal)) {
+            if(!findExit(cam,entry,start,ray,back) || !boundaryNormal(cam,back,ray,normal)) {
                 if(bounce>0) return false;
                 break;
             }

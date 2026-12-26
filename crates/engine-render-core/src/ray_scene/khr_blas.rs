@@ -30,17 +30,19 @@ struct KhrBlasEntry {
     surface_data: GpuBuffer,
 }
 
-fn build_khr_surface_data(
+fn build_khr_surface_data_slices(
     d: &Arc<VulkanDevice>,
     blas: &KhrBlas,
-    mesh: &MeshAsset,
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    vertex_count: usize,
 ) -> Result<GpuBuffer> {
-    let mut attrs = Vec::with_capacity(mesh.positions.len());
-    for i in 0..mesh.positions.len() {
+    let mut attrs = Vec::with_capacity(vertex_count);
+    for i in 0..vertex_count {
         let normal = engine_assets::pack_oct_normal_snorm16x2(
-            mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
+            normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
         );
-        let uv = mesh.uvs.get(i).copied().unwrap_or_default();
+        let uv = uvs.get(i).copied().unwrap_or_default();
         attrs.push(Attribute::new(normal, uv));
     }
     let attrs_bytes = bytemuck::cast_slice(&attrs);
@@ -64,6 +66,14 @@ fn build_khr_surface_data(
     surface_data.write_mapped(0, bytemuck::bytes_of(&header))?;
     surface_data.write_mapped(std::mem::size_of::<Header>(), attrs_bytes)?;
     Ok(surface_data)
+}
+
+fn build_khr_surface_data(
+    d: &Arc<VulkanDevice>,
+    blas: &KhrBlas,
+    mesh: &MeshAsset,
+) -> Result<GpuBuffer> {
+    build_khr_surface_data_slices(d, blas, &mesh.normals, &mesh.uvs, mesh.positions.len())
 }
 
 /// Evaluate CPU linear-blend skinning matching GPU `shaders/skinning.slang` for KHR dynamic BLAS refit.
@@ -116,6 +126,63 @@ impl KhrBlasPool {
     #[inline]
     pub(crate) fn has_static(&self, id: AssetId) -> bool {
         self.static_entries.contains_key(&id)
+    }
+
+    /// Ensure a static `PREFER_FAST_TRACE` standard KHR BLAS exists for `id`, falling back to
+    /// `.ndag` `RootPage` triangles unpacked from `geom` when cold CPU `MeshAsset` buffers were released!
+    pub(super) fn ensure_static_or_ndag(
+        &mut self,
+        d: &Arc<VulkanDevice>,
+        id: AssetId,
+        mesh: Option<&MeshAsset>,
+        dag: (Option<u32>, &mut crate::geometry_streaming::GeometryStreamingSystem),
+        opaque: bool,
+        builds: &mut Vec<AccelerationBuild>,
+    ) -> Result<Option<Blas>> {
+        if let Some(&handle) = self.static_blas_map.get(&id) {
+            return Ok(Some(handle));
+        }
+        if let Some(m) = mesh
+            && !m.positions.is_empty()
+            && m.indices.len() >= 3
+        {
+            return self.ensure_static(d, id, m, opaque, builds);
+        }
+        let (Some(aid), geom) = dag else {
+            return Ok(None);
+        };
+        let Some(unpacked) = geom.take_khr_root_triangles(aid) else {
+            return Ok(None);
+        };
+        if unpacked.positions.is_empty() || unpacked.indices.len() < 3 {
+            return Ok(None);
+        }
+        let tri_indices = &unpacked.indices[..(unpacked.indices.len() / 3) * 3];
+        let (blas, build_cmd) = KhrBlas::build(
+            d,
+            &KhrBlasInput {
+                positions: &unpacked.positions,
+                indices: tri_indices,
+                opaque,
+                allow_update: false,
+            },
+        )?;
+        let surface_data = build_khr_surface_data_slices(
+            d,
+            &blas,
+            &unpacked.normals,
+            &unpacked.uvs,
+            unpacked.positions.len(),
+        )?;
+        let handle = Blas {
+            address: blas.address,
+            data: surface_data.device_address,
+        };
+        builds.push(build_cmd);
+        self.static_entries
+            .insert(id, KhrBlasEntry { blas, surface_data });
+        self.static_blas_map.insert(id, handle);
+        Ok(Some(handle))
     }
 
     /// Ensure a static `PREFER_FAST_TRACE` standard KHR BLAS exists for `(id, mesh)`.
@@ -279,6 +346,8 @@ impl RayScene {
         slot.resources = BuildResources::default();
 
         let origin = input.scene_origin;
+        let geom = input.geom_streaming;
+        let asset_dag_id = input.asset_dag_id;
         let matrices = &snapshot.scene.skin_matrices;
         let uploaded = matrices.len().min(crate::GpuSceneCache::MAX_SKIN_MATRICES);
         let previous_model = |item: crate::RenderItem| {
@@ -380,19 +449,18 @@ impl RayScene {
                             };
                             (m, pm)
                         };
-                    let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
-                        continue;
-                    };
+                    let mesh = assets.get(AssetHandle::<MeshAsset>::new(id));
                     self.touched.insert(id, self.epoch);
                     let mat = self.static_emit_cache.lookup_material(
                         prep_epoch,
                         part.material.id,
                         input.materials,
                     );
-                    let Some(blas) = self.khr_pool.ensure_static(
+                    let Some(blas) = self.khr_pool.ensure_static_or_ndag(
                         d,
                         id,
-                        &mesh,
+                        mesh.as_deref(),
+                        (asset_dag_id.get(&id).copied(), geom),
                         !mat.cutout,
                         &mut blas_builds,
                     )?
@@ -453,9 +521,14 @@ impl RayScene {
                 };
                 b
             } else {
-                let Some(b) =
-                    self.khr_pool
-                        .ensure_static(d, id, &mesh, !mat.cutout, &mut blas_builds)?
+                let Some(b) = self.khr_pool.ensure_static_or_ndag(
+                    d,
+                    id,
+                    Some(&mesh),
+                    (asset_dag_id.get(&id).copied(), geom),
+                    !mat.cutout,
+                    &mut blas_builds,
+                )?
                 else {
                     continue;
                 };
@@ -476,25 +549,25 @@ impl RayScene {
 
         // Ensure static KHR BLASes exist for all active static/FastGeo/HLOD pages (deduplicated via L1).
         let blocks = &snapshot.scene.static_frame;
-        for page in blocks.all_ray_sources() {
+        for page in blocks.pages.iter().chain(&blocks.fast_geo_pages) {
             let id = page.mesh;
             let idx = (id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize & 4095;
             let entry = self.touch_l1[idx];
             if entry.0 != prep_epoch || entry.1 != id {
                 self.touch_l1[idx] = (prep_epoch, id);
                 self.touched.insert(id, self.epoch);
-                if !self.khr_pool.static_blas_map.contains_key(&id)
-                    && let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id))
-                {
+                if !self.khr_pool.static_blas_map.contains_key(&id) {
+                    let mesh = assets.get(AssetHandle::<MeshAsset>::new(id));
                     let mat = self.static_emit_cache.lookup_material(
                         prep_epoch,
                         page.material,
                         input.materials,
                     );
-                    let _ = self.khr_pool.ensure_static(
+                    let _ = self.khr_pool.ensure_static_or_ndag(
                         d,
                         id,
-                        &mesh,
+                        mesh.as_deref(),
+                        (asset_dag_id.get(&id).copied(), geom),
                         !mat.cutout,
                         &mut blas_builds,
                     )?;
@@ -532,6 +605,7 @@ impl RayScene {
             frame_slot,
             input.update_pipes,
             static_topology_changed,
+            None,
         )?;
         self.bindings = prepared_gpu.bindings_bda;
         self.fixed_opaque = prepared_gpu.fixed_opaque;

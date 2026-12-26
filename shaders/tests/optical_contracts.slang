@@ -175,7 +175,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[12]=isfinite(localAttenuation(lamp,1,0)) && localAttenuation(lamp,1,16)==0;
     r[13]=all(abs(offsetSurface(0,up,-up)+up*0.012)<0.00001);
     r[14]=sizeof(SurfaceRecord)==32 && sizeof(RadianceRecord)==32;
-    r[15]=sizeof(WorldVertex)==48 && sizeof(WorldSum)==STRIDE_WC_SUM && sizeof(GpuMaterial)==208 && sizeof(GpuVoxelCell)==24;
+    r[15]=sizeof(WorldVertex)==48 && sizeof(WorldSum)==STRIDE_WC_SUM && sizeof(GpuMaterial)==240 && sizeof(GpuVoxelCell)==24;
     float3 scene=float3(0.15,3.0,16.0);
     r[16]=all(abs(exposeScene(scene,-1.0)*2.0-exposeScene(scene,0.0))<0.00001);
     r[17]=luminanceBin(float3(asfloat(0x7f800000u)))==0 && luminanceBin(float3(asfloat(0x7fc00000u)))==0
@@ -199,7 +199,7 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[25]=all(abs(beerLambert(sigma,0.1)*beerLambert(sigma,0.2)-beerLambert(sigma,0.3))<0.00001);
     float3 slab=slabOffset(enter.direction,up,0.008);
     r[26]=length(slab)>0.008 && abs(slab.y+0.008)<0.00001;
-    r[27]=sizeof(GpuAtmosphereParams)==96 && sizeof(GpuCamera)==848;
+    r[27]=sizeof(GpuAtmosphereParams)==96 && sizeof(GpuCamera)==864;
     r[28]=all(cloudInterval(30,0.5,500,float2(100,50))==float2(140,240));
     r[29]=all(cloudInterval(220,-1,500,float2(100,50))==float2(70,120))
         && all(cloudInterval(125,1,10,float2(100,50))==float2(0,10));

@@ -75,29 +75,23 @@ bool hitSurfaceMotion(GpuCamera cam, uint64_t table, RayHit hit, float3 p, float
     dynamic=false;
     s = (SurfaceData)0;
     RayBinding row;
-    RayGeometry g;
-    uint3 vertices;
-    if (!triangleData(table,hit.instance,hit.cluster,hit.primitive,row,g,vertices)) return false;
-    RayAttribute* attr = (RayAttribute*)(g.topology + uint64_t(g.clusters)*16);
     float3 pos[3];
     float2 uv[3];
+    uint normalOct[3];
+    bool hasDef;
+    float3 def[3];
+    if (!fetchRayTriangle(cam,table,hit.instance,hit.cluster,hit.primitive,row,pos,uv,normalOct,hasDef,def)) return false;
     float3 normal = 0;
     [unroll] for (uint i=0; i<3; i++) {
-        uint v=vertices[i];
-        pos[i] = ((float3*)g.positions)[v];
-        uv[i] = attr[v].uv;
-        uint oct = attr[v].normal;
-        if (g.dynamicNormals != 0) oct = ((uint*)g.dynamicNormals)[v];
-        normal += unpackVertexNormal(oct)*hit.weights[i];
+        normal += unpackVertexNormal(normalOct[i])*hit.weights[i];
     }
     uint64_t rows=rayMotionRows(table,hit.instance);
-    dynamic=rows!=0 || g.dynamicNormals!=0;
+    dynamic=rows!=0 || hasDef;
     if(dynamic) {
         float3 local=pos[0]*hit.weights.x+pos[1]*hit.weights.y+pos[2]*hit.weights.z;
         float3 deformation=0;
-        if(g.dynamicNormals!=0) {
-            float3* steps=(float3*)(g.dynamicNormals+uint64_t(g.vertices)*4);
-            [unroll]for(uint j=0;j<3;++j)deformation+=steps[vertices[j]]*hit.weights[j];
+        if(hasDef) {
+            deformation=def[0]*hit.weights.x+def[1]*hit.weights.y+def[2]*hit.weights.z;
         }
         speed=length(rayDisplacement(rows,hit.objectToWorld,local,deformation));
     }

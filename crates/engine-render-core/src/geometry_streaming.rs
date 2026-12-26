@@ -1,6 +1,7 @@
 //! NDAG asset registration and page pool ownership.
 //! Requests keep the parent chain live. Installation publishes the new cut
 //! only after reserving space for the page and its dependency patches.
+pub(crate) mod clas_pool;
 mod fixups;
 mod install;
 mod io;
@@ -8,6 +9,8 @@ mod requests;
 mod shared_root;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use clas_pool::{ClasPagePool, ClasPipelines, PageClasEvent};
 
 use crate::layout::{GEOM_ROOT_BANK_PAGES, GEOM_STREAM_BANK_PAGES};
 use crate::paging::{PageBudgets, PageLru};
@@ -159,6 +162,16 @@ impl ViewHints {
     }
 }
 
+/// Read-only `.ndag` asset metadata exposed to `DagBlasPool` and KHR fallback.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DagAssetRayInfo {
+    pub(crate) asset_desc_bda: u64,
+    pub(crate) revision: u32,
+    pub(crate) min_voxel_error: f32,
+    pub(crate) root_uploaded: bool,
+    pub(crate) resident_clusters: u32,
+}
+
 struct RegisteredDagAsset {
     hints: ViewHints,
     generation: u64,
@@ -170,8 +183,17 @@ struct RegisteredDagAsset {
     page_states: Vec<PageStreamingState>,
     page_dependencies: Vec<u32>,
     num_root_pages: u32,
+    root_pages_uploaded: u32,
+    resident_clusters: u32,
     num_streaming_pages: u32,
     has_voxel_bricks: bool,
+    min_voxel_error: f32,
+    /// Streaming page indices (`0..num_streaming_pages`) pinned in VRAM to guarantee a 100%
+    /// watertight triangle cut beneath every voxel branch for 360-degree MegaGeometry ray tracing.
+    pinned_ray_pages: Vec<bool>,
+    /// Unpacked triangle fallback from `RootPage`s retained ONLY on non-CLAS (KHR) GPUs
+    /// so static meshes can release cold CPU geometry on all GPU vendors.
+    khr_root_triangles: Option<engine_assets::UnpackedPageTriangles>,
     file_path: Option<PathBuf>,
     in_memory_streaming_blobs: Option<Vec<Vec<u8>>>,
     roots: Vec<RootPage>,
@@ -247,6 +269,8 @@ struct PendingRootUpload {
     runtime_asset_id: u32,
     phys_slot: u32,
     shared_bin: Option<u32>,
+    cluster_base: u32,
+    cluster_count: u32,
     payload: RootUploadPayload,
     fixup: FixupChunk,
 }
@@ -306,6 +330,8 @@ pub struct GeometryStreamingSystem {
     pending_parents: HashSet<u32>,
     /// Indexed by runtime asset id. Consumers can detect changes even after a skipped frame.
     pub(crate) revisions: Vec<u32>,
+    /// Per-page install/evict notifications consumed by `ClasPagePool` on NV CLAS hardware.
+    pending_clas_events: Vec<PageClasEvent>,
     frame_id: u64,
     /// Monotonic streaming tick counter (one per view) used for pending-page aging.
     frame_counter: u64,
@@ -390,6 +416,7 @@ impl GeometryStreamingSystem {
             requests: Vec::new(),
             pending_parents: HashSet::new(),
             revisions: vec![0; Self::MAX_REGISTERED_ASSETS],
+            pending_clas_events: Vec::new(),
             frame_id: 0,
             frame_counter: 0,
             stats: GeomStreamStats::default(),
@@ -480,6 +507,77 @@ impl GeometryStreamingSystem {
 
     pub(crate) fn root_addresses(&self) -> [u64; GEOM_ROOT_BANKS] {
         std::array::from_fn(|i| self.root_banks.get(i).map_or(0, |b| b.device_address))
+    }
+
+    #[inline]
+    pub(crate) fn root_pages_capacity(&self) -> u32 {
+        self.stats.root_pages_capacity
+    }
+
+    #[inline]
+    pub(crate) fn stream_pages_capacity(&self) -> u32 {
+        self.stats.stream_pages_capacity
+    }
+
+    pub(crate) fn root_bank_handles(&self) -> Vec<engine_rhi::BufferHandle> {
+        self.root_banks.iter().map(|b| b.handle).collect()
+    }
+
+    pub(crate) fn stream_bank_handles_live(&self) -> Vec<engine_rhi::BufferHandle> {
+        self.stream_banks.iter().map(|b| b.handle).collect()
+    }
+
+    pub(crate) fn root_page_bda(&self, slot: u32) -> Option<u64> {
+        let bank = (slot / GEOM_ROOT_BANK_PAGES) as usize;
+        let local = u64::from(slot % GEOM_ROOT_BANK_PAGES);
+        self.root_banks
+            .get(bank)
+            .map(|b| b.device_address + local * ROOT_PAGE_BYTES as u64)
+    }
+
+    pub(crate) fn stream_page_bda(&self, slot: u32) -> Option<u64> {
+        let bank = (slot / GEOM_STREAM_BANK_PAGES) as usize;
+        let local = u64::from(slot % GEOM_STREAM_BANK_PAGES);
+        self.stream_banks
+            .get(bank)
+            .map(|b| b.device_address + local * STREAMING_PAGE_BYTES as u64)
+    }
+
+    pub(crate) fn is_page_resident(&self, is_root: bool, phys_slot: u32) -> bool {
+        if is_root {
+            phys_slot < self.stats.root_pages_capacity
+                && !self.free_root_slots.contains(&phys_slot)
+        } else {
+            self.resident_stream
+                .get(phys_slot as usize)
+                .is_some_and(Option::is_some)
+        }
+    }
+
+    pub(crate) fn drain_clas_events(&mut self) -> Vec<PageClasEvent> {
+        std::mem::take(&mut self.pending_clas_events)
+    }
+
+    pub(crate) fn asset_ray_info(&self, aid: u32) -> Option<DagAssetRayInfo> {
+        let asset = self.assets.get(aid as usize)?.as_ref()?;
+        Some(DagAssetRayInfo {
+            asset_desc_bda: asset.asset_desc_buf.device_address,
+            revision: self.revisions[aid as usize],
+            min_voxel_error: asset.min_voxel_error,
+            root_uploaded: asset.root_pages_uploaded >= asset.num_root_pages,
+            resident_clusters: asset.resident_clusters.max(1),
+        })
+    }
+
+    pub(crate) fn take_khr_root_triangles(
+        &mut self,
+        aid: u32,
+    ) -> Option<engine_assets::UnpackedPageTriangles> {
+        self.assets
+            .get_mut(aid as usize)?
+            .as_mut()?
+            .khr_root_triangles
+            .take()
     }
 
     /// Upload immutable metadata, then queue root pages for the next transfer batch.
@@ -603,6 +701,127 @@ impl GeometryStreamingSystem {
             }
         })?;
 
+        let has_voxel_bricks = meta.has_voxel_bricks || meta.voxel_cluster_count > 0;
+        let mut pinned_ray_pages = vec![false; ns];
+        let mut min_voxel_error = f32::INFINITY;
+        let mut preloaded_ray_pages: Vec<ReadyStreamingPage> = Vec::new();
+        if has_voxel_bricks {
+            self.voxel_asset_count += 1;
+            // Discover the exact minimal watertight triangle cut directly beneath every voxel
+            // cluster by following `m.flags >> 16` (`child_resource_page_idx`) ONLY from voxel
+            // clusters, stopping as soon as each branch reaches triangle clusters!
+            let mut visited_pages = vec![false; nr + ns];
+            let mut bfs: VecDeque<(u32, Vec<u8>)> = VecDeque::new();
+            for (p_idx, (_, payload)) in meta.root_pages.iter().enumerate() {
+                visited_pages[p_idx] = true;
+                bfs.push_back((p_idx as u32, payload.clone()));
+            }
+            let mut decoded_streams: std::collections::BTreeMap<u32, (FixupChunk, Vec<u8>)> =
+                std::collections::BTreeMap::new();
+            let mut disk_file = meta
+                .file_path
+                .as_ref()
+                .and_then(|p| std::fs::File::open(p).ok());
+            let mut load_stream_page = |page_idx: u32| -> Option<(FixupChunk, Vec<u8>)> {
+                let s_idx = page_idx.checked_sub(meta.num_root_pages)? as usize;
+                let st = *meta.page_states.get(page_idx as usize)?;
+                if let Some(blobs) = meta.in_memory_streaming_blobs.as_ref() {
+                    let raw = blobs.get(s_idx)?;
+                    return decode_streaming_page_blob(raw, st.fixup_size, st.page_size);
+                }
+                let file = disk_file.as_mut()?;
+                use std::io::{Read, Seek, SeekFrom};
+                file.seek(SeekFrom::Start(st.bulk_offset)).ok()?;
+                let mut raw = vec![0u8; st.bulk_size as usize];
+                file.read_exact(&mut raw).ok()?;
+                decode_streaming_page_blob(&raw, st.fixup_size, st.page_size)
+            };
+
+            while let Some((_p_idx, payload)) = bfs.pop_front() {
+                let hdr_sz = std::mem::size_of::<engine_assets::GpuGeomPageHeader>();
+                if payload.len() < hdr_sz {
+                    continue;
+                }
+                let hdr: engine_assets::GpuGeomPageHeader =
+                    bytemuck::pod_read_unaligned(&payload[..hdr_sz]);
+                let m_off = hdr.meshlets_off as usize;
+                let m_sz = std::mem::size_of::<engine_assets::GpuMeshlet>();
+                let Some(m_end) = m_off.checked_add(hdr.cluster_count as usize * m_sz) else {
+                    continue;
+                };
+                if m_end > payload.len() {
+                    continue;
+                }
+                for chunk in payload[m_off..m_end].chunks_exact(m_sz) {
+                    let m: engine_assets::GpuMeshlet = bytemuck::pod_read_unaligned(chunk);
+                    if (m.flags & engine_assets::MESHLET_FLAG_VOXEL_BRICKS) == 0 {
+                        continue;
+                    }
+                    if m.cluster_error.is_finite() {
+                        min_voxel_error = min_voxel_error.min(m.cluster_error);
+                    }
+                    let child_page = m.flags >> 16;
+                    if child_page == engine_assets::CHILD_PAGE_NONE
+                        || (child_page as usize) >= nr + ns
+                    {
+                        continue;
+                    }
+                    // Pin `child_page` and all of its streaming dependency ancestors so the
+                    // topological page cut installs cleanly on Frame 0!
+                    let mut stack = vec![child_page];
+                    while let Some(req) = stack.pop() {
+                        if req < meta.num_root_pages || visited_pages[req as usize] {
+                            continue;
+                        }
+                        visited_pages[req as usize] = true;
+                        let s_idx = (req - meta.num_root_pages) as usize;
+                        pinned_ray_pages[s_idx] = true;
+                        let st = meta.page_states[req as usize];
+                        let d_start = st.deps_start as usize;
+                        let d_end = d_start + st.deps_count as usize;
+                        if let Some(deps) = meta.page_dependencies.get(d_start..d_end) {
+                            for &dep in deps {
+                                if dep >= meta.num_root_pages && !visited_pages[dep as usize] {
+                                    stack.push(dep);
+                                }
+                            }
+                        }
+                        if let Some((fixup, child_payload)) = load_stream_page(req) {
+                            bfs.push_back((req, child_payload.clone()));
+                            decoded_streams.insert(req, (fixup, child_payload));
+                        }
+                    }
+                }
+            }
+            for (page_idx, (fixup, payload)) in decoded_streams {
+                preloaded_ray_pages.push(ReadyStreamingPage {
+                    receipt: None,
+                    runtime_asset_id,
+                    resource_page_idx: page_idx,
+                    fixup,
+                    payload,
+                });
+            }
+            if !min_voxel_error.is_finite() {
+                min_voxel_error = 0.0;
+            }
+        }
+
+        // On vendor-agnostic KHR GPUs without NV CLAS, unpack triangle geometry from `RootPage`s
+        // once so `KhrBlasPool` can build static BLASes even after `ReleaseAfterGpuUpload`.
+        let khr_root_triangles = if !engine_rhi::RayTracingBackend::supports_cluster_acceleration(
+            self.device.as_ref(),
+        ) && !meta.has_voxel_bricks
+        {
+            let mut unpacked = engine_assets::UnpackedPageTriangles::default();
+            for (_, payload) in &meta.root_pages {
+                engine_assets::append_page_triangles(payload, &mut unpacked);
+            }
+            (!unpacked.indices.is_empty()).then_some(unpacked)
+        } else {
+            None
+        };
+
         let mut roots = Vec::with_capacity(nr);
         if let Some(parsed) = shared_candidate {
             let (mut fixup, _raw_payload) = meta.root_pages.into_iter().next().unwrap();
@@ -623,12 +842,15 @@ impl GeometryStreamingSystem {
                 runtime_asset_id,
                 phys_slot: place.phys_slot,
                 shared_bin: Some(place.bin_id),
+                cluster_base: place.cluster_base,
+                cluster_count: place.cluster_count,
                 payload: RootUploadPayload::Slices(place.slices),
                 fixup,
             });
         } else {
-            for (fixup, mut payload) in meta.root_pages {
+            for (page_i, (fixup, mut payload)) in meta.root_pages.into_iter().enumerate() {
                 let slot = self.free_root_slots.pop().unwrap();
+                let cluster_count = meta.page_states[page_i].cluster_count;
                 roots.push(RootPage {
                     slot,
                     shared_bin: None,
@@ -638,6 +860,8 @@ impl GeometryStreamingSystem {
                     runtime_asset_id,
                     phys_slot: slot,
                     shared_bin: None,
+                    cluster_base: 0,
+                    cluster_count,
                     payload: RootUploadPayload::Full(payload),
                     fixup,
                 });
@@ -651,10 +875,20 @@ impl GeometryStreamingSystem {
             .sum();
         self.stats.total_streamable_bytes += streamable_bytes;
 
-        let has_voxel_bricks = meta.has_voxel_bricks || meta.voxel_cluster_count > 0;
-        if has_voxel_bricks {
-            self.voxel_asset_count += 1;
+        let mut stream_pending_io = vec![false; ns];
+        let mut stream_priority = vec![0u16; ns];
+        if reuse.is_none() {
+            for ready in preloaded_ray_pages {
+                let s_idx = (ready.resource_page_idx - meta.num_root_pages) as usize;
+                stream_pending_io[s_idx] = true;
+                stream_priority[s_idx] = u16::MAX;
+                self.ready_stream_pages.push(ready);
+            }
         }
+        let root_clusters: u32 = meta.page_states[..nr]
+            .iter()
+            .map(|s| s.cluster_count)
+            .sum();
         let asset_bda = asset_desc_buf.device_address;
         self.generation += 1;
         let asset = RegisteredDagAsset {
@@ -674,15 +908,20 @@ impl GeometryStreamingSystem {
             page_states: meta.page_states,
             page_dependencies: meta.page_dependencies,
             num_root_pages: meta.num_root_pages,
+            root_pages_uploaded: 0,
+            resident_clusters: root_clusters,
             num_streaming_pages: meta.num_streaming_pages,
             has_voxel_bricks,
+            min_voxel_error,
+            pinned_ray_pages,
+            khr_root_triangles,
             file_path: meta.file_path,
             in_memory_streaming_blobs: meta.in_memory_streaming_blobs,
             roots,
             stream_to_phys: vec![None; ns],
-            stream_pending_io: vec![false; ns],
+            stream_pending_io,
             stream_last_request_frame: vec![0u64; ns],
-            stream_priority: vec![0; ns],
+            stream_priority,
         };
         if let Some(reused) = self.free_asset_ids.pop() {
             self.assets[reused as usize] = Some(asset);
@@ -727,6 +966,10 @@ impl GeometryStreamingSystem {
                 .remove(slot, page.lod_level.into(), page.last_used_timeline);
             self.pending_parents.remove(&slot);
             self.free_stream_slots.push(slot);
+            self.pending_clas_events.push(PageClasEvent::Evicted {
+                is_root: false,
+                phys_slot: slot,
+            });
             self.stats.total_pages_retired += 1;
         }
         self.stats.total_streamable_bytes -= asset.page_states[asset.num_root_pages as usize..]
@@ -737,10 +980,18 @@ impl GeometryStreamingSystem {
             if let Some(bin_id) = r.shared_bin {
                 if let Some(reclaimed_slot) = self.shared_roots.release(bin_id) {
                     self.free_root_slots.push(reclaimed_slot);
+                    self.pending_clas_events.push(PageClasEvent::Evicted {
+                        is_root: true,
+                        phys_slot: reclaimed_slot,
+                    });
                     self.stats.root_pages_resident -= 1;
                 }
             } else {
                 self.free_root_slots.push(r.slot);
+                self.pending_clas_events.push(PageClasEvent::Evicted {
+                    is_root: true,
+                    phys_slot: r.slot,
+                });
                 self.stats.root_pages_resident -= 1;
             }
         }

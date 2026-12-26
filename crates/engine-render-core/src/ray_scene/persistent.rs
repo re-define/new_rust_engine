@@ -75,6 +75,7 @@ struct CompactPush {
     src_tlas_bda: u64,
     dst_tlas_bda: u64,
     bindings_bda: u64,
+    asset_blas_table_bda: u64,
     dyn_count: u32,
     static_base: u32,
     static_count: u32,
@@ -562,8 +563,9 @@ impl PersistentRayPool {
         self.emit_indices.clear();
         self.wind_check_indices.clear();
 
-        // 1. Mark all active static pages; fast-path steady-state residents with ZERO BLAS/material lookups!
-        for page in blocks.all_ray_source_arcs() {
+        // 1. Mark all active static & HLOD pages directly (HLOD proxies now run on unified
+        //    Cluster-LOD + MegaGeometry CLAS instead of exploding back to original rows!).
+        for page in blocks.pages.iter().chain(&blocks.fast_geo_pages) {
             if page.rows.is_empty() {
                 continue;
             }
@@ -827,6 +829,7 @@ impl PersistentRayPool {
         frame_slot: usize,
         pipelines: RayUpdatePipelines,
         static_topology_changed: bool,
+        asset_blas_table: Option<(u64, BufferHandle)>,
     ) -> Result<PreparedGpuTlas> {
         if self.gpu.is_none() {
             self.gpu = Some(RayGpuBuffers::new(d)?);
@@ -982,11 +985,12 @@ impl PersistentRayPool {
         }
 
         // 4. Deterministically compact `[0..dyn_count)` + `[RAY_DYN_RESERVED..static_high_water)`
-        //    into `compact_tlas_buf` (`GpuOnly`) and stamp the bindings header.
+        //    into `compact_tlas_buf` (`GpuOnly`), resolving indirect `.ndag` BLAS handles on GPU!
         let compact_pc = CompactPush {
             src_tlas_bda: gpu.tlas.device_address,
             dst_tlas_bda: gpu.compact_tlas.device_address,
             bindings_bda: gpu.bindings.device_address,
+            asset_blas_table_bda: asset_blas_table.map_or(0, |(bda, _)| bda),
             dyn_count,
             static_base: RAY_DYN_RESERVED as u32,
             static_count,
@@ -994,15 +998,19 @@ impl PersistentRayPool {
             motion_len,
             _pad0: 0,
         };
+        let mut compact_deps = vec![
+            (tlas_id, RdgBufferUsage::ComputeStorageRead),
+            (compact_id, RdgBufferUsage::ComputeStorageWrite),
+            (bindings_id, RdgBufferUsage::ComputeStorageWrite),
+        ];
+        if let Some((_, handle)) = asset_blas_table {
+            compact_deps.push((rdg.track_buffer(handle), RdgBufferUsage::ComputeStorageRead));
+        }
         rdg.add_system(
             "RaySceneCompactPass",
             RdgQueue::AsyncCompute,
             vec![],
-            vec![
-                (tlas_id, RdgBufferUsage::ComputeStorageRead),
-                (compact_id, RdgBufferUsage::ComputeStorageWrite),
-                (bindings_id, RdgBufferUsage::ComputeStorageWrite),
-            ],
+            compact_deps,
             GpuCommand::compute(
                 pipelines.compact,
                 &compact_pc,

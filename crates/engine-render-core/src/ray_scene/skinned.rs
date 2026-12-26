@@ -11,7 +11,6 @@ use engine_rhi::{BufferHandle, BufferUsage, PipelineHandle};
 use engine_rhi_vulkan::{GpuBuffer, VulkanDevice, mega::*};
 use glam::Mat4;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
 /// Validate the complete palette before emitting the first part. An
@@ -90,7 +89,6 @@ impl SkinnedBatch {
     pub(super) fn new(
         d: &Arc<VulkanDevice>,
         items: &[Pose<'_>],
-        dir: Option<&Path>,
         templates: &mut HashMap<AssetId, Arc<ClusterTemplate>>,
     ) -> Result<Self> {
         use engine_rhi_vulkan::MemoryLocation::*;
@@ -99,7 +97,7 @@ impl SkinnedBatch {
         let mut attributes = Vec::new();
         for (actor, pose) in items.iter().enumerate() {
             let mesh = pose.mesh;
-            let t = cached_template(templates, pose.id, mesh, dir)?;
+            let t = cached_template(templates, pose.id, mesh)?;
             t.append(mesh, &mut data);
             append_attributes(&t, mesh, &mut attributes);
             input.extend(t.vertices.iter().map(|&v| {

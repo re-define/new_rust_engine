@@ -94,6 +94,9 @@ impl GpuSceneCache {
         for (slot, key) in expired {
             let m = self.world.meshes.remove(&key).unwrap();
             if let Some(dag) = m.dag_asset_id {
+                if self.world.asset_dag_id.get(&key.0) == Some(&dag) {
+                    self.world.asset_dag_id.remove(&key.0);
+                }
                 self.world
                     .geom_streaming
                     .unregister_asset(dag, retire, &self.shared.deletions);

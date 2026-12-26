@@ -370,3 +370,80 @@ pub struct PagedDagMetadata {
     /// Fallback in-memory streaming blobs `[fixup || payload]` ONLY when `file_path` is `None` (tests).
     pub in_memory_streaming_blobs: Option<Vec<Vec<u8>>>,
 }
+
+/// Unpacked triangle buffers extracted directly from `.ndag` page payloads (used by vendor-agnostic
+/// KHR ray-tracing fallback so static meshes can release cold CPU geometry on all GPU vendors).
+#[derive(Clone, Debug, Default)]
+pub struct UnpackedPageTriangles {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+}
+
+/// Unpack every non-voxel triangle cluster in one raw 64 KiB `RootPage` or 128 KiB `StreamingPage`
+/// payload and append its vertices and triangles into `out`.
+pub fn append_page_triangles(payload: &[u8], out: &mut UnpackedPageTriangles) -> bool {
+    let hdr_sz = std::mem::size_of::<GpuGeomPageHeader>();
+    if payload.len() < hdr_sz {
+        return false;
+    }
+    let hdr: GpuGeomPageHeader = bytemuck::pod_read_unaligned(&payload[..hdr_sz]);
+    let cluster_count = hdr.cluster_count as usize;
+    let m_off = hdr.meshlets_off as usize;
+    let m_sz = std::mem::size_of::<crate::dag_bvh::GpuMeshlet>();
+    let Some(m_end) = m_off.checked_add(cluster_count * m_sz) else {
+        return false;
+    };
+    if m_end > payload.len() {
+        return false;
+    }
+    let v_off = hdr.vertices_off as usize;
+    let t_off = hdr.triangles_off as usize;
+    let v_sz = std::mem::size_of::<crate::types::GpuVertex>();
+    if v_off == 0 || t_off == 0 || v_off >= payload.len() || t_off >= payload.len() {
+        return false;
+    }
+    let mut added = false;
+    for chunk in payload[m_off..m_end].chunks_exact(m_sz) {
+        let m: crate::dag_bvh::GpuMeshlet = bytemuck::pod_read_unaligned(chunk);
+        if (m.flags & crate::dag_bvh::MESHLET_FLAG_VOXEL_BRICKS) != 0 {
+            continue;
+        }
+        let vc = m.vertex_count() as usize;
+        let tc = m.triangle_count() as usize;
+        if vc == 0 || tc == 0 {
+            continue;
+        }
+        let vs = v_off + m.vertex_offset() as usize * v_sz;
+        let ve = vs + vc * v_sz;
+        let ts = t_off + m.triangle_offset() as usize * 4;
+        let te = ts + tc * 4;
+        if ve > payload.len() || te > payload.len() {
+            continue;
+        }
+        let base_v = out.positions.len() as u32;
+        out.positions.reserve(vc);
+        out.normals.reserve(vc);
+        out.uvs.reserve(vc);
+        for vchunk in payload[vs..ve].chunks_exact(v_sz) {
+            let gv: crate::types::GpuVertex = bytemuck::pod_read_unaligned(vchunk);
+            out.positions.push(gv.pos);
+            out.normals
+                .push(crate::types::unpack_oct_normal_snorm16x2(gv.oct_normal));
+            out.uvs.push(gv.uv);
+        }
+        out.indices.reserve(tc * 3);
+        for tchunk in payload[ts..te].chunks_exact(4) {
+            let packed = u32::from_le_bytes(tchunk.try_into().unwrap());
+            let i0 = packed & 0xFF;
+            let i1 = (packed >> 8) & 0xFF;
+            let i2 = (packed >> 16) & 0xFF;
+            if (i0 as usize) < vc && (i1 as usize) < vc && (i2 as usize) < vc {
+                out.indices.extend_from_slice(&[base_v + i0, base_v + i1, base_v + i2]);
+            }
+        }
+        added = true;
+    }
+    added
+}

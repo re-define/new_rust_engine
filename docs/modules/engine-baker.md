@@ -1,18 +1,17 @@
 # `engine-baker` 模块技术文档
 
-> **架构层级**：Layer 4 — 纯 CPU 无头离线几何（`.ndag` / `ClusterTemplate`）与虚拟纹理（`.vtex`）烘焙工具层  
+> **架构层级**：Layer 4 — 纯 CPU 无头离线虚拟几何（`.ndag`）与虚拟纹理（`.vtex`）烘焙工具层  
 > **物理路径**：[`crates/engine-baker/`](../../crates/engine-baker/)
 
 ---
 
 ## 1. 模块定位与核心职责
 
-`engine-baker` 是完全剥离 Vulkan RHI、窗口系统、UI（`gpui`）与音视频编码器的**纯 CPU 离线资产烘焙库**。它消费任意 `AssetRegistry` 与 `WorkerPool`，在磁盘缓存目录中跨场景去重生成并校验运行时所需的全部派生二进制归档：
+`engine-baker` 是完全剥离 Vulkan RHI、窗口系统、UI（`gpui`）与音视频编码器的**纯 CPU 离线资产烘焙库**。它消费任意 `AssetRegistry` 与 `WorkerPool`，在磁盘缓存目录中跨场景去重生成并校验运行时所需的全部派生二进制归档（Phase 2 起静态网格与 HLOD 代理统一由 GPU 直接从 `.ndag` 物理页编译 Per-Page CLAS，不再离线烘焙或持久化独立 `RT01` `.rtpl` 模板）：
 
-1. **光追簇模板与骨骼刚体分片预烘焙（`ClusterTemplate`）**：为所有非空网格预编译 NVIDIA CLAS / MegaGeometry 簇拓扑模板及关节局部刚体分片。
-2. **内容寻址 `.ndag` v13 虚拟几何并行烘焙**：对符合 `DAG_ELIGIBLE` 的网格按 64 位内容哈希跨场景去重，在 `WorkerPool` 后台优先级并行烘焙统一三角 + $4\times 4\times 4$ SGGX 体素分页簇层级，并**强制验证磁盘持久化与 CRC32 完整性**（严禁静默退化为内存临时态）。
-3. **语义槽位去重 `.vtex` v5 稀疏虚拟纹理烘焙**：按材质纹理槽绑定的真实采样语义 `(AssetId, TextureUsage)`（BC7_sRGB / BC5 法线 / BC7 线性 / Alpha 截断族 / 1D 调色板）去重压缩并持久化物理瓦片金字塔。
-4. **确定性成本清单统计**：输出字典序稳定的网格烘焙成本指标与缓存目录磁盘占用统计。
+1. **内容寻址 `.ndag` v13 虚拟几何并行烘焙**：对符合 `DAG_ELIGIBLE` 的网格按 64 位内容哈希跨场景去重，在 `WorkerPool` 后台优先级并行烘焙统一三角 + $4\times 4\times 4$ SGGX 体素分页簇层级，并**强制验证磁盘持久化与 CRC32 完整性**（严禁静默退化为内存临时态）。
+2. **语义槽位去重 `.vtex` v5 稀疏虚拟纹理烘焙**：按材质纹理槽绑定的真实采样语义 `(AssetId, TextureUsage)`（BC7_sRGB / BC5 法线 / BC7 线性 / Alpha 截断族 / 1D 调色板）去重压缩并持久化物理瓦片金字塔。
+3. **确定性成本清单统计**：输出字典序稳定的网格烘焙成本指标与缓存目录磁盘占用统计。
 
 > **CI 边界红线**（[`module_boundaries.rs`](../../crates/engine-runtime/tests/module_boundaries.rs)）：`engine-baker` 严禁依赖 `engine-ui`、`gpui`、`mp4`、`openh264`、`engine-runtime`、`engine-render-core`、`engine-rhi-vulkan` 或 `ash`。
 
@@ -29,7 +28,7 @@
 
 ### 3.1 `BakeSceneReport`
 
-汇总单次注册表烘焙的精确计数：`unique_dags`、`baked_dags`（新烘焙）、`hit_dags`（磁盘命中）、`voxel_dags`（启用体素砖层级的资产数）、`root_pages`、`stream_pages`、`joint_parts`、`vtex_total`、`vtex_baked`、`vtex_hits` 以及 18 列审计记录 `csv_rows: Vec<String>`。
+汇总单次注册表烘焙的精确计数：`unique_dags`、`baked_dags`（新烘焙）、`hit_dags`（磁盘命中）、`voxel_dags`（启用体素砖层级的资产数）、`root_pages`、`stream_pages`、`vtex_total`、`vtex_baked`、`vtex_hits` 以及 18 列审计记录 `csv_rows: Vec<String>`。
 
 ### 3.2 公开接口契约
 

@@ -591,6 +591,8 @@ impl RenderSystemGraph {
                         struct RayCorePipelines {
                             skin: engine_rhi::PipelineHandle,
                             update: crate::ray_scene::RayUpdatePipelines,
+                            clas: crate::geometry_streaming::ClasPipelines,
+                            blas: crate::ray_scene::BlasPipelines,
                         }
                         let pipes = scene.shared.features.get_or_init::<RayCorePipelines>(|| {
                             use engine_rhi::RayTracingBackend;
@@ -605,6 +607,14 @@ impl RenderSystemGraph {
                                             "ray_scene_compact",
                                             crate::shaders::RAY_SCENE_COMPACT_COMP,
                                         ),
+                                        (
+                                            "clas_clear_pages",
+                                            crate::shaders::CLAS_CLEAR_PAGES_COMP,
+                                        ),
+                                        ("clas_prepare", crate::shaders::CLAS_PREPARE_COMP),
+                                        ("clas_plan_move", crate::shaders::CLAS_PLAN_MOVE_COMP),
+                                        ("blas_select", crate::shaders::BLAS_SELECT_COMP),
+                                        ("blas_plan_move", crate::shaders::BLAS_PLAN_MOVE_COMP),
                                     ],
                                 )?;
                                 Ok(RayCorePipelines {
@@ -613,6 +623,15 @@ impl RenderSystemGraph {
                                         patch: h[1],
                                         clear: h[2],
                                         compact: h[3],
+                                    },
+                                    clas: crate::geometry_streaming::ClasPipelines {
+                                        clear_pages: h[4],
+                                        prepare: h[5],
+                                        plan_move: h[6],
+                                    },
+                                    blas: crate::ray_scene::BlasPipelines {
+                                        select: h[7],
+                                        plan_move: h[8],
                                     },
                                 })
                             } else {
@@ -624,18 +643,35 @@ impl RenderSystemGraph {
                                         clear: null,
                                         compact: null,
                                     },
+                                    clas: crate::geometry_streaming::ClasPipelines {
+                                        clear_pages: null,
+                                        prepare: null,
+                                        plan_move: null,
+                                    },
+                                    blas: crate::ray_scene::BlasPipelines {
+                                        select: null,
+                                        plan_move: null,
+                                    },
                                 })
                             }
                         })?;
                         let scene_origin = scene.scene_origin();
+                        let cam_bda = scene.slots.frame_bufs[slot].camera_buf.device_address;
+                        let root_table_bda = cam_bda
+                            + std::mem::offset_of!(crate::snapshot::CameraPacket, root_addresses)
+                                as u64;
+                        let stream_table_bda = cam_bda
+                            + std::mem::offset_of!(crate::snapshot::CameraPacket, stream_addresses)
+                                as u64;
                         let surfaces = &scene.world.surfaces;
+                        let asset_dag_id = &scene.world.asset_dag_id;
+                        let geom_streaming = &mut scene.world.geom_streaming;
                         scene.world.rays.prepare(
                             &scene.shared.device,
                             &mut gpu,
                             snapshot,
                             assets,
                             crate::ray_scene::RayInput {
-                                dir: scene.shared.dag_cache_dir.as_deref(),
                                 scene_origin,
                                 surface_edits: surfaces.pool_edits,
                                 wind: config.options.ray_wind,
@@ -644,6 +680,14 @@ impl RenderSystemGraph {
                                     scene.slots.frame_bufs[slot].skins_gpu_buf.device_address,
                                 ),
                                 update_pipes: pipes.update,
+                                clas_pipes: pipes.clas,
+                                blas_pipes: pipes.blas,
+                                geom_streaming,
+                                asset_dag_id,
+                                root_table_bda,
+                                stream_table_bda,
+                                cur_tl: current,
+                                deletions: &scene.shared.deletions,
                                 materials: &|key| surfaces.slot(key),
                             },
                         )?;

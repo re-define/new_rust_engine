@@ -1,11 +1,11 @@
-//! Headless offline Unified SGGX Cluster DAG (`.ndag`), MegaGeometry joint-template,
-//! and compressed Sparse Virtual Texture (`.vtex`) baker with zero UI or video dependencies.
+//! Headless offline Unified SGGX Cluster DAG (`.ndag`) and compressed Sparse Virtual
+//! Texture (`.vtex`) baker with zero UI or video dependencies.
 
 use anyhow::{Context, Result};
 use engine_assets::{
     AssetRegistry, MaterialAsset, MeshAsset, TextureAsset, TextureUsage, bake_texture,
-    cluster_templates::ClusterTemplate, compute_paged_dag_hash, is_dag_eligible_mesh,
-    is_voxel_dag_mesh, load_or_bake_paged_dag_metadata, unpack_group_count_and_page,
+    compute_paged_dag_hash, is_dag_eligible_mesh, is_voxel_dag_mesh,
+    load_or_bake_paged_dag_metadata, unpack_group_count_and_page,
 };
 use engine_jobs::{JobPriority, WorkerPool};
 use std::collections::HashSet;
@@ -22,7 +22,6 @@ pub struct BakeSceneReport {
     pub voxel_dags: u32,
     pub root_pages: u64,
     pub stream_pages: u64,
-    pub joint_parts: usize,
     pub vtex_total: usize,
     pub vtex_baked: u32,
     pub vtex_hits: u32,
@@ -49,12 +48,6 @@ pub fn bake_assets_for_registry(
     let mut meshes = assets.iter::<MeshAsset>();
     meshes.sort_unstable_by(|(_, a), (_, b)| a.name.cmp(&b.name));
     for (_, mesh) in meshes {
-        if !mesh.indices.is_empty() {
-            ClusterTemplate::load(&mesh, Some(baked_dir))?;
-            if let Some(parts) = ClusterTemplate::rigid_parts(&mesh, Some(baked_dir))? {
-                report.joint_parts += parts.len();
-            }
-        }
         if !is_dag_eligible_mesh(&mesh) {
             continue;
         }

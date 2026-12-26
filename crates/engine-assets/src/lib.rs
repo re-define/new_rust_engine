@@ -44,9 +44,10 @@ pub use dag_paging::{
     MESHLET_FLAG_STREAMING_LEAF, NDAG_VERSION, PAGE_FLAG_HAS_SKIN, PAGE_FLAG_HAS_VOXELS,
     PAGE_FLAG_IS_ROOT, PHYS_PAGE_INVALID, PHYS_PAGE_ROOT_BIT, PageStreamingState, PagedClusterDag,
     PagedDagMetadata, ParentFixup, PartFixup, ROOT_PAGE_BYTES, STREAMING_PAGE_BYTES,
-    compute_paged_dag_hash, decode_streaming_page_blob, load_or_bake_paged_dag_metadata,
-    pack_dag_into_pages, pack_group_count_and_page, pack_meshlet_flags, pack_page_cluster,
-    paged_dag_cache_filename, unpack_group_count_and_page,
+    UnpackedPageTriangles, append_page_triangles, compute_paged_dag_hash,
+    decode_streaming_page_blob, load_or_bake_paged_dag_metadata, pack_dag_into_pages,
+    pack_group_count_and_page, pack_meshlet_flags, pack_page_cluster, paged_dag_cache_filename,
+    unpack_group_count_and_page,
 };
 pub use engine_core::splitmix64;
 pub use foliage::{

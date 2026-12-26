@@ -220,6 +220,8 @@ pub struct GpuWorldScene {
     resident_page_frame_mark: Vec<bool>,
     pub(crate) candidate_triangles: crate::streaming::TriangleCandidates,
     meshes: HashMap<(AssetId, bool, bool), GpuMeshBuffers>,
+    /// Fast `AssetId -> runtime_aid` index of registered `.ndag` meshes for `RayScene` MegaGeometry.
+    pub(crate) asset_dag_id: HashMap<AssetId, u32>,
     free_mesh_indices: Vec<u32>,
     asset_changes: pools::AssetChanges,
     pending_mesh_uploads: BTreeMap<u32, GpuMeshTableEntry>,
@@ -489,6 +491,7 @@ impl GpuSceneCache {
                 resident_page_frame_mark: Vec::new(),
                 candidate_triangles: Default::default(),
                 meshes: HashMap::new(),
+                asset_dag_id: HashMap::new(),
                 free_mesh_indices: Vec::new(),
                 asset_changes: pools::AssetChanges::default(),
                 pending_mesh_uploads: BTreeMap::new(),
@@ -792,6 +795,7 @@ impl GpuSceneCache {
                         .resize(mesh_idx as usize + 1, None);
                 }
                 self.world.mesh_dag_handles[mesh_idx as usize] = Some(runtime_aid);
+                self.world.asset_dag_id.insert(id, runtime_aid);
                 self.world.meshes.insert(
                     key,
                     GpuMeshBuffers {
@@ -1120,7 +1124,10 @@ impl GpuSceneCache {
             {
                 continue;
             }
-            if ray_tracing_active && !self.world.rays.has_static_blas(id) {
+            if ray_tracing_active
+                && !self.world.asset_dag_id.contains_key(&id)
+                && !self.world.rays.has_static_blas(id)
+            {
                 continue;
             }
             freed += assets.release_mesh_cpu_geometry(id);

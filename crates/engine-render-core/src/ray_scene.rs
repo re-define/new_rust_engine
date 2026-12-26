@@ -1,6 +1,7 @@
 //! Mesh-local cluster geometry is shared by all placements. A camera-relative
 //! TLAS is rebuilt into the retired frame slot; BLAS addresses remain stable.
 
+mod dag_blas;
 mod khr_blas;
 mod persistent;
 mod skinned;
@@ -10,11 +11,14 @@ mod surfaces;
 mod tests;
 mod wind;
 
+pub(crate) use dag_blas::BlasPipelines;
 pub use khr_blas::KhrBlasPool;
 pub(crate) use persistent::RayUpdatePipelines;
 
+use crate::geometry_streaming::{ClasPagePool, ClasPipelines, GeometryStreamingSystem};
 use crate::{GpuCommand, GpuSystemGraph, RdgBufferUsage, RenderSnapshot, snapshot::pack_unorm8x4};
 use anyhow::Result;
+use dag_blas::DagBlasPool;
 use engine_assets::{
     AssetRegistry, MaterialKey, MeshAsset, NaniteAssemblyAsset, cluster_templates::ClusterTemplate,
 };
@@ -25,7 +29,6 @@ use glam::Mat4;
 use skinned::{BindVertex, Pose, SkinPush, SkinnedBatch, instance_parts};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    path::Path,
     sync::Arc,
 };
 use surfaces::{Batch, Blas, Surface, append_attributes};
@@ -45,14 +48,18 @@ struct Slot {
 #[derive(Default)]
 pub struct RayScene {
     slots: [Slot; MAX_FRAMES_IN_FLIGHT],
+    /// Articulated rigid-part batches (removed in Phase 4).
     resident: Vec<(Vec<AssetId>, Batch)>,
     bottom: HashMap<AssetId, Blas>,
-    /// In-memory `ClusterTemplate` cache preventing repeated disk reads or re-partitioning
-    /// during dynamic wind/skin BLAS creation. Invalidated per-asset in `retire_meshes`.
+    /// Per-Page NV CLAS compacted pool synchronized 1:1 with `GeometryStreamingSystem`.
+    clas_pool: ClasPagePool,
+    /// GPU-driven `.ndag` Cluster-BLAS compacted pool (`row.batch == 0` zero-copy hits).
+    dag_blas: DagBlasPool,
+    /// In-memory `ClusterTemplate` cache for dynamic wind/skinned meshes (removed in Phase 4).
     templates: HashMap<AssetId, Arc<ClusterTemplate>>,
     /// Per-`AssetId` read-only wind templates + NV templates shared across poses and flight slots.
     shared_wind: HashMap<AssetId, Arc<wind::SharedWindAsset>>,
-    /// Vendor-agnostic standard KHR triangle BLAS cache used when NV CLAS is unavailable.
+    /// Standard KHR triangle BLAS cache (non-DAG meshes like water on NV, all meshes on KHR GPUs).
     khr_pool: khr_blas::KhrBlasPool,
     // Empty lists memoize meshes that require per-vertex skinning.
     articulated: HashMap<AssetId, Vec<(u32, Blas)>>,
@@ -94,12 +101,11 @@ pub(super) fn cached_template(
     cache: &mut HashMap<AssetId, Arc<ClusterTemplate>>,
     id: AssetId,
     mesh: &MeshAsset,
-    dir: Option<&Path>,
 ) -> Result<Arc<ClusterTemplate>> {
     if let Some(existing) = cache.get(&id) {
         return Ok(Arc::clone(existing));
     }
-    let loaded = Arc::new(ClusterTemplate::load(mesh, dir)?);
+    let loaded = Arc::new(ClusterTemplate::from_mesh(mesh)?);
     cache.insert(id, Arc::clone(&loaded));
     Ok(loaded)
 }
@@ -131,11 +137,18 @@ pub(crate) struct RayMaterial {
 
 pub(crate) struct RayInput<'a> {
     pub wind: crate::RayWind,
-    pub dir: Option<&'a Path>,
     pub scene_origin: glam::DVec3,
     pub surface_edits: u32,
     pub skin: (PipelineHandle, u64),
     pub update_pipes: RayUpdatePipelines,
+    pub clas_pipes: ClasPipelines,
+    pub blas_pipes: BlasPipelines,
+    pub geom_streaming: &'a mut GeometryStreamingSystem,
+    pub asset_dag_id: &'a HashMap<AssetId, u32>,
+    pub root_table_bda: u64,
+    pub stream_table_bda: u64,
+    pub cur_tl: u64,
+    pub deletions: &'a engine_rhi_vulkan::DeferredDeletionQueue,
     pub materials: &'a dyn Fn(MaterialKey) -> RayMaterial,
 }
 
@@ -242,11 +255,18 @@ impl RayScene {
             return self.prepare_standard_khr(d, rdg, snapshot, assets, input);
         }
         let RayInput {
-            dir,
             scene_origin,
             surface_edits,
             skin,
             update_pipes,
+            clas_pipes,
+            blas_pipes,
+            geom_streaming,
+            asset_dag_id,
+            root_table_bda,
+            stream_table_bda,
+            cur_tl,
+            deletions,
             materials,
             wind,
         } = input;
@@ -269,7 +289,22 @@ impl RayScene {
             .and_then(|prev| self.slots[prev].top.as_ref().and_then(|t| t.refit_source()));
         let slot = &mut self.slots[frame_slot];
         slot.resources = BuildResources::default();
-        let mut missing = BTreeSet::new();
+
+        // 1. Synchronize Per-Page NV CLAS compacted pool with newly installed/evicted `.ndag` pages!
+        let _clas_sync = self.clas_pool.sync_pages(
+            d,
+            rdg,
+            geom_streaming,
+            clas_pipes,
+            &mut slot.resources,
+            frame_slot,
+            cur_tl,
+            deletions,
+        )?;
+
+        let mut missing_khr: BTreeSet<AssetId> = BTreeSet::new();
+        let mut active_aids: Vec<u32> = Vec::new();
+        let mut active_aids_seen: HashSet<u32> = HashSet::new();
         let mut animated = Vec::new();
         // Fast path for already-classified articulated rigid-part actors (e.g., 1,200+ crowd NPCs):
         // skips redundant `AssetRegistry::get` RwLock lookups and hoists surface + prev_model
@@ -325,18 +360,27 @@ impl RayScene {
                     casts,
                 }
             };
-        let touch_mesh = |id: AssetId,
-                          touch_l1: &mut [(u64, AssetId)],
-                          touched: &mut HashMap<AssetId, u64>,
-                          bottom: &HashMap<AssetId, Blas>,
-                          missing: &mut BTreeSet<AssetId>| {
+        let mut touch_mesh = |id: AssetId,
+                              touch_l1: &mut [(u64, AssetId)],
+                              touched: &mut HashMap<AssetId, u64>,
+                              bottom: &mut HashMap<AssetId, Blas>,
+                              missing_khr: &mut BTreeSet<AssetId>| {
             let idx = (id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize & 4095;
             let entry = touch_l1[idx];
             if entry.0 != prep_epoch || entry.1 != id {
                 touch_l1[idx] = (prep_epoch, id);
                 touched.insert(id, self.epoch);
-                if !bottom.contains_key(&id) {
-                    missing.insert(id);
+                if let Some(&aid) = asset_dag_id.get(&id) {
+                    if active_aids_seen.insert(aid) {
+                        active_aids.push(aid);
+                    }
+                    let expected = Blas {
+                        address: DagBlasPool::encode_indirect_blas(aid),
+                        data: 0,
+                    };
+                    bottom.insert(id, expected);
+                } else if !bottom.contains_key(&id) {
+                    missing_khr.insert(id);
                 }
             }
         };
@@ -405,8 +449,8 @@ impl RayScene {
                             id,
                             &mut self.touch_l1,
                             &mut self.touched,
-                            &self.bottom,
-                            &mut missing,
+                            &mut self.bottom,
+                            &mut missing_khr,
                         );
                         let part_tint = pack_unorm8x4(std::array::from_fn(|i| tint[i] * p.tint[i]));
                         let surface = Surface {
@@ -488,8 +532,8 @@ impl RayScene {
                     id,
                     &mut self.touch_l1,
                     &mut self.touched,
-                    &self.bottom,
-                    &mut missing,
+                    &mut self.bottom,
+                    &mut missing_khr,
                 );
                 let surface = resolve_surface(
                     item.surface().material,
@@ -506,10 +550,13 @@ impl RayScene {
             }
         }
         for &(id, ..) in &wind_rows {
-            self.touched.insert(id, self.epoch);
-            if !self.bottom.contains_key(&id) {
-                missing.insert(id);
-            }
+            touch_mesh(
+                id,
+                &mut self.touch_l1,
+                &mut self.touched,
+                &mut self.bottom,
+                &mut missing_khr,
+            );
         }
         let mut classify = BTreeSet::new();
         for (item, _) in &animated {
@@ -519,9 +566,8 @@ impl RayScene {
                 classify.insert(id);
             }
         }
-        // A raster aggregate merges and sometimes simplifies triangles across
-        // placements. Its generated mesh is not a new optical surface. Reuse
-        // the original BLAS for indexed and clustered sources across all cuts.
+        // Static & HLOD pages directly feed MegaGeometry Cluster-BLAS (HLOD proxy pages now
+        // live in `.ndag` with `PROXY_HLOD | DAG_ELIGIBLE`, collapsing distant tiles into 1 BLAS!).
         let blocks = &snapshot.scene.static_frame;
         let wind_bases = blocks.valid_wind(uploaded).filter(|_| use_wind);
         let wind_base = wind_bases.map(|(base, _)| base);
@@ -551,42 +597,71 @@ impl RayScene {
             }
         }
         for page in blocks
-            .all_ray_sources()
-            .chain(blocks.prewarm.iter().flat_map(|p| blocks.sources(p)))
+            .pages
+            .iter()
+            .chain(&blocks.fast_geo_pages)
+            .chain(&blocks.prewarm)
         {
-            let id = page.mesh;
-            let idx = (id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize & 4095;
-            let entry = self.touch_l1[idx];
-            if entry.0 != prep_epoch || entry.1 != id {
-                self.touch_l1[idx] = (prep_epoch, id);
-                self.touched.insert(id, self.epoch);
-                if !self.bottom.contains_key(&id) {
-                    missing.insert(id);
-                }
+            touch_mesh(
+                page.mesh,
+                &mut self.touch_l1,
+                &mut self.touched,
+                &mut self.bottom,
+                &mut missing_khr,
+            );
+        }
+
+        // 2. Build compacted `.ndag` Cluster-BLASes on GPU for any dirty assets (0 dispatches when steady!).
+        let dag_blas_rebuilt = self.dag_blas.sync_assets(
+            d,
+            rdg,
+            geom_streaming,
+            &self.clas_pool,
+            &active_aids,
+            root_table_bda,
+            stream_table_bda,
+            blas_pipes,
+            &mut slot.resources,
+            frame_slot,
+            cur_tl,
+            deletions,
+        )?;
+
+        // 3. Build standard KHR BLASes ONLY for rare non-DAG static meshes (e.g. `WATER` quads).
+        let mut khr_builds = Vec::new();
+        for id in missing_khr {
+            let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
+                continue;
+            };
+            if let Some(blas) = self
+                .khr_pool
+                .ensure_static(d, id, &mesh, true, &mut khr_builds)?
+            {
+                self.bottom.insert(id, blas);
             }
         }
-        if !missing.is_empty() || !classify.is_empty() {
+        for build in khr_builds {
+            rdg.add_system(
+                "RaySceneBuildNonDagKhrBLAS",
+                RdgQueue::AsyncCompute,
+                vec![],
+                vec![],
+                GpuCommand::acceleration(build),
+                true,
+            );
+        }
+
+        // 4. Articulated rigid-part shells (temporary until Phase 4 moves skinned actors to `.ndag`).
+        if !classify.is_empty() {
             let mut input = GeometryInput::default();
             let mut attributes = Vec::new();
             let mut ids = Vec::new();
-            for id in missing {
-                let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
-                    continue;
-                };
-                if mesh.indices.is_empty() || mesh.positions.is_empty() {
-                    continue;
-                }
-                let template = cached_template(&mut self.templates, id, &mesh, dir)?;
-                template.append(&mesh, &mut input);
-                append_attributes(&template, &mesh, &mut attributes);
-                ids.push(id);
-            }
             let mut pending = Vec::new();
             for id in classify {
                 let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
                     continue;
                 };
-                let Some(parts) = ClusterTemplate::rigid_parts(&mesh, dir)? else {
+                let Some(parts) = ClusterTemplate::rigid_parts(&mesh)? else {
                     self.articulated.insert(id, Vec::new());
                     continue;
                 };
@@ -602,7 +677,6 @@ impl RayScene {
                 let (resident, builds) =
                     Batch::compile(d, &mut slot.resources, &input, &attributes, None)?;
                 let mut addresses = resident.addresses();
-                self.bottom.extend(ids.iter().copied().zip(&mut addresses));
                 for (id, bones) in pending {
                     self.articulated
                         .insert(id, bones.into_iter().zip(&mut addresses).collect());
@@ -627,13 +701,6 @@ impl RayScene {
                         true,
                     );
                 }
-                println!(
-                    "[MegaGeometry] {} meshes, {} BLAS, {} templates, {} triangles",
-                    ids.len(),
-                    input.mesh_counts.len(),
-                    input.clusters.len(),
-                    input.clusters.iter().map(|c| c.triangles).sum::<u32>()
-                );
                 self.resident.push((ids, resident));
             }
         }
@@ -642,7 +709,22 @@ impl RayScene {
                 device: d,
                 graph: rdg,
                 assets,
-                input: &input,
+                input: &RayInput {
+                    wind,
+                    scene_origin,
+                    surface_edits,
+                    skin,
+                    update_pipes,
+                    clas_pipes,
+                    blas_pipes,
+                    geom_streaming,
+                    asset_dag_id,
+                    root_table_bda,
+                    stream_table_bda,
+                    cur_tl,
+                    deletions,
+                    materials,
+                },
                 templates: &mut self.templates,
                 shared_assets: &mut self.shared_wind,
                 slot_resources: &mut slot.resources,
@@ -731,7 +813,7 @@ impl RayScene {
                 .collect::<Vec<_>>();
             let changed = slot.skin.as_ref().is_none_or(|b| !b.matches(&poses));
             if changed {
-                slot.skin = Some(SkinnedBatch::new(d, &poses, dir, &mut self.templates)?);
+                slot.skin = Some(SkinnedBatch::new(d, &poses, &mut self.templates)?);
             }
             let batch = slot.skin.as_mut().unwrap();
             batch.record(rdg, &poses, skin, changed, &mut self.reads)?;
@@ -777,12 +859,17 @@ impl RayScene {
         )?;
         self.wind_stats[2] += static_wind_hits;
         self.dyn_stats = self.persistent.dyn_stats();
+        let dag_table = self
+            .dag_blas
+            .table_handle()
+            .map(|h| (self.dag_blas.table_bda(), h));
         let prepared_gpu = self.persistent.flush_to_gpu(
             d,
             rdg,
             frame_slot,
             update_pipes,
-            static_topology_changed,
+            static_topology_changed || dag_blas_rebuilt,
+            dag_table,
         )?;
         self.bindings = prepared_gpu.bindings_bda;
         self.fixed_opaque = prepared_gpu.fixed_opaque;
@@ -792,6 +879,9 @@ impl RayScene {
             0
         };
         self.reads.push(prepared_gpu.bindings_handle);
+        self.reads.extend(geom_streaming.root_bank_handles());
+        self.reads.extend(geom_streaming.stream_bank_handles_live());
+        self.reads.extend(self.khr_pool.handles());
         for (_, batch) in &self.resident {
             self.reads.extend(batch.handles());
         }
@@ -800,6 +890,9 @@ impl RayScene {
                 engine_rhi::ResourceSiteDesc::new("RayScene", "ClusterAddresses", "Graphics");
             slot.resources.declare(frame, site)?;
             slot.wind_scratch.declare(frame, site)?;
+            self.clas_pool.declare(frame, site)?;
+            self.dag_blas.declare(frame, site)?;
+            self.khr_pool.declare(frame, site)?;
             for (_, resident) in &self.resident {
                 resident.declare(frame, site)?;
             }
@@ -813,11 +906,15 @@ impl RayScene {
             refit,
         )?;
         let compact_id = rdg.track_buffer(prepared_gpu.compact_tlas_handle);
+        let mut tlas_deps = vec![(compact_id, RdgBufferUsage::AccelerationInput)];
+        for h in self.dag_blas.slab_handles() {
+            tlas_deps.push((rdg.track_buffer(h), RdgBufferUsage::AccelerationInput));
+        }
         rdg.add_system(
             "MegaGeometryBuildTLAS",
             RdgQueue::AsyncCompute,
             vec![],
-            vec![(compact_id, RdgBufferUsage::AccelerationInput)],
+            tlas_deps,
             GpuCommand::acceleration(build),
             true,
         );
