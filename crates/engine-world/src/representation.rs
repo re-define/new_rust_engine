@@ -58,17 +58,7 @@ pub struct RepresentationNode {
     pub children: Vec<u32>,
 }
 
-#[derive(Default, Clone, Copy, Debug)]
-pub struct RepresentationStats {
-    pub visited: u32,
-    pub visible_leaves: u32,
-    pub aggregates: u32,
-    pub originals: u32,
-    pub prewarm: u32,
-    pub switches: u32,
-    /// Number of HLOD transitions held on the previous cut awaiting GPU residency warmup.
-    pub warmup_held: u32,
-}
+pub use engine_assets::RepresentationStats;
 
 /// Per-page GPU prewarm demand using UE 5.10 screen-pixel & Virtual Texture sizing:
 /// - `screen_pixels = (screen_size_px * 2.0).min(2048.0)` (drives NDAG / geometry prefetch)

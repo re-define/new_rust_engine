@@ -12,6 +12,7 @@ pub mod paging;
 pub mod products;
 pub mod reconstruction;
 pub mod rvt;
+pub mod snapshot;
 pub mod vt;
 
 pub use engine_gpu_abi as layout;
@@ -51,6 +52,12 @@ pub use rvt::{
     GpuRvtStamp, GpuRvtVolume, GpuRvtVolumeTable, RVT_DIRTY_PAGES_KEPT_MAPPED_FRAMES,
     RuntimeVirtualTexture, RvtBakeJob, RvtConfig, RvtDirtyRect, RvtFramePacket, RvtMaterialType,
     RvtPageKey, RvtPreloadRequest, RvtStampKind, RvtStats, RvtVolumeDesc, RvtVolumeId, RvtWorld,
+};
+pub use snapshot::{
+    FAST_GEO_GEN_BIT, FrameColumn, GpuLightHistory, RenderBatch, RenderBatchRef, RenderBounds,
+    RenderColumns, RenderGeometry, RenderItem, RenderMotion, RenderPageStats, RenderScene,
+    RenderSkin, RenderSnapshot, RenderSurface, RenderTransform, RenderView, SkinSlices,
+    SnapshotBuffers,
 };
 pub use vt::{
     FADE_SHIFT, FADE_STEPS, GpuVtDescriptor, PRIOR_MIP_SHIFT, SvtRuntimeStats, TILE_GRACE,

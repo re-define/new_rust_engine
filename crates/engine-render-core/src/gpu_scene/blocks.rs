@@ -9,8 +9,7 @@ use super::*;
 #[cfg(test)]
 mod tests;
 use crate::StaticBlockStats;
-use engine_world::static_scene::{StaticPage, StaticRow};
-use engine_assets::FOLIAGE_BONE_COUNT;
+use engine_assets::{FAST_GEO_PAGE_BIT, FOLIAGE_BONE_COUNT, StaticOverlap, StaticPage, StaticRow};
 use glam::DVec3;
 use std::ops::Range;
 
@@ -55,7 +54,7 @@ impl GpuSceneCache {
     // sided. Only the primary visibility pass needs a copy of departing pages.
     pub(super) fn stage_overlap<'a>(
         &mut self,
-        masks: &'a engine_world::static_scene::handoff::Overlap,
+        masks: &'a StaticOverlap,
         blocks: &mut Vec<Block<'a>>,
         indexed: &mut batches::IndexedBatches,
         assets: &AssetRegistry,
@@ -186,8 +185,8 @@ impl Blocks {
         mesh_edits: u64,
         surface_edits: u32,
     ) -> Option<(MeshDrawInfo, u32, bool, bool)> {
-        let slot = if (page.id & engine_world::static_scene::FAST_GEO_PAGE_BIT) != 0 {
-            let id = (page.id & !engine_world::static_scene::FAST_GEO_PAGE_BIT) as usize;
+        let slot = if (page.id & FAST_GEO_PAGE_BIT) != 0 {
+            let id = (page.id & !FAST_GEO_PAGE_BIT) as usize;
             self.fast_geo_lookup.get(id).copied().unwrap_or(ABSENT)
         } else {
             self.lookup.get(page.id as usize).copied().unwrap_or(ABSENT)
@@ -209,8 +208,8 @@ impl Blocks {
 
     #[inline]
     fn slot_mut(&mut self, page_id: u32) -> &mut u32 {
-        if (page_id & engine_world::static_scene::FAST_GEO_PAGE_BIT) != 0 {
-            let id = (page_id & !engine_world::static_scene::FAST_GEO_PAGE_BIT) as usize;
+        if (page_id & FAST_GEO_PAGE_BIT) != 0 {
+            let id = (page_id & !FAST_GEO_PAGE_BIT) as usize;
             if id >= self.fast_geo_lookup.len() {
                 self.fast_geo_lookup.resize(id + 1, ABSENT);
             }
@@ -226,8 +225,8 @@ impl Blocks {
 
     #[inline]
     fn set_slot(&mut self, page_id: u32, value: u32) {
-        if (page_id & engine_world::static_scene::FAST_GEO_PAGE_BIT) != 0 {
-            let id = (page_id & !engine_world::static_scene::FAST_GEO_PAGE_BIT) as usize;
+        if (page_id & FAST_GEO_PAGE_BIT) != 0 {
+            let id = (page_id & !FAST_GEO_PAGE_BIT) as usize;
             self.fast_geo_lookup[id] = value;
         } else {
             self.lookup[page_id as usize] = value;

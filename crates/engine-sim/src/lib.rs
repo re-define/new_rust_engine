@@ -6,6 +6,7 @@
 pub mod agent;
 pub mod camera;
 pub mod controls;
+pub mod extract;
 pub mod extractor;
 pub mod graph;
 pub mod higen;
@@ -28,7 +29,11 @@ pub use engine_jobs::{
     CoreAffinityPolicy, JobDep, JobHandle, JobPriority, PoolConfig, PoolStats, ScopedJobGraph,
     WorkerPool,
 };
-pub use engine_render_api::{CloudMode, ParticleMode, PcgMode, RenderConfig};
+pub use engine_render_api::{
+    CloudMode, FrameColumn, ParticleMode, PcgMode, RenderConfig, RenderPageStats, RenderScene,
+    RenderSnapshot, SkinSlices, SnapshotBuffers,
+};
+pub use extract::{ExtractionCache, RenderWorld, SnapshotInput};
 pub use extractor::{
     EnvironmentConfigExtractor, ExtractContext, RvtExtractor, VfxExtractor, WorldExtractor,
     default_world_extractors,

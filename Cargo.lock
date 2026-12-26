@@ -1442,7 +1442,6 @@ dependencies = [
  "engine-rhi-vulkan",
  "engine-shader-build",
  "engine-telemetry",
- "engine-world",
  "glam",
  "tempfile",
 ]

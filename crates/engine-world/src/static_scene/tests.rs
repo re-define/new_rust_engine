@@ -25,7 +25,7 @@ fn row(mesh: AssetId, x: f64) -> EntitySpawnDesc {
 }
 fn select(w: &mut World, x: f64) -> Result<StaticFrame> {
     w.stream_sync(StreamSources::camera(DVec3::X * x))?;
-    Ok(StaticFrame::snapshot(w, Some(2), Some(20)))
+    Ok(StaticScene::snapshot(w, Some(2), Some(20)))
 }
 
 #[test]

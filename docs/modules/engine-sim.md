@@ -18,7 +18,7 @@
 3. **无宿主耦合的 `WorldSystemGraph` 与 `BuiltinStep`**：
    - 定义 27 个强类型 `wsys::*` 系统标签、对应 `wprod::*` 产品令牌以及 17 个纯数据枚举 `BuiltinStep`；
    - 通过 `engine_world::WaveCost` 在线关键路径自适应门控并行派发至 `WorkerPool::scoped_dag`，由上游宿主（`engine-runtime`）在 `run_world` 中分发执行具体 GPU/物理桥接步骤。
-4. **开放式 `WorldExtractor` 渲染提取契约**：定义 `WorldExtractor`、`ExtractContext` 与默认注册集 `default_world_extractors()`（`EnvironmentConfigExtractor`、`VfxExtractor`、`RvtExtractor`），直接向 `engine_render_api::SnapshotExtensions` 写入子系统帧包，彻底消除 `EngineRuntime` 内的手动资源搬运样板代码。
+4. **完整纯 CPU 渲染快照投影器（`extract`）与开放式 `WorldExtractor` 契约**：`ExtractionCache`、`RenderWorld`、`SnapshotInput` 将 `World` 空间块、ECS 组件增量（`bindings`）、资产包围球池（`geometry`）、光源重要性裁剪与 VFX 动态点光源（`lights`）、`FastGeoDelta` 增量编译以及 `StaticScene` HLOD 过渡（`Handoffs`）在纯 CPU 端完整投影为不可变 `engine-render-api::RenderSnapshot`，彻底解除 `engine-render-core` 对 `engine-world` 的耦合；配套 `WorldExtractor` / `ExtractContext` / `default_world_extractors()` 向 `SnapshotExtensions` 发布子系统帧包。
 5. **全套纯 CPU 仿真组件与控制器**：承载 `NpcAgent` / `AgentRoster` / `AgentActivity` / `AgentSets` / `BodyBindings`（含 4 域迟滞激活圈与 250 桶错峰背景 AI）、`MoverUafCheckpoint`、`HiGenRuntime`（桥接 `engine-procgen::HiGenScheduler` $\to$ 零实体 `FastGeoPage`）、`PhysicalPose` / `BoneColliders`、`CameraController` 与 `SceneControls`。
 
 ---
@@ -32,6 +32,10 @@ crates/engine-sim/
     ├── agent.rs               # NpcAgent, AgentBehavior, AgentController, MoverUafCheckpoint, FrameTimings 等代理核心类型
     ├── camera.rs              # 自由飞行 / 预设漫游轨迹相机控制器 (CameraController)
     ├── controls.rs            # 无锁输入事件消费与场景控制状态 (PlayerInput, SceneControls)
+    ├── extract.rs             # ExtractionCache, RenderWorld, SnapshotInput 纯 CPU World -> RenderSnapshot 列式投影器与 FastGeoDelta 增量编译
+    │   ├── bindings.rs        # 代际 ECS 组件增量绑定表 (RenderWorld::prepare)
+    │   ├── geometry.rs        # 资产局部包围球引用计数池 (BoundsPool)
+    │   └── lights.rs          # 光源视锥/重要度预算裁剪、历史提案与 DynamicLightPacket 注入
     ├── extractor.rs           # WorldExtractor trait、ExtractContext 与默认 EnvironmentConfig / Vfx / Rvt 提取器
     ├── higen.rs               # HiGenRuntime 桥接 engine-procgen::HiGenScheduler -> 零实体 FastGeoPage
     ├── physical.rs            # 物理动画骨骼碰撞绑定与 JointDrive 目标 (BoneCollider, PhysicalPose)

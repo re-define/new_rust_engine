@@ -93,6 +93,22 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
                 );
             }
         }
+        if name == "engine-render-core" {
+            let closure = transitive_deps(name);
+            for forbidden in ["engine-world", "engine-vfx"] {
+                assert!(
+                    !closure.contains(forbidden),
+                    "`engine-render-core` transitively depends on `{forbidden}`!"
+                );
+            }
+        }
+        if name.starts_with("render-") {
+            let closure = transitive_deps(name);
+            assert!(
+                !closure.contains("engine-world"),
+                "render feature crate `{name}` transitively depends on `engine-world`!"
+            );
+        }
         if name == "engine-render-api" {
             let closure = transitive_deps(name);
             for forbidden in [
@@ -153,8 +169,8 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
             }
             if name == "engine-render-core" {
                 assert!(
-                    to != "engine-vfx",
-                    "engine-render-core must receive VFX payloads via SnapshotExtensions, not depend on engine-vfx"
+                    !matches!(to, "engine-world" | "engine-vfx"),
+                    "engine-render-core must remain decoupled from engine-world and engine-vfx (consume RenderSnapshot + SnapshotExtensions): {name} -> {to}"
                 );
             }
             if render && name != "render-ngx" {

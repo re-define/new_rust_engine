@@ -15,7 +15,6 @@ engine-rdg.workspace = true
 engine-render-api.workspace = true
 engine-rhi.workspace = true
 engine-rhi-vulkan.workspace = true
-engine-world.workspace = true
 glam.workspace = true
 
 [dev-dependencies]

@@ -20,14 +20,7 @@ fn extra_budget(selected: usize) -> usize {
     selected.div_ceil(8).clamp(4096, 16_384)
 }
 
-#[derive(Default, Clone)]
-pub struct Overlap {
-    /// False when blending into empty space at the streaming horizon.
-    pub paired: bool,
-    /// Page index in the target snapshot and its complementary coverage code.
-    pub incoming: Vec<(usize, u8)>,
-    pub outgoing: Vec<(Arc<StaticPage>, u8)>,
-}
+pub use engine_assets::StaticOverlap as Overlap;
 
 // Dense lookup by immutable local page number. Clear only the previously
 // selected set when rotating the two cuts, never the entire world directory.

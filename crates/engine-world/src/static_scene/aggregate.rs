@@ -8,19 +8,7 @@ use engine_assets::{
 };
 use std::collections::HashMap;
 
-/// UE 5.10 HLOD layer strategy recorded on each `StaticPage`.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub enum HlodLayerType {
-    /// Original or reduced per-instance drawing (hardware instancing / GPU-driven cluster culling).
-    #[default]
-    Instancing,
-    /// Multiple sibling static placements merged into one cell-local indexed HLOD mesh.
-    MergedMesh,
-    /// QEM-simplified distant proxy mesh (instanced or merged across coarse tiles).
-    SimplifiedMesh,
-}
+pub use engine_assets::HlodLayerType;
 
 const MAX_MERGED_TRIANGLES: usize = 1 << engine_gpu_abi::VIS_DIRECT_PRIM_BITS;
 const MAX_MERGED_ASSETS: usize = engine_gpu_abi::GPU_MAX_MESHES / 8;

@@ -6,65 +6,11 @@ use engine_assets::{
 use engine_world::{EntitySpawnDesc, StreamingConfig, World};
 use glam::Quat;
 
-#[test]
-fn material_culling_envelope_keeps_world_and_local_units_separate() {
-    let mut mat = MaterialAsset {
-        shading: ShadingModel::WATER,
-        max_world_offset: -0.09,
-        max_local_displacement: -0.35,
-        ..Default::default()
-    };
-    mat.water_wave_params[1] = 0.18;
-    let pack = |m| encode_material_gpu(m, 0, 0, 0, 0, 0, 0, 0, 0).displacement;
-    assert_eq!(pack(&mat), [0.18, 0.35, 0., 0.]);
-    assert_eq!(pack(&MaterialAsset::default()), [0.; 4]);
-}
-
 fn test_time(frame_id: u64) -> engine_core::time::FrameTime {
     engine_core::time::FrameTime {
         frame_id,
         history_epoch: 1,
         ..Default::default()
-    }
-}
-
-#[test]
-fn projection_sampling_respects_fixed_views_and_phase_boundaries() {
-    use crate::reconstruction::{Reconstruction, jitter};
-    let mut cam = test_camera();
-    let size = [cam.width, cam.height];
-    cam.jitter_ndc = [0.00003, -0.0001];
-    let original = cam.jitter_ndc;
-    let native = Reconstruction::native(size);
-    native.prepare_camera(&mut cam, 21);
-    assert_eq!(cam.jitter_ndc, original);
-    assert_eq!(native.jitter_phases(), 8);
-    assert_eq!(jitter(21, size, 0), [0.; 2]);
-    for phases in [8, 17, 32] {
-        assert_ne!(jitter(1, size, phases), jitter(2, size, phases));
-        assert_eq!(
-            jitter(1, size, phases),
-            jitter(1 + u64::from(phases), size, phases)
-        );
-    }
-}
-
-#[test]
-fn provider_jitter_matches_projected_vertex_in_input_pixels() {
-    let mut camera = test_camera();
-    [camera.width, camera.height] = [643, 362];
-    for i in 0..32 {
-        camera.jitter_ndc = crate::reconstruction::jitter(i, [camera.width, camera.height], 32);
-        let projected = glam::Vec2::from_array(camera.projected_jitter_pixels());
-        let p = glam::Vec3::new(0.8, -2., -5.);
-        let before = camera.proj_matrix_unjittered().project_point3(p);
-        let after = camera.proj_matrix_reverse_z().project_point3(p);
-        let actual = (after - before).truncate() * glam::Vec2::new(643., 362.) * 0.5;
-        assert!(
-            projected.abs_diff_eq(actual, 0.0001),
-            "{projected} vs {actual}"
-        );
-        assert!(projected.abs().max_element() <= 0.5);
     }
 }
 
@@ -1003,7 +949,7 @@ fn static_mesh_and_cluster_handles_share_their_page_through_physics_activation()
 
 #[test]
 fn local_lights_compete_by_influence_and_keep_stable_membership() -> anyhow::Result<()> {
-    use crate::layout::MAX_LIGHTS;
+    use engine_render_api::layout::MAX_LIGHTS;
     use engine_world::LightComponent;
     let mut world = World::new(Default::default(), 8)?;
     let mut add = |z, light| {
@@ -1021,7 +967,7 @@ fn local_lights_compete_by_influence_and_keep_stable_membership() -> anyhow::Res
     }
     let near = add(-2., point(90.))?;
     let rear = add(25., point(1e5))?;
-    let far = crate::layout::LIGHT_GRID_FAR_METRES as f64;
+    let far = engine_render_api::layout::LIGHT_GRID_FAR_METRES as f64;
     let beyond = add(-far - 13., point(1e12))?;
     let straddling = add(-far - 11., point(1e12))?;
     let tube = add(
@@ -1120,62 +1066,6 @@ fn local_lights_compete_by_influence_and_keep_stable_membership() -> anyhow::Res
             .all(|r| r.previous_index == u32::MAX && r.power_ratio == 0.)
     );
     Ok(())
-}
-
-#[test]
-fn directional_shadow_uses_the_selected_light_independent_of_sky_elevation() {
-    let mut cam = test_camera();
-    let toward = Vec3::new(-0.3, 0.4, 0.6).normalize();
-    let key = GpuLight {
-        dir_and_type: (-toward).extend(0.).to_array(),
-        shape_params: [0.5, 0., 0., 2.],
-        ..GpuLight::zeroed()
-    };
-    let mut prior = None;
-    for elevation in [-0.05, 0.0, 0.02, 0.06, 0.1] {
-        cam.sun_toward_sky = Vec3::new(1., elevation, 0.).normalize();
-        cam.moon_toward_sky = -cam.sun_toward_sky;
-        let shadow = ShadowView::new(&cam, Some(&key));
-        let vsm = shadow.clipmaps();
-        let matrix = Mat4::from_cols_array_2d(&vsm.world_to_sun);
-        assert!(matrix.transform_vector3(toward).abs_diff_eq(Vec3::Z, 1e-6));
-        assert!(shadow.direction_radius.truncate().abs_diff_eq(toward, 1e-6));
-        assert!((shadow.direction_radius.w - 0.5_f32.to_radians().tan()).abs() < 1e-6);
-        let projection = shadow.far_projection();
-        let offset = projection.transform_vector3(toward);
-        assert!(offset.x.abs() < 1e-6 && offset.y.abs() < 1e-6 && offset.z > 0.);
-        let current = (vsm.levels, projection);
-        if let Some(before) = prior {
-            assert_eq!(
-                before, current,
-                "sky motion moved a fixed directional light"
-            );
-        }
-        prior = Some(current);
-        let natural = ShadowView::new(&cam, None);
-        assert!(natural.direction_radius.y >= 0.);
-        assert_ne!(natural.clipmaps().levels[0][3], vsm.levels[0][3]);
-    }
-}
-
-#[test]
-fn far_shadow_stays_texel_snapped_after_large_world_translation() {
-    let mut cam = test_camera();
-    let texel = 1440. / f64::from(crate::layout::FAR_SHADOW_RES);
-    let mut reference = None;
-    for origin in [DVec3::ZERO, DVec3::new(1e8, -3e7, -1e8)] {
-        cam.world_pos = origin * texel;
-        cam.target = cam.world_pos + DVec3::new(0.17, 0., -10.);
-        let view = ShadowView::new(&cam, None);
-        let far = view.far_projection();
-        let centre = far.transform_point3((cam.target - cam.world_pos).as_vec3());
-        assert!(centre.x.abs() <= 1. / 2048. && centre.y.abs() <= 1. / 2048.);
-        assert!((0.0..1.0).contains(&centre.z));
-        if let Some(m) = reference {
-            assert!(far.abs_diff_eq(m, 1e-6));
-        }
-        reference = Some(far);
-    }
 }
 
 #[test]

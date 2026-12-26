@@ -26,7 +26,7 @@ use engine_rhi_vulkan::{
     StagingRingBuffer, VulkanDevice,
 };
 use engine_rhi_vulkan::{MemoryClass, MemoryLocation};
-use engine_world::{ClusterGeometryComponent, GeometryMode};
+use engine_assets::{ClusterGeometryComponent, GeometryMode};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -53,7 +53,7 @@ pub struct GpuMeshBuffers {
 struct MeshL1Entry {
     epoch: u64,
     id: AssetId,
-    policy: engine_world::ClusterGeometryComponent,
+    policy: ClusterGeometryComponent,
     info: MeshDrawInfo,
 }
 
@@ -62,7 +62,7 @@ impl Default for MeshL1Entry {
         Self {
             epoch: 0,
             id: AssetId::INVALID,
-            policy: engine_world::ClusterGeometryComponent::default(),
+            policy: ClusterGeometryComponent::default(),
             info: MeshDrawInfo {
                 mesh_idx: 0,
                 index_count: 0,

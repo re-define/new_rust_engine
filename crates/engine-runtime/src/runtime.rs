@@ -23,6 +23,7 @@ use crate::telemetry::{ChunkSummaryItem, EngineBridgeEnd};
 use anyhow::{Context, Result};
 use engine_assets::{
     AssetRegistry, FOLIAGE_BONE_COUNT, SkeletonAsset, evaluate_foliage_wind_palettes,
+    foliage_wind_variant,
 };
 use engine_core::system_graph::GraphSnapshot;
 use engine_core::time::{EngineClock, FrameInput, FrameTime, TimeMode};
@@ -34,13 +35,13 @@ use engine_physics::{
     RapierBackend,
 };
 use engine_render_core::reconstruction::{Reconstruction, ReconstructionMode};
-use engine_render_core::{
-    CameraSnapshot, RenderConfig,
-    snapshot::{ExtractionCache, SkinSlices, SnapshotInput, foliage_wind_variant},
-};
+use engine_render_core::{CameraSnapshot, RenderConfig};
 use engine_rhi_vulkan::{SwapchainConfig, VulkanDevice, VulkanSwapchain};
 pub use engine_sim::graph::{BuiltinStep, WorldSystemGraph, wprod, wsys};
-pub use engine_sim::{PhysicsFeedback, QueryStamp, SceneQueries};
+pub use engine_sim::{
+    ExtractionCache, PhysicsFeedback, QueryStamp, RenderWorld, SceneQueries, SkinSlices,
+    SnapshotInput,
+};
 use engine_uaf::{
     MotionBank, PhysicsAnimFeedback, PoseJob, SkeletonBankBinding, TraitStack, UafEvalContext,
     UafInstance, WarpTarget, evaluate_pose_jobs,

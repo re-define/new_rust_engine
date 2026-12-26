@@ -1,6 +1,6 @@
 //! A lamp change never invalidates static mesh columns in the same spatial block.
 use super::*;
-use crate::layout::{GLOBAL_LIGHT_WORDS, LIGHT_GRID_FAR_METRES, MAX_LIGHTS};
+use engine_render_api::layout::{GLOBAL_LIGHT_WORDS, LIGHT_GRID_FAR_METRES, MAX_LIGHTS};
 
 fn luminance(light: &GpuLight) -> f32 {
     let [r, g, b, power] = light.color_and_power;
@@ -25,7 +25,9 @@ impl ExtractionCache {
         secondary: &mut Vec<GpuLight>,
         history: &mut Vec<GpuLightHistory>,
     ) -> (Vec<GpuLight>, Vec<EntityId>, u32, [u32; 2]) {
-        use crate::layout::draw_flags::{WORLD_LIGHT_CELL, WORLD_LIGHT_XZ, WORLD_LIGHT_Y};
+        use engine_render_api::layout::draw_flags::{
+            WORLD_LIGHT_CELL, WORLD_LIGHT_XZ, WORLD_LIGHT_Y,
+        };
         let half = Vec3::new(
             WORLD_LIGHT_XZ as f32,
             WORLD_LIGHT_Y as f32,

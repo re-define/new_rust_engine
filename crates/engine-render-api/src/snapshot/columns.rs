@@ -1,8 +1,9 @@
 //! Dense, read-only render archetype. Column slices are the iteration API for
 //! material, visibility, skin and ray systems. A joined item is two machine words.
-use super::*;
-use engine_assets::MaterialKey;
-use engine_world::ClusterGeometryComponent;
+use super::reuse_vec;
+use engine_assets::{ClusterGeometryComponent, MaterialKey, MeshAsset};
+use engine_core::{AssetHandle, AssetId, EntityId};
+use glam::{DVec3, Mat4, Vec3};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug)]
@@ -15,16 +16,19 @@ pub struct RenderGeometry {
     /// Zero is opaque. Other values use the GPU scene's shared coverage mask.
     pub coverage: u8,
 }
+
 #[derive(Clone, Copy, Debug)]
 pub struct RenderSurface {
     pub material: MaterialKey,
     pub tint: [f32; 4],
 }
+
 #[derive(Clone, Copy, Debug)]
 pub struct RenderTransform {
     pub position: DVec3,
     pub rotation_scale: Mat4,
 }
+
 impl RenderTransform {
     pub fn model_at(&self, origin: DVec3) -> Mat4 {
         let mut m = self.rotation_scale;
@@ -32,22 +36,26 @@ impl RenderTransform {
         m
     }
 }
+
 #[derive(Clone, Copy, Debug)]
 pub struct RenderMotion {
     pub previous: RenderTransform,
     pub valid: bool,
     pub dynamic: bool,
 }
+
 #[derive(Clone, Copy, Debug)]
 pub struct RenderBounds {
     pub center: DVec3,
     pub radius: f32,
 }
+
 impl RenderBounds {
     pub fn center_at(&self, origin: DVec3) -> Vec3 {
         (self.center - origin).as_vec3()
     }
 }
+
 #[derive(Clone, Copy, Debug)]
 pub struct RenderSkin {
     pub offset: u32,
@@ -56,7 +64,7 @@ pub struct RenderSkin {
 }
 
 #[derive(Clone, Default, Debug)]
-pub(crate) struct RenderColumns {
+pub struct RenderColumns {
     pub entities: Vec<EntityId>,
     pub geometry: Vec<RenderGeometry>,
     pub surfaces: Vec<RenderSurface>,
@@ -65,6 +73,7 @@ pub(crate) struct RenderColumns {
     pub skins: Vec<RenderSkin>,
     pub history: Vec<RenderMotion>,
 }
+
 #[derive(Clone, Copy)]
 pub struct RenderView<'a> {
     pub entities: &'a [EntityId],
@@ -76,9 +85,9 @@ pub struct RenderView<'a> {
     /// Static pages have no history allocation. Previous and current are equal.
     pub history: Option<&'a [RenderMotion]>,
 }
+
 impl RenderColumns {
-    pub(super) fn reuse(self, n: usize) -> Self {
-        use super::extract::reuse_vec;
+    pub fn reuse(self, n: usize) -> Self {
         Self {
             entities: reuse_vec(self.entities, n),
             geometry: reuse_vec(self.geometry, n),
@@ -89,13 +98,16 @@ impl RenderColumns {
             history: reuse_vec(self.history, n),
         }
     }
-    pub(crate) fn len(&self) -> usize {
+
+    pub fn len(&self) -> usize {
         self.entities.len()
     }
-    pub(crate) fn is_empty(&self) -> bool {
+
+    pub fn is_empty(&self) -> bool {
         self.entities.is_empty()
     }
-    pub(super) fn freeze_tail(&mut self, i: usize) -> Self {
+
+    pub fn freeze_tail(&mut self, i: usize) -> Self {
         self.history.truncate(i);
         Self {
             entities: self.entities.split_off(i),
@@ -107,7 +119,8 @@ impl RenderColumns {
             history: Vec::new(),
         }
     }
-    pub(super) fn view(&self, r: Range<usize>) -> RenderView<'_> {
+
+    pub fn view(&self, r: Range<usize>) -> RenderView<'_> {
         RenderView {
             entities: &self.entities[r.clone()],
             geometry: &self.geometry[r.clone()],
@@ -118,15 +131,18 @@ impl RenderColumns {
             history: (!self.history.is_empty()).then(|| &self.history[r]),
         }
     }
-    pub(crate) fn item(&self, index: usize) -> RenderItem<'_> {
+
+    pub fn item(&self, index: usize) -> RenderItem<'_> {
         RenderItem { page: self, index }
     }
 }
+
 #[derive(Clone, Copy)]
 pub struct RenderItem<'a> {
     page: &'a RenderColumns,
     index: usize,
 }
+
 impl<'a> RenderItem<'a> {
     pub fn entity(self) -> EntityId {
         self.page.entities[self.index]

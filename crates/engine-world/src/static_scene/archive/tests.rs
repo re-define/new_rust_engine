@@ -43,7 +43,7 @@ fn fixture(path: &Path) -> Result<()> {
 }
 fn view(w: &mut World, x: f64) -> Result<StaticFrame> {
     w.stream_sync(StreamSources::camera(DVec3::X * x))?;
-    Ok(StaticFrame::snapshot(w, None, None))
+    Ok(StaticScene::snapshot(w, None, None))
 }
 
 #[test]
@@ -77,7 +77,7 @@ fn cold_aggregate_falls_back_without_a_gap_and_cancels_on_retreat() -> Result<()
     loop {
         frame += 1;
         prepare(&mut w, &assets, frame, false)?;
-        let warmed = StaticFrame::snapshot(&w, None, None);
+        let warmed = StaticScene::snapshot(&w, None, None);
         if !warmed.prewarm.is_empty() {
             break;
         }

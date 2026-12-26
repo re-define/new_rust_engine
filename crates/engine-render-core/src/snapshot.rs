@@ -1,6 +1,12 @@
+//! GPU-side snapshot helpers (`CameraPacket`, `ShadowView`, `encode_material_gpu`)
+//! and compile-time Rust↔Slang C-ABI layout verification.
+//!
+//! Pure data contracts (`RenderSnapshot`, `RenderScene`, `RenderColumns`, `FrameColumn`,
+//! `SkinSlices`, `SnapshotBuffers`) live in `engine-render-api::snapshot`.
+
 use bytemuck::{Pod, Zeroable};
-use engine_assets::{AssetRegistry, FOLIAGE_BONE_COUNT, MaterialAsset, MeshAsset, ShadingModel};
-use engine_core::{AssetHandle, AssetId, EntityId, EntityTags};
+use engine_assets::{MaterialAsset, ShadingModel};
+pub use engine_assets::foliage_wind_variant;
 pub use engine_render_api::abi::{
     CAMERA_FLAG_RESET_HISTORY, CameraSnapshot, FAR_SHADOW_MIN_RADIUS_M, GpuAssemblyPart, GpuCamera,
     GpuDrawInstance, GpuFeedbackPacket, GpuInstancePatch, GpuLight, GpuMaterial, GpuMeshTableEntry,
@@ -10,9 +16,12 @@ pub use engine_render_api::abi::{
     mat4_to_rows3, pack_oct_normal_snorm16x2, pack_skin_vertex, pack_unorm8x4,
 };
 pub use engine_render_api::atmosphere::{AtmosphereFrame, GpuAtmosphereParams, GpuStylizedParams};
-use engine_world::{LightKind, World};
-use glam::{DVec3, Mat4, Vec3};
-use std::collections::HashMap;
+pub use engine_render_api::snapshot::{
+    FAST_GEO_GEN_BIT, FrameColumn, GpuLightHistory, RenderBatch, RenderBatchRef, RenderBounds,
+    RenderColumns, RenderGeometry, RenderItem, RenderMotion, RenderPageStats, RenderScene,
+    RenderSkin, RenderSnapshot, RenderSurface, RenderTransform, RenderView, SkinSlices,
+    SnapshotBuffers,
+};
 
 // Single-source-of-truth compile-time size_of! + offset_of! verification against
 // engine-shader-build/src/structs.rs (the exact same schema that emits engine_structs.slang).
@@ -26,140 +35,8 @@ pub(crate) struct CameraPacket {
     pub stream_addresses: [u64; crate::geometry_streaming::GEOM_STREAM_BANKS],
 }
 
-/// Previous projection in current primary-light order. Local indices are
-/// valid only against the immediately preceding visibility hash.
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-#[repr(C)]
-pub(crate) struct GpuLightHistory {
-    pub previous_index: u32,
-    pub power_ratio: f32,
-}
-impl GpuLightHistory {
-    const ABSENT: Self = Self {
-        previous_index: u32::MAX,
-        power_ratio: 0.,
-    };
-}
-const _: () = assert!(std::mem::size_of::<GpuLightHistory>() == 8);
-
-mod columns;
 mod shadow;
-pub(crate) use columns::RenderColumns;
-pub use columns::{
-    RenderBounds, RenderGeometry, RenderItem, RenderMotion, RenderSkin, RenderSurface,
-    RenderTransform, RenderView,
-};
 pub(crate) use shadow::ShadowView;
-
-/// Completely immutable, zero-entity-pointer RenderSnapshot handed from Game Thread -> Render Thread.
-#[derive(Clone)]
-pub struct RenderSnapshot {
-    pub time: engine_core::time::FrameTime,
-    pub camera: CameraSnapshot,
-    pub prev_view_proj: Mat4,
-    pub selected_entity: Option<EntityId>,
-    pub scene: RenderScene,
-    /// Extensible typed immutable frame packets populated by registered `WorldExtractor`s.
-    pub extensions: engine_render_api::SnapshotExtensions,
-}
-
-/// Render-facing data only. No ECS row addresses, archetype IDs or World references.
-#[derive(Clone)]
-pub struct RenderScene {
-    pub static_frame: engine_world::static_scene::StaticFrame,
-    transient: RenderColumns,
-    batches: Vec<RenderBatch>,
-    instance_count: usize,
-    pub lights: Vec<GpuLight>,
-    pub secondary_lights: Vec<GpuLight>,
-    pub light_entities: Vec<EntityId>,
-    /// Proposal data. Never use old visibility as the shading result.
-    pub(crate) light_history: Vec<GpuLightHistory>,
-    /// Resident candidates and number rejected by the finite GPU light budget.
-    pub light_load: [u32; 2],
-    pub primary_shadow_light_idx: u32,
-    pub skin_matrices: Vec<Mat4>,
-}
-#[derive(Clone, Debug)]
-enum RenderBatch {
-    Shared(std::sync::Arc<RenderColumns>),
-    Transient(std::ops::Range<usize>),
-}
-
-pub(crate) enum RenderBatchRef<'a> {
-    Shared(&'a std::sync::Arc<RenderColumns>),
-    Transient(&'a RenderColumns, std::ops::Range<usize>),
-}
-
-impl RenderScene {
-    /// All GPU input rows, including blocks without entity handles.
-    pub fn instance_count(&self) -> usize {
-        self.instance_count + self.static_frame.row_count
-    }
-    pub fn entity_instance_count(&self) -> usize {
-        self.instance_count
-    }
-    pub(crate) fn batch_refs(&self) -> impl Iterator<Item = RenderBatchRef<'_>> {
-        self.batches.iter().map(|b| match b {
-            RenderBatch::Shared(p) => RenderBatchRef::Shared(p),
-            RenderBatch::Transient(r) => RenderBatchRef::Transient(&self.transient, r.clone()),
-        })
-    }
-    pub fn instance_batches(&self) -> impl Iterator<Item = RenderView<'_>> {
-        self.batches.iter().map(|b| match b {
-            RenderBatch::Shared(p) => p.view(0..p.len()),
-            RenderBatch::Transient(r) => self.transient.view(r.clone()),
-        })
-    }
-    /// Entity-backed instances only. Static blocks are in static_frame.pages.
-    pub fn instances(&self) -> impl Iterator<Item = RenderItem<'_>> {
-        self.batches.iter().flat_map(|b| {
-            let (columns, range) = match b {
-                RenderBatch::Shared(page) => (page.as_ref(), 0..page.len()),
-                RenderBatch::Transient(r) => (&self.transient, r.clone()),
-            };
-            range.map(move |i| columns.item(i))
-        })
-    }
-}
-/// Deterministic spatial foliage wind-variant index shared by GPU skinning & CPU bone sockets.
-pub use engine_assets::foliage_wind_variant;
-
-/// CPU storage returned only after the render thread has finished reading
-/// the immutable snapshot. No GPU resource or simulation reference is retained.
-#[derive(Default)]
-pub struct SnapshotBuffers {
-    items: RenderColumns,
-    skin: Vec<Mat4>,
-    skin_frame: Option<u64>,
-    batches: Vec<RenderBatch>,
-    lights: Vec<GpuLight>,
-    secondary_lights: Vec<GpuLight>,
-    light_entities: Vec<EntityId>,
-    light_history: Vec<GpuLightHistory>,
-}
-
-impl RenderSnapshot {
-    pub fn into_buffers(mut self) -> SnapshotBuffers {
-        // Release page references now, even when the buffer pool stays idle.
-        self.scene.batches.clear();
-        SnapshotBuffers {
-            items: self.scene.transient,
-            skin: self.scene.skin_matrices,
-            skin_frame: Some(self.time.frame_id),
-            batches: self.scene.batches,
-            lights: self.scene.lights,
-            secondary_lights: self.scene.secondary_lights,
-            light_entities: self.scene.light_entities,
-            light_history: self.scene.light_history,
-        }
-    }
-}
-
-mod frame_column;
-pub use frame_column::{FrameColumn, SkinSlices};
-mod extract;
-pub use extract::{ExtractionCache, RenderPageStats, RenderWorld, SnapshotInput};
 
 // Coverage pairs have neither a graph nor a palette. Reuse their payloads.
 // Four UNORM6 values per word are exact integers in f32, never NaN payloads.
@@ -297,4 +174,135 @@ pub fn encode_material_gpu(
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use glam::{DVec3, Vec3};
+
+    fn test_camera() -> CameraSnapshot {
+        CameraSnapshot {
+            world_pos: DVec3::ZERO,
+            target: DVec3::new(0.0, 0.0, -10.0),
+            fov_y_rad: 1.0,
+            near: 0.1,
+            aspect: 16.0 / 9.0,
+            width: 1280,
+            height: 720,
+            hour_of_day: 12.0,
+            sun_toward_sky: Vec3::Y,
+            moon_toward_sky: Vec3::NEG_Y,
+            wind_strength: 0.5,
+            exposure_ev: 0.0,
+            jitter_ndc: [0.0, 0.0],
+        }
+    }
+
+    #[test]
+    fn material_culling_envelope_keeps_world_and_local_units_separate() {
+        let mut mat = MaterialAsset {
+            shading: ShadingModel::WATER,
+            max_world_offset: -0.09,
+            max_local_displacement: -0.35,
+            ..Default::default()
+        };
+        mat.water_wave_params[1] = 0.18;
+        let pack = |m| encode_material_gpu(m, 0, 0, 0, 0, 0, 0, 0, 0).displacement;
+        assert_eq!(pack(&mat), [0.18, 0.35, 0., 0.]);
+        assert_eq!(pack(&MaterialAsset::default()), [0.; 4]);
+    }
+
+    #[test]
+    fn projection_sampling_respects_fixed_views_and_phase_boundaries() {
+        use crate::reconstruction::{Reconstruction, jitter};
+        let mut cam = test_camera();
+        let size = [cam.width, cam.height];
+        cam.jitter_ndc = [0.00003, -0.0001];
+        let original = cam.jitter_ndc;
+        let native = Reconstruction::native(size);
+        native.prepare_camera(&mut cam, 21);
+        assert_eq!(cam.jitter_ndc, original);
+        assert_eq!(native.jitter_phases(), 8);
+        assert_eq!(jitter(21, size, 0), [0.; 2]);
+        for phases in [8, 17, 32] {
+            assert_ne!(jitter(1, size, phases), jitter(2, size, phases));
+            assert_eq!(
+                jitter(1, size, phases),
+                jitter(1 + u64::from(phases), size, phases)
+            );
+        }
+    }
+
+    #[test]
+    fn provider_jitter_matches_projected_vertex_in_input_pixels() {
+        let mut camera = test_camera();
+        [camera.width, camera.height] = [643, 362];
+        for i in 0..32 {
+            camera.jitter_ndc = crate::reconstruction::jitter(i, [camera.width, camera.height], 32);
+            let projected = glam::Vec2::from_array(camera.projected_jitter_pixels());
+            let p = glam::Vec3::new(0.8, -2., -5.);
+            let before = camera.proj_matrix_unjittered().project_point3(p);
+            let after = camera.proj_matrix_reverse_z().project_point3(p);
+            let actual = (after - before).truncate() * glam::Vec2::new(643., 362.) * 0.5;
+            assert!(
+                projected.abs_diff_eq(actual, 0.0001),
+                "{projected} vs {actual}"
+            );
+            assert!(projected.abs().max_element() <= 0.5);
+        }
+    }
+
+    #[test]
+    fn directional_shadow_uses_the_selected_light_independent_of_sky_elevation() {
+        let mut cam = test_camera();
+        let toward = Vec3::new(-0.3, 0.4, 0.6).normalize();
+        let key = GpuLight {
+            dir_and_type: (-toward).extend(0.).to_array(),
+            shape_params: [0.5, 0., 0., 2.],
+            ..GpuLight::zeroed()
+        };
+        let mut prior = None;
+        for elevation in [-0.05, 0.0, 0.02, 0.06, 0.1] {
+            cam.sun_toward_sky = Vec3::new(1., elevation, 0.).normalize();
+            cam.moon_toward_sky = -cam.sun_toward_sky;
+            let shadow = ShadowView::new(&cam, Some(&key));
+            let vsm = shadow.clipmaps();
+            let matrix = glam::Mat4::from_cols_array_2d(&vsm.world_to_sun);
+            assert!(matrix.transform_vector3(toward).abs_diff_eq(Vec3::Z, 1e-6));
+            assert!(shadow.direction_radius.truncate().abs_diff_eq(toward, 1e-6));
+            assert!((shadow.direction_radius.w - 0.5_f32.to_radians().tan()).abs() < 1e-6);
+            let projection = shadow.far_projection();
+            let offset = projection.transform_vector3(toward);
+            assert!(offset.x.abs() < 1e-6 && offset.y.abs() < 1e-6 && offset.z > 0.);
+            let current = (vsm.levels, projection);
+            if let Some(before) = prior {
+                assert_eq!(
+                    before, current,
+                    "sky motion moved a fixed directional light"
+                );
+            }
+            prior = Some(current);
+            let natural = ShadowView::new(&cam, None);
+            assert!(natural.direction_radius.y >= 0.);
+            assert_ne!(natural.clipmaps().levels[0][3], vsm.levels[0][3]);
+        }
+    }
+
+    #[test]
+    fn far_shadow_stays_texel_snapped_after_large_world_translation() {
+        let mut cam = test_camera();
+        let texel = 1440. / f64::from(crate::layout::FAR_SHADOW_RES);
+        let mut reference = None;
+        for origin in [DVec3::ZERO, DVec3::new(1e8, -3e7, -1e8)] {
+            cam.world_pos = origin * texel;
+            cam.target = cam.world_pos + DVec3::new(0.17, 0., -10.);
+            let view = ShadowView::new(&cam, None);
+            let far = view.far_projection();
+            let centre = far.transform_point3((cam.target - cam.world_pos).as_vec3());
+            assert!(centre.x.abs() <= 1. / 2048. && centre.y.abs() <= 1. / 2048.);
+            assert!((0.0..1.0).contains(&centre.z));
+            if let Some(m) = reference {
+                assert!(far.abs_diff_eq(m, 1e-6));
+            }
+            reference = Some(far);
+        }
+    }
+}

@@ -21,6 +21,7 @@ pub use material_graph::{MaterialGraph, OpticalLayers, SurfaceProgram};
 pub mod primitives;
 pub mod registry;
 pub mod sggx;
+pub mod static_page;
 pub mod types;
 
 pub use assembly::{AssemblyPartPlacement, NaniteAssemblyAsset, NaniteAssemblyPart};
@@ -56,6 +57,10 @@ pub use foliage::{
 pub use gltf_loader::{GltfSceneData, load_gltf_scene, load_gltf_scene_with_options};
 pub use registry::{Asset, AssetCursor, AssetDelta, AssetRegistry, TypedAssetDelta};
 pub use sggx::{Sggx, quantize_weights_u8};
+pub use static_page::{
+    ClusterGeometryComponent, FAST_GEO_PAGE_BIT, GeometryMode, HlodLayerType, RepresentationStats,
+    StaticFrame, StaticOverlap, StaticPage, StaticRow, mat4_to_rows3, max_scale,
+};
 pub use types::{
     ColliderShape, GpuSkinVertex, GpuVertex, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags,
     MeshCpuRetention,

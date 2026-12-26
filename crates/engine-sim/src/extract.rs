@@ -1,39 +1,33 @@
 //! Game thread projection of spatial blocks and ECS components.
-use super::*;
-pub(super) fn reuse_vec<T>(mut buffer: Vec<T>, needed: usize) -> Vec<T> {
-    buffer.clear();
-    // Release an outlier after a large population or residency drop.
-    if buffer.capacity() > needed.saturating_mul(4)
-        && buffer.capacity() * std::mem::size_of::<T>() > 4 * 1024 * 1024
-    {
-        return Vec::with_capacity(needed);
-    }
-    buffer.reserve(needed);
-    buffer
-}
-
-use engine_assets::MaterialKey;
-use engine_core::BlockId;
+use engine_assets::{
+    AssetRegistry, FOLIAGE_BONE_COUNT, MaterialKey, MeshAsset, foliage_wind_variant,
+};
+use engine_core::{AssetHandle, AssetId, BlockId, EntityId, EntityTags};
+use engine_render_api::abi::{
+    CameraSnapshot, FAR_SHADOW_MIN_RADIUS_M, GpuLight, pack_unorm8x4,
+};
+use engine_render_api::snapshot::{
+    FAST_GEO_GEN_BIT, FrameColumn, GpuLightHistory, RenderBatch, RenderBounds, RenderColumns,
+    RenderGeometry, RenderMotion, RenderPageStats, RenderScene, RenderSkin, RenderSnapshot,
+    RenderSurface, RenderTransform, SkinSlices, SnapshotBuffers, reuse_vec,
+};
 use engine_world::{
-    AssemblyComponent, ClusterGeometryComponent, DrawDistance, MaterialComponent,
+    AssemblyComponent, ClusterGeometryComponent, DrawDistance, LightKind, MaterialComponent,
     MaterialInstanceComponent, MeshComponent, ShadowComponent, SkeletonComponent, SkinComponent,
-    TextureOverrideComponent, TintComponent, VisibilityComponent,
+    TextureOverrideComponent, TintComponent, VisibilityComponent, World,
+};
+use glam::{DVec3, Mat4, Vec3};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
 };
 mod bindings;
 mod geometry;
 mod lights;
+#[cfg(test)]
+mod tests;
 use bindings::Binding;
 use geometry::{BoundsPool, Source};
-
-use std::{collections::HashSet, sync::Arc};
-
-#[derive(Default, Debug, Copy, Clone)]
-pub struct RenderPageStats {
-    pub created: usize,
-    pub updated: usize,
-    pub retired: usize,
-    pub shared: usize,
-}
 
 /// Persistent projection owned by the game thread. Published snapshots own
 /// their own strong references and never need to replay an earlier delta.
@@ -93,10 +87,10 @@ impl FastGeoSlotAllocator {
 
     fn alloc(&mut self, count: u32) -> ((u32, u32), u32) {
         self.next_gen = self.next_gen.wrapping_add(1);
-        if (self.next_gen & !super::frame_column::FAST_GEO_GEN_BIT) == 0 {
+        if (self.next_gen & !FAST_GEO_GEN_BIT) == 0 {
             self.next_gen = 1;
         }
-        let gen_id = self.next_gen | super::frame_column::FAST_GEO_GEN_BIT;
+        let gen_id = self.next_gen | FAST_GEO_GEN_BIT;
         if count == 0 {
             return ((0, 0), gen_id);
         }
@@ -720,7 +714,7 @@ impl ExtractionCache {
                                     wind_offset,
                                 );
                                 let r = row.bounds[3];
-                                far_shadow |= cast_shadow && r >= crate::FAR_SHADOW_MIN_RADIUS_M;
+                                far_shadow |= cast_shadow && r >= FAR_SHADOW_MIN_RADIUS_M;
                                 let c = row.center().as_dvec3();
                                 lo = lo.min(c - f64::from(r));
                                 hi = hi.max(c + f64::from(r));
@@ -1003,7 +997,7 @@ impl ExtractionCache {
             &mut secondary_lights,
             &mut light_history,
         );
-        let mut static_frame = engine_world::static_scene::StaticFrame::snapshot(
+        let mut static_frame = engine_world::static_scene::StaticScene::snapshot(
             world,
             foliage_skin_base,
             prev_foliage_skin_base,

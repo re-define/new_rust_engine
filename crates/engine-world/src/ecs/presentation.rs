@@ -72,55 +72,7 @@ impl DrawDistance {
 pub struct ShadowComponent {
     pub cast: bool,
 }
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    Hash,
-    PartialOrd,
-    Ord,
-    Default,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-pub enum GeometryMode {
-    #[default]
-    Auto,
-    Traditional,
-    ClusterLod,
-}
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
-pub struct ClusterGeometryComponent {
-    pub mode: GeometryMode,
-    pub allow_voxel_fallback: bool,
-}
-impl ClusterGeometryComponent {
-    pub fn from_tags(tags: EntityTags) -> Self {
-        let mode = if tags.contains(EntityTags::TRADITIONAL_MESH) {
-            GeometryMode::Traditional
-        } else if tags.contains(EntityTags::CLUSTER_LOD) {
-            GeometryMode::ClusterLod
-        } else {
-            GeometryMode::Auto
-        };
-        Self {
-            mode,
-            ..Default::default()
-        }
-    }
-}
-impl Default for ClusterGeometryComponent {
-    fn default() -> Self {
-        Self {
-            mode: GeometryMode::Auto,
-            allow_voxel_fallback: true,
-        }
-    }
-}
+pub use engine_assets::{ClusterGeometryComponent, GeometryMode};
 impl Table {
     fn init<T: Component>(&mut self, row: usize, v: T, tick: u64) {
         self.cols

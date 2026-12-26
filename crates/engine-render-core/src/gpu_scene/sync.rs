@@ -74,7 +74,7 @@ pub(super) fn draw_flags(cast: bool, far: bool, static_wind: bool) -> u32 {
 impl GpuSceneCache {
     pub(super) fn static_binding(
         &mut self,
-        page: &engine_world::static_scene::StaticPage,
+        page: &engine_assets::StaticPage,
         assets: &AssetRegistry,
     ) -> Result<Option<(MeshDrawInfo, u32)>> {
         let Some(mesh) = self.ensure_mesh_uploaded(page.mesh, page.policy, assets)? else {
@@ -107,12 +107,12 @@ impl GpuSceneCache {
     fn resolve_mesh_l1(
         &mut self,
         id: AssetId,
-        policy: engine_world::ClusterGeometryComponent,
+        policy: ClusterGeometryComponent,
         assets: &AssetRegistry,
     ) -> Result<Option<MeshDrawInfo>> {
         let epoch = self.world.sync_epoch;
         let h = id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ (u64::from(policy.mode != engine_world::GeometryMode::Traditional) << 54)
+            ^ (u64::from(policy.mode != GeometryMode::Traditional) << 54)
             ^ (u64::from(policy.allow_voxel_fallback) << 53);
         let idx = (h >> 53) as usize & 2047;
         let entry = self.world.mesh_l1[idx];
@@ -195,7 +195,7 @@ impl GpuSceneCache {
         let mut max_bvh_depth = 1u32;
         let mut tri_sum = 0u64;
         // 1-entry run-length cache skips repeated HashMap/asset lookups on contiguous runs.
-        let mut last_mesh_key: Option<(AssetId, engine_world::ClusterGeometryComponent)> = None;
+        let mut last_mesh_key: Option<(AssetId, ClusterGeometryComponent)> = None;
         let mut last_mesh_val = None;
         let mut last_mat_key: Option<MaterialKey> = None;
         let mut last_mat_idx: u32 = 0;

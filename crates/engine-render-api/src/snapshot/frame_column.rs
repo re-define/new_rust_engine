@@ -98,7 +98,6 @@ impl<T> FrameColumn<T> {
     }
 }
 
-#[cfg(test)]
 impl<T: Default, const N: usize> From<[(EntityId, T); N]> for FrameColumn<T> {
     fn from(values: [(EntityId, T); N]) -> Self {
         let mut column = Self::default();

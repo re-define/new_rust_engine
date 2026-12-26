@@ -13,7 +13,7 @@
 1. **GPU 共享 C-ABI 与相机投影（`abi.rs`）**：承载 `GpuCamera` (864 B)、`GpuDrawInstance` (96 B)、`GpuInstancePatch` (100 B)、`GpuMaterial` (240 B)、`GpuMeshTableEntry` (40 B)、`GpuPrevModel` (48 B)、`GpuLight` (64 B)、`GpuAssemblyPart` (64 B)、`GpuVisFrameDesc` (200 B)、`GpuVsmFrame` (176 B)、`GpuFeedbackPacket` (568 B) 以及 `CameraSnapshot`（Reverse-Z 无限远投影与 5 平面视锥提取），由 `engine-render-core` 编译期统一校验 Rust↔Slang 布局一致性。
 2. **视图选项与渲染特性协商（`config.rs`、`exposure.rs`、`atmosphere.rs`）**：集中定义 `RenderConfig`、`RenderOptions`、`GeometryTuning`、各类渲染模式枚举（`ShadowMode` / `SecondaryRays` / `DirectMode` / `IndirectMode` / `CloudMode` / `ParticleMode` / `PcgMode` 等）、ISO 12232 EV100 物理相机曝光模型 `CameraExposure`，以及 80 B `GpuAtmosphereParams` / 96 B `AtmosphereFrame` / 112 B `GpuStylizedParams`。
 3. **强类型逻辑产物、黑板槽位与开放需求协商（`products.rs`）**：单一真相源定义 80+ 零开销强类型 `prod::*` 产物令牌、元素类型绑定的 `BufferKey<T>`（`buf::*`）、将 `GraphProduct` 绑定至具体载荷类型的强类型黑板契约 `BlackboardSlot`（内置 `GtaoSlot`、`BloomSlot`、`TaaHistorySlot`、`ReflectionScratchSlot`），以及栈内联 16 槽零堆分配的开放式 `DemandSet` / `RenderDemand`（`demand::*`）。
-4. **可扩展快照扩展包与动态瞬态光源（`extractor.rs`）**：提供低成本 `Arc` 克隆的 `SnapshotExtensions`（`TypeId -> Arc<dyn Any + Send + Sync>`）以及与 `engine-vfx` 零耦合的 `DynamicPointLight` / `DynamicLightPacket`，承载 `WorldExtractor` 产出的不可变每帧子系统包（VFX 粒子与动态点光源、RVT 及自定义插件），彻底消除 `RenderScene` 硬编码字段克隆与 `engine-render-core -> engine-vfx` 依赖。
+4. **不可变列式快照数据模型与扩展包（`snapshot.rs`、`extractor.rs`）**：提供纯零 Vulkan、零 `engine-world` 的 `RenderSnapshot`、`RenderScene`、`RenderColumns`/`RenderView`/`RenderItem`、`SnapshotBuffers`、`GpuLightHistory` (8 B)、`FrameColumn<T>`/`SkinSlices` 与 `RenderPageStats`；配套提供低成本 `Arc` 克隆的 `SnapshotExtensions`（`TypeId -> Arc<dyn Any + Send + Sync>`）以及与 `engine-vfx` 零耦合的 `DynamicPointLight` / `DynamicLightPacket`，承载 `WorldExtractor` 产出的不可变每帧子系统包（VFX 粒子与动态点光源、RVT 及自定义插件），彻底消除 `RenderScene` 硬编码字段克隆与 `engine-render-core -> engine-world / engine-vfx` 依赖。
 4. **CPU 分页策略与虚拟纹理契约（`paging.rs`、`vt.rs`、`rvt.rs`）**：提供 `PageBudgets`、`PageLru`、`QualityScale`、`TableRanges`、`FEEDBACK_*`，SVT 64 B 描述符与 8 步时间淡入页表编码，以及完整的 UE6 风格 Runtime Virtual Texture CPU 状态机（`RvtWorld`、`RuntimeVirtualTexture`、`GpuRvtStamp` 64 B、`GpuRvtVolume` 96 B、`GpuRvtVolumeTable` 400 B）。
 5. **后端无关重建插件接口（`reconstruction.rs`）**：定义 `ReconstructionProvider`、`Reconstruction`、`ReconstructionFrame`、`RayGuides` 与 Halton `jitter`，允许第三方超分/光追重建插件（如 `render-ngx`）仅通过 `NativeDeviceHandle` 对接而零污染渲染内核。
 
@@ -34,6 +34,9 @@ crates/engine-render-api/src/
 ├── products.rs       # prod::*, buf::*, demand::*, BufferKey<T>, DemandSet, RenderDemand
 ├── reconstruction.rs # ReconstructionProvider, Reconstruction, RayGuides 与 Halton jitter
 ├── rvt.rs            # RvtWorld, RuntimeVirtualTexture, GpuRvtStamp/Volume/VolumeTable 与脏页旋转
+├── snapshot.rs       # RenderSnapshot, RenderScene, RenderBatch, SnapshotBuffers, GpuLightHistory, RenderPageStats
+│   ├── columns.rs    # RenderColumns 不可变列式几何/材质/变换/包围球/蒙皮/运动历史切片视图
+│   └── frame_column.rs # FrameColumn<T> / SkinSlices 代际分页稀疏表 (含 FAST_GEO_GEN_BIT 隔离命名空间)
 └── vt.rs             # GpuVtDescriptor, SvtRuntimeStats, SVT 键/页表编码与 8 步淡入状态机
 ```
 
