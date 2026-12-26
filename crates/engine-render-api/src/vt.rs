@@ -59,13 +59,13 @@ pub const fn pack_svt_page_entry(phys_tx: u32, phys_ty: u32, resident_mip: u32) 
 // Keep the physical binding in bits 0..20. The rest is transient, never
 // serialized. A refinement records the previous *virtual mip*, not a stale
 // atlas address. Slang follows that ancestor in the current page table.
-pub(super) const PRIOR_MIP_SHIFT: u32 = 21;
-pub(super) const FADE_SHIFT: u32 = 25;
-pub(super) const FADE_STEPS: u32 = 8;
-pub(super) const TILE_GRACE: u64 = 15;
+pub const PRIOR_MIP_SHIFT: u32 = 21;
+pub const FADE_SHIFT: u32 = 25;
+pub const FADE_STEPS: u32 = 8;
+pub const TILE_GRACE: u64 = 15;
 const _: () = assert!(FADE_STEPS <= TILE_GRACE as u32 && FADE_STEPS <= 16);
 
-pub(super) fn advance_refinement(previous: u32, current: u32) -> u32 {
+pub fn advance_refinement(previous: u32, current: u32) -> u32 {
     if previous & (1 << 20) == 0 {
         return current;
     }
@@ -90,7 +90,7 @@ pub(super) fn advance_refinement(previous: u32, current: u32) -> u32 {
     current | (from << PRIOR_MIP_SHIFT) | (left << FADE_SHIFT)
 }
 
-pub(super) fn next_bias(bias: f32, visible: usize, locked: usize, capacity: u32) -> f32 {
+pub fn next_bias(bias: f32, visible: usize, locked: usize, capacity: u32) -> f32 {
     if capacity == 0 || locked as f32 > 0.65 * capacity as f32 {
         return 0.0;
     }

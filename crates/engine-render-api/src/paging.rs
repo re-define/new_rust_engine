@@ -1,7 +1,7 @@
 //! Shared policies for CPU-managed page pools. Shadow depth pages stay GPU-managed.
 use std::collections::BTreeSet;
 mod ranges;
-pub(crate) use ranges::TableRanges;
+pub use ranges::TableRanges;
 
 pub const FEEDBACK_SLOTS: usize = 4096;
 pub const FEEDBACK_BYTES: usize = (FEEDBACK_SLOTS + 1) * 8;
@@ -10,7 +10,7 @@ const _: () = assert!(FEEDBACK_SLOTS.is_power_of_two());
 
 /// Decode a retired request table, preserving stable order for equal priorities.
 /// The first pair is reserved for diagnostics, not a page.
-pub(crate) fn read_feedback(bytes: &[u8], requests: &mut Vec<(u32, u32)>) -> u32 {
+pub fn read_feedback(bytes: &[u8], requests: &mut Vec<(u32, u32)>) -> u32 {
     requests.clear();
     let table: &[[u32; 2]] = bytemuck::cast_slice(&bytes[..FEEDBACK_BYTES]);
     requests.extend(
@@ -55,11 +55,15 @@ impl Default for PageBudgets {
 /// One ordered entry per evictable page, including the logical page or physical slot
 /// used by its owner. Older frames first, finer detail first within a frame.
 #[derive(Default)]
-pub(crate) struct PageLru(BTreeSet<(u64, u32, u32)>);
+pub struct PageLru(BTreeSet<(u64, u32, u32)>);
 
 impl PageLru {
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     pub fn touch(&mut self, key: u32, detail: u32, previous: Option<u64>, frame: u64) {
@@ -90,7 +94,7 @@ impl PageLru {
 /// A short overload window and a much longer recovery window avoid changing
 /// the cut on every frame near a budget boundary.
 #[derive(Default)]
-pub(crate) struct QualityScale {
+pub struct QualityScale {
     step: u8,
     high: u8,
     low: u8,

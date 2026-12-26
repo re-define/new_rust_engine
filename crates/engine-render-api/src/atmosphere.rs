@@ -76,11 +76,11 @@ impl Default for GpuAtmosphereParams {
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
-pub(crate) struct AtmosphereFrame {
-    pub(crate) params: GpuAtmosphereParams,
-    pub(crate) origin: [f32; 2],
-    pub(crate) slot: u32,
-    pub(crate) key: u32,
+pub struct AtmosphereFrame {
+    pub params: GpuAtmosphereParams,
+    pub origin: [f32; 2],
+    pub slot: u32,
+    pub key: u32,
 }
 
 impl RenderConfig {
@@ -94,7 +94,7 @@ impl RenderConfig {
             }
         }
     }
-    pub(crate) fn atmosphere_frame(
+    pub fn atmosphere_frame(
         &self,
         eye: DVec3,
         seconds: f64,
@@ -140,7 +140,7 @@ impl RenderConfig {
 
 impl AtmosphereFrame {
     /// Natural advection stays continuous. A settings edit invalidates lighting history.
-    pub(crate) fn revision(&self) -> u32 {
+    pub fn revision(&self) -> u32 {
         bytemuck::cast_slice::<_, u32>(std::slice::from_ref(&self.params))
             .iter()
             .fold(2166136261, |h, &x| (h ^ x).wrapping_mul(16777619))

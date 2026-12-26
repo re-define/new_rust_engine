@@ -1,0 +1,17 @@
+[package]
+name = "engine-render-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck = { workspace = true, features = ["min_const_generics"] }
+engine-assets.workspace = true
+engine-core.workspace = true
+engine-gpu-abi.workspace = true
+engine-rdg.workspace = true
+engine-rhi.workspace = true
+engine-telemetry.workspace = true
+glam.workspace = true
+serde.workspace = true

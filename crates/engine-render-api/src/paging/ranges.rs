@@ -1,7 +1,7 @@
 //! Bounded slices of GPU tables. Allocation happens on asset changes only.
 use std::collections::BTreeMap;
 
-pub(crate) struct TableRanges {
+pub struct TableRanges {
     free: BTreeMap<u32, u32>,
     used: u32,
 }

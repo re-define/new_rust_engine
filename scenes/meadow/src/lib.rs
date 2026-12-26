@@ -19,7 +19,7 @@ use engine_core::{AssetId, EntityId, EntityTags as T};
 use engine_mover::MoverComponent;
 use engine_physics::{BodyKind, PhysicsBodySpawn};
 use engine_procgen::{BiomeEvaluationOptions, BiomeLayerRule, HiGenConfig, HiGenTier};
-use engine_render_core::{
+use engine_render_api::{
     GpuAtmosphereParams, GpuStylizedParams, RvtConfig, RvtMaterialType, RvtVolumeDesc, RvtWorld,
 };
 use engine_runtime::{

@@ -7,12 +7,12 @@
 //! decoded bytes. `upload` publishes tiles and table changes in the same
 //! transfer batch. Refinement resolves the old mip through the live table.
 
-mod encoding;
 mod pool;
 mod reads;
-pub mod rvt;
+pub use engine_render_api::rvt;
 pub mod rvt_gpu;
 mod upload;
+pub use engine_render_api::vt as encoding;
 
 pub use encoding::{
     GpuVtDescriptor, SvtRuntimeStats, VT_FLAG_BC5, VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP,

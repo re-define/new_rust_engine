@@ -1412,6 +1412,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-render-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "engine-assets",
+ "engine-core",
+ "engine-gpu-abi",
+ "engine-rdg",
+ "engine-rhi",
+ "engine-telemetry",
+ "glam",
+ "serde",
+]
+
+[[package]]
 name = "engine-render-core"
 version = "0.1.0"
 dependencies = [
@@ -1422,6 +1438,7 @@ dependencies = [
  "engine-gpu-abi",
  "engine-jobs",
  "engine-rdg",
+ "engine-render-api",
  "engine-rhi",
  "engine-rhi-vulkan",
  "engine-shader-build",
@@ -4699,7 +4716,7 @@ dependencies = [
  "engine-mover",
  "engine-physics",
  "engine-procgen",
- "engine-render-core",
+ "engine-render-api",
  "engine-runtime",
  "engine-uaf",
  "engine-vfx",

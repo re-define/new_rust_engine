@@ -7,7 +7,7 @@
 //! - Shared `GpuRvtStamp` (64 B), `GpuRvtVolume` (96 B), and `GpuRvtVolumeTable` (400 B) ABI
 //!   matching `shaders/common.slang` and `shaders/virtual_texture.slang`.
 
-use super::pack_svt_page_entry;
+use crate::vt::pack_svt_page_entry;
 use crate::layout::rvt::{MAX_BAKES_PER_FRAME, MAX_STAMPS, MAX_VOLUMES};
 use crate::paging::PageLru;
 use bytemuck::{Pod, Zeroable};

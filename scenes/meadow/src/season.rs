@@ -5,7 +5,7 @@ use crate::{lerp3, terrain::terrain_height};
 use engine_assets::{AssetRegistry, GpuWorldSurfaceParams, MaterialAsset};
 use engine_core::{AssetId, EntityId};
 use engine_mover::MoverInputCmd;
-use engine_render_core::{
+use engine_render_api::{
     GpuAtmosphereParams, GpuRvtStamp, GpuStylizedParams, RvtVolumeId, RvtWorld,
 };
 use engine_runtime::runtime::{AgentBehavior, AgentMotion, AgentUpdate};

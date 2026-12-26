@@ -2,20 +2,20 @@
 //! resource-dependent GPU systems for the RHI.
 
 pub mod blackboard;
-mod config;
+pub use engine_render_api::config;
+pub use engine_render_api::exposure;
 mod context;
-mod exposure;
 mod history;
 pub use history::HistorySignal;
 mod signals;
 pub use exposure::CameraExposure;
 pub mod geometry_streaming;
-pub mod gpu_scene;
 pub use engine_gpu_abi as layout;
+pub mod gpu_scene;
 pub mod lighting_luts;
-pub mod paging;
+pub use engine_render_api::paging;
 pub mod pipeline_registry;
-pub mod products;
+pub use engine_render_api::products;
 pub mod ray_scene;
 pub use engine_rdg as rdg;
 pub mod reconstruction;

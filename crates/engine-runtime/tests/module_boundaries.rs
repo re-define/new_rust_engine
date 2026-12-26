@@ -43,11 +43,22 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
         let name = package.name.as_str();
         let render = name.starts_with("render-");
         let engine = name.starts_with("engine-");
-        if !render && !engine {
+        let scene = name.starts_with("scene-");
+        if !render && !engine && !scene {
             continue;
         }
         for dep in package.dependencies.iter().filter(|d| d.kind.is_none()) {
             let to = dep.name.as_str();
+            if scene {
+                assert!(
+                    !matches!(
+                        to,
+                        "engine-render-core" | "engine-rhi-vulkan" | "ash" | "engine-rdg"
+                    ) && !to.starts_with("render-"),
+                    "scenes must depend on engine-render-api (not renderer internals): {name} -> {to}"
+                );
+                continue;
+            }
             assert!(
                 !to.starts_with("scene-"),
                 "scene ownership reversed: {name} -> {to}"
@@ -78,6 +89,13 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
                 "engine-uaf" => assert!(
                     !matches!(to, "engine-mover" | "engine-physics"),
                     "use motion contracts: {name} -> {to}"
+                ),
+                "engine-render-api" => assert!(
+                    !matches!(
+                        to,
+                        "engine-rhi-vulkan" | "ash" | "engine-world" | "engine-render-core"
+                    ) && !to.starts_with("render-"),
+                    "engine-render-api must remain zero-Vulkan and world-agnostic: {name} -> {to}"
                 ),
                 "engine-rdg" => assert!(
                     !matches!(

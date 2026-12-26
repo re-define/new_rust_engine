@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 2 — 渲染硬件接口与图编译层（Render-Thread Framework, Persistent GPUScene, Hybrid RayScene, NDAG & SVT/RVT Runtime）
 - **Crate 路径**：`crates/engine-render-core`
-- **工作区依赖**：`engine-core`、`engine-gpu-abi`、`engine-jobs`、`engine-assets`、`engine-world`、`engine-vfx`、`engine-telemetry`、`engine-rhi`、`engine-rhi-vulkan`、`engine-rdg`（构建依赖 `engine-gpu-abi`、`engine-shader-build`）。
+- **工作区依赖**：`engine-core`、`engine-gpu-abi`、`engine-jobs`、`engine-assets`、`engine-world`、`engine-vfx`、`engine-telemetry`、`engine-rhi`、`engine-rhi-vulkan`、`engine-rdg`、`engine-render-api`（构建依赖 `engine-gpu-abi`、`engine-shader-build`）。
 
 ---
 

@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 5 — 场景包与宿主应用层（Stylized 3-Season Transition, Unified-Normal Foliage, RVT & Nanite Tessellation Showcase Scene Crate）
 - **Crate 路径**：`scenes/meadow`
-- **工作区依赖**：`engine-core`、`engine-assets`、`engine-procgen`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-vfx`、`engine-render-core`、`engine-runtime`。
+- **工作区依赖**：`engine-core`、`engine-assets`、`engine-procgen`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-vfx`、`engine-render-api`、`engine-runtime`（**零 `engine-render-core` 直接依赖**）。
 
 ---
 

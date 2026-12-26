@@ -12,6 +12,7 @@ engine-gpu-abi.workspace = true
 engine-telemetry.workspace = true
 engine-jobs.workspace = true
 engine-rdg.workspace = true
+engine-render-api.workspace = true
 engine-rhi.workspace = true
 engine-rhi-vulkan.workspace = true
 engine-vfx.workspace = true

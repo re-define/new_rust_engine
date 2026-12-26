@@ -56,7 +56,7 @@ pub enum LocalShadows {
     Off,
 }
 #[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct RayDemand {
+pub struct RayDemand {
     pub primary: bool,
     pub local: bool,
     pub surface: bool,
@@ -217,7 +217,7 @@ impl GeometryTuning {
     pub const MAX_TRIANGLE_PX: f32 = 64.;
     pub const MAX_BRICK_PX: f32 = 14.;
 
-    pub(crate) fn bits(self) -> u32 {
+    pub fn bits(self) -> u32 {
         use crate::layout::culling::*;
         (u32::from(self.instance_hierarchy) * HIERARCHY)
             | (u32::from(self.instance_hiz) * INSTANCE_HIZ)
@@ -280,7 +280,7 @@ impl RenderConfig {
     pub fn local_shadows_enabled(&self) -> bool {
         self.shadows_enabled() && self.options.local_shadows != LocalShadows::Off
     }
-    pub(crate) fn ray_demand(&self, supported: bool, requested: RayDemand) -> Result<RayDemand> {
+    pub fn ray_demand(&self, supported: bool, requested: RayDemand) -> Result<RayDemand> {
         anyhow::ensure!(
             self.options.indirect != IndirectMode::Irradiance
                 || (supported && self.options.rays != SecondaryRays::Screen),

@@ -16,6 +16,7 @@ members = [
     "crates/engine-rhi-vulkan",
     "crates/engine-shader-build",
     "crates/engine-rdg",
+    "crates/engine-render-api",
     "crates/engine-render-core",
     "crates/engine-baker",
     "crates/engine-harness",
@@ -88,6 +89,7 @@ engine-rhi = { path = "crates/engine-rhi" }
 engine-rhi-vulkan = { path = "crates/engine-rhi-vulkan" }
 engine-shader-build = { path = "crates/engine-shader-build" }
 engine-rdg = { path = "crates/engine-rdg" }
+engine-render-api = { path = "crates/engine-render-api" }
 engine-render-core = { path = "crates/engine-render-core" }
 engine-baker = { path = "crates/engine-baker" }
 engine-harness = { path = "crates/engine-harness" }
