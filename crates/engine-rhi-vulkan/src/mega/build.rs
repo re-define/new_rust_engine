@@ -1,6 +1,10 @@
 //! Acceleration structure build commands, cluster compilation, and resident cluster buffers.
 
-use super::abi::{Bottom, Commands, Instantiate, Limits, NV_BASE, Template, storage, upload};
+use super::abi::{
+    Bottom, ClusterBuildLimits, ClusterOp, ClusterOpMode, Commands, Instantiate, NV_BASE, Template,
+    storage, upload,
+};
+use super::ptlas::PtlasBuild;
 use super::tlas::{RayInstance, instance_geometry, top_info_with_mode};
 use crate::{GpuBuffer, VulkanDevice};
 use anyhow::{Context, Result, ensure};
@@ -10,12 +14,36 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub(super) struct NvBuild {
-    pub(super) limits: Limits,
+    pub(super) limits: ClusterBuildLimits,
     pub(super) src: u64,
     pub(super) stride: u64,
     pub(super) dst: u64,
     pub(super) scratch: u64,
 }
+
+/// Full GPU-indirect `VK_NV_cluster_acceleration_structure` build/move/size command supporting
+/// `IMPLICIT_DESTINATIONS`, `EXPLICIT_DESTINATIONS`, `COMPUTE_SIZES`, `MOVE_OBJECTS`,
+/// `BUILD_TRIANGLE_CLUSTER`, and GPU-driven `count_address`.
+#[derive(Clone)]
+pub struct NvIndirectBuild {
+    pub limits: ClusterBuildLimits,
+    pub implicit: u64,
+    pub implicit_bytes: u64,
+    pub scratch: u64,
+    pub scratch_bytes: u64,
+    pub dst_addresses: u64,
+    pub dst_addresses_stride: u64,
+    pub dst_addresses_bytes: u64,
+    pub dst_sizes: u64,
+    pub dst_sizes_stride: u64,
+    pub dst_sizes_bytes: u64,
+    pub src_infos: u64,
+    pub src_infos_stride: u64,
+    pub src_infos_bytes: u64,
+    pub count_address: u64,
+    pub resolution_flags: u32,
+}
+
 #[derive(Clone)]
 pub(super) struct TopBuild {
     pub(super) instances: u64,
@@ -37,12 +65,18 @@ impl engine_rhi::AccelerationKernel for AccelerationBuild {
 #[derive(Clone)]
 pub(super) enum Build {
     Clusters(NvBuild),
+    ClustersIndirect(NvIndirectBuild),
     KhrBlas(crate::ray_tracing::KhrBlasBuild),
     Scene(TopBuild),
+    Ptlas(PtlasBuild),
 }
 impl AccelerationBuild {
     pub(crate) fn khr_blas(build: crate::ray_tracing::KhrBlasBuild) -> Self {
         Self(Build::KhrBlas(build))
+    }
+
+    pub fn clusters_indirect(build: NvIndirectBuild) -> Self {
+        Self(Build::ClustersIndirect(build))
     }
 
     pub(crate) fn validate(
@@ -56,6 +90,33 @@ impl AccelerationBuild {
                 frame.device_address(b.src, b.stride * n, site, false)?;
                 frame.device_address(b.dst, 8 * n, site, true)?;
                 frame.device_address(b.scratch, 1, site, true)
+            }
+            Build::ClustersIndirect(b) => {
+                if b.implicit != 0 {
+                    frame.device_address(b.implicit, b.implicit_bytes.max(1), site, true)?;
+                }
+                if b.scratch != 0 {
+                    frame.device_address(b.scratch, b.scratch_bytes.max(1), site, true)?;
+                }
+                if b.dst_addresses != 0 {
+                    let written = b.limits.mode == ClusterOpMode::ImplicitDestinations;
+                    frame.device_address(
+                        b.dst_addresses,
+                        b.dst_addresses_bytes.max(1),
+                        site,
+                        written,
+                    )?;
+                }
+                if b.dst_sizes != 0 {
+                    frame.device_address(b.dst_sizes, b.dst_sizes_bytes.max(1), site, true)?;
+                }
+                if b.src_infos != 0 {
+                    frame.device_address(b.src_infos, b.src_infos_bytes.max(1), site, false)?;
+                }
+                if b.count_address != 0 {
+                    frame.device_address(b.count_address, 4, site, false)?;
+                }
+                Ok(())
             }
             Build::KhrBlas(b) => b.validate(frame, site),
             Build::Scene(b) => {
@@ -71,6 +132,7 @@ impl AccelerationBuild {
                 frame.acceleration(b.dst, site)?;
                 frame.device_address(b.scratch, 1, site, true)
             }
+            Build::Ptlas(b) => b.validate(frame, site),
         }
     }
     pub(crate) fn record(&self, d: &VulkanDevice, cmd: vk::CommandBuffer) {
@@ -78,6 +140,11 @@ impl AccelerationBuild {
             device_address: addr,
             stride,
             size: stride * u64::from(count),
+        };
+        let explicit_region = |addr, stride, size| vk::StridedDeviceAddressRegionKHR {
+            device_address: addr,
+            stride,
+            size,
         };
         match &self.0 {
             Build::Clusters(b) => {
@@ -94,6 +161,28 @@ impl AccelerationBuild {
                         sources: region(b.src, b.stride, b.limits.count),
                         count_address: 0,
                         resolution: 0,
+                    };
+                    unsafe { (ext.record)(cmd, &info) };
+                });
+            }
+            Build::ClustersIndirect(b) => {
+                let ext = d.mega.as_ref().expect("enabled cluster acceleration");
+                b.limits.with_input(|input| {
+                    let info = Commands {
+                        ty: NV_BASE + 6,
+                        next: std::ptr::null(),
+                        input,
+                        implicit: b.implicit,
+                        scratch: b.scratch,
+                        destinations: explicit_region(
+                            b.dst_addresses,
+                            b.dst_addresses_stride,
+                            b.dst_addresses_bytes,
+                        ),
+                        sizes: explicit_region(b.dst_sizes, b.dst_sizes_stride, b.dst_sizes_bytes),
+                        sources: explicit_region(b.src_infos, b.src_infos_stride, b.src_infos_bytes),
+                        count_address: b.count_address,
+                        resolution: b.resolution_flags,
                     };
                     unsafe { (ext.record)(cmd, &info) };
                 });
@@ -122,6 +211,7 @@ impl AccelerationBuild {
                         .cmd_build_acceleration_structures(cmd, &[info], &[&[range]])
                 };
             }
+            Build::Ptlas(b) => b.record(d, cmd),
         }
         // Every stage consumes the previous stage's addresses, including the TLAS query.
         let stage = vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR;
@@ -193,7 +283,7 @@ impl BuildResources {
         self.0.push((b, false));
         address
     }
-    pub(super) fn keep_writable(&mut self, b: GpuBuffer) -> u64 {
+    pub fn keep_writable(&mut self, b: GpuBuffer) -> u64 {
         let address = b.device_address;
         self.0.push((b, true));
         address
@@ -201,7 +291,7 @@ impl BuildResources {
     pub(super) fn command<T: Pod>(
         &mut self,
         d: &Arc<VulkanDevice>,
-        limits: Limits,
+        limits: ClusterBuildLimits,
         src: &[T],
         dst: u64,
         scratch: u64,
@@ -251,15 +341,14 @@ impl BuildResources {
                 && data.mesh_counts.iter().map(|&v| v as u64).sum::<u64>() == count as u64,
             "invalid cluster ranges"
         );
-        let mut templates = Limits {
-            op: 3,
+        let mut templates = ClusterBuildLimits::triangle_clusters(
+            ClusterOp::BuildTriangleClusterTemplate,
+            ClusterOpMode::ExplicitDestinations,
             count,
-            max_tri: 0,
-            max_vert: 0,
-            total_tri: 0,
-            total_vert: 0,
-            fast_build: false,
-        };
+            [0, 0],
+            [0, 0],
+            false,
+        );
         let max_v = ext.max_vertices.min(256);
         let max_t = ext.max_triangles.min(511);
         for r in &data.clusters {
@@ -295,16 +384,17 @@ impl BuildResources {
                 .checked_add(r.vertices)
                 .context("too many vertices")?;
         }
-        let instances = Limits { op: 4, ..templates };
-        let bottom = Limits {
-            op: 1,
-            count: data.mesh_counts.len() as u32,
-            max_tri: *data.mesh_counts.iter().max().unwrap(),
-            total_tri: count,
-            max_vert: 0,
-            total_vert: 0,
-            fast_build: false,
+        let instances = ClusterBuildLimits {
+            op: ClusterOp::InstantiateTriangleCluster,
+            ..templates
         };
+        let bottom = ClusterBuildLimits::bottom_level(
+            ClusterOpMode::ExplicitDestinations,
+            data.mesh_counts.len() as u32,
+            *data.mesh_counts.iter().max().unwrap(),
+            count,
+            false,
+        );
         let a = ext.alignment;
         let template_stride = templates
             .single()
@@ -337,7 +427,7 @@ impl BuildResources {
         let mut bottom_addresses = Vec::with_capacity(data.mesh_counts.len());
         for &size in &data.mesh_counts {
             bottom_addresses.push(offset);
-            let bytes = Limits {
+            let bytes = ClusterBuildLimits {
                 max_tri: size,
                 ..bottom
             }

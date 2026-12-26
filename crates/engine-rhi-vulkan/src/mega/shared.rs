@@ -1,6 +1,8 @@
 //! Asset-shared NV cluster templates, multi-pose CLAS+BLAS instantiations, and scratch pool.
 
-use super::abi::{Bottom, Instantiate, Limits, Template, storage, upload};
+use super::abi::{
+    Bottom, ClusterBuildLimits, ClusterOp, ClusterOpMode, Instantiate, Template, storage, upload,
+};
 use super::build::{AccelerationBuild, BuildResources, ClusterRange};
 use crate::{GpuBuffer, VulkanDevice};
 use anyhow::{Context, Result, ensure};
@@ -104,15 +106,14 @@ impl SharedClusterTemplate {
         ensure!(count > 0, "empty shared cluster template");
         let max_v = ext.max_vertices.min(256);
         let max_t = ext.max_triangles.min(511);
-        let mut limits = Limits {
-            op: 3,
+        let mut limits = ClusterBuildLimits::triangle_clusters(
+            ClusterOp::BuildTriangleClusterTemplate,
+            ClusterOpMode::ExplicitDestinations,
             count,
-            max_tri: 0,
-            max_vert: 0,
-            total_tri: 0,
-            total_vert: 0,
-            fast_build: true,
-        };
+            [0, 0],
+            [0, 0],
+            true,
+        );
         for r in ranges {
             ensure!(
                 (1..=max_v).contains(&r.vertices) && (1..=max_t).contains(&r.triangles),
@@ -138,22 +139,20 @@ impl SharedClusterTemplate {
         // op=3/op=4/op=1, and size each asset's CLAS slot to the uniform 128-tri/vert batch ceiling.
         let batch_max_tri = limits.max_tri.max(128).min(max_t);
         let batch_max_vert = limits.max_vert.max(128).min(max_v);
-        let inst_limits = Limits {
-            op: 4,
+        let inst_limits = ClusterBuildLimits {
+            op: ClusterOp::InstantiateTriangleCluster,
             max_tri: batch_max_tri,
             max_vert: batch_max_vert,
             fast_build: true,
             ..limits
         };
-        let blas_limits = Limits {
-            op: 1,
-            count: 1,
-            max_tri: count,
-            total_tri: count,
-            max_vert: 0,
-            total_vert: 0,
-            fast_build: true,
-        };
+        let blas_limits = ClusterBuildLimits::bottom_level(
+            ClusterOpMode::ExplicitDestinations,
+            1,
+            count,
+            count,
+            true,
+        );
         let template_stride = limits
             .single()
             .sizes(d)
@@ -369,24 +368,21 @@ impl SharedClusterInstances {
             }
         }
 
-        let inst_limits = Limits {
-            op: 4,
-            count: total_clusters,
-            max_tri,
-            max_vert,
-            total_tri,
-            total_vert,
-            fast_build: true,
-        };
-        let blas_limits = Limits {
-            op: 1,
-            count: total_poses,
-            max_tri: max_clusters_per_blas,
-            total_tri: total_clusters,
-            max_vert: 0,
-            total_vert: 0,
-            fast_build: true,
-        };
+        let inst_limits = ClusterBuildLimits::triangle_clusters(
+            ClusterOp::InstantiateTriangleCluster,
+            ClusterOpMode::ExplicitDestinations,
+            total_clusters,
+            [max_tri, max_vert],
+            [total_tri, total_vert],
+            true,
+        );
+        let blas_limits = ClusterBuildLimits::bottom_level(
+            ClusterOpMode::ExplicitDestinations,
+            total_poses,
+            max_clusters_per_blas,
+            total_clusters,
+            true,
+        );
         let scratch_bytes = inst_limits
             .sizes(d)
             .build_scratch_size

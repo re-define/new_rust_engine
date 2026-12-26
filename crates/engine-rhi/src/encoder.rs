@@ -117,12 +117,14 @@ pub struct RayTracingCapabilities {
     pub ray_query: bool,
     pub acceleration_structure: bool,
     pub cluster_acceleration: bool,
+    pub partitioned_acceleration: bool,
     pub ray_tracing_pipeline: bool,
     pub invocation_reorder: bool,
     pub opacity_micromap: bool,
     pub max_ray_recursion_depth: u32,
     pub max_cluster_triangles: u32,
     pub max_cluster_vertices: u32,
+    pub max_partition_count: u32,
 }
 
 impl RayTracingCapabilities {
@@ -169,6 +171,11 @@ pub trait RayTracingBackend {
     #[inline]
     fn supports_cluster_acceleration(&self) -> bool {
         self.ray_tracing_capabilities().cluster_acceleration
+    }
+
+    #[inline]
+    fn supports_partitioned_acceleration(&self) -> bool {
+        self.ray_tracing_capabilities().partitioned_acceleration
     }
 }
 

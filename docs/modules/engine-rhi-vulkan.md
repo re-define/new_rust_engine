@@ -15,7 +15,7 @@
 3. **全局唯一 `PipelineLayout`（单 Bindless Set 0 + 128 B Push Constants + 64-bit BDA）**：彻底废除逐材质/逐 Pass 的 `VkDescriptorSet` 分配与绑定。
 4. **无锁二维 `WorkerCommandPools` 与线性/非线性隔离 `TransientMemoryHeap`**：支持任务线程池并发录制次级光栅/计算命令缓冲，并严格遵循 Vulkan `bufferImageGranularity` 分离绑定瞬态 Buffer 与 `OPTIMAL` Image 物理别名堆。
 5. **Sync2 全局内存屏障折叠与双模式时间戳剖析（`GpuProfiler`）**：将同批内存屏障、Buffer 屏障与同布局图像屏障按位或折叠为单条 `VkMemoryBarrier2`，并提供 `Isolated` / `Overlap` 双模式三队列校准时间戳采集。
-6. **双阶光线追踪硬件层（`ray_tracing` + `mega`）**：同时支持标准 `VK_KHR_acceleration_structure` 与手写 C-ABI 的 NVIDIA `VK_NV_cluster_acceleration_structure`（rev 4）集群模板批量实例化及零 PCIe GPU 缓冲直驱 TLAS 构建。
+6. **双阶光线追踪硬件层（`ray_tracing` + `mega`）**：同时支持标准 `VK_KHR_acceleration_structure` 与手写 C-ABI 的 NVIDIA `VK_NV_cluster_acceleration_structure`（rev 4 全原语：`BUILD_TRIANGLE_CLUSTER`、`IMPLICIT_DESTINATIONS`、`COMPUTE_SIZES`、`MOVE_OBJECTS`、间接 `count_address`）及 `VK_NV_partitioned_acceleration_structure`（rev 1 空间分区 PTLAS）增量构建。
 
 ---
 
@@ -36,7 +36,7 @@ crates/engine-rhi-vulkan/src/
 ├── rhi_thread/                 # 独立提交线程、4-Timeline 同步状态机、双路径纹理上传、状态去重与 Present
 ├── validation/                 # ResourceValidation 代际资源存活账本、BDA 区间树、audit_pass 预折叠校验、别名与 BC 块边界逐帧审计
 ├── ray_tracing.rs              # VK_KHR_acceleration_structure RayBottomLevel 与 64B RayInstance
-├── mega/                       # VK_NV_cluster_acceleration_structure rev 4 ABI、CLAS 模板批量实例化与 RayTopLevel
+├── mega/                       # VK_NV_cluster_acceleration_structure rev 4 全原语 (abi/build/shared) + VK_NV_partitioned_acceleration_structure rev 1 (ptlas.rs) 与 RayTopLevel
 └── vulkan_interop.rs           # 供 render-ngx 原生 SDK 使用的窄原始句柄桥接层
 ```
 
@@ -71,11 +71,11 @@ crates/engine-rhi-vulkan/src/
 
 利用 Vulkan 1.3 `VK_KHR_synchronization2` 语义，同一 `BarrierPlan` 内的所有 `MemoryBarrierDesc`、所有 `BufferBarrierDesc`（因 Buffer 为 `CONCURRENT` 无队列族所有权转移）以及所有**不改变布局**的 `ImageBarrierDesc`（`old_layout == new_layout`）按位或聚合 `(src_stage, src_access, dst_stage, dst_access)` 后**折叠为至多 1 条全局 `VkMemoryBarrier2`**；仅在发生真实图像布局转换时才发射 `VkImageMemoryBarrier2`。
 
-### 3.5 NV CLAS 集群加速结构与零 PCIe TLAS（`mega/*`）
+### 3.5 NV CLAS 全原语集群加速结构与 PTLAS 分区顶层加速结构（`mega/*`）
 
-- 手写 `VK_NV_cluster_acceleration_structure` (rev 4, 基址 `1_000_569_000`) 间接构建描述符：`Template` (`op = 3`, **72 B**)、`Instantiate` (`op = 4`, **32 B**)、`Bottom` (`op = 1`, **16 B**)。
-- 每个几何资产仅编译 1 次只读 `SharedClusterTemplate`；全场景动态风场树木合并为 1 次批量模板实例化 + 1 次集群 BLAS 构建。
-- `RayTopLevel::prepare_from_gpu_buffer` 直接读取 GPU Compute 压紧产出的 `GpuOnly` 64 B `RayInstance` 缓冲并支持 `ALLOW_UPDATE` 跨帧 TLAS Refit，实现零 CPU 实例拼装与零 PCIe 回传。
+- 手写 `VK_NV_cluster_acceleration_structure` (rev 4, 基址 `1_000_569_000`) 完整间接构建描述符：`TriangleClusterInfo` (`op = 2`, **64 B**)、`Template` (`op = 3`, **72 B**)、`Instantiate` (`op = 4`, **32 B**)、`Bottom` (`op = 1`, **16 B**)、`MoveObjectsInfo` (`op = 0`, **8 B**)，通过 `NvIndirectBuild` 完整支持 `IMPLICIT_DESTINATIONS` / `EXPLICIT_DESTINATIONS` / `COMPUTE_SIZES`、紧缩搬移 `MOVE_OBJECTS`、自定义 32-bit `clusterID` 与 GPU 间接 `count_address`。
+- 手写 `VK_NV_partitioned_acceleration_structure` (rev 1, 基址 `1_000_570_000`) 设备探针与 `PtlasTopLevel`（`PtlasIndirectCommand` **24 B**、`PtlasWriteInstance` **104 B**、`PtlasUpdateInstance` **16 B**、`PtlasWritePartitionTranslation` **16 B**、`PTLAS_PARTITION_GLOBAL = u32::MAX`），支持空间分区增量原地更新（`src_as = dst_as`）且其 `address` 直接由 `RayQuery` 零改动消费。
+- 每个几何资产仅编译 1 次只读 `SharedClusterTemplate`；`RayTopLevel::prepare_from_gpu_buffer` 为非 PTLAS 硬件保留 GPU 压紧 `RayInstance` 直驱与 `ALLOW_UPDATE` 跨帧 TLAS Refit 回退。
 
 ---
 

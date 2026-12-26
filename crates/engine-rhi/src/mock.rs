@@ -389,12 +389,14 @@ impl MockRayTracingBackend {
                 ray_query: false,
                 acceleration_structure: false,
                 cluster_acceleration: false,
+                partitioned_acceleration: false,
                 ray_tracing_pipeline: false,
                 invocation_reorder: false,
                 opacity_micromap: false,
                 max_ray_recursion_depth: 0,
                 max_cluster_triangles: 0,
                 max_cluster_vertices: 0,
+                max_partition_count: 0,
             },
         }
     }
@@ -405,12 +407,14 @@ impl MockRayTracingBackend {
                 ray_query: true,
                 acceleration_structure: true,
                 cluster_acceleration: false,
+                partitioned_acceleration: false,
                 ray_tracing_pipeline: false,
                 invocation_reorder: false,
                 opacity_micromap: false,
                 max_ray_recursion_depth: 1,
                 max_cluster_triangles: 0,
                 max_cluster_vertices: 0,
+                max_partition_count: 0,
             },
         }
     }
@@ -421,12 +425,14 @@ impl MockRayTracingBackend {
                 ray_query: true,
                 acceleration_structure: true,
                 cluster_acceleration: true,
+                partitioned_acceleration: true,
                 ray_tracing_pipeline: false,
                 invocation_reorder: false,
                 opacity_micromap: false,
                 max_ray_recursion_depth: 1,
                 max_cluster_triangles: 128,
                 max_cluster_vertices: 256,
+                max_partition_count: 4096,
             },
         }
     }
@@ -437,12 +443,14 @@ impl MockRayTracingBackend {
                 ray_query: true,
                 acceleration_structure: true,
                 cluster_acceleration: true,
+                partitioned_acceleration: true,
                 ray_tracing_pipeline: true,
                 invocation_reorder: true,
                 opacity_micromap: true,
                 max_ray_recursion_depth: 8,
                 max_cluster_triangles: 128,
                 max_cluster_vertices: 256,
+                max_partition_count: 4096,
             },
         }
     }

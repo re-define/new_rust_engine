@@ -55,6 +55,8 @@ pub struct VulkanDevice {
     pub(crate) rt_khr: Option<crate::ray_tracing::KhrRayTracingDevice>,
     /// Optional NVIDIA cluster-acceleration extension layered on top of standard KHR ray tracing.
     pub(crate) mega: Option<crate::mega::MegaDevice>,
+    /// Optional NVIDIA partitioned top-level acceleration structure (`VK_NV_partitioned_acceleration_structure`).
+    pub(crate) ptlas: Option<crate::mega::PtlasDevice>,
     pub(crate) entry: ash::Entry,
     pub(crate) instance: ash::Instance,
     pub(crate) physical_device: vk::PhysicalDevice,
@@ -98,21 +100,37 @@ impl RayTracingBackend for VulkanDevice {
             Some(m) => (true, m.max_triangles, m.max_vertices),
             None => (false, 0, 0),
         };
+        let (partitioned_acceleration, max_partition_count) = match &self.ptlas {
+            Some(p) => (true, p.max_partition_count),
+            None => (false, 0),
+        };
         RayTracingCapabilities {
             ray_query: true,
             acceleration_structure: true,
             cluster_acceleration,
+            partitioned_acceleration,
             ray_tracing_pipeline: khr.ray_tracing_pipeline,
             invocation_reorder: khr.invocation_reorder,
             opacity_micromap: khr.opacity_micromap,
             max_ray_recursion_depth: khr.max_ray_recursion_depth,
             max_cluster_triangles,
             max_cluster_vertices,
+            max_partition_count,
         }
     }
 }
 
 impl VulkanDevice {
+    #[inline]
+    pub fn mega_device(&self) -> Option<&crate::mega::MegaDevice> {
+        self.mega.as_ref()
+    }
+
+    #[inline]
+    pub fn ptlas_device(&self) -> Option<&crate::mega::PtlasDevice> {
+        self.ptlas.as_ref()
+    }
+
     pub fn capabilities(&self) -> DeviceCapabilities {
         DeviceCapabilities {
             mesh_shader: self.supports_mesh_shader,
@@ -379,6 +397,14 @@ impl VulkanDevice {
                 &available_exts,
                 &mut device_exts,
             );
+        let mut ptlas_feat = crate::mega::PtlasFeatures::new();
+        let ptlas_enabled = rt_probe.khr_rt_enabled
+            && ptlas_feat.probe(
+                &instance,
+                physical_device,
+                &available_exts,
+                &mut device_exts,
+            );
         let mut ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
         let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
             .acceleration_structure(true);
@@ -436,6 +462,9 @@ impl VulkanDevice {
         }
         if mega_enabled {
             features2 = features2.push_next(&mut nv);
+        }
+        if ptlas_enabled {
+            features2 = features2.push_next(&mut ptlas_feat);
         }
         let extra_device;
         if let Some(req) = request {
@@ -501,11 +530,15 @@ impl VulkanDevice {
         let mega = mega_enabled
             .then(|| crate::mega::MegaDevice::load(&instance, physical_device, &device))
             .transpose()?;
+        let ptlas = ptlas_enabled
+            .then(|| crate::mega::PtlasDevice::load(&instance, physical_device, &device))
+            .transpose()?;
         Ok(Arc::new(Self {
             trace,
             validation,
             rt_khr,
             mega,
+            ptlas,
             entry,
             instance,
             physical_device,
