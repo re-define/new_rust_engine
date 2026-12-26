@@ -699,7 +699,10 @@ mod tests {
         assert!(slang.contains("struct GpuDrawInstance {"));
         assert!(slang.contains("struct GpuVisFrameDesc {"));
         assert!(slang.contains("struct GpuVsmFrame {"));
-        assert!(checks.contains("std::mem::offset_of!(crate::GpuCamera, atmosphere_bda) == 840"));
+        assert!(checks.contains("std::mem::size_of::<crate::GpuCamera>() == 864"));
+        assert!(checks.contains("std::mem::offset_of!(crate::GpuCamera, atmosphere_bda) == 824"));
+        assert!(checks.contains("std::mem::size_of::<crate::GpuAssemblyPart>() == 64"));
+        assert!(checks.contains("std::mem::size_of::<crate::GpuVsmFrame>() == 176"));
         assert!(checks.contains(
             "std::mem::offset_of!(crate::snapshot::AtmosphereFrame, params.aerial_and_airglow) == 0"
         ));

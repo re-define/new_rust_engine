@@ -1,6 +1,6 @@
 # NewRustEngine 技术文档中心（Documentation Index）
 
-本目录收录 **NewRustEngine**（全工作区 **31 个 Crate** + **179 个 Slang 着色器**）的完整源码级技术规范与架构审计文档。所有字节布局、接口契约与算法公式均直接依据当前线上代码编写。
+本目录收录 **NewRustEngine**（全工作区 **33 个 Crate** + **179 个 Slang 着色器**）的完整源码级技术规范与架构审计文档。所有字节布局、接口契约与算法公式均直接依据当前线上代码编写。
 
 - AI Agent 重构、全量接口迁移、死代码清理、每次改进后同步更新相关文档、远端推送与推送后清理本地无用编译缓存的强制工程规范请先阅读根目录：[**`../AGENTS.md`**](../AGENTS.md)
 
@@ -9,17 +9,17 @@
 ## 一、全局顶层设计、数据布局、契约与审计文档
 
 1. [**系统架构全景（`architecture.md`）**](architecture.md)
-   - 六层 31-Crate 无环依赖拓扑、5 线程 + 双隔离 `WorkerPool` + 后台 `IoPool` 流水线模型，以及从游戏主线程 ECS/UAF 到四阶段 RDG 编译与 Vulkan 1.3 4-Timeline 提交的单帧完整生命周期。
+   - 六层 33-Crate 无环依赖拓扑、5 线程 + 统一 Chase-Lev `WorkerPool` + 后台 `IoPool` 流水线模型，以及从纯 CPU `engine-sim` / ECS / UAF 到四阶段 RDG 编译与 Vulkan 1.3 4-Timeline 提交的单帧完整生命周期。
 2. [**核心数据结构、二进制归档与跨语言 GPU ABI（`data-structures-and-abi.md`）**](data-structures-and-abi.md)
-   - 代际句柄、64 KiB 缓存行对齐 `SpatialBlock` SoA、32 KiB `Archetype` 组件页、`FastGeo`、`.wcell` v3、`.ndag` v13、`.vtex` v5、`VisBuffer64`、16 B/px Slim GBuffer 以及由 `engine-shader-build` 单源生成的全部 **25 个跨 Rust $\leftrightarrow$ Slang `#[repr(C)]` GPU 结构体**精确字节表。
+   - 代际句柄、64 KiB 缓存行对齐 `SpatialBlock` SoA、32 KiB `Archetype` 组件页、`FastGeo` + `StaticScene`、`.wcell` v3、`.ndag` v13、`.vtex` v5、`VisBuffer64`、16 B/px Slim GBuffer 以及由 `engine-shader-build` 单源生成的全部 **25 个跨 Rust $\leftrightarrow$ Slang `#[repr(C)]` GPU 结构体**精确字节表。
 3. [**跨模块接口契约与 CI 架构边界规范（`contracts-and-interfaces.md`）**](contracts-and-interfaces.md)
-   - ECS 元数据/只读延迟 `HookQueue`/双向关系/多消费者 `MessageCursor`、物理-移动-UAF 零循环三层桥接契约、`RenderEncoder`/`RhiFramePacket`、去中心化 `RenderSystem` 三阶段托管协议、8 大开放扩展注册表与 `module_boundaries.rs` 强制执行的 10 条 CI 铁律。
+   - ECS 元数据/只读延迟 `HookQueue`/双向关系/多消费者 `MessageCursor`、物理-移动-UAF 零循环三层桥接契约、`RhiDevice`/`RenderEncoder`/`RhiFramePacket`、`BlackboardSlot` + `WorldExtractor`/`SnapshotExtensions`、纯 CPU `SceneHost` 协议、开放扩展注册表与 `module_boundaries.rs` 强制执行的传递零 GPU CI 边界铁律。
 4. [**全工作区深度重构与改进审计报告（`architecture-audit.md`）**](architecture-audit.md)
-   - 覆盖全部 31 个 Crate 与着色器库的 **架构 / 数据结构 / 接口契约** 逐行代码审计及 P0 $\to$ P3 + Batch 1A–4 分阶段闭环记录。
+   - 覆盖全部 33 个 Crate 与着色器库的 **架构 / 数据结构 / 接口契约** 逐行代码审计及 P0 $\to$ P3、Batch 1A–4 与 Phase A–F 全量闭环记录。
 
 ---
 
-## 二、全 31 个 Workspace Crate 逐模块详细技术手册
+## 二、全 33 个 Workspace Crate 逐模块详细技术手册
 
 ### Layer 0 — 基础原语、任务调度与构建底座（5 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
@@ -34,19 +34,20 @@
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
 | [`modules/engine-assets.md`](modules/engine-assets.md) | 类型隔离双层游标 `AssetRegistry`、16 寄存器 SSA 材质字节码、体积约束 5D QEM + 16 射线 SGGX 体素 `.ndag` v13、BC5/BC7 与覆盖率校准 `.vtex` v5 |
-| [`modules/engine-procgen.md`](modules/engine-procgen.md) | 黄金角纯 3D 植物与 12 骨骼风场蒙皮、多项式平滑 Voronoi 劈理岩体与 4D 环面无缝贴图、Poisson 生态散布与多尺度 `HiGenScheduler` |
-| [`modules/engine-world.md`](modules/engine-world.md) | 64 KiB `SpatialBlock` SoA + 32 KiB 隔离分页/稀疏并行 ECS、三态 World Partition、`.wcell` v3、`FastGeo`、5 帧预热 HLOD 与 250 桶仿真 LOD |
+| [`modules/engine-procgen.md`](modules/engine-procgen.md) | 零资产依赖纯数据 Poisson 生态散布（无边缘死区）与多尺度分块 `HiGenScheduler` |
+| [`modules/engine-world.md`](modules/engine-world.md) | 64 KiB `SpatialBlock` SoA + 32 KiB 隔离分页/稀疏并行 ECS、三态 World Partition、`.wcell` v3、统一 `StaticScene` + `FastGeo`、5 帧预热 HLOD 与 250 桶仿真 LOD |
 | [`modules/engine-physics.md`](modules/engine-physics.md) | 静态/动态双 `Qbvh` 无锁同步 `QueryWorld`（含多子步平台包络）、128m LWC 异步 `RapierBackend`、按需 CCD 与球铰角电机/父锚点硬投影 |
 | [`modules/engine-mover.md`](modules/engine-mover.md) | Mover 2.0 权威 `MoverSyncState`、可插拔转换与步内 `RemainingMs` 退还、`InstantMovementEffect`/`MovementModifier`/`SimBlackboard`、离地动量继承、`ChaosMover` 反作用冲量、4 次迭代跨阶扫掠与 2.0 s 模式推演轨迹 |
 | [`modules/engine-uaf.md`](modules/engine-uaf.md) | UE6 UAF 模块波次、抽象骨架、Welford 姿态搜索 + `ContinuingPoseBiasCurve`、多列 `ChooserTable`、栈式 `EvaluationVm`、有界 `BlendStack(N=4)`、命名 `InjectionSite`、`OffsetRootBone`/`Steering`/`StrafeWarping` 与 8 迭代全身 IK |
 | [`modules/engine-vfx.md`](modules/engine-vfx.md) | Niagara 风格模块化粒子资产、解耦 `VfxDataChannel`、三路发射累加器、零滞后双轨三次 Catmull-Rom 刀光丝带与相机相对 `VfxFramePacket` 编译 |
 
-### Layer 2 — 渲染硬件接口与图编译层（4 Crates）
+### Layer 2 — 渲染硬件接口与图编译层（5 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
-| [`modules/engine-rhi.md`](modules/engine-rhi.md) | 100% 零后端依赖的 64-bit 透明句柄、128B 栈内联 `PushConstants`、`RenderEncoder`/`ImmediateEncoder`、`RhiFramePacket` 因果校验与无头 `Mock` 桩 |
+| [`modules/engine-rhi.md`](modules/engine-rhi.md) | 100% 零后端依赖的 `RhiDevice`/`RhiBuffer`/`RhiImage`、64-bit 透明句柄、128B 栈内联 `PushConstants`、`RenderEncoder`/`ImmediateEncoder`、`RhiFramePacket` 因果校验与无头 `MockRhiDevice` |
 | [`modules/engine-rhi-vulkan.md`](modules/engine-rhi-vulkan.md) | Vulkan 1.3 Dynamic Rendering、3 队列 + 4 Timeline `RhiThread`、单全局 Bindless Set 0 + 64-bit BDA、Sync2 全局单屏障折叠、`ResourceValidation` 与 NV CLAS rev 4 |
 | [`modules/engine-rdg.md`](modules/engine-rdg.md) | 零 Vulkan 导入的四阶段多队列图编译器：子资源覆盖死 Pass 剔除、EDF 单调多波次 Fork/Join + 3D 向量时钟证明、双轨 1D 瞬态别名装箱与 `MergeRenderPasses` |
+| [`modules/engine-render-api.md`](modules/engine-render-api.md) | 零 Vulkan/零 World 渲染公共契约：渲染开关配置、物理曝光、大气/SVT/RVT、`BlackboardSlot` 强类型槽位、`SnapshotExtensions` 与重建接口 |
 | [`modules/engine-render-core.md`](modules/engine-render-core.md) | 去中心化 `RenderSystemGraph`、1024m LWC 双端 131K 持久 `GPUScene`、GPU 压紧混合 `RayScene`、`.ndag` 原子割集流式、SVT 8 步淡入/RVT 8 帧脏页旋转与 560+120 无裂缝细分表 |
 
 ### Layer 3 — 去中心化渲染特性层（8 Crates）
@@ -61,12 +62,13 @@
 | [`modules/render-post.md`](modules/render-post.md) | 6 张重构引导图、GCS 感知域 5-tap Catmull-Rom TAA（含单帧反向抖动高光豁免）、64 桶自动曝光、5 象限 Karis 6-Mip Bloom、高饱和半影、CAS 与 ACES Tonemap |
 | [`modules/render-ngx.md`](modules/render-ngx.md) | NVIDIA NGX C++17 原生 FFI 桥接器（DLAA / DLSS-SR / DLSS-RR Preset E），支持启动前 Vulkan 扩展注入与无 SDK 环境无缝回退原生 TAA |
 
-### Layer 4 — 运行时组装、编辑器与工具链层（4 Crates）
+### Layer 4 — 纯 CPU 仿真、运行时组装与工具链层（5 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
+| [`modules/engine-sim.md`](modules/engine-sim.md) | 纯 CPU 零 GPU 仿真运行时与场景构建 API：`SceneHost`/`SceneBuilder`/`CpuSceneContext`、`WorldSystemGraph` 28 节点与 `BuiltinStep`、`WorldExtractor`、`HiGenRuntime` 与 4 域迟滞仿真 |
 | [`modules/engine-baker.md`](modules/engine-baker.md) | 纯 CPU 零 GPU 依赖离线资产烘焙库（并行 `.ndag` v13 虚拟几何、RT 集群模板与 `.vtex` v5 BC5/BC7 虚拟纹理预编译） |
 | [`modules/engine-harness.md`](modules/engine-harness.md) | 无头基准遥测表、`.ndag` 流式屏幕像素误差审计、交互式双图甘特可视化 `systems.html` 生成器与 22 Mbps OpenH264 MP4 录制器 |
-| [`modules/engine-runtime.md`](modules/engine-runtime.md) | 四线程流水线总装、`WorldSystemGraph` 28 节点与 `WaveCost` 自适应并行门控、屏幕高度自适应 UAF 调度、`ScenePackage` 运行时与 CI 边界测试 |
+| [`modules/engine-runtime.md`](modules/engine-runtime.md) | 四线程 GPU 总装根（实现 `SceneHost` 并分发 `BuiltinStep`）、屏幕高度自适应 UAF 调度与 `UAFMass` 切片别名、异步 `RenderThread`、`EnginePlugin` 与传递闭包 CI 边界测试 |
 | [`modules/engine-ui.md`](modules/engine-ui.md) | 仅依赖 `engine-telemetry` 的 GPUI 5 面板工作台（Chunks / Environment / 按需采样 GPU / Timeline 别名甘特图 / Controls）与 Win32 零闪烁原生 Vulkan 视口 |
 
 ### Layer 5 — 场景包与宿主应用层（3 Crates）

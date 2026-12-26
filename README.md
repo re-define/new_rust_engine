@@ -1,6 +1,6 @@
 # NewRustEngine
 
-基于 **Rust 2024 + Vulkan 1.3 + Slang** 构建的现代模块化实时渲染与大世界模拟引擎（全工作区共 **31 个 Crate**）。
+基于 **Rust 2024 + Vulkan 1.3 + Slang** 构建的现代模块化实时渲染与大世界模拟引擎（全工作区共 **33 个 Crate**）。
 
 核心技术特性涵盖：
 - **几何与虚拟纹理**：统一三角形 + `4×4×4` SGGX 稀疏体素 Cluster DAG（`.ndag` v13）、双遍无误剔除 Reverse-Z Hi-Z、8 叉 64-lane 双层融合 BVH、硬件 Mesh Shader 三分箱 + 24.8 定点软件微三角形光栅、**UE6 风格双路径无裂缝 Nanite 曲面细分**（Immediate Dice + 6 层递归 `PatchSplit` + 位移重心逆解）、64-bit `VisBuffer64`、16 B/px Slim GBuffer、8×8 Morton 7 分箱材质 VM、SVT 8 步时间淡入虚拟纹理（`.vtex` v5）与 3 层 **RVT 运行时地形虚拟纹理**。
@@ -10,16 +10,16 @@
 
 ---
 
-## 架构分层总览（6 Layers · 31 Crates）
+## 架构分层总览（6 Layers · 33 Crates）
 
 | 层级 | 模块（Crates） | 说明 |
 | :--- | :--- | :--- |
 | **Layer 0 · 基础底座 (5)** | `engine-core` · `engine-gpu-abi` · `engine-jobs` · `engine-telemetry` · `engine-shader-build` | 64 KiB Arena、代际句柄、零依赖跨语言 GPU ABI 常量底座、无波次屏障 DAG 任务池与异步 I/O 池、无锁 UI 遥测桥、Slang SPIR-V 与 25 个跨语言 GPU ABI 生成器 |
-| **Layer 1 · 资产与模拟 (7)** | `engine-assets` · `engine-procgen` · `engine-world` · `engine-physics` · `engine-mover` · `engine-uaf` · `engine-vfx` | 资产注册表与 `.ndag`/`.vtex` 烘焙、程序化植物/地质/HiGen、三态流式世界与并行 ECS、双轨物理、Mover 2.0、UE6 UAF 动画 VM、Niagara 特效编译 |
-| **Layer 2 · RHI 与渲染核心 (4)** | `engine-rhi` · `engine-rhi-vulkan` · `engine-rdg` · `engine-render-core` | 后端无关 RHI 契约、Vulkan 1.3 单 Bindless + 64-bit BDA 后端、四阶段多队列 RDG 编译器、1024m LWC 持久 `GPUScene`/`RayScene` 与去中心化特性宿主 |
+| **Layer 1 · 资产与模拟 (7)** | `engine-assets` · `engine-procgen` · `engine-world` · `engine-physics` · `engine-mover` · `engine-uaf` · `engine-vfx` | 资产注册表与 `.ndag`/`.vtex` 烘焙、纯数据多尺度 `HiGen` 生态散布、三态流式世界 + 统一 `StaticScene`/`FastGeo` + 并行 ECS、双轨物理、Mover 2.0、UE6 UAF 动画 VM、Niagara 特效编译 |
+| **Layer 2 · RHI 与渲染核心 (5)** | `engine-rhi` · `engine-rhi-vulkan` · `engine-rdg` · `engine-render-api` · `engine-render-core` | 后端无关 RHI 契约（`RhiDevice`/`RhiBuffer`/`RhiImage`）、Vulkan 1.3 单 Bindless + 64-bit BDA 后端、四阶段多队列 RDG 编译器、**零 Vulkan/零 World 渲染契约包 `engine-render-api`**（`BlackboardSlot` / `SnapshotExtensions` / RVT / 物理曝光）、1024m LWC 持久 `GPUScene`/`RayScene` 与去中心化特性宿主 |
 | **Layer 3 · 渲染特性包 (8)** | `render-geometry` · `render-material` · `render-shadow` · `render-lighting` · `render-denoise` · `render-effects` · `render-post` · `render-ngx` | 互不依赖的自治 `RenderSystem` 特性插件（7 个核心包零 `engine-rhi-vulkan` / `ash` 依赖，`render-ngx` 承载原生 NGX C++17 互操作） |
-| **Layer 4 · 运行时与工具 (4)** | `engine-baker` · `engine-harness` · `engine-ui` · `engine-runtime` | 纯 CPU 离线烘焙器、无头评测/录屏工具、纯遥测驱动 GPUI 编辑器外壳、四线程流水线总装运行时 |
-| **Layer 5 · 场景与应用 (3)** | `scene-afterlight` · `scene-meadow` · `citadel-studio` | 赛博朋克都市/武术竞技场场景包、吉卜力四季草甸/3D 雪印场景包、10 模式宿主可执行程序 |
+| **Layer 4 · 仿真、运行时与工具 (5)** | `engine-sim` · `engine-baker` · `engine-harness` · `engine-ui` · `engine-runtime` | **纯 CPU 零 GPU 仿真与场景构建 API `engine-sim`**（`SceneHost`/`WorldSystemGraph`/`WorldExtractor`）、纯 CPU 离线烘焙器、无头评测/录屏工具、纯遥测驱动 GPUI 编辑器外壳、四线程 GPU 总装运行时 |
+| **Layer 5 · 场景与应用 (3)** | `scene-afterlight` · `scene-meadow` · `citadel-studio` | 零 GPU 传递依赖的场景包（赛博朋克都市/武术竞技场、吉卜力四季草甸/3D 雪印/HiGen）与瘦身 10 模式宿主可执行程序 |
 
 ---
 
@@ -61,8 +61,8 @@ cargo test --workspace --lib
 ## 文档与 Agent 工程规范导航
 
 - [**`AGENTS.md`**](AGENTS.md)：AI Agent 架构重构、100% 新接口迁移核查、冗余代码清理、每次改进后同步更新相关文档、远端推送与推送后清理本地无用编译缓存的强制工程守则。
-- [**`docs/README.md`**](docs/README.md)：技术文档总目录（索引全部 31 个模块的详细手册）。
-- [**`docs/architecture.md`**](docs/architecture.md)：六层 31-Crate 系统架构、跨线程并发流水线与单帧端到端数据流。
+- [**`docs/README.md`**](docs/README.md)：技术文档总目录（索引全部 33 个模块的详细手册）。
+- [**`docs/architecture.md`**](docs/architecture.md)：六层 33-Crate 系统架构、跨线程并发流水线与单帧端到端数据流。
 - [**`docs/data-structures-and-abi.md`**](docs/data-structures-and-abi.md)：内存池布局、二进制归档格式与 25 个跨语言 GPU C-ABI 精确字节字典。
-- [**`docs/contracts-and-interfaces.md`**](docs/contracts-and-interfaces.md)：跨模块接口契约、开放注册表与 10 条 CI 模块边界铁律。
-- [**`docs/architecture-audit.md`**](docs/architecture-audit.md)：全工作区架构、数据结构与接口契约深度重构审计报告及 P0–P3 路线图。
+- [**`docs/contracts-and-interfaces.md`**](docs/contracts-and-interfaces.md)：跨模块接口契约、开放注册表与传递零 GPU CI 模块边界铁律。
+- [**`docs/architecture-audit.md`**](docs/architecture-audit.md)：全工作区架构、数据结构与接口契约深度重构审计报告及 P0–P3 + Phase A–F 闭环记录。

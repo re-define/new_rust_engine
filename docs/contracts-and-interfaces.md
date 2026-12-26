@@ -1,6 +1,6 @@
 # 跨模块接口契约与 CI 架构边界规范（Contracts & Interfaces）
 
-本文档定义 NewRustEngine 各子系统之间交互的正式协议、开放式注册表扩展机制、生命周期安全不变量以及由自动化测试强制守护的 10 条模块边界铁律。
+本文档定义 NewRustEngine 各子系统之间交互的正式协议、开放式注册表扩展机制、生命周期安全不变量以及由自动化测试强制守护的传递依赖与源码级模块边界铁律。
 
 ---
 
@@ -37,18 +37,19 @@
    - `Mover` 独立完成四阶段障碍几何探测产出 `TraversalProbe`，调用 `motion.choose(&probe, &mut |path| mover.admissible(path))`；UAF 仅负责按姿态代价排序候选变体并采样扭曲根轨迹，**碰撞准入裁决权 100% 归 `Mover`**。
 3. **固定步根运动双阶段握手、空间变换与成对原子回滚契约（`MotionProgram`、`engine_mover::StepGraph` & `MoverUafCheckpoint`）**：
    - 简单覆盖动作走无状态 `MotionProgram`（游标与 `SimBlackboard` / `TrajectoryHistory` / `MovementModifier` 由 `MoverCheckpoint` 完整托管支持回滚）；
-   - 完整有状态 UAF 求值图走 `StepGraph`：扫掠前 `propose(GraphStep) -> Option<GraphMove>` 在首个子片提议根运动并经全 3D `mesh_root_rot` 共轭（$R_{\text{world}} R_{\text{mount}} R_{\text{world}}^{-1}\Delta$）转换至 Mover 世界空间，扫掠与地面吸附（及步内 `RemainingMs` 退还）裁决后**每个固定子步精确调用一次** `resolve(ResolvedStep)` 逆变换回传真实碰撞接受位移 `accepted`、单步着地事件与含过去+未来及启停/急转分析的 `TrajectoryPrediction`，驱动 UAF 推进固定步双端点姿态（展示端通过 `UafInstance::interpolated_simulation_pose` 按 `display_alpha()` 最短弧 `nlerp`）与 `PoseHistory`；双向动力交互通过 `MoverComponent::drain_reactions()` 汇入 `PhysicsInputBuffer::impulses`，跨模块预测回滚统一使用原子校验的 `MoverUafCheckpoint`。
+   - 完整有状态 UAF 求值图走 `StepGraph`：扫掠前 `propose(GraphStep) -> Option<GraphMove>` 在首个子片提议根运动并经全 3D `mesh_root_rot` 共轭（$R_{\text{world}} R_{\text{mount}} R_{\text{world}}^{-1}\Delta$）转换至 Mover 世界空间，扫掠与地面吸附（及步内 `RemainingMs` 退还）裁决后**每个固定子步精确调用一次** `resolve(ResolvedStep)` 逆变换回传真实碰撞接受位移 `accepted`、单步着地事件与含过去+未来及启停/急转分析的 `TrajectoryPrediction`，驱动 UAF 推进固定步双端点姿态（展示端通过 `evaluate_pose_jobs` / `PoseWorker::run` 按 `display_alpha()` 最短弧 `nlerp` 统一求值）与 `PoseHistory`；双向动力交互通过 `MoverComponent::drain_reactions()` 汇入 `PhysicsInputBuffer::impulses`，跨模块预测回滚统一使用原子校验的 `MoverUafCheckpoint`。
 
 ---
 
 ## 3. RHI、RDG 与去中心化渲染特性契约
 
-### 3.1 窄编码器与数据导向帧提交包（`engine-rhi`）
+### 3.1 窄编码器、零后端设备抽象与数据导向帧提交包（`engine-rhi`）
+- `engine-rhi` 提供 `RhiDevice`、`RhiBuffer`、`RhiImage` 与无头 `MockRhiDevice`（`engine-render-core/src/{resources,signals,blackboard,reconstruction}.rs` 全部基于此零 `engine_rhi_vulkan` 导入运行）。
 - 上层渲染模块通过 `RenderEncoder`（光栅次级录制）与 `ImmediateEncoder`（单次计算/传输录制）发射命令，所有 Push Constants 通过栈内联 128 B `PushConstants::from_pod(&pc)` 零堆分配传递。
 - `engine-rdg` 输出纯数据 `RhiFramePacket`，在入队前必须通过 `RhiFramePacket::prepare_submission()` 四项因果不变量校验（前向批次等待、外部内核合法回退、32 槽 Split-Event 配对、帧尾悬空 `AsyncCompute/Transfer` 强制汇合至最末 `Graphics` 批次）；在 `parallel_record_compute_batches` 折叠连续 Compute/Transfer 为 `ParallelSecondary` 前，必须对每个待折叠 Pass 先调用 `ResourceAuditFrame::audit_pass(queue, pass)` 以消除验证盲区。
 - 多视口同帧录制契约：`RenderFrame::frame_slot` 由调用方按单调 RHI 提交计数 `submission_seq % MAX_FRAMES_IN_FLIGHT` 独立轮转并等待对应 `slot_in_flight_tl[frame_slot]`，禁止以 `frame_id % MAX_FRAMES_IN_FLIGHT` 推导槽位，避免同帧多视口踩踏 `WorkerCommandPools` 与主机映射 `frame_bufs`。
 
-### 3.2 去中心化 `RenderSystem` 三阶段托管契约（`engine-render-core`）
+### 3.2 去中心化 `RenderSystem`、`BlackboardSlot` 与 `WorldExtractor` 契约（`engine-render-api` / `engine-render-core` / `engine-sim`）
 任何 `render-*` 特性包无需修改核心渲染器或彼此导入，仅需实现 `RenderSystem` 并向 `RenderSystemGraph` 声明读写的 `prod::*` 产品令牌：
 
 ```rust
@@ -65,13 +66,15 @@ pub trait RenderSystem: Send + Sync {
 }
 ```
 
+- **强类型黑板槽位与写声明审计（`BlackboardSlot`）**：除跨阶段通用核心图像外，所有特性私有中间图通过 `engine_render_api::products::BlackboardSlot`（如 `GtaoSlot`、`BloomSlot`、`TaaHistorySlot`、`ReflectionScratchSlot`）按 `TypeId` 读写，`RenderSystemGraph` 在每个系统前后执行 `begin_system_writes` / `verify_system_writes`，运行时捕获未声明 `prod::*` 的非法写操作。
+- **开放式快照提取协议（`WorldExtractor` + `SnapshotExtensions`）**：`engine-sim` 定义 `WorldExtractor` trait 及默认注册集（`EnvironmentConfigExtractor`、`VfxExtractor`、`RvtExtractor`），每帧按注册顺序向 `RenderSnapshot.extensions: SnapshotExtensions`（`TypeId` 索引表）写入只读帧包，取代核心运行时的手动资源抽离样板代码。
 - **跨特性零耦合资源协商**：特性 A 在 `request_resources` 中调用 `requests.request::<DemandToken>()`（底层栈内联 16 槽 `[TypeId; 16]` + 溢出 `Vec<TypeId>` 零堆分配 `DemandSet`，已彻底删除双轨 `LightingDemand` / `WorldGridDemand`），特性 B 或 `RayScene` 在 `is_enabled` / `record` 中通过 `ctx.has_demand::<DemandToken>()`（持有只读 `&DemandSet` 零克隆）按需激活生产者，无需硬编码枚举耦合。
 - **管线与持久状态自治**：每个特性包通过 `ctx.gpu_scene.shared.features.get_or_init(|| ...)` 在设备共享 `FeatureStorage`（`TypeId` 索引）中懒加载私有管线集与持久缓冲，需要按视口隔离的状态（如自动曝光直方图 `ExposureState`）改用 `ctx.gpu_scene.viewport.features`；`GpuSceneCache` 的字段按生命周期分为 `shared` / `world` / `slots` / `viewport` 四层，特性包只能经这四个入口访问；跨特性按名共享持久 Compute Buffer 必须使用 `BufferKey<T>`（运行时强制断言 `TypeId::of::<T>()` 一致，尺寸/用途变更时自动重分配并受 32 帧 LRU GC 管理）。
 
-### 3.3 纯 CPU 场景构建与无 UI 裁剪契约（`engine-runtime` / `engine-harness` / `citadel-studio`）
-- `SceneBuilder<'a>` 通过内部 `BuildTarget::{Runtime(&mut EngineRuntime), Cpu(&mut CpuSceneContext)}` 统一服务实时运行与纯 CPU 离线管线；`ScenePackage::build_cpu` 仅初始化 `World + AssetRegistry + IoPool + WorkerPool`，`ScenePackage::cook_cells(&World, &AssetRegistry, ...)` 与 `--bake-dags` 全程零 Vulkan 设备/线程依赖。
-- `engine-world::WaveCost` 为 `Schedule` 与 `WorldSystemGraph` 提供共享的自适应并行成本门控；所有代理实体句柄统一托管于 `World` 原生 `AgentRoster` 资源。
-- `engine-harness` 承接全部无头评测与采集流程（`camera`、`benchmark`、`graphs::capture_system_graphs`、`capture::{run_shots, run_flicker_audit, run_video_capture}`），`citadel-studio` 的 `engine-ui` 为可选 Cargo Feature `ui`（`--no-default-features` 编译零 `gpui` 纯无头二进制）。
+### 3.3 纯 CPU `SceneHost` 场景构建与无 UI 裁剪契约（`engine-sim` / `engine-runtime` / `engine-harness` / `citadel-studio`）
+- `engine-sim` 定义宿主无关的 `SceneHost` trait（由纯 CPU `CpuSceneContext` 与 GPU `EngineRuntime` 共同实现）与 `SceneBuilder<'a>`；场景包仅依赖 `engine-sim`（+ `engine-render-api`），`ScenePackage::build_cpu` 与 `cook_cells(&World, &AssetRegistry, ...)` 在纯 CPU 零 Vulkan 环境下 100% 复用同一装配闭包，`engine_runtime::load_scene` 将同一场景装载至实机 GPU 运行时。
+- `WorldSystemGraph` 托管于 `engine-sim`，内置 17 个纯数据 `BuiltinStep` 枚举，复用 `engine_world::WaveCost` 自适应并行门控；`EngineRuntime::run_world` 负责将其分发到 GPU/物理线程桥接实现；所有代理实体句柄统一托管于 `World` 原生 `AgentRoster` 资源。
+- `engine-harness` 承接全部无头评测与采集流程（`camera`、`benchmark`、`graphs::capture_system_graphs`、`capture::{run_shots, run_flicker_audit, run_video_capture}`），`citadel-studio` 的 `engine-ui` 与 `crossbeam-channel` 均为可选 Cargo Feature `ui`（`--no-default-features` 编译零 `gpui` 纯无头二进制）。
 
 ---
 
@@ -89,21 +92,25 @@ pub trait RenderSystem: Send + Sync {
 | **可视化调试视图** | `DebugViewId(pub u32)` / `DebugViewDesc` | `debug_view_registry()` (`engine-telemetry`) | 内置 `0..=7`，任意 `render-*` 插件动态注册 `>= 8` 自定义视图并自动暴露到 UI/CLI |
 | **编辑器控制命令** | `UiCommand::custom(cmd)` | `UiCommandRegistry` (`EnginePlugin`) | 14 类内置命令之外支持任意 `TypeId` 强类型命令处理器 |
 | **编辑器工作台面板** | `PanelId(&'static str)` / `StudioPanel` | `launch_gpui_studio_with_panels` | 5 个内置面板之外支持宿主注入任意 GPUI 遥测面板 |
+| **渲染黑板中间图槽** | `trait BlackboardSlot` | `RenderBlackboard` (`engine-render-api`) | 任意 `render-*` 插件声明强类型槽位并绑定 `prod::*` 写审计，不再膨胀核心结构体字段 |
+| **世界渲染快照扩展** | `trait WorldExtractor` | `SnapshotExtensions` (`engine-sim` / `engine-render-api`) | 任意子系统/场景插件按 `TypeId` 向不可变渲染快照注入只读帧包 |
 | **超分与光线重构** | `trait ReconstructionProvider` + `ExtensionRequest` | `EngineConfig::reconstruction_factory` | 无缝切换原生 GCS TAA 与外部 `render-ngx` DLAA/DLSS-SR/DLSS-RR |
 
 ---
 
-## 5. CI 强制守护的 10 条模块边界铁律（`module_boundaries.rs`）
+## 5. CI 强制守护的 12 条模块边界与传递零 GPU 铁律（`module_boundaries.rs`）
 
-`crates/engine-runtime/tests/module_boundaries.rs` 在每次测试运行中解析 `cargo metadata --no-deps` 与源码目录，违反以下任一条即构建失败：
+`crates/engine-runtime/tests/module_boundaries.rs` 在每次测试运行中解析 `cargo metadata --no-deps`（含**传递依赖闭包计算**）与源码目录，违反以下任一条即构建失败：
 
 1. **禁止场景反向依赖**：任何 `engine-*` 或 `render-*` 包不得依赖任何 `scene-*` 包。
-2. **禁止渲染特性横向互赖**：任何 `render-*` 包及 `engine-render-core` 不得依赖任何 `render-*` 包（仅允许在 `engine-runtime` 中统一组装）。
-3. **核心渲染特性零 Vulkan 绑定与源码级零泄漏扫描**：所有通配 `render-*`（`render-ngx` 除外）生产依赖严禁包含 `engine-rhi-vulkan` 或 `ash`，源码严禁出现 `engine_rhi_vulkan`、`ash::vk`、`.gpu_scene.device`、`.gpu_scene.shared.device`、`.shared.device`、`GpuBuffer`、`GpuImage`、`cmd_pools`、`WorkerCommandPools`、`PipelinePool`、`SecondaryRecorder`；`engine-render-core/src/lib.rs` 严禁 `pub use engine_rhi_vulkan`（对外统一暴露不透明 `RenderBuffer` / `RenderImage` / `BufferRef` 与 `pub(crate) cmd_pools`），`engine-render-core/src/reconstruction.rs` 严禁导入 `engine_rhi_vulkan`（改用 `NativeDeviceHandle`），且 `engine-render-core` 零 `downcast_mut::<ResourceFrame>()`。
-4. **UI 零引擎/零渲染器耦合**：`engine-ui` 在工作区内**唯独只能依赖 `engine-telemetry`**。
-5. **Telemetry 极简底座**：`engine-telemetry` 在工作区内**只能依赖 `engine-core` 或 `engine-jobs`**。
-6. **UAF 动画独立于物理与移动执行器**：`engine-uaf` 不得依赖 `engine-mover` 或 `engine-physics`。
-7. **RDG 编译器零后端/零场景耦合（Cargo 级）**：`engine-rdg` 不得依赖 `engine-rhi-vulkan`、`ash`、`engine-render-core` 或 `engine-ui`。
-8. **RDG 源码级零 Vulkan 导入扫描**：递归扫描 `crates/engine-rdg/src/**/*.rs`，严禁出现任何 `"engine_rhi_vulkan"` 或 `"ash::vk"` 引用。
-9. **Baker 纯 CPU 无头铁律**：`engine-baker` 严禁依赖 `engine-ui`、`gpui`、`mp4`、`openh264`、`engine-runtime`、`engine-render-core`、`engine-rhi-vulkan` 或 `ash`。
-10. **World 存储与执行器分离 & Harness 无 UI 铁律**：`engine-world` 不得依赖 `engine-physics`、`engine-mover`、`engine-uaf`、`engine-render-core`；`engine-harness` 不得依赖 `engine-ui` 或 `gpui`。
+2. **纯 CPU 仿真与场景包传递零 GPU/零渲染器闭包**：`engine-sim` 以及全部 `scene-*` 包的**传递依赖闭包**严禁包含 `engine-runtime`、`engine-render-core`、`engine-rhi-vulkan`、`ash` 或任何 `render-*` 包（场景包直接依赖亦禁止 `engine-rdg`）。
+3. **零 Vulkan 渲染契约包传递闭包隔离**：`engine-render-api` 的**传递依赖闭包**严禁包含 `engine-rhi-vulkan`、`ash`、`engine-world`、`engine-render-core` 或任何 `render-*` 包，且 `engine-render-api/src/**` 源码级扫描禁止 `engine_rhi_vulkan`/`ash::vk`/`VulkanDevice`。
+4. **禁止渲染特性横向互赖**：任何 `render-*` 包及 `engine-render-core` 不得依赖任何 `render-*` 包（仅允许在 `engine-runtime` 中统一组装）。
+5. **核心渲染特性与抽象内核零 Vulkan 绑定与源码级零泄漏扫描**：所有通配 `render-*`（`render-ngx` 除外）生产依赖严禁包含 `engine-rhi-vulkan` 或 `ash`，源码严禁出现 `engine_rhi_vulkan`、`ash::vk`、`.gpu_scene.device`、`.gpu_scene.shared.device`、`.shared.device`、`GpuBuffer`、`GpuImage`、`cmd_pools`、`WorkerCommandPools`、`PipelinePool`、`SecondaryRecorder`；`engine-render-core/src/lib.rs` 严禁 `pub use engine_rhi_vulkan`；`engine-render-core/src/{reconstruction,resources,signals,blackboard}.rs` 严禁导入 `engine_rhi_vulkan` 或 `VulkanDevice`；且 `engine-render-core` 零 `downcast_mut::<ResourceFrame>()`。
+6. **UI 零引擎/零渲染器耦合**：`engine-ui` 在工作区内**唯独只能依赖 `engine-telemetry`**。
+7. **Telemetry 极简底座**：`engine-telemetry` 在工作区内**只能依赖 `engine-core` 或 `engine-jobs`**。
+8. **UAF 动画独立于物理与移动执行器**：`engine-uaf` 不得依赖 `engine-mover` 或 `engine-physics`。
+9. **RDG 编译器零后端/零场景耦合（Cargo 级）**：`engine-rdg` 不得依赖 `engine-rhi-vulkan`、`ash`、`engine-render-core` 或 `engine-ui`。
+10. **RDG 源码级零 Vulkan 导入扫描**：递归扫描 `crates/engine-rdg/src/**/*.rs`，严禁出现任何 `"engine_rhi_vulkan"` 或 `"ash::vk"` 引用。
+11. **Baker 纯 CPU 无头铁律**：`engine-baker` 严禁依赖 `engine-ui`、`gpui`、`mp4`、`openh264`、`engine-runtime`、`engine-render-core`、`engine-rhi-vulkan` 或 `ash`。
+12. **World 存储与执行器分离 & Harness 无 UI 铁律**：`engine-world` 不得依赖 `engine-physics`、`engine-mover`、`engine-uaf`、`engine-render-core`；`engine-harness` 不得依赖 `engine-ui` 或 `gpui`。
