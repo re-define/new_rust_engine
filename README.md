@@ -16,9 +16,9 @@
 | :--- | :--- | :--- |
 | **Layer 0 · 基础底座 (5)** | `engine-core` · `engine-gpu-abi` · `engine-jobs` · `engine-telemetry` · `engine-shader-build` | 64 KiB Arena、代际句柄、零依赖跨语言 GPU ABI 常量底座、无波次屏障 DAG 任务池与异步 I/O 池、无锁 UI 遥测桥、Slang SPIR-V 与 25 个跨语言 GPU ABI 生成器 |
 | **Layer 1 · 资产与模拟 (7)** | `engine-assets` · `engine-procgen` · `engine-world` · `engine-physics` · `engine-mover` · `engine-uaf` · `engine-vfx` | 资产注册表与 `.ndag`/`.vtex` 烘焙、纯数据多尺度 `HiGen` 生态散布、三态流式世界 + 统一 `StaticScene`/`FastGeo` + 并行 ECS、双轨物理、Mover 2.0、UE6 UAF 动画 VM、Niagara 特效编译 |
-| **Layer 2 · RHI 与渲染核心 (5)** | `engine-rhi` · `engine-rhi-vulkan` · `engine-rdg` · `engine-render-api` · `engine-render-core` | 后端无关 RHI 契约（`RhiDevice`/`RhiBuffer`/`RhiImage`）、Vulkan 1.3 单 Bindless + 64-bit BDA 后端、四阶段多队列 RDG 编译器、**零 Vulkan/零 World 渲染契约包 `engine-render-api`**（`BlackboardSlot` / `SnapshotExtensions` / RVT / 物理曝光）、1024m LWC 持久 `GPUScene`/`RayScene` 与去中心化特性宿主 |
-| **Layer 3 · 渲染特性包 (8)** | `render-geometry` · `render-material` · `render-shadow` · `render-lighting` · `render-denoise` · `render-effects` · `render-post` · `render-ngx` | 互不依赖的自治 `RenderSystem` 特性插件（7 个核心包零 `engine-rhi-vulkan` / `ash` 依赖，`render-ngx` 承载原生 NGX C++17 互操作） |
-| **Layer 4 · 仿真、运行时与工具 (5)** | `engine-sim` · `engine-baker` · `engine-harness` · `engine-ui` · `engine-runtime` | **纯 CPU 零 GPU 仿真与场景构建 API `engine-sim`**（`SceneHost`/`WorldSystemGraph`/`WorldExtractor`）、纯 CPU 离线烘焙器、无头评测/录屏工具、纯遥测驱动 GPUI 编辑器外壳、四线程 GPU 总装运行时 |
+| **Layer 2 · RHI 与渲染核心 (5)** | `engine-rhi` · `engine-rhi-vulkan` · `engine-rdg` · `engine-render-api` · `engine-render-core` | 后端无关 RHI 契约（`RhiDevice`/`RhiBuffer`/`RhiImage`）、Vulkan 1.3 单 Bindless + 64-bit BDA + `VulkanRhiDevice` 后端、四阶段多队列 RDG 编译器、**零 Vulkan/零 World 渲染契约包 `engine-render-api`**（`RenderSnapshot` / `BlackboardSlot` / `SnapshotExtensions` / `DynamicLightPacket` / RVT / 物理曝光）、**零 `engine-world`/零 `engine-vfx`** 的 1024m LWC 持久 `GPUScene`/`RayScene`（65K 动态 TLAS 预算）与去中心化特性宿主 |
+| **Layer 3 · 渲染特性包 (8)** | `render-geometry` · `render-material` · `render-shadow` · `render-lighting` · `render-denoise` · `render-effects` · `render-post` · `render-ngx` | 互不依赖的自治 `RenderSystem` 特性插件（全部 8 包零 `engine-world` 传递依赖；7 个核心包零 `engine-rhi-vulkan` / `ash` 依赖，`render-ngx` 承载原生 NGX C++17 互操作） |
+| **Layer 4 · 仿真、运行时与工具 (5)** | `engine-sim` · `engine-baker` · `engine-harness` · `engine-ui` · `engine-runtime` | **纯 CPU 零 GPU 完整仿真与提取运行时 `engine-sim`**（`SimRuntime`/`ExtractionCache`/`SceneHost`/`WorldSystemGraph`/`WorldExtractor`）、纯 CPU 离线烘焙器、无头评测/录屏工具（零 UI/UAF/Assets/RenderCore 直连）、纯遥测驱动 GPUI 编辑器外壳、组合式四线程 GPU 总装运行时（`SimRuntime` + `RenderThread` + `StudioState` + 全生命周期 `EnginePlugin`） |
 | **Layer 5 · 场景与应用 (3)** | `scene-afterlight` · `scene-meadow` · `citadel-studio` | 零 GPU 传递依赖的场景包（赛博朋克都市/武术竞技场、吉卜力四季草甸/3D 雪印/HiGen）与瘦身 10 模式宿主可执行程序 |
 
 ---
@@ -65,4 +65,4 @@ cargo test --workspace --lib
 - [**`docs/architecture.md`**](docs/architecture.md)：六层 33-Crate 系统架构、跨线程并发流水线与单帧端到端数据流。
 - [**`docs/data-structures-and-abi.md`**](docs/data-structures-and-abi.md)：内存池布局、二进制归档格式与 25 个跨语言 GPU C-ABI 精确字节字典。
 - [**`docs/contracts-and-interfaces.md`**](docs/contracts-and-interfaces.md)：跨模块接口契约、开放注册表与传递零 GPU CI 模块边界铁律。
-- [**`docs/architecture-audit.md`**](docs/architecture-audit.md)：全工作区架构、数据结构与接口契约深度重构审计报告及 P0–P3 + Phase A–F 闭环记录。
+- [**`docs/architecture-audit.md`**](docs/architecture-audit.md)：全工作区架构、数据结构与接口契约深度重构审计报告及 P0–P3 + Phase A–G 闭环记录。
