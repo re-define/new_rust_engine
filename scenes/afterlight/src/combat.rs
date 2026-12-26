@@ -94,7 +94,7 @@ impl MeshBuilder {
             indices: self.idx,
             bounds_center: [0.0; 3],
             bounds_radius,
-            flags: MeshFlags::NONE,
+            flags: MeshFlags::DAG_ELIGIBLE,
             bake_surface: None,
         };
         mesh.compute_bounds();
@@ -1220,7 +1220,7 @@ fn spawn_combat_warrior(
         scale: Vec3::splat(scale),
         mesh: blade_mesh.id,
         material: blade_mat.id,
-        tags: T::VISIBLE | T::TRADITIONAL_MESH | T::MOVABLE | T::PERSISTENT,
+        tags: T::VISIBLE | T::CLUSTER_LOD | T::MOVABLE | T::PERSISTENT,
         bounds_radius: blade_len * scale,
         ..Default::default()
     })?;
@@ -1234,7 +1234,7 @@ fn spawn_combat_warrior(
         scale: Vec3::splat(scale),
         mesh: hilt_mesh.id,
         material: hilt_mat.id,
-        tags: T::VISIBLE | T::TRADITIONAL_MESH | T::CAST_SHADOW | T::MOVABLE | T::PERSISTENT,
+        tags: T::VISIBLE | T::CLUSTER_LOD | T::CAST_SHADOW | T::MOVABLE | T::PERSISTENT,
         bounds_radius: 1.0 * scale,
         ..Default::default()
     })?;

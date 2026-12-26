@@ -146,7 +146,9 @@ fn empty(flags: MeshFlags) -> MeshAsset {
         bounds_center: [0.; 3],
         bounds_radius: 0.,
         bake_surface: None,
-        flags: MeshFlags::PROXY_HLOD | MeshFlags(flags.0 & MeshFlags::UV_BAKED_VERTEX_ATTRS.0),
+        flags: MeshFlags::PROXY_HLOD
+            | MeshFlags::DAG_ELIGIBLE
+            | MeshFlags(flags.0 & MeshFlags::UV_BAKED_VERTEX_ATTRS.0),
     }
 }
 fn reduce(

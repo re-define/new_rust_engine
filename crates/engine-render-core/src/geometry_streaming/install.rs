@@ -9,6 +9,10 @@ fn patch_cost(fixup: &FixupChunk) -> u64 {
     (fixup.part_fixups.len() + fixup.parent_fixups.len()) as u64 * 16
 }
 
+fn root_upload_cost(payload: &RootUploadPayload, fixup: &FixupChunk) -> u64 {
+    payload.byte_len() + 16 + patch_cost(fixup)
+}
+
 fn upload_cost(payload: &[u8], fixup: &FixupChunk) -> u64 {
     payload.len() as u64 + 16 + patch_cost(fixup)
 }
@@ -70,7 +74,7 @@ impl GeometryStreamingSystem {
 
     fn upload_roots(&mut self, writes: &mut PageWrites, budget: &mut u64) {
         while let Some(front) = self.pending_root_uploads.front() {
-            let cost = upload_cost(&front.payload, &front.fixup);
+            let cost = root_upload_cost(&front.payload, &front.fixup);
             if cost > *budget {
                 break;
             }
@@ -78,15 +82,23 @@ impl GeometryStreamingSystem {
             let mut root = self.pending_root_uploads.pop_front().unwrap();
             let aid = root.runtime_asset_id as usize;
             let slot = Slot::Root(root.phys_slot);
-            let asset = self.assets[aid].as_mut().unwrap();
-            writes.upload(slot, root.payload);
-            writes.update_cut(
-                asset,
-                &mut self.resident_stream,
-                &mut root.fixup,
-                Some(slot),
-            );
-            self.revisions[aid] = self.revisions[aid].wrapping_add(1);
+            match root.payload {
+                RootUploadPayload::Full(payload) => writes.upload(slot, payload),
+                RootUploadPayload::Slices(slices) => {
+                    for s in slices {
+                        writes.upload_slice(slot, s.byte_offset, s.bytes);
+                    }
+                }
+            }
+            if let Some(asset) = self.assets.get_mut(aid).and_then(Option::as_mut) {
+                writes.update_cut(
+                    asset,
+                    &mut self.resident_stream,
+                    &mut root.fixup,
+                    Some(slot),
+                );
+                self.revisions[aid] = self.revisions[aid].wrapping_add(1);
+            }
             self.stats.pages_uploaded_this_frame += 1;
         }
     }

@@ -158,8 +158,9 @@ fn a_real_indexed_parent_replaces_the_entire_subtree_but_not_its_caster_policy()
         );
     }
     assert!(p.cast_shadow && !p.far_shadow && p.radius > FAR_SHADOW_MIN_RADIUS_M);
+    assert_eq!(p.policy.mode, GeometryMode::ClusterLod);
     let mesh = assets.get(AssetHandle::<MeshAsset>::new(p.mesh)).unwrap();
-    assert!(mesh.flags.contains(MeshFlags::PROXY_HLOD));
+    assert!(mesh.flags.contains(MeshFlags::PROXY_HLOD | MeshFlags::DAG_ELIGIBLE));
     assert_eq!(mesh.indices.len(), 6 * cube.indices.len());
     assert_eq!(mesh.uvs[..cube.uvs.len()], cube.uvs);
     let expected = near.pages[0].rows[0].model_at(near.pages[0].origin - p.origin);

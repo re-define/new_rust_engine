@@ -39,7 +39,7 @@ crates/engine-render-core/
     ├── snapshot.rs & snapshot/  # GPU 侧材质编码 encode_material_gpu、ShadowView 阴影投影基、CameraPacket 与编译期 ABI 断言（重导出 engine-render-api::snapshot 数据模型）
     ├── gpu_scene.rs & gpu_scene/ # 四层 GpuSceneCache、双端 131,072 持久实例池、增量 8x8x8 多分辨率空间哈希、帧缓冲与瞬态堆池
     ├── ray_scene/               # 共享 PersistentRayPool GPU 压紧 (NV CLAS + KHR)、风场/蒙皮变形 CLAS 与 KHR 静态/动态 BLAS 池
-    ├── geometry_streaming/      # .ndag v13 投射误差前瞻预取、异步解码与原子 FixupChunk 水密割集更新
+    ├── geometry_streaming/      # .ndag v13 固定偏移共享 64 KiB RootPage 子分配 (shared_root.rs)、投射误差前瞻预取、异步解码与原子 FixupChunk 水密割集更新
     └── virtual_texture/         # SVT 8 步时间渐进页表编码 + RVT 3 层地形虚拟纹理 8 帧脏页旋转与图章管理
 ```
 
@@ -68,6 +68,7 @@ crates/engine-render-core/
 ### 4.2 `.ndag` 前瞻预取、原子水密割集安装与 `QualityScale` 迟滞
 - `ViewHints` 自底向上沿 `page_dependencies` 传播子页最大投射像素误差，以超前 GPU 裁剪阈值（`0.375 px`）20% 的门限 $E_{\text{prefetch}} = 0.375 / 1.2 = 0.3125\text{ px}$ 提前触发异步 I/O。
 - **增量空间哈希视锥预取（P3）**：`sync_instances` 在 `blocks::sync` 产出 `dirty_patches` 后，按 $O(\text{脏槽数})$ 增量维护 `world.spatial_culling`（包围球 $w \ge 0$ 时 `upsert`，墓碑 $w < 0$ 时 `remove`；仅在原点重锚/全量同步时清空）。每 32 帧或相机跳切时，用场景原点空间视锥 $\mathbf{VP}_{\text{scene}} = \mathbf{P}\,\mathbf{V}\,\mathbf{T}(-\Delta\mathbf{O})$ 调用 `cull_multi_view` 只遍历可见块，对可见槽位经 `mesh_dag_handles[mesh_idx]` 查到 `.ndag` 句柄并发出 `hint_view(dag, f \cdot s / \max(d - r, 0.25))`；常驻静态 HLOD 页只在首次驻留时提示，不再每 32 帧扫描全部 1.5 万页。
+- **小网格固定偏移共享 64 KiB `RootPage` 子分配器（`geometry_streaming/shared_root.rs`）**：单 Root、无流式页、无体素的小网格（无蒙皮 `<= 32` 簇 / `<= 832` 顶点 / `<= 2,168` 三角；蒙皮 `<= 32` 簇 / `<= 600` 顶点 / `<= 2,168` 三角）按零竞态固定偏移区段（无蒙皮 `128` 簇 / `1,664` 顶点 / `4,336` 三角 = 精确 `65,536 B`；蒙皮 `96` 簇 / `1,200` 顶点 / `4,400` 三角 / `832` 骨骼影响 = 精确 `65,536 B`）追加合装进同一 64 KiB 物理 Root 页，仅写入严格互不相交的尾部字节切片与偏移 0 处单调递增 `hdr.cluster_count`，使所有小道具与 HLOD 代理统一迁入 Cluster DAG 而不浪费 64 KiB 槽位，且与 `MAX_FRAMES_IN_FLIGHT = 2` 零数据竞争。
 - `PageWrites::update_cut` 在同一帧同一 Staging 批次内原子执行：**物理页几何 DMA 写入 + `GpuPagedClusterGroup.resident_page_cluster` 更新 + 父集群 `MESHLET_FLAG_STREAMING_LEAF` 位翻转**。
 - 当流式池压力超载时按四分之一倍频程平滑提升误差容忍倍率 $\text{quality\_scale} = 2^{\text{step}/4} \in [1.0, 8.0]$，仅在连续 30 帧压力 $< 0.70$ 后才降档防止呼吸抖动。
 

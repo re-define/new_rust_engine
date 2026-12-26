@@ -18,7 +18,7 @@ mod streaming;
 mod tests;
 pub use streaming::prepare;
 const MAGIC: [u8; 8] = *b"NREHLOD\0";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const HEADER: u64 = 24;
 const MAX_CHUNK: u64 = 8 * 1024 * 1024;
 const MAX_DIRECTORY: u64 = 512 * 1024 * 1024;
@@ -79,7 +79,7 @@ impl Chunk {
         );
         let mut mesh = MeshAsset {
             name: format!("hlod/{:016x}", id.0),
-            flags: g.flags,
+            flags: g.flags | MeshFlags::DAG_ELIGIBLE,
             positions: g.positions,
             normals: g.normals,
             uvs: g.uvs,
@@ -317,7 +317,7 @@ fn validate(
                 && p.mesh.is_valid()
                 && if p.is_aggregate() {
                     p.original_rows as usize >= p.rows.len()
-                        && p.policy.mode == GeometryMode::Traditional
+                        && p.policy.mode != GeometryMode::Traditional
                 } else {
                     p.original_rows as usize == p.rows.len()
                 }

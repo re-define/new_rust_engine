@@ -215,7 +215,7 @@ fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
         .pages()
         .len();
     let mut coverage: Option<Vec<bool>> = None;
-    let mut sample = |threshold: f32, count: u32| -> Result<Vec<u8>> {
+    let mut sample = |threshold: f32, expected_indexed: u32, expected_dag: u32| -> Result<Vec<u8>> {
         grid.aggregate_m = threshold;
         engine
             .world
@@ -224,11 +224,12 @@ fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
                 nodes.clone(),
                 pages as u32,
             )?);
+        let total = expected_indexed + expected_dag;
         for _ in 0..8 {
             let step = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?;
             if let Some(reference) = &coverage {
                 let stats = step.metrics.gpu_stream.static_blocks;
-                assert_eq!(stats.transition_rows, 4 - count);
+                assert_eq!(stats.transition_rows, 4 - total);
                 assert_eq!(stats.skipped_transitions, 0);
                 let pixels = step.metrics.visibility.unwrap();
                 let changed = reference
@@ -240,21 +241,26 @@ fn indexed_hlod_keeps_lighting_under_nonuniform_scale() -> Result<()> {
             }
         }
         let frame = engine.step_frame(cam.clone(), FrameInput::WARMUP, true, None, "Noon")?;
-        assert_eq!(frame.metrics.gpu_stream.static_blocks.indexed_rows, count);
+        assert_eq!(
+            frame.metrics.gpu_stream.static_blocks.indexed_rows,
+            expected_indexed
+        );
+        assert_eq!(frame.metrics.gpu_stream.dag_instances_active, expected_dag);
         let rgba = frame.rgba8.unwrap();
         let vis = frame.metrics.visibility.unwrap();
         coverage = Some(vis.iter().map(|v| *v != 0).collect());
+        let expected_vis_kind = if expected_dag > 0 { 0 } else { 3 };
         let mut samples = vec![];
         for x in [105, 160, 215] {
             let i = 90 * 320 + x;
-            assert_eq!((vis[i] as u32) >> 30, 3);
+            assert_eq!((vis[i] as u32) >> 30, expected_vis_kind);
             samples.extend_from_slice(&rgba[4 * i..4 * i + 3]);
         }
         Ok(samples)
     };
-    let before = sample(80., 3)?;
-    let merged = sample(1., 1)?;
-    let again = sample(80., 3)?;
+    let before = sample(80., 3, 0)?;
+    let merged = sample(1., 0, 1)?;
+    let again = sample(80., 3, 0)?;
     println!("Scaled indexed surface {before:?} -> {merged:?} -> {again:?}");
     for other in [merged, again] {
         assert!(

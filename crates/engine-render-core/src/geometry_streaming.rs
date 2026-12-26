@@ -5,6 +5,7 @@ mod fixups;
 mod install;
 mod io;
 mod requests;
+mod shared_root;
 #[cfg(test)]
 mod tests;
 
@@ -213,6 +214,7 @@ impl RegisteredDagAsset {
 
 struct RootPage {
     slot: u32,
+    shared_bin: Option<u32>,
     flags: PageFlags,
 }
 
@@ -227,10 +229,25 @@ struct ResidentStreamingPage {
     flags: PageFlags,
 }
 
+enum RootUploadPayload {
+    Full(Vec<u8>),
+    Slices(Vec<shared_root::SharedSliceUpload>),
+}
+
+impl RootUploadPayload {
+    fn byte_len(&self) -> u64 {
+        match self {
+            Self::Full(bytes) => bytes.len() as u64,
+            Self::Slices(slices) => slices.iter().map(|s| s.bytes.len() as u64 + 16).sum(),
+        }
+    }
+}
+
 struct PendingRootUpload {
     runtime_asset_id: u32,
     phys_slot: u32,
-    payload: Vec<u8>,
+    shared_bin: Option<u32>,
+    payload: RootUploadPayload,
     fixup: FixupChunk,
 }
 
@@ -272,6 +289,7 @@ pub struct GeometryStreamingSystem {
     max_stream_pages: u32,
     voxel_asset_count: u32,
     free_root_slots: Vec<u32>,
+    shared_roots: shared_root::SharedRootPool,
     free_stream_slots: Vec<u32>,
     resident_stream: Vec<Option<ResidentStreamingPage>>,
     /// Stable order by last-use timeline, LOD and physical slot.
@@ -359,6 +377,7 @@ impl GeometryStreamingSystem {
             max_stream_pages: Self::MAX_STREAMING_PAGES,
             voxel_asset_count: 0,
             free_root_slots: Vec::new(),
+            shared_roots: shared_root::SharedRootPool::default(),
             free_stream_slots: Vec::new(),
             resident_stream,
             lru: PageLru::default(),
@@ -489,7 +508,23 @@ impl GeometryStreamingSystem {
             &meta.page_states,
             &meta.page_dependencies,
         )?;
-        if nr == 0 || !self.reserve_roots(nr)? {
+        // Check if this small single-root, zero-streaming, non-voxel asset qualifies for dense
+        // packing into a shared 64 KiB `RootPage` (zero-race fixed-offset append).
+        let shared_candidate = if nr == 1
+            && ns == 0
+            && !meta.has_voxel_bricks
+            && meta.voxel_cluster_count == 0
+        {
+            shared_root::ParsedSmallRoot::try_parse(&meta.root_pages[0].1)
+        } else {
+            None
+        };
+        let slots_needed = match &shared_candidate {
+            Some(parsed) if self.shared_roots.fits_open_bin(parsed) => 0,
+            Some(_) => 1,
+            None => nr,
+        };
+        if nr == 0 || (slots_needed > 0 && !self.reserve_roots(slots_needed)?) {
             return Ok(None);
         }
         let reuse = self.free_asset_ids.last().copied();
@@ -569,18 +604,45 @@ impl GeometryStreamingSystem {
         })?;
 
         let mut roots = Vec::with_capacity(nr);
-        for (fixup, mut payload) in meta.root_pages {
-            let slot = self.free_root_slots.pop().unwrap();
+        if let Some(parsed) = shared_candidate {
+            let (mut fixup, _raw_payload) = meta.root_pages.into_iter().next().unwrap();
+            let free_slots = &mut self.free_root_slots;
+            let (place, allocated_new) = self
+                .shared_roots
+                .allocate(parsed, &mut fixup, || free_slots.pop())
+                .expect("reserved root slot for shared bin");
+            if allocated_new {
+                self.stats.root_pages_resident += 1;
+            }
             roots.push(RootPage {
-                slot,
-                flags: PageFlags::prepare(&mut payload, runtime_asset_id),
+                slot: place.phys_slot,
+                shared_bin: Some(place.bin_id),
+                flags: PageFlags::default(),
             });
             self.pending_root_uploads.push_back(PendingRootUpload {
                 runtime_asset_id,
-                phys_slot: slot,
-                payload,
+                phys_slot: place.phys_slot,
+                shared_bin: Some(place.bin_id),
+                payload: RootUploadPayload::Slices(place.slices),
                 fixup,
             });
+        } else {
+            for (fixup, mut payload) in meta.root_pages {
+                let slot = self.free_root_slots.pop().unwrap();
+                roots.push(RootPage {
+                    slot,
+                    shared_bin: None,
+                    flags: PageFlags::prepare(&mut payload, runtime_asset_id),
+                });
+                self.pending_root_uploads.push_back(PendingRootUpload {
+                    runtime_asset_id,
+                    phys_slot: slot,
+                    shared_bin: None,
+                    payload: RootUploadPayload::Full(payload),
+                    fixup,
+                });
+            }
+            self.stats.root_pages_resident += nr as u32;
         }
 
         let streamable_bytes: u64 = meta.page_states[nr..]
@@ -588,7 +650,6 @@ impl GeometryStreamingSystem {
             .map(|s| s.page_size as u64)
             .sum();
         self.stats.total_streamable_bytes += streamable_bytes;
-        self.stats.root_pages_resident += nr as u32;
 
         let has_voxel_bricks = meta.has_voxel_bricks || meta.voxel_cluster_count > 0;
         if has_voxel_bricks {
@@ -648,7 +709,7 @@ impl GeometryStreamingSystem {
             self.voxel_asset_count = self.voxel_asset_count.saturating_sub(1);
         }
         self.pending_root_uploads
-            .retain(|r| r.runtime_asset_id != id);
+            .retain(|r| r.runtime_asset_id != id || r.shared_bin.is_some());
         self.streamer.cancel_where(|key| key.unit_id == id);
         self.ready_stream_pages.retain(|r| {
             if r.runtime_asset_id != id {
@@ -672,9 +733,17 @@ impl GeometryStreamingSystem {
             .iter()
             .map(|s| u64::from(s.page_size))
             .sum::<u64>();
-        self.stats.root_pages_resident -= asset.num_root_pages;
-        self.free_root_slots
-            .extend(asset.roots.into_iter().map(|r| r.slot));
+        for r in asset.roots {
+            if let Some(bin_id) = r.shared_bin {
+                if let Some(reclaimed_slot) = self.shared_roots.release(bin_id) {
+                    self.free_root_slots.push(reclaimed_slot);
+                    self.stats.root_pages_resident -= 1;
+                }
+            } else {
+                self.free_root_slots.push(r.slot);
+                self.stats.root_pages_resident -= 1;
+            }
+        }
         self.free_asset_ids.push(id);
         self.revisions[id as usize] = self.revisions[id as usize].wrapping_add(1);
         deferred.push(

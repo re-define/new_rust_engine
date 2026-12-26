@@ -313,7 +313,7 @@ impl Catalog {
             let f = Family {
                 mesh: proxy.mesh,
                 policy: ClusterGeometryComponent {
-                    mode: GeometryMode::Traditional,
+                    mode: GeometryMode::ClusterLod,
                     allow_voxel_fallback: false,
                 },
                 ..family

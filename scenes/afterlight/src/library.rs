@@ -269,14 +269,13 @@ pub fn load(
                 );
                 tags |= T::HAS_SKELETON;
             }
-            if source.indexed || triangles < 256 || emitter && triangles <= 8192 && rig.is_none() {
+            let _ = source.indexed;
+            if water {
                 tags |= T::TRADITIONAL_MESH;
-                mesh.flags = MeshFlags::default();
+                mesh.flags = MeshFlags::WATER;
             } else {
                 tags |= T::CLUSTER_LOD;
-            }
-            if water {
-                mesh.flags |= MeshFlags::WATER;
+                mesh.flags |= MeshFlags::DAG_ELIGIBLE;
             }
             let paintable = mat.name == "Postal";
             let authored = assets

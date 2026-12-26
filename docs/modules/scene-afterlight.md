@@ -23,7 +23,7 @@ scenes/afterlight/
 ├── cameras/*.json           # 7 条预设漫游与基准评测镜头轨迹
 └── src/
     ├── lib.rs               # register() 入口、街区静态/烘焙自适应装配与高架轻轨无界反射轨迹
-    ├── library.rs           # glTF 城市建筑、8 套涂装 20 部件 FireflyEV NaniteAssembly 与动作库加载
+    ├── library.rs           # glTF 城市建筑、小道具全量 DAG_ELIGIBLE + CLUSTER_LOD（仅水体保留 TRADITIONAL_MESH）、8 套涂装 20 部件 FireflyEV NaniteAssembly 与动作库加载
     ├── sky.rs               # 20.65h 蓝调入夜至深夜霓虹的动态昼夜大气与街灯曲线控制器
     ├── traffic.rs           # 绿波信号灯、无死锁路口冲突矩阵、Treiber IDM 跟驰、悬挂姿态与斑马线双缓冲位图
     ├── dispatch.rs          # Helbing 社会力行人避障、来车横向闪避与 UAF 步态/翻越行为驱动 (含 review.rs)

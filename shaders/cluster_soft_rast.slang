@@ -4,6 +4,7 @@
 import common;
 #include "soft_rast_24_8.slang"
 import skinning;
+import virtual_texture;
 
 struct SoftTriPush {
     uint64_t camera_bda;
@@ -58,7 +59,9 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
     // Phase A: Transform & snap all vertices to exact 24.8 pixel grid (1/256 px).
     for (uint i = gtid.x; i < vcnt; i += 64u) {
         uint pvi = m_voff + i;
-        float3 lp = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, page_verts[pvi].pos);
+        VertexData v = page_verts[pvi];
+        float3 lp = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, v.pos);
+        applyClusterRvtFoliageTrample(cam, eff_mat_idx, model, v.uv.y, lp);
         float4 clip = mul(mvp, float4(lp, 1.0));
         if (clip.w <= 0.05) {
             sSubPx[i] = float2(0.0, 0.0);

@@ -570,7 +570,7 @@ fn group_spatial_clusters(clusters: &[TempCluster], ids: &[usize]) -> Vec<Vec<us
 /// Voxel candidates use the original surface for alpha, coverage and shading.
 pub fn bake_mesh_dag_bvh(mesh: &MeshAsset, allow_voxels: bool) -> Option<BakedClusterDag> {
     let tri_total = mesh.indices.len() / 3;
-    if tri_total < 8 || mesh.positions.is_empty() {
+    if tri_total == 0 || mesh.positions.is_empty() {
         return None;
     }
 
@@ -1061,14 +1061,16 @@ pub const DAG_BINARY_MAGIC: [u8; 4] = *b"NDAG";
 
 /// Canonical predicate determining whether a `MeshAsset` should be baked into a Unified Tri+Voxel Cluster DAG.
 /// Driven 100% by explicit `MeshFlags` (zero string-name heuristics!).
+/// Small meshes (`>= 1` triangle) pack into shared 64 KiB `RootPage`s, and `PROXY_HLOD` meshes
+/// use unified Cluster-LOD rasterization + MegaGeometry CLAS instead of a separate indexed path.
 pub fn is_dag_eligible_mesh(mesh: &MeshAsset) -> bool {
-    mesh.indices.len() >= 144
+    mesh.indices.len() >= 3
+        && !mesh.positions.is_empty()
         && mesh.flags.contains(crate::types::MeshFlags::DAG_ELIGIBLE)
         && !mesh
             .flags
             .contains(crate::types::MeshFlags::TERRAIN_TRADITIONAL)
         && !mesh.flags.contains(crate::types::MeshFlags::WATER)
-        && !mesh.flags.contains(crate::types::MeshFlags::PROXY_HLOD)
 }
 
 /// Canonical predicate determining whether a DAG-eligible `MeshAsset` should emit Unified SGGX Voxel Clusters.

@@ -69,9 +69,9 @@ crates/engine-assets/src/
 ### 3.1 顶点、网格与材质模型
 
 - **`MeshFlags(pub u32)`**：显式几何分类掩码（零字符串启发式）：
-  - `DAG_ELIGIBLE (1 << 0)`：进入统一 Cluster DAG + 8-Way BVH + Mesh Shader 管线；
+  - `DAG_ELIGIBLE (1 << 0)`：进入统一 Cluster DAG + 8-Way BVH + Mesh Shader 管线（`is_dag_eligible_mesh` 放宽至任意 `>= 1` 三角形小网格与 `PROXY_HLOD | DAG_ELIGIBLE` 远景代理网格，仅排除 `TERRAIN_TRADITIONAL` 与 `WATER`）；
   - `ALLOW_VOXEL_FALLBACK (1 << 1)`：粗层级允许向 SGGX `4×4×4` 稀疏体素砖块退化；
-  - `TERRAIN_TRADITIONAL (1 << 2)` / `WATER (1 << 3)` / `PROXY_HLOD (1 << 4)`；
+  - `TERRAIN_TRADITIONAL (1 << 2)` / `WATER (1 << 3)` / `PROXY_HLOD (1 << 4)`（远景合并/简化 HLOD 代理标记，配合 `DAG_ELIGIBLE` 走统一 Cluster-LOD 光栅与 MegaGeometry CLAS）；
   - `UV_BAKED_VERTEX_ATTRS (1 << 5)`：`uv.xy` 烘焙 `(ao, surface_class)`；
   - `RETAIN_BASE_BUFFERS (1 << 6)`：在分页 NDAG 之外保留基础顶点/索引缓冲供 RVT 俯视烘焙使用；
   - `RELEASE_CPU_AFTER_UPLOAD (1 << 7)` / `CPU_GEOMETRY_RELEASED (1 << 8)` / `BACKFACE_CULLABLE_HINT (1 << 9)`：静态非蒙皮网格冷 CPU 几何释放策略（`MeshCpuRetention::ReleaseAfterGpuUpload`）；在 GPU 与 `RayScene` 静态 BLAS 上传就绪后由 `AssetRegistry::release_mesh_cpu_geometry` 原地压缩 `Arc<MeshAsset>`（不推进变更游标），释放 `positions`/`normals`/`uvs`/`indices` 堆内存并保留包围球、标志与缓存的双面剔除判定。

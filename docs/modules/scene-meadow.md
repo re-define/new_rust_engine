@@ -45,7 +45,7 @@ $$\mathbf{n}_i = \operatorname{normalize}\!\left(\frac{\mathbf{p}_i - \mathbf{c}
 - **GPU 草丛风浪（P3）**：草丛网格经 `engine_assets::foliage::skin_foliage_mesh` 绑定 12 骨植物骨架，`FastGeoInstance` 带 `EntityTags::WIND_ANIMATED`，由共享 32 变体风场调色板在 GPU 蒙皮摆动（零 WPO、带精确运动矢量）。
 - **GPU RVT 踩踏倒伏（P3）**：夏秋两季角色每移动 $0.32\text{ m}$ 写入一个 `GpuRvtStamp::grass_trample`（复用 `HeightSculpt` 种类，`disp_delta = 0`，仅降低 `HeightDisp.z` cavity AO，强度 $0.62$、半径 $0.95\text{ m}$）。草材质带 `RVT_SAMPLE_HEIGHT | VERTEX_PALETTE` 且非 `RVT_WRITER`，顶点阶段 `rvtSampleFoliageTrample` 读取踩踏量 $\tau = \operatorname{saturate}(1.45(1 - \text{ao}))$ 与 AO 四邻差分梯度方向 $\hat{\mathbf{g}}$，按叶片高度 $v = \text{uv}.y$ 计算 $b = \tau v$：
   $$y' = y\,(1 - 0.72\,b), \qquad \mathbf{p}' = \mathbf{p} + 0.28\,b\,\mathbf{M}^{-1}(\hat g_x, 0, \hat g_z)$$
-  `geometry_vis.slang` 与 `material_resolve.slang` 使用同一公式（当前/上一帧同偏移），保证可见性与材质重建一致。季节切换（夏秋踩踏 ↔ 冬季雪印）时清空动态图章。
+  `cluster_mesh.slang`、`cluster_soft_rast.slang`、`geometry_vis.slang` 与 `material_resolve.slang` 使用同一公式（`applyClusterRvtFoliageTrample` / `rvtSampleFoliageTrample`，当前/上一帧同偏移），使全场景 100% 道具、角色与 641 株草丛统一运行在 Cluster DAG（零传统索引绘制）下仍保持可见性与材质重建完全一致。季节切换（夏秋踩踏 ↔ 冬季雪印）时清空动态图章。
 - **冬季草地 O(1) 卸载**：$w_{\text{win}} > 0.65$ 时 `MEADOW_GRASS_LAYER` 切到 `DataLayerState::Loaded`（卸下 FastGeo 页），否则 `Activated`。
 
 ---

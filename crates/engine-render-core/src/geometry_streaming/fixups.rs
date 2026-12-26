@@ -112,6 +112,7 @@ pub(super) struct PageWrites {
     root: [BufferHandle; GEOM_ROOT_BANKS],
     streaming: [BufferHandle; GEOM_STREAM_BANKS],
     pages: BTreeMap<(BufferHandle, u64), Vec<u8>>,
+    slices: BTreeMap<(BufferHandle, u64), Vec<u8>>,
     words: BTreeMap<(BufferHandle, u64), u32>,
 }
 
@@ -124,6 +125,7 @@ impl PageWrites {
             root,
             streaming,
             pages: BTreeMap::new(),
+            slices: BTreeMap::new(),
             words: BTreeMap::new(),
         }
     }
@@ -156,6 +158,23 @@ impl PageWrites {
             }
         }
         self.pages.insert(base, payload);
+    }
+
+    /// Stage a disjoint sub-page slice inside a fixed-offset shared 64 KiB `RootPage`.
+    /// Multiple registrations within the same frame coalesce monotonic `hdr.cluster_count`
+    /// updates at offset 0 so emitted `StagingCopyCmd`s remain 100% non-overlapping.
+    pub(super) fn upload_slice(&mut self, slot: Slot, byte_offset: u32, bytes: Vec<u8>) {
+        let (buf, page_base) = self.address(slot);
+        let key = (buf, page_base + u64::from(byte_offset));
+        if byte_offset == 0
+            && bytes.len() == 4
+            && let Some(existing) = self.slices.get_mut(&key)
+            && existing.len() >= 4
+        {
+            existing[..4].copy_from_slice(&bytes);
+            return;
+        }
+        self.slices.insert(key, bytes);
     }
 
     fn patch_flag(&mut self, slot: Slot, offset: usize, value: u32) {
@@ -232,7 +251,7 @@ impl PageWrites {
         staging: &mut StagingRingBuffer,
         timeline: u64,
     ) -> Result<Vec<StagingCopyCmd>> {
-        let mut copies = Vec::with_capacity(self.pages.len() + self.words.len());
+        let mut copies = Vec::with_capacity(self.pages.len() + self.slices.len() + self.words.len());
         let mut copy = |(dst_buffer, dst_offset), data: &[u8]| -> Result<()> {
             let alloc = staging
                 .allocate_and_write(data, 16)?
@@ -247,6 +266,9 @@ impl PageWrites {
             Ok(())
         };
         for (dst, payload) in self.pages {
+            copy(dst, &payload)?;
+        }
+        for (dst, payload) in self.slices {
             copy(dst, &payload)?;
         }
         for (dst, value) in self.words {

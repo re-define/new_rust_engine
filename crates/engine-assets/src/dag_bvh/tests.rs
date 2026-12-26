@@ -342,3 +342,37 @@ fn voxel_skinning_preserves_bone_indices_at_or_above_cluster_influence_limit() {
     assert!(voxel_cluster_bones.contains(&23));
     assert!(!voxel_cluster_bones.contains(&11));
 }
+
+#[test]
+fn tiny_quad_and_proxy_hlod_meshes_bake_into_cluster_dag() {
+    use crate::types::MeshFlags;
+    let mut quad = MeshAsset {
+        name: "tiny_sign_quad".into(),
+        positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
+        normals: vec![[0., 0., 1.]; 4],
+        uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+        joints: Vec::new(),
+        weights: Vec::new(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        bounds_center: [0.5, 0.5, 0.],
+        bounds_radius: 0.71,
+        bake_surface: None,
+        flags: MeshFlags::DAG_ELIGIBLE,
+    };
+    assert!(is_dag_eligible_mesh(&quad));
+    let dag = bake_mesh_dag_bvh(&quad, false).expect("2-tri quad must bake into 1-cluster DAG");
+    assert_eq!(dag.meshlets.len(), 1);
+    assert_eq!(dag.meshlets[0].triangle_count, 2);
+    assert_eq!(dag.root_group_count, 1);
+
+    // HLOD proxy meshes with DAG_ELIGIBLE also enter unified Cluster-LOD / MegaGeometry.
+    quad.flags = MeshFlags::PROXY_HLOD | MeshFlags::DAG_ELIGIBLE;
+    assert!(is_dag_eligible_mesh(&quad));
+    assert!(bake_mesh_dag_bvh(&quad, false).is_some());
+
+    // Water and traditional terrain remain excluded.
+    quad.flags = MeshFlags::DAG_ELIGIBLE | MeshFlags::WATER;
+    assert!(!is_dag_eligible_mesh(&quad));
+    quad.flags = MeshFlags::DAG_ELIGIBLE | MeshFlags::TERRAIN_TRADITIONAL;
+    assert!(!is_dag_eligible_mesh(&quad));
+}

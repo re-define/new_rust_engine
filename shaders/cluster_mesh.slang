@@ -2,6 +2,7 @@
 // Consumes slim 24-byte `VertexData` + optional 8-byte `GpuSkinVertex` side-stream + 112-byte `GpuDrawInstance`!
 import common;
 import skinning;
+import virtual_texture;
 
 struct ClusterMeshPush {
     uint64_t camera_bda;          // offset 0
@@ -92,6 +93,7 @@ void ms_main(
         uint pvi = m_voff + i;
         VertexData v = page_verts[pvi];
         float3 local_pos = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, v.pos);
+        applyClusterRvtFoliageTrample(cam, eff_mat_idx, model, v.uv.y, local_pos);
 
         ClusterVertOut o;
         o.clip_pos = mul(mvp, float4(local_pos, 1.0));
@@ -167,7 +169,9 @@ void ms_opaque(
 
     for (uint i = gtid.x; i < vcnt; i += 64u) {
         uint pvi = m_voff + i;
-        float3 local_pos = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, page_verts[pvi].pos);
+        VertexData v = page_verts[pvi];
+        float3 local_pos = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, v.pos);
+        applyClusterRvtFoliageTrample(cam, eff_mat_idx, model, v.uv.y, local_pos);
         ClusterOpaqueVertOut o;
         o.clip_pos = mul(mvp, float4(local_pos, 1.0));
         verts[i] = o;

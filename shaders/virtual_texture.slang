@@ -690,6 +690,25 @@ float rvtSampleFoliageTrample(GpuCamera cam, float2 world_xz, out float2 out_pus
     return trample;
 }
 
+// Unified Cluster DAG vertex-stage RVT foliage trample helper (matches `geometry_vis.slang` & `material_resolve.slang`).
+void applyClusterRvtFoliageTrample(GpuCamera cam, uint mat_idx, float4x4 model_rel, float uv_y, inout float3 local_pos) {
+    if (uv_y <= 0.05 || cam.rvt_table_bda == 0 || cam.cull_materials_bda == 0) return;
+    GpuMaterial mat = ((GpuMaterial*)cam.cull_materials_bda)[mat_idx];
+    uint mflags = mat.extra_slots.w;
+    if ((mflags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE | MAT_FLAG_RVT_WRITER))
+        != (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE))
+        return;
+    float3 abs_wp = mul(model_rel, float4(local_pos, 1.0)).xyz + cam.camera_world_pos.xyz;
+    float2 push_xz;
+    float trample = rvtSampleFoliageTrample(cam, abs_wp.xz, push_xz);
+    if (trample > 0.01) {
+        float bend = trample * uv_y;
+        local_pos.y *= (1.0 - 0.72 * bend);
+        float3 push_local = mul(transpose((float3x3)model_rel), float3(push_xz.x, 0.0, push_xz.y));
+        local_pos += push_local * (0.28 * bend);
+    }
+}
+
 // Per-pixel 4-tap finite-difference normal perturbation & cavity AO from paged RVT HeightDisp layer!
 // Uses the physical tile's 4px seamless border so all 4 neighbor taps never bleed across atlas pages.
 void rvtApplyHeightDetail(

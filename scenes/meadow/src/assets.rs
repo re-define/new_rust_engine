@@ -132,7 +132,7 @@ impl MeshAcc {
             indices: self.idx,
             bounds_center: [0.0; 3],
             bounds_radius: 1.0,
-            flags: MeshFlags::NONE,
+            flags: MeshFlags::DAG_ELIGIBLE,
             bake_surface: None,
         };
         mesh.compute_bounds();

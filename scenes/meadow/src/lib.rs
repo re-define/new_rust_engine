@@ -86,7 +86,7 @@ fn spawn_mesh(
     cast_shadow: bool,
     bounds_radius: f32,
 ) -> Result<EntityId> {
-    let mut tags = T::VISIBLE | T::TRADITIONAL_MESH | T::MOVABLE | T::PERSISTENT;
+    let mut tags = T::VISIBLE | T::CLUSTER_LOD | T::MOVABLE | T::PERSISTENT;
     if cast_shadow {
         tags |= T::CAST_SHADOW;
     }
@@ -209,7 +209,7 @@ fn spawn_stylized_runner(
             material: mat_id,
             skeleton: rig.id,
             tags: T::VISIBLE
-                | T::TRADITIONAL_MESH
+                | T::CLUSTER_LOD
                 | T::CAST_SHADOW
                 | T::HAS_SKELETON
                 | T::MOVABLE
@@ -938,7 +938,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
             material: grass_mat.id,
             assembly: AssetId::INVALID,
             tint: [1.0; 4],
-            tags: T::VISIBLE | T::TRADITIONAL_MESH | T::WIND_ANIMATED,
+            tags: T::VISIBLE | T::CLUSTER_LOD | T::WIND_ANIMATED,
             bounds_radius: 1.2,
             max_draw_distance_m: 260.0,
         });
