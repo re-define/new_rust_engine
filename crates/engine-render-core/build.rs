@@ -32,10 +32,9 @@ fn main() {
             fs::write(stamp, key).expect("write sampling source stamp");
         });
 
-        // Core owns the shared ray-scene vertex skinning and persistent GPU-driven
-        // TLAS patch/clear/compact shaders; feature passes live in their `render-*` crates.
+        // Core owns the persistent GPU-driven TLAS patch/clear/compact shaders, Per-Page CLAS /
+        // Cluster-BLAS / Deformed MegaGeometry kernels; feature passes live in `render-*` crates.
         engine_shader_build::compile_crate_shaders(&[
-            engine_shader_build::ShaderTarget::cs("ray_skin"),
             engine_shader_build::ShaderTarget::cs_entry(
                 "ray_scene_patch",
                 "ray_scene_update",
@@ -62,6 +61,11 @@ fn main() {
                 "cs_clas_prepare",
             ),
             engine_shader_build::ShaderTarget::cs_entry(
+                "clas_prepare_templates",
+                "clas_page_build",
+                "cs_clas_prepare_templates",
+            ),
+            engine_shader_build::ShaderTarget::cs_entry(
                 "clas_plan_move",
                 "clas_page_build",
                 "cs_clas_plan_move",
@@ -75,6 +79,21 @@ fn main() {
                 "blas_plan_move",
                 "ray_blas_assemble",
                 "cs_blas_plan_move",
+            ),
+            engine_shader_build::ShaderTarget::cs_entry(
+                "deform_select",
+                "ray_mega_deform",
+                "cs_deform_select",
+            ),
+            engine_shader_build::ShaderTarget::cs_entry(
+                "deform_skin",
+                "ray_mega_deform",
+                "cs_deform_skin",
+            ),
+            engine_shader_build::ShaderTarget::cs_entry(
+                "deform_publish",
+                "ray_mega_deform",
+                "cs_deform_publish",
             ),
             engine_shader_build::ShaderTarget::cs("reset_indirect"),
         ]);

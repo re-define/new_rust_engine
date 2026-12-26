@@ -7,7 +7,9 @@
 //      decodes `GpuVertex` directly from the resident 64/128 KiB geometry page, and marks the
 //      page hot in `geom_page_used_bits_bda` (zero `RayGeometry`/`RayAttribute` VRAM duplicate!).
 //   2) `row.batch != 0 && g.clusters == 0`: Standard KHR triangle BLAS (`uint32` indices + `RayAttribute`).
-//   3) `row.batch != 0 && g.clusters > 0`: Dynamic deformed CLAS (`uint8` indices + optional `dynamicNormals`).
+//   3) `row.batch != 0 && g.clusters > 0`: Unified `.ndag` Deformed MegaGeometry (skinned actors &
+//      wind foliage): `g.indices` -> `DeformedClusterMeta*`, `g.positions` -> 32 B `DeformedVertex*`,
+//      reading triangles & UVs directly from resident `.ndag` pages with zero attribute duplication!
 import virtual_texture;
 
 struct RayGeometry {
@@ -23,10 +25,17 @@ struct RayAttribute {
     uint normal;
     float2 uv;
 };
-
-uint rayIndex(uint64_t base, uint index) {
-    return (((uint*)base)[index >> 2] >> ((index & 3u)*8)) & 255u;
-}
+struct DeformedClusterMeta {
+    uint64_t page_bda;
+    uint packed_cluster;
+    uint vert_base;
+};
+struct DeformedVertex {
+    float3 pos;
+    uint oct_normal;
+    float3 prev_delta;
+    uint _pad0;
+};
 
 bool fetchRayTriangle(
     GpuCamera cam,
@@ -81,28 +90,45 @@ bool fetchRayTriangle(
     }
 
     RayGeometry g = *(RayGeometry*)row.batch;
-    uint3 vertices = 0;
-    if (g.clusters == 0u) {
-        // Mode 2: Standard KHR triangle BLAS (`uint32` indices, `RayAttribute*` at `g.topology`).
-        uint* idx32 = (uint*)g.indices;
-        [unroll] for (uint i = 0; i < 3; ++i) {
-            uint v = idx32[primitive * 3u + i];
-            if (v >= g.vertices) return false;
-            vertices[i] = v;
-        }
-    } else {
-        // Mode 3: Dynamic deformed CLAS (`uint8` indices + `[ClusterRange; clusters]`).
+    if (g.clusters > 0u) {
+        // Mode 3: Unified `.ndag` Deformed MegaGeometry (skinned characters & wind foliage).
         if (cluster >= g.clusters) return false;
-        uint4 range = ((uint4*)g.topology)[cluster];
-        if (primitive >= range.z) return false;
-        [unroll] for (uint i = 0; i < 3; ++i) {
-            uint v = rayIndex(g.indices, range.x + primitive * 3u + i);
-            if (v >= range.w || v + range.y >= g.vertices) return false;
-            vertices[i] = v + range.y;
+        DeformedClusterMeta cm = ((DeformedClusterMeta*)g.indices)[cluster];
+        if (cm.page_bda == 0ull) return false;
+        GpuGeomPageHeader hdr = *(GpuGeomPageHeader*)cm.page_bda;
+        uint local_c = geomPageLocalCluster(cm.packed_cluster);
+        if (local_c >= hdr.cluster_count) return false;
+        GpuMeshlet m = ((GpuMeshlet*)(cm.page_bda + uint64_t(hdr.meshlets_off)))[local_c];
+        if (primitive >= meshletTriangleCount(m)) return false;
+        markGeomPageUsed(cam, cm.packed_cluster);
+        uint packed_tri = ((uint*)(cm.page_bda + uint64_t(hdr.triangles_off)))[meshletTriangleOffset(m) + primitive];
+        uint vc = meshletVertexCount(m);
+        uint vbase = meshletVertexOffset(m);
+        VertexData* bind_verts = (VertexData*)(cm.page_bda + uint64_t(hdr.vertices_off));
+        DeformedVertex* def_verts = (DeformedVertex*)g.positions;
+        hasDeformation = true;
+        [unroll] for (uint i = 0u; i < 3u; ++i) {
+            uint li = (packed_tri >> (i * 8u)) & 0xFFu;
+            if (li >= vc || cm.vert_base + li >= g.vertices) return false;
+            DeformedVertex dv = def_verts[cm.vert_base + li];
+            pos[i] = dv.pos;
+            normalOct[i] = dv.oct_normal;
+            uv[i] = bind_verts[vbase + li].uv;
+            deformation[i] = dv.prev_delta;
         }
+        return true;
     }
 
-    RayAttribute* attr = (RayAttribute*)(g.topology + uint64_t(g.clusters) * 16ull);
+    // Mode 2: Standard KHR triangle BLAS (`uint32` indices, `RayAttribute*` at `g.topology`).
+    uint3 vertices = 0;
+    uint* idx32 = (uint*)g.indices;
+    [unroll] for (uint i = 0; i < 3; ++i) {
+        uint v = idx32[primitive * 3u + i];
+        if (v >= g.vertices) return false;
+        vertices[i] = v;
+    }
+
+    RayAttribute* attr = (RayAttribute*)g.topology;
     hasDeformation = g.dynamicNormals != 0ull;
     [unroll] for (uint i = 0; i < 3; ++i) {
         uint v = vertices[i];

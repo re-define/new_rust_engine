@@ -25,7 +25,7 @@
 
 | 源码文件 | 核心公开类型与函数 | 职责说明 |
 | :--- | :--- | :--- |
-| [`src/lib.rs`](../../crates/engine-core/src/lib.rs) | `ClusterRange`、`GeometryInput`、`splitmix64`、`ActivationBand` | 顶层导出、簇几何区间描述符、SplitMix64 混洗函数与多观察点水平迟滞激活带 |
+| [`src/lib.rs`](../../crates/engine-core/src/lib.rs) | `splitmix64`、`ActivationBand` | 顶层导出、SplitMix64 混洗函数与多观察点水平迟滞激活带 |
 | [`src/arena.rs`](../../crates/engine-core/src/arena.rs) | `CHUNK_BLOCK_BYTES (65536)`、`CHUNK_BLOCK_HEADER_BYTES (64)`、`CHUNK_BLOCK_PAYLOAD_BYTES (65472)`、`CHUNK_BLOCK_ALIGN (64)`、`BlockId`、`BlockHeader`、`WorldMemoryArena` | 64B 缓存行对齐块头、位图防双重释放与安全载荷视图的连续预分配 64 KiB 块池 |
 | [`src/handles.rs`](../../crates/engine-core/src/handles.rs) | `EntityId`、`AssetId`、`AssetHandle<T>`、`UntypedAssetRef`、`Transform`、`fnv1a_64`、`fnv1a_64_extend` | 代次句柄、64 位 FNV-1a 确定性哈希、协变强类型资产句柄与 48B Pod `Transform` |
 | [`src/tags.rs`](../../crates/engine-core/src/tags.rs) | `EntityTags`、`TagRegistry`、`tag_registry()` | 128 位实体位掩码与进程级线程安全自定义位分配器 |
@@ -46,7 +46,6 @@
 | `EntityId` | `#[repr(C)]` · **8 B** | `index: u32` (`+0`)、`generation: u32` (`+4`)；`INVALID = { index: u32::MAX, generation: 0 }`；`to_u64() = (generation << 32) \| index` |
 | `AssetHandle<T>` | `#[repr(transparent)]` · **8 B** | 封装 `AssetId(u64)`（`INVALID = 0`）+ `PhantomData<fn() -> T>`，无需 `T: Clone + Copy + Send + Sync` 即可自由复制与跨线程传递 |
 | `Transform` | `#[repr(C)]` · **48 B** | `position: [f32; 3]` + `_pad0: f32` (`0..16`)、`rotation: [f32; 4]` (`16..32`, 归一化 `xyzw` 四元数)、`scale: [f32; 3]` + `_pad1: f32` (`32..48`) |
-| `ClusterRange` | `#[repr(C)]` · **16 B** | `first_index: u32`、`first_vertex: u32`、`triangles: u32`、`vertices: u32` |
 | `EntityTags` | `#[repr(transparent)]` · **16 B** | `u128` 位图：位 `0..7` 空间流送（`MOVABLE=0`, `SPATIALLY_LOADED=1`, `PROXY_LAYER=2`, `PERSISTENT=3`）；位 `8..15` 物理（`PHYSICS_CAPABLE=8`, `PHYSICS_ACTIVE=9`, `KINEMATIC=10`, `DYNAMIC_BODY=11`, `STATIC_COLLIDER=12`）；位 `16..23` 动画移动（`HAS_SKELETON=16`, `UAF_ACTIVE=17`, `MOVER_ENABLED=18`）；位 `24..39` 渲染光照（`VISIBLE=24`, `CAST_SHADOW=25`, `TRADITIONAL_MESH=26`, `CLUSTER_LOD=27`, `VOXEL_FOLIAGE=28`, `LIGHT=29`, `LIGHT_INFINITE=30`, `WIND_ANIMATED=35`）；位 `40..128` 共 88 位由 `TagRegistry` 动态分配 |
 | `GameplayTag` | Newtype · **4 B** | `u32` 驻留句柄（`INVALID = u32::MAX`）；内部 `TagEntry` 预存 `ancestors: Vec<GameplayTag>`（`[self, parent, ...]`）实现零字符串切分层级匹配 |
 

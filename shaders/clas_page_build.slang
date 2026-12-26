@@ -34,9 +34,27 @@ struct NvTriangleClusterInfo {
     uint64_t micro_indices;
 };
 
+// Matches `VkClusterAccelerationStructureBuildTriangleClusterTemplateInfoNV` (72 B).
+struct NvTriangleClusterTemplateInfo {
+    uint id;
+    uint flags;
+    uint counts;
+    uint geometry;
+    uint strides0;
+    uint strides1;
+    uint64_t indices;
+    uint64_t vertices;
+    uint64_t geometry_buffer;
+    uint64_t micromap;
+    uint64_t micro_indices;
+    uint64_t bounds;
+};
+
 struct ClasClearPush {
     uint64_t root_clas_bda;
     uint64_t stream_clas_bda;
+    uint64_t root_tpl_bda;
+    uint64_t stream_tpl_bda;
     uint64_t slots_bda; // uint[count]: (is_root << 31) | phys_slot
     uint count;
     uint _pad0;
@@ -51,11 +69,18 @@ void cs_clas_clear_pages(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) 
     uint tagged = ((uint*)pc_clear.slots_bda)[job_idx];
     bool is_root = (tagged & PHYS_PAGE_ROOT_BIT) != 0u;
     uint phys_slot = tagged & 0x7FFFFFFFu;
-    uint64_t table = is_root ? pc_clear.root_clas_bda : pc_clear.stream_clas_bda;
-    if (table == 0ull) return;
+    uint64_t clas_table = is_root ? pc_clear.root_clas_bda : pc_clear.stream_clas_bda;
+    uint64_t tpl_table = is_root ? pc_clear.root_tpl_bda : pc_clear.stream_tpl_bda;
     uint64_t base = uint64_t(phys_slot) * 512ull;
-    for (uint c = gtid.x; c < 512u; c += 64u) {
-        ((uint64_t*)table)[base + uint64_t(c)] = 0ull;
+    if (clas_table != 0ull) {
+        for (uint c = gtid.x; c < 512u; c += 64u) {
+            ((uint64_t*)clas_table)[base + uint64_t(c)] = 0ull;
+        }
+    }
+    if (tpl_table != 0ull) {
+        for (uint c = gtid.x; c < 512u; c += 64u) {
+            ((uint64_t*)tpl_table)[base + uint64_t(c)] = 0ull;
+        }
     }
 }
 
@@ -132,6 +157,96 @@ void cs_clas_prepare(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     if (s_out_idx == 0xFFFFFFFFu) return;
 
     // Pack 4 padded uint32 triangles ([i0|i1<<8|i2<<16]) into 3 aligned uint32 words (12 tight u8 bytes).
+    uint quads = (s_tri_cnt + 3u) >> 2u;
+    uint* src_tris = (uint*)(page_bda + uint64_t(hdr.triangles_off));
+    uint* dst_words = (uint*)(pc_prep.scratch_idx_bda + uint64_t(s_idx_off));
+    for (uint q = gtid.x; q < quads; q += 64u) {
+        uint tbase = q * 4u;
+        uint p0 = (tbase + 0u < s_tri_cnt) ? src_tris[s_tri_off + tbase + 0u] : 0u;
+        uint p1 = (tbase + 1u < s_tri_cnt) ? src_tris[s_tri_off + tbase + 1u] : 0u;
+        uint p2 = (tbase + 2u < s_tri_cnt) ? src_tris[s_tri_off + tbase + 2u] : 0u;
+        uint p3 = (tbase + 3u < s_tri_cnt) ? src_tris[s_tri_off + tbase + 3u] : 0u;
+
+        uint b0  = p0 & 0xFFu;
+        uint b1  = (p0 >> 8u) & 0xFFu;
+        uint b2  = (p0 >> 16u) & 0xFFu;
+        uint b3  = p1 & 0xFFu;
+        uint b4  = (p1 >> 8u) & 0xFFu;
+        uint b5  = (p1 >> 16u) & 0xFFu;
+        uint b6  = p2 & 0xFFu;
+        uint b7  = (p2 >> 8u) & 0xFFu;
+        uint b8  = (p2 >> 16u) & 0xFFu;
+        uint b9  = p3 & 0xFFu;
+        uint b10 = (p3 >> 8u) & 0xFFu;
+        uint b11 = (p3 >> 16u) & 0xFFu;
+
+        dst_words[q * 3u + 0u] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        dst_words[q * 3u + 1u] = b4 | (b5 << 8u) | (b6 << 16u) | (b7 << 24u);
+        dst_words[q * 3u + 2u] = b8 | (b9 << 8u) | (b10 << 16u) | (b11 << 24u);
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_clas_prepare_templates(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint job_idx = gid.x;
+    if (job_idx >= pc_prep.job_count) return;
+    ClasClusterJob job = ((ClasClusterJob*)pc_prep.jobs_bda)[job_idx];
+    uint64_t page_bda = job.page_bda;
+    uint local_c = geomPageLocalCluster(job.packed_cluster);
+    GpuGeomPageHeader hdr = *(GpuGeomPageHeader*)page_bda;
+
+    if (gtid.x == 0u) {
+        s_out_idx = 0xFFFFFFFFu;
+        s_idx_off = 0u;
+        s_tri_cnt = 0u;
+        s_tri_off = 0u;
+        if (local_c < hdr.cluster_count
+            && hdr.vertices_off != 0u
+            && hdr.skin_verts_off != 0u
+            && hdr.triangles_off != 0u)
+        {
+            GpuMeshlet m = ((GpuMeshlet*)(page_bda + uint64_t(hdr.meshlets_off)))[local_c];
+            uint vc = meshletVertexCount(m);
+            uint tc = meshletTriangleCount(m);
+            if ((m.flags & MESHLET_FLAG_VOXEL_BRICKS) == 0u && vc > 0u && tc > 0u && vc <= 128u && tc <= 128u) {
+                uint quads = (tc + 3u) >> 2u;
+                uint bytes = quads * 12u;
+                uint* counters = (uint*)pc_prep.counters_bda;
+                uint idx_off;
+                InterlockedAdd(counters[1], bytes, idx_off);
+                if (idx_off + bytes <= pc_prep.max_scratch_idx_bytes) {
+                    uint out_idx;
+                    InterlockedAdd(counters[0], 1u, out_idx);
+                    s_out_idx = out_idx;
+                    s_idx_off = idx_off;
+                    s_tri_cnt = tc;
+                    s_tri_off = meshletTriangleOffset(m);
+
+                    NvTriangleClusterTemplateInfo info;
+                    info.id = job.packed_cluster;
+                    info.flags = 0u;
+                    info.counts = tc | (vc << 9u) | (1u << 24u) | (1u << 28u);
+                    info.geometry = 4u << 29u; // VK_CLUSTER_ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT_NV
+                    info.strides0 = 1u | (24u << 16u);
+                    info.strides1 = 0u;
+                    info.indices = pc_prep.scratch_idx_bda + uint64_t(idx_off);
+                    info.vertices = page_bda + uint64_t(hdr.vertices_off) + uint64_t(meshletVertexOffset(m)) * 24ull;
+                    info.geometry_buffer = 0ull;
+                    info.micromap = 0ull;
+                    info.micro_indices = 0ull;
+                    info.bounds = 0ull; // Unconstrained bounds for arbitrary runtime skin/wind deformation
+
+                    ((NvTriangleClusterTemplateInfo*)pc_prep.tri_infos_bda)[out_idx] = info;
+                    ((uint*)pc_prep.target_slots_bda)[out_idx] = job.packed_cluster;
+                }
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (s_out_idx == 0xFFFFFFFFu) return;
+
     uint quads = (s_tri_cnt + 3u) >> 2u;
     uint* src_tris = (uint*)(page_bda + uint64_t(hdr.triangles_off));
     uint* dst_words = (uint*)(pc_prep.scratch_idx_bda + uint64_t(s_idx_off));

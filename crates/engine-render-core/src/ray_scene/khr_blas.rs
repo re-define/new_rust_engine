@@ -607,6 +607,7 @@ impl RayScene {
             input.update_pipes,
             static_topology_changed,
             None,
+            None,
             cam_in_origin,
         )?;
         self.bindings = prepared_gpu.bindings_bda;

@@ -76,6 +76,7 @@ struct CompactPush {
     dst_tlas_bda: u64,
     bindings_bda: u64,
     asset_blas_table_bda: u64,
+    deform_blas_table_bda: u64,
     dyn_count: u32,
     static_base: u32,
     static_count: u32,
@@ -87,7 +88,7 @@ struct CompactPush {
     cam_z: f32,
     _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<CompactPush>() == 72);
+const _: () = assert!(std::mem::size_of::<CompactPush>() == 80);
 
 #[derive(Clone, Copy)]
 pub(crate) struct RayUpdatePipelines {
@@ -842,6 +843,7 @@ impl PersistentRayPool {
         pipelines: RayUpdatePipelines,
         static_topology_changed: bool,
         asset_blas_table: Option<(u64, BufferHandle, u32)>,
+        deform_blas_table: Option<(u64, BufferHandle)>,
         cam_in_origin: glam::Vec3,
     ) -> Result<PreparedGpuTlas> {
         if self.gpu.is_none() {
@@ -1024,12 +1026,13 @@ impl PersistentRayPool {
         }
 
         // 4. Deterministically compact `[0..dyn_count)` + `[RAY_DYN_RESERVED..static_high_water)`
-        //    into `compact_tlas_buf` (`GpuOnly`), resolving indirect `.ndag` BLAS handles & CLOD tiers!
+        //    into `compact_tlas_buf` (`GpuOnly`), resolving indirect `.ndag` static & deformed BLAS handles!
         let compact_pc = CompactPush {
             src_tlas_bda: gpu.tlas.device_address,
             dst_tlas_bda: gpu.compact_tlas.device_address,
             bindings_bda: gpu.bindings.device_address,
             asset_blas_table_bda: asset_blas_table.map_or(0, |(bda, _, _)| bda),
+            deform_blas_table_bda: deform_blas_table.map_or(0, |(bda, _)| bda),
             dyn_count,
             static_base: RAY_DYN_RESERVED as u32,
             static_count,
@@ -1047,6 +1050,9 @@ impl PersistentRayPool {
             (bindings_id, RdgBufferUsage::ComputeStorageWrite),
         ];
         if let Some((_, handle, _)) = asset_blas_table {
+            compact_deps.push((rdg.track_buffer(handle), RdgBufferUsage::ComputeStorageRead));
+        }
+        if let Some((_, handle)) = deform_blas_table {
             compact_deps.push((rdg.track_buffer(handle), RdgBufferUsage::ComputeStorageRead));
         }
         rdg.add_system(

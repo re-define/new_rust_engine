@@ -121,6 +121,7 @@ impl GeometryStreamingSystem {
                     phys_slot: root.phys_slot,
                     cluster_base: root.cluster_base,
                     cluster_count: root.cluster_count,
+                    has_skin: asset.has_skin_stream,
                 });
             }
             self.stats.pages_uploaded_this_frame += 1;
@@ -248,11 +249,13 @@ impl GeometryStreamingSystem {
             });
             self.lru.touch(slot, lod_level.into(), None, timeline);
             self.revisions[aid] = self.revisions[aid].wrapping_add(1);
+            let has_skin = asset.has_skin_stream;
             self.pending_clas_events.push(PageClasEvent::Installed {
                 is_root: false,
                 phys_slot: slot,
                 cluster_base: 0,
                 cluster_count,
+                has_skin,
             });
             if pinned_ray {
                 pinned_installed += 1;

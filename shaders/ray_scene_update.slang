@@ -74,6 +74,7 @@ struct CompactPush {
     uint64_t dst_tlas_bda;
     uint64_t bindings_bda;
     uint64_t asset_blas_table_bda;
+    uint64_t deform_blas_table_bda;
     uint dyn_count;
     uint static_base;
     uint static_count;
@@ -102,26 +103,39 @@ void cs_compact_tlas(uint3 tid : SV_DispatchThreadID) {
         ? i
         : (pc_compact.static_base + (i - pc_compact.dyn_count));
     RayInstance inst = ((RayInstance*)pc_compact.src_tlas_bda)[src_slot];
-    // Indirect `.ndag` MegaGeometry BLAS resolution with GPU-driven 3-tier distance CLOD!
-    if (pc_compact.asset_blas_table_bda != 0ull && (inst.blas & 0x8000000000000000ull) != 0ull) {
-        uint aid = uint(inst.blas & 0x7FFFFFFFull);
-        uint tiers = max(pc_compact.clod_tier_count, 1u);
-        uint tier = 0u;
-        if (tiers >= 3u) {
-            float dx = inst.transform[3] - pc_compact.cam_x;
-            float dy = inst.transform[7] - pc_compact.cam_y;
-            float dz = inst.transform[11] - pc_compact.cam_z;
-            float d2 = dx * dx + dy * dy + dz * dz;
-            // Near < 35 m -> Tier 0 (finest), Mid 35..100 m -> Tier 1, Far >= 100 m -> Tier 2.
-            tier = (d2 < 1225.0) ? 0u : ((d2 < 10000.0) ? 1u : 2u);
+    // Indirect `.ndag` MegaGeometry BLAS resolution:
+    //   bit 63: Static 3-tier distance CLOD Cluster-BLAS (`asset_blas_table`)
+    //   bit 62: Unified Deformed MegaGeometry Cluster-BLAS (`deform_blas_table`)
+    if ((inst.blas & 0x8000000000000000ull) != 0ull) {
+        if (pc_compact.asset_blas_table_bda != 0ull) {
+            uint aid = uint(inst.blas & 0x7FFFFFFFull);
+            uint tiers = max(pc_compact.clod_tier_count, 1u);
+            uint tier = 0u;
+            if (tiers >= 3u) {
+                float dx = inst.transform[3] - pc_compact.cam_x;
+                float dy = inst.transform[7] - pc_compact.cam_y;
+                float dz = inst.transform[11] - pc_compact.cam_z;
+                float d2 = dx * dx + dy * dy + dz * dz;
+                // Near < 35 m -> Tier 0 (finest), Mid 35..100 m -> Tier 1, Far >= 100 m -> Tier 2.
+                tier = (d2 < 1225.0) ? 0u : ((d2 < 10000.0) ? 1u : 2u);
+            }
+            uint64_t* tbl = (uint64_t*)pc_compact.asset_blas_table_bda;
+            uint base = aid * tiers;
+            uint64_t resolved = tbl[base + tier];
+            if (resolved == 0ull && tier != 0u) {
+                resolved = tbl[base];
+            }
+            inst.blas = resolved;
+        } else {
+            inst.blas = 0ull;
         }
-        uint64_t* tbl = (uint64_t*)pc_compact.asset_blas_table_bda;
-        uint base = aid * tiers;
-        uint64_t resolved = tbl[base + tier];
-        if (resolved == 0ull && tier != 0u) {
-            resolved = tbl[base];
+    } else if ((inst.blas & 0x4000000000000000ull) != 0ull) {
+        if (pc_compact.deform_blas_table_bda != 0ull) {
+            uint pose_slot = uint(inst.blas & 0x3FFFFFFFull);
+            inst.blas = ((uint64_t*)pc_compact.deform_blas_table_bda)[pose_slot];
+        } else {
+            inst.blas = 0ull;
         }
-        inst.blas = resolved;
     }
     ((RayInstance*)pc_compact.dst_tlas_bda)[i] = inst;
 }

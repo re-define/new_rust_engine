@@ -36,7 +36,7 @@ crates/engine-rhi-vulkan/src/
 ├── rhi_thread/                 # 独立提交线程、4-Timeline 同步状态机、双路径纹理上传、状态去重与 Present
 ├── validation/                 # ResourceValidation 代际资源存活账本、BDA 区间树、audit_pass 预折叠校验、别名与 BC 块边界逐帧审计
 ├── ray_tracing.rs              # VK_KHR_acceleration_structure RayBottomLevel 与 64B RayInstance
-├── mega/                       # VK_NV_cluster_acceleration_structure rev 4 全原语 (abi/build/shared) + VK_NV_partitioned_acceleration_structure rev 1 (ptlas.rs) 与 RayTopLevel
+├── mega/                       # VK_NV_cluster_acceleration_structure rev 4 全原语 (abi/build) + VK_NV_partitioned_acceleration_structure rev 1 (ptlas.rs) 与 RayTopLevel
 └── vulkan_interop.rs           # 供 render-ngx 原生 SDK 使用的窄原始句柄桥接层
 ```
 
@@ -75,7 +75,7 @@ crates/engine-rhi-vulkan/src/
 
 - 手写 `VK_NV_cluster_acceleration_structure` (rev 4, 基址 `1_000_569_000`) 完整间接构建描述符：`TriangleClusterInfo` (`op = 2`, **64 B**)、`Template` (`op = 3`, **72 B**)、`Instantiate` (`op = 4`, **32 B**)、`Bottom` (`op = 1`, **16 B**)、`MoveObjectsInfo` (`op = 0`, **8 B**)，通过 `NvIndirectBuild` 完整支持 `IMPLICIT_DESTINATIONS` / `EXPLICIT_DESTINATIONS` / `COMPUTE_SIZES`、紧缩搬移 `MOVE_OBJECTS`、自定义 32-bit `clusterID` 与 GPU 间接 `count_address`。
 - 手写 `VK_NV_partitioned_acceleration_structure` (rev 1, 基址 `1_000_570_000`) 设备探针与 `PtlasTopLevel`（`PtlasIndirectCommand` **24 B**、`PtlasWriteInstance` **104 B**、`PtlasUpdateInstance` **16 B**、`PtlasWritePartitionTranslation` **16 B**、`PTLAS_PARTITION_GLOBAL = u32::MAX`），支持空间分区增量原地更新（`src_as = dst_as`）且其 `address` 直接由 `RayQuery` 零改动消费。
-- 每个几何资产仅编译 1 次只读 `SharedClusterTemplate`；`RayTopLevel::prepare_from_gpu_buffer` 为非 PTLAS 硬件保留 GPU 压紧 `RayInstance` 直驱与 `ALLOW_UPDATE` 跨帧 TLAS Refit 回退。
+- 所有静态与变形（蒙皮/风场）MegaGeometry 簇构建、模板编译、实例化与 Cluster-BLAS 组装统一通过零冗余 `NvIndirectBuild` 执行；`RayTopLevel::prepare_from_gpu_buffer` 为非 PTLAS 硬件保留 GPU 压紧 `RayInstance` 直驱与 `ALLOW_UPDATE` 跨帧 TLAS Refit 回退。
 
 ---
 

@@ -170,8 +170,10 @@ pub(crate) struct DagAssetRayInfo {
     pub(crate) min_voxel_error: f32,
     pub(crate) bounds_radius: f32,
     pub(crate) root_uploaded: bool,
+    pub(crate) root_clusters: u32,
     pub(crate) resident_clusters: u32,
     pub(crate) multi_tier: bool,
+    pub(crate) has_skin_stream: bool,
 }
 
 struct RegisteredDagAsset {
@@ -186,9 +188,11 @@ struct RegisteredDagAsset {
     page_dependencies: Vec<u32>,
     num_root_pages: u32,
     root_pages_uploaded: u32,
+    root_clusters: u32,
     resident_clusters: u32,
     num_streaming_pages: u32,
     has_voxel_bricks: bool,
+    has_skin_stream: bool,
     min_voxel_error: f32,
     bounds_radius: f32,
     multi_tier: bool,
@@ -570,8 +574,10 @@ impl GeometryStreamingSystem {
             min_voxel_error: asset.min_voxel_error,
             bounds_radius: asset.bounds_radius,
             root_uploaded: asset.root_pages_uploaded >= asset.num_root_pages,
+            root_clusters: asset.root_clusters.max(1),
             resident_clusters: asset.resident_clusters.max(1),
             multi_tier: asset.multi_tier,
+            has_skin_stream: asset.has_skin_stream,
         })
     }
 
@@ -920,9 +926,11 @@ impl GeometryStreamingSystem {
             page_dependencies: meta.page_dependencies,
             num_root_pages: meta.num_root_pages,
             root_pages_uploaded: 0,
+            root_clusters,
             resident_clusters: root_clusters,
             num_streaming_pages: meta.num_streaming_pages,
             has_voxel_bricks,
+            has_skin_stream: meta.has_skin_stream,
             min_voxel_error,
             bounds_radius,
             multi_tier,

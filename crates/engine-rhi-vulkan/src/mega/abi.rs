@@ -388,15 +388,6 @@ impl ClusterBuildLimits {
         });
         s
     }
-
-    pub const fn single(self) -> Self {
-        Self {
-            count: 1,
-            total_tri: self.max_tri,
-            total_vert: self.max_vert,
-            ..self
-        }
-    }
 }
 
 /// `VkClusterAccelerationStructureBuildTriangleClusterInfoNV` (64 B).

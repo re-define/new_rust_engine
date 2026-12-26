@@ -589,10 +589,10 @@ impl RenderSystemGraph {
                     enabled = rays.any();
                     if enabled {
                         struct RayCorePipelines {
-                            skin: engine_rhi::PipelineHandle,
                             update: crate::ray_scene::RayUpdatePipelines,
                             clas: crate::geometry_streaming::ClasPipelines,
                             blas: crate::ray_scene::BlasPipelines,
+                            deform: crate::ray_scene::DeformPipelines,
                         }
                         let pipes = scene.shared.features.get_or_init::<RayCorePipelines>(|| {
                             use engine_rhi::RayTracingBackend;
@@ -600,7 +600,6 @@ impl RenderSystemGraph {
                                 let h = scene.shared.pipeline_registry.compile_compute_batch(
                                     frame.workers,
                                     &[
-                                        ("ray_skin", crate::shaders::RAY_SKIN_COMP),
                                         ("ray_scene_patch", crate::shaders::RAY_SCENE_PATCH_COMP),
                                         ("ray_scene_clear", crate::shaders::RAY_SCENE_CLEAR_COMP),
                                         (
@@ -612,32 +611,43 @@ impl RenderSystemGraph {
                                             crate::shaders::CLAS_CLEAR_PAGES_COMP,
                                         ),
                                         ("clas_prepare", crate::shaders::CLAS_PREPARE_COMP),
+                                        (
+                                            "clas_prepare_templates",
+                                            crate::shaders::CLAS_PREPARE_TEMPLATES_COMP,
+                                        ),
                                         ("clas_plan_move", crate::shaders::CLAS_PLAN_MOVE_COMP),
                                         ("blas_select", crate::shaders::BLAS_SELECT_COMP),
                                         ("blas_plan_move", crate::shaders::BLAS_PLAN_MOVE_COMP),
+                                        ("deform_select", crate::shaders::DEFORM_SELECT_COMP),
+                                        ("deform_skin", crate::shaders::DEFORM_SKIN_COMP),
+                                        ("deform_publish", crate::shaders::DEFORM_PUBLISH_COMP),
                                     ],
                                 )?;
                                 Ok(RayCorePipelines {
-                                    skin: h[0],
                                     update: crate::ray_scene::RayUpdatePipelines {
-                                        patch: h[1],
-                                        clear: h[2],
-                                        compact: h[3],
+                                        patch: h[0],
+                                        clear: h[1],
+                                        compact: h[2],
                                     },
                                     clas: crate::geometry_streaming::ClasPipelines {
-                                        clear_pages: h[4],
-                                        prepare: h[5],
+                                        clear_pages: h[3],
+                                        prepare: h[4],
+                                        prepare_templates: h[5],
                                         plan_move: h[6],
                                     },
                                     blas: crate::ray_scene::BlasPipelines {
                                         select: h[7],
                                         plan_move: h[8],
                                     },
+                                    deform: crate::ray_scene::DeformPipelines {
+                                        select: h[9],
+                                        skin: h[10],
+                                        publish: h[11],
+                                    },
                                 })
                             } else {
                                 let null = engine_rhi::PipelineHandle::null();
                                 Ok(RayCorePipelines {
-                                    skin: null,
                                     update: crate::ray_scene::RayUpdatePipelines {
                                         patch: null,
                                         clear: null,
@@ -646,11 +656,17 @@ impl RenderSystemGraph {
                                     clas: crate::geometry_streaming::ClasPipelines {
                                         clear_pages: null,
                                         prepare: null,
+                                        prepare_templates: null,
                                         plan_move: null,
                                     },
                                     blas: crate::ray_scene::BlasPipelines {
                                         select: null,
                                         plan_move: null,
+                                    },
+                                    deform: crate::ray_scene::DeformPipelines {
+                                        select: null,
+                                        skin: null,
+                                        publish: null,
                                     },
                                 })
                             }
@@ -666,6 +682,10 @@ impl RenderSystemGraph {
                         let surfaces = &scene.world.surfaces;
                         let asset_dag_id = &scene.world.asset_dag_id;
                         let geom_streaming = &mut scene.world.geom_streaming;
+                        let skins_buf = (
+                            scene.slots.frame_bufs[slot].skins_gpu_buf.handle,
+                            scene.slots.frame_bufs[slot].skins_gpu_buf.device_address,
+                        );
                         scene.world.rays.prepare(
                             &scene.shared.device,
                             &mut gpu,
@@ -675,13 +695,11 @@ impl RenderSystemGraph {
                                 scene_origin,
                                 surface_edits: surfaces.pool_edits,
                                 wind: config.options.ray_wind,
-                                skin: (
-                                    pipes.skin,
-                                    scene.slots.frame_bufs[slot].skins_gpu_buf.device_address,
-                                ),
+                                skins_buf,
                                 update_pipes: pipes.update,
                                 clas_pipes: pipes.clas,
                                 blas_pipes: pipes.blas,
+                                deform_pipes: pipes.deform,
                                 geom_streaming,
                                 asset_dag_id,
                                 root_table_bda,

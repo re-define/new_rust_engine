@@ -4,7 +4,6 @@
 mod abi;
 mod build;
 mod ptlas;
-mod shared;
 #[cfg(test)]
 mod tests;
 mod tlas;
@@ -14,15 +13,11 @@ pub use abi::{
     Bottom, ClusterBuildLimits, ClusterBuildSizes, ClusterOp, ClusterOpMode, ClusterType,
     Instantiate, MegaDevice, MoveObjectsInfo, Template, TriangleClusterInfo,
 };
-pub use build::{
-    AccelerationBuild, BuildResources, ClusterRange, GeometryInput, NvIndirectBuild,
-    ResidentClusters,
-};
+pub use build::{AccelerationBuild, BuildResources, NvIndirectBuild};
 pub(crate) use ptlas::PtlasFeatures;
 pub use ptlas::{
     PTLAS_PARTITION_GLOBAL, PtlasConfig, PtlasDevice, PtlasIndirectCommand, PtlasOp,
     PtlasTopLevel, PtlasUpdateInstance, PtlasWriteInstance, PtlasWritePartitionTranslation,
     ptlas_instance_flags,
 };
-pub use shared::{SharedClusterInstances, SharedClusterTemplate, SharedScratchPool};
 pub use tlas::{RayInstance, RayTopLevel};

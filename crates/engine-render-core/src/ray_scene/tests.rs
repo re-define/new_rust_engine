@@ -1,42 +1,26 @@
-use super::skinned::instance_parts;
+use super::dag_blas::{DAG_BLAS_TAG_BIT, DagBlasPool};
+use super::deformed_mega::{
+    DEFORM_BLAS_TAG_BIT, DeformedMegaPool, WIND_INNER_M, WIND_OUTER_M, wind_strength,
+};
 use super::static_emit::static_row_transform;
 use super::*;
 
 #[test]
-fn articulated_instances_are_all_or_nothing_and_match_palette_skinning() {
-    use glam::Vec3;
-    let model = Mat4::from_rotation_y(0.75) * Mat4::from_translation(Vec3::Z * 11.);
-    let parts = [(0, 15), (2, 21)];
-    let mut pose = [
-        Mat4::IDENTITY,
-        Mat4::IDENTITY,
-        Mat4::from_translation(Vec3::X),
-    ];
-    let mut output = Vec::new();
-    let mut emit = |m: Mat4, b, joint| output.push((m, b, joint));
-    assert!(!instance_parts(&[], model, &pose, &mut emit));
-    assert!(!instance_parts(&parts, model, &pose[..2], &mut emit));
-    let wrist = pose[2];
-    pose[2] = Mat4::ZERO;
-    assert!(!instance_parts(&parts, model, &pose, &mut emit));
-    pose[2] = wrist;
-    assert!(instance_parts(&parts, model, &pose, &mut emit));
-    assert_eq!(output, vec![(model, 15, 0), (model * wrist, 21, 2)]);
-}
+fn indirect_blas_tags_and_wind_strength_are_disjoint_and_monotonic() {
+    let static_tag = DagBlasPool::encode_indirect_blas(42);
+    let deform_tag = DeformedMegaPool::encode_indirect_blas(42);
+    assert_ne!(static_tag & DAG_BLAS_TAG_BIT, 0);
+    assert_eq!(static_tag & DEFORM_BLAS_TAG_BIT, 0);
+    assert_ne!(deform_tag & DEFORM_BLAS_TAG_BIT, 0);
+    assert_eq!(deform_tag & DAG_BLAS_TAG_BIT, 0);
+    assert_eq!(DeformedMegaPool::pose_header_bda(0x1000, 3), 0x1000 + 3 * 48);
 
-#[test]
-fn removing_a_sibling_cannot_invalidate_a_reloaded_blas() {
-    let a = AssetId::from_path("a");
-    let b = AssetId::from_path("b");
-    let mut table = HashMap::from([(a, 1), (b, 2)]);
-    let mut group = vec![a, b];
-    assert!(!detach(&mut table, &mut group, |id| id == a));
-    assert_eq!(table, HashMap::from([(b, 2)]));
-    table.insert(a, 3);
-    assert!(detach(&mut table, &mut group, |id| id == b));
-    assert_eq!(table, HashMap::from([(a, 3)]));
-    assert!(detach(&mut table, &mut vec![a], |_| true));
-    assert!(table.is_empty());
+    assert_eq!(wind_strength(0.0), 1.0);
+    assert_eq!(wind_strength(WIND_INNER_M), 1.0);
+    assert_eq!(wind_strength(WIND_OUTER_M), 0.0);
+    assert_eq!(wind_strength(WIND_OUTER_M + 5.0), 0.0);
+    let mid = wind_strength(0.5 * (WIND_INNER_M + WIND_OUTER_M));
+    assert!((mid - 0.5).abs() < 1e-6);
 }
 
 #[test]
