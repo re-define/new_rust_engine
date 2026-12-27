@@ -1,14 +1,14 @@
 ---
-description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代码清理、文档同步更新、远端交付与构建缓存清理准则
+description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代码清理、文件与函数粒度拆分、文档同步更新、远端交付与构建缓存清理准则
 ---
 
 # NewRustEngine Agent 工程与重构准则 (`AGENTS.md`)
 
-本文件是所有在本仓库工作的 AI Agent 必须无条件遵守的最高工程契约。每次执行重构、性能优化、架构演进、数据结构调整或功能改进时，必须按以下**六条铁律**逐项闭环，缺一不可。
+本文件是所有在本仓库工作的 AI Agent 必须无条件遵守的最高工程契约。每次执行重构、性能优化、架构演进、数据结构调整或功能改进时，必须按以下**七条铁律**逐项闭环，缺一不可。
 
 ---
 
-## 一、 每次重构、改进与交付的六条强制铁律
+## 一、 每次重构、改进与交付的七条强制铁律
 
 ### 1. 确认所有相关实现 100% 迁移到新接口（Zero Partial Migrations）
 - 每当新增、修改或替换任何接口、数据结构、协议或布局（包括但不限于 Rust Trait、ECS `Component` / `Relationship` / `Message`、GPU C-ABI 结构体、Push Constant、材质纹理槽位、位掩码标志、RDG `GraphProduct` 名称、离线归档格式）时，**必须全仓检索所有关联代码**：
@@ -40,14 +40,19 @@ description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代�
 - **开放扩展优先**：新增着色分桶、实体标签、语义 GameplayTag、UI 控制命令、遥测面板、渲染黑板槽位、世界快照提取器或 Studio 检视器时，优先使用现有开放注册表与泛型契约（`TagRegistry`、`GameplayTagRegistry`、`MaterialPassRegistry`、`BlackboardSlot`、`WorldExtractor` / `SnapshotExtensions`、`UiCommand`、`TelemetrySections`、`StudioPanel`），不在底层包堆砌封闭业务枚举。
 - **Rust ↔ Slang C-ABI 锁步一致**：凡修改跨 CPU/GPU 共享结构体或布局常量，必须同步更新 [`crates/engine-gpu-abi/src/lib.rs`](crates/engine-gpu-abi/src/lib.rs) 与 [`crates/engine-shader-build/src/structs.rs`](crates/engine-shader-build/src/structs.rs)，确保 Vulkan Scalar Layout 下零隐式填充并通过全部编译期 `size_of` 与 `offset_of!` 断言。
 
-### 4. 编译、测试与真机资源零故障校验（Build, Test & GPU Resource Validation）
+### 4. 控制文件与函数粒度：先审拆分，非必要不构造超大文件或超长函数（Modular Granularity & Anti-Monolith Discipline）
+- **动笔前先做拆分判定**：在新建源文件、大幅扩充既有文件，或编写/扩展函数前，若预估单个生产源文件将超过约 **600–800 行**，或单个函数将超过约 **120–150 行**（或混合 2 个以上独立职责/管线阶段），**必须先确认该文件与函数能否按职责边界、数据类型或执行阶段自然拆分为高内聚的子模块与辅助函数**。
+- **非必要不构造超大文件或巨型函数**：仅在确有强工程必要性时（如不可割裂的单源 ABI/常量声明表、拆开会破坏所有权借用或热路径局部性的紧耦合核心循环、或单入口着色器连续寄存器管线）才允许构造超大文件或长函数；严禁把数据结构定义、缓存/内存分配、核心算法、GPU 录制与数百行 `#[cfg(test)]` 堆砌进同一个巨型文件或“上帝函数”（大段单元测试默认应独立至同名 `tests.rs` 或 `tests/` 子目录）。
+- **克制且高内聚的拆分原则**：拆分必须服务于可读性、可维护性与增量编译清晰度，保持接口窄而直观，避免为凑行数强行制造碎片文件或破坏 Crate 内部紧耦合封装。
+
+### 5. 编译、测试与真机资源零故障校验（Build, Test & GPU Resource Validation）
 - 代码改进与清理后必须依次通过：
   1. `cargo clippy --workspace --all-targets -- -D warnings`（零警告）
   2. `cargo test -p engine-runtime --test module_boundaries`（架构边界零违规）
   3. 受影响模块及全工作区单元/集成测试（注意 `engine-uaf` 测试通过 `include_str!` 直接编译验证 `docs/modules/engine-uaf.md` 与 `docs/modules/engine-mover.md` 中的 JSON 动画图示例）
   4. 凡涉及 RHI、RDG、GPUScene、流送或着色器的改动，必须在真机运行 `citadel-studio --scene afterlight --validate-resources --benchmark 40` 与 `--scene meadow --validate-resources --benchmark 60`，确认 **`faults: 0`** 且队列 `overflow = 0`；涉及画面表现的改动须导出静帧或关键帧目视核验无裂缝/闪烁/伪影。
 
-### 5. 每次改进后必须同步更新所有相关文档（Mandatory Documentation Sync After Every Improvement）
+### 6. 每次改进后必须同步更新所有相关文档（Mandatory Documentation Sync After Every Improvement）
 - **代码与文档同批次强制闭环**：每次完成架构重构、性能优化、算法升级、数据结构/ABI 调整或功能改进后，**必须在同一提交批次内同步更新所有相关技术文档**，严禁“只改代码、不改文档”或留待后续补写：
   - **受影响的模块手册**：逐一更新对应 Crate 的 `docs/modules/<crate>.md`（同步修正职责定位、真实源码文件树、数据结构字节大小与位域、接口签名、算法流程与数学公式；新增或删除 Crate 时同步增删模块手册）；
   - **全局架构、ABI、契约与审计文档**：
@@ -57,7 +62,7 @@ description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代�
     - 凡修复或演进了已登记的审计项，同步更新 [`docs/architecture-audit.md`](docs/architecture-audit.md)，绝不保留与现实代码脱节的过时描述；
   - **文档契约与仓库整洁**：凡改动动画/移动文档必须重跑 `cargo test -p engine-uaf` 确认内嵌 JSON 图示例通过编译测试；禁止向仓库提交临时基准 `.csv` 文件。
 
-### 6. 原子化提交、推送到远端并清理本地无用编译缓存（Commit, Push & Clean Build Cache）
+### 7. 原子化提交、推送到远端并清理本地无用编译缓存（Commit, Push & Clean Build Cache）
 - **每次重构或改进任务结束前必须推送到远端，并在推送成功后清理本地无用编译缓存**：
   1. 运行 `git status --short` 与 `git diff --stat` 逐文件核查变更集（确认代码清理与**所有相关文档更新**均已包含在内）；
   2. **显式按文件路径执行 `git add <paths...>`**（严禁盲目 `git add -A` / `git add .` 误将本地未跟踪目录、`target/`、临时截图视频或 `.csv` 纳入版本库）；
