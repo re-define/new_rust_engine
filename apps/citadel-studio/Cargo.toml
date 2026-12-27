@@ -21,17 +21,3 @@ render-ngx.workspace = true
 scene-afterlight = { path = "../../scenes/afterlight" }
 scene-meadow = { path = "../../scenes/meadow" }
 serde_json.workspace = true
-
-[dev-dependencies]
-engine-assets.workspace = true
-engine-core.workspace = true
-engine-mover.workspace = true
-engine-render-core.workspace = true
-engine-rhi-vulkan.workspace = true
-engine-uaf.workspace = true
-glam.workspace = true
-raw-window-handle.workspace = true
-tempfile.workspace = true
-
-[target.'cfg(windows)'.dev-dependencies]
-windows-sys.workspace = true

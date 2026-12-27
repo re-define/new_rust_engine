@@ -1,6 +1,7 @@
 //! Install pinned roots and dependency-ready stream pages in budget order.
-use super::fixups::{PageWrites, Slot};
+use super::fixups::{PageFlags, PageWrites, Slot};
 use super::*;
+use engine_assets::FixupChunk;
 use std::cmp::Reverse;
 
 // The staging ring aligns each upload to at least 16 bytes. Reserve the

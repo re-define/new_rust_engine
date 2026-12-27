@@ -26,7 +26,7 @@ scenes/afterlight/
     ├── library.rs           # glTF 城市建筑、小道具全量 DAG_ELIGIBLE + CLUSTER_LOD（仅水体保留 TRADITIONAL_MESH）、8 套涂装 20 部件 FireflyEV NaniteAssembly 与动作库加载
     ├── sky.rs               # 20.65h 蓝调入夜至深夜霓虹的动态昼夜大气与街灯曲线控制器 (带步长脏检查免稳态冗余写)
     ├── traffic/             # 绿波信号灯、无死锁路口冲突矩阵、Treiber IDM 跟驰、悬挂姿态与斑马线双缓冲位图 (mod.rs / board.rs / sim.rs / tests.rs)
-    ├── dispatch.rs          # Helbing 社会力行人避障、来车横向闪避与 UAF 步态/翻越行为驱动 (含 review.rs)
+    ├── dispatch/            # 行人路径规划、社会力避障与 UAF 步态/翻越行为驱动 (mod.rs, route.rs, steering.rs, review.rs, tests.rs)
     └── combat/              # 12 秒四幕双人武术动作状态机、武器插槽挂载、程序化战斗片段与 5 套战斗 Niagara 技能预设 (mod.rs / clips.rs / vfx_presets.rs)
 ```
 

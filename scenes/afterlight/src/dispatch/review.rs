@@ -2,8 +2,10 @@
 //! addressed by simulation tick. Seeking with an actor checkpoint needs no
 //! extra scene cursor. No entity transforms or joint rotations are written here.
 use super::*;
-use engine_sim::AgentGraphStep;
+use engine_mover::MoverInputCmd;
+use engine_sim::{AgentBehavior, AgentGraphStep, AgentMotion, AgentUpdate};
 use engine_uaf::{EvaluationGraph, GraphDrive};
+use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

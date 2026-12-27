@@ -23,7 +23,7 @@
 | 源码文件 | 核心公开类型 | 职责说明 |
 | :--- | :--- | :--- |
 | [`src/lib.rs`](../../crates/engine-jobs/src/lib.rs) | 顶层重导出 | 统一导出 `WorkerPool`、DAG、`IoPool`、`PageStreamer` 与 `TripleBuffer` |
-| [`src/pool.rs`](../../crates/engine-jobs/src/pool.rs) | `JobPriority`、`CoreAffinityPolicy`、`PoolConfig`、`TaskContext`、`PoolStats`、`WorkerPool`、`JobScope` | 工作线程池生命周期、物理核亲和绑定、自适应自旋休眠、嵌套泵送及 `parallel_for` / `count_chunks_mut` / `try_map_chunks` / `try_map_mut` |
+| [`src/pool/`](../../crates/engine-jobs/src/pool/) (`mod.rs` / `worker.rs` / `parallel.rs` / `tests.rs`) | `JobPriority`、`CoreAffinityPolicy`、`PoolConfig`、`TaskContext`、`PoolStats`、`WorkerPool`、`JobScope` | 工作线程池生命周期与物理核亲和绑定 (`mod.rs`)、Chase-Lev 窃取循环与自适应自旋休眠 (`worker.rs`)、`ScopeLatch` / `JobScope` 及 `parallel_for` / `count_chunks_mut` / `try_map_*` (`parallel.rs`) |
 | [`src/dag.rs`](../../crates/engine-jobs/src/dag.rs) | `JobDep`、`JobHandle<T>`、`JobNodeId`、`ScopedJobGraph` | 引用计数驱动的 `'static` 异步依赖句柄与 `'scope` 栈借用零屏障 DAG 执行器 |
 | [`src/io.rs`](../../crates/engine-jobs/src/io.rs) + [`src/io/worker.rs`](../../crates/engine-jobs/src/io/worker.rs) | `IoPool`、`IoLane`、`IoRequest`、`IoReceipt`、`IoTicket<T>`、`IoContext`、`IoStats` | 多车道预约配额、单次原子结算许可 `Permit`、线性老化优先队列与线程局部文件句柄缓存 |
 | [`src/streamer.rs`](../../crates/engine-jobs/src/streamer.rs) | `PageStreamerConfig`、`PageStreamerStats`、`ReadyPage<K, P>`、`PageStreamer<K, P>` | 世代隔离异步流送队列、帧安装限流与页数/字节双上限 LRU 驱逐器 |

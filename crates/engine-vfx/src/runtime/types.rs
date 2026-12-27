@@ -1,0 +1,155 @@
+//! Runtime handles, data channel events, emitter state, and ribbon/lightning structs.
+
+use crate::asset::VfxSystemId;
+use engine_core::EntityId;
+use glam::{DVec3, Quat, Vec3};
+use std::collections::VecDeque;
+
+/// Opaque generational handle to a live spawned VFX system instance in `VfxWorld`.
+/// Low 32 bits = slot index; high 32 bits = non-zero generation counter (O(1) lookup).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VfxInstanceHandle(pub u64);
+
+impl VfxInstanceHandle {
+    #[inline]
+    pub(super) fn from_parts(slot: u32, generation: u32) -> Self {
+        Self((u64::from(generation) << 32) | u64::from(slot))
+    }
+
+    #[inline]
+    pub(super) fn parts(self) -> (usize, u32) {
+        ((self.0 & 0xFFFF_FFFF) as usize, (self.0 >> 32) as u32)
+    }
+}
+
+/// Ribbon shader styling selector (matches `niagara_render.slang`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum VfxRibbonStyle {
+    #[default]
+    BladeSlash = 0,
+    LightningArc = 1,
+    SmokeTrail = 3,
+}
+
+/// Event published into `VfxDataChannel` (mirrors UE 5.10 `UNiagaraDataChannel_GameplayBurst`).
+#[derive(Clone, Copy, Debug)]
+pub struct VfxBurstEvent {
+    pub system: VfxSystemId,
+    pub position: DVec3,
+    pub rotation: Quat,
+    pub scale: f32,
+    pub color_tint: [f32; 3],
+}
+
+/// Instantaneous jagged lightning arc event published into `VfxDataChannel`.
+#[derive(Clone, Copy, Debug)]
+pub struct VfxLightningEvent {
+    pub start: DVec3,
+    pub end: DVec3,
+    pub color_hdr: [f32; 4],
+    pub width: f32,
+    pub jitter_m: f32,
+    pub segments: u32,
+    pub lifetime_s: f32,
+    pub seed: u32,
+}
+
+/// Decoupled VFX DataChannel (mirrors UE 5.10 `NiagaraDataChannel`) allowing UAF Animation
+/// Notifies, Combat Systems, and Physics Impacts to trigger VFX without coupling to GPU passes.
+#[derive(Default)]
+pub struct VfxDataChannel {
+    pub bursts: Vec<VfxBurstEvent>,
+    pub lightning_arcs: Vec<VfxLightningEvent>,
+}
+
+impl VfxDataChannel {
+    pub fn publish_burst(&mut self, event: VfxBurstEvent) {
+        self.bursts.push(event);
+    }
+
+    pub fn publish_lightning(&mut self, event: VfxLightningEvent) {
+        self.lightning_arcs.push(event);
+    }
+}
+
+/// Per-emitter runtime accumulator inside a live `VfxSystemInstance`.
+#[derive(Clone, Debug)]
+pub struct VfxEmitterState {
+    pub spawn_accumulator: f32,
+    pub fired_bursts: Vec<bool>,
+    pub prev_origin: DVec3,
+    pub distance_accum: f32,
+    /// Persistent GPU emitter constant table slot (`0..GPU_VFX_PERSISTENT_EMITTERS`)
+    /// indexed by 64-byte GPU particles (`meta.x & 1023`).
+    pub emitter_slot: u16,
+    /// Stable internal ribbon trail ID used when `em.renderer` is `VfxRenderer::Ribbon`.
+    pub ribbon_trail_id: u64,
+}
+
+/// Active spawned Niagara system instance in the world.
+#[derive(Clone, Debug)]
+pub struct VfxSystemInstance {
+    pub handle: VfxInstanceHandle,
+    pub system: VfxSystemId,
+    pub position: DVec3,
+    pub rotation: Quat,
+    pub scale: f32,
+    pub color_tint: [f32; 3],
+    pub attached_entity: Option<EntityId>,
+    pub age_s: f32,
+    pub loops_completed: u32,
+    pub alive: bool,
+    pub emitter_states: Vec<VfxEmitterState>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RibbonSample {
+    pub(super) base: DVec3,
+    pub(super) tip: DVec3,
+    pub(super) age_s: f32,
+    pub(super) max_age_s: f32,
+    pub(super) color_hdr: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RibbonTrail {
+    pub(super) samples: VecDeque<RibbonSample>,
+    pub(super) style: VfxRibbonStyle,
+    pub(super) noise_erosion: f32,
+    pub(super) uv_scroll: f32,
+    pub(super) soft_fade_m: f32,
+    pub(super) core_boost: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct LiveLightningArc {
+    pub(super) points: Vec<DVec3>,
+    pub(super) color_hdr: [f32; 4],
+    pub(super) width: f32,
+    pub(super) age_s: f32,
+    pub(super) lifetime_s: f32,
+    pub(super) seed: u32,
+}
+
+/// Entity-attached dual-edge ribbon sampler (mirrors UE Niagara `AnimNotifyState_Trail`
+/// / `NiagaraDataInterfaceSkeletalMesh` socket trail with zero 1-frame lag).
+#[derive(Clone, Copy, Debug)]
+pub struct VfxAttachedRibbon {
+    pub trail_id: u64,
+    pub entity: EntityId,
+    pub local_base: Vec3,
+    pub local_tip: Vec3,
+    pub color_hdr: [f32; 4],
+    pub max_age_s: f32,
+    pub style: VfxRibbonStyle,
+    pub noise_erosion: f32,
+    pub core_boost: f32,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct InstanceSlot {
+    pub(super) generation: u32,
+    pub(super) instance: Option<VfxSystemInstance>,
+}

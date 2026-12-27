@@ -1,0 +1,167 @@
+//! Game-side scene queries. The only shared data with a running solver are immutable shapes.
+//! Static and dynamic/kinematic proxies live in separate `Qbvh` trees with independent floating
+//! origins so moving bodies and 128 m boundary crossings never trigger refits or rebalances across
+//! static world geometry.
+
+#[cfg(test)]
+mod tests;
+mod view;
+mod world;
+
+use crate::geometry::local_pose;
+use crate::{
+    BodyKind, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsSceneQuery, PhysicsShape,
+    QueryFilter, SweepHit,
+};
+use engine_core::EntityId;
+use glam::{DVec3, Quat, Vec3};
+use rapier3d::parry::{
+    bounding_volume::BoundingVolume,
+    partitioning::{Qbvh, QbvhUpdateWorkspace},
+};
+use rapier3d::prelude::*;
+
+pub use view::QueryView;
+pub use world::QueryWorld;
+
+/// Static QBVH floating-origin slack (4 km -> f32 precision < 0.25 mm) so routine 128 m/256 m
+/// dynamic origin rebases never dirty or rebalance the static world QBVH.
+const STATIC_ORIGIN_REBASE_THRESHOLD_M: f64 = 4096.0;
+/// Thresholds above which a dynamic body generates velocity-extrapolated substep query poses.
+const DYNAMIC_EXTRAP_LIN_STEP_M: f32 = 0.02;
+const DYNAMIC_EXTRAP_ANG_STEP_RAD: f32 = 0.01;
+
+struct Proxy {
+    id: EntityId,
+    kind: BodyKind,
+    owner: Option<EntityId>,
+    memberships: u32,
+    filter: u32,
+    surface: Option<Vec3>,
+    shape: PhysicsShape,
+    /// Authoritative world position (completed solver pose for `Dynamic`, target for `Kinematic`/`Static`).
+    position: DVec3,
+    /// Authoritative world rotation (completed solver pose for `Dynamic`, target for `Kinematic`/`Static`).
+    rotation: Quat,
+    /// Current final local pose in its partition's floating origin (`static_origin` or `origin`).
+    pose: Isometry<f32>,
+    /// Pose at the start of the current frame (before `Kinematic` target motion or `Dynamic`
+    /// velocity extrapolation) for exact per-substep `support_delta` calculation.
+    prev_pose: Isometry<f32>,
+    /// Latest linear/angular velocities for `Dynamic` bodies (used for predictive substep queries).
+    linvel: Vec3,
+    angvel: Vec3,
+    /// Intermediate substep poses (`0..intermediate_steps`). The final substep pose is always in `pose`.
+    samples: Option<usize>,
+}
+
+impl Proxy {
+    fn aabb(&self, samples: &[Isometry<f32>], count: usize) -> Aabb {
+        let mut bounds = self.shape.0.compute_aabb(&self.pose);
+        if let Some(offset) = self.samples {
+            for pose in &samples[offset..offset + count] {
+                bounds.merge(&self.shape.0.compute_aabb(pose));
+            }
+        }
+        bounds
+    }
+
+    #[inline]
+    fn needs_dynamic_extrapolation(&self, dt: f32) -> bool {
+        self.kind == BodyKind::Dynamic
+            && (self.linvel.length() * dt > DYNAMIC_EXTRAP_LIN_STEP_M
+                || self.angvel.length() * dt > DYNAMIC_EXTRAP_ANG_STEP_RAD)
+    }
+}
+
+fn extrapolate_pose(
+    origin: DVec3,
+    base_pos: DVec3,
+    base_rot: Quat,
+    linvel: Vec3,
+    angvel: Vec3,
+    dt: f32,
+) -> Isometry<f32> {
+    let pos = base_pos + linvel.as_dvec3() * f64::from(dt);
+    let ang_speed = angvel.length();
+    let rot = if ang_speed > 1e-5 {
+        (Quat::from_axis_angle(angvel / ang_speed, ang_speed * dt) * base_rot).normalize()
+    } else {
+        base_rot
+    };
+    local_pose(origin, pos, rot)
+}
+
+#[derive(Default)]
+struct ProxyPartition {
+    proxies: Vec<Proxy>,
+    tree: Qbvh<u32>,
+    workspace: QbvhUpdateWorkspace,
+    dirty: bool,
+    rebalance_needed: bool,
+    edits_since_rebalance: u32,
+    rebalance_count: u64,
+}
+
+impl ProxyPartition {
+    const REBALANCE_EDIT_THRESHOLD: u32 = 64;
+
+    fn mark(&mut self, index: u32) {
+        self.tree.pre_update_or_insert(index);
+        self.dirty = true;
+        self.edits_since_rebalance = self.edits_since_rebalance.saturating_add(1);
+    }
+
+    fn mark_structural(&mut self, index: u32) {
+        self.tree.pre_update_or_insert(index);
+        self.dirty = true;
+        self.rebalance_needed = true;
+    }
+
+    fn refit(&mut self, samples: &[Isometry<f32>], intermediate_steps: usize) {
+        if !self.dirty {
+            return;
+        }
+        self.tree.refit(0.01, &mut self.workspace, |&i| {
+            self.proxies[i as usize].aabb(samples, intermediate_steps)
+        });
+        if self.rebalance_needed || self.edits_since_rebalance >= Self::REBALANCE_EDIT_THRESHOLD {
+            self.tree.rebalance(0.01, &mut self.workspace);
+            self.rebalance_needed = false;
+            self.edits_since_rebalance = 0;
+            self.rebalance_count += 1;
+        }
+        self.dirty = false;
+    }
+
+    fn rebase(&mut self, old_origin: DVec3, new_origin: DVec3) {
+        let shift = (old_origin - new_origin).as_vec3();
+        let shift_v = vector![shift.x, shift.y, shift.z];
+        for i in 0..self.proxies.len() {
+            let p = &mut self.proxies[i];
+            p.pose.translation.vector += shift_v;
+            p.prev_pose.translation.vector += shift_v;
+            self.mark(i as u32);
+        }
+    }
+
+    fn remove(&mut self, slot: u32) -> Option<EntityId> {
+        self.proxies.swap_remove(slot as usize);
+        let tail = self.proxies.len() as u32;
+        self.tree.remove(tail);
+        self.dirty = true;
+        self.rebalance_needed = true;
+        if slot != tail {
+            self.mark_structural(slot);
+            Some(self.proxies[slot as usize].id)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProxySlot {
+    is_static: bool,
+    slot: u32,
+}

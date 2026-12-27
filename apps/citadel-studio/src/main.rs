@@ -1,6 +1,5 @@
 //! Studio composes the scene registry and dispatches one requested operation.
 mod bake;
-mod capture;
 mod cli;
 #[cfg(feature = "ui")]
 mod interactive;
@@ -8,7 +7,7 @@ mod packages;
 
 use anyhow::{Context, Result};
 use cli::{Mode, Options};
-#[cfg(any(test, feature = "ui"))]
+#[cfg(feature = "ui")]
 pub(crate) use engine_harness::camera;
 pub(crate) use engine_harness::{ensure_parent_dir, mib, video};
 use packages::{catalog, resolve_root};

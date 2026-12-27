@@ -25,7 +25,7 @@ crates/engine-physics/src/
 ├── activation.rs             # PhysicsActivationConfig 刚体(128/144m)与带水平足迹半径扩展的查询(192/224m)双滞回带
 ├── geometry.rs               # PhysicsShape(SharedShape), xz_bounding_radius, 7 类形状防退化构建, 128m LWC 原点与子步插值
 ├── backend.rs                # PhysicsBackend/PhysicsSceneQuery trait, SweepHit(含真实 surface_normal 与 started_penetrating), DynamicBodySample, PhysicsInputBuffer, PhysicsOutputBuffer, StepImpulses
-├── query.rs                  # QueryWorld 双分区 Qbvh<u32>, QueryView 无锁并发视图, SubstepQuery 与最佳优先扫掠
+├── query/                    # 同步双分区查询世界 (mod.rs Proxy/ProxyPartition, world.rs QueryWorld 同步与动态子步外推, view.rs QueryView/PhysicsSceneQuery/面法线还原, tests.rs)
 ├── rapier_backend.rs         # RapierBackend LWC 重定基, 按需 CCD, 多子步运动学推进与休眠边沿输出过滤
 │   ├── contacts.rs           # OwnerFilterHooks 同归属骨骼互斥、求解期冲量捕获 Contacts 与触发冲量区
 │   └── joints.rs             # SphericalJoint 对称三轴限位、2*asin(q.imag) 角电机与运动学父锚点硬投影

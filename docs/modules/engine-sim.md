@@ -36,7 +36,8 @@ crates/engine-sim/
     │   ├── bindings.rs        # 代际 ECS 组件增量绑定表 (RenderWorld::prepare)
     │   ├── fast_geo.rs        # MessageCursor<FastGeoDelta> 增量零实体 FastGeoPage 编译与代理槽/页 ID 分配器
     │   ├── geometry.rs        # 资产局部包围球引用计数池 (BoundsPool)
-    │   └── lights.rs          # 光源视锥/重要度预算裁剪、历史提案与 DynamicLightPacket 注入
+    │   ├── lights.rs          # 光源视锥/重要度预算裁剪、历史提案与 DynamicLightPacket 注入
+    │   └── tests/             # 按主题拆分的提取快照/FastGeo/光源与可见性单元测试 (mod.rs, dynamic.rs, lights.rs, static_and_fast_geo.rs)
     ├── extractor.rs           # WorldExtractor trait、ExtractContext 与默认 EnvironmentConfig / Vfx / Rvt 提取器
     ├── higen.rs               # HiGenRuntime 桥接 engine-procgen::HiGenScheduler -> 零实体 FastGeoPage
     ├── physical.rs            # 物理动画骨骼碰撞绑定与 JointDrive 目标 (BoneCollider, PhysicalPose)

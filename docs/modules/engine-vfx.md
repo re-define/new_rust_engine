@@ -26,8 +26,10 @@ crates/engine-vfx/src/
 ├── asset.rs           # VfxSystemAsset, VfxEmitterAsset, ColorCurve4, SizeCurve4, EmitterSpawn, ForceModules, RendererSpecs
 ├── gpu_types.rs       # GPU 容量常量与 #[repr(C)] Pod ABI 结构体 (GpuVfxParticle, GpuVfxEmitterDesc, GpuVfxSpawnBatch, GpuVfxRibbonQuad, VfxFramePacket::has_gpu_work)
 └── runtime/
-    ├── mod.rs         # VfxDataChannel, VfxWorld, 代际实例管理、三路发射累加器与附着丝带生命周期
-    ├── compile.rs     # Catmull-Rom 双边丝带细分、闪电弧构建与 tick_and_compile 相机相对编译
+    ├── mod.rs         # VfxWorld 主状态机、代际实例槽管理、三路发射累加器与 tick_and_compile 编排
+    ├── types.rs       # VfxInstanceHandle, VfxRibbonStyle, VfxDataChannel, VfxBurstEvent, VfxLightningEvent, VfxAttachedRibbon 与内部槽结构
+    ├── ribbons.rs     # 附着武器刀光采样、Catmull-Rom 双边丝带细分与分形闪电弧发射
+    ├── compile.rs     # 相机相对 SpawnBatch 编码与数学辅助函数
     └── tests.rs       # 发射器、丝带、实体清理与 VfxFramePacket 单元测试
 ```
 

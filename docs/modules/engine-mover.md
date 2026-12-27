@@ -29,11 +29,12 @@ crates/engine-mover/src/
 ├── trajectory.rs       # 2.0 s TrajectoryHistory 环形缓冲, 36 步模式推演 predict_with_query, 贴墙预判与 TrajectoryAnalysis
 ├── layered.rs          # SnapshotLayer, LayerFlags, LayeredMove trait 与内置 DashMove
 ├── traversal.rs        # can_stand 滑铲/Stance 起身净空球检测, probe_traversal 四阶段探测, admissible 预演与差分根步进
-└── mover.rs            # MoverSyncState, MoverInputCmd, GroundReactionConfig, MovementFrame, MoverComponent 主状态机
+└── mover.rs            # MoverSyncState, MoverInputCmd, GroundReactionConfig, MovementFrame, MoverComponent 公开状态机门面
+    ├── step.rs         # 固定步 integrate 循环、RemainingMs 时间退还、移动平台跟随、可插拔转换、分层混合与步报告记录
     ├── sweep.rs        # 4 次迭代胶囊体 Sweep & Slide、斜坡切面偏转、自动跨阶与 resolve_ground_support 地面支撑
     ├── playback.rs     # 稳态零堆内联 ReportStorage, 动作播放器 Player, StepReport, display_motion 插值与 MoverCheckpoint
     ├── simulation.rs   # MotionSources, GraphStep, ResolvedStep, GraphMove 与固定步动画图握手契约 StepGraph
-    └── tests.rs        # 跨阶、滑铲、移动平台、StanceModifier、RemainingMs 与回滚单元测试
+    └── tests/          # 按主题拆分的运动学单元测试 (mod.rs, modifiers_trajectory.rs, platforms.rs, sweep_steps.rs)
 ```
 
 ---

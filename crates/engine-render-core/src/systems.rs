@@ -1,19 +1,19 @@
 //! Render-thread ECS. Keep the compiled logical systems across frames. GPU
 //! systems use the concrete image versions, buffers and outputs of this frame.
+mod lifetimes;
 mod output;
+mod parallel;
 mod stats;
 
 use crate::{
-    GpuSceneCache, GpuSystemGraph, GpuTransferStaging, RdgCompileReport, RenderBlackboard,
-    RenderConfig, RenderContext, RenderSnapshot, RenderSystem,
+    GpuSceneCache, GpuTransferStaging, RdgCompileReport, RenderBlackboard, RenderConfig,
+    RenderContext, RenderSnapshot, RenderSystem,
 };
 use anyhow::{Context, Result, ensure};
 use engine_assets::AssetRegistry;
 use engine_core::system_graph::{GraphEdge, GraphSnapshot, SystemGraph, SystemSpec};
 use engine_jobs::WorkerPool;
-use engine_rhi::{
-    BarrierPlan, CompiledPassSubmit, RayTracingBackend, RhiFramePacket, RhiQueueKind,
-};
+use engine_rhi::{RayTracingBackend, RhiFramePacket};
 use engine_rhi_vulkan::{MAX_FRAMES_IN_FLIGHT, WorkerCommandPools};
 use std::time::Instant;
 
@@ -263,75 +263,6 @@ impl RenderSystemGraph {
     /// automatically packed and aliased from the compiled system graph lifetimes.
     pub fn declare_transient_image(&mut self, desc: crate::TransientImageDesc) {
         self.custom_transients.push(desc);
-    }
-
-    /// Compute the exact logical lifetime intervals for every product in the compiled graph.
-    /// Drives automatic RDG transient heap aliasing with zero manual reuse strings.
-    pub fn transient_lifetimes(&self) -> Result<crate::TransientLifetimePlan> {
-        self.transient_lifetimes_for(false)
-    }
-
-    pub fn transient_lifetimes_for(
-        &self,
-        extend_lifetimes: bool,
-    ) -> Result<crate::TransientLifetimePlan> {
-        let plan = self.graph.plan()?;
-        Ok(self.build_lifetime_plan(&plan.order, extend_lifetimes))
-    }
-
-    fn build_lifetime_plan(
-        &self,
-        order: &[usize],
-        extend_lifetimes: bool,
-    ) -> crate::TransientLifetimePlan {
-        use std::collections::{HashMap, HashSet};
-        use std::hash::{Hash, Hasher};
-
-        let mut intervals: HashMap<&'static str, (usize, usize)> = HashMap::new();
-        let specs = self.graph.specs();
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        order.len().hash(&mut hasher);
-        extend_lifetimes.hash(&mut hasher);
-        for (pos, &idx) in order.iter().enumerate() {
-            let spec = &specs[idx];
-            spec.name.hash(&mut hasher);
-            // Scale system ordinals into the exact 256-tick coordinate space used by
-            // `ObservedPassLifetimes` (`group_ord * 256 + sub_pass`) so fallback
-            // `product_intervals` and refined `pass_image_intervals` live in one timeline.
-            let tick_start = pos * 256;
-            let tick_end = pos * 256 + 255;
-            for &p in spec.reads.iter().chain(spec.writes.iter()) {
-                intervals
-                    .entry(p)
-                    .and_modify(|(first, last)| {
-                        *first = (*first).min(tick_start);
-                        *last = (*last).max(tick_end);
-                    })
-                    .or_insert((tick_start, tick_end));
-            }
-        }
-        self.custom_transients.len().hash(&mut hasher);
-        for desc in &self.custom_transients {
-            desc.name.hash(&mut hasher);
-            desc.extent.hash(&mut hasher);
-            desc.mip_levels.hash(&mut hasher);
-            desc.max_mips.hash(&mut hasher);
-            desc.products.hash(&mut hasher);
-            desc.external_output.hash(&mut hasher);
-            desc.per_mip_views.hash(&mut hasher);
-        }
-        let async_products: HashSet<&'static str> = crate::products::prod::ASYNC_COMPUTE_PRODUCTS
-            .iter()
-            .copied()
-            .collect();
-        crate::TransientLifetimePlan {
-            topology_hash: hasher.finish().max(1),
-            product_intervals: intervals,
-            async_products,
-            pass_image_intervals: HashMap::new(),
-            custom_images: self.custom_transients.clone(),
-            extend_lifetimes,
-        }
     }
 
     /// Add a feature before or after other features. Target lifetime and the
@@ -713,7 +644,7 @@ impl RenderSystemGraph {
         if let Some(g) = capture {
             gpu.capture(g);
             if let Some(ref board) = targets {
-                label_rdg_resources(&mut gpu, board, frame.gpu_scene, slot);
+                parallel::label_rdg_resources(&mut gpu, board, frame.gpu_scene, slot);
             }
         }
         if let Some(resources) = gpu.resources_mut() {
@@ -763,37 +694,24 @@ impl RenderSystemGraph {
         let (mut packet, mut report) = compiled?;
         packet.image_copies = image_copies;
 
-        // Pass-level observed lifetime feedback -> repack both transient image & buffer pools
-        // for steady state using a full configuration hash covering all pass-enabling toggles.
-        {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            lifetime_plan.topology_hash.hash(&mut h);
-            frame.gpu_scene.viewport.targets.width.hash(&mut h);
-            frame.gpu_scene.viewport.targets.height.hash(&mut h);
-            frame.gpu_scene.viewport.targets.display_width.hash(&mut h);
-            frame.gpu_scene.viewport.targets.display_height.hash(&mut h);
-            config.enable_shadows.hash(&mut h);
-            config.rdg.enable_async_compute.hash(&mut h);
-            config.options.hash_topology(&mut h);
-            frame.gpu_scene.has_voxel_bricks().hash(&mut h);
-            frame.gpu_scene.has_tessellation().hash(&mut h);
-            frame.gpu_scene.update_transient_pools(
-                current,
-                h.finish().max(1),
-                &lifetime_plan,
-                &report.observed_lifetimes,
-            )?;
-        }
+        let cfg_hash = lifetimes::transient_config_hash(
+            lifetime_plan.topology_hash,
+            frame.gpu_scene,
+            config,
+        );
+        frame.gpu_scene.update_transient_pools(
+            current,
+            cfg_hash,
+            &lifetime_plan,
+            &report.observed_lifetimes,
+        )?;
 
-        // P1: Worker-parallel secondary command buffer recording for contiguous compute/transfer slices.
-        // Disabled automatically when per-pass GPU timestamp profiling is active so individual passes stay visible.
         if config.rdg.enable_parallel_record
             && !frame.gpu_profiler_active
             && frame.workers.total_slots() > 1
         {
             let _par = trace.span("Render", "ParallelComputeRecord");
-            parallel_record_compute_batches(
+            parallel::parallel_record_compute_batches(
                 &mut packet,
                 &mut report,
                 &frame.gpu_scene.shared.device,
@@ -817,183 +735,5 @@ impl RenderSystemGraph {
             frame.transfer,
         );
         Ok((packet, report))
-    }
-}
-
-/// Minimum contiguous compute/transfer/barrier run length worth splitting across worker threads.
-const MIN_PARALLEL_COMPUTE_RUN: usize = 8;
-
-#[inline]
-fn is_parallel_secondary_eligible(pass: &CompiledPassSubmit) -> bool {
-    matches!(
-        pass,
-        CompiledPassSubmit::ComputeDispatch { .. }
-            | CompiledPassSubmit::ComputeDispatchIndirect { .. }
-            | CompiledPassSubmit::BarrierOnly { .. }
-            | CompiledPassSubmit::FillBuffer { .. }
-            | CompiledPassSubmit::CopyBuffer { .. }
-    )
-}
-
-/// Record long contiguous runs of compute/transfer passes inside Graphics batches concurrently
-/// across `WorkerPool` into Vulkan Secondary Command Buffers (`CompiledPassSubmit::ParallelSecondary`).
-fn parallel_record_compute_batches(
-    packet: &mut RhiFramePacket,
-    report: &mut RdgCompileReport,
-    device: &engine_rhi_vulkan::VulkanDevice,
-    bindless: &engine_rhi_vulkan::BindlessHeap,
-    workers: &WorkerPool,
-    cmd_pools: &WorkerCommandPools,
-    frame_slot: usize,
-) -> Result<()> {
-    let resources = &mut packet.resources;
-    for batch in &mut packet.batches {
-        if batch.queue != RhiQueueKind::Graphics || batch.passes.len() < MIN_PARALLEL_COMPUTE_RUN {
-            continue;
-        }
-        let queue = batch.queue;
-        let old_passes = std::mem::take(&mut batch.passes);
-        let mut new_passes = Vec::with_capacity(old_passes.len());
-        let mut run_buf: Vec<CompiledPassSubmit> = Vec::new();
-
-        let mut flush_run = |run: &mut Vec<CompiledPassSubmit>,
-                             out: &mut Vec<CompiledPassSubmit>,
-                             report: &mut RdgCompileReport|
-         -> Result<()> {
-            if run.len() < MIN_PARALLEL_COMPUTE_RUN {
-                out.append(run);
-                return Ok(());
-            }
-            // Audit every folded pass BEFORE replacing the run with `ParallelSecondary`,
-            // so indirect args buffers, CopyBuffer, and FillBuffer never bypass validation.
-            if let Some(audit) = resources.as_deref_mut() {
-                for pass in run.iter() {
-                    if let Err(err) = audit.audit_pass(queue, pass) {
-                        audit.record_rejection(&err);
-                        return Err(err);
-                    }
-                }
-            }
-            let recorded = workers.try_map_chunks_with_priority(
-                engine_jobs::JobPriority::High,
-                run,
-                |chunk, ctx| {
-                    let sec = cmd_pools.acquire_secondary(ctx.worker_index, frame_slot)?;
-                    engine_rhi_vulkan::record_parallel_secondary_slice(device, bindless, sec, chunk)
-                },
-            )?;
-            let pass_count = run.len() as u32;
-            let mut secondary_cmds = Vec::with_capacity(recorded.len());
-            let mut bind_calls_saved = 0u32;
-            let mut barriers_input = 0u32;
-            let mut barriers_submitted = 0u32;
-            for (cmd, saved, b_in, b_out) in recorded {
-                secondary_cmds.push(cmd);
-                bind_calls_saved += saved;
-                barriers_input += b_in;
-                barriers_submitted += b_out;
-            }
-            report.parallel_recorded_passes += pass_count as usize;
-            report.parallel_secondary_cmds += secondary_cmds.len();
-            out.push(CompiledPassSubmit::ParallelSecondary {
-                name: format!("ParallelCompute({pass_count} passes)").into(),
-                barriers: BarrierPlan::default(),
-                barriers_input,
-                barriers_submitted,
-                bind_calls_saved,
-                secondary_cmds,
-            });
-            run.clear();
-            Ok(())
-        };
-
-        for pass in old_passes {
-            if is_parallel_secondary_eligible(&pass) {
-                run_buf.push(pass);
-            } else {
-                flush_run(&mut run_buf, &mut new_passes, report)?;
-                new_passes.push(pass);
-            }
-        }
-        flush_run(&mut run_buf, &mut new_passes, report)?;
-        batch.passes = new_passes;
-    }
-    Ok(())
-}
-
-/// Resolve diagnostic names for all frame targets and scene buffers only when capturing an RDG graph.
-fn label_rdg_resources(
-    gpu: &mut GpuSystemGraph,
-    board: &RenderBlackboard,
-    scene: &GpuSceneCache,
-    slot: usize,
-) {
-    let targets = &scene.viewport.targets;
-    let world = &scene.world;
-    let frame = &scene.slots.frame_bufs[slot];
-    macro_rules! images { ($($name:ident),*) => {$(gpu.name_image(board.$name, stringify!($name));)*} }
-    macro_rules! buffers { ($obj:ident,$($name:ident),*) => {$(gpu.name_buffer($obj.$name.handle, stringify!($name));)*} }
-    // Transient images already carry their canonical `TransientImageDesc::name` registered by
-    // `RenderBlackboard::register` so Pass-level interval lookup always matches `desc.name`.
-    images!(gbuf_normal, depth_reverse_z, motion_vectors);
-    if let Some(taa) = board.slot::<crate::TaaHistorySlot>() {
-        gpu.name_image(taa.prev, "taa_history_prev");
-        gpu.name_image(taa.next, "taa_history_next");
-    }
-    buffers!(
-        targets,
-        readback_rgba8,
-        vis64_buf,
-        shading_mask_buf,
-        mat_pixel_list_buf,
-        hiz_pyramid_buf
-    );
-    buffers!(
-        world,
-        mesh_table_buf,
-        assembly_transforms_buf,
-        instances_gpu_buf,
-        material_table_buf
-    );
-    buffers!(
-        frame,
-        camera_buf,
-        dirty_patches_buf,
-        prev_models_buf,
-        skins_gpu_buf,
-        lights_buf,
-        light_grid_buf,
-        world_lights,
-        world_light_grid,
-        world_surface_buf,
-        cluster_args_buf,
-        cluster_vis_pass1_buf,
-        cluster_vis_pass2_buf,
-        cluster_soft_tri_pass1_buf,
-        cluster_soft_tri_pass2_buf,
-        brick_vis_pass1_buf,
-        brick_vis_pass2_buf,
-        brick_soft_pass1_buf,
-        brick_soft_pass2_buf,
-        brick_depth_buckets_buf,
-        visible_main_buf,
-        visible_pass2_buf,
-        indirect_template_buf,
-        indirect_main_buf,
-        indirect_pass2_buf,
-        indirect_near_buf,
-        indirect_far_buf,
-        vis_frame_buf,
-        vsm_frame_buf,
-        atmosphere_buf,
-        stylized_buf,
-        feedback_buf,
-        feedback_readback_buf
-    );
-    for (&name, entry) in targets.compute_buffers.lock().unwrap().iter() {
-        gpu.name_buffer(entry.buffer.handle, name);
-    }
-    if let Some(buf) = &targets.readback_visibility {
-        gpu.name_buffer(buf.handle, "visibility_readback");
     }
 }

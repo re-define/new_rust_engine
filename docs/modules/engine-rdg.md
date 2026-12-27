@@ -27,10 +27,11 @@ crates/engine-rdg/src/
 ├── validation.rs   # 3D 向量时钟等待链因果证明器 verify_waits 与 ResourceAuditFrame 导出
 ├── transient.rs    # TransientLifetimePlan, pack_transient_intervals 1D 区间装箱与泛型 PlacedResourceCache<K, V>
 ├── capture.rs      # RenderGraphCapture, QueueBatch 与 2D 显存别名甘特图诊断快照导出
-└── lower.rs        # 屏障与指令下降主入口
-    ├── images.rs   # 子资源级布局转换、物理别名交接屏障与调试 Quiet-NaN Clobber 注入
-    ├── buffers.rs  # 字节子区间级读写屏障、原子重叠免除 WAW 与 Buffer 别名交接
-    └── finalize.rs # 32 槽 Split-Barrier 自动提升、跨队列尾声局部缓冲刷新、MergeRenderPasses 序言上提/尾声下沉
+├── lower.rs        # 屏障与指令下降主入口
+│   ├── images.rs   # 子资源级布局转换、物理别名交接屏障与调试 Quiet-NaN Clobber 注入
+│   ├── buffers.rs  # 字节子区间级读写屏障、原子重叠免除 WAW 与 Buffer 别名交接
+│   └── finalize.rs # 32 槽 Split-Barrier 自动提升、跨队列尾声局部缓冲刷新、MergeRenderPasses 序言上提/尾声下沉
+└── tests/          # 按主题拆分的图编译/多队列调度/别名装箱/诊断单元测试 (mod.rs, async_queues.rs, barriers.rs, culling.rs, transient.rs)
 ```
 
 ---

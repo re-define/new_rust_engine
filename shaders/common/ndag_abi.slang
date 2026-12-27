@@ -1,0 +1,407 @@
+// =============================================================================
+// Official UE 5.7+ Paged Unified Tri+Voxel Cluster DAG (`NDAG`), 8-Way Spatial BVH,
+// Hi-Z Occlusion Culling, Feedback Hash Tables & Indirect Queue Dispatch ABI
+// =============================================================================
+static const uint MESHLET_FLAG_VOXEL_BRICKS   = 1u << 0;
+static const uint MESHLET_FLAG_STREAMING_LEAF = 1u << 1;
+
+static const uint ROOT_PAGE_BYTES       = 65536u;
+static const uint STREAMING_PAGE_BYTES  = 131072u;
+static const uint PHYS_PAGE_ROOT_BIT    = 0x80000000u;
+static const uint PHYS_PAGE_INVALID     = 0xFFFFFFFFu;
+static const uint CHILD_PAGE_NONE       = 0xFFFFu;
+
+// Main and shadow triangle queues. The capacity checks in GpuSceneCache
+// reserve 17 bits for instances and 15 for part+1 (0 = ASSEMBLY_PART_NONE).
+// Keep the root bit at 31. Bits 28..30 encode the shadow level, zero for the main view.
+uint2 packTriangleJob(uint inst, uint cluster, uint level, uint part) {
+    return uint2(inst | ((part + 1u) << 17u), cluster | (level << 28u));
+}
+
+uint4 unpackTriangleJob(uint2 job) {
+    return uint4(job.x & 0x1ffffu, job.y & 0x8fffffffu,
+                 (job.y >> 28u) & 7u, (job.x >> 17u) - 1u);
+}
+
+uint4 loadVisTriangle(GpuVisFrameDesc vf, uint id) {
+    bool first = (id & (1u << 29u)) == 0u;
+    uint raw = (id >> 7u) & 0x3FFFFFu;
+    bool software = (raw & VIS_DAG_SOFT_BIT) != 0u;
+    uint64_t jobs = software ? (first ? vf.soft_tri_p1_bda : vf.soft_tri_p2_bda)
+                             : (first ? vf.vis_tri_p1_bda : vf.vis_tri_p2_bda);
+    return unpackTriangleJob(((uint2*)jobs)[raw & (VIS_DAG_SOFT_BIT - 1u)]);
+}
+
+static const uint SHADOW_BRICKS_PER_JOB = 16u;
+static const uint MESH_ROW_GROUPS  = DAG_ROW_GROUPS;
+static const uint BVH_FANOUT       = DAG_FANOUT;
+static const uint BVH_NODES_PER_WG = 64u / BVH_FANOUT; // 64 threads / 8 lanes per node
+
+uint64_t geomPageBda(GpuCamera cam, uint packed) {
+    uint phys_slot = (packed >> 9u) & 0x3FFFFFu;
+    if ((packed & PHYS_PAGE_ROOT_BIT) != 0u) {
+        uint64_t base = ((uint64_t*)cam.geom_root_table_bda)[phys_slot / GEOM_ROOT_BANK_PAGES];
+        return base + uint64_t(phys_slot % GEOM_ROOT_BANK_PAGES) * uint64_t(ROOT_PAGE_BYTES);
+    }
+    uint64_t base = ((uint64_t*)cam.geom_stream_pool_bda)[phys_slot / GEOM_STREAM_BANK_PAGES];
+    return base + uint64_t(phys_slot % GEOM_STREAM_BANK_PAGES) * uint64_t(STREAMING_PAGE_BYTES);
+}
+
+uint geomPageLocalCluster(uint packed) {
+    return packed & 0x1FFu;
+}
+
+void fetchPagedCluster(
+    GpuCamera cam,
+    uint packed,
+    out uint64_t out_page_bda,
+    out GpuGeomPageHeader out_hdr,
+    out GpuMeshlet out_m
+) {
+    out_page_bda = geomPageBda(cam, packed);
+    out_hdr = *(GpuGeomPageHeader*)out_page_bda;
+    uint local_c = geomPageLocalCluster(packed);
+    out_m = ((GpuMeshlet*)(out_page_bda + uint64_t(out_hdr.meshlets_off)))[local_c];
+}
+
+// Only compare brick references from the same pass and rasterizer.
+// The order of the transient scatter queue can change even with a fixed camera.
+bool preferBrickHit(GpuCamera cam, uint4* jobs, uint candidate, uint incumbent) {
+    bool soft = (candidate & (1u << 28u)) != 0u;
+    uint ca = (candidate >> 6u) & 0x3FFFFFu;
+    uint cb = (incumbent >> 6u) & 0x3FFFFFu;
+    uint4 a = jobs[soft ? ca : (ca >> 3u)];
+    uint4 b = jobs[soft ? cb : (cb >> 3u)];
+    if (a.x != b.x) return a.x > b.x;
+    if (a.w != b.w) return a.w > b.w;
+    if (a.y != b.y) {
+        if ((a.y >> 9u) != (b.y >> 9u)) {
+            uint pageA = (*(GpuGeomPageHeader*)geomPageBda(cam, a.y)).resource_page_idx;
+            uint pageB = (*(GpuGeomPageHeader*)geomPageBda(cam, b.y)).resource_page_idx;
+            if (pageA != pageB) return pageA > pageB;
+        }
+        return geomPageLocalCluster(a.y) > geomPageLocalCluster(b.y);
+    }
+    uint brickA = a.z + (soft ? 0u : (ca & 7u));
+    uint brickB = b.z + (soft ? 0u : (cb & 7u));
+    if (brickA != brickB) return brickA > brickB;
+    return (candidate & 63u) > (incumbent & 63u);
+}
+
+void writeBrickHit(GpuCamera cam, uint64_t* vis64, uint px, uint4* jobs, float depth, uint id) {
+    uint64_t hit = packVis64(depth, id);
+    // Relaxed read avoids an unnecessary L2 write-allocate `InterlockedOr(..., 0)` on rejected hits.
+    uint64_t old = vis64[px];
+    for (;;) {
+        if ((hit >> 28ull) == (old >> 28ull)) {
+            if (!preferBrickHit(cam, jobs, id, uint(old))) return;
+        } else if (hit <= old) {
+            return;
+        }
+        uint64_t observed;
+        InterlockedCompareExchange(vis64[px], old, hit, observed);
+        if (observed == old) return;
+        old = observed;
+    }
+}
+
+// Mark a resident 128 KiB streaming physical page hot in the GPU LRU keep-alive bitmask!
+void markGeomPageUsed(GpuCamera cam, uint packed) {
+    if ((packed & PHYS_PAGE_ROOT_BIT) != 0u || packed == PHYS_PAGE_INVALID || cam.geom_page_used_bits_bda == 0) {
+        return;
+    }
+    uint phys_slot = (packed >> 9u) & 0x3FFFFFu;
+    if (phys_slot >= GEOM_MAX_STREAM_PAGES) return;
+    uint word_idx = phys_slot >> 5u;
+    uint bit_mask = 1u << (phys_slot & 31u);
+    uint* bits = (uint*)cam.geom_page_used_bits_bda;
+    if ((bits[word_idx] & bit_mask) == 0u) {
+        uint dummy;
+        InterlockedOr(bits[word_idx], bit_mask, dummy);
+    }
+}
+
+// Independent feedback tables share this format. Slot zero counts failed
+// probes. Both first and later writers update the weight atomically.
+void requestPage(uint64_t bda, uint mask, uint key, uint weight, bool accumulate) {
+    uint* table = (uint*)bda;
+    uint hash = key * 2654435761u;
+    hash ^= hash >> 16u;
+    for (uint p = 0u; p < 32u; ++p) {
+        uint offset = 2u + 2u * ((hash + p) & mask);
+        uint prev;
+        InterlockedCompareExchange(table[offset], 0u, key, prev);
+        if (prev == key || prev == 0u) {
+            if (accumulate) InterlockedAdd(table[offset + 1u], weight);
+            else InterlockedMax(table[offset + 1u], weight);
+            return;
+        }
+    }
+    InterlockedAdd(table[0], 1u);
+}
+
+// Mirrors pack_svt_tile_key. Invalid coordinates never alias another texture or mip.
+uint svtTileKey(uint id,uint mip,uint x,uint y) {
+    if (id >= (1u<<SVT_SLOT_BITS) || mip >= (1u<<SVT_MIP_BITS) ||
+        max(x,y) >= (1u<<SVT_COORD_BITS)) return 0;
+    return ((id<<SVT_SLOT_SHIFT) | (mip<<SVT_MIP_SHIFT) | (y<<SVT_COORD_BITS) | x)+1u;
+}
+
+// Rank an already visible fallback at its own depth. A shared LOD sphere
+// can cross the near plane and saturate the integer queue for an entire
+// district. Bound the local benefit by this cluster's diameter and use
+// the geometric mean of that projected benefit and pixels per world unit.
+// This score must never be used to accept or reject a cut.
+float visiblePageScore(float worldError, float radius, float pixelsPerUnit) {
+    return pixelsPerUnit * sqrt(max(0.0, min(worldError, 2.0 * radius)));
+}
+
+void emitGeomPageRequest(GpuCamera cam, uint asset, uint page, float score, bool shadow) {
+    if (cam.geom_feedback_bda == 0 || page == CHILD_PAGE_NONE || (shadow && cam.shadow_streaming == 0u)) return;
+    uint key = ((asset << 16u) | page) + 1u;
+    uint priority = uint(clamp(score * 64.0, 1.0, 32700.0)) + (shadow ? 0u : 32768u);
+    requestPage(cam.geom_feedback_bda, cam.feedback_mask, key, priority, false);
+}
+
+// Official UE Nanite Skinning Culling Bounds (`NaniteClusterCulling.usf:155-221`)
+float3 transformAabbExtent(float4x4 m, float3 ext) {
+    return float3(
+        abs(m[0][0]) * ext.x + abs(m[0][1]) * ext.y + abs(m[0][2]) * ext.z,
+        abs(m[1][0]) * ext.x + abs(m[1][1]) * ext.y + abs(m[1][2]) * ext.z,
+        abs(m[2][0]) * ext.x + abs(m[2][1]) * ext.y + abs(m[2][2]) * ext.z
+    );
+}
+
+// Official UE Logarithmic Depth Bucket Mapping (`NaniteClusterCulling.usf:299-312`)
+// Maps view-space forward depth `Z` into `[0..63]` (`0` = closest, `63` = farthest)
+// for Front-to-Back depth-bucketed voxel rasterization with Early-Z rejection!
+uint depthToBucket(float view_z) {
+    const float MIN_Z = 2.0;
+    const float MAX_Z = 2500.0;
+    float cz = clamp(view_z, MIN_Z, MAX_Z);
+    const float A = 1.0 / (log2(MAX_Z) - log2(MIN_Z));
+    const float B = -log2(MIN_Z) * A;
+    float t = log2(cz) * A + B;
+    return uint(clamp(int(floor(t * float(DEPTH_BUCKET_COUNT))), 0, int(DEPTH_BUCKET_COUNT) - 1));
+}
+
+// 5-plane Reverse-Z camera frustum sphere test
+bool sphereVisibleFrustum(GpuCamera cam, float3 center_rel, float radius) {
+    [unroll]
+    for (int i = 0; i < 5; ++i) {
+        float4 p = cam.frustum_planes[i];
+        if (dot(p.xyz, center_rel) + p.w < -radius) return false;
+    }
+    return true;
+}
+
+bool fitsMicroTriangleBudget(uint flags, float span, float limit, bool masked, bool deformed) {
+    // Quantized average box work. A second cost limit handles diagonal
+    // slivers, overdraw and less predictable bounds after skinning.
+    float footprint = float((flags >> 2u) & 0x3fffu) * (1.0/16383.0);
+    float work = span * span * footprint;
+    return !masked && limit > 0 && span <= limit && work <= (deformed ? 6.0 : 9.0);
+}
+
+// Raster workload is bounded by the whole sphere. For sample coverage we
+// can intersect it with a tighter oriented box on rigid, undisplaced meshes.
+// Both bounds use the same jittered projection as the raster pass.
+struct ClusterProjection {
+    bool inFront;
+    bool touchesSample;
+    float extentPx;
+    float pixelsPerUnit;
+};
+ClusterProjection projectCluster(GpuCamera cam, float4 bounds, bool rigid,
+                                 float3x3 model, float3 boxExtent) {
+    float4 clip=mul(cam.view_proj,float4(bounds.xyz,1));
+    float3 rw=cam.view_proj[3].xyz;
+    float radius=bounds.w;
+    float minW=clip.w-radius*length(rw);
+    if (minW<=cam.cull_limits.w ||
+        clip.w-clip.z<=radius*length(rw-cam.view_proj[2].xyz)) {
+        ClusterProjection nearPlane={false,true,1e30,1e30};
+        return nearPlane;
+    }
+    float2 ndc=clip.xy/clip.w;
+    float3 gx=cam.view_proj[0].xyz-ndc.x*rw;
+    float3 gy=cam.view_proj[1].xyz-ndc.y*rw;
+    float2 size=float2(cam.screen_and_counts.xy);
+    float2 toPixels=(0.5*size)/minW;
+    float2 bound=float2(length(gx),length(gy))*toPixels;
+    float scale=max(bound.x,bound.y);
+    float2 reach=radius*bound;
+    if (rigid) {
+        float2 box=float2(dot(abs(mul(gx,model)),boxExtent),
+                          dot(abs(mul(gy,model)),boxExtent));
+        reach=min(reach,box*toPixels);
+    }
+    float2 offset=abs(frac((ndc*0.5+0.5)*size)-0.5);
+    bool hit=all(offset<=reach+(1.0/64.0+size*2e-6));
+    ClusterProjection result={true,hit,2.0*radius*scale,scale*(clip.w/minW)};
+    return result;
+}
+
+// The first pass reprojects the previous-pose bounds, the second
+// compares the current bounds with the intermediate reverse-Z pyramid.
+bool sphereOccludedByHiZ(
+    GpuCamera cam,
+    uint64_t hiz_bda,
+    uint hiz_width,
+    uint hiz_height,
+    uint hiz_footer_offset,
+    float3 center_rel,
+    float radius,
+    bool use_prev_rebase
+) {
+    if (hiz_bda == 0 || hiz_width == 0u || hiz_height == 0u) return false;
+    if (use_prev_rebase && (cam.camera_flags & CAMERA_FLAG_RESET_HISTORY) != 0u) return false;
+    if (radius > 92.0 || length(center_rel) < (radius + 4.5)) return false;
+
+    float* hiz = (float*)hiz_bda;
+    if (hiz[hiz_footer_offset + 19u] < 0.5) return false;
+
+    float4x4 vp;
+    [unroll]
+    for (uint col = 0u; col < 4u; ++col) {
+        vp[0][col] = hiz[hiz_footer_offset + col * 4u + 0u];
+        vp[1][col] = hiz[hiz_footer_offset + col * 4u + 1u];
+        vp[2][col] = hiz[hiz_footer_offset + col * 4u + 2u];
+        vp[3][col] = hiz[hiz_footer_offset + col * 4u + 3u];
+    }
+
+    float3 c = center_rel;
+    if (use_prev_rebase) {
+        float3 prev_cam = float3(
+            hiz[hiz_footer_offset + 16u],
+            hiz[hiz_footer_offset + 17u],
+            hiz[hiz_footer_offset + 18u]
+        );
+        c += (cam.camera_world_pos.xyz - prev_cam);
+    }
+
+    float2 ndc_lo = float2(1.0, 1.0);
+    float2 ndc_hi = float2(-1.0, -1.0);
+    float nearest_z = 0.0;
+
+    // 1 matmul + 7 additions for the 8 bounding-cube corners (replaces 8 full mat4 muls!).
+    float4 c_base = mul(vp, float4(c - float3(radius), 1.0));
+    float span = 2.0 * radius;
+    float4 dx_c = float4(vp[0][0], vp[1][0], vp[2][0], vp[3][0]) * span;
+    float4 dy_c = float4(vp[0][1], vp[1][1], vp[2][1], vp[3][1]) * span;
+    float4 dz_c = float4(vp[0][2], vp[1][2], vp[2][2], vp[3][2]) * span;
+    [unroll]
+    for (uint k = 0u; k < 8u; ++k) {
+        float4 clip = c_base
+            + ((k & 1u) != 0u ? dx_c : float4(0.0))
+            + ((k & 2u) != 0u ? dy_c : float4(0.0))
+            + ((k & 4u) != 0u ? dz_c : float4(0.0));
+        if (clip.w <= 0.05 || clip.z >= clip.w) return false;
+        float inv_w = rcp(clip.w);
+        float2 ndc_xy = clip.xy * inv_w;
+        ndc_lo = min(ndc_lo, ndc_xy);
+        ndc_hi = max(ndc_hi, ndc_xy);
+        nearest_z = max(nearest_z, clip.z * inv_w);
+    }
+
+    float2 uv_lo = saturate(ndc_lo * 0.5 + 0.5);
+    float2 uv_hi = saturate(ndc_hi * 0.5 + 0.5);
+    if (ndc_hi.x < -1.0 || ndc_lo.x > 1.0 || ndc_hi.y < -1.0 || ndc_lo.y > 1.0
+        || uv_lo.x > uv_hi.x || uv_lo.y > uv_hi.y) {
+        return false;
+    }
+
+    uint2 sz = uint2(hiz_width, hiz_height);
+    float2 halfViewport = 0.5 * float2(cam.screen_and_counts.xy);
+    uint2 a = min(uint2(floor(uv_lo * halfViewport)), sz - 1u);
+    uint2 b = min(uint2(ceil(uv_hi * halfViewport)), sz - 1u);
+
+    uint offset = 0u;
+    while ((b.x - a.x) > 1u || (b.y - a.y) > 1u) {
+        offset += sz.x * sz.y;
+        sz = max((sz + 1u) / 2u, uint2(1u, 1u));
+        a /= 2u;
+        b /= 2u;
+        if (sz.x == 1u && sz.y == 1u) break;
+    }
+
+    float farthest = 1.0;
+    for (uint y = a.y; y <= b.y; ++y) {
+        for (uint x = a.x; x <= b.x; ++x) {
+            farthest = min(farthest, hiz[offset + y * sz.x + x]);
+        }
+    }
+    return (nearest_z + 0.000012) < farthest;
+}
+
+void decodeTradTri(GpuVisFrameDesc vf, uint id, out uint inst_idx, out uint prim_id) {
+    if ((id >> 30u) == VIS_KIND_DIRECT_TRI) {
+        inst_idx = (id & 0x3FFFFFFFu) >> VIS_DIRECT_PRIM_BITS;
+        prim_id = id & ((1u << VIS_DIRECT_PRIM_BITS) - 1u);
+    } else {
+        uint slot = (id & 0x1FFFFFFFu) >> VIS_INDEXED_PRIM_BITS;
+        uint entry = ((id >> 29u) & 1u) == 0u
+            ? ((uint*)vf.trad_vis_p1_bda)[slot]
+            : ((uint*)vf.trad_vis_p2_bda)[slot];
+        inst_idx = entry & ((1u << (30u - VIS_DIRECT_PRIM_BITS)) - 1u);
+        prim_id = ((entry >> (30u - VIS_DIRECT_PRIM_BITS)) << VIS_INDEXED_PRIM_BITS)
+                | (id & ((1u << VIS_INDEXED_PRIM_BITS) - 1u));
+    }
+}
+
+// Decode `(instance_idx, assembly_part_slot)` from canonical 64-bit Visibility Buffer `vis_id` across ALL 4 geometry kinds!
+void decodeVisInstanceAndPart(
+    GpuVisFrameDesc vf,
+    uint vis_id,
+    out uint out_inst_idx,
+    out uint out_part_slot
+) {
+    uint kind = vis_id >> 30u;
+    uint pass_bit = (vis_id >> 29u) & 1u;
+    if (kind == VIS_KIND_DAG_TRI) {
+        uint4 job = loadVisTriangle(vf, vis_id);
+        out_inst_idx = job.x;
+        out_part_slot = job.w;
+    } else if (kind == VIS_KIND_BRICK) {
+        uint is_soft = (vis_id >> 28u) & 1u;
+        if (is_soft != 0u) {
+            uint soft_idx = (vis_id >> 6u) & 0x3FFFFFu;
+            uint4 job = (pass_bit == 0u)
+                ? ((uint4*)vf.soft_brick_p1_bda)[soft_idx]
+                : ((uint4*)vf.soft_brick_p2_bda)[soft_idx];
+            out_inst_idx = job.x;
+            out_part_slot = job.w;
+        } else {
+            uint job_slot = (vis_id >> 9u) & 0x7FFFFu;
+            uint4 job = (pass_bit == 0u)
+                ? ((uint4*)vf.vis_brick_p1_bda)[job_slot]
+                : ((uint4*)vf.vis_brick_p2_bda)[job_slot];
+            out_inst_idx = job.x;
+            out_part_slot = job.w;
+        }
+    } else {
+        uint prim_id;
+        decodeTradTri(vf, vis_id, out_inst_idx, prim_id);
+        out_part_slot = ASSEMBLY_PART_NONE;
+    }
+}
+
+// Mesh and compute consumers map padded 2D groups back to the same linear queue.
+void publishGridIndirect(uint* args, uint slot) {
+    uint total = slot + 1u;
+    uint gx = min(total, MESH_ROW_GROUPS);
+    uint gy = (total + MESH_ROW_GROUPS - 1u) / MESH_ROW_GROUPS;
+    uint dummy;
+    InterlockedMax(args[0], gx, dummy);
+    InterlockedMax(args[1], gy, dummy);
+    InterlockedMax(args[2], 1u, dummy);
+}
+
+// Publish indirect compute dispatch X dimension (`ceil((slot + 1) / group_size)`)
+void publishComputeIndirect(uint* args, uint slot, uint group_size) {
+    uint groups = (slot + 1u + group_size - 1u) / group_size;
+    uint dummy;
+    InterlockedMax(args[0], groups, dummy);
+    InterlockedMax(args[1], 1u, dummy);
+    InterlockedMax(args[2], 1u, dummy);
+}

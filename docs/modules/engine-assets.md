@@ -25,7 +25,7 @@
 ```text
 crates/engine-assets/src/
 ├── lib.rs                    # 公共 API 重导出门面
-├── types.rs                  # MeshFlags, MeshCpuRetention(冷 CPU 几何自动释放), MeshAsset, TextureAsset(惰性 OnceLock CRC32), MaterialAsset, ShadingModel, GpuVertex(24B) + unpack_oct_normal_snorm16x2, GpuSkinVertex(8B)
+├── types/                    # 按域拆分的核心资产定义 (mod.rs 重导出, mesh.rs MeshAsset/GpuVertex/GpuSkinVertex/Skeleton/Collider, material.rs MaterialAsset/ShadingModel/GpuWorldSurfaceParams, texture.rs TextureAsset, tests.rs)
 ├── registry.rs               # Asset trait, AssetRegistry (含零日志递增原地压缩 compact_in_place / release_mesh_cpu_geometry), 单类型隔离环形变更日志与 AssetCursor
 ├── material.rs               # MaterialKey, MaterialParameters, TextureBinding, TextureSet 8 槽贴图覆写解析
 ├── material_graph.rs         # OpticalLayers, MaterialGraph -> SurfaceProgram 16 寄存器 SSA 字节码编译器与求值器
@@ -44,6 +44,7 @@ crates/engine-assets/src/
 │   ├── mip.rs                # 奇偶面积守恒盒式下采样与 Toksvig 法线方差粗糙度响应
 │   └── coverage.rs           # 解码态 BC7/RGBA8 Alpha 256 桶直方图与 20 步二分覆盖率校准
 ├── dag_bvh.rs                # 统一三角形 + SGGX 体素 Cluster DAG 烘焙主入口
+│   ├── abi.rs                # GpuBvhNode(64B), GpuClusterGroup(32B), BakedMeshlet, GpuMeshlet(64B), GpuVoxelBrick(32B), GpuVoxelCell(24B), CutStats 与 BakedClusterDag
 │   ├── limits.rs             # MAX_MESHLET_VERTS=128, MAX_MESHLET_TRIS=128, MAX_BVH_FANOUT=8
 │   ├── partition.rs          # Morton3D + 边邻接贪心 Meshlet 划分与带权图递归二分 Cluster Group 聚类
 │   ├── qem.rs & qem/fit.rs   # 体积约束 + 5D 法线/UV 仿射场消元 Garland-Heckbert 简化器 (Rev 11)

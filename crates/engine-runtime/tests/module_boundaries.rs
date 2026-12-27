@@ -135,6 +135,27 @@ fn feature_packages_do_not_import_their_consumers_or_peers() {
 
     for package in &graph.packages {
         let name = package.name.as_str();
+        if name == "engine-gpu-tests" {
+            assert!(
+                package.dependencies.iter().all(|d| d.kind.is_some()),
+                "engine-gpu-tests must have zero production dependencies (dev-dependencies only)"
+            );
+            for dep in &package.dependencies {
+                assert!(
+                    !matches!(dep.name.as_str(), "engine-ui" | "gpui"),
+                    "engine-gpu-tests must stay headless with zero UI/gpui dependency: -> {}",
+                    dep.name
+                );
+            }
+            continue;
+        }
+        for dep in package.dependencies.iter().filter(|d| d.kind.is_none()) {
+            assert_ne!(
+                dep.name.as_str(),
+                "engine-gpu-tests",
+                "production crate `{name}` must never depend on test suite `engine-gpu-tests`"
+            );
+        }
         let render = name.starts_with("render-");
         let engine = name.starts_with("engine-");
         let scene = name.starts_with("scene-");

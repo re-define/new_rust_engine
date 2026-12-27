@@ -2,7 +2,9 @@
 //! Only the render thread can change page tables or choose a physical slot.
 use super::*;
 use anyhow::{Context, ensure};
+use engine_assets::PageStreamingState;
 use engine_jobs::io::IoContext;
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct PageTarget {

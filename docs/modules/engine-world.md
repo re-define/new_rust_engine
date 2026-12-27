@@ -24,9 +24,10 @@
 crates/engine-world/src/
 ├── lib.rs                      # 顶层公共符号导出
 ├── block_soa.rs                # 64 KiB SpatialBlock 内 64B 对齐 SoA 列布局 (816 实体/块, 99.7% 利用率)
-├── fast_geo.rs                 # FastGeoStaticCluster (Auto FP32/FP64 压缩), FastGeoCollider, FastGeoRegistry
+├── fast_geo.rs & fast_geo/     # FastGeoStaticCluster (Auto FP32/FP64 压缩), FastGeoCollider, registry.rs (FastGeoRegistry/Delta) 与 tests.rs
 ├── representation.rs           # RepresentationIndex 后序 HLOD 树、像素误差裁剪与 5 帧双向 GPU 预热门控
-│   └── roots.rs                # KD 分组 HLOD 根节点空间索引
+│   ├── roots.rs                # KD 分组 HLOD 根节点空间索引
+│   └── tests.rs                # 5 帧双向预热门控与 HLOD 切换单元测试
 ├── data_layers.rs              # DataLayerManager 3 态运行时动态内容叠加层 (page_tag 0x4000_0000+)
 ├── persistence.rs              # WorldPersistenceStore 基于 (AuthoredLayerKind, slot) 的区块差分存档
 ├── lh_grid.rs                  # LooseHierarchicalGrid 0.25 悬挑容差多级松散层级网格
@@ -35,20 +36,21 @@ crates/engine-world/src/
 ├── static_scene.rs & static_scene/ # 统一纯 CPU 不可变静态页 StaticScene (含 StaticScene::snapshot 构建 engine-assets::StaticFrame)、统一 Cluster-LOD HLOD 归并 (上限 32,768 三角) / 磁盘烘焙缓存 (archive v5，PROXY_HLOD | DAG_ELIGIBLE) 与 0.15s 可逆 Handoffs（纯数据 DTO 由 engine-assets::static_page 定义并重导出）
 ├── scene_graph.rs              # 双链表兄弟 O(1) 摘除与拓扑深度维护的 SceneGraph
 ├── light.rs                    # 7 类光源 LightKind 与 LightComponent
-├── world.rs                    # World 主门面 (含 set_visible / is_visible 零迁移可见性切换)
+├── world.rs                    # World 主门面与核心构造/状态访问
+│   ├── entity_ops.rs           # spawn/despawn/retire_entity、世界变换、可见性 set_visible/is_visible、仿真域活跃与标签写入
 │   ├── registry.rs             # 32B 缓存行对齐 EntityLocation (半缓存行零分裂) 与代际 EntityRegistry
 │   ├── spatial.rs              # SpatialStore 64 KiB 块分配、滞回跨块迁移与 PromotedActor 晋升
 │   ├── hierarchy.rs            # ChildOf / BoneSocketAttachment 挂载与单趟拓扑深度变换传播
 │   ├── inspect.rs              # 块/实体零分配遍历器与 Studio UI 区块网格摘要
-│   └── partition.rs & build.rs # WorldPartition 3 态流式引擎与多帧不可见暂存构建器 Build
+│   └── partition.rs & partition/ # WorldPartition 3 态流式引擎 (build.rs 多帧不可见构建器、stream.rs 主流式循环与 HLOD 交接)
 ├── streaming.rs                # 流式配置与源定义
 │   ├── activation.rs           # SimulationDomain 与 SystemActivity 独立仿真域激活掩码
 │   ├── cell.rs                 # .wcell v1-v3 二进制分层编码、CRC32 校验与按需冷加载
 │   ├── index.rs                # Z/X 二分排序索引 + LooseHierarchicalGrid 联合候选集 StreamIndex
 │   ├── queue.rs                # StreamQueue 异步 IoPool 读取队列 (MAX_PENDING=32，支持提权与抢占取消)
 │   └── view.rs                 # StreamView 俯仰极点平滑扇形增益、速度调制优先级与量化位姿哈希
-└── ecs.rs                      # ECS 核心容器与 16B 对齐线性字节带 Commands (零 Box 堆分配、跨帧容量复用、异常/Drop 零泄漏)
-    ├── archetype.rs            # Column, Packed(512位脏掩码+last_added+ComponentTicks), PageContentionMask(256-bit+active), Table
+└── ecs.rs                      # ECS 核心容器与 16B 对齐线性字节带 Commands (零 Box 堆分配、跨帧容量复用、异常/Drop 零泄漏；测试拆至 ecs/tests.rs)
+    ├── archetype.rs & archetype/ # Column, Packed(512位脏掩码+last_added+ComponentTicks), PageContentionMask, Table (world_ops.rs 承载 World 组件增删查改, tests.rs)
     ├── pages.rs                # 32 KiB 分页 Archetype (流式 Cell 页与 Runtime 页物理隔离, ActivityMasks, RowMask 交集运算)
     ├── presentation.rs         # 内置组件与 7-bit 组合签名 O(1) 预建表缓存 (spawn_tables: [usize; 128])
     ├── bundle.rs               # 1..=6 元组 Bundle 单次迁移写入
@@ -60,10 +62,10 @@ crates/engine-world/src/
     ├── messages.rs             # MessageBus / MessageCursor<M> 双 Epoch 消息通道与 ObserverRegistry
     ├── resources.rs            # 单例资源 Resources 与惰性写刻度守卫 ResMut<R>
     ├── query_typed.rs          # Added<T>, Changed<T>, With<T>, Without<T>, ComponentDelta<T>
-    ├── select.rs               # 别名安全稀疏批量可变借用 select_mut / select_pair_mut / select_pair_with_mut 与 column_reader (全对称支持 Table 与 Sparse)
+    ├── select.rs & select/     # 别名安全稀疏批量可变借用 select_mut / select_pair_mut / select_pair_with_mut 与 column_reader (全对称支持 Table 与 Sparse；测试拆至 tests.rs)
     └── schedule.rs             # 10 阶段 Phase, SystemSet, 自适应 WaveCost 并行门控与读写冒险图编译
         ├── query.rs            # QueryBuilder 与页视图 PageView (含精确行级 matching_indices / contention_words)
-        └── execute.rs          # 基于 ScopedJobGraph 的无波次屏障并行 DAG 执行器（256-bit 无别名争用追踪 + Table/Sparse 全对称行级 With/Without/Changed/Added 掩码）
+        └── execute.rs & execute/ # 基于 ScopedJobGraph 的无波次屏障并行 DAG 执行器 (测试拆至 tests.rs)
 ```
 
 ---

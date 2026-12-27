@@ -23,12 +23,14 @@
 scenes/meadow/
 ├── scene.json       # 18 秒三季循环镜头与流式/仿真配置清单
 └── src/
-    ├── lib.rs       # register() 入口、统一 spawn_prop、RvtWorld 配置、FastGeo 草地 Data Layer、岩石位移细分材质与场景实体装配
+    ├── lib.rs       # register() 入口、统一 spawn_prop、RvtWorld 配置与场景地标装配
+    ├── materials.rs # 全部程序化贴图注册与 18 套风格化/RVT/细分材质构建 (MeadowMaterials)
+    ├── higen.rs     # 零实体 FastGeoPage 草地 Data Layer、野花散布与远景丘陵 PCG HiGenRuntime 装配
     ├── runner.rs    # 风格化探险者角色骨骼、背负式枪箱 BoneSocketAttachment 与 Mover/UAF 接线
     ├── terrain.rs   # 解析起伏草坡地形高度/法线函数与 64x64 基底网格生成
-    ├── assets.rs    # 潜水钟遗迹、晾衣绳织物、球面法线传递三阶段树冠叶簇与草丛几何构建
+    ├── assets/      # 潜水钟遗迹、球面法线传递三阶段树冠叶簇与叙事道具网格生成 (mod.rs MeshAcc, diving_bell.rs, foliage.rs, props.rs)
     ├── textures.rs  # 九瓣扇形叶簇 SDF、手绘笔触风化纹理与岩石连续高度位移图程序化合成
-    └── season.rs    # SeasonController 四季曲线插值、Data Layer 草地开关、RVT 踩踏/雪印图章触发器
+    └── season/      # SeasonController 四季曲线插值与 Data Layer 切换 (mod.rs, weather_vfx.rs 四季 Niagara 预设, trail.rs 步态追踪/RVT 步道/Runner 行为)
 ```
 
 ---

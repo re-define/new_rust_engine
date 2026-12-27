@@ -103,7 +103,7 @@ pub trait RenderSystem: Send + Sync {
 
 ---
 
-## 5. CI 强制守护的 13 条模块边界与传递零 GPU / 零 World 铁律（`module_boundaries.rs`）
+## 5. CI 强制守护的 14 条模块边界与传递零 GPU / 零 World 铁律（`module_boundaries.rs`）
 
 `crates/engine-runtime/tests/module_boundaries.rs` 在每次测试运行中解析 `cargo metadata --no-deps`（含**传递依赖闭包计算**）与源码目录，违反以下任一条即构建失败：
 
@@ -120,3 +120,4 @@ pub trait RenderSystem: Send + Sync {
 11. **RDG 源码级零 Vulkan 导入扫描**：递归扫描 `crates/engine-rdg/src/**/*.rs`，严禁出现任何 `"engine_rhi_vulkan"` 或 `"ash::vk"` 引用。
 12. **Baker 纯 CPU 无头铁律**：`engine-baker` 严禁依赖 `engine-ui`、`gpui`、`mp4`、`openh264`、`engine-runtime`、`engine-render-core`、`engine-rhi-vulkan` 或 `ash`。
 13. **World 存储与执行器分离 & Harness 窄门面铁律**：`engine-world` 不得依赖 `engine-physics`、`engine-mover`、`engine-uaf`、`engine-render-core`；`engine-harness` 严禁依赖 `engine-ui`、`gpui`、`engine-uaf`、`engine-assets` 或 `engine-render-core`。
+14. **GPU 集成测试独立 Crate 隔离铁律**：`engine-gpu-tests` 生产 `[dependencies]` 必须为空（全部集成依赖限于 `[dev-dependencies]`），且工作区内任何其他 Crate 严禁反向依赖 `engine-gpu-tests`；`citadel-studio` 保持零 GPU 集成测试 `dev-dependencies`。

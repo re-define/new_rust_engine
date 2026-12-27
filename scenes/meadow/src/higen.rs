@@ -1,0 +1,198 @@
+//! Dense zero-entity `FastGeoPage` grass data layer, foreground wildflowers, and rolling-hill
+//! UE 5.10 PCG `HiGenRuntime` micro-scatter installation.
+
+use crate::{
+    assets, det_rand,
+    materials::MeadowMaterials,
+    season::{MEADOW_GRASS_LAYER, SeasonalProp},
+    spawn_prop,
+    terrain::{terrain_height, terrain_normal},
+};
+use anyhow::Result;
+use engine_assets::foliage::skin_foliage_mesh;
+use engine_core::{AssetId, EntityTags as T};
+use engine_procgen::{BiomeEvaluationOptions, BiomeLayerRule, HiGenConfig, HiGenTier};
+use engine_sim::{HiGenAssetSpec, HiGenRuntime, HiGenSurface, scene::SceneBuilder};
+use engine_world::{
+    DataLayerEntry, DataLayerState, FastGeoInstance, FastGeoPage, FastGeoTransformMode,
+};
+use glam::{DVec3, IVec3, Quat, Vec3};
+use std::{collections::HashMap, f32::consts::TAU, sync::Arc};
+
+struct MeadowHillSurface {
+    bell_xz: [f32; 2],
+}
+
+impl HiGenSurface for MeadowHillSurface {
+    fn height(&self, x: f32, z: f32) -> f32 {
+        terrain_height(x, z)
+    }
+    fn normal(&self, x: f32, z: f32) -> Vec3 {
+        terrain_normal(x, z)
+    }
+    fn shore_distance(&self, _x: f32, _z: f32) -> f32 {
+        50.0
+    }
+    fn is_excluded(&self, x: f32, z: f32) -> bool {
+        let dx = x - self.bell_xz[0];
+        let dz = z - self.bell_xz[1];
+        dx * dx + dz * dz < 14.0 * 14.0 || x.abs() > 110.0 || z.abs() > 110.0
+    }
+}
+
+pub(crate) fn install_meadow_grass_and_higen(
+    builder: &mut SceneBuilder,
+    mats: &MeadowMaterials,
+    bell_xz: [f32; 2],
+    hatch_xz: [f32; 2],
+    boulder_mesh0: AssetId,
+) -> Result<Vec<SeasonalProp>> {
+    let assets = builder.assets();
+    let [bell_x, bell_z] = bell_xz;
+    let [hx, hz] = hatch_xz;
+
+    let mut grass_raw = assets::build_grass_tuft_mesh();
+    skin_foliage_mesh(&mut grass_raw);
+    let grass_mesh = assets.insert_named("meadow/mesh/grass_tuft", grass_raw);
+    let flower_mesh =
+        assets.insert_named("meadow/mesh/wildflower", assets::build_wildflower_cluster_mesh());
+    let mut seed = 0x1357_9BDF_u32;
+    let mut grass_page = FastGeoPage::new(IVec3::ZERO, 0);
+    let mut wildflowers = Vec::new();
+
+    for _ in 0..760 {
+        let gx = (det_rand(&mut seed) * 2.0 - 1.0) * 10.5;
+        let gz = -8.5 + det_rand(&mut seed) * 17.2;
+        let d_bell = ((gx - bell_x).powi(2) + (gz - bell_z).powi(2)).sqrt();
+        if d_bell < 3.15 {
+            continue;
+        }
+        let d_hatch = ((gx - hx).powi(2) + (gz - hz).powi(2)).sqrt();
+        if d_hatch < 1.85 {
+            continue;
+        }
+        let path_z = 2.45 + 0.38 * gx + 0.045 * gx * gx;
+        if (-3.4..=4.6).contains(&gx) && (gz - path_z).abs() < 0.78 && det_rand(&mut seed) < 0.82 {
+            continue;
+        }
+        let gy = terrain_height(gx, gz) - 0.03;
+        let gn = terrain_normal(gx, gz);
+        let align = Quat::from_rotation_arc(Vec3::Y, gn);
+        let yaw = Quat::from_rotation_y(det_rand(&mut seed) * TAU);
+        let base_rot = align * yaw;
+        let sc = 0.85 + det_rand(&mut seed) * 0.55;
+        let base_scale = Vec3::new(sc * 1.18, sc, sc * 1.18);
+        let base_pos = DVec3::new(gx as f64, gy as f64, gz as f64);
+        grass_page.instances.push(FastGeoInstance {
+            world_position: base_pos,
+            rotation: base_rot,
+            scale: base_scale,
+            mesh: grass_mesh.id,
+            material: mats.seasonal.grass_id,
+            assembly: AssetId::INVALID,
+            tint: [1.0; 4],
+            tags: T::VISIBLE | T::CLUSTER_LOD | T::WIND_ANIMATED,
+            bounds_radius: 1.2,
+            max_draw_distance_m: 260.0,
+        });
+    }
+    grass_page.compact_clusters(128.0, FastGeoTransformMode::Auto);
+    builder
+        .world()
+        .define_data_layer(MEADOW_GRASS_LAYER, "MeadowGrass");
+    builder.world().add_data_layer_content(
+        MEADOW_GRASS_LAYER,
+        DataLayerEntry {
+            coord: IVec3::ZERO,
+            fast_geo: Some(Arc::new(grass_page)),
+            entities: Vec::new(),
+        },
+    );
+    builder
+        .world()
+        .set_data_layer_state(MEADOW_GRASS_LAYER, DataLayerState::Activated)?;
+
+    for i in 0..115 {
+        let fx = (det_rand(&mut seed) * 2.0 - 1.0) * 7.8;
+        let fz = -2.0 + det_rand(&mut seed) * 10.0;
+        let d_bell = ((fx - bell_x).powi(2) + (fz - bell_z).powi(2)).sqrt();
+        if d_bell < 3.3 {
+            continue;
+        }
+        let fy = terrain_height(fx, fz);
+        let fpos = DVec3::new(fx as f64, fy as f64, fz as f64);
+        let frot = Quat::from_rotation_y(det_rand(&mut seed) * TAU);
+        let fscale = Vec3::splat(0.85 + det_rand(&mut seed) * 0.65);
+        let mat_id = if i % 3 == 0 {
+            mats.flower_yellow_mat
+        } else {
+            mats.flower_blue_mat
+        };
+        let ent = spawn_prop(
+            builder,
+            &format!("Wildflower_{i}"),
+            fpos,
+            frot,
+            fscale,
+            flower_mesh.id,
+            mat_id,
+            false,
+            0.6,
+            true,
+        )?;
+        wildflowers.push(SeasonalProp {
+            entity: ent,
+            base_pos: fpos,
+            base_rot: frot,
+            base_scale: fscale,
+        });
+    }
+
+    let mut higen_catalog = HashMap::new();
+    higen_catalog.insert(
+        1,
+        HiGenAssetSpec {
+            mesh: boulder_mesh0,
+            material: mats.rock_mat,
+            assembly: AssetId::INVALID,
+            bounds_radius: 1.4,
+            tags: T::VISIBLE | T::CAST_SHADOW | T::CLUSTER_LOD,
+            max_draw_distance_m: 160.0,
+            collider_shape: None,
+            sink_y: 0.14,
+            slope_align: 0.45,
+        },
+    );
+    builder.install_higen(HiGenRuntime::new(
+        HiGenConfig {
+            world_seed: 0x4D45_4144,
+            tiers: vec![HiGenTier {
+                grid_size_m: 32.0,
+                generation_radius_m: 64.0,
+                cleanup_radius_m: 84.0,
+                max_cells_per_frame: 6,
+                rules: vec![BiomeLayerRule {
+                    layer_id: 1,
+                    min_altitude: -12.0,
+                    max_altitude: 42.0,
+                    min_normal_y: 0.65,
+                    max_normal_y: 1.0,
+                    min_shore_dist: 1.0,
+                    competition_radius: 4.5,
+                    scale_range: [0.22, 0.52],
+                    candidates_per_chunk: 48,
+                }],
+                options: BiomeEvaluationOptions {
+                    cross_layer_exclusion: false,
+                    steepness_falloff: 0.15,
+                },
+            }],
+            direction_weight: 0.55,
+            max_budget_ms: 2.0,
+        },
+        Arc::new(MeadowHillSurface { bell_xz }),
+        higen_catalog,
+    ));
+
+    Ok(wildflowers)
+}

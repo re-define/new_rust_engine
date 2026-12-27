@@ -3,7 +3,7 @@
 - **所属层级**：Layer 5 — 场景包与宿主应用层（Top-Level Executable Application & 10-Mode CLI Toolchain Entry）
 - **Crate 路径**：`apps/citadel-studio`
 - **编译特性**：`default = ["ui"]`、`ui = ["dep:engine-ui", "dep:crossbeam-channel"]`（`--no-default-features` 可编译零 `gpui` 纯无头 CLI）、`dlss = ["render-ngx/sdk"]`
-- **工作区依赖**：生产依赖仅组装 `engine-world`、`engine-render-api`、`engine-runtime`、`engine-ui`（可选）、`engine-baker`、`engine-harness`、`render-ngx` 以及内置场景包 `scene-afterlight`、`scene-meadow`（`engine-assets`、`engine-core`、`engine-uaf`、`engine-mover`、`engine-render-core`、`engine-rhi-vulkan` 全部下沉至 `[dev-dependencies]` 供 `capture/tests` 集成测试使用）。
+- **工作区依赖**：生产依赖仅组装 `engine-world`、`engine-render-api`、`engine-runtime`、`engine-ui`（可选）、`engine-baker`、`engine-harness`、`render-ngx` 以及内置场景包 `scene-afterlight`、`scene-meadow`；`[dev-dependencies]` 保持为空（全部 GPU 集成测试已独立迁至 [`engine-gpu-tests`](engine-gpu-tests.md)）。
 
 ---
 
@@ -13,7 +13,7 @@
 
 - **纯 CPU 零 Vulkan 离线模式（`--bake-dags` / `--cook-cells`）**：直接经 `ScenePackage::build_cpu` 构建纯 CPU `CpuSceneContext`，无需 Vulkan 设备、驱动或渲染线程即可在无 GPU CI 容器中秒级完成 `.ndag`/`.vtex` 烘焙与 `.wcell`/`static.rpack` 打包。
 - **可选交互模式双线程架构（`#[cfg(feature = "ui")] interactive.rs`）**：主线程启动 `engine_ui::launch_gpui_studio_with_options` 驱动 GPUI 桌面外壳与 Win32 Owned Popup 原生视口；原生句柄就绪后通过 `bounded(1)` 通道将 `PreparedSurface` 移交专职 `"engine-game-thread"`，使窗口消息泵与四线程引擎帧流水线完全解耦。
-- **确定性收敛与回归审计**：所有基准、收敛静帧（`settle_view`）、系统图捕获、16 帧亮度反转闪烁审计与 22 Mbps 流式 MP4 录制均调用 `engine_harness::*`，`capture/tests/` 承载 12 组 GPU 几何连续性与物理光学契约集成测试。
+- **确定性收敛与回归审计**：所有基准、收敛静帧（`settle_view`）、系统图捕获、16 帧亮度反转闪烁审计与 22 Mbps 流式 MP4 录制均调用 `engine_harness::*`；`citadel-studio` 自身仅保留纯 CPU CLI 参数解析与清单加载单元测试，全部 GPU 端到端集成测试由独立包 `engine-gpu-tests` 托管。
 
 ---
 
@@ -28,9 +28,7 @@ apps/citadel-studio/
     ├── cli.rs               # 零第三方依赖参数解析、UiLaunchConfig、重构组合校验与输出路径防冲突检查
     ├── packages.rs          # 内置场景包注册 (afterlight, afterlight-combat, meadow) 与离屏运行时引导
     ├── interactive.rs       # #[cfg(feature = "ui")] GPUI 主线程 <-> engine-game-thread 双线程交互启动器
-    ├── bake.rs              # --bake-dags 纯 CPU 零 Vulkan 虚拟几何(.ndag v13)与虚拟纹理(.vtex v5)烘焙驱动
-    └── capture.rs           # engine-harness 集成测试锚点
-        └── tests/           # 12 个 GPU 集成与光学/采样/深度/连续性/NDAG 契约测试子模块
+    └── bake.rs              # --bake-dags 纯 CPU 零 Vulkan 虚拟几何(.ndag v13)与虚拟纹理(.vtex v5)烘焙驱动
 ```
 
 ---
@@ -59,3 +57,4 @@ apps/citadel-studio/
 - 无头遥测/视频/HTML 图表基础设施：[engine-harness.md](engine-harness.md)
 - 纯 CPU 离线烘焙核心：[engine-baker.md](engine-baker.md)
 - GPUI 编辑器外壳：[engine-ui.md](engine-ui.md)
+- 独立 GPU 集成与物理光学测试包：[engine-gpu-tests.md](engine-gpu-tests.md)

@@ -6,38 +6,32 @@
 //! & winter snow footprints, and GPU Niagara seasonal weather VFX.
 
 mod assets;
+mod higen;
+mod materials;
 mod runner;
-use runner::spawn_stylized_runner;
 mod season;
 mod terrain;
 mod textures;
 
 use anyhow::Result;
-use engine_assets::{
-    GpuWorldSurfaceParams, MaterialAsset, MaterialFlags, ShadingModel, foliage::skin_foliage_mesh,
-};
+use engine_assets::{GpuWorldSurfaceParams, MaterialAsset, ShadingModel};
 use engine_core::{AssetId, EntityId, EntityTags as T};
 use engine_physics::{BodyKind, PhysicsBodySpawn};
-use engine_procgen::{BiomeEvaluationOptions, BiomeLayerRule, HiGenConfig, HiGenTier};
 use engine_render_api::{
     GpuAtmosphereParams, GpuStylizedParams, RvtConfig, RvtMaterialType, RvtVolumeDesc, RvtWorld,
 };
-use engine_sim::{
-    HiGenAssetSpec, HiGenRuntime, HiGenSurface,
-    scene::{CelestialFrame, SceneBuilder, SceneClock, SceneRegistry},
-};
+use engine_sim::scene::{CelestialFrame, SceneBuilder, SceneClock, SceneRegistry};
 use engine_vfx::VfxWorld;
-use engine_world::{
-    DataLayerEntry, DataLayerState, DrawDistance, EntitySpawnDesc, FastGeoInstance, FastGeoPage,
-    FastGeoTransformMode, LightComponent, Phase,
-};
-use glam::{DVec3, IVec3, Quat, Vec3};
+use engine_world::{DrawDistance, EntitySpawnDesc, LightComponent, Phase};
+use glam::{DVec3, Quat, Vec3};
+use higen::install_meadow_grass_and_higen;
+use materials::register_meadow_materials;
+use runner::spawn_stylized_runner;
 use season::{
-    HangingGarment, MEADOW_GRASS_LAYER, MeadowClock, SeasonController, SeasonControllerDesc,
-    SeasonalMaterials, SeasonalProp,
+    HangingGarment, MeadowClock, SeasonController, SeasonControllerDesc, SeasonalProp,
 };
-use std::{f32::consts::TAU, path::Path, sync::Arc};
-use terrain::{build_meadow_terrain_mesh, terrain_height, terrain_normal};
+use std::{path::Path, sync::Arc};
+use terrain::{build_meadow_terrain_mesh, terrain_height};
 
 pub fn register(registry: &mut SceneRegistry<SceneClock>) -> Result<()> {
     registry.register("meadow", build, |eye| eye)
@@ -60,8 +54,6 @@ pub(crate) fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 fn sample_meadow_sky(hour: f32) -> CelestialFrame {
-    // Dramatic 3/4 upper-left raking sunlight casting broad cool shadows right-back
-    // across the Diving Bell, boulders, and snowfield (exact lighting mood of `BV1FHCczFEpZ`!)
     let sun = Vec3::new(-0.78, 0.46, 0.42).normalize();
     CelestialFrame {
         hour,
@@ -142,7 +134,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     builder.render_config().options.pcg = engine_sim::PcgMode::Off;
     builder.render_config().options.clouds = engine_sim::CloudMode::Clear;
 
-    // 2. Dramatic 3/4 upper-left raking directional sunlight casting crisp rich cool shadows!
+    // 2. Dramatic 3/4 upper-left raking directional sunlight + static physics arena floor
     let sun_dir = Vec3::new(-0.78, 0.46, 0.42).normalize();
     builder.world().spawn(EntitySpawnDesc {
         name: "MeadowSun".into(),
@@ -154,7 +146,6 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         ..Default::default()
     })?;
 
-    // Static flat physics arena floor so the UAF runner moves smoothly (height snapped to terrain_height!)
     let ground_col = builder.world().spawn(EntitySpawnDesc {
         name: "MeadowPhysicsFloor".into(),
         world_position: DVec3::new(0.0, -0.25, 0.0),
@@ -177,17 +168,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         angular_velocity: Vec3::ZERO,
     });
 
-    // 3. Procedural Textures & Materials
-    let rust_tex = assets.insert_named("meadow/tex/rust_metal", textures::build_rusted_metal_texture());
-    let warn_tex = assets.insert_named("meadow/tex/warn_sign", textures::build_warning_sign_texture());
-    let nowalk_tex = assets.insert_named("meadow/tex/nowalk_sign", textures::build_no_walk_sign_texture());
-    let fence_tex = assets.insert_named("meadow/tex/chainlink", textures::build_chainlink_fence_texture());
-    let leaf_cluster_tex = assets.insert_named("meadow/tex/leaf_sdf", textures::build_leaf_cluster_alpha_texture());
-    let rock_disp_tex = assets.insert_named("meadow/tex/rock_height", textures::build_rock_displacement_texture());
-
-    // Register UE6-modeled systematic Runtime Virtual Texture (`256m × 256m`, `8192²` -> `3.125 cm/texel`!)
-    // unifying O(1) terrain caching, zero-overdraw footpaths, RVT grass fusion, boulder contact blending,
-    // and infinite-range GPU height/displacement winter snow footprints!
+    // 3. Register systematic Runtime Virtual Texture (`256m × 256m`, `8192²`) & procedural materials
     let mut rvt_world = RvtWorld::new();
     let rvt_vol = rvt_world.register_volume(RvtVolumeDesc {
         name: "MeadowWorldRvt".into(),
@@ -202,269 +183,15 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         height_bounds_y: [-20.0, 50.0],
         surface_blend_height_m: 0.42,
     });
-    // Zero-overdraw painterly worn-earth footpath decals baked directly into RVT Surface tiles!
     for stamp in season::meadow_footpath_stamps(rvt_vol) {
         rvt_world.add_static_stamp(rvt_vol, stamp);
     }
-    // Proactively warm up crisp Mip-0 tiles around the Diving Bell & foreground runner clearing.
     rvt_world.request_preload(rvt_vol, [0.0, 1.0], 14.0, 0);
     builder.world().insert_resource(rvt_world);
 
-    let terrain_base = MaterialAsset {
-        name: "MeadowTerrainMat".into(),
-        shading: ShadingModel::TOON,
-        base_color: [0.13, 0.36, 0.07, 1.0],
-        vertex_palette_secondary: [0.34, 0.50, 0.08],
-        vertex_palette_tip: [0.48, 0.64, 0.12],
-        vertex_palette_tip_blend: 0.25,
-        vertex_palette_variation: 0.92,
-        roughness: 0.90,
-        metallic: 0.0,
-        flags: MaterialFlags::VERTEX_PALETTE
-            | MaterialFlags::TOP_COAT
-            | MaterialFlags::RVT_WRITER
-            | MaterialFlags::RVT_SAMPLE_SURFACE
-            | MaterialFlags::RVT_SAMPLE_HEIGHT
-            | MaterialFlags::TESSELLATE_DISPLACE
-            | MaterialFlags::TESSELLATE_PN,
-        coat_strength: 1.0,
-        max_world_offset: 0.45,
-        displacement_fade_px: 0.75,
-        tessellation_pn_strength: 0.35,
-        tessellation_dice_rate: 2.0,
-        ..Default::default()
-    };
-    let terrain_mat = assets.insert_named("meadow/mat/terrain", terrain_base.clone());
+    let mats = register_meadow_materials(&assets);
 
-    let grass_base = MaterialAsset {
-        name: "MeadowGrassMat".into(),
-        shading: ShadingModel::TOON,
-        base_color: [0.13, 0.36, 0.07, 1.0],
-        vertex_palette_secondary: [0.34, 0.50, 0.08],
-        vertex_palette_tip: [0.48, 0.64, 0.12],
-        vertex_palette_tip_blend: 0.58,
-        vertex_palette_variation: 0.92,
-        roughness: 0.85,
-        metallic: 0.0,
-        flags: MaterialFlags::VERTEX_PALETTE
-            | MaterialFlags::DOUBLE_SIDED
-            | MaterialFlags::TOP_COAT
-            | MaterialFlags::RVT_SAMPLE_SURFACE
-            | MaterialFlags::RVT_SAMPLE_HEIGHT,
-        coat_strength: 1.0,
-        ..Default::default()
-    };
-    let grass_mat = assets.insert_named("meadow/mat/grass", grass_base.clone());
-
-    let canopy_base = MaterialAsset {
-        name: "MeadowCanopyMat".into(),
-        shading: ShadingModel::TOON,
-        base_color: [0.24, 0.56, 0.14, 1.0],
-        albedo_tex: Some(leaf_cluster_tex),
-        alpha_cutoff: 0.48,
-        roughness: 0.82,
-        metallic: 0.0,
-        flags: MaterialFlags::DOUBLE_SIDED,
-        coat_strength: 0.0,
-        ..Default::default()
-    };
-    let canopy_mat = assets.insert_named("meadow/mat/canopy", canopy_base.clone());
-
-    let bush_base = MaterialAsset {
-        name: "MeadowBushMat".into(),
-        shading: ShadingModel::TOON,
-        base_color: [0.16, 0.44, 0.11, 1.0],
-        albedo_tex: Some(leaf_cluster_tex),
-        alpha_cutoff: 0.48,
-        roughness: 0.84,
-        metallic: 0.0,
-        flags: MaterialFlags::DOUBLE_SIDED,
-        coat_strength: 0.0,
-        ..Default::default()
-    };
-    let bush_mat = assets.insert_named("meadow/mat/bush", bush_base.clone());
-
-    let bell_mat = assets.insert_named(
-        "meadow/mat/diving_bell",
-        MaterialAsset {
-            name: "DivingBellRustMat".into(),
-            shading: ShadingModel::TOON,
-            base_color: [1.0, 1.0, 1.0, 1.0],
-            albedo_tex: Some(rust_tex),
-            roughness: 0.54,
-            metallic: 0.28,
-            flags: MaterialFlags::TOP_COAT | MaterialFlags::DOUBLE_SIDED,
-            coat_strength: 1.0,
-            ..Default::default()
-        },
-    );
-    let cavity_mat = assets.insert_named(
-        "meadow/mat/cavity",
-        MaterialAsset {
-            name: "DivingBellCavityMat".into(),
-            shading: ShadingModel::TOON,
-            base_color: [0.04, 0.035, 0.04, 1.0],
-            roughness: 0.95,
-            ..Default::default()
-        },
-    );
-    let glass_mat = assets.insert_named(
-        "meadow/mat/porthole_glass",
-        MaterialAsset {
-            name: "PortholeGlassMat".into(),
-            shading: ShadingModel::TOON,
-            base_color: [0.16, 0.28, 0.34, 1.0],
-            roughness: 0.14,
-            metallic: 0.42,
-            ..Default::default()
-        },
-    );
-    let bark_mat = assets.insert_named(
-        "meadow/mat/bark",
-        MaterialAsset {
-            name: "MeadowBarkMat".into(),
-            shading: ShadingModel::TOON,
-            base_color: [0.14, 0.10, 0.08, 1.0],
-            roughness: 0.88,
-            flags: MaterialFlags::TOP_COAT,
-            coat_strength: 0.90,
-            ..Default::default()
-        },
-    );
-    let rock_mat = assets.insert_named(
-        "meadow/mat/rock",
-        MaterialAsset {
-            name: "MeadowRockMat".into(),
-            shading: ShadingModel::TOON,
-            base_color: [0.34, 0.36, 0.40, 1.0],
-            roughness: 0.82,
-            displacement_tex: Some(rock_disp_tex),
-            flags: MaterialFlags::TOP_COAT
-                | MaterialFlags::RVT_SAMPLE_SURFACE
-                | MaterialFlags::RVT_SAMPLE_HEIGHT
-                | MaterialFlags::TESSELLATE_DISPLACE
-                | MaterialFlags::TESSELLATE_PN
-                | MaterialFlags::TESSELLATE_HEIGHT_MAP,
-            coat_strength: 1.0,
-            max_local_displacement: 0.11,
-            displacement_center: 0.5,
-            displacement_fade_px: 1.0,
-            tessellation_pn_strength: 0.60,
-            displacement_uv_scale: 2.0,
-            tessellation_dice_rate: 2.5,
-            ..Default::default()
-        },
-    );
-    let fence_pipe_mat = assets.insert_named(
-        "meadow/mat/fence_pipe",
-        MaterialAsset {
-            name: "MeadowFencePipeMat".into(),
-            shading: ShadingModel::TOON,
-            base_color: [0.28, 0.24, 0.22, 1.0],
-            roughness: 0.65,
-            metallic: 0.35,
-            flags: MaterialFlags::TOP_COAT,
-            coat_strength: 0.95,
-            ..Default::default()
-        },
-    );
-    let fence_wire_mat = assets.insert_named(
-        "meadow/mat/fence_wire",
-        MaterialAsset {
-            name: "MeadowFenceWireMat".into(),
-            shading: ShadingModel::TOON,
-            base_color: [1.0, 1.0, 1.0, 1.0],
-            albedo_tex: Some(fence_tex),
-            alpha_cutoff: 0.45,
-            roughness: 0.55,
-            flags: MaterialFlags::DOUBLE_SIDED,
-            ..Default::default()
-        },
-    );
-    let warn_mat = assets.insert_named(
-        "meadow/mat/warn_sign",
-        MaterialAsset {
-            name: "WarningSignMat".into(),
-            shading: ShadingModel::TOON,
-            base_color: [1.0, 1.0, 1.0, 1.0],
-            albedo_tex: Some(warn_tex),
-            alpha_cutoff: 0.45,
-            roughness: 0.48,
-            flags: MaterialFlags::DOUBLE_SIDED | MaterialFlags::TOP_COAT,
-            coat_strength: 0.75,
-            ..Default::default()
-        },
-    );
-    let nowalk_mat = assets.insert_named(
-        "meadow/mat/nowalk_sign",
-        MaterialAsset {
-            name: "NoWalkSignMat".into(),
-            shading: ShadingModel::TOON,
-            base_color: [1.0, 1.0, 1.0, 1.0],
-            albedo_tex: Some(nowalk_tex),
-            alpha_cutoff: 0.45,
-            roughness: 0.48,
-            flags: MaterialFlags::DOUBLE_SIDED | MaterialFlags::TOP_COAT,
-            coat_strength: 0.75,
-            ..Default::default()
-        },
-    );
-    let flower_blue_mat = assets.insert_named(
-        "meadow/mat/flower_blue",
-        MaterialAsset {
-            name: "WildflowerBlue".into(),
-            shading: ShadingModel::TOON,
-            base_color: [0.36, 0.56, 0.96, 1.0],
-            roughness: 0.7,
-            flags: MaterialFlags::DOUBLE_SIDED,
-            ..Default::default()
-        },
-    );
-    let flower_yellow_mat = assets.insert_named(
-        "meadow/mat/flower_yellow",
-        MaterialAsset {
-            name: "WildflowerYellow".into(),
-            shading: ShadingModel::TOON,
-            base_color: [0.96, 0.86, 0.24, 1.0],
-            roughness: 0.7,
-            flags: MaterialFlags::DOUBLE_SIDED,
-            ..Default::default()
-        },
-    );
-    let snow_mat = assets.insert_named(
-        "meadow/mat/snowman",
-        MaterialAsset {
-            name: "SnowmanBodyMat".into(),
-            shading: ShadingModel::TOON,
-            base_color: [0.95, 0.97, 1.0, 1.0],
-            roughness: 0.42,
-            ..Default::default()
-        },
-    );
-    let scarf_mat = assets.insert_named(
-        "meadow/mat/scarf",
-        MaterialAsset {
-            name: "SnowmanScarfMat".into(),
-            shading: ShadingModel::TOON,
-            base_color: [0.84, 0.16, 0.12, 1.0],
-            roughness: 0.72,
-            ..Default::default()
-        },
-    );
-    let pack_mat = assets.insert_named(
-        "meadow/mat/backpack",
-        MaterialAsset {
-            name: "TravelerPackMat".into(),
-            shading: ShadingModel::TOON,
-            base_color: [0.56, 0.34, 0.15, 1.0],
-            roughness: 0.68,
-            flags: MaterialFlags::TOP_COAT,
-            coat_strength: 0.85,
-            ..Default::default()
-        },
-    );
-
-    // 4. Spawn Lightweight Uniform `64×64` NDAG Terrain driven by UE6 Nanite Tessellation + RVT!
+    // 4. Spawn Lightweight Uniform `64×64` NDAG Terrain driven by UE6 Nanite Tessellation + RVT
     let terrain_mesh = assets.insert_named("meadow/mesh/terrain", build_meadow_terrain_mesh());
     spawn_prop(
         builder,
@@ -473,7 +200,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         Quat::IDENTITY,
         Vec3::ONE,
         terrain_mesh.id,
-        terrain_mat.id,
+        mats.seasonal.terrain_id,
         false,
         190.0,
         false,
@@ -490,27 +217,27 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     let (cav_mesh_raw, glass_mesh_raw) = assets::build_diving_bell_glass_and_cavity_mesh();
     let cav_mesh = assets.insert_named("meadow/mesh/bell_cavity", cav_mesh_raw);
     let glass_mesh = assets.insert_named("meadow/mesh/bell_glass", glass_mesh_raw);
-    let branches_mesh = assets.insert_named("meadow/mesh/canopy_branches", assets::build_canopy_branches_mesh());
+    let branches_mesh =
+        assets.insert_named("meadow/mesh/canopy_branches", assets::build_canopy_branches_mesh());
     let [leaf_s0, leaf_s1, leaf_s2] = assets::build_canopy_leaf_stages();
     let leaf_m0 = assets.insert_named("meadow/mesh/canopy_s0", leaf_s0);
     let leaf_m1 = assets.insert_named("meadow/mesh/canopy_s1", leaf_s1);
     let leaf_m2 = assets.insert_named("meadow/mesh/canopy_s2", leaf_s2);
 
-    spawn_prop(builder, "DivingBell_Hull", bell_pos, bell_rot, Vec3::ONE, bell_mesh.id, bell_mat.id, true, 8.0, false)?;
-    spawn_prop(builder, "DivingBell_Cavity", bell_pos, bell_rot, Vec3::ONE, cav_mesh.id, cavity_mat.id, false, 4.0, false)?;
-    spawn_prop(builder, "DivingBell_Glass", bell_pos, bell_rot, Vec3::ONE, glass_mesh.id, glass_mat.id, false, 4.0, false)?;
-    spawn_prop(builder, "DivingBell_Branches", bell_pos, bell_rot, Vec3::ONE, branches_mesh.id, bark_mat.id, true, 9.0, false)?;
+    spawn_prop(builder, "DivingBell_Hull", bell_pos, bell_rot, Vec3::ONE, bell_mesh.id, mats.bell_mat, true, 8.0, false)?;
+    spawn_prop(builder, "DivingBell_Cavity", bell_pos, bell_rot, Vec3::ONE, cav_mesh.id, mats.cavity_mat, false, 4.0, false)?;
+    spawn_prop(builder, "DivingBell_Glass", bell_pos, bell_rot, Vec3::ONE, glass_mesh.id, mats.glass_mat, false, 4.0, false)?;
+    spawn_prop(builder, "DivingBell_Branches", bell_pos, bell_rot, Vec3::ONE, branches_mesh.id, mats.bark_mat, true, 9.0, false)?;
 
-    let canopy_e0 = spawn_prop(builder, "DivingBell_Leaves0", bell_pos, bell_rot, Vec3::ONE, leaf_m0.id, canopy_mat.id, true, 9.0, true)?;
-    let canopy_e1 = spawn_prop(builder, "DivingBell_Leaves1", bell_pos, bell_rot, Vec3::ONE, leaf_m1.id, canopy_mat.id, true, 9.0, true)?;
-    let canopy_e2 = spawn_prop(builder, "DivingBell_Leaves2", bell_pos, bell_rot, Vec3::ONE, leaf_m2.id, canopy_mat.id, true, 9.0, true)?;
+    let canopy_e0 = spawn_prop(builder, "DivingBell_Leaves0", bell_pos, bell_rot, Vec3::ONE, leaf_m0.id, mats.seasonal.canopy_id, true, 9.0, true)?;
+    let canopy_e1 = spawn_prop(builder, "DivingBell_Leaves1", bell_pos, bell_rot, Vec3::ONE, leaf_m1.id, mats.seasonal.canopy_id, true, 9.0, true)?;
+    let canopy_e2 = spawn_prop(builder, "DivingBell_Leaves2", bell_pos, bell_rot, Vec3::ONE, leaf_m2.id, mats.seasonal.canopy_id, true, 9.0, true)?;
     let canopy_stages = [
         SeasonalProp { entity: canopy_e0, base_pos: bell_pos, base_rot: bell_rot, base_scale: Vec3::ONE },
         SeasonalProp { entity: canopy_e1, base_pos: bell_pos, base_rot: bell_rot, base_scale: Vec3::ONE },
         SeasonalProp { entity: canopy_e2, base_pos: bell_pos, base_rot: bell_rot, base_scale: Vec3::ONE },
     ];
 
-    // Secondary half-buried rusted hull dome peeking out of the lower-right foreground hill!
     let hatch_mesh = assets.insert_named("meadow/mesh/buried_hatch", assets::build_buried_hatch_mesh());
     let hx = 5.4_f32;
     let hz = 5.4_f32;
@@ -522,13 +249,13 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         Quat::from_euler(glam::EulerRot::YXZ, -0.5, 0.25, 0.35),
         Vec3::ONE,
         hatch_mesh.id,
-        bell_mat.id,
+        mats.bell_mat,
         true,
         4.0,
         false,
     )?;
 
-    // 6. Clothesline & 4 Colorful Fluttering Garments (left of Diving Bell!)
+    // 6. Clothesline & 4 Colorful Fluttering Garments
     let pole_x = -5.5_f32;
     let pole_z = -1.6_f32;
     let pole_base = DVec3::new(pole_x as f64, terrain_height(pole_x, pole_z) as f64, pole_z as f64);
@@ -539,7 +266,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         "meadow/mesh/clothesline",
         assets::build_clothesline_pole_and_rope_mesh(pole_top_local, anchor_local),
     );
-    spawn_prop(builder, "Clothesline_PoleRope", pole_base, Quat::IDENTITY, Vec3::ONE, line_mesh.id, bark_mat.id, true, 6.0, false)?;
+    spawn_prop(builder, "Clothesline_PoleRope", pole_base, Quat::IDENTITY, Vec3::ONE, line_mesh.id, mats.bark_mat, true, 6.0, false)?;
 
     let shirt_mesh = assets.insert_named("meadow/mesh/shirt", assets::build_garment_mesh(false));
     let pants_mesh = assets.insert_named("meadow/mesh/pants", assets::build_garment_mesh(true));
@@ -586,16 +313,15 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         });
     }
 
-    // 7. Foreground Right Warning Signs (`!` Yellow Triangle + Red No-Walk Circle)
+    // 7. Foreground Warning Signs & Chain-Link Fences
     let sx = 3.85_f32;
     let sz = 5.45_f32;
-    let sy = terrain_height(sx, sz);
-    let sign_base = DVec3::new(sx as f64, sy as f64, sz as f64);
+    let sign_base = DVec3::new(sx as f64, terrain_height(sx, sz) as f64, sz as f64);
     let sign_rot = Quat::from_euler(glam::EulerRot::YXZ, -0.32, 0.05, -0.09);
     let post_mesh = assets.insert_named("meadow/mesh/sign_post", assets::build_sign_post_mesh());
     let plate_tri = assets.insert_named("meadow/mesh/sign_plate_tri", assets::build_sign_plate_mesh(0.95));
     let plate_cir = assets.insert_named("meadow/mesh/sign_plate_cir", assets::build_sign_plate_mesh(0.86));
-    spawn_prop(builder, "WarningSign_Post", sign_base, sign_rot, Vec3::ONE, post_mesh.id, fence_pipe_mat.id, true, 3.0, false)?;
+    spawn_prop(builder, "WarningSign_Post", sign_base, sign_rot, Vec3::ONE, post_mesh.id, mats.fence_pipe_mat, true, 3.0, false)?;
     spawn_prop(
         builder,
         "WarningSign_YellowTri",
@@ -603,7 +329,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         sign_rot,
         Vec3::ONE,
         plate_tri.id,
-        warn_mat.id,
+        mats.warn_mat,
         true,
         1.5,
         false,
@@ -615,13 +341,12 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         sign_rot * Quat::from_rotation_z(0.08),
         Vec3::ONE,
         plate_cir.id,
-        nowalk_mat.id,
+        mats.nowalk_mat,
         true,
         1.5,
         false,
     )?;
 
-    // 8. Low Bent Foreground Chain-Link Fences framing lower-left & lower-right corners cleanly!
     let (fence_frame_raw, fence_wire_raw) = assets::build_fence_segment_meshes(3.8, 0.96);
     let fence_frame = assets.insert_named("meadow/mesh/fence_frame", fence_frame_raw);
     let fence_wire = assets.insert_named("meadow/mesh/fence_wire", fence_wire_raw);
@@ -636,11 +361,11 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     {
         let fpos = DVec3::new(fx as f64, terrain_height(fx, fz) as f64, fz as f64);
         let frot = Quat::from_euler(glam::EulerRot::YXZ, yaw, 0.08, tilt);
-        spawn_prop(builder, &format!("FenceFrame_{i}"), fpos, frot, Vec3::ONE, fence_frame.id, fence_pipe_mat.id, true, 3.0, false)?;
-        spawn_prop(builder, &format!("FenceWire_{i}"), fpos, frot, Vec3::ONE, fence_wire.id, fence_wire_mat.id, false, 3.0, false)?;
+        spawn_prop(builder, &format!("FenceFrame_{i}"), fpos, frot, Vec3::ONE, fence_frame.id, mats.fence_pipe_mat, true, 3.0, false)?;
+        spawn_prop(builder, &format!("FenceWire_{i}"), fpos, frot, Vec3::ONE, fence_wire.id, mats.fence_wire_mat, false, 3.0, false)?;
     }
 
-    // 9. Faceted Stylized Boulders / Rubble Clusters (left foreground, right rubble, & rolling hills)
+    // 8. Faceted Stylized Boulders & Painterly Bushes
     let boulder_meshes = [
         assets.insert_named("meadow/mesh/rock_0", assets::build_stylized_boulder_mesh(101)),
         assets.insert_named("meadow/mesh/rock_1", assets::build_stylized_boulder_mesh(202)),
@@ -671,34 +396,30 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
             Quat::from_rotation_y(ryaw),
             Vec3::new(rs * 1.1, rs * 0.85, rs),
             boulder_meshes[i % boulder_meshes.len()].id,
-            rock_mat.id,
+            mats.rock_mat,
             true,
             rs * 2.0,
             false,
         )?;
     }
 
-    // 10. Painterly Unified-Normal Bushes (framing far-left/right foreground + scattered meadow hills!)
     let (twig_raw, bs0_raw, bs1_raw) = assets::build_stylized_bush_meshes();
     let bush_twig_mesh = assets.insert_named("meadow/mesh/bush_twigs", twig_raw);
     let bush_s0_mesh = assets.insert_named("meadow/mesh/bush_s0", bs0_raw);
     let bush_s1_mesh = assets.insert_named("meadow/mesh/bush_s1", bs1_raw);
 
     let bush_spots: &[(f32, f32, f32)] = &[
-        // Lush foreground framing bushes (far left & far right edges matching `step_51_shot_1.png`!)
         (-8.2, 6.2, 2.3),
         (-7.4, 4.4, 1.7),
         (7.8, 6.4, 2.5),
         (8.4, 4.2, 1.9),
         (6.4, 3.6, 1.45),
-        // Midground accent bushes near boulders & Diving Bell flanks
         (-7.2, 0.6, 1.35),
         (-5.2, -4.6, 1.25),
         (3.4, -1.8, 1.20),
         (6.2, -3.2, 1.40),
         (10.5, -5.8, 1.55),
         (-10.8, -6.4, 1.60),
-        // Distant rolling hill hedge clusters
         (-15.0, -15.5, 1.8),
         (-6.0, -19.5, 1.5),
         (8.5, -18.0, 1.7),
@@ -713,167 +434,23 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         let bpos = DVec3::new(bx as f64, terrain_height(bx, bz) as f64 - 0.12, bz as f64);
         let brot = Quat::from_rotation_y(i as f32 * 1.17);
         let bscale = Vec3::splat(bs);
-        spawn_prop(builder, &format!("BushTwigs_{i}"), bpos, brot, bscale, bush_twig_mesh.id, bark_mat.id, true, bs * 1.8, false)?;
-        let e0 = spawn_prop(builder, &format!("BushLeaf0_{i}"), bpos, brot, bscale, bush_s0_mesh.id, bush_mat.id, true, bs * 1.8, true)?;
-        let e1 = spawn_prop(builder, &format!("BushLeaf1_{i}"), bpos, brot, bscale, bush_s1_mesh.id, bush_mat.id, true, bs * 1.8, true)?;
+        spawn_prop(builder, &format!("BushTwigs_{i}"), bpos, brot, bscale, bush_twig_mesh.id, mats.bark_mat, true, bs * 1.8, false)?;
+        let e0 = spawn_prop(builder, &format!("BushLeaf0_{i}"), bpos, brot, bscale, bush_s0_mesh.id, mats.seasonal.bush_id, true, bs * 1.8, true)?;
+        let e1 = spawn_prop(builder, &format!("BushLeaf1_{i}"), bpos, brot, bscale, bush_s1_mesh.id, mats.seasonal.bush_id, true, bs * 1.8, true)?;
         bush_stage0.push(SeasonalProp { entity: e0, base_pos: bpos, base_rot: brot, base_scale: bscale });
         bush_stage1.push(SeasonalProp { entity: e1, base_pos: bpos, base_rot: brot, base_scale: bscale });
     }
 
-    // 11. Dense Painterly Meadow Grass Tufts mounted as a zero-entity GPU `FastGeoPage` Data Layer!
-    //     12-bone botanical GPU wind skinning (`WIND_ANIMATED`) + GPU RVT runner trampling (`RVT_SAMPLE_HEIGHT`)
-    //     replace ~650 per-frame CPU `set_world_transform` calls with O(1) GPU-driven sway & seasonal toggling.
-    let mut grass_raw = assets::build_grass_tuft_mesh();
-    skin_foliage_mesh(&mut grass_raw);
-    let grass_mesh = assets.insert_named("meadow/mesh/grass_tuft", grass_raw);
-    let flower_mesh = assets.insert_named("meadow/mesh/wildflower", assets::build_wildflower_cluster_mesh());
-    let mut seed = 0x1357_9BDF_u32;
-    let mut grass_page = FastGeoPage::new(IVec3::ZERO, 0);
-    let mut wildflowers = Vec::new();
+    // 9. Zero-Entity FastGeo Grass, Wildflowers & Rolling-Hill PCG HiGen Scatter
+    let wildflowers = install_meadow_grass_and_higen(
+        builder,
+        &mats,
+        [bell_x, bell_z],
+        [hx, hz],
+        boulder_meshes[0].id,
+    )?;
 
-    for _ in 0..760 {
-        // Dense velvety meadow carpet across the foreground & around the Diving Bell (`x: -11..11, z: -10..9`)
-        let gx = (det_rand(&mut seed) * 2.0 - 1.0) * 10.5;
-        let gz = -8.5 + det_rand(&mut seed) * 17.2;
-        // Keep interior footprint of the Diving Bell & buried hatch clean
-        let d_bell = ((gx - bell_x).powi(2) + (gz - bell_z).powi(2)).sqrt();
-        if d_bell < 3.15 {
-            continue;
-        }
-        let d_hatch = ((gx - hx).powi(2) + (gz - hz).powi(2)).sqrt();
-        if d_hatch < 1.85 {
-            continue;
-        }
-        // Thin dense grass along the curved RVT footpath centerline so the zero-overdraw dirt path
-        // & RVT grass-to-dirt edge fusion read clearly in Summer/Autumn.
-        let path_z = 2.45 + 0.38 * gx + 0.045 * gx * gx;
-        if (-3.4..=4.6).contains(&gx) && (gz - path_z).abs() < 0.78 && det_rand(&mut seed) < 0.82 {
-            continue;
-        }
-        let gy = terrain_height(gx, gz) - 0.03;
-        let gn = terrain_normal(gx, gz);
-        let align = Quat::from_rotation_arc(Vec3::Y, gn);
-        let yaw = Quat::from_rotation_y(det_rand(&mut seed) * TAU);
-        let base_rot = align * yaw;
-        let sc = 0.85 + det_rand(&mut seed) * 0.55;
-        let base_scale = Vec3::new(sc * 1.18, sc, sc * 1.18);
-        let base_pos = DVec3::new(gx as f64, gy as f64, gz as f64);
-        grass_page.instances.push(FastGeoInstance {
-            world_position: base_pos,
-            rotation: base_rot,
-            scale: base_scale,
-            mesh: grass_mesh.id,
-            material: grass_mat.id,
-            assembly: AssetId::INVALID,
-            tint: [1.0; 4],
-            tags: T::VISIBLE | T::CLUSTER_LOD | T::WIND_ANIMATED,
-            bounds_radius: 1.2,
-            max_draw_distance_m: 260.0,
-        });
-    }
-    grass_page.compact_clusters(128.0, FastGeoTransformMode::Auto);
-    builder
-        .world()
-        .define_data_layer(MEADOW_GRASS_LAYER, "MeadowGrass");
-    builder.world().add_data_layer_content(
-        MEADOW_GRASS_LAYER,
-        DataLayerEntry {
-            coord: IVec3::ZERO,
-            fast_geo: Some(Arc::new(grass_page)),
-            entities: Vec::new(),
-        },
-    );
-    builder
-        .world()
-        .set_data_layer_state(MEADOW_GRASS_LAYER, DataLayerState::Activated)?;
-
-    // Scattered Summer blue & sunshine-yellow wildflowers in the foreground meadow!
-    for i in 0..115 {
-        let fx = (det_rand(&mut seed) * 2.0 - 1.0) * 7.8;
-        let fz = -2.0 + det_rand(&mut seed) * 10.0;
-        let d_bell = ((fx - bell_x).powi(2) + (fz - bell_z).powi(2)).sqrt();
-        if d_bell < 3.3 {
-            continue;
-        }
-        let fy = terrain_height(fx, fz);
-        let fpos = DVec3::new(fx as f64, fy as f64, fz as f64);
-        let frot = Quat::from_rotation_y(det_rand(&mut seed) * TAU);
-        let fscale = Vec3::splat(0.85 + det_rand(&mut seed) * 0.65);
-        let mat_id = if i % 3 == 0 { flower_yellow_mat.id } else { flower_blue_mat.id };
-        let ent = spawn_prop(builder, &format!("Wildflower_{i}"), fpos, frot, fscale, flower_mesh.id, mat_id, false, 0.6, true)?;
-        wildflowers.push(SeasonalProp { entity: ent, base_pos: fpos, base_rot: frot, base_scale: fscale });
-    }
-
-    // 11b. Live UE 5.10 PCG `HiGen` -> Zero-Entity `FastGeoPage` rolling-hill stone micro-scatter
-    //      populating distant hilltops around the camera outside the foreground hero clearing.
-    struct MeadowHillSurface {
-        bell_xz: [f32; 2],
-    }
-    impl HiGenSurface for MeadowHillSurface {
-        fn height(&self, x: f32, z: f32) -> f32 {
-            terrain_height(x, z)
-        }
-        fn normal(&self, x: f32, z: f32) -> Vec3 {
-            terrain_normal(x, z)
-        }
-        fn shore_distance(&self, _x: f32, _z: f32) -> f32 {
-            50.0
-        }
-        fn is_excluded(&self, x: f32, z: f32) -> bool {
-            let dx = x - self.bell_xz[0];
-            let dz = z - self.bell_xz[1];
-            dx * dx + dz * dz < 14.0 * 14.0 || x.abs() > 110.0 || z.abs() > 110.0
-        }
-    }
-    let mut higen_catalog = std::collections::HashMap::new();
-    higen_catalog.insert(
-        1,
-        HiGenAssetSpec {
-            mesh: boulder_meshes[0].id,
-            material: rock_mat.id,
-            assembly: AssetId::INVALID,
-            bounds_radius: 1.4,
-            tags: T::VISIBLE | T::CAST_SHADOW | T::CLUSTER_LOD,
-            max_draw_distance_m: 160.0,
-            collider_shape: None,
-            sink_y: 0.14,
-            slope_align: 0.45,
-        },
-    );
-    builder.install_higen(HiGenRuntime::new(
-        HiGenConfig {
-            world_seed: 0x4D45_4144,
-            tiers: vec![HiGenTier {
-                grid_size_m: 32.0,
-                generation_radius_m: 64.0,
-                cleanup_radius_m: 84.0,
-                max_cells_per_frame: 6,
-                rules: vec![BiomeLayerRule {
-                    layer_id: 1,
-                    min_altitude: -12.0,
-                    max_altitude: 42.0,
-                    min_normal_y: 0.65,
-                    max_normal_y: 1.0,
-                    min_shore_dist: 1.0,
-                    competition_radius: 4.5,
-                    scale_range: [0.22, 0.52],
-                    candidates_per_chunk: 48,
-                }],
-                options: BiomeEvaluationOptions {
-                    cross_layer_exclusion: false,
-                    steepness_falloff: 0.15,
-                },
-            }],
-            direction_weight: 0.55,
-            max_budget_ms: 2.0,
-        },
-        Arc::new(MeadowHillSurface {
-            bell_xz: [bell_x, bell_z],
-        }),
-        higen_catalog,
-    ));
-
-    // 12. Winter-Only Snowman + Red Scarf + Traveler's Backpack right beside Diving Bell base!
+    // 10. Winter-Only Snowman + Red Scarf + Traveler's Backpack
     let (sm_body_raw, sm_scarf_raw, pack_raw) = assets::build_winter_snowman_and_backpack_meshes();
     let sm_body = assets.insert_named("meadow/mesh/snowman_body", sm_body_raw);
     let sm_scarf = assets.insert_named("meadow/mesh/snowman_scarf", sm_scarf_raw);
@@ -888,9 +465,9 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     let pk_pos = DVec3::new(pk_x as f64, terrain_height(pk_x, pk_z) as f64, pk_z as f64);
     let pk_rot = Quat::from_euler(glam::EulerRot::YXZ, 0.45, 0.0, 0.12);
 
-    let sm_e0 = spawn_prop(builder, "WinterSnowman_Body", sm_pos, sm_rot, Vec3::ONE, sm_body.id, snow_mat.id, true, 1.5, true)?;
-    let sm_e1 = spawn_prop(builder, "WinterSnowman_Scarf", sm_pos, sm_rot, Vec3::ONE, sm_scarf.id, scarf_mat.id, true, 1.5, true)?;
-    let pk_e = spawn_prop(builder, "WinterTraveler_Backpack", pk_pos, pk_rot, Vec3::ONE, pack_mesh.id, pack_mat.id, true, 1.2, true)?;
+    let sm_e0 = spawn_prop(builder, "WinterSnowman_Body", sm_pos, sm_rot, Vec3::ONE, sm_body.id, mats.snow_mat, true, 1.5, true)?;
+    let sm_e1 = spawn_prop(builder, "WinterSnowman_Scarf", sm_pos, sm_rot, Vec3::ONE, sm_scarf.id, mats.scarf_mat, true, 1.5, true)?;
+    let pk_e = spawn_prop(builder, "WinterTraveler_Backpack", pk_pos, pk_rot, Vec3::ONE, pack_mesh.id, mats.pack_mat, true, 1.2, true)?;
     builder.world().set_visible(sm_e0, false);
     builder.world().set_visible(sm_e1, false);
     builder.world().set_visible(pk_e, false);
@@ -900,7 +477,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         SeasonalProp { entity: pk_e, base_pos: pk_pos, base_rot: pk_rot, base_scale: Vec3::ONE },
     ];
 
-    // 13. Spawn Stylized UAF Explorer Character & Register UE6 Niagara Weather VFX!
+    // 11. Spawn Stylized UAF Explorer Character & Register UE6 Niagara Weather VFX
     let clock = Arc::new(MeadowClock::new());
     let runner_ent = spawn_stylized_runner(builder, assets_root, Arc::clone(&clock))?;
 
@@ -911,20 +488,11 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     let vfx_step_puff = vfx.register_system(season::winter_footstep_puff_vfx());
     builder.world().insert_resource(vfx);
 
-    // 14. Install Central `SeasonController` ECS System (`Phase::LateTransform`)
+    // 12. Install Central `SeasonController` ECS System (`Phase::LateTransform`)
     let mut controller = SeasonController::new(SeasonControllerDesc {
         clock,
         assets,
-        materials: SeasonalMaterials {
-            terrain_id: terrain_mat.id,
-            terrain_base,
-            grass_id: grass_mat.id,
-            grass_base,
-            canopy_id: canopy_mat.id,
-            canopy_base,
-            bush_id: bush_mat.id,
-            bush_base,
-        },
+        materials: mats.seasonal,
         rvt_vol,
         runner_entity: runner_ent,
         canopy_stages,

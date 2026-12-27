@@ -33,7 +33,7 @@ crates/engine-render-api/src/
 ├── paging/ranges.rs  # TableRanges 有界 GPU 表片段分配与左右合并
 ├── products.rs       # prod::*, buf::*, demand::*, BufferKey<T>, DemandSet, RenderDemand
 ├── reconstruction.rs # ReconstructionProvider, Reconstruction, RayGuides 与 Halton jitter
-├── rvt.rs            # RvtWorld, RuntimeVirtualTexture, GpuRvtStamp/Volume/VolumeTable 与脏页旋转
+├── rvt/              # RvtWorld, RuntimeVirtualTexture 与脏页旋转状态机 (mod.rs, abi.rs 64/96/400B GPU 结构体, world.rs, tests.rs)
 ├── snapshot.rs       # RenderSnapshot, RenderScene, RenderBatch, SnapshotBuffers, GpuLightHistory, RenderPageStats
 │   ├── columns.rs    # RenderColumns 不可变列式几何/材质/64 B RenderTransform (DVec3 + Mat3)/包围球/蒙皮/运动历史切片视图
 │   └── frame_column.rs # FrameColumn<T> / SkinSlices 代际分页稀疏表 (含 FAST_GEO_GEN_BIT 隔离命名空间)

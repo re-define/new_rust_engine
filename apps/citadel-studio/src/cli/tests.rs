@@ -96,7 +96,7 @@ fn trace_is_optional_and_paths_are_distinct() -> Result<()> {
 
 #[test]
 fn reconstruction_options_are_order_independent() -> Result<()> {
-    use engine_render_core::reconstruction::{
+    use engine_render_api::reconstruction::{
         ReconstructionMode::*, ReconstructionQuality as Q, ReconstructionRequest,
     };
     for (flags, mode, quality) in [

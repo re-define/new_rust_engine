@@ -39,15 +39,15 @@ crates/engine-render-core/
     ├── blackboard.rs            # RenderBlackboard 帧内 RDG 句柄交换板与 TypeId 扩展槽
     ├── context.rs               # RenderSystem 三阶段契约、RenderRequests、不透明 SecondaryRenderEncoder 与 RenderContext
     ├── pipeline_registry.rs     # PipelineRegistry (RhiPipelineBuilder + WorkerPool LPT 并行编译 + .vkcache) 与 FeatureStorage
-    ├── systems.rs & systems/    # RenderSystemGraph 拓扑执行、显式 frame_slot、瞬态池 Pass 级反馈与零 downcast 资源审计
+    ├── systems.rs & systems/    # RenderSystemGraph 拓扑执行、显式 frame_slot (lifetimes.rs 瞬态池 Pass 级反馈与零 downcast 资源审计、parallel.rs 并行 Secondary 录制)
     ├── config.rs & viewport.rs  # RenderConfig、多视口 RenderViewport (含视口隔离 FeatureStorage) 与基于 NativeDeviceHandle 的零 Vulkan ReconstructionProvider
     ├── exposure.rs              # ISO 12232 EV100 物理相机曝光与预曝光增益计算
     ├── lighting_luts/           # STBN 8-帧分层模拟退火蓝噪声、Karis Split-Sum BRDF 与 Heitz 逆 LTC 表
-    ├── tessellation.rs          # 560+120 规范三角形非等边欧氏嵌入重网格化与 snap_at_edges 无裂缝查表器
+    ├── tessellation/            # 560+120 规范三角形非等边欧氏嵌入重网格化与 snap_at_edges 无裂缝查表器 (mod.rs, table.rs, remesh.rs, tests.rs)
     ├── snapshot.rs & snapshot/  # GPU 侧材质编码 encode_material_gpu、ShadowView 阴影投影基、CameraPacket 与编译期 ABI 断言（重导出 engine-render-api::snapshot 数据模型）
-    ├── gpu_scene.rs & gpu_scene/ # 四层 GpuSceneCache、双端 131,072 持久实例池、增量 8x8x8 多分辨率空间哈希、帧缓冲与瞬态堆池
-    ├── ray_scene/               # 共享 PersistentRayPool (`persistent/{mod,gpu_ops,tests}.rs`, PTLAS 128 m 空间分区 cs_ptlas_emit + KHR TLAS cs_compact_tlas 压紧)、DagBlasPool (3 档 CLOD Cluster-BLAS)、DeformedMegaPool (统一蒙皮/风场 MegaGeometry) 与 KHR 静态/动态 BLAS 池
-    ├── geometry_streaming/      # .ndag v13 固定偏移共享 64 KiB RootPage 子分配 (shared_root.rs)、Per-Page NV CLAS 与蒙皮模板紧缩池 (clas_pool.rs)、体素树粗三角保底常驻切面、投射误差前瞻预取、异步解码与原子 FixupChunk 水密割集更新
+    ├── gpu_scene.rs & gpu_scene/ # 四层 GpuSceneCache (upload.rs 资产/贴图上传, device_ops.rs 设备/视口运维, sync/{mod,batches,static_blocks,finalize}.rs 分阶段脏槽与静态块同步)、双端 131,072 持久实例池、增量空间哈希、帧缓冲与瞬态堆池
+    ├── ray_scene.rs & ray_scene/ # 共享 PersistentRayPool (`persistent/{mod,gpu_ops,tests}.rs`, PTLAS 128 m 空间分区 cs_ptlas_emit + KHR TLAS cs_compact_tlas 压紧)、mega_frame.rs 单帧 MegaGeometry 编排、dag_blas/{mod,slab,record}.rs (3 档 CLOD Cluster-BLAS)、deformed_mega/{mod,buffers,record}.rs (统一蒙皮/风场 MegaGeometry) 与 KHR 静态/动态 BLAS 池
+    ├── geometry_streaming.rs & geometry_streaming/ # .ndag v13 固定偏移共享 64 KiB RootPage 子分配 (shared_root.rs)、Per-Page NV CLAS 与蒙皮模板紧缩池 (clas_pool/{mod,arena,record}.rs)、体素树粗三角保底常驻切面、投射误差前瞻预取 (hints.rs)、资产注册管理 (assets.rs)、异步解码与原子 FixupChunk 水密割集更新
     └── virtual_texture/         # SVT 8 步时间渐进页表编码 + RVT 3 层地形虚拟纹理 8 帧脏页旋转与图章管理
 ```
 

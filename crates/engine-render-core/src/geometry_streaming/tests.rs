@@ -1,7 +1,9 @@
 use super::*;
 use engine_assets::{
-    MeshFlags, bake_mesh_dag_bvh, pack_dag_into_pages, primitives, skin_foliage_mesh,
+    GpuPagedClusterGroup, MeshFlags, PageStreamingState, PagedDagMetadata, bake_mesh_dag_bvh,
+    pack_dag_into_pages, primitives, skin_foliage_mesh,
 };
+use engine_rhi_vulkan::{DeferredDeletionQueue, MAX_FRAMES_IN_FLIGHT};
 
 impl GeometryStreamingSystem {
     fn limit_stream_slots_for_test(&mut self, slots: Vec<u32>) -> Result<()> {

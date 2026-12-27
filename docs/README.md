@@ -1,6 +1,6 @@
 # NewRustEngine 技术文档中心（Documentation Index）
 
-本目录收录 **NewRustEngine**（全工作区 **33 个 Crate** + **174 个 Slang 着色器**）的完整源码级技术规范与架构审计文档。所有字节布局、接口契约与算法公式均直接依据当前线上代码编写。
+本目录收录 **NewRustEngine**（全工作区 **34 个 Crate** + **180 个 Slang 着色器**）的完整源码级技术规范与架构审计文档。所有字节布局、接口契约与算法公式均直接依据当前线上代码编写。
 
 - AI Agent 重构、全量接口迁移、死代码清理、文件与函数粒度拆分约束、每次改进后同步更新相关文档、远端推送与推送后清理本地无用编译缓存的强制工程规范请先阅读根目录：[**`../AGENTS.md`**](../AGENTS.md)
 
@@ -9,17 +9,17 @@
 ## 一、全局顶层设计、数据布局、契约与审计文档
 
 1. [**系统架构全景（`architecture.md`）**](architecture.md)
-   - 六层 33-Crate 无环依赖拓扑、5 线程 + 统一 Chase-Lev `WorkerPool` + 后台 `IoPool` 流水线模型，以及从纯 CPU `engine-sim` / ECS / UAF 到四阶段 RDG 编译与 Vulkan 1.3 4-Timeline 提交的单帧完整生命周期。
+   - 六层 34-Crate 无环依赖拓扑、5 线程 + 统一 Chase-Lev `WorkerPool` + 后台 `IoPool` 流水线模型，以及从纯 CPU `engine-sim` / ECS / UAF 到四阶段 RDG 编译与 Vulkan 1.3 4-Timeline 提交的单帧完整生命周期。
 2. [**核心数据结构、二进制归档与跨语言 GPU ABI（`data-structures-and-abi.md`）**](data-structures-and-abi.md)
    - 代际句柄、64 KiB 缓存行对齐 `SpatialBlock` SoA、32 KiB `Archetype` 组件页、`FastGeo` + `StaticScene`、`.wcell` v3、`.ndag` v13、`.vtex` v5、`VisBuffer64`、16 B/px Slim GBuffer 以及由 `engine-shader-build` 单源生成的全部 **25 个跨 Rust $\leftrightarrow$ Slang `#[repr(C)]` GPU 结构体**精确字节表。
 3. [**跨模块接口契约与 CI 架构边界规范（`contracts-and-interfaces.md`）**](contracts-and-interfaces.md)
    - ECS 元数据/只读延迟 `HookQueue`/双向关系/多消费者 `MessageCursor`、物理-移动-UAF 零循环三层桥接契约、`RhiDevice`/`RenderEncoder`/`RhiFramePacket`、`BlackboardSlot` + `WorldExtractor`/`SnapshotExtensions`、纯 CPU `SceneHost` 协议、开放扩展注册表与 `module_boundaries.rs` 强制执行的传递零 GPU CI 边界铁律。
 4. [**全工作区深度重构与改进审计报告（`architecture-audit.md`）**](architecture-audit.md)
-   - 覆盖全部 33 个 Crate 与着色器库的 **架构 / 数据结构 / 接口契约** 逐行代码审计及 P0 $\to$ P3、Batch 1A–4 与 Phase A–G 全量闭环记录。
+   - 覆盖全部 34 个 Crate 与着色器库的 **架构 / 数据结构 / 接口契约** 逐行代码审计及 P0 $\to$ P3、Batch 1A–4、Phase A–G 与 Waves A–E3 全量闭环记录。
 
 ---
 
-## 二、全 33 个 Workspace Crate 逐模块详细技术手册
+## 二、全 34 个 Workspace Crate 逐模块详细技术手册
 
 ### Layer 0 — 基础原语、任务调度与构建底座（5 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
@@ -62,7 +62,7 @@
 | [`modules/render-post.md`](modules/render-post.md) | 6 张重构引导图、GCS 感知域 5-tap Catmull-Rom TAA（含单帧反向抖动高光豁免）、64 桶自动曝光、5 象限 Karis 6-Mip Bloom、高饱和半影、CAS 与 ACES Tonemap |
 | [`modules/render-ngx.md`](modules/render-ngx.md) | NVIDIA NGX C++17 原生 FFI 桥接器（DLAA / DLSS-SR / DLSS-RR Preset E），支持启动前 Vulkan 扩展注入与无 SDK 环境无缝回退原生 TAA |
 
-### Layer 4 — 纯 CPU 仿真、运行时组装与工具链层（5 Crates）
+### Layer 4 — 纯 CPU 仿真、运行时组装与工具链层（6 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
 | :--- | :--- |
 | [`modules/engine-sim.md`](modules/engine-sim.md) | 纯 CPU 零 GPU 完整仿真与提取运行时：`SimRuntime`（物理/Mover/UAF/流送/提取）、`ExtractionCache`/`RenderWorld`、`SceneHost`/`SceneBuilder`/`CpuSceneContext`、`WorldSystemGraph`、`WorldExtractor` 与 `HiGenRuntime` |
@@ -70,6 +70,7 @@
 | [`modules/engine-harness.md`](modules/engine-harness.md) | 无头基准遥测表、`.ndag` 流式像素误差审计、交互式甘特 `systems.html` 生成器与 22 Mbps OpenH264 MP4 录制器（零 UI/UAF/Assets/RenderCore 依赖） |
 | [`modules/engine-runtime.md`](modules/engine-runtime.md) | 组合式四线程 GPU 总装根（`SimRuntime` + `RenderThread` + `StudioState`）、全生命周期 `EnginePlugin`（`build_render` + `build`）与传递闭包 CI 边界测试 |
 | [`modules/engine-ui.md`](modules/engine-ui.md) | 仅依赖 `engine-telemetry` 的 GPUI 5 面板工作台（Chunks / Environment / 按需采样 GPU / Timeline 别名甘特图 / Controls）与 Win32 零闪烁原生 Vulkan 视口 |
+| [`modules/engine-gpu-tests.md`](modules/engine-gpu-tests.md) | 独立零生产依赖 GPU 集成与物理光学契约测试包（14 个真机测试子模块：光学/光照/透射/反射/阴影/NDAG 流式/内存/Afterlight 世界契约） |
 
 ### Layer 5 — 场景包与宿主应用层（3 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |

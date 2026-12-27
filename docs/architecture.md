@@ -1,17 +1,17 @@
 # NewRustEngine 系统架构全景（System Architecture）
 
-本文档以工作区真实源码（Rust Edition `2024`、**33 个 Workspace Crates**、Vulkan 1.3 + Slang）为唯一事实基准，阐述引擎的分层拓扑、跨线程并发模型与单帧端到端数据流。
+本文档以工作区真实源码（Rust Edition `2024`、**34 个 Workspace Crates**、Vulkan 1.3 + Slang）为唯一事实基准，阐述引擎的分层拓扑、跨线程并发模型与单帧端到端数据流。
 
 ---
 
-## 1. 六层 33-Crate 单向依赖拓扑
+## 1. 六层 34-Crate 单向依赖拓扑
 
 引擎严格遵循自底向上的六层无环依赖架构，由 `crates/engine-runtime/tests/module_boundaries.rs` 在每次测试时以传递依赖闭包与源码扫描强制校验：
 
 ```mermaid
 flowchart TD
     L5["Layer 5 — 场景包与宿主应用 (3 Crates)<br/>citadel-studio · scene-afterlight · scene-meadow"]
-    L4B["Layer 4B — GPU 总装与评测/编辑器 (4 Crates)<br/>engine-runtime · engine-ui · engine-harness · engine-baker"]
+    L4B["Layer 4B — GPU 总装与评测/编辑器/测试 (5 Crates)<br/>engine-runtime · engine-ui · engine-harness · engine-baker · engine-gpu-tests"]
     L4A["Layer 4A — 纯 CPU 仿真与场景契约 (1 Crate, 零 GPU)<br/>engine-sim"]
     L3["Layer 3 — 去中心化渲染特性层 (8 Crates, 互不依赖)<br/>render-geometry · render-material · render-shadow · render-lighting<br/>render-denoise · render-effects · render-post · render-ngx"]
     L2B["Layer 2B — 渲染内核与 Vulkan 后端 (3 Crates)<br/>engine-render-core · engine-rdg · engine-rhi-vulkan"]
@@ -42,7 +42,7 @@ flowchart TD
 | **Layer 1** | **7** | `engine-assets`, `engine-procgen`, `engine-world`, `engine-physics`, `engine-mover`, `engine-uaf`, `engine-vfx` | 开放资产注册表、`.ndag` v13 / `.vtex` v5 烘焙、纯数据多尺度 `HiGen`、三态 World Partition + 统一 `StaticScene`/`FastGeo` + 32 KiB 分页并行 ECS、同步双 `Qbvh` 查询 + 异步 Rapier 刚体、Mover 2.0 运动学、UE6 UAF 动画 VM、Niagara 特效帧包编译。**零渲染器 / 零 Vulkan 依赖；`engine-uaf` 与 `engine-mover`/`engine-physics` 零直接依赖**。 |
 | **Layer 2** | **5** | `engine-rhi`, `engine-render-api`, `engine-rhi-vulkan`, `engine-rdg`, `engine-render-core` | 零后端依赖的 `engine-rhi`（`RhiDevice`/`RhiBuffer`/`RhiImage`）、**零 Vulkan/零 World 渲染公共接口包 `engine-render-api`**（`RenderSnapshot`/`RenderColumns`/`FrameColumn`/配置/物理曝光/大气/SVT/RVT/`BlackboardSlot`/`SnapshotExtensions`/`DynamicLightPacket`）与 `engine-rdg` 四阶段多队列图编译器；Vulkan 1.3 单 Bindless + 64-bit BDA + `VulkanRhiDevice` + 3 队列/4 Timeline + NV CLAS rev 4 + PTLAS rev 1 后端；**零 `engine-world`/零 `engine-vfx` 依赖**的 `engine-render-core` 持久双端 `GPUScene`、全统一 `.ndag` MegaGeometry + PTLAS 128 m 分区与 KHR 双级回退 `RayScene`、全 9 跨特性信号 `BlackboardSlot` 写审计、共享 `RootPage` NDAG/SVT/RVT 流式与去中心化特性宿主（`resources`/`signals`/`blackboard`/`reconstruction` 零 Vulkan 导入）。 |
 | **Layer 3** | **8** | `render-geometry`, `render-material`, `render-shadow`, `render-lighting`, `render-denoise`, `render-effects`, `render-post`, `render-ngx` | 每个渲染特性包各自编译私有 SPIR-V、通过 `PipelineRegistry` / `FeatureStorage` 自治管线与显存，仅通过 `RenderBlackboard`（含强类型 `BlackboardSlot`）与 `prod::*` 令牌交互。**全部 8 个特性包传递零 `engine-world` 依赖且彼此禁止互相依赖；除原生 C++ SDK 桥接器 `render-ngx` 外，其余 7 个特性包禁止依赖 `engine-rhi-vulkan` 或 `ash`**。 |
-| **Layer 4** | **5** | `engine-sim`, `engine-baker`, `engine-harness`, `engine-ui`, `engine-runtime` | **完整纯 CPU 零 GPU 仿真与提取运行时 `engine-sim`**（`SimRuntime` 单帧闭环、`ExtractionCache`/`RenderWorld`、`SceneHost`/`SceneBuilder`/`CpuSceneContext`/`WorldSystemGraph`/`WorldExtractor`/`HiGenRuntime`）、纯 CPU 无头烘焙器 `engine-baker`、无头评测/录屏包 `engine-harness`（仅经 `engine-runtime` + `engine-render-api` 门面，零 `engine-ui`/`gpui`/`engine-uaf`/`engine-assets`/`engine-render-core`）、**仅依赖 `engine-telemetry`** 的 GPUI 桌面工作台 `engine-ui`，以及瘦身组合式 GPU 四线程总装根 `engine-runtime`（`SimRuntime` + `RenderThread` + `StudioState` + 全生命周期 `EnginePlugin`）。 |
+| **Layer 4** | **6** | `engine-sim`, `engine-baker`, `engine-harness`, `engine-ui`, `engine-runtime`, `engine-gpu-tests` | **完整纯 CPU 零 GPU 仿真与提取运行时 `engine-sim`**（`SimRuntime` 单帧闭环、`ExtractionCache`/`RenderWorld`、`SceneHost`/`SceneBuilder`/`CpuSceneContext`/`WorldSystemGraph`/`WorldExtractor`/`HiGenRuntime`）、纯 CPU 无头烘焙器 `engine-baker`、无头评测/录屏包 `engine-harness`（仅经 `engine-runtime` + `engine-render-api` 门面，零 `engine-ui`/`gpui`/`engine-uaf`/`engine-assets`/`engine-render-core`）、**仅依赖 `engine-telemetry`** 的 GPUI 桌面工作台 `engine-ui`、瘦身组合式 GPU 四线程总装根 `engine-runtime`（`SimRuntime` + `RenderThread` + `StudioState` + 全生命周期 `EnginePlugin`），以及独立零生产依赖的 GPU 集成与光学契约测试包 `engine-gpu-tests`。 |
 | **Layer 5** | **3** | `scene-afterlight`, `scene-meadow`, `citadel-studio` | 声明式 `ScenePackage` 场景内容包仅依赖 `engine-sim`（+ `engine-render-api`），**传递闭包零 `engine-runtime`/Vulkan/RDG/`render-*` 依赖**；`citadel-studio` 为唯一瘦身顶层宿主（`ui` 为可选 Cargo Feature，`--no-default-features` 可零 `gpui` 纯无头编译）。任何 `engine-*` 或 `render-*` 严禁反向依赖 `scene-*`。 |
 
 ---
@@ -132,6 +132,6 @@ sequenceDiagram
 ## 4. 延伸阅读
 
 - 全局内存布局、二进制归档与 25 个跨语言 GPU ABI 规范：[data-structures-and-abi.md](data-structures-and-abi.md)
-- 跨模块 Trait 契约、消息协议与 10 条 CI 边界规则：[contracts-and-interfaces.md](contracts-and-interfaces.md)
+- 跨模块 Trait 契约、消息协议与 14 条 CI 边界规则：[contracts-and-interfaces.md](contracts-and-interfaces.md)
 - 架构、数据结构与接口深度重构审计报告：[architecture-audit.md](architecture-audit.md)
-- 全部 33 个模块逐包技术手册索引：[README.md](README.md)
+- 全部 34 个模块逐包技术手册索引：[README.md](README.md)
