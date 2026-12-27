@@ -36,7 +36,22 @@ struct GiPush {
     motion: u32,
     phase: u32,
 }
-const _: () = assert!(size_of::<GiPush>() == 128);
+engine_render_core::assert_push_abi!(GiPush =>
+    crate::pipelines::shaders::GI_PLACE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::GI_MARK_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::GI_SPAWN_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::GI_BRDF_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::GI_SCHEDULE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::GI_SCATTER_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::GI_FILTER_INTEGRATE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::GI_TRACE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::GI_FILTER_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::GI_RESOLVE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::GI_RT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::GI_FIXED_RT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::GI_SHADE_RT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::GI_FIXED_SHADE_RT_COMP_PUSH_BYTES,
+);
 const RAYS: u32 = PROBE_TRACE_SIDE * PROBE_TRACE_SIDE;
 const _: () = assert!(PROBE_SPACING == 16 && RAYS == 64);
 
@@ -220,7 +235,7 @@ impl RenderSystem for Gi12 {
         let scene = &env.gpu_scene;
         let fb = env.frame_buffers();
         let t = &scene.viewport.targets;
-        let pipes = crate::pipelines::LightingPipelines::get(env)?;
+        let pipes = crate::pipelines::Gi12Pipelines::get(env)?;
         let tiles = [
             t.width.div_ceil(PROBE_SPACING * 8),
             t.height.div_ceil(PROBE_SPACING * 8),

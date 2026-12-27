@@ -127,11 +127,14 @@ impl SimRuntime {
         feedback.source = frame.simulation_stamp;
         std::mem::swap(&mut feedback.impulses, contact_impulses);
         let start = Instant::now();
-        self.world
-            .resource_mut::<SceneQueries>()
-            .unwrap()
-            .writer()
-            .sync_dynamics(output);
+        let queries = self.world.resource_mut::<SceneQueries>().unwrap();
+        if frame.ctx.time.input.mode() == TimeMode::SingleStep {
+            queries.writer().sync_dynamics(output);
+        } else {
+            // Normal frames run `sync_queries` (`sync_inputs`) right after `publish_feedback`,
+            // which performs velocity extrapolation and the single dynamic QBVH refit.
+            queries.writer().sync_dynamics_staged(output);
+        }
         frame.timings.physics_query_sync += start.elapsed().as_secs_f32() * 1000.;
         Ok(())
     }

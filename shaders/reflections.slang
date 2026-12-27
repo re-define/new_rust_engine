@@ -5,17 +5,8 @@ import common;
 #include "bsdf.slang"
 #include "sampling/sequence.slang"
 #include "sampling/ray_origin.slang"
+#include "sampling/distribution.slang"
 #include "surface_trace.slang"
-#ifdef USE_RAY_QUERY
-#include "ray_query.slang"
-#include "ray_coverage.slang"
-#include "material_eval.slang"
-#include "ray_surface.slang"
-#include "hit_lighting.slang"
-#endif
-#include "secondary_radiance.slang"
-#include "world_cache.slang"
-#include "radiance_cache.slang"
 #include "reflections_common.slang"
 
 SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,float energy) {
@@ -24,12 +15,8 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
     float4 origin=mul(cam.view_proj,float4(start,1));
     if(origin.w<0.12 || origin.w>95) return hit;
     float cone=0;
-    float3 ssr=0;
     uint w=reflWidth(), h=reflHeight();
-#ifdef USE_RAY_QUERY
-    if((cam.camera_flags&CAMERA_FLAG_HARDWARE_TRACE)==0)
-#endif
-        ssr=traceSsr(origin,mul(cam.view_proj,float4(dir,0)),rough,float2(w,h),cone);
+    float3 ssr=traceSsr(origin,mul(cam.view_proj,float4(dir,0)),rough,float2(w,h),cone);
     float extent=reflExtent(rough);
     if(ssr.z>0) {
         float3 q;
@@ -46,82 +33,6 @@ SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,floa
             }
         }
     }
-#ifdef USE_RAY_QUERY
-    // The BRDF already scales each reflected lobe. Preserve nearby hits
-    // even on dark, rough surfaces. Fade only distant contributions to the
-    // fallback sky, and shorten the query when the tail has zero weight.
-    const float nearRange=2.0; // metres
-    float farWeight=(1-smoothstep(0.25,0.36,rough))*smoothstep(0.012,0.045,energy)
-                    *(1-smoothstep(52.0,82.0,origin.w));
-    if(hit.confidence<0.94) {
-        RayHit ray;
-        // Only broad lobes can tolerate octahedral directional interpolation.
-        // Retain exact hardware hits for mirrors and all nearby blockers.
-        RcRegion region=(RcRegion)0;
-        bool clip=farWeight>0.0 && rough>=0.265 && pc.directional!=0 && rcCovered(cam,pc.directional,p,region);
-        float limit=clip?min(extent,max(10.0,rcNearEnd(region.level))):extent;
-        float rayLimit=farWeight>0.0?limit:nearRange;
-        float spread=max(1.0/float(h),0.25*rough*rough);
-        bool found=closestSurface(cam,pc.bindings,pc.tlas,start,dir,rayLimit,spread,ray);
-        float fraction=1;
-        FarLighting far=(FarLighting)0;
-        bool sampled=false;
-        if(!found && limit<extent){
-            sampled=rcInterpolate(cam,pc.directional,region,p,dir,limit,extent,true,far);
-            if(sampled){
-                incrementCounter(viewFeedback(cam),FB_RC_REFLECTED);
-                fraction=far.hitWeight;
-                ray.t=far.distance;
-            }else {
-                found=closestSurfaceFrom(cam,pc.bindings,pc.tlas,start,dir,limit,extent,spread,ray);
-            }
-        }
-        if(found || (sampled && fraction>0.001)) {
-            float3 point=start+ray.t*dir;
-            float3 value=far.radiance;
-            bool onScreen=false;
-            if(found) {
-                uint2 px;
-                float2 uv;
-                onScreen=visibleProjection(cam,pc.visibility,reflNormal(),point,dir,px,uv);
-                if(onScreen)onScreen=matchesRayMaterial(pc.bindings,ray,surfaceKey(cam,px)&1023u);
-                if(onScreen) {
-                    // A change of visibility provider must not change the
-                    // reconstruction footprint on the same hit.
-                    float pixels=length((uv-reflProjectToScreen(origin).xy)*cam.screen_and_counts.xy);
-                    value=reflScreenLight(uv,reflConeRadius(pixels,rough));
-                }
-            }
-            if(found && !onScreen){
-                SurfaceData s;
-                float speed;
-                bool dynamic;
-                if(!hitSurfaceMotion(cam,pc.bindings,ray,point,dir,s,speed,dynamic)) return hit;
-                bool reused=false;
-                if(pc.cache!=0 && rough>0.15 && s.rough>0.25 && any(diffuseResponse(s)>0)) {
-                    uint rev=((GpuMaterial*)cam.cull_materials_bda)[s.material].revision;
-                    SurfaceRecord key=makeSurface(cam,s.p,s.ng,rev,diffuseResponse(s),s.emission);
-                    RadianceRecord old;
-                    if(!dynamic && readCache(cam,pc.cache,key,old)) {
-                        value=unpackRadiance(old.outgoing);
-                        reused=true;
-                        incrementCounter(viewFeedback(cam),FB_CACHE_REFLECTED);
-                    }
-                }
-                if(!reused)value=outgoingRadiance(cam,pc.tlas,pc.bindings,pc.skySh,s);
-            }
-            float weight=lerp(1.0,farWeight,smoothstep(0.5*nearRange,nearRange,ray.t));
-            float w=fraction*(1-hit.confidence)*weight*(1-smoothstep(0.75*extent,extent,ray.t));
-            float total=w+hit.confidence;
-            if(w>hit.confidence) {
-                hit.source=onScreen?2:3;
-                hit.distance=ray.t;
-            }
-            hit.light=lerp(hit.light,value,w/max(total,1e-6));
-            hit.confidence=total;
-        }
-    }
-#endif
     hit.confidence*=1.0-smoothstep(60.0,95.0,origin.w);
     return hit;
 }

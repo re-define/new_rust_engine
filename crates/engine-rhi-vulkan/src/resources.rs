@@ -788,14 +788,6 @@ impl StagingRingBuffer {
     }
 }
 
-/// Tracks GPU frame lease for each 64 KiB physical virtual page so pages are never
-/// evicted while still referenced by an in-flight GPU frame.
-#[derive(Clone, Copy, Debug)]
-pub struct PageLease {
-    pub physical_page: u32,
-    pub last_used_timeline: u64,
-}
-
 pub use engine_telemetry::DeletionStats;
 
 #[derive(Default)]

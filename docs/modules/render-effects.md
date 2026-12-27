@@ -15,7 +15,7 @@
 3. **物理空中透视与吉卜力风格多瓣积云天穹（`add_atmosphere`）**：融合三线性 `AerialPerspective` 3D LUT、海拔指数地平线薄雾、反走样星空以及 7 塔花椰菜 FBM 体积积云 SDF 三色阶着色。
 4. **无状态 PCG 环境粒子与 UE6 Niagara GPU 特效管线（`add_particle_systems`）**：
    - 无状态环境粒子在 `AsyncCompute` 上求值相机跟随 $13^3$ 格点的萤火虫/飞雪轨迹并通过定点原子累加实现顺序无关发光混合；
-   - `NiagaraStage`（懒加载分配，未发射特效时 **0 显存 / 0 Pass 开销**）在 `AsyncCompute` 上以 **64 B 瘦身粒子（4.0 MiB）+ 1,024 槽持久发射器表（256 KiB）+ Ping-Pong 存活列表间接模拟派发（`cs_finalize_sim_args` + `DispatchSize::Indirect`）**驱动 65,536 粒子模拟（消除空闲/轻量场景的全池盲扫，支持 LWC 平移补偿、`SimSpace::Local` 实时局部追踪、`SimTarget::Stateless` 确定性解析积分、有限差分 3D Curl Noise、涡旋、吸引子、解析地面反弹），并对 `AlphaBlend` 烟雾粒子执行 **O(N) 256 桶对数距离深度计数排序**（`NiagaraAlphaPrefix` + 间接派发 `NiagaraAlphaScatter`）消除重叠半透明闪烁，最终输出 `VkDrawIndirectCommand` 硬件光栅化 7 类程序化 SDF 精灵与双边刀光/闪电/烟雾丝带。
+   - `NiagaraStage`（由 `VfxFramePacket::has_gpu_work()` 门控并按需懒加载，未发射粒子/丝带时 **0 显存 / 0 Pass 开销**；单帧排序与绘制列表 `NIAGARA_ALIVE_ALPHA` / `NIAGARA_ALIVE_ALPHA_UNSORTED` / `NIAGARA_ALPHA_BUCKETS` / `NIAGARA_ALIVE_ADD` 全部经 `TransientBufferPool` 别名复用）在 `AsyncCompute` 上以 **64 B 瘦身粒子（4.0 MiB）+ 1,024 槽持久发射器表（256 KiB）+ Ping-Pong 存活列表间接模拟派发（`cs_finalize_sim_args` + `DispatchSize::Indirect`）**驱动 65,536 粒子模拟（消除空闲/轻量场景的全池盲扫，支持 LWC 平移补偿、`SimSpace::Local` 实时局部追踪、`SimTarget::Stateless` 确定性解析积分、有限差分 3D Curl Noise、涡旋、吸引子、解析地面反弹），并对 `AlphaBlend` 烟雾粒子执行 **O(N) 256 桶对数距离深度计数排序**（`NiagaraAlphaPrefix` + 间接派发 `NiagaraAlphaScatter`）消除重叠半透明闪烁，最终输出 `VkDrawIndirectCommand` 硬件光栅化 7 类程序化 SDF 精灵与双边刀光/闪电/烟雾丝带。
 
 ---
 
@@ -30,11 +30,11 @@ crates/render-effects/
     ├── transmission.rs # 透明像素波前分类与 Snell + Beer-Lambert 原地透射折射
     ├── particles.rs    # AsyncCompute 无状态环境发光粒子散射与能量网格合成
     ├── niagara.rs      # NiagaraGpuState 65K 粒子池异步计算模拟、256 桶 Alpha 深度排序与间接绘制
-    ├── pipelines.rs    # EffectsPipelines 24 条管线懒加载管理
+    ├── pipelines.rs    # SkyEffects / Reflections / Transmission / Particles / Niagara 5 个按特性惰性管线束
     └── schedule.rs     # 4 组公共 RenderSystemGraph 注册入口
 ```
 
-- **Push Constants**：`particles::Push` (48 B)、`EffectsPush` (56 B)、`NiagaraRenderPush` (64 B)、`NiagaraSimPush` (120 B)、`transmission::Push` (80 B)、`reflections::Push` (128 B)。
+- **Push Constants（全部经 `assert_push_abi!` 与 SPIR-V 反射静态锁定）**：`particles::Push` (48 B)、`EffectsPush` (56 B)、`NiagaraRenderPush` (56 B)、`NiagaraSimPush` (120 B)、`transmission::Push` (80 B)、`reflections::Push` (128 B)。
 
 ---
 

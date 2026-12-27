@@ -278,6 +278,18 @@ impl OffsetRootBoneTrait {
 }
 
 #[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
+}
+
+#[inline]
 fn half_life_decay(dt: f32, half_life_s: f32) -> f32 {
     if dt <= 0.0 {
         return 1.0;
@@ -419,8 +431,10 @@ impl StrafeWarpingTrait {
             if i >= inst.current_pose.rotations.len() || spine_count >= spine_indices.len() {
                 break;
             }
-            let lower = name.to_ascii_lowercase();
-            if lower.contains("spine") || lower.contains("chest") || lower.contains("torso") {
+            if contains_ascii_ignore_case(name, "spine")
+                || contains_ascii_ignore_case(name, "chest")
+                || contains_ascii_ignore_case(name, "torso")
+            {
                 spine_indices[spine_count] = i;
                 spine_count += 1;
             }

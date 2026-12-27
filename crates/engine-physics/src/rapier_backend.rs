@@ -67,6 +67,8 @@ pub struct RapierBackend {
     ccd_solver: CCDSolver,
     physics_origin: DVec3,
     entity_map: HashMap<EntityId, BodyRecord>,
+    /// Persistent sorted index of `BodyKind::Dynamic` entities eliminating full-map scans & sorts.
+    dynamic_entities: Vec<EntityId>,
     trigger_zones: HashMap<EntityId, Vec3>,
     awake_last_step: HashSet<EntityId>,
     substep: u32,
@@ -98,6 +100,7 @@ impl RapierBackend {
             ccd_solver: CCDSolver::new(),
             physics_origin: DVec3::ZERO,
             entity_map: HashMap::new(),
+            dynamic_entities: Vec::new(),
             trigger_zones: HashMap::new(),
             awake_last_step: HashSet::new(),
             substep: 0,
@@ -140,6 +143,13 @@ impl RapierBackend {
     fn remove_bodies(&mut self, entities: &[EntityId]) {
         for &entity in entities {
             if let Some(rec) = self.entity_map.remove(&entity) {
+                if matches!(rec.kind, BodyKind::Dynamic)
+                    && let Ok(idx) = self
+                        .dynamic_entities
+                        .binary_search_by_key(&entity.to_u64(), |e| e.to_u64())
+                {
+                    self.dynamic_entities.remove(idx);
+                }
                 self.trigger_zones.remove(&entity);
                 self.awake_last_step.remove(&entity);
                 self.bodies.remove(
@@ -201,6 +211,12 @@ impl RapierBackend {
                 },
             );
             if matches!(spawn.kind, BodyKind::Dynamic) {
+                if let Err(idx) = self
+                    .dynamic_entities
+                    .binary_search_by_key(&spawn.entity.to_u64(), |e| e.to_u64())
+                {
+                    self.dynamic_entities.insert(idx, spawn.entity);
+                }
                 self.awake_last_step.insert(spawn.entity);
             }
         }
@@ -271,11 +287,11 @@ impl RapierBackend {
     }
 
     fn prepare_dynamic_bodies_for_step(&mut self) {
-        // Velocity-threshold on-demand CCD: only engage swept CCD on fast-moving bodies (>8 m/s).
-        for rec in self.entity_map.values_mut() {
-            if !matches!(rec.kind, BodyKind::Dynamic) {
+        // Velocity-threshold on-demand CCD: only iterate live dynamic bodies (never static world).
+        for &entity in &self.dynamic_entities {
+            let Some(rec) = self.entity_map.get_mut(&entity) else {
                 continue;
-            }
+            };
             if let Some(body) = self.bodies.get_mut(rec.rb) {
                 rec.previous = Some(DynamicSample {
                     pose: (
@@ -413,14 +429,7 @@ impl PhysicsBackend for RapierBackend {
         outputs.physics_origin = self.physics_origin;
         outputs.step_ms = self.last_step_ms;
 
-        let mut dynamic_entities: Vec<EntityId> = self
-            .entity_map
-            .iter()
-            .filter_map(|(&entity, rec)| matches!(rec.kind, BodyKind::Dynamic).then_some(entity))
-            .collect();
-        dynamic_entities.sort_unstable_by_key(|e| e.to_u64());
-
-        for entity in dynamic_entities {
+        for &entity in &self.dynamic_entities {
             let rec = &self.entity_map[&entity];
             if let Some(body) = self.bodies.get(rec.rb) {
                 let is_sleep = body.is_sleeping();

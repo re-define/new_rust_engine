@@ -234,7 +234,6 @@ pub(super) fn schedule_batches(
                 }
                 GpuCommand::Acceleration(_) if debug.enable_compute_ray_query => Some(AsyncCompute),
                 GpuCommand::FillBuffer { .. } | GpuCommand::CopyBuffer { .. } => Some(AsyncCompute),
-                GpuCommand::Deferred(_) => Some(AsyncCompute),
                 _ => None,
             },
             RdgQueue::Transfer if debug.enable_transfer_queue => match s.kind {
@@ -486,7 +485,7 @@ fn handoff(
             if written_images.contains(&a.id)
                 || (a.usage.is_write() && read_image_ids.contains(&a.id))
             {
-                stages |= a.usage.vk_state_for_queue(RhiQueueKind::Graphics).1;
+                stages |= a.usage.rhi_state_for_queue(RhiQueueKind::Graphics).1;
                 if !a.usage.is_write() {
                     // Only transition the exact subresource & target usage on queues that support it
                     // (Transfer-only queues cannot perform SHADER_READ_ONLY layout transitions).
@@ -510,7 +509,7 @@ fn handoff(
             if written_buffers.contains(&br.id)
                 || (br.usage.is_write() && read_buffers.contains(&br.id))
             {
-                stages |= br.usage.vk_state_for_queue(RhiQueueKind::Graphics).0;
+                stages |= br.usage.rhi_state_for_queue(RhiQueueKind::Graphics).0;
                 if !br.usage.is_write()
                     && offload.queue != RhiQueueKind::Transfer
                     && !offload.epilogue_read_buffers.contains(&br.id)

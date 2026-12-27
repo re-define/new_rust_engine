@@ -13,4 +13,4 @@ raw-window-handle.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
-engine-runtime.workspace = true
+engine-sim.workspace = true

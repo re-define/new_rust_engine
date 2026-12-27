@@ -43,3 +43,10 @@ pub use types::{
     ImageUsage, IndexType, LoadOp, MemoryLocation, Offset2D, Offset3D, PushConstants, Rect2D,
     ShaderStage, StageFlags, StoreOp,
 };
+
+/// Round `val` upward to the next multiple of `align` (clamping `align` to at least 1).
+#[inline]
+pub const fn align_up_u64(val: u64, align: u64) -> u64 {
+    let a = if align == 0 { 1 } else { align };
+    val.div_ceil(a) * a
+}

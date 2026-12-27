@@ -331,11 +331,16 @@ impl ResourceValidation {
             );
         }
     }
-    pub(crate) fn acceleration(&self, accel: vk::AccelerationStructureKHR, buffer: BufferHandle) {
+    pub(crate) fn acceleration(
+        &self,
+        accel: vk::AccelerationStructureKHR,
+        buffer: BufferHandle,
+        label: &'static str,
+    ) {
         if let Some(state) = &self.0 {
             state.lock().unwrap().child(
                 Key::Acceleration(accel.as_raw()),
-                "TLAS",
+                label,
                 Key::Buffer(buffer.as_raw()),
             );
         }

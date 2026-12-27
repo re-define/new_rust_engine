@@ -6,7 +6,7 @@
 //!   Timeline Semaphores, Buffer Device Address (BDA), and Bindless Descriptor Indexing.
 //! - Lock-free `WorkerCommandPools` (`worker_slots × MAX_FRAMES_IN_FLIGHT`) enabling
 //!   Task Workers to record Secondary Command Buffers directly in parallel via `RenderEncoder`.
-//! - Dedicated Transfer Queue + persistent-mapped `StagingRingBuffer` + `PageLease`.
+//! - Dedicated Transfer Queue + persistent-mapped `StagingRingBuffer`.
 //! - Dedicated `RhiThread` owning `vkQueueSubmit2`, `vkQueuePresentKHR`, and deferred deletion.
 
 mod batch_pool;
@@ -42,7 +42,7 @@ pub use profiler::{
     GpuBatch, GpuFrame, GpuPass, GpuPassKind, GpuProfileMode, GpuProfiler, GpuQueue,
 };
 pub use resources::{
-    BindlessHeap, DeferredDeletionQueue, DeletionStats, GpuBuffer, GpuImage, PageLease,
+    BindlessHeap, DeferredDeletionQueue, DeletionStats, GpuBuffer, GpuImage,
     StagingAllocation, StagingRingBuffer, TransientBuffer, TransientImage, TransientMemoryHeap,
     align_up_u64,
 };

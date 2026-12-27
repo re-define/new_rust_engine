@@ -5,7 +5,14 @@
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+
+/// Deterministic terrain surface contract shared by biome evaluation and runtime `HiGen` scheduling.
+pub trait TerrainSurface: Send + Sync + 'static {
+    fn height(&self, x: f32, z: f32) -> f32;
+    fn normal(&self, x: f32, z: f32) -> Vec3;
+    fn shore_distance(&self, x: f32, z: f32) -> f32;
+    fn is_excluded(&self, x: f32, z: f32) -> bool;
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BiomeLayerRule {
@@ -78,55 +85,87 @@ impl PointPattern for Grid {
     }
 }
 
-type PoissonPoint = (f32, f32, f32);
-
-/// O(1) uniform 2D spatial hash grid for fast Poisson disk / crown-competition exclusion.
-struct PoissonHashGrid {
+/// Flat 2D spatial grid backed by an intrusive singly-linked list (2 contiguous `Vec`s total:
+/// zero `HashMap` SipHash overhead and zero per-cell heap allocations!).
+struct PoissonGrid {
+    origin_x: f32,
+    origin_z: f32,
     inv_cell: f32,
+    dim_x: usize,
+    dim_z: usize,
     max_radius: f32,
-    cells: HashMap<(i32, i32), Vec<PoissonPoint>>,
+    /// Head index into `points` per grid cell (`u32::MAX` = empty).
+    heads: Vec<u32>,
+    /// Packed `(x, z, radius, next_idx)`.
+    points: Vec<(f32, f32, f32, u32)>,
 }
 
-impl PoissonHashGrid {
-    fn new(cell_size: f32) -> Self {
+impl PoissonGrid {
+    fn new(min_x: f32, min_z: f32, span_x: f32, span_z: f32, cell_size: f32) -> Self {
         let size = cell_size.max(0.5);
+        let inv_cell = 1.0 / size;
+        let dim_x = ((span_x * inv_cell).ceil() as usize + 2).max(2);
+        let dim_z = ((span_z * inv_cell).ceil() as usize + 2).max(2);
         Self {
-            inv_cell: 1.0 / size,
+            origin_x: min_x - size,
+            origin_z: min_z - size,
+            inv_cell,
+            dim_x,
+            dim_z,
             max_radius: 0.0,
-            cells: HashMap::new(),
+            heads: vec![u32::MAX; dim_x * dim_z],
+            points: Vec::new(),
         }
     }
 
+    fn reset(&mut self, min_x: f32, min_z: f32, span_x: f32, span_z: f32, cell_size: f32) {
+        let size = cell_size.max(0.5);
+        let inv_cell = 1.0 / size;
+        let dim_x = ((span_x * inv_cell).ceil() as usize + 2).max(2);
+        let dim_z = ((span_z * inv_cell).ceil() as usize + 2).max(2);
+        self.origin_x = min_x - size;
+        self.origin_z = min_z - size;
+        self.inv_cell = inv_cell;
+        self.dim_x = dim_x;
+        self.dim_z = dim_z;
+        self.max_radius = 0.0;
+        self.heads.clear();
+        self.heads.resize(dim_x * dim_z, u32::MAX);
+        self.points.clear();
+    }
+
     #[inline]
-    fn key(&self, x: f32, z: f32) -> (i32, i32) {
+    fn cell_coords(&self, x: f32, z: f32) -> (usize, usize) {
+        let cx = ((x - self.origin_x) * self.inv_cell).floor() as isize;
+        let cz = ((z - self.origin_z) * self.inv_cell).floor() as isize;
         (
-            (x * self.inv_cell).floor() as i32,
-            (z * self.inv_cell).floor() as i32,
+            cx.clamp(0, (self.dim_x - 1) as isize) as usize,
+            cz.clamp(0, (self.dim_z - 1) as isize) as usize,
         )
     }
 
     /// Returns `true` if `(x, z)` violates exclusion radius against any existing point.
     /// Uses `max(query_radius, existing_radius)` when cross-layer points have differing crowns.
     fn conflicts(&self, x: f32, z: f32, radius: f32) -> bool {
-        if self.cells.is_empty() || (radius <= 0.1 && self.max_radius <= 0.1) {
+        if self.points.is_empty() || (radius <= 0.1 && self.max_radius <= 0.1) {
             return false;
         }
         let reach = radius.max(self.max_radius);
-        let min_cx = ((x - reach) * self.inv_cell).floor() as i32;
-        let max_cx = ((x + reach) * self.inv_cell).floor() as i32;
-        let min_cz = ((z - reach) * self.inv_cell).floor() as i32;
-        let max_cz = ((z + reach) * self.inv_cell).floor() as i32;
+        let (min_cx, min_cz) = self.cell_coords(x - reach, z - reach);
+        let (max_cx, max_cz) = self.cell_coords(x + reach, z + reach);
         for cz in min_cz..=max_cz {
+            let row = cz * self.dim_x;
             for cx in min_cx..=max_cx {
-                if let Some(pts) = self.cells.get(&(cx, cz)) {
-                    for &(px, pz, pr) in pts {
-                        let min_d = radius.max(pr);
-                        let dx = px - x;
-                        let dz = pz - z;
-                        if dx * dx + dz * dz < min_d * min_d {
-                            return true;
-                        }
+                let mut idx = self.heads[row + cx];
+                while idx != u32::MAX {
+                    let (px, pz, pr, next) = self.points[idx as usize];
+                    let min_d = radius.max(pr);
+                    let dx = px - x;
+                    let dz = pz - z;
+                    if dx * dx + dz * dz < min_d * min_d {
+                        return true;
                     }
+                    idx = next;
                 }
             }
         }
@@ -135,8 +174,12 @@ impl PoissonHashGrid {
 
     fn insert(&mut self, x: f32, z: f32, radius: f32) {
         self.max_radius = self.max_radius.max(radius);
-        let k = self.key(x, z);
-        self.cells.entry(k).or_default().push((x, z, radius));
+        let (cx, cz) = self.cell_coords(x, z);
+        let cell = cz * self.dim_x + cx;
+        let next = self.heads[cell];
+        let idx = self.points.len() as u32;
+        self.points.push((x, z, radius, next));
+        self.heads[cell] = idx;
     }
 }
 
@@ -210,22 +253,22 @@ where
     let use_halo = max_rule_r > 0.1 && chunk_size >= max_rule_r * 4.5;
     let h = max_rule_r;
     let c = 1.75 * h;
+    let halo_span = if use_halo { chunk_size * 3.0 } else { chunk_size };
+    let halo_min_x = if use_halo { origin_x - chunk_size } else { origin_x };
+    let halo_min_z = if use_halo { origin_z - chunk_size } else { origin_z };
 
     let mut shared_grid = if options.cross_layer_exclusion {
-        Some(PoissonHashGrid::new(max_rule_r.max(1.0)))
+        Some(PoissonGrid::new(
+            halo_min_x,
+            halo_min_z,
+            halo_span,
+            halo_span,
+            max_rule_r.max(1.0),
+        ))
     } else {
         None
     };
-    let mut local_grids: Vec<Option<PoissonHashGrid>> = rules
-        .iter()
-        .map(|r| {
-            if options.cross_layer_exclusion {
-                None
-            } else {
-                Some(PoissonHashGrid::new(r.competition_radius.max(1.0)))
-            }
-        })
-        .collect();
+    let mut local_grid: Option<PoissonGrid> = None;
 
     #[derive(Clone, Copy)]
     struct Candidate {
@@ -265,9 +308,25 @@ where
         let grid_side = ((rule.candidates_per_chunk as f32).sqrt().ceil() as usize).max(2);
         let cell_w = chunk_size / grid_side as f32;
         let has_radius = rule.competition_radius > 0.1;
+        let rule_offsets: &[(i32, i32)] = if has_radius || options.cross_layer_exclusion {
+            offsets
+        } else {
+            &[(0, 0)]
+        };
+        if !options.cross_layer_exclusion && has_radius {
+            let cell = rule.competition_radius.max(1.0);
+            match &mut local_grid {
+                Some(g) => g.reset(halo_min_x, halo_min_z, halo_span, halo_span, cell),
+                None => {
+                    local_grid = Some(PoissonGrid::new(
+                        halo_min_x, halo_min_z, halo_span, halo_span, cell,
+                    ));
+                }
+            }
+        }
 
         let mut tiers: [Vec<Candidate>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for &(ox, oz) in offsets {
+        for &(ox, oz) in rule_offsets {
             let ncx = cx + ox;
             let ncz = cz + oz;
             let n_origin_x = origin_x + ox as f32 * chunk_size;
@@ -289,6 +348,9 @@ where
                     let dist_x = lx.min(chunk_size - lx);
                     let dist_z = lz.min(chunk_size - lz);
                     if dist_x >= h && dist_z >= h {
+                        // Greedy Poisson insertion inside a neighbor chunk's Tier 0 interior has
+                        // transitive dependencies across the whole interior, so every Tier 0
+                        // candidate must be preserved to guarantee bit-exact cross-seam determinism.
                         0usize
                     } else if dist_x < c && dist_z < c {
                         // Only the 4 corners of chunk `(0, 0)` can affect or belong to `(0, 0)`.
@@ -357,7 +419,7 @@ where
                     if has_radius {
                         g.insert(cand.x, cand.z, rule.competition_radius);
                     }
-                } else if let Some(ref mut g) = local_grids[rule_idx] {
+                } else if let Some(ref mut g) = local_grid {
                     if has_radius && g.conflicts(cand.x, cand.z, rule.competition_radius) {
                         continue;
                     }

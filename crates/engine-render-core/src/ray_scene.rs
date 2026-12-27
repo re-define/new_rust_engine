@@ -82,8 +82,20 @@ pub struct RayScene {
     last_tlas_slot: Option<usize>,
 }
 
-fn env_flag_enabled(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+pub(crate) fn force_khr_ray() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var("NRE_FORCE_KHR_RAY")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+pub(crate) fn disable_ptlas() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var("NRE_DISABLE_PTLAS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
 }
 
 #[inline]
@@ -196,8 +208,8 @@ impl RayScene {
         input: RayInput<'_>,
     ) -> Result<()> {
         use engine_rhi::RayTracingBackend;
-        let force_khr = env_flag_enabled("NRE_FORCE_KHR_RAY");
-        let disable_ptlas = env_flag_enabled("NRE_DISABLE_PTLAS");
+        let force_khr = force_khr_ray();
+        let disable_ptlas = disable_ptlas();
         // Dispatch to vendor-agnostic standard KHR triangle BLAS path on AMD/Intel/non-CLAS GPUs
         // (or when `NRE_FORCE_KHR_RAY=1` is set for deterministic fallback testing).
         if (force_khr || !d.supports_cluster_acceleration())
@@ -589,7 +601,6 @@ impl RayScene {
             root_table_bda,
             stream_table_bda,
             blas_pipes,
-            &mut slot.resources,
             frame_slot,
             cur_tl,
             deletions,
@@ -785,6 +796,8 @@ impl RayScene {
                 std::mem::size_of::<PtlasIndirectCommand>() as u64,
                 prepared.count_bda,
                 prepared.force_rebuild,
+                deletions,
+                cur_tl + MAX_FRAMES_IN_FLIGHT as u64,
             )?;
             if let Some(frame) = rdg.resources_mut() {
                 let site =
@@ -829,6 +842,9 @@ impl RayScene {
             return Ok(());
         }
 
+        // Vulkan KHR TLAS `UPDATE` forbids changing `accelerationStructureReference` across frames;
+        // `DeformedMegaPool` ping-pongs its implicit BLAS buffer per flight slot, so force a full
+        // TLAS rebuild whenever deformed poses are present on the non-PTLAS fallback path.
         let prepared_gpu = self.persistent.flush_to_gpu(
             d,
             rdg,

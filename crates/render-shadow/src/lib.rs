@@ -17,7 +17,7 @@ use engine_rhi::{
     ClearValue, DynamicAttachmentDesc, DynamicRenderingPassDesc, Extent2D, Format, ImageLayout,
     LoadOp, Offset2D, Rect2D, StoreOp,
 };
-use pipelines::ShadowPipelines;
+use pipelines::{RayShadowPipeline, VsmPipelines};
 pub use schedule::add_shadow_systems;
 use std::sync::Arc;
 use vsm_state::VsmShadowState;
@@ -25,7 +25,7 @@ use vsm_state::VsmShadowState;
 struct VsmContext {
     vsm: Arc<VsmShadowState>,
     res: VsmResources,
-    pipes: Arc<ShadowPipelines>,
+    pipes: Arc<VsmPipelines>,
 }
 
 impl VsmContext {
@@ -35,7 +35,7 @@ impl VsmContext {
         bb: &mut RenderBlackboard,
     ) -> Result<Self> {
         let (vsm, res) = VsmShadowState::bind(env, rdg, bb)?;
-        let pipes = ShadowPipelines::get(env)?;
+        let pipes = VsmPipelines::get(env)?;
         Ok(Self { vsm, res, pipes })
     }
 }
@@ -73,9 +73,10 @@ struct ClusterShadowPush {
     cluster_args_bda: u64,
     count_word_idx: u32,
     capacity: u32,
-    _pad: [u32; 2],
 }
-const _: () = assert!(std::mem::size_of::<ClusterShadowPush>() == 80);
+engine_render_core::assert_push_abi!(ClusterShadowPush =>
+    pipelines::shaders::CLUSTER_SHADOW_MESH_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -91,7 +92,17 @@ struct BrickShadowPush {
     _pad: u32,
     shadow_res: u32,
 }
-const _: () = assert!(std::mem::size_of::<BrickShadowPush>() == 80);
+engine_render_core::assert_push_abi!(VsmRaster =>
+    pipelines::shaders::VSM_BRICK_FRAG_PUSH_BYTES,
+);
+const _: () = assert!(
+    pipelines::shaders::BRICK_SHADOW_FRAG_PUSH_BYTES == 0
+        && pipelines::shaders::VSM_RASTER_FRAG_PUSH_BYTES == std::mem::size_of::<VsmRaster>() + 8
+        && pipelines::shaders::FAR_COVERAGE_FRAG_PUSH_BYTES == std::mem::size_of::<VsmRaster>() + 8
+);
+engine_render_core::assert_push_abi!(BrickShadowPush =>
+    pipelines::shaders::BRICK_SHADOW_MESH_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -104,7 +115,9 @@ struct VsmInvalidPush {
     dyn_count: u32,
     static_low: u32,
 }
-const _: () = assert!(std::mem::size_of::<VsmInvalidPush>() == 48);
+engine_render_core::assert_push_abi!(VsmInvalidPush =>
+    pipelines::shaders::VSM_INVALIDATE_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -116,7 +129,9 @@ struct VsmMarkPush {
     width: u32,
     height: u32,
 }
-const _: () = assert!(std::mem::size_of::<VsmMarkPush>() == 40);
+engine_render_core::assert_push_abi!(VsmMarkPush =>
+    pipelines::shaders::VSM_MARK_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -130,7 +145,9 @@ struct VsmAllocPush {
     vsm_args_bda: u64,
     stats_bda: u64,
 }
-const _: () = assert!(std::mem::size_of::<VsmAllocPush>() == 64);
+engine_render_core::assert_push_abi!(VsmAllocPush =>
+    pipelines::shaders::VSM_ALLOCATE_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -140,8 +157,13 @@ struct VsmTilePush {
     pool_slot: u32,
     _pad: u32,
 }
-const _: () = assert!(std::mem::size_of::<VsmTilePush>() == 24);
-const _: () = assert!(std::mem::size_of::<ShadowDepthPush>() == 64);
+engine_render_core::assert_push_abi!(VsmTilePush =>
+    pipelines::shaders::VSM_CLEAR_COMP_PUSH_BYTES,
+    pipelines::shaders::VSM_POPULATE_COMP_PUSH_BYTES,
+);
+engine_render_core::assert_push_abi!(ShadowDepthPush =>
+    pipelines::shaders::SHADOW_DEPTH_VERT_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -159,7 +181,9 @@ struct ShadowMaskPush {
     height: u32,
     _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<ShadowMaskPush>() == 64);
+engine_render_core::assert_push_abi!(ShadowMaskPush =>
+    pipelines::shaders::SHADOW_MASK_COMP_PUSH_BYTES,
+);
 
 pub(crate) struct RayShadows;
 
@@ -188,7 +212,9 @@ impl RenderSystem for RayShadows {
             albedo: u32,
             _pad: u32,
         }
-        const _: () = assert!(std::mem::size_of::<RayShadowPush>() == 48);
+        engine_render_core::assert_push_abi!(RayShadowPush =>
+            pipelines::shaders::RAY_SHADOW_COMP_PUSH_BYTES,
+        );
         let targets = &env.gpu_scene.viewport.targets;
         let fb = env.frame_buffers();
         let normal = bb.gbuf_normal;
@@ -214,7 +240,7 @@ impl RenderSystem for RayShadows {
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
             _pad: 0,
         };
-        let pipes = ShadowPipelines::get(env)?;
+        let pipes = RayShadowPipeline::get(env)?;
         rdg.add_system(
             "MegaGeometryRayShadows",
             RdgQueue::Graphics,

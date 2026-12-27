@@ -93,10 +93,15 @@ impl RenderViewport {
         )
     }
 
-    /// Retire all GPU images and viewport-scoped feature resources onto the deferred deletion queue.
-    pub fn retire(self, retire_timeline: u64, deletions: &DeferredDeletionQueue) {
+    /// Retire all GPU images, bindless slots, and viewport-scoped feature resources onto the deferred deletion queue.
+    pub fn retire(
+        self,
+        bindless: &BindlessHeap,
+        retire_timeline: u64,
+        deletions: &DeferredDeletionQueue,
+    ) {
         self.features.retire_all(deletions, retire_timeline);
-        deletions.push(retire_timeline, self.targets);
+        self.targets.retire(bindless, deletions, retire_timeline);
     }
 }
 

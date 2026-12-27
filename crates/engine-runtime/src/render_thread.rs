@@ -24,7 +24,7 @@ pub struct RenderThreadMetrics {
     pub rt_ms: f32,
     pub gpu_wait_ms: f32,
     pub rhi: RhiStats,
-    pub rdg: RdgCompileReport,
+    pub rdg: Arc<RdgCompileReport>,
     pub gpu_stream: GpuStreamStats,
     pub gpu_memory: engine_render_core::RenderMemoryStats,
     /// Optional, per-pixel reverse-Z depth bits (high 32) and visibility ID (low 32).
@@ -159,6 +159,7 @@ impl RenderThread {
                     slot_in_flight_tl: [0u64; MAX_FRAMES_IN_FLIGHT],
                     submission_seq: 0,
                     has_swapchain,
+                    applied_extent: [width, height],
                     applied_reload_epoch: 0,
                 };
 
@@ -189,9 +190,9 @@ impl RenderThread {
                                 let packed = ext_clone.load(std::sync::atomic::Ordering::Acquire);
                                 let w = (packed >> 32) as u32;
                                 let h = (packed & 0xFFFF_FFFF) as u32;
-                                if w > 0 && h > 0 {
+                                if w > 0 && h > 0 && [w, h] != worker.applied_extent {
                                     // Synchronize RT targets + extent-dependent FeatureStorage +
-                                    // native reconstruction before forwarding extent to RHI swapchain.
+                                    // native reconstruction ONLY when extent actually changed!
                                     let retire_tl = device
                                         .graphics_timeline_value
                                         .load(std::sync::atomic::Ordering::Relaxed)
@@ -207,6 +208,7 @@ impl RenderThread {
                                         );
                                     }
                                     let _ = worker.rhi.resize_swapchain([w, h]);
+                                    worker.applied_extent = [w, h];
                                 }
                             }
                             let res = worker.execute_frame(&snapshot, &config, readback_rgba);
@@ -347,6 +349,7 @@ struct RenderWorker {
     /// clashes on `WorkerCommandPools` or host-mapped `frame_bufs`.
     submission_seq: u64,
     has_swapchain: bool,
+    applied_extent: [u32; 2],
     applied_reload_epoch: u64,
 }
 
@@ -463,7 +466,7 @@ impl RenderWorker {
                 rt_ms,
                 gpu_wait_ms,
                 rhi: rhi_stats,
-                rdg: rdg_report,
+                rdg: Arc::new(rdg_report),
                 gpu_stream: self.transfer.stats,
                 gpu_memory: *gpu_scene.memory_stats(),
                 width: gpu_scene.viewport.targets.display_extent().width,

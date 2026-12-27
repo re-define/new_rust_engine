@@ -30,8 +30,10 @@ crates/engine-mover/src/
 ├── layered.rs          # SnapshotLayer, LayerFlags, LayeredMove trait 与内置 DashMove
 ├── traversal.rs        # can_stand 滑铲/Stance 起身净空球检测, probe_traversal 四阶段探测, admissible 预演与差分根步进
 └── mover.rs            # MoverSyncState, MoverInputCmd, GroundReactionConfig, MovementFrame, MoverComponent 主状态机
+    ├── sweep.rs        # 4 次迭代胶囊体 Sweep & Slide、斜坡切面偏转、自动跨阶与 resolve_ground_support 地面支撑
     ├── playback.rs     # 稳态零堆内联 ReportStorage, 动作播放器 Player, StepReport, display_motion 插值与 MoverCheckpoint
-    └── simulation.rs   # MotionSources, GraphStep, ResolvedStep, GraphMove 与固定步动画图握手契约 StepGraph
+    ├── simulation.rs   # MotionSources, GraphStep, ResolvedStep, GraphMove 与固定步动画图握手契约 StepGraph
+    └── tests.rs        # 跨阶、滑铲、移动平台、StanceModifier、RemainingMs 与回滚单元测试
 ```
 
 ---

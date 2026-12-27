@@ -100,10 +100,23 @@ impl DataLayerManager {
         });
     }
 
-    pub fn add_content(&mut self, id: DataLayerId, entry: DataLayerEntry) -> bool {
+    pub fn add_content(&mut self, id: DataLayerId, mut entry: DataLayerEntry) -> bool {
         let Some(rec) = self.layers.get_mut(&id) else {
             return false;
         };
+        // Pre-tag FastGeo pages once on registration so activating a DataLayer is an O(1) `Arc::clone`
+        // instead of deep-cloning every instance row and collider on each runtime toggle!
+        if let Some(fg) = entry.fast_geo.take() {
+            let page_tag = 0x4000_0000u32 | (id.0 & 0x3fff_ffff);
+            let mut tagged = Arc::unwrap_or_clone(fg);
+            tagged.coord = entry.coord;
+            tagged.page_tag = page_tag;
+            for (idx, col) in tagged.colliders.iter_mut().enumerate() {
+                col.surrogate_key =
+                    crate::FastGeoCollider::deterministic_key(entry.coord, page_tag, idx as u32);
+            }
+            entry.fast_geo = Some(Arc::new(tagged));
+        }
         rec.entries.push(entry);
         true
     }
@@ -197,18 +210,7 @@ impl World {
             let mut live_entities = Vec::new();
             for entry in entries {
                 if let Some(fg) = entry.fast_geo {
-                    let mut tagged = (*fg).clone();
-                    tagged.coord = entry.coord;
-                    tagged.page_tag = page_tag;
-                    // Re-salt collider surrogate keys with the layer's unique page_tag so layers never collide.
-                    for (idx, col) in tagged.colliders.iter_mut().enumerate() {
-                        col.surrogate_key = crate::FastGeoCollider::deterministic_key(
-                            entry.coord,
-                            page_tag,
-                            idx as u32,
-                        );
-                    }
-                    self.mount_fast_geo_page(Arc::new(tagged));
+                    self.mount_fast_geo_page(fg);
                     mounted_coords.push(entry.coord);
                     stats.mounted_fast_geo_pages += 1;
                 }

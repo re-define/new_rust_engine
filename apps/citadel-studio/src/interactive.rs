@@ -100,7 +100,7 @@ pub(super) fn run_interactive_studio(
                     FrameInput::interactive(elapsed, if paused { 0. } else { 1. })
                 };
                 let view = controller.step(input.view_dt(), scene.camera().tour_seconds, |t| {
-                    packages::scene_view(&scene, &engine, t)
+                    engine_harness::camera::scene_view(&scene, &engine, t)
                 });
                 engine.studio.tour_enabled = controller.touring();
                 engine.studio.use_scene_camera = controller.following_scene();
@@ -130,15 +130,18 @@ pub(super) fn run_interactive_studio(
         })?;
 
     engine_ui::launch_gpui_studio_with_options(ui_bridge, ui_options, move |vp| {
-        if let (Some(window), Some(display)) = (vp.raw_window_handle(), vp.raw_display_handle()) {
-            let prepared = EngineRuntime::prepare_surface(
+        let prepared = match (vp.raw_window_handle(), vp.raw_display_handle()) {
+            (Some(window), Some(display)) => EngineRuntime::prepare_surface(
                 &surface_cfg,
                 window,
                 display,
                 SwapchainConfig::default(),
-            );
-            let _ = surf_tx.send(prepared);
-        }
+            ),
+            _ => Err(anyhow::anyhow!(
+                "platform window/display handle unavailable for Vulkan swapchain"
+            )),
+        };
+        let _ = surf_tx.send(prepared);
     });
     let _ = stop.try_send(());
     game.join()

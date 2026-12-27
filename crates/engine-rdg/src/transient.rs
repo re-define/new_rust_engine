@@ -10,17 +10,11 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
-/// Queue usage bitmask for multi-pipe (`Graphics` + `AsyncCompute` + `Transfer`) aliasing safety.
+/// Queue usage bitmask for multi-pipe (`Graphics` + `AsyncCompute`) aliasing safety.
 pub const QUEUE_MASK_GRAPHICS: u8 = 1 << 0;
 pub const QUEUE_MASK_ASYNC_COMPUTE: u8 = 1 << 1;
-pub const QUEUE_MASK_TRANSFER: u8 = 1 << 2;
 
-/// Align `val` upward to the next multiple of `align` (backend-agnostic helper).
-#[inline]
-pub const fn align_up_u64(val: u64, align: u64) -> u64 {
-    let a = if align == 0 { 1 } else { align };
-    val.div_ceil(a) * a
-}
+pub use engine_rhi::align_up_u64;
 
 /// Inclusive pass/system-order lifetime interval of a transient resource, extended with
 /// dual-pipe `(graphics, async_compute)` queue intervals so cross-queue overlap never aliases unsafely.
@@ -165,8 +159,6 @@ pub enum TransientExtent {
     Display,
     /// Half display/output extent (e.g., Bloom mip 0).
     HalfDisplay,
-    /// Fixed pixel dimensions independent of viewport scale.
-    Fixed([u32; 2]),
 }
 
 impl TransientExtent {
@@ -176,7 +168,6 @@ impl TransientExtent {
             Self::HalfInput => [(input[0] / 2).max(8), (input[1] / 2).max(8)],
             Self::Display => display,
             Self::HalfDisplay => [(display[0] / 2).max(8), (display[1] / 2).max(8)],
-            Self::Fixed(ext) => [ext[0].max(1), ext[1].max(1)],
         }
     }
 }

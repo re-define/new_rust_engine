@@ -45,8 +45,9 @@
 
 ### 3.1 窄编码器、零后端设备抽象与数据导向帧提交包（`engine-rhi`）
 - `engine-rhi` 提供 `RhiDevice`、`RhiBuffer`、`RhiImage` 与无头 `MockRhiDevice`；生产端由 `engine_rhi_vulkan::VulkanRhiDevice` 实现 `RhiDevice` 并托管于 `RenderDeviceShared::rhi`，供 `GpuSceneCache` 统一路由能力查询、缓冲/图像创建、Bindless 槽注册与即时命令提交；`engine-render-core/src/{resources,signals,blackboard,reconstruction}.rs` 全部零 `engine_rhi_vulkan` 导入运行。
-- 上层渲染模块通过 `RenderEncoder`（光栅次级录制）与 `ImmediateEncoder`（单次计算/传输录制）发射命令，所有 Push Constants 通过栈内联 128 B `PushConstants::from_pod(&pc)` 零堆分配传递。
-- `engine-rdg` 输出纯数据 `RhiFramePacket`，在入队前必须通过 `RhiFramePacket::prepare_submission()` 四项因果不变量校验（前向批次等待、外部内核合法回退、32 槽 Split-Event 配对、帧尾悬空 `AsyncCompute/Transfer` 强制汇合至最末 `Graphics` 批次）；在 `parallel_record_compute_batches` 折叠连续 Compute/Transfer 为 `ParallelSecondary` 前，必须对每个待折叠 Pass 先调用 `ResourceAuditFrame::audit_pass(queue, pass)` 以消除验证盲区。
+- 上层渲染模块通过 `RenderEncoder`（光栅次级录制）与 `ImmediateEncoder`（单次计算/传输录制）发射命令，所有 Push Constants（含 `ExternalDispatch::fallback_push`）统一通过栈内联 128 B `PushConstants::from_pod(&pc)` 零堆分配传递；`DeviceCapabilities::r11g11b10_storage` 以能力标志向上层暴露 `B10G11R11_UFLOAT` 存储图像支持。
+- **全工作区 100% Push Constant 编译期 ABI 校验（`assert_push_abi!`）**：`engine-shader-build` 直接在工作线程内存中反射每个 SPIR-V 着色器的 `StorageClass::PushConstant` 字节跨度导出 `<SYM>_PUSH_BYTES`，`engine-render-core` 导出 `assert_push_abi!` 宏并在全部 9 个渲染 Crate（`engine-render-core` 与 7 个 `render-*` 包）中覆盖每一条 GPU 派发与光栅 Push 结构体。
+- `engine-rdg` 输出纯数据 `RhiFramePacket`，在入队前必须通过 `RhiFramePacket::prepare_submission()` 四项因果不变量校验（前向批次等待、精确传递规约去重、外部内核合法回退、32 槽 Split-Event 配对、帧尾悬空 `AsyncCompute/Transfer` 强制汇合至最末 `Graphics` 批次）；在 `parallel_record_compute_batches` 折叠连续 Compute/Transfer 为 `ParallelSecondary` 前，必须对每个待折叠 Pass 先调用 `ResourceAuditFrame::audit_pass(queue, pass)` 以消除验证盲区。
 - 多视口同帧录制契约：`RenderFrame::frame_slot` 由调用方按单调 RHI 提交计数 `submission_seq % MAX_FRAMES_IN_FLIGHT` 独立轮转并等待对应 `slot_in_flight_tl[frame_slot]`，禁止以 `frame_id % MAX_FRAMES_IN_FLIGHT` 推导槽位，避免同帧多视口踩踏 `WorkerCommandPools` 与主机映射 `frame_bufs`。
 
 ### 3.2 去中心化 `RenderSystem`、`BlackboardSlot` 与 `WorldExtractor` 契约（`engine-render-api` / `engine-render-core` / `engine-sim`）
@@ -77,6 +78,7 @@ pub trait RenderSystem: Send + Sync {
 ### 3.3 纯 CPU `SimRuntime` / `SceneHost`、全生命周期 `EnginePlugin` 与无 UI 裁剪契约（`engine-sim` / `engine-runtime` / `engine-harness` / `citadel-studio`）
 - `engine-sim` 现承载完整的纯 CPU 零 GPU 仿真与提取引擎 `SimRuntime`（含 `SimConfig`、`SimStepOptions`、`SimFrameOutcome`、`step_frame`、`step_cpu`、`load_scene`、`ExtractionCache` 与 `WorldSystemGraph` 16 阶段 `BuiltinStep` 分发），以及宿主无关的 `SceneHost` trait（由 `CpuSceneContext`、`SimRuntime` 与 `EngineRuntime` 共同实现）与 `SceneBuilder<'a>`；场景包仅依赖 `engine-sim` + `engine-render-api`，`ScenePackage::build_cpu`、`SimRuntime::load_scene` 与 `engine_runtime::load_scene` 100% 复用同一装配闭包。
 - `EngineRuntime` 瘦身为组合式 GPU 总装根（`sim: SimRuntime` + `render_thread: RenderThread` + `reconstruction: Reconstruction` + `studio: StudioState`），将编辑器/UI 状态剥离至 `StudioState`；`EnginePlugin` 升级为全生命周期协议（`build_render(&mut RenderSystemGraph)` 通过 `EngineConfig::with_plugin` 在 `RenderThread` 校验和瞬态装箱前注入自定义 `RenderSystem` 与 `declare_transient_image`，`build(&mut PluginApp)` 在游戏线程注册 ECS/Extractor/`UiCommand`）。
+- **纯数据地形高度契约与统一离线烘焙会话（`TerrainSurface` / `OfflineBaker`）**：`engine-procgen` 定义共享 `TerrainSurface` trait（`engine-sim` 重导出为 `HiGenSurface`）消除跨 Crate 重复定义，`HiGenCellKey::fast_geo_page_tag()` 使用无碰撞位打包编码；`engine-baker` 提供 `OfflineBaker` 跨多场景共享 `.ndag` 与 `.vtex` 双去重集，避免多场景烘焙重复压缩共享纹理；`FrameTimelineHistory` 直接内嵌 `pub rdg: RdgTelemetrySummary` 消除 17 项平行扁平字段。
 - `engine-harness` 承接全部无头评测与采集流程（`camera`、`benchmark`、`graphs::capture_system_graphs`、`capture::{run_shots, run_flicker_audit, run_video_capture}`），且仅依赖 `engine-runtime` + 零 Vulkan `engine-render-api`（移除 `engine-uaf`/`engine-assets`/`engine-render-core` 直连）；`citadel-studio` 的 `engine-ui` 与 `crossbeam-channel` 均为可选 Cargo Feature `ui`（`--no-default-features` 编译零 `gpui` 纯无头二进制）。
 
 ---

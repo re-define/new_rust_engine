@@ -486,6 +486,16 @@ impl QueryWorld {
     /// Import the latest completed rigid bodies and their velocities. Never overwrite authored
     /// static/kinematic poses or interpolate the display pose into the gameplay world.
     pub fn sync_dynamics(&mut self, output: &PhysicsOutputBuffer) {
+        self.sync_dynamics_inner(output, true);
+    }
+
+    /// Stage completed dynamic rigid body poses and velocities ahead of an imminent `sync_inputs`
+    /// call without performing redundant velocity extrapolation or an extra QBVH refit.
+    pub fn sync_dynamics_staged(&mut self, output: &PhysicsOutputBuffer) {
+        self.sync_dynamics_inner(output, false);
+    }
+
+    fn sync_dynamics_inner(&mut self, output: &PhysicsOutputBuffer, extrapolate_and_refit: bool) {
         for sample in &output.bodies {
             let Some(&loc) = self.by_entity.get(&sample.entity) else {
                 continue;
@@ -501,9 +511,16 @@ impl QueryWorld {
             p.rotation = sample.rotation;
             p.linvel = sample.linear_velocity;
             p.angvel = sample.angular_velocity;
-            self.apply_dynamic_extrapolation_for(loc.slot);
+            if extrapolate_and_refit {
+                self.apply_dynamic_extrapolation_for(loc.slot);
+            } else {
+                p.pose = local_pose(self.origin, sample.position, sample.rotation);
+                self.dynamics.mark(loc.slot);
+            }
         }
-        self.dynamics.refit(&self.samples, self.intermediate_steps);
+        if extrapolate_and_refit {
+            self.dynamics.refit(&self.samples, self.intermediate_steps);
+        }
     }
 }
 

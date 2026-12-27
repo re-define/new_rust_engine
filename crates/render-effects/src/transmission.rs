@@ -25,7 +25,11 @@ struct Push {
     width: u32,
     height: u32,
 }
-const _: () = assert!(std::mem::size_of::<Push>() == 80);
+engine_render_core::assert_push_abi!(Push =>
+    crate::pipelines::shaders::TRANSMISSION_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::TRANSMISSION_CLASSIFY_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::TRANSMISSION_RT_COMP_PUSH_BYTES,
+);
 
 pub(crate) struct Transmission;
 impl RenderSystem for Transmission {
@@ -65,13 +69,16 @@ impl RenderSystem for Transmission {
             albedo: rdg.image_info(bb.gbuf_albedo).sampled_slot,
             sky: rdg.image_info(sky.prefilter).sampled_slot,
             brdf: scene.shared.lighting_luts.brdf,
-            output: rdg
-                .image_info(bb.require_slot::<engine_render_core::ReflectionScratchSlot>()?.0)
-                .storage_slot,
+            output: if tlas != 0 {
+                rdg.image_info(bb.resolved_lighting).storage_slot
+            } else {
+                rdg.image_info(bb.require_slot::<engine_render_core::ReflectionScratchSlot>()?.0)
+                    .storage_slot
+            },
             width,
             height,
         };
-        let pipes = crate::pipelines::EffectsPipelines::get(env)?;
+        let pipes = crate::pipelines::TransmissionPipelines::get(env)?;
         let groups = [width.div_ceil(8), height.div_ceil(8), 1];
         if tlas != 0 {
             let work = env.transient_queue_bytes(

@@ -6,13 +6,13 @@
 //!   dispatches `ceil(alive_in / 64)` workgroups instead of scanning all 65,536 slots).
 //! - 256-bucket back-to-front logarithmic depth sort for flicker-free `AlphaBlend` smoke/dust.
 
-use crate::pipelines::EffectsPipelines;
+use crate::pipelines::NiagaraPipelines;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    DispatchSize, GpuCommand, GpuSystemGraph, MemoryClass, MemoryLocation, RdgBufferUsage,
-    RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard, RenderBuffer, RenderContext,
-    RenderSystem,
+    ComputeBuffer, DispatchSize, GpuCommand, GpuSystemGraph, MemoryClass, MemoryLocation,
+    RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage, RenderBlackboard, RenderBuffer,
+    RenderContext, RenderSystem,
 };
 use engine_rhi::{
     BufferUsage, ClearValue, DynamicAttachmentDesc, DynamicRenderingPassDesc, Extent2D, Format,
@@ -50,7 +50,15 @@ struct NiagaraSimPush {
     emitter_count: u32,
     pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<NiagaraSimPush>() == 120);
+engine_render_core::assert_push_abi!(NiagaraSimPush =>
+    crate::pipelines::shaders::NIAGARA_RESET_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::NIAGARA_SPAWN_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::NIAGARA_CLEAR_INDIRECT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::NIAGARA_FINALIZE_SIM_ARGS_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::NIAGARA_SIMULATE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::NIAGARA_ALPHA_PREFIX_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::NIAGARA_ALPHA_SCATTER_COMP_PUSH_BYTES,
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -63,10 +71,13 @@ struct NiagaraRenderPush {
     ribbons_bda: u64,
     time_s: f32,
     ribbon_count: u32,
-    pad0: u32,
-    pad1: u32,
 }
-const _: () = assert!(std::mem::size_of::<NiagaraRenderPush>() == 64);
+engine_render_core::assert_push_abi!(NiagaraRenderPush =>
+    crate::pipelines::shaders::NIAGARA_SPRITE_VERT_PUSH_BYTES,
+    crate::pipelines::shaders::NIAGARA_SPRITE_FRAG_PUSH_BYTES,
+    crate::pipelines::shaders::NIAGARA_RIBBON_VERT_PUSH_BYTES,
+    crate::pipelines::shaders::NIAGARA_RIBBON_FRAG_PUSH_BYTES,
+);
 
 struct NiagaraUploads {
     emitters_buf: [RenderBuffer; 2],
@@ -75,15 +86,13 @@ struct NiagaraUploads {
 }
 
 /// Persistent GPU particle pool & double-buffered upload ring stored inside `FeatureStorage`.
+/// Single-frame sorting & render lists (`alive_alpha`, `alive_alpha_unsorted`, `alpha_buckets`,
+/// `alive_add`) live in `TransientBufferPool` so they alias cleanly across frames (~1 MiB saved).
 struct NiagaraGpuState {
     particles_buf: RenderBuffer,
     emitter_table_buf: RenderBuffer,
     state_buf: RenderBuffer,
     alive_ping_pong: [RenderBuffer; 2],
-    alive_alpha_buf: RenderBuffer,
-    alive_alpha_unsorted_buf: RenderBuffer,
-    alpha_buckets_buf: RenderBuffer,
-    alive_add_buf: RenderBuffer,
     uploads: Mutex<NiagaraUploads>,
     initialized: AtomicBool,
     ping_parity: AtomicU32,
@@ -162,26 +171,6 @@ impl NiagaraGpuState {
                         BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
                     )?,
                 ],
-                alive_alpha_buf: gpu_buf(
-                    "NiagaraAliveAlpha",
-                    index_bytes,
-                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
-                )?,
-                alive_alpha_unsorted_buf: gpu_buf(
-                    "NiagaraAliveAlphaUnsorted",
-                    index_bytes * 2,
-                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
-                )?,
-                alpha_buckets_buf: gpu_buf(
-                    "NiagaraAlphaDepthBuckets",
-                    256 * 2 * 4,
-                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
-                )?,
-                alive_add_buf: gpu_buf(
-                    "NiagaraAliveAdd",
-                    index_bytes,
-                    BufferUsage::STORAGE_BUFFER | BufferUsage::SHADER_DEVICE_ADDRESS,
-                )?,
                 uploads: Mutex::new(NiagaraUploads {
                     emitters_buf: upload_pair("NiagaraEmitters", emitters_bytes)?,
                     spawns_buf: upload_pair("NiagaraSpawns", spawns_bytes)?,
@@ -202,6 +191,8 @@ struct NiagaraFrameInfo {
     time_s: f32,
     ribbons_handle: engine_rhi::BufferHandle,
     ribbons_bda: u64,
+    alive_alpha: ComputeBuffer,
+    alive_add: ComputeBuffer,
 }
 
 pub(crate) enum NiagaraStage {
@@ -214,7 +205,7 @@ impl RenderSystem for NiagaraStage {
         env.snapshot
             .extensions
             .get::<engine_vfx::VfxFramePacket>()
-            .is_some_and(|vfx| !vfx.is_empty())
+            .is_some_and(|vfx| vfx.has_gpu_work())
     }
 
     fn record(
@@ -227,7 +218,7 @@ impl RenderSystem for NiagaraStage {
             return Ok(());
         };
         let state = NiagaraGpuState::get_or_init(env)?;
-        let pipes = EffectsPipelines::get(env)?;
+        let pipes = NiagaraPipelines::get(env)?;
         let slot = env.frame_slot() & 1;
 
         match *self {
@@ -300,10 +291,30 @@ impl RenderSystem for NiagaraStage {
                 let s_id = rdg.track_buffer(state.state_buf.handle);
                 let ain_id = rdg.track_buffer(alive_in_buf.handle);
                 let aout_id = rdg.track_buffer(alive_out_buf.handle);
-                let a_id = rdg.track_buffer(state.alive_alpha_buf.handle);
-                let au_id = rdg.track_buffer(state.alive_alpha_unsorted_buf.handle);
-                let b_id = rdg.track_buffer(state.alpha_buckets_buf.handle);
-                let add_id = rdg.track_buffer(state.alive_add_buf.handle);
+                let alive_alpha = env.transient_buffer_typed(
+                    rdg,
+                    engine_render_core::buf::NIAGARA_ALIVE_ALPHA,
+                    u64::from(GPU_VFX_MAX_PARTICLES),
+                )?;
+                let alive_alpha_unsorted = env.transient_buffer_typed(
+                    rdg,
+                    engine_render_core::buf::NIAGARA_ALIVE_ALPHA_UNSORTED,
+                    u64::from(GPU_VFX_MAX_PARTICLES),
+                )?;
+                let alpha_buckets = env.transient_buffer_typed(
+                    rdg,
+                    engine_render_core::buf::NIAGARA_ALPHA_BUCKETS,
+                    256 * 2,
+                )?;
+                let alive_add = env.transient_buffer_typed(
+                    rdg,
+                    engine_render_core::buf::NIAGARA_ALIVE_ADD,
+                    u64::from(GPU_VFX_MAX_PARTICLES),
+                )?;
+                let a_id = alive_alpha.id;
+                let au_id = alive_alpha_unsorted.id;
+                let b_id = alpha_buckets.id;
+                let add_id = alive_add.id;
                 let em_id = rdg.track_buffer(emitters_handle);
                 let sp_id = rdg.track_buffer(spawns_handle);
 
@@ -315,10 +326,10 @@ impl RenderSystem for NiagaraStage {
                     spawns_bda,
                     alive_in_bda: alive_in_buf.device_address,
                     alive_out_bda: alive_out_buf.device_address,
-                    alive_alpha_bda: state.alive_alpha_buf.device_address,
-                    alive_add_bda: state.alive_add_buf.device_address,
-                    alive_alpha_unsorted_bda: state.alive_alpha_unsorted_buf.device_address,
-                    alpha_buckets_bda: state.alpha_buckets_buf.device_address,
+                    alive_alpha_bda: alive_alpha.address,
+                    alive_add_bda: alive_add.address,
+                    alive_alpha_unsorted_bda: alive_alpha_unsorted.address,
+                    alpha_buckets_bda: alpha_buckets.address,
                     cam_shift: cam_shift.to_array(),
                     dt: vfx.dt.clamp(0.0, 0.05),
                     time_s: vfx.time_s,
@@ -438,11 +449,18 @@ impl RenderSystem for NiagaraStage {
                     false,
                 );
 
+                rdg.mark_external_buffer_output(p_id);
+                rdg.mark_external_buffer_output(et_id);
+                rdg.mark_external_buffer_output(s_id);
+                rdg.mark_external_buffer_output(aout_id);
+
                 bb.insert_custom(NiagaraFrameInfo {
                     ribbon_count: ribbon_count as u32,
                     time_s: vfx.time_s,
                     ribbons_handle,
                     ribbons_bda,
+                    alive_alpha,
+                    alive_add,
                 });
             }
             Self::Render => {
@@ -471,12 +489,10 @@ impl RenderSystem for NiagaraStage {
                     vis64_bda,
                     particles_bda: state.particles_buf.device_address,
                     emitter_table_bda: state.emitter_table_buf.device_address,
-                    alive_indices_bda: state.alive_alpha_buf.device_address,
+                    alive_indices_bda: info.alive_alpha.address,
                     ribbons_bda: info.ribbons_bda,
                     time_s: info.time_s,
                     ribbon_count: info.ribbon_count,
-                    pad0: 0,
-                    pad1: 0,
                 };
                 rec.bind_graphics_pipeline(pipes.niagara_sprite_alpha);
                 rec.push_constants(&pc_alpha);
@@ -484,7 +500,7 @@ impl RenderSystem for NiagaraStage {
 
                 // 2. Additive HDR sprites (sparks, shockwaves, arcane sigils, slash waves, flares)
                 let pc_add = NiagaraRenderPush {
-                    alive_indices_bda: state.alive_add_buf.device_address,
+                    alive_indices_bda: info.alive_add.address,
                     ..pc_alpha
                 };
                 rec.bind_graphics_pipeline(pipes.niagara_sprite_additive);
@@ -528,14 +544,8 @@ impl RenderSystem for NiagaraStage {
                         rdg.track_buffer(state.emitter_table_buf.handle),
                         RdgBufferUsage::GraphicsStorageRead,
                     ),
-                    (
-                        rdg.track_buffer(state.alive_alpha_buf.handle),
-                        RdgBufferUsage::GraphicsStorageRead,
-                    ),
-                    (
-                        rdg.track_buffer(state.alive_add_buf.handle),
-                        RdgBufferUsage::GraphicsStorageRead,
-                    ),
+                    (info.alive_alpha.id, RdgBufferUsage::GraphicsStorageRead),
+                    (info.alive_add.id, RdgBufferUsage::GraphicsStorageRead),
                     (
                         rdg.track_buffer(state.state_buf.handle),
                         RdgBufferUsage::IndirectArgsRead,

@@ -7,12 +7,12 @@
 //! 2. `RvtFinalizeTile_{i}` (`Compute`): composites world-space `GpuRvtStamp` overlays
 //!    (footprints, decals, tracks, sculpts) and writes directly into the persistent physical atlases.
 
-use crate::pipelines::MaterialPipelines;
+use crate::pipelines::{MaterialPipelines, shaders};
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderContext, RenderSystem,
+    RenderBlackboard, RenderContext, RenderSystem, assert_push_abi,
 };
 use engine_rhi::{
     ClearValue, DynamicAttachmentDesc, DynamicRenderingPassDesc, Extent2D, Format, ImageLayout,
@@ -28,7 +28,10 @@ struct RvtRasterPush {
     instance_idx: u32,
     pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<RvtRasterPush>() == 40);
+assert_push_abi!(RvtRasterPush =>
+    shaders::RVT_BAKE_VERT_PUSH_BYTES,
+    shaders::RVT_BAKE_FRAG_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -46,7 +49,7 @@ struct RvtFinalizePush {
     stamp_count: u32,
     volume_bit: u32,
 }
-const _: () = assert!(std::mem::size_of::<RvtFinalizePush>() == 64);
+assert_push_abi!(RvtFinalizePush => shaders::RVT_FINALIZE_COMP_PUSH_BYTES);
 
 const RAST_NAMES: [&str; 32] = [
     "RvtRasterTile0",

@@ -284,11 +284,10 @@ pub(super) fn print_summary(
         avg_gt, avg_rt, avg_rhi, avg_gpu_wait
     );
     println!(
-        "GPU System Graph: Nodes {}/{} (culled {}, deferredSkipped {}) | Barriers {} (Img {} + Buf {} + Alias {}, R->R Saved {}, Sync2Fold {}->{}) | SplitEvents {} | MergedRP {} (hoisted {}) | AsyncCompute {} + Transfer {} passes ({} batches, {} fork/join) | ParallelRec {} ({} sec) | BindDedup {} | TransientVRAM Saved {:.2} MiB (Img {:.2} + Buf {:.2}, Cache {}/{}){}",
+        "GPU System Graph: Nodes {}/{} (culled {}) | Barriers {} (Img {} + Buf {} + Alias {}, R->R Saved {}, Sync2Fold {}->{}) | SplitEvents {} | MergedRP {} (hoisted {}) | AsyncCompute {} + Transfer {} passes ({} batches, {} fork/join) | ParallelRec {} ({} sec) | BindDedup {} | TransientVRAM Saved {:.2} MiB (Img {:.2} + Buf {:.2}, Cache {}/{}){}",
         last_rdg.executed_passes,
         last_rdg.total_declared_passes,
         last_rdg.culled_dead_passes,
-        last_rdg.deferred_passes_skipped,
         last_rdg.generated_barriers,
         last_rdg.generated_image_barriers,
         last_rdg.generated_buffer_barriers,

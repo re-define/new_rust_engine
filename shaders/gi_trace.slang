@@ -8,7 +8,7 @@ struct BounceJob {
     uint throughput;
 };
 
-#ifdef GI_WAVEFRONT_TRACE
+#ifdef USE_RAY_QUERY
 struct GiShadeJob {
     float3 p;
     uint output;
@@ -155,7 +155,6 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
             direct=target.emission;
         } else {
             uint path=job^(continuation?0x5be0cd19u:0u);
-#ifdef GI_WAVEFRONT_TRACE
             GiShadeJob sjob;
             sjob.p=target.p;
             sjob.output=ray.output|(continuation?0x80000000u:0u);
@@ -167,10 +166,6 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
             sjob.emission=packRadiance(target.emission);
             giShadeJobs(pc.historyDst)[appendJob64((uint*)pc.historyDst)]=sjob;
             direct=0;
-#else
-            direct=diffuseHitLighting<true,true>(cam,pc.tlas,pc.bindings,
-                target.p,target.ng,target.n,target.diffuse,target.emission,path);
-#endif
         }
     }
 #endif

@@ -33,7 +33,7 @@ crates/render-geometry/
     └── schedule.rs     # add_visibility_systems 双遍 RenderSystemGraph 节点注册
 ```
 
-- **15 个 Push Constant 精确字节尺寸**：
+- **15 个 Push Constant 精确字节尺寸（全部经 `assert_push_abi!` 与 SPIR-V 反射静态锁定）**：
   `DepthPrefixPush` (16 B)、`ScatterPush` (24 B)、`DepthScatterPush` (48 B)、`BrickMeshPush` (56 B)、`SoftRasterPush` (56 B)、`GeometryPush` (72 B)、`ClusterMeshPush` (72 B)、`HiZPush` (80 B)、`CullPush` (88 B)、`ClusterTessPush` (88 B)、`ClusterInstPush` (96 B)、`PatchRastPush` (96 B)、`ClusterBvhPush` (104 B)、`PatchSplitPush` (112 B)、`ClusterOccPush` (128 B)。
 
 ---

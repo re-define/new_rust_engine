@@ -28,13 +28,27 @@ struct IndexedShadowPush {
     dyn_count: u32,
     static_low: u32,
 }
-const _: () = assert!(std::mem::size_of::<IndexedShadowPush>() == 88);
+engine_render_core::assert_push_abi!(IndexedShadowPush =>
+    crate::pipelines::shaders::VSM_INDEXED_COMP_PUSH_BYTES,
+);
 
 pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmContext) {
     let s = env.gpu_scene;
     let vsm = &ctx.vsm;
     let pipes = &ctx.pipes;
     let fb = env.frame_buffers();
+    if !s.world.draw_batches.is_empty() {
+        let byte_len =
+            (s.world.draw_batches.len() * std::mem::size_of::<DrawIndexedIndirectCmd>()) as u64;
+        let tmpl = rdg.track_buffer(fb.indirect_template_buf.handle);
+        for (name, dst) in [
+            ("ResetIndirectNear", &fb.indirect_near_buf),
+            ("ResetIndirectFar", &fb.indirect_far_buf),
+        ] {
+            let dst_id = rdg.track_buffer(dst.handle);
+            rdg.copy_buffer(name, tmpl, dst_id, byte_len);
+        }
+    }
     let dispatch_span = s.active_dispatch_span();
     let pc = IndexedShadowPush {
         camera: fb.camera_buf.device_address,
@@ -93,7 +107,10 @@ struct ShadowWalkPush {
     out_word: u32,
     padding: u32,
 }
-const _: () = assert!(std::mem::size_of::<ShadowWalkPush>() == 104);
+engine_render_core::assert_push_abi!(ShadowWalkPush =>
+    crate::pipelines::shaders::VSM_SEED_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::VSM_NODES_COMP_PUSH_BYTES,
+);
 
 pub(super) fn walk(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmContext) -> Result<()> {
     let scene = env.gpu_scene;
@@ -205,7 +222,11 @@ struct ShadowCullPush {
     wanted_bda: u64,
     work_bda: u64,
 }
-const _: () = assert!(std::mem::size_of::<ShadowCullPush>() == 128);
+engine_render_core::assert_push_abi!(ShadowCullPush =>
+    crate::pipelines::shaders::VSM_CHECK_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::VSM_RETRY_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::VSM_CULL_COMP_PUSH_BYTES,
+);
 
 pub(super) fn resolve(
     stage: &Vsm,

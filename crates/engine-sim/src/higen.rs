@@ -6,18 +6,11 @@
 //! `QueryWorld` & `RapierBackend`), and cleanly unmounts `HiGenDelta::Cleaned` pages on hysteresis exit.
 
 use engine_core::{AssetId, EntityTags};
+pub use engine_procgen::TerrainSurface as HiGenSurface;
 use engine_procgen::{HiGenConfig, HiGenDelta, HiGenScheduler, HiGenStats};
 use engine_world::{FastGeoCollider, FastGeoInstance, FastGeoPage, FastGeoShape, World};
 use glam::{DVec3, IVec3, Quat, Vec3};
 use std::{collections::HashMap, sync::Arc};
-
-/// Deterministic scene surface provider sampled by `HiGenRuntime` on demand.
-pub trait HiGenSurface: Send + Sync + 'static {
-    fn height(&self, x: f32, z: f32) -> f32;
-    fn normal(&self, x: f32, z: f32) -> Vec3;
-    fn shore_distance(&self, x: f32, z: f32) -> f32;
-    fn is_excluded(&self, x: f32, z: f32) -> bool;
-}
 
 /// Asset and collision descriptor bound to a `BiomeLayerRule::layer_id`.
 #[derive(Clone, Debug)]
@@ -95,14 +88,9 @@ impl HiGenRuntime {
 
     pub fn tick(&mut self, world: &mut World, camera_pos: DVec3, camera_forward: Vec3) {
         let surf = Arc::clone(&self.surface);
-        let deltas = self.scheduler.tick(
-            camera_pos,
-            camera_forward,
-            |x, z| surf.height(x, z),
-            |x, z| surf.normal(x, z),
-            |x, z| surf.shore_distance(x, z),
-            |x, z| surf.is_excluded(x, z),
-        );
+        let deltas = self
+            .scheduler
+            .tick_surface(camera_pos, camera_forward, &*surf);
         let frame_stats = self.scheduler.last_stats();
         self.stats.resident_cells = frame_stats.resident_cells;
         self.stats.total_generated_cells += u64::from(frame_stats.generated_this_frame);

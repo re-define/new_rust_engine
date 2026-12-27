@@ -34,7 +34,7 @@ fn main() {
 
         // Core owns the persistent GPU-driven TLAS patch/clear/compact shaders, Per-Page CLAS /
         // Cluster-BLAS / Deformed MegaGeometry kernels; feature passes live in `render-*` crates.
-        engine_shader_build::compile_crate_shaders(&[
+        engine_shader_build::compile_crate_shaders_with_struct_checks(&[
             engine_shader_build::ShaderTarget::cs_entry(
                 "ray_scene_patch",
                 "ray_scene_update",

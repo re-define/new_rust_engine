@@ -28,8 +28,11 @@ struct FieldPush {
     indirect: u32,
     noise: u32,
 }
-const _: () =
-    assert!(size_of::<FieldPush>() == 80 && FIELD_GATHER_STRIDE == 2 && FIELD_MARK_STRIDE == 4);
+engine_render_core::assert_push_abi!(FieldPush =>
+    crate::pipelines::shaders::FIELD_INTERPOLATE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_RESOLVE_COMP_PUSH_BYTES,
+);
+const _: () = assert!(FIELD_GATHER_STRIDE == 2 && FIELD_MARK_STRIDE == 4);
 
 #[derive(Clone, Copy)]
 struct FieldSamples(ComputeBuffer);
@@ -83,7 +86,7 @@ impl RenderSystem for IrradianceField {
         }
         let scene = &env.gpu_scene;
         let t = &scene.viewport.targets;
-        let pipes = crate::pipelines::LightingPipelines::get(env)?;
+        let pipes = crate::pipelines::IrradianceFieldPipelines::get(env)?;
         let f = env.frame_buffers();
         let mut pc = FieldPush {
             camera: f.camera_buf.device_address,
@@ -108,7 +111,7 @@ impl RenderSystem for IrradianceField {
         let (name, kernel, w, h) = if matches!(self, Self::Interpolate) {
             let w = t.width.div_ceil(FIELD_GATHER_STRIDE);
             let h = t.height.div_ceil(FIELD_GATHER_STRIDE);
-            let samples = env.compute_buffer_typed(
+            let samples = env.transient_buffer_typed(
                 rdg,
                 engine_render_core::buf::IRRADIANCE_SAMPLES,
                 u64::from(w) * u64::from(h),

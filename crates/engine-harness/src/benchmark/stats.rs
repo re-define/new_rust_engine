@@ -307,7 +307,7 @@ impl RenderAccum {
         );
         self.peak_traditional = self
             .peak_traditional
-            .max(gs.gpu_scene_instances - gs.dag_instances_active);
+            .max(gs.gpu_scene_instances.saturating_sub(gs.dag_instances_active));
         self.sum_dirty_patches += gs.gpu_scene_dirty_patches as u64;
         self.sum_voxel_bricks += gs.voxel_bricks_rendered as u64;
         self.sum_soft_bricks += gs.soft_bricks_rendered as u64;

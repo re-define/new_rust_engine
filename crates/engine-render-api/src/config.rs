@@ -3,14 +3,14 @@ use crate::GpuAtmosphereParams;
 use anyhow::Result;
 use engine_assets::GpuWorldSurfaceParams;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DenoiseMode {
     Off = 0,
     #[default]
     RelaxAtrous = 1,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum ShadowMode {
     #[default]
     Auto,
@@ -18,13 +18,13 @@ pub enum ShadowMode {
     Vsm,
     Off,
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum RayWind {
     #[default]
     Near,
     Static,
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum SecondaryRays {
     /// Prefer hardware intersections, fall back to the screen path on unsupported devices.
     #[default]
@@ -47,7 +47,7 @@ impl SecondaryRays {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum LocalShadows {
     #[default]
     Auto,
@@ -55,7 +55,7 @@ pub enum LocalShadows {
     Contact,
     Off,
 }
-#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct RayDemand {
     pub primary: bool,
     pub local: bool,
@@ -66,7 +66,7 @@ impl RayDemand {
         self.primary || self.local || self.surface
     }
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum DirectMode {
     #[default]
     Mega,
@@ -83,7 +83,7 @@ impl DirectMode {
 }
 /// Per-receiver budget for stochastic lights. Sample rate and pixel stride
 /// are independent. The exhaustive path ignores this setting.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 #[repr(u32)]
 pub enum LightSamples {
     One = 1,
@@ -91,7 +91,7 @@ pub enum LightSamples {
     #[default]
     Four = 4,
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum IndirectMode {
     #[default]
     Gi12,
@@ -99,7 +99,7 @@ pub enum IndirectMode {
     Irradiance,
     Ibl,
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum RadianceMode {
     /// World surfaces and, on hardware ray queries, distant directional samples.
     #[default]
@@ -110,7 +110,7 @@ pub enum RadianceMode {
     Directional,
     Off,
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum ReflectionCache {
     /// Read published caches without extending their lifetime.
     #[default]
@@ -119,7 +119,7 @@ pub enum ReflectionCache {
     Request,
     Off,
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 /// The reflection and transmission passes choose their own source.
 pub enum SurfaceMode {
     #[default]
@@ -127,21 +127,21 @@ pub enum SurfaceMode {
     Screen,
     Off,
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum CloudMode {
     Scene,
     #[default]
     Clear,
     Overcast,
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum ParticleMode {
     Fireflies,
     Snow,
     #[default]
     Off,
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum PcgMode {
     Scatter,
     Grid,
@@ -169,6 +169,50 @@ pub struct RenderOptions {
     pub denoise: DenoiseMode,
     pub particles: ParticleMode,
     pub pcg: PcgMode,
+}
+
+impl RenderOptions {
+    /// Exhaustively hash all pass-topology-affecting options so adding any new
+    /// field to `RenderOptions` forces updating the transient-pool cache key.
+    pub fn hash_topology<H: std::hash::Hasher>(&self, h: &mut H) {
+        use std::hash::Hash;
+        let Self {
+            exposure,
+            shadow,
+            rays,
+            ray_wind: _,
+            local_shadows,
+            direct,
+            light_samples: _,
+            reflection_resampling,
+            reconstruction,
+            indirect,
+            reflections,
+            transmission,
+            clouds,
+            radiance_cache,
+            reflection_cache,
+            denoise,
+            particles,
+            pcg,
+        } = self;
+        exposure.automatic().hash(h);
+        shadow.hash(h);
+        rays.hash(h);
+        local_shadows.hash(h);
+        direct.hash(h);
+        reflection_resampling.hash(h);
+        reconstruction.hash(h);
+        indirect.hash(h);
+        reflections.hash(h);
+        transmission.hash(h);
+        clouds.hash(h);
+        radiance_cache.hash(h);
+        reflection_cache.hash(h);
+        denoise.hash(h);
+        particles.hash(h);
+        pcg.hash(h);
+    }
 }
 /// Runtime controls for testing culling and routing on the same scene and device.
 /// Zero thresholds route that primitive type through the hardware path.

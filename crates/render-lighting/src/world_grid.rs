@@ -53,7 +53,7 @@ impl RenderSystem for WorldLightGrid {
         rdg.fill_buffer_on_queue("WorldLightGridReset", RdgQueue::AsyncCompute, grid, 0);
         let count = env.snapshot.scene.secondary_lights.len() as u32;
         if count > 0 {
-            let pipes = crate::pipelines::LightingPipelines::get(env)?;
+            let pipes = crate::pipelines::DirectPipelines::get(env)?;
             let lights = rdg.track_buffer(fb.world_lights.handle);
             let push = WorldLightGridPush {
                 camera: cam_bda,
@@ -95,7 +95,7 @@ impl RenderSystem for WorldOccluders {
         }
         let fb = env.frame_buffers();
         let grid = rdg.track_buffer(fb.world_light_grid.handle);
-        let pipes = crate::pipelines::LightingPipelines::get(env)?;
+        let pipes = crate::pipelines::DirectPipelines::get(env)?;
         if dispatch_span > 0 {
             let instances = rdg.track_buffer(scene.world.instances_gpu_buf.handle);
             let packed_spans =

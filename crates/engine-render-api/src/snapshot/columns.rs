@@ -3,7 +3,7 @@
 use super::reuse_vec;
 use engine_assets::{ClusterGeometryComponent, MaterialKey, MeshAsset};
 use engine_core::{AssetHandle, AssetId, EntityId};
-use glam::{DVec3, Mat4, Vec3};
+use glam::{DVec3, Mat3, Mat4, Quat, Vec3};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug)]
@@ -26,14 +26,26 @@ pub struct RenderSurface {
 #[derive(Clone, Copy, Debug)]
 pub struct RenderTransform {
     pub position: DVec3,
-    pub rotation_scale: Mat4,
+    pub rotation_scale: Mat3,
 }
 
+const _: () = assert!(std::mem::size_of::<RenderTransform>() == 64);
+
 impl RenderTransform {
+    #[inline]
+    pub fn scale_rotation_mat3(scale: Vec3, rotation: Quat) -> Mat3 {
+        let r = Mat3::from_quat(rotation);
+        Mat3::from_cols(r.x_axis * scale.x, r.y_axis * scale.y, r.z_axis * scale.z)
+    }
+
+    #[inline]
     pub fn model_at(&self, origin: DVec3) -> Mat4 {
-        let mut m = self.rotation_scale;
-        m.w_axis = (self.position - origin).as_vec3().extend(1.);
-        m
+        Mat4::from_cols(
+            self.rotation_scale.x_axis.extend(0.0),
+            self.rotation_scale.y_axis.extend(0.0),
+            self.rotation_scale.z_axis.extend(0.0),
+            (self.position - origin).as_vec3().extend(1.0),
+        )
     }
 }
 

@@ -376,7 +376,6 @@ impl World {
                 let layer = match key.layer {
                     crate::AuthoredLayerKind::Detail => Layer::Detail,
                     crate::AuthoredLayerKind::Shared => Layer::Shared,
-                    crate::AuthoredLayerKind::Proxy => continue,
                 };
                 if promoted
                     .and_then(|s| s.get(&(layer, idx)))

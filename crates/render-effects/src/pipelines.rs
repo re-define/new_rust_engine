@@ -1,4 +1,7 @@
-//! Crate-local shaders and lazily compiled pipelines for `render-effects`.
+//! Crate-local shaders and lazily compiled subsystem pipeline bundles for `render-effects`.
+//! Split into 5 independent lazy bundles (`SkyEffectsPipelines`, `ReflectionsPipelines`,
+//! `TransmissionPipelines`, `ParticlesPipelines`, `NiagaraPipelines`) so scenes without Niagara
+//! or PCG particles compile zero unused effect pipelines.
 
 use anyhow::{Context, Result};
 use engine_render_core::RenderContext;
@@ -8,26 +11,136 @@ use engine_rhi::{
 };
 use std::sync::Arc;
 
-mod shaders {
+pub(crate) mod shaders {
     include!(concat!(env!("OUT_DIR"), "/compiled_shaders.rs"));
 }
 
-pub(crate) struct EffectsPipelines {
-    pub pcg_points: PipelineHandle,
-    pub particle_splat: PipelineHandle,
-    pub particle_resolve: PipelineHandle,
+pub(crate) struct SkyEffectsPipelines {
+    pub sky_effects: PipelineHandle,
+}
+
+impl SkyEffectsPipelines {
+    pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
+        env.gpu_scene.shared.features.get_or_init(|| {
+            let h = env
+                .gpu_scene
+                .shared
+                .pipeline_registry
+                .compile_compute_batch(env.workers, &[("sky_effects", shaders::SKY_EFFECTS_COMP)])?;
+            Ok(Self { sky_effects: h[0] })
+        })
+    }
+}
+
+pub(crate) struct ReflectionsPipelines {
     pub reflections: PipelineHandle,
     pub resampled_reflections: PipelineHandle,
     pub reflections_classify: PipelineHandle,
-    pub transmission: PipelineHandle,
-    pub transmission_classify: PipelineHandle,
     pub reflections_composite: PipelineHandle,
-    pub sky_effects: PipelineHandle,
     pub reflections_rt_trace: PipelineHandle,
     pub resampled_reflections_rt_trace: PipelineHandle,
     pub reflections_rt_shade: PipelineHandle,
+}
+
+impl ReflectionsPipelines {
+    pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
+        env.gpu_scene.shared.features.get_or_init(|| {
+            let reg = &env.gpu_scene.shared.pipeline_registry;
+            let rays = env.gpu_scene.supports_ray_queries();
+            let mut programs: Vec<(&'static str, &'static [u8])> = vec![
+                ("reflections", shaders::REFLECTIONS_COMP),
+                ("restir_reflections", shaders::RESTIR_REFLECTIONS_COMP),
+                ("reflections_classify", shaders::REFLECTIONS_CLASSIFY_COMP),
+                ("reflections_composite", shaders::REFLECTIONS_COMPOSITE_COMP),
+            ];
+            if rays {
+                programs.extend([
+                    ("reflections_rt_trace", shaders::REFLECTIONS_RT_TRACE_COMP),
+                    (
+                        "restir_reflections_rt_trace",
+                        shaders::RESTIR_REFLECTIONS_RT_TRACE_COMP,
+                    ),
+                    ("reflections_rt_shade", shaders::REFLECTIONS_RT_SHADE_COMP),
+                ]);
+            }
+            let h = reg.compile_compute_batch(env.workers, &programs)?;
+            let (rt_trace, resampled_rt_trace, rt_shade) = if rays {
+                (h[4], h[5], h[6])
+            } else {
+                (
+                    PipelineHandle::null(),
+                    PipelineHandle::null(),
+                    PipelineHandle::null(),
+                )
+            };
+            Ok(Self {
+                reflections: h[0],
+                resampled_reflections: h[1],
+                reflections_classify: h[2],
+                reflections_composite: h[3],
+                reflections_rt_trace: rt_trace,
+                resampled_reflections_rt_trace: resampled_rt_trace,
+                reflections_rt_shade: rt_shade,
+            })
+        })
+    }
+}
+
+pub(crate) struct TransmissionPipelines {
+    pub transmission: PipelineHandle,
+    pub transmission_classify: PipelineHandle,
     pub transmission_rt: PipelineHandle,
-    // UE6 Niagara Compute & HDR Raster pipelines
+}
+
+impl TransmissionPipelines {
+    pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
+        env.gpu_scene.shared.features.get_or_init(|| {
+            let reg = &env.gpu_scene.shared.pipeline_registry;
+            let rays = env.gpu_scene.supports_ray_queries();
+            let mut programs: Vec<(&'static str, &'static [u8])> = vec![
+                ("transmission", shaders::TRANSMISSION_COMP),
+                ("transmission_classify", shaders::TRANSMISSION_CLASSIFY_COMP),
+            ];
+            if rays {
+                programs.push(("transmission_rt", shaders::TRANSMISSION_RT_COMP));
+            }
+            let h = reg.compile_compute_batch(env.workers, &programs)?;
+            Ok(Self {
+                transmission: h[0],
+                transmission_classify: h[1],
+                transmission_rt: if rays { h[2] } else { PipelineHandle::null() },
+            })
+        })
+    }
+}
+
+pub(crate) struct ParticlesPipelines {
+    pub pcg_points: PipelineHandle,
+    pub particle_splat: PipelineHandle,
+    pub particle_resolve: PipelineHandle,
+}
+
+impl ParticlesPipelines {
+    pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
+        env.gpu_scene.shared.features.get_or_init(|| {
+            let h = env.gpu_scene.shared.pipeline_registry.compile_compute_batch(
+                env.workers,
+                &[
+                    ("pcg_points", shaders::PCG_POINTS_COMP),
+                    ("particle_splat", shaders::PARTICLE_SPLAT_COMP),
+                    ("particle_resolve", shaders::PARTICLE_RESOLVE_COMP),
+                ],
+            )?;
+            Ok(Self {
+                pcg_points: h[0],
+                particle_splat: h[1],
+                particle_resolve: h[2],
+            })
+        })
+    }
+}
+
+pub(crate) struct NiagaraPipelines {
     pub niagara_reset: PipelineHandle,
     pub niagara_spawn: PipelineHandle,
     pub niagara_clear_indirect: PipelineHandle,
@@ -67,63 +180,25 @@ fn hdr_vfx_pipeline_desc<'a>(
     }
 }
 
-impl EffectsPipelines {
+impl NiagaraPipelines {
     pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
         env.gpu_scene.shared.features.get_or_init(|| {
             let reg = &env.gpu_scene.shared.pipeline_registry;
-            let rays = env.gpu_scene.supports_ray_queries();
-            let mut programs: Vec<(&'static str, &'static [u8])> = vec![
-                ("pcg_points", shaders::PCG_POINTS_COMP),
-                ("particle_splat", shaders::PARTICLE_SPLAT_COMP),
-                ("particle_resolve", shaders::PARTICLE_RESOLVE_COMP),
-                ("reflections", shaders::REFLECTIONS_COMP),
-                ("restir_reflections", shaders::RESTIR_REFLECTIONS_COMP),
-                ("reflections_classify", shaders::REFLECTIONS_CLASSIFY_COMP),
-                ("transmission", shaders::TRANSMISSION_COMP),
-                ("transmission_classify", shaders::TRANSMISSION_CLASSIFY_COMP),
-                ("reflections_composite", shaders::REFLECTIONS_COMPOSITE_COMP),
-                ("sky_effects", shaders::SKY_EFFECTS_COMP),
-                ("niagara_reset", shaders::NIAGARA_RESET_COMP),
-                ("niagara_spawn", shaders::NIAGARA_SPAWN_COMP),
-                (
-                    "niagara_clear_indirect",
-                    shaders::NIAGARA_CLEAR_INDIRECT_COMP,
-                ),
-                (
-                    "niagara_finalize_sim_args",
-                    shaders::NIAGARA_FINALIZE_SIM_ARGS_COMP,
-                ),
-                ("niagara_simulate", shaders::NIAGARA_SIMULATE_COMP),
-                ("niagara_alpha_prefix", shaders::NIAGARA_ALPHA_PREFIX_COMP),
-                ("niagara_alpha_scatter", shaders::NIAGARA_ALPHA_SCATTER_COMP),
-            ];
-            if rays {
-                programs.extend([
-                    ("reflections_rt_trace", shaders::REFLECTIONS_RT_TRACE_COMP),
+            let h = reg.compile_compute_batch(
+                env.workers,
+                &[
+                    ("niagara_reset", shaders::NIAGARA_RESET_COMP),
+                    ("niagara_spawn", shaders::NIAGARA_SPAWN_COMP),
+                    ("niagara_clear_indirect", shaders::NIAGARA_CLEAR_INDIRECT_COMP),
                     (
-                        "restir_reflections_rt_trace",
-                        shaders::RESTIR_REFLECTIONS_RT_TRACE_COMP,
+                        "niagara_finalize_sim_args",
+                        shaders::NIAGARA_FINALIZE_SIM_ARGS_COMP,
                     ),
-                    ("reflections_rt_shade", shaders::REFLECTIONS_RT_SHADE_COMP),
-                    ("transmission_rt", shaders::TRANSMISSION_RT_COMP),
-                ]);
-            }
-            let h = reg.compile_compute_batch(env.workers, &programs)?;
-            let (
-                reflections_rt_trace,
-                resampled_reflections_rt_trace,
-                reflections_rt_shade,
-                transmission_rt,
-            ) = if rays {
-                (h[17], h[18], h[19], h[20])
-            } else {
-                (
-                    PipelineHandle::null(),
-                    PipelineHandle::null(),
-                    PipelineHandle::null(),
-                    PipelineHandle::null(),
-                )
-            };
+                    ("niagara_simulate", shaders::NIAGARA_SIMULATE_COMP),
+                    ("niagara_alpha_prefix", shaders::NIAGARA_ALPHA_PREFIX_COMP),
+                    ("niagara_alpha_scatter", shaders::NIAGARA_ALPHA_SCATTER_COMP),
+                ],
+            )?;
 
             let hdr_fmt = [Format::R16G16B16A16Sfloat];
             let alpha_blend = [ColorBlendAttachment::alpha_blend()];
@@ -158,27 +233,13 @@ impl EffectsPipelines {
                 })?;
 
             Ok(Self {
-                pcg_points: h[0],
-                particle_splat: h[1],
-                particle_resolve: h[2],
-                reflections: h[3],
-                resampled_reflections: h[4],
-                reflections_classify: h[5],
-                transmission: h[6],
-                transmission_classify: h[7],
-                reflections_composite: h[8],
-                sky_effects: h[9],
-                niagara_reset: h[10],
-                niagara_spawn: h[11],
-                niagara_clear_indirect: h[12],
-                niagara_finalize_sim_args: h[13],
-                niagara_simulate: h[14],
-                niagara_alpha_prefix: h[15],
-                niagara_alpha_scatter: h[16],
-                reflections_rt_trace,
-                resampled_reflections_rt_trace,
-                reflections_rt_shade,
-                transmission_rt,
+                niagara_reset: h[0],
+                niagara_spawn: h[1],
+                niagara_clear_indirect: h[2],
+                niagara_finalize_sim_args: h[3],
+                niagara_simulate: h[4],
+                niagara_alpha_prefix: h[5],
+                niagara_alpha_scatter: h[6],
                 niagara_sprite_alpha,
                 niagara_sprite_additive,
                 niagara_ribbon_additive,

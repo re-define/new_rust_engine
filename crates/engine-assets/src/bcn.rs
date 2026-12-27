@@ -198,12 +198,18 @@ pub struct CompressedTexture {
 
 #[inline]
 pub(crate) fn srgb_u8_to_linear(v: u8) -> f32 {
-    let s = (v as f32) * (1.0 / 255.0);
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let s = (i as f32) * (1.0 / 255.0);
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    table[v as usize]
 }
 
 #[inline]
@@ -336,53 +342,56 @@ fn load_texture(
         let tile_byte_size = format.svt_tile_bytes();
         let mut tile_data = vec![0u8; total_tiles * tile_byte_size];
 
-        // Parallelize BC7/BC5 tile encoding across available CPU threads!
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(total_tiles.max(1));
-        let chunk_tiles = total_tiles.div_ceil(threads).max(1);
-        std::thread::scope(|s| {
-            let jobs_ref = &tile_jobs;
-            let mips_ref = &rgba_mips;
-            for (chunk_idx, out_chunk) in tile_data
-                .chunks_mut(chunk_tiles * tile_byte_size)
-                .enumerate()
-            {
-                let start_tile = chunk_idx * chunk_tiles;
-                let count = out_chunk.len() / tile_byte_size;
-                s.spawn(move || {
-                    let mut scratch =
-                        vec![0u8; (SVT_TILE_STRIDE as usize) * (SVT_TILE_STRIDE as usize) * 4];
-                    for local_i in 0..count {
-                        let (mip_idx, tx, ty) = jobs_ref[start_tile + local_i];
-                        let (mw, mh, ref mip_buf) = mips_ref[mip_idx];
-                        extract_bordered_mip_tile(mip_buf, mw, mh, tx, ty, &mut scratch);
-                        let dst = &mut out_chunk
-                            [local_i * tile_byte_size..(local_i + 1) * tile_byte_size];
-                        match format {
-                            CompressedFormat::Rgba8Unorm => dst.copy_from_slice(&scratch),
-                            CompressedFormat::Bc7Srgb | CompressedFormat::Bc7Unorm => {
-                                let enc = compress_rgba8_to_bc7(
-                                    &scratch,
-                                    SVT_TILE_STRIDE,
-                                    SVT_TILE_STRIDE,
-                                );
-                                dst.copy_from_slice(&enc);
-                            }
-                            CompressedFormat::Bc5Unorm => {
-                                let enc = compress_rgba8_to_bc5(
-                                    &scratch,
-                                    SVT_TILE_STRIDE,
-                                    SVT_TILE_STRIDE,
-                                );
-                                dst.copy_from_slice(&enc);
-                            }
-                        }
+        // Parallelize BC7/BC5 tile encoding across available CPU threads when invoked directly;
+        // when `audit == true` (offline `engine-baker`), the caller already saturates `WorkerPool`
+        // across textures so run single-threaded per texture to avoid N×N thread oversubscription!
+        let threads = if audit {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(total_tiles.max(1))
+        };
+        let encode_range = |start_tile: usize, out_chunk: &mut [u8]| {
+            let count = out_chunk.len() / tile_byte_size;
+            let mut scratch =
+                vec![0u8; (SVT_TILE_STRIDE as usize) * (SVT_TILE_STRIDE as usize) * 4];
+            for local_i in 0..count {
+                let (mip_idx, tx, ty) = tile_jobs[start_tile + local_i];
+                let (mw, mh, ref mip_buf) = rgba_mips[mip_idx];
+                extract_bordered_mip_tile(mip_buf, mw, mh, tx, ty, &mut scratch);
+                let dst = &mut out_chunk
+                    [local_i * tile_byte_size..(local_i + 1) * tile_byte_size];
+                match format {
+                    CompressedFormat::Rgba8Unorm => dst.copy_from_slice(&scratch),
+                    CompressedFormat::Bc7Srgb | CompressedFormat::Bc7Unorm => {
+                        let enc =
+                            compress_rgba8_to_bc7(&scratch, SVT_TILE_STRIDE, SVT_TILE_STRIDE);
+                        dst.copy_from_slice(&enc);
                     }
-                });
+                    CompressedFormat::Bc5Unorm => {
+                        let enc =
+                            compress_rgba8_to_bc5(&scratch, SVT_TILE_STRIDE, SVT_TILE_STRIDE);
+                        dst.copy_from_slice(&enc);
+                    }
+                }
             }
-        });
+        };
+        if threads <= 1 {
+            encode_range(0, &mut tile_data);
+        } else {
+            let chunk_tiles = total_tiles.div_ceil(threads).max(1);
+            std::thread::scope(|s| {
+                for (chunk_idx, out_chunk) in tile_data
+                    .chunks_mut(chunk_tiles * tile_byte_size)
+                    .enumerate()
+                {
+                    let start_tile = chunk_idx * chunk_tiles;
+                    s.spawn(move || encode_range(start_tile, out_chunk));
+                }
+            });
+        }
 
         CompressedTexture {
             response,

@@ -114,7 +114,7 @@ impl GpuSceneCache {
             mesh_table_bda,
             prev_models_bda: self.slots.frame_bufs[slot].prev_models_buf.device_address,
             svt_page_table_bda: self.world.vt.page_table_bda(),
-            primary_shadow_light_idx: snapshot.scene.primary_shadow_light_idx,
+            primary_shadow_light_idx: key,
             camera_flags,
             geom_root_table_bda: self.slots.frame_bufs[slot].camera_buf.device_address
                 + std::mem::offset_of!(CameraPacket, root_addresses) as u64,

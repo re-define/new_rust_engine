@@ -83,6 +83,7 @@ struct ClasClearPush {
     count: u32,
     _pad0: u32,
 }
+crate::assert_push_abi!(ClasClearPush => crate::shaders::CLAS_CLEAR_PAGES_COMP_PUSH_BYTES);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -95,6 +96,10 @@ struct ClasPreparePush {
     job_count: u32,
     max_scratch_idx_bytes: u32,
 }
+crate::assert_push_abi!(ClasPreparePush =>
+    crate::shaders::CLAS_PREPARE_COMP_PUSH_BYTES,
+    crate::shaders::CLAS_PREPARE_TEMPLATES_COMP_PUSH_BYTES,
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -113,6 +118,7 @@ struct ClasPlanMovePush {
     slab_capacity_blocks: u32,
     align_bytes: u32,
 }
+crate::assert_push_abi!(ClasPlanMovePush => crate::shaders::CLAS_PLAN_MOVE_COMP_PUSH_BYTES);
 
 struct ClasSlab {
     id: u32,
@@ -592,7 +598,6 @@ impl ClasPagePool {
         arena: &mut CompactArena,
         is_template: bool,
         all_jobs: &[ClasClusterJob],
-        job_owners: &[(bool, u32)],
         bank_ids: &[crate::RdgBufferId],
         root_table_bda: u64,
         stream_table_bda: u64,
@@ -679,7 +684,18 @@ impl ClasPagePool {
                 arena.slabs[slab_idx].in_flight_upper_blocks[frame_slot % MAX_FRAMES_IN_FLIGHT]
                     .saturating_add(upper_blocks);
 
-            for &owner in job_owners {
+            // Only bind pages that actually have clusters in this chunk (`offset..offset + chunk_len`)
+            // so multi-chunk builds never falsely inflate `live_refs` on unrelated slabs!
+            let mut last_owner: Option<(bool, u32)> = None;
+            for job in &all_jobs[offset..offset + chunk_len] {
+                let is_root = (job.packed_cluster & engine_assets::PHYS_PAGE_ROOT_BIT) != 0;
+                let phys_slot = (job.packed_cluster & !engine_assets::PHYS_PAGE_ROOT_BIT)
+                    >> engine_assets::CLUSTER_INDEX_BITS;
+                let owner = (is_root, phys_slot);
+                if last_owner == Some(owner) {
+                    continue;
+                }
+                last_owner = Some(owner);
                 let list = arena.slot_slabs.entry(owner).or_default();
                 if !list.contains(&slab_id) {
                     list.push(slab_id);
@@ -1041,9 +1057,7 @@ impl ClasPagePool {
         }
 
         let mut clas_jobs: Vec<ClasClusterJob> = Vec::new();
-        let mut clas_owners: Vec<(bool, u32)> = Vec::new();
         let mut tpl_jobs: Vec<ClasClusterJob> = Vec::new();
-        let mut tpl_owners: Vec<(bool, u32)> = Vec::new();
 
         for (is_root, phys_slot, cluster_base, cluster_count, has_skin) in installs {
             let page_bda = if is_root {
@@ -1068,10 +1082,6 @@ impl ClasPagePool {
                     tpl_jobs.push(job);
                 }
             }
-            clas_owners.push((is_root, phys_slot));
-            if has_skin {
-                tpl_owners.push((is_root, phys_slot));
-            }
         }
 
         if clas_jobs.is_empty() && tpl_jobs.is_empty() {
@@ -1091,7 +1101,6 @@ impl ClasPagePool {
             &mut self.clas_arena,
             false,
             &clas_jobs,
-            &clas_owners,
             &bank_ids,
             root_clas_bda,
             stream_clas_bda,
@@ -1110,7 +1119,6 @@ impl ClasPagePool {
             &mut self.tpl_arena,
             true,
             &tpl_jobs,
-            &tpl_owners,
             &bank_ids,
             root_tpl_bda,
             stream_tpl_bda,

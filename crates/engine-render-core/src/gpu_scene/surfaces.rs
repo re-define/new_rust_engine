@@ -4,13 +4,6 @@ use super::*;
 
 type TextureKey = (AssetId, TextureUsage);
 const EMPTY: [TextureKey; 8] = [(AssetId::INVALID, TextureUsage::Color); 8];
-fn bindings(ids: [AssetId; 8], albedo: TextureUsage) -> [TextureKey; 8] {
-    use TextureUsage::*;
-    let roles = [
-        albedo, NormalMap, LinearData, LutPalette, Color, Color, Color, LinearData,
-    ];
-    std::array::from_fn(|i| (ids[i], roles[i]))
-}
 fn active(keys: [TextureKey; 8]) -> impl Iterator<Item = TextureKey> {
     keys.into_iter().filter(|(id, _)| id.is_valid())
 }
@@ -314,7 +307,9 @@ impl GpuSceneCache {
             .as_ref()
             .and_then(|p| p.base_multiplier(m.parameter));
         let program = self.bind_program(key, m.program.as_ref().filter(|_| scale.is_none()))?;
-        let ids = bindings(m.texture_ids(), m.albedo_usage());
+        let ids: [TextureKey; 8] = m
+            .texture_slots()
+            .map(|(h, usage)| (h.map_or(AssetId::INVALID, |v| v.id), usage));
         let retire = self.retire_value();
         let vt = &mut self.world.vt;
         self.world
@@ -374,6 +369,13 @@ impl GpuSceneCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn bindings(ids: [AssetId; 8], albedo: TextureUsage) -> [TextureKey; 8] {
+        use TextureUsage::*;
+        let roles = [
+            albedo, NormalMap, LinearData, LutPalette, Color, Color, Color, LinearData,
+        ];
+        std::array::from_fn(|i| (ids[i], roles[i]))
+    }
     #[test]
     fn shared_bindings_release_by_usage_and_pin_assembly_slots() {
         let mut pool = SurfacePool::default();

@@ -8,11 +8,11 @@ use gpui::{IntoElement, div, prelude::*, px, rgb};
 impl StudioView {
     pub(super) fn render_timeline_panel(&self) -> impl IntoElement {
         let telemetry = self.bridge.telemetry_rx.current();
+        let default_history = FrameTimelineHistory::default();
         let history = telemetry
             .sections
             .get::<FrameTimelineHistory>()
-            .cloned()
-            .unwrap_or_default();
+            .unwrap_or(&default_history);
 
         let max_ms = history
             .samples
@@ -31,12 +31,8 @@ impl StudioView {
             .bg(rgb(0x0c1119));
 
         // Display the most recent 60 bars cleanly inside the 344px sidebar width.
-        let visible = if history.samples.len() > 60 {
-            &history.samples[history.samples.len() - 60..]
-        } else {
-            &history.samples[..]
-        };
-        for sample in visible {
+        let skip = history.samples.len().saturating_sub(60);
+        for sample in history.samples.iter().skip(skip) {
             let h_frac = (sample.frame_ms / max_ms).clamp(0.04, 1.0);
             let bar_h = (h_frac * 82.0).max(2.0);
             let color = if sample.hitch {
@@ -55,16 +51,16 @@ impl StudioView {
             );
         }
 
-        let phys_mib = mib(history.rdg_transient_physical_bytes);
-        let saved_mib = mib(history.rdg_transient_saved_bytes);
-        let buf_saved_mib = mib(history.rdg_buffer_transient_saved_bytes);
+        let phys_mib = mib(history.rdg.transient_physical_bytes);
+        let saved_mib = mib(history.rdg.transient_saved_bytes);
+        let buf_saved_mib = mib(history.rdg.buffer_transient_saved_bytes);
         let saved_pct = history.transient_saved_percent();
         let phys_frac = (100.0 - saved_pct).clamp(5.0, 100.0);
         let saved_frac = saved_pct.clamp(0.0, 95.0);
 
         let folded = history.barriers_folded();
-        let fold_pct = if history.rdg_barriers_input > 0 {
-            folded as f32 / history.rdg_barriers_input as f32 * 100.0
+        let fold_pct = if history.rdg.barriers_input > 0 {
+            folded as f32 / history.rdg.barriers_input as f32 * 100.0
         } else {
             0.0
         };
@@ -73,7 +69,8 @@ impl StudioView {
         // Images use system-graph positions while buffers use group*256 logical ordinals;
         // normalize each class independently so both fill the timeline track cleanly.
         let max_img_pass = history
-            .rdg_gantt
+            .rdg
+            .gantt
             .iter()
             .filter(|g| !g.is_buffer && g.last_use < u32::MAX)
             .map(|g| g.last_use)
@@ -81,14 +78,15 @@ impl StudioView {
             .unwrap_or(1)
             .max(1) as f32;
         let max_buf_pass = history
-            .rdg_gantt
+            .rdg
+            .gantt
             .iter()
             .filter(|g| g.is_buffer && g.last_use < u32::MAX)
             .map(|g| g.last_use)
             .max()
             .unwrap_or(1)
             .max(1) as f32;
-        let mut gantt_rows = history.rdg_gantt.clone();
+        let mut gantt_rows: Vec<&_> = history.rdg.gantt.iter().collect();
         gantt_rows.sort_by(|a, b| {
             let a_sz = a.byte_end.saturating_sub(a.byte_start);
             let b_sz = b.byte_end.saturating_sub(b.byte_start);
@@ -239,9 +237,9 @@ impl StudioView {
                     ))
                     .child(format!(
                         "Placed Cache: {} hits / {} misses · Gantt {} items",
-                        history.rdg_placed_cache_hits,
-                        history.rdg_placed_cache_misses,
-                        history.rdg_gantt.len()
+                        history.rdg.placed_cache_hits,
+                        history.rdg.placed_cache_misses,
+                        history.rdg.gantt.len()
                     ))
                     .child(
                         div()
@@ -271,25 +269,25 @@ impl StudioView {
                     .bg(rgb(0x0f151f))
                     .child(format!(
                         "Barriers: {} -> {} ({} folded / {:.0}%)",
-                        history.rdg_barriers_input,
-                        history.rdg_barriers_submitted,
+                        history.rdg.barriers_input,
+                        history.rdg.barriers_submitted,
                         folded,
                         fold_pct
                     ))
                     .child(format!(
                         "Passes {} · MergedRP {} (Hoisted {}) · BindSaved {}",
-                        history.rdg_executed_passes,
-                        history.rdg_merged_render_passes,
-                        history.rdg_merged_render_passes_hoisted,
-                        history.rdg_bind_calls_saved
+                        history.rdg.executed_passes,
+                        history.rdg.merged_render_passes,
+                        history.rdg.merged_render_passes_hoisted,
+                        history.rdg.bind_calls_saved
                     ))
                     .child(format!(
                         "Async {} + Xfer {} ({} waves) · ParRec {} ({} sec)",
-                        history.rdg_async_compute_passes,
-                        history.rdg_transfer_passes,
-                        history.rdg_cross_queue_forks,
-                        history.rdg_parallel_recorded_passes,
-                        history.rdg_parallel_secondary_cmds
+                        history.rdg.async_compute_passes,
+                        history.rdg.transfer_passes,
+                        history.rdg.cross_queue_forks,
+                        history.rdg.parallel_recorded_passes,
+                        history.rdg.parallel_secondary_cmds
                     )),
             )
     }

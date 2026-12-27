@@ -32,8 +32,9 @@ crates/engine-sim/
     ├── agent.rs               # NpcAgent, AgentBehavior, AgentController, MoverUafCheckpoint, FrameTimings 等代理核心类型
     ├── camera.rs              # 自由飞行 / 预设漫游轨迹相机控制器 (CameraController)
     ├── controls.rs            # 无锁输入事件消费与场景控制状态 (PlayerInput, SceneControls)
-    ├── extract.rs             # ExtractionCache, RenderWorld, SnapshotInput 纯 CPU World -> RenderSnapshot 列式投影器与 FastGeoDelta 增量编译
+    ├── extract.rs             # ExtractionCache, RenderWorld, SnapshotInput 纯 CPU World -> RenderSnapshot 列式投影器
     │   ├── bindings.rs        # 代际 ECS 组件增量绑定表 (RenderWorld::prepare)
+    │   ├── fast_geo.rs        # MessageCursor<FastGeoDelta> 增量零实体 FastGeoPage 编译与代理槽/页 ID 分配器
     │   ├── geometry.rs        # 资产局部包围球引用计数池 (BoundsPool)
     │   └── lights.rs          # 光源视锥/重要度预算裁剪、历史提案与 DynamicLightPacket 注入
     ├── extractor.rs           # WorldExtractor trait、ExtractContext 与默认 EnvironmentConfig / Vfx / Rvt 提取器

@@ -11,7 +11,7 @@ mod rng;
 
 pub use biome::{
     BiomeEvaluationOptions, BiomeLayerRule, Grid, PcgChunk, PcgPlacement, PointPattern, Scatter,
-    evaluate_pcg_chunk, evaluate_pcg_chunk_ex,
+    TerrainSurface, evaluate_pcg_chunk, evaluate_pcg_chunk_ex,
 };
 pub use higen::{
     HiGenBatch, HiGenCellKey, HiGenConfig, HiGenDelta, HiGenScheduler, HiGenStats, HiGenTier,

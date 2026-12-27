@@ -19,7 +19,10 @@ struct ExposurePush {
     height: u32,
     delta_time: f32,
 }
-const _: () = assert!(std::mem::size_of::<ExposurePush>() == 32);
+engine_render_core::assert_push_abi!(ExposurePush =>
+    pipelines::shaders::AUTO_EXPOSURE_HIST_COMP_PUSH_BYTES,
+    pipelines::shaders::AUTO_EXPOSURE_ADAPT_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -32,7 +35,11 @@ struct BloomPush {
     knee: f32,
     blend_weight: f32,
 }
-const _: () = assert!(std::mem::size_of::<BloomPush>() == 28);
+engine_render_core::assert_push_abi!(BloomPush =>
+    pipelines::shaders::BLOOM_PREFILTER_COMP_PUSH_BYTES,
+    pipelines::shaders::BLOOM_DOWN_COMP_PUSH_BYTES,
+    pipelines::shaders::BLOOM_UP_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -50,10 +57,11 @@ struct PostPush {
     width: u32,
     height: u32,
     enable_taa: u32,
-    _pad0: u32,
-    _pad1: u32,
 }
-const _: () = assert!(std::mem::size_of::<PostPush>() == 72);
+engine_render_core::assert_push_abi!(PostPush =>
+    pipelines::shaders::POST_TAA_ACES_COMP_PUSH_BYTES,
+    pipelines::shaders::POST_TONEMAP_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -67,7 +75,9 @@ struct DebugViewPush {
     height: u32,
     mode: u32,
 }
-const _: () = assert!(std::mem::size_of::<DebugViewPush>() == 40);
+engine_render_core::assert_push_abi!(DebugViewPush =>
+    pipelines::shaders::DEBUG_VIEW_COMP_PUSH_BYTES,
+);
 
 use engine_render_core::{
     GraphProduct, RenderSystemGraph, SystemSpec as S, blackboard::MAX_BLOOM_MIPS, prod,
@@ -252,8 +262,6 @@ impl RenderSystem for PostStage {
                     width: w,
                     height: h,
                     enable_taa: if env.config.enable_taa { 1 } else { 0 },
-                    _pad0: 0,
-                    _pad1: 0,
                 };
                 if reconstruct::external_or_scaled(env) {
                     taa_pc.enable_taa = 2;
@@ -435,8 +443,6 @@ impl RenderSystem for PostStage {
                     } else {
                         env.config.enable_taa.into()
                     },
-                    _pad0: 0,
-                    _pad1: 0,
                 };
                 rdg.add_system(
                     "CasBloomAcesTonemapPass",

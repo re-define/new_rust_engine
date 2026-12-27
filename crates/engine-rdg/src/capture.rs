@@ -69,7 +69,6 @@ impl GpuSystem {
             GpuCommand::External(_) => "External",
             GpuCommand::Acceleration(_) => "Acceleration",
             GpuCommand::GraphicsSecondary { .. } => "Draw",
-            GpuCommand::Deferred(_) => "Deferred",
             GpuCommand::Dispatch {
                 size, reads_tlas, ..
             } => match (size, reads_tlas) {

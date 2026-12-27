@@ -41,7 +41,10 @@ struct FilterPush {
     stride: u32,
     brdf: u32,
 }
-const _: () = assert!(size_of::<FilterPush>() == 72);
+engine_render_core::assert_push_abi!(FilterPush =>
+    crate::pipelines::shaders::TEMPORAL_DIRECT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::SPATIAL_DIRECT_COMP_PUSH_BYTES,
+);
 
 pub(crate) enum DirectFilter {
     Temporal,
@@ -99,7 +102,7 @@ impl RenderSystem for DirectFilter {
             (rdg.track_buffer(scene.world.material_table_buf.handle), Read),
         ];
         pc.exposure = env.read_exposure(rdg, &mut buffers)?;
-        let pipes = crate::pipelines::LightingPipelines::get(env)?;
+        let pipes = crate::pipelines::DirectPipelines::get(env)?;
         let (pass, pipeline) = match self {
             Self::Temporal => {
                 images.push(Image::all(bb.motion_vectors, Access::ShaderSampledRead));

@@ -1,6 +1,6 @@
 //! Reusable AAA combat skill VFX presets authored cleanly on `VfxSystemAsset` / `VfxEmitterAsset`.
 
-use crate::asset::*;
+use engine_vfx::asset::*;
 use glam::Vec3;
 
 /// Skill 1: Blazing Horizon Slash — fiery shockwave burst, ground-bouncing embers,

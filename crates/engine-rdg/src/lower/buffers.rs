@@ -71,7 +71,7 @@ pub(super) fn lower_buffer_accesses(
     for &br in accesses {
         let bid = br.id;
         let usage = br.usage;
-        let (dst_stage, dst_access) = usage.vk_state_for_queue(queue);
+        let (dst_stage, dst_access) = usage.rhi_state_for_queue(queue);
         let btrack = &mut buffers[bid.0 as usize];
         let mut clobber_this_buffer = false;
         let mut pending_clobber_alias_mem: Option<MemoryBarrierDesc> = None;

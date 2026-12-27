@@ -41,7 +41,15 @@ struct SkyLutPush {
     width: u32,
     height: u32,
 }
-const _: () = assert!(std::mem::size_of::<SkyLutPush>() == 48);
+engine_render_core::assert_push_abi!(SkyLutPush =>
+    pipelines::shaders::SKY_TRANSMITTANCE_COMP_PUSH_BYTES,
+    pipelines::shaders::SKY_MULTISCATTER_COMP_PUSH_BYTES,
+    pipelines::shaders::CLOUD_FIELD_COMP_PUSH_BYTES,
+    pipelines::shaders::SKY_VIEW_COMP_PUSH_BYTES,
+    pipelines::shaders::SKY_AERIAL_COMP_PUSH_BYTES,
+    pipelines::shaders::SKY_IBL_SH_COMP_PUSH_BYTES,
+    pipelines::shaders::SKY_IBL_PREFILTER_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -57,7 +65,10 @@ struct GtaoPush {
     full_h: u32,
     _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<GtaoPush>() == 48);
+engine_render_core::assert_push_abi!(GtaoPush =>
+    pipelines::shaders::GTAO_COMP_PUSH_BYTES,
+    pipelines::shaders::GTAO_BLUR_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy)]
 pub(crate) enum SkyLut {
@@ -193,7 +204,7 @@ impl RenderSystem for SkyLut {
             }
             _ => {}
         }
-        let p = pipelines::LightingPipelines::get(env)?;
+        let p = pipelines::SkyGtaoPipelines::get(env)?;
         let fb = env.frame_buffers();
         let (name, pipeline, output) = match self {
             Clouds => ("CloudField", p.cloud_field, Some(sky.cloud_field)),
@@ -303,7 +314,7 @@ impl RenderSystem for Gtao {
             bb.gbuf_normal,
             RdgUsage::ShaderSampledRead,
         )];
-        let p = pipelines::LightingPipelines::get(env)?;
+        let p = pipelines::SkyGtaoPipelines::get(env)?;
         let gtao = *bb.require_slot::<engine_render_core::GtaoSlot>()?;
         let (name, pipeline, in_gtao_slot, out) = match self {
             Self::Sample => ("HalfResHzbGtaoPass", p.gtao, 0, gtao.raw),

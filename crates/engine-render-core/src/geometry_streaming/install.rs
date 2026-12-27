@@ -80,7 +80,7 @@ impl GeometryStreamingSystem {
             resident.child_resident_count -= 1;
         }
         self.revisions[aid] = self.revisions[aid].wrapping_add(1);
-        self.pending_clas_events.push(PageClasEvent::Evicted {
+        self.push_clas_event(PageClasEvent::Evicted {
             is_root: false,
             phys_slot: slot,
         });
@@ -116,12 +116,13 @@ impl GeometryStreamingSystem {
                 );
                 asset.root_pages_uploaded = asset.root_pages_uploaded.saturating_add(1);
                 self.revisions[aid] = self.revisions[aid].wrapping_add(1);
-                self.pending_clas_events.push(PageClasEvent::Installed {
+                let has_skin = asset.has_skin_stream;
+                self.push_clas_event(PageClasEvent::Installed {
                     is_root: true,
                     phys_slot: root.phys_slot,
                     cluster_base: root.cluster_base,
                     cluster_count: root.cluster_count,
-                    has_skin: asset.has_skin_stream,
+                    has_skin,
                 });
             }
             self.stats.pages_uploaded_this_frame += 1;
@@ -250,7 +251,7 @@ impl GeometryStreamingSystem {
             self.lru.touch(slot, lod_level.into(), None, timeline);
             self.revisions[aid] = self.revisions[aid].wrapping_add(1);
             let has_skin = asset.has_skin_stream;
-            self.pending_clas_events.push(PageClasEvent::Installed {
+            self.push_clas_event(PageClasEvent::Installed {
                 is_root: false,
                 phys_slot: slot,
                 cluster_base: 0,

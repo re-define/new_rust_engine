@@ -517,9 +517,18 @@ fn ptlas_partitioned_build_update_and_ray_query_hit() -> Result<()> {
         arg_start_address: init_buf.device_address,
         arg_stride_bytes: size_of::<PtlasWriteInstance>() as u64,
     }];
+    let deletions = crate::DeferredDeletionQueue::default();
     let mut ptlas = None;
-    let (build_cmd, incremental) =
-        PtlasTopLevel::prepare_host_commands(&device, &mut ptlas, cfg, &init_cmds, &mut temp, true)?;
+    let (build_cmd, incremental) = PtlasTopLevel::prepare_host_commands(
+        &device,
+        &mut ptlas,
+        cfg,
+        &init_cmds,
+        &mut temp,
+        true,
+        &deletions,
+        0,
+    )?;
     assert!(!incremental);
     device.immediate_submit_raw(|cmd| build_cmd.record(&device, cmd))?;
 
@@ -557,6 +566,8 @@ fn ptlas_partitioned_build_update_and_ray_query_hit() -> Result<()> {
         &upd_cmds,
         &mut temp,
         false,
+        &deletions,
+        0,
     )?;
     assert!(incremental);
     device.immediate_submit_raw(|cmd| upd_cmd.record(&device, cmd))?;
@@ -600,6 +611,8 @@ fn ptlas_partitioned_build_update_and_ray_query_hit() -> Result<()> {
         pp_cnt_buf.device_address,
         Some((ptlas_addr, cfg)),
         false,
+        &deletions,
+        0,
     )?;
     assert!(pp_inc);
     device.immediate_submit_raw(|cmd| pp_cmd.record(&device, cmd))?;
@@ -624,6 +637,8 @@ fn ptlas_partitioned_build_update_and_ray_query_hit() -> Result<()> {
             max_instance_in_global_partition: 65_536,
             fast_build: false,
         },
+        &deletions,
+        0,
     )?;
     let p = prod.as_ref().unwrap();
     println!(

@@ -261,6 +261,8 @@ pub struct GpuWorldScene {
     sync_entities: Vec<engine_core::EntityId>,
     sync_rows: Vec<(bool, GpuDrawInstance)>,
     sync_motion: Vec<GpuPrevModel>,
+    /// Dirty hint guarding O(1) steady-state skip in `release_cold_mesh_cpu_geometry`.
+    pending_cold_mesh_release: std::sync::atomic::AtomicBool,
 }
 
 /// Per-in-flight-frame-slot (`MAX_FRAMES_IN_FLIGHT = 2`) staging/uniform rings and `N - 2`
@@ -514,6 +516,7 @@ impl GpuSceneCache {
                 sync_entities: Vec::new(),
                 sync_rows: Vec::new(),
                 sync_motion: Vec::new(),
+                pending_cold_mesh_release: std::sync::atomic::AtomicBool::new(false),
             },
             slots: InFlightSlotPool {
                 frame_bufs,
@@ -809,6 +812,11 @@ impl GpuSceneCache {
                     },
                 );
                 self.world.mesh_edits = self.world.mesh_edits.wrapping_add(1);
+                if mesh.cpu_retention() == engine_assets::MeshCpuRetention::ReleaseAfterGpuUpload {
+                    self.world
+                        .pending_cold_mesh_release
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 return Ok(Some(self.world.meshes[&key].draw_info()));
             }
         }
@@ -951,6 +959,11 @@ impl GpuSceneCache {
             },
         );
         self.world.mesh_edits = self.world.mesh_edits.wrapping_add(1);
+        if mesh.cpu_retention() == engine_assets::MeshCpuRetention::ReleaseAfterGpuUpload {
+            self.world
+                .pending_cold_mesh_release
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(Some(self.world.meshes[&key].draw_info()))
     }
 
@@ -996,7 +1009,7 @@ impl GpuSceneCache {
             transient_plan,
         )?;
         let old_targets = std::mem::replace(&mut self.viewport.targets, new_targets);
-        self.shared.deletions.push(retire_timeline, old_targets);
+        old_targets.retire(&self.shared.bindless, &self.shared.deletions, retire_timeline);
         self.viewport.view_history = crate::history::ViewHistory::default();
         self.viewport.key_history = light_history::KeyHistory::default();
         self.viewport.reset_reconstruction = true;
@@ -1050,7 +1063,15 @@ impl GpuSceneCache {
         assets: &AssetRegistry,
         ray_tracing_active: bool,
     ) -> usize {
+        if !self
+            .world
+            .pending_cold_mesh_release
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return 0;
+        }
         let mut freed = 0usize;
+        let mut still_pending = false;
         for &(id, _, _) in self.world.meshes.keys() {
             let Some(mesh) = assets.get(AssetHandle::<MeshAsset>::new(id)) else {
                 continue;
@@ -1064,9 +1085,15 @@ impl GpuSceneCache {
                 && !self.world.asset_dag_id.contains_key(&id)
                 && !self.world.rays.has_static_blas(id)
             {
+                still_pending = true;
                 continue;
             }
             freed += assets.release_mesh_cpu_geometry(id);
+        }
+        if !still_pending {
+            self.world
+                .pending_cold_mesh_release
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         freed
     }

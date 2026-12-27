@@ -32,7 +32,6 @@ impl GpuSystemGraph {
     ) -> (RhiFramePacket, RdgCompileReport) {
         let GpuPlan {
             total,
-            deferred_skipped,
             systems: surviving,
             batches: batch_plans,
             async_count,
@@ -165,7 +164,6 @@ impl GpuSystemGraph {
             total_declared_passes: total,
             executed_passes: executed,
             culled_dead_passes: total - executed,
-            deferred_passes_skipped: deferred_skipped,
             generated_barriers,
             generated_image_barriers: metrics.generated_image_barriers,
             generated_buffer_barriers: metrics.generated_buffer_barriers,

@@ -117,7 +117,18 @@ impl PipelinePool {
         cache_path: PathBuf,
     ) -> Self {
         let initial_bytes = std::fs::read(&cache_path).unwrap_or_default();
-        let info = vk::PipelineCacheCreateInfo::default().initial_data(&initial_bytes);
+        Self::with_initial_cache(device, layout, Some(cache_path), &initial_bytes)
+    }
+
+    /// Create a pipeline pool seeded from already-loaded `VkPipelineCache` bytes (avoids
+    /// N redundant disk reads when compiling parallel compute batches across worker threads).
+    pub fn with_initial_cache(
+        device: Arc<VulkanDevice>,
+        layout: PipelineLayoutHandle,
+        cache_path: Option<PathBuf>,
+        initial_bytes: &[u8],
+    ) -> Self {
+        let info = vk::PipelineCacheCreateInfo::default().initial_data(initial_bytes);
         let cache = unsafe { device.device.create_pipeline_cache(&info, None) }
             .or_else(|_| unsafe {
                 device
@@ -129,9 +140,29 @@ impl PipelinePool {
             device,
             layout: vk_pipeline_layout(layout),
             cache,
-            cache_path: Some(cache_path),
+            cache_path,
             handles: Vec::new(),
         }
+    }
+
+    /// Merge sibling worker `VkPipelineCache` handles into this pool before saving to disk.
+    pub fn merge_caches(&mut self, others: &[&PipelinePool]) -> Result<()> {
+        if self.cache == vk::PipelineCache::null() || others.is_empty() {
+            return Ok(());
+        }
+        let srcs: Vec<vk::PipelineCache> = others
+            .iter()
+            .map(|p| p.cache)
+            .filter(|&c| c != vk::PipelineCache::null())
+            .collect();
+        if !srcs.is_empty() {
+            unsafe {
+                self.device
+                    .device
+                    .merge_pipeline_caches(self.cache, &srcs)?;
+            }
+        }
+        Ok(())
     }
 
     /// Flush the current `VkPipelineCache` bytes atomically to disk if a cache path is configured.

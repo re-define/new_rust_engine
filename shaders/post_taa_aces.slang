@@ -18,8 +18,6 @@ struct PostPush {
     uint width;
     uint height;
     uint enable_taa;
-    uint _pad0;
-    uint _pad1;
 };
 
 [[vk::push_constant]] ConstantBuffer<PostPush> pc;

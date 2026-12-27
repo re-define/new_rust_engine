@@ -59,11 +59,11 @@ impl MemoryUsage {
     }
 
     fn remove(&mut self, size: u64, local: bool) {
-        self.bytes -= size;
+        self.bytes = self.bytes.saturating_sub(size);
         if local {
-            self.device_local_bytes -= size;
+            self.device_local_bytes = self.device_local_bytes.saturating_sub(size);
         }
-        self.allocations -= 1;
+        self.allocations = self.allocations.saturating_sub(1);
     }
 }
 

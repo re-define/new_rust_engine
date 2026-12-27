@@ -607,12 +607,14 @@ const SHARED_STRUCTS: &[StructSpec] = &[
     },
 ];
 
-/// Generate `engine_structs.slang` and `engine_struct_checks.rs` into `out_dir`.
-pub fn write_engine_structs(out_dir: &Path) {
+/// Generate `engine_structs.slang` and optionally `engine_struct_checks.rs` into `out_dir`.
+pub fn write_engine_structs(out_dir: &Path, emit_rust_checks: bool) {
     let (slang, checks) = render_shared_structs();
     fs::write(out_dir.join("engine_structs.slang"), slang).expect("write engine_structs.slang");
-    fs::write(out_dir.join("engine_struct_checks.rs"), checks)
-        .expect("write engine_struct_checks.rs");
+    if emit_rust_checks {
+        fs::write(out_dir.join("engine_struct_checks.rs"), checks)
+            .expect("write engine_struct_checks.rs");
+    }
 }
 
 fn render_shared_structs() -> (String, String) {

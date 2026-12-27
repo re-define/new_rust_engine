@@ -10,7 +10,7 @@
 
 `engine-rdg` 是纯粹的底层 GPU Pass 图编译器与瞬态内存数学规划器：
 
-- **与 `engine-render-core` 的精确边界**：`engine-rdg` 不感知相机、网格、材质或 Vulkan 分配器；它仅接收不透明 `engine-rhi` 句柄、图像二维子资源范围 `(mip, layer, aspect, full_overwrite)`、Buffer 字节子区间 `(offset, size, full_overwrite)`、满足交换律的原子重叠语义（`ComputeAtomicOverlap` / `GraphicsAtomicOverlap` / `ComputeStorageOverlap`）与延迟录制闭包 `GpuCommand::Deferred`，经四阶段确定性编译产出纯数据 `RhiFramePacket`、`RdgCompileReport` 与瞬态 1D 装箱偏移表。
+- **与 `engine-render-core` 的精确边界**：`engine-rdg` 不感知相机、网格、材质或 Vulkan 分配器；它仅接收不透明 `engine-rhi` 句柄、图像二维子资源范围 `(mip, layer, aspect, full_overwrite)`、Buffer 字节子区间 `(offset, size, full_overwrite)`、满足交换律的原子/存储重叠语义（`ComputeAtomicOverlap` / `GraphicsAtomicOverlap` / `ComputeStorageOverlap`，其中图像/缓冲历史精确追踪 `ImageSlotHistory` 重叠写者集合防覆盖竞态），经四阶段确定性编译产出纯数据 `RhiFramePacket`、`RdgCompileReport` 与瞬态 1D 装箱偏移表。
 - **线性竞技场与跨帧零分配复用**：`GpuSystemGraph` 将所有 Pass 的图像/缓冲访问列表与图像子资源追踪表展平存储于图级线性竞技场 `pass_images: Vec<RdgImageAccess>`、`pass_buffers: Vec<RdgBufferRange>` 与 `image_subresources: Vec<SubresourceTrack>`（每个 `GpuSystem` 与 `ImageStateTrack` 仅保存 `Range<u32>` 切片，彻底消除单帧 400+ 次逐 Pass/逐图像堆分配），并通过 `reset()` + `compile_in_place()` 跨帧保留全部后端容量。
 
 ---
@@ -19,8 +19,10 @@
 
 ```text
 crates/engine-rdg/src/
-├── lib.rs          # GpuSystemGraph (线性竞技场 pass_images/pass_buffers/image_subresources + reset/compile_in_place), RdgImageAccess, RdgBufferRange, RdgBufferUsage, GpuCommand 与组锚定逻辑时钟
-├── plan.rs         # 二维子资源槽 Slots、字节区间历史 RangedBufferHistory、覆盖感知死 Pass 剔除与生命周期采样
+├── lib.rs          # GpuSystemGraph (线性竞技场 pass_images/pass_buffers/image_subresources + reset/compile_in_place) 与公开构建门面
+├── types.rs        # RdgImageAccess, RdgBufferRange, RdgBufferUsage, RdgCompileReport, TransientImageSpec 等声明式图类型
+├── command.rs      # GpuCommand 与 Pass 录制/转换原语
+├── plan.rs         # 二维子资源槽 ImageSlotHistory (重叠写者追踪)、字节区间历史 RangedBufferHistory、覆盖感知死 Pass 剔除与生命周期采样
 ├── batches.rs      # 双趟窗口收紧 + EDF 单调多波次 3 队列 (Graphics/AsyncCompute/Transfer) Fork/Join 调度器
 ├── validation.rs   # 3D 向量时钟等待链因果证明器 verify_waits 与 ResourceAuditFrame 导出
 ├── transient.rs    # TransientLifetimePlan, pack_transient_intervals 1D 区间装箱与泛型 PlacedResourceCache<K, V>
@@ -28,7 +30,7 @@ crates/engine-rdg/src/
 └── lower.rs        # 屏障与指令下降主入口
     ├── images.rs   # 子资源级布局转换、物理别名交接屏障与调试 Quiet-NaN Clobber 注入
     ├── buffers.rs  # 字节子区间级读写屏障、原子重叠免除 WAW 与 Buffer 别名交接
-    └── finalize.rs # 32 槽 Split-Barrier 自动提升、Deferred 惰性求值、MergeRenderPasses 序言上提/尾声下沉
+    └── finalize.rs # 32 槽 Split-Barrier 自动提升、跨队列尾声局部缓冲刷新、MergeRenderPasses 序言上提/尾声下沉
 ```
 
 ---
@@ -39,7 +41,7 @@ crates/engine-rdg/src/
 
 - 图像按展开槽位 $s = \text{layer} \cdot N_{\text{mips}} + \text{mip}$ 独立追踪写者历史；Buffer 通过 `RangedBufferHistory` 维护整缓冲快路径与任意半开字节区间 $[o, o + \text{size})$ 写历史。
 - 从带副作用（`has_side_effects`）或写入外部导出资源（如 Swapchain、跨帧历史缓冲）的根 Pass 出发执行反向 BFS：当活跃消费者读取槽 $s$ 时沿写链反向激活生产者，**一旦遇到 `full_overwrite == true` 的覆盖写者，立即截断更早的被覆盖写者**。
-- 所有未标记为 `live` 的死 Pass 被彻底剥离，其 `GpuCommand::Deferred(closure)` **永不求值**，被关闭的渲染特性零 CPU 二级命令录制开销。
+- 所有未标记为 `live` 的死 Pass 被彻底剥离，不会进入命令缓冲与物理屏障下降阶段，同时 `ImageSlotHistory` 追踪同槽位并发重叠写者并正确激活全部关联生产者；跨队列尾声自动按字节子区间刷新局部写入缓冲，杜绝异步队列局部写入遗漏同步。
 
 ### 3.2 阶段 2：双趟单调多波次 3 队列 Fork/Join 调度与 3D 向量时钟证明（`batches.rs`, `validation.rs`）
 

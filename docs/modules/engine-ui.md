@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 4 — 运行时组装、编辑器与工具链层（Zero-Renderer-Coupled GPUI Editor Shell & Native Viewport Compositor）
 - **Crate 路径**：`crates/engine-ui`
-- **工作区依赖**：**仅 `engine-telemetry`**（外部依赖 `gpui =0.2.2`、`raw-window-handle`、Windows `windows-sys`）；由 CI `module_boundaries.rs` 强制保证**零 `engine-runtime`、零 `engine-world`、零 `engine-render-core`、零 `ash` 生产依赖**。
+- **工作区依赖**：生产依赖**仅 `engine-telemetry`**（外部依赖 `gpui =0.2.2`、`raw-window-handle`、Windows `windows-sys`；`[dev-dependencies]` 仅依赖纯 CPU `engine-sim`），由 CI `module_boundaries.rs` 强制保证**零 `engine-runtime`、零 `engine-world`、零 `engine-render-core`、零 `ash` 生产依赖**。`StudioRoot` 仅在遥测快照实际变更时触发 `cx.notify()`，`FrameTimelineHistory` 采样滑窗改用 `VecDeque` + 栈上 p99 排序零热路径堆分配。
 
 ---
 

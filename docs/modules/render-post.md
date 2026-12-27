@@ -29,7 +29,7 @@ crates/render-post/
     └── pipelines.rs  # PostPipelines 9 条计算管线懒加载编译
 ```
 
-- **Push Constants**：`BloomPush` (28 B)、`ExposurePush` (32 B)、`DebugViewPush` (40 B)、`PostPush` (72 B)、`GuidePush` (80 B)。
+- **Push Constants（全部经 `assert_push_abi!` 与 SPIR-V 反射静态锁定）**：`BloomPush` (28 B)、`ExposurePush` (32 B)、`DebugViewPush` (40 B)、`PostPush` (64 B)、`GuidePush` (80 B)。
 
 ---
 

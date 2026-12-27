@@ -107,7 +107,8 @@ impl RayTopLevel {
                     .acceleration_structure(handle),
             )
         };
-        d.validation.acceleration(handle, storage_buf.handle);
+        d.validation
+            .acceleration(handle, storage_buf.handle, "TLAS");
         *slot = Some(Self {
             input,
             scratch,

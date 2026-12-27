@@ -164,7 +164,7 @@ pub(super) fn record_pass(
                         bindless,
                         cmd,
                         dispatch.fallback_pipeline,
-                        &dispatch.fallback_push,
+                        dispatch.fallback_push.as_slice(),
                         state,
                     );
                     let [x, y, z] = dispatch.groups;

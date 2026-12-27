@@ -164,7 +164,6 @@ pub(super) fn record(
             cluster_args_bda: fb.cluster_args_buf.device_address,
             count_word_idx: tri + 3,
             capacity: GpuSceneCache::MAX_SHADOW_CLUSTERS as u32,
-            _pad: [0; 2],
         };
         rec.bind_graphics_pipeline(if virtual_pages {
             pipelines.vsm_tri

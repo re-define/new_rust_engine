@@ -247,6 +247,71 @@ pub struct FrameRenderTargets {
 }
 
 impl FrameRenderTargets {
+    /// Safely retire all persistent, transient, and reconstruction bindless descriptor slots
+    /// and GPU allocations onto `deletions` at `retire_timeline` (zero slot leak on resize!).
+    pub fn retire(
+        self,
+        bindless: &BindlessHeap,
+        deletions: &DeferredDeletionQueue,
+        retire_timeline: u64,
+    ) {
+        let Self {
+            compute_buffers,
+            compute_buffer_types: _,
+            transient_buffers,
+            width: _,
+            height: _,
+            display_width: _,
+            display_height: _,
+            guides,
+            gbuf_normal,
+            depth,
+            motion,
+            taa_history,
+            transient,
+            readback_rgba8,
+            readback_visibility,
+            vis64_buf,
+            surface_buf,
+            shading_mask_buf,
+            mat_pixel_list_buf,
+            hiz_pyramid_buf,
+            hiz_layout: _,
+            slots,
+        } = self;
+        bindless.retire_sampled_image(slots.gbuf_normal_s, retire_timeline);
+        bindless.retire_storage_image(slots.gbuf_normal_u, retire_timeline);
+        bindless.retire_sampled_image(slots.motion_s, retire_timeline);
+        bindless.retire_storage_image(slots.motion_u, retire_timeline);
+        for i in 0..2 {
+            bindless.retire_sampled_image(slots.taa_s[i], retire_timeline);
+            bindless.retire_storage_image(slots.taa_u[i], retire_timeline);
+        }
+        if let Some(g) = &guides {
+            g.retire_slots(bindless, retire_timeline);
+        }
+        transient.retire(bindless, deletions, retire_timeline);
+        deletions.push(
+            retire_timeline,
+            (
+                compute_buffers,
+                transient_buffers,
+                guides,
+                gbuf_normal,
+                depth,
+                motion,
+                taa_history,
+                readback_rgba8,
+                readback_visibility,
+                vis64_buf,
+                surface_buf,
+                shading_mask_buf,
+                mat_pixel_list_buf,
+                hiz_pyramid_buf,
+            ),
+        );
+    }
+
     /// Retire any persistent `compute_buffers` entry untouched for more than `IDLE_FRAMES` frames
     /// (e.g., after toggling off GI / Radiance Cache / Denoiser) without waiting for window resize.
     pub(crate) fn gc_compute_buffers(
@@ -350,7 +415,7 @@ impl FrameRenderTargets {
         device: &VulkanDevice,
         plan: Option<&TransientLifetimePlan>,
     ) -> Vec<TransientImageDesc> {
-        let bloom_fmt = if device.supports_r11g11b10_storage {
+        let bloom_fmt = if device.capabilities().r11g11b10_storage {
             Format::B10G11R11UfloatPack32
         } else {
             Format::R16G16B16A16Sfloat

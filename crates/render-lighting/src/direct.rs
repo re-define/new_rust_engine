@@ -37,7 +37,13 @@ struct LightingPush {
     visibility_hash: u64,
     cutouts: u64,
 }
-const _: () = assert!(std::mem::size_of::<LightingPush>() == 128);
+engine_render_core::assert_push_abi!(LightingPush =>
+    crate::pipelines::shaders::MEGA_GENERATE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::MEGA_VISIBILITY_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::MEGA_VISIBILITY_RT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::LIGHTING_DIRECT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::LIGHTING_RT_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy)]
 pub enum DirectLighting {
@@ -277,7 +283,7 @@ impl RenderSystem for DirectLighting {
         if !matches!(self, Visibility) {
             pc.exposure = env.read_exposure(rdg, &mut buffers)?;
         }
-        let pipes = crate::pipelines::LightingPipelines::get(env)?;
+        let pipes = crate::pipelines::DirectPipelines::get(env)?;
         let groups = [w.div_ceil(8), h.div_ceil(8), 1];
         let (label, pipeline, size) = match self {
             Generate => (
@@ -420,7 +426,7 @@ impl RenderSystem for FilterLightVisibility {
             votes: raw.address,
             history: history.current.address,
         };
-        let pipes = crate::pipelines::LightingPipelines::get(env)?;
+        let pipes = crate::pipelines::DirectPipelines::get(env)?;
         rdg.add_system(
             "FilterLightVisibility",
             RdgQueue::Graphics,

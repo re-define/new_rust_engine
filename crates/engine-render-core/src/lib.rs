@@ -65,7 +65,7 @@ pub use rdg::{
     RdgImageAccess, RdgImageId, RdgQueue, RdgUsage, RenderGraphCapture,
     transient::{
         IntervalPackSpec, PackResult, PackedPlacement, PlacedResourceCache,
-        QUEUE_MASK_ASYNC_COMPUTE, QUEUE_MASK_GRAPHICS, QUEUE_MASK_TRANSFER, TransientBufferDesc,
+        QUEUE_MASK_ASYNC_COMPUTE, QUEUE_MASK_GRAPHICS, TransientBufferDesc,
         TransientExtent, TransientImageDesc, TransientInterval, TransientLifetimePlan,
         pack_transient_intervals,
     },
@@ -96,6 +96,28 @@ pub use virtual_texture::{
     RvtWriterDraw, SvtRuntimeStats, VT_FLAG_BC5, VT_FLAG_HW_SRGB, VT_FLAG_NORMAL_MAP,
     VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT, VirtualTextureSystem,
 };
+
+/// Compile-time Rust <-> Slang push-constant ABI size assertion against SPIR-V reflection.
+/// Enforces exact byte-count parity between the host `#[repr(C)]` `Pod` struct and every
+/// shader's reflected `StorageClass::PushConstant` block size (zero silent drift).
+#[macro_export]
+macro_rules! assert_push_abi {
+    ($ty:ty => $($sym:path),+ $(,)?) => {
+        const _: () = {
+            $(
+                assert!(
+                    ::core::mem::size_of::<$ty>() == $sym,
+                    concat!(
+                        "Rust <-> Slang push-constant ABI mismatch: ",
+                        stringify!($ty),
+                        " != ",
+                        stringify!($sym)
+                    )
+                );
+            )+
+        };
+    };
+}
 
 #[cfg(test)]
 mod optics_tests;

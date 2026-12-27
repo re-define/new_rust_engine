@@ -160,6 +160,7 @@ impl MoverComponent {
         let move_ctx = MoveContext {
             dt: FIXED_DT,
             gravity: self.falling.gravity,
+            speed_scale,
         };
 
         let mut pts = [TrajectoryPoint::default(); 3];
@@ -174,10 +175,6 @@ impl MoverComponent {
 
         for step in 1..=36usize {
             let mut proposed = mode.generate_move(input, &sim_state, move_ctx);
-            if (speed_scale - 1.0).abs() > 1e-4 {
-                proposed.linear_velocity.x *= speed_scale;
-                proposed.linear_velocity.z *= speed_scale;
-            }
             let mut delta = proposed.linear_velocity * FIXED_DT;
 
             // Optional coarse horizontal wall-deflection look-ahead (UE6 `MoverTrajectoryPredictor`).

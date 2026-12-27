@@ -6,13 +6,14 @@ use engine_rdg::{GpuCommand, RenderImageResource};
 pub use engine_rhi::NativeDeviceHandle;
 use engine_rhi::{
     CommandBufferHandle, ExtensionRequest, ExternalDispatch, ExternalKernel, PipelineHandle,
+    PushConstants,
 };
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum ReconstructionMode {
     /// The regular in-engine TAA pass (or a copy with TAA disabled).
     #[default]
@@ -22,7 +23,7 @@ pub enum ReconstructionMode {
     /// A provider owns denoising and image reconstruction together.
     RayReconstruction,
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum ReconstructionQuality {
     #[default]
     Native,
@@ -31,7 +32,7 @@ pub enum ReconstructionQuality {
     Performance,
     UltraPerformance,
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct ReconstructionRequest {
     pub mode: ReconstructionMode,
     pub quality: ReconstructionQuality,
@@ -194,7 +195,7 @@ impl Reconstruction {
         &self,
         frame: ReconstructionFrame,
         fallback_pipeline: PipelineHandle,
-        fallback_push: Vec<u8>,
+        fallback_push: PushConstants,
         groups: [u32; 3],
     ) -> Result<(&'static str, GpuCommand)> {
         let Some(active) = self.active.clone() else {

@@ -38,7 +38,6 @@ pub enum InputEvent {
 /// Downstream games and Studio panels can dispatch arbitrary custom command structs via
 /// [`UiCommand::new`] without modifying `engine-telemetry`.
 pub struct UiCommand {
-    type_id: TypeId,
     name: &'static str,
     payload: Box<dyn Any + Send + Sync>,
 }
@@ -47,7 +46,7 @@ impl fmt::Debug for UiCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UiCommand")
             .field("name", &self.name)
-            .field("type_id", &self.type_id)
+            .field("type_id", &(*self.payload).type_id())
             .finish()
     }
 }
@@ -55,21 +54,20 @@ impl fmt::Debug for UiCommand {
 impl UiCommand {
     pub fn new<T: Send + Sync + 'static>(command: T) -> Self {
         Self {
-            type_id: TypeId::of::<T>(),
             name: std::any::type_name::<T>(),
             payload: Box::new(command),
         }
     }
 
     pub fn type_id(&self) -> TypeId {
-        self.type_id
+        (*self.payload).type_id()
     }
 
     pub fn downcast<T: Send + Sync + 'static>(self) -> Result<T, Self> {
-        if self.type_id == TypeId::of::<T>() {
-            Ok(*self.payload.downcast::<T>().expect("matched TypeId"))
-        } else {
-            Err(self)
+        let name = self.name;
+        match self.payload.downcast::<T>() {
+            Ok(v) => Ok(*v),
+            Err(payload) => Err(Self { name, payload }),
         }
     }
 
@@ -195,29 +193,13 @@ pub struct RdgTelemetrySummary {
 /// RDG transient memory + Sync2 barrier folding + 2D Gantt summary published to Studio UI.
 #[derive(Clone, Debug, Default)]
 pub struct FrameTimelineHistory {
-    pub samples: Vec<FrameTimingSample>,
+    pub samples: std::collections::VecDeque<FrameTimingSample>,
     pub avg_frame_ms: f32,
     pub p99_frame_ms: f32,
     pub hitch_threshold_ms: f32,
     pub hitch_count: u32,
     pub latest_hitch: bool,
-    pub rdg_transient_physical_bytes: u64,
-    pub rdg_transient_saved_bytes: u64,
-    pub rdg_buffer_transient_saved_bytes: u64,
-    pub rdg_executed_passes: u32,
-    pub rdg_merged_render_passes: u32,
-    pub rdg_merged_render_passes_hoisted: u32,
-    pub rdg_async_compute_passes: u32,
-    pub rdg_transfer_passes: u32,
-    pub rdg_cross_queue_forks: u32,
-    pub rdg_parallel_recorded_passes: u32,
-    pub rdg_parallel_secondary_cmds: u32,
-    pub rdg_bind_calls_saved: u32,
-    pub rdg_placed_cache_hits: u32,
-    pub rdg_placed_cache_misses: u32,
-    pub rdg_barriers_input: u32,
-    pub rdg_barriers_submitted: u32,
-    pub rdg_gantt: Vec<RdgGanttEntry>,
+    pub rdg: RdgTelemetrySummary,
 }
 
 impl FrameTimelineHistory {
@@ -236,62 +218,53 @@ impl FrameTimelineHistory {
             self.hitch_count = self.hitch_count.saturating_add(1);
         }
         if self.samples.len() >= Self::CAPACITY {
-            self.samples.remove(0);
+            self.samples.pop_front();
         }
-        self.samples.push(sample);
+        self.samples.push_back(sample);
         self.recompute_stats();
     }
 
     pub fn update_rdg_summary(&mut self, s: RdgTelemetrySummary) {
-        self.rdg_transient_physical_bytes = s.transient_physical_bytes;
-        self.rdg_transient_saved_bytes = s.transient_saved_bytes;
-        self.rdg_buffer_transient_saved_bytes = s.buffer_transient_saved_bytes;
-        self.rdg_executed_passes = s.executed_passes;
-        self.rdg_merged_render_passes = s.merged_render_passes;
-        self.rdg_merged_render_passes_hoisted = s.merged_render_passes_hoisted;
-        self.rdg_async_compute_passes = s.async_compute_passes;
-        self.rdg_transfer_passes = s.transfer_passes;
-        self.rdg_cross_queue_forks = s.cross_queue_forks;
-        self.rdg_parallel_recorded_passes = s.parallel_recorded_passes;
-        self.rdg_parallel_secondary_cmds = s.parallel_secondary_cmds;
-        self.rdg_bind_calls_saved = s.bind_calls_saved;
-        self.rdg_placed_cache_hits = s.placed_cache_hits;
-        self.rdg_placed_cache_misses = s.placed_cache_misses;
-        self.rdg_barriers_input = s.barriers_input;
-        self.rdg_barriers_submitted = s.barriers_submitted;
-        self.rdg_gantt = s.gantt;
+        self.rdg = s;
     }
 
     fn recompute_stats(&mut self) {
-        if self.samples.is_empty() {
+        let len = self.samples.len();
+        if len == 0 {
             self.avg_frame_ms = 0.0;
             self.p99_frame_ms = 0.0;
             self.hitch_threshold_ms = 20.0;
             return;
         }
-        let sum: f32 = self.samples.iter().map(|s| s.frame_ms).sum();
-        self.avg_frame_ms = sum / self.samples.len() as f32;
+        let mut buf = [0.0f32; Self::CAPACITY];
+        let mut sum = 0.0f32;
+        for (dst, sample) in buf.iter_mut().zip(self.samples.iter()) {
+            *dst = sample.frame_ms;
+            sum += sample.frame_ms;
+        }
+        self.avg_frame_ms = sum / len as f32;
         self.hitch_threshold_ms = (self.avg_frame_ms * 2.0).max(20.0);
-        let mut sorted: Vec<f32> = self.samples.iter().map(|s| s.frame_ms).collect();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let p99_idx = ((sorted.len() * 99) / 100).min(sorted.len() - 1);
-        self.p99_frame_ms = sorted[p99_idx];
+        let slice = &mut buf[..len];
+        slice.sort_by(|a, b| a.total_cmp(b));
+        let p99_idx = ((len * 99) / 100).min(len - 1);
+        self.p99_frame_ms = slice[p99_idx];
     }
 
     #[inline]
     pub fn transient_saved_percent(&self) -> f32 {
-        let total = self.rdg_transient_physical_bytes + self.rdg_transient_saved_bytes;
+        let total = self.rdg.transient_physical_bytes + self.rdg.transient_saved_bytes;
         if total == 0 {
             0.0
         } else {
-            (self.rdg_transient_saved_bytes as f64 / total as f64 * 100.0) as f32
+            (self.rdg.transient_saved_bytes as f64 / total as f64 * 100.0) as f32
         }
     }
 
     #[inline]
     pub fn barriers_folded(&self) -> u32 {
-        self.rdg_barriers_input
-            .saturating_sub(self.rdg_barriers_submitted)
+        self.rdg
+            .barriers_input
+            .saturating_sub(self.rdg.barriers_submitted)
     }
 }
 

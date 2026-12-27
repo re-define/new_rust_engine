@@ -12,8 +12,6 @@ struct ClusterShadowPush {
     uint64_t cluster_args_bda;
     uint count_word_idx;
     uint capacity;
-    uint _pad0;
-    uint _pad1;
 };
 
 [[vk::push_constant]] ConstantBuffer<ClusterShadowPush> pc;

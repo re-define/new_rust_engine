@@ -150,6 +150,18 @@ impl Drop for WorkerThreadGuard {
     }
 }
 
+/// 64-byte cache-line-aligned wrapper preventing false sharing across hot worker atomics.
+#[repr(align(64))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 pub(crate) struct PoolShared {
     pub(crate) id: u64,
     pub(crate) worker_count: usize,
@@ -161,13 +173,13 @@ pub(crate) struct PoolShared {
     /// Read-only list of sibling worker stealers populated before any worker starts polling.
     pub(crate) stealers: OnceLock<Vec<Stealer<JobBox>>>,
     pub(crate) shutdown: AtomicBool,
-    pub(crate) sleeping: AtomicUsize,
+    pub(crate) sleeping: CachePadded<AtomicUsize>,
     pub(crate) park_lock: Mutex<()>,
     pub(crate) park_cv: Condvar,
     pub(crate) pinned_cores: AtomicUsize,
-    pub(crate) executed_jobs: AtomicU64,
-    pub(crate) stolen_jobs: AtomicU64,
-    pub(crate) priority_counts: [AtomicU64; 3],
+    pub(crate) executed_jobs: CachePadded<AtomicU64>,
+    pub(crate) stolen_jobs: CachePadded<AtomicU64>,
+    pub(crate) priority_counts: [CachePadded<AtomicU64>; 3],
 }
 
 impl PoolShared {
@@ -273,7 +285,7 @@ impl PoolShared {
     #[inline]
     pub(crate) fn wake_one(&self) {
         fence(Ordering::SeqCst);
-        if self.sleeping.load(Ordering::SeqCst) > 0 {
+        if self.sleeping.load(Ordering::Relaxed) > 0 {
             let _guard = self.park_lock.lock();
             self.park_cv.notify_one();
         }
@@ -282,7 +294,7 @@ impl PoolShared {
     #[inline]
     pub(crate) fn wake_all(&self) {
         fence(Ordering::SeqCst);
-        if self.sleeping.load(Ordering::SeqCst) > 0 {
+        if self.sleeping.load(Ordering::Relaxed) > 0 {
             let _guard = self.park_lock.lock();
             self.park_cv.notify_all();
         }
@@ -298,22 +310,16 @@ impl PoolShared {
         false
     }
 
-    /// Priority-ordered dequeue for a worker thread owning `local`:
-    /// 1. Global `High` injector (immediate frame-critical preemption)
-    /// 2. Own LIFO `local` deque (cache-warm fork-join locality)
-    /// 3. Global `Normal` injector
-    /// 4. Work-steal from sibling `stealers` (rotated round-robin victim probe)
-    /// 5. Global `Background` injector
-    fn pop_for_worker(
+    fn pop_inner(
         &self,
         worker_index: usize,
-        local: &Worker<JobBox>,
+        pop_local: impl FnOnce() -> Option<JobBox>,
         steal_cursor: &mut usize,
     ) -> Option<JobBox> {
         if let Some(job) = steal_one(&self.injectors[JobPriority::High.index()]) {
             return Some(job);
         }
-        if let Some(job) = local.pop() {
+        if let Some(job) = pop_local() {
             return Some(job);
         }
         if let Some(job) = steal_one(&self.injectors[JobPriority::Normal.index()]) {
@@ -326,6 +332,21 @@ impl PoolShared {
         steal_one(&self.injectors[JobPriority::Background.index()])
     }
 
+    /// Priority-ordered dequeue for a worker thread owning `local`:
+    /// 1. Global `High` injector (immediate frame-critical preemption)
+    /// 2. Own LIFO `local` deque (cache-warm fork-join locality)
+    /// 3. Global `Normal` injector
+    /// 4. Work-steal from sibling `stealers` (rotated round-robin victim probe)
+    /// 5. Global `Background` injector
+    fn pop_for_worker(
+        &self,
+        worker_index: usize,
+        local: &Worker<JobBox>,
+        steal_cursor: &mut usize,
+    ) -> Option<JobBox> {
+        self.pop_inner(worker_index, || local.pop(), steal_cursor)
+    }
+
     /// Priority-ordered dequeue when a worker thread is inside a nested wait (`scope`/`wait`),
     /// preserving its exclusive `worker_index` and avoiding any deadlock even with 1 worker.
     pub(crate) fn pop_for_nested(
@@ -333,20 +354,11 @@ impl PoolShared {
         worker_index: usize,
         steal_cursor: &mut usize,
     ) -> Option<JobBox> {
-        if let Some(job) = steal_one(&self.injectors[JobPriority::High.index()]) {
-            return Some(job);
-        }
-        if let Some(Some(job)) = self.with_current_local(|local| local.pop()) {
-            return Some(job);
-        }
-        if let Some(job) = steal_one(&self.injectors[JobPriority::Normal.index()]) {
-            return Some(job);
-        }
-        if let Some(job) = self.steal_from_siblings(worker_index, steal_cursor) {
-            self.stolen_jobs.fetch_add(1, Ordering::Relaxed);
-            return Some(job);
-        }
-        steal_one(&self.injectors[JobPriority::Background.index()])
+        self.pop_inner(
+            worker_index,
+            || self.with_current_local(|local| local.pop()).flatten(),
+            steal_cursor,
+        )
     }
 
     fn steal_from_siblings(&self, self_index: usize, steal_cursor: &mut usize) -> Option<JobBox> {
@@ -413,11 +425,7 @@ fn worker_loop(
         shared.pinned_cores.fetch_add(1, Ordering::Relaxed);
     }
     let _worker_guard = WorkerThreadGuard::enter(shared.id, worker_index, &local);
-
-    // Wait until `stealers` vector is published by the pool constructor.
-    while shared.stealers.get().is_none() {
-        std::hint::spin_loop();
-    }
+    debug_assert!(shared.stealers.get().is_some());
 
     let mut steal_cursor = worker_index.wrapping_add(1);
     loop {
@@ -486,13 +494,17 @@ impl WorkerPool {
             injectors: [Injector::new(), Injector::new(), Injector::new()],
             stealers: OnceLock::new(),
             shutdown: AtomicBool::new(false),
-            sleeping: AtomicUsize::new(0),
+            sleeping: CachePadded(AtomicUsize::new(0)),
             park_lock: Mutex::new(()),
             park_cv: Condvar::new(),
             pinned_cores: AtomicUsize::new(0),
-            executed_jobs: AtomicU64::new(0),
-            stolen_jobs: AtomicU64::new(0),
-            priority_counts: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            executed_jobs: CachePadded(AtomicU64::new(0)),
+            stolen_jobs: CachePadded(AtomicU64::new(0)),
+            priority_counts: [
+                CachePadded(AtomicU64::new(0)),
+                CachePadded(AtomicU64::new(0)),
+                CachePadded(AtomicU64::new(0)),
+            ],
         });
 
         let available_cores = match cfg.affinity {

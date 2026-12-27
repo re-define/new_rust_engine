@@ -6,7 +6,6 @@ use engine_core::system_graph::{AccessHistory, Dependencies};
 
 pub(super) struct GpuPlan {
     pub total: usize,
-    pub deferred_skipped: usize,
     pub systems: Vec<GpuSystem>,
     pub culled: Vec<GpuSystem>,
     pub dependencies: Dependencies,
@@ -72,6 +71,65 @@ impl Slots {
 
     fn buffer(&self, id: RdgBufferId) -> usize {
         self.total_image_slots() + id.0 as usize
+    }
+}
+
+/// Subresource image hazard tracker supporting disjoint-pixel `ComputeStorageOverlap` waves
+/// (e.g., 7 material shading bins writing disjoint pixels of `GBuf`) without false WAW edges,
+/// while preserving exact RAW/WAR/WAW serialization against non-overlap accesses.
+#[derive(Default)]
+struct ImageSlotHistory {
+    writers: Vec<usize>,
+    readers: Vec<usize>,
+    overlap_deps: Vec<usize>,
+    in_overlap: bool,
+}
+
+impl ImageSlotHistory {
+    fn access(&mut self, deps: &mut Dependencies, pass: usize, usage: RdgUsage) {
+        let is_overlap = usage == RdgUsage::ComputeStorageOverlap;
+        let is_write = usage.is_write();
+        if is_overlap {
+            if !self.in_overlap {
+                self.overlap_deps.clear();
+                self.overlap_deps.append(&mut self.writers);
+                self.overlap_deps.append(&mut self.readers);
+                self.in_overlap = true;
+            }
+            for &prev in &self.overlap_deps {
+                if prev != pass {
+                    deps.add(prev, pass);
+                }
+            }
+            if !self.writers.contains(&pass) {
+                self.writers.push(pass);
+            }
+        } else if is_write {
+            self.in_overlap = false;
+            self.overlap_deps.clear();
+            for prev in self.writers.drain(..) {
+                if prev != pass {
+                    deps.add(prev, pass);
+                }
+            }
+            for reader in self.readers.drain(..) {
+                if reader != pass {
+                    deps.add(reader, pass);
+                }
+            }
+            self.writers.push(pass);
+        } else {
+            self.in_overlap = false;
+            self.overlap_deps.clear();
+            for &prev in &self.writers {
+                if prev != pass {
+                    deps.add(prev, pass);
+                }
+            }
+            if !self.writers.contains(&pass) && !self.readers.contains(&pass) {
+                self.readers.push(pass);
+            }
+        }
     }
 }
 
@@ -265,7 +323,6 @@ impl GpuSystemGraph {
         //   and truncate dead earlier overwriters!
         let mut culled = Vec::new();
         let mut systems = Vec::with_capacity(total);
-        let mut deferred_skipped = 0usize;
         for system in self.passes.drain(..).rev() {
             let img_acc = system.image_slice(&self.pass_images);
             let buf_acc = system.buffer_slice(&self.pass_buffers);
@@ -307,6 +364,7 @@ impl GpuSystemGraph {
                                 | RdgBufferUsage::ComputeAtomicOverlap
                                 | RdgBufferUsage::IndirectAndComputeReadWrite
                                 | RdgBufferUsage::GraphicsStorageReadWrite
+                                | RdgBufferUsage::GraphicsAtomicOverlap
                         )
                     {
                         live[slots.buffer(br.id)] = false;
@@ -334,27 +392,23 @@ impl GpuSystemGraph {
                                 | RdgBufferUsage::ComputeAtomicOverlap
                                 | RdgBufferUsage::IndirectAndComputeReadWrite
                                 | RdgBufferUsage::GraphicsStorageReadWrite
+                                | RdgBufferUsage::GraphicsAtomicOverlap
                         );
                     if !is_pure_overwrite {
                         live[slots.buffer(br.id)] = true;
                     }
                 }
                 systems.push(system);
-            } else {
-                if matches!(system.kind, GpuCommand::Deferred(_)) {
-                    deferred_skipped += 1;
-                }
-                if self.capture.is_some() {
-                    culled.push(system);
-                }
+            } else if self.capture.is_some() {
+                culled.push(system);
             }
         }
         systems.reverse();
         culled.reverse();
 
         let mut dependencies = Dependencies::new(systems.len());
-        let mut image_history: Vec<AccessHistory> = (0..slots.total_image_slots())
-            .map(|_| AccessHistory::default())
+        let mut image_history: Vec<ImageSlotHistory> = (0..slots.total_image_slots())
+            .map(|_| ImageSlotHistory::default())
             .collect();
         let mut buffer_history: Vec<RangedBufferHistory> = (0..self.buffers.len())
             .map(|_| RangedBufferHistory::default())
@@ -375,7 +429,7 @@ impl GpuSystemGraph {
             }
             for &a in system.image_slice(&self.pass_images) {
                 slots.for_each_image_slot(&self.images, a, |slot| {
-                    image_history[slot].access(&mut dependencies, i, a.usage.is_write());
+                    image_history[slot].access(&mut dependencies, i, a.usage);
                 });
                 let image = a.id.0 as usize;
                 all_image_span[image] = Some(match all_image_span[image] {
@@ -519,7 +573,6 @@ impl GpuSystemGraph {
 
         Ok(GpuPlan {
             total,
-            deferred_skipped,
             systems,
             culled,
             dependencies,

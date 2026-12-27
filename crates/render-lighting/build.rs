@@ -35,13 +35,13 @@ fn main() {
         ShaderTarget::cs_entry("rc_scatter", "radiance_update", "cs_scatter"),
         ShaderTarget::cs_entry("rc_tiles", "radiance_update", "cs_tiles"),
         ShaderTarget::cs_entry("rc_filter", "radiance_filter", "cs_filter"),
-        ShaderTarget::cs_entry("field_begin", "irradiance_update", "cs_begin"),
-        ShaderTarget::cs_entry("field_mark", "irradiance_update", "cs_mark"),
-        ShaderTarget::cs_entry("field_rank", "irradiance_update", "cs_rank"),
-        ShaderTarget::cs_entry("field_budget", "irradiance_update", "cs_budget"),
-        ShaderTarget::cs_entry("field_compact", "irradiance_update", "cs_compact"),
-        ShaderTarget::cs_entry("field_relocate", "irradiance_update", "cs_relocate"),
-        ShaderTarget::cs_entry("field_tiles", "irradiance_update", "cs_tiles"),
+        ShaderTarget::cs_entry("field_begin", "radiance_update", "cs_begin").define("IRRADIANCE_FIELD", "1"),
+        ShaderTarget::cs_entry("field_mark", "radiance_update", "cs_mark").define("IRRADIANCE_FIELD", "1"),
+        ShaderTarget::cs_entry("field_rank", "radiance_update", "cs_rank").define("IRRADIANCE_FIELD", "1"),
+        ShaderTarget::cs_entry("field_budget", "radiance_update", "cs_budget").define("IRRADIANCE_FIELD", "1"),
+        ShaderTarget::cs_entry("field_compact", "radiance_update", "cs_compact").define("IRRADIANCE_FIELD", "1"),
+        ShaderTarget::cs_entry("field_relocate", "radiance_update", "cs_relocate").define("IRRADIANCE_FIELD", "1"),
+        ShaderTarget::cs_entry("field_tiles", "radiance_update", "cs_tiles").define("IRRADIANCE_FIELD", "1"),
         ShaderTarget::cs_entry("field_filter", "irradiance_filter", "cs_filter"),
         ShaderTarget::cs_entry("field_integrate", "irradiance_filter", "cs_integrate"),
         ShaderTarget::cs_entry("field_occlusion", "irradiance_filter", "cs_occlusion"),
@@ -59,24 +59,35 @@ fn main() {
         ShaderTarget::cs_entry("mega_visibility", "lighting_direct", "cs_visibility"),
         ShaderTarget::cs("lighting_direct"),
         // Ray-query shaders (instantiated only when ray queries are supported).
-        ShaderTarget::cs_entry("wc_place_rt", "world_cache_rt", "cs_place"),
-        ShaderTarget::cs_entry("wc_direct_rt", "world_cache_rt", "cs_direct"),
+        ShaderTarget::cs_entry("wc_place_rt", "world_cache_trace", "cs_place")
+            .define("USE_RAY_QUERY", "1"),
+        ShaderTarget::cs_entry("wc_direct_rt", "world_cache_trace", "cs_direct")
+            .define("USE_RAY_QUERY", "1"),
         ShaderTarget::cs_entry("rc_trace_rays", "radiance_trace_rays", "cs_trace_rays"),
         ShaderTarget::cs_entry("rc_decode_hits", "radiance_decode_hits", "cs_decode_hits"),
         ShaderTarget::cs_entry("rc_shade_hits", "radiance_shade_hits", "cs_shade_hits"),
-        ShaderTarget::cs_entry("field_trace_rays", "irradiance_trace_rays", "cs_trace_rays"),
-        ShaderTarget::cs_entry(
-            "field_decode_hits",
-            "irradiance_decode_hits",
-            "cs_decode_hits",
-        ),
-        ShaderTarget::cs_entry("field_shade_hits", "irradiance_shade_hits", "cs_shade_hits"),
-        ShaderTarget::cs_entry("mega_visibility_rt", "lighting_rt", "cs_visibility"),
-        ShaderTarget::cs("lighting_rt"),
-        ShaderTarget::cs_entry("gi_rt", "gi_rt", "cs_trace"),
-        ShaderTarget::cs_entry("gi_fixed_rt", "gi_fixed_rt", "cs_trace"),
+        ShaderTarget::cs_entry("field_trace_rays", "radiance_trace_rays", "cs_trace_rays")
+            .define("IRRADIANCE_FIELD", "1"),
+        ShaderTarget::cs_entry("field_decode_hits", "radiance_decode_hits", "cs_decode_hits")
+            .define("IRRADIANCE_FIELD", "1"),
+        ShaderTarget::cs_entry("field_shade_hits", "radiance_shade_hits", "cs_shade_hits")
+            .define("IRRADIANCE_FIELD", "1"),
+        ShaderTarget::cs_entry("mega_visibility_rt", "lighting_direct", "cs_visibility")
+            .define("USE_RAY_QUERY", "1"),
+        ShaderTarget::cs_entry("lighting_rt", "lighting_direct", "cs_main")
+            .define("USE_RAY_QUERY", "1"),
+        ShaderTarget::cs_entry("gi_rt", "gi", "cs_trace")
+            .define("USE_RAY_QUERY", "1")
+            .define("RAY_NO_SHADOW_RAY", "1")
+            .define("PROBE_FAST_MATERIAL", "1"),
+        ShaderTarget::cs_entry("gi_fixed_rt", "gi", "cs_trace")
+            .define("FIXED_OPAQUE_SURFACES", "1")
+            .define("USE_RAY_QUERY", "1")
+            .define("RAY_NO_SHADOW_RAY", "1")
+            .define("PROBE_FAST_MATERIAL", "1"),
         ShaderTarget::cs_entry("gi_shade_rt", "gi_shade_hits", "cs_shade"),
-        ShaderTarget::cs_entry("gi_fixed_shade_rt", "gi_fixed_shade_hits", "cs_shade"),
+        ShaderTarget::cs_entry("gi_fixed_shade_rt", "gi_shade_hits", "cs_shade")
+            .define("FIXED_OPAQUE_SURFACES", "1"),
     ];
     compile_crate_shaders(&targets);
 }

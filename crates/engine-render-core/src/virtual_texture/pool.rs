@@ -11,11 +11,19 @@ use engine_rhi::{
     ImageHandle, ImageLayout, ImageUsage, StageFlags,
 };
 use engine_rhi_vulkan::{
-    BindlessHeap, GpuBuffer, GpuImage, MemoryClass, MemoryLocation, PageLease, VulkanDevice,
+    BindlessHeap, GpuBuffer, GpuImage, MemoryClass, MemoryLocation, VulkanDevice,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+/// Tracks GPU frame lease for each 64 KiB physical virtual page so pages are never
+/// evicted while still referenced by an in-flight GPU frame.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PageLease {
+    pub physical_page: u32,
+    pub last_used_timeline: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PoolKind {
@@ -39,7 +47,7 @@ pub(super) struct SvtPhysicalPool {
 }
 
 impl SvtPhysicalPool {
-    pub(super) fn new(
+    pub(super) fn new_uninitialized(
         device: &Arc<VulkanDevice>,
         bindless: &BindlessHeap,
         name: &str,
@@ -59,22 +67,6 @@ impl SvtPhysicalPool {
             ImageAspect::COLOR,
             1,
         )?;
-        device.immediate_submit(|enc| {
-            let plan = BarrierPlan {
-                image_barriers: vec![ImageBarrierDesc::full_range(
-                    atlas.handle,
-                    ImageAspect::COLOR,
-                    StageFlags::TOP_OF_PIPE,
-                    AccessFlags::NONE,
-                    StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
-                    AccessFlags::SHADER_SAMPLED_READ,
-                    ImageLayout::Undefined,
-                    ImageLayout::ShaderReadOnlyOptimal,
-                )],
-                ..Default::default()
-            };
-            enc.pipeline_barrier(&plan);
-        })?;
         let atlas_slot =
             bindless.register_sampled_image(atlas.view, ImageLayout::ShaderReadOnlyOptimal);
         let mut free_tiles = Vec::with_capacity(capacity as usize);
@@ -205,35 +197,57 @@ pub struct TileFeedback<'a> {
     pub frame: u64,
 }
 
-pub(super) fn create_1x1_placeholder(
+/// Create all 3 startup 1×1 placeholders + transition all 3 SVT physical pools in ONE batched
+/// GPU submission (eliminating 6 redundant startup `immediate_submit` fence stalls!).
+pub(super) fn init_pools_and_placeholders(
     device: &Arc<VulkanDevice>,
     bindless: &BindlessHeap,
-    name: &str,
-    rgba: [u8; 4],
-) -> Result<(GpuImage, u32)> {
+    pools: [&SvtPhysicalPool; 3],
+    vt_table: (engine_rhi::BufferHandle, u64),
+    svt_pt: (engine_rhi::BufferHandle, u64),
+    specs: [(&str, [u8; 4]); 3],
+) -> Result<[(GpuImage, u32); 3]> {
     let mut stage = GpuBuffer::new(
         Arc::clone(device),
         MemoryClass::Upload,
-        "Stage1x1",
-        16,
+        "Stage1x1Batch",
+        48,
         BufferUsage::TRANSFER_SRC,
         MemoryLocation::CpuToGpu,
     )?;
-    stage.write_mapped(0, &rgba)?;
-    let img = GpuImage::new_2d(
-        Arc::clone(device),
-        MemoryClass::Texture,
-        name,
-        1,
-        1,
-        Format::R8G8B8A8Unorm,
-        ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
-        ImageAspect::COLOR,
-        1,
-    )?;
+    let mut imgs = Vec::with_capacity(3);
+    for (i, (name, rgba)) in specs.into_iter().enumerate() {
+        stage.write_mapped(i * 16, &rgba)?;
+        imgs.push(GpuImage::new_2d(
+            Arc::clone(device),
+            MemoryClass::Texture,
+            name,
+            1,
+            1,
+            Format::R8G8B8A8Unorm,
+            ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
+            ImageAspect::COLOR,
+            1,
+        )?);
+    }
     device.immediate_submit(|enc| {
-        enc.pipeline_barrier(&BarrierPlan {
-            image_barriers: vec![ImageBarrierDesc::full_range(
+        enc.fill_buffer(vt_table.0, 0, vt_table.1, 0xFFFF_FFFF);
+        enc.fill_buffer(svt_pt.0, 0, svt_pt.1, 0);
+        let mut pre_barriers = Vec::with_capacity(6);
+        for p in pools {
+            pre_barriers.push(ImageBarrierDesc::full_range(
+                p.atlas.handle,
+                ImageAspect::COLOR,
+                StageFlags::TOP_OF_PIPE,
+                AccessFlags::NONE,
+                StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
+                AccessFlags::SHADER_SAMPLED_READ,
+                ImageLayout::Undefined,
+                ImageLayout::ShaderReadOnlyOptimal,
+            ));
+        }
+        for img in &imgs {
+            pre_barriers.push(ImageBarrierDesc::full_range(
                 img.handle,
                 ImageAspect::COLOR,
                 StageFlags::TOP_OF_PIPE,
@@ -242,29 +256,43 @@ pub(super) fn create_1x1_placeholder(
                 AccessFlags::TRANSFER_WRITE,
                 ImageLayout::Undefined,
                 ImageLayout::TransferDstOptimal,
-            )],
+            ));
+        }
+        enc.pipeline_barrier(&BarrierPlan {
+            image_barriers: pre_barriers,
             ..Default::default()
         });
-        enc.copy_buffer_to_image(
-            stage.handle,
-            img.handle,
-            ImageLayout::TransferDstOptimal,
-            &[BufferImageCopy::color_2d(0, 1, 1)],
-        );
-        enc.pipeline_barrier(&BarrierPlan {
-            image_barriers: vec![ImageBarrierDesc::full_range(
+        for (i, img) in imgs.iter().enumerate() {
+            enc.copy_buffer_to_image(
+                stage.handle,
                 img.handle,
-                ImageAspect::COLOR,
-                StageFlags::COPY,
-                AccessFlags::TRANSFER_WRITE,
-                StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
-                AccessFlags::SHADER_SAMPLED_READ,
                 ImageLayout::TransferDstOptimal,
-                ImageLayout::ShaderReadOnlyOptimal,
-            )],
+                &[BufferImageCopy::color_2d((i * 16) as u64, 1, 1)],
+            );
+        }
+        let post_barriers = imgs
+            .iter()
+            .map(|img| {
+                ImageBarrierDesc::full_range(
+                    img.handle,
+                    ImageAspect::COLOR,
+                    StageFlags::COPY,
+                    AccessFlags::TRANSFER_WRITE,
+                    StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
+                    AccessFlags::SHADER_SAMPLED_READ,
+                    ImageLayout::TransferDstOptimal,
+                    ImageLayout::ShaderReadOnlyOptimal,
+                )
+            })
+            .collect();
+        enc.pipeline_barrier(&BarrierPlan {
+            image_barriers: post_barriers,
             ..Default::default()
         });
     })?;
-    let slot = bindless.register_sampled_image(img.view, ImageLayout::ShaderReadOnlyOptimal);
-    Ok((img, slot))
+    let mut it = imgs.into_iter().map(|img| {
+        let slot = bindless.register_sampled_image(img.view, ImageLayout::ShaderReadOnlyOptimal);
+        (img, slot)
+    });
+    Ok([it.next().unwrap(), it.next().unwrap(), it.next().unwrap()])
 }

@@ -25,7 +25,9 @@ struct GuidePush {
     motion_out: u32,
     rays: [u32; 6],
 }
-const _: () = assert!(size_of::<GuidePush>() == 80);
+engine_render_core::assert_push_abi!(GuidePush =>
+    crate::pipelines::shaders::RECONSTRUCTION_GUIDES_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy)]
 struct Inputs {
@@ -211,7 +213,7 @@ pub(super) fn resolve(
     let (name, command) = resolve.dispatch(
         frame,
         fallback_pipeline,
-        bytemuck::bytes_of(&pc).to_vec(),
+        engine_rhi::PushConstants::from_pod(&pc),
         groups,
     )?;
     rdg.add_image_system(name, images, command, false);

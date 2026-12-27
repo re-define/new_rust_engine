@@ -6,6 +6,7 @@ use super::LowerMetrics;
 use super::images::SplitEvents;
 use crate::batches::BatchPlan;
 use crate::*;
+use engine_rhi::DynamicRenderingPassDesc;
 
 /// Lowered pass paired with its written handles so `MergeRenderPasses` can safely hoist
 /// conflict-free Prologue barriers across consecutive compatible `GraphicsSecondary` passes.
@@ -21,7 +22,7 @@ pub(super) fn lower_command(
     buffers: &[BufferStateTrack],
     pass_images: &[RdgImageAccess],
     pass_buffers: &[RdgBufferRange],
-    mut pass: GpuSystem,
+    pass: GpuSystem,
     barriers: BarrierPlan,
     clobbers: Vec<CompiledPassSubmit>,
 ) -> LoweredPass {
@@ -37,11 +38,6 @@ pub(super) fn lower_command(
         .filter(|b| b.usage.is_write())
         .map(|b| buffers[b.id.0 as usize].handle)
         .collect();
-
-    // Evaluate Setup/Execute deferred callback ONLY on surviving passes.
-    while let GpuCommand::Deferred(f) = pass.kind {
-        pass.kind = f();
-    }
 
     let cmd = match pass.kind {
         GpuCommand::External(dispatch) => CompiledPassSubmit::External {
@@ -141,7 +137,6 @@ pub(super) fn lower_command(
             dst_offset,
             size,
         },
-        GpuCommand::Deferred(_) => unreachable!("deferred callbacks already resolved"),
     };
 
     LoweredPass {
@@ -458,7 +453,7 @@ pub(super) fn emit_cross_queue_epilogue(
     let mut epi_bar = BarrierPlan::default();
     for tr in &bplan.epilogue_read_images {
         let img = &images[tr.id.0 as usize];
-        let (dst_layout, epi_img_stage, epi_img_access) = tr.target_usage.vk_state_for_queue(queue);
+        let (dst_layout, epi_img_stage, epi_img_access) = tr.target_usage.rhi_state_for_queue(queue);
         transition_image_epilogue_range(
             img,
             subresources,
@@ -487,29 +482,57 @@ pub(super) fn emit_cross_queue_epilogue(
         );
     }
     let (epi_buf_stage, epi_buf_access) =
-        RdgBufferUsage::AllShaderStorageRead.vk_state_for_queue(queue);
+        RdgBufferUsage::AllShaderStorageRead.rhi_state_for_queue(queue);
     for &bid in &bplan.epilogue_read_buffers {
         let btrack = &mut buffers[bid.0 as usize];
-        let w = &mut btrack.whole;
-        if w.last_was_write && w.last_queue == queue {
-            epi_bar.buffer_barriers.push(BufferBarrierDesc {
-                buffer: btrack.handle,
-                offset: 0,
-                size: WHOLE_SIZE,
-                src_stage: w.stage,
-                src_access: w.access,
-                dst_stage: epi_buf_stage,
-                dst_access: epi_buf_access,
-            });
-            metrics.generated_buffer_barriers += 1;
-            w.stage = epi_buf_stage;
-            w.access = epi_buf_access;
-            w.visible_stages = epi_buf_stage;
-            w.visible_accesses = epi_buf_access;
-            w.last_was_write = false;
-            w.last_was_atomic_overlap = false;
-            w.last_batch_idx = Some(b_idx);
-            w.last_queue = queue;
+        if !btrack.subranges.is_empty() {
+            for sr in &mut btrack.subranges {
+                if sr.last_was_write && sr.last_queue == queue {
+                    epi_bar.buffer_barriers.push(BufferBarrierDesc {
+                        buffer: btrack.handle,
+                        offset: sr.offset,
+                        size: sr.size,
+                        src_stage: sr.stage,
+                        src_access: sr.access,
+                        dst_stage: epi_buf_stage,
+                        dst_access: epi_buf_access,
+                    });
+                    metrics.generated_buffer_barriers += 1;
+                    sr.stage = epi_buf_stage;
+                    sr.access = epi_buf_access;
+                    sr.visible_stages = epi_buf_stage;
+                    sr.visible_accesses = epi_buf_access;
+                    sr.last_was_write = false;
+                    sr.last_was_atomic_overlap = false;
+                    sr.last_batch_idx = Some(b_idx);
+                    sr.last_queue = queue;
+                }
+            }
+            if btrack.whole.last_was_write && btrack.whole.last_queue == queue {
+                btrack.whole.last_was_write = false;
+            }
+        } else {
+            let w = &mut btrack.whole;
+            if w.last_was_write && w.last_queue == queue {
+                epi_bar.buffer_barriers.push(BufferBarrierDesc {
+                    buffer: btrack.handle,
+                    offset: 0,
+                    size: WHOLE_SIZE,
+                    src_stage: w.stage,
+                    src_access: w.access,
+                    dst_stage: epi_buf_stage,
+                    dst_access: epi_buf_access,
+                });
+                metrics.generated_buffer_barriers += 1;
+                w.stage = epi_buf_stage;
+                w.access = epi_buf_access;
+                w.visible_stages = epi_buf_stage;
+                w.visible_accesses = epi_buf_access;
+                w.last_was_write = false;
+                w.last_was_atomic_overlap = false;
+                w.last_batch_idx = Some(b_idx);
+                w.last_queue = queue;
+            }
         }
     }
     if !epi_bar.is_empty() {
@@ -536,7 +559,7 @@ pub(super) fn emit_external_final_transitions(
     for &(img_id, final_usage) in external_final_usages {
         let img = &images[img_id.0 as usize];
         let (dst_layout, dst_stage, dst_access) =
-            final_usage.vk_state_for_queue(RhiQueueKind::Graphics);
+            final_usage.rhi_state_for_queue(RhiQueueKind::Graphics);
         transition_image_epilogue_range(
             img,
             subresources,

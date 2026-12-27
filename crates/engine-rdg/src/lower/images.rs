@@ -73,7 +73,7 @@ pub(super) fn lower_image_accesses(
         let total_layers = images[img_idx].res.array_layers.max(1);
         let (mb, me) = a.resolved_mip_range(total_mips);
         let (lb, le) = a.resolved_layer_range(total_layers);
-        let (dst_layout, dst_stage, dst_access) = a.usage.vk_state_for_queue(queue);
+        let (dst_layout, dst_stage, dst_access) = a.usage.rhi_state_for_queue(queue);
         let img_handle = images[img_idx].res.image;
         let aspect = a.aspect.unwrap_or(images[img_idx].res.aspect);
         let is_write = a.usage.is_write();

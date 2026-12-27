@@ -60,9 +60,9 @@ cargo test --workspace --lib
 
 ## 真机基准（NVIDIA GeForce RTX 5070 · 1280×720 · Release）
 
-- **`meadow`（60 帧，零回读）**：**`191.3 FPS`**（`GT 0.10 ms | RT 0.85 ms`、`peak traditional 0`、`RayTracing 128.63 MiB`；`--validate-resources` 实测 `180.2 FPS`、`faults: 0`）。
-- **`afterlight`（60 帧，51,508 活跃实例 + 640 NPC + 238 车流）**：**`77.0 FPS`**（`GT 3.93 ms | RT 11.93 ms`、`peak traditional 6` 仅水体、`Ray TLAS dyn peak 8,498 / 65,536`、`RayTracing 507.22 MiB`；`--validate-resources` 实测 `60.5 FPS`、`faults: 0`）。
-- **`afterlight-combat`（40 帧，Niagara 技能特效舞台）**：**`128.2 FPS`**（`GT 1.41 ms | RT 4.21 ms`、`RayTracing 445.11 MiB`；`--validate-resources` 实测 `108.7 FPS`、`faults: 0`）。
+- **`meadow`（60 帧，零回读）**：**`192.2 FPS`**（`GT 0.13 ms | RT 1.07 ms`、`DirtyPatches 13/f`、`peak traditional 0`；`--validate-resources` 在 PTLAS / `NRE_DISABLE_PTLAS=1` / `NRE_FORCE_KHR_RAY=1` 三路径均实测 `live: 0, faults: 0`）。
+- **`afterlight`（60 帧，51,934 活跃实例 + 640 NPC + 238 车流）**：**`68.6 FPS`**（`GT 3.91 ms | RT 13.40 ms`、`peak traditional 6` 仅水体、`Ray TLAS dyn peak 8,498 / 65,536` `dropped 0`；`--validate-resources` `395,135` refs，`live: 0, faults: 0`）。
+- **`afterlight-combat`（40 帧，Niagara 技能特效舞台）**：**`125.6 FPS`**（`GT 1.35 ms | RT 4.25 ms`、`peak traditional 3`；`--validate-resources` `247,411` refs，`live: 0, faults: 0`）。
 
 ---
 

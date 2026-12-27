@@ -125,6 +125,12 @@ impl RvtScratchTargets {
             depth,
         })
     }
+
+    fn retire_slots(&self, bindless: &BindlessHeap, retire_tl: u64) {
+        bindless.retire_sampled_image(self.color_sampled_slot, retire_tl);
+        bindless.retire_sampled_image(self.normal_sampled_slot, retire_tl);
+        bindless.retire_sampled_image(self.height_sampled_slot, retire_tl);
+    }
 }
 
 struct RvtGpuVolume {
@@ -165,7 +171,8 @@ impl RvtGpuVolume {
         )?;
 
         let dim = desc.config.physical_tiles_per_row.max(1) * SVT_TILE_STRIDE;
-        let make_atlas = |label: &str, format: Format| -> Result<(GpuImage, u32, u32)> {
+        let mut init_barriers = Vec::with_capacity(3);
+        let mut make_atlas = |label: &str, format: Format| -> Result<(GpuImage, u32, u32)> {
             let img = GpuImage::new_2d(
                 Arc::clone(device),
                 MemoryClass::TexturePool,
@@ -177,21 +184,16 @@ impl RvtGpuVolume {
                 ImageAspect::COLOR,
                 1,
             )?;
-            device.immediate_submit(|enc| {
-                enc.pipeline_barrier(&BarrierPlan {
-                    image_barriers: vec![ImageBarrierDesc::full_range(
-                        img.handle,
-                        ImageAspect::COLOR,
-                        StageFlags::TOP_OF_PIPE,
-                        AccessFlags::NONE,
-                        StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
-                        AccessFlags::SHADER_SAMPLED_READ,
-                        ImageLayout::Undefined,
-                        ImageLayout::ShaderReadOnlyOptimal,
-                    )],
-                    ..Default::default()
-                });
-            })?;
+            init_barriers.push(ImageBarrierDesc::full_range(
+                img.handle,
+                ImageAspect::COLOR,
+                StageFlags::TOP_OF_PIPE,
+                AccessFlags::NONE,
+                StageFlags::COMPUTE_SHADER | StageFlags::FRAGMENT_SHADER,
+                AccessFlags::SHADER_SAMPLED_READ,
+                ImageLayout::Undefined,
+                ImageLayout::ShaderReadOnlyOptimal,
+            ));
             let s_slot =
                 bindless.register_sampled_image(img.view, ImageLayout::ShaderReadOnlyOptimal);
             let u_slot = bindless.register_storage_image(img.view);
@@ -217,6 +219,15 @@ impl RvtGpuVolume {
             } else {
                 (None, u32::MAX, u32::MAX)
             };
+
+        if !init_barriers.is_empty() {
+            device.immediate_submit(|enc| {
+                enc.pipeline_barrier(&BarrierPlan {
+                    image_barriers: init_barriers,
+                    ..Default::default()
+                });
+            })?;
+        }
 
         Ok(Self {
             desc,
@@ -513,6 +524,10 @@ impl RvtGpuRuntime {
                     old.retire_slots(bindless, cur_tl);
                     deletions.push(cur_tl, old);
                 }
+            }
+            if let Some(old_scratch) = self.scratch.take() {
+                old_scratch.retire_slots(bindless, cur_tl);
+                deletions.push(cur_tl, old_scratch);
             }
             let empty = GpuRvtVolumeTable::default();
             rvt_table_buf.write_mapped(0, bytemuck::bytes_of(&empty))?;

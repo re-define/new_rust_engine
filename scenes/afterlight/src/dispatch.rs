@@ -784,7 +784,7 @@ pub(super) fn install(
                     vz: v.z,
                 });
             }
-            crowd_board.publish_pedestrians(ped_probes_scratch.clone());
+            crowd_board.publish_pedestrians(&ped_probes_scratch);
         },
     );
 

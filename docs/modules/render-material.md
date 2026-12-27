@@ -29,7 +29,7 @@ crates/render-material/
 ```
 
 - **开放分箱注册表 `MaterialPassRegistry`**：默认注册 7 个内置分箱（`0 = PBR`, `1 = Toon`, `2 = Foliage`, `3 = Water`, `4 = Emitter`, `5 = Terrain`, `6 = PBR_Extended` [当启用 SSA `SurfaceProgram`、Alpha Cutout、`COVERAGE_PAIR` 或 `UV_LUT` 时自动从 Bin 0 分流至 Bin 6，使纯标准 PBR 保持极致寄存器占用]），同时允许通过 `add_material_systems_with(g, &registry)` 扩展自定义材质分箱。
-- **Push Constants**：`MaterialReservePush` (16 B)、`MaterialBinScatterPush` (24 B)、`MaterialBinPush` (40 B)、`MaterialResolvePush` (40 B)、`RvtRasterPush` (40 B)、`RvtFinalizePush` (64 B)。
+- **Push Constants（全部经 `assert_push_abi!` 与 SPIR-V 反射静态锁定）**：`MaterialReservePush` (16 B)、`MaterialBinScatterPush` (24 B)、`MaterialBinPush` (32 B)、`MaterialResolvePush` (40 B)、`RvtRasterPush` (40 B)、`RvtFinalizePush` (64 B)。
 
 ---
 

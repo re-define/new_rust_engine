@@ -1,5 +1,7 @@
 //! Shader ABI shared by the main and disocclusion systems.
+use crate::pipelines::shaders;
 use bytemuck::{Pod, Zeroable};
+use engine_render_core::assert_push_abi;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -9,7 +11,7 @@ pub(super) struct ScatterPush {
     pub(super) patch_count: u32,
     pub(super) max_instances: u32,
 }
-const _: () = assert!(std::mem::size_of::<ScatterPush>() == 24);
+assert_push_abi!(ScatterPush => shaders::GPU_SCENE_SCATTER_COMP_PUSH_BYTES);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -29,7 +31,7 @@ pub(super) struct CullPush {
     pub(super) pass_mode: u32,
     pub(super) static_low: u32,
 }
-const _: () = assert!(std::mem::size_of::<CullPush>() == 88);
+assert_push_abi!(CullPush => shaders::CULL_FRUSTUM_COMP_PUSH_BYTES);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -48,7 +50,7 @@ pub(super) struct HiZPush {
     pub(super) dst_offsets: [u32; 5],
     pub(super) _pad: u32,
 }
-const _: () = assert!(std::mem::size_of::<HiZPush>() == 80);
+assert_push_abi!(HiZPush => shaders::HIZ_BUILD_COMP_PUSH_BYTES);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -65,7 +67,11 @@ pub(super) struct GeometryPush {
     pub(super) visible_stride: u32,
     pub(super) pad: u32,
 }
-const _: () = assert!(std::mem::size_of::<GeometryPush>() == 72);
+assert_push_abi!(GeometryPush =>
+    shaders::GEOMETRY_VIS_VERT_PUSH_BYTES,
+    shaders::GEOMETRY_VIS_FRAG_PUSH_BYTES,
+    shaders::GEOMETRY_VIS_OPAQUE_FRAG_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -86,7 +92,7 @@ pub(super) struct ClusterInstPush {
     pub(super) hiz_height: u32,
     pub(super) hiz_footer_offset: u32,
 }
-const _: () = assert!(std::mem::size_of::<ClusterInstPush>() == 96);
+assert_push_abi!(ClusterInstPush => shaders::CLUSTER_INSTANCES_COMP_PUSH_BYTES);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -109,7 +115,7 @@ pub(super) struct ClusterBvhPush {
     pub(super) hiz_footer_offset: u32,
     pub(super) pass_mode: u32,
 }
-const _: () = assert!(std::mem::size_of::<ClusterBvhPush>() == 104);
+assert_push_abi!(ClusterBvhPush => shaders::CLUSTER_BVH_COMP_PUSH_BYTES);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -134,7 +140,7 @@ pub(super) struct ClusterOccPush {
     pub(super) max_vis_brick: u32,
     pub(super) pass_and_soft_cap: u32,
 }
-const _: () = assert!(std::mem::size_of::<ClusterOccPush>() == 128);
+assert_push_abi!(ClusterOccPush => shaders::CLUSTER_OCCLUSION_COMP_PUSH_BYTES);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -143,7 +149,7 @@ pub(super) struct DepthPrefixPush {
     pub(super) base_block: u32,
     pub(super) _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<DepthPrefixPush>() == 16);
+assert_push_abi!(DepthPrefixPush => shaders::BRICK_DEPTH_PREFIX_COMP_PUSH_BYTES);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -157,7 +163,7 @@ pub(super) struct DepthScatterPush {
     pub(super) max_items: u32,
     pub(super) _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<DepthScatterPush>() == 48);
+assert_push_abi!(DepthScatterPush => shaders::BRICK_DEPTH_SCATTER_COMP_PUSH_BYTES);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -173,7 +179,14 @@ pub(super) struct ClusterMeshPush {
     pub(super) count_word_idx: u32,
     pub(super) pass_bit: u32,
 }
-const _: () = assert!(std::mem::size_of::<ClusterMeshPush>() == 72);
+assert_push_abi!(ClusterMeshPush =>
+    shaders::CLUSTER_MESH_MESH_PUSH_BYTES,
+    shaders::CLUSTER_OPAQUE_MESH_PUSH_BYTES,
+    shaders::VIS_TRI_FRAG_PUSH_BYTES,
+    shaders::VIS_TRI_AUDIT_FRAG_PUSH_BYTES,
+    shaders::VIS_OPAQUE_FRAG_PUSH_BYTES,
+    shaders::VIS_OPAQUE_AUDIT_FRAG_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -187,7 +200,10 @@ pub(super) struct BrickMeshPush {
     pub(super) count_word_idx: u32,
     pub(super) pass_bit: u32,
 }
-const _: () = assert!(std::mem::size_of::<BrickMeshPush>() == 56);
+assert_push_abi!(BrickMeshPush =>
+    shaders::BRICK_MESH_MESH_PUSH_BYTES,
+    shaders::BRICK_FRAG_FRAG_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -201,7 +217,11 @@ pub(super) struct SoftRasterPush {
     pub(super) count_word_idx: u32,
     pub(super) pass_bit: u32,
 }
-const _: () = assert!(std::mem::size_of::<SoftRasterPush>() == 56);
+assert_push_abi!(SoftRasterPush =>
+    shaders::CLUSTER_SOFT_RAST_COMP_PUSH_BYTES,
+    shaders::CLUSTER_SOFT_RAST_AUDIT_COMP_PUSH_BYTES,
+    shaders::BRICK_SOFT_RAST_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -220,7 +240,7 @@ pub(super) struct ClusterTessPush {
     pub(super) max_split_patches: u32,
     pub(super) _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<ClusterTessPush>() == 88);
+assert_push_abi!(ClusterTessPush => shaders::CLUSTER_TESS_RAST_COMP_PUSH_BYTES);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -243,7 +263,11 @@ pub(super) struct PatchSplitPush {
     pub(super) max_split_patches: u32,
     pub(super) max_visible_patches: u32,
 }
-const _: () = assert!(std::mem::size_of::<PatchSplitPush>() == 112);
+assert_push_abi!(PatchSplitPush =>
+    shaders::TESS_SEED_OCCLUDED_COMP_PUSH_BYTES,
+    shaders::TESS_INIT_SPLIT_ARGS_COMP_PUSH_BYTES,
+    shaders::TESS_PATCH_SPLIT_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -262,4 +286,4 @@ pub(super) struct PatchRastPush {
     pub(super) count_word_idx: u32,
     pub(super) max_visible_patches: u32,
 }
-const _: () = assert!(std::mem::size_of::<PatchRastPush>() == 96);
+assert_push_abi!(PatchRastPush => shaders::TESS_PATCH_RASTERIZE_COMP_PUSH_BYTES);

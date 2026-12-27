@@ -1,34 +1,22 @@
 use crate::packages::StudioScene;
 use anyhow::Result;
-use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
 /// Offline Unified Tri+SGGX Voxel Cluster DAG Baker (`--bake-dags`):
 /// Builds the selected packages purely on CPU (zero Vulkan device or GPU threads),
-/// deduplicates all DAG-eligible `MeshAsset`s by content hash, and delegates parallel
-/// `.ndag`/`.vtex` baking to `engine-baker`.
+/// deduplicates all DAG-eligible `MeshAsset`s and material textures across scenes via
+/// `engine_baker::OfflineBaker`, and persists `.ndag`/`.vtex` caches.
 pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Result<()> {
     let t_all = Instant::now();
     let baked_dir = assets_root.join("baked_dag");
     let vtex_dir = assets_root.join("baked_vtex");
-    std::fs::create_dir_all(&baked_dir)?;
-    std::fs::create_dir_all(&vtex_dir)?;
+    let mut baker = engine_baker::OfflineBaker::new(baked_dir.clone(), vtex_dir.clone())?;
     println!(
         "=== NewRustEngine Offline Unified SGGX DAG + Compressed SVT (.vtex) Baker (Pure CPU) ==="
     );
     println!("DAG Dir : {}", baked_dir.display());
     println!("VTEX Dir: {}", vtex_dir.display());
-
-    let mut seen_hashes: HashSet<u64> = HashSet::new();
-    let mut reports = Vec::new();
-    let mut total_baked = 0u32;
-    let mut total_hits = 0u32;
-    let mut total_foliage_dags = 0u32;
-    let mut total_root_pages = 0u64;
-    let mut total_stream_pages = 0u64;
-    let mut total_vtex_baked = 0u32;
-    let mut total_vtex_hits = 0u32;
 
     for scene in scenes {
         let t_scene = Instant::now();
@@ -49,23 +37,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
             );
         }
 
-        let summary = engine_baker::bake_assets_for_registry(
-            &ctx.assets,
-            &ctx.workers,
-            &baked_dir,
-            &vtex_dir,
-            &mut seen_hashes,
-        )?;
-
-        total_baked += summary.baked_dags;
-        total_hits += summary.hit_dags;
-        total_foliage_dags += summary.voxel_dags;
-        total_root_pages += summary.root_pages;
-        total_stream_pages += summary.stream_pages;
-        total_vtex_baked += summary.vtex_baked;
-        total_vtex_hits += summary.vtex_hits;
-        reports.extend(summary.csv_rows);
-
+        let summary = baker.bake_registry(&ctx.assets, &ctx.workers)?;
         println!(
             "  [{:<34}] {:3} unique NDAG v13 ({:3} baked, {:3} hits) | {:2} SGGX | {:3} root + {:4} stream pgs | {:2} VTEX ({} baked, {} hits) in {:.2}s",
             scene.label(),
@@ -82,7 +54,7 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
         );
     }
 
-    let index = engine_baker::write_mesh_cost_inventory(&baked_dir, &mut reports)?;
+    let index = baker.finish_inventory()?;
     println!("Mesh inventory  {}", index.display());
 
     let (ndag_files, ndag_bytes) = engine_baker::count_cached_ext(&baked_dir, "ndag");
@@ -90,13 +62,13 @@ pub(super) fn run_bake_dags(assets_root: &Path, scenes: Vec<StudioScene>) -> Res
     println!(
         "=== Offline Bake Complete in {:.2}s | NDAG v13 Fresh: {} Hits: {} | VTEX Fresh: {} Hits: {} | SGGX: {} | Pages: {} root + {} stream ===",
         t_all.elapsed().as_secs_f32(),
-        total_baked,
-        total_hits,
-        total_vtex_baked,
-        total_vtex_hits,
-        total_foliage_dags,
-        total_root_pages,
-        total_stream_pages,
+        baker.total_baked,
+        baker.total_hits,
+        baker.total_vtex_baked,
+        baker.total_vtex_hits,
+        baker.total_voxel_dags,
+        baker.total_root_pages,
+        baker.total_stream_pages,
     );
     println!(
         "Disk Footprint  : {} .ndag files (all cached versions) ({:.2} MiB) + {} .vtex files ({:.2} MiB)",

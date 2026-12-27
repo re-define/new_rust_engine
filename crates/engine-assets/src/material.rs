@@ -44,18 +44,25 @@ impl Asset for TextureSet {
     const TYPE_NAME: &'static str = "TextureSet";
 }
 impl MaterialAsset {
-    pub fn texture_ids(&self) -> [AssetId; 8] {
+    /// Canonical 8 texture slots paired with their declared [`crate::TextureUsage`].
+    /// Single source of truth shared by offline `.vtex` baking and runtime `SurfacePool`.
+    pub fn texture_slots(&self) -> [(Option<AssetHandle<TextureAsset>>, crate::TextureUsage); 8] {
+        use crate::TextureUsage::*;
         [
-            self.albedo_tex,
-            self.normal_tex,
-            self.orm_tex,
-            self.uv_lut_tex,
-            self.detail_tex_a,
-            self.detail_tex_b,
-            self.detail_tex_c,
-            self.displacement_tex,
+            (self.albedo_tex, self.albedo_usage()),
+            (self.normal_tex, NormalMap),
+            (self.orm_tex, LinearData),
+            (self.uv_lut_tex, LutPalette),
+            (self.detail_tex_a, Color),
+            (self.detail_tex_b, Color),
+            (self.detail_tex_c, Color),
+            (self.displacement_tex, LinearData),
         ]
-        .map(|h| h.map_or(AssetId::INVALID, |v| v.id))
+    }
+
+    pub fn texture_ids(&self) -> [AssetId; 8] {
+        self.texture_slots()
+            .map(|(h, _)| h.map_or(AssetId::INVALID, |v| v.id))
     }
 }
 impl MaterialKey {

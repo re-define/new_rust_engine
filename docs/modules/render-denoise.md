@@ -28,7 +28,7 @@ crates/render-denoise/
     └── schedule.rs  # add_shadow_filter / add_diffuse_filter / add_reflection_filter 注册入口
 ```
 
-- **Push Constants**：`DenoisePush` (**56 B**)、`temporal::Push` (**72 B**)。
+- **Push Constants（全部经 `assert_push_abi!` 与 SPIR-V 反射静态锁定）**：`DenoisePush` (**56 B**)、`temporal::Push` (**72 B**)。
 
 ---
 

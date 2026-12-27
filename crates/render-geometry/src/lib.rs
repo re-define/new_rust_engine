@@ -179,7 +179,6 @@ impl Geometry<'_> {
         let fb = self.fb;
         for (name, buffer) in [
             ("ClearVisBuffer64", &self.scene.viewport.targets.vis64_buf),
-            ("ClearBrickDepthBucketsBuf", &fb.brick_depth_buckets_buf),
             ("ClearGpuFeedbackBuf", &fb.feedback_buf),
             ("ClearClusterArgsBuf", &fb.cluster_args_buf),
             ("ClearGeomFeedbackBuf", &fb.geom_feedback_buf),
@@ -188,8 +187,12 @@ impl Geometry<'_> {
             let id = self.gpu.track_buffer(buffer.handle);
             self.gpu.fill_buffer(name, id, 0);
         }
-        // Reset the 4 `GpuOnly` indirect draw argument buffers directly on GPU from the
-        // cached template (zero per-frame CPU `write_mapped` and fast GDDR7 atomics!).
+        if self.scene.has_voxel_bricks() {
+            let id = self.gpu.track_buffer(fb.brick_depth_buckets_buf.handle);
+            self.gpu.fill_buffer("ClearBrickDepthBucketsBuf", id, 0);
+        }
+        // Reset the primary visibility `GpuOnly` indirect draw argument buffers directly on GPU
+        // from the cached template (`indirect_near/far_buf` are owned and reset by `render-shadow`).
         if !self.scene.world.draw_batches.is_empty() {
             let byte_len = (self.scene.world.draw_batches.len()
                 * std::mem::size_of::<engine_render_core::gpu_scene::DrawIndexedIndirectCmd>())
@@ -198,8 +201,6 @@ impl Geometry<'_> {
             for (name, dst) in [
                 ("ResetIndirectMain", &fb.indirect_main_buf),
                 ("ResetIndirectPass2", &fb.indirect_pass2_buf),
-                ("ResetIndirectNear", &fb.indirect_near_buf),
-                ("ResetIndirectFar", &fb.indirect_far_buf),
             ] {
                 let dst_id = self.gpu.track_buffer(dst.handle);
                 self.gpu.copy_buffer(name, tmpl, dst_id, byte_len);

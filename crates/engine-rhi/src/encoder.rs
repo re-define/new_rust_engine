@@ -164,6 +164,7 @@ pub struct DeviceCapabilities {
     pub task_shader: bool,
     pub int64_atomics: bool,
     pub bc_compression: bool,
+    pub r11g11b10_storage: bool,
     pub max_push_constants_size: u32,
     pub ray_tracing: RayTracingCapabilities,
 }

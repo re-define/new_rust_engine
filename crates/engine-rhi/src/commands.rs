@@ -162,7 +162,7 @@ pub trait ExternalKernel: Send + Sync {
 pub struct ExternalDispatch {
     pub kernel: Box<dyn ExternalKernel>,
     pub fallback_pipeline: PipelineHandle,
-    pub fallback_push: Vec<u8>,
+    pub fallback_push: PushConstants,
     pub groups: [u32; 3],
 }
 
@@ -369,8 +369,6 @@ impl RhiFramePacket {
     /// Validate submission invariants before reserving timeline values. Ensures the final graphics
     /// signal transitively covers ALL outstanding AsyncCompute and Transfer batches.
     pub fn prepare_submission(&mut self) -> anyhow::Result<()> {
-        let mut pending_compute: Vec<usize> = Vec::new();
-        let mut pending_transfer: Vec<usize> = Vec::new();
         let mut signaled = Vec::new();
         for (i, batch) in self.batches.iter().enumerate() {
             for &(source, _) in &batch.wait_batches {
@@ -378,15 +376,6 @@ impl RhiFramePacket {
                     source < i && self.batches[source].needs_signal,
                     "batch {i} waits on invalid producer {source}"
                 );
-                if batch.queue == RhiQueueKind::Graphics {
-                    pending_compute.retain(|&c| c > source);
-                    pending_transfer.retain(|&t| t > source);
-                }
-            }
-            match batch.queue {
-                RhiQueueKind::AsyncCompute => pending_compute.push(i),
-                RhiQueueKind::Transfer => pending_transfer.push(i),
-                RhiQueueKind::Graphics => {}
             }
             anyhow::ensure!(
                 batch.used_split_events as usize <= batch.passes.len(),
@@ -443,24 +432,125 @@ impl RhiFramePacket {
                 used_split_events: 0,
             });
         }
-        // Join the latest unjoined compute and transfer batches into the final graphics batch so
-        // the frame's graphics_timeline signal strictly orders all queues before frame retirement.
-        if let Some(&last_c) = pending_compute.last() {
-            self.batches[last_c].needs_signal = true;
-            self.batches
-                .last_mut()
-                .unwrap()
-                .wait_batches
-                .push((last_c, StageFlags::ALL_COMMANDS));
+        // Compute exact transitive reachability backward from the final Graphics batch across both
+        // explicit cross-queue waits and same-queue FIFO order, then join any uncovered AsyncCompute
+        // or Transfer tails so the final Graphics timeline signal covers every queue before retirement.
+        let n = self.batches.len();
+        let last = n - 1;
+        let mut prev_same_queue = vec![None; n];
+        let mut last_on_queue = [None; 3];
+        for (i, b) in self.batches.iter().enumerate() {
+            let q = match b.queue {
+                RhiQueueKind::Graphics => 0,
+                RhiQueueKind::AsyncCompute => 1,
+                RhiQueueKind::Transfer => 2,
+            };
+            prev_same_queue[i] = last_on_queue[q];
+            last_on_queue[q] = Some(i);
         }
-        if let Some(&last_t) = pending_transfer.last() {
-            self.batches[last_t].needs_signal = true;
-            self.batches
-                .last_mut()
-                .unwrap()
+        let mut covered = vec![false; n];
+        let propagate = |start: usize, batches: &[RhiSubmitBatch], covered: &mut [bool]| {
+            covered[start] = true;
+            for i in (0..=start).rev() {
+                if !covered[i] {
+                    continue;
+                }
+                if let Some(prev) = prev_same_queue[i] {
+                    covered[prev] = true;
+                }
+                for &(src, _) in &batches[i].wait_batches {
+                    covered[src] = true;
+                }
+            }
+        };
+        propagate(last, &self.batches, &mut covered);
+        loop {
+            let last_c = (0..n)
+                .rev()
+                .find(|&i| self.batches[i].queue == RhiQueueKind::AsyncCompute && !covered[i]);
+            let last_t = (0..n)
+                .rev()
+                .find(|&i| self.batches[i].queue == RhiQueueKind::Transfer && !covered[i]);
+            let Some(join_idx) = last_c.max(last_t) else {
+                break;
+            };
+            self.batches[join_idx].needs_signal = true;
+            self.batches[last]
                 .wait_batches
-                .push((last_t, StageFlags::ALL_COMMANDS));
+                .push((join_idx, StageFlags::ALL_COMMANDS));
+            propagate(join_idx, &self.batches, &mut covered);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_batch(queue: RhiQueueKind, wait_batches: Vec<(usize, StageFlags)>, needs_signal: bool) -> RhiSubmitBatch {
+        RhiSubmitBatch {
+            queue,
+            passes: Vec::new(),
+            wait_batches,
+            needs_signal,
+            used_split_events: 0,
+        }
+    }
+
+    #[test]
+    fn prepare_submission_preserves_independent_transfer_join_when_graphics_waits_only_compute() {
+        let mut packet = RhiFramePacket {
+            resources: None,
+            frame_index: 1,
+            transfer_copies: Vec::new(),
+            image_copies: Vec::new(),
+            batches: vec![
+                empty_batch(RhiQueueKind::Transfer, vec![], false),
+                empty_batch(RhiQueueKind::AsyncCompute, vec![], true),
+                empty_batch(
+                    RhiQueueKind::Graphics,
+                    vec![(1, StageFlags::ALL_COMMANDS)],
+                    false,
+                ),
+            ],
+            present_blit_src: None,
+        };
+        packet.prepare_submission().unwrap();
+        assert!(packet.batches[0].needs_signal);
+        assert!(
+            packet.batches[2]
+                .wait_batches
+                .iter()
+                .any(|&(src, _)| src == 0),
+            "independent Transfer batch 0 must still be joined into final Graphics batch"
+        );
+    }
+
+    #[test]
+    fn prepare_submission_elides_transfer_join_when_transitively_covered_by_compute() {
+        let mut packet = RhiFramePacket {
+            resources: None,
+            frame_index: 2,
+            transfer_copies: Vec::new(),
+            image_copies: Vec::new(),
+            batches: vec![
+                empty_batch(RhiQueueKind::Transfer, vec![], true),
+                empty_batch(
+                    RhiQueueKind::AsyncCompute,
+                    vec![(0, StageFlags::ALL_COMMANDS)],
+                    true,
+                ),
+                empty_batch(
+                    RhiQueueKind::Graphics,
+                    vec![(1, StageFlags::ALL_COMMANDS)],
+                    false,
+                ),
+            ],
+            present_blit_src: None,
+        };
+        packet.prepare_submission().unwrap();
+        assert_eq!(packet.batches[2].wait_batches.len(), 1);
+        assert_eq!(packet.batches[2].wait_batches[0].0, 1);
     }
 }

@@ -13,9 +13,8 @@
 1. **`System -> Emitter -> Module Stack -> Renderer` 声明式特效模型（`asset`）**：支持循环/单次发射器、三路发射率（瞬时 Burst / 每秒 Rate / 每米移动 Per-Meter）、6 类生成形状（点/球/环面/圆锥/盒/圆柱）、4 节点颜色与尺寸曲线、力场模块栈（重力、阻尼、3D Curl Noise、绕轴漩涡、点吸引子、地面弹性反弹）以及 Sprite（7 种程序化 SDF 形态）、Ribbon 与动态光源三类渲染器。
 2. **零耦合事件通道（`VfxDataChannel`）**：动画通知（UAF）、移动与战斗逻辑仅向通道压入 `VfxBurstEvent` 或 `VfxLightningEvent`，无需直接持有渲染或 GPU 资源引用。
 3. **完整声明式资产管线与零延迟绑骨丝带（`runtime`）**：
-   - `VfxWorld` 采用 $O(1)$ 代际槽位表（`slots` / `free_slots` / `active_slots`，`VfxInstanceHandle` 打包 `(generation << 32) | slot_idx`）管理实例与精确 `max_particle_life_remaining_s` 存活跟踪（替代 180 帧硬编码驻留猜测）；完整支持 `VfxRenderer::Sprite` / `VfxRenderer::Ribbon` / `VfxRenderer::Light`、`SimSpace::World / Local`、`SimTarget::GpuCompute / Stateless`、实体挂载系统与视距外裁剪防补发；
-   - 在 `BoneSockets` 更新后同步采样附着实体与武器根部/剑尖双轨大世界坐标，执行均匀三次 Catmull-Rom 曲面细分生成平滑刀光网格，并在 `tick_and_compile` 中统一转换为相机相对 FP32 坐标交付 `render-effects::NiagaraStage`。
-4. **内置战斗技能特效预设库（`presets`）**：提供烈焰斩击、雷霆冲刺、奥术蓄力法阵、新星震地与双螺旋风涡 5 套多发射器组合特效。
+   - `VfxWorld` 采用 $O(1)$ 代际槽位表（`slots` / `free_slots` / `active_slots`，`VfxInstanceHandle` 打包 `(generation << 32) | slot_idx`）管理实例与精确 `max_particle_life_remaining_s` 存活跟踪（替代 180 帧硬编码驻留猜测）；完整支持 `VfxRenderer::Sprite` / `VfxRenderer::Ribbon` / `VfxRenderer::Light`、`SimSpace::World / Local`、`SimTarget::GpuCompute / Stateless`、实体挂载系统与视距外裁剪防补发；仅给含 `VfxRenderer::Sprite` 的发射器分配 GPU 持久发射器槽，并在实体销毁时清理对应附着丝带（配合 `VfxFramePacket::has_gpu_work()` 短路零粒子/丝带帧的 Niagara Pass）；
+   - 在 `BoneSockets` 更新后同步采样附着实体与武器根部/剑尖双轨大世界坐标，执行均匀三次 Catmull-Rom 曲面细分生成平滑刀光网格，并在 `tick_and_compile` 中统一转换为相机相对 FP32 坐标交付 `render-effects::NiagaraStage`；场景特定战斗技能预设已迁出至 `scenes/afterlight/src/combat/vfx_presets.rs`，确保 `engine-vfx` 保持 100% 领域无关。
 
 ---
 
@@ -23,11 +22,13 @@
 
 ```text
 crates/engine-vfx/src/
-├── lib.rs         # 公共类型与常量重导出
-├── asset.rs       # VfxSystemAsset, VfxEmitterAsset, ColorCurve4, SizeCurve4, EmitterSpawn, ForceModules, RendererSpecs
-├── gpu_types.rs   # GPU 容量常量与 #[repr(C)] Pod ABI 结构体 (GpuVfxParticle, GpuVfxEmitterDesc, GpuVfxSpawnBatch, GpuVfxRibbonQuad)
-├── runtime.rs     # VfxDataChannel, VfxWorld, 三路发射累加器, Catmull-Rom 双边丝带细分, 闪电弧构建与 tick_and_compile
-└── presets.rs     # 5 套多发射器战斗技能特效资产构建函数
+├── lib.rs             # 公共类型与常量重导出
+├── asset.rs           # VfxSystemAsset, VfxEmitterAsset, ColorCurve4, SizeCurve4, EmitterSpawn, ForceModules, RendererSpecs
+├── gpu_types.rs       # GPU 容量常量与 #[repr(C)] Pod ABI 结构体 (GpuVfxParticle, GpuVfxEmitterDesc, GpuVfxSpawnBatch, GpuVfxRibbonQuad, VfxFramePacket::has_gpu_work)
+└── runtime/
+    ├── mod.rs         # VfxDataChannel, VfxWorld, 代际实例管理、三路发射累加器与附着丝带生命周期
+    ├── compile.rs     # Catmull-Rom 双边丝带细分、闪电弧构建与 tick_and_compile 相机相对编译
+    └── tests.rs       # 发射器、丝带、实体清理与 VfxFramePacket 单元测试
 ```
 
 ---

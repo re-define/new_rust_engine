@@ -16,6 +16,12 @@ macro_rules! define_products {
                 $(const ASYNC_COMPUTE: bool = $is_async;)?
             }
         )*
+
+        /// Single source of truth for transient image products eligible for `AsyncCompute` overlap,
+        /// derived automatically from every product annotated with `async = true` above.
+        pub const ASYNC_COMPUTE_PRODUCTS: &[&str] = &[
+            $($(if $is_async { $str } else { "" },)?)*
+        ];
     };
 }
 
@@ -209,30 +215,6 @@ pub mod prod {
         Readback            => "Readback";
         Feedback            => "Feedback";
     }
-
-    /// Single source of truth for transient image products eligible for `AsyncCompute` overlap.
-    pub const ASYNC_COMPUTE_PRODUCTS: &[&str] = &[
-        CloudDensity::NAME,
-        Transmittance::NAME,
-        MultiScatter::NAME,
-        SkyView::NAME,
-        SkyAerial::NAME,
-        SkySH::NAME,
-        SkyPrefilter::NAME,
-        RawAO::NAME,
-        AO::NAME,
-        LightGrid::NAME,
-        WorldLampGrid::NAME,
-        WorldLightGrid::NAME,
-        WorldAllocator::NAME,
-        WorldRetired::NAME,
-        WorldDirectory::NAME,
-        NiagaraVfx::NAME,
-        PcgPoints::NAME,
-        ParticleEnergy::NAME,
-        Histogram::NAME,
-        Exposure::NAME,
-    ];
 }
 
 /// Compile-time typed key for shared GPU compute / transient buffers, binding a logical name
@@ -384,6 +366,13 @@ pub mod buf {
     pub const VSM_CLUSTER_CANDIDATES: BufferKey<[u32; 4]> = BufferKey::new("VsmClusterCandidates");
     pub const VSM_NEAR_TRIANGLES: BufferKey<[u32; 2]> = BufferKey::new("VsmNearTriangles");
     pub const VSM_FAR_TRIANGLES: BufferKey<[u32; 2]> = BufferKey::new("VsmFarTriangles");
+
+    // Intra-frame UE6 Niagara GPU sorting & draw-list scratch buffers (TransientBufferPool-aliased)
+    pub const NIAGARA_ALIVE_ALPHA: BufferKey<u32> = BufferKey::new("NiagaraAliveAlpha");
+    pub const NIAGARA_ALIVE_ALPHA_UNSORTED: BufferKey<[u32; 2]> =
+        BufferKey::new("NiagaraAliveAlphaUnsorted");
+    pub const NIAGARA_ALPHA_BUCKETS: BufferKey<u32> = BufferKey::new("NiagaraAlphaDepthBuckets");
+    pub const NIAGARA_ALIVE_ADD: BufferKey<u32> = BufferKey::new("NiagaraAliveAdd");
 }
 
 /// Maximum Dual-Kawase bloom mip chain depth exposed via [`BloomSlot`].

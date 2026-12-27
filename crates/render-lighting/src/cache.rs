@@ -55,7 +55,17 @@ struct WorldUpdate {
     reflections: u32,
     _pad: u32,
 }
-const _: () = assert!(size_of::<WorldUpdate>() == 112);
+engine_render_core::assert_push_abi!(WorldUpdate =>
+    crate::pipelines::shaders::WC_BEGIN_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::WC_RETIRE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::WC_DEFRAG_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::WC_PROPAGATE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::WC_RESOLVE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::WC_PLACE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::WC_DIRECT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::WC_PLACE_RT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::WC_DIRECT_RT_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy)]
 struct Work {
@@ -150,7 +160,7 @@ impl RenderSystem for LightingCache {
         let scene = &env.gpu_scene;
         let t = &scene.viewport.targets;
         let f = env.frame_buffers();
-        let p = crate::pipelines::LightingPipelines::get(env)?;
+        let p = crate::pipelines::WorldCachePipelines::get(env)?;
         let mut buffers = vec![(
             cache.id,
             if matches!(self, Propagate) {

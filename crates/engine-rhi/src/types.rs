@@ -266,8 +266,6 @@ pub enum StoreOp {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ClearColorValue {
     Float([f32; 4]),
-    Int([i32; 4]),
-    Uint([u32; 4]),
 }
 
 impl Default for ClearColorValue {

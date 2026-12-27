@@ -157,11 +157,18 @@ pub struct VfxFramePacket {
 }
 
 impl VfxFramePacket {
+    /// True when this packet carries GPU sprite/ribbon simulation or raster work.
+    #[inline]
+    pub fn has_gpu_work(&self) -> bool {
+        !self.emitters.is_empty()
+            || !self.spawns.is_empty()
+            || !self.ribbon_quads.is_empty()
+            || self.max_particle_life_remaining_s > 0.0
+    }
+
+    /// True when this packet has neither GPU particle/ribbon work nor dynamic VFX lights.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.emitters.is_empty()
-            && self.spawns.is_empty()
-            && self.ribbon_quads.is_empty()
-            && self.max_particle_life_remaining_s <= 0.0
+        !self.has_gpu_work() && self.dynamic_lights.is_empty()
     }
 }

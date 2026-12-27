@@ -79,7 +79,7 @@ crates/engine-assets/src/
 - **`GpuSkinVertex`（8 B，`#[repr(C)]`）**：仅对带骨骼网格分配侧流：`joints_u8x4: u32` + `weights_u8x4: u32`（4 路 `u8` 权重经 `quantize_weights_u8` 保证严格求和为 `255`）。
 - **`MaterialAsset`、`MaterialFlags(u32)` 与 `ShadingModel(u16)`**：
   - 内置 `ShadingModel`：`0 = PBR`, `1 = TOON`, `2 = FOLIAGE`, `3 = WATER`, `4 = EMITTER`, `5 = TERRAIN`；外部插件通过 `MaterialSchemaRegistry` 从 `FIRST_CUSTOM = 16` 起动态分配。
-  - 含 8 个纹理槽（`albedo_tex`, `normal_tex`, `orm_tex`, `uv_lut_tex`, `detail_tex_a/b/c`, `displacement_tex`）、`OpticalLayers`（清漆、各向异性、折射率 `ior`、透射厚度与 Beer-Lambert 吸收系数）、可选 `Arc<SurfaceProgram>` 以及 Nanite 细分参数（`displacement_scale`, `displacement_center`, `max_tess_factor`）。
+  - 含 8 个纹理槽（`albedo_tex`, `normal_tex`, `orm_tex`, `uv_lut_tex`, `detail_tex_a/b/c`, `displacement_tex`，统一通过单源真值 `MaterialAsset::texture_slots()` 枚举）、`OpticalLayers`（清漆、各向异性、折射率 `ior`、透射厚度与 Beer-Lambert 吸收系数）、装箱 `coverage: Option<Box<CoverageProxy>>`、可选 `Arc<SurfaceProgram>` 以及 Nanite 细分参数（`displacement_scale`, `displacement_center`, `max_tess_factor`）；`bcn` 编码器内置 256 项 `srgb_u8_to_linear` 查表加速。
   - `MaterialKey { base, parameters, textures }` 支持材质变体按稳定 `AssetId` 共享底层资产并写时复制覆写，实例 `tint` 独立传递而不派生新 GPU 材质。
 - **`GpuWorldSurfaceParams`（128 B，`#[repr(C)]`）**：8 个 `[f32; 4]` 承载三平面贴图缩放、海拔积雪/覆层、岩层坡度掩码、湿度、SVT Mip 偏移与帧步长。
 

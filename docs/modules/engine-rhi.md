@@ -21,12 +21,12 @@
 
 ```text
 crates/engine-rhi/src/
-├── lib.rs       # 顶层扁平 pub use 导出门面
+├── lib.rs       # 顶层扁平 pub use 导出门面与统一 align_up_u64 辅助
 ├── handles.rs   # define_handle! 8 类 64-bit 不透明句柄与 WHOLE_SIZE / REMAINING_* 哨兵常量
-├── types.rs     # Extent/Rect, 25 种像素 Format, BufferUsage/ImageUsage, 64-bit StageFlags/AccessFlags, 128B PushConstants
-├── commands.rs  # BarrierPlan, DynamicRenderingPassDesc, 13 种 CompiledPassSubmit, RhiFramePacket 与 ResourceAuditFrame
+├── types.rs     # Extent/Rect, 25 种像素 Format, BufferUsage/ImageUsage, 64-bit StageFlags/AccessFlags, 128B PushConstants, ClearColorValue::Float
+├── commands.rs  # BarrierPlan, DynamicRenderingPassDesc, 13 种 CompiledPassSubmit (ExternalDispatch 内联 PushConstants), RhiFramePacket (精确反向传递等待规约) 与 ResourceAuditFrame
 ├── device.rs    # RhiBufferDesc, RhiImageDesc, RhiBuffer, RhiImage 与 RhiDevice 后端无关设备分配契约
-├── encoder.rs   # RenderEncoder, ImmediateEncoder, NativeDeviceHandle, RayTracingTier/RayTracingBackend, DeviceCapabilities
+├── encoder.rs   # RenderEncoder, ImmediateEncoder, NativeDeviceHandle, RayTracingTier/RayTracingBackend, DeviceCapabilities (含 r11g11b10_storage)
 ├── pipeline.rs  # RhiPipelineBuilder, GraphicsPipelineDesc (默认 Reverse-Z GreaterOrEqual), ComputePipelineDesc, SpecializationEntry
 ├── surface.rs   # AcquireStatus, PresentMode (默认 Mailbox), SurfaceColorSpace, SDR/HDR10 SwapchainConfig
 └── mock.rs      # MockRhiDevice, MockRhiBuffer, MockRhiImage, MockRenderEncoder, MockImmediateEncoder 与严格导入校验 MockResourceAudit

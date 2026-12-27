@@ -171,6 +171,10 @@ pub(super) fn hardware(
     if !indexed_cmds.is_empty() || dag_cmd.is_none() {
         let mut indexed_accesses = vec![
             (inst_buf_id, RdgBufferUsage::GraphicsStorageRead),
+            (
+                rdg.track_buffer(fb.skins_gpu_buf.handle),
+                RdgBufferUsage::GraphicsStorageRead,
+            ),
             (vis64_buf_id, RdgBufferUsage::GraphicsAtomicOverlap),
         ];
         if !batches.is_empty() {
@@ -213,9 +217,22 @@ pub(super) fn hardware(
     if let Some(cluster_cmd) = dag_cmd {
         let mut dag_accesses = vec![
             (inst_buf_id, RdgBufferUsage::GraphicsStorageRead),
+            (
+                rdg.track_buffer(fb.skins_gpu_buf.handle),
+                RdgBufferUsage::GraphicsStorageRead,
+            ),
             (vis64_buf_id, RdgBufferUsage::GraphicsAtomicOverlap),
             (cluster_args_buf_id, RdgBufferUsage::IndirectAndGraphicsRead),
         ];
+        scene.material_reads(rdg, &mut dag_accesses);
+        let mut dag_images = vec![RdgImageAccess::all(dep_id, RdgUsage::DepthAttachmentWrite)];
+        scene.rvt_read_accesses(
+            env.frame_slot(),
+            rdg,
+            &mut dag_images,
+            &mut dag_accesses,
+            RdgBufferUsage::GraphicsStorageRead,
+        );
         if env.config.geometry.raster_audit {
             dag_accesses.push((
                 rdg.track_buffer(fb.feedback_buf.handle),
@@ -241,7 +258,7 @@ pub(super) fn hardware(
         rdg.add_system(
             cluster_name,
             RdgQueue::Graphics,
-            vec![RdgImageAccess::all(dep_id, RdgUsage::DepthAttachmentWrite)],
+            dag_images,
             dag_accesses,
             GpuCommand::GraphicsSecondary {
                 rendering: make_rendering(load_op),
@@ -297,6 +314,7 @@ impl Geometry<'_> {
                     BufferRef::from(&scene.world.instances_gpu_buf),
                     ComputeStorageRead,
                 ),
+                (BufferRef::from(&fb.skins_gpu_buf), ComputeStorageRead),
                 (jobs, ComputeStorageRead),
                 (BufferRef::from(&fb.cluster_args_buf), args),
                 (

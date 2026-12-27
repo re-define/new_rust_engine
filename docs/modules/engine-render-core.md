@@ -46,7 +46,7 @@ crates/engine-render-core/
     ├── tessellation.rs          # 560+120 规范三角形非等边欧氏嵌入重网格化与 snap_at_edges 无裂缝查表器
     ├── snapshot.rs & snapshot/  # GPU 侧材质编码 encode_material_gpu、ShadowView 阴影投影基、CameraPacket 与编译期 ABI 断言（重导出 engine-render-api::snapshot 数据模型）
     ├── gpu_scene.rs & gpu_scene/ # 四层 GpuSceneCache、双端 131,072 持久实例池、增量 8x8x8 多分辨率空间哈希、帧缓冲与瞬态堆池
-    ├── ray_scene/               # 共享 PersistentRayPool (PTLAS 128 m 空间分区 cs_ptlas_emit + KHR TLAS cs_compact_tlas 压紧)、DagBlasPool (3 档 CLOD Cluster-BLAS)、DeformedMegaPool (统一蒙皮/风场 MegaGeometry) 与 KHR 静态/动态 BLAS 池
+    ├── ray_scene/               # 共享 PersistentRayPool (`persistent/{mod,gpu_ops,tests}.rs`, PTLAS 128 m 空间分区 cs_ptlas_emit + KHR TLAS cs_compact_tlas 压紧)、DagBlasPool (3 档 CLOD Cluster-BLAS)、DeformedMegaPool (统一蒙皮/风场 MegaGeometry) 与 KHR 静态/动态 BLAS 池
     ├── geometry_streaming/      # .ndag v13 固定偏移共享 64 KiB RootPage 子分配 (shared_root.rs)、Per-Page NV CLAS 与蒙皮模板紧缩池 (clas_pool.rs)、体素树粗三角保底常驻切面、投射误差前瞻预取、异步解码与原子 FixupChunk 水密割集更新
     └── virtual_texture/         # SVT 8 步时间渐进页表编码 + RVT 3 层地形虚拟纹理 8 帧脏页旋转与图章管理
 ```

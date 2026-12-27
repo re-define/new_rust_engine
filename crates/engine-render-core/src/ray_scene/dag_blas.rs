@@ -19,7 +19,7 @@ use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, MAX_FRAMES_IN_FLIGHT, MemoryClass, MemoryLocation,
     VulkanDevice,
     mega::{
-        AccelerationBuild, Bottom, BuildResources, ClusterBuildLimits, ClusterOpMode, ClusterType,
+        AccelerationBuild, Bottom, ClusterBuildLimits, ClusterOpMode, ClusterType,
         MoveObjectsInfo, NvIndirectBuild,
     },
 };
@@ -70,6 +70,7 @@ struct BlasSelectPush {
     job_count: u32,
     max_cluster_refs: u32,
 }
+crate::assert_push_abi!(BlasSelectPush => crate::shaders::BLAS_SELECT_COMP_PUSH_BYTES);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -87,6 +88,7 @@ struct BlasPlanMovePush {
     slab_capacity_blocks: u32,
     align_bytes: u32,
 }
+crate::assert_push_abi!(BlasPlanMovePush => crate::shaders::BLAS_PLAN_MOVE_COMP_PUSH_BYTES);
 
 struct BlasSlab {
     id: u32,
@@ -295,6 +297,8 @@ pub(crate) struct DagBlasPool {
     active_slab: Option<usize>,
     next_slab_id: u32,
     scratch: Option<BlasScratch>,
+    /// Grow-only per-flight-slot upload buffers avoiding per-rebuild `GpuBuffer` allocations.
+    jobs_upload: [Option<GpuBuffer>; MAX_FRAMES_IN_FLIGHT],
 }
 
 impl DagBlasPool {
@@ -336,6 +340,9 @@ impl DagBlasPool {
         }
         if let Some(sc) = &self.scratch {
             sc.declare(frame, site)?;
+        }
+        for up in self.jobs_upload.iter().flatten() {
+            frame.audit_buffer(up.handle, site, false)?;
         }
         Ok(())
     }
@@ -428,7 +435,6 @@ impl DagBlasPool {
         root_table_bda: u64,
         stream_table_bda: u64,
         pipes: BlasPipelines,
-        slot_resources: &mut BuildResources,
         frame_slot: usize,
         cur_tl: u64,
         deferred: &DeferredDeletionQueue,
@@ -539,18 +545,31 @@ impl DagBlasPool {
         }
 
         let raw_jobs: Vec<BlasSelectJob> = jobs.iter().map(|(j, _, _, _)| *j).collect();
-        let mut jobs_buf = GpuBuffer::new(
-            Arc::clone(d),
-            MemoryClass::RayTracing,
-            "DagBlasSelectJobs",
-            (raw_jobs.len() * size_of::<BlasSelectJob>()) as u64,
-            BufferUsage::STORAGE_BUFFER,
-            MemoryLocation::CpuToGpu,
-        )?;
+        let req_bytes = (raw_jobs.len() * size_of::<BlasSelectJob>()) as u64;
+        let up_slot = frame_slot % MAX_FRAMES_IN_FLIGHT;
+        if self.jobs_upload[up_slot]
+            .as_ref()
+            .is_none_or(|b| b.size < req_bytes)
+        {
+            let alloc_bytes = req_bytes
+                .max(64 * size_of::<BlasSelectJob>() as u64)
+                .next_power_of_two();
+            let buf = GpuBuffer::new(
+                Arc::clone(d),
+                MemoryClass::RayTracing,
+                "DagBlasSelectJobs",
+                alloc_bytes,
+                BufferUsage::STORAGE_BUFFER,
+                MemoryLocation::CpuToGpu,
+            )?;
+            if let Some(old) = self.jobs_upload[up_slot].replace(buf) {
+                deferred.push(retire_tl, old);
+            }
+        }
+        let jobs_buf = self.jobs_upload[up_slot].as_mut().unwrap();
         jobs_buf.write_mapped(0, bytemuck::cast_slice(&raw_jobs))?;
         let jobs_id = rdg.track_buffer(jobs_buf.handle);
         let jobs_base_bda = jobs_buf.device_address;
-        slot_resources.keep_buffer(jobs_buf);
 
         let table_bda = self.table_bda();
         let table_id = rdg.track_buffer(self.table_handle().unwrap());

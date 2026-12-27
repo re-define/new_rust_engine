@@ -365,14 +365,18 @@ impl<'scope, 'env> ScopedJobGraph<'scope, 'env> {
             bail!("cycle detected in ScopedJobGraph ({visited}/{n} nodes schedulable)");
         }
 
-        // Build compact atomic runtime DAG table shared across workers until `latch` hits 0.
+        // Build compact lock-free atomic runtime DAG table shared across workers until `latch` hits 0.
         struct RuntimeNode {
             name: &'static str,
             priority: JobPriority,
             remaining_deps: AtomicU32,
             dependents: Vec<usize>,
-            task: Mutex<Option<JobFn>>,
+            // Exclusive handoff guaranteed by `remaining_deps.fetch_sub(1, AcqRel) == 1` (or root).
+            task: std::cell::UnsafeCell<Option<JobFn>>,
         }
+        // SAFETY: `task` is read/taken strictly once by the unique thread whose `fetch_sub(1, AcqRel)`
+        // observes `1` (or on the spawning thread for root nodes with `indegree == 0`).
+        unsafe impl Sync for RuntimeNode {}
         struct RuntimeDag {
             nodes: Vec<RuntimeNode>,
             latch: Arc<ScopeLatch>,
@@ -395,7 +399,7 @@ impl<'scope, 'env> ScopedJobGraph<'scope, 'env> {
                 priority: node.priority,
                 remaining_deps: AtomicU32::new(indegree[idx]),
                 dependents: std::mem::take(&mut dependents[idx]),
-                task: Mutex::new(Some(erased)),
+                task: std::cell::UnsafeCell::new(Some(erased)),
             });
         }
 
@@ -411,7 +415,8 @@ impl<'scope, 'env> ScopedJobGraph<'scope, 'env> {
             idx: usize,
         ) -> Option<JobBox> {
             let node = &dag.nodes[idx];
-            let task = node.task.lock().take()?;
+            // SAFETY: Caller has exclusive ownership of `idx` (root node or `fetch_sub == 1`).
+            let task = unsafe { (*node.task.get()).take() }?;
             let priority = node.priority;
             let name = node.name;
             let dag_c = Arc::clone(dag);
@@ -423,7 +428,8 @@ impl<'scope, 'env> ScopedJobGraph<'scope, 'env> {
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| task(ctx))) {
                         dag_c.latch.record_panic(payload);
                     }
-                    let mut unlocked = Vec::new();
+                    let mut first_unlocked: Option<JobBox> = None;
+                    let mut extra_unlocked: Vec<JobBox> = Vec::new();
                     for &dep_idx in &dag_c.nodes[idx].dependents {
                         if dag_c.nodes[dep_idx]
                             .remaining_deps
@@ -431,11 +437,20 @@ impl<'scope, 'env> ScopedJobGraph<'scope, 'env> {
                             == 1
                             && let Some(job) = make_node_job(&shared_c, &dag_c, dep_idx)
                         {
-                            unlocked.push(job);
+                            if let Some(first) = first_unlocked.take() {
+                                extra_unlocked.push(first);
+                                extra_unlocked.push(job);
+                            } else if !extra_unlocked.is_empty() {
+                                extra_unlocked.push(job);
+                            } else {
+                                first_unlocked = Some(job);
+                            }
                         }
                     }
-                    if !unlocked.is_empty() {
-                        shared_c.enqueue_batch_local_or_global(unlocked);
+                    if let Some(single) = first_unlocked {
+                        shared_c.enqueue_local_or_global(single);
+                    } else if !extra_unlocked.is_empty() {
+                        shared_c.enqueue_batch_local_or_global(extra_unlocked);
                     }
                     dag_c.latch.complete_one();
                 }),

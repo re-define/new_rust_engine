@@ -17,7 +17,7 @@ use engine_render_core::{
 };
 use niagara::NiagaraStage;
 use particles::{ParticleStage, WorldScatter};
-use pipelines::EffectsPipelines;
+use pipelines::SkyEffectsPipelines;
 use reflections::Reflections;
 use transmission::Transmission;
 
@@ -35,14 +35,13 @@ struct EffectsPush {
     width: u32,
     height: u32,
 }
-const _: () = assert!(std::mem::size_of::<EffectsPush>() == 56);
+engine_render_core::assert_push_abi!(EffectsPush =>
+    pipelines::shaders::SKY_EFFECTS_COMP_PUSH_BYTES,
+);
 
 pub(crate) struct Atmosphere;
 
 impl RenderSystem for Atmosphere {
-    fn is_enabled(&self, _env: &RenderContext) -> bool {
-        true
-    }
     fn record(
         &self,
         env: &RenderContext,
@@ -61,7 +60,7 @@ impl RenderSystem for Atmosphere {
         let styl_bda = fb.stylized_buf.device_address;
         let w = env.gpu_scene.viewport.targets.width;
         let h = env.gpu_scene.viewport.targets.height;
-        let pipes = EffectsPipelines::get(env)?;
+        let pipes = SkyEffectsPipelines::get(env)?;
 
         let vis64_buf = rdg.track_buffer(env.gpu_scene.viewport.targets.vis64_buf.handle);
         let styl_buf = rdg.track_buffer(fb.stylized_buf.handle);

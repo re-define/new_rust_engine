@@ -19,9 +19,9 @@
 
 ```text
 crates/engine-procgen/src/
-├── lib.rs       # 公共符号重导出
+├── lib.rs       # 公共符号重导出与共享 TerrainSurface 高度/法线查询契约
 ├── rng.rs       # 确定性 64 位 LCG 伪随机数生成器 Rng (乘数 6364136223846793005)
-├── biome.rs     # BiomeLayerRule, PointPattern(Scatter/Grid), PoissonHashGrid 与 evaluate_pcg_chunk[_ex]
+├── biome.rs     # BiomeLayerRule, PointPattern(Scatter/Grid), 扁平侵入式链表 PoissonGrid (零 HashMap) 与 evaluate_pcg_chunk[_ex]
 └── higen.rs     # HiGenCellKey, HiGenTier, HiGenConfig, HiGenDelta, HiGenScheduler 多尺度增量生成调度器
 ```
 
@@ -29,12 +29,8 @@ crates/engine-procgen/src/
 
 ## 3. 核心数据结构与跨模块编码契约
 
-- **`HiGenCellKey::fast_geo_page_tag()` 命名空间隔离契约**：
-  - 对 `(tier, coord)` 做 `engine_core::splitmix64` 哈希后掩码至 **`0x2000_0000..=0x3fff_ffff`**：
-    ```rust
-    0x2000_0000 | ((h as u32) & 0x1fff_ffff)
-    ```
-  - 与 `.wcell` 区块主静态页（`page_tag == 0`）及 `DataLayerManager` 动态图层页（`0x4000_0000 | id`）在位空间上完全正交，可安全在同一 `World` 区块内独立挂载与卸载。
+- **`HiGenCellKey::fast_geo_page_tag()` 无碰撞位打包命名空间隔离契约**：
+  - 将 `(tier_index, coord)` 经无碰撞位打包编码至 **`0x2000_0000..=0x3fff_ffff`**（29 位空间内零哈希碰撞，与 `.wcell` 主静态页 `0` 及 `DataLayerManager` `0x4000_0000+` 完全正交），可安全在同一 `World` 区块内独立挂载与卸载。
 
 ---
 

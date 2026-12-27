@@ -14,23 +14,28 @@
 | `AssetId` | **8 B** | `#[repr(transparent)] pub struct AssetId(pub u64)` | `0` 为 `INVALID`；由规范化资产路径经确定性 FNV-1a / SplitMix64 导出。 |
 | `AssetHandle<T>` | **8 B** | `{ id: AssetId, _marker: PhantomData<fn() -> T> }` | 零运行时开销强类型句柄，编译期自动具备 `Copy + Send + Sync`（不要求 `T: Copy`）。 |
 | `EntityTags` | **16 B** | `#[repr(transparent)] pub struct EntityTags(pub u128)` | 低位存核心空间/移动性/可见性标志，高位存仿真域活跃位。 |
-| `Transform` | **48 B** | `pos:[f32;3] + pad:4B + rot:[f32;4] + scale:[f32;3] + pad:4B` | 相对所属世界区块（128 m Cell）原点的局部单精度刚体/缩放变换，16B SIMD 对齐。 |
+| `Transform` | **40 B** | `pos:[f32;3] (12B) + rot:[f32;4] (16B) + scale:[f32;3] (12B)` | 相对所属世界区块（128 m Cell）原点的局部单精度刚体/缩放变换（无死填充，使 64 KiB 块容量提升至 816 行）。 |
 | `EntityLocation` | **32 B** | `generation` + `block_id` + `page` + `source_packed(28b row\|4b layer)` + `chunk_xyz:[i16;3]` + `row_index:u16` + `table:u16` + `table_row:u16` + `flags:u8` + `activity_bits:u8` + `_reserved:u16` | 精确半个 64B 缓存行、零跨行分裂（`#[repr(C)]`，`±4,194 km @ 128 m`），单条 `EntityRegistry` 索引项从 44/48 B 紧缩至 32 B。 |
 
 ### 1.2 64 KiB `SpatialBlock` 缓存行对齐 SoA 布局（`engine-world/src/block_soa.rs`）
 
-`WorldMemoryArena` 一次性预分配 64B 对齐的连续物理块池（附 `allocated_bitmap: Vec<u64>` 实现 $O(1)$ 双重释放强断言，并提供排除头 64 B `BlockHeader` 的安全载荷视图 `block_payload` / `block_payload_mut`），每块固定 **`65,536 B`（64 KiB）**，容纳 **`736` 个实体**，每条 SoA 列首地址严格对齐 64-byte CPU Cache Line：
+`WorldMemoryArena` 一次性预分配 64B 对齐的连续物理块池（附 `allocated_bitmap: Vec<u64>` 实现 $O(1)$ 双重释放强断言，并提供排除头 64 B `BlockHeader` 的安全载荷视图 `block_payload` / `block_payload_mut`），每块固定 **`65,536 B`（64 KiB）**，容纳 **`816` 个实体**（利用率 99.7%），每条 SoA 列首地址严格对齐 64-byte CPU Cache Line：
 
 ```text
-Offset 0      [ BlockHeader (64 B, align 64): block_id, chunk_slot, archetype_id, count, next_block, version ]
-Offset 64     [ EntityId[736]       ( 5,888 B) — 8 B/row, swap_remove 稠密无空洞排列                          ]
-Offset 5952   [ EntityTags[736]     (11,776 B) — 16 B/row, block_metadata_mut 改仿真位不触发渲染块版本失效     ]
-Offset 17728  [ Transform[736]      (35,328 B) — 48 B/row, 区块局部 FP32 TRS                                 ]
-Offset 53056  [ BoundsSphere[736]   (11,776 B) — 16 B/row, [local_center_xyz, bounds_radius]                 ]
-Offset 64832  [ Tail Padding        (   704 B) — 对齐补齐至 65,536 B                                          ]
+Offset 0      [ BlockHeader (64 B, align 64): block_id, chunk_slot, archetype_id, count, capacity, version ]
+Offset 64     [ EntityId[816]       ( 6,528 B) — 8 B/row, swap_remove 稠密无空洞排列                          ]
+Offset 6592   [ EntityTags[816]     (13,056 B) — 16 B/row, block_metadata_mut 改仿真位不触发渲染块版本失效     ]
+Offset 19648  [ Transform[816]      (32,640 B) — 40 B/row, 区块局部 FP32 TRS (零填充)                         ]
+Offset 52288  [ BoundsSphere[816]   (13,056 B) — 16 B/row, [local_center_xyz, bounds_radius]                 ]
+Offset 65344  [ Tail Padding        (   192 B) — 对齐补齐至 65,536 B                                          ]
 ```
 
-### 1.3 32 KiB 分页 `Archetype` 与 `FastGeo` 自适应压缩簇（`engine-world`）
+### 1.3 渲染快照列与资产轻量布局（`engine-render-api` / `engine-assets`）
+
+- **`RenderTransform`（64 B）**：由 `position: DVec3` (24 B) + 预缩放 `rotation_scale: Mat3` (36 B) + 4 B 尾对齐构成（较旧 `DVec3 + Mat4` 96 B 缩减 33%，精确对齐单 64 B CPU 缓存行；`ExtractionCache` 的 `current_models`/`previous_models` 同步压缩为 `(DVec3, Mat3)`）。
+- **`MaterialAsset::coverage`**：`Option<Box<CoverageProxy>>` 装箱存储，避免未烘焙覆盖率代理的常规材质内联大结构体。
+
+### 1.4 32 KiB 分页 `Archetype` 与 `FastGeo` 自适应压缩簇（`engine-world`）
 
 - **32 KiB `Archetype` 组件页**：给定原型组件集合单行开销 $B_{\text{row}} = 8 + \sum_k (\operatorname{sizeof}(T_k) + 16\text{ [`ComponentTicks`]})$，每页容量取 $\le \lfloor 32768 / B_{\text{row}} \rfloor$ 的最大 2 的幂（上限 `512` 行）。每页附带 5 组 `[u64; 8]`（512-bit）`ActivityMasks` 与每列 512-bit 快速脏行掩码 `RowMask`；流式区块页与动态运行时页物理隔离，区块卸载直接整页 O(1) 回收。
 - **`FastGeoStaticCluster` 零实体静态簇**：

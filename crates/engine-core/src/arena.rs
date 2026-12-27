@@ -30,10 +30,8 @@ pub struct BlockHeader {
     pub archetype_id: u32,
     pub count: u16,
     pub capacity: u16,
-    pub next_block: u32,
-    pub _pad0: u32,
     pub version: u64,
-    pub _reserved: [u64; 4],
+    pub _reserved: [u64; 5],
 }
 
 const _: () = assert!(std::mem::size_of::<BlockHeader>() == 64);
@@ -137,10 +135,8 @@ impl WorldMemoryArena {
             archetype_id,
             count: 0,
             capacity,
-            next_block: u32::MAX,
-            _pad0: 0,
             version: header.version.wrapping_add(1),
-            _reserved: [0; 4],
+            _reserved: [0; 5],
         };
         Some(id)
     }
@@ -164,7 +160,6 @@ impl WorldMemoryArena {
         );
         let header = self.header_mut(id);
         header.count = 0;
-        header.next_block = u32::MAX;
         header.version = header.version.wrapping_add(1);
         self.allocated_bitmap[idx / 64] &= !bit;
         self.free_list.push(id);

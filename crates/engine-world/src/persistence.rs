@@ -22,7 +22,6 @@ use std::collections::{HashMap, HashSet};
 )]
 #[repr(u8)]
 pub enum AuthoredLayerKind {
-    Proxy = 1,
     Detail = 2,
     Shared = 3,
 }
@@ -30,7 +29,6 @@ pub enum AuthoredLayerKind {
 impl AuthoredLayerKind {
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
-            1 => Some(Self::Proxy),
             2 => Some(Self::Detail),
             3 => Some(Self::Shared),
             _ => None,

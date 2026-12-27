@@ -51,7 +51,7 @@ fn external_evaluation_requires_a_graphics_primary_and_fallback() {
         dispatch: ExternalDispatch {
             kernel: Box::new(Kernel),
             fallback_pipeline: PipelineHandle::from_raw(3),
-            fallback_push: vec![],
+            fallback_push: engine_rhi::PushConstants::EMPTY,
             groups,
         },
     };

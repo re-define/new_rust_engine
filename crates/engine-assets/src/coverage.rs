@@ -184,7 +184,7 @@ pub fn bake_coverage_pair(
         metal: mean.metal,
     };
     Ok([front, back].map(|m| MaterialAsset {
-        coverage: Some(filter),
+        coverage: Some(Box::new(filter)),
         ..m.clone()
     }))
 }

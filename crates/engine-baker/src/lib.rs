@@ -28,6 +28,72 @@ pub struct BakeSceneReport {
     pub csv_rows: Vec<String>,
 }
 
+/// Stateful cross-scene offline baker sharing `.ndag` content-hash and `.vtex` `(asset_id, usage)`
+/// deduplication sets across multiple scene registries so shared assets/textures bake at most once.
+pub struct OfflineBaker {
+    baked_dir: PathBuf,
+    vtex_dir: PathBuf,
+    seen_hashes: HashSet<u64>,
+    seen_tex_usage: HashSet<(u64, TextureUsage)>,
+    csv_rows: Vec<String>,
+    pub total_baked: u32,
+    pub total_hits: u32,
+    pub total_voxel_dags: u32,
+    pub total_root_pages: u64,
+    pub total_stream_pages: u64,
+    pub total_vtex_baked: u32,
+    pub total_vtex_hits: u32,
+}
+
+impl OfflineBaker {
+    pub fn new(baked_dir: PathBuf, vtex_dir: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&baked_dir)?;
+        std::fs::create_dir_all(&vtex_dir)?;
+        Ok(Self {
+            baked_dir,
+            vtex_dir,
+            seen_hashes: HashSet::new(),
+            seen_tex_usage: HashSet::new(),
+            csv_rows: Vec::new(),
+            total_baked: 0,
+            total_hits: 0,
+            total_voxel_dags: 0,
+            total_root_pages: 0,
+            total_stream_pages: 0,
+            total_vtex_baked: 0,
+            total_vtex_hits: 0,
+        })
+    }
+
+    pub fn bake_registry(
+        &mut self,
+        assets: &AssetRegistry,
+        workers: &WorkerPool,
+    ) -> Result<BakeSceneReport> {
+        let report = bake_assets_for_registry_inner(
+            assets,
+            workers,
+            &self.baked_dir,
+            &self.vtex_dir,
+            &mut self.seen_hashes,
+            &mut self.seen_tex_usage,
+        )?;
+        self.total_baked += report.baked_dags;
+        self.total_hits += report.hit_dags;
+        self.total_voxel_dags += report.voxel_dags;
+        self.total_root_pages += report.root_pages;
+        self.total_stream_pages += report.stream_pages;
+        self.total_vtex_baked += report.vtex_baked;
+        self.total_vtex_hits += report.vtex_hits;
+        self.csv_rows.extend(report.csv_rows.iter().cloned());
+        Ok(report)
+    }
+
+    pub fn finish_inventory(&mut self) -> Result<PathBuf> {
+        write_mesh_cost_inventory(&self.baked_dir, &mut self.csv_rows)
+    }
+}
+
 /// Deduplicate all DAG-eligible meshes in `assets` against `seen_hashes`, bake canonical
 /// CRC32-verified `.ndag` caches in parallel on `workers`, and bake all referenced material
 /// textures into `.vtex` archives.
@@ -37,6 +103,25 @@ pub fn bake_assets_for_registry(
     baked_dir: &Path,
     vtex_dir: &Path,
     seen_hashes: &mut HashSet<u64>,
+) -> Result<BakeSceneReport> {
+    let mut seen_tex_usage = HashSet::new();
+    bake_assets_for_registry_inner(
+        assets,
+        workers,
+        baked_dir,
+        vtex_dir,
+        seen_hashes,
+        &mut seen_tex_usage,
+    )
+}
+
+fn bake_assets_for_registry_inner(
+    assets: &AssetRegistry,
+    workers: &WorkerPool,
+    baked_dir: &Path,
+    vtex_dir: &Path,
+    seen_hashes: &mut HashSet<u64>,
+    seen_tex_usage: &mut HashSet<(u64, TextureUsage)>,
 ) -> Result<BakeSceneReport> {
     std::fs::create_dir_all(baked_dir)?;
     std::fs::create_dir_all(vtex_dir)?;
@@ -77,19 +162,8 @@ pub fn bake_assets_for_registry(
 
     // Pre-bake the material texture set with its declared usage in parallel on `workers`.
     let mut tex_jobs: Vec<(Arc<TextureAsset>, TextureUsage)> = Vec::new();
-    let mut seen_tex_usage: HashSet<(u64, TextureUsage)> = HashSet::new();
     for (_, mat) in assets.iter::<MaterialAsset>() {
-        let slots: [(Option<_>, TextureUsage); 8] = [
-            (mat.albedo_tex, mat.albedo_usage()),
-            (mat.uv_lut_tex, TextureUsage::LutPalette),
-            (mat.normal_tex, TextureUsage::NormalMap),
-            (mat.orm_tex, TextureUsage::LinearData),
-            (mat.detail_tex_a, TextureUsage::Color),
-            (mat.detail_tex_b, TextureUsage::Color),
-            (mat.detail_tex_c, TextureUsage::Color),
-            (mat.displacement_tex, TextureUsage::LinearData),
-        ];
-        for (opt_h, usage) in slots {
+        for (opt_h, usage) in mat.texture_slots() {
             if let Some(th) = opt_h
                 && seen_tex_usage.insert((th.id.0, usage))
                 && let Some(tex) = assets.get(th)

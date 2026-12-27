@@ -153,16 +153,16 @@ impl<T: 'static> AssetHandle<T> {
     }
 }
 
-/// Chunk-local or world-space transform (Pod-friendly for SoA 64 KiB chunk blocks).
+/// Chunk-local or world-space transform (40 B, Pod-friendly for 64 KiB SoA chunk blocks).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Pod, Zeroable)]
 #[repr(C)]
 pub struct Transform {
     pub position: [f32; 3],
-    pub _pad0: f32,
     pub rotation: [f32; 4], // xyzw quaternion
     pub scale: [f32; 3],
-    pub _pad1: f32,
 }
+
+const _: () = assert!(std::mem::size_of::<Transform>() == 40);
 
 impl Default for Transform {
     fn default() -> Self {
@@ -173,20 +173,16 @@ impl Default for Transform {
 impl Transform {
     pub const IDENTITY: Self = Self {
         position: [0.0, 0.0, 0.0],
-        _pad0: 0.0,
         rotation: [0.0, 0.0, 0.0, 1.0],
         scale: [1.0, 1.0, 1.0],
-        _pad1: 0.0,
     };
 
     #[inline]
     pub fn from_trs(position: Vec3, rotation: Quat, scale: Vec3) -> Self {
         Self {
             position: position.to_array(),
-            _pad0: 0.0,
             rotation: rotation.normalize().to_array(),
             scale: scale.to_array(),
-            _pad1: 0.0,
         }
     }
 

@@ -55,7 +55,8 @@ impl PipelineRegistry {
         }
     }
 
-    /// Compile a batch of compute shaders in parallel across `workers` in declaration order.
+    /// Compile a batch of compute shaders in parallel across `workers` in declaration order,
+    /// seeded from a persistent on-disk `VkPipelineCache` and merged back after compilation.
     pub fn compile_compute_batch(
         &self,
         workers: &WorkerPool,
@@ -64,15 +65,40 @@ impl PipelineRegistry {
         if programs.is_empty() {
             return Ok(Vec::new());
         }
+        // Derive a deterministic cache file from the batch's shader names & SPIR-V sizes so
+        // every compute pipeline bundle benefits from warm `VkPipelineCache` across restarts.
+        let (cache_path, initial_bytes) = if let Some(dir) = &self.cache_dir {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &(name, code) in programs {
+                for &b in name.as_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                h ^= code.len() as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            let path = dir.join(format!("compute_{h:016x}.vkcache"));
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            (Some(path), bytes)
+        } else {
+            (None, Vec::new())
+        };
+
         let mut order: Vec<_> = (0..programs.len()).collect();
         order.sort_unstable_by_key(|&i| std::cmp::Reverse(programs[i].1.len()));
         let (first, pending) = order.split_at(workers.total_slots().min(order.len()));
         let next = AtomicUsize::new(0);
-        let groups = workers.try_map_chunks_with_priority(
+        let init_slice: &[u8] = &initial_bytes;
+        let mut groups = workers.try_map_chunks_with_priority(
             engine_jobs::JobPriority::Normal,
             first,
             |initial, _| -> Result<_> {
-                let mut pool = self.make_pool(None);
+                let mut pool = PipelinePool::with_initial_cache(
+                    Arc::clone(&self.device),
+                    self.layout,
+                    None,
+                    init_slice,
+                );
                 let mut handles = Vec::new();
                 let more = std::iter::from_fn(|| pending.get(next.fetch_add(1, Ordering::Relaxed)));
                 for &i in initial.iter().chain(more) {
@@ -84,9 +110,22 @@ impl PipelineRegistry {
                 Ok((pool, handles))
             },
         )?;
+        if let Some(path) = cache_path
+            && !groups.is_empty()
+        {
+            let mut merged = PipelinePool::with_initial_cache(
+                Arc::clone(&self.device),
+                self.layout,
+                Some(path),
+                &initial_bytes,
+            );
+            let refs: Vec<&PipelinePool> = groups.iter().map(|(p, _)| p).collect();
+            let _ = merged.merge_caches(&refs);
+            let _ = merged.save_cache();
+        }
         let mut pipelines = vec![PipelineHandle::null(); programs.len()];
         let mut guard = self.owners.lock().unwrap();
-        for (pool, handles) in groups {
+        for (pool, handles) in groups.drain(..) {
             for (i, handle) in handles {
                 pipelines[i] = handle;
             }

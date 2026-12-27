@@ -80,4 +80,14 @@ impl GuideImages {
                 .map(|r| r.each_ref().map(|t| t.declare(rdg))),
         )
     }
+
+    pub(crate) fn retire_slots(&self, bindless: &BindlessHeap, retire_tl: u64) {
+        bindless.retire_storage_image(self.depth.slot, retire_tl);
+        bindless.retire_storage_image(self.motion.slot, retire_tl);
+        if let Some(rays) = &self.rays {
+            for t in rays {
+                bindless.retire_storage_image(t.slot, retire_tl);
+            }
+        }
+    }
 }

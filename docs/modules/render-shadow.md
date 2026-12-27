@@ -25,11 +25,11 @@ crates/render-shadow/
     ├── vsm_state.rs # VsmShadowState (~118 MiB 惰性分配双切片物理池、远景图与页缓存账本)
     ├── culling.rs   # 静态投射物 64-bit 签名失效检测、BVH 阴影遍历、队列溢出校验与根割集自愈重试
     ├── raster.rs    # Mesh Shader 集群/体素砖块与传统索引网格向近处物理瓦片池及远景级联光栅化
-    ├── pipelines.rs # ShadowPipelines 编译与缓存
+    ├── pipelines.rs # RayShadowPipelines / VsmShadowPipelines 按后端惰性拆分编译与缓存
     └── schedule.rs  # add_shadow_systems 双后端条件图编排
 ```
 
-- **12 个 Push Constant 精确尺寸**：`VsmTilePush` (24 B)、`VsmMarkPush` (40 B)、`RayShadowPush` (48 B)、`VsmInvalidPush` (48 B)、`ShadowDepthPush` (64 B)、`VsmAllocPush` (64 B)、`ShadowMaskPush` (64 B)、`ClusterShadowPush` (80 B)、`BrickShadowPush` (80 B)、`IndexedShadowPush` (88 B)、`ShadowWalkPush` (104 B)、`ShadowCullPush` (128 B)。
+- **12 个 Push Constant 精确尺寸（全部经 `assert_push_abi!` 与 SPIR-V 反射静态锁定）**：`VsmTilePush` (24 B)、`VsmMarkPush` (40 B)、`RayShadowPush` (48 B)、`VsmInvalidPush` (48 B)、`ShadowDepthPush` (64 B)、`VsmAllocPush` (64 B)、`ShadowMaskPush` (64 B)、`ClusterShadowPush` (72 B)、`BrickShadowPush` (80 B)、`IndexedShadowPush` (88 B)、`ShadowWalkPush` (104 B)、`ShadowCullPush` (128 B)。
 
 ---
 

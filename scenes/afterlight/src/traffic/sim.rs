@@ -1,490 +1,22 @@
-//! Port Meridian citywide road traffic, coordinated intersection signals, and shared
-//! crowd/vehicle awareness board (`TrafficBoard`).
-//!
-//! Architecture:
-//! - `TrafficBoard` is shared lock-free (`Arc` + atomics + double-buffered/RwLock snapshots)
-//!   between the `AfterlightTraffic` vehicle simulation, the `AfterlightCrowdGrid` ECS sync,
-//!   and all parallel `UrbanPedestrian` agents running on `WorkerPool` threads.
-//! - Every moving vehicle is spawned as a **single** Zero-Flatten `NaniteAssembly` ECS entity
-//!   referencing one of 8 shared livery `NaniteAssemblyAsset`s (all 20 `FireflyEV` primitives
-//!   expanded on the GPU via `AssemblyTransforms` SSBO with zero CPU flattening — 20× fewer
-//!   ECS entities, `DirtyPatches`, and chunk migrations than per-part spawning!).
-//! - Traffic flow uses right-hand lanes (`±2.16 m`), Intelligent Driver Model (IDM) car-following,
-//!   coordinated green-wave signals, an exact directional intersection conflict matrix with strict
-//!   acyclic right-of-way priority, anti-spillback box protection, and anti-stall clearance so
-//!   320+ vehicles flow smoothly across Port Meridian with zero gridlock or deadlocks.
+//! Vehicle agent state machine, IDM car-following, intersection conflict resolution,
+//! and zero-flatten NaniteAssembly fleet assembly registration.
 
-use super::{Inventory, library};
+use super::{
+    BLOCK_PITCH_M, Dir, GRID_HALF, LANE_OFFSET_M, STOP_LINE_DIST_M, SignalPhase, TrafficBoard,
+    VehicleProbe, junction_xz, paths_conflict, vehicle_signal,
+};
+use crate::library;
 use anyhow::{Context, Result};
 use engine_assets::{
     AssemblyPartPlacement, MaterialAsset, MeshAsset, MeshFlags, NaniteAssemblyAsset,
     NaniteAssemblyPart,
 };
-use engine_core::{AssetHandle, AssetId, EntityId, EntityTags as T};
+use engine_core::{AssetHandle, AssetId, EntityId};
 use engine_sim::scene::SceneBuilder;
-use engine_world::{DrawDistance, EntitySpawnDesc, LightComponent, LightKind};
 use glam::{DVec3, Mat4, Quat, Vec2, Vec3};
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc, RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
-};
-
-/// Distance between adjacent street junctions in Port Meridian (`streets.py`).
-pub(super) const BLOCK_PITCH_M: f64 = 96.0;
-/// World Z coordinate of junction row `iz = 0` (Blender `y = +36`).
-pub(super) const Z_ORIGIN_M: f64 = -36.0;
-/// Active road grid half-extent in junctions (`ix, iz in -GRID_HALF..=GRID_HALF`).
-pub(super) const GRID_HALF: i32 = 4;
-const GRID_DIM: usize = (GRID_HALF * 2 + 1) as usize;
-
-/// Right-hand lane centerline offset from road center (matches `streets.py` painted arrows).
-pub(super) const LANE_OFFSET_M: f64 = 2.16;
-/// Vehicle stop-line distance before junction center (front bumper ~2.53 m ahead of origin).
-const STOP_LINE_DIST_M: f64 = 12.2;
-/// Crosswalk centerline distance from junction center (`streets.py` zebra stripes at ±7.22 m).
-pub(super) const CROSSWALK_OFFSET_M: f64 = 7.22;
-/// Full traffic light cycle in seconds (N/S green + yellow, E/W green + yellow).
-const SIGNAL_CYCLE_S: f64 = 24.0;
-const GREEN_DURATION_S: f64 = 9.5;
-const YELLOW_DURATION_S: f64 = 2.5;
-const HALF_CYCLE_S: f64 = GREEN_DURATION_S + YELLOW_DURATION_S;
-/// Latest moment inside `Walk` when a waiting pedestrian may step onto the crosswalk,
-/// leaving `6.2 s` (late-Walk + Yellow) to clear the 12.6 m roadway before opposing Green.
-const PED_START_CUTOFF_S: f64 = 5.8;
-
-/// Default number of moving city vehicles spawned on Port Meridian avenues.
-pub(super) const DEFAULT_VEHICLE_COUNT: usize = 320;
-/// Number of hero boulevard vehicles carrying real dynamic spot headlights.
-const HERO_LIGHT_VEHICLE_COUNT: usize = 28;
-
-/// Cardinal travel direction in world XZ (`North = -Z`, `South = +Z`, `East = +X`, `West = -X`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Dir {
-    North = 0, // (0, -1)
-    East = 1,  // (+1, 0)
-    South = 2, // (0, +1)
-    West = 3,  // (-1, 0)
-}
-
-impl Dir {
-    #[inline]
-    pub(super) const fn vec_xz(self) -> (f64, f64) {
-        match self {
-            Self::North => (0.0, -1.0),
-            Self::East => (1.0, 0.0),
-            Self::South => (0.0, 1.0),
-            Self::West => (-1.0, 0.0),
-        }
-    }
-
-    #[inline]
-    pub(super) const fn right_xz(self) -> (f64, f64) {
-        // Right-hand side of travel in Y-up right-handed XZ (`forward x up`).
-        match self {
-            Self::North => (1.0, 0.0),
-            Self::East => (0.0, 1.0),
-            Self::South => (-1.0, 0.0),
-            Self::West => (0.0, -1.0),
-        }
-    }
-
-    #[inline]
-    pub(super) const fn step_grid(self) -> (i32, i32) {
-        match self {
-            Self::North => (0, -1),
-            Self::East => (1, 0),
-            Self::South => (0, 1),
-            Self::West => (-1, 0),
-        }
-    }
-
-    #[inline]
-    pub(super) const fn turn_right(self) -> Self {
-        match self {
-            Self::North => Self::East,
-            Self::East => Self::South,
-            Self::South => Self::West,
-            Self::West => Self::North,
-        }
-    }
-
-    #[inline]
-    pub(super) const fn turn_left(self) -> Self {
-        match self {
-            Self::North => Self::West,
-            Self::West => Self::South,
-            Self::South => Self::East,
-            Self::East => Self::North,
-        }
-    }
-
-    #[inline]
-    pub(super) const fn opposite(self) -> Self {
-        match self {
-            Self::North => Self::South,
-            Self::South => Self::North,
-            Self::East => Self::West,
-            Self::West => Self::East,
-        }
-    }
-
-    #[inline]
-    pub(super) const fn is_ns(self) -> bool {
-        matches!(self, Self::North | Self::South)
-    }
-
-    #[inline]
-    fn from_index(i: usize) -> Self {
-        match i & 3 {
-            0 => Self::North,
-            1 => Self::East,
-            2 => Self::South,
-            _ => Self::West,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SignalPhase {
-    Green,
-    Yellow,
-    Red,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PedSignal {
-    Walk,
-    Flashing,
-    DontWalk,
-}
-
-/// Convert grid junction index `(ix, iz)` to world `(x, z)` center.
-#[inline]
-pub(super) fn junction_xz(ix: i32, iz: i32) -> (f64, f64) {
-    (
-        ix as f64 * BLOCK_PITCH_M,
-        Z_ORIGIN_M + iz as f64 * BLOCK_PITCH_M,
-    )
-}
-
-/// Evaluate local cycle offset `[0, SIGNAL_CYCLE_S)` for vehicles travelling in `dir` at `(ix, iz)`.
-#[inline]
-fn signal_local_time(ix: i32, iz: i32, dir: Dir, time_s: f64) -> f64 {
-    let phase_offset = (ix + iz) as f64 * 3.5;
-    let t = (time_s + phase_offset).rem_euclid(SIGNAL_CYCLE_S);
-    if dir.is_ns() {
-        t
-    } else {
-        (t - HALF_CYCLE_S).rem_euclid(SIGNAL_CYCLE_S)
-    }
-}
-
-/// Evaluate coordinated green-wave traffic signal for vehicles travelling in `dir` at `(ix, iz)`.
-#[inline]
-pub(super) fn vehicle_signal(ix: i32, iz: i32, dir: Dir, time_s: f64) -> SignalPhase {
-    let local = signal_local_time(ix, iz, dir, time_s);
-    if local < GREEN_DURATION_S {
-        SignalPhase::Green
-    } else if local < HALF_CYCLE_S {
-        SignalPhase::Yellow
-    } else {
-        SignalPhase::Red
-    }
-}
-
-/// Evaluate pedestrian crosswalk signal at junction `(ix, iz)`.
-/// `cross_ns_road == true` means crossing a North-South street (walking East/West).
-#[inline]
-pub(super) fn pedestrian_signal(ix: i32, iz: i32, cross_ns_road: bool, time_s: f64) -> PedSignal {
-    let vehicle_dir = if cross_ns_road { Dir::East } else { Dir::North };
-    match vehicle_signal(ix, iz, vehicle_dir, time_s) {
-        SignalPhase::Green => PedSignal::Walk,
-        SignalPhase::Yellow => PedSignal::Flashing,
-        SignalPhase::Red => PedSignal::DontWalk,
-    }
-}
-
-/// True when a waiting pedestrian has enough remaining `Walk` + `Yellow` clearance time
-/// (`>= 6.2 s`) to step off the curb and finish crossing before opposing vehicle Green.
-#[inline]
-pub(super) fn pedestrian_can_start_crossing(
-    ix: i32,
-    iz: i32,
-    cross_ns_road: bool,
-    time_s: f64,
-) -> bool {
-    let vehicle_dir = if cross_ns_road { Dir::East } else { Dir::North };
-    signal_local_time(ix, iz, vehicle_dir, time_s) < PED_START_CUTOFF_S
-}
-
-/// Exact right-hand-traffic directional conflict predicate for two trajectories inside
-/// the same 4-way intersection box.
-///
-/// Crucially, parallel opposing straight streams, right-hand curb turns on disjoint quadrants,
-/// and opposing right-shoulder left turns NEVER falsely block each other!
-#[inline]
-pub(super) fn paths_conflict(in_a: Dir, out_a: Dir, in_b: Dir, out_b: Dir) -> bool {
-    // 1. Same entry lane or merging into the same exit lane always share physical road space.
-    if in_a == in_b || out_a == out_b {
-        return true;
-    }
-    // 2. Opposing entries (`North` vs `South`, or `East` vs `West`):
-    if in_a == in_b.opposite() {
-        let a_left = out_a == in_a.turn_left();
-        let b_left = out_b == in_b.turn_left();
-        // Only a left-turner crossing an opposing straight stream intersects (same-exit right+left
-        // already returned true above; opposing straight+straight, right+straight, right+right,
-        // and opposing left+left pass cleanly in disjoint lanes/shoulders!).
-        return a_left != b_left && (out_a == in_a || out_b == in_b);
-    }
-    // 3. Perpendicular entries:
-    // Two right-hand curb turns stay in completely opposite corners of the box.
-    if out_a == in_a.turn_right() && out_b == in_b.turn_right() {
-        return false;
-    }
-    // A right turn into the opposite direction of the other car's entry stays on the far half:
-    // e.g. `N -> E` uses SE corner (`x > 0, z > 0`), while `W -> W` uses northern half (`z < 0`).
-    if out_a == in_a.turn_right() && in_b == out_a.opposite() && out_b == in_b {
-        return false;
-    }
-    if out_b == in_b.turn_right() && in_a == out_b.opposite() && out_a == in_a {
-        return false;
-    }
-    true
-}
-
-/// Lightweight snapshot of one active moving vehicle used by pedestrians for awareness/dodging.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct VehicleProbe {
-    pub x: f32,
-    pub z: f32,
-    pub vx: f32,
-    pub vz: f32,
-}
-
-/// Lightweight snapshot of one active pedestrian used for parallel social-force crowd avoidance.
+use std::collections::HashMap;
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PedProbe {
-    pub id: EntityId,
-    pub x: f32,
-    pub z: f32,
-    pub vx: f32,
-    pub vz: f32,
-}
-
-/// Spatial hash grid over `PedProbe`s and `VehicleProbe`s rebuilt once per frame on GT before
-/// parallel `NpcMover` worker execution.
-#[derive(Default)]
-struct SpatialSnapshot {
-    peds: Vec<PedProbe>,
-    ped_cells: HashMap<(i32, i32), Vec<u32>>,
-    vehicles: Vec<VehicleProbe>,
-    vehicle_cells: HashMap<(i32, i32), Vec<u32>>,
-}
-
-const CROWD_CELL_M: f32 = 4.0;
-const VEHICLE_CELL_M: f32 = 12.0;
-
-#[inline]
-fn cell_of(x: f32, z: f32, size: f32) -> (i32, i32) {
-    ((x / size).floor() as i32, (z / size).floor() as i32)
-}
-
-/// Shared lock-free / read-mostly coordination board bridging traffic signals, vehicle positions,
-/// pedestrian crowd separation, and crosswalk occupancy.
-pub(super) struct TrafficBoard {
-    snapshot: RwLock<SpatialSnapshot>,
-    /// Per-junction crosswalk occupancy bits written atomically by parallel pedestrians and
-    /// consumed by vehicles approaching crosswalks (`4` bits per junction: N/E/S/W crosswalks).
-    /// Double-buffered by frame parity so parallel readers/writers never race or flicker.
-    crosswalk_bits: [[AtomicU64; 8]; 2],
-}
-
-impl Default for TrafficBoard {
-    fn default() -> Self {
-        Self {
-            snapshot: RwLock::new(SpatialSnapshot::default()),
-            crosswalk_bits: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
-        }
-    }
-}
-
-impl TrafficBoard {
-    #[inline]
-    fn crosswalk_slot(ix: i32, iz: i32, side: Dir) -> Option<(usize, u64)> {
-        if ix.abs() > GRID_HALF || iz.abs() > GRID_HALF {
-            return None;
-        }
-        let j = ((iz + GRID_HALF) as usize) * GRID_DIM + (ix + GRID_HALF) as usize;
-        let bit_idx = j * 4 + (side as usize);
-        let word = bit_idx / 64;
-        if word >= 8 {
-            return None;
-        }
-        Some((word, 1u64 << (bit_idx % 64)))
-    }
-
-    /// Clear the upcoming write buffer at the start of a frame before `NpcMover` runs.
-    pub(super) fn begin_crosswalk_frame(&self, frame_id: u64) {
-        let write_buf = (frame_id & 1) as usize;
-        for w in &self.crosswalk_bits[write_buf] {
-            w.store(0, Ordering::Relaxed);
-        }
-    }
-
-    /// Mark a junction crosswalk side as currently occupied by a crossing pedestrian on the asphalt.
-    pub(super) fn mark_crosswalk_occupied(&self, frame_id: u64, ix: i32, iz: i32, side: Dir) {
-        if let Some((word, mask)) = Self::crosswalk_slot(ix, iz, side) {
-            let write_buf = (frame_id & 1) as usize;
-            self.crosswalk_bits[write_buf][word].fetch_or(mask, Ordering::Relaxed);
-        }
-    }
-
-    /// Query whether pedestrians occupied the specified crosswalk on the previous completed tick.
-    pub(super) fn is_crosswalk_occupied(&self, frame_id: u64, ix: i32, iz: i32, side: Dir) -> bool {
-        if let Some((word, mask)) = Self::crosswalk_slot(ix, iz, side) {
-            let read_buf = ((frame_id.wrapping_sub(1)) & 1) as usize;
-            (self.crosswalk_bits[read_buf][word].load(Ordering::Relaxed) & mask) != 0
-        } else {
-            false
-        }
-    }
-
-    /// Publish fresh vehicle positions for pedestrian awareness.
-    pub(super) fn publish_vehicles(&self, probes: Vec<VehicleProbe>) {
-        let mut guard = self.snapshot.write().unwrap();
-        let SpatialSnapshot {
-            vehicles,
-            vehicle_cells,
-            ..
-        } = &mut *guard;
-        *vehicles = probes;
-        vehicle_cells.clear();
-        for (idx, v) in vehicles.iter().enumerate() {
-            let cell = cell_of(v.x, v.z, VEHICLE_CELL_M);
-            vehicle_cells.entry(cell).or_default().push(idx as u32);
-        }
-    }
-
-    /// Publish fresh pedestrian positions from ECS `MoverComponent`s for parallel crowd avoidance.
-    pub(super) fn publish_pedestrians(&self, probes: Vec<PedProbe>) {
-        let mut guard = self.snapshot.write().unwrap();
-        let SpatialSnapshot {
-            peds, ped_cells, ..
-        } = &mut *guard;
-        *peds = probes;
-        ped_cells.clear();
-        for (idx, p) in peds.iter().enumerate() {
-            let cell = cell_of(p.x, p.z, CROWD_CELL_M);
-            ped_cells.entry(cell).or_default().push(idx as u32);
-        }
-    }
-
-    /// Compute smooth social-force crowd separation + vehicle avoidance impulse in XZ for one
-    /// pedestrian running inside a parallel `NpcMover` worker thread.
-    /// Returns `(separation_xz, vehicle_hazard_urgency)` where urgency in `[0, 1]` triggers hurrying.
-    pub(super) fn crowd_and_vehicle_avoidance(
-        &self,
-        self_id: EntityId,
-        pos: DVec3,
-        heading: Vec2,
-    ) -> (Vec2, f32) {
-        let px = pos.x as f32;
-        let pz = pos.z as f32;
-        let Ok(guard) = self.snapshot.read() else {
-            return (Vec2::ZERO, 0.0);
-        };
-
-        // 1. Pedestrian-pedestrian Helbing social-force separation (radius 2.0 m).
-        let mut steer = Vec2::ZERO;
-        let (cx, cz) = cell_of(px, pz, CROWD_CELL_M);
-        let mut neighbors = 0u32;
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                let Some(bucket) = guard.ped_cells.get(&(cx + dx, cz + dz)) else {
-                    continue;
-                };
-                for &idx in bucket {
-                    let other = guard.peds[idx as usize];
-                    if other.id == self_id {
-                        continue;
-                    }
-                    let rx = px - other.x;
-                    let rz = pz - other.z;
-                    let d2 = rx * rx + rz * rz;
-                    if !(1e-5..=4.0).contains(&d2) {
-                        continue;
-                    }
-                    let d = d2.sqrt();
-                    let inv_d = 1.0 / d;
-                    let nx = rx * inv_d;
-                    let nz = rz * inv_d;
-                    let weight = ((2.0 - d) / 2.0).powi(2) * 1.35;
-                    steer.x += nx * weight;
-                    steer.y += nz * weight;
-                    let rel_dot = heading.x * other.vx + heading.y * other.vz;
-                    let ahead_ped = (-rx) * heading.x + (-rz) * heading.y;
-                    if d < 1.8 && (rel_dot < -0.25 || (ahead_ped > 0.0 && rel_dot < 0.15)) {
-                        // Right-hand passing bias (`right = (-heading.y, heading.x)` in XZ) around
-                        // both oncoming and stationary curb-waiting pedestrians ahead.
-                        let side = (1.8 - d) * 0.48;
-                        steer.x += -heading.y * side;
-                        steer.y += heading.x * side;
-                    }
-                    neighbors += 1;
-                    if neighbors >= 8 {
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 2. Approaching vehicle awareness (radius 10 m): sidestep & hurry out of the lane!
-        let mut urgency = 0.0f32;
-        let (vcx, vcz) = cell_of(px, pz, VEHICLE_CELL_M);
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                let Some(bucket) = guard.vehicle_cells.get(&(vcx + dx, vcz + dz)) else {
-                    continue;
-                };
-                for &idx in bucket {
-                    let v = guard.vehicles[idx as usize];
-                    let rx = px - v.x;
-                    let rz = pz - v.z;
-                    let d2 = rx * rx + rz * rz;
-                    if !(1e-4..=100.0).contains(&d2) {
-                        continue;
-                    }
-                    let speed = (v.vx * v.vx + v.vz * v.vz).sqrt();
-                    if speed < 0.4 {
-                        continue;
-                    }
-                    let d = d2.sqrt();
-                    let vdx = v.vx / speed;
-                    let vdz = v.vz / speed;
-                    let ahead = rx * vdx + rz * vdz;
-                    let lateral = -rx * vdz + rz * vdx;
-                    if ahead > -1.5 && ahead < 10.0 && lateral.abs() < 2.2 {
-                        let prox = (1.0 - (d / 10.0)).clamp(0.0, 1.0);
-                        urgency = urgency.max(prox);
-                        let push_sign = if lateral >= 0.0 { 1.0 } else { -1.0 };
-                        let push = prox * 2.4;
-                        steer.x += (-vdz * push_sign) * push;
-                        steer.y += (vdx * push_sign) * push;
-                    }
-                }
-            }
-        }
-
-        (steer.clamp_length_max(1.8), urgency)
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Segment {
+pub(super) enum Segment {
     /// Driving straight from junction `from` toward junction `to` in direction `dir`,
     /// with the maneuver `next_out` already selected for exact conflict checking at `to`.
     /// `s` ranges from `0.0` (junction `from` exit) to `STRAIGHT_LEN_M` (junction `to` entry).
@@ -507,23 +39,23 @@ enum Segment {
 }
 
 const INTERSECTION_HALF_M: f64 = 10.5;
-const STRAIGHT_LEN_M: f64 = BLOCK_PITCH_M - 2.0 * INTERSECTION_HALF_M;
+pub(super) const STRAIGHT_LEN_M: f64 = BLOCK_PITCH_M - 2.0 * INTERSECTION_HALF_M;
 
-struct VehicleAgent {
-    root: EntityId,
-    lights: Vec<(EntityId, Vec3, Quat)>,
-    segment: Segment,
-    speed: f64,
-    desired_speed: f64,
-    pitch_rad: f32,
-    roll_rad: f32,
-    lateral_shift: f64,
-    rng_state: u64,
-    pos: DVec3,
-    heading: Vec2,
-    last_chunk: (i32, i32),
+pub(super) struct VehicleAgent {
+    pub(super) root: EntityId,
+    pub(super) lights: Vec<(EntityId, Vec3, Quat)>,
+    pub(super) segment: Segment,
+    pub(super) speed: f64,
+    pub(super) desired_speed: f64,
+    pub(super) pitch_rad: f32,
+    pub(super) roll_rad: f32,
+    pub(super) lateral_shift: f64,
+    pub(super) rng_state: u64,
+    pub(super) pos: DVec3,
+    pub(super) heading: Vec2,
+    pub(super) last_chunk: (i32, i32),
     /// Continuous time (s) spent nearly stationary when not legitimately waiting on a red signal.
-    stall_s: f64,
+    pub(super) stall_s: f64,
 }
 
 impl VehicleAgent {
@@ -571,7 +103,7 @@ impl VehicleAgent {
 
 /// Evaluate world XZ position and unit heading along a straight road segment.
 #[inline]
-fn straight_pose(from: (i32, i32), dir: Dir, s: f64, lateral_shift: f64) -> (f64, f64, Vec2) {
+pub(super) fn straight_pose(from: (i32, i32), dir: Dir, s: f64, lateral_shift: f64) -> (f64, f64, Vec2) {
     let (jx, jz) = junction_xz(from.0, from.1);
     let (fx, fz) = dir.vec_xz();
     let (rx, rz) = dir.right_xz();
@@ -583,7 +115,7 @@ fn straight_pose(from: (i32, i32), dir: Dir, s: f64, lateral_shift: f64) -> (f64
 }
 
 /// Evaluate world XZ position, unit heading, and signed curvature (1/R) inside an intersection.
-fn intersection_pose(at: (i32, i32), in_dir: Dir, out_dir: Dir, u: f64) -> (f64, f64, Vec2, f64) {
+pub(super) fn intersection_pose(at: (i32, i32), in_dir: Dir, out_dir: Dir, u: f64) -> (f64, f64, Vec2, f64) {
     let (jx, jz) = junction_xz(at.0, at.1);
     let (ifx, ifz) = in_dir.vec_xz();
     let (irx, irz) = in_dir.right_xz();
@@ -630,7 +162,7 @@ fn intersection_pose(at: (i32, i32), in_dir: Dir, out_dir: Dir, u: f64) -> (f64,
     (f64::from(p.x), f64::from(p.y), heading, curv)
 }
 
-fn intersection_arc_len(in_dir: Dir, out_dir: Dir) -> f64 {
+pub(super) fn intersection_arc_len(in_dir: Dir, out_dir: Dir) -> f64 {
     if in_dir == out_dir {
         2.0 * INTERSECTION_HALF_M
     } else if out_dir == in_dir.turn_right() {
@@ -643,14 +175,14 @@ fn intersection_arc_len(in_dir: Dir, out_dir: Dir) -> f64 {
 /// Convert vehicle heading (XZ) + suspension pitch & body roll into a world `Quat`.
 /// `FireflyEV` local `-Z` points toward headlights (`+Y_blender`), `+X` is right, `+Y` is up.
 #[inline]
-fn vehicle_quat(heading: Vec2, pitch_rad: f32, roll_rad: f32) -> Quat {
+pub(super) fn vehicle_quat(heading: Vec2, pitch_rad: f32, roll_rad: f32) -> Quat {
     let yaw = (-heading.x).atan2(-heading.y);
     Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch_rad) * Quat::from_rotation_z(roll_rad)
 }
 
 /// Static parked-cab obstacle `(world_x, world_z)` that moving cars smoothly weave around.
 #[derive(Clone, Copy)]
-pub(super) struct ParkedObstacle {
+pub(crate) struct ParkedObstacle {
     pub x: f64,
     pub z: f64,
 }
@@ -690,7 +222,7 @@ const FLEET_LIVERIES: [[f32; 4]; 8] = [
 
 /// Pack all 20 `FireflyEV` primitives into 8 shared Zero-Flatten `NaniteAssemblyAsset`s
 /// (one per body livery) so every moving vehicle spawns as ONE ECS entity!
-fn register_vehicle_assemblies(
+pub(super) fn register_vehicle_assemblies(
     builder: &SceneBuilder,
     model: &library::Model,
 ) -> Result<([AssetId; FLEET_LIVERIES.len()], usize)> {
@@ -786,18 +318,18 @@ fn register_vehicle_assemblies(
 type LaneMap = HashMap<((i32, i32), Dir), Vec<(usize, f64)>>;
 type JunctionBusyMap = HashMap<(i32, i32), Vec<(usize, Dir, Dir, f64)>>;
 
-struct TrafficSimScratch {
+pub(super) struct TrafficSimScratch {
     lane_index: LaneMap,
     junction_busy: JunctionBusyMap,
     speeds: Vec<f64>,
     positions: Vec<DVec3>,
     accels: Vec<f64>,
     legit_red_wait: Vec<bool>,
-    probes: Vec<VehicleProbe>,
+    pub(super) probes: Vec<VehicleProbe>,
 }
 
 impl TrafficSimScratch {
-    fn with_capacity(n: usize) -> Self {
+    pub(super) fn with_capacity(n: usize) -> Self {
         Self {
             lane_index: HashMap::with_capacity(288),
             junction_busy: HashMap::with_capacity(81),
@@ -813,7 +345,7 @@ impl TrafficSimScratch {
 /// Advance all vehicles by one fixed/clamped simulation tick using IDM car-following,
 /// exact directional intersection conflict filtering, acyclic right-of-way priority,
 /// anti-spillback protection, and anti-stall clearance.
-fn step_fleet(
+pub(super) fn step_fleet(
     fleet: &mut [VehicleAgent],
     parked: &[ParkedObstacle],
     board: &TrafficBoard,
@@ -1178,7 +710,7 @@ fn step_fleet(
 }
 
 /// Build the initial citywide road fleet layout (shared by live scene install & unit tests).
-fn build_initial_segments(
+pub(super) fn build_initial_segments(
     vehicle_count: usize,
     parked: &[ParkedObstacle],
 ) -> Vec<(Segment, DVec3, Vec2, f64, f64, u64, bool)> {
@@ -1302,313 +834,4 @@ fn build_initial_segments(
         ));
     }
     out
-}
-
-/// Spawn the citywide moving vehicle fleet as Zero-Flatten `NaniteAssembly` entities
-/// and register the `AfterlightTraffic` ECS system.
-pub(super) fn install(
-    builder: &mut SceneBuilder,
-    library: &library::Library,
-    parked: Vec<ParkedObstacle>,
-    board: Arc<TrafficBoard>,
-    vehicle_count: usize,
-    info: &mut Inventory,
-) -> Result<()> {
-    if vehicle_count == 0 {
-        return Ok(());
-    }
-    let model = library
-        .get("FireflyEV")
-        .context("missing FireflyEV traffic model")?;
-    let (livery_assemblies, model_tris) = register_vehicle_assemblies(builder, model)?;
-    let draw = DrawDistance::new(260.0, 380.0).unwrap();
-    let chunk_size = builder.world().config().chunk_size_m as f64;
-
-    let initial = build_initial_segments(vehicle_count, &parked);
-    let mut agents = Vec::with_capacity(vehicle_count);
-    let mut hero_lights_spawned = 0usize;
-
-    for (i, (segment, world_pos, heading, shift, desired_speed, rng_state, use_hero)) in
-        initial.into_iter().enumerate()
-    {
-        let rot = vehicle_quat(heading, 0.0, 0.0);
-        let asm_id = livery_assemblies[i % livery_assemblies.len()];
-
-        // ONE Zero-Flatten `NaniteAssembly` entity replaces 20 per-part ECS entities!
-        let desc = EntitySpawnDesc {
-            name: format!("TrafficCar {i:03}"),
-            world_position: world_pos,
-            rotation: rot,
-            mesh: AssetId::INVALID,
-            material: AssetId::INVALID,
-            assembly: asm_id,
-            tags: T::VISIBLE | T::SPATIALLY_LOADED | T::MOVABLE | T::CAST_SHADOW | T::CLUSTER_LOD,
-            bounds_radius: 2.85,
-            tint: [1.0; 4],
-            ..Default::default()
-        };
-        info.record(&desc, model_tris);
-        let world = builder.world();
-        let root = world.spawn(desc)?;
-        world.insert_component(root, draw);
-
-        let mut lights = Vec::new();
-        if use_hero && hero_lights_spawned < HERO_LIGHT_VEHICLE_COUNT {
-            hero_lights_spawned += 1;
-            for side in [-1.0f32, 1.0f32] {
-                let local_pos = Vec3::new(0.587 * side, 0.814, -2.565);
-                let local_dir = Vec3::new(0.0, -0.163, -0.987).normalize();
-                let local_rot = LightComponent::aiming_rotation(local_dir);
-                let l_desc = EntitySpawnDesc {
-                    name: format!("TrafficHeadlight {i:03}"),
-                    world_position: world_pos + (rot * local_pos).as_dvec3(),
-                    rotation: rot * local_rot,
-                    tags: T::LIGHT | T::SPATIALLY_LOADED | T::MOVABLE,
-                    bounds_radius: 12.0,
-                    light: Some(LightComponent {
-                        kind: LightKind::Spot {
-                            range: 12.0,
-                            radius: 0.14,
-                            inner_cone_deg: 16.0,
-                            outer_cone_deg: 28.0,
-                        },
-                        color: [0.42, 0.82, 1.0],
-                        intensity: 24.0,
-                        casts_shadows: false,
-                    }),
-                    ..Default::default()
-                };
-                info.record(&l_desc, 0);
-                let lid = builder.world().spawn(l_desc)?;
-                lights.push((lid, local_pos, local_rot));
-            }
-        }
-
-        let last_chunk = (
-            (world_pos.x / chunk_size).floor() as i32,
-            (world_pos.z / chunk_size).floor() as i32,
-        );
-        agents.push(VehicleAgent {
-            root,
-            lights,
-            segment,
-            speed: desired_speed * 0.72,
-            desired_speed,
-            pitch_rad: 0.0,
-            roll_rad: 0.0,
-            lateral_shift: shift,
-            rng_state,
-            pos: world_pos,
-            heading,
-            last_chunk,
-            stall_s: 0.0,
-        });
-    }
-
-    // Publish initial vehicle positions so frame 0 pedestrian awareness has live data.
-    let initial_probes: Vec<VehicleProbe> = agents
-        .iter()
-        .map(|a| VehicleProbe {
-            x: a.pos.x as f32,
-            z: a.pos.z as f32,
-            vx: a.heading.x * a.speed as f32,
-            vz: a.heading.y * a.speed as f32,
-        })
-        .collect();
-    board.publish_vehicles(initial_probes);
-
-    let mut fleet = agents;
-    let mut scratch = TrafficSimScratch::with_capacity(vehicle_count);
-
-    use engine_sim::{GraphProduct, GraphSystem, wprod, wsys};
-    builder.world_graph().add(
-        engine_sim::SystemSpec::new("AfterlightTraffic")
-            .after(&[wsys::StreamingCommit::NAME])
-            .before(&[wsys::PreSimulation::NAME])
-            .reads(&[wprod::FrameTime::NAME])
-            .writes(&["TrafficTransform"]),
-        move |world, ctx, cmd| {
-            let frame_id = ctx.time.frame_id;
-            board.begin_crosswalk_frame(frame_id);
-            let dt = f64::from(ctx.dt()).clamp(0.0, 0.05);
-            if dt <= 0.0 {
-                return;
-            }
-            let now = ctx.time.game_end_s;
-            let chunk_size = world.config().chunk_size_m as f64;
-
-            step_fleet(&mut fleet, &parked, &board, frame_id, now, dt, &mut scratch);
-
-            let sim_origin = ctx.simulation_origin;
-            for v in &mut fleet {
-                let rot = vehicle_quat(v.heading, v.pitch_rad, v.roll_rad);
-                let cur_chunk = (
-                    (v.pos.x / chunk_size).floor() as i32,
-                    (v.pos.z / chunk_size).floor() as i32,
-                );
-                let chunk_changed = cur_chunk != v.last_chunk;
-                v.last_chunk = cur_chunk;
-                let dist_sq = (v.pos.x - sim_origin.x).powi(2) + (v.pos.z - sim_origin.z).powi(2);
-                let sync_entity =
-                    chunk_changed || dist_sq <= 340.0 * 340.0 || world.is_entity_activated(v.root);
-                if sync_entity {
-                    cmd.transform(v.root, v.pos, rot, None);
-                    for &(lid, local_pos, local_rot) in &v.lights {
-                        cmd.transform(
-                            lid,
-                            v.pos + (rot * local_pos).as_dvec3(),
-                            rot * local_rot,
-                            None,
-                        );
-                    }
-                }
-            }
-
-            board.publish_vehicles(scratch.probes.clone());
-        },
-    );
-
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn signals_keep_perpendicular_directions_mutually_exclusive() {
-        for step in 0..480 {
-            let t = step as f64 * 0.1;
-            let ns = vehicle_signal(0, 0, Dir::North, t);
-            let ew = vehicle_signal(0, 0, Dir::East, t);
-            assert!(
-                !(ns == SignalPhase::Green && ew == SignalPhase::Green),
-                "N/S and E/W must never be green simultaneously at t={t}"
-            );
-            let ped_cross_ns = pedestrian_signal(0, 0, true, t);
-            if ped_cross_ns == PedSignal::Walk {
-                assert_eq!(ns, SignalPhase::Red);
-            }
-            if pedestrian_can_start_crossing(0, 0, true, t) {
-                assert_eq!(ped_cross_ns, PedSignal::Walk);
-            }
-        }
-    }
-
-    #[test]
-    fn intersection_turn_starts_and_ends_on_lane_centerlines() {
-        let (x0, z0, h0, _) = intersection_pose((0, 0), Dir::North, Dir::East, 0.0);
-        let (sx, sz, sh) = straight_pose((0, 1), Dir::North, STRAIGHT_LEN_M, 0.0);
-        assert!((x0 - sx).abs() < 1e-4 && (z0 - sz).abs() < 1e-4);
-        assert!((h0 - sh).length() < 1e-4);
-
-        let (x1, z1, h1, _) = intersection_pose((0, 0), Dir::North, Dir::East, 1.0);
-        let (ex, ez, eh) = straight_pose((0, 0), Dir::East, 0.0, 0.0);
-        assert!((x1 - ex).abs() < 1e-4 && (z1 - ez).abs() < 1e-4);
-        assert!((h1 - eh).length() < 1e-4);
-    }
-
-    #[test]
-    fn directional_conflict_matrix_never_blocks_opposing_parallel_lanes() {
-        assert!(!paths_conflict(
-            Dir::North,
-            Dir::North,
-            Dir::South,
-            Dir::South
-        ));
-        assert!(!paths_conflict(Dir::East, Dir::East, Dir::West, Dir::West));
-        assert!(!paths_conflict(
-            Dir::North,
-            Dir::East,
-            Dir::South,
-            Dir::South
-        ));
-        assert!(!paths_conflict(
-            Dir::North,
-            Dir::West,
-            Dir::South,
-            Dir::East
-        ));
-        assert!(paths_conflict(
-            Dir::North,
-            Dir::West,
-            Dir::South,
-            Dir::South
-        ));
-        assert!(paths_conflict(Dir::North, Dir::North, Dir::East, Dir::East));
-        assert!(paths_conflict(Dir::North, Dir::East, Dir::South, Dir::East));
-    }
-
-    #[test]
-    fn crosswalk_occupancy_is_double_buffered_without_race() {
-        let board = TrafficBoard::default();
-        board.begin_crosswalk_frame(10);
-        board.mark_crosswalk_occupied(10, 0, 0, Dir::North);
-        assert!(!board.is_crosswalk_occupied(10, 0, 0, Dir::North));
-        assert!(board.is_crosswalk_occupied(11, 0, 0, Dir::North));
-        board.begin_crosswalk_frame(11);
-        assert!(board.is_crosswalk_occupied(11, 0, 0, Dir::North));
-        assert!(!board.is_crosswalk_occupied(12, 0, 0, Dir::North));
-    }
-
-    #[test]
-    fn fleet_of_320_vehicles_runs_600_ticks_without_deadlock_or_overlap() {
-        let board = TrafficBoard::default();
-        let initial = build_initial_segments(DEFAULT_VEHICLE_COUNT, &[]);
-        let mut fleet: Vec<VehicleAgent> = initial
-            .into_iter()
-            .map(
-                |(segment, pos, heading, lateral_shift, desired_speed, rng_state, _)| {
-                    VehicleAgent {
-                        root: EntityId::INVALID,
-                        lights: Vec::new(),
-                        segment,
-                        speed: desired_speed * 0.72,
-                        desired_speed,
-                        pitch_rad: 0.0,
-                        roll_rad: 0.0,
-                        lateral_shift,
-                        rng_state,
-                        pos,
-                        heading,
-                        last_chunk: (0, 0),
-                        stall_s: 0.0,
-                    }
-                },
-            )
-            .collect();
-        let mut scratch = TrafficSimScratch::with_capacity(fleet.len());
-        let dt = 1.0 / 30.0;
-        let mut max_stall_s = 0.0f64;
-        let mut travelled = vec![0.0f64; fleet.len()];
-        let mut prev_pos: Vec<DVec3> = fleet.iter().map(|v| v.pos).collect();
-
-        // Simulate 20 full seconds (600 ticks at 30 Hz — nearly a full 24 s traffic signal cycle!).
-        for step in 0..600u64 {
-            let now = (step + 1) as f64 * dt;
-            board.begin_crosswalk_frame(step + 1);
-            step_fleet(&mut fleet, &[], &board, step + 1, now, dt, &mut scratch);
-            for (i, v) in fleet.iter().enumerate() {
-                assert!(v.pos.is_finite() && v.speed.is_finite(), "NaN on car {i}");
-                max_stall_s = max_stall_s.max(v.stall_s);
-                travelled[i] += v.pos.distance(prev_pos[i]);
-                prev_pos[i] = v.pos;
-            }
-        }
-
-        let avg_distance: f64 = travelled.iter().sum::<f64>() / fleet.len() as f64;
-        let stuck_cars = travelled.iter().filter(|&&d| d < 25.0).count();
-        assert!(
-            avg_distance > 110.0,
-            "expected brisk citywide flow over 20 s, got avg_distance={avg_distance:.1} m"
-        );
-        assert_eq!(
-            stuck_cars, 0,
-            "expected zero deadlocked/stuck vehicles over 20 s, found {stuck_cars} (max_stall={max_stall_s:.2} s)"
-        );
-        assert!(
-            max_stall_s < 4.5,
-            "expected no prolonged non-red intersection stall, got max_stall={max_stall_s:.2} s"
-        );
-    }
 }

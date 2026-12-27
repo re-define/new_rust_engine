@@ -121,9 +121,14 @@ pub fn run_flicker_audit(
 ) -> Result<()> {
     let [width, height] = size;
     std::fs::create_dir_all(out_dir)?;
+    let saved_cycle_seconds = clock.cycle_seconds;
+    let saved_sync_streaming = engine.synchronous_streaming;
+    let saved_capture_visibility = engine.render_config.capture_visibility;
+    let saved_day_cycle = engine.studio.day_cycle_enabled;
     engine.synchronous_streaming = true;
     engine.render_config.capture_visibility = true;
     clock.cycle_seconds = 323.0;
+    let result = (|| -> Result<()> {
 
     enum Sampling {
         Fixed,
@@ -256,6 +261,12 @@ pub fn run_flicker_audit(
         audit.save(out_dir, label)?;
     }
     Ok(())
+    })();
+    clock.cycle_seconds = saved_cycle_seconds;
+    engine.synchronous_streaming = saved_sync_streaming;
+    engine.render_config.capture_visibility = saved_capture_visibility;
+    engine.studio.day_cycle_enabled = saved_day_cycle;
+    result
 }
 
 #[allow(clippy::too_many_arguments)]

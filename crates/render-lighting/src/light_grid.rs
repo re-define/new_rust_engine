@@ -14,7 +14,9 @@ struct LightGridPush {
     parent_width: u32,
     build_parent: u32,
 }
-const _: () = assert!(std::mem::size_of::<LightGridPush>() == 24);
+engine_render_core::assert_push_abi!(LightGridPush =>
+    crate::pipelines::shaders::LIGHT_GRID_CULL_COMP_PUSH_BYTES,
+);
 
 #[cfg(test)]
 mod tests;
@@ -34,7 +36,7 @@ impl RenderSystem for LightGrid {
         use engine_render_core::layout::{LIGHT_GRID, LIGHT_PARENT_WIDTH, LIGHT_PARENTS};
         let fb = env.frame_buffers();
         let grid = rdg.track_buffer(fb.light_grid_buf.handle);
-        let pipeline = crate::pipelines::LightingPipelines::get(env)?.light_grid_cull;
+        let pipeline = crate::pipelines::DirectPipelines::get(env)?.light_grid_cull;
         let two_level = env.gpu_scene.world.active_light_count > 128;
         let pc = LightGridPush {
             camera_bda: fb.camera_buf.device_address,

@@ -11,7 +11,8 @@ use engine_render_core::{
 };
 use engine_render_core::{GraphProduct, RdgBufferId, RenderSystemGraph, SystemSpec as S, prod};
 use engine_rhi::PipelineHandle;
-use pipelines::MaterialPipelines;
+use pipelines::{MaterialPipelines, shaders};
+use engine_render_core::assert_push_abi;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -19,14 +20,15 @@ struct MaterialBinPush {
     vis_frame_bda: u64,
     width: u32,
     height: u32,
-    max_shaded_pixels: u32,
     out_albedo_u: u32,
     out_normal_u: u32,
     out_motion_u: u32,
     tiles_x: u32,
-    _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<MaterialBinPush>() == 40);
+assert_push_abi!(MaterialBinPush =>
+    shaders::MATERIAL_BIN_COUNT_COMP_PUSH_BYTES,
+    shaders::MATERIAL_BIN_COUNT_AUDIT_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -37,7 +39,7 @@ struct MaterialBinScatterPush {
     max_shaded_pixels: u32,
     tiles_x: u32,
 }
-const _: () = assert!(std::mem::size_of::<MaterialBinScatterPush>() == 24);
+assert_push_abi!(MaterialBinScatterPush => shaders::MATERIAL_BIN_SCATTER_COMP_PUSH_BYTES);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -46,7 +48,7 @@ struct MaterialReservePush {
     max_shaded_pixels: u32,
     _pad0: u32,
 }
-const _: () = assert!(std::mem::size_of::<MaterialReservePush>() == 16);
+assert_push_abi!(MaterialReservePush => shaders::MATERIAL_BIN_RESERVE_COMP_PUSH_BYTES);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -60,7 +62,15 @@ struct MaterialResolvePush {
     out_motion_u: u32,
     gradient_scale: [f32; 2],
 }
-const _: () = assert!(std::mem::size_of::<MaterialResolvePush>() == 40);
+assert_push_abi!(MaterialResolvePush =>
+    shaders::MATERIAL_RESOLVE_PBR_COMP_PUSH_BYTES,
+    shaders::MATERIAL_RESOLVE_PBR_EXTENDED_COMP_PUSH_BYTES,
+    shaders::MATERIAL_RESOLVE_TOON_COMP_PUSH_BYTES,
+    shaders::MATERIAL_RESOLVE_FOLIAGE_COMP_PUSH_BYTES,
+    shaders::MATERIAL_RESOLVE_WATER_COMP_PUSH_BYTES,
+    shaders::MATERIAL_RESOLVE_EMITTER_COMP_PUSH_BYTES,
+    shaders::MATERIAL_RESOLVE_TERRAIN_COMP_PUSH_BYTES,
+);
 
 /// Open material dispatch bin identifier.
 /// A dispatch class is not a shading model: custom games/plugins can register new bin
@@ -309,15 +319,21 @@ impl RenderSystem for MaterialStage {
                     vis_frame_bda,
                     width,
                     height,
-                    max_shaded_pixels,
                     out_albedo_u: rdg.image_info(bb.gbuf_albedo).storage_slot,
                     out_normal_u: rdg.image_info(bb.gbuf_normal).storage_slot,
                     out_motion_u: rdg.image_info(bb.motion_vectors).storage_slot,
                     tiles_x,
-                    _pad0: 0,
                 };
                 buffers.extend([
                     (meta, ComputeStorageReadWrite),
+                    (
+                        rdg.track_buffer(scene.world.material_table_buf.handle),
+                        ComputeStorageRead,
+                    ),
+                    (
+                        rdg.track_buffer(fb.vis_frame_buf.handle),
+                        ComputeStorageRead,
+                    ),
                     (
                         rdg.track_buffer(t.shading_mask_buf.handle),
                         ComputeStorageWrite,

@@ -84,6 +84,8 @@ impl<'de> Deserialize<'de> for ModeId {
 pub struct MoveContext {
     pub dt: f32,
     pub gravity: f32,
+    /// Aggregate speed multiplier from active `MovementModifier`s on `SimBlackboard` (default `1.0`).
+    pub speed_scale: f32,
 }
 
 /// Mutually exclusive locomotion mode (only one active per Mover at any instant).
@@ -132,7 +134,7 @@ impl MovementMode for WalkingMode {
             self.sprint_speed
         } else {
             self.walk_speed
-        };
+        } * ctx.speed_scale;
         let intent = input.move_intent.with_y(0.).clamp_length_max(1.0);
         let desired = intent * max_spd;
         let cur_h = state.velocity.with_y(0.);
@@ -189,10 +191,11 @@ impl MovementMode for FallingMode {
                     self.sprint_speed
                 } else {
                     self.walk_speed
-                };
+                }
+                * ctx.speed_scale;
             vel += (target - vel.with_y(0.)).clamp_length_max(self.air_control * ctx.dt);
         }
-        vel.y += ctx.gravity * ctx.dt;
+        vel.y += self.gravity * ctx.dt;
         ProposedMove {
             linear_velocity: vel,
             delta_yaw: 0.0,

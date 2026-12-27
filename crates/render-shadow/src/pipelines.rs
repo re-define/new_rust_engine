@@ -1,4 +1,6 @@
 //! Crate-local shaders and lazily compiled pipelines for `render-shadow`.
+//! Split into standalone `RayShadowPipeline` (1 compute shader) and lazy `VsmPipelines`
+//! (18 VSM shaders) so hardware ray-traced shadow mode compiles zero unused VSM pipelines.
 
 use anyhow::{Context, Result};
 use engine_render_core::RenderContext;
@@ -8,11 +10,28 @@ use engine_rhi::{
 };
 use std::sync::Arc;
 
-mod shaders {
+pub(crate) mod shaders {
     include!(concat!(env!("OUT_DIR"), "/compiled_shaders.rs"));
 }
 
-pub(crate) struct ShadowPipelines {
+pub(crate) struct RayShadowPipeline {
+    pub ray_shadow: PipelineHandle,
+}
+
+impl RayShadowPipeline {
+    pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
+        env.gpu_scene.shared.features.get_or_init(|| {
+            let reg = &env.gpu_scene.shared.pipeline_registry;
+            let h = reg.compile_compute_batch(
+                env.workers,
+                &[("ray_shadow", shaders::RAY_SHADOW_COMP)],
+            )?;
+            Ok(Self { ray_shadow: h[0] })
+        })
+    }
+}
+
+pub(crate) struct VsmPipelines {
     pub vsm_check: PipelineHandle,
     pub vsm_indexed: PipelineHandle,
     pub vsm_seed: PipelineHandle,
@@ -25,7 +44,6 @@ pub(crate) struct ShadowPipelines {
     pub vsm_allocate: PipelineHandle,
     pub vsm_populate: PipelineHandle,
     pub shadow_mask: PipelineHandle,
-    pub ray_shadow: PipelineHandle,
     pub shadow_depth: PipelineHandle,
     pub vsm_raster: PipelineHandle,
     pub cluster_shadow_mesh: PipelineHandle,
@@ -34,12 +52,11 @@ pub(crate) struct ShadowPipelines {
     pub vsm_brick: PipelineHandle,
 }
 
-impl ShadowPipelines {
+impl VsmPipelines {
     pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
         env.gpu_scene.shared.features.get_or_init(|| {
             let reg = &env.gpu_scene.shared.pipeline_registry;
-            let rays = env.gpu_scene.supports_ray_queries();
-            let mut programs: Vec<(&'static str, &'static [u8])> = vec![
+            let programs: [(&'static str, &'static [u8]); 12] = [
                 ("vsm_check", shaders::VSM_CHECK_COMP),
                 ("vsm_indexed", shaders::VSM_INDEXED_COMP),
                 ("vsm_seed", shaders::VSM_SEED_COMP),
@@ -53,11 +70,7 @@ impl ShadowPipelines {
                 ("vsm_populate", shaders::VSM_POPULATE_COMP),
                 ("shadow_mask", shaders::SHADOW_MASK_COMP),
             ];
-            if rays {
-                programs.push(("ray_shadow", shaders::RAY_SHADOW_COMP));
-            }
             let h = reg.compile_compute_batch(env.workers, &programs)?;
-            let ray_shadow = if rays { h[12] } else { PipelineHandle::null() };
 
             let mesh = env.gpu_scene.supports_mesh_shader();
             let depth = Format::D32Sfloat;
@@ -130,7 +143,6 @@ impl ShadowPipelines {
                 vsm_allocate: h[9],
                 vsm_populate: h[10],
                 shadow_mask: h[11],
-                ray_shadow,
                 shadow_depth,
                 vsm_raster,
                 cluster_shadow_mesh,

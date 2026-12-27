@@ -121,6 +121,7 @@ impl VulkanDevice {
             task_shader: self.supports_task_shader,
             int64_atomics: self.supports_int64_atomics,
             bc_compression: self.supports_bc_compression,
+            r11g11b10_storage: self.supports_r11g11b10_storage,
             max_push_constants_size: self.max_push_constants_size,
             ray_tracing: self.ray_tracing_capabilities(),
         }

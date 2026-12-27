@@ -1,4 +1,5 @@
 use super::*;
+use engine_rhi::{CommandBufferHandle, DynamicRenderingPassDesc, PipelineHandle};
 use engine_rhi::{Extent3D, Format, ImageAspect, ImageHandle, ImageLayout, Rect2D};
 
 fn dummy_img(handle: u64, mips: u32) -> RenderImageResource {
@@ -246,7 +247,7 @@ fn rdg_async_compute_fork_join_and_transient_aliasing() {
     assert!(
         memory.dst_access.contains(
             RdgUsage::ComputeStorageWrite
-                .vk_state_for_queue(RhiQueueKind::Graphics)
+                .rhi_state_for_queue(RhiQueueKind::Graphics)
                 .2
         )
     );
@@ -981,10 +982,7 @@ fn p1_merge_render_passes_with_prologue_barrier_hoisting() {
 }
 
 #[test]
-fn p1_deferred_pass_overwrite_culling_and_transfer_queue() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
+fn p1_overwrite_culling_and_transfer_queue() {
     let mut g = GpuSystemGraph::new();
     g.set_debug_config(RdgDebugConfig {
         enable_async_compute: true,
@@ -994,10 +992,6 @@ fn p1_deferred_pass_overwrite_culling_and_transfer_queue() {
     let img = g.register_image(dummy_img(80, 1), ImageLayout::Undefined);
     let src_buf = g.track_buffer(BufferHandle::from_raw(81));
     let rb_buf = g.track_buffer(BufferHandle::from_raw(82));
-    let ran_dead = Arc::new(AtomicUsize::new(0));
-    let ran_live = Arc::new(AtomicUsize::new(0));
-    let dead_c = Arc::clone(&ran_dead);
-    let live_c = Arc::clone(&ran_live);
 
     // Pass 0: writes `img` and `src_buf`
     g.add_system(
@@ -1008,29 +1002,23 @@ fn p1_deferred_pass_overwrite_culling_and_transfer_queue() {
         dispatch(),
         false,
     );
-    // Pass 1: Deferred pass writing `img`, later FULLY overwritten by Pass 2 -> culled!
-    g.add_deferred_pass(
-        "OverwrittenDeferred",
+    // Pass 1: writes `img`, later FULLY overwritten by Pass 2 -> culled!
+    g.add_system(
+        "OverwrittenPass",
         RdgQueue::Graphics,
         vec![RdgImageAccess::all(img, RdgUsage::ComputeStorageWrite)],
         vec![],
+        dispatch(),
         false,
-        move || {
-            dead_c.fetch_add(1, Ordering::Relaxed);
-            dispatch()
-        },
     );
     // Pass 2: Full overwrite of `img` -> truncates dependency on Pass 1!
-    g.add_deferred_pass(
+    g.add_system(
         "FullOverwriteLive",
         RdgQueue::Graphics,
         vec![RdgImageAccess::all(img, RdgUsage::ComputeStorageWrite).with_overwrite(true)],
         vec![],
+        dispatch(),
         false,
-        move || {
-            live_c.fetch_add(1, Ordering::Relaxed);
-            dispatch()
-        },
     );
     // Pass 3: Mid-frame Graphics work overlapping with Transfer DMA readback of `src_buf`!
     let out = g.register_image(dummy_img(83, 1), ImageLayout::Undefined);
@@ -1054,17 +1042,7 @@ fn p1_deferred_pass_overwrite_culling_and_transfer_queue() {
     g.mark_external_buffer_output(rb_buf);
 
     let (_pkt, rep) = g.compile(1, vec![]).unwrap();
-    assert_eq!(
-        ran_dead.load(Ordering::Relaxed),
-        0,
-        "culled deferred callback must NOT run"
-    );
-    assert_eq!(
-        ran_live.load(Ordering::Relaxed),
-        1,
-        "live deferred callback must run once"
-    );
-    assert_eq!(rep.deferred_passes_skipped, 1);
+    assert_eq!(rep.culled_dead_passes, 1);
     assert_eq!(
         rep.transfer_passes, 1,
         "expected AsyncFeedbackCopy on Transfer queue"
@@ -1310,4 +1288,168 @@ fn rdg_linear_arena_reset_and_compile_in_place_reuses_capacity_across_frames() {
             assert!(cap_subs >= 5);
         }
     }
+}
+
+#[test]
+fn wave_a_graphics_atomic_overlap_preserves_producer_and_overlap_images_skip_waw() {
+    let mut g = GpuSystemGraph::new();
+    let vis = g.track_buffer(BufferHandle::from_raw(201));
+    let gbuf = g.register_image(dummy_img(202, 1), ImageLayout::Undefined);
+    let out = g.register_image(dummy_img(203, 1), ImageLayout::Undefined);
+
+    g.add_system(
+        "ClearVis",
+        RdgQueue::Graphics,
+        vec![],
+        vec![(vis, RdgBufferUsage::TransferDst)],
+        dispatch(),
+        false,
+    );
+    // GraphicsAtomicOverlap with full_overwrite must NOT cull ClearVis!
+    g.add_system_ranged(
+        "DrawVisAtomic",
+        RdgQueue::Graphics,
+        vec![],
+        vec![RdgBufferRange {
+            id: vis,
+            usage: RdgBufferUsage::GraphicsAtomicOverlap,
+            offset: 0,
+            size: WHOLE_SIZE,
+            full_overwrite: true,
+        }],
+        dispatch(),
+        false,
+    );
+    g.add_system(
+        "ClearGBuf",
+        RdgQueue::Graphics,
+        vec![RdgImageAccess::all(gbuf, RdgUsage::ComputeStorageWrite)],
+        vec![(vis, RdgBufferUsage::ComputeStorageRead)],
+        dispatch(),
+        false,
+    );
+    // Two disjoint-pixel ComputeStorageOverlap passes must NOT serialize via WAW edges.
+    g.add_system(
+        "ShadeBin0",
+        RdgQueue::Graphics,
+        vec![RdgImageAccess::all(gbuf, RdgUsage::ComputeStorageOverlap)],
+        vec![],
+        dispatch(),
+        false,
+    );
+    g.add_system(
+        "ShadeBin1",
+        RdgQueue::Graphics,
+        vec![RdgImageAccess::all(gbuf, RdgUsage::ComputeStorageOverlap)],
+        vec![],
+        dispatch(),
+        false,
+    );
+    g.add_system(
+        "Lighting",
+        RdgQueue::Graphics,
+        vec![
+            RdgImageAccess::all(gbuf, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::all(out, RdgUsage::ComputeStorageWrite),
+        ],
+        vec![],
+        dispatch(),
+        false,
+    );
+    g.mark_external_output(out);
+
+    let plan = g.schedule().unwrap();
+    assert_eq!(plan.systems.len(), 6, "ClearVis must survive GraphicsAtomicOverlap");
+    // ShadeBin0 (idx 3) and ShadeBin1 (idx 4) both depend on ClearGBuf (idx 2), NOT on each other!
+    assert!(!plan.dependencies.predecessors(4).contains(&3));
+    assert!(plan.dependencies.predecessors(3).contains(&2));
+    assert!(plan.dependencies.predecessors(4).contains(&2));
+    // Lighting (idx 5) depends on BOTH overlap writers.
+    assert!(plan.dependencies.predecessors(5).contains(&3));
+    assert!(plan.dependencies.predecessors(5).contains(&4));
+}
+
+#[test]
+fn wave_a_cross_queue_epilogue_flushes_dirty_buffer_subranges() {
+    let mut g = GpuSystemGraph::new();
+    g.set_debug_config(RdgDebugConfig {
+        enable_async_compute: true,
+        ..RdgDebugConfig::default()
+    });
+    let seed = g.register_image(dummy_img(299, 1), ImageLayout::Undefined);
+    let buf = g.track_buffer(BufferHandle::from_raw(301));
+    let other = g.register_image(dummy_img(300, 1), ImageLayout::Undefined);
+    let out = g.register_image(dummy_img(302, 1), ImageLayout::Undefined);
+
+    // Wave 0 Graphics producer creates the fork point for Wave 1 Graphics || AsyncCompute.
+    g.add_system(
+        "GfxFork",
+        RdgQueue::Graphics,
+        vec![RdgImageAccess::all(seed, RdgUsage::ComputeStorageWrite)],
+        vec![],
+        dispatch(),
+        false,
+    );
+    // Wave 1 Graphics pass overlaps with AsyncPartialWrite.
+    g.add_system(
+        "GfxWork",
+        RdgQueue::Graphics,
+        vec![
+            RdgImageAccess::all(seed, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::all(other, RdgUsage::ComputeStorageWrite),
+        ],
+        vec![],
+        dispatch(),
+        false,
+    );
+    // Wave 1 AsyncCompute pass writes ONLY a partial byte range `[0..64)` of `buf`.
+    g.add_system_ranged(
+        "AsyncPartialWrite",
+        RdgQueue::AsyncCompute,
+        vec![RdgImageAccess::all(seed, RdgUsage::ShaderSampledRead)],
+        vec![RdgBufferRange::range(
+            buf,
+            RdgBufferUsage::ComputeStorageWrite,
+            0,
+            64,
+        )],
+        dispatch(),
+        false,
+    );
+    // Wave 2 Graphics pass reads `other` + `buf` across queues (forcing cross-queue join + epilogue).
+    g.add_system(
+        "GfxConsume",
+        RdgQueue::Graphics,
+        vec![
+            RdgImageAccess::all(other, RdgUsage::ShaderSampledRead),
+            RdgImageAccess::all(out, RdgUsage::ComputeStorageWrite),
+        ],
+        vec![(buf, RdgBufferUsage::ComputeStorageRead)],
+        dispatch(),
+        false,
+    );
+    g.mark_external_output(out);
+
+    let (pkt, _rep) = g.compile(1, vec![]).unwrap();
+    let async_batch = pkt
+        .batches
+        .iter()
+        .find(|b| b.queue == RhiQueueKind::AsyncCompute)
+        .expect("async batch");
+    let has_epilogue_subrange = async_batch.passes.iter().any(|p| {
+        matches!(
+            p,
+            CompiledPassSubmit::BarrierOnly {
+                name: "RdgCrossQueueEpilogueTransition",
+                barriers
+            } if barriers
+                .buffer_barriers
+                .iter()
+                .any(|bb| bb.buffer == BufferHandle::from_raw(301) && bb.offset == 0 && bb.size == 64)
+        )
+    });
+    assert!(
+        has_epilogue_subrange,
+        "cross-queue epilogue must emit a barrier for dirty partial buffer subranges"
+    );
 }

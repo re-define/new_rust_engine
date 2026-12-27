@@ -23,7 +23,7 @@
 ```text
 crates/engine-world/src/
 ├── lib.rs                      # 顶层公共符号导出
-├── block_soa.rs                # 64 KiB SpatialBlock 内 64B 对齐 SoA 列布局 (736 实体/块)
+├── block_soa.rs                # 64 KiB SpatialBlock 内 64B 对齐 SoA 列布局 (816 实体/块, 99.7% 利用率)
 ├── fast_geo.rs                 # FastGeoStaticCluster (Auto FP32/FP64 压缩), FastGeoCollider, FastGeoRegistry
 ├── representation.rs           # RepresentationIndex 后序 HLOD 树、像素误差裁剪与 5 帧双向 GPU 预热门控
 │   └── roots.rs                # KD 分组 HLOD 根节点空间索引
@@ -72,16 +72,16 @@ crates/engine-world/src/
 
 ### 3.1 64 KiB `SpatialBlock` 缓存行对齐 SoA 布局（`block_soa.rs`）
 
-每个 `WorldMemoryArena` 物理块固定 `65,536 B`（64 B 对齐），容纳 **`BLOCK_ENTITY_CAPACITY = 736`** 行，所有列起始偏移严格 64-byte Cache Line 对齐：
+每个 `WorldMemoryArena` 物理块固定 `65,536 B`（64 B 对齐），容纳 **`BLOCK_ENTITY_CAPACITY = 816`** 行（利用率 99.7%），所有列起始偏移严格 64-byte Cache Line 对齐：
 
 | 字节区间 | 偏移常量 | 大小 | 列类型 | 语义说明 |
 | :--- | :---: | :---: | :--- | :--- |
-| `[0 .. 64)` | `0` | **64 B** | `BlockHeader` | `block_id`, `chunk_slot`, `archetype_id` (`0`=动态/晋升, `1`=`AUTHORED`, `2`=`SHARED`), `count`, `capacity`, `next_block`, `version: u64` |
-| `[64 .. 5,952)` | `OFF_IDS` | **5,888 B** | `EntityId × 736` (8 B) | 稠密实体代际 ID，删除时 `swap_remove_row` |
-| `[5,952 .. 17,728)` | `OFF_TAGS` | **11,776 B** | `EntityTags × 736` (16 B) | `u128` 空间与仿真活跃标签（`block_metadata_mut` 修改仿真活跃位不递增渲染块 `version`） |
-| `[17,728 .. 53,056)` | `OFF_TRANSFORMS` | **35,328 B** | `Transform × 736` (48 B) | 相对所属 Chunk 原点的局部 FP32 TRS (`pos`, `rot`, `scale`) |
-| `[53,056 .. 64,832)` | `OFF_BOUNDS` | **11,776 B** | `[f32; 4] × 736` (16 B) | `[local_center_xyz, bounds_radius]` |
-| `[64,832 .. 65,536)` | `TOTAL_USED` | **704 B** | 尾部对齐留白 | 确保全部列首地址 64 B 对齐 |
+| `[0 .. 64)` | `0` | **64 B** | `BlockHeader` | `block_id`, `chunk_slot`, `archetype_id` (`0`=动态/晋升, `1`=`AUTHORED`, `2`=`SHARED`), `count`, `capacity`, `version: u64` |
+| `[64 .. 6,592)` | `OFF_IDS` | **6,528 B** | `EntityId × 816` (8 B) | 稠密实体代际 ID，删除时 `swap_remove_row` |
+| `[6,592 .. 19,648)` | `OFF_TAGS` | **13,056 B** | `EntityTags × 816` (16 B) | `u128` 空间与仿真活跃标签（`block_metadata_mut` 修改仿真活跃位不递增渲染块 `version`） |
+| `[19,648 .. 52,288)` | `OFF_TRANSFORMS` | **32,640 B** | `Transform × 816` (40 B) | 相对所属 Chunk 原点的局部 FP32 TRS (`pos`, `rot`, `scale`，零填充) |
+| `[52,288 .. 65,344)` | `OFF_BOUNDS` | **13,056 B** | `[f32; 4] × 816` (16 B) | `[local_center_xyz, bounds_radius]` |
+| `[65,344 .. 65,536)` | `TOTAL_USED` | **192 B** | 尾部对齐留白 | 确保全部列首地址 64 B 对齐 |
 
 ### 3.2 32 KiB `Archetype` 页、`.wcell` v3 与 `FastGeo`
 

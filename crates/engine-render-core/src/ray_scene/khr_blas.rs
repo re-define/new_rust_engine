@@ -13,7 +13,7 @@ use crate::{
 };
 use anyhow::Result;
 use engine_assets::{AssetRegistry, MeshAsset, NaniteAssemblyAsset};
-use engine_core::{AssetHandle, AssetId};
+use engine_core::{AssetHandle, AssetId, EntityId};
 use engine_rhi::{BufferHandle, BufferUsage, ResourceAuditFrame, ResourceSiteDesc};
 use engine_rhi_vulkan::{
     DeferredDeletionQueue, GpuBuffer, KhrBlas, KhrBlasInput, MAX_FRAMES_IN_FLIGHT, MemoryClass,
@@ -117,7 +117,8 @@ pub struct KhrBlasPool {
     static_entries: HashMap<AssetId, KhrBlasEntry>,
     /// Flat mirror of `static_entries` (`AssetId -> Blas`) fed directly into `PersistentRayPool`.
     static_blas_map: HashMap<AssetId, Blas>,
-    dynamic_entries: HashMap<(AssetId, u32), KhrBlasEntry>,
+    /// Keyed by `(AssetId, EntityId)` (including entity generation) with last-touched `epoch` for pruning.
+    dynamic_entries: HashMap<(AssetId, EntityId), (KhrBlasEntry, u64)>,
 }
 
 impl KhrBlasPool {
@@ -222,22 +223,27 @@ impl KhrBlasPool {
     }
 
     /// Build or in-place refit a dynamic `ALLOW_UPDATE` KHR BLAS for skinned/deforming geometry.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn ensure_or_refit_dynamic(
         &mut self,
         d: &Arc<VulkanDevice>,
-        key: (AssetId, u32),
+        key: (AssetId, EntityId),
+        epoch: u64,
         positions: &[[f32; 3]],
         mesh: &MeshAsset,
         opaque: bool,
         builds: &mut Vec<AccelerationBuild>,
+        retire_tl: u64,
+        deferred: &DeferredDeletionQueue,
     ) -> Result<Option<Blas>> {
         if positions.is_empty() || mesh.indices.len() < 3 {
             return Ok(None);
         }
-        if let Some(existing) = self.dynamic_entries.get_mut(&key)
+        if let Some((existing, last_epoch)) = self.dynamic_entries.get_mut(&key)
             && existing.blas.vertex_count as usize == positions.len()
             && existing.blas.triangle_count as usize == mesh.indices.len() / 3
         {
+            *last_epoch = epoch;
             let cmd = existing.blas.refit(d, positions)?;
             builds.push(cmd);
             return Ok(Some(Blas {
@@ -261,9 +267,28 @@ impl KhrBlasPool {
             data: surface_data.device_address,
         };
         builds.push(cmd);
-        self.dynamic_entries
-            .insert(key, KhrBlasEntry { blas, surface_data });
+        if let Some((old, _)) = self
+            .dynamic_entries
+            .insert(key, (KhrBlasEntry { blas, surface_data }, epoch))
+        {
+            deferred.push(retire_tl, old);
+        }
         Ok(Some(handle))
+    }
+
+    /// Reclaim dynamic skinned BLASes whose entities were despawned or streamed out.
+    pub(super) fn prune_stale_dynamic(
+        &mut self,
+        current_epoch: u64,
+        retire_tl: u64,
+        deferred: &DeferredDeletionQueue,
+    ) {
+        for (_, (entry, _)) in self
+            .dynamic_entries
+            .extract_if(|_, (_, last_epoch)| current_epoch.saturating_sub(*last_epoch) > 8)
+        {
+            deferred.push(retire_tl, entry);
+        }
     }
 
     pub fn retire(
@@ -276,7 +301,7 @@ impl KhrBlasPool {
         for (_, entry) in self.static_entries.extract_if(|&id, _| dirty(id)) {
             deferred.push(retire, entry);
         }
-        for (_, entry) in self.dynamic_entries.extract_if(|&(id, _), _| dirty(id)) {
+        for (_, (entry, _)) in self.dynamic_entries.extract_if(|&(id, _), _| dirty(id)) {
             deferred.push(retire, entry);
         }
     }
@@ -284,7 +309,7 @@ impl KhrBlasPool {
     pub fn handles(&self) -> impl Iterator<Item = BufferHandle> + '_ {
         self.static_entries
             .values()
-            .chain(self.dynamic_entries.values())
+            .chain(self.dynamic_entries.values().map(|(e, _)| e))
             .flat_map(|e| {
                 [
                     e.surface_data.handle,
@@ -298,7 +323,7 @@ impl KhrBlasPool {
         for entry in self
             .static_entries
             .values()
-            .chain(self.dynamic_entries.values())
+            .chain(self.dynamic_entries.values().map(|(e, _)| e))
         {
             frame.audit_buffer(entry.surface_data.handle, site, false)?;
             entry.blas.declare(frame, site)?;
@@ -495,6 +520,7 @@ impl RayScene {
             let is_skinned = skin.count > 0
                 && !item.geometry().wind
                 && (skin.offset as usize).saturating_add(skin.count as usize) <= uploaded
+                && !mesh.joints.is_empty()
                 && mesh.joints.len() == mesh.positions.len()
                 && mesh.weights.len() == mesh.positions.len();
 
@@ -504,11 +530,14 @@ impl RayScene {
                 skin_mesh_positions(&mesh, palette, &mut skinned_scratch);
                 let Some(b) = self.khr_pool.ensure_or_refit_dynamic(
                     d,
-                    (id, item.entity().index),
+                    (id, item.entity()),
+                    self.epoch,
                     &skinned_scratch,
                     &mesh,
                     !mat.cutout,
                     &mut blas_builds,
+                    input.cur_tl + MAX_FRAMES_IN_FLIGHT as u64,
+                    input.deletions,
                 )?
                 else {
                     continue;
@@ -568,6 +597,12 @@ impl RayScene {
                 }
             }
         }
+
+        self.khr_pool.prune_stale_dynamic(
+            self.epoch,
+            input.cur_tl + MAX_FRAMES_IN_FLIGHT as u64,
+            input.deletions,
+        );
 
         let empty_wind = HashMap::new();
         let (static_topology_changed, _) = self.persistent.sync_static_pages(
@@ -710,14 +745,36 @@ mod tests {
         assert_eq!(builds.len(), 1);
 
         // Dynamic BLAS builds once with surface_data then refits in place preserving both addresses.
+        let deletions = DeferredDeletionQueue::default();
+        let ent = EntityId::new(0, 1);
         let dyn0 = pool
-            .ensure_or_refit_dynamic(&device, (id, 0), &mesh.positions, &mesh, true, &mut builds)?
+            .ensure_or_refit_dynamic(
+                &device,
+                (id, ent),
+                1,
+                &mesh.positions,
+                &mesh,
+                true,
+                &mut builds,
+                0,
+                &deletions,
+            )?
             .expect("built dynamic KHR BLAS");
         assert_eq!(builds.len(), 2);
         assert_ne!(dyn0.data, 0);
         let shifted = [[0.0, 1.0, 0.0], [2.0, 1.0, 0.0], [0.0, 3.0, 0.0]];
         let dyn1 = pool
-            .ensure_or_refit_dynamic(&device, (id, 0), &shifted, &mesh, true, &mut builds)?
+            .ensure_or_refit_dynamic(
+                &device,
+                (id, ent),
+                2,
+                &shifted,
+                &mesh,
+                true,
+                &mut builds,
+                0,
+                &deletions,
+            )?
             .expect("refit dynamic KHR BLAS");
         assert_eq!(dyn0.address, dyn1.address);
         assert_eq!(dyn0.data, dyn1.data);

@@ -9,16 +9,6 @@ use std::path::{Path, PathBuf};
 
 pub type StudioScene = ScenePackage<SceneClock>;
 
-/// Interactive, recorded and benchmark frames share the scene's active camera.
-#[cfg(any(test, feature = "ui"))]
-pub fn scene_view(
-    scene: &StudioScene,
-    engine: &EngineRuntime,
-    progress: f32,
-) -> (glam::DVec3, glam::DVec3) {
-    engine_harness::camera::scene_view(scene, engine, progress)
-}
-
 pub fn catalog() -> Result<SceneRegistry<SceneClock>> {
     let mut registry = SceneRegistry::default();
     scene_afterlight::register(&mut registry)?;

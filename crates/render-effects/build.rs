@@ -19,7 +19,8 @@ fn main() {
             "cs_trace_resampled",
         ),
         ShaderTarget::cs_entry("reflections_rt_shade", "reflections_rt_shade", "cs_shade"),
-        ShaderTarget::cs_entry("transmission_rt", "transmission_rt", "cs_compacted"),
+        ShaderTarget::cs_entry("transmission_rt", "transmission", "cs_compacted")
+            .define("USE_RAY_QUERY", "1"),
         // UE6 Niagara GPU VFX Compute & Hardware HDR Rasterization
         ShaderTarget::cs_entry("niagara_reset", "niagara_sim", "cs_reset"),
         ShaderTarget::cs_entry("niagara_spawn", "niagara_sim", "cs_spawn"),

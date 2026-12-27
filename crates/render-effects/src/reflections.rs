@@ -31,7 +31,15 @@ struct Push {
     output_motion: u32,
     width_height: u32,
 }
-const _: () = assert!(std::mem::size_of::<Push>() == 128);
+engine_render_core::assert_push_abi!(Push =>
+    crate::pipelines::shaders::REFLECTIONS_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RESTIR_REFLECTIONS_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::REFLECTIONS_CLASSIFY_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::REFLECTIONS_COMPOSITE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::REFLECTIONS_RT_TRACE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RESTIR_REFLECTIONS_RT_TRACE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::REFLECTIONS_RT_SHADE_COMP_PUSH_BYTES,
+);
 
 pub(crate) enum Reflections {
     Trace,
@@ -135,14 +143,14 @@ impl RenderSystem for Reflections {
             work: 0,
             hits: 0,
             lighting: rdg.image_info(bb.resolved_lighting).sampled_slot,
-            gbuf: (normal << 16) | (albedo & 0xffff),
+            gbuf: bb.gbuffer_slots(rdg),
             luts: (sky_slot << 16) | (brdf_slot & 0xffff),
             temporal: u32::from(bb.slot::<SpecularSignal>().is_some_and(|s| s.temporal)),
             output_motion: (motion_slot << 16) | (output_slot & 0xffff),
             width_height: (h << 16) | (w & 0xffff),
         };
         let groups = [w.div_ceil(8), h.div_ceil(8), 1];
-        let pipes = crate::pipelines::EffectsPipelines::get(env)?;
+        let pipes = crate::pipelines::ReflectionsPipelines::get(env)?;
 
         // Wavefront 3-stage pipeline for hardware-raytraced reflections:
         // 1) Classify active pixels + zero inactive slots (no RayQuery/shading VGPRs)

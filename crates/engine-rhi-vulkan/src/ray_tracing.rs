@@ -362,7 +362,7 @@ impl KhrBlas {
                     .acceleration_structure(handle),
             )
         };
-        d.validation.acceleration(handle, storage.handle);
+        d.validation.acceleration(handle, storage.handle, "BLAS");
 
         let cmd = AccelerationBuild::khr_blas(KhrBlasBuild {
             src: vk::AccelerationStructureKHR::null(),

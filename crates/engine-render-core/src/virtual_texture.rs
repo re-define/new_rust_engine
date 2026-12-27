@@ -32,8 +32,8 @@ use encoding::{FADE_SHIFT, TILE_GRACE, advance_refinement};
 #[cfg(test)]
 use encoding::{FADE_STEPS, PRIOR_MIP_SHIFT, next_bias};
 use pool::{
-    PendingDirectUpload, PoolKind, SvtPhysicalPool, TileSource, VirtualTextureEntry, VtBacking,
-    create_1x1_placeholder,
+    PageLease, PendingDirectUpload, PoolKind, SvtPhysicalPool, TileSource, VirtualTextureEntry,
+    VtBacking, init_pools_and_placeholders,
 };
 use reads::TileReads;
 
@@ -47,7 +47,7 @@ use engine_core::{AssetHandle, AssetId};
 use engine_rhi::{BufferUsage, Extent3D, Format, ImageAspect, ImageLayout, ImageUsage};
 use engine_rhi_vulkan::{
     BindlessHeap, DeferredDeletionQueue, GpuBuffer, GpuImage, MemoryClass, MemoryLocation,
-    PageLease, StagingCopyCmd, StagingImageCopyCmd, StagingImageRegion, StagingRingBuffer,
+    StagingCopyCmd, StagingImageCopyCmd, StagingImageRegion, StagingRingBuffer,
     VulkanDevice,
 };
 use std::borrow::Cow;
@@ -122,15 +122,9 @@ impl VirtualTextureSystem {
             MemoryLocation::GpuOnly,
         )?;
 
-        // Zero-init tables cleanly on GPU at startup
-        device.immediate_submit(|enc| {
-            enc.fill_buffer(vt_table_buf.handle, 0, table_bytes, 0xFFFF_FFFF);
-            enc.fill_buffer(svt_page_table_buf.handle, 0, pt_bytes, 0);
-        })?;
-
         let bc = device.supports_bc_compression;
         let pool = |name, format| {
-            SvtPhysicalPool::new(
+            SvtPhysicalPool::new_uninitialized(
                 &device,
                 &bindless,
                 name,
@@ -143,20 +137,22 @@ impl VirtualTextureSystem {
         let pool_linear = pool("SvtPool_LinearUnorm", Format::Bc7UnormBlock)?;
         let total_cap = pool_color.capacity + pool_normal.capacity + pool_linear.capacity;
 
-        let (placeholder_white, placeholder_white_slot) = create_1x1_placeholder(
+        let [
+            (placeholder_white, placeholder_white_slot),
+            (placeholder_normal, placeholder_normal_slot),
+            (placeholder_orm, placeholder_orm_slot),
+        ] = init_pools_and_placeholders(
             &device,
             &bindless,
-            "VtPlaceholderWhite",
-            [255, 255, 255, 255],
+            [&pool_color, &pool_normal, &pool_linear],
+            (vt_table_buf.handle, table_bytes),
+            (svt_page_table_buf.handle, pt_bytes),
+            [
+                ("VtPlaceholderWhite", [255, 255, 255, 255]),
+                ("VtPlaceholderNormal", [128, 128, 255, 255]),
+                ("VtPlaceholderOrm", [255, 160, 0, 255]),
+            ],
         )?;
-        let (placeholder_normal, placeholder_normal_slot) = create_1x1_placeholder(
-            &device,
-            &bindless,
-            "VtPlaceholderNormal",
-            [128, 128, 255, 255],
-        )?;
-        let (placeholder_orm, placeholder_orm_slot) =
-            create_1x1_placeholder(&device, &bindless, "VtPlaceholderOrm", [255, 160, 0, 255])?;
 
         Ok(Self {
             device,

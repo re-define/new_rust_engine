@@ -41,7 +41,7 @@ pub(crate) use shadow::ShadowView;
 // Coverage pairs have neither a graph nor a palette. Reuse their payloads.
 // Four UNORM6 values per word are exact integers in f32, never NaN payloads.
 fn coverage_payload(
-    filter: engine_assets::CoverageProxy,
+    filter: &engine_assets::CoverageProxy,
     parameter: &mut [f32; 4],
 ) -> ([f32; 4], [f32; 4]) {
     let mut values = [0.; 32];
@@ -86,7 +86,7 @@ pub fn encode_material_gpu(
         mat_flags |= engine_assets::MaterialFlags::UV_LUT.0;
     }
     let mut parameter = mat.parameter;
-    let (custom_vec0, custom_vec1) = match (mat.coverage, mat.shading) {
+    let (custom_vec0, custom_vec1) = match (mat.coverage.as_deref(), mat.shading) {
         (Some(filter), ShadingModel::PBR | ShadingModel::EMITTER) if mat.program.is_none() => {
             mat_flags |= engine_assets::MaterialFlags::COVERAGE_PAIR.0;
             coverage_payload(filter, &mut parameter)

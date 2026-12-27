@@ -93,6 +93,7 @@ pub struct StudioView {
     gpu_panel: gpu::Panel,
     partition: partition::Panel,
     last_extent: [u32; 2],
+    last_notified_frame: u64,
     auto_close_after_frames: Option<u64>,
     ui_frames_rendered: u64,
     closed: bool,
@@ -134,6 +135,7 @@ impl StudioView {
             gpu_panel: gpu::Panel::default(),
             partition: partition::Panel::default(),
             last_extent: [0, 0],
+            last_notified_frame: 0,
             auto_close_after_frames: options.auto_close_after_frames,
             ui_frames_rendered: 0,
             closed: false,
@@ -251,7 +253,9 @@ impl StudioView {
                 let mut should_quit = false;
                 view.update(cx, |this, cx| {
                     let snapshot = this.bridge.telemetry_rx.latest();
-                    if snapshot.time.frame_id > 0 {
+                    let mut dirty = snapshot.time.frame_id != this.last_notified_frame;
+                    if snapshot.time.frame_id > 0 && dirty {
+                        this.last_notified_frame = snapshot.time.frame_id;
                         this.tour_on = snapshot.tour_enabled;
                         if let Some(ctrl) = snapshot.sections.get::<StudioControlState>() {
                             this.shadows_on = ctrl.shadows_enabled;
@@ -268,6 +272,7 @@ impl StudioView {
                     {
                         this.last_extent = ext;
                         let _ = this.bridge.cmd_tx.send(UiCommand::set_viewport_extent(ext));
+                        dirty = true;
                     }
                     if let Some(limit) = this.auto_close_after_frames
                         && !this.closed
@@ -277,11 +282,11 @@ impl StudioView {
                         let history = snapshot
                             .sections
                             .get::<engine_telemetry::FrameTimelineHistory>();
-                        let gantt_bars = history.map_or(0, |h| h.rdg_gantt.len());
+                        let gantt_bars = history.map_or(0, |h| h.rdg.gantt.len());
                         let saved_mib =
-                            history.map_or(0.0, |h| mib(h.rdg_transient_saved_bytes));
+                            history.map_or(0.0, |h| mib(h.rdg.transient_saved_bytes));
                         let buf_saved_mib =
-                            history.map_or(0.0, |h| mib(h.rdg_buffer_transient_saved_bytes));
+                            history.map_or(0.0, |h| mib(h.rdg.buffer_transient_saved_bytes));
                         println!(
                             "[Studio UI] Live GPUI+Vulkan verified | engine_frame={} | ui_frames={} | fps={:.1} | tab={} | extent={}x{} | rdg_passes={} | gantt_bars={} | transient_saved={:.2} MiB (buf {:.2} MiB)",
                             snapshot.time.frame_id,
@@ -299,7 +304,9 @@ impl StudioView {
                         let _ = this.bridge.cmd_tx.send(UiCommand::shutdown());
                         should_quit = true;
                     }
-                    cx.notify();
+                    if dirty || this.ui_frames_rendered < 4 {
+                        cx.notify();
+                    }
                 });
                 if should_quit {
                     window.remove_window();

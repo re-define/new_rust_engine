@@ -169,10 +169,12 @@ impl State {
                             graph: sub_graph,
                             instance,
                         } => {
+                            let prev_dropped = instance.program.clocks.dropped;
                             refresh |= sub_graph.update(stack, ctx, instance);
-                            parent_clocks.dropped = parent_clocks
-                                .dropped
-                                .saturating_add(instance.program.clocks.dropped);
+                            let newly_dropped =
+                                instance.program.clocks.dropped.saturating_sub(prev_dropped);
+                            parent_clocks.dropped =
+                                parent_clocks.dropped.saturating_add(newly_dropped);
                         }
                         InjectedSource::Clip {
                             len,

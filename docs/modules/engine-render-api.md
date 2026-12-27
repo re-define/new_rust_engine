@@ -35,7 +35,7 @@ crates/engine-render-api/src/
 ├── reconstruction.rs # ReconstructionProvider, Reconstruction, RayGuides 与 Halton jitter
 ├── rvt.rs            # RvtWorld, RuntimeVirtualTexture, GpuRvtStamp/Volume/VolumeTable 与脏页旋转
 ├── snapshot.rs       # RenderSnapshot, RenderScene, RenderBatch, SnapshotBuffers, GpuLightHistory, RenderPageStats
-│   ├── columns.rs    # RenderColumns 不可变列式几何/材质/变换/包围球/蒙皮/运动历史切片视图
+│   ├── columns.rs    # RenderColumns 不可变列式几何/材质/64 B RenderTransform (DVec3 + Mat3)/包围球/蒙皮/运动历史切片视图
 │   └── frame_column.rs # FrameColumn<T> / SkinSlices 代际分页稀疏表 (含 FAST_GEO_GEN_BIT 隔离命名空间)
 └── vt.rs             # GpuVtDescriptor, SvtRuntimeStats, SVT 键/页表编码与 8 步淡入状态机
 ```

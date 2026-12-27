@@ -109,11 +109,7 @@ impl ImageMemory {
     }
 }
 
-#[inline]
-pub fn align_up_u64(val: u64, align: u64) -> u64 {
-    let a = align.max(1);
-    val.div_ceil(a) * a
-}
+pub use engine_rhi::align_up_u64;
 
 fn binding_range(reqs: vk::MemoryRequirements, earliest: u64) -> Range<u64> {
     let start = align_up_u64(earliest, reqs.alignment);

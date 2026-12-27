@@ -21,7 +21,10 @@ struct Push {
     image: u32,
     _pad: u32,
 }
-const _: () = assert!(std::mem::size_of::<Push>() == 72);
+engine_render_core::assert_push_abi!(Push =>
+    crate::pipelines::shaders::TEMPORAL_SHADOW_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::TEMPORAL_SPECULAR_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Temporal {

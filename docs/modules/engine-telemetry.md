@@ -33,7 +33,7 @@
 
 - **`DebugViewId`（`#[repr(transparent)] pub struct DebugViewId(pub u32)`）与 `DebugViewRegistry`**：内置常量 `LIT=0`、`CLUSTERS=1`、`CLOD=2`、`VOXELS=3`、`VIS_BUFFER=4`、`NORMALS=5`、`ROUGHNESS=6`、`MOTION_VECTORS=7` 与着色器 `DebugViewPush.mode` 一一对应；任意 `render-*` 特性包或插件可通过 `debug_view_registry().register(...)` 注册自定义可视化视图（自动分配 `>= 8` ID），Studio UI 环境面板与 `--debug-view` CLI 自动发现并渲染全部已注册视图。
 - **`MemoryClass`（`#[repr(u8)]`，14 类）**：`Scene(0)`、`Geometry(1)`、`GeometryPool(2)`、`Texture(3)`、`TexturePool(4)`、`Shadow(5)`、`Visibility(6)`、`Frame(7)`、`Target(8)`、`Transient(9)`、`RayTracing(10)`、`Compute(11)`、`Upload(12)`、`Readback(13)`。`GpuMemoryStats` 内嵌定长 `[MemoryUsage; 14]`（528 B `Copy` 值类型，零堆分配）。
-- **开放命令信封 `UiCommand`**：`{ type_id: TypeId, name: &'static str, payload: Box<dyn Any + Send + Sync> }`，支持任意插件或场景定义自有命令结构体并通过 `cmd.downcast::<MyCmd>()` 链式匹配消费，无需修改核心枚举。
+- **开放命令信封 `UiCommand`**：`{ name: &'static str, payload: Box<dyn Any + Send + Sync> }`（通过 `(*payload).type_id()` 实现零冗余字段类型分发），支持任意插件或场景定义自有命令结构体并通过 `cmd.downcast::<MyCmd>()` 链式匹配消费，无需修改核心枚举；`FrameTimelineHistory` 直接内嵌 `pub rdg: RdgTelemetrySummary` 消除 17 项平行扁平字段，`MemoryUsage::remove` 采用饱和减法防止无符号下溢。
 - **开放遥测分段 `TelemetrySections`**：`HashMap<TypeId, Arc<dyn Any + Send + Sync>>`，允许任意子系统向 `TelemetrySnapshot` 注入自定义只读面板数据并由自定义 `StudioPanel` 读取。
 - **双向无锁桥 `create_ui_bridge`**：
   - UI $\to$ GT：`Sender<InputEvent>` + `Sender<UiCommand>`；

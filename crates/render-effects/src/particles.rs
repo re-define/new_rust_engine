@@ -32,7 +32,11 @@ struct Push {
     mode: u32,
     hdr: u32,
 }
-const _: () = assert!(std::mem::size_of::<Push>() == 48);
+engine_render_core::assert_push_abi!(Push =>
+    crate::pipelines::shaders::PCG_POINTS_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::PARTICLE_SPLAT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::PARTICLE_RESOLVE_COMP_PUSH_BYTES,
+);
 impl RenderSystem for WorldScatter {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         env.config.options.pcg != PcgMode::Off
@@ -57,7 +61,7 @@ impl RenderSystem for WorldScatter {
             grid_side: SIDE,
             ..Default::default()
         };
-        let pipes = EffectsPipelines::get(env)?;
+        let pipes = crate::pipelines::ParticlesPipelines::get(env)?;
         let grid = env.config.options.pcg == PcgMode::Grid;
         rdg.add_system(
             if grid { "PcgGrid" } else { "PcgScatter" },
@@ -119,7 +123,7 @@ impl RenderSystem for ParticleStage {
             mode: u32::from(env.config.options.particles == ParticleMode::Snow),
             hdr: rdg.image_info(hdr).storage_slot,
         };
-        let pipes = EffectsPipelines::get(env)?;
+        let pipes = crate::pipelines::ParticlesPipelines::get(env)?;
         if matches!(self, Self::Splat) {
             let mut buffers = vec![
                 (

@@ -6,36 +6,35 @@
 //! & winter snow footprints, and GPU Niagara seasonal weather VFX.
 
 mod assets;
+mod runner;
+use runner::spawn_stylized_runner;
 mod season;
 mod terrain;
 mod textures;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use engine_assets::{
-    AssetRegistry, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags, ShadingModel,
-    foliage::skin_foliage_mesh, load_gltf_scene,
+    GpuWorldSurfaceParams, MaterialAsset, MaterialFlags, ShadingModel, foliage::skin_foliage_mesh,
 };
 use engine_core::{AssetId, EntityId, EntityTags as T};
-use engine_mover::MoverComponent;
 use engine_physics::{BodyKind, PhysicsBodySpawn};
 use engine_procgen::{BiomeEvaluationOptions, BiomeLayerRule, HiGenConfig, HiGenTier};
 use engine_render_api::{
     GpuAtmosphereParams, GpuStylizedParams, RvtConfig, RvtMaterialType, RvtVolumeDesc, RvtWorld,
 };
 use engine_sim::{
-    AgentPart, HiGenAssetSpec, HiGenRuntime, HiGenSurface, NpcAgent,
+    HiGenAssetSpec, HiGenRuntime, HiGenSurface,
     scene::{CelestialFrame, SceneBuilder, SceneClock, SceneRegistry},
 };
-use engine_uaf::{MotionBank, TraitStack, UafInstance};
 use engine_vfx::VfxWorld;
 use engine_world::{
-    BoneSocketAttachment, DataLayerEntry, DataLayerState, DrawDistance, EntitySpawnDesc,
-    FastGeoInstance, FastGeoPage, FastGeoTransformMode, LightComponent, Phase, SkinComponent,
+    DataLayerEntry, DataLayerState, DrawDistance, EntitySpawnDesc, FastGeoInstance, FastGeoPage,
+    FastGeoTransformMode, LightComponent, Phase,
 };
-use glam::{DVec3, IVec3, Mat4, Quat, Vec3};
+use glam::{DVec3, IVec3, Quat, Vec3};
 use season::{
-    HangingGarment, MEADOW_GRASS_LAYER, MeadowClock, MeadowRunnerBehavior, SeasonController,
-    SeasonControllerDesc, SeasonalMaterials, SeasonalProp,
+    HangingGarment, MEADOW_GRASS_LAYER, MeadowClock, SeasonController, SeasonControllerDesc,
+    SeasonalMaterials, SeasonalProp,
 };
 use std::{f32::consts::TAU, path::Path, sync::Arc};
 use terrain::{build_meadow_terrain_mesh, terrain_height, terrain_normal};
@@ -75,7 +74,7 @@ fn sample_meadow_sky(hour: f32) -> CelestialFrame {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_mesh(
+pub(crate) fn spawn_prop(
     builder: &mut SceneBuilder,
     name: &str,
     pos: DVec3,
@@ -85,41 +84,12 @@ fn spawn_mesh(
     material: AssetId,
     cast_shadow: bool,
     bounds_radius: f32,
-) -> Result<EntityId> {
-    let mut tags = T::VISIBLE | T::CLUSTER_LOD | T::MOVABLE | T::PERSISTENT;
-    if cast_shadow {
-        tags |= T::CAST_SHADOW;
-    }
-    let id = builder.world().spawn(EntitySpawnDesc {
-        name: name.to_owned(),
-        world_position: pos,
-        rotation: rot,
-        scale,
-        mesh,
-        material,
-        tags,
-        bounds_radius,
-        ..Default::default()
-    })?;
-    builder
-        .world()
-        .insert_component(id, DrawDistance::new(260.0, 380.0).unwrap());
-    Ok(id)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_dag_mesh(
-    builder: &mut SceneBuilder,
-    name: &str,
-    pos: DVec3,
-    rot: Quat,
-    scale: Vec3,
-    mesh: AssetId,
-    material: AssetId,
-    cast_shadow: bool,
-    bounds_radius: f32,
+    movable: bool,
 ) -> Result<EntityId> {
     let mut tags = T::VISIBLE | T::CLUSTER_LOD | T::PERSISTENT;
+    if movable {
+        tags |= T::MOVABLE;
+    }
     if cast_shadow {
         tags |= T::CAST_SHADOW;
     }
@@ -138,153 +108,6 @@ fn spawn_dag_mesh(
         .world()
         .insert_component(id, DrawDistance::new(260.0, 380.0).unwrap());
     Ok(id)
-}
-
-fn spawn_stylized_runner(
-    builder: &mut SceneBuilder,
-    assets_root: &Path,
-    clock: Arc<MeadowClock>,
-) -> Result<EntityId> {
-    let glb_path = assets_root.join("afterlight").join("dispatch.glb");
-    let staged = AssetRegistry::new();
-    let data = load_gltf_scene(&staged, "meadow_runner", &glb_path, ShadingModel::TOON)
-        .with_context(|| format!("loading runner rig from {}", glb_path.display()))?;
-
-    let assets = builder.assets();
-    let rig_staged = *data.skeletons.first().context("missing runner skeleton")?;
-    let rig_skel = staged
-        .get(rig_staged)
-        .context("missing staged skeleton asset")?;
-    let spine_idx = rig_skel
-        .joint_names
-        .iter()
-        .position(|n| n == "spine")
-        .unwrap_or(1) as u16;
-    let rig = assets.insert_named("meadow/runner/skeleton", (*rig_skel).clone());
-
-    let bank = Arc::new(MotionBank::load_from_dir(
-        &assets_root.join("afterlight").join("dispatch"),
-    )?);
-    builder.set_locomotion_for_skeleton(rig, Arc::clone(&bank), TraitStack::default());
-
-    let start_x = 5.6_f32;
-    let start_z = 3.2_f32;
-    let start_pos = DVec3::new(start_x as f64, terrain_height(start_x, start_z) as f64, start_z as f64);
-    let draw = DrawDistance::new(200.0, 300.0).unwrap();
-
-    // Spawn all skinned parts of the explorer character with stylized TOON shading!
-    let mut owner: Option<EntityId> = None;
-    for (idx, inst) in data.instances.iter().enumerate() {
-        let mesh = (*staged.get(inst.mesh).context("missing runner mesh")?).clone();
-        let mesh_id = assets
-            .insert_named(&format!("meadow/runner/mesh_{idx}"), mesh)
-            .id;
-        let mut mat = (*staged
-            .get(inst.material)
-            .context("missing runner material")?)
-        .clone();
-        mat.name = format!("meadow_runner_mat_{idx}");
-        mat.shading = ShadingModel::TOON;
-        mat.albedo_tex = None;
-        mat.orm_tex = None;
-        mat.normal_tex = None;
-        mat.roughness = 0.68;
-        mat.metallic = 0.06;
-        // Sleek stylized crimson-burgundy / charcoal / ivory anime traveler palette
-        mat.base_color = match idx % 4 {
-            0 => [0.46, 0.12, 0.16, 1.0], // Crimson cloak/jacket
-            1 => [0.14, 0.15, 0.20, 1.0], // Dark charcoal tactical trim
-            2 => [0.92, 0.86, 0.80, 1.0], // Warm ivory highlights
-            _ => [0.24, 0.22, 0.26, 1.0], // Slate boots/gear
-        };
-        let mat_name = mat.name.clone();
-        let mat_id = assets.insert_named(&mat_name, mat).id;
-
-        let id = builder.world().spawn(EntitySpawnDesc {
-            name: format!("MeadowExplorer_{idx}"),
-            world_position: start_pos,
-            rotation: Quat::from_rotation_y(-1.2),
-            scale: Vec3::splat(1.16),
-            mesh: mesh_id,
-            material: mat_id,
-            skeleton: rig.id,
-            tags: T::VISIBLE
-                | T::CLUSTER_LOD
-                | T::CAST_SHADOW
-                | T::HAS_SKELETON
-                | T::MOVABLE
-                | T::PERSISTENT,
-            bounds_radius: 1.8,
-            ..Default::default()
-        })?;
-        builder.world().insert_component(id, draw);
-        if let Some(parent) = owner {
-            builder.world().insert_bundle(
-                id,
-                (
-                    AgentPart(parent),
-                    SkinComponent {
-                        pose_source: parent,
-                    },
-                ),
-            );
-        } else {
-            owner = Some(id);
-        }
-    }
-    let runner_ent = owner.context("empty runner glb")?;
-
-    // Attach stylized dark tactical rifle/gun-case diagonally on back (`spine` socket)!
-    let guncase_mesh = assets.insert_named("meadow/guncase_mesh", assets::build_character_guncase_mesh());
-    let guncase_mat = assets.insert_named(
-        "meadow/guncase_mat",
-        MaterialAsset {
-            name: "meadow/guncase_mat".into(),
-            shading: ShadingModel::TOON,
-            base_color: [0.10, 0.11, 0.14, 1.0],
-            roughness: 0.45,
-            metallic: 0.25,
-            flags: MaterialFlags::TOP_COAT,
-            coat_strength: 0.5,
-            ..Default::default()
-        },
-    );
-    let guncase_ent = spawn_mesh(
-        builder,
-        "MeadowExplorer_GunCase",
-        start_pos + DVec3::Y * 1.1,
-        Quat::IDENTITY,
-        Vec3::splat(1.16),
-        guncase_mesh.id,
-        guncase_mat.id,
-        true,
-        1.2,
-    )?;
-    builder.world().insert_component(
-        guncase_ent,
-        BoneSocketAttachment {
-            parent: runner_ent,
-            bone_index: spine_idx,
-            local_transform: Mat4::from_rotation_translation(
-                Quat::from_rotation_z(0.32),
-                Vec3::new(0.04, 0.22, -0.22),
-            ),
-        },
-    );
-
-    let mut mover = MoverComponent::new(runner_ent, start_pos, Quat::from_rotation_y(-1.2));
-    mover.capsule_radius = 0.34;
-    mover.capsule_half_height = 0.48;
-    builder.add_agent(NpcAgent {
-        entity: runner_ent,
-        mover,
-        mesh_root_rot: Quat::IDENTITY,
-        uaf: UafInstance::new(runner_ent, bank.bone_names.len(), 0.0, false),
-        warp_targets: Vec::new(),
-        behavior: Box::new(MeadowRunnerBehavior { clock }),
-    });
-
-    Ok(runner_ent)
 }
 
 fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Result<SceneClock> {
@@ -643,7 +466,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
 
     // 4. Spawn Lightweight Uniform `64×64` NDAG Terrain driven by UE6 Nanite Tessellation + RVT!
     let terrain_mesh = assets.insert_named("meadow/mesh/terrain", build_meadow_terrain_mesh());
-    spawn_dag_mesh(
+    spawn_prop(
         builder,
         "MeadowTerrain",
         DVec3::ZERO,
@@ -653,6 +476,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         terrain_mat.id,
         false,
         190.0,
+        false,
     )?;
 
     // 5. Spawn Tilted Overgrown Diving Bell Landmark + Canopy + Bare Branches
@@ -672,14 +496,14 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     let leaf_m1 = assets.insert_named("meadow/mesh/canopy_s1", leaf_s1);
     let leaf_m2 = assets.insert_named("meadow/mesh/canopy_s2", leaf_s2);
 
-    spawn_dag_mesh(builder, "DivingBell_Hull", bell_pos, bell_rot, Vec3::ONE, bell_mesh.id, bell_mat.id, true, 8.0)?;
-    spawn_dag_mesh(builder, "DivingBell_Cavity", bell_pos, bell_rot, Vec3::ONE, cav_mesh.id, cavity_mat.id, false, 4.0)?;
-    spawn_dag_mesh(builder, "DivingBell_Glass", bell_pos, bell_rot, Vec3::ONE, glass_mesh.id, glass_mat.id, false, 4.0)?;
-    spawn_dag_mesh(builder, "DivingBell_Branches", bell_pos, bell_rot, Vec3::ONE, branches_mesh.id, bark_mat.id, true, 9.0)?;
+    spawn_prop(builder, "DivingBell_Hull", bell_pos, bell_rot, Vec3::ONE, bell_mesh.id, bell_mat.id, true, 8.0, false)?;
+    spawn_prop(builder, "DivingBell_Cavity", bell_pos, bell_rot, Vec3::ONE, cav_mesh.id, cavity_mat.id, false, 4.0, false)?;
+    spawn_prop(builder, "DivingBell_Glass", bell_pos, bell_rot, Vec3::ONE, glass_mesh.id, glass_mat.id, false, 4.0, false)?;
+    spawn_prop(builder, "DivingBell_Branches", bell_pos, bell_rot, Vec3::ONE, branches_mesh.id, bark_mat.id, true, 9.0, false)?;
 
-    let canopy_e0 = spawn_mesh(builder, "DivingBell_Leaves0", bell_pos, bell_rot, Vec3::ONE, leaf_m0.id, canopy_mat.id, true, 9.0)?;
-    let canopy_e1 = spawn_mesh(builder, "DivingBell_Leaves1", bell_pos, bell_rot, Vec3::ONE, leaf_m1.id, canopy_mat.id, true, 9.0)?;
-    let canopy_e2 = spawn_mesh(builder, "DivingBell_Leaves2", bell_pos, bell_rot, Vec3::ONE, leaf_m2.id, canopy_mat.id, true, 9.0)?;
+    let canopy_e0 = spawn_prop(builder, "DivingBell_Leaves0", bell_pos, bell_rot, Vec3::ONE, leaf_m0.id, canopy_mat.id, true, 9.0, true)?;
+    let canopy_e1 = spawn_prop(builder, "DivingBell_Leaves1", bell_pos, bell_rot, Vec3::ONE, leaf_m1.id, canopy_mat.id, true, 9.0, true)?;
+    let canopy_e2 = spawn_prop(builder, "DivingBell_Leaves2", bell_pos, bell_rot, Vec3::ONE, leaf_m2.id, canopy_mat.id, true, 9.0, true)?;
     let canopy_stages = [
         SeasonalProp { entity: canopy_e0, base_pos: bell_pos, base_rot: bell_rot, base_scale: Vec3::ONE },
         SeasonalProp { entity: canopy_e1, base_pos: bell_pos, base_rot: bell_rot, base_scale: Vec3::ONE },
@@ -691,7 +515,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     let hx = 5.4_f32;
     let hz = 5.4_f32;
     let hy = terrain_height(hx, hz) - 0.42;
-    spawn_dag_mesh(
+    spawn_prop(
         builder,
         "BuriedHullHatch",
         DVec3::new(hx as f64, hy as f64, hz as f64),
@@ -701,6 +525,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         bell_mat.id,
         true,
         4.0,
+        false,
     )?;
 
     // 6. Clothesline & 4 Colorful Fluttering Garments (left of Diving Bell!)
@@ -714,7 +539,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         "meadow/mesh/clothesline",
         assets::build_clothesline_pole_and_rope_mesh(pole_top_local, anchor_local),
     );
-    spawn_dag_mesh(builder, "Clothesline_PoleRope", pole_base, Quat::IDENTITY, Vec3::ONE, line_mesh.id, bark_mat.id, true, 6.0)?;
+    spawn_prop(builder, "Clothesline_PoleRope", pole_base, Quat::IDENTITY, Vec3::ONE, line_mesh.id, bark_mat.id, true, 6.0, false)?;
 
     let shirt_mesh = assets.insert_named("meadow/mesh/shirt", assets::build_garment_mesh(false));
     let pants_mesh = assets.insert_named("meadow/mesh/pants", assets::build_garment_mesh(true));
@@ -741,7 +566,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
                 ..Default::default()
             },
         );
-        let ent = spawn_mesh(
+        let ent = spawn_prop(
             builder,
             gname,
             gpos,
@@ -751,6 +576,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
             gmat.id,
             true,
             1.4,
+            true,
         )?;
         garments.push(HangingGarment {
             entity: ent,
@@ -769,8 +595,8 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     let post_mesh = assets.insert_named("meadow/mesh/sign_post", assets::build_sign_post_mesh());
     let plate_tri = assets.insert_named("meadow/mesh/sign_plate_tri", assets::build_sign_plate_mesh(0.95));
     let plate_cir = assets.insert_named("meadow/mesh/sign_plate_cir", assets::build_sign_plate_mesh(0.86));
-    spawn_dag_mesh(builder, "WarningSign_Post", sign_base, sign_rot, Vec3::ONE, post_mesh.id, fence_pipe_mat.id, true, 3.0)?;
-    spawn_dag_mesh(
+    spawn_prop(builder, "WarningSign_Post", sign_base, sign_rot, Vec3::ONE, post_mesh.id, fence_pipe_mat.id, true, 3.0, false)?;
+    spawn_prop(
         builder,
         "WarningSign_YellowTri",
         sign_base + (sign_rot * Vec3::new(0.0, 2.02, 0.06)).as_dvec3(),
@@ -780,8 +606,9 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         warn_mat.id,
         true,
         1.5,
+        false,
     )?;
-    spawn_dag_mesh(
+    spawn_prop(
         builder,
         "WarningSign_NoWalk",
         sign_base + (sign_rot * Vec3::new(-0.04, 1.18, 0.06)).as_dvec3(),
@@ -791,6 +618,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         nowalk_mat.id,
         true,
         1.5,
+        false,
     )?;
 
     // 8. Low Bent Foreground Chain-Link Fences framing lower-left & lower-right corners cleanly!
@@ -808,8 +636,8 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     {
         let fpos = DVec3::new(fx as f64, terrain_height(fx, fz) as f64, fz as f64);
         let frot = Quat::from_euler(glam::EulerRot::YXZ, yaw, 0.08, tilt);
-        spawn_dag_mesh(builder, &format!("FenceFrame_{i}"), fpos, frot, Vec3::ONE, fence_frame.id, fence_pipe_mat.id, true, 3.0)?;
-        spawn_dag_mesh(builder, &format!("FenceWire_{i}"), fpos, frot, Vec3::ONE, fence_wire.id, fence_wire_mat.id, false, 3.0)?;
+        spawn_prop(builder, &format!("FenceFrame_{i}"), fpos, frot, Vec3::ONE, fence_frame.id, fence_pipe_mat.id, true, 3.0, false)?;
+        spawn_prop(builder, &format!("FenceWire_{i}"), fpos, frot, Vec3::ONE, fence_wire.id, fence_wire_mat.id, false, 3.0, false)?;
     }
 
     // 9. Faceted Stylized Boulders / Rubble Clusters (left foreground, right rubble, & rolling hills)
@@ -836,7 +664,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     ];
     for (i, &(rx, rz, rs, ryaw)) in rock_placements.iter().enumerate() {
         let ry = terrain_height(rx, rz) + rs * 0.22;
-        spawn_dag_mesh(
+        spawn_prop(
             builder,
             &format!("MeadowBoulder_{i}"),
             DVec3::new(rx as f64, ry as f64, rz as f64),
@@ -846,6 +674,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
             rock_mat.id,
             true,
             rs * 2.0,
+            false,
         )?;
     }
 
@@ -884,9 +713,9 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         let bpos = DVec3::new(bx as f64, terrain_height(bx, bz) as f64 - 0.12, bz as f64);
         let brot = Quat::from_rotation_y(i as f32 * 1.17);
         let bscale = Vec3::splat(bs);
-        spawn_dag_mesh(builder, &format!("BushTwigs_{i}"), bpos, brot, bscale, bush_twig_mesh.id, bark_mat.id, true, bs * 1.8)?;
-        let e0 = spawn_mesh(builder, &format!("BushLeaf0_{i}"), bpos, brot, bscale, bush_s0_mesh.id, bush_mat.id, true, bs * 1.8)?;
-        let e1 = spawn_mesh(builder, &format!("BushLeaf1_{i}"), bpos, brot, bscale, bush_s1_mesh.id, bush_mat.id, true, bs * 1.8)?;
+        spawn_prop(builder, &format!("BushTwigs_{i}"), bpos, brot, bscale, bush_twig_mesh.id, bark_mat.id, true, bs * 1.8, false)?;
+        let e0 = spawn_prop(builder, &format!("BushLeaf0_{i}"), bpos, brot, bscale, bush_s0_mesh.id, bush_mat.id, true, bs * 1.8, true)?;
+        let e1 = spawn_prop(builder, &format!("BushLeaf1_{i}"), bpos, brot, bscale, bush_s1_mesh.id, bush_mat.id, true, bs * 1.8, true)?;
         bush_stage0.push(SeasonalProp { entity: e0, base_pos: bpos, base_rot: brot, base_scale: bscale });
         bush_stage1.push(SeasonalProp { entity: e1, base_pos: bpos, base_rot: brot, base_scale: bscale });
     }
@@ -929,7 +758,6 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         let sc = 0.85 + det_rand(&mut seed) * 0.55;
         let base_scale = Vec3::new(sc * 1.18, sc, sc * 1.18);
         let base_pos = DVec3::new(gx as f64, gy as f64, gz as f64);
-        let _phase = det_rand(&mut seed);
         grass_page.instances.push(FastGeoInstance {
             world_position: base_pos,
             rotation: base_rot,
@@ -972,7 +800,7 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
         let frot = Quat::from_rotation_y(det_rand(&mut seed) * TAU);
         let fscale = Vec3::splat(0.85 + det_rand(&mut seed) * 0.65);
         let mat_id = if i % 3 == 0 { flower_yellow_mat.id } else { flower_blue_mat.id };
-        let ent = spawn_mesh(builder, &format!("Wildflower_{i}"), fpos, frot, fscale, flower_mesh.id, mat_id, false, 0.6)?;
+        let ent = spawn_prop(builder, &format!("Wildflower_{i}"), fpos, frot, fscale, flower_mesh.id, mat_id, false, 0.6, true)?;
         wildflowers.push(SeasonalProp { entity: ent, base_pos: fpos, base_rot: frot, base_scale: fscale });
     }
 
@@ -1060,9 +888,9 @@ fn build(builder: &mut SceneBuilder, assets_root: &Path, _count: usize) -> Resul
     let pk_pos = DVec3::new(pk_x as f64, terrain_height(pk_x, pk_z) as f64, pk_z as f64);
     let pk_rot = Quat::from_euler(glam::EulerRot::YXZ, 0.45, 0.0, 0.12);
 
-    let sm_e0 = spawn_mesh(builder, "WinterSnowman_Body", sm_pos, sm_rot, Vec3::ONE, sm_body.id, snow_mat.id, true, 1.5)?;
-    let sm_e1 = spawn_mesh(builder, "WinterSnowman_Scarf", sm_pos, sm_rot, Vec3::ONE, sm_scarf.id, scarf_mat.id, true, 1.5)?;
-    let pk_e = spawn_mesh(builder, "WinterTraveler_Backpack", pk_pos, pk_rot, Vec3::ONE, pack_mesh.id, pack_mat.id, true, 1.2)?;
+    let sm_e0 = spawn_prop(builder, "WinterSnowman_Body", sm_pos, sm_rot, Vec3::ONE, sm_body.id, snow_mat.id, true, 1.5, true)?;
+    let sm_e1 = spawn_prop(builder, "WinterSnowman_Scarf", sm_pos, sm_rot, Vec3::ONE, sm_scarf.id, scarf_mat.id, true, 1.5, true)?;
+    let pk_e = spawn_prop(builder, "WinterTraveler_Backpack", pk_pos, pk_rot, Vec3::ONE, pack_mesh.id, pack_mat.id, true, 1.2, true)?;
     builder.world().set_visible(sm_e0, false);
     builder.world().set_visible(sm_e1, false);
     builder.world().set_visible(pk_e, false);

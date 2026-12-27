@@ -48,6 +48,7 @@ pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
         ..Default::default()
     })?;
     use engine_sim::{GraphProduct, GraphSystem, wprod, wsys};
+    let mut last_sun_state: Option<([u32; 3], u32)> = None;
     builder.world_graph().add(
         SystemSpec::new("AfterlightSky")
             .after(&[wsys::StreamingCommit::NAME])
@@ -78,6 +79,14 @@ pub fn install(builder: &mut SceneBuilder) -> Result<SceneClock> {
                 let fade = horizon * horizon * (3. - 2. * horizon);
                 0.46 * (-h).max(0.08).sqrt() * fade
             };
+            let state_bits = (
+                [key.x.to_bits(), key.y.to_bits(), key.z.to_bits()],
+                power.to_bits(),
+            );
+            if last_sun_state == Some(state_bits) {
+                return;
+            }
+            last_sun_state = Some(state_bits);
             cmd.transform(
                 sun,
                 DVec3::ZERO,

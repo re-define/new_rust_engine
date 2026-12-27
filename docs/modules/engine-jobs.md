@@ -36,7 +36,7 @@
 | 结构 | 内部状态与内存序不变量 |
 | :--- | :--- |
 | `CURRENT_WORKER` (`pool.rs`) | `thread_local! { Cell<Option<ActiveWorker>> }` + RAII `WorkerThreadGuard`：存储 `(pool_id, index, local: *const Worker<JobBox>)`，精确识别当前线程是否隶属目标 `WorkerPool` 并直接向本线程 Chase-Lev LIFO 队列推入 `High`/`Normal` 子任务与 `ScopedJobGraph` 解锁后继（`enqueue_local_or_global` / `enqueue_batch_local_or_global`），嵌套 `pop_for_nested` 优先弹本地 LIFO，空闲 Worker 经 `Stealer` 窃取（实测 `stolen_jobs > 0`）。 |
-| `PendingJob` / `RuntimeNode` (`dag.rs`) | `pending_deps: AtomicU32` 初始化为 `1 + prerequisites.len()`（额外 `+1` 注册哨兵防止前置任务在依赖挂接循环尚未结束时提前减至 0 抢跑）；在 `ScopedJobGraph` 中每个节点持 `remaining_deps: AtomicU32`，最后完成的前驱 (`fetch_sub(1, AcqRel) == 1`) 直接批量投递解锁后继。 |
+| `PendingJob` / `RuntimeNode` (`dag.rs`) | `pending_deps: AtomicU32` 初始化为 `1 + prerequisites.len()`（额外 `+1` 注册哨兵防止前置任务在依赖挂接循环尚未结束时提前减至 0 抢跑）；在 `ScopedJobGraph` 中每个节点持 `remaining_deps: AtomicU32` 与无锁 `UnsafeCell<Option<Task>>` 一次性取出槽（免除节点执行热路径 `Mutex` 开销），核心原子计数与槽位均以 64 B `CachePadded<T>` 隔离消除伪共享，最后完成的前驱 (`fetch_sub(1, AcqRel) == 1`) 直接批量投递解锁后继。 |
 | `Permit` (`io.rs`) | `{ quota: Arc<Quota>, bytes: u64, settled: AtomicBool }`：`settle()` 通过 `!settled.swap(true, AcqRel)` 保证**正常完成 / 票据取消 (`IoTicket::drop`) / 池销毁**三路径至多一方计入终态统计；`outstanding` 与 `reserved_bytes` 严格延迟至 `Permit::drop`（即底层阻塞读真正返回且票据销毁后）才释放，杜绝取消瞬间内存配额超发。 |
 | `TripleBuffer<T>` (`triple_buffer.rs`) | `slots: [UnsafeCell<T>; 3]` + `state: AtomicU8`（低 2 位 `0x03` 为居中交换槽索引 `0..=2`，最高位 `0x80` 为 `dirty` 标志）。Writer、Middle、Reader 恒为 `{0, 1, 2}` 的互不重叠全排列，无锁零阻塞。 |
 

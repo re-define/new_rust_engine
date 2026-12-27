@@ -27,7 +27,7 @@
 | :--- | :--- | :--- |
 | [`src/lib.rs`](../../crates/engine-core/src/lib.rs) | `splitmix64`、`ActivationBand` | 顶层导出、SplitMix64 混洗函数与多观察点水平迟滞激活带 |
 | [`src/arena.rs`](../../crates/engine-core/src/arena.rs) | `CHUNK_BLOCK_BYTES (65536)`、`CHUNK_BLOCK_HEADER_BYTES (64)`、`CHUNK_BLOCK_PAYLOAD_BYTES (65472)`、`CHUNK_BLOCK_ALIGN (64)`、`BlockId`、`BlockHeader`、`WorldMemoryArena` | 64B 缓存行对齐块头、位图防双重释放与安全载荷视图的连续预分配 64 KiB 块池 |
-| [`src/handles.rs`](../../crates/engine-core/src/handles.rs) | `EntityId`、`AssetId`、`AssetHandle<T>`、`Transform`、`fnv1a_64`、`fnv1a_64_extend` | 代次句柄、64 位 FNV-1a 确定性哈希、协变强类型资产句柄与 48B Pod `Transform` |
+| [`src/handles.rs`](../../crates/engine-core/src/handles.rs) | `EntityId`、`AssetId`、`AssetHandle<T>`、`Transform`、`fnv1a_64`、`fnv1a_64_extend` | 代次句柄、64 位 FNV-1a 确定性哈希、协变强类型资产句柄与 40B 零填充 Pod `Transform` |
 | [`src/tags.rs`](../../crates/engine-core/src/tags.rs) | `EntityTags`、`TagRegistry`、`tag_registry()` | 128 位实体位掩码与进程级线程安全自定义位分配器 |
 | [`src/gameplay_tags.rs`](../../crates/engine-core/src/gameplay_tags.rs) | `GameplayTag`、`GameplayTagRegistry`、`GameplayTagContainer` | 开放式点分层级语义标签驻留表与二分有序标签容器 |
 | [`src/motion.rs`](../../crates/engine-core/src/motion.rs) + [`src/motion/program.rs`](../../crates/engine-core/src/motion/program.rs) | `RootMotionDelta`、`TrajectoryPoint`、`TrajectoryAnalysis`、`TrajectoryPrediction`（含过去/未来各 3 采样点与启停/急转/贴墙分析）、`TraversalProbe`、`TraversalPath`、`TraversalMotion`、`Playback`、`MotionStep`、`MotionProposal`、`MotionProgram` | 角色固定步长根运动、过去+未来轨迹预测与四阶段翻越抽象协议 |
@@ -41,11 +41,11 @@
 
 | 类型 | 布局 / 大小 | 字段偏移、位级编码与内存不变量 |
 | :--- | :---: | :--- |
-| `BlockHeader` | `#[repr(C, align(64))]` · **64 B** | 驻留于每个 64 KiB 块首条缓存行（`0..64`）：`block_id: BlockId` (`+0`, 4B)、`chunk_slot: u32` (`+4`, 4B)、`archetype_id: u32` (`+8`, 4B)、`count: u16` (`+12`, 2B)、`capacity: u16` (`+14`, 2B)、`next_block: u32` (`+16`, 4B，链尾 `u32::MAX`)、`_pad0: u32` (`+20`, 4B)、`version: u64` (`+24`, 8B)、`_reserved: [u64; 4]` (`+32..64`, 32B) |
+| `BlockHeader` | `#[repr(C, align(64))]` · **64 B** | 驻留于每个 64 KiB 块首条缓存行（`0..64`）：`block_id: BlockId` (`+0`, 4B)、`chunk_slot: u32` (`+4`, 4B)、`archetype_id: u32` (`+8`, 4B)、`count: u16` (`+12`, 2B)、`capacity: u16` (`+14`, 2B)、`version: u64` (`+16`, 8B)、`_reserved: [u64; 5]` (`+24..64`, 40B) |
 | `WorldMemoryArena` | 宿主独占连续堆 | `alloc_zeroed` 一次性分配 `total_blocks * 65536` 字节（64B 对齐）；`free_list` 逆序填入 `(0..total_blocks).rev()`，并维护 `allocated_bitmap: Vec<u64>`（每块 1 bit）在 `free_block` 强断言防双重释放、释放时递增 `header.version`，在访问器上做 `debug_assert!(is_allocated(id))` |
 | `EntityId` | `#[repr(C)]` · **8 B** | `index: u32` (`+0`)、`generation: u32` (`+4`)；`INVALID = { index: u32::MAX, generation: 0 }`；`to_u64() = (generation << 32) \| index` |
 | `AssetHandle<T>` | `#[repr(transparent)]` · **8 B** | 封装 `AssetId(u64)`（`INVALID = 0`）+ `PhantomData<fn() -> T>`，无需 `T: Clone + Copy + Send + Sync` 即可自由复制与跨线程传递 |
-| `Transform` | `#[repr(C)]` · **48 B** | `position: [f32; 3]` + `_pad0: f32` (`0..16`)、`rotation: [f32; 4]` (`16..32`, 归一化 `xyzw` 四元数)、`scale: [f32; 3]` + `_pad1: f32` (`32..48`) |
+| `Transform` | `#[repr(C)]` · **40 B** | `position: [f32; 3]` (`0..12`)、`rotation: [f32; 4]` (`12..28`, 归一化 `xyzw` 四元数)、`scale: [f32; 3]` (`28..40`)，零隐式/显式填充 |
 | `EntityTags` | `#[repr(transparent)]` · **16 B** | `u128` 位图：位 `0..7` 空间流送（`MOVABLE=0`, `SPATIALLY_LOADED=1`, `PERSISTENT=3`）；位 `8..15` 物理（`PHYSICS_CAPABLE=8`, `PHYSICS_ACTIVE=9`, `KINEMATIC=10`, `DYNAMIC_BODY=11`, `STATIC_COLLIDER=12`）；位 `16..23` 动画移动（`HAS_SKELETON=16`, `UAF_ACTIVE=17`, `MOVER_ENABLED=18`）；位 `24..39` 渲染光照（`VISIBLE=24`, `CAST_SHADOW=25`, `TRADITIONAL_MESH=26`, `CLUSTER_LOD=27`, `VOXEL_FOLIAGE=28`, `LIGHT=29`, `WIND_ANIMATED=35`）；位 `40..128` 共 88 位由 `TagRegistry` 动态分配 |
 | `GameplayTag` | Newtype · **4 B** | `u32` 驻留句柄（`INVALID = u32::MAX`）；内部 `TagEntry` 预存 `ancestors: Vec<GameplayTag>`（`[self, parent, ...]`）实现零字符串切分层级匹配 |
 

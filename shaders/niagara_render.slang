@@ -14,8 +14,6 @@ struct NiagaraRenderPush {
     uint64_t ribbons_bda;
     float    time_s;
     uint     ribbon_count;
-    uint     pad0;
-    uint     pad1;
 };
 
 [[vk::push_constant]] ConstantBuffer<NiagaraRenderPush> pc;

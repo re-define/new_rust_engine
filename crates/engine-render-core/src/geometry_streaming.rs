@@ -31,7 +31,7 @@ use engine_rhi_vulkan::{
 use engine_rhi_vulkan::{MemoryClass, MemoryLocation};
 use fixups::PageFlags;
 use io::PageTarget;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -321,6 +321,8 @@ pub struct GeometryStreamingSystem {
     max_stream_pages: u32,
     voxel_asset_count: u32,
     free_root_slots: Vec<u32>,
+    /// O(1) residency bitmap mirroring `free_root_slots` for `is_page_resident(true, slot)`.
+    root_slot_resident: Vec<bool>,
     shared_roots: shared_root::SharedRootPool,
     free_stream_slots: Vec<u32>,
     resident_stream: Vec<Option<ResidentStreamingPage>>,
@@ -338,8 +340,12 @@ pub struct GeometryStreamingSystem {
     pending_parents: HashSet<u32>,
     /// Indexed by runtime asset id. Consumers can detect changes even after a skipped frame.
     pub(crate) revisions: Vec<u32>,
-    /// Per-page install/evict notifications consumed by `ClasPagePool` on NV CLAS hardware.
-    pending_clas_events: Vec<PageClasEvent>,
+    /// True when NV CLAS hardware acceleration is active and `ClasPagePool` consumes page events.
+    clas_tracking_enabled: bool,
+    /// Coalesced per-page evictions awaiting `ClasPagePool::sync_pages` (strictly bounded by slot count).
+    pending_clas_evictions: HashSet<(bool, u32)>,
+    /// Coalesced per-page installs `(is_root, phys_slot, cluster_base) -> (cluster_count, has_skin)`.
+    pending_clas_installs: HashMap<(bool, u32, u32), (u32, bool)>,
     frame_id: u64,
     /// Monotonic streaming tick counter (one per view) used for pending-page aging.
     frame_counter: u64,
@@ -403,6 +409,9 @@ impl GeometryStreamingSystem {
         let mut resident_stream = Vec::with_capacity(Self::MAX_STREAMING_PAGES as usize);
         resident_stream.resize_with(Self::MAX_STREAMING_PAGES as usize, || None);
 
+        let clas_tracking_enabled =
+            engine_rhi::RayTracingBackend::supports_cluster_acceleration(device.as_ref())
+                && !crate::ray_scene::force_khr_ray();
         Ok(Self {
             device,
             streamer,
@@ -411,6 +420,7 @@ impl GeometryStreamingSystem {
             max_stream_pages: Self::MAX_STREAMING_PAGES,
             voxel_asset_count: 0,
             free_root_slots: Vec::new(),
+            root_slot_resident: Vec::new(),
             shared_roots: shared_root::SharedRootPool::default(),
             free_stream_slots: Vec::new(),
             resident_stream,
@@ -424,7 +434,9 @@ impl GeometryStreamingSystem {
             requests: Vec::new(),
             pending_parents: HashSet::new(),
             revisions: vec![0; Self::MAX_REGISTERED_ASSETS],
-            pending_clas_events: Vec::new(),
+            clas_tracking_enabled,
+            pending_clas_evictions: HashSet::new(),
+            pending_clas_installs: HashMap::new(),
             frame_id: 0,
             frame_counter: 0,
             stats: GeomStreamStats::default(),
@@ -504,6 +516,7 @@ impl GeometryStreamingSystem {
                 MemoryLocation::GpuOnly,
             )?);
             self.free_root_slots.extend((first..end).rev());
+            self.root_slot_resident.resize(end as usize, false);
             self.stats.root_pages_capacity = end;
         }
         Ok(true)
@@ -547,10 +560,13 @@ impl GeometryStreamingSystem {
             .map(|b| b.device_address + local * STREAMING_PAGE_BYTES as u64)
     }
 
+    #[inline]
     pub(crate) fn is_page_resident(&self, is_root: bool, phys_slot: u32) -> bool {
         if is_root {
-            phys_slot < self.stats.root_pages_capacity
-                && !self.free_root_slots.contains(&phys_slot)
+            self.root_slot_resident
+                .get(phys_slot as usize)
+                .copied()
+                .unwrap_or(false)
         } else {
             self.resident_stream
                 .get(phys_slot as usize)
@@ -558,8 +574,57 @@ impl GeometryStreamingSystem {
         }
     }
 
+    pub(crate) fn push_clas_event(&mut self, event: PageClasEvent) {
+        if !self.clas_tracking_enabled {
+            return;
+        }
+        match event {
+            PageClasEvent::Evicted { is_root, phys_slot } => {
+                if !is_root {
+                    self.pending_clas_installs.remove(&(false, phys_slot, 0));
+                } else {
+                    self.pending_clas_installs
+                        .retain(|&(r, s, _), _| !(r && s == phys_slot));
+                }
+                self.pending_clas_evictions.insert((is_root, phys_slot));
+            }
+            PageClasEvent::Installed {
+                is_root,
+                phys_slot,
+                cluster_base,
+                cluster_count,
+                has_skin,
+            } => {
+                self.pending_clas_installs.insert(
+                    (is_root, phys_slot, cluster_base),
+                    (cluster_count, has_skin),
+                );
+            }
+        }
+    }
+
     pub(crate) fn drain_clas_events(&mut self) -> Vec<PageClasEvent> {
-        std::mem::take(&mut self.pending_clas_events)
+        if self.pending_clas_evictions.is_empty() && self.pending_clas_installs.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(
+            self.pending_clas_evictions.len() + self.pending_clas_installs.len(),
+        );
+        for (is_root, phys_slot) in self.pending_clas_evictions.drain() {
+            out.push(PageClasEvent::Evicted { is_root, phys_slot });
+        }
+        for ((is_root, phys_slot, cluster_base), (cluster_count, has_skin)) in
+            self.pending_clas_installs.drain()
+        {
+            out.push(PageClasEvent::Installed {
+                is_root,
+                phys_slot,
+                cluster_base,
+                cluster_count,
+                has_skin,
+            });
+        }
+        out
     }
 
     pub(crate) fn asset_ray_info(&self, aid: u32) -> Option<DagAssetRayInfo> {
@@ -817,8 +882,7 @@ impl GeometryStreamingSystem {
 
         // On vendor-agnostic KHR GPUs without NV CLAS (or `NRE_FORCE_KHR_RAY=1`), unpack triangle
         // geometry from `RootPage`s once so `KhrBlasPool` can build static BLASes even after `ReleaseAfterGpuUpload`.
-        let force_khr = std::env::var("NRE_FORCE_KHR_RAY")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let force_khr = crate::ray_scene::force_khr_ray();
         let khr_root_triangles = if (force_khr
             || !engine_rhi::RayTracingBackend::supports_cluster_acceleration(self.device.as_ref()))
             && !meta.has_voxel_bricks
@@ -836,9 +900,14 @@ impl GeometryStreamingSystem {
         if let Some(parsed) = shared_candidate {
             let (mut fixup, _raw_payload) = meta.root_pages.into_iter().next().unwrap();
             let free_slots = &mut self.free_root_slots;
+            let resident_bits = &mut self.root_slot_resident;
             let (place, allocated_new) = self
                 .shared_roots
-                .allocate(parsed, &mut fixup, || free_slots.pop())
+                .allocate(parsed, &mut fixup, || {
+                    let s = free_slots.pop()?;
+                    resident_bits[s as usize] = true;
+                    Some(s)
+                })
                 .expect("reserved root slot for shared bin");
             if allocated_new {
                 self.stats.root_pages_resident += 1;
@@ -860,6 +929,7 @@ impl GeometryStreamingSystem {
         } else {
             for (page_i, (fixup, mut payload)) in meta.root_pages.into_iter().enumerate() {
                 let slot = self.free_root_slots.pop().unwrap();
+                self.root_slot_resident[slot as usize] = true;
                 let cluster_count = meta.page_states[page_i].cluster_count;
                 roots.push(RootPage {
                     slot,
@@ -985,7 +1055,7 @@ impl GeometryStreamingSystem {
                 .remove(slot, page.lod_level.into(), page.last_used_timeline);
             self.pending_parents.remove(&slot);
             self.free_stream_slots.push(slot);
-            self.pending_clas_events.push(PageClasEvent::Evicted {
+            self.push_clas_event(PageClasEvent::Evicted {
                 is_root: false,
                 phys_slot: slot,
             });
@@ -998,16 +1068,18 @@ impl GeometryStreamingSystem {
         for r in asset.roots {
             if let Some(bin_id) = r.shared_bin {
                 if let Some(reclaimed_slot) = self.shared_roots.release(bin_id) {
+                    self.root_slot_resident[reclaimed_slot as usize] = false;
                     self.free_root_slots.push(reclaimed_slot);
-                    self.pending_clas_events.push(PageClasEvent::Evicted {
+                    self.push_clas_event(PageClasEvent::Evicted {
                         is_root: true,
                         phys_slot: reclaimed_slot,
                     });
                     self.stats.root_pages_resident -= 1;
                 }
             } else {
+                self.root_slot_resident[r.slot as usize] = false;
                 self.free_root_slots.push(r.slot);
-                self.pending_clas_events.push(PageClasEvent::Evicted {
+                self.push_clas_event(PageClasEvent::Evicted {
                     is_root: true,
                     phys_slot: r.slot,
                 });

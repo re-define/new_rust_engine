@@ -29,7 +29,7 @@ struct DenoisePush {
     mode: u32,
     albedo: u32,
 }
-const _: () = assert!(std::mem::size_of::<DenoisePush>() == 56);
+engine_render_core::assert_push_abi!(DenoisePush => pipelines::shaders::DENOISE_ATROUS_COMP_PUSH_BYTES);
 
 pub(crate) struct RelaxAtrousDenoiser;
 

@@ -9,7 +9,7 @@
 
 use crate::biome::{
     BiomeEvaluationOptions, BiomeLayerRule, PcgChunk, PcgPlacement, PointPattern, Scatter,
-    evaluate_pcg_chunk_ex,
+    TerrainSurface, evaluate_pcg_chunk_ex,
 };
 use glam::{DVec3, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -25,12 +25,12 @@ pub struct HiGenCellKey {
 impl HiGenCellKey {
     /// Deterministic non-zero `FastGeoPage::page_tag` in the `0x2000_0000..0x3fff_ffff` band
     /// so `HiGen` runtime overlays never collide with `.wcell` primary pages (`0`) or DataLayers (`0x4000_0000+`).
+    /// Uses collision-free bit-packing across 16 tiers × `[-2048..2047]` × `[-4096..4095]` cells.
     pub fn fast_geo_page_tag(self) -> u32 {
-        let seed = (self.coord[0] as u64 & 0xffff_ffff)
-            ^ ((self.coord[1] as u64 & 0xffff_ffff) << 32)
-            ^ (u64::from(self.tier).wrapping_mul(0x9e37_79b9));
-        let h = engine_core::splitmix64(seed);
-        0x2000_0000u32 | ((h as u32) & 0x1fff_ffff)
+        let tier_bits = (u32::from(self.tier) & 0x0f) << 25;
+        let x_bits = ((self.coord[0] as u32) & 0x0fff) << 13;
+        let z_bits = (self.coord[1] as u32) & 0x1fff;
+        0x2000_0000u32 | tier_bits | x_bits | z_bits
     }
 }
 
@@ -113,6 +113,23 @@ impl HiGenScheduler {
 
     pub fn last_stats(&self) -> HiGenStats {
         self.last_stats
+    }
+
+    /// Advance runtime generation & cleanup around `(camera_pos, camera_forward)` against a [`TerrainSurface`].
+    pub fn tick_surface(
+        &mut self,
+        camera_pos: DVec3,
+        camera_forward: Vec3,
+        surface: &dyn TerrainSurface,
+    ) -> Vec<HiGenDelta> {
+        self.tick(
+            camera_pos,
+            camera_forward,
+            |x, z| surface.height(x, z),
+            |x, z| surface.normal(x, z),
+            |x, z| surface.shore_distance(x, z),
+            |x, z| surface.is_excluded(x, z),
+        )
     }
 
     /// Advance runtime generation & cleanup around `(camera_pos, camera_forward)`.

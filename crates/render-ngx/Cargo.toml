@@ -4,13 +4,13 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-sdk = ["dep:cc", "dep:ash"]
+sdk = ["dep:cc", "dep:ash", "dep:engine-rhi-vulkan"]
 
 [dependencies]
 anyhow.workspace = true
 ash = { workspace = true, optional = true }
 engine-render-core.workspace = true
-engine-rhi-vulkan.workspace = true
+engine-rhi-vulkan = { workspace = true, optional = true }
 
 [build-dependencies]
 cc = { version = "1", optional = true }

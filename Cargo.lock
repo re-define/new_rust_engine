@@ -1558,7 +1558,7 @@ name = "engine-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "engine-runtime",
+ "engine-sim",
  "engine-telemetry",
  "gpui",
  "raw-window-handle",

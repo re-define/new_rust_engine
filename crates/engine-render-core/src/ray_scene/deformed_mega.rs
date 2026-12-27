@@ -109,7 +109,7 @@ struct DeformSelectPush {
     job_count: u32,
     _pad0: u32,
 }
-const _: () = assert!(size_of::<DeformSelectPush>() == 56);
+crate::assert_push_abi!(DeformSelectPush => crate::shaders::DEFORM_SELECT_COMP_PUSH_BYTES);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -122,6 +122,7 @@ struct DeformSkinPush {
     max_inst_clusters: u32,
     _pad0: u32,
 }
+crate::assert_push_abi!(DeformSkinPush => crate::shaders::DEFORM_SKIN_COMP_PUSH_BYTES);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -133,6 +134,7 @@ struct DeformPublishPush {
     max_poses: u32,
     _pad0: u32,
 }
+crate::assert_push_abi!(DeformPublishPush => crate::shaders::DEFORM_PUBLISH_COMP_PUSH_BYTES);
 
 #[inline]
 pub(crate) fn wind_strength(depth: f32) -> f32 {

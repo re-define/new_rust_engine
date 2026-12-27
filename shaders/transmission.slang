@@ -165,7 +165,6 @@ float3 transmitted(GpuCamera cam,Boundary entry,float3 dir,float rough) {
                 return light+weight*sampleSkyPrefilter(pc.sky,dir,rough);
             float3 p=start+hit.t*dir;
             uint2 px;
-            float3 value;
             float2 uv;
             if(visibleProjection(cam,pc.visibility,pc.normal,p,dir,px,uv)) {
                 uint slot=surfaceKey(cam,px)&1023u;

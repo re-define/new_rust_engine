@@ -328,19 +328,25 @@ impl<'a> RenderContext<'a> {
         Ok(pair)
     }
 
+    #[inline]
     fn verify_buffer_type(&self, name: &'static str, ty: TypeId) -> Result<()> {
-        let mut types = self
-            .gpu_scene
-            .viewport
-            .targets
-            .compute_buffer_types
-            .lock()
-            .unwrap();
-        let expected = *types.entry(name).or_insert(ty);
-        anyhow::ensure!(
-            expected == ty,
-            "typed GPU buffer `{name}` accessed with mismatched element TypeId"
-        );
+        #[cfg(debug_assertions)]
+        {
+            let mut types = self
+                .gpu_scene
+                .viewport
+                .targets
+                .compute_buffer_types
+                .lock()
+                .unwrap();
+            let expected = *types.entry(name).or_insert(ty);
+            anyhow::ensure!(
+                expected == ty,
+                "typed GPU buffer `{name}` accessed with mismatched element TypeId"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = (name, ty);
         Ok(())
     }
 

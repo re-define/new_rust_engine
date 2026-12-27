@@ -243,13 +243,6 @@ impl MovementModifier for StanceModifier {
                 }),
         );
     }
-
-    fn modify_move(&self, _state: &MoverSyncState, proposed: &mut ProposedMove) {
-        let vy = proposed.linear_velocity.y;
-        proposed.linear_velocity.x *= self.speed_scale;
-        proposed.linear_velocity.z *= self.speed_scale;
-        proposed.linear_velocity.y = vy;
-    }
 }
 
 #[derive(Clone)]

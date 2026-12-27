@@ -5,7 +5,7 @@ use engine_render_core::RenderContext;
 use engine_rhi::PipelineHandle;
 use std::sync::Arc;
 
-mod shaders {
+pub(crate) mod shaders {
     include!(concat!(env!("OUT_DIR"), "/compiled_shaders.rs"));
 }
 

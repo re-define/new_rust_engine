@@ -416,12 +416,6 @@ pub(crate) fn vk_clear_value(c: ClearValue) -> vk::ClearValue {
         ClearValue::Color(ClearColorValue::Float(v)) => vk::ClearValue {
             color: vk::ClearColorValue { float32: v },
         },
-        ClearValue::Color(ClearColorValue::Int(v)) => vk::ClearValue {
-            color: vk::ClearColorValue { int32: v },
-        },
-        ClearValue::Color(ClearColorValue::Uint(v)) => vk::ClearValue {
-            color: vk::ClearColorValue { uint32: v },
-        },
         ClearValue::DepthStencil(ds) => vk::ClearValue {
             depth_stencil: vk::ClearDepthStencilValue {
                 depth: ds.depth,

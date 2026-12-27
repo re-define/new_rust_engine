@@ -775,22 +775,7 @@ impl RenderSystemGraph {
             frame.gpu_scene.viewport.targets.display_height.hash(&mut h);
             config.enable_shadows.hash(&mut h);
             config.rdg.enable_async_compute.hash(&mut h);
-            (config.options.shadow as u8).hash(&mut h);
-            (config.options.rays as u8).hash(&mut h);
-            (config.options.local_shadows as u8).hash(&mut h);
-            (config.options.direct as u8).hash(&mut h);
-            (config.options.indirect as u8).hash(&mut h);
-            (config.options.reflections as u8).hash(&mut h);
-            (config.options.transmission as u8).hash(&mut h);
-            (config.options.clouds as u8).hash(&mut h);
-            (config.options.radiance_cache as u8).hash(&mut h);
-            (config.options.reflection_cache as u8).hash(&mut h);
-            (config.options.denoise as u8).hash(&mut h);
-            (config.options.particles as u8).hash(&mut h);
-            (config.options.pcg as u8).hash(&mut h);
-            config.options.reflection_resampling.hash(&mut h);
-            (config.options.reconstruction.mode as u8).hash(&mut h);
-            (config.options.reconstruction.quality as u8).hash(&mut h);
+            config.options.hash_topology(&mut h);
             frame.gpu_scene.has_voxel_bricks().hash(&mut h);
             frame.gpu_scene.has_tessellation().hash(&mut h);
             frame.gpu_scene.update_transient_pools(

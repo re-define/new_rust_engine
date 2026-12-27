@@ -95,7 +95,32 @@ struct Push {
     probe_count: u32,
     _pad: u32,
 }
-const _: () = assert!(size_of::<Push>() == 128);
+engine_render_core::assert_push_abi!(Push =>
+    crate::pipelines::shaders::RC_BEGIN_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RC_MARK_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RC_RANK_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RC_BUDGET_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RC_COMPACT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RC_SCATTER_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RC_TILES_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RC_FILTER_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RC_TRACE_RAYS_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RC_DECODE_HITS_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::RC_SHADE_HITS_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_BEGIN_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_MARK_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_RANK_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_BUDGET_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_COMPACT_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_RELOCATE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_TILES_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_FILTER_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_INTEGRATE_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_OCCLUSION_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_TRACE_RAYS_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_DECODE_HITS_COMP_PUSH_BYTES,
+    crate::pipelines::shaders::FIELD_SHADE_HITS_COMP_PUSH_BYTES,
+);
 
 #[derive(Clone, Copy)]
 struct Resources<const IRRADIANCE: bool> {
@@ -196,7 +221,7 @@ impl FieldAtlas {
         use Buffer::{ComputeStorageRead as Read, ComputeStorageReadWrite as Both};
         let feedback = &env.frame_buffers().feedback_buf;
         let mut buffers = vec![(self.data.id, Both), (self.jobs.id, Read)];
-        let pipes = crate::pipelines::LightingPipelines::get(env)?;
+        let pipes = crate::pipelines::IrradianceFieldPipelines::get(env)?;
         let (name, kernel) = if occlusion {
             buffers.push((rdg.track_buffer(feedback.handle), Both));
             ("IrradianceOcclusion", pipes.field_occlusion)
@@ -261,7 +286,16 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
         let scene = &env.gpu_scene;
         let f = env.frame_buffers();
         let t = &scene.viewport.targets;
-        let pipes = crate::pipelines::LightingPipelines::get(env)?;
+        let rc_pipes = if !IRRADIANCE {
+            Some(crate::pipelines::RadiancePipelines::get(env)?)
+        } else {
+            None
+        };
+        let field_pipes = if IRRADIANCE {
+            Some(crate::pipelines::IrradianceFieldPipelines::get(env)?)
+        } else {
+            None
+        };
         // An independent consumer can request the volume without running a
         // diffuse gather. Sample visible receivers directly in that case.
         let spacing = if IRRADIANCE {
@@ -294,10 +328,155 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
             gbuf: bb.gbuffer_slots(rdg),
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
         };
+        if matches!(self, Trace) {
+            // 3-stage wavefront RadianceTrace:
+            // 1) Primary RayQuery only (resolves ~30% sky misses & field backfaces immediately)
+            // 2) Pure-compute hit decode + screen/WorldCache resolve (0 RayQuery VGPRs)
+            // 3) Compacted uncached diffuse hit lighting + shadowRay (100% active lanes)
+            let vol = Resources::<IRRADIANCE>::VOLUME;
+            let max_hits = u64::from(RC_MAX_UPDATES) * vol.base_rays
+                + u64::from(RC_COST_BUDGET / 3 + 1) * (vol.rays - vol.base_rays);
+            let hits_queue = env.transient_queue_bytes(
+                rdg,
+                engine_render_core::BufferKey::<engine_render_core::buf::IndirectQueueLayout>::new(
+                    vol.prefix[5],
+                ),
+                16 + max_hits * lighting_stride::RC_PENDING_HIT,
+            )?;
+            let shade_queue = env.transient_queue_bytes(
+                rdg,
+                engine_render_core::BufferKey::<engine_render_core::buf::IndirectQueueLayout>::new(
+                    vol.prefix[6],
+                ),
+                16 + max_hits * lighting_stride::RC_SHADE_JOB,
+            )?;
+            pc.probes = hits_queue.address;
+            pc.brdf = shade_queue.address;
+            pc.probe_count = u32::try_from(max_hits)?;
+
+            env.reset_indirect_queues(
+                rdg,
+                if IRRADIANCE {
+                    "ResetIrradianceQueues"
+                } else {
+                    "ResetRadianceQueues"
+                },
+                RdgQueue::Graphics,
+                &[hits_queue, shade_queue],
+            )?;
+
+            // Stage 1: Trace primary rays.
+            let mut trace_bufs = vec![
+                (work.id, Read),
+                (data.id, Read),
+                (tiles.id, Read),
+                (scratch.id, Write),
+                (hits_queue.id, Both),
+                (
+                    rdg.track_buffer(f.feedback_buf.handle),
+                    Buffer::ComputeAtomicOverlap,
+                ),
+            ];
+            env.secondary_reads(rdg, &mut trace_bufs);
+            let (trace_name, trace_pipe) = if IRRADIANCE {
+                (
+                    "IrradianceTrace",
+                    field_pipes.as_ref().unwrap().field_trace_rays,
+                )
+            } else {
+                ("RadianceTrace", rc_pipes.as_ref().unwrap().rc_trace_rays)
+            };
+            rdg.add_system(
+                trace_name,
+                RdgQueue::Graphics,
+                Vec::new(),
+                trace_bufs,
+                DispatchSize::indirect(tiles.id).command(trace_pipe, &pc, true),
+                false,
+            );
+
+            // Stage 2: Pure-compute decode + Screen/WorldCache resolve.
+            let mut decode_imgs = Vec::new();
+            for i in [bb.gbuf_normal, bb.gbuf_albedo, bb.motion_vectors] {
+                decode_imgs.push(Image::all(i, RdgUsage::ShaderSampledRead));
+            }
+            let mut decode_bufs = vec![
+                (work.id, Read),
+                (data.id, Read),
+                (hits_queue.id, Read),
+                (shade_queue.id, Both),
+                (scratch.id, Both),
+                (
+                    rdg.track_buffer(f.feedback_buf.handle),
+                    Buffer::ComputeAtomicOverlap,
+                ),
+                (rdg.track_buffer(sky.sky_sh_handle), Read),
+            ];
+            pc.exitance = bb.read_exitance(&mut decode_bufs)?;
+            for b in [&t.vis64_buf, &t.surface_buf] {
+                decode_bufs.push((rdg.track_buffer(b.handle), Read));
+            }
+            if let Some(c) = world {
+                decode_bufs.push((c.id, Read));
+            }
+            env.secondary_reads(rdg, &mut decode_bufs);
+            let (decode_name, decode_pipe) = if IRRADIANCE {
+                (
+                    "IrradianceDecodeHits",
+                    field_pipes.as_ref().unwrap().field_decode_hits,
+                )
+            } else {
+                (
+                    "RadianceDecodeHits",
+                    rc_pipes.as_ref().unwrap().rc_decode_hits,
+                )
+            };
+            rdg.add_system(
+                decode_name,
+                RdgQueue::Graphics,
+                decode_imgs,
+                decode_bufs,
+                DispatchSize::indirect(hits_queue.id).command(decode_pipe, &pc, false),
+                false,
+            );
+
+            // Stage 3: Compacted uncached diffuse hit shading + shadowRay.
+            let mut shade_imgs = Vec::new();
+            env.read_clouds(bb, &mut shade_imgs);
+            let mut shade_bufs = vec![
+                (work.id, Read),
+                (shade_queue.id, Read),
+                (scratch.id, Both),
+                (
+                    rdg.track_buffer(f.feedback_buf.handle),
+                    Buffer::ComputeAtomicOverlap,
+                ),
+                (rdg.track_buffer(sky.sky_sh_handle), Read),
+            ];
+            env.secondary_reads(rdg, &mut shade_bufs);
+            let (shade_name, shade_pipe) = if IRRADIANCE {
+                (
+                    "IrradianceShadeHits",
+                    field_pipes.as_ref().unwrap().field_shade_hits,
+                )
+            } else {
+                ("RadianceShadeHits", rc_pipes.as_ref().unwrap().rc_shade_hits)
+            };
+            rdg.add_system(
+                shade_name,
+                RdgQueue::Graphics,
+                shade_imgs,
+                shade_bufs,
+                DispatchSize::indirect(shade_queue.id).command(shade_pipe, &pc, true),
+                false,
+            );
+            return Ok(());
+        }
+
         let mut images = Vec::new();
         let access = match self {
             Begin => Write,
-            Trace | Filter => Read,
+            Filter => Read,
             Guide if IRRADIANCE => Read,
             _ => Both,
         };
@@ -305,10 +484,10 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
         let relocates = IRRADIANCE && matches!(self, Guide);
         if relocates || matches!(self, Begin | Rank | Compact | Filter) {
             buffers.push((data.id, Both));
-        } else if matches!(self, Budget | Trace) {
+        } else if matches!(self, Budget) {
             buffers.push((data.id, Read));
         }
-        if relocates || matches!(self, Rank | Compact | Trace) {
+        if relocates || matches!(self, Rank | Compact) {
             buffers.push((
                 rdg.track_buffer(f.feedback_buf.handle),
                 Buffer::ComputeAtomicOverlap,
@@ -317,12 +496,17 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
         let slots = Groups([Resources::<IRRADIANCE>::VOLUME.cells.div_ceil(128), 1, 1]);
         let probes = DispatchSize::indirect(work.id);
         let (name, pipeline, size) = match self {
+            Trace => unreachable!(),
             Begin => {
                 buffers.push((tiles.id, Write));
                 if IRRADIANCE {
-                    ("IrradianceBegin", pipes.field_begin, slots)
+                    (
+                        "IrradianceBegin",
+                        field_pipes.as_ref().unwrap().field_begin,
+                        slots,
+                    )
                 } else {
-                    ("RadianceBegin", pipes.rc_begin, slots)
+                    ("RadianceBegin", rc_pipes.as_ref().unwrap().rc_begin, slots)
                 }
             }
             Mark | Guide => {
@@ -334,172 +518,78 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                 }
                 let size = Groups(dispatch_64(count));
                 if relocates {
-                    ("IrradianceRelocate", pipes.field_relocate, probes)
+                    (
+                        "IrradianceRelocate",
+                        field_pipes.as_ref().unwrap().field_relocate,
+                        probes,
+                    )
                 } else if matches!(self, Guide) {
                     if let Some(b) = brdf {
                         buffers.push((b.0.id, Read));
                     }
-                    ("RadianceScatterBrdf", pipes.rc_scatter, size)
+                    (
+                        "RadianceScatterBrdf",
+                        rc_pipes.as_ref().unwrap().rc_scatter,
+                        size,
+                    )
                 } else if IRRADIANCE {
-                    ("IrradianceMark", pipes.field_mark, size)
+                    (
+                        "IrradianceMark",
+                        field_pipes.as_ref().unwrap().field_mark,
+                        size,
+                    )
                 } else {
-                    ("RadianceMark", pipes.rc_mark, size)
+                    ("RadianceMark", rc_pipes.as_ref().unwrap().rc_mark, size)
                 }
             }
             Rank => {
                 buffers.push((rdg.track_buffer(f.world_light_grid.handle), Read));
                 if IRRADIANCE {
-                    ("IrradianceRank", pipes.field_rank, slots)
+                    (
+                        "IrradianceRank",
+                        field_pipes.as_ref().unwrap().field_rank,
+                        slots,
+                    )
                 } else {
-                    ("RadianceRank", pipes.rc_rank, slots)
+                    ("RadianceRank", rc_pipes.as_ref().unwrap().rc_rank, slots)
                 }
             }
-            Budget if IRRADIANCE => ("IrradianceBudget", pipes.field_budget, Groups([1; 3])),
-            Budget => ("RadianceBudget", pipes.rc_budget, Groups([1; 3])),
-            Compact if IRRADIANCE => ("IrradianceCompact", pipes.field_compact, slots),
-            Compact => ("RadianceCompact", pipes.rc_compact, slots),
+            Budget if IRRADIANCE => (
+                "IrradianceBudget",
+                field_pipes.as_ref().unwrap().field_budget,
+                Groups([1; 3]),
+            ),
+            Budget => (
+                "RadianceBudget",
+                rc_pipes.as_ref().unwrap().rc_budget,
+                Groups([1; 3]),
+            ),
+            Compact if IRRADIANCE => (
+                "IrradianceCompact",
+                field_pipes.as_ref().unwrap().field_compact,
+                slots,
+            ),
+            Compact => (
+                "RadianceCompact",
+                rc_pipes.as_ref().unwrap().rc_compact,
+                slots,
+            ),
             Tiles => {
                 buffers.push((tiles.id, Both));
                 let size = Groups(dispatch_64(RC_MAX_UPDATES));
                 if IRRADIANCE {
-                    ("IrradianceBuildTiles", pipes.field_tiles, size)
-                } else {
-                    ("RadianceBuildTiles", pipes.rc_tiles, size)
-                }
-            }
-            Trace => {
-                // 3-stage wavefront RadianceTrace:
-                // 1) Primary RayQuery only (resolves ~30% sky misses & field backfaces immediately)
-                // 2) Pure-compute hit decode + screen/WorldCache resolve (0 RayQuery VGPRs)
-                // 3) Compacted uncached diffuse hit lighting + shadowRay (100% active lanes)
-                let vol = Resources::<IRRADIANCE>::VOLUME;
-                let max_hits = u64::from(RC_MAX_UPDATES) * vol.base_rays
-                    + u64::from(RC_COST_BUDGET / 3 + 1) * (vol.rays - vol.base_rays);
-                let hits_queue = env.transient_queue_bytes(
-                    rdg,
-                    engine_render_core::BufferKey::<engine_render_core::buf::IndirectQueueLayout>::new(
-                        vol.prefix[5],
-                    ),
-                    16 + max_hits * lighting_stride::RC_PENDING_HIT,
-                )?;
-                let shade_queue = env.transient_queue_bytes(
-                    rdg,
-                    engine_render_core::BufferKey::<engine_render_core::buf::IndirectQueueLayout>::new(
-                        vol.prefix[6],
-                    ),
-                    16 + max_hits * lighting_stride::RC_SHADE_JOB,
-                )?;
-                pc.probes = hits_queue.address;
-                pc.brdf = shade_queue.address;
-                pc.probe_count = u32::try_from(max_hits)?;
-                pc.exitance = bb.read_exitance(&mut buffers)?;
-
-                env.reset_indirect_queues(
-                    rdg,
-                    if IRRADIANCE {
-                        "ResetIrradianceQueues"
-                    } else {
-                        "ResetRadianceQueues"
-                    },
-                    RdgQueue::Graphics,
-                    &[hits_queue, shade_queue],
-                )?;
-
-                // Stage 1: Trace primary rays.
-                let mut trace_bufs = vec![
-                    (work.id, Read),
-                    (data.id, Read),
-                    (tiles.id, Read),
-                    (scratch.id, Write),
-                    (hits_queue.id, Both),
                     (
-                        rdg.track_buffer(f.feedback_buf.handle),
-                        Buffer::ComputeAtomicOverlap,
-                    ),
-                ];
-                env.secondary_reads(rdg, &mut trace_bufs);
-                let (trace_name, trace_pipe) = if IRRADIANCE {
-                    ("IrradianceTrace", pipes.field_trace_rays)
+                        "IrradianceBuildTiles",
+                        field_pipes.as_ref().unwrap().field_tiles,
+                        size,
+                    )
                 } else {
-                    ("RadianceTrace", pipes.rc_trace_rays)
-                };
-                rdg.add_system(
-                    trace_name,
-                    RdgQueue::Graphics,
-                    Vec::new(),
-                    trace_bufs,
-                    DispatchSize::indirect(tiles.id).command(trace_pipe, &pc, true),
-                    false,
-                );
-
-                // Stage 2: Pure-compute decode + Screen/WorldCache resolve.
-                let mut decode_imgs = Vec::new();
-                for i in [bb.gbuf_normal, bb.gbuf_albedo, bb.motion_vectors] {
-                    decode_imgs.push(Image::all(i, RdgUsage::ShaderSampledRead));
-                }
-                let mut decode_bufs = vec![
-                    (work.id, Read),
-                    (data.id, Read),
-                    (hits_queue.id, Read),
-                    (shade_queue.id, Both),
-                    (scratch.id, Both),
                     (
-                        rdg.track_buffer(f.feedback_buf.handle),
-                        Buffer::ComputeAtomicOverlap,
-                    ),
-                    (rdg.track_buffer(sky.sky_sh_handle), Read),
-                ];
-                // Preserve exitance buffer read declared above.
-                let _ = bb.read_exitance(&mut decode_bufs)?;
-                for b in [&t.vis64_buf, &t.surface_buf] {
-                    decode_bufs.push((rdg.track_buffer(b.handle), Read));
+                        "RadianceBuildTiles",
+                        rc_pipes.as_ref().unwrap().rc_tiles,
+                        size,
+                    )
                 }
-                if let Some(c) = world {
-                    decode_bufs.push((c.id, Read));
-                }
-                env.secondary_reads(rdg, &mut decode_bufs);
-                let (decode_name, decode_pipe) = if IRRADIANCE {
-                    ("IrradianceDecodeHits", pipes.field_decode_hits)
-                } else {
-                    ("RadianceDecodeHits", pipes.rc_decode_hits)
-                };
-                rdg.add_system(
-                    decode_name,
-                    RdgQueue::Graphics,
-                    decode_imgs,
-                    decode_bufs,
-                    DispatchSize::indirect(hits_queue.id).command(decode_pipe, &pc, false),
-                    false,
-                );
-
-                // Stage 3: Compacted uncached diffuse hit shading + shadowRay.
-                let mut shade_imgs = Vec::new();
-                env.read_clouds(bb, &mut shade_imgs);
-                let mut shade_bufs = vec![
-                    (work.id, Read),
-                    (shade_queue.id, Read),
-                    (scratch.id, Both),
-                    (
-                        rdg.track_buffer(f.feedback_buf.handle),
-                        Buffer::ComputeAtomicOverlap,
-                    ),
-                    (rdg.track_buffer(sky.sky_sh_handle), Read),
-                ];
-                env.secondary_reads(rdg, &mut shade_bufs);
-                let (shade_name, shade_pipe) = if IRRADIANCE {
-                    ("IrradianceShadeHits", pipes.field_shade_hits)
-                } else {
-                    ("RadianceShadeHits", pipes.rc_shade_hits)
-                };
-                rdg.add_system(
-                    shade_name,
-                    RdgQueue::Graphics,
-                    shade_imgs,
-                    shade_bufs,
-                    DispatchSize::indirect(shade_queue.id).command(shade_pipe, &pc, true),
-                    false,
-                );
-                return Ok(());
             }
             Filter => {
                 buffers.push((scratch.id, Read));
@@ -507,14 +597,22 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
                 rdg.mark_external_buffer_output(data.id);
                 if IRRADIANCE {
                     bb.insert_custom(FieldAtlas { data, jobs: work });
-                    ("IrradianceFilter", pipes.field_filter, probes)
+                    (
+                        "IrradianceFilter",
+                        field_pipes.as_ref().unwrap().field_filter,
+                        probes,
+                    )
                 } else {
                     bb.insert_slot::<DirectionalCache>(DirectionalCache(data));
-                    ("RadianceFilter", pipes.rc_filter, probes)
+                    (
+                        "RadianceFilter",
+                        rc_pipes.as_ref().unwrap().rc_filter,
+                        probes,
+                    )
                 }
             }
         };
-        let cmd = size.command(pipeline, &pc, matches!(self, Trace));
+        let cmd = size.command(pipeline, &pc, false);
         let queue = if matches!(self, Begin | Mark | Rank | Budget | Compact | Guide | Tiles) {
             RdgQueue::AsyncCompute
         } else {

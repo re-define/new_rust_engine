@@ -4,7 +4,7 @@
 use bytemuck::Pod;
 use engine_core::{BlockHeader, CHUNK_BLOCK_BYTES, EntityId, EntityTags, Transform};
 
-pub const BLOCK_ENTITY_CAPACITY: usize = 736;
+pub const BLOCK_ENTITY_CAPACITY: usize = 816;
 
 const OFF_IDS: usize = 64;
 const OFF_TAGS: usize = OFF_IDS + BLOCK_ENTITY_CAPACITY * std::mem::size_of::<EntityId>();

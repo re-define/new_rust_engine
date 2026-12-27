@@ -36,6 +36,7 @@ impl BodyRecipe {
         })
     }
 }
+#[cfg(test)]
 struct Trigger(Vec3);
 #[derive(Clone, Copy)]
 struct SuspendedVelocity(Vec3, Vec3);
@@ -362,9 +363,11 @@ impl BodyBindings {
                 continue;
             }
             let row = row.unwrap();
+            #[cfg(test)]
             let trigger = world.component::<Trigger>(id);
             if let Some(&current) = self.live.get(&id) {
                 if !first && current == source && !source.is_some_and(reload) {
+                    #[cfg(test)]
                     if let Some(t) = trigger {
                         input.trigger_zones.push((id, t.0));
                     }
@@ -429,6 +432,7 @@ impl BodyBindings {
                     );
                 }
             }
+            #[cfg(test)]
             if let Some(t) = trigger {
                 input.trigger_zones.push((id, t.0));
             }

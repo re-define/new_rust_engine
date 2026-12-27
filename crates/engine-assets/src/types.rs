@@ -550,7 +550,7 @@ impl std::ops::BitOrAssign for MaterialFlags {
 #[derive(Clone, Debug)]
 pub struct MaterialAsset {
     /// Shared directional filter for a rigid detail/emitter pair. Does not change the mesh.
-    pub coverage: Option<crate::CoverageProxy>,
+    pub coverage: Option<Box<crate::CoverageProxy>>,
     pub layers: crate::OpticalLayers,
     pub program: Option<std::sync::Arc<crate::SurfaceProgram>>,
     /// Instance parameters read by the graph's Parameter input.

@@ -363,7 +363,7 @@ mod win32 {
 
     #[test]
     fn captured_drag_reaches_camera_and_stops_on_capture_loss() {
-        use engine_runtime::camera::CameraController;
+        use engine_sim::camera::CameraController;
         let (ui, game) = engine_telemetry::create_ui_bridge();
         let p = Pointer {
             send: Box::new(move |e| ui.input_tx.send(e).unwrap()),
