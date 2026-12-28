@@ -145,6 +145,12 @@ void cs_blas_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 ((NvClusterBottomInfo*)pc_sel.blas_infos_bda)[out_idx] = b;
                 ((uint*)pc_sel.blas_slots_bda)[out_idx] =
                     (job.asset_slot & 0x0FFFFFFFu) | ((wcnt & 0xFu) << 28u);
+            } else {
+                // Zero stale BLAS slots on cluster-ref overflow so PTLAS never points to retired memory.
+                uint64_t* tbl = (uint64_t*)pc_sel.asset_blas_table_bda;
+                for (uint w = 0u; w < wcnt; ++w) {
+                    tbl[job.asset_slot + w] = 0ull;
+                }
             }
         }
     }
@@ -196,8 +202,11 @@ struct BlasPlanMovePush {
 };
 [[vk::push_constant]] ConstantBuffer<BlasPlanMovePush> pc_bmove;
 
-groupshared uint s_bscan[256];
+groupshared uint s_bwave_blk[32];
+groupshared uint s_bwave_mv[32];
 groupshared uint s_brunning;
+groupshared uint s_bmove_count;
+groupshared uint s_bmax_end;
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -205,34 +214,25 @@ void cs_blas_plan_move(uint3 gtid : SV_GroupThreadID) {
     uint tid = gtid.x;
     uint count = ((uint*)pc_bmove.counters_bda)[0];
     uint align = max(pc_bmove.align_bytes, 128u);
+    uint wave_size = WaveGetLaneCount();
+    uint wave_idx = tid / wave_size;
+    uint num_waves = (256u + wave_size - 1u) / wave_size;
+    bool is_last_lane = (WaveGetLaneIndex() == wave_size - 1u);
 
-    uint local_sum = 0u;
-    for (uint i = tid; i < count; i += 256u) {
-        uint sz = ((uint*)pc_bmove.tmp_sizes_bda)[i];
-        local_sum += (sz + align - 1u) / align;
-    }
-    s_bscan[tid] = local_sum;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) s_bscan[tid] += s_bscan[tid + stride];
-        GroupMemoryBarrierWithGroupSync();
-    }
     if (tid == 0u) {
-        uint total_blocks = s_bscan[0];
-        uint base = 0u;
-        if (total_blocks > 0u) {
-            InterlockedAdd(((uint*)pc_bmove.slab_cursor_bda)[0], total_blocks, base);
-        } else {
-            base = ((uint*)pc_bmove.slab_cursor_bda)[0];
-        }
+        uint base = ((uint*)pc_bmove.slab_cursor_bda)[0];
         s_brunning = base;
-        if (pc_bmove.readback_cursor_bda != 0ull) {
-            ((uint*)pc_bmove.readback_cursor_bda)[0] = base + total_blocks;
-        }
+        s_bmove_count = 0u;
+        s_bmax_end = base;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (count == 0u) return;
+    if (count == 0u) {
+        if (tid == 0u && pc_bmove.readback_cursor_bda != 0ull) {
+            ((uint*)pc_bmove.readback_cursor_bda)[0] = s_brunning;
+        }
+        return;
+    }
 
     uint chunks = (count + 255u) >> 8u;
     for (uint ch = 0u; ch < chunks; ++ch) {
@@ -242,26 +242,43 @@ void cs_blas_plan_move(uint3 gtid : SV_GroupThreadID) {
             uint sz = ((uint*)pc_bmove.tmp_sizes_bda)[idx];
             blocks = (sz + align - 1u) / align;
         }
-        s_bscan[tid] = blocks;
+        uint excl_blk = WavePrefixSum(blocks);
+        if (is_last_lane) s_bwave_blk[wave_idx] = excl_blk + blocks;
         GroupMemoryBarrierWithGroupSync();
-        for (uint off = 1u; off < 256u; off <<= 1u) {
-            uint v = (tid >= off) ? s_bscan[tid - off] : 0u;
-            GroupMemoryBarrierWithGroupSync();
-            s_bscan[tid] += v;
-            GroupMemoryBarrierWithGroupSync();
-        }
-        uint excl = s_bscan[tid] - blocks;
+
+        uint carry_blk = 0u;
+        for (uint w = 0u; w < wave_idx; ++w) carry_blk += s_bwave_blk[w];
+        uint chunk_blk_total = carry_blk;
+        for (uint w = wave_idx; w < num_waves; ++w) chunk_blk_total += s_bwave_blk[w];
+
         uint chunk_base = s_brunning;
+        uint dst_block = chunk_base + carry_blk + excl_blk;
+        bool valid_move = (idx < count) && (blocks > 0u)
+            && (dst_block <= pc_bmove.slab_capacity_blocks)
+            && (blocks <= pc_bmove.slab_capacity_blocks - dst_block);
+
+        uint mv_bit = valid_move ? 1u : 0u;
+        uint excl_mv = WavePrefixSum(mv_bit);
+        if (is_last_lane) s_bwave_mv[wave_idx] = excl_mv + mv_bit;
+        GroupMemoryBarrierWithGroupSync();
+
+        uint carry_mv = 0u;
+        for (uint w = 0u; w < wave_idx; ++w) carry_mv += s_bwave_mv[w];
+        uint chunk_mv_total = carry_mv;
+        for (uint w = wave_idx; w < num_waves; ++w) chunk_mv_total += s_bwave_mv[w];
+
+        uint move_base = s_bmove_count;
+        uint64_t dst_addr = 0ull;
+        if (valid_move) {
+            uint out_idx = move_base + carry_mv + excl_mv;
+            uint64_t src_addr = ((uint64_t*)pc_bmove.tmp_addrs_bda)[idx];
+            dst_addr = pc_bmove.slab_base_bda + uint64_t(dst_block) * uint64_t(align);
+            ((uint64_t*)pc_bmove.move_srcs_bda)[out_idx] = src_addr;
+            ((uint64_t*)pc_bmove.move_dsts_bda)[out_idx] = dst_addr;
+            InterlockedMax(s_bmax_end, dst_block + blocks);
+        }
 
         if (idx < count) {
-            uint dst_block = chunk_base + excl;
-            uint64_t src_addr = ((uint64_t*)pc_bmove.tmp_addrs_bda)[idx];
-            uint64_t dst_addr = (dst_block + blocks <= pc_bmove.slab_capacity_blocks && blocks > 0u)
-                ? (pc_bmove.slab_base_bda + uint64_t(dst_block) * uint64_t(align))
-                : src_addr;
-            ((uint64_t*)pc_bmove.move_srcs_bda)[idx] = src_addr;
-            ((uint64_t*)pc_bmove.move_dsts_bda)[idx] = dst_addr;
-
             uint packed_slot = ((uint*)pc_bmove.blas_slots_bda)[idx];
             uint slot = packed_slot & 0x0FFFFFFFu;
             uint wcnt = max(packed_slot >> 28u, 1u);
@@ -272,8 +289,17 @@ void cs_blas_plan_move(uint3 gtid : SV_GroupThreadID) {
         }
         GroupMemoryBarrierWithGroupSync();
         if (tid == 0u) {
-            s_brunning = chunk_base + s_bscan[255];
+            s_brunning = chunk_base + chunk_blk_total;
+            s_bmove_count = move_base + chunk_mv_total;
         }
         GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (tid == 0u) {
+        ((uint*)pc_bmove.counters_bda)[0] = s_bmove_count;
+        ((uint*)pc_bmove.slab_cursor_bda)[0] = s_bmax_end;
+        if (pc_bmove.readback_cursor_bda != 0ull) {
+            ((uint*)pc_bmove.readback_cursor_bda)[0] = s_bmax_end;
+        }
     }
 }

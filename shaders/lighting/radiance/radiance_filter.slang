@@ -67,7 +67,6 @@ void spatialFilterDirection(GpuCamera cam,RcCell cell,uint level,RcRay current,f
     float3 hit=d*rcDepth(current);
     float3 center=rcLocation(cam,cell.cell,level)+rcOffset(pc.data,cell.page);
     float total=1;
-    float offset=2*max(rcStep(level),rcMinimum(level));
     [loop]for(uint i=0;i<6;i++) {
         FilterNeighbor n=neighbors[i];
         if(n.rays==0)continue;
@@ -80,8 +79,9 @@ void spatialFilterDirection(GpuCamera cam,RcCell cell,uint level,RcRay current,f
         float3 predicted=n.delta+nd*rcDepth(other);
         float w=neighborWeight(d,predicted);
         if(w<=0)continue;
-        // Cheap LDS/depth occlusion reject before hashing `world_light_grid`!
-        if(rcBlockedLocal(n.delta+offset*nd) || rcBlocked(rays,offset*d-n.delta))continue;
+        // Test visibility strictly in front of the actual hit endpoints (not a fixed 3m offset
+        // that self-occludes all indoor hits < 3m and misses walls > 3.6m!).
+        if(rcBlockedLocal(predicted*0.92) || rcBlocked(rays,toHit*0.92))continue;
         if(rcLightTag(cam,center+predicted)!=(other.depthKey>>16))continue;
         sum+=unpackRadiance(other.bounce)*w;
         sky+=unpackRadiance(other.sky)*w;
@@ -107,8 +107,14 @@ RcRay blendTemporal(RcCell cell,uint level,RcPage* tile,uint ray,RcRay current,
     return current;
 }
 
+#ifdef IRRADIANCE_FIELD
+static const uint RC_FILTER_THREADS = 64u;
+#else
+static const uint RC_FILTER_THREADS = 128u;
+#endif
+
 [shader("compute")]
-[numthreads(128,1,1)]
+[numthreads(RC_FILTER_THREADS,1,1)]
 void cs_filter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint job=group.x;
     uint slot=rcJobSlot(job);
@@ -120,19 +126,20 @@ void cs_filter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint mask=rcJobMask(job);
 
     if(lane<6)neighbors[lane]=loadNeighbor(cell,level,lane);
-    [loop]for(uint r=lane;r<RC_RAYS;r+=128) localDepth[r]=raw[r].depthKey;
+    [loop]for(uint r=lane;r<RC_RAYS;r+=RC_FILTER_THREADS) localDepth[r]=raw[r].depthKey;
     GroupMemoryBarrierWithGroupSync();
 
     // Unrefined coarse parent tiles share one direction and one raw measurement
     // across all 4 children -> run the 6-neighbor spatial filter ONCE (4x speedup)!
-    bool prevCoarse=(cell.updates==0 || tile->refined==0);
-    [loop]for(uint baseRay=lane;baseRay<RC_BASE;baseRay+=128) {
+    uint prevRefined = tile->refined;
+    [loop]for(uint baseRay=lane;baseRay<RC_BASE;baseRay+=RC_FILTER_THREADS) {
         uint c0=rcLayout.child(baseRay,0);
         uint tileBit=1u<<rcParentTile(c0);
         if((mask&tileBit)==0) {
             RcRay current=raw[c0];
             float3 sum,sky;
             spatialFilterDirection(cam,cell,level,current,rcLayout.baseDirection(baseRay),sum,sky);
+            bool prevCoarse=(cell.updates==0 || (prevRefined&tileBit)==0);
             if(prevCoarse) {
                 RcRay filtered=blendTemporal(cell,level,tile,c0,current,sum,sky);
                 tile->rays[c0]=filtered;

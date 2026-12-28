@@ -4,14 +4,20 @@
 #include "core/noise.slang"
 
 float3 perturbNormalAnalytic(float3 N, float3 dp1, float3 dp2, float2 duv1, float2 duv2, float3 mapN) {
+    // Schuler cotangent frame: `dp2perp*duv1 + dp1perp*duv2 = det_area * grad_S(uv)` where
+    // `det_area = dot(N, cross(dp1, dp2))` is negative under Vulkan Y-down primary raster and
+    // positive under right-handed ray footprints. Multiplying by `sign(det_area)` makes `T = +grad(u)`
+    // and `B = +grad(v)` identically across primary raster and secondary rays; OpenGL/glTF normal maps
+    // encode `+Y` toward top (`-v` in top-left UV), so `mapN.y` applies along `-B`.
     float3 dp2perp = cross(dp2, N);
     float3 dp1perp = cross(N, dp1);
     float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
     float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
     float max_len = max(dot(T, T), dot(B, B));
     if (max_len < 1e-10) return N;
+    float s = (dot(N, cross(dp1, dp2)) < 0.0) ? -1.0 : 1.0;
     float invmax = rsqrt(max_len);
-    return normalize(T * (mapN.x * invmax) + B * (mapN.y * invmax) + N * mapN.z);
+    return normalize(T * (s * mapN.x * invmax) - B * (s * mapN.y * invmax) + N * mapN.z);
 }
 
 
@@ -325,10 +331,12 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
 
     s.n = wn;
     s.metal = metallic;
-    if ((mat_flags&MAT_FLAG_BASE_SCALE)!=0) {
+    // Skip `MAT_FLAG_BASE_SCALE` / SSA VM on `rvt_cached_terrain`: those were already baked
+    // into the RVT atlas during `RVT_BAKE_PASS` and must not be squared at resolve time.
+    if (!rvt_cached_terrain && (mat_flags&MAT_FLAG_BASE_SCALE)!=0) {
         s.base=saturate(s.base*mat.parameter.rgb);
         s.opacity=mat.base_color.w;
-    } else if (MODEL!=SHADING_PBR && mat.program!=0) {
+    } else if (!rvt_cached_terrain && MODEL!=SHADING_PBR && mat.program!=0) {
         MaterialValues v = (MaterialValues)0;
         v.base = float4(albedo,s.opacity);
         v.emission = float4(s.emission,0);
@@ -347,12 +355,17 @@ void evaluateSurface<let MODEL : uint>(GpuCamera cam, GpuVisFrameDesc vf, GpuMat
         s.metal = v.properties.y;
         s.opacity = v.coverage;
     }
-    if ((mat_flags&MAT_FLAG_BASE_SCALE)!=0 || (MODEL!=SHADING_PBR && mat.program!=0)) {
+    if (!rvt_cached_terrain && ((mat_flags&MAT_FLAG_BASE_SCALE)!=0 || (MODEL!=SHADING_PBR && mat.program!=0))) {
         s.emission = clamp(s.emission,0.0,65504.0);
         s.rough = clamp(s.rough,0.06,0.99);
         s.metal = saturate(s.metal);
     }
+#ifdef RVT_BAKE_PASS
+    // Keep persistent RVT tiles dry/weather-independent so live wetness applies once at resolve time.
+    finishSurface(s, 0.0);
+#else
     finishSurface(s,saturate(ws.weather_and_globals.x));
+#endif
     // A baked brick already carries the normal distribution. Analytic
     // variation of the underlying geometry is filtered later in resolve.
     if (!is_voxel_brick && tex.variance>0)

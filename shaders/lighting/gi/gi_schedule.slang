@@ -2,19 +2,25 @@
 #include "sampling/budget.slang"
 
 groupshared DiffuseSH sharedBrdf;
-groupshared float2 energies[PROBE_RAYS];
+groupshared float2 waveTotals[8];
+groupshared uint scheduleWaves;
 groupshared uint ranked[PROBE_RAYS];
 groupshared uint groupOffset;
 groupshared ProbeHistory sharedHistory;
 
 float2 groupTotal(float2 value,uint lane) {
-    energies[lane]=value;
+    if(lane==0)scheduleWaves=0;
+    float2 sum=WaveActiveSum(value);
     GroupMemoryBarrierWithGroupSync();
-    [unroll]for(uint step=32;step!=0;step>>=1) {
-        if(lane<step)energies[lane]+=energies[lane+step];
-        GroupMemoryBarrierWithGroupSync();
+    if(WaveIsFirstLane()) {
+        uint slot;
+        InterlockedAdd(scheduleWaves,1u,slot);
+        waveTotals[slot]=sum;
     }
-    return energies[0];
+    GroupMemoryBarrierWithGroupSync();
+    float2 total=waveTotals[0];
+    [loop]for(uint j=1;j<scheduleWaves;j++)total+=waveTotals[j];
+    return total;
 }
 
 // Use one stable total order. Donors sort last. A split replaces the
@@ -73,7 +79,7 @@ float2 farGuide(GpuCamera cam,float3 dir) {
         if(entry.depthKey!=0) {
             float3 hit=tap.origin+sampleDir*rcDepth(entry);
             if(rcLightTag(cam,hit)!=(entry.depthKey>>16))continue;
-            y=lightLuma(unpackRadiance(entry.bounce));
+            y=lightLuma(unpackRadiance(entry.bounce)+unpackRadiance(entry.sky));
         }
         result+=tap.weight*float2(y,1);
     }
@@ -113,12 +119,20 @@ void cs_schedule(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     accumulateCounter(fb,FB_GI_LIT_HISTORY,uint(prior.y>0));
     accumulateCounter(fb,FB_GI_LIT_FAR,uint(distant.y>0));
     accumulateCounter(fb,FB_GI_LIT_MIXED,uint(prior.y>0 && distant.y>0));
-    // Uncovered energy comes from the trilinear cache footprint. If there
-    // is no reliable footprint use uniform incoming radiance.
-    float light=prior.x+(1-prior.y)*distant.x;
-    if(prior.y<1 && distant.y<=0)light=1;
-    float2 total=groupTotal(float2(light,1),lane);
-    float density=jointDensity(brdf,light,total.x/total.y);
+    // Fuse normalized history prior and normalized far-field guide. Any
+    // unobserved direction falls back to this probe's own scene-scale mean
+    // observed luminance rather than a hardcoded constant.
+    bool hasPrior=prior.y>0.0;
+    bool hasFar=distant.y>0.0;
+    float farMean=hasFar?(distant.x/distant.y):0.0;
+    float observed=hasPrior
+        ?(hasFar?lerp(farMean,prior.x,prior.y):prior.x)
+        :farMean;
+    float hasObs=(hasPrior || hasFar)?1.0:0.0;
+    float2 obsTotal=groupTotal(float2(hasObs*observed,hasObs),lane);
+    float meanLight=obsTotal.y>0.0?(obsTotal.x/obsTotal.y):1.0;
+    float light=hasObs>0.0?observed:meanLight;
+    float density=jointDensity(brdf,light,meanLight);
     uint2 leaf=refineDirection(lane,density);
     accumulateCounter(fb,FB_GI_SPLIT,leaf.y==1?1u:0u);
 

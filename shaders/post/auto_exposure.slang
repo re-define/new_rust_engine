@@ -22,12 +22,24 @@ void cs_histogram(uint3 tid : SV_DispatchThreadID, uint groupIndex : SV_GroupInd
     if (groupIndex < 64u) sHist[groupIndex] = 0u;
     GroupMemoryBarrierWithGroupSync();
 
-    uint2 px = tid.xy * 2u;
+    // Temporal 2x2 sub-quad jitter prevents thin 1px emissives from strobing exposure,
+    // and wave-coalesced LDS atomics collapse uniform sky/wall warps from 32 conflicts to 1.
+    uint frame = (*(GpuCamera*)pc.camera_bda).screen_and_counts.w;
+    uint2 jitter = uint2(frame & 1u, (frame >> 1u) & 1u);
+    uint2 px = tid.xy * 2u + jitter;
     if (px.x < pc.width && px.y < pc.height) {
         float3 hdr = gTextures[pc.hdr_slot].Load(int3(px, 0)).rgb;
         uint bin = luminanceBin(hdr);
-        uint dummy;
-        InterlockedAdd(sHist[bin], 1u, dummy);
+        if (WaveActiveAllEqual(bin)) {
+            uint n = WaveActiveCountBits(true);
+            if (WaveIsFirstLane()) {
+                uint dummy;
+                InterlockedAdd(sHist[bin], n, dummy);
+            }
+        } else {
+            uint dummy;
+            InterlockedAdd(sHist[bin], 1u, dummy);
+        }
     }
 
     GroupMemoryBarrierWithGroupSync();

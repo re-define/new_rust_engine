@@ -6,6 +6,7 @@ static const uint DEBUG_VIEW_LIT      = 0u;
 static const uint DEBUG_VIEW_CLUSTERS = 1u;
 static const uint DEBUG_VIEW_CLOD     = 2u;
 static const uint DEBUG_VIEW_VOXELS   = 3u;
+static const uint DEBUG_VIEW_VISBUF   = 4u;
 static const uint DEBUG_VIEW_NORMALS  = 5u;
 static const uint DEBUG_VIEW_ROUGH    = 6u;
 static const uint DEBUG_VIEW_MOTION   = 7u;
@@ -68,7 +69,7 @@ float voxelCellChecker(uint cell_bit) {
 [numthreads(8, 8, 1)]
 void cs_main(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= pc.width || tid.y >= pc.height) return;
-    if (pc.mode == DEBUG_VIEW_LIT) return;
+    if (pc.mode == DEBUG_VIEW_LIT || pc.mode > DEBUG_VIEW_MOTION) return;
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     GpuVisFrameDesc vf = *(GpuVisFrameDesc*)pc.vis_frame_bda;
@@ -79,14 +80,14 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     );
 
     uint64_t v64 = ((uint64_t*)vf.vis64_bda)[rpx.y * renderSize.x + rpx.x];
-    float4 existingLdr = gStorageImages[pc.ldr_slot][tid.xy];
 
     if (pc.mode == DEBUG_VIEW_MOTION) {
-        float4 mv = gTextures[pc.motion_slot].Load(int3(rpx, 0));
         if (v64 == 0ull) {
+            float4 existingLdr = gStorageImages[pc.ldr_slot][tid.xy];
             gStorageImages[pc.ldr_slot][tid.xy] = float4(existingLdr.rgb * 0.25, 1.0);
             return;
         }
+        float4 mv = gTextures[pc.motion_slot].Load(int3(rpx, 0));
         float2 vel = saturate(abs(mv.xy) * 28.0);
         float tagVis = mv.z > 0.0 ? 0.15 : 0.45;
         gStorageImages[pc.ldr_slot][tid.xy] = float4(vel.x, vel.y, tagVis, 1.0);
@@ -95,6 +96,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     if (v64 == 0ull) {
         // Dim sky/background slightly so geometry false-color overlays stay crisp.
+        float4 existingLdr = gStorageImages[pc.ldr_slot][tid.xy];
         gStorageImages[pc.ldr_slot][tid.xy] = float4(existingLdr.rgb * 0.30, 1.0);
         return;
     }

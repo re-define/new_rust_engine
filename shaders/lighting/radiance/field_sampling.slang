@@ -1,5 +1,6 @@
 #ifndef FIELD_SAMPLING_INCLUDED
 #define FIELD_SAMPLING_INCLUDED
+#include "sampling/sequence.slang"
 #include "lighting/radiance/probe_volume.slang"
 
 // Jitter one representative of each gather footprint. Marking a 4x4
@@ -9,8 +10,7 @@ uint2 fieldPixel(uint2 tile,uint2 size,uint frame) {
     return min(size-1,tile*FIELD_GATHER_STRIDE+(uint2(lane,lane>>1)&1u));
 }
 float fieldDither(uint2 px,uint frame) {
-    float2 q=float2(px)+5.588238*float(frame&7u);
-    return frac(52.9829189*frac(dot(q,float2(0.06711056,0.00583715))));
+    return interleavedGradient(px,frame&7u);
 }
 float3 fieldBias(float3 p,float3 n,float step,float bias) {
     // The view term smoothly goes to zero when a camera is very close.

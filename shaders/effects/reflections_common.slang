@@ -101,11 +101,12 @@ uint2 packReflResult(uint2 pixel, uint index, ReflSurface s, SpecularHit hit) {
     if (s.coat > 0) sky += sampleSkyPrefilter(skySlot, s.dir, s.coatRough) * s.coat;
     float3 delta = (hit.light * (s.base + s.coat) - sky) * occlusion;
     float3 specular = max(old + delta, 0);
-    // Distance in 1/64 m, confidence, source and perceptual roughness.
-    uint metadata = uint(round(hit.distance * 64))
-        | (uint(round(saturate(hit.confidence) * 255)) << 16)
+    // Distance in 1/64 m (clamped to 13 bits = 8191 so >=128m hits never corrupt bits 13..15!),
+    // confidence, source and perceptual roughness.
+    uint metadata = min(uint(round(max(hit.distance, 0.0) * 64.0)), 8191u)
+        | (uint(round(saturate(hit.confidence) * 255.0)) << 16)
         | (hit.source << 24)
-        | (uint(round(s.width * 63)) << 26);
+        | (uint(round(s.width * 63.0)) << 26);
     return uint2(packRadiance(specular), metadata);
 }
 
@@ -139,7 +140,7 @@ float reflConeRadius(float pixels, float rough) {
 // Project once, then linearly interpolate reciprocal depth along the screen segment.
 // Reject depth discontinuities instead of reflecting a foreground silhouette onto
 // the surface behind it. Only read the G-buffer where the ray remains on screen.
-float3 traceSsr(float4 origin, float4 step, float rough, float2 size, out float cone) {
+float3 traceSsr(float4 origin, float4 step, float rough, float2 size, float jitter, out float cone) {
     cone = 0;
     float lengthLimit = reflExtent(rough);
     if (step.w < 0.0)
@@ -157,8 +158,8 @@ float3 traceSsr(float4 origin, float4 step, float rough, float2 size, out float 
     uint count = clamp(uint(pixels * 0.52), 6u, 36u);
     [loop]
     for (uint i = 1; i <= count; ++i) {
-        float f = float(i) / float(count);
-        float s = f * (0.22 + 0.78 * f);
+        float f = (float(i) - 0.5 + jitter) / float(count);
+        float s = saturate(f) * (0.22 + 0.78 * saturate(f));
         float3 samplePos = p + ray * s;
         float surface = reflDepthAt(samplePos.xy);
         if (surface <= samplePos.z) {
@@ -204,6 +205,33 @@ float3 reflScreenLight(float2 uv, float cone) {
         reflRadiance(uv - dy),
         reflRadiance(uv + dy)
     );
+}
+
+// Shared SSR trace + world-space plane-error validation (used by both `reflections.slang` and `reflections_rt_trace.slang`).
+SpecularHit evalSsrHit(GpuCamera cam, uint2 pixel, float3 start, float4 origin, float3 dir, float rough) {
+    SpecularHit hit = (SpecularHit)0;
+    uint w = reflWidth(), h = reflHeight();
+    float cone = 0;
+    float jit = interleavedGradient(pixel, cam.screen_and_counts.w);
+    float3 ssr = traceSsr(origin, mul(cam.view_proj, float4(dir, 0)), rough, float2(w, h), jit, cone);
+    if (ssr.z > 0) {
+        float extent = reflExtent(rough);
+        float3 q;
+        uint2 px = min(uint2(ssr.xy * cam.screen_and_counts.xy), cam.screen_and_counts.xy - 1);
+        if (reconstructWorldPosFromVis64(cam, pc.visibility, px, cam.screen_and_counts.xy, q)) {
+            float t = dot(q - start, dir);
+            float error = length(q - start - t * dir);
+            float limit = 0.035 + length(q) * 2.5 / float(h);
+            if (t > 0.02 && error < limit) {
+                hit.light = reflScreenLight(ssr.xy, cone);
+                hit.confidence = ssr.z * (1 - smoothstep(0.3 * limit, limit, error))
+                    * (1 - smoothstep(0.6 * extent, extent, t));
+                hit.distance = t;
+                hit.source = 1;
+            }
+        }
+    }
+    return hit;
 }
 
 #endif

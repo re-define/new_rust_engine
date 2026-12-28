@@ -31,6 +31,10 @@ struct BrickShadowPrim {
     bool cull : SV_CullPrimitive;
 };
 
+groupshared float4 sBrickRect[SHADOW_BRICKS_PER_JOB]; // (ndc_x0, ndc_x1, ndc_y0, ndc_y1)
+groupshared float  sBrickZ[SHADOW_BRICKS_PER_JOB];
+groupshared BrickShadowPrim sBrickPrim[SHADOW_BRICKS_PER_JOB];
+
 [shader("mesh")]
 [outputtopology("triangle")]
 [numthreads(32, 1, 1)]
@@ -66,80 +70,106 @@ void ms_main(
     SetMeshOutputCounts(bricks * 4u, bricks * 2u);
     if (!valid || bricks == 0u) return;
 
-    uint b_idx = gtid.x / 2u;
-    uint lane = gtid.x % 2u;
+    uint b_idx = gtid.x >> 1u;
+    uint lane = gtid.x & 1u;
+
+    // Compute per-brick skinning, AABB projection, and inverse shadow ray matrix ONCE on `lane == 0`
+    // and broadcast to `lane == 1` via LDS (cuts brick setup ALU & `invert3x3` in half!).
+    if (lane == 0u && b_idx < bricks) {
+        GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[meshletVertexOffset(m) + (job.z & 0xffffu) + b_idx];
+
+        float4x4 model;
+        float4x4 grid_to_world = brickGridToWorld(cam, inst, pc.skin_mats_bda, job.w, br, model);
+        uint level = job.z >> 16u;
+        uint res_u = pc.shadow_res & 0xFFFFu;
+        float4x4 svp = cam.shadow_view_proj_far;
+        if (pc.raster.frame != 0) svp = vsmProjection(cam, *(GpuVsmFrame*)pc.raster.frame, level);
+        float4x4 clip = mul(svp, grid_to_world);
+
+        uint b_packed = brickBoundsPacked(br);
+        uint3 lo = (uint3(b_packed) >> uint3(0u, 2u, 4u)) & 3u;
+        uint3 hi = ((uint3(b_packed) >> uint3(6u, 8u, 10u)) & 3u) + 1u;
+        float res = float(res_u);
+        float2 sz = float2(res, res);
+
+        float2 px_lo = sz;
+        float2 px_hi = float2(0.0, 0.0);
+        float nearest_z = 0.0;
+        [unroll]
+        for (uint k = 0u; k < 8u; ++k) {
+            float3 gp = float3(
+                (k & 1u) != 0u ? float(hi.x) : float(lo.x),
+                (k & 2u) != 0u ? float(hi.y) : float(lo.y),
+                (k & 4u) != 0u ? float(hi.z) : float(lo.z)
+            );
+            float4 c = mul(clip, float4(gp, 1.0));
+            float2 px = (c.xy * 0.5 + 0.5) * sz;
+            px_lo = min(px_lo, px);
+            px_hi = max(px_hi, px);
+            nearest_z = max(nearest_z, saturate(c.z));
+        }
+        px_lo = clamp(floor(px_lo) - 0.5, float2(0.0, 0.0), sz);
+        px_hi = clamp(ceil(px_hi) + 0.5, float2(0.0, 0.0), sz);
+        bool visible_quad = (px_hi.x > px_lo.x) && (px_hi.y > px_lo.y) && (nearest_z > 0.0);
+
+        float inv_res2 = 2.0 / res;
+        sBrickRect[b_idx] = float4(
+            px_lo.x * inv_res2 - 1.0,
+            px_hi.x * inv_res2 - 1.0,
+            px_lo.y * inv_res2 - 1.0,
+            px_hi.y * inv_res2 - 1.0
+        );
+        sBrickZ[b_idx] = nearest_z;
+
+        BrickShadowPrim po = (BrickShadowPrim)0;
+        if (!visible_quad) {
+            po.cull = true;
+        } else {
+            // Invert `svp` (orthographic with orthogonal rows) and `grid_to_world` separately to avoid
+            // composite determinant underflow (`det(svp) * voxel_size^3 <= 1e-10`) on mid/far VSM cascades.
+            float3 r0 = float3(svp[0][0], svp[0][1], svp[0][2]);
+            float3 r1 = float3(svp[1][0], svp[1][1], svp[1][2]);
+            float3 r2 = float3(svp[2][0], svp[2][1], svp[2][2]);
+            float3 c0 = r0 / max(dot(r0, r0), 1e-20);
+            float3 c1 = r1 / max(dot(r1, r1), 1e-20);
+            float3 c2 = r2 / max(dot(r2, r2), 1e-20);
+            float3x3 svp_inv = float3x3(
+                c0.x, c1.x, c2.x,
+                c0.y, c1.y, c2.y,
+                c0.z, c1.z, c2.z
+            );
+            float inv_vs = 1.0 / max(br.origin_size.w, 1e-5);
+            float3x3 grid_inv = invert3x3((float3x3)model) * inv_vs;
+            float3x3 A_inv = mul(grid_inv, svp_inv);
+            float3 t_vec = float3(clip[0][3], clip[1][3], clip[2][3]);
+
+            po.orig_00 = mul(A_inv, float3(-1.0 + 0.5 * inv_res2, -1.0 + 0.5 * inv_res2, 1.0) - t_vec);
+            po.orig_x  = mul(A_inv, float3(inv_res2, 0.0, 0.0));
+            po.orig_y  = mul(A_inv, float3(0.0, inv_res2, 0.0));
+            float3 rdir = mul(A_inv, float3(0.0, 0.0, -1.0));
+            float rlen2 = dot(rdir, rdir);
+            po.ray_dir = (rlen2 > 1e-20) ? (rdir * rsqrt(rlen2)) : float3(0.0, 0.0, -1.0);
+            po.rev_occ_bounds = uint4(br.rev_occ_lo, br.rev_occ_hi, b_packed, level | (vsmDynamic(inst) ? VSM_DYNAMIC : 0u));
+            po.depth_row = clip[2];
+            po.cull = false;
+        }
+        sBrickPrim[b_idx] = po;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     if (b_idx >= bricks) return;
 
-    GpuVoxelBrick br = ((GpuVoxelBrick*)(page_bda + uint64_t(hdr.bricks_off)))[meshletVertexOffset(m) + (job.z & 0xffffu) + b_idx];
-
-    float4x4 model;
-    float4x4 grid_to_world = brickGridToWorld(cam, inst, pc.skin_mats_bda, job.w, br, model);
-    uint level = job.z >> 16u;
-    uint res_u = pc.shadow_res & 0xFFFFu;
-    float4x4 svp = cam.shadow_view_proj_far;
-    if (pc.raster.frame != 0) svp = vsmProjection(cam, *(GpuVsmFrame*)pc.raster.frame, level);
-    float4x4 clip = mul(svp, grid_to_world);
-
-    uint b_packed = brickBoundsPacked(br);
-    uint3 lo = (uint3(b_packed) >> uint3(0u, 2u, 4u)) & 3u;
-    uint3 hi = ((uint3(b_packed) >> uint3(6u, 8u, 10u)) & 3u) + 1u;
-    float res = float(res_u);
-    float2 sz = float2(res, res);
-
-    float2 px_lo = sz;
-    float2 px_hi = float2(0.0, 0.0);
-    float nearest_z = 0.0;
-    [unroll]
-    for (uint k = 0u; k < 8u; ++k) {
-        float3 gp = float3(
-            (k & 1u) != 0u ? float(hi.x) : float(lo.x),
-            (k & 2u) != 0u ? float(hi.y) : float(lo.y),
-            (k & 4u) != 0u ? float(hi.z) : float(lo.z)
-        );
-        float4 c = mul(clip, float4(gp, 1.0));
-        float2 px = (c.xy * 0.5 + 0.5) * sz;
-        px_lo = min(px_lo, px);
-        px_hi = max(px_hi, px);
-        nearest_z = max(nearest_z, saturate(c.z));
-    }
-    px_lo = clamp(floor(px_lo) - 0.5, float2(0.0, 0.0), sz);
-    px_hi = clamp(ceil(px_hi) + 0.5, float2(0.0, 0.0), sz);
-    bool visible_quad = (px_hi.x > px_lo.x) && (px_hi.y > px_lo.y) && (nearest_z > 0.0);
-
     // Two lanes per brick. Each emits one vertical edge and one triangle.
-    float x = ((lane == 0u ? px_lo.x : px_hi.x) / res) * 2.0 - 1.0;
+    float4 rect = sBrickRect[b_idx];
+    float z = sBrickZ[b_idx];
+    float x = (lane == 0u) ? rect.x : rect.y;
     uint v_base = b_idx * 4u;
-    verts[v_base + lane].position = float4(x, px_lo.y / res * 2.0 - 1.0, nearest_z, 1.0);
-    verts[v_base + lane + 2u].position = float4(x, px_hi.y / res * 2.0 - 1.0, nearest_z, 1.0);
+    verts[v_base + lane].position = float4(x, rect.z, z, 1.0);
+    verts[v_base + lane + 2u].position = float4(x, rect.w, z, 1.0);
 
-    {
-        uint t_idx = b_idx * 2u + lane;
-        tris[t_idx] = (lane == 0u)
-            ? uint3(v_base + 0u, v_base + 1u, v_base + 3u)
-            : uint3(v_base + 0u, v_base + 3u, v_base + 2u);
-
-        if (!visible_quad) {
-            prims[t_idx].cull = true;
-            return;
-        }
-
-        float3x3 A = float3x3(
-            clip[0][0], clip[0][1], clip[0][2],
-            clip[1][0], clip[1][1], clip[1][2],
-            clip[2][0], clip[2][1], clip[2][2]
-        );
-        float3 t_vec = float3(clip[0][3], clip[1][3], clip[2][3]);
-        float3x3 A_inv = invert3x3(A);
-        float step_n = 2.0 / res;
-
-        BrickShadowPrim po;
-        po.orig_00 = mul(A_inv, float3(-1.0 + 0.5 * step_n, -1.0 + 0.5 * step_n, 1.0) - t_vec);
-        po.orig_x  = mul(A_inv, float3(step_n, 0.0, 0.0));
-        po.orig_y  = mul(A_inv, float3(0.0, step_n, 0.0));
-        po.ray_dir = normalize(mul(A_inv, float3(0.0, 0.0, -1.0)));
-        po.rev_occ_bounds = uint4(br.rev_occ_lo, br.rev_occ_hi, b_packed, level | (vsmDynamic(inst) ? VSM_DYNAMIC : 0u));
-        po.depth_row = clip[2];
-        po.cull = false;
-        prims[t_idx] = po;
-    }
+    uint t_idx = b_idx * 2u + lane;
+    tris[t_idx] = (lane == 0u)
+        ? uint3(v_base + 0u, v_base + 1u, v_base + 3u)
+        : uint3(v_base + 0u, v_base + 3u, v_base + 2u);
+    prims[t_idx] = sBrickPrim[b_idx];
 }

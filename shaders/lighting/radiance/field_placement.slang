@@ -37,6 +37,8 @@ void cs_relocate(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     float3 origin=rcLocation(cam,cell.cell,level);
     float4 old=0;
     if(cell.updates!=0)old=page->relocation;
+    // Keep converged valid probes stationary across camera motion; relocate only cold/invalid probes.
+    if(cell.updates!=0 && old.w>=0.5)return;
     if(lane==0)relocationSum=0;
     GroupMemoryBarrierWithGroupSync();
     uint2 center;
@@ -46,7 +48,8 @@ void cs_relocate(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         float3 p,n;
         if(all(q>=0) && all(q<int2(cam.screen_and_counts.xy)) && fieldReceiver(cam,uint2(q),p,n)
             && length(origin+old.xyz)>length(p)-0.05*step) {
-            float3 ideal=p+fieldBias(p,n,step,0.25)-origin;
+            // View-independent surface-normal offset avoids moving world probes when the camera orbits.
+            float3 ideal=p+n*(0.20*step)-origin;
             if(all(abs(ideal)<0.25*step)) {
                 int3 quantized=int3(round(ideal*(64.0/step)));
                 InterlockedAdd(relocationSum.x,quantized.x);

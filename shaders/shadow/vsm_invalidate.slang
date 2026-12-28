@@ -90,11 +90,13 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         uint64_t coverage = vsmCoverage(f, l, xy, r.xx);
         for (uint part = 0u; part < 2u; ++part) {
             uint bits = uint(coverage >> (32u * part));
-            if (bits == 0u) continue;
             uint word = 2u * l + part;
-            if (dynamic) {
-                InterlockedOr(mask[word], bits);
-            } else {
+            // Wave-coalesce dynamic page-mask bit-ORs into 1 global atomic per word!
+            uint dynBits = WaveActiveBitOr(dynamic ? bits : 0u);
+            if (WaveIsFirstLane() && dynBits != 0u) {
+                InterlockedOr(mask[word], dynBits);
+            }
+            if (!dynamic && bits != 0u) {
                 while (bits != 0u) {
                     uint vid = word * 32u + firstbitlow(bits);
                     InterlockedAdd(mask[10u + vid * 2u], key);

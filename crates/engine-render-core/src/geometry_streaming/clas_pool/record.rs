@@ -327,7 +327,7 @@ impl ClasPagePool {
             );
 
             let mut plan_deps = vec![
-                (counters_id, RdgBufferUsage::ComputeStorageRead),
+                (counters_id, RdgBufferUsage::ComputeStorageReadWrite),
                 (tmp_addrs_id, RdgBufferUsage::ComputeStorageRead),
                 (tmp_sizes_id, RdgBufferUsage::ComputeStorageRead),
                 (target_slots_id, RdgBufferUsage::ComputeStorageRead),

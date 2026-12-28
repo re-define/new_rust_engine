@@ -42,13 +42,14 @@ void cs_main(uint3 tid:SV_DispatchThreadID) {
         uint shading;
         unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(px,0)),base,shading,metal);
         float nv=saturate(dot(n,normalize(-world.xyz)));
-        normalRough=float4(n,saturate(rough));
+        float eff_rough = sggx ? sqrt(saturate(rough * rough + alpha * 0.35)) : rough;
+        normalRough=float4(n,saturate(eff_rough));
         if(shading!=SHADING_EMITTER){
             Lobes l=pixelLobes(cam,px);
             float f=coatTransmission(l,nv);
             float coat=l.coat*schlick(nv,0.04);
-            diffuse=saturate(base*(1.0-metal)*(1.0-l.transmission)*f*f);
-            specular=saturate(layerSpecular(l,base,metal,nv,rough,pc.brdf)*f*f+coat);
+            diffuse=saturate(base*(1.0-metal)*(1.0-l.transmission)*f);
+            specular=saturate(layerSpecular(l,base,metal,nv,eff_rough,pc.brdf)*f*f+coat);
         }
         if(pc.reflections!=0)metadata=((uint2*)pc.reflections)[index].y;
     }
@@ -58,9 +59,10 @@ void cs_main(uint3 tid:SV_DispatchThreadID) {
     float2 indirect=float2(65504,0);
     if(valid && pc.indirect!=0) {
         uint word=((uint*)pc.indirect)[index];
-        indirect=spirv_asm { result:$$float2 = OpExtInst glsl450 UnpackHalf2x16 $word; };
+        indirect=unpackHalf2(word);
     }
+    float biasCurrent = (valid && motion.z <= 0.0 && motion.w > 0.0) ? 1.0 : saturate(indirect.y);
     gStorageImages[pc.diffuseDistanceOut][px]=float4(indirect.x,0,0,0);
-    gStorageImages[pc.changeOut][px]=float4(saturate(indirect.y),0,0,0);
+    gStorageImages[pc.changeOut][px]=float4(biasCurrent,0,0,0);
     gStorageImages[pc.distanceOut][px]=float4(reflectedDistance(metadata),0,0,0);
 }

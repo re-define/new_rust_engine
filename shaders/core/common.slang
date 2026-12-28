@@ -15,7 +15,8 @@ uint localLightIndex(uint* grid, uint offset, uint rank) {
 uint lightGridOffset(float2 uv, float view_z) {
     uint2 dims = uint2(LG_DIM_X, LG_DIM_Y);
     uint2 xy = min(uint2(saturate(uv) * float2(dims)), dims - 1u);
-    float depth = log(max(view_z, LG_Z_NEAR) / LG_Z_NEAR) / log(LG_Z_FAR / LG_Z_NEAR);
+    const float INV_LOG2_RANGE = 1.0 / log2(LG_Z_FAR / LG_Z_NEAR);
+    float depth = (log2(max(view_z, LG_Z_NEAR)) - log2(LG_Z_NEAR)) * INV_LOG2_RANGE;
     uint z = min(uint(saturate(depth) * float(LG_DIM_Z)), LG_DIM_Z - 1u);
     return ((z * LG_DIM_Y + xy.y) * LG_DIM_X + xy.x) * LG_STRIDE;
 }
@@ -60,10 +61,15 @@ float lightRangeWindow(float distanceSquared, float range) {
 float localAttenuation(GpuLight l,uint kind,float d2) {
     float radius=max(l.shape_params.x,0.05);
     float scale=1.0;
-    if(kind==3u){scale=max(l.shape_params.x*l.shape_params.y,0.001);radius*=0.5;}
+    if(kind==3u){
+        float area=max(l.shape_params.x*l.shape_params.y,0.001);
+        scale=area;
+        radius=max(0.5*sqrt(area),0.025);
+    }
     if(kind==4u)scale=3.14159265*radius*radius;
-    if(kind==5u) d2+=0.25*max(l.shape_params.y,0.0)*sqrt(max(d2,0.0));
-    return scale*lightRangeWindow(d2,l.pos_and_range.w)/max(d2,radius*radius);
+    float win=lightRangeWindow(d2,l.pos_and_range.w);
+    float d2_denom=(kind==5u)?(d2+0.25*max(l.shape_params.y,0.0)*sqrt(max(d2,0.0))):d2;
+    return scale*win/max(d2_denom,radius*radius);
 }
 
 float lightAngularWeight(GpuLight light, uint kind, float3 toward) {
@@ -366,7 +372,7 @@ float3x3 invert3x3(float3x3 m) {
     float3 r1 = cross(c2, c0);
     float3 r2 = cross(c0, c1);
     float det = dot(c0, r0);
-    float inv_det = (abs(det) > 1e-10) ? (1.0 / det) : 0.0;
+    float inv_det = (abs(det) > 1e-30) ? (1.0 / det) : 0.0;
     return float3x3(r0 * inv_det, r1 * inv_det, r2 * inv_det);
 }
 

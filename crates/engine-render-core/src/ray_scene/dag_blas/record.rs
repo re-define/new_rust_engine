@@ -439,7 +439,7 @@ impl DagBlasPool {
                 RdgQueue::AsyncCompute,
                 vec![],
                 vec![
-                    (counters_id, RdgBufferUsage::ComputeStorageRead),
+                    (counters_id, RdgBufferUsage::ComputeStorageReadWrite),
                     (tmp_addrs_id, RdgBufferUsage::ComputeStorageRead),
                     (tmp_sizes_id, RdgBufferUsage::ComputeStorageRead),
                     (blas_slots_id, RdgBufferUsage::ComputeStorageRead),

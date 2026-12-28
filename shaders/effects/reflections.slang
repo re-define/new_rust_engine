@@ -1,7 +1,6 @@
 // The sampled source is the lit frame before reflections. Keep
 // misses distinct from black hits so a dark occluder can replace bright sky.
 import core.common;
-#include "core/weather.slang"
 #include "core/bsdf.slang"
 #include "sampling/sequence.slang"
 #include "sampling/ray_origin.slang"
@@ -9,31 +8,12 @@ import core.common;
 #include "raytracing/surface_trace.slang"
 #include "effects/reflections_common.slang"
 
-SpecularHit incoming(GpuCamera cam,float3 p,float3 n,float3 dir,float rough,float energy) {
-    SpecularHit hit=(SpecularHit)0;
-    float3 start=offsetSurface(p,n,dir);
-    float4 origin=mul(cam.view_proj,float4(start,1));
-    if(origin.w<0.12 || origin.w>95) return hit;
-    float cone=0;
-    uint w=reflWidth(), h=reflHeight();
-    float3 ssr=traceSsr(origin,mul(cam.view_proj,float4(dir,0)),rough,float2(w,h),cone);
-    float extent=reflExtent(rough);
-    if(ssr.z>0) {
-        float3 q;
-        uint2 px=min(uint2(ssr.xy*cam.screen_and_counts.xy),cam.screen_and_counts.xy-1);
-        if(reconstructWorldPosFromVis64(cam,pc.visibility,px,cam.screen_and_counts.xy,q)) {
-            float t=dot(q-start,dir);
-            float error=length(q-start-t*dir);
-            float limit=0.035+length(q)*2.5/float(h);
-            if(t>0.02 && error<limit) {
-                hit.light=reflScreenLight(ssr.xy,cone);
-                hit.confidence=ssr.z*(1-smoothstep(0.3*limit,limit,error))*(1-smoothstep(0.6*extent,extent,t));
-                hit.distance=t;
-                hit.source=1;
-            }
-        }
-    }
-    hit.confidence*=1.0-smoothstep(60.0,95.0,origin.w);
+SpecularHit incoming(GpuCamera cam, uint2 pixel, float3 p, float3 n, float3 dir, float rough) {
+    float3 start = offsetSurface(p, n, dir);
+    float4 origin = mul(cam.view_proj, float4(start, 1));
+    if (origin.w < 0.12 || origin.w > 95) return (SpecularHit)0;
+    SpecularHit hit = evalSsrHit(cam, pixel, start, origin, dir, rough);
+    hit.confidence *= 1.0 - smoothstep(60.0, 95.0, origin.w);
     return hit;
 }
 
@@ -45,7 +25,7 @@ uint2 reflection<let reuse:bool>(GpuCamera cam,uint2 pixel,uint index) {
     bool glossy=reuse && s.width>0.20;
     GlossySample proposal=(GlossySample)0;
     if(glossy)proposal=resampleGlossy(cam,pixel,index,s.p,s.n,s.dir,s.width);
-    SpecularHit hit=incoming(cam,s.p,s.n,glossy?proposal.direction:s.dir,s.width,s.energy);
+    SpecularHit hit=incoming(cam,pixel,s.p,s.n,glossy?proposal.direction:s.dir,s.width);
     if(glossy) {
         // Record misses too. Selecting only successful paths would bias
         // the next proposal and suppress newly uncovered directions.

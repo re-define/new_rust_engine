@@ -324,11 +324,13 @@ struct TerrainMaps {
 float2 planarUV(float3 v,uint axis) {
     return axis==0?v.zy:(axis==1?v.xz:v.xy);
 }
+// Ben Golus Whiteout triplanar normal blend: identity when tangent normal is (0,0,1) on any slope.
 float3 planarNormal(float3 wn,float3 n,uint axis,float strength) {
     n.xy*=strength;
-    if(axis==0)return float3(n.z*sign(wn.x),n.y+wn.y,n.x+wn.z);
-    if(axis==1)return float3(n.x+wn.x,n.z*sign(wn.y),n.y+wn.z);
-    return float3(n.x+wn.x,n.y+wn.y,n.z*sign(wn.z));
+    float nz=abs(n.z);
+    if(axis==0)return float3(nz*wn.x,n.y+wn.y,n.x+wn.z);
+    if(axis==1)return float3(n.x+wn.x,nz*wn.y,n.y+wn.z);
+    return float3(n.x+wn.x,n.y+wn.y,nz*wn.z);
 }
 
 TerrainMaps sampleTerrainMaps<let PROBE_FAST:bool=false>(GpuVisFrameDesc vf,GpuCamera cam,GpuMaterial m,

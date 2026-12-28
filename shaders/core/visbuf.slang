@@ -138,8 +138,9 @@ float3 sampleSkyPrefilter(uint slot, float3 R, float roughness) {
     float frac_b = band_f - float(b0);
 
     float2 uv0 = float2((float(b0) + clamped.x) * 0.25, clamped.y);
-    float2 uv1 = float2((float(b1) + clamped.x) * 0.25, clamped.y);
     float3 c0 = gTextures[slot].SampleLevel(gSamplers[3], uv0, 0).rgb;
+    if (b0 == b1 || frac_b <= 1e-4) return c0;
+    float2 uv1 = float2((float(b1) + clamped.x) * 0.25, clamped.y);
     float3 c1 = gTextures[slot].SampleLevel(gSamplers[3], uv1, 0).rgb;
     return lerp(c0, c1, frac_b);
 }
@@ -210,6 +211,8 @@ uint compactBits1By1(uint x) {
     x &= 0x55555555u;
     x = (x ^ (x >> 1u)) & 0x33333333u;
     x = (x ^ (x >> 2u)) & 0x0F0F0F0Fu;
+    x = (x ^ (x >> 4u)) & 0x00FF00FFu;
+    x = (x ^ (x >> 8u)) & 0x0000FFFFu;
     return x;
 }
 

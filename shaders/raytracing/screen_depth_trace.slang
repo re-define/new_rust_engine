@@ -75,9 +75,10 @@ ScreenSegment traceVisibleDepth<let FILTER_DEPTH:bool,let CERTAINTY:uint>(
     if(t>=1.)return result; // never left the originating texel
     uint level=0,offset=0;
     float lastFree=0;
+    bool allClear=true;
     [loop]for(uint i=0;i<50;i++) {
         if(t>=1.) {
-            if(lengthLimit>=extent && all(end.xy>=0) && all(end.xy<size) && end.z>0 && end.z<1) {
+            if(allClear && lengthLimit>=extent && all(end.xy>=0) && all(end.xy<size) && end.z>0 && end.z<1) {
                 result.complete=true;
                 lastFree=1.;
             }
@@ -88,12 +89,14 @@ ScreenSegment traceVisibleDepth<let FILTER_DEPTH:bool,let CERTAINTY:uint>(
         uint2 pixel=uint2(q.xy);
         uint2 mip=depthLevelSize(size,level);
         float z;
+        float raw_z;
         if(level==0) {
-            z=visibleDepth(vis,size,pixel);
-            if(FILTER_DEPTH)z=min(z,filteredDepth(vis,size,q.xy));
+            raw_z=visibleDepth(vis,size,pixel);
+            z=FILTER_DEPTH?min(raw_z,filteredDepth(vis,size,q.xy)):raw_z;
         } else {
             uint2 cell=pixel>>level;
-            z=((float*)levels)[offset+cell.y*mip.x+cell.x];
+            raw_z=((float*)levels)[offset+cell.y*mip.x+cell.x];
+            z=raw_z;
         }
         bool descend=q.z<=z;
         if(!descend) {
@@ -108,7 +111,21 @@ ScreenSegment traceVisibleDepth<let FILTER_DEPTH:bool,let CERTAINTY:uint>(
             t=next;
         }
         if(!descend) {
-            lastFree=min(t,1.);
+            // Only certify clear intervals against unfiltered depth so `FILTER_DEPTH`
+            // softening cannot over-advance `lastFree` or falsely complete behind occluders.
+            float nextZ=start.z+min(t,1.)*delta.z;
+            bool clearRaw=(level>0) || ((q.z>raw_z) && (delta.z>=0 || nextZ>raw_z));
+            if(!clearRaw) {
+                allClear=false;
+            } else if(allClear) {
+                lastFree=min(t,1.);
+            }
+            if(t>=1.) {
+                if(allClear && lengthLimit>=extent && all(end.xy>=0) && all(end.xy<size) && end.z>0 && end.z<1) {
+                    result.complete=true;
+                }
+                break;
+            }
             if(level>0)offset+=mip.x*mip.y;
             if(all(mip==1u))break;
             level++;

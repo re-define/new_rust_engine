@@ -95,7 +95,7 @@ float adaptiveTent(float2 xy,Probe p,uint width) {
     return w.x*w.y;
 }
 uint chooseProbe(float4 weights,float random) {
-    float x=min(random,0.99)*dot(weights,1.);
+    float x=min(random,asfloat(0x3f7fffffu))*dot(weights,1.);
     return x<weights.x?0u:x<weights.x+weights.y?1u:x<weights.x+weights.y+weights.z?2u:3u;
 }
 

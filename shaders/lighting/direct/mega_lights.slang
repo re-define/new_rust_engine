@@ -26,7 +26,9 @@ bool lightInRange(GpuLight light,DirectReceiver s,float exposure) {
     if(kind==3u)power*=light.shape_params.x*light.shape_params.y;
     if(kind==4u)power*=3.14159265*light.shape_params.x*light.shape_params.x;
     float estimate=power*lightRangeWindow(d2,light.pos_and_range.w)/(3.14159265*d2);
-    return estimate*exposure*0.18>=MEGA_QUALITY.minSampleWeight;
+    float a2=max(s.rough*s.rough,0.01);
+    float responseBound=max(max(s.albedo.r,max(s.albedo.g,s.albedo.b)),0.25/a2);
+    return estimate*exposure*responseBound>=MEGA_QUALITY.minSampleWeight;
 }
 
 struct LightHistory {
@@ -41,7 +43,7 @@ SelectedLights propose(GpuCamera cam,DirectReceiver s,uint2 px,uint2 cell,uint n
     float2 previous=motion.z>0?previousPixel(cam,float2(px),motion):float2(px);
     VisibilityGuide guide;
     bool guided=readGuide(cam,pc.visibilityHash,previous,jitter,guide);
-    bool valid=guided && anyDirectHistory(cam,pc.previousColors,sampleStride(),previous,motion,dot(s.v,s.n),s.p);
+    bool valid=guided && anyDirectHistory(cam,pc.previousColors,sampleStride(),previous,motion,dot(s.v,s.n),s.p,s.n);
     float exposure=lightingExposure(cam,pc.exposure,(cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0);
     uint* grid=(uint*)pc.light_grid_bda;
     GpuLight* lights=(GpuLight*)cam.primaryLights;
@@ -145,7 +147,7 @@ bool sampleFootprint(GpuCamera cam,DirectReceiver s,uint2 px,out SelectedLights 
         // A weak fallback is useful on disocclusion. Prefer valid history otherwise.
         float4 m=gTextures[pc.motion].Load(int3(px,0));
         float2 prev=previousPixel(cam,float2(px),m);
-        if(anyDirectHistory(cam,pc.previousColors,2,prev,m,dot(s.n,s.v),s.p))return false;
+        if(anyDirectHistory(cam,pc.previousColors,2,prev,m,dot(s.n,s.v),s.p,s.n))return false;
     }
     float u=blueScalar(pc.noise,px,cam.screen_and_counts.w);
     uint idx=indices[selectBilinear(weights,u)];

@@ -10,10 +10,10 @@
 
 `render-material` 承接 `VisBuffer64`，负责将全屏异构图元解码为紧凑的 **16 B/px Slim GBuffer** 并维护运行时地形虚拟纹理（共编译 **14 个着色器目标**：12 Compute + 2 Raster）：
 
-1. **`RvtBakeStage` 增量运行时虚拟纹理烘焙（`rvt_bake.rs`）**：在主可见性光栅与曲面细分之前，对脏页执行俯视正交硬件光栅化写入共享 `136×136`（含 4 px 环绕边框）Scratch MRT，并由 `cs_rvt_finalize` 融合动态 `GpuRvtStamp`（3D 雪地脚印、磨损步道贴花、车辙沟槽、高度雕刻）写入三层持久 RVT 物理图集。
+1. **`RvtBakeStage` 增量运行时虚拟纹理烘焙（`rvt_bake.rs`）**：在主可见性光栅与曲面细分之前，对脏页执行俯视正交硬件光栅化（`normalMatrix` 正确变换非均匀缩放法线、不钳制 `0.001..0.999` 深度、`RVT_BAKE_PASS` 强制 `0.0` 静态湿度并复用公共 `octEncode` 消除编解码往返）写入共享 `136×136`（含 4 px 环绕边框）Scratch MRT，并由 `cs_rvt_finalize` 融合动态 `GpuRvtStamp`（3D 雪地脚印、磨损步道贴花、车辙沟槽、高度雕刻）写入三层持久 RVT 物理图集；采样端 `rvt.slang` 持直接 `GpuRvtVolumeTable*` 指针（去除均匀 `NonUniformResourceIndex`）并对 4-tap 高度/梯度模板执行边界钳制与 `.w >= 0.25` 覆盖率守卫。
 2. **8×8 Morton Z 序 7 分箱管线（`MaterialCount -> MaterialReserve -> MaterialScatter`）**：按局部空间相关性聚合相同着色模型的像素，消除延迟材质求值中的 Warp 分支发散，并以 2D 间接网格绕过 4K 分辨率下 Vulkan 65535 维调度上限。
-3. **解析重心微分 + 位移微三角形 2 次迭代重心逆解**：对常规三角形直接由屏幕边矩阵解析求导，对 Nanite 曲面细分位移表面从 `VisBuffer64` 深度反推真实位移前基底重心坐标 `(u, v, w)` 与 `ddx/ddy`，无需在 `VisBuffer64` 中耗费任何额外比特存储微三角形号。
-4. **16 寄存器 SSA 材质虚拟机与 7 路并发 GBuffer 写出**：7 个 `MaterialShadeBin_*` 通过 `ComputeStorageOverlap` 零屏障并行写入不相交像素集，输出 `GBuf_Albedo` (`RGBA16F`)、`GBuf_Normal` (`RGBA16F`)、`surface_buf` (`u32`)、`MotionVectors` (`RGBA16F`) 与 SVT 页请求反馈。
+3. **解析重心微分 + 位移微三角形 2 次迭代重心逆解**：对常规三角形直接由屏幕边矩阵解析求导（含精确符号 `grad_u/grad_v` 与计算的 `lod`）；对 Nanite 曲面细分位移表面（经 `!is_dag_tri` 门控与世界空间 `invert3x3` 浮雕梯度）从 `VisBuffer64` 深度反推真实位移前基底重心坐标 `(u, v, w)` 与 `ddx/ddy`，无需在 `VisBuffer64` 中耗费任何额外比特存储微三角形号；对蒙皮角色由 `skinVertexDual<BIN>` 与 `prev_off` 守卫同步重建前后帧位置，对 SGGX 体素砖块结合 `inst_scale` 与解析 `ddx/ddy` 及 `ASSEMBLY_PART_NONE` 守卫完成一致着色。
+4. **16 寄存器 SSA 材质虚拟机、Schüler 余切空间法线与 7 路并发 GBuffer 写出**：`material_eval` 采用带手性符号 `s` 的 Schüler 余切空间（正确适配 OpenGL/glTF 法线贴图）、`svt.slang` 采用 Ben Golus Whiteout `planarNormal` 混合，并在命中 `rvt_cached_terrain` 时跳过重复 `MAT_FLAG_BASE_SCALE` 与 SSA VM 求值；7 个 `MaterialShadeBin_*` 通过 `ComputeStorageOverlap` 零屏障并行写入不相交像素集，输出 `GBuf_Albedo` (`RGBA16F`)、`GBuf_Normal` (`RGBA16F`)、`surface_buf` (`u32`)、`MotionVectors` (`RGBA16F`) 与 SVT 页请求反馈。
 
 ---
 

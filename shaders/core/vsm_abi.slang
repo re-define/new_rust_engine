@@ -28,10 +28,15 @@ uint vsmPageId(GpuVsmFrame f, int2 abs_page, uint l) {
 }
 
 uint vsmFirstLevel(GpuVsmFrame f, float2 light_xy) {
-    float edge = float(f.limits.x) * 0.5 - 0.75;
+    float half_pages = float(f.limits.x) * 0.5;
+    float edge = half_pages - 0.75;
     [unroll]
     for (uint l = 0u; l + 1u < VSM_LEVELS; ++l) {
-        float2 d = abs(light_xy - f.view_center.xy) / max(vsmPageWidth(f, l), 1.0);
+        float pw = max(vsmPageWidth(f, l), 1.0);
+        // Measure distance from the actual integer-snapped clipmap center `(levels[l].xy + 4) * pw`
+        // so all 4 clipmap edges always keep a symmetric >= 0.75-page SMRT margin.
+        float2 clip_center = (float2(f.levels[l].xy) + half_pages) * pw;
+        float2 d = abs(light_xy - clip_center) / pw;
         if (max(d.x, d.y) < edge) return l;
     }
     return VSM_LEVELS - 1u;

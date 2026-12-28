@@ -104,6 +104,7 @@ impl ColorWriteMask {
     pub const G: Self = Self(1 << 1);
     pub const B: Self = Self(1 << 2);
     pub const A: Self = Self(1 << 3);
+    pub const RGB: Self = Self(0b0111);
     pub const ALL: Self = Self(0b1111);
 
     #[inline]
@@ -188,6 +189,36 @@ impl ColorBlendAttachment {
             dst_alpha: BlendFactor::One,
             alpha_op: BlendOp::Add,
             write_mask: ColorWriteMask::ALL,
+        }
+    }
+
+    /// Standard alpha blend preserving destination alpha (e.g., `HdrColor.a` sky/reactivity tag).
+    pub const fn alpha_blend_rgb() -> Self {
+        Self {
+            write_mask: ColorWriteMask::RGB,
+            ..Self::alpha_blend()
+        }
+    }
+
+    /// Premultiplied-alpha blend (`src + (1 - src_a) * dst`) preserving destination alpha.
+    pub const fn premultiplied_alpha_rgb() -> Self {
+        Self {
+            blend_enable: true,
+            src_color: BlendFactor::One,
+            dst_color: BlendFactor::OneMinusSrcAlpha,
+            color_op: BlendOp::Add,
+            src_alpha: BlendFactor::Zero,
+            dst_alpha: BlendFactor::One,
+            alpha_op: BlendOp::Add,
+            write_mask: ColorWriteMask::RGB,
+        }
+    }
+
+    /// Additive HDR blend preserving destination alpha (e.g., `HdrColor.a` sky/reactivity tag).
+    pub const fn additive_rgb() -> Self {
+        Self {
+            write_mask: ColorWriteMask::RGB,
+            ..Self::additive()
         }
     }
 }

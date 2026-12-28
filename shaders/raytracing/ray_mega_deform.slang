@@ -206,16 +206,51 @@ void cs_deform_select(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         ((uint64_t*)desc.deform_blas_table_bda)[job.pose_slot] = 0ull;
         if (total_c > 0u && total_v > 0u) {
             uint* counters = (uint*)desc.counters_bda;
-            uint cbase;
-            uint vbase;
-            InterlockedAdd(counters[0], total_c, cbase);
-            InterlockedAdd(counters[1], total_v, vbase);
-            if (cbase + total_c <= desc.max_inst_clusters
-                && vbase + total_v <= desc.max_deformed_verts)
-            {
-                uint blas_out;
-                InterlockedAdd(counters[2], 1u, blas_out);
-                if (blas_out < desc.max_poses) {
+            // Bounded CAS reservations prevent any overflow from leaving unwritten holes
+            // in `tasks[]`, `inst_infos[]`, or `blas_infos[]` read by indirect NV builds.
+            uint vbase = 0u;
+            bool ok = false;
+            uint cur_v = counters[1];
+            while (cur_v + total_v <= desc.max_deformed_verts) {
+                uint prev_v;
+                InterlockedCompareExchange(counters[1], cur_v, cur_v + total_v, prev_v);
+                if (prev_v == cur_v) {
+                    vbase = cur_v;
+                    ok = true;
+                    break;
+                }
+                cur_v = prev_v;
+            }
+            uint cbase = 0u;
+            if (ok) {
+                ok = false;
+                uint cur_c = counters[0];
+                while (cur_c + total_c <= desc.max_inst_clusters) {
+                    uint prev_c;
+                    InterlockedCompareExchange(counters[0], cur_c, cur_c + total_c, prev_c);
+                    if (prev_c == cur_c) {
+                        cbase = cur_c;
+                        ok = true;
+                        break;
+                    }
+                    cur_c = prev_c;
+                }
+            }
+            if (ok) {
+                uint blas_out = 0u;
+                bool blas_ok = false;
+                uint cur_b = counters[2];
+                while (cur_b < desc.max_poses) {
+                    uint prev_b;
+                    InterlockedCompareExchange(counters[2], cur_b, cur_b + 1u, prev_b);
+                    if (prev_b == cur_b) {
+                        blas_out = cur_b;
+                        blas_ok = true;
+                        break;
+                    }
+                    cur_b = prev_b;
+                }
+                if (blas_ok) {
                     InterlockedMax(counters[4], cbase + total_c);
                     s_valid = 1u;
                     s_cbase = cbase;
@@ -336,21 +371,29 @@ void cs_deform_skin(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     DeformedPoseJob job = ((DeformedPoseJob*)pc_dskin.jobs_bda)[task.pose_idx];
     float3 bind = gv.pos;
     float3 normal = unpackVertexNormal(gv.oct_normal);
-    float3 p = 0.0;
-    float3 n = 0.0;
+    float3 p = bind;
+    float3 n = normal;
     float3 delta = 0.0;
-    uint max_j = max(job.skin_count, 1u) - 1u;
-    float4x4* mats = (float4x4*)pc_dskin.skins_bda;
+    float wsum = weights.x + weights.y + weights.z + weights.w;
+    if (wsum > 1e-4) {
+        weights /= wsum;
+        p = 0.0;
+        n = 0.0;
+        uint max_j = max(job.skin_count, 1u) - 1u;
+        float4x4* mats = (float4x4*)pc_dskin.skins_bda;
 
-    [unroll] for (uint i = 0u; i < 4u; ++i) {
-        uint j = min(joints[i], max_j);
-        float4x4 bone = mats[job.skin_offset + j];
-        float3 cur = mul(bone, float4(bind, 1.0)).xyz;
-        p += weights[i] * cur;
-        n += weights[i] * mul((float3x3)bone, normal);
-        if (job.prev_skin_offset != job.skin_offset && weights[i] > 0.0) {
-            float4x4 prev_bone = mats[job.prev_skin_offset + j];
-            delta += weights[i] * (mul(prev_bone, float4(bind, 1.0)).xyz - cur);
+        [unroll] for (uint i = 0u; i < 4u; ++i) {
+            float w = weights[i];
+            if (w <= 0.0) continue;
+            uint j = min(joints[i], max_j);
+            float4x4 bone = mats[job.skin_offset + j];
+            float3 cur = mul(bone, float4(bind, 1.0)).xyz;
+            p += w * cur;
+            n += w * mul((float3x3)bone, normal);
+            if (job.prev_skin_offset != job.skin_offset) {
+                float4x4 prev_bone = mats[job.prev_skin_offset + j];
+                delta += w * (mul(prev_bone, float4(bind, 1.0)).xyz - cur);
+            }
         }
     }
 

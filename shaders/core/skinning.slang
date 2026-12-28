@@ -47,7 +47,11 @@ float4x4 brickGridToWorld(GpuCamera cam, GpuDrawInstance inst, uint64_t matrices
     uint material;
     float4x4 lodModel;
     resolveAssemblyEffective(cam, inst, matrices, part, mesh, material, model, lodModel);
-    model = brickModel(inst, matrices, inst.skin_offset, brickJointIdx(br), model);
+    // Rigid Nanite Assembly parts already carry their parent bone transform from `resolveAssemblyEffective`;
+    // only non-assembly skinned instances apply per-brick joint skinning here.
+    if (part == ASSEMBLY_PART_NONE) {
+        model = brickModel(inst, matrices, inst.skin_offset, brickJointIdx(br), model);
+    }
 
     float s = br.origin_size.w;
     float4x4 grid = float4x4(

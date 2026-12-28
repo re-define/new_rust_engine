@@ -28,6 +28,7 @@ static const uint VFX_ALPHA_DEPTH_BUCKETS = 256u;
 static const uint VFX_FLAG_GROUND_BOUNCE  = 1u << 16u;
 static const uint VFX_FLAG_LOCAL_SPACE    = 1u << 17u;
 static const uint VFX_FLAG_STATELESS      = 1u << 18u;
+static const uint VFX_FLAG_NEW_SPAWN      = 1u << 19u;
 
 // 64-byte cache-line-aligned persistent GPU particle (matches `engine_vfx::GpuVfxParticle`)
 // Immutable forces & curves live in persistent `emitter_table[meta.x & 1023]`.
@@ -107,11 +108,6 @@ struct VfxAlphaBuckets {
     uint counts[VFX_ALPHA_DEPTH_BUCKETS];
     uint offsets[VFX_ALPHA_DEPTH_BUCKETS];
 };
-
-uint packHalf2(float2 v) {
-    float2 c = clamp(v, float2(-65000.0), float2(65000.0));
-    return (f32tof16(c.x) & 0xFFFFu) | (f32tof16(c.y) << 16u);
-}
 
 float4 sampleEmitterColorCurve4(float4 stops[4], float3 tint, float u) {
     float t = saturate(u) * 3.0;

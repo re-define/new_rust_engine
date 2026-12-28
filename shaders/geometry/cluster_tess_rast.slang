@@ -32,17 +32,17 @@ struct ClusterTessPush {
 
 [[vk::push_constant]] ConstantBuffer<ClusterTessPush> pc;
 
-// Cluster vertex cache (64 verts max per NDAG meshlet).
+// Compact cluster vertex cache (64 verts max per NDAG meshlet): packed oct normals save 1 KiB LDS!
 groupshared float3 sLocalPos[DAG_MAX_VERTICES];
-groupshared float3 sLocalNrm[DAG_MAX_VERTICES];
+groupshared uint   sLocalNrm[DAG_MAX_VERTICES];
 groupshared float2 sUv[DAG_MAX_VERTICES];
 groupshared float3 sViewPos[DAG_MAX_VERTICES];
 
 // Immediate-Dice sliding vertex cache & task payload buffers.
+// `sPrevVert` is aliased for `FSplitPatch` encoding during the non-overlapping split phase (saves 512 B LDS).
 groupshared uint   sTaskVertData[32];  // packed (v0 | (v1<<8) | (v2<<16) | (tri<<24))
 groupshared uint2  sTaskPatch[32];     // (table_offset, pattern_verts_tris)
-groupshared uint4  sSplitEnc[32];      // initial encoded patch for FClusterSplitTask
-groupshared float4 sPrevVert[32];      // (subpx_x, subpx_y, rev_z, clip_w)
+groupshared float4 sPrevVert[32];      // Immediate Dice: (subpx_x, subpx_y, rev_z, clip_w) | Split: asfloat(uint4)
 groupshared float4 sCurrVert[32];
 
 void rasterizeMicroTri(
@@ -124,17 +124,19 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
         uint pvi = m_voff + i;
         VertexData v = page_verts[pvi];
         float3 lp = v.pos;
-        float3 ln = unpackVertexNormal(v.oct_normal);
+        uint packed_nrm = v.oct_normal;
         uint4 j;
         float4 w;
         if (loadSkinWeights(inst, pc.skin_mats_bda, skin_bda, pvi, j, w)) {
             float4x4 sm = blendedSkinMatrix(pc.skin_mats_bda, inst.skin_offset, j, w);
             lp = mul(sm, float4(v.pos, 1.0)).xyz;
-            ln = normalize(mul((float3x3)sm, ln));
+            float3 ln = normalize(mul((float3x3)sm, unpackVertexNormal(packed_nrm)));
+            int2 oct = int2(round(octEncode(ln) * 32767.0));
+            packed_nrm = (uint(oct.x) & 65535u) | (uint(oct.y) << 16u);
         }
         float3 pv = mul(mv, float4(lp, 1.0)).xyz;
         sLocalPos[i] = lp;
-        sLocalNrm[i] = ln;
+        sLocalNrm[i] = packed_nrm;
         sUv[i] = v.uv;
         // Convert RH view Z to positive forward depth matching UE6 `GetTessFactors`.
         sViewPos[i] = float3(pv.x, pv.y, -pv.z);
@@ -227,7 +229,9 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
                         cam, pc.vt_table_bda, mat, model, mvp,
                         inst_scale, low_tess_dist, inv_dice_rate,
                         sLocalPos[v_i0], sLocalPos[v_i1], sLocalPos[v_i2],
-                        sLocalNrm[v_i0], sLocalNrm[v_i1], sLocalNrm[v_i2],
+                        unpackVertexNormal(sLocalNrm[v_i0]),
+                        unpackVertexNormal(sLocalNrm[v_i1]),
+                        unpackVertexNormal(sLocalNrm[v_i2]),
                         sUv[v_i0], sUv[v_i1], sUv[v_i2],
                         bary
                     );
@@ -284,7 +288,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
             tp.init(cam, split_tf, enc_bary, false);
             enc.yzw = enc_bary;
             split_num_tris = tp.getNumTris();
-            sSplitEnc[lane] = enc;
+            sPrevVert[lane] = asfloat(enc);
             sTaskPatch[lane] = uint2(tp.table_offset, tp.pattern_verts_tris);
         }
 
@@ -299,7 +303,7 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
                     src_lane, local_item, boundary_count
                 );
                 if (active) {
-                    uint4 parent_enc = sSplitEnc[src_lane];
+                    uint4 parent_enc = asuint(sPrevVert[src_lane]);
                     SplitPatch sp;
                     sp.decode(parent_enc);
 
@@ -319,13 +323,21 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) {
                         && child_enc.z != child_enc.w
                         && child_enc.w != child_enc.y)
                     {
-                        uint write_off = 0u;
-                        InterlockedAdd(args[state_word], 1u, write_off);
+                        uint child_cnt = WaveActiveCountBits(true);
+                        uint child_pref = WavePrefixCountBits(true);
+                        uint child_base = 0u;
+                        if (WaveIsFirstLane()) {
+                            InterlockedAdd(args[state_word], child_cnt, child_base);
+                            uint accepted = min(child_cnt, pc.max_split_patches - min(child_base, pc.max_split_patches));
+                            if (accepted < child_cnt) {
+                                uint ovf = child_cnt - accepted;
+                                InterlockedAdd(args[CARGS_TESS_QUEUE_STATE + 3u], ovf);
+                                InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], ovf);
+                            }
+                        }
+                        uint write_off = WaveReadLaneFirst(child_base) + child_pref;
                         if (write_off < pc.max_split_patches) {
                             split_queue[write_off] = child_enc;
-                        } else {
-                            InterlockedAdd(args[CARGS_TESS_QUEUE_STATE + 3u], 1u);
-                            InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], 1u);
                         }
                     }
                 }

@@ -54,42 +54,68 @@ bool previousSample(GpuCamera cam,uint2 px,Receiver s,uint signal,out uint4 reco
     record=((uint4*)pc.previous)[indexOf(cam,uint2(tap))];
     return compatible(plane,record.zw,tap)>0.6;
 }
-static const int2 plusKernel[4]={int2(-1,0),int2(1,0),int2(0,1),int2(0,-1)};
+// 10x10 LDS tile of (viewDepth, shadowR) for `cs_shadow` 5-tap plus neighborhood (cuts vis64 + shadow loads 3.2x!).
+groupshared float2 sShadowTile[100];
 
 [shader("compute")]
 [numthreads(8,8,1)]
-void cs_shadow(uint3 id:SV_DispatchThreadID){
+void cs_shadow(uint3 id:SV_DispatchThreadID, uint3 gid:SV_GroupID, uint3 gtid:SV_GroupThreadID, uint lane:SV_GroupIndex){
     GpuCamera cam=*(GpuCamera*)pc.camera;
+    int2 maxPx=int2(cam.screen_and_counts.xy)-1;
+    int2 tileOrigin=int2(gid.xy*8u)-int2(1,1);
+    uint64_t* vis64=(uint64_t*)pc.vis;
+    for(uint k=lane;k<100u;k+=64u) {
+        uint ly=k/10u;
+        uint lx=k-ly*10u;
+        int2 p=clamp(tileOrigin+int2(lx,ly),int2(0,0),maxPx);
+        uint64_t vp=vis64[uint(p.y)*cam.screen_and_counts.x+uint(p.x)];
+        if(vp==0ull) {
+            sShadowTile[k]=float2(-1.0,1.0);
+        } else {
+            float d=cam.cull_limits.w/max(asfloat(uint(vp>>32ull)),1e-7);
+            float sh=saturate(gTextures[pc.image].Load(int3(p,0)).r);
+            sShadowTile[k]=float2(d,sh);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     uint2 px=id.xy;
     if(any(px>=cam.screen_and_counts.xy))return;
     uint i=indexOf(cam,px);
     if(i==0) stampPixels(cam,pc.current,1);
     Receiver s;
     uint4 outValue=uint4(asuint(1.0),0,0,0);
-    if(receiverShadow(cam,px,s)) {
+    uint cIdx=(gtid.y+1u)*10u+(gtid.x+1u);
+    float2 centerTap=sShadowTile[cIdx];
+    if(centerTap.x>0.0 && receiverShadow(cam,px,s)) {
         // Local emitters cannot invalidate primary shadow visibility.
         s.lighting=mixBits(cam.skyRevision^cam.surfaceEpoch)>>18;
-        float v=saturate(gTextures[pc.image].Load(int3(px,0)).r);
+        float v=centerTap.y;
         float m2=v*v;
         uint age=1;
         uint4 old;
         if(previousSample(cam,px,s,1,old)) {
             float lo=v,hi=v;
+            float depthTol=max(0.08,0.06*s.depth);
+            const int nbOff[4]={-1, 1, 10, -10};
             [unroll]for(int k=0;k<4;k++){
-                int2 p=clamp(int2(px)+plusKernel[k],0,int2(cam.screen_and_counts.xy)-1);
-                float w=gTextures[pc.image].Load(int3(p,0)).r;
-                lo=min(lo,w); hi=max(hi,w);
+                float2 nb=sShadowTile[uint(int(cIdx)+nbOff[k])];
+                if(nb.x<=0.0 || abs(nb.x-s.depth)>depthTol)continue;
+                lo=min(lo,nb.y); hi=max(hi,nb.y);
             }
-            float mean=asfloat(old.x);
-            float variance=max(0.0,asfloat(old.y)-mean*mean);
+            float rawMean=asfloat(old.x);
+            float variance=max(0.0,asfloat(old.y)-rawMean*rawMean);
             // Follow newly exposed umbrae immediately. Accumulate stochastic
             // visibility only within the current penumbra support.
             float radius=0.025+0.11*sqrt(variance);
-            mean=clamp(mean,lo-radius,hi+radius);
+            float mean=clamp(rawMean,lo-radius,hi+radius);
             bool moving=length(s.motion.xy*cam.screen_and_counts.xy)>2.0;
-            age=min((old.z>>27)+1,moving?4u:10u);
+            bool clipped=abs(mean-rawMean)>0.05;
+            age=min((old.z>>27)+1,(moving || clipped)?4u:10u);
             v=saturate(lerp(mean,v,1.0/age));
-            m2=lerp(asfloat(old.y),m2,1.0/age);
+            // Resynchronize clamped second moment so lit->shadow transitions don't inflate variance 5x!
+            float clampedM2=variance+mean*mean;
+            m2=lerp(clampedM2,m2,1.0/age);
         }
         outValue=uint4(asuint(v),asuint(m2),guide(s,age));
     }

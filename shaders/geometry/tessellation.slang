@@ -150,13 +150,6 @@ struct TessellatedPatch {
 // =============================================================================
 // 4. Screen-Space Tessellation Factors & Fade Distance (`NaniteTessellation.ush:50-112`)
 // =============================================================================
-float tessFocalPixels(GpuCamera cam) {
-    return 0.5 * max(
-        float(cam.screen_and_counts.y) * abs(cam.proj[1][1]),
-        float(cam.screen_and_counts.x) * abs(cam.proj[0][0])
-    );
-}
-
 bool materialWantsTessellation(GpuMaterial mat) {
     return (mat.extra_slots.w & (MAT_FLAG_TESSELLATE_DISPLACE | MAT_FLAG_TESSELLATE_PN)) != 0u;
 }
@@ -165,7 +158,7 @@ float calcDisplacementLowTessDistance(GpuCamera cam, GpuMaterial mat, float inst
     float fade_px = mat.tess_params.z;
     if (fade_px <= 0.0) return 0.0;
     float max_disp = max(mat.displacement.x + mat.displacement.y * inst_scale, 0.02);
-    return (max_disp * tessFocalPixels(cam)) / fade_px;
+    return (max_disp * cameraFocalPixels(cam)) / fade_px;
 }
 
 /// View-space coordinates here use positive forward depth `view_pos.z = -mul(cam.view, wp).z`.
@@ -177,7 +170,7 @@ float3 getTessFactors(
 ) {
     bool is_ortho = cam.proj[3][3] >= 1.0;
     float near_z = max(cam.cull_limits.w, 0.05);
-    float lod_scale = tessFocalPixels(cam);
+    float lod_scale = cameraFocalPixels(cam);
 
     float3 tf;
     [unroll]
@@ -390,7 +383,7 @@ float4 evaluateTessDomain(
         float h = 0.5;
         if (disp_slot != 0xFFFFFFFFu && vt_table_bda != 0) {
             // UE6 uniform mip selection from camera depth & UV density -> zero cracks across edges!
-            float focal = tessFocalPixels(cam);
+            float focal = cameraFocalPixels(cam);
             float tri_world_len = max(view_z / max(focal * inv_dice_rate, 1.0), 1e-4);
             GpuVtDescriptor d = ((GpuVtDescriptor*)vt_table_bda)[disp_slot];
             float tex_dim = float(max(d.width, 64u));
@@ -417,6 +410,7 @@ float3 perturbDisplacedHeightNormal(
     GpuMaterial mat,
     float3 local_pos,
     float3 world_nrm,
+    float3x3 inst_model_3x3,
     float3 ddx_wp,
     float3 ddy_wp,
     float2 uv,
@@ -436,11 +430,11 @@ float3 perturbDisplacedHeightNormal(
     if (disp_slot != 0xFFFFFFFFu && vf.vt_table_bda != 0) {
         GpuVtDescriptor d = ((GpuVtDescriptor*)vf.vt_table_bda)[disp_slot];
         float2 suv = uv * uv_scale;
+        float lod = max(vtLod(d, ddx_uv * uv_scale, ddy_uv * uv_scale), 0.0);
         // Emit SVT residency feedback so tiled displacement heightmaps stream to crisp Mip 0!
         if ((d.flags & VT_FLAG_TILED_SVT) != 0u && vf.svt_feedback_bda != 0) {
             uint desc_vt_id = (d.flags >> 16u) & 0xFFFu;
             uint max_mip = max(d.mip_levels, 1u) - 1u;
-            float lod = max(vtLod(d, ddx_uv * uv_scale, ddy_uv * uv_scale), 0.0);
             uint req_mip = min(uint(floor(lod)), max_mip);
             uint gx = vtTilesDim(d.width, req_mip);
             uint gy = vtTilesDim(d.height, req_mip);
@@ -455,27 +449,31 @@ float3 perturbDisplacedHeightNormal(
                 px, cam.screen_and_counts.w, 15u
             );
         }
-        float step_uv = 1.5 / float(max(d.width, 64u));
-        float hL = sampleDisplacementTextureUniform(cam, vf.vt_table_bda, disp_slot, suv - float2(step_uv, 0.0), 0.0);
-        float hR = sampleDisplacementTextureUniform(cam, vf.vt_table_bda, disp_slot, suv + float2(step_uv, 0.0), 0.0);
-        float hD = sampleDisplacementTextureUniform(cam, vf.vt_table_bda, disp_slot, suv - float2(0.0, step_uv), 0.0);
-        float hU = sampleDisplacementTextureUniform(cam, vf.vt_table_bda, disp_slot, suv + float2(0.0, step_uv), 0.0);
+        float mip_scale = exp2(min(lod, 4.0));
+        float step_uv = (1.5 * mip_scale) / float(max(d.width, 64u));
+        float hL = sampleDisplacementTextureUniform(cam, vf.vt_table_bda, disp_slot, suv - float2(step_uv, 0.0), lod);
+        float hR = sampleDisplacementTextureUniform(cam, vf.vt_table_bda, disp_slot, suv + float2(step_uv, 0.0), lod);
+        float hD = sampleDisplacementTextureUniform(cam, vf.vt_table_bda, disp_slot, suv - float2(0.0, step_uv), lod);
+        float hU = sampleDisplacementTextureUniform(cam, vf.vt_table_bda, disp_slot, suv + float2(0.0, step_uv), lod);
 
-        float3 dp2perp = cross(ddy_wp, world_nrm);
-        float3 dp1perp = cross(world_nrm, ddx_wp);
-        float3 T = dp2perp * ddx_uv.x + dp1perp * ddy_uv.x;
-        float3 B = dp2perp * ddx_uv.y + dp1perp * ddy_uv.y;
-        float max_len = max(dot(T, T), dot(B, B));
-        if (max_len > 1e-10) {
-            float invmax = rsqrt(max_len);
-            float du_world = max(length(T) * step_uv * 2.0 / max(uv_scale, 1e-3), 0.005);
-            float dhdu = (hR - hL) * mag / du_world;
-            float dhdv = (hU - hD) * mag / du_world;
-            return normalize(world_nrm - T * (dhdu * invmax) - B * (dhdv * invmax));
+        // Exact signed surface gradient: `grad_S(u) = T / det_area`, `grad_S(v) = B / det_area`
+        // (distance-invariant units `[UV / m]` with exact sign under Vulkan Y-down `det_area < 0`).
+        float det_area = dot(world_nrm, cross(ddx_wp, ddy_wp));
+        if (abs(det_area) > 1e-10) {
+            float3 dp2perp = cross(ddy_wp, world_nrm);
+            float3 dp1perp = cross(world_nrm, ddx_wp);
+            float3 grad_u = (dp2perp * ddx_uv.x + dp1perp * ddy_uv.x) / det_area;
+            float3 grad_v = (dp2perp * ddx_uv.y + dp1perp * ddy_uv.y) / det_area;
+            float scale_h = (mag * uv_scale) / max(2.0 * step_uv, 1e-6);
+            float3 grad_h = ((hR - hL) * grad_u + (hU - hD) * grad_v) * scale_h;
+            float g2 = dot(grad_h, grad_h);
+            if (g2 > 16.0) grad_h *= 4.0 * rsqrt(g2);
+            return normalize(world_nrm - grad_h);
         }
         return world_nrm;
     } else {
-        // 3D central-difference gradient of `proceduralMicroRelief3D` projected onto surface tangent plane!
+        // 3D central-difference gradient of `proceduralMicroRelief3D` transformed from object-local
+        // space into world space via `invert3x3(inst_model_3x3)^T` (canceling uniform `inst_scale`).
         float freq = max(uv_scale, 0.5);
         float eps = 0.025 / freq;
         float gx = proceduralMicroRelief3D(local_pos + float3(eps, 0, 0), freq)
@@ -484,8 +482,9 @@ float3 perturbDisplacedHeightNormal(
                  - proceduralMicroRelief3D(local_pos - float3(0, eps, 0), freq);
         float gz = proceduralMicroRelief3D(local_pos + float3(0, 0, eps), freq)
                  - proceduralMicroRelief3D(local_pos - float3(0, 0, eps), freq);
-        float3 grad = float3(gx, gy, gz) * (mag / (2.0 * eps));
-        float3 surf_grad = grad - world_nrm * dot(grad, world_nrm);
+        float3 grad_local = float3(gx, gy, gz) * (mag / (2.0 * eps));
+        float3 grad_world = mul(grad_local, invert3x3(inst_model_3x3));
+        float3 surf_grad = grad_world - world_nrm * dot(grad_world, world_nrm);
         return normalize(world_nrm - surf_grad * 0.65);
     }
 }

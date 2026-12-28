@@ -63,11 +63,13 @@ bool fetchRayTriangle(
     // Mode 1: Zero-copy `.ndag` Per-Page CLAS hit (`row.batch == 0`).
     if (row.batch == 0ull) {
         if (cluster == PHYS_PAGE_INVALID) return false;
-        uint64_t page_bda;
-        GpuGeomPageHeader hdr;
-        GpuMeshlet m;
-        fetchPagedCluster(cam, cluster, page_bda, hdr, m);
-        if (page_bda == 0ull || primitive >= meshletTriangleCount(m)) return false;
+        uint64_t page_bda = geomPageBda(cam, cluster);
+        if (page_bda == 0ull) return false;
+        GpuGeomPageHeader hdr = *(GpuGeomPageHeader*)page_bda;
+        uint local_c = geomPageLocalCluster(cluster);
+        if (local_c >= hdr.cluster_count) return false;
+        GpuMeshlet m = ((GpuMeshlet*)(page_bda + uint64_t(hdr.meshlets_off)))[local_c];
+        if (primitive >= meshletTriangleCount(m)) return false;
         markGeomPageUsed(cam, cluster);
         uint packed_tri = ((uint*)(page_bda + uint64_t(hdr.triangles_off)))[meshletTriangleOffset(m) + primitive];
         uint vc = meshletVertexCount(m);

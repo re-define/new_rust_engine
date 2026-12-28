@@ -102,7 +102,9 @@ void cs_resolve(uint3 id:SV_DispatchThreadID) {
         RadianceRecord sample;
         if(readCache(cam,pc.cache,describe(cam,s),sample) && sample.samples>=2u &&
             cam.screen_and_counts.w-sample.frame<=5u) {
-            value=unpackRadiance(sample.incoming);
+            // WorldCache `incoming` includes primary sky; subtract primary sky SH
+            // so uncovered silhouettes don't double-count ambient sky lighting.
+            value=max(0.0,unpackRadiance(sample.incoming)-evalSkyLightSH(cam.skySh,s.n));
             covered=true;
             incrementCounter(viewFeedback(cam),FB_GI_SURFACE_RESCUE);
         }

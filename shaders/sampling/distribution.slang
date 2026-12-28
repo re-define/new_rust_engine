@@ -68,10 +68,11 @@ DiffuseSH addDiffuse(DiffuseSH a,DiffuseSH b) {
     return a;
 }
 float diffuseDensity(DiffuseSH sh,float3 d) {
+    if(sh.first.w<=1.e-5)return 0.0;
     // Projection of max(0, dot(n,d)) on P0, P1, P2, relative to uniform.
     float quadratic=dot(sh.diagonal,d*d)+2*dot(sh.mixed,d*d.yzx);
     float flux=0.5*dot(sh.first.xyz,d)+0.46875*quadratic;
-    return max(0.0,4*(0.09375+flux/max(sh.first.w,1.e-5)));
+    return max(0.0,4*(0.09375+flux/sh.first.w));
 }
 float lightingDensity(float3 radiance) {
     // Compress exceptional peaks for allocation only. Never replace a

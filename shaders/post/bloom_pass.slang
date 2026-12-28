@@ -4,15 +4,21 @@
 // 2. `cs_downsample`:     13-tap Jimenez tent filter (Mip N -> Mip N+1)
 // 3. `cs_upsample`:       9-tap Dual-Kawase tent upsample + energy-preserving additive blend (Mip N+1 -> Mip N)
 import core.common;
+#include "core/lighting_exposure.slang"
 
 struct BloomPush {
+    uint64_t camera_bda;
+    uint64_t exposure_bda;
     uint src_slot;
     uint dst_slot;
     uint dst_w;
     uint dst_h;
+    float inv_src_w;
+    float inv_src_h;
     float threshold;
     float knee;
     float blend_weight;
+    float firefly_cap;
 };
 
 [[vk::push_constant]] ConstantBuffer<BloomPush> pc;
@@ -21,43 +27,81 @@ float luma(float3 c) {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
-float3 softThreshold(float3 c, float thresh, float knee) {
+float3 softThreshold(float3 c, float thresh, float knee, float cap) {
     c = all(isfinite(c)) ? max(c, float3(0.0)) : float3(0.0);
     float br = max(c.r, max(c.g, c.b));
     float soft = clamp(br - thresh + knee, 0.0, 2.0 * knee);
     soft = (soft * soft) / max(4.0 * knee, 1e-4);
     float contrib = max(soft, br - thresh) / max(br, 1e-4);
-    return min(c * max(contrib, 0.0), float3(16.0)); // Clamp extreme fireflies
+    float3 out_c = c * max(contrib, 0.0);
+    // Hue-preserving luminance cap (avoids desaturating colored neon/fireflies toward gray).
+    float peak = max(out_c.r, max(out_c.g, out_c.b));
+    if (peak > cap) {
+        out_c *= cap / peak;
+    }
+    return out_c;
 }
 
 float karisWeight(float3 c) {
     return 1.0 / (1.0 + luma(c));
 }
 
+// Shared LDS grids for 13-tap Jimenez downsample: 10x10 outer grid + 9x9 inner half-step grid
+// (181 fetches/WG instead of 64*13 = 832 fetches/WG — 4.6x texture bandwidth & prefilter ALU reduction!).
+groupshared float3 sBloomOuter[100];
+groupshared float3 sBloomInner[81];
+
 // =============================================================================
 // 1. Mip 0: 13-Tap Karis-Average Prefilter + Downsample (Full HDR -> 1/2 Res)
 // =============================================================================
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void cs_prefilter_down(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= pc.dst_w || tid.y >= pc.dst_h) return;
+void cs_prefilter_down(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
     float2 inv_dst = 1.0 / float2(pc.dst_w, pc.dst_h);
-    float2 uv = (float2(tid.xy) + 0.5) * inv_dst;
-    float2 tx = inv_dst * 0.5; // 1 source pixel
+    float inv_exp = 1.0;
+    if (pc.camera_bda != 0) {
+        GpuCamera cam = *(GpuCamera*)pc.camera_bda;
+        inv_exp = 1.0 / max(lightingExposure(cam, pc.exposure_bda, false), 1e-4);
+    }
+    float thresh = pc.threshold * inv_exp;
+    float knee = pc.knee * inv_exp;
+    float cap = pc.firefly_cap * inv_exp;
 
-    float3 a = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2(-2, -2) * tx, 0).rgb, pc.threshold, pc.knee);
-    float3 b = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 0, -2) * tx, 0).rgb, pc.threshold, pc.knee);
-    float3 c = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 2, -2) * tx, 0).rgb, pc.threshold, pc.knee);
-    float3 d = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2(-1, -1) * tx, 0).rgb, pc.threshold, pc.knee);
-    float3 e = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 1, -1) * tx, 0).rgb, pc.threshold, pc.knee);
-    float3 f = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2(-2,  0) * tx, 0).rgb, pc.threshold, pc.knee);
-    float3 g = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv,                         0).rgb, pc.threshold, pc.knee);
-    float3 h = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 2,  0) * tx, 0).rgb, pc.threshold, pc.knee);
-    float3 i = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2(-1,  1) * tx, 0).rgb, pc.threshold, pc.knee);
-    float3 j = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 1,  1) * tx, 0).rgb, pc.threshold, pc.knee);
-    float3 k = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2(-2,  2) * tx, 0).rgb, pc.threshold, pc.knee);
-    float3 l = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 0,  2) * tx, 0).rgb, pc.threshold, pc.knee);
-    float3 m = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 2,  2) * tx, 0).rgb, pc.threshold, pc.knee);
+    float2 base_px = float2(gid.xy * 8u);
+    for (uint i = lane; i < 100u; i += 64u) {
+        uint ly = i / 10u;
+        uint lx = i - ly * 10u;
+        float2 uv = (base_px + float2(float(lx) - 0.5, float(ly) - 0.5)) * inv_dst;
+        sBloomOuter[i] = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv, 0).rgb, thresh, knee, cap);
+    }
+    for (uint i = lane; i < 81u; i += 64u) {
+        uint ly = i / 9u;
+        uint lx = i - ly * 9u;
+        float2 uv = (base_px + float2(float(lx), float(ly))) * inv_dst;
+        sBloomInner[i] = softThreshold(gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv, 0).rgb, thresh, knee, cap);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (tid.x >= pc.dst_w || tid.y >= pc.dst_h) return;
+
+    uint oRow0 = gtid.y * 10u + gtid.x;
+    uint oRow1 = oRow0 + 10u;
+    uint oRow2 = oRow0 + 20u;
+    float3 a = sBloomOuter[oRow0 + 0u];
+    float3 b = sBloomOuter[oRow0 + 1u];
+    float3 c = sBloomOuter[oRow0 + 2u];
+    float3 f = sBloomOuter[oRow1 + 0u];
+    float3 g = sBloomOuter[oRow1 + 1u];
+    float3 h = sBloomOuter[oRow1 + 2u];
+    float3 k = sBloomOuter[oRow2 + 0u];
+    float3 l = sBloomOuter[oRow2 + 1u];
+    float3 m = sBloomOuter[oRow2 + 2u];
+
+    uint iRow0 = gtid.y * 9u + gtid.x;
+    float3 d = sBloomInner[iRow0 + 0u];
+    float3 e = sBloomInner[iRow0 + 1u];
+    float3 i = sBloomInner[iRow0 + 9u];
+    float3 j = sBloomInner[iRow0 + 10u];
 
     // 5 sub-quads with Karis inverse-luminance weighting (suppresses single-pixel aliasing flicker!)
     float3 g0 = (d + e + i + j) * 0.25;
@@ -81,25 +125,43 @@ void cs_prefilter_down(uint3 tid : SV_DispatchThreadID) {
 // =============================================================================
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void cs_downsample(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= pc.dst_w || tid.y >= pc.dst_h) return;
+void cs_downsample(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
     float2 inv_dst = 1.0 / float2(pc.dst_w, pc.dst_h);
-    float2 uv = (float2(tid.xy) + 0.5) * inv_dst;
-    float2 tx = inv_dst * 0.5;
+    float2 base_px = float2(gid.xy * 8u);
+    for (uint i = lane; i < 100u; i += 64u) {
+        uint ly = i / 10u;
+        uint lx = i - ly * 10u;
+        float2 uv = (base_px + float2(float(lx) - 0.5, float(ly) - 0.5)) * inv_dst;
+        sBloomOuter[i] = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv, 0).rgb;
+    }
+    for (uint i = lane; i < 81u; i += 64u) {
+        uint ly = i / 9u;
+        uint lx = i - ly * 9u;
+        float2 uv = (base_px + float2(float(lx), float(ly))) * inv_dst;
+        sBloomInner[i] = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv, 0).rgb;
+    }
+    GroupMemoryBarrierWithGroupSync();
 
-    float3 a = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2(-2, -2) * tx, 0).rgb;
-    float3 b = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 0, -2) * tx, 0).rgb;
-    float3 c = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 2, -2) * tx, 0).rgb;
-    float3 d = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2(-1, -1) * tx, 0).rgb;
-    float3 e = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 1, -1) * tx, 0).rgb;
-    float3 f = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2(-2,  0) * tx, 0).rgb;
-    float3 g = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv,                         0).rgb;
-    float3 h = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 2,  0) * tx, 0).rgb;
-    float3 i = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2(-1,  1) * tx, 0).rgb;
-    float3 j = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 1,  1) * tx, 0).rgb;
-    float3 k = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2(-2,  2) * tx, 0).rgb;
-    float3 l = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 0,  2) * tx, 0).rgb;
-    float3 m = gTextures[pc.src_slot].SampleLevel(gSamplers[3], uv + float2( 2,  2) * tx, 0).rgb;
+    if (tid.x >= pc.dst_w || tid.y >= pc.dst_h) return;
+
+    uint oRow0 = gtid.y * 10u + gtid.x;
+    uint oRow1 = oRow0 + 10u;
+    uint oRow2 = oRow0 + 20u;
+    float3 a = sBloomOuter[oRow0 + 0u];
+    float3 b = sBloomOuter[oRow0 + 1u];
+    float3 c = sBloomOuter[oRow0 + 2u];
+    float3 f = sBloomOuter[oRow1 + 0u];
+    float3 g = sBloomOuter[oRow1 + 1u];
+    float3 h = sBloomOuter[oRow1 + 2u];
+    float3 k = sBloomOuter[oRow2 + 0u];
+    float3 l = sBloomOuter[oRow2 + 1u];
+    float3 m = sBloomOuter[oRow2 + 2u];
+
+    uint iRow0 = gtid.y * 9u + gtid.x;
+    float3 d = sBloomInner[iRow0 + 0u];
+    float3 e = sBloomInner[iRow0 + 1u];
+    float3 i = sBloomInner[iRow0 + 9u];
+    float3 j = sBloomInner[iRow0 + 10u];
 
     float3 res = g * 0.125
                + (a + c + k + m) * 0.03125

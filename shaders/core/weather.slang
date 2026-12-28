@@ -64,7 +64,8 @@ float3 keyIlluminance(GpuCamera cam,float3 p) {
 // Helper: sample SkyView LUT for any world direction
 float2 skyCoords(float3 dir) {
     float3 d = normalize(dir);
-    float az = atan2(d.z, d.x);
+    // Guard `atan2(0, 0)` at exact zenith/nadir (undefined in SPIR-V GLSL.std.450).
+    float az = (abs(d.x) + abs(d.z) > 1e-6) ? atan2(d.z, d.x) : 0.0;
     if (az < 0.0) az += 6.283185307;
     float u = az / 6.283185307;
     float elev = asin(clamp(d.y, -1.0, 1.0));

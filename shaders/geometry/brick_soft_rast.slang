@@ -409,6 +409,8 @@ void cs_main(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                     queue_count -= 32u;
                 }
             }
+            // Prevent WAR hazard on `sWorkEnd[]` before the next `px_base` iteration resets it.
+            GroupMemoryBarrierWithGroupSync();
         }
 
         if (queue_count > 0u) {

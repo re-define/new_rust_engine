@@ -96,10 +96,9 @@ SpriteVertOut vs_sprite(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     if (align == VFX_ALIGN_VELOCITY) {
         float speed = length(worldVel);
         float3 vDir = speed > 0.05 ? (worldVel / speed) : camUp;
-        float3 toCam = normalize(-worldCenter + float3(0, 1e-4, 0));
+        float3 toCam = dot(worldCenter, worldCenter) > 1e-8 ? normalize(-worldCenter) : float3(0, 0, 1);
         float3 side = cross(vDir, toCam);
-        if (length(side) < 1e-4) side = camRight;
-        rightAxis = normalize(side);
+        rightAxis = dot(side, side) > 1e-8 ? normalize(side) : camRight;
         upAxis = vDir;
         halfH = size * 0.5 + speed * em.bounce_render.z;
     } else if (align == VFX_ALIGN_GROUND) {
@@ -108,7 +107,8 @@ SpriteVertOut vs_sprite(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
         rightAxis = float3(c, 0.0, s);
         upAxis    = float3(-s, 0.0, c);
     } else if (align == VFX_ALIGN_AXIS_Y) {
-        float3 toCam = normalize(float3(-worldCenter.x, 0.0, -worldCenter.z) + float3(1e-4, 0, 0));
+        float2 xz = float2(-worldCenter.x, -worldCenter.z);
+        float3 toCam = dot(xz, xz) > 1e-8 ? float3(normalize(xz), 0.0).xzy : float3(0.0, 0.0, 1.0);
         rightAxis = normalize(cross(float3(0, 1, 0), toCam));
         upAxis    = float3(0, 1, 0);
         halfH     = size * 0.5 * max(1.0, em.bounce_render.z);
@@ -137,20 +137,26 @@ SpriteVertOut vs_sprite(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
 
 [shader("fragment")]
 float4 fs_sprite(SpriteVertOut inp) : SV_Target0 {
+    uint shape = inp.meta.x;
+    float2 p = inp.uv * 2.0 - 1.0;
+    float r = length(p);
+    // Reject transparent sprite corners BEFORE fetching global `vis64` depth!
+    if (shape == VFX_SHAPE_SPARK_NEEDLE) {
+        if (length(float2(p.x * 3.4, p.y)) >= 1.0) discard;
+    } else if (shape != VFX_SHAPE_SLASH_CRESCENT && r >= 1.0) {
+        discard;
+    }
+
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     float depthFade = computeSoftDepthFade(cam, inp.pos, inp.misc.y);
     if (depthFade <= 1e-4) discard;
 
-    uint shape = inp.meta.x;
     uint blend = inp.meta.y;
     float seedF = float(inp.meta.z & 1023u) * 0.037;
     float emissiveBoost = asfloat(inp.meta.w);
     float normAge = inp.misc.x;
     float innerRatio = inp.misc.z;
     float uvScroll = inp.misc.w;
-
-    float2 p = inp.uv * 2.0 - 1.0;
-    float r = length(p);
 
     float mask = 0.0;
     float coreHot = 0.0;

@@ -59,7 +59,9 @@ float2 sampleRectangle(SphericalRectangle b,float2 u) {
     float a=sin(angle);
     float c=b.edge.x*cos(angle)+b.edge.y;
     // Algebraically invert the marginal CDF without dividing by sin(angle).
-    float t=sign(c)*a*rsqrt(max(c*c+b.edge.x*b.edge.x*a*a,1.e-20));
+    // `c = edge.x * cos(angle) + edge.y` is analytically positive everywhere; omit `sign(c)`
+    // so fp32 cancellation near `angle = +-pi` never collapses `t` to `0`.
+    float t=a*rsqrt(max(c*c+b.edge.x*b.edge.x*a*a,1.e-20));
     float x=clamp(b.height*t*rsqrt(max(1.e-12,1-t*t)),b.lower.x,b.upper.x);
     float d2=x*x+b.height*b.height;
     float2 ends=float2(b.lower.y,b.upper.y);
@@ -107,8 +109,18 @@ float3 capsuleVector(float3 center,float3 axis,float radius,float halfLength,flo
     float b=dot(dir,axis);
     float t=clamp((dot(center,dir)*b-h)/max(1.e-8,1-b*b),-halfLength,halfLength);
     float3 closest=center+axis*t;
+    float along=max(dot(closest,dir),0.0);
     float3 off=cross(closest,dir);
-    return dot(off,off)<=radius*radius?dir*length(closest):float3(0);
+    float off2=dot(off,off);
+    if(off2<=radius*radius) {
+        // Exact near-surface intersection distance along `dir` (matches `sampleSphereVector`).
+        float hit_t=max(0.0,along-sqrt(max(0.0,radius*radius-off2)));
+        return dir*hit_t;
+    }
+    // Project bounding-corner misses onto the capsule silhouette so shadow rays never
+    // receive `float3(0)` (which downstream visibility treats as unoccluded!).
+    float3 radial=dir*along-closest;
+    return closest+radial*(radius*rsqrt(max(off2,1e-12)));
 }
 
 float3 sampleEmitter(GpuLight light,float3 p,float2 u,out float radius) {

@@ -30,21 +30,34 @@ void cs_main(uint3 tid : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex) {
             float3 abs_wp = rel_pos + cam.camera_world_pos.xyz;
             float2 light_xy = mul(vsm.world_to_sun, float4(abs_wp, 1.0)).xy;
             // The far map is sampled only by the surface shadow resolve.
-            // Keep all visible receivers, including fallback on unallocated pages.
-            float2 farUv = mul(cam.shadow_view_proj_far, float4(rel_pos, 1.0)).xy * 0.5 + 0.5;
-            uint2 tile = farReceiverTile(farUv);
-            uint bit = tile.y * FAR_RECEIVER_SIDE + tile.x;
-            uint* receivers = ((uint*)pc.vsm_wanted_bda) + VSM_MASK_WORDS;
-            uint firstBit = WaveReadLaneFirst(bit);
-            if (WaveIsFirstLane() || bit != firstBit)
-                InterlockedOr(receivers[bit >> 5u], 1u << (bit & 31u));
+            // Keep all visible receivers inside the ±720m far-cascade frustum.
+            float4 farClip = mul(cam.shadow_view_proj_far, float4(rel_pos, 1.0));
+            float2 farUv = farClip.xy * 0.5 + 0.5;
+            if (all(farUv > 0.0) && all(farUv < 1.0) && farClip.z > 0.0 && farClip.z < 1.0) {
+                uint2 tile = farReceiverTile(farUv);
+                uint bit = tile.y * FAR_RECEIVER_SIDE + tile.x;
+                uint word = bit >> 5u;
+                uint bitMask = 1u << (bit & 31u);
+                uint* receivers = ((uint*)pc.vsm_wanted_bda) + VSM_MASK_WORDS;
+                if (WaveActiveAllEqual(word)) {
+                    uint combined = WaveActiveBitOr(bitMask);
+                    if (WaveIsFirstLane()) InterlockedOr(receivers[word], combined);
+                } else {
+                    uint firstBit = WaveReadLaneFirst(bit);
+                    if (WaveIsFirstLane() || bit != firstBit)
+                        InterlockedOr(receivers[word], bitMask);
+                }
+            }
 
             // Interior receivers use one clipmap. Request the next level
             // across the entire transition band, including normal offset.
             uint first_l = vsmFirstLevel(vsm, light_xy);
-            float2 d = abs(light_xy - vsm.view_center.xy);
-            float fadeStart = float(vsm.limits.x) * 0.5 - 0.75 - VSM_BLEND_WIDTH;
-            bool blend = max(d.x, d.y) + VSM_BIAS_MAX >= fadeStart * vsmPageWidth(vsm, first_l);
+            float half_pages = float(vsm.limits.x) * 0.5;
+            float pw0 = max(vsmPageWidth(vsm, first_l), 1.0);
+            float2 clip_center = (float2(vsm.levels[first_l].xy) + half_pages) * pw0;
+            float2 d = abs(light_xy - clip_center);
+            float fadeStart = half_pages - 0.75 - VSM_BLEND_WIDTH;
+            bool blend = max(d.x, d.y) + VSM_BIAS_MAX >= fadeStart * pw0;
             uint last_l = min(first_l + uint(blend), VSM_LEVELS - 1u);
             for (uint l = first_l; l <= last_l; ++l) {
                 int2 lp;

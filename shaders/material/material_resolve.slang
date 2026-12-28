@@ -61,15 +61,17 @@ AnalyticBary computeAnalyticBary(float4 c0, float4 c1, float4 c2, float2 pixel_n
 }
 
 /// Official UE `DeformLocalNaniteVertex` with dual Current + Previous transforms for exact velocity!
-void skinVertexDual(
+void skinVertexDual<let BIN : uint>(
     GpuVisFrameDesc vf,
     GpuDrawInstance inst,
     uint64_t skin_verts_bda,
     GpuMaterial mat,
     GpuCamera cam,
-    GpuWorldSurfaceParams ws,
+    float4x4 inst_model,
+    float dt_s,
     uint v_idx,
     VertexData v,
+    bool is_dag_tri,
     bool skip_rvt_vert_disp,
     out float3 out_pos,
     out float3 out_prev_pos,
@@ -83,16 +85,22 @@ void skinVertexDual(
     float4 w;
     if (loadSkinWeights(inst, vf.skin_mats_bda, skin_verts_bda, v_idx, j, w)) {
         float4x4 sm = blendedSkinMatrix(vf.skin_mats_bda, inst.skin_offset, j, w);
-        float4x4 psm = blendedSkinMatrix(vf.skin_mats_bda, previousSkinOffset(inst), j, w);
         lp = mul(sm, float4(v.pos, 1.0)).xyz;
-        plp = mul(psm, float4(v.pos, 1.0)).xyz;
         ln = normalize(mul((float3x3)sm, ln));
-        prev_ln = normalize(mul((float3x3)psm, prev_ln));
+        uint prev_off = previousSkinOffset(inst);
+        if (prev_off != inst.skin_offset) {
+            float4x4 psm = blendedSkinMatrix(vf.skin_mats_bda, prev_off, j, w);
+            plp = mul(psm, float4(v.pos, 1.0)).xyz;
+            prev_ln = normalize(mul((float3x3)psm, prev_ln));
+        } else {
+            plp = lp;
+            prev_ln = ln;
+        }
     }
-    // Generic data-driven UV-flow surface displacement (evaluates both `t` and `t - dt` for exact motion vectors!)
-    if (uint(round(mat.pbr_params.w)) == SHADING_WATER && mat.custom_vec1.w > 0.0) {
+    // Generic data-driven UV-flow surface displacement (indexed water meshes only; matches `geometry_vis.slang`).
+    if (BIN == SHADING_WATER && !is_dag_tri && mat.custom_vec1.w > 0.0) {
         float t_cur = cam.camera_world_pos.w * mat.custom_vec1.x;
-        float t_prev = (cam.camera_world_pos.w - ws.weather_and_globals.w) * mat.custom_vec1.x;
+        float t_prev = (cam.camera_world_pos.w - dt_s) * mat.custom_vec1.x;
         float flow_spd = mat.custom_vec1.z;
         float wave_cur = sin(v.uv.y * 28.0 - t_cur * flow_spd + v.uv.x * 6.0) * mat.custom_vec1.w;
         float wave_prev = sin(v.uv.y * 28.0 - t_prev * flow_spd + v.uv.x * 6.0) * mat.custom_vec1.w;
@@ -102,26 +110,29 @@ void skinVertexDual(
     // Systematic RVT Height/Displacement vertex offset (traditional indexed meshes only;
     // Nanite-tessellated NDAG meshes keep base vertices undisplaced for UE6's 2-iteration inverse solver!).
     uint mflags = mat.extra_slots.w;
-    if (!skip_rvt_vert_disp
+    if (!is_dag_tri && !skip_rvt_vert_disp
         && (mflags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
             == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_RVT_WRITER))
     {
-        float3 abs_wp = mul(instModelRel(inst, cam), float4(lp, 1.0)).xyz + cam.camera_world_pos.xyz;
+        float3 abs_wp = mul(inst_model, float4(lp, 1.0)).xyz + cam.camera_world_pos.xyz;
         float dh = rvtSampleDisplacementDelta(cam, abs_wp.xz);
-        lp += ln * dh;
-        plp += prev_ln * dh;
+        float3 col0 = float3(inst_model[0][0], inst_model[1][0], inst_model[2][0]);
+        float3 col1 = float3(inst_model[0][1], inst_model[1][1], inst_model[2][1]);
+        float3 col2 = float3(inst_model[0][2], inst_model[1][2], inst_model[2][2]);
+        float inv_s = rcp(max(max(length(col0), max(length(col1), length(col2))), 1e-4));
+        lp += ln * (dh * inv_s);
+        plp += prev_ln * (dh * inv_s);
     } else if (!skip_rvt_vert_disp
-               && (mflags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE))
+               && (mflags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE | MAT_FLAG_RVT_WRITER))
                    == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE)
                && v.uv.y > 0.05)
     {
-        float4x4 model_rel = instModelRel(inst, cam);
-        float3 abs_wp = mul(model_rel, float4(lp, 1.0)).xyz + cam.camera_world_pos.xyz;
+        float3 abs_wp = mul(inst_model, float4(lp, 1.0)).xyz + cam.camera_world_pos.xyz;
         float2 push_xz;
         float trample = rvtSampleFoliageTrample(cam, abs_wp.xz, push_xz);
         if (trample > 0.01) {
             float bend = trample * v.uv.y;
-            float3 push_local = mul(transpose((float3x3)model_rel), float3(push_xz.x, 0.0, push_xz.y));
+            float3 push_local = mul(invert3x3((float3x3)inst_model), float3(push_xz.x, 0.0, push_xz.y));
             lp.y *= (1.0 - 0.72 * bend);
             lp += push_local * (0.28 * bend);
             plp.y *= (1.0 - 0.72 * bend);
@@ -174,7 +185,6 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
     uint pass_bit = (vis_id >> 29u) & 1u;
 
     GpuCamera cam = *(GpuCamera*)vf.camera_bda;
-    GpuWorldSurfaceParams ws = *(GpuWorldSurfaceParams*)vf.world_surface_bda;
 
     float2 inv_screen = 1.0 / float2(pc.width, pc.height);
     float2 pixel_ndc = (float2(px) + 0.5) * inv_screen * 2.0 - 1.0;
@@ -270,8 +280,12 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
         GpuVoxelCell vc = ((GpuVoxelCell*)(page_bda + uint64_t(hdr.cells_off)))[br.cell_offset + rank];
 
         uint br_joint = brickJointIdx(br);
-        float4x4 curr_model = brickModel(inst, vf.skin_mats_bda, inst.skin_offset, br_joint, inst_model);
-        float4x4 prev_model = brickModel(inst, vf.skin_mats_bda, previousSkinOffset(inst), br_joint, inst_prev_model);
+        float4x4 curr_model = (part_slot == ASSEMBLY_PART_NONE)
+            ? brickModel(inst, vf.skin_mats_bda, inst.skin_offset, br_joint, inst_model)
+            : inst_model;
+        float4x4 prev_model = (part_slot == ASSEMBLY_PART_NONE)
+            ? brickModel(inst, vf.skin_mats_bda, previousSkinOffset(inst), br_joint, inst_prev_model)
+            : inst_prev_model;
 
         float3 local_n;
         unpackNormalAndSggx(vc.packed_normal, local_n, vox_ndf_alpha);
@@ -285,12 +299,21 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
         vox_cls = float((vc.properties>>8)&255u)/255.0;
         uv = unpackVoxelUv(vc.exposed_mask);
 
+        float3 col0 = float3(curr_model[0][0], curr_model[1][0], curr_model[2][0]);
+        float3 col1 = float3(curr_model[0][1], curr_model[1][1], curr_model[2][1]);
+        float3 col2 = float3(curr_model[0][2], curr_model[1][2], curr_model[2][2]);
+        float inst_scale = max(length(col0), max(length(col1), length(col2)));
         float dist = max(length(world_pos), 1.0);
-        float px_per_cell = (br.origin_size.w * 0.5 * float(pc.height) * abs(cam.proj[1][1])) / dist;
-        // Match voxel texture mip gradient closely to Triangle meshlet `ddx_uv` across the LOD seam!
+        float px_per_cell = (br.origin_size.w * inst_scale * 0.5 * float(pc.height) * abs(cam.proj[1][1])) / dist;
+        // Match voxel texture mip gradient closely to Triangle meshlet `ddx_uv` across the LOD seam,
+        // and reconstruct approximate world-space screen derivatives so triplanar/RVT bricks pick proper mips!
         float g_step = clamp(0.014 / max(px_per_cell, 0.35), 0.0015, 0.035);
         ddx_uv = float2(g_step, 0.0);
         ddy_uv = float2(0.0, g_step);
+        float world_per_px = dist / max(0.5 * float(pc.height) * abs(cam.proj[1][1]), 1.0);
+        float3x3 tb = buildTangentBasis(wn);
+        ddx_wp = tb[0] * world_per_px;
+        ddy_wp = tb[1] * world_per_px;
 
         float3 c_trans = float3(curr_model[0][3], curr_model[1][3], curr_model[2][3]);
         float3 unskinned_local = mul(world_to_local, world_pos - c_trans);
@@ -323,12 +346,16 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
         VertexData v1 = raw_verts[i1];
         VertexData v2 = raw_verts[i2];
 
-        bool is_tess_dag = (kind == VIS_KIND_DAG_TRI) && materialWantsTessellation(mat);
+        bool is_dag_tri = (kind == VIS_KIND_DAG_TRI);
+        bool is_tess_dag = is_dag_tri && materialWantsTessellation(mat);
+        float dt_s = (BIN == SHADING_WATER && vf.world_surface_bda != 0)
+            ? ((GpuWorldSurfaceParams*)vf.world_surface_bda)->weather_and_globals.w
+            : 0.0;
 
         float3 lp0, plp0, ln0, lp1, plp1, ln1, lp2, plp2, ln2;
-        skinVertexDual(vf, inst, skin_verts_bda, mat, cam, ws, i0, v0, is_tess_dag, lp0, plp0, ln0);
-        skinVertexDual(vf, inst, skin_verts_bda, mat, cam, ws, i1, v1, is_tess_dag, lp1, plp1, ln1);
-        skinVertexDual(vf, inst, skin_verts_bda, mat, cam, ws, i2, v2, is_tess_dag, lp2, plp2, ln2);
+        skinVertexDual<BIN>(vf, inst, skin_verts_bda, mat, cam, inst_model, dt_s, i0, v0, is_dag_tri, is_tess_dag, lp0, plp0, ln0);
+        skinVertexDual<BIN>(vf, inst, skin_verts_bda, mat, cam, inst_model, dt_s, i1, v1, is_dag_tri, is_tess_dag, lp1, plp1, ln1);
+        skinVertexDual<BIN>(vf, inst, skin_verts_bda, mat, cam, inst_model, dt_s, i2, v2, is_dag_tri, is_tess_dag, lp2, plp2, ln2);
 
         float3 wp0 = mul(inst_model, float4(lp0, 1.0)).xyz;
         float3 wp1 = mul(inst_model, float4(lp1, 1.0)).xyz;
@@ -386,7 +413,7 @@ void resolveMaterial<let BIN : uint>(uint3 groupID, uint3 gtid) {
             float3 col2 = float3(inst_model[0][2], inst_model[1][2], inst_model[2][2]);
             float inst_scale = max(length(col0), max(length(col1), length(col2)));
             wn = perturbDisplacedHeightNormal(
-                cam, vf, mat, tess_local_hit, wn,
+                cam, vf, mat, tess_local_hit, wn, (float3x3)inst_model,
                 ddx_wp, ddy_wp, uv, ddx_uv, ddy_uv, px, inst_scale
             );
         }

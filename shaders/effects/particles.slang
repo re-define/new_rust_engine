@@ -60,24 +60,35 @@ void cs_splat(uint3 group:SV_GroupID, uint lane:SV_GroupIndex) {
     }
     if (pc.points == 0) pos += (random3(seed^0xab245623u)-0.5)*14;
     float dist = length(pos);
-    uint2 center;
-    if (dist < 0.3 || dist > 23 || !projectPixel(cam,pos,center)) return;
-    float life = saturate(min(age,1-age)*8) * (1-smoothstep(14,23,dist)) * smoothstep(0.3,1,dist);
-    float intensity = life * (snow ? 0.38 : 1.2+0.75*sin(phase*2));
+    if (dist < 0.3 || dist > 23.0) return;
     uint2 size = cam.screen_and_counts.xy;
+    // Project ONCE (replaces redundant `projectPixel` + `mul(cam.view_proj, ...)`!) and preserve subpixel center.
     float4 clip = mul(cam.view_proj, float4(pos, 1.0));
-    if (clip.w <= 1e-4) return;
+    if (clip.w <= 1e-4 || clip.z <= 0.0 || clip.z >= clip.w) return;
+    float2 ndc = clip.xy / clip.w;
+    if (any(abs(ndc) >= 1.0)) return;
+    float2 pxPos = (ndc * 0.5 + 0.5) * float2(size) - 0.5;
+    int2 center = int2(round(pxPos));
+    float2 subOff = pxPos - float2(center);
     float part_rev_z = clip.z / clip.w;
-    float radius = clamp(size.y*(snow ? 0.008 : 0.016)/dist,0.8,2.5);
+
+    float life = saturate(min(age, 1.0 - age) * 8.0) * (1.0 - smoothstep(14.0, 23.0, dist)) * smoothstep(0.3, 1.0, dist);
+    float intensity = life * (snow ? 0.38 : 1.2 + 0.75 * sin(phase * 2.0));
+    float radius = clamp(size.y * (snow ? 0.008 : 0.016) / dist, 0.8, 2.5);
+    float invR2 = 2.0 / (radius * radius);
     // Fixed-point addition is order independent even for overlapping sprites.
-    for (int y=-2; y<=2; ++y) for (int x=-2; x<=2; ++x) {
-        int2 px = int2(center)+int2(x,y);
+    for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
+        int2 px = center + int2(x, y);
         if (any(px < 0) || any(px >= int2(size))) continue;
-        uint64_t v = ((uint64_t*)pc.vis)[px.y*size.x+px.x];
+        float2 d = float2(x, y) - subOff;
+        float r2 = dot(d, d);
+        if (r2 >= 6.25) continue; // smooth circular window inside 5x5 footprint
+        uint64_t v = ((uint64_t*)pc.vis)[px.y * size.x + px.x];
         if (v != 0ull && asfloat(uint(v >> 32ull)) > part_rev_z) continue;
-        float weight = exp(-2.0*float(x*x+y*y)/(radius*radius));
-        uint amount = uint(intensity*weight*1024);
-        if (amount != 0) InterlockedAdd(((uint*)pc.energy)[px.y*size.x+px.x],amount);
+        float window = 1.0 - r2 * (1.0 / 6.25);
+        float weight = exp(-r2 * invR2) * window;
+        uint amount = uint(intensity * weight * 1024.0);
+        if (amount != 0u) InterlockedAdd(((uint*)pc.energy)[px.y * size.x + px.x], amount);
     }
 }
 

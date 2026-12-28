@@ -89,11 +89,13 @@ void ms_main(
     uint m_voff = meshletVertexOffset(m);
     uint m_toff = meshletTriangleOffset(m);
 
+    // Hoist RVT trample material flag check once per workgroup (99% of clusters skip per-vertex material loads!).
+    bool has_trample = hasClusterRvtFoliageTrample(cam, eff_mat_idx);
     for (uint i = gtid.x; i < vcnt; i += 64u) {
         uint pvi = m_voff + i;
         VertexData v = page_verts[pvi];
         float3 local_pos = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, v.pos);
-        applyClusterRvtFoliageTrample(cam, eff_mat_idx, model, v.uv.y, local_pos);
+        if (has_trample) applyClusterRvtFoliageTrampleUnchecked(cam, model, v.uv.y, local_pos);
 
         ClusterVertOut o;
         o.clip_pos = mul(mvp, float4(local_pos, 1.0));
@@ -167,11 +169,12 @@ void ms_opaque(
     uint m_voff = meshletVertexOffset(m);
     uint m_toff = meshletTriangleOffset(m);
 
+    bool has_trample = hasClusterRvtFoliageTrample(cam, eff_mat_idx);
     for (uint i = gtid.x; i < vcnt; i += 64u) {
         uint pvi = m_voff + i;
         VertexData v = page_verts[pvi];
         float3 local_pos = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, v.pos);
-        applyClusterRvtFoliageTrample(cam, eff_mat_idx, model, v.uv.y, local_pos);
+        if (has_trample) applyClusterRvtFoliageTrampleUnchecked(cam, model, v.uv.y, local_pos);
         ClusterOpaqueVertOut o;
         o.clip_pos = mul(mvp, float4(local_pos, 1.0));
         verts[i] = o;

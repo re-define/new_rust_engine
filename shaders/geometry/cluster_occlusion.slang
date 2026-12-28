@@ -213,69 +213,105 @@ void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
     uint submitted = WaveActiveSum(emitted_tri ? meshletTriangleCount(m) : 0u);
     if (WaveIsFirstLane() && submitted != 0u) InterlockedAdd(args[CARGS_STAT_MAIN_TRIS], submitted);
 
-    // Bucket voxel jobs by depth before front-to-back rasterization.
+    // Bucket voxel jobs by depth before front-to-back rasterization (wave-coalesced queue & stats atomics).
     uint vc_cnt = WaveActiveCountBits(is_brick);
     if (WaveIsFirstLane() && vc_cnt > 0u) {
         uint dummy;
         InterlockedAdd(args[CARGS_STAT_VOXEL_CLUSTERS], vc_cnt, dummy);
     }
 
-    if (is_brick) {
-        uint brick_count = meshletVertexCount(m);
-        float max_brick_px = min(cluster_max_px,brickDiameter * pixelsPerUnit);
-        uint depth_bucket = depthToBucket(max(centerDepth,0.5));
+    uint brick_count = is_brick ? meshletVertexCount(m) : 0u;
+    float max_brick_px = is_brick ? min(cluster_max_px, brickDiameter * pixelsPerUnit) : 0.0;
+    uint depth_bucket = is_brick ? depthToBucket(max(centerDepth, 0.5)) : 0u;
+    uint* depth_buckets = (uint*)pc.depth_buckets_bda;
+    uint sw_block = (pass_mode == 0u) ? 0u : (2u * DEPTH_BUCKET_COUNT);
+    uint hw_block = (pass_mode == 0u) ? DEPTH_BUCKET_COUNT : (3u * DEPTH_BUCKET_COUNT);
 
-        uint* depth_buckets = (uint*)pc.depth_buckets_bda;
-        uint sw_block = (pass_mode == 0u) ? 0u : (2u * DEPTH_BUCKET_COUNT);
-        uint hw_block = (pass_mode == 0u) ? DEPTH_BUCKET_COUNT : (3u * DEPTH_BUCKET_COUNT);
+    // Conservative bound: `max_brick_px <= 14.0` guarantees EVERY brick fits strictly inside
+    // `brick_soft_rast.slang`'s 31×31 approximate-divide window with ZERO pixel clipping!
+    bool sw_brick = is_brick && all_in_front && cam.cull_limits.z > 0.0
+        && max_brick_px <= cam.cull_limits.z && pc.out_soft_brick_bda != 0;
+    bool hw_brick = is_brick && !sw_brick;
 
-        // Conservative bound: `max_brick_px <= 14.0` guarantees EVERY brick fits strictly inside
-        // `brick_soft_rast.slang`'s 31×31 approximate-divide window with ZERO pixel clipping!
-        if (all_in_front && cam.cull_limits.z > 0.0 && max_brick_px <= cam.cull_limits.z && pc.out_soft_brick_bda != 0) {
-            uint sw_args_base = (pass_mode == 0u) ? CARGS_SW_BRICK_PASS1 : CARGS_SW_BRICK_PASS2;
-            uint sbase = 0u;
-            InterlockedAdd(args[sw_args_base + 3u], brick_count, sbase);
-            uint4* sw_out = (uint4*)pc.out_soft_brick_bda;
-            uint emitted = 0u;
-            for (uint bi = 0u; bi < brick_count; ++bi) {
-                uint s = sbase + bi;
-                if (s < max_soft_brick) {
-                    sw_out[s] = uint4(inst_idx, meshlet_idx, bi | (depth_bucket << 24u), part_slot);
-                    emitted += 1u;
-                }
-            }
-            if (emitted < brick_count) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW],brick_count-emitted);
-            if (emitted > 0u) {
-                uint last_s = min(sbase + emitted - 1u, max_soft_brick - 1u);
-                publishComputeIndirect(args + sw_args_base, last_s, 64u);
+    uint sw_cnt = sw_brick ? brick_count : 0u;
+    uint sw_total = WaveActiveSum(sw_cnt);
+    if (sw_total > 0u) {
+        uint sw_args_base = (pass_mode == 0u) ? CARGS_SW_BRICK_PASS1 : CARGS_SW_BRICK_PASS2;
+        uint sw_pref = WavePrefixSum(sw_cnt);
+        uint sw_base = 0u;
+        if (WaveIsFirstLane()) {
+            InterlockedAdd(args[sw_args_base + 3u], sw_total, sw_base);
+            uint accepted = min(sw_total, max_soft_brick - min(sw_base, max_soft_brick));
+            if (accepted < sw_total) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], sw_total - accepted);
+            if (accepted > 0u) {
+                publishComputeIndirect(args + sw_args_base, sw_base + accepted - 1u, 64u);
                 uint dummy;
-                InterlockedAdd(depth_buckets[sw_block + depth_bucket], emitted, dummy);
-                InterlockedAdd(args[CARGS_STAT_SW_BRICKS], emitted, dummy);
+                InterlockedAdd(args[CARGS_STAT_SW_BRICKS], accepted, dummy);
             }
-        } else {
-            uint wg_count = (brick_count + 7u) / 8u;
-            uint brick_args_base = (pass_mode == 0u) ? CARGS_HW_BRICK_PASS1 : CARGS_HW_BRICK_PASS2;
-            uint hw_scat_args = (pass_mode == 0u) ? CARGS_HW_BRICK_SCATTER_P1 : CARGS_HW_BRICK_SCATTER_P2;
-            uint bslot = 0u;
-            InterlockedAdd(args[brick_args_base + 3u], wg_count, bslot);
-            uint4* brick_out = (uint4*)pc.out_vis_brick_bda;
-            uint emitted_wg = 0u;
-            for (uint g = 0u; g < wg_count; ++g) {
-                uint s = bslot + g;
-                if (s < pc.max_vis_brick) {
-                    brick_out[s] = uint4(inst_idx, meshlet_idx, (g * 8u) | (depth_bucket << 24u), part_slot);
-                    emitted_wg += 1u;
+        }
+        sw_base = WaveReadLaneFirst(sw_base);
+        if (sw_brick) {
+            uint sbase = sw_base + sw_pref;
+            uint4* sw_out = (uint4*)pc.out_soft_brick_bda;
+            uint emitted = min(brick_count, max_soft_brick - min(sbase, max_soft_brick));
+            for (uint bi = 0u; bi < emitted; ++bi) {
+                sw_out[sbase + bi] = uint4(inst_idx, meshlet_idx, bi | (depth_bucket << 24u), part_slot);
+            }
+            if (emitted > 0u) {
+                if (WaveActiveAllEqual(depth_bucket)) {
+                    uint bsum = WaveActiveSum(emitted);
+                    if (WaveIsFirstLane()) {
+                        uint dummy;
+                        InterlockedAdd(depth_buckets[sw_block + depth_bucket], bsum, dummy);
+                    }
+                } else {
+                    uint dummy;
+                    InterlockedAdd(depth_buckets[sw_block + depth_bucket], emitted, dummy);
                 }
             }
-            if (emitted_wg < wg_count) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW],wg_count-emitted_wg);
-            if (emitted_wg > 0u) {
-                uint last_b = min(bslot + emitted_wg - 1u, pc.max_vis_brick - 1u);
+        }
+    }
+
+    uint hw_wg = hw_brick ? ((brick_count + 7u) / 8u) : 0u;
+    uint hw_wg_total = WaveActiveSum(hw_wg);
+    if (hw_wg_total > 0u) {
+        uint brick_args_base = (pass_mode == 0u) ? CARGS_HW_BRICK_PASS1 : CARGS_HW_BRICK_PASS2;
+        uint hw_scat_args = (pass_mode == 0u) ? CARGS_HW_BRICK_SCATTER_P1 : CARGS_HW_BRICK_SCATTER_P2;
+        uint hw_pref = WavePrefixSum(hw_wg);
+        uint hw_bricks_total = WaveActiveSum(hw_brick ? brick_count : 0u);
+        uint hw_base = 0u;
+        if (WaveIsFirstLane()) {
+            InterlockedAdd(args[brick_args_base + 3u], hw_wg_total, hw_base);
+            uint accepted = min(hw_wg_total, pc.max_vis_brick - min(hw_base, pc.max_vis_brick));
+            if (accepted < hw_wg_total) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], hw_wg_total - accepted);
+            if (accepted > 0u) {
+                uint last_b = hw_base + accepted - 1u;
                 publishGridIndirect(args + brick_args_base, last_b);
                 uint dummy;
-                InterlockedAdd(args[hw_scat_args + 3u], emitted_wg, dummy);
+                InterlockedAdd(args[hw_scat_args + 3u], accepted, dummy);
                 publishComputeIndirect(args + hw_scat_args, last_b, 64u);
-                InterlockedAdd(depth_buckets[hw_block + depth_bucket], emitted_wg, dummy);
-                InterlockedAdd(args[CARGS_STAT_HW_BRICKS], brick_count, dummy);
+                InterlockedAdd(args[CARGS_STAT_HW_BRICKS], hw_bricks_total, dummy);
+            }
+        }
+        hw_base = WaveReadLaneFirst(hw_base);
+        if (hw_brick) {
+            uint bslot = hw_base + hw_pref;
+            uint4* brick_out = (uint4*)pc.out_vis_brick_bda;
+            uint emitted_wg = min(hw_wg, pc.max_vis_brick - min(bslot, pc.max_vis_brick));
+            for (uint g = 0u; g < emitted_wg; ++g) {
+                brick_out[bslot + g] = uint4(inst_idx, meshlet_idx, (g * 8u) | (depth_bucket << 24u), part_slot);
+            }
+            if (emitted_wg > 0u) {
+                if (WaveActiveAllEqual(depth_bucket)) {
+                    uint bsum = WaveActiveSum(emitted_wg);
+                    if (WaveIsFirstLane()) {
+                        uint dummy;
+                        InterlockedAdd(depth_buckets[hw_block + depth_bucket], bsum, dummy);
+                    }
+                } else {
+                    uint dummy;
+                    InterlockedAdd(depth_buckets[hw_block + depth_bucket], emitted_wg, dummy);
+                }
             }
         }
     }

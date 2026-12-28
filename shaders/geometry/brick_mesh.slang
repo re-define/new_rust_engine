@@ -21,14 +21,13 @@ struct BrickVertOut {
 };
 
 struct BrickPrimOut {
-    [[vk::location(0)]] nointerpolation float4 grid_eye_size : LOC0;
+    [[vk::location(0)]] nointerpolation float3 grid_eye : LOC0;
     [[vk::location(1)]] nointerpolation float3 ray_x : LOC1;
     [[vk::location(2)]] nointerpolation float3 ray_y : LOC2;
     [[vk::location(3)]] nointerpolation float3 ray_center : LOC3;
-    [[vk::location(4)]] nointerpolation uint4 rev_occ_bounds_off : LOC4; // x: rev_occ_lo, y: rev_occ_hi, z: bounds, w: cell_off
-    [[vk::location(5)]] nointerpolation uint2 vis_meta : LOC5;
-    [[vk::location(6)]] nointerpolation float4 depth_row : LOC6;
-    [[vk::location(7)]] nointerpolation float4 w_row : LOC7;
+    [[vk::location(4)]] nointerpolation uint4 rev_occ_bounds_vis : LOC4; // x: lo, y: hi, z: bounds|(hlod<<16), w: vis_base
+    [[vk::location(5)]] nointerpolation float4 depth_row : LOC5;
+    [[vk::location(6)]] nointerpolation float4 w_row : LOC6;
     bool cull : SV_CullPrimitive;
 };
 
@@ -106,7 +105,11 @@ void ms_main(
             any_behind = true;
         }
     }
-    if (any_behind) nearest_z = 1.0;
+    if (any_behind && !behind) {
+        px_lo = float2(0.0, 0.0);
+        px_hi = screen_sz;
+        nearest_z = 1.0;
+    }
 
     px_lo = clamp(floor(px_lo) - 0.5, float2(0.0, 0.0), screen_sz);
     px_hi = clamp(ceil(px_hi) + 0.5, float2(0.0, 0.0), screen_sz);
@@ -152,12 +155,16 @@ void ms_main(
         float3 ray_center = rc + rx * (0.5 * step_ndc.x - 1.0) + ry * (0.5 * step_ndc.y - 1.0);
 
         BrickPrimOut po;
-        po.grid_eye_size = float4(grid_eye, s);
+        po.grid_eye = grid_eye;
         po.ray_x = ray_x;
         po.ray_y = ray_y;
         po.ray_center = ray_center;
-        po.rev_occ_bounds_off = uint4(br.rev_occ_lo, br.rev_occ_hi, b_packed, br.cell_offset);
-        po.vis_meta = uint2(packVisBrick(pc.pass_bit, 0u, slot, b_idx, 0u), hlodMask(inst));
+        po.rev_occ_bounds_vis = uint4(
+            br.rev_occ_lo,
+            br.rev_occ_hi,
+            (b_packed & 0xFFFFu) | (hlodMask(inst) << 16u),
+            packVisBrick(pc.pass_bit, 0u, slot, b_idx, 0u)
+        );
         po.depth_row = clip[2];
         po.w_row = clip[3];
         po.cull = false;

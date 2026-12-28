@@ -25,34 +25,32 @@ float3 viewPosFromVis64(GpuCamera cam, uint64_t v64, int2 px, float2 inv_sz2, fl
     return float3(ndc * (view_z * inv_proj), -view_z);
 }
 
+// 12x12 LDS tile for [8,8,1] stride-2 3x3 edge-stopping À-trous filter (cuts neighbor global/texture loads ~4x!).
+struct AtrousTile {
+    float3 indirect;
+    uint   flags; // 0 = sky/invalid/emitter/metal, 1 = diffuse, 2 = foliage
+    float3 viewPos;
+    float  _pad0;
+    float3 normal;
+    float  _pad1;
+};
+groupshared AtrousTile sAtrous[144];
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void cs_main(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= pc.width || tid.y >= pc.height) return;
-
-    float3 centerD = gTextures[pc.in_direct_slot].Load(int3(tid.xy, 0)).rgb;
-    if (pc.environment != 0) centerD += unpackRadiance(((uint*)pc.environment)[tid.y * pc.width + tid.x]);
-    // Carry specular occlusion through the alias boundary. The half-res
-    // AO image shares its memory with the output of this pass.
-    float4 indirect = gTextures[pc.in_indirect_slot].Load(int3(tid.xy, 0));
-    float3 centerI = indirect.rgb;
-    float3 base;
-    uint model;
-    float metal;
-    unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(tid.xy, 0)), base, model, metal);
-    base = model == SHADING_EMITTER ? float3(0) : saturate(base);
+void cs_main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    // Workgroup-uniform fast path for pass-through mode (skips LDS population and barrier).
     if (pc.mode == 0u) {
-        gStorageImages[pc.out_resolved_slot][tid.xy] = float4(centerD + base * centerI, indirect.a);
-        return;
-    }
-
-    uint64_t v0 = ((uint64_t*)pc.vis64_bda)[tid.y * pc.width + tid.x];
-    float4 n0 = gTextures[pc.gbuf_normal_slot].Load(int3(tid.xy, 0));
-    float3 N0;
-    float r0, a0;
-    bool s0;
-    if (v0 == 0ull || !unpackGbufNormal(n0, N0, r0, s0, a0)) {
-        gStorageImages[pc.out_resolved_slot][tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        if (tid.x >= pc.width || tid.y >= pc.height) return;
+        float3 centerD = gTextures[pc.in_direct_slot].Load(int3(tid.xy, 0)).rgb;
+        if (pc.environment != 0) centerD += unpackRadiance(((uint*)pc.environment)[tid.y * pc.width + tid.x]);
+        float4 indirect = gTextures[pc.in_indirect_slot].Load(int3(tid.xy, 0));
+        float3 base;
+        uint model;
+        float metal;
+        unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(tid.xy, 0)), base, model, metal);
+        base = model == SHADING_EMITTER ? float3(0) : saturate(base);
+        gStorageImages[pc.out_resolved_slot][tid.xy] = float4(centerD + base * indirect.rgb, indirect.a);
         return;
     }
 
@@ -60,49 +58,117 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float2 inv_proj = rcp(float2(cam.proj[0][0], cam.proj[1][1]));
     float2 inv_sz2 = 2.0 / float2(pc.width, pc.height);
     float2 ndc_bias = cam.jitter_and_flags.xy - 1.0;
-    // View space is an orthonormal rotation of camera-relative world space (preserves |Pq - P0|^2).
-    float3 P0 = viewPosFromVis64(cam, v0, int2(tid.xy), inv_sz2, ndc_bias, inv_proj);
-
-    // Edge-stopping 3x3 À-trous filter on indirect illumination (keeps direct specular razor sharp)
-    bool isFoliage = (model == SHADING_FOLIAGE);
-    float3 accumI = centerI;
-    float wSum = 1.0;
-    const float k[3] = { 0.25, 0.5, 0.25 };
     int2 max_px = int2(int(pc.width) - 1, int(pc.height) - 1);
+    int2 tile_origin = int2(gid.xy * 8u) - int2(2, 2);
+    uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
+
+    // Cooperatively populate 12x12 LDS tile (144 entries / 64 threads = 2.25 fetches/thread).
+    for (uint i = lane; i < 144u; i += 64u) {
+        uint ly = i / 12u;
+        uint lx = i - ly * 12u;
+        int2 q = clamp(tile_origin + int2(lx, ly), int2(0, 0), max_px);
+        AtrousTile entry;
+        entry.indirect = float3(0.0);
+        entry.flags = 0u;
+        entry.viewPos = float3(0.0);
+        entry._pad0 = 0.0;
+        entry.normal = float3(0.0);
+        entry._pad1 = 0.0;
+
+        uint64_t vq = vis64[uint(q.y) * pc.width + uint(q.x)];
+        if (vq != 0ull) {
+            float3 Nq;
+            float rq, aq;
+            bool sq;
+            if (unpackGbufNormal(gTextures[pc.gbuf_normal_slot].Load(int3(q, 0)), Nq, rq, sq, aq)) {
+                float3 bq;
+                uint mq;
+                float mtq;
+                unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(q, 0)), bq, mq, mtq);
+                if (mq != SHADING_EMITTER && mtq < 0.999) {
+                    entry.indirect = gTextures[pc.in_indirect_slot].Load(int3(q, 0)).rgb;
+                    entry.viewPos = viewPosFromVis64(cam, vq, q, inv_sz2, ndc_bias, inv_proj);
+                    entry.normal = Nq;
+                    entry.flags = (mq == SHADING_FOLIAGE) ? 2u : 1u;
+                }
+            }
+        }
+        sAtrous[i] = entry;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (tid.x >= pc.width || tid.y >= pc.height) return;
+
+    uint64_t v0 = vis64[tid.y * pc.width + tid.x];
+    if (v0 == 0ull) {
+        gStorageImages[pc.out_resolved_slot][tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    // Carry specular occlusion through the alias boundary. The half-res
+    // AO image shares its memory with the output of this pass.
+    float3 centerD = gTextures[pc.in_direct_slot].Load(int3(tid.xy, 0)).rgb;
+    if (pc.environment != 0) centerD += unpackRadiance(((uint*)pc.environment)[tid.y * pc.width + tid.x]);
+    float4 indirect = gTextures[pc.in_indirect_slot].Load(int3(tid.xy, 0));
+
+    uint centerIdx = (gtid.y + 2u) * 12u + (gtid.x + 2u);
+    AtrousTile cTile = sAtrous[centerIdx];
+    if (cTile.flags == 0u) {
+        // Sky/invalid normal, pure emitter, or pure metal: check if normal was invalid vs emitter/metal.
+        float3 Ncheck;
+        float rcheck, acheck;
+        bool scheck;
+        if (!unpackGbufNormal(gTextures[pc.gbuf_normal_slot].Load(int3(tid.xy, 0)), Ncheck, rcheck, scheck, acheck)) {
+            gStorageImages[pc.out_resolved_slot][tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        } else {
+            gStorageImages[pc.out_resolved_slot][tid.xy] = float4(centerD, indirect.a);
+        }
+        return;
+    }
+
+    float3 base;
+    uint model;
+    float metal;
+    unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(tid.xy, 0)), base, model, metal);
+    base = saturate(base);
+
+    // Edge-stopping 3x3 À-trous filter on indirect illumination (keeps direct specular razor sharp).
+    // Center kernel weight is `k[1] * k[1] = 0.25` (matching `k = {0.25, 0.5, 0.25}`).
+    bool isFoliage = (cTile.flags == 2u);
+    float3 N0 = cTile.normal;
+    float3 P0 = cTile.viewPos;
+    float3 N0v = mul((float3x3)cam.view, N0);
+    float depth0 = max(-P0.z, 1e-4);
+    float3 accumI = cTile.indirect * 0.25;
+    float wSum = 0.25;
+    const float k[3] = { 0.25, 0.5, 0.25 };
+
     [unroll]
     for (int dy = -1; dy <= 1; ++dy) {
         [unroll]
         for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) continue;
-            int2 q = clamp(int2(tid.xy) + int2(dx, dy) * 2, int2(0, 0), max_px);
-            uint64_t vq = ((uint64_t*)pc.vis64_bda)[uint(q.y) * pc.width + uint(q.x)];
-            if (vq == 0ull) continue;
-            float4 nq = gTextures[pc.gbuf_normal_slot].Load(int3(q, 0));
-            float3 Nq;
-            float rq, aq;
-            bool sq;
-            if (!unpackGbufNormal(nq, Nq, rq, sq, aq)) continue;
-            float3 Pq = viewPosFromVis64(cam, vq, q, inv_sz2, ndc_bias, inv_proj);
-            float3 dP = Pq - P0;
+            uint nIdx = uint(int(gtid.y) + 2 + dy * 2) * 12u + uint(int(gtid.x) + 2 + dx * 2);
+            AtrousTile nb = sAtrous[nIdx];
+            if (nb.flags != cTile.flags) continue;
+            float3 dP = nb.viewPos - P0;
             float wn, wp;
             if (isFoliage) {
-                float3 bq;
-                uint mq;
-                float mtq;
-                unpackGbufAlbedo(gTextures[pc.albedo].Load(int3(q, 0)), bq, mq, mtq);
-                if (mq != SHADING_FOLIAGE) continue;
                 // Curled thin leaves have rapidly varying two-sided normals;
-                // soft normal weighting + tighter 3D proximity smooths GI variance
+                // soft normal weighting + depth-normalized 3D proximity smooths GI variance
                 // across adjacent leaves without bleeding background walls.
-                wn = 0.25 + 0.75 * abs(dot(N0, Nq));
-                wp = exp(-dot(dP, dP) * 2.5);
+                wn = 0.25 + 0.75 * abs(dot(N0, nb.normal));
+                float rel3 = length(dP) / max(depth0 * 0.12, 0.25);
+                wp = exp(-rel3 * rel3 * 2.5);
             } else {
-                wn = saturate(dot(N0, Nq));
+                wn = saturate(dot(N0, nb.normal));
                 wn *= wn; wn *= wn; wn *= wn; wn *= wn; // x^16 via 4 squarings
-                wp = exp(-dot(dP, dP) * 1.5);
+                float plane_dz = dot(dP, N0v) / depth0;
+                float rel_z = abs(nb.viewPos.z - P0.z) / depth0;
+                wp = exp2(-10000.0 * plane_dz * plane_dz - 120.0 * rel_z * rel_z);
             }
             float w = k[dx + 1] * k[dy + 1] * wn * wp;
-            accumI += gTextures[pc.in_indirect_slot].Load(int3(q, 0)).rgb * w;
+            accumI += nb.indirect * w;
             wSum += w;
         }
     }

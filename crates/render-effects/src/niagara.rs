@@ -187,7 +187,8 @@ impl NiagaraGpuState {
 /// Blackboard frame state passed from `NiagaraStage::Simulate` to `NiagaraStage::Render`.
 #[derive(Clone, Copy)]
 struct NiagaraFrameInfo {
-    ribbon_count: u32,
+    ribbon_add_count: u32,
+    ribbon_alpha_count: u32,
     time_s: f32,
     ribbons_handle: engine_rhi::BufferHandle,
     ribbons_bda: u64,
@@ -237,6 +238,8 @@ impl RenderSystem for NiagaraStage {
                     spawns_bda,
                     ribbons_handle,
                     ribbons_bda,
+                    ribbon_add_count,
+                    ribbon_alpha_count,
                 ) = {
                     let mut uploads = state.uploads.lock().unwrap();
                     if emitter_count > 0 {
@@ -251,11 +254,25 @@ impl RenderSystem for NiagaraStage {
                             bytemuck::cast_slice(&vfx.spawns[..spawn_count]),
                         )?;
                     }
+                    let (mut add_cnt, mut alpha_cnt) = (0u32, 0u32);
                     if ribbon_count > 0 {
-                        uploads.ribbons_buf[slot].write_mapped(
-                            0,
-                            bytemuck::cast_slice(&vfx.ribbon_quads[..ribbon_count]),
-                        )?;
+                        // Partition ribbons into additive `[0..add_cnt)` and premultiplied smoke
+                        // `[add_cnt..ribbon_count)` (`VFX_RIBBON_SMOKE == 3`) so smoke trails alpha-blend.
+                        let mut partitioned = Vec::with_capacity(ribbon_count);
+                        for q in &vfx.ribbon_quads[..ribbon_count] {
+                            if (q.params[0].round() as u32) != 3 {
+                                partitioned.push(*q);
+                                add_cnt += 1;
+                            }
+                        }
+                        for q in &vfx.ribbon_quads[..ribbon_count] {
+                            if (q.params[0].round() as u32) == 3 {
+                                partitioned.push(*q);
+                                alpha_cnt += 1;
+                            }
+                        }
+                        uploads.ribbons_buf[slot]
+                            .write_mapped(0, bytemuck::cast_slice(&partitioned))?;
                     }
                     (
                         uploads.emitters_buf[slot].handle,
@@ -264,6 +281,8 @@ impl RenderSystem for NiagaraStage {
                         uploads.spawns_buf[slot].device_address,
                         uploads.ribbons_buf[slot].handle,
                         uploads.ribbons_buf[slot].device_address,
+                        add_cnt,
+                        alpha_cnt,
                     )
                 };
 
@@ -455,7 +474,8 @@ impl RenderSystem for NiagaraStage {
                 rdg.mark_external_buffer_output(aout_id);
 
                 bb.insert_custom(NiagaraFrameInfo {
-                    ribbon_count: ribbon_count as u32,
+                    ribbon_add_count,
+                    ribbon_alpha_count,
                     time_s: vfx.time_s,
                     ribbons_handle,
                     ribbons_bda,
@@ -483,6 +503,7 @@ impl RenderSystem for NiagaraStage {
                     extent,
                 )?;
 
+                let total_ribbons = info.ribbon_add_count + info.ribbon_alpha_count;
                 // 1. Alpha-blended sprites (soft volumetric dust/smoke clouds)
                 let pc_alpha = NiagaraRenderPush {
                     camera_bda: cam_bda,
@@ -492,7 +513,7 @@ impl RenderSystem for NiagaraStage {
                     alive_indices_bda: info.alive_alpha.address,
                     ribbons_bda: info.ribbons_bda,
                     time_s: info.time_s,
-                    ribbon_count: info.ribbon_count,
+                    ribbon_count: total_ribbons,
                 };
                 rec.bind_graphics_pipeline(pipes.niagara_sprite_alpha);
                 rec.push_constants(&pc_alpha);
@@ -507,11 +528,18 @@ impl RenderSystem for NiagaraStage {
                 rec.push_constants(&pc_add);
                 rec.draw_indirect(state.state_buf.handle, 32, 1, 16);
 
-                // 3. Additive HDR ribbons (Catmull-Rom blade slash arcs & jagged lightning bolts)
-                if info.ribbon_count > 0 {
+                // 3. Premultiplied-alpha smoke ribbons (`VFX_RIBBON_SMOKE`)
+                if info.ribbon_alpha_count > 0 {
+                    rec.bind_graphics_pipeline(pipes.niagara_ribbon_alpha);
+                    rec.push_constants(&pc_add);
+                    rec.draw(6, info.ribbon_alpha_count, 0, info.ribbon_add_count);
+                }
+
+                // 4. Additive HDR ribbons (Catmull-Rom blade slash arcs & jagged lightning bolts)
+                if info.ribbon_add_count > 0 {
                     rec.bind_graphics_pipeline(pipes.niagara_ribbon_additive);
                     rec.push_constants(&pc_add);
-                    rec.draw(6, info.ribbon_count, 0, 0);
+                    rec.draw(6, info.ribbon_add_count, 0, 0);
                 }
 
                 let secondary_cmd = rec.finish()?;
@@ -551,7 +579,7 @@ impl RenderSystem for NiagaraStage {
                         RdgBufferUsage::IndirectArgsRead,
                     ),
                 ];
-                if info.ribbon_count > 0 {
+                if total_ribbons > 0 {
                     buffers.push((
                         rdg.track_buffer(info.ribbons_handle),
                         RdgBufferUsage::GraphicsStorageRead,

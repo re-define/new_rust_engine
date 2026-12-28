@@ -120,7 +120,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     float4 gtao_sample = gTextures[pc.shadowAO>>16].SampleLevel(gSamplers[3], uv, 0);
     float ao = saturate(gtao_sample.r);
-    float3 bent_n = normalize(lerp(N, gtao_sample.gba, 0.65));
+    float bent_w = 0.65 * saturate(dot(N, gtao_sample.gba));
+    float3 bent_raw = lerp(N, gtao_sample.gba, bent_w);
+    float3 bent_n = (dot(bent_raw, bent_raw) > 1e-6) ? normalize(bent_raw) : N;
 
     float3 env_diff = evalSkyLightSH(cam.skySh, bent_n);
     if (ndf_alpha > 0.0) {

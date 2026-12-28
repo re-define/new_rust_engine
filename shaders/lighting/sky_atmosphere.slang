@@ -173,7 +173,9 @@ void cs_multiscatter(uint3 tid : SV_DispatchThreadID) {
             float hit_g = (raySphereIntersectNearest(p, sun_dir, ATMO_R_BOTTOM) > 0.0) ? 0.0 : 1.0;
             float3 scat_int = (1.0 - step_t) / max(st, float3(1e-5));
             l_dir += thr * (scat * (1.0 / (4.0 * 3.14159265)) * sun_t * hit_g) * scat_int;
-            f_dir += thr * (scat * (1.0 / (4.0 * 3.14159265))) * scat_int;
+            // Hillaire 2020 Eq. 6-7: isotropic unit transfer integrates `T * sigma_s dt` over 4pi
+            // (outer `1/DIRS` average already accounts for the `1/(4pi)` solid-angle normalization).
+            f_dir += thr * scat * scat_int;
             thr *= step_t;
         }
         if (t_ground > 0.0) {
@@ -211,7 +213,8 @@ void integrateAtmosphereSegment(GpuCamera cam,float3 ro,float3 rd,float t_max,
         float3 pos=ro+x*0.001;
         float r=length(pos);
         float angle=dot(pos/r,key);
-        float3 beam=sampleTransmittance(pc.transmittance_s,r,angle);
+        float cloud_eclipse=(raySphereIntersectNearest(pos,key,ATMO_R_BOTTOM)>0)?0:1;
+        float3 beam=sampleTransmittance(pc.transmittance_s,r,angle)*cloud_eclipse;
         float trans=cloudVisibility(cam,x,key);
         float3 ambient=sampleMultiScatter(pc.multiscatter_s,r,angle);
         float phase=lerp(1.0/(4*3.14159265),miePhaseHG(mu,0.68),0.62);
@@ -419,7 +422,6 @@ void cs_ibl_prefilter(uint3 tid : SV_DispatchThreadID) {
     float a2 = max(rough * rough * rough * rough, 0.0004);
     float3x3 t2w = buildTangentBasis(N);
     const uint SAMPLES = 16u;
-    const float GOLDEN = 2.39996323;
     float3 acc = float3(0.0);
     float w_tot = 0.0;
 

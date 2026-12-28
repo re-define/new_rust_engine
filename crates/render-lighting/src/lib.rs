@@ -330,6 +330,17 @@ impl RenderSystem for Gtao {
         };
         images.push(RdgImageAccess::all(out, RdgUsage::ComputeStorageWrite));
         let vis = rdg.track_buffer(t.vis64_buf.handle);
+        let mut buffers = vec![(vis, RdgBufferUsage::ComputeStorageRead)];
+        if matches!(self, Self::Sample) {
+            buffers.push((
+                rdg.track_buffer(t.hiz_pyramid_buf.handle),
+                RdgBufferUsage::ComputeStorageRead,
+            ));
+            buffers.push((
+                rdg.track_buffer(env.frame_buffers().vis_frame_buf.handle),
+                RdgBufferUsage::ComputeStorageRead,
+            ));
+        }
         let target = rdg.image_info(out);
         let (half_w, half_h) = (target.extent.width, target.extent.height);
         let pc = GtaoPush {
@@ -348,7 +359,7 @@ impl RenderSystem for Gtao {
             name,
             RdgQueue::AsyncCompute,
             images,
-            vec![(vis, RdgBufferUsage::ComputeStorageRead)],
+            buffers,
             GpuCommand::compute(pipeline, &pc, [half_w.div_ceil(8), half_h.div_ceil(8), 1]),
             false,
         );

@@ -6,6 +6,7 @@
 //   outputting `.r = ambient_occlusion` and `.gba = world_space_bent_normal`!
 // - Followed by a 3×3 depth-normal edge-stopping bilateral blur eliminating all spatial noise!
 import core.common;
+#include "sampling/sequence.slang"
 
 struct GtaoPush {
     uint64_t camera_bda;
@@ -22,14 +23,32 @@ struct GtaoPush {
 
 [[vk::push_constant]] ConstantBuffer<GtaoPush> pc;
 
-float ignNoise(uint2 p) {
-    return frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
-}
-
 float loadDepthFull(uint2 full_px) {
     uint2 q = clamp(full_px, uint2(0u), uint2(pc.full_w - 1u, pc.full_h - 1u));
     uint64_t v = ((uint64_t*)pc.vis64_bda)[q.y * pc.full_w + q.x];
     return (v == 0ull) ? 0.0 : asfloat(uint(v >> 32ull));
+}
+
+// Sample HZB nearest-depth pyramid mip 0/1 for wide GTAO horizon steps (8x-32x smaller L2 footprint!),
+// falling back to exact full-resolution `vis64` for tight local steps.
+float sampleGtaoDepth(uint64_t near_bda, float2 s_uv, float r_px, out float2 out_snapped_uv) {
+    float2 full_sz = float2(pc.full_w, pc.full_h);
+    float2 inv_full = 1.0 / full_sz;
+    if (near_bda != 0ull && r_px >= 6.0) {
+        uint2 sz0 = max((uint2(pc.full_w, pc.full_h) + 1u) >> 1u, uint2(1u, 1u));
+        if (r_px >= 14.0) {
+            uint2 sz1 = max((sz0 + 1u) >> 1u, uint2(1u, 1u));
+            uint2 q1 = min(uint2(s_uv * float2(sz1)), sz1 - 1u);
+            out_snapped_uv = (float2(q1 * 4u) + 2.0) * inv_full;
+            return ((float*)near_bda)[sz0.x * sz0.y + q1.y * sz1.x + q1.x];
+        }
+        uint2 q0 = min(uint2(s_uv * float2(sz0)), sz0 - 1u);
+        out_snapped_uv = (float2(q0 * 2u) + 1.0) * inv_full;
+        return ((float*)near_bda)[q0.y * sz0.x + q0.x];
+    }
+    uint2 s_px = min(uint2(s_uv * full_sz), uint2(pc.full_w - 1u, pc.full_h - 1u));
+    out_snapped_uv = (float2(s_px) + 0.5) * inv_full;
+    return loadDepthFull(s_px);
 }
 
 float3 reconstructViewPos(GpuCamera cam, float2 uv, float rev_z) {
@@ -78,9 +97,10 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID) {
     float focal_px = 0.5 * float(pc.full_h) * abs(cam.proj[1][1]);
     float screen_rad_px = clamp((WORLD_RADIUS * focal_px) / view_z, 4.0, 42.0);
     float2 inv_full = 1.0 / float2(pc.full_w, pc.full_h);
+    uint64_t near_bda = (cam.vis_frame_bda != 0ull) ? (*(GpuVisFrameDesc*)cam.vis_frame_bda).nearest_depth_bda : 0ull;
 
-    float phi_jit = ignNoise(tid.xy) * 3.14159265;
-    float step_jit = ignNoise(tid.xy + uint2(17u, 31u));
+    float phi_jit = interleavedGradient(tid.xy, 0u) * 3.14159265;
+    float step_jit = interleavedGradient(tid.xy + uint2(17u, 31u), 0u);
 
     const int SLICES = 2;
     const int STEPS = 3;
@@ -91,7 +111,12 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID) {
     for (int s = 0; s < SLICES; ++s) {
         float phi = phi_jit + float(s) * (3.14159265 / float(SLICES));
         float2 omega = float2(cos(phi), sin(phi));
-        float3 dir_v = float3(omega.x, omega.y, 0.0);
+        // Align slice direction with view-space axes (Vulkan `proj[1][1] < 0` flips +uv.y -> -Y_view).
+        float3 dir_v = float3(
+            omega.x * (cam.proj[0][0] < 0.0 ? -1.0 : 1.0),
+            omega.y * (cam.proj[1][1] < 0.0 ? -1.0 : 1.0),
+            0.0
+        );
 
         // Project normal onto slice plane `(dir_v, V_v)`
         float3 ortho_dir = dir_v - dot(dir_v, V_v) * V_v;
@@ -117,11 +142,11 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID) {
                 float2 s_uv = uv + omega * (dir_sign * r_px) * inv_full;
                 if (any(s_uv < 0.002) || any(s_uv > 0.998)) continue;
 
-                uint2 s_px = uint2(s_uv * float2(pc.full_w, pc.full_h));
-                float sz = loadDepthFull(s_px);
+                float2 snapped_uv;
+                float sz = sampleGtaoDepth(near_bda, s_uv, r_px, snapped_uv);
                 if (sz <= 1e-6) continue;
 
-                float3 S_v = reconstructViewPos(cam, s_uv, sz);
+                float3 S_v = reconstructViewPos(cam, snapped_uv, sz);
                 float3 diff = S_v - P_v;
                 float dist = length(diff);
                 if (dist < 1e-3) continue;
@@ -157,24 +182,51 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID) {
 
 // =============================================================================
 // Pass 2: Half-Res 3×3 Depth-Normal Edge-Stopping Bilateral Filter (`cs_blur`)
-// Zero-LDS for full SM occupancy + 3 squarings for x^8!
+// 10x10 LDS tile cuts global vis64 + normal + raw-AO texture fetches 5.76x!
 // =============================================================================
+struct GtaoBlurTile {
+    float4 gtao;
+    float3 normal;
+    float  depth; // <= 0 marks sky/invalid
+};
+groupshared GtaoBlurTile sGtaoTile[100];
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void cs_blur(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= pc.half_w || tid.y >= pc.half_h) return;
-    uint2 full_c = min(tid.xy * 2u, uint2(pc.full_w - 1u, pc.full_h - 1u));
-    float cz = loadDepthFull(full_c);
-    float4 center_val = gTextures[pc.in_gtao_slot].Load(int3(tid.xy, 0));
-    if (cz <= 1e-6) {
-        gStorageImages[pc.out_gtao_slot][tid.xy] = float4(1.0, 0.0, 1.0, 0.0);
-        return;
+void cs_blur(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    int2 half_max = int2(int(pc.half_w) - 1, int(pc.half_h) - 1);
+    uint2 full_max = uint2(pc.full_w - 1u, pc.full_h - 1u);
+    int2 tile_origin = int2(gid.xy * 8u) - int2(1, 1);
+
+    for (uint i = lane; i < 100u; i += 64u) {
+        uint ly = i / 10u;
+        uint lx = i - ly * 10u;
+        int2 q = clamp(tile_origin + int2(lx, ly), int2(0, 0), half_max);
+        uint2 fq = min(uint2(q) * 2u, full_max);
+        GtaoBlurTile e;
+        e.gtao = float4(1.0, 0.0, 1.0, 0.0);
+        e.normal = float3(0.0, 1.0, 0.0);
+        e.depth = 0.0;
+        float qz = loadDepthFull(fq);
+        if (qz > 1e-6) {
+            float3 qN;
+            float qr, qa;
+            bool qs;
+            if (unpackGbufNormal(gTextures[pc.gbuf_normal_slot].Load(int3(fq, 0)), qN, qr, qs, qa)) {
+                e.gtao = gTextures[pc.in_gtao_slot].Load(int3(q, 0));
+                e.normal = qN;
+                e.depth = qz;
+            }
+        }
+        sGtaoTile[i] = e;
     }
-    float4 cn_raw = gTextures[pc.gbuf_normal_slot].Load(int3(full_c, 0));
-    float3 cN;
-    float cr, ca;
-    bool cs;
-    if (!unpackGbufNormal(cn_raw, cN, cr, cs, ca)) {
+    GroupMemoryBarrierWithGroupSync();
+
+    if (tid.x >= pc.half_w || tid.y >= pc.half_h) return;
+
+    uint cIdx = (gtid.y + 1u) * 10u + (gtid.x + 1u);
+    GtaoBlurTile center = sGtaoTile[cIdx];
+    if (center.depth <= 1e-6) {
         gStorageImages[pc.out_gtao_slot][tid.xy] = float4(1.0, 0.0, 1.0, 0.0);
         return;
     }
@@ -183,38 +235,27 @@ void cs_blur(uint3 tid : SV_DispatchThreadID) {
     float ao_acc = 0.0;
     float3 bn_acc = float3(0.0);
     float w_sum = 0.0;
-    float inv_z_scale = rcp(max(cz * 0.04, 1e-4));
-    int2 half_max = int2(int(pc.half_w) - 1, int(pc.half_h) - 1);
-    uint2 full_max = uint2(pc.full_w - 1u, pc.full_h - 1u);
+    float inv_z_scale = rcp(max(center.depth * 0.04, 1e-4));
 
     [unroll]
     for (int dy = -1; dy <= 1; ++dy) {
+        uint row = uint(int(gtid.y) + 1 + dy) * 10u + uint(int(gtid.x) + 1);
         [unroll]
         for (int dx = -1; dx <= 1; ++dx) {
-            int2 q = clamp(int2(tid.xy) + int2(dx, dy), int2(0, 0), half_max);
-            uint2 fq = min(uint2(q) * 2u, full_max);
-            float qz = loadDepthFull(fq);
-            if (qz <= 1e-6) continue;
-            float4 qn_raw = gTextures[pc.gbuf_normal_slot].Load(int3(fq, 0));
-            float3 qN;
-            float qr, qa;
-            bool qs;
-            if (!unpackGbufNormal(qn_raw, qN, qr, qs, qa)) continue;
-
-            float dz = abs(qz - cz) * inv_z_scale;
+            GtaoBlurTile nb = sGtaoTile[uint(int(row) + dx)];
+            if (nb.depth <= 1e-6) continue;
+            float dz = abs(nb.depth - center.depth) * inv_z_scale;
             float w_z = exp(-dz * dz);
-            float w_n = saturate(dot(cN, qN));
+            float w_n = saturate(dot(center.normal, nb.normal));
             w_n *= w_n; w_n *= w_n; w_n *= w_n; // x^8 via 3 squarings
             float w = KW[dx + 1] * KW[dy + 1] * w_z * w_n;
-
-            float4 s = gTextures[pc.in_gtao_slot].Load(int3(q, 0));
-            ao_acc += s.r * w;
-            bn_acc += s.gba * w;
+            ao_acc += nb.gtao.r * w;
+            bn_acc += nb.gtao.gba * w;
             w_sum += w;
         }
     }
 
-    float final_ao = (w_sum > 1e-4) ? (ao_acc / w_sum) : center_val.r;
-    float3 final_bn = (w_sum > 1e-4) ? normalize(bn_acc + cN * 1e-3) : cN;
+    float final_ao = (w_sum > 1e-4) ? (ao_acc / w_sum) : center.gtao.r;
+    float3 final_bn = (w_sum > 1e-4) ? normalize(bn_acc + center.normal * 1e-3) : center.normal;
     gStorageImages[pc.out_gtao_slot][tid.xy] = float4(saturate(final_ao), final_bn);
 }

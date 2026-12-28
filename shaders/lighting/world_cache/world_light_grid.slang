@@ -30,8 +30,9 @@ void cs_main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     float reach=bounceRadius+max(0.0,l.pos_and_range.w)+(kind==5u?0.5*l.shape_params.y:0);
     float3 origin=gridOrigin(cam);
     float3 p=l.pos_and_range.xyz-origin;
-    int3 lo=clamp(int3(floor((p-reach)/float(WORLD_LIGHT_CELL))),0,WORLD_GRID-1);
-    int3 hi=clamp(int3(floor((p+reach)/float(WORLD_LIGHT_CELL))),0,WORLD_GRID-1);
+    int3 lo=max(int3(0),int3(floor((p-reach)/float(WORLD_LIGHT_CELL))));
+    int3 hi=min(int3(WORLD_GRID-1),int3(floor((p+reach)/float(WORLD_LIGHT_CELL))));
+    if(any(lo>hi))return;
     uint3 dim=uint3(hi-lo+1);
     float power=dot(l.color_and_power.rgb,float3(0.2126,0.7152,0.0722))*l.color_and_power.w;
     if(power<=0) return;
@@ -41,15 +42,11 @@ void cs_main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     // `dynamicIndex` (prefix-summed by `WorldOccluders` scan) instead of `influenceIndex`
     // (`.structural`), so passing traffic never wipes static GI / Direct / Cache histories.
     if(movable && lane<8u) {
-        int3 dLo=max(0,int3(floor((p-reach)/float(WORLD_LIGHT_CELL))));
-        int3 dHi=min(WORLD_GRID-1,int3(floor((p+reach)/float(WORLD_LIGHT_CELL))));
-        if(all(dLo<=dHi)) {
-            int3 corner=int3(lane,lane>>1,lane>>2)&1;
-            int3 c=dLo+corner*(dHi-dLo+1);
-            if(all(c<WORLD_GRID)) {
-                uint signedHash=(countbits(lane)&1u)!=0u?(0u-revision):revision;
-                InterlockedAdd(grid[dynamicIndex(c)],signedHash);
-            }
+        int3 corner=int3(lane,lane>>1,lane>>2)&1;
+        int3 c=lo+corner*(hi-lo+1);
+        if(all(c<WORLD_GRID)) {
+            uint signedHash=(countbits(lane)&1u)!=0u?(0u-revision):revision;
+            InterlockedAdd(grid[dynamicIndex(c)],signedHash);
         }
     }
     for(uint i=lane;i<dim.x*dim.y*dim.z;i+=64){

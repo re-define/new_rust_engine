@@ -1,5 +1,4 @@
 import core.common;
-#include "core/weather.slang"
 #include "sampling/sequence.slang"
 #include "lighting/world_cache/world_cache.slang"
 #include "sampling/budget.slang"
@@ -71,67 +70,85 @@ void cs_mark(uint3 id:SV_DispatchThreadID) {
 #endif
     [unroll]for(uint j=0;j<8;j++) {
         uint slot=rcIndex(region.cell+rcCorner(j),region.level);
-        InterlockedAdd(rcDemand()[slot],1u);
+        if(WaveActiveAllEqual(slot)) {
+            uint n=WaveActiveCountBits(true);
+            if(WaveIsFirstLane())InterlockedAdd(rcDemand()[slot],n);
+        } else {
+            InterlockedAdd(rcDemand()[slot],1u);
+        }
     }
 }
 
+groupshared uint sRankHist[33]; // [0..15]=rank cost, [16..31]=cold bucket, [32]=cold count
+
 [shader("compute")]
 [numthreads(128,1,1)]
-void cs_rank(uint3 id:SV_DispatchThreadID) {
-    uint slot=id.x;
-    if(slot>=RC_COUNT)return;
-    uint* control=rcControl();
-    rcReady(pc.data)[slot]=0;
-    bool reset=control[3]==1u;
-    if(reset) {
-        if(slot<RC_PAGES)rcFree(pc.data)[slot]=slot+1u;
-        rcCells(pc.data)[slot]=(RcCell)0;
-    }
-    uint demand=rcDemand()[slot];
-    RcCell cell=rcCells(pc.data)[slot];
-    if(demand==0 && cell.page==0)return;
+void cs_rank(uint3 id:SV_DispatchThreadID, uint lane:SV_GroupIndex) {
+    if(lane<33u)sRankHist[lane]=0u;
+    GroupMemoryBarrierWithGroupSync();
 
-    GpuCamera cam=*(GpuCamera*)pc.camera;
-    uint frame=cam.screen_and_counts.w;
-    uint level=slot/RC_CELLS;
-    int3 coord=rcCoord(cam,slot);
-    // Last use governs retention, last trace governs priority. Under
-    // pressure reclaim dormant pages before deferring the visible set.
-    bool retire=demand==0 && (any(cell.cell!=coord) || !rcKeepUnused(frame,cell.lastUse,control[3]==2u));
-    if(cell.page!=0 && retire) {
-        uint free;
-        InterlockedAdd(*rcFreeCount(pc.data),1u,free);
-        rcFree(pc.data)[free]=cell.page;
-        cell=(RcCell)0;
-        rcCells(pc.data)[slot]=cell;
+    uint slot=id.x;
+    uint* control=rcControl();
+    if(slot<RC_COUNT) {
+        rcReady(pc.data)[slot]=0;
+        bool reset=control[3]==1u;
+        if(reset) {
+            if(slot<RC_PAGES)rcFree(pc.data)[slot]=slot+1u;
+            rcCells(pc.data)[slot]=(RcCell)0;
+        }
+        uint demand=rcDemand()[slot];
+        RcCell cell=rcCells(pc.data)[slot];
+        if(demand!=0 || cell.page!=0) {
+            GpuCamera cam=*(GpuCamera*)pc.camera;
+            uint frame=cam.screen_and_counts.w;
+            uint level=slot/RC_CELLS;
+            int3 coord=rcCoord(cam,slot);
+            // Last use governs retention, last trace governs priority. Under
+            // pressure reclaim dormant pages before deferring the visible set.
+            bool retire=demand==0 && (any(cell.cell!=coord) || !rcKeepUnused(frame,cell.lastUse,control[3]==2u));
+            if(cell.page!=0 && retire) {
+                uint free;
+                InterlockedAdd(*rcFreeCount(pc.data),1u,free);
+                rcFree(pc.data)[free]=cell.page;
+                cell=(RcCell)0;
+                rcCells(pc.data)[slot]=cell;
+            }
+            if(cell.page!=0)incrementCounter(pc.feedback,rcMetric(FB_RC_OCCUPIED));
+            if(demand!=0 || cell.page!=0) {
+                float3 origin=rcLocation(cam,coord,level);
+                uint key=structuralIncidentKey(cam,origin);
+                bool valid=cell.page!=0 && cell.updates!=0 && all(cell.cell==coord) && cell.lights==key;
+                // An unmarked neighbor can still contribute to filtering or a finer
+                // gather. Make it available without changing its last-use timestamp.
+                if(valid)rcReady(pc.data)[slot]=cell.page;
+                if(demand!=0) {
+                    incrementCounter(pc.feedback,rcMetric(FB_RC_MARKED));
+                    uint bucket=0;
+                    if(valid) {
+                        incrementCounter(pc.feedback,rcMetric(FB_RC_READY));
+                    } else {
+                        cell.updates=0;
+                        cell.cell=coord;
+                        cell.lights=key;
+                        bucket=rcColdBucket(demand);
+                        InterlockedAdd(sRankHist[16u+bucket],1u);
+                        InterlockedAdd(sRankHist[32u],1u);
+                    }
+                    cell.lastUse=frame;
+                    rcCells(pc.data)[slot]=cell;
+                    uint cost=rcTraceCost(origin);
+                    uint rank=rcRank(valid,level,frame-cell.frame);
+                    rcDemand()[slot]=(bucket<<16)|(rank<<8)|cost;
+                    InterlockedAdd(sRankHist[rank],cost);
+                }
+            }
+        }
     }
-    if(cell.page!=0)incrementCounter(pc.feedback,rcMetric(FB_RC_OCCUPIED));
-    if(demand==0 && cell.page==0)return;
-    float3 origin=rcLocation(cam,coord,level);
-    uint key=structuralIncidentKey(cam,origin);
-    bool valid=cell.page!=0 && cell.updates!=0 && all(cell.cell==coord) && cell.lights==key;
-    // An unmarked neighbor can still contribute to filtering or a finer
-    // gather. Make it available without changing its last-use timestamp.
-    if(valid)rcReady(pc.data)[slot]=cell.page;
-    if(demand==0)return;
-    incrementCounter(pc.feedback,rcMetric(FB_RC_MARKED));
-    uint bucket=0;
-    if(valid) {
-        incrementCounter(pc.feedback,rcMetric(FB_RC_READY));
-    } else {
-        cell.updates=0;
-        cell.cell=coord;
-        cell.lights=key;
-        bucket=rcColdBucket(demand);
-        InterlockedAdd(control[32+bucket],1u);
-        InterlockedAdd(control[25],1u);
-    }
-    cell.lastUse=frame;
-    rcCells(pc.data)[slot]=cell;
-    uint cost=rcTraceCost(origin);
-    uint rank=rcRank(valid,level,frame-cell.frame);
-    rcDemand()[slot]=(bucket<<16)|(rank<<8)|cost;
-    InterlockedAdd(control[8+rank],cost);
+
+    GroupMemoryBarrierWithGroupSync();
+    if(lane<16u && sRankHist[lane]!=0u)InterlockedAdd(control[8u+lane],sRankHist[lane]);
+    else if(lane>=16u && lane<32u && sRankHist[lane]!=0u)InterlockedAdd(control[32u+(lane-16u)],sRankHist[lane]);
+    else if(lane==32u && sRankHist[32u]!=0u)InterlockedAdd(control[25u],sRankHist[32u]);
 }
 [shader("compute")]
 [numthreads(1,1,1)]
@@ -226,12 +243,27 @@ void cs_scatter(uint3 id:SV_DispatchThreadID) {
         uint ref=rcDemand()[slot];
         if(ref==0 || (rcQueue()[ref-1u]&RC_FULL_RATE)==0)continue;
         uint* dst=rcBrdf(ref-1u);
-        [unroll]for(uint j=0;j<3;j++) {
-            InterlockedAdd(dst[j],asuint(a[j]));
-            InterlockedAdd(dst[j+3],asuint(b[j]));
-            InterlockedAdd(dst[j+6],asuint(c[j]));
+        if(WaveActiveAllEqual(ref)) {
+            int3 sa=WaveActiveSum(a);
+            int3 sb=WaveActiveSum(b);
+            int3 sc=WaveActiveSum(c);
+            uint sw=WaveActiveSum(uint(scale));
+            if(WaveIsFirstLane()) {
+                [unroll]for(uint j=0;j<3;j++) {
+                    InterlockedAdd(dst[j],asuint(sa[j]));
+                    InterlockedAdd(dst[j+3],asuint(sb[j]));
+                    InterlockedAdd(dst[j+6],asuint(sc[j]));
+                }
+                InterlockedAdd(dst[9],sw);
+            }
+        } else {
+            [unroll]for(uint j=0;j<3;j++) {
+                InterlockedAdd(dst[j],asuint(a[j]));
+                InterlockedAdd(dst[j+3],asuint(b[j]));
+                InterlockedAdd(dst[j+6],asuint(c[j]));
+            }
+            InterlockedAdd(dst[9],uint(scale));
         }
-        InterlockedAdd(dst[9],uint(scale));
     }
 }
 DiffuseSH rcDistribution(uint job) {
@@ -258,9 +290,19 @@ void cs_tiles(uint3 id:SV_DispatchThreadID) {
         mask=(1u<<RC_TILE_COUNT)-1u;
 #else
         DiffuseSH sh=rcDistribution(job);
-        [unroll]for(uint parent=0;parent<RC_TILE_COUNT;parent++) {
-            float3 d=equalAreaCenter(parent,RC_TILE_SIDE);
-            if(sh.first.w>0 && diffuseDensity(sh,d)>0)mask|=1u<<parent;
+        if(sh.first.w>0) {
+            [unroll]for(uint parent=0;parent<RC_TILE_COUNT;parent++) {
+                uint2 base=uint2(parent%RC_TILE_SIDE,parent/RC_TILE_SIDE)*2u;
+                bool visible=false;
+                [unroll]for(uint c=0;c<4u;c++) {
+                    uint sub=(base.y+(c>>1u))*(2u*RC_TILE_SIDE)+(base.x+(c&1u));
+                    if(diffuseDensity(sh,equalAreaCenter(sub,2u*RC_TILE_SIDE))>0) {
+                        visible=true;
+                        break;
+                    }
+                }
+                if(visible)mask|=1u<<parent;
+            }
         }
 #endif
     }

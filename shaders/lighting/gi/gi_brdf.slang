@@ -1,7 +1,15 @@
 // One 8x8 footprint classifies disocclusion and estimates the directional
 // BRDF. Sharing this read also feeds adaptive world-probe tile requests.
-groupshared DiffuseSH normals[PROBE_RAYS];
-groupshared uint newPixels[PROBE_RAYS];
+groupshared DiffuseSH waveBrdf[8];
+groupshared uint waveYoung[8];
+groupshared uint brdfWaves;
+
+DiffuseSH waveSumDiffuse(DiffuseSH s) {
+    s.first=WaveActiveSum(s.first);
+    s.diagonal=WaveActiveSum(s.diagonal);
+    s.mixed=WaveActiveSum(s.mixed);
+    return s;
+}
 
 DiffuseSH neighborSH(GpuCamera cam,Probe p,uint lane,out uint young) {
     young=0;
@@ -9,8 +17,8 @@ DiffuseSH neighborSH(GpuCamera cam,Probe p,uint lane,out uint young) {
     int2 offset=lane==36?int2(0):(2*int2(lane&7,lane>>3)-7)*int(PROBE_SPACING/8);
     uint2 px=uint2(clamp(int2(seedPixel(p,extent.x))+offset,0,extent-1));
     Surface s;
-    if(!loadSurface(cam,px,s))return (DiffuseSH)0;
-    float error=dot(s.p-p.position,s.n)/p.depth;
+    if(!loadSurface(cam,px,s) || !any(s.diffuse>0))return (DiffuseSH)0;
+    float error=max(abs(dot(s.p-p.position,s.n)),abs(dot(s.p-p.position,p.normal)))/p.depth;
     if(lane!=36 && exp2(-10000.*error*error)<=0.01)return (DiffuseSH)0;
     float4 motion=gTextures[pc.motion].Load(int3(px,0));
     GatherHistory old=reprojectGather(cam,px,s,motion,historyLighting(cam,s.p));
@@ -35,21 +43,27 @@ void cs_brdf(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     Probe* probes=(Probe*)pc.probes;
     Probe p=probes[index];
     if(p.depth<=0)return;
+    if(lane==0)brdfWaves=0;
     uint young;
-    normals[lane]=neighborSH(cam,p,lane,young);
-    newPixels[lane]=young;
+    DiffuseSH sh=waveSumDiffuse(neighborSH(cam,p,lane,young));
+    uint ySum=WaveActiveSum(young);
     GroupMemoryBarrierWithGroupSync();
-    [unroll]for(uint step=32;step!=0;step>>=1) {
-        if(lane<step) {
-            normals[lane]=addDiffuse(normals[lane],normals[lane+step]);
-            newPixels[lane]+=newPixels[lane+step];
-        }
-        GroupMemoryBarrierWithGroupSync();
+    if(WaveIsFirstLane()) {
+        uint slot;
+        InterlockedAdd(brdfWaves,1u,slot);
+        waveBrdf[slot]=sh;
+        waveYoung[slot]=ySum;
     }
+    GroupMemoryBarrierWithGroupSync();
     if(lane==0) {
-        DiffuseSH sh=normals[0];
-        if(newPixels[0]>=0.4*sh.first.w)probes[index].flagsAndSpeed=p.flagsAndSpeed|PROBE_YOUNG;
-        if(foliageProbe(p))sh.first.w=-sh.first.w;
-        probeDistributions(pc.rayLights)[index]=sh;
+        DiffuseSH total=waveBrdf[0];
+        uint totalYoung=waveYoung[0];
+        [loop]for(uint j=1;j<brdfWaves;j++) {
+            total=addDiffuse(total,waveBrdf[j]);
+            totalYoung+=waveYoung[j];
+        }
+        if(totalYoung>=0.4*total.first.w)probes[index].flagsAndSpeed=p.flagsAndSpeed|PROBE_YOUNG;
+        if(foliageProbe(p))total.first.w=-total.first.w;
+        probeDistributions(pc.rayLights)[index]=total;
     }
 }

@@ -65,7 +65,7 @@ void cs_seed_occluded(uint3 tid : SV_DispatchThreadID) {
 // Entry 2: Initialize Level 0..6 PatchSplit Indirect Arguments
 // =============================================================================
 [shader("compute")]
-[numthreads(8, 1, 1)]
+[numthreads(32, 1, 1)]
 void cs_init_args(uint3 gtid : SV_GroupThreadID) {
     uint lvl = gtid.x;
     if (lvl > TESS_MAX_PATCH_SPLIT_LEVELS) return;
@@ -267,12 +267,23 @@ void cs_patch_split(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) 
 
         if (visible && occluded) {
             if (pass_bit == 0u) {
-                uint occ_off = 0u;
-                InterlockedAdd(args[CARGS_TESS_QUEUE_STATE + 1u], 1u, occ_off);
+                uint occ_cnt = WaveActiveCountBits(true);
+                uint occ_pref = WavePrefixCountBits(true);
+                uint occ_base = 0u;
+                if (WaveIsFirstLane()) {
+                    InterlockedAdd(args[CARGS_TESS_QUEUE_STATE + 1u], occ_cnt, occ_base);
+                    uint accepted = min(occ_cnt, TESS_MAX_OCCLUDED_PATCHES - min(occ_base, TESS_MAX_OCCLUDED_PATCHES));
+                    if (accepted < occ_cnt) {
+                        uint ovf = occ_cnt - accepted;
+                        InterlockedAdd(args[CARGS_TESS_QUEUE_STATE + 3u], ovf);
+                        InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], ovf);
+                    }
+                    InterlockedAdd(args[CARGS_STAT_TESS_OCCLUDED_PATCHES], occ_cnt);
+                }
+                uint occ_off = WaveReadLaneFirst(occ_base) + occ_pref;
                 if (occ_off < TESS_MAX_OCCLUDED_PATCHES) {
                     occluded_patches[occ_off] = encoded;
                 }
-                InterlockedAdd(args[CARGS_STAT_TESS_OCCLUDED_PATCHES], 1u);
             }
         } else if (visible) {
             float low_tess_dist = calcDisplacementLowTessDistance(cam, mat, inst_scale);
@@ -309,18 +320,32 @@ void cs_patch_split(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) 
 
             if (!needs_split) {
                 // Leaf Visible Patch (UE6 `NANITE_TESSELLATION_PATCH_REFS = 1`):
-                // Store rotated `encoded` back in `SplitWorkQueue[queue_offset]` and emit 8-byte ref!
-                uint vis_off = 0u;
-                InterlockedAdd(args[vis_args_word + 3u], 1u, vis_off);
-                if (vis_off < pc.max_visible_patches) {
+                // Wave-coalesce queue reservation, indirect publish, and telemetry stats.
+                uint vis_cnt = WaveActiveCountBits(true);
+                uint vis_pref = WavePrefixCountBits(true);
+                uint vis_base = 0u;
+                if (WaveIsFirstLane()) {
+                    InterlockedAdd(args[vis_args_word + 3u], vis_cnt, vis_base);
+                    uint accepted = min(vis_cnt, pc.max_visible_patches - min(vis_base, pc.max_visible_patches));
+                    if (accepted > 0u) {
+                        publishGridIndirect(args + vis_args_word, vis_base + accepted - 1u);
+                        InterlockedAdd(args[CARGS_STAT_TESS_VISIBLE_PATCHES], accepted);
+                    }
+                    if (accepted < vis_cnt) {
+                        uint ovf = vis_cnt - accepted;
+                        InterlockedAdd(args[CARGS_TESS_QUEUE_STATE + 3u], ovf);
+                        InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], ovf);
+                    }
+                }
+                uint vis_off = WaveReadLaneFirst(vis_base) + vis_pref;
+                bool kept = vis_off < pc.max_visible_patches;
+                if (kept) {
                     split_queue[queue_offset] = encoded;
                     visible_patches[vis_off] = uint2(queue_offset, tp.getPattern());
-                    publishGridIndirect(args + vis_args_word, vis_off);
-                    InterlockedAdd(args[CARGS_STAT_TESS_VISIBLE_PATCHES], 1u);
-                    InterlockedAdd(args[CARGS_STAT_TESS_PATCH_TRIS], tp.getNumTris());
-                } else {
-                    InterlockedAdd(args[CARGS_TESS_QUEUE_STATE + 3u], 1u);
-                    InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], 1u);
+                }
+                uint wave_tris = WaveActiveSum(kept ? tp.getNumTris() : 0u);
+                if (WaveIsFirstLane() && wave_tris > 0u) {
+                    InterlockedAdd(args[CARGS_STAT_TESS_PATCH_TRIS], wave_tris);
                 }
             } else {
                 num_children = tp.getNumTris();
@@ -366,17 +391,27 @@ void cs_patch_split(uint3 groupID : SV_GroupID, uint3 gtid3 : SV_GroupThreadID) 
                   && child_enc.z == parent_enc.z
                   && child_enc.w == parent_enc.w);
             if (valid_child) {
-                uint write_off = 0u;
-                InterlockedAdd(args[state_word], 1u, write_off);
+                uint child_cnt = WaveActiveCountBits(true);
+                uint child_pref = WavePrefixCountBits(true);
+                uint child_base = 0u;
+                if (WaveIsFirstLane()) {
+                    InterlockedAdd(args[state_word], child_cnt, child_base);
+                    uint accepted = min(child_cnt, pc.max_split_patches - min(child_base, pc.max_split_patches));
+                    if (accepted > 0u) {
+                        uint next_base = 0u;
+                        InterlockedAdd(args[next_off + 3u], accepted, next_base);
+                        uint groups = (next_base + accepted + 31u) / 32u;
+                        InterlockedMax(args[next_off + 0u], groups);
+                    }
+                    if (accepted < child_cnt) {
+                        uint ovf = child_cnt - accepted;
+                        InterlockedAdd(args[CARGS_TESS_QUEUE_STATE + 3u], ovf);
+                        InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], ovf);
+                    }
+                }
+                uint write_off = WaveReadLaneFirst(child_base) + child_pref;
                 if (write_off < pc.max_split_patches) {
                     split_queue[write_off] = child_enc;
-                    uint next_total = 0u;
-                    InterlockedAdd(args[next_off + 3u], 1u, next_total);
-                    uint groups = (next_total + 1u + 31u) / 32u;
-                    InterlockedMax(args[next_off + 0u], groups);
-                } else {
-                    InterlockedAdd(args[CARGS_TESS_QUEUE_STATE + 3u], 1u);
-                    InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], 1u);
                 }
             }
         }

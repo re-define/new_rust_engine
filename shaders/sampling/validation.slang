@@ -32,8 +32,8 @@ bool validPixels(GpuCamera cam,uint64_t previous,uint mode) {
     return validSignal(cam,pixelMeta(previous,cam),mode);
 }
 uint packGuide(float z,float tag,uint age) {
-    if(z<=0 || z>65504 || tag<=0 || age==0)return 0;
-    return packPair(float2(z,0))|((uint(tag)-1u)<<16)|(min(age,31u)<<27);
+    if(!(z>0 && z<=65504) || !(tag>=1 && tag<=2048) || age==0)return 0;
+    return packPair(float2(z,0))|(((uint(tag)-1u)&2047u)<<16)|(min(age,31u)<<27);
 }
 
 // Motion stores unjittered current UV minus previous UV. The raster

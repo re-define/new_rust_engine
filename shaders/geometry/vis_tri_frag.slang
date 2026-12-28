@@ -31,6 +31,9 @@ struct ClusterOpaqueFragIn {
 };
 
 void drawClusterMasked<let AUDIT : bool>(ClusterVisFragIn inp) {
+    // Evaluate quad screen-space derivatives before any conditional `discard` (SPIR-V uniform quad rule).
+    float2 duv_dx = ddx(inp.uv);
+    float2 duv_dy = ddy(inp.uv);
     uint2 px = uint2(inp.clip_pos.xy);
     if (!hlodCovers(inp.vis_meta.z, px)) discard;
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
@@ -38,7 +41,7 @@ void drawClusterMasked<let AUDIT : bool>(ClusterVisFragIn inp) {
     uint64_t fb = 0;
     if (AUDIT) fb = ((GpuVisFrameDesc*)cam.vis_frame_bda)->feedback_bda;
     if (mat.pbr_params.z > 0.0) {
-        bool reject = coverage(cam, pc.vt_table_bda, mat, inp.uv, ddx(inp.uv), ddy(inp.uv)) < mat.pbr_params.z;
+        bool reject = coverage(cam, pc.vt_table_bda, mat, inp.uv, duv_dx, duv_dy) < mat.pbr_params.z;
         if (AUDIT) {
             auditSum(fb, FB_AUDIT_HW_MASK, 1);
             auditSum(fb, FB_AUDIT_HW_MASK_REJECT, uint(reject));

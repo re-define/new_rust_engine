@@ -32,7 +32,7 @@ struct GiPush {
     indirect: u32,
     gbuf: u32,
     noise: u32,
-    _pad: u32,
+    sky: u32,
     motion: u32,
     phase: u32,
 }
@@ -262,7 +262,7 @@ impl RenderSystem for Gi12 {
             gbuf: bb.gbuffer_slots(rdg),
             motion: rdg.image_info(bb.motion_vectors).sampled_slot,
             noise: scene.shared.lighting_luts.blue_noise,
-            _pad: 0,
+            sky: u32::MAX,
             phase: 0,
         };
         let mut images = vec![];
@@ -368,6 +368,11 @@ impl RenderSystem for Gi12 {
                     buffers.push((c.id, Read));
                 }
                 let is_bounce = matches!(self, Bounce);
+                if is_bounce {
+                    let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
+                    pc.sky = rdg.image_info(sky.prefilter).sampled_slot;
+                    images.push(Image::all(sky.prefilter, Usage::ShaderSampledRead));
+                }
                 let (label, queue) = if is_bounce {
                     buffers.extend([(bounces.id, Read), (work.id, Read), (rays.id, Both)]);
                     ("GiTraceBounces", bounces.id)

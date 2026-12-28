@@ -62,7 +62,7 @@ uint structuralIncidentKey(GpuCamera cam,float3 p) {
 }
 
 float3 limitRadiance(float3 rgb) {
-    rgb=max(0.0,rgb);
+    rgb=all(isfinite(rgb))?max(0.0,rgb):float3(0.0);
     return rgb * (32.0/max(32.0,max(rgb.x,max(rgb.y,rgb.z))));
 }
 // Preserve the receiver signature separately. An indirect light source can

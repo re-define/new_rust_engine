@@ -117,7 +117,11 @@ float3 gatherRay(GpuCamera cam,GatherRay ray,bool continuation,out uint source,o
             incrementCounter(feedback,FB_GI_HW_RESUME);
             found=closestSurfaceFrom(cam,pc.bindings,pc.tlas,origin,dir,limit,RC_EXTENT,PROBE_CONE,hit);
         }
-        if(!found || !decodeHit(cam,hit,origin,dir,target,screen,direct))return 0;
+        if(!found) {
+            if(continuation && pc.sky!=0xffffffffu)return sampleSkyPrefilter(pc.sky,dir,0.0);
+            return 0;
+        }
+        if(!decodeHit(cam,hit,origin,dir,target,screen,direct))return 0;
         if(!continuation && screen)incrementCounter(feedback,FB_GI_HW_REPROJECT);
 #else
         return 0;
@@ -185,8 +189,10 @@ void cs_trace(uint3 id:SV_DispatchThreadID) {
     float3 value=gatherRay(cam,ray,continuation,source,distance);
     uint2* samples=(uint2*)pc.rayLights;
     if(continuation) {
-        float3 first=unpackRadiance(samples[ray.output].x);
-        samples[ray.output].x=packRadiance(first+ray.weight*value);
+        if(any(value>0.0)) {
+            float3 first=unpackRadiance(samples[ray.output].x);
+            samples[ray.output].x=packRadiance(first+ray.weight*value);
+        }
         return;
     }
     samples[index]=uint2(packRadiance(value),packPair(float2(ray.area,distance)));

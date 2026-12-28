@@ -18,13 +18,13 @@ struct FarLighting {
 // project into the already tested segment or still contain edited lighting.
 // Sky misses have a real interpolation weight, but the ambient pass already
 // accounts for their energy. Reflection callers retain their own sky term.
-// Reproject onto a sphere centered at the probe. This is a change of
-// solid angle; only radiance gets the Jacobian, never distance/visibility.
-float3 rcParallax(float3 bias,float3 dir,float radius,out float correction) {
+// Reproject onto a sphere centered at the probe to account for parallax.
+// Radiance `L` is invariant along a ray (a per-steradian density, not a differential
+// measure `L dOmega`), so do NOT multiply radiance by a solid-angle Jacobian.
+float3 rcParallax(float3 bias,float3 dir,float radius) {
     float b=dot(dir,bias);
     float h=sqrt(max(0.0,radius*radius-dot(bias,bias)+b*b));
     float t=h-b;
-    correction=t*t/max(1.e-6,radius*h);
     return bias+dir*t;
 }
 // One border texel is implicit. Wrapping each bilinear tap across the
@@ -43,8 +43,7 @@ bool rcInterpolate(GpuCamera cam,uint64_t data,RcRegion region,float3 p,float3 d
         if(page==0)continue;
         RcPage* tile=rcPage(data,page);
         float3 origin=rcLocation(cam,coord,region.level);
-        float correction;
-        float3 projected=rcParallax(p-origin,dir,1.5*rcMinimum(region.level),correction);
+        float3 projected=rcParallax(p-origin,dir,1.5*rcMinimum(region.level));
         float2 q=equalAreaUV(projected)*RC_RES-0.5;
         int2 lower=int2(floor(q));
         float2 f=frac(q);
@@ -61,9 +60,10 @@ bool rcInterpolate(GpuCamera cam,uint64_t data,RcRegion region,float3 p,float3 d
             float dist=dot(hit-p,dir);
             if(dist<nearDistance-0.45*step || dist>extent ||
                rcLightTag(cam,hit)!=(sample.depthKey>>16))continue;
-            float3 value=unpackRadiance(sample.bounce);
-            if(reflection)value+=unpackRadiance(sample.sky);
-            result.radiance+=weight*value*correction;
+            // On surface hits (`d > 0`), `sample.sky` is 2nd-bounce sky reflected off the hit
+            // surface (matching WorldCache `l.outgoing` & `irradiance_filter.slang`), never primary sky!
+            float3 value=unpackRadiance(sample.bounce)+unpackRadiance(sample.sky);
+            result.radiance+=weight*value;
             result.distance+=weight*dist;
             result.hitWeight+=weight;
             total+=weight;

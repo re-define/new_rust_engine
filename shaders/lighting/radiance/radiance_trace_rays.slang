@@ -2,7 +2,6 @@
 // Zero material VM, WorldCache, light grid, or nested shadowRay VGPRs.
 // Sky misses (~30%) and IrradianceField backfaces resolve immediately.
 import core.common;
-#include "sampling/sequence.slang"
 #include "sampling/metrics.slang"
 #include "lighting/world_cache/world_lights.slang"
 #include "lighting/radiance/probe_volume.slang"
@@ -44,15 +43,31 @@ void cs_trace_rays(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     }
 
     bool fieldThin = false;
-#ifdef IRRADIANCE_FIELD
+    if (pc.bindings == 0 || hit.instance >= *(uint*)pc.bindings) {
+        RcRay invalid = (RcRay)0;
+        invalid.depthKey = 65535u;
+        writeRcRaw(job, ray, fine, invalid);
+        return;
+    }
     RayBinding binding = ((RayBinding*)pc.bindings)[hit.instance + 1];
     GpuMaterial material = ((GpuMaterial*)cam.cull_materials_bda)[binding.material];
-    if ((material.extra_slots.w & MAT_FLAG_DOUBLE_SIDED) != 0u) {
+    bool doubleSided = (material.extra_slots.w & MAT_FLAG_DOUBLE_SIDED) != 0u;
+#ifdef IRRADIANCE_FIELD
+    if (doubleSided) {
         fieldThin = true;
     } else if (!hit.front) {
         RcRay back = (RcRay)0;
         back.depthKey = rcDepthKey(cam, origin + d * hit.t, hit.t) | FIELD_BACK;
         writeRcRaw(job, ray, fine, back);
+        return;
+    }
+#else
+    if (!doubleSided && !hit.front) {
+        // Reject single-sided interior backfaces in Directional RadianceCache too so probes
+        // embedded inside walls never leak sky/sunlight into GI!
+        RcRay invalid = (RcRay)0;
+        invalid.depthKey = 65535u;
+        writeRcRaw(job, ray, fine, invalid);
         return;
     }
 #endif
@@ -74,6 +89,8 @@ void cs_trace_rays(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         pending._pad = 0;
         rcPendingHits()[dst] = pending;
     } else {
-        writeRcRaw(job, ray, fine, (RcRay)0);
+        RcRay invalid = (RcRay)0;
+        invalid.depthKey = 65535u;
+        writeRcRaw(job, ray, fine, invalid);
     }
 }

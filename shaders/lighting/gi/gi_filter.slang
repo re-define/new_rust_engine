@@ -32,12 +32,14 @@ void cs_scatter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     uint dstBin=scatterBin(job.y,job.z,phase,dither);
 
     float cap=10./lightingExposure(cam,pc.scratch,(cam.camera_flags&CAMERA_FLAG_RESET_HISTORY)!=0);
-    float3 rgb=unpackRadiance(hit.x)*info.x;
+    float3 raw=unpackRadiance(hit.x);
+    float peak=max(raw.x,max(raw.y,raw.z));
+    float3 clamped=peak>cap?raw*(cap/peak):raw;
+    float3 rgb=clamped*info.x;
     // Allow for all 64 lanes contributing to a single bin. Use the
     // largest float below 2^26 to avoid overflowing the uint accumulator.
     const float maxContribution=67108860.;
-    float peak=max(rgb.x,max(rgb.y,rgb.z));
-    uint3 energy=uint3(min(rgb*(maxContribution/max(peak,cap)),maxContribution));
+    uint3 energy=uint3(min(rgb*(maxContribution/cap),maxContribution));
     InterlockedAdd(energyR[dstBin],energy.r);
     InterlockedAdd(energyG[dstBin],energy.g);
     InterlockedAdd(energyB[dstBin],energy.b);
@@ -98,6 +100,48 @@ ProbeTap matchProbe(GpuCamera cam,uint lane,Probe center,uint2 grid) {
     return result;
 }
 
+DirectionBin filterProbeBin(
+    GpuCamera cam, uint2 grid, uint index, uint lane, uint phase,
+    Probe p, DirectionTile* src, DirectionTile* dst
+) {
+    uint4 guide=src[index].guide;
+    if(lane==0)dst[index].guide=guide;
+    bool dynamic=(guide.x&PROBE_MOVING)!=0;
+    bool relaxed=dynamic || (guide.x&PROBE_DISOCCLUDED)!=0;
+    uint count=dynamic?12u:4u;
+    if(lane<count)neighbors[lane]=matchProbe(cam,lane,p,grid);
+    GroupMemoryBarrierWithGroupSync();
+
+    DirectionBin center=src[index].bins[lane];
+    float3 axis=screenLayout.baseDirection(lane);
+    float depth=binArea(center)>0?hitDistance(center):-1;
+    float total=depth>=0?1:0;
+    float3 sum=binValue(center)*total;
+    float distSum=0;
+    [loop]for(uint j=0;j<count;j++) {
+        ProbeTap neighbor=neighbors[j];
+        if(neighbor.weight<=0)continue;
+        DirectionBin tap=src[neighbor.index].bins[lane];
+        if(binArea(tap)<=0)continue;
+        float tapDist=hitDistance(tap);
+        float w=neighbor.weight*probeHitAgreement(axis,neighbor.delta,depth,tapDist,relaxed);
+        sum+=w*binValue(tap);
+        distSum+=w*tapDist;
+        total+=w;
+    }
+
+    // Preserve donor-filled bins across subsequent filter passes with valid
+    // filtered distance and minimum quarter-cell area; keep measured rays intact.
+    uint2 coord=uint2(index%grid.x,index/grid.x)*8+uint2(lane&7u,lane>>3);
+    float noise=blueScalar(pc.noise,coord,(cam.screen_and_counts.w&7u)+phase+10u);
+    if(depth<0 && total>0) {
+        center=encodeBin(0,distSum/total,0.25,0);
+    }
+    center.color=packRadiance(sum/max(total,1.e-6),noise);
+    dst[index].bins[lane]=center;
+    return center;
+}
+
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_filter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
@@ -108,39 +152,9 @@ void cs_filter(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     Probe p=((Probe*)pc.probes)[index];
     DirectionTile* src=directionTiles(pc.historySrc);
     DirectionTile* dst=directionTiles(pc.historyDst);
-    if(pc.phase==3 && index==0 && lane==0)
-        stampSignal(cam,(uint*)pc.historyDst,traceMode(cam));
     if(p.depth<=0) {
         if(lane==0)dst[index].guide=0;
         return;
     }
-    uint4 guide=src[index].guide;
-    if(lane==0)dst[index].guide=guide;
-    bool dynamic=(guide.x&PROBE_MOVING)!=0;
-    bool relaxed=dynamic || (guide.x&PROBE_DISOCCLUDED)!=0;
-    uint count=dynamic?12u:4u;
-    if(lane<count)neighbors[lane]=matchProbe(cam,lane,p,grid);
-    GroupMemoryBarrierWithGroupSync();
-
-    DirectionBin center=src[index].bins[lane];
-    float3 axis=probeRay(lane,0,probePhase(cam,p,grid,pc.noise));
-    float depth=binArea(center)>0?hitDistance(center):-1;
-    float total=depth>=0?1:0;
-    float3 sum=binValue(center)*total;
-    [loop]for(uint j=0;j<count;j++) {
-        ProbeTap neighbor=neighbors[j];
-        if(neighbor.weight<=0)continue;
-        DirectionBin tap=src[neighbor.index].bins[lane];
-        if(binArea(tap)<=0)continue;
-        float w=neighbor.weight*probeHitAgreement(axis,neighbor.delta,depth,hitDistance(tap),relaxed);
-        sum+=w*binValue(tap);
-        total+=w;
-    }
-
-    // The measured distances remain fixed through the three passes.
-    // Only the filtered radiance feeds the next importance distribution.
-    uint2 coord=uint2(index%grid.x,index/grid.x)*8+uint2(lane&7u,lane>>3);
-    float noise=blueScalar(pc.noise,coord,(cam.screen_and_counts.w&7u)+pc.phase+10u);
-    center.color=packRadiance(sum/max(total,1.e-6),noise);
-    dst[index].bins[lane]=center;
+    filterProbeBin(cam,grid,index,lane,pc.phase,p,src,dst);
 }

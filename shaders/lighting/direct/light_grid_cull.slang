@@ -16,7 +16,7 @@ static const uint WORDS_PER_LANE = LG_MAX_LIGHTS / (32u * 32u);
 // Slim 400 B LDS (down from 8,580 B `sIndices[2048]`) -> 100% SM occupancy on Blackwell!
 groupshared uint sHits[LG_MAX_LIGHTS / 32u];
 groupshared uint sTail[32];
-groupshared uint sWaveSums[2];
+groupshared uint sWaveSums[4];
 groupshared uint sNonEmptyMask;
 groupshared uint sCount;
 
@@ -63,8 +63,30 @@ bool overlaps(GpuCamera cam,GpuLight light,Froxel f,bool coarse) {
     if(kind==5u)r+=0.5*max(light.shape_params.y,0.0);
     // The parent encloses even false positives of the child AABBs. Keep
     // the side-plane tests exclusively at the original fine resolution.
-    return sphereIntersectsAabb(p,r,f.bmin,f.bmax) && (coarse ||
-        (all(p.xy+p.z*f.lo>=-r*f.loLength) && all(p.xy+p.z*f.hi<=r*f.hiLength)));
+    if(!sphereIntersectsAabb(p,r,f.bmin,f.bmax))return false;
+    if(!coarse && !(all(p.xy+p.z*f.lo>=-r*f.loLength) && all(p.xy+p.z*f.hi<=r*f.hiLength)))return false;
+    // One-sided area lights (RectArea/DiskArea) cannot illuminate froxels strictly behind their emitter plane.
+    if((kind==3u || kind==4u) && (uint(light.shape_params.w)&1u)==0u) {
+        float3 d=normalize(mul((float3x3)cam.view,light.dir_and_type.xyz));
+        float3 farCorner=select(d>=0.0,f.bmax,f.bmin);
+        if(dot(farCorner-p,d)<-0.02)return false;
+    } else if(kind==2u) {
+        // Tight spotlight cone-vs-froxel-sphere cull (matches `lightAngularWeight` outer cosine).
+        float cosOuter=light.shape_params.z;
+        if(cosOuter>0.0) {
+            float3 d=normalize(mul((float3x3)cam.view,light.dir_and_type.xyz));
+            float3 fc=0.5*(f.bmin+f.bmax);
+            float fr=length(0.5*(f.bmax-f.bmin))+max(light.shape_params.x,0.05);
+            float3 v=fc-p;
+            float lenSq=dot(v,v);
+            float v1Len=dot(v,d);
+            if(v1Len<-fr || v1Len>r+fr)return false;
+            float sinOuter=sqrt(max(0.0,1.0-cosOuter*cosOuter));
+            float closestDist=cosOuter*sqrt(max(0.0,lenSq-v1Len*v1Len))-v1Len*sinOuter;
+            if(closestDist>fr)return false;
+        }
+    }
+    return true;
 }
 uint parentOffset(uint3 index) {
     uint3 size=(dimensions+pc.parent_width-1u)/pc.parent_width;
@@ -152,8 +174,11 @@ void cs_main(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex) {
         sTail[lane] = lastIdx;
     }
     GroupMemoryBarrierWithGroupSync();
-    if (waveSize < 32u && lane >= waveSize) {
-        first += sWaveSums[0];
+    if (waveSize < 32u) {
+        uint waveIdx = lane / waveSize;
+        for (uint w = 0u; w < waveIdx; ++w) {
+            first += sWaveSums[w];
+        }
     }
     uint end = first + hits;
     if (lane == 31u) {

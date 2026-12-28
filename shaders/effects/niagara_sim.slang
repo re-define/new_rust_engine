@@ -116,16 +116,18 @@ void cs_clear_indirect(uint tid : SV_GroupIndex) {
     buckets->offsets[tid] = 0u;
 
     GpuVfxEmitterDesc* table = (GpuVfxEmitterDesc*)pc.emitter_table_bda;
-    [unroll] for (uint k = 0u; k < 4u; ++k) {
-        uint slot = tid + k * 256u;
-        GpuVfxEmitterDesc em = table[slot];
-        bool isLocal = (em.render_flags.w & 2u) != 0u;
-        em.origin_scale.xyz += pc.cam_shift;
-        if (!isLocal) {
-            em.attractor_pos_strength.xyz += pc.cam_shift;
+    if (any(pc.cam_shift != 0.0)) {
+        [unroll] for (uint k = 0u; k < 4u; ++k) {
+            uint slot = tid + k * 256u;
+            GpuVfxEmitterDesc em = table[slot];
+            bool isLocal = (em.render_flags.w & 2u) != 0u;
+            em.origin_scale.xyz += pc.cam_shift;
+            if (!isLocal) {
+                em.attractor_pos_strength.xyz += pc.cam_shift;
+            }
+            em.curl_ground.w += pc.cam_shift.y;
+            table[slot] = em;
         }
-        em.curl_ground.w += pc.cam_shift.y;
-        table[slot] = em;
     }
 
     AllMemoryBarrierWithGroupSync();
@@ -160,9 +162,11 @@ void cs_spawn(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     bool isStateless = (em.render_flags.w & 4u) != 0u;
 
     for (uint i = lane; i < count; i += 64u) {
-        uint slot;
-        InterlockedAdd(hdr->ring_cursor, 1u, slot);
-        slot &= (VFX_MAX_PARTICLES - 1u);
+        uint waveCnt = WaveActiveCountBits(true);
+        uint wavePref = WavePrefixCountBits(true);
+        uint ringBase = 0u;
+        if (WaveIsFirstLane()) InterlockedAdd(hdr->ring_cursor, waveCnt, ringBase);
+        uint slot = (WaveReadLaneFirst(ringBase) + wavePref) & (VFX_MAX_PARTICLES - 1u);
 
         uint s = isStateless
             ? mixBits(baseSeed ^ (i * 2246822519u))
@@ -214,12 +218,26 @@ void cs_spawn(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         float initAngle = (em.render_flags.z == VFX_ALIGN_EMITTER) ? 0.0 : (vfxRand01(s) * 6.2831853);
 
         bool wasAlive = pool[slot].pos_age.w >= 0.0;
+        if (!wasAlive) {
+            uint addCnt = WaveActiveCountBits(true);
+            uint addPref = WavePrefixCountBits(true);
+            uint addBase = 0u;
+            if (WaveIsFirstLane()) InterlockedAdd(hdr->alive_in_count, addCnt, addBase);
+            uint dst = WaveReadLaneFirst(addBase) + addPref;
+            if (dst >= VFX_MAX_PARTICLES) {
+                // Do not mark `pool[slot]` alive without inserting into `aliveIn` (avoids zombie slots).
+                continue;
+            }
+            aliveIn[dst] = slot;
+        }
 
         GpuVfxParticle p;
         p.pos_age  = float4(pos, 0.0001);
         p.vel_life = float4(vel, life);
         p.size_rot = float4(size, initAngle, rotSpeed, 0.0);
-        uint packedMeta = (emSlot & VFX_EMITTER_SLOT_MASK) | ((em.render_flags.w & 0x7u) << 16u);
+        uint packedMeta = (emSlot & VFX_EMITTER_SLOT_MASK)
+                        | ((em.render_flags.w & 0x7u) << 16u)
+                        | VFX_FLAG_NEW_SPAWN;
         p.meta     = uint4(
             packedMeta,
             s,
@@ -227,14 +245,6 @@ void cs_spawn(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
             packHalf2(float2(b.tint_seed.z, 1.0))
         );
         pool[slot] = p;
-
-        if (!wasAlive) {
-            uint dst;
-            InterlockedAdd(hdr->alive_in_count, 1u, dst);
-            if (dst < VFX_MAX_PARTICLES) {
-                aliveIn[dst] = slot;
-            }
-        }
     }
 }
 
@@ -281,8 +291,11 @@ void cs_simulate(uint3 id : SV_DispatchThreadID) {
     bool hasGround   = (p.meta.x & VFX_FLAG_GROUND_BOUNCE) != 0u;
     bool isLocal     = (p.meta.x & VFX_FLAG_LOCAL_SPACE) != 0u;
     bool isStateless = (p.meta.x & VFX_FLAG_STATELESS) != 0u;
+    bool isNewSpawn  = (p.meta.x & VFX_FLAG_NEW_SPAWN) != 0u;
+    p.meta.x &= ~VFX_FLAG_NEW_SPAWN;
 
-    float3 pos = isLocal ? p.pos_age.xyz : (p.pos_age.xyz + pc.cam_shift);
+    // Newly spawned world-space particles already use current-frame camera-relative emitter origin.
+    float3 pos = (isLocal || isNewSpawn) ? p.pos_age.xyz : (p.pos_age.xyz + pc.cam_shift);
     float3 vortexOrigin = em.origin_scale.xyz;
     float3 attractorPos = em.attractor_pos_strength.xyz;
     float  groundY = em.curl_ground.w;
@@ -345,14 +358,17 @@ void cs_simulate(uint3 id : SV_DispatchThreadID) {
     p.size_rot.y += p.size_rot.z * dt;
     pool[idx] = p;
 
-    // Emit surviving slot into Ping-Pong output list for next frame!
-    uint outIdx;
-    InterlockedAdd(hdr->alive_out_count, 1u, outIdx);
+    // Emit surviving slot into Ping-Pong output list (wave-coalesced atomics!).
+    uint outCnt = WaveActiveCountBits(true);
+    uint outPref = WavePrefixCountBits(true);
+    uint outBase = 0u;
+    if (WaveIsFirstLane()) InterlockedAdd(hdr->alive_out_count, outCnt, outBase);
+    uint outIdx = WaveReadLaneFirst(outBase) + outPref;
     if (outIdx < VFX_MAX_PARTICLES) {
         ((uint*)pc.alive_out_bda)[outIdx] = idx;
     }
 
-    // Emit into render indirect draw list
+    // Emit into render indirect draw list (wave-coalesced counters + depth buckets)
     uint blend = em.render_flags.y & 0xFu;
     if (blend == VFX_BLEND_ALPHA) {
         float3 worldRel = isLocal ? (vortexOrigin + quatRotate(em.rotation, pos)) : pos;
@@ -361,41 +377,58 @@ void cs_simulate(uint3 id : SV_DispatchThreadID) {
         uint bucket = (VFX_ALPHA_DEPTH_BUCKETS - 1u)
                     - min(uint(normLog * float(VFX_ALPHA_DEPTH_BUCKETS - 1u) + 0.5),
                           VFX_ALPHA_DEPTH_BUCKETS - 1u);
-        uint dst;
-        InterlockedAdd(hdr->draw_alpha.instance_count, 1u, dst);
-        VfxAlphaBuckets* buckets = (VfxAlphaBuckets*)pc.alpha_buckets_bda;
-        InterlockedAdd(buckets->counts[bucket], 1u);
-        ((uint2*)pc.alive_alpha_unsorted_bda)[dst] = uint2(idx, bucket);
+        uint aCnt = WaveActiveCountBits(true);
+        uint aPref = WavePrefixCountBits(true);
+        uint aBase = 0u;
+        if (WaveIsFirstLane()) InterlockedAdd(hdr->draw_alpha.instance_count, aCnt, aBase);
+        uint dst = WaveReadLaneFirst(aBase) + aPref;
+        if (dst < VFX_MAX_PARTICLES) {
+            VfxAlphaBuckets* buckets = (VfxAlphaBuckets*)pc.alpha_buckets_bda;
+            if (WaveActiveAllEqual(bucket)) {
+                uint bCnt = WaveActiveCountBits(true);
+                if (WaveIsFirstLane()) InterlockedAdd(buckets->counts[bucket], bCnt);
+            } else {
+                InterlockedAdd(buckets->counts[bucket], 1u);
+            }
+            ((uint2*)pc.alive_alpha_unsorted_bda)[dst] = uint2(idx, bucket);
+        }
     } else {
-        uint dst;
-        InterlockedAdd(hdr->draw_additive.instance_count, 1u, dst);
-        ((uint*)pc.alive_add_bda)[dst] = idx;
+        uint addCnt = WaveActiveCountBits(true);
+        uint addPref = WavePrefixCountBits(true);
+        uint addBase = 0u;
+        if (WaveIsFirstLane()) InterlockedAdd(hdr->draw_additive.instance_count, addCnt, addBase);
+        uint dst = WaveReadLaneFirst(addBase) + addPref;
+        if (dst < VFX_MAX_PARTICLES) {
+            ((uint*)pc.alive_add_bda)[dst] = idx;
+        }
     }
 }
 
-groupshared uint s_alpha_scan[VFX_ALPHA_DEPTH_BUCKETS];
+groupshared uint s_alpha_wave[32];
 
-// 1-workgroup 256-thread exclusive prefix sum converting depth histogram counts -> scatter offsets.
+// 1-workgroup 256-thread subgroup exclusive prefix sum (1 barrier instead of 16!).
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void cs_alpha_prefix(uint tid : SV_GroupIndex) {
     VfxAlphaBuckets* buckets = (VfxAlphaBuckets*)pc.alpha_buckets_bda;
     uint count = buckets->counts[tid];
-    s_alpha_scan[tid] = count;
+    uint excl = WavePrefixSum(count);
+    uint waveSize = WaveGetLaneCount();
+    uint waveIdx = tid / waveSize;
+    if (WaveGetLaneIndex() == waveSize - 1u) {
+        s_alpha_wave[waveIdx] = excl + count;
+    }
     GroupMemoryBarrierWithGroupSync();
 
-    [unroll] for (uint offset = 1u; offset < VFX_ALPHA_DEPTH_BUCKETS; offset <<= 1u) {
-        uint addVal = (tid >= offset) ? s_alpha_scan[tid - offset] : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        s_alpha_scan[tid] += addVal;
-        GroupMemoryBarrierWithGroupSync();
-    }
-
-    buckets->offsets[tid] = s_alpha_scan[tid] - count;
+    uint carry = 0u;
+    for (uint w = 0u; w < waveIdx; ++w) carry += s_alpha_wave[w];
+    buckets->offsets[tid] = excl + carry;
 
     if (tid == 0u) {
         VfxStateHeader* hdr = (VfxStateHeader*)pc.state_bda;
-        uint alphaCount = hdr->draw_alpha.instance_count;
+        uint alphaCount = min(hdr->draw_alpha.instance_count, VFX_MAX_PARTICLES);
+        hdr->draw_alpha.instance_count = alphaCount;
+        hdr->draw_additive.instance_count = min(hdr->draw_additive.instance_count, VFX_MAX_PARTICLES);
         hdr->alpha_scatter_dispatch[0] = (alphaCount + 63u) / 64u;
         hdr->alpha_scatter_dispatch[1] = 1u;
         hdr->alpha_scatter_dispatch[2] = 1u;
@@ -408,7 +441,7 @@ void cs_alpha_prefix(uint tid : SV_GroupIndex) {
 [numthreads(64, 1, 1)]
 void cs_alpha_scatter(uint3 id : SV_DispatchThreadID) {
     VfxStateHeader* hdr = (VfxStateHeader*)pc.state_bda;
-    uint total = hdr->draw_alpha.instance_count;
+    uint total = min(hdr->draw_alpha.instance_count, VFX_MAX_PARTICLES);
     if (id.x >= total) return;
 
     uint2 item = ((uint2*)pc.alive_alpha_unsorted_bda)[id.x];
@@ -416,5 +449,7 @@ void cs_alpha_scatter(uint3 id : SV_DispatchThreadID) {
     VfxAlphaBuckets* buckets = (VfxAlphaBuckets*)pc.alpha_buckets_bda;
     uint dst;
     InterlockedAdd(buckets->offsets[bucket], 1u, dst);
-    ((uint*)pc.alive_alpha_bda)[dst] = item.x;
+    if (dst < VFX_MAX_PARTICLES) {
+        ((uint*)pc.alive_alpha_bda)[dst] = item.x;
+    }
 }

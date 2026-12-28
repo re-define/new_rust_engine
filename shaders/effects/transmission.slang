@@ -118,6 +118,7 @@ bool traverseMedium(GpuCamera cam,Boundary entry,GpuMaterial m,inout float3 dir,
     weight*=inner.transmit*coat*m.medium.x*(1-entry.metal);
     start=entry.p;
     if(!any(weight>1e-5)) return false;
+    bool exited=false;
 #ifdef USE_RAY_QUERY
     RayHit back;
     if(entry.instance!=0xffffffffu && m.medium.w==0) {
@@ -142,12 +143,19 @@ bool traverseMedium(GpuCamera cam,Boundary entry,GpuMaterial m,inout float3 dir,
     } else if(entry.instance!=0xffffffffu && findExit(cam,entry,start,dir,back)) {
         // The mesh may be a much thicker proxy for the same thin sheet.
         start+=dir*back.t;
+        exited=true;
     }
 #endif
     float3 through=slabOffset(inner.direction,n,m.medium.y);
     weight*=beerLambert(m.absorption,length(through))*inner.transmit;
-    float3 lateral=through-dir*(dot(n,through)/min(-0.001,dot(n,dir)));
-    start+=lateral;
+    if(exited) {
+        float3 lateral=through-dir*(dot(n,through)/min(-0.001,dot(n,dir)));
+        start+=lateral;
+    } else {
+        // Single-sided thin sheet or missed back-face: advance strictly past the entry plane
+        // so the continuation ray cannot self-intersect the same glass triangle.
+        start+=through+dir*0.0015;
+    }
     return true;
 }
 
@@ -175,7 +183,7 @@ float3 transmitted(GpuCamera cam,Boundary entry,float3 dir,float rough) {
             if(!hitSurface(cam,pc.bindings,hit,p,dir,s)) return light;
             GpuMaterial next=surfaceMaterial(cam,s.material);
             if(!clearMedium(next))
-                return light+weight*outgoingRadiance(cam,pc.tlas,pc.bindings,pc.skySh,s,
+                return light+weight*outgoingRadiance(cam,pc.tlas,pc.skySh,pc.sky,dir,s,
                     mixBits(asuint(p.x)^asuint(p.y)^asuint(p.z)));
             // Later interfaces contribute their own reflected environment and emission.
             light+=weight*(s.emission+reflectedSky(lobes(next,s.tangent),s.base,s.metal,
@@ -188,7 +196,7 @@ float3 transmitted(GpuCamera cam,Boundary entry,float3 dir,float rough) {
             entry.front=hit.front;
             rough=max(rough,s.rough);
         }
-        return light;
+        return light+weight*sampleSkyPrefilter(pc.sky,dir,rough);
     }
 #endif
     float3 start;

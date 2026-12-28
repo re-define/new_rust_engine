@@ -50,7 +50,8 @@ void emitterContracts(uint* r) {
     r[6]=farRect.area<.001 && distance(sampleRectangle(farRect,0.75),float2(0.55,-0.3))<1.e-4;
     float3 tube=capsuleVector(float3(0,0,4),float3(0,1,0),0.2,1.0,0.5);
     float3 axial=capsuleVector(float3(0,0,4),float3(0,0,1),0.2,1.0,0.5);
-    r[7]=distance(tube,float3(0,0,4))<1.e-4 && distance(axial,float3(0,0,2.8))<1.e-4;
+    float3 corner=capsuleVector(float3(0,0,4),float3(0,1,0),0.2,1.0,float2(0.01,0.01));
+    r[7]=distance(tube,float3(0,0,3.8))<1.e-4 && distance(axial,float3(0,0,2.8))<1.e-4 && length(corner)>2.5;
     GpuLight l=(GpuLight)0;
     l.dir_and_type=float4(0,0,-1,3);
     l.pos_and_range=float4(0,0,4,10);

@@ -65,7 +65,11 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
     {
         float3 abs_wp = mul(model_rel, float4(local_pos, 1.0)).xyz + cam.camera_world_pos.xyz;
         float dh = rvtSampleDisplacementDelta(cam, abs_wp.xz);
-        local_pos += local_nrm * dh;
+        float3 col0 = float3(model_rel[0][0], model_rel[1][0], model_rel[2][0]);
+        float3 col1 = float3(model_rel[0][1], model_rel[1][1], model_rel[2][1]);
+        float3 col2 = float3(model_rel[0][2], model_rel[1][2], model_rel[2][2]);
+        float inst_scale = max(length(col0), max(length(col1), length(col2)));
+        local_pos += local_nrm * (dh * rcp(max(inst_scale, 1e-4)));
     } else if ((mflags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE))
                == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE)
                && v.uv.y > 0.05)
@@ -76,7 +80,7 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint inst_offset : SV_InstanceID) {
         if (trample > 0.01) {
             float bend = trample * v.uv.y;
             local_pos.y *= (1.0 - 0.72 * bend);
-            float3 push_local = mul(transpose((float3x3)model_rel), float3(push_xz.x, 0.0, push_xz.y));
+            float3 push_local = mul(invert3x3((float3x3)model_rel), float3(push_xz.x, 0.0, push_xz.y));
             local_pos += push_local * (0.28 * bend);
         }
     }

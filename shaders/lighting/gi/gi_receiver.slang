@@ -29,7 +29,10 @@ bool loadSurface(GpuCamera cam, uint2 px, out Surface s) {
     if (shading != SHADING_EMITTER) {
         s.emission=coverageEmission(m,key);
         Lobes l=lobes(m,0);
-        s.diffuseScale=(1-metal)*(1-l.transmission)*coatTransmission(l,saturate(dot(s.n,normalize(-s.p))));
+        float ndv=max(dot(s.n,normalize(-s.p)),0.004);
+        float3 f0=baseF0(l,color,metal);
+        float f_dielectric=f0.r+(max(1.0-rough,f0.r)-f0.r)*pow(saturate(1.0-ndv),5.0);
+        s.diffuseScale=(1.0-f_dielectric)*(1.0-metal)*(1.0-l.transmission)*coatTransmission(l,ndv);
         s.diffuse=saturate(color)*s.diffuseScale;
     } else s.emission=color;
     return true;

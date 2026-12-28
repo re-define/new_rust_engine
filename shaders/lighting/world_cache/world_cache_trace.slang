@@ -191,16 +191,29 @@ void cs_direct(uint3 id:SV_DispatchThreadID) {
     if(i>=vertexCount())return;
     WorldVertex* vertices=(WorldVertex*)pc.vertices;
     WorldVertex v=vertices[i];
-    if((v.info&(WC_VERTEX_VALID|WC_TERMINAL))!=WC_VERTEX_VALID)return;
-    if((v.info&WC_VERTEX_OWNER)!=0u) {
+    if((v.info&WC_VERTEX_VALID)==0u)return;
+    bool terminal=(v.info&WC_TERMINAL)!=0u;
+    if(!terminal && (v.info&WC_VERTEX_OWNER)!=0u) {
         uint s=vertexSlot(v);
         if(s<WC_SLOTS && worldRows(pc.cache)[s]==0u) worldKeys(pc.cache)[s]=0u;
     }
 #ifdef USE_RAY_QUERY
     if((v.info&WC_VERTEX_SCREEN)==0) {
+        if(terminal) {
+            // Skip shading if this terminal bounce already has a valid cached WorldCache entry.
+            if(vertexSlot(v)!=WC_SLOT_MASK) {
+                uint other=findWorldRow(pc.cache,v.surface);
+                if(other<WC_CAPACITY) {
+                    RadianceRecord old=lightRecords(pc.cache)[other];
+                    if(old.samples!=0 && old.lights==v.lights && old.outgoing!=0 &&
+                       sameSurface(v.surface,surfaceRecords(pc.cache)[other]))
+                        return;
+                }
+            }
+        }
         GpuCamera cam=*(GpuCamera*)pc.camera;
         SurfaceRecord s=v.surface;
-        float3 direct=diffuseHitLighting<true,true>(cam,pc.tlas,pc.bindings,recordPosition(cam,s),
+        float3 direct=diffuseHitLighting(cam,pc.tlas,recordPosition(cam,s),
             unpackDirection16(s.normal),unpackDirection16(v.normal),unpackRadiance(s.albedo),unpackRadiance(s.emission),i);
         vertices[i].outgoingDirect=packRadiance(direct);
     }

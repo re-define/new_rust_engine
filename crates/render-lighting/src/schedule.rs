@@ -69,7 +69,7 @@ pub fn add_environment_systems(g: &mut RenderSystemGraph) {
     );
     g.add(
         S::new("GtaoSample")
-            .reads(&[prod::Visibility::NAME, prod::GBuffer::NAME])
+            .reads(&[prod::Visibility::NAME, prod::HiZ::NAME, prod::GBuffer::NAME])
             .writes(&[prod::RawAO::NAME]),
         Gtao::Sample,
     );
@@ -546,6 +546,7 @@ fn gather_probes(g: &mut RenderSystemGraph) {
             .reads(&[
                 prod::View::NAME,
                 prod::CloudDensity::NAME,
+                prod::SkyPrefilter::NAME,
                 prod::GiFirstHit::NAME,
                 prod::GiRayQueue::NAME,
                 prod::GiBounceQueue::NAME,

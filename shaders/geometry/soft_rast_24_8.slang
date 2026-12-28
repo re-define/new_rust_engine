@@ -79,9 +79,11 @@ void rasterizeTri24_8<let AUDIT : bool>(
             [unroll]
             for (int j = 0; j < 3; ++j) {
                 if (dx[j] > 0.0) {
-                    x_lo = max(x_lo, int(ceil(-row[j] * inv_dx[j])) - 1);
+                    float f = clamp(-row[j] * inv_dx[j], -2.0, float(span_x + 2));
+                    x_lo = max(x_lo, int(ceil(f)) - 1);
                 } else if (dx[j] < 0.0) {
-                    x_hi = min(x_hi, int(floor(-row[j] * inv_dx[j])) + 1);
+                    float f = clamp(-row[j] * inv_dx[j], -2.0, float(span_x + 2));
+                    x_hi = min(x_hi, int(floor(f)) + 1);
                 } else if (row[j] < 0.0) {
                     empty = true;
                 }

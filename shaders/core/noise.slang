@@ -82,11 +82,12 @@ float hash31(float3 p) {
     return frac((p.x + p.y) * p.z);
 }
 
-/// Smooth 3D value noise in `[0, 1]`.
-float noise3_01(float3 x) {
+/// Smooth 3D value noise in `[0, 1]` and its analytical gradient `out_grad` (24 `hash31` vs 144 for FD curl!).
+float noise3WithGrad(float3 x, out float3 out_grad) {
     float3 i = floor(x);
     float3 f = frac(x);
-    f = f * f * (3.0 - 2.0 * f);
+    float3 u = f * f * (3.0 - 2.0 * f);
+    float3 du = 6.0 * f * (1.0 - f);
     float n000 = hash31(i + float3(0, 0, 0));
     float n100 = hash31(i + float3(1, 0, 0));
     float n010 = hash31(i + float3(0, 1, 0));
@@ -95,11 +96,42 @@ float noise3_01(float3 x) {
     float n101 = hash31(i + float3(1, 0, 1));
     float n011 = hash31(i + float3(0, 1, 1));
     float n111 = hash31(i + float3(1, 1, 1));
-    return lerp(
-        lerp(lerp(n000, n100, f.x), lerp(n010, n110, f.x), f.y),
-        lerp(lerp(n001, n101, f.x), lerp(n011, n111, f.x), f.y),
-        f.z
+
+    float k0 = n000;
+    float k1 = n100 - n000;
+    float k2 = n010 - n000;
+    float k3 = n001 - n000;
+    float k4 = n000 - n100 - n010 + n110;
+    float k5 = n000 - n010 - n001 + n011;
+    float k6 = n000 - n100 - n001 + n101;
+    float k7 = -n000 + n100 + n010 - n110 + n001 - n101 - n011 + n111;
+
+    out_grad = du * float3(
+        k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z,
+        k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x,
+        k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y
     );
+    return k0 + k1 * u.x + k2 * u.y + k3 * u.z
+         + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x + k7 * u.x * u.y * u.z;
+}
+
+/// Smooth 3D value noise in `[0, 1]`.
+float noise3_01(float3 x) {
+    float3 _g;
+    return noise3WithGrad(x, _g);
+}
+
+/// 4-octave 3D FBM in `[0, 1]` (seamless on cylindrical/spherical coordinates!).
+float fbm3(float3 p) {
+    float v = 0.0;
+    float a = 0.5;
+    [unroll]
+    for (int i = 0; i < 4; ++i) {
+        v += a * noise3_01(p);
+        p = p * 2.03 + float3(13.7, 29.1, 47.3);
+        a *= 0.5;
+    }
+    return v;
 }
 
 /// Smooth 3D signed value noise in `[-1, 1]`.
@@ -107,20 +139,14 @@ float noise3(float3 x) {
     return noise3_01(x) * 2.0 - 1.0;
 }
 
-float3 potential3(float3 p) {
-    return float3(
-        noise3(p),
-        noise3(p + float3(19.19, 47.31, 11.73)),
-        noise3(p + float3(73.13, 29.41, 61.17))
-    );
-}
-
+/// Exact divergence-free analytical 3D Curl Noise (3 noise+grad evals = 24 hashes vs 144 finite-diff hashes!).
 float3 curlNoise3(float3 p) {
-    const float e = 0.08;
-    float3 dx = (potential3(p + float3(e, 0, 0)) - potential3(p - float3(e, 0, 0))) / (2.0 * e);
-    float3 dy = (potential3(p + float3(0, e, 0)) - potential3(p - float3(0, e, 0))) / (2.0 * e);
-    float3 dz = (potential3(p + float3(0, 0, e)) - potential3(p - float3(0, 0, e))) / (2.0 * e);
-    return float3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x);
+    float3 gx, gy, gz;
+    noise3WithGrad(p, gx);
+    noise3WithGrad(p + float3(19.19, 47.31, 11.73), gy);
+    noise3WithGrad(p + float3(73.13, 29.41, 61.17), gz);
+    // Scale by 2.0 to match signed `noise3 = 2 * noise3_01 - 1` potential amplitude.
+    return 2.0 * float3(gz.y - gy.z, gx.z - gz.x, gy.x - gx.y);
 }
 
 #endif

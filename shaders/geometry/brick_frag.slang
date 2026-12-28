@@ -17,14 +17,13 @@ struct BrickMeshPush {
 
 struct BrickFragIn {
     float4 fragCoord : SV_Position;
-    [[vk::location(0)]] nointerpolation float4 grid_eye_size : LOC0;
+    [[vk::location(0)]] nointerpolation float3 grid_eye : LOC0;
     [[vk::location(1)]] nointerpolation float3 ray_x : LOC1;
     [[vk::location(2)]] nointerpolation float3 ray_y : LOC2;
     [[vk::location(3)]] nointerpolation float3 ray_center : LOC3;
-    [[vk::location(4)]] nointerpolation uint4 rev_occ_bounds_off : LOC4;
-    [[vk::location(5)]] nointerpolation uint2 vis_meta : LOC5;
-    [[vk::location(6)]] nointerpolation float4 depth_row : LOC6;
-    [[vk::location(7)]] nointerpolation float4 w_row : LOC7;
+    [[vk::location(4)]] nointerpolation uint4 rev_occ_bounds_vis : LOC4;
+    [[vk::location(5)]] nointerpolation float4 depth_row : LOC5;
+    [[vk::location(6)]] nointerpolation float4 w_row : LOC6;
 };
 
 struct BrickDepthOut {
@@ -34,11 +33,11 @@ struct BrickDepthOut {
 [shader("fragment")]
 BrickDepthOut fs_main(BrickFragIn inp) {
     uint2 pixel = uint2(inp.fragCoord.xy);
-    if (!hlodCovers(inp.vis_meta.y, pixel)) discard;
-    float3 origin = inp.grid_eye_size.xyz;
+    if (!hlodCovers(inp.rev_occ_bounds_vis.z >> 16u, pixel)) discard;
+    float3 origin = inp.grid_eye;
     float3 dir = normalize(inp.ray_center + float(pixel.x) * inp.ray_x + float(pixel.y) * inp.ray_y);
 
-    uint bounds = inp.rev_occ_bounds_off.z;
+    uint bounds = inp.rev_occ_bounds_vis.z & 0xFFFFu;
     int3 lo = int3((uint3(bounds) >> uint3(0u, 2u, 4u)) & 3u);
     int3 hi = int3((uint3(bounds) >> uint3(6u, 8u, 10u)) & 3u) + 1;
 
@@ -76,7 +75,7 @@ BrickDepthOut fs_main(BrickFragIn inp) {
         if (abs(dir[a]) < 1e-8) next_t[a] = 1e30;
     }
 
-    uint64_t rev64 = uint64_t(inp.rev_occ_bounds_off.x) | (uint64_t(inp.rev_occ_bounds_off.y) << 32ull);
+    uint64_t rev64 = uint64_t(inp.rev_occ_bounds_vis.x) | (uint64_t(inp.rev_occ_bounds_vis.y) << 32ull);
 
     bool hit = false;
     uint hit_bit = 0u;
@@ -110,7 +109,7 @@ BrickDepthOut fs_main(BrickFragIn inp) {
 
     GpuCamera cam = *(GpuCamera*)pc.camera_bda;
     if (pixel.x < cam.screen_and_counts.x && pixel.y < cam.screen_and_counts.y) {
-        uint vis_id = inp.vis_meta.x | (hit_bit & 63u);
+        uint vis_id = inp.rev_occ_bounds_vis.w | (hit_bit & 63u);
         uint64_t* vis64 = (uint64_t*)pc.vis64_bda;
         writeBrickHit(cam, vis64, pixel.y * cam.screen_and_counts.x + pixel.x,
                       (uint4*)pc.visible_bricks_bda, hit_depth, vis_id);

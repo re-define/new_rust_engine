@@ -27,7 +27,7 @@ crates/engine-rhi/src/
 ├── commands.rs  # BarrierPlan, DynamicRenderingPassDesc, 13 种 CompiledPassSubmit (ExternalDispatch 内联 PushConstants), RhiFramePacket (精确反向传递等待规约) 与 ResourceAuditFrame
 ├── device.rs    # RhiBufferDesc, RhiImageDesc, RhiBuffer, RhiImage 与 RhiDevice 后端无关设备分配契约
 ├── encoder.rs   # RenderEncoder, ImmediateEncoder, NativeDeviceHandle, RayTracingTier/RayTracingBackend, DeviceCapabilities (含 r11g11b10_storage)
-├── pipeline.rs  # RhiPipelineBuilder, GraphicsPipelineDesc (默认 Reverse-Z GreaterOrEqual), ComputePipelineDesc, SpecializationEntry
+├── pipeline.rs  # RhiPipelineBuilder, GraphicsPipelineDesc (默认 Reverse-Z GreaterOrEqual), ColorWriteMask::RGB 与 alpha_blend_rgb/additive_rgb/premultiplied_alpha_rgb 混合预设, ComputePipelineDesc, SpecializationEntry
 ├── surface.rs   # AcquireStatus, PresentMode (默认 Mailbox), SurfaceColorSpace, SDR/HDR10 SwapchainConfig
 └── mock.rs      # MockRhiDevice, MockRhiBuffer, MockRhiImage, MockRenderEncoder, MockImmediateEncoder 与严格导入校验 MockResourceAudit
 ```

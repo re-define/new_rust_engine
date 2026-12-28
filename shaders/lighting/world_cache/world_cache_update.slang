@@ -1,5 +1,4 @@
 import core.common;
-#include "core/weather.slang"
 #include "sampling/sequence.slang"
 #include "sampling/dispatch_queue.slang"
 #include "lighting/world_cache/world_cache.slang"
@@ -176,12 +175,10 @@ void cs_propagate(uint3 id:SV_DispatchThreadID) {
     if(prior>=WC_MAX_SAMPLES)return;
     uint3 a=quantizeWorldLight(incoming);
     uint3 b=quantizeWorldLight(outgoing);
-    float y=lightLuma(incoming);
     [unroll] for(uint k=0;k<3;k++) {
         if(a[k]!=0)InterlockedAdd(sums[slot].incoming[k],a[k]);
         if(b[k]!=0)InterlockedAdd(sums[slot].outgoing[k],b[k]);
     }
-    if(y>0) InterlockedAdd(sums[slot].outgoing.w,uint(round(y*y*32.0)));
 }
 
 [shader("compute")]
@@ -198,13 +195,12 @@ void cs_resolve(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     float pre=asfloat(allocator()[WORLD_EXPOSURE]);
     float3 incoming=meanWorldLight(sum.incoming.xyz,count)/pre;
     float3 outgoing=meanWorldLight(sum.outgoing.xyz,count)/pre;
-    float moment=float(sum.outgoing.w)/(32.0*count*pre*pre);
     // First average all observations within the frame. Every frame then
     // contributes exactly one sample, independent of path multiplicity.
     float a=worldFrameWeight(sum.history.w);
     l.incoming=packRadiance(lerp(unpackRadiance(sum.history.x),incoming,a));
     l.outgoing=packRadiance(lerp(unpackRadiance(sum.history.y),outgoing,a));
-    l.moment=asuint(lerp(asfloat(sum.history.z),moment,a));
+    l.moment=0u;
     l.samples=min(WC_HISTORY,sum.history.w+1u);
     l.frame=(*(GpuCamera*)pc.camera).screen_and_counts.w;
     lightRecords(pc.cache)[row]=l;

@@ -24,7 +24,10 @@ ReconstructedReflection reconstructSpecular(GpuCamera cam,Receiver s,uint2 px,ui
         uint2 other=((uint2*)pc.source)[indexOf(cam,uint2(q))];
         if(hitKind(other.y)==0 || abs(hitRoughness(other.y)-rough)>0.05)continue;
         float4 motion=gTextures[pc.motion].Load(int3(q,0));
-        if(motion.w!=s.motion.w || abs(motion.z-s.motion.z)>max(.04,.035*s.motion.z))continue;
+        uint64_t vq=((uint64_t*)pc.vis)[indexOf(cam,uint2(q))];
+        if(vq==0ull)continue;
+        float q_depth=cam.cull_limits.w/max(asfloat(uint(vq>>32ull)),1e-7);
+        if(motion.w!=s.motion.w || abs(q_depth-s.depth)>max(.04,.035*s.depth))continue;
         float3 n=octDecode(gTextures[pc.normal].Load(int3(q,0)).xy);
         float angle2=dot(n-s.n,n-s.n);
         float angular=saturate(1-angle2/max(.0004,2*alpha*alpha));
@@ -166,13 +169,15 @@ void cs_specular(uint3 id:SV_DispatchThreadID){
         uint limit=1+uint((5.0+12.0*rough)*trust*reactive);
         age=min(old.age+1,limit);
         value=lerp(prior,value,1.0/age);
-    }else if(validPixels(cam,pc.previous,specularMode())) {
+    }else if(s.motion.z>0 && validPixels(cam,pc.previous,specularMode())) {
         int2 tap=int2(round(previousPixel(cam,float2(px),s.motion)));
         if(all(tap>=0) && all(tap<int2(cam.screen_and_counts.xy))) {
             uint2 prev=((uint4*)pc.previous)[indexOf(cam,uint2(tap))].xy;
             float3 prior=unpackRadiance(prev.x);
             moment=smoothstep(0.25,0.85,lightLuma(abs(value-prior))/(0.05+lightLuma(value+prior)));
         }
+    } else if(s.motion.z<=0) {
+        moment=1.0;
     }
     uint metadata=trace.y|(uint(round(saturate(moment)*7))<<13);
     ((uint4*)pc.current)[i]=uint4(packRadiance(value),metadata,guide(s,age));

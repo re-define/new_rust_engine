@@ -9,16 +9,14 @@ float3 combined(LightResponse r) { return r.diffuse+r.specular; }
 
 // Receiver response shared by the exhaustive and sampled direct paths.
 // Include after LightingPush for the LTC lookup slots.
-float distributionGGX(float NdotH, float rough) {
-    float a = rough * rough;
-    float a2 = a * a;
-    float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
-    return a2 / max(3.14159265 * d * d, 1e-5);
-}
-
 float distributionGGXAlpha2(float NdotH, float a2) {
     float d = (NdotH * a2 - NdotH) * NdotH + 1.0;
     return a2 / max(3.14159265 * d * d, 1e-5);
+}
+
+float distributionGGX(float NdotH, float rough) {
+    float a = rough * rough;
+    return distributionGGXAlpha2(NdotH, a * a);
 }
 
 float geometrySmith(float NdotV, float NdotL, float rough) {
@@ -30,7 +28,9 @@ float geometrySmith(float NdotV, float NdotL, float rough) {
 }
 
 float3 fresnelSchlick(float cosTheta, float3 F0) {
-    return F0 + (1.0 - F0) * pow(saturate(1.0 - cosTheta), 5.0);
+    float a = saturate(1.0 - cosTheta);
+    float a2 = a * a;
+    return F0 + (1.0 - F0) * (a2 * a2 * a);
 }
 
 /// Jimenez 2016 Multi-Bounce Albedo AO (prevents colored stone/foliage crevices from turning muddy gray!).
@@ -55,7 +55,8 @@ float3 integrateEdgeVec(float3 v1, float3 v2) {
 }
 
 float evalLtcQuadFormFactor(float3 N, float3 V, float3 P, float3x3 minv, float3 pts[4], bool two_sided) {
-    float3 T1 = normalize(V - N * dot(V, N) + float3(1e-5, 0.0, 0.0));
+    float3 vp = V - N * dot(V, N);
+    float3 T1 = (dot(vp, vp) > 1e-6) ? normalize(vp) : buildTangentBasis(N)[0];
     float3 T2 = cross(N, T1);
     float3x3 basis = float3x3(T1, T2, N);
     float3x3 M = mul(minv, basis);
@@ -75,9 +76,8 @@ float evalLtcQuadFormFactor(float3 N, float3 V, float3 P, float3x3 minv, float3 
     if (len < 1e-5) return 0.0;
     float z = vsum.z / len;
     if (two_sided) z = abs(z);
-    // Smooth horizon clipping approximation (Heitz & Hill 2016 sphere-proxy clipping)
-    float form = max(z, 0.0) * len * (0.5 / 3.14159265);
-    return max(form, 0.0);
+    // `integrateEdgeVec` already includes `1 / (2*pi)`; `max(z, 0) * len` is the exact form factor in `[0, 1]`.
+    return max(z, 0.0) * len;
 }
 
 LightResponse evalLtcAreaLight(
@@ -90,17 +90,24 @@ LightResponse evalLtcAreaLight(
     if (dist > range) return (LightResponse)0;
     float win = lightRangeWindow(dist*dist,range);
 
+    uint ltype = (uint)(l.dir_and_type.w + 0.5);
     float3 emit_n = normalize(l.dir_and_type.xyz);
     bool two_sided = (uint(l.shape_params.w) & 1u) != 0;
     if (!two_sided && dot(P - l.pos_and_range.xyz, emit_n) <= -0.02) return (LightResponse)0;
 
     float3x3 lb = buildTangentBasis(emit_n);
-    float half_w = max(l.shape_params.x * 0.5, 0.15);
-    float half_h = max((l.shape_params.y > 0.01 ? l.shape_params.y : l.shape_params.x) * 0.5, 0.15);
+    // `DiskArea` (`ltype == 4`) packs `shape_params.x = radius`; match disk area `pi * r^2` with square half-extent `r * sqrt(pi/4)`.
+    float half_w = (ltype == 4u)
+        ? max(l.shape_params.x * 0.8862269, 0.15)
+        : max(l.shape_params.x * 0.5, 0.15);
+    float half_h = (ltype == 4u)
+        ? half_w
+        : max((l.shape_params.y > 0.01 ? l.shape_params.y : l.shape_params.x) * 0.5, 0.15);
     float3 ex = lb[0] * half_w;
     float3 ey = lb[1] * half_h;
     float3 c = l.pos_and_range.xyz;
-    float3 pts[4] = { c - ex - ey, c + ex - ey, c + ex + ey, c - ex + ey };
+    // Counter-clockwise winding as seen from front (`+emit_n`) so `vsum.z > 0` for receivers facing the emitter.
+    float3 pts[4] = { c - ex - ey, c - ex + ey, c + ex + ey, c + ex - ey };
 
     float ndv = saturate(dot(N, V));
     float2 ltc_uv = clamp(float2(roughness, sqrt(max(1.0 - ndv, 0.0))), float2(0.01), float2(0.99));
@@ -140,7 +147,9 @@ LightResponse evalSggxFoliageBrdf(
     float NoL = dot(N, L);
     float NoV = max(abs(dot(N, V)), 0.05);
     float VoL = dot(V, L);
-    float3 H = normalize(V + L);
+    float3 hv = V + L;
+    float h2 = dot(hv, hv);
+    float3 H = (h2 > 1e-8) ? (hv * rsqrt(h2)) : N;
     float NoH = saturate(abs(dot(N, H)));
     float VoH = saturate(dot(V, H));
 
@@ -189,7 +198,9 @@ LightResponse evalBrdfAreaNorm(
         float lit = ndlBand * shdBand;
         float penumbraGlow = exp(-pow((rawNdotL - 0.06) / 0.18, 2.0)) * shdBand;
         float band = lerp(0.18, 0.96, lit) + penumbraGlow * 0.08;
-        float3 H = normalize(V + L_spec);
+        float3 hv = V + L_spec;
+        float h2 = dot(hv, hv);
+        float3 H = (h2 > 1e-8) ? (hv * rsqrt(h2)) : N;
         float specThreshold = lerp(0.84, 0.96, roughness);
         float spec = smoothstep(specThreshold - 0.05, specThreshold + 0.04, dot(N, H))
                    * pow(saturate(1.0 - roughness), 1.4) * 0.32 * shdBand;
@@ -211,19 +222,22 @@ LightResponse evalBrdfAreaNorm(
         return response(albedo*lightCol*(shadowVis/3.14159265)*(1-metallic)*(1-layers.f0)*scattered,0);
     }
     float NdotV = max(dot(N, V), 0.001);
-    float3 H = normalize(V + L_spec);
+    float3 hv = V + L_spec;
+    float h2 = dot(hv, hv);
+    float3 H = (h2 > 1e-8) ? (hv * rsqrt(h2)) : N;
     float NdotH = max(dot(N, H), 0.0);
     float HdotV = max(dot(H, V), 0.0);
 
-    // Karis 2013 Sphere/Tube Energy-Conserving Roughness Normalization (`a' = saturate(a + r / (2d))`)
+    // Karis 2013 Sphere/Tube Energy-Conserving Roughness Broadening (`a' = saturate(a + r / (2d))`).
+    // Evaluating GGX / elliptical NDF directly at `a'` already applies the `(a / a')^2` peak reduction
+    // while keeping total hemispherical energy normalized to 1.0 (no duplicate `* energy_norm`!).
     float a = max(roughness * roughness, 0.004);
     float a_prime = saturate(a + source_radius / max(2.0 * light_dist, 0.1));
-    float energy_norm = (a / a_prime) * (a / a_prime);
     float eff_rough = sqrt(a_prime);
 
     float3 F0 = baseF0(layers,albedo,metallic);
     float D = (layers.aniso==0 ? distributionGGX(NdotH,eff_rough) :
-        ellipticalD(N,H,layers,a_prime))*energy_norm;
+        ellipticalD(N,H,layers,a_prime));
     float G = geometrySmith(NdotV, NdotL, roughness);
     float3 F = fresnelSchlick(HdotV, F0);
 

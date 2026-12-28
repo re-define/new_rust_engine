@@ -65,8 +65,8 @@ void cs_main(uint3 id:SV_DispatchThreadID) {
     }
 }
 
-// Single-barrier subgroup inclusive prefix scan (works for Wave16/32/64; 1 barrier vs 7!).
-groupshared uint2 waveTotals[4];
+// Single-barrier subgroup inclusive prefix scan (works for Wave8/16/32/64; 1 barrier vs 7!).
+groupshared uint2 waveTotals[8];
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_scan(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {

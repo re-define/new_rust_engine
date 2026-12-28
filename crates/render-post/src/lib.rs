@@ -27,13 +27,18 @@ engine_render_core::assert_push_abi!(ExposurePush =>
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct BloomPush {
+    camera_bda: u64,
+    exposure_bda: u64,
     src_slot: u32,
     dst_slot: u32,
     dst_w: u32,
     dst_h: u32,
+    inv_src_w: f32,
+    inv_src_h: f32,
     threshold: f32,
     knee: f32,
     blend_weight: f32,
+    firefly_cap: f32,
 }
 engine_render_core::assert_push_abi!(BloomPush =>
     pipelines::shaders::BLOOM_PREFILTER_COMP_PUSH_BYTES,
@@ -323,14 +328,21 @@ impl RenderSystem for PostStage {
             }
             BloomDown(0) => {
                 let (m0_w, m0_h) = mip_extent(0);
+                let mut buffers = Vec::new();
+                let exposure_bda = env.read_exposure(rdg, &mut buffers)?;
                 let pre_pc = BloomPush {
+                    camera_bda: cam_bda,
+                    exposure_bda,
                     src_slot: post_taa_hdr_slot,
                     dst_slot: bloom_mip_u[0],
                     dst_w: m0_w,
                     dst_h: m0_h,
+                    inv_src_w: 1.0 / (w.max(1) as f32),
+                    inv_src_h: 1.0 / (h.max(1) as f32),
                     threshold: 1.15,
                     knee: 0.65,
                     blend_weight: 1.0,
+                    firefly_cap: 16.0,
                 };
                 rdg.add_system(
                     DOWN_NAMES[0],
@@ -339,7 +351,7 @@ impl RenderSystem for PostStage {
                         RdgImageAccess::all(hist_next, RdgUsage::ShaderSampledRead),
                         RdgImageAccess::mip(bloom_id, 0, RdgUsage::ComputeStorageWrite),
                     ],
-                    vec![],
+                    buffers,
                     GpuCommand::compute(
                         pipes.bloom_prefilter,
                         &pre_pc,
@@ -350,15 +362,21 @@ impl RenderSystem for PostStage {
             }
             BloomDown(lvl) => {
                 anyhow::ensure!(lvl < levels, "bloom level {lvl} is not allocated");
+                let (src_w, src_h) = mip_extent(lvl - 1);
                 let (dst_w, dst_h) = mip_extent(lvl);
                 let down_pc = BloomPush {
+                    camera_bda: 0,
+                    exposure_bda: 0,
                     src_slot: bloom_mip_s[lvl - 1],
                     dst_slot: bloom_mip_u[lvl],
                     dst_w,
                     dst_h,
+                    inv_src_w: 1.0 / (src_w.max(1) as f32),
+                    inv_src_h: 1.0 / (src_h.max(1) as f32),
                     threshold: 0.0,
                     knee: 0.0,
                     blend_weight: 1.0,
+                    firefly_cap: 16.0,
                 };
                 rdg.add_system(
                     DOWN_NAMES[lvl],
@@ -387,15 +405,21 @@ impl RenderSystem for PostStage {
                     "invalid bloom source level {src_lvl}"
                 );
                 let dst_lvl = src_lvl - 1;
+                let (src_w, src_h) = mip_extent(src_lvl);
                 let (dst_w, dst_h) = mip_extent(dst_lvl);
                 let up_pc = BloomPush {
+                    camera_bda: 0,
+                    exposure_bda: 0,
                     src_slot: bloom_mip_s[src_lvl],
                     dst_slot: bloom_mip_u[dst_lvl],
                     dst_w,
                     dst_h,
+                    inv_src_w: 1.0 / (src_w.max(1) as f32),
+                    inv_src_h: 1.0 / (src_h.max(1) as f32),
                     threshold: 0.0,
                     knee: 0.0,
                     blend_weight: WEIGHTS[dst_lvl],
+                    firefly_cap: 16.0,
                 };
                 rdg.add_system(
                     UP_NAMES[dst_lvl],
@@ -462,7 +486,9 @@ impl RenderSystem for PostStage {
                     false,
                 );
                 let debug_mode = env.config.debug_view;
-                if debug_mode != engine_telemetry::DebugViewId::LIT {
+                if debug_mode != engine_telemetry::DebugViewId::LIT
+                    && debug_mode.as_u32() <= engine_telemetry::DebugViewId::MOTION_VECTORS.as_u32()
+                {
                     let fb = env.frame_buffers();
                     let t = &env.gpu_scene.viewport.targets;
                     let dv_pc = DebugViewPush {

@@ -119,7 +119,7 @@ void cs_clas_prepare(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             GpuMeshlet m = ((GpuMeshlet*)(page_bda + uint64_t(hdr.meshlets_off)))[local_c];
             uint vc = meshletVertexCount(m);
             uint tc = meshletTriangleCount(m);
-            if ((m.flags & MESHLET_FLAG_VOXEL_BRICKS) == 0u && vc > 0u && tc > 0u && vc <= 256u && tc <= 256u) {
+            if ((m.flags & MESHLET_FLAG_VOXEL_BRICKS) == 0u && vc > 0u && tc > 0u && vc <= DAG_MAX_VERTICES && tc <= DAG_MAX_TRIANGLES) {
                 uint quads = (tc + 3u) >> 2u;
                 uint bytes = quads * 12u;
                 uint* counters = (uint*)pc_prep.counters_bda;
@@ -224,7 +224,9 @@ void cs_clas_prepare_templates(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThre
                     s_tri_off = meshletTriangleOffset(m);
 
                     NvTriangleClusterTemplateInfo info;
-                    info.id = job.packed_cluster;
+                    // `VkClusterAccelerationStructureInstantiateClusterInfoNV::clusterIdOffset` adds to
+                    // `template.clusterID`; keep template ID 0 so instantiated ID equals `ii.id` (`c_local`).
+                    info.id = 0u;
                     info.flags = 0u;
                     info.counts = tc | (vc << 9u) | (1u << 24u) | (1u << 28u);
                     info.geometry = 4u << 29u; // VK_CLUSTER_ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT_NV
@@ -293,8 +295,11 @@ struct ClasPlanMovePush {
 };
 [[vk::push_constant]] ConstantBuffer<ClasPlanMovePush> pc_move;
 
-groupshared uint s_scan[256];
+groupshared uint s_wave_blk[32];
+groupshared uint s_wave_mv[32];
 groupshared uint s_running_blocks;
+groupshared uint s_move_count;
+groupshared uint s_max_end_block;
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -302,37 +307,29 @@ void cs_clas_plan_move(uint3 gtid : SV_GroupThreadID) {
     uint tid = gtid.x;
     uint count = ((uint*)pc_move.counters_bda)[0];
     uint align = max(pc_move.align_bytes, 128u);
+    uint wave_size = WaveGetLaneCount();
+    uint wave_idx = tid / wave_size;
+    uint num_waves = (256u + wave_size - 1u) / wave_size;
+    bool is_last_lane = (WaveGetLaneIndex() == wave_size - 1u);
 
-    // Pass 1: total aligned block requirement across all chunks.
-    uint local_sum = 0u;
-    for (uint i = tid; i < count; i += 256u) {
-        uint sz = ((uint*)pc_move.tmp_sizes_bda)[i];
-        local_sum += (sz + align - 1u) / align;
-    }
-    s_scan[tid] = local_sum;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) s_scan[tid] += s_scan[tid + stride];
-        GroupMemoryBarrierWithGroupSync();
-    }
     if (tid == 0u) {
-        uint total_blocks = s_scan[0];
-        uint base = 0u;
-        if (total_blocks > 0u) {
-            InterlockedAdd(((uint*)pc_move.slab_cursor_bda)[0], total_blocks, base);
-        } else {
-            base = ((uint*)pc_move.slab_cursor_bda)[0];
-        }
+        uint base = ((uint*)pc_move.slab_cursor_bda)[0];
         s_running_blocks = base;
-        if (pc_move.readback_cursor_bda != 0ull) {
-            ((uint*)pc_move.readback_cursor_bda)[0] = base + total_blocks;
-        }
+        s_move_count = 0u;
+        s_max_end_block = base;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (count == 0u) return;
+    if (count == 0u) {
+        if (tid == 0u && pc_move.readback_cursor_bda != 0ull) {
+            ((uint*)pc_move.readback_cursor_bda)[0] = s_running_blocks;
+        }
+        return;
+    }
 
-    // Pass 2: chunked exclusive prefix sum (256 items/chunk) + emit move records & CLAS table.
+    // Chunked subgroup exclusive prefix sum (256 items/chunk): compact ONLY valid
+    // non-overflow moves (`dst_block + blocks <= slab_capacity_blocks`) so `MOVE_OBJECTS`
+    // (`noMoveOverlap = true`) never aliases `src_addr`, and overflowed slots publish `0ull`.
     uint chunks = (count + 255u) >> 8u;
     for (uint ch = 0u; ch < chunks; ++ch) {
         uint idx = ch * 256u + tid;
@@ -341,28 +338,43 @@ void cs_clas_plan_move(uint3 gtid : SV_GroupThreadID) {
             uint sz = ((uint*)pc_move.tmp_sizes_bda)[idx];
             blocks = (sz + align - 1u) / align;
         }
-        s_scan[tid] = blocks;
+        uint excl_blk = WavePrefixSum(blocks);
+        if (is_last_lane) s_wave_blk[wave_idx] = excl_blk + blocks;
         GroupMemoryBarrierWithGroupSync();
 
-        // Inclusive Hillis-Steele scan within 256 threads.
-        for (uint off = 1u; off < 256u; off <<= 1u) {
-            uint v = (tid >= off) ? s_scan[tid - off] : 0u;
-            GroupMemoryBarrierWithGroupSync();
-            s_scan[tid] += v;
-            GroupMemoryBarrierWithGroupSync();
-        }
-        uint excl = s_scan[tid] - blocks;
+        uint carry_blk = 0u;
+        for (uint w = 0u; w < wave_idx; ++w) carry_blk += s_wave_blk[w];
+        uint chunk_blk_total = carry_blk;
+        for (uint w = wave_idx; w < num_waves; ++w) chunk_blk_total += s_wave_blk[w];
+
         uint chunk_base = s_running_blocks;
+        uint dst_block = chunk_base + carry_blk + excl_blk;
+        bool valid_move = (idx < count) && (blocks > 0u)
+            && (dst_block <= pc_move.slab_capacity_blocks)
+            && (blocks <= pc_move.slab_capacity_blocks - dst_block);
+
+        uint mv_bit = valid_move ? 1u : 0u;
+        uint excl_mv = WavePrefixSum(mv_bit);
+        if (is_last_lane) s_wave_mv[wave_idx] = excl_mv + mv_bit;
+        GroupMemoryBarrierWithGroupSync();
+
+        uint carry_mv = 0u;
+        for (uint w = 0u; w < wave_idx; ++w) carry_mv += s_wave_mv[w];
+        uint chunk_mv_total = carry_mv;
+        for (uint w = wave_idx; w < num_waves; ++w) chunk_mv_total += s_wave_mv[w];
+
+        uint move_base = s_move_count;
+        uint64_t dst_addr = 0ull;
+        if (valid_move) {
+            uint out_idx = move_base + carry_mv + excl_mv;
+            uint64_t src_addr = ((uint64_t*)pc_move.tmp_addrs_bda)[idx];
+            dst_addr = pc_move.slab_base_bda + uint64_t(dst_block) * uint64_t(align);
+            ((uint64_t*)pc_move.move_srcs_bda)[out_idx] = src_addr;
+            ((uint64_t*)pc_move.move_dsts_bda)[out_idx] = dst_addr;
+            InterlockedMax(s_max_end_block, dst_block + blocks);
+        }
 
         if (idx < count) {
-            uint dst_block = chunk_base + excl;
-            uint64_t src_addr = ((uint64_t*)pc_move.tmp_addrs_bda)[idx];
-            uint64_t dst_addr = (dst_block + blocks <= pc_move.slab_capacity_blocks && blocks > 0u)
-                ? (pc_move.slab_base_bda + uint64_t(dst_block) * uint64_t(align))
-                : src_addr;
-            ((uint64_t*)pc_move.move_srcs_bda)[idx] = src_addr;
-            ((uint64_t*)pc_move.move_dsts_bda)[idx] = dst_addr;
-
             uint packed = ((uint*)pc_move.target_slots_bda)[idx];
             bool is_root = (packed & PHYS_PAGE_ROOT_BIT) != 0u;
             uint phys_slot = (packed >> 9u) & 0x3FFFFFu;
@@ -374,8 +386,17 @@ void cs_clas_plan_move(uint3 gtid : SV_GroupThreadID) {
         }
         GroupMemoryBarrierWithGroupSync();
         if (tid == 0u) {
-            s_running_blocks = chunk_base + s_scan[255];
+            s_running_blocks = chunk_base + chunk_blk_total;
+            s_move_count = move_base + chunk_mv_total;
         }
         GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (tid == 0u) {
+        ((uint*)pc_move.counters_bda)[0] = s_move_count;
+        ((uint*)pc_move.slab_cursor_bda)[0] = s_max_end_block;
+        if (pc_move.readback_cursor_bda != 0ull) {
+            ((uint*)pc_move.readback_cursor_bda)[0] = s_max_end_block;
+        }
     }
 }

@@ -171,25 +171,32 @@ bool readFilteredCache(GpuCamera cam,uint64_t cache,SurfaceRecord s,out Radiance
     float radius=cellWidth(level);
     bool ok=false;
     uint queries=0;
-    if(any(random!=0.5)) {
-        float3 q=p+worldTangentOffset(unpackDirection16(s.normal),random)*radius;
-        SurfaceRecord jitter=moveToLevel(cam,s,q,cacheLevel(q));
-        if(any(jitter.cell!=s.cell) || surfaceLevel(jitter)!=level) {
-            ok=lookupSurface(cam,cache,jitter,p,radius,l);
-            queries++;
-        }
-    }
-    if(!ok) {
+    bool inBand=(level+1<WC_LEVELS && dot(p,p)>900.0*radius*radius);
+    if(inBand) {
+        // In a cascade transition band, query exact cell then parent consistently (2 probes)
+        // instead of letting tangent jitter consume the probe budget and shimmer on 75% of pixels.
         ok=lookupSurface(cam,cache,s,p,0,l);
         queries++;
-    }
-    // Spend at most two searches even in a transition band.
-    if(!ok && queries==1 && level+1<WC_LEVELS && dot(p,p)>900.0*radius*radius) {
-        ok=lookupSurface(cam,cache,worldParent(s),p,radius,l);
-        queries++;
-        if(ok) {
-            l.samples=min(l.samples,3u);
-            incrementCounter(feedback,FB_WC_PARENT);
+        if(!ok) {
+            ok=lookupSurface(cam,cache,worldParent(s),p,radius,l);
+            queries++;
+            if(ok) {
+                l.samples=min(l.samples,3u);
+                incrementCounter(feedback,FB_WC_PARENT);
+            }
+        }
+    } else {
+        if(any(random!=0.5)) {
+            float3 q=p+worldTangentOffset(unpackDirection16(s.normal),random)*radius;
+            SurfaceRecord jitter=moveToLevel(cam,s,q,cacheLevel(q));
+            if(any(jitter.cell!=s.cell) || surfaceLevel(jitter)!=level) {
+                ok=lookupSurface(cam,cache,jitter,p,radius,l);
+                queries++;
+            }
+        }
+        if(!ok) {
+            ok=lookupSurface(cam,cache,s,p,0,l);
+            queries++;
         }
     }
     incrementCounter(feedback,FB_WC_QUERIES);

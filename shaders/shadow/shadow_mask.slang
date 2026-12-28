@@ -5,6 +5,7 @@
 // - Evaluates 6-ray × 3-step SMRT contact-hardening soft shadows (tight sharp shadows near casters, smooth penumbra far away!).
 // - Evaluates 4-step screen-space HZB Contact Shadows directly on `vis64_buf` depth to ground boots, grass & crevices!
 import core.common;
+#include "sampling/sequence.slang"
 
 struct ShadowMaskPush {
     uint64_t camera_bda;
@@ -105,19 +106,19 @@ bool sampleVsmLevelSmrt(
         [unroll]
         for (int s = 1; s <= 3; ++s) {
             float frac_s = float(s) / 3.0;
-            float step_dist_m = (frac_s * frac_s) * (max_penumbra_m / SUN_TAN_ANG);
-            float2 sample_xy = q_sun.xy + ray_dir * (step_dist_m * SUN_TAN_ANG);
+            float sample_r = (frac_s * frac_s) * max_penumbra_m;
+            float2 sample_xy = q_sun.xy + ray_dir * sample_r;
             float occ_z;
             if (!fetchVsmDepthCrossPage(f, mapping, sample_xy, l, occ_z)) {
                 occ_z = center_occ;
             }
-            // Ray height at distance `step_dist_m` toward sun; if occluder lies above receiver within ray cone -> hit!
+            // Ray height at distance `sample_r` toward sun; if occluder lies above receiver within ray cone -> hit!
             float ray_z = q_sun.z + bias;
             if (occ_z > ray_z) {
                 float blocker_dist = occ_z - q_sun.z;
                 // Contact-hardening: close blockers (< 1.5m) only shadow tight inner rays; tall casters shadow wider!
                 float needed_cone = max(blocker_dist * SUN_TAN_ANG, texel_m * 1.15);
-                if (length(ray_dir) * (step_dist_m * SUN_TAN_ANG) <= needed_cone * 1.35) {
+                if (length(ray_dir) * sample_r <= needed_cone * 1.35) {
                     occluded = true;
                     break;
                 }
@@ -156,11 +157,15 @@ float evalScreenSpaceContactShadow(GpuCamera cam, float3 rel_pos, float3 N, floa
         uint64_t v = vis64[q.y * pc.width + q.x];
         if (v == 0ull) continue;
         float scene_z = asfloat(uint(v >> 32ull));
-        // Reverse-Z: larger Z is CLOSER to camera! Occluder closer than ray sample within thin thickness slab
-        float dz = scene_z - ndc.z;
-        float thick_lo = 0.000018;
-        float thick_hi = 0.0028 / max(cam_dist * 0.18, 0.4);
-        if (dz > thick_lo && dz < thick_hi) {
+        if (scene_z <= 1e-6 || ndc.z <= 1e-6) continue;
+        // Compare in linear view-space metres so contact-shadow thickness stays physically
+        // uniform from 0.5 m to 55 m instead of distorting under nonlinear Reverse-Z `1/d`.
+        float scene_lin = cam.cull_limits.w / scene_z;
+        float ray_lin = cam.cull_limits.w / ndc.z;
+        float dz_m = ray_lin - scene_lin;
+        float thick_lo = max(0.015, 0.002 * ray_lin);
+        float thick_hi = clamp(0.16 + 0.025 * ray_lin, 0.16, 0.75);
+        if (dz_m > thick_lo && dz_m < thick_hi) {
             min_vis = min(min_vis, 0.35);
             break;
         }
@@ -190,51 +195,53 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float ndotl = saturate(dot(N, L));
 
     // Deterministic spatially-hashed IGN (zero frame-to-frame shimmer!)
-    float ign = frac(52.9829189 * frac(dot(float2(tid.xy), float2(0.06711056, 0.00583715))));
+    float ign = interleavedGradient(tid.xy, 0u);
     float ang = ign * 6.2831853;
     float s = sin(ang), c = cos(ang);
     float2x2 rot = float2x2(c, -s, s, c);
 
-    // 1. Far-Horizon Cascade 1 (±720m) fallback for outer VSM ring & distant alpine peaks
-    float vis_far = 1.0;
-    float bias_far = lerp(0.32, FAR_BIAS_MAX, 1.0 - ndotl);
-    float4 sc1 = mul(cam.shadow_view_proj_far, float4(rel_pos + N * bias_far, 1.0));
-    float3 ndc1 = sc1.xyz / max(abs(sc1.w), 1e-5);
-    float2 uv1 = ndc1.xy * 0.5 + 0.5;
-    bool in_far = (uv1.x > 0.004) && (uv1.x < 0.996) && (uv1.y > 0.004) && (uv1.y < 0.996)
-                  && (ndc1.z > 0.001) && (ndc1.z < 0.999);
-    if (in_far) {
-        vis_far = samplePcf12(pc.shadow_map_far_slot, uv1, ndc1.z - 0.00055, rot, FAR_PCF_RADIUS * pc.inv_shadow_far_res);
-    }
-
-    // 2. Continuous 5-Level Dual-Slice Cross-Page VSM + SMRT Contact-Hardening Soft Shadows!
-    float vis = vis_far;
+    // 1. Continuous 5-Level Dual-Slice Cross-Page VSM + SMRT Contact-Hardening Soft Shadows!
+    float accum = 0.0;
+    float rem = 1.0;
+    bool vsm_hit = false;
     if (pc.vsm_frame_bda != 0 && pc.vsm_mapping_bda != 0 && pc.vsm_pool_slot != 0xFFFFFFFFu) {
         GpuVsmFrame f = *(GpuVsmFrame*)pc.vsm_frame_bda;
         uint* mapping = (uint*)pc.vsm_mapping_bda;
         float3 abs_wp = rel_pos + cam.camera_world_pos.xyz + N * lerp(0.08, VSM_BIAS_MAX, 1.0 - ndotl);
         float3 q_sun = mul(f.world_to_sun, float4(abs_wp, 1.0)).xyz;
-        float2 offset = abs(q_sun.xy - f.view_center.xy);
-        float dist_eye = max(offset.x, offset.y);
         float edge = float(f.limits.x) * 0.5 - 0.75;
 
         uint first_l = vsmFirstLevel(f, q_sun.xy);
-        float accum = 0.0;
-        float rem = 1.0;
-        bool vsm_hit = false;
         for (uint l = first_l; l < VSM_LEVELS; ++l) {
             float lvl_vis;
-            if (!sampleVsmLevelSmrt(f, mapping, q_sun, l, rot, ndotl,cam.shadow_direction_radius.w, lvl_vis)) continue;
+            if (!sampleVsmLevelSmrt(f, mapping, q_sun, l, rot, ndotl, cam.shadow_direction_radius.w, lvl_vis)) continue;
             vsm_hit = true;
-            float w = 1.0 - smoothstep(edge - VSM_BLEND_WIDTH, edge, dist_eye / max(vsmPageWidth(f, l), 1.0));
+            float pw = max(vsmPageWidth(f, l), 1.0);
+            float2 clip_center = (float2(f.levels[l].xy) + float(f.limits.x) * 0.5) * pw;
+            float2 offset = abs(q_sun.xy - clip_center);
+            float dist_eye = max(offset.x, offset.y);
+            float w = 1.0 - smoothstep(edge - VSM_BLEND_WIDTH, edge, dist_eye / pw);
             accum += rem * w * lvl_vis;
             rem *= (1.0 - w);
             if (rem <= 0.01) break;
         }
-        if (vsm_hit) {
-            vis = accum + rem * vis_far;
+    }
+
+    // 2. Far-Horizon Cascade 1 (±720m) fallback — lazily evaluated only when VSM leaves `rem > 0.01`!
+    float vis_far = 1.0;
+    if (!vsm_hit || rem > 0.01) {
+        float bias_far = lerp(0.32, FAR_BIAS_MAX, 1.0 - ndotl);
+        float4 sc1 = mul(cam.shadow_view_proj_far, float4(rel_pos + N * bias_far, 1.0));
+        float3 ndc1 = sc1.xyz / max(abs(sc1.w), 1e-5);
+        float2 uv1 = ndc1.xy * 0.5 + 0.5;
+        bool in_far = (uv1.x > 0.004) && (uv1.x < 0.996) && (uv1.y > 0.004) && (uv1.y < 0.996)
+                      && (ndc1.z > 0.001) && (ndc1.z < 0.999);
+        if (in_far) {
+            // Reverse-Z (`GreaterOrEqual`, larger = closer to sun): `+` biases toward the sun.
+            vis_far = samplePcf12(pc.shadow_map_far_slot, uv1, ndc1.z + 0.00025, rot, FAR_PCF_RADIUS * pc.inv_shadow_far_res);
         }
     }
+    float vis = vsm_hit ? (accum + rem * vis_far) : vis_far;
 
     // 3. 4-Step Screen-Space HZB Contact Shadows (micro-grounding near camera!)
     if (!is_sggx && vis > 0.25) {

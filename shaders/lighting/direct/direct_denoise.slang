@@ -6,7 +6,7 @@ float4 cubicWeights(float x) {
     return float4(-0.5*x+x2-0.5*x3,1-2.5*x2+1.5*x3,
                   0.5*x+2*x2-1.5*x3,0.5*(x3-x2));
 }
-bool gatherDirect(GpuCamera cam,uint2 px,float4 motion,float noV,uint lights,
+bool gatherDirect(GpuCamera cam,uint2 px,float4 motion,float noV,uint lights,float3 n,
                   out DirectHistory old,out bool cubic) {
     old=(DirectHistory)0;
     cubic=false;
@@ -27,7 +27,7 @@ bool gatherDirect(GpuCamera cam,uint2 px,float4 motion,float noV,uint lights,
         int2 q=base+d;
         if(any(q>=int2(size)))continue;
         DirectRecord r=history[indexOf(size,uint2(q))];
-        if(!directTap(r.receiver,motion,noV,lights)) { complete=false;continue; }
+        if(!directTap(r.receiver,motion,noV,lights,n)) { complete=false;continue; }
         float2 b=1-abs(float2(d)-f);
         float w=b.x*b.y;
         float3 diffuse=unpackRadiance(r.color.x),specular=unpackRadiance(r.color.y);
@@ -49,7 +49,7 @@ bool gatherDirect(GpuCamera cam,uint2 px,float4 motion,float noV,uint lights,
             int2 d=k<4?xy:xy.yx;
             float w=wx[d.x+1]*wy[d.y+1];
             DirectRecord r=history[indexOf(size,uint2(base+d))];
-            complete=complete && directTap(r.receiver,motion,noV,lights);
+            complete=complete && directTap(r.receiver,motion,noV,lights,n);
             cd+=unpackRadiance(r.color.x)*w;
             cs+=unpackRadiance(r.color.y)*w;
             csum+=w;
@@ -153,7 +153,7 @@ void cs_direct(uint3 gid:SV_GroupID,uint3 tid:SV_GroupThreadID,uint lane:SV_Grou
     float shading=directConfidence(raw);
     DirectHistory history;
     bool cubic;
-    bool reuse=gatherDirect(cam,px,motion,s.noV,lights,history,cubic);
+    bool reuse=gatherDirect(cam,px,motion,s.noV,lights,s.n,history,cubic);
     bool fresh=supportedDirect(raw);
     uint64_t fb=viewFeedback(cam);
     accumulateCounter(fb,FB_DIRECT_VALID,uint(fresh));

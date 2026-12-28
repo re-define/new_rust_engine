@@ -87,9 +87,10 @@ RvtSurfaceSample rvtSampleSurface<let EMIT_FEEDBACK:bool>(
 ) {
     RvtSurfaceSample o = (RvtSurfaceSample)0;
     if (cam.rvt_table_bda == 0) return o;
-    GpuRvtVolumeTable tbl = *(GpuRvtVolumeTable*)cam.rvt_table_bda;
-    if (tbl.active_surface_vol >= tbl.volume_count || tbl.active_surface_vol >= RVT_MAX_VOLUMES) return o;
-    GpuRvtVolume vol = tbl.volumes[tbl.active_surface_vol];
+    GpuRvtVolumeTable* tbl = (GpuRvtVolumeTable*)cam.rvt_table_bda;
+    uint vol_idx = tbl->active_surface_vol;
+    if (vol_idx >= tbl->volume_count || vol_idx >= RVT_MAX_VOLUMES) return o;
+    GpuRvtVolume vol = tbl->volumes[vol_idx];
     if ((vol.atlas_slots_flags.w & RVT_VOL_FLAG_HAS_SURFACE) == 0u) return o;
 
     float2 uv = (world_xz - vol.world_bounds.xy) * vol.world_bounds.z;
@@ -128,11 +129,11 @@ RvtSurfaceSample rvtSampleSurface<let EMIT_FEEDBACK:bool>(
     float ly = length(phys_ddy);
     if (ly > max_grad) phys_ddy *= (max_grad / ly);
 
-    float4 col_srgb = gTextures[NonUniformResourceIndex(vol.atlas_slots_flags.x)].SampleGrad(
+    float4 col_srgb = gTextures[vol.atlas_slots_flags.x].SampleGrad(
         gSamplers[2], phys_uv, phys_ddx, phys_ddy
     );
     if (col_srgb.a < 0.25) return o;
-    float4 nrm_rm = gTextures[NonUniformResourceIndex(vol.atlas_slots_flags.y)].SampleGrad(
+    float4 nrm_rm = gTextures[vol.atlas_slots_flags.y].SampleGrad(
         gSamplers[2], phys_uv, phys_ddx, phys_ddy
     );
     o.albedo = srgbToLinear(col_srgb.rgb);
@@ -156,9 +157,10 @@ RvtHeightSample rvtSampleHeight<let EMIT_FEEDBACK:bool>(
     o.cavity_ao = 1.0;
     out_blend_height_m = 0.0;
     if (cam.rvt_table_bda == 0) return o;
-    GpuRvtVolumeTable tbl = *(GpuRvtVolumeTable*)cam.rvt_table_bda;
-    if (tbl.active_height_vol >= tbl.volume_count || tbl.active_height_vol >= RVT_MAX_VOLUMES) return o;
-    GpuRvtVolume vol = tbl.volumes[tbl.active_height_vol];
+    GpuRvtVolumeTable* tbl = (GpuRvtVolumeTable*)cam.rvt_table_bda;
+    uint vol_idx = tbl->active_height_vol;
+    if (vol_idx >= tbl->volume_count || vol_idx >= RVT_MAX_VOLUMES) return o;
+    GpuRvtVolume vol = tbl->volumes[vol_idx];
     if ((vol.atlas_slots_flags.w & RVT_VOL_FLAG_HAS_HEIGHT) == 0u) return o;
 
     float2 uv = (world_xz - vol.world_bounds.xy) * vol.world_bounds.z;
@@ -185,7 +187,7 @@ RvtHeightSample rvtSampleHeight<let EMIT_FEEDBACK:bool>(
         );
     }
 
-    float4 h = gTextures[NonUniformResourceIndex(vol.atlas_slots_flags.z)].SampleLevel(
+    float4 h = gTextures[vol.atlas_slots_flags.z].SampleLevel(
         gSamplers[3], phys_uv, 0
     );
     if (h.w < 0.25) return o;
@@ -200,9 +202,10 @@ RvtHeightSample rvtSampleHeight<let EMIT_FEEDBACK:bool>(
 // Vertex-stage RVT dynamic displacement delta (`HeightDisp.g`, meters) with smooth volume-edge fade.
 float rvtSampleDisplacementDelta(GpuCamera cam, float2 world_xz) {
     if (cam.rvt_table_bda == 0) return 0.0;
-    GpuRvtVolumeTable tbl = *(GpuRvtVolumeTable*)cam.rvt_table_bda;
-    if (tbl.active_height_vol >= tbl.volume_count || tbl.active_height_vol >= RVT_MAX_VOLUMES) return 0.0;
-    GpuRvtVolume vol = tbl.volumes[tbl.active_height_vol];
+    GpuRvtVolumeTable* tbl = (GpuRvtVolumeTable*)cam.rvt_table_bda;
+    uint vol_idx = tbl->active_height_vol;
+    if (vol_idx >= tbl->volume_count || vol_idx >= RVT_MAX_VOLUMES) return 0.0;
+    GpuRvtVolume vol = tbl->volumes[vol_idx];
     if ((vol.atlas_slots_flags.w & RVT_VOL_FLAG_HAS_HEIGHT) == 0u) return 0.0;
 
     float2 uv = (world_xz - vol.world_bounds.xy) * vol.world_bounds.z;
@@ -216,7 +219,7 @@ float rvtSampleDisplacementDelta(GpuCamera cam, float2 world_xz) {
 
     float edge = smoothstep(0.002, 0.02, uv.x) * smoothstep(0.998, 0.98, uv.x)
                * smoothstep(0.002, 0.02, uv.y) * smoothstep(0.998, 0.98, uv.y);
-    float4 h = gTextures[NonUniformResourceIndex(vol.atlas_slots_flags.z)].SampleLevel(
+    float4 h = gTextures[vol.atlas_slots_flags.z].SampleLevel(
         gSamplers[3], phys_uv, 0
     );
     return (h.w > 0.25) ? (h.y * edge) : 0.0;
@@ -226,9 +229,10 @@ float rvtSampleDisplacementDelta(GpuCamera cam, float2 world_xz) {
 float rvtSampleFoliageTrample(GpuCamera cam, float2 world_xz, out float2 out_push_xz) {
     out_push_xz = float2(0.0, 0.0);
     if (cam.rvt_table_bda == 0) return 0.0;
-    GpuRvtVolumeTable tbl = *(GpuRvtVolumeTable*)cam.rvt_table_bda;
-    if (tbl.active_height_vol >= tbl.volume_count || tbl.active_height_vol >= RVT_MAX_VOLUMES) return 0.0;
-    GpuRvtVolume vol = tbl.volumes[tbl.active_height_vol];
+    GpuRvtVolumeTable* tbl = (GpuRvtVolumeTable*)cam.rvt_table_bda;
+    uint vol_idx = tbl->active_height_vol;
+    if (vol_idx >= tbl->volume_count || vol_idx >= RVT_MAX_VOLUMES) return 0.0;
+    GpuRvtVolume vol = tbl->volumes[vol_idx];
     if ((vol.atlas_slots_flags.w & RVT_VOL_FLAG_HAS_HEIGHT) == 0u) return 0.0;
 
     float2 uv = (world_xz - vol.world_bounds.xy) * vol.world_bounds.z;
@@ -241,39 +245,49 @@ float rvtSampleFoliageTrample(GpuCamera cam, float2 world_xz, out float2 out_pus
     if (!rvtResolvePhysicalUv(vol, uv, 0u, phys_uv, res_dim, inv_atlas, tile)) return 0.0;
 
     uint slot = vol.atlas_slots_flags.z;
-    float4 c = gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[3], phys_uv, 0);
+    float4 c = gTextures[slot].SampleLevel(gSamplers[3], phys_uv, 0);
     if (c.w <= 0.25) return 0.0;
     float trample = saturate((1.0 - c.z) * 1.45);
     if (trample <= 0.01) return 0.0;
 
     float step_uv = 2.0 * inv_atlas;
-    float aL = gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[3], phys_uv - float2(step_uv, 0.0), 0).z;
-    float aR = gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[3], phys_uv + float2(step_uv, 0.0), 0).z;
-    float aD = gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[3], phys_uv - float2(0.0, step_uv), 0).z;
-    float aU = gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[3], phys_uv + float2(0.0, step_uv), 0).z;
+    float tile_stride_uv = SVT_TILE_STRIDE_F * inv_atlas;
+    float2 tile_min = floor(phys_uv / tile_stride_uv) * tile_stride_uv + 0.5 * inv_atlas;
+    float2 tile_max = tile_min + (SVT_TILE_STRIDE_F - 1.0) * inv_atlas;
+    float aL = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv - float2(step_uv, 0.0), tile_min, tile_max), 0).z;
+    float aR = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv + float2(step_uv, 0.0), tile_min, tile_max), 0).z;
+    float aD = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv - float2(0.0, step_uv), tile_min, tile_max), 0).z;
+    float aU = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv + float2(0.0, step_uv), tile_min, tile_max), 0).z;
     float2 g = float2(aR - aL, aU - aD);
     float glen = length(g);
     out_push_xz = (glen > 1e-4) ? (g / glen) : float2(1.0, 0.0);
     return trample;
 }
 
-// Unified Cluster DAG vertex-stage RVT foliage trample helper (matches `geometry_vis.slang` & `material_resolve.slang`).
-void applyClusterRvtFoliageTrample(GpuCamera cam, uint mat_idx, float4x4 model_rel, float uv_y, inout float3 local_pos) {
-    if (uv_y <= 0.05 || cam.rvt_table_bda == 0 || cam.cull_materials_bda == 0) return;
-    GpuMaterial mat = ((GpuMaterial*)cam.cull_materials_bda)[mat_idx];
-    uint mflags = mat.extra_slots.w;
-    if ((mflags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE | MAT_FLAG_RVT_WRITER))
-        != (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE))
-        return;
+bool hasClusterRvtFoliageTrample(GpuCamera cam, uint mat_idx) {
+    if (cam.rvt_table_bda == 0 || cam.cull_materials_bda == 0) return false;
+    uint mflags = ((GpuMaterial*)cam.cull_materials_bda)[mat_idx].extra_slots.w;
+    return (mflags & (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE | MAT_FLAG_RVT_WRITER))
+        == (MAT_FLAG_RVT_SAMPLE_HEIGHT | MAT_FLAG_VERTEX_PALETTE);
+}
+
+void applyClusterRvtFoliageTrampleUnchecked(GpuCamera cam, float4x4 model_rel, float uv_y, inout float3 local_pos) {
+    if (uv_y <= 0.05) return;
     float3 abs_wp = mul(model_rel, float4(local_pos, 1.0)).xyz + cam.camera_world_pos.xyz;
     float2 push_xz;
     float trample = rvtSampleFoliageTrample(cam, abs_wp.xz, push_xz);
     if (trample > 0.01) {
         float bend = trample * uv_y;
         local_pos.y *= (1.0 - 0.72 * bend);
-        float3 push_local = mul(transpose((float3x3)model_rel), float3(push_xz.x, 0.0, push_xz.y));
+        float3 push_local = mul(invert3x3((float3x3)model_rel), float3(push_xz.x, 0.0, push_xz.y));
         local_pos += push_local * (0.28 * bend);
     }
+}
+
+// Unified Cluster DAG vertex-stage RVT foliage trample helper (matches `geometry_vis.slang` & `material_resolve.slang`).
+void applyClusterRvtFoliageTrample(GpuCamera cam, uint mat_idx, float4x4 model_rel, float uv_y, inout float3 local_pos) {
+    if (uv_y <= 0.05 || !hasClusterRvtFoliageTrample(cam, mat_idx)) return;
+    applyClusterRvtFoliageTrampleUnchecked(cam, model_rel, uv_y, local_pos);
 }
 
 // Per-pixel 4-tap finite-difference normal perturbation & cavity AO from paged RVT HeightDisp layer!
@@ -291,9 +305,10 @@ void rvtApplyHeightDetail(
     out_depth = 0.0;
     out_ao = 1.0;
     if (cam.rvt_table_bda == 0) return;
-    GpuRvtVolumeTable tbl = *(GpuRvtVolumeTable*)cam.rvt_table_bda;
-    if (tbl.active_height_vol >= tbl.volume_count || tbl.active_height_vol >= RVT_MAX_VOLUMES) return;
-    GpuRvtVolume vol = tbl.volumes[tbl.active_height_vol];
+    GpuRvtVolumeTable* tbl = (GpuRvtVolumeTable*)cam.rvt_table_bda;
+    uint vol_idx = tbl->active_height_vol;
+    if (vol_idx >= tbl->volume_count || vol_idx >= RVT_MAX_VOLUMES) return;
+    GpuRvtVolume vol = tbl->volumes[vol_idx];
     if ((vol.atlas_slots_flags.w & RVT_VOL_FLAG_HAS_HEIGHT) == 0u) return;
 
     float2 uv = (world_xz - vol.world_bounds.xy) * vol.world_bounds.z;
@@ -321,14 +336,21 @@ void rvtApplyHeightDetail(
     }
 
     uint slot = vol.atlas_slots_flags.z;
-    float4 c = gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[3], phys_uv, 0);
+    float4 c = gTextures[slot].SampleLevel(gSamplers[3], phys_uv, 0);
     if (c.w < 0.25) return;
 
     float step_uv = 1.5 * inv_atlas;
-    float hL = gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[3], phys_uv - float2(step_uv, 0.0), 0).y;
-    float hR = gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[3], phys_uv + float2(step_uv, 0.0), 0).y;
-    float hD = gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[3], phys_uv - float2(0.0, step_uv), 0).y;
-    float hU = gTextures[NonUniformResourceIndex(slot)].SampleLevel(gSamplers[3], phys_uv + float2(0.0, step_uv), 0).y;
+    float tile_stride_uv = SVT_TILE_STRIDE_F * inv_atlas;
+    float2 tile_min = floor(phys_uv / tile_stride_uv) * tile_stride_uv + 0.5 * inv_atlas;
+    float2 tile_max = tile_min + (SVT_TILE_STRIDE_F - 1.0) * inv_atlas;
+    float4 tL = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv - float2(step_uv, 0.0), tile_min, tile_max), 0);
+    float4 tR = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv + float2(step_uv, 0.0), tile_min, tile_max), 0);
+    float4 tD = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv - float2(0.0, step_uv), tile_min, tile_max), 0);
+    float4 tU = gTextures[slot].SampleLevel(gSamplers[3], clamp(phys_uv + float2(0.0, step_uv), tile_min, tile_max), 0);
+    float hL = (tL.w >= 0.25) ? tL.y : c.y;
+    float hR = (tR.w >= 0.25) ? tR.y : c.y;
+    float hD = (tD.w >= 0.25) ? tD.y : c.y;
+    float hU = (tU.w >= 0.25) ? tU.y : c.y;
 
     float world_step = max((vol.world_bounds.w / max(res_dim, 1.0)) * 3.0, 0.03);
     float dhdx = (hR - hL) / world_step;

@@ -1,8 +1,8 @@
 #include "lighting/radiance/screen_irradiance.slang"
 
-// 64 lanes on Wave16/32/64 hardware span at most 4 subgroups (480 B LDS vs 7,680 B!).
-groupshared DirectionMoments momentTile[4];
-groupshared float3 totals[4];
+// 64 lanes on Wave8/16/32/64 hardware span at most 8 subgroups.
+groupshared DirectionMoments momentTile[8];
+groupshared float3 totals[8];
 groupshared uint waveCount;
 
 DirectionMoments waveMoments(DirectionMoments s) {
@@ -62,33 +62,7 @@ void cs_filter_integrate(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         if(lane==0)dst[index].guide=0;
         return;
     }
-    uint4 guide=src[index].guide;
-    if(lane==0)dst[index].guide=guide;
-    bool dynamic=(guide.x&PROBE_MOVING)!=0;
-    bool relaxed=dynamic || (guide.x&PROBE_DISOCCLUDED)!=0;
-    uint count=dynamic?12u:4u;
-    if(lane<count)neighbors[lane]=matchProbe(cam,lane,p,grid);
-    GroupMemoryBarrierWithGroupSync();
-
-    DirectionBin center=src[index].bins[lane];
-    float3 axis=probeRay(lane,0,probePhase(cam,p,grid,pc.noise));
-    float depth=binArea(center)>0?hitDistance(center):-1;
-    float total=depth>=0?1:0;
-    float3 sum=binValue(center)*total;
-    [loop]for(uint j=0;j<count;j++) {
-        ProbeTap neighbor=neighbors[j];
-        if(neighbor.weight<=0)continue;
-        DirectionBin tap=src[neighbor.index].bins[lane];
-        if(binArea(tap)<=0)continue;
-        float w=neighbor.weight*probeHitAgreement(axis,neighbor.delta,depth,hitDistance(tap),relaxed);
-        sum+=w*binValue(tap);
-        total+=w;
-    }
-
-    uint2 coord=uint2(index%grid.x,index/grid.x)*8+uint2(lane&7u,lane>>3);
-    float noise=blueScalar(pc.noise,coord,(cam.screen_and_counts.w&7u)+3u+10u);
-    center.color=packRadiance(sum/max(total,1.e-6),noise);
-    dst[index].bins[lane]=center;
+    DirectionBin center=filterProbeBin(cam,grid,index,lane,3u,p,src,dst);
     // Fuse `GiIntegrate` directly in registers (zero 6 MB `directions` round-trip!).
     integrateProbeBin(index,lane,center);
 }

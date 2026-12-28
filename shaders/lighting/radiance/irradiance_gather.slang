@@ -113,7 +113,10 @@ void cs_resolve(uint3 id:SV_DispatchThreadID) {
             readCache(cam,pc.cache,describe(cam,s),receiver) && receiver.samples>=2 &&
             cam.screen_and_counts.w-receiver.frame<=5) {
             covered=true;
-            e.radiance=float4(unpackRadiance(receiver.incoming),asfloat(receiver.moment));
+            // `WorldCache` incoming includes primary sky; subtract primary sky SH so rescuing into
+            // `raw_indirect` (which already holds direct sky SH) adds bounce-only irradiance.
+            float3 bounceOnly=max(float3(0.0),unpackRadiance(receiver.incoming)-evalSkyLightSH(cam.skySh,s.n));
+            e.radiance=float4(bounceOnly,0.0);
         }
     }
     bool rescued;

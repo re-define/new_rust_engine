@@ -7,9 +7,27 @@ groupshared uint sWorkAccum[32];
 groupshared uint sWorkSource[32];
 groupshared uint sWorkBoundary[32];
 
-/// Inclusive Hillis-Steele prefix sum + active-producer compaction over 32 lanes in LDS.
-/// Returns total work items across the 32 threads (`work_tail`) and number of active producers.
+/// Inclusive prefix sum + active-producer compaction over 32 lanes (2-barrier Wave32 fast path,
+/// portable Hillis-Steele fallback on other wave sizes).
 uint prepareDistribution32(uint lane, uint num_items, out uint out_active_producers) {
+    if (WaveGetLaneCount() == 32u) {
+        uint my_accum = WavePrefixSum(num_items) + num_items;
+        uint work_tail = WaveActiveSum(num_items);
+        bool has_work = num_items > 0u;
+        uint compact_idx = WavePrefixCountBits(has_work);
+        out_active_producers = WaveActiveCountBits(has_work);
+
+        sWorkSource[lane] = 0u;
+        sWorkAccum[lane] = work_tail + 32u;
+        GroupMemoryBarrierWithGroupSync();
+        if (has_work) {
+            sWorkSource[compact_idx] = lane;
+            sWorkAccum[compact_idx] = my_accum;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        return work_tail;
+    }
+
     sWorkAccum[lane] = num_items;
     sWorkBoundary[lane] = (num_items > 0u) ? 1u : 0u;
     GroupMemoryBarrierWithGroupSync();
@@ -43,9 +61,14 @@ uint prepareDistribution32(uint lane, uint num_items, out uint out_active_produc
     return work_tail;
 }
 
-/// Exclusive Hillis-Steele prefix sum of binary boundary markers in `sWorkBoundary`.
+/// Exclusive prefix sum of binary boundary markers in `sWorkBoundary` (0-barrier Wave32 fast path!).
 uint prefixSumBoundary32(uint lane, out uint out_total) {
     uint my_flag = sWorkBoundary[lane];
+    if (WaveGetLaneCount() == 32u) {
+        bool marked = my_flag != 0u;
+        out_total = WaveActiveCountBits(marked);
+        return WavePrefixCountBits(marked);
+    }
     GroupMemoryBarrierWithGroupSync();
     [unroll]
     for (uint stride = 1u; stride < 32u; stride <<= 1u) {

@@ -8,37 +8,38 @@
 // Averaging each 2x2 parent reduces the convolution to 64 taps and
 // matches the half-rate trace exactly.
 groupshared float4 incident[64];
-groupshared float3 axis[64];
+groupshared float4 axisValid[64]; // xyz = direction, w = valid ray fraction in [0, 1]
 [shader("compute")]
 [numthreads(64,1,1)]
 void cs_integrate(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     RcCell cell=rcCells(pc.data)[rcJobSlot(group.x)];
     RcPage* page=rcPage(pc.data,cell.page);
     float4 value=0;
+    uint validCount=0u;
     [unroll]for(uint k=0;k<4;k++) {
         RcRay ray=page->rays[rcLayout.child(lane,k)];
-        // A primary sky contribution is already present in Indirect.
-        // Only surfaces can return extra diffuse light to the field.
-        if(ray.depthKey!=0 && ray.depthKey!=65535u && !rcBack(ray))
+        // Moving/invalid (`65535`) and backface rays are excluded from the hemisphere denominator;
+        // sky misses (`depthKey == 0`) are valid 0-bounce samples (primary sky is in Indirect).
+        if(ray.depthKey==65535u || rcBack(ray)) continue;
+        validCount++;
+        if(ray.depthKey!=0)
             value+=float4(unpackRadiance(ray.bounce)+unpackRadiance(ray.sky),1.0/max(rcDepth(ray),0.01));
     }
-    incident[lane]=value*0.25;
-    axis[lane]=rcLayout.baseDirection(lane);
+    float invValid = (validCount > 0u) ? (1.0 / float(validCount)) : 0.0;
+    incident[lane]=value*invValid;
+    axisValid[lane]=float4(rcLayout.baseDirection(lane), float(validCount)*0.25);
     GroupMemoryBarrierWithGroupSync();
     if(lane>=FIELD_IRR_RES*FIELD_IRR_RES)return;
     float3 n=equalAreaCenter(lane,FIELD_IRR_RES);
     float4 sum=0;
     float weight=0;
-    float moment=0;
     [loop]for(uint i=0;i<64;i++) {
-        float w=saturate(dot(axis[i],n));
+        float w=saturate(dot(axisValid[i].xyz,n))*axisValid[i].w;
         sum+=incident[i]*w;
-        float y=lightLuma(incident[i].rgb);
-        moment+=w*y*y;
         weight+=w;
     }
     sum/=max(weight,1.e-6);
-    page->irradiance[lane]=uint2(packRadiance(sum.rgb),packPair(float2(sum.w,min(65504.0,moment/weight))));
+    page->irradiance[lane]=uint2(packRadiance(sum.rgb),packPair(float2(sum.w,0.0)));
 }
 
 groupshared float depths[RC_RAYS];
@@ -61,8 +62,12 @@ void cs_occlusion(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
     depths[lane]=d;
     if(lane==0) {backCount=0;nearestFront=asuint(maximum);}
     GroupMemoryBarrierWithGroupSync();
-    if(back)InterlockedAdd(backCount,1u);
-    else InterlockedMin(nearestFront,asuint(d));
+    uint waveBack=WaveActiveCountBits(back);
+    float waveMin=WaveActiveMin(back ? maximum : d);
+    if(WaveIsFirstLane()) {
+        if(waveBack>0u) InterlockedAdd(backCount,waveBack);
+        InterlockedMin(nearestFront,asuint(waveMin));
+    }
 
     // Compute E[d] and E[d*d] separately. Filtering squared means would
     // erase the variance cue at the silhouette of a nearby occluder.

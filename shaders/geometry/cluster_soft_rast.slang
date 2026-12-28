@@ -57,11 +57,12 @@ void rasterize<let AUDIT : bool>(uint3 groupID, uint3 gtid) {
     VertexData* page_verts = (VertexData*)(page_bda + uint64_t(hdr.vertices_off));
 
     // Phase A: Transform & snap all vertices to exact 24.8 pixel grid (1/256 px).
+    bool has_trample = hasClusterRvtFoliageTrample(cam, eff_mat_idx);
     for (uint i = gtid.x; i < vcnt; i += 64u) {
         uint pvi = m_voff + i;
         VertexData v = page_verts[pvi];
         float3 lp = skinnedPosition(inst, pc.skin_mats_bda, skin_bda, pvi, v.pos);
-        applyClusterRvtFoliageTrample(cam, eff_mat_idx, model, v.uv.y, lp);
+        if (has_trample) applyClusterRvtFoliageTrampleUnchecked(cam, model, v.uv.y, lp);
         float4 clip = mul(mvp, float4(lp, 1.0));
         if (clip.w <= 0.05) {
             sSubPx[i] = float2(0.0, 0.0);

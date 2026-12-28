@@ -99,9 +99,11 @@ float evalCumulusDensity(float2 q, float coverage, float puffiness, float drift)
         float tower = max(max(lobeMain, lobeTop), max(lobeSideL, lobeSideR));
         d = max(d, tower);
     }
-    // Crisp cauliflower billow perturbation (Houdini VDB-like sculpted edges!)
-    float billow = fbm2(float2(qp.x * 5.8, qp.y * 11.5));
-    float detail = fbm2(float2(qp.x * 15.0 + 4.1, qp.y * 28.0));
+    // Seamless 3D cylindrical noise eliminates the `az = +-pi` (+Z meridian) hard discontinuity!
+    float s_az = sin(qp.x);
+    float c_az = cos(qp.x);
+    float billow = fbm3(float3(c_az * 5.8, s_az * 5.8, qp.y * 11.5));
+    float detail = fbm3(float3(c_az * 15.0 + 4.1, s_az * 15.0 - 2.7, qp.y * 28.0));
     float cloud = d + (billow - 0.48) * 0.56 + (detail - 0.5) * 0.20;
     cloud *= smoothstep(-0.005, 0.045, q.y);
     return cloud - lerp(0.56, 0.04, saturate(coverage));
@@ -160,9 +162,10 @@ float3 evalStylizedSky(GpuCamera cam, GpuStylizedParams sty, float3 viewDir) {
             sky = lerp(sky, cloudCol, alpha * horizFade);
         }
 
-        // Delicate high-altitude stylized cirrus wisps
+        // Delicate high-altitude stylized cirrus wisps (seamless around full 360 deg azimuth)
         float wispElev = smoothstep(0.16, 0.42, viewDir.y) * (1.0 - smoothstep(0.65, 0.92, viewDir.y));
-        float wispN = fbm2(float2(az * 2.6 + drift * 1.4, viewDir.y * 8.5));
+        float wispAng = az + drift * 0.54;
+        float wispN = fbm3(float3(cos(wispAng) * 2.6, sin(wispAng) * 2.6, viewDir.y * 8.5));
         float wispMask = smoothstep(0.58, 0.80, wispN) * wispElev * saturate(0.28 + cov * 0.35) * 0.24;
         sky = lerp(sky, lerp(sty.cloud_shadow_drift.rgb, sty.cloud_lit_params.rgb, 0.82), wispMask);
     }
@@ -186,10 +189,12 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         float4 far_w = mul(cam.inv_view_proj, float4(ndc, 0.001, 1.0));
         float3 view_dir = normalize(far_w.xyz / max(abs(far_w.w), 1e-5));
         float pixelAngle = 2. / (float(pc.height) * abs(cam.proj[1][1]));
-        float3 sky = sampleSkyViewPhysical(cam, pc.sky_view_slot, view_dir, pixelAngle);
+        float3 sky = (stySkyW < 0.999)
+            ? sampleSkyViewPhysical(cam, pc.sky_view_slot, view_dir, pixelAngle)
+            : float3(0.0);
         if (stySkyW > 0.001) {
             float3 stylizedSky = evalStylizedSky(cam, sty, view_dir);
-            sky = lerp(sky, stylizedSky, stySkyW);
+            sky = (stySkyW >= 0.999) ? stylizedSky : lerp(sky, stylizedSky, stySkyW);
         }
         gStorageImages[pc.out_hdr_slot][tid.xy] = float4(clamp(sky, 0.0, 65504.0), 0.0);
         return;
@@ -232,10 +237,12 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                 float end = band.y + band.z * aloft;
                 float3 view_dir = normalize(pos);
                 // Opaque distant geometry blends to physical or stylized horizon mist seamlessly.
-                float3 backdrop = (stySkyW > 0.001)
-                    ? lerp(sampleSkyViewDir(pc.sky_view_slot, view_dir), sty.sky_horizon_haze.rgb, stySkyW)
-                    : sampleSkyViewDir(pc.sky_view_slot, view_dir);
-                float attenuation = smoothstep(haze_start, end, range) * (stySkyW > 0.001 ? saturate(sty.sky_horizon_haze.w) : 1.0);
+                float3 backdrop = (stySkyW >= 0.999)
+                    ? sty.sky_horizon_haze.rgb
+                    : ((stySkyW > 0.001)
+                        ? lerp(sampleSkyViewDir(pc.sky_view_slot, view_dir), sty.sky_horizon_haze.rgb, stySkyW)
+                        : sampleSkyViewDir(pc.sky_view_slot, view_dir));
+                float attenuation = smoothstep(haze_start, end, range) * lerp(1.0, saturate(sty.sky_horizon_haze.w), stySkyW);
                 lit = lerp(lit, backdrop, attenuation);
             }
         }

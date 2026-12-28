@@ -10,12 +10,12 @@
 
 `render-effects`（共编译 **25 个着色器目标**：21 Compute + 4 Raster，SSR 二次步进追踪器收敛至共享 `shaders/effects/reflections_common.slang`，噪声收敛至 `shaders/core/noise.slang`）负责主表面光照解析后的所有高阶光学层、大气体积合成与粒子特效渲染：
 
-1. **三段式混合光线追踪反射与镜面相位空间 ReSTIR（`add_reflection_trace` + `ReflectionComposite`）**：融合二次步进 SSR、远场 `DirectionalCache` 与硬件 `RayQuery` + `WorldCache` 命中着色，并对中高粗糙度表面（`rough > 0.20`）启用截断 GGX 相位空间时空重采样（ReSTIR）。
-2. **原地更新 Snell 电介质折射透射（`Transmission`）**：波前分类后直接在 `SceneColorHdr` 上原地计算精确非偏振 Fresnel 透射、Beer-Lambert 体积吸收、最多 3 层透明穿透与闭合介质最多 2 次全内反射（TIR），省去整幅背景颜色拷贝。
-3. **物理空中透视与吉卜力风格多瓣积云天穹（`add_atmosphere`）**：融合三线性 `AerialPerspective` 3D LUT、海拔指数地平线薄雾、反走样星空以及 7 塔花椰菜 FBM 体积积云 SDF 三色阶着色。
+1. **三段式混合光线追踪反射与镜面相位空间 ReSTIR（`add_reflection_trace` + `ReflectionComposite`）**：融合 IGN 抖动二次步进 SSR（共享 `evalSsrHit` 与 13-bit 命中距离钳制 `<= 8191`）、远场 `DirectionalCache` 与硬件 `RayQuery` + `WorldCache` 命中着色（金属表面离屏回退采样 `SkyPrefilter` IBL），并对中高粗糙度表面（`rough > 0.20`）启用截断 GGX 相位空间时空重采样（ReSTIR）。
+2. **原地更新 Snell 电介质折射透射（`Transmission`）**：波前分类后直接在 `SceneColorHdr` 上原地计算精确非偏振 Fresnel 透射、Beer-Lambert 体积吸收、最多 3 层透明穿透与闭合介质最多 2 次全内反射（TIR），通过显式 `exited` 标志在循环结束未穿出时安全回退天空辐照度，省去整幅背景颜色拷贝。
+3. **物理空中透视与吉卜力风格多瓣积云天穹（`add_atmosphere`）**：融合三线性 `AerialPerspective` 3D LUT、连续海拔指数地平线薄雾、反走样星空以及基于无缝柱面 `fbm3(cos, sin, y)` 噪声的 7 塔花椰菜体积积云 SDF 三色阶着色（当风格化天空权重 `>= 0.999` 时跳过物理天空采样）。
 4. **无状态 PCG 环境粒子与 UE6 Niagara GPU 特效管线（`add_particle_systems`）**：
-   - 无状态环境粒子在 `AsyncCompute` 上求值相机跟随 $13^3$ 格点的萤火虫/飞雪轨迹并通过定点原子累加实现顺序无关发光混合；
-   - `NiagaraStage`（由 `VfxFramePacket::has_gpu_work()` 门控并按需懒加载，未发射粒子/丝带时 **0 显存 / 0 Pass 开销**；单帧排序与绘制列表 `NIAGARA_ALIVE_ALPHA` / `NIAGARA_ALIVE_ALPHA_UNSORTED` / `NIAGARA_ALPHA_BUCKETS` / `NIAGARA_ALIVE_ADD` 全部经 `TransientBufferPool` 别名复用）在 `AsyncCompute` 上以 **64 B 瘦身粒子（4.0 MiB）+ 1,024 槽持久发射器表（256 KiB）+ Ping-Pong 存活列表间接模拟派发（`cs_finalize_sim_args` + `DispatchSize::Indirect`）**驱动 65,536 粒子模拟（消除空闲/轻量场景的全池盲扫，支持 LWC 平移补偿、`SimSpace::Local` 实时局部追踪、`SimTarget::Stateless` 确定性解析积分、有限差分 3D Curl Noise、涡旋、吸引子、解析地面反弹），并对 `AlphaBlend` 烟雾粒子执行 **O(N) 256 桶对数距离深度计数排序**（`NiagaraAlphaPrefix` + 间接派发 `NiagaraAlphaScatter`）消除重叠半透明闪烁，最终输出 `VkDrawIndirectCommand` 硬件光栅化 7 类程序化 SDF 精灵与双边刀光/闪电/烟雾丝带。
+   - 无状态环境粒子在 `AsyncCompute` 上求值相机跟随 $13^3$ 格点的萤火虫/飞雪轨迹（单次 `view_proj` 变换 + 平滑亚像素圆形窗口）并通过定点原子累加实现顺序无关发光混合；
+   - `NiagaraStage`（由 `VfxFramePacket::has_gpu_work()` 门控并按需懒加载，未发射粒子/丝带时 **0 显存 / 0 Pass 开销**；单帧排序与绘制列表 `NIAGARA_ALIVE_ALPHA` / `NIAGARA_ALIVE_ALPHA_UNSORTED` / `NIAGARA_ALPHA_BUCKETS` / `NIAGARA_ALIVE_ADD` 全部经 `TransientBufferPool` 别名复用）在 `AsyncCompute` 上以 **64 B 瘦身粒子（4.0 MiB）+ 1,024 槽持久发射器表（256 KiB）+ Ping-Pong 存活列表间接模拟派发（`cs_finalize_sim_args` + `DispatchSize::Indirect`）**驱动 65,536 粒子模拟（消除空闲/轻量场景的全池盲扫，支持 `VFX_FLAG_NEW_SPAWN` 首帧隔离、LWC 零移位快路径、`SimSpace::Local` 实时局部追踪、`SimTarget::Stateless` 确定性解析积分、24-hash 解析导数无散 3D Curl Noise、波前聚合原子、涡旋、吸引子、解析地面反弹），并对 `AlphaBlend` 烟雾粒子执行 **O(N) 256 桶对数距离深度计数排序**（1 屏障子群 `NiagaraAlphaPrefix` + 间接派发 `NiagaraAlphaScatter`）消除重叠半透明闪烁，最终以 **RGB 写掩码管线（`ColorWriteMask::RGB` 保护 `HdrColor.a` 天空标志）** 与独立烟雾丝带 `niagara_ribbon_alpha` 管线输出 `VkDrawIndirectCommand` 硬件光栅化 7 类程序化 SDF 精灵（在读取 `vis64` 软粒子深度前提前剔除圆/针外部像素）与双边刀光/闪电/烟雾丝带。
 
 ---
 
@@ -23,7 +23,7 @@
 
 ```text
 crates/render-effects/
-├── build.rs            # 24 个 Slang 目标 (含 3 个硬件 RayQuery RT 目标、2 个 Alpha 深度排序目标与 4 个 Niagara 光栅目标)
+├── build.rs            # 25 个 Slang 目标 (21 Compute 含 3 个硬件 RayQuery RT 与 2 个 Alpha 深度排序目标 + 4 个 Niagara 光栅目标)
 └── src/
     ├── lib.rs          # Atmosphere 天穹/积云/空中透视合成与表面波动矩写入
     ├── reflections.rs  # ReflectionClassify -> Hybrid/ReSTIR Trace -> Shade -> ReflectionComposite
@@ -50,8 +50,8 @@ $$\text{cdf} = 0.75\,u_y, \qquad r_{\text{slope}} = \frac{\text{cdf}}{1 - \text{
 $$T = 1 - \frac{1}{2}(r_s^2 + r_p^2), \qquad \mathbf{A}(d) = \exp\!\big(-\min(80.0,\ \boldsymbol{\sigma}_a\,d)\big)$$
 薄介质（`thin == true`）不追踪内部体积网格，改用平行平板厚度横向偏移 `slabOffset` 直接采样后方场景。
 
-### 3.3 有限差分无散 3D Curl Noise 粒子湍流（`shaders/effects/niagara_sim.slang`）
-对三维标量势向量场 $\boldsymbol{\Psi}(\mathbf{x}) = (\psi_1, \psi_2, \psi_3)$ 以中心差分计算旋度 $\nabla \times \boldsymbol{\Psi}$：
+### 3.3 解析导数无散 3D Curl Noise 粒子湍流（`shaders/core/noise.slang`, `shaders/effects/niagara_sim.slang`）
+对三维值噪声标量势向量场 $\boldsymbol{\Psi}(\mathbf{x}) = (\psi_1, \psi_2, \psi_3)$ 在单次 8 角点格栅内直接解析求偏导（仅 24 次哈希，较 6 组中心有限差分减少 **6×** 计算与寄存器压力）计算旋度 $\nabla \times \boldsymbol{\Psi}$：
 $$\mathbf{v}_{\text{curl}} = \left(\frac{\partial \psi_3}{\partial y} - \frac{\partial \psi_2}{\partial z},\ \frac{\partial \psi_1}{\partial z} - \frac{\partial \psi_3}{\partial x},\ \frac{\partial \psi_2}{\partial x} - \frac{\partial \psi_1}{\partial y}\right)$$
 所得速度场恒满足散度 $\nabla \cdot \mathbf{v}_{\text{curl}} = 0$，赋予火花与烟雾真实的不可压缩流体涡旋感且不聚团塌缩。
 

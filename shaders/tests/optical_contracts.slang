@@ -573,11 +573,10 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[147]=all(inherited.cell==parent.cell) && distance(recordPosition(cam,inherited),p)<0.002;
     SurfaceRecord negParent=worldParent(across);
     r[148]=all(negParent.cell==int3(112,-63,-47)) && surfaceLevel(negParent)==1;
-    float jac;
-    float3 rad=rcParallax(float3(1,0,0),float3(1,0,0),3.0,jac);
-    r[149]=abs(jac-4.0/9.0)<1.e-5 && length(rad-float3(3,0,0))<1.e-5;
-    rad=rcParallax(float3(0,1,0),float3(1,0,0),3.0,jac);
-    r[150]=abs(length(rad)-3.0)<1.e-5 && abs(jac-sqrt(8.0)/3.0)<1.e-5;
+    float3 rad=rcParallax(float3(1,0,0),float3(1,0,0),3.0);
+    r[149]=length(rad-float3(3,0,0))<1.e-5;
+    rad=rcParallax(float3(0,1,0),float3(1,0,0),3.0);
+    r[150]=abs(length(rad)-3.0)<1.e-5 && abs(rad.x-sqrt(8.0))<1.e-5 && abs(rad.y-1.0)<1.e-5;
     r[151]=rcTraceCost(float3(0,1,0))==4 && rcTraceCost(float3(40,0,0))==1 &&
         rcNearEnd(0)==rcMinimum(1) && RC_TILE_COUNT==4;
     SampleBudget limited={3,5};
@@ -593,10 +592,10 @@ void main(uint3 thread:SV_DispatchThreadID) {
     r[153]=layoutOk;
     // Field-space occlusion, validity, normalization and seam contracts.
     float2 opaque=float2(0.5,0.25);
-    r[154]=fieldVisibility(opaque,0.5)==1 && fieldVisibility(opaque,0.6)==0.05;
+    r[154]=fieldVisibility(opaque,0.5)==1 && fieldVisibility(opaque,0.6)==0.0 && fieldVisibility(float2(0.5,0.24),0.6)==0.0;
     r[155]=abs(fieldVisibility(float2(0.5,0.5),1)-0.125)<1.e-5;
     r[156]=fieldWeight(1,1,1)>fieldWeight(0,1,1) &&
-        fieldWeight(0,1,1)>fieldWeight(-1,1,1) && fieldWeight(1,0.05,1)<0.01;
+        fieldWeight(0,1,1)>fieldWeight(-1,1,1) && fieldWeight(1,0.0,1)<=0.0002;
     r[157]=fieldValid(25,256,0.02) && !fieldValid(26,256,1.0) && !fieldValid(0,256,0.01);
     r[158]=fieldKernel(0)==1 && fieldKernel(1)>fieldKernel(2) && fieldKernel(2)>0;
     ProbeClipmap field={FIELD_SIDE,FIELD_LEVELS,16};

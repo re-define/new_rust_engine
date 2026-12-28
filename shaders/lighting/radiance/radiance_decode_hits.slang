@@ -3,7 +3,6 @@
 // WorldCache hits, moving hits, and non-diffuse surfaces immediately, compacting
 // only uncached diffuse hits into Stage 3 (radiance_shade_hits).
 import core.common;
-#include "core/weather.slang"
 #include "core/bsdf.slang"
 #include "sampling/sequence.slang"
 #include "sampling/ray_origin.slang"
@@ -85,6 +84,8 @@ void cs_decode_hits(uint3 id : SV_DispatchThreadID) {
         SurfaceData surface;
         target = (Surface)0;
         if (!hitSurfaceMotion(cam, pc.bindings, hit, p, dir, surface, target.speed, target.moving)) {
+            result = (RcRay)0;
+            result.depthKey = 65535u;
             writeRcRaw(job, ray, fine, result);
             return;
         }
@@ -111,7 +112,7 @@ void cs_decode_hits(uint3 id : SV_DispatchThreadID) {
         if (cached) value += target.diffuse * unpackRadiance(l.incoming);
         incrementCounter(pc.feedback, rcMetric(FB_RC_SCREEN));
         result.bounce = packRadiance(limitRadiance(value));
-        if (!cached) result.sky = packRadiance(target.diffuse * evalSkyLightSH(pc.skySh, target.n));
+        if (!cached) result.sky = packRadiance(limitRadiance(target.diffuse * evalSkyLightSH(pc.skySh, target.n)));
         writeRcRaw(job, ray, fine, result);
         return;
     }
@@ -141,6 +142,8 @@ void cs_decode_hits(uint3 id : SV_DispatchThreadID) {
         jobOut.emission = packRadiance(target.emission);
         rcShadeJobs()[dst] = jobOut;
     } else {
+        result = (RcRay)0;
+        result.depthKey = 65535u;
         writeRcRaw(job, ray, fine, result);
     }
 }

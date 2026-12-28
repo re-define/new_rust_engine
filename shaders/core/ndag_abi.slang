@@ -126,18 +126,25 @@ void markGeomPageUsed(GpuCamera cam, uint packed) {
 }
 
 // Independent feedback tables share this format. Slot zero counts failed
-// probes. Both first and later writers update the weight atomically.
+// probes. Relaxed pre-checks skip global atomics on steady-state hits.
 void requestPage(uint64_t bda, uint mask, uint key, uint weight, bool accumulate) {
     uint* table = (uint*)bda;
     uint hash = key * 2654435761u;
     hash ^= hash >> 16u;
     for (uint p = 0u; p < 32u; ++p) {
         uint offset = 2u + 2u * ((hash + p) & mask);
+        uint existing = table[offset];
+        if (existing == key) {
+            if (accumulate) InterlockedAdd(table[offset + 1u], weight);
+            else if (table[offset + 1u] < weight) InterlockedMax(table[offset + 1u], weight);
+            return;
+        }
+        if (existing != 0u) continue;
         uint prev;
         InterlockedCompareExchange(table[offset], 0u, key, prev);
         if (prev == key || prev == 0u) {
             if (accumulate) InterlockedAdd(table[offset + 1u], weight);
-            else InterlockedMax(table[offset + 1u], weight);
+            else if (table[offset + 1u] < weight) InterlockedMax(table[offset + 1u], weight);
             return;
         }
     }
@@ -197,6 +204,13 @@ bool sphereVisibleFrustum(GpuCamera cam, float3 center_rel, float radius) {
         if (dot(p.xyz, center_rel) + p.w < -radius) return false;
     }
     return true;
+}
+
+float cameraFocalPixels(GpuCamera cam) {
+    return 0.5 * max(
+        float(cam.screen_and_counts.y) * abs(cam.proj[1][1]),
+        float(cam.screen_and_counts.x) * abs(cam.proj[0][0])
+    );
 }
 
 bool fitsMicroTriangleBudget(uint flags, float span, float limit, bool masked, bool deformed) {
@@ -391,7 +405,14 @@ void decodeVisInstanceAndPart(
 }
 
 // Mesh and compute consumers map padded 2D groups back to the same linear queue.
+// Coalesces to one atomic per wave when all active lanes target the same args buffer.
 void publishGridIndirect(uint* args, uint slot) {
+    uint64_t ptr = uint64_t(args);
+    bool uniformArgs = WaveActiveAllEqual(uint(ptr)) && WaveActiveAllEqual(uint(ptr >> 32ull));
+    if (uniformArgs) {
+        slot = WaveActiveMax(slot);
+        if (!WaveIsFirstLane()) return;
+    }
     uint total = slot + 1u;
     uint gx = min(total, MESH_ROW_GROUPS);
     uint gy = (total + MESH_ROW_GROUPS - 1u) / MESH_ROW_GROUPS;
@@ -401,8 +422,14 @@ void publishGridIndirect(uint* args, uint slot) {
     InterlockedMax(args[2], 1u, dummy);
 }
 
-// Publish indirect compute dispatch X dimension (`ceil((slot + 1) / group_size)`)
+// Publish indirect compute dispatch X dimension (`ceil((slot + 1) / group_size)`).
 void publishComputeIndirect(uint* args, uint slot, uint group_size) {
+    uint64_t ptr = uint64_t(args);
+    bool uniformArgs = WaveActiveAllEqual(uint(ptr)) && WaveActiveAllEqual(uint(ptr >> 32ull));
+    if (uniformArgs) {
+        slot = WaveActiveMax(slot);
+        if (!WaveIsFirstLane()) return;
+    }
     uint groups = (slot + 1u + group_size - 1u) / group_size;
     uint dummy;
     InterlockedMax(args[0], groups, dummy);

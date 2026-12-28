@@ -53,13 +53,7 @@ struct RvtFsOut {
 };
 
 float2 encodeOctNormal01(float3 n) {
-    n = normalize(n);
-    n /= (abs(n.x) + abs(n.y) + abs(n.z) + 1e-6);
-    if (n.z < 0.0) {
-        float2 s = select(n.xy >= 0.0, float2(1.0), float2(-1.0));
-        n.xy = (1.0 - abs(n.yx)) * s;
-    }
-    return n.xy * 0.5 + 0.5;
+    return octEncode(n) * 0.5 + 0.5;
 }
 
 [shader("vertex")]
@@ -75,13 +69,14 @@ RvtVsOut vs_rvt_bake(uint vertex_id : SV_VertexID) {
     float4x4 model_rel = instModelRel(inst, cam);
     float3 rel_wp = mul(model_rel, float4(local_pos, 1.0)).xyz;
     float3 abs_wp = rel_wp + cam.camera_world_pos.xyz;
-    float3 wn = normalize(mul((float3x3)model_rel, local_nrm));
+    float3 wn = normalize(mul(normalMatrix((float3x3)model_rel), local_nrm));
 
     float2 tile_uv = (abs_wp.xz - pc_rast.tile_bounds.xy) * pc_rast.tile_bounds.zw;
     float2 ndc_xy = tile_uv * 2.0 - 1.0;
     float h_span = max(pc_rast.height_bounds.y - pc_rast.height_bounds.x, 1.0);
-    // Reverse-Z: higher world Y maps closer to 1.0 and wins CompareOp::Greater!
-    float ndc_z = saturate((abs_wp.y - pc_rast.height_bounds.x) / h_span);
+    // Reverse-Z: map `[min_y, max_y]` into `(0.001, 0.999)` without vertex-stage `saturate` clamping
+    // so hardware clips cleanly and geometry at `min_y` still passes `CompareOp::Greater` (> 0.0).
+    float ndc_z = 0.001 + ((abs_wp.y - pc_rast.height_bounds.x) / h_span) * 0.998;
 
     RvtVsOut o;
     o.clip_pos = float4(ndc_xy, ndc_z, 1.0);
@@ -150,7 +145,7 @@ void cs_rvt_finalize(uint3 tid : SV_DispatchThreadID) {
     float4 h_pack   = gTextures[pc_fin.scratch_height_slot].Load(int3(tid.xy, 0));
 
     float3 albedo = srgbToLinear(col_srgb.rgb);
-    float3 wn     = (h_pack.w > 0.5) ? rvtDecodeOctNormal01(nrm_rm.xy) : float3(0.0, 1.0, 0.0);
+    float2 oct_n  = (h_pack.w > 0.5) ? nrm_rm.xy : encodeOctNormal01(float3(0.0, 1.0, 0.0));
     float rough   = nrm_rm.z;
     float metal   = nrm_rm.w;
     float base_y  = h_pack.x;
@@ -234,7 +229,7 @@ void cs_rvt_finalize(uint3 tid : SV_DispatchThreadID) {
         gStorageImages[pc_fin.dst_color_u][dst] = float4(linearToSrgb(saturate(albedo)), valid);
     }
     if (pc_fin.dst_normal_u != 0xFFFFFFFFu) {
-        gStorageImages[pc_fin.dst_normal_u][dst] = float4(encodeOctNormal01(wn), saturate(rough), saturate(metal));
+        gStorageImages[pc_fin.dst_normal_u][dst] = float4(oct_n, saturate(rough), saturate(metal));
     }
     if (pc_fin.dst_height_u != 0xFFFFFFFFu) {
         gStorageImages[pc_fin.dst_height_u][dst] = float4(base_y, disp_y, cav_ao, valid);

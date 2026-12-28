@@ -14,8 +14,8 @@ struct DepthPrefixPush {
 [[vk::push_constant]] ConstantBuffer<DepthPrefixPush> pc;
 
 // Single-barrier subgroup exclusive prefix sum over 64 Front-to-Back depth buckets
-// (replaces 12-barrier Blelloch LDS scan; works across Wave16/32/64 GPUs!).
-groupshared uint s_wave[4];
+// (replaces 12-barrier Blelloch LDS scan; works across Wave8/16/32/64 GPUs!).
+groupshared uint s_wave[8];
 
 [shader("compute")]
 [numthreads(64, 1, 1)]

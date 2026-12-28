@@ -3,7 +3,6 @@
 // Resolves misses, SSR, directional-cache, and screen-projected hits directly,
 // queuing only off-screen hardware surface hits to Stage 3 (reflections_rt_shade).
 import core.common;
-#include "core/weather.slang"
 #include "core/bsdf.slang"
 #include "sampling/sequence.slang"
 #include "sampling/ray_origin.slang"
@@ -47,27 +46,10 @@ void traceCompacted<let reuse:bool>(uint3 id) {
         ((uint2*)pc.signal)[index] = 0;
         return;
     }
-    float cone = 0;
-    float3 ssr = 0;
     uint h = reflHeight();
-    if ((cam.camera_flags & CAMERA_FLAG_HARDWARE_TRACE) == 0)
-        ssr = traceSsr(origin, mul(cam.view_proj, float4(traceDir, 0)), s.width, float2(w, h), cone);
     float extent = reflExtent(s.width);
-    if (ssr.z > 0) {
-        float3 q;
-        uint2 px = min(uint2(ssr.xy * cam.screen_and_counts.xy), cam.screen_and_counts.xy - 1);
-        if (reconstructWorldPosFromVis64(cam, pc.visibility, px, cam.screen_and_counts.xy, q)) {
-            float t = dot(q - start, traceDir);
-            float error = length(q - start - t * traceDir);
-            float limit = 0.035 + length(q) * 2.5 / float(h);
-            if (t > 0.02 && error < limit) {
-                hit.light = reflScreenLight(ssr.xy, cone);
-                hit.confidence = ssr.z * (1 - smoothstep(0.3 * limit, limit, error))
-                    * (1 - smoothstep(0.6 * extent, extent, t));
-                hit.distance = t;
-                hit.source = 1;
-            }
-        }
+    if ((cam.camera_flags & CAMERA_FLAG_HARDWARE_TRACE) == 0) {
+        hit = evalSsrHit(cam, pixel, start, origin, traceDir, s.width);
     }
 
     const float nearRange = 2.0;

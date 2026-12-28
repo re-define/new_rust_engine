@@ -62,7 +62,7 @@ float coatTransmission(Lobes l,float nv) {
 // Elliptical Trowbridge-Reitz. Preserve the product of both widths.
 // Negative anisotropy rotates the long axis by ninety degrees.
 float ellipticalD(float3 n, float3 h, Lobes l, float alpha) {
-    float aspect=sqrt(1-0.9*abs(l.aniso));
+    float aspect=sqrt(1-0.9*saturate(abs(l.aniso)));
     float2 axes=max(0.002,float2(alpha/aspect,alpha*aspect));
     if(l.aniso<0) axes=axes.yx;
     float2 p=float2(dot(h,l.t),dot(h,cross(n,l.t)))/axes;
@@ -87,7 +87,7 @@ float3 reflectedSky(Lobes l,float3 color,float metal,float nv,float rough,float3
     return result;
 }
 float specularOcclusion(float nv,float ao,float rough) {
-    return saturate(pow(nv+ao,exp2(-16.0*rough-1.0))-1.0+ao);
+    return saturate(pow(max(nv+ao,1e-4),exp2(-16.0*rough-1.0))-1.0+ao);
 }
 
 float3 evalSkyLightSH(uint64_t sh_bda, float3 n) {
