@@ -1,7 +1,9 @@
 //! World partition panel. The inspector follows the published selection.
 //! Only existing cells create elements, even for widely separated regions.
 use super::{StudioView, UiCommand};
-use engine_telemetry::{ChunkSummaryItem, TelemetrySnapshot};
+use engine_telemetry::{
+    AssetCategory, ChunkSummaryItem, SceneProjectSnapshot, SelectedEntityAssets, TelemetrySnapshot,
+};
 use gpui::{Context, IntoElement, div, prelude::*, px, rgb};
 
 #[derive(Default)]
@@ -554,6 +556,63 @@ impl StudioView {
                 .text_color(rgb(0xd6e4f5));
             for line in &t.selected_details {
                 detail_box = detail_box.child(line.clone());
+            }
+            if let (Some(sel_assets), Some(proj)) = (
+                t.sections.get::<SelectedEntityAssets>(),
+                t.sections.get::<SceneProjectSnapshot>(),
+            ) {
+                let mesh_summary = sel_assets.mesh.and_then(|mid| {
+                    proj.assets
+                        .iter()
+                        .find(|a| a.id == mid && a.category == AssetCategory::Mesh)
+                        .cloned()
+                });
+                let mat_summary = sel_assets.material.and_then(|mid| {
+                    proj.assets
+                        .iter()
+                        .find(|a| a.id == mid && a.category == AssetCategory::Material)
+                        .cloned()
+                });
+                if mesh_summary.is_some() || mat_summary.is_some() {
+                    let mut preview_btns = div().flex().gap(px(4.0)).mt(px(3.0));
+                    if let Some(ms) = mesh_summary {
+                        preview_btns = preview_btns.child(
+                            div()
+                                .id("ent-preview-mesh")
+                                .cursor_pointer()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(3.0))
+                                .bg(rgb(0x255078))
+                                .hover(|s| s.bg(rgb(0x326a9e)))
+                                .text_size(px(10.0))
+                                .text_color(rgb(0xf1f5f9))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_asset_preview(ms.clone(), cx);
+                                }))
+                                .child("Preview Mesh"),
+                        );
+                    }
+                    if let Some(mt) = mat_summary {
+                        preview_btns = preview_btns.child(
+                            div()
+                                .id("ent-preview-mat")
+                                .cursor_pointer()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(3.0))
+                                .bg(rgb(0x5c3478))
+                                .hover(|s| s.bg(rgb(0x744496)))
+                                .text_size(px(10.0))
+                                .text_color(rgb(0xf1f5f9))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_asset_preview(mt.clone(), cx);
+                                }))
+                                .child("Preview Material"),
+                        );
+                    }
+                    detail_box = detail_box.child(preview_btns);
+                }
             }
             inspector_panel = inspector_panel.child(detail_box);
         }

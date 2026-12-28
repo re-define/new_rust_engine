@@ -33,7 +33,7 @@ crates/engine-rhi-vulkan/src/
 ├── resources.rs & images.rs    # GpuBuffer(强制 BDA), GpuImage, TransientMemoryHeap, BindlessHeap, StagingRingBuffer
 ├── commands/                   # WorkerCommandPools 无锁二维池、SecondaryRecorder 与 ImmediateCommands
 ├── convert.rs & barriers.rs    # RHI <-> ash::vk 映射与 Sync2 全局单 VkMemoryBarrier2 折叠器
-├── rhi_thread/                 # 独立提交线程、4-Timeline 同步状态机、双路径纹理上传、状态去重与 Present
+├── rhi_thread/                 # 独立提交线程（含 into_swapchain 优雅回收活体交换链以支持无闪烁场景热切换）、4-Timeline 同步状态机、双路径纹理上传、状态去重与 Present
 ├── validation/                 # ResourceValidation 代际资源存活账本、BDA 区间树、audit_pass 预折叠校验、别名与 BC 块边界逐帧审计
 ├── ray_tracing.rs              # VK_KHR_acceleration_structure RayBottomLevel 与 64B RayInstance
 ├── mega/                       # VK_NV_cluster_acceleration_structure rev 4 全原语 (abi/build) + VK_NV_partitioned_acceleration_structure rev 1 (ptlas.rs) 与 RayTopLevel

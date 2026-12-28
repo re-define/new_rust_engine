@@ -4,6 +4,8 @@ mod cli;
 #[cfg(feature = "ui")]
 mod interactive;
 mod packages;
+#[cfg(feature = "ui")]
+mod studio_session;
 
 use anyhow::{Context, Result};
 use cli::{Mode, Options};
@@ -168,11 +170,11 @@ fn main() -> Result<()> {
         Mode::Interactive => {
             #[cfg(feature = "ui")]
             {
-                interactive::run_interactive_studio(scene, assets, run)
+                interactive::run_interactive_studio(scene, root, assets, run)
             }
             #[cfg(not(feature = "ui"))]
             {
-                let _ = (scene, assets, run);
+                let _ = (scene, root, assets, run);
                 anyhow::bail!(
                     "citadel-studio was built without the `ui` feature; rebuild with `--features ui` or pass a headless mode (--benchmark, --shots, --bake-dags, --cook-cells, ...)"
                 )

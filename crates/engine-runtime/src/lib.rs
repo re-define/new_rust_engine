@@ -6,9 +6,11 @@ pub use engine_sim::camera;
 pub use engine_sim::controls;
 pub use engine_sim::extractor;
 pub use engine_sim::higen;
+pub use engine_sim::inventory;
 pub use engine_sim::physical;
 pub use engine_sim::scene;
 pub use engine_sim::simulation;
+pub use engine_assets as assets;
 pub use engine_telemetry as telemetry;
 
 pub use engine_sim::{

@@ -53,6 +53,9 @@ enum RtMsg {
     Flush {
         done: Sender<Result<()>>,
     },
+    ShutdownTakeSwapchain {
+        done: Sender<Result<Option<VulkanSwapchain>>>,
+    },
     Shutdown,
 }
 
@@ -136,10 +139,10 @@ impl RenderThread {
                         Arc::clone(&deletions),
                         swapchain,
                     )?;
-                    Ok((cmd_pools, gpu_scene, transfer, rhi, pipeline))
+                    Ok((cmd_pools, gpu_scene, transfer, rhi, pipeline, bindless, deletions))
                 })();
 
-                let (cmd_pools, gpu_scene, transfer, rhi, pipeline) = match init {
+                let (cmd_pools, gpu_scene, transfer, rhi, pipeline, bindless, deletions) = match init {
                     Ok(v) => {
                         let _ = init_tx.send(Ok(v.3.gpu_profiler.clone()));
                         v
@@ -165,9 +168,14 @@ impl RenderThread {
                     applied_reload_epoch: 0,
                 };
 
+                let mut take_swapchain_reply = None;
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         RtMsg::Shutdown => break,
+                        RtMsg::ShutdownTakeSwapchain { done } => {
+                            take_swapchain_reply = Some(done);
+                            break;
+                        }
                         RtMsg::Flush { done } => {
                             let res = worker.rhi.flush();
                             worker.slot_in_flight_tl = [0; MAX_FRAMES_IN_FLIGHT];
@@ -226,8 +234,30 @@ impl RenderThread {
                         }
                     }
                 }
-                let _ = worker.rhi.flush();
+                let RenderWorker {
+                    rhi,
+                    gpu_scene,
+                    transfer,
+                    cmd_pools,
+                    pipeline,
+                    ..
+                } = worker;
+                let sc_res = if take_swapchain_reply.is_some() {
+                    rhi.into_swapchain()
+                } else {
+                    drop(rhi);
+                    Ok(None)
+                };
                 let _ = device.wait_idle();
+                drop(gpu_scene);
+                drop(transfer);
+                drop(cmd_pools);
+                drop(pipeline);
+                deletions.collect(u64::MAX);
+                bindless.reclaim_completed(u64::MAX);
+                if let Some(done) = take_swapchain_reply {
+                    let _ = done.send(sc_res);
+                }
             })?;
 
         let gpu_profiler = init_rx.recv()??;
@@ -332,14 +362,34 @@ impl RenderThread {
         self.tx.send(RtMsg::Flush { done: done_tx })?;
         done_rx.recv()?
     }
+
+    /// Underlying Vulkan device handle (used to recycle a live surface across scene switches).
+    pub(crate) fn device(&self) -> Arc<VulkanDevice> {
+        Arc::clone(&self.device)
+    }
+
+    /// Flush, tear down the old scene's GPU resources cleanly, and return the live swapchain.
+    pub fn into_swapchain(mut self) -> Result<Option<VulkanSwapchain>> {
+        let _ = self.collect_pending();
+        let (done_tx, done_rx) = bounded(1);
+        self.tx
+            .send(RtMsg::ShutdownTakeSwapchain { done: done_tx })?;
+        let sc = done_rx.recv()??;
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        Ok(sc)
+    }
 }
 
 impl Drop for RenderThread {
     fn drop(&mut self) {
-        let _ = self.flush();
-        let _ = self.tx.send(RtMsg::Shutdown);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
+        if self.join.is_some() {
+            let _ = self.flush();
+            let _ = self.tx.send(RtMsg::Shutdown);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
         }
     }
 }

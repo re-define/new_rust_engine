@@ -2,17 +2,20 @@ mod controls;
 mod environment;
 mod gpu;
 mod partition;
+mod preview_window;
+mod scenes_assets;
 mod timeline;
 
 use crate::viewport::{ViewportSurface, create_viewport_surface};
 use engine_telemetry::{
-    CommandSender, DebugViewId, EnvironmentControls, InputEvent, StudioControlState,
-    TelemetrySnapshot, UiBridge, UiCommand, input_keys,
+    CommandSender, DebugViewId, EnvironmentControls, InputEvent, SceneAssetSummary,
+    SceneProjectSnapshot, StudioControlState, TelemetrySnapshot, UiBridge, UiCommand, input_keys,
 };
 use gpui::{
     AnyElement, App, Application, Bounds, Context, DispatchPhase, FocusHandle, IntoElement,
     KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, Render, ScrollDelta, ScrollWheelEvent,
-    WeakEntity, Window, WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size,
+    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, canvas, div, prelude::*, px,
+    rgb, size,
 };
 use std::rc::Rc;
 
@@ -21,6 +24,7 @@ use std::rc::Rc;
 pub struct PanelId(pub &'static str);
 
 impl PanelId {
+    pub const ASSETS: Self = Self("assets");
     pub const CHUNKS: Self = Self("chunks");
     pub const CONTROLS: Self = Self("controls");
     pub const ENVIRONMENT: Self = Self("environment");
@@ -88,6 +92,10 @@ pub struct StudioView {
     active_tab: PanelId,
     custom_panels: Vec<Box<dyn StudioPanel>>,
     env_controls: EnvironmentControls,
+    assets_panel: scenes_assets::Panel,
+    preview_window: Option<WindowHandle<preview_window::AssetPreviewView>>,
+    last_preview_seq: u64,
+    last_scene_revision: u64,
     gpu_panel: gpu::Panel,
     partition: partition::Panel,
     last_extent: [u32; 2],
@@ -130,6 +138,10 @@ impl StudioView {
             active_tab: options.initial_tab,
             custom_panels: Vec::new(),
             env_controls: EnvironmentControls::default(),
+            assets_panel: scenes_assets::Panel::new(),
+            preview_window: None,
+            last_preview_seq: 0,
+            last_scene_revision: 0,
             gpu_panel: gpu::Panel::default(),
             partition: partition::Panel::default(),
             last_extent: [0, 0],
@@ -164,6 +176,32 @@ impl StudioView {
     fn command(&self, command: UiCommand, cx: &mut Context<Self>) {
         let _ = self.bridge.cmd_tx.send(command);
         cx.notify();
+    }
+
+    /// Open or focus the floating Asset Preview sub-window to inspect `summary`.
+    pub(super) fn open_asset_preview(
+        &mut self,
+        summary: SceneAssetSummary,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = self.preview_window {
+            let updated = handle.update(cx, |view, window, cx| {
+                view.set_asset(summary.clone(), window, cx);
+                window.activate_window();
+            });
+            if updated.is_ok() {
+                return;
+            }
+            self.preview_window = None;
+        }
+        let cmd_tx = self.bridge.cmd_tx.clone();
+        match preview_window::AssetPreviewView::open_window(summary, cmd_tx, cx) {
+            Ok(handle) => {
+                self.preview_window = Some(handle);
+                self.last_preview_seq = 0;
+            }
+            Err(e) => eprintln!("[Studio UI] Failed to open Asset Preview sub-window: {e:#}"),
+        }
     }
 
     fn reset_input(&self) {
@@ -252,6 +290,12 @@ impl StudioView {
                 view.update(cx, |this, cx| {
                     let snapshot = this.bridge.telemetry_rx.latest();
                     let mut dirty = snapshot.time.frame_id != this.last_notified_frame;
+                    if let Some(proj) = snapshot.sections.get::<SceneProjectSnapshot>()
+                        && proj.revision != this.last_scene_revision
+                    {
+                        this.last_scene_revision = proj.revision;
+                        dirty = true;
+                    }
                     if snapshot.time.frame_id > 0 && dirty {
                         this.last_notified_frame = snapshot.time.frame_id;
                         this.tour_on = snapshot.tour_enabled;
@@ -263,6 +307,23 @@ impl StudioView {
                         }
                         if let Some(env) = snapshot.sections.get::<EnvironmentControls>() {
                             this.env_controls = *env;
+                        }
+                    }
+                    // Deliver freshly rendered Asset Preview frames to the floating sub-window.
+                    let preview_opt = this.bridge.preview_rx.latest().clone();
+                    if let Some(handle) = this.preview_window {
+                        let seq = preview_opt.as_ref().map_or(0, |f| f.seq);
+                        if seq != this.last_preview_seq {
+                            this.last_preview_seq = seq;
+                            if handle
+                                .update(cx, |view, _w, cx| {
+                                    view.apply_frame(preview_opt.clone(), cx);
+                                })
+                                .is_err()
+                            {
+                                this.preview_window = None;
+                                let _ = this.bridge.cmd_tx.send(UiCommand::close_asset_preview());
+                            }
                         }
                     }
                     if let Some(ext) = this.viewport.extent()
@@ -299,6 +360,9 @@ impl StudioView {
                             buf_saved_mib,
                         );
                         this.closed = true;
+                        if let Some(handle) = this.preview_window.take() {
+                            let _ = handle.update(cx, |_, w, _| w.remove_window());
+                        }
                         let _ = this.bridge.cmd_tx.send(UiCommand::shutdown());
                         should_quit = true;
                     }
@@ -333,14 +397,16 @@ impl Render for StudioView {
             24.0
         };
 
-        let header = div()
+        let scene_label = t
+            .sections
+            .get::<SceneProjectSnapshot>()
+            .map(|p| p.active_title.as_str())
+            .filter(|s| !s.is_empty());
+
+        let mut header_left = div()
             .flex()
             .items_center()
-            .justify_between()
-            .h(px(36.0))
-            .px(px(12.0))
-            .bg(rgb(0x11161f))
-            .text_color(rgb(0xdbe6f5))
+            .gap(px(8.0))
             .child(format!(
                 "NewRustEngine · Studio | {} | {:.1} FPS (GT {:.1} / RT {:.1} / RHI {:.1} / Phys {:.1} ms)",
                 if t.gpu_name.is_empty() { "Vulkan 1.3" } else { &t.gpu_name },
@@ -349,7 +415,36 @@ impl Render for StudioView {
                 t.rt_ms,
                 t.rhi_ms,
                 t.phys_ms
-            ))
+            ));
+        if let Some(title) = scene_label {
+            header_left = header_left.child(
+                div()
+                    .id("hdr-scene-pill")
+                    .cursor_pointer()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x1b334f))
+                    .hover(|s| s.bg(rgb(0x284d75)))
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xbae0ff))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_tab = PanelId::ASSETS;
+                        cx.notify();
+                    }))
+                    .child(format!("Project: {title}")),
+            );
+        }
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(36.0))
+            .px(px(12.0))
+            .bg(rgb(0x11161f))
+            .text_color(rgb(0xdbe6f5))
+            .child(header_left)
             .child(format!(
                 "{}Time {:05.2}h ({}) | {} ({:.2} m/s) | RDG {}p",
                 if matches!(t.time.input.mode(),engine_telemetry::TimeMode::Paused | engine_telemetry::TimeMode::SingleStep) {
@@ -363,6 +458,7 @@ impl Render for StudioView {
             ));
 
         let mut tabs: Vec<(PanelId, &'static str)> = vec![
+            (PanelId::ASSETS, "Assets"),
             (PanelId::CHUNKS, "Chunks"),
             (PanelId::CONTROLS, "Controls"),
             (PanelId::ENVIRONMENT, "Look-Dev"),
@@ -372,16 +468,16 @@ impl Render for StudioView {
         for panel in &self.custom_panels {
             tabs.push((panel.id(), panel.title()));
         }
-        let mut tab_bar = div().flex().gap(px(4.0));
+        let mut tab_bar = div().flex().flex_wrap().gap(px(3.0));
         for (tab, title) in tabs {
             tab_bar = tab_bar.child(
                 div()
                     .id(title)
                     .flex_1()
-                    .px(px(8.0))
+                    .px(px(6.0))
                     .py(px(4.0))
                     .rounded(px(4.0))
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .cursor_pointer()
                     .bg(rgb(if self.active_tab == tab {
                         0x234466
@@ -438,7 +534,7 @@ impl Render for StudioView {
             .bg(rgb(0x141a24))
             .text_color(rgb(0xc6d4e6))
             .child(tab_bar);
-        if self.active_tab != PanelId::GPU {
+        if !matches!(self.active_tab, PanelId::GPU | PanelId::ASSETS) {
             sidebar = sidebar.child(stats_strip);
         }
 
@@ -448,6 +544,8 @@ impl Render for StudioView {
             .find(|p| p.id() == self.active_tab)
         {
             sidebar = sidebar.child(panel.render(t, &self.bridge.cmd_tx));
+        } else if self.active_tab == PanelId::ASSETS {
+            sidebar = sidebar.child(self.render_scenes_assets_panel(t, cx));
         } else if self.active_tab == PanelId::GPU {
             sidebar = sidebar.child(self.render_gpu_panel(cx));
         } else if self.active_tab == PanelId::ENVIRONMENT {

@@ -39,7 +39,7 @@ pub(super) const HELP: &str =
   --flicker-audit <dir>
   --record-video <out.mp4> [--keyframes-dir <dir>] [--fps <rate>] [--seconds <duration>]
     [--stream-report <csv>]               match zero-based video frames to coverage and brightness
-  [--ui-frames <n>] [--ui-tab chunks|controls|environment|gpu|timeline]
+  [--ui-frames <n>] [--ui-tab assets|chunks|controls|environment|gpu|timeline]
 Without a mode the interactive studio opens.";
 
 pub(super) enum Mode {
@@ -430,6 +430,8 @@ impl Options {
                     args,
                     flag,
                     &[
+                        ("assets", "assets"),
+                        ("scenes", "assets"),
                         ("chunks", "chunks"),
                         ("controls", "controls"),
                         ("environment", "environment"),

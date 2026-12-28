@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "builder": "project",
+  "title": "Asset Showcase | Local & External References",
+  "npcs": 0,
+  "asset_roots": [
+    "assets",
+    "../../assets/afterlight"
+  ],
+  "assets": [
+    {
+      "id": "dining_kit",
+      "path": "../../assets/afterlight/dining.glb",
+      "kind": "model",
+      "shading": "Pbr"
+    },
+    {
+      "id": "gardenware_kit",
+      "path": "../../assets/afterlight/gardenware.glb",
+      "kind": "model",
+      "shading": "Pbr"
+    }
+  ],
+  "placements": [
+    {
+      "name": "DiningShowcase",
+      "asset": "dining_kit",
+      "position": [-2.8, 0.0, 0.0],
+      "rotation_deg": [0.0, 18.0, 0.0],
+      "scale": [1.0, 1.0, 1.0],
+      "cast_shadow": true
+    },
+    {
+      "name": "GardenwareShowcase",
+      "asset": "gardenware_kit",
+      "position": [2.8, 0.0, 0.0],
+      "rotation_deg": [0.0, -24.0, 0.0],
+      "scale": [1.0, 1.0, 1.0],
+      "cast_shadow": true
+    }
+  ],
+  "camera": {
+    "tour_seconds": 18.0,
+    "fly_speed": 6.0,
+    "fov_y_degrees": 50.0,
+    "near": 0.065,
+    "keys": [
+      { "t": 0.0, "eye": [0.0, 2.8, 8.2], "target": [0.0, 1.1, 0.0] },
+      { "t": 0.33, "eye": [6.8, 2.6, 4.8], "target": [0.0, 1.1, 0.0] },
+      { "t": 0.66, "eye": [-6.8, 2.6, 4.8], "target": [0.0, 1.1, 0.0] },
+      { "t": 1.0, "eye": [0.0, 2.8, 8.2], "target": [0.0, 1.1, 0.0] }
+    ]
+  }
+}

@@ -35,8 +35,9 @@ pub fn load_image_texture(
         .with_context(|| format!("open image texture {}", path.display()))?
         .to_rgba8();
     let (width, height) = img.dimensions();
-    Ok(registry.insert_named(
+    Ok(registry.insert_named_from_path(
         key,
+        path,
         TextureAsset::new(key, width, height, srgb, img.into_raw()),
     ))
 }
@@ -222,8 +223,19 @@ pub fn load_gltf_scene(
             }
             _ => (vec![255u8; (img.width * img.height * 4) as usize], false),
         };
-        let handle = registry.insert_named(
+        let img_source = doc
+            .images()
+            .nth(idx)
+            .and_then(|src| match src.source() {
+                gltf::image::Source::Uri { uri, .. } if !uri.starts_with("data:") => {
+                    path.parent().map(|dir| dir.join(uri))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| path.to_path_buf());
+        let handle = registry.insert_named_from_path(
             &format!("{prefix}::tex::{idx}"),
+            img_source,
             TextureAsset::new(
                 format!("{prefix}_tex_{idx}"),
                 img.width,
@@ -278,8 +290,9 @@ pub fn load_gltf_scene(
         if mat.double_sided() || shading == ShadingModel::FOLIAGE {
             flags |= MaterialFlags::DOUBLE_SIDED;
         }
-        let handle = registry.insert_named(
+        let handle = registry.insert_named_from_path(
             &format!("{prefix}::mat::{idx}"),
+            path,
             MaterialAsset {
                 name: mat.name().unwrap_or("gltf_mat").into(),
                 shading,
@@ -297,8 +310,9 @@ pub fn load_gltf_scene(
         );
         mat_handles.push(handle);
     }
-    let fallback_mat = registry.insert_named(
+    let fallback_mat = registry.insert_named_from_path(
         &format!("{prefix}::mat::fallback"),
+        path,
         MaterialAsset {
             shading: default_shading,
             ..Default::default()
@@ -343,8 +357,9 @@ pub fn load_gltf_scene(
         } else {
             vec![Mat4::IDENTITY; joints.len()]
         };
-        let skel = registry.insert_named(
+        let skel = registry.insert_named_from_path(
             &format!("{prefix}::skel::{sidx}"),
+            path,
             SkeletonAsset {
                 name: skin.name().unwrap_or("skeleton").into(),
                 joint_names,
@@ -415,8 +430,11 @@ pub fn load_gltf_scene(
             if let Some(m) = registry.get(mat_h) {
                 asset.bind_bake_surface(&m, registry);
             }
-            let mh =
-                registry.insert_named(&format!("{prefix}::mesh::{}::{pidx}", mesh.index()), asset);
+            let mh = registry.insert_named_from_path(
+                &format!("{prefix}::mesh::{}::{pidx}", mesh.index()),
+                path,
+                asset,
+            );
             prim_list.push((mh, mat_h));
         }
         mesh_prims.insert(mesh.index(), prim_list);

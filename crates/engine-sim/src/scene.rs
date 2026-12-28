@@ -1,9 +1,16 @@
 //! Scene packages consist of a validated manifest and a registered builder.
 //! The application chooses which builders to link. No GPU is needed to inspect or build a package.
 mod clock;
+mod project;
 use crate::{NpcAgent, camera::CameraPath};
 use anyhow::{Context, Result, ensure};
 pub use clock::{AuditShot, CelestialFrame, SceneClock};
+pub use project::{
+    LoadedProjectAsset, ProjectAssetBindings, SceneAssetEntry, SceneAssetKind, ScenePlacement,
+    classify_asset_origin, copy_asset_into_project, create_new_project, display_path_string,
+    infer_asset_id, load_declared_asset, normalize_manifest_path, register_project_builder,
+    resolve_asset_path, spawn_placement, spawn_single_mesh_instance,
+};
 use engine_assets::{AssetRegistry, SkeletonAsset};
 use engine_core::AssetHandle;
 use engine_physics::PhysicsBodySpawn;
@@ -253,7 +260,13 @@ struct Manifest {
     streaming: StreamingConfig,
     #[serde(default)]
     simulation: crate::SimulationActivationConfig,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    asset_roots: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    assets: Vec<SceneAssetEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    placements: Vec<ScenePlacement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     chunks: Vec<ExternalChunk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     render_blocks: Option<PathBuf>,
@@ -268,6 +281,34 @@ impl Manifest {
             self.version
         );
         ensure!(!self.title.trim().is_empty(), "scene title is empty");
+        let mut asset_ids = std::collections::HashSet::new();
+        for asset in &self.assets {
+            ensure!(
+                !asset.id.trim().is_empty() && asset_ids.insert(asset.id.as_str()),
+                "empty or duplicate scene asset id {:?}",
+                asset.id
+            );
+            ensure!(
+                !asset.path.as_os_str().is_empty(),
+                "scene asset {:?} has an empty path",
+                asset.id
+            );
+        }
+        for placement in &self.placements {
+            ensure!(
+                asset_ids.contains(placement.asset.as_str()),
+                "placement {:?} references undeclared scene asset {:?}",
+                placement.name,
+                placement.asset
+            );
+            ensure!(
+                placement.position.iter().all(|v| v.is_finite())
+                    && placement.rotation_deg.iter().all(|v| v.is_finite())
+                    && placement.scale.iter().all(|v| v.is_finite() && *v > 0.0),
+                "invalid transform on placement {:?}",
+                placement.name
+            );
+        }
         let mut coords = std::collections::HashSet::new();
         for chunk in &self.chunks {
             ensure!(
@@ -352,6 +393,7 @@ impl<S> SceneRegistry<S> {
             .with_context(|| format!("unregistered scene builder {:?}", manifest.builder))?;
         Ok(ScenePackage {
             directory: file.parent().unwrap_or(Path::new(".")).to_owned(),
+            manifest_path: file.to_owned(),
             manifest,
             build: factory.build,
             adjust_eye: factory.adjust_eye,
@@ -371,11 +413,52 @@ impl<S> SceneRegistry<S> {
         entries.sort();
         entries.into_iter().map(|file| self.open(file)).collect()
     }
+
+    /// Discover all valid scene manifests under `root` (both `*/scene.json` and variant manifests
+    /// such as `*/combat.json`), skipping non-scene JSON files gracefully.
+    pub fn discover_with_variants(&self, root: &Path) -> Vec<ScenePackage<S>> {
+        let Ok(read_dir) = std::fs::read_dir(root) else {
+            return Vec::new();
+        };
+        let mut manifests = Vec::new();
+        for entry in read_dir.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut dir_jsons = Vec::new();
+            for f in files.flatten() {
+                let p = f.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                {
+                    dir_jsons.push(p);
+                }
+            }
+            // Place primary `scene.json` before secondary variants (e.g. `combat.json`).
+            dir_jsons.sort_by(|a, b| {
+                let a_main = a.file_name().and_then(|n| n.to_str()) == Some("scene.json");
+                let b_main = b.file_name().and_then(|n| n.to_str()) == Some("scene.json");
+                b_main.cmp(&a_main).then_with(|| a.cmp(b))
+            });
+            manifests.extend(dir_jsons);
+        }
+        manifests
+            .into_iter()
+            .filter_map(|file| self.open(file).ok())
+            .collect()
+    }
 }
 
 /// S belongs to the host and may hold per-scene state such as a lighting rig.
 pub struct ScenePackage<S> {
     directory: PathBuf,
+    manifest_path: PathBuf,
     manifest: Manifest,
     build: Build<S>,
     adjust_eye: fn(DVec3) -> DVec3,
@@ -385,6 +468,12 @@ impl<S> ScenePackage<S> {
     pub fn directory(&self) -> &Path {
         &self.directory
     }
+    pub fn manifest_path(&self) -> &Path {
+        &self.manifest_path
+    }
+    pub fn builder_name(&self) -> &str {
+        &self.manifest.builder
+    }
     pub fn label(&self) -> &str {
         &self.manifest.title
     }
@@ -393,6 +482,66 @@ impl<S> ScenePackage<S> {
     }
     pub fn camera(&self) -> &CameraPath {
         &self.manifest.camera
+    }
+    pub fn asset_roots(&self) -> &[PathBuf] {
+        &self.manifest.asset_roots
+    }
+    pub fn declared_assets(&self) -> &[SceneAssetEntry] {
+        &self.manifest.assets
+    }
+    pub fn placements(&self) -> &[ScenePlacement] {
+        &self.manifest.placements
+    }
+
+    pub fn add_asset_root(&mut self, root: PathBuf) -> bool {
+        if self.manifest.asset_roots.contains(&root) {
+            return false;
+        }
+        self.manifest.asset_roots.push(root);
+        true
+    }
+
+    /// Add (or deduplicate by ID) a local/external asset reference in this scene's manifest,
+    /// returning the assigned unique `id`.
+    pub fn add_declared_asset(&mut self, mut entry: SceneAssetEntry) -> String {
+        if let Some(existing) = self.manifest.assets.iter().find(|a| a.path == entry.path) {
+            return existing.id.clone();
+        }
+        let base = entry.id.clone();
+        let mut idx = 1u32;
+        while self.manifest.assets.iter().any(|a| a.id == entry.id) {
+            entry.id = format!("{base}_{idx}");
+            idx += 1;
+        }
+        let id = entry.id.clone();
+        self.manifest.assets.push(entry);
+        id
+    }
+
+    /// Remove a declared asset entry and any placements referencing it.
+    pub fn remove_declared_asset(&mut self, id: &str) -> bool {
+        let before = self.manifest.assets.len();
+        self.manifest.assets.retain(|a| a.id != id);
+        if self.manifest.assets.len() != before {
+            self.manifest.placements.retain(|p| p.asset != id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn add_placement(&mut self, placement: ScenePlacement) {
+        self.manifest.placements.push(placement);
+    }
+
+    /// Persist this scene package's current manifest (including local/external asset references,
+    /// search roots, and placements) back to its `scene.json` file on disk.
+    pub fn save_manifest(&self) -> Result<()> {
+        self.manifest.validate()?;
+        let text = serde_json::to_string_pretty(&self.manifest)?;
+        std::fs::write(&self.manifest_path, text)
+            .with_context(|| format!("write manifest {}", self.manifest_path.display()))?;
+        Ok(())
     }
 
     /// Replace only the view track. Keep cell files relative to the original
@@ -548,6 +697,25 @@ impl<S> ScenePackage<S> {
             host.world()
                 .register_chunk_file(glam::IVec3::new(x, y, z), self.directory.join(&chunk.file));
         }
+
+        // Load all local & external assets declared in `scene.json` and spawn any declared placements.
+        let mut bindings = ProjectAssetBindings::default();
+        for entry in &self.manifest.assets {
+            let loaded = load_declared_asset(
+                &asset_reg,
+                &self.directory,
+                &self.manifest.asset_roots,
+                assets,
+                entry,
+            )?;
+            bindings.entries.insert(entry.id.clone(), loaded);
+        }
+        for placement in &self.manifest.placements {
+            if let Some(loaded) = bindings.entries.get(&placement.asset) {
+                spawn_placement(host.world(), &asset_reg, placement, loaded)?;
+            }
+        }
+        host.world().insert_resource(bindings);
         Ok(state)
     }
 }
@@ -725,6 +893,75 @@ mod tests {
         assert!(dir.join("scene.json").is_file());
         assert!(dir.join("cell_0_0.wcell").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn scene_project_folder_resolves_local_and_external_assets_and_saves_manifest() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ext_dir = tmp.path().join("shared_kit");
+        std::fs::create_dir_all(&ext_dir)?;
+        let ext_tex_path = ext_dir.join("albedo_ext.png");
+        let local_src_path = ext_dir.join("albedo_copy.png");
+        let tiny_png = image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 140, 80, 255]));
+        tiny_png.save(&ext_tex_path)?;
+        tiny_png.save(&local_src_path)?;
+
+        let proj_dir = tmp.path().join("my_scene");
+        let manifest_path = create_new_project(&proj_dir, "My Studio Scene")?;
+        let mut reg = SceneRegistry::default();
+        register_project_builder(&mut reg)?;
+        let mut pkg = reg.open(&manifest_path)?;
+        assert_eq!(pkg.builder_name(), "project");
+
+        // 1. Copy one asset locally into <project>/assets/ and link the other externally.
+        let local_rel = copy_asset_into_project(&local_src_path, pkg.directory())?;
+        let local_id = pkg.add_declared_asset(SceneAssetEntry {
+            id: infer_asset_id(&local_rel),
+            path: local_rel,
+            kind: SceneAssetKind::Texture,
+            shading: None,
+            srgb: true,
+        });
+        let ext_norm = normalize_manifest_path(&ext_tex_path, pkg.directory());
+        let ext_id = pkg.add_declared_asset(SceneAssetEntry {
+            id: infer_asset_id(&ext_tex_path),
+            path: ext_norm,
+            kind: SceneAssetKind::Texture,
+            shading: None,
+            srgb: true,
+        });
+        pkg.add_placement(ScenePlacement {
+            name: "LocalCard".into(),
+            asset: local_id.clone(),
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            cast_shadow: true,
+        });
+        pkg.save_manifest()?;
+
+        // 2. Reload from disk and build purely on CPU.
+        let reloaded = reg.open(&proj_dir)?;
+        assert_eq!(reloaded.declared_assets().len(), 2);
+        assert_eq!(reloaded.placements().len(), 1);
+        let (ctx, _) = reloaded.build_cpu(tmp.path(), 0, None)?;
+        let inv = crate::build_scene_asset_inventory(
+            &ctx.world,
+            &ctx.assets,
+            reloaded.directory(),
+            reloaded.declared_assets(),
+        );
+        let local_row = inv
+            .iter()
+            .find(|a| a.manifest_asset_id.as_deref() == Some(local_id.as_str()) && a.category == engine_telemetry::AssetCategory::Texture)
+            .expect("local texture in inventory");
+        let ext_row = inv
+            .iter()
+            .find(|a| a.manifest_asset_id.as_deref() == Some(ext_id.as_str()) && a.category == engine_telemetry::AssetCategory::Texture)
+            .expect("external texture in inventory");
+        assert_eq!(local_row.origin, engine_telemetry::AssetOriginKind::Local);
+        assert_eq!(ext_row.origin, engine_telemetry::AssetOriginKind::External);
         Ok(())
     }
 }

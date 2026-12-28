@@ -1,10 +1,11 @@
-use crate::DebugViewId;
+use crate::{AssetPreviewFrame, AssetPreviewRequest, DebugViewId};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use engine_core::EntityId;
+use engine_core::{AssetId, EntityId};
 use engine_jobs::{TripleBuffer, TripleReader, TripleWriter};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Virtual key codes for `InputEvent::KeyState` shared between `gpui` UI and Game Thread.
@@ -117,6 +118,57 @@ impl UiCommand {
 
     pub fn reload_shaders() -> Self {
         Self::new(commands::ReloadShaders)
+    }
+
+    pub fn load_scene_folder(path: PathBuf) -> Self {
+        Self::new(commands::LoadSceneFolder(path))
+    }
+
+    pub fn create_scene_project(directory: PathBuf, title: String) -> Self {
+        Self::new(commands::CreateSceneProject { directory, title })
+    }
+
+    pub fn refresh_scene_catalog() -> Self {
+        Self::new(commands::RefreshSceneCatalog)
+    }
+
+    pub fn add_asset_reference(
+        path: PathBuf,
+        copy_into_project: bool,
+        spawn_in_scene: bool,
+    ) -> Self {
+        Self::new(commands::AddAssetReference {
+            path,
+            copy_into_project,
+            spawn_in_scene,
+        })
+    }
+
+    pub fn add_asset_search_root(directory: PathBuf) -> Self {
+        Self::new(commands::AddAssetSearchRoot(directory))
+    }
+
+    pub fn remove_asset_reference(manifest_asset_id: String) -> Self {
+        Self::new(commands::RemoveAssetReference(manifest_asset_id))
+    }
+
+    pub fn spawn_asset_instance(asset_id: AssetId, manifest_asset_id: Option<String>) -> Self {
+        Self::new(commands::SpawnAssetInstance {
+            asset_id,
+            manifest_asset_id,
+        })
+    }
+
+    pub fn save_scene_manifest() -> Self {
+        Self::new(commands::SaveSceneManifest)
+    }
+
+    pub fn request_asset_preview(request: AssetPreviewRequest) -> Self {
+        Self::new(commands::RequestAssetPreview(request))
+    }
+
+    pub fn close_asset_preview() -> Self {
+        Self::new(commands::CloseAssetPreview)
     }
 
     pub fn shutdown() -> Self {
@@ -270,8 +322,9 @@ impl FrameTimelineHistory {
 
 /// Built-in Studio & engine control commands carried inside [`UiCommand`].
 pub mod commands {
-    use super::{DebugViewId, EnvironmentControls};
-    use engine_core::EntityId;
+    use super::{AssetPreviewRequest, DebugViewId, EnvironmentControls};
+    use engine_core::{AssetId, EntityId};
+    use std::path::PathBuf;
 
     #[derive(Clone, Copy, Debug)]
     pub struct SelectEntity(pub Option<EntityId>);
@@ -297,6 +350,36 @@ pub mod commands {
     pub struct SetDebugView(pub DebugViewId);
     #[derive(Clone, Copy, Debug)]
     pub struct ReloadShaders;
+    #[derive(Clone, Debug)]
+    pub struct LoadSceneFolder(pub PathBuf);
+    #[derive(Clone, Debug)]
+    pub struct CreateSceneProject {
+        pub directory: PathBuf,
+        pub title: String,
+    }
+    #[derive(Clone, Copy, Debug)]
+    pub struct RefreshSceneCatalog;
+    #[derive(Clone, Debug)]
+    pub struct AddAssetReference {
+        pub path: PathBuf,
+        pub copy_into_project: bool,
+        pub spawn_in_scene: bool,
+    }
+    #[derive(Clone, Debug)]
+    pub struct AddAssetSearchRoot(pub PathBuf);
+    #[derive(Clone, Debug)]
+    pub struct RemoveAssetReference(pub String);
+    #[derive(Clone, Debug)]
+    pub struct SpawnAssetInstance {
+        pub asset_id: AssetId,
+        pub manifest_asset_id: Option<String>,
+    }
+    #[derive(Clone, Copy, Debug)]
+    pub struct SaveSceneManifest;
+    #[derive(Clone, Debug)]
+    pub struct RequestAssetPreview(pub AssetPreviewRequest);
+    #[derive(Clone, Copy, Debug)]
+    pub struct CloseAssetPreview;
     #[derive(Clone, Copy, Debug)]
     pub struct Shutdown;
 }
@@ -341,6 +424,10 @@ impl fmt::Debug for TelemetrySections {
 impl TelemetrySections {
     pub fn insert<T: Send + Sync + 'static>(&mut self, value: T) {
         self.entries.insert(TypeId::of::<T>(), Arc::new(value));
+    }
+
+    pub fn insert_arc<T: Send + Sync + 'static>(&mut self, value: Arc<T>) {
+        self.entries.insert(TypeId::of::<T>(), value);
     }
 
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
@@ -440,12 +527,14 @@ pub struct UiBridge {
     pub input_tx: Sender<InputEvent>,
     pub cmd_tx: CommandSender,
     pub telemetry_rx: TripleReader<TelemetrySnapshot>,
+    pub preview_rx: TripleReader<Option<Arc<AssetPreviewFrame>>>,
 }
 
 pub struct EngineBridgeEnd {
     pub input_rx: Receiver<InputEvent>,
     pub cmd_rx: Receiver<UiCommand>,
     pub telemetry_tx: TripleWriter<TelemetrySnapshot>,
+    pub preview_tx: TripleWriter<Option<Arc<AssetPreviewFrame>>>,
 }
 
 pub fn create_ui_bridge() -> (UiBridge, EngineBridgeEnd) {
@@ -453,16 +542,19 @@ pub fn create_ui_bridge() -> (UiBridge, EngineBridgeEnd) {
     let (input_tx, input_rx) = unbounded();
     let (cmd_tx, cmd_rx) = unbounded();
     let (telemetry_tx, telemetry_rx) = TripleBuffer::split(TelemetrySnapshot::default());
+    let (preview_tx, preview_rx) = TripleBuffer::split(None);
     (
         UiBridge {
             input_tx,
             cmd_tx,
             telemetry_rx,
+            preview_rx,
         },
         EngineBridgeEnd {
             input_rx,
             cmd_rx,
             telemetry_tx,
+            preview_tx,
         },
     )
 }

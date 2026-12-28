@@ -4,7 +4,9 @@
 //! selection, chunk inspection cache, day-cycle override, or frame timeline ring buffer.
 
 use engine_core::EntityId;
-use engine_telemetry::{ChunkSummaryItem, EnvironmentControls, FrameTimelineHistory};
+use engine_telemetry::{
+    ChunkSummaryItem, EnvironmentControls, FrameTimelineHistory, SceneProjectSnapshot,
+};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,6 +17,8 @@ pub struct StudioState {
     /// (`None` = closed, `Some(None)` = Persistent Layer, `Some(Some([gx,gy,gz]))` = spatial chunk).
     pub inspected_chunk_target: Option<Option<[i32; 3]>>,
     pub(crate) cached_chunk_summary: Arc<[ChunkSummaryItem]>,
+    /// Latest Scene Project & Asset Manager snapshot published zero-copy into `TelemetrySections`.
+    pub scene_project: Arc<SceneProjectSnapshot>,
     pub day_cycle_enabled: bool,
     pub tour_enabled: bool,
     /// Use the scene's current follow view for extraction. External shots keep
@@ -37,6 +41,7 @@ impl StudioState {
             selected_entity: None,
             inspected_chunk_target: None,
             cached_chunk_summary: Arc::default(),
+            scene_project: Arc::default(),
             day_cycle_enabled: true,
             tour_enabled: true,
             use_scene_camera: false,

@@ -1538,6 +1538,7 @@ dependencies = [
  "engine-vfx",
  "engine-world",
  "glam",
+ "image",
  "serde",
  "serde_json",
  "tempfile",
@@ -1576,6 +1577,7 @@ dependencies = [
  "engine-sim",
  "engine-telemetry",
  "gpui",
+ "image",
  "raw-window-handle",
  "windows-sys 0.61.2",
 ]

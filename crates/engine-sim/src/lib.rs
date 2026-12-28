@@ -10,6 +10,7 @@ pub mod extract;
 pub mod extractor;
 pub mod graph;
 pub mod higen;
+pub mod inventory;
 pub mod physical;
 pub mod scene;
 pub mod sim_runtime;
@@ -41,10 +42,15 @@ pub use extractor::{
 };
 pub use graph::{BuiltinStep, WorldSystemGraph, wprod, wsys};
 pub use higen::{HiGenAssetSpec, HiGenRuntime, HiGenRuntimeStats, HiGenSurface};
+pub use inventory::{build_scene_asset_inventory, find_mesh_material};
 pub use physical::{BoneCollider, BoneColliders, PhysicalPose};
 pub use scene::{
-    AuditShot, CelestialFrame, CpuSceneContext, SceneBuilder, SceneClock, SceneHost, ScenePackage,
-    SceneRegistry,
+    AuditShot, CelestialFrame, CpuSceneContext, LoadedProjectAsset, ProjectAssetBindings,
+    SceneAssetEntry, SceneAssetKind, SceneBuilder, SceneClock, SceneHost, ScenePackage,
+    ScenePlacement, SceneRegistry, classify_asset_origin, copy_asset_into_project,
+    create_new_project, display_path_string, infer_asset_id, load_declared_asset,
+    normalize_manifest_path, register_project_builder, resolve_asset_path, spawn_placement,
+    spawn_single_mesh_instance,
 };
 pub use sim_runtime::{
     NpcMoverSystem, PosePublicationStats, SimConfig, SimFrameOutcome, SimRuntime, SimStepOptions,

@@ -51,6 +51,9 @@ enum RhiMsg {
     Flush {
         done: Sender<Result<()>>,
     },
+    ShutdownTakeSwapchain {
+        done: Sender<Option<VulkanSwapchain>>,
+    },
     Shutdown,
 }
 
@@ -213,13 +216,30 @@ impl RhiThread {
         self.desired_extent
             .store(pack_extent(extent), Ordering::Release);
     }
+
+    /// Gracefully flush and shut down the RHI thread, returning the live `VulkanSwapchain`
+    /// so a newly loaded scene can reuse the same presentation surface without recreating windows.
+    pub fn into_swapchain(mut self) -> Result<Option<VulkanSwapchain>> {
+        let _ = self.flush();
+        let (done_tx, done_rx) = bounded(1);
+        let _ = self
+            .tx
+            .send(RhiMsg::ShutdownTakeSwapchain { done: done_tx });
+        let sc = done_rx.recv().ok().flatten();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        Ok(sc)
+    }
 }
 
 impl Drop for RhiThread {
     fn drop(&mut self) {
-        let _ = self.tx.send(RhiMsg::Shutdown);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
+        if self.join.is_some() {
+            let _ = self.tx.send(RhiMsg::Shutdown);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
         }
     }
 }

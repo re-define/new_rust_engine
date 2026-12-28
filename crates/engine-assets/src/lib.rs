@@ -17,6 +17,7 @@ mod material;
 pub mod material_graph;
 pub use material::{MaterialKey, MaterialParameters, TextureBinding, TextureSet};
 pub use material_graph::{MaterialGraph, OpticalLayers, SurfaceProgram};
+pub mod preview;
 pub mod primitives;
 pub mod registry;
 pub mod sggx;
@@ -54,7 +55,7 @@ pub use foliage::{
     skin_foliage_mesh, skin_foliage_mesh_in_bounds,
 };
 pub use gltf_loader::{GltfSceneData, load_gltf_scene};
-pub use registry::{Asset, AssetCursor, AssetRegistry, TypedAssetDelta};
+pub use registry::{Asset, AssetCursor, AssetRecord, AssetRegistry, TypedAssetDelta};
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use static_page::{
     ClusterGeometryComponent, FAST_GEO_PAGE_BIT, GeometryMode, RepresentationStats, StaticFrame,

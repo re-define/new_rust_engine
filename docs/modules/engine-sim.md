@@ -14,7 +14,7 @@
 2. **宿主无关的 `SceneHost` / `SceneBuilder` / `ScenePackage<S>`**：
    - `SceneHost` 抽象了场景装配目标所需的最小状态访问器（`world_mut`、`assets_mut`、`workers`、`io`、`register_extractor`、`schedule_system` 等）；
    - `CpuSceneContext`（纯 CPU 实现）与 `engine_runtime::EngineRuntime`（GPU 完整运行时）均实现 `SceneHost`，确保 `--bake-dags` / `--cook-cells` 与实机渲染共享 100% 同一套场景装配路径；
-   - `ScenePackage<S>::load_into(...)` 与 `ScenePackage<S>::build_cpu(...)` 统一驱动配置解析、程序化构建与二进制区块烘焙。
+   - `ScenePackage<S>::load_into(...)` 与 `ScenePackage<S>::build_cpu(...)` 统一驱动配置解析、程序化构建、二进制区块烘焙以及 `scene.json` 声明的本地/外部资产引用与放置实例（`asset_roots` / `assets` / `placements`）；配套内置零代码数据驱动 `"project"` 构建器（`register_project_builder`）、工程脚手架（`create_new_project`）、本地导入复制（`copy_asset_into_project`）与清单写回（`save_manifest`），以及纯 CPU 场景资产使用统计扫描器（`inventory::build_scene_asset_inventory`）。
 3. **无宿主耦合的 `WorldSystemGraph` 与 `BuiltinStep`**：
    - 定义 27 个强类型 `wsys::*` 系统标签、对应 `wprod::*` 产品令牌以及 16 个纯数据枚举 `BuiltinStep`；
    - 通过 `engine_world::WaveCost` 在线关键路径自适应门控并行派发至 `WorkerPool::scoped_dag`，由上游宿主（`engine-runtime`）在 `run_world` 中分发执行具体 GPU/物理桥接步骤。
@@ -40,12 +40,14 @@ crates/engine-sim/
     │   └── tests/             # 按主题拆分的提取快照/FastGeo/光源与可见性单元测试 (mod.rs, dynamic.rs, lights.rs, static_and_fast_geo.rs)
     ├── extractor.rs           # WorldExtractor trait、ExtractContext 与默认 EnvironmentConfig / Vfx / Rvt 提取器
     ├── higen.rs               # HiGenRuntime 桥接 engine-procgen::HiGenScheduler -> 零实体 FastGeoPage
+    ├── inventory.rs           # build_scene_asset_inventory / find_mesh_material 扫描 ECS/StaticScene/FastGeo/材质生成资产使用与溯源清单
     ├── physical.rs            # 物理动画骨骼碰撞绑定与 JointDrive 目标 (BoneCollider, PhysicalPose)
     ├── graph.rs               # WorldSystemGraph、wsys::* / wprod::* 强类型令牌与 WaveCost 自适应并行调度器
     │   ├── builtin.rs         # BuiltinStep (16 个内置帧阶段枚举) 与默认 27 节点 DAG 拓扑装配
     │   └── tests.rs           # 依赖拓扑、并行波次与产品覆盖单元测试
-    ├── scene.rs               # SceneHost trait, ScenePackage<S>, SceneRegistry, SceneBuilder, CpuSceneContext
-    │   └── clock.rs           # SceneClock 昼夜节律与可锁定时间控制器
+    ├── scene.rs               # SceneHost trait, ScenePackage<S> (含 asset_roots/assets/placements 与 save_manifest), SceneRegistry (discover/discover_with_variants), SceneBuilder, CpuSceneContext
+    │   ├── clock.rs           # SceneClock 昼夜节律与可锁定时间控制器
+    │   └── project.rs         # 数据驱动 "project" 场景构建器、本地/外部资产解析与复制 (copy_asset_into_project)、实例放置与 create_new_project 脚手架
     ├── sim_runtime.rs         # SimRuntime, SimConfig, SimStepOptions, SimFrameOutcome 纯 CPU 零 GPU 完整单帧仿真/提取引擎
     │   ├── types.rs & frame.rs # NpcMoverSystem, AnimationScratch, WorldStreaming / Migration / ExtractSnapshot
     │   ├── physics.rs         # PhysicsReceive / Feedback / Writeback / Simulation 跨线程同步

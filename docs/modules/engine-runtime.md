@@ -15,7 +15,7 @@
    - `Physics Thread`（异步推进 `RapierBackend` 固定步长刚体与关节，单步在途 `bounded(1)`）；
    - `Rhi Thread`（独占 Vulkan 3 队列 `vkQueueSubmit2`、`vkQueuePresentKHR` 与时间线延迟回收）；
    - `IoPool`（后台无阻塞加载 `.wcell`、`.ndag` 流式页与 `.vtex` SVT 瓦片）。
-2. **瘦身组合式 `EngineRuntime`（`SimRuntime` + `RenderThread` + `StudioState`）**：`EngineRuntime` 将全部纯 CPU 仿真、物理回传、并行 Mover/UAF 握手与快照提取完整委托给内嵌 `pub sim: engine_sim::SimRuntime`（实现 `Deref<Target = SimRuntime>` 与 `SceneHost` 转发），将全部交互式工作室/编辑器状态（实体选中、区块检视目标、昼夜覆写、视口尺寸、环境控制与帧时间线历史）独立抽离至 `pub studio: StudioState`，自身专注于 Vulkan 设备/交换链、异步 `RenderThread` 帧派发、HLOD GPU 驻留差集反馈闭环与遥测桥接发布。
+2. **瘦身组合式 `EngineRuntime`（`SimRuntime` + `RenderThread` + `StudioState`）与场景热切换**：`EngineRuntime` 将全部纯 CPU 仿真、物理回传、并行 Mover/UAF 握手与快照提取完整委托给内嵌 `pub sim: engine_sim::SimRuntime`（实现 `Deref<Target = SimRuntime>` 与 `SceneHost` 转发），将全部交互式工作室/编辑器状态（实体选中、区块检视目标、场景工程与资产清单 `scene_project`、昼夜覆写、视口尺寸、环境控制与帧时间线历史）独立抽离至 `pub studio: StudioState`，自身专注于 Vulkan 设备/交换链、异步 `RenderThread` 帧派发、HLOD GPU 驻留差集反馈闭环与遥测桥接发布（含 `SelectedEntityAssets`）；并提供 `EngineRuntime::into_prepared_surface` + `RenderThread::into_swapchain`，在热切换场景工程文件夹时彻底排空并销毁旧场景显存与延迟销毁队列后原样交回活体 `VulkanDevice` / `VulkanSwapchain` / `Reconstruction`。
 3. **全生命周期插件与 UI 命令总线（`EnginePlugin` / `PluginApp` / `UiCommandRegistry`）**：`EnginePlugin` 现同时支持渲染线程前置钩子 `build_render(&mut RenderSystemGraph)`（通过 `EngineConfig::with_plugin` 在 `RenderThread` 校验和瞬态生命周期打包前注册自定义 `RenderSystem` 与 `declare_transient_image`）与游戏线程钩子 `build(&mut PluginApp)`（统一注册 ECS 系统、`WorldSystemGraph` 节点、`WorldExtractor` 与 `TypeId` 开放 `UiCommand` 处理器）。
 4. **CI 全工作区架构边界守卫（`tests/module_boundaries.rs`）**：在每次 `cargo test` 中通过 `cargo metadata` 传递依赖闭包计算与源码静态扫描，强制守护零 Vulkan 泄漏、`engine-sim`/`scene-*`/`engine-render-api` 传递零 GPU 隔离、`engine-render-core` 与全 `render-*` 子树传递零 `engine-world`（及 `engine-render-core` 零 `engine-vfx`）隔离，以及 `engine-harness` 仅经 `engine-runtime` / `engine-render-api` 门面隔离（零 `engine-ui`/`gpui`/`engine-uaf`/`engine-assets`/`engine-render-core`）。
 
@@ -28,10 +28,10 @@ crates/engine-runtime/
 ├── src/
 │   ├── lib.rs                      # 公共运行时类型与 engine-sim / GpuStreamStats 透明重导出
 │   ├── plugin.rs                   # 全生命周期 EnginePlugin (build_render + build)、PluginApp 与 TypeId 开放式 UiCommandRegistry
-│   ├── studio.rs                   # StudioState (从核心仿真解耦的编辑器/UI 选中、区块检视、环境控制与帧时间线状态)
+│   ├── studio.rs                   # StudioState (从核心仿真解耦的编辑器/UI 选中、区块检视、scene_project 清单、环境控制与帧时间线状态)
 │   ├── render_systems.rs           # default_render_systems() 组装 7 个核心 render-* 特性包 (含 tests.rs)
-│   ├── render_thread.rs            # RenderThread bounded(1) 异步帧循环（接收插件增强后的 RenderSystemGraph）、单调 frame_slot 轮转与热重载
-│   └── runtime.rs                  # 瘦身组合根 EngineRuntime (sim: SimRuntime + render_thread + reconstruction + studio)、SceneHost 与 load_scene()
+│   ├── render_thread.rs            # RenderThread bounded(1) 异步帧循环（含 into_swapchain 显存排空与交换链回收）、单调 frame_slot 轮转与热重载
+│   └── runtime.rs                  # 瘦身组合根 EngineRuntime (sim: SimRuntime + render_thread + reconstruction + studio)、into_prepared_surface 场景热切换、SceneHost 与 load_scene()
 │       ├── types.rs                # EngineConfig (含 plugins 列表与 with_plugin), FrameOutcome, PreparedSurface
 │       └── inspection.rs           # Studio UI 命令分派与区块/实体实时检查遥测发布
 └── tests/

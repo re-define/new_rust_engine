@@ -152,9 +152,14 @@ pub(super) fn rhi_thread_loop(
     let mut last_submitted_tl = 0u64;
     let mut need_recreate = false;
 
+    let mut return_swapchain: Option<crossbeam_channel::Sender<Option<VulkanSwapchain>>> = None;
     while let Ok(msg) = rx.recv() {
         match msg {
             RhiMsg::Shutdown => break,
+            RhiMsg::ShutdownTakeSwapchain { done } => {
+                return_swapchain = Some(done);
+                break;
+            }
             RhiMsg::Flush { done } => {
                 let res = (|| -> Result<()> {
                     if last_submitted_tl > 0 {
@@ -675,12 +680,17 @@ pub(super) fn rhi_thread_loop(
     }
 
     let _ = device.wait_idle();
+    deletion_queue.collect(u64::MAX);
+    bindless.reclaim_completed(u64::MAX);
     unsafe { device.device.destroy_semaphore(fork_timeline, None) };
     for sem in img_avail_sems {
         unsafe { device.device.destroy_semaphore(sem, None) };
     }
     for sem in render_done_sems {
         unsafe { device.device.destroy_semaphore(sem, None) };
+    }
+    if let Some(done) = return_swapchain {
+        let _ = done.send(swapchain.take());
     }
     Ok(())
 }

@@ -286,6 +286,24 @@ impl EngineRuntime {
         self.render_thread.flush()
     }
 
+    /// Cleanly tear down the current scene's simulation and GPU caches while preserving the live
+    /// Vulkan device, swapchain, and reconstruction session so a new scene project can load
+    /// immediately into the same Studio window.
+    pub fn into_prepared_surface(self) -> Result<PreparedSurface> {
+        let device = self.render_thread.device();
+        let reconstruction = self.reconstruction;
+        let swapchain = self
+            .render_thread
+            .into_swapchain()?
+            .context("runtime does not own an interactive swapchain")?;
+        drop(self.sim);
+        Ok(PreparedSurface {
+            device,
+            swapchain,
+            reconstruction,
+        })
+    }
+
     /// Execute one full end-to-end engine tick across GT (`SimRuntime`) -> Physics -> Workers -> RT -> RHI!
     pub fn step_frame(
         &mut self,

@@ -10,13 +10,13 @@
 
 `engine-assets` 是全引擎的数据模型与离线/按需资产编译核心，承担七项核心职责：
 
-1. **开放式类型擦除资产注册表（`AssetRegistry`）**：通过 `Arc<T>` 线程安全地托管任意实现 `Asset` trait 的资产类型，并提供按类型隔离的有界环形变更日志（`AssetCursor` / `TypedAssetDelta`，无全局写锁争用）。
+1. **开放式类型擦除资产注册表与溯源元数据（`AssetRegistry` / `AssetRecord`）**：通过 `Arc<T>` 线程安全地托管任意实现 `Asset` trait 的资产类型，提供按类型隔离的有界环形变更日志（`AssetCursor` / `TypedAssetDelta`，无全局写锁争用），并在注册/加载时自动记录每个资产的规范键、`source_path` 磁盘路径以及冷 CPU 几何释放前保存的 `.ndag` 内容哈希与顶点数/三角面数，供 Studio 资产管理器与子窗口预览使用。
 2. **核心资产与开放材质 Schema**：定义 `MeshAsset`、`SkeletonAsset`、`MaterialAsset`、`TextureAsset`、`PhysicsProxyAsset`、`NaniteAssemblyAsset`、动态可扩展 `ShadingModel`（`MaterialSchemaRegistry`）以及写时复制材质变体键 `MaterialKey`。
 3. **有界 SSA 材质表达式字节码（`MaterialGraph` $\to$ `SurfaceProgram`）**：编译期执行无环校验、常量折叠、公共子表达式消除（CSE）、死代码消除（DCE）与 16 寄存器分配，自动切片出零贴图采样的 `Opacity` 可见性子程序，供 CPU 烘焙与 GPU 光栅/光追共享解释执行。
 4. **统一三角形 + `4×4×4` SGGX 稀疏体素 Cluster DAG 烘焙（`dag_bvh`）**：结合 Garland-Heckbert 有向体积约束与 5D 法线/UV 属性场消元 QEM 简化、16 射线 4D R-sequence 盒裁剪体素化、`TSGGX` $3\times 3$ 微片协方差 Jacobi 特征拟合、26 邻域投影面积加权 `CoverageHeap` 缩减、SAH 8-Way BVH（含 8/64-lane `frontier` 位掩码）以及双向 Hausdorff 几何误差上界与 7 视角辐射通量门控。
 5. **`.ndag` v13 虚拟几何分页归档（`dag_paging`）**：64 KiB 常驻 Root Page + 128 KiB 按需 Streaming Page、64 B 缓存行紧缩 `GpuBvhNode`/`GpuMeshlet` 与 32 B 零填充 `GpuVoxelBrick`、页内跨相邻 Meshlet 滑窗边界顶点去重（同步反馈 `PageBuilderAcc` 提升页几何密度）、粗到细无环依赖分配（$\text{page}(\text{parent}) \le \text{page}(\text{child})$）、`FixupChunk` 水密驻留补丁、局部三角形第 4 零字节剥离（4B $\to$ 3B）+ LZ4 块压缩，启动期仅顺序读取元数据与 Root Page。
 6. **`.vtex` v5 稀疏虚拟纹理与 BC5/BC7 压缩（`bcn`）**：纯 Rust 实现 BC5（RGTC2）与 BC7 Mode 6 4×4 块编码器、奇偶精确面积守恒线性/法线方差 Mip 链、解码态 Alpha Cutout 直方图 20 步二分覆盖率校准、`136×136`（`128 + 2×4` 环绕边框）SVT 物理瓦片金字塔及 Root Tile 置顶的独立 LZ4 归档。
-7. **植物 12 骨骼风场蒙皮（`foliage`）、glTF 2.0 导入（`gltf_loader`）、26 向双层刚体覆盖率代理（`coverage`）、纯数据静态页/HLOD 契约（`static_page`：`StaticRow`/`StaticPage`/`StaticFrame`/`StaticOverlap`/`ClusterGeometryComponent`/`GeometryMode`/`RepresentationStats`）与同目录原子落盘（`cache`）**（Phase 4 起所有静态、蒙皮与风场光追均原生消费 `.ndag` 物理页，历史 `cluster_templates.rs` 与 `RT01` 离线模板已彻底移除）。
+7. **植物 12 骨骼风场蒙皮（`foliage`）、glTF 2.0 导入（`gltf_loader`，自动记录 `.glb`/`.gltf`/外部贴图路径溯源）、纯 CPU PBR 3D/2D 资产预览渲染器（`preview`，输出 BGRA8 帧支持网格/材质球/纹理通道/骨骼树及冷几何释放后的 `.ndag` `RootPage` 自动解包回退）、26 向双层刚体覆盖率代理（`coverage`）、纯数据静态页/HLOD 契约（`static_page`：`StaticRow`/`StaticPage`/`StaticFrame`/`StaticOverlap`/`ClusterGeometryComponent`/`GeometryMode`/`RepresentationStats`）与同目录原子落盘（`cache`）**（Phase 4 起所有静态、蒙皮与风场光追均原生消费 `.ndag` 物理页，历史 `cluster_templates.rs` 与 `RT01` 离线模板已彻底移除）。
 
 ---
 
@@ -26,7 +26,8 @@
 crates/engine-assets/src/
 ├── lib.rs                    # 公共 API 重导出门面
 ├── types/                    # 按域拆分的核心资产定义 (mod.rs 重导出, mesh.rs MeshAsset/GpuVertex/GpuSkinVertex/Skeleton/Collider, material.rs MaterialAsset/ShadingModel/GpuWorldSurfaceParams, texture.rs TextureAsset, tests.rs)
-├── registry.rs               # Asset trait, AssetRegistry (含零日志递增原地压缩 compact_in_place / release_mesh_cpu_geometry), 单类型隔离环形变更日志与 AssetCursor
+├── registry.rs               # Asset trait, AssetRecord 溯源元数据, AssetRegistry (含 insert_named_from_path / compact_in_place / release_mesh_cpu_geometry), 单类型隔离环形变更日志与 AssetCursor
+├── preview/                  # 纯 CPU Studio 资产子窗口预览渲染器 (mod.rs Mesh/Material/Texture/Skeleton 预览入口与 .ndag RootPage 回退; raster.rs PBR GGX/线框/法线/UV 棋盘/网格地面与 ACES BGRA8 光栅化)
 ├── material.rs               # MaterialKey, MaterialParameters, TextureBinding, TextureSet 8 槽贴图覆写解析
 ├── material_graph.rs         # OpticalLayers, MaterialGraph -> SurfaceProgram 16 寄存器 SSA 字节码编译器与求值器
 ├── appearance.rs             # BakeSurface 材质+8贴图 FNV-1a 指纹、双线性采样、光学条件矩与 RGB9E5 编码

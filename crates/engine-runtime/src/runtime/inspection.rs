@@ -3,7 +3,7 @@
 use super::*;
 use crate::telemetry::{
     ChunkEntityEntry, ChunkInspectorSnapshot, ChunkSummaryItem, FrameTimingSample,
-    StudioControlState, TelemetrySections, TelemetrySnapshot, UiCommand,
+    SelectedEntityAssets, StudioControlState, TelemetrySections, TelemetrySnapshot, UiCommand,
 };
 use engine_core::{EntityId, EntityTags};
 use engine_world::StreamingStats;
@@ -11,7 +11,7 @@ use std::time::Instant;
 
 impl EngineRuntime {
     pub fn drain_ui_commands(&mut self, bridge: &mut EngineBridgeEnd) -> bool {
-        self.drain_ui_commands_with(bridge, |_| {})
+        self.drain_ui_commands_with(bridge, |_, _| {})
     }
 
     /// Drain queued UI commands through [`crate::UiCommandRegistry`], forwarding unrecognized
@@ -19,7 +19,7 @@ impl EngineRuntime {
     pub fn drain_ui_commands_with(
         &mut self,
         bridge: &mut EngineBridgeEnd,
-        mut custom_handler: impl FnMut(UiCommand),
+        mut custom_handler: impl FnMut(&mut Self, UiCommand),
     ) -> bool {
         let mut registry = std::mem::take(&mut self.ui_commands);
         let mut keep_running = true;
@@ -30,7 +30,7 @@ impl EngineRuntime {
                     keep_running = false;
                     break;
                 }
-                Err(unhandled) => custom_handler(unhandled),
+                Err(unhandled) => custom_handler(self, unhandled),
             }
         }
         let added = std::mem::replace(&mut self.ui_commands, registry);
@@ -187,6 +187,20 @@ impl EngineRuntime {
                 });
                 sections.insert(self.studio.environment_controls);
                 sections.insert(self.studio.frame_timeline.clone());
+                sections.insert_arc(Arc::clone(&self.studio.scene_project));
+                if let Some(id) = self.studio.selected_entity {
+                    let mesh = self
+                        .world
+                        .component::<engine_world::MeshComponent>(id)
+                        .map(|v| v.0)
+                        .filter(|id| id.is_valid());
+                    let material = self
+                        .world
+                        .component::<engine_world::MaterialComponent>(id)
+                        .map(|v| v.0)
+                        .filter(|id| id.is_valid());
+                    sections.insert(SelectedEntityAssets { mesh, material });
+                }
                 sections
             },
         };

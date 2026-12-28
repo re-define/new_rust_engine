@@ -233,7 +233,11 @@ mod debug_view_tests {
 }
 
 #[cfg(feature = "bridge")]
+mod assets;
+#[cfg(feature = "bridge")]
 mod bridge;
+#[cfg(feature = "bridge")]
+pub use assets::*;
 #[cfg(feature = "bridge")]
 pub use bridge::*;
 #[cfg(feature = "bridge")]

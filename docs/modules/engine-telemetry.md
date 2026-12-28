@@ -25,7 +25,8 @@
 | [`src/lib.rs`](../../crates/engine-telemetry/src/lib.rs) | `DebugViewId`、`DebugViewDesc`、`DebugViewRegistry`、`debug_view_registry()`、`mib()` | 开放式可视化调试视图 ID（`#[repr(transparent)] struct DebugViewId(pub u32)`，内置 `0..=7`，插件 `>= 8` 动态注册）、CLI 解析、UI 色彩图例、快捷键循环与统一 MiB 换算辅助 |
 | [`src/gpu.rs`](../../crates/engine-telemetry/src/gpu.rs) | `GpuQueue`、`GpuPassKind`、`GpuPass`、`GpuBatch`、`GpuProfileMode`、`GpuFrame` | Graphics / AsyncCompute / Transfer 三硬件队列剖析记录与 `Isolated` / `Overlap` 计时模式契约 |
 | [`src/memory.rs`](../../crates/engine-telemetry/src/memory.rs) | `MemoryClass` (14 类)、`MemoryUsage`、`GpuMemoryStats`、`DeviceMemoryBudget`、`DeletionStats`、`MemoryPressure`、`RenderMemoryStats` | 14 类显存实时/峰值账本与防溢出整数迟滞压力评估器 |
-| [`src/bridge.rs`](../../crates/engine-telemetry/src/bridge.rs) | `InputEvent`、`UiCommand`、`commands::*`、`RdgGanttEntry`、`RdgTelemetrySummary`、`FrameTimelineHistory`、`TelemetrySections`、`TelemetrySnapshot`、`UiBridge`、`EngineBridgeEnd`、`create_ui_bridge` | `#[cfg(feature = "bridge")]`：输入流、开放命令总线、120 帧滚动时间轴与三缓冲遥测快照 |
+| [`src/bridge.rs`](../../crates/engine-telemetry/src/bridge.rs) | `InputEvent`、`UiCommand`、`commands::*`、`RdgGanttEntry`、`RdgTelemetrySummary`、`FrameTimelineHistory`、`TelemetrySections`（含零拷贝 `insert_arc`）、`TelemetrySnapshot`、`UiBridge`（含 `preview_rx`）、`EngineBridgeEnd`（含 `preview_tx`）、`create_ui_bridge` | `#[cfg(feature = "bridge")]`：输入流、开放命令总线、120 帧滚动时间轴、三缓冲遥测快照与子窗口资产预览帧三缓冲通道 |
+| [`src/assets.rs`](../../crates/engine-telemetry/src/assets.rs) | `AssetOriginKind`、`AssetCategory`、`SceneProjectEntry`、`SceneAssetSummary`、`SceneProjectSnapshot`、`SelectedEntityAssets`、`AssetPreviewMode`、`PreviewLightPreset`、`TextureChannelMode`、`MaterialShapeMode`、`AssetPreviewRequest`、`AssetPreviewFrame` | `#[cfg(feature = "bridge")]`：场景工程目录、本地/外部/程序化资产清单与浮动资产预览子窗口纯数据 DTO 契约 |
 
 ---
 
@@ -36,8 +37,8 @@
 - **开放命令信封 `UiCommand`**：`{ name: &'static str, payload: Box<dyn Any + Send + Sync> }`（通过 `(*payload).type_id()` 实现零冗余字段类型分发），支持任意插件或场景定义自有命令结构体并通过 `cmd.downcast::<MyCmd>()` 链式匹配消费，无需修改核心枚举；`FrameTimelineHistory` 直接内嵌 `pub rdg: RdgTelemetrySummary` 消除 17 项平行扁平字段，`MemoryUsage::remove` 采用饱和减法防止无符号下溢。
 - **开放遥测分段 `TelemetrySections`**：`HashMap<TypeId, Arc<dyn Any + Send + Sync>>`，允许任意子系统向 `TelemetrySnapshot` 注入自定义只读面板数据并由自定义 `StudioPanel` 读取。
 - **双向无锁桥 `create_ui_bridge`**：
-  - UI $\to$ GT：`Sender<InputEvent>` + `Sender<UiCommand>`；
-  - GT $\to$ UI：`TripleWriter<TelemetrySnapshot>` $\leftrightarrow$ `TripleReader<TelemetrySnapshot>`（Wait-Free 单字节原子交换）。
+  - UI $\to$ GT：`Sender<InputEvent>` + `Sender<UiCommand>`（内置含场景工程加载/新建/保存、本地导入/外部引用/搜索根目录挂载、场景放置及资产预览请求等 23 类开放命令）；
+  - GT $\to$ UI：`TripleWriter<TelemetrySnapshot>` $\leftrightarrow$ `TripleReader<TelemetrySnapshot>` + `TripleWriter<Option<Arc<AssetPreviewFrame>>>` $\leftrightarrow$ `TripleReader<Option<Arc<AssetPreviewFrame>>>`（Wait-Free 单字节原子交换）。
 
 ---
 

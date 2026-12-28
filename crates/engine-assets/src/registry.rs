@@ -2,8 +2,23 @@ use engine_core::{AssetHandle, AssetId};
 use parking_lot::RwLock;
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Provenance and summary metadata tracked for every named asset registered in [`AssetRegistry`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetRecord {
+    pub id: AssetId,
+    pub key: String,
+    pub type_name: &'static str,
+    pub source_path: Option<PathBuf>,
+    /// Cached `.ndag` content hash captured before cold CPU geometry compaction.
+    pub dag_hash: Option<u64>,
+    /// Original vertex/triangle counts preserved across cold CPU geometry compaction.
+    pub cached_vertices: u32,
+    pub cached_triangles: u32,
+}
 
 /// Default ring capacity for per-type change journals.
 pub const DEFAULT_JOURNAL_CAPACITY: usize = 16_384;
@@ -150,6 +165,7 @@ pub struct AssetRegistry {
     revision: AtomicU64,
     journal_capacity: usize,
     storages: RwLock<HashMap<TypeId, Box<dyn ErasedStorage>>>,
+    records: RwLock<HashMap<AssetId, AssetRecord>>,
 }
 
 impl Default for AssetRegistry {
@@ -164,6 +180,7 @@ impl AssetRegistry {
             revision: AtomicU64::new(0),
             journal_capacity: journal_capacity.max(1),
             storages: RwLock::new(HashMap::new()),
+            records: RwLock::new(HashMap::new()),
         }
     }
 
@@ -230,7 +247,67 @@ impl AssetRegistry {
     /// Insert or replace an asset under a stable key/path and return its typed `AssetHandle<T>`.
     pub fn insert_named<T: Asset>(&self, key: &str, asset: T) -> AssetHandle<T> {
         let id = AssetId::from_path(key);
-        self.insert_with_id(id, asset)
+        let handle = self.insert_with_id(id, asset);
+        let mut recs = self.records.write();
+        recs.entry(id)
+            .and_modify(|r| {
+                r.key = key.to_owned();
+                r.type_name = T::TYPE_NAME;
+            })
+            .or_insert_with(|| AssetRecord {
+                id,
+                key: key.to_owned(),
+                type_name: T::TYPE_NAME,
+                source_path: None,
+                dag_hash: None,
+                cached_vertices: 0,
+                cached_triangles: 0,
+            });
+        handle
+    }
+
+    /// Insert or replace a named asset while recording its backing disk path (local or external).
+    pub fn insert_named_from_path<T: Asset>(
+        &self,
+        key: &str,
+        source_path: impl Into<PathBuf>,
+        asset: T,
+    ) -> AssetHandle<T> {
+        let handle = self.insert_named(key, asset);
+        self.set_source_path(handle.id, source_path);
+        handle
+    }
+
+    /// Attach or update the disk source path for an existing asset record.
+    pub fn set_source_path(&self, id: AssetId, source_path: impl Into<PathBuf>) {
+        let path = source_path.into();
+        let mut recs = self.records.write();
+        if let Some(rec) = recs.get_mut(&id) {
+            rec.source_path = Some(path);
+        } else {
+            recs.insert(
+                id,
+                AssetRecord {
+                    id,
+                    key: format!("{:#x}", id.0),
+                    type_name: "Unknown",
+                    source_path: Some(path),
+                    dag_hash: None,
+                    cached_vertices: 0,
+                    cached_triangles: 0,
+                },
+            );
+        }
+    }
+
+    /// Look up recorded provenance metadata for `id`.
+    pub fn record(&self, id: AssetId) -> Option<AssetRecord> {
+        self.records.read().get(&id).cloned()
+    }
+
+    /// Snapshot all recorded asset metadata entries.
+    pub fn records(&self) -> Vec<AssetRecord> {
+        self.records.read().values().cloned().collect()
     }
 
     pub fn insert_with_id<T: Asset>(&self, id: AssetId, asset: T) -> AssetHandle<T> {
@@ -283,11 +360,25 @@ impl AssetRegistry {
     /// advancing any asset change cursor.
     pub fn release_mesh_cpu_geometry(&self, id: AssetId) -> usize {
         let mut freed = 0usize;
+        let mut summary: Option<(u64, u32, u32)> = None;
         self.compact_in_place::<crate::MeshAsset>(id, |mesh| {
+            let allow_voxels = mesh.flags.contains(crate::MeshFlags::ALLOW_VOXEL_FALLBACK);
+            let hash = crate::compute_paged_dag_hash(mesh, allow_voxels);
+            let verts = mesh.positions.len() as u32;
+            let tris = (mesh.indices.len() / 3) as u32;
             let (compacted, bytes) = mesh.compacted_without_cpu_geometry()?;
             freed = bytes;
+            summary = Some((hash, verts, tris));
             Some(compacted)
         });
+        if let Some((hash, verts, tris)) = summary {
+            let mut recs = self.records.write();
+            if let Some(rec) = recs.get_mut(&id) {
+                rec.dag_hash = Some(hash);
+                rec.cached_vertices = verts;
+                rec.cached_triangles = tris;
+            }
+        }
         freed
     }
 
