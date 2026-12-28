@@ -21,7 +21,7 @@
 
 ```text
 crates/engine-rhi/src/
-├── lib.rs       # 顶层扁平 pub use 导出门面与统一 align_up_u64 辅助
+├── lib.rs       # 顶层扁平 pub use 导出门面（对齐计算统一使用标准库 next_multiple_of）
 ├── handles.rs   # define_handle! 8 类 64-bit 不透明句柄与 WHOLE_SIZE / REMAINING_* 哨兵常量
 ├── types.rs     # Extent/Rect, 25 种像素 Format, BufferUsage/ImageUsage, 64-bit StageFlags/AccessFlags, 128B PushConstants, ClearColorValue::Float
 ├── commands.rs  # BarrierPlan, DynamicRenderingPassDesc, 13 种 CompiledPassSubmit (ExternalDispatch 内联 PushConstants), RhiFramePacket (精确反向传递等待规约) 与 ResourceAuditFrame

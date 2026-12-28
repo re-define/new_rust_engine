@@ -36,9 +36,7 @@ pub trait StudioPanel: 'static {
     fn render(&mut self, snapshot: &TelemetrySnapshot, cmd_tx: &CommandSender) -> AnyElement;
 }
 
-pub(super) fn mib(bytes: u64) -> f64 {
-    bytes as f64 / (1024.0 * 1024.0)
-}
+pub(super) use engine_telemetry::mib;
 
 fn map_key_name(key: &str) -> Option<u32> {
     match key {

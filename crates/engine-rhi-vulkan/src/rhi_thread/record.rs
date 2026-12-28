@@ -177,9 +177,11 @@ pub(super) fn record_pass(
                 barriers, build, ..
             } => {
                 sync(barriers, BarrierOp::Pipeline);
-                if let Some(vk_build) = build.as_any().downcast_ref::<AccelerationBuild>() {
-                    vk_build.record(device, cmd);
-                }
+                let vk_build = build
+                    .as_any()
+                    .downcast_ref::<AccelerationBuild>()
+                    .expect("Vulkan RHI received non-Vulkan AccelerationBuild");
+                vk_build.record(device, cmd);
             }
             CompiledPassSubmit::BarrierOnly { barriers, .. } => {
                 sync(barriers, BarrierOp::Pipeline);

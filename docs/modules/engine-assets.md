@@ -33,7 +33,7 @@ crates/engine-assets/src/
 ├── assembly.rs               # NaniteAssemblyPart, AssemblyPartPlacement, NaniteAssemblyAsset (6x-12x 几何复用)
 ├── primitives.rs             # unit_cube(), uv_sphere() 程序化基础几何体
 ├── sggx.rs                   # Heitz 2015 TSGGX 3x3 微片法线协方差、Jacobi 特征分解与精确和 255 权重量化
-├── static_page.rs            # 纯零 ECS 静态页与几何策略契约 (GeometryMode, ClusterGeometryComponent, StaticRow 72B, StaticPage, StaticFrame, StaticOverlap, RepresentationStats)
+├── static_page.rs            # 纯零 ECS 静态页与几何策略契约 (GeometryMode, ClusterGeometryComponent, StaticRow 72B, StaticPage, StaticFrame, StaticOverlap, RepresentationStats, mat4_to_rows3, pack_unorm8x4)
 ├── foliage.rs                # 12 骨骼植物层级风场自动蒙皮与 32 变体双帧风场矩阵调色板求值
 ├── coverage.rs               # 192x192 正交深度 26 方向双层遮挡与发光背板 CoverageProxy 烘焙
 ├── cache.rs                  # publish() 同目录 NamedTempFile + persist 原子缓存发布
@@ -43,9 +43,8 @@ crates/engine-assets/src/
 │   ├── encode.rs             # BC5 (RGTC2) 与 BC7 Mode 6 (PCA + 2x2 最小二乘端点精化) 编码器
 │   ├── mip.rs                # 奇偶面积守恒盒式下采样与 Toksvig 法线方差粗糙度响应
 │   └── coverage.rs           # 解码态 BC7/RGBA8 Alpha 256 桶直方图与 20 步二分覆盖率校准
-├── dag_bvh.rs                # 统一三角形 + SGGX 体素 Cluster DAG 烘焙主入口
+├── dag_bvh.rs                # 统一三角形 + SGGX 体素 Cluster DAG 烘焙主入口（直接重导出 engine_gpu_abi::dag_limits）
 │   ├── abi.rs                # GpuBvhNode(64B), GpuClusterGroup(32B), BakedMeshlet, GpuMeshlet(64B), GpuVoxelBrick(32B), GpuVoxelCell(24B), CutStats 与 BakedClusterDag
-│   ├── limits.rs             # MAX_MESHLET_VERTS=128, MAX_MESHLET_TRIS=128, MAX_BVH_FANOUT=8
 │   ├── partition.rs          # Morton3D + 边邻接贪心 Meshlet 划分与带权图递归二分 Cluster Group 聚类
 │   ├── qem.rs & qem/fit.rs   # 体积约束 + 5D 法线/UV 仿射场消元 Garland-Heckbert 简化器 (Rev 11)
 │   ├── ray_grid.rs           # 13 轴 SAT 三角形-AABB 测试、<=64^3 3D CSR 网格、稀疏 BoneVotes (无>=12骨骼钳制) 与 Amanatides-Woo DDA

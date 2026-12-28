@@ -4,7 +4,6 @@
 
 mod abi;
 mod hierarchy;
-mod limits;
 mod partition;
 mod projection;
 mod qem;
@@ -24,7 +23,7 @@ pub use abi::{
 use crate::types::MeshAsset;
 use glam::Vec3;
 use hierarchy::build_bvh8;
-pub use limits::{MAX_BVH_FANOUT, MAX_MESHLET_TRIS, MAX_MESHLET_VERTS};
+pub use engine_gpu_abi::dag_limits::{MAX_BVH_FANOUT, MAX_MESHLET_TRIS, MAX_MESHLET_VERTS};
 use partition::{build_meshlets_from_tris, group_tri_clusters};
 use qem::simplification_vertices;
 pub use qem::{SIMPLIFICATION_REVISION, simplify_static_mesh};

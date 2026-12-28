@@ -165,11 +165,11 @@ fn gather_table_pair<'a, A: Component, B: Component>(
     (out_a, out_b)
 }
 
-/// Gather a single `Sparse`-backed column for caller-selected `ids` (matching only `allowed`).
+/// Gather a single `Sparse`-backed column for caller-selected `ids` (matching optional `allowed` mask).
 fn gather_sparse_column<'a, T: Component>(
     set: Option<&'a mut SparseSet<T>>,
     ids: &[EntityId],
-    allowed: &[bool],
+    allowed: Option<&[bool]>,
     tick: u64,
 ) -> Vec<Option<&'a mut T>> {
     let Some(set) = set else {
@@ -181,7 +181,7 @@ fn gather_sparse_column<'a, T: Component>(
         .iter()
         .enumerate()
         .filter_map(|(idx, &id)| {
-            if !allowed[idx] {
+            if allowed.is_some_and(|mask| !mask[idx]) {
                 return None;
             }
             set.dense_index(id).map(|dense| (dense, idx))
@@ -276,20 +276,16 @@ impl World {
     ) -> anyhow::Result<Vec<Option<&mut T>>> {
         let ty = TypeId::of::<T>();
         if self.meta.is_sparse(ty) {
-            ensure_unique_live_ids(&self.registry, ids)?;
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
-            let allowed: Vec<bool> = ids
-                .iter()
-                .map(|&id| self.registry.location(id).is_some())
-                .collect();
+            ensure_unique_live_ids(&self.registry, ids)?;
             let tick = self.components.changes.advance();
             self.components.changes.write(ty);
             return Ok(gather_sparse_column(
                 self.sparse.set_mut::<T>(),
                 ids,
-                &allowed,
+                None,
                 tick,
             ));
         }
@@ -341,10 +337,10 @@ impl World {
             return Ok(out);
         }
 
-        ensure_unique_live_ids(&self.registry, ids)?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        ensure_unique_live_ids(&self.registry, ids)?;
         // Only mark & borrow rows that possess BOTH `A` and `B`.
         let both: Vec<bool> = ids
             .iter()
@@ -358,17 +354,17 @@ impl World {
             (true, true) => {
                 let (sa, sb) = self.sparse.sets_pair_mut::<A, B>();
                 (
-                    gather_sparse_column(sa, ids, &both, tick),
-                    gather_sparse_column(sb, ids, &both, tick),
+                    gather_sparse_column(sa, ids, Some(&both), tick),
+                    gather_sparse_column(sb, ids, Some(&both), tick),
                 )
             }
             (true, false) => (
-                gather_sparse_column(self.sparse.set_mut::<A>(), ids, &both, tick),
+                gather_sparse_column(self.sparse.set_mut::<A>(), ids, Some(&both), tick),
                 gather_table_column::<B>(&mut self.components, &self.registry, ids, &both, tick),
             ),
             (false, true) => (
                 gather_table_column::<A>(&mut self.components, &self.registry, ids, &both, tick),
-                gather_sparse_column(self.sparse.set_mut::<B>(), ids, &both, tick),
+                gather_sparse_column(self.sparse.set_mut::<B>(), ids, Some(&both), tick),
             ),
             (false, false) => unreachable!(),
         };
@@ -424,10 +420,10 @@ impl World {
             return Ok(out);
         }
 
-        ensure_unique_live_ids(&self.registry, ids)?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        ensure_unique_live_ids(&self.registry, ids)?;
         let both: Vec<bool> = ids
             .iter()
             .map(|&id| self.has_component::<A>(id) && self.has_component::<B>(id))
@@ -450,39 +446,39 @@ impl World {
             (true, true, true) => {
                 let (sa, sb, sc) = self.sparse.sets_triple_mut::<A, B, C>();
                 (
-                    gather_sparse_column(sa, ids, &both, tick),
-                    gather_sparse_column(sb, ids, &both, tick),
-                    gather_sparse_column(sc, ids, &opt_c, tick),
+                    gather_sparse_column(sa, ids, Some(&both), tick),
+                    gather_sparse_column(sb, ids, Some(&both), tick),
+                    gather_sparse_column(sc, ids, Some(&opt_c), tick),
                 )
             }
             (true, true, false) => {
                 let (sa, sb) = self.sparse.sets_pair_mut::<A, B>();
                 (
-                    gather_sparse_column(sa, ids, &both, tick),
-                    gather_sparse_column(sb, ids, &both, tick),
+                    gather_sparse_column(sa, ids, Some(&both), tick),
+                    gather_sparse_column(sb, ids, Some(&both), tick),
                     gather_table_column::<C>(&mut self.components, &self.registry, ids, &opt_c, tick),
                 )
             }
             (true, false, true) => {
                 let (sa, sc) = self.sparse.sets_pair_mut::<A, C>();
                 (
-                    gather_sparse_column(sa, ids, &both, tick),
+                    gather_sparse_column(sa, ids, Some(&both), tick),
                     gather_table_column::<B>(&mut self.components, &self.registry, ids, &both, tick),
-                    gather_sparse_column(sc, ids, &opt_c, tick),
+                    gather_sparse_column(sc, ids, Some(&opt_c), tick),
                 )
             }
             (false, true, true) => {
                 let (sb, sc) = self.sparse.sets_pair_mut::<B, C>();
                 (
                     gather_table_column::<A>(&mut self.components, &self.registry, ids, &both, tick),
-                    gather_sparse_column(sb, ids, &both, tick),
-                    gather_sparse_column(sc, ids, &opt_c, tick),
+                    gather_sparse_column(sb, ids, Some(&both), tick),
+                    gather_sparse_column(sc, ids, Some(&opt_c), tick),
                 )
             }
             (false, false, true) => {
                 let (va, vb) =
                     gather_table_pair::<A, B>(&mut self.components, &self.registry, ids, &both, tick);
-                let vc = gather_sparse_column(self.sparse.set_mut::<C>(), ids, &opt_c, tick);
+                let vc = gather_sparse_column(self.sparse.set_mut::<C>(), ids, Some(&opt_c), tick);
                 (va, vb, vc)
             }
             (false, true, false) => {
@@ -495,7 +491,7 @@ impl World {
                     &opt_c,
                     tick,
                 );
-                let vb = gather_sparse_column(self.sparse.set_mut::<B>(), ids, &both, tick);
+                let vb = gather_sparse_column(self.sparse.set_mut::<B>(), ids, Some(&both), tick);
                 (va, vb, vc)
             }
             (true, false, false) => {
@@ -507,7 +503,7 @@ impl World {
                     &opt_c,
                     tick,
                 );
-                let va = gather_sparse_column(self.sparse.set_mut::<A>(), ids, &both, tick);
+                let va = gather_sparse_column(self.sparse.set_mut::<A>(), ids, Some(&both), tick);
                 (va, vb, vc)
             }
             (false, false, false) => unreachable!(),

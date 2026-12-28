@@ -29,8 +29,8 @@ pub use abi::{
 pub use atmosphere::{AtmosphereFrame, GpuAtmosphereParams, GpuStylizedParams};
 pub use config::{
     CloudMode, DenoiseMode, DirectMode, GeometryTuning, IndirectMode, LightSamples, LocalShadows,
-    ParticleMode, PcgMode, RadianceMode, RayDemand, RayWind, ReflectionCache, RenderConfig,
-    RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
+    ParticleMode, PcgMode, RadianceMode, RayAccelBackend, RayDemand, RayWind, ReflectionCache,
+    RenderConfig, RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
 };
 pub use exposure::CameraExposure;
 pub use extractor::{DynamicLightPacket, DynamicPointLight, SnapshotExtensions};

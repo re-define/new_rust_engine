@@ -349,6 +349,7 @@ impl GpuSceneCache {
         Self::DEFERRED_CLUSTERS_BYTES / Self::TRIANGLE_JOB_BYTES
     };
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: Arc<VulkanDevice>,
         bindless: Arc<BindlessHeap>,
@@ -357,6 +358,7 @@ impl GpuSceneCache {
         dag_cache_dir: Option<PathBuf>,
         io: &engine_jobs::io::IoPool,
         transient_plan: Option<&crate::TransientLifetimePlan>,
+        ray_backend: crate::RayAccelBackend,
     ) -> Result<Self> {
         let pipeline_cache_dir = dag_cache_dir
             .as_ref()
@@ -384,7 +386,8 @@ impl GpuSceneCache {
             vtex_cache_dir,
             io,
         )?;
-        let geom_streaming = GeometryStreamingSystem::new(Arc::clone(&device), io)?;
+        let geom_streaming =
+            GeometryStreamingSystem::with_ray_backend(Arc::clone(&device), io, ray_backend)?;
 
         let mesh_table_buf = GpuBuffer::new(
             Arc::clone(&device),

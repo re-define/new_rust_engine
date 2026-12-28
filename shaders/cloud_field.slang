@@ -3,10 +3,8 @@ float cloudRandom(int2 cell,int period) {
     uint2 a=uint2((cell%period+period)%period);
     // Decorrelate octaves. A zero hash at the tile origin otherwise
     // punches a clear hole through every layer at the same world position.
-    uint h=(a.x*0x6c8e9cf5u)^(a.y*0x9e3779b9u)^(uint(period)*0x85ebca6bu)^0xb5297a4du;
-    h^=h>>16; h*=0x7feb352du;
-    h^=h>>15; h*=0x846ca68bu;
-    return float((h^(h>>16))>>8)*(1.0/16777216.0);
+    uint h = mixBits((a.x*0x6c8e9cf5u)^(a.y*0x9e3779b9u)^(uint(period)*0x85ebca6bu)^0xb5297a4du);
+    return float(h >> 8u) * (1.0 / 16777216.0);
 }
 float cloudNoise(float2 uv,int period) {
     float2 p=uv*period;

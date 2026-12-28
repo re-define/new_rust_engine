@@ -1,4 +1,4 @@
-//! `.ndag` v12 content hashing, serialization, and metadata-only disk loading.
+//! `.ndag` v13 content hashing, serialization, and metadata-only disk loading.
 
 use super::{
     FixupChunk, FixupChunkHeader, GpuPagedClusterGroup, MAX_CLUSTERS_PER_PAGE, NDAG_VERSION,
@@ -29,7 +29,7 @@ pub(super) fn read_pod_vec<T: Pod>(buf: &[u8], cur: &mut usize, count: u32) -> O
     Some(v)
 }
 
-/// Deterministic 64-bit FNV-1a fingerprint for `.ndag` v12 (includes normals + flags + skinning + voxel mode).
+/// Deterministic 64-bit FNV-1a fingerprint for `.ndag` v13 (includes normals + flags + skinning + voxel mode).
 pub fn compute_paged_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
     let mut h: u64 = engine_core::FNV1A_64_OFFSET;
     let mut mix = |bytes: &[u8]| {
@@ -69,13 +69,13 @@ pub fn compute_paged_dag_hash(mesh: &MeshAsset, allow_voxels: bool) -> u64 {
     h
 }
 
-/// Content-addressed `.ndag` v12 filename (`dag_<hash16>.ndag`).
+/// Content-addressed `.ndag` v13 filename (`dag_<hash16>.ndag`).
 pub fn paged_dag_cache_filename(hash: u64) -> String {
     format!("dag_{hash:016x}.ndag")
 }
 
 impl PagedClusterDag {
-    /// Serialize into canonical split `.ndag` v12 bytes:
+    /// Serialize into canonical split `.ndag` v13 bytes:
     /// `[NdagHeader (80B) | Metadata + Root Pages (covered by header_crc32) | Streaming Pages (per-page CRC32)]`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let hdr_sz = std::mem::size_of::<NdagHeader>();
@@ -139,7 +139,7 @@ impl PagedClusterDag {
         out
     }
 
-    /// Atomically persist `.ndag` v12 to `path` via temp file + rename.
+    /// Atomically persist `.ndag` v13 to `path` via temp file + rename.
     pub fn write_to_file(&self, path: &Path) -> Result<usize> {
         let raw = self.to_bytes();
         crate::cache::publish(path, |file| file.write_all(&raw))
@@ -187,7 +187,7 @@ impl PagedClusterDag {
 }
 
 impl PagedDagMetadata {
-    /// Open `.ndag` v12 on disk and read **ONLY** `NdagHeader` + BVH + Groups + PageStates +
+    /// Open `.ndag` v13 on disk and read **ONLY** `NdagHeader` + BVH + Groups + PageStates +
     /// Dependencies + Root Pages (NEVER reads multi-megabyte Streaming Pages into RAM!).
     pub fn load_from_file(path: &Path) -> Option<Self> {
         let mut file = File::open(path).ok()?;
@@ -294,8 +294,8 @@ impl PagedDagMetadata {
     }
 }
 
-/// Canonical runtime loader: reads ONLY metadata + pinned Root Pages from `.ndag` v12 on disk
-/// (zero multi-MiB streaming page read!), or bakes & writes `.ndag` v12 on cache miss.
+/// Canonical runtime loader: reads ONLY metadata + pinned Root Pages from `.ndag` v13 on disk
+/// (zero multi-MiB streaming page read!), or bakes & writes `.ndag` v13 on cache miss.
 /// Returns `(PagedDagMetadata, cache_hit)`.
 pub fn load_or_bake_paged_dag_metadata(
     mesh: &MeshAsset,

@@ -11,6 +11,15 @@ use glam::{DVec3, Mat4, Vec3};
 use std::sync::Arc;
 
 #[inline]
+pub fn pack_unorm8x4(c: [f32; 4]) -> u32 {
+    let r = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let g = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let b = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let a = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
+#[inline]
 pub fn mat4_to_rows3(m: Mat4) -> [[f32; 4]; 3] {
     [
         [m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x],
@@ -236,13 +245,8 @@ impl StaticFrame {
         ids.iter().map(|&id| self.directory[id as usize].as_ref())
     }
 
-    /// All canonical static ray-tracing source pages: resolved HLOD originals plus all mounted
-    /// `FastGeoStaticCluster` pages.
-    pub fn all_ray_sources(&self) -> impl Iterator<Item = &StaticPage> {
-        self.all_ray_source_arcs().map(|p| p.as_ref())
-    }
-
-    /// Strong-referenced variant of `all_ray_sources` allowing persistent ray pools to compare
+    /// All canonical static ray-tracing source pages (resolved HLOD originals plus mounted
+    /// `FastGeoStaticCluster` pages) as strong `Arc` handles so persistent ray pools can compare
     /// page identity by `Arc::ptr_eq` without ABA pointer-recycling risk.
     pub fn all_ray_source_arcs(&self) -> impl Iterator<Item = &Arc<StaticPage>> {
         self.pages

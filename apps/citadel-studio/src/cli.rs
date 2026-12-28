@@ -4,8 +4,8 @@ use engine_render_api::reconstruction::{
 };
 use engine_render_api::{
     CloudMode, DenoiseMode, DirectMode, GeometryTuning, IndirectMode, LightSamples, LocalShadows,
-    ParticleMode, PcgMode, RadianceMode, RayWind, RdgDebugConfig, ReflectionCache, RenderOptions,
-    SecondaryRays, ShadowMode, SurfaceMode,
+    ParticleMode, PcgMode, RadianceMode, RayAccelBackend, RayWind, RdgDebugConfig, ReflectionCache,
+    RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
 };
 use engine_runtime::{GpuProfileMode, telemetry::DebugViewId};
 use std::{path::PathBuf, str::FromStr};
@@ -19,7 +19,7 @@ pub(super) const HELP: &str =
   [--hour <0..24>]                       lock the sky clock in runtime modes
   [--shadows auto|mega|vsm|off] [--local-shadows auto|mega|contact|off] [--rays auto|mega|hardware|screen]
   [--direct mega|mega-full|clustered] [--light-samples 1|2|4] [--gi gi12|irradiance|ibl] [--denoise temporal|off|rr]
-  [--aa taa|dlaa|dlss] [--dlss-quality quality|balanced|performance|ultra-performance] [--ray-wind near|static] [--radiance-cache auto|world|directional|off] [--reflection-cache shared|request|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
+  [--aa taa|dlaa|dlss] [--dlss-quality quality|balanced|performance|ultra-performance] [--ray-wind near|static] [--ray-backend auto|khr-tlas|khr] [--radiance-cache auto|world|directional|off] [--reflection-cache shared|request|off] [--reflections hybrid|screen|off] [--transmission hybrid|screen|off]
   [--reflection-resampling on|off]        experimental specular path reuse
   [--particles fireflies|snow|off] [--pcg scatter|grid|off]
   [--debug-view lit|clusters|clod|voxels|visbuf|normals|roughness|motion]
@@ -297,6 +297,17 @@ impl Options {
                     args,
                     flag,
                     &[("near", RayWind::Near), ("static", RayWind::Static)],
+                )?;
+            }
+            "--ray-backend" => {
+                r.ray_backend = enum_arg(
+                    args,
+                    flag,
+                    &[
+                        ("auto", RayAccelBackend::Auto),
+                        ("khr-tlas", RayAccelBackend::KhrTlas),
+                        ("khr", RayAccelBackend::StandardKhr),
+                    ],
                 )?;
             }
             "--aa" => {

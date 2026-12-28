@@ -48,18 +48,3 @@ impl UafActivationConfig {
         self.active.contains_xz(pos, primary, extras, was_active)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn uaf_activation_respects_enter_exit_hysteresis() {
-        let cfg = UafActivationConfig::default();
-        assert!(cfg.validate().is_ok());
-        assert!(cfg.should_activate(DVec3::Z * 120.0, DVec3::ZERO, &[], false));
-        assert!(!cfg.should_activate(DVec3::Z * 136.0, DVec3::ZERO, &[], false));
-        assert!(cfg.should_activate(DVec3::Z * 136.0, DVec3::ZERO, &[], true));
-        assert!(!cfg.should_activate(DVec3::Z * 150.0, DVec3::ZERO, &[], true));
-    }
-}

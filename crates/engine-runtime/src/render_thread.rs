@@ -90,6 +90,7 @@ impl RenderThread {
     ) -> Result<Self> {
         let (width, height) = (cfg.width, cfg.height);
         let dag_cache_dir = cfg.dag_cache_dir.clone();
+        let ray_backend = cfg.render.ray_backend;
         let device_name = device.device_name.clone();
         let render_device = Arc::clone(&device);
         let has_swapchain = swapchain.is_some();
@@ -126,6 +127,7 @@ impl RenderThread {
                         dag_cache_dir,
                         &io,
                         Some(&transient_plan),
+                        ray_backend,
                     )?;
                     let transfer = GpuTransferStaging::new(Arc::clone(&device))?;
                     let rhi = RhiThread::spawn(
@@ -186,6 +188,7 @@ impl RenderThread {
                                 worker.gpu_scene.reload_pipelines(retire_tl);
                                 worker.applied_reload_epoch = req_reload;
                             }
+                            let mut resize_res = Ok(());
                             if worker.has_swapchain {
                                 let packed = ext_clone.load(std::sync::atomic::Ordering::Acquire);
                                 let w = (packed >> 32) as u32;
@@ -197,21 +200,27 @@ impl RenderThread {
                                         .graphics_timeline_value
                                         .load(std::sync::atomic::Ordering::Relaxed)
                                         + 1;
-                                    if let Ok(plan) = worker
+                                    resize_res = worker
                                         .pipeline
                                         .transient_lifetimes_for(config.rdg.extend_lifetimes)
-                                    {
-                                        let _ = worker.gpu_scene.resize_active_viewport(
-                                            [w, h],
-                                            Some(&plan),
-                                            retire_tl,
-                                        );
+                                        .and_then(|plan| {
+                                            worker
+                                                .gpu_scene
+                                                .resize_active_viewport(
+                                                    [w, h],
+                                                    Some(&plan),
+                                                    retire_tl,
+                                                )
+                                                .map(|_| ())
+                                        });
+                                    if resize_res.is_ok() {
+                                        worker.rhi.resize_swapchain([w, h]);
+                                        worker.applied_extent = [w, h];
                                     }
-                                    let _ = worker.rhi.resize_swapchain([w, h]);
-                                    worker.applied_extent = [w, h];
                                 }
                             }
-                            let res = worker.execute_frame(&snapshot, &config, readback_rgba);
+                            let res = resize_res
+                                .and_then(|()| worker.execute_frame(&snapshot, &config, readback_rgba));
                             // All CPU reads have ended. The RHI packet owns its upload data.
                             let _ = reply.send(res.map(|out| (out, snapshot.into_buffers())));
                         }

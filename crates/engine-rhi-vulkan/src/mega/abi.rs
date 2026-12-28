@@ -471,6 +471,7 @@ pub(super) fn storage(
     )
 }
 
+#[cfg(test)]
 pub(super) fn upload<T: Pod>(d: &Arc<VulkanDevice>, name: &str, items: &[T]) -> Result<GpuBuffer> {
     let mut b = GpuBuffer::new(
         d.clone(),

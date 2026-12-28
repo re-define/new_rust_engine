@@ -551,36 +551,34 @@ impl DemandSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_core::system_graph::product;
 
     #[test]
-    fn typed_products_and_open_demand_set_work_for_custom_plugins() {
-        struct CustomCausticsDemand;
-        impl RenderDemand for CustomCausticsDemand {}
-
-        struct CustomCausticsProduct;
-        impl GraphProduct for CustomCausticsProduct {
-            const NAME: &'static str = "CustomCaustics";
-            const ASYNC_COMPUTE: bool = true;
-        }
-
-        assert_eq!(product::<prod::GBuffer>(), "GBuffer");
-        assert_eq!(product::<CustomCausticsProduct>(), "CustomCaustics");
-        assert!(prod::ASYNC_COMPUTE_PRODUCTS.contains(&product::<prod::LightGrid>()));
-        assert!(prod::ASYNC_COMPUTE_PRODUCTS.contains(&product::<prod::NiagaraVfx>()));
-        assert!(!prod::ASYNC_COMPUTE_PRODUCTS.contains(&product::<prod::Hdr>()));
+    fn demand_set_deduplicates_spills_past_inline_cap_and_clears() {
+        struct D<const N: usize>;
+        impl<const N: usize> RenderDemand for D<N> {}
 
         let mut demands = DemandSet::new();
-        demands.insert::<CustomCausticsDemand>();
-        demands.insert::<demand::DiffuseExitanceDemand>();
-        demands.insert::<demand::DiffuseExitanceDemand>();
-        assert_eq!(demands.len(), 2);
-        assert!(demands.contains::<CustomCausticsDemand>());
-        assert!(demands.contains::<demand::DiffuseExitanceDemand>());
-        assert!(!demands.contains::<demand::WorldLightsDemand>());
+        demands.insert::<D<0>>();
+        demands.insert::<D<0>>();
+        assert_eq!(demands.len(), 1);
 
-        const KEY: BufferKey<[f32; 4]> = BufferKey::new("test_rgba");
-        assert_eq!(KEY.stride_bytes(), 16);
-        assert_eq!(KEY.type_id(), TypeId::of::<[f32; 4]>());
+        macro_rules! insert_many {
+            ($($n:literal),+) => { $(demands.insert::<D<$n>>();)+ };
+        }
+        insert_many!(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17);
+        // Duplicate on overflow side must also be ignored.
+        demands.insert::<D<16>>();
+        demands.insert::<D<17>>();
+        assert_eq!(demands.len(), 18);
+        assert!(demands.contains::<D<0>>());
+        assert!(demands.contains::<D<15>>());
+        assert!(demands.contains::<D<16>>());
+        assert!(demands.contains::<D<17>>());
+        assert!(!demands.contains::<D<18>>());
+
+        demands.clear();
+        assert!(demands.is_empty());
+        assert!(!demands.contains::<D<0>>());
+        assert!(!demands.contains::<D<17>>());
     }
 }

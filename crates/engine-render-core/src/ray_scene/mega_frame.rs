@@ -6,7 +6,7 @@ use super::deformed_mega::{
     WindRequests,
 };
 use super::surfaces::{Blas, Surface};
-use super::{RayInput, RayMaterial, RayScene, disable_ptlas, is_valid_affine, static_emit};
+use super::{RayInput, RayMaterial, RayScene, is_valid_affine, static_emit};
 use crate::{GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgQueue, RenderSnapshot, snapshot::pack_unorm8x4};
 use anyhow::Result;
 use engine_assets::{AssetRegistry, MaterialKey, MeshAsset, NaniteAssemblyAsset};
@@ -51,7 +51,6 @@ impl RayScene {
         assets: &AssetRegistry,
         input: RayInput<'_>,
     ) -> Result<()> {
-        let disable_ptlas = disable_ptlas();
         let RayInput {
             scene_origin,
             surface_edits,
@@ -68,6 +67,7 @@ impl RayScene {
             deletions,
             materials,
             wind,
+            ray_backend,
         } = input;
         let use_wind = wind == crate::RayWind::Near;
         self.prepare_epoch = self.prepare_epoch.wrapping_add(1).max(1);
@@ -271,7 +271,8 @@ impl RayScene {
         self.wind_stats[2] += static_wind_hits;
         self.dyn_stats = self.persistent.dyn_stats();
 
-        let use_ptlas = !disable_ptlas && d.supports_partitioned_acceleration();
+        let use_ptlas = ray_backend != crate::RayAccelBackend::KhrTlas
+            && d.supports_partitioned_acceleration();
         if use_ptlas {
             self.emit_mega_ptlas(
                 d,
@@ -525,25 +526,27 @@ impl RayScene {
                 && item.skin().count > 0
                 && item.skin().offset.saturating_add(item.skin().count) as usize <= uploaded
                 && is_valid_affine(model)
-                && (model.w_axis.truncate() - cam_in_origin).length() < WIND_OUTER_M
             {
-                let id = item.geometry().mesh.id;
-                let cam_dist = (model.w_axis.truncate() - cam_in_origin).length();
-                wind_requests.observe(
-                    id,
-                    item.skin().offset,
-                    previous_base(item),
-                    item.skin().count,
-                    cam_dist,
-                );
-                let surface = resolve_surface(
-                    item.surface().material,
-                    pack_unorm8x4(item.surface().tint),
-                    item.geometry().cast_shadow,
-                    &mut last_mat,
-                    &mut self.static_emit_cache,
-                );
-                wind_rows.push((id, item.skin().offset, model, previous_model(item), surface));
+                let d2 = (model.w_axis.truncate() - cam_in_origin).length_squared();
+                if d2 < WIND_OUTER_M * WIND_OUTER_M {
+                    let id = item.geometry().mesh.id;
+                    let cam_dist = d2.sqrt();
+                    wind_requests.observe(
+                        id,
+                        item.skin().offset,
+                        previous_base(item),
+                        item.skin().count,
+                        cam_dist,
+                    );
+                    let surface = resolve_surface(
+                        item.surface().material,
+                        pack_unorm8x4(item.surface().tint),
+                        item.geometry().cast_shadow,
+                        &mut last_mat,
+                        &mut self.static_emit_cache,
+                    );
+                    wind_rows.push((id, item.skin().offset, model, previous_model(item), surface));
+                }
             } else {
                 let id = item.geometry().mesh.id;
                 if !id.is_valid() || !is_valid_affine(model) {
@@ -679,13 +682,14 @@ impl RayScene {
         if let Some(out) = deform_out {
             self.reads.extend(out.read_handles);
         }
-        let (build, _did_incremental) = PtlasTopLevel::prepare_indirect(
+        let (build, _did_incremental) = PtlasTopLevel::prepare_indirect_from(
             d,
             &mut self.ptlas,
             prepared.config,
             prepared.cmds_bda,
             std::mem::size_of::<PtlasIndirectCommand>() as u64,
             prepared.count_bda,
+            None,
             prepared.force_rebuild,
             deletions,
             cur_tl + MAX_FRAMES_IN_FLIGHT as u64,

@@ -11,6 +11,10 @@ static const uint PHYS_PAGE_ROOT_BIT    = 0x80000000u;
 static const uint PHYS_PAGE_INVALID     = 0xFFFFFFFFu;
 static const uint CHILD_PAGE_NONE       = 0xFFFFu;
 
+int minAxis3(float3 v) {
+    return (v.x <= v.y && v.x <= v.z) ? 0 : ((v.y <= v.z) ? 1 : 2);
+}
+
 // Main and shadow triangle queues. The capacity checks in GpuSceneCache
 // reserve 17 bits for instances and 15 for part+1 (0 = ASSEMBLY_PART_NONE).
 // Keep the root bit at 31. Bits 28..30 encode the shadow level, zero for the main view.

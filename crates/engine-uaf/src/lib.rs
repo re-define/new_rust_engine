@@ -67,11 +67,7 @@ pub use warping::{
     TwoActorAlignResult, WarpMode, WarpTarget, WarpWindow, solve_two_actor_interaction_alignment,
 };
 
-#[inline]
-pub(crate) fn smoothstep(t: f32) -> f32 {
-    let u = t.clamp(0.0, 1.0);
-    u * u * (3.0 - 2.0 * u)
-}
+pub(crate) use engine_core::smoothstep;
 
 #[inline]
 pub(crate) fn shortest_yaw_delta(from: glam::Quat, to: glam::Quat) -> f32 {

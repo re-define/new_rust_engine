@@ -31,10 +31,6 @@ struct BrickDepthOut {
     float depth : SV_DepthLessEqual;
 };
 
-int minAxis3(float3 v) {
-    return (v.x <= v.y && v.x <= v.z) ? 0 : ((v.y <= v.z) ? 1 : 2);
-}
-
 [shader("fragment")]
 BrickDepthOut fs_main(BrickFragIn inp) {
     uint2 pixel = uint2(inp.fragCoord.xy);

@@ -48,7 +48,6 @@ pub use dag_paging::{
     pack_group_count_and_page, pack_meshlet_flags, pack_page_cluster, paged_dag_cache_filename,
     unpack_group_count_and_page,
 };
-pub use engine_core::splitmix64;
 pub use foliage::{
     FOLIAGE_BONE_COUNT, FOLIAGE_WIND_VARIANTS, evaluate_foliage_wind_palettes,
     evaluate_foliage_wind_palettes_dual, foliage_wind_variant, merge_foliage_wood_canopy,
@@ -59,7 +58,7 @@ pub use registry::{Asset, AssetCursor, AssetRegistry, TypedAssetDelta};
 pub use sggx::{Sggx, quantize_weights_u8};
 pub use static_page::{
     ClusterGeometryComponent, FAST_GEO_PAGE_BIT, GeometryMode, RepresentationStats, StaticFrame,
-    StaticOverlap, StaticPage, StaticRow, mat4_to_rows3, max_scale,
+    StaticOverlap, StaticPage, StaticRow, mat4_to_rows3, max_scale, pack_unorm8x4,
 };
 pub use types::{
     ColliderShape, GpuSkinVertex, GpuVertex, GpuWorldSurfaceParams, MaterialAsset, MaterialFlags,

@@ -148,7 +148,8 @@ impl VulkanDevice {
         // SAFETY: Dynamically loads system Vulkan loader (`vulkan-1.dll` / `libvulkan.so` / `libMoltenVK.dylib`).
         let entry = unsafe { ash::Entry::load() }.context("load Vulkan loader via ash")?;
         let available_instance_exts =
-            unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+            unsafe { entry.enumerate_instance_extension_properties(None) }
+                .context("enumerate Vulkan instance extensions")?;
 
         let app_name = CString::new("NewRustEngine")?;
         let engine_name = CString::new("NewRustEngine")?;
@@ -311,7 +312,7 @@ impl VulkanDevice {
 
         let available_exts =
             unsafe { instance.enumerate_device_extension_properties(physical_device) }
-                .unwrap_or_default();
+                .context("enumerate Vulkan device extensions")?;
         let has_mesh_shader_ext = has_extension(&available_exts, ash::ext::mesh_shader::NAME);
         let mut mesh_shader_supported = false;
         let mut task_shader_supported = false;

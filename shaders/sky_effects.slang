@@ -22,12 +22,7 @@ struct EffectsPush {
 float3 starRadiance(float2 uv, float height, float pixelAngle) {
     float2 at = uv * float2(512.0, 128.0);
     uint2 tile = uint2(floor(at));
-    uint h = tile.y * 512u + tile.x;
-    h ^= h >> 16u;
-    h *= 0x7feb352du;
-    h ^= h >> 15u;
-    h *= 0x846ca68bu;
-    h ^= h >> 16u;
+    uint h = mixBits(tile.y * 512u + tile.x);
     if ((h & 63u) != 0u) return 0;
     float2 center = 0.24 + 0.52 * float2((h >> 6u) & 255u, (h >> 14u) & 255u) / 255.;
     float2 d = frac(at) - center;

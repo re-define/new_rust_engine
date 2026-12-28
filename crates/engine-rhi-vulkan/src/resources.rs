@@ -251,7 +251,7 @@ impl<'a> TransientBuffer<'a> {
 
     #[inline]
     pub fn range(&self) -> std::ops::Range<u64> {
-        let start = align_up_u64(self.offset, self.requirements.alignment.max(1));
+        let start = self.offset.next_multiple_of(self.requirements.alignment.max(1));
         start..start + self.requirements.size
     }
 
@@ -319,7 +319,7 @@ impl Drop for GpuBuffer {
 }
 
 mod images;
-pub use images::{GpuImage, TransientImage, TransientMemoryHeap, align_up_u64};
+pub use images::{GpuImage, TransientImage, TransientMemoryHeap};
 
 /// Global Bindless Descriptor Heap (single long-lived DescriptorSet bound once per pass).
 /// - Binding 0: `SAMPLED_IMAGE[4096]`
@@ -753,7 +753,7 @@ impl StagingRingBuffer {
             return Ok(None);
         }
         let align = align.max(16);
-        let aligned_head = align_up_u64(self.head, align);
+        let aligned_head = self.head.next_multiple_of(align);
         let mut phys_off = aligned_head % self.capacity;
         let start = if phys_off + size > self.capacity {
             let pad = self.capacity - phys_off;

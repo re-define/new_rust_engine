@@ -15,10 +15,6 @@ struct ShadowDepthOut {
     float depth : SV_DepthLessEqual;
 };
 
-int minAxis3(float3 v) {
-    return (v.x <= v.y && v.x <= v.z) ? 0 : ((v.y <= v.z) ? 1 : 2);
-}
-
 float traceBrick(BrickShadowIn inp) {
     uint2 texel = uint2(inp.fragCoord.xy);
     float3 origin = inp.orig_00 + float(texel.x) * inp.orig_x + float(texel.y) * inp.orig_y;

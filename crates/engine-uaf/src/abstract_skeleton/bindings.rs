@@ -436,20 +436,24 @@ pub fn create_default_bindings(
         pending.sort_by_key(|(k, _)| k.as_str());
         while !pending.is_empty() {
             let before = pending.len();
-            pending.retain(|(name, spec)| {
+            let mut next_pending = Vec::with_capacity(pending.len());
+            for (name, spec) in pending {
                 if sets.has_set_name(name) {
-                    return false;
+                    continue;
                 }
                 let parent = match &spec.parent {
                     Some(p) => match sets.find_set_guid(p) {
                         Some(g) => Some(g),
-                        None => return true,
+                        None => {
+                            next_pending.push((name, spec));
+                            continue;
+                        }
                     },
                     None => Some(full),
                 };
-                let _ = sets.add_set(name.as_str(), parent);
-                false
-            });
+                sets.add_set(name.as_str(), parent)?;
+            }
+            pending = next_pending;
             ensure!(
                 pending.len() < before,
                 "invalid or cyclic parent in abstract-skeleton.json sets"

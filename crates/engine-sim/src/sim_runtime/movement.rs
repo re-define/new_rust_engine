@@ -378,10 +378,12 @@ impl SimRuntime {
                     }
                 }
             }
-            let cold = self
+            let (cold, prev_interval) = self
                 .world
                 .component::<UafInstance>(id)
-                .is_some_and(|a| a.palette.is_empty());
+                .map_or((false, 0.0), |a| {
+                    (a.palette.is_empty(), a.cadence_interval())
+                });
             if !active && (!systems.animation || cold) || frame.ctx.dt() == 0. {
                 if !cold {
                     continue;
@@ -488,10 +490,6 @@ impl SimRuntime {
                     || physics.motion.is_some()
                     || mover.state.dashing
                     || impact_now > 2.0;
-                let prev_interval = self
-                    .world
-                    .component::<UafInstance>(id)
-                    .map_or(0.0, |u| u.cadence_interval());
                 let projected = projected_scale / pos.distance(camera.world_pos).max(0.1) as f32;
                 let interval = self
                     .world

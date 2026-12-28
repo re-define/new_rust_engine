@@ -29,10 +29,7 @@ pub use engine_rhi::*;
 pub use ray_tracing::{KhrBlas, KhrBlasInput, KhrRayTracingDevice};
 pub use validation::{ResourceFrame, ResourceSite, ResourceValidation, ValidationStats};
 
-pub use commands::{
-    CompiledPassSubmit, RhiFramePacket, RhiSubmitBatch, SecondaryRecorder, VulkanImmediateEncoder,
-    WorkerCommandPools,
-};
+pub use commands::{SecondaryRecorder, VulkanImmediateEncoder, WorkerCommandPools};
 pub use device::{MAX_FRAMES_IN_FLIGHT, QueueFamilyIndices, VulkanDevice, VulkanRhiDevice};
 pub use memory::{
     DeviceMemoryBudget, GpuAllocationReport, GpuMemoryBlock, GpuMemoryChunk, GpuMemoryStats,
@@ -44,7 +41,6 @@ pub use profiler::{
 pub use resources::{
     BindlessHeap, DeferredDeletionQueue, DeletionStats, GpuBuffer, GpuImage,
     StagingAllocation, StagingRingBuffer, TransientBuffer, TransientImage, TransientMemoryHeap,
-    align_up_u64,
 };
 pub use rhi_thread::{RhiStats, RhiThread, record_parallel_secondary_slice};
 pub use swapchain::VulkanSwapchain;

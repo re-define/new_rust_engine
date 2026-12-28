@@ -45,10 +45,6 @@ groupshared uint             sQueue[64];
 groupshared uint             sScan[32];
 groupshared uint             sGroupMask;
 
-int minAxis3(float3 v) {
-    return (v.x <= v.y && v.x <= v.z) ? 0 : ((v.y <= v.z) ? 1 : 2);
-}
-
 // Portable 32-thread exclusive prefix sum + workgroup total (2-instruction native path on Wave32!)
 void scan32(uint lane, uint val, out uint out_prefix, out uint out_total) {
     if (WaveGetLaneCount() == 32u) {

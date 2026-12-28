@@ -41,13 +41,8 @@ impl BatchPlan {
 /// Explicit cross-queue synchronization fence record emitted by two-pass monotonic Fork/Join analysis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CrossQueueWaveFence {
-    pub fork_batch: usize,
-    pub compute_batch: usize,
-    pub join_batch: usize,
     pub fork_pass: usize,
     pub join_pass: usize,
-    pub compute_passes: usize,
-    pub queue: RhiQueueKind,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -286,8 +281,6 @@ pub(super) fn schedule_batches(
     //    every Offload wave whose `wave.fork + 1 == seg_end` waiting on that Graphics batch!
     let mut batches: Vec<BatchPlan> = Vec::with_capacity(split_points.len() + waves.len());
     let mut wave_batch_idx: Vec<Option<usize>> = vec![None; waves.len()];
-    let mut wave_fork_batch: Vec<usize> = vec![0; waves.len()];
-    let mut wave_join_batch: Vec<usize> = vec![0; waves.len()];
     let mut wave_join_stages: Vec<StageFlags> = vec![StageFlags::ALL_COMMANDS; waves.len()];
     let mut async_count = 0usize;
     let mut transfer_count = 0usize;
@@ -306,7 +299,6 @@ pub(super) fn schedule_batches(
                 let off_idx = wave_batch_idx[wi]
                     .expect("monotonic Fork < Join guarantees offload batch emitted before join");
                 gfx.wait_batches.push((off_idx, wave_join_stages[wi]));
-                wave_join_batch[wi] = gfx_batch_idx;
             }
         }
 
@@ -327,7 +319,6 @@ pub(super) fn schedule_batches(
         for wi in forking_waves {
             let w = &waves[wi];
             let off_idx = batches.len();
-            wave_fork_batch[wi] = gfx_batch_idx;
             wave_batch_idx[wi] = Some(off_idx);
             match w.queue {
                 AsyncCompute => async_count += w.members.len(),
@@ -407,15 +398,10 @@ pub(super) fn schedule_batches(
     let mut fence_plan = CrossQueueFencePlan {
         waves: Vec::with_capacity(waves.len()),
     };
-    for (wi, w) in waves.iter().enumerate() {
+    for w in &waves {
         fence_plan.waves.push(CrossQueueWaveFence {
-            fork_batch: wave_fork_batch[wi],
-            compute_batch: wave_batch_idx[wi].unwrap(),
-            join_batch: wave_join_batch[wi],
             fork_pass: graphics[w.fork],
             join_pass: graphics[w.join],
-            compute_passes: w.members.len(),
-            queue: w.queue,
         });
     }
 

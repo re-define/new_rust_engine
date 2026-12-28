@@ -29,26 +29,6 @@ fn mirrored_sampling_swaps_pairs_and_reflects_the_interpolated_pose_once() {
 }
 
 #[test]
-fn cadence_preserves_elapsed_time_and_interrupts_without_lag() {
-    for fps in [30, 60, 144] {
-        let mut c = PoseCadence::default();
-        let (mut count, mut elapsed) = (0, 0.);
-        for i in 0..fps {
-            let (step, alpha) = c.tick(1. / fps as f32, 1. / 15., 5, i == 0);
-            assert!((0.0..=1.).contains(&alpha));
-            if let Some(delta) = step {
-                elapsed += delta;
-                count += 1;
-            }
-        }
-        assert!((14..=16).contains(&count));
-        let (step, alpha) = c.tick(0., 0., 5, true);
-        assert_eq!(alpha, 1.);
-        assert!((elapsed + step.unwrap() - 1.).abs() < 1e-5);
-    }
-}
-
-#[test]
 fn uaf_motion_matching_cubic_hermite_skew_warp_and_ik_on_generated_bank() {
     let bank = motion_bank();
     for (range, name) in bank.clips() {
@@ -259,4 +239,8 @@ fn cadence_carried_error_survives_variable_rate_pauses_and_hitches() {
     let (step, alpha) = rate.tick(0., target, 27, true);
     assert_eq!(alpha, 1.);
     assert!((clock - sum - step.unwrap() as f64).abs() < 1e-5);
+    // Zero interval always ticks immediately without throttling lag.
+    let (zero_step, zero_alpha) = rate.tick(1. / 60., 0., 27, false);
+    assert_eq!(zero_alpha, 1.);
+    assert!((zero_step.unwrap() - 1. / 60.).abs() < 1e-6);
 }

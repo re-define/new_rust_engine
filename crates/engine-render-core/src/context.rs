@@ -217,17 +217,6 @@ impl<'a> RenderContext<'a> {
         self.compute_allocation(rdg, name, bytes, false)
     }
 
-    /// Strongly-typed persistent compute buffer enforcing element `TypeId` agreement across features.
-    pub fn compute_buffer_typed<T: 'static>(
-        &self,
-        rdg: &mut GpuSystemGraph,
-        key: BufferKey<T>,
-        count: u64,
-    ) -> Result<ComputeBuffer> {
-        self.verify_buffer_type(key.name, key.type_id())?;
-        self.compute_buffer(rdg, key.name, count.saturating_mul(key.stride_bytes()))
-    }
-
     /// Strongly-typed persistent compute buffer for composite header+payload layouts.
     pub fn compute_buffer_bytes<T: 'static>(
         &self,

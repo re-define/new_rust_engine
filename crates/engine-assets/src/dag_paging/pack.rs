@@ -333,7 +333,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
     let num_streaming_pages = (num_pages as u32).saturating_sub(num_root_pages);
     assert!(
         num_pages < CHILD_PAGE_NONE as usize,
-        "NDAG v12 asset exceeded 65,534 pages ({num_pages})"
+        "NDAG v13 asset exceeded 65,534 pages ({num_pages})"
     );
 
     // Map every group -> `(resource_page_idx, first_local_cluster)`
@@ -683,7 +683,7 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
 
         debug_assert!(
             payload.len() <= max_bytes,
-            "NDAG v12 page {} exceeded budget: {} > {}",
+            "NDAG v13 page {} exceeded budget: {} > {}",
             p_idx,
             payload.len(),
             max_bytes

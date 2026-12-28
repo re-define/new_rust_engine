@@ -24,6 +24,19 @@ pub enum RayWind {
     Near,
     Static,
 }
+/// Hardware ray-tracing acceleration backend selection.
+///
+/// `Auto` (default) inspects Vulkan device capabilities directly:
+/// NV PTLAS + CLAS -> NV CLAS + KHR TLAS -> vendor-agnostic KHR BLAS + TLAS.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum RayAccelBackend {
+    #[default]
+    Auto,
+    /// NV CLAS + shared KHR TLAS refit (disables PTLAS on PTLAS-capable hardware).
+    KhrTlas,
+    /// Vendor-agnostic `VK_KHR_acceleration_structure` BLAS + TLAS (disables NV CLAS & PTLAS).
+    StandardKhr,
+}
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum SecondaryRays {
     /// Prefer hardware intersections, fall back to the screen path on unsupported devices.
@@ -155,6 +168,7 @@ pub struct RenderOptions {
     pub shadow: ShadowMode,
     pub rays: SecondaryRays,
     pub ray_wind: RayWind,
+    pub ray_backend: RayAccelBackend,
     pub local_shadows: LocalShadows,
     pub direct: DirectMode,
     pub light_samples: LightSamples,
@@ -181,6 +195,7 @@ impl RenderOptions {
             shadow,
             rays,
             ray_wind: _,
+            ray_backend: _,
             local_shadows,
             direct,
             light_samples: _,

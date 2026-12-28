@@ -74,22 +74,6 @@ pub struct RayScene {
     last_tlas_slot: Option<usize>,
 }
 
-pub(crate) fn force_khr_ray() -> bool {
-    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| {
-        std::env::var("NRE_FORCE_KHR_RAY")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    })
-}
-
-pub(crate) fn disable_ptlas() -> bool {
-    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FLAG.get_or_init(|| {
-        std::env::var("NRE_DISABLE_PTLAS")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    })
-}
-
 #[inline]
 pub(super) fn is_valid_affine(m: Mat4) -> bool {
     m.is_finite() && m.determinant().abs() >= 1e-12
@@ -109,6 +93,7 @@ pub(crate) struct RayMaterial {
 
 pub(crate) struct RayInput<'a> {
     pub wind: crate::RayWind,
+    pub ray_backend: crate::RayAccelBackend,
     pub scene_origin: glam::DVec3,
     pub surface_edits: u32,
     pub skins_buf: (BufferHandle, u64),
@@ -200,13 +185,11 @@ impl RayScene {
         input: RayInput<'_>,
     ) -> Result<()> {
         use engine_rhi::RayTracingBackend;
-        let force_khr = force_khr_ray();
         // Dispatch to vendor-agnostic standard KHR triangle BLAS path on AMD/Intel/non-CLAS GPUs
-        // (or when `NRE_FORCE_KHR_RAY=1` is set for deterministic fallback testing).
-        if (force_khr || !d.supports_cluster_acceleration())
-            && d.supports_ray_queries()
-            && d.supports_acceleration_structures()
-        {
+        // (or when `RayAccelBackend::StandardKhr` is selected via runtime config / CLI).
+        let use_standard_khr = input.ray_backend == crate::RayAccelBackend::StandardKhr
+            || !d.supports_cluster_acceleration();
+        if use_standard_khr && d.supports_ray_queries() && d.supports_acceleration_structures() {
             return self.prepare_standard_khr(d, rdg, snapshot, assets, input);
         }
         self.prepare_mega_geometry(d, rdg, snapshot, assets, input)

@@ -162,7 +162,6 @@ impl RvtWorld {
             full_invalidations: std::mem::take(&mut self.pending_full_invalidations),
             preloads,
             stamps,
-            camera_world_xz: cam_xz,
         }
     }
 }

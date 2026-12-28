@@ -29,14 +29,7 @@ use std::{
     sync::Arc,
 };
 
-#[inline]
-fn pack_unorm8x4(c: [f32; 4]) -> u32 {
-    let r = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    let g = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    let b = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    let a = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    r | (g << 8) | (b << 16) | (a << 24)
-}
+use engine_assets::pack_unorm8x4;
 
 pub struct StaticScene {
     pages: Arc<[Arc<StaticPage>]>,

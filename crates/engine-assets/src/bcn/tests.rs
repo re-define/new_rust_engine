@@ -181,6 +181,9 @@ fn long_strip_has_a_single_svt_root_and_matching_pool_format() {
         let root = pages.mips.last().unwrap();
         assert_eq!((root.tiles_x, root.tiles_y), (1, 1));
         assert_eq!(root.first_tile_index + 1, pages.total_tiles);
+        assert_eq!(pages.tile_byte_size as usize, 34 * 34 * 16);
+        assert!(pages.tile_bytes((pages.mips.len() - 1) as u32, 0, 0).is_some());
+        assert!(pages.tile_bytes(0, pages.mips[0].tiles_x, 0).is_none());
         assert_eq!(c.format, CompressedFormat::Bc7Srgb);
     }
 }
@@ -203,33 +206,4 @@ fn linear_mip_chain_preserves_energy() {
         (184..=192).contains(&avg_r),
         "expected linear-space mip avg ~188, got {avg_r}"
     );
-}
-
-#[test]
-fn svt_tiled_pyramid_and_border_wrap() {
-    let mut rgba = vec![0u8; 512 * 256 * 4];
-    for y in 0..256 {
-        for x in 0..512 {
-            let o = (y * 512 + x) * 4;
-            rgba[o] = (x & 255) as u8;
-            rgba[o + 1] = (y & 255) as u8;
-            rgba[o + 2] = 160;
-            rgba[o + 3] = 255;
-        }
-    }
-    let tex = TextureAsset::new("test_svt", 512, 256, true, rgba);
-    let (comp, hit) = load_or_compress_texture(&tex, TextureUsage::Color, true, None).unwrap();
-    assert!(!hit);
-    assert_eq!(comp.format, CompressedFormat::Bc7Srgb);
-    let svt = comp
-        .tiled_svt
-        .as_ref()
-        .expect("512x256 must build tiled SVT");
-    // Mip0: 4x2=8, Mip1: 2x1=2, Mip2 (root): 1x1=1 -> 11 tiles total
-    assert_eq!(svt.mips.len(), 3);
-    assert_eq!(svt.total_tiles, 11);
-    assert_eq!(svt.tile_byte_size as usize, 34 * 34 * 16);
-    assert!(svt.tile_bytes(2, 0, 0).is_some());
-    assert!(svt.tile_bytes(0, 3, 1).is_some());
-    assert!(svt.tile_bytes(0, 4, 0).is_none());
 }

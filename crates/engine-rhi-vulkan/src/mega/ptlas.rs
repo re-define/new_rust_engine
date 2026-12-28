@@ -6,8 +6,12 @@
 //! TLAS rebuild spikes, and `PtlasTopLevel::address` is consumed directly by `RayQuery` via
 //! `OpConvertUToAccelerationStructureKHR` with zero shader changes.
 
-use super::abi::{storage, upload};
-use super::build::{AccelerationBuild, Build, BuildResources};
+use super::abi::storage;
+#[cfg(test)]
+use super::abi::upload;
+use super::build::{AccelerationBuild, Build};
+#[cfg(test)]
+use super::build::BuildResources;
 use crate::device::has_extension;
 use crate::{GpuBuffer, VulkanDevice};
 use anyhow::{Context, Result, ensure};
@@ -400,33 +404,6 @@ impl PtlasTopLevel {
         ))
     }
 
-    /// Record a GPU-indirect PTLAS build or incremental in-place partition update.
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_indirect(
-        d: &Arc<VulkanDevice>,
-        slot: &mut Option<Self>,
-        cfg: PtlasConfig,
-        src_infos_bda: u64,
-        src_infos_bytes: u64,
-        src_infos_count_bda: u64,
-        force_rebuild: bool,
-        deletions: &crate::DeferredDeletionQueue,
-        retire_tl: u64,
-    ) -> Result<(AccelerationBuild, bool)> {
-        Self::prepare_indirect_from(
-            d,
-            slot,
-            cfg,
-            src_infos_bda,
-            src_infos_bytes,
-            src_infos_count_bda,
-            None,
-            force_rebuild,
-            deletions,
-            retire_tl,
-        )
-    }
-
     #[inline]
     pub fn storage_bytes(&self) -> u64 {
         self.storage_bytes
@@ -439,6 +416,7 @@ impl PtlasTopLevel {
 
     /// Host-convenience builder: uploads `commands` + `[commands.len() as u32]` into `temp`
     /// and prepares a PTLAS build/incremental update command.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_host_commands(
         d: &Arc<VulkanDevice>,
@@ -457,13 +435,14 @@ impl PtlasTopLevel {
             let bytes = std::mem::size_of_val(commands) as u64;
             (temp.keep(upload(d, "PtlasCmds", commands)?), bytes)
         };
-        Self::prepare_indirect(
+        Self::prepare_indirect_from(
             d,
             slot,
             cfg,
             infos_addr,
             infos_bytes,
             count_addr,
+            None,
             force_rebuild,
             deletions,
             retire_tl,

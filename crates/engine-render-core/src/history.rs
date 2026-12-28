@@ -283,4 +283,37 @@ mod tests {
         assert!(!r.shadow && !r.direct && !r.indirect && !r.reflection);
         assert_eq!(flags, CAMERA_FLAG_RESET_DISPLAY);
     }
+
+    #[test]
+    fn advance_flags_cold_frame_and_teleport_cuts_without_false_positives() {
+        use engine_core::time::{EngineClock, FrameInput};
+        use glam::{DVec3, Vec3};
+
+        let mut clock = EngineClock::default();
+        let t0 = clock.advance(FrameInput::WARMUP);
+        let t1 = clock.advance(FrameInput::WARMUP);
+        let t2 = clock.advance(FrameInput::WARMUP);
+        let inputs = active();
+        let mut hist = ViewHistory::default();
+        let mut cam = CameraSnapshot {
+            world_pos: DVec3::new(0.0, 2.0, 0.0),
+            target: DVec3::new(0.0, 2.0, -10.0),
+            fov_y_rad: std::f32::consts::FRAC_PI_3,
+            near: 0.1,
+            aspect: 16.0 / 9.0,
+            width: 1280,
+            height: 720,
+            hour_of_day: 12.0,
+            sun_toward_sky: Vec3::Y,
+            moon_toward_sky: Vec3::NEG_Y,
+            wind_strength: 0.0,
+            exposure_ev: 0.0,
+            jitter_ndc: [0.0, 0.0],
+        };
+
+        assert_ne!(hist.advance(&cam, t0, inputs).flags & CAMERA_FLAG_CAMERA_CUT, 0);
+        assert_eq!(hist.advance(&cam, t1, inputs).flags & CAMERA_FLAG_CAMERA_CUT, 0);
+        cam.world_pos = DVec3::new(-500.0, 10.0, 800.0);
+        assert_ne!(hist.advance(&cam, t2, inputs).flags & CAMERA_FLAG_CAMERA_CUT, 0);
+    }
 }

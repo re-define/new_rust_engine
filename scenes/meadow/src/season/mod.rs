@@ -28,11 +28,7 @@ pub use weather_vfx::{
 pub const SEASON_CYCLE_SECONDS: f64 = 18.0;
 pub const MEADOW_GRASS_LAYER: DataLayerId = DataLayerId(1);
 
-#[inline]
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0).max(1e-5)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use engine_core::smoothstep_range as smoothstep;
 
 #[inline]
 pub(super) fn lerp(a: f32, b: f32, t: f32) -> f32 {

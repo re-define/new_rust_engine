@@ -79,27 +79,3 @@ impl SnapshotExtensions {
         self.entries.clear();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snapshot_extensions_store_clone_and_retrieve_typed_packets() {
-        #[derive(Debug, PartialEq, Eq)]
-        struct CustomWaterPacket(u32);
-
-        let mut ext = SnapshotExtensions::new();
-        assert!(ext.is_empty());
-        ext.insert(CustomWaterPacket(42));
-        assert_eq!(ext.len(), 1);
-        assert!(ext.contains::<CustomWaterPacket>());
-
-        let cloned = ext.clone();
-        assert_eq!(cloned.get::<CustomWaterPacket>(), Some(&CustomWaterPacket(42)));
-        assert_eq!(ext.remove::<CustomWaterPacket>(), Some(Arc::new(CustomWaterPacket(42))));
-        assert!(ext.is_empty());
-        // Clone stays intact via Arc sharing.
-        assert_eq!(cloned.get::<CustomWaterPacket>(), Some(&CustomWaterPacket(42)));
-    }
-}

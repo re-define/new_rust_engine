@@ -54,10 +54,7 @@ pub fn skin_foliage_mesh_in_bounds(mesh: &mut MeshAsset, min_y: f32, max_y: f32,
     mesh.joints.reserve(mesh.positions.len());
     mesh.weights.reserve(mesh.positions.len());
 
-    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
-        let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
+    let smoothstep = engine_core::smoothstep_range;
 
     for &p in &mesh.positions {
         let yn = ((p[1] - min_y) / h).clamp(0.0, 1.0);

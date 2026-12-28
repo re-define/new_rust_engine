@@ -26,6 +26,19 @@ pub const fn splitmix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Hermite smoothstep on `[0, 1]`.
+#[inline]
+pub fn smoothstep(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Hermite smoothstep mapping `x` from `[edge0, edge1]` into `[0, 1]`.
+#[inline]
+pub fn smoothstep_range(edge0: f32, edge1: f32, x: f32) -> f32 {
+    smoothstep((x - edge0) / (edge1 - edge0).max(1e-6))
+}
+
 /// Hysteresis activation distance band (`enter_m <= exit_m`) shared independently by
 /// simulation subsystems (`engine-physics`, `engine-uaf`, `engine-mover`, AI) so each
 /// module owns its own activation radius decoupled from World Partition residency.
@@ -92,5 +105,30 @@ impl ActivationBand {
             "activation band requires finite 0 <= enter_m <= exit_m"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::DVec3;
+
+    #[test]
+    fn activation_band_enforces_hysteresis_radius_extras_and_validation() {
+        let band = ActivationBand::new(128.0, 144.0);
+        assert!(band.validate().is_ok());
+        assert!(ActivationBand::new(144.0, 128.0).validate().is_err());
+        assert!(ActivationBand::new(-1.0, 10.0).validate().is_err());
+
+        // Enter/exit hysteresis around primary origin.
+        assert!(band.contains_xz(DVec3::X * 120.0, DVec3::ZERO, &[], false));
+        assert!(!band.contains_xz(DVec3::X * 136.0, DVec3::ZERO, &[], false));
+        assert!(band.contains_xz(DVec3::X * 136.0, DVec3::ZERO, &[], true));
+        assert!(!band.contains_xz(DVec3::X * 145.0, DVec3::ZERO, &[], true));
+
+        // Footprint radius extends activation band, and extra origins activate distant entities.
+        assert!(band.contains_xz_with_radius(DVec3::X * 136.0, 12.0, DVec3::ZERO, &[], false));
+        let extra = [DVec3::new(500.0, 0.0, 0.0)];
+        assert!(band.contains_xz(DVec3::new(550.0, 0.0, 0.0), DVec3::ZERO, &extra, false));
     }
 }

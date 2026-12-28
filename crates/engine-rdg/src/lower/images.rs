@@ -163,7 +163,7 @@ pub(super) fn lower_image_accesses(
         }
 
         // Optional UE `r.RDG.ClobberResources` poisoning for fresh/re-aliased color images:
-        if clobber_this_image && queue != RhiQueueKind::Transfer {
+        if clobber_this_image {
             let mut clob_bar = BarrierPlan::default();
             if let Some(mem) = pending_clobber_alias_mem {
                 clob_bar.memory_barriers.push(mem);

@@ -15,27 +15,19 @@ struct VsmInvalidPush {
 
 [[vk::push_constant]] ConstantBuffer<VsmInvalidPush> pc;
 
-uint mixCaster(uint x) {
-    x ^= x >> 16u;
-    x *= 0x7feb352du;
-    x ^= x >> 15u;
-    x *= 0x846ca68bu;
-    return x ^ (x >> 16u);
-}
-
 uint meshRevision(GpuCamera cam, uint meshIndex) {
     GpuMeshTableEntry mesh = ((GpuMeshTableEntry*)cam.mesh_table_bda)[meshIndex];
-    if (mesh.cluster_asset_bda == 0) return mixCaster(meshIndex);
+    if (mesh.cluster_asset_bda == 0) return mixBits(meshIndex);
     uint aid = (*(GpuClusterAsset*)mesh.cluster_asset_bda).runtime_asset_id;
     uint revision = ((uint*)(pc.vsm_frame_bda + uint64_t(sizeof(GpuVsmFrame))))[aid];
-    return mixCaster(meshIndex ^ mixCaster(revision));
+    return mixBits(meshIndex ^ mixBits(revision));
 }
 
 // Shading-only edits to opaque materials do not invalidate depths. Slot
 // recycling cannot resurrect an old cutout's contribution to a static page.
 uint casterMaterial(GpuCamera cam, uint slot) {
     GpuMaterial m = ((GpuMaterial*)cam.cull_materials_bda)[slot];
-    return m.pbr_params.z > 0 ? mixCaster(m.revision) : 0;
+    return m.pbr_params.z > 0 ? mixBits(m.revision) : 0;
 }
 
 [shader("compute")]
@@ -76,22 +68,22 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     if (!dynamic) {
         // Physical slots and assembly offsets can move when an unrelated
         // cell retires. The key follows the entity generation and geometry.
-        key = mixCaster(inst.motion_key);
+        key = mixBits(inst.motion_key);
         if (asm_cnt == 0u) {
             key ^= meshRevision(cam, instMeshIdx(inst)) ^ casterMaterial(cam,instMaterialIdx(inst));
         } else {
             for (uint p = 0u; p < asm_cnt; ++p) {
                 GpuAssemblyPart part = ((GpuAssemblyPart*)cam.assembly_transforms_bda)[asm_off + p];
-                key = mixCaster(key ^ meshRevision(cam, part.part_mesh_idx) ^ casterMaterial(cam,part.part_material_idx));
+                key = mixBits(key ^ meshRevision(cam, part.part_mesh_idx) ^ casterMaterial(cam,part.part_material_idx));
             }
         }
         uint4 a = asuint(inst.model_row0);
         uint4 b = asuint(inst.model_row1);
         uint4 c = asuint(inst.model_row2);
         [unroll] for (uint j = 0u; j < 4u; ++j) {
-            key = mixCaster(key ^ a[j]);
-            key = mixCaster(key ^ b[j]);
-            key = mixCaster(key ^ c[j]);
+            key = mixBits(key ^ a[j]);
+            key = mixBits(key ^ b[j]);
+            key = mixBits(key ^ c[j]);
         }
     }
     for (uint l = 0u; l < VSM_LEVELS; ++l) {
@@ -106,7 +98,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
                 while (bits != 0u) {
                     uint vid = word * 32u + firstbitlow(bits);
                     InterlockedAdd(mask[10u + vid * 2u], key);
-                    InterlockedXor(mask[11u + vid * 2u], mixCaster(key));
+                    InterlockedXor(mask[11u + vid * 2u], mixBits(key));
                     bits &= bits - 1u;
                 }
             }

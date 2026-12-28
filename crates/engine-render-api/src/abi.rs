@@ -3,7 +3,10 @@
 
 use crate::layout::{VSM_PAGE_WIDTHS, feedback};
 use bytemuck::{Pod, Zeroable};
-pub use engine_assets::{GpuSkinVertex, GpuVertex, pack_oct_normal_snorm16x2, pack_skin_vertex};
+pub use engine_assets::{
+    GpuSkinVertex, GpuVertex, mat4_to_rows3, pack_oct_normal_snorm16x2, pack_skin_vertex,
+    pack_unorm8x4,
+};
 pub use engine_gpu_abi::draw_flags::{
     CAMERA_FLAG_RESET_HISTORY, INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR,
     INST_FLAG_MOTION_INVALID, INST_FLAG_VSM_STATIC_SKIN, MESH_FLAG_BACKFACE_CULLABLE,
@@ -32,24 +35,6 @@ pub struct GpuPrevModel {
     pub row0: [f32; 4],
     pub row1: [f32; 4],
     pub row2: [f32; 4],
-}
-
-#[inline]
-pub fn pack_unorm8x4(c: [f32; 4]) -> u32 {
-    let r = (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    let g = (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    let b = (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    let a = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-    r | (g << 8) | (b << 16) | (a << 24)
-}
-
-#[inline]
-pub fn mat4_to_rows3(m: Mat4) -> [[f32; 4]; 3] {
-    [
-        [m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x],
-        [m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y],
-        [m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z],
-    ]
 }
 
 /// 864-byte Camera & celestial frame uniform buffer (BDA-addressed).

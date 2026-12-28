@@ -209,10 +209,9 @@ impl RhiThread {
     }
 
     /// Lock-free, coalesced swapchain resize hint (never blocks UI or Game Thread during drag-resize).
-    pub fn resize_swapchain(&self, extent: [u32; 2]) -> Result<()> {
+    pub fn resize_swapchain(&self, extent: [u32; 2]) {
         self.desired_extent
             .store(pack_extent(extent), Ordering::Release);
-        Ok(())
     }
 }
 

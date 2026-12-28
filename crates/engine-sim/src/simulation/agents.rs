@@ -372,8 +372,9 @@ impl AgentSets {
                 self.lod_buckets.set_config(cfg);
             }
             self.lod_inputs.clear();
+            let mut movers = w.column_reader::<MoverComponent>();
             for &id in npcs {
-                if let Some(m) = w.component::<MoverComponent>(id) {
+                if let Some(m) = movers(id) {
                     self.lod_inputs.push(engine_world::LodEntityInput {
                         entity: id,
                         position: m.state.position,

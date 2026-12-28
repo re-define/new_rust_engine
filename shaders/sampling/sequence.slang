@@ -1,15 +1,7 @@
 #ifndef SAMPLE_SEQUENCE_INCLUDED
 #define SAMPLE_SEQUENCE_INCLUDED
 
-// Stateless sample dimensions shared by shadows, local lights and GI.
-uint mixBits(uint v) {
-    v ^= v >> 16;
-    v *= 0x7feb352du;
-    v ^= v >> 15;
-    v *= 0x846ca68bu;
-    return v ^ (v >> 16);
-}
-
+// Stateless sample dimensions shared by shadows, local lights and GI (`mixBits` lives in `common`).
 float unitSample(uint seed) {
     return float(mixBits(seed) >> 8) * (1.0 / 16777216.0);
 }

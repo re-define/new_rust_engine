@@ -524,8 +524,8 @@ impl GpuSystemGraph {
             let ext = self.external_outputs.contains(&RdgImageId(idx as u32));
             let (of, ol) = (to_ord(f), to_ord(l));
             let mut iv = TransientInterval::new(of, ol, ext);
-            for (p, sys) in systems.iter().enumerate() {
-                if pass_queue[p] != RhiQueueKind::Graphics
+            for (p, sys) in systems[f..=l].iter().enumerate() {
+                if pass_queue[f + p] != RhiQueueKind::Graphics
                     && sys
                         .image_slice(&self.pass_images)
                         .iter()
@@ -536,9 +536,11 @@ impl GpuSystemGraph {
                 }
             }
             // Widen async_range to the enclosing Fork..Join pass ordinals for any cross-queue wave touching this image.
-            for wave in &cross_queue_fences.waves {
-                if wave.fork_pass <= l && wave.join_pass >= f && iv.touches_async_compute() {
-                    iv = iv.with_async_range(to_ord(wave.fork_pass), to_ord(wave.join_pass));
+            if iv.touches_async_compute() {
+                for wave in &cross_queue_fences.waves {
+                    if wave.fork_pass <= l && wave.join_pass >= f {
+                        iv = iv.with_async_range(to_ord(wave.fork_pass), to_ord(wave.join_pass));
+                    }
                 }
             }
             observed.image_intervals.insert(label, iv);
@@ -552,8 +554,8 @@ impl GpuSystemGraph {
                 .contains(&RdgBufferId(idx as u32));
             let (of, ol) = (to_ord(f), to_ord(l));
             let mut iv = TransientInterval::new(of, ol, ext);
-            for (p, sys) in systems.iter().enumerate() {
-                if pass_queue[p] != RhiQueueKind::Graphics
+            for (p, sys) in systems[f..=l].iter().enumerate() {
+                if pass_queue[f + p] != RhiQueueKind::Graphics
                     && sys
                         .buffer_slice(&self.pass_buffers)
                         .iter()
@@ -563,9 +565,11 @@ impl GpuSystemGraph {
                     break;
                 }
             }
-            for wave in &cross_queue_fences.waves {
-                if wave.fork_pass <= l && wave.join_pass >= f && iv.touches_async_compute() {
-                    iv = iv.with_async_range(to_ord(wave.fork_pass), to_ord(wave.join_pass));
+            if iv.touches_async_compute() {
+                for wave in &cross_queue_fences.waves {
+                    if wave.fork_pass <= l && wave.join_pass >= f {
+                        iv = iv.with_async_range(to_ord(wave.fork_pass), to_ord(wave.join_pass));
+                    }
                 }
             }
             observed.buffer_intervals.insert(label, iv);

@@ -357,12 +357,13 @@ impl PersistentRayPool {
     /// Filter out any cleared slots that were subsequently overwritten by a live patch in the same
     /// frame so `patches` and `clear_slots` are strictly disjoint and duplicate-free.
     fn finalize_slot_ops(&mut self) {
+        let pidx = &self.slot_patch_idx;
         let epoch = self.patch_epoch;
         let stamp = &self.slot_stamp;
-        let pidx = &self.slot_patch_idx;
         self.clear_slots.retain(|&s| {
             let idx = s as usize;
-            idx < stamp.len() && stamp[idx] == epoch && pidx[idx] == ABSENT
+            debug_assert!(idx < stamp.len() && stamp[idx] == epoch);
+            pidx[idx] == ABSENT
         });
     }
 
@@ -604,42 +605,34 @@ impl PersistentRayPool {
                 let mat = cache.lookup_material(prep_epoch, page.material, materials);
                 let coverage = mat.cutout && page.cast_shadow;
                 let non_fixed = mat.cutout || mat.interpreted;
-                let changed = force
-                    || !Arc::ptr_eq(&res.page, page)
-                    || res.blas.address != blas.address
-                    || res.blas.data != blas.data
-                    || res.material.slot != mat.slot
-                    || res.material.cutout != mat.cutout
-                    || res.material.interpreted != mat.interpreted;
-                if changed {
-                    if !Arc::ptr_eq(&res.page, page) && res.page.rows.len() != page.rows.len() {
-                        let drained: Vec<_> = res.ranges.drain(..).collect();
-                        for r in drained {
-                            for s in r.clone() {
-                                self.push_clear(s as u32);
-                            }
-                            self.free_ranges.push(r);
-                            self.free_dirty = true;
+                // Reaching here guarantees `force || !Arc::ptr_eq(&res.page, page)`.
+                if !Arc::ptr_eq(&res.page, page) && res.page.rows.len() != page.rows.len() {
+                    let drained: Vec<_> = res.ranges.drain(..).collect();
+                    for r in drained {
+                        for s in r.clone() {
+                            self.push_clear(s as u32);
                         }
+                        self.free_ranges.push(r);
+                        self.free_dirty = true;
                     }
-                    let res = &mut self.residents[idx];
-                    self.static_coverage_pages = self
-                        .static_coverage_pages
-                        .saturating_sub(u32::from(res.coverage))
-                        + u32::from(coverage);
-                    self.static_non_fixed_pages = self
-                        .static_non_fixed_pages
-                        .saturating_sub(u32::from(res.non_fixed_opaque))
-                        + u32::from(non_fixed);
-                    res.page = Arc::clone(page);
-                    res.blas = blas;
-                    res.material = mat;
-                    res.coverage = coverage;
-                    res.non_fixed_opaque = non_fixed;
-                    res.dirty = true;
-                    topology_changed = true;
-                    self.emit_indices.push(idx);
                 }
+                let res = &mut self.residents[idx];
+                self.static_coverage_pages = self
+                    .static_coverage_pages
+                    .saturating_sub(u32::from(res.coverage))
+                    + u32::from(coverage);
+                self.static_non_fixed_pages = self
+                    .static_non_fixed_pages
+                    .saturating_sub(u32::from(res.non_fixed_opaque))
+                    + u32::from(non_fixed);
+                res.page = Arc::clone(page);
+                res.blas = blas;
+                res.material = mat;
+                res.coverage = coverage;
+                res.non_fixed_opaque = non_fixed;
+                res.dirty = true;
+                topology_changed = true;
+                self.emit_indices.push(idx);
                 idx
             } else {
                 let Some(blas) = cache.lookup_blas(prep_epoch, page.mesh, bottom) else {

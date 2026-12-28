@@ -459,11 +459,12 @@ impl SimRuntime {
                 };
                 let palette = &mut skin_matrices[first as usize..(first + len) as usize];
                 if let Some(rig) = anim.rigs.entries.get(&input.skeleton) {
-                    let contacts = self
+                    let (contacts, publish_history) = self
                         .world
                         .component::<UafInstance>(entity)
-                        .map(|u| u.contacts)
-                        .unwrap_or_default();
+                        .map_or((Default::default(), false), |u| {
+                            (u.contacts, u.simulation().is_none())
+                        });
                     state.blend_physics(
                         &self.world,
                         &rig.skeleton,
@@ -477,10 +478,7 @@ impl SimRuntime {
                         },
                     );
                     if rig.bank.graph.evaluation().history == engine_uaf::PoseStage::Published
-                        && self
-                            .world
-                            .component::<UafInstance>(entity)
-                            .is_some_and(|inst| inst.simulation().is_none())
+                        && publish_history
                         && let Some(inst) = self.world.component_mut::<UafInstance>(entity)
                     {
                         inst.history.publish(&rig.binding, palette);

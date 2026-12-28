@@ -14,8 +14,6 @@ use std::hash::Hash;
 pub const QUEUE_MASK_GRAPHICS: u8 = 1 << 0;
 pub const QUEUE_MASK_ASYNC_COMPUTE: u8 = 1 << 1;
 
-pub use engine_rhi::align_up_u64;
-
 /// Inclusive pass/system-order lifetime interval of a transient resource, extended with
 /// dual-pipe `(graphics, async_compute)` queue intervals so cross-queue overlap never aliases unsafely.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,7 +428,7 @@ pub fn pack_transient_intervals(specs: &[IntervalPackSpec]) -> PackResult {
 
             let mut candidate = 0u64;
             for (c_start, c_end) in conflicts {
-                let start = align_up_u64(candidate, align);
+                let start = candidate.next_multiple_of(align.max(1));
                 let end = start + size;
                 if end <= c_start {
                     break;
@@ -439,7 +437,7 @@ pub fn pack_transient_intervals(specs: &[IntervalPackSpec]) -> PackResult {
                     candidate = candidate.max(c_end);
                 }
             }
-            let start = align_up_u64(candidate, align);
+            let start = candidate.next_multiple_of(align.max(1));
             let end = start + size;
             placed.push((start, end, spec.interval));
             heap_end = heap_end.max(end);

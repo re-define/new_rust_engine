@@ -86,7 +86,7 @@ fn generated_vertices_keep_their_skin_and_attributes_in_every_page() {
 /// Helper: simulate CPU `FFixupChunk` install/uninstall and formally verify that EVERY single
 /// DAG path from root cut -> LOD 0 leaves hits EXACTLY ONE active leaf cluster (100% watertight!).
 #[test]
-fn paged_ndag_v12_fixup_chunk_and_watertight_residency_invariants() {
+fn paged_ndag_v13_fixup_chunk_and_watertight_residency_invariants() {
     // High-density skinned voxel-fallback sphere guaranteed to span multiple 128 KiB streaming pages
     let mut sphere = primitives::uv_sphere(64, 48);
     sphere.flags |=
@@ -132,10 +132,10 @@ fn paged_ndag_v12_fixup_chunk_and_watertight_residency_invariants() {
         }
     }
 
-    // 2. Write `.ndag` v12 to disk and verify metadata-only open + targeted seek read.
-    let tmp_path = std::env::temp_dir().join("new_rust_engine_ndag_v12_test.ndag");
+    // 2. Write `.ndag` v13 to disk and verify metadata-only open + targeted seek read.
+    let tmp_path = std::env::temp_dir().join("new_rust_engine_ndag_v13_test.ndag");
     let _ = std::fs::remove_file(&tmp_path);
-    let file_bytes = paged.write_to_file(&tmp_path).expect("write NDAG v12");
+    let file_bytes = paged.write_to_file(&tmp_path).expect("write NDAG v13");
     assert!(file_bytes > ROOT_PAGE_BYTES);
 
     let meta = PagedDagMetadata::load_from_file(&tmp_path).expect("load metadata+roots");

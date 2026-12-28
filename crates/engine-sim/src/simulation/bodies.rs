@@ -190,10 +190,11 @@ impl BodyBindings {
                 tracked_set.remove(&id);
                 return false;
             }
-            let Some(tags) = world.get_row(id).map(|row| row.tags) else {
+            let Some(row) = world.get_row(id) else {
                 tracked_set.remove(&id);
                 return false;
             };
+            let tags = row.tags;
             let was_active = loc_physics || tags.contains(EntityTags::PHYSICS_ACTIVE);
             if !world.is_entity_activated(id) {
                 if was_active {
@@ -216,7 +217,7 @@ impl BodyBindings {
             let is_static = tags.contains(EntityTags::STATIC_COLLIDER)
                 || !tags.intersects(EntityTags::DYNAMIC_BODY | EntityTags::KINEMATIC);
             let want_active = if is_static {
-                let row_radius = world.get_row(id).map_or(0.0, |r| r.bounds[3].max(0.0));
+                let row_radius = row.bounds[3].max(0.0);
                 let extent_xz = world
                     .component::<BodyRecipe>(id)
                     .map_or(row_radius, |r| r.xz_radius.max(row_radius));

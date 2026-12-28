@@ -21,10 +21,7 @@ pub fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Convert a byte count to mebibytes (MiB).
-pub fn mib(bytes: u64) -> f64 {
-    bytes as f64 / (1024.0 * 1024.0)
-}
+pub use engine_runtime::telemetry::mib;
 
 /// Return the 0-based index of the P95 sample in a sorted slice of length `len`.
 pub fn p95_index(len: usize) -> usize {

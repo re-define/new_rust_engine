@@ -19,7 +19,7 @@
 
 - **`Cargo.toml` 依赖**：**无任何外部或工作区依赖**。
 - **下游消费方**：
-  - `engine-assets`：`src/dag_bvh/limits.rs` 直接重导出 `engine_gpu_abi::dag_limits::*`；
+  - `engine-assets`：`src/dag_bvh.rs` 直接重导出 `engine_gpu_abi::dag_limits::*`；
   - `engine-shader-build`：构建期调用 `engine_gpu_abi::emit_slang()` 生成 `OUT_DIR/engine_layout.slang` 并引用其数组维度常量校验 25 个 `SHARED_STRUCTS`；
   - `engine-render-core`：`lib.rs` 通过 `pub use engine_gpu_abi as layout;` 透明公开，且 `build.rs` 通过 `[build-dependencies]` 直接使用 `NOISE_TILE_SIDE` 等常量烘焙 STBN 蓝噪声图集。
 

@@ -109,10 +109,8 @@ impl ImageMemory {
     }
 }
 
-pub use engine_rhi::align_up_u64;
-
 fn binding_range(reqs: vk::MemoryRequirements, earliest: u64) -> Range<u64> {
-    let start = align_up_u64(earliest, reqs.alignment);
+    let start = earliest.next_multiple_of(reqs.alignment.max(1));
     start..start + reqs.size
 }
 
@@ -516,18 +514,5 @@ impl<'a> TransientImage<'a> {
             self.requirements.size,
         )?;
         Ok(self.image)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn align_up_rounds_to_next_multiple() {
-        assert_eq!(align_up_u64(0, 64), 0);
-        assert_eq!(align_up_u64(1, 64), 64);
-        assert_eq!(align_up_u64(64, 64), 64);
-        assert_eq!(align_up_u64(65, 64), 128);
     }
 }

@@ -1,4 +1,4 @@
-//! UE 5.7+ Paged Virtual Geometry (`NDAG` v12): Self-Contained 64 KiB Root / 128 KiB Streaming
+//! UE 5.7+ Paged Virtual Geometry (`NDAG` v13): Self-Contained 64 KiB Root / 128 KiB Streaming
 //! Pages, `FFixupChunk` Residency Patching & Acyclic Topological Page Dependencies (`dag_paging.rs`).
 //!
 //! Directly modeled on UE 5.10 `NaniteEncodePageAssignment.cpp`, `NaniteEncodeFixup.cpp`,
@@ -21,7 +21,7 @@
 //!    - Evicting page `p` resets `resident_page_cluster = PHYS_PAGE_INVALID` and restores
 //!      `MESHLET_FLAG_STREAMING_LEAF` on parent clusters — zero holes, zero double-draws!
 //! 4. **Metadata-Only Disk Open**:
-//!    `.ndag` v12 places `[NdagHeader | BVH | Groups | PageStates | Deps | RootPages]` at the
+//!    `.ndag` v13 places `[NdagHeader | BVH | Groups | PageStates | Deps | RootPages]` at the
 //!    head of the file and appends Streaming Pages at exact `bulk_offset`s so startup reads ONLY
 //!    metadata + Root Pages, while the IO executor streams individual 128 KiB pages on demand.
 
@@ -96,7 +96,7 @@ pub const fn pack_meshlet_flags(base_flags: u32, child_resource_page_idx: u32) -
     (base_flags & 0xFFFF) | ((child_resource_page_idx & 0xFFFF) << 16)
 }
 
-/// 64-byte per-asset Paged Cluster DAG BDA descriptor (`NDAG` v12), matching `GpuClusterAsset`
+/// 64-byte per-asset Paged Cluster DAG BDA descriptor (`NDAG` v13), matching `GpuClusterAsset`
 /// in `shaders/common.slang`. All cluster payloads live in the shared 64 KiB Root / 128 KiB
 /// Streaming Physical Geometry Page Pools (`GpuOnly`) — zero per-asset cluster/vertex/index VRAM!
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -141,7 +141,7 @@ pub struct GpuGeomPageHeader {
 }
 const _: () = assert!(std::mem::size_of::<GpuGeomPageHeader>() == 64);
 
-/// Slim 32-byte Paged GPU Cluster Group (`NDAG` v12) matching `GpuClusterGroup` in `shaders/common.slang`.
+/// Slim 32-byte Paged GPU Cluster Group (`NDAG` v13) matching `GpuClusterGroup` in `shaders/common.slang`.
 /// `resident_page_cluster` is patched atomically by `FFixupChunk` on page install / eviction!
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -160,7 +160,7 @@ const _: () = assert!(std::mem::size_of::<GpuPagedClusterGroup>() == 32);
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct PageStreamingState {
-    /// Absolute byte offset in the `.ndag` v12 file for `[FixupChunk || stored payload]`.
+    /// Absolute byte offset in the `.ndag` v13 file for `[FixupChunk || stored payload]`.
     pub bulk_offset: u64,
     /// Disk and IO budget. A shorter payload encodes one independent LZ4 block.
     pub bulk_size: u32,
@@ -294,7 +294,7 @@ impl FixupChunk {
     }
 }
 
-/// 80-byte binary file header for `.ndag` v12 paged virtual geometry archives.
+/// 80-byte binary file header for `.ndag` v13 paged virtual geometry archives.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct NdagHeader {
@@ -320,7 +320,7 @@ pub struct NdagHeader {
 }
 const _: () = assert!(std::mem::size_of::<NdagHeader>() == 80);
 
-/// Complete in-memory baked `NDAG` v12 archive (used during offline baking or cache-less tests).
+/// Complete in-memory baked `NDAG` v13 archive (used during offline baking or cache-less tests).
 #[derive(Clone, Debug)]
 pub struct PagedClusterDag {
     pub bvh_nodes: Vec<GpuBvhNode>,
@@ -365,7 +365,7 @@ pub struct PagedDagMetadata {
     pub has_voxel_bricks: bool,
     pub cuts: crate::dag_bvh::CutStats,
     pub has_skin_stream: bool,
-    /// Backing `.ndag` v12 path on disk consumed by the IO executor for streaming pages.
+    /// Backing `.ndag` v13 path on disk consumed by the IO executor for streaming pages.
     pub file_path: Option<PathBuf>,
     /// Fallback in-memory streaming blobs `[fixup || payload]` ONLY when `file_path` is `None` (tests).
     pub in_memory_streaming_blobs: Option<Vec<Vec<u8>>>,

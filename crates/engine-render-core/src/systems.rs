@@ -586,6 +586,7 @@ impl RenderSystemGraph {
                                 scene_origin,
                                 surface_edits: surfaces.pool_edits,
                                 wind: config.options.ray_wind,
+                                ray_backend: config.options.ray_backend,
                                 skins_buf,
                                 update_pipes: pipes.update,
                                 clas_pipes: pipes.clas,

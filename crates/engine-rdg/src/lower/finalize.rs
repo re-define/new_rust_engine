@@ -223,12 +223,7 @@ pub(super) fn splice_and_merge_passes(
         let can_try_merge = enable_merge
             && queue == RhiQueueKind::Graphics
             && lowered.clobbers.is_empty()
-            && prologue_waits.is_empty()
-            && matches!(lowered.cmd, CompiledPassSubmit::GraphicsSecondary { .. })
-            && matches!(
-                batch_passes.last(),
-                Some(CompiledPassSubmit::GraphicsSecondary { .. })
-            );
+            && prologue_waits.is_empty();
 
         let mut merged = false;
         if can_try_merge

@@ -6,7 +6,6 @@ static const uint DEBUG_VIEW_LIT      = 0u;
 static const uint DEBUG_VIEW_CLUSTERS = 1u;
 static const uint DEBUG_VIEW_CLOD     = 2u;
 static const uint DEBUG_VIEW_VOXELS   = 3u;
-static const uint DEBUG_VIEW_VISBUF   = 4u;
 static const uint DEBUG_VIEW_NORMALS  = 5u;
 static const uint DEBUG_VIEW_ROUGH    = 6u;
 static const uint DEBUG_VIEW_MOTION   = 7u;
@@ -24,15 +23,6 @@ struct DebugViewPush {
 
 [[vk::push_constant]] ConstantBuffer<DebugViewPush> pc;
 
-uint hash32(uint x) {
-    x ^= x >> 16u;
-    x *= 0x7feb352du;
-    x ^= x >> 15u;
-    x *= 0x846ca68bu;
-    x ^= x >> 16u;
-    return x;
-}
-
 float3 hsvToRgb(float h, float s, float v) {
     float3 k = float3(1.0, 2.0 / 3.0, 1.0 / 3.0);
     float3 p = abs(frac(float3(h, h, h) + k) * 6.0 - 3.0);
@@ -40,7 +30,7 @@ float3 hsvToRgb(float h, float s, float v) {
 }
 
 float3 hashColor(uint seed, float sat, float val) {
-    uint h = hash32(seed);
+    uint h = mixBits(seed);
     float hue = float(h & 0xFFFFu) / 65535.0;
     float sv = 0.85 + 0.15 * (float((h >> 16u) & 0xFFu) / 255.0);
     float vv = 0.82 + 0.18 * (float((h >> 24u) & 0xFFu) / 255.0);
@@ -157,10 +147,10 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         if (pc.mode == DEBUG_VIEW_CLUSTERS) {
             color = hashColor(clusterSeed, 0.82, 0.96);
         } else if (pc.mode == DEBUG_VIEW_CLOD) {
-            float jitter = 0.92 + 0.14 * (float(hash32(clusterSeed) & 255u) / 255.0);
+            float jitter = 0.92 + 0.14 * (float(mixBits(clusterSeed) & 255u) / 255.0);
             color = saturate(clodErrorColor(m) * jitter);
         } else if (pc.mode == DEBUG_VIEW_VOXELS) {
-            float jitter = 0.90 + 0.16 * (float(hash32(clusterSeed) & 255u) / 255.0);
+            float jitter = 0.90 + 0.16 * (float(mixBits(clusterSeed) & 255u) / 255.0);
             color = isSoft
                 ? saturate(float3(0.12, 0.88, 0.42) * jitter) // SW Micro-Triangle Cluster
                 : saturate(float3(0.16, 0.52, 0.94) * jitter); // HW Mesh-Shader Triangle Cluster
@@ -203,7 +193,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             float3 base = (isSoft != 0u) ? float3(0.68, 0.18, 0.98) : float3(0.96, 0.16, 0.84);
             color = saturate(base * checker);
         } else if (pc.mode == DEBUG_VIEW_VOXELS) {
-            float brickMod = 0.88 + 0.20 * (float(hash32(brickSeed) & 255u) / 255.0);
+            float brickMod = 0.88 + 0.20 * (float(mixBits(brickSeed) & 255u) / 255.0);
             float3 base = (isSoft != 0u)
                 ? float3(1.00, 0.56, 0.08) // SW 4x4x4 Voxel Brick (<= 6.5 px)
                 : float3(1.00, 0.16, 0.72); // HW 4x4x4 Voxel Brick (> 6.5 px)
@@ -217,10 +207,10 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         uint instIdx, primId;
         decodeTradTri(vf, vis_id, instIdx, primId);
         if (pc.mode == DEBUG_VIEW_CLUSTERS) {
-            float v = 0.28 + 0.14 * (float(hash32(instIdx) & 255u) / 255.0);
+            float v = 0.28 + 0.14 * (float(mixBits(instIdx) & 255u) / 255.0);
             color = float3(v, v * 1.04, v * 1.12);
         } else if (pc.mode == DEBUG_VIEW_CLOD || pc.mode == DEBUG_VIEW_VOXELS) {
-            float v = 0.26 + 0.08 * (float(hash32(instIdx) & 255u) / 255.0);
+            float v = 0.26 + 0.08 * (float(mixBits(instIdx) & 255u) / 255.0);
             color = float3(v, v * 1.04, v * 1.10);
         } else {
             color = hashColor((instIdx * 19349663u) ^ (primId * 73856093u), 0.75, 0.85);

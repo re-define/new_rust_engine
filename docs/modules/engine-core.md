@@ -25,7 +25,7 @@
 
 | 源码文件 | 核心公开类型与函数 | 职责说明 |
 | :--- | :--- | :--- |
-| [`src/lib.rs`](../../crates/engine-core/src/lib.rs) | `splitmix64`、`ActivationBand` | 顶层导出、SplitMix64 混洗函数与多观察点水平迟滞激活带 |
+| [`src/lib.rs`](../../crates/engine-core/src/lib.rs) | `splitmix64`、`smoothstep`、`smoothstep_range`、`ActivationBand` | 顶层导出、SplitMix64 混洗、共享 Hermite 平滑插值与多观察点水平迟滞激活带 |
 | [`src/arena.rs`](../../crates/engine-core/src/arena.rs) | `CHUNK_BLOCK_BYTES (65536)`、`CHUNK_BLOCK_HEADER_BYTES (64)`、`CHUNK_BLOCK_PAYLOAD_BYTES (65472)`、`CHUNK_BLOCK_ALIGN (64)`、`BlockId`、`BlockHeader`、`WorldMemoryArena` | 64B 缓存行对齐块头、位图防双重释放与安全载荷视图的连续预分配 64 KiB 块池 |
 | [`src/handles.rs`](../../crates/engine-core/src/handles.rs) | `EntityId`、`AssetId`、`AssetHandle<T>`、`Transform`、`fnv1a_64`、`fnv1a_64_extend` | 代次句柄、64 位 FNV-1a 确定性哈希、协变强类型资产句柄与 40B 零填充 Pod `Transform` |
 | [`src/tags.rs`](../../crates/engine-core/src/tags.rs) | `EntityTags`、`TagRegistry`、`tag_registry()` | 128 位实体位掩码与进程级线程安全自定义位分配器 |

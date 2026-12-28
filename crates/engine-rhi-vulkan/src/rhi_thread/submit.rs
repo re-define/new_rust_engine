@@ -599,8 +599,20 @@ pub(super) fn rhi_thread_loop(
                                             .map(|(_, size)| [size.width, size.height]);
                                         need_recreate |= suboptimal;
                                     }
-                                    // Defer recreation until outside the queue lock.
-                                    Err(_) => need_recreate = true,
+                                    Err(err) => {
+                                        if matches!(
+                                            err.downcast_ref::<vk::Result>().copied(),
+                                            Some(
+                                                vk::Result::ERROR_OUT_OF_DATE_KHR
+                                                    | vk::Result::ERROR_SURFACE_LOST_KHR
+                                            )
+                                        ) {
+                                            // Defer recreation until outside the queue lock.
+                                            need_recreate = true;
+                                        } else {
+                                            return Err(err);
+                                        }
+                                    }
                                 }
                             }
                         }

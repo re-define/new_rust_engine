@@ -45,6 +45,7 @@ fn rejects_invalid_arguments_before_loading_a_scene() {
         "--transmission full",
         "--pcg invalid",
         "--direct invalid",
+        "--ray-backend invalid",
         "--list-scenes --bake-dags",
         "--gpu-overlap",
         "--gpu-profile out.csv",

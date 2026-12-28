@@ -113,10 +113,6 @@ uint packHalf2(float2 v) {
     return (f32tof16(c.x) & 0xFFFFu) | (f32tof16(c.y) << 16u);
 }
 
-float2 unpackHalf2(uint p) {
-    return float2(f16tof32(p & 0xFFFFu), f16tof32(p >> 16u));
-}
-
 float4 sampleEmitterColorCurve4(float4 stops[4], float3 tint, float u) {
     float t = saturate(u) * 3.0;
     uint idx = min(uint(floor(t)), 2u);
@@ -136,17 +132,8 @@ float sampleSizeCurve4(float4 s, float u) {
     return lerp(a, b, f);
 }
 
-uint vfxHash(uint x) {
-    x ^= x >> 16u;
-    x *= 0x7feb352du;
-    x ^= x >> 15u;
-    x *= 0x846ca68bu;
-    x ^= x >> 16u;
-    return x;
-}
-
 float vfxRand01(inout uint s) {
-    s = vfxHash(s + 0x9e3779b9u);
+    s = mixBits(s + 0x9e3779b9u);
     return float(s & 0x00FFFFFFu) * (1.0 / 16777216.0);
 }
 

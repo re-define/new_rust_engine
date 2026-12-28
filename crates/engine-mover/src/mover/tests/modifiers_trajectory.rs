@@ -232,24 +232,28 @@ use crate::{MoveContext, TransitionEvalResult};
             );
         }
         assert_eq!(mover.trajectory_history.len(), 45);
+        assert!((last_pred.desired_speed - 4.0).abs() < 1e-4);
         assert!(last_pred.past_points[0].local_offset.z < last_pred.past_points[1].local_offset.z);
         assert!(last_pred.past_points[1].local_offset.z < last_pred.past_points[2].local_offset.z);
         assert!(last_pred.past_points[2].local_offset.z < -0.5);
         assert!(!last_pred.analysis.is_stopping);
         assert!(!last_pred.analysis.is_pivoting);
 
-        // Checkpoint & rollback verifies TrajectoryHistory restores cleanly.
+        // Checkpoint & rollback verifies TrajectoryHistory restores cleanly, and sprint raises desired speed to 6.0.
         let cp = mover.checkpoint();
+        let mut sprint_pred = TrajectoryPrediction::default();
         for _ in 0..5 {
-            mover.simulate_frame(
+            sprint_pred = mover.simulate_frame(
                 &MoverInputCmd {
                     move_intent: Vec3::Z,
+                    sprint_down: true,
                     ..Default::default()
                 },
                 None,
                 clock.advance(FrameInput::BENCHMARK).steps,
             );
         }
+        assert!((sprint_pred.desired_speed - 6.0).abs() < 1e-4);
         assert_eq!(mover.trajectory_history.len(), 50);
         mover.restore(&cp);
         assert_eq!(mover.trajectory_history.len(), 45);

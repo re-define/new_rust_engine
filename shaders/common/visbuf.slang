@@ -107,6 +107,14 @@ float2 unpackUnorm16x2(uint w) {
     return float2(uint2(w, w >> 16) & 65535u) * (1.0 / 65535.0);
 }
 
+uint mixBits(uint v) {
+    v ^= v >> 16u;
+    v *= 0x7feb352du;
+    v ^= v >> 15u;
+    v *= 0x846ca68bu;
+    return v ^ (v >> 16u);
+}
+
 uint packHalf2(float2 v) {
     return spirv_asm { result:$$uint = OpExtInst glsl450 PackHalf2x16 $v; };
 }

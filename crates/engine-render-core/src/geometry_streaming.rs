@@ -145,6 +145,14 @@ impl GeometryStreamingSystem {
     pub const PENDING_PAGE_MAX_AGE_FRAMES: u64 = 6;
 
     pub fn new(device: Arc<VulkanDevice>, pool: &IoPool) -> Result<Self> {
+        Self::with_ray_backend(device, pool, crate::RayAccelBackend::Auto)
+    }
+
+    pub fn with_ray_backend(
+        device: Arc<VulkanDevice>,
+        pool: &IoPool,
+        ray_backend: crate::RayAccelBackend,
+    ) -> Result<Self> {
         let lane = pool.lane("GeometryPage", Self::MAX_PENDING_PAGES as usize, 32 << 20);
         let streamer = PageStreamer::new(
             lane,
@@ -160,7 +168,7 @@ impl GeometryStreamingSystem {
 
         let clas_tracking_enabled =
             engine_rhi::RayTracingBackend::supports_cluster_acceleration(device.as_ref())
-                && !crate::ray_scene::force_khr_ray();
+                && ray_backend != crate::RayAccelBackend::StandardKhr;
         Ok(Self {
             device,
             streamer,

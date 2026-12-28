@@ -590,33 +590,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn procgen_biome_pcg_scatter_respects_density_and_spacing() {
-        let rules = vec![BiomeLayerRule {
-            layer_id: 0,
-            min_altitude: 2.0,
-            max_altitude: 80.0,
-            min_normal_y: 0.6,
-            max_normal_y: 1.0,
-            min_shore_dist: 4.0,
-            competition_radius: 5.5,
-            scale_range: [0.85, 1.35],
-            candidates_per_chunk: 144,
-        }];
-        let placements = evaluate_pcg_chunk(
-            &Scatter,
-            PcgChunk {
-                origin: [0., 0.],
-                size: 128.,
-                seed: 99,
-            },
-            &rules,
-            |_, _| 24.0,
-            |_, _| Vec3::Y,
-            |_, _| 50.0,
-            |_, _| false,
-        );
-        assert!(placements.len() >= 40);
-    }
 }

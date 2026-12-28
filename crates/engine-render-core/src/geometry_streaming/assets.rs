@@ -4,7 +4,7 @@ use super::clas_pool::PageClasEvent;
 use super::fixups::PageFlags;
 use super::hints::ViewHints;
 use super::{GeometryStreamingSystem, shared_root};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use engine_assets::{
     FixupChunk, GpuClusterAsset, PageStreamingState, PagedDagMetadata, decode_streaming_page_blob,
 };
@@ -169,7 +169,7 @@ impl ReadyStreamingPage {
 fn collect_voxel_ray_fallback_pages(
     meta: &PagedDagMetadata,
     runtime_asset_id: u32,
-) -> (Vec<bool>, f32, Vec<ReadyStreamingPage>) {
+) -> Result<(Vec<bool>, f32, Vec<ReadyStreamingPage>)> {
     let nr = meta.num_root_pages as usize;
     let ns = meta.num_streaming_pages as usize;
     let mut pinned_ray_pages = vec![false; ns];
@@ -182,23 +182,39 @@ fn collect_voxel_ray_fallback_pages(
     }
     let mut decoded_streams: std::collections::BTreeMap<u32, (FixupChunk, Vec<u8>)> =
         std::collections::BTreeMap::new();
-    let mut disk_file = meta
-        .file_path
-        .as_ref()
-        .and_then(|p| std::fs::File::open(p).ok());
-    let mut load_stream_page = |page_idx: u32| -> Option<(FixupChunk, Vec<u8>)> {
-        let s_idx = page_idx.checked_sub(meta.num_root_pages)? as usize;
-        let st = *meta.page_states.get(page_idx as usize)?;
+    let mut disk_file = if meta.in_memory_streaming_blobs.is_none() {
+        meta.file_path
+            .as_ref()
+            .map(|p| {
+                std::fs::File::open(p)
+                    .with_context(|| format!("open .ndag archive '{}' for voxel ray fallback", p.display()))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let mut load_stream_page = |page_idx: u32| -> Result<Option<(FixupChunk, Vec<u8>)>> {
+        let Some(s_idx) = page_idx.checked_sub(meta.num_root_pages).map(|i| i as usize) else {
+            return Ok(None);
+        };
+        let Some(&st) = meta.page_states.get(page_idx as usize) else {
+            return Ok(None);
+        };
         if let Some(blobs) = meta.in_memory_streaming_blobs.as_ref() {
-            let raw = blobs.get(s_idx)?;
-            return decode_streaming_page_blob(raw, st.fixup_size, st.page_size);
+            return Ok(blobs
+                .get(s_idx)
+                .and_then(|raw| decode_streaming_page_blob(raw, st.fixup_size, st.page_size)));
         }
-        let file = disk_file.as_mut()?;
+        let Some(file) = disk_file.as_mut() else {
+            return Ok(None);
+        };
         use std::io::{Read, Seek, SeekFrom};
-        file.seek(SeekFrom::Start(st.bulk_offset)).ok()?;
+        file.seek(SeekFrom::Start(st.bulk_offset))
+            .with_context(|| format!("seek .ndag streaming page {page_idx}"))?;
         let mut raw = vec![0u8; st.bulk_size as usize];
-        file.read_exact(&mut raw).ok()?;
-        decode_streaming_page_blob(&raw, st.fixup_size, st.page_size)
+        file.read_exact(&mut raw)
+            .with_context(|| format!("read .ndag streaming page {page_idx}"))?;
+        Ok(decode_streaming_page_blob(&raw, st.fixup_size, st.page_size))
     };
 
     while let Some((_p_idx, payload)) = bfs.pop_front() {
@@ -246,7 +262,7 @@ fn collect_voxel_ray_fallback_pages(
                         }
                     }
                 }
-                if let Some((fixup, child_payload)) = load_stream_page(req) {
+                if let Some((fixup, child_payload)) = load_stream_page(req)? {
                     bfs.push_back((req, child_payload.clone()));
                     decoded_streams.insert(req, (fixup, child_payload));
                 }
@@ -266,7 +282,7 @@ fn collect_voxel_ray_fallback_pages(
     if !min_voxel_error.is_finite() {
         min_voxel_error = 0.0;
     }
-    (pinned_ray_pages, min_voxel_error, preloaded_ray_pages)
+    Ok((pinned_ray_pages, min_voxel_error, preloaded_ray_pages))
 }
 
 impl GeometryStreamingSystem {
@@ -417,16 +433,12 @@ impl GeometryStreamingSystem {
         let has_voxel_bricks = meta.has_voxel_bricks || meta.voxel_cluster_count > 0;
         let (pinned_ray_pages, min_voxel_error, preloaded_ray_pages) = if has_voxel_bricks {
             self.voxel_asset_count += 1;
-            collect_voxel_ray_fallback_pages(&meta, runtime_asset_id)
+            collect_voxel_ray_fallback_pages(&meta, runtime_asset_id)?
         } else {
             (vec![false; ns], f32::INFINITY, Vec::new())
         };
 
-        let force_khr = crate::ray_scene::force_khr_ray();
-        let khr_root_triangles = if (force_khr
-            || !engine_rhi::RayTracingBackend::supports_cluster_acceleration(self.device.as_ref()))
-            && !meta.has_voxel_bricks
-        {
+        let khr_root_triangles = if !self.clas_tracking_enabled && !meta.has_voxel_bricks {
             let mut unpacked = engine_assets::UnpackedPageTriangles::default();
             for (_, payload) in &meta.root_pages {
                 engine_assets::append_page_triangles(payload, &mut unpacked);

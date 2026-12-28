@@ -176,10 +176,7 @@ fn deg_quat([x, y, z]: [f32; 3]) -> Quat {
         * Quat::from_rotation_z(z.to_radians())
 }
 
-fn smoothstep(t: f32) -> f32 {
-    let u = t.clamp(0.0, 1.0);
-    u * u * (3.0 - 2.0 * u)
-}
+use engine_core::smoothstep;
 
 fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [

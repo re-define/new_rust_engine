@@ -318,7 +318,6 @@ pub struct RvtFramePacket {
     pub full_invalidations: Vec<RvtVolumeId>,
     pub preloads: Vec<RvtPreloadRequest>,
     pub stamps: Vec<GpuRvtStamp>,
-    pub camera_world_xz: [f64; 2],
 }
 
 impl RvtFramePacket {

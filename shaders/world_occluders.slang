@@ -43,7 +43,7 @@ void cs_main(uint3 id:SV_DispatchThreadID) {
     // Eight signed corner writes describe the complete clipped box. A scan
     // along all three axes reconstructs its constant contribution even for a
     // building spanning thousands of cells. Arithmetic wraps modulo 2^32.
-    // Coalesce identical-cell atomic writes across the wave (eliminates Kovir `(0,0,0)` L2 stall!).
+    // Coalesce identical-cell atomic writes across the wave (eliminates `(0,0,0)` L2 stall).
     [unroll]for(uint j=0;j<8;j++) {
         int3 corner=int3(j,j>>1,j>>2)&1;
         int3 c=lo+corner*(hi-lo+1);

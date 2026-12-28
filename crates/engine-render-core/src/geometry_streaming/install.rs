@@ -137,7 +137,7 @@ impl GeometryStreamingSystem {
         timeline: u64,
         completed: u64,
         budgets: PageBudgets,
-    ) {
+    ) -> Result<()> {
         let mut incoming = std::mem::take(&mut self.ready_stream_pages);
         incoming.sort_unstable_by_key(|r| {
             let asset = self.assets[r.runtime_asset_id as usize].as_ref().unwrap();
@@ -151,8 +151,12 @@ impl GeometryStreamingSystem {
         let mut installed = 0;
         let mut pinned_installed = 0;
         let max_pinned_per_frame = budgets.geometry_installs.max(32);
+        let mut install_err = None;
         // Retain only still-requested pages awaiting a parent, a slot or budget.
         incoming.retain_mut(|ready| {
+            if install_err.is_some() {
+                return true;
+            }
             let aid = ready.runtime_asset_id as usize;
             let page = ready.resource_page_idx;
             let can_grow = self.stats.stream_pages_capacity < self.max_stream_pages
@@ -200,11 +204,13 @@ impl GeometryStreamingSystem {
             {
                 return true;
             }
-            let Some((slot, eviction)) = self
-                .acquire_slot(completed, available - cost, writes)
-                .ok()
-                .flatten()
-            else {
+            let Some((slot, eviction)) = (match self.acquire_slot(completed, available - cost, writes) {
+                Ok(v) => v,
+                Err(e) => {
+                    install_err = Some(e);
+                    return true;
+                }
+            }) else {
                 return true;
             };
             available -= cost + eviction;
@@ -270,6 +276,10 @@ impl GeometryStreamingSystem {
             false
         });
         self.ready_stream_pages = incoming;
+        if let Some(err) = install_err {
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub(crate) fn install_ready_pages(
@@ -296,7 +306,7 @@ impl GeometryStreamingSystem {
         };
         let mut available = staging.available_bytes().saturating_sub(staging_reserve);
         self.upload_roots(&mut writes, &mut available);
-        self.upload_streams(&mut writes, available, cur_tl, completed_tl, budgets);
+        self.upload_streams(&mut writes, available, cur_tl, completed_tl, budgets)?;
         let copies = writes.stage(staging, cur_tl)?;
         let stream_res = self.lru.len() as u32;
         self.stats.stream_pages_resident = stream_res;

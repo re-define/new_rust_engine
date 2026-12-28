@@ -48,7 +48,7 @@ apps/citadel-studio/
 | **时域闪烁审计** | `--flicker-audit <dir>` | 在 4 组对照抖动/运动模式下连续回读 16 帧 RGBA8 + `VisBuffer64`，定位单帧亮度尖峰并生成热力图 |
 | **离线视频录制** | `--record-video <out.mp4>` | 固定离线步长推进仿真，实时监控帧间亮度突变告警并编码 22 Mbps OpenH264 MP4 |
 
-- **通用修饰开关**：`--aa taa|dlaa|dlss`、`--dlss-quality <tier>`、`--denoise default|rr`、`--npcs <count>`、`--validate-resources`（开启代际资源/别名/BC 块全量审计，验收标准 `faults: 0`）。
+- **通用修饰开关**：`--aa taa|dlaa|dlss`、`--dlss-quality <tier>`、`--denoise default|rr`、`--ray-backend auto|khr-tlas|khr`、`--npcs <count>`、`--validate-resources`（开启代际资源/别名/BC 块全量审计，验收标准 `faults: 0`）。
 
 ---
 

@@ -220,6 +220,7 @@ impl BuildResources {
         self.0.push((b, false));
     }
 
+    #[cfg(test)]
     pub(super) fn keep(&mut self, b: GpuBuffer) -> u64 {
         let address = b.device_address;
         self.0.push((b, false));

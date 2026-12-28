@@ -410,8 +410,23 @@ unsafe fn execute_node_disjoint(
             || !slice.sparse_without.is_empty()
             || !slice.sparse_changed.is_empty()
             || !slice.sparse_added.is_empty();
+        let table_changed: Vec<TypeId> = access
+            .changed
+            .iter()
+            .copied()
+            .filter(|ty| !slice.sparse_changed.contains(ty))
+            .collect();
+        let table_added: Vec<TypeId> = access
+            .added
+            .iter()
+            .copied()
+            .filter(|ty| !slice.sparse_added.contains(ty))
+            .collect();
+        let has_table_tick_filters = !table_changed.is_empty() || !table_added.is_empty();
 
         if sparse_global_ok {
+            let mut changed_ptrs = Vec::with_capacity(table_changed.len());
+            let mut added_ptrs = Vec::with_capacity(table_added.len());
             for page in &storage.pages {
                 if slice.tables.binary_search(&page.arch_idx).is_err() {
                     continue;
@@ -422,41 +437,40 @@ unsafe fn execute_node_disjoint(
                     continue;
                 }
                 let mut filter_mask: Option<RowMask> = None;
-                let has_table_tick_filters = access
-                    .changed
-                    .iter()
-                    .any(|ty| !slice.sparse_changed.contains(ty))
-                    || access
-                        .added
-                        .iter()
-                        .any(|ty| !slice.sparse_added.contains(ty));
 
                 if has_table_tick_filters || has_sparse_filters {
-                    // O(1) page-level coarse reject for table columns before building row bitmask.
-                    let changed_page_ok = access
-                        .changed
-                        .iter()
-                        .filter(|ty| !slice.sparse_changed.contains(ty))
-                        .all(|&ty| {
-                            page.cols
-                                .iter()
-                                .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
-                                .is_some_and(|ptr| unsafe { (*ptr.0).last > since })
-                        });
-                    if !changed_page_ok {
+                    // O(1) page-level coarse reject + single column lookup for table tick filters.
+                    changed_ptrs.clear();
+                    let mut page_ok = true;
+                    for &ty in &table_changed {
+                        let Some(ptr) = page
+                            .cols
+                            .iter()
+                            .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
+                            .filter(|ptr| unsafe { (*ptr.0).last > since })
+                        else {
+                            page_ok = false;
+                            break;
+                        };
+                        changed_ptrs.push(ptr);
+                    }
+                    if !page_ok {
                         continue;
                     }
-                    let added_page_ok = access
-                        .added
-                        .iter()
-                        .filter(|ty| !slice.sparse_added.contains(ty))
-                        .all(|&ty| {
-                            page.cols
-                                .iter()
-                                .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
-                                .is_some_and(|ptr| unsafe { (*ptr.0).last_added > since })
-                        });
-                    if !added_page_ok {
+                    added_ptrs.clear();
+                    for &ty in &table_added {
+                        let Some(ptr) = page
+                            .cols
+                            .iter()
+                            .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
+                            .filter(|ptr| unsafe { (*ptr.0).last_added > since })
+                        else {
+                            page_ok = false;
+                            break;
+                        };
+                        added_ptrs.push(ptr);
+                    }
+                    if !page_ok {
                         continue;
                     }
 
@@ -467,18 +481,7 @@ unsafe fn execute_node_disjoint(
                         RowMask::all()
                     };
                     mask.truncate(page.ids.len());
-                    for &ty in &access.changed {
-                        if slice.sparse_changed.contains(&ty) {
-                            continue;
-                        }
-                        let Some(ptr) = page
-                            .cols
-                            .iter()
-                            .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
-                        else {
-                            mask = RowMask::default();
-                            break;
-                        };
+                    for &ptr in &changed_ptrs {
                         let ticks = unsafe { &(*ptr.0).ticks };
                         let mut col_mask = RowMask::default();
                         for (row, t) in ticks.iter().enumerate() {
@@ -488,18 +491,7 @@ unsafe fn execute_node_disjoint(
                         }
                         mask.intersect_with(&col_mask);
                     }
-                    for &ty in &access.added {
-                        if slice.sparse_added.contains(&ty) {
-                            continue;
-                        }
-                        let Some(ptr) = page
-                            .cols
-                            .iter()
-                            .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
-                        else {
-                            mask = RowMask::default();
-                            break;
-                        };
+                    for &ptr in &added_ptrs {
                         let ticks = unsafe { &(*ptr.0).ticks };
                         let mut col_mask = RowMask::default();
                         for (row, t) in ticks.iter().enumerate() {

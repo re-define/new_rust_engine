@@ -9,8 +9,8 @@ use crate::convert::{
 use anyhow::{Result, anyhow, ensure};
 use ash::vk;
 use engine_rhi::{
-    ColorBlendAttachment, ComputePipelineDesc, Format, GraphicsPipelineDesc, GraphicsShaderStages,
-    PipelineHandle, PipelineLayoutHandle, RasterSource, SpecializationEntry,
+    ColorBlendAttachment, ComputePipelineDesc, GraphicsPipelineDesc, GraphicsShaderStages,
+    PipelineHandle, PipelineLayoutHandle, SpecializationEntry,
 };
 use std::ffi::CString;
 use std::path::PathBuf;
@@ -179,7 +179,10 @@ impl PipelinePool {
         }
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
         std::fs::write(&tmp, data)?;
-        let _ = std::fs::rename(&tmp, path);
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -334,20 +337,6 @@ impl PipelinePool {
         Self::track(&mut self.handles, result, "graphics")
     }
 
-    /// Shorthand for depth-only visibility and shadow rasterizers (reverse Z).
-    pub fn raster(
-        &mut self,
-        source: RasterSource<'_>,
-        fragment: Option<&[u8]>,
-        depth_format: Format,
-    ) -> Result<PipelineHandle> {
-        self.graphics(&GraphicsPipelineDesc::depth_only(
-            source,
-            fragment,
-            depth_format,
-        ))
-    }
-
     fn track(
         handles: &mut Vec<vk::Pipeline>,
         result: Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>,
@@ -390,7 +379,7 @@ impl Drop for PipelinePool {
 mod tests {
     use super::*;
     use crate::BindlessHeap;
-    use engine_rhi::RayTracingBackend;
+    use engine_rhi::{Format, RayTracingBackend};
 
     #[test]
     fn pipeline_pool_persists_cache_and_validates_graphics_blend_count() -> Result<()> {

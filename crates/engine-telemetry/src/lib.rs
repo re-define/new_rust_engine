@@ -5,6 +5,12 @@ mod memory;
 pub use gpu::*;
 pub use memory::*;
 
+/// Convert a byte count to mebibytes (MiB).
+#[inline]
+pub fn mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
 use std::sync::{OnceLock, RwLock};
 
 /// Open, extensible Look-Dev & renderer debug visualization identifier (`0..7` built-in,

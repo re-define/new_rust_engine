@@ -165,8 +165,8 @@ void cs_spawn(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         slot &= (VFX_MAX_PARTICLES - 1u);
 
         uint s = isStateless
-            ? vfxHash(baseSeed ^ (i * 2246822519u))
-            : vfxHash(baseSeed ^ (i * 2246822519u) ^ (slot * 3266489917u));
+            ? mixBits(baseSeed ^ (i * 2246822519u))
+            : mixBits(baseSeed ^ (i * 2246822519u) ^ (slot * 3266489917u));
         float3 localOff = float3(0.0);
 
         if (shapeKind == 1u) {

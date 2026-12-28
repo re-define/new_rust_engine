@@ -22,7 +22,7 @@
 
 | 源码文件 | 核心公开类型 | 职责说明 |
 | :--- | :--- | :--- |
-| [`src/lib.rs`](../../crates/engine-telemetry/src/lib.rs) | `DebugViewId`、`DebugViewDesc`、`DebugViewRegistry`、`debug_view_registry()` | 开放式可视化调试视图 ID（`#[repr(transparent)] struct DebugViewId(pub u32)`，内置 `0..=7`，插件 `>= 8` 动态注册）、CLI 解析、UI 色彩图例与快捷键循环 |
+| [`src/lib.rs`](../../crates/engine-telemetry/src/lib.rs) | `DebugViewId`、`DebugViewDesc`、`DebugViewRegistry`、`debug_view_registry()`、`mib()` | 开放式可视化调试视图 ID（`#[repr(transparent)] struct DebugViewId(pub u32)`，内置 `0..=7`，插件 `>= 8` 动态注册）、CLI 解析、UI 色彩图例、快捷键循环与统一 MiB 换算辅助 |
 | [`src/gpu.rs`](../../crates/engine-telemetry/src/gpu.rs) | `GpuQueue`、`GpuPassKind`、`GpuPass`、`GpuBatch`、`GpuProfileMode`、`GpuFrame` | Graphics / AsyncCompute / Transfer 三硬件队列剖析记录与 `Isolated` / `Overlap` 计时模式契约 |
 | [`src/memory.rs`](../../crates/engine-telemetry/src/memory.rs) | `MemoryClass` (14 类)、`MemoryUsage`、`GpuMemoryStats`、`DeviceMemoryBudget`、`DeletionStats`、`MemoryPressure`、`RenderMemoryStats` | 14 类显存实时/峰值账本与防溢出整数迟滞压力评估器 |
 | [`src/bridge.rs`](../../crates/engine-telemetry/src/bridge.rs) | `InputEvent`、`UiCommand`、`commands::*`、`RdgGanttEntry`、`RdgTelemetrySummary`、`FrameTimelineHistory`、`TelemetrySections`、`TelemetrySnapshot`、`UiBridge`、`EngineBridgeEnd`、`create_ui_bridge` | `#[cfg(feature = "bridge")]`：输入流、开放命令总线、120 帧滚动时间轴与三缓冲遥测快照 |

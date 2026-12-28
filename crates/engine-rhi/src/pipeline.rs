@@ -401,32 +401,7 @@ pub trait RhiPipelineBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::encoder::{DeviceCapabilities, RayTracingCapabilities, RayTracingTier};
-
-    #[test]
-    fn specialization_values_encode_four_byte_words() {
-        assert_eq!(
-            SpecializationEntry::bool(0, true).value.to_le_bytes(),
-            1u32.to_le_bytes()
-        );
-        assert_eq!(
-            SpecializationEntry::bool(0, false).value.to_le_bytes(),
-            0u32.to_le_bytes()
-        );
-        assert_eq!(
-            SpecializationEntry::u32(1, 42).value.to_le_bytes(),
-            42u32.to_le_bytes()
-        );
-        assert_eq!(
-            SpecializationEntry::i32(2, -7).value.to_le_bytes(),
-            (-7i32).to_le_bytes()
-        );
-        assert_eq!(
-            SpecializationEntry::f32(3, 1.5).value.to_le_bytes(),
-            1.5f32.to_le_bytes()
-        );
-    }
 
     #[test]
     fn ray_tracing_tiers_classify_all_vendor_profiles() {

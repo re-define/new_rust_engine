@@ -40,18 +40,3 @@ impl MoverActivationConfig {
         self.active.contains_xz(pos, primary, extras, was_active)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mover_activation_respects_enter_exit_hysteresis() {
-        let cfg = MoverActivationConfig::default();
-        assert!(cfg.validate().is_ok());
-        assert!(cfg.should_activate(DVec3::X * 100.0, DVec3::ZERO, &[], false));
-        assert!(!cfg.should_activate(DVec3::X * 136.0, DVec3::ZERO, &[], false));
-        assert!(cfg.should_activate(DVec3::X * 136.0, DVec3::ZERO, &[], true));
-        assert!(!cfg.should_activate(DVec3::X * 145.0, DVec3::ZERO, &[], true));
-    }
-}

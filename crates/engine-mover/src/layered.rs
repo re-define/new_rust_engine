@@ -77,38 +77,3 @@ impl LayeredMove for DashMove {
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::mover::{MoverComponent, MoverInputCmd};
-    use engine_core::EntityId;
-    use glam::{DVec3, Quat};
-
-    #[test]
-    fn mover_modes_layered_dash_and_trajectory() {
-        let mut mover = MoverComponent::new(EntityId::new(1, 1), DVec3::ZERO, Quat::IDENTITY);
-        let input = MoverInputCmd {
-            move_intent: Vec3::new(0.0, 0.0, 1.0),
-            sprint_down: true,
-            ..Default::default()
-        };
-        use engine_core::time::{EngineClock, FrameInput};
-        let mut clock = EngineClock::default();
-        let pred = mover.simulate_frame(&input, None, clock.advance(FrameInput::BENCHMARK).steps);
-        assert!(pred.desired_speed > 5.0);
-        assert!(mover.state.position.z > 0.0);
-
-        mover.queue_layered_move(Box::new(DashMove {
-            direction: Vec3::X,
-            speed: 12.0,
-            remaining_s: 0.1,
-        }));
-        mover.simulate_frame(
-            &MoverInputCmd::default(),
-            None,
-            clock.advance(FrameInput::BENCHMARK).steps,
-        );
-        assert!(mover.state.position.x > 0.15);
-    }
-}

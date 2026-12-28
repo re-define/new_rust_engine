@@ -39,8 +39,8 @@ pub use blackboard::{
 pub use engine_render_api::SnapshotExtensions;
 pub use config::{
     CloudMode, DenoiseMode, DirectMode, GeometryTuning, IndirectMode, LightSamples, LocalShadows,
-    ParticleMode, PcgMode, RadianceMode, RayWind, ReflectionCache, RenderConfig, RenderOptions,
-    SecondaryRays, ShadowMode, SurfaceMode,
+    ParticleMode, PcgMode, RadianceMode, RayAccelBackend, RayWind, ReflectionCache, RenderConfig,
+    RenderOptions, SecondaryRays, ShadowMode, SurfaceMode,
 };
 pub use context::{RenderContext, RenderRequests, RenderSystem, SecondaryRenderEncoder};
 pub use engine_core::system_graph::{GraphProduct, SystemSpec, product};

@@ -455,9 +455,10 @@ impl StreamPlan {
         best
     }
 
-    /// Evaluate combined 3-state demand across primary `StreamSources`, legacy `extra` origins,
-    /// and weighted `StreamingSource` anchors (`priority` 0..=255, radius override, sector cone, target_state).
-    /// When `content_bounds` is supplied (LHGrid promoted cell), uses its exact loose XZ bounds.
+    /// Evaluate combined 3-state demand across primary `StreamSources`, `SimulationOrigins` extra
+    /// origins, and weighted `StreamingSource` anchors (`priority` 0..=255, radius override, sector
+    /// cone, target_state). When `content_bounds` is supplied (LHGrid promoted cell), uses its exact
+    /// loose XZ bounds.
     pub(crate) fn demand_with_sources(
         &self,
         coord: IVec3,
