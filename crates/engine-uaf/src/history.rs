@@ -92,7 +92,11 @@ impl PoseHistory {
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.capacity.max(Self::CAPACITY)
+        if self.capacity == 0 {
+            Self::CAPACITY
+        } else {
+            self.capacity
+        }
     }
 
     pub fn config(&self) -> &PoseHistoryConfig {

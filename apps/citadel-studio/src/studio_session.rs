@@ -99,10 +99,17 @@ impl PreviewWorker {
                         let _ = frame_tx.send(None);
                     }
                     if let Some(req) = latest_req {
-                        let rendered = render_preview_request(&assets, dag_cache_dir.as_deref(), &req);
-                        if let Some(frame) = rendered {
-                            let _ = frame_tx.send(Some(Arc::new(frame)));
-                        }
+                        let frame = render_preview_request(&assets, dag_cache_dir.as_deref(), &req)
+                            .unwrap_or_else(|| AssetPreviewFrame {
+                                seq: req.seq,
+                                asset_id: req.asset_id,
+                                category: req.category,
+                                width: 0,
+                                height: 0,
+                                bgra8: Vec::new(),
+                                stats_lines: vec!["Preview unavailable for this asset.".into()],
+                            });
+                        let _ = frame_tx.send(Some(Arc::new(frame)));
                     }
                 }
             })?;
@@ -320,8 +327,6 @@ impl StudioSession {
                 builder: pkg.builder_name().to_owned(),
                 directory: pkg.directory().to_path_buf(),
                 manifest_path: pkg.manifest_path().to_path_buf(),
-                npcs: pkg.default_npcs(),
-                declared_assets: pkg.declared_assets().len(),
                 is_active: canon == active_canon,
             });
         };
@@ -349,7 +354,6 @@ impl StudioSession {
             active_title: self.active_scene.label().to_owned(),
             active_builder: self.active_scene.builder_name().to_owned(),
             active_directory: self.active_scene.directory().to_path_buf(),
-            active_manifest: self.active_scene.manifest_path().to_path_buf(),
             scenes_root: self.scenes_root.clone(),
             asset_roots: self.active_scene.asset_roots().to_vec(),
             discovered_scenes,
@@ -510,28 +514,70 @@ impl StudioSession {
         } else {
             normalize_manifest_path(&req.path, self.active_scene.directory())
         };
-        let entry = SceneAssetEntry {
-            id: infer_asset_id(&stored_path),
-            path: stored_path.clone(),
-            kind: SceneAssetKind::Auto,
-            shading: None,
-            srgb: true,
-        };
-        let assigned_id = self.active_scene.add_declared_asset(entry);
-        let manifest_entry = self
+        let existing_id = self
             .active_scene
             .declared_assets()
             .iter()
-            .find(|a| a.id == assigned_id)
-            .cloned()
-            .context("declared asset missing after insert")?;
-        let loaded = load_declared_asset(
-            &engine.assets,
-            self.active_scene.directory(),
-            self.active_scene.asset_roots(),
-            &self.assets_root,
-            &manifest_entry,
-        )?;
+            .find(|a| a.path == stored_path)
+            .map(|a| a.id.clone());
+
+        let (assigned_id, loaded) = if let Some(existing_id) = existing_id {
+            let cached = engine
+                .world
+                .resource::<ProjectAssetBindings>()
+                .and_then(|b| b.entries.get(&existing_id).cloned());
+            let loaded = match cached {
+                Some(loaded) => loaded,
+                None => {
+                    let existing_entry = self
+                        .active_scene
+                        .declared_assets()
+                        .iter()
+                        .find(|a| a.id == existing_id)
+                        .cloned()
+                        .context("declared asset missing")?;
+                    load_declared_asset(
+                        &engine.assets,
+                        self.active_scene.directory(),
+                        self.active_scene.asset_roots(),
+                        &self.assets_root,
+                        &existing_entry,
+                    )?
+                }
+            };
+            (existing_id, loaded)
+        } else {
+            // Compute unique ID and validate+load the asset BEFORE mutating the scene manifest
+            // so a failed load never leaves a dangling entry in `scene.json`.
+            let base = infer_asset_id(&stored_path);
+            let mut candidate_id = base.clone();
+            let mut idx = 1u32;
+            while self
+                .active_scene
+                .declared_assets()
+                .iter()
+                .any(|a| a.id == candidate_id)
+            {
+                candidate_id = format!("{base}_{idx}");
+                idx += 1;
+            }
+            let entry = SceneAssetEntry {
+                id: candidate_id,
+                path: stored_path,
+                kind: SceneAssetKind::Auto,
+                shading: None,
+                srgb: true,
+            };
+            let loaded = load_declared_asset(
+                &engine.assets,
+                self.active_scene.directory(),
+                self.active_scene.asset_roots(),
+                &self.assets_root,
+                &entry,
+            )?;
+            let assigned_id = self.active_scene.add_declared_asset(entry);
+            (assigned_id, loaded)
+        };
         let mut spawned_count = 0usize;
         if req.spawn_in_scene {
             let pos = Self::placement_position(cam_eye, cam_target);

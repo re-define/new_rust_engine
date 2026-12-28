@@ -1,4 +1,4 @@
-#include "../../../shaders/raytracing/ray_query.slang"
+#include "../raytracing/ray_query.slang"
 struct TestPush {uint64_t tlas; uint64_t result;};
 [[vk::push_constant]] ConstantBuffer<TestPush> pc;
 [shader("compute")]

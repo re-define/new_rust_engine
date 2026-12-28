@@ -13,7 +13,9 @@ struct WorldLightGridPush {
     camera: u64,
     count: u64,
 }
-const _: () = assert!(std::mem::size_of::<WorldLightGridPush>() == shaders::WORLD_LIGHT_GRID_COMP_PUSH_BYTES);
+engine_render_core::assert_push_abi!(WorldLightGridPush =>
+    shaders::WORLD_LIGHT_GRID_COMP_PUSH_BYTES,
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -22,7 +24,9 @@ struct WorldOccludersPush {
     instances: u64,
     packed_spans: u64,
 }
-const _: () = assert!(std::mem::size_of::<WorldOccludersPush>() == shaders::WORLD_OCCLUDERS_COMP_PUSH_BYTES);
+engine_render_core::assert_push_abi!(WorldOccludersPush =>
+    shaders::WORLD_OCCLUDERS_COMP_PUSH_BYTES,
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -31,7 +35,9 @@ struct OcclusionScanPush {
     _unused: u64,
     axis: u64,
 }
-const _: () = assert!(std::mem::size_of::<OcclusionScanPush>() == shaders::OCCLUSION_SCAN_COMP_PUSH_BYTES);
+engine_render_core::assert_push_abi!(OcclusionScanPush =>
+    shaders::OCCLUSION_SCAN_COMP_PUSH_BYTES,
+);
 
 /// View-frustum froxels cannot supply lights for a hit behind the eye.
 pub(crate) struct WorldLightGrid;

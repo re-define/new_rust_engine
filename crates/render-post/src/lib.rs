@@ -169,7 +169,7 @@ pub fn add_post_systems(g: &mut RenderSystemGraph) {
     );
     g.add(
         S::new(DOWN_NAMES[0])
-            .reads(&[prod::ResolvedHdr::NAME])
+            .reads(&[prod::ResolvedHdr::NAME, prod::Exposure::NAME])
             .writes(MIPS[0]),
         BloomDown(0),
     );
@@ -232,7 +232,7 @@ impl RenderSystem for PostStage {
         let bloom_mip_u = bloom_targets.mip_slots_u;
         let bloom = rdg.image_info(bloom_id);
         let levels = bloom.mip_levels as usize;
-        anyhow::ensure!(
+        debug_assert!(
             (1..=bloom_mip_s.len()).contains(&levels),
             "invalid bloom mip count {levels}"
         );
@@ -361,7 +361,7 @@ impl RenderSystem for PostStage {
                 );
             }
             BloomDown(lvl) => {
-                anyhow::ensure!(lvl < levels, "bloom level {lvl} is not allocated");
+                debug_assert!(lvl < levels, "bloom level {lvl} is not allocated");
                 let (src_w, src_h) = mip_extent(lvl - 1);
                 let (dst_w, dst_h) = mip_extent(lvl);
                 let down_pc = BloomPush {
@@ -400,7 +400,7 @@ impl RenderSystem for PostStage {
             }
             BloomUp(src_lvl) => {
                 const WEIGHTS: [f32; MAX_BLOOM_MIPS - 1] = [0.70, 0.75, 0.80, 0.85, 0.85];
-                anyhow::ensure!(
+                debug_assert!(
                     (1..levels).contains(&src_lvl),
                     "invalid bloom source level {src_lvl}"
                 );

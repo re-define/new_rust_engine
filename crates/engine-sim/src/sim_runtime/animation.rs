@@ -156,7 +156,6 @@ impl SimRuntime {
                 &mut self.world,
                 &self.assets,
                 &roster.0,
-                None,
                 &mut anim.rigs.entries,
             )?;
             // Keep both foliage palettes at fixed offsets before character data.
@@ -437,9 +436,7 @@ impl SimRuntime {
     /// PostPhysics / EndPhysics animation finalization:
     /// 1. Blends synced physical bone poses into published palettes (consuming same-frame
     ///    results on synchronous steps and latest synced results on async steps);
-    /// 2. Updates `PoseStage::Published` pose history;
-    /// 3. Runs `TickGroup::PostPhysics` UAF module events, triggers `EndTick` output variable
-    ///    publication, and flushes deferred game-thread `ModuleActionEvent`s.
+    /// 2. Updates `PoseStage::Published` pose history.
     pub(super) fn finalize_post_physics_animation(&mut self, frame: &mut Frame<'_>) -> Result<()> {
         let anim = &mut self.animation;
         let skin_matrices = &mut frame.skins;
@@ -560,8 +557,6 @@ impl SimRuntime {
         for (child, wpos, rot, scl) in socket_updates {
             self.world.set_world_transform(child, wpos, rot, Some(scl));
         }
-        // Propagate any dirty non-skeletal SceneGraph LocalTransform hierarchies in topological depth order.
-        self.world.propagate_hierarchy_transforms();
 
         Ok(())
     }

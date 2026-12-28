@@ -243,16 +243,22 @@ pub(super) fn resolve(
     let stats = rdg.track_buffer(fb.feedback_buf.handle);
     let retry = matches!(stage, Vsm::Retry | Vsm::CheckRetry);
     let check = matches!(stage, Vsm::Check | Vsm::CheckRetry);
-    let near_clusters = env.transient_buffer_typed(
-        rdg,
-        buf::VSM_NEAR_TRIANGLES,
-        GpuSceneCache::MAX_SHADOW_CLUSTERS as u64,
-    )?;
-    let far_clusters = env.transient_buffer_typed(
-        rdg,
-        buf::VSM_FAR_TRIANGLES,
-        GpuSceneCache::MAX_SHADOW_CLUSTERS as u64,
-    )?;
+    let (near_clusters, far_clusters) = if check {
+        (None, None)
+    } else {
+        (
+            Some(env.transient_buffer_typed(
+                rdg,
+                buf::VSM_NEAR_TRIANGLES,
+                GpuSceneCache::MAX_SHADOW_CLUSTERS as u64,
+            )?),
+            Some(env.transient_buffer_typed(
+                rdg,
+                buf::VSM_FAR_TRIANGLES,
+                GpuSceneCache::MAX_SHADOW_CLUSTERS as u64,
+            )?),
+        )
+    };
     // Queue validation and direct root retries need the number of instances.
     // Only the indirect full cut indexes the compact candidate ranges.
     let (work_id, work_bda, work_count) = if retry || check {
@@ -278,8 +284,8 @@ pub(super) fn resolve(
         camera_bda: fb.camera_buf.device_address,
         instances_bda: scene.world.instances_gpu_buf.device_address,
         skin_mats_bda: fb.skins_gpu_buf.device_address,
-        shadow_near_buf_bda: near_clusters.address,
-        shadow_far_buf_bda: far_clusters.address,
+        shadow_near_buf_bda: near_clusters.map_or(0, |b| b.address),
+        shadow_far_buf_bda: far_clusters.map_or(0, |b| b.address),
         shadow_near_bricks_bda: vsm.shadow_near_bricks_buf.device_address,
         shadow_far_bricks_bda: vsm.shadow_far_bricks_buf.device_address,
         cluster_args_bda: fb.cluster_args_buf.device_address,
@@ -312,6 +318,7 @@ pub(super) fn resolve(
         );
         return Ok(());
     }
+    let (near_clusters, far_clusters) = (near_clusters.unwrap(), far_clusters.unwrap());
     let list_access = if retry { Update } else { Write };
     buffers.extend([
         (rdg.track_buffer(scene.world.instances_gpu_buf.handle), Read),

@@ -1,7 +1,10 @@
 //! Pure-CPU scene asset usage scanner producing [`SceneAssetSummary`] entries for the Studio
 //! Asset Manager and floating Asset Preview sub-window.
 
-use crate::scene::{ProjectAssetBindings, SceneAssetEntry, classify_asset_origin};
+use crate::scene::{
+    LoadedProjectAsset, ProjectAssetBindings, SceneAssetEntry, canonicalize_base,
+    classify_asset_origin_with_base,
+};
 use engine_assets::{AssetRegistry, MaterialAsset, MeshAsset, MeshFlags, SkeletonAsset, TextureAsset};
 use engine_core::{AssetHandle, AssetId};
 use engine_telemetry::{AssetCategory, SceneAssetSummary};
@@ -109,41 +112,58 @@ pub fn build_scene_asset_inventory(
         }
     }
 
-    // 4. Material -> Texture references.
+    // 4. Material -> Texture references (all 8 canonical slots from `MaterialAsset::texture_slots`).
     let all_materials = assets.iter::<MaterialAsset>();
-    let mut mat_names: HashMap<AssetId, String> = HashMap::with_capacity(all_materials.len());
-    for (handle, mat) in &all_materials {
-        mat_names.insert(handle.id, mat.name.clone());
-        for tex in [
-            mat.albedo_tex,
-            mat.uv_lut_tex,
-            mat.normal_tex,
-            mat.orm_tex,
-            mat.detail_tex_a,
-            mat.detail_tex_b,
-            mat.detail_tex_c,
-            mat.displacement_tex,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            *tex_counts.entry(tex.id).or_default() += 1;
+    for (_handle, mat) in &all_materials {
+        for (tex, _usage) in mat.texture_slots() {
+            if let Some(tex) = tex {
+                *tex_counts.entry(tex.id).or_default() += 1;
+            }
         }
     }
 
-    // Map loaded project asset entries back to manifest `id` so the UI can remove/place them.
-    let bindings = world.resource::<ProjectAssetBindings>();
-    let find_manifest_id = |id: AssetId| -> Option<String> {
-        let bindings = bindings?;
+    // Build O(1) lookup from AssetId -> manifest `id` and canonicalize `scene_dir` once.
+    let canon_scene_dir = canonicalize_base(scene_dir);
+    let mut manifest_id_by_asset: HashMap<AssetId, &str> = HashMap::new();
+    if let Some(bindings) = world.resource::<ProjectAssetBindings>() {
         for entry in declared_assets {
-            if let Some(loaded) = bindings.entries.get(&entry.id)
-                && loaded.owns_asset_id(id)
-            {
-                return Some(entry.id.clone());
+            if let Some(loaded) = bindings.entries.get(&entry.id) {
+                match loaded {
+                    LoadedProjectAsset::Model { scene } => {
+                        for inst in &scene.instances {
+                            manifest_id_by_asset
+                                .entry(inst.mesh.id)
+                                .or_insert(&entry.id);
+                            manifest_id_by_asset
+                                .entry(inst.material.id)
+                                .or_insert(&entry.id);
+                            if let Some(sk) = inst.skeleton {
+                                manifest_id_by_asset.entry(sk.id).or_insert(&entry.id);
+                            }
+                        }
+                        for sk in &scene.skeletons {
+                            manifest_id_by_asset.entry(sk.id).or_insert(&entry.id);
+                        }
+                    }
+                    LoadedProjectAsset::Texture {
+                        handle,
+                        preview_material,
+                        preview_mesh,
+                    } => {
+                        manifest_id_by_asset.entry(handle.id).or_insert(&entry.id);
+                        manifest_id_by_asset
+                            .entry(preview_material.id)
+                            .or_insert(&entry.id);
+                        manifest_id_by_asset
+                            .entry(preview_mesh.id)
+                            .or_insert(&entry.id);
+                    }
+                }
             }
         }
-        None
-    };
+    }
+    let find_manifest_id =
+        |id: AssetId| -> Option<String> { manifest_id_by_asset.get(&id).map(|&s| s.to_owned()) };
 
     let mut out = Vec::new();
 
@@ -155,7 +175,8 @@ pub fn build_scene_asset_inventory(
             .map(|r| r.key.clone())
             .unwrap_or_else(|| mesh.name.clone());
         let src_path = rec.as_ref().and_then(|r| r.source_path.clone());
-        let (origin, display_path) = classify_asset_origin(src_path.as_deref(), scene_dir);
+        let (origin, display_path) =
+            classify_asset_origin_with_base(src_path.as_deref(), &canon_scene_dir);
         let file_exists = src_path.as_ref().is_none_or(|p| p.exists());
 
         let (verts, tris) = if !mesh.positions.is_empty() {
@@ -193,7 +214,6 @@ pub fn build_scene_asset_inventory(
         let preview_material_id = mesh_mats
             .get(&handle.id)
             .and_then(|m| m.iter().max_by_key(|&(_, count)| *count).map(|(&id, _)| id));
-        let preview_material_name = preview_material_id.and_then(|id| mat_names.get(&id).cloned());
 
         out.push(SceneAssetSummary {
             id: handle.id,
@@ -207,7 +227,6 @@ pub fn build_scene_asset_inventory(
             usage_count: mesh_counts.get(&handle.id).copied().unwrap_or(0),
             detail_line,
             preview_material_id,
-            preview_material_name,
             file_exists,
         });
     }
@@ -220,17 +239,14 @@ pub fn build_scene_asset_inventory(
             .map(|r| r.key.clone())
             .unwrap_or_else(|| mat.name.clone());
         let src_path = rec.as_ref().and_then(|r| r.source_path.clone());
-        let (origin, display_path) = classify_asset_origin(src_path.as_deref(), scene_dir);
+        let (origin, display_path) =
+            classify_asset_origin_with_base(src_path.as_deref(), &canon_scene_dir);
         let file_exists = src_path.as_ref().is_none_or(|p| p.exists());
-        let tex_n = [
-            mat.albedo_tex,
-            mat.normal_tex,
-            mat.orm_tex,
-            mat.displacement_tex,
-        ]
-        .into_iter()
-        .flatten()
-        .count();
+        let tex_n = mat
+            .texture_slots()
+            .into_iter()
+            .filter(|(t, _)| t.is_some())
+            .count();
         let detail_line = format!(
             "{:?} · R={:.2} M={:.2} · {} tex",
             mat.shading, mat.roughness, mat.metallic, tex_n
@@ -247,7 +263,6 @@ pub fn build_scene_asset_inventory(
             usage_count: mat_counts.get(&handle.id).copied().unwrap_or(0),
             detail_line,
             preview_material_id: Some(handle.id),
-            preview_material_name: Some(mat.name.clone()),
             file_exists,
         });
     }
@@ -260,7 +275,8 @@ pub fn build_scene_asset_inventory(
             .map(|r| r.key.clone())
             .unwrap_or_else(|| tex.name.clone());
         let src_path = rec.as_ref().and_then(|r| r.source_path.clone());
-        let (origin, display_path) = classify_asset_origin(src_path.as_deref(), scene_dir);
+        let (origin, display_path) =
+            classify_asset_origin_with_base(src_path.as_deref(), &canon_scene_dir);
         let file_exists = src_path.as_ref().is_none_or(|p| p.exists());
         let detail_line = format!(
             "{}×{} · {} · {:.0} KiB",
@@ -281,7 +297,6 @@ pub fn build_scene_asset_inventory(
             usage_count: tex_counts.get(&handle.id).copied().unwrap_or(0),
             detail_line,
             preview_material_id: None,
-            preview_material_name: None,
             file_exists,
         });
     }
@@ -294,7 +309,8 @@ pub fn build_scene_asset_inventory(
             .map(|r| r.key.clone())
             .unwrap_or_else(|| skel.name.clone());
         let src_path = rec.as_ref().and_then(|r| r.source_path.clone());
-        let (origin, display_path) = classify_asset_origin(src_path.as_deref(), scene_dir);
+        let (origin, display_path) =
+            classify_asset_origin_with_base(src_path.as_deref(), &canon_scene_dir);
         let file_exists = src_path.as_ref().is_none_or(|p| p.exists());
         let detail_line = format!("{} joints", skel.joint_names.len());
         out.push(SceneAssetSummary {
@@ -309,7 +325,6 @@ pub fn build_scene_asset_inventory(
             usage_count: skel_counts.get(&handle.id).copied().unwrap_or(0),
             detail_line,
             preview_material_id: None,
-            preview_material_name: None,
             file_exists,
         });
     }
@@ -350,6 +365,22 @@ pub fn find_mesh_material(
         for page in static_scene.pages() {
             if page.mesh == mesh_id && page.material.is_valid() {
                 return Some(AssetHandle::new(page.material));
+            }
+        }
+    }
+    for page in world.fast_geo_pages() {
+        for cluster in &page.clusters {
+            if cluster.mesh == mesh_id && cluster.material.is_valid() {
+                return Some(AssetHandle::new(cluster.material));
+            }
+        }
+    }
+    for src in world.blueprints().values() {
+        if let ChunkSource::Memory(bp) = src {
+            for desc in bp.shared_entities.iter().chain(bp.detail_entities.iter()) {
+                if desc.mesh == mesh_id && desc.material.is_valid() {
+                    return Some(AssetHandle::new(desc.material));
+                }
             }
         }
     }

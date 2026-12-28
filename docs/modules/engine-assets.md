@@ -26,8 +26,8 @@
 crates/engine-assets/src/
 ├── lib.rs                    # 公共 API 重导出门面
 ├── types/                    # 按域拆分的核心资产定义 (mod.rs 重导出, mesh.rs MeshAsset/GpuVertex/GpuSkinVertex/Skeleton/Collider, material.rs MaterialAsset/ShadingModel/GpuWorldSurfaceParams, texture.rs TextureAsset, tests.rs)
-├── registry.rs               # Asset trait, AssetRecord 溯源元数据, AssetRegistry (含 insert_named_from_path / compact_in_place / release_mesh_cpu_geometry), 单类型隔离环形变更日志与 AssetCursor
-├── preview/                  # 纯 CPU Studio 资产子窗口预览渲染器 (mod.rs Mesh/Material/Texture/Skeleton 预览入口与 .ndag RootPage 回退; raster.rs PBR GGX/线框/法线/UV 棋盘/网格地面与 ACES BGRA8 光栅化)
+├── registry.rs               # Asset trait, AssetRecord 溯源元数据（先写元数据后发布防并发缺口）, AssetRegistry (release_mesh_cpu_geometry 锁外哈希与压缩), 单类型隔离环形变更日志与 AssetCursor
+├── preview/                  # 纯 CPU Studio 资产子窗口预览渲染器 (mod.rs Mesh/Material/Texture/Skeleton 预览入口与 .ndag RootPage 回退; raster.rs 复用 bcn sRGB LUT 的 PBR GGX/线框/法线/UV 棋盘/网格地面与 ACES BGRA8 光栅化)
 ├── material.rs               # MaterialKey, MaterialParameters, TextureBinding, TextureSet 8 槽贴图覆写解析
 ├── material_graph.rs         # OpticalLayers, MaterialGraph -> SurfaceProgram 16 寄存器 SSA 字节码编译器与求值器
 ├── appearance.rs             # BakeSurface 材质+8贴图 FNV-1a 指纹、双线性采样、光学条件矩与 RGB9E5 编码

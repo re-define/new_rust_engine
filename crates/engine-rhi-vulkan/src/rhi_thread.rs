@@ -220,14 +220,17 @@ impl RhiThread {
     /// Gracefully flush and shut down the RHI thread, returning the live `VulkanSwapchain`
     /// so a newly loaded scene can reuse the same presentation surface without recreating windows.
     pub fn into_swapchain(mut self) -> Result<Option<VulkanSwapchain>> {
-        let _ = self.flush();
+        self.flush()?;
         let (done_tx, done_rx) = bounded(1);
-        let _ = self
-            .tx
-            .send(RhiMsg::ShutdownTakeSwapchain { done: done_tx });
-        let sc = done_rx.recv().ok().flatten();
+        self.tx
+            .send(RhiMsg::ShutdownTakeSwapchain { done: done_tx })
+            .map_err(|_| anyhow::anyhow!("RHI thread stopped before swapchain handoff"))?;
+        let sc = done_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("RHI thread exited without returning swapchain"))?;
         if let Some(j) = self.join.take() {
-            let _ = j.join();
+            j.join()
+                .map_err(|_| anyhow::anyhow!("RHI thread panicked during swapchain handoff"))?;
         }
         Ok(sc)
     }

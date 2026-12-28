@@ -95,7 +95,13 @@ impl EngineRuntime {
     }
 
     /// Finish runtime construction on the game thread from a `PreparedSurface` created on the UI thread.
-    pub fn new_with_prepared_surface(cfg: EngineConfig, surface: PreparedSurface) -> Result<Self> {
+    pub fn new_with_prepared_surface(
+        cfg: EngineConfig,
+        mut surface: PreparedSurface,
+    ) -> Result<Self> {
+        surface
+            .reconstruction
+            .resize_native([cfg.width.max(16), cfg.height.max(16)]);
         Self::new_with_device(
             cfg,
             surface.device,

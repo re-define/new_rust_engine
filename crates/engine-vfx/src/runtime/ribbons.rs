@@ -98,12 +98,6 @@ impl VfxWorld {
         self.attached_ribbons.insert(ribbon.trail_id, ribbon);
     }
 
-    /// Unregister an entity-attached ribbon trail when its owner despawns or unmounts the weapon.
-    pub fn remove_attached_ribbon(&mut self, trail_id: u64) {
-        self.attached_ribbons.remove(&trail_id);
-        self.ribbons.remove(&trail_id);
-    }
-
     /// Sample all active entity-attached ribbon trails using post-socket world transforms.
     /// Automatically prunes entries whose attached entity no longer exists.
     pub fn sample_attached_ribbons(
@@ -144,8 +138,12 @@ impl VfxWorld {
     pub fn spawn_lightning_arc(&mut self, ev: VfxLightningEvent) {
         let segs = ev.segments.clamp(4, 32) as usize;
         let delta = ev.end - ev.start;
-        let len = delta.length().max(0.05);
-        let dir = delta / len;
+        let raw_len = delta.length();
+        let dir = if raw_len > 1e-6 {
+            delta / raw_len
+        } else {
+            DVec3::Y
+        };
         let up = if dir.y.abs() > 0.9 {
             DVec3::X
         } else {

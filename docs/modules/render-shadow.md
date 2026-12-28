@@ -22,9 +22,9 @@ crates/render-shadow/
 ├── build.rs         # 20 个 Slang 目标 (含 ray_shadow RT 目标与 19 个 VSM 剔除/分配/光栅/SMRT 目标)
 └── src/
     ├── lib.rs       # RayShadow 与 VSM 各阶段 RenderSystem 实现及 ShadowMask 解析
-    ├── vsm_state.rs # VsmShadowState (~118 MiB 惰性分配双切片物理池、远景图与页缓存账本)
-    ├── culling.rs   # 静态投射物 64-bit 签名失效检测、BVH 阴影遍历、队列溢出校验与根割集自愈重试
-    ├── raster.rs    # Mesh Shader 集群/体素砖块与传统索引网格向近处物理瓦片池及远景级联光栅化
+    ├── vsm_state.rs # VsmShadowState (~118 MiB 惰性分配双切片物理池、远景图与页缓存账本) 及模块私有 VsmResources
+    ├── culling.rs   # 静态投射物 64-bit 签名失效检测、BVH 阴影遍历、队列溢出校验与根割集自愈重试（Check 阶段跳过无用三角瞬态缓冲申请）
+    ├── raster.rs    # Mesh Shader 集群/体素砖块（按 supports_mesh_shader 与 has_voxel_bricks 精确门控）与传统索引网格向近处物理瓦片池及远景级联光栅化
     ├── pipelines.rs # RayShadowPipelines / VsmShadowPipelines 按后端惰性拆分编译与缓存
     └── schedule.rs  # add_shadow_systems 双后端条件图编排
 ```

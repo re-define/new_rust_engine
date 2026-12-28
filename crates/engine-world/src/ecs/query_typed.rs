@@ -1,4 +1,4 @@
-//! Typed ECS queries with `Changed<T>`, `Added<T>`, `Removed<T>`, `With<T>`, `Without<T>`,
+//! Typed ECS queries with `Changed<T>`, `Added<T>`, `With<T>`, `Without<T>`,
 //! and unified `ComponentDelta<T>` helpers eliminating manual `query_changed` + `removed_since` boilerplate.
 
 use super::{Component, ComponentTicks, archetype::Table, sparse::SparseSet};
@@ -14,8 +14,6 @@ pub struct Changed<T: Component>(PhantomData<fn() -> T>);
 pub struct With<T: Component>(PhantomData<fn() -> T>);
 /// Filter: matches entities NOT carrying component `T`.
 pub struct Without<T: Component>(PhantomData<fn() -> T>);
-/// Marker type representing removed components of type `T`.
-pub struct Removed<T: Component>(PhantomData<fn() -> T>);
 
 /// Opaque archetype page reference used internally by `WorldFilter` and `WorldFetch`.
 #[doc(hidden)]
@@ -196,7 +194,7 @@ impl<T: Component> WorldFilter for Added<T> {
         page.0
             .cols
             .get(TypeId::of::<T>())
-            .is_some_and(|col| col.last > since)
+            .is_some_and(|col| col.last_added > since)
     }
     #[inline]
     fn matches_row(
@@ -334,10 +332,6 @@ impl<'a, T: Component> WorldFetch<'a> for &'a T {
         _id: EntityId,
     ) -> Option<&'a T> {
         page.0.get::<T>()?.get(row)
-    }
-    #[inline]
-    fn single_component_type() -> Option<TypeId> {
-        Some(TypeId::of::<T>())
     }
     #[inline]
     fn fetch_entity(world: &'a World, id: EntityId) -> Option<&'a T> {
@@ -665,7 +659,11 @@ pub(crate) fn sparse_changed_iter<T: Component>(
     since: u64,
     added: bool,
 ) -> impl Iterator<Item = (EntityId, &T)> {
-    let skip = set.last_tick() <= since;
+    let skip = if added {
+        set.last_added_tick() <= since
+    } else {
+        set.last_tick() <= since
+    };
     set.iter_with_ticks().filter_map(move |(id, val, ticks)| {
         if skip {
             return None;

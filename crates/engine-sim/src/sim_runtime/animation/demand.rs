@@ -13,7 +13,6 @@ use std::collections::HashSet;
 pub(crate) struct RigConsumers {
     source: u64,
     tick: u64,
-    fallback: Option<AssetId>,
     meshes: HashMap<AssetId, Option<Box<[usize]>>>,
     /// Specific actors requiring full-skeleton FK (`BoneCollider` or `AssemblyComponent`),
     /// allowing sibling actors sharing the same skeleton to retain reduced skeletal LOD.
@@ -75,7 +74,7 @@ impl RigConsumers {
         self.full_skeleton_actors.contains(&entity)
     }
 
-    fn needs_refresh(&self, world: &World, fallback: Option<AssetId>) -> bool {
+    fn needs_refresh(&self, world: &World) -> bool {
         let tick = self.tick;
         let actor_part = |id| {
             world.component::<AgentActivity>(id).is_some()
@@ -83,7 +82,6 @@ impl RigConsumers {
         };
         self.dirty
             || self.source != world.world_id()
-            || self.fallback != fallback
             || world.delta::<AgentActivity>(tick).has_added_or_removed()
             || world
                 .delta::<SkeletonComponent>(tick)
@@ -104,22 +102,20 @@ impl RigConsumers {
         world: &mut World,
         assets: &AssetRegistry,
         ids: &[EntityId],
-        fallback: Option<AssetId>,
         rigs: &mut HashMap<AssetId, RigBinding>,
     ) -> Result<()> {
         if rigs.is_empty() {
             self.meshes.clear();
             return Ok(());
         }
-        let rebuild = self.needs_refresh(world, fallback);
+        let rebuild = self.needs_refresh(world);
         self.tick = world.change_tick();
         if !rebuild {
             return Ok(());
         }
         self.source = world.world_id();
-        self.fallback = fallback;
         self.dirty = false;
-        let demand = collect(world, ids, fallback, |id| rigs.contains_key(&id));
+        let demand = collect(world, ids, |id| rigs.contains_key(&id));
         self.full_skeleton_actors.clear();
         for set in demand.values() {
             self.full_skeleton_actors
@@ -143,8 +139,7 @@ impl RigConsumers {
             let key = world
                 .component::<SkeletonComponent>(id)
                 .map(|s| s.0)
-                .filter(|id| id.is_valid())
-                .or(fallback);
+                .filter(|id| id.is_valid());
             let force_full = self.needs_full_skeleton(id);
             if let Some(rig) = key.and_then(|key| rigs.get(&key))
                 && world
@@ -184,7 +179,6 @@ impl RigConsumers {
 fn collect(
     world: &World,
     ids: &[EntityId],
-    fallback: Option<AssetId>,
     loaded: impl Fn(AssetId) -> bool,
 ) -> HashMap<AssetId, Demand> {
     let mut demand = HashMap::<AssetId, Demand>::new();
@@ -193,7 +187,6 @@ fn collect(
         skeletons(owner)
             .map(|s| s.0)
             .filter(|id| id.is_valid())
-            .or(fallback)
             .filter(|s| loaded(*s))
     };
     {

@@ -70,7 +70,7 @@ impl OfflineBaker {
         assets: &AssetRegistry,
         workers: &WorkerPool,
     ) -> Result<BakeSceneReport> {
-        let report = bake_assets_for_registry_inner(
+        let mut report = bake_assets_for_registry_inner(
             assets,
             workers,
             &self.baked_dir,
@@ -85,34 +85,13 @@ impl OfflineBaker {
         self.total_stream_pages += report.stream_pages;
         self.total_vtex_baked += report.vtex_baked;
         self.total_vtex_hits += report.vtex_hits;
-        self.csv_rows.extend(report.csv_rows.iter().cloned());
+        self.csv_rows.append(&mut report.csv_rows);
         Ok(report)
     }
 
     pub fn finish_inventory(&mut self) -> Result<PathBuf> {
         write_mesh_cost_inventory(&self.baked_dir, &mut self.csv_rows)
     }
-}
-
-/// Deduplicate all DAG-eligible meshes in `assets` against `seen_hashes`, bake canonical
-/// CRC32-verified `.ndag` caches in parallel on `workers`, and bake all referenced material
-/// textures into `.vtex` archives.
-pub fn bake_assets_for_registry(
-    assets: &AssetRegistry,
-    workers: &WorkerPool,
-    baked_dir: &Path,
-    vtex_dir: &Path,
-    seen_hashes: &mut HashSet<u64>,
-) -> Result<BakeSceneReport> {
-    let mut seen_tex_usage = HashSet::new();
-    bake_assets_for_registry_inner(
-        assets,
-        workers,
-        baked_dir,
-        vtex_dir,
-        seen_hashes,
-        &mut seen_tex_usage,
-    )
 }
 
 fn bake_assets_for_registry_inner(
@@ -332,13 +311,14 @@ mod tests {
         assets.insert_named("test_mat", mat);
 
         let workers = WorkerPool::new("baker-test", 2);
-        let mut seen = HashSet::new();
-        let rep1 = bake_assets_for_registry(&assets, &workers, &baked_dir, &vtex_dir, &mut seen)?;
+        let mut baker1 = OfflineBaker::new(baked_dir.clone(), vtex_dir.clone())?;
+        let rep1 = baker1.bake_registry(&assets, &workers)?;
         assert_eq!(rep1.vtex_total, 2, "must bake both albedo and displacement_tex");
         assert_eq!(rep1.vtex_baked, 2);
         assert_eq!(rep1.vtex_hits, 0);
 
-        let rep2 = bake_assets_for_registry(&assets, &workers, &baked_dir, &vtex_dir, &mut seen)?;
+        let mut baker2 = OfflineBaker::new(baked_dir, vtex_dir)?;
+        let rep2 = baker2.bake_registry(&assets, &workers)?;
         assert_eq!(rep2.vtex_total, 2);
         assert_eq!(rep2.vtex_baked, 0);
         assert_eq!(rep2.vtex_hits, 2);

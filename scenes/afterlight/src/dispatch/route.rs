@@ -88,11 +88,7 @@ pub(super) struct UrbanPedestrian {
 impl UrbanPedestrian {
     #[inline]
     pub(super) fn next_rand(&mut self) -> u64 {
-        self.rng_state = self.rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.rng_state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        crate::splitmix64(&mut self.rng_state)
     }
 
     #[inline]

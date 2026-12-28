@@ -347,19 +347,6 @@ impl RvtPageKey {
         }
     }
 
-    #[inline]
-    pub fn parent(self, max_mip: u8) -> Option<Self> {
-        if self.mip >= max_mip {
-            return None;
-        }
-        Some(Self {
-            rvt_id: self.rvt_id,
-            mip: self.mip + 1,
-            tx: self.tx >> 1,
-            ty: self.ty >> 1,
-        })
-    }
-
     /// World-space XZ bounding box `(min_xz, max_xz)` covered by the inner `128×128` texels of this page.
     pub fn world_bounds(self, cfg: &RvtConfig) -> ([f64; 2], [f64; 2]) {
         let n = cfg.tiles_at_mip(self.mip) as f64;

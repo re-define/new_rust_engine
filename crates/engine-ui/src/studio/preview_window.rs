@@ -1,6 +1,7 @@
 //! Floating GPUI sub-window for interactive 3D/2D asset inspection (Mesh turntable,
 //! Material shaderball, Texture channel inspector, and 3D Skeleton hierarchy).
 
+use super::scenes_assets::{category_color, origin_color};
 use engine_telemetry::{
     AssetCategory, AssetOriginKind, AssetPreviewFrame, AssetPreviewMode, AssetPreviewRequest,
     CommandSender, MaterialShapeMode, PreviewLightPreset, SceneAssetSummary, TextureChannelMode,
@@ -12,10 +13,16 @@ use gpui::{
     WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, div, img, prelude::*, px, rgb,
     size,
 };
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 const PREVIEW_WIDTH: u32 = 480;
 const PREVIEW_HEIGHT: u32 = 360;
+
+/// Process-wide monotonic sequence counter so reopening the sub-window never reuses `seq == 1`.
+static NEXT_PREVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy)]
 enum DragMode {
@@ -38,7 +45,6 @@ pub(super) struct AssetPreviewView {
     show_grid: bool,
     auto_spin: bool,
     drag: Option<(DragMode, Point<Pixels>)>,
-    next_seq: u64,
     rendered_image: Option<Arc<RenderImage>>,
     stats_lines: Vec<String>,
     loading: bool,
@@ -66,8 +72,8 @@ impl AssetPreviewView {
                 focus: true,
                 ..Default::default()
             },
-            move |window, cx| {
-                let entity = cx.new(|cx| {
+            move |_window, cx| {
+                cx.new(|cx| {
                     let mut view = Self {
                         cmd_tx,
                         asset,
@@ -83,16 +89,13 @@ impl AssetPreviewView {
                         show_grid: true,
                         auto_spin: false,
                         drag: None,
-                        next_seq: 1,
                         rendered_image: None,
                         stats_lines: Vec::new(),
                         loading: true,
                     };
                     view.dispatch_request(cx);
                     view
-                });
-                Self::schedule_spin(entity.downgrade(), window);
-                entity
+                })
             },
         )
     }
@@ -133,6 +136,13 @@ impl AssetPreviewView {
         if frame.asset_id != self.asset.id || frame.category != self.asset.category {
             return;
         }
+        if frame.width == 0 || frame.height == 0 || frame.bgra8.is_empty() {
+            self.rendered_image = None;
+            self.stats_lines = frame.stats_lines.clone();
+            self.loading = false;
+            cx.notify();
+            return;
+        }
         if let Some(buf) =
             image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra8.clone())
         {
@@ -152,8 +162,7 @@ impl AssetPreviewView {
     }
 
     fn dispatch_request(&mut self, cx: &mut Context<Self>) {
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let seq = NEXT_PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
         let material_override = if self.asset.category == AssetCategory::Mesh
             && self.use_scene_material
         {
@@ -185,13 +194,18 @@ impl AssetPreviewView {
     fn schedule_spin(entity: WeakEntity<Self>, window: &mut Window) {
         window.on_next_frame(move |window, cx| {
             if let Some(view) = entity.upgrade() {
-                view.update(cx, |this, cx| {
+                let keep_spinning = view.update(cx, |this, cx| {
                     if this.auto_spin && this.asset.category != AssetCategory::Texture {
                         this.yaw = (this.yaw + 0.022).rem_euclid(std::f32::consts::TAU);
                         this.dispatch_request(cx);
+                        true
+                    } else {
+                        false
                     }
                 });
-                Self::schedule_spin(entity, window);
+                if keep_spinning {
+                    Self::schedule_spin(entity, window);
+                }
             }
         });
     }
@@ -278,23 +292,6 @@ impl Drop for AssetPreviewView {
     }
 }
 
-fn origin_badge_color(origin: AssetOriginKind) -> u32 {
-    match origin {
-        AssetOriginKind::Local => 0x1e5a38,
-        AssetOriginKind::External => 0x7a4c14,
-        AssetOriginKind::Procedural => 0x2c3648,
-    }
-}
-
-fn category_badge_color(cat: AssetCategory) -> u32 {
-    match cat {
-        AssetCategory::Mesh => 0x234f7a,
-        AssetCategory::Material => 0x5c3478,
-        AssetCategory::Texture => 0x1e606b,
-        AssetCategory::Skeleton => 0x6b3a3a,
-    }
-}
-
 impl Render for AssetPreviewView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cat = self.asset.category;
@@ -359,7 +356,7 @@ impl Render for AssetPreviewView {
                             .py(px(1.0))
                             .rounded(px(3.0))
                             .text_size(px(10.0))
-                            .bg(rgb(category_badge_color(cat)))
+                            .bg(rgb(category_color(cat)))
                             .text_color(rgb(0xf1f5f9))
                             .child(cat.badge()),
                     )
@@ -369,7 +366,7 @@ impl Render for AssetPreviewView {
                             .py(px(1.0))
                             .rounded(px(3.0))
                             .text_size(px(10.0))
-                            .bg(rgb(origin_badge_color(self.asset.origin)))
+                            .bg(rgb(origin_color(self.asset.origin)))
                             .text_color(rgb(0xf1f5f9))
                             .child(self.asset.origin.badge()),
                     )
@@ -475,8 +472,11 @@ impl Render for AssetPreviewView {
                 )
                 .child(
                     pill("pv-spin", "Spin", self.auto_spin).on_click(cx.listener(
-                        |this, _, _, cx| {
+                        |this, _, window, cx| {
                             this.auto_spin = !this.auto_spin;
+                            if this.auto_spin {
+                                Self::schedule_spin(cx.entity().downgrade(), window);
+                            }
                             cx.notify();
                         },
                     )),
@@ -537,6 +537,7 @@ impl Render for AssetPreviewView {
                 .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
                 .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up))
+                .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up))
                 .on_scroll_wheel(cx.listener(Self::on_scroll));
         }
 

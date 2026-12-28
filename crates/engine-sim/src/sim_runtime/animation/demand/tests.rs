@@ -32,14 +32,14 @@ fn multi_part_weights_sockets_and_physical_consumers_use_the_pose_source() -> Re
         ..Default::default()
     };
     let required = |cache: &mut RigConsumers, world: &World| {
-        let map = collect(world, &[owner], None, |s| s == rig);
+        let map = collect(world, &[owner], |s| s == rig);
         cache.required(&map[&rig], &assets, 12).map(|mut indices| {
             indices.sort_unstable();
             indices
         })
     };
     assert_eq!(required(&mut cache, &world), Some(vec![5, 7]));
-    assert!(!cache.needs_refresh(&world, None));
+    assert!(!cache.needs_refresh(&world));
     world.insert_component(
         socket,
         BoneSocketAttachment {
@@ -48,12 +48,12 @@ fn multi_part_weights_sockets_and_physical_consumers_use_the_pose_source() -> Re
             local_transform: Mat4::IDENTITY,
         },
     );
-    assert!(cache.needs_refresh(&world, None));
+    assert!(cache.needs_refresh(&world));
     assert_eq!(required(&mut cache, &world), Some(vec![5, 7, 10]));
     cache.tick = world.change_tick();
     assets.insert_with_id(coat.id, mesh(8));
     cache.invalidate_mesh(coat.id);
-    assert!(cache.needs_refresh(&world, None));
+    assert!(cache.needs_refresh(&world));
     assert_eq!(required(&mut cache, &world), Some(vec![5, 8, 10]));
     cache.dirty = false;
     world.insert_component(
@@ -66,12 +66,12 @@ fn multi_part_weights_sockets_and_physical_consumers_use_the_pose_source() -> Re
             damping: 0.,
         },
     );
-    assert!(cache.needs_refresh(&world, None));
+    assert!(cache.needs_refresh(&world));
     assert_eq!(required(&mut cache, &world), None);
     world.remove_component::<crate::BoneCollider>(socket);
     world.remove_component::<BoneSocketAttachment>(socket);
     world.despawn(part);
-    assert!(cache.needs_refresh(&world, None));
+    assert!(cache.needs_refresh(&world));
     assert_eq!(required(&mut cache, &world), Some(vec![5]));
     world.insert_component(owner, MeshComponent(AssetId(987654)));
     assert_eq!(required(&mut cache, &world), None);

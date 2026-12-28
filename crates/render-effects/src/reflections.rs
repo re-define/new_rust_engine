@@ -119,14 +119,12 @@ impl RenderSystem for Reflections {
                 (None, None)
             };
         let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
-        let normal = rdg.image_info(bb.gbuf_normal).sampled_slot;
-        let albedo = rdg.image_info(bb.gbuf_albedo).sampled_slot;
         let sky_slot = rdg.image_info(sky.prefilter).sampled_slot;
         let brdf_slot = scene.shared.lighting_luts.brdf;
         let output_slot = rdg.image_info(bb.resolved_lighting).storage_slot;
         let motion_slot = rdg.image_info(bb.motion_vectors).sampled_slot;
         debug_assert!(w < 65536 && h < 65536);
-        debug_assert!(normal < 65536 && albedo < 65536 && sky_slot < 65536 && brdf_slot < 65536);
+        debug_assert!(sky_slot < 65536 && brdf_slot < 65536);
         debug_assert!(output_slot < 65536 && motion_slot < 65536);
         let mut pc = Push {
             directional: directional.map_or(0, |b| b.address),

@@ -615,9 +615,11 @@ impl GeometryStreamingSystem {
             .iter()
             .map(|s| u64::from(s.page_size))
             .sum::<u64>();
+        let mut reclaimed_bins = Vec::new();
         for r in asset.roots {
             if let Some(bin_id) = r.shared_bin {
                 if let Some(reclaimed_slot) = self.shared_roots.release(bin_id) {
+                    reclaimed_bins.push(bin_id);
                     self.root_slot_resident[reclaimed_slot as usize] = false;
                     self.free_root_slots.push(reclaimed_slot);
                     self.push_clas_event(PageClasEvent::Evicted {
@@ -635,6 +637,10 @@ impl GeometryStreamingSystem {
                 });
                 self.stats.root_pages_resident -= 1;
             }
+        }
+        if !reclaimed_bins.is_empty() {
+            self.pending_root_uploads
+                .retain(|r| r.shared_bin.is_none_or(|b| !reclaimed_bins.contains(&b)));
         }
         self.free_asset_ids.push(id);
         self.revisions[id as usize] = self.revisions[id as usize].wrapping_add(1);

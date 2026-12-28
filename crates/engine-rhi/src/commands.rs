@@ -378,8 +378,11 @@ impl RhiFramePacket {
                 );
             }
             anyhow::ensure!(
-                batch.used_split_events as usize <= batch.passes.len(),
-                "invalid event count in batch {i}"
+                (batch.used_split_events as usize) <= batch.passes.len()
+                    && (batch.used_split_events as usize) <= MAX_SPLIT_BARRIER_EVENTS,
+                "invalid event count {} in batch {i} (passes={}, max={MAX_SPLIT_BARRIER_EVENTS})",
+                batch.used_split_events,
+                batch.passes.len()
             );
             signaled.clear();
             signaled.resize(batch.used_split_events as usize, false);

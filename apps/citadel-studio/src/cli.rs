@@ -123,6 +123,7 @@ struct ParseFlags {
     video_flags: bool,
     shadow_limit_set: bool,
     benchmark_flags: bool,
+    ui_tab_set: bool,
 }
 
 impl Options {
@@ -426,6 +427,7 @@ impl Options {
                 self.ui.auto_close_after_frames = Some(n);
             }
             "--ui-tab" => {
+                flags.ui_tab_set = true;
                 self.ui.initial_tab = enum_arg(
                     args,
                     flag,
@@ -611,7 +613,7 @@ impl Options {
             "video options require --record-video"
         );
         ensure!(
-            (self.ui.auto_close_after_frames.is_none() && self.ui.initial_tab == "chunks")
+            (self.ui.auto_close_after_frames.is_none() && !flags.ui_tab_set)
                 || matches!(self.mode, Mode::Interactive),
             "--ui-frames and --ui-tab require interactive mode"
         );

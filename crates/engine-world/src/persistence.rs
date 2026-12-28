@@ -168,16 +168,6 @@ impl WorldPersistenceStore {
         anyhow::ensure!(rest.is_empty(), "trailing bytes in persistence save");
         Ok(store)
     }
-
-    /// Serialize to JSON for human-readable save inspection or debug snapshots.
-    pub fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string_pretty(self)?)
-    }
-
-    /// Deserialize from JSON.
-    pub fn from_json(json: &str) -> Result<Self> {
-        Ok(serde_json::from_str(json)?)
-    }
 }
 
 #[cfg(test)]

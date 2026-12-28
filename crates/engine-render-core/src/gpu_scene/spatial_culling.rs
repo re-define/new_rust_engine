@@ -219,8 +219,6 @@ pub struct CullWorkItem {
 struct InstanceRecord {
     cell: SpatialCellCoord,
     chunk_id: u32,
-    center: Vec3,
-    radius: f32,
 }
 
 #[derive(Default)]
@@ -285,8 +283,6 @@ impl SpatialHashSceneIndex {
         let slot = instance_id as usize;
         if let Some(Some(rec)) = self.instances.get_mut(slot) {
             if rec.cell == cell {
-                rec.center = center;
-                rec.radius = r;
                 if let Some(chunk) = self.chunks[rec.chunk_id as usize].as_mut() {
                     chunk.bounds_min = chunk.bounds_min.min(inst_min);
                     chunk.bounds_max = chunk.bounds_max.max(inst_max);
@@ -333,12 +329,7 @@ impl SpatialHashSceneIndex {
         if slot >= self.instances.len() {
             self.instances.resize(slot + 1, None);
         }
-        self.instances[slot] = Some(InstanceRecord {
-            cell,
-            chunk_id,
-            center,
-            radius: r,
-        });
+        self.instances[slot] = Some(InstanceRecord { cell, chunk_id });
     }
 
     pub fn remove(&mut self, instance_id: u32) -> bool {

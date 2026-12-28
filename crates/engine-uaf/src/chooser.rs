@@ -259,12 +259,10 @@ impl ChooserTable<DatabaseSet> {
 
 /// Normalize any angle in degrees into `(-180.0, 180.0]`.
 #[inline]
-pub fn wrap_angle_deg(mut deg: f32) -> f32 {
-    while deg > 180.0 {
-        deg -= 360.0;
+pub fn wrap_angle_deg(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
     }
-    while deg <= -180.0 {
-        deg += 360.0;
-    }
-    deg
+    let wrapped = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped <= -180.0 { 180.0 } else { wrapped }
 }

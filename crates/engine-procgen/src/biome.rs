@@ -388,9 +388,9 @@ where
                     continue;
                 }
                 if options.steepness_falloff > 1e-4 {
-                    let t = ((n.y - rule.min_normal_y) / options.steepness_falloff)
-                        .clamp(0.0, 1.0);
-                    let smooth = t * t * (3.0 - 2.0 * t);
+                    let smooth = engine_core::smoothstep(
+                        (n.y - rule.min_normal_y) / options.steepness_falloff,
+                    );
                     if rng.range(0.0, 1.0) > smooth {
                         continue;
                     }

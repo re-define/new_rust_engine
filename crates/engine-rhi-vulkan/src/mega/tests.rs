@@ -11,9 +11,11 @@ fn dispatch_test_ray(device: &Arc<VulkanDevice>, tlas_bda: u64) -> Result<[u32; 
         std::process::id(),
         tlas_bda & 0xffff
     ));
+    let shader_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../shaders/tests/test_ray.slang");
     let status = std::process::Command::new(std::env::var_os("SLANGC").unwrap_or("slangc".into()))
+        .arg(&shader_path)
         .args([
-            "src/test_ray.slang",
             "-profile",
             "spirv_1_6",
             "-capability",

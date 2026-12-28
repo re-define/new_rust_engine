@@ -1,8 +1,7 @@
 //! Zero-overhead conversions between backend-agnostic `engine-rhi` types and `ash::vk` / `gpu-allocator`.
 
 mod barriers;
-pub use barriers::BarrierFoldStats;
-pub(crate) use barriers::{build_vk_barriers, build_vk_barriers_with_stats};
+pub(crate) use barriers::{BarrierFoldStats, build_vk_barriers, build_vk_barriers_with_stats};
 
 use ash::vk::{self, Handle};
 use engine_rhi::*;

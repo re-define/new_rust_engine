@@ -216,12 +216,17 @@ impl WorldMemoryArena {
     /// Mutable access to the SoA payload region (excluding `BlockHeader`) while bumping `version`.
     #[inline]
     pub fn block_payload_mut(&mut self, id: BlockId) -> &mut [u8; CHUNK_BLOCK_PAYLOAD_BYTES] {
-        let header = self.header_mut(id);
-        header.version = header.version.wrapping_add(1);
-        // SAFETY: Exclusive borrow; payload is disjoint from the 64-byte header.
+        debug_assert!(
+            self.is_allocated(id),
+            "mutating unallocated BlockId {}",
+            id.0
+        );
+        let ptr = self.block_ptr(id);
+        // SAFETY: Exclusive borrow; block is 64-byte aligned and payload is disjoint from header.
         unsafe {
-            &mut *(self.block_ptr(id).add(CHUNK_BLOCK_HEADER_BYTES)
-                as *mut [u8; CHUNK_BLOCK_PAYLOAD_BYTES])
+            let header = &mut *(ptr as *mut BlockHeader);
+            header.version = header.version.wrapping_add(1);
+            &mut *(ptr.add(CHUNK_BLOCK_HEADER_BYTES) as *mut [u8; CHUNK_BLOCK_PAYLOAD_BYTES])
         }
     }
 
@@ -234,10 +239,19 @@ impl WorldMemoryArena {
 
     #[inline]
     pub fn block_bytes_mut(&mut self, id: BlockId) -> &mut [u8; CHUNK_BLOCK_BYTES] {
+        debug_assert!(
+            self.is_allocated(id),
+            "mutating unallocated BlockId {}",
+            id.0
+        );
         // Any writer invalidates derived data, including transform/tag-only edits.
-        let header = self.header_mut(id);
-        header.version = header.version.wrapping_add(1);
-        self.block_metadata_mut(id)
+        let ptr = self.block_ptr(id);
+        // SAFETY: Exclusive borrow of arena; block is 64-byte aligned.
+        unsafe {
+            let header = &mut *(ptr as *mut BlockHeader);
+            header.version = header.version.wrapping_add(1);
+            &mut *(ptr as *mut [u8; CHUNK_BLOCK_BYTES])
+        }
     }
 
     /// Only for non-renderable simulation metadata. All edits to row identity,

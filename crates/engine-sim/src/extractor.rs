@@ -106,9 +106,8 @@ impl WorldExtractor for RvtExtractor {
     }
 
     fn extract(&mut self, world: &mut World, ctx: &mut ExtractContext<'_>) -> Result<()> {
-        if let Some(mut rvt) = world.remove_resource::<RvtWorld>() {
+        if let Some(rvt) = world.resource_mut::<RvtWorld>() {
             let packet = rvt.drain_frame_packet(ctx.camera.world_pos);
-            world.insert_resource(rvt);
             ctx.extensions.insert(packet);
         }
         Ok(())

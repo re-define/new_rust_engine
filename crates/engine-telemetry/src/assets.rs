@@ -25,14 +25,6 @@ impl AssetOriginKind {
             Self::Procedural => "PROC",
         }
     }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Local => "Local",
-            Self::External => "External",
-            Self::Procedural => "Procedural",
-        }
-    }
 }
 
 /// Asset category shown in the Studio Asset Manager and Preview Sub-Window.
@@ -56,15 +48,6 @@ impl AssetCategory {
             Self::Skeleton => "SKEL",
         }
     }
-
-    pub const fn plural_label(self) -> &'static str {
-        match self {
-            Self::Mesh => "Meshes",
-            Self::Material => "Materials",
-            Self::Texture => "Textures",
-            Self::Skeleton => "Skeletons",
-        }
-    }
 }
 
 /// One discoverable scene project folder (containing `scene.json` or an alternate manifest like `combat.json`).
@@ -74,8 +57,6 @@ pub struct SceneProjectEntry {
     pub builder: String,
     pub directory: PathBuf,
     pub manifest_path: PathBuf,
-    pub npcs: usize,
-    pub declared_assets: usize,
     pub is_active: bool,
 }
 
@@ -99,7 +80,6 @@ pub struct SceneAssetSummary {
     pub detail_line: String,
     /// Representative scene material automatically paired when previewing a `Mesh`.
     pub preview_material_id: Option<AssetId>,
-    pub preview_material_name: Option<String>,
     pub file_exists: bool,
 }
 
@@ -110,7 +90,6 @@ pub struct SceneProjectSnapshot {
     pub active_title: String,
     pub active_builder: String,
     pub active_directory: PathBuf,
-    pub active_manifest: PathBuf,
     pub scenes_root: PathBuf,
     pub asset_roots: Vec<PathBuf>,
     pub discovered_scenes: Vec<SceneProjectEntry>,

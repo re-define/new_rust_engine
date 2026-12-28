@@ -45,12 +45,9 @@ impl Temporal {
 
 impl RenderSystem for Temporal {
     fn request_resources(&self, r: &mut RenderRequests<'_>) {
-        // A stationary receiver can be shadowed by a moving off-screen caster.
-        if self.enabled(r.config) {
-            match self {
-                Self::Shadow => {}
-                Self::Reflection => r.occluder_revisions(),
-            }
+        // Off-screen moving occluders invalidate specular history even for stationary receivers.
+        if matches!(self, Self::Reflection) && self.enabled(r.config) {
+            r.occluder_revisions();
         }
     }
 

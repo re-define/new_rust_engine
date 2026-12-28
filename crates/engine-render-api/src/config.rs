@@ -365,7 +365,7 @@ impl RenderConfig {
             };
         anyhow::ensure!(
             supported || !(local || surface),
-            "requested MegaGeometry visibility or surface queries require NV clusters and ray queries"
+            "requested hardware ray visibility or surface queries require VK_KHR_ray_query support"
         );
         Ok(RayDemand {
             primary,
@@ -383,7 +383,7 @@ impl RenderConfig {
             ShadowMode::Mega => {
                 anyhow::ensure!(
                     supported,
-                    "MegaGeometry requires VK_NV_cluster_acceleration_structure and KHR ray queries"
+                    "ray-traced primary shadows require VK_KHR_ray_query support"
                 );
                 Ok(true)
             }

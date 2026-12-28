@@ -40,10 +40,6 @@ impl RvtWorld {
         id
     }
 
-    pub fn volume_count(&self) -> usize {
-        self.volumes.len()
-    }
-
     /// Add a persistent world-space decal/stamp (dirt path, plaza border, moss patch) and dirty its footprint.
     pub fn add_static_stamp(&mut self, vol: RvtVolumeId, stamp: GpuRvtStamp) {
         if self.static_stamps.len() < (MAX_STAMPS as usize / 2) {
@@ -60,7 +56,18 @@ impl RvtWorld {
             .max(1);
         while self.dynamic_stamps.len() >= cap {
             if let Some(evicted) = self.dynamic_stamps.pop_front() {
-                self.pending_dirty.push((vol, evicted.world_dirty_rect()));
+                let rect = evicted.world_dirty_rect();
+                let mask = (evicted.meta[1] + 0.5) as u32;
+                let mut matched = false;
+                for v in 0..self.volumes.len() {
+                    if (mask & (1u32 << (v & 3))) != 0 {
+                        self.pending_dirty.push((RvtVolumeId(v as u16), rect));
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    self.pending_dirty.push((vol, rect));
+                }
             }
         }
         self.pending_dirty.push((vol, stamp.world_dirty_rect()));
@@ -86,13 +93,25 @@ impl RvtWorld {
         }
     }
 
-    /// Clear all dynamic stamps (e.g. on season reset) and dirty their footprints so snow resets cleanly.
+    /// Clear all dynamic stamps targeting `vol` (e.g. on season reset) and dirty their footprints
+    /// so snow/trails reset cleanly without disturbing unrelated RVT volumes.
     pub fn clear_dynamic_stamps(&mut self, vol: RvtVolumeId) {
         if self.dynamic_stamps.is_empty() {
             return;
         }
-        for s in self.dynamic_stamps.drain(..) {
-            self.pending_dirty.push((vol, s.world_dirty_rect()));
+        let bit = 1u32 << (vol.0 & 3);
+        let mut removed = Vec::new();
+        self.dynamic_stamps.retain(|st| {
+            let mask = (st.meta[1] + 0.5) as u32;
+            if (mask & bit) != 0 {
+                removed.push(st.world_dirty_rect());
+                false
+            } else {
+                true
+            }
+        });
+        for rect in removed {
+            self.pending_dirty.push((vol, rect));
         }
     }
 
@@ -295,6 +314,11 @@ impl RuntimeVirtualTexture {
     #[inline]
     pub fn take_page_table_dirty(&mut self) -> bool {
         std::mem::take(&mut self.page_table_dirty)
+    }
+
+    #[inline]
+    pub fn mark_page_table_dirty(&mut self) {
+        self.page_table_dirty = true;
     }
 
     #[inline]

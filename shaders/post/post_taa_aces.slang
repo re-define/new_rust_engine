@@ -3,6 +3,7 @@
 // candidate change signal and is consumed here, never copied to history.
 import core.common;
 #include "core/camera_response.slang"
+#include "core/lighting_exposure.slang"
 
 struct PostPush {
     uint64_t camera_bda;
@@ -246,13 +247,7 @@ void cs_tonemap(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 g
     float2 texSize = float2(pc.width, pc.height);
     float2 uv = (float2(tid.xy) + 0.5) / texSize;
 
-    float ev = cam.camera_response.x;
-    if (pc.exposure_bda != 0) {
-        uint* exp_buf = (uint*)pc.exposure_bda;
-        if (exp_buf[67] == cam.screen_and_counts.w + 1 && isfinite(asfloat(exp_buf[64]))) {
-            ev = asfloat(exp_buf[64]);
-        }
-    }
+    float ev = resolvedExposureEv(cam, pc.exposure_bda);
 
     // True Post-TAA Contrast Adaptive Sharpening from LDS tile: exposure-normalized contrast +
     // clamped to local `[nbMin, nbMax]` to eliminate dark/bright ringing halos!

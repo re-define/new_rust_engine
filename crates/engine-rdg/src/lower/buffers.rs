@@ -33,28 +33,6 @@ fn release_buffer_region(users: &mut Vec<AliasBufferOccupant>, claimed: RdgAlias
     }
 }
 
-fn ranges_overlap(
-    a_off: DeviceSize,
-    a_sz: DeviceSize,
-    b_off: DeviceSize,
-    b_sz: DeviceSize,
-) -> bool {
-    if a_sz == 0 || b_sz == 0 {
-        return false;
-    }
-    let a_end = if a_sz == WHOLE_SIZE {
-        u64::MAX
-    } else {
-        a_off.saturating_add(a_sz)
-    };
-    let b_end = if b_sz == WHOLE_SIZE {
-        u64::MAX
-    } else {
-        b_off.saturating_add(b_sz)
-    };
-    a_off < b_end && b_off < a_end
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn lower_buffer_accesses(
     buffers: &mut [BufferStateTrack],
@@ -180,7 +158,7 @@ pub(super) fn lower_buffer_accesses(
             let mut needs_bar = false;
             let mut any_overlap = false;
             for sub in &btrack.subranges {
-                if !ranges_overlap(sub.offset, sub.size, br.offset, br.size) {
+                if !RdgBufferRange::range(br.id, br.usage, sub.offset, sub.size).overlaps(br) {
                     continue;
                 }
                 any_overlap = true;

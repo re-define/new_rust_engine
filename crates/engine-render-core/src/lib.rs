@@ -73,7 +73,7 @@ pub use rdg::{
 pub use signals::{
     CameraLightGrid, ComputeBuffer, DiffuseExitance, DiffuseSignal, DirectionalCache,
     ExposureState, FilteredShadow, LightingCacheFrame, PixelHistory, ScreenProbeSeeds,
-    SkyLutDirtyKey, SkyResources, SkySpecular, SkyState, SpecularSignal, VsmResources,
+    SkyLutDirtyKey, SkyResources, SkySpecular, SkyState, SpecularSignal,
 };
 pub use snapshot::{
     CAMERA_FLAG_RESET_HISTORY, CameraSnapshot, FAR_SHADOW_MIN_RADIUS_M, GpuAssemblyPart,

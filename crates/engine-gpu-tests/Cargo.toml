@@ -23,7 +23,6 @@ glam.workspace = true
 raw-window-handle.workspace = true
 render-ngx.workspace = true
 scene-afterlight = { path = "../../scenes/afterlight" }
-scene-meadow = { path = "../../scenes/meadow" }
 serde_json.workspace = true
 tempfile.workspace = true
 

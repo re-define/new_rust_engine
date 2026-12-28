@@ -244,26 +244,33 @@ impl AssetRegistry {
         }
     }
 
-    /// Insert or replace an asset under a stable key/path and return its typed `AssetHandle<T>`.
-    pub fn insert_named<T: Asset>(&self, key: &str, asset: T) -> AssetHandle<T> {
+    fn insert_named_inner<T: Asset>(
+        &self,
+        key: &str,
+        source_path: Option<PathBuf>,
+        asset: T,
+    ) -> AssetHandle<T> {
         let id = AssetId::from_path(key);
-        let handle = self.insert_with_id(id, asset);
-        let mut recs = self.records.write();
-        recs.entry(id)
-            .and_modify(|r| {
-                r.key = key.to_owned();
-                r.type_name = T::TYPE_NAME;
-            })
-            .or_insert_with(|| AssetRecord {
+        // Record fresh provenance BEFORE publishing into storage & change journal so concurrent
+        // readers never observe a newly published asset with missing or stale metadata.
+        self.records.write().insert(
+            id,
+            AssetRecord {
                 id,
                 key: key.to_owned(),
                 type_name: T::TYPE_NAME,
-                source_path: None,
+                source_path,
                 dag_hash: None,
                 cached_vertices: 0,
                 cached_triangles: 0,
-            });
-        handle
+            },
+        );
+        self.insert_with_id(id, asset)
+    }
+
+    /// Insert or replace an asset under a stable key/path and return its typed `AssetHandle<T>`.
+    pub fn insert_named<T: Asset>(&self, key: &str, asset: T) -> AssetHandle<T> {
+        self.insert_named_inner(key, None, asset)
     }
 
     /// Insert or replace a named asset while recording its backing disk path (local or external).
@@ -273,41 +280,12 @@ impl AssetRegistry {
         source_path: impl Into<PathBuf>,
         asset: T,
     ) -> AssetHandle<T> {
-        let handle = self.insert_named(key, asset);
-        self.set_source_path(handle.id, source_path);
-        handle
-    }
-
-    /// Attach or update the disk source path for an existing asset record.
-    pub fn set_source_path(&self, id: AssetId, source_path: impl Into<PathBuf>) {
-        let path = source_path.into();
-        let mut recs = self.records.write();
-        if let Some(rec) = recs.get_mut(&id) {
-            rec.source_path = Some(path);
-        } else {
-            recs.insert(
-                id,
-                AssetRecord {
-                    id,
-                    key: format!("{:#x}", id.0),
-                    type_name: "Unknown",
-                    source_path: Some(path),
-                    dag_hash: None,
-                    cached_vertices: 0,
-                    cached_triangles: 0,
-                },
-            );
-        }
+        self.insert_named_inner(key, Some(source_path.into()), asset)
     }
 
     /// Look up recorded provenance metadata for `id`.
     pub fn record(&self, id: AssetId) -> Option<AssetRecord> {
         self.records.read().get(&id).cloned()
-    }
-
-    /// Snapshot all recorded asset metadata entries.
-    pub fn records(&self) -> Vec<AssetRecord> {
-        self.records.read().values().cloned().collect()
     }
 
     pub fn insert_with_id<T: Asset>(&self, id: AssetId, asset: T) -> AssetHandle<T> {
@@ -357,27 +335,45 @@ impl AssetRegistry {
 
     /// Compact cold CPU geometry arrays on a static `MeshAsset` tagged with
     /// [`crate::MeshCpuRetention::ReleaseAfterGpuUpload`]. Returns freed heap bytes without
-    /// advancing any asset change cursor.
+    /// advancing any asset change cursor, computing the hash and compacted copy outside the
+    /// storage write lock so concurrent `get::<MeshAsset>()` readers never stall.
     pub fn release_mesh_cpu_geometry(&self, id: AssetId) -> usize {
-        let mut freed = 0usize;
-        let mut summary: Option<(u64, u32, u32)> = None;
-        self.compact_in_place::<crate::MeshAsset>(id, |mesh| {
-            let allow_voxels = mesh.flags.contains(crate::MeshFlags::ALLOW_VOXEL_FALLBACK);
-            let hash = crate::compute_paged_dag_hash(mesh, allow_voxels);
-            let verts = mesh.positions.len() as u32;
-            let tris = (mesh.indices.len() / 3) as u32;
-            let (compacted, bytes) = mesh.compacted_without_cpu_geometry()?;
-            freed = bytes;
-            summary = Some((hash, verts, tris));
-            Some(compacted)
-        });
-        if let Some((hash, verts, tris)) = summary {
-            let mut recs = self.records.write();
-            if let Some(rec) = recs.get_mut(&id) {
-                rec.dag_hash = Some(hash);
-                rec.cached_vertices = verts;
-                rec.cached_triangles = tris;
+        let Some(existing) = self.get(AssetHandle::<crate::MeshAsset>::new(id)) else {
+            return 0;
+        };
+        let Some((compacted, freed)) = existing.compacted_without_cpu_geometry() else {
+            return 0;
+        };
+        let allow_voxels = existing
+            .flags
+            .contains(crate::MeshFlags::ALLOW_VOXEL_FALLBACK);
+        let hash = crate::compute_paged_dag_hash(&existing, allow_voxels);
+        let verts = existing.positions.len() as u32;
+        let tris = (existing.indices.len() / 3) as u32;
+        let swapped = {
+            let map = self.storages.read();
+            let Some(storage) = map
+                .get(&TypeId::of::<crate::MeshAsset>())
+                .and_then(|s| s.as_any().downcast_ref::<TypedStorage<crate::MeshAsset>>())
+            else {
+                return 0;
+            };
+            let mut items = storage.items.write();
+            match items.get(&id) {
+                Some(current) if Arc::ptr_eq(current, &existing) => {
+                    items.insert(id, Arc::new(compacted));
+                    true
+                }
+                _ => false,
             }
+        };
+        if !swapped {
+            return 0;
+        }
+        if let Some(rec) = self.records.write().get_mut(&id) {
+            rec.dag_hash = Some(hash);
+            rec.cached_vertices = verts;
+            rec.cached_triangles = tris;
         }
         freed
     }

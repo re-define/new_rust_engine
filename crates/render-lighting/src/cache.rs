@@ -229,7 +229,9 @@ impl RenderSystem for LightingCache {
                 )
             }
             Direct => {
-                env.read_clouds(bb, &mut images);
+                if ray {
+                    env.read_clouds(bb, &mut images);
+                }
                 buffers.push((vertices.id, Both));
                 (
                     "DirectWorldCache",

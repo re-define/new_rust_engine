@@ -217,6 +217,7 @@ pub(crate) struct CachedComputeBuffer {
 pub struct FrameRenderTargets {
     pub(crate) compute_buffers: std::sync::Mutex<HashMap<&'static str, CachedComputeBuffer>>,
     /// Runtime type guard ensuring two features never alias a named buffer with incompatible element types.
+    #[cfg(debug_assertions)]
     pub(crate) compute_buffer_types: std::sync::Mutex<HashMap<&'static str, std::any::TypeId>>,
     /// Pass-level dynamically aliased single-frame scratch buffers (shared linear `TransientMemoryHeap`).
     pub(crate) transient_buffers: std::sync::Mutex<TransientBufferPool>,
@@ -257,6 +258,7 @@ impl FrameRenderTargets {
     ) {
         let Self {
             compute_buffers,
+            #[cfg(debug_assertions)]
             compute_buffer_types: _,
             transient_buffers,
             width: _,
@@ -331,11 +333,13 @@ impl FrameRenderTargets {
         if expired.is_empty() {
             return;
         }
+        #[cfg(debug_assertions)]
         let mut types = self.compute_buffer_types.lock().unwrap();
         for name in expired {
             if let Some(entry) = pool.remove(name) {
                 deletions.push(retire_timeline, entry.buffer);
             }
+            #[cfg(debug_assertions)]
             types.remove(name);
         }
     }
@@ -650,6 +654,7 @@ impl FrameRenderTargets {
             display_height: display[1],
             guides: crate::reconstruction::GuideImages::allocate(&device, bindless, resolve)?,
             compute_buffers: Default::default(),
+            #[cfg(debug_assertions)]
             compute_buffer_types: Default::default(),
             transient_buffers: Default::default(),
             gbuf_normal,

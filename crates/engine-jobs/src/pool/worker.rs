@@ -162,10 +162,6 @@ impl PoolShared {
         }
     }
 
-    pub(crate) fn enqueue_batch(&self, jobs: impl IntoIterator<Item = JobBox>) {
-        self.enqueue_batch_local_or_global(jobs);
-    }
-
     #[inline]
     pub(crate) fn wake_one(&self) {
         fence(Ordering::SeqCst);

@@ -137,23 +137,26 @@ pub(super) fn record(
         })?;
 
     // Append Coarse-LOD Mesh Shader Cluster DAG Shadow Casters!
-    if dag_active {
+    if dag_active && scene.supports_mesh_shader() {
         let clusters = env.transient_buffer_typed(
             rdg,
             tri_key,
             GpuSceneCache::MAX_SHADOW_CLUSTERS as u64,
         )?;
+        let has_voxels = scene.has_voxel_bricks();
         buffer_accesses.extend([
             (
                 rdg.track_buffer(fb.cluster_args_buf.handle),
                 RdgBufferUsage::IndirectAndGraphicsRead,
             ),
             (clusters.id, RdgBufferUsage::GraphicsStorageRead),
-            (
+        ]);
+        if has_voxels {
+            buffer_accesses.push((
                 rdg.track_buffer(bricks.handle),
                 RdgBufferUsage::GraphicsStorageRead,
-            ),
-        ]);
+            ));
+        }
         let rec = env.begin_secondary(0, depth_format, sm_ext)?;
         let pc = ClusterShadowPush {
             raster,
@@ -174,7 +177,7 @@ pub(super) fn record(
         rec.draw_mesh_tasks_indirect(fb.cluster_args_buf.handle, u64::from(tri) * 4, 1, 16);
 
         // UE 5.7 VSM Nanite Voxels: Near & Far Cascade `4×4×4` Sparse Voxel Brick Shadow DDA!
-        {
+        if has_voxels {
             let bpc = BrickShadowPush {
                 raster,
                 camera_bda: cam_bda,

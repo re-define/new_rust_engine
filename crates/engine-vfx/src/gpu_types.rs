@@ -1,5 +1,5 @@
-//! GPU ABI structs shared between `engine-vfx` (CPU packet compiler), `engine-render-core`
-//! (frame snapshot & buffer uploads), and `shaders/effects/niagara_*.slang` (GPU Compute & Raster).
+//! GPU ABI structs shared between `engine-vfx` (CPU packet compiler), `render-effects`
+//! (GPU buffer uploads & indirect dispatches), and `shaders/effects/niagara_*.slang`.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -164,11 +164,5 @@ impl VfxFramePacket {
             || !self.spawns.is_empty()
             || !self.ribbon_quads.is_empty()
             || self.max_particle_life_remaining_s > 0.0
-    }
-
-    /// True when this packet has neither GPU particle/ribbon work nor dynamic VFX lights.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        !self.has_gpu_work() && self.dynamic_lights.is_empty()
     }
 }

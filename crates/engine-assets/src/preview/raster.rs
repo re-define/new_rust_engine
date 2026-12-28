@@ -582,14 +582,21 @@ fn sample_tex_bilinear(tex: &TextureAsset, uv: Vec2) -> Vec4 {
         let xi = x.rem_euclid(w) as usize;
         let yi = y.rem_euclid(h) as usize;
         let i = (yi * tex.width as usize + xi) * 4;
-        let r = tex.rgba8[i] as f32 / 255.0;
-        let g = tex.rgba8[i + 1] as f32 / 255.0;
-        let b = tex.rgba8[i + 2] as f32 / 255.0;
-        let a = tex.rgba8[i + 3] as f32 / 255.0;
+        let a = tex.rgba8[i + 3] as f32 * (1.0 / 255.0);
         if tex.srgb {
-            Vec4::new(srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), a)
+            Vec4::new(
+                crate::bcn::srgb_u8_to_linear(tex.rgba8[i]),
+                crate::bcn::srgb_u8_to_linear(tex.rgba8[i + 1]),
+                crate::bcn::srgb_u8_to_linear(tex.rgba8[i + 2]),
+                a,
+            )
         } else {
-            Vec4::new(r, g, b, a)
+            Vec4::new(
+                tex.rgba8[i] as f32 * (1.0 / 255.0),
+                tex.rgba8[i + 1] as f32 * (1.0 / 255.0),
+                tex.rgba8[i + 2] as f32 * (1.0 / 255.0),
+                a,
+            )
         }
     };
     let c00 = fetch(x0, y0);
@@ -597,25 +604,6 @@ fn sample_tex_bilinear(tex: &TextureAsset, uv: Vec2) -> Vec4 {
     let c01 = fetch(x0, y0 + 1);
     let c11 = fetch(x0 + 1, y0 + 1);
     c00.lerp(c10, fx).lerp(c01.lerp(c11, fx), fy)
-}
-
-#[inline]
-pub(super) fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-#[inline]
-pub(super) fn linear_to_srgb(c: f32) -> f32 {
-    let x = c.clamp(0.0, 1.0);
-    if x <= 0.0031308 {
-        x * 12.92
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    }
 }
 
 #[inline]
@@ -631,17 +619,19 @@ fn aces_tonemap(x: Vec3) -> Vec3 {
 
 #[inline]
 pub(super) fn linear_to_bgra(c: Vec3) -> [u8; 4] {
-    let r = (linear_to_srgb(c.x) * 255.0).round().clamp(0.0, 255.0) as u8;
-    let g = (linear_to_srgb(c.y) * 255.0).round().clamp(0.0, 255.0) as u8;
-    let b = (linear_to_srgb(c.z) * 255.0).round().clamp(0.0, 255.0) as u8;
-    [b, g, r, 255]
+    [
+        crate::bcn::linear_to_srgb_u8(c.z),
+        crate::bcn::linear_to_srgb_u8(c.y),
+        crate::bcn::linear_to_srgb_u8(c.x),
+        255,
+    ]
 }
 
 #[inline]
 fn linear_from_bgra(p: [u8; 4]) -> Vec3 {
     Vec3::new(
-        srgb_to_linear(p[2] as f32 / 255.0),
-        srgb_to_linear(p[1] as f32 / 255.0),
-        srgb_to_linear(p[0] as f32 / 255.0),
+        crate::bcn::srgb_u8_to_linear(p[2]),
+        crate::bcn::srgb_u8_to_linear(p[1]),
+        crate::bcn::srgb_u8_to_linear(p[0]),
     )
 }

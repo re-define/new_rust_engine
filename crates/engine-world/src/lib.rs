@@ -11,7 +11,7 @@ pub use ecs::{
     KinematicPoseEvent, MaterialComponent, MaterialInstanceComponent, MeshComponent,
     MessageChannel, MessageCursor, NameComponent, ObserverId, OnAdd, OnInsert, OnRemove, OnReplace,
     PageStats, PageView, Phase, PhysicsActivityEvent, PhysicsProxyComponent, QueryBuilder,
-    Relationship, RelationshipTarget, Removed, RemovedEvents, ResMut, ResidencyEvent, Schedule,
+    Relationship, RelationshipTarget, RemovedEvents, ResMut, ResidencyEvent, Schedule,
     ShadowComponent, SkeletonComponent, SkinChildren, SkinComponent, SparseSet, StoragePolicy,
     StructuralEvent, SystemContext, SystemId, SystemSet, TextureOverrideComponent, TintComponent,
     VisibilityComponent, WaveCost, With, Without, WorldFetch, WorldFilter,

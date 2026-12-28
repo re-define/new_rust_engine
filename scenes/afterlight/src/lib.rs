@@ -14,6 +14,16 @@ use glam::{DVec3, IVec3, Quat, Vec3};
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path};
 
+/// Deterministic SplitMix64 PRNG step shared by traffic vehicles and urban pedestrians.
+#[inline]
+pub(crate) fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct District {

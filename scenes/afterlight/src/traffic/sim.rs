@@ -58,46 +58,43 @@ pub(super) struct VehicleAgent {
     pub(super) stall_s: f64,
 }
 
-impl VehicleAgent {
-    fn next_rand(&mut self) -> u64 {
-        self.rng_state = self.rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.rng_state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+fn choose_next_dir(rng_state: &mut u64, at: (i32, i32), in_dir: Dir) -> Dir {
+    let candidates = [
+        (in_dir, 60u32),
+        (in_dir.turn_right(), 24u32),
+        (in_dir.turn_left(), 16u32),
+    ];
+    let mut valid = [(in_dir, 0u32); 3];
+    let mut count = 0usize;
+    let mut total_w = 0u32;
+    for (d, w) in candidates {
+        let (dx, dz) = d.step_grid();
+        let nx = at.0 + dx;
+        let nz = at.1 + dz;
+        if nx.abs() <= GRID_HALF && nz.abs() <= GRID_HALF {
+            valid[count] = (d, w);
+            count += 1;
+            total_w += w;
+        }
     }
+    if count == 0 {
+        return in_dir.opposite();
+    }
+    let roll = (crate::splitmix64(rng_state) as u32) % total_w;
+    let mut acc = 0u32;
+    for &(d, w) in &valid[..count] {
+        acc += w;
+        if roll < acc {
+            return d;
+        }
+    }
+    valid[0].0
+}
 
+impl VehicleAgent {
+    #[inline]
     fn choose_next_dir(&mut self, at: (i32, i32), in_dir: Dir) -> Dir {
-        let candidates = [
-            (in_dir, 60u32),
-            (in_dir.turn_right(), 24u32),
-            (in_dir.turn_left(), 16u32),
-        ];
-        let mut valid = [(in_dir, 0u32); 3];
-        let mut count = 0usize;
-        let mut total_w = 0u32;
-        for (d, w) in candidates {
-            let (dx, dz) = d.step_grid();
-            let nx = at.0 + dx;
-            let nz = at.1 + dz;
-            if nx.abs() <= GRID_HALF && nz.abs() <= GRID_HALF {
-                valid[count] = (d, w);
-                count += 1;
-                total_w += w;
-            }
-        }
-        if count == 0 {
-            return in_dir.opposite();
-        }
-        let roll = (self.next_rand() as u32) % total_w;
-        let mut acc = 0u32;
-        for &(d, w) in &valid[..count] {
-            acc += w;
-            if roll < acc {
-                return d;
-            }
-        }
-        valid[0].0
+        choose_next_dir(&mut self.rng_state, at, in_dir)
     }
 }
 
@@ -793,29 +790,7 @@ pub(super) fn build_initial_segments(
         }
 
         let mut rng_state = 0x517c_c1b7_2722_0a95u64.wrapping_mul((i as u64) + 1);
-        let mut tmp_agent = VehicleAgent {
-            root: EntityId::INVALID,
-            lights: Vec::new(),
-            segment: Segment::Straight {
-                from,
-                to,
-                dir,
-                next_out: dir,
-                s,
-            },
-            speed: 0.0,
-            desired_speed: 10.0,
-            pitch_rad: 0.0,
-            roll_rad: 0.0,
-            lateral_shift: shift,
-            rng_state,
-            pos: DVec3::ZERO,
-            heading,
-            last_chunk: (0, 0),
-            stall_s: 0.0,
-        };
-        let next_out = tmp_agent.choose_next_dir(to, dir);
-        rng_state = tmp_agent.rng_state;
+        let next_out = choose_next_dir(&mut rng_state, to, dir);
         let desired_speed = 9.8 + ((i * 37) % 11) as f64 * 0.55; // 9.8 .. 15.3 m/s (~35..55 km/h)
         out.push((
             Segment::Straight {

@@ -260,17 +260,11 @@ impl MoverComponent {
         }
     }
 
-    /// Hierarchically cancel every active modifier matching `tag` in `registry`
-    /// (e.g. cancelling `"Movement.Stance"` cancels `"Movement.Stance.Crouch"`).
-    pub fn cancel_modifiers_by_tag(
-        &mut self,
-        tag: GameplayTag,
-        registry: &GameplayTagRegistry,
-    ) -> usize {
+    fn cancel_modifiers_where(&mut self, mut predicate: impl FnMut(&ActiveModifier) -> bool) -> usize {
         let mut removed = 0usize;
         let mut i = 0;
         while i < self.modifiers.len() {
-            if self.modifiers[i].matches_tag_hierarchical(tag, registry) {
+            if predicate(&self.modifiers[i]) {
                 let mut active = self.modifiers.remove(i);
                 active
                     .modifier
@@ -286,25 +280,19 @@ impl MoverComponent {
         removed
     }
 
+    /// Hierarchically cancel every active modifier matching `tag` in `registry`
+    /// (e.g. cancelling `"Movement.Stance"` cancels `"Movement.Stance.Crouch"`).
+    pub fn cancel_modifiers_by_tag(
+        &mut self,
+        tag: GameplayTag,
+        registry: &GameplayTagRegistry,
+    ) -> usize {
+        self.cancel_modifiers_where(|m| m.matches_tag_hierarchical(tag, registry))
+    }
+
     /// Cancel every active modifier carrying the exact `GameplayTag` without requiring a registry lookup.
     pub fn cancel_modifiers_by_exact_tag(&mut self, tag: GameplayTag) -> usize {
-        let mut removed = 0usize;
-        let mut i = 0;
-        while i < self.modifiers.len() {
-            if self.modifiers[i].matches_exact_tag(tag) {
-                let mut active = self.modifiers.remove(i);
-                active
-                    .modifier
-                    .on_end(&mut self.state, &mut self.blackboard);
-                removed += 1;
-            } else {
-                i += 1;
-            }
-        }
-        if removed > 0 {
-            self.refresh_modifier_blackboard();
-        }
-        removed
+        self.cancel_modifiers_where(|m| m.matches_exact_tag(tag))
     }
 
     /// Drain collected dynamic-body reaction impulses to submit into `PhysicsInputBuffer::impulses`.

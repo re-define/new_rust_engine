@@ -237,29 +237,24 @@ impl Geometry<'_> {
             cluster_deferred
         };
         let has_voxels = self.scene.has_voxel_bricks();
-        let (brick_vis_id, brick_vis_bda, brick_soft_id, brick_soft_bda, max_vis_brick, soft_cap) =
-            if has_voxels {
-                let hv = self.transient(
-                    buf::VIS_BRICK_VIS_UNSORTED,
-                    GpuSceneCache::MAX_BRICK_JOBS as u64,
-                )?;
-                let sw = self.transient(
-                    buf::VIS_BRICK_SOFT_UNSORTED,
-                    GpuSceneCache::MAX_SOFT_BRICKS as u64,
-                )?;
-                (
-                    hv.id,
-                    hv.address,
-                    sw.id,
-                    sw.address,
-                    GpuSceneCache::MAX_BRICK_JOBS as u32,
-                    GpuSceneCache::MAX_SOFT_BRICKS as u32,
-                )
-            } else {
-                let dummy = &self.fb.brick_vis_pass1_buf;
-                let id = self.gpu.track_buffer(dummy.handle);
-                (id, dummy.device_address, id, dummy.device_address, 0, 0)
-            };
+        let (brick_vis, brick_soft, max_vis_brick, soft_cap) = if has_voxels {
+            let hv = self.transient(
+                buf::VIS_BRICK_VIS_UNSORTED,
+                GpuSceneCache::MAX_BRICK_JOBS as u64,
+            )?;
+            let sw = self.transient(
+                buf::VIS_BRICK_SOFT_UNSORTED,
+                GpuSceneCache::MAX_SOFT_BRICKS as u64,
+            )?;
+            (
+                Some(hv),
+                Some(sw),
+                GpuSceneCache::MAX_BRICK_JOBS as u32,
+                GpuSceneCache::MAX_SOFT_BRICKS as u32,
+            )
+        } else {
+            (None, None, 0, 0)
+        };
 
         let (fb, scene) = (self.fb, self.scene);
         let (t, lists) = (&scene.viewport.targets, phase.lists(fb));
@@ -272,11 +267,15 @@ impl Geometry<'_> {
             out_deferred_bda: cluster_deferred.address,
             out_vis_tri_bda: lists.triangles.device_address,
             out_soft_tri_bda: lists.soft_triangles.device_address,
-            out_vis_brick_bda: brick_vis_bda,
-            out_soft_brick_bda: brick_soft_bda,
+            out_vis_brick_bda: brick_vis.map_or(0, |b| b.address),
+            out_soft_brick_bda: brick_soft.map_or(0, |b| b.address),
             hiz_bda: t.hiz_pyramid_buf.device_address,
             cluster_args_bda: fb.cluster_args_buf.device_address,
-            depth_buckets_bda: fb.brick_depth_buckets_buf.device_address,
+            depth_buckets_bda: if has_voxels {
+                fb.brick_depth_buckets_buf.device_address
+            } else {
+                0
+            },
             materials_bda: scene.world.material_table_buf.device_address,
             hiz_width: layout.mip0_width,
             hiz_height: layout.mip0_height,
@@ -324,17 +323,17 @@ impl Geometry<'_> {
                 ComputeStorageWrite,
             ),
             (
-                self.gpu.track_buffer(fb.brick_depth_buckets_buf.handle),
-                ComputeStorageReadWrite,
-            ),
-            (
                 self.gpu.track_buffer(fb.cluster_args_buf.handle),
                 ComputeStorageReadWrite,
             ),
         ];
-        if has_voxels {
-            buffers.push((brick_vis_id, ComputeStorageWrite));
-            buffers.push((brick_soft_id, ComputeStorageWrite));
+        if let (Some(hv), Some(sw)) = (brick_vis, brick_soft) {
+            buffers.push((
+                self.gpu.track_buffer(fb.brick_depth_buckets_buf.handle),
+                ComputeStorageReadWrite,
+            ));
+            buffers.push((hv.id, ComputeStorageWrite));
+            buffers.push((sw.id, ComputeStorageWrite));
         }
         if phase == Phase::Main {
             buffers.push((cluster_deferred.id, ComputeStorageWrite));

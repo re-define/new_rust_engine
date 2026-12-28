@@ -61,7 +61,8 @@ void cs_prefilter_down(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
     float inv_exp = 1.0;
     if (pc.camera_bda != 0) {
         GpuCamera cam = *(GpuCamera*)pc.camera_bda;
-        inv_exp = 1.0 / max(lightingExposure(cam, pc.exposure_bda, false), 1e-4);
+        float ev = resolvedExposureEv(cam, pc.exposure_bda);
+        inv_exp = 1.0 / max(exp2(clamp(ev, -12.0, 12.0)), 1e-4);
     }
     float thresh = pc.threshold * inv_exp;
     float knee = pc.knee * inv_exp;

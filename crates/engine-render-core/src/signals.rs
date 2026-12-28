@@ -194,14 +194,6 @@ impl ComputeBuffer {
     }
 }
 
-/// Frame-local RDG handles published by `render-shadow` ONLY when VSM is active.
-/// When ray-traced primary shadows are active, VSM allocates zero GPU memory.
-#[derive(Clone, Copy)]
-pub struct VsmResources {
-    pub pool: RdgImageId,
-    pub far_map: RdgImageId,
-}
-
 /// Frame-local RDG handles for the fixed-resolution SkyAtmosphere LUTs and L2 SH irradiance.
 #[derive(Clone, Copy)]
 pub struct SkyResources {

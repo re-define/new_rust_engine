@@ -89,7 +89,6 @@ impl RenderSystem for Transmission {
             pc.queue = work.address;
             // In-place glass update on `bb.resolved_lighting`: opaque pixels are untouched!
             pc.lighting = u32::MAX;
-            pc.output = rdg.image_info(bb.resolved_lighting).storage_slot;
             env.reset_indirect_queues(rdg, "ResetTransmissionWork", RdgQueue::Graphics, &[work])?;
 
             // Stage 1: Compact clear-medium glass pixels (zero opaque RGBA16F copy!).

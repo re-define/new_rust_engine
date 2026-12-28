@@ -3,7 +3,7 @@
 - **所属层级**：Layer 4 — 纯 CPU 仿真、运行时组装与工具链层（Standalone GPU Integration & Optical Contract Test Suite）
 - **Crate 路径**：`crates/engine-gpu-tests`
 - **编译特性**：`dlss = ["render-ngx/sdk"]`
-- **工作区依赖**：**生产 `[dependencies]` 为空**（由 CI `module_boundaries.rs` 强制守护，且任何其他 Crate 严禁反向依赖 `engine-gpu-tests`）；所有真机端到端测试依赖集中于 `[dev-dependencies]`（`engine-core`、`engine-assets`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-render-api`、`engine-render-core`、`engine-rhi-vulkan`、`engine-sim`、`engine-runtime`、`engine-harness`、`render-ngx`、`scene-afterlight`、`scene-meadow`）。
+- **工作区依赖**：**生产 `[dependencies]` 为空**（由 CI `module_boundaries.rs` 强制守护，且任何其他 Crate 严禁反向依赖 `engine-gpu-tests`）；所有真机端到端测试依赖集中于 `[dev-dependencies]`（`engine-core`、`engine-assets`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-render-api`、`engine-render-core`、`engine-rhi-vulkan`、`engine-runtime`、`engine-harness`、`render-ngx`、`scene-afterlight`）。
 
 ---
 

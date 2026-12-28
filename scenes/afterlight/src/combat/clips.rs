@@ -624,7 +624,3 @@ pub(super) fn append_combat_clips(bank: &mut MotionBank) {
     let (poses, rots) = bake_combat_clip(bank, 1.15, &stagger_keys, Vec2::ZERO);
     bank.append_procedural_clip("combat_stagger", false, poses, &rots);
 }
-
-// =============================================================================
-// 3. Choreographed Hero & Rival Agent Behaviors + Niagara VFX Director System
-// =============================================================================

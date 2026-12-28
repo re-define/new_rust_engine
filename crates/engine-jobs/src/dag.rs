@@ -478,7 +478,7 @@ impl<'scope, 'env> ScopedJobGraph<'scope, 'env> {
             .filter_map(|(i, &d)| (d == 0).then_some(i))
             .filter_map(|root| make_node_job(&self.shared, &dag, root))
             .collect();
-        self.shared.enqueue_batch(root_jobs);
+        self.shared.enqueue_batch_local_or_global(root_jobs);
 
         drop(guard);
         if let Some(panic) = latch.take_panic() {

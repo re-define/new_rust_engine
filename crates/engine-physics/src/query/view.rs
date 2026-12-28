@@ -205,13 +205,14 @@ impl PhysicsSceneQuery for QueryView<'_> {
         let p = &self.world.dynamics.proxies[loc.slot as usize];
         let (before, after) = match (p.samples, substep.map(|s| s as usize).or(self.step)) {
             (Some(start), Some(step)) => {
-                let prev = if step == 0 {
+                let clamped = step.min(self.world.intermediate_steps);
+                let prev = if clamped == 0 {
                     p.prev_pose
                 } else {
-                    self.world.samples[start + step - 1]
+                    self.world.samples[start + clamped - 1]
                 };
-                let cur = if step < self.world.intermediate_steps {
-                    self.world.samples[start + step]
+                let cur = if clamped < self.world.intermediate_steps {
+                    self.world.samples[start + clamped]
                 } else {
                     p.pose
                 };

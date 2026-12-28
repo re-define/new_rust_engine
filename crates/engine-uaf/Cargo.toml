@@ -15,4 +15,4 @@ serde_json.workspace = true
 [dev-dependencies]
 engine-mover.workspace = true
 engine-physics.workspace = true
-tempfile = "3"
+tempfile.workspace = true

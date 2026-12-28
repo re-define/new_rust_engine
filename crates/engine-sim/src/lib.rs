@@ -48,8 +48,7 @@ pub use scene::{
     AuditShot, CelestialFrame, CpuSceneContext, LoadedProjectAsset, ProjectAssetBindings,
     SceneAssetEntry, SceneAssetKind, SceneBuilder, SceneClock, SceneHost, ScenePackage,
     ScenePlacement, SceneRegistry, classify_asset_origin, copy_asset_into_project,
-    create_new_project, display_path_string, infer_asset_id, load_declared_asset,
-    normalize_manifest_path, register_project_builder, resolve_asset_path, spawn_placement,
+    create_new_project, infer_asset_id, load_declared_asset, normalize_manifest_path, register_project_builder, resolve_asset_path, spawn_placement,
     spawn_single_mesh_instance,
 };
 pub use sim_runtime::{

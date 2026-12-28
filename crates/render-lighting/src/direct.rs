@@ -394,9 +394,8 @@ struct FilterLightVisibilityPush {
     votes: u64,
     history: u64,
 }
-const _: () = assert!(
-    std::mem::size_of::<FilterLightVisibilityPush>()
-        == crate::pipelines::shaders::FILTER_LIGHT_VISIBILITY_COMP_PUSH_BYTES
+engine_render_core::assert_push_abi!(FilterLightVisibilityPush =>
+    crate::pipelines::shaders::FILTER_LIGHT_VISIBILITY_COMP_PUSH_BYTES,
 );
 
 /// Publish the cross-tile union for the next frame. No shading stage

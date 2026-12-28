@@ -83,6 +83,7 @@ struct NiagaraUploads {
     emitters_buf: [RenderBuffer; 2],
     spawns_buf: [RenderBuffer; 2],
     ribbons_buf: [RenderBuffer; 2],
+    ribbon_scratch: Vec<GpuVfxRibbonQuad>,
 }
 
 /// Persistent GPU particle pool & double-buffered upload ring stored inside `FeatureStorage`.
@@ -175,6 +176,7 @@ impl NiagaraGpuState {
                     emitters_buf: upload_pair("NiagaraEmitters", emitters_bytes)?,
                     spawns_buf: upload_pair("NiagaraSpawns", spawns_bytes)?,
                     ribbons_buf: upload_pair("NiagaraRibbons", ribbons_bytes)?,
+                    ribbon_scratch: Vec::new(),
                 }),
                 initialized: AtomicBool::new(false),
                 ping_parity: AtomicU32::new(0),
@@ -241,7 +243,8 @@ impl RenderSystem for NiagaraStage {
                     ribbon_add_count,
                     ribbon_alpha_count,
                 ) = {
-                    let mut uploads = state.uploads.lock().unwrap();
+                    let mut uploads_guard = state.uploads.lock().unwrap();
+                    let uploads = &mut *uploads_guard;
                     if emitter_count > 0 {
                         uploads.emitters_buf[slot].write_mapped(
                             0,
@@ -257,22 +260,23 @@ impl RenderSystem for NiagaraStage {
                     let (mut add_cnt, mut alpha_cnt) = (0u32, 0u32);
                     if ribbon_count > 0 {
                         // Partition ribbons into additive `[0..add_cnt)` and premultiplied smoke
-                        // `[add_cnt..ribbon_count)` (`VFX_RIBBON_SMOKE == 3`) so smoke trails alpha-blend.
-                        let mut partitioned = Vec::with_capacity(ribbon_count);
+                        // `[add_cnt..ribbon_count)` so smoke trails alpha-blend without per-frame heap alloc.
+                        const SMOKE_STYLE: u32 = engine_vfx::VfxRibbonStyle::SmokeTrail as u32;
+                        uploads.ribbon_scratch.clear();
                         for q in &vfx.ribbon_quads[..ribbon_count] {
-                            if (q.params[0].round() as u32) != 3 {
-                                partitioned.push(*q);
+                            if (q.params[0].round() as u32) != SMOKE_STYLE {
+                                uploads.ribbon_scratch.push(*q);
                                 add_cnt += 1;
                             }
                         }
                         for q in &vfx.ribbon_quads[..ribbon_count] {
-                            if (q.params[0].round() as u32) == 3 {
-                                partitioned.push(*q);
+                            if (q.params[0].round() as u32) == SMOKE_STYLE {
+                                uploads.ribbon_scratch.push(*q);
                                 alpha_cnt += 1;
                             }
                         }
-                        uploads.ribbons_buf[slot]
-                            .write_mapped(0, bytemuck::cast_slice(&partitioned))?;
+                        let scratch_bytes = bytemuck::cast_slice(&uploads.ribbon_scratch);
+                        uploads.ribbons_buf[slot].write_mapped(0, scratch_bytes)?;
                     }
                     (
                         uploads.emitters_buf[slot].handle,

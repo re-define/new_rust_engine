@@ -45,7 +45,7 @@ crates/render-post/
 $$E_{t} = E_{\text{target}} + (E_{t-1} - E_{\text{target}})\exp(-k\,\Delta t), \qquad k = \begin{cases} 1.8, & \text{变亮} \\ 2.6, & \text{变暗} \end{cases}$$
 
 ### 3.3 曝光自适应 5 象限 Karis Bloom、LDS Tonemap 与风格化高饱和半影
-- **曝光自适应 5 象限独立 Karis 加权与 LDS 预载**：Mip 0 经 `BloomPush`（56 B）读取当前自动曝光因子，先按曝光空间缩放自适应阈值、软膝与保色相萤火虫上限，再将 13-tap 采样拆为 5 个重叠 $2\times 2$ 象限独立乘上逆亮度权重 $w_k = \frac{1}{1 + Y_k}$ 合成；上下采样阶段采用 `10×10` / `9×9` LDS 瓦片预载减少纹素重复读取。
+- **曝光自适应 5 象限独立 Karis 加权与 LDS 预载**：`BloomPrefilterDownMip0` 显式声明读取 `prod::Exposure::NAME` 并与 `cs_tonemap` 共享 `lighting_exposure.slang::resolvedExposureEv`（读取本帧 `ExposureAdapt` 已更新的 `stamp == frame + 1` 自适应 EV），先按曝光空间缩放自适应阈值、软膝与保色相萤火虫上限，再将 13-tap 采样拆为 5 个重叠 $2\times 2$ 象限独立乘上逆亮度权重 $w_k = \frac{1}{1 + Y_k}$ 合成；上下采样阶段采用 `10×10` / `9×9` LDS 瓦片预载减少纹素重复读取。
 - **风格化半影（`M_PP_SaturatedPenumbra`）与曝光归一化钳制 CAS**：`cs_tonemap` 采用 `10×10` LDS 预载重构色，将渲染分辨率 `GBuf_Albedo` 精确映射至显示像素并跳过 `SHADING_EMITTER` 自发光体，分离照明强度比并在明暗过渡带注入高饱和冷暖艺术色相偏移后乘回反照率；随后在曝光归一化空间执行防过冲钳制 5-tap CAS 锐化与 ACES Filmic sRGB 输出。`DebugViewPass` 仅在内置视图 `1..=7` 范围内派发。
 
 ---

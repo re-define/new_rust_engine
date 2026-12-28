@@ -239,14 +239,7 @@ impl RdgBufferUsage {
                 },
                 AccessFlags::TRANSFER_READ,
             ),
-            Self::TransferDst => (
-                if is_transfer {
-                    StageFlags::COPY
-                } else {
-                    StageFlags::TRANSFER
-                },
-                AccessFlags::TRANSFER_WRITE,
-            ),
+            Self::TransferDst => (StageFlags::TRANSFER, AccessFlags::TRANSFER_WRITE),
         }
     }
 
@@ -307,20 +300,6 @@ impl RdgImageAccess {
             mip_count: 1,
             base_layer: 0,
             layer_count: 0,
-            aspect: None,
-            full_overwrite: false,
-        }
-    }
-
-    #[inline]
-    pub fn layer(id: RdgImageId, base_layer: u32, layer_count: u32, usage: RdgUsage) -> Self {
-        Self {
-            id,
-            usage,
-            base_mip: 0,
-            mip_count: 0,
-            base_layer,
-            layer_count,
             aspect: None,
             full_overwrite: false,
         }

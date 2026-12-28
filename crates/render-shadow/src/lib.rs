@@ -9,8 +9,7 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
     DispatchSize, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue,
-    RdgUsage, RenderBlackboard, RenderContext, RenderRequests, RenderSystem, VsmResources,
-    cluster_args,
+    RdgUsage, RenderBlackboard, RenderContext, RenderRequests, RenderSystem, cluster_args,
     gpu_scene::{DrawIndexedIndirectCmd, GpuSceneCache},
 };
 use engine_rhi::{
@@ -20,7 +19,7 @@ use engine_rhi::{
 use pipelines::{RayShadowPipeline, VsmPipelines};
 pub use schedule::add_shadow_systems;
 use std::sync::Arc;
-use vsm_state::VsmShadowState;
+use vsm_state::{VsmResources, VsmShadowState};
 
 struct VsmContext {
     vsm: Arc<VsmShadowState>,

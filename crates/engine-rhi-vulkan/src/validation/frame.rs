@@ -333,12 +333,24 @@ impl ResourceFrame {
             .live
             .get(&id)
             .context("resource disappeared during range validation")?;
+        let effective_size = if size == WHOLE_SIZE {
+            ensure!(
+                offset < record.bytes,
+                "frame {} {site:?}: {} #{id} WHOLE_SIZE offset {offset} >= {} bytes",
+                self.frame,
+                record.name,
+                record.bytes
+            );
+            record.bytes - offset
+        } else {
+            size
+        };
         ensure!(
-            size > 0
+            effective_size > 0
                 && offset
-                    .checked_add(size)
+                    .checked_add(effective_size)
                     .is_some_and(|end| end <= record.bytes),
-            "frame {} {site:?}: {} #{id} range [{offset}, +{size}) exceeds {} bytes",
+            "frame {} {site:?}: {} #{id} range [{offset}, +{effective_size}) exceeds {} bytes",
             self.frame,
             record.name,
             record.bytes

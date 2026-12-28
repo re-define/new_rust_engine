@@ -10,7 +10,6 @@ pub type StudioScene = ScenePackage<SceneClock>;
 pub fn catalog() -> Result<SceneRegistry<SceneClock>> {
     let mut registry = SceneRegistry::default();
     scene_afterlight::register(&mut registry)?;
-    scene_meadow::register(&mut registry)?;
     Ok(registry)
 }
 

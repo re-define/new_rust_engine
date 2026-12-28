@@ -226,7 +226,7 @@ impl SeasonController {
         );
         let pen_strength = lerp(lerp(1.55, 1.75, autumn_w), 1.80, winter_w);
 
-        world.insert_resource(GpuStylizedParams {
+        let stylized = GpuStylizedParams {
             penumbra_params: [pen_strength, 0.34, 0.25, 0.60],
             penumbra_color_range: [pen_color[0], pen_color[1], pen_color[2], 1.15],
             shadow_tint_sky: [shd_tint[0], shd_tint[1], shd_tint[2], 1.0],
@@ -234,9 +234,14 @@ impl SeasonController {
             sky_horizon_haze: [horizon[0], horizon[1], horizon[2], lerp(0.76, 0.88, winter_w)],
             cloud_lit_params: [cloud_lit[0], cloud_lit[1], cloud_lit[2], cloud_puff],
             cloud_shadow_drift: [cloud_shd[0], cloud_shd[1], cloud_shd[2], t * 0.012],
-        });
+        };
+        if let Some(res) = world.resource_mut::<GpuStylizedParams>() {
+            *res = stylized;
+        } else {
+            world.insert_resource(stylized);
+        }
 
-        world.insert_resource(GpuWorldSurfaceParams {
+        let world_surface = GpuWorldSurfaceParams {
             triplanar_scales: [0.06, 0.08, 0.07, 0.05],
             coat_altitude: [-12.0, -8.0, winter_w, 1.0],
             coat_tint_rough: [0.88, 0.93, 1.0, 0.36],
@@ -245,15 +250,25 @@ impl SeasonController {
             ground_mask_params: [100.0, 200.0, 0.65, 0.88],
             ground_tint_prop_alt: [1.0, 1.0, 1.0, -12.0],
             weather_and_globals: [0.0, -8.0, 0.0, dt.max(1.0 / 120.0)],
-        });
+        };
+        if let Some(res) = world.resource_mut::<GpuWorldSurfaceParams>() {
+            *res = world_surface;
+        } else {
+            world.insert_resource(world_surface);
+        }
 
-        world.insert_resource(GpuAtmosphereParams {
+        let atmosphere = GpuAtmosphereParams {
             aerial_and_airglow: [horizon[0], horizon[1], horizon[2], 0.22],
             horizon_haze: [36.0, 145.0, 80.0, 0.0],
             cloud_layer: [1250.0, 320.0, 0.0, 1.6],
             cloud_wind: [4.0, 1.0, 6200.0, 0.95],
             atmosphere_globals: [0.18, 0.0, 0.0, 0.0],
-        });
+        };
+        if let Some(res) = world.resource_mut::<GpuAtmosphereParams>() {
+            *res = atmosphere;
+        } else {
+            world.insert_resource(atmosphere);
+        }
 
         if winter_w > 0.35 && self.has_footpath_stamps {
             if let Some(rvt) = world.resource_mut::<RvtWorld>() {

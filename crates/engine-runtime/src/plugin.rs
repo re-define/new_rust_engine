@@ -96,13 +96,6 @@ pub struct UiCommandRegistry {
 }
 
 impl UiCommandRegistry {
-    /// Construct a registry pre-populated with all built-in Studio and engine control commands.
-    pub fn with_builtins() -> Self {
-        let mut reg = Self::default();
-        reg.register_builtins();
-        reg
-    }
-
     /// Register a handler for custom or built-in command type `T` that keeps the runtime alive.
     /// Re-registering the same `T` overrides the previous handler.
     pub fn register<T: Send + Sync + 'static>(
@@ -129,10 +122,6 @@ impl UiCommandRegistry {
                 handler(rt, typed)
             }),
         );
-    }
-
-    pub fn has_handler<T: Send + Sync + 'static>(&self) -> bool {
-        self.handlers.contains_key(&TypeId::of::<T>())
     }
 
     pub fn len(&self) -> usize {
@@ -261,6 +250,7 @@ impl UiCommandRegistry {
             let ext = c.0;
             if ext[0] > 0 && ext[1] > 0 {
                 rt.studio.viewport_extent = ext;
+                rt.reconstruction.resize_native(ext);
                 rt.render_thread.resize_swapchain(ext);
             }
         });

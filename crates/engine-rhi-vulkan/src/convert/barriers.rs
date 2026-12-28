@@ -6,16 +6,9 @@ use engine_rhi::BarrierPlan;
 
 /// Telemetry summary of Sync2 global memory barrier folding (`r.Vulkan.UseMemoryBarrierOpt`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BarrierFoldStats {
+pub(crate) struct BarrierFoldStats {
     pub input_barriers: usize,
     pub output_barriers: usize,
-}
-
-impl BarrierFoldStats {
-    #[inline]
-    pub const fn saved_barriers(self) -> usize {
-        self.input_barriers.saturating_sub(self.output_barriers)
-    }
 }
 
 /// Lower a logical `BarrierPlan` to minimal Vulkan 1.3 Synchronization2 structures using
@@ -180,7 +173,6 @@ mod tests {
         let (mem, img, stats) = build_vk_barriers_with_stats(&plan);
         assert_eq!(stats.input_barriers, 5);
         assert_eq!(stats.output_barriers, 2);
-        assert_eq!(stats.saved_barriers(), 3);
         assert_eq!(mem.len(), 1);
         assert_eq!(img.len(), 1);
         assert_eq!(img[0].old_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);

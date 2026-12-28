@@ -41,7 +41,7 @@ pub use metadata::{
 pub use pages::PageStats;
 pub use presentation::*;
 pub use query_typed::{
-    Added, Changed, ComponentDelta, QueryPage, Removed, RemovedEvents, With, Without, WorldFetch,
+    Added, Changed, ComponentDelta, QueryPage, RemovedEvents, With, Without, WorldFetch,
     WorldFilter,
 };
 pub use relationship::{

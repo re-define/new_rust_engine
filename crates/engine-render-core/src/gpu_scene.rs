@@ -400,7 +400,7 @@ impl GpuSceneCache {
         let assembly_transforms_buf = GpuBuffer::new(
             Arc::clone(&device),
             MemoryClass::Scene,
-            "PersistentAssemblyTransforms_GpuOnly_80B",
+            "PersistentAssemblyTransforms_GpuOnly_64B",
             (Self::MAX_ASSEMBLY_PARTS * std::mem::size_of::<GpuAssemblyPart>()) as u64,
             BufferUsage::STORAGE_BUFFER | BufferUsage::TRANSFER_DST,
             MemoryLocation::GpuOnly,

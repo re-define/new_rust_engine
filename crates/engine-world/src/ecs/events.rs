@@ -248,7 +248,8 @@ impl World {
             }
             StructuralEvent::ActivityChanged { .. } => {}
             StructuralEvent::TransformChanged { entity, tags } => {
-                if let Some(&idx) = self.component::<crate::SpatialIndexed>(entity)
+                if !self.spatial_grid.is_empty()
+                    && let Some(&idx) = self.component::<crate::SpatialIndexed>(entity)
                     && let Some(pos) = self.world_position(entity)
                 {
                     self.spatial_grid.upsert(entity, pos, idx.radius, idx.mask);

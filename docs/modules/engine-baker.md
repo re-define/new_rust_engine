@@ -20,7 +20,7 @@
 ## 2. 依赖关系与真实源码布局
 
 - **`Cargo.toml` 生产依赖**：仅 `anyhow`、`engine-assets`、`engine-jobs`（`[dev-dependencies]`：`tempfile`）。
-- **源码文件**：[`src/lib.rs`](../../crates/engine-baker/src/lib.rs)（导出 `BakeSceneReport`、`OfflineBaker`、`bake_assets_for_registry`、`write_mesh_cost_inventory`、`count_cached_ext`）。
+- **源码文件**：[`src/lib.rs`](../../crates/engine-baker/src/lib.rs)（导出 `BakeSceneReport`、`OfflineBaker`、`write_mesh_cost_inventory`、`count_cached_ext`）。
 
 ---
 
@@ -32,7 +32,7 @@
 
 ### 3.2 公开接口契约
 
-- `OfflineBaker` / `bake_assets_for_registry(assets, workers, baked_dir, vtex_dir, seen_hashes) -> Result<BakeSceneReport>`：
+- `OfflineBaker::bake_registry(&mut self, assets, workers) -> Result<BakeSceneReport>`：
   - `OfflineBaker` 跨多场景同时持有 `.ndag` 与 `.vtex` 双去重集（`seen_dags` + `seen_vtex`），保证多场景共享的相同几何体与纹理贴图均仅烘焙一次；材质纹理槽统一通过单源真值 `MaterialAsset::texture_slots()` 枚举。
   - **离线落盘强保证**：不同于交互式运行时允许缓存写盘失败时回退至内存，`bake_mesh` 强断言 `dag.file_path.is_some()`，任何磁盘写入或校验失败均立刻中断报错。
 

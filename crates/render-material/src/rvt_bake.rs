@@ -51,7 +51,9 @@ struct RvtFinalizePush {
 }
 assert_push_abi!(RvtFinalizePush => shaders::RVT_FINALIZE_COMP_PUSH_BYTES);
 
-const RAST_NAMES: [&str; 32] = [
+const RVT_TILE_PX: u32 = 136;
+
+const RAST_NAMES: [&str; 8] = [
     "RvtRasterTile0",
     "RvtRasterTile1",
     "RvtRasterTile2",
@@ -60,33 +62,9 @@ const RAST_NAMES: [&str; 32] = [
     "RvtRasterTile5",
     "RvtRasterTile6",
     "RvtRasterTile7",
-    "RvtRasterTile8",
-    "RvtRasterTile9",
-    "RvtRasterTile10",
-    "RvtRasterTile11",
-    "RvtRasterTile12",
-    "RvtRasterTile13",
-    "RvtRasterTile14",
-    "RvtRasterTile15",
-    "RvtRasterTile16",
-    "RvtRasterTile17",
-    "RvtRasterTile18",
-    "RvtRasterTile19",
-    "RvtRasterTile20",
-    "RvtRasterTile21",
-    "RvtRasterTile22",
-    "RvtRasterTile23",
-    "RvtRasterTile24",
-    "RvtRasterTile25",
-    "RvtRasterTile26",
-    "RvtRasterTile27",
-    "RvtRasterTile28",
-    "RvtRasterTile29",
-    "RvtRasterTile30",
-    "RvtRasterTile31",
 ];
 
-const FIN_NAMES: [&str; 32] = [
+const FIN_NAMES: [&str; 8] = [
     "RvtFinalizeTile0",
     "RvtFinalizeTile1",
     "RvtFinalizeTile2",
@@ -95,30 +73,6 @@ const FIN_NAMES: [&str; 32] = [
     "RvtFinalizeTile5",
     "RvtFinalizeTile6",
     "RvtFinalizeTile7",
-    "RvtFinalizeTile8",
-    "RvtFinalizeTile9",
-    "RvtFinalizeTile10",
-    "RvtFinalizeTile11",
-    "RvtFinalizeTile12",
-    "RvtFinalizeTile13",
-    "RvtFinalizeTile14",
-    "RvtFinalizeTile15",
-    "RvtFinalizeTile16",
-    "RvtFinalizeTile17",
-    "RvtFinalizeTile18",
-    "RvtFinalizeTile19",
-    "RvtFinalizeTile20",
-    "RvtFinalizeTile21",
-    "RvtFinalizeTile22",
-    "RvtFinalizeTile23",
-    "RvtFinalizeTile24",
-    "RvtFinalizeTile25",
-    "RvtFinalizeTile26",
-    "RvtFinalizeTile27",
-    "RvtFinalizeTile28",
-    "RvtFinalizeTile29",
-    "RvtFinalizeTile30",
-    "RvtFinalizeTile31",
 ];
 
 pub(crate) struct RvtBakeStage;
@@ -136,9 +90,7 @@ impl RenderSystem for RvtBakeStage {
     ) -> Result<()> {
         let scene = env.gpu_scene;
         let bakes = scene.world.rvt.pending_bakes();
-        if bakes.is_empty() {
-            return Ok(());
-        }
+        debug_assert!(!bakes.is_empty());
         let Some([sc_col, sc_nrm, sc_hgt, sc_dep]) = scene.world.rvt.track_scratch_images(rdg) else {
             return Ok(());
         };
@@ -150,8 +102,8 @@ impl RenderSystem for RvtBakeStage {
         let vis_frame_bda = fb.vis_frame_buf.device_address;
         let writers = scene.world.rvt.writers();
         let extent = Extent2D {
-            width: 136,
-            height: 136,
+            width: RVT_TILE_PX,
+            height: RVT_TILE_PX,
         };
         let color_formats = [
             Format::R8G8B8A8Unorm,
@@ -264,8 +216,8 @@ impl RenderSystem for RvtBakeStage {
                 dst_color_u: bake.color_storage_slot,
                 dst_normal_u: bake.normal_storage_slot,
                 dst_height_u: bake.height_storage_slot,
-                phys_origin_x: u32::from(bake.job.phys_tx) * 136,
-                phys_origin_y: u32::from(bake.job.phys_ty) * 136,
+                phys_origin_x: u32::from(bake.job.phys_tx) * RVT_TILE_PX,
+                phys_origin_y: u32::from(bake.job.phys_ty) * RVT_TILE_PX,
                 stamp_count: bake.stamp_count,
                 volume_bit: 1u32 << (bake.volume_idx & 3),
             };
@@ -286,7 +238,11 @@ impl RenderSystem for RvtBakeStage {
                 RdgQueue::Graphics,
                 fin_imgs,
                 fin_bufs,
-                GpuCommand::compute(pipes.rvt_finalize, &fin_pc, [136u32.div_ceil(8), 136u32.div_ceil(8), 1]),
+                GpuCommand::compute(
+                    pipes.rvt_finalize,
+                    &fin_pc,
+                    [RVT_TILE_PX.div_ceil(8), RVT_TILE_PX.div_ceil(8), 1],
+                ),
                 false,
             );
         }

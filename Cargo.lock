@@ -1346,7 +1346,6 @@ dependencies = [
  "raw-window-handle",
  "render-ngx",
  "scene-afterlight",
- "scene-meadow",
  "serde_json",
  "tempfile",
  "windows-sys 0.61.2",

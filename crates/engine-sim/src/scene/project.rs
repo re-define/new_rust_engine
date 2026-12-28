@@ -86,11 +86,9 @@ pub struct ScenePlacement {
 #[derive(Clone)]
 pub enum LoadedProjectAsset {
     Model {
-        resolved_path: PathBuf,
         scene: std::sync::Arc<GltfSceneData>,
     },
     Texture {
-        resolved_path: PathBuf,
         handle: AssetHandle<TextureAsset>,
         /// Auto-created textured showcase material so imported textures can also be placed on a card.
         preview_material: AssetHandle<MaterialAsset>,
@@ -99,17 +97,9 @@ pub enum LoadedProjectAsset {
 }
 
 impl LoadedProjectAsset {
-    pub fn resolved_path(&self) -> &Path {
-        match self {
-            Self::Model { resolved_path, .. } | Self::Texture { resolved_path, .. } => {
-                resolved_path
-            }
-        }
-    }
-
     pub fn owns_asset_id(&self, id: AssetId) -> bool {
         match self {
-            Self::Model { scene, .. } => {
+            Self::Model { scene } => {
                 scene.instances.iter().any(|inst| {
                     inst.mesh.id == id
                         || inst.material.id == id
@@ -120,7 +110,6 @@ impl LoadedProjectAsset {
                 handle,
                 preview_material,
                 preview_mesh,
-                ..
             } => handle.id == id || preview_material.id == id || preview_mesh.id == id,
         }
     }
@@ -134,7 +123,7 @@ pub struct ProjectAssetBindings {
 }
 
 /// Normalize a path for clean cross-platform display & storage (`\` -> `/`).
-pub fn display_path_string(path: &Path) -> String {
+fn display_path_string(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
@@ -180,10 +169,21 @@ pub fn classify_asset_origin(
     source_path: Option<&Path>,
     scene_dir: &Path,
 ) -> (AssetOriginKind, Option<String>) {
+    let canon_dir = canonicalize_base(scene_dir);
+    classify_asset_origin_with_base(source_path, &canon_dir)
+}
+
+pub(crate) fn canonicalize_base(dir: &Path) -> PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|_| clean_lexical(dir))
+}
+
+pub(crate) fn classify_asset_origin_with_base(
+    source_path: Option<&Path>,
+    canon_dir: &Path,
+) -> (AssetOriginKind, Option<String>) {
     let Some(path) = source_path else {
         return (AssetOriginKind::Procedural, None);
     };
-    let canon_dir = std::fs::canonicalize(scene_dir).unwrap_or_else(|_| clean_lexical(scene_dir));
     let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| {
         if path.is_absolute() {
             clean_lexical(path)
@@ -191,7 +191,7 @@ pub fn classify_asset_origin(
             clean_lexical(&canon_dir.join(path))
         }
     });
-    if let Ok(rel) = canon_path.strip_prefix(&canon_dir) {
+    if let Ok(rel) = canon_path.strip_prefix(canon_dir) {
         (AssetOriginKind::Local, Some(display_path_string(rel)))
     } else {
         (
@@ -303,13 +303,31 @@ pub fn copy_asset_into_project(src: &Path, scene_dir: &Path) -> Result<PathBuf> 
                         && !uri.starts_with("data:")
                         && !uri.contains("://")
                     {
-                        let dep_src = src_parent.join(uri);
-                        let dep_dst = assets_dir.join(uri);
+                        let rel_uri = Path::new(uri);
+                        ensure!(
+                            !rel_uri.is_absolute()
+                                && rel_uri
+                                    .components()
+                                    .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+                            "refusing unsafe glTF sibling URI {:?} in {}",
+                            uri,
+                            src.display()
+                        );
+                        let dep_src = src_parent.join(rel_uri);
+                        let dep_dst = assets_dir.join(rel_uri);
                         if dep_src.is_file() && !dep_dst.exists() {
                             if let Some(parent) = dep_dst.parent() {
-                                let _ = std::fs::create_dir_all(parent);
+                                std::fs::create_dir_all(parent).with_context(|| {
+                                    format!("create glTF asset dir {}", parent.display())
+                                })?;
                             }
-                            let _ = std::fs::copy(&dep_src, &dep_dst);
+                            std::fs::copy(&dep_src, &dep_dst).with_context(|| {
+                                format!(
+                                    "copy glTF dependency {} -> {}",
+                                    dep_src.display(),
+                                    dep_dst.display()
+                                )
+                            })?;
                         }
                     }
                 }
@@ -349,7 +367,6 @@ pub fn load_declared_asset(
             let scene = load_gltf_scene(registry, &format!("project::{}", entry.id), &resolved, shading)
                 .with_context(|| format!("load model asset '{}'", entry.id))?;
             Ok(LoadedProjectAsset::Model {
-                resolved_path: resolved,
                 scene: std::sync::Arc::new(scene),
             })
         }
@@ -376,7 +393,6 @@ pub fn load_declared_asset(
             quad.flags = MeshFlags::DAG_ELIGIBLE;
             let mesh = registry.insert_named(&format!("project::tex_mesh::{}", entry.id), quad);
             Ok(LoadedProjectAsset::Texture {
-                resolved_path: resolved,
                 handle,
                 preview_material: mat,
                 preview_mesh: mesh,

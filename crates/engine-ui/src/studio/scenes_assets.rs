@@ -13,7 +13,6 @@ use gpui::{Context, IntoElement, PathPromptOptions, div, prelude::*, px, rgb};
 
 const MAX_RENDERED_ASSET_ROWS: usize = 160;
 
-#[derive(Default)]
 pub(super) struct Panel {
     category: Option<AssetCategory>,
     origin: Option<AssetOriginKind>,
@@ -32,7 +31,7 @@ impl Panel {
     }
 }
 
-fn origin_color(origin: AssetOriginKind) -> u32 {
+pub(super) fn origin_color(origin: AssetOriginKind) -> u32 {
     match origin {
         AssetOriginKind::Local => 0x1e5a38,
         AssetOriginKind::External => 0x7a4c14,
@@ -40,7 +39,7 @@ fn origin_color(origin: AssetOriginKind) -> u32 {
     }
 }
 
-fn category_color(cat: AssetCategory) -> u32 {
+pub(super) fn category_color(cat: AssetCategory) -> u32 {
     match cat {
         AssetCategory::Mesh => 0x234f7a,
         AssetCategory::Material => 0x5c3478,

@@ -95,9 +95,6 @@ impl RenderSystem for ParticleStage {
     ) -> Result<()> {
         let t = &env.gpu_scene.viewport.targets;
         let points = bb.get_custom::<PcgPoints>().copied();
-        if points.is_some_and(|p| p.count == 0) {
-            return Ok(());
-        }
         if matches!(self, Self::Clear) {
             let energy = env.transient_buffer_typed(
                 rdg,

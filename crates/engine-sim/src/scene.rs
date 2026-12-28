@@ -5,11 +5,12 @@ mod project;
 use crate::{NpcAgent, camera::CameraPath};
 use anyhow::{Context, Result, ensure};
 pub use clock::{AuditShot, CelestialFrame, SceneClock};
+pub(crate) use project::{canonicalize_base, classify_asset_origin_with_base};
 pub use project::{
     LoadedProjectAsset, ProjectAssetBindings, SceneAssetEntry, SceneAssetKind, ScenePlacement,
-    classify_asset_origin, copy_asset_into_project, create_new_project, display_path_string,
-    infer_asset_id, load_declared_asset, normalize_manifest_path, register_project_builder,
-    resolve_asset_path, spawn_placement, spawn_single_mesh_instance,
+    classify_asset_origin, copy_asset_into_project, create_new_project, infer_asset_id,
+    load_declared_asset, normalize_manifest_path, register_project_builder, resolve_asset_path,
+    spawn_placement, spawn_single_mesh_instance,
 };
 use engine_assets::{AssetRegistry, SkeletonAsset};
 use engine_core::AssetHandle;
@@ -420,12 +421,14 @@ impl<S> SceneRegistry<S> {
         let Ok(read_dir) = std::fs::read_dir(root) else {
             return Vec::new();
         };
+        let mut dirs: Vec<PathBuf> = read_dir
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|dir| dir.is_dir())
+            .collect();
+        dirs.sort();
         let mut manifests = Vec::new();
-        for entry in read_dir.flatten() {
-            let dir = entry.path();
-            if !dir.is_dir() {
-                continue;
-            }
+        for dir in dirs {
             let Ok(files) = std::fs::read_dir(&dir) else {
                 continue;
             };

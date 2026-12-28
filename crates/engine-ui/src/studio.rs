@@ -96,6 +96,7 @@ pub struct StudioView {
     preview_window: Option<WindowHandle<preview_window::AssetPreviewView>>,
     last_preview_seq: u64,
     last_scene_revision: u64,
+    last_scene_key: (String, std::path::PathBuf),
     gpu_panel: gpu::Panel,
     partition: partition::Panel,
     last_extent: [u32; 2],
@@ -142,6 +143,7 @@ impl StudioView {
             preview_window: None,
             last_preview_seq: 0,
             last_scene_revision: 0,
+            last_scene_key: (String::new(), std::path::PathBuf::new()),
             gpu_panel: gpu::Panel::default(),
             partition: partition::Panel::default(),
             last_extent: [0, 0],
@@ -294,6 +296,15 @@ impl StudioView {
                         && proj.revision != this.last_scene_revision
                     {
                         this.last_scene_revision = proj.revision;
+                        let key = (proj.active_title.clone(), proj.active_directory.clone());
+                        if !this.last_scene_key.0.is_empty() && key != this.last_scene_key {
+                            // Scene hot-switched: close stale preview window & clear frozen GPU capture.
+                            if let Some(handle) = this.preview_window.take() {
+                                let _ = handle.update(cx, |_, w, _| w.remove_window());
+                            }
+                            this.gpu_panel.frozen = None;
+                        }
+                        this.last_scene_key = key;
                         dirty = true;
                     }
                     if snapshot.time.frame_id > 0 && dirty {

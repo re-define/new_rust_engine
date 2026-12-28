@@ -644,6 +644,9 @@ impl RvtGpuRuntime {
                         size: alloc.size,
                     });
                     staging.mark_submitted(cur_tl);
+                } else {
+                    // Staging ring saturated this frame: keep dirty so next frame retries upload.
+                    vol.cpu.mark_page_table_dirty();
                 }
             }
             if table.active_surface_vol == u32::MAX && vol.desc.material_type.has_surface() {

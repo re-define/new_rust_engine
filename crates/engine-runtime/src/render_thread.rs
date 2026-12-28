@@ -370,13 +370,14 @@ impl RenderThread {
 
     /// Flush, tear down the old scene's GPU resources cleanly, and return the live swapchain.
     pub fn into_swapchain(mut self) -> Result<Option<VulkanSwapchain>> {
-        let _ = self.collect_pending();
+        self.collect_pending()?;
         let (done_tx, done_rx) = bounded(1);
         self.tx
             .send(RtMsg::ShutdownTakeSwapchain { done: done_tx })?;
         let sc = done_rx.recv()??;
         if let Some(j) = self.join.take() {
-            let _ = j.join();
+            j.join()
+                .map_err(|_| anyhow::anyhow!("render thread panicked during swapchain handoff"))?;
         }
         Ok(sc)
     }

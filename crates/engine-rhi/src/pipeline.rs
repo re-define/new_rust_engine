@@ -343,31 +343,6 @@ impl<'a> GraphicsPipelineDesc<'a> {
         }
     }
 
-    /// Standard color + optional depth pipeline (e.g., forward transparents, decals, debug lines, UI).
-    pub fn color(
-        stages: GraphicsShaderStages<'a>,
-        color_formats: &'a [Format],
-        depth_format: Format,
-    ) -> Self {
-        let has_depth = depth_format != Format::Undefined;
-        Self {
-            stages,
-            entry_point: "main",
-            color_formats,
-            color_blends: &[],
-            depth_format,
-            depth_test: has_depth,
-            depth_write: has_depth,
-            depth_compare: CompareOp::GreaterOrEqual,
-            cull_mode: CullMode::Back,
-            front_face: FrontFace::CounterClockwise,
-            polygon_mode: PolygonMode::Fill,
-            samples: SampleCount::Type1,
-            depth_bias: None,
-            specialization: &[],
-        }
-    }
-
     #[inline]
     pub const fn with_cull_mode(mut self, cull_mode: CullMode) -> Self {
         self.cull_mode = cull_mode;

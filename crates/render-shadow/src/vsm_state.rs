@@ -6,14 +6,21 @@
 
 use anyhow::Result;
 use engine_render_core::{
-    GpuSceneCache, GpuSystemGraph, MemoryClass, RenderBlackboard, RenderBuffer, RenderContext,
-    RenderImage, VsmResources,
+    GpuSceneCache, GpuSystemGraph, MemoryClass, RdgImageId, RenderBlackboard, RenderBuffer,
+    RenderContext, RenderImage,
 };
 use engine_rhi::{
     AccessFlags, BarrierPlan, BufferUsage, Format, ImageAspect, ImageBarrierDesc, ImageLayout,
     ImageUsage, MemoryLocation, StageFlags, WHOLE_SIZE,
 };
 use std::sync::Arc;
+
+/// Frame-local RDG handles owned privately by `render-shadow` when VSM is active.
+#[derive(Clone, Copy)]
+pub(crate) struct VsmResources {
+    pub pool: RdgImageId,
+    pub far_map: RdgImageId,
+}
 
 pub(crate) struct VsmShadowState {
     pub depth_buf: RenderBuffer,

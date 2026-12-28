@@ -72,7 +72,7 @@ pub fn skin_foliage_mesh_in_bounds(mesh: &mut MeshAsset, min_y: f32, max_y: f32,
         let s = (yn * 4.0).clamp(0.0, 4.0);
         let seg = (s.floor() as usize).min(3);
         let u = (s - seg as f32).clamp(0.0, 1.0);
-        let t = u * u * (3.0 - 2.0 * u);
+        let t = engine_core::smoothstep(u);
         let b_lo = seg as u16;
         let b_hi = (seg + 1) as u16;
         let w_lo = 1.0 - t;

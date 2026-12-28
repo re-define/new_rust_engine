@@ -156,7 +156,6 @@ fn count_dedup_page_verts(dag: &BakedClusterDag, groups: &[usize], extra_group: 
             &dag.meshlet_vertices[nvs..nve]
         });
 
-        let mut overlap = 0usize;
         let max_back = page_gvis.len().min(gvis.len());
         let mut matched = [false; 256];
         for back in 1..=max_back {
@@ -168,7 +167,6 @@ fn count_dedup_page_verts(dag: &BakedClusterDag, groups: &[usize], extra_group: 
                 break;
             }
             matched[local] = true;
-            overlap = back;
         }
         let mut shared_tail: Vec<u32> = Vec::new();
         for (local, &g) in gvis.iter().enumerate() {
@@ -182,7 +180,6 @@ fn count_dedup_page_verts(dag: &BakedClusterDag, groups: &[usize], extra_group: 
             }
         }
         page_gvis.extend_from_slice(&shared_tail);
-        let _ = overlap;
     }
     page_gvis.len()
 }

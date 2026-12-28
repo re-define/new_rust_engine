@@ -790,22 +790,4 @@ impl TransientBufferPool {
     pub fn cache_stats(&self) -> (u32, u32) {
         (self.cache.hits, self.cache.misses)
     }
-
-    pub fn retire_all(&mut self, deletions: &DeferredDeletionQueue, retire_tl: u64) {
-        for (_, (buf, _, _)) in self.packed.drain() {
-            deletions.push(retire_tl, buf);
-        }
-        for (_, buf) in self.standalone.drain() {
-            deletions.push(retire_tl, buf);
-        }
-        for buf in self.retired_standalone.drain(..) {
-            deletions.push(retire_tl, buf);
-        }
-        for buf in self.cache.drain_all() {
-            deletions.push(retire_tl, buf);
-        }
-        for heap in self.heaps.drain(..) {
-            deletions.push(retire_tl, heap);
-        }
-    }
 }

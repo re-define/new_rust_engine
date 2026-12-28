@@ -121,7 +121,7 @@ impl PipelineRegistry {
             );
             let refs: Vec<&PipelinePool> = groups.iter().map(|(p, _)| p).collect();
             let _ = merged.merge_caches(&refs);
-            let _ = merged.save_cache();
+            // `PipelinePool::drop` persists the merged cache to disk once on scope exit.
         }
         let mut pipelines = vec![PipelineHandle::null(); programs.len()];
         let mut guard = self.owners.lock().unwrap();

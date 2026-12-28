@@ -56,7 +56,6 @@ impl Geometry<'_> {
         // newly-recovered Pass-2 clusters!
         if phase == Phase::Recovery {
             let occluded = self.tess_occluded_patches()?;
-            let (visible_p2, max_vis_p2) = self.tess_visible_patches(Phase::Recovery)?;
             let (fb, scene) = (self.fb, self.scene);
             let seed_pc = PatchSplitPush {
                 camera_bda: fb.camera_buf.device_address,
@@ -67,7 +66,7 @@ impl Geometry<'_> {
                 soft_tri_p2_bda: fb.cluster_soft_tri_pass2_buf.device_address,
                 split_queue_bda: split_queue.address,
                 occluded_patches_bda: occluded.address,
-                visible_patches_bda: visible_p2.address,
+                visible_patches_bda: 0,
                 hiz_bda: scene.viewport.targets.hiz_pyramid_buf.device_address,
                 cluster_args_bda: fb.cluster_args_buf.device_address,
                 hiz_width: scene.viewport.targets.hiz_layout.mip0_width,
@@ -75,7 +74,7 @@ impl Geometry<'_> {
                 hiz_footer_offset: scene.viewport.targets.hiz_layout.footer_offset,
                 level_pass_flags: 1 << 9,
                 max_split_patches,
-                max_visible_patches: max_vis_p2,
+                max_visible_patches: 0,
             };
             let buffers = vec![
                 (occluded.id, ComputeStorageRead),
