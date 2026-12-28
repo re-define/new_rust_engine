@@ -242,7 +242,7 @@ impl RenderSystem for RayShadows {
         let pipes = RayShadowPipeline::get(env)?;
         rdg.add_system(
             "MegaGeometryRayShadows",
-            RdgQueue::Graphics,
+            RdgQueue::AsyncCompute,
             vec![
                 RdgImageAccess::all(normal, RdgUsage::ShaderSampledRead),
                 RdgImageAccess::all(bb.gbuf_albedo, RdgUsage::ShaderSampledRead),
@@ -305,7 +305,14 @@ impl RenderSystem for Vsm {
         match self {
             ClearMask => {
                 let vsm_dyn_buf = rdg.track_buffer(vsm.dynamic_mask_buf.handle);
-                rdg.fill_buffer("ClearVsmDynamicMask", vsm_dyn_buf, 0);
+                rdg.fill_buffer_range(
+                    "ClearVsmDynamicMask",
+                    RdgQueue::AsyncCompute,
+                    vsm_dyn_buf,
+                    0,
+                    engine_rhi::WHOLE_SIZE,
+                    0,
+                );
             }
             Invalidate => {
                 let fb = env.frame_buffers();
@@ -327,7 +334,7 @@ impl RenderSystem for Vsm {
                 };
                 rdg.add_system(
                     "VsmInvalidateDynamicPass",
-                    RdgQueue::Graphics,
+                    RdgQueue::AsyncCompute,
                     vec![],
                     vec![
                         (inst_buf, RdgBufferUsage::ComputeStorageRead),
@@ -414,7 +421,7 @@ impl RenderSystem for Vsm {
                     false,
                 );
             }
-            Indexed => culling::indexed(env, rdg, &ctx),
+            Indexed => culling::indexed(env, rdg, &ctx)?,
             Traverse => culling::walk(env, rdg, &ctx)?,
             Cull | Check | Retry | CheckRetry => culling::resolve(self, env, rdg, &ctx)?,
             ClearTiles | Merge => {

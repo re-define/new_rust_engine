@@ -5,6 +5,7 @@ use crate::{GpuSceneCache, RenderConfig, TransientLifetimePlan};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 impl RenderSystemGraph {
     /// Compute the exact logical lifetime intervals for every product in the compiled graph.
@@ -18,7 +19,25 @@ impl RenderSystemGraph {
         extend_lifetimes: bool,
     ) -> Result<TransientLifetimePlan> {
         let plan = self.graph.plan()?;
-        Ok(self.build_lifetime_plan(&plan.order, extend_lifetimes))
+        Ok((*self.cached_lifetime_plan(&plan.order, extend_lifetimes)).clone())
+    }
+
+    /// Return a cached `Arc<TransientLifetimePlan>` for `(graph_topology, extend_lifetimes)`,
+    /// eliminating per-frame ~170-entry HashMap/HashSet allocation and re-hashing.
+    pub(super) fn cached_lifetime_plan(
+        &self,
+        order: &[usize],
+        extend_lifetimes: bool,
+    ) -> Arc<TransientLifetimePlan> {
+        let mut guard = self.cached_lifetimes.lock().unwrap();
+        if let Some((cached_extend, ref plan)) = *guard
+            && cached_extend == extend_lifetimes
+        {
+            return Arc::clone(plan);
+        }
+        let built = Arc::new(self.build_lifetime_plan(order, extend_lifetimes));
+        *guard = Some((extend_lifetimes, Arc::clone(&built)));
+        built
     }
 
     pub(super) fn build_lifetime_plan(

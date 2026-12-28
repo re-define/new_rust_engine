@@ -428,7 +428,7 @@ impl RenderSystem for FilterLightVisibility {
         let pipes = crate::pipelines::DirectPipelines::get(env)?;
         rdg.add_system(
             "FilterLightVisibility",
-            RdgQueue::Graphics,
+            RdgQueue::AsyncCompute,
             vec![],
             vec![
                 (raw.id, RdgBufferUsage::ComputeStorageRead),

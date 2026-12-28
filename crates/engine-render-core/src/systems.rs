@@ -79,6 +79,24 @@ pub struct RenderSystemGraph {
     graph: SystemGraph<Step>,
     /// Declarative plugin/feature transient images packed automatically alongside built-ins.
     custom_transients: Vec<crate::TransientImageDesc>,
+    /// Cached `(extend_lifetimes, plan)` invalidated on graph topology mutation.
+    cached_lifetimes: std::sync::Mutex<Option<(bool, std::sync::Arc<crate::TransientLifetimePlan>)>>,
+}
+
+/// Frame-level world tick outputs produced once per frame by [`RenderSystemGraph::tick_world_scene`]
+/// and consumed by [`RenderSystemGraph::record_viewport`], decoupling global streaming / GPUScene /
+/// RayScene updates from per-viewport RDG pass recording.
+pub struct WorldTickState {
+    effective_config: RenderConfig,
+    pub rays: crate::config::RayDemand,
+    pub demands: crate::DemandSet,
+    copies: Vec<engine_rhi::StagingCopyCmd>,
+    image_copies: Vec<engine_rhi::StagingImageCopyCmd>,
+    gpu: crate::GpuSystemGraph,
+    capture: Option<GraphSnapshot>,
+    current: u64,
+    lifetime_plan: std::sync::Arc<crate::TransientLifetimePlan>,
+    viewport_start_idx: usize,
 }
 
 impl Default for RenderSystemGraph {
@@ -254,15 +272,21 @@ impl Default for RenderSystemGraph {
         Self {
             graph,
             custom_transients: Vec::new(),
+            cached_lifetimes: std::sync::Mutex::new(None),
         }
     }
 }
 
 impl RenderSystemGraph {
+    fn invalidate_lifetime_cache(&mut self) {
+        *self.cached_lifetimes.lock().unwrap() = None;
+    }
+
     /// Declaratively request a transient RDG color image whose physical backing is
     /// automatically packed and aliased from the compiled system graph lifetimes.
     pub fn declare_transient_image(&mut self, desc: crate::TransientImageDesc) {
         self.custom_transients.push(desc);
+        self.invalidate_lifetime_cache();
     }
 
     /// Add a feature before or after other features. Target lifetime and the
@@ -271,11 +295,13 @@ impl RenderSystemGraph {
         self.graph.constrain("BindTargets", spec.name);
         self.graph.constrain(spec.name, "FrameOutput");
         self.graph.add(spec, Step::Feature(Box::new(system)));
+        self.invalidate_lifetime_cache();
     }
     /// Preserve the current producer/consumer relationships before accepting
     /// extensions. Adding a feature can still split an edge or introduce work
     /// in parallel. An attempt to invert an existing dependency is a cycle.
     pub fn preserve_dependencies(&mut self) -> Result<()> {
+        self.invalidate_lifetime_cache();
         self.graph.preserve_dependencies()
     }
     pub fn replace(&mut self, name: &str, system: impl RenderSystem) -> Result<()> {
@@ -290,6 +316,7 @@ impl RenderSystemGraph {
             "{name} is a frame boundary or upload system"
         );
         *self.graph.task_mut(i) = Step::Feature(Box::new(system));
+        self.invalidate_lifetime_cache();
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {
@@ -324,9 +351,17 @@ impl RenderSystemGraph {
         Ok(g)
     }
 
-    /// The caller owns the frame slot fence. This consumes CPU components and
-    /// produces a self-contained packet which the RHI thread can execute later.
-    pub fn record(&self, frame: RenderFrame<'_>) -> Result<(RhiFramePacket, RdgCompileReport)> {
+    /// The caller owns the frame slot fence. Executes the frame-level world tick once
+    /// (`tick_world_scene`) followed by viewport-level RDG recording (`record_viewport`).
+    pub fn record(&self, mut frame: RenderFrame<'_>) -> Result<(RhiFramePacket, RdgCompileReport)> {
+        let world_state = self.tick_world_scene(&mut frame)?;
+        self.record_viewport(frame, world_state)
+    }
+
+    /// Phase 1 (Frame-Global): Execute world-level feedback readback, asset/surface polling,
+    /// `GPUScene` instance/skin/light sync, `.ndag`/SVT/RVT streaming, and `RayScene` updates
+    /// once per frame before any viewport records its RDG passes.
+    pub fn tick_world_scene(&self, frame: &mut RenderFrame<'_>) -> Result<WorldTickState> {
         let plan = self.graph.plan()?;
         let snapshot = frame.snapshot;
         // Negotiated resources are fixed for the lifetime of this view.
@@ -335,15 +370,7 @@ impl RenderSystemGraph {
         let mut effective = *frame.config;
         effective.options.reconstruction =
             frame.gpu_scene.viewport.reconstruction.effective_request();
-        let frame = RenderFrame {
-            config: &effective,
-            ..frame
-        };
-        let config = frame.config;
-        frame.gpu_scene.viewport.targets.visibility_capture(
-            &frame.gpu_scene.shared.device,
-            frame.readback_rgba && config.capture_visibility,
-        )?;
+        let config = &effective;
         let assets = frame.assets;
         let slot = frame.slot();
         let mut capture = config.capture_graph.then(|| self.describe()).transpose()?;
@@ -361,15 +388,7 @@ impl RenderSystemGraph {
             .graphics_timeline_value
             .load(std::sync::atomic::Ordering::Relaxed)
             + 1;
-        let lifetime_plan = self.build_lifetime_plan(&plan.order, config.rdg.extend_lifetimes);
-        frame
-            .gpu_scene
-            .ensure_transient_targets(&lifetime_plan, current)?;
-        frame.gpu_scene.viewport.targets.gc_compute_buffers(
-            snapshot.time.frame_id,
-            current,
-            &frame.gpu_scene.shared.deletions,
-        );
+        let lifetime_plan = self.cached_lifetime_plan(&plan.order, config.rdg.extend_lifetimes);
         let device = &frame.gpu_scene.shared.device;
         frame.transfer.reclaim(completed);
         let mut copies = Vec::new();
@@ -396,8 +415,12 @@ impl RenderSystemGraph {
         rdg_debug.enable_transfer_queue &= device.queues.has_dedicated_transfer;
         gpu.set_debug_config(rdg_debug);
         let trace = frame.workers.trace.frame(snapshot.time.frame_id);
-        let mut targets = None;
-        for &i in &plan.order {
+        let mut viewport_start_idx = plan.order.len();
+        for (pos, &i) in plan.order.iter().enumerate() {
+            if matches!(self.graph.tasks()[i], Step::BindTargets) {
+                viewport_start_idx = pos;
+                break;
+            }
             let name = self.graph.specs()[i].name;
             let _system = trace.span("Render", name);
             let start = capture.as_ref().map(|_| Instant::now());
@@ -608,10 +631,80 @@ impl RenderSystemGraph {
                     frame.transfer.stats.fixed_opaque_surfaces =
                         scene.world.rays.surface() != 0 && scene.world.rays.fixed_opaque_surfaces();
                 }
+                BindTargets | Feature(_) | FrameOutput => unreachable!(),
+            }
+            if let (Some(g), Some(t)) = (&mut capture, start) {
+                g.nodes[i].skipped = !enabled;
+                g.nodes[i].detail = format!("{:.4} ms", t.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        Ok(WorldTickState {
+            effective_config: effective,
+            rays,
+            demands,
+            copies,
+            image_copies,
+            gpu,
+            capture,
+            current,
+            lifetime_plan,
+            viewport_start_idx,
+        })
+    }
+
+    /// Phase 2 (Per-Viewport): Bind the active viewport's targets, record all `RenderSystem`
+    /// feature passes, observe transient lifetimes, compile RDG, and record parallel compute batches.
+    pub fn record_viewport(
+        &self,
+        frame: RenderFrame<'_>,
+        state: WorldTickState,
+    ) -> Result<(RhiFramePacket, RdgCompileReport)> {
+        let plan = self.graph.plan()?;
+        let WorldTickState {
+            effective_config,
+            rays: _,
+            demands,
+            copies,
+            image_copies,
+            mut gpu,
+            mut capture,
+            current,
+            lifetime_plan,
+            viewport_start_idx,
+        } = state;
+        let frame = RenderFrame {
+            config: &effective_config,
+            ..frame
+        };
+        let config = frame.config;
+        let snapshot = frame.snapshot;
+        let slot = frame.slot();
+        frame.gpu_scene.viewport.targets.visibility_capture(
+            &frame.gpu_scene.shared.device,
+            frame.readback_rgba && config.capture_visibility,
+        )?;
+        frame
+            .gpu_scene
+            .ensure_transient_targets(&lifetime_plan, current)?;
+        frame.gpu_scene.viewport.targets.gc_compute_buffers(
+            snapshot.time.frame_id,
+            current,
+            &frame.gpu_scene.shared.deletions,
+        );
+        let trace = frame.workers.trace.frame(snapshot.time.frame_id);
+        let mut targets = None;
+        for &i in &plan.order[viewport_start_idx..] {
+            let name = self.graph.specs()[i].name;
+            let _system = trace.span("Render", name);
+            let start = capture.as_ref().map(|_| Instant::now());
+            gpu.set_group(name);
+            let mut enabled = true;
+            use Step::*;
+            match &self.graph.tasks()[i] {
                 BindTargets => {
                     frame.cmd_pools.reset_frame_slot(slot)?;
                     targets = Some(RenderBlackboard::register(
-                        &scene.viewport.targets,
+                        &frame.gpu_scene.viewport.targets,
                         snapshot.time.frame_id,
                         &mut gpu,
                     ));
@@ -636,6 +729,7 @@ impl RenderSystemGraph {
                     );
                     output::record(&frame, board, &mut gpu);
                 }
+                _ => unreachable!("world tick step appeared after BindTargets"),
             }
             if let (Some(g), Some(t)) = (&mut capture, start) {
                 g.nodes[i].skipped = !enabled;
@@ -736,5 +830,75 @@ impl RenderSystemGraph {
             frame.transfer,
         );
         Ok((packet, report))
+    }
+
+    /// Record an additional viewport on the same frame after `tick_world_scene` has already run
+    /// for the primary viewport: updates only per-viewport `ViewUniforms` and records
+    /// `BindTargets..=FrameOutput` without re-running global streaming, `GPUScene`, or `RayScene`.
+    pub fn record_secondary_viewport(
+        &self,
+        frame: RenderFrame<'_>,
+        demands: crate::DemandSet,
+        rays: crate::config::RayDemand,
+    ) -> Result<(RhiFramePacket, RdgCompileReport)> {
+        let plan = self.graph.plan()?;
+        let viewport_start_idx = plan
+            .order
+            .iter()
+            .position(|&i| matches!(self.graph.tasks()[i], Step::BindTargets))
+            .unwrap_or(plan.order.len());
+        let mut effective = *frame.config;
+        effective.options.reconstruction =
+            frame.gpu_scene.viewport.reconstruction.effective_request();
+        let slot = frame.slot();
+        let current = frame
+            .gpu_scene
+            .shared
+            .device
+            .graphics_timeline_value
+            .load(std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let lifetime_plan = self.cached_lifetime_plan(&plan.order, effective.rdg.extend_lifetimes);
+        let device = &frame.gpu_scene.shared.device;
+        let mut gpu = std::mem::take(
+            frame
+                .gpu_scene
+                .slots
+                .rdg_scratch
+                .get_mut()
+                .expect("rdg_scratch mutex poisoned"),
+        );
+        gpu.reset();
+        gpu.set_group_order(plan.order.iter().map(|&idx| self.graph.specs()[idx].name));
+        gpu.validate_resources(
+            device
+                .validation
+                .frame(
+                    frame.snapshot.time.frame_id,
+                    frame.gpu_scene.shared.bindless.set,
+                )
+                .map(|f| f as Box<dyn engine_rhi::ResourceAuditFrame>),
+        );
+        let mut rdg_debug = effective.rdg;
+        rdg_debug.enable_async_compute &= device.queues.has_dedicated_compute;
+        rdg_debug.enable_compute_ray_query &= device.supports_ray_queries();
+        rdg_debug.enable_transfer_queue &= device.queues.has_dedicated_transfer;
+        gpu.set_debug_config(rdg_debug);
+        frame
+            .gpu_scene
+            .write_view(slot, frame.snapshot, &effective, rays, &demands)?;
+        let state = WorldTickState {
+            effective_config: effective,
+            rays,
+            demands,
+            copies: Vec::new(),
+            image_copies: Vec::new(),
+            gpu,
+            capture: None,
+            current,
+            lifetime_plan,
+            viewport_start_idx,
+        };
+        self.record_viewport(frame, state)
     }
 }

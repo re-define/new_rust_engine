@@ -31,13 +31,34 @@ engine_render_core::assert_push_abi!(Push =>
     crate::pipelines::shaders::TRANSMISSION_RT_COMP_PUSH_BYTES,
 );
 
-pub(crate) struct Transmission;
+#[derive(Clone, Copy)]
+struct TransmissionWorkState {
+    work: engine_render_core::ComputeBuffer,
+}
+
+pub(crate) enum Transmission {
+    Classify,
+    Trace,
+}
 impl RenderSystem for Transmission {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.config.options.transmission != SurfaceMode::Off && env.gpu_scene.has_transmission()
+        match self {
+            Self::Classify => {
+                env.config.options.transmission == SurfaceMode::Hybrid
+                    && env.gpu_scene.has_transmission()
+                    && env.gpu_scene.world.rays.surface() != 0
+            }
+            Self::Trace => {
+                env.config.options.transmission != SurfaceMode::Off
+                    && env.gpu_scene.has_transmission()
+            }
+        }
     }
     fn request_resources(&self, r: &mut RenderRequests<'_>) {
-        if r.config.options.transmission == SurfaceMode::Hybrid && r.scene.has_transmission() {
+        if matches!(self, Self::Trace)
+            && r.config.options.transmission == SurfaceMode::Hybrid
+            && r.scene.has_transmission()
+        {
             r.surface_queries();
         }
     }
@@ -50,13 +71,67 @@ impl RenderSystem for Transmission {
         let scene = env.gpu_scene;
         let targets = &scene.viewport.targets;
         let frame = env.frame_buffers();
+        let (width, height) = (targets.width, targets.height);
+        let pipes = crate::pipelines::TransmissionPipelines::get(env)?;
+        let groups = [width.div_ceil(8), height.div_ceil(8), 1];
+
+        // Stage 1 (decoupled AsyncCompute): Compact clear-medium glass pixels from GBuffer + Vis64
+        // concurrently with Direct Lighting & GI (zero ResolvedLighting dependency!).
+        if matches!(self, Self::Classify) {
+            let work = env.transient_queue_bytes(
+                rdg,
+                engine_render_core::buf::TRANSMISSION_WORK,
+                16 + u64::from(width) * u64::from(height) * 4,
+            )?;
+            let pc = Push {
+                camera: frame.camera_buf.device_address,
+                visibility: targets.vis64_buf.device_address,
+                queue: work.address,
+                normal: rdg.image_info(bb.gbuf_normal).sampled_slot,
+                width,
+                height,
+                ..Push::zeroed()
+            };
+            env.reset_indirect_queues(
+                rdg,
+                "ResetTransmissionWork",
+                RdgQueue::AsyncCompute,
+                &[work],
+            )?;
+            let classify_images = vec![Image::all(bb.gbuf_normal, Access::ShaderSampledRead)];
+            let classify_buffers = vec![
+                (work.id, Buffer::ComputeStorageReadWrite),
+                (
+                    rdg.track_buffer(targets.vis64_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+                (
+                    rdg.track_buffer(targets.surface_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+                (
+                    rdg.track_buffer(scene.world.material_table_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+            ];
+            rdg.add_system(
+                "TransmissionClassify",
+                RdgQueue::AsyncCompute,
+                classify_images,
+                classify_buffers,
+                DispatchSize::Groups(groups).command(pipes.transmission_classify, &pc, false),
+                false,
+            );
+            bb.insert_custom(TransmissionWorkState { work });
+            return Ok(());
+        }
+
         let tlas = if env.config.options.transmission == SurfaceMode::Hybrid {
             scene.world.rays.surface()
         } else {
             0
         };
         let sky = engine_render_core::SkyState::bind_frame(scene, rdg, bb)?;
-        let (width, height) = (targets.width, targets.height);
         let mut pc = Push {
             camera: frame.camera_buf.device_address,
             visibility: targets.vis64_buf.device_address,
@@ -78,44 +153,14 @@ impl RenderSystem for Transmission {
             width,
             height,
         };
-        let pipes = crate::pipelines::TransmissionPipelines::get(env)?;
-        let groups = [width.div_ceil(8), height.div_ceil(8), 1];
         if tlas != 0 {
-            let work = env.transient_queue_bytes(
-                rdg,
-                engine_render_core::buf::TRANSMISSION_WORK,
-                16 + u64::from(width) * u64::from(height) * 4,
-            )?;
+            let work = bb
+                .get_custom::<TransmissionWorkState>()
+                .expect("TransmissionClassify must run before Transmission in hybrid mode")
+                .work;
             pc.queue = work.address;
             // In-place glass update on `bb.resolved_lighting`: opaque pixels are untouched!
             pc.lighting = u32::MAX;
-            env.reset_indirect_queues(rdg, "ResetTransmissionWork", RdgQueue::Graphics, &[work])?;
-
-            // Stage 1: Compact clear-medium glass pixels (zero opaque RGBA16F copy!).
-            let classify_images = vec![Image::all(bb.gbuf_normal, Access::ShaderSampledRead)];
-            let classify_buffers = vec![
-                (work.id, Buffer::ComputeStorageReadWrite),
-                (
-                    rdg.track_buffer(targets.vis64_buf.handle),
-                    Buffer::ComputeStorageRead,
-                ),
-                (
-                    rdg.track_buffer(targets.surface_buf.handle),
-                    Buffer::ComputeStorageRead,
-                ),
-                (
-                    rdg.track_buffer(scene.world.material_table_buf.handle),
-                    Buffer::ComputeStorageRead,
-                ),
-            ];
-            rdg.add_system(
-                "TransmissionClassify",
-                RdgQueue::Graphics,
-                classify_images,
-                classify_buffers,
-                DispatchSize::Groups(groups).command(pipes.transmission_classify, &pc, false),
-                false,
-            );
 
             // Stage 2: Trace hardware refraction exclusively on compacted glass pixels,
             // reading opaque background pixels & writing glass pixels in-place (disjoint sets!).

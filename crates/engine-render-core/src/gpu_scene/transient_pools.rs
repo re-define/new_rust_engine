@@ -105,6 +105,29 @@ impl Drop for AllocatedTransient {
     }
 }
 
+/// Cached Vulkan memory requirements `(size, alignment, memory_type_bits)` avoiding temporary
+/// `VkImage`/`VkBuffer` handle creation/destruction on steady-state repacks.
+#[derive(Clone, Copy, Debug)]
+struct CachedMemReq {
+    size: u64,
+    alignment: u64,
+    memory_type_bits: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ImageReqKey {
+    extent: [u32; 2],
+    format: Format,
+    usage: ImageUsage,
+    mip_levels: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BufferReqKey {
+    size: u64,
+    usage: BufferUsage,
+}
+
 /// Dynamically packed pool of aliased transient images backed by persistent pooled
 /// `TransientMemoryHeap`s, a 16-frame GC `PlacedResourceCache`, and Pass-level observed
 /// lifetime interval refinement.
@@ -113,6 +136,7 @@ pub struct TransientTargetPool {
     pub items: Vec<AllocatedTransient>,
     heaps: Vec<Arc<TransientMemoryHeap>>,
     cache: PlacedResourceCache<PlacedImageKey, AllocatedTransient>,
+    mem_req_cache: HashMap<ImageReqKey, CachedMemReq>,
     observed_intervals: HashMap<&'static str, TransientInterval>,
     packed_intervals: HashMap<&'static str, TransientInterval>,
     last_config_hash: u64,
@@ -138,6 +162,7 @@ impl TransientTargetPool {
             items: Vec::new(),
             heaps: Vec::new(),
             cache: PlacedResourceCache::new(64, 16),
+            mem_req_cache: HashMap::new(),
             observed_intervals: HashMap::new(),
             packed_intervals: HashMap::new(),
             last_config_hash: 0,
@@ -258,8 +283,8 @@ impl TransientTargetPool {
             self.cache.release(key, item, epoch);
         }
 
-        // 1. Query exact Vulkan memory requirements for each descriptor (always include TRANSFER_DST
-        //    so `--rdg-clobber` `vkCmdClearColorImage` is 100% spec-legal).
+        // 1. Resolve Vulkan memory requirements (hitting `mem_req_cache` on steady-state repacks
+        //    so zero temporary `VkImage` handles are created/destroyed when placements hit cache!).
         let mut unbound: Vec<Option<TransientImage<'_>>> = Vec::with_capacity(descs.len());
         let mut specs: Vec<IntervalPackSpec> = Vec::with_capacity(descs.len());
         let mut resolved_meta: Vec<([u32; 2], u32, ImageUsage)> = Vec::with_capacity(descs.len());
@@ -268,7 +293,24 @@ impl TransientTargetPool {
             let ext = desc.extent.resolve(input_extent, display_extent);
             let mips = desc.resolved_mips(ext);
             let usage = desc.usage | ImageUsage::TRANSFER_DST;
-            let img = TransientImage::color_2d(device, desc.name, ext, desc.format, usage, mips)?;
+            let req_key = ImageReqKey {
+                extent: ext,
+                format: desc.format,
+                usage,
+                mip_levels: mips,
+            };
+            let (req, pending_img) = if let Some(&cached) = self.mem_req_cache.get(&req_key) {
+                (cached, None)
+            } else {
+                let img = TransientImage::color_2d(device, desc.name, ext, desc.format, usage, mips)?;
+                let req = CachedMemReq {
+                    size: img.size_bytes(),
+                    alignment: img.alignment_bytes(),
+                    memory_type_bits: img.memory_type_bits(),
+                };
+                self.mem_req_cache.insert(req_key, req);
+                (req, Some(img))
+            };
             let interval = plan
                 .and_then(|p| p.interval_for_image(desc.name, desc.products, desc.external_output))
                 .unwrap_or(TransientInterval::new(
@@ -277,13 +319,13 @@ impl TransientTargetPool {
                     desc.external_output,
                 ));
             specs.push(IntervalPackSpec {
-                size: img.size_bytes(),
-                alignment: img.alignment_bytes(),
-                memory_type_bits: img.memory_type_bits(),
+                size: req.size,
+                alignment: req.alignment,
+                memory_type_bits: req.memory_type_bits,
                 interval,
             });
             resolved_meta.push((ext, mips, usage));
-            unbound.push(Some(img));
+            unbound.push(pending_img);
         }
 
         // 2. Pack all images automatically via 1D dual-pipe interval bin-packing.
@@ -336,6 +378,17 @@ impl TransientTargetPool {
             };
             selected_heaps.push(heap);
         }
+        // Reclaim surplus physical heaps when peak transient bucket count shrinks.
+        if self.heaps.len() > heap_count {
+            for old_heap in self.heaps.drain(heap_count..) {
+                let old_id = old_heap.allocation_id();
+                for stale in self.cache.evict_where(|k| k.heap_alloc_id == old_id) {
+                    stale.retire_slots(bindless, retire_tl);
+                    deletions.push(retire_tl, stale);
+                }
+                deletions.push(retire_tl, old_heap);
+            }
+        }
 
         // 4. Acquire cached Placed images or bind newly placed `TransientImage`s into the pooled heaps.
         let ro = ImageLayout::ShaderReadOnlyOptimal;
@@ -359,9 +412,13 @@ impl TransientTargetPool {
                 cached.region = p.as_rdg_region();
                 cached
             } else {
-                let img = unbound[idx]
-                    .take()
-                    .unwrap()
+                let pending = match unbound[idx].take() {
+                    Some(img) => img,
+                    None => {
+                        TransientImage::color_2d(device, desc.name, ext, desc.format, usage, mips)?
+                    }
+                };
+                let img = pending
                     .at_offset(p.byte_start)
                     .bind_into_heap(Arc::clone(heap))?;
                 let mut mip_views = Vec::new();
@@ -472,6 +529,7 @@ pub struct TransientBufferPool {
     retired_standalone: Vec<GpuBuffer>,
     heaps: Vec<Arc<TransientMemoryHeap>>,
     cache: PlacedResourceCache<PlacedBufferKey, GpuBuffer>,
+    mem_req_cache: HashMap<BufferReqKey, CachedMemReq>,
     observed_intervals: HashMap<&'static str, TransientInterval>,
     packed_intervals: HashMap<&'static str, TransientInterval>,
     last_config_hash: u64,
@@ -493,6 +551,7 @@ impl Default for TransientBufferPool {
             retired_standalone: Vec::new(),
             heaps: Vec::new(),
             cache: PlacedResourceCache::new(64, 16),
+            mem_req_cache: HashMap::new(),
             observed_intervals: HashMap::new(),
             packed_intervals: HashMap::new(),
             last_config_hash: 0,
@@ -659,6 +718,13 @@ impl TransientBufferPool {
             .filter(|s| self.observed_intervals.contains_key(s.name))
             .collect();
         if active_specs.is_empty() {
+            for old_heap in self.heaps.drain(..) {
+                let old_id = old_heap.allocation_id();
+                for stale in self.cache.evict_where(|k| k.heap_alloc_id == old_id) {
+                    deletions.push(retire_tl, stale);
+                }
+                deletions.push(retire_tl, old_heap);
+            }
             self.needs_repack = false;
             self.physical_bytes = 0;
             self.saved_bytes = 0;
@@ -670,20 +736,35 @@ impl TransientBufferPool {
         let mut pack_specs: Vec<IntervalPackSpec> = Vec::with_capacity(active_specs.len());
         let mut intervals: Vec<TransientInterval> = Vec::with_capacity(active_specs.len());
         for desc in &active_specs {
-            let tb = TransientBuffer::new(device, desc.name, desc.size, desc.usage)?;
+            let req_key = BufferReqKey {
+                size: desc.size,
+                usage: desc.usage,
+            };
+            let (req, pending_buf) = if let Some(&cached) = self.mem_req_cache.get(&req_key) {
+                (cached, None)
+            } else {
+                let tb = TransientBuffer::new(device, desc.name, desc.size, desc.usage)?;
+                let req = CachedMemReq {
+                    size: tb.size_bytes(),
+                    alignment: tb.alignment_bytes(),
+                    memory_type_bits: tb.memory_type_bits(),
+                };
+                self.mem_req_cache.insert(req_key, req);
+                (req, Some(tb))
+            };
             let iv = if extend_lifetimes {
                 TransientInterval::new(0, usize::MAX, true)
             } else {
                 self.observed_intervals[desc.name]
             };
             pack_specs.push(IntervalPackSpec {
-                size: tb.size_bytes(),
-                alignment: tb.alignment_bytes(),
-                memory_type_bits: tb.memory_type_bits(),
+                size: req.size,
+                alignment: req.alignment,
+                memory_type_bits: req.memory_type_bits,
                 interval: iv,
             });
             intervals.push(iv);
-            unbound.push(Some(tb));
+            unbound.push(pending_buf);
         }
 
         let packed = pack_transient_intervals(&pack_specs);
@@ -733,6 +814,16 @@ impl TransientBufferPool {
             };
             selected_heaps.push(heap);
         }
+        // Reclaim surplus physical linear heaps when active buffer count shrinks.
+        if self.heaps.len() > heap_count {
+            for old_heap in self.heaps.drain(heap_count..) {
+                let old_id = old_heap.allocation_id();
+                for stale in self.cache.evict_where(|k| k.heap_alloc_id == old_id) {
+                    deletions.push(retire_tl, stale);
+                }
+                deletions.push(retire_tl, old_heap);
+            }
+        }
 
         self.packed_intervals.clear();
         let mut gantt = Vec::with_capacity(active_specs.len());
@@ -753,9 +844,11 @@ impl TransientBufferPool {
             let buf = if let Some(cached) = self.cache.acquire(&key) {
                 cached
             } else {
-                unbound[idx]
-                    .take()
-                    .unwrap()
+                let pending = match unbound[idx].take() {
+                    Some(tb) => tb,
+                    None => TransientBuffer::new(device, desc.name, desc.size, desc.usage)?,
+                };
+                pending
                     .at_offset(p.byte_start)
                     .bind_into_heap(Arc::clone(heap))?
             };

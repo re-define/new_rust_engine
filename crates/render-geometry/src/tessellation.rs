@@ -50,6 +50,7 @@ impl Geometry<'_> {
     /// Immediate Dice (`max(TessFactors) <= 8`) + `FClusterSplitTask` coarse patch seeding.
     /// In Recovery (Pass 2), first seeds `tess_split_queue_p2` from Pass-1 HZB-occluded patches.
     pub(super) fn tess_clusters(&mut self, phase: Phase, frame_slot: usize) -> Result<()> {
+        let tess_pipes = crate::pipelines::TessPipelines::get(self.env)?;
         let (split_queue, max_split_patches) = self.tess_split_queue(phase)?;
 
         // Pass 2: Seed Pass-2 SplitWorkQueue from Pass-1 HZB-occluded patches before appending
@@ -86,7 +87,7 @@ impl Geometry<'_> {
             ];
             self.emit_ids(
                 "TessSeedOccludedPatchesP2",
-                self.pipes.tess_seed_occluded,
+                tess_pipes.tess_seed_occluded,
                 seed_pc,
                 Direct([128, 1, 1]),
                 buffers,
@@ -161,7 +162,7 @@ impl Geometry<'_> {
         );
         self.emit_raw(
             phase.choose("ClusterTessRastPass1", "ClusterTessRastPass2"),
-            self.pipes.cluster_tess_rast,
+            tess_pipes.cluster_tess_rast,
             pc,
             Indirect(word),
             images,
@@ -173,6 +174,7 @@ impl Geometry<'_> {
     /// 6-level recursive UE6 `PatchSplit` with Nießner & Loop normal-cone `DisplaceBounds`,
     /// per-patch 5-plane frustum + Hi-Z occlusion culling, and Pass-1 `OccludedPatches` deferral.
     pub(super) fn tess_patch_split(&mut self, phase: Phase) -> Result<()> {
+        let tess_pipes = crate::pipelines::TessPipelines::get(self.env)?;
         let (split_queue, max_split_patches) = self.tess_split_queue(phase)?;
         let (visible_patches, max_visible_patches) = self.tess_visible_patches(phase)?;
         let occluded = self.tess_occluded_patches()?;
@@ -206,7 +208,7 @@ impl Geometry<'_> {
 
         self.emit(
             phase.choose("TessInitSplitArgsP1", "TessInitSplitArgsP2"),
-            self.pipes.tess_init_split_args,
+            tess_pipes.tess_init_split_args,
             base_pc,
             Direct([1, 1, 1]),
             [(&fb.cluster_args_buf, ComputeStorageReadWrite)],
@@ -268,7 +270,7 @@ impl Geometry<'_> {
 
             self.emit_ids(
                 names[level as usize],
-                self.pipes.tess_patch_split,
+                tess_pipes.tess_patch_split,
                 pc,
                 Indirect(args_word),
                 buffers,
@@ -279,6 +281,7 @@ impl Geometry<'_> {
 
     /// UE6 `PatchRasterize`: 1 workgroup (64 threads) per visible leaf patch from `VisiblePatches`.
     pub(super) fn tess_patch_rasterize(&mut self, phase: Phase, frame_slot: usize) -> Result<()> {
+        let tess_pipes = crate::pipelines::TessPipelines::get(self.env)?;
         let (split_queue, _) = self.tess_split_queue(phase)?;
         let (visible_patches, max_visible_patches) = self.tess_visible_patches(phase)?;
         let (fb, scene) = (self.fb, self.scene);
@@ -356,7 +359,7 @@ impl Geometry<'_> {
         );
         self.emit_raw(
             phase.choose("TessPatchRasterizePass1", "TessPatchRasterizePass2"),
-            self.pipes.tess_patch_rasterize,
+            tess_pipes.tess_patch_rasterize,
             pc,
             Indirect(word),
             images,

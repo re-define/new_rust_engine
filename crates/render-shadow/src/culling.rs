@@ -32,7 +32,11 @@ engine_render_core::assert_push_abi!(IndexedShadowPush =>
     crate::pipelines::shaders::VSM_INDEXED_COMP_PUSH_BYTES,
 );
 
-pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmContext) {
+pub(super) fn indexed(
+    env: &RenderContext,
+    rdg: &mut GpuSystemGraph,
+    ctx: &VsmContext,
+) -> Result<()> {
     let s = env.gpu_scene;
     let vsm = &ctx.vsm;
     let pipes = &ctx.pipes;
@@ -49,6 +53,10 @@ pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmCo
             rdg.copy_buffer(name, tmpl, dst_id, byte_len);
         }
     }
+    let far_slots = GpuSceneCache::INDEXED_DRAW_SLOT_BYTES / 4;
+    let near_slots = far_slots * engine_render_core::layout::VSM_PAGE_WIDTHS.len() as u64;
+    let visible_near = env.transient_buffer_typed(rdg, buf::VSM_VISIBLE_NEAR, near_slots)?;
+    let visible_far = env.transient_buffer_typed(rdg, buf::VSM_VISIBLE_FAR, far_slots)?;
     let dispatch_span = s.active_dispatch_span();
     let pc = IndexedShadowPush {
         camera: fb.camera_buf.device_address,
@@ -58,25 +66,25 @@ pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmCo
         wanted: vsm.wanted_buf.device_address,
         near_args: fb.indirect_near_buf.device_address,
         far_args: fb.indirect_far_buf.device_address,
-        near_visible: vsm.visible_near_buf.device_address,
-        far_visible: vsm.visible_far_buf.device_address,
+        near_visible: visible_near.address,
+        far_visible: visible_far.address,
         draw_groups: fb.draw_groups_buf.device_address,
         dyn_count: s.world.active_dyn_span,
         static_low: s.world.active_static_low,
     };
-    let buffers = [
+    let mut buffers: Vec<_> = [
         (s.world.instances_gpu_buf.handle, Read),
         (vsm.mapping_buf.handle, Read),
         (vsm.wanted_buf.handle, Read),
         (fb.indirect_near_buf.handle, Update),
         (fb.indirect_far_buf.handle, Update),
-        (vsm.visible_near_buf.handle, Write),
-        (vsm.visible_far_buf.handle, Write),
         (fb.draw_groups_buf.handle, Read),
     ]
     .into_iter()
     .map(|(h, usage)| (rdg.track_buffer(h), usage))
     .collect();
+    buffers.push((visible_near.id, Write));
+    buffers.push((visible_far.id, Write));
     rdg.add_system(
         "IndexedShadowCull",
         RdgQueue::Graphics,
@@ -85,6 +93,7 @@ pub(super) fn indexed(env: &RenderContext, rdg: &mut GpuSystemGraph, ctx: &VsmCo
         GpuCommand::compute(pipes.vsm_indexed, &pc, [dispatch_span.div_ceil(64), 1, 1]),
         false,
     );
+    Ok(())
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -279,6 +288,16 @@ pub(super) fn resolve(
             GpuSceneCache::MAX_CLUSTERS as u32,
         )
     };
+    let has_voxels = !check && scene.has_voxel_bricks();
+    let (near_bricks, far_bricks) = if has_voxels {
+        let cap = GpuSceneCache::MAX_SHADOW_BRICK_JOBS as u64;
+        (
+            Some(env.transient_buffer_typed(rdg, buf::VSM_NEAR_BRICKS, cap)?),
+            Some(env.transient_buffer_typed(rdg, buf::VSM_FAR_BRICKS, cap)?),
+        )
+    } else {
+        (None, None)
+    };
     let limit = env.config.page_budgets.shadow_job_limit;
     let cull = ShadowCullPush {
         camera_bda: fb.camera_buf.device_address,
@@ -286,14 +305,18 @@ pub(super) fn resolve(
         skin_mats_bda: fb.skins_gpu_buf.device_address,
         shadow_near_buf_bda: near_clusters.map_or(0, |b| b.address),
         shadow_far_buf_bda: far_clusters.map_or(0, |b| b.address),
-        shadow_near_bricks_bda: vsm.shadow_near_bricks_buf.device_address,
-        shadow_far_bricks_bda: vsm.shadow_far_bricks_buf.device_address,
+        shadow_near_bricks_bda: near_bricks.map_or(0, |b| b.address),
+        shadow_far_bricks_bda: far_bricks.map_or(0, |b| b.address),
         cluster_args_bda: fb.cluster_args_buf.device_address,
         frame_bda: fb.vsm_frame_buf.device_address,
         mapping_bda: vsm.mapping_buf.device_address,
         work_count,
         max_shadow_clusters: limit.min(GpuSceneCache::MAX_SHADOW_CLUSTERS as u32),
-        max_shadow_brick_jobs: limit.min(GpuSceneCache::MAX_SHADOW_BRICK_JOBS as u32),
+        max_shadow_brick_jobs: if has_voxels {
+            limit.min(GpuSceneCache::MAX_SHADOW_BRICK_JOBS as u32)
+        } else {
+            0
+        },
         retry: u32::from(retry),
         tags_bda: vsm.tags_buf.device_address,
         stats_bda: fb.feedback_buf.device_address,
@@ -329,17 +352,13 @@ pub(super) fn resolve(
         (mapping, Read),
         (near_clusters.id, list_access),
         (far_clusters.id, list_access),
-        (
-            rdg.track_buffer(vsm.shadow_near_bricks_buf.handle),
-            list_access,
-        ),
-        (
-            rdg.track_buffer(vsm.shadow_far_bricks_buf.handle),
-            list_access,
-        ),
-        (rdg.track_buffer(fb.geom_feedback_buf.handle), Update),
-        (rdg.track_buffer(fb.geom_page_used_bits_buf.handle), Update),
     ]);
+    if let (Some(nb), Some(fb_bricks)) = (near_bricks, far_bricks) {
+        buffers.push((nb.id, list_access));
+        buffers.push((fb_bricks.id, list_access));
+    }
+    buffers.push((rdg.track_buffer(fb.geom_feedback_buf.handle), Update));
+    buffers.push((rdg.track_buffer(fb.geom_page_used_bits_buf.handle), Update));
     let (name, pipeline, word) = if retry {
         (
             "ShadowRetryRootCut",

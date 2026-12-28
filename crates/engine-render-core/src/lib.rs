@@ -85,7 +85,7 @@ pub use snapshot::{
     RenderSkin, RenderSnapshot, RenderSurface, RenderTransform, RenderView, SkinSlices,
 };
 pub use streaming::{DagTraversalStats, GpuStreamStats, GpuTransferStaging, StaticBlockStats};
-pub use systems::{RenderFrame, RenderSystemGraph};
+pub use systems::{RenderFrame, RenderSystemGraph, WorldTickState};
 pub use tessellation::{GpuTessellationTable, TessellationTableData};
 pub use viewport::{RenderViewport, ViewportId};
 pub use virtual_texture::{

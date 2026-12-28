@@ -208,7 +208,8 @@ impl Geometry<'_> {
         }
     }
 
-    fn prefix(&mut self, phase: Phase) {
+    fn prefix(&mut self, phase: Phase) -> Result<()> {
+        let brick_pipes = pipelines::BrickPipelines::get(self.env)?;
         let buckets = &self.fb.brick_depth_buckets_buf;
         let pc = DepthPrefixPush {
             depth_buckets_bda: buckets.device_address,
@@ -217,13 +218,15 @@ impl Geometry<'_> {
         };
         self.emit(
             phase.choose("BrickDepthPrefixPass1", "BrickDepthPrefixPass2"),
-            self.pipes.brick_depth_prefix,
+            brick_pipes.brick_depth_prefix,
             pc,
             Direct([2, 1, 1]),
             [(buckets, ComputeStorageReadWrite)],
         );
+        Ok(())
     }
     fn scatter(&mut self, phase: Phase, hw: bool) -> Result<()> {
+        let brick_pipes = pipelines::BrickPipelines::get(self.env)?;
         let fb = self.fb;
         let lists = phase.lists(fb);
         let (name, src, dst, word, limit) = if hw {
@@ -276,7 +279,7 @@ impl Geometry<'_> {
         ];
         self.emit_ids(
             name,
-            self.pipes.brick_depth_scatter,
+            brick_pipes.brick_depth_scatter,
             pc,
             Indirect(word),
             buffers,

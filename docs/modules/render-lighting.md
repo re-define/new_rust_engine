@@ -15,11 +15,11 @@
    - 半分辨率 HZB 视界积分环境光遮蔽（GTAO + Bent Normal + 精确 Vulkan Y-flip 与纹素中心对齐 + HZB mip 0/1 宽步深度读取 + `10×10` LDS 双边滤波）；
    - 两级对数深度 Froxel 局部光源网格（`LightGrid`，含聚光锥/单面区域光剔除与 Wave8 归约）与世界空间发光/遮挡网格（`WorldLightGrid` `any(lo > hi)` 早退 / `WorldOccluders` `waveTotals[8]`）。
 2. **MegaLights 随机多光源直接照明（`add_direct_systems`）**：
-   - 在 `AsyncCompute` 上结合历史可见性引导与预曝光 BRDF 重要性构建 4 层分层 CDF（`StratifiedCdf4`，修复 LTC CCW 绕序、`DiskArea` 面积常数、去除 Karis 双重能量归一化与镜面感知 `lightInRange`），合并重复光源抽样后发射屏幕 Hi-Z + 硬件 `RayQuery` 阴影光线，经解调 YCoCg 时间滤波与带法线一致性门控（`< 0.75`）的视空间圆盘空间滤波支持数百盏动态投影面光源。
+   - 在 `AsyncCompute` 上结合历史可见性引导与预曝光 BRDF 重要性构建 4 层分层 CDF（`StratifiedCdf4`，修复 LTC CCW 绕序、`DiskArea` 面积常数、去除 Karis 双重能量归一化与镜面感知 `lightInRange`），合并重复光源抽样后发射屏幕 Hi-Z + 硬件 `RayQuery` 阴影光线，经 `AsyncCompute` `FilterLightVisibility` 解调 YCoCg 时间滤波与带法线一致性门控（`< 0.75`）的视空间圆盘空间滤波支持数百盏动态投影面光源。
 3. **三层协同全局光照架构（`add_indirect_systems`）**：
-   - **世界层 `WorldCache`**：24 级联（$0.128\text{ m} \sim 1073\text{ km}$）毫米级整数锚点 XXHash32 空间哈希辐射缓存（含平面扇区 `worldTag` 防穿墙漏光、过渡带一致 `s -> worldParent` 查询、屏外 `WC_TERMINAL` 终态着色与尾部逆序碎片整理，去除无效 `WorldSum.outgoing.w` 全局原子）；
-   - **远场方向层 `ProbeUpdate`**：泛型三段式波前追踪（`Trace -> DecodeHits -> ShadeHits`，含单面背面剔除、`65535u` 溢出守卫与 `limitRadiance(sky)`）同时驱动 32×32 八面体自适应方向性 `RadianceCache`（`sRankHist[33]` LDS 直方图 + 波前聚合 `cs_mark`/`cs_scatter` + 4 子瓦片中心 `cs_tiles`）与带 Chebyshev 矩和视无关重定位的 `IrradianceVolume`（`fieldVisibility` 零 `0.05` 漏光下限、64 线程 `radiance_filter` 与 WorldCache 救援扣减重复天空 SH）；
-   - **近场屏幕层 `Gi12`**：$16\times 16$ 均匀屏幕探针 + $0.5\times$ 几何突变自适应探针池、恒定 64 射线立体角 1-拆-4 PDF 重分配（`cs_scatter` 先钳制后乘倍率保持精确 4× 分裂上限）、俄罗斯轮盘赌二次弹射（`GiTraceBounces` 经 `GiPush.sky` 绑定 `SkyPrefilter` 实现二次弹射天空采样并跳过零值续写 RMW）以及共享 `filterProbeBin` + Wave8 矩规约 + 寄存器内融合 L2 SH 卷积（接收面电介质 Fresnel `(1 - F)` 与 WorldCache 救援扣减天空 SH）。
+   - **世界层 `WorldCache`**：24 级联（$0.128\text{ m} \sim 1073\text{ km}$）毫米级整数锚点 XXHash32 空间哈希辐射缓存（含平面扇区 `worldTag` 防穿墙漏光、过渡带一致 `s -> worldParent` 查询、屏外 `WC_TERMINAL` 终态着色与尾部逆序碎片整理，去除无效 `WorldSum.outgoing.w` 全局原子，`!ray` 路径的 `LightingCache::Direct` 运行于 `AsyncCompute`）；
+   - **远场方向层 `ProbeUpdate`**：泛型三段式波前追踪（`Trace -> DecodeHits -> ShadeHits`，含单面背面剔除、`65535u` 溢出守卫与 `limitRadiance(sky)`）同时驱动 32×32 八面体自适应方向性 `RadianceCache`（`sRankHist[33]` LDS 直方图 + 波前聚合 `cs_mark`/`cs_scatter` + 4 子瓦片中心 `cs_tiles`、`ProbeUpdate::Filter` 运行于 `AsyncCompute`）与带 Chebyshev 矩和视无关重定位的 `IrradianceVolume`（`fieldVisibility` 零 `0.05` 漏光下限、64 线程 `radiance_filter`、`AsyncCompute` `IrradianceIntegrate`/`IrradianceOcclusion` 与 WorldCache 救援扣减重复天空 SH）；
+   - **近场屏幕层 `Gi12`**：$16\times 16$ 均匀屏幕探针 + $0.5\times$ 几何突变自适应探针池、恒定 64 射线立体角 1-拆-4 PDF 重分配（`AsyncCompute` `Gi12::{Scatter, Filter1..3}`，`cs_scatter` 先钳制后乘倍率保持精确 4× 分裂上限）、俄罗斯轮盘赌二次弹射（`GiTraceBounces` 经 `GiPush.sky` 绑定 `SkyPrefilter` 实现二次弹射天空采样并跳过零值续写 RMW）以及共享 `filterProbeBin` + Wave8 矩规约 + 寄存器内融合 L2 SH 卷积（接收面电介质 Fresnel `(1 - F)` 与 WorldCache 救援扣减天空 SH）。
 
 - **跨特性零耦合激活**：全部照明生产系统（`LightGrid`、`WorldLightGrid`、`WorldOccluders`、`LightingCache`、`ProbeUpdate`、`Direct`、`Gi12`）均统一通过 `env.has_demand::<engine_render_core::demand::*>()` 响应开放式栈内联 `DemandSet` 需求，零封闭照明枚举依赖。
 

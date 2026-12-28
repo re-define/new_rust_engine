@@ -235,7 +235,7 @@ impl FieldAtlas {
             ..Push::zeroed()
         };
         let cmd = DispatchSize::indirect(self.jobs.id).command(kernel, &pc, false);
-        rdg.add_system(name, RdgQueue::Graphics, Vec::new(), buffers, cmd, false);
+        rdg.add_system(name, RdgQueue::AsyncCompute, Vec::new(), buffers, cmd, false);
         Ok(())
     }
 }
@@ -613,7 +613,10 @@ impl<const IRRADIANCE: bool> RenderSystem for ProbeUpdate<IRRADIANCE> {
             }
         };
         let cmd = size.command(pipeline, &pc, false);
-        let queue = if matches!(self, Begin | Mark | Rank | Budget | Compact | Guide | Tiles) {
+        let queue = if matches!(
+            self,
+            Begin | Mark | Rank | Budget | Compact | Guide | Tiles | Filter
+        ) {
             RdgQueue::AsyncCompute
         } else {
             RdgQueue::Graphics

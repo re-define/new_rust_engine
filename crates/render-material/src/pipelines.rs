@@ -24,8 +24,6 @@ pub(crate) struct MaterialPipelines {
     pub material_resolve_water: PipelineHandle,
     pub material_resolve_emitter: PipelineHandle,
     pub material_resolve_terrain: PipelineHandle,
-    pub rvt_raster: PipelineHandle,
-    pub rvt_finalize: PipelineHandle,
 }
 
 impl MaterialPipelines {
@@ -63,9 +61,39 @@ impl MaterialPipelines {
                         "material_resolve_terrain",
                         shaders::MATERIAL_RESOLVE_TERRAIN_COMP,
                     ),
-                    ("rvt_finalize", shaders::RVT_FINALIZE_COMP),
                 ],
             )?;
+            Ok(Self {
+                material_bin_count: h[0],
+                material_bin_count_audit: h[1],
+                material_bin_reserve: h[2],
+                material_bin_scatter: h[3],
+                material_resolve_pbr: h[4],
+                material_resolve_pbr_extended: h[5],
+                material_resolve_toon: h[6],
+                material_resolve_foliage: h[7],
+                material_resolve_water: h[8],
+                material_resolve_emitter: h[9],
+                material_resolve_terrain: h[10],
+            })
+        })
+    }
+}
+
+/// Lazily compiled Runtime Virtual Texture baking pipelines (skipped in non-RVT scenes).
+pub(crate) struct RvtPipelines {
+    pub rvt_raster: PipelineHandle,
+    pub rvt_finalize: PipelineHandle,
+}
+
+impl RvtPipelines {
+    pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
+        env.gpu_scene.shared.features.get_or_init(|| {
+            let h = env
+                .gpu_scene
+                .shared
+                .pipeline_registry
+                .compile_compute_batch(env.workers, &[("rvt_finalize", shaders::RVT_FINALIZE_COMP)])?;
             let rvt_formats = [
                 Format::R8G8B8A8Unorm,
                 Format::R8G8B8A8Unorm,
@@ -74,7 +102,8 @@ impl MaterialPipelines {
             let rvt_blends = [ColorBlendAttachment::opaque(); 3];
             let rvt_raster = env
                 .gpu_scene
-                .shared.pipeline_registry
+                .shared
+                .pipeline_registry
                 .compile_graphics_batch("render_material_rvt", |pool| {
                     pool.graphics(&GraphicsPipelineDesc {
                         stages: GraphicsShaderStages::Vertex {
@@ -98,19 +127,8 @@ impl MaterialPipelines {
                     .context("rvt_raster")
                 })?;
             Ok(Self {
-                material_bin_count: h[0],
-                material_bin_count_audit: h[1],
-                material_bin_reserve: h[2],
-                material_bin_scatter: h[3],
-                material_resolve_pbr: h[4],
-                material_resolve_pbr_extended: h[5],
-                material_resolve_toon: h[6],
-                material_resolve_foliage: h[7],
-                material_resolve_water: h[8],
-                material_resolve_emitter: h[9],
-                material_resolve_terrain: h[10],
                 rvt_raster,
-                rvt_finalize: h[11],
+                rvt_finalize: h[0],
             })
         })
     }

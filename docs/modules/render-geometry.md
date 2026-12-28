@@ -25,7 +25,7 @@ crates/render-geometry/
 ├── build.rs            # 27 个 Slang 目标 (4 个软光栅/细分 Compute 目标启用 .precise() 严格 IEEE 浮点；BRICK_FRAG_FRAG 注入 7 槽 PerPrimitiveEXT LOC0..=6)
 └── src/
     ├── lib.rs          # Phase::{Main, Recovery}, RasterLists, 深度桶前缀和与散射发射器
-    ├── pipelines.rs    # GeometryPipelines (不支持 Mesh Shader 时 7 条网格管线优雅回退 null)
+    ├── pipelines.rs    # GeometryPipelines 核心管线 + 惰性子束 TessPipelines / BrickPipelines / AuditPipelines (不支持 Mesh Shader 时 7 条网格管线优雅回退 null，无细分/体素场景零编译)
     ├── push.rs         # 15 个 #[repr(C)] Push Constant 结构体 (16 B ~ 128 B 静态断言锁定)
     ├── culling.rs      # 实例剔除、ClusterSeed、8-Way BVH 遍历与集群遮挡/分流切割
     ├── raster.rs       # 硬件 Dynamic Rendering 批次录制、软件微三角形与软件体素砖块光栅化

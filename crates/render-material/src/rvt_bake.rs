@@ -7,7 +7,7 @@
 //! 2. `RvtFinalizeTile_{i}` (`Compute`): composites world-space `GpuRvtStamp` overlays
 //!    (footprints, decals, tracks, sculpts) and writes directly into the persistent physical atlases.
 
-use crate::pipelines::{MaterialPipelines, shaders};
+use crate::pipelines::{RvtPipelines, shaders};
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
@@ -97,7 +97,7 @@ impl RenderSystem for RvtBakeStage {
         let Some(scratch) = scene.world.rvt.scratch() else {
             return Ok(());
         };
-        let pipes = MaterialPipelines::get(env)?;
+        let pipes = RvtPipelines::get(env)?;
         let fb = env.frame_buffers();
         let vis_frame_bda = fb.vis_frame_buf.device_address;
         let writers = scene.world.rvt.writers();

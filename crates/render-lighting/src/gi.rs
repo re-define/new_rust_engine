@@ -511,7 +511,10 @@ impl RenderSystem for Gi12 {
             }
         };
         let cmd = size.command(pipeline, &pc, ray_query);
-        let queue = if matches!(self, Place | Mark | Spawn | ProjectBrdf) {
+        let queue = if matches!(
+            self,
+            Place | Mark | Spawn | ProjectBrdf | Scatter | Filter1 | Filter2 | Filter3
+        ) {
             RdgQueue::AsyncCompute
         } else {
             RdgQueue::Graphics

@@ -42,20 +42,34 @@ engine_render_core::assert_push_abi!(Push =>
 );
 
 pub(crate) enum Reflections {
+    Classify,
     Trace,
     Composite,
 }
+#[derive(Clone, Copy)]
+struct ReflectionWorkState {
+    signal: engine_render_core::ComputeBuffer,
+    work: engine_render_core::ComputeBuffer,
+    hits: engine_render_core::ComputeBuffer,
+}
 impl Reflections {
     fn trace_surfaces(&self, mode: SurfaceMode) -> bool {
-        matches!(self, Self::Trace) && mode == SurfaceMode::Hybrid
+        matches!(self, Self::Classify | Self::Trace) && mode == SurfaceMode::Hybrid
     }
 }
 impl RenderSystem for Reflections {
     fn is_enabled(&self, env: &RenderContext) -> bool {
-        env.config.options.reflections != SurfaceMode::Off
+        match self {
+            Self::Classify => {
+                env.config.options.reflections == SurfaceMode::Hybrid
+                    && env.gpu_scene.world.rays.surface() != 0
+            }
+            Self::Trace | Self::Composite => env.config.options.reflections != SurfaceMode::Off,
+        }
     }
     fn request_resources(&self, r: &mut RenderRequests<'_>) {
-        if self.trace_surfaces(r.config.options.reflections)
+        if matches!(self, Self::Trace)
+            && self.trace_surfaces(r.config.options.reflections)
             && r.surface_queries()
             && r.config.options.reflection_cache == ReflectionCache::Request
         {
@@ -73,6 +87,76 @@ impl RenderSystem for Reflections {
         let frame = env.frame_buffers();
         let (w, h) = (targets.width, targets.height);
         let pixels = u64::from(w) * u64::from(h);
+        let groups = [w.div_ceil(8), h.div_ceil(8), 1];
+        let pipes = crate::pipelines::ReflectionsPipelines::get(env)?;
+
+        // Stage 1 (decoupled AsyncCompute): Classify active reflective pixels from GBuffer + Vis64
+        // while Direct Lighting & GI run on the Graphics queue (zero ResolvedLighting dependency!).
+        if matches!(self, Self::Classify) {
+            let signal = env.transient_buffer_typed(
+                rdg,
+                engine_render_core::buf::SPECULAR_SIGNAL,
+                pixels,
+            )?;
+            let work = env.transient_queue_bytes(
+                rdg,
+                engine_render_core::buf::REFLECTION_WORK,
+                16 + pixels * 4,
+            )?;
+            let hits = env.transient_queue_bytes(
+                rdg,
+                engine_render_core::buf::REFLECTION_HITS,
+                16 + pixels * engine_render_core::layout::lighting_stride::REFL_PENDING_HIT,
+            )?;
+            debug_assert!(w < 65536 && h < 65536);
+            let pc = Push {
+                camera: frame.camera_buf.device_address,
+                visibility: targets.vis64_buf.device_address,
+                signal: signal.address,
+                work: work.address,
+                hits: hits.address,
+                gbuf: bb.gbuffer_slots(rdg),
+                width_height: (h << 16) | (w & 0xffff),
+                ..Push::zeroed()
+            };
+            env.reset_indirect_queues(
+                rdg,
+                "ResetReflectionQueues",
+                RdgQueue::AsyncCompute,
+                &[work, hits],
+            )?;
+            let classify_images = vec![
+                Image::all(bb.gbuf_normal, Access::ShaderSampledRead),
+                Image::all(bb.gbuf_albedo, Access::ShaderSampledRead),
+            ];
+            let classify_buffers = vec![
+                (signal.id, Buffer::ComputeStorageWrite),
+                (work.id, Buffer::ComputeStorageReadWrite),
+                (
+                    rdg.track_buffer(targets.vis64_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+                (
+                    rdg.track_buffer(targets.surface_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+                (
+                    rdg.track_buffer(scene.world.material_table_buf.handle),
+                    Buffer::ComputeStorageRead,
+                ),
+            ];
+            rdg.add_system(
+                "ReflectionClassify",
+                RdgQueue::AsyncCompute,
+                classify_images,
+                classify_buffers,
+                DispatchSize::Groups(groups).command(pipes.reflections_classify, &pc, false),
+                false,
+            );
+            bb.insert_custom(ReflectionWorkState { signal, work, hits });
+            return Ok(());
+        }
+
         let paths = if matches!(self, Self::Trace) && env.config.options.reflection_resampling {
             Some(env.sparse_history_typed(
                 rdg,
@@ -84,13 +168,28 @@ impl RenderSystem for Reflections {
         } else {
             None
         };
+        let tlas = if self.trace_surfaces(env.config.options.reflections) {
+            scene.world.rays.surface()
+        } else {
+            0
+        };
+        let work_state = if matches!(self, Self::Trace) && tlas != 0 {
+            bb.get_custom::<ReflectionWorkState>().copied()
+        } else {
+            None
+        };
         let signal = match self {
+            Self::Classify => unreachable!(),
             Self::Trace => {
-                let buffer = env.transient_buffer_typed(
-                    rdg,
-                    engine_render_core::buf::SPECULAR_SIGNAL,
-                    pixels,
-                )?;
+                let buffer = if let Some(ws) = work_state {
+                    ws.signal
+                } else {
+                    env.transient_buffer_typed(
+                        rdg,
+                        engine_render_core::buf::SPECULAR_SIGNAL,
+                        pixels,
+                    )?
+                };
                 bb.insert_slot::<SpecularSignal>(SpecularSignal {
                     samples: buffer,
                     temporal: false,
@@ -103,11 +202,6 @@ impl RenderSystem for Reflections {
             }
         };
         let env_specular = bb.require_slot::<SkySpecular>()?.0;
-        let tlas = if self.trace_surfaces(env.config.options.reflections) {
-            scene.world.rays.surface()
-        } else {
-            0
-        };
         let (cache, directional) =
             if tlas != 0 && env.config.options.reflection_cache != ReflectionCache::Off {
                 (
@@ -147,58 +241,16 @@ impl RenderSystem for Reflections {
             output_motion: (motion_slot << 16) | (output_slot & 0xffff),
             width_height: (h << 16) | (w & 0xffff),
         };
-        let groups = [w.div_ceil(8), h.div_ceil(8), 1];
-        let pipes = crate::pipelines::ReflectionsPipelines::get(env)?;
 
-        // Wavefront 3-stage pipeline for hardware-raytraced reflections:
-        // 1) Classify active pixels + zero inactive slots (no RayQuery/shading VGPRs)
+        // Wavefront stages 2 & 3 for hardware-raytraced reflections (stage 1 ran on AsyncCompute):
         // 2) Trace compacted active warps (resolves SSR, directional cache, on-screen hits, misses)
         // 3) Shade compacted off-screen hardware hits (100% active lanes for material VM + lights)
         if matches!(self, Self::Trace) && tlas != 0 {
-            let work = env.transient_queue_bytes(
-                rdg,
-                engine_render_core::buf::REFLECTION_WORK,
-                16 + pixels * 4,
-            )?;
-            let hits = env.transient_queue_bytes(
-                rdg,
-                engine_render_core::buf::REFLECTION_HITS,
-                16 + pixels * engine_render_core::layout::lighting_stride::REFL_PENDING_HIT,
-            )?;
+            let ws = work_state
+                .expect("ReflectionClassify must run before ReflectionTrace in hybrid mode");
+            let (work, hits) = (ws.work, ws.hits);
             pc.work = work.address;
             pc.hits = hits.address;
-
-            env.reset_indirect_queues(rdg, "ResetReflectionQueues", RdgQueue::Graphics, &[work, hits])?;
-
-            // Stage 1: Classify active pixels into `work` and zero inactive `signal` entries.
-            let classify_images = vec![
-                Image::all(bb.gbuf_normal, Access::ShaderSampledRead),
-                Image::all(bb.gbuf_albedo, Access::ShaderSampledRead),
-            ];
-            let classify_buffers = vec![
-                (signal.id, Buffer::ComputeStorageWrite),
-                (work.id, Buffer::ComputeStorageReadWrite),
-                (
-                    rdg.track_buffer(targets.vis64_buf.handle),
-                    Buffer::ComputeStorageRead,
-                ),
-                (
-                    rdg.track_buffer(targets.surface_buf.handle),
-                    Buffer::ComputeStorageRead,
-                ),
-                (
-                    rdg.track_buffer(scene.world.material_table_buf.handle),
-                    Buffer::ComputeStorageRead,
-                ),
-            ];
-            rdg.add_system(
-                "ReflectionClassify",
-                RdgQueue::Graphics,
-                classify_images,
-                classify_buffers,
-                DispatchSize::Groups(groups).command(pipes.reflections_classify, &pc, false),
-                false,
-            );
 
             // Stage 2: Trace compacted active rays (no hitSurfaceMotion / outgoingRadiance).
             let mut trace_images = vec![
@@ -309,6 +361,7 @@ impl RenderSystem for Reflections {
         };
         let mut buffers = vec![(env_specular.id, Buffer::ComputeStorageRead)];
         let (name, pipeline) = match self {
+            Self::Classify => unreachable!(),
             Self::Trace => {
                 env.read_clouds(bb, &mut images);
                 if let Some(paths) = paths {

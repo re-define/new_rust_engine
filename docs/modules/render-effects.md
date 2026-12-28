@@ -10,8 +10,8 @@
 
 `render-effects`（共编译 **25 个着色器目标**：21 Compute + 4 Raster，SSR 二次步进追踪器收敛至共享 `shaders/effects/reflections_common.slang`，噪声收敛至 `shaders/core/noise.slang`）负责主表面光照解析后的所有高阶光学层、大气体积合成与粒子特效渲染：
 
-1. **三段式混合光线追踪反射与镜面相位空间 ReSTIR（`add_reflection_trace` + `ReflectionComposite`）**：融合 IGN 抖动二次步进 SSR（共享 `evalSsrHit` 与 13-bit 命中距离钳制 `<= 8191`）、远场 `DirectionalCache` 与硬件 `RayQuery` + `WorldCache` 命中着色（金属表面离屏回退采样 `SkyPrefilter` IBL），并对中高粗糙度表面（`rough > 0.20`）启用截断 GGX 相位空间时空重采样（ReSTIR）。
-2. **原地更新 Snell 电介质折射透射（`Transmission`）**：波前分类后直接在 `SceneColorHdr` 上原地计算精确非偏振 Fresnel 透射、Beer-Lambert 体积吸收、最多 3 层透明穿透与闭合介质最多 2 次全内反射（TIR），通过显式 `exited` 标志在循环结束未穿出时安全回退天空辐照度，省去整幅背景颜色拷贝。
+1. **三段式混合光线追踪反射与镜面相位空间 ReSTIR（`ReflectionClassify` + `add_reflection_trace` + `ReflectionComposite`）**：`ReflectionClassify` 作为独立 `AsyncCompute` 系统提前基于 `GBuffer`/`Vis64` 生成反射工作列表（零 `ResolvedLighting` 读依赖，与直接光并发执行）；后续融合 IGN 抖动二次步进 SSR（共享 `evalSsrHit` 与 13-bit 命中距离钳制 `<= 8191`）、远场 `DirectionalCache` 与硬件 `RayQuery` + `WorldCache` 命中着色（金属表面离屏回退采样 `SkyPrefilter` IBL），并对中高粗糙度表面（`rough > 0.20`）启用截断 GGX 相位空间时空重采样（ReSTIR）。
+2. **原地更新 Snell 电介质折射透射（`TransmissionClassify` + `Transmission`）**：独立 `AsyncCompute` `TransmissionClassify` 提前完成透明像素波前预分类（零 `ResolvedLighting` 读依赖），随后直接在 `SceneColorHdr` 上原地计算精确非偏振 Fresnel 透射、Beer-Lambert 体积吸收、最多 3 层透明穿透与闭合介质最多 2 次全内反射（TIR），通过显式 `exited` 标志在循环结束未穿出时安全回退天空辐照度，省去整幅背景颜色拷贝。
 3. **物理空中透视与吉卜力风格多瓣积云天穹（`add_atmosphere`）**：融合三线性 `AerialPerspective` 3D LUT、连续海拔指数地平线薄雾、反走样星空以及基于无缝柱面 `fbm3(cos, sin, y)` 噪声的 7 塔花椰菜体积积云 SDF 三色阶着色（当风格化天空权重 `>= 0.999` 时跳过物理天空采样）。
 4. **无状态 PCG 环境粒子与 UE6 Niagara GPU 特效管线（`add_particle_systems`）**：
    - 无状态环境粒子在 `AsyncCompute` 上求值相机跟随 $13^3$ 格点的萤火虫/飞雪轨迹（单次 `view_proj` 变换 + 平滑亚像素圆形窗口）并通过定点原子累加实现顺序无关发光混合；

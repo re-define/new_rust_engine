@@ -255,7 +255,9 @@ impl RenderSystem for LightingCache {
             }
         };
         let cmd = size.command(pipeline, &push, ray);
-        let queue = if matches!(self, Prepare | Retire | Defrag | Propagate | Publish) {
+        let queue = if matches!(self, Prepare | Retire | Defrag | Propagate | Publish)
+            || (matches!(self, Direct) && !ray)
+        {
             RdgQueue::AsyncCompute
         } else {
             RdgQueue::Graphics

@@ -36,7 +36,7 @@ pub mod prod {
         Depth               => "Depth";
         GBuffer             => "GBuffer";
         MotionVectors       => "MotionVectors";
-        ShadowMask          => "ShadowMask";
+        ShadowMask          => "ShadowMask", async = true;
         RawAO               => "RawAO", async = true;
         AO                  => "AO", async = true;
         Direct              => "Direct";
@@ -114,6 +114,8 @@ pub mod prod {
         DirectionalCache    => "DirectionalCache";
         DiffuseExitance     => "DiffuseExitance";
         SkySpecular         => "SkySpecular";
+        ReflectionWork      => "ReflectionWork", async = true;
+        TransmissionWork    => "TransmissionWork", async = true;
         SpecularSignal      => "SpecularSignal";
         FilteredSpecular    => "FilteredSpecular";
         FilteredShadow      => "FilteredShadow";
@@ -366,6 +368,10 @@ pub mod buf {
     pub const VSM_CLUSTER_CANDIDATES: BufferKey<[u32; 4]> = BufferKey::new("VsmClusterCandidates");
     pub const VSM_NEAR_TRIANGLES: BufferKey<[u32; 2]> = BufferKey::new("VsmNearTriangles");
     pub const VSM_FAR_TRIANGLES: BufferKey<[u32; 2]> = BufferKey::new("VsmFarTriangles");
+    pub const VSM_VISIBLE_NEAR: BufferKey<u32> = BufferKey::new("VsmVisibleNear");
+    pub const VSM_VISIBLE_FAR: BufferKey<u32> = BufferKey::new("VsmVisibleFar");
+    pub const VSM_NEAR_BRICKS: BufferKey<[u32; 4]> = BufferKey::new("VsmNearBricks");
+    pub const VSM_FAR_BRICKS: BufferKey<[u32; 4]> = BufferKey::new("VsmFarBricks");
 
     // Intra-frame UE6 Niagara GPU sorting & draw-list scratch buffers (TransientBufferPool-aliased)
     pub const NIAGARA_ALIVE_ALPHA: BufferKey<u32> = BufferKey::new("NiagaraAliveAlpha");

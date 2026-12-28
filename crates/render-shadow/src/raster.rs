@@ -13,41 +13,60 @@ pub(super) fn record(
     let vsm_res = ctx.res;
     let fb = env.frame_buffers();
     let smap_id = (!virtual_pages).then_some(vsm_res.far_map);
-    let (pass_name, indirect, visible, tri_key, bricks, tri, brick) = if virtual_pages {
-        (
-            "VsmRasterDirtyPages",
-            &fb.indirect_near_buf,
-            &vsm.visible_near_buf,
-            engine_render_core::buf::VSM_NEAR_TRIANGLES,
-            &vsm.shadow_near_bricks_buf,
-            cluster_args::SHADOW_NEAR_TRI,
-            cluster_args::SHADOW_NEAR_BRICK,
-        )
+    let (pass_name, indirect, visible_key, visible_slots, tri_key, bricks_key, tri, brick) =
+        if virtual_pages {
+            (
+                "VsmRasterDirtyPages",
+                &fb.indirect_near_buf,
+                engine_render_core::buf::VSM_VISIBLE_NEAR,
+                (GpuSceneCache::INDEXED_DRAW_SLOT_BYTES / 4)
+                    * engine_render_core::layout::VSM_PAGE_WIDTHS.len() as u64,
+                engine_render_core::buf::VSM_NEAR_TRIANGLES,
+                engine_render_core::buf::VSM_NEAR_BRICKS,
+                cluster_args::SHADOW_NEAR_TRI,
+                cluster_args::SHADOW_NEAR_BRICK,
+            )
+        } else {
+            (
+                "ShadowDepthPass_Far",
+                &fb.indirect_far_buf,
+                engine_render_core::buf::VSM_VISIBLE_FAR,
+                GpuSceneCache::INDEXED_DRAW_SLOT_BYTES / 4,
+                engine_render_core::buf::VSM_FAR_TRIANGLES,
+                engine_render_core::buf::VSM_FAR_BRICKS,
+                cluster_args::SHADOW_FAR_TRI,
+                cluster_args::SHADOW_FAR_BRICK,
+            )
+        };
+    let casters: Vec<_> = scene
+        .world
+        .draw_batches
+        .iter()
+        .copied()
+        .filter(|b| {
+            if virtual_pages {
+                b.cast_shadow
+            } else {
+                b.far_shadow_caster
+            }
+        })
+        .collect();
+    let visible = if !casters.is_empty() {
+        Some(env.transient_buffer_typed(rdg, visible_key, visible_slots)?)
     } else {
-        (
-            "ShadowDepthPass_Far",
-            &fb.indirect_far_buf,
-            &vsm.visible_far_buf,
-            engine_render_core::buf::VSM_FAR_TRIANGLES,
-            &vsm.shadow_far_bricks_buf,
-            cluster_args::SHADOW_FAR_TRI,
-            cluster_args::SHADOW_FAR_BRICK,
-        )
+        None
     };
-    let mut buffer_accesses = vec![
-        (
-            rdg.track_buffer(scene.world.instances_gpu_buf.handle),
-            RdgBufferUsage::GraphicsStorageRead,
-        ),
-        (
+    let mut buffer_accesses = vec![(
+        rdg.track_buffer(scene.world.instances_gpu_buf.handle),
+        RdgBufferUsage::GraphicsStorageRead,
+    )];
+    if let Some(vis) = visible {
+        buffer_accesses.push((
             rdg.track_buffer(indirect.handle),
             RdgBufferUsage::IndirectArgsRead,
-        ),
-        (
-            rdg.track_buffer(visible.handle),
-            RdgBufferUsage::GraphicsStorageRead,
-        ),
-    ];
+        ));
+        buffer_accesses.push((vis.id, RdgBufferUsage::GraphicsStorageRead));
+    }
     scene.material_reads(rdg, &mut buffer_accesses);
     buffer_accesses.push((
         rdg.track_buffer(fb.vis_frame_buf.handle),
@@ -70,18 +89,6 @@ pub(super) fn record(
     } else {
         VsmRaster::zeroed()
     };
-    let casters: Vec<_> = scene
-        .world.draw_batches
-        .iter()
-        .copied()
-        .filter(|b| {
-            if virtual_pages {
-                b.cast_shadow
-            } else {
-                b.far_shadow_caster
-            }
-        })
-        .collect();
     let cam_bda = fb.camera_buf.device_address;
     let inst_bda = scene.world.instances_gpu_buf.device_address;
     let skin_bda = fb.skins_gpu_buf.device_address;
@@ -111,6 +118,7 @@ pub(super) fn record(
     } else {
         pipelines.shadow_depth
     };
+    let visible_bda = visible.map_or(0, |v| v.address);
     let mut secondary_cmds =
         env.record_depth_batches(&casters, depth_format, sm_ext, pipeline, |rec, b| {
             let pc = ShadowDepthPush {
@@ -118,7 +126,7 @@ pub(super) fn record(
                 camera_bda: cam_bda,
                 instances_bda: inst_bda,
                 skin_mats_bda: skin_bda,
-                visible_indices_bda: visible.device_address,
+                visible_indices_bda: visible_bda,
                 base_instance: if virtual_pages {
                     b.base_instance * engine_render_core::layout::VSM_PAGE_WIDTHS.len() as u32
                 } else {
@@ -151,12 +159,17 @@ pub(super) fn record(
             ),
             (clusters.id, RdgBufferUsage::GraphicsStorageRead),
         ]);
-        if has_voxels {
-            buffer_accesses.push((
-                rdg.track_buffer(bricks.handle),
-                RdgBufferUsage::GraphicsStorageRead,
-            ));
-        }
+        let bricks = if has_voxels {
+            let b = env.transient_buffer_typed(
+                rdg,
+                bricks_key,
+                GpuSceneCache::MAX_SHADOW_BRICK_JOBS as u64,
+            )?;
+            buffer_accesses.push((b.id, RdgBufferUsage::GraphicsStorageRead));
+            Some(b)
+        } else {
+            None
+        };
         let rec = env.begin_secondary(0, depth_format, sm_ext)?;
         let pc = ClusterShadowPush {
             raster,
@@ -177,13 +190,13 @@ pub(super) fn record(
         rec.draw_mesh_tasks_indirect(fb.cluster_args_buf.handle, u64::from(tri) * 4, 1, 16);
 
         // UE 5.7 VSM Nanite Voxels: Near & Far Cascade `4×4×4` Sparse Voxel Brick Shadow DDA!
-        if has_voxels {
+        if let Some(bricks) = bricks {
             let bpc = BrickShadowPush {
                 raster,
                 camera_bda: cam_bda,
                 instances_bda: inst_bda,
                 skin_mats_bda: skin_bda,
-                shadow_bricks_bda: bricks.device_address,
+                shadow_bricks_bda: bricks.address,
                 cluster_args_bda: fb.cluster_args_buf.device_address,
                 count_word_idx: brick + 3,
                 capacity: GpuSceneCache::MAX_SHADOW_BRICK_JOBS as u32,

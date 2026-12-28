@@ -24,7 +24,7 @@ crates/render-material/
 ├── build.rs         # 14 个 Slang 目标 (含 7 个独立特化 material_resolve_* 计算入口与 RVT_BAKE 顶点/片元)
 └── src/
     ├── lib.rs       # MaterialBinId(u8), 开放式 MaterialPassRegistry, 分箱计数/预留/散射与并发 ShadeBin 调度
-    ├── pipelines.rs # MaterialPipelines 懒加载编译与 FeatureStorage 托管
+    ├── pipelines.rs # MaterialPipelines 核心延迟材质管线 + 惰性 RvtPipelines 子束（非 RVT 场景跳过烘焙管线编译，经 FeatureStorage 托管）
     └── rvt_bake.rs  # RvtBakeStage 俯视正交光栅化与 GpuRvtStamp 终态合成
 ```
 

@@ -96,10 +96,11 @@ pub(super) fn hardware(
             cluster_args::HW_TWOSIDED_PASS2,
         );
         let (opaque, opaque_twosided, coverage) = if env.config.geometry.raster_audit {
+            let audit = pipelines::AuditPipelines::get(env)?;
             (
-                pipes.cluster_opaque_audit,
-                pipes.cluster_opaque_twosided_audit,
-                pipes.cluster_mesh_audit,
+                audit.cluster_opaque_audit,
+                audit.cluster_opaque_twosided_audit,
+                audit.cluster_mesh_audit,
             )
         } else {
             (
@@ -120,6 +121,7 @@ pub(super) fn hardware(
         }
 
         if scene.has_voxel_bricks() {
+            let brick_pipes = pipelines::BrickPipelines::get(env)?;
             let brk_pc = BrickMeshPush {
                 camera_bda: cam_bda,
                 instances_bda: inst_bda,
@@ -130,7 +132,7 @@ pub(super) fn hardware(
                 count_word_idx: brick_word + 3,
                 pass_bit,
             };
-            rec.bind_graphics_pipeline(pipes.brick_mesh);
+            rec.bind_graphics_pipeline(brick_pipes.brick_mesh);
             rec.push_constants(&brk_pc);
             rec.draw_mesh_tasks_indirect(cluster_args_buf, u64::from(brick_word) * 4, 1, 16);
         }
@@ -271,26 +273,23 @@ pub(super) fn hardware(
 }
 
 impl Geometry<'_> {
-    pub(super) fn software(&mut self, phase: Phase, bricks: bool) {
+    pub(super) fn software(&mut self, phase: Phase, bricks: bool) -> Result<()> {
         let (fb, scene) = (self.fb, self.scene);
         let lists = phase.lists(fb);
-        let pipes = &self.pipes;
         let (jobs, pipeline, args) = if bricks {
+            let brick_pipes = pipelines::BrickPipelines::get(self.env)?;
             (
                 lists.soft_bricks,
-                pipes.brick_soft_rast,
+                brick_pipes.brick_soft_rast,
                 ComputeStorageReadWrite,
             )
         } else {
-            (
-                lists.soft_triangles,
-                if self.audit {
-                    pipes.cluster_soft_rast_audit
-                } else {
-                    pipes.cluster_soft_rast
-                },
-                ComputeStorageRead,
-            )
+            let tri_pipe = if self.audit {
+                pipelines::AuditPipelines::get(self.env)?.cluster_soft_rast_audit
+            } else {
+                self.pipes.cluster_soft_rast
+            };
+            (lists.soft_triangles, tri_pipe, ComputeStorageRead)
         };
         let i = usize::from(bricks);
         let word = lists.sw_words[i];
@@ -332,6 +331,7 @@ impl Geometry<'_> {
                 ComputeAtomicOverlap,
             ))),
         );
+        Ok(())
     }
 
     pub(super) fn hiz(&mut self, phase: Phase, include_nearest: bool) {

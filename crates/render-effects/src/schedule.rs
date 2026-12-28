@@ -4,11 +4,24 @@ use engine_render_core::{GraphProduct, RenderSystemGraph, SystemSpec as S, prod}
 
 pub fn add_reflection_trace(g: &mut RenderSystemGraph) {
     g.add(
+        S::new("ReflectionClassify")
+            .reads(&[
+                prod::View::NAME,
+                prod::GBuffer::NAME,
+                prod::Visibility::NAME,
+                prod::Materials::NAME,
+                prod::TLAS::NAME,
+            ])
+            .writes(&[prod::ReflectionWork::NAME]),
+        Reflections::Classify,
+    );
+    g.add(
         S::new("ReflectionTrace")
             .reads(&[
                 prod::CloudDensity::NAME,
                 prod::View::NAME,
                 prod::ResolvedLighting::NAME,
+                prod::ReflectionWork::NAME,
                 prod::GBuffer::NAME,
                 prod::MotionVectors::NAME,
                 prod::Visibility::NAME,
@@ -41,11 +54,24 @@ pub fn add_surface_composition(g: &mut RenderSystemGraph) {
         Reflections::Composite,
     );
     g.add(
+        S::new("TransmissionClassify")
+            .reads(&[
+                prod::View::NAME,
+                prod::GBuffer::NAME,
+                prod::Visibility::NAME,
+                prod::Materials::NAME,
+                prod::TLAS::NAME,
+            ])
+            .writes(&[prod::TransmissionWork::NAME]),
+        Transmission::Classify,
+    );
+    g.add(
         S::new("Transmission")
             .reads(&[
                 prod::CloudDensity::NAME,
                 prod::ResolvedLighting::NAME,
                 prod::ReflectedLighting::NAME,
+                prod::TransmissionWork::NAME,
                 prod::SkyPrefilter::NAME,
                 prod::SkySH::NAME,
                 prod::Visibility::NAME,
@@ -57,7 +83,7 @@ pub fn add_surface_composition(g: &mut RenderSystemGraph) {
                 prod::GBuffer::NAME,
             ])
             .writes(&[prod::TransmittedLighting::NAME]),
-        Transmission,
+        Transmission::Trace,
     );
 }
 
