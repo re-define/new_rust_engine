@@ -1,11 +1,14 @@
 //! HDR reconstruction, exposure metering, bloom, and final display mapping.
+mod debug_view;
 mod pipelines;
 mod reconstruct;
+
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_render_core::{
-    GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
-    RenderBlackboard, RenderContext, RenderSystem,
+    GpuCommand, GpuSystemGraph, GraphProduct, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
+    RenderBlackboard, RenderContext, RenderSystem, RenderSystemGraph, SystemSpec as S,
+    blackboard::MAX_BLOOM_MIPS, prod,
 };
 use reconstruct::ReconstructionGuides;
 
@@ -67,26 +70,6 @@ engine_render_core::assert_push_abi!(PostPush =>
     pipelines::shaders::POST_TAA_ACES_COMP_PUSH_BYTES,
     pipelines::shaders::POST_TONEMAP_COMP_PUSH_BYTES,
 );
-
-#[derive(Clone, Copy, Pod, Zeroable)]
-#[repr(C)]
-struct DebugViewPush {
-    camera_bda: u64,
-    vis_frame_bda: u64,
-    gbuf_normal_slot: u32,
-    motion_slot: u32,
-    ldr_slot: u32,
-    width: u32,
-    height: u32,
-    mode: u32,
-}
-engine_render_core::assert_push_abi!(DebugViewPush =>
-    pipelines::shaders::DEBUG_VIEW_COMP_PUSH_BYTES,
-);
-
-use engine_render_core::{
-    GraphProduct, RenderSystemGraph, SystemSpec as S, blackboard::MAX_BLOOM_MIPS, prod,
-};
 
 const DOWN_NAMES: [&str; MAX_BLOOM_MIPS] = [
     "BloomPrefilterDownMip0",
@@ -204,6 +187,299 @@ pub fn add_post_systems(g: &mut RenderSystemGraph) {
     );
 }
 
+struct PostFrameCtx<'a> {
+    pipes: &'a pipelines::PostPipelines,
+    taa: <engine_render_core::TaaHistorySlot as engine_render_core::BlackboardSlot>::Value,
+    bloom: <engine_render_core::BloomSlot as engine_render_core::BlackboardSlot>::Value,
+    bloom_levels: usize,
+    bloom_m0_w: u32,
+    bloom_m0_h: u32,
+    post_taa_hdr_slot: u32,
+    cam_bda: u64,
+    w: u32,
+    h: u32,
+}
+
+impl PostFrameCtx<'_> {
+    #[inline]
+    fn mip_extent(&self, lvl: usize) -> (u32, u32) {
+        ((self.bloom_m0_w >> lvl).max(1), (self.bloom_m0_h >> lvl).max(1))
+    }
+}
+
+impl PostStage {
+    fn record_reconstruct(
+        env: &RenderContext,
+        rdg: &mut GpuSystemGraph,
+        bb: &mut RenderBlackboard,
+        ctx: &PostFrameCtx<'_>,
+    ) -> Result<()> {
+        let mut taa_pc = PostPush {
+            camera_bda: ctx.cam_bda,
+            exposure_bda: 0,
+            stylized_bda: 0,
+            hdr_slot: rdg.image_info(bb.hdr_color).sampled_slot,
+            bloom_slot: 0,
+            history_slot: rdg.image_info(ctx.taa.prev).sampled_slot,
+            motion_slot: rdg.image_info(bb.motion_vectors).sampled_slot,
+            out_history_slot: rdg.image_info(ctx.taa.next).storage_slot,
+            out_ldr_slot: 0,
+            gbuf_albedo_slot: 0,
+            width: ctx.w,
+            height: ctx.h,
+            enable_taa: u32::from(env.config.enable_taa),
+        };
+        if reconstruct::external_or_scaled(env) {
+            taa_pc.enable_taa = 2;
+            return reconstruct::resolve(env, rdg, bb, taa_pc, ctx.pipes.post_taa_aces);
+        }
+        rdg.add_image_system(
+            "TaaResolvePass",
+            vec![
+                (bb.hdr_color, RdgUsage::ShaderSampledRead),
+                (ctx.taa.prev, RdgUsage::ShaderSampledRead),
+                (bb.motion_vectors, RdgUsage::ShaderSampledRead),
+                (ctx.taa.next, RdgUsage::ComputeStorageWrite),
+            ],
+            GpuCommand::compute(
+                ctx.pipes.post_taa_aces,
+                &taa_pc,
+                [ctx.w.div_ceil(8), ctx.h.div_ceil(8), 1],
+            ),
+            false,
+        );
+        Ok(())
+    }
+
+    fn record_exposure(
+        env: &RenderContext,
+        rdg: &mut GpuSystemGraph,
+        ctx: &PostFrameCtx<'_>,
+        is_histogram: bool,
+    ) -> Result<()> {
+        let exp = engine_render_core::ExposureState::get(env.gpu_scene)?;
+        let exp_buf = rdg.track_buffer(exp.buffer.handle);
+        let exp_pc = ExposurePush {
+            camera_bda: ctx.cam_bda,
+            exposure_bda: exp.buffer.device_address,
+            hdr_slot: ctx.post_taa_hdr_slot,
+            width: ctx.w,
+            height: ctx.h,
+            delta_time: env.snapshot.time.input.dt(),
+        };
+        if is_histogram {
+            rdg.add_system(
+                "AutoExposureHistogramPass",
+                RdgQueue::AsyncCompute,
+                vec![RdgImageAccess::all(ctx.taa.next, RdgUsage::ShaderSampledRead)],
+                vec![(exp_buf, RdgBufferUsage::ComputeStorageReadWrite)],
+                GpuCommand::compute(
+                    ctx.pipes.auto_exposure_hist,
+                    &exp_pc,
+                    [ctx.w.div_ceil(32), ctx.h.div_ceil(32), 1],
+                ),
+                false,
+            );
+        } else {
+            rdg.add_system(
+                "AutoExposureAdaptPass",
+                RdgQueue::AsyncCompute,
+                vec![],
+                vec![(exp_buf, RdgBufferUsage::ComputeStorageReadWrite)],
+                GpuCommand::compute(ctx.pipes.auto_exposure_adapt, &exp_pc, [1, 1, 1]),
+                false,
+            );
+            rdg.mark_external_buffer_output(exp_buf);
+        }
+        Ok(())
+    }
+
+    fn record_bloom_down(
+        env: &RenderContext,
+        rdg: &mut GpuSystemGraph,
+        ctx: &PostFrameCtx<'_>,
+        lvl: usize,
+    ) -> Result<()> {
+        debug_assert!(lvl < ctx.bloom_levels, "bloom level {lvl} is not allocated");
+        if lvl == 0 {
+            let (m0_w, m0_h) = ctx.mip_extent(0);
+            let mut buffers = Vec::new();
+            let exposure_bda = env.read_exposure(rdg, &mut buffers)?;
+            let pre_pc = BloomPush {
+                camera_bda: ctx.cam_bda,
+                exposure_bda,
+                src_slot: ctx.post_taa_hdr_slot,
+                dst_slot: ctx.bloom.mip_slots_u[0],
+                dst_w: m0_w,
+                dst_h: m0_h,
+                inv_src_w: 1.0 / (ctx.w.max(1) as f32),
+                inv_src_h: 1.0 / (ctx.h.max(1) as f32),
+                threshold: 1.15,
+                knee: 0.65,
+                blend_weight: 1.0,
+                firefly_cap: 16.0,
+            };
+            rdg.add_system(
+                DOWN_NAMES[0],
+                RdgQueue::Graphics,
+                vec![
+                    RdgImageAccess::all(ctx.taa.next, RdgUsage::ShaderSampledRead),
+                    RdgImageAccess::mip(ctx.bloom.pyramid, 0, RdgUsage::ComputeStorageWrite),
+                ],
+                buffers,
+                GpuCommand::compute(
+                    ctx.pipes.bloom_prefilter,
+                    &pre_pc,
+                    [m0_w.div_ceil(8), m0_h.div_ceil(8), 1],
+                ),
+                false,
+            );
+        } else {
+            let (src_w, src_h) = ctx.mip_extent(lvl - 1);
+            let (dst_w, dst_h) = ctx.mip_extent(lvl);
+            let down_pc = BloomPush {
+                camera_bda: 0,
+                exposure_bda: 0,
+                src_slot: ctx.bloom.mip_slots_s[lvl - 1],
+                dst_slot: ctx.bloom.mip_slots_u[lvl],
+                dst_w,
+                dst_h,
+                inv_src_w: 1.0 / (src_w.max(1) as f32),
+                inv_src_h: 1.0 / (src_h.max(1) as f32),
+                threshold: 0.0,
+                knee: 0.0,
+                blend_weight: 1.0,
+                firefly_cap: 16.0,
+            };
+            rdg.add_system(
+                DOWN_NAMES[lvl],
+                RdgQueue::Graphics,
+                vec![
+                    RdgImageAccess::mip(
+                        ctx.bloom.pyramid,
+                        (lvl - 1) as u32,
+                        RdgUsage::ShaderSampledRead,
+                    ),
+                    RdgImageAccess::mip(
+                        ctx.bloom.pyramid,
+                        lvl as u32,
+                        RdgUsage::ComputeStorageWrite,
+                    ),
+                ],
+                vec![],
+                GpuCommand::compute(
+                    ctx.pipes.bloom_down,
+                    &down_pc,
+                    [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
+                ),
+                false,
+            );
+        }
+        Ok(())
+    }
+
+    fn record_bloom_up(rdg: &mut GpuSystemGraph, ctx: &PostFrameCtx<'_>, src_lvl: usize) {
+        const WEIGHTS: [f32; MAX_BLOOM_MIPS - 1] = [0.70, 0.75, 0.80, 0.85, 0.85];
+        debug_assert!(
+            (1..ctx.bloom_levels).contains(&src_lvl),
+            "invalid bloom source level {src_lvl}"
+        );
+        let dst_lvl = src_lvl - 1;
+        let (src_w, src_h) = ctx.mip_extent(src_lvl);
+        let (dst_w, dst_h) = ctx.mip_extent(dst_lvl);
+        let up_pc = BloomPush {
+            camera_bda: 0,
+            exposure_bda: 0,
+            src_slot: ctx.bloom.mip_slots_s[src_lvl],
+            dst_slot: ctx.bloom.mip_slots_u[dst_lvl],
+            dst_w,
+            dst_h,
+            inv_src_w: 1.0 / (src_w.max(1) as f32),
+            inv_src_h: 1.0 / (src_h.max(1) as f32),
+            threshold: 0.0,
+            knee: 0.0,
+            blend_weight: WEIGHTS[dst_lvl],
+            firefly_cap: 16.0,
+        };
+        rdg.add_system(
+            UP_NAMES[dst_lvl],
+            RdgQueue::Graphics,
+            vec![
+                RdgImageAccess::mip(
+                    ctx.bloom.pyramid,
+                    src_lvl as u32,
+                    RdgUsage::ShaderSampledRead,
+                ),
+                RdgImageAccess::mip(
+                    ctx.bloom.pyramid,
+                    dst_lvl as u32,
+                    RdgUsage::ComputeStorageReadWrite,
+                ),
+            ],
+            vec![],
+            GpuCommand::compute(
+                ctx.pipes.bloom_up,
+                &up_pc,
+                [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
+            ),
+            false,
+        );
+    }
+
+    fn record_tonemap(
+        env: &RenderContext,
+        rdg: &mut GpuSystemGraph,
+        bb: &mut RenderBlackboard,
+        ctx: &PostFrameCtx<'_>,
+    ) -> Result<()> {
+        let mut buffers = Vec::new();
+        let exposure_bda = env.read_exposure(rdg, &mut buffers)?;
+        let styl_buf = &env.frame_buffers().stylized_buf;
+        buffers.push((
+            rdg.track_buffer(styl_buf.handle),
+            RdgBufferUsage::ComputeStorageRead,
+        ));
+        let tm_pc = PostPush {
+            camera_bda: ctx.cam_bda,
+            exposure_bda,
+            stylized_bda: styl_buf.device_address,
+            hdr_slot: ctx.post_taa_hdr_slot,
+            bloom_slot: ctx.bloom.mip_slots_s[0],
+            history_slot: 0,
+            motion_slot: 0,
+            out_history_slot: 0,
+            out_ldr_slot: rdg.image_info(bb.ldr_output).storage_slot,
+            gbuf_albedo_slot: rdg.image_info(bb.gbuf_albedo).sampled_slot,
+            width: ctx.w,
+            height: ctx.h,
+            enable_taa: if reconstruct::external_or_scaled(env) {
+                2
+            } else {
+                env.config.enable_taa.into()
+            },
+        };
+        rdg.add_system(
+            "CasBloomAcesTonemapPass",
+            RdgQueue::Graphics,
+            vec![
+                RdgImageAccess::all(ctx.taa.next, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::mip(ctx.bloom.pyramid, 0, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(bb.gbuf_albedo, RdgUsage::ShaderSampledRead),
+                RdgImageAccess::all(bb.ldr_output, RdgUsage::ComputeStorageWrite),
+            ],
+            buffers,
+            GpuCommand::compute(
+                ctx.pipes.post_tonemap,
+                &tm_pc,
+                [ctx.w.div_ceil(8), ctx.h.div_ceil(8), 1],
+            ),
+            false,
+        );
+        debug_view::record_if_active(env, rdg, bb, ctx.pipes, ctx.cam_bda, ctx.w, ctx.h);
+        Ok(())
+    }
+}
+
 impl RenderSystem for PostStage {
     fn is_enabled(&self, env: &RenderContext) -> bool {
         let levels = env.gpu_scene.viewport.targets.bloom_mip_levels() as usize;
@@ -214,320 +490,45 @@ impl RenderSystem for PostStage {
             _ => true,
         }
     }
+
     fn record(
         &self,
         env: &RenderContext,
         rdg: &mut GpuSystemGraph,
         bb: &mut RenderBlackboard,
     ) -> Result<()> {
-        let hdr_id = bb.hdr_color;
         let taa = *bb.require_slot::<engine_render_core::TaaHistorySlot>()?;
-        let hist_prev = taa.prev;
-        let hist_next = taa.next;
-        let mot_id = bb.motion_vectors;
-        let ldr_id = bb.ldr_output;
-        let bloom_targets = *bb.require_slot::<engine_render_core::BloomSlot>()?;
-        let bloom_id = bloom_targets.pyramid;
-        let bloom_mip_s = bloom_targets.mip_slots_s;
-        let bloom_mip_u = bloom_targets.mip_slots_u;
-        let bloom = rdg.image_info(bloom_id);
-        let levels = bloom.mip_levels as usize;
+        let bloom = *bb.require_slot::<engine_render_core::BloomSlot>()?;
+        let bloom_info = rdg.image_info(bloom.pyramid);
+        let bloom_levels = bloom_info.mip_levels as usize;
         debug_assert!(
-            (1..=bloom_mip_s.len()).contains(&levels),
-            "invalid bloom mip count {levels}"
+            (1..=bloom.mip_slots_s.len()).contains(&bloom_levels),
+            "invalid bloom mip count {bloom_levels}"
         );
-        let bloom_m0_ext = bloom.extent;
-        let mip_extent = |lvl: usize| {
-            (
-                (bloom_m0_ext.width >> lvl).max(1),
-                (bloom_m0_ext.height >> lvl).max(1),
-            )
-        };
-
-        let cam_bda = env.frame_buffers().camera_buf.device_address;
         let pipes = pipelines::PostPipelines::get(env)?;
         let output = env.gpu_scene.viewport.targets.display_extent();
-        let (w, h) = (output.width, output.height);
-
-        use PostStage::*;
-        let post_taa_hdr_slot = rdg.image_info(hist_next).sampled_slot;
+        let ctx = PostFrameCtx {
+            pipes: &pipes,
+            taa,
+            bloom,
+            bloom_levels,
+            bloom_m0_w: bloom_info.extent.width,
+            bloom_m0_h: bloom_info.extent.height,
+            post_taa_hdr_slot: rdg.image_info(taa.next).sampled_slot,
+            cam_bda: env.frame_buffers().camera_buf.device_address,
+            w: output.width,
+            h: output.height,
+        };
         match *self {
-            Reconstruct => {
-                let mut taa_pc = PostPush {
-                    camera_bda: cam_bda,
-                    exposure_bda: 0,
-                    stylized_bda: 0,
-                    hdr_slot: rdg.image_info(hdr_id).sampled_slot,
-                    bloom_slot: 0,
-                    history_slot: rdg.image_info(hist_prev).sampled_slot,
-                    motion_slot: rdg.image_info(mot_id).sampled_slot,
-                    out_history_slot: rdg.image_info(hist_next).storage_slot,
-                    out_ldr_slot: 0,
-                    gbuf_albedo_slot: 0,
-                    width: w,
-                    height: h,
-                    enable_taa: if env.config.enable_taa { 1 } else { 0 },
-                };
-                if reconstruct::external_or_scaled(env) {
-                    taa_pc.enable_taa = 2;
-                    return reconstruct::resolve(env, rdg, bb, taa_pc, pipes.post_taa_aces);
-                }
-                rdg.add_image_system(
-                    "TaaResolvePass",
-                    vec![
-                        (hdr_id, RdgUsage::ShaderSampledRead),
-                        (hist_prev, RdgUsage::ShaderSampledRead),
-                        (mot_id, RdgUsage::ShaderSampledRead),
-                        (hist_next, RdgUsage::ComputeStorageWrite),
-                    ],
-                    GpuCommand::compute(
-                        pipes.post_taa_aces,
-                        &taa_pc,
-                        [w.div_ceil(8), h.div_ceil(8), 1],
-                    ),
-                    false,
-                );
+            Self::Reconstruct => Self::record_reconstruct(env, rdg, bb, &ctx),
+            Self::Histogram => Self::record_exposure(env, rdg, &ctx, true),
+            Self::Adapt => Self::record_exposure(env, rdg, &ctx, false),
+            Self::BloomDown(lvl) => Self::record_bloom_down(env, rdg, &ctx, lvl),
+            Self::BloomUp(lvl) => {
+                Self::record_bloom_up(rdg, &ctx, lvl);
+                Ok(())
             }
-            Histogram | Adapt => {
-                let exp = engine_render_core::ExposureState::get(env.gpu_scene)?;
-                let exp_buf = rdg.track_buffer(exp.buffer.handle);
-                let exp_pc = ExposurePush {
-                    camera_bda: cam_bda,
-                    exposure_bda: exp.buffer.device_address,
-                    hdr_slot: post_taa_hdr_slot,
-                    width: w,
-                    height: h,
-                    delta_time: env.snapshot.time.input.dt(),
-                };
-
-                if matches!(self, Histogram) {
-                    rdg.add_system(
-                        "AutoExposureHistogramPass",
-                        RdgQueue::AsyncCompute,
-                        vec![RdgImageAccess::all(hist_next, RdgUsage::ShaderSampledRead)],
-                        vec![(exp_buf, RdgBufferUsage::ComputeStorageReadWrite)],
-                        GpuCommand::compute(
-                            pipes.auto_exposure_hist,
-                            &exp_pc,
-                            [w.div_ceil(32), h.div_ceil(32), 1],
-                        ),
-                        false,
-                    );
-                } else {
-                    rdg.add_system(
-                        "AutoExposureAdaptPass",
-                        RdgQueue::AsyncCompute,
-                        vec![],
-                        vec![(exp_buf, RdgBufferUsage::ComputeStorageReadWrite)],
-                        GpuCommand::compute(pipes.auto_exposure_adapt, &exp_pc, [1, 1, 1]),
-                        false,
-                    );
-
-                    rdg.mark_external_buffer_output(exp_buf);
-                }
-            }
-            BloomDown(0) => {
-                let (m0_w, m0_h) = mip_extent(0);
-                let mut buffers = Vec::new();
-                let exposure_bda = env.read_exposure(rdg, &mut buffers)?;
-                let pre_pc = BloomPush {
-                    camera_bda: cam_bda,
-                    exposure_bda,
-                    src_slot: post_taa_hdr_slot,
-                    dst_slot: bloom_mip_u[0],
-                    dst_w: m0_w,
-                    dst_h: m0_h,
-                    inv_src_w: 1.0 / (w.max(1) as f32),
-                    inv_src_h: 1.0 / (h.max(1) as f32),
-                    threshold: 1.15,
-                    knee: 0.65,
-                    blend_weight: 1.0,
-                    firefly_cap: 16.0,
-                };
-                rdg.add_system(
-                    DOWN_NAMES[0],
-                    RdgQueue::Graphics,
-                    vec![
-                        RdgImageAccess::all(hist_next, RdgUsage::ShaderSampledRead),
-                        RdgImageAccess::mip(bloom_id, 0, RdgUsage::ComputeStorageWrite),
-                    ],
-                    buffers,
-                    GpuCommand::compute(
-                        pipes.bloom_prefilter,
-                        &pre_pc,
-                        [m0_w.div_ceil(8), m0_h.div_ceil(8), 1],
-                    ),
-                    false,
-                );
-            }
-            BloomDown(lvl) => {
-                debug_assert!(lvl < levels, "bloom level {lvl} is not allocated");
-                let (src_w, src_h) = mip_extent(lvl - 1);
-                let (dst_w, dst_h) = mip_extent(lvl);
-                let down_pc = BloomPush {
-                    camera_bda: 0,
-                    exposure_bda: 0,
-                    src_slot: bloom_mip_s[lvl - 1],
-                    dst_slot: bloom_mip_u[lvl],
-                    dst_w,
-                    dst_h,
-                    inv_src_w: 1.0 / (src_w.max(1) as f32),
-                    inv_src_h: 1.0 / (src_h.max(1) as f32),
-                    threshold: 0.0,
-                    knee: 0.0,
-                    blend_weight: 1.0,
-                    firefly_cap: 16.0,
-                };
-                rdg.add_system(
-                    DOWN_NAMES[lvl],
-                    RdgQueue::Graphics,
-                    vec![
-                        RdgImageAccess::mip(
-                            bloom_id,
-                            (lvl - 1) as u32,
-                            RdgUsage::ShaderSampledRead,
-                        ),
-                        RdgImageAccess::mip(bloom_id, lvl as u32, RdgUsage::ComputeStorageWrite),
-                    ],
-                    vec![],
-                    GpuCommand::compute(
-                        pipes.bloom_down,
-                        &down_pc,
-                        [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
-                    ),
-                    false,
-                );
-            }
-            BloomUp(src_lvl) => {
-                const WEIGHTS: [f32; MAX_BLOOM_MIPS - 1] = [0.70, 0.75, 0.80, 0.85, 0.85];
-                debug_assert!(
-                    (1..levels).contains(&src_lvl),
-                    "invalid bloom source level {src_lvl}"
-                );
-                let dst_lvl = src_lvl - 1;
-                let (src_w, src_h) = mip_extent(src_lvl);
-                let (dst_w, dst_h) = mip_extent(dst_lvl);
-                let up_pc = BloomPush {
-                    camera_bda: 0,
-                    exposure_bda: 0,
-                    src_slot: bloom_mip_s[src_lvl],
-                    dst_slot: bloom_mip_u[dst_lvl],
-                    dst_w,
-                    dst_h,
-                    inv_src_w: 1.0 / (src_w.max(1) as f32),
-                    inv_src_h: 1.0 / (src_h.max(1) as f32),
-                    threshold: 0.0,
-                    knee: 0.0,
-                    blend_weight: WEIGHTS[dst_lvl],
-                    firefly_cap: 16.0,
-                };
-                rdg.add_system(
-                    UP_NAMES[dst_lvl],
-                    RdgQueue::Graphics,
-                    vec![
-                        RdgImageAccess::mip(bloom_id, src_lvl as u32, RdgUsage::ShaderSampledRead),
-                        RdgImageAccess::mip(
-                            bloom_id,
-                            dst_lvl as u32,
-                            RdgUsage::ComputeStorageReadWrite,
-                        ),
-                    ],
-                    vec![],
-                    GpuCommand::compute(
-                        pipes.bloom_up,
-                        &up_pc,
-                        [dst_w.div_ceil(8), dst_h.div_ceil(8), 1],
-                    ),
-                    false,
-                );
-            }
-            Tonemap => {
-                let mut buffers = Vec::new();
-                let exposure_bda = env.read_exposure(rdg, &mut buffers)?;
-                let styl_buf = &env.frame_buffers().stylized_buf;
-                buffers.push((
-                    rdg.track_buffer(styl_buf.handle),
-                    RdgBufferUsage::ComputeStorageRead,
-                ));
-                let tm_pc = PostPush {
-                    camera_bda: cam_bda,
-                    exposure_bda,
-                    stylized_bda: styl_buf.device_address,
-                    hdr_slot: post_taa_hdr_slot,
-                    bloom_slot: bloom_mip_s[0],
-                    history_slot: 0,
-                    motion_slot: 0,
-                    out_history_slot: 0,
-                    out_ldr_slot: rdg.image_info(ldr_id).storage_slot,
-                    gbuf_albedo_slot: rdg.image_info(bb.gbuf_albedo).sampled_slot,
-                    width: w,
-                    height: h,
-                    enable_taa: if reconstruct::external_or_scaled(env) {
-                        2
-                    } else {
-                        env.config.enable_taa.into()
-                    },
-                };
-                rdg.add_system(
-                    "CasBloomAcesTonemapPass",
-                    RdgQueue::Graphics,
-                    vec![
-                        RdgImageAccess::all(hist_next, RdgUsage::ShaderSampledRead),
-                        RdgImageAccess::mip(bloom_id, 0, RdgUsage::ShaderSampledRead),
-                        RdgImageAccess::all(bb.gbuf_albedo, RdgUsage::ShaderSampledRead),
-                        RdgImageAccess::all(ldr_id, RdgUsage::ComputeStorageWrite),
-                    ],
-                    buffers,
-                    GpuCommand::compute(
-                        pipes.post_tonemap,
-                        &tm_pc,
-                        [w.div_ceil(8), h.div_ceil(8), 1],
-                    ),
-                    false,
-                );
-                let debug_mode = env.config.debug_view;
-                if debug_mode != engine_telemetry::DebugViewId::LIT
-                    && debug_mode.as_u32() <= engine_telemetry::DebugViewId::MOTION_VECTORS.as_u32()
-                {
-                    let fb = env.frame_buffers();
-                    let dv_pc = DebugViewPush {
-                        camera_bda: cam_bda,
-                        vis_frame_bda: fb.vis_frame_buf.device_address,
-                        gbuf_normal_slot: rdg.image_info(bb.gbuf_normal).sampled_slot,
-                        motion_slot: rdg.image_info(mot_id).sampled_slot,
-                        ldr_slot: rdg.image_info(ldr_id).storage_slot,
-                        width: w,
-                        height: h,
-                        mode: debug_mode.as_u32(),
-                    };
-                    let mut dv_buffers: Vec<_> =
-                        engine_render_core::track_visibility_lists(env, rdg, bb)
-                            .into_iter()
-                            .map(|id| (id, RdgBufferUsage::ComputeStorageRead))
-                            .collect();
-                    dv_buffers.push((
-                        rdg.track_buffer(fb.vis_frame_buf.handle),
-                        RdgBufferUsage::ComputeStorageRead,
-                    ));
-                    rdg.add_system(
-                        "DebugViewPass",
-                        RdgQueue::Graphics,
-                        vec![
-                            RdgImageAccess::all(bb.gbuf_normal, RdgUsage::ShaderSampledRead),
-                            RdgImageAccess::all(mot_id, RdgUsage::ShaderSampledRead),
-                            RdgImageAccess::all(ldr_id, RdgUsage::ComputeStorageReadWrite),
-                        ],
-                        dv_buffers,
-                        GpuCommand::compute(
-                            pipes.debug_view,
-                            &dv_pc,
-                            [w.div_ceil(8), h.div_ceil(8), 1],
-                        ),
-                        false,
-                    );
-                }
-            }
+            Self::Tonemap => Self::record_tonemap(env, rdg, bb, &ctx),
         }
-        Ok(())
     }
 }

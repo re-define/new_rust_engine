@@ -45,10 +45,8 @@ crates/engine-sim/
     ├── graph.rs               # WorldSystemGraph、wsys::* / wprod::* 强类型令牌与 WaveCost 自适应并行调度器
     │   ├── builtin.rs         # BuiltinStep (16 个内置帧阶段枚举) 与默认 27 节点 DAG 拓扑装配
     │   └── tests.rs           # 依赖拓扑、并行波次与产品覆盖单元测试
-    ├── scene.rs               # SceneHost trait, ScenePackage<S> (含 asset_roots/assets/placements 与 save_manifest), SceneRegistry (discover/discover_with_variants), SceneBuilder, CpuSceneContext
-    │   ├── clock.rs           # SceneClock 昼夜节律与可锁定时间控制器
-    │   └── project.rs         # 数据驱动 "project" 场景构建器、本地/外部资产解析与复制 (copy_asset_into_project)、实例放置与 create_new_project 脚手架
-    ├── sim_runtime.rs         # SimRuntime, SimConfig, SimStepOptions, SimFrameOutcome 纯 CPU 零 GPU 完整单帧仿真/提取引擎
+    ├── scene/                 # SceneHost/SceneBuilder/CpuSceneContext (mod.rs)、scene.json 校验 (manifest.rs)、SceneRegistry/ScenePackage (registry.rs)、昼夜时钟 (clock.rs)、数据驱动工程与本地/外部资产管理 (project.rs) 及 tests.rs
+    ├── sim_runtime.rs         # SimRuntime, SimConfig, SimStepOptions, SimFrameOutcome 与共享 create_default_pools (由 SimRuntime 与 EngineRuntime 复用)
     │   ├── types.rs & frame.rs # NpcMoverSystem, AnimationScratch, WorldStreaming / Migration / ExtractSnapshot
     │   ├── physics.rs         # PhysicsReceive / Feedback / Writeback / Simulation 跨线程同步
     │   ├── movement.rs & movement/ # WorkerPool 并行 Mover 扫掠、反作用冲量与 StepGraph 固定步根运动双向握手

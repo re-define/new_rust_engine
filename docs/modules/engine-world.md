@@ -31,7 +31,7 @@ crates/engine-world/src/
 ├── data_layers.rs              # DataLayerManager 3 态运行时动态内容叠加层 (page_tag 0x4000_0000+)
 ├── persistence.rs              # WorldPersistenceStore 基于 (AuthoredLayerKind, slot) 的区块差分存档
 ├── lh_grid.rs                  # LooseHierarchicalGrid 0.25 悬挑容差多级松散层级网格
-├── lod_buckets.rs              # LodBucketScheduler O(N) 250 桶硬数量封顶与 ±10% 错峰变步长仿真 LOD
+├── lod_buckets.rs & lod_buckets/ # LodBucketScheduler O(N) 250 桶硬数量封顶与 ±10% 错峰变步长仿真 LOD (含 tests.rs)
 ├── spatial_hash.rs             # SpatialHashGrid 2D XZ / 3D 均匀空间哈希与 SpatialIndexed 自动钩子
 ├── static_scene.rs & static_scene/ # 统一纯 CPU 不可变静态页 StaticScene (含 StaticScene::snapshot 构建 engine-assets::StaticFrame)、统一 Cluster-LOD HLOD 归并 (上限 32,768 三角) / 磁盘烘焙缓存 (archive v5，PROXY_HLOD | DAG_ELIGIBLE) 与 0.15s 可逆 Handoffs（纯数据 DTO 由 engine-assets::static_page 定义并重导出）
 ├── scene_graph.rs              # 双链表兄弟 O(1) 摘除与拓扑深度维护的 SceneGraph
@@ -43,12 +43,12 @@ crates/engine-world/src/
 │   ├── hierarchy.rs            # ChildOf / BoneSocketAttachment 挂载与单趟拓扑深度变换传播
 │   ├── inspect.rs              # 块/实体零分配遍历器与 Studio UI 区块网格摘要
 │   └── partition.rs & partition/ # WorldPartition 3 态流式引擎 (build.rs 多帧不可见构建器、stream.rs 主流式循环与 HLOD 交接)
-├── streaming.rs                # 流式配置与源定义
+├── streaming.rs & streaming/   # 流式配置与源定义 (含 tests.rs)
 │   ├── activation.rs           # SimulationDomain 与 SystemActivity 独立仿真域激活掩码
 │   ├── cell.rs                 # .wcell v1-v3 二进制分层编码、CRC32 校验与按需冷加载
 │   ├── index.rs                # Z/X 二分排序索引 + LooseHierarchicalGrid 联合候选集 StreamIndex
 │   ├── queue.rs                # StreamQueue 异步 IoPool 读取队列 (MAX_PENDING=32，支持提权与抢占取消)
-│   └── view.rs                 # StreamView 俯仰极点平滑扇形增益、速度调制优先级与量化位姿哈希
+│   └── view.rs & view/         # StreamView 俯仰极点平滑扇形增益、速度调制优先级与量化位姿哈希 (含 tests.rs)
 └── ecs.rs                      # ECS 核心容器与 16B 对齐线性字节带 Commands (零 Box 堆分配、跨帧容量复用、异常/Drop 零泄漏；测试拆至 ecs/tests.rs)
     ├── archetype.rs & archetype/ # Column, Packed(512位脏掩码+last_added+ComponentTicks), PageContentionMask, Table (world_ops.rs 承载 World 组件增删查改, tests.rs)
     ├── pages.rs                # 32 KiB 分页 Archetype (流式 Cell 页与 Runtime 页物理隔离, ActivityMasks, RowMask 交集运算)

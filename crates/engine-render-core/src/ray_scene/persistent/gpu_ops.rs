@@ -2,6 +2,7 @@
 //! and NVIDIA Partitioned TLAS (PTLAS) dirty-partition emission.
 
 use super::*;
+use anyhow::ensure;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PatchPush {

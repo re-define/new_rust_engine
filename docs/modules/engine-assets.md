@@ -27,7 +27,7 @@ crates/engine-assets/src/
 ├── lib.rs                    # 公共 API 重导出门面
 ├── types/                    # 按域拆分的核心资产定义 (mod.rs 重导出, mesh.rs MeshAsset/GpuVertex/GpuSkinVertex/Skeleton/Collider, material.rs MaterialAsset/ShadingModel/GpuWorldSurfaceParams, texture.rs TextureAsset, tests.rs)
 ├── registry.rs               # Asset trait, AssetRecord 按 (TypeId, AssetId) 隔离的溯源元数据（先写元数据后发布防并发缺口）, AssetRegistry (release_mesh_cpu_geometry 锁外哈希与压缩), 单类型隔离环形变更日志与 AssetCursor
-├── preview/                  # 纯 CPU Studio 资产子窗口预览渲染器（直接复用 engine-telemetry 单源枚举、缓存 .ndag 解包网格与材质球、齐次近平面裁剪、Albedo/UV 跳过法线贴图、与着色器一致的 VERTEX_PALETTE smoothstep 色阶与骨骼关节点深度测试）
+├── preview/                  # 纯 CPU Studio 资产子窗口预览渲染器（mod.rs 预览入口与缓存, raster.rs 相机/近裁剪/光栅循环, shading.rs PBR 布光/采样/ACES/BGRA8, tests.rs）
 ├── material.rs               # MaterialKey, MaterialParameters, TextureBinding, TextureSet 8 槽贴图覆写解析
 ├── material_graph.rs         # OpticalLayers, MaterialGraph -> SurfaceProgram 16 寄存器 SSA 字节码编译器与求值器
 ├── appearance.rs             # BakeSurface 材质+8贴图 FNV-1a 指纹、双线性采样、光学条件矩与 RGB9E5 编码
@@ -47,7 +47,7 @@ crates/engine-assets/src/
 ├── dag_bvh.rs                # 统一三角形 + SGGX 体素 Cluster DAG 烘焙主入口（直接重导出 engine_gpu_abi::dag_limits）
 │   ├── abi.rs                # GpuBvhNode(64B), GpuClusterGroup(32B), BakedMeshlet, GpuMeshlet(64B), GpuVoxelBrick(32B), GpuVoxelCell(24B), CutStats 与 BakedClusterDag
 │   ├── partition.rs          # Morton3D + 边邻接贪心 Meshlet 划分与带权图递归二分 Cluster Group 聚类
-│   ├── qem.rs & qem/fit.rs   # 体积约束 + 5D 法线/UV 仿射场消元 Garland-Heckbert 简化器 (Rev 11)
+│   ├── qem.rs & qem/         # 体积约束 + 5D 法线/UV 仿射场消元 Garland-Heckbert 简化器 (Rev 11; fit.rs, tests.rs)
 │   ├── ray_grid.rs           # 13 轴 SAT 三角形-AABB 测试、<=64^3 3D CSR 网格、稀疏 BoneVotes (无>=12骨骼钳制) 与 Amanatides-Woo DDA
 │   ├── voxelize.rs           # 16 射线 4D R-sequence 盒裁剪体素化、CoverageHeap 26 邻域缩减与 4x4x4 砖块打包
 │   ├── reduction.rs          # 三角形简化切口与 SGGX 体素砖块切口竞争择优
@@ -56,7 +56,7 @@ crates/engine-assets/src/
 │   ├── quality.rs            # 面积、法线二阶矩与材质反照率/自发光能量门控 CutError
 │   └── surface.rs            # 双向 BVH + 深度 6 递归四分三角形 Hausdorff 距离上界认证器
 └── dag_paging.rs             # .ndag v13 虚拟几何分页接口 + UnpackedPageTriangles / append_page_triangles (供 KHR 光追回退从 RootPage 直接解包三角面)
-    ├── pack.rs               # 64 KiB Root / 128 KiB Streaming 自包含物理页打包与 FixupChunk 生成
+    ├── pack/                 # 64 KiB Root / 128 KiB Streaming 自包含物理页打包与 FixupChunk 生成 (mod.rs, layout.rs 页规划与滑窗去重计数, emit.rs 页载荷与 FixupChunk 发射)
     ├── archive.rs            # .ndag v13 FNV-1a 内容哈希、序列化与仅元数据+Root 页打开
     ├── codec.rs              # 局部三角形索引 4B->3B 剥离 + LZ4 压缩与原地逆向展开解码
     └── raster.rs             # Meshlet 软件光栅循环工作量提示 triangle_work 估算

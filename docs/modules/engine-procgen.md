@@ -21,7 +21,7 @@
 crates/engine-procgen/src/
 ├── lib.rs       # 公共符号重导出与共享 TerrainSurface 高度/法线查询契约
 ├── rng.rs       # 确定性 64 位 LCG 伪随机数生成器 Rng (乘数 6364136223846793005)
-├── biome.rs     # BiomeLayerRule, PointPattern(Scatter/Grid), 扁平侵入式链表 PoissonGrid (零 HashMap) 与 evaluate_pcg_chunk[_ex]
+├── biome.rs & biome/ # BiomeLayerRule, PointPattern(Scatter/Grid), 扁平侵入式链表 PoissonGrid (零 HashMap) 与 evaluate_pcg_chunk[_ex] (含 tests.rs)
 └── higen.rs     # HiGenCellKey, HiGenTier, HiGenConfig, HiGenDelta, HiGenScheduler 多尺度增量生成调度器
 ```
 

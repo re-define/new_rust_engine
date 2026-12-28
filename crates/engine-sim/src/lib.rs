@@ -53,7 +53,7 @@ pub use scene::{
 };
 pub use sim_runtime::{
     NpcMoverSystem, PosePublicationStats, SimConfig, SimFrameOutcome, SimRuntime, SimStepOptions,
-    format_visited_anim_states,
+    create_default_pools, format_visited_anim_states,
 };
 pub use simulation::{
     AgentActivity, AgentCounts, AgentPart, AgentParts, AgentPolicy, AgentRoster, AgentSets,

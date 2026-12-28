@@ -28,7 +28,8 @@ apps/citadel-studio/
     ├── cli.rs               # 零第三方依赖参数解析、UiLaunchConfig、重构组合校验与输出路径防冲突检查
     ├── packages.rs          # 内置场景包注册 (project 数据驱动工程构建器, afterlight, afterlight-combat, meadow) 与离屏运行时引导
     ├── interactive.rs       # #[cfg(feature = "ui")] GPUI 主线程 <-> engine-game-thread 双线程交互启动器与活体交换链热切换循环
-    ├── studio_session.rs    # #[cfg(feature = "ui")] StudioSession 场景工程/本地与外部资产引用操作与后台 PreviewWorker 线程
+    ├── preview_worker.rs    # #[cfg(feature = "ui")] 非阻塞后台 studio-asset-preview 线程与轨道交互请求合并
+    ├── studio_session.rs    # #[cfg(feature = "ui")] StudioSession 场景工程管理、本地/外部资产引用与实例放置
     └── bake.rs              # --bake-dags 纯 CPU 零 Vulkan 虚拟几何(.ndag v13)与虚拟纹理(.vtex v5)烘焙驱动
 ```
 

@@ -160,24 +160,36 @@ pub struct SimRuntime {
     cpu_recycled_buffers: SnapshotBuffers,
 }
 
+/// Create the shared engine-wide work-stealing `WorkerPool` (with physical-core affinity when
+/// enough threads are available) and async `IoPool`. Shared by `SimRuntime::new` and `EngineRuntime`.
+pub fn create_default_pools(
+    worker_threads: usize,
+    io_workers: usize,
+    trace: &crate::Trace,
+) -> Result<(Arc<WorkerPool>, engine_jobs::io::IoPool)> {
+    let avail_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8);
+    let affinity = if avail_cores >= (worker_threads + 2) * 2 {
+        CoreAffinityPolicy::SpreadPhysical(2)
+    } else {
+        CoreAffinityPolicy::None
+    };
+    let workers = Arc::new(WorkerPool::from_config(
+        PoolConfig::new("engine-worker", worker_threads)
+            .with_trace(trace.clone())
+            .with_affinity(affinity),
+    ));
+    let io = engine_jobs::io::IoPool::new(io_workers, trace.clone())?;
+    Ok((workers, io))
+}
+
 impl SimRuntime {
     /// Construct a standalone pure-CPU `SimRuntime` with its own `AssetRegistry`, `IoPool`, and `WorkerPool`.
     pub fn new(cfg: SimConfig) -> Result<Self> {
         let assets = AssetRegistry::new();
-        let avail_cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(8);
-        let affinity = if avail_cores >= (cfg.worker_threads + 2) * 2 {
-            CoreAffinityPolicy::SpreadPhysical(2)
-        } else {
-            CoreAffinityPolicy::None
-        };
-        let workers = Arc::new(WorkerPool::from_config(
-            PoolConfig::new("engine-worker", cfg.worker_threads)
-                .with_trace(cfg.trace.clone())
-                .with_affinity(affinity),
-        ));
-        let io = engine_jobs::io::IoPool::new(cfg.streaming.io_workers, cfg.trace.clone())?;
+        let (workers, io) =
+            create_default_pools(cfg.worker_threads, cfg.streaming.io_workers, &cfg.trace)?;
         Self::new_with_shared(cfg, assets, io, workers)
     }
 

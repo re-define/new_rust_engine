@@ -218,3 +218,182 @@ fn p2_multilayer_subresource_byte_range_and_clobber_poisoning() {
     );
 }
 
+
+
+#[test]
+fn disjoint_intervals_reuse_byte_zero() {
+    use crate::transient::*;
+    let specs = [
+        IntervalPackSpec {
+            size: 8 * 1024 * 1024,
+            alignment: 65536,
+            memory_type_bits: 0b1111,
+            interval: TransientInterval::new(1, 5, false),
+        },
+        IntervalPackSpec {
+            size: 8 * 1024 * 1024,
+            alignment: 65536,
+            memory_type_bits: 0b1111,
+            interval: TransientInterval::new(6, 10, false),
+        },
+        IntervalPackSpec {
+            size: 4 * 1024 * 1024,
+            alignment: 65536,
+            memory_type_bits: 0b1111,
+            interval: TransientInterval::new(11, 12, true),
+        },
+    ];
+    let res = pack_transient_intervals(&specs);
+    assert_eq!(res.heap_sizes.len(), 1);
+    assert_eq!(res.physical_bytes, 8 * 1024 * 1024);
+    assert_eq!(res.saved_bytes(), 12 * 1024 * 1024);
+    assert_eq!(res.placements[0].byte_start, 0);
+    assert_eq!(res.placements[1].byte_start, 0);
+    assert_eq!(res.placements[2].byte_start, 0);
+}
+
+#[test]
+fn overlapping_intervals_receive_disjoint_aligned_offsets() {
+    use crate::transient::*;
+    let specs = [
+        IntervalPackSpec {
+            size: 100_000,
+            alignment: 65536,
+            memory_type_bits: 0b0010,
+            interval: TransientInterval::new(1, 10, false),
+        },
+        IntervalPackSpec {
+            size: 200_000,
+            alignment: 65536,
+            memory_type_bits: 0b0010,
+            interval: TransientInterval::new(5, 15, false),
+        },
+        IntervalPackSpec {
+            size: 90_000,
+            alignment: 65536,
+            memory_type_bits: 0b0010,
+            interval: TransientInterval::new(11, 14, false),
+        },
+    ];
+    let res = pack_transient_intervals(&specs);
+    assert_eq!(res.heap_sizes.len(), 1);
+    assert_eq!(res.placements[1].byte_start, 0);
+    assert_eq!(res.placements[0].byte_start, 262_144);
+    assert_eq!(res.placements[2].byte_start, 262_144);
+    assert!(
+        !res.placements[0]
+            .as_rdg_region()
+            .overlaps(res.placements[1].as_rdg_region())
+    );
+    assert!(
+        !res.placements[2]
+            .as_rdg_region()
+            .overlaps(res.placements[1].as_rdg_region())
+    );
+}
+
+#[test]
+fn external_output_cannot_be_overwritten_by_later_target() {
+    use crate::transient::*;
+    let specs = [
+        IntervalPackSpec {
+            size: 1024,
+            alignment: 256,
+            memory_type_bits: 1,
+            interval: TransientInterval::new(5, 6, true),
+        },
+        IntervalPackSpec {
+            size: 1024,
+            alignment: 256,
+            memory_type_bits: 1,
+            interval: TransientInterval::new(7, 8, false),
+        },
+    ];
+    let res = pack_transient_intervals(&specs);
+    assert!(
+        !res.placements[0]
+            .as_rdg_region()
+            .overlaps(res.placements[1].as_rdg_region()),
+        "later target must not alias external output"
+    );
+}
+
+#[test]
+fn incompatible_memory_types_split_into_separate_heaps() {
+    use crate::transient::*;
+    let specs = [
+        IntervalPackSpec {
+            size: 4096,
+            alignment: 256,
+            memory_type_bits: 0b0001,
+            interval: TransientInterval::new(0, 1, false),
+        },
+        IntervalPackSpec {
+            size: 4096,
+            alignment: 256,
+            memory_type_bits: 0b0010,
+            interval: TransientInterval::new(2, 3, false),
+        },
+    ];
+    let res = pack_transient_intervals(&specs);
+    assert_eq!(res.heap_sizes.len(), 2);
+    assert_ne!(res.placements[0].heap_id, res.placements[1].heap_id);
+}
+
+#[test]
+fn dual_pipe_async_range_blocks_unsafe_overlap_and_allows_post_join_reuse() {
+    use crate::transient::*;
+    let specs = [
+        IntervalPackSpec {
+            size: 65536,
+            alignment: 4096,
+            memory_type_bits: 1,
+            interval: TransientInterval::dual_pipe(1, 3, 2, 8, false),
+        },
+        IntervalPackSpec {
+            size: 65536,
+            alignment: 4096,
+            memory_type_bits: 1,
+            interval: TransientInterval::new(5, 7, false),
+        },
+        IntervalPackSpec {
+            size: 65536,
+            alignment: 4096,
+            memory_type_bits: 1,
+            interval: TransientInterval::new(9, 12, false),
+        },
+    ];
+    let res = pack_transient_intervals(&specs);
+    assert!(
+        !res.placements[0]
+            .as_rdg_region()
+            .overlaps(res.placements[1].as_rdg_region()),
+        "async compute window must protect against concurrent graphics aliasing"
+    );
+    assert_eq!(res.placements[2].byte_start, res.placements[0].byte_start);
+    assert_eq!(res.physical_bytes, 131_072);
+    assert_eq!(res.saved_bytes(), 65_536);
+}
+
+#[test]
+fn placed_resource_cache_reuses_and_gcs_after_latency() {
+    use crate::transient::PlacedResourceCache;
+    let mut cache = PlacedResourceCache::<u32, &'static str>::new(4, 16);
+    assert_eq!(cache.acquire(&1), None);
+    assert_eq!(cache.misses, 1);
+    cache.release(1, "img_a", 1);
+    cache.release(1, "img_b", 1);
+    assert_eq!(
+        cache.len(),
+        2,
+        "duplicate placement keys must never overwrite/drop live entries"
+    );
+    let first = cache.acquire(&1).unwrap();
+    let second = cache.acquire(&1).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(cache.hits, 2);
+    cache.release(1, "img_a", 2);
+    assert!(cache.collect_garbage(18).is_empty());
+    let evicted = cache.collect_garbage(19);
+    assert_eq!(evicted, vec!["img_a"]);
+}

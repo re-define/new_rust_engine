@@ -46,7 +46,7 @@ crates/engine-uaf/src/
 │   ├── compiler/                 # JSON 图解析、子图内联、遮罩编译、DFS 拓扑排序与共享 DAG 缓存槽分配
 │   ├── walk.rs                   # 小图零分配位集 NodeSet 与单趟父先于子相关性边传播器 Walk
 │   ├── update.rs                 # EvaluationGraph::update 单次状态推进、同步组时钟与根运动提取
-│   ├── vm.rs                     # EvaluationVm 扁平字节码降低与姿态栈/MeshSpace 并行求值
+│   ├── vm/                       # EvaluationVm 扁平字节码降低与姿态栈/MeshSpace 并行求值 (mod.rs, lower.rs, eval.rs)
 │   ├── machine/                  # 层级 StateTree / StateMachine 与 16 类转移/预检条件
 │   ├── slot.rs                   # Slot, 多列 Chooser (含 gameplay_tag/speed_range/angle_sector) 与 ProxyTable
 │   ├── dynamic.rs                # 有界动态层栈 BlendStack (MAX_BLEND_STACK_LAYERS = 4 + 溢出 DeadBlend 折叠)
@@ -56,11 +56,11 @@ crates/engine-uaf/src/
 │   ├── values.rs                 # Arc CoW 类型化附加姿态通道 PoseValues (f32/bool/Vec3)
 │   ├── parameters.rs & registry.rs # 图参数/事件句柄与开放式 AnimationTrait/PoseTrait/StateTreeTask/AnimOp 注册表
 │   └── mover.rs & simulation.rs  # MotionProgram 实现、StepGraph SimulationState 与 display_alpha 双端点姿态插值
-├── traits/                       # MotionMatchingTrait (含 ContinuingPoseBiasCurve), 三次 Hermite Inertialization, FootIk 与多线程 PoseWorker
+├── traits/                       # MotionMatchingTrait (含 ContinuingPoseBiasCurve), 三次 Hermite Inertialization, FootIk 与多线程 PoseWorker (presentation.rs 含 presentation/tests.rs)
 ├── warping.rs                    # SkewWarp、OffsetRootBoneTrait、SteeringTrait、StrafeWarpingTrait 与双人 InteractionAlignment 求解器
 ├── traversal.rs                  # 四关键帧三段式翻越轨迹扭曲与 TraversalMotion 实现
 ├── full_body_ik.rs               # 8 次迭代脊柱/骨盆松弛 + 解析双骨余弦定理 FullBodyRig + LWC 脚部锁定
-├── history.rs                    # Evaluated/PostIk/Published 三阶段环形 PoseHistory
+├── history.rs & history/         # Evaluated/PostIk/Published 三阶段环形 PoseHistory (含 tests.rs)
 └── graph.rs                      # 开放式全局状态标识 AnimState(u32) 与基础状态播放器
 ```
 

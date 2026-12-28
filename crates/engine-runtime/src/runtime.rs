@@ -18,7 +18,6 @@ use anyhow::{Context, Result};
 use engine_assets::{AssetRegistry, SkeletonAsset};
 use engine_core::AssetHandle;
 use engine_core::time::{FrameInput, FrameTime};
-use engine_jobs::{CoreAffinityPolicy, PoolConfig, WorkerPool};
 use engine_physics::PhysicsBodySpawn;
 use engine_render_core::reconstruction::{Reconstruction, ReconstructionMode};
 use engine_render_core::{CameraSnapshot, RenderConfig};
@@ -196,20 +195,11 @@ impl EngineRuntime {
         }
 
         let assets = AssetRegistry::new();
-        let avail_cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(8);
-        let affinity = if avail_cores >= (cfg.worker_threads + 2) * 2 {
-            CoreAffinityPolicy::SpreadPhysical(2)
-        } else {
-            CoreAffinityPolicy::None
-        };
-        let workers = Arc::new(WorkerPool::from_config(
-            PoolConfig::new("engine-worker", cfg.worker_threads)
-                .with_trace(cfg.trace.clone())
-                .with_affinity(affinity),
-        ));
-        let io = engine_jobs::io::IoPool::new(cfg.streaming.io_workers, cfg.trace.clone())?;
+        let (workers, io) = engine_sim::create_default_pools(
+            cfg.worker_threads,
+            cfg.streaming.io_workers,
+            &cfg.trace,
+        )?;
         let sim_cfg = SimConfig {
             trace: cfg.trace.clone(),
             render: cfg.render,

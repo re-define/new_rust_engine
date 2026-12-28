@@ -29,7 +29,7 @@ crates/render-effects/
     ├── reflections.rs  # ReflectionClassify -> Hybrid/ReSTIR Trace -> Shade -> ReflectionComposite
     ├── transmission.rs # 透明像素波前分类与 Snell + Beer-Lambert 原地透射折射
     ├── particles.rs    # AsyncCompute 无状态环境发光粒子散射与能量网格合成
-    ├── niagara.rs      # NiagaraGpuState 65K 粒子池异步计算模拟、256 桶 Alpha 深度排序与间接绘制
+    ├── niagara/        # NiagaraStage (mod.rs)、NiagaraGpuState 65K 粒子池与 Push ABI (state.rs)、异步计算模拟与 256 桶深度排序 (simulate.rs)、间接硬件光栅化 (render.rs)
     ├── pipelines.rs    # SkyEffects / Reflections / Transmission / Particles / Niagara 5 个按特性惰性管线束
     └── schedule.rs     # 4 组公共 RenderSystemGraph 注册入口
 ```

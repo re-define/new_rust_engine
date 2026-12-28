@@ -24,7 +24,8 @@
 crates/render-post/
 ├── build.rs          # 9 个 Slang Compute 目标 (引导、曝光直方图/适应、Bloom 预滤/下/上采样、TAA、Tonemap、DebugView)
 └── src/
-    ├── lib.rs        # 自动曝光、6-Mip Bloom、最终 Tonemap 与 8 种 Nanite/Voxel/Motion 调试视图系统
+    ├── lib.rs        # 自动曝光、6-Mip Bloom 与最终 Tonemap 系统分发
+    ├── debug_view.rs # 8 种 Nanite/Voxel/Motion 调试视图计算 Pass
     ├── reconstruct.rs# ReconstructionGuides 异步生成与原生 TAA / 外部超分插件统一路由系统
     └── pipelines.rs  # PostPipelines 9 条计算管线懒加载编译
 ```

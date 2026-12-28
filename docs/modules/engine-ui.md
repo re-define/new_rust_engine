@@ -27,7 +27,7 @@ crates/engine-ui/src/
 ├── lib.rs                 # PanelId, StudioPanel trait, StudioLaunchOptions 与 launch_gpui_studio_with_options 入口
 ├── viewport.rs            # ViewportSurface, ViewportPlatform::{Win32Popup, HeadlessFallback} 与 Win32 Owned WS_POPUP 零闪烁原生 Vulkan 视口合成/输入捕获
 └── studio.rs              # StudioView 主工作台布局、顶栏工程快捷胶囊、浮动预览子窗口托管与面板标签切换器
-    ├── scenes_assets.rs   # Assets 面板：场景工程文件夹打开/新建/保存/一键热切换、本地导入/外部引用/搜索根管理与场景资产清单
+    ├── scenes_assets/     # Assets 面板 (mod.rs 对话框与根容器, sections.rs 工程卡/已发现场景/过滤器/资产行拆分构建器)
     ├── preview_window.rs  # AssetPreviewView 独立浮动子窗口：交互式 3D 旋转/平移/缩放 PBR 网格、材质球、纹理通道与 3D 骨骼预览（仅开启 Spin 时驱动帧回调，热切场景自动关闭过期窗口）
     ├── partition.rs       # Chunks 面板：2D 世界区块三态驻留热力网格、区块详情与实体组件检查器（支持一键跳转网格/材质子窗口预览）
     ├── environment.rs     # Environment 面板：时间/昼夜循环、曝光、云量、风力、太阳强度与 8 档调试视图

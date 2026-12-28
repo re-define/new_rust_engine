@@ -24,13 +24,13 @@
 ```text
 crates/engine-rhi-vulkan/src/
 ├── lib.rs                      # 公共导出门面与 MAX_FRAMES_IN_FLIGHT = 2
-├── device.rs                   # VulkanDevice 物理设备评分、扩展协商、3 队列与 3 设备级 Timeline，及生产 VulkanRhiDevice: RhiDevice 适配器
+├── device/                     # VulkanDevice (mod.rs)、实例/设备/队列探针 (probe.rs) 与生产 VulkanRhiDevice: RhiDevice 适配器 (rhi_adapter.rs)
 ├── batch_pool.rs               # 按 (queue_family, frame_slot) 管理的 Primary CB 与 32 槽 DEVICE_ONLY Event 池
 ├── memory.rs & inventory.rs    # 单锁 DeviceMemory (gpu-allocator)、VK_EXT_memory_budget 与 MemoryClass 统计账单
 ├── pipelines.rs                # PipelinePool (Vertex/Task+Mesh, 4B Specialization, 原子重命名磁盘 .vkcache)
 ├── swapchain.rs                # 跨平台 Surface、SDR/HDR10 交换链与 100ms 有界超时 acquire_next_image
 ├── profiler.rs                 # GpuProfiler Isolated/Overlap 双模式与三队列独立时钟原点校准
-├── resources.rs & images.rs    # GpuBuffer(强制 BDA), GpuImage, TransientMemoryHeap, BindlessHeap, StagingRingBuffer
+├── resources/                  # GpuBuffer(buffer.rs), GpuImage & TransientMemoryHeap(images.rs), BindlessHeap(bindless.rs), StagingRingBuffer(staging.rs), DeferredDeletionQueue(deletion.rs)
 ├── commands/                   # WorkerCommandPools 无锁二维池、SecondaryRecorder 与 ImmediateCommands
 ├── convert.rs & barriers.rs    # RHI <-> ash::vk 映射与 Sync2 全局单 VkMemoryBarrier2 折叠器
 ├── rhi_thread/                 # 独立提交线程（含 into_swapchain 优雅回收活体交换链以支持无闪烁场景热切换）、4-Timeline 同步状态机、双路径纹理上传、状态去重与 Present

@@ -5,6 +5,8 @@ mod cli;
 mod interactive;
 mod packages;
 #[cfg(feature = "ui")]
+mod preview_worker;
+#[cfg(feature = "ui")]
 mod studio_session;
 
 use anyhow::{Context, Result};
