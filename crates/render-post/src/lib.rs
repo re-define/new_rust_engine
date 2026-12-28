@@ -490,7 +490,6 @@ impl RenderSystem for PostStage {
                     && debug_mode.as_u32() <= engine_telemetry::DebugViewId::MOTION_VECTORS.as_u32()
                 {
                     let fb = env.frame_buffers();
-                    let t = &env.gpu_scene.viewport.targets;
                     let dv_pc = DebugViewPush {
                         camera_bda: cam_bda,
                         vis_frame_bda: fb.vis_frame_buf.device_address,
@@ -501,56 +500,15 @@ impl RenderSystem for PostStage {
                         height: h,
                         mode: debug_mode.as_u32(),
                     };
-                    let dv_buffers = vec![
-                        (
-                            rdg.track_buffer(t.vis64_buf.handle),
-                            RdgBufferUsage::ComputeStorageRead,
-                        ),
-                        (
-                            rdg.track_buffer(fb.vis_frame_buf.handle),
-                            RdgBufferUsage::ComputeStorageRead,
-                        ),
-                        (
-                            rdg.track_buffer(fb.cluster_vis_pass1_buf.handle),
-                            RdgBufferUsage::ComputeStorageRead,
-                        ),
-                        (
-                            rdg.track_buffer(fb.cluster_vis_pass2_buf.handle),
-                            RdgBufferUsage::ComputeStorageRead,
-                        ),
-                        (
-                            rdg.track_buffer(fb.cluster_soft_tri_pass1_buf.handle),
-                            RdgBufferUsage::ComputeStorageRead,
-                        ),
-                        (
-                            rdg.track_buffer(fb.cluster_soft_tri_pass2_buf.handle),
-                            RdgBufferUsage::ComputeStorageRead,
-                        ),
-                        (
-                            rdg.track_buffer(fb.brick_vis_pass1_buf.handle),
-                            RdgBufferUsage::ComputeStorageRead,
-                        ),
-                        (
-                            rdg.track_buffer(fb.brick_vis_pass2_buf.handle),
-                            RdgBufferUsage::ComputeStorageRead,
-                        ),
-                        (
-                            rdg.track_buffer(fb.brick_soft_pass1_buf.handle),
-                            RdgBufferUsage::ComputeStorageRead,
-                        ),
-                        (
-                            rdg.track_buffer(fb.brick_soft_pass2_buf.handle),
-                            RdgBufferUsage::ComputeStorageRead,
-                        ),
-                        (
-                            rdg.track_buffer(fb.visible_main_buf.handle),
-                            RdgBufferUsage::ComputeStorageRead,
-                        ),
-                        (
-                            rdg.track_buffer(fb.visible_pass2_buf.handle),
-                            RdgBufferUsage::ComputeStorageRead,
-                        ),
-                    ];
+                    let mut dv_buffers: Vec<_> =
+                        engine_render_core::track_visibility_lists(env, rdg, bb)
+                            .into_iter()
+                            .map(|id| (id, RdgBufferUsage::ComputeStorageRead))
+                            .collect();
+                    dv_buffers.push((
+                        rdg.track_buffer(fb.vis_frame_buf.handle),
+                        RdgBufferUsage::ComputeStorageRead,
+                    ));
                     rdg.add_system(
                         "DebugViewPass",
                         RdgQueue::Graphics,

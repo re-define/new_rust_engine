@@ -26,7 +26,8 @@
 | [`src/gpu.rs`](../../crates/engine-telemetry/src/gpu.rs) | `GpuQueue`、`GpuPassKind`、`GpuPass`、`GpuBatch`、`GpuProfileMode`、`GpuFrame` | Graphics / AsyncCompute / Transfer 三硬件队列剖析记录与 `Isolated` / `Overlap` 计时模式契约 |
 | [`src/memory.rs`](../../crates/engine-telemetry/src/memory.rs) | `MemoryClass` (14 类)、`MemoryUsage`、`GpuMemoryStats`、`DeviceMemoryBudget`、`DeletionStats`、`MemoryPressure`、`RenderMemoryStats` | 14 类显存实时/峰值账本与防溢出整数迟滞压力评估器 |
 | [`src/bridge.rs`](../../crates/engine-telemetry/src/bridge.rs) | `InputEvent`、`UiCommand`、`commands::*`、`RdgGanttEntry`、`RdgTelemetrySummary`、`FrameTimelineHistory`、`TelemetrySections`（含零拷贝 `insert_arc`）、`TelemetrySnapshot`、`UiBridge`（含 `preview_rx`）、`EngineBridgeEnd`（含 `preview_tx`）、`create_ui_bridge` | `#[cfg(feature = "bridge")]`：输入流、开放命令总线、120 帧滚动时间轴、三缓冲遥测快照与子窗口资产预览帧三缓冲通道 |
-| [`src/assets.rs`](../../crates/engine-telemetry/src/assets.rs) | `AssetOriginKind`、`AssetCategory`、`SceneProjectEntry`、`SceneAssetSummary`、`SceneProjectSnapshot`、`SelectedEntityAssets`、`AssetPreviewMode`、`PreviewLightPreset`、`TextureChannelMode`、`MaterialShapeMode`、`AssetPreviewRequest`、`AssetPreviewFrame` | `#[cfg(feature = "bridge")]`：场景工程目录、本地/外部/程序化资产清单与浮动资产预览子窗口纯数据 DTO 契约 |
+| [`src/preview.rs`](../../crates/engine-telemetry/src/preview.rs) | `AssetPreviewMode`、`PreviewLightPreset`、`TextureChannelMode`、`MaterialShapeMode` | 无 Feature 零依赖资产预览模式单源枚举，由 `engine-assets`、`engine-telemetry` 与 `engine-ui` 直接共用 |
+| [`src/assets.rs`](../../crates/engine-telemetry/src/assets.rs) | `AssetOriginKind`、`AssetCategory`、`SceneProjectEntry`、`SceneAssetSummary`、`SceneProjectSnapshot`、`SelectedEntityAssets`、`AssetPreviewRequest`、`AssetPreviewFrame` | `#[cfg(feature = "bridge")]`：场景工程目录、本地/外部/程序化资产清单与浮动资产预览子窗口纯数据 DTO 契约 |
 
 ---
 

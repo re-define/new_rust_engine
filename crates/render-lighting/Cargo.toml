@@ -11,6 +11,3 @@ engine-rhi.workspace = true
 
 [build-dependencies]
 engine-shader-build.workspace = true
-
-[dev-dependencies]
-engine-rhi-vulkan.workspace = true

@@ -4,11 +4,11 @@
 use crate::packages::{self, StudioScene};
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use engine_runtime::assets::AssetRegistry;
 use engine_runtime::assets::preview::{
-    PreviewCamera, PreviewLight, PreviewMode, PreviewShape, TextureChannel,
-    render_material_preview, render_mesh_preview, render_skeleton_preview, render_texture_preview,
+    PreviewCamera, render_material_preview, render_mesh_preview, render_skeleton_preview,
+    render_texture_preview,
 };
+use engine_runtime::assets::{AssetRegistry, MeshAsset};
 use engine_runtime::inventory::{build_scene_asset_inventory, find_mesh_material};
 use engine_runtime::scene::{
     ProjectAssetBindings, SceneAssetEntry, SceneAssetKind, SceneClock, ScenePlacement,
@@ -16,9 +16,8 @@ use engine_runtime::scene::{
     load_declared_asset, normalize_manifest_path, spawn_placement, spawn_single_mesh_instance,
 };
 use engine_runtime::telemetry::{
-    AssetCategory, AssetPreviewFrame, AssetPreviewMode, AssetPreviewRequest, MaterialShapeMode,
-    PreviewLightPreset, SceneProjectEntry, SceneProjectSnapshot, TextureChannelMode, UiCommand,
-    commands as ui_cmd,
+    AssetCategory, AssetPreviewFrame, AssetPreviewRequest, SceneProjectEntry, SceneProjectSnapshot,
+    UiCommand, commands as ui_cmd,
 };
 use engine_runtime::EngineRuntime;
 use std::collections::HashSet;
@@ -160,19 +159,6 @@ fn render_preview_request(
         zoom: req.zoom,
         pan: req.pan,
     };
-    let mode = match req.mode {
-        AssetPreviewMode::Shaded => PreviewMode::Shaded,
-        AssetPreviewMode::Wireframe => PreviewMode::Wireframe,
-        AssetPreviewMode::Normals => PreviewMode::Normals,
-        AssetPreviewMode::Albedo => PreviewMode::Albedo,
-        AssetPreviewMode::UvChecker => PreviewMode::UvChecker,
-    };
-    let light = match req.light {
-        PreviewLightPreset::Studio => PreviewLight::Studio,
-        PreviewLightPreset::Outdoor => PreviewLight::Outdoor,
-        PreviewLightPreset::WarmKey => PreviewLight::WarmKey,
-        PreviewLightPreset::Rim => PreviewLight::Rim,
-    };
     let out = match req.category {
         AssetCategory::Mesh => render_mesh_preview(
             assets,
@@ -182,38 +168,23 @@ fn render_preview_request(
             req.width,
             req.height,
             cam,
-            mode,
-            light,
+            req.mode,
+            req.light,
             req.show_grid,
         )?,
-        AssetCategory::Material => {
-            let shape = match req.mat_shape {
-                MaterialShapeMode::Sphere => PreviewShape::Sphere,
-                MaterialShapeMode::Cube => PreviewShape::Cube,
-                MaterialShapeMode::Plane => PreviewShape::Plane,
-            };
-            render_material_preview(
-                assets,
-                req.asset_id,
-                req.width,
-                req.height,
-                cam,
-                shape,
-                mode,
-                light,
-                req.show_grid,
-            )?
-        }
+        AssetCategory::Material => render_material_preview(
+            assets,
+            req.asset_id,
+            req.width,
+            req.height,
+            cam,
+            req.mat_shape,
+            req.mode,
+            req.light,
+            req.show_grid,
+        )?,
         AssetCategory::Texture => {
-            let ch = match req.tex_channel {
-                TextureChannelMode::Rgba => TextureChannel::Rgba,
-                TextureChannelMode::Rgb => TextureChannel::Rgb,
-                TextureChannelMode::Alpha => TextureChannel::Alpha,
-                TextureChannelMode::Red => TextureChannel::Red,
-                TextureChannelMode::Green => TextureChannel::Green,
-                TextureChannelMode::Blue => TextureChannel::Blue,
-            };
-            render_texture_preview(assets, req.asset_id, req.width, req.height, ch)?
+            render_texture_preview(assets, req.asset_id, req.width, req.height, req.tex_channel)?
         }
         AssetCategory::Skeleton => render_skeleton_preview(
             assets,
@@ -221,7 +192,7 @@ fn render_preview_request(
             req.width,
             req.height,
             cam,
-            light,
+            req.light,
             req.show_grid,
         )?,
     };
@@ -658,7 +629,7 @@ impl StudioSession {
         let mat = find_mesh_material(&engine.world, req.asset_id).map(|h| h.id);
         let label = engine
             .assets
-            .record(req.asset_id)
+            .record::<MeshAsset>(req.asset_id)
             .map(|r| r.key)
             .unwrap_or_else(|| format!("Asset_{:#x}", req.asset_id.0));
         spawn_single_mesh_instance(

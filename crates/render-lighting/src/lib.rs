@@ -9,7 +9,7 @@ mod direct;
 mod dispatch;
 mod gi;
 mod light_grid;
-pub use light_grid::LightGrid;
+pub use light_grid::{LIGHT_GRID_CULL_SPIRV, LightGrid, LightGridPush};
 mod irradiance;
 mod radiance;
 mod world_grid;

@@ -92,54 +92,14 @@ impl ShaderTarget {
     }
 }
 
-/// Write the shared `engine_layout.slang` header into `out_dir`.
+/// Write the shared `engine_layout.slang` header into `out_dir` directly from
+/// [`engine_gpu_abi::ALL_SLANG_TABLES`].
 fn write_engine_layout(out_dir: &Path) {
-    let constants = [
-        ("VIS_DIRECT_PRIM_BITS", layout::VIS_DIRECT_PRIM_BITS),
-        ("VIS_INDEXED_PRIM_BITS", layout::VIS_INDEXED_PRIM_BITS),
-        ("GPU_MAX_INSTANCES", layout::GPU_MAX_INSTANCES),
-        ("NOISE_TILE_SIDE", layout::NOISE_TILE_SIDE),
-        ("NOISE_FRAMES_PER_ROW", layout::NOISE_FRAMES_PER_ROW),
-        ("LG_FAR_METRES", layout::LIGHT_GRID_FAR_METRES),
-        ("LG_DIM_X", layout::LIGHT_GRID[0]),
-        ("LG_DIM_Y", layout::LIGHT_GRID[1]),
-        ("LG_DIM_Z", layout::LIGHT_GRID[2]),
-        ("LG_STRIDE", layout::LIGHT_CELL_WORDS),
-        ("LG_INDEX_BITS", layout::LIGHT_INDEX_BITS),
-        ("LG_MAX_LIGHTS", layout::MAX_LIGHTS),
-        ("LG_GLOBAL_WORDS", layout::GLOBAL_LIGHT_WORDS),
-        ("VSM_LEVELS", layout::VSM_PAGE_WIDTHS.len() as u32),
-        ("FAR_RECEIVER_SIDE", layout::FAR_RECEIVER_SIDE),
-        ("MATERIAL_MODEL_COUNT", layout::MATERIAL_MODEL_COUNT as u32),
-        (
-            "MATERIAL_PBR_EXTENDED",
-            layout::MATERIAL_PBR_EXTENDED as u32,
-        ),
-        ("MATERIAL_BIN_COUNT", layout::MATERIAL_BIN_COUNT as u32),
-        ("GEOM_ROOT_BANK_PAGES", layout::GEOM_ROOT_BANK_PAGES),
-        ("GEOM_STREAM_BANK_PAGES", layout::GEOM_STREAM_BANK_PAGES),
-        ("GEOM_MAX_STREAM_PAGES", layout::GEOM_MAX_STREAM_PAGES),
-        ("DAG_CELL_WIDTH", layout::DAG_CELL_WIDTH),
-        ("DAG_ROW_GROUPS", layout::DAG_ROW_GROUPS),
-        ("DAG_TRI_LIMIT", layout::DAG_TRI_LIMIT),
-        ("DAG_BRICK_LIMIT", layout::DAG_BRICK_LIMIT),
-        ("DAG_FANOUT", layout::DAG_FANOUT),
-        ("DAG_MAX_VERTICES", layout::DAG_MAX_VERTICES),
-        ("DAG_MAX_TRIANGLES", layout::DAG_MAX_TRIANGLES),
-        ("DAG_RANGE_WIDTH", layout::DAG_RANGE_WIDTH),
-        ("DAG_BRICK_JOINT_SHIFT", layout::DAG_BRICK_JOINT_SHIFT),
-        ("FAR_SHADOW_RES", layout::FAR_SHADOW_RES),
-    ];
-    let header: String = constants
-        .into_iter()
-        .chain(layout::cluster_args::SLANG.iter().copied())
-        .chain(layout::feedback::SLANG.iter().copied())
-        .chain(layout::culling::SLANG.iter().copied())
-        .chain(layout::draw_flags::SLANG.iter().copied())
-        .chain(layout::svt::SLANG.iter().copied())
-        .chain(layout::rvt::SLANG.iter().copied())
-        .chain(layout::tess::SLANG.iter().copied())
-        .chain(layout::lighting_stride::SLANG.iter().copied())
+    let header: String = layout::ALL_SLANG_TABLES
+        .iter()
+        .copied()
+        .flatten()
+        .copied()
         .map(|(name, value)| format!("static const uint {name} = {value}u;\n"))
         .collect();
     fs::write(out_dir.join("engine_layout.slang"), header).expect("write shared GPU layout");
@@ -219,15 +179,24 @@ fn emit_transitive_shader_watches(shader_dir: &Path, targets: &[ShaderTarget]) {
 
 /// Compile a crate's shaders from workspace `shaders/` into `OUT_DIR/compiled_shaders.rs`.
 pub fn compile_crate_shaders(targets: &[ShaderTarget]) {
-    compile_crate_shaders_inner(targets, false);
+    compile_crate_shaders_inner(targets, false, false);
 }
 
 /// Compile a crate's shaders and also emit `OUT_DIR/engine_struct_checks.rs` (used by `engine-render-core`).
 pub fn compile_crate_shaders_with_struct_checks(targets: &[ShaderTarget]) {
-    compile_crate_shaders_inner(targets, true);
+    compile_crate_shaders_inner(targets, true, false);
 }
 
-fn compile_crate_shaders_inner(targets: &[ShaderTarget], emit_struct_checks: bool) {
+/// Compile a crate's shaders and also emit `OUT_DIR/vfx_struct_checks.rs` (used by `render-effects`).
+pub fn compile_crate_shaders_with_vfx_struct_checks(targets: &[ShaderTarget]) {
+    compile_crate_shaders_inner(targets, false, true);
+}
+
+fn compile_crate_shaders_inner(
+    targets: &[ShaderTarget],
+    emit_struct_checks: bool,
+    emit_vfx_checks: bool,
+) {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let shader_dir = manifest_dir.join("../../shaders");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -237,7 +206,7 @@ fn compile_crate_shaders_inner(targets: &[ShaderTarget], emit_struct_checks: boo
     println!("cargo:rerun-if-env-changed=SLANGC");
 
     write_engine_layout(&out_dir);
-    structs::write_engine_structs(&out_dir, emit_struct_checks);
+    structs::write_engine_structs(&out_dir, emit_struct_checks, emit_vfx_checks);
 
     let mut outputs = HashSet::new();
     let mut symbols = HashSet::new();
@@ -317,8 +286,9 @@ fn compile_crate_shaders_inner(targets: &[ShaderTarget], emit_struct_checks: boo
     let workers = env::var("NUM_JOBS")
         .ok()
         .and_then(|n| n.parse::<usize>().ok())
+        .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
         .unwrap_or(1)
-        .clamp(1, 6)
+        .max(1)
         .min(targets.len().max(1));
     std::thread::scope(|scope| {
         for _ in 0..workers {

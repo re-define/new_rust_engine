@@ -88,12 +88,69 @@ pub const MATERIAL_BIN_COUNT: usize = MATERIAL_MODEL_COUNT + 1;
 // Keep Rust index types (usize) and GPU fields (u32) while generating one Slang header.
 macro_rules! shared_constants {
     ($prefix:literal; $($name:ident: $ty:ty = $value:expr;)+) => {
-        $(pub const $name: $ty = $value;)+
+        $(
+            pub const $name: $ty = $value;
+            const _: () = assert!($name as u128 <= u32::MAX as u128);
+        )+
         pub const SLANG: &[(&str, u32)] = &[
             $((concat!($prefix, stringify!($name)), $name as u32),)+
         ];
     };
 }
+
+/// Top-level GPU layout constants emitted into `engine_layout.slang` directly from this single
+/// source of truth (no hand-mirrored constant list in `engine-shader-build`).
+pub const TOP_LEVEL_SLANG: &[(&str, u32)] = &[
+    ("VIS_DIRECT_PRIM_BITS", VIS_DIRECT_PRIM_BITS),
+    ("VIS_INDEXED_PRIM_BITS", VIS_INDEXED_PRIM_BITS),
+    ("GPU_MAX_INSTANCES", GPU_MAX_INSTANCES),
+    ("NOISE_TILE_SIDE", NOISE_TILE_SIDE),
+    ("NOISE_FRAMES_PER_ROW", NOISE_FRAMES_PER_ROW),
+    ("LG_FAR_METRES", LIGHT_GRID_FAR_METRES),
+    ("LG_DIM_X", LIGHT_GRID[0]),
+    ("LG_DIM_Y", LIGHT_GRID[1]),
+    ("LG_DIM_Z", LIGHT_GRID[2]),
+    ("LG_STRIDE", LIGHT_CELL_WORDS),
+    ("LG_INDEX_BITS", LIGHT_INDEX_BITS),
+    ("LG_MAX_LIGHTS", MAX_LIGHTS),
+    ("LG_GLOBAL_WORDS", GLOBAL_LIGHT_WORDS),
+    ("VSM_LEVELS", VSM_PAGE_WIDTHS.len() as u32),
+    ("FAR_RECEIVER_SIDE", FAR_RECEIVER_SIDE),
+    ("MATERIAL_MODEL_COUNT", MATERIAL_MODEL_COUNT as u32),
+    ("MATERIAL_PBR_EXTENDED", MATERIAL_PBR_EXTENDED as u32),
+    ("MATERIAL_BIN_COUNT", MATERIAL_BIN_COUNT as u32),
+    ("GEOM_ROOT_BANK_PAGES", GEOM_ROOT_BANK_PAGES),
+    ("GEOM_STREAM_BANK_PAGES", GEOM_STREAM_BANK_PAGES),
+    ("GEOM_MAX_STREAM_PAGES", GEOM_MAX_STREAM_PAGES),
+    ("DAG_CELL_WIDTH", DAG_CELL_WIDTH),
+    ("DAG_ROW_GROUPS", DAG_ROW_GROUPS),
+    ("DAG_TRI_LIMIT", DAG_TRI_LIMIT),
+    ("DAG_BRICK_LIMIT", DAG_BRICK_LIMIT),
+    ("DAG_FANOUT", DAG_FANOUT),
+    ("DAG_MAX_VERTICES", DAG_MAX_VERTICES),
+    ("DAG_MAX_TRIANGLES", DAG_MAX_TRIANGLES),
+    ("DAG_RANGE_WIDTH", DAG_RANGE_WIDTH),
+    ("DAG_BRICK_JOINT_SHIFT", DAG_BRICK_JOINT_SHIFT),
+    ("FAR_SHADOW_RES", FAR_SHADOW_RES),
+];
+
+/// Every Slang constant table exported by `engine-gpu-abi` in deterministic emission order.
+pub const ALL_SLANG_TABLES: &[&[(&str, u32)]] = &[
+    TOP_LEVEL_SLANG,
+    cluster_args::SLANG,
+    feedback::SLANG,
+    culling::SLANG,
+    camera_flags::SLANG,
+    world_light::SLANG,
+    world_cache::SLANG,
+    radiance_cache::SLANG,
+    irradiance_field::SLANG,
+    instance_flags::SLANG,
+    svt::SLANG,
+    rvt::SLANG,
+    tess::SLANG,
+    lighting_stride::SLANG,
+];
 
 /// Non-zero VT feedback words. Asset dimensions and the physical mip entry are checked
 /// against these sizes at the point of registration.
@@ -179,9 +236,55 @@ pub mod lighting_stride {
     }
 }
 
-/// GPU flags only. Scene tags determine routing on the CPU and do not need
-/// another copy in every draw. Keep the shadow bits in their original slots.
-pub mod draw_flags {
+/// Camera frame reset, shadow enable, and hardware ray-query control bits.
+pub mod camera_flags {
+    shared_constants! {
+        "";
+        CAMERA_FLAG_RESET_HISTORY: u32 = 1;
+        CAMERA_FLAG_SUN_SHADOW: u32 = 1 << 1;
+        CAMERA_FLAG_LOCAL_SHADOW: u32 = 1 << 2;
+        CAMERA_FLAG_CAMERA_CUT: u32 = 1 << 3;
+        CAMERA_FLAG_HARDWARE_TRACE: u32 = 1 << 4;
+        CAMERA_FLAG_RESET_DISPLAY: u32 = 1 << 5;
+        CAMERA_FLAG_RESET_SKY: u32 = 1 << 6;
+        CAMERA_FLAG_STATIC_RAYS: u32 = 1 << 7;
+        CAMERA_FLAG_RESET_PROBES: u32 = 1 << 8;
+    }
+}
+
+/// World-space voxel light grid and occluder indexing dimensions.
+pub mod world_light {
+    shared_constants! {
+        "";
+        WORLD_LIGHT_XZ: u32 = 48;
+        WORLD_LIGHT_Y: u32 = 24;
+        WORLD_LIGHT_CELL: u32 = 4;
+        WORLD_LIGHT_ANCHORS: u32 = 4;
+        WORLD_LIGHT_TAIL: u32 = 12;
+        WORLD_LIGHT_STRIDE: u32 = WORLD_LIGHT_ANCHORS + WORLD_LIGHT_TAIL + 1;
+        WORLD_LIGHT_REVISIONS: u32 = 3;
+    }
+}
+
+/// 24-cascade spatial-hash WorldCache and GI trace constants.
+pub mod world_cache {
+    shared_constants! {
+        "";
+        WC_SLOT_BITS: u32 = 20;
+        WC_PROBE_STEPS: u32 = 4;
+        WC_HEADER_BYTES: u32 = 48;
+        WC_DEFRAG: u32 = 256;
+        WC_TILE: u32 = 8;
+        WC_CAPACITY: u32 = 524288;
+        GI_TRACE_METRES: u32 = 200;
+        WC_BOUNCES: u32 = 2;
+        WC_MAX_AGE: u32 = 64;
+        WC_HISTORY: u32 = 16;
+    }
+}
+
+/// Directional RadianceCache probe atlas & update budget constants.
+pub mod radiance_cache {
     // A temporary probe atlas is sized for cold views independently of
     // the steady ray budget. Align its row width to a power of two.
     const fn temporary_probes(pages: u32, budget: u32) -> u32 {
@@ -193,32 +296,6 @@ pub mod draw_flags {
     }
     shared_constants! {
         "";
-        CAMERA_FLAG_RESET_HISTORY: u32 = 1;
-        CAMERA_FLAG_CAMERA_CUT: u32 = 1 << 3;
-        CAMERA_FLAG_HARDWARE_TRACE: u32 = 1 << 4;
-        CAMERA_FLAG_RESET_DISPLAY: u32 = 1 << 5;
-        CAMERA_FLAG_RESET_SKY: u32 = 1 << 6;
-        CAMERA_FLAG_STATIC_RAYS: u32 = 1 << 7;
-        CAMERA_FLAG_RESET_PROBES: u32 = 1 << 8;
-        CAMERA_FLAG_SUN_SHADOW: u32 = 1 << 1;
-        CAMERA_FLAG_LOCAL_SHADOW: u32 = 1 << 2;
-        WORLD_LIGHT_XZ: u32 = 48;
-        WORLD_LIGHT_Y: u32 = 24;
-        WORLD_LIGHT_CELL: u32 = 4;
-        WORLD_LIGHT_ANCHORS: u32 = 4;
-        WORLD_LIGHT_TAIL: u32 = 12;
-        WORLD_LIGHT_STRIDE: u32 = WORLD_LIGHT_ANCHORS + WORLD_LIGHT_TAIL + 1;
-        WORLD_LIGHT_REVISIONS: u32 = 3;
-        WC_SLOT_BITS: u32 = 20;
-        WC_PROBE_STEPS: u32 = 4;
-        WC_HEADER_BYTES: u32 = 48;
-        WC_DEFRAG: u32 = 256;
-        WC_TILE: u32 = 8;
-        WC_CAPACITY: u32 = 524288;
-        GI_TRACE_METRES: u32 = 200;
-        WC_BOUNCES: u32 = 2;
-        WC_MAX_AGE: u32 = 64;
-        WC_HISTORY: u32 = 16;
         RC_SIDE: u32 = 48;
         RC_LEVELS: u32 = 4;
         RC_RES: u32 = 32;
@@ -230,6 +307,13 @@ pub mod draw_flags {
         RC_PAGES: u32 = 128 * 128;
         RC_MAX_UPDATES: u32 = temporary_probes(RC_PAGES, RC_COST_BUDGET);
         RC_UNUSED_FRAMES: u32 = 8;
+    }
+}
+
+/// IrradianceField world probe volume & screen-probe tiling constants.
+pub mod irradiance_field {
+    shared_constants! {
+        "";
         FIELD_SIDE: u32 = 64;
         FIELD_LEVELS: u32 = 6;
         FIELD_RES: u32 = 16;
@@ -240,6 +324,13 @@ pub mod draw_flags {
         PROBE_SPACING: u32 = 16;
         PROBE_TRACE_SIDE: u32 = 8;
         DISPATCH_ROW_GROUPS: u32 = 65535;
+    }
+}
+
+/// Per-mesh and per-instance GPU draw flags and motion-slot sentinels.
+pub mod instance_flags {
+    shared_constants! {
+        "";
         MESH_FLAG_INDEX_U16: u32 = 1;
         MESH_FLAG_BACKFACE_CULLABLE: u32 = 1 << 1;
         INST_FLAG_CAST_SHADOW_NEAR: u32 = 1 << 4;
@@ -248,6 +339,36 @@ pub mod draw_flags {
         INST_FLAG_MOTION_INVALID: u32 = 1 << 7;
         PREV_MODEL_NONE: u32 = 0xFFFF;
     }
+}
+
+/// Unified re-export of domain-grouped GPU flags for concise wildcard imports.
+pub mod draw_flags {
+    pub use super::camera_flags::{
+        CAMERA_FLAG_CAMERA_CUT, CAMERA_FLAG_HARDWARE_TRACE, CAMERA_FLAG_LOCAL_SHADOW,
+        CAMERA_FLAG_RESET_DISPLAY, CAMERA_FLAG_RESET_HISTORY, CAMERA_FLAG_RESET_PROBES,
+        CAMERA_FLAG_RESET_SKY, CAMERA_FLAG_STATIC_RAYS, CAMERA_FLAG_SUN_SHADOW,
+    };
+    pub use super::instance_flags::{
+        INST_FLAG_CAST_SHADOW_FAR, INST_FLAG_CAST_SHADOW_NEAR, INST_FLAG_MOTION_INVALID,
+        INST_FLAG_VSM_STATIC_SKIN, MESH_FLAG_BACKFACE_CULLABLE, MESH_FLAG_INDEX_U16,
+        PREV_MODEL_NONE,
+    };
+    pub use super::irradiance_field::{
+        DISPATCH_ROW_GROUPS, FIELD_GATHER_STRIDE, FIELD_IRR_RES, FIELD_LEVELS, FIELD_MARK_STRIDE,
+        FIELD_RES, FIELD_SIDE, FIELD_UNUSED_FRAMES, PROBE_SPACING, PROBE_TRACE_SIDE,
+    };
+    pub use super::radiance_cache::{
+        RC_BASE_RES, RC_BUDGET, RC_CONTROL_WORDS, RC_COST_BUDGET, RC_LEVELS, RC_MAX_UPDATES,
+        RC_PAGES, RC_RES, RC_SIDE, RC_TILE, RC_UNUSED_FRAMES,
+    };
+    pub use super::world_cache::{
+        GI_TRACE_METRES, WC_BOUNCES, WC_CAPACITY, WC_DEFRAG, WC_HEADER_BYTES, WC_HISTORY,
+        WC_MAX_AGE, WC_PROBE_STEPS, WC_SLOT_BITS, WC_TILE,
+    };
+    pub use super::world_light::{
+        WORLD_LIGHT_ANCHORS, WORLD_LIGHT_CELL, WORLD_LIGHT_REVISIONS, WORLD_LIGHT_STRIDE,
+        WORLD_LIGHT_TAIL, WORLD_LIGHT_XZ, WORLD_LIGHT_Y,
+    };
 }
 
 pub mod culling {

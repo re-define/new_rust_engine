@@ -9,12 +9,17 @@ use crate::{
     UnpackedPageTriangles, append_page_triangles, paged_dag_cache_filename, primitives,
 };
 use engine_core::{AssetHandle, AssetId};
+pub use engine_telemetry::{
+    AssetPreviewMode, MaterialShapeMode, PreviewLightPreset, TextureChannelMode,
+};
 use glam::{Mat4, Vec3};
+use parking_lot::Mutex;
 use raster::{
     Framebuffer, MaterialTextures, build_camera, draw_line_3d, draw_studio_grid, linear_to_bgra,
     rasterize_mesh,
 };
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PreviewCamera {
@@ -33,44 +38,6 @@ impl Default for PreviewCamera {
             pan: [0.0, 0.0],
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PreviewMode {
-    #[default]
-    Shaded,
-    Wireframe,
-    Normals,
-    Albedo,
-    UvChecker,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PreviewLight {
-    #[default]
-    Studio,
-    Outdoor,
-    WarmKey,
-    Rim,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PreviewShape {
-    #[default]
-    Sphere,
-    Cube,
-    Plane,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TextureChannel {
-    #[default]
-    Rgba,
-    Rgb,
-    Alpha,
-    Red,
-    Green,
-    Blue,
 }
 
 /// Rendered BGRA8 preview image + structured metadata displayed in the Asset Preview sub-window.
@@ -93,12 +60,12 @@ pub fn render_mesh_preview(
     width: u32,
     height: u32,
     camera: PreviewCamera,
-    mode: PreviewMode,
-    light: PreviewLight,
+    mode: AssetPreviewMode,
+    light: PreviewLightPreset,
     show_grid: bool,
 ) -> Option<PreviewOutput> {
     let mesh = registry.get(AssetHandle::<MeshAsset>::new(mesh_id))?;
-    let unpacked;
+    let unpacked: Arc<UnpackedPageTriangles>;
     let (positions, normals, uvs, indices, unpacked_from_ndag) =
         if !mesh.positions.is_empty() && mesh.indices.len() >= 3 {
             (
@@ -146,7 +113,7 @@ pub fn render_mesh_preview(
         );
     }
 
-    let rec = registry.record(mesh_id);
+    let rec = registry.record::<MeshAsset>(mesh_id);
     let (disp_verts, disp_tris) = if !mesh.positions.is_empty() {
         (mesh.positions.len(), mesh.indices.len() / 3)
     } else if let Some(r) = &rec
@@ -194,18 +161,14 @@ pub fn render_material_preview(
     width: u32,
     height: u32,
     camera: PreviewCamera,
-    shape: PreviewShape,
-    mode: PreviewMode,
-    light: PreviewLight,
+    shape: MaterialShapeMode,
+    mode: AssetPreviewMode,
+    light: PreviewLightPreset,
     show_grid: bool,
 ) -> Option<PreviewOutput> {
     let mat = registry.get(AssetHandle::<MaterialAsset>::new(material_id))?;
-    let mesh = match shape {
-        PreviewShape::Sphere => primitives::uv_sphere(36, 20),
-        PreviewShape::Cube => primitives::unit_cube(),
-        PreviewShape::Plane => preview_plane(),
-    };
-    let (center, min_y, radius) = mesh_bounds(&mesh.positions, &mesh);
+    let mesh = cached_material_shape(shape);
+    let (center, min_y, radius) = mesh_bounds(&mesh.positions, mesh);
     let mut fb = Framebuffer::new(width, height, light);
     let cam = build_camera(center, radius, camera, fb.width as f32 / fb.height as f32);
     if show_grid {
@@ -225,19 +188,11 @@ pub fn render_material_preview(
         light,
     );
 
-    let tex_count = [
-        mat.albedo_tex,
-        mat.normal_tex,
-        mat.orm_tex,
-        mat.uv_lut_tex,
-        mat.detail_tex_a,
-        mat.detail_tex_b,
-        mat.detail_tex_c,
-        mat.displacement_tex,
-    ]
-    .into_iter()
-    .flatten()
-    .count();
+    let tex_count = mat
+        .texture_slots()
+        .into_iter()
+        .filter(|(t, _)| t.is_some())
+        .count();
     let stats_lines = vec![
         format!(
             "Shading: {:?} · BaseColor ({:.2}, {:.2}, {:.2}, {:.2})",
@@ -271,7 +226,7 @@ pub fn render_texture_preview(
     texture_id: AssetId,
     width: u32,
     height: u32,
-    channel: TextureChannel,
+    channel: TextureChannelMode,
 ) -> Option<PreviewOutput> {
     let tex = registry.get(AssetHandle::<TextureAsset>::new(texture_id))?;
     let w = width.clamp(64, 1024);
@@ -311,18 +266,18 @@ pub fn render_texture_preview(
                     68u8
                 };
                 let (or, og, ob) = match channel {
-                    TextureChannel::Rgba => {
+                    TextureChannelMode::Rgba => {
                         let af = a as f32 / 255.0;
                         let blend = |c: u8| {
                             (c as f32 * af + checker as f32 * (1.0 - af)).round() as u8
                         };
                         (blend(r), blend(g), blend(b))
                     }
-                    TextureChannel::Rgb => (r, g, b),
-                    TextureChannel::Alpha => (a, a, a),
-                    TextureChannel::Red => (r, r, r),
-                    TextureChannel::Green => (g, g, g),
-                    TextureChannel::Blue => (b, b, b),
+                    TextureChannelMode::Rgb => (r, g, b),
+                    TextureChannelMode::Alpha => (a, a, a),
+                    TextureChannelMode::Red => (r, r, r),
+                    TextureChannelMode::Green => (g, g, g),
+                    TextureChannelMode::Blue => (b, b, b),
                 };
                 let di = (((oy + dy) as usize) * (w as usize) + (ox + dx) as usize) * 4;
                 bgra[di] = ob;
@@ -361,7 +316,7 @@ pub fn render_skeleton_preview(
     width: u32,
     height: u32,
     camera: PreviewCamera,
-    light: PreviewLight,
+    light: PreviewLightPreset,
     show_grid: bool,
 ) -> Option<PreviewOutput> {
     let skel = registry.get(AssetHandle::<SkeletonAsset>::new(skeleton_id))?;
@@ -432,6 +387,9 @@ pub fn render_skeleton_preview(
                 } else {
                     Vec3::new(0.95, 0.96, 0.62)
                 };
+                // Slight depth bias so joint markers cleanly sit on top of their own bone endpoints
+                // while still failing depth tests against closer bones in front of them.
+                let joint_z = (ndc.z - 1e-4).max(0.0);
                 for dy in -2..=2 {
                     for dx in -2..=2 {
                         if dx * dx + dy * dy <= 5 {
@@ -439,8 +397,11 @@ pub fn render_skeleton_preview(
                             let y = sy + dy;
                             if x >= 0 && y >= 0 && x < fb.width as i32 && y < fb.height as i32 {
                                 let idx = (y as usize) * (fb.width as usize) + (x as usize);
-                                fb.bgra[idx * 4..idx * 4 + 4]
-                                    .copy_from_slice(&linear_to_bgra(col));
+                                if joint_z <= fb.depth[idx] {
+                                    fb.depth[idx] = joint_z;
+                                    fb.bgra[idx * 4..idx * 4 + 4]
+                                        .copy_from_slice(&linear_to_bgra(col));
+                                }
                             }
                         }
                     }
@@ -472,20 +433,45 @@ pub fn render_skeleton_preview(
     })
 }
 
+static NDAG_PREVIEW_CACHE: Mutex<Option<(AssetId, u64, Arc<UnpackedPageTriangles>)>> =
+    Mutex::new(None);
+
+fn cached_material_shape(shape: MaterialShapeMode) -> &'static MeshAsset {
+    static SPHERE: OnceLock<MeshAsset> = OnceLock::new();
+    static CUBE: OnceLock<MeshAsset> = OnceLock::new();
+    static PLANE: OnceLock<MeshAsset> = OnceLock::new();
+    match shape {
+        MaterialShapeMode::Sphere => SPHERE.get_or_init(|| primitives::uv_sphere(36, 20)),
+        MaterialShapeMode::Cube => CUBE.get_or_init(primitives::unit_cube),
+        MaterialShapeMode::Plane => PLANE.get_or_init(preview_plane),
+    }
+}
+
 fn unpack_compacted_mesh_from_ndag(
     registry: &AssetRegistry,
     mesh_id: AssetId,
     dag_cache_dir: Option<&Path>,
-) -> Option<UnpackedPageTriangles> {
+) -> Option<Arc<UnpackedPageTriangles>> {
     let dir = dag_cache_dir?;
-    let hash = registry.record(mesh_id)?.dag_hash?;
+    let hash = registry.record::<MeshAsset>(mesh_id)?.dag_hash?;
+    if let Some((cached_id, cached_hash, ref tris)) = *NDAG_PREVIEW_CACHE.lock()
+        && cached_id == mesh_id
+        && cached_hash == hash
+    {
+        return Some(Arc::clone(tris));
+    }
     let path = dir.join(paged_dag_cache_filename(hash));
     let meta = PagedDagMetadata::load_from_file(&path)?;
     let mut out = UnpackedPageTriangles::default();
     for (_, payload) in &meta.root_pages {
         append_page_triangles(payload, &mut out);
     }
-    (!out.positions.is_empty() && out.indices.len() >= 3).then_some(out)
+    if out.positions.is_empty() || out.indices.len() < 3 {
+        return None;
+    }
+    let arc = Arc::new(out);
+    *NDAG_PREVIEW_CACHE.lock() = Some((mesh_id, hash, Arc::clone(&arc)));
+    Some(arc)
 }
 
 fn mesh_bounds(positions: &[[f32; 3]], mesh: &MeshAsset) -> (Vec3, f32, f32) {
@@ -593,8 +579,8 @@ mod tests {
             160,
             120,
             PreviewCamera::default(),
-            PreviewMode::Shaded,
-            PreviewLight::Studio,
+            AssetPreviewMode::Shaded,
+            PreviewLightPreset::Studio,
             true,
         )
         .unwrap();
@@ -615,15 +601,15 @@ mod tests {
             160,
             120,
             PreviewCamera::default(),
-            PreviewShape::Sphere,
-            PreviewMode::Wireframe,
-            PreviewLight::Outdoor,
+            MaterialShapeMode::Sphere,
+            AssetPreviewMode::Wireframe,
+            PreviewLightPreset::Outdoor,
             true,
         )
         .unwrap();
         assert_eq!(matp.bgra8.len(), 160 * 120 * 4);
 
-        let tp = render_texture_preview(&reg, tex.id, 128, 128, TextureChannel::Rgba).unwrap();
+        let tp = render_texture_preview(&reg, tex.id, 128, 128, TextureChannelMode::Rgba).unwrap();
         assert_eq!(tp.bgra8.len(), 128 * 128 * 4);
 
         let sp = render_skeleton_preview(
@@ -632,13 +618,13 @@ mod tests {
             160,
             120,
             PreviewCamera::default(),
-            PreviewLight::Studio,
+            PreviewLightPreset::Studio,
             true,
         )
         .unwrap();
         assert_eq!(sp.bgra8.len(), 160 * 120 * 4);
         assert_eq!(
-            reg.record(tex.id).unwrap().source_path.as_deref(),
+            reg.record::<TextureAsset>(tex.id).unwrap().source_path.as_deref(),
             Some(Path::new("assets/checker.png"))
         );
     }

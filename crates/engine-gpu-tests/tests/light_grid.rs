@@ -1,13 +1,14 @@
-//! Compare the production kernels on the device. Equality of live IDs,
+//! Compare the production light-grid froxel kernels on the device. Equality of live IDs,
 //! including their order, protects both energy and the stratified light CDF.
-use super::*;
-use crate::pipelines::shaders;
+
+use anyhow::Result;
 use bytemuck::Zeroable;
 use engine_render_core::{GpuCamera, GpuLight, layout::*};
 use engine_rhi_vulkan::{
     AccessFlags, BarrierPlan, BindlessHeap, BufferUsage, GpuBuffer, MemoryBarrierDesc, MemoryClass,
     MemoryLocation, ShaderStage, StageFlags, VulkanDevice, pipelines::PipelinePool,
 };
+use render_lighting::{LIGHT_GRID_CULL_SPIRV, LightGridPush};
 
 fn fixtures(count: u32, dense: bool) -> Vec<GpuLight> {
     let mut seed = 1u32;
@@ -46,7 +47,7 @@ fn parent_culling_preserves_ordered_froxel_lists() -> Result<()> {
     let device = VulkanDevice::new(false)?;
     let heap = BindlessHeap::new(device.clone())?;
     let mut pool = PipelinePool::new(device.clone(), heap.pipeline_layout);
-    let pipeline = pool.compute(shaders::LIGHT_GRID_CULL_COMP)?;
+    let pipeline = pool.compute(LIGHT_GRID_CULL_SPIRV)?;
     let make = |name, bytes, location| {
         GpuBuffer::new(
             device.clone(),

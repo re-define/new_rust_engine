@@ -14,20 +14,11 @@ pub(crate) mod shaders {
     include!(concat!(env!("OUT_DIR"), "/compiled_shaders.rs"));
 }
 
-pub(crate) struct RayShadowPipeline {
-    pub ray_shadow: PipelineHandle,
-}
-
-impl RayShadowPipeline {
-    pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
-        env.gpu_scene.shared.features.get_or_init(|| {
-            let reg = &env.gpu_scene.shared.pipeline_registry;
-            let h = reg.compile_compute_batch(
-                env.workers,
-                &[("ray_shadow", shaders::RAY_SHADOW_COMP)],
-            )?;
-            Ok(Self { ray_shadow: h[0] })
-        })
+engine_render_core::define_compute_pipelines! {
+    pub(crate) struct RayShadowPipeline {
+        compute {
+            ray_shadow => shaders::RAY_SHADOW_COMP,
+        }
     }
 }
 

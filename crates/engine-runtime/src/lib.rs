@@ -44,7 +44,8 @@ pub use render_thread::{RenderThread, RenderThreadMetrics};
 pub use runtime::{
     AgentController, AgentView, AnimationEvents, EngineConfig, EngineRuntime, FrameOutcome,
     MoverUafCheckpoint, NpcAgent, NpcMoverSystem, PhysicsFeedback, PosePublicationStats,
-    PreparedSurface, QueryStamp, SceneQueries, WorldSystemGraph, load_scene, wprod, wsys,
+    PreparedSurface, QueryStamp, SceneQueries, SceneSwitchError, WorldSystemGraph, load_scene,
+    load_scene_with_surface, wprod, wsys,
 };
 pub use telemetry::{
     ChunkEntityEntry, ChunkInspectorSnapshot, ChunkSummaryItem, GpuBatch, GpuFrame, GpuPass,

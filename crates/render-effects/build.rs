@@ -1,4 +1,4 @@
-use engine_shader_build::{ShaderTarget, compile_crate_shaders};
+use engine_shader_build::{ShaderTarget, compile_crate_shaders_with_vfx_struct_checks};
 
 fn main() {
     let targets = [
@@ -66,5 +66,5 @@ fn main() {
             &[],
         ),
     ];
-    compile_crate_shaders(&targets);
+    compile_crate_shaders_with_vfx_struct_checks(&targets);
 }

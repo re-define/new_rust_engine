@@ -6,7 +6,7 @@ use crate::{
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use std::sync::Arc;
 
-use super::{PreviewCamera, PreviewLight, PreviewMode};
+use super::{AssetPreviewMode, PreviewCamera, PreviewLightPreset};
 
 pub(super) struct MaterialTextures {
     pub(super) albedo: Option<Arc<TextureAsset>>,
@@ -33,16 +33,16 @@ pub(super) struct Framebuffer {
 }
 
 impl Framebuffer {
-    pub(super) fn new(width: u32, height: u32, light: PreviewLight) -> Self {
+    pub(super) fn new(width: u32, height: u32, light: PreviewLightPreset) -> Self {
         let w = width.clamp(64, 1024);
         let h = height.clamp(64, 1024);
         let count = (w as usize) * (h as usize);
         let mut bgra = vec![0u8; count * 4];
         let (top, bot) = match light {
-            PreviewLight::Studio => (Vec3::new(0.11, 0.14, 0.19), Vec3::new(0.05, 0.06, 0.09)),
-            PreviewLight::Outdoor => (Vec3::new(0.24, 0.36, 0.54), Vec3::new(0.12, 0.14, 0.17)),
-            PreviewLight::WarmKey => (Vec3::new(0.16, 0.13, 0.12), Vec3::new(0.06, 0.05, 0.06)),
-            PreviewLight::Rim => (Vec3::new(0.05, 0.07, 0.11), Vec3::new(0.02, 0.03, 0.05)),
+            PreviewLightPreset::Studio => (Vec3::new(0.11, 0.14, 0.19), Vec3::new(0.05, 0.06, 0.09)),
+            PreviewLightPreset::Outdoor => (Vec3::new(0.24, 0.36, 0.54), Vec3::new(0.12, 0.14, 0.17)),
+            PreviewLightPreset::WarmKey => (Vec3::new(0.16, 0.13, 0.12), Vec3::new(0.06, 0.05, 0.06)),
+            PreviewLightPreset::Rim => (Vec3::new(0.05, 0.07, 0.11), Vec3::new(0.02, 0.03, 0.05)),
         };
         for y in 0..h {
             let t = y as f32 / (h.max(2) - 1) as f32;
@@ -219,9 +219,9 @@ struct LightRig {
     sky_bot: Vec3,
 }
 
-fn light_rig(preset: PreviewLight) -> LightRig {
+fn light_rig(preset: PreviewLightPreset) -> LightRig {
     match preset {
-        PreviewLight::Studio => LightRig {
+        PreviewLightPreset::Studio => LightRig {
             key_dir: Vec3::new(0.55, 0.72, 0.42).normalize(),
             key_col: Vec3::new(2.6, 2.48, 2.32),
             fill_dir: Vec3::new(-0.72, 0.35, 0.58).normalize(),
@@ -231,7 +231,7 @@ fn light_rig(preset: PreviewLight) -> LightRig {
             sky_top: Vec3::new(0.32, 0.40, 0.52),
             sky_bot: Vec3::new(0.11, 0.12, 0.14),
         },
-        PreviewLight::Outdoor => LightRig {
+        PreviewLightPreset::Outdoor => LightRig {
             key_dir: Vec3::new(0.62, 0.68, 0.38).normalize(),
             key_col: Vec3::new(3.2, 2.95, 2.55),
             fill_dir: Vec3::new(-0.5, 0.65, -0.45).normalize(),
@@ -241,7 +241,7 @@ fn light_rig(preset: PreviewLight) -> LightRig {
             sky_top: Vec3::new(0.45, 0.66, 0.95),
             sky_bot: Vec3::new(0.22, 0.20, 0.16),
         },
-        PreviewLight::WarmKey => LightRig {
+        PreviewLightPreset::WarmKey => LightRig {
             key_dir: Vec3::new(0.70, 0.42, 0.56).normalize(),
             key_col: Vec3::new(3.1, 2.25, 1.55),
             fill_dir: Vec3::new(-0.65, 0.45, 0.55).normalize(),
@@ -251,7 +251,7 @@ fn light_rig(preset: PreviewLight) -> LightRig {
             sky_top: Vec3::new(0.28, 0.25, 0.30),
             sky_bot: Vec3::new(0.12, 0.09, 0.08),
         },
-        PreviewLight::Rim => LightRig {
+        PreviewLightPreset::Rim => LightRig {
             key_dir: Vec3::new(0.30, 0.48, 0.82).normalize(),
             key_col: Vec3::new(1.15, 1.20, 1.32),
             fill_dir: Vec3::new(-0.80, 0.25, 0.25).normalize(),
@@ -261,6 +261,72 @@ fn light_rig(preset: PreviewLight) -> LightRig {
             sky_top: Vec3::new(0.16, 0.22, 0.32),
             sky_bot: Vec3::new(0.06, 0.07, 0.09),
         },
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClipVert {
+    clip: Vec4,
+    pos: Vec3,
+    normal: Vec3,
+    uv: Vec2,
+}
+
+impl ClipVert {
+    #[inline]
+    fn lerp(self, other: Self, t: f32) -> Self {
+        Self {
+            clip: self.clip.lerp(other.clip, t),
+            pos: self.pos.lerp(other.pos, t),
+            normal: self.normal.lerp(other.normal, t),
+            uv: self.uv.lerp(other.uv, t),
+        }
+    }
+}
+
+/// Sutherland-Hodgman homogeneous near-plane clip (`clip.w >= eps` and `clip.z >= 0`),
+/// emitting 0, 1, or 2 triangles so close zooms never drop whole triangles abruptly.
+fn clip_triangle_near(v: [ClipVert; 3], out: &mut [[ClipVert; 3]; 2]) -> usize {
+    const NEAR_EPS: f32 = 1e-4;
+    let d = [
+        v[0].clip.z.min(v[0].clip.w - NEAR_EPS),
+        v[1].clip.z.min(v[1].clip.w - NEAR_EPS),
+        v[2].clip.z.min(v[2].clip.w - NEAR_EPS),
+    ];
+    if d[0] >= 0.0 && d[1] >= 0.0 && d[2] >= 0.0 {
+        out[0] = v;
+        return 1;
+    }
+    if d[0] < 0.0 && d[1] < 0.0 && d[2] < 0.0 {
+        return 0;
+    }
+    let mut poly = [v[0]; 4];
+    let mut count = 0usize;
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let (a, b) = (v[i], v[j]);
+        let (da, db) = (d[i], d[j]);
+        let a_in = da >= 0.0;
+        let b_in = db >= 0.0;
+        if a_in {
+            poly[count] = a;
+            count += 1;
+        }
+        if a_in != b_in {
+            let t = (da / (da - db)).clamp(0.0, 1.0);
+            poly[count] = a.lerp(b, t);
+            count += 1;
+        }
+    }
+    if count < 3 {
+        return 0;
+    }
+    out[0] = [poly[0], poly[1], poly[2]];
+    if count == 4 {
+        out[1] = [poly[0], poly[2], poly[3]];
+        2
+    } else {
+        1
     }
 }
 
@@ -274,12 +340,14 @@ pub(super) fn rasterize_mesh(
     indices: &[u32],
     material: &MaterialAsset,
     textures: &MaterialTextures,
-    mode: PreviewMode,
-    light: PreviewLight,
+    mode: AssetPreviewMode,
+    light: PreviewLightPreset,
 ) {
     let rig = light_rig(light);
     let double_sided = material.flags.contains(MaterialFlags::DOUBLE_SIDED)
         || material.shading == ShadingModel::FOLIAGE;
+    let needs_normal = !matches!(mode, AssetPreviewMode::Albedo | AssetPreviewMode::UvChecker);
+    let needs_albedo = mode != AssetPreviewMode::UvChecker || material.alpha_cutoff > 0.0;
     let w = fb.width as f32;
     let h = fb.height as f32;
     let wi = fb.width as i32;
@@ -292,136 +360,177 @@ pub(super) fn rasterize_mesh(
         clips.push(cam.view_proj * Vec4::new(p[0], p[1], p[2], 1.0));
     }
 
+    let mut clipped = [[ClipVert {
+        clip: Vec4::ZERO,
+        pos: Vec3::ZERO,
+        normal: Vec3::Y,
+        uv: Vec2::ZERO,
+    }; 3]; 2];
+
     for tri in indices.chunks_exact(3) {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         if i0 >= vcount || i1 >= vcount || i2 >= vcount {
             continue;
         }
-        let (c0, c1, c2) = (clips[i0], clips[i1], clips[i2]);
-        if c0.w <= 1e-4 || c1.w <= 1e-4 || c2.w <= 1e-4 {
-            continue;
-        }
-        let (iw0, iw1, iw2) = (1.0 / c0.w, 1.0 / c1.w, 1.0 / c2.w);
-        let ndc0 = c0.truncate() * iw0;
-        let ndc1 = c1.truncate() * iw1;
-        let ndc2 = c2.truncate() * iw2;
+        let raw_tri = [
+            ClipVert {
+                clip: clips[i0],
+                pos: Vec3::from_array(positions[i0]),
+                normal: Vec3::from_array(normals.get(i0).copied().unwrap_or([0.0, 1.0, 0.0])),
+                uv: Vec2::from_array(uvs.get(i0).copied().unwrap_or([0.0, 0.0])),
+            },
+            ClipVert {
+                clip: clips[i1],
+                pos: Vec3::from_array(positions[i1]),
+                normal: Vec3::from_array(normals.get(i1).copied().unwrap_or([0.0, 1.0, 0.0])),
+                uv: Vec2::from_array(uvs.get(i1).copied().unwrap_or([0.0, 0.0])),
+            },
+            ClipVert {
+                clip: clips[i2],
+                pos: Vec3::from_array(positions[i2]),
+                normal: Vec3::from_array(normals.get(i2).copied().unwrap_or([0.0, 1.0, 0.0])),
+                uv: Vec2::from_array(uvs.get(i2).copied().unwrap_or([0.0, 0.0])),
+            },
+        ];
+        let clipped_count = clip_triangle_near(raw_tri, &mut clipped);
+        for sub in &clipped[..clipped_count] {
+            let (c0, c1, c2) = (sub[0].clip, sub[1].clip, sub[2].clip);
+            if c0.w <= 1e-4 || c1.w <= 1e-4 || c2.w <= 1e-4 {
+                continue;
+            }
+            let (iw0, iw1, iw2) = (1.0 / c0.w, 1.0 / c1.w, 1.0 / c2.w);
+            let ndc0 = c0.truncate() * iw0;
+            let ndc1 = c1.truncate() * iw1;
+            let ndc2 = c2.truncate() * iw2;
 
-        let s0 = Vec2::new((ndc0.x * 0.5 + 0.5) * w, (0.5 - ndc0.y * 0.5) * h);
-        let s1 = Vec2::new((ndc1.x * 0.5 + 0.5) * w, (0.5 - ndc1.y * 0.5) * h);
-        let s2 = Vec2::new((ndc2.x * 0.5 + 0.5) * w, (0.5 - ndc2.y * 0.5) * h);
+            let s0 = Vec2::new((ndc0.x * 0.5 + 0.5) * w, (0.5 - ndc0.y * 0.5) * h);
+            let s1 = Vec2::new((ndc1.x * 0.5 + 0.5) * w, (0.5 - ndc1.y * 0.5) * h);
+            let s2 = Vec2::new((ndc2.x * 0.5 + 0.5) * w, (0.5 - ndc2.y * 0.5) * h);
 
-        let area = edge_fn(s0, s1, s2);
-        if area.abs() < 1e-4 {
-            continue;
-        }
-        // In Y-down screen space, right-handed CCW front faces have positive signed area.
-        let backfacing = area < 0.0;
-        if backfacing && !double_sided {
-            continue;
-        }
-        let inv_area = 1.0 / area;
+            let area = edge_fn(s0, s1, s2);
+            if area.abs() < 1e-4 {
+                continue;
+            }
+            // In Y-down screen space, right-handed CCW front faces have positive signed area.
+            let backfacing = area < 0.0;
+            if backfacing && !double_sided {
+                continue;
+            }
+            let inv_area = 1.0 / area;
 
-        let min_x = s0.x.min(s1.x).min(s2.x).floor().max(0.0) as i32;
-        let max_x = s0.x.max(s1.x).max(s2.x).ceil().min((wi - 1) as f32) as i32;
-        let min_y = s0.y.min(s1.y).min(s2.y).floor().max(0.0) as i32;
-        let max_y = s0.y.max(s1.y).max(s2.y).ceil().min((hi - 1) as f32) as i32;
-        if min_x > max_x || min_y > max_y {
-            continue;
-        }
+            let min_x = s0.x.min(s1.x).min(s2.x).floor().max(0.0) as i32;
+            let max_x = s0.x.max(s1.x).max(s2.x).ceil().min((wi - 1) as f32) as i32;
+            let min_y = s0.y.min(s1.y).min(s2.y).floor().max(0.0) as i32;
+            let max_y = s0.y.max(s1.y).max(s2.y).ceil().min((hi - 1) as f32) as i32;
+            if min_x > max_x || min_y > max_y {
+                continue;
+            }
 
-        let p0 = Vec3::from_array(positions[i0]);
-        let p1 = Vec3::from_array(positions[i1]);
-        let p2 = Vec3::from_array(positions[i2]);
-        let n0 = Vec3::from_array(normals.get(i0).copied().unwrap_or([0.0, 1.0, 0.0]));
-        let n1 = Vec3::from_array(normals.get(i1).copied().unwrap_or([0.0, 1.0, 0.0]));
-        let n2 = Vec3::from_array(normals.get(i2).copied().unwrap_or([0.0, 1.0, 0.0]));
-        let uv0 = Vec2::from_array(uvs.get(i0).copied().unwrap_or([0.0, 0.0]));
-        let uv1 = Vec2::from_array(uvs.get(i1).copied().unwrap_or([0.0, 0.0]));
-        let uv2 = Vec2::from_array(uvs.get(i2).copied().unwrap_or([0.0, 0.0]));
+            let (p0, p1, p2) = (sub[0].pos, sub[1].pos, sub[2].pos);
+            let (n0, n1, n2) = (sub[0].normal, sub[1].normal, sub[2].normal);
+            let (uv0, uv1, uv2) = (sub[0].uv, sub[1].uv, sub[2].uv);
 
-        // Per-triangle tangent frame for normal-map shading.
-        let tangent = compute_tangent(p1 - p0, p2 - p0, uv1 - uv0, uv2 - uv0);
-        let wire_edge_scale = if mode == PreviewMode::Wireframe {
-            let e0 = (s2 - s1).length().max(1.0);
-            let e1 = (s0 - s2).length().max(1.0);
-            let e2 = (s1 - s0).length().max(1.0);
-            Vec3::new(area.abs() / e0, area.abs() / e1, area.abs() / e2)
-        } else {
-            Vec3::ZERO
-        };
+            // Per-triangle tangent frame only when normal-map shading is active.
+            let tangent = if needs_normal && textures.normal.is_some() {
+                compute_tangent(p1 - p0, p2 - p0, uv1 - uv0, uv2 - uv0)
+            } else {
+                Vec3::X
+            };
+            let wire_edge_scale = if mode == AssetPreviewMode::Wireframe {
+                let e0 = (s2 - s1).length().max(1.0);
+                let e1 = (s0 - s2).length().max(1.0);
+                let e2 = (s1 - s0).length().max(1.0);
+                Vec3::new(area.abs() / e0, area.abs() / e1, area.abs() / e2)
+            } else {
+                Vec3::ZERO
+            };
 
-        for py in min_y..=max_y {
-            let fy = py as f32 + 0.5;
-            let row = (py as usize) * (fb.width as usize);
-            for px in min_x..=max_x {
-                let p = Vec2::new(px as f32 + 0.5, fy);
-                let w0 = edge_fn(s1, s2, p) * inv_area;
-                let w1 = edge_fn(s2, s0, p) * inv_area;
-                let w2 = 1.0 - w0 - w1;
-                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                    continue;
-                }
-                let z = ndc0.z * w0 + ndc1.z * w1 + ndc2.z * w2;
-                if !(0.0..=1.0).contains(&z) {
-                    continue;
-                }
-                let idx = row + px as usize;
-                if z >= fb.depth[idx] {
-                    continue;
-                }
-
-                // Perspective-correct attribute interpolation.
-                let inv_w = w0 * iw0 + w1 * iw1 + w2 * iw2;
-                let b0 = (w0 * iw0) / inv_w;
-                let b1 = (w1 * iw1) / inv_w;
-                let b2 = 1.0 - b0 - b1;
-                let uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
-
-                let (base_col, alpha) = sample_albedo(material, textures, uv);
-                if material.alpha_cutoff > 0.0 && alpha < material.alpha_cutoff {
-                    continue;
-                }
-                fb.depth[idx] = z;
-
-                let mut n = (n0 * b0 + n1 * b1 + n2 * b2).normalize_or(Vec3::Y);
-                if backfacing {
-                    n = -n;
-                }
-                if let Some(ntex) = &textures.normal {
-                    let ns = sample_tex_bilinear(ntex, uv);
-                    let tn = Vec3::new(ns.x * 2.0 - 1.0, ns.y * 2.0 - 1.0, (ns.z * 2.0 - 1.0).max(0.05))
-                        .normalize_or(Vec3::Z);
-                    let t = (tangent - n * tangent.dot(n)).normalize_or(Vec3::X);
-                    let b = n.cross(t).normalize_or(Vec3::Z);
-                    n = (t * tn.x + b * tn.y + n * tn.z).normalize_or(n);
-                }
-
-                let world_p = p0 * b0 + p1 * b1 + p2 * b2;
-                let view_dir = (cam.eye - world_p).normalize_or(Vec3::Z);
-
-                let mut color = match mode {
-                    PreviewMode::Normals => n * 0.5 + Vec3::splat(0.5),
-                    PreviewMode::Albedo => base_col,
-                    PreviewMode::UvChecker => eval_uv_checker(uv),
-                    PreviewMode::Shaded | PreviewMode::Wireframe => {
-                        shade_pbr(material, textures, uv, base_col, n, view_dir, &rig)
+            for py in min_y..=max_y {
+                let fy = py as f32 + 0.5;
+                let row = (py as usize) * (fb.width as usize);
+                for px in min_x..=max_x {
+                    let p = Vec2::new(px as f32 + 0.5, fy);
+                    let w0 = edge_fn(s1, s2, p) * inv_area;
+                    let w1 = edge_fn(s2, s0, p) * inv_area;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                        continue;
                     }
-                };
+                    let z = ndc0.z * w0 + ndc1.z * w1 + ndc2.z * w2;
+                    if !(0.0..=1.0).contains(&z) {
+                        continue;
+                    }
+                    let idx = row + px as usize;
+                    if z >= fb.depth[idx] {
+                        continue;
+                    }
 
-                if mode == PreviewMode::Wireframe {
-                    let d_edge = (w0 * wire_edge_scale.x)
-                        .min(w1 * wire_edge_scale.y)
-                        .min(w2 * wire_edge_scale.z);
-                    let wire = (1.0 - (d_edge / 1.15).clamp(0.0, 1.0)).powi(2);
-                    color = color.lerp(Vec3::new(0.45, 0.85, 1.0), wire * 0.78);
+                    // Perspective-correct attribute interpolation.
+                    let inv_w = w0 * iw0 + w1 * iw1 + w2 * iw2;
+                    let b0 = (w0 * iw0) / inv_w;
+                    let b1 = (w1 * iw1) / inv_w;
+                    let b2 = 1.0 - b0 - b1;
+                    let uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
+
+                    let base_col = if needs_albedo {
+                        let (col, alpha) = sample_albedo(material, textures, uv);
+                        if material.alpha_cutoff > 0.0 && alpha < material.alpha_cutoff {
+                            continue;
+                        }
+                        col
+                    } else {
+                        Vec3::ZERO
+                    };
+                    fb.depth[idx] = z;
+
+                    let mut color = match mode {
+                        AssetPreviewMode::Albedo => base_col,
+                        AssetPreviewMode::UvChecker => eval_uv_checker(uv),
+                        AssetPreviewMode::Normals
+                        | AssetPreviewMode::Shaded
+                        | AssetPreviewMode::Wireframe => {
+                            let mut n = (n0 * b0 + n1 * b1 + n2 * b2).normalize_or(Vec3::Y);
+                            if backfacing {
+                                n = -n;
+                            }
+                            if let Some(ntex) = &textures.normal {
+                                let ns = sample_tex_bilinear(ntex, uv);
+                                let tn = Vec3::new(
+                                    ns.x * 2.0 - 1.0,
+                                    ns.y * 2.0 - 1.0,
+                                    (ns.z * 2.0 - 1.0).max(0.05),
+                                )
+                                .normalize_or(Vec3::Z);
+                                let t = (tangent - n * tangent.dot(n)).normalize_or(Vec3::X);
+                                let b = n.cross(t).normalize_or(Vec3::Z);
+                                n = (t * tn.x + b * tn.y + n * tn.z).normalize_or(n);
+                            }
+                            if mode == AssetPreviewMode::Normals {
+                                n * 0.5 + Vec3::splat(0.5)
+                            } else {
+                                let world_p = p0 * b0 + p1 * b1 + p2 * b2;
+                                let view_dir = (cam.eye - world_p).normalize_or(Vec3::Z);
+                                shade_pbr(material, textures, uv, base_col, n, view_dir, &rig)
+                            }
+                        }
+                    };
+
+                    if mode == AssetPreviewMode::Wireframe {
+                        let d_edge = (w0 * wire_edge_scale.x)
+                            .min(w1 * wire_edge_scale.y)
+                            .min(w2 * wire_edge_scale.z);
+                        let wire = (1.0 - (d_edge / 1.15).clamp(0.0, 1.0)).powi(2);
+                        color = color.lerp(Vec3::new(0.45, 0.85, 1.0), wire * 0.78);
+                    }
+
+                    let out =
+                        if matches!(mode, AssetPreviewMode::Shaded | AssetPreviewMode::Wireframe) {
+                            aces_tonemap(color)
+                        } else {
+                            color.clamp(Vec3::ZERO, Vec3::ONE)
+                        };
+                    fb.bgra[idx * 4..idx * 4 + 4].copy_from_slice(&linear_to_bgra(out));
                 }
-
-                let out = if matches!(mode, PreviewMode::Shaded | PreviewMode::Wireframe) {
-                    aces_tonemap(color)
-                } else {
-                    color.clamp(Vec3::ZERO, Vec3::ONE)
-                };
-                fb.bgra[idx * 4..idx * 4 + 4].copy_from_slice(&linear_to_bgra(out));
             }
         }
     }
@@ -439,15 +548,18 @@ fn sample_albedo(
     );
     let mut alpha = material.base_color[3];
     if material.flags.contains(MaterialFlags::VERTEX_PALETTE) {
-        let ao = uv.x.clamp(0.25, 1.0);
+        let ao = uv.x.clamp(0.22, 1.0);
         let cls = uv.y.clamp(0.0, 1.0);
         let sec = Vec3::from_array(material.vertex_palette_secondary);
-        let tip = Vec3::from_array(material.vertex_palette_tip);
-        let c = if cls < 0.25 {
+        let tip_blend = material.vertex_palette_tip_blend.clamp(0.0, 1.0);
+        let tip = (base * 1.20).lerp(Vec3::from_array(material.vertex_palette_tip), tip_blend);
+        let c = if material.shading == ShadingModel::TOON {
+            let t = engine_core::smoothstep_range(0.45, 0.98, cls) * tip_blend;
+            base.lerp(sec, 0.25).lerp(tip, t)
+        } else if cls < 0.25 {
             sec
         } else {
-            let t = ((cls - 0.25) / 0.75).clamp(0.0, 1.0) * material.vertex_palette_tip_blend;
-            base.lerp(tip, t)
+            base.lerp(tip, engine_core::smoothstep_range(0.74, 0.98, cls))
         };
         base = c * ao;
     } else if let Some(tex) = &textures.albedo {

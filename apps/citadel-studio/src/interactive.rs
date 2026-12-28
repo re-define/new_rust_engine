@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::Result;
 use engine_runtime::{
-    EngineRuntime, FrameInput, InputEvent, PreparedSurface, SwapchainConfig,
+    EngineRuntime, FrameInput, InputEvent, PreparedSurface, SceneSwitchError, SwapchainConfig,
     camera::CameraController,
     scene::SceneClock,
     telemetry::{create_ui_bridge, input_keys},
@@ -15,25 +15,28 @@ use std::{
     time::Instant,
 };
 
-fn init_scene_runtime(
+fn init_scene_runtime_recoverable(
     scene: &StudioScene,
     assets_root: &Path,
     run: &packages::StudioRun,
     surface: PreparedSurface,
     size: [u32; 2],
     npcs: usize,
-) -> Result<(EngineRuntime, SceneClock, CameraController)> {
+) -> std::result::Result<(EngineRuntime, SceneClock, CameraController), SceneSwitchError> {
     let mut cfg = packages::config(assets_root, run);
     cfg.width = size[0].max(16);
     cfg.height = size[1].max(16);
     let (mut engine, clock) =
-        engine_runtime::load_scene(scene, cfg, assets_root, npcs, |cfg| {
-            EngineRuntime::new_with_prepared_surface(cfg, surface)
-        })?;
+        engine_runtime::load_scene_with_surface(scene, cfg, surface, assets_root, npcs)?;
     run.set_clock(&mut engine);
     engine.studio.viewport_extent = size;
     let (init_eye, init_target) = scene.sample_camera(0.0);
-    crate::camera::prime_view(&mut engine.world, scene.camera(), (init_eye, init_target), size)?;
+    if let Err(error) =
+        crate::camera::prime_view(&mut engine.world, scene.camera(), (init_eye, init_target), size)
+    {
+        let surface = engine.into_prepared_surface().ok().map(Box::new);
+        return Err(SceneSwitchError { error, surface });
+    }
     println!(
         "[Studio] Interactive Vulkan 1.3 Swapchain active | GPU: {} | Scene: {} | Entities: {} | NPCs: {} (F: Camera | P: Pause | N: Step | 1-8/V: Debug View [{}])",
         engine.render_thread.device_name,
@@ -44,6 +47,18 @@ fn init_scene_runtime(
     );
     let controller = CameraController::new((init_eye, init_target), scene.camera().fly_speed);
     Ok((engine, clock, controller))
+}
+
+fn init_scene_runtime(
+    scene: &StudioScene,
+    assets_root: &Path,
+    run: &packages::StudioRun,
+    surface: PreparedSurface,
+    size: [u32; 2],
+    npcs: usize,
+) -> Result<(EngineRuntime, SceneClock, CameraController)> {
+    init_scene_runtime_recoverable(scene, assets_root, run, surface, size, npcs)
+        .map_err(|err| err.error)
 }
 
 pub(super) fn run_interactive_studio(
@@ -147,7 +162,9 @@ pub(super) fn run_interactive_studio(
                     engine_bridge.preview_tx.publish();
                 }
 
-                // Hot-switch to another scene project folder reusing the exact same Vulkan swapchain!
+                // Transactional hot-switch to another scene project folder reusing the live Vulkan swapchain.
+                // If loading the target scene fails (e.g. missing asset or invalid manifest), recover the
+                // live swapchain, roll back to the previous scene, and surface the error in Studio UI.
                 if let Some(next_scene) = pending_switch {
                     let live_size = if engine.studio.viewport_extent[0] > 0
                         && engine.studio.viewport_extent[1] > 0
@@ -160,7 +177,7 @@ pub(super) fn run_interactive_studio(
                     let next_npcs = next_scene.default_npcs();
                     match engine.into_prepared_surface() {
                         Ok(surface) => {
-                            match init_scene_runtime(
+                            match init_scene_runtime_recoverable(
                                 &next_scene,
                                 &assets_root,
                                 &run,
@@ -182,8 +199,50 @@ pub(super) fn run_interactive_studio(
                                     *engine_bridge.preview_tx.write_slot_mut() = None;
                                     engine_bridge.preview_tx.publish();
                                 }
-                                Err(e) => {
-                                    eprintln!("Hot scene switch failed: {e:#}");
+                                Err(SceneSwitchError {
+                                    error: switch_err,
+                                    surface: Some(recovered_surface),
+                                }) => {
+                                    eprintln!(
+                                        "[Studio] Scene switch to '{next_label}' failed; rolling back to '{}': {switch_err:#}",
+                                        session.active_scene.label()
+                                    );
+                                    let prev_npcs = session.active_scene.default_npcs();
+                                    match init_scene_runtime(
+                                        &session.active_scene,
+                                        &assets_root,
+                                        &run,
+                                        *recovered_surface,
+                                        live_size,
+                                        prev_npcs,
+                                    ) {
+                                        Ok((prev_engine, prev_clock, prev_ctrl)) => {
+                                            engine = prev_engine;
+                                            clock = prev_clock;
+                                            controller = prev_ctrl;
+                                            previous = None;
+                                            session.preview.set_context(
+                                                std::sync::Arc::clone(&engine.assets),
+                                                Some(assets_root.join("baked_dag")),
+                                            );
+                                            session.set_error(
+                                                format!("Scene '{next_label}' failed to load: {switch_err:#}"),
+                                                &mut engine,
+                                            );
+                                            *engine_bridge.preview_tx.write_slot_mut() = None;
+                                            engine_bridge.preview_tx.publish();
+                                        }
+                                        Err(rollback_err) => {
+                                            eprintln!("Scene rollback also failed: {rollback_err:#}");
+                                            return;
+                                        }
+                                    }
+                                }
+                                Err(SceneSwitchError {
+                                    error: switch_err,
+                                    surface: None,
+                                }) => {
+                                    eprintln!("Hot scene switch failed (surface unrecoverable): {switch_err:#}");
                                     return;
                                 }
                             }

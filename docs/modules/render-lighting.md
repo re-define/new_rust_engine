@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 3 — 去中心化渲染特性层（Sky Atmosphere, HZB GTAO, MegaLights, 24-Cascade Spatial-Hash WorldCache & Gi12 Screen Probes）
 - **Crate 路径**：`crates/render-lighting`
-- **工作区依赖**：生产依赖仅 `engine-render-core`、`engine-rhi`（构建依赖 `engine-shader-build`）；**生产代码零 `engine-rhi-vulkan` / `ash` 依赖**。
+- **工作区依赖**：仅 `engine-render-core`、`engine-rhi`（构建依赖 `engine-shader-build`）；**生产与测试均实现 100% 零 `engine-rhi-vulkan` / `ash` 依赖**（原 `light_grid` GPU 真机校验测试已迁入 `crates/engine-gpu-tests/tests/light_grid.rs`）。
 
 ---
 

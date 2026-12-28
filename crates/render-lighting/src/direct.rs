@@ -154,10 +154,7 @@ impl LightProposals {
     }
 }
 
-fn slots(low: u32, high: u32) -> u32 {
-    debug_assert!(low <= 0xffff && high <= 0xffff);
-    low | (high << 16)
-}
+use engine_render_core::pack_u16_pair as slots;
 
 impl RenderSystem for DirectLighting {
     fn is_enabled(&self, env: &RenderContext) -> bool {

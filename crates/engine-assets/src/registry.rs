@@ -165,7 +165,7 @@ pub struct AssetRegistry {
     revision: AtomicU64,
     journal_capacity: usize,
     storages: RwLock<HashMap<TypeId, Box<dyn ErasedStorage>>>,
-    records: RwLock<HashMap<AssetId, AssetRecord>>,
+    records: RwLock<HashMap<(TypeId, AssetId), AssetRecord>>,
 }
 
 impl Default for AssetRegistry {
@@ -254,7 +254,7 @@ impl AssetRegistry {
         // Record fresh provenance BEFORE publishing into storage & change journal so concurrent
         // readers never observe a newly published asset with missing or stale metadata.
         self.records.write().insert(
-            id,
+            (TypeId::of::<T>(), id),
             AssetRecord {
                 id,
                 key: key.to_owned(),
@@ -283,9 +283,9 @@ impl AssetRegistry {
         self.insert_named_inner(key, Some(source_path.into()), asset)
     }
 
-    /// Look up recorded provenance metadata for `id`.
-    pub fn record(&self, id: AssetId) -> Option<AssetRecord> {
-        self.records.read().get(&id).cloned()
+    /// Look up recorded provenance metadata for `(T, id)`.
+    pub fn record<T: Asset>(&self, id: AssetId) -> Option<AssetRecord> {
+        self.records.read().get(&(TypeId::of::<T>(), id)).cloned()
     }
 
     pub fn insert_with_id<T: Asset>(&self, id: AssetId, asset: T) -> AssetHandle<T> {
@@ -370,7 +370,11 @@ impl AssetRegistry {
         if !swapped {
             return 0;
         }
-        if let Some(rec) = self.records.write().get_mut(&id) {
+        if let Some(rec) = self
+            .records
+            .write()
+            .get_mut(&(TypeId::of::<crate::MeshAsset>(), id))
+        {
             rec.dag_hash = Some(hash);
             rec.cached_vertices = verts;
             rec.cached_triangles = tris;
@@ -428,5 +432,19 @@ mod tests {
             TypedAssetDelta::Changed(vec![b1.id, b2.id])
         );
         assert!(r.poll_changes_of::<B>(&mut c_b).is_unchanged());
+    }
+
+    #[test]
+    fn asset_records_are_scoped_by_type_id_without_cross_type_collision() {
+        let r = AssetRegistry::new();
+        let a = r.insert_named_from_path("shared/asset", "a.mesh", A);
+        let b = r.insert_named_from_path("shared/asset", "b.mat", B);
+        assert_eq!(a.id, b.id);
+        let rec_a = r.record::<A>(a.id).expect("A record preserved");
+        let rec_b = r.record::<B>(b.id).expect("B record preserved");
+        assert_eq!(rec_a.type_name, "A");
+        assert_eq!(rec_b.type_name, "B");
+        assert_eq!(rec_a.source_path.as_deref(), Some(std::path::Path::new("a.mesh")));
+        assert_eq!(rec_b.source_path.as_deref(), Some(std::path::Path::new("b.mat")));
     }
 }

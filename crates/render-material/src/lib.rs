@@ -9,7 +9,7 @@ use engine_render_core::{
     DispatchSize, GpuCommand, GpuSystemGraph, RdgBufferUsage, RdgImageAccess, RdgQueue, RdgUsage,
     RenderBlackboard, RenderContext, RenderSystem,
 };
-use engine_render_core::{GraphProduct, RdgBufferId, RenderSystemGraph, SystemSpec as S, prod};
+use engine_render_core::{GraphProduct, RenderSystemGraph, SystemSpec as S, prod};
 use engine_rhi::PipelineHandle;
 use pipelines::{MaterialPipelines, shaders};
 use engine_render_core::assert_push_abi;
@@ -88,30 +88,58 @@ impl MaterialBinId {
     pub const PBR_EXTENDED: Self = Self(engine_render_core::layout::MATERIAL_PBR_EXTENDED);
 }
 
+#[derive(Clone, Copy)]
+enum MaterialBinPipeline {
+    Builtin(fn(&MaterialPipelines) -> PipelineHandle),
+    Custom(fn(&RenderContext) -> Result<PipelineHandle>),
+}
+
 /// Registration record describing a single pixel-bin shading pass.
 #[derive(Clone, Copy)]
 pub struct MaterialBinDesc {
     pub id: MaterialBinId,
     pub name: &'static str,
-    pipeline: fn(&MaterialPipelines) -> PipelineHandle,
+    pipeline: MaterialBinPipeline,
 }
 
 impl MaterialBinDesc {
-    const fn new(
+    const fn builtin(
         id: MaterialBinId,
         name: &'static str,
         pipeline: fn(&MaterialPipelines) -> PipelineHandle,
     ) -> Self {
-        Self { id, name, pipeline }
+        Self {
+            id,
+            name,
+            pipeline: MaterialBinPipeline::Builtin(pipeline),
+        }
+    }
+
+    /// Create a custom external pixel-bin descriptor for a plugin-provided shading pass.
+    pub const fn custom(
+        id: MaterialBinId,
+        name: &'static str,
+        pipeline: fn(&RenderContext) -> Result<PipelineHandle>,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            pipeline: MaterialBinPipeline::Custom(pipeline),
+        }
     }
 
     fn build_command(
         self,
+        env: &RenderContext,
         pipes: &MaterialPipelines,
         pc: &MaterialResolvePush,
         size: DispatchSize,
-    ) -> GpuCommand {
-        size.command((self.pipeline)(pipes), pc, false)
+    ) -> Result<GpuCommand> {
+        let handle = match self.pipeline {
+            MaterialBinPipeline::Builtin(f) => f(pipes),
+            MaterialBinPipeline::Custom(f) => f(env)?,
+        };
+        Ok(size.command(handle, pc, false))
     }
 }
 
@@ -125,30 +153,39 @@ impl MaterialPassRegistry {
     pub fn builtin() -> Self {
         Self {
             bins: vec![
-                MaterialBinDesc::new(MaterialBinId::PBR, "MaterialShadeBin_Pbr", |p| {
+                MaterialBinDesc::builtin(MaterialBinId::PBR, "MaterialShadeBin_Pbr", |p| {
                     p.material_resolve_pbr
                 }),
-                MaterialBinDesc::new(MaterialBinId::TOON, "MaterialShadeBin_Toon", |p| {
+                MaterialBinDesc::builtin(MaterialBinId::TOON, "MaterialShadeBin_Toon", |p| {
                     p.material_resolve_toon
                 }),
-                MaterialBinDesc::new(MaterialBinId::FOLIAGE, "MaterialShadeBin_Foliage", |p| {
+                MaterialBinDesc::builtin(MaterialBinId::FOLIAGE, "MaterialShadeBin_Foliage", |p| {
                     p.material_resolve_foliage
                 }),
-                MaterialBinDesc::new(MaterialBinId::WATER, "MaterialShadeBin_Water", |p| {
+                MaterialBinDesc::builtin(MaterialBinId::WATER, "MaterialShadeBin_Water", |p| {
                     p.material_resolve_water
                 }),
-                MaterialBinDesc::new(MaterialBinId::EMITTER, "MaterialShadeBin_Emitter", |p| {
+                MaterialBinDesc::builtin(MaterialBinId::EMITTER, "MaterialShadeBin_Emitter", |p| {
                     p.material_resolve_emitter
                 }),
-                MaterialBinDesc::new(MaterialBinId::TERRAIN, "MaterialShadeBin_Terrain", |p| {
+                MaterialBinDesc::builtin(MaterialBinId::TERRAIN, "MaterialShadeBin_Terrain", |p| {
                     p.material_resolve_terrain
                 }),
-                MaterialBinDesc::new(
+                MaterialBinDesc::builtin(
                     MaterialBinId::PBR_EXTENDED,
                     "MaterialShadeBin_PbrExtended",
                     |p| p.material_resolve_pbr_extended,
                 ),
             ],
+        }
+    }
+
+    /// Register or replace a shading bin descriptor by [`MaterialBinId`].
+    pub fn register(&mut self, desc: MaterialBinDesc) {
+        if let Some(existing) = self.bins.iter_mut().find(|b| b.id == desc.id) {
+            *existing = desc;
+        } else {
+            self.bins.push(desc);
         }
     }
 
@@ -243,7 +280,6 @@ pub fn add_material_systems_with(g: &mut RenderSystemGraph, registry: &MaterialP
     }
 }
 
-struct VisibilityInputs([RdgBufferId; 12]);
 impl RenderSystem for MaterialStage {
     fn record(
         &self,
@@ -282,26 +318,12 @@ impl RenderSystem for MaterialStage {
                     .map(|id| RdgImageAccess::all(id, gbuf_usage)),
             );
             // All bins consume the same visibility lists from both phases.
-            let inputs = bb.get_or_insert_custom(|| {
-                VisibilityInputs(
-                    [
-                        &t.vis64_buf,
-                        &scene.world.instances_gpu_buf,
-                        &fb.visible_main_buf,
-                        &fb.visible_pass2_buf,
-                        &fb.cluster_vis_pass1_buf,
-                        &fb.cluster_vis_pass2_buf,
-                        &fb.cluster_soft_tri_pass1_buf,
-                        &fb.cluster_soft_tri_pass2_buf,
-                        &fb.brick_vis_pass1_buf,
-                        &fb.brick_vis_pass2_buf,
-                        &fb.brick_soft_pass1_buf,
-                        &fb.brick_soft_pass2_buf,
-                    ]
-                    .map(|b| rdg.track_buffer(b.handle)),
-                )
-            });
-            buffers.extend(inputs.0.map(|id| (id, ComputeStorageRead)));
+            let vis_lists = engine_render_core::track_visibility_lists(env, rdg, bb);
+            buffers.extend(vis_lists.map(|id| (id, ComputeStorageRead)));
+            buffers.push((
+                rdg.track_buffer(scene.world.instances_gpu_buf.handle),
+                ComputeStorageRead,
+            ));
         }
         let (label, command) = match *self {
             Clear => unreachable!(),
@@ -429,7 +451,7 @@ impl RenderSystem for MaterialStage {
                     args_buffer,
                     args_offset: (desc.id.0 as u64) * 16,
                 };
-                (desc.name, desc.build_command(&p, &pc, size))
+                (desc.name, desc.build_command(env, &p, &pc, size)?)
             }
         };
         rdg.add_system(label, RdgQueue::Graphics, images, buffers, command, false);

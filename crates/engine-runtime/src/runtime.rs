@@ -468,3 +468,54 @@ pub fn load_scene<S>(
         .with_context(|| format!("compiling scene {}", package.label()))?;
     Ok((runtime, state))
 }
+
+/// Recoverable error returned by [`load_scene_with_surface`], preserving the live
+/// [`PreparedSurface`] whenever scene building or validation fails so interactive Studio
+/// can roll back to the previous scene instead of dropping the swapchain.
+pub struct SceneSwitchError {
+    pub error: anyhow::Error,
+    pub surface: Option<Box<PreparedSurface>>,
+}
+
+/// Transactional scene loader for interactive hot-switching: consumes a live [`PreparedSurface`]
+/// to construct a new [`EngineRuntime`] and load `package`. If scene building or system validation
+/// fails (e.g., malformed `scene.json` or missing external glTF), the live [`PreparedSurface`] is
+/// safely recovered inside [`SceneSwitchError::surface`].
+pub fn load_scene_with_surface<S>(
+    package: &crate::scene::ScenePackage<S>,
+    mut config: EngineConfig,
+    surface: PreparedSurface,
+    assets: &Path,
+    npcs: usize,
+) -> std::result::Result<(EngineRuntime, S), SceneSwitchError> {
+    config.streaming = package.streaming_config();
+    config.simulation = package.simulation_config();
+    let trace = config.trace.clone();
+    let startup = trace.startup();
+    let _total = startup.span("Startup", "LoadScene");
+    let mut runtime = match EngineRuntime::new_with_prepared_surface(config, surface) {
+        Ok(rt) => rt,
+        Err(error) => {
+            return Err(SceneSwitchError {
+                error,
+                surface: None,
+            });
+        }
+    };
+    let io = runtime.io.clone();
+    let state = match package.load_into(&mut runtime, &io, assets, npcs, Some(&trace)) {
+        Ok(state) => state,
+        Err(error) => {
+            let surface = runtime.into_prepared_surface().ok().map(Box::new);
+            return Err(SceneSwitchError { error, surface });
+        }
+    };
+    if let Err(error) = runtime
+        .validate_systems()
+        .with_context(|| format!("compiling scene {}", package.label()))
+    {
+        let surface = runtime.into_prepared_surface().ok().map(Box::new);
+        return Err(SceneSwitchError { error, surface });
+    }
+    Ok((runtime, state))
+}

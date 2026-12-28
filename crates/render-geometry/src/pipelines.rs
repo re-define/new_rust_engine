@@ -148,36 +148,16 @@ impl GeometryPipelines {
     }
 }
 
-/// Lazily compiled Nanite Tessellation sub-bundle (skipped in non-tessellated scenes).
-pub(crate) struct TessPipelines {
-    pub cluster_tess_rast: PipelineHandle,
-    pub tess_seed_occluded: PipelineHandle,
-    pub tess_init_split_args: PipelineHandle,
-    pub tess_patch_split: PipelineHandle,
-    pub tess_patch_rasterize: PipelineHandle,
-}
-
-impl TessPipelines {
-    pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
-        env.gpu_scene.shared.features.get_or_init(|| {
-            let h = env.gpu_scene.shared.pipeline_registry.compile_compute_batch(
-                env.workers,
-                &[
-                    ("cluster_tess_rast", shaders::CLUSTER_TESS_RAST_COMP),
-                    ("tess_seed_occluded", shaders::TESS_SEED_OCCLUDED_COMP),
-                    ("tess_init_split_args", shaders::TESS_INIT_SPLIT_ARGS_COMP),
-                    ("tess_patch_split", shaders::TESS_PATCH_SPLIT_COMP),
-                    ("tess_patch_rasterize", shaders::TESS_PATCH_RASTERIZE_COMP),
-                ],
-            )?;
-            Ok(Self {
-                cluster_tess_rast: h[0],
-                tess_seed_occluded: h[1],
-                tess_init_split_args: h[2],
-                tess_patch_split: h[3],
-                tess_patch_rasterize: h[4],
-            })
-        })
+// Lazily compiled Nanite Tessellation sub-bundle (skipped in non-tessellated scenes).
+engine_render_core::define_compute_pipelines! {
+    pub(crate) struct TessPipelines {
+        compute {
+            cluster_tess_rast => shaders::CLUSTER_TESS_RAST_COMP,
+            tess_seed_occluded => shaders::TESS_SEED_OCCLUDED_COMP,
+            tess_init_split_args => shaders::TESS_INIT_SPLIT_ARGS_COMP,
+            tess_patch_split => shaders::TESS_PATCH_SPLIT_COMP,
+            tess_patch_rasterize => shaders::TESS_PATCH_RASTERIZE_COMP,
+        }
     }
 }
 

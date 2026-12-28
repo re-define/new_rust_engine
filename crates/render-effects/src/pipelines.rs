@@ -15,128 +15,49 @@ pub(crate) mod shaders {
     include!(concat!(env!("OUT_DIR"), "/compiled_shaders.rs"));
 }
 
-pub(crate) struct SkyEffectsPipelines {
-    pub sky_effects: PipelineHandle,
-}
-
-impl SkyEffectsPipelines {
-    pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
-        env.gpu_scene.shared.features.get_or_init(|| {
-            let h = env
-                .gpu_scene
-                .shared
-                .pipeline_registry
-                .compile_compute_batch(env.workers, &[("sky_effects", shaders::SKY_EFFECTS_COMP)])?;
-            Ok(Self { sky_effects: h[0] })
-        })
+engine_render_core::define_compute_pipelines! {
+    pub(crate) struct SkyEffectsPipelines {
+        compute {
+            sky_effects => shaders::SKY_EFFECTS_COMP,
+        }
     }
 }
 
-pub(crate) struct ReflectionsPipelines {
-    pub reflections: PipelineHandle,
-    pub resampled_reflections: PipelineHandle,
-    pub reflections_classify: PipelineHandle,
-    pub reflections_composite: PipelineHandle,
-    pub reflections_rt_trace: PipelineHandle,
-    pub resampled_reflections_rt_trace: PipelineHandle,
-    pub reflections_rt_shade: PipelineHandle,
-}
-
-impl ReflectionsPipelines {
-    pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
-        env.gpu_scene.shared.features.get_or_init(|| {
-            let reg = &env.gpu_scene.shared.pipeline_registry;
-            let rays = env.gpu_scene.supports_ray_queries();
-            let mut programs: Vec<(&'static str, &'static [u8])> = vec![
-                ("reflections", shaders::REFLECTIONS_COMP),
-                ("restir_reflections", shaders::RESTIR_REFLECTIONS_COMP),
-                ("reflections_classify", shaders::REFLECTIONS_CLASSIFY_COMP),
-                ("reflections_composite", shaders::REFLECTIONS_COMPOSITE_COMP),
-            ];
-            if rays {
-                programs.extend([
-                    ("reflections_rt_trace", shaders::REFLECTIONS_RT_TRACE_COMP),
-                    (
-                        "restir_reflections_rt_trace",
-                        shaders::RESTIR_REFLECTIONS_RT_TRACE_COMP,
-                    ),
-                    ("reflections_rt_shade", shaders::REFLECTIONS_RT_SHADE_COMP),
-                ]);
-            }
-            let h = reg.compile_compute_batch(env.workers, &programs)?;
-            let (rt_trace, resampled_rt_trace, rt_shade) = if rays {
-                (h[4], h[5], h[6])
-            } else {
-                (
-                    PipelineHandle::null(),
-                    PipelineHandle::null(),
-                    PipelineHandle::null(),
-                )
-            };
-            Ok(Self {
-                reflections: h[0],
-                resampled_reflections: h[1],
-                reflections_classify: h[2],
-                reflections_composite: h[3],
-                reflections_rt_trace: rt_trace,
-                resampled_reflections_rt_trace: resampled_rt_trace,
-                reflections_rt_shade: rt_shade,
-            })
-        })
+engine_render_core::define_compute_pipelines! {
+    pub(crate) struct ReflectionsPipelines {
+        compute {
+            reflections => shaders::REFLECTIONS_COMP,
+            resampled_reflections => shaders::RESTIR_REFLECTIONS_COMP,
+            reflections_classify => shaders::REFLECTIONS_CLASSIFY_COMP,
+            reflections_composite => shaders::REFLECTIONS_COMPOSITE_COMP,
+        }
+        rays {
+            reflections_rt_trace => shaders::REFLECTIONS_RT_TRACE_COMP,
+            resampled_reflections_rt_trace => shaders::RESTIR_REFLECTIONS_RT_TRACE_COMP,
+            reflections_rt_shade => shaders::REFLECTIONS_RT_SHADE_COMP,
+        }
     }
 }
 
-pub(crate) struct TransmissionPipelines {
-    pub transmission: PipelineHandle,
-    pub transmission_classify: PipelineHandle,
-    pub transmission_rt: PipelineHandle,
-}
-
-impl TransmissionPipelines {
-    pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
-        env.gpu_scene.shared.features.get_or_init(|| {
-            let reg = &env.gpu_scene.shared.pipeline_registry;
-            let rays = env.gpu_scene.supports_ray_queries();
-            let mut programs: Vec<(&'static str, &'static [u8])> = vec![
-                ("transmission", shaders::TRANSMISSION_COMP),
-                ("transmission_classify", shaders::TRANSMISSION_CLASSIFY_COMP),
-            ];
-            if rays {
-                programs.push(("transmission_rt", shaders::TRANSMISSION_RT_COMP));
-            }
-            let h = reg.compile_compute_batch(env.workers, &programs)?;
-            Ok(Self {
-                transmission: h[0],
-                transmission_classify: h[1],
-                transmission_rt: if rays { h[2] } else { PipelineHandle::null() },
-            })
-        })
+engine_render_core::define_compute_pipelines! {
+    pub(crate) struct TransmissionPipelines {
+        compute {
+            transmission => shaders::TRANSMISSION_COMP,
+            transmission_classify => shaders::TRANSMISSION_CLASSIFY_COMP,
+        }
+        rays {
+            transmission_rt => shaders::TRANSMISSION_RT_COMP,
+        }
     }
 }
 
-pub(crate) struct ParticlesPipelines {
-    pub pcg_points: PipelineHandle,
-    pub particle_splat: PipelineHandle,
-    pub particle_resolve: PipelineHandle,
-}
-
-impl ParticlesPipelines {
-    pub(crate) fn get(env: &RenderContext) -> Result<Arc<Self>> {
-        env.gpu_scene.shared.features.get_or_init(|| {
-            let h = env.gpu_scene.shared.pipeline_registry.compile_compute_batch(
-                env.workers,
-                &[
-                    ("pcg_points", shaders::PCG_POINTS_COMP),
-                    ("particle_splat", shaders::PARTICLE_SPLAT_COMP),
-                    ("particle_resolve", shaders::PARTICLE_RESOLVE_COMP),
-                ],
-            )?;
-            Ok(Self {
-                pcg_points: h[0],
-                particle_splat: h[1],
-                particle_resolve: h[2],
-            })
-        })
+engine_render_core::define_compute_pipelines! {
+    pub(crate) struct ParticlesPipelines {
+        compute {
+            pcg_points => shaders::PCG_POINTS_COMP,
+            particle_splat => shaders::PARTICLE_SPLAT_COMP,
+            particle_resolve => shaders::PARTICLE_RESOLVE_COMP,
+        }
     }
 }
 

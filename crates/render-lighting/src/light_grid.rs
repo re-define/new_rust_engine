@@ -7,19 +7,19 @@ use engine_render_core::{
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
-struct LightGridPush {
-    camera_bda: u64,
-    light_grid_bda: u64,
+pub struct LightGridPush {
+    pub camera_bda: u64,
+    pub light_grid_bda: u64,
     /// 1 bypasses the parent mask.
-    parent_width: u32,
-    build_parent: u32,
+    pub parent_width: u32,
+    pub build_parent: u32,
 }
 engine_render_core::assert_push_abi!(LightGridPush =>
     crate::pipelines::shaders::LIGHT_GRID_CULL_COMP_PUSH_BYTES,
 );
 
-#[cfg(test)]
-mod tests;
+/// Compiled SPIR-V for `shaders/lighting/direct/light_grid_cull.slang` (used by `engine-gpu-tests`).
+pub const LIGHT_GRID_CULL_SPIRV: &[u8] = crate::pipelines::shaders::LIGHT_GRID_CULL_COMP;
 
 pub struct LightGrid;
 impl RenderSystem for LightGrid {

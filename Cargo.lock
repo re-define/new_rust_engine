@@ -1291,6 +1291,7 @@ dependencies = [
  "crc32fast",
  "engine-core",
  "engine-gpu-abi",
+ "engine-telemetry",
  "glam",
  "gltf",
  "image",
@@ -1332,6 +1333,7 @@ name = "engine-gpu-tests"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "engine-assets",
  "engine-core",
  "engine-harness",
@@ -1344,6 +1346,7 @@ dependencies = [
  "engine-world",
  "glam",
  "raw-window-handle",
+ "render-lighting",
  "render-ngx",
  "scene-afterlight",
  "serde_json",
@@ -4404,7 +4407,6 @@ dependencies = [
  "bytemuck",
  "engine-render-core",
  "engine-rhi",
- "engine-rhi-vulkan",
  "engine-shader-build",
 ]
 

@@ -23,6 +23,8 @@ use engine_vfx::{
     GPU_VFX_MAX_SPAWN_BATCHES, GPU_VFX_PERSISTENT_EMITTERS, GpuVfxEmitterDesc, GpuVfxParticle,
     GpuVfxRibbonQuad, GpuVfxSpawnBatch,
 };
+
+include!(concat!(env!("OUT_DIR"), "/vfx_struct_checks.rs"));
 use glam::DVec3;
 use std::sync::{
     Arc, Mutex,

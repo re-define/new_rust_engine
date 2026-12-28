@@ -169,7 +169,7 @@ pub fn build_scene_asset_inventory(
 
     // Meshes
     for (handle, mesh) in assets.iter::<MeshAsset>() {
-        let rec = assets.record(handle.id);
+        let rec = assets.record::<MeshAsset>(handle.id);
         let key = rec
             .as_ref()
             .map(|r| r.key.clone())
@@ -233,7 +233,7 @@ pub fn build_scene_asset_inventory(
 
     // Materials
     for (handle, mat) in all_materials {
-        let rec = assets.record(handle.id);
+        let rec = assets.record::<MaterialAsset>(handle.id);
         let key = rec
             .as_ref()
             .map(|r| r.key.clone())
@@ -269,7 +269,7 @@ pub fn build_scene_asset_inventory(
 
     // Textures
     for (handle, tex) in assets.iter::<TextureAsset>() {
-        let rec = assets.record(handle.id);
+        let rec = assets.record::<TextureAsset>(handle.id);
         let key = rec
             .as_ref()
             .map(|r| r.key.clone())
@@ -303,7 +303,7 @@ pub fn build_scene_asset_inventory(
 
     // Skeletons
     for (handle, skel) in assets.iter::<SkeletonAsset>() {
-        let rec = assets.record(handle.id);
+        let rec = assets.record::<SkeletonAsset>(handle.id);
         let key = rec
             .as_ref()
             .map(|r| r.key.clone())

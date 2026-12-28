@@ -116,7 +116,7 @@ impl RenderSystem for Reflections {
                 work: work.address,
                 hits: hits.address,
                 gbuf: bb.gbuffer_slots(rdg),
-                width_height: (h << 16) | (w & 0xffff),
+                width_height: engine_render_core::pack_u16_pair(w, h),
                 ..Push::zeroed()
             };
             env.reset_indirect_queues(
@@ -236,10 +236,10 @@ impl RenderSystem for Reflections {
             hits: 0,
             lighting: rdg.image_info(bb.resolved_lighting).sampled_slot,
             gbuf: bb.gbuffer_slots(rdg),
-            luts: (sky_slot << 16) | (brdf_slot & 0xffff),
+            luts: engine_render_core::pack_u16_pair(brdf_slot, sky_slot),
             temporal: u32::from(bb.slot::<SpecularSignal>().is_some_and(|s| s.temporal)),
-            output_motion: (motion_slot << 16) | (output_slot & 0xffff),
-            width_height: (h << 16) | (w & 0xffff),
+            output_motion: engine_render_core::pack_u16_pair(output_slot, motion_slot),
+            width_height: engine_render_core::pack_u16_pair(w, h),
         };
 
         // Wavefront stages 2 & 3 for hardware-raytraced reflections (stage 1 ran on AsyncCompute):

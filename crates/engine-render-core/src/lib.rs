@@ -97,6 +97,98 @@ pub use virtual_texture::{
     VT_FLAG_RESIDENT, VT_FLAG_SRGB, VT_FLAG_TILED_SVT, VirtualTextureSystem,
 };
 
+/// Pack two 16-bit unsigned values (`low` in bits `0..16`, `high` in bits `16..32`) into one `u32`
+/// push-constant field (used for packed screen dimensions and bindless slot pairs across `render-*`).
+#[inline]
+pub fn pack_u16_pair(low: u32, high: u32) -> u32 {
+    debug_assert!(low <= 0xFFFF && high <= 0xFFFF);
+    (low & 0xFFFF) | (high << 16)
+}
+
+struct CachedVisibilityLists([RdgBufferId; 11]);
+
+/// Track the 11 canonical visibility-buffer & raster list buffers (`vis64`, traditional main/pass2,
+/// HW/SW cluster lists, HW/SW voxel brick lists) once per frame in [`RenderBlackboard`],
+/// avoiding redundant tracking boilerplate across `render-material` and `render-post`.
+pub fn track_visibility_lists(
+    env: &RenderContext,
+    rdg: &mut GpuSystemGraph,
+    bb: &mut RenderBlackboard,
+) -> [RdgBufferId; 11] {
+    let t = &env.gpu_scene.viewport.targets;
+    let fb = env.frame_buffers();
+    bb.get_or_insert_custom(|| {
+        CachedVisibilityLists(
+            [
+                &t.vis64_buf,
+                &fb.visible_main_buf,
+                &fb.visible_pass2_buf,
+                &fb.cluster_vis_pass1_buf,
+                &fb.cluster_vis_pass2_buf,
+                &fb.cluster_soft_tri_pass1_buf,
+                &fb.cluster_soft_tri_pass2_buf,
+                &fb.brick_vis_pass1_buf,
+                &fb.brick_vis_pass2_buf,
+                &fb.brick_soft_pass1_buf,
+                &fb.brick_soft_pass2_buf,
+            ]
+            .map(|b| rdg.track_buffer(b.handle)),
+        )
+    })
+    .0
+}
+
+/// Define a lazily compiled compute pipeline bundle stored in `RenderDeviceShared::features`,
+/// supporting optional hardware ray-query compute variants that fall back to `PipelineHandle::null()`
+/// when ray queries are unavailable.
+#[macro_export]
+macro_rules! define_compute_pipelines {
+    (
+        $vis:vis struct $name:ident {
+            compute { $($field:ident => $sym:path,)* }
+            $(rays { $($ray:ident => $rsym:path,)* })?
+        }
+    ) => {
+        $vis struct $name {
+            $(pub $field: ::engine_rhi::PipelineHandle,)*
+            $($(pub $ray: ::engine_rhi::PipelineHandle,)*)?
+        }
+
+        impl $name {
+            $vis fn get(env: &$crate::RenderContext) -> ::anyhow::Result<::std::sync::Arc<Self>> {
+                env.gpu_scene.shared.features.get_or_init(|| {
+                    #[allow(unused_mut)]
+                    let mut programs: ::std::vec::Vec<(&'static str, &'static [u8])> = ::std::vec![
+                        $((stringify!($field), $sym),)*
+                    ];
+                    $(
+                        let rays = env.gpu_scene.supports_ray_queries();
+                        if rays {
+                            $(programs.push((stringify!($ray), $rsym));)*
+                        }
+                    )?
+                    let handles = env
+                        .gpu_scene
+                        .shared
+                        .pipeline_registry
+                        .compile_compute_batch(env.workers, &programs)?;
+                    let mut iter = handles.into_iter();
+                    Ok(Self {
+                        $($field: iter.next().unwrap(),)*
+                        $($(
+                            $ray: if rays {
+                                iter.next().unwrap()
+                            } else {
+                                ::engine_rhi::PipelineHandle::null()
+                            },
+                        )*)?
+                    })
+                })
+            }
+        }
+    };
+}
+
 /// Compile-time Rust <-> Slang push-constant ABI size assertion against SPIR-V reflection.
 /// Enforces exact byte-count parity between the host `#[repr(C)]` `Pod` struct and every
 /// shader's reflected `StorageClass::PushConstant` block size (zero silent drift).

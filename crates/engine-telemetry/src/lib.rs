@@ -2,8 +2,10 @@
 //! The default build is just data and arithmetic, with no runtime or UI.
 mod gpu;
 mod memory;
+mod preview;
 pub use gpu::*;
 pub use memory::*;
+pub use preview::*;
 
 /// Convert a byte count to mebibytes (MiB).
 #[inline]
@@ -52,6 +54,17 @@ impl DebugViewId {
     }
 
     pub fn label(self) -> String {
+        match self {
+            Self::LIT => return "Lit".into(),
+            Self::CLUSTERS => return "Clusters".into(),
+            Self::CLOD => return "CLOD".into(),
+            Self::VOXELS => return "Voxels".into(),
+            Self::VIS_BUFFER => return "VisBuf".into(),
+            Self::NORMALS => return "Normal".into(),
+            Self::ROUGHNESS => return "Rough".into(),
+            Self::MOTION_VECTORS => return "Motion".into(),
+            _ => {}
+        }
         debug_view_registry()
             .describe(self)
             .map(|d| d.label)
@@ -59,6 +72,17 @@ impl DebugViewId {
     }
 
     pub fn legend(self) -> String {
+        match self {
+            Self::LIT => return "Keys 1-8 / V: switch or cycle debug visualization".into(),
+            Self::CLUSTERS => return "Hue = NDAG cluster/meshlet ID | Checker = 4x4x4 voxel | Gray = traditional".into(),
+            Self::CLOD => return "Blue=LOD0 | Cyan=LOD1 | Green=LOD2 | Yellow=LOD3 | Red=LOD4+ | Magenta=Voxel | WhiteCyan=StreamLeaf".into(),
+            Self::VOXELS => return "Magenta=HW 4x4x4 Brick | Orange=SW Brick | Green=SW MicroTri | Blue=HW Tri | Gray=Trad".into(),
+            Self::VIS_BUFFER => return "Hash = per-triangle or per-4x4x4-voxel-cell Vis64 ID".into(),
+            Self::NORMALS => return "RGB = world-space octahedral normal (N * 0.5 + 0.5)".into(),
+            Self::ROUGHNESS => return "Gray = linear roughness | Cyan tint = SGGX voxel alpha".into(),
+            Self::MOTION_VECTORS => return "RG = amplified screen-space velocity | Blue = moving tag".into(),
+            _ => {}
+        }
         debug_view_registry()
             .describe(self)
             .map(|d| d.legend)

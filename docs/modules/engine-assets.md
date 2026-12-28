@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 1 — 资产与模拟领域层（Asset, Compression & Virtual Geometry Cooking Layer）
 - **Crate 路径**：`crates/engine-assets`
-- **工作区依赖**：仅 `engine-core`（及纯 CPU 算法库 `glam`、`bytemuck`、`lz4_flex`、`crc32fast`、`sha2`、`gltf`、`image`、`parking_lot`、`serde`、`serde_json`、`tempfile`），**零 Vulkan / RHI / ECS 依赖**。
+- **工作区依赖**：仅 `engine-core`、`engine-gpu-abi`、`engine-telemetry`（默认零依赖模式，复用预览模式单源枚举）及纯 CPU 算法库，**零 Vulkan / RHI / ECS 依赖**。
 
 ---
 
@@ -26,8 +26,8 @@
 crates/engine-assets/src/
 ├── lib.rs                    # 公共 API 重导出门面
 ├── types/                    # 按域拆分的核心资产定义 (mod.rs 重导出, mesh.rs MeshAsset/GpuVertex/GpuSkinVertex/Skeleton/Collider, material.rs MaterialAsset/ShadingModel/GpuWorldSurfaceParams, texture.rs TextureAsset, tests.rs)
-├── registry.rs               # Asset trait, AssetRecord 溯源元数据（先写元数据后发布防并发缺口）, AssetRegistry (release_mesh_cpu_geometry 锁外哈希与压缩), 单类型隔离环形变更日志与 AssetCursor
-├── preview/                  # 纯 CPU Studio 资产子窗口预览渲染器 (mod.rs Mesh/Material/Texture/Skeleton 预览入口与 .ndag RootPage 回退; raster.rs 复用 bcn sRGB LUT 的 PBR GGX/线框/法线/UV 棋盘/网格地面与 ACES BGRA8 光栅化)
+├── registry.rs               # Asset trait, AssetRecord 按 (TypeId, AssetId) 隔离的溯源元数据（先写元数据后发布防并发缺口）, AssetRegistry (release_mesh_cpu_geometry 锁外哈希与压缩), 单类型隔离环形变更日志与 AssetCursor
+├── preview/                  # 纯 CPU Studio 资产子窗口预览渲染器（直接复用 engine-telemetry 单源枚举、缓存 .ndag 解包网格与材质球、齐次近平面裁剪、Albedo/UV 跳过法线贴图、与着色器一致的 VERTEX_PALETTE smoothstep 色阶与骨骼关节点深度测试）
 ├── material.rs               # MaterialKey, MaterialParameters, TextureBinding, TextureSet 8 槽贴图覆写解析
 ├── material_graph.rs         # OpticalLayers, MaterialGraph -> SurfaceProgram 16 寄存器 SSA 字节码编译器与求值器
 ├── appearance.rs             # BakeSurface 材质+8贴图 FNV-1a 指纹、双线性采样、光学条件矩与 RGB9E5 编码
