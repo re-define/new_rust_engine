@@ -172,7 +172,7 @@ impl RvtGpuVolume {
 
         let dim = desc.config.physical_tiles_per_row.max(1) * SVT_TILE_STRIDE;
         let mut init_barriers = Vec::with_capacity(3);
-        let mut make_atlas = |label: &str, format: Format| -> Result<(GpuImage, u32, u32)> {
+        let mut make_atlas = |label: &str, format: Format| -> Result<GpuImage> {
             let img = GpuImage::new_2d(
                 Arc::clone(device),
                 MemoryClass::TexturePool,
@@ -194,31 +194,25 @@ impl RvtGpuVolume {
                 ImageLayout::Undefined,
                 ImageLayout::ShaderReadOnlyOptimal,
             ));
-            let s_slot =
-                bindless.register_sampled_image(img.view, ImageLayout::ShaderReadOnlyOptimal);
-            let u_slot = bindless.register_storage_image(img.view);
-            Ok((img, s_slot, u_slot))
+            Ok(img)
         };
 
-        let (color_atlas, color_sampled_slot, color_storage_slot, normal_atlas, normal_sampled_slot, normal_storage_slot) =
-            if desc.material_type.has_surface() {
-                let (ca, cs, cu) =
-                    make_atlas(&format!("RvtAtlas_Color_{idx}"), Format::R8G8B8A8Unorm)?;
-                let (na, ns, nu) =
-                    make_atlas(&format!("RvtAtlas_NormalRough_{idx}"), Format::R8G8B8A8Unorm)?;
-                (Some(ca), cs, cu, Some(na), ns, nu)
-            } else {
-                (None, u32::MAX, u32::MAX, None, u32::MAX, u32::MAX)
-            };
+        let (color_atlas, normal_atlas) = if desc.material_type.has_surface() {
+            let ca = make_atlas(&format!("RvtAtlas_Color_{idx}"), Format::R8G8B8A8Unorm)?;
+            let na = make_atlas(&format!("RvtAtlas_NormalRough_{idx}"), Format::R8G8B8A8Unorm)?;
+            (Some(ca), Some(na))
+        } else {
+            (None, None)
+        };
 
-        let (height_atlas, height_sampled_slot, height_storage_slot) =
-            if desc.material_type.has_height() {
-                let (ha, hs, hu) =
-                    make_atlas(&format!("RvtAtlas_HeightDisp_{idx}"), Format::R16G16B16A16Sfloat)?;
-                (Some(ha), hs, hu)
-            } else {
-                (None, u32::MAX, u32::MAX)
-            };
+        let height_atlas = if desc.material_type.has_height() {
+            Some(make_atlas(
+                &format!("RvtAtlas_HeightDisp_{idx}"),
+                Format::R16G16B16A16Sfloat,
+            )?)
+        } else {
+            None
+        };
 
         if !init_barriers.is_empty() {
             device.immediate_submit(|enc| {
@@ -228,6 +222,20 @@ impl RvtGpuVolume {
                 });
             })?;
         }
+
+        // Register bindless slots only after all fallible allocations & init barriers succeed.
+        let register_pair = |img: &Option<GpuImage>| -> (u32, u32) {
+            match img {
+                Some(i) => (
+                    bindless.register_sampled_image(i.view, ImageLayout::ShaderReadOnlyOptimal),
+                    bindless.register_storage_image(i.view),
+                ),
+                None => (u32::MAX, u32::MAX),
+            }
+        };
+        let (color_sampled_slot, color_storage_slot) = register_pair(&color_atlas);
+        let (normal_sampled_slot, normal_storage_slot) = register_pair(&normal_atlas);
+        let (height_sampled_slot, height_storage_slot) = register_pair(&height_atlas);
 
         Ok(Self {
             desc,

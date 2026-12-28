@@ -8,6 +8,7 @@ pub enum AcquireStatus {
     Image { index: u32, suboptimal: bool },
     OutOfDate,
     Timeout,
+    DeviceLost,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

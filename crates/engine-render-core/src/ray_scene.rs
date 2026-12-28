@@ -153,6 +153,15 @@ impl RayScene {
         }
     }
 
+    pub(crate) fn unregister_dag_asset(
+        &mut self,
+        aid: u32,
+        retire: u64,
+        deferred: &engine_rhi_vulkan::DeferredDeletionQueue,
+    ) {
+        self.dag_blas.unregister_asset(aid, retire, deferred);
+    }
+
     pub(crate) fn retire_meshes(
         &mut self,
         all: bool,

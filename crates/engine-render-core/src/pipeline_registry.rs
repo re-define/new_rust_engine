@@ -161,6 +161,7 @@ impl PipelineRegistry {
 struct FeatureEntry {
     value: Arc<dyn Any + Send + Sync>,
     extent_dependent: bool,
+    on_retire: Option<Box<dyn FnOnce(u64) + Send + Sync>>,
 }
 
 /// Thread-safe typed resource container (`TypeMap`) owned by `GpuSceneCache`.
@@ -178,7 +179,24 @@ impl FeatureStorage {
         &self,
         init: impl FnOnce() -> Result<T>,
     ) -> Result<Arc<T>> {
-        self.get_or_init_inner(false, init)
+        self.get_or_init_inner(false, init, None)
+    }
+
+    /// Get or lazily initialize a persistent feature resource with a timeline-aware retire hook
+    /// invoked immediately before the resource is pushed onto `DeferredDeletionQueue` (e.g. bindless slots).
+    pub fn get_or_init_with_retire<T: Send + Sync + 'static>(
+        &self,
+        init: impl FnOnce() -> Result<T>,
+        on_retire: impl FnOnce(&T, u64) + Send + Sync + 'static,
+    ) -> Result<Arc<T>> {
+        self.get_or_init_inner(
+            false,
+            init,
+            Some(Box::new(|val: Arc<T>| {
+                Box::new(move |retire_tl: u64| on_retire(&val, retire_tl))
+                    as Box<dyn FnOnce(u64) + Send + Sync>
+            })),
+        )
     }
 
     /// Get or lazily initialize an extent-dependent feature resource.
@@ -187,13 +205,15 @@ impl FeatureStorage {
         &self,
         init: impl FnOnce() -> Result<T>,
     ) -> Result<Arc<T>> {
-        self.get_or_init_inner(true, init)
+        self.get_or_init_inner(true, init, None)
     }
 
+    #[allow(clippy::type_complexity)]
     fn get_or_init_inner<T: Send + Sync + 'static>(
         &self,
         extent_dependent: bool,
         init: impl FnOnce() -> Result<T>,
+        make_retire: Option<Box<dyn FnOnce(Arc<T>) -> Box<dyn FnOnce(u64) + Send + Sync>>>,
     ) -> Result<Arc<T>> {
         let key = TypeId::of::<T>();
         if let Some(existing) = self.entries.lock().unwrap().get(&key) {
@@ -204,9 +224,13 @@ impl FeatureStorage {
         // Construct outside the lock so nested feature lookups or parallel compilations never deadlock.
         let created = Arc::new(init()?);
         let mut map = self.entries.lock().unwrap();
-        let entry = map.entry(key).or_insert_with(|| FeatureEntry {
-            value: Arc::clone(&created) as Arc<dyn Any + Send + Sync>,
-            extent_dependent,
+        let entry = map.entry(key).or_insert_with(|| {
+            let on_retire = make_retire.map(|f| f(Arc::clone(&created)));
+            FeatureEntry {
+                value: Arc::clone(&created) as Arc<dyn Any + Send + Sync>,
+                extent_dependent,
+                on_retire,
+            }
         });
         Ok(Arc::clone(&entry.value)
             .downcast::<T>()
@@ -228,16 +252,21 @@ impl FeatureStorage {
 
     /// Retire all extent-dependent feature resources via the GPU timeline deletion queue on resize.
     pub fn retire_extent_dependent(&self, deletions: &DeferredDeletionQueue, retire_timeline: u64) {
-        let retired: Vec<Arc<dyn Any + Send + Sync>> = {
+        let entries: Vec<FeatureEntry> = {
             let mut map = self.entries.lock().unwrap();
             let keys: Vec<TypeId> = map
                 .iter()
                 .filter_map(|(&k, v)| v.extent_dependent.then_some(k))
                 .collect();
-            keys.into_iter()
-                .filter_map(|k| map.remove(&k).map(|e| e.value))
-                .collect()
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
         };
+        let mut retired = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if let Some(hook) = entry.on_retire {
+                hook(retire_timeline);
+            }
+            retired.push(entry.value);
+        }
         if !retired.is_empty() {
             deletions.push(retire_timeline, retired);
         }
@@ -246,10 +275,17 @@ impl FeatureStorage {
     /// Retire every feature entry (pipelines and feature state) via `DeferredDeletionQueue`
     /// so render features re-initialize cleanly on shader hot-reload.
     pub fn retire_all(&self, deletions: &DeferredDeletionQueue, retire_timeline: u64) {
-        let retired: Vec<Arc<dyn Any + Send + Sync>> = {
+        let entries: Vec<FeatureEntry> = {
             let mut map = self.entries.lock().unwrap();
-            map.drain().map(|(_, entry)| entry.value).collect()
+            map.drain().map(|(_, entry)| entry).collect()
         };
+        let mut retired = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if let Some(hook) = entry.on_retire {
+                hook(retire_timeline);
+            }
+            retired.push(entry.value);
+        }
         if !retired.is_empty() {
             deletions.push(retire_timeline, retired);
         }

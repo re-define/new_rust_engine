@@ -248,7 +248,7 @@ impl RenderThread {
                     drop(rhi);
                     Ok(None)
                 };
-                let _ = device.wait_idle();
+                // `rhi_thread_loop` already executed `device.wait_idle()` before joining.
                 drop(gpu_scene);
                 drop(transfer);
                 drop(cmd_pools);

@@ -309,6 +309,7 @@ impl VulkanSwapchain {
             )
         } {
             Ok((index, suboptimal)) => AcquireStatus::Image { index, suboptimal },
+            Err(vk::Result::ERROR_DEVICE_LOST) => AcquireStatus::DeviceLost,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
                 AcquireStatus::OutOfDate
             }

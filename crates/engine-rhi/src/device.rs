@@ -59,5 +59,7 @@ pub trait RhiDevice: Send + Sync + 'static {
     fn create_image_2d(&self, desc: RhiImageDesc<'_>) -> Result<Box<dyn RhiImage>>;
     fn register_sampled_image(&self, view: ImageViewHandle, layout: ImageLayout) -> u32;
     fn register_storage_image(&self, view: ImageViewHandle) -> u32;
+    fn retire_sampled_image(&self, slot: u32, retire_timeline: u64);
+    fn retire_storage_image(&self, slot: u32, retire_timeline: u64);
     fn immediate_submit(&self, record: &mut dyn FnMut(&dyn ImmediateEncoder)) -> Result<()>;
 }

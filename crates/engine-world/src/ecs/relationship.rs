@@ -226,14 +226,20 @@ fn unlink_from_target<R: Relationship>(world: &mut World, source: EntityId, targ
 }
 
 fn link_to_target<R: Relationship>(world: &mut World, source: EntityId, target: EntityId) {
-    if source == target || !world.is_alive(source) {
+    if !world.is_alive(source) {
         return;
     }
     // Verify `source` still points to `target` (a later queued action might have updated/removed it).
     if world.component::<R>(source).map(|r| r.target()) != Some(target) {
         return;
     }
-    if !world.is_alive(target) {
+    if source == target {
+        if R::ACYCLIC {
+            world.remove_component::<R>(source);
+        }
+        return;
+    }
+    if !world.is_alive(target) || (R::ACYCLIC && would_create_cycle::<R>(world, source, target)) {
         world.remove_component::<R>(source);
         return;
     }

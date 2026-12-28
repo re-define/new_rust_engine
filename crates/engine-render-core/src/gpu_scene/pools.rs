@@ -100,6 +100,9 @@ impl GpuSceneCache {
                 self.world
                     .geom_streaming
                     .unregister_asset(dag, retire, &self.shared.deletions);
+                self.world
+                    .rays
+                    .unregister_dag_asset(dag, retire, &self.shared.deletions);
             } else {
                 self.shared.deletions.push(retire, m);
             }

@@ -485,15 +485,17 @@ impl PoseHistory {
         } else if dt > 0. {
             self.time += dt as f64;
             self.sample_accum_s += dt;
-            if interval <= 0.0 || self.sample_accum_s + 1e-6 >= interval {
-                self.latest = (self.latest + 1) % cap;
-                self.len = (self.len + 1).min(cap);
-                self.sample_accum_s = if interval > 0.0 {
-                    (self.sample_accum_s - interval).max(0.0)
-                } else {
-                    0.0
-                };
+            if interval > 0.0 && self.sample_accum_s + 1e-6 < interval {
+                // Sampling interval not yet elapsed: keep the previous sample slot and timestamp intact.
+                return;
             }
+            self.latest = (self.latest + 1) % cap;
+            self.len = (self.len + 1).min(cap);
+            self.sample_accum_s = if interval > 0.0 {
+                (self.sample_accum_s - interval).max(0.0)
+            } else {
+                0.0
+            };
         }
         self.mounts[self.latest] = mount;
         self.times[self.latest] = self.time;

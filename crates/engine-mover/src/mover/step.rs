@@ -138,6 +138,8 @@ impl MoverComponent {
         let mut refunds = 0u8;
         let mut total_proposed = RootMotionDelta::default();
         let mut first_graph_motion: Option<(RootMotionDelta, bool)> = None;
+        let mut cached_graph_prediction: Option<(TrajectoryPrediction, ModeId, bool, Vec3, Quat)> =
+            None;
         let mut was_grounded = self.state.grounded;
 
         loop {
@@ -148,10 +150,18 @@ impl MoverComponent {
                 }
             }
 
-            let (proposed, graph_motion) =
+            let pre_mode = self.state.active_mode;
+            let pre_grounded = self.state.grounded;
+            let pre_vel = self.state.velocity;
+            let pre_rot = self.state.orientation;
+            let (proposed, graph_motion, graph_pred) =
                 self.propose_move(input, sources, remaining_dt, traversing, refunds == 0, query);
             if refunds == 0 {
                 first_graph_motion = graph_motion;
+                if let Some(pred) = graph_pred {
+                    cached_graph_prediction =
+                        Some((pred, pre_mode, pre_grounded, pre_vel, pre_rot));
+                }
             }
             let slice_prop = proposed.delta(remaining_dt);
             total_proposed.translation += slice_prop.translation;
@@ -198,13 +208,16 @@ impl MoverComponent {
 
             let refunded_dt = (remaining_dt - consumed_dt).max(0.0);
             let transitioned = self.evaluate_mode_transition(input, consumed_dt);
+            let wants_refund = if transitioned.next_mode.is_some() {
+                transitioned.refund_time
+            } else {
+                landing_toi.is_some() && self.state.grounded
+            };
 
             if !traversing
                 && refunds < MAX_SUBSTEP_REFUNDS
                 && refunded_dt > 1e-4
-                && (transitioned.next_mode.is_some()
-                    || (landing_toi.is_some() && self.state.grounded))
-                && (transitioned.refund_time || (landing_toi.is_some() && self.state.grounded))
+                && wants_refund
             {
                 refunds += 1;
                 remaining_dt = refunded_dt;
@@ -230,7 +243,22 @@ impl MoverComponent {
             input.warped_root_motion,
             total_proposed,
         );
-        want_prediction.then(|| self.predict_with_query(input, query))
+        want_prediction.then(|| {
+            if refunds == 0
+                && !traversing
+                && let Some((pred, pre_mode, pre_grounded, pre_vel, pre_rot)) =
+                    cached_graph_prediction
+                && !pred.analysis.wall_deflected
+                && self.state.active_mode == pre_mode
+                && self.state.grounded == pre_grounded
+                && (self.state.velocity - pre_vel).length_squared() < 0.04
+                && self.state.orientation.dot(pre_rot).abs() > 0.999
+            {
+                pred
+            } else {
+                self.predict_with_query(input, query)
+            }
+        })
     }
 
     fn try_consume_jump(&mut self, input: &MoverInputCmd, was_grounded: bool) {
@@ -271,7 +299,11 @@ impl MoverComponent {
         traversing: bool,
         allow_graph_drive: bool,
         query: Option<&dyn PhysicsSceneQuery>,
-    ) -> (ProposedMove, Option<(RootMotionDelta, bool)>) {
+    ) -> (
+        ProposedMove,
+        Option<(RootMotionDelta, bool)>,
+        Option<TrajectoryPrediction>,
+    ) {
         self.state.dashing = false;
         let move_ctx = MoveContext {
             dt,
@@ -314,18 +346,21 @@ impl MoverComponent {
         } else {
             None
         };
+        let mut graph_pred = None;
         if allow_graph_drive && let Some(graph) = &mut sources.graph {
             let can_drive = !traversing
                 && !layered
                 && graph_motion.is_none()
                 && input.warped_root_motion.is_none();
+            let pred = self.predict_with_query(input, query);
+            graph_pred = Some(pred);
             let output = graph.propose(GraphStep {
                 entity: self.entity,
                 step_id: self.frame.last_step,
                 dt,
                 state: &self.state,
                 command: input,
-                trajectory: self.predict_with_query(input, query),
+                trajectory: pred,
                 proposed: proposed.delta(dt),
                 previous_accepted: self.frame.player.accepted,
                 can_drive,
@@ -334,7 +369,7 @@ impl MoverComponent {
                 graph_motion = proposed.apply_graph(motion, dt);
             }
         }
-        (proposed, graph_motion)
+        (proposed, graph_motion, graph_pred)
     }
 
     fn update_orientation(

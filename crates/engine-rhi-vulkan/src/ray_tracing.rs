@@ -1,9 +1,7 @@
 //! Vendor-agnostic Vulkan 1.3 KHR hardware ray tracing (`VK_KHR_acceleration_structure` +
 //! `VK_KHR_ray_query` + `VK_KHR_deferred_host_operations`), decoupled from NV cluster extensions.
 //!
-//! Works across AMD RDNA2/3/4, Intel Arc, and NVIDIA GPUs. Optional higher-tier capabilities
-//! (`VK_KHR_ray_tracing_pipeline`, SER `VK_EXT/NV_ray_tracing_invocation_reorder`, and
-//! `VK_EXT_opacity_micromap`) are probed independently without gating standard KHR ray queries.
+//! Works across AMD RDNA2/3/4, Intel Arc, and NVIDIA GPUs.
 
 use crate::convert::vk_buffer;
 use crate::device::has_extension;
@@ -11,38 +9,9 @@ use crate::mega::AccelerationBuild;
 use crate::{BufferUsage, GpuBuffer, MemoryClass, MemoryLocation, VulkanDevice};
 use anyhow::{Context, Result, ensure};
 use ash::vk;
-use std::ffi::{CStr, c_void};
 use std::sync::Arc;
 
-const EXT_INVOCATION_REORDER_NV: &CStr = c"VK_NV_ray_tracing_invocation_reorder";
-const EXT_INVOCATION_REORDER_EXT: &CStr = c"VK_EXT_ray_tracing_invocation_reorder";
-const STYPE_INVOCATION_REORDER_FEATURES_NV: i32 = 1_000_490_000;
-const STYPE_INVOCATION_REORDER_FEATURES_EXT: i32 = 1_000_581_000;
-
-#[repr(C)]
-struct InvocationReorderFeaturesProbe {
-    s_type: i32,
-    p_next: *mut c_void,
-    ray_tracing_invocation_reorder: u32,
-}
-unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for InvocationReorderFeaturesProbe {}
-
-fn query_invocation_reorder(
-    instance: &ash::Instance,
-    physical: vk::PhysicalDevice,
-    s_type: i32,
-) -> bool {
-    let mut ser_probe = InvocationReorderFeaturesProbe {
-        s_type,
-        p_next: std::ptr::null_mut(),
-        ray_tracing_invocation_reorder: 0,
-    };
-    let mut ser_f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut ser_probe);
-    unsafe { instance.get_physical_device_features2(physical, &mut ser_f2) };
-    ser_probe.ray_tracing_invocation_reorder != 0
-}
-
-/// Feature probe for standard KHR ray tracing plus optional SER / RT pipeline queries.
+/// Feature probe for standard KHR ray tracing extensions actually enabled on the device.
 #[derive(Default)]
 pub(crate) struct KhrRayTracingProbe {
     pub khr_rt_enabled: bool,
@@ -67,43 +36,24 @@ impl KhrRayTracingProbe {
         }
         let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
         let mut query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
-        let mut rt_pipe = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
-        let has_rt_pipe_ext = has_extension(available, ash::khr::ray_tracing_pipeline::NAME);
-        let has_ser_ext = has_extension(available, EXT_INVOCATION_REORDER_EXT);
-        let has_ser_nv = has_extension(available, EXT_INVOCATION_REORDER_NV);
-
         let mut f = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut accel)
             .push_next(&mut query);
-        if has_rt_pipe_ext {
-            f = f.push_next(&mut rt_pipe);
-        }
         unsafe { instance.get_physical_device_features2(physical, &mut f) };
         if accel.acceleration_structure == 0 || query.ray_query == 0 {
             return Self::default();
         }
 
         // Standard KHR RT is supported — push only the 3 zero-extra-dependency KHR extensions.
+        // Only report capabilities for extensions actually enabled on `VkDevice`.
         for name in required {
             device_exts.push(name.as_ptr());
         }
 
-        let ray_tracing_pipeline = has_rt_pipe_ext && rt_pipe.ray_tracing_pipeline != 0;
-
-        // Query SER feature flag accurately using the matching EXT/NV structure type.
-        let invocation_reorder = (has_ser_ext
-            && query_invocation_reorder(instance, physical, STYPE_INVOCATION_REORDER_FEATURES_EXT))
-            || (has_ser_nv
-                && query_invocation_reorder(
-                    instance,
-                    physical,
-                    STYPE_INVOCATION_REORDER_FEATURES_NV,
-                ));
-
         Self {
             khr_rt_enabled: true,
-            ray_tracing_pipeline,
-            invocation_reorder,
+            ray_tracing_pipeline: false,
+            invocation_reorder: false,
         }
     }
 }
@@ -257,7 +207,7 @@ fn blas_flags(allow_update: bool) -> vk::BuildAccelerationStructureFlagsKHR {
 /// static `PREFER_FAST_TRACE` builds and dynamic `ALLOW_UPDATE` refits on any HWRT GPU.
 pub struct KhrBlas {
     storage: GpuBuffer,
-    scratch: GpuBuffer,
+    scratch: Option<GpuBuffer>,
     vertices: GpuBuffer,
     indices: GpuBuffer,
     handle: vk::AccelerationStructureKHR,
@@ -382,7 +332,7 @@ impl KhrBlas {
         Ok((
             Self {
                 storage,
-                scratch,
+                scratch: Some(scratch),
                 vertices,
                 indices,
                 handle,
@@ -394,6 +344,12 @@ impl KhrBlas {
             },
             cmd,
         ))
+    }
+
+    /// Release the one-shot build scratch buffer of a static (`!allow_update`) BLAS so the caller
+    /// can schedule it on `DeferredDeletionQueue` once the initial build frame finishes.
+    pub fn take_static_scratch(&mut self) -> Option<GpuBuffer> {
+        (!self.allow_update).then(|| self.scratch.take()).flatten()
     }
 
     /// Update vertex positions in-place and emit an `UPDATE` refit command for dynamic geometry.
@@ -416,6 +372,10 @@ impl KhrBlas {
             .rt_khr
             .as_ref()
             .context("standard KHR ray tracing unavailable on this device")?;
+        let scratch = self
+            .scratch
+            .as_ref()
+            .context("dynamic KhrBlas missing scratch buffer")?;
         self.vertices
             .write_mapped(0, bytemuck::cast_slice(positions))?;
         Ok(AccelerationBuild::khr_blas(KhrBlasBuild {
@@ -428,8 +388,7 @@ impl KhrBlas {
             opaque: self.opaque,
             allow_update: true,
             update: true,
-            scratch: self
-                .scratch
+            scratch: scratch
                 .device_address
                 .next_multiple_of(khr.scratch_alignment),
         }))
@@ -458,7 +417,9 @@ impl KhrBlas {
     ) -> Result<()> {
         frame.audit_buffer(self.vertices.handle, site, false)?;
         frame.audit_buffer(self.indices.handle, site, false)?;
-        frame.audit_buffer(self.scratch.handle, site, true)?;
+        if let Some(scratch) = &self.scratch {
+            frame.audit_buffer(scratch.handle, site, true)?;
+        }
         frame.audit_buffer(self.storage.handle, site, true)
     }
 }

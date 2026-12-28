@@ -296,6 +296,8 @@ impl RayScene {
                 static_topology_changed || dag_blas_rebuilt || deform_out.is_some(),
                 deform_out.as_ref(),
                 cam_in_origin,
+                cur_tl,
+                deletions,
             )
         }
     }
@@ -747,6 +749,8 @@ impl RayScene {
         force_rebuild: bool,
         deform_out: Option<&super::deformed_mega::DeformedRecordOutput>,
         cam_in_origin: glam::Vec3,
+        cur_tl: u64,
+        deletions: &engine_rhi_vulkan::DeferredDeletionQueue,
     ) -> Result<()> {
         let refit_source = self
             .last_tlas_slot
@@ -788,6 +792,7 @@ impl RayScene {
             self.dag_blas.declare(frame, site)?;
             self.khr_pool.declare(frame, site)?;
         }
+        let retire_tl = cur_tl + MAX_FRAMES_IN_FLIGHT as u64;
         let slot = &mut self.slots[frame_slot];
         let refit = prepared_gpu.can_refit.then_some(refit_source).flatten();
         let (build, _did_refit) = RayTopLevel::prepare_from_gpu_buffer(
@@ -796,6 +801,8 @@ impl RayScene {
             prepared_gpu.compact_tlas_bda,
             prepared_gpu.total_count,
             refit,
+            retire_tl,
+            deletions,
         )?;
         let compact_id = rdg.track_buffer(prepared_gpu.compact_tlas_handle);
         let mut tlas_deps = vec![(compact_id, RdgBufferUsage::AccelerationInput)];

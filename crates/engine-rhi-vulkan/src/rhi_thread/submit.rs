@@ -268,7 +268,7 @@ pub(super) fn rhi_thread_loop(
                             &desired_extent,
                             &mut need_recreate,
                             img_avail_sems[slot],
-                        )
+                        )?
                     } else {
                         None
                     };

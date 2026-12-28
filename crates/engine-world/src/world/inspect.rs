@@ -68,7 +68,7 @@ impl World {
                 .sum();
             out.push((coord, chunk.residency, count, chunk.blocks.len() as u32));
         }
-        out.sort_unstable_by_key(|(c, _, _, _)| (c.z, c.x));
+        out.sort_unstable_by_key(|(c, _, _, _)| (c.y, c.z, c.x));
         out
     }
 

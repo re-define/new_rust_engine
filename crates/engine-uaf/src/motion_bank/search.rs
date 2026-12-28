@@ -176,13 +176,19 @@ impl PcaKdTree {
             }
         }
         let projected = self.project(query);
-        let mut stack = [0usize; STACK_DEPTH];
-        let mut len = 1;
+        let mut inline = [0usize; STACK_DEPTH];
+        let mut len = 1usize;
+        let mut overflow: Vec<usize> = Vec::new();
         let mut budget = self.nodes.len();
-        while len > 0 {
+        while len > 0 || !overflow.is_empty() {
             budget = budget.checked_sub(1)?;
-            len -= 1;
-            let node = &self.nodes[stack[len]];
+            let idx = if let Some(top) = overflow.pop() {
+                top
+            } else {
+                len -= 1;
+                inline[len]
+            };
+            let node = &self.nodes[idx];
             if node.lower_bound_sq(&projected) >= best.cost {
                 continue;
             }
@@ -224,8 +230,12 @@ impl PcaKdTree {
                 }
                 for (child, distance) in children {
                     if distance < best.cost {
-                        *stack.get_mut(len)? = child;
-                        len += 1;
+                        if overflow.is_empty() && len < STACK_DEPTH {
+                            inline[len] = child;
+                            len += 1;
+                        } else {
+                            overflow.push(child);
+                        }
                     }
                 }
             }

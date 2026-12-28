@@ -95,6 +95,34 @@ impl DagBlasPool {
         }
     }
 
+    /// Decrement slab occupancy for all CLOD tiers of an unregistered `.ndag` asset and retire
+    /// any slabs that become empty behind `retire`.
+    pub(crate) fn unregister_asset(
+        &mut self,
+        aid: u32,
+        retire: u64,
+        deferred: &DeferredDeletionQueue,
+    ) {
+        let idx = aid as usize;
+        if let Some(rev) = self.built_revisions.get_mut(idx) {
+            *rev = u32::MAX;
+        }
+        let base_slot = idx * (DAG_CLOD_TIERS as usize);
+        let end_slot = (base_slot + DAG_CLOD_TIERS as usize).min(self.slot_slab.len());
+        let mut freed = false;
+        for slot in &mut self.slot_slab[base_slot..end_slot] {
+            if let Some(slab_id) = slot.take()
+                && let Some(slab) = self.slabs.iter_mut().find(|s| s.id == slab_id)
+            {
+                slab.live_slots = slab.live_slots.saturating_sub(1);
+                freed = true;
+            }
+        }
+        if freed {
+            self.retire_empty_slabs(retire, deferred);
+        }
+    }
+
     /// Rebuild compacted Cluster-BLASes for all active `.ndag` assets whose pages changed this frame.
     /// Returns `true` if any Cluster-BLAS was rebuilt (forcing clean TLAS `BUILD` instead of refit).
     #[allow(clippy::too_many_arguments)]

@@ -250,6 +250,25 @@ impl EvaluationGraph {
         }
         let dt = ctx.dt.max(0.0);
         inst.graph.time += dt;
+        if !self.matching.is_empty() && !ctx.bank.poses.is_empty() {
+            let clip = ctx.bank.clip_range_of(inst.current_sample);
+            if !clip.is_empty() {
+                let frames = inst.playback_frames(ctx);
+                let advance = inst.sample_fraction + frames;
+                let next = inst.current_sample.saturating_add(advance.floor() as usize);
+                let end = !ctx.bank.is_looped(inst.current_sample) && next >= clip.end - 1;
+                if end {
+                    inst.current_sample = clip.end - 1;
+                    inst.sample_fraction = 0.0;
+                } else {
+                    inst.current_sample = clip.start + (next - clip.start) % clip.len();
+                    inst.sample_fraction = advance.fract();
+                }
+                inst.clip_time_s =
+                    (inst.current_sample - clip.start) as f32 / ctx.bank.fps.max(1.0);
+                inst.time_since_last_jump_s += dt;
+            }
+        }
         inst.program.clocks.events.clear();
         inst.program.clocks.update(
             self,
@@ -414,8 +433,12 @@ impl EvaluationGraph {
                         if target.time_remaining_s <= 1e-5 {
                             target.active = false;
                             if inst.history.config().root_bone_recovery_time_s > 1e-6 {
+                                let mesh_inv = ctx.mesh_to_world.inverse();
                                 let residual_pos = if cfg.warp_translation {
-                                    (target.target_pos - ctx.world_pos).as_vec3() - root.translation
+                                    let world_residual = (target.target_pos - ctx.world_pos)
+                                        .as_vec3()
+                                        - root.translation;
+                                    mesh_inv * world_residual
                                 } else {
                                     glam::Vec3::ZERO
                                 };
@@ -423,12 +446,17 @@ impl EvaluationGraph {
                                     let dyaw =
                                         crate::shortest_yaw_delta(ctx.world_rot, target.target_rot)
                                             - root.yaw_delta;
-                                    glam::Quat::from_rotation_y(dyaw)
+                                    (mesh_inv
+                                        * glam::Quat::from_rotation_y(dyaw)
+                                        * ctx.mesh_to_world)
+                                        .normalize()
                                 } else {
                                     glam::Quat::IDENTITY
                                 };
-                                inst.history
-                                    .inject_root_offset(residual_pos.clamp_length_max(0.5), residual_rot);
+                                inst.history.inject_root_offset(
+                                    residual_pos.clamp_length_max(0.5),
+                                    residual_rot,
+                                );
                             }
                         }
                     }

@@ -769,6 +769,14 @@ impl engine_rhi::RhiDevice for VulkanRhiDevice {
         self.bindless.register_storage_image(view)
     }
 
+    fn retire_sampled_image(&self, slot: u32, retire_timeline: u64) {
+        self.bindless.retire_sampled_image(slot, retire_timeline);
+    }
+
+    fn retire_storage_image(&self, slot: u32, retire_timeline: u64) {
+        self.bindless.retire_storage_image(slot, retire_timeline);
+    }
+
     fn immediate_submit(
         &self,
         record: &mut dyn FnMut(&dyn engine_rhi::ImmediateEncoder),

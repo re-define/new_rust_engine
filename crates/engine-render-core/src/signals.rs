@@ -256,7 +256,9 @@ pub struct SkyState {
 
 impl SkyState {
     pub fn get(scene: &GpuSceneCache) -> Result<Arc<Self>> {
-        scene.shared.features.get_or_init(|| {
+        let rhi = Arc::clone(&scene.shared.rhi);
+        scene.shared.features.get_or_init_with_retire(
+            || {
             let usage = ImageUsage::SAMPLED | ImageUsage::STORAGE;
             let rgba = Format::R16G16B16A16Sfloat;
             let make = |name, [w, h]: [u32; 2]| {
@@ -340,7 +342,33 @@ impl SkyState {
                 multiscatter_baked: AtomicBool::new(false),
                 dynamic_cache: Mutex::new(SkyDynamicCache::default()),
             })
-        })
+        },
+        move |sky, retire_tl| sky.retire_slots(rhi.as_ref(), retire_tl),
+        )
+    }
+
+    /// Retire all 12 sampled/storage bindless LUT descriptor slots behind `retire_timeline`.
+    pub fn retire_slots(&self, rhi: &dyn engine_rhi::RhiDevice, retire_timeline: u64) {
+        for slot in [
+            self.transmittance_s,
+            self.multiscatter_s,
+            self.cloud_field_s,
+            self.view_s,
+            self.aerial_s,
+            self.prefilter_s,
+        ] {
+            rhi.retire_sampled_image(slot, retire_timeline);
+        }
+        for slot in [
+            self.transmittance_u,
+            self.multiscatter_u,
+            self.cloud_field_u,
+            self.view_u,
+            self.aerial_u,
+            self.prefilter_u,
+        ] {
+            rhi.retire_storage_image(slot, retire_timeline);
+        }
     }
 
     /// Idempotently register the persistent Sky LUT images into `rdg` and publish `SkyResources`.

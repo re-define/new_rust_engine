@@ -12,7 +12,7 @@
 
 1. **64 位类型安全透明句柄与格式/状态掩码**：以 8 类 `#[repr(transparent)] u64` 句柄隐藏底层图形 API 指针，并提供对齐现代 Sync2 语义的 64 位 `StageFlags` / `AccessFlags` 及零堆分配 128 B 内联 `PushConstants`。
 2. **纯数据帧提交中间表示（`RhiFramePacket`）**：将整帧多队列批次、13 类 `CompiledPassSubmit` 原语、跨批次信号量等待边与批内 32 槽 Split-Barrier 事件编码为可静态校验的数据结构，并在 `prepare_submission` 中自动闭合因果不变量。
-3. **设备资源与命令编码契约（`RhiDevice` / `RhiBuffer` / `RhiImage` / `RenderEncoder` / `ImmediateEncoder` / `RayTracingTier`）**：以 `RhiDevice` + `RhiBuffer` + `RhiImage` 统一抽象缓冲/2D 图像创建、主机映射写入、Bindless 槽注册与即时提交（由 `engine-rhi-vulkan` 与 `MockRhiDevice` 双端实现），彻底解耦 `engine-render-core` 资源与信号模块对具体驱动类型的依赖；统一抽象 Vertex / Task+Mesh 光栅绘制与四级光追硬件能力探测。
+3. **设备资源与命令编码契约（`RhiDevice` / `RhiBuffer` / `RhiImage` / `RenderEncoder` / `ImmediateEncoder` / `RayTracingTier`）**：以 `RhiDevice` + `RhiBuffer` + `RhiImage` 统一抽象缓冲/2D 图像创建、主机映射写入、Bindless 槽注册/延迟退役（`retire_sampled_image` / `retire_storage_image`）与即时提交（由 `engine-rhi-vulkan` 与 `MockRhiDevice` 双端实现），彻底解耦 `engine-render-core` 资源与信号模块对具体驱动类型的依赖；统一抽象 Vertex / Task+Mesh 光栅绘制、交换链获取状态（含致命 `AcquireStatus::DeviceLost`）与四级光追硬件能力探测。
 4. **完整无头 Mock RHI 实现（`mock`）**：无需安装显卡驱动或 Vulkan Loader 即可在纯 CPU 单元测试中验证 RDG 编译器、特性命令录制与资源生命周期审计。
 
 ---

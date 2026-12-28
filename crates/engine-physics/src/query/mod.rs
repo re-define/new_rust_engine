@@ -141,7 +141,11 @@ impl ProxyPartition {
             let p = &mut self.proxies[i];
             p.pose.translation.vector += shift_v;
             p.prev_pose.translation.vector += shift_v;
-            self.mark(i as u32);
+            // Uniform translation preserves QBVH topology: refit only, never force rebalance.
+            self.tree.pre_update_or_insert(i as u32);
+        }
+        if !self.proxies.is_empty() {
+            self.dirty = true;
         }
     }
 

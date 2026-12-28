@@ -122,7 +122,8 @@ impl World {
         if config_tick != self.partition.last_config_tick {
             if let Some(&res_cfg) = self.resource::<StreamingConfig>() {
                 res_cfg.validate()?;
-                let cell_changed = (res_cfg.chunk_size_m - self.config.chunk_size_m).abs() > 1e-6;
+                let cell_changed = (res_cfg.chunk_size_m - self.config.chunk_size_m).abs() > 1e-6
+                    || res_cfg.chunk_height_m != self.config.chunk_height_m;
                 self.config = res_cfg;
                 if cell_changed {
                     self.partition
@@ -396,40 +397,46 @@ impl World {
                 .get(&coord)
                 .is_none_or(|c| c.residency != ChunkResidency::Activated)
             {
-                unready.push((coord.z, coord.x));
+                unready.push((coord.y, coord.z, coord.x));
             }
         }
         unready.sort_unstable();
         if let Some(index) = &mut self.partition.representations {
             let cell_size = cfg.chunk_size_m;
+            let cell_height = cfg.chunk_height_m;
             index.resolve_with_cells(plan, dt, |bmin, bmax| {
                 if unready.is_empty() {
                     return false;
                 }
-                let cmin = crate::streaming::chunk_coord(bmin, cell_size);
-                let cmax = crate::streaming::chunk_coord(bmax, cell_size);
-                if cmin.x > cmax.x || cmin.z > cmax.z {
+                let cmin = crate::streaming::chunk_coord_3d(bmin, cell_size, cell_height);
+                let cmax = crate::streaming::chunk_coord_3d(bmax, cell_size, cell_height);
+                if cmin.x > cmax.x || cmin.y > cmax.y || cmin.z > cmax.z {
                     return false;
                 }
+                let layer_span = (cmax.y - cmin.y + 1) as usize;
                 let row_span = (cmax.z - cmin.z + 1) as usize;
-                if row_span <= 8 {
-                    for cz in cmin.z..=cmax.z {
-                        let pos = unready.partition_point(|&(z, x)| (z, x) < (cz, cmin.x));
-                        if let Some(&(z, x)) = unready.get(pos)
-                            && z == cz
-                            && x <= cmax.x
-                        {
-                            return true;
+                if layer_span.saturating_mul(row_span) <= 8 {
+                    for cy in cmin.y..=cmax.y {
+                        for cz in cmin.z..=cmax.z {
+                            let pos = unready
+                                .partition_point(|&(y, z, x)| (y, z, x) < (cy, cz, cmin.x));
+                            if let Some(&(y, z, x)) = unready.get(pos)
+                                && y == cy
+                                && z == cz
+                                && x <= cmax.x
+                            {
+                                return true;
+                            }
                         }
                     }
                     false
                 } else {
-                    let start = unready.partition_point(|&(z, _)| z < cmin.z);
-                    for &(z, x) in &unready[start..] {
-                        if z > cmax.z {
+                    let start = unready.partition_point(|&(y, _, _)| y < cmin.y);
+                    for &(y, z, x) in &unready[start..] {
+                        if y > cmax.y {
                             break;
                         }
-                        if x >= cmin.x && x <= cmax.x {
+                        if z >= cmin.z && z <= cmax.z && x >= cmin.x && x <= cmax.x {
                             return true;
                         }
                     }

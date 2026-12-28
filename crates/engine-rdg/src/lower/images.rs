@@ -141,7 +141,9 @@ pub(super) fn lower_image_accesses(
                 && is_write
                 && aspect == ImageAspect::COLOR
                 && queue != RhiQueueKind::Transfer
-                && !subresources[images[img_idx].sub_index(lb, mb)].ever_written
+                && (lb..le).all(|l| {
+                    (mb..me).all(|m| !subresources[images[img_idx].sub_index(l, m)].ever_written)
+                })
             {
                 clobber_this_image = true;
             }
@@ -201,10 +203,13 @@ pub(super) fn lower_image_accesses(
                     sub.layout = ImageLayout::General;
                     sub.stage = StageFlags::ALL_TRANSFER;
                     sub.access = AccessFlags::TRANSFER_WRITE;
+                    sub.visible_stages = StageFlags::NONE;
+                    sub.visible_accesses = AccessFlags::NONE;
                     sub.last_was_write = true;
                     sub.last_was_overlap = false;
                     sub.ever_written = true;
                     sub.last_batch_idx = Some(b_idx);
+                    sub.last_pass_in_batch = None;
                     sub.last_queue = queue;
                 }
             }

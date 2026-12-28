@@ -468,7 +468,7 @@ impl<F: Fn(DVec3, DVec3) -> bool> Visitor<'_, F> {
             inherited
         };
         history.active = visible || history.remaining > 0.;
-        if history.active && history.remaining > 0.0 {
+        if !visible && history.remaining > 0.0 {
             self.has_active_retention = true;
         }
         if !history.active {

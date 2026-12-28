@@ -14,7 +14,7 @@ use engine_rhi_vulkan::{
     BindlessHeap, GpuBuffer, GpuImage, MemoryClass, MemoryLocation, VulkanDevice,
 };
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 /// Tracks GPU frame lease for each 64 KiB physical virtual page so pages are never
@@ -38,6 +38,8 @@ pub(super) struct SvtPhysicalPool {
     pub(super) tiles_per_row: u32,
     pub(super) capacity: u32,
     pub(super) free_tiles: Vec<u32>,
+    /// Physical pages retired by `unload_texture`, held until GPU reaches `retire_timeline`.
+    pub(super) pending_free_tiles: VecDeque<(u64, u32)>,
     pub(super) resident: HashMap<u32, PageLease>,
     /// Locked Root Tiles (`FTexturePageLocks` equivalent) — never evicted.
     pub(super) pinned: HashSet<u32>,
@@ -79,6 +81,7 @@ impl SvtPhysicalPool {
             tiles_per_row,
             capacity,
             free_tiles,
+            pending_free_tiles: VecDeque::new(),
             resident: HashMap::new(),
             pinned: HashSet::new(),
             lru: PageLru::default(),
@@ -86,7 +89,19 @@ impl SvtPhysicalPool {
         })
     }
 
+    pub(super) fn reclaim_retired_tiles(&mut self, completed: u64) {
+        while let Some(&(retire_tl, page)) = self.pending_free_tiles.front() {
+            if retire_tl <= completed {
+                self.pending_free_tiles.pop_front();
+                self.free_tiles.push(page);
+            } else {
+                break;
+            }
+        }
+    }
+
     pub(super) fn alloc_or_evict(&mut self, completed: u64) -> Option<(u32, Option<u32>)> {
+        self.reclaim_retired_tiles(completed);
         if let Some(t) = self.free_tiles.pop() {
             return Some((t, None));
         }

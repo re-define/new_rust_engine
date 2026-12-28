@@ -261,11 +261,16 @@ impl PcaKdTreeIndex {
         const EPS: f64 = 1e-4;
         let mut stack = [(0usize, 0.0f64); STACK_DEPTH];
         let mut top = 1usize;
+        let mut overflow: Vec<(usize, f64)> = Vec::new();
         stack[0] = (0, self.nodes[0].lower_bound_sq(&projected, self.k));
 
-        while top > 0 {
-            top -= 1;
-            let (node_idx, lb) = stack[top];
+        while top > 0 || !overflow.is_empty() {
+            let (node_idx, lb) = if let Some(item) = overflow.pop() {
+                item
+            } else {
+                top -= 1;
+                stack[top]
+            };
             if lb + min_adjustment > best + EPS {
                 continue;
             }
@@ -286,13 +291,15 @@ impl PcaKdTreeIndex {
                 } else {
                     ((left, dl), (right, dr))
                 };
-                if first_child.1 + min_adjustment <= limit && top < STACK_DEPTH {
-                    stack[top] = first_child;
-                    top += 1;
-                }
-                if second_child.1 + min_adjustment <= limit && top < STACK_DEPTH {
-                    stack[top] = second_child;
-                    top += 1;
+                for child in [first_child, second_child] {
+                    if child.1 + min_adjustment <= limit {
+                        if overflow.is_empty() && top < STACK_DEPTH {
+                            stack[top] = child;
+                            top += 1;
+                        } else {
+                            overflow.push(child);
+                        }
+                    }
                 }
             }
         }
@@ -472,11 +479,17 @@ impl VpTreeIndex {
         const EPS: f64 = 1e-4;
         let mut stack = [0usize; STACK_DEPTH];
         let mut top = 1usize;
+        let mut overflow: Vec<usize> = Vec::new();
         stack[0] = 0;
 
-        while top > 0 {
-            top -= 1;
-            match self.nodes[stack[top]] {
+        while top > 0 || !overflow.is_empty() {
+            let cur = if let Some(item) = overflow.pop() {
+                item
+            } else {
+                top -= 1;
+                stack[top]
+            };
+            match self.nodes[cur] {
                 VpNode::Leaf { first, count } => {
                     for &sample in &self.order[first..first + count] {
                         let _ = visit(sample);
@@ -504,23 +517,30 @@ impl VpTreeIndex {
 
                     // Visit the side containing `dist` first (push the farther side first).
                     let prefer_inner = dist <= inner_max;
-                    if prefer_inner {
-                        if check_outer && top < STACK_DEPTH {
-                            stack[top] = outer.unwrap();
-                            top += 1;
+                    let push = |idx: usize,
+                                stack: &mut [usize; STACK_DEPTH],
+                                top: &mut usize,
+                                overflow: &mut Vec<usize>| {
+                        if overflow.is_empty() && *top < STACK_DEPTH {
+                            stack[*top] = idx;
+                            *top += 1;
+                        } else {
+                            overflow.push(idx);
                         }
-                        if check_inner && top < STACK_DEPTH {
-                            stack[top] = inner.unwrap();
-                            top += 1;
+                    };
+                    if prefer_inner {
+                        if check_outer {
+                            push(outer.unwrap(), &mut stack, &mut top, &mut overflow);
+                        }
+                        if check_inner {
+                            push(inner.unwrap(), &mut stack, &mut top, &mut overflow);
                         }
                     } else {
-                        if check_inner && top < STACK_DEPTH {
-                            stack[top] = inner.unwrap();
-                            top += 1;
+                        if check_inner {
+                            push(inner.unwrap(), &mut stack, &mut top, &mut overflow);
                         }
-                        if check_outer && top < STACK_DEPTH {
-                            stack[top] = outer.unwrap();
-                            top += 1;
+                        if check_outer {
+                            push(outer.unwrap(), &mut stack, &mut top, &mut overflow);
                         }
                     }
                 }

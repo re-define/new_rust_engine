@@ -87,10 +87,7 @@ impl GpuSystemGraph {
             external_outputs: HashSet::new(),
             external_final_usages: Vec::new(),
             external_buffer_outputs: HashSet::new(),
-            debug: RdgDebugConfig {
-                enable_async_compute: false,
-                ..RdgDebugConfig::default()
-            },
+            debug: RdgDebugConfig::default(),
             transient_image_physical_bytes: 0,
             transient_image_saved_bytes: 0,
             transient_buffer_physical_bytes: 0,

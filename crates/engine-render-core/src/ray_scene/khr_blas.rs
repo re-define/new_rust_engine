@@ -291,6 +291,20 @@ impl KhrBlasPool {
         }
     }
 
+    /// Release one-shot build scratch buffers for static (`!allow_update`) KHR BLASes after
+    /// their initial build command has been scheduled in the current frame.
+    pub(super) fn retire_static_scratches(
+        &mut self,
+        retire_tl: u64,
+        deferred: &DeferredDeletionQueue,
+    ) {
+        for entry in self.static_entries.values_mut() {
+            if let Some(scratch) = entry.blas.take_static_scratch() {
+                deferred.push(retire_tl, scratch);
+            }
+        }
+    }
+
     pub fn retire(
         &mut self,
         dirty: impl Fn(AssetId) -> bool,
@@ -616,6 +630,7 @@ impl RayScene {
             &mut self.static_emit_cache,
         )?;
 
+        let had_builds = !blas_builds.is_empty();
         for build in blas_builds {
             rdg.add_system(
                 "RaySceneBuildKhrBLAS",
@@ -627,6 +642,7 @@ impl RayScene {
             );
         }
 
+        let retire_tl = input.cur_tl + MAX_FRAMES_IN_FLIGHT as u64;
         self.dyn_stats = self.persistent.dyn_stats();
         let cam_in_origin = (snapshot.camera.world_pos - input.scene_origin).as_vec3();
         let prepared_gpu = self.persistent.flush_to_gpu(
@@ -652,6 +668,9 @@ impl RayScene {
             let site = ResourceSiteDesc::new("RayScene", "KhrBlasPool", "Graphics");
             self.khr_pool.declare(frame, site)?;
         }
+        if had_builds {
+            self.khr_pool.retire_static_scratches(retire_tl, input.deletions);
+        }
 
         let refit = prepared_gpu.can_refit.then_some(refit_source).flatten();
         let (build, _did_refit) = RayTopLevel::prepare_from_gpu_buffer(
@@ -660,6 +679,8 @@ impl RayScene {
             prepared_gpu.compact_tlas_bda,
             prepared_gpu.total_count,
             refit,
+            retire_tl,
+            input.deletions,
         )?;
         let compact_id = rdg.track_buffer(prepared_gpu.compact_tlas_handle);
         rdg.add_system(

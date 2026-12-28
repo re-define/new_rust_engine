@@ -450,13 +450,43 @@ impl PhysicsSceneQuery for QueryView<'_> {
 }
 
 /// Resolve the true geometric face normal on the impacted collider when a rounded capsule
-/// contacts a sharp cuboid edge (avoiding radial hemisphere tilt on flat stair/curb treads).
+/// contacts a sharp cuboid, compound child, or triangle-mesh edge (avoiding radial hemisphere
+/// tilt on flat stair/curb treads).
 fn resolve_surface_normal(
     shape: &dyn Shape,
     pose: &Isometry<f32>,
     witness1: Point<f32>,
     fallback: Vec3,
 ) -> Vec3 {
+    if let Some(compound) = shape.as_compound() {
+        let mut best: Option<(f32, &dyn Shape, Isometry<f32>)> = None;
+        for (sub_iso, sub_shape) in compound.shapes() {
+            let world_iso = pose * sub_iso;
+            let dist = sub_shape
+                .distance_to_point(&world_iso, &witness1, true)
+                .abs();
+            if best.is_none_or(|(d, _, _)| dist < d) {
+                best = Some((dist, sub_shape.as_ref(), world_iso));
+            }
+        }
+        if let Some((_, sub_shape, world_iso)) = best {
+            return resolve_surface_normal(sub_shape, &world_iso, witness1, fallback);
+        }
+    }
+    if let Some(trimesh) = shape.as_trimesh() {
+        let local = pose.inverse_transform_point(&witness1);
+        let (_, feat) = trimesh.project_local_point_and_get_feature(&local);
+        if let rapier3d::parry::shape::FeatureId::Face(face_id) = feat {
+            let tri_idx = face_id % (trimesh.num_triangles() as u32);
+            if let Some(n) = trimesh.triangle(tri_idx).normal() {
+                let rot = na_to_quat(&pose.rotation);
+                let world_face = (rot * Vec3::new(n.x, n.y, n.z)).normalize_or_zero();
+                if world_face.dot(fallback) > 0.0 {
+                    return world_face;
+                }
+            }
+        }
+    }
     if let Some(cuboid) = shape.as_cuboid() {
         let local = pose.inverse_transform_point(&witness1);
         let he = cuboid.half_extents;

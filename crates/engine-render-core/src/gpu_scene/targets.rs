@@ -631,6 +631,9 @@ impl FrameRenderTargets {
             enc.fill_buffer(vis64_buf.handle, 0, WHOLE_SIZE, 0);
         })?;
 
+        // Allocate guides before registering bindless slots so any `?` error leaks zero slots.
+        let guides = crate::reconstruction::GuideImages::allocate(&device, bindless, resolve)?;
+
         let ro = ImageLayout::ShaderReadOnlyOptimal;
         let slots = TargetBindlessSlots {
             gbuf_normal_s: bindless.register_sampled_image(gbuf_normal.view, ro),
@@ -652,7 +655,7 @@ impl FrameRenderTargets {
             height: h,
             display_width: display[0],
             display_height: display[1],
-            guides: crate::reconstruction::GuideImages::allocate(&device, bindless, resolve)?,
+            guides,
             compute_buffers: Default::default(),
             #[cfg(debug_assertions)]
             compute_buffer_types: Default::default(),

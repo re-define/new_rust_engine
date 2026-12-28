@@ -50,7 +50,7 @@ pub(super) struct WorldPartition {
     stream_queue: StreamQueue,
     changes: Vec<Transition>,
     /// Reusable sorted `(z, x)` unready cell list for zero-alloc HLOD handoff queries.
-    unready_scratch: Vec<(i32, i32)>,
+    unready_scratch: Vec<(i32, i32, i32)>,
     representations: Option<crate::RepresentationIndex>,
     building: Option<build::Build>,
     last_stream_hash: Option<u64>,

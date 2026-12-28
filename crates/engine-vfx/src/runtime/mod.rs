@@ -328,6 +328,11 @@ impl VfxWorld {
             let max_dist_sq = (asset.max_distance_m as f64).powi(2);
 
             let inst = self.slots[slot_idx].instance.as_mut().unwrap();
+            if !inst.alive {
+                // Explicitly stopped instance: retire immediately without emitting a phantom frame.
+                self.retire_active_slot(active_i);
+                continue;
+            }
             let prev_age = inst.age_s;
             inst.age_s += dt;
             if inst.age_s >= duration {

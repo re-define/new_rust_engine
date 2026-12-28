@@ -516,13 +516,13 @@ impl StreamPlan {
             let fwd = ground(src.forward).normalize_or_zero();
             let gain = if fwd == DVec2::ZERO
                 || src.sector_half_angle_rad >= std::f32::consts::PI - 1e-3
-                || edge_dist_sq == 0.0
+                || xz_dist_sq == 0.0
             {
                 1.0
             } else {
                 let dot_max = fwd.dot(delta) + fwd.abs().dot(half);
                 let align = if dot_max >= 0.0 {
-                    dot_max / edge_dist_sq.sqrt()
+                    dot_max / xz_dist_sq.sqrt()
                 } else {
                     dot_max / (delta.abs() + half).length()
                 };
@@ -584,11 +584,13 @@ impl StreamPlan {
 pub(super) struct Retention {
     activated: f32,
     loaded: f32,
+    /// True only while at least one level is actively counting down below requested residency.
+    ticking: bool,
 }
 
 impl Retention {
     pub(super) fn is_ticking(self) -> bool {
-        self.activated > 0.0 || self.loaded > 0.0
+        self.ticking
     }
 
     pub(super) fn apply(
@@ -600,18 +602,23 @@ impl Retention {
     ) {
         use ChunkResidency::*;
         let Some(coverage) = cfg.view_coverage else {
+            self.ticking = false;
             return;
         };
         // A synchronous placement or cut discards prior view history.
         let elapsed = dt.unwrap_or(coverage.retention_s);
         let requested = demand.state;
+        self.ticking = false;
         for (level, timer) in [(Activated, &mut self.activated), (Loaded, &mut self.loaded)] {
             if requested >= level {
                 *timer = coverage.retention_s;
             } else {
                 *timer = (*timer - elapsed).max(0.);
-                if current >= level && *timer > 0. {
-                    demand.state = demand.state.max(level);
+                if *timer > 0. {
+                    self.ticking = true;
+                    if current >= level {
+                        demand.state = demand.state.max(level);
+                    }
                 }
             }
         }

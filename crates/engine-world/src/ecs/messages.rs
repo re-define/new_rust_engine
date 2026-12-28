@@ -443,8 +443,11 @@ impl World {
             for cb in &callbacks {
                 cb(&*boxed, self, &mut commands);
             }
-            if !commands.is_empty() {
-                let _ = commands.apply(self);
+            if !commands.is_empty()
+                && let Err(err) = commands.apply(self)
+            {
+                eprintln!("[ECS] observer deferred Commands::apply failed: {err:#}");
+                debug_assert!(false, "observer Commands::apply failed: {err:#}");
             }
         }
     }

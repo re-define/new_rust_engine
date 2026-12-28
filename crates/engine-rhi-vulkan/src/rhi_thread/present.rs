@@ -2,6 +2,7 @@
 
 use crate::convert::{vk_extent2d, vk_image};
 use crate::swapchain::VulkanSwapchain;
+use anyhow::{Result, bail};
 use ash::vk;
 use engine_rhi::{AcquireStatus, Extent2D, ImageHandle};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,12 +18,13 @@ pub(super) fn unpack_extent(packed: u64) -> [u32; 2] {
 }
 
 /// Coalesced swapchain resize + safe bounded-timeout acquire (never freezes on drag-resize).
+/// Propagates fatal `VK_ERROR_DEVICE_LOST` so the RHI thread faults cleanly instead of spinning.
 pub(super) fn acquire_swapchain_image(
     sc: &mut VulkanSwapchain,
     desired_extent: &AtomicU64,
     need_recreate: &mut bool,
     img_avail_sem: vk::Semaphore,
-) -> Option<(u32, vk::Image, vk::Extent2D)> {
+) -> Result<Option<(u32, vk::Image, vk::Extent2D)>> {
     let wanted = unpack_extent(desired_extent.load(Ordering::Acquire));
     let want_valid = wanted[0] > 0 && wanted[1] > 0;
     let ext_changed = want_valid && (wanted[0] != sc.extent.width || wanted[1] != sc.extent.height);
@@ -38,7 +40,11 @@ pub(super) fn acquire_swapchain_image(
                 // Window minimized (0x0) -> skip presenting cleanly until restored
                 *need_recreate = true;
             }
-            Err(_) => {
+            Err(err) => {
+                if err.downcast_ref::<vk::Result>().copied() == Some(vk::Result::ERROR_DEVICE_LOST)
+                {
+                    return Err(err);
+                }
                 // Transient mid-drag Win32 surface mismatch -> retry cleanly next frame
                 *need_recreate = true;
             }
@@ -50,7 +56,7 @@ pub(super) fn acquire_swapchain_image(
         || sc.extent.width == 0
         || sc.extent.height == 0
     {
-        return None;
+        return Ok(None);
     }
 
     match sc.acquire_next_image(img_avail_sem) {
@@ -58,7 +64,11 @@ pub(super) fn acquire_swapchain_image(
             if suboptimal {
                 *need_recreate = true;
             }
-            Some((index, sc.vk_images[index as usize], vk_extent2d(sc.extent)))
+            Ok(Some((
+                index,
+                sc.vk_images[index as usize],
+                vk_extent2d(sc.extent),
+            )))
         }
         AcquireStatus::OutOfDate => {
             let target = if want_valid {
@@ -66,19 +76,38 @@ pub(super) fn acquire_swapchain_image(
             } else {
                 [sc.extent.width.max(1), sc.extent.height.max(1)]
             };
-            if matches!(sc.recreate(target), Ok(true)) {
-                if let AcquireStatus::Image { index, .. } = sc.acquire_next_image(img_avail_sem) {
-                    return Some((index, sc.vk_images[index as usize], vk_extent2d(sc.extent)));
+            match sc.recreate(target) {
+                Ok(true) => match sc.acquire_next_image(img_avail_sem) {
+                    AcquireStatus::Image { index, .. } => Ok(Some((
+                        index,
+                        sc.vk_images[index as usize],
+                        vk_extent2d(sc.extent),
+                    ))),
+                    AcquireStatus::DeviceLost => {
+                        bail!("Vulkan device lost during swapchain re-acquire")
+                    }
+                    AcquireStatus::OutOfDate | AcquireStatus::Timeout => Ok(None),
+                },
+                Ok(false) => {
+                    *need_recreate = true;
+                    Ok(None)
                 }
-            } else {
-                *need_recreate = true;
+                Err(err) => {
+                    if err.downcast_ref::<vk::Result>().copied()
+                        == Some(vk::Result::ERROR_DEVICE_LOST)
+                    {
+                        return Err(err);
+                    }
+                    *need_recreate = true;
+                    Ok(None)
+                }
             }
-            None
         }
         AcquireStatus::Timeout => {
             // Mid-drag timeout: skip this frame's present cleanly without hanging!
-            None
+            Ok(None)
         }
+        AcquireStatus::DeviceLost => bail!("Vulkan device lost during swapchain acquire"),
     }
 }
 

@@ -29,6 +29,9 @@ impl VirtualTextureSystem {
         completed_tl: u64,
         budgets: PageBudgets,
     ) -> Result<(Vec<StagingCopyCmd>, Vec<StagingImageCopyCmd>)> {
+        for pool in &mut self.pools {
+            pool.reclaim_retired_tiles(completed_tl);
+        }
         let mut images = self.stage_direct(staging)?;
         let mut tiles = TileUploads {
             staging,

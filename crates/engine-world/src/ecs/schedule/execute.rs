@@ -590,14 +590,13 @@ unsafe fn execute_node_disjoint(
         }
     }
 
-    // Bind Resources (mutable singleton or shared read across all matching batches).
+    // Bind read-only singleton resources and sparse storages across all matching batches.
+    // Mutable singleton resources (`res_writes`) cannot be aliased across multiple batches
+    // simultaneously, so they are bound per batch in the serial execution path below.
     for &ty in &access.res_writes {
         if let Some(&ptr) = storage.resources.get(&ty) {
             let slot: &mut ResourceSlot = unsafe { &mut *ptr.0 };
             slot.ticks.changed = tick;
-            if let Some(batch) = batches.first_mut() {
-                batch.res_writes.push((ty, &mut *slot.value));
-            }
         }
     }
     for &ty in &access.res_reads {
@@ -629,6 +628,7 @@ unsafe fn execute_node_disjoint(
     let slot_index = slice.slot_index;
 
     if let Some(pool) = pool
+        && access.res_writes.is_empty()
         && count > 1
         && total_rows >= 256
     {
@@ -655,7 +655,13 @@ unsafe fn execute_node_disjoint(
             slice.commands.append(&mut cmd);
         }
     } else {
-        for batch in batches {
+        for mut batch in batches {
+            for &ty in &access.res_writes {
+                if let Some(&ptr) = storage.resources.get(&ty) {
+                    let slot: &mut ResourceSlot = unsafe { &mut *ptr.0 };
+                    batch.res_writes.push((ty, &mut *slot.value));
+                }
+            }
             let mask = batch.contention;
             if let Some(m) = mask {
                 m.enter(slot_index);

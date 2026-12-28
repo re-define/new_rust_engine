@@ -613,7 +613,8 @@ impl VirtualTextureSystem {
                         if let Some((_, mip, _, _)) = unpack_svt_tile_key(k) {
                             p.lru.remove(k, mip, lease.last_used_timeline);
                         }
-                        p.free_tiles.push(lease.physical_page);
+                        p.pending_free_tiles
+                            .push_back((retire_timeline, lease.physical_page));
                     }
                 }
                 let start = page_base as usize;

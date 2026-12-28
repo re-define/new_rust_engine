@@ -666,6 +666,10 @@ impl crate::RhiDevice for MockRhiDevice {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn retire_sampled_image(&self, _slot: u32, _retire_timeline: u64) {}
+
+    fn retire_storage_image(&self, _slot: u32, _retire_timeline: u64) {}
+
     fn immediate_submit(&self, record: &mut dyn FnMut(&dyn ImmediateEncoder)) -> Result<()> {
         let enc = MockImmediateEncoder::new();
         record(&enc);

@@ -3,7 +3,9 @@
 use super::abi::storage;
 use super::build::{AccelerationBuild, Build, TopBuild};
 use crate::convert::vk_buffer;
-use crate::{BufferUsage, GpuBuffer, MemoryClass, MemoryLocation, VulkanDevice};
+use crate::{
+    BufferUsage, DeferredDeletionQueue, GpuBuffer, MemoryClass, MemoryLocation, VulkanDevice,
+};
 use anyhow::{Context, Result};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
@@ -61,13 +63,13 @@ impl RayTopLevel {
         slot: &mut Option<Self>,
         min_capacity: usize,
         allocate_cpu_input: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<Self>> {
         let khr = d.rt_khr.as_ref().context("ray queries unavailable")?;
         let needs_realloc = slot
             .as_ref()
             .is_none_or(|s| s.capacity < min_capacity || (allocate_cpu_input && s.input.is_none()));
         if !needs_realloc {
-            return Ok(());
+            return Ok(None);
         }
         let capacity = min_capacity.max(1).next_power_of_two();
         let input = if allocate_cpu_input {
@@ -109,7 +111,7 @@ impl RayTopLevel {
         };
         d.validation
             .acceleration(handle, storage_buf.handle, "TLAS");
-        *slot = Some(Self {
+        let replaced = slot.replace(Self {
             input,
             scratch,
             storage: storage_buf,
@@ -118,7 +120,7 @@ impl RayTopLevel {
             capacity,
             built_count: None,
         });
-        Ok(())
+        Ok(replaced)
     }
 
     /// CPU-uploaded TLAS build (used by tests, standard KHR fallback, and far-field TLAS).
@@ -128,7 +130,7 @@ impl RayTopLevel {
         items: &[RayInstance],
     ) -> Result<AccelerationBuild> {
         let khr = d.rt_khr.as_ref().context("ray queries unavailable")?;
-        Self::ensure_allocated(d, slot, items.len(), true)?;
+        let _ = Self::ensure_allocated(d, slot, items.len(), true)?;
         let s = slot.as_mut().unwrap();
         let input = s.input.as_mut().unwrap();
         input.write_mapped(0, bytemuck::cast_slice(items))?;
@@ -152,15 +154,20 @@ impl RayTopLevel {
     ///
     /// When `refit_from` is `Some((src_handle, src_count))` and `src_count == count > 0`,
     /// emits `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR` from `src_handle` into `slot`.
+    /// Any replaced TLAS allocation is retired safely through `deletions` at `retire_tl`.
     pub fn prepare_from_gpu_buffer(
         d: &Arc<VulkanDevice>,
         slot: &mut Option<Self>,
         instances_bda: u64,
         count: u32,
         refit_from: Option<(vk::AccelerationStructureKHR, u32)>,
+        retire_tl: u64,
+        deletions: &DeferredDeletionQueue,
     ) -> Result<(AccelerationBuild, bool)> {
         let khr = d.rt_khr.as_ref().context("ray queries unavailable")?;
-        Self::ensure_allocated(d, slot, count as usize, false)?;
+        if let Some(old) = Self::ensure_allocated(d, slot, count as usize, false)? {
+            deletions.push(retire_tl, old);
+        }
         let s = slot.as_mut().unwrap();
         let (src, update) = match refit_from {
             Some((src_handle, src_count))
