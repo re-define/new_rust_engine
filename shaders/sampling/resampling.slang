@@ -1,6 +1,6 @@
 #ifndef SAMPLING_RESAMPLING_INCLUDED
 #define SAMPLING_RESAMPLING_INCLUDED
-#include "reservoir.slang"
+#include "sampling/reservoir.slang"
 
 // Limit represented samples before multiplying W. Clamping just the
 // count after the merge would artificially amplify the reused path.

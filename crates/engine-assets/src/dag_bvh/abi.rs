@@ -7,7 +7,7 @@ pub const MAX_CLUSTER_BONE_INFLUENCES: usize = 12;
 pub const MAX_BRICKS_PER_VOXEL_CLUSTER: usize = 16;
 pub const MESHLET_FLAG_VOXEL_BRICKS: u32 = 1 << 0;
 
-/// 64-byte (exact 1× L2 cache line) GPU 8-way BVH Node (`shaders/common.slang::GpuBvhNode`)
+/// 64-byte (exact 1× L2 cache line) GPU 8-way BVH Node (`shaders/core/common.slang::GpuBvhNode`)
 /// with exact local AABB + 32-bit `bone_mask` for official UE `SkinClusterBounds` node culling!
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -55,7 +55,7 @@ impl GpuBvhNode {
     }
 }
 
-/// Slim 32-byte GPU Nanite Cluster DAG Group (`shaders/common.slang::GpuClusterGroup`).
+/// Slim 32-byte GPU Nanite Cluster DAG Group (`shaders/core/common.slang::GpuClusterGroup`).
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuClusterGroup {
@@ -94,7 +94,7 @@ pub struct BakedMeshlet {
     pub bone_influence_count: u32,
 }
 
-/// 64-byte (exact 1× L2 cache line) GPU Unified Nanite Cluster (`shaders/common.slang::GpuMeshlet`) —
+/// 64-byte (exact 1× L2 cache line) GPU Unified Nanite Cluster (`shaders/core/common.slang::GpuMeshlet`) —
 /// represents EITHER a Triangle Meshlet (`flags & MESHLET_FLAG_VOXEL_BRICKS == 0`) OR a Voxel Brick
 /// Cluster (`flags & MESHLET_FLAG_VOXEL_BRICKS != 0`) inside a 64 KiB Root / 128 KiB Streaming page!
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -185,7 +185,7 @@ impl GpuMeshlet {
 }
 
 /// 32-byte (exact 1/2 L2 cache line) Official UE Sparse `4×4×4` 64-Bit Voxel Brick
-/// (`shaders/common.slang::GpuVoxelBrick`): stores bit-reversed 64-bit `ReverseBrickBits` for
+/// (`shaders/core/common.slang::GpuVoxelBrick`): stores bit-reversed 64-bit `ReverseBrickBits` for
 /// 1-shift DDA hit testing + packed `bounds_packed`, `joint_idx`, and `cell_count`!
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -227,7 +227,7 @@ impl GpuVoxelBrick {
     }
 }
 
-/// 24-byte compact occupied cell record inside a `GpuVoxelBrick` (`shaders/common.slang::GpuVoxelCell`).
+/// 24-byte compact occupied cell record inside a `GpuVoxelBrick` (`shaders/core/common.slang::GpuVoxelCell`).
 /// Carries the FULL fitted `TSGGX` Normal Distribution (`AvgNormal` + `ndf_alpha` in `packed_normal`)
 /// plus ray coverage, material AO, class and quantized UV.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]

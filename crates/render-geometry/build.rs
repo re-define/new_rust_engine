@@ -2,26 +2,43 @@ use engine_shader_build::{ShaderTarget, compile_crate_shaders};
 
 fn main() {
     let targets = [
-        ShaderTarget::cs("gpu_scene_scatter"),
-        ShaderTarget::cs("cull_frustum"),
-        ShaderTarget::cs("hiz_build"),
-        ShaderTarget::cs("cluster_instances"),
-        ShaderTarget::cs("cluster_bvh"),
-        ShaderTarget::cs("cluster_occlusion"),
-        ShaderTarget::cs("cluster_soft_rast").precise(),
-        ShaderTarget::cs_entry("cluster_soft_rast_audit", "cluster_soft_rast", "cs_audit")
-            .precise(),
-        ShaderTarget::cs("cluster_tess_rast").precise(),
-        ShaderTarget::cs_entry("tess_seed_occluded", "tess_patch_split", "cs_seed_occluded"),
-        ShaderTarget::cs_entry("tess_init_split_args", "tess_patch_split", "cs_init_args"),
-        ShaderTarget::cs_entry("tess_patch_split", "tess_patch_split", "cs_patch_split").precise(),
-        ShaderTarget::cs("tess_patch_rasterize").precise(),
-        ShaderTarget::cs("brick_depth_prefix"),
-        ShaderTarget::cs("brick_depth_scatter"),
-        ShaderTarget::cs("brick_soft_rast"),
+        ShaderTarget::cs("geometry/gpu_scene_scatter"),
+        ShaderTarget::cs("geometry/cull_frustum"),
+        ShaderTarget::cs("geometry/hiz_build"),
+        ShaderTarget::cs("geometry/cluster_instances"),
+        ShaderTarget::cs("geometry/cluster_bvh"),
+        ShaderTarget::cs("geometry/cluster_occlusion"),
+        ShaderTarget::cs("geometry/cluster_soft_rast").precise(),
+        ShaderTarget::cs_entry(
+            "cluster_soft_rast_audit",
+            "geometry/cluster_soft_rast",
+            "cs_audit",
+        )
+        .precise(),
+        ShaderTarget::cs("geometry/cluster_tess_rast").precise(),
+        ShaderTarget::cs_entry(
+            "tess_seed_occluded",
+            "geometry/tess_patch_split",
+            "cs_seed_occluded",
+        ),
+        ShaderTarget::cs_entry(
+            "tess_init_split_args",
+            "geometry/tess_patch_split",
+            "cs_init_args",
+        ),
+        ShaderTarget::cs_entry(
+            "tess_patch_split",
+            "geometry/tess_patch_split",
+            "cs_patch_split",
+        )
+        .precise(),
+        ShaderTarget::cs("geometry/tess_patch_rasterize").precise(),
+        ShaderTarget::cs("geometry/brick_depth_prefix"),
+        ShaderTarget::cs("geometry/brick_depth_scatter"),
+        ShaderTarget::cs("geometry/brick_soft_rast"),
         ShaderTarget::raster(
             "GEOMETRY_VIS_VERT",
-            "geometry_vis",
+            "geometry/geometry_vis",
             "vs_main",
             "vertex",
             "geometry_vis.vert",
@@ -29,7 +46,7 @@ fn main() {
         ),
         ShaderTarget::raster(
             "GEOMETRY_VIS_FRAG",
-            "geometry_vis",
+            "geometry/geometry_vis",
             "fs_main",
             "fragment",
             "geometry_vis.frag",
@@ -37,7 +54,7 @@ fn main() {
         ),
         ShaderTarget::raster(
             "GEOMETRY_VIS_OPAQUE_FRAG",
-            "geometry_vis",
+            "geometry/geometry_vis",
             "fs_opaque",
             "fragment",
             "geometry_vis_opaque.frag",
@@ -45,7 +62,7 @@ fn main() {
         ),
         ShaderTarget::raster(
             "CLUSTER_MESH_MESH",
-            "cluster_mesh",
+            "geometry/cluster_mesh",
             "ms_main",
             "mesh",
             "cluster_mesh.mesh",
@@ -53,7 +70,7 @@ fn main() {
         ),
         ShaderTarget::raster(
             "CLUSTER_OPAQUE_MESH",
-            "cluster_mesh",
+            "geometry/cluster_mesh",
             "ms_opaque",
             "mesh",
             "cluster_opaque.mesh",
@@ -61,7 +78,7 @@ fn main() {
         ),
         ShaderTarget::raster(
             "VIS_TRI_FRAG",
-            "vis_tri_frag",
+            "geometry/vis_tri_frag",
             "fs_main",
             "fragment",
             "vis_tri.frag",
@@ -69,7 +86,7 @@ fn main() {
         ),
         ShaderTarget::raster(
             "VIS_TRI_AUDIT_FRAG",
-            "vis_tri_frag",
+            "geometry/vis_tri_frag",
             "fs_audit",
             "fragment",
             "vis_tri_audit.frag",
@@ -77,7 +94,7 @@ fn main() {
         ),
         ShaderTarget::raster(
             "VIS_OPAQUE_FRAG",
-            "vis_tri_frag",
+            "geometry/vis_tri_frag",
             "fs_opaque",
             "fragment",
             "vis_opaque.frag",
@@ -85,7 +102,7 @@ fn main() {
         ),
         ShaderTarget::raster(
             "VIS_OPAQUE_AUDIT_FRAG",
-            "vis_tri_frag",
+            "geometry/vis_tri_frag",
             "fs_opaque_audit",
             "fragment",
             "vis_opaque_audit.frag",
@@ -93,7 +110,7 @@ fn main() {
         ),
         ShaderTarget::raster(
             "BRICK_MESH_MESH",
-            "brick_mesh",
+            "geometry/brick_mesh",
             "ms_main",
             "mesh",
             "brick_mesh.mesh",
@@ -101,7 +118,7 @@ fn main() {
         ),
         ShaderTarget::raster(
             "BRICK_FRAG_FRAG",
-            "brick_frag",
+            "geometry/brick_frag",
             "fs_main",
             "fragment",
             "brick_frag.frag",

@@ -49,17 +49,17 @@ crates/render-lighting/
 ## 3. 核心算法与数学公式
 
 ### 3.1 Hillaire 物理大气无穷散射闭合与 Jimenez 余弦加权 GTAO
-- **多重散射各向同性闭合（`sky_atmosphere.slang`）**：在 $R_b = 6360\text{ km}, R_t = 6460\text{ km}$ 球壳大气内沿 16 个球面 Fibonacci 方向积分二次内散射 $L_2$ 与散射转移因子 $f_{\text{ms}}$，按几何级数求和闭合高阶散射：
+- **多重散射各向同性闭合（`shaders/lighting/sky_atmosphere.slang`）**：在 $R_b = 6360\text{ km}, R_t = 6460\text{ km}$ 球壳大气内沿 16 个球面 Fibonacci 方向积分二次内散射 $L_2$ 与散射转移因子 $f_{\text{ms}}$，按几何级数求和闭合高阶散射：
   $$\Psi_{\text{ms}} = \frac{L_2}{\max(1 - 0.92\,f_{\text{ms}},\ 0.08)}$$
-- **GTAO 解析视界余弦积分（`gtao_pass.slang`）**：每像素 2 条 IGN 旋转切片 $\times$ 两侧 3 步二次步进（含薄壁厚度衰减），对法线投影倾角 $n$ 与左右最大仰角 $(h_1, h_2)$ 求精确解析积分：
+- **GTAO 解析视界余弦积分（`shaders/lighting/gtao_pass.slang`）**：每像素 2 条 IGN 旋转切片 $\times$ 两侧 3 步二次步进（含薄壁厚度衰减），对法线投影倾角 $n$ 与左右最大仰角 $(h_1, h_2)$ 求精确解析积分：
   $$\text{AO}_{\text{slice}} = \frac{1}{4}\Big(-\cos(2h_1 - n) + \cos n + 2h_1\sin n - \cos(2h_2 - n) + \cos n + 2h_2\sin n\Big)$$
 
-### 3.2 24 级联空间哈希 `WorldCache`（`world_cache*.slang`）
+### 3.2 24 级联空间哈希 `WorldCache`（`shaders/lighting/world_cache/world_cache*.slang`）
 - 基础体素宽 $w_0 = 0.128\text{ m}$，级联层宽 $w_l = 0.128 \cdot 2^l$（$l \in [0, 23]$）：
   $$l = \operatorname{clamp}\!\left(\left\lfloor \frac{1}{2}\log_2\!\left(\frac{\|\mathbf{p}\|^2}{2.56^2}\right) \right\rfloor,\ 0,\ 23\right)$$
 - 采用毫米级整数锚点哈希与 4 步线性探测 XXHash32 目录表；哈希键内编码法线量化方向与局部平面有向偏移扇区版本号 `worldTag`，从键空间隔离薄墙正反两面，消除空间哈希穿墙漏光；新分配格优先继承上一级粗父级联辐照度实现零黑斑冷启动。
 
-### 3.3 球面雅可比视差方向缓存与 `Gi12` 恒定 64 射线 PDF 分裂（`probe_volume.slang`, `gi_*.slang`）
+### 3.3 球面雅可比视差方向缓存与 `Gi12` 恒定 64 射线 PDF 分裂（`shaders/lighting/radiance/probe_volume.slang`, `shaders/lighting/gi/gi_*.slang`）
 - **方向探针视差雅可比修正**：复用相邻探针命中距离 $t$、重投影距离 $h$ 与探针间距尺度 $R$ 时，乘以球面立体角雅可比修正权 $c = t^2 / (R h)$ 抑制近场几何视差扭曲。
 - **`Gi12` 恒定工作量重要性分裂（`GiScheduleRays`）**：融合上一帧时间亮度先验、远场 `DirectionalCache` 与接收面 L2 余弦瓣密度后，选出 PDF 最高的 **16 个立体角格点各 1 拆 4**（产生 64 条精细子射线），同时**停用 PDF 最低的 48 个格点**，使每个 $8\times 8$ 探针在零可变长度发散的前提下严格保持 $64 - 16 - 48 + 16\times 4 = \mathbf{64}$ 条射线；首跳命中后按俄罗斯轮盘赌 $p_{\text{rr}} = \operatorname{clamp}(\max_{\text{rgb}}(\rho_d), 0, 0.75)$ 追踪余弦加权二次漫反射弹射。
 

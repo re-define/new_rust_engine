@@ -35,12 +35,12 @@ crates/render-post/
 
 ## 3. 核心算法与数学公式
 
-### 3.1 GCS 感知压缩空间 5-Tap Catmull-Rom TAA 与单帧反向抖动豁免（`post_taa_aces.slang`）
+### 3.1 GCS 感知压缩空间 5-Tap Catmull-Rom TAA 与单帧反向抖动豁免（`shaders/post/post_taa_aces.slang`）
 - **GCS 压缩感知空间**：所有邻域均值/标准差统计与历史混合均在有界感知压缩域内运算，解码时精确逆映射，防止单个高动态范围高光纹素吞噬边缘几何抗锯齿：
   $$\operatorname{GCS}(c) = \frac{c}{c + 0.17}, \qquad \operatorname{GCS}^{-1}(g) = \frac{0.17\,g}{1 - g}$$
 - **抗细高光拉锯闪烁状态机**：历史以 5-tap Catmull-Rom 双三次核采样；针对静止亚像素倒角高光，不仅将方差裁剪盒动态放宽至 $\gamma \in [1.25, 2.55]$，还将 32 个表面哈希桶、上一帧裁剪方向与对比度余量打包编码进 FP16 历史 `.a` 通道（值域 $[1, 64)$），对相邻反向亚像素抖动相位授予单帧裁剪豁免，彻底消除细金属棱线在静止镜头下的周期性明暗闪烁。
 
-### 3.2 64 桶截尾对数自动曝光（`auto_exposure.slang`）
+### 3.2 64 桶截尾对数自动曝光（`shaders/post/auto_exposure.slang`）
 半分辨率统计 $[-12, +12]\text{ EV}$ 共 24 档对数亮度直方图，切除最暗 $10\%$ 与最亮 $5\%$ 极端像素后计算加权对数均值 $E_{\text{target}}$，按非对称人眼暗/明适应速率推进：
 $$E_{t} = E_{\text{target}} + (E_{t-1} - E_{\text{target}})\exp(-k\,\Delta t), \qquad k = \begin{cases} 1.8, & \text{变亮} \\ 2.6, & \text{变暗} \end{cases}$$
 

@@ -34,17 +34,17 @@ crates/render-denoise/
 
 ## 3. 核心算法与数学公式
 
-### 3.1 半影方差扩张阴影时间钳制（`shaders/temporal.slang`）
+### 3.1 半影方差扩张阴影时间钳制（`shaders/denoise/temporal.slang`）
 对切平面相容度 `compatible > 0.6` 的重投影历史样本，利用 5-tap 十字邻域统计极值 $[s_{\min}, s_{\max}]$ 与一/二阶矩 $(\mu, m_2)$，构造自适应半影容差半径：
 $$r = 0.025 + 0.11\sqrt{\max(0,\ m_2 - \mu^2)}$$
 将历史阴影钳制在 $[s_{\min} - r,\ s_{\max} + r]$ 内，并将有效累积帧上限在高速屏幕运动（$> 2\text{ px}$）时收紧为 `4` 帧、静止时放宽至 `10` 帧。
 
-### 3.2 植被透射特化漫反射 À-Trous 核（`shaders/denoise_atrous.slang`）
+### 3.2 植被透射特化漫反射 À-Trous 核（`shaders/denoise/denoise_atrous.slang`）
 标准不透明表面的联合边缘停止权重为：
 $$w = k_{\Delta x} k_{\Delta y}\cdot \operatorname{saturate}(\mathbf{N}_0\cdot\mathbf{N}_q)^{16}\cdot \exp\!\big(-1.5\|\mathbf{P}_q - \mathbf{P}_0\|^2\big)$$
 对 `SHADING_FOLIAGE` 叶片接收体特化放宽双面次表面透射法线项为 $(0.25 + 0.75|\mathbf{N}_0\cdot\mathbf{N}_q|)\exp(-2.5\|\mathbf{P}_q - \mathbf{P}_0\|^2)$，防止树冠正反交错叶片因法线反向而无法平滑空间探针噪声。
 
-### 3.3 镜面虚像点视差重投影（`shaders/reflection_denoise.slang`）
+### 3.3 镜面虚像点视差重投影（`shaders/effects/reflection_denoise.slang`）
 光滑反射面（如积水柏油路）上的倒影并不附着于地面几何，而是位于反射平面下方的虚像深度处。设上一帧反射光线命中点为 $\mathbf{H}_{\text{old}}$（若被反射动态物体自身在屏幕内，还会叠加该物体的 3D 运动位移！），当前像素对应接收面点为 $\mathbf{P}_{\text{prev}}$、法线为 $\mathbf{N}$，则镜像对称虚像点为：
 $$\mathbf{P}_{\text{virt}} = \mathbf{H}_{\text{old}} - 2\mathbf{N}\Big((\mathbf{H}_{\text{old}} - \mathbf{P}_{\text{prev}})\cdot\mathbf{N}\Big)$$
 滤波器按 $\operatorname{smoothstep}(0.20, 0.46, \text{roughness})$ 在虚像投影 UV 与接收表面运动矢量 UV 之间平滑过渡；当移动行人走过静止水洼边缘导致虚像深度突变时，向 `DisocclusionMask` 写入 `7u << 13` 瞬态响应码，驱动下游 TAA 单帧释放陈旧倒影历史。

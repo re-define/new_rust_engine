@@ -1,4 +1,4 @@
-//! Map a linear work list to two-dimensional dispatches (dispatch_queue.slang).
+//! Map a linear work list to two-dimensional dispatches (`shaders/sampling/dispatch_queue.slang`).
 use engine_render_core::layout::draw_flags::DISPATCH_ROW_GROUPS;
 
 pub(crate) fn dispatch_groups(groups: u32) -> [u32; 3] {

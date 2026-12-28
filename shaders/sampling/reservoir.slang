@@ -1,6 +1,6 @@
 #ifndef SAMPLING_RESERVOIR_INCLUDED
 #define SAMPLING_RESERVOIR_INCLUDED
-#include "storage.slang"
+#include "sampling/storage.slang"
 
 // All weights use a single measure per stream (discrete IDs or solid
 // angle). No visibility or color can be recovered from the payload alone.

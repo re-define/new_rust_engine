@@ -11,7 +11,7 @@ pub struct VfxSystemId(pub u32);
 /// UE Niagara simulation execution target.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SimTarget {
-    /// Persistent GPU Compute particle pool (`niagara_sim.slang`) with forces, curl noise & collision bounce.
+    /// Persistent GPU Compute particle pool (`shaders/effects/niagara_sim.slang`) with forces, curl noise & collision bounce.
     #[default]
     GpuCompute,
     /// UE 5.10 Niagara Stateless analytic mode (lightweight deterministic bursts).

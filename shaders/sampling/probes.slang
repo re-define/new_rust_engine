@@ -1,6 +1,6 @@
 #ifndef SAMPLING_PROBES_INCLUDED
 #define SAMPLING_PROBES_INCLUDED
-#include "equal_area.slang"
+#include "sampling/equal_area.slang"
 
 // A coarse cell owns a square block of detail cells. The caller decides
 // whether the tile is screen-indexed or accessed through a sparse page.

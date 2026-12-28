@@ -8,7 +8,7 @@
 
 ## 1. 模块职责与系统定位
 
-`render-effects`（共编译 **25 个着色器目标**：21 Compute + 4 Raster，SSR 二次步进追踪器收敛至共享 `reflections_common.slang`，噪声收敛至 `noise.slang`）负责主表面光照解析后的所有高阶光学层、大气体积合成与粒子特效渲染：
+`render-effects`（共编译 **25 个着色器目标**：21 Compute + 4 Raster，SSR 二次步进追踪器收敛至共享 `shaders/effects/reflections_common.slang`，噪声收敛至 `shaders/core/noise.slang`）负责主表面光照解析后的所有高阶光学层、大气体积合成与粒子特效渲染：
 
 1. **三段式混合光线追踪反射与镜面相位空间 ReSTIR（`add_reflection_trace` + `ReflectionComposite`）**：融合二次步进 SSR、远场 `DirectionalCache` 与硬件 `RayQuery` + `WorldCache` 命中着色，并对中高粗糙度表面（`rough > 0.20`）启用截断 GGX 相位空间时空重采样（ReSTIR）。
 2. **原地更新 Snell 电介质折射透射（`Transmission`）**：波前分类后直接在 `SceneColorHdr` 上原地计算精确非偏振 Fresnel 透射、Beer-Lambert 体积吸收、最多 3 层透明穿透与闭合介质最多 2 次全内反射（TIR），省去整幅背景颜色拷贝。
@@ -40,17 +40,17 @@ crates/render-effects/
 
 ## 3. 核心算法与数学公式
 
-### 3.1 截断 GGX 相位空间 ReSTIR 反射（`restir_reflections.slang`）
+### 3.1 截断 GGX 相位空间 ReSTIR 反射（`shaders/effects/restir_reflections.slang`）
 为消除在不同法线/视线相邻像素间直接复用世界光线方向造成的雅可比失真，采样与时空水塘重采样（2 Sobol 候选 + 时间/空间 `ReuseBudget {2, 1}`）统一定义在截断 GGX 径向斜率 CDF 的二维随机数相位空间 $\mathbf{u} \in [0, 1)^2$ 上：
 $$\text{cdf} = 0.75\,u_y, \qquad r_{\text{slope}} = \frac{\text{cdf}}{1 - \text{cdf}}$$
 重采样胜出的相位坐标 $\mathbf{u}^*$ 被重新映射回**当前接收像素**自身的局部切线镜面标架再评估 BRDF 权重；最终 `ReflectionComposite` 仅替换被遮挡的天空高光差量 $\mathbf{c} \leftarrow \mathbf{c} + w_{\text{conf}}(\mathbf{L}_{\text{hit}} - \mathbf{L}_{\text{sky\_spec}})$。
 
-### 3.2 电介质 Fresnel 透射与 Beer-Lambert 吸收（`transmission.slang`, `dielectric.slang`）
+### 3.2 电介质 Fresnel 透射与 Beer-Lambert 吸收（`shaders/effects/transmission.slang`, `shaders/core/dielectric.slang`）
 由 Snell 定律计算折射角余弦 $\cos\theta_t = \sqrt{1 - \eta^2(1 - \cos^2\theta_i)}$（当根号内 $< 0$ 时触发全内反射 TIR），非偏振精确 Fresnel 透射率与介质内光程 $d$ 的 Beer-Lambert 衰减为：
 $$T = 1 - \frac{1}{2}(r_s^2 + r_p^2), \qquad \mathbf{A}(d) = \exp\!\big(-\min(80.0,\ \boldsymbol{\sigma}_a\,d)\big)$$
 薄介质（`thin == true`）不追踪内部体积网格，改用平行平板厚度横向偏移 `slabOffset` 直接采样后方场景。
 
-### 3.3 有限差分无散 3D Curl Noise 粒子湍流（`niagara_sim.slang`）
+### 3.3 有限差分无散 3D Curl Noise 粒子湍流（`shaders/effects/niagara_sim.slang`）
 对三维标量势向量场 $\boldsymbol{\Psi}(\mathbf{x}) = (\psi_1, \psi_2, \psi_3)$ 以中心差分计算旋度 $\nabla \times \boldsymbol{\Psi}$：
 $$\mathbf{v}_{\text{curl}} = \left(\frac{\partial \psi_3}{\partial y} - \frac{\partial \psi_2}{\partial z},\ \frac{\partial \psi_1}{\partial z} - \frac{\partial \psi_3}{\partial x},\ \frac{\partial \psi_2}{\partial x} - \frac{\partial \psi_1}{\partial y}\right)$$
 所得速度场恒满足散度 $\nabla \cdot \mathbf{v}_{\text{curl}} = 0$，赋予火花与烟雾真实的不可压缩流体涡旋感且不聚团塌缩。

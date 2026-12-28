@@ -1,6 +1,6 @@
 #ifndef SAMPLING_EMITTER_INCLUDED
 #define SAMPLING_EMITTER_INCLUDED
-#include "sequence.slang"
+#include "sampling/sequence.slang"
 
 // Expand one blue-noise rank into a 2x2 emitter sample block. The first
 // pair is antithetic. The second pair occupies the other two quadrants.

@@ -5,7 +5,7 @@
 //! - `RuntimeVirtualTexture` CPU page table, `(frame << 4) + mip` child-before-parent LRU
 //!   eviction, `DirtyPagesKeptMapped` in-place rebaking, and ancestor fallback propagation.
 //! - Shared `GpuRvtStamp` (64 B), `GpuRvtVolume` (96 B), and `GpuRvtVolumeTable` (400 B) ABI
-//!   matching `shaders/common.slang` and `shaders/rvt.slang`.
+//!   matching `shaders/core/common.slang` and `shaders/core/rvt.slang`.
 
 mod abi;
 mod world;

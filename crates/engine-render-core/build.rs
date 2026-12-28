@@ -37,70 +37,70 @@ fn main() {
         engine_shader_build::compile_crate_shaders_with_struct_checks(&[
             engine_shader_build::ShaderTarget::cs_entry(
                 "ray_scene_patch",
-                "ray_scene_update",
+                "raytracing/ray_scene_update",
                 "cs_patch_slots",
             ),
             engine_shader_build::ShaderTarget::cs_entry(
                 "ray_scene_clear",
-                "ray_scene_update",
+                "raytracing/ray_scene_update",
                 "cs_clear_slots",
             ),
             engine_shader_build::ShaderTarget::cs_entry(
                 "ray_scene_compact",
-                "ray_scene_update",
+                "raytracing/ray_scene_update",
                 "cs_compact_tlas",
             ),
             engine_shader_build::ShaderTarget::cs_entry(
                 "ray_scene_ptlas_emit",
-                "ray_scene_update",
+                "raytracing/ray_scene_update",
                 "cs_ptlas_emit",
             ),
             engine_shader_build::ShaderTarget::cs_entry(
                 "clas_clear_pages",
-                "clas_page_build",
+                "raytracing/clas_page_build",
                 "cs_clas_clear_pages",
             ),
             engine_shader_build::ShaderTarget::cs_entry(
                 "clas_prepare",
-                "clas_page_build",
+                "raytracing/clas_page_build",
                 "cs_clas_prepare",
             ),
             engine_shader_build::ShaderTarget::cs_entry(
                 "clas_prepare_templates",
-                "clas_page_build",
+                "raytracing/clas_page_build",
                 "cs_clas_prepare_templates",
             ),
             engine_shader_build::ShaderTarget::cs_entry(
                 "clas_plan_move",
-                "clas_page_build",
+                "raytracing/clas_page_build",
                 "cs_clas_plan_move",
             ),
             engine_shader_build::ShaderTarget::cs_entry(
                 "blas_select",
-                "ray_blas_assemble",
+                "raytracing/ray_blas_assemble",
                 "cs_blas_select",
             ),
             engine_shader_build::ShaderTarget::cs_entry(
                 "blas_plan_move",
-                "ray_blas_assemble",
+                "raytracing/ray_blas_assemble",
                 "cs_blas_plan_move",
             ),
             engine_shader_build::ShaderTarget::cs_entry(
                 "deform_select",
-                "ray_mega_deform",
+                "raytracing/ray_mega_deform",
                 "cs_deform_select",
             ),
             engine_shader_build::ShaderTarget::cs_entry(
                 "deform_skin",
-                "ray_mega_deform",
+                "raytracing/ray_mega_deform",
                 "cs_deform_skin",
             ),
             engine_shader_build::ShaderTarget::cs_entry(
                 "deform_publish",
-                "ray_mega_deform",
+                "raytracing/ray_mega_deform",
                 "cs_deform_publish",
             ),
-            engine_shader_build::ShaderTarget::cs("reset_indirect"),
+            engine_shader_build::ShaderTarget::cs("core/reset_indirect"),
         ]);
     });
 }

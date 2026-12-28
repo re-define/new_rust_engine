@@ -29,9 +29,11 @@ pub struct ShaderTarget {
 }
 
 impl ShaderTarget {
-    /// Compute shader with `source = name`, `entry = "cs_main"`.
-    pub fn cs(name: &'static str) -> Self {
-        Self::cs_entry(name, name, "cs_main")
+    /// Compute shader with `entry = "cs_main"`; `source` may include a subdirectory
+    /// (e.g. `"geometry/hiz_build"` -> symbol `HIZ_BUILD_COMP`, output `hiz_build.comp.spv`).
+    pub fn cs(source: &'static str) -> Self {
+        let name = source.rsplit('/').next().unwrap_or(source);
+        Self::cs_entry(name, source, "cs_main")
     }
 
     /// Compute shader with explicit source stem and entry point.
@@ -349,6 +351,11 @@ mod tests {
 
     #[test]
     fn output_stem_preserves_raster_vs_compute_extension() {
+        let nested = ShaderTarget::cs("geometry/hiz_build");
+        assert_eq!(nested.symbol, "HIZ_BUILD_COMP");
+        assert_eq!(nested.source, "geometry/hiz_build");
+        assert_eq!(nested.output, "hiz_build.comp.spv");
+
         let cs = ShaderTarget::cs("foo").output_stem("bar");
         assert_eq!(cs.output, "bar.comp.spv");
         let fs = ShaderTarget::raster("FS", "foo", "fs_main", "fragment", "foo.frag", &[])
@@ -359,8 +366,11 @@ mod tests {
     #[test]
     fn transitive_watches_ignore_missing_generated_headers() {
         let shader_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../shaders");
-        let watched = collect_transitive_shader_watches(&shader_dir, &[ShaderTarget::cs("hiz_build")]);
-        assert!(!watched.is_empty());
+        let watched = collect_transitive_shader_watches(
+            &shader_dir,
+            &[ShaderTarget::cs("geometry/hiz_build")],
+        );
+        assert!(watched.len() >= 2, "expected hiz_build and imported core.common");
         assert!(watched.iter().all(|p| p.is_file()));
         assert!(!watched.iter().any(|p| {
             p.file_name()

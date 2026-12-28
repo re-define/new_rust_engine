@@ -35,7 +35,7 @@ crates/render-material/
 
 ## 3. 核心算法与数学公式
 
-### 3.1 解析透视重心偏导与 2 次迭代位移重心逆解（`material_resolve.slang`, `tessellation.slang`）
+### 3.1 解析透视重心偏导与 2 次迭代位移重心逆解（`shaders/material/material_resolve.slang`, `shaders/geometry/tessellation.slang`）
 1. **解析重心与屏幕梯度（`computeAnalyticBary`）**：设裁剪空间三顶点逆 $w$ 为 $w_i^{-1} = 1 / c_{i,w}$，由 2D NDC 边矩阵求逆得线性斜率向量 $\mathbf{D}, \mathbf{E}$，透视权重 $\boldsymbol{\lambda} = \frac{\mathbf{w}_{\text{num}}}{\sum w_{\text{num}}}$ 的精确解析屏幕偏导为：
    $$\frac{\partial \boldsymbol{\lambda}}{\partial x} = \frac{\mathbf{D}_w - \boldsymbol{\lambda}\sum D_w}{\sum w_{\text{num}}}\cdot \frac{2}{W}, \qquad \frac{\partial \boldsymbol{\lambda}}{\partial y} = \frac{\mathbf{E}_w - \boldsymbol{\lambda}\sum E_w}{\sum w_{\text{num}}}\cdot \left(-\frac{2}{H}\right)$$
 2. **位移微表面逆投影重心求解（`computeDisplacedBary`）**：从像素 `(px, py)` 与 `VisBuffer64` 位移后深度 $z_{\text{rev}}$ 反投影得到模型局部 3D 点 $\mathbf{p}_{\text{px}}$，执行 2 次不动点迭代：
@@ -43,7 +43,7 @@ crates/render-material/
    - 估算标量位移高度 $h = \frac{(\mathbf{p}_{\text{px}} - \sum \mathbf{p}_i\,uvw_i)\cdot\mathbf{n}_{\text{interp}}}{\|\mathbf{n}_{\text{interp}}\|^2}$；
    - 沿各自顶点法线平移虚拟基底三角形 $\tilde{\mathbf{p}}_i = \mathbf{p}_i + h\,\mathbf{n}_i$ 更新投影，最终将右/下相邻像素视线与收敛切平面求交获得无接缝各向异性纹理梯度 `ddx, ddy`。
 
-### 3.2 16 B/px Slim GBuffer 紧凑布局（`shaders/common.slang`）
+### 3.2 16 B/px Slim GBuffer 紧凑布局（`shaders/core/common.slang`）
 - **`GBuf_Albedo`（`RGBA16F`，8 B/px）**：`.rgb` 存储反照率（`Emitter` 存 HDR 自发光），`.a` 紧凑打包着色模型与金属度：`float(shading_model) + saturate(metallic) * 0.95`。
 - **`GBuf_Normal`（`RGBA16F`，8 B/px）**：`.xy` 为八面体编码世界法线 `octEncode(N)`，`.z` 为经法线方差（Toksvig / SGGX）滤波后的粗糙度 `clamp(roughness, 0.08, 0.99)`，`.w` 区分天空哨兵（`-1.0`）、普通网格（`0.0`）与体素 SGGX 各向异性因子（`> 0`）。
 - 世界空间位置完全由 `VisBuffer64` 高 32 位深度按需重建，较传统 40 B/px GBuffer 降低 **60% 显存带宽**。

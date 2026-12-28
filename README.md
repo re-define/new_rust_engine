@@ -69,7 +69,7 @@ cargo test -p engine-gpu-tests --no-run
 
 ## 文档与 Agent 工程规范导航
 
-- [**`AGENTS.md`**](AGENTS.md)：AI Agent 架构重构十条铁律（100% 新接口迁移核查、冗余代码与零行为变更专项清理、文件与函数粒度拆分、拒绝过度防御、严控环境变量、高信噪比测试简化、同步更新相关文档、远端推送与构建缓存清理）。
+- [**`AGENTS.md`**](AGENTS.md)：AI Agent 架构重构十一条铁律（100% 新接口迁移核查、冗余代码与零行为变更专项清理、文件与函数粒度拆分、着色器按功能与用途分层分类、拒绝过度防御、严控环境变量、高信噪比测试简化、同步更新相关文档、远端推送与构建缓存清理）。
 - [**`docs/README.md`**](docs/README.md)：技术文档总目录（索引全部 34 个模块的详细手册）。
 - [**`docs/architecture.md`**](docs/architecture.md)：六层 34-Crate 系统架构、跨线程并发流水线与单帧端到端数据流。
 - [**`docs/data-structures-and-abi.md`**](docs/data-structures-and-abi.md)：内存池布局、二进制归档格式与 25 个跨语言 GPU C-ABI 精确字节字典。

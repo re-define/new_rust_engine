@@ -4,7 +4,7 @@
 //!
 //! Pure CPU/data crate (zero Vulkan/RHI dependency) so gameplay, UAF Animation Notifies,
 //! and scenes author and drive VFX cleanly while `render-effects` executes the GPU
-//! compute simulation (`niagara_sim.slang`) and HDR hardware rasterization (`niagara_render.slang`).
+//! compute simulation (`shaders/effects/niagara_sim.slang`) and HDR hardware rasterization (`shaders/effects/niagara_render.slang`).
 
 pub mod asset;
 pub mod gpu_types;

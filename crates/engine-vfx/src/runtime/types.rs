@@ -22,7 +22,7 @@ impl VfxInstanceHandle {
     }
 }
 
-/// Ribbon shader styling selector (matches `niagara_render.slang`).
+/// Ribbon shader styling selector (matches `shaders/effects/niagara_render.slang`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u32)]
 pub enum VfxRibbonStyle {

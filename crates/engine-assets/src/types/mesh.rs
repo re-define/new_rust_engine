@@ -355,7 +355,7 @@ impl Asset for PhysicsProxyAsset {
     const TYPE_NAME: &'static str = "PhysicsProxyAsset";
 }
 
-/// Slim 24-byte GPU static vertex matching `VertexData` in `shaders/common.slang`.
+/// Slim 24-byte GPU static vertex matching `VertexData` in `shaders/core/common.slang`.
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct GpuVertex {

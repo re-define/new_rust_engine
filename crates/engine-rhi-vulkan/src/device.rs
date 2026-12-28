@@ -145,6 +145,10 @@ impl VulkanDevice {
         validation: crate::ResourceValidation,
         mut request: Option<&mut dyn ExtensionRequest>,
     ) -> Result<Arc<Self>> {
+        // Serialize Vulkan loader initialization & instance extension enumeration across threads
+        // (prevents Windows `vulkan-1.dll` implicit-layer `VK_INCOMPLETE` races in parallel tests).
+        static LOADER_INIT_LOCK: Mutex<()> = Mutex::new(());
+        let _loader_guard = LOADER_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: Dynamically loads system Vulkan loader (`vulkan-1.dll` / `libvulkan.so` / `libMoltenVK.dylib`).
         let entry = unsafe { ash::Entry::load() }.context("load Vulkan loader via ash")?;
         let available_instance_exts =

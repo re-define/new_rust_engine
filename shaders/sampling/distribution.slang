@@ -1,6 +1,6 @@
 #ifndef SAMPLING_DISTRIBUTION_INCLUDED
 #define SAMPLING_DISTRIBUTION_INCLUDED
-#include "sequence.slang"
+#include "sampling/sequence.slang"
 float lightLuma(float3 v) { return dot(v,float3(0.2126,0.7152,0.0722)); }
 
 // A density need not integrate to one. Keep its measure and normalizer

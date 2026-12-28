@@ -96,7 +96,7 @@ pub fn next_bias(bias: f32, visible: usize, locked: usize, capacity: u32) -> f32
     (bias + 0.2 * (visible as f32 / capacity as f32 - 0.95)).clamp(0.0, 4.0)
 }
 
-/// 64-byte GPU Virtual Texture Descriptor matching `GpuVtDescriptor` in `shaders/virtual_texture.slang`.
+/// 64-byte GPU Virtual Texture Descriptor matching `GpuVtDescriptor` in `shaders/core/virtual_texture.slang`.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuVtDescriptor {

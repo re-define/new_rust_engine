@@ -1,4 +1,4 @@
-#include "specular_path.slang"
+#include "effects/specular_path.slang"
 #include "sampling/phase.slang"
 
 void samplingContracts(uint* test) {

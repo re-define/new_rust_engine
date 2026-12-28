@@ -1,6 +1,6 @@
 #ifndef SAMPLING_PHASE_INCLUDED
 #define SAMPLING_PHASE_INCLUDED
-#include "resampling.slang"
+#include "sampling/resampling.slang"
 
 struct PhaseSampler {
     Reservoir<uint> state;

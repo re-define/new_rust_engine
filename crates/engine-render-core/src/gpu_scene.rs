@@ -331,7 +331,7 @@ impl GpuSceneCache {
     pub const MAX_SOFT_BRICKS: usize = 3_932_160; // 61,440 WGs (< 65,535 min Vulkan dispatch X) & fits 22-bit packVisBrick!
     pub const DEFERRED_CLUSTERS_BYTES: usize = Self::MAX_CLUSTERS * size_of::<[u32; 4]>();
     pub const UNSORTED_SOFT_BRICKS_BYTES: usize = Self::MAX_SOFT_BRICKS * size_of::<[u32; 4]>();
-    // Main and shadow views share the two-word triangle job encoding in common.slang.
+    // Main and shadow views share the two-word triangle job encoding in shaders/core/common.slang.
     const TRIANGLE_JOB_BYTES: usize = {
         assert!(Self::MAX_INSTANCES <= 1 << 17);
         assert!(Self::MAX_ASSEMBLY_PARTS < 1 << 15);

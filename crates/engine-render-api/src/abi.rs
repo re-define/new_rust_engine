@@ -16,7 +16,7 @@ use glam::{DVec3, Mat4, Vec3, Vec4};
 
 pub use engine_gpu_abi::FAR_SHADOW_MIN_RADIUS_M;
 
-/// 40-byte persistent Mesh Table Entry (`GpuMeshTableEntry` in `shaders/common.slang`).
+/// 40-byte persistent Mesh Table Entry (`GpuMeshTableEntry` in `shaders/core/common.slang`).
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuMeshTableEntry {
@@ -150,7 +150,7 @@ pub struct GpuMaterial {
 
 /// 64-byte (1x L2 cache line) persistent `GpuOnly` Nanite Assembly Part transform record
 /// (`AssemblyTransforms` SSBO), shared ONCE per unique `NaniteAssemblyAsset` across all GPU instances!
-/// Matches `GpuAssemblyPart` in `shaders/common.slang`.
+/// Matches `GpuAssemblyPart` in `shaders/core/common.slang`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuAssemblyPart {
@@ -166,7 +166,7 @@ pub struct GpuAssemblyPart {
 }
 
 /// 96-byte persistent `GpuOnly` GPUScene Instance with native zero-flattening Nanite Assembly
-/// slice indexing (`assembly_slice`), matching `GpuDrawInstance` in `shaders/common.slang`.
+/// slice indexing (`assembly_slice`), matching `GpuDrawInstance` in `shaders/core/common.slang`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuDrawInstance {
@@ -246,7 +246,7 @@ impl GpuDrawInstance {
 }
 
 /// 100-byte tightly packed (zero dead padding) dirty patch record scattered into persistent
-/// `GpuOnly` `instances_gpu_buf` by `gpu_scene_scatter.slang`.
+/// `GpuOnly` `instances_gpu_buf` by `shaders/geometry/gpu_scene_scatter.slang`.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuInstancePatch {
@@ -255,7 +255,7 @@ pub struct GpuInstancePatch {
 }
 
 /// 176-byte GPU Virtual Shadow Map (VSM) 5-Level Camera-Centered Clipmap Frame Descriptor
-/// matching `GpuVsmFrame` in `shaders/common.slang`.
+/// matching `GpuVsmFrame` in `shaders/core/common.slang`.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuVsmFrame {
@@ -266,7 +266,7 @@ pub struct GpuVsmFrame {
 }
 
 /// Per-frame visibility, depth bounds, shading bins and material inputs
-/// matching `GpuVisFrameDesc` in `shaders/common.slang`.
+/// matching `GpuVisFrameDesc` in `shaders/core/common.slang`.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuVisFrameDesc {
@@ -388,7 +388,7 @@ impl CameraSnapshot {
     }
 
     /// Extract 5 normalized infinite Reverse-Z camera frustum planes `(L, R, B, T, Near)` in
-    /// camera-relative world space for GPU-driven Compute Frustum Culling (`cull_frustum.slang`).
+    /// camera-relative world space for GPU-driven Compute Frustum Culling (`shaders/geometry/cull_frustum.slang`).
     pub fn frustum_planes(&self) -> [[f32; 4]; 6] {
         let m = self.proj_matrix_unjittered() * self.view_matrix();
         let row = |i: usize| Vec4::new(m.x_axis[i], m.y_axis[i], m.z_axis[i], m.w_axis[i]);

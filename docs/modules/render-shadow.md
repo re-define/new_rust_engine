@@ -35,15 +35,15 @@ crates/render-shadow/
 
 ## 3. 核心算法与数学公式
 
-### 3.1 `RayShadow` 太阳圆盘抖动与位移表面防自遮挡偏置（`ray_shadow.slang`）
+### 3.1 `RayShadow` 太阳圆盘抖动与位移表面防自遮挡偏置（`shaders/shadow/ray_shadow.slang`）
 - 对太阳角半径 $r_\odot$ 采用时空蓝噪声驱动的 Vogel 圆盘采样构造抖动光线 $\mathbf{d} = \operatorname{normalize}(\mathbf{L}_\odot + r_\odot\mathbf{u}_{\text{disk}})$；对非植被、非 Toon、非次表面的背光像素直接短路跳过发射。
 - 当接收表面材质含有 `MAT_FLAG_TESSELLATE_DISPLACE` 时（`VisBuffer64` 几何已经过曲面细分位移，而 TLAS 仍为基底网格），沿几何法线自动补偿最大正位移偏置 `disp_bias`，根除位移凸起自阴影伪影。
 
-### 3.2 VSM 静态/动态双切片缓存与溢出自愈（`vsm_*.slang`, `cluster_shadow_cull.slang`）
+### 3.2 VSM 静态/动态双切片缓存与溢出自愈（`shaders/shadow/vsm_*.slang`, `shaders/shadow/cluster_shadow_cull.slang`）
 - **无序 64-bit 静态签名**：`vsm_invalidate` 对落入虚拟页的静态实例计算可交换 `(Add, Xor)` 几何与 Alpha Cutout 版本哈希；相机平移滚动时 >95% 静态页直接复用上切片（`y + 0`），移动角色仅标记下切片（`y + 2048`）重绘并在 `VsmMerge` 中取 `max(static_depth, dynamic_depth)` 合成。
 - **零残缺阴影自愈（`ShadowCheck -> ShadowRetry`）**：若某帧极端特写导致近/远簇或体素砖块候选队列溢出，`cs_check` 立即作废被截断的间接参数并触发 `CARGS_SHADOW_RETRY` 退回常驻根簇割集重剔除，绝不让缺面阴影污染跨帧静态瓦片缓存。
 
-### 3.3 SMRT（Shadow Map Ray Tracing）接触硬化锥判据（`shadow_mask.slang`）
+### 3.3 SMRT（Shadow Map Ray Tracing）接触硬化锥判据（`shaders/shadow/shadow_mask.slang`）
 发射 6 条圆盘光线 $\times$ 3 步二次步进 $d_s = (s/3)^2 \frac{p_{\max}}{\tan\theta_\odot}$，按接触硬化半影锥判定遮挡：
 $$\|\mathbf{r}\|\cdot d_s \tan\theta_\odot \le 1.35\cdot \max\!\Big((z_{\text{occ}} - z_q)\tan\theta_\odot,\ 1.15\,\Delta_{\text{texel}}\Big)$$
 在 Clipmap 边界外平滑混入 12-tap Poisson PCF 远景级联，并叠乘 $55\text{ m}$ 内 4 步 `VisBuffer64` 屏幕空间微接触阴影。

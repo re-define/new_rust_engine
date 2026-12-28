@@ -36,7 +36,7 @@ impl RvtMaterialType {
     }
 }
 
-/// Dynamic GPU brush / decal overlay kind evaluated inside `cs_rvt_finalize` (`shaders/rvt_bake.slang`).
+/// Dynamic GPU brush / decal overlay kind evaluated inside `cs_rvt_finalize` (`shaders/material/rvt_bake.slang`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum RvtStampKind {
@@ -50,7 +50,7 @@ pub enum RvtStampKind {
     HeightSculpt = 3,
 }
 
-/// 64-byte GPU dynamic stamp / decal record matching `GpuRvtStamp` in `shaders/common.slang`.
+/// 64-byte GPU dynamic stamp / decal record matching `GpuRvtStamp` in `shaders/core/common.slang`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuRvtStamp {
@@ -182,7 +182,7 @@ impl GpuRvtStamp {
     }
 }
 
-/// 96-byte GPU descriptor for one active RVT volume (matches `GpuRvtVolume` in `shaders/common.slang`).
+/// 96-byte GPU descriptor for one active RVT volume (matches `GpuRvtVolume` in `shaders/core/common.slang`).
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuRvtVolume {

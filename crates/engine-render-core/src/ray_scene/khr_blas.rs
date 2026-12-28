@@ -74,7 +74,7 @@ fn build_khr_surface_data(
     build_khr_surface_data_slices(d, blas, &mesh.normals, &mesh.uvs, mesh.positions.len())
 }
 
-/// Evaluate CPU linear-blend skinning matching GPU `shaders/skinning.slang` for KHR dynamic BLAS refit.
+/// Evaluate CPU linear-blend skinning matching GPU `shaders/core/skinning.slang` for KHR dynamic BLAS refit.
 pub(super) fn skin_mesh_positions(mesh: &MeshAsset, palette: &[Mat4], out: &mut Vec<[f32; 3]>) {
     out.clear();
     out.reserve(mesh.positions.len());

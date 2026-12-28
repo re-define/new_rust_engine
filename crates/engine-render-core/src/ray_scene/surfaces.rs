@@ -16,7 +16,7 @@ impl Attribute {
     }
 }
 
-/// Shared with `RayGeometry` in `shaders/ray_coverage.slang` (32 B = exact half cache line).
+/// Shared with `RayGeometry` in `shaders/raytracing/ray_coverage.slang` (32 B = exact half cache line).
 /// - Mode 2 (`clusters == 0`): Standard KHR triangle BLAS (`uint32` indices, `[Attribute]` at `topology`).
 /// - Mode 3 (`clusters > 0`): Unified `.ndag` Deformed MegaGeometry (`DeformedClusterMeta*` at `indices`,
 ///   32 B `DeformedVertex*` at `positions`).

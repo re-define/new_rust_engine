@@ -22,7 +22,7 @@ const INITIAL_DIRTY_PATCHES: usize = 4_096;
 /// Initial capacity for dynamic 2× growing `skins_gpu_buf` (`8,192 × 64 B = 512 KiB`).
 const INITIAL_SKIN_MATRICES: usize = 8_192;
 
-/// Standard 20-byte Vulkan `VkDrawIndexedIndirectCommand` populated atomically by `cull_frustum.slang`.
+/// Standard 20-byte Vulkan `VkDrawIndexedIndirectCommand` populated atomically by `shaders/geometry/cull_frustum.slang`.
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct DrawIndexedIndirectCmd {
@@ -52,14 +52,14 @@ pub struct DynamicFrameBuffers {
     pub lights_buf: GpuBuffer,
     pub world_lights: GpuBuffer,
     pub world_light_grid: Arc<GpuBuffer>,
-    /// GPU-driven indirect draw commands populated atomically by Two-Pass `cull_frustum.slang`.
+    /// GPU-driven indirect draw commands populated atomically by Two-Pass `shaders/geometry/cull_frustum.slang`.
     pub draw_groups_buf: GpuBuffer,
     pub indirect_template_buf: GpuBuffer,
     pub indirect_main_buf: GpuBuffer,
     pub indirect_pass2_buf: GpuBuffer,
     pub indirect_near_buf: GpuBuffer,
     pub indirect_far_buf: GpuBuffer,
-    /// Compacted visible instance index tables written by `cull_frustum.slang` and read by vertex shaders.
+    /// Compacted visible instance index tables written by `shaders/geometry/cull_frustum.slang` and read by vertex shaders.
     pub visible_main_buf: Arc<GpuBuffer>,
     pub visible_pass2_buf: Arc<GpuBuffer>,
     /// 5-Level Virtual Shadow Map clipmap descriptor for this frame.

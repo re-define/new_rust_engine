@@ -32,7 +32,7 @@
 
 ### 3.1 `ShaderTarget` 编译目标描述符
 
-- `ShaderTarget::cs(name)` / `ShaderTarget::cs_entry(symbol, source, entry)`：定义 Compute 着色器入口；链式 `.precise()` 开启 `-fp-mode precise` 严格 IEEE-754 浮点模式（用于 24.8 定点软件光栅与 Nanite 细分拆分/光栅，杜绝跨阶段 FMA 收缩裂缝）；链式 `.define(key, value)` 直接透传 `-D KEY=VAL` 宏定义给 `slangc`（替代 10 个单行 `#define` 包装 `.slang` 文件）。
+- `ShaderTarget::cs(source)` / `ShaderTarget::cs_entry(symbol, source, entry)`：定义 Compute 着色器入口（`source` 为相对于 `shaders/` 的分类路径，如 `"geometry/hiz_build"`，`cs()` 自动提取末段文件名生成 `HIZ_BUILD_COMP` 与 `hiz_build.comp.spv`）；链式 `.precise()` 开启 `-fp-mode precise` 严格 IEEE-754 浮点模式（用于 24.8 定点软件光栅与 Nanite 细分拆分/光栅，杜绝跨阶段 FMA 收缩裂缝）；链式 `.define(key, value)` 直接透传 `-D KEY=VAL` 宏定义给 `slangc`（替代 10 个单行 `#define` 包装 `.slang` 文件）。
 - `ShaderTarget::raster(symbol, source, entry, stage, output, per_primitive)`：定义 `vertex` / `mesh` / `fragment` 阶段目标及需要打 `PerPrimitiveEXT` 修饰符的 `Location` 索引列表。
 
 ### 3.2 Vulkan Scalar Layout (`-fvk-use-scalar-layout`) 严格零填充规则
@@ -52,7 +52,7 @@ $$
 
 ### 4.1 传递着色器依赖闭包扫描与并行 `slangc` 调度
 
-1. **DFS 依赖扫描（`collect_transitive_shader_watches` / `emit_transitive_shader_watches`）**：从目标列表的根 `.slang` 文件出发，逐行解析 `#include "..."`（优先当前目录，回退至 `shaders/` 根目录）与 `import foo.bar;`（映射为 `shaders/foo/bar.slang`），**仅对物理存在的源码文件（`path.is_file()`）** 剥离 Windows `\\?\` Verbatim 前缀后输出 `cargo:rerun-if-changed=`，跳过生成于 `OUT_DIR` 的虚拟头文件 `engine_layout.slang` 与 `engine_structs.slang`，彻底消除增量构建 `build.rs` 永久脏化；同时 `ShaderTarget::output_stem` 严格按阶段输出 `.comp.spv`（Compute）与 `.spv`（Raster）。
+1. **DFS 依赖扫描（`collect_transitive_shader_watches` / `emit_transitive_shader_watches`）**：从目标列表的分类路径 `.slang` 文件出发（全仓 180 个着色器按功能与用途划分为 `core/`、`sampling/`、`raytracing/`、`geometry/`、`material/`、`shadow/`、`lighting/{,direct,world_cache,radiance,gi}/`、`denoise/`、`effects/`、`post/`、`tests/` 共 11 个顶层目录，根目录零平铺文件），逐行解析 `#include "..."`（优先当前目录，回退至 `shaders/` 根目录）与 `import foo.bar;`（映射为 `shaders/foo/bar.slang`），**仅对物理存在的源码文件（`path.is_file()`）** 剥离 Windows `\\?\` Verbatim 前缀后输出 `cargo:rerun-if-changed=`，跳过生成于 `OUT_DIR` 的虚拟头文件 `engine_layout.slang` 与 `engine_structs.slang`，彻底消除增量构建 `build.rs` 永久脏化；同时 `ShaderTarget::output_stem` 严格按阶段输出 `.comp.spv`（Compute）与 `.spv`（Raster）。
 2. **动态工作窃取多线程编译**：读取 `NUM_JOBS`（夹紧至 `1..=6`），在 `std::thread::scope` 内以共享 `AtomicUsize` 游标动态领取目标调用 `slangc`（消除重型光追着色器扎堆单线程的长尾失衡），并在工作线程内直接由内存中的 SPIR-V 字节完成 `reflect_push_constant_bytes` 反射：
    ```text
    slangc <src> [-fp-mode precise] [-D K=V ...] -I shaders -I <OUT_DIR> -target spirv -profile spirv_1_6 \

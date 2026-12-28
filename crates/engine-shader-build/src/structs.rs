@@ -1,7 +1,7 @@
 //! Single-source-of-truth Rust <-> Slang GPU struct ABI schema.
 //!
 //! Generates two synchronized artifacts into `OUT_DIR` during build:
-//! 1. `engine_structs.slang` — included by `shaders/common.slang` so shaders never hand-copy
+//! 1. `engine_structs.slang` — included by `shaders/core/common.slang` so shaders never hand-copy
 //!    host struct layouts.
 //! 2. `engine_struct_checks.rs` — included by `engine-render-core/src/snapshot.rs`, enforcing
 //!    compile-time `std::mem::size_of` and `std::mem::offset_of!` assertions for every field

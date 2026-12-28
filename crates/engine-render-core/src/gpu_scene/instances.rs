@@ -43,7 +43,7 @@ pub(super) fn history_key(id: EntityId, revision: u32) -> u32 {
 /// O(1) per-frame slot deduplicator for `GpuInstancePatch` scatter lists.
 ///
 /// Guarantees every `dst_slot` appears at most once per frame in `patches`, preventing
-/// parallel GPU threads in `GpuSceneDirtyScatterPass` (`gpu_scene_scatter.slang`) from
+/// parallel GPU threads in `GpuSceneDirtyScatterPass` (`shaders/geometry/gpu_scene_scatter.slang`) from
 /// performing torn 112-byte struct writes when a departing slot is tombstoned and reused
 /// by an incoming entity or static/HLOD page in the same frame.
 #[derive(Default)]

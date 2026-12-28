@@ -1,5 +1,5 @@
 //! GPU ABI structs shared between `engine-vfx` (CPU packet compiler), `engine-render-core`
-//! (frame snapshot & buffer uploads), and `shaders/niagara_*.slang` (GPU Compute & Raster).
+//! (frame snapshot & buffer uploads), and `shaders/effects/niagara_*.slang` (GPU Compute & Raster).
 
 use bytemuck::{Pod, Zeroable};
 
@@ -15,7 +15,7 @@ pub const GPU_VFX_MAX_SPAWN_BATCHES: u32 = 512;
 /// Max hardware-rasterized ribbon quads (blade slash arcs, lightning bolts, energy trails) per frame.
 pub const GPU_VFX_MAX_RIBBON_QUADS: u32 = 16_384;
 
-/// 64-byte cache-line-aligned persistent GPU particle record (`shaders/niagara_common.slang::GpuVfxParticle`).
+/// 64-byte cache-line-aligned persistent GPU particle record (`shaders/effects/niagara_common.slang::GpuVfxParticle`).
 /// Immutable emitter curves & force parameters live in the persistent GPU emitter table indexed by
 /// `meta[0] & 0xFFFF` (`emitter_slot`), shrinking the 65,536-particle pool from 13.0 MiB to 4.0 MiB.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -32,7 +32,7 @@ pub struct GpuVfxParticle {
 }
 const _: () = assert!(std::mem::size_of::<GpuVfxParticle>() == 64);
 
-/// 256-byte GPU emitter runtime descriptor (`shaders/niagara_common.slang::GpuVfxEmitterDesc`).
+/// 256-byte GPU emitter runtime descriptor (`shaders/effects/niagara_common.slang::GpuVfxEmitterDesc`).
 /// Mirrors UE Niagara `FNiagaraEmitterGPUParams` + `NiagaraStateless` force/curve parameters.
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 #[repr(C)]
@@ -85,7 +85,7 @@ impl Default for GpuVfxEmitterDesc {
     }
 }
 
-/// 112-byte GPU spawn batch command (`shaders/niagara_common.slang::GpuVfxSpawnBatch`).
+/// 112-byte GPU spawn batch command (`shaders/effects/niagara_common.slang::GpuVfxSpawnBatch`).
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuVfxSpawnBatch {
@@ -106,7 +106,7 @@ pub struct GpuVfxSpawnBatch {
 }
 const _: () = assert!(std::mem::size_of::<GpuVfxSpawnBatch>() == 112);
 
-/// 112-byte GPU-ready Ribbon Quad segment (`shaders/niagara_common.slang::GpuVfxRibbonQuad`).
+/// 112-byte GPU-ready Ribbon Quad segment (`shaders/effects/niagara_common.slang::GpuVfxRibbonQuad`).
 /// Represents one smoothed segment of a dual-edge sword trail or lightning/energy ribbon.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]

@@ -12,7 +12,7 @@
 
 1. **GPUScene 脏补丁散射与双遍无误剔除 Reverse-Z Hi-Z（`Phase::Main` & `Phase::Recovery`）**：Pass 1 利用上一帧 Hi-Z 剔除并将被遮挡实例/BVH 节点/集群暂存至延迟队列，构建中间 `HiZMid` 后在 Pass 2 复测补画新暴露几何并生成最终 `HiZFinal`（含可选 `closest` 最大值金字塔）。
 2. **8 叉 BVH 64 线程双层融合遍历（`cluster_bvh`）**：在烘焙 `frontier` 位掩码引导下将单根节点一步寄存器展开至 $8 \times 8 = 64$ 个孙节点，结合抗剪切最大奇异值与轮廓切线锥误差选择水密 DAG 割集。
-3. **硬件 Mesh Shader 三分箱 + 统一 24.8 定点软件微三角形混合光栅化**：硬件路径按单面不透明、双面不透明、Alpha Cutout/HLOD 抖动三分箱并由 RDG `MergeRenderPasses` 融合进单个 `vkCmdBeginRendering`；亚像素微三角形与曲面细分微三角形共享 `shaders/soft_rast_24_8.slang` 24.8 定点扫描线/包围盒光栅化器，32 线程 Hillis-Steele 工作重分配收敛至 `shaders/work_distribute_32.slang`。
+3. **硬件 Mesh Shader 三分箱 + 统一 24.8 定点软件微三角形混合光栅化**：硬件路径按单面不透明、双面不透明、Alpha Cutout/HLOD 抖动三分箱并由 RDG `MergeRenderPasses` 融合进单个 `vkCmdBeginRendering`；亚像素微三角形与曲面细分微三角形共享 `shaders/geometry/soft_rast_24_8.slang` 24.8 定点扫描线/包围盒光栅化器，32 线程 Hillis-Steele 工作重分配收敛至 `shaders/geometry/work_distribute_32.slang`。
 4. **UE6 风格双路径 Nanite Tessellation**：低倍细分（$\max(\text{tf}) \le 8$）直接走 `ClusterTessRast` 滑动缓存 Immediate Dice；高倍特写走 6 层递归 `TessPatchSplit`（Nießner & Loop 法线锥位移包围盒双遍 Hi-Z 剔除）+ `TessPatchRasterize`，零额外 ID 位开销写回基底三角形 `VisBuffer64`。
 5. **64 对数深度桶 SGGX `4×4×4` 稀疏体素砖块 3D DDA 与按需瞬态队列**：Subgroup 前缀和从前向后排序，按 $14\text{ px}$ 投影跨度分流硬件 Mesh Shader 与软件 32 路锁步存活环队列 12 步 DDA；全部 12 条帧内中间队列（`DEFERRED_OCCLUDED`、`BVH_NODES_A/B`、`BVH_DEFERRED`、`CLUSTER_CANDIDATES/DEFERRED`、`BRICK_VIS/SOFT_UNSORTED`、5 条 `TESS_*`）统一经 `env.transient_buffer_typed(...)` 接入 `TransientBufferPool` 与下游 Lighting/GI/Post 物理别名复用，且体素砖块（`Prefix / Scatter* / SoftBricks / brick_mesh`）与曲面细分 Pass 分别由 `scene.has_voxel_bricks()` / `scene.has_tessellation()` 按需门控跳过。
 
@@ -40,23 +40,23 @@ crates/render-geometry/
 
 ## 3. 核心算法与数学公式
 
-### 3.1 `VisBuffer64` 64 位原子编码（`shaders/common.slang`）
+### 3.1 `VisBuffer64` 64 位原子编码（`shaders/core/common.slang`）
 $$\text{vis64} = \big(\operatorname{uint64}(\operatorname{asuint}(z_{\text{rev}})) \ll 32\big) \mid \text{vis\_id}$$
 单条 `InterlockedMax` 同时完成 Reverse-Z 深度竞争与图元身份落盘；`vis_id >> 30` 区分四类几何：`0b00` DAG/细分三角形（`pass:1 | slot:22 [bit21=SOFT] | tri:7`）、`0b01` SGGX 体素砖块（`pass:1 | soft:1 | job:19 | brick:3 | cell_bit:6`）、`0b10` 传统间接网格、`0b11` 直接传统网格。
 
-### 3.2 轮廓切线锥屏幕误差与 64 线程双层融合 BVH 遍历（`shaders/ndag.slang`）
+### 3.2 轮廓切线锥屏幕误差与 64 线程双层融合 BVH 遍历（`shaders/geometry/ndag.slang`）
 - **抗剪切奇异值上界**：$s(M) = \sqrt{\max_i\left(\|\mathbf{c}_i\|^2 + \sum_{j \neq i}|\mathbf{c}_i\cdot\mathbf{c}_j|\right)}$。
 - **切线锥有效投影距离**：对视空间中心距 $d = \|\mathbf{c}\|$、深度 $z$、横向偏移 $l = \sqrt{\max(d^2 - z^2, 0)}$、切线长 $t = \sqrt{\max(d^2 - r^2, 0)}$：
   $$\cos\theta_{\mp} = \frac{z t \mp l r}{d^2}, \qquad d_{\text{eff}} = \operatorname{saturate}(\cos\theta_{\mp})\cdot \max([z - r,\ z + r],\ z_{\text{near}}), \qquad S = \frac{\text{lodScale}\cdot f_{\text{px}}}{d_{\text{eff}}}$$
   水密 DAG 切割判据：`parent.max_error * S.x > threshold >= cluster_error * S.x`。
 - **双层融合预算**：给定队列节点数 $N$ 与工作组预算 $E$（$c = \min(N, E)$），自动将 $G_{\text{fused}} = \lfloor(8c - \min(N, 8c))/7\rfloor$ 个工作组升级为单次展开 64 孙节点的双层模式，省去整层全局队列读写往返。
 
-### 3.3 Nießner & Loop 法线锥位移包围盒与递归曲面细分（`shaders/tess_patch_split.slang`）
+### 3.3 Nießner & Loop 法线锥位移包围盒与递归曲面细分（`shaders/geometry/tess_patch_split.slang`）
 在 6 层递归 `PatchSplit` 中，为严密包围法线锥半角 $\alpha$（$\cos\alpha$）与最大位移量 $D$ 下的任意弯曲微表面，沿各轴计算球冠极值：
 $$A = \cos\alpha \cdot |c_n|, \quad B = \sqrt{(1 - \cos^2\alpha)(1 - c_n^2)}, \quad [\text{cap}_{\min}, \text{cap}_{\max}] = \big[A - B,\ |c_n| \ge \cos\alpha\ ?\ 1 : A + B\big]$$
 据此扩张子补丁 AABB 执行 5 平面视锥与双遍 Hi-Z 遮挡剔除（Pass 1 用 `prev_model` 重投影并将被遮挡补丁暂存至 `OccludedPatches` 供 Pass 2 恢复），直至三边对称细分因子 $\max(\text{tf}) \le 14$ 送入 `[64, 1, 1]` `TessPatchRasterize` 求值 PN 曲面、RVT 高度图与纹理位移并执行 24.8 定点光栅化。
 
-### 3.4 64 桶体素排序与反转掩码 3D DDA（`brick_soft_rast.slang`）
+### 3.4 64 桶体素排序与反转掩码 3D DDA（`shaders/geometry/brick_soft_rast.slang`）
 - 对数深度桶 $b = \operatorname{clamp}\!\left(\left\lfloor \frac{\log_2(\operatorname{clamp}(z, 2, 2500)) - 1}{\log_2(2500) - 1}\times 64 \right\rfloor, 0, 63\right)$ 实现从前向后派发；
 - 12 步 Amanatides-Woo DDA 利用烘焙时预先 `reverse_bits()` 的 64 位砖块占据字，以单条移位符号判定 `int64_t(rev64 << (x + 4*y + 16*z)) < 0` 测试体素命中，并通过 SGGX 微片卷积修正等效粗糙度：
   $$\alpha_{\text{eff}}^2 = \frac{\alpha_g^2 + \alpha_g\alpha_m + \alpha_m^2}{1 + \alpha_g\alpha_m + \alpha_g^2\alpha_m^2}$$

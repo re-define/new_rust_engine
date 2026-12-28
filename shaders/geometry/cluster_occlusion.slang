@@ -1,0 +1,282 @@
+// One lane per cluster within a compact candidate range. Streaming requests
+// are emitted only after this view accepts the resident replacement.
+import core.common;
+import geometry.ndag;
+
+struct ClusterOccPush {
+    uint64_t camera_bda;            // 0
+    uint64_t instances_bda;         // 8
+    uint64_t skin_mats_bda;         // 16
+    uint64_t in_candidates_bda;     // 24
+    uint64_t out_deferred_bda;      // 32
+    uint64_t out_vis_tri_bda;       // 40 (HW mesh-shader triangle clusters)
+    uint64_t out_soft_tri_bda;      // 48 (compute raster jobs)
+    uint64_t out_vis_brick_bda;     // 56 (unsorted HW brick jobs, tagged with depth_bucket << 24)
+    uint64_t out_soft_brick_bda;    // 64 (unsorted SW brick jobs, tagged with depth_bucket << 24)
+    uint64_t hiz_bda;               // 72
+    uint64_t cluster_args_bda;
+    uint64_t depth_buckets_bda;     // 88 (uint[256]: 4 blocks × 64 buckets!)
+    uint64_t materials_bda;         // 96 (check alpha_cutoff before SW micro-tri routing!)
+    uint hiz_width;                 // 104
+    uint hiz_height;                // 108
+    uint hiz_footer_offset;         // 112
+    uint max_ranges;               // 116
+    uint max_vis_brick;             // 120
+    uint pass_and_soft_cap;         // 124 (bit 0: pass_mode, bits 1..31: max_soft_brick) -> exact 128B!
+};
+
+[[vk::push_constant]] ConstantBuffer<ClusterOccPush> pc;
+
+// Every lane in the wave must use the same indirect record. Its fourth word
+// retains uncapped demand for diagnostics. Publish and count accepted jobs only.
+uint reserveTriangles(uint* args, uint word, bool active, bool main, bool software, uint limit) {
+    uint count = WaveActiveCountBits(active);
+    uint offset = WavePrefixCountBits(active);
+    uint base = 0u;
+    if (WaveIsFirstLane() && count != 0u) {
+        InterlockedAdd(args[word+3u], count, base);
+        uint accepted = min(count, limit - min(base, limit));
+        if (accepted != 0u) {
+            publishGridIndirect(args + word, base + accepted - 1u);
+            if (main) InterlockedAdd(args[CARGS_STAT_TRI_CLUSTERS_P1], accepted);
+            if (software) InterlockedAdd(args[CARGS_STAT_SW_TRI_CLUSTERS], accepted);
+        }
+        if (accepted != count) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], count - accepted);
+    }
+    return WaveReadLaneFirst(base) + offset;
+}
+
+// Upper half `[DAG_TRI_LIMIT/2 .. DAG_TRI_LIMIT)` is shared by two-sided opaque (growing up)
+// and alpha-masked/HLOD clusters (growing down). Grant at most `DAG_TRI_LIMIT/2` tickets total.
+bool admitUpperHalf(uint* args, bool active, bool main) {
+    uint half_limit = DAG_TRI_LIMIT >> 1u;
+    uint count = WaveActiveCountBits(active);
+    uint offset = WavePrefixCountBits(active);
+    uint base = 0u;
+    if (WaveIsFirstLane() && count != 0u) {
+        InterlockedAdd(args[main ? CARGS_STAT_HW_DEMAND_P1 : CARGS_STAT_HW_DEMAND_P2], count, base);
+        uint accepted = min(count, half_limit - min(base, half_limit));
+        if (count != accepted) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW], count - accepted);
+    }
+    uint first = WaveReadLaneFirst(base);
+    return active && first + offset < half_limit;
+}
+
+[shader("compute")]
+[numthreads(64,1,1)]
+void cs_main(uint3 groupID : SV_GroupID, uint ordinal : SV_GroupIndex) {
+    uint pass_mode = pc.pass_and_soft_cap & 1u;
+    uint max_soft_brick = pc.pass_and_soft_cap >> 1u;
+    bool main = pass_mode == 0u;
+    uint* args = (uint*)pc.cluster_args_bda;
+    uint count = min(args[(main ? CARGS_CAND_PASS1 : CARGS_CAND_PASS2)+3u],pc.max_ranges);
+    uint4 record;
+    if (!openRange(groupID,ordinal,pc.in_candidates_bda,count,record)) return;
+    uint inst_idx = record.x;
+    uint meshlet_idx = record.y;
+    uint part_slot = record.w;
+    GpuCamera cam = *(GpuCamera*)pc.camera_bda;
+    GpuDrawInstance inst = ((GpuDrawInstance*)pc.instances_bda)[inst_idx];
+    DagPart d;
+    if (!openPart(cam,inst,pc.skin_mats_bda,part_slot,(record.z & DAG_PART_SIMPLE)!=0u,d)) return;
+    uint64_t page_bda;
+    GpuGeomPageHeader hdr;
+    GpuMeshlet m;
+    fetchPagedCluster(cam,meshlet_idx,page_bda,hdr,m);
+    float error = (record.z & DAG_RANGE_ROOT)!=0u ? 0.0 :
+        cameraError(cam,d,m.lod_sphere,m.cluster_error);
+    bool finer = error>cam.cull_limits.x;
+    if (!selectCluster(m,finer)) return;
+    float brickDiameter;
+    float4 bounds = clusterBounds(d,inst,pc.skin_mats_bda,page_bda,hdr,m,brickDiameter);
+    if (!sphereInView(cam,bounds)) return;
+
+    // Early pixel-center subpixel rejection BEFORE Hi-Z reads when residency feedback is not needed!
+    ClusterProjection projection = projectCluster(cam,bounds,d.simple && d.inflate==0,
+                                                  (float3x3)d.model,m.box_extent);
+    if (!finer && (cam.culling_flags & DAG_CULL_CLUSTER_SAMPLES)!=0u && !projection.touchesSample) return;
+
+    if ((cam.culling_flags & DAG_CULL_CLUSTER_HIZ)!=0u && (!main || historyValid(cam,inst))) {
+        float4 tested = bounds;
+        if (main && !d.simple) {
+            DagPart old = d;
+            GpuDrawInstance prior = inst;
+            previousPart(cam,prior,pc.skin_mats_bda,part_slot,old);
+            tested = clusterBounds(old,prior,pc.skin_mats_bda,page_bda,hdr,m);
+        }
+        DagHiZ hiz = {pc.hiz_bda,pc.hiz_width,pc.hiz_height,pc.hiz_footer_offset};
+        if (dagOccluded(cam,hiz,tested,main)) {
+            if (main) {
+                uint slot = reserveDag(args,CARGS_CAND_PASS2,1u,pc.max_ranges,0u,false);
+                if (slot < pc.max_ranges) {
+                    ((uint4*)pc.out_deferred_bda)[slot] =
+                       uint4(inst_idx,meshlet_idx,(record.z & ~255u) | 1u,part_slot);
+                }
+                uint n = WaveActiveCountBits(true);
+                if (WaveIsFirstLane()) {
+                    InterlockedAdd(args[CARGS_STAT_CLUSTERS_HIZ_CULLED],n);
+                    InterlockedAdd(args[CARGS_STAT_RANGE_CLUSTERS],n);
+                }
+            }
+            return;
+        }
+    }
+    if (!main) {
+        uint n = WaveActiveCountBits(true);
+        if (WaveIsFirstLane()) InterlockedAdd(args[CARGS_STAT_CLUSTERS_RECOVERED],n);
+    }
+    float centerDepth = -mul(cam.view,float4(bounds.xyz,1.0)).z;
+    float priority = 0.0;
+    if (finer) {
+        float scale = cameraFocalPixels(cam) / max(centerDepth,cam.cull_limits.w);
+        priority = visiblePageScore(m.cluster_error*d.lodScale,bounds.w,scale);
+    }
+    visibleClusterPage(cam,d.asset.runtime_asset_id,meshlet_idx,m,finer,priority,false);
+    uint requested = WaveActiveCountBits(finer);
+    if (WaveIsFirstLane() && requested > 0u) InterlockedAdd(args[CARGS_STAT_STREAM_REQUESTS],requested);
+    uint eff_mat_idx = d.material;
+    bool is_brick = (m.flags & MESHLET_FLAG_VOXEL_BRICKS)!=0u;
+    bool is_tri = !is_brick;
+
+    if ((cam.culling_flags & DAG_CULL_CLUSTER_SAMPLES)!=0u && !projection.touchesSample) return;
+    float cluster_max_px=projection.extentPx;
+    float pixelsPerUnit=projection.pixelsPerUnit;
+    bool all_in_front=projection.inFront;
+
+    // Near-plane intersections and masked materials always use hardware.
+    // UE Nanite 3-bin split:
+    //  1) Opaque single-sided -> `cluster_opaque` (`[earlydepthstencil]` + `CullMode::Back`, slots [0 .. half))
+    //  2) Opaque two-sided    -> `cluster_opaque_twosided` (`[earlydepthstencil]` + `CullMode::None`, slots [half .. up))
+    //  3) Masked / HLOD fade  -> `cluster_mesh` (Late-Z `coverage()` + `hlodCovers()`, slots [limit-1 .. down))
+    bool has_alpha_cutout = false;
+    bool wants_tess = false;
+    bool two_sided = (d.meshFlags & MESH_FLAG_BACKFACE_CULLABLE) == 0u;
+    if (is_tri && pc.materials_bda != 0) {
+        GpuMaterial mat = ((GpuMaterial*)pc.materials_bda)[eff_mat_idx];
+        has_alpha_cutout = (mat.pbr_params.z > 0.0);
+        two_sided = two_sided || (mat.extra_slots.w & MAT_FLAG_DOUBLE_SIDED) != 0u;
+        uint tflags = mat.extra_slots.w;
+        if ((tflags & (MAT_FLAG_TESSELLATE_DISPLACE | MAT_FLAG_TESSELLATE_PN)) != 0u
+            && !has_alpha_cutout
+            && pc.out_soft_tri_bda != 0
+            && cam.tess_offsets_bda != 0)
+        {
+            wants_tess = true;
+            // Pure displacement without PN smoothing fades smoothly to zero beyond 2*LowTessDistance.
+            if ((tflags & MAT_FLAG_TESSELLATE_PN) == 0u && mat.tess_params.z > 0.0 && all_in_front) {
+                float max_disp = max(mat.displacement.x + mat.displacement.y * d.scale, 0.02);
+                float low_tess_dist = (max_disp * cameraFocalPixels(cam)) / mat.tess_params.z;
+                if ((centerDepth - bounds.w) > low_tess_dist * 2.0) {
+                    wants_tess = false;
+                }
+            }
+        }
+    }
+    bool is_soft_tri = is_tri && !wants_tess && all_in_front && (pc.out_soft_tri_bda != 0)
+        && fitsMicroTriangleBudget(m.flags, cluster_max_px, cam.cull_limits.y, has_alpha_cutout,
+                                   !d.simple && hasSkinPalette(inst,pc.skin_mats_bda));
+    bool hw_tri = is_tri && !is_soft_tri && !wants_tess;
+    bool masked = has_alpha_cutout || hlodMask(inst)!=0u;
+    bool hw_single = hw_tri && !masked && !two_sided;
+    bool hw_upper = admitUpperHalf(args, hw_tri && (masked || two_sided), main);
+    bool hw_twosided = hw_upper && !masked;
+    bool hw_masked = hw_upper && masked;
+
+    uint half_limit = DAG_TRI_LIMIT >> 1u;
+    uint single_slot = reserveTriangles(args, main ? CARGS_HW_TRI_PASS1 : CARGS_HW_TRI_PASS2,
+                                        hw_single, main, false, half_limit);
+    uint two_slot = reserveTriangles(args, main ? CARGS_HW_TWOSIDED_PASS1 : CARGS_HW_TWOSIDED_PASS2,
+                                     hw_twosided, main, false, half_limit);
+    uint mask_slot = reserveTriangles(args, main ? CARGS_HW_COVERAGE_PASS1 : CARGS_HW_COVERAGE_PASS2,
+                                      hw_masked, main, false, half_limit);
+    uint sw_slot = reserveTriangles(args, main ? CARGS_SW_TRI_PASS1 : CARGS_SW_TRI_PASS2,
+                                    is_soft_tri, main, true, half_limit);
+    uint tess_slot = reserveTriangles(args, main ? CARGS_TESS_CLUSTER_PASS1 : CARGS_TESS_CLUSTER_PASS2,
+                                      wants_tess, main, false, half_limit);
+    uint tess_wave = WaveActiveCountBits(wants_tess && tess_slot < half_limit);
+    if (WaveIsFirstLane() && tess_wave > 0u) {
+        InterlockedAdd(args[CARGS_STAT_TESS_CLUSTERS], tess_wave);
+    }
+
+    uint slot = wants_tess ? (DAG_TRI_LIMIT - 1u - tess_slot)
+              : (is_soft_tri ? sw_slot
+              : (hw_masked ? (DAG_TRI_LIMIT - 1u - mask_slot)
+              : (hw_twosided ? (half_limit + two_slot) : single_slot)));
+    bool emitted_tri = wants_tess ? (tess_slot < half_limit)
+                     : (is_soft_tri ? (sw_slot < half_limit)
+                     : (hw_single ? (single_slot < half_limit)
+                     : (hw_twosided || hw_masked)));
+    if (emitted_tri) {
+        uint64_t dst = (is_soft_tri || wants_tess) ? pc.out_soft_tri_bda : pc.out_vis_tri_bda;
+        ((uint2*)dst)[slot] = packTriangleJob(inst_idx, meshlet_idx, 0u, part_slot);
+    }
+    uint submitted = WaveActiveSum(emitted_tri ? meshletTriangleCount(m) : 0u);
+    if (WaveIsFirstLane() && submitted != 0u) InterlockedAdd(args[CARGS_STAT_MAIN_TRIS], submitted);
+
+    // Bucket voxel jobs by depth before front-to-back rasterization.
+    uint vc_cnt = WaveActiveCountBits(is_brick);
+    if (WaveIsFirstLane() && vc_cnt > 0u) {
+        uint dummy;
+        InterlockedAdd(args[CARGS_STAT_VOXEL_CLUSTERS], vc_cnt, dummy);
+    }
+
+    if (is_brick) {
+        uint brick_count = meshletVertexCount(m);
+        float max_brick_px = min(cluster_max_px,brickDiameter * pixelsPerUnit);
+        uint depth_bucket = depthToBucket(max(centerDepth,0.5));
+
+        uint* depth_buckets = (uint*)pc.depth_buckets_bda;
+        uint sw_block = (pass_mode == 0u) ? 0u : (2u * DEPTH_BUCKET_COUNT);
+        uint hw_block = (pass_mode == 0u) ? DEPTH_BUCKET_COUNT : (3u * DEPTH_BUCKET_COUNT);
+
+        // Conservative bound: `max_brick_px <= 14.0` guarantees EVERY brick fits strictly inside
+        // `brick_soft_rast.slang`'s 31×31 approximate-divide window with ZERO pixel clipping!
+        if (all_in_front && cam.cull_limits.z > 0.0 && max_brick_px <= cam.cull_limits.z && pc.out_soft_brick_bda != 0) {
+            uint sw_args_base = (pass_mode == 0u) ? CARGS_SW_BRICK_PASS1 : CARGS_SW_BRICK_PASS2;
+            uint sbase = 0u;
+            InterlockedAdd(args[sw_args_base + 3u], brick_count, sbase);
+            uint4* sw_out = (uint4*)pc.out_soft_brick_bda;
+            uint emitted = 0u;
+            for (uint bi = 0u; bi < brick_count; ++bi) {
+                uint s = sbase + bi;
+                if (s < max_soft_brick) {
+                    sw_out[s] = uint4(inst_idx, meshlet_idx, bi | (depth_bucket << 24u), part_slot);
+                    emitted += 1u;
+                }
+            }
+            if (emitted < brick_count) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW],brick_count-emitted);
+            if (emitted > 0u) {
+                uint last_s = min(sbase + emitted - 1u, max_soft_brick - 1u);
+                publishComputeIndirect(args + sw_args_base, last_s, 64u);
+                uint dummy;
+                InterlockedAdd(depth_buckets[sw_block + depth_bucket], emitted, dummy);
+                InterlockedAdd(args[CARGS_STAT_SW_BRICKS], emitted, dummy);
+            }
+        } else {
+            uint wg_count = (brick_count + 7u) / 8u;
+            uint brick_args_base = (pass_mode == 0u) ? CARGS_HW_BRICK_PASS1 : CARGS_HW_BRICK_PASS2;
+            uint hw_scat_args = (pass_mode == 0u) ? CARGS_HW_BRICK_SCATTER_P1 : CARGS_HW_BRICK_SCATTER_P2;
+            uint bslot = 0u;
+            InterlockedAdd(args[brick_args_base + 3u], wg_count, bslot);
+            uint4* brick_out = (uint4*)pc.out_vis_brick_bda;
+            uint emitted_wg = 0u;
+            for (uint g = 0u; g < wg_count; ++g) {
+                uint s = bslot + g;
+                if (s < pc.max_vis_brick) {
+                    brick_out[s] = uint4(inst_idx, meshlet_idx, (g * 8u) | (depth_bucket << 24u), part_slot);
+                    emitted_wg += 1u;
+                }
+            }
+            if (emitted_wg < wg_count) InterlockedAdd(args[CARGS_STAT_QUEUE_OVERFLOW],wg_count-emitted_wg);
+            if (emitted_wg > 0u) {
+                uint last_b = min(bslot + emitted_wg - 1u, pc.max_vis_brick - 1u);
+                publishGridIndirect(args + brick_args_base, last_b);
+                uint dummy;
+                InterlockedAdd(args[hw_scat_args + 3u], emitted_wg, dummy);
+                publishComputeIndirect(args + hw_scat_args, last_b, 64u);
+                InterlockedAdd(depth_buckets[hw_block + depth_bucket], emitted_wg, dummy);
+                InterlockedAdd(args[CARGS_STAT_HW_BRICKS], brick_count, dummy);
+            }
+        }
+    }
+}

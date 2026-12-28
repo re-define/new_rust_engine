@@ -97,7 +97,7 @@ pub const fn pack_meshlet_flags(base_flags: u32, child_resource_page_idx: u32) -
 }
 
 /// 64-byte per-asset Paged Cluster DAG BDA descriptor (`NDAG` v13), matching `GpuClusterAsset`
-/// in `shaders/common.slang`. All cluster payloads live in the shared 64 KiB Root / 128 KiB
+/// in `shaders/core/common.slang`. All cluster payloads live in the shared 64 KiB Root / 128 KiB
 /// Streaming Physical Geometry Page Pools (`GpuOnly`) — zero per-asset cluster/vertex/index VRAM!
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -121,7 +121,7 @@ pub struct GpuClusterAsset {
 const _: () = assert!(std::mem::size_of::<GpuClusterAsset>() == 64);
 
 /// 64-byte self-contained header at byte offset 0 of every 64 KiB Root / 128 KiB Streaming Geometry Page.
-/// Matches `GpuGeomPageHeader` in `shaders/common.slang`.
+/// Matches `GpuGeomPageHeader` in `shaders/core/common.slang`.
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct GpuGeomPageHeader {
@@ -141,7 +141,7 @@ pub struct GpuGeomPageHeader {
 }
 const _: () = assert!(std::mem::size_of::<GpuGeomPageHeader>() == 64);
 
-/// Slim 32-byte Paged GPU Cluster Group (`NDAG` v13) matching `GpuClusterGroup` in `shaders/common.slang`.
+/// Slim 32-byte Paged GPU Cluster Group (`NDAG` v13) matching `GpuClusterGroup` in `shaders/core/common.slang`.
 /// `resident_page_cluster` is patched atomically by `FFixupChunk` on page install / eviction!
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]

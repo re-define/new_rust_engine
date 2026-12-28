@@ -1,14 +1,14 @@
 ---
-description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代码与零行为变更清理、克制防御、零环境变量堆砌、高信噪比测试、文件与函数粒度拆分、文档同步更新、远端交付与构建缓存清理准则
+description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代码与零行为变更清理、克制防御、零环境变量堆砌、高信噪比测试、文件与函数粒度拆分、着色器功能分类、文档同步更新、远端交付与构建缓存清理准则
 ---
 
 # NewRustEngine Agent 工程与重构准则 (`AGENTS.md`)
 
-本文件是所有在本仓库工作的 AI Agent 必须无条件遵守的最高工程契约。每次执行重构、性能优化、架构演进、数据结构调整、功能改进或专项清理时，必须按以下**十条铁律**逐项闭环，缺一不可。
+本文件是所有在本仓库工作的 AI Agent 必须无条件遵守的最高工程契约。每次执行重构、性能优化、架构演进、数据结构调整、功能改进或专项清理时，必须按以下**十一条铁律**逐项闭环，缺一不可。
 
 ---
 
-## 一、 每次重构、改进与交付的十条强制铁律
+## 一、 每次重构、改进与交付的十一条强制铁律
 
 ### 1. 确认所有相关实现 100% 迁移到新接口（Zero Partial Migrations）
 - 每当新增、修改或替换任何接口、数据结构、协议或布局（包括但不限于 Rust Trait、ECS `Component` / `Relationship` / `Message`、GPU C-ABI 结构体、Push Constant、材质纹理槽位、位掩码标志、RDG `GraphProduct` 名称、离线归档格式）时，**必须全仓检索所有关联代码**：
@@ -46,16 +46,31 @@ description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代�
 - **非必要不构造超大文件或巨型函数**：仅在确有强工程必要性时（如不可割裂的单源 ABI/常量声明表、拆开会破坏所有权借用或热路径局部性的紧耦合核心循环、或单入口着色器连续寄存器管线）才允许构造超大文件或长函数；严禁把数据结构定义、缓存/内存分配、核心算法、GPU 录制与数百行 `#[cfg(test)]` 堆砌进同一个巨型文件或“上帝函数”（大段单元测试默认应独立至同名 `tests.rs` 或 `tests/` 子目录）。
 - **克制且高内聚的拆分原则**：拆分必须服务于可读性、可维护性与增量编译清晰度，保持接口窄而直观，避免为凑行数强行制造碎片文件或破坏 Crate 内部紧耦合封装。
 
-### 5. 拒绝过度防御：边界校验、热路径信任不变量，杜绝死兜底与静默吞错（No Over-Defensive Coding or Silent Fallbacks）
+### 5. 着色器按功能与用途分层分类存放，严禁平铺根目录（Functional Shader Directory Taxonomy）
+- **严禁在 `shaders/` 根目录平铺散落 `.slang` 文件**：所有 Slang 着色器与公共头文件必须严格按**功能与用途**归入对应的语义子目录：
+  - `shaders/core/`：跨管线共享内核模块与基础物理光学库（`common`、`visbuf`、`ndag_abi`、`sggx`、`vsm_abi`、`skinning`、`virtual_texture`、`svt`、`rvt`、`noise`、`bsdf`、`surface`、`dielectric`、`camera_response`、`lighting_exposure`、`weather`、`reset_indirect`）
+  - `shaders/sampling/`：蒙特卡洛采样序列、分布、Reservoir/ReSTIR、探针与 2D 队列分发数学库
+  - `shaders/raytracing/`：硬件光追基础设施（MegaGeometry Per-Page CLAS / Cluster-BLAS / 变形池、PTLAS、RayQuery 与表面命中重建）
+  - `shaders/geometry/`：场景更新、Hi-Z、BVH8 剔除、硬件/软件微三角光栅、Nanite 曲面细分与 4×4×4 体素砖块
+  - `shaders/material/`：延迟材质分箱、SSA 材质 VM、GBuffer 解析与 RVT 运行时地形烘焙
+  - `shaders/shadow/`：光追圆盘软阴影与 5 级联双切片 VSM + SMRT 阴影管线
+  - `shaders/lighting/`：物理大气天穹（`sky_atmosphere`、`cloud_field`）与 `gtao_pass`，下设 `direct/`（Froxel 光源网格与 MegaLights 直接光）、`world_cache/`（24 级联空间哈希世界缓存与世界光源/遮挡网格）、`radiance/`（方向辐射度缓存与 IrradianceField 探针体）与 `gi/`（Gi12 混合漫反射 GI）四个子目录
+  - `shaders/denoise/`：阴影/镜面时域滤波与 À-Trous 空间降噪
+  - `shaders/effects/`：混合光追/ReSTIR 反射、电介质透射、天穹合成、环境粒子与 Niagara GPU 特效
+  - `shaders/post/`：重构引导、自动曝光、Bloom、TAA/ACES 色调映射与 Look-Dev DebugView
+  - `shaders/tests/`：离线物理光学与采样契约着色器测试套件
+- **路径引用全仓 100% 同步**：凡新增、重命名或移动任何 `.slang` 文件，必须在同一批次内同步更新所有 Slang `import <dir>.<mod>;` / `#include "<dir>/<file>.slang"`、全部 Crate 的 `build.rs`（`ShaderTarget` 相对路径）、`engine-shader-build` 单元测试、`optics_tests.rs`、Rust 源码注释与全部相关技术文档，确认全仓零残留旧路径。
+
+### 6. 拒绝过度防御：边界校验、热路径信任不变量，杜绝死兜底与静默吞错（No Over-Defensive Coding or Silent Fallbacks）
 - **校验归边界，热路径轻装**：输入合法性检查只放在系统边界（CLI 参数、磁盘资产/归档解码、外部 FFI/Vulkan 返回值、用户配置入口）。一旦上游架构、类型系统或构造期已经确立不变量（如数组长度对齐、非零步长、已验证的句柄/索引、已检查的 GPU 特性能力），**严禁在热路径循环中反复叠加冗余的边界/类型/空值/有限性/设备状态校验**；确需开发期守卫的内部不变量优先使用 `debug_assert!`。
 - **严禁不会触发的兜底分支与静默吞错**：禁止为“以防万一”编写永不触发的 fallback 路径、无意义的重试/恢复代码或用 `let _ = ...` / `.ok()` / `unwrap_or_default()` 静默掩盖真实逻辑错误与 I/O/GPU 异常（明确声明为 best-effort 的关停通道或非关键遥测发送除外）。出错应显式向上传播或快速失败，而不是吞错后继续产出损坏状态。
 
-### 6. 严控环境变量：禁止新增开关堆砌，以架构与运行时信息直接决策（No Env-Var Sprawl — Prefer Architecture & Runtime State）
+### 7. 严控环境变量：禁止新增开关堆砌，以架构与运行时信息直接决策（No Env-Var Sprawl — Prefer Architecture & Runtime State）
 - **原则上禁止新增运行时环境变量开关**：严禁在重构或加特性时为求稳顺手增加 `std::env::var` / `env::var_os` 开关来保留旧实现或切换行为——这会在多轮迭代后迅速堆积无人敢删的死分支与测试盲区。
 - **用架构与运行时信息直接判断**：执行路径与硬件降级必须直接由**设备能力查询（`DeviceCapabilities`、Vulkan 扩展/物理设备特性）**、**编译期架构与平台特征**或**类型化的显式运行时配置（`RenderConfig`、CLI 参数）**自动决定。
 - **唯一白名单例外**：仅允许在外部构建/平台路径定位（如 Cargo 注入变量 `OUT_DIR` / `CARGO_*` / `TARGET` / `NUM_JOBS`、外部工具链与 SDK 目录 `SLANGC` / `VULKAN_SDK` / `NGX_SDK_ROOT` / `NGX_RUNTIME_DIR` / `LOCALAPPDATA`）等无法由架构状态推导的场景下读取环境变量；其余过时或多余的运行时环境变量开关应及时清除。
 
-### 7. 测试简化与高信噪比：删除凑数、重复、失真与未执行的低价值测试（Test Simplification & High-Signal Coverage）
+### 8. 测试简化与高信噪比：删除凑数、重复、失真与未执行的低价值测试（Test Simplification & High-Signal Coverage）
 - **测试只测真实价值**：保留并聚焦于**核心不变量、边界与退化条件、并发与确定性、跨语言 ABI 布局、模块依赖边界红线、文档内嵌契约以及真实回归缺陷**。
 - **坚决删减低价值测试**：禁止生成并在清理中主动删除以下测试：
   - **“1+1=2”式凑数测试**：测试语言/标准库语义、断言纯配置结构体的字面量默认值、测试无逻辑的 getter/setter 往返或常量自等；
@@ -63,14 +78,14 @@ description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代�
   - **失真/自测测试**：在测试里抄写一份生产公式测自己、或通过过度 mock 绕开真实生产代码的空心测试；
   - **死测试 / 假绿测试**：长期失修的 `#[ignore]` 测试、从未断言核心结果的空转测试，以及 CI 变绿但实际从未被编译/执行到的孤立测试代码（显式依赖真机 GPU 的 `engine-gpu-tests` 与 `optical_shader_contracts` 除外）。
 
-### 8. 编译、测试与真机资源零故障校验（Build, Test & GPU Resource Validation）
+### 9. 编译、测试与真机资源零故障校验（Build, Test & GPU Resource Validation）
 - 代码改进与清理后必须依次通过：
   1. `cargo clippy --workspace --all-targets -- -D warnings`（零警告）
   2. `cargo test -p engine-runtime --test module_boundaries`（架构边界零违规）
   3. 受影响模块及全工作区单元/集成测试（注意 `engine-uaf` 测试通过 `include_str!` 直接编译验证 `docs/modules/engine-uaf.md` 与 `docs/modules/engine-mover.md` 中的 JSON 动画图示例）
   4. 凡涉及 RHI、RDG、GPUScene、流送或着色器的改动，必须在真机运行 `citadel-studio --scene afterlight --validate-resources --benchmark 40` 与 `--scene meadow --validate-resources --benchmark 60`，确认 **`faults: 0`** 且队列 `overflow = 0`；涉及画面表现的改动须导出静帧或关键帧目视核验无裂缝/闪烁/伪影。
 
-### 9. 每次改进后必须同步更新所有相关文档（Mandatory Documentation Sync After Every Improvement）
+### 10. 每次改进后必须同步更新所有相关文档（Mandatory Documentation Sync After Every Improvement）
 - **代码与文档同批次强制闭环**：每次完成架构重构、性能优化、算法升级、数据结构/ABI 调整、功能改进或专项清理后，**必须在同一提交批次内同步更新所有相关技术文档**，严禁“只改代码、不改文档”或留待后续补写：
   - **受影响的模块手册**：逐一更新对应 Crate 的 `docs/modules/<crate>.md`（同步修正职责定位、真实源码文件树、数据结构字节大小与位域、接口签名、算法流程与数学公式；新增或删除 Crate 时同步增删模块手册）；
   - **全局架构、ABI、契约与审计文档**：
@@ -80,7 +95,7 @@ description: NewRustEngine AI Agent 工程规范、重构全量迁移、死代�
     - 凡修复或演进了已登记的审计项，同步更新 [`docs/architecture-audit.md`](docs/architecture-audit.md)，绝不保留与现实代码脱节的过时描述；
   - **文档契约与仓库整洁**：凡改动动画/移动文档必须重跑 `cargo test -p engine-uaf` 确认内嵌 JSON 图示例通过编译测试；禁止向仓库提交临时基准 `.csv` 文件。
 
-### 10. 原子化提交、推送到远端并清理本地无用编译缓存（Commit, Push & Clean Build Cache）
+### 11. 原子化提交、推送到远端并清理本地无用编译缓存（Commit, Push & Clean Build Cache）
 - **每次重构、改进或清理任务结束前必须推送到远端，并在推送成功后清理本地无用编译缓存**：
   1. 运行 `git status --short` 与 `git diff --stat` 逐文件核查变更集（确认代码清理与**所有相关文档更新**均已包含在内）；
   2. **显式按文件路径执行 `git add <paths...>`**（严禁盲目 `git add -A` / `git add .` 误将本地未跟踪目录、`target/`、临时截图视频或 `.csv` 纳入版本库）；
