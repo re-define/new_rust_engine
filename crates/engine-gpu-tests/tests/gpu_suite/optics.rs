@@ -62,6 +62,7 @@ fn fixture_sized(
     Ok((engine, cam, cel.phase))
 }
 
+mod daylight;
 mod filtering;
 mod hud;
 mod lights;
@@ -902,7 +903,7 @@ fn check_leaf_reflection(backend: engine_render_core::RayAccelBackend) -> Result
         assert_eq!(stats.ray_wind[2], poses);
         let mut center = glam::Vec2::ZERO;
         let mut count = 0;
-        for (i, px) in frame.rgba8.unwrap().chunks_exact(4).enumerate() {
+        for (i, px) in frame.rgba8.unwrap().as_chunks::<4>().0.iter().enumerate() {
             if px[0] > 170 && px[1] < 45 && px[2] < 45 {
                 center += glam::Vec2::new((i as u32 % SIZE[0]) as f32, (i as u32 / SIZE[0]) as f32);
                 count += 1;

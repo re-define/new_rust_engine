@@ -17,7 +17,7 @@ fn install_cut(world: &mut World, config: RepresentationConfig) -> Result<()> {
 fn changes(a: &[u8], b: &[u8]) -> [usize; 2] {
     assert_eq!(a.len(), b.len());
     let mut counts = [0; 2];
-    for (x, y) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+    for (x, y) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
         let peak = x[0]
             .abs_diff(y[0])
             .max(x[1].abs_diff(y[1]))

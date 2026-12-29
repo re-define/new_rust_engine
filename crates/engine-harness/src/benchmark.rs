@@ -1,5 +1,6 @@
 //! Headless live GPU/CPU benchmark driver, telemetry accumulators, and summary printer.
 
+mod queues;
 mod report;
 mod stats;
 
@@ -11,6 +12,7 @@ use engine_runtime::{
     EngineRuntime, FrameInput, GpuProfileMode, Trace,
     scene::{SceneClock, ScenePackage},
 };
+pub use queues::QueueCheck;
 use report::SummaryParams;
 use stats::{CpuSimAccum, RenderAccum};
 use std::path::{Path, PathBuf};
@@ -22,6 +24,7 @@ pub struct BenchmarkOptions {
     pub profile: Option<PathBuf>,
     pub profile_mode: GpuProfileMode,
     pub shadow_limit: u32,
+    pub check_queues: Option<QueueCheck>,
     pub geometry: GeometryTuning,
     pub memory_report: Option<PathBuf>,
     pub gpu_budget_bytes: u64,
@@ -33,6 +36,7 @@ impl Default for BenchmarkOptions {
             profile: None,
             profile_mode: GpuProfileMode::Isolated,
             shadow_limit: u32::MAX,
+            check_queues: None,
             geometry: GeometryTuning::default(),
             memory_report: None,
             gpu_budget_bytes: 0,
@@ -231,6 +235,9 @@ pub fn run_benchmark(
     );
     if let Some(report) = gpu_profile {
         report.finish(frames)?;
+    }
+    if let Some(check) = options.check_queues {
+        check.verify(&render)?;
     }
     Ok(())
 }

@@ -42,7 +42,7 @@ fn unresolved_cutout_retains_area_for_direct_and_paged_images() -> Result<()> {
     ));
     for size in [64u32, 512] {
         let mut rgba8 = vec![255; (size * size * 4) as usize];
-        for (i, p) in rgba8.chunks_exact_mut(4).enumerate() {
+        for (i, p) in rgba8.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             p[3] = if i.is_multiple_of(2) && (i / size as usize).is_multiple_of(2) {
                 255
             } else {

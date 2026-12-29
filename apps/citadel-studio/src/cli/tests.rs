@@ -10,6 +10,10 @@ fn rejects_invalid_arguments_before_loading_a_scene() {
         "--scene",
         "--benchmark --width 1",
         "--benchmark 0",
+        "--check-queues standard",
+        "--benchmark 3 --check-queues unknown",
+        "--benchmark 40 --check-queues vsm",
+        "--check-queues vsm --shadows off --benchmark 40",
         "--camera",
         "--camera route.json --bake-dags",
         "--camera route.json --list-scenes",
@@ -69,6 +73,31 @@ fn rejects_invalid_arguments_before_loading_a_scene() {
 }
 
 #[test]
+fn reference_tours_reject_overrides_in_either_order() -> Result<()> {
+    for line in [
+        "--quality-gate",
+        "--scene combat --quality-gate out",
+        "--quality-gate out --scene ./meadow",
+        "--quality-gate out --benchmark 60",
+        "--camera path.json --quality-gate out",
+        "--quality-gate out --width 640",
+        "--hud --quality-gate out",
+        "--quality-gate out --hour 13.5",
+        "--aa dlss --quality-gate out",
+        "--npcs 0 --quality-gate out",
+        "--quality-gate out --resource-report out/quality.json",
+    ] {
+        assert!(parse(line).is_err(), "{line}");
+    }
+    let gate = parse("--scene meadow --quality-gate out --validate-resources")?;
+    assert!(matches!(gate.mode, Mode::QualityGate(_)));
+    assert!(parse("--quality-gate out")?.validation);
+    let diagnostic = parse("--hour 13.5 --flicker-audit out --width 640")?;
+    assert!(matches!(diagnostic.mode, Mode::Audit(_)));
+    Ok(())
+}
+
+#[test]
 fn trace_is_optional_and_paths_are_distinct() -> Result<()> {
     let opts = parse("--trace t.json --trace-stride 4 --benchmark 16 --gpu-profile cpu.csv")?;
     assert_eq!(opts.trace_stride, Some(4));
@@ -76,6 +105,12 @@ fn trace_is_optional_and_paths_are_distinct() -> Result<()> {
     assert_eq!(video.hour, Some(13.));
     assert_eq!(video.stream_report, Some(PathBuf::from("frames.csv")));
     assert_eq!(parse("--benchmark 120 --hour 0")?.hour, Some(0.));
+    assert!(
+        parse("--check-queues vsm --shadows vsm --benchmark 40")?
+            .benchmark
+            .check_queues
+            == Some(QueueCheck::Vsm)
+    );
     assert!(parse("--benchmark 120 --at 0.5").is_err());
     assert!(parse("--list-scenes --hour 12").is_err());
     assert!(parse("--hour NaN").is_err());

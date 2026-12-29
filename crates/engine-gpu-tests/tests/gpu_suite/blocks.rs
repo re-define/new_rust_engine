@@ -525,7 +525,9 @@ fn uhd_one_material_covers_every_visible_pixel_across_dispatch_rows() -> Result<
     let red = out
         .rgba8
         .unwrap()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[0] > p[2].saturating_add(32))
         .count();
     println!(

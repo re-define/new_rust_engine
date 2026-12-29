@@ -47,10 +47,18 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let mut scene = registry.open(packages::resolve_scene(
-        &root,
-        args.scene.as_deref().unwrap_or("afterlight"),
-    ))?;
+    let name = args.scene.as_deref().unwrap_or("afterlight");
+    let mut scene = registry.open(if matches!(args.mode, Mode::QualityGate(_)) {
+        root.join(name)
+    } else {
+        packages::resolve_scene(&root, name)
+    })?;
+    if matches!(args.mode, Mode::QualityGate(_)) {
+        anyhow::ensure!(
+            scene.builder_name() == name,
+            "quality tour {name} uses the wrong scene builder"
+        );
+    }
     if let Some(path) = &args.camera {
         let data =
             std::fs::read(path).with_context(|| format!("reading camera {}", path.display()))?;
@@ -143,15 +151,14 @@ fn main() -> Result<()> {
                 args.positions,
             )
         }
-        Mode::Audit(dir) => {
+        Mode::Audit(ref dir) | Mode::QualityGate(ref dir) => {
             let (mut engine, mut clock) = packages::load_offscreen(&scene, &assets, &run)?;
-            engine_harness::capture::run_flicker_audit(
-                &mut engine,
-                &mut clock,
-                &scene,
-                run.size,
-                &dir,
-            )
+            let audit = if matches!(args.mode, Mode::QualityGate(_)) {
+                engine_harness::capture::run_quality_gate
+            } else {
+                engine_harness::capture::run_flicker_audit
+            };
+            audit(&mut engine, &mut clock, &scene, run.size, dir)
         }
         Mode::Record(out) => {
             let t_boot = Instant::now();

@@ -3,7 +3,7 @@
 - **所属层级**：Layer 4 — 纯 CPU 仿真、运行时组装与工具链层（Standalone GPU Integration & Optical Contract Test Suite）
 - **Crate 路径**：`crates/engine-gpu-tests`
 - **编译特性**：`dlss = ["render-ngx/sdk"]`
-- **工作区依赖**：**生产 `[dependencies]` 为空**（由 CI `module_boundaries.rs` 强制守护，且任何其他 Crate 严禁反向依赖 `engine-gpu-tests`）；所有真机端到端测试依赖集中于 `[dev-dependencies]`（`engine-core`、`engine-assets`、`engine-world`、`engine-mover`、`engine-uaf`、`engine-render-api`、`engine-render-core`、`engine-rhi-vulkan`、`engine-runtime`、`engine-harness`、`render-lighting`、`render-ngx`、`scene-afterlight`）。
+- **工作区依赖**：**生产 `[dependencies]` 为空**（由本地测试 `module_boundaries.rs` 强制守护，且任何其他 Crate 严禁反向依赖 `engine-gpu-tests`）；所有真机端到端测试依赖集中于 `[dev-dependencies]`（`engine-core`、`engine-assets`、`engine-world`、`engine-mover`、`engine-uaf`、`engine-render-api`、`engine-render-core`、`engine-rhi-vulkan`、`engine-runtime`、`engine-harness`、`render-lighting`、`render-ngx`、`scene-afterlight`）。
 
 ---
 
@@ -30,6 +30,7 @@
 | [显存与阴影](../../crates/engine-gpu-tests/tests/gpu_suite/memory_and_shadows.rs) | 页池按需增长，每帧核对 `MemoryClass::GeometryPool` 与 `geom_pool_bytes()` 容量一致。将诊断阈值设为 1 B 时，流送仍能推进。641×359 可见性回读增加一项分配，关闭后恢复原分配数量和字节数。另验 N−2 帧反馈、30 帧堆采样、检查器订阅及排空后的资源账本。时间线保持两帧，以核实异步回报上一帧的甘特条，关闭并排空后不再复制。 |
 | [动画与移动](../../crates/engine-gpu-tests/tests/gpu_suite/dispatch.rs) | 对正在行走且完整着地锁定的脚比较显示姿态和世界锚点，水平漂移须小于 4 mm。混合图时钟按本帧实际求值次数及各角色使用的时钟独立核对。 |
 | [光学夹具](../../crates/engine-gpu-tests/tests/gpu_suite/optics.rs) | Afterlight 安装后恢复测试显式指定的天气、粒子和散布选项。固定曝光下比较晴天、阴天、恢复晴天的接收面和太阳盘。恢复值每色通道与初值相差至多 1 级。 |
+| [白天市场的 VSM 投影](../../crates/engine-gpu-tests/tests/gpu_suite/optics/daylight.rs) | Afterlight 首机位，1280×720、13.5 点、晴天、默认 NPC 数量。固定模拟并关闭局部光阴影，依次启用 VSM、关闭主阴影、恢复 VSM。每次等待流送收敛和完整抖动周期后，比较最终 RGBA8 画面。两次启用 VSM 都使亮度下降超过 16 级的像素，在右侧树冠和路缘的占比分别须高于 60% 和 30%。前景路面的亮度变化和各测区的恢复误差均须低于 3 级。 |
 | [屏外反射与 TAA](../../crates/engine-gpu-tests/tests/gpu_suite/optics.rs) | 先验证屏外黑墙遮住镜中天空，再固定镜面，逐帧推进 Halton 抖动。中心 40×40 像素的红通道均值在红色发光墙出现时须比未命中时高出 90 级以上。移走墙和移回墙后的第一帧，与未命中和稳定反射各自的参考值相差均须小于 6 级。 |
 | [光追夹具](../../crates/engine-gpu-tests/tests/gpu_suite/optics/ray_fixture.rs)与[反射测试](../../crates/engine-gpu-tests/tests/gpu_suite/optics.rs) | 用隔离几何验证屏外非投影物体的材质路径。风场反射分别运行 `Auto`、`KhrTlas` 与 `StandardKhr`。自动和 KHR 顶层后端在支持 NV 簇的硬件上验证近场变形，标准 KHR 验证静态三角形。三个后端均验证超出 22 m 以及显式传统几何时实例仍可见。`Auto` 场景还验证热切换到 `StandardKhr` 时上传前拒绝，恢复 `Auto` 后原场景继续出帧。 |
 | [光照依赖](../../crates/engine-gpu-tests/tests/gpu_suite/optics/lights.rs) | 按启用的缓存组合检查节点与读写边。方向缓存和辐照度场在 `DecodeHits` 读取 `DiffuseExitance`，几何追踪阶段不读取该信号。各消费者都不能以 `RawDirect` 代替它。 |
@@ -60,6 +61,7 @@ crates/engine-gpu-tests/
         ├── dispatch.rs                # Afterlight 主角运动、足锁漂移与混合动画时钟
         ├── ndag.rs                    # .ndag v13 按需页流式、FixupChunk 水密割集与像素误差审计测试
         └── optics.rs & optics/        # 受控光学夹具、反射、透射、曝光与云遮蔽
+            ├── daylight.rs             # 白天市场的方向光阴影覆盖、对照与恢复
             ├── filtering.rs            # 降噪与屏外材质路径
             ├── hud.rs                  # 共享图元、调试视图顺序与像素回读
             ├── ray_fixture.rs          # 隔离 TLAS 与变形姿态计数的最小场景
@@ -73,7 +75,7 @@ crates/engine-gpu-tests/
 ## 3. 常用验证命令
 
 ```powershell
-# 仅编译校验全部 GPU 集成测试目标（无 GPU CI 门禁）
+# 仅编译校验全部 GPU 集成测试目标（本地无 GPU 的编译检查）
 cargo test -p engine-gpu-tests --no-run
 
 # 在 Vulkan 设备上串行执行两个测试入口，避免多个实例竞争显存
@@ -85,9 +87,14 @@ cargo test --release -p engine-render-core optical_shader_contracts -- --ignored
 # 只运行显示叠加和天气切换回归
 cargo test --release -p engine-gpu-tests --test gpu_suite -- --ignored --test-threads=1 post_hud_composes cloud_extinction
 
+# 只检查白天 Afterlight 的 VSM 最终着色与恢复
+cargo test --release -p engine-gpu-tests --test gpu_suite afterlight_daylight_vsm -- --ignored --test-threads=1 --nocapture
+
 # 只运行 HLOD 连续性和排空回归
 cargo test --release -p engine-gpu-tests --test gpu_suite continuity -- --ignored --test-threads=1
 ```
+
+白天市场回归使用 Rec.709 权重计算 0 至 255 的画面亮度。右侧树冠取 `[1088,1280) × [0,192)`，路缘取 `[1024,1280) × [480,640)`，前景路面取 `[384,896) × [608,720)`。前景路面逐像素取两次开关对照中较大的绝对差再求平均，排除整幅画面一起变暗的情况。恢复误差取两次启用 VSM 的逐像素平均绝对差。该测试检查最终受光效果，缓存命中与任务丢弃另看已退役帧的反馈。历史缺影的原因与定位过程见[验证记录](../validation.md#一次未改-slang-的阴影回归)。
 
 完整套件包括使用 NV 簇和硬件光追的用例，Windows 呈现测试还需可用窗口环境。`dlss` 特性下的原生重建用例另需 RTX、NGX SDK 和对应 DLL，见 [render-ngx 的验证命令](render-ngx.md)。[光学测试入口](../../crates/engine-render-core/src/optics_tests.rs) 位于渲染内核，单独编译并执行 [optical_contracts.slang](../../shaders/tests/optical_contracts.slang)。
 

@@ -89,8 +89,8 @@ fn parent_culling_preserves_ordered_froxel_lists() -> Result<()> {
         (0, false),
     ] {
         let mut cam = GpuCamera::zeroed();
-        for i in 0..4 {
-            cam.view[i][i] = 1.;
+        for (i, row) in cam.view.iter_mut().enumerate() {
+            row[i] = 1.;
         }
         cam.proj[0][0] = 0.81;
         cam.proj[1][1] = if dense { 1.44 } else { -1.44 };

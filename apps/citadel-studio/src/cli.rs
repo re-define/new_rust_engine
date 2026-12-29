@@ -30,6 +30,7 @@ pub(super) const HELP: &str =
   --cook-cells <new directory>             export a binary scene package
   --bake-dags                              all scenes unless --scene is set
   --benchmark <frames> [--gpu-profile <csv> [--gpu-overlap]] [--shadow-job-limit <count>]
+    [--check-queues standard|vsm]           fail on overflow, dropped work or missing VSM coverage
     [--stream-report <csv>]               track changes in the view, adds CPU work
     [--gpu-memory-report <csv>] [--gpu-budget-mib <MiB>]  diagnostic only
     [--dag-hiz all|none|instance|node|cluster] [--dag-flat] [--dag-expand <0..32768>]
@@ -37,6 +38,7 @@ pub(super) const HELP: &str =
   --system-graphs <dir> [--graph-frame <n>]    World, render, GPU and RHI, default frame 12
   --shots <dir> [--at <0..1>]...                       warm up and save PNG stills
   --flicker-audit <dir>
+  --quality-gate <dir>                     fixed afterlight or meadow tour, includes resource validation
   --record-video <out.mp4> [--keyframes-dir <dir>] [--fps <rate>] [--seconds <duration>]
     [--stream-report <csv>]               match zero-based video frames to coverage and brightness
   [--ui-frames <n>] [--ui-tab assets|chunks|controls|environment|gpu|timeline]
@@ -50,11 +52,12 @@ pub(super) enum Mode {
     CookCells(PathBuf),
     Benchmark(u32),
     Audit(PathBuf),
+    QualityGate(PathBuf),
     Shots(PathBuf),
     Graphs(PathBuf),
     Record(PathBuf),
 }
-pub(super) use engine_harness::benchmark::BenchmarkOptions;
+pub(super) use engine_harness::benchmark::{BenchmarkOptions, QueueCheck};
 pub(super) use engine_harness::capture::VideoTiming as Timing;
 
 pub(super) struct Options {
@@ -130,6 +133,7 @@ impl Options {
     pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
         let mut flags = ParseFlags::default();
         let mut mode = None;
+        let mut tour_override = None;
         let mut opts = Self {
             mode: Mode::Interactive,
             scene: None,
@@ -171,15 +175,31 @@ impl Options {
                 "--system-graphs" => Mode::Graphs(value(&mut args, &flag)?),
                 "--shots" => Mode::Shots(value(&mut args, &flag)?),
                 "--flicker-audit" => Mode::Audit(value(&mut args, &flag)?),
+                "--quality-gate" => Mode::QualityGate(value(&mut args, &flag)?),
                 "--record-video" => Mode::Record(value(&mut args, &flag)?),
                 _ => {
                     opts.parse_flag(&flag, &mut args, &mut flags)?;
+                    if !matches!(flag.as_str(), "--scene" | "--validate-resources") {
+                        tour_override.get_or_insert(flag);
+                    }
                     continue;
                 }
             };
             ensure!(mode.replace(next).is_none(), "choose one mode, see --help");
         }
         opts.mode = mode.unwrap_or(Mode::Interactive);
+        if matches!(opts.mode, Mode::QualityGate(_)) {
+            if let Some(flag) = tour_override {
+                bail!(
+                    "--quality-gate uses a fixed reference tour, remove {flag} or use --flicker-audit"
+                );
+            }
+            ensure!(
+                matches!(opts.scene.as_deref(), None | Some("afterlight" | "meadow")),
+                "--quality-gate supports only --scene afterlight or --scene meadow"
+            );
+            opts.validation = true;
+        }
         opts.validate_and_finalize(flags)?;
         Ok(opts)
     }
@@ -465,6 +485,14 @@ impl Options {
             }
             "--gpu-profile" => self.benchmark.profile = Some(value(args, flag)?),
             "--gpu-overlap" => self.benchmark.profile_mode = GpuProfileMode::Overlap,
+            "--check-queues" => {
+                flags.benchmark_flags = true;
+                self.benchmark.check_queues = Some(enum_arg(
+                    args,
+                    flag,
+                    &[("standard", QueueCheck::Standard), ("vsm", QueueCheck::Vsm)],
+                )?);
+            }
             "--shadow-job-limit" => {
                 flags.benchmark_flags = true;
                 flags.shadow_limit_set = true;
@@ -547,6 +575,11 @@ impl Options {
 
     fn validate_and_finalize(&mut self, flags: ParseFlags) -> Result<()> {
         let non_runtime = matches!(self.mode, Mode::CookCells(_) | Mode::Bake | Mode::List);
+        ensure!(
+            self.benchmark.check_queues != Some(QueueCheck::Vsm)
+                || self.render.shadow == ShadowMode::Vsm,
+            "--check-queues vsm requires --shadows vsm"
+        );
         ensure!(
             !(flags.shadow_limit_set && self.render.shadow == ShadowMode::Mega),
             "--shadow-job-limit only applies to VSM"

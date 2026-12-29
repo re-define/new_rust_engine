@@ -270,8 +270,10 @@ fn gi_history_reduces_stationary_noise_without_taa() -> Result<()> {
                 history[0] += u64::from(fresh);
                 history[1] += u64::from(reused);
                 delta += pixels
-                    .chunks_exact(4)
-                    .zip(previous.chunks_exact(4))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(previous.as_chunks::<4>().0)
                     .map(|(a, b)| (0..3).map(|c| u64::from(a[c].abs_diff(b[c]))).sum::<u64>())
                     .sum::<u64>();
                 previous = pixels;

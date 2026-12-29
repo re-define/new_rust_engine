@@ -48,6 +48,33 @@ struct Track {
     peak: f32,
     end: u32,
 }
+
+// The fixed projection can alternate between adjacent f32 results for
+// the same cluster. Never discard a transition to or from clear depth.
+pub(super) const DEPTH_ROUNDING_ULPS: u32 = 1;
+
+/// Screen-space statistics over the same RGBA and visibility readback used
+/// for the peak triplets. Ignore compacted draw IDs when comparing depth.
+#[derive(Debug)]
+pub(super) struct FrameStats {
+    pub mean: f64,
+    pub contrast: f64,
+    pub mean_delta: f64,
+    pub geometry_fraction: f64,
+    pub depth_bit_change_fraction: f64,
+    pub depth_change_fraction: f64,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Flicker {
+    pub changes: usize,
+    pub severe: usize,
+    pub crossed: usize,
+    pub peak: f32,
+    pub peak_pixel: [u32; 2],
+    pub peak_end: u32,
+}
+
 impl Track {
     fn add(&mut self, frame: u32, c: Sample) {
         let [a, b] = self.previous;
@@ -96,7 +123,7 @@ impl Audit {
             tracks: vec![Track::default(); output[0] as usize * output[1] as usize],
         }
     }
-    pub fn add(&mut self, frame: u32, rgba: &[u8], visibility: &[u64]) -> Result<()> {
+    pub fn add(&mut self, frame: u32, rgba: &[u8], visibility: &[u64]) -> Result<FrameStats> {
         ensure!(
             visibility.len() == self.input[0] as usize * self.input[1] as usize
                 && rgba.len() == self.tracks.len() * 4,
@@ -104,7 +131,14 @@ impl Audit {
             self.input,
             self.output
         );
-        for (i, (track, rgb)) in self.tracks.iter_mut().zip(rgba.chunks_exact(4)).enumerate() {
+        let (mut sum, mut squares, mut delta) = (0., 0., 0.);
+        let (mut geometry, mut raw_changes, mut depth_changes) = (0, 0, 0);
+        for (i, (track, rgb)) in self
+            .tracks
+            .iter_mut()
+            .zip(rgba.as_chunks::<4>().0)
+            .enumerate()
+        {
             let j = if self.output == self.input {
                 i
             } else {
@@ -115,11 +149,53 @@ impl Audit {
                 );
                 (y * self.input[0] + x) as usize
             };
-            track.add(frame, Sample::new(rgb, visibility[j]));
+            let current = Sample::new(rgb, visibility[j]);
+            let luma = f64::from(current.luma);
+            sum += luma;
+            squares += luma * luma;
+            geometry += usize::from(current.reverse_z > 0.);
+            if frame != 0 {
+                let last = track.previous[1];
+                delta += (luma - f64::from(last.luma)).abs();
+                let ulps = current
+                    .reverse_z
+                    .to_bits()
+                    .abs_diff(last.reverse_z.to_bits());
+                raw_changes += usize::from(ulps != 0);
+                let silhouette = (current.reverse_z > 0.) != (last.reverse_z > 0.);
+                depth_changes += usize::from(silhouette || ulps > DEPTH_ROUNDING_ULPS);
+            }
+            track.add(frame, current);
         }
-        Ok(())
+        let n = self.tracks.len() as f64;
+        let mean = sum / n;
+        Ok(FrameStats {
+            mean,
+            contrast: (squares / n - mean * mean).max(0.).sqrt(),
+            mean_delta: delta / n,
+            geometry_fraction: geometry as f64 / n,
+            depth_bit_change_fraction: raw_changes as f64 / n,
+            depth_change_fraction: depth_changes as f64 / n,
+        })
     }
-    pub fn save(&self, path: &Path, label: &str) -> Result<()> {
+    pub fn flicker(&self) -> Flicker {
+        let mut stats = Flicker::default();
+        let width = self.output[0];
+        for (pixel, t) in self.tracks.iter().enumerate() {
+            if t.peak > stats.peak {
+                stats.peak = t.peak;
+                stats.peak_pixel = [pixel as u32 % width, pixel as u32 / width];
+                stats.peak_end = t.end;
+            }
+            stats.changes += usize::from(t.peak > 8.);
+            if t.peak > 22. {
+                stats.severe += 1;
+                stats.crossed += usize::from(t.triplet.iter().any(|s| s.kind != t.triplet[0].kind));
+            }
+        }
+        stats
+    }
+    pub fn save(&self, path: &Path, label: &str) -> Result<Flicker> {
         let [w, h] = self.output;
         let mut csv = BufWriter::new(std::fs::File::create(
             path.join(format!("visibility_{label}.csv")),
@@ -129,20 +205,13 @@ impl Audit {
             "x,y,input_x,input_y,peak,frame,luma,geometry,reverse_z,view_depth_m"
         )?;
         let mut heat = Vec::with_capacity(self.tracks.len() * 4);
-        let (mut changes, mut severe, mut crossed, mut peak) = (0, 0, 0, 0f32);
         for (p, t) in self.tracks.iter().enumerate() {
-            peak = peak.max(t.peak);
             heat.extend_from_slice(&t.overlay());
             if t.peak <= 8. {
                 continue;
             }
-            changes += 1;
             let [x, y] = [p as u32 % w, p as u32 / w];
             let [u, v] = input_pixel([x, y], self.output, self.input);
-            if t.peak > 22. {
-                severe += 1;
-                crossed += usize::from(t.triplet.iter().any(|s| s.kind != t.triplet[0].kind));
-            }
             for (frame, s) in (t.end - 2..=t.end).zip(t.triplet) {
                 let depth = if s.reverse_z > 0. {
                     self.near / s.reverse_z
@@ -157,6 +226,14 @@ impl Audit {
             }
         }
         csv.flush()?;
+        let stats = self.flicker();
+        let Flicker {
+            changes,
+            severe,
+            crossed,
+            peak,
+            ..
+        } = stats;
         let scale = 100. / self.tracks.len() as f32;
         println!(
             "==> [{label}] Oscillating >8/255: {:.2}% ({changes} px) | Severe >22/255: {:.2}% ({severe} px) | Peak osc: {peak:.1}/255 | Severe with geometry class changes: {crossed}",
@@ -170,7 +247,7 @@ impl Audit {
             h,
             image::ColorType::Rgba8,
         )?;
-        Ok(())
+        Ok(stats)
     }
 }
 

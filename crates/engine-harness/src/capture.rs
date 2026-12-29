@@ -1,7 +1,11 @@
 //! Headless still-shot, temporal flicker audit, and H.264 MP4 video capture runners.
 
 mod audit;
+mod flicker;
+mod quality;
 pub use audit::oscillation;
+pub use flicker::run_flicker_audit;
+pub use quality::run_quality_gate;
 
 use crate::camera::{jitter, make_camera, prime_view, scene_view};
 use crate::{mib, stream_report, video};
@@ -115,163 +119,6 @@ pub fn run_shots(
         );
     }
     engine.flush_gpu()
-}
-
-pub fn run_flicker_audit(
-    engine: &mut EngineRuntime,
-    clock: &mut SceneClock,
-    scene: &ScenePackage<SceneClock>,
-    size: [u32; 2],
-    out_dir: &Path,
-) -> Result<()> {
-    let [width, height] = size;
-    std::fs::create_dir_all(out_dir)?;
-    let saved_cycle_seconds = clock.cycle_seconds;
-    let saved_sync_streaming = engine.synchronous_streaming;
-    let saved_capture_visibility = engine.render_config.capture_visibility;
-    let saved_day_cycle = engine.studio.day_cycle_enabled;
-    engine.synchronous_streaming = true;
-    engine.render_config.capture_visibility = true;
-    clock.cycle_seconds = 323.0;
-    let result = (|| -> Result<()> {
-        enum Sampling {
-            Fixed,
-            Cold,
-            Steady,
-        }
-        let controls = clock
-            .audit_shots
-            .first()
-            .into_iter()
-            .flat_map(|&(_, progress, _)| {
-                [
-                    ("held_no_jitter", progress, false, true, Sampling::Fixed),
-                    ("held_jitter", progress, false, true, Sampling::Cold),
-                    ("steady_jitter", progress, false, true, Sampling::Steady),
-                    ("steady_motion", progress, false, false, Sampling::Steady),
-                ]
-            });
-        for (label, progress, moving_sun, held, sampling) in clock
-            .audit_shots
-            .iter()
-            .map(|&(name, t, moving)| (name, t, moving, false, Sampling::Cold))
-            .chain(controls)
-        {
-            let input = if held {
-                FrameInput::WARMUP
-            } else {
-                FrameInput::offline(30)?
-            };
-            engine.studio.day_cycle_enabled = moving_sun;
-            let (eye, target) = scene.sample_camera(progress);
-            prime_view(&mut engine.world, scene.camera(), (eye, target), size)?;
-            let warmup = if held || matches!(sampling, Sampling::Steady) {
-                32
-            } else {
-                8
-            };
-            for warm in 0..warmup {
-                let input = if warm == 0 {
-                    input.with_camera_cut()
-                } else {
-                    input
-                };
-                let cel = clock.publish_daylight(
-                    &mut engine.sim.world,
-                    engine.studio.hour_override,
-                    engine.studio.day_cycle_enabled,
-                    input,
-                );
-                let cam = make_camera(
-                    scene.camera(),
-                    (eye, target),
-                    [width, height],
-                    [width, height],
-                    &cel,
-                    if matches!(sampling, Sampling::Steady) {
-                        jitter(warm, width, height)
-                    } else {
-                        [0.; 2]
-                    },
-                );
-                let _ = engine.step_frame(cam, input, false, None, cel.phase)?;
-            }
-
-            let mut audit = audit::Audit::new(
-                size,
-                engine.reconstruction.input,
-                scene.camera().near.max(0.05),
-            );
-            for f in 0..16u32 {
-                let cel = clock.publish_daylight(
-                    &mut engine.sim.world,
-                    engine.studio.hour_override,
-                    engine.studio.day_cycle_enabled,
-                    input,
-                );
-                let offset = if !matches!(sampling, Sampling::Fixed) {
-                    jitter(f, width, height)
-                } else {
-                    [0.; 2]
-                };
-                let cam = make_camera(
-                    scene.camera(),
-                    (eye, target),
-                    [width, height],
-                    [width, height],
-                    &cel,
-                    offset,
-                );
-                let out = engine.step_frame(cam, input, true, None, cel.phase)?;
-                let gs = out.metrics.gpu_stream;
-                if f == 5 || f == 10 || f == 15 {
-                    let cands_est = gs.tri_clusters_pass1
-                        + gs.tri_clusters_hiz_culled
-                        + gs.voxel_clusters_visible;
-                    println!(
-                        "[{label}] f={f:2} | hour={:.4} | VSM req={} hit={} dirty={} pool={} | BVH={} Grp={} Cand~={} SWBr={} HWBr={} ShBr={}",
-                        cel.hour,
-                        gs.vsm_pages_requested,
-                        gs.vsm_cache_hits,
-                        gs.vsm_dirty_updates,
-                        gs.vsm_pool_used,
-                        gs.bvh_nodes_visited,
-                        gs.dag_groups_selected,
-                        cands_est,
-                        gs.soft_bricks_rendered,
-                        gs.voxel_bricks_rendered,
-                        gs.shadow_bricks,
-                    );
-                }
-                let pixels = out
-                    .rgba8
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("missing audit image"))?;
-                let visibility = out
-                    .metrics
-                    .visibility
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("missing audit visibility"))?;
-                audit.add(f, pixels, visibility)?;
-                if matches!(f, 8 | 9) {
-                    image::save_buffer(
-                        out_dir.join(format!("frame{f}_{label}.png")),
-                        pixels,
-                        width,
-                        height,
-                        image::ColorType::Rgba8,
-                    )?;
-                }
-            }
-            audit.save(out_dir, label)?;
-        }
-        Ok(())
-    })();
-    clock.cycle_seconds = saved_cycle_seconds;
-    engine.synchronous_streaming = saved_sync_streaming;
-    engine.render_config.capture_visibility = saved_capture_visibility;
-    engine.studio.day_cycle_enabled = saved_day_cycle;
-    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -391,7 +238,7 @@ pub fn run_video_capture(
         let mut luma_sum = 0.0f64;
         let mut dark_count = 0u64;
         let mut samples = 0u64;
-        for px in rgba.chunks_exact(4).step_by(17) {
+        for px in rgba.as_chunks::<4>().0.iter().step_by(17) {
             let y = luma(px);
             luma_sum += y;
             if y < 64.0 {
