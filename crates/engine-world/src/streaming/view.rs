@@ -63,6 +63,29 @@ fn ground(p: DVec3) -> DVec2 {
     DVec2::new(p.x, p.z)
 }
 
+#[inline]
+fn box_directional_align(fwd: DVec2, delta: DVec2, half: DVec2, xz_dist_sq: f64) -> f64 {
+    let dot_max = fwd.dot(delta) + fwd.abs().dot(half);
+    if dot_max >= 0.0 {
+        dot_max / xz_dist_sq.sqrt()
+    } else {
+        dot_max / (delta.abs() + half).length()
+    }
+}
+
+#[inline]
+fn box_distance_sq(
+    center: DVec2,
+    half: DVec2,
+    y_span: Option<(f64, f64)>,
+    eye: DVec3,
+) -> (DVec2, f64, f64) {
+    let delta = center - ground(eye);
+    let xz_dist_sq = (delta.abs() - half).max(DVec2::ZERO).length_squared();
+    let dy = y_span.map_or(0.0, |(cy, hy)| ((cy - eye.y).abs() - hy).max(0.0));
+    (delta, xz_dist_sq, xz_dist_sq + dy * dy)
+}
+
 impl StreamView {
     pub fn new(direction: DVec3, fov_y_rad: f32, aspect: f32) -> Self {
         // Project both frustum edges onto the partition plane. Near the
@@ -108,12 +131,7 @@ impl StreamView {
         if distance_sq == 0. {
             return 1.;
         }
-        let dot_max = self.forward.dot(delta) + self.forward.abs().dot(half);
-        let align = if dot_max >= 0. {
-            dot_max / distance_sq.sqrt()
-        } else {
-            dot_max / (delta.abs() + half).length()
-        };
+        let align = box_directional_align(self.forward, delta, half, distance_sq);
         let t = ((align - self.outer_cos) * self.inv_width).clamp(0., 1.);
         self.omni_gain + (1. - self.omni_gain) * t * t * (3. - 2. * t)
     }
@@ -326,15 +344,37 @@ impl StreamPlan {
         self.demand(coord, current, extra).state
     }
 
+    fn cell_box(
+        &self,
+        coord: IVec3,
+        content_bounds: Option<[DVec3; 2]>,
+    ) -> (DVec2, DVec2, Option<(f64, f64)>) {
+        if let Some([bmin, bmax]) = content_bounds {
+            let lo = bmin.min(bmax);
+            let hi = bmin.max(bmax);
+            let min_xz = ground(lo);
+            let max_xz = ground(hi);
+            let y_span = self
+                .cfg
+                .chunk_height_m
+                .map(|_| ((lo.y + hi.y) * 0.5, (hi.y - lo.y) * 0.5));
+            ((min_xz + max_xz) * 0.5, (max_xz - min_xz) * 0.5, y_span)
+        } else {
+            let size = f64::from(self.cfg.chunk_size_m);
+            let y_span = self.cfg.chunk_height_m.map(|h| {
+                let hf = f64::from(h);
+                ((f64::from(coord.y) + 0.5) * hf, 0.5 * hf)
+            });
+            (
+                (DVec2::new(f64::from(coord.x), f64::from(coord.z)) + DVec2::splat(0.5)) * size,
+                DVec2::splat(0.5 * size),
+                y_span,
+            )
+        }
+    }
+
     pub(crate) fn demand(&self, coord: IVec3, current: ChunkResidency, extra: &[DVec3]) -> Demand {
-        let size = f64::from(self.cfg.chunk_size_m);
-        let center =
-            (DVec2::new(f64::from(coord.x), f64::from(coord.z)) + DVec2::splat(0.5)) * size;
-        let half = DVec2::splat(0.5 * size);
-        let y_span = self.cfg.chunk_height_m.map(|h| {
-            let hf = f64::from(h);
-            ((f64::from(coord.y) + 0.5) * hf, 0.5 * hf)
-        });
+        let (center, half, y_span) = self.cell_box(coord, None);
         self.demand_box(center, half, y_span, current, extra)
     }
 
@@ -359,11 +399,7 @@ impl StreamPlan {
         };
 
         let eval_anchor = |eye: DVec3, use_view: bool| -> Demand {
-            let eye_xz = ground(eye);
-            let delta = center - eye_xz;
-            let xz_dist_sq = (delta.abs() - half).max(DVec2::ZERO).length_squared();
-            let dy = y_span.map_or(0.0, |(cy, hy)| ((cy - eye.y).abs() - hy).max(0.0));
-            let distance_sq = xz_dist_sq + dy * dy;
+            let (delta, xz_dist_sq, distance_sq) = box_distance_sq(center, half, y_span, eye);
             let gain = if use_view {
                 self.view.gain(delta, half, xz_dist_sq)
             } else {
@@ -385,7 +421,7 @@ impl StreamPlan {
                 Unloaded
             };
             let sort_priority = self.velocity_angle_priority(
-                eye_xz,
+                ground(eye),
                 if use_view {
                     self.motion_axis
                 } else {
@@ -417,16 +453,7 @@ impl StreamPlan {
                 best.sort_priority = best.sort_priority.min(ahead.sort_priority);
             }
         }
-        if self.sources.authority != self.sources.view {
-            let auth = eval_anchor(self.sources.authority, false);
-            if auth.state > best.state {
-                best = auth;
-            } else if auth.state == best.state {
-                best.distance_sq = best.distance_sq.min(auth.distance_sq);
-                best.sort_priority = best.sort_priority.min(auth.sort_priority);
-            }
-        }
-        for &origin in extra {
+        let mut merge_origin = |origin: DVec3| {
             let other = eval_anchor(origin, false);
             if other.state > best.state {
                 best = other;
@@ -434,8 +461,81 @@ impl StreamPlan {
                 best.distance_sq = best.distance_sq.min(other.distance_sq);
                 best.sort_priority = best.sort_priority.min(other.sort_priority);
             }
+        };
+        if self.sources.authority != self.sources.view {
+            merge_origin(self.sources.authority);
+        }
+        for &origin in extra {
+            merge_origin(origin);
         }
         best
+    }
+
+    fn eval_weighted_source(
+        &self,
+        src: StreamingSource,
+        center: DVec2,
+        half: DVec2,
+        y_span: Option<(f64, f64)>,
+        current: ChunkResidency,
+    ) -> Option<Demand> {
+        use ChunkResidency::*;
+        if src.target_state == Unloaded {
+            return None;
+        }
+        let (delta, xz_dist_sq, edge_dist_sq) = box_distance_sq(center, half, y_span, src.position);
+        let fwd = ground(src.forward).normalize_or_zero();
+        let gain = if fwd == DVec2::ZERO
+            || src.sector_half_angle_rad >= std::f32::consts::PI - 1e-3
+            || xz_dist_sq == 0.0
+        {
+            1.0
+        } else {
+            let align = box_directional_align(fwd, delta, half, xz_dist_sq);
+            let cos_half = f64::from(src.sector_half_angle_rad.cos());
+            if align >= cos_half {
+                ((align - cos_half) / (1.0 - cos_half).max(1e-4)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        if gain <= 0.0 && src.sector_half_angle_rad < std::f32::consts::PI - 1e-3 {
+            return None;
+        }
+
+        let cfg = &self.cfg;
+        let hyst = |level| {
+            if current >= level {
+                f64::from(cfg.ring_hysteresis_m)
+            } else {
+                0.0
+            }
+        };
+        let base_activate = if src.radius_override_m > 0.0 {
+            f64::from(src.radius_override_m)
+        } else {
+            f64::from(cfg.loading_range_m)
+        };
+        let base_load = base_activate + f64::from(cfg.preload_margin_m);
+        let activate_r = base_activate + hyst(Activated);
+        let load_r = base_load + hyst(Loaded);
+
+        let state = if src.target_state == Activated && edge_dist_sq <= activate_r * activate_r {
+            Activated
+        } else if edge_dist_sq <= load_r * load_r {
+            Loaded
+        } else {
+            return None;
+        };
+        let sort_priority =
+            self.velocity_angle_priority(ground(src.position), fwd, center, half, load_r.max(1.0));
+        Some(Demand {
+            state,
+            distance_sq: edge_dist_sq,
+            gain,
+            source_weight: src.weight(),
+            sort_priority,
+        })
     }
 
     /// Evaluate combined 3-state demand across primary `StreamSources`, `SimulationOrigins` extra
@@ -450,113 +550,23 @@ impl StreamPlan {
         extra: &[DVec3],
         sources: &[StreamingSource],
     ) -> Demand {
-        let (center, half, y_span) = if let Some([bmin, bmax]) = content_bounds {
-            let lo = bmin.min(bmax);
-            let hi = bmin.max(bmax);
-            let min_xz = ground(lo);
-            let max_xz = ground(hi);
-            let y_span = self
-                .cfg
-                .chunk_height_m
-                .map(|_| ((lo.y + hi.y) * 0.5, (hi.y - lo.y) * 0.5));
-            ((min_xz + max_xz) * 0.5, (max_xz - min_xz) * 0.5, y_span)
-        } else {
-            let size = f64::from(self.cfg.chunk_size_m);
-            let y_span = self.cfg.chunk_height_m.map(|h| {
-                let hf = f64::from(h);
-                ((f64::from(coord.y) + 0.5) * hf, 0.5 * hf)
-            });
-            (
-                (DVec2::new(f64::from(coord.x), f64::from(coord.z)) + DVec2::splat(0.5)) * size,
-                DVec2::splat(0.5 * size),
-                y_span,
-            )
-        };
+        let (center, half, y_span) = self.cell_box(coord, content_bounds);
         let mut best = self.demand_box(center, half, y_span, current, extra);
-        if sources.is_empty() {
-            return best;
-        }
-        use ChunkResidency::*;
-        let cfg = &self.cfg;
-        let hyst = |level| {
-            if current >= level {
-                f64::from(cfg.ring_hysteresis_m)
-            } else {
-                0.0
-            }
-        };
-
         for &src in sources {
-            if src.target_state == Unloaded {
+            let Some(cand) = self.eval_weighted_source(src, center, half, y_span, current) else {
                 continue;
-            }
-            let w = src.weight();
-            let src_xz = ground(src.position);
-            let delta = center - src_xz;
-            let xz_dist_sq = (delta.abs() - half).max(DVec2::ZERO).length_squared();
-            let dy = y_span.map_or(0.0, |(cy, hy)| ((cy - src.position.y).abs() - hy).max(0.0));
-            let edge_dist_sq = xz_dist_sq + dy * dy;
-            let fwd = ground(src.forward).normalize_or_zero();
-            let gain = if fwd == DVec2::ZERO
-                || src.sector_half_angle_rad >= std::f32::consts::PI - 1e-3
-                || xz_dist_sq == 0.0
-            {
-                1.0
-            } else {
-                let dot_max = fwd.dot(delta) + fwd.abs().dot(half);
-                let align = if dot_max >= 0.0 {
-                    dot_max / xz_dist_sq.sqrt()
-                } else {
-                    dot_max / (delta.abs() + half).length()
-                };
-                let cos_half = f64::from(src.sector_half_angle_rad.cos());
-                if align >= cos_half {
-                    ((align - cos_half) / (1.0 - cos_half).max(1e-4)).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                }
             };
-            if gain <= 0.0 && src.sector_half_angle_rad < std::f32::consts::PI - 1e-3 {
-                continue;
-            }
-
-            let base_activate = if src.radius_override_m > 0.0 {
-                f64::from(src.radius_override_m)
-            } else {
-                f64::from(cfg.loading_range_m)
-            };
-            let base_load = base_activate + f64::from(cfg.preload_margin_m);
-            let activate_r = base_activate + hyst(Activated);
-            let load_r = base_load + hyst(Loaded);
-
-            let candidate_state =
-                if src.target_state == Activated && edge_dist_sq <= activate_r * activate_r {
-                    Activated
-                } else if edge_dist_sq <= load_r * load_r {
-                    Loaded
-                } else {
-                    Unloaded
-                };
-            if candidate_state == Unloaded {
-                continue;
-            }
-            let sort_priority =
-                self.velocity_angle_priority(src_xz, fwd, center, half, load_r.max(1.0));
-            if candidate_state > best.state {
-                best.state = candidate_state;
-                best.distance_sq = edge_dist_sq;
-                best.gain = gain;
-                best.source_weight = w;
-                best.sort_priority = sort_priority;
-            } else if candidate_state == best.state
-                && (w > best.source_weight
-                    || ((w - best.source_weight).abs() < 1e-6
-                        && sort_priority < best.sort_priority))
+            if cand.state > best.state {
+                best = cand;
+            } else if cand.state == best.state
+                && (cand.source_weight > best.source_weight
+                    || ((cand.source_weight - best.source_weight).abs() < 1e-6
+                        && cand.sort_priority < best.sort_priority))
             {
-                best.source_weight = w;
-                best.distance_sq = edge_dist_sq;
-                best.gain = best.gain.max(gain);
-                best.sort_priority = sort_priority;
+                best.source_weight = cand.source_weight;
+                best.distance_sq = cand.distance_sq;
+                best.gain = best.gain.max(cand.gain);
+                best.sort_priority = cand.sort_priority;
             }
         }
         best

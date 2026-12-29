@@ -1,7 +1,7 @@
 //! Pure-CPU studio PBR lighting rigs, albedo/ORM sampling, UV checker, and ACES/BGRA8 conversion.
 
-use crate::{MaterialAsset, MaterialFlags, ShadingModel, TextureAsset};
-use glam::{Vec2, Vec3, Vec4};
+use crate::{MaterialAsset, MaterialFlags, ShadingModel};
+use glam::{Vec2, Vec3};
 
 use super::PreviewLightPreset;
 use super::raster::MaterialTextures;
@@ -89,7 +89,7 @@ pub(super) fn sample_albedo(
         };
         base = c * ao;
     } else if let Some(tex) = &textures.albedo {
-        let s = sample_tex_bilinear(tex, uv);
+        let s = tex.sample_bilinear(uv, tex.srgb);
         base *= Vec3::new(s.x, s.y, s.z);
         alpha *= s.w;
     }
@@ -114,7 +114,7 @@ pub(super) fn shade_pbr(
     let mut roughness = material.roughness.clamp(0.06, 0.99);
     let mut ao = 1.0f32;
     if let Some(orm) = &textures.orm {
-        let s = sample_tex_bilinear(orm, uv);
+        let s = orm.sample_bilinear(uv, orm.srgb);
         ao = s.x.clamp(0.2, 1.0);
         roughness = (roughness * s.y).clamp(0.06, 0.99);
         metallic = (metallic * s.z).clamp(0.0, 1.0);
@@ -191,47 +191,6 @@ pub(super) fn eval_uv_checker(uv: Vec2) -> Vec3 {
         base.y * (0.65 + 0.35 * uv.y.rem_euclid(1.0)),
         base.z,
     )
-}
-
-pub(super) fn sample_tex_bilinear(tex: &TextureAsset, uv: Vec2) -> Vec4 {
-    if tex.width == 0 || tex.height == 0 || tex.rgba8.len() < (tex.width * tex.height * 4) as usize
-    {
-        return Vec4::ONE;
-    }
-    let u = uv.x.rem_euclid(1.0) * tex.width as f32 - 0.5;
-    let v = uv.y.rem_euclid(1.0) * tex.height as f32 - 0.5;
-    let x0 = u.floor() as i32;
-    let y0 = v.floor() as i32;
-    let fx = u - x0 as f32;
-    let fy = v - y0 as f32;
-    let w = tex.width as i32;
-    let h = tex.height as i32;
-    let fetch = |x: i32, y: i32| -> Vec4 {
-        let xi = x.rem_euclid(w) as usize;
-        let yi = y.rem_euclid(h) as usize;
-        let i = (yi * tex.width as usize + xi) * 4;
-        let a = tex.rgba8[i + 3] as f32 * (1.0 / 255.0);
-        if tex.srgb {
-            Vec4::new(
-                crate::bcn::srgb_u8_to_linear(tex.rgba8[i]),
-                crate::bcn::srgb_u8_to_linear(tex.rgba8[i + 1]),
-                crate::bcn::srgb_u8_to_linear(tex.rgba8[i + 2]),
-                a,
-            )
-        } else {
-            Vec4::new(
-                tex.rgba8[i] as f32 * (1.0 / 255.0),
-                tex.rgba8[i + 1] as f32 * (1.0 / 255.0),
-                tex.rgba8[i + 2] as f32 * (1.0 / 255.0),
-                a,
-            )
-        }
-    };
-    let c00 = fetch(x0, y0);
-    let c10 = fetch(x0 + 1, y0);
-    let c01 = fetch(x0, y0 + 1);
-    let c11 = fetch(x0 + 1, y0 + 1);
-    c00.lerp(c10, fx).lerp(c01.lerp(c11, fx), fy)
 }
 
 #[inline]

@@ -6,9 +6,10 @@ use std::{
     cell::Cell,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
     },
+    thread,
 };
 
 #[derive(Clone, Copy)]
@@ -29,74 +30,81 @@ struct WorkerThreadGuard;
 
 impl WorkerThreadGuard {
     fn enter(pool_id: u64, index: usize, local: &Worker<JobBox>) -> Self {
-        CURRENT_WORKER.with(|cell| {
-            cell.set(Some(ActiveWorker {
-                pool_id,
-                index,
-                local: local as *const Worker<JobBox>,
-            }));
-        });
+        CURRENT_WORKER.set(Some(ActiveWorker {
+            pool_id,
+            index,
+            local: local as *const Worker<JobBox>,
+        }));
         Self
     }
 }
 
 impl Drop for WorkerThreadGuard {
     fn drop(&mut self) {
-        CURRENT_WORKER.with(|cell| cell.set(None));
+        CURRENT_WORKER.set(None);
     }
 }
 
 pub(crate) struct PoolShared {
-    pub(crate) id: u64,
-    pub(crate) worker_count: usize,
-    pub(crate) spin_iters: u32,
+    pub(super) id: u64,
+    pub(super) worker_count: usize,
+    pub(super) spin_iters: u32,
     pub(crate) frame: AtomicU64,
     pub(crate) trace: Trace,
     /// Three global priority injectors: `[High, Normal, Background]`.
-    pub(crate) injectors: [Injector<JobBox>; 3],
+    pub(super) injectors: [Injector<JobBox>; 3],
     /// Read-only list of sibling worker stealers populated before any worker starts polling.
-    pub(crate) stealers: OnceLock<Vec<Stealer<JobBox>>>,
-    pub(crate) shutdown: AtomicBool,
-    pub(crate) sleeping: CachePadded<AtomicUsize>,
-    pub(crate) park_lock: Mutex<()>,
-    pub(crate) park_cv: Condvar,
-    pub(crate) pinned_cores: AtomicUsize,
-    pub(crate) executed_jobs: CachePadded<AtomicU64>,
-    pub(crate) stolen_jobs: CachePadded<AtomicU64>,
-    pub(crate) priority_counts: [CachePadded<AtomicU64>; 3],
+    pub(super) stealers: Vec<Stealer<JobBox>>,
+    pub(super) shutdown: AtomicBool,
+    pub(super) sleeping: CachePadded<AtomicUsize>,
+    pub(super) park_lock: Mutex<()>,
+    pub(super) park_cv: Condvar,
+    pub(super) pinned_cores: AtomicUsize,
+    pub(super) executed_jobs: CachePadded<AtomicU64>,
+    pub(super) stolen_jobs: CachePadded<AtomicU64>,
+    pub(super) priority_counts: [CachePadded<AtomicU64>; 3],
 }
 
 impl PoolShared {
     #[inline]
-    pub(crate) fn current_worker_index(&self) -> Option<usize> {
-        CURRENT_WORKER.with(|cell| {
-            cell.get()
-                .and_then(|w| (w.pool_id == self.id).then_some(w.index))
-        })
+    fn current_worker_index(&self) -> Option<usize> {
+        CURRENT_WORKER
+            .get()
+            .and_then(|w| (w.pool_id == self.id).then_some(w.index))
     }
 
     #[inline]
-    fn with_current_local<R>(&self, f: impl FnOnce(&Worker<JobBox>) -> R) -> Option<R> {
-        CURRENT_WORKER.with(|cell| {
-            let w = cell.get()?;
-            if w.pool_id != self.id {
-                return None;
-            }
-            // SAFETY: `CURRENT_WORKER` is thread-local and only set inside `worker_loop` on the
-            // thread that exclusively owns `local`, and cleared by `WorkerThreadGuard::drop`
-            // before `local` is dropped. `Worker<T>::push` / `pop` take `&self` safely from the
-            // owning thread.
-            let local = unsafe { &*w.local };
-            Some(f(local))
-        })
+    fn with_optional_local<R>(&self, f: impl FnOnce(Option<&Worker<JobBox>>) -> R) -> R {
+        let ptr = CURRENT_WORKER
+            .get()
+            .and_then(|w| (w.pool_id == self.id).then_some(w.local));
+        // SAFETY: `CURRENT_WORKER` is thread-local, set only inside `worker_loop` on the
+        // thread that exclusively owns `local`, and cleared by `WorkerThreadGuard::drop`
+        // before `local` is dropped. `Worker<T>::push` / `pop` take `&self` safely from the
+        // owning thread.
+        let local = ptr.map(|p| unsafe { &*p });
+        f(local)
     }
 
     #[inline]
-    pub(crate) fn context_for(&self, worker_index: usize) -> TaskContext {
+    fn context_for(&self, worker_index: usize) -> TaskContext {
         TaskContext {
             worker_index,
             worker_count: self.worker_count,
             frame_index: self.frame.load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    fn push_job(&self, local: Option<&Worker<JobBox>>, job: JobBox) {
+        let prio = job.priority.index();
+        self.priority_counts[prio].fetch_add(1, Ordering::Relaxed);
+        if let Some(local) = local
+            && job.priority != JobPriority::Background
+        {
+            local.push(job);
+        } else {
+            self.injectors[prio].push(job);
         }
     }
 
@@ -106,64 +114,62 @@ impl PoolShared {
     /// Falls back to the global priority injector from external threads or for `Background` work.
     #[inline]
     pub(crate) fn enqueue_local_or_global(&self, job: JobBox) {
-        let prio = job.priority.index();
-        self.priority_counts[prio].fetch_add(1, Ordering::Relaxed);
-        if job.priority != JobPriority::Background {
-            let mut job = Some(job);
-            if self
-                .with_current_local(|local| local.push(job.take().unwrap()))
-                .is_some()
-            {
-                self.wake_one();
-                return;
-            }
-            self.injectors[prio].push(job.unwrap());
-        } else {
-            self.injectors[prio].push(job);
-        }
+        self.with_optional_local(|local| self.push_job(local, job));
         self.wake_one();
     }
 
     pub(crate) fn enqueue_batch_local_or_global(&self, jobs: impl IntoIterator<Item = JobBox>) {
-        let mut count = 0usize;
-        let mut jobs = Some(jobs);
-        if self
-            .with_current_local(|local| {
-                for job in jobs.take().unwrap() {
-                    let prio = job.priority.index();
-                    self.priority_counts[prio].fetch_add(1, Ordering::Relaxed);
-                    if job.priority != JobPriority::Background {
-                        local.push(job);
-                    } else {
-                        self.injectors[prio].push(job);
+        let count = self.with_optional_local(|local| {
+            let mut count = 0usize;
+            for job in jobs {
+                self.push_job(local, job);
+                count += 1;
+            }
+            count
+        });
+        match count {
+            0 => {}
+            1 => self.wake_one(),
+            _ => self.wake_all(),
+        }
+    }
+
+    /// Block until `is_ready()` becomes true. If called on a worker belonging to this pool,
+    /// actively pumps pool jobs using its own exclusive `worker_index` to guarantee zero nested
+    /// deadlocks. External threads spin briefly and then park on `lock`/`cv` so workers keep
+    /// exclusive ownership of `0..worker_count` indices.
+    pub(crate) fn wait_until(&self, is_ready: impl Fn() -> bool, lock: &Mutex<()>, cv: &Condvar) {
+        if is_ready() {
+            return;
+        }
+        if let Some(worker_index) = self.current_worker_index() {
+            let mut cursor = worker_index.wrapping_add(1);
+            while !is_ready() {
+                if let Some(job) = self.pop_for_nested(worker_index, &mut cursor) {
+                    self.execute_job(worker_index, job);
+                } else {
+                    std::hint::spin_loop();
+                    if !is_ready() {
+                        thread::yield_now();
                     }
-                    count += 1;
                 }
-            })
-            .is_some()
-        {
-            if count == 1 {
-                self.wake_one();
-            } else if count > 1 {
-                self.wake_all();
             }
             return;
         }
-        for job in jobs.unwrap() {
-            let prio = job.priority.index();
-            self.priority_counts[prio].fetch_add(1, Ordering::Relaxed);
-            self.injectors[prio].push(job);
-            count += 1;
+        for _ in 0..self.spin_iters {
+            if is_ready() {
+                return;
+            }
+            std::hint::spin_loop();
         }
-        if count == 1 {
-            self.wake_one();
-        } else if count > 1 {
-            self.wake_all();
+        let mut guard = lock.lock();
+        while !is_ready() {
+            cv.wait(&mut guard);
         }
     }
 
     #[inline]
-    pub(crate) fn wake_one(&self) {
+    fn wake_one(&self) {
         fence(Ordering::SeqCst);
         if self.sleeping.load(Ordering::Relaxed) > 0 {
             let _guard = self.park_lock.lock();
@@ -172,7 +178,7 @@ impl PoolShared {
     }
 
     #[inline]
-    pub(crate) fn wake_all(&self) {
+    fn wake_all(&self) {
         fence(Ordering::SeqCst);
         if self.sleeping.load(Ordering::Relaxed) > 0 {
             let _guard = self.park_lock.lock();
@@ -181,13 +187,8 @@ impl PoolShared {
     }
 
     fn has_any_work(&self) -> bool {
-        if self.injectors.iter().any(|inj| !inj.is_empty()) {
-            return true;
-        }
-        if let Some(stealers) = self.stealers.get() {
-            return stealers.iter().any(|s| !s.is_empty());
-        }
-        false
+        self.injectors.iter().any(|inj| !inj.is_empty())
+            || self.stealers.iter().any(|s| !s.is_empty())
     }
 
     fn pop_inner(
@@ -196,20 +197,20 @@ impl PoolShared {
         pop_local: impl FnOnce() -> Option<JobBox>,
         steal_cursor: &mut usize,
     ) -> Option<JobBox> {
-        if let Some(job) = steal_one(&self.injectors[JobPriority::High.index()]) {
+        if let Some(job) = steal_retry(|| self.injectors[JobPriority::High.index()].steal()) {
             return Some(job);
         }
         if let Some(job) = pop_local() {
             return Some(job);
         }
-        if let Some(job) = steal_one(&self.injectors[JobPriority::Normal.index()]) {
+        if let Some(job) = steal_retry(|| self.injectors[JobPriority::Normal.index()].steal()) {
             return Some(job);
         }
         if let Some(job) = self.steal_from_siblings(worker_index, steal_cursor) {
             self.stolen_jobs.fetch_add(1, Ordering::Relaxed);
             return Some(job);
         }
-        steal_one(&self.injectors[JobPriority::Background.index()])
+        steal_retry(|| self.injectors[JobPriority::Background.index()].steal())
     }
 
     /// Priority-ordered dequeue for a worker thread owning `local`:
@@ -229,21 +230,16 @@ impl PoolShared {
 
     /// Priority-ordered dequeue when a worker thread is inside a nested wait (`scope`/`wait`),
     /// preserving its exclusive `worker_index` and avoiding any deadlock even with 1 worker.
-    pub(crate) fn pop_for_nested(
-        &self,
-        worker_index: usize,
-        steal_cursor: &mut usize,
-    ) -> Option<JobBox> {
+    fn pop_for_nested(&self, worker_index: usize, steal_cursor: &mut usize) -> Option<JobBox> {
         self.pop_inner(
             worker_index,
-            || self.with_current_local(|local| local.pop()).flatten(),
+            || self.with_optional_local(|local| local.and_then(Worker::pop)),
             steal_cursor,
         )
     }
 
     fn steal_from_siblings(&self, self_index: usize, steal_cursor: &mut usize) -> Option<JobBox> {
-        let stealers = self.stealers.get()?;
-        let n = stealers.len();
+        let n = self.stealers.len();
         if n <= 1 {
             return None;
         }
@@ -253,7 +249,7 @@ impl PoolShared {
             if victim == self_index {
                 continue;
             }
-            if let Some(job) = steal_from_stealer(&stealers[victim]) {
+            if let Some(job) = steal_retry(|| self.stealers[victim].steal()) {
                 *steal_cursor = victim.wrapping_add(1);
                 return Some(job);
             }
@@ -262,7 +258,7 @@ impl PoolShared {
     }
 
     #[inline]
-    pub(crate) fn execute_job(&self, worker_index: usize, job: JobBox) {
+    fn execute_job(&self, worker_index: usize, job: JobBox) {
         let ctx = self.context_for(worker_index);
         self.executed_jobs.fetch_add(1, Ordering::Relaxed);
         // Never let an uncaught panic kill a worker thread; task wrappers capture and propagate
@@ -272,20 +268,9 @@ impl PoolShared {
 }
 
 #[inline]
-fn steal_one(injector: &Injector<JobBox>) -> Option<JobBox> {
+fn steal_retry(mut f: impl FnMut() -> Steal<JobBox>) -> Option<JobBox> {
     loop {
-        match injector.steal() {
-            Steal::Success(job) => return Some(job),
-            Steal::Empty => return None,
-            Steal::Retry => std::hint::spin_loop(),
-        }
-    }
-}
-
-#[inline]
-fn steal_from_stealer(stealer: &Stealer<JobBox>) -> Option<JobBox> {
-    loop {
-        match stealer.steal() {
+        match f() {
             Steal::Success(job) => return Some(job),
             Steal::Empty => return None,
             Steal::Retry => std::hint::spin_loop(),
@@ -305,7 +290,6 @@ pub(super) fn worker_loop(
         shared.pinned_cores.fetch_add(1, Ordering::Relaxed);
     }
     let _worker_guard = WorkerThreadGuard::enter(shared.id, worker_index, &local);
-    debug_assert!(shared.stealers.get().is_some());
 
     let mut steal_cursor = worker_index.wrapping_add(1);
     loop {

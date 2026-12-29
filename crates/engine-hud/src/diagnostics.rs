@@ -45,6 +45,7 @@ const RULE: [u8; 4] = [109, 151, 163, 105];
 const MINT: [u8; 4] = [79, 231, 193, 255];
 const LABEL: [u8; 4] = [170, 197, 207, 255];
 const VALUE: [u8; 4] = [236, 251, 250, 255];
+const CROSSHAIR: [u8; 4] = [140, 255, 228, 234];
 const WIDTH: u32 = 162;
 const PAD: u32 = 8;
 const STATS_HEIGHT: u32 = 19;
@@ -81,7 +82,7 @@ impl HudFrame {
             }
         }
         if settings.crosshair && w.min(h) >= 15 {
-            self.crosshair([w / 2, h / 2], scale, [140, 255, 228, 234]);
+            self.crosshair([w / 2, h / 2], scale, CROSSHAIR);
         }
     }
 
@@ -89,13 +90,14 @@ impl HudFrame {
         if w < 66 || h < 17 || (settings.crosshair && w < 144 && h < 44) {
             return;
         }
-        let text = if settings.stats {
-            format!("FPS {}", Count(data.fps.round() as u32))
+        let (tag, value) = if settings.stats {
+            ("FPS", data.fps.round() as u32)
         } else if settings.ecs {
-            format!("ECS {}", Count(data.entities))
+            ("ECS", data.entities)
         } else {
-            format!("I/O {}", Count(data.pending_reads))
+            ("I/O", data.pending_reads)
         };
+        let text = format!("{tag} {}", Count(value));
         self.rect([2, 2], [62, 13], GRAPHITE);
         self.rect([2, 2], [1, 13], MINT);
         self.text([7, 5], &text, 1, VALUE);
@@ -126,7 +128,7 @@ impl<'a> Panel<'a> {
     fn draw(mut self, settings: HudSettings, data: HudReadout) {
         if settings.stats {
             self.field(
-                8,
+                PAD,
                 67,
                 6,
                 "FPS",
@@ -249,9 +251,9 @@ impl fmt::Display for Bytes {
         if self.0 < 1024 {
             return write!(f, "{} B", self.0);
         }
-        let mut bytes = self.0 as f64;
-        let mut unit = "B";
-        for next in ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"] {
+        let mut bytes = self.0 as f64 / 1024.0;
+        let mut unit = "KiB";
+        for next in ["MiB", "GiB", "TiB", "PiB", "EiB"] {
             if bytes < 1024.0 {
                 break;
             }

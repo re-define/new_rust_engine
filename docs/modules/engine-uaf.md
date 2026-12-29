@@ -29,7 +29,7 @@ crates/engine-uaf/src/
 ├── chooser.rs                    # 独立多列声明式 ChooserTable<T> (GameplayTag/速度/扇区/排序与 PoseSearch 数据库预选)
 ├── abstract_skeleton.rs          # 抽象骨骼门面
 │   ├── collections.rs            # 128-bit LabelGuid / SetGuid, 父先于子拓扑集合与属性类型
-│   ├── bindings.rs               # 5 模式 TranslationRetargetMode, 跨骨架双级映射与 18 标准语义骨骼自动识别
+│   ├── bindings.rs & defaults.rs # 5 模式 TranslationRetargetMode, 跨骨架双级映射与 18 标准语义骨骼自动识别
 │   ├── schema.rs                 # [set_index * num_lods + lod] 扁平烘焙 AttributeSchema
 │   ├── blend.rs                  # 拓扑继承权重 AbstractBlendMask 与 TimeFactor/WeightFactor 配置
 │   └── space.rs                  # Local / MeshSpace 正逆旋转空间转换器 BoneSpace
@@ -39,21 +39,24 @@ crates/engine-uaf/src/
 │   ├── definition.rs             # UafModule::compile 优先级 Kahn 线性化与 default_character 模板
 │   ├── instance.rs               # UafModuleInstance 事件推进、前置/后置任务队列与主线程延迟动作刷新
 │   └── waves.rs                  # schedule_module_waves 跨 Actor 依赖波次编排器
-├── motion_bank.rs                # MotionBank 共享只读动作库（Copy MotionPose + 扁平单分配 pose_rotations: Box<[Quat]>）、镜像表与累积水平根位移积分表
+├── motion_bank.rs                # MotionBank 共享只读动作库（Copy MotionPose + 扁平单分配 pose_rotations: Box<[Quat]>）与累积水平根位移积分表
+│   ├── binding.rs                # SkeletonBankBinding, BoneMask 与 MirrorBoneTable 对称镜像表
 │   ├── library.rs                # 多库命名空间链接与跨骨架旋转通道自动重映射
 │   ├── lod.rs                    # 祖先闭包关节裁剪计划 JointPlan (lod & 深度<=2 distant_lod)
 │   ├── search.rs & search/validation.rs # 离线 24D->6D PcaKdTree 搜索与正交基/包围盒完整性校验
-│   └── pose_search.rs & pose_search/ # database.rs 数据库、features.rs 特征与共享方差归一化、index.rs 两类搜索索引
+│   └── pose_search.rs & pose_search/
+│       ├── database.rs & features.rs # 数据库/标注与特征提取共享方差归一化
+│       └── index.rs & index/pca_kd.rs & index/vp_tree.rs # PCA KD-Tree 与 VP-Tree 空间搜索索引
 ├── program.rs                    # 声明式求值图与虚拟机门面
-│   ├── compiler.rs & compiler/   # spec.rs 图声明、link.rs 子图链接、node.rs 节点编译
+│   ├── compiler.rs & compiler/   # spec.rs 图声明、link.rs 子图链接、node.rs & branch_nodes.rs 节点编译
 │   ├── branch.rs                 # 活跃分支与过渡路由
 │   ├── interfaces.rs             # Trait 生命周期、状态和接口查询
 │   ├── operation.rs              # 固定输入数量的姿态操作及类型校验
 │   ├── walk.rs                   # 小图零分配位集 NodeSet 与单趟父先于子相关性边传播器 Walk
 │   ├── update.rs                 # EvaluationGraph::update 单次状态推进、同步组时钟与根运动提取
 │   ├── vm/                       # EvaluationVm 扁平字节码降低与姿态栈/MeshSpace 并行求值 (mod.rs, lower.rs, eval.rs)
-│   ├── machine.rs & machine/condition.rs # 层级 StateTree / StateMachine 与转移条件
-│   ├── slot.rs                   # Slot, 多列 Chooser (含 gameplay_tag/speed_range/angle_sector) 与 ProxyTable
+│   ├── machine.rs & machine/compile.rs & machine/condition.rs # 层级 StateTree / StateMachine 编译、执行与转移条件
+│   ├── slot.rs & slot/chooser.rs # Slot, 多列 Chooser (含 gameplay_tag/speed_range/angle_sector) 与 ProxyTable
 │   ├── dynamic.rs                # 有界动态层栈 BlendStack (MAX_BLEND_STACK_LAYERS = 4 + 溢出 DeadBlend 折叠)
 │   ├── injection.rs              # 命名运行时 InjectionSite (inject_subgraph / inject_clip / eject_site + DeadBlend 衰减)
 │   ├── blend.rs & transition.rs  # 6 种 BlendCurve、骨骼缩放 Profile 与双帧速度捕获 Freeze/Inertial/DeadBlend
@@ -62,7 +65,9 @@ crates/engine-uaf/src/
 │   ├── parameters.rs & registry.rs # 图参数/事件句柄与开放式 AnimationTrait/PoseTrait/StateTreeTask/AnimOp 注册表
 │   ├── tests.rs & tests/         # 回放 playback.rs、求值规范 uaf_ue6.rs 与文档示例回归
 │   └── mover.rs & simulation.rs  # MotionProgram 实现、StepGraph SimulationState 与 display_alpha 双端点姿态插值
-├── traits.rs & traits/           # matching.rs 运动匹配、modifiers.rs 修饰器与 presentation.rs 展示姿态
+├── traits.rs                     # 角色动画状态 UafInstance、TraitStack 与评估上下文
+│   ├── matching.rs & modifiers.rs # 运动匹配、惯性化与脚部 IK / 上半身叠加修饰器
+│   └── presentation.rs & presentation/skinning.rs # 降频节流、Worker 调度与 FK/重定向/蒙皮矩阵生成
 ├── warping.rs                    # SkewWarp、OffsetRootBoneTrait、SteeringTrait、StrafeWarpingTrait 与双人 InteractionAlignment 求解器
 ├── traversal.rs                  # 四关键帧三段式翻越轨迹扭曲与 TraversalMotion 实现
 ├── full_body_ik.rs               # 8 次迭代脊柱/骨盆松弛 + 解析双骨余弦定理 FullBodyRig + LWC 脚部锁定

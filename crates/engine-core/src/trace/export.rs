@@ -1,6 +1,10 @@
 use super::{Event, Trace};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io::Write, sync::atomic::Ordering};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    io::Write,
+    sync::atomic::Ordering,
+};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct TraceSummary {
@@ -19,16 +23,16 @@ fn metadata(pid: u32, tid: usize, name: &str) -> Value {
 fn encode(ev: &Event, tid: usize, epoch: u64) -> Value {
     let mut args = json!({"frame":ev.frame});
     if let Some(step) = ev.step {
-        args["step"] = step.into()
+        args["step"] = step.into();
     }
     if let Some(request) = ev.request {
-        args["request"] = request.into()
+        args["request"] = request.into();
     }
     for &(key, value) in &ev.fields {
-        args[key] = value.into()
+        args[key] = value.into();
     }
     if ev.gpu {
-        args["queue_offset_ns"] = ev.start.into()
+        args["queue_offset_ns"] = ev.start.into();
     }
     let mut value = json!({"name":ev.name,"cat":ev.category,"pid":if ev.gpu {2}else{1},
         "tid":tid,"ts":micros(epoch.saturating_add(ev.start)),"args":args});
@@ -53,14 +57,14 @@ impl Trace {
         let lanes = session
             .map(|s| s.lanes.lock().unwrap().clone())
             .unwrap_or_default();
-        let mut gpu = BTreeMap::new();
+        let mut gpu: BTreeMap<(u64, &'static str), Vec<Event>> = BTreeMap::new();
         let mut epoch = 0;
         write!(output, "{{\"traceEvents\":[")?;
         {
             let mut first = true;
             let mut emit = |v: Value| -> anyhow::Result<()> {
                 if !first {
-                    write!(output, ",")?
+                    write!(output, ",")?;
                 }
                 first = false;
                 serde_json::to_writer(&mut output, &v)?;
@@ -77,9 +81,7 @@ impl Trace {
                 for e in events {
                     if e.gpu {
                         stats.gpu_passes += 1;
-                        gpu.entry((e.frame, e.category))
-                            .or_insert_with(Vec::new)
-                            .push(e);
+                        gpu.entry((e.frame, e.category)).or_default().push(e);
                     } else {
                         epoch = epoch.max(e.start.saturating_add(e.duration.unwrap_or(0)));
                         emit(encode(&e, tid, 0))?;
@@ -94,15 +96,18 @@ impl Trace {
                 ))?;
                 let mut ids = BTreeMap::new();
                 for ((_, queue), mut events) in gpu {
-                    let tid = ids.len() + 1;
-                    if !ids.contains_key(queue) {
-                        ids.insert(queue, tid);
-                        emit(metadata(2, tid, queue))?;
-                    }
+                    let next_tid = ids.len() + 1;
+                    let tid = match ids.entry(queue) {
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(entry) => {
+                            emit(metadata(2, next_tid, queue))?;
+                            *entry.insert(next_tid)
+                        }
+                    };
                     let base = epoch.saturating_add(100_000);
                     events.sort_by_key(|e| e.start);
                     for e in events {
-                        emit(encode(&e, ids[queue], base))?;
+                        emit(encode(&e, tid, base))?;
                         epoch = epoch.max(
                             base.saturating_add(e.start)
                                 .saturating_add(e.duration.unwrap_or(0)),

@@ -1,5 +1,6 @@
 use crate::PhysicsShape;
 use engine_core::EntityId;
+pub use engine_core::time::PhysicsStamp;
 use glam::{DVec3, Quat, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,8 +71,7 @@ impl StepImpulses {
     }
 }
 
-/// Generic trigger volume / impulse zone activation event emitted on overlap/contact
-/// (replaces hardcoded game-specific spring-pad rules inside the physics solver).
+/// Generic trigger volume / impulse zone activation event emitted on overlap/contact.
 #[derive(Clone, Copy, Debug)]
 pub struct TriggerEvent {
     pub trigger_entity: EntityId,
@@ -150,8 +150,7 @@ impl PhysicsInputBuffer {
     }
 }
 
-/// Complete completed-step state for a single active (or newly settled) dynamic rigid body.
-/// Replaces three parallel vectors with one cache-friendly record per body.
+/// Completed-step state for a single active (or newly settled) dynamic rigid body.
 #[derive(Clone, Copy, Debug)]
 pub struct DynamicBodySample {
     pub entity: EntityId,
@@ -189,8 +188,6 @@ pub struct PhysicsOutputBuffer {
     pub physics_origin: DVec3,
     pub step_ms: f32,
 }
-
-pub use engine_core::time::PhysicsStamp;
 
 impl PhysicsOutputBuffer {
     /// Presentation only. Gameplay and scene queries read the current simulation state.
@@ -375,6 +372,16 @@ impl<'a> SubstepQuery<'a> {
     pub fn new(inner: &'a dyn PhysicsSceneQuery, substep: u32) -> Self {
         Self { inner, substep }
     }
+
+    #[inline]
+    fn filter_for(&self, ignore: Option<EntityId>) -> QueryFilter {
+        QueryFilter::ignoring(ignore).with_substep(Some(self.substep))
+    }
+
+    #[inline]
+    fn with_default_substep(&self, filter: QueryFilter) -> QueryFilter {
+        filter.with_substep(filter.substep.or(Some(self.substep)))
+    }
 }
 
 impl PhysicsSceneQuery for SubstepQuery<'_> {
@@ -385,12 +392,8 @@ impl PhysicsSceneQuery for SubstepQuery<'_> {
         max_dist: f32,
         ignore: Option<EntityId>,
     ) -> Option<SweepHit> {
-        self.inner.raycast_filtered(
-            origin,
-            direction,
-            max_dist,
-            QueryFilter::ignoring(ignore).with_substep(Some(self.substep)),
-        )
+        self.inner
+            .raycast_filtered(origin, direction, max_dist, self.filter_for(ignore))
     }
 
     fn raycast_filtered(
@@ -404,7 +407,7 @@ impl PhysicsSceneQuery for SubstepQuery<'_> {
             origin,
             direction,
             max_dist,
-            filter.with_substep(filter.substep.or(Some(self.substep))),
+            self.with_default_substep(filter),
         )
     }
 
@@ -415,12 +418,8 @@ impl PhysicsSceneQuery for SubstepQuery<'_> {
         ignore: Option<EntityId>,
         hits: &mut Vec<EntityId>,
     ) {
-        self.inner.overlap_sphere_filtered(
-            origin,
-            radius,
-            QueryFilter::ignoring(ignore).with_substep(Some(self.substep)),
-            hits,
-        );
+        self.inner
+            .overlap_sphere_filtered(origin, radius, self.filter_for(ignore), hits);
     }
 
     fn overlap_sphere_filtered(
@@ -430,12 +429,8 @@ impl PhysicsSceneQuery for SubstepQuery<'_> {
         filter: QueryFilter,
         hits: &mut Vec<EntityId>,
     ) {
-        self.inner.overlap_sphere_filtered(
-            origin,
-            radius,
-            filter.with_substep(filter.substep.or(Some(self.substep))),
-            hits,
-        );
+        self.inner
+            .overlap_sphere_filtered(origin, radius, self.with_default_substep(filter), hits);
     }
 
     fn body_kind(&self, entity: EntityId) -> Option<BodyKind> {
@@ -474,7 +469,7 @@ impl PhysicsSceneQuery for SubstepQuery<'_> {
             half_height,
             radius,
             delta,
-            QueryFilter::ignoring(ignore).with_substep(Some(self.substep)),
+            self.filter_for(ignore),
         )
     }
 
@@ -491,7 +486,7 @@ impl PhysicsSceneQuery for SubstepQuery<'_> {
             half_height,
             radius,
             delta,
-            filter.with_substep(filter.substep.or(Some(self.substep))),
+            self.with_default_substep(filter),
         )
     }
 }

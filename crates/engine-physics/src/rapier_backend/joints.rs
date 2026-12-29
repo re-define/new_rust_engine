@@ -1,5 +1,6 @@
 use super::RapierBackend;
 use crate::backend::{JointDrive, JointLink, PhysicsInputBuffer};
+use crate::geometry::vec3_to_point;
 use engine_core::EntityId;
 use rapier3d::prelude::*;
 
@@ -11,13 +12,7 @@ impl RapierBackend {
     /// CCD and contact resolution, retaining the dynamic body's free rotation.
     /// Fully dynamic joints remain under the iterative solver's control.
     pub(super) fn project_kinematic_anchors(&mut self) {
-        let mut ordered: Vec<(u64, ImpulseJointHandle)> = self
-            .links
-            .iter()
-            .map(|(entity, &handle)| (entity.to_u64(), handle))
-            .collect();
-        ordered.sort_unstable_by_key(|&(id, _)| id);
-        for (_, handle) in ordered {
+        for &handle in self.links.values() {
             let Some(joint) = self.impulse_joints.get(handle) else {
                 continue;
             };
@@ -48,7 +43,7 @@ impl RapierBackend {
                 .retain(|_, h| self.impulse_joints.get(*h).is_some());
         }
         for child in &inputs.remove_joints {
-            if let Some(h) = self.links.remove(child) {
+            if let Some(h) = self.links.remove(&child.to_u64()) {
                 self.impulse_joints.remove(h, true);
             }
         }
@@ -70,19 +65,20 @@ impl RapierBackend {
             }
             let mut joint = SphericalJointBuilder::new()
                 .contacts_enabled(false)
-                .local_anchor1(point![p.x, p.y, p.z])
-                .local_anchor2(point![c.x, c.y, c.z]);
+                .local_anchor1(vec3_to_point(p))
+                .local_anchor2(vec3_to_point(c));
             if let Some(limit) = link.angular_limit.filter(|a| a.is_finite()) {
                 let angle = limit.clamp(0., std::f32::consts::PI);
                 for axis in ANGULAR_AXES {
                     joint = joint.limits(axis, [-angle, angle]);
                 }
             }
-            if let Some(h) = self.links.remove(&child) {
+            let key = child.to_u64();
+            if let Some(h) = self.links.remove(&key) {
                 self.impulse_joints.remove(h, true);
             }
             self.links
-                .insert(child, self.impulse_joints.insert(a.rb, b.rb, joint, true));
+                .insert(key, self.impulse_joints.insert(a.rb, b.rb, joint, true));
         }
     }
 
@@ -90,7 +86,7 @@ impl RapierBackend {
         for drive in drives {
             let Some(j) = self
                 .links
-                .get(&drive.child)
+                .get(&drive.child.to_u64())
                 .and_then(|h| self.impulse_joints.get_mut(*h))
             else {
                 continue;

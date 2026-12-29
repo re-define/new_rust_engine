@@ -1,12 +1,12 @@
-use super::{
-    BodyKind, DVec3, EntityId, PhysicsSceneQuery, Proxy, ProxyPartition, ProxySlot, QueryFilter,
-    QueryWorld, SweepHit, Vec3,
-};
-use crate::geometry::{local_to_world, na_to_quat};
+use super::{Proxy, ProxyPartition, ProxySlot, QueryWorld};
+use crate::geometry::{local_to_world, na_to_quat, na_to_vec3, vec3_to_na, vec3_to_point};
+use crate::{BodyKind, PhysicsSceneQuery, QueryFilter, SweepHit};
+use engine_core::EntityId;
+use glam::{DVec3, Vec3};
 use rapier3d::parry::{
     partitioning::Qbvh,
     query::{
-        DefaultQueryDispatcher,
+        DefaultQueryDispatcher, ShapeCastStatus,
         details::{
             NormalConstraints, RayCompositeShapeToiAndNormalBestFirstVisitor, ShapeCastOptions,
             TOICompositeShapeShapeBestFirstVisitor,
@@ -14,7 +14,7 @@ use rapier3d::parry::{
         intersection_test,
         visitors::BoundingVolumeIntersectionsVisitor,
     },
-    shape::TypedSimdCompositeShape,
+    shape::{FeatureId, TypedSimdCompositeShape},
 };
 use rapier3d::prelude::*;
 
@@ -30,10 +30,17 @@ impl<'a> QueryView<'a> {
         Self { world, step: None }
     }
 
+    #[inline]
+    fn substep_index(&self, index: u32) -> Option<usize> {
+        ((index as usize) < self.world.intermediate_steps).then_some(index as usize)
+    }
+
     /// Zero-based fixed step inside this frame, or the final pose for a single step.
     pub fn at_substep(self, index: u32) -> Self {
-        let step = ((index as usize) < self.world.intermediate_steps).then_some(index as usize);
-        Self { step, ..self }
+        Self {
+            step: self.substep_index(index),
+            ..self
+        }
     }
 
     fn partitions(&self) -> [(&ProxyPartition, &[Isometry<f32>], DVec3); 2] {
@@ -89,10 +96,7 @@ impl<'a> QueryView<'a> {
     }
 
     fn resolve_filter(&self, filter: QueryFilter) -> ResolvedFilter {
-        let step = filter
-            .substep
-            .map(|i| ((i as usize) < self.world.intermediate_steps).then_some(i as usize))
-            .unwrap_or(self.step);
+        let step = filter.substep.map_or(self.step, |i| self.substep_index(i));
         let mut memberships = filter.memberships;
         let mut mask = filter.filter;
         let mut ignore_owner = None;
@@ -164,11 +168,11 @@ impl TypedSimdCompositeShape for PartitionParts<'_> {
         if !self.filter.allows(p) {
             return;
         }
-        let pose = match (p.samples, self.filter.step) {
-            (Some(start), Some(step)) => &self.samples[start + step],
-            _ => &p.pose,
-        };
-        f(Some(pose), &*p.shape.0, None);
+        f(
+            Some(p.pose_at(self.samples, self.filter.step)),
+            &*p.shape.0,
+            None,
+        );
     }
 
     fn map_untyped_part_at(
@@ -204,26 +208,27 @@ impl PhysicsSceneQuery for QueryView<'_> {
             return None;
         }
         let p = &self.world.dynamics.proxies[loc.slot as usize];
-        let (before, after) = match (p.samples, substep.map(|s| s as usize).or(self.step)) {
-            (Some(start), Some(step)) => {
-                let clamped = step.min(self.world.intermediate_steps);
-                let prev = if clamped == 0 {
+        let (before, after) = match p.samples {
+            Some(start) => {
+                debug_assert!(self.world.intermediate_steps > 0);
+                let step = substep
+                    .map(|s| s as usize)
+                    .or(self.step)
+                    .unwrap_or(self.world.intermediate_steps)
+                    .min(self.world.intermediate_steps);
+                let prev = if step == 0 {
                     p.prev_pose
                 } else {
-                    self.world.samples[start + clamped - 1]
+                    self.world.samples[start + step - 1]
                 };
-                let cur = if clamped < self.world.intermediate_steps {
-                    self.world.samples[start + clamped]
+                let cur = if step < self.world.intermediate_steps {
+                    self.world.samples[start + step]
                 } else {
                     p.pose
                 };
                 (prev, cur)
             }
-            (Some(start), None) => (
-                self.world.samples[start + self.world.intermediate_steps - 1],
-                p.pose,
-            ),
-            (None, _) => (p.prev_pose, p.pose),
+            None => (p.prev_pose, p.pose),
         };
         if before == after {
             return Some((DVec3::ZERO, 0.0));
@@ -232,7 +237,7 @@ impl PhysicsSceneQuery for QueryView<'_> {
         if !local_d.is_finite() {
             return None;
         }
-        let p_local = point![local_d.x, local_d.y, local_d.z];
+        let p_local = vec3_to_point(local_d);
         let on_support = before.inverse_transform_point(&p_local);
         let p_after = after.transform_point(&on_support);
         let delta = DVec3::new(
@@ -277,7 +282,7 @@ impl PhysicsSceneQuery for QueryView<'_> {
                 if !o.is_finite() {
                     return None;
                 }
-                let ray = Ray::new(point![o.x, o.y, o.z], vector![dir.x, dir.y, dir.z]);
+                let ray = Ray::new(vec3_to_point(o), vec3_to_na(dir));
                 let mut visitor =
                     RayCompositeShapeToiAndNormalBestFirstVisitor::new(parts, &ray, limit, true);
                 parts
@@ -288,7 +293,7 @@ impl PhysicsSceneQuery for QueryView<'_> {
             },
             |h| h.time_of_impact,
         )?;
-        let normal = Vec3::new(h.normal.x, h.normal.y, h.normal.z);
+        let normal = na_to_vec3(&h.normal);
         Some(SweepHit {
             toi: h.time_of_impact,
             normal,
@@ -333,17 +338,19 @@ impl PhysicsSceneQuery for QueryView<'_> {
             }
             let pose = Isometry::translation(o.x, o.y, o.z);
             let bounds = ball.compute_aabb(&pose);
-            let parts = PartitionParts {
-                partition,
-                samples,
-                filter: resolved,
-            };
             let mut check = |&slot: &u32| {
-                parts.map_typed_part_at(slot, |p, shape, _| {
-                    if intersection_test(p.unwrap(), shape, &pose, &ball).unwrap_or(false) {
-                        hits.push(partition.proxies[slot as usize].id);
-                    }
-                });
+                let p = &partition.proxies[slot as usize];
+                if resolved.allows(p)
+                    && intersection_test(
+                        p.pose_at(samples, resolved.step),
+                        &*p.shape.0,
+                        &pose,
+                        &ball,
+                    )
+                    .unwrap_or(false)
+                {
+                    hits.push(p.id);
+                }
                 true
             };
             let mut visitor = BoundingVolumeIntersectionsVisitor::new(&bounds, &mut check);
@@ -391,7 +398,7 @@ impl PhysicsSceneQuery for QueryView<'_> {
         let capsule = Capsule::new_y(half_height.max(0.), radius);
         let ball = Ball::new(radius);
         let shape: &dyn Shape = if half_height <= 0. { &ball } else { &capsule };
-        let velocity = vector![dir.x, dir.y, dir.z];
+        let velocity = vec3_to_na(dir);
         let resolved = self.resolve_filter(filter);
 
         let (hit_id, hit_slot, h, hit_origin) = self.best_partition_hit(
@@ -425,20 +432,14 @@ impl PhysicsSceneQuery for QueryView<'_> {
             },
             |h| h.time_of_impact,
         )?;
-        let normal = Vec3::new(h.normal1.x, h.normal1.y, h.normal1.z);
-        let fallback_surface = Vec3::new(-h.normal2.x, -h.normal2.y, -h.normal2.z)
-            .try_normalize()
-            .unwrap_or(normal);
+        let normal = na_to_vec3(&h.normal1);
+        let fallback_surface = (-na_to_vec3(&h.normal2)).try_normalize().unwrap_or(normal);
         let p = self.world.proxy(hit_slot);
-        let hit_pose = match (p.samples, resolved.step) {
-            (Some(start), Some(step)) => &self.world.samples[start + step],
-            _ => &p.pose,
-        };
+        let hit_pose = p.pose_at(&self.world.samples, resolved.step);
         let surface_normal =
             resolve_surface_normal(&*p.shape.0, hit_pose, h.witness1, fallback_surface);
-        let started_penetrating = h.status
-            == rapier3d::parry::query::ShapeCastStatus::PenetratingOrWithinTargetDist
-            || h.time_of_impact == 0.0;
+        let started_penetrating =
+            h.status == ShapeCastStatus::PenetratingOrWithinTargetDist || h.time_of_impact == 0.0;
         Some(SweepHit {
             toi: h.time_of_impact / len,
             normal,
@@ -477,11 +478,11 @@ fn resolve_surface_normal(
     if let Some(trimesh) = shape.as_trimesh() {
         let local = pose.inverse_transform_point(&witness1);
         let (_, feat) = trimesh.project_local_point_and_get_feature(&local);
-        if let rapier3d::parry::shape::FeatureId::Face(face_id) = feat {
+        if let FeatureId::Face(face_id) = feat {
             let tri_idx = face_id % (trimesh.num_triangles() as u32);
             if let Some(n) = trimesh.triangle(tri_idx).normal() {
                 let rot = na_to_quat(&pose.rotation);
-                let world_face = (rot * Vec3::new(n.x, n.y, n.z)).normalize_or_zero();
+                let world_face = (rot * na_to_vec3(&n)).normalize_or_zero();
                 if world_face.dot(fallback) > 0.0 {
                     return world_face;
                 }

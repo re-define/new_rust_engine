@@ -18,6 +18,8 @@ pub use worker::IoContext;
 #[cfg(test)]
 mod tests;
 
+const MAX_QUEUED_JOBS: usize = 256;
+
 #[derive(Clone)]
 pub struct IoPool(Arc<Owner>);
 struct Owner {
@@ -126,9 +128,10 @@ impl Drop for Owner {
                 job.receipt.trace().mark("IO", "Shutdown", &[]);
             }
         }
+        let current = thread::current().id();
         for w in self.workers.drain(..) {
             // It is legal for an operation to own the last pool reference.
-            if w.thread().id() != thread::current().id() {
+            if w.thread().id() != current {
                 let _ = w.join();
             }
         }
@@ -293,7 +296,7 @@ impl IoLane {
         let mut q = shared.queue.lock();
         {
             let mut stats = self.quota.stats.lock();
-            if q.jobs.len() >= 256
+            if q.jobs.len() >= MAX_QUEUED_JOBS
                 || stats.outstanding >= self.quota.max_requests
                 || req.estimated_bytes > self.quota.max_bytes - stats.reserved_bytes
             {

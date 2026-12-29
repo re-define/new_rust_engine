@@ -164,12 +164,24 @@ impl EvaluationVm {
                     crate::StrafeWarpingTrait::apply(&graph.strafe_nodes[idx], ctx, inst);
                 }
                 Task::InjectionSite(site_idx) => {
-                    self.eval_injection_site(
-                        graph, stack, ctx, inst, site_idx, depth, bones, &mut stats,
-                    );
+                    let frame = EvalFrame {
+                        graph,
+                        stack,
+                        ctx,
+                        depth,
+                        bones,
+                    };
+                    self.eval_injection_site(&frame, inst, site_idx, &mut stats);
                 }
                 Task::Layers(slot) => {
-                    self.eval_layers(graph, stack, ctx, inst, slot, depth, bones, &mut stats);
+                    let frame = EvalFrame {
+                        graph,
+                        stack,
+                        ctx,
+                        depth,
+                        bones,
+                    };
+                    self.eval_layers(&frame, inst, slot, &mut stats);
                 }
                 Task::Cache(slot) => {
                     pose_slot(&mut self.cache, slot, bones).copy_from(&inst.current_pose)
@@ -183,19 +195,14 @@ impl EvaluationVm {
         inst.last_root_motion
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn eval_injection_site(
         &mut self,
-        graph: &EvaluationGraph,
-        stack: &TraitStack,
-        ctx: &UafEvalContext,
+        frame: &EvalFrame<'_, '_>,
         inst: &mut UafInstance,
         site_idx: usize,
-        depth: usize,
-        bones: usize,
         stats: &mut EvaluationStats,
     ) {
-        let site_def = &graph.injection_sites[site_idx];
+        let site_def = &frame.graph.injection_sites[site_idx];
         let Some(slot) = inst
             .program
             .injections
@@ -206,45 +213,41 @@ impl EvaluationVm {
             return;
         };
         if let Some(src) = slot.source.as_mut() {
-            let target = pose_slot(&mut self.stack, depth, bones);
+            let target = pose_slot(&mut self.stack, frame.depth, frame.bones);
             match src {
                 injection::InjectedSource::Subgraph {
                     graph: sub_graph,
                     instance,
                 } => {
                     let nested = self.nested.get_or_insert_with(Default::default);
-                    nested.evaluate_graph(sub_graph, stack, ctx, instance);
-                    let sub = &instance.last_evaluation;
-                    stats.task_count += sub.task_count + 1;
-                    stats.samples += sub.samples;
-                    stats.cache_hits += sub.cache_hits;
-                    stats.blend_depth = stats.blend_depth.max(depth + 1 + sub.blend_depth);
+                    nested.evaluate_graph(sub_graph, frame.stack, frame.ctx, instance);
+                    merge_sub_stats(stats, &instance.last_evaluation, frame.depth);
                     target.copy_from(&instance.current_pose);
                 }
                 injection::InjectedSource::Clip {
                     start,
                     len,
                     looping,
-                    frame,
+                    frame: clip_frame,
                     pose,
                     prev_pose,
                     prev_dt,
                     ..
                 } => {
                     std::mem::swap(pose, prev_pose);
-                    *prev_dt = ctx.dt.max(1.0 / 120.0);
-                    let a = (frame.floor() as usize).min(len.saturating_sub(1));
+                    *prev_dt = frame.ctx.dt.max(1.0 / 120.0);
+                    let a = (clip_frame.floor() as usize).min(len.saturating_sub(1));
                     let b = if *looping {
                         (a + 1) % (*len).max(1)
                     } else {
                         (a + 1).min(len.saturating_sub(1))
                     };
-                    pose.values.reset(&graph.schema);
+                    pose.values.reset(&frame.graph.schema);
                     sample_pose(
-                        ctx.bank,
+                        frame.ctx.bank,
                         *start + a,
                         *start + b,
-                        frame.fract() as f32,
+                        clip_frame.fract() as f32,
                         inst.mirrored,
                         pose,
                     );
@@ -254,8 +257,8 @@ impl EvaluationVm {
             }
             if slot.weight > 1e-5 {
                 let mut blend_ctx = BlendCtx {
-                    graph,
-                    bank: ctx.bank,
+                    graph: frame.graph,
+                    bank: frame.ctx.bank,
                     mesh_a: &mut self.mesh_a,
                     mesh_b: &mut self.mesh_b,
                 };
@@ -273,26 +276,21 @@ impl EvaluationVm {
                 std::mem::swap(&mut inst.current_pose, target);
             }
         }
-        if let Some(cap) = slot.dead_blend.as_ref()
-            && slot.dead_duration > 1e-4
-        {
-            let norm_t = (slot.dead_elapsed / slot.dead_duration).clamp(0.0, 1.0);
-            let profile =
-                blend::Profile::uniform_with_curve(BlendMethod::DeadBlend, BlendCurve::Smooth);
-            cap.apply(&profile, norm_t, &mut inst.current_pose);
+        if let Some(cap) = slot.dead_blend.as_ref() {
+            apply_dead_blend(
+                cap,
+                slot.dead_elapsed,
+                slot.dead_duration,
+                &mut inst.current_pose,
+            );
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn eval_layers(
         &mut self,
-        graph: &EvaluationGraph,
-        stack: &TraitStack,
-        ctx: &UafEvalContext,
+        frame: &EvalFrame<'_, '_>,
         inst: &mut UafInstance,
         slot: usize,
-        depth: usize,
-        bones: usize,
         stats: &mut EvaluationStats,
     ) {
         let Some(layers) = inst.program.layers.as_mut() else {
@@ -304,26 +302,22 @@ impl EvaluationVm {
             .iter()
             .any(|p| p.id.stack == slot && p.replacement.is_some())
         {
-            pose_slot(&mut self.stack, depth + 1, bones).copy_from(&inst.current_pose);
+            pose_slot(&mut self.stack, frame.depth + 1, frame.bones).copy_from(&inst.current_pose);
         }
         for entry in &mut layers.entries {
             if entry.id.stack != slot || !entry.needs_pose() {
                 continue;
             }
-            let spec = &graph.stacks[slot].actions[entry.action];
-            nested.evaluate_graph(&spec.graph, stack, ctx, &mut entry.instance);
-            let sub = &entry.instance.last_evaluation;
-            stats.task_count += sub.task_count + 1;
-            stats.samples += sub.samples;
-            stats.cache_hits += sub.cache_hits;
-            stats.blend_depth = stats.blend_depth.max(depth + 1 + sub.blend_depth);
-            let target = pose_slot(&mut self.stack, depth, bones);
+            let spec = &frame.graph.stacks[slot].actions[entry.action];
+            nested.evaluate_graph(&spec.graph, frame.stack, frame.ctx, &mut entry.instance);
+            merge_sub_stats(stats, &entry.instance.last_evaluation, frame.depth);
+            let target = pose_slot(&mut self.stack, frame.depth, frame.bones);
             target.copy_from(&entry.instance.current_pose);
-            let (scratch, base) = self.stack.split_at_mut(depth + 1);
-            let target = &mut scratch[depth];
+            let (scratch, base) = self.stack.split_at_mut(frame.depth + 1);
+            let target = &mut scratch[frame.depth];
             let mut blend_ctx = BlendCtx {
-                graph,
-                bank: ctx.bank,
+                graph: frame.graph,
+                bank: frame.ctx.bank,
                 mesh_a: &mut self.mesh_a,
                 mesh_b: &mut self.mesh_b,
             };
@@ -337,16 +331,45 @@ impl EvaluationVm {
             );
             std::mem::swap(&mut inst.current_pose, target);
         }
-        if let Some(Some(overflow)) = layers.overflow_blends.get(slot)
-            && overflow.duration > 1e-4
-        {
-            let norm_t = (overflow.elapsed / overflow.duration).clamp(0.0, 1.0);
-            let profile =
-                blend::Profile::uniform_with_curve(BlendMethod::DeadBlend, BlendCurve::Smooth);
-            overflow
-                .capture
-                .apply(&profile, norm_t, &mut inst.current_pose);
+        if let Some(Some(overflow)) = layers.overflow_blends.get(slot) {
+            apply_dead_blend(
+                &overflow.capture,
+                overflow.elapsed,
+                overflow.duration,
+                &mut inst.current_pose,
+            );
         }
+    }
+}
+
+struct EvalFrame<'a, 'b> {
+    graph: &'a EvaluationGraph,
+    stack: &'a TraitStack,
+    ctx: &'a UafEvalContext<'b>,
+    depth: usize,
+    bones: usize,
+}
+
+#[inline]
+fn merge_sub_stats(stats: &mut EvaluationStats, sub: &EvaluationStats, depth: usize) {
+    stats.task_count += sub.task_count + 1;
+    stats.samples += sub.samples;
+    stats.cache_hits += sub.cache_hits;
+    stats.blend_depth = stats.blend_depth.max(depth + 1 + sub.blend_depth);
+}
+
+#[inline]
+fn apply_dead_blend(
+    capture: &transition::Capture,
+    elapsed: f32,
+    duration: f32,
+    pose: &mut CompactPose,
+) {
+    if duration > 1e-4 {
+        let norm_t = (elapsed / duration).clamp(0.0, 1.0);
+        let profile =
+            blend::Profile::uniform_with_curve(BlendMethod::DeadBlend, BlendCurve::Smooth);
+        capture.apply(&profile, norm_t, pose);
     }
 }
 

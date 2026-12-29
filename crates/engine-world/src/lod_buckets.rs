@@ -332,39 +332,8 @@ impl LodBucketScheduler {
 
             // Variable tick-rate controller with ±jitter_frac deterministic staggering.
             let interval = intervals[tier.index()].max(0.0);
-            if is_new && interval > 0.0 {
-                // Spread brand-new entities uniformly across `[0, interval]` on their first frame
-                // so a freshly streamed chunk never spikes all entities on the same tick.
-                let phase = hash_unit_f32(sample.entity, 0x9e37_79b9);
-                entry.next_tick_countdown_s = interval * phase;
-            }
-
-            entry.accumulated_dt += dt;
-            if interval <= 0.0 {
-                entry.should_tick = true;
-                entry.tick_dt = entry.accumulated_dt;
-                entry.accumulated_dt = 0.0;
-                entry.next_tick_countdown_s = 0.0;
+            if step_entity_tick(entry, sample.entity, interval, jitter_frac, is_new, dt) {
                 ticked += 1;
-            } else {
-                // Clamp countdown if entity just promoted into a faster-ticking tier.
-                if entry.next_tick_countdown_s > interval * (1.0 + jitter_frac) {
-                    entry.next_tick_countdown_s = interval;
-                }
-                entry.next_tick_countdown_s -= dt;
-                if entry.next_tick_countdown_s <= 0.0 {
-                    entry.should_tick = true;
-                    entry.tick_dt = entry.accumulated_dt;
-                    entry.accumulated_dt = 0.0;
-                    entry.epoch = entry.epoch.wrapping_add(1);
-                    let jitter =
-                        (hash_unit_f32(sample.entity, entry.epoch) * 2.0 - 1.0) * jitter_frac;
-                    entry.next_tick_countdown_s = (interval * (1.0 + jitter)).max(0.001);
-                    ticked += 1;
-                } else {
-                    entry.should_tick = false;
-                    entry.tick_dt = 0.0;
-                }
             }
         }
 
@@ -528,6 +497,51 @@ fn compute_significance(tier: LodTier, dist: f32, cutoffs: &[f32; 4]) -> f32 {
             let frac = ((dist - start) / span).clamp(0.0, 1.0);
             (3.0 - i as f32) - frac
         }
+    }
+}
+
+#[inline]
+fn step_entity_tick(
+    entry: &mut LodEntityState,
+    entity: EntityId,
+    interval: f32,
+    jitter_frac: f32,
+    is_new: bool,
+    dt: f32,
+) -> bool {
+    if is_new && interval > 0.0 {
+        // Spread brand-new entities uniformly across `[0, interval]` on their first frame
+        // so a freshly streamed chunk never spikes all entities on the same tick.
+        let phase = hash_unit_f32(entity, 0x9e37_79b9);
+        entry.next_tick_countdown_s = interval * phase;
+    }
+
+    entry.accumulated_dt += dt;
+    if interval <= 0.0 {
+        entry.should_tick = true;
+        entry.tick_dt = entry.accumulated_dt;
+        entry.accumulated_dt = 0.0;
+        entry.next_tick_countdown_s = 0.0;
+        return true;
+    }
+
+    // Clamp countdown if entity just promoted into a faster-ticking tier.
+    if entry.next_tick_countdown_s > interval * (1.0 + jitter_frac) {
+        entry.next_tick_countdown_s = interval;
+    }
+    entry.next_tick_countdown_s -= dt;
+    if entry.next_tick_countdown_s <= 0.0 {
+        entry.should_tick = true;
+        entry.tick_dt = entry.accumulated_dt;
+        entry.accumulated_dt = 0.0;
+        entry.epoch = entry.epoch.wrapping_add(1);
+        let jitter = (hash_unit_f32(entity, entry.epoch) * 2.0 - 1.0) * jitter_frac;
+        entry.next_tick_countdown_s = (interval * (1.0 + jitter)).max(0.001);
+        true
+    } else {
+        entry.should_tick = false;
+        entry.tick_dt = 0.0;
+        false
     }
 }
 

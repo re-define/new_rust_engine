@@ -27,7 +27,9 @@
 | [`src/lib.rs`](../../crates/engine-shader-build/src/lib.rs) | `ShaderTarget`（含 `.define(k, v)` / `.precise()`）、`compile_crate_shaders` | 编译目标 DSL、依赖追踪、按目标数与可用并行度分配线程的 `slangc` 调度器及单目标编译入口 `compile_target` |
 | [`src/spirv.rs`](../../crates/engine-shader-build/src/spirv.rs) | `inject_per_primitive_ext`、`reflect_push_constant_bytes` | 共享 32 位 SPIR-V 字流解码器、`PushLayout` 递归求解 Push Constant 字节跨度并执行编译期校验（`<= 128 B`）与 `PerPrimitiveEXT` 字节码重写器 |
 | [`src/tests.rs`](../../crates/engine-shader-build/src/tests.rs) | 构建契约测试 | 覆盖阶段文件名、传递依赖、缺失逐图元输入与结构体偏移 |
-| [`src/structs.rs`](../../crates/engine-shader-build/src/structs.rs) | `FieldType`、`FieldSpec`、`StructSpec`、`SHARED_STRUCTS` (25 项)、`VFX_STRUCTS` (4 项)、`HUD_STRUCTS` (2 项)、`write_engine_structs` | 验证 Vulkan Scalar Layout 对齐，按表生成 Slang 定义和 Rust 的尺寸及字段偏移断言 |
+| [`src/structs.rs`](../../crates/engine-shader-build/src/structs.rs) | `FieldType`、`FieldSpec`、`StructSpec`、`write_engine_structs` | 验证 Vulkan Scalar Layout 对齐，按表生成 Slang 定义和 Rust 的尺寸及字段偏移断言 |
+| [`src/structs/core.rs`](../../crates/engine-shader-build/src/structs/core.rs) | `SHARED_STRUCTS` (25 项) | 核心引擎与资产层共享 GPU 结构体 ABI 声明表 |
+| [`src/structs/vfx_hud.rs`](../../crates/engine-shader-build/src/structs/vfx_hud.rs) | `VFX_STRUCTS` (4 项)、`HUD_STRUCTS` (2 项) | Niagara VFX 与 HUD 共享 GPU 结构体 ABI 声明表 |
 
 ---
 

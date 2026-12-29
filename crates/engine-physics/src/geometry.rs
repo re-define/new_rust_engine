@@ -1,6 +1,6 @@
 //! Geometry is built once per recipe. Queries and the solver share immutable shape data.
 use engine_assets::ColliderShape;
-use glam::{DVec3, Quat};
+use glam::{DVec3, Quat, Vec3};
 use rapier3d::prelude::*;
 
 const LWC_ORIGIN_QUANT_M: f64 = 128.0;
@@ -55,29 +55,52 @@ pub(crate) fn next_origin(origin: DVec3, viewer: DVec3) -> DVec3 {
     DVec3::new(quantize(viewer.x), quantize(viewer.y), quantize(viewer.z))
 }
 
-pub(crate) fn quat_to_na(rotation: Quat) -> nalgebra::UnitQuaternion<f32> {
+#[inline]
+fn quat_to_na(rotation: Quat) -> nalgebra::UnitQuaternion<f32> {
     nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
         rotation.w, rotation.x, rotation.y, rotation.z,
     ))
 }
 
+#[inline]
 pub(crate) fn na_to_quat(rotation: &nalgebra::UnitQuaternion<f32>) -> Quat {
     let q = rotation.quaternion();
     Quat::from_xyzw(q.i, q.j, q.k, q.w).normalize()
 }
 
-pub(crate) fn world_to_local(origin: DVec3, world: DVec3) -> Vector<f32> {
-    let d = (world - origin).as_vec3();
-    vector![d.x, d.y, d.z]
+#[inline]
+pub(crate) fn vec3_to_na(v: Vec3) -> Vector<f32> {
+    vector![v.x, v.y, v.z]
 }
 
+#[inline]
+pub(crate) fn vec3_to_point(v: Vec3) -> Point<f32> {
+    point![v.x, v.y, v.z]
+}
+
+#[inline]
+pub(crate) fn na_to_vec3(v: &Vector<f32>) -> Vec3 {
+    Vec3::new(v.x, v.y, v.z)
+}
+
+#[inline]
+pub(crate) fn world_to_local(origin: DVec3, world: DVec3) -> Vector<f32> {
+    vec3_to_na((world - origin).as_vec3())
+}
+
+#[inline]
 pub(crate) fn local_to_world(origin: DVec3, local: Vector<f32>) -> DVec3 {
     origin + DVec3::new(local.x as f64, local.y as f64, local.z as f64)
 }
 
+#[inline]
 pub(crate) fn local_pose(origin: DVec3, position: DVec3, rotation: Quat) -> Isometry<f32> {
-    let d = (position - origin).as_vec3();
-    Isometry::from_parts(Translation::new(d.x, d.y, d.z), quat_to_na(rotation))
+    Isometry::from_parts(
+        Translation {
+            vector: world_to_local(origin, position),
+        },
+        quat_to_na(rotation),
+    )
 }
 
 /// One-based step index. Both the solver and the synchronous sweep use this pose.
@@ -127,7 +150,7 @@ fn build_shape(shape: &ColliderShape) -> SharedShape {
             heights,
             scale,
         } => {
-            if *nrows >= 2 && *ncols >= 2 && heights.len() == (*nrows) * (*ncols) {
+            if *nrows >= 2 && *ncols >= 2 && nrows.checked_mul(*ncols) == Some(heights.len()) {
                 let mat = DMatrix::from_row_slice(*nrows, *ncols, heights);
                 SharedShape::heightfield(
                     mat,

@@ -35,6 +35,13 @@ impl Default for PageStreamerConfig {
     }
 }
 
+impl PageStreamerConfig {
+    fn is_over_budget(self, count: usize, bytes: u64) -> bool {
+        (self.max_resident_pages > 0 && count > self.max_resident_pages)
+            || (self.max_resident_bytes > 0 && bytes > self.max_resident_bytes)
+    }
+}
+
 /// Snapshot counters for telemetry and tests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PageStreamerStats {
@@ -67,6 +74,17 @@ struct InFlightEntry<P> {
     ticket: IoTicket<P>,
     priority: u16,
     estimated_bytes: u64,
+}
+
+impl<P> InFlightEntry<P> {
+    fn promote(&mut self, priority: u16) -> bool {
+        if priority > self.priority {
+            self.priority = priority;
+            self.ticket.promote(priority);
+            return true;
+        }
+        false
+    }
 }
 
 struct ResidentEntry<P> {
@@ -145,10 +163,8 @@ where
     /// Promote the priority of an already in-flight ticket for `key`, returning `true` if raised.
     pub fn promote(&mut self, key: &K, priority: u16) -> bool {
         if let Some(entry) = self.in_flight.get_mut(key)
-            && priority > entry.priority
+            && entry.promote(priority)
         {
-            entry.priority = priority;
-            entry.ticket.promote(priority);
             self.counters.requests_promoted += 1;
             return true;
         }
@@ -263,9 +279,7 @@ where
         }
         if let Some(entry) = self.in_flight.get_mut(&key) {
             self.counters.requests_deduped += 1;
-            if priority > entry.priority {
-                entry.priority = priority;
-                entry.ticket.promote(priority);
+            if entry.promote(priority) {
                 self.counters.requests_promoted += 1;
             }
             return Ok(false);
@@ -405,11 +419,10 @@ where
         mut is_pinned: impl FnMut(&K, &P) -> bool,
         mut on_evict: impl FnMut(K, P),
     ) -> usize {
-        let over_budget = |count: usize, bytes: u64, cfg: PageStreamerConfig| -> bool {
-            (cfg.max_resident_pages > 0 && count > cfg.max_resident_pages)
-                || (cfg.max_resident_bytes > 0 && bytes > cfg.max_resident_bytes)
-        };
-        if !over_budget(self.resident.len(), self.resident_bytes, self.config) {
+        if !self
+            .config
+            .is_over_budget(self.resident.len(), self.resident_bytes)
+        {
             return 0;
         }
 
@@ -423,7 +436,10 @@ where
 
         let mut evicted = 0usize;
         for (_, key) in candidates {
-            if !over_budget(self.resident.len(), self.resident_bytes, self.config) {
+            if !self
+                .config
+                .is_over_budget(self.resident.len(), self.resident_bytes)
+            {
                 break;
             }
             if let Some(entry) = self.resident.remove(&key) {

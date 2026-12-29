@@ -59,11 +59,6 @@ impl RowMask {
     pub fn word(&self, idx: usize) -> u64 {
         self.0[idx]
     }
-    pub fn intersect_with(&mut self, other: &Self) {
-        for (a, &b) in self.0.iter_mut().zip(&other.0) {
-            *a &= b;
-        }
-    }
     pub fn truncate(&mut self, len: usize) {
         let full_words = len / 64;
         let rem = len % 64;

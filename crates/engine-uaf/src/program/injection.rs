@@ -237,14 +237,12 @@ impl EvaluationGraph {
             .with_context(|| format!("unknown injection_site '{site}'"))
     }
 
-    /// Mount an arbitrary compiled sub-graph into named `InjectionSite` `site`.
-    /// Replaces any existing active injection smoothly via `DeadBlend` capture.
-    pub fn inject_subgraph(
+    fn mount_source(
         &self,
         actor: &mut UafInstance,
         site: &str,
-        subgraph: Arc<EvaluationGraph>,
         blend_in_s: Option<f32>,
+        make_source: impl FnOnce(&UafInstance) -> Result<InjectedSource>,
     ) -> Result<InjectionId> {
         let (site_idx, def) = self.find_injection_site(site)?;
         let blend_in = blend_in_s.unwrap_or(def.default_blend_in_s);
@@ -252,13 +250,7 @@ impl EvaluationGraph {
             blend_in.is_finite() && blend_in >= 0.0,
             "invalid injection blend_in_s"
         );
-        let mut child = Box::new(UafInstance::new_layer(
-            actor.entity,
-            actor.phase_offset,
-            actor.upper_body_overlay,
-        ));
-        child.mirrored = actor.mirrored;
-        child.playback_speed = actor.playback_speed;
+        let source = make_source(actor)?;
         let state = actor
             .program
             .injections
@@ -285,10 +277,7 @@ impl EvaluationGraph {
         };
         state.slots[site_idx] = Some(ActiveSlot {
             id,
-            source: Some(InjectedSource::Subgraph {
-                graph: subgraph,
-                instance: child,
-            }),
+            source: Some(source),
             weight: if blend_in <= 1e-4 { 1.0 } else { 0.0 },
             blend_in_s: blend_in,
             blend_out_s: def.default_blend_out_s,
@@ -299,6 +288,30 @@ impl EvaluationGraph {
             dead_duration,
         });
         Ok(id)
+    }
+
+    /// Mount an arbitrary compiled sub-graph into named `InjectionSite` `site`.
+    /// Replaces any existing active injection smoothly via `DeadBlend` capture.
+    pub fn inject_subgraph(
+        &self,
+        actor: &mut UafInstance,
+        site: &str,
+        subgraph: Arc<EvaluationGraph>,
+        blend_in_s: Option<f32>,
+    ) -> Result<InjectionId> {
+        self.mount_source(actor, site, blend_in_s, |actor| {
+            let mut child = Box::new(UafInstance::new_layer(
+                actor.entity,
+                actor.phase_offset,
+                actor.upper_body_overlay,
+            ));
+            child.mirrored = actor.mirrored;
+            child.playback_speed = actor.playback_speed;
+            Ok(InjectedSource::Subgraph {
+                graph: subgraph,
+                instance: child,
+            })
+        })
     }
 
     /// Lightweight clip-montage injection into named `InjectionSite` `site` with zero JSON
@@ -312,45 +325,16 @@ impl EvaluationGraph {
         looping: bool,
         blend_in_s: Option<f32>,
     ) -> Result<InjectionId> {
-        let (site_idx, def) = self.find_injection_site(site)?;
-        let blend_in = blend_in_s.unwrap_or(def.default_blend_in_s);
-        ensure!(
-            blend_in.is_finite() && blend_in >= 0.0,
-            "invalid injection blend_in_s"
-        );
-        let (range, _) = bank
-            .clips()
-            .iter()
-            .find(|(r, name)| name == clip_name && !r.is_empty())
-            .with_context(|| format!("unknown clip '{clip_name}' for injection_site '{site}'"))?;
-        let state = actor
-            .program
-            .injections
-            .get_or_insert_with(Default::default);
-        state.ensure_len(self.injection_sites.len());
-        state.serial = state
-            .serial
-            .checked_add(1)
-            .context("injection serial exhausted")?;
-        let id = InjectionId {
-            actor: actor.entity,
-            graph: self.id,
-            site: site_idx,
-            serial: state.serial,
-        };
-        let dead_blend = state.slots[site_idx]
-            .as_ref()
-            .and_then(|old| old.source.as_ref())
-            .and_then(|src| capture_source_dead_blend(src, blend_in.max(0.12)));
-        let dead_duration = if dead_blend.is_some() {
-            blend_in.max(0.12)
-        } else {
-            0.0
-        };
-        let bones = bank.bone_names.len();
-        state.slots[site_idx] = Some(ActiveSlot {
-            id,
-            source: Some(InjectedSource::Clip {
+        self.mount_source(actor, site, blend_in_s, |_| {
+            let (range, _) = bank
+                .clips()
+                .iter()
+                .find(|(r, name)| name == clip_name && !r.is_empty())
+                .with_context(|| {
+                    format!("unknown clip '{clip_name}' for injection_site '{site}'")
+                })?;
+            let bones = bank.bone_names.len();
+            Ok(InjectedSource::Clip {
                 name: Arc::from(clip_name),
                 start: range.start,
                 len: range.len(),
@@ -360,17 +344,8 @@ impl EvaluationGraph {
                 pose: CompactPose::identity(bones),
                 prev_pose: CompactPose::identity(bones),
                 prev_dt: 1.0 / 60.0,
-            }),
-            weight: if blend_in <= 1e-4 { 1.0 } else { 0.0 },
-            blend_in_s: blend_in,
-            blend_out_s: def.default_blend_out_s,
-            elapsed: 0.0,
-            leaving: false,
-            dead_blend,
-            dead_elapsed: 0.0,
-            dead_duration,
-        });
-        Ok(id)
+            })
+        })
     }
 
     /// Eject the currently mounted injection at `site`, smoothly fading/DeadBlending back to

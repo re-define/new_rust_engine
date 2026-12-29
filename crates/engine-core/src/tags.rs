@@ -125,8 +125,9 @@ impl Default for TagRegistry {
 
 impl TagRegistry {
     pub fn new() -> Self {
-        let mut by_name = HashMap::new();
-        let mut by_bit = HashMap::new();
+        let cap = EntityTags::BUILTIN_NAMES.len();
+        let mut by_name = HashMap::with_capacity(cap);
+        let mut by_bit = HashMap::with_capacity(cap);
         for &(tag, name) in EntityTags::BUILTIN_NAMES {
             by_name.insert(name.to_owned(), tag);
             by_bit.insert(tag.0.trailing_zeros(), name.to_owned());
@@ -171,7 +172,7 @@ impl TagRegistry {
     pub fn describe(&self, tags: EntityTags) -> Vec<String> {
         let state = self.inner.read().unwrap();
         let mut rem = tags.0;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(rem.count_ones() as usize);
         while rem != 0 {
             let bit = rem.trailing_zeros();
             rem &= rem - 1;

@@ -8,6 +8,7 @@ pub mod motion;
 pub mod system_graph;
 pub mod tags;
 pub mod time;
+pub mod trace;
 
 pub use arena::{BlockHeader, BlockId, CHUNK_BLOCK_ALIGN, CHUNK_BLOCK_BYTES, WorldMemoryArena};
 pub use gameplay_tags::{GameplayTag, GameplayTagContainer, GameplayTagRegistry};
@@ -15,7 +16,6 @@ pub use handles::{
     AssetHandle, AssetId, EntityId, FNV1A_64_OFFSET, Transform, fnv1a_64, fnv1a_64_extend,
 };
 pub use tags::{EntityTags, TagRegistry, tag_registry};
-pub mod trace;
 
 /// Deterministic SplitMix64 64-bit hash mixer.
 #[inline]

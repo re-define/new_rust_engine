@@ -46,12 +46,16 @@ crates/engine-assets/src/
 │   ├── encode.rs             # BC5 (RGTC2) 与 BC7 Mode 6 (PCA + 2x2 最小二乘端点精化) 编码器
 │   ├── mip.rs                # 奇偶面积守恒盒式下采样与 Toksvig 法线方差粗糙度响应
 │   └── coverage.rs           # 解码态 BC7/RGBA8 Alpha 256 桶直方图与 20 步二分覆盖率校准
-├── dag_bvh.rs                # 统一三角形 + SGGX 体素 Cluster DAG 烘焙主入口（直接重导出 engine_gpu_abi::dag_limits）
+├── dag_bvh.rs                # 统一三角形 + SGGX 体素 Cluster DAG 门面与空间包围运算（直接重导出 engine_gpu_abi::dag_limits）
 │   ├── abi.rs                # GpuBvhNode(64B), GpuClusterGroup(32B), BakedMeshlet, GpuMeshlet(64B), GpuVoxelBrick(32B), GpuVoxelCell(24B), CutStats 与 BakedClusterDag
+│   ├── builder.rs            # bake_mesh_dag_bvh 多层 Cluster DAG 构建与分组规约流水线
+│   │   └── finalize.rs       # 根切口尾部分区、Meshlet 局部索引打包与 BVH8 终结
 │   ├── partition.rs          # Morton3D + 边邻接贪心 Meshlet 划分与带权图递归二分 Cluster Group 聚类
-│   ├── qem.rs & qem/         # 体积约束 + 5D 法线/UV 仿射场消元 Garland-Heckbert 简化器 (Rev 11; fit.rs, tests.rs)
+│   ├── qem.rs                # 体积约束 + 5D 法线/UV 仿射场消元 Garland-Heckbert 简化器 (Rev 11)
+│   │   └── fit.rs & ring.rs & solver.rs & tests.rs
 │   ├── ray_grid.rs           # 13 轴 SAT 三角形-AABB 测试、<=64^3 3D CSR 网格、稀疏 BoneVotes (无>=12骨骼钳制) 与 Amanatides-Woo DDA
-│   ├── voxelize.rs           # 16 射线 4D R-sequence 盒裁剪体素化、CoverageHeap 26 邻域缩减与 4x4x4 砖块打包
+│   ├── voxelize.rs           # 16 射线 4D R-sequence 盒裁剪体素化与候选格网收集
+│   │   └── reduce.rs & bricks.rs
 │   ├── reduction.rs          # 三角形简化切口与 SGGX 体素砖块切口竞争择优
 │   ├── hierarchy.rs          # SAH 8-Way BVH 构建与 8/64-lane frontier 掩码编码
 │   ├── projection.rs         # 7 视角 32x32 正交轮廓掩码与辐射通量对比器

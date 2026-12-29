@@ -30,11 +30,11 @@ impl HudBatch {
             total = total
                 .checked_add(bounds.count())
                 .expect("HUD index count exceeds u32");
-            bounds.visit(|[x, y]| {
-                let id = self.tile_ids.entry([x, y]).or_insert_with(|| {
+            bounds.visit(|[tx, ty]| {
+                let id = self.tile_ids.entry([tx, ty]).or_insert_with(|| {
                     self.tiles.push(GpuHudTile {
-                        x,
-                        y,
+                        x: tx * HUD_TILE_SIZE,
+                        y: ty * HUD_TILE_SIZE,
                         first: 0,
                         count: 0,
                     });
@@ -42,6 +42,9 @@ impl HudBatch {
                 });
                 self.tiles[*id].count += 1;
             });
+        }
+        if self.tiles.is_empty() {
+            return;
         }
         self.indices.resize(total as usize, 0);
 
@@ -54,8 +57,8 @@ impl HudBatch {
         }
         for (index, primitive) in (0..count).zip(primitives).rev() {
             if let Some(bounds) = TileBounds::clipped(primitive, extent) {
-                bounds.visit(|origin| {
-                    let tile = &mut self.tiles[self.tile_ids[&origin]];
+                bounds.visit(|coord| {
+                    let tile = &mut self.tiles[self.tile_ids[&coord]];
                     tile.first -= 1;
                     self.indices[tile.first as usize] = index;
                 });
@@ -74,6 +77,7 @@ struct TileBounds {
 
 impl TileBounds {
     fn clipped(p: &GpuHudPrimitive, [width, height]: [u32; 2]) -> Option<Self> {
+        debug_assert!(p.width > 0 && p.height > 0);
         if p.x >= width || p.y >= height {
             return None;
         }
@@ -96,7 +100,7 @@ impl TileBounds {
     fn visit(&self, mut visit: impl FnMut([u32; 2])) {
         for y in self.top..=self.bottom {
             for x in self.left..=self.right {
-                visit([x * HUD_TILE_SIZE, y * HUD_TILE_SIZE]);
+                visit([x, y]);
             }
         }
     }

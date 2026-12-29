@@ -100,12 +100,14 @@ impl HudFrame {
         let mut y = top;
         let width = scale.saturating_mul(5);
         let height = scale.saturating_mul(7);
+        let advance_x = scale.saturating_mul(6);
+        let advance_y = scale.saturating_mul(8);
         let rgba = u32::from_le_bytes(rgba);
         for ch in text.chars() {
             match ch {
                 '\n' => {
                     x = left;
-                    y = y.saturating_add(scale.saturating_mul(8));
+                    y = y.saturating_add(advance_y);
                     continue;
                 }
                 '\r' => continue,
@@ -124,7 +126,7 @@ impl HudFrame {
                     });
                 }
             }
-            x = x.saturating_add(scale.saturating_mul(6));
+            x = x.saturating_add(advance_x);
         }
     }
 

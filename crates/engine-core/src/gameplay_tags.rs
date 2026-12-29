@@ -61,7 +61,8 @@ impl GameplayTagRegistry {
             .map(|dot| self.register(&trimmed[..dot]))
             .filter(|t| t.is_valid());
         let id = GameplayTag(self.entries.len() as u32);
-        let mut ancestors = Vec::with_capacity(4);
+        let ancestor_len = 1 + parent.map_or(0, |p| self.entries[p.0 as usize].ancestors.len());
+        let mut ancestors = Vec::with_capacity(ancestor_len);
         ancestors.push(id);
         if let Some(p) = parent {
             ancestors.extend_from_slice(&self.entries[p.0 as usize].ancestors);
@@ -189,6 +190,11 @@ impl GameplayTagContainer {
     #[inline]
     pub fn len(&self) -> usize {
         self.tags.len()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.tags.clear();
     }
 }
 

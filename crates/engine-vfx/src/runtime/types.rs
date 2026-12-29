@@ -74,9 +74,17 @@ impl VfxDataChannel {
     }
 }
 
-/// Per-emitter runtime accumulator inside a live `VfxSystemInstance`.
+/// Per-emitter runtime state inside a live `VfxSystemInstance`.
 #[derive(Clone, Debug)]
-pub(super) struct VfxEmitterState {
+pub(super) enum VfxEmitterState {
+    Sprite(SpriteEmitterState),
+    Ribbon { trail_id: u64 },
+    Light,
+}
+
+/// Runtime accumulator and persistent GPU slot ownership for a Sprite emitter.
+#[derive(Clone, Debug)]
+pub(super) struct SpriteEmitterState {
     pub spawn_accumulator: f32,
     pub particles_until_s: f64,
     pub fired_bursts: Vec<bool>,
@@ -84,12 +92,10 @@ pub(super) struct VfxEmitterState {
     pub distance_accum: f32,
     /// Persistent GPU emitter constant table slot (`0..GPU_VFX_PERSISTENT_EMITTERS`)
     /// indexed by 64-byte GPU particles (`meta.x & 1023`).
-    pub emitter_slot: Option<u16>,
-    /// Stable internal ribbon trail ID used when `em.renderer` is `VfxRenderer::Ribbon`.
-    pub ribbon_trail_id: u64,
+    pub emitter_slot: u16,
 }
 
-impl VfxEmitterState {
+impl SpriteEmitterState {
     pub(super) fn spawn_count(
         &mut self,
         spawn: &EmitterSpawn,
@@ -115,7 +121,12 @@ impl VfxEmitterState {
         count
     }
 
-    pub(super) fn consume_bursts(&mut self, spawn: &EmitterSpawn, age_s: f32) -> u32 {
+    pub(super) fn advance_culled(&mut self, spawn: &EmitterSpawn, age_s: f32, origin: DVec3) {
+        self.consume_bursts(spawn, age_s);
+        self.prev_origin = origin;
+    }
+
+    fn consume_bursts(&mut self, spawn: &EmitterSpawn, age_s: f32) -> u32 {
         let mut count = 0u32;
         for (fired, &(trigger, n)) in self.fired_bursts.iter_mut().zip(&spawn.bursts) {
             if !*fired && age_s >= trigger {
@@ -158,14 +169,35 @@ pub(super) struct RibbonSample {
     pub(super) color_hdr: [f32; 4],
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct RibbonTrail {
-    pub(super) samples: VecDeque<RibbonSample>,
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RibbonTrailParams {
     pub(super) style: VfxRibbonStyle,
     pub(super) noise_erosion: f32,
     pub(super) uv_scroll: f32,
     pub(super) soft_fade_m: f32,
     pub(super) core_boost: f32,
+}
+
+impl RibbonTrailParams {
+    pub(super) const fn with_defaults(
+        style: VfxRibbonStyle,
+        noise_erosion: f32,
+        core_boost: f32,
+    ) -> Self {
+        Self {
+            style,
+            noise_erosion,
+            uv_scroll: 2.5,
+            soft_fade_m: 0.12,
+            core_boost,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RibbonTrail {
+    pub(super) samples: VecDeque<RibbonSample>,
+    pub(super) params: RibbonTrailParams,
 }
 
 #[derive(Clone, Debug)]

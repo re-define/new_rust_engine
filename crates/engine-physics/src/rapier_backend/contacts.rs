@@ -1,14 +1,14 @@
 use super::{BodyRecord, RapierBackend};
 use crate::backend::{BodyKind, ContactEvent, TriggerEvent};
-use crate::geometry::local_to_world;
+use crate::geometry::{local_to_world, na_to_vec3};
 use engine_core::EntityId;
-use glam::{DVec3, Vec3};
+use glam::DVec3;
 use rapier3d::prelude::*;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 #[inline]
-pub(super) fn collider_entity(colliders: &ColliderSet, handle: ColliderHandle) -> EntityId {
+fn collider_entity(colliders: &ColliderSet, handle: ColliderHandle) -> EntityId {
     EntityId::from_u64(colliders[handle].user_data as u64)
 }
 
@@ -42,10 +42,26 @@ impl PhysicsHooks for OwnerFilterHooks<'_> {
 /// Read impulses while the solved manifolds still exist. A bounce can separate
 /// the colliders before the end-of-step narrow phase runs.
 pub(super) struct Contacts<'a> {
-    pub(super) records: &'a HashMap<EntityId, BodyRecord>,
-    pub(super) origin: DVec3,
-    pub(super) substep: u32,
-    pub(super) events: Mutex<&'a mut Vec<ContactEvent>>,
+    ctx: ContactContext<'a>,
+    events: Mutex<&'a mut Vec<ContactEvent>>,
+}
+
+impl<'a> Contacts<'a> {
+    pub(super) fn new(
+        records: &'a HashMap<EntityId, BodyRecord>,
+        origin: DVec3,
+        substep: u32,
+        events: &'a mut Vec<ContactEvent>,
+    ) -> Self {
+        Self {
+            ctx: ContactContext {
+                records,
+                origin,
+                substep,
+            },
+            events: Mutex::new(events),
+        }
+    }
 }
 
 struct ContactContext<'a> {
@@ -82,7 +98,7 @@ impl ContactContext<'_> {
             substep: self.substep,
             entity_a: a,
             entity_b: b,
-            normal: Vec3::new(normal.x, normal.y, normal.z),
+            normal: na_to_vec3(&normal),
             point: local_to_world(self.origin, point.coords),
             normal_speeds: [va.dot(&normal), -vb.dot(&normal)],
             impulse,
@@ -108,13 +124,9 @@ impl EventHandler for Contacts<'_> {
         pair: &ContactPair,
         force: f32,
     ) {
-        let ctx = ContactContext {
-            records: self.records,
-            origin: self.origin,
-            substep: self.substep,
-        };
         let mut events = self.events.lock().unwrap();
-        ctx.record(bodies, colliders, pair, force * dt, &mut events);
+        self.ctx
+            .record(bodies, colliders, pair, force * dt, &mut events);
     }
 }
 
@@ -159,9 +171,7 @@ impl RapierBackend {
             }
         }
         for (trig_e, other_e, rb_handle, impulse) in trigger_kicks {
-            let Some(body) = self.bodies.get_mut(rb_handle) else {
-                continue;
-            };
+            let body = &mut self.bodies[rb_handle];
             let v = *body.linvel();
             let mut next_v = v;
             let mut applied = false;

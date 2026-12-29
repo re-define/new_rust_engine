@@ -450,6 +450,57 @@ impl<F: Fn(DVec3, DVec3) -> bool> Visitor<'_, F> {
         self.descend(id, 0.);
     }
 
+    fn apply_warmup_gate(
+        &mut self,
+        id: u32,
+        was: bool,
+        was_merged: bool,
+        desired_merged: bool,
+    ) -> (bool, bool) {
+        let n = &self.nodes[id as usize];
+        let cfg = self.config;
+        // 1. World Partition 3-state coordination: if an overlapping 128 m blueprint cell is still
+        //    Unloaded or Loaded (not yet Activated), keep the HLOD aggregate visible to prevent holes.
+        if !desired_merged
+            && (was_merged || self.dt.is_none())
+            && (self.has_unready_detail_cell)(n.min, n.max)
+        {
+            self.output.stats.warmup_held += 1;
+            return (true, true);
+        }
+        if (self.residency_gate_enabled || self.has_cold_archive_pages)
+            && was
+            && desired_merged != self.history[id as usize].aggregate
+            && cfg.warmup_frames > 0
+        {
+            // 2. UE 5.10 bidirectional 5-frame GPU warmup gate (`FWorldPartitionHLODWarmupState`)
+            //    with interruption auto-reset (`warmup_last_frame + 1 < frame`).
+            if !self.target_cut_resident(n, desired_merged) {
+                let h = &mut self.history[id as usize];
+                let interrupted = h.warmup_last_frame + 1 < self.frame
+                    || h.warmup_target_aggregate != desired_merged;
+                if interrupted {
+                    h.warmup_remaining = cfg.warmup_frames;
+                    h.warmup_target_aggregate = desired_merged;
+                }
+                h.warmup_last_frame = self.frame;
+                if h.warmup_remaining > 0 {
+                    h.warmup_remaining -= 1;
+                    if h.warmup_remaining > 0 {
+                        self.has_active_retention = true;
+                    }
+                    self.output.stats.warmup_held += 1;
+                    return (h.aggregate, true);
+                }
+                return (desired_merged, false);
+            }
+        }
+        let h = &mut self.history[id as usize];
+        h.warmup_remaining = 0;
+        h.warmup_last_frame = 0;
+        (desired_merged, false)
+    }
+
     fn descend(&mut self, id: u32, inherited: f32) {
         self.output.stats.visited += 1;
         let n = &self.nodes[id as usize];
@@ -487,7 +538,7 @@ impl<F: Fn(DVec3, DVec3) -> bool> Visitor<'_, F> {
             return;
         }
         let (dist, cutoff) = self.distance_and_cutoff(n);
-        let history = &mut self.history[id as usize];
+        let history = &self.history[id as usize];
         let threshold = if was && history.aggregate {
             cutoff
         } else {
@@ -502,52 +553,7 @@ impl<F: Fn(DVec3, DVec3) -> bool> Visitor<'_, F> {
         } else {
             was_merged && dist >= f64::from(n.error_m) * self.projection
         };
-        let mut merged = desired_merged;
-        let mut held_for_warmup = false;
-        // 1. World Partition 3-state coordination: if an overlapping 128 m blueprint cell is still
-        //    Unloaded or Loaded (not yet Activated), keep the HLOD aggregate visible to prevent holes.
-        if !desired_merged
-            && (was_merged || self.dt.is_none())
-            && (self.has_unready_detail_cell)(n.min, n.max)
-        {
-            merged = true;
-            held_for_warmup = true;
-            self.output.stats.warmup_held += 1;
-        } else if (self.residency_gate_enabled || self.has_cold_archive_pages)
-            && was
-            && desired_merged != history.aggregate
-            && cfg.warmup_frames > 0
-        {
-            // 2. UE 5.10 bidirectional 5-frame GPU warmup gate (`FWorldPartitionHLODWarmupState`)
-            //    with interruption auto-reset (`warmup_last_frame + 1 < frame`).
-            if !self.target_cut_resident(n, desired_merged) {
-                let h = &mut self.history[id as usize];
-                let interrupted = h.warmup_last_frame + 1 < self.frame
-                    || h.warmup_target_aggregate != desired_merged;
-                if interrupted {
-                    h.warmup_remaining = cfg.warmup_frames;
-                    h.warmup_target_aggregate = desired_merged;
-                }
-                h.warmup_last_frame = self.frame;
-                if h.warmup_remaining > 0 {
-                    h.warmup_remaining -= 1;
-                    if h.warmup_remaining > 0 {
-                        self.has_active_retention = true;
-                    }
-                    merged = h.aggregate;
-                    held_for_warmup = true;
-                    self.output.stats.warmup_held += 1;
-                }
-            } else {
-                let h = &mut self.history[id as usize];
-                h.warmup_remaining = 0;
-                h.warmup_last_frame = 0;
-            }
-        } else {
-            let h = &mut self.history[id as usize];
-            h.warmup_remaining = 0;
-            h.warmup_last_frame = 0;
-        }
+        let (merged, held_for_warmup) = self.apply_warmup_gate(id, was, was_merged, desired_merged);
         let history = &mut self.history[id as usize];
         if was && merged != history.aggregate {
             self.output.stats.switches += 1;

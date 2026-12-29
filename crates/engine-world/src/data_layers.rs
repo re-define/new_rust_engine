@@ -31,6 +31,12 @@ pub struct DataLayerId(pub u32);
 
 impl DataLayerId {
     pub const BASE: Self = Self(0);
+
+    /// Distinct non-zero FastGeo page tag for Data Layer overlays (`0x4000_0000 | id`).
+    #[inline]
+    const fn page_tag(self) -> u32 {
+        0x4000_0000u32 | (self.0 & 0x3fff_ffff)
+    }
 }
 
 /// Runtime lifecycle state of a Data Layer (matches UE 5.10 `EDataLayerRuntimeState`).
@@ -107,7 +113,7 @@ impl DataLayerManager {
         // Pre-tag FastGeo pages once on registration so activating a DataLayer is an O(1) `Arc::clone`
         // instead of deep-cloning every instance row and collider on each runtime toggle!
         if let Some(fg) = entry.fast_geo.take() {
-            let page_tag = 0x4000_0000u32 | (id.0 & 0x3fff_ffff);
+            let page_tag = id.page_tag();
             let mut tagged = Arc::unwrap_or_clone(fg);
             tagged.coord = entry.coord;
             tagged.page_tag = page_tag;
@@ -180,8 +186,7 @@ impl World {
             return Ok(DataLayerTransitionStats::default());
         }
 
-        // Distinct non-zero FastGeo page tag for Data Layer overlays (`0x4000_0000 | id`).
-        let page_tag = 0x4000_0000u32 | (id.0 & 0x3fff_ffff);
+        let page_tag = id.page_tag();
         let mut stats = DataLayerTransitionStats::default();
 
         if prev == DataLayerState::Activated && target != DataLayerState::Activated {

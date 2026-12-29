@@ -1,5 +1,5 @@
-//! Extensible type-erased `AssetRegistry`, paged NDAG v13 geometry assets,
-//! `.pages`/`.index` packages, glTF 2.0 rigged characters/scenes,
+//! Extensible type-erased `AssetRegistry`, paged `.ndag` v13 virtual geometry,
+//! `.vtex` v5 virtual texture archives, glTF 2.0 rigged characters/scenes,
 //! HDR/LDR textures, and procedural primitives.
 
 mod appearance;

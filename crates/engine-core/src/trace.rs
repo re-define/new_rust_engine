@@ -17,7 +17,7 @@ static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 const MAX_LANES: usize = 256;
 thread_local! {
     // The session owns the lane. Long-lived workers never keep a capture alive.
-    static CACHE: RefCell<(u64,Weak<Lane>)> = const { RefCell::new((0,Weak::new())) };
+    static CACHE: RefCell<(u64, Weak<Lane>)> = const { RefCell::new((0, Weak::new())) };
 }
 
 #[derive(Clone, Default)]
@@ -164,7 +164,10 @@ impl<'a> TraceFrame<'a> {
     pub fn span(self, category: &'static str, name: &'static str) -> Option<Span<'a>> {
         let session = self.session?;
         Some(Span {
-            context: self,
+            session,
+            frame: self.frame,
+            step: self.step,
+            request: self.request,
             category,
             name,
             start: session.now(),
@@ -218,26 +221,26 @@ impl<'a> TraceFrame<'a> {
 
 /// A span is recorded on the thread that finishes it.
 pub struct Span<'a> {
-    context: TraceFrame<'a>,
+    session: &'a Session,
+    frame: u64,
+    step: Option<u64>,
+    request: Option<u64>,
     category: &'static str,
     name: &'static str,
     start: u64,
 }
 impl Drop for Span<'_> {
     fn drop(&mut self) {
-        let c = self.context;
-        if let Some(session) = c.session {
-            session.push(Event {
-                frame: c.frame,
-                step: c.step,
-                request: c.request,
-                category: self.category,
-                name: Cow::Borrowed(self.name),
-                start: self.start,
-                duration: Some(session.now() - self.start),
-                fields: Box::default(),
-                gpu: false,
-            })
-        }
+        self.session.push(Event {
+            frame: self.frame,
+            step: self.step,
+            request: self.request,
+            category: self.category,
+            name: Cow::Borrowed(self.name),
+            start: self.start,
+            duration: Some(self.session.now().saturating_sub(self.start)),
+            fields: Box::default(),
+            gpu: false,
+        });
     }
 }

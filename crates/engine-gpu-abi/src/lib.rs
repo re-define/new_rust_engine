@@ -1,8 +1,6 @@
-//! Zero-dependency single-source-of-truth GPU ABI layout constants shared across
-//! `engine-assets`, `engine-shader-build`, `engine-render-core`, and all `render-*` crates.
-//!
-//! Eliminates cross-crate `#[path = "..."]` source smuggling and lets Cargo track
-//! shader layout constant changes natively through the crate dependency graph.
+//! Zero-dependency single-source-of-truth GPU ABI layout constants shared across CPU crates
+//! (`engine-assets`, `engine-world`, `engine-hud`, `engine-render-api`, `engine-render-core`,
+//! `engine-shader-build`, and `render-*`) and the generated `engine_layout.slang` shader header.
 
 /// Canonical cluster DAG limits shared by the offline baker, page budgets,
 /// mesh shaders, and software compute rasterizers.
@@ -108,8 +106,7 @@ macro_rules! shared_constants {
     };
 }
 
-/// Top-level GPU layout constants emitted into `engine_layout.slang` directly from this single
-/// source of truth (no hand-mirrored constant list in `engine-shader-build`).
+/// Top-level GPU layout constants emitted into `engine_layout.slang`.
 pub const TOP_LEVEL_SLANG: &[(&str, u32)] = &[
     ("VIS_DIRECT_PRIM_BITS", VIS_DIRECT_PRIM_BITS),
     ("VIS_INDEXED_PRIM_BITS", VIS_INDEXED_PRIM_BITS),
@@ -287,7 +284,7 @@ pub mod world_cache {
         WC_HEADER_BYTES: u32 = 48;
         WC_DEFRAG: u32 = 256;
         WC_TILE: u32 = 8;
-        WC_CAPACITY: u32 = 524288;
+        WC_CAPACITY: u32 = 524_288;
         GI_TRACE_METRES: u32 = 200;
         WC_BOUNCES: u32 = 2;
         WC_MAX_AGE: u32 = 64;

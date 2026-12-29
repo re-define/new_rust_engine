@@ -84,25 +84,10 @@ fn emit_triangle_meshlet(
     final_flags: u32,
 ) {
     let dag = inputs.dag;
-    let vs = src.vertex_offset as usize;
-    let ve = (vs + src.vertex_count as usize).min(dag.meshlet_vertices.len());
-    let gvis = &dag.meshlet_vertices[vs..ve];
+    let gvis = super::meshlet_gvis(dag, src);
 
     // 1. Reuse the maximal suffix of `buf.verts` shared with this meshlet's boundary.
-    let max_back = buf.vert_gvis.len().min(gvis.len());
-    let mut overlap = 0usize;
-    let mut matched = [false; 256];
-    for back in 1..=max_back {
-        let g = buf.vert_gvis[buf.vert_gvis.len() - back];
-        let Some(local) = gvis.iter().position(|&x| x == g) else {
-            break;
-        };
-        if local >= matched.len() || matched[local] {
-            break;
-        }
-        matched[local] = true;
-        overlap = back;
-    }
+    let (overlap, matched) = super::trailing_vertex_overlap(&buf.vert_gvis, gvis);
     let dst_v_off = (buf.verts.len() - overlap) as u32;
     let mut old_to_new = [0u8; 256];
     for s_idx in 0..overlap {
@@ -113,25 +98,7 @@ fn emit_triangle_meshlet(
 
     // 2. Append remaining vertices, placing vertices shared with the NEXT meshlet at the tail.
     let mut next_local = overlap as u8;
-    let mut shared_tail: Vec<(usize, u32)> = Vec::new();
-    for (orig_local, &gvi) in gvis.iter().enumerate() {
-        if orig_local < matched.len() && matched[orig_local] {
-            continue;
-        }
-        if next_gvis.contains(&gvi) {
-            shared_tail.push((orig_local, gvi));
-        } else {
-            let gi = gvi as usize;
-            buf.verts.push(inputs.packed_verts[gi]);
-            buf.vert_gvis.push(gvi);
-            if inputs.has_skin {
-                buf.skins.push(inputs.packed_skins[gi]);
-            }
-            old_to_new[orig_local] = next_local;
-            next_local += 1;
-        }
-    }
-    for (orig_local, gvi) in shared_tail {
+    let mut push_vert = |orig_local: usize, gvi: u32| {
         let gi = gvi as usize;
         buf.verts.push(inputs.packed_verts[gi]);
         buf.vert_gvis.push(gvi);
@@ -140,6 +107,20 @@ fn emit_triangle_meshlet(
         }
         old_to_new[orig_local] = next_local;
         next_local += 1;
+    };
+    let mut shared_tail: Vec<(usize, u32)> = Vec::new();
+    for (orig_local, &gvi) in gvis.iter().enumerate() {
+        if orig_local < matched.len() && matched[orig_local] {
+            continue;
+        }
+        if next_gvis.contains(&gvi) {
+            shared_tail.push((orig_local, gvi));
+        } else {
+            push_vert(orig_local, gvi);
+        }
+    }
+    for (orig_local, gvi) in shared_tail {
+        push_vert(orig_local, gvi);
     }
 
     // 3. Remap packed 8-bit local triangle indices into the permuted meshlet window.
@@ -315,12 +296,9 @@ pub(super) fn emit_page(
             if (src.flags & MESHLET_FLAG_VOXEL_BRICKS) != 0 {
                 emit_voxel_meshlet(&mut buf, dag, src, bi_off, bi_cnt, final_flags);
             } else {
-                let next_gvis: &[u32] = page_tri_cids.get(tri_cursor + 1).map_or(&[], |&ncid| {
-                    let nsrc = dag.meshlets[ncid];
-                    let nvs = nsrc.vertex_offset as usize;
-                    let nve = (nvs + nsrc.vertex_count as usize).min(dag.meshlet_vertices.len());
-                    &dag.meshlet_vertices[nvs..nve]
-                });
+                let next_gvis: &[u32] = page_tri_cids
+                    .get(tri_cursor + 1)
+                    .map_or(&[], |&ncid| super::meshlet_gvis(dag, dag.meshlets[ncid]));
                 tri_cursor += 1;
                 emit_triangle_meshlet(
                     &mut buf,

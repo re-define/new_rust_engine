@@ -8,18 +8,15 @@ mod tests;
 mod view;
 mod world;
 
-use crate::geometry::local_pose;
-use crate::{
-    BodyKind, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsSceneQuery, PhysicsShape,
-    QueryFilter, SweepHit,
-};
+use crate::geometry::{local_pose, vec3_to_na};
+use crate::{BodyKind, PhysicsShape};
 use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec3};
 use rapier3d::parry::{
     bounding_volume::BoundingVolume,
     partitioning::{Qbvh, QbvhUpdateWorkspace},
 };
-use rapier3d::prelude::*;
+use rapier3d::prelude::{Aabb, Isometry};
 
 pub use view::QueryView;
 pub use world::QueryWorld;
@@ -67,6 +64,18 @@ impl Proxy {
     }
 
     #[inline]
+    fn pose_at<'a>(
+        &'a self,
+        samples: &'a [Isometry<f32>],
+        step: Option<usize>,
+    ) -> &'a Isometry<f32> {
+        match (self.samples, step) {
+            (Some(start), Some(step)) => &samples[start + step],
+            _ => &self.pose,
+        }
+    }
+
+    #[inline]
     fn needs_dynamic_extrapolation(&self, dt: f32) -> bool {
         self.linvel.length() * dt > DYNAMIC_EXTRAP_LIN_STEP_M
             || self.angvel.length() * dt > DYNAMIC_EXTRAP_ANG_STEP_RAD
@@ -99,6 +108,7 @@ struct ProxyPartition {
     dirty: bool,
     rebalance_needed: bool,
     edits_since_rebalance: u32,
+    #[cfg(test)]
     rebalance_count: u64,
 }
 
@@ -128,16 +138,17 @@ impl ProxyPartition {
             self.tree.rebalance(0.01, &mut self.workspace);
             self.rebalance_needed = false;
             self.edits_since_rebalance = 0;
-            self.rebalance_count += 1;
+            #[cfg(test)]
+            {
+                self.rebalance_count += 1;
+            }
         }
         self.dirty = false;
     }
 
     fn rebase(&mut self, old_origin: DVec3, new_origin: DVec3) {
-        let shift = (old_origin - new_origin).as_vec3();
-        let shift_v = vector![shift.x, shift.y, shift.z];
-        for i in 0..self.proxies.len() {
-            let p = &mut self.proxies[i];
+        let shift_v = vec3_to_na((old_origin - new_origin).as_vec3());
+        for (i, p) in self.proxies.iter_mut().enumerate() {
             p.pose.translation.vector += shift_v;
             p.prev_pose.translation.vector += shift_v;
             // Uniform translation preserves QBVH topology: refit only, never force rebalance.

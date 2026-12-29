@@ -62,7 +62,7 @@ impl ProposedMove {
         let delta = motion.delta;
         if !delta.translation.is_finite()
             || !delta.yaw_delta.is_finite()
-            || matches!(motion.mix,MixMode::Blend(w) if !(0.0..=1.0).contains(&w))
+            || matches!(motion.mix, MixMode::Blend(w) if !(0.0..=1.0).contains(&w))
         {
             return None;
         }
@@ -98,12 +98,9 @@ impl MovementEvents {
         self.mantle_started |= step.mantle_started;
         self.slide_started |= step.slide_started;
         self.slide_ended |= step.slide_ended;
-        self.traversal_root.translation += step.traversal_root.translation;
-        self.traversal_root.yaw_delta += step.traversal_root.yaw_delta;
+        add_root_motion(&mut self.traversal_root, step.traversal_root);
         if let Some(delta) = step.motion_root {
-            let root = self.motion_root.get_or_insert_with(Default::default);
-            root.translation += delta.translation;
-            root.yaw_delta += delta.yaw_delta;
+            add_opt_root_motion(&mut self.motion_root, delta);
         }
     }
 }

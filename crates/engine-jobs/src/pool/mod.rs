@@ -12,14 +12,14 @@ use engine_core::trace::Trace;
 use parking_lot::{Condvar, Mutex};
 use std::{
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
 };
 
 pub use parallel::JobScope;
-pub(crate) use parallel::ScopeLatch;
+pub(crate) use parallel::{ScopeBarrierGuard, ScopeLatch};
 pub(crate) use worker::PoolShared;
 use worker::worker_loop;
 
@@ -38,7 +38,7 @@ pub enum JobPriority {
 
 impl JobPriority {
     #[inline]
-    pub(crate) const fn index(self) -> usize {
+    const fn index(self) -> usize {
         self as usize
     }
 }
@@ -123,13 +123,38 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 64-byte cache-line-aligned wrapper preventing false sharing across hot worker atomics.
 #[repr(align(64))]
-pub(crate) struct CachePadded<T>(pub(crate) T);
+struct CachePadded<T>(T);
 
 impl<T> std::ops::Deref for CachePadded<T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+fn select_pin_core(
+    cores: &[core_affinity::CoreId],
+    policy: CoreAffinityPolicy,
+    idx: usize,
+) -> Option<core_affinity::CoreId> {
+    let n = cores.len();
+    match policy {
+        CoreAffinityPolicy::None => None,
+        CoreAffinityPolicy::PinAll => Some(cores[idx % n]),
+        CoreAffinityPolicy::SpreadPhysical(phys_off) => {
+            // On SMT CPUs (even logical count >= 4), visit all even logical IDs (one per
+            // physical core) before wrapping onto odd SMT sibling threads.
+            if n >= 4 && n.is_multiple_of(2) {
+                let phys_count = n / 2;
+                let slot = phys_off + idx;
+                let pass = (slot / phys_count) % 2;
+                let phys = slot % phys_count;
+                Some(cores[(phys * 2 + pass) % n])
+            } else {
+                Some(cores[(phys_off + idx) % n])
+            }
+        }
     }
 }
 
@@ -147,28 +172,6 @@ impl WorkerPool {
 
     pub fn from_config(cfg: PoolConfig) -> Self {
         let num_workers = cfg.num_workers.max(1);
-        let shared = Arc::new(PoolShared {
-            id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
-            worker_count: num_workers,
-            spin_iters: cfg.spin_iters,
-            frame: AtomicU64::new(0),
-            trace: cfg.trace.clone(),
-            injectors: [Injector::new(), Injector::new(), Injector::new()],
-            stealers: OnceLock::new(),
-            shutdown: AtomicBool::new(false),
-            sleeping: CachePadded(AtomicUsize::new(0)),
-            park_lock: Mutex::new(()),
-            park_cv: Condvar::new(),
-            pinned_cores: AtomicUsize::new(0),
-            executed_jobs: CachePadded(AtomicU64::new(0)),
-            stolen_jobs: CachePadded(AtomicU64::new(0)),
-            priority_counts: [
-                CachePadded(AtomicU64::new(0)),
-                CachePadded(AtomicU64::new(0)),
-                CachePadded(AtomicU64::new(0)),
-            ],
-        });
-
         let available_cores = match cfg.affinity {
             CoreAffinityPolicy::None => None,
             CoreAffinityPolicy::PinAll | CoreAffinityPolicy::SpreadPhysical(_) => {
@@ -183,28 +186,34 @@ impl WorkerPool {
             stealers.push(w.stealer());
             local_workers.push(w);
         }
-        let _ = shared.stealers.set(stealers);
+
+        let shared = Arc::new(PoolShared {
+            id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
+            worker_count: num_workers,
+            spin_iters: cfg.spin_iters,
+            frame: AtomicU64::new(0),
+            trace: cfg.trace.clone(),
+            injectors: [Injector::new(), Injector::new(), Injector::new()],
+            stealers,
+            shutdown: AtomicBool::new(false),
+            sleeping: CachePadded(AtomicUsize::new(0)),
+            park_lock: Mutex::new(()),
+            park_cv: Condvar::new(),
+            pinned_cores: AtomicUsize::new(0),
+            executed_jobs: CachePadded(AtomicU64::new(0)),
+            stolen_jobs: CachePadded(AtomicU64::new(0)),
+            priority_counts: [
+                CachePadded(AtomicU64::new(0)),
+                CachePadded(AtomicU64::new(0)),
+                CachePadded(AtomicU64::new(0)),
+            ],
+        });
 
         let mut threads = Vec::with_capacity(num_workers);
         for (idx, local) in local_workers.into_iter().enumerate() {
-            let pin_core = available_cores.as_ref().map(|cores| match cfg.affinity {
-                CoreAffinityPolicy::PinAll => cores[idx % cores.len()],
-                CoreAffinityPolicy::SpreadPhysical(phys_off) => {
-                    // On SMT CPUs (even logical count >= 4), visit all even logical IDs (one per
-                    // physical core) before wrapping onto odd SMT sibling threads.
-                    let n = cores.len();
-                    if n >= 4 && n.is_multiple_of(2) {
-                        let phys_count = n / 2;
-                        let slot = phys_off + idx;
-                        let pass = (slot / phys_count) % 2;
-                        let phys = slot % phys_count;
-                        cores[(phys * 2 + pass) % n]
-                    } else {
-                        cores[(phys_off + idx) % n]
-                    }
-                }
-                CoreAffinityPolicy::None => unreachable!(),
-            });
+            let pin_core = available_cores
+                .as_deref()
+                .and_then(|cores| select_pin_core(cores, cfg.affinity, idx));
             let s = Arc::clone(&shared);
             let name = format!("{}-{idx}", cfg.name_prefix);
             threads.push(

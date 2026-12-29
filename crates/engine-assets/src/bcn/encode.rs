@@ -120,36 +120,13 @@ fn bc7_pack_mode6(c0: [u8; 4], p0: u8, c1: [u8; 4], p1: u8, idx: [u8; 16]) -> [u
     bits.to_le_bytes()
 }
 
-/// Encode a single 4×4 RGBA8 block into Khronos BC7 Mode 6 (16 bytes) using principal-axis
-/// endpoint initialization + 1-pass least-squares endpoint refinement!
-pub fn encode_bc7_mode6_block(block: &[[u8; 4]; 16]) -> [u8; 16] {
-    // 1. Compute mean & bounding box in 4D RGBA space
-    let mut mean = [0.0f32; 4];
-    let mut bmin = [255.0f32; 4];
-    let mut bmax = [0.0f32; 4];
-    for p in block {
-        for c in 0..4 {
-            let v = p[c] as f32;
-            mean[c] += v;
-            bmin[c] = bmin[c].min(v);
-            bmax[c] = bmax[c].max(v);
-        }
-    }
-    for component in &mut mean {
-        *component *= 1.0 / 16.0;
-    }
-
-    // Fast path for flat constant block (lossless!)
-    if (bmax[0] - bmin[0]) < 0.5
-        && (bmax[1] - bmin[1]) < 0.5
-        && (bmax[2] - bmin[2]) < 0.5
-        && (bmax[3] - bmin[3]) < 0.5
-    {
-        let (c0, p0) = bc7_quantize_endpoint(mean);
-        return bc7_pack_mode6(c0, p0, c0, p0, [0u8; 16]);
-    }
-
-    // 2. Principal axis via 3 power iterations on 4×4 covariance matrix
+#[inline]
+fn bc7_principal_axis(
+    block: &[[u8; 4]; 16],
+    mean: [f32; 4],
+    bmin: [f32; 4],
+    bmax: [f32; 4],
+) -> [f32; 4] {
     let mut cov = [[0.0f32; 4]; 4];
     for p in block {
         let d = [
@@ -198,64 +175,37 @@ pub fn encode_bc7_mode6_block(block: &[[u8; 4]; 16]) -> [u8; 16] {
     for component in &mut axis {
         *component /= alen;
     }
+    axis
+}
 
-    // 3. Project pixels onto principal axis to pick initial endpoints e0, e1
-    let mut tmin = f32::INFINITY;
-    let mut tmax = f32::NEG_INFINITY;
-    let mut imin = 0usize;
-    let mut imax = 0usize;
-    for (i, p) in block.iter().enumerate() {
-        let t = (p[0] as f32 - mean[0]) * axis[0]
-            + (p[1] as f32 - mean[1]) * axis[1]
-            + (p[2] as f32 - mean[2]) * axis[2]
-            + (p[3] as f32 - mean[3]) * axis[3];
-        if t < tmin {
-            tmin = t;
-            imin = i;
-        }
-        if t > tmax {
-            tmax = t;
-            imax = i;
-        }
-    }
-    let mut ep0 = [
-        block[imin][0] as f32,
-        block[imin][1] as f32,
-        block[imin][2] as f32,
-        block[imin][3] as f32,
+#[inline]
+fn bc7_refine_endpoints(
+    block: &[[u8; 4]; 16],
+    mut ep0: [f32; 4],
+    mut ep1: [f32; 4],
+) -> ([f32; 4], [f32; 4]) {
+    let dir = [
+        ep1[0] - ep0[0],
+        ep1[1] - ep0[1],
+        ep1[2] - ep0[2],
+        ep1[3] - ep0[3],
     ];
-    let mut ep1 = [
-        block[imax][0] as f32,
-        block[imax][1] as f32,
-        block[imax][2] as f32,
-        block[imax][3] as f32,
-    ];
+    let d2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2] + dir[3] * dir[3];
+    let inv_d2 = if d2 > 1e-6 { 1.0 / d2 } else { 0.0 };
 
-    // 4. Assign 4-bit indices & perform 1-pass closed-form least-squares endpoint refinement
-    let assign_indices = |e0: [f32; 4], e1: [f32; 4]| -> [u8; 16] {
-        let dir = [e1[0] - e0[0], e1[1] - e0[1], e1[2] - e0[2], e1[3] - e0[3]];
-        let d2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2] + dir[3] * dir[3];
-        let inv_d2 = if d2 > 1e-6 { 1.0 / d2 } else { 0.0 };
-        let mut idx = [0u8; 16];
-        for (i, p) in block.iter().enumerate() {
-            let t = ((p[0] as f32 - e0[0]) * dir[0]
-                + (p[1] as f32 - e0[1]) * dir[1]
-                + (p[2] as f32 - e0[2]) * dir[2]
-                + (p[3] as f32 - e0[3]) * dir[3])
-                * inv_d2;
-            idx[i] = (t.clamp(0.0, 1.0) * 15.0 + 0.5) as u8;
-        }
-        idx
-    };
-
-    let init_idx = assign_indices(ep0, ep1);
     let mut a2 = 0.0f32;
     let mut b2 = 0.0f32;
     let mut ab = 0.0f32;
     let mut ax = [0.0f32; 4];
     let mut bx = [0.0f32; 4];
-    for (i, p) in block.iter().enumerate() {
-        let w = (BC7_WEIGHTS4[init_idx[i] as usize] as f32) * (1.0 / 64.0);
+    for p in block {
+        let t = ((p[0] as f32 - ep0[0]) * dir[0]
+            + (p[1] as f32 - ep0[1]) * dir[1]
+            + (p[2] as f32 - ep0[2]) * dir[2]
+            + (p[3] as f32 - ep0[3]) * dir[3])
+            * inv_d2;
+        let idx = (t.clamp(0.0, 1.0) * 15.0 + 0.5) as usize;
+        let w = (BC7_WEIGHTS4[idx] as f32) * (1.0 / 64.0);
         let a = 1.0 - w;
         a2 += a * a;
         b2 += w * w;
@@ -274,24 +224,11 @@ pub fn encode_bc7_mode6_block(block: &[[u8; 4]; 16]) -> [u8; 16] {
             ep1[c] = ((a2 * bx[c] - ab * ax[c]) * inv_det).clamp(0.0, 255.0);
         }
     }
+    (ep0, ep1)
+}
 
-    // 5. Quantize endpoints to 7-bit + unique p-bit, then pick exact minimum-error 4-bit indices
-    let (mut c0, mut p0) = bc7_quantize_endpoint(ep0);
-    let (mut c1, mut p1) = bc7_quantize_endpoint(ep1);
-
-    let r0 = [
-        ((c0[0] << 1) | p0) as i32,
-        ((c0[1] << 1) | p0) as i32,
-        ((c0[2] << 1) | p0) as i32,
-        ((c0[3] << 1) | p0) as i32,
-    ];
-    let r1 = [
-        ((c1[0] << 1) | p1) as i32,
-        ((c1[1] << 1) | p1) as i32,
-        ((c1[2] << 1) | p1) as i32,
-        ((c1[3] << 1) | p1) as i32,
-    ];
-
+#[inline]
+fn bc7_best_indices(block: &[[u8; 4]; 16], r0: [i32; 4], r1: [i32; 4]) -> [u8; 16] {
     let mut palette = [[0i32; 4]; 16];
     for k in 0..16 {
         let w = BC7_WEIGHTS4[k];
@@ -321,6 +258,72 @@ pub fn encode_bc7_mode6_block(block: &[[u8; 4]; 16]) -> [u8; 16] {
         }
         idx[i] = best_k;
     }
+    idx
+}
+
+/// Encode a single 4×4 RGBA8 block into Khronos BC7 Mode 6 (16 bytes) using principal-axis
+/// endpoint initialization + 1-pass least-squares endpoint refinement!
+pub fn encode_bc7_mode6_block(block: &[[u8; 4]; 16]) -> [u8; 16] {
+    // 1. Compute mean & bounding box in 4D RGBA space
+    let mut mean = [0.0f32; 4];
+    let mut bmin = [255.0f32; 4];
+    let mut bmax = [0.0f32; 4];
+    for p in block {
+        for c in 0..4 {
+            let v = p[c] as f32;
+            mean[c] += v;
+            bmin[c] = bmin[c].min(v);
+            bmax[c] = bmax[c].max(v);
+        }
+    }
+    for component in &mut mean {
+        *component *= 1.0 / 16.0;
+    }
+
+    // Fast path for flat constant block (lossless!)
+    if (bmax[0] - bmin[0]) < 0.5
+        && (bmax[1] - bmin[1]) < 0.5
+        && (bmax[2] - bmin[2]) < 0.5
+        && (bmax[3] - bmin[3]) < 0.5
+    {
+        let (c0, p0) = bc7_quantize_endpoint(mean);
+        return bc7_pack_mode6(c0, p0, c0, p0, [0u8; 16]);
+    }
+
+    // 2. Principal axis via 3 power iterations on 4×4 covariance matrix
+    let axis = bc7_principal_axis(block, mean, bmin, bmax);
+
+    // 3. Project pixels onto principal axis to pick initial endpoints e0, e1
+    let mut tmin = f32::INFINITY;
+    let mut tmax = f32::NEG_INFINITY;
+    let mut imin = 0usize;
+    let mut imax = 0usize;
+    for (i, p) in block.iter().enumerate() {
+        let t = (p[0] as f32 - mean[0]) * axis[0]
+            + (p[1] as f32 - mean[1]) * axis[1]
+            + (p[2] as f32 - mean[2]) * axis[2]
+            + (p[3] as f32 - mean[3]) * axis[3];
+        if t < tmin {
+            tmin = t;
+            imin = i;
+        }
+        if t > tmax {
+            tmax = t;
+            imax = i;
+        }
+    }
+    let init_ep0 = block[imin].map(f32::from);
+    let init_ep1 = block[imax].map(f32::from);
+
+    // 4. 1-pass closed-form least-squares endpoint refinement
+    let (ep0, ep1) = bc7_refine_endpoints(block, init_ep0, init_ep1);
+
+    // 5. Quantize endpoints to 7-bit + unique p-bit, then pick exact minimum-error 4-bit indices
+    let (mut c0, mut p0) = bc7_quantize_endpoint(ep0);
+    let (mut c1, mut p1) = bc7_quantize_endpoint(ep1);
+    let r0 = c0.map(|c| ((c << 1) | p0) as i32);
+    let r1 = c1.map(|c| ((c << 1) | p1) as i32);
+    let mut idx = bc7_best_indices(block, r0, r1);
 
     // 6. Enforce BC7 Mode-6 Anchor Index rule (`idx[0]` MSB MUST be 0 -> `idx[0] < 8`)!
     if idx[0] >= 8 {

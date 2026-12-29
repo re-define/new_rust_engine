@@ -22,6 +22,7 @@ const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
 
 const CAP_MESH_SHADING_EXT: u32 = 5283;
+const EXT_MESH_SHADER: &[u8] = b"SPV_EXT_mesh_shader";
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_MATRIX_STRIDE: u32 = 7;
 const DEC_LOCATION: u32 = 30;
@@ -56,6 +57,32 @@ fn for_each_instruction(words: &[u32], mut f: impl FnMut(u16, &[u32])) -> Result
     Ok(())
 }
 
+fn op_header(word_count: usize, opcode: u16) -> u32 {
+    ((word_count as u32) << 16) | u32::from(opcode)
+}
+
+fn matches_spv_string(words: &[u32], expected: &[u8]) -> bool {
+    words
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .take_while(|&b| b != 0)
+        .eq(expected.iter().copied())
+}
+
+fn emit_extension(dst: &mut Vec<u32>, name: &[u8]) {
+    let word_len = (name.len() + 1).div_ceil(4);
+    dst.push(op_header(1 + word_len, OP_EXTENSION));
+    for word_idx in 0..word_len {
+        let start = word_idx * 4;
+        let mut buf = [0u8; 4];
+        if start < name.len() {
+            let end = (start + 4).min(name.len());
+            buf[..end - start].copy_from_slice(&name[start..end]);
+        }
+        dst.push(u32::from_le_bytes(buf));
+    }
+}
+
 /// Inject `OpCapability MeshShadingEXT`, `OpExtension "SPV_EXT_mesh_shader"`, and
 /// `OpDecorate %inVar PerPrimitiveEXT` on fragment shader input variables whose `Location`
 /// matches `locations` (required when pairing Slang fragment shaders with `out primitives` mesh shaders).
@@ -74,20 +101,7 @@ pub(crate) fn inject_per_primitive_ext(bytes: &[u8], locations: &[u32]) -> Resul
 
     for_each_instruction(&words, |op, args| match op {
         OP_CAPABILITY if args.first() == Some(&CAP_MESH_SHADING_EXT) => has_cap = true,
-        OP_EXTENSION => {
-            let mut raw = Vec::new();
-            'ext: for &w in args {
-                for b in w.to_le_bytes() {
-                    if b == 0 {
-                        break 'ext;
-                    }
-                    raw.push(b);
-                }
-            }
-            if raw == b"SPV_EXT_mesh_shader" {
-                has_ext = true;
-            }
-        }
+        OP_EXTENSION if matches_spv_string(args, EXT_MESH_SHADER) => has_ext = true,
         OP_VARIABLE if args.len() >= 3 && args[2] == STORAGE_INPUT => {
             input_vars.insert(args[1]);
         }
@@ -140,38 +154,37 @@ pub(crate) fn inject_per_primitive_ext(bytes: &[u8], locations: &[u32]) -> Resul
         return Ok(bytes.to_vec());
     }
 
+    rewrite_with_per_primitive(&words, has_cap, has_ext, &targets)
+}
+
+fn rewrite_with_per_primitive(
+    words: &[u32],
+    has_cap: bool,
+    has_ext: bool,
+    targets: &[u32],
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(words.len() + 16 + targets.len() * 3);
     out.extend_from_slice(&words[..5]);
     let mut cap_emitted = has_cap;
     let mut ext_emitted = has_ext;
     let mut dec_emitted = false;
-    let emit_ext = |dst: &mut Vec<u32>| {
-        let name = b"SPV_EXT_mesh_shader\0";
-        let word_len = name.len().div_ceil(4);
-        dst.push((((1 + word_len) as u32) << 16) | u32::from(OP_EXTENSION));
-        for chunk in name.chunks(4) {
-            let mut buf = [0u8; 4];
-            buf[..chunk.len()].copy_from_slice(chunk);
-            dst.push(u32::from_le_bytes(buf));
-        }
-    };
 
     let mut i = 5;
     while i < words.len() {
         let wc = (words[i] >> 16) as usize;
         let op = (words[i] & 0xFFFF) as u16;
         if !cap_emitted && op != OP_CAPABILITY {
-            out.push((2u32 << 16) | u32::from(OP_CAPABILITY));
+            out.push(op_header(2, OP_CAPABILITY));
             out.push(CAP_MESH_SHADING_EXT);
             cap_emitted = true;
         }
         if !ext_emitted && matches!(op, OP_EXT_INST_IMPORT | OP_MEMORY_MODEL) {
-            emit_ext(&mut out);
+            emit_extension(&mut out, EXT_MESH_SHADER);
             ext_emitted = true;
         }
         if !dec_emitted && op == OP_DECORATE {
-            for &id in &targets {
-                out.push((3u32 << 16) | u32::from(OP_DECORATE));
+            for &id in targets {
+                out.push(op_header(3, OP_DECORATE));
                 out.push(id);
                 out.push(DEC_PER_PRIMITIVE_EXT);
             }

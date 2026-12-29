@@ -78,52 +78,14 @@ fn a_hold_cannot_consume_the_second_jump_and_landing_rearms_both() {
 
 #[test]
 fn grounded_walker_steps_up_curb_and_stops_at_tall_wall() {
-    use engine_physics::{
-        BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsShape, QueryWorld,
-    };
-
-    let mut world = QueryWorld::default();
-    let mut input = PhysicsInputBuffer::default();
-    // Flat road at y = 0.0
-    input.spawn_bodies.push(PhysicsBodySpawn {
-        entity: EntityId::new(10, 1),
-        position: DVec3::new(0.0, -0.25, 0.0),
-        rotation: Quat::IDENTITY,
-        kind: BodyKind::Static,
-        shape: PhysicsShape::cuboid([20.0, 0.25, 20.0]),
-        mass: 0.0,
-        friction: 0.8,
-        restitution: 0.0,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::ZERO,
-    });
-    // Raised 0.161 m sidewalk curb starting at x = 1.0
-    input.spawn_bodies.push(PhysicsBodySpawn {
-        entity: EntityId::new(11, 1),
-        position: DVec3::new(3.0, 0.0805, 0.0),
-        rotation: Quat::IDENTITY,
-        kind: BodyKind::Static,
-        shape: PhysicsShape::cuboid([2.0, 0.0805, 5.0]),
-        mass: 0.0,
-        friction: 0.8,
-        restitution: 0.0,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::ZERO,
-    });
-    // Tall 1.2 m wall starting at x = 4.0 (must NOT be climbed)
-    input.spawn_bodies.push(PhysicsBodySpawn {
-        entity: EntityId::new(12, 1),
-        position: DVec3::new(4.5, 0.6, 0.0),
-        rotation: Quat::IDENTITY,
-        kind: BodyKind::Static,
-        shape: PhysicsShape::cuboid([0.5, 0.6, 5.0]),
-        mass: 0.0,
-        friction: 0.8,
-        restitution: 0.0,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::ZERO,
-    });
-    world.sync_inputs(&input, 1);
+    let world = world_with_bodies([
+        // Flat road at y = 0.0
+        static_cuboid(10, DVec3::new(0.0, -0.25, 0.0), [20.0, 0.25, 20.0]),
+        // Raised 0.161 m sidewalk curb starting at x = 1.0
+        static_cuboid(11, DVec3::new(3.0, 0.0805, 0.0), [2.0, 0.0805, 5.0]),
+        // Tall 1.2 m wall starting at x = 4.0 (must NOT be climbed)
+        static_cuboid(12, DVec3::new(4.5, 0.6, 0.0), [0.5, 0.6, 5.0]),
+    ]);
     let view = world.view();
     let mut mover = MoverComponent::new(EntityId::new(1, 1), DVec3::ZERO, Quat::IDENTITY);
     mover.capsule_radius = 0.34;
@@ -160,25 +122,10 @@ fn grounded_walker_steps_up_curb_and_stops_at_tall_wall() {
 
 #[test]
 fn slow_and_diagonal_walkers_climb_and_descend_narrow_tread_staircase_without_sticking() {
-    use engine_physics::{
-        BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsShape, QueryWorld,
-    };
-
-    let mut world = QueryWorld::default();
-    let mut input = PhysicsInputBuffer::default();
-    // Ground floor at y = 0.0
-    input.spawn_bodies.push(PhysicsBodySpawn {
-        entity: EntityId::new(100, 1),
-        position: DVec3::new(0.0, -0.25, 0.0),
-        rotation: Quat::IDENTITY,
-        kind: BodyKind::Static,
-        shape: PhysicsShape::cuboid([25.0, 0.25, 25.0]),
-        mass: 0.0,
-        friction: 0.8,
-        restitution: 0.0,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::ZERO,
-    });
+    let mut bodies = vec![
+        // Ground floor at y = 0.0
+        static_cuboid(100, DVec3::new(0.0, -0.25, 0.0), [25.0, 0.25, 25.0]),
+    ];
     // 8-step narrow-tread staircase: tread depth 0.26 m (< capsule_radius 0.34 m!), riser 0.18 m.
     let step_count = 8usize;
     let tread = 0.26f64;
@@ -189,35 +136,21 @@ fn slow_and_diagonal_walkers_climb_and_descend_narrow_tread_staircase_without_st
         let x0 = start_x + s as f64 * tread;
         // Extend top landing for 3.0 m so character can turn around and walk back down.
         let width = if s + 1 == step_count { 3.0 } else { tread };
-        input.spawn_bodies.push(PhysicsBodySpawn {
-            entity: EntityId::new(101 + s as u32, 1),
-            position: DVec3::new(x0 + width * 0.5, top_y * 0.5, 0.0),
-            rotation: Quat::IDENTITY,
-            kind: BodyKind::Static,
-            shape: PhysicsShape::cuboid([(width * 0.5) as f32, (top_y * 0.5) as f32, 8.0]),
-            mass: 0.0,
-            friction: 0.8,
-            restitution: 0.0,
-            linear_velocity: Vec3::ZERO,
-            angular_velocity: Vec3::ZERO,
-        });
+        bodies.push(static_cuboid(
+            101 + s as u32,
+            DVec3::new(x0 + width * 0.5, top_y * 0.5, 0.0),
+            [(width * 0.5) as f32, (top_y * 0.5) as f32, 8.0],
+        ));
     }
     // Unclimbable 0.38 m barrier (> max_step_height 0.28 m) at the far end of the top landing
     let top_y = step_count as f64 * riser;
     let barrier_x = start_x + (step_count - 1) as f64 * tread + 2.6;
-    input.spawn_bodies.push(PhysicsBodySpawn {
-        entity: EntityId::new(130, 1),
-        position: DVec3::new(barrier_x + 0.25, top_y + 0.19, 0.0),
-        rotation: Quat::IDENTITY,
-        kind: BodyKind::Static,
-        shape: PhysicsShape::cuboid([0.25, 0.19, 8.0]),
-        mass: 0.0,
-        friction: 0.8,
-        restitution: 0.0,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::ZERO,
-    });
-    world.sync_inputs(&input, 1);
+    bodies.push(static_cuboid(
+        130,
+        DVec3::new(barrier_x + 0.25, top_y + 0.19, 0.0),
+        [0.25, 0.19, 8.0],
+    ));
+    let world = world_with_bodies(bodies);
     let view = world.view();
 
     // Test both slow pedestrian speed (0.96 m/s, which previously froze in the 5 mm target_distance
@@ -290,53 +223,18 @@ fn slow_and_diagonal_walkers_climb_and_descend_narrow_tread_staircase_without_st
 
 #[test]
 fn unwalkable_steep_slope_is_rejected_and_cliff_edge_drops_past_perch() {
-    use engine_physics::{
-        BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsShape, QueryWorld,
-    };
-
-    let mut world = QueryWorld::default();
-    let mut input = PhysicsInputBuffer::default();
-    // Elevated 2.5 m cliff platform ending at x = 2.0 m (spanning x in [-4.0, 2.0])
-    input.spawn_bodies.push(PhysicsBodySpawn {
-        entity: EntityId::new(200, 1),
-        position: DVec3::new(-1.0, 1.25, 0.0),
-        rotation: Quat::IDENTITY,
-        kind: BodyKind::Static,
-        shape: PhysicsShape::cuboid([3.0, 1.25, 4.0]),
-        mass: 0.0,
-        friction: 0.8,
-        restitution: 0.0,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::ZERO,
-    });
     // Steep 65-degree unwalkable ramp leaning against x = -2.2 m on top of the platform
     let slope_angle = 65.0f32.to_radians();
-    input.spawn_bodies.push(PhysicsBodySpawn {
-        entity: EntityId::new(201, 1),
-        position: DVec3::new(-2.8, 2.5 + 0.6, 0.0),
-        rotation: Quat::from_rotation_z(-slope_angle),
-        kind: BodyKind::Static,
-        shape: PhysicsShape::cuboid([2.0, 0.12, 3.0]),
-        mass: 0.0,
-        friction: 0.8,
-        restitution: 0.0,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::ZERO,
-    });
-    // Lower abyss floor at y = 0.0
-    input.spawn_bodies.push(PhysicsBodySpawn {
-        entity: EntityId::new(202, 1),
-        position: DVec3::new(0.0, -0.25, 0.0),
-        rotation: Quat::IDENTITY,
-        kind: BodyKind::Static,
-        shape: PhysicsShape::cuboid([20.0, 0.25, 20.0]),
-        mass: 0.0,
-        friction: 0.8,
-        restitution: 0.0,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::ZERO,
-    });
-    world.sync_inputs(&input, 1);
+    let world = world_with_bodies([
+        // Elevated 2.5 m cliff platform ending at x = 2.0 m (spanning x in [-4.0, 2.0])
+        static_cuboid(200, DVec3::new(-1.0, 1.25, 0.0), [3.0, 1.25, 4.0]),
+        PhysicsBodySpawn {
+            rotation: Quat::from_rotation_z(-slope_angle),
+            ..static_cuboid(201, DVec3::new(-2.8, 2.5 + 0.6, 0.0), [2.0, 0.12, 3.0])
+        },
+        // Lower abyss floor at y = 0.0
+        static_cuboid(202, DVec3::new(0.0, -0.25, 0.0), [20.0, 0.25, 20.0]),
+    ]);
     let view = world.view();
 
     let mut mover = MoverComponent::new(

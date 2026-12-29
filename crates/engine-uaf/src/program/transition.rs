@@ -50,11 +50,6 @@ struct Delta {
     velocity: Vec3,
 }
 
-fn angular(a: Quat, b: Quat) -> Vec3 {
-    let d = (a * b.conjugate()).normalize();
-    if d.w < 0. { -d } else { d }.to_scaled_axis()
-}
-
 impl Motion {
     fn estimate(
         method: BlendMethod,
@@ -81,9 +76,9 @@ impl Motion {
             .enumerate()
             .map(|(i, (&x, &y))| {
                 delta(
-                    angular(x, y),
-                    angular(x, prev.rotations[i]),
-                    angular(y, prev_target.rotations[i]),
+                    crate::quat_delta_scaled_axis(x, y),
+                    crate::quat_delta_scaled_axis(x, prev.rotations[i]),
+                    crate::quat_delta_scaled_axis(y, prev_target.rotations[i]),
                 )
             })
             .collect();
@@ -127,7 +122,7 @@ impl Capture {
                 .zip(&prev.rotations)
                 .map(|(&x, &p)| Delta {
                     offset: Vec3::ZERO,
-                    velocity: angular(x, p) / dt,
+                    velocity: crate::quat_delta_scaled_axis(x, p) / dt,
                 })
                 .collect();
             Some(Motion {
@@ -314,7 +309,11 @@ mod tests {
         let mut later = pose(0.02 + dt * 0.2);
         c.apply(&profile, 0.1 + dt, &mut later);
         assert!(((later.hip.x - target.hip.x) / dt - v).abs() < 0.003);
-        assert!((angular(later.rotations[0], target.rotations[0]).x / dt - v).abs() < 0.003);
+        assert!(
+            (crate::quat_delta_scaled_axis(later.rotations[0], target.rotations[0]).x / dt - v)
+                .abs()
+                < 0.003
+        );
         let mut end = pose(0.2);
         c.apply(&profile, 1., &mut end);
         assert_eq!(end.rotations, pose(0.2).rotations);

@@ -6,10 +6,23 @@ use std::sync::Arc;
 
 pub(super) use super::shading::linear_to_bgra;
 use super::shading::{
-    aces_tonemap, eval_uv_checker, light_rig, linear_from_bgra, sample_albedo, sample_tex_bilinear,
-    shade_pbr,
+    LightRig, aces_tonemap, eval_uv_checker, light_rig, linear_from_bgra, sample_albedo, shade_pbr,
 };
 use super::{AssetPreviewMode, PreviewCamera, PreviewLightPreset};
+
+pub(super) struct PreviewMesh<'a> {
+    pub(super) positions: &'a [[f32; 3]],
+    pub(super) normals: &'a [[f32; 3]],
+    pub(super) uvs: &'a [[f32; 2]],
+    pub(super) indices: &'a [u32],
+}
+
+pub(super) struct PreviewStyle<'a> {
+    pub(super) material: &'a MaterialAsset,
+    pub(super) textures: &'a MaterialTextures,
+    pub(super) mode: AssetPreviewMode,
+    pub(super) light: PreviewLightPreset,
+}
 
 pub(super) struct MaterialTextures {
     pub(super) albedo: Option<Arc<TextureAsset>>,
@@ -302,32 +315,197 @@ fn clip_triangle_near(v: [ClipVert; 3], out: &mut [[ClipVert; 3]; 2]) -> usize {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn rasterize_mesh(
+struct RasterContext<'a> {
+    material: &'a MaterialAsset,
+    textures: &'a MaterialTextures,
+    mode: AssetPreviewMode,
+    rig: LightRig,
+    double_sided: bool,
+    needs_normal: bool,
+    needs_albedo: bool,
+}
+
+fn rasterize_triangle(
     fb: &mut Framebuffer,
     cam: &CameraMatrices,
-    positions: &[[f32; 3]],
-    normals: &[[f32; 3]],
-    uvs: &[[f32; 2]],
-    indices: &[u32],
-    material: &MaterialAsset,
-    textures: &MaterialTextures,
-    mode: AssetPreviewMode,
-    light: PreviewLightPreset,
+    sub: &[ClipVert; 3],
+    ctx: &RasterContext<'_>,
 ) {
-    let rig = light_rig(light);
-    let double_sided = material.flags.contains(MaterialFlags::DOUBLE_SIDED)
-        || material.shading == ShadingModel::FOLIAGE;
-    let needs_normal = !matches!(mode, AssetPreviewMode::Albedo | AssetPreviewMode::UvChecker);
-    let needs_albedo = mode != AssetPreviewMode::UvChecker || material.alpha_cutoff > 0.0;
+    let (c0, c1, c2) = (sub[0].clip, sub[1].clip, sub[2].clip);
+    if c0.w <= 1e-4 || c1.w <= 1e-4 || c2.w <= 1e-4 {
+        return;
+    }
     let w = fb.width as f32;
     let h = fb.height as f32;
     let wi = fb.width as i32;
     let hi = fb.height as i32;
+    let (iw0, iw1, iw2) = (1.0 / c0.w, 1.0 / c1.w, 1.0 / c2.w);
+    let ndc0 = c0.truncate() * iw0;
+    let ndc1 = c1.truncate() * iw1;
+    let ndc2 = c2.truncate() * iw2;
 
-    let vcount = positions.len();
+    let s0 = Vec2::new((ndc0.x * 0.5 + 0.5) * w, (0.5 - ndc0.y * 0.5) * h);
+    let s1 = Vec2::new((ndc1.x * 0.5 + 0.5) * w, (0.5 - ndc1.y * 0.5) * h);
+    let s2 = Vec2::new((ndc2.x * 0.5 + 0.5) * w, (0.5 - ndc2.y * 0.5) * h);
+
+    let area = edge_fn(s0, s1, s2);
+    if area.abs() < 1e-4 {
+        return;
+    }
+    let backfacing = area < 0.0;
+    if backfacing && !ctx.double_sided {
+        return;
+    }
+    let inv_area = 1.0 / area;
+
+    let min_x = s0.x.min(s1.x).min(s2.x).floor().max(0.0) as i32;
+    let max_x = s0.x.max(s1.x).max(s2.x).ceil().min((wi - 1) as f32) as i32;
+    let min_y = s0.y.min(s1.y).min(s2.y).floor().max(0.0) as i32;
+    let max_y = s0.y.max(s1.y).max(s2.y).ceil().min((hi - 1) as f32) as i32;
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let (p0, p1, p2) = (sub[0].pos, sub[1].pos, sub[2].pos);
+    let (n0, n1, n2) = (sub[0].normal, sub[1].normal, sub[2].normal);
+    let (uv0, uv1, uv2) = (sub[0].uv, sub[1].uv, sub[2].uv);
+
+    let tangent = if ctx.needs_normal && ctx.textures.normal.is_some() {
+        compute_tangent(p1 - p0, p2 - p0, uv1 - uv0, uv2 - uv0)
+    } else {
+        Vec3::X
+    };
+    let wire_edge_scale = if ctx.mode == AssetPreviewMode::Wireframe {
+        let e0 = (s2 - s1).length().max(1.0);
+        let e1 = (s0 - s2).length().max(1.0);
+        let e2 = (s1 - s0).length().max(1.0);
+        Vec3::new(area.abs() / e0, area.abs() / e1, area.abs() / e2)
+    } else {
+        Vec3::ZERO
+    };
+
+    for py in min_y..=max_y {
+        let fy = py as f32 + 0.5;
+        let row = (py as usize) * (fb.width as usize);
+        for px in min_x..=max_x {
+            let p = Vec2::new(px as f32 + 0.5, fy);
+            let w0 = edge_fn(s1, s2, p) * inv_area;
+            let w1 = edge_fn(s2, s0, p) * inv_area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                continue;
+            }
+            let z = ndc0.z * w0 + ndc1.z * w1 + ndc2.z * w2;
+            if !(0.0..=1.0).contains(&z) {
+                continue;
+            }
+            let idx = row + px as usize;
+            if z >= fb.depth[idx] {
+                continue;
+            }
+
+            let inv_w = w0 * iw0 + w1 * iw1 + w2 * iw2;
+            let b0 = (w0 * iw0) / inv_w;
+            let b1 = (w1 * iw1) / inv_w;
+            let b2 = 1.0 - b0 - b1;
+            let uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
+
+            let base_col = if ctx.needs_albedo {
+                let (col, alpha) = sample_albedo(ctx.material, ctx.textures, uv);
+                if ctx.material.alpha_cutoff > 0.0 && alpha < ctx.material.alpha_cutoff {
+                    continue;
+                }
+                col
+            } else {
+                Vec3::ZERO
+            };
+            fb.depth[idx] = z;
+
+            let mut color = match ctx.mode {
+                AssetPreviewMode::Albedo => base_col,
+                AssetPreviewMode::UvChecker => eval_uv_checker(uv),
+                AssetPreviewMode::Normals
+                | AssetPreviewMode::Shaded
+                | AssetPreviewMode::Wireframe => {
+                    let mut n = (n0 * b0 + n1 * b1 + n2 * b2).normalize_or(Vec3::Y);
+                    if backfacing {
+                        n = -n;
+                    }
+                    if let Some(ntex) = &ctx.textures.normal {
+                        let ns = ntex.sample_bilinear(uv, ntex.srgb);
+                        let tn = Vec3::new(
+                            ns.x * 2.0 - 1.0,
+                            ns.y * 2.0 - 1.0,
+                            (ns.z * 2.0 - 1.0).max(0.05),
+                        )
+                        .normalize_or(Vec3::Z);
+                        let t = (tangent - n * tangent.dot(n)).normalize_or(Vec3::X);
+                        let b = n.cross(t).normalize_or(Vec3::Z);
+                        n = (t * tn.x + b * tn.y + n * tn.z).normalize_or(n);
+                    }
+                    if ctx.mode == AssetPreviewMode::Normals {
+                        n * 0.5 + Vec3::splat(0.5)
+                    } else {
+                        let world_p = p0 * b0 + p1 * b1 + p2 * b2;
+                        let view_dir = (cam.eye - world_p).normalize_or(Vec3::Z);
+                        shade_pbr(
+                            ctx.material,
+                            ctx.textures,
+                            uv,
+                            base_col,
+                            n,
+                            view_dir,
+                            &ctx.rig,
+                        )
+                    }
+                }
+            };
+
+            if ctx.mode == AssetPreviewMode::Wireframe {
+                let d_edge = (w0 * wire_edge_scale.x)
+                    .min(w1 * wire_edge_scale.y)
+                    .min(w2 * wire_edge_scale.z);
+                let wire = (1.0 - (d_edge / 1.15).clamp(0.0, 1.0)).powi(2);
+                color = color.lerp(Vec3::new(0.45, 0.85, 1.0), wire * 0.78);
+            }
+
+            let out = if matches!(
+                ctx.mode,
+                AssetPreviewMode::Shaded | AssetPreviewMode::Wireframe
+            ) {
+                aces_tonemap(color)
+            } else {
+                color.clamp(Vec3::ZERO, Vec3::ONE)
+            };
+            fb.bgra[idx * 4..idx * 4 + 4].copy_from_slice(&linear_to_bgra(out));
+        }
+    }
+}
+
+pub(super) fn rasterize_mesh(
+    fb: &mut Framebuffer,
+    cam: &CameraMatrices,
+    mesh: PreviewMesh<'_>,
+    style: PreviewStyle<'_>,
+) {
+    let ctx = RasterContext {
+        material: style.material,
+        textures: style.textures,
+        mode: style.mode,
+        rig: light_rig(style.light),
+        double_sided: style.material.flags.contains(MaterialFlags::DOUBLE_SIDED)
+            || style.material.shading == ShadingModel::FOLIAGE,
+        needs_normal: !matches!(
+            style.mode,
+            AssetPreviewMode::Albedo | AssetPreviewMode::UvChecker
+        ),
+        needs_albedo: style.mode != AssetPreviewMode::UvChecker
+            || style.material.alpha_cutoff > 0.0,
+    };
+
+    let vcount = mesh.positions.len();
     let mut clips = Vec::with_capacity(vcount);
-    for &p in positions {
+    for &p in mesh.positions {
         clips.push(cam.view_proj * Vec4::new(p[0], p[1], p[2], 1.0));
     }
 
@@ -338,168 +516,20 @@ pub(super) fn rasterize_mesh(
         uv: Vec2::ZERO,
     }; 3]; 2];
 
-    for &tri in indices.as_chunks::<3>().0 {
+    for &tri in mesh.indices.as_chunks::<3>().0 {
         let [i0, i1, i2] = tri.map(|i| i as usize);
         if i0 >= vcount || i1 >= vcount || i2 >= vcount {
             continue;
         }
-        let raw_tri = [
-            ClipVert {
-                clip: clips[i0],
-                pos: Vec3::from_array(positions[i0]),
-                normal: Vec3::from_array(normals.get(i0).copied().unwrap_or([0.0, 1.0, 0.0])),
-                uv: Vec2::from_array(uvs.get(i0).copied().unwrap_or([0.0, 0.0])),
-            },
-            ClipVert {
-                clip: clips[i1],
-                pos: Vec3::from_array(positions[i1]),
-                normal: Vec3::from_array(normals.get(i1).copied().unwrap_or([0.0, 1.0, 0.0])),
-                uv: Vec2::from_array(uvs.get(i1).copied().unwrap_or([0.0, 0.0])),
-            },
-            ClipVert {
-                clip: clips[i2],
-                pos: Vec3::from_array(positions[i2]),
-                normal: Vec3::from_array(normals.get(i2).copied().unwrap_or([0.0, 1.0, 0.0])),
-                uv: Vec2::from_array(uvs.get(i2).copied().unwrap_or([0.0, 0.0])),
-            },
-        ];
-        let clipped_count = clip_triangle_near(raw_tri, &mut clipped);
+        let vertex = |i: usize| ClipVert {
+            clip: clips[i],
+            pos: Vec3::from_array(mesh.positions[i]),
+            normal: Vec3::from_array(mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0])),
+            uv: Vec2::from_array(mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0])),
+        };
+        let clipped_count = clip_triangle_near([vertex(i0), vertex(i1), vertex(i2)], &mut clipped);
         for sub in &clipped[..clipped_count] {
-            let (c0, c1, c2) = (sub[0].clip, sub[1].clip, sub[2].clip);
-            if c0.w <= 1e-4 || c1.w <= 1e-4 || c2.w <= 1e-4 {
-                continue;
-            }
-            let (iw0, iw1, iw2) = (1.0 / c0.w, 1.0 / c1.w, 1.0 / c2.w);
-            let ndc0 = c0.truncate() * iw0;
-            let ndc1 = c1.truncate() * iw1;
-            let ndc2 = c2.truncate() * iw2;
-
-            let s0 = Vec2::new((ndc0.x * 0.5 + 0.5) * w, (0.5 - ndc0.y * 0.5) * h);
-            let s1 = Vec2::new((ndc1.x * 0.5 + 0.5) * w, (0.5 - ndc1.y * 0.5) * h);
-            let s2 = Vec2::new((ndc2.x * 0.5 + 0.5) * w, (0.5 - ndc2.y * 0.5) * h);
-
-            let area = edge_fn(s0, s1, s2);
-            if area.abs() < 1e-4 {
-                continue;
-            }
-            let backfacing = area < 0.0;
-            if backfacing && !double_sided {
-                continue;
-            }
-            let inv_area = 1.0 / area;
-
-            let min_x = s0.x.min(s1.x).min(s2.x).floor().max(0.0) as i32;
-            let max_x = s0.x.max(s1.x).max(s2.x).ceil().min((wi - 1) as f32) as i32;
-            let min_y = s0.y.min(s1.y).min(s2.y).floor().max(0.0) as i32;
-            let max_y = s0.y.max(s1.y).max(s2.y).ceil().min((hi - 1) as f32) as i32;
-            if min_x > max_x || min_y > max_y {
-                continue;
-            }
-
-            let (p0, p1, p2) = (sub[0].pos, sub[1].pos, sub[2].pos);
-            let (n0, n1, n2) = (sub[0].normal, sub[1].normal, sub[2].normal);
-            let (uv0, uv1, uv2) = (sub[0].uv, sub[1].uv, sub[2].uv);
-
-            let tangent = if needs_normal && textures.normal.is_some() {
-                compute_tangent(p1 - p0, p2 - p0, uv1 - uv0, uv2 - uv0)
-            } else {
-                Vec3::X
-            };
-            let wire_edge_scale = if mode == AssetPreviewMode::Wireframe {
-                let e0 = (s2 - s1).length().max(1.0);
-                let e1 = (s0 - s2).length().max(1.0);
-                let e2 = (s1 - s0).length().max(1.0);
-                Vec3::new(area.abs() / e0, area.abs() / e1, area.abs() / e2)
-            } else {
-                Vec3::ZERO
-            };
-
-            for py in min_y..=max_y {
-                let fy = py as f32 + 0.5;
-                let row = (py as usize) * (fb.width as usize);
-                for px in min_x..=max_x {
-                    let p = Vec2::new(px as f32 + 0.5, fy);
-                    let w0 = edge_fn(s1, s2, p) * inv_area;
-                    let w1 = edge_fn(s2, s0, p) * inv_area;
-                    let w2 = 1.0 - w0 - w1;
-                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                        continue;
-                    }
-                    let z = ndc0.z * w0 + ndc1.z * w1 + ndc2.z * w2;
-                    if !(0.0..=1.0).contains(&z) {
-                        continue;
-                    }
-                    let idx = row + px as usize;
-                    if z >= fb.depth[idx] {
-                        continue;
-                    }
-
-                    let inv_w = w0 * iw0 + w1 * iw1 + w2 * iw2;
-                    let b0 = (w0 * iw0) / inv_w;
-                    let b1 = (w1 * iw1) / inv_w;
-                    let b2 = 1.0 - b0 - b1;
-                    let uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
-
-                    let base_col = if needs_albedo {
-                        let (col, alpha) = sample_albedo(material, textures, uv);
-                        if material.alpha_cutoff > 0.0 && alpha < material.alpha_cutoff {
-                            continue;
-                        }
-                        col
-                    } else {
-                        Vec3::ZERO
-                    };
-                    fb.depth[idx] = z;
-
-                    let mut color = match mode {
-                        AssetPreviewMode::Albedo => base_col,
-                        AssetPreviewMode::UvChecker => eval_uv_checker(uv),
-                        AssetPreviewMode::Normals
-                        | AssetPreviewMode::Shaded
-                        | AssetPreviewMode::Wireframe => {
-                            let mut n = (n0 * b0 + n1 * b1 + n2 * b2).normalize_or(Vec3::Y);
-                            if backfacing {
-                                n = -n;
-                            }
-                            if let Some(ntex) = &textures.normal {
-                                let ns = sample_tex_bilinear(ntex, uv);
-                                let tn = Vec3::new(
-                                    ns.x * 2.0 - 1.0,
-                                    ns.y * 2.0 - 1.0,
-                                    (ns.z * 2.0 - 1.0).max(0.05),
-                                )
-                                .normalize_or(Vec3::Z);
-                                let t = (tangent - n * tangent.dot(n)).normalize_or(Vec3::X);
-                                let b = n.cross(t).normalize_or(Vec3::Z);
-                                n = (t * tn.x + b * tn.y + n * tn.z).normalize_or(n);
-                            }
-                            if mode == AssetPreviewMode::Normals {
-                                n * 0.5 + Vec3::splat(0.5)
-                            } else {
-                                let world_p = p0 * b0 + p1 * b1 + p2 * b2;
-                                let view_dir = (cam.eye - world_p).normalize_or(Vec3::Z);
-                                shade_pbr(material, textures, uv, base_col, n, view_dir, &rig)
-                            }
-                        }
-                    };
-
-                    if mode == AssetPreviewMode::Wireframe {
-                        let d_edge = (w0 * wire_edge_scale.x)
-                            .min(w1 * wire_edge_scale.y)
-                            .min(w2 * wire_edge_scale.z);
-                        let wire = (1.0 - (d_edge / 1.15).clamp(0.0, 1.0)).powi(2);
-                        color = color.lerp(Vec3::new(0.45, 0.85, 1.0), wire * 0.78);
-                    }
-
-                    let out =
-                        if matches!(mode, AssetPreviewMode::Shaded | AssetPreviewMode::Wireframe) {
-                            aces_tonemap(color)
-                        } else {
-                            color.clamp(Vec3::ZERO, Vec3::ONE)
-                        };
-                    fb.bgra[idx * 4..idx * 4 + 4].copy_from_slice(&linear_to_bgra(out));
-                }
-            }
+            rasterize_triangle(fb, cam, sub, &ctx);
         }
     }
 }

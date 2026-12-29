@@ -98,10 +98,10 @@ impl Difference {
     }
 }
 
-fn emitted(s: Option<&BakeSurface>, sample: crate::appearance::Sample) -> Vec3 {
-    match s.map(|m| m.material.shading) {
-        Some(ShadingModel::EMITTER) => sample.emission.max(sample.color),
-        Some(ShadingModel::PBR | ShadingModel::TOON) if sample.emission.max_element() > 0.05 => {
+fn emitted(s: &BakeSurface, sample: crate::appearance::Sample) -> Vec3 {
+    match s.material.shading {
+        ShadingModel::EMITTER => sample.emission.max(sample.color),
+        ShadingModel::PBR | ShadingModel::TOON if sample.emission.max_element() > 0.05 => {
             sample.emission + sample.color * 0.25
         }
         _ => sample.emission,
@@ -149,7 +149,7 @@ impl Projection {
                         if let Some(e) = &mut energy {
                             let z = Vec3::from(p.map(|v| v.z)).dot(w);
                             let sample = s.sample(coord);
-                            let color = emitted(Some(s), sample);
+                            let color = emitted(s, sample);
                             e.write(x, y, [z, -z], color);
                         }
                     }

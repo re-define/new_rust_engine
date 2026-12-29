@@ -1,7 +1,7 @@
-//! Declarative Rule-Based PCG Biome Scatter Evaluator (`procgen-biome`), inspired by UE5 PCG Graph.
-//! Evaluates elevation, slope (`normal.y`), continuous steepness density falloff, shoreline/river
-//! clearance, and O(1) spatial hash-grid within-layer & cross-layer Poisson disk exclusion to place
-//! multi-tier forests (canopy -> understory -> cliff-base talus).
+//! Declarative Rule-Based PCG Biome Scatter Evaluator (`engine-procgen::biome`), inspired by UE5
+//! PCG Graph. Evaluates elevation, slope (`normal.y`), continuous steepness density falloff,
+//! shoreline/river clearance, and O(1) spatial hash-grid within-layer & cross-layer Poisson disk
+//! exclusion to place multi-tier forests (canopy -> understory -> cliff-base talus).
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
@@ -85,6 +85,16 @@ impl PointPattern for Grid {
     }
 }
 
+/// Minimum competition radius (in meters) that activates spatial Poisson exclusion & 3×3 haloing.
+const MIN_EXCLUSION_RADIUS: f32 = 0.1;
+
+#[derive(Clone, Copy)]
+struct GridBounds {
+    min_x: f32,
+    min_z: f32,
+    span: f32,
+}
+
 /// Flat 2D spatial grid backed by an intrusive singly-linked list (2 contiguous `Vec`s total:
 /// zero `HashMap` SipHash overhead and zero per-cell heap allocations!).
 #[derive(Default)]
@@ -101,32 +111,38 @@ struct PoissonGrid {
 }
 
 impl PoissonGrid {
-    fn reset(&mut self, min_x: f32, min_z: f32, span: f32, radius: f32) {
+    fn reset(&mut self, bounds: GridBounds, radius: f32) {
         let size = radius.max(1.0);
-        self.origin_x = min_x - size;
-        self.origin_z = min_z - size;
-        self.inv_cell = 1.0 / size;
-        self.dim = (span * self.inv_cell).ceil() as usize + 2;
+        let inv_cell = 1.0 / size;
+        let dim = (bounds.span * inv_cell).ceil() as usize + 2;
+        let cell_count = dim
+            .checked_mul(dim)
+            .expect("PoissonGrid dimension overflow");
+        self.origin_x = bounds.min_x - size;
+        self.origin_z = bounds.min_z - size;
+        self.inv_cell = inv_cell;
+        self.dim = dim;
         self.max_radius = 0.0;
         self.heads.clear();
-        self.heads.resize(self.dim * self.dim, u32::MAX);
+        self.heads.resize(cell_count, u32::MAX);
         self.points.clear();
     }
 
     #[inline]
     fn cell_coords(&self, x: f32, z: f32) -> (usize, usize) {
+        debug_assert!(self.dim > 0);
+        let max_idx = (self.dim - 1) as isize;
         let cx = ((x - self.origin_x) * self.inv_cell).floor() as isize;
         let cz = ((z - self.origin_z) * self.inv_cell).floor() as isize;
-        (
-            cx.clamp(0, (self.dim - 1) as isize) as usize,
-            cz.clamp(0, (self.dim - 1) as isize) as usize,
-        )
+        (cx.clamp(0, max_idx) as usize, cz.clamp(0, max_idx) as usize)
     }
 
     /// Returns `true` if `(x, z)` violates exclusion radius against any existing point.
     /// Uses `max(query_radius, existing_radius)` when cross-layer points have differing crowns.
     fn conflicts(&self, x: f32, z: f32, radius: f32) -> bool {
-        if self.points.is_empty() || (radius <= 0.1 && self.max_radius <= 0.1) {
+        if self.points.is_empty()
+            || (radius <= MIN_EXCLUSION_RADIUS && self.max_radius <= MIN_EXCLUSION_RADIUS)
+        {
             return false;
         }
         let reach = radius.max(self.max_radius);
@@ -152,6 +168,7 @@ impl PoissonGrid {
     }
 
     fn insert(&mut self, x: f32, z: f32, radius: f32) {
+        debug_assert!(self.points.len() < u32::MAX as usize);
         self.max_radius = self.max_radius.max(radius);
         let (cx, cz) = self.cell_coords(x, z);
         let cell = cz * self.dim + cx;
@@ -159,6 +176,214 @@ impl PoissonGrid {
         let idx = self.points.len() as u32;
         self.points.push((x, z, radius, next));
         self.heads[cell] = idx;
+    }
+}
+
+pub(crate) struct SurfaceSamplers<H, N, S, E> {
+    pub height: H,
+    pub normal: N,
+    pub shore_dist: S,
+    pub exclude: E,
+}
+
+struct ChunkEvalContext<'a> {
+    pattern: &'a dyn PointPattern,
+    chunk: PcgChunk,
+    chunk_coord: [i32; 2],
+    steepness_falloff: f32,
+    halo_radius: Option<f32>,
+}
+
+/// Reusable scratch buffers for chunk biome evaluation (one spatial grid + 3 boundary tiers).
+#[derive(Default)]
+pub(crate) struct BiomeEvalScratch {
+    grid: PoissonGrid,
+    tiers: [Vec<(bool, PcgPlacement)>; 3],
+}
+
+impl BiomeEvalScratch {
+    pub(crate) fn evaluate<H, N, S, E>(
+        &mut self,
+        pattern: &dyn PointPattern,
+        chunk: PcgChunk,
+        rules: &[BiomeLayerRule],
+        options: BiomeEvaluationOptions,
+        samplers: &SurfaceSamplers<H, N, S, E>,
+    ) -> Vec<PcgPlacement>
+    where
+        H: Fn(f32, f32) -> f32,
+        N: Fn(f32, f32) -> Vec3,
+        S: Fn(f32, f32) -> f32,
+        E: Fn(f32, f32) -> bool,
+    {
+        for tier in &mut self.tiers {
+            tier.clear();
+        }
+        if rules.is_empty() {
+            return Vec::new();
+        }
+
+        let PcgChunk {
+            origin: [origin_x, origin_z],
+            size: chunk_size,
+            ..
+        } = chunk;
+        let chunk_denom = chunk_size.max(1e-4);
+        let max_rule_r = rules
+            .iter()
+            .map(|r| r.competition_radius)
+            .fold(0.0_f32, f32::max);
+        let use_halo = max_rule_r > MIN_EXCLUSION_RADIUS && chunk_size >= max_rule_r * 4.5;
+        let padding = if use_halo { chunk_size } else { 0.0 };
+        let bounds = GridBounds {
+            min_x: origin_x - padding,
+            min_z: origin_z - padding,
+            span: chunk_size + 2.0 * padding,
+        };
+        let shared = options.cross_layer_exclusion && max_rule_r > MIN_EXCLUSION_RADIUS;
+        if shared {
+            self.grid.reset(bounds, max_rule_r);
+        }
+
+        let ctx = ChunkEvalContext {
+            pattern,
+            chunk,
+            chunk_coord: [
+                (origin_x / chunk_denom).round() as i32,
+                (origin_z / chunk_denom).round() as i32,
+            ],
+            steepness_falloff: options.steepness_falloff,
+            halo_radius: use_halo.then_some(max_rule_r),
+        };
+        let mut out = Vec::new();
+        for (rule_idx, rule) in rules.iter().enumerate() {
+            let has_radius = rule.competition_radius > MIN_EXCLUSION_RADIUS;
+            let track_grid = shared || has_radius;
+            if !shared && has_radius {
+                self.grid.reset(bounds, rule.competition_radius);
+            }
+            let neighbors = i32::from(use_halo && track_grid);
+            self.sample_rule_candidates(&ctx, rule_idx, rule, neighbors, samplers);
+            self.resolve_rule_tiers(rule.competition_radius, track_grid, &mut out);
+        }
+        out
+    }
+
+    fn sample_rule_candidates<H, N, S, E>(
+        &mut self,
+        ctx: &ChunkEvalContext<'_>,
+        rule_idx: usize,
+        rule: &BiomeLayerRule,
+        neighbors: i32,
+        samplers: &SurfaceSamplers<H, N, S, E>,
+    ) where
+        H: Fn(f32, f32) -> f32,
+        N: Fn(f32, f32) -> Vec3,
+        S: Fn(f32, f32) -> f32,
+        E: Fn(f32, f32) -> bool,
+    {
+        let chunk = ctx.chunk;
+        let PcgChunk {
+            origin: [origin_x, origin_z],
+            size: chunk_size,
+            seed,
+        } = chunk;
+        let [cx, cz] = ctx.chunk_coord;
+        let grid_side = ((rule.candidates_per_chunk as f32).sqrt().ceil() as usize).max(2);
+        let cell_w = chunk_size / grid_side as f32;
+
+        for oz in -neighbors..=neighbors {
+            let ncz = cz + oz;
+            let n_origin_z = origin_z + oz as f32 * chunk_size;
+            for ox in -neighbors..=neighbors {
+                let ncx = cx + ox;
+                let n_origin_x = origin_x + ox as f32 * chunk_size;
+                let local = ox == 0 && oz == 0;
+
+                for k in 0..rule.candidates_per_chunk {
+                    let mut rng = biome_candidate_rng(seed, ncx, ncz, rule_idx, k);
+                    let gx = k % grid_side;
+                    let gz = (k / grid_side) % grid_side;
+                    let jx = rng.range(0.08, 0.92);
+                    let jz = rng.range(0.08, 0.92);
+                    let [dx, dz] = ctx.pattern.offset([gx, gz], [jx, jz]);
+                    let x = n_origin_x + (gx as f32 + dx) * cell_w;
+                    let z = n_origin_z + (gz as f32 + dz) * cell_w;
+
+                    let tier = if let Some(max_r) = ctx.halo_radius {
+                        let Some(tier) =
+                            chunk.boundary_tier([n_origin_x, n_origin_z], [x, z], max_r)
+                        else {
+                            continue;
+                        };
+                        tier
+                    } else {
+                        0
+                    };
+
+                    if (samplers.exclude)(x, z) || (samplers.shore_dist)(x, z) < rule.min_shore_dist
+                    {
+                        continue;
+                    }
+                    let y = (samplers.height)(x, z);
+                    if y < rule.min_altitude || y > rule.max_altitude {
+                        continue;
+                    }
+                    let n = (samplers.normal)(x, z);
+                    if n.y < rule.min_normal_y || n.y > rule.max_normal_y {
+                        continue;
+                    }
+                    if ctx.steepness_falloff > 1e-4 {
+                        let smooth = engine_core::smoothstep(
+                            (n.y - rule.min_normal_y) / ctx.steepness_falloff,
+                        );
+                        if rng.next_f32() > smooth {
+                            continue;
+                        }
+                    }
+                    let yaw = rng.range(0.0, std::f32::consts::TAU);
+                    let scale = rng.range(rule.scale_range[0], rule.scale_range[1]);
+                    let placement = PcgPlacement {
+                        layer_id: rule.layer_id,
+                        position: Vec3::new(x, y, z),
+                        yaw,
+                        scale,
+                        variant: k,
+                    };
+                    self.tiers[tier].push((local, placement));
+                }
+            }
+        }
+    }
+
+    fn resolve_rule_tiers(
+        &mut self,
+        rule_radius: f32,
+        track_grid: bool,
+        out: &mut Vec<PcgPlacement>,
+    ) {
+        if !track_grid {
+            for tier in &mut self.tiers {
+                out.extend(tier.drain(..).map(|(local, placement)| {
+                    debug_assert!(local);
+                    placement
+                }));
+            }
+            return;
+        }
+        for tier in &mut self.tiers {
+            for (local, placement) in tier.drain(..) {
+                let Vec3 { x, z, .. } = placement.position;
+                if self.grid.conflicts(x, z, rule_radius) {
+                    continue;
+                }
+                // Later layers can require spacing even from an earlier zero-radius point.
+                self.grid.insert(x, z, rule_radius);
+                if local {
+                    out.push(placement);
+                }
+            }
+        }
     }
 }
 
@@ -242,122 +467,13 @@ where
     S: Fn(f32, f32) -> f32,
     E: Fn(f32, f32) -> bool,
 {
-    let PcgChunk {
-        origin: [origin_x, origin_z],
-        size: chunk_size,
-        seed,
-    } = chunk;
-    let cx = (origin_x / chunk_size.max(1e-4)).round() as i32;
-    let cz = (origin_z / chunk_size.max(1e-4)).round() as i32;
-
-    let max_rule_r = rules
-        .iter()
-        .map(|r| r.competition_radius)
-        .fold(0.0_f32, f32::max);
-    let use_halo = max_rule_r > 0.1 && chunk_size >= max_rule_r * 4.5;
-    let padding = if use_halo { chunk_size } else { 0.0 };
-    let halo_span = chunk_size + 2.0 * padding;
-    let halo_min_x = origin_x - padding;
-    let halo_min_z = origin_z - padding;
-    let shared = options.cross_layer_exclusion && max_rule_r > 0.1;
-    let mut grid = PoissonGrid::default();
-    if shared {
-        grid.reset(halo_min_x, halo_min_z, halo_span, max_rule_r);
-    }
-    let mut tiers: [Vec<(bool, PcgPlacement)>; 3] = Default::default();
-    let mut out = Vec::new();
-    for (rule_idx, rule) in rules.iter().enumerate() {
-        let grid_side = ((rule.candidates_per_chunk as f32).sqrt().ceil() as usize).max(2);
-        let cell_w = chunk_size / grid_side as f32;
-        let has_radius = rule.competition_radius > 0.1;
-        let neighbors: i32 = if use_halo && (has_radius || shared) {
-            1
-        } else {
-            0
-        };
-        let rule_offsets =
-            (-neighbors..=neighbors).flat_map(|z| (-neighbors..=neighbors).map(move |x| (x, z)));
-        if !shared && has_radius {
-            grid.reset(halo_min_x, halo_min_z, halo_span, rule.competition_radius);
-        }
-
-        for (ox, oz) in rule_offsets {
-            let ncx = cx + ox;
-            let ncz = cz + oz;
-            let n_origin_x = origin_x + ox as f32 * chunk_size;
-            let n_origin_z = origin_z + oz as f32 * chunk_size;
-
-            for k in 0..rule.candidates_per_chunk {
-                let mut rng = biome_candidate_rng(seed, ncx, ncz, rule_idx, k);
-                let gx = k % grid_side;
-                let gz = (k / grid_side) % grid_side;
-                let jx = rng.range(0.08, 0.92);
-                let jz = rng.range(0.08, 0.92);
-                let [dx, dz] = pattern.offset([gx, gz], [jx, jz]);
-                let x = n_origin_x + (gx as f32 + dx) * cell_w;
-                let z = n_origin_z + (gz as f32 + dz) * cell_w;
-
-                let tier = if use_halo {
-                    let Some(tier) =
-                        chunk.boundary_tier([n_origin_x, n_origin_z], [x, z], max_rule_r)
-                    else {
-                        continue;
-                    };
-                    tier
-                } else {
-                    0
-                };
-
-                if exclude_fn(x, z) || shore_dist_fn(x, z) < rule.min_shore_dist {
-                    continue;
-                }
-                let y = height_fn(x, z);
-                if y < rule.min_altitude || y > rule.max_altitude {
-                    continue;
-                }
-                let n = normal_fn(x, z);
-                if n.y < rule.min_normal_y || n.y > rule.max_normal_y {
-                    continue;
-                }
-                if options.steepness_falloff > 1e-4 {
-                    let smooth = engine_core::smoothstep(
-                        (n.y - rule.min_normal_y) / options.steepness_falloff,
-                    );
-                    if rng.range(0.0, 1.0) > smooth {
-                        continue;
-                    }
-                }
-                let yaw = rng.range(0.0, std::f32::consts::TAU);
-                let scale = rng.range(rule.scale_range[0], rule.scale_range[1]);
-                let placement = PcgPlacement {
-                    layer_id: rule.layer_id,
-                    position: Vec3::new(x, y, z),
-                    yaw,
-                    scale,
-                    variant: k,
-                };
-                tiers[tier].push((ox == 0 && oz == 0, placement));
-            }
-        }
-
-        for tier in &mut tiers {
-            for (local, placement) in tier.drain(..) {
-                if shared || has_radius {
-                    let Vec3 { x, z, .. } = placement.position;
-                    if grid.conflicts(x, z, rule.competition_radius) {
-                        continue;
-                    }
-                    // Later layers can require spacing even from an earlier zero-radius point.
-                    grid.insert(x, z, rule.competition_radius);
-                }
-                if local {
-                    out.push(placement);
-                }
-            }
-        }
-    }
-
-    out
+    let samplers = SurfaceSamplers {
+        height: height_fn,
+        normal: normal_fn,
+        shore_dist: shore_dist_fn,
+        exclude: exclude_fn,
+    };
+    BiomeEvalScratch::default().evaluate(pattern, chunk, rules, options, &samplers)
 }
 
 #[cfg(test)]

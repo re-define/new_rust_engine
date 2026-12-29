@@ -26,8 +26,6 @@ pub(super) struct Route {
     pub capture_profile: Option<blend::Profile>,
     /// Tracks whether `OnCreate` / `OnLoop` Chooser or ProxyPlayer has locked its current selection.
     pub locked: bool,
-    /// Last observed loop count on the active sequence (for `EvaluationFrequency::OnLoop`).
-    pub last_loop_count: u64,
 }
 
 impl Branch {
@@ -68,7 +66,6 @@ impl Route {
             self.blend.elapsed = 0.;
             self.blend.duration = duration;
             self.blend.curve = curve;
-            self.blend.method = method;
             self.blend.rotation_space = rotation_space;
             if method != BlendMethod::Live && has_other_source {
                 self.capture = transition::Capture::new(method, Some(duration));
@@ -79,7 +76,6 @@ impl Route {
             }
         } else {
             self.blend.duration = 0.;
-            self.blend.method = BlendMethod::Live;
             self.blend.rotation_space = rotation_space;
             self.capture = None;
             self.capture_profile = None;
@@ -170,6 +166,5 @@ pub(super) struct Transition {
     elapsed: f32,
     duration: f32,
     curve: BlendCurve,
-    pub method: BlendMethod,
     pub rotation_space: crate::BlendRotationSpace,
 }

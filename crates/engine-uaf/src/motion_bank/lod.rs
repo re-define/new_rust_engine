@@ -1,8 +1,9 @@
 //! Parent-closed joint selection for presentation. Graph channels and the
 //! published mesh palette keep their original indices across LOD changes.
-use super::{SkeletonAsset, SkeletonBankBinding};
+use super::SkeletonBankBinding;
 use crate::FullBodyRig;
 use anyhow::{Result, ensure};
+use engine_assets::SkeletonAsset;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -76,38 +77,20 @@ impl SkeletonBankBinding {
             self.rebuild_distant_lod(skeleton);
             return Ok(());
         }
-        let mut joints = Vec::new();
-        let mut inherited = Vec::new();
-        let mut channels = Vec::new();
-        let mut source = vec![0; n];
-        for (j, &needed) in keep.iter().enumerate() {
-            if needed {
-                joints.push(j);
-                source[j] = j;
-                if let Some(channel) = self.joint_to_bank_bone[j] {
-                    channels.push(usize::from(channel));
-                }
-            } else {
-                let p = usize::from(skeleton.parents[j].expect("all roots retained"));
-                source[j] = source[p];
-                inherited.push((j, source[j]));
-            }
-        }
-        channels.sort_unstable();
-        channels.dedup();
+        let plan = build_joint_plan(
+            &keep,
+            &skeleton.parents,
+            &self.joint_to_bank_bone,
+            self.full_body.as_ref().map(|rig| rig.for_joints(&keep)),
+        );
         let full: Vec<usize> = (0..n).collect();
         self.attribute_schema = Arc::new(crate::AttributeSchema::bake(
             &self.set_binding,
             &skeleton.joint_names,
             Some(&skeleton.parents),
-            &[full.as_slice(), joints.as_slice()],
+            &[full.as_slice(), plan.joints.as_ref()],
         ));
-        self.lod = Some(Arc::new(JointPlan {
-            joints: joints.into(),
-            channels: channels.into(),
-            inherited: inherited.into(),
-            rig: self.full_body.as_ref().map(|rig| rig.for_joints(&keep)),
-        }));
+        self.lod = Some(Arc::new(plan));
         self.rebuild_distant_lod(skeleton);
         Ok(())
     }
@@ -167,31 +150,12 @@ impl SkeletonBankBinding {
             self.distant_lod = None;
             return;
         }
-        let mut joints = Vec::new();
-        let mut inherited = Vec::new();
-        let mut channels = Vec::new();
-        let mut source = vec![0usize; n];
-        for (j, &needed) in keep.iter().enumerate() {
-            if needed {
-                joints.push(j);
-                source[j] = j;
-                if let Some(channel) = self.joint_to_bank_bone[j] {
-                    channels.push(usize::from(channel));
-                }
-            } else {
-                let p = usize::from(skeleton.parents[j].expect("all roots retained"));
-                source[j] = source[p];
-                inherited.push((j, source[j]));
-            }
-        }
-        channels.sort_unstable();
-        channels.dedup();
-        self.distant_lod = Some(Arc::new(JointPlan {
-            joints: joints.into(),
-            channels: channels.into(),
-            inherited: inherited.into(),
-            rig: None,
-        }));
+        self.distant_lod = Some(Arc::new(build_joint_plan(
+            &keep,
+            &skeleton.parents,
+            &self.joint_to_bank_bone,
+            None,
+        )));
     }
 
     pub fn use_full_skeleton(&mut self) {
@@ -206,5 +170,38 @@ impl SkeletonBankBinding {
     /// Distal-pruned core silhouette joint indices solved for distant reduced-rate actors.
     pub fn distant_lod_joints(&self) -> Option<&[usize]> {
         self.distant_lod.as_ref().map(|plan| plan.joints.as_ref())
+    }
+}
+
+fn build_joint_plan(
+    keep: &[bool],
+    parents: &[Option<u16>],
+    joint_to_bank_bone: &[Option<u16>],
+    rig: Option<FullBodyRig>,
+) -> JointPlan {
+    let mut joints = Vec::new();
+    let mut inherited = Vec::new();
+    let mut channels = Vec::new();
+    let mut source = vec![0usize; keep.len()];
+    for (j, &needed) in keep.iter().enumerate() {
+        if needed {
+            joints.push(j);
+            source[j] = j;
+            if let Some(channel) = joint_to_bank_bone[j] {
+                channels.push(usize::from(channel));
+            }
+        } else {
+            let p = usize::from(parents[j].expect("all roots retained"));
+            source[j] = source[p];
+            inherited.push((j, source[j]));
+        }
+    }
+    channels.sort_unstable();
+    channels.dedup();
+    JointPlan {
+        joints: joints.into(),
+        channels: channels.into(),
+        inherited: inherited.into(),
+        rig,
     }
 }

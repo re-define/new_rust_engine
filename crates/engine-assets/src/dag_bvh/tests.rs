@@ -2,6 +2,7 @@ use super::qem::simplify_group_qem;
 use super::*;
 use crate::foliage::FOLIAGE_BONE_COUNT;
 use crate::primitives;
+use std::collections::HashSet;
 
 #[test]
 fn rounding_a_center_does_not_cut_off_a_child_at_large_coordinates() {

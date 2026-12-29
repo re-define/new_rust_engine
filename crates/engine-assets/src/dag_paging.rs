@@ -6,7 +6,7 @@
 //! 1. **Self-Contained Physical Pages (`GpuGeomPageHeader`, 64 B)**:
 //!    Every 64 KiB Root Page and 128 KiB Streaming Page packs page-local `GpuMeshlet[]`,
 //!    deduplicated 24 B `GpuVertex[]`, optional 8 B `GpuSkinVertex[]`, packed local triangles,
-//!    48 B `GpuVoxelBrick[]`, 24 B `GpuVoxelCell[]`, and `bone_influences[]` at 16 B alignment.
+//!    32 B `GpuVoxelBrick[]`, 24 B `GpuVoxelCell[]`, and `bone_influences[]` at 16 B alignment.
 //!    DAG meshes require ZERO per-mesh `vertex_buf`/`skin_buf`/`index_buf` full-asset VRAM!
 //! 2. **Acyclic Coarse-to-Fine Page Assignment**:
 //!    Root cut groups (`parent_error == INF`) pack into pinned 64 KiB Root Pages; finer non-root

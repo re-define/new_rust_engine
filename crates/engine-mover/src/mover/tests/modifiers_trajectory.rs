@@ -3,27 +3,13 @@ use crate::{MoveContext, TransitionEvalResult};
 
 #[test]
 fn pluggable_transition_and_remaining_ms_refund_advance_new_mode_same_tick() {
-    use engine_physics::{
-        BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsShape, QueryWorld,
-    };
-
     // 1. Mid-tick landing refund: airborne falling character touches floor at ~40% of FIXED_DT
     //    and spends the remaining ~60% of the same fixed tick advancing in WALKING mode.
-    let mut world = QueryWorld::default();
-    let mut phys_in = PhysicsInputBuffer::default();
-    phys_in.spawn_bodies.push(PhysicsBodySpawn {
-        entity: EntityId::new(300, 1),
-        position: DVec3::new(0.0, -0.25, 0.0),
-        rotation: Quat::IDENTITY,
-        kind: BodyKind::Static,
-        shape: PhysicsShape::cuboid([20.0, 0.25, 20.0]),
-        mass: 0.0,
-        friction: 0.8,
-        restitution: 0.0,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::ZERO,
-    });
-    world.sync_inputs(&phys_in, 1);
+    let world = world_with_bodies([static_cuboid(
+        300,
+        DVec3::new(0.0, -0.25, 0.0),
+        [20.0, 0.25, 20.0],
+    )]);
     let view = world.view();
 
     let mut mover = MoverComponent::new(
@@ -245,10 +231,6 @@ fn stance_modifier_converges_to_exact_scaled_speed_at_default_accel() {
 
 #[test]
 fn trajectory_history_mode_prediction_wall_deflection_and_stop_pivot_analysis() {
-    use engine_physics::{
-        BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsShape, QueryWorld,
-    };
-
     let mut mover = MoverComponent::new(EntityId::new(5, 1), DVec3::ZERO, Quat::IDENTITY);
     mover.set_speeds(4.0, 6.0);
     mover.walking.accel = 12.0;
@@ -311,21 +293,11 @@ fn trajectory_history_mode_prediction_wall_deflection_and_stop_pivot_analysis() 
     assert!(pivot_pred.analysis.pivot_angle_rad.abs() > 110.0f32.to_radians());
 
     // 4. Optional wall-deflection look-ahead against an angled wall ahead.
-    let mut world = QueryWorld::default();
-    let mut phys_in = PhysicsInputBuffer::default();
-    phys_in.spawn_bodies.push(PhysicsBodySpawn {
-        entity: EntityId::new(600, 1),
-        position: mover.state.position + DVec3::new(0.0, 1.0, 0.9),
-        rotation: Quat::IDENTITY,
-        kind: BodyKind::Static,
-        shape: PhysicsShape::cuboid([4.0, 2.0, 0.1]),
-        mass: 0.0,
-        friction: 0.8,
-        restitution: 0.0,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::ZERO,
-    });
-    world.sync_inputs(&phys_in, 1);
+    let world = world_with_bodies([static_cuboid(
+        600,
+        mover.state.position + DVec3::new(0.0, 1.0, 0.9),
+        [4.0, 2.0, 0.1],
+    )]);
     let view = world.view();
     mover.predict_wall_deflection = true;
     let wall_pred = mover.predict_with_query(

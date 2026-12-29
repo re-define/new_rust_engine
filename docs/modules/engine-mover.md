@@ -49,7 +49,7 @@ crates/engine-mover/src/
   - `MovementFrame` 维护跨 0 步高刷渲染帧的 3 位按键上升沿锁存器 `pending_buttons`（`jump | vault | slide`，确保高帧率下按键边沿绝不漏触发或重触发）、未消费外部根位移 `pending_root`、稳态 `>= 60 FPS` 零堆内联存储 + 溢出复用的 `ReportStorage`、动作游标 `Player` 以及供渲染插值 `display_pose(alpha)` 使用的上一子步姿态 `previous`。
 - **`SimBlackboard`、`GroundReactionConfig` 与 `MoverCheckpoint`**：
   - `SimBlackboard` 集中存储移动平台锚点 `RelativeBaseAnchor`、聚合标签 `active_tags: GameplayTagContainer`、`speed_scale`、`capsule_half_height_override` 与确定性哈希标量表；
-  - `GroundReactionConfig`（默认关闭，`character_mass_kg = 80.0`、`fractional_ground_reaction = 0.5`、`radial_force_limit = 1200.0 N`）控制向 `BodyKind::Dynamic` 支撑面与顶推刚体发射受限幅的反作用冲量。Mover 按实体合并冲量，`engine-sim` 通过 `drain_reactions()` 收集并写入 `PhysicsInputBuffer::impulses`。
+  - `GroundReactionConfig`（默认关闭，`character_mass_kg = 75.0`、`fractional_ground_reaction = 0.85`、`radial_force_limit = 400.0 N`）控制向 `BodyKind::Dynamic` 支撑面与顶推刚体发射受限幅的反作用冲量。Mover 按实体合并冲量，`engine-sim` 通过 `drain_reactions()` 收集并写入 `PhysicsInputBuffer::impulses`。
   - `MoverCheckpoint` 深拷贝 `MoverSyncState`、`SimBlackboard`、2.0 s `TrajectoryHistory`、活跃 `LayeredMove`、队列中的 `InstantMovementEffect`、全部 `MovementModifier` 与 `Player` 动画游标（零物理句柄持有），支持本地预测回滚完全重演。
 
 ---

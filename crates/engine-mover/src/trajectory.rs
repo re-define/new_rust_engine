@@ -112,8 +112,7 @@ impl TrajectoryHistory {
     /// Sample `[-0.6 s, -0.4 s, -0.2 s]` past points expressed in current character-local space.
     pub fn past_local_points(&self, cur_pos: DVec3, cur_rot: Quat) -> [TrajectoryPoint; 3] {
         let inv_rot = cur_rot.inverse();
-        let mut out = [TrajectoryPoint::default(); 3];
-        for (i, &t_neg) in PAST_SAMPLE_OFFSETS_S.iter().enumerate() {
+        PAST_SAMPLE_OFFSETS_S.map(|t_neg| {
             let (local_offset, facing_dir) = if let Some(s) = self.sample_ago(-t_neg) {
                 let off = (s.position - cur_pos).as_vec3();
                 let facing_w = s.orientation * Vec3::Z;
@@ -121,17 +120,83 @@ impl TrajectoryHistory {
             } else {
                 (Vec3::ZERO, Vec3::Z)
             };
-            out[i] = TrajectoryPoint {
+            TrajectoryPoint {
                 time_offset_s: t_neg,
                 local_offset,
                 facing_dir,
-            };
-        }
-        out
+            }
+        })
+    }
+}
+
+fn classify_trajectory_analysis(
+    cur_h: Vec3,
+    desired_vel: Vec3,
+    stop_hit: Option<(f32, Vec3)>,
+    end_offset: Vec3,
+    wall_deflected: bool,
+) -> TrajectoryAnalysis {
+    let cur_speed = cur_h.length();
+    let desired_speed = desired_vel.length();
+    let is_stopping = cur_speed > 0.5 && desired_speed < 0.15;
+    let (time_to_stop_s, projected_stop_offset) = if is_stopping {
+        stop_hit.unwrap_or((0.6, end_offset))
+    } else {
+        (0.0, Vec3::ZERO)
+    };
+    let (is_pivoting, pivot_angle_rad) = if cur_speed > 0.5 && desired_speed > 0.5 {
+        let v0 = cur_h / cur_speed;
+        let v1 = desired_vel / desired_speed;
+        let dot = v0.dot(v1).clamp(-1.0, 1.0);
+        let cross_y = v0.z * v1.x - v0.x * v1.z;
+        let angle = cross_y.atan2(dot);
+        // UE6 Motion Matching pivot threshold: > 110 deg turn while moving.
+        (angle.abs() > 110.0_f32.to_radians(), angle)
+    } else {
+        (false, 0.0)
+    };
+
+    TrajectoryAnalysis {
+        is_stopping,
+        is_pivoting,
+        pivot_angle_rad,
+        time_to_stop_s,
+        projected_stop_offset,
+        wall_deflected,
     }
 }
 
 impl MoverComponent {
+    /// Coarse horizontal wall-deflection look-ahead (UE6 `MoverTrajectoryPredictor`).
+    fn deflect_predicted_velocity(
+        &self,
+        q: &dyn PhysicsSceneQuery,
+        sim_pos: DVec3,
+        probe_y: f64,
+        velocity: &mut Vec3,
+    ) -> bool {
+        let horiz_delta = velocity.with_y(0.) * FIXED_DT;
+        if horiz_delta.length_squared() <= 1e-6 {
+            return false;
+        }
+        let probe_origin = sim_pos + DVec3::Y * probe_y;
+        if let Some(hit) = q.sweep_sphere(
+            probe_origin,
+            self.capsule_radius * 0.85,
+            horiz_delta * 4.0,
+            Some(self.entity),
+        ) && hit.normal.y < crate::mover::WALKABLE_FLOOR_NORMAL_Y
+        {
+            let wn = hit.normal.with_y(0.).normalize_or_zero();
+            let inward = velocity.dot(wn);
+            if inward < 0.0 {
+                *velocity -= wn * inward;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Mode-simulated future trajectory rollout (`36 × FIXED_DT = 0.6 s`) using the active
     /// `MovementMode::generate_move`, optional wall-deflection look-ahead, past `TrajectoryHistory`
     /// points, and `TrajectoryAnalysis` (`is_stopping`, `is_pivoting`, `projected_stop_offset`).
@@ -150,6 +215,7 @@ impl MoverComponent {
         } * speed_scale;
         let desired_vel = input.move_intent.with_y(0.).clamp_length_max(1.0) * base_target_speed;
         let desired_speed = desired_vel.length();
+        let desired_facing = (desired_vel.length_squared() > 0.01).then(|| desired_vel.normalize());
 
         let mut sim_state = self.state;
         let mut sim_pos = self.state.position;
@@ -159,54 +225,41 @@ impl MoverComponent {
             gravity: self.falling.gravity,
             speed_scale,
         };
+        let probe_y = f64::from(self.current_half_height() + self.capsule_radius + 0.05);
+        let look_h = input.look_dir.with_y(0.);
+        let has_look = look_h.length_squared() > 0.01;
+        let cur_h = self.state.velocity.with_y(0.);
+        let cur_speed = cur_h.length();
+        let is_stopping = cur_speed > 0.5 && desired_speed < 0.15;
 
         let mut pts = [TrajectoryPoint::default(); 3];
         let mut wall_deflected = false;
-        let mut time_to_stop_s = 0.0f32;
-        let mut projected_stop_offset = Vec3::ZERO;
-        let mut stopped = false;
-
-        let cur_h = self.state.velocity.with_y(0.);
-        let cur_speed = cur_h.length();
+        let mut stop_hit: Option<(f32, Vec3)> = None;
         let mut next_sample_slot = 0usize;
 
         for step in 1..=36usize {
             let mut proposed = mode.generate_move(input, &sim_state, move_ctx);
-            let mut delta = proposed.linear_velocity * FIXED_DT;
 
-            // Optional coarse horizontal wall-deflection look-ahead (UE6 `MoverTrajectoryPredictor`).
             if self.predict_wall_deflection
                 && let Some(q) = query
-                && step % 4 == 0
-                && delta.with_y(0.).length_squared() > 1e-6
+                && step.is_multiple_of(4)
+                && self.deflect_predicted_velocity(
+                    q,
+                    sim_pos,
+                    probe_y,
+                    &mut proposed.linear_velocity,
+                )
             {
-                let look_delta = delta.with_y(0.) * 4.0;
-                let probe_origin = sim_pos
-                    + DVec3::Y * f64::from(self.current_half_height() + self.capsule_radius + 0.05);
-                if let Some(hit) = q.sweep_sphere(
-                    probe_origin,
-                    self.capsule_radius * 0.85,
-                    look_delta,
-                    Some(self.entity),
-                ) && hit.normal.y < 0.65
-                {
-                    let wn = hit.normal.with_y(0.).normalize_or_zero();
-                    let inward = proposed.linear_velocity.dot(wn);
-                    if inward < 0.0 {
-                        proposed.linear_velocity -= wn * inward;
-                        delta = proposed.linear_velocity * FIXED_DT;
-                        wall_deflected = true;
-                    }
-                }
+                wall_deflected = true;
             }
 
-            sim_pos += delta.as_dvec3();
+            sim_pos += (proposed.linear_velocity * FIXED_DT).as_dvec3();
             sim_state.position = sim_pos;
             sim_state.velocity = proposed.linear_velocity;
             sim_state.mode_time += FIXED_DT;
 
-            let dir = if input.look_dir.with_y(0.).length_squared() > 0.01 {
-                input.look_dir.with_y(0.)
+            let dir = if has_look {
+                look_h
             } else if sim_state.velocity.with_y(0.).length_squared() > 0.04 {
                 sim_state.velocity.with_y(0.)
             } else {
@@ -218,24 +271,18 @@ impl MoverComponent {
                 sim_state.orientation = sim_rot;
             }
 
-            if !stopped && cur_speed > 0.5 && desired_speed < 0.15 {
-                let spd = sim_state.velocity.with_y(0.).length();
-                if spd <= 0.15 {
-                    stopped = true;
-                    time_to_stop_s = step as f32 * FIXED_DT;
-                    projected_stop_offset = inv_rot * (sim_pos - self.state.position).as_vec3();
-                }
+            if is_stopping && stop_hit.is_none() && sim_state.velocity.with_y(0.).length() <= 0.15 {
+                stop_hit = Some((
+                    step as f32 * FIXED_DT,
+                    inv_rot * (sim_pos - self.state.position).as_vec3(),
+                ));
             }
 
             if next_sample_slot < FUTURE_SAMPLE_STEPS.len()
                 && step == FUTURE_SAMPLE_STEPS[next_sample_slot]
             {
                 let world_off = (sim_pos - self.state.position).as_vec3();
-                let facing_w = if desired_vel.length_squared() > 0.01 {
-                    desired_vel.normalize()
-                } else {
-                    sim_rot * Vec3::Z
-                };
+                let facing_w = desired_facing.unwrap_or_else(|| sim_rot * Vec3::Z);
                 pts[next_sample_slot] = TrajectoryPoint {
                     time_offset_s: step as f32 * FIXED_DT,
                     local_offset: inv_rot * world_off,
@@ -245,23 +292,13 @@ impl MoverComponent {
             }
         }
 
-        // Stop & pivot classification.
-        let is_stopping = cur_speed > 0.5 && desired_speed < 0.15;
-        if is_stopping && !stopped {
-            time_to_stop_s = 0.6;
-            projected_stop_offset = pts[2].local_offset;
-        }
-        let (is_pivoting, pivot_angle_rad) = if cur_speed > 0.5 && desired_speed > 0.5 {
-            let v0 = cur_h / cur_speed;
-            let v1 = desired_vel / desired_speed;
-            let dot = v0.dot(v1).clamp(-1.0, 1.0);
-            let cross_y = v0.z * v1.x - v0.x * v1.z;
-            let angle = cross_y.atan2(dot);
-            // UE6 Motion Matching pivot threshold: > 110 deg turn while moving.
-            (angle.abs() > 110.0_f32.to_radians(), angle)
-        } else {
-            (false, 0.0)
-        };
+        let analysis = classify_trajectory_analysis(
+            cur_h,
+            desired_vel,
+            stop_hit,
+            pts[2].local_offset,
+            wall_deflected,
+        );
 
         TrajectoryPrediction {
             points: pts,
@@ -269,14 +306,7 @@ impl MoverComponent {
                 .trajectory_history
                 .past_local_points(self.state.position, self.state.orientation),
             desired_speed,
-            analysis: TrajectoryAnalysis {
-                is_stopping,
-                is_pivoting,
-                pivot_angle_rad,
-                time_to_stop_s,
-                projected_stop_offset,
-                wall_deflected,
-            },
+            analysis,
         }
     }
 }

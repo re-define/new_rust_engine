@@ -1,9 +1,18 @@
 //! Traversal probes see the current fixed step. Animation supplies a sampled, warped
 //! root, while only the Mover can accept a path and move the collision capsule.
-use crate::{ModeId, MoverComponent, MoverInputCmd, RootMotionDelta};
-use crate::{TraversalKind, TraversalMotion, TraversalPath, TraversalProbe};
+use crate::{
+    ModeId, MoverComponent, MoverInputCmd, RootMotionDelta, TraversalKind, TraversalMotion,
+    TraversalPath, TraversalProbe,
+};
 use engine_physics::{BodyKind, PhysicsSceneQuery, SweepHit};
 use glam::{DVec3, Vec3};
+
+const TOP_LIP_INSET_M: f32 = 0.08;
+
+#[inline]
+fn top_at_depth(top_point: DVec3, fwd: Vec3, depth: f32) -> DVec3 {
+    top_point + (fwd * (depth - TOP_LIP_INSET_M)).as_dvec3()
+}
 
 struct ObstacleTop {
     face: f32,
@@ -51,6 +60,7 @@ impl MoverComponent {
         motion: &dyn TraversalMotion,
     ) -> bool {
         let mut last = path.probe.start;
+        let offset = self.body_offset() + DVec3::Y * 0.01;
         let steps = (path.duration_s / engine_core::time::FIXED_DT).ceil() as u32;
         if !(1..=240).contains(&steps) {
             return false;
@@ -64,7 +74,7 @@ impl MoverComponent {
             if !p.is_finite()
                 || !sample.yaw_delta.is_finite()
                 || q.sweep_capsule(
-                    last + self.body_offset() + DVec3::Y * 0.01,
+                    last + offset,
                     self.capsule_half_height,
                     self.capsule_radius,
                     (p - last).as_vec3(),
@@ -264,7 +274,7 @@ impl MoverComponent {
             fwd * (face + 0.05),
             Some(self.entity),
         )?;
-        let lip = start + (fwd * (face + 0.08)).as_dvec3();
+        let lip = start + (fwd * (face + TOP_LIP_INSET_M)).as_dvec3();
         let top = q.support(lip, 1.85, 0., self.entity)?;
         let height = (top.point.y - start.y) as f32;
         if !(0.25..=1.60).contains(&height)
@@ -284,17 +294,22 @@ impl MoverComponent {
     /// Bracket the back edge of the first continuous walkable surface. A
     /// height test also works for compound shapes and adjacent streamed tiles.
     fn measure_top_thickness(&self, top_point: DVec3, fwd: Vec3, q: &dyn PhysicsSceneQuery) -> f32 {
-        let at_depth = |depth: f32| top_point + (fwd * (depth - 0.08)).as_dvec3();
-        let mut thickness = 0.08_f32;
+        let mut thickness = TOP_LIP_INSET_M;
         while thickness < 4.8 {
             let mut next = (thickness + if thickness < 1. { 0.10 } else { 0.24 }).min(4.8_f32);
-            if self.supported_non_dynamic(q, at_depth(next)).is_some() {
+            if self
+                .supported_non_dynamic(q, top_at_depth(top_point, fwd, next))
+                .is_some()
+            {
                 thickness = next;
                 continue;
             }
             for _ in 0..6 {
                 let mid = (thickness + next) * 0.5;
-                if self.supported_non_dynamic(q, at_depth(mid)).is_some() {
+                if self
+                    .supported_non_dynamic(q, top_at_depth(top_point, fwd, mid))
+                    .is_some()
+                {
                     thickness = mid;
                 } else {
                     next = mid;
@@ -312,7 +327,6 @@ impl MoverComponent {
         q: &dyn PhysicsSceneQuery,
     ) -> Option<(SweepHit, TraversalKind)> {
         let radius = self.capsule_radius;
-        let at_depth = |depth: f32| obstacle.top.point + (fwd * (depth - 0.08)).as_dvec3();
         let probe_vault_floor = || -> Option<SweepHit> {
             if obstacle.height > 1.25 {
                 return None;
@@ -322,13 +336,14 @@ impl MoverComponent {
             let floor = q.support(exit, 0.35, 0.45, self.entity)?;
             (obstacle.top.point.y - floor.point.y >= 0.2).then_some(floor)
         };
-        let (floor, kind) = if obstacle.thickness >= 2. * radius + 0.08 {
+        let min_mantle_depth = 2. * radius + TOP_LIP_INSET_M;
+        let (floor, kind) = if obstacle.thickness >= min_mantle_depth {
             // Cover both wide ledges (>= 3r + 0.08) and intermediate walls (2r + 0.08 .. 3r + 0.08)
             // so obstacles in that band no longer fall into a vault/mantle dead zone.
-            let land_depth = (2. * radius + 0.08)
-                .min((obstacle.thickness - radius).max(radius))
-                .max(radius);
-            if let Some(ledge) = self.supported_non_dynamic(q, at_depth(land_depth)) {
+            let land_depth = (obstacle.thickness - radius).clamp(radius, min_mantle_depth);
+            if let Some(ledge) =
+                self.supported_non_dynamic(q, top_at_depth(obstacle.top.point, fwd, land_depth))
+            {
                 (ledge, TraversalKind::Mantle)
             } else {
                 (probe_vault_floor()?, TraversalKind::Vault)
@@ -359,14 +374,17 @@ impl MoverComponent {
     ) -> Option<[Vec3; 4]> {
         let start = self.state.position;
         let side = fwd.cross(Vec3::Y);
-        let at_depth = |depth: f32| obstacle.top.point + (fwd * (depth - 0.08)).as_dvec3();
         let contact = |p| {
             self.supported_non_dynamic(q, p)
                 .map(|h| (h.point - start).as_vec3())
         };
-        let palm = at_depth((obstacle.thickness * 0.5).min(0.115));
+        let palm = top_at_depth(
+            obstacle.top.point,
+            fwd,
+            (obstacle.thickness * 0.5).min(0.115),
+        );
         let lead = match kind {
-            TraversalKind::Mantle => at_depth(self.capsule_radius),
+            TraversalKind::Mantle => top_at_depth(obstacle.top.point, fwd, self.capsule_radius),
             TraversalKind::Vault => floor_point + (fwd * 0.10).as_dvec3(),
         };
         Some([

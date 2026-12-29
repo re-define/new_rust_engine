@@ -172,3 +172,119 @@ fn rejects_tier_aliasing_before_mounting_any_pages() {
         ..HiGenConfig::default()
     });
 }
+
+#[test]
+fn reused_scratch_matches_fresh_chunk_evaluation_across_heterogeneous_tiers() {
+    let base_rule = BiomeLayerRule {
+        layer_id: 1,
+        min_altitude: 0.0,
+        max_altitude: 100.0,
+        min_normal_y: 0.5,
+        max_normal_y: 1.0,
+        min_shore_dist: 0.0,
+        competition_radius: 6.0,
+        scale_range: [0.8, 1.3],
+        candidates_per_chunk: 32,
+    };
+    let config = HiGenConfig {
+        world_seed: 0xBEEF_CAFE,
+        tiers: vec![
+            HiGenTier {
+                grid_size_m: 64.0,
+                generation_radius_m: 64.0,
+                cleanup_radius_m: 96.0,
+                max_cells_per_frame: 4,
+                rules: vec![
+                    base_rule.clone(),
+                    BiomeLayerRule {
+                        layer_id: 2,
+                        competition_radius: 2.0,
+                        candidates_per_chunk: 48,
+                        ..base_rule.clone()
+                    },
+                ],
+                options: BiomeEvaluationOptions {
+                    cross_layer_exclusion: true,
+                    steepness_falloff: 0.2,
+                },
+            },
+            HiGenTier {
+                grid_size_m: 32.0,
+                generation_radius_m: 32.0,
+                cleanup_radius_m: 64.0,
+                max_cells_per_frame: 4,
+                rules: vec![
+                    BiomeLayerRule {
+                        layer_id: 3,
+                        competition_radius: 0.0,
+                        candidates_per_chunk: 16,
+                        ..base_rule.clone()
+                    },
+                    BiomeLayerRule {
+                        layer_id: 4,
+                        competition_radius: 3.0,
+                        candidates_per_chunk: 36,
+                        ..base_rule
+                    },
+                ],
+                options: BiomeEvaluationOptions {
+                    cross_layer_exclusion: false,
+                    steepness_falloff: 0.0,
+                },
+            },
+        ],
+        direction_weight: 0.5,
+        max_budget_ms: f32::MAX,
+    };
+    let height = |x: f32, z: f32| 10.0 + (x * 0.05).sin() + (z * 0.05).cos();
+    let normal = |_: f32, _: f32| Vec3::new(0.2, 0.9, 0.3).normalize();
+    let shore = |_: f32, _: f32| 25.0;
+    let exclude = |_: f32, _: f32| false;
+
+    let mut sched = HiGenScheduler::new(config.clone());
+    let deltas = sched.tick(
+        DVec3::new(16.0, 0.0, 16.0),
+        Vec3::X,
+        height,
+        normal,
+        shore,
+        exclude,
+    );
+    let mut seen_tiers = [false; 2];
+    let mut total_placements = 0usize;
+    for delta in deltas {
+        let HiGenDelta::Generated(batch) = delta else {
+            continue;
+        };
+        let tier_idx = batch.key.tier as usize;
+        seen_tiers[tier_idx] = true;
+        let tier = &config.tiers[tier_idx];
+        let expected = crate::biome::evaluate_pcg_chunk_ex(
+            &Scatter,
+            PcgChunk {
+                origin: batch.world_origin_xz,
+                size: batch.grid_size_m,
+                seed: tier_seed(config.world_seed, tier_idx),
+            },
+            &tier.rules,
+            tier.options,
+            height,
+            normal,
+            shore,
+            exclude,
+        );
+        assert_eq!(batch.placements.len(), expected.len());
+        total_placements += expected.len();
+        for (actual, expected) in batch.placements.iter().zip(&expected) {
+            assert_eq!(actual.layer_id, expected.layer_id);
+            assert_eq!(actual.variant, expected.variant);
+            assert_eq!(actual.position.x.to_bits(), expected.position.x.to_bits());
+            assert_eq!(actual.position.y.to_bits(), expected.position.y.to_bits());
+            assert_eq!(actual.position.z.to_bits(), expected.position.z.to_bits());
+            assert_eq!(actual.yaw.to_bits(), expected.yaw.to_bits());
+            assert_eq!(actual.scale.to_bits(), expected.scale.to_bits());
+        }
+    }
+    assert_eq!(seen_tiers, [true, true]);
+    assert!(total_placements > 0);
+}

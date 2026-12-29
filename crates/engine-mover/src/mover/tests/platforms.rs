@@ -2,26 +2,12 @@ use super::*;
 
 #[test]
 fn grounded_character_rides_moving_and_rotating_kinematic_platform() {
-    use engine_physics::{
-        BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsShape, QueryWorld,
-    };
-
-    let mut world = QueryWorld::default();
     let plat = EntityId::new(90, 1);
-    let mut input = PhysicsInputBuffer::default();
-    input.spawn_bodies.push(PhysicsBodySpawn {
-        entity: plat,
-        position: DVec3::new(0.0, -0.25, 0.0),
-        rotation: Quat::IDENTITY,
-        kind: BodyKind::Kinematic,
-        shape: PhysicsShape::cuboid([3.0, 0.25, 3.0]),
-        mass: 0.0,
-        friction: 0.8,
-        restitution: 0.0,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::ZERO,
-    });
-    world.sync_inputs(&input, 1);
+    let mut world = world_with_bodies([kinematic_cuboid(
+        90,
+        DVec3::new(0.0, -0.25, 0.0),
+        [3.0, 0.25, 3.0],
+    )]);
 
     // Stand off-center at (1.5, 0.0, 0.0) so platform rotation exercises orbital carry + yaw.
     let mut mover = MoverComponent::new(
@@ -83,30 +69,16 @@ fn grounded_character_rides_moving_and_rotating_kinematic_platform() {
 
 #[test]
 fn departing_moving_platform_inherits_tangential_velocity_on_jump_and_walkoff() {
-    use engine_physics::{
-        BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsShape, QueryWorld,
-    };
-
     let platform_id = EntityId::new(400, 1);
     let speed_x = 6.0f32;
     let dt = engine_core::time::FIXED_DT;
 
     let setup_mover_on_platform = || {
-        let mut world = QueryWorld::default();
-        let mut phys_in = PhysicsInputBuffer::default();
-        phys_in.spawn_bodies.push(PhysicsBodySpawn {
-            entity: platform_id,
-            position: DVec3::new(0.0, -0.25, 0.0),
-            rotation: Quat::IDENTITY,
-            kind: BodyKind::Kinematic,
-            shape: PhysicsShape::cuboid([1.5, 0.25, 2.0]),
-            mass: 0.0,
-            friction: 0.8,
-            restitution: 0.0,
-            linear_velocity: Vec3::ZERO,
-            angular_velocity: Vec3::ZERO,
-        });
-        world.sync_inputs(&phys_in, 1);
+        let mut world = world_with_bodies([kinematic_cuboid(
+            400,
+            DVec3::new(0.0, -0.25, 0.0),
+            [1.5, 0.25, 2.0],
+        )]);
         let mut mover = MoverComponent::new(
             EntityId::new(3, 1),
             DVec3::new(0.0, 0.0, 0.0),
@@ -196,39 +168,18 @@ fn departing_moving_platform_inherits_tangential_velocity_on_jump_and_walkoff() 
 
 #[test]
 fn ground_reaction_emits_clamped_impulses_on_dynamic_support_and_push() {
-    use engine_physics::{
-        BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsShape, QueryWorld,
-    };
-
     let floor_id = EntityId::new(500, 1);
     let crate_id = EntityId::new(501, 1);
-    let mut world = QueryWorld::default();
-    let mut phys_in = PhysicsInputBuffer::default();
-    phys_in.spawn_bodies.push(PhysicsBodySpawn {
-        entity: floor_id,
-        position: DVec3::new(0.0, -0.25, 0.0),
-        rotation: Quat::IDENTITY,
-        kind: BodyKind::Dynamic,
-        shape: PhysicsShape::cuboid([8.0, 0.25, 8.0]),
-        mass: 500.0,
-        friction: 0.8,
-        restitution: 0.0,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::ZERO,
-    });
-    phys_in.spawn_bodies.push(PhysicsBodySpawn {
-        entity: crate_id,
-        position: DVec3::new(0.85, 0.6, 0.0),
-        rotation: Quat::IDENTITY,
-        kind: BodyKind::Dynamic,
-        shape: PhysicsShape::cuboid([0.45, 0.6, 0.8]),
-        mass: 40.0,
-        friction: 0.5,
-        restitution: 0.0,
-        linear_velocity: Vec3::ZERO,
-        angular_velocity: Vec3::ZERO,
-    });
-    world.sync_inputs(&phys_in, 1);
+    let world = world_with_bodies([
+        dynamic_cuboid(
+            500,
+            DVec3::new(0.0, -0.25, 0.0),
+            [8.0, 0.25, 8.0],
+            500.0,
+            0.8,
+        ),
+        dynamic_cuboid(501, DVec3::new(0.85, 0.6, 0.0), [0.45, 0.6, 0.8], 40.0, 0.5),
+    ]);
     let view = world.view();
 
     let mut mover = MoverComponent::new(EntityId::new(4, 1), DVec3::ZERO, Quat::IDENTITY);

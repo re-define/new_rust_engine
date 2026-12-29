@@ -7,8 +7,35 @@ use super::{
     FixupChunk, GpuPagedClusterGroup, PHYS_PAGE_INVALID, PageStreamingState, PagedClusterDag,
     pack_group_count_and_page,
 };
-use crate::dag_bvh::{BakedClusterDag, MESHLET_FLAG_VOXEL_BRICKS};
+use crate::dag_bvh::{BakedClusterDag, BakedMeshlet, MESHLET_FLAG_VOXEL_BRICKS};
 use crate::types::{GpuSkinVertex, GpuVertex, MeshAsset, pack_skin_vertex};
+
+#[inline]
+fn meshlet_gvis(dag: &BakedClusterDag, src: BakedMeshlet) -> &[u32] {
+    let vs = src.vertex_offset as usize;
+    let ve = (vs + src.vertex_count as usize).min(dag.meshlet_vertices.len());
+    &dag.meshlet_vertices[vs..ve]
+}
+
+/// Find the longest suffix of `page_gvis` whose vertices all appear uniquely in `gvis`.
+/// Shared 1:1 between page capacity estimation (`layout.rs`) and emission (`emit.rs`).
+fn trailing_vertex_overlap(page_gvis: &[u32], gvis: &[u32]) -> (usize, [bool; 256]) {
+    let max_back = page_gvis.len().min(gvis.len());
+    let mut overlap = 0usize;
+    let mut matched = [false; 256];
+    for back in 1..=max_back {
+        let g = page_gvis[page_gvis.len() - back];
+        let Some(local) = gvis.iter().position(|&x| x == g) else {
+            break;
+        };
+        if local >= matched.len() || matched[local] {
+            break;
+        }
+        matched[local] = true;
+        overlap = back;
+    }
+    (overlap, matched)
+}
 
 // Page sizing and emission must look ahead to the same next triangle meshlet,
 // including when a group of voxel clusters sits between two triangle groups.

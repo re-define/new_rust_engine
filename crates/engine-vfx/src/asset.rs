@@ -1,7 +1,7 @@
 //! UE6 Niagara-modeled VFX Asset descriptors (`VfxSystemAsset`, `VfxEmitterAsset`,
 //! modular Spawn / ShapeLocation / Velocity / Forces / Curves / Renderers).
 
-use glam::Vec3;
+use glam::{Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
 /// Stable handle identifying a registered `VfxSystemAsset` in `VfxWorld`.
@@ -54,19 +54,19 @@ impl Default for ColorCurve4 {
     }
 }
 
+#[inline]
+fn curve4_segment(u: f32) -> (usize, f32) {
+    let t = u.clamp(0.0, 1.0) * 3.0;
+    let i = (t.floor() as usize).min(2);
+    (i, t - i as f32)
+}
+
 impl ColorCurve4 {
     pub fn sample(&self, u: f32) -> [f32; 4] {
-        let t = u.clamp(0.0, 1.0) * 3.0;
-        let i = (t.floor() as usize).min(2);
-        let f = t - i as f32;
-        let a = self.stops[i];
-        let b = self.stops[i + 1];
-        [
-            a[0] + (b[0] - a[0]) * f,
-            a[1] + (b[1] - a[1]) * f,
-            a[2] + (b[2] - a[2]) * f,
-            a[3] + (b[3] - a[3]) * f,
-        ]
+        let (i, f) = curve4_segment(u);
+        Vec4::from_array(self.stops[i])
+            .lerp(Vec4::from_array(self.stops[i + 1]), f)
+            .to_array()
     }
 }
 
@@ -86,9 +86,7 @@ impl Default for SizeCurve4 {
 
 impl SizeCurve4 {
     pub fn sample(&self, u: f32) -> f32 {
-        let t = u.clamp(0.0, 1.0) * 3.0;
-        let i = (t.floor() as usize).min(2);
-        let f = t - i as f32;
+        let (i, f) = curve4_segment(u);
         self.stops[i] + (self.stops[i + 1] - self.stops[i]) * f
     }
 }

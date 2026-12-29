@@ -81,15 +81,10 @@ impl Linked {
                     allow_retarget,
                     "incompatible skeleton in library '{ns}' (enable retarget or provide abstract-skeleton.json)"
                 );
-                let load_cfg = |p: &Path| -> Result<Option<crate::AbstractSkeletonConfig>> {
-                    match fs::read(p) {
-                        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                        Err(e) => Err(e.into()),
-                    }
-                };
-                let p_cfg = load_cfg(&primary_abs_path)?;
-                let i_cfg = load_cfg(&import_abs_path)?;
+                let p_cfg: Option<crate::AbstractSkeletonConfig> =
+                    load_optional_json(&primary_abs_path)?;
+                let i_cfg: Option<crate::AbstractSkeletonConfig> =
+                    load_optional_json(&import_abs_path)?;
                 let primary_abs =
                     crate::create_default_bindings(&data.manifest.bones, p_cfg.as_ref())?;
                 let import_abs = crate::create_default_bindings(&other.bones, i_cfg.as_ref())?;

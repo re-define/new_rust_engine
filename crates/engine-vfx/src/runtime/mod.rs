@@ -7,14 +7,24 @@ mod ribbons;
 mod tests;
 mod types;
 
-use crate::asset::*;
-use crate::gpu_types::*;
-use compile::{encode_emitter, encode_spawn_batch};
+use crate::asset::{
+    LightRendererSpec, LoopBehavior, RibbonBlend, RibbonRendererSpec, ShapeLocation,
+    SpriteRendererSpec, VfxEmitterAsset, VfxRenderer, VfxSystemAsset, VfxSystemId,
+};
+use crate::gpu_types::{
+    GPU_VFX_MAX_EMITTERS, GPU_VFX_MAX_SPAWN_BATCHES, GPU_VFX_PERSISTENT_EMITTERS, VfxDynamicLight,
+    VfxFramePacket,
+};
+use compile::{encode_emitter, encode_spawn_batch, world_offset};
 use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec3};
+use ribbons::push_ribbon_sample_into;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use types::{InstanceSlot, LiveLightningArc, RibbonTrail, VfxEmitterState, VfxSystemInstance};
+use types::{
+    InstanceSlot, LiveLightningArc, RibbonTrail, RibbonTrailParams, SpriteEmitterState,
+    VfxEmitterState, VfxSystemInstance,
+};
 
 pub use types::{
     VfxAttachedRibbon, VfxBurstEvent, VfxDataChannel, VfxInstanceHandle, VfxLightningEvent,
@@ -38,7 +48,6 @@ pub struct VfxWorld {
     max_particle_life_remaining_s: f32,
     ribbons: HashMap<u64, RibbonTrail>,
     attached_ribbons: HashMap<u64, VfxAttachedRibbon>,
-    attached_ribbon_scratch: Vec<VfxAttachedRibbon>,
     lightning_arcs: Vec<LiveLightningArc>,
     pub channel: VfxDataChannel,
     next_ribbon_trail_id: u64,
@@ -66,7 +75,6 @@ impl VfxWorld {
             max_particle_life_remaining_s: 0.0,
             ribbons: HashMap::new(),
             attached_ribbons: HashMap::new(),
-            attached_ribbon_scratch: Vec::new(),
             lightning_arcs: Vec::new(),
             channel: VfxDataChannel::default(),
             next_ribbon_trail_id: 1u64 << 60,
@@ -159,24 +167,24 @@ impl VfxWorld {
         let emitter_states = asset
             .emitters
             .iter()
-            .map(|em| VfxEmitterState {
-                spawn_accumulator: 0.0,
-                particles_until_s: 0.0,
-                fired_bursts: vec![false; em.spawn.bursts.len()],
-                prev_origin: position + (rotation * (em.local_offset * scale)).as_dvec3(),
-                distance_accum: 0.0,
-                emitter_slot: matches!(em.renderer, VfxRenderer::Sprite(_)).then(|| {
-                    self.free_emitter_slots
+            .map(|em| match em.renderer {
+                VfxRenderer::Sprite(_) => VfxEmitterState::Sprite(SpriteEmitterState {
+                    spawn_accumulator: 0.0,
+                    particles_until_s: 0.0,
+                    fired_bursts: vec![false; em.spawn.bursts.len()],
+                    prev_origin: world_offset(position, rotation, em.local_offset, scale),
+                    distance_accum: 0.0,
+                    emitter_slot: self
+                        .free_emitter_slots
                         .pop_front()
-                        .expect("sprite budget reserved")
+                        .expect("sprite budget reserved"),
                 }),
-                ribbon_trail_id: if matches!(em.renderer, VfxRenderer::Ribbon(_)) {
-                    let id = self.next_ribbon_trail_id;
-                    self.next_ribbon_trail_id = id.wrapping_add(1);
-                    id
-                } else {
-                    0
-                },
+                VfxRenderer::Ribbon(_) => {
+                    let trail_id = self.next_ribbon_trail_id;
+                    self.next_ribbon_trail_id = trail_id.wrapping_add(1);
+                    VfxEmitterState::Ribbon { trail_id }
+                }
+                VfxRenderer::Light(_) => VfxEmitterState::Light,
             })
             .collect();
         self.slots[slot_idx as usize].instance = Some(VfxSystemInstance {
@@ -304,15 +312,26 @@ impl VfxWorld {
                     if inst.alive {
                         inst.age_s %= duration;
                         for es in &mut inst.emitter_states {
-                            es.fired_bursts.fill(false);
+                            if let VfxEmitterState::Sprite(s) = es {
+                                s.fired_bursts.fill(false);
+                            }
                         }
                     }
                 }
-                let norm_age = (inst.age_s / duration).min(1.0);
-                let in_range = inst.position.distance_squared(camera_world_pos)
-                    <= (inst.asset.max_distance_m as f64).powi(2);
-                for i in 0..inst.emitter_states.len() {
-                    self.tick_emitter(&mut inst, i, camera_world_pos, norm_age, in_range, packet);
+                let ctx = EmitterTickContext {
+                    position: inst.position,
+                    rotation: inst.rotation,
+                    scale: inst.scale,
+                    color_tint: inst.color_tint,
+                    age_s: inst.age_s,
+                    norm_age: (inst.age_s / duration).min(1.0),
+                    alive: inst.alive,
+                    in_range: inst.position.distance_squared(camera_world_pos)
+                        <= f64::from(inst.asset.max_distance_m).powi(2),
+                    camera_world_pos,
+                };
+                for (em, es) in inst.asset.emitters.iter().zip(&mut inst.emitter_states) {
+                    self.tick_emitter(em, es, &ctx, packet);
                 }
             }
 
@@ -323,12 +342,14 @@ impl VfxWorld {
             } else {
                 self.active_slots.swap_remove(active_i);
                 for es in inst.emitter_states {
-                    if let Some(id) = es.emitter_slot {
-                        if es.particles_until_s > self.clock_s {
-                            self.retiring_emitter_slots.push((id, es.particles_until_s));
-                        } else {
-                            self.free_emitter_slots.push_back(id);
-                        }
+                    let VfxEmitterState::Sprite(s) = es else {
+                        continue;
+                    };
+                    if s.particles_until_s > self.clock_s {
+                        self.retiring_emitter_slots
+                            .push((s.emitter_slot, s.particles_until_s));
+                    } else {
+                        self.free_emitter_slots.push_back(s.emitter_slot);
                     }
                 }
                 slot.generation = slot.generation.wrapping_add(1).max(1);
@@ -339,122 +360,121 @@ impl VfxWorld {
 
     fn tick_emitter(
         &mut self,
-        inst: &mut VfxSystemInstance,
-        i: usize,
-        camera_world_pos: DVec3,
-        norm_age: f32,
-        in_range: bool,
+        em: &VfxEmitterAsset,
+        es: &mut VfxEmitterState,
+        ctx: &EmitterTickContext,
         packet: &mut VfxFramePacket,
     ) {
-        let em = &inst.asset.emitters[i];
-        let es = &mut inst.emitter_states[i];
-        let inst_rot = inst.rotation;
-        let inst_scale = inst.scale;
-        let inst_tint = inst.color_tint;
-        let world_origin = inst.position + (inst_rot * (em.local_offset * inst_scale)).as_dvec3();
-        // Both types of culling must consume expired bursts and motion history.
-        if !in_range
-            || (es.emitter_slot.is_some() && packet.emitters.len() >= GPU_VFX_MAX_EMITTERS as usize)
-        {
-            es.consume_bursts(&em.spawn, inst.age_s);
-            es.prev_origin = world_origin;
+        let world_origin = world_offset(ctx.position, ctx.rotation, em.local_offset, ctx.scale);
+        // Out-of-range culling must consume expired bursts and motion history.
+        if !ctx.in_range {
+            if let VfxEmitterState::Sprite(s) = es {
+                s.advance_culled(&em.spawn, ctx.age_s, world_origin);
+            }
             return;
         }
 
-        match em.renderer {
-            VfxRenderer::Light(light_spec) => {
-                let mult = light_spec.intensity_curve.sample(norm_age);
-                let intensity = light_spec.peak_intensity * mult * inst_scale;
-                if intensity > 0.25 {
-                    let lpos = world_origin
-                        + (inst_rot * (light_spec.local_offset * inst_scale)).as_dvec3();
-                    packet.dynamic_lights.push(VfxDynamicLight {
-                        position: lpos.to_array(),
-                        color: [
-                            light_spec.color[0] * inst_tint[0],
-                            light_spec.color[1] * inst_tint[1],
-                            light_spec.color[2] * inst_tint[2],
-                        ],
-                        intensity,
-                        range: light_spec.range * inst_scale,
-                        radius: light_spec.radius * inst_scale,
-                    });
-                }
+        match (em.renderer, es) {
+            (VfxRenderer::Light(light_spec), VfxEmitterState::Light) => {
+                emit_light_emitter(light_spec, world_origin, ctx, packet);
             }
-            VfxRenderer::Sprite(sprite_spec) => {
-                let emitter_slot = es.emitter_slot.expect("sprite emitter owns a GPU slot");
-                packet.emitters.push(encode_emitter(
-                    em,
-                    sprite_spec,
-                    emitter_slot,
-                    inst_rot,
-                    inst_scale,
-                    world_origin,
-                    camera_world_pos,
-                ));
-                let spawn_count =
-                    es.spawn_count(&em.spawn, inst.age_s, inst.alive, world_origin, packet.dt);
-                if spawn_count > 0 && packet.spawns.len() < GPU_VFX_MAX_SPAWN_BATCHES as usize {
-                    let seed = self.next_seed();
-                    let max_life = em.lifetime_range[0].max(em.lifetime_range[1]).max(0.05);
-                    es.particles_until_s =
-                        es.particles_until_s.max(self.clock_s + f64::from(max_life));
-                    self.max_particle_life_remaining_s =
-                        self.max_particle_life_remaining_s.max(max_life);
-                    packet.spawns.push(encode_spawn_batch(
-                        u32::from(emitter_slot),
-                        spawn_count,
-                        em,
-                        inst_rot,
-                        inst_scale,
-                        inst_tint,
-                        seed,
-                    ));
-                }
+            (VfxRenderer::Sprite(sprite_spec), VfxEmitterState::Sprite(s)) => {
+                self.emit_sprite_emitter(em, sprite_spec, s, world_origin, ctx, packet);
             }
-            VfxRenderer::Ribbon(ribbon_spec) => {
-                let shape = em.shape;
-                let size_mult = em.size_over_life.sample(norm_age).max(0.01);
-                let c = em.color_over_life.sample(norm_age);
-                let color_hdr = [
-                    c[0] * inst_tint[0],
-                    c[1] * inst_tint[1],
-                    c[2] * inst_tint[2],
-                    c[3],
-                ];
-                let max_age_s = em.lifetime_range[1].max(em.lifetime_range[0]).max(0.05);
-                let (base, tip) = match shape {
-                    ShapeLocation::LineSegment { start, end } => (
-                        world_origin + (inst_rot * (start * inst_scale)).as_dvec3(),
-                        world_origin + (inst_rot * (end * inst_scale)).as_dvec3(),
-                    ),
-                    _ => {
-                        let half_w = 0.5 * ribbon_spec.width * size_mult * inst_scale;
-                        let axis = (inst_rot * Vec3::Y).normalize_or(Vec3::Y) * half_w;
-                        (
-                            world_origin - axis.as_dvec3(),
-                            world_origin + axis.as_dvec3(),
-                        )
-                    }
-                };
-                let style = match ribbon_spec.blend {
-                    RibbonBlend::Additive => VfxRibbonStyle::BladeSlash,
-                    RibbonBlend::AlphaBlend => VfxRibbonStyle::SmokeTrail,
-                };
-                self.push_ribbon_sample_full(
-                    es.ribbon_trail_id,
-                    base,
-                    tip,
-                    color_hdr,
-                    max_age_s,
-                    style,
-                    ribbon_spec.noise_erosion,
-                    ribbon_spec.uv_scroll_speed,
-                    ribbon_spec.soft_fade_m,
-                    ribbon_spec.core_boost,
-                );
+            (VfxRenderer::Ribbon(ribbon_spec), VfxEmitterState::Ribbon { trail_id }) => {
+                self.emit_ribbon_emitter(em, ribbon_spec, *trail_id, world_origin, ctx);
             }
+            _ => unreachable!("emitter state variant always matches immutable asset renderer"),
         }
+    }
+
+    fn emit_sprite_emitter(
+        &mut self,
+        em: &VfxEmitterAsset,
+        sprite_spec: SpriteRendererSpec,
+        es: &mut SpriteEmitterState,
+        world_origin: DVec3,
+        ctx: &EmitterTickContext,
+        packet: &mut VfxFramePacket,
+    ) {
+        if packet.emitters.len() >= GPU_VFX_MAX_EMITTERS as usize {
+            es.advance_culled(&em.spawn, ctx.age_s, world_origin);
+            return;
+        }
+        packet.emitters.push(encode_emitter(
+            em,
+            sprite_spec,
+            es.emitter_slot,
+            ctx.rotation,
+            ctx.scale,
+            world_origin,
+            ctx.camera_world_pos,
+        ));
+        let spawn_count = es.spawn_count(&em.spawn, ctx.age_s, ctx.alive, world_origin, packet.dt);
+        if spawn_count > 0 && packet.spawns.len() < GPU_VFX_MAX_SPAWN_BATCHES as usize {
+            let seed = self.next_seed();
+            let max_life = em.lifetime_range[0].max(em.lifetime_range[1]).max(0.05);
+            es.particles_until_s = es.particles_until_s.max(self.clock_s + f64::from(max_life));
+            self.max_particle_life_remaining_s = self.max_particle_life_remaining_s.max(max_life);
+            packet.spawns.push(encode_spawn_batch(
+                u32::from(es.emitter_slot),
+                spawn_count,
+                em,
+                ctx.rotation,
+                ctx.scale,
+                ctx.color_tint,
+                seed,
+            ));
+        }
+    }
+
+    fn emit_ribbon_emitter(
+        &mut self,
+        em: &VfxEmitterAsset,
+        ribbon_spec: RibbonRendererSpec,
+        trail_id: u64,
+        world_origin: DVec3,
+        ctx: &EmitterTickContext,
+    ) {
+        let size_mult = em.size_over_life.sample(ctx.norm_age).max(0.01);
+        let c = em.color_over_life.sample(ctx.norm_age);
+        let color_hdr = [
+            c[0] * ctx.color_tint[0],
+            c[1] * ctx.color_tint[1],
+            c[2] * ctx.color_tint[2],
+            c[3],
+        ];
+        let max_age_s = em.lifetime_range[1].max(em.lifetime_range[0]).max(0.05);
+        let (base, tip) = match em.shape {
+            ShapeLocation::LineSegment { start, end } => (
+                world_offset(world_origin, ctx.rotation, start, ctx.scale),
+                world_offset(world_origin, ctx.rotation, end, ctx.scale),
+            ),
+            _ => {
+                let half_w = 0.5 * ribbon_spec.width * size_mult * ctx.scale;
+                let axis = ((ctx.rotation * Vec3::Y).normalize_or(Vec3::Y) * half_w).as_dvec3();
+                (world_origin - axis, world_origin + axis)
+            }
+        };
+        let style = match ribbon_spec.blend {
+            RibbonBlend::Additive => VfxRibbonStyle::BladeSlash,
+            RibbonBlend::AlphaBlend => VfxRibbonStyle::SmokeTrail,
+        };
+        push_ribbon_sample_into(
+            &mut self.ribbons,
+            trail_id,
+            base,
+            tip,
+            color_hdr,
+            max_age_s,
+            RibbonTrailParams {
+                style,
+                noise_erosion: ribbon_spec.noise_erosion,
+                uv_scroll: ribbon_spec.uv_scroll_speed,
+                soft_fade_m: ribbon_spec.soft_fade_m,
+                core_boost: ribbon_spec.core_boost,
+            },
+        );
     }
 
     pub fn active_instance_count(&self) -> usize {
@@ -467,5 +487,47 @@ impl VfxWorld {
             .wrapping_mul(1_664_525)
             .wrapping_add(1_013_904_223);
         self.rng_counter
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EmitterTickContext {
+    position: DVec3,
+    rotation: Quat,
+    scale: f32,
+    color_tint: [f32; 3],
+    age_s: f32,
+    norm_age: f32,
+    alive: bool,
+    in_range: bool,
+    camera_world_pos: DVec3,
+}
+
+fn emit_light_emitter(
+    light_spec: LightRendererSpec,
+    world_origin: DVec3,
+    ctx: &EmitterTickContext,
+    packet: &mut VfxFramePacket,
+) {
+    let mult = light_spec.intensity_curve.sample(ctx.norm_age);
+    let intensity = light_spec.peak_intensity * mult * ctx.scale;
+    if intensity > 0.25 {
+        let lpos = world_offset(
+            world_origin,
+            ctx.rotation,
+            light_spec.local_offset,
+            ctx.scale,
+        );
+        packet.dynamic_lights.push(VfxDynamicLight {
+            position: lpos.to_array(),
+            color: [
+                light_spec.color[0] * ctx.color_tint[0],
+                light_spec.color[1] * ctx.color_tint[1],
+                light_spec.color[2] * ctx.color_tint[2],
+            ],
+            intensity,
+            range: light_spec.range * ctx.scale,
+            radius: light_spec.radius * ctx.scale,
+        });
     }
 }

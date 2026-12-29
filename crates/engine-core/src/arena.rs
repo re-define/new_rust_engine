@@ -110,15 +110,21 @@ impl WorldMemoryArena {
     }
 
     #[inline]
+    const fn bitmap_slot(id: BlockId) -> (usize, u64) {
+        let idx = id.0 as usize;
+        (idx / 64, 1u64 << (idx % 64))
+    }
+
+    #[inline]
     pub fn is_allocated(&self, id: BlockId) -> bool {
         if id.0 >= self.total_blocks {
             return false;
         }
-        let idx = id.0 as usize;
-        (self.allocated_bitmap[idx / 64] & (1u64 << (idx % 64))) != 0
+        let (word, bit) = Self::bitmap_slot(id);
+        (self.allocated_bitmap[word] & bit) != 0
     }
 
-    /// O(1) borrow a pre-allocated 64 KiB block with a zeroed header.
+    /// O(1) borrow a pre-allocated 64 KiB block with an initialized header and bumped `version`.
     pub fn alloc_block(
         &mut self,
         chunk_slot: u32,
@@ -126,14 +132,13 @@ impl WorldMemoryArena {
         capacity: u16,
     ) -> Option<BlockId> {
         let id = self.free_list.pop()?;
-        let idx = id.0 as usize;
-        let bit = 1u64 << (idx % 64);
+        let (word, bit) = Self::bitmap_slot(id);
         assert!(
-            (self.allocated_bitmap[idx / 64] & bit) == 0,
+            (self.allocated_bitmap[word] & bit) == 0,
             "WorldMemoryArena internal error: free_list contained already-allocated BlockId {}",
             id.0
         );
-        self.allocated_bitmap[idx / 64] |= bit;
+        self.allocated_bitmap[word] |= bit;
         let header = self.header_mut(id);
         *header = BlockHeader {
             block_id: id,
@@ -157,17 +162,16 @@ impl WorldMemoryArena {
             id.0,
             self.total_blocks
         );
-        let idx = id.0 as usize;
-        let bit = 1u64 << (idx % 64);
+        let (word, bit) = Self::bitmap_slot(id);
         assert!(
-            (self.allocated_bitmap[idx / 64] & bit) != 0,
+            (self.allocated_bitmap[word] & bit) != 0,
             "WorldMemoryArena double-free detected for BlockId {}",
             id.0
         );
         let header = self.header_mut(id);
         header.count = 0;
         header.version = header.version.wrapping_add(1);
-        self.allocated_bitmap[idx / 64] &= !bit;
+        self.allocated_bitmap[word] &= !bit;
         self.free_list.push(id);
     }
 

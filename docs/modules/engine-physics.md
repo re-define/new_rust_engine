@@ -28,8 +28,10 @@ crates/engine-physics/src/
 ├── query/                    # 同步双分区查询世界 (mod.rs Proxy/ProxyPartition, world.rs QueryWorld 同步与动态子步外推, view.rs QueryView/PhysicsSceneQuery/面法线还原, tests.rs)
 ├── rapier_backend.rs         # RapierBackend LWC 重定基, 按需 CCD, 多子步运动学推进与休眠边沿输出过滤
 │   ├── contacts.rs           # OwnerFilterHooks 同归属骨骼互斥、求解期冲量捕获 Contacts 与触发冲量区
-│   └── joints.rs             # SphericalJoint 对称三轴限位、2*asin(q.imag) 角电机与运动学父锚点硬投影
+│   ├── joints.rs             # SphericalJoint 对称三轴限位、2*asin(q.imag) 角电机与运动学父锚点硬投影
+│   └── tests.rs              # 关节锚点投影、反弹冲量、角电机与同归属骨骼互斥单元测试
 └── thread.rs                 # PhysicsThread bounded(1) 异步线程与输入/输出缓冲零分配回收环
+    └── tests.rs              # 异步步进插值、双缓冲触发反弹与 LWC 扩展形状集成测试
 ```
 
 ---

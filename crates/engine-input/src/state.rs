@@ -114,7 +114,7 @@ impl Mixer {
                     } else {
                         self.keyboard &= !mask;
                     }
-                    if (previous ^ self.keyboard) & mask != 0 && self.pad.keys & mask == 0 {
+                    if previous != self.keyboard && self.pad.keys & mask == 0 {
                         emit_key(code, pressed, &mut emit);
                     }
                 }

@@ -1,10 +1,10 @@
 //! Wave-free counter-driven DAG execution and per-page disjoint column borrowing for `Schedule`.
 
-use super::{Access, Callback, Kernel, Node, PageView, Phase, Region, Schedule, WaveCost};
+use super::{Access, Callback, Kernel, Node, PageView, Phase, Plan, Region, Schedule, WaveCost};
 use crate::{
     World,
     ecs::{
-        Commands, SystemContext,
+        Commands, ComponentRegistry, SystemContext,
         archetype::{Packed, PageContentionMask},
         pages::{ActivityMasks, RowMask},
         resources::ResourceSlot,
@@ -12,7 +12,6 @@ use crate::{
     },
 };
 use engine_core::EntityId;
-use engine_core::system_graph::Dependencies;
 use engine_jobs::{JobNodeId, JobPriority, WorkerPool};
 use std::{
     any::{Any, TypeId},
@@ -49,6 +48,38 @@ struct RegionStorage<'a> {
     sparse: HashMap<TypeId, &'a dyn TypeErasedSparse>,
 }
 
+struct SparseFilters {
+    with: Vec<TypeId>,
+    without: Vec<TypeId>,
+    changed: Vec<TypeId>,
+    added: Vec<TypeId>,
+}
+
+impl SparseFilters {
+    fn from_access(access: &Access, meta: &ComponentRegistry) -> Self {
+        let pick = |types: &[TypeId]| -> Vec<TypeId> {
+            types
+                .iter()
+                .copied()
+                .filter(|&ty| meta.is_sparse(ty))
+                .collect()
+        };
+        Self {
+            with: pick(&access.with),
+            without: pick(&access.without),
+            changed: pick(&access.changed),
+            added: pick(&access.added),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.with.is_empty()
+            && self.without.is_empty()
+            && self.changed.is_empty()
+            && self.added.is_empty()
+    }
+}
+
 struct NodeSlice<'a> {
     node_idx: usize,
     name: &'static str,
@@ -57,10 +88,7 @@ struct NodeSlice<'a> {
     access: &'a Access,
     kernel: &'a Kernel,
     tables: Arc<[usize]>,
-    sparse_with: Vec<TypeId>,
-    sparse_without: Vec<TypeId>,
-    sparse_changed: Vec<TypeId>,
-    sparse_added: Vec<TypeId>,
+    sparse: SparseFilters,
     domain: Option<crate::SimulationDomain>,
     last_run_tick: u64,
     commands: &'a mut Commands,
@@ -125,8 +153,7 @@ impl Schedule {
                 Region::TypedDag(dag_nodes) => {
                     if let Err(e) = run_typed_region(
                         dag_nodes,
-                        &plan.dependencies,
-                        &plan.levels,
+                        plan,
                         &mut self.nodes,
                         &mut costs[region_idx],
                         w,
@@ -149,52 +176,17 @@ impl Schedule {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_typed_region(
+fn prepare_node_slices<'a>(
     dag_nodes: &[usize],
-    dependencies: &Dependencies,
     levels: &[usize],
-    nodes: &mut [Node],
-    cost: &mut WaveCost,
+    nodes: &'a mut [Node],
     w: &mut World,
-    ctx: SystemContext,
-    pool: Option<&WorkerPool>,
-) -> anyhow::Result<()> {
-    if dag_nodes.is_empty() {
-        return Ok(());
-    }
-
-    // Validate resources and compute level-aligned change ticks before borrowing storage.
-    let min_level = dag_nodes.iter().map(|&idx| levels[idx]).min().unwrap_or(0);
-    let max_level = dag_nodes
-        .iter()
-        .map(|&idx| levels[idx])
-        .max()
-        .unwrap_or(min_level);
-
-    for &idx in dag_nodes {
-        let Callback::Typed(access, _) = &nodes[idx].callback else {
-            unreachable!()
-        };
-        for &key in access.res_reads.iter().chain(&access.res_writes) {
-            anyhow::ensure!(
-                w.resources.contains_key(&key),
-                "missing ECS resource for system {idx}"
-            );
-        }
-    }
-
-    let base_tick = w.components.changes.advance();
-    for _ in min_level..max_level {
-        w.components.changes.advance();
-    }
-
-    // Pre-split mutable borrows of the participating `Node`s in `dag_nodes` topological order.
+) -> (HashMap<usize, usize>, Vec<NodeSlice<'a>>, Vec<bool>) {
     let mut node_pos = HashMap::with_capacity(dag_nodes.len());
     for (pos, &idx) in dag_nodes.iter().enumerate() {
         node_pos.insert(idx, pos);
     }
-    let mut node_slots: Vec<Option<NodeSlice<'_>>> = (0..dag_nodes.len()).map(|_| None).collect();
+    let mut node_slots: Vec<Option<NodeSlice<'a>>> = (0..dag_nodes.len()).map(|_| None).collect();
     let mut touched_archs = vec![false; w.components.tables.len()];
 
     for (i, n) in nodes.iter_mut().enumerate() {
@@ -211,30 +203,7 @@ fn run_typed_region(
         for &arch_idx in tables.iter() {
             touched_archs[arch_idx] = true;
         }
-        let sparse_with: Vec<TypeId> = access
-            .with
-            .iter()
-            .copied()
-            .filter(|&ty| w.meta.is_sparse(ty))
-            .collect();
-        let sparse_without: Vec<TypeId> = access
-            .without
-            .iter()
-            .copied()
-            .filter(|&ty| w.meta.is_sparse(ty))
-            .collect();
-        let sparse_changed: Vec<TypeId> = access
-            .changed
-            .iter()
-            .copied()
-            .filter(|&ty| w.meta.is_sparse(ty))
-            .collect();
-        let sparse_added: Vec<TypeId> = access
-            .added
-            .iter()
-            .copied()
-            .filter(|&ty| w.meta.is_sparse(ty))
-            .collect();
+        let sparse = SparseFilters::from_access(access, &w.meta);
         let domain = n.domain();
         let last_run_tick = n.last_run_tick;
         let name = n.name.unwrap_or("ecs_system");
@@ -246,21 +215,21 @@ fn run_typed_region(
             access,
             kernel,
             tables,
-            sparse_with,
-            sparse_without,
-            sparse_changed,
-            sparse_added,
+            sparse,
             domain,
             last_run_tick,
             commands: &mut n.commands,
         });
     }
 
-    let slices: Vec<NodeSlice<'_>> = node_slots
+    let slices = node_slots
         .into_iter()
         .map(|s| s.expect("every dag node must be bound"))
         .collect();
+    (node_pos, slices, touched_archs)
+}
 
+fn snapshot_region_storage<'a>(w: &'a mut World, touched_archs: &[bool]) -> RegionStorage<'a> {
     // Snapshot raw disjoint pointers to component columns and resources BEFORE entering
     // concurrent execution so concurrent nodes never alias `&mut Vec` / `&mut HashMap` containers.
     let mut pages = Vec::new();
@@ -292,11 +261,57 @@ fn run_typed_region(
     let sparse: HashMap<TypeId, &dyn TypeErasedSparse> =
         w.sparse.sets.iter().map(|(&ty, s)| (ty, &**s)).collect();
 
-    let storage = RegionStorage {
+    RegionStorage {
         pages,
         resources,
         sparse,
-    };
+    }
+}
+
+fn run_typed_region(
+    dag_nodes: &[usize],
+    plan: &Plan,
+    nodes: &mut [Node],
+    cost: &mut WaveCost,
+    w: &mut World,
+    ctx: SystemContext,
+    pool: Option<&WorkerPool>,
+) -> anyhow::Result<()> {
+    if dag_nodes.is_empty() {
+        return Ok(());
+    }
+
+    // Validate resources and compute level-aligned change ticks before borrowing storage.
+    let min_level = dag_nodes
+        .iter()
+        .map(|&idx| plan.levels[idx])
+        .min()
+        .unwrap_or(0);
+    let max_level = dag_nodes
+        .iter()
+        .map(|&idx| plan.levels[idx])
+        .max()
+        .unwrap_or(min_level);
+
+    for &idx in dag_nodes {
+        let Callback::Typed(access, _) = &nodes[idx].callback else {
+            unreachable!()
+        };
+        for &key in access.res_reads.iter().chain(&access.res_writes) {
+            anyhow::ensure!(
+                w.resources.contains_key(&key),
+                "missing ECS resource for system {idx}"
+            );
+        }
+    }
+
+    let base_tick = w.components.changes.advance();
+    for _ in min_level..max_level {
+        w.components.changes.advance();
+    }
+
+    let (node_pos, slices, touched_archs) = prepare_node_slices(dag_nodes, &plan.levels, nodes, w);
+    let storage = snapshot_region_storage(w, &touched_archs);
     let executed_ticks: Vec<(usize, u64)> = slices
         .iter()
         .map(|s| (s.node_idx, base_tick + (s.level - min_level) as u64))
@@ -316,7 +331,8 @@ fn run_typed_region(
         let times_ref = &node_times;
         pool.scoped_dag(|dag| {
             for (pos, slice) in slices.into_iter().enumerate() {
-                let dep_ids: Vec<JobNodeId> = dependencies
+                let dep_ids: Vec<JobNodeId> = plan
+                    .dependencies
                     .predecessors(slice.node_idx)
                     .iter()
                     .filter_map(|pred| node_pos.get(pred).map(|&p| dag_ids[p]))
@@ -368,17 +384,107 @@ fn run_typed_region(
     Ok(())
 }
 
-/// # Safety
-/// Caller must ensure no concurrently running node reads or writes any `TypeId` written by
-/// `slice.access`, nor writes any `TypeId` read by `slice.access`.
-unsafe fn execute_node_disjoint(
+/// Narrow `mask` in place to rows `0..len` satisfying `pred`.
+fn retain_rows(mask: &mut RowMask, len: usize, mut pred: impl FnMut(usize) -> bool) {
+    for row in 0..len {
+        if mask.has(row) && !pred(row) {
+            mask.set(row, false);
+        }
+    }
+}
+
+unsafe fn collect_tick_columns(
+    page: &PageStorage<'_>,
+    types: &[TypeId],
+    since: u64,
+    added: bool,
+    out: &mut Vec<SyncPtr<Packed>>,
+) -> bool {
+    out.clear();
+    for &ty in types {
+        let Some(ptr) = page
+            .cols
+            .iter()
+            .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
+            .filter(|ptr| {
+                let col = unsafe { &*ptr.0 };
+                (if added { col.last_added } else { col.last }) > since
+            })
+        else {
+            return false;
+        };
+        out.push(ptr);
+    }
+    true
+}
+
+/// Evaluate table tick filters (`Changed`/`Added`) and sparse filters (`With`/`Without`/`Changed`/`Added`)
+/// for a single page. Returns `None` when the page can be skipped completely.
+unsafe fn build_page_filter_mask(
     storage: &RegionStorage<'_>,
-    slice: NodeSlice<'_>,
+    page: &PageStorage<'_>,
+    slice: &NodeSlice<'_>,
+    table_changed: &[TypeId],
+    table_added: &[TypeId],
+    changed_ptrs: &mut Vec<SyncPtr<Packed>>,
+    added_ptrs: &mut Vec<SyncPtr<Packed>>,
+) -> Option<RowMask> {
+    let since = slice.last_run_tick;
+    if !unsafe { collect_tick_columns(page, table_changed, since, false, changed_ptrs) }
+        || !unsafe { collect_tick_columns(page, table_added, since, true, added_ptrs) }
+    {
+        return None;
+    }
+
+    let len = page.ids.len();
+    let mut mask = if let Some(d) = slice.domain {
+        *page.active.get(d)
+    } else {
+        RowMask::all()
+    };
+    mask.truncate(len);
+
+    for &ptr in changed_ptrs.iter() {
+        let ticks = unsafe { &(*ptr.0).ticks };
+        retain_rows(&mut mask, len, |row| ticks[row].changed > since);
+    }
+    for &ptr in added_ptrs.iter() {
+        let ticks = unsafe { &(*ptr.0).ticks };
+        retain_rows(&mut mask, len, |row| ticks[row].added > since);
+    }
+    for &ty in &slice.sparse.with {
+        let &set = storage.sparse.get(&ty)?;
+        retain_rows(&mut mask, len, |row| set.contains_erased(page.ids[row]));
+    }
+    for &ty in &slice.sparse.without {
+        if let Some(&set) = storage.sparse.get(&ty) {
+            retain_rows(&mut mask, len, |row| !set.contains_erased(page.ids[row]));
+        }
+    }
+    for &ty in &slice.sparse.changed {
+        let &set = storage.sparse.get(&ty)?;
+        retain_rows(&mut mask, len, |row| {
+            set.ticks_of_erased(page.ids[row])
+                .is_some_and(|t| t.changed > since)
+        });
+    }
+    for &ty in &slice.sparse.added {
+        let &set = storage.sparse.get(&ty)?;
+        retain_rows(&mut mask, len, |row| {
+            set.ticks_of_erased(page.ids[row])
+                .is_some_and(|t| t.added > since)
+        });
+    }
+    mask.any().then_some(mask)
+}
+
+/// Collect matching `PageView`s and bind read-only resources/sparse sets for `slice`.
+unsafe fn build_page_views<'a>(
+    storage: &'a RegionStorage<'_>,
+    slice: &NodeSlice<'_>,
     tick: u64,
-    ctx: SystemContext,
-    pool: Option<&WorkerPool>,
-) {
-    let mut batches: Vec<PageView<'_>> = Vec::new();
+) -> Vec<PageView<'a>> {
+    let mut batches: Vec<PageView<'a>> = Vec::new();
     let access = slice.access;
 
     if access.is_singleton_only() {
@@ -390,39 +496,37 @@ unsafe fn execute_node_disjoint(
         let since = slice.last_run_tick;
         // O(1) whole-system early-out if any required sparse filter set is missing or untouched.
         let sparse_global_ok = slice
-            .sparse_with
+            .sparse
+            .with
             .iter()
             .all(|ty| storage.sparse.get(ty).is_some_and(|s| s.len_erased() > 0))
-            && slice.sparse_changed.iter().all(|ty| {
+            && slice.sparse.changed.iter().all(|ty| {
                 storage
                     .sparse
                     .get(ty)
                     .is_some_and(|s| s.last_tick_erased() > since)
             })
-            && slice.sparse_added.iter().all(|ty| {
+            && slice.sparse.added.iter().all(|ty| {
                 storage
                     .sparse
                     .get(ty)
                     .is_some_and(|s| s.last_added_tick_erased() > since)
             });
 
-        let has_sparse_filters = !slice.sparse_with.is_empty()
-            || !slice.sparse_without.is_empty()
-            || !slice.sparse_changed.is_empty()
-            || !slice.sparse_added.is_empty();
         let table_changed: Vec<TypeId> = access
             .changed
             .iter()
             .copied()
-            .filter(|ty| !slice.sparse_changed.contains(ty))
+            .filter(|ty| !slice.sparse.changed.contains(ty))
             .collect();
         let table_added: Vec<TypeId> = access
             .added
             .iter()
             .copied()
-            .filter(|ty| !slice.sparse_added.contains(ty))
+            .filter(|ty| !slice.sparse.added.contains(ty))
             .collect();
-        let has_table_tick_filters = !table_changed.is_empty() || !table_added.is_empty();
+        let needs_row_filter =
+            !table_changed.is_empty() || !table_added.is_empty() || !slice.sparse.is_empty();
 
         if sparse_global_ok {
             let mut changed_ptrs = Vec::with_capacity(table_changed.len());
@@ -436,126 +540,24 @@ unsafe fn execute_node_disjoint(
                 {
                     continue;
                 }
-                let mut filter_mask: Option<RowMask> = None;
-
-                if has_table_tick_filters || has_sparse_filters {
-                    // O(1) page-level coarse reject + single column lookup for table tick filters.
-                    changed_ptrs.clear();
-                    let mut page_ok = true;
-                    for &ty in &table_changed {
-                        let Some(ptr) = page
-                            .cols
-                            .iter()
-                            .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
-                            .filter(|ptr| unsafe { (*ptr.0).last > since })
-                        else {
-                            page_ok = false;
-                            break;
-                        };
-                        changed_ptrs.push(ptr);
-                    }
-                    if !page_ok {
+                let filter_mask = if needs_row_filter {
+                    let Some(mask) = (unsafe {
+                        build_page_filter_mask(
+                            storage,
+                            page,
+                            slice,
+                            &table_changed,
+                            &table_added,
+                            &mut changed_ptrs,
+                            &mut added_ptrs,
+                        )
+                    }) else {
                         continue;
-                    }
-                    added_ptrs.clear();
-                    for &ty in &table_added {
-                        let Some(ptr) = page
-                            .cols
-                            .iter()
-                            .find_map(|&(k, ptr)| (k == ty).then_some(ptr))
-                            .filter(|ptr| unsafe { (*ptr.0).last_added > since })
-                        else {
-                            page_ok = false;
-                            break;
-                        };
-                        added_ptrs.push(ptr);
-                    }
-                    if !page_ok {
-                        continue;
-                    }
-
-                    // Exact row-level bitmask intersecting domain activity + Table & Sparse filters.
-                    let mut mask = if let Some(d) = slice.domain {
-                        *page.active.get(d)
-                    } else {
-                        RowMask::all()
                     };
-                    mask.truncate(page.ids.len());
-                    for &ptr in &changed_ptrs {
-                        let ticks = unsafe { &(*ptr.0).ticks };
-                        let mut col_mask = RowMask::default();
-                        for (row, t) in ticks.iter().enumerate() {
-                            if t.changed > since {
-                                col_mask.set(row, true);
-                            }
-                        }
-                        mask.intersect_with(&col_mask);
-                    }
-                    for &ptr in &added_ptrs {
-                        let ticks = unsafe { &(*ptr.0).ticks };
-                        let mut col_mask = RowMask::default();
-                        for (row, t) in ticks.iter().enumerate() {
-                            if t.added > since {
-                                col_mask.set(row, true);
-                            }
-                        }
-                        mask.intersect_with(&col_mask);
-                    }
-                    for &ty in &slice.sparse_with {
-                        let Some(&set) = storage.sparse.get(&ty) else {
-                            mask = RowMask::default();
-                            break;
-                        };
-                        let mut s_mask = RowMask::default();
-                        for (row, &id) in page.ids.iter().enumerate() {
-                            if set.contains_erased(id) {
-                                s_mask.set(row, true);
-                            }
-                        }
-                        mask.intersect_with(&s_mask);
-                    }
-                    for &ty in &slice.sparse_without {
-                        if let Some(&set) = storage.sparse.get(&ty) {
-                            let mut s_mask = RowMask::default();
-                            for (row, &id) in page.ids.iter().enumerate() {
-                                if !set.contains_erased(id) {
-                                    s_mask.set(row, true);
-                                }
-                            }
-                            mask.intersect_with(&s_mask);
-                        }
-                    }
-                    for &ty in &slice.sparse_changed {
-                        let Some(&set) = storage.sparse.get(&ty) else {
-                            mask = RowMask::default();
-                            break;
-                        };
-                        let mut s_mask = RowMask::default();
-                        for (row, &id) in page.ids.iter().enumerate() {
-                            if set.ticks_of_erased(id).is_some_and(|t| t.changed > since) {
-                                s_mask.set(row, true);
-                            }
-                        }
-                        mask.intersect_with(&s_mask);
-                    }
-                    for &ty in &slice.sparse_added {
-                        let Some(&set) = storage.sparse.get(&ty) else {
-                            mask = RowMask::default();
-                            break;
-                        };
-                        let mut s_mask = RowMask::default();
-                        for (row, &id) in page.ids.iter().enumerate() {
-                            if set.ticks_of_erased(id).is_some_and(|t| t.added > since) {
-                                s_mask.set(row, true);
-                            }
-                        }
-                        mask.intersect_with(&s_mask);
-                    }
-                    if !mask.any() {
-                        continue;
-                    }
-                    filter_mask = Some(mask);
-                }
+                    Some(mask)
+                } else {
+                    None
+                };
 
                 let mut view = PageView {
                     ids: page.ids,
@@ -566,10 +568,9 @@ unsafe fn execute_node_disjoint(
                     last_run_tick: slice.last_run_tick,
                     ..Default::default()
                 };
-
                 for &(ty, ptr) in &page.cols {
                     if access.writes.contains(&ty) {
-                        let col: &mut Packed = unsafe { &mut *ptr.0 };
+                        let col: &'a mut Packed = unsafe { &mut *ptr.0 };
                         if let Some(ref fm) = filter_mask {
                             col.write_active(tick, fm);
                         } else if let Some(domain) = slice.domain {
@@ -580,7 +581,7 @@ unsafe fn execute_node_disjoint(
                         view.ticks.push((ty, col.ticks.as_slice()));
                         view.writes.push((ty, &mut *col.data));
                     } else if access.reads.contains(&ty) {
-                        let col: &Packed = unsafe { &*ptr.0 };
+                        let col: &'a Packed = unsafe { &*ptr.0 };
                         view.ticks.push((ty, col.ticks.as_slice()));
                         view.reads.push((ty, &*col.data));
                     }
@@ -592,7 +593,7 @@ unsafe fn execute_node_disjoint(
 
     // Bind read-only singleton resources and sparse storages across all matching batches.
     // Mutable singleton resources (`res_writes`) cannot be aliased across multiple batches
-    // simultaneously, so they are bound per batch in the serial execution path below.
+    // simultaneously, so they are bound per batch during serial execution.
     for &ty in &access.res_writes {
         if let Some(&ptr) = storage.resources.get(&ty) {
             let slot: &mut ResourceSlot = unsafe { &mut *ptr.0 };
@@ -601,7 +602,7 @@ unsafe fn execute_node_disjoint(
     }
     for &ty in &access.res_reads {
         if let Some(&ptr) = storage.resources.get(&ty) {
-            let slot: &ResourceSlot = unsafe { &*ptr.0 };
+            let slot: &'a ResourceSlot = unsafe { &*ptr.0 };
             for batch in &mut batches {
                 batch.res_reads.push((ty, &*slot.value));
             }
@@ -610,8 +611,8 @@ unsafe fn execute_node_disjoint(
     for &ty in access
         .sparse_reads
         .iter()
-        .chain(&slice.sparse_changed)
-        .chain(&slice.sparse_added)
+        .chain(&slice.sparse.changed)
+        .chain(&slice.sparse.added)
     {
         if let Some(&s) = storage.sparse.get(&ty) {
             for batch in &mut batches {
@@ -621,14 +622,45 @@ unsafe fn execute_node_disjoint(
             }
         }
     }
+    batches
+}
 
+#[inline]
+fn run_page(
+    page: PageView<'_>,
+    slot_index: usize,
+    kernel: &Kernel,
+    ctx: SystemContext,
+    commands: &mut Commands,
+) {
+    let mask = page.contention;
+    if let Some(m) = mask {
+        m.enter(slot_index);
+    }
+    kernel(page, ctx, commands);
+    if let Some(m) = mask {
+        m.leave(slot_index);
+    }
+}
+
+/// # Safety
+/// Caller must ensure no concurrently running node reads or writes any `TypeId` written by
+/// `slice.access`, nor writes any `TypeId` read by `slice.access`.
+unsafe fn execute_node_disjoint(
+    storage: &RegionStorage<'_>,
+    slice: NodeSlice<'_>,
+    tick: u64,
+    ctx: SystemContext,
+    pool: Option<&WorkerPool>,
+) {
+    let batches = unsafe { build_page_views(storage, &slice, tick) };
     let count = batches.len();
     let total_rows: usize = batches.iter().map(|b| b.ids.len()).sum();
     let kernel = slice.kernel;
     let slot_index = slice.slot_index;
 
     if let Some(pool) = pool
-        && access.res_writes.is_empty()
+        && slice.access.res_writes.is_empty()
         && count > 1
         && total_rows >= 256
     {
@@ -639,15 +671,7 @@ unsafe fn execute_node_disjoint(
         let grain = count.div_ceil(pool.total_slots() * 4).max(1);
         pool.count_chunks_mut_with_priority(JobPriority::Normal, &mut work, grain, |tasks| {
             for (batch, commands) in tasks {
-                let page = std::mem::take(batch);
-                let mask = page.contention;
-                if let Some(m) = mask {
-                    m.enter(slot_index);
-                }
-                kernel(page, ctx, commands);
-                if let Some(m) = mask {
-                    m.leave(slot_index);
-                }
+                run_page(std::mem::take(batch), slot_index, kernel, ctx, commands);
             }
             0
         });
@@ -656,20 +680,13 @@ unsafe fn execute_node_disjoint(
         }
     } else {
         for mut batch in batches {
-            for &ty in &access.res_writes {
+            for &ty in &slice.access.res_writes {
                 if let Some(&ptr) = storage.resources.get(&ty) {
                     let slot: &mut ResourceSlot = unsafe { &mut *ptr.0 };
                     batch.res_writes.push((ty, &mut *slot.value));
                 }
             }
-            let mask = batch.contention;
-            if let Some(m) = mask {
-                m.enter(slot_index);
-            }
-            kernel(batch, ctx, slice.commands);
-            if let Some(m) = mask {
-                m.leave(slot_index);
-            }
+            run_page(batch, slot_index, kernel, ctx, slice.commands);
         }
     }
 }

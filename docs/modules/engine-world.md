@@ -26,12 +26,12 @@
 crates/engine-world/src/
 ├── lib.rs                      # 顶层公共符号导出
 ├── block_soa.rs                # 64 KiB SpatialBlock 内 64B 对齐 SoA 列布局 (最多 816 实体/块)
-├── fast_geo.rs & fast_geo/     # FastGeoStaticCluster (Auto FP32/FP64 压缩), FastGeoCollider, registry.rs (FastGeoRegistry/Delta) 与 tests.rs
+├── fast_geo.rs & fast_geo/     # FastGeoStaticCluster (Auto FP32/FP64 压缩), FastGeoCollider, registry.rs (FastGeoRegistry/Delta), transform.rs (FastGeoCellTransformer) 与 tests.rs
 ├── representation.rs           # RepresentationIndex 后序 HLOD 树、像素误差裁剪与 5 帧双向 GPU 预热门控
 │   ├── roots.rs                # KD 分组 HLOD 根节点空间索引
 │   └── tests.rs                # 5 帧双向预热门控与 HLOD 切换单元测试
 ├── data_layers.rs              # DataLayerManager 3 态运行时动态内容叠加层 (page_tag 0x4000_0000+)
-├── persistence.rs              # WorldPersistenceStore 管理区块原始槽位的增量存档与运行时实体
+├── persistence.rs & persistence/ # WorldPersistenceStore 管理区块原始槽位的增量存档与运行时实体 (含 tests.rs)
 ├── lh_grid.rs                  # LooseHierarchicalGrid 0.25 悬挑容差多级松散层级网格
 ├── lod_buckets.rs & lod_buckets/ # LodBucketScheduler O(N) 250 桶硬数量封顶与 ±10% 错峰变步长仿真 LOD (含 tests.rs)
 ├── spatial_hash.rs             # SpatialHashGrid 2D XZ / 3D 均匀空间哈希与 SpatialIndexed 自动钩子
@@ -48,7 +48,7 @@ crates/engine-world/src/
 │   ├── spatial.rs              # SpatialStore 增量驻留计数、64 KiB 块分配、滞回迁移与 PromotedActor 晋升
 │   ├── hierarchy.rs            # ChildOf / BoneSocketAttachment 挂载与单趟拓扑深度变换传播
 │   ├── inspect.rs              # 块/实体零分配遍历器与 Studio UI 区块网格摘要
-│   └── partition.rs & partition/ # WorldPartition、SourceRows、build.rs 多帧暂存、stream.rs 驻留状态与 HLOD 交接
+│   └── partition.rs & partition/ # WorldPartition、SourceRows、build.rs (含 build/tests.rs) 多帧暂存、stream.rs 驻留状态与 HLOD 交接
 ├── streaming.rs & streaming/   # 流式配置与源定义 (含 tests.rs)
 │   ├── activation.rs           # SimulationDomain 与 SystemActivity 独立仿真域激活掩码
 │   ├── cell.rs                 # .wcell v1-v3 二进制分层编码、CRC32 校验与按需冷加载
@@ -58,7 +58,7 @@ crates/engine-world/src/
 │   └── view.rs & view/         # StreamView 俯仰极点平滑扇形增益、速度调制优先级与量化位姿哈希 (含 tests.rs)
 └── ecs.rs                      # ECS 核心容器与 16B 对齐线性字节带 Commands (零 Box 堆分配、跨帧容量复用、异常/Drop 零泄漏；测试见 ecs/tests.rs、ecs/tests_architecture.rs)
     ├── archetype.rs & archetype/ # Column, Packed(512位脏掩码+last_added+ComponentTicks), PageContentionMask, Table (world_ops.rs 承载 World 组件增删查改, tests.rs)
-    ├── pages.rs                # 32 KiB 分页 Archetype (流式 Cell 页与 Runtime 页物理隔离, ActivityMasks, RowMask 交集运算)
+    ├── pages.rs                # 32 KiB 分页 Archetype (流式 Cell 页与 Runtime 页物理隔离, ActivityMasks, RowMask 行级位掩码)
     ├── presentation.rs         # 内置组件与 7-bit 组合签名 O(1) 预建表缓存 (spawn_tables: [usize; 128])
     ├── bundle.rs               # 1..=6 元组 Bundle 单次迁移写入
     ├── changes.rs              # 全局单调 change_tick 与每组件 4,096 容量移除环形日志 Removed

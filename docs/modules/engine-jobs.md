@@ -24,8 +24,8 @@
 | :--- | :--- | :--- |
 | [`src/lib.rs`](../../crates/engine-jobs/src/lib.rs) | 顶层重导出 | 统一导出 `WorkerPool`、DAG、`IoPool`、`PageStreamer` 与 `TripleBuffer` |
 | [`src/pool/`](../../crates/engine-jobs/src/pool/) (`mod.rs` / `worker.rs` / `parallel.rs` / `tests.rs`) | `JobPriority`、`CoreAffinityPolicy`、`PoolConfig`、`TaskContext`、`PoolStats`、`WorkerPool`、`JobScope` | 工作线程池生命周期与物理核亲和绑定 (`mod.rs`)、Chase-Lev 窃取循环与自适应自旋休眠 (`worker.rs`)、`ScopeLatch` / `JobScope` 及 `parallel_for` / `count_chunks_mut` / `try_map_*` (`parallel.rs`) |
-| [`src/dag.rs`](../../crates/engine-jobs/src/dag.rs) | `JobDep`、`JobHandle<T>`、`JobNodeId`、`ScopedJobGraph` | 引用计数驱动的 `'static` 异步依赖句柄与 `'scope` 栈借用零屏障 DAG 执行器 |
-| [`src/io.rs`](../../crates/engine-jobs/src/io.rs) + [`src/io/worker.rs`](../../crates/engine-jobs/src/io/worker.rs) | `IoPool`、`IoLane`、`IoRequest`、`IoReceipt`、`IoTicket<T>`、`IoContext`、`IoStats` | 多车道预约配额、单次原子结算许可 `Permit`、线性老化优先队列与线程局部文件句柄缓存 |
+| [`src/dag.rs`](../../crates/engine-jobs/src/dag.rs) + [`src/dag/scoped.rs`](../../crates/engine-jobs/src/dag/scoped.rs) + [`src/dag/tests.rs`](../../crates/engine-jobs/src/dag/tests.rs) | `JobDep`、`JobHandle<T>`、`JobNodeId`、`ScopedJobGraph` | 引用计数驱动的 `'static` 异步依赖句柄 (`src/dag.rs`) 与 `'scope` 栈借用零屏障 DAG 执行器 (`src/dag/scoped.rs`) |
+| [`src/io.rs`](../../crates/engine-jobs/src/io.rs) + [`src/io/worker.rs`](../../crates/engine-jobs/src/io/worker.rs) + [`src/io/tests.rs`](../../crates/engine-jobs/src/io/tests.rs) | `IoPool`、`IoLane`、`IoRequest`、`IoReceipt`、`IoTicket<T>`、`IoContext`、`IoStats` | 多车道预约配额、单次原子结算许可 `Permit`、线性老化优先队列与线程局部文件句柄缓存 |
 | [`src/streamer.rs`](../../crates/engine-jobs/src/streamer.rs) + [`src/streamer/tests.rs`](../../crates/engine-jobs/src/streamer/tests.rs) | `PageStreamerConfig`、`PageStreamerStats`、`ReadyPage<K, P>`、`PageStreamer<K, P>` | 世代隔离异步流送队列、帧安装限流与页数/字节双上限 LRU 驱逐器 |
 | [`src/triple_buffer.rs`](../../crates/engine-jobs/src/triple_buffer.rs) | `TripleBuffer`、`TripleWriter<T>`、`TripleReader<T>` | 单字节原子交换无锁 SPSC 最新快照通道 |
 
@@ -36,7 +36,7 @@
 | 结构 | 内部状态与内存序不变量 |
 | :--- | :--- |
 | `CURRENT_WORKER` (`pool/worker.rs`) | `thread_local! { Cell<Option<ActiveWorker>> }` + RAII `WorkerThreadGuard`：存储 `(pool_id, index, local: *const Worker<JobBox>)`，精确识别当前线程是否隶属目标 `WorkerPool` 并直接向本线程 Chase-Lev LIFO 队列推入 `High`/`Normal` 子任务与 `ScopedJobGraph` 解锁后继（`enqueue_local_or_global` / `enqueue_batch_local_or_global`），嵌套 `pop_for_nested` 优先弹本地 LIFO，空闲 Worker 经 `Stealer` 窃取（实测 `stolen_jobs > 0`）。 |
-| `PendingJob` / `RuntimeNode` (`dag.rs`) | `pending_deps: AtomicU32` 初始化为 `1 + prerequisites.len()`（额外 `+1` 注册哨兵防止前置任务在依赖挂接循环尚未结束时提前减至 0 抢跑）；在 `ScopedJobGraph` 中每个节点持 `remaining_deps: AtomicU32` 与无锁 `UnsafeCell<Option<Task>>` 一次性取出槽（免除节点执行热路径 `Mutex` 开销），核心原子计数与槽位均以 64 B `CachePadded<T>` 隔离消除伪共享，最后完成的前驱 (`fetch_sub(1, AcqRel) == 1`) 直接批量投递解锁后继。 |
+| `PendingJob` (`src/dag.rs`) / `RuntimeNode` (`src/dag/scoped.rs`) | `pending_deps: AtomicU32` 初始化为 `1 + prerequisites.len()`（额外 `+1` 注册哨兵防止前置任务在依赖挂接循环尚未结束时提前减至 0 抢跑）；在 `ScopedJobGraph` 中每个节点持 `remaining_deps: AtomicU32` 与无锁 `UnsafeCell<Option<JobFn>>` 一次性取出槽（免除节点执行热路径 `Mutex` 开销），最后完成的前驱 (`fetch_sub(1, AcqRel) == 1`) 直接批量投递解锁后继（线程池热原子计数器以 64 B `CachePadded<T>` 隔离消除伪共享）。 |
 | `Permit` (`io.rs`) | 工作线程与票据各持一份 `Arc<Permit>`。`settle()` 通过 `!settled.swap(true, AcqRel)` 保证完成、消费端取消、池关闭仅一方结算。票据在收到结果、进入同步等待或被丢弃时释放其引用。最后一份引用释放后才退还 `outstanding` 和 `reserved_bytes`，运行中取消不会提前释放额度。 |
 | `TripleBuffer<T>` (`triple_buffer.rs`) | `slots: [UnsafeCell<T>; 3]` + `state: AtomicU8`（低 2 位 `0x03` 为居中交换槽索引 `0..=2`，最高位 `0x80` 为 `dirty` 标志）。Writer、Middle、Reader 恒为 `{0, 1, 2}` 的互不重叠全排列，无锁零阻塞。 |
 
@@ -48,7 +48,7 @@
    - 池内任何任务拿到的 `ctx.worker_index` 恒满足 $0 \le \text{idx} < W$，且任意时刻无两线程共享同一 `worker_index`。
    - **外部主调线程不窃取契约**：当 GT 或 RT 主线程调用 `pool.scope(...)` 或 `handle.wait()` 时，外部线程**仅自旋/条件变量等待，绝不进池偷跑任务**（从而保证 `engine-render-worker` 池内所有二级 `VkCommandBuffer` 录制只发生在拥有合法 `0..W` 独立 `VkCommandPool` 的渲染 Worker 上）；而池内 Worker 发生嵌套 `scope` 等待时调用 `pop_for_nested(worker_index)` 以自身槽位继续泵送任务，单线程池嵌套亦不死锁。
 2. **Panic 异常安全契约**：
-   - 所有任务闭包均包裹在 `std::panic::catch_unwind` 内。若某子任务 Panic，`ScopeBarrierGuard::drop` / `DagWaitGuard::drop` **必须先阻塞排空全部在途兄弟任务**（确保被 `'scope` 借用的栈内存不被提前悬垂释放），随后在主调线程通过 `resume_unwind` 重抛首个捕获的 Panic，且 Worker 线程本身不退出。
+   - 所有任务闭包均包裹在 `std::panic::catch_unwind` 内。若某子任务 Panic，`ScopeBarrierGuard::drop`（`scope` 与 `ScopedJobGraph` 共用）**必须先阻塞排空全部在途兄弟任务**（确保被 `'scope` 借用的栈内存不被提前悬垂释放），随后在主调线程通过 `resume_unwind` 重抛首个捕获的 Panic，且 Worker 线程本身不退出。
 3. **`IoLane::try_submit` 三态背压契约**：
    - `Err(_)`：单请求超出该车道永久配额上限（不可重试错误）；
    - `Ok(None)`：全局队列满（256）或当前车道 `outstanding` / `reserved_bytes` 触顶（临时背压，计入 `stats.rejected`，调用方留待下帧重试）；

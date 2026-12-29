@@ -60,7 +60,7 @@ impl SimBlackboard {
 
     /// Recompute aggregate modifier outputs (`active_tags`, `speed_scale`, `capsule_half_height_override`).
     pub(crate) fn reset_modifier_aggregates(&mut self) {
-        self.active_tags = GameplayTagContainer::new();
+        self.active_tags.clear();
         self.speed_scale = 1.0;
         self.capsule_half_height_override = None;
     }
@@ -188,11 +188,16 @@ pub struct StanceModifier {
 }
 
 impl StanceModifier {
-    pub fn crouch(capsule_half_height: f32, speed_scale: f32, tag: GameplayTag) -> Self {
+    fn new(
+        capsule_half_height: f32,
+        speed_scale: f32,
+        remaining_s: Option<f32>,
+        tag: GameplayTag,
+    ) -> Self {
         Self {
             capsule_half_height,
             speed_scale: speed_scale.clamp(0.05, 2.0),
-            remaining_s: None,
+            remaining_s,
             tags: if tag.is_valid() {
                 vec![tag]
             } else {
@@ -201,22 +206,22 @@ impl StanceModifier {
         }
     }
 
+    pub fn crouch(capsule_half_height: f32, speed_scale: f32, tag: GameplayTag) -> Self {
+        Self::new(capsule_half_height, speed_scale, None, tag)
+    }
+
     pub fn timed(
         capsule_half_height: f32,
         speed_scale: f32,
         duration_s: f32,
         tag: GameplayTag,
     ) -> Self {
-        Self {
+        Self::new(
             capsule_half_height,
-            speed_scale: speed_scale.clamp(0.05, 2.0),
-            remaining_s: Some(duration_s.max(0.0)),
-            tags: if tag.is_valid() {
-                vec![tag]
-            } else {
-                Vec::new()
-            },
-        }
+            speed_scale,
+            Some(duration_s.max(0.0)),
+            tag,
+        )
     }
 }
 

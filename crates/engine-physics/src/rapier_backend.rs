@@ -5,17 +5,17 @@ mod tests;
 
 use self::contacts::{Contacts, OwnerFilterHooks};
 use crate::backend::{
-    BodyKind, ContactEvent, PhysicsBackend, PhysicsBodySpawn, PhysicsInputBuffer,
-    PhysicsOutputBuffer, TriggerEvent,
+    BodyKind, ContactEvent, DynamicBodySample, PhysicsBackend, PhysicsBodySpawn,
+    PhysicsInputBuffer, PhysicsOutputBuffer, TriggerEvent,
 };
 use crate::geometry::{
-    local_pose, local_to_world, na_to_quat, next_origin, substep_pose, world_to_local,
+    local_pose, local_to_world, na_to_quat, na_to_vec3, next_origin, substep_pose, vec3_to_na,
+    world_to_local,
 };
 use engine_core::EntityId;
 use glam::{DVec3, Quat, Vec3};
 use rapier3d::prelude::*;
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 const CCD_ENABLE_SPEED_SQ: f32 = 64.0; // Enable CCD on dynamic bodies moving > 8 m/s
@@ -61,7 +61,8 @@ pub struct RapierBackend {
     narrow_phase: NarrowPhase,
     bodies: RigidBodySet,
     colliders: ColliderSet,
-    links: HashMap<EntityId, ImpulseJointHandle>,
+    /// Ordered by `EntityId::to_u64()` so kinematic anchor projection is deterministic without per-step sorting.
+    links: BTreeMap<u64, ImpulseJointHandle>,
     impulse_joints: ImpulseJointSet,
     multibody_joints: MultibodyJointSet,
     ccd_solver: CCDSolver,
@@ -94,7 +95,7 @@ impl RapierBackend {
             narrow_phase: NarrowPhase::new(),
             bodies: RigidBodySet::new(),
             colliders: ColliderSet::new(),
-            links: HashMap::new(),
+            links: BTreeMap::new(),
             impulse_joints: ImpulseJointSet::new(),
             multibody_joints: MultibodyJointSet::new(),
             ccd_solver: CCDSolver::new(),
@@ -116,11 +117,10 @@ impl RapierBackend {
 
     fn maybe_rebase_origin(&mut self, viewer_origin: DVec3) {
         let new_origin = next_origin(self.physics_origin, viewer_origin);
-        let shift = (self.physics_origin - new_origin).as_vec3();
-        if shift.length_squared() < 1e-4 {
+        if new_origin == self.physics_origin {
             return;
         }
-        let shift_v = vector![shift.x, shift.y, shift.z];
+        let shift_v = vec3_to_na((self.physics_origin - new_origin).as_vec3());
         for (_, body) in self.bodies.iter_mut() {
             let cur = *body.translation();
             body.set_translation(cur + shift_v, false);
@@ -142,25 +142,27 @@ impl RapierBackend {
 
     fn remove_bodies(&mut self, entities: &[EntityId]) {
         for &entity in entities {
-            if let Some(rec) = self.entity_map.remove(&entity) {
-                if matches!(rec.kind, BodyKind::Dynamic)
-                    && let Ok(idx) = self
-                        .dynamic_entities
-                        .binary_search_by_key(&entity.to_u64(), |e| e.to_u64())
+            let Some(rec) = self.entity_map.remove(&entity) else {
+                continue;
+            };
+            if rec.kind == BodyKind::Dynamic {
+                if let Ok(idx) = self
+                    .dynamic_entities
+                    .binary_search_by_key(&entity.to_u64(), |e| e.to_u64())
                 {
                     self.dynamic_entities.remove(idx);
                 }
-                self.trigger_zones.remove(&entity);
                 self.awake_last_step.remove(&entity);
-                self.bodies.remove(
-                    rec.rb,
-                    &mut self.islands,
-                    &mut self.colliders,
-                    &mut self.impulse_joints,
-                    &mut self.multibody_joints,
-                    true,
-                );
             }
+            self.trigger_zones.remove(&entity);
+            self.bodies.remove(
+                rec.rb,
+                &mut self.islands,
+                &mut self.colliders,
+                &mut self.impulse_joints,
+                &mut self.multibody_joints,
+                true,
+            );
         }
     }
 
@@ -176,16 +178,8 @@ impl RapierBackend {
                 BodyKind::Static => RigidBodyBuilder::fixed(),
                 BodyKind::Kinematic => RigidBodyBuilder::kinematic_position_based(),
                 BodyKind::Dynamic => RigidBodyBuilder::dynamic()
-                    .linvel(vector![
-                        spawn.linear_velocity.x,
-                        spawn.linear_velocity.y,
-                        spawn.linear_velocity.z
-                    ])
-                    .angvel(vector![
-                        spawn.angular_velocity.x,
-                        spawn.angular_velocity.y,
-                        spawn.angular_velocity.z
-                    ])
+                    .linvel(vec3_to_na(spawn.linear_velocity))
+                    .angvel(vec3_to_na(spawn.angular_velocity))
                     .linear_damping(0.08)
                     .angular_damping(0.15)
                     .ccd_enabled(init_fast),
@@ -226,18 +220,14 @@ impl RapierBackend {
         for &(entity, owner) in &inputs.bone_owners {
             if let Some(rec) = self.entity_map.get_mut(&entity) {
                 rec.owner = Some(owner);
-                if let Some(col) = self.colliders.get_mut(rec.col) {
-                    col.set_active_hooks(
-                        ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::FILTER_INTERSECTION_PAIR,
-                    );
-                }
+                self.colliders[rec.col].set_active_hooks(
+                    ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::FILTER_INTERSECTION_PAIR,
+                );
             }
         }
         for &(entity, memberships, filter) in &inputs.collision_filters {
-            if let Some(rec) = self.entity_map.get(&entity)
-                && let Some(col) = self.colliders.get_mut(rec.col)
-            {
-                col.set_collision_groups(InteractionGroups::new(
+            if let Some(rec) = self.entity_map.get(&entity) {
+                self.colliders[rec.col].set_collision_groups(InteractionGroups::new(
                     Group::from_bits_truncate(memberships),
                     Group::from_bits_truncate(filter),
                 ));
@@ -255,33 +245,32 @@ impl RapierBackend {
 
     fn apply_motion_commands(&mut self, inputs: &PhysicsInputBuffer) {
         for &(entity, pos, rot) in &inputs.pose_targets {
-            if let Some(rec) = self.entity_map.get(&entity)
-                && let Some(body) = self.bodies.get_mut(rec.rb)
-            {
-                let iso = local_pose(self.physics_origin, pos, rot);
-                match rec.kind {
-                    BodyKind::Static => body.set_position(iso, false),
-                    BodyKind::Kinematic => body.set_next_kinematic_position(iso),
-                    BodyKind::Dynamic => {}
-                }
+            let Some(rec) = self.entity_map.get(&entity) else {
+                continue;
+            };
+            match rec.kind {
+                BodyKind::Static => self.bodies[rec.rb]
+                    .set_position(local_pose(self.physics_origin, pos, rot), false),
+                BodyKind::Kinematic => self.bodies[rec.rb].set_next_kinematic_position(local_pose(
+                    self.physics_origin,
+                    pos,
+                    rot,
+                )),
+                BodyKind::Dynamic => {}
             }
         }
         for &(entity, imp) in &inputs.impulses {
-            if let Some(rec) = self.entity_map.get(&entity)
-                && let Some(body) = self.bodies.get_mut(rec.rb)
-            {
-                body.apply_impulse(vector![imp.x, imp.y, imp.z], true);
+            if let Some(rec) = self.entity_map.get(&entity) {
+                self.bodies[rec.rb].apply_impulse(vec3_to_na(imp), true);
             }
         }
         for &(entity, pos) in &inputs.teleports {
-            let lp = world_to_local(self.physics_origin, pos);
-            if let Some(rec) = self.entity_map.get_mut(&entity)
-                && let Some(body) = self.bodies.get_mut(rec.rb)
-            {
+            if let Some(rec) = self.entity_map.get_mut(&entity) {
                 rec.previous = None;
-                body.set_translation(lp, true);
-                body.set_linvel(vector![0.0, 0.0, 0.0], true);
-                body.set_angvel(vector![0.0, 0.0, 0.0], true);
+                let body = &mut self.bodies[rec.rb];
+                body.set_translation(world_to_local(self.physics_origin, pos), true);
+                body.set_linvel(Vector::zeros(), true);
+                body.set_angvel(Vector::zeros(), true);
             }
         }
     }
@@ -289,24 +278,24 @@ impl RapierBackend {
     fn prepare_dynamic_bodies_for_step(&mut self) {
         // Velocity-threshold on-demand CCD: only iterate live dynamic bodies (never static world).
         for &entity in &self.dynamic_entities {
-            let Some(rec) = self.entity_map.get_mut(&entity) else {
-                continue;
-            };
-            if let Some(body) = self.bodies.get_mut(rec.rb) {
-                rec.previous = Some(DynamicSample {
-                    pose: (
-                        local_to_world(self.physics_origin, *body.translation()),
-                        na_to_quat(body.rotation()),
-                    ),
-                    center: *body.center_of_mass(),
-                    velocity: RigidBodyVelocity::new(*body.linvel(), *body.angvel()),
-                });
-                let spd_sq = body.linvel().norm_squared();
-                if !body.is_ccd_enabled() && spd_sq > CCD_ENABLE_SPEED_SQ {
-                    body.enable_ccd(true);
-                } else if body.is_ccd_enabled() && spd_sq < CCD_DISABLE_SPEED_SQ {
-                    body.enable_ccd(false);
-                }
+            let rec = self
+                .entity_map
+                .get_mut(&entity)
+                .expect("dynamic entity in entity_map");
+            let body = &mut self.bodies[rec.rb];
+            rec.previous = Some(DynamicSample {
+                pose: (
+                    local_to_world(self.physics_origin, *body.translation()),
+                    na_to_quat(body.rotation()),
+                ),
+                center: *body.center_of_mass(),
+                velocity: RigidBodyVelocity::new(*body.linvel(), *body.angvel()),
+            });
+            let spd_sq = body.linvel().norm_squared();
+            if !body.is_ccd_enabled() && spd_sq > CCD_ENABLE_SPEED_SQ {
+                body.enable_ccd(true);
+            } else if body.is_ccd_enabled() && spd_sq < CCD_DISABLE_SPEED_SQ {
+                body.enable_ccd(false);
             }
         }
     }
@@ -344,14 +333,12 @@ impl PhysicsBackend for RapierBackend {
 
     fn advance(&mut self, inputs: &PhysicsInputBuffer, fixed_dt: f32, steps: u32) {
         self.sync_inputs(inputs);
-        if steps <= 1 {
-            if steps == 1 {
-                self.step(fixed_dt);
-            } else {
+        match steps {
+            0 => {
                 // A paused editor can reposition a platform. Do not carry the edit as
                 // an artificial launch velocity into the first step after unpausing.
-                for (id, _, _) in &inputs.pose_targets {
-                    if let Some(rec) = self.entity_map.get(id)
+                for &(id, _, _) in &inputs.pose_targets {
+                    if let Some(rec) = self.entity_map.get(&id)
                         && rec.kind == BodyKind::Kinematic
                     {
                         let body = &mut self.bodies[rec.rb];
@@ -359,29 +346,30 @@ impl PhysicsBackend for RapierBackend {
                     }
                 }
             }
-            return;
-        }
-        // Distribute the frame target over all fixed steps. A platform must not travel
-        // the entire frame distance during step one and stop for the remaining steps.
-        let targets: Vec<_> = inputs
-            .pose_targets
-            .iter()
-            .filter_map(|(id, _, _)| {
-                let record = self.entity_map.get(id)?;
-                if record.kind != BodyKind::Kinematic {
-                    return None;
+            1 => self.step(fixed_dt),
+            _ => {
+                // Distribute the frame target over all fixed steps. A platform must not travel
+                // the entire frame distance during step one and stop for the remaining steps.
+                let targets: Vec<_> = inputs
+                    .pose_targets
+                    .iter()
+                    .filter_map(|(id, _, _)| {
+                        let rec = self.entity_map.get(id)?;
+                        if rec.kind != BodyKind::Kinematic {
+                            return None;
+                        }
+                        let body = &self.bodies[rec.rb];
+                        Some((rec.rb, *body.position(), *body.next_position()))
+                    })
+                    .collect();
+                for i in 1..=steps {
+                    for (handle, start, end) in &targets {
+                        let target = substep_pose(start, end, i, steps);
+                        self.bodies[*handle].set_next_kinematic_position(target);
+                    }
+                    self.step(fixed_dt);
                 }
-                let handle = record.rb;
-                let body = self.bodies.get(handle)?;
-                Some((handle, *body.position(), *body.next_position()))
-            })
-            .collect();
-        for i in 1..=steps {
-            for (handle, start, end) in &targets {
-                let target = substep_pose(start, end, i, steps);
-                self.bodies[*handle].set_next_kinematic_position(target);
             }
-            self.step(fixed_dt);
         }
     }
 
@@ -395,12 +383,12 @@ impl PhysicsBackend for RapierBackend {
             let hooks = OwnerFilterHooks {
                 records: &self.entity_map,
             };
-            let contacts = Contacts {
-                records: &self.entity_map,
-                origin: self.physics_origin,
-                substep: self.substep,
-                events: Mutex::new(&mut self.last_contacts),
-            };
+            let contacts = Contacts::new(
+                &self.entity_map,
+                self.physics_origin,
+                self.substep,
+                &mut self.last_contacts,
+            );
             self.pipeline.step(
                 &self.gravity,
                 &self.integration_parameters,
@@ -431,38 +419,35 @@ impl PhysicsBackend for RapierBackend {
 
         for &entity in &self.dynamic_entities {
             let rec = &self.entity_map[&entity];
-            if let Some(body) = self.bodies.get(rec.rb) {
-                let is_sleep = body.is_sleeping();
-                if is_sleep {
-                    // Skip steady-state sleeping bodies; emit only 1 final settled transform on sleep transition!
-                    if !self.awake_last_step.remove(&entity) {
-                        continue;
-                    }
-                } else {
-                    self.awake_last_step.insert(entity);
+            let body = &self.bodies[rec.rb];
+            let is_sleep = body.is_sleeping();
+            if is_sleep {
+                // Skip steady-state sleeping bodies; emit only 1 final settled transform on sleep transition!
+                if !self.awake_last_step.remove(&entity) {
+                    continue;
                 }
-                let iso = body.position();
-                let av = body.angvel();
-                let lv = body.linvel();
-                let pose = (
-                    local_to_world(self.physics_origin, iso.translation.vector),
-                    na_to_quat(&iso.rotation),
-                );
-                let prev = if is_sleep {
-                    pose
-                } else {
-                    rec.previous.map_or(pose, |s| s.pose)
-                };
-                outputs.bodies.push(crate::DynamicBodySample {
-                    entity,
-                    position: pose.0,
-                    rotation: pose.1,
-                    linear_velocity: Vec3::new(lv.x, lv.y, lv.z),
-                    angular_velocity: Vec3::new(av.x, av.y, av.z),
-                    prev_position: prev.0,
-                    prev_rotation: prev.1,
-                });
+            } else {
+                self.awake_last_step.insert(entity);
             }
+            let iso = body.position();
+            let pose = (
+                local_to_world(self.physics_origin, iso.translation.vector),
+                na_to_quat(&iso.rotation),
+            );
+            let prev = if is_sleep {
+                pose
+            } else {
+                rec.previous.map_or(pose, |s| s.pose)
+            };
+            outputs.bodies.push(DynamicBodySample {
+                entity,
+                position: pose.0,
+                rotation: pose.1,
+                linear_velocity: na_to_vec3(body.linvel()),
+                angular_velocity: na_to_vec3(body.angvel()),
+                prev_position: prev.0,
+                prev_rotation: prev.1,
+            });
         }
         outputs.contacts.extend_from_slice(&self.last_contacts);
         outputs

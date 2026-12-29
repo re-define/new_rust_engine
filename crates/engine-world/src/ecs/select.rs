@@ -6,7 +6,7 @@ mod tests;
 
 use super::{
     archetype::{Packed, Table, values, values_mut},
-    pages::RowMask,
+    pages::{Archetype, RowMask},
     *,
 };
 
@@ -18,6 +18,12 @@ pub(super) struct Row {
     page: usize,
     row: usize,
     index: usize,
+}
+
+fn none_vec<T>(len: usize) -> Vec<Option<T>> {
+    let mut out = Vec::with_capacity(len);
+    out.resize_with(len, || None);
+    out
 }
 
 fn selected_column<'a, T: Component>(
@@ -50,20 +56,15 @@ fn ensure_unique_live_ids(registry: &EntityRegistry, ids: &[EntityId]) -> anyhow
     Ok(())
 }
 
-/// Gather a single `Table`-backed column for caller-selected `ids` (matching only `allowed` indices).
-fn gather_table_column<'a, T: Component>(
-    c: &'a mut Components,
+fn fill_sorted_slots(
+    slots: &mut Vec<Row>,
     registry: &EntityRegistry,
     ids: &[EntityId],
-    allowed: &[bool],
-    tick: u64,
-) -> Vec<Option<&'a mut T>> {
-    let mut out = Vec::with_capacity(ids.len());
-    out.resize_with(ids.len(), || None);
-    let slots = &mut c.selection;
+    allowed: Option<&[bool]>,
+) {
     slots.clear();
     slots.extend(ids.iter().enumerate().filter_map(|(index, &id)| {
-        if !allowed[index] {
+        if allowed.is_some_and(|mask| !mask[index]) {
             return None;
         }
         let loc = registry.location(id)?;
@@ -74,34 +75,68 @@ fn gather_table_column<'a, T: Component>(
             index,
         })
     }));
-    if slots.is_empty() {
-        return out;
-    }
     if !slots.is_sorted() {
         slots.sort_unstable();
     }
-    let mut tables = c.tables.iter_mut();
+}
+
+fn walk_sorted_pages<'a>(
+    tables: &'a mut [Archetype],
+    slots: &[Row],
+    mut visit: impl FnMut(&'a mut Table, &[Row]),
+) {
+    let mut table_iter = tables.iter_mut();
     let mut table_start = 0;
     for records in slots.chunk_by(|a, b| a.table == b.table) {
         let table = records[0].table;
-        let mut pages = tables.nth(table - table_start).unwrap().pages.iter_mut();
+        let mut pages = table_iter
+            .nth(table - table_start)
+            .unwrap()
+            .pages
+            .iter_mut();
         table_start = table + 1;
         let mut page_start = 0;
         for group in records.chunk_by(|a, b| a.page == b.page) {
             let page = group[0].page;
-            let page_tbl = pages.nth(page - page_start).unwrap();
+            visit(pages.nth(page - page_start).unwrap(), group);
             page_start = page + 1;
-            let Some(col) = page_tbl.cols.get_mut(TypeId::of::<T>()) else {
-                continue;
-            };
-            let mut data = selected_column::<T>(col, group, tick);
-            let mut start = 0;
-            for r in group {
-                out[r.index] = data.nth(r.row - start);
-                start = r.row + 1;
-            }
         }
     }
+}
+
+fn visit_table_pages<'a>(
+    c: &'a mut Components,
+    registry: &EntityRegistry,
+    ids: &[EntityId],
+    allowed: &[bool],
+    visit: impl FnMut(&'a mut Table, &[Row]),
+) {
+    fill_sorted_slots(&mut c.selection, registry, ids, Some(allowed));
+    if !c.selection.is_empty() {
+        walk_sorted_pages(&mut c.tables, &c.selection, visit);
+    }
+}
+
+/// Gather a single `Table`-backed column for caller-selected `ids` (matching only `allowed` indices).
+fn gather_table_column<'a, T: Component>(
+    c: &'a mut Components,
+    registry: &EntityRegistry,
+    ids: &[EntityId],
+    allowed: &[bool],
+    tick: u64,
+) -> Vec<Option<&'a mut T>> {
+    let mut out = none_vec(ids.len());
+    visit_table_pages(c, registry, ids, allowed, |page_tbl, group| {
+        let Some(col) = page_tbl.cols.get_mut(TypeId::of::<T>()) else {
+            return;
+        };
+        let mut data = selected_column::<T>(col, group, tick);
+        let mut start = 0;
+        for r in group {
+            out[r.index] = data.nth(r.row - start);
+            start = r.row + 1;
+        }
+    });
     out
 }
 
@@ -113,56 +148,71 @@ fn gather_table_pair<'a, A: Component, B: Component>(
     allowed: &[bool],
     tick: u64,
 ) -> (Vec<Option<&'a mut A>>, Vec<Option<&'a mut B>>) {
-    let mut out_a = Vec::with_capacity(ids.len());
-    let mut out_b = Vec::with_capacity(ids.len());
-    out_a.resize_with(ids.len(), || None);
-    out_b.resize_with(ids.len(), || None);
-    let slots = &mut c.selection;
-    slots.clear();
-    slots.extend(ids.iter().enumerate().filter_map(|(index, &id)| {
-        if !allowed[index] {
-            return None;
+    let mut out_a = none_vec(ids.len());
+    let mut out_b = none_vec(ids.len());
+    visit_table_pages(c, registry, ids, allowed, |page_tbl, group| {
+        let Some([ca, cb]) = page_tbl.cols.pair_mut::<A, B>() else {
+            return;
+        };
+        let mut ia = selected_column::<A>(ca, group, tick);
+        let mut ib = selected_column::<B>(cb, group, tick);
+        let mut start = 0;
+        for r in group {
+            let skip = r.row - start;
+            out_a[r.index] = ia.nth(skip);
+            out_b[r.index] = ib.nth(skip);
+            start = r.row + 1;
         }
-        let loc = registry.location(id)?;
-        (loc.table != 0).then_some(Row {
-            table: loc.table as usize,
-            page: loc.page as usize,
-            row: loc.table_row as usize,
-            index,
-        })
-    }));
-    if slots.is_empty() {
-        return (out_a, out_b);
-    }
-    if !slots.is_sorted() {
-        slots.sort_unstable();
-    }
-    let mut tables = c.tables.iter_mut();
-    let mut table_start = 0;
-    for records in slots.chunk_by(|a, b| a.table == b.table) {
-        let table = records[0].table;
-        let mut pages = tables.nth(table - table_start).unwrap().pages.iter_mut();
-        table_start = table + 1;
-        let mut page_start = 0;
-        for group in records.chunk_by(|a, b| a.page == b.page) {
-            let page = group[0].page;
-            let page_tbl = pages.nth(page - page_start).unwrap();
-            page_start = page + 1;
-            let Some([ca, cb]) = page_tbl.cols.pair_mut::<A, B>() else {
-                continue;
+    });
+    (out_a, out_b)
+}
+
+/// Borrow required table column `R` (on `req_mask`) and optional table column `O` (on `opt_mask`)
+/// disjointly from `Components` without aliasing the same `Table`.
+fn gather_table_pair_optional<'a, R: Component, O: Component>(
+    c: &'a mut Components,
+    registry: &EntityRegistry,
+    ids: &[EntityId],
+    req_mask: &[bool],
+    opt_mask: &[bool],
+    tick: u64,
+) -> (Vec<Option<&'a mut R>>, Vec<Option<&'a mut O>>) {
+    let mut out_r = none_vec(ids.len());
+    let mut out_o = none_vec(ids.len());
+    visit_table_pages(c, registry, ids, req_mask, |page_tbl, group| {
+        if page_tbl.cols.get(TypeId::of::<O>()).is_some() {
+            let Some([cr, co]) = page_tbl.cols.pair_mut::<R, O>() else {
+                return;
             };
-            let mut ia = selected_column::<A>(ca, group, tick);
-            let mut ib = selected_column::<B>(cb, group, tick);
+            let mut ir = selected_column::<R>(cr, group, tick);
+            let mut active = RowMask::default();
+            for r in group {
+                if opt_mask[r.index] {
+                    active.set(r.row, true);
+                }
+            }
+            if active.any() {
+                co.write_active(tick, &active);
+            }
+            let mut io = values_mut::<O>(&mut *co.data).iter_mut();
             let mut start = 0;
             for r in group {
                 let skip = r.row - start;
-                out_a[r.index] = ia.nth(skip);
-                out_b[r.index] = ib.nth(skip);
+                out_r[r.index] = ir.nth(skip);
+                let o_val = io.nth(skip);
+                out_o[r.index] = o_val.filter(|_| opt_mask[r.index]);
+                start = r.row + 1;
+            }
+        } else if let Some(cr) = page_tbl.cols.get_mut(TypeId::of::<R>()) {
+            let mut ir = selected_column::<R>(cr, group, tick);
+            let mut start = 0;
+            for r in group {
+                out_r[r.index] = ir.nth(r.row - start);
                 start = r.row + 1;
             }
         }
-    }
-    (out_a, out_b)
+    });
+    (out_r, out_o)
 }
 
 /// Gather a single `Sparse`-backed column for caller-selected `ids` (matching optional `allowed` mask).
@@ -173,9 +223,7 @@ fn gather_sparse_column<'a, T: Component>(
     tick: u64,
 ) -> Vec<Option<&'a mut T>> {
     let Some(set) = set else {
-        let mut out = Vec::with_capacity(ids.len());
-        out.resize_with(ids.len(), || None);
-        return out;
+        return none_vec(ids.len());
     };
     let mut entries: Vec<(usize, usize)> = ids
         .iter()
@@ -226,23 +274,10 @@ impl World {
             return Ok(());
         }
         let c = &mut self.components;
-        let slots = &mut c.selection;
-        slots.clear();
-        slots.extend(ids.iter().enumerate().filter_map(|(index, &id)| {
-            let loc = self.registry.location(id)?;
-            (loc.table != 0).then_some(Row {
-                table: loc.table as usize,
-                page: loc.page as usize,
-                row: loc.table_row as usize,
-                index,
-            })
-        }));
-        if !slots.is_sorted() {
-            slots.sort_unstable();
-        }
+        fill_sorted_slots(&mut c.selection, &self.registry, ids, None);
         // Reject before marking or lending any row. Duplicate stale ids have no storage.
         anyhow::ensure!(
-            !slots
+            !c.selection
                 .windows(2)
                 .any(|p| (p[0].table, p[0].page, p[0].row) == (p[1].table, p[1].page, p[1].row)),
             "duplicate entity in mutable selection"
@@ -251,19 +286,9 @@ impl World {
         for &key in keys {
             c.changes.write(key);
         }
-        let mut tables = c.tables.iter_mut();
-        let mut table_start = 0;
-        for records in slots.chunk_by(|a, b| a.table == b.table) {
-            let table = records[0].table;
-            let mut pages = tables.nth(table - table_start).unwrap().pages.iter_mut();
-            table_start = table + 1;
-            let mut page_start = 0;
-            for group in records.chunk_by(|a, b| a.page == b.page) {
-                let page = group[0].page;
-                visit(pages.nth(page - page_start).unwrap(), group, tick);
-                page_start = page + 1;
-            }
-        }
+        walk_sorted_pages(&mut c.tables, &c.selection, |page, group| {
+            visit(page, group, tick);
+        });
         Ok(())
     }
 
@@ -290,8 +315,7 @@ impl World {
             ));
         }
 
-        let mut out = Vec::with_capacity(ids.len());
-        out.resize_with(ids.len(), || None);
+        let mut out = none_vec(ids.len());
         self.visit_selected(ids, &[ty], |page, rows, tick| {
             let Some(col) = page.cols.get_mut(ty) else {
                 return;
@@ -319,8 +343,7 @@ impl World {
         let b_sparse = self.meta.is_sparse(tb);
 
         if !a_sparse && !b_sparse {
-            let mut out = Vec::with_capacity(ids.len());
-            out.resize_with(ids.len(), || None);
+            let mut out = none_vec(ids.len());
             self.visit_selected(ids, &[ta, tb], |page, rows, tick| {
                 let Some([a, b]) = page.cols.pair_mut::<A, B>() else {
                     return;
@@ -389,8 +412,7 @@ impl World {
         let c_sparse = self.meta.is_sparse(keys[2]);
 
         if !a_sparse && !b_sparse && !c_sparse {
-            let mut out = Vec::with_capacity(ids.len());
-            out.resize_with(ids.len(), || None);
+            let mut out = none_vec(ids.len());
             self.visit_selected(ids, &keys, |page, rows, tick| {
                 let Some((a, b, c)) = page.cols.pair_with_mut::<A, B, C>() else {
                     return;
@@ -539,85 +561,4 @@ impl World {
             .map(|((a, b), c)| a.zip(b).map(|(a, b)| (a, b, c)))
             .collect())
     }
-}
-
-/// Borrow required table column `R` (on `req_mask`) and optional table column `O` (on `opt_mask`)
-/// disjointly from `Components` without aliasing the same `Table`.
-fn gather_table_pair_optional<'a, R: Component, O: Component>(
-    c: &'a mut Components,
-    registry: &EntityRegistry,
-    ids: &[EntityId],
-    req_mask: &[bool],
-    opt_mask: &[bool],
-    tick: u64,
-) -> (Vec<Option<&'a mut R>>, Vec<Option<&'a mut O>>) {
-    let mut out_r = Vec::with_capacity(ids.len());
-    let mut out_o = Vec::with_capacity(ids.len());
-    out_r.resize_with(ids.len(), || None);
-    out_o.resize_with(ids.len(), || None);
-    let slots = &mut c.selection;
-    slots.clear();
-    slots.extend(ids.iter().enumerate().filter_map(|(index, &id)| {
-        if !req_mask[index] {
-            return None;
-        }
-        let loc = registry.location(id)?;
-        (loc.table != 0).then_some(Row {
-            table: loc.table as usize,
-            page: loc.page as usize,
-            row: loc.table_row as usize,
-            index,
-        })
-    }));
-    if slots.is_empty() {
-        return (out_r, out_o);
-    }
-    if !slots.is_sorted() {
-        slots.sort_unstable();
-    }
-    let mut tables = c.tables.iter_mut();
-    let mut table_start = 0;
-    for records in slots.chunk_by(|a, b| a.table == b.table) {
-        let table = records[0].table;
-        let mut pages = tables.nth(table - table_start).unwrap().pages.iter_mut();
-        table_start = table + 1;
-        let mut page_start = 0;
-        for group in records.chunk_by(|a, b| a.page == b.page) {
-            let page = group[0].page;
-            let page_tbl = pages.nth(page - page_start).unwrap();
-            page_start = page + 1;
-            if page_tbl.cols.get(TypeId::of::<O>()).is_some() {
-                let Some([cr, co]) = page_tbl.cols.pair_mut::<R, O>() else {
-                    continue;
-                };
-                let mut ir = selected_column::<R>(cr, group, tick);
-                let mut active = RowMask::default();
-                for r in group {
-                    if opt_mask[r.index] {
-                        active.set(r.row, true);
-                    }
-                }
-                if active.any() {
-                    co.write_active(tick, &active);
-                }
-                let mut io = values_mut::<O>(&mut *co.data).iter_mut();
-                let mut start = 0;
-                for r in group {
-                    let skip = r.row - start;
-                    out_r[r.index] = ir.nth(skip);
-                    let o_val = io.nth(skip);
-                    out_o[r.index] = o_val.filter(|_| opt_mask[r.index]);
-                    start = r.row + 1;
-                }
-            } else if let Some(cr) = page_tbl.cols.get_mut(TypeId::of::<R>()) {
-                let mut ir = selected_column::<R>(cr, group, tick);
-                let mut start = 0;
-                for r in group {
-                    out_r[r.index] = ir.nth(r.row - start);
-                    start = r.row + 1;
-                }
-            }
-        }
-    }
-    (out_r, out_o)
 }

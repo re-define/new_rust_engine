@@ -4,6 +4,9 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
+const DIRTY_BIT: u8 = 0x80;
+const SLOT_MASK: u8 = 0x03;
+
 struct Inner<T> {
     slots: [UnsafeCell<T>; 3],
     /// Bits 0..2: index of latest published slot (`0..=2`)
@@ -58,8 +61,8 @@ impl<T> TripleWriter<T> {
         let prev = self
             .inner
             .state
-            .swap(self.write_idx | 0x80, Ordering::AcqRel);
-        self.write_idx = prev & 0x03;
+            .swap(self.write_idx | DIRTY_BIT, Ordering::AcqRel);
+        self.write_idx = prev & SLOT_MASK;
     }
 }
 
@@ -75,9 +78,9 @@ impl<T> TripleReader<T> {
     /// Atomically swap in the latest published slot if newer data arrived, then borrow it.
     pub fn latest(&mut self) -> &T {
         let s = self.inner.state.load(Ordering::Acquire);
-        if (s & 0x80) != 0 {
+        if (s & DIRTY_BIT) != 0 {
             let prev = self.inner.state.swap(self.read_idx, Ordering::AcqRel);
-            self.read_idx = prev & 0x03;
+            self.read_idx = prev & SLOT_MASK;
         }
         self.current()
     }

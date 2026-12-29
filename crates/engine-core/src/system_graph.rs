@@ -51,22 +51,26 @@ impl Dependencies {
         if order.len() == counts.len() {
             Ok(order)
         } else {
-            // Follow a blocked predecessor until we see a node twice.
-            let mut i = counts.iter().position(|&n| n != 0).unwrap();
-            let mut path = vec![];
-            loop {
-                if let Some(start) = path.iter().position(|&j| j == i) {
-                    let mut cycle = path.split_off(start);
-                    cycle.push(i);
-                    cycle.reverse();
-                    return Err(cycle);
-                }
-                path.push(i);
-                i = *self.predecessors[i]
-                    .iter()
-                    .find(|&&j| counts[j] != 0)
-                    .unwrap();
+            Err(self.find_cycle(&counts))
+        }
+    }
+
+    fn find_cycle(&self, counts: &[usize]) -> Vec<usize> {
+        // Follow a blocked predecessor until we see a node twice.
+        let mut i = counts.iter().position(|&n| n != 0).unwrap();
+        let mut path = Vec::new();
+        loop {
+            if let Some(start) = path.iter().position(|&j| j == i) {
+                let mut cycle = path.split_off(start);
+                cycle.push(i);
+                cycle.reverse();
+                return cycle;
             }
+            path.push(i);
+            i = *self.predecessors[i]
+                .iter()
+                .find(|&&j| counts[j] != 0)
+                .unwrap();
         }
     }
     /// Earliest possible wave for every node, given a valid topological order.
@@ -220,14 +224,14 @@ impl SystemPlan {
                 deps.add(i, lookup(name)?);
             }
         }
+        let lookup_edge = |key: &str| {
+            names
+                .get(key)
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("missing system {key}"))
+        };
         for &(from, to) in edges {
-            let id = |key: &str| {
-                names
-                    .get(key)
-                    .copied()
-                    .ok_or_else(|| anyhow::anyhow!("missing system {key}"))
-            };
-            deps.add(id(from)?, id(to)?);
+            deps.add(lookup_edge(from)?, lookup_edge(to)?);
         }
         let order = match deps.order() {
             Ok(order) => order,
@@ -261,40 +265,42 @@ impl SystemPlan {
         })
     }
     pub fn describe(&self, specs: &[SystemSpec], domain: &str) -> GraphSnapshot {
-        let mut graph = GraphSnapshot::default();
+        let mut graph = GraphSnapshot {
+            nodes: Vec::with_capacity(specs.len()),
+            edges: Vec::new(),
+        };
         for (id, spec) in specs.iter().enumerate() {
             let node = GraphNode {
                 name: spec.name.to_owned(),
                 group: domain.to_owned(),
                 level: self.levels[id],
-                reads: spec.reads.iter().map(|s| s.to_string()).collect(),
-                writes: spec.writes.iter().map(|s| s.to_string()).collect(),
+                reads: spec.reads.iter().map(|&s| s.to_owned()).collect(),
+                writes: spec.writes.iter().map(|&s| s.to_owned()).collect(),
                 ..Default::default()
             };
             graph.nodes.push(node);
             for &dep in self.dependencies.predecessors(id) {
-                let prev = &specs[dep];
-                let mut keys = vec![];
-                for &key in spec.reads.iter().chain(spec.writes) {
-                    if (prev.writes.contains(&key)
-                        || (prev.reads.contains(&key) && spec.writes.contains(&key)))
-                        && !keys.contains(&key)
-                    {
-                        keys.push(key);
-                    }
-                }
-                graph.link(
-                    dep,
-                    id,
-                    if keys.is_empty() {
-                        "order".to_string()
-                    } else {
-                        keys.join(", ")
-                    },
-                );
+                graph.link(dep, id, Self::edge_label(&specs[dep], spec));
             }
         }
         graph
+    }
+
+    fn edge_label(prev: &SystemSpec, spec: &SystemSpec) -> String {
+        let mut keys = Vec::new();
+        for &key in spec.reads.iter().chain(spec.writes) {
+            if (prev.writes.contains(&key)
+                || (prev.reads.contains(&key) && spec.writes.contains(&key)))
+                && !keys.contains(&key)
+            {
+                keys.push(key);
+            }
+        }
+        if keys.is_empty() {
+            "order".to_owned()
+        } else {
+            keys.join(", ")
+        }
     }
 }
 
@@ -335,7 +341,7 @@ impl<T> SystemGraph<T> {
     pub fn preserve_dependencies(&mut self) -> Result<()> {
         self.base = Some(Arc::clone(self.plan()?));
         // The retained plan includes all explicit constraints added so far.
-        self.edges = Vec::new();
+        self.edges.clear();
         Ok(())
     }
     pub fn specs(&self) -> &[SystemSpec] {

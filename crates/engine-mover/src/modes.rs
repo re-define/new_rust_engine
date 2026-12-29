@@ -150,10 +150,7 @@ impl MovementMode for WalkingMode {
         _input: &MoverInputCmd,
         state: &MoverSyncState,
     ) -> Option<ModeId> {
-        if !state.grounded {
-            return Some(ModeId::FALLING);
-        }
-        None
+        (!state.grounded).then_some(ModeId::FALLING)
     }
 }
 
@@ -167,11 +164,12 @@ pub struct FallingMode {
 
 impl Default for FallingMode {
     fn default() -> Self {
+        let walk = WalkingMode::default();
         Self {
             gravity: -16.0,
             air_control: 5.0,
-            walk_speed: WalkingMode::default().walk_speed,
-            sprint_speed: WalkingMode::default().sprint_speed,
+            walk_speed: walk.walk_speed,
+            sprint_speed: walk.sprint_speed,
         }
     }
 }
@@ -207,11 +205,7 @@ impl MovementMode for FallingMode {
         _input: &MoverInputCmd,
         state: &MoverSyncState,
     ) -> Option<ModeId> {
-        if state.grounded && state.velocity.y <= 0.05 {
-            Some(ModeId::WALKING)
-        } else {
-            None
-        }
+        (state.grounded && state.velocity.y <= 0.05).then_some(ModeId::WALKING)
     }
 }
 

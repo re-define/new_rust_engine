@@ -181,34 +181,26 @@ impl MaterialAsset {
             return TextureUsage::Color;
         }
         let base = self.base_color[3];
-        if self
-            .program
-            .as_ref()
-            .is_none_or(|p| p.visibility_offset() == 0)
-        {
+        let Some(graph) = self.program.as_ref().filter(|p| p.visibility_offset() != 0) else {
             let cutoff = (self.alpha_cutoff / base * 255.).ceil();
             return if (1.0..=255.0).contains(&cutoff) {
                 TextureUsage::Cutout(cutoff as u8)
             } else {
                 TextureUsage::Color
             };
-        }
+        };
         let mut first = None;
         let uv_dependent = std::cell::Cell::new(false);
-        let graph = self.program.as_ref().filter(|p| p.visibility_offset() != 0);
         for byte in 0..=255u8 {
             let a = base * (byte as f32 / 255.);
-            let value = graph
-                .and_then(|g| {
-                    g.evaluate(true, |input| match input {
-                        Input::Coverage => [a; 4],
-                        Input::Parameter => self.parameter,
-                        _ => {
-                            uv_dependent.set(true);
-                            [0.; 4]
-                        }
-                    })[3]
-                })
+            let value = graph.evaluate(true, |input| match input {
+                Input::Coverage => [a; 4],
+                Input::Parameter => self.parameter,
+                _ => {
+                    uv_dependent.set(true);
+                    [0.; 4]
+                }
+            })[3]
                 .map_or(a, |v| v[0]);
             if uv_dependent.get() {
                 return TextureUsage::Color;

@@ -231,10 +231,11 @@ impl Relationship for SkinComponent {
 }
 
 /// Returns `true` if attaching `source -> target` via `R` would form a cycle (including self-loop).
-pub(crate) fn would_create_cycle<R: Relationship>(
+fn would_create_cycle_with<R: Component>(
     world: &World,
     source: EntityId,
     target: EntityId,
+    target_of: fn(&R) -> EntityId,
 ) -> bool {
     let mut cur = Some(target);
     let mut hops = 0usize;
@@ -246,64 +247,43 @@ pub(crate) fn would_create_cycle<R: Relationship>(
         if hops > 4096 {
             return true;
         }
-        cur = world.component::<R>(id).map(|r| r.target());
+        cur = world.component::<R>(id).map(target_of);
     }
     false
 }
 
-fn unlink_from_target<R: Relationship>(world: &mut World, source: EntityId, target: EntityId) {
-    if source == target || !world.is_alive(target) {
-        return;
-    }
-    let became_empty = if let Some(list) = world.component_mut::<R::Target>(target) {
-        list.remove_source(source);
-        list.is_empty()
-    } else {
-        false
-    };
-    if became_empty {
-        world.remove_component::<R::Target>(target);
-    }
+fn would_create_cycle<R: Relationship>(world: &World, source: EntityId, target: EntityId) -> bool {
+    would_create_cycle_with::<R>(world, source, target, R::target)
 }
 
-fn link_to_target<R: Relationship>(world: &mut World, source: EntityId, target: EntityId) {
-    if !world.is_alive(source) {
-        return;
-    }
-    // Verify `source` still points to `target` (a later queued action might have updated/removed it).
-    if world.component::<R>(source).map(|r| r.target()) != Some(target) {
-        return;
-    }
-    if source == target {
-        if R::ACYCLIC {
-            world.remove_component::<R>(source);
-        }
-        return;
-    }
-    if !world.is_alive(target) || (R::ACYCLIC && would_create_cycle::<R>(world, source, target)) {
-        world.remove_component::<R>(source);
-        return;
-    }
-    if let Some(list) = world.component_mut::<R::Target>(target) {
-        list.add_source(source);
-    } else {
-        let mut list = R::Target::default();
-        list.add_source(source);
-        world.insert_component(target, list);
-    }
+struct RelationshipOps<R, T> {
+    target_of: fn(&R) -> EntityId,
+    add_source: fn(&mut T, EntityId),
+    remove_source: fn(&mut T, EntityId) -> bool,
+    sources: fn(&T) -> &[EntityId],
+    cascade_despawn: bool,
+    acyclic: bool,
 }
 
-fn unlink_foreign_target<T: InverseLinkList>(
+impl<R, T> Clone for RelationshipOps<R, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<R, T> Copy for RelationshipOps<R, T> {}
+
+fn unlink_target<R: Component, T: Component>(
     world: &mut World,
     source: EntityId,
     target: EntityId,
+    ops: RelationshipOps<R, T>,
 ) {
     if source == target || !world.is_alive(target) {
         return;
     }
     let became_empty = if let Some(list) = world.component_mut::<T>(target) {
-        list.remove_source(source);
-        list.is_empty()
+        (ops.remove_source)(list, source);
+        (ops.sources)(list).is_empty()
     } else {
         false
     };
@@ -312,85 +292,95 @@ fn unlink_foreign_target<T: InverseLinkList>(
     }
 }
 
-fn link_foreign_target<R: Component, T: InverseLinkList>(
+fn link_target<R: Component, T: Component + Default>(
     world: &mut World,
     source: EntityId,
     target: EntityId,
-    target_of: fn(&R) -> EntityId,
+    ops: RelationshipOps<R, T>,
 ) {
-    if source == target || !world.is_alive(source) {
+    if !world.is_alive(source) {
         return;
     }
-    if world.component::<R>(source).map(target_of) != Some(target) {
+    // Verify `source` still points to `target` (a later queued action might have updated/removed it).
+    if world.component::<R>(source).map(ops.target_of) != Some(target) {
         return;
     }
-    if !world.is_alive(target) {
+    if source == target {
+        if ops.acyclic {
+            world.remove_component::<R>(source);
+        }
+        return;
+    }
+    if !world.is_alive(target)
+        || (ops.acyclic && would_create_cycle_with::<R>(world, source, target, ops.target_of))
+    {
         world.remove_component::<R>(source);
         return;
     }
     if let Some(list) = world.component_mut::<T>(target) {
-        list.add_source(source);
+        (ops.add_source)(list, source);
     } else {
         let mut list = T::default();
-        list.add_source(source);
+        (ops.add_source)(&mut list, source);
         world.insert_component(target, list);
     }
 }
 
 impl World {
-    /// Register a bidirectional relationship between a foreign source component `R` (defined in
-    /// another crate that does not depend on `engine-world`) and a local [`InverseLinkList`]
-    /// target component `T`, eliminating hand-written `on_replace`/`on_insert`/`on_remove` hooks.
-    pub fn register_foreign_relationship<R: Component, T: InverseLinkList>(
+    fn register_relationship_hooks<R: Component, T: Component + Default>(
         &mut self,
-        target_of: fn(&R) -> EntityId,
-        spec: ForeignRelationshipSpec,
+        source_storage: StoragePolicy,
+        target_storage: StoragePolicy,
+        ops: RelationshipOps<R, T>,
     ) {
+        // 1. Source (`R`) hooks: maintain target's inverse list (`T`) automatically.
         self.register_component::<R>()
-            .storage(spec.source_storage)
+            .storage(source_storage)
             .on_replace(move |world, ctx: HookContext, queue: &mut HookQueue| {
                 if let Some(old) = world.component::<R>(ctx.entity) {
-                    let old_target = target_of(old);
+                    let old_target = (ops.target_of)(old);
                     let source = ctx.entity;
                     queue.enqueue(move |w| {
-                        if w.component::<R>(source).map(target_of) != Some(old_target) {
-                            unlink_foreign_target::<T>(w, source, old_target);
+                        // Only unlink if the relationship actually moved away from `old_target`.
+                        if w.component::<R>(source).map(ops.target_of) != Some(old_target) {
+                            unlink_target::<R, T>(w, source, old_target, ops);
                         }
                     });
                 }
             })
             .on_insert(move |world, ctx: HookContext, queue: &mut HookQueue| {
                 if let Some(rel) = world.component::<R>(ctx.entity) {
-                    let target = target_of(rel);
+                    let target = (ops.target_of)(rel);
                     let source = ctx.entity;
                     queue.enqueue(move |w| {
-                        link_foreign_target::<R, T>(w, source, target, target_of);
+                        link_target::<R, T>(w, source, target, ops);
                     });
                 }
             })
             .on_remove(move |world, ctx: HookContext, queue: &mut HookQueue| {
                 if let Some(old) = world.component::<R>(ctx.entity) {
-                    let old_target = target_of(old);
+                    let old_target = (ops.target_of)(old);
                     let source = ctx.entity;
                     queue.enqueue(move |w| {
-                        unlink_foreign_target::<T>(w, source, old_target);
+                        unlink_target::<R, T>(w, source, old_target, ops);
                     });
                 }
             });
 
-        let cascade = spec.cascade_despawn;
+        // 2. Target (`T`) hook: when target is despawned or its target list is removed,
+        // automatically unlink (or cascade-despawn) every source still pointing to it.
         self.register_component::<T>()
-            .storage(spec.target_storage)
+            .storage(target_storage)
             .on_remove(move |world, ctx: HookContext, queue: &mut HookQueue| {
                 if let Some(target_comp) = world.component::<T>(ctx.entity) {
                     let target_id = ctx.entity;
-                    for &source in target_comp.sources() {
+                    for &source in (ops.sources)(target_comp) {
                         queue.enqueue(move |w| {
                             if !w.is_alive(source) {
                                 return;
                             }
-                            if w.component::<R>(source).map(target_of) == Some(target_id) {
-                                if cascade {
+                            if w.component::<R>(source).map(ops.target_of) == Some(target_id) {
+                                if ops.cascade_despawn {
                                     w.despawn(source);
                                 } else {
                                     w.remove_component::<R>(source);
@@ -400,6 +390,28 @@ impl World {
                     }
                 }
             });
+    }
+
+    /// Register a bidirectional relationship between a foreign source component `R` (defined in
+    /// another crate that does not depend on `engine-world`) and a local [`InverseLinkList`]
+    /// target component `T`, eliminating hand-written `on_replace`/`on_insert`/`on_remove` hooks.
+    pub fn register_foreign_relationship<R: Component, T: InverseLinkList>(
+        &mut self,
+        target_of: fn(&R) -> EntityId,
+        spec: ForeignRelationshipSpec,
+    ) {
+        self.register_relationship_hooks::<R, T>(
+            spec.source_storage,
+            spec.target_storage,
+            RelationshipOps {
+                target_of,
+                add_source: T::add_source,
+                remove_source: T::remove_source,
+                sources: T::sources,
+                cascade_despawn: spec.cascade_despawn,
+                acyclic: false,
+            },
+        );
     }
 
     /// Register a generic `Relationship` / `RelationshipTarget` pair with `Sparse` storage on both
@@ -414,69 +426,22 @@ impl World {
         source_storage: StoragePolicy,
         target_storage: StoragePolicy,
     ) {
-        // 1. Source (`R`) hooks: maintain target's `R::Target` inverse list automatically.
-        self.register_component::<R>()
-            .storage(source_storage)
-            .on_replace(|world, ctx: HookContext, queue: &mut HookQueue| {
-                if let Some(old) = world.component::<R>(ctx.entity) {
-                    let old_target = old.target();
-                    let source = ctx.entity;
-                    queue.enqueue(move |w| {
-                        // Only unlink if the relationship actually moved away from `old_target`.
-                        if w.component::<R>(source).map(|r| r.target()) != Some(old_target) {
-                            unlink_from_target::<R>(w, source, old_target);
-                        }
-                    });
-                }
-            })
-            .on_insert(|world, ctx: HookContext, queue: &mut HookQueue| {
-                if let Some(rel) = world.component::<R>(ctx.entity) {
-                    let target = rel.target();
-                    let source = ctx.entity;
-                    queue.enqueue(move |w| {
-                        link_to_target::<R>(w, source, target);
-                    });
-                }
-            })
-            .on_remove(|world, ctx: HookContext, queue: &mut HookQueue| {
-                if let Some(old) = world.component::<R>(ctx.entity) {
-                    let old_target = old.target();
-                    let source = ctx.entity;
-                    queue.enqueue(move |w| {
-                        unlink_from_target::<R>(w, source, old_target);
-                    });
-                }
-            });
-
-        // 2. Target (`R::Target`) hook: when target is despawned or its target list is removed,
-        // automatically unlink (or cascade-despawn) every source still pointing to it!
-        self.register_component::<R::Target>()
-            .storage(target_storage)
-            .on_remove(|world, ctx: HookContext, queue: &mut HookQueue| {
-                if let Some(target_comp) = world.component::<R::Target>(ctx.entity) {
-                    let target_id = ctx.entity;
-                    for &source in target_comp.sources() {
-                        queue.enqueue(move |w| {
-                            if !w.is_alive(source) {
-                                return;
-                            }
-                            if w.component::<R>(source).map(|r| r.target()) == Some(target_id) {
-                                if R::CASCADE_DESPAWN {
-                                    w.despawn(source);
-                                } else {
-                                    w.remove_component::<R>(source);
-                                }
-                            }
-                        });
-                    }
-                }
-            });
+        self.register_relationship_hooks::<R, R::Target>(
+            source_storage,
+            target_storage,
+            RelationshipOps {
+                target_of: R::target,
+                add_source: <R::Target as RelationshipTarget>::add_source,
+                remove_source: <R::Target as RelationshipTarget>::remove_source,
+                sources: <R::Target as RelationshipTarget>::sources,
+                cascade_despawn: R::CASCADE_DESPAWN,
+                acyclic: R::ACYCLIC,
+            },
+        );
     }
 
-    /// Install built-in relationships (`ChildOf` <-> `Children` hierarchy,
-    /// `BoneSocketAttachment` <-> `BoneSocketChildren`, and `LocalTransform` dirty hook).
-    pub(crate) fn register_builtin_relationships(&mut self) {
-        // A. Hierarchy relationship (`ChildOf` <-> `Children`, both Sparse -> zero archetype migration).
+    fn register_hierarchy_hooks(&mut self) {
+        // Hierarchy relationship (`ChildOf` <-> `Children`, both Sparse -> zero archetype migration).
         self.register_relationship_with_storage::<ChildOf>(
             StoragePolicy::Sparse,
             StoragePolicy::Sparse,
@@ -521,9 +486,11 @@ impl World {
                     }
                 });
             });
+    }
 
-        // B. Bone-socket relationship (`BoneSocketAttachment` Table <-> `BoneSocketChildren` Sparse).
-        // Inserting a `BoneSocketAttachment` automatically synchronizes `ChildOf(parent)`!
+    fn register_bone_socket_hooks(&mut self) {
+        // Bone-socket relationship (`BoneSocketAttachment` Table <-> `BoneSocketChildren` Sparse).
+        // Inserting a `BoneSocketAttachment` automatically synchronizes `ChildOf(parent)`.
         self.register_relationship_with_storage::<BoneSocketAttachment>(
             StoragePolicy::Table,
             StoragePolicy::Sparse,
@@ -555,8 +522,16 @@ impl World {
                     }
                 });
             });
+    }
 
-        // C. `SkinComponent` relationship (`Table` <-> `SkinChildren` `Sparse`).
+    /// Install built-in relationships (`ChildOf` <-> `Children` hierarchy,
+    /// `BoneSocketAttachment` <-> `BoneSocketChildren`, `SkinComponent` <-> `SkinChildren`,
+    /// `LocalTransform` dirty hook, and `SpatialIndexed` grid sync).
+    pub(crate) fn register_builtin_relationships(&mut self) {
+        self.register_hierarchy_hooks();
+        self.register_bone_socket_hooks();
+
+        // `SkinComponent` relationship (`Table` <-> `SkinChildren` `Sparse`).
         // Self-skinned roots (`pose_source == entity`) skip target indexing automatically;
         // multi-part attachments (`child != parent`) populate `SkinChildren` on the pose source.
         self.register_relationship_with_storage::<SkinComponent>(
@@ -564,7 +539,7 @@ impl World {
             StoragePolicy::Sparse,
         );
 
-        // D. `LocalTransform` dirty propagation hook: inserting/updating a `LocalTransform`
+        // `LocalTransform` dirty propagation hook: inserting/updating a `LocalTransform`
         // automatically marks the node dirty in `SceneGraph` for top-down propagation.
         self.register_component::<LocalTransform>()
             .on_insert(|_world, ctx, queue| {
@@ -574,7 +549,7 @@ impl World {
                 });
             });
 
-        // E. `SpatialIndexed` automatic `SpatialHashGrid` synchronization (`Sparse` storage ->
+        // `SpatialIndexed` automatic `SpatialHashGrid` synchronization (`Sparse` storage ->
         // zero archetype relocation). Combined with `TransformChanged`, entities with
         // `SpatialIndexed` stay automatically indexed across spawn, move, remove, and despawn.
         self.register_component::<SpatialIndexed>()

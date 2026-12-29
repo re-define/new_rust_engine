@@ -475,16 +475,6 @@ pub(crate) fn sample_pose(
     }
 }
 
-#[inline]
-fn quat_delta_axis_angle(from_q: Quat, to_q: Quat) -> Vec3 {
-    let mut dq = from_q * to_q.conjugate();
-    if dq.w < 0.0 {
-        dq = -dq;
-    }
-    let (axis, angle) = dq.to_axis_angle();
-    axis * angle
-}
-
 /// Capture velocity residuals on a cut, advance time in Update and apply once in Evaluate.
 pub struct InertializationTrait {
     pub default_duration_s: f32,
@@ -543,9 +533,9 @@ impl InertializationTrait {
                 .sample_rotation(target_next_rots, i, mirrored);
             let cur_q = inst.current_pose.rotations[i];
             let prev_q = inst.prev_pose.rotations.get(i).copied().unwrap_or(cur_q);
-            let x0 = quat_delta_axis_angle(cur_q, dst_q);
-            let src_vel = quat_delta_axis_angle(cur_q, prev_q) * inv_dt;
-            let dst_vel = quat_delta_axis_angle(dst_next_q, dst_q) * effective_fps;
+            let x0 = crate::quat_delta_scaled_axis(cur_q, dst_q);
+            let src_vel = crate::quat_delta_scaled_axis(cur_q, prev_q) * inv_dt;
+            let dst_vel = crate::quat_delta_scaled_axis(dst_next_q, dst_q) * effective_fps;
             // Limit overshoot when crossing between clips with different speeds.
             let rel_v = (src_vel - dst_vel).clamp_length_max((x0.length() * 2.5 / d).max(1.5));
             inst.hermite_rot_x0[i] = x0;

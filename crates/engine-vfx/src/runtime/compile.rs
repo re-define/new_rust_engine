@@ -1,10 +1,15 @@
-//! Low-level GPU spawn-batch encoding and Catmull-Rom ribbon math helpers for VfxWorld.
+//! Low-level GPU emitter/spawn-batch encoding and world-offset helpers for VfxWorld.
 
 use crate::asset::{
     InitialVelocity, ShapeLocation, SimSpace, SimTarget, SpriteRendererSpec, VfxEmitterAsset,
 };
 use crate::gpu_types::{GpuVfxEmitterDesc, GpuVfxSpawnBatch};
-use glam::{DVec3, Quat};
+use glam::{DVec3, Quat, Vec3};
+
+#[inline]
+pub(super) fn world_offset(origin: DVec3, rotation: Quat, offset: Vec3, scale: f32) -> DVec3 {
+    origin + (rotation * (offset * scale)).as_dvec3()
+}
 
 pub(super) fn encode_emitter(
     em: &VfxEmitterAsset,
@@ -26,8 +31,12 @@ pub(super) fn encode_emitter(
     let rel_attractor = if is_local {
         em.forces.attractor_offset * inst_scale
     } else {
-        let world_attractor =
-            world_origin + (inst_rot * (em.forces.attractor_offset * inst_scale)).as_dvec3();
+        let world_attractor = world_offset(
+            world_origin,
+            inst_rot,
+            em.forces.attractor_offset,
+            inst_scale,
+        );
         (world_attractor - camera_world_pos).as_vec3()
     };
     let flags_w = u32::from(em.forces.ground_bounce_y.is_some())
@@ -199,33 +208,4 @@ pub(super) fn encode_spawn_batch(
         ],
         tint_seed: [tint[0], tint[1], tint[2], f32::from_bits(seed)],
     }
-}
-
-#[inline]
-pub(super) fn catmull_rom(p0: DVec3, p1: DVec3, p2: DVec3, p3: DVec3, t: f32) -> DVec3 {
-    let t = t as f64;
-    let t2 = t * t;
-    let t3 = t2 * t;
-    0.5 * ((2.0 * p1)
-        + (-p0 + p2) * t
-        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
-}
-
-#[inline]
-pub(super) fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
-    [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-        a[3] + (b[3] - a[3]) * t,
-    ]
-}
-
-#[inline]
-pub(super) fn hash_signed(state: &mut u32) -> f32 {
-    *state = state.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
-    let w = ((*state >> ((*state >> 28).wrapping_add(4))) ^ *state).wrapping_mul(277_803_737);
-    let u = ((w ^ (w >> 22)) & 0xFFFF) as f32 / 65535.0;
-    u * 2.0 - 1.0
 }

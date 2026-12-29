@@ -1,5 +1,6 @@
 use super::*;
-use crate::{ChunkBlueprint, StreamSources, World};
+use crate::{ChunkBlueprint, EntitySpawnDesc, StreamSources, World};
+use std::sync::Arc;
 
 #[test]
 fn fast_geo_streams_without_entities_or_arena_blocks_and_toggles_loaded_activated() -> Result<()> {

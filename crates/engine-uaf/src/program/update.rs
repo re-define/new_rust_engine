@@ -10,15 +10,13 @@ impl EvaluationGraph {
         inst: &mut UafInstance,
         rebind: bool,
     ) {
-        let stats = &mut inst.last_update;
         let count = self.nodes.len();
         if rebind {
-            stats.active.clear(count);
+            inst.last_update.active.clear(count);
         }
-        stats.newly_relevant.clear(count);
-        stats.deactivated.clear(count);
-        let walk = &mut inst.program.walk;
-        walk.reset(count, self.root);
+        inst.last_update.newly_relevant.clear(count);
+        inst.last_update.deactivated.clear(count);
+        inst.program.walk.reset(count, self.root);
         if !self.operations.is_empty() {
             inst.program.clocks.controls.clear();
             inst.program
@@ -27,12 +25,12 @@ impl EvaluationGraph {
                 .resize(self.sequences.len(), Default::default());
         }
         for &id in &self.order {
-            let weight = walk.weights[id];
-            let old = stats.active.contains(id);
-            stats.active.set(id, weight > 0.);
+            let weight = inst.program.walk.weights[id];
+            let old = inst.last_update.active.contains(id);
+            inst.last_update.active.set(id, weight > 0.);
             if weight <= 0. {
                 if old {
-                    stats.deactivated.set(id, true);
+                    inst.last_update.deactivated.set(id, true);
                     if let Op::Branch(slot) = self.nodes[id].op {
                         inst.program.routes[slot]
                             .path
@@ -42,9 +40,9 @@ impl EvaluationGraph {
                 continue;
             }
             if !old {
-                stats.newly_relevant.set(id, true);
+                inst.last_update.newly_relevant.set(id, true);
             }
-            walk.begin(id);
+            inst.program.walk.begin(id);
             let indices = self.nodes[id].decorators.clone();
             let info = TraitUpdate {
                 ctx,
@@ -71,7 +69,7 @@ impl EvaluationGraph {
                     let op = &self.operations[i];
                     op.sync(self, &info, &mut inst.program.clocks);
                     for &input in &op.inputs {
-                        walk.push(input);
+                        inst.program.walk.push(input);
                     }
                 }
                 Op::Branch(slot) => {
@@ -98,7 +96,7 @@ impl EvaluationGraph {
                         Driver::Chooser(chooser) => {
                             let seed = (inst.entity.index as u64)
                                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                                ^ stats.revision
+                                ^ inst.last_update.revision
                                 ^ (slot as u64);
                             chooser.update(route, &branch.inputs, &eval, seed, &mut effects);
                         }
@@ -108,41 +106,8 @@ impl EvaluationGraph {
                             machine.update(route, &eval, &mut inst.program.changes, &mut effects)
                         }
                     }
-                    walk.mix(branch, route);
-                    for (param, val) in effects.param_writes.drain(..) {
-                        if let Some(slot_val) = inst.program.inputs.values.get_mut(param) {
-                            *slot_val = val;
-                        }
-                    }
-                    for ev in effects.event_pulses.drain(..) {
-                        if let Some(flag) = inst.program.inputs.events.get_mut(ev) {
-                            *flag = true;
-                        }
-                    }
-                    for (node_name, notify_name) in effects.notifies.drain(..) {
-                        inst.program.clocks.emit(
-                            &node_name,
-                            &notify_name,
-                            NotifyKind::Instant,
-                            0.0,
-                        );
-                    }
-                    if !effects.sequence_rates.is_empty() {
-                        if inst.program.clocks.controls.len() < self.sequences.len() {
-                            inst.program
-                                .clocks
-                                .controls
-                                .resize(self.sequences.len(), Default::default());
-                        }
-                        for (seq_id, rate) in effects.sequence_rates.drain(..) {
-                            if let Some(ctrl) = inst.program.clocks.controls.get_mut(seq_id) {
-                                ctrl.rate = Some(rate);
-                            }
-                        }
-                    }
-                    if let Some(m) = effects.mirrored.take() {
-                        inst.mirrored = m;
-                    }
+                    inst.program.walk.mix(branch, route);
+                    self.apply_branch_effects(inst, &mut effects);
                     inst.program.effects_scratch = effects;
                 }
                 Op::PoseHistory(i, hist_idx) => {
@@ -150,28 +115,30 @@ impl EvaluationGraph {
                     if inst.history.config() != desired {
                         inst.history.configure(desired.clone());
                     }
-                    walk.push(i);
+                    inst.program.walk.push(i);
                 }
                 Op::InteractionAlign(i, _)
                 | Op::OffsetRootBone(i, _)
                 | Op::Steering(i, _)
                 | Op::StrafeWarping(i, _)
-                | Op::InjectionSite(i, _) => walk.push(i),
+                | Op::InjectionSite(i, _) => inst.program.walk.push(i),
                 Op::Mover(_) if signals.motion.is_some() => {}
                 Op::Traversal(_) if signals.traversal.is_some() => {}
                 Op::Modify(i, _) | Op::Mover(i) | Op::Traversal(i) | Op::Decorate(i) => {
-                    walk.push(i)
+                    inst.program.walk.push(i)
                 }
                 Op::Blend {
                     base, start, end, ..
-                } => walk.layers(
+                } => inst.program.walk.layers(
                     base,
                     &self.layers[start..end],
                     &signals,
                     &inst.program.inputs,
                 ),
             }
-            walk.finish(id, matches!(self.nodes[id].op, Op::Operation(_)));
+            inst.program
+                .walk
+                .finish(id, matches!(self.nodes[id].op, Op::Operation(_)));
         }
     }
 
@@ -285,29 +252,7 @@ impl EvaluationGraph {
         inst.program.inputs.bind(self);
         inst.program.changes.clear();
         if rebind {
-            for route in &mut inst.program.routes {
-                route.path.truncate(0, &mut inst.program.changes);
-            }
-            inst.program.memory.exit(&inst.last_update.active);
-            inst.program.memory.bind(&self.bindings, self.state_size);
-            inst.program.clocks.reset();
-            inst.program.routes = self.branches.iter().map(Branch::instantiate).collect();
-            inst.program.graph_id = self.id;
-            inst.history.clear();
-            let count = ctx.bank.bone_names.len();
-            if inst.current_pose.rotations.len() != count {
-                inst.current_pose = CompactPose::identity(count);
-                inst.prev_pose = inst.current_pose.clone();
-                inst.graph = Default::default();
-                inst.hermite_rot_x0.resize(count, glam::Vec3::ZERO);
-                inst.hermite_rot_v0.resize(count, glam::Vec3::ZERO);
-                inst.hermite_elapsed_s = 1.;
-            }
-            if inst.current_sample >= ctx.bank.poses.len() {
-                inst.current_sample = 0;
-                inst.clip_time_s = 0.;
-                inst.initialized = false;
-            }
+            self.rebind_instance(ctx, inst);
         }
         let transition = inst
             .graph
@@ -353,113 +298,8 @@ impl EvaluationGraph {
             || !stats.newly_relevant.is_empty()
             || !stats.deactivated.is_empty();
         let (from, fraction) = (inst.current_sample, inst.sample_fraction);
-        let mut root = if !self.matching.is_empty() {
-            stack
-                .matching
-                .advance(ctx, inst, &stack.inertialization, playing)
-        } else {
-            inst.decision = crate::MotionDecision {
-                revision: inst.last_update.revision,
-                ..Default::default()
-            };
-            RootMotionDelta::default()
-        };
-        // Fixed-step Mover has already warped and resolved traversal motion.
-        if ctx.physics.traversal.is_some()
-            || ctx.physics.traversal_root.translation != glam::Vec3::ZERO
-            || ctx.physics.traversal_root.yaw_delta != 0.
-        {
-            root = ctx.physics.traversal_root;
-            if let Some(extra) = ctx.physics.motion_root {
-                root.translation += extra.translation;
-                root.yaw_delta += extra.yaw_delta;
-            }
-        } else if ctx.physics.motion_root.is_some() || signals.motion.is_some() {
-            root = ctx.physics.motion_root.unwrap_or_default();
-        } else if playing {
-            root = stack.warping.warp_root_motion(ctx, inst, root);
-        }
-        // Apply active UE6 `UAFWarping` `SteeringTrait` look-ahead angular steering.
-        if !self.steering_nodes.is_empty() {
-            for (nid, node) in self.nodes.iter().enumerate() {
-                if let Op::Steering(_, steer_idx) = node.op
-                    && inst.last_update.active.contains(nid)
-                {
-                    root = crate::SteeringTrait::steer_root_motion(
-                        &self.steering_nodes[steer_idx],
-                        ctx,
-                        root,
-                    );
-                }
-            }
-        }
-        // Apply active UE6 `FUAFPoseSearchInteractionAlignNode` root-motion alignment.
-        if !self.align_nodes.is_empty()
-            && let Some(target) = inst.interaction_align.as_mut()
-            && target.active
-        {
-            for (nid, node) in self.nodes.iter().enumerate() {
-                if let Op::InteractionAlign(_, align_idx) = node.op
-                    && inst.last_update.active.contains(nid)
-                {
-                    let cfg = &self.align_nodes[align_idx];
-                    let dt = ctx.dt.max(0.0);
-                    if dt > 0.0 {
-                        let rem = target.time_remaining_s.max(dt);
-                        let progress = if cfg.blend_duration_s > 0.0 {
-                            1.0 - (rem / cfg.blend_duration_s).clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        };
-                        let alpha =
-                            (dt / rem).clamp(0.0, 1.0) * (0.25 + 0.75 * cfg.curve.sample(progress));
-                        if cfg.warp_translation {
-                            let delta = (target.target_pos - ctx.world_pos).as_vec3();
-                            let step = (delta * alpha.clamp(0.0, 1.0))
-                                .clamp_length_max(cfg.max_translation_speed * dt);
-                            root.translation += step;
-                        }
-                        if cfg.warp_rotation {
-                            let dyaw = crate::shortest_yaw_delta(ctx.world_rot, target.target_rot);
-                            let max_dyaw = cfg.max_rotation_speed_rad * dt;
-                            root.yaw_delta +=
-                                (dyaw * alpha.clamp(0.0, 1.0)).clamp(-max_dyaw, max_dyaw);
-                        }
-                        target.time_remaining_s = (target.time_remaining_s - dt).max(0.0);
-                        if target.time_remaining_s <= 1e-5 {
-                            target.active = false;
-                            if inst.history.config().root_bone_recovery_time_s > 1e-6 {
-                                let mesh_inv = ctx.mesh_to_world.inverse();
-                                let residual_pos = if cfg.warp_translation {
-                                    let world_residual = (target.target_pos - ctx.world_pos)
-                                        .as_vec3()
-                                        - root.translation;
-                                    mesh_inv * world_residual
-                                } else {
-                                    glam::Vec3::ZERO
-                                };
-                                let residual_rot = if cfg.warp_rotation {
-                                    let dyaw =
-                                        crate::shortest_yaw_delta(ctx.world_rot, target.target_rot)
-                                            - root.yaw_delta;
-                                    (mesh_inv
-                                        * glam::Quat::from_rotation_y(dyaw)
-                                        * ctx.mesh_to_world)
-                                        .normalize()
-                                } else {
-                                    glam::Quat::IDENTITY
-                                };
-                                inst.history.inject_root_offset(
-                                    residual_pos.clamp_length_max(0.5),
-                                    residual_rot,
-                                );
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
-        }
+        let mut root = self.resolve_root_motion(stack, ctx, inst, signals, playing);
+        self.apply_interaction_align(ctx, inst, &mut root);
         inst.last_root_motion = root;
         signals.inertializing =
             self.has_inertialization && stack.inertialization.advance(ctx.dt, inst);
@@ -488,36 +328,8 @@ impl EvaluationGraph {
         if inst.mirrored {
             planted.swap(0, 1);
         }
-        if let Some((i, names)) = &self.footsteps
-            && inst.last_update.active.contains(*i)
-            && !inst.last_update.newly_relevant.contains(*i)
-            && signals.grounded
-            && !ctx.bank.poses.is_empty()
-        {
-            let advance = inst.playback_frames(ctx);
-            let crossed = (fraction + advance).floor() as usize;
-            if crossed > 0 {
-                let clip = ctx.bank.clip_range_of(from);
-                let to_end = clip.end - from;
-                let count = crossed.saturating_add(1);
-                let wrap = if ctx.bank.is_looped(from) {
-                    count.saturating_sub(to_end)
-                } else {
-                    0
-                };
-                let samples = ctx.bank.poses[from..clip.end]
-                    .iter()
-                    .take(count)
-                    .chain(ctx.bank.poses[clip].iter().cycle().take(wrap));
-                inst.program.clocks.footsteps(
-                    &self.nodes[*i].name,
-                    names,
-                    samples,
-                    inst.mirrored,
-                    fraction,
-                    advance,
-                );
-            }
+        if signals.grounded {
+            self.emit_footsteps(ctx, inst, from, fraction);
         }
         let mut blending = if let Some(layers) = &mut inst.program.layers {
             layers.update(
@@ -560,5 +372,231 @@ impl EvaluationGraph {
         inst.last_update.notifies = inst.program.clocks.events.len();
         inst.program.inputs.events.fill(false);
         transition || rebind || changed || endpoint || blending || !inst.program.changes.is_empty()
+    }
+
+    fn apply_branch_effects(&self, inst: &mut UafInstance, effects: &mut machine::GraphEffects) {
+        for (param, val) in effects.param_writes.drain(..) {
+            if let Some(slot_val) = inst.program.inputs.values.get_mut(param) {
+                *slot_val = val;
+            }
+        }
+        for ev in effects.event_pulses.drain(..) {
+            if let Some(flag) = inst.program.inputs.events.get_mut(ev) {
+                *flag = true;
+            }
+        }
+        for (node_name, notify_name) in effects.notifies.drain(..) {
+            inst.program
+                .clocks
+                .emit(&node_name, &notify_name, NotifyKind::Instant, 0.0);
+        }
+        if !effects.sequence_rates.is_empty() {
+            if inst.program.clocks.controls.len() < self.sequences.len() {
+                inst.program
+                    .clocks
+                    .controls
+                    .resize(self.sequences.len(), Default::default());
+            }
+            for (seq_id, rate) in effects.sequence_rates.drain(..) {
+                if let Some(ctrl) = inst.program.clocks.controls.get_mut(seq_id) {
+                    ctrl.rate = Some(rate);
+                }
+            }
+        }
+        if let Some(m) = effects.mirrored.take() {
+            inst.mirrored = m;
+        }
+    }
+
+    fn rebind_instance(&self, ctx: &UafEvalContext, inst: &mut UafInstance) {
+        for route in &mut inst.program.routes {
+            route.path.truncate(0, &mut inst.program.changes);
+        }
+        inst.program.memory.exit(&inst.last_update.active);
+        inst.program.memory.bind(&self.bindings, self.state_size);
+        inst.program.clocks.reset();
+        inst.program.routes = self.branches.iter().map(Branch::instantiate).collect();
+        inst.program.graph_id = self.id;
+        inst.history.clear();
+        let count = ctx.bank.bone_names.len();
+        if inst.current_pose.rotations.len() != count {
+            inst.current_pose = CompactPose::identity(count);
+            inst.prev_pose = inst.current_pose.clone();
+            inst.graph = Default::default();
+            inst.hermite_rot_x0.resize(count, glam::Vec3::ZERO);
+            inst.hermite_rot_v0.resize(count, glam::Vec3::ZERO);
+            inst.hermite_elapsed_s = 1.;
+        }
+        if inst.current_sample >= ctx.bank.poses.len() {
+            inst.current_sample = 0;
+            inst.clip_time_s = 0.;
+            inst.initialized = false;
+        }
+    }
+
+    fn resolve_root_motion(
+        &self,
+        stack: &TraitStack,
+        ctx: &UafEvalContext,
+        inst: &mut UafInstance,
+        signals: Signals,
+        playing: bool,
+    ) -> RootMotionDelta {
+        let mut root = if !self.matching.is_empty() {
+            stack
+                .matching
+                .advance(ctx, inst, &stack.inertialization, playing)
+        } else {
+            inst.decision = crate::MotionDecision {
+                revision: inst.last_update.revision,
+                ..Default::default()
+            };
+            RootMotionDelta::default()
+        };
+        // Fixed-step Mover has already warped and resolved traversal motion.
+        if ctx.physics.traversal.is_some()
+            || ctx.physics.traversal_root.translation != glam::Vec3::ZERO
+            || ctx.physics.traversal_root.yaw_delta != 0.
+        {
+            root = ctx.physics.traversal_root;
+            if let Some(extra) = ctx.physics.motion_root {
+                root.translation += extra.translation;
+                root.yaw_delta += extra.yaw_delta;
+            }
+        } else if ctx.physics.motion_root.is_some() || signals.motion.is_some() {
+            root = ctx.physics.motion_root.unwrap_or_default();
+        } else if playing {
+            root = stack.warping.warp_root_motion(ctx, inst, root);
+        }
+        // Apply active UE6 `UAFWarping` `SteeringTrait` look-ahead angular steering.
+        if !self.steering_nodes.is_empty() {
+            for (nid, node) in self.nodes.iter().enumerate() {
+                if let Op::Steering(_, steer_idx) = node.op
+                    && inst.last_update.active.contains(nid)
+                {
+                    root = crate::SteeringTrait::steer_root_motion(
+                        &self.steering_nodes[steer_idx],
+                        ctx,
+                        root,
+                    );
+                }
+            }
+        }
+        root
+    }
+
+    fn apply_interaction_align(
+        &self,
+        ctx: &UafEvalContext,
+        inst: &mut UafInstance,
+        root: &mut RootMotionDelta,
+    ) {
+        if self.align_nodes.is_empty() || !inst.interaction_align.as_ref().is_some_and(|t| t.active)
+        {
+            return;
+        }
+        let Some(align_idx) = self
+            .nodes
+            .iter()
+            .enumerate()
+            .find_map(|(nid, node)| match node.op {
+                Op::InteractionAlign(_, idx) if inst.last_update.active.contains(nid) => Some(idx),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let Some(target) = inst.interaction_align.as_mut() else {
+            return;
+        };
+        let cfg = &self.align_nodes[align_idx];
+        let dt = ctx.dt.max(0.0);
+        if dt <= 0.0 {
+            return;
+        }
+        let rem = target.time_remaining_s.max(dt);
+        let progress = if cfg.blend_duration_s > 0.0 {
+            1.0 - (rem / cfg.blend_duration_s).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let alpha = (dt / rem).clamp(0.0, 1.0) * (0.25 + 0.75 * cfg.curve.sample(progress));
+        if cfg.warp_translation {
+            let delta = (target.target_pos - ctx.world_pos).as_vec3();
+            let step =
+                (delta * alpha.clamp(0.0, 1.0)).clamp_length_max(cfg.max_translation_speed * dt);
+            root.translation += step;
+        }
+        if cfg.warp_rotation {
+            let dyaw = crate::shortest_yaw_delta(ctx.world_rot, target.target_rot);
+            let max_dyaw = cfg.max_rotation_speed_rad * dt;
+            root.yaw_delta += (dyaw * alpha.clamp(0.0, 1.0)).clamp(-max_dyaw, max_dyaw);
+        }
+        target.time_remaining_s = (target.time_remaining_s - dt).max(0.0);
+        if target.time_remaining_s <= 1e-5 {
+            target.active = false;
+            if inst.history.config().root_bone_recovery_time_s > 1e-6 {
+                let mesh_inv = ctx.mesh_to_world.inverse();
+                let residual_pos = if cfg.warp_translation {
+                    let world_residual =
+                        (target.target_pos - ctx.world_pos).as_vec3() - root.translation;
+                    mesh_inv * world_residual
+                } else {
+                    glam::Vec3::ZERO
+                };
+                let residual_rot = if cfg.warp_rotation {
+                    let dyaw = crate::shortest_yaw_delta(ctx.world_rot, target.target_rot)
+                        - root.yaw_delta;
+                    (mesh_inv * glam::Quat::from_rotation_y(dyaw) * ctx.mesh_to_world).normalize()
+                } else {
+                    glam::Quat::IDENTITY
+                };
+                inst.history
+                    .inject_root_offset(residual_pos.clamp_length_max(0.5), residual_rot);
+            }
+        }
+    }
+
+    fn emit_footsteps(
+        &self,
+        ctx: &UafEvalContext,
+        inst: &mut UafInstance,
+        from: usize,
+        fraction: f32,
+    ) {
+        let Some((i, names)) = &self.footsteps else {
+            return;
+        };
+        if !inst.last_update.active.contains(*i)
+            || inst.last_update.newly_relevant.contains(*i)
+            || ctx.bank.poses.is_empty()
+        {
+            return;
+        }
+        let advance = inst.playback_frames(ctx);
+        let crossed = (fraction + advance).floor() as usize;
+        if crossed == 0 {
+            return;
+        }
+        let clip = ctx.bank.clip_range_of(from);
+        let to_end = clip.end - from;
+        let count = crossed.saturating_add(1);
+        let wrap = if ctx.bank.is_looped(from) {
+            count.saturating_sub(to_end)
+        } else {
+            0
+        };
+        let samples = ctx.bank.poses[from..clip.end]
+            .iter()
+            .take(count)
+            .chain(ctx.bank.poses[clip].iter().cycle().take(wrap));
+        inst.program.clocks.footsteps(
+            &self.nodes[*i].name,
+            names,
+            samples,
+            inst.mirrored,
+            fraction,
+            advance,
+        );
     }
 }

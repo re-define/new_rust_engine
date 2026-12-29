@@ -1,5 +1,8 @@
 use super::*;
-use crate::{PhysicsBackend, PhysicsBodySpawn, PhysicsThread};
+use crate::{
+    PhysicsBackend, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsSceneQuery,
+    PhysicsThread, QueryFilter,
+};
 use engine_assets::ColliderShape;
 use engine_core::time::{EngineClock, FrameInput};
 use std::time::Duration;

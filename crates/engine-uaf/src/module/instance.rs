@@ -172,7 +172,6 @@ impl UafModuleInstance {
                 run_count: 0,
             });
         }
-        self.init_state = ModuleInitState::BindingTasks;
         self.init_state = ModuleInitState::FirstUpdate;
         self.enabled = self.init_method != ModuleInitMethod::None;
     }
@@ -337,16 +336,7 @@ impl UafModuleInstance {
         static INIT_TRACE_NAME: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
         static WT_TRACE_NAME: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
 
-        if !self.tick_functions[idx].pre_execute_tasks.is_empty() {
-            let mut pre_tasks = std::mem::take(&mut self.tick_functions[idx].pre_execute_tasks);
-            for task in pre_tasks.drain(..) {
-                let mut ctx = self.make_context(&compiled.name, tick_group, dt);
-                task(&mut ctx);
-            }
-            if self.tick_functions[idx].pre_execute_tasks.is_empty() {
-                self.tick_functions[idx].pre_execute_tasks = pre_tasks;
-            }
-        }
+        self.drain_event_tasks(idx, TaskRunLocation::Before, &compiled.name, tick_group, dt);
 
         if compiled.is_first_user_event {
             if compiled.runs_initialize && self.init_state == ModuleInitState::FirstUpdate {
@@ -372,21 +362,41 @@ impl UafModuleInstance {
             handler(&compiled.name, &mut ctx);
         }
 
-        if !self.tick_functions[idx].post_execute_tasks.is_empty() {
-            let mut post_tasks = std::mem::take(&mut self.tick_functions[idx].post_execute_tasks);
-            for task in post_tasks.drain(..) {
-                let mut ctx = self.make_context(&compiled.name, tick_group, dt);
-                task(&mut ctx);
-            }
-            if self.tick_functions[idx].post_execute_tasks.is_empty() {
-                self.tick_functions[idx].post_execute_tasks = post_tasks;
-            }
-        }
+        self.drain_event_tasks(idx, TaskRunLocation::After, &compiled.name, tick_group, dt);
 
         self.tick_functions[idx].run_count += 1;
 
         if compiled.is_last_user_event {
             self.end_tick();
+        }
+    }
+
+    fn drain_event_tasks(
+        &mut self,
+        idx: usize,
+        location: TaskRunLocation,
+        event_name: &str,
+        tick_group: TickGroup,
+        dt: f32,
+    ) {
+        let queue = match location {
+            TaskRunLocation::Before => &mut self.tick_functions[idx].pre_execute_tasks,
+            TaskRunLocation::After => &mut self.tick_functions[idx].post_execute_tasks,
+        };
+        if queue.is_empty() {
+            return;
+        }
+        let mut tasks = std::mem::take(queue);
+        for task in tasks.drain(..) {
+            let mut ctx = self.make_context(event_name, tick_group, dt);
+            task(&mut ctx);
+        }
+        let queue = match location {
+            TaskRunLocation::Before => &mut self.tick_functions[idx].pre_execute_tasks,
+            TaskRunLocation::After => &mut self.tick_functions[idx].post_execute_tasks,
+        };
+        if queue.is_empty() {
+            *queue = tasks;
         }
     }
 

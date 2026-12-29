@@ -8,7 +8,6 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    thread,
 };
 
 impl WorkerPool {
@@ -31,10 +30,7 @@ impl WorkerPool {
             default_priority,
             _scope: PhantomData,
         };
-        let guard = ScopeBarrierGuard {
-            shared: &self.shared,
-            latch: Arc::clone(&latch),
-        };
+        let guard = ScopeBarrierGuard::new(&self.shared, &latch);
         let result = f(&scope);
         drop(guard);
         if let Some(panic) = latch.take_panic() {
@@ -62,11 +58,12 @@ impl WorkerPool {
         if len == 0 {
             return;
         }
-        let slots = self.total_slots().max(1);
-        let target_chunks = slots.saturating_mul(4).max(1);
+        let slots = self.total_slots();
+        debug_assert!(slots >= 1);
+        let target_chunks = slots.saturating_mul(4);
         let grain = min_chunk.max(1).max(len.div_ceil(target_chunks));
         let chunk_count = len.div_ceil(grain);
-        let worker_tasks = slots.min(chunk_count).max(1);
+        let worker_tasks = slots.min(chunk_count);
         let next_chunk = AtomicUsize::new(0);
         let next_ref = &next_chunk;
         let frame = self.shared.frame.load(Ordering::Relaxed);
@@ -119,7 +116,7 @@ impl WorkerPool {
         let f_ref = &f;
         let trace = &self.trace;
         self.scope_with_priority(priority, |s| {
-            s.spawn_batch_with_priority(
+            s.spawn_exact_batch_with_priority(
                 priority,
                 items.chunks_mut(step).map(|chunk| {
                     move |_| {
@@ -152,30 +149,8 @@ impl WorkerPool {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        let grain = items.len().div_ceil(self.total_slots()).max(1);
-        let chunk_count = items.len().div_ceil(grain);
-        let frame = self.shared.frame.load(Ordering::Relaxed);
-        let mut slots: Vec<Option<Result<R, E>>> = (0..chunk_count).map(|_| None).collect();
-        let f_ref = &f;
-        let trace = &self.trace;
-        self.scope_with_priority(priority, |s| {
-            s.spawn_batch_with_priority(
-                priority,
-                items
-                    .chunks(grain)
-                    .zip(slots.iter_mut())
-                    .map(|(chunk, slot)| {
-                        move |ctx| {
-                            let _span = trace.frame(frame).span("Job", "map_chunks");
-                            *slot = Some(f_ref(chunk, ctx));
-                        }
-                    }),
-            );
-        });
-        slots
-            .into_iter()
-            .map(|opt| opt.expect("every chunk slot populated"))
-            .collect()
+        let grain = items.len().div_ceil(self.total_slots());
+        self.try_map_iter_with_priority(priority, "map_chunks", items.chunks(grain), f)
     }
 
     /// Process disjoint mutable items in parallel, preserving order and propagating errors.
@@ -193,19 +168,35 @@ impl WorkerPool {
         items: &mut [T],
         f: impl Fn(&mut T, TaskContext) -> Result<R, E> + Sync,
     ) -> Result<Vec<R>, E> {
-        if items.is_empty() {
+        self.try_map_iter_with_priority(priority, "map_mut", items.iter_mut(), f)
+    }
+
+    fn try_map_iter_with_priority<Item, R, E>(
+        &self,
+        priority: JobPriority,
+        span_name: &'static str,
+        items: impl ExactSizeIterator<Item = Item>,
+        f: impl Fn(Item, TaskContext) -> Result<R, E> + Sync,
+    ) -> Result<Vec<R>, E>
+    where
+        Item: Send,
+        R: Send,
+        E: Send,
+    {
+        let len = items.len();
+        if len == 0 {
             return Ok(Vec::new());
         }
         let frame = self.shared.frame.load(Ordering::Relaxed);
-        let mut slots: Vec<Option<Result<R, E>>> = (0..items.len()).map(|_| None).collect();
+        let mut slots: Vec<Option<Result<R, E>>> = (0..len).map(|_| None).collect();
         let f_ref = &f;
         let trace = &self.trace;
         self.scope_with_priority(priority, |s| {
-            s.spawn_batch_with_priority(
+            s.spawn_exact_batch_with_priority(
                 priority,
-                items.iter_mut().zip(slots.iter_mut()).map(|(item, slot)| {
+                items.zip(slots.iter_mut()).map(|(item, slot)| {
                     move |ctx| {
-                        let _span = trace.frame(frame).span("Job", "map_mut");
+                        let _span = trace.frame(frame).span("Job", span_name);
                         *slot = Some(f_ref(item, ctx));
                     }
                 }),
@@ -213,7 +204,7 @@ impl WorkerPool {
         });
         slots
             .into_iter()
-            .map(|opt| opt.expect("every item slot populated"))
+            .map(|opt| opt.expect("every output slot populated"))
             .collect()
     }
 }
@@ -262,43 +253,25 @@ impl ScopeLatch {
 
     /// Block until `remaining == 0`. If called on a worker belonging to `shared`, actively pumps
     /// pool jobs using its own exclusive `worker_index` to guarantee zero nested deadlocks.
-    pub(crate) fn wait(&self, shared: &PoolShared) {
-        if self.remaining.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        if let Some(worker_index) = shared.current_worker_index() {
-            let mut cursor = worker_index.wrapping_add(1);
-            while self.remaining.load(Ordering::Acquire) > 0 {
-                if let Some(job) = shared.pop_for_nested(worker_index, &mut cursor) {
-                    shared.execute_job(worker_index, job);
-                } else {
-                    std::hint::spin_loop();
-                    if self.remaining.load(Ordering::Acquire) > 0 {
-                        thread::yield_now();
-                    }
-                }
-            }
-            return;
-        }
-        // External thread (GT/RT): short adaptive spin then park on Condvar so workers keep
-        // exclusive ownership of `0..worker_count` indices.
-        for _ in 0..shared.spin_iters {
-            if self.remaining.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            std::hint::spin_loop();
-        }
-        let mut guard = self.done_lock.lock();
-        while self.remaining.load(Ordering::Acquire) > 0 {
-            self.done_cv.wait(&mut guard);
-        }
+    fn wait(&self, shared: &PoolShared) {
+        shared.wait_until(
+            || self.remaining.load(Ordering::Acquire) == 0,
+            &self.done_lock,
+            &self.done_cv,
+        );
     }
 }
 
 /// Unconditional RAII barrier ensuring all scoped jobs complete before borrowed references drop.
-struct ScopeBarrierGuard<'a> {
+pub(crate) struct ScopeBarrierGuard<'a> {
     shared: &'a PoolShared,
-    latch: Arc<ScopeLatch>,
+    latch: &'a ScopeLatch,
+}
+
+impl<'a> ScopeBarrierGuard<'a> {
+    pub(crate) fn new(shared: &'a PoolShared, latch: &'a ScopeLatch) -> Self {
+        Self { shared, latch }
+    }
 }
 
 impl Drop for ScopeBarrierGuard<'_> {
@@ -336,16 +309,11 @@ impl<'scope, 'env> JobScope<'scope, 'env> {
         &self,
         priority: JobPriority,
         count: usize,
-        mut make: impl FnMut(usize) -> F,
+        make: impl FnMut(usize) -> F,
     ) where
         F: FnOnce(TaskContext) + Send + 'scope,
     {
-        if count == 0 {
-            return;
-        }
-        self.latch.add(count);
-        self.shared
-            .enqueue_batch_local_or_global((0..count).map(|i| self.wrap_job(priority, make(i))));
+        self.spawn_exact_batch_with_priority(priority, (0..count).map(make));
     }
 
     /// Enqueue a batch of scoped jobs before issuing a single coalesced worker wake (`wake_all`).
@@ -365,6 +333,22 @@ impl<'scope, 'env> JobScope<'scope, 'env> {
         }
         self.latch.add(boxed.len());
         self.shared.enqueue_batch_local_or_global(boxed);
+    }
+
+    fn spawn_exact_batch_with_priority<F>(
+        &self,
+        priority: JobPriority,
+        jobs: impl ExactSizeIterator<Item = F>,
+    ) where
+        F: FnOnce(TaskContext) + Send + 'scope,
+    {
+        let count = jobs.len();
+        if count == 0 {
+            return;
+        }
+        self.latch.add(count);
+        self.shared
+            .enqueue_batch_local_or_global(jobs.map(|f| self.wrap_job(priority, f)));
     }
 
     fn wrap_job(

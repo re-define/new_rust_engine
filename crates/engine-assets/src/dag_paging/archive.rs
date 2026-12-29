@@ -302,22 +302,22 @@ pub fn load_or_bake_paged_dag_metadata(
     allow_voxels: bool,
     cache_dir: Option<&Path>,
 ) -> Option<(PagedDagMetadata, bool)> {
-    let hash = compute_paged_dag_hash(mesh, allow_voxels);
-    if let Some(dir) = cache_dir {
-        let path = dir.join(paged_dag_cache_filename(hash));
-        if let Some(meta) = PagedDagMetadata::load_from_file(&path) {
-            return Some((meta, true));
-        }
-        let dag = bake_mesh_dag_bvh(mesh, allow_voxels)?;
-        let paged = pack_dag_into_pages(mesh, &dag);
-        if paged.write_to_file(&path).is_ok()
-            && let Some(meta) = PagedDagMetadata::load_from_file(&path)
-        {
-            return Some((meta, false));
-        }
-        return Some((paged.into_in_memory_metadata(), false));
+    let path = cache_dir.map(|dir| {
+        let hash = compute_paged_dag_hash(mesh, allow_voxels);
+        dir.join(paged_dag_cache_filename(hash))
+    });
+    if let Some(path) = &path
+        && let Some(meta) = PagedDagMetadata::load_from_file(path)
+    {
+        return Some((meta, true));
     }
     let dag = bake_mesh_dag_bvh(mesh, allow_voxels)?;
     let paged = pack_dag_into_pages(mesh, &dag);
+    if let Some(path) = &path
+        && paged.write_to_file(path).is_ok()
+        && let Some(meta) = PagedDagMetadata::load_from_file(path)
+    {
+        return Some((meta, false));
+    }
     Some((paged.into_in_memory_metadata(), false))
 }

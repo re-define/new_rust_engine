@@ -93,6 +93,12 @@ pub(crate) fn shortest_yaw_delta(from: glam::Quat, to: glam::Quat) -> f32 {
     dyaw
 }
 
+#[inline]
+pub(crate) fn quat_delta_scaled_axis(from: glam::Quat, to: glam::Quat) -> glam::Vec3 {
+    let dq = (from * to.conjugate()).normalize();
+    if dq.w < 0.0 { -dq } else { dq }.to_scaled_axis()
+}
+
 #[cfg(test)]
 #[path = "../tests/support/motion.rs"]
 mod test_motion;

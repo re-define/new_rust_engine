@@ -304,86 +304,11 @@ impl Schema {
         normalize: bool,
         bank: &MotionBank,
     ) -> Result<(Self, Vec<f32>)> {
-        use Feature::*;
         ensure!(
             !channels.is_empty() && !bank.poses.is_empty(),
             "no features or poses to index"
         );
-        let mut feet = false;
-        let mut size = 0;
-        let mut bound = Vec::with_capacity(channels.len());
-        for ch in channels {
-            ensure!(
-                ch.weight.is_finite() && ch.weight > 0.,
-                "expected positive channel weight"
-            );
-            let mut joint = 0;
-            let count = match &ch.feature {
-                TrajectoryPosition { time_s, axes }
-                | TrajectoryHeading { time_s, axes }
-                | TrajectoryVelocity { time_s, axes } => {
-                    ensure!(
-                        (0.0..=TIMES[2]).contains(time_s) && !axes.indices().contains(&1),
-                        "invalid trajectory horizon or vertical axis"
-                    );
-                    axes.indices().len()
-                }
-                FootPosition { axes, .. } | FootVelocity { axes, .. } => {
-                    feet = true;
-                    axes.indices().len()
-                }
-                Hip { axes } => axes.indices().len(),
-                BoneRotation { bone } => {
-                    joint = bank
-                        .abstract_skeleton
-                        .label_binding
-                        .resolve_bone_index(bone, &bank.bone_names)
-                        .with_context(|| format!("unknown pose search bone or label '{bone}'"))?;
-                    6
-                }
-                BonePosition { bone, axes } => {
-                    joint = bank
-                        .abstract_skeleton
-                        .label_binding
-                        .resolve_bone_index(bone, &bank.bone_names)
-                        .with_context(|| format!("unknown pose search bone or label '{bone}'"))?;
-                    axes.indices().len()
-                }
-                VariableFloat {
-                    name,
-                    default,
-                    clip_values,
-                } => {
-                    ensure!(
-                        !name.trim().is_empty()
-                            && default.is_finite()
-                            && clip_values.values().all(|v| v.is_finite()),
-                        "invalid variable_float channel '{name}'"
-                    );
-                    1
-                }
-                VariableBool { name, .. } => {
-                    ensure!(
-                        !name.trim().is_empty(),
-                        "invalid variable_bool channel '{name}'"
-                    );
-                    1
-                }
-                Phase => 2,
-                Speed => 1,
-            };
-            ensure!(
-                size + count <= MAX_DIMS,
-                "pose search exceeds {MAX_DIMS} dimensions"
-            );
-            bound.push(Bound {
-                source: ch.feature,
-                range: size..size + count,
-                joint,
-                weight: ch.weight,
-            });
-            size += count;
-        }
+        let (bound, size, feet) = bind_channels(channels, bank)?;
         let mut matrix = vec![
             0.;
             bank.poses
@@ -410,36 +335,7 @@ impl Schema {
             matrix.iter().all(|v| v.is_finite()),
             "invalid pose features"
         );
-        // Shared channel variance keeps the three axes of one vector in the
-        // same coordinate system and lets databases compare costs directly.
-        let mut gain = vec![0.; size];
-        let mut variance = vec![0.; size];
-        if normalize {
-            let mut mean = vec![0.; size];
-            for (i, row) in matrix.chunks_exact(size).enumerate() {
-                for (j, &x) in row.iter().enumerate() {
-                    let d = x as f64 - mean[j];
-                    mean[j] += d / (i + 1) as f64;
-                    variance[j] += d * (x as f64 - mean[j]);
-                }
-            }
-        }
-        for ch in &bound {
-            let dims = ch.range.len() as f64;
-            let var =
-                variance[ch.range.clone()].iter().sum::<f64>() / (bank.poses.len() as f64 * dims);
-            let scale = if var > 1e-8 { var } else { 1. };
-            gain[ch.range.clone()].fill(((ch.weight as f64 / (dims * scale)).sqrt()) as f32);
-        }
-        for row in matrix.chunks_exact_mut(size) {
-            for (x, w) in row.iter_mut().zip(&gain) {
-                *x *= w;
-            }
-        }
-        ensure!(
-            matrix.iter().all(|v| v.is_finite()),
-            "pose normalization overflow"
-        );
+        let gain = normalize_matrix(&bound, normalize, bank.poses.len(), size, &mut matrix)?;
         Ok((
             Self {
                 channels: bound,
@@ -499,6 +395,125 @@ impl Schema {
             .map(|c| distance(&query[c.range.clone()], &row[c.range.clone()]) as f32)
             .collect()
     }
+}
+
+fn bind_channels(channels: Vec<Channel>, bank: &MotionBank) -> Result<(Vec<Bound>, usize, bool)> {
+    use Feature::*;
+    let mut feet = false;
+    let mut size = 0;
+    let mut bound = Vec::with_capacity(channels.len());
+    for ch in channels {
+        ensure!(
+            ch.weight.is_finite() && ch.weight > 0.,
+            "expected positive channel weight"
+        );
+        let mut joint = 0;
+        let count = match &ch.feature {
+            TrajectoryPosition { time_s, axes }
+            | TrajectoryHeading { time_s, axes }
+            | TrajectoryVelocity { time_s, axes } => {
+                ensure!(
+                    (0.0..=TIMES[2]).contains(time_s) && !axes.indices().contains(&1),
+                    "invalid trajectory horizon or vertical axis"
+                );
+                axes.indices().len()
+            }
+            FootPosition { axes, .. } | FootVelocity { axes, .. } => {
+                feet = true;
+                axes.indices().len()
+            }
+            Hip { axes } => axes.indices().len(),
+            BoneRotation { bone } => {
+                joint = bank
+                    .abstract_skeleton
+                    .label_binding
+                    .resolve_bone_index(bone, &bank.bone_names)
+                    .with_context(|| format!("unknown pose search bone or label '{bone}'"))?;
+                6
+            }
+            BonePosition { bone, axes } => {
+                joint = bank
+                    .abstract_skeleton
+                    .label_binding
+                    .resolve_bone_index(bone, &bank.bone_names)
+                    .with_context(|| format!("unknown pose search bone or label '{bone}'"))?;
+                axes.indices().len()
+            }
+            VariableFloat {
+                name,
+                default,
+                clip_values,
+            } => {
+                ensure!(
+                    !name.trim().is_empty()
+                        && default.is_finite()
+                        && clip_values.values().all(|v| v.is_finite()),
+                    "invalid variable_float channel '{name}'"
+                );
+                1
+            }
+            VariableBool { name, .. } => {
+                ensure!(
+                    !name.trim().is_empty(),
+                    "invalid variable_bool channel '{name}'"
+                );
+                1
+            }
+            Phase => 2,
+            Speed => 1,
+        };
+        ensure!(
+            size + count <= MAX_DIMS,
+            "pose search exceeds {MAX_DIMS} dimensions"
+        );
+        bound.push(Bound {
+            source: ch.feature,
+            range: size..size + count,
+            joint,
+            weight: ch.weight,
+        });
+        size += count;
+    }
+    Ok((bound, size, feet))
+}
+
+fn normalize_matrix(
+    bound: &[Bound],
+    normalize: bool,
+    pose_count: usize,
+    size: usize,
+    matrix: &mut [f32],
+) -> Result<Vec<f32>> {
+    // Shared channel variance keeps the three axes of one vector in the
+    // same coordinate system and lets databases compare costs directly.
+    let mut gain = vec![0.; size];
+    let mut variance = vec![0.; size];
+    if normalize {
+        let mut mean = vec![0.; size];
+        for (i, row) in matrix.chunks_exact(size).enumerate() {
+            for (j, &x) in row.iter().enumerate() {
+                let d = x as f64 - mean[j];
+                mean[j] += d / (i + 1) as f64;
+                variance[j] += d * (x as f64 - mean[j]);
+            }
+        }
+    }
+    for ch in bound {
+        let dims = ch.range.len() as f64;
+        let var = variance[ch.range.clone()].iter().sum::<f64>() / (pose_count as f64 * dims);
+        let scale = if var > 1e-8 { var } else { 1. };
+        gain[ch.range.clone()].fill(((ch.weight as f64 / (dims * scale)).sqrt()) as f32);
+    }
+    for row in matrix.chunks_exact_mut(size) {
+        for (x, w) in row.iter_mut().zip(&gain) {
+            *x *= w;
+        }
+    }
+    ensure!(
+        matrix.iter().all(|v| v.is_finite()),
+        "pose normalization overflow"
+    );
+    Ok(gain)
 }
 fn phase(bank: &MotionBank, sample: usize, fraction: f32) -> f32 {
     let range = &bank.clips[bank.clip_by_sample[sample]].0;

@@ -49,6 +49,26 @@ fn page_has_wind(page: &FastGeoPage) -> bool {
 }
 
 impl FastGeoRegistry {
+    fn add_page_stats(&mut self, page: &FastGeoPage) {
+        self.total_instances += page.total_instance_count();
+        self.total_colliders += page.colliders.len();
+        self.total_clusters += page.cluster_count();
+        self.total_compressed_clusters += page.compressed_cluster_count();
+        if page_has_wind(page) {
+            self.wind_pages += 1;
+        }
+    }
+
+    fn sub_page_stats(&mut self, old: &FastGeoPage) {
+        self.total_instances -= old.total_instance_count();
+        self.total_colliders -= old.colliders.len();
+        self.total_clusters -= old.cluster_count();
+        self.total_compressed_clusters -= old.compressed_cluster_count();
+        if page_has_wind(old) {
+            self.wind_pages = self.wind_pages.saturating_sub(1);
+        }
+    }
+
     pub fn mount(&mut self, page: Arc<FastGeoPage>) -> [Option<FastGeoDelta>; 2] {
         let key = page.key();
         if let Some(existing) = self.pages.get(&key)
@@ -58,24 +78,12 @@ impl FastGeoRegistry {
         }
         let mut unmounted = None;
         if let Some(old) = self.pages.remove(&key) {
-            self.total_instances -= old.total_instance_count();
-            self.total_colliders -= old.colliders.len();
-            self.total_clusters -= old.cluster_count();
-            self.total_compressed_clusters -= old.compressed_cluster_count();
-            if page_has_wind(&old) {
-                self.wind_pages = self.wind_pages.saturating_sub(1);
-            }
+            self.sub_page_stats(&old);
             unmounted = Some(FastGeoDelta::Unmounted { key, page: old });
         }
         let mut mounted = None;
         if !page.is_empty() {
-            self.total_instances += page.total_instance_count();
-            self.total_colliders += page.colliders.len();
-            self.total_clusters += page.cluster_count();
-            self.total_compressed_clusters += page.compressed_cluster_count();
-            if page_has_wind(&page) {
-                self.wind_pages += 1;
-            }
+            self.add_page_stats(&page);
             mounted = Some(FastGeoDelta::Mounted {
                 key,
                 page: page.clone(),
@@ -88,13 +96,7 @@ impl FastGeoRegistry {
 
     pub fn unmount(&mut self, key: FastGeoPageKey) -> Option<FastGeoDelta> {
         let old = self.pages.remove(&key)?;
-        self.total_instances -= old.total_instance_count();
-        self.total_colliders -= old.colliders.len();
-        self.total_clusters -= old.cluster_count();
-        self.total_compressed_clusters -= old.compressed_cluster_count();
-        if page_has_wind(&old) {
-            self.wind_pages = self.wind_pages.saturating_sub(1);
-        }
+        self.sub_page_stats(&old);
         self.version = self.version.wrapping_add(1);
         Some(FastGeoDelta::Unmounted { key, page: old })
     }

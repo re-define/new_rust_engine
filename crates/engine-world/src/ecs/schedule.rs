@@ -154,11 +154,28 @@ pub(super) enum Region {
     /// in topological order. Executes wave-free via counter-driven `ScopedJobGraph`.
     TypedDag(Vec<usize>),
 }
-struct Plan {
-    phases: [Waves; Phase::ALL.len()],
-    regions: [Vec<Region>; Phase::ALL.len()],
-    dependencies: Dependencies,
-    levels: Vec<usize>,
+pub(super) struct Plan {
+    pub(super) phases: [Waves; Phase::ALL.len()],
+    pub(super) regions: [Vec<Region>; Phase::ALL.len()],
+    pub(super) dependencies: Dependencies,
+    pub(super) levels: Vec<usize>,
+}
+
+fn format_cycle_error(nodes: &[Node], cycle: &[usize]) -> String {
+    let path = cycle
+        .iter()
+        .map(|&i| {
+            nodes[i]
+                .name
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("system {i}"))
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "ECS dependency cycle in {:?} {}",
+        nodes[cycle[0]].phase,
+        path.join(" -> ")
+    )
 }
 
 #[derive(Default)]
@@ -288,22 +305,9 @@ impl Schedule {
                 }
             }
         }
-        let explicit_order = deps.order().map_err(|cycle| {
-            let path = cycle
-                .iter()
-                .map(|&i| {
-                    nodes[i]
-                        .name
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("system {i}"))
-                })
-                .collect::<Vec<_>>();
-            format!(
-                "ECS dependency cycle in {:?} {}",
-                nodes[cycle[0]].phase,
-                path.join(" -> ")
-            )
-        })?;
+        let explicit_order = deps
+            .order()
+            .map_err(|cycle| format_cycle_error(nodes, &cycle))?;
         let mut histories = std::collections::HashMap::<_, AccessHistory>::new();
         for &i in &explicit_order {
             let phase = nodes[i].phase as usize;
@@ -321,22 +325,9 @@ impl Schedule {
                 }
             }
         }
-        let order = deps.order().map_err(|cycle| {
-            let path = cycle
-                .iter()
-                .map(|&i| {
-                    nodes[i]
-                        .name
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("system {i}"))
-                })
-                .collect::<Vec<_>>();
-            format!(
-                "ECS dependency cycle in {:?} {}",
-                nodes[cycle[0]].phase,
-                path.join(" -> ")
-            )
-        })?;
+        let order = deps
+            .order()
+            .map_err(|cycle| format_cycle_error(nodes, &cycle))?;
         let levels = deps.levels(&order);
         let mut phases: [Waves; Phase::ALL.len()] = Default::default();
         let mut regions: [Vec<Region>; Phase::ALL.len()] = Default::default();

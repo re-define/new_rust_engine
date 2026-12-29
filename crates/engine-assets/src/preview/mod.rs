@@ -16,8 +16,8 @@ pub use engine_telemetry::{
 use glam::{Mat4, Vec3};
 use parking_lot::Mutex;
 use raster::{
-    Framebuffer, MaterialTextures, build_camera, draw_line_3d, draw_studio_grid, linear_to_bgra,
-    rasterize_mesh,
+    Framebuffer, MaterialTextures, PreviewMesh, PreviewStyle, build_camera, draw_line_3d,
+    draw_studio_grid, linear_to_bgra, rasterize_mesh,
 };
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -112,7 +112,20 @@ pub fn render_mesh_preview(
 
     if !positions.is_empty() && indices.len() >= 3 {
         rasterize_mesh(
-            &mut fb, &cam, positions, normals, uvs, indices, mat, &textures, mode, light,
+            &mut fb,
+            &cam,
+            PreviewMesh {
+                positions,
+                normals,
+                uvs,
+                indices,
+            },
+            PreviewStyle {
+                material: mat,
+                textures: &textures,
+                mode,
+                light,
+            },
         );
     }
 
@@ -176,14 +189,18 @@ pub fn render_material_preview(
     rasterize_mesh(
         &mut fb,
         &cam,
-        &mesh.positions,
-        &mesh.normals,
-        &mesh.uvs,
-        &mesh.indices,
-        &mat,
-        &textures,
-        mode,
-        light,
+        PreviewMesh {
+            positions: &mesh.positions,
+            normals: &mesh.normals,
+            uvs: &mesh.uvs,
+            indices: &mesh.indices,
+        },
+        PreviewStyle {
+            material: &mat,
+            textures: &textures,
+            mode,
+            light,
+        },
     );
 
     let tex_count = mat

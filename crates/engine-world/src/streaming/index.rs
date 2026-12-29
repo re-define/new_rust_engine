@@ -223,18 +223,14 @@ impl StreamIndex {
             let search_r = f64::from(plan.search_radius());
             let anchors = [sources.view, sources.predicted, sources.authority];
             for anchor in anchors.into_iter().chain(extra.iter().copied()) {
-                self.lh_grid
-                    .query_sphere(anchor, search_r, &mut self.lh_hits);
-                for &coord in &self.lh_hits {
-                    if let Ok(idx) = self
-                        .cells
-                        .binary_search_by_key(&(coord.z, coord.x, coord.y), |c| {
-                            (c.coord.z, c.coord.x, c.coord.y)
-                        })
-                    {
-                        self.candidates.push(idx);
-                    }
-                }
+                collect_lh_candidates(
+                    &self.lh_grid,
+                    &self.cells,
+                    &mut self.lh_hits,
+                    &mut self.candidates,
+                    anchor,
+                    search_r,
+                );
             }
             for s in weighted_sources {
                 let r_m = if s.radius_override_m > 0.0 {
@@ -242,24 +238,38 @@ impl StreamIndex {
                 } else {
                     search_r
                 };
-                self.lh_grid
-                    .query_sphere(s.position, r_m, &mut self.lh_hits);
-                for &coord in &self.lh_hits {
-                    if let Ok(idx) = self
-                        .cells
-                        .binary_search_by_key(&(coord.z, coord.x, coord.y), |c| {
-                            (c.coord.z, c.coord.x, c.coord.y)
-                        })
-                    {
-                        self.candidates.push(idx);
-                    }
-                }
+                collect_lh_candidates(
+                    &self.lh_grid,
+                    &self.cells,
+                    &mut self.lh_hits,
+                    &mut self.candidates,
+                    s.position,
+                    r_m,
+                );
             }
         }
         self.candidates.sort_unstable();
         self.candidates.dedup();
         for &i in &self.candidates {
             consider(i, &mut self.cells[i]);
+        }
+    }
+}
+
+fn collect_lh_candidates(
+    lh_grid: &LooseHierarchicalGrid<IVec3>,
+    cells: &[Cell],
+    hits: &mut Vec<IVec3>,
+    candidates: &mut Vec<usize>,
+    center: DVec3,
+    radius: f64,
+) {
+    lh_grid.query_sphere(center, radius, hits);
+    for &coord in hits.iter() {
+        if let Ok(idx) = cells.binary_search_by_key(&(coord.z, coord.x, coord.y), |c| {
+            (c.coord.z, c.coord.x, c.coord.y)
+        }) {
+            candidates.push(idx);
         }
     }
 }

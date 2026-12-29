@@ -2,8 +2,8 @@
 //! layered-move proposal mixing, and step-report recording.
 
 use super::{
-    GraphStep, MotionSources, MoverComponent, MoverInputCmd, ProposedMove, RootMotionDelta,
-    StepReport, TrajectoryPrediction,
+    GraphStep, MotionSources, MoverComponent, MoverInputCmd, MoverSyncState, ProposedMove,
+    RootMotionDelta, StepReport, TrajectoryPrediction, add_opt_root_motion, add_root_motion,
 };
 use crate::TraversalPath;
 use crate::layered::LayerFlags;
@@ -13,8 +13,44 @@ use crate::transitions::{MAX_SUBSTEP_REFUNDS, TransitionEvalResult};
 use engine_physics::PhysicsSceneQuery;
 use glam::{DVec3, Quat, Vec3};
 
+struct CachedPrediction {
+    prediction: TrajectoryPrediction,
+    mode: ModeId,
+    grounded: bool,
+    velocity: Vec3,
+    orientation: Quat,
+}
+
+impl CachedPrediction {
+    fn capture(prediction: TrajectoryPrediction, state: &MoverSyncState) -> Self {
+        Self {
+            prediction,
+            mode: state.active_mode,
+            grounded: state.grounded,
+            velocity: state.velocity,
+            orientation: state.orientation,
+        }
+    }
+
+    fn is_valid_for(&self, state: &MoverSyncState) -> bool {
+        !self.prediction.analysis.wall_deflected
+            && state.active_mode == self.mode
+            && state.grounded == self.grounded
+            && (state.velocity - self.velocity).length_squared() < 0.04
+            && state.orientation.dot(self.orientation).abs() > 0.999
+    }
+}
+
+struct RefundLoopOutcome {
+    total_proposed: RootMotionDelta,
+    first_graph_motion: Option<(RootMotionDelta, bool)>,
+    cached_prediction: Option<CachedPrediction>,
+    refunded: bool,
+}
+
 impl MoverComponent {
     fn apply_support_carry(&mut self, query: Option<&dyn PhysicsSceneQuery>, dt: f32) {
+        debug_assert!(dt >= 1e-4);
         let (Some(support), Some(q)) = (self.state.support, query) else {
             self.blackboard.relative_base = None;
             return;
@@ -23,8 +59,8 @@ impl MoverComponent {
             self.blackboard.relative_base = None;
             return;
         };
-        let base_vel = carry.as_vec3() / dt.max(1e-4);
-        let base_yaw_rate = yaw_delta / dt.max(1e-4);
+        let base_vel = carry.as_vec3() / dt;
+        let base_yaw_rate = yaw_delta / dt;
         self.blackboard.relative_base = Some(RelativeBaseAnchor {
             support,
             base_velocity: base_vel,
@@ -48,6 +84,20 @@ impl MoverComponent {
             self.state.orientation =
                 (Quat::from_rotation_y(yaw_delta) * self.state.orientation).normalize();
         }
+    }
+
+    /// Consume any cached moving-platform base anchor, adding its horizontal velocity to the
+    /// character and returning its non-negative upward lift velocity (`BasedMovementUtils`).
+    fn inherit_moving_base_horizontal(&mut self) -> f32 {
+        if !self.inherit_moving_base_velocity {
+            return 0.0;
+        }
+        let Some(base) = self.blackboard.relative_base.take() else {
+            return 0.0;
+        };
+        self.state.velocity.x += base.base_velocity.x;
+        self.state.velocity.z += base.base_velocity.z;
+        base.base_velocity.y.max(0.0)
     }
 
     fn apply_instant_effects(&mut self) {
@@ -112,14 +162,56 @@ impl MoverComponent {
         });
         let step_start = (self.state.position, self.state.orientation);
 
-        // UE6-modeled `RemainingMs` substep refund loop (up to `MAX_SUBSTEP_REFUNDS = 3` intra-tick
-        // mode handoffs per 16.67 ms fixed tick, strictly conserving total simulated time `dt`).
+        let outcome = self.run_refund_loop(input, query, sources, dt, traversing);
+
+        if traversing {
+            self.events.traversal_root.translation +=
+                (self.state.position - step_start.0).as_vec3();
+            self.events.traversal_root.yaw_delta += outcome.total_proposed.yaw_delta;
+        }
+
+        self.trajectory_history.push(
+            self.state.position,
+            self.state.orientation,
+            self.state.velocity,
+            dt,
+        );
+
+        self.record_step_report(
+            step_start,
+            (traversal, traversal_phase),
+            outcome.first_graph_motion,
+            input.warped_root_motion,
+            outcome.total_proposed,
+        );
+        want_prediction.then(|| {
+            if !outcome.refunded
+                && !traversing
+                && let Some(cached) = outcome.cached_prediction
+                && cached.is_valid_for(&self.state)
+            {
+                cached.prediction
+            } else {
+                self.predict_with_query(input, query)
+            }
+        })
+    }
+
+    /// UE6-modeled `RemainingMs` substep refund loop (up to `MAX_SUBSTEP_REFUNDS = 3` intra-tick
+    /// mode handoffs per 16.67 ms fixed tick, strictly conserving total simulated time `dt`).
+    fn run_refund_loop(
+        &mut self,
+        input: &MoverInputCmd,
+        query: Option<&dyn PhysicsSceneQuery>,
+        sources: &mut MotionSources<'_>,
+        dt: f32,
+        traversing: bool,
+    ) -> RefundLoopOutcome {
         let mut remaining_dt = dt;
         let mut refunds = 0u8;
         let mut total_proposed = RootMotionDelta::default();
         let mut first_graph_motion: Option<(RootMotionDelta, bool)> = None;
-        let mut cached_graph_prediction: Option<(TrajectoryPrediction, ModeId, bool, Vec3, Quat)> =
-            None;
+        let mut cached_prediction: Option<CachedPrediction> = None;
         let mut was_grounded = self.state.grounded;
 
         loop {
@@ -130,10 +222,7 @@ impl MoverComponent {
                 }
             }
 
-            let pre_mode = self.state.active_mode;
-            let pre_grounded = self.state.grounded;
-            let pre_vel = self.state.velocity;
-            let pre_rot = self.state.orientation;
+            let pre_state = self.state;
             let (proposed, graph_motion, graph_pred) = self.propose_move(
                 input,
                 sources,
@@ -144,14 +233,10 @@ impl MoverComponent {
             );
             if refunds == 0 {
                 first_graph_motion = graph_motion;
-                if let Some(pred) = graph_pred {
-                    cached_graph_prediction =
-                        Some((pred, pre_mode, pre_grounded, pre_vel, pre_rot));
-                }
+                cached_prediction =
+                    graph_pred.map(|pred| CachedPrediction::capture(pred, &pre_state));
             }
-            let slice_prop = proposed.delta(remaining_dt);
-            total_proposed.translation += slice_prop.translation;
-            total_proposed.yaw_delta += slice_prop.yaw_delta;
+            add_root_motion(&mut total_proposed, proposed.delta(remaining_dt));
 
             let (total_delta, relevant_delta, landing_toi) = self.sweep_and_slide(
                 proposed.linear_velocity * remaining_dt,
@@ -176,16 +261,10 @@ impl MoverComponent {
             );
 
             // Departing moving-platform walk-off momentum inheritance (`BasedMovementUtils`).
-            if was_grounded
-                && !self.state.grounded
-                && !traversing
-                && self.inherit_moving_base_velocity
-                && let Some(base) = self.blackboard.relative_base.take()
-            {
-                self.state.velocity.x += base.base_velocity.x;
-                self.state.velocity.z += base.base_velocity.z;
-                if base.base_velocity.y > 0.0 {
-                    self.state.velocity.y += base.base_velocity.y;
+            if was_grounded && !self.state.grounded && !traversing {
+                let upward_lift = self.inherit_moving_base_horizontal();
+                if upward_lift > 0.0 {
+                    self.state.velocity.y += upward_lift;
                 }
             }
 
@@ -209,42 +288,12 @@ impl MoverComponent {
             break;
         }
 
-        if traversing {
-            self.events.traversal_root.translation +=
-                (self.state.position - step_start.0).as_vec3();
-            self.events.traversal_root.yaw_delta += total_proposed.yaw_delta;
-        }
-
-        self.trajectory_history.push(
-            self.state.position,
-            self.state.orientation,
-            self.state.velocity,
-            dt,
-        );
-
-        self.record_step_report(
-            step_start,
-            (traversal, traversal_phase),
-            first_graph_motion,
-            input.warped_root_motion,
+        RefundLoopOutcome {
             total_proposed,
-        );
-        want_prediction.then(|| {
-            if refunds == 0
-                && !traversing
-                && let Some((pred, pre_mode, pre_grounded, pre_vel, pre_rot)) =
-                    cached_graph_prediction
-                && !pred.analysis.wall_deflected
-                && self.state.active_mode == pre_mode
-                && self.state.grounded == pre_grounded
-                && (self.state.velocity - pre_vel).length_squared() < 0.04
-                && self.state.orientation.dot(pre_rot).abs() > 0.999
-            {
-                pred
-            } else {
-                self.predict_with_query(input, query)
-            }
-        })
+            first_graph_motion,
+            cached_prediction,
+            refunded: refunds > 0,
+        }
     }
 
     fn try_consume_jump(&mut self, input: &MoverInputCmd, was_grounded: bool) {
@@ -259,15 +308,11 @@ impl MoverComponent {
             self.state.jumps.max(1)
         };
         if used < self.max_jumps {
-            let mut upward_lift = 0.0f32;
-            if was_grounded
-                && self.inherit_moving_base_velocity
-                && let Some(base) = self.blackboard.relative_base.take()
-            {
-                self.state.velocity.x += base.base_velocity.x;
-                self.state.velocity.z += base.base_velocity.z;
-                upward_lift = base.base_velocity.y.max(0.0);
-            }
+            let upward_lift = if was_grounded {
+                self.inherit_moving_base_horizontal()
+            } else {
+                0.0
+            };
             self.state.jumps = used + 1;
             self.state.velocity.y = self.jump_speed + upward_lift;
             self.state.grounded = false;
@@ -395,9 +440,7 @@ impl MoverComponent {
             yaw_delta: forward.x.atan2(forward.z),
         };
         if graph_motion.is_some() {
-            let total = self.events.motion_root.get_or_insert_with(Default::default);
-            total.translation += accepted.translation;
-            total.yaw_delta += accepted.yaw_delta;
+            add_opt_root_motion(&mut self.events.motion_root, accepted);
         }
         self.frame.player.accepted = accepted;
         self.frame.reports.push(StepReport {

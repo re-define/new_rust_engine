@@ -7,12 +7,12 @@
 use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use engine_gpu_abi as layout;
 mod spirv;
 mod structs;
 
@@ -96,13 +96,10 @@ impl ShaderTarget {
 /// Write the shared `engine_layout.slang` header into `out_dir` directly from
 /// [`engine_gpu_abi::ALL_SLANG_TABLES`].
 fn write_engine_layout(out_dir: &Path) {
-    let header: String = layout::ALL_SLANG_TABLES
-        .iter()
-        .copied()
-        .flatten()
-        .copied()
-        .map(|(name, value)| format!("static const uint {name} = {value}u;\n"))
-        .collect();
+    let mut header = String::new();
+    for &(name, value) in engine_gpu_abi::ALL_SLANG_TABLES.iter().copied().flatten() {
+        writeln!(header, "static const uint {name} = {value}u;").unwrap();
+    }
     fs::write(out_dir.join("engine_layout.slang"), header).expect("write shared GPU layout");
 }
 
@@ -212,8 +209,7 @@ pub fn compile_crate_shaders(targets: &[ShaderTarget]) {
         .and_then(|n| n.parse::<usize>().ok())
         .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
         .unwrap_or(1)
-        .max(1)
-        .min(targets.len().max(1));
+        .clamp(1, targets.len().max(1));
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
@@ -232,10 +228,12 @@ pub fn compile_crate_shaders(targets: &[ShaderTarget]) {
     let mut code = String::new();
     for (idx, t) in targets.iter().enumerate() {
         let push_bytes = push_sizes[idx].load(Ordering::Relaxed);
-        code.push_str(&format!(
-            "pub const {}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{}\"));\n#[allow(dead_code)]\npub const {}_PUSH_BYTES: usize = {};\n",
+        writeln!(
+            code,
+            "pub const {}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{}\"));\n#[allow(dead_code)]\npub const {}_PUSH_BYTES: usize = {};",
             t.symbol, t.output, t.symbol, push_bytes
-        ));
+        )
+        .unwrap();
     }
     fs::write(out_dir.join("compiled_shaders.rs"), code).unwrap();
 }
@@ -257,16 +255,18 @@ fn compile_target(t: &ShaderTarget, compiler: &OsStr, shader_dir: &Path, out_dir
         .arg(shader_dir)
         .arg("-I")
         .arg(out_dir)
-        .arg("-target")
-        .arg("spirv")
-        .arg("-profile")
-        .arg("spirv_1_6")
-        .arg("-matrix-layout-column-major")
-        .arg("-fvk-use-scalar-layout")
-        .arg("-entry")
-        .arg(t.entry)
-        .arg("-stage")
-        .arg(t.stage)
+        .args([
+            "-target",
+            "spirv",
+            "-profile",
+            "spirv_1_6",
+            "-matrix-layout-column-major",
+            "-fvk-use-scalar-layout",
+            "-entry",
+            t.entry,
+            "-stage",
+            t.stage,
+        ])
         .arg("-o")
         .arg(&dst)
         .status()

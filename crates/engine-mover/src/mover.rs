@@ -24,13 +24,22 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Minimum surface normal Y component considered walkable (~49.5 deg max slope).
-const WALKABLE_FLOOR_NORMAL_Y: f32 = 0.65;
-/// Vertical hover offset used when starting horizontal capsule sweeps above a walkable floor.
-const CAPSULE_SWEEP_HOVER_M: f32 = 0.01;
-/// Shape-cast target skin distance used by `QueryWorld::sweep_capsule_filtered`.
-const SHAPE_CAST_TARGET_DIST_M: f32 = 0.005;
-/// Radius reduction for adjacent-wall rejection during downward floor sweeps (`UFloorQueryUtils`).
-const FLOOR_EDGE_REJECT_M: f32 = 0.04;
+pub(crate) const WALKABLE_FLOOR_NORMAL_Y: f32 = 0.65;
+
+const BTN_JUMP: u8 = 1 << 0;
+const BTN_VAULT: u8 = 1 << 1;
+const BTN_SLIDE: u8 = 1 << 2;
+
+#[inline]
+fn add_root_motion(dst: &mut RootMotionDelta, src: RootMotionDelta) {
+    dst.translation += src.translation;
+    dst.yaw_delta += src.yaw_delta;
+}
+
+#[inline]
+fn add_opt_root_motion(dst: &mut Option<RootMotionDelta>, src: RootMotionDelta) {
+    add_root_motion(dst.get_or_insert_with(Default::default), src);
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MovementEvents {
@@ -142,6 +151,29 @@ struct MovementFrame {
     pending_root: Option<RootMotionDelta>,
 }
 
+impl MovementFrame {
+    fn latch_frame_inputs(&mut self, input: &MoverInputCmd) {
+        if let Some(command) = input.animation {
+            self.player.pending = Some(command);
+        }
+        let buttons = (u8::from(input.jump_pressed) * BTN_JUMP)
+            | (u8::from(input.vault_pressed) * BTN_VAULT)
+            | (u8::from(input.slide_pressed) * BTN_SLIDE);
+        self.pending_buttons |= buttons & !self.last_buttons;
+        self.last_buttons = buttons;
+        if let Some(delta) = input.warped_root_motion {
+            add_opt_root_motion(&mut self.pending_root, delta);
+        }
+    }
+
+    fn take_step_buttons(&mut self, cmd: &mut MoverInputCmd) {
+        cmd.jump_pressed = self.pending_buttons & BTN_JUMP != 0;
+        cmd.vault_pressed = self.pending_buttons & BTN_VAULT != 0;
+        cmd.slide_pressed = self.pending_buttons & BTN_SLIDE != 0;
+        self.pending_buttons = 0;
+    }
+}
+
 /// Mover 2.0 controller instance bound to a movable entity.
 #[derive(Clone)]
 pub struct MoverComponent {
@@ -246,16 +278,7 @@ impl MoverComponent {
 
     /// Cancel an active modifier by [`ModifierHandle`].
     pub fn cancel_modifier(&mut self, handle: ModifierHandle) -> bool {
-        if let Some(pos) = self.modifiers.iter().position(|m| m.handle == handle) {
-            let mut active = self.modifiers.remove(pos);
-            active
-                .modifier
-                .on_end(&mut self.state, &mut self.blackboard);
-            self.refresh_modifier_blackboard();
-            true
-        } else {
-            false
-        }
+        self.cancel_modifiers_where(|m| m.handle == handle) > 0
     }
 
     fn retire_modifiers(
@@ -449,70 +472,57 @@ impl MoverComponent {
             return self.frame.prediction;
         }
         self.clear_step_events();
-        if let Some(command) = input.animation {
-            self.frame.player.pending = Some(command);
-        }
-        let buttons = u8::from(input.jump_pressed)
-            | (u8::from(input.vault_pressed) << 1)
-            | (u8::from(input.slide_pressed) << 2);
-        self.frame.pending_buttons |= buttons & !self.frame.last_buttons;
-        self.frame.last_buttons = buttons;
-        if let Some(delta) = input.warped_root_motion {
-            let pending = self.frame.pending_root.get_or_insert_with(Default::default);
-            pending.translation += delta.translation;
-            pending.yaw_delta += delta.yaw_delta;
-        }
+        self.frame.latch_frame_inputs(input);
         let steps =
             (plan.count as u64).min(plan.last_step.saturating_sub(self.frame.last_step)) as u32;
-        if steps > 0 {
-            let mut cmd = *input;
-            cmd.warped_root_motion = self.frame.pending_root.take().map(|mut root| {
-                root.translation /= steps as f32;
-                root.yaw_delta /= steps as f32;
-                root
-            });
-            let total_steps = steps as usize;
-            for (step_pos, (index, step_id)) in plan
-                .ids()
-                .enumerate()
-                .skip((plan.count - steps) as usize)
-                .enumerate()
-            {
-                self.frame.last_step = step_id;
-                cmd.jump_pressed = self.frame.pending_buttons & 1 != 0;
-                cmd.vault_pressed = self.frame.pending_buttons & 2 != 0;
-                cmd.slide_pressed = self.frame.pending_buttons & 4 != 0;
-                self.frame.pending_buttons = 0;
-                self.frame.previous = Some((self.state.position, self.state.orientation));
-                let substep = query.map(|q| engine_physics::SubstepQuery::new(q, index as u32));
-                let has_graph = sources.graph.is_some();
-                let want_prediction = has_graph || step_pos + 1 == total_steps;
-                let accumulated = has_graph.then(|| std::mem::take(&mut self.events));
-                if let Some(pred) = self.integrate(
-                    &cmd,
-                    substep.as_ref().map(|q| q as &dyn PhysicsSceneQuery),
-                    &mut sources,
-                    engine_core::time::FIXED_DT,
-                    want_prediction,
-                ) {
-                    self.frame.prediction = pred;
-                }
-                if let Some(graph) = &mut sources.graph {
-                    graph.resolve(ResolvedStep {
-                        entity: self.entity,
-                        dt: engine_core::time::FIXED_DT,
-                        state: &self.state,
-                        command: &cmd,
-                        trajectory: self.frame.prediction,
-                        report: self.frame.reports.last().expect("integrated step"),
-                        slide_phase: self.slide_phase(),
-                        events: &self.events,
-                    });
-                }
-                if let Some(mut total) = accumulated {
-                    total.accumulate(self.events);
-                    self.events = total;
-                }
+        if steps == 0 {
+            return self.frame.prediction;
+        }
+
+        let mut cmd = *input;
+        cmd.warped_root_motion = self.frame.pending_root.take().map(|mut root| {
+            root.translation /= steps as f32;
+            root.yaw_delta /= steps as f32;
+            root
+        });
+        let total_steps = steps as usize;
+        let has_graph = sources.graph.is_some();
+        for (step_pos, (index, step_id)) in plan
+            .ids()
+            .enumerate()
+            .skip((plan.count - steps) as usize)
+            .enumerate()
+        {
+            self.frame.last_step = step_id;
+            self.frame.take_step_buttons(&mut cmd);
+            self.frame.previous = Some((self.state.position, self.state.orientation));
+            let substep = query.map(|q| engine_physics::SubstepQuery::new(q, index as u32));
+            let want_prediction = has_graph || step_pos + 1 == total_steps;
+            let accumulated = has_graph.then(|| std::mem::take(&mut self.events));
+            if let Some(pred) = self.integrate(
+                &cmd,
+                substep.as_ref().map(|q| q as &dyn PhysicsSceneQuery),
+                &mut sources,
+                engine_core::time::FIXED_DT,
+                want_prediction,
+            ) {
+                self.frame.prediction = pred;
+            }
+            if let Some(graph) = &mut sources.graph {
+                graph.resolve(ResolvedStep {
+                    entity: self.entity,
+                    dt: engine_core::time::FIXED_DT,
+                    state: &self.state,
+                    command: &cmd,
+                    trajectory: self.frame.prediction,
+                    report: self.frame.reports.last().expect("integrated step"),
+                    slide_phase: self.slide_phase(),
+                    events: &self.events,
+                });
+            }
+            if let Some(mut total) = accumulated {
+                total.accumulate(self.events);
+                self.events = total;
             }
         }
         self.frame.prediction

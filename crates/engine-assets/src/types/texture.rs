@@ -34,6 +34,39 @@ impl TextureAsset {
     pub fn crc32(&self) -> u32 {
         *self.crc32_cache.get_or_init(|| crate::crc32(&self.rgba8))
     }
+
+    /// Wrap-mode bilinear texel fetch shared by offline material baking (`appearance.rs`)
+    /// and the CPU asset previewer (`preview/shading.rs`).
+    pub(crate) fn sample_bilinear(&self, uv: glam::Vec2, srgb: bool) -> glam::Vec4 {
+        let w = self.width as i32;
+        let h = self.height as i32;
+        if w <= 0 || h <= 0 {
+            return glam::Vec4::ONE;
+        }
+        let st = uv.rem_euclid(glam::Vec2::ONE) * glam::Vec2::new(w as f32, h as f32)
+            - glam::Vec2::splat(0.5);
+        let f = st - st.floor();
+        let start = st.floor().as_ivec2();
+        let read = |dx: i32, dy: i32| {
+            let x = (start.x + dx).rem_euclid(w) as usize;
+            let y = (start.y + dy).rem_euclid(h) as usize;
+            let i = (x + y * w as usize) * 4;
+            let Some(p) = self.rgba8.get(i..i + 4) else {
+                return glam::Vec4::ONE;
+            };
+            let decode = |c: u8| {
+                if srgb {
+                    crate::bcn::srgb_u8_to_linear(c)
+                } else {
+                    c as f32 / 255.
+                }
+            };
+            glam::Vec4::new(decode(p[0]), decode(p[1]), decode(p[2]), p[3] as f32 / 255.)
+        };
+        read(0, 0)
+            .lerp(read(1, 0), f.x)
+            .lerp(read(0, 1).lerp(read(1, 1), f.x), f.y)
+    }
 }
 
 impl Asset for TextureAsset {

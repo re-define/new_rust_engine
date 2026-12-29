@@ -222,82 +222,45 @@ impl<T: Component> WorldFilter for Added<T> {
     }
 }
 
-impl<A: WorldFilter, B: WorldFilter> WorldFilter for (A, B) {
-    fn collect_types(required: &mut Vec<TypeId>, excluded: &mut Vec<TypeId>) {
-        A::collect_types(required, excluded);
-        B::collect_types(required, excluded);
-    }
-    #[inline]
-    fn matches_archetype(world: &World, table_idx: usize, since: u64) -> bool {
-        A::matches_archetype(world, table_idx, since)
-            && B::matches_archetype(world, table_idx, since)
-    }
-    #[inline]
-    fn matches_page(page: QueryPage<'_>, since: u64) -> bool {
-        A::matches_page(page, since) && B::matches_page(page, since)
-    }
-    #[inline]
-    fn matches_row(
-        world: &World,
-        page: QueryPage<'_>,
-        row: usize,
-        id: EntityId,
-        since: u64,
-    ) -> bool {
-        A::matches_row(world, page, row, id, since) && B::matches_row(world, page, row, id, since)
-    }
-    #[inline]
-    fn matches_sparse_entity(
-        world: &World,
-        entity: EntityId,
-        ticks: ComponentTicks,
-        since: u64,
-    ) -> bool {
-        A::matches_sparse_entity(world, entity, ticks, since)
-            && B::matches_sparse_entity(world, entity, ticks, since)
-    }
+macro_rules! impl_world_filter_tuple {
+    ($($t:ident),+) => {
+        impl<$($t: WorldFilter),+> WorldFilter for ($($t,)+) {
+            fn collect_types(required: &mut Vec<TypeId>, excluded: &mut Vec<TypeId>) {
+                $($t::collect_types(required, excluded);)+
+            }
+            #[inline]
+            fn matches_archetype(world: &World, table_idx: usize, since: u64) -> bool {
+                $($t::matches_archetype(world, table_idx, since))&&+
+            }
+            #[inline]
+            fn matches_page(page: QueryPage<'_>, since: u64) -> bool {
+                $($t::matches_page(page, since))&&+
+            }
+            #[inline]
+            fn matches_row(
+                world: &World,
+                page: QueryPage<'_>,
+                row: usize,
+                id: EntityId,
+                since: u64,
+            ) -> bool {
+                $($t::matches_row(world, page, row, id, since))&&+
+            }
+            #[inline]
+            fn matches_sparse_entity(
+                world: &World,
+                entity: EntityId,
+                ticks: ComponentTicks,
+                since: u64,
+            ) -> bool {
+                $($t::matches_sparse_entity(world, entity, ticks, since))&&+
+            }
+        }
+    };
 }
 
-impl<A: WorldFilter, B: WorldFilter, C: WorldFilter> WorldFilter for (A, B, C) {
-    fn collect_types(required: &mut Vec<TypeId>, excluded: &mut Vec<TypeId>) {
-        A::collect_types(required, excluded);
-        B::collect_types(required, excluded);
-        C::collect_types(required, excluded);
-    }
-    #[inline]
-    fn matches_archetype(world: &World, table_idx: usize, since: u64) -> bool {
-        A::matches_archetype(world, table_idx, since)
-            && B::matches_archetype(world, table_idx, since)
-            && C::matches_archetype(world, table_idx, since)
-    }
-    #[inline]
-    fn matches_page(page: QueryPage<'_>, since: u64) -> bool {
-        A::matches_page(page, since) && B::matches_page(page, since) && C::matches_page(page, since)
-    }
-    #[inline]
-    fn matches_row(
-        world: &World,
-        page: QueryPage<'_>,
-        row: usize,
-        id: EntityId,
-        since: u64,
-    ) -> bool {
-        A::matches_row(world, page, row, id, since)
-            && B::matches_row(world, page, row, id, since)
-            && C::matches_row(world, page, row, id, since)
-    }
-    #[inline]
-    fn matches_sparse_entity(
-        world: &World,
-        entity: EntityId,
-        ticks: ComponentTicks,
-        since: u64,
-    ) -> bool {
-        A::matches_sparse_entity(world, entity, ticks, since)
-            && B::matches_sparse_entity(world, entity, ticks, since)
-            && C::matches_sparse_entity(world, entity, ticks, since)
-    }
-}
+impl_world_filter_tuple!(A, B);
+impl_world_filter_tuple!(A, B, C);
 
 /// Typed fetch descriptor for `World::query_filtered`.
 pub trait WorldFetch<'a> {
@@ -375,59 +338,32 @@ impl<'a> WorldFetch<'a> for EntityId {
     }
 }
 
-impl<'a, A: WorldFetch<'a>, B: WorldFetch<'a>> WorldFetch<'a> for (A, B) {
-    type Item = (A::Item, B::Item);
-    fn collect_required(required: &mut Vec<TypeId>) {
-        A::collect_required(required);
-        B::collect_required(required);
-    }
-    #[inline]
-    fn fetch_row(
-        world: &'a World,
-        page: QueryPage<'a>,
-        row: usize,
-        id: EntityId,
-    ) -> Option<Self::Item> {
-        Some((
-            A::fetch_row(world, page, row, id)?,
-            B::fetch_row(world, page, row, id)?,
-        ))
-    }
-    #[inline]
-    fn fetch_entity(world: &'a World, id: EntityId) -> Option<Self::Item> {
-        Some((A::fetch_entity(world, id)?, B::fetch_entity(world, id)?))
-    }
+macro_rules! impl_world_fetch_tuple {
+    ($($t:ident),+) => {
+        impl<'a, $($t: WorldFetch<'a>),+> WorldFetch<'a> for ($($t,)+) {
+            type Item = ($($t::Item,)+);
+            fn collect_required(required: &mut Vec<TypeId>) {
+                $($t::collect_required(required);)+
+            }
+            #[inline]
+            fn fetch_row(
+                world: &'a World,
+                page: QueryPage<'a>,
+                row: usize,
+                id: EntityId,
+            ) -> Option<Self::Item> {
+                Some(($($t::fetch_row(world, page, row, id)?,)+))
+            }
+            #[inline]
+            fn fetch_entity(world: &'a World, id: EntityId) -> Option<Self::Item> {
+                Some(($($t::fetch_entity(world, id)?,)+))
+            }
+        }
+    };
 }
 
-impl<'a, A: WorldFetch<'a>, B: WorldFetch<'a>, C: WorldFetch<'a>> WorldFetch<'a> for (A, B, C) {
-    type Item = (A::Item, B::Item, C::Item);
-    fn collect_required(required: &mut Vec<TypeId>) {
-        A::collect_required(required);
-        B::collect_required(required);
-        C::collect_required(required);
-    }
-    #[inline]
-    fn fetch_row(
-        world: &'a World,
-        page: QueryPage<'a>,
-        row: usize,
-        id: EntityId,
-    ) -> Option<Self::Item> {
-        Some((
-            A::fetch_row(world, page, row, id)?,
-            B::fetch_row(world, page, row, id)?,
-            C::fetch_row(world, page, row, id)?,
-        ))
-    }
-    #[inline]
-    fn fetch_entity(world: &'a World, id: EntityId) -> Option<Self::Item> {
-        Some((
-            A::fetch_entity(world, id)?,
-            B::fetch_entity(world, id)?,
-            C::fetch_entity(world, id)?,
-        ))
-    }
-}
+impl_world_fetch_tuple!(A, B);
+impl_world_fetch_tuple!(A, B, C);
 
 /// Typed result of querying `Removed<T>` since a tick cursor.
 pub enum RemovedEvents<'a> {

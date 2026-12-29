@@ -409,40 +409,7 @@ impl PoseHistory {
         if scope == HistoryScope::Feet && feet.is_none() {
             scope = HistoryScope::Disabled;
         }
-        // When `collected_bones` is explicitly configured and no external caller forced full
-        // skeleton snapshots (`self.requested != Full`), collect only the requested concrete
-        // joints (plus `foot_joints` if available so `foot_features()` stays exact).
-        let desired_subset: Option<Vec<usize>> = if scope == HistoryScope::Full
-            && self.requested != HistoryScope::Full
-            && !self.config.collected_bones.is_empty()
-        {
-            let mut subset = Vec::with_capacity(self.config.collected_bones.len() + 3);
-            for &bank_idx in &self.config.collected_bones {
-                if let Some(j) = binding
-                    .joint_to_bank_bone
-                    .iter()
-                    .position(|&opt| opt == Some(bank_idx as u16))
-                {
-                    if j < count {
-                        subset.push(j);
-                    }
-                } else if binding.joint_to_bank_bone.is_empty() && bank_idx < count {
-                    subset.push(bank_idx);
-                }
-            }
-            if let Some(f) = feet {
-                subset.extend(f);
-            }
-            subset.sort_unstable();
-            subset.dedup();
-            if !subset.is_empty() && subset.len() < count {
-                Some(subset)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let desired_subset = self.resolve_subset_joints(scope, feet, binding, count);
         let layout_matches = match (&self.samples, &desired_subset, scope) {
             (Samples::Disabled, _, HistoryScope::Disabled) => true,
             (Samples::Feet(_), _, HistoryScope::Feet) => true,
@@ -472,6 +439,44 @@ impl PoseHistory {
             (HistoryScope::Full, None) => Samples::Full(Vec::new()),
         };
         self.resize_buffers();
+    }
+
+    /// When `collected_bones` is explicitly configured and no external caller forced full
+    /// skeleton snapshots (`self.requested != Full`), collect only the requested concrete
+    /// joints (plus `foot_joints` if available so `foot_features()` stays exact).
+    fn resolve_subset_joints(
+        &self,
+        scope: HistoryScope,
+        feet: Option<[usize; 3]>,
+        binding: &SkeletonBankBinding,
+        count: usize,
+    ) -> Option<Vec<usize>> {
+        if scope != HistoryScope::Full
+            || self.requested == HistoryScope::Full
+            || self.config.collected_bones.is_empty()
+        {
+            return None;
+        }
+        let mut subset = Vec::with_capacity(self.config.collected_bones.len() + 3);
+        for &bank_idx in &self.config.collected_bones {
+            if let Some(j) = binding
+                .joint_to_bank_bone
+                .iter()
+                .position(|&opt| opt == Some(bank_idx as u16))
+            {
+                if j < count {
+                    subset.push(j);
+                }
+            } else if binding.joint_to_bank_bone.is_empty() && bank_idx < count {
+                subset.push(bank_idx);
+            }
+        }
+        if let Some(f) = feet {
+            subset.extend(f);
+        }
+        subset.sort_unstable();
+        subset.dedup();
+        (!subset.is_empty() && subset.len() < count).then_some(subset)
     }
 
     pub(crate) fn record(&mut self, dt: f32, mount: Quat, model: &[Mat4]) {

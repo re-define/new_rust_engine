@@ -1,12 +1,12 @@
 use super::{
-    BodyKind, DVec3, EntityId, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsShape, Proxy,
-    ProxyPartition, ProxySlot, Quat, QueryView, STATIC_ORIGIN_REBASE_THRESHOLD_M, Vec3,
-    extrapolate_pose,
+    Proxy, ProxyPartition, ProxySlot, QueryView, STATIC_ORIGIN_REBASE_THRESHOLD_M, extrapolate_pose,
 };
 use crate::geometry::{local_pose, next_origin, substep_pose};
-use engine_core::time::FIXED_DT;
+use crate::{BodyKind, PhysicsBodySpawn, PhysicsInputBuffer, PhysicsOutputBuffer, PhysicsShape};
+use engine_core::{EntityId, time::FIXED_DT};
+use glam::{DVec3, Quat, Vec3};
 use rapier3d::prelude::Isometry;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 #[derive(Default)]
 pub struct QueryWorld {
@@ -36,6 +36,15 @@ impl QueryWorld {
     }
     pub fn static_origin(&self) -> DVec3 {
         self.static_origin
+    }
+
+    #[inline]
+    fn partition_origin(&self, is_static: bool) -> DVec3 {
+        if is_static {
+            self.static_origin
+        } else {
+            self.origin
+        }
     }
 
     pub(super) fn proxy(&self, loc: ProxySlot) -> &Proxy {
@@ -124,43 +133,30 @@ impl QueryWorld {
         self.dynamics.mark(slot);
     }
 
-    /// Apply streaming, scene edits, and already known platform trajectories before movement.
-    /// Works on the very first frame and on frames without a fixed step.
-    pub fn sync_inputs(&mut self, input: &PhysicsInputBuffer, steps: u32) {
-        self.samples.clear();
-        self.frame_steps = steps;
-        self.intermediate_steps = steps.saturating_sub(1) as usize;
-        for &id in &input.remove_bodies {
-            self.remove(id);
+    fn rebase_origins(&mut self, viewer: DVec3) {
+        let new_origin = next_origin(self.origin, viewer);
+        if new_origin != self.origin {
+            let old_origin = self.origin;
+            self.origin = new_origin;
+            self.dynamics.rebase(old_origin, new_origin);
         }
-        if let Some(viewer) = input.viewer_origin {
-            let new_origin = next_origin(self.origin, viewer);
-            if new_origin != self.origin {
-                let old_origin = self.origin;
-                self.origin = new_origin;
-                self.dynamics.rebase(old_origin, new_origin);
-            }
-            if self.statics.proxies.is_empty() {
-                self.static_origin = self.origin;
-            } else if viewer.is_finite()
-                && (viewer - self.static_origin).length() > STATIC_ORIGIN_REBASE_THRESHOLD_M
-            {
-                let old_static = self.static_origin;
-                self.static_origin = self.origin;
-                self.statics.rebase(old_static, self.static_origin);
-            }
+        if self.statics.proxies.is_empty() {
+            self.static_origin = self.origin;
+        } else if viewer.is_finite()
+            && (viewer - self.static_origin).length() > STATIC_ORIGIN_REBASE_THRESHOLD_M
+        {
+            let old_static = self.static_origin;
+            self.static_origin = self.origin;
+            self.statics.rebase(old_static, self.static_origin);
         }
-        for spawn in &input.spawn_bodies {
-            let std::collections::hash_map::Entry::Vacant(entry) =
-                self.by_entity.entry(spawn.entity)
-            else {
-                continue;
-            };
+    }
+
+    fn spawn_bodies(&mut self, spawns: &[PhysicsBodySpawn]) {
+        for spawn in spawns {
             let is_static = spawn.kind == BodyKind::Static;
-            let part_origin = if is_static {
-                self.static_origin
-            } else {
-                self.origin
+            let part_origin = self.partition_origin(is_static);
+            let Entry::Vacant(entry) = self.by_entity.entry(spawn.entity) else {
+                continue;
             };
             let pose = local_pose(part_origin, spawn.position, spawn.rotation);
             let partition = if is_static {
@@ -188,6 +184,9 @@ impl QueryWorld {
             });
             partition.mark_structural(slot);
         }
+    }
+
+    fn apply_metadata(&mut self, input: &PhysicsInputBuffer) {
         for &(id, owner) in &input.bone_owners {
             if let Some(&loc) = self.by_entity.get(&id) {
                 self.proxy_mut(loc).owner = Some(owner);
@@ -205,6 +204,22 @@ impl QueryWorld {
                 self.proxy_mut(loc).surface = Some(impulse);
             }
         }
+    }
+
+    /// Apply streaming, scene edits, and already known platform trajectories before movement.
+    /// Works on the very first frame and on frames without a fixed step.
+    pub fn sync_inputs(&mut self, input: &PhysicsInputBuffer, steps: u32) {
+        self.samples.clear();
+        self.frame_steps = steps;
+        self.intermediate_steps = steps.saturating_sub(1) as usize;
+        for &id in &input.remove_bodies {
+            self.remove(id);
+        }
+        if let Some(viewer) = input.viewer_origin {
+            self.rebase_origins(viewer);
+        }
+        self.spawn_bodies(&input.spawn_bodies);
+        self.apply_metadata(input);
         // Rebuild sample ranges after swap-removal, without a second list of slot IDs.
         // Dynamic bodies replace their old samples as part of prediction. A stationary
         // platform drops its old envelope and reports zero support delta.
@@ -237,19 +252,7 @@ impl QueryWorld {
         self.apply_edits(targets, teleports, shapes, false);
     }
 
-    fn apply_edits(
-        &mut self,
-        targets: &[(EntityId, DVec3, Quat)],
-        teleports: &[(EntityId, DVec3)],
-        shapes: &[(EntityId, PhysicsShape)],
-        sample: bool,
-    ) {
-        for (id, shape) in shapes {
-            if let Some(&loc) = self.by_entity.get(id) {
-                self.proxy_mut(loc).shape = shape.clone();
-                self.mark(loc);
-            }
-        }
+    fn apply_pose_targets(&mut self, targets: &[(EntityId, DVec3, Quat)], sample: bool) {
         for &(id, position, rotation) in targets {
             let Some(&loc) = self.by_entity.get(&id) else {
                 continue;
@@ -266,11 +269,11 @@ impl QueryWorld {
                 p.prev_pose = pose;
                 self.statics.mark(loc.slot);
             } else {
-                let pose = local_pose(self.origin, position, rotation);
                 let p = &mut self.dynamics.proxies[loc.slot as usize];
                 if p.kind == BodyKind::Dynamic {
                     continue;
                 }
+                let pose = local_pose(self.origin, position, rotation);
                 if p.pose == pose && p.position == position {
                     continue;
                 }
@@ -291,13 +294,25 @@ impl QueryWorld {
                 self.dynamics.mark(loc.slot);
             }
         }
+    }
+
+    fn apply_edits(
+        &mut self,
+        targets: &[(EntityId, DVec3, Quat)],
+        teleports: &[(EntityId, DVec3)],
+        shapes: &[(EntityId, PhysicsShape)],
+        sample: bool,
+    ) {
+        for (id, shape) in shapes {
+            if let Some(&loc) = self.by_entity.get(id) {
+                self.proxy_mut(loc).shape = shape.clone();
+                self.mark(loc);
+            }
+        }
+        self.apply_pose_targets(targets, sample);
         for &(id, position) in teleports {
             if let Some(&loc) = self.by_entity.get(&id) {
-                let part_origin = if loc.is_static {
-                    self.static_origin
-                } else {
-                    self.origin
-                };
+                let part_origin = self.partition_origin(loc.is_static);
                 let p = self.proxy_mut(loc);
                 p.position = position;
                 // A positional teleport clears angular velocity in the solver. Discard

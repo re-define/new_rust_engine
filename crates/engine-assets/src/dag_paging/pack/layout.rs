@@ -143,29 +143,12 @@ fn count_dedup_page_verts(
     let tri_cids = super::triangle_cluster_ids(dag, groups.iter().copied().chain(extra_group));
     let mut page_gvis: Vec<u32> = Vec::new();
     for (ti, &cid) in tri_cids.iter().enumerate() {
-        let src = dag.meshlets[cid];
-        let vs = src.vertex_offset as usize;
-        let ve = (vs + src.vertex_count as usize).min(dag.meshlet_vertices.len());
-        let gvis = &dag.meshlet_vertices[vs..ve];
-        let next_gvis: &[u32] = tri_cids.get(ti + 1).map_or(&[], |&ncid| {
-            let nsrc = dag.meshlets[ncid];
-            let nvs = nsrc.vertex_offset as usize;
-            let nve = (nvs + nsrc.vertex_count as usize).min(dag.meshlet_vertices.len());
-            &dag.meshlet_vertices[nvs..nve]
-        });
+        let gvis = super::meshlet_gvis(dag, dag.meshlets[cid]);
+        let next_gvis: &[u32] = tri_cids
+            .get(ti + 1)
+            .map_or(&[], |&ncid| super::meshlet_gvis(dag, dag.meshlets[ncid]));
 
-        let max_back = page_gvis.len().min(gvis.len());
-        let mut matched = [false; 256];
-        for back in 1..=max_back {
-            let g = page_gvis[page_gvis.len() - back];
-            let Some(local) = gvis.iter().position(|&x| x == g) else {
-                break;
-            };
-            if local >= matched.len() || matched[local] {
-                break;
-            }
-            matched[local] = true;
-        }
+        let (_, matched) = super::trailing_vertex_overlap(&page_gvis, gvis);
         let mut shared_tail: Vec<u32> = Vec::new();
         for (local, &g) in gvis.iter().enumerate() {
             if local < matched.len() && matched[local] {

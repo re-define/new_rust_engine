@@ -115,11 +115,6 @@ impl AssetCursor {
     pub const fn revision(self) -> u64 {
         self.revision
     }
-
-    #[inline]
-    pub fn reset(&mut self) {
-        self.revision = 0;
-    }
 }
 
 /// Result of polling an isolated per-type journal via [`AssetRegistry::poll_changes_of`].

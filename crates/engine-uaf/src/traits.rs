@@ -286,17 +286,7 @@ impl UafInstance {
 
     /// True if any active tag equals `query` (or is a hierarchical child `"query.*"` when `!exact`).
     pub fn has_gameplay_tag(&self, query: &str, exact: bool) -> bool {
-        if self.gameplay_tags.contains(query) {
-            return true;
-        }
-        if exact {
-            return false;
-        }
-        self.gameplay_tags.iter().any(|t| {
-            t.len() > query.len()
-                && t.starts_with(query)
-                && t.as_bytes().get(query.len()) == Some(&b'.')
-        })
+        matches_gameplay_tag(&self.gameplay_tags, query, exact)
     }
 
     fn record_reselect(&mut self, sample_idx: usize) {
@@ -304,6 +294,25 @@ impl UafInstance {
         self.reselect_cursor = (self.reselect_cursor + 1) % self.reselect_history.len();
         self.time_since_last_jump_s = 0.0;
     }
+}
+
+/// True when `tags` contains `query` exactly, or (when `!exact`) a dot-delimited child `"query.*"`.
+pub(crate) fn matches_gameplay_tag(
+    tags: &std::collections::BTreeSet<String>,
+    query: &str,
+    exact: bool,
+) -> bool {
+    if tags.contains(query) {
+        return true;
+    }
+    if exact {
+        return false;
+    }
+    tags.iter().any(|t| {
+        t.len() > query.len()
+            && t.starts_with(query)
+            && t.as_bytes().get(query.len()) == Some(&b'.')
+    })
 }
 
 /// Shared policies. Stateless pose modifiers and their links are compiled

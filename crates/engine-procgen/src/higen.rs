@@ -8,8 +8,8 @@
 //! zero-entity `FastGeoPage` overlays without spawning ECS entities.
 
 use crate::biome::{
-    BiomeEvaluationOptions, BiomeLayerRule, PcgChunk, PcgPlacement, PointPattern, Scatter,
-    TerrainSurface, evaluate_pcg_chunk_ex,
+    BiomeEvalScratch, BiomeEvaluationOptions, BiomeLayerRule, PcgChunk, PcgPlacement, PointPattern,
+    Scatter, SurfaceSamplers, TerrainSurface,
 };
 use glam::{DVec3, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,13 @@ pub struct HiGenTier {
     pub rules: Vec<BiomeLayerRule>,
     #[serde(default)]
     pub options: BiomeEvaluationOptions,
+}
+
+impl HiGenTier {
+    #[inline]
+    fn effective_grid_size(&self) -> f32 {
+        self.grid_size_m.max(1.0)
+    }
 }
 
 /// Complete multi-tier `HiGen` configuration.
@@ -99,11 +106,102 @@ pub struct HiGenStats {
     pub placements_generated: u32,
 }
 
+#[derive(Clone, Copy)]
+struct ViewPriority {
+    cam_xz: Vec2,
+    fwd_xz: Vec2,
+    dir_weight: f32,
+}
+
+#[inline]
+fn tier_seed(world_seed: u64, tier_idx: usize) -> u64 {
+    world_seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((tier_idx as u64) << 56)
+}
+
+/// Unmounts cells beyond each tier's hysteresis cleanup radius in deterministic key order.
+fn cleanup_out_of_range(
+    resident: &mut HashSet<HiGenCellKey>,
+    tiers: &[HiGenTier],
+    cam_xz: Vec2,
+) -> Vec<HiGenDelta> {
+    let mut removed = Vec::new();
+    resident.retain(|&key| {
+        let tier = &tiers[key.tier as usize];
+        let size = tier.effective_grid_size();
+        let radius = tier.cleanup_radius_m.max(tier.generation_radius_m) + size * 0.75;
+        let keep = key.center(size).distance(cam_xz) <= radius;
+        if !keep {
+            removed.push(key);
+        }
+        keep
+    });
+    removed.sort_unstable();
+    removed
+        .into_iter()
+        .map(|key| HiGenDelta::Cleaned {
+            key,
+            page_tag: key.fast_geo_page_tag(),
+        })
+        .collect()
+}
+
+/// Gathers ungenerated cells within one tier's generation radius and selects the top
+/// `max_cells_per_frame` prioritized by distance and camera forward alignment.
+fn collect_tier_candidates(
+    tier_idx: usize,
+    tier: &HiGenTier,
+    resident: &HashSet<HiGenCellKey>,
+    view: ViewPriority,
+    candidates: &mut Vec<(f32, HiGenCellKey)>,
+) {
+    let s = tier.effective_grid_size();
+    let r_cells = (tier.generation_radius_m / s).ceil() as i32;
+    let cx0 = (view.cam_xz.x / s).floor() as i32;
+    let cz0 = (view.cam_xz.y / s).floor() as i32;
+    let max_dist = tier.generation_radius_m + s * 0.5;
+    let has_fwd = view.fwd_xz != Vec2::ZERO;
+
+    candidates.clear();
+    for cz in (cz0 - r_cells)..=(cz0 + r_cells) {
+        for cx in (cx0 - r_cells)..=(cx0 + r_cells) {
+            let key = HiGenCellKey {
+                tier: tier_idx as u8,
+                coord: [cx, cz],
+            };
+            if resident.contains(&key) {
+                continue;
+            }
+            let delta = key.center(s) - view.cam_xz;
+            let dist = delta.length();
+            if dist > max_dist {
+                continue;
+            }
+            let align = if dist > 1e-3 && has_fwd {
+                (delta / dist).dot(view.fwd_xz).max(0.0)
+            } else {
+                1.0
+            };
+            let score = dist * (1.0 - view.dir_weight * align);
+            candidates.push((score, key));
+        }
+    }
+    // A total order makes the capped prefix identical to a full sort, including ties.
+    let compare = |a: &(f32, HiGenCellKey), b: &(f32, HiGenCellKey)| {
+        a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+    };
+    if candidates.len() > tier.max_cells_per_frame {
+        candidates.select_nth_unstable_by(tier.max_cells_per_frame, compare);
+        candidates.truncate(tier.max_cells_per_frame);
+    }
+    candidates.sort_unstable_by(compare);
+}
+
 /// Runtime multi-resolution PCG scheduler with distance+direction priority & cleanup hysteresis.
 pub struct HiGenScheduler {
     config: HiGenConfig,
     resident: HashSet<HiGenCellKey>,
     candidates: Vec<(f32, HiGenCellKey)>,
+    scratch: BiomeEvalScratch,
     last_stats: HiGenStats,
 }
 
@@ -118,6 +216,7 @@ impl HiGenScheduler {
             config,
             resident: HashSet::new(),
             candidates: Vec::new(),
+            scratch: BiomeEvalScratch::default(),
             last_stats: HiGenStats::default(),
         }
     }
@@ -189,33 +288,23 @@ impl HiGenScheduler {
         E: Fn(f32, f32) -> bool,
     {
         let start = std::time::Instant::now();
-        let cam_xz = Vec2::new(camera_pos.x as f32, camera_pos.z as f32);
-        let fwd_xz = Vec2::new(camera_forward.x, camera_forward.z).normalize_or_zero();
-        let dir_weight = self.config.direction_weight.clamp(0.0, 0.9);
-        // Unmount in key order so hash iteration cannot change the world mutation order.
-        let mut removed = Vec::new();
-        self.resident.retain(|&key| {
-            let tier = &self.config.tiers[key.tier as usize];
-            let size = tier.grid_size_m.max(1.0);
-            let radius = tier.cleanup_radius_m.max(tier.generation_radius_m) + size * 0.75;
-            let keep = key.center(size).distance(cam_xz) <= radius;
-            if !keep {
-                removed.push(key);
-            }
-            keep
-        });
-        removed.sort_unstable();
-        let mut deltas: Vec<_> = removed
-            .into_iter()
-            .map(|key| HiGenDelta::Cleaned {
-                key,
-                page_tag: key.fast_geo_page_tag(),
-            })
-            .collect();
+        let view = ViewPriority {
+            cam_xz: Vec2::new(camera_pos.x as f32, camera_pos.z as f32),
+            fwd_xz: Vec2::new(camera_forward.x, camera_forward.z).normalize_or_zero(),
+            dir_weight: self.config.direction_weight.clamp(0.0, 0.9),
+        };
+        let samplers = SurfaceSamplers {
+            height: height_fn,
+            normal: normal_fn,
+            shore_dist: shore_dist_fn,
+            exclude: exclude_fn,
+        };
+
+        let mut deltas = cleanup_out_of_range(&mut self.resident, &self.config.tiers, view.cam_xz);
         let cleaned_count = deltas.len() as u32;
 
         // Gather ungenerated candidate cells per tier, prioritize by distance + view alignment,
-        //    and generate within per-tier cell caps and global ms frame budget.
+        // and generate within per-tier cell caps and global ms frame budget.
         let mut generated_count = 0u32;
         let mut placements_count = 0u32;
 
@@ -223,69 +312,28 @@ impl HiGenScheduler {
             if tier.max_cells_per_frame == 0 {
                 continue;
             }
-            let s = tier.grid_size_m.max(1.0);
-            let r_cells = (tier.generation_radius_m / s).ceil() as i32;
-            let cx0 = (cam_xz.x / s).floor() as i32;
-            let cz0 = (cam_xz.y / s).floor() as i32;
-
-            let candidates = &mut self.candidates;
-            candidates.clear();
-            for cz in (cz0 - r_cells)..=(cz0 + r_cells) {
-                for cx in (cx0 - r_cells)..=(cx0 + r_cells) {
-                    let key = HiGenCellKey {
-                        tier: tier_idx as u8,
-                        coord: [cx, cz],
-                    };
-                    if self.resident.contains(&key) {
-                        continue;
-                    }
-                    let delta = key.center(s) - cam_xz;
-                    let dist = delta.length();
-                    if dist > tier.generation_radius_m + s * 0.5 {
-                        continue;
-                    }
-                    let align = if dist > 1e-3 && fwd_xz != Vec2::ZERO {
-                        (delta / dist).dot(fwd_xz).max(0.0)
-                    } else {
-                        1.0
-                    };
-                    let score = dist * (1.0 - dir_weight * align);
-                    candidates.push((score, key));
-                }
-            }
-            // A total order makes the capped prefix identical to a full sort, including ties.
-            let compare = |a: &(f32, HiGenCellKey), b: &(f32, HiGenCellKey)| {
-                a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
-            };
-            if candidates.len() > tier.max_cells_per_frame {
-                candidates.select_nth_unstable_by(tier.max_cells_per_frame, compare);
-                candidates.truncate(tier.max_cells_per_frame);
-            }
-            candidates.sort_unstable_by(compare);
+            let s = tier.effective_grid_size();
+            collect_tier_candidates(tier_idx, tier, &self.resident, view, &mut self.candidates);
 
             // Adjacent chunks must replay the same halo candidates from a shared tier seed.
-            let tier_seed = self.config.world_seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                ^ ((tier_idx as u64) << 56);
-            for &(_, key) in candidates.iter() {
+            let seed = tier_seed(self.config.world_seed, tier_idx);
+            for &(_, key) in &self.candidates {
                 if generated_count > 0
                     && start.elapsed().as_secs_f32() * 1000.0 >= self.config.max_budget_ms
                 {
                     break 'tiers;
                 }
                 let origin = [key.coord[0] as f32 * s, key.coord[1] as f32 * s];
-                let placements = evaluate_pcg_chunk_ex(
+                let placements = self.scratch.evaluate(
                     pattern,
                     PcgChunk {
                         origin,
                         size: s,
-                        seed: tier_seed,
+                        seed,
                     },
                     &tier.rules,
                     tier.options,
-                    &height_fn,
-                    &normal_fn,
-                    &shore_dist_fn,
-                    &exclude_fn,
+                    &samplers,
                 );
                 placements_count += placements.len() as u32;
                 self.resident.insert(key);

@@ -38,6 +38,20 @@ pub fn foliage_wind_variant(world_pos: glam::DVec3) -> usize {
 const LOWER_BOUGH_ANGLES: [f32; 4] = [0.0, TAU * 0.25, TAU * 0.50, TAU * 0.75];
 const UPPER_BOUGH_ANGLES: [f32; 3] = [TAU * 0.125, TAU * 0.4583333, TAU * 0.7916667];
 
+#[inline]
+fn nearest_azimuth(az: f32, angles: &[f32]) -> usize {
+    let mut best_idx = 0usize;
+    let mut best_cos = -2.0f32;
+    for (idx, &angle) in angles.iter().enumerate() {
+        let c = (az - angle).cos();
+        if c > best_cos {
+            best_cos = c;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
 /// Bind smooth hierarchical 12-bone botanical skin weights (`joints` & `weights`, quantized via
 /// official UE `QuantizeWeights` exact-sum normalization) onto any foliage `MeshAsset` using a shared
 /// height/radius envelope `(min_y, max_y, max_r)` — essential so multi-part trees (trunk + canopy)
@@ -100,33 +114,16 @@ pub fn skin_foliage_mesh_in_bounds(mesh: &mut MeshAsset, min_y: f32, max_y: f32,
             let upper_w = out_branch * 0.72 * upper_mix;
 
             if lower_w > 0.005 {
-                let mut best_bi = 0usize;
-                let mut best_cos = -2.0f32;
-                for (bi, &ba) in LOWER_BOUGH_ANGLES.iter().enumerate() {
-                    let c = (az - ba).cos();
-                    if c > best_cos {
-                        best_cos = c;
-                        best_bi = bi;
-                    }
-                }
-                cand_j[2] = (5 + best_bi) as u16;
+                cand_j[2] = (5 + nearest_azimuth(az, &LOWER_BOUGH_ANGLES)) as u16;
                 cand_w[2] = lower_w;
             }
             if upper_w > 0.005 {
-                let mut best_bi = 0usize;
-                let mut best_cos = -2.0f32;
-                for (bi, &ba) in UPPER_BOUGH_ANGLES.iter().enumerate() {
-                    let c = (az - ba).cos();
-                    if c > best_cos {
-                        best_cos = c;
-                        best_bi = bi;
-                    }
-                }
+                let bough = (9 + nearest_azimuth(az, &UPPER_BOUGH_ANGLES)) as u16;
                 if cand_w[2] > 0.0 {
-                    cand_j[3] = (9 + best_bi) as u16;
+                    cand_j[3] = bough;
                     cand_w[3] = upper_w;
                 } else {
-                    cand_j[2] = (9 + best_bi) as u16;
+                    cand_j[2] = bough;
                     cand_w[2] = upper_w;
                 }
             }
@@ -146,7 +143,7 @@ pub fn skin_foliage_mesh_in_bounds(mesh: &mut MeshAsset, min_y: f32, max_y: f32,
 }
 
 /// Bind smooth hierarchical 12-bone skin weights (`joints` & `weights`) onto any foliage `MeshAsset`
-/// (works uniformly for `.clod` v2 conifers, Poly Haven photogrammetry glTF trees, and voxel canopies).
+/// (works uniformly for procedural conifers, photogrammetry glTF trees, and voxel canopies).
 pub fn skin_foliage_mesh(mesh: &mut MeshAsset) {
     if mesh.positions.is_empty() {
         return;
@@ -272,9 +269,8 @@ pub fn evaluate_foliage_wind_palettes_dual(
 /// `MeshAsset` whose `uv.x` encodes volumetric crown AO (`[0.32..1.0]`) and `uv.y` encodes
 /// material class (`0.0 = bark`, `0.55 = evergreen canopy`, `0.85..1.0 = snow-dusted tips`).
 ///
-/// Fed directly into `dag_bvh::bake_mesh_dag_bvh` so distant `ProxyOnly` chunks render true
-/// **Unified DAG Root SGGX Voxel Clusters** (via 64-bucket Front-to-Back DDA + Analytic SGGX BRDF)
-/// instead of legacy exposed-face cube proxies!
+/// Fed directly into `dag_bvh::bake_mesh_dag_bvh` so distant `ProxyOnly` chunks render
+/// Unified DAG Root SGGX Voxel Clusters (via 64-bucket Front-to-Back DDA + Analytic SGGX BRDF).
 pub fn merge_foliage_wood_canopy(
     name: &str,
     trunk_meshes: &[&MeshAsset],

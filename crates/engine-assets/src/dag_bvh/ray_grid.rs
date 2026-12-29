@@ -222,58 +222,78 @@ pub(super) struct MeshRayGrid {
     cell_tris: Vec<u32>,
 }
 
+#[inline]
+fn clamp_cell(p: Vec3, origin: Vec3, inv_cell_size: f32, dims: [usize; 3]) -> [usize; 3] {
+    [
+        (((p.x - origin.x) * inv_cell_size).floor() as isize).clamp(0, dims[0] as isize - 1)
+            as usize,
+        (((p.y - origin.y) * inv_cell_size).floor() as isize).clamp(0, dims[1] as isize - 1)
+            as usize,
+        (((p.z - origin.z) * inv_cell_size).floor() as isize).clamp(0, dims[2] as isize - 1)
+            as usize,
+    ]
+}
+
+fn build_tri_records(mesh: &MeshAsset, lod0_tris: &[[u32; 3]]) -> (Vec<MeshTriRecord>, Vec3, Vec3) {
+    let has_skin = mesh.has_skin_stream();
+    let mut tris = Vec::with_capacity(lod0_tris.len());
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+
+    for &t in lod0_tris {
+        let p = [
+            Vec3::from_array(mesh.positions[t[0] as usize]),
+            Vec3::from_array(mesh.positions[t[1] as usize]),
+            Vec3::from_array(mesh.positions[t[2] as usize]),
+        ];
+        for &vp in &p {
+            bmin = bmin.min(vp);
+            bmax = bmax.max(vp);
+        }
+        let cross = (p[1] - p[0]).cross(p[2] - p[0]);
+        let len = cross.length();
+        let raw_n = if len > 1e-6 { cross / len } else { Vec3::Y };
+        let normals = t.map(|i| {
+            mesh.normals
+                .get(i as usize)
+                .map_or(raw_n, |&n| Vec3::from(n).normalize_or(raw_n))
+        });
+        let mut tri_uvs = [Vec2::ZERO; 3];
+        let mut bones = BoneVotes::default();
+        for k in 0..3 {
+            let vi = t[k] as usize;
+            if let Some(&uv) = mesh.uvs.get(vi) {
+                tri_uvs[k] = Vec2::from_array(uv);
+            }
+            if has_skin {
+                let jj = mesh.joints[vi];
+                let ww = mesh.weights[vi];
+                for lane in 0..4 {
+                    bones.add(jj[lane], ww[lane] * (1.0 / 3.0));
+                }
+            }
+        }
+        tris.push(MeshTriRecord {
+            p,
+            normals,
+            uvs: tri_uvs,
+            bones,
+        });
+    }
+    (tris, bmin, bmax)
+}
+
 impl MeshRayGrid {
+    #[inline]
+    fn cell_coord(&self, p: Vec3) -> [usize; 3] {
+        clamp_cell(p, self.origin, self.inv_cell_size, self.dims)
+    }
+
     pub(super) fn build(mesh: &MeshAsset, lod0_tris: &[[u32; 3]]) -> Self {
-        let has_skin = mesh.has_skin_stream();
         let is_uv_encoded_ao = mesh
             .flags
             .contains(crate::types::MeshFlags::UV_BAKED_VERTEX_ATTRS);
-
-        let mut tris = Vec::with_capacity(lod0_tris.len());
-        let mut bmin = Vec3::splat(f32::INFINITY);
-        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-
-        for &t in lod0_tris {
-            let p = [
-                Vec3::from_array(mesh.positions[t[0] as usize]),
-                Vec3::from_array(mesh.positions[t[1] as usize]),
-                Vec3::from_array(mesh.positions[t[2] as usize]),
-            ];
-            for &vp in &p {
-                bmin = bmin.min(vp);
-                bmax = bmax.max(vp);
-            }
-            let cross = (p[1] - p[0]).cross(p[2] - p[0]);
-            let len = cross.length();
-            let raw_n = if len > 1e-6 { cross / len } else { Vec3::Y };
-            let normals = t.map(|i| {
-                mesh.normals
-                    .get(i as usize)
-                    .map_or(raw_n, |&n| Vec3::from(n).normalize_or(raw_n))
-            });
-            let mut tri_uvs = [Vec2::ZERO; 3];
-            let mut bones = BoneVotes::default();
-            for k in 0..3 {
-                let vi = t[k] as usize;
-                if let Some(&uv) = mesh.uvs.get(vi) {
-                    let v2 = Vec2::from_array(uv);
-                    tri_uvs[k] = v2;
-                }
-                if has_skin {
-                    let jj = mesh.joints[vi];
-                    let ww = mesh.weights[vi];
-                    for lane in 0..4 {
-                        bones.add(jj[lane], ww[lane] * (1.0 / 3.0));
-                    }
-                }
-            }
-            tris.push(MeshTriRecord {
-                p,
-                normals,
-                uvs: tri_uvs,
-                bones,
-            });
-        }
+        let (tris, bmin, bmax) = build_tri_records(mesh, lod0_tris);
 
         let ext = (bmax - bmin).max(Vec3::splat(1e-3));
         let max_axis = ext.max_element();
@@ -295,22 +315,8 @@ impl MeshRayGrid {
         for (ti, tri) in tris.iter().enumerate() {
             let tmin = tri.p[0].min(tri.p[1]).min(tri.p[2]);
             let tmax = tri.p[0].max(tri.p[1]).max(tri.p[2]);
-            let g0 = [
-                (((tmin.x - origin.x) * inv_cell_size).floor() as isize)
-                    .clamp(0, dims[0] as isize - 1) as usize,
-                (((tmin.y - origin.y) * inv_cell_size).floor() as isize)
-                    .clamp(0, dims[1] as isize - 1) as usize,
-                (((tmin.z - origin.z) * inv_cell_size).floor() as isize)
-                    .clamp(0, dims[2] as isize - 1) as usize,
-            ];
-            let g1 = [
-                (((tmax.x - origin.x) * inv_cell_size).floor() as isize)
-                    .clamp(0, dims[0] as isize - 1) as usize,
-                (((tmax.y - origin.y) * inv_cell_size).floor() as isize)
-                    .clamp(0, dims[1] as isize - 1) as usize,
-                (((tmax.z - origin.z) * inv_cell_size).floor() as isize)
-                    .clamp(0, dims[2] as isize - 1) as usize,
-            ];
+            let g0 = clamp_cell(tmin, origin, inv_cell_size, dims);
+            let g1 = clamp_cell(tmax, origin, inv_cell_size, dims);
             let n_span = (g1[0] - g0[0] + 1) * (g1[1] - g0[1] + 1) * (g1[2] - g0[2] + 1);
             if n_span <= 512 {
                 for gz in g0[2]..=g1[2] {
@@ -399,12 +405,10 @@ impl MeshRayGrid {
         }
 
         let start_p = orig + dir * t_enter;
-        let mut gx = (((start_p.x - self.origin.x) * self.inv_cell_size).floor() as isize)
-            .clamp(0, self.dims[0] as isize - 1);
-        let mut gy = (((start_p.y - self.origin.y) * self.inv_cell_size).floor() as isize)
-            .clamp(0, self.dims[1] as isize - 1);
-        let mut gz = (((start_p.z - self.origin.z) * self.inv_cell_size).floor() as isize)
-            .clamp(0, self.dims[2] as isize - 1);
+        let [start_x, start_y, start_z] = self.cell_coord(start_p);
+        let mut gx = start_x as isize;
+        let mut gy = start_y as isize;
+        let mut gz = start_z as isize;
 
         let step_x: isize = if dir.x >= 0.0 { 1 } else { -1 };
         let step_y: isize = if dir.y >= 0.0 { 1 } else { -1 };
@@ -502,12 +506,7 @@ impl MeshRayGrid {
 
     /// Fallback lookup only when ALL candidate voxels of a sparse group missed all rays (`Cluster.cpp:2176`).
     pub(super) fn nearest_tri_in_cell(&self, pt: Vec3) -> usize {
-        let gx = (((pt.x - self.origin.x) * self.inv_cell_size).floor() as isize)
-            .clamp(0, self.dims[0] as isize - 1) as usize;
-        let gy = (((pt.y - self.origin.y) * self.inv_cell_size).floor() as isize)
-            .clamp(0, self.dims[1] as isize - 1) as usize;
-        let gz = (((pt.z - self.origin.z) * self.inv_cell_size).floor() as isize)
-            .clamp(0, self.dims[2] as isize - 1) as usize;
+        let [gx, gy, gz] = self.cell_coord(pt);
         let ci = (gz * self.dims[1] + gy) * self.dims[0] + gx;
         let s = self.cell_offsets[ci] as usize;
         let e = self.cell_offsets[ci + 1] as usize;

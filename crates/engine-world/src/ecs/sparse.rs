@@ -22,40 +22,44 @@ const SPARSE_PAGE_SHIFT: usize = 8;
 const SPARSE_PAGE_SIZE: usize = 1 << SPARSE_PAGE_SHIFT;
 const SPARSE_PAGE_MASK: usize = SPARSE_PAGE_SIZE - 1;
 
-/// Two-level paged sparse index (`256` slots / `1 KiB` per allocated leaf page).
-/// Prevents sparse high `EntityId::index` values from allocating megabytes of empty `EMPTY_SLOT` holes.
-#[derive(Default)]
-struct PagedSparseIndex {
-    pages: Vec<Option<Box<[u32; SPARSE_PAGE_SIZE]>>>,
+/// Two-level paged slot array (`256` entries per lazily allocated leaf page).
+/// Prevents sparse high `EntityId::index` values from allocating megabytes of empty holes.
+struct PagedSlots<T> {
+    pages: Vec<Option<Box<[T; SPARSE_PAGE_SIZE]>>>,
 }
 
-impl PagedSparseIndex {
+impl<T> Default for PagedSlots<T> {
+    fn default() -> Self {
+        Self { pages: Vec::new() }
+    }
+}
+
+impl<T: Copy> PagedSlots<T> {
     #[inline]
-    fn get(&self, idx: usize) -> u32 {
+    fn get_or(&self, idx: usize, default: T) -> T {
         let page_idx = idx >> SPARSE_PAGE_SHIFT;
         let Some(Some(page)) = self.pages.get(page_idx) else {
-            return EMPTY_SLOT;
+            return default;
         };
         page[idx & SPARSE_PAGE_MASK]
     }
 
     #[inline]
-    fn set(&mut self, idx: usize, slot: u32) {
+    fn get_mut(&mut self, idx: usize) -> Option<&mut T> {
+        let page_idx = idx >> SPARSE_PAGE_SHIFT;
+        let page = self.pages.get_mut(page_idx)?.as_mut()?;
+        Some(&mut page[idx & SPARSE_PAGE_MASK])
+    }
+
+    #[inline]
+    fn entry_mut(&mut self, idx: usize, default: T) -> &mut T {
         let page_idx = idx >> SPARSE_PAGE_SHIFT;
         if page_idx >= self.pages.len() {
             self.pages.resize_with(page_idx + 1, || None);
         }
         let page =
-            self.pages[page_idx].get_or_insert_with(|| Box::new([EMPTY_SLOT; SPARSE_PAGE_SIZE]));
-        page[idx & SPARSE_PAGE_MASK] = slot;
-    }
-
-    #[inline]
-    fn clear(&mut self, idx: usize) {
-        let page_idx = idx >> SPARSE_PAGE_SHIFT;
-        if let Some(Some(page)) = self.pages.get_mut(page_idx) {
-            page[idx & SPARSE_PAGE_MASK] = EMPTY_SLOT;
-        }
+            self.pages[page_idx].get_or_insert_with(|| Box::new([default; SPARSE_PAGE_SIZE]));
+        &mut page[idx & SPARSE_PAGE_MASK]
     }
 
     #[inline]
@@ -64,56 +68,10 @@ impl PagedSparseIndex {
     }
 }
 
-/// Two-level paged per-entity sparse attachment counters (`256` slots / `512 B` per leaf page).
-#[derive(Default)]
-struct PagedAttachCounts {
-    pages: Vec<Option<Box<[u16; SPARSE_PAGE_SIZE]>>>,
-}
-
-impl PagedAttachCounts {
-    #[inline]
-    fn get(&self, idx: usize) -> u16 {
-        let page_idx = idx >> SPARSE_PAGE_SHIFT;
-        let Some(Some(page)) = self.pages.get(page_idx) else {
-            return 0;
-        };
-        page[idx & SPARSE_PAGE_MASK]
-    }
-
-    #[inline]
-    fn inc(&mut self, idx: usize) {
-        let page_idx = idx >> SPARSE_PAGE_SHIFT;
-        if page_idx >= self.pages.len() {
-            self.pages.resize_with(page_idx + 1, || None);
-        }
-        let page = self.pages[page_idx].get_or_insert_with(|| Box::new([0u16; SPARSE_PAGE_SIZE]));
-        let slot = &mut page[idx & SPARSE_PAGE_MASK];
-        *slot = slot.saturating_add(1);
-    }
-
-    #[inline]
-    fn dec(&mut self, idx: usize) {
-        let page_idx = idx >> SPARSE_PAGE_SHIFT;
-        if let Some(Some(page)) = self.pages.get_mut(page_idx) {
-            let slot = &mut page[idx & SPARSE_PAGE_MASK];
-            *slot = slot.saturating_sub(1);
-        }
-    }
-
-    #[inline]
-    fn take(&mut self, idx: usize) -> u16 {
-        let page_idx = idx >> SPARSE_PAGE_SHIFT;
-        let Some(Some(page)) = self.pages.get_mut(page_idx) else {
-            return 0;
-        };
-        std::mem::take(&mut page[idx & SPARSE_PAGE_MASK])
-    }
-}
-
 /// Dense-packed sparse set for a single component type `T`, indexed by `EntityId::index`
 /// through a two-level paged sparse directory with generational validation and `ComponentTicks`.
 pub struct SparseSet<T: Component> {
-    sparse: PagedSparseIndex,
+    sparse: PagedSlots<u32>,
     ids: Vec<EntityId>,
     values: Vec<T>,
     ticks: Vec<ComponentTicks>,
@@ -124,7 +82,7 @@ pub struct SparseSet<T: Component> {
 impl<T: Component> Default for SparseSet<T> {
     fn default() -> Self {
         Self {
-            sparse: PagedSparseIndex::default(),
+            sparse: PagedSlots::default(),
             ids: Vec::new(),
             values: Vec::new(),
             ticks: Vec::new(),
@@ -162,7 +120,7 @@ impl<T: Component> SparseSet<T> {
 
     #[inline]
     pub(crate) fn dense_index(&self, id: EntityId) -> Option<usize> {
-        let slot = self.sparse.get(id.index as usize);
+        let slot = self.sparse.get_or(id.index as usize, EMPTY_SLOT);
         if slot == EMPTY_SLOT {
             return None;
         }
@@ -207,7 +165,7 @@ impl<T: Component> SparseSet<T> {
     pub fn insert_at_tick(&mut self, id: EntityId, value: T, tick: u64) -> (bool, Option<T>) {
         let idx = id.index as usize;
         self.last = self.last.max(tick);
-        let slot = self.sparse.get(idx);
+        let slot = self.sparse.get_or(idx, EMPTY_SLOT);
         if slot != EMPTY_SLOT {
             let dense = slot as usize;
             if self.ids[dense] == id {
@@ -226,7 +184,7 @@ impl<T: Component> SparseSet<T> {
             return (true, None);
         }
         let dense = self.ids.len();
-        self.sparse.set(idx, dense as u32);
+        *self.sparse.entry_mut(idx, EMPTY_SLOT) = dense as u32;
         self.ids.push(id);
         self.values.push(value);
         self.ticks.push(ComponentTicks {
@@ -240,12 +198,14 @@ impl<T: Component> SparseSet<T> {
     pub fn remove(&mut self, id: EntityId) -> Option<T> {
         let dense = self.dense_index(id)?;
         let idx = id.index as usize;
-        self.sparse.clear(idx);
+        if let Some(slot) = self.sparse.get_mut(idx) {
+            *slot = EMPTY_SLOT;
+        }
         self.ids.swap_remove(dense);
         let removed = self.values.swap_remove(dense);
         self.ticks.swap_remove(dense);
         if let Some(&moved) = self.ids.get(dense) {
-            self.sparse.set(moved.index as usize, dense as u32);
+            *self.sparse.entry_mut(moved.index as usize, EMPTY_SLOT) = dense as u32;
         }
         Some(removed)
     }
@@ -368,13 +328,19 @@ impl<T: Component> TypeErasedSparse for SparseSet<T> {
     }
 }
 
+pub(crate) type SparseTripleMut<'a, A, B, C> = (
+    Option<&'a mut SparseSet<A>>,
+    Option<&'a mut SparseSet<B>>,
+    Option<&'a mut SparseSet<C>>,
+);
+
 /// World-owned container of type-erased sparse sets with per-entity attachment counts so
 /// despawning entities with zero sparse attachments incurs O(1) cost (a single zero check).
 #[derive(Default)]
 pub(crate) struct SparseStorage {
     pub(super) sets: HashMap<TypeId, Box<dyn TypeErasedSparse>>,
     /// Paged number of sparse components currently attached to `entity.index`.
-    attached_counts: PagedAttachCounts,
+    attached_counts: PagedSlots<u16>,
 }
 
 impl SparseStorage {
@@ -386,7 +352,8 @@ impl SparseStorage {
     ) -> (bool, Option<T>) {
         let (is_new, prev) = self.ensure_set::<T>().insert_at_tick(id, value, tick);
         if is_new {
-            self.attached_counts.inc(id.index as usize);
+            let slot = self.attached_counts.entry_mut(id.index as usize, 0);
+            *slot = slot.saturating_add(1);
         }
         (is_new, prev)
     }
@@ -398,7 +365,9 @@ impl SparseStorage {
             .as_any_mut()
             .downcast_mut::<SparseSet<T>>()?;
         let removed = set.remove(id)?;
-        self.attached_counts.dec(id.index as usize);
+        if let Some(slot) = self.attached_counts.get_mut(id.index as usize) {
+            *slot = slot.saturating_sub(1);
+        }
         Some(removed)
     }
 
@@ -435,14 +404,9 @@ impl SparseStorage {
     }
 
     /// Borrow three distinct `SparseSet`s mutably in one safe pass (zero `unsafe`).
-    #[allow(clippy::type_complexity)]
     pub(crate) fn sets_triple_mut<A: Component, B: Component, C: Component>(
         &mut self,
-    ) -> (
-        Option<&mut SparseSet<A>>,
-        Option<&mut SparseSet<B>>,
-        Option<&mut SparseSet<C>>,
-    ) {
+    ) -> SparseTripleMut<'_, A, B, C> {
         let ta = TypeId::of::<A>();
         let tb = TypeId::of::<B>();
         let tc = TypeId::of::<C>();
@@ -470,7 +434,7 @@ impl SparseStorage {
     }
 
     pub(super) fn has_attachments(&self, id: EntityId) -> bool {
-        self.attached_counts.get(id.index as usize) != 0
+        self.attached_counts.get_or(id.index as usize, 0) != 0
     }
 
     /// Collect all sparse component `TypeId`s currently attached to `id` (empty fast-path when count == 0).
@@ -478,13 +442,16 @@ impl SparseStorage {
         self.sets
             .iter()
             .filter_map(move |(&ty, set)| set.contains_erased(id).then_some(ty))
-            .take(self.attached_counts.get(id.index as usize) as usize)
+            .take(self.attached_counts.get_or(id.index as usize, 0) as usize)
     }
 
     /// Remove all sparse components belonging to `id` and return removed `TypeId`s.
     /// O(1) fast-path when `id` has none.
     pub(crate) fn clear_entity(&mut self, id: EntityId) -> Vec<TypeId> {
-        let mut remaining = self.attached_counts.take(id.index as usize);
+        let mut remaining = self
+            .attached_counts
+            .get_mut(id.index as usize)
+            .map_or(0, std::mem::take);
         if remaining == 0 {
             return Vec::new();
         }
