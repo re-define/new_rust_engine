@@ -82,14 +82,16 @@ description: NewRustEngine 的模块边界、扩展入口、全量迁移、回�
 
 ## 9. 按改动选择验证
 
-Windows 命令兼容 PowerShell 5.1。逐条检查原生程序的 `$LASTEXITCODE`，脚本失败时停止后续交付。临时基准、截图、视频、历史副本与日志写入本轮独占的 `target/tmp/<任务目录>/` 或会话临时目录。
+[本地检查脚本](scripts/check.ps1)与 [Git 推送钩子](.githooks/pre-push)是验证入口。执行步骤与适用条件见[自动化手册](docs/automation.md)。开发中可先运行 `.\scripts\check.ps1 -Suite Contracts`。推送前在本机运行全套检查，包含真实 GPU 和交互窗口。保留失败日志并定位原因，不能用跳过测试、放宽门槛或重写基线代替修复。
+
+Windows 脚本和 Git 钩子统一使用 PowerShell 7（`pwsh`）。逐条检查原生程序的 `$LASTEXITCODE`，脚本失败时停止后续交付。临时基准、截图、视频、历史副本与日志写入本轮独占的 `target/tmp/<任务目录>/` 或会话临时目录。
 
 ### 所有代码改动的基础检查
 
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p engine-runtime --test module_boundaries
+cargo test -p engine-runtime --test module_boundaries --test documentation
 # 先运行受影响包的单元及集成测试，再运行完整工作区
 cargo test --workspace
 ```
@@ -110,10 +112,12 @@ cargo test --workspace
 cargo test --release -p engine-render-core optical_shader_contracts -- --ignored --test-threads=1
 cargo test --release -p engine-gpu-tests -- --ignored --test-threads=1
 cargo build --release -p citadel-studio
-.\target\release\citadel-studio.exe --scene afterlight --validate-resources --benchmark 40
-.\target\release\citadel-studio.exe --scene meadow --validate-resources --benchmark 60
+.\target\release\citadel-studio.exe --scene afterlight --validate-resources --benchmark 40 --check-queues standard
+.\target\release\citadel-studio.exe --scene meadow --validate-resources --benchmark 60 --check-queues standard
 # VSM 变更需要额外覆盖含体素投影的机位
-.\target\release\citadel-studio.exe --scene afterlight --hour 13.5 --clouds clear --shadows vsm --validate-resources --benchmark 40
+.\target\release\citadel-studio.exe --scene afterlight --hour 13.5 --clouds clear --shadows vsm --validate-resources --benchmark 40 --check-queues vsm
+.\target\release\citadel-studio.exe --scene afterlight --quality-gate target/tmp/afterlight
+.\target\release\citadel-studio.exe --scene meadow --quality-gate target/tmp/meadow
 ```
 
 ### 回归定位和性能测量
@@ -138,7 +142,7 @@ cargo build --release -p citadel-studio
 
 1. 完成实施任务后运行 `git status --short`、`git diff --stat`、`git diff --cached --stat` 和 `git diff --check`。逐文件核查未跟踪、已暂存和未暂存内容。只用 `git add -- <具体路径>`，再用 `git diff --cached --check` 核对。禁止整体暂存、提交缓存、原始测试 CSV、临时抓帧、个人路径或密钥。
 2. 将可独立验证或撤回的改动拆成原子提交。需要锁步的生产者、消费端、回归测试和文档一起交付，保持每个提交可构建。提交说明写清行为、原因和验证依据。
-3. 按任务要求推送当前分支。主线使用 `git push origin main`，用 `git ls-remote origin refs/heads/main` 对比 `git rev-parse HEAD`。分支不同则同步替换分支名。遇到远端分叉先查明差异，禁止强推或覆盖用户工作。
+3. 按任务要求推送当前分支。运行 `git config --show-origin --get core.hooksPath` 核实本地钩子，保留已有的其他检查。本仓库的 [pre-push](.githooks/pre-push) 在发送代码前校验实际推送的树并运行 `-Suite All`。主线执行 `git push origin main`，再用 `git ls-remote origin refs/heads/main` 对比 `git rev-parse HEAD`。其他分支同步替换分支名。遇到远端分叉先查明差异，禁止强推或覆盖用户工作。
 4. 远端核实成功后清理本轮无用构建缓存。先保存交付证据，确认没有活跃构建或宿主，检查 Cargo 的实际目标目录、绝对路径、重解析点和内容。交付材料另存并核对后，直接删除确认属于本轮的临时产物。清理前检查待删路径，拒绝越界路径、未知文件和链接。优先用 `cargo clean --profile dev --dry-run --verbose` 检查调试构建的范围，确认后才执行相应清理。
 5. 清理范围包括 `target/debug`、`target/release/{deps,build,incremental,.fingerprint,examples}` 和本轮临时输出。**保留 `target/ngx-sdk`、`target/release/citadel-studio.exe`、`assets/baked_dag/` 与其他可复用资产缓存。** 不对整个 `target` 或含交付程序的 `release` 直接执行全量清理。不得清空回收站或删除其他任务的输出。
 6. 最后复核工作树、远端提交和保留文件。向用户给出实际结果、影响、验证范围、未完成项和已知局限。

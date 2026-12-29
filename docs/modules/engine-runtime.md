@@ -6,6 +6,8 @@
 
 ---
 
+渲染线程回读可见性时按完整的 8 字节原生端序记录还原 `u64`。该布局保持高 32 位反向深度、低 32 位可见性标识，供画质检查区分投影变化和临时绘制编号的变化。
+
 ## 1. 模块职责与系统定位
 
 `engine-runtime` 是引擎所有独立领域层与去中心化渲染特性包的唯一组装根（Composition Root）：
@@ -17,7 +19,7 @@
    - `IoPool`（后台无阻塞加载 `.wcell`、`.ndag` 流式页与 `.vtex` SVT 瓦片）。
 2. **瘦身组合式 `EngineRuntime`（`SimRuntime` + `RenderThread` + `StudioState`）与场景热切换**：`EngineRuntime` 将全部纯 CPU 仿真、物理回传、并行 Mover/UAF 握手与快照提取完整委托给内嵌 `pub sim: engine_sim::SimRuntime`（实现 `Deref<Target = SimRuntime>` 与 `SceneHost` 转发），将全部交互式工作室/编辑器状态（实体选中、区块检视目标、场景工程与资产清单 `scene_project`、昼夜覆写、视口尺寸、环境控制与帧时间线历史）独立抽离至 `pub studio: StudioState`，自身专注于 Vulkan 设备/交换链、异步 `RenderThread` 帧派发、HLOD GPU 驻留差集反馈闭环与遥测桥接发布（含 `SelectedEntityAssets`）；并提供 `EngineRuntime::into_prepared_surface` + `RenderThread::into_swapchain`，在热切换场景工程文件夹时彻底排空并销毁旧场景显存与延迟销毁队列后原样交回活体 `VulkanDevice` / `VulkanSwapchain` / `Reconstruction`。
 3. **全生命周期插件与 UI 命令总线（`EnginePlugin` / `PluginApp` / `UiCommandRegistry`）**：`EnginePlugin` 现同时支持渲染线程前置钩子 `build_render(&mut RenderSystemGraph)`（通过 `EngineConfig::with_plugin` 在 `RenderThread` 校验和瞬态生命周期打包前注册自定义 `RenderSystem` 与 `declare_transient_image`）与游戏线程钩子 `build(&mut PluginApp)`（统一注册 ECS 系统、`WorldSystemGraph` 节点、`WorldExtractor` 与 `TypeId` 开放 `UiCommand` 处理器）。
-4. **架构边界**由 `tests/module_boundaries.rs` 使用离线 `cargo metadata` 与源码扫描检查。生产依赖禁止底层包反向引用场景和宿主。场景只可直接引用 `engine-sim` 和 `engine-render-api` 两个引擎包，模拟层与场景的传递闭包排除 UI、GPU 执行器和着色器包。`engine-render-core` 与各个 `render-*` 的传递闭包排除 `engine-world`，内核也排除 `engine-vfx`。`engine-harness` 通过运行时和渲染 API 门面采集数据，不直接依赖 `engine-uaf`、`engine-assets` 或 `engine-render-core`。
+4. **架构边界**由[模块边界测试](../../crates/engine-runtime/tests/module_boundaries.rs)守护。测试读取离线 Cargo 元数据，检查六层依赖方向、工作区内可达路径、特性声明和指定源码。生产依赖包含可选声明与各平台声明。场景只可直接引用 `engine-sim` 和 `engine-render-api` 两个引擎包，模拟层与场景的传递闭包排除 UI、GPU 执行器和渲染特性包。`engine-render-core` 与各个 `render-*` 的传递闭包排除 `engine-world`，内核也排除 `engine-vfx`。
 5. **视口与 UI 隔离**。`engine-input/native` 只允许交互宿主按可选依赖启用。`engine-hud` 的工作区依赖只有 `engine-gpu-abi`。`engine-sim` 只请求 `engine-telemetry/catalog`，`engine-ui` 只直接引用一个工作区包 `engine-telemetry` 并启用 `bridge`。
 
 ---
@@ -38,14 +40,20 @@ crates/engine-runtime/
 │       ├── types.rs                # EngineConfig (含 plugins 列表与 with_plugin), FrameOutcome, PreparedSurface
 │       └── inspection.rs           # Studio UI 命令分派与区块/实体实时检查遥测发布
 └── tests/
-    └── module_boundaries.rs        # 强制验证全工作区单向依赖、零 GPU/零 engine-world 传递隔离与零 Vulkan 泄漏边界测试
+    ├── module_boundaries.rs        # 加载工作区清单，执行依赖和源码检查
+    ├── module_boundaries/          # 共享元数据和分层表，依赖规则、特性检查及反例
+    ├── documentation.rs            # 核对工作区手册、分层与文档引用
+    └── documentation/              # 目录、架构图和引用检查
 ```
 
 ---
 
-## 3. 单帧 27 节点执行拓扑与核心算法
+## 3. 单帧执行拓扑与核心算法
 
 ### 3.1 `WorldSystemGraph` 端到端单帧数据流
+
+默认图由 [`WorldSystemGraph::default`](../../crates/engine-sim/src/graph/builtin.rs) 注册引擎步骤与 ECS 阶段。插件和场景可追加节点，同一内置步骤也能在不同节点复用。
+
 1. **上一帧物理回收**：`PhysicsReceive` $\to$ (`PhysicsFeedback`, `PhysicsWriteback`) $\to$ `Phase::PostPhysics`。
 2. **世界分区与生态流式**：`Phase::PreStreaming` $\to$ `WorldStreaming`（推进三态区块加载并调用 `HiGenRuntime::tick` 挂载零实体 `FastGeoPage`）$\to$ `Phase::StreamingCommit`。
 3. **4 域独立激活与 250 桶背景 LOD**：`AgentActivity`（Physics / Animation / Mover / AI 四套独立进出迟滞圈 + `BodyBindings` 基于 `PhysicsShape::xz_bounding_radius` 的大尺寸静态地面碰撞体足迹驻留保护 + 250 桶错峰背景 AI）$\to$ `Phase::PreSimulation`。
@@ -75,9 +83,14 @@ crates/engine-runtime/
 
 ---
 
-## 4. 相关文档
+## 4. 自动化检查
+
+- `cargo test -p engine-runtime --test module_boundaries` 检查[依赖与源码契约](../contracts-and-interfaces.md)。失败输出包含违规依赖路径或源码文件。回归用例在内存里修改实际元数据，覆盖别名转发、默认特性、可选依赖和测试包隔离。
+- `cargo test -p engine-runtime --test documentation` 检查模块手册、索引、架构图和本地引用。两套检查共用[分层表](../../crates/engine-runtime/tests/module_boundaries/layers.rs)，未分类的工作区成员会使检查失败。
+
+## 5. 相关文档
 
 - 纯 CPU 仿真层与场景构建 API：[engine-sim.md](engine-sim.md)
 - 全引擎架构与四线程并发全景图：[../architecture.md](../architecture.md)
-- CI 边界规则与跨模块契约完整手册：[../contracts-and-interfaces.md](../contracts-and-interfaces.md)
+- 本地边界检查与跨模块契约完整手册：[../contracts-and-interfaces.md](../contracts-and-interfaces.md)
 - 下游宿主工具链入口：[citadel-studio.md](citadel-studio.md)

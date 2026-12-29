@@ -47,7 +47,7 @@ flowchart TD
 | **Layer 2** | **5** | `engine-rhi`, `engine-render-api`, `engine-rhi-vulkan`, `engine-rdg`, `engine-render-core` | 零后端依赖的 `engine-rhi`（`RhiDevice`/`RhiBuffer`/`RhiImage`）、**零 Vulkan/零 World 渲染公共接口包 `engine-render-api`**（`RenderSnapshot`/`RenderColumns`/`FrameColumn`/配置/物理曝光/大气/SVT/RVT/`BlackboardSlot`/`SnapshotExtensions`/`DynamicLightPacket`）与 `engine-rdg` 四阶段多队列图编译器；Vulkan 1.3 单 Bindless + 64-bit BDA + `VulkanRhiDevice` + 3 队列/4 Timeline + NV CLAS rev 4 + PTLAS rev 1 后端；**零 `engine-world`/零 `engine-vfx` 依赖**的 `engine-render-core` 持久双端 `GPUScene`、全统一 `.ndag` MegaGeometry + PTLAS 128 m 分区与 KHR 双级回退 `RayScene`、全 9 跨特性信号 `BlackboardSlot` 写审计、共享 `RootPage` NDAG/SVT/RVT 流式与去中心化特性宿主（`resources`/`signals`/`blackboard`/`reconstruction` 零 Vulkan 导入）。 |
 | **Layer 3** | **8** | `render-geometry`, `render-material`, `render-shadow`, `render-lighting`, `render-denoise`, `render-effects`, `render-post`, `render-ngx` | 每个渲染特性包各自编译私有 SPIR-V、通过 `PipelineRegistry` / `FeatureStorage` 自治管线与显存，仅通过 `RenderBlackboard`（含强类型 `BlackboardSlot`）与 `prod::*` 令牌交互。**全部 8 个特性包传递零 `engine-world` 依赖且彼此禁止互相依赖；除原生 C++ SDK 桥接器 `render-ngx` 外，其余 7 个特性包禁止依赖 `engine-rhi-vulkan` 或 `ash`**。 |
 | **Layer 4** | **6** | `engine-sim`, `engine-baker`, `engine-harness`, `engine-ui`, `engine-runtime`, `engine-gpu-tests` | **完整纯 CPU 零 GPU 仿真与提取运行时 `engine-sim`**（`SimRuntime` 单帧闭环、`ExtractionCache`/`RenderWorld`、`SceneHost`/`SceneBuilder`/`CpuSceneContext`/`WorldSystemGraph`/`WorldExtractor`/`HiGenRuntime`）、纯 CPU 无头烘焙器 `engine-baker`、无头评测/录屏包 `engine-harness`（仅经 `engine-runtime` + `engine-render-api` 门面，零 `engine-ui`/`gpui`/`engine-uaf`/`engine-assets`/`engine-render-core`）、**仅依赖 `engine-telemetry`** 的 GPUI 桌面工作台 `engine-ui`、瘦身组合式 GPU 四线程总装根 `engine-runtime`（`SimRuntime` + `RenderThread` + `StudioState` + 全生命周期 `EnginePlugin`），以及独立零生产依赖的 GPU 集成与光学契约测试包 `engine-gpu-tests`。 |
-| **Layer 5** | **3** | `scene-afterlight`, `scene-meadow`, `citadel-studio` | 声明式 `ScenePackage` 场景内容包仅依赖 `engine-sim`（+ `engine-render-api`），**传递闭包零 `engine-runtime`/Vulkan/RDG/`render-*` 依赖**；`citadel-studio` 为唯一瘦身顶层宿主（`ui` 为可选 Cargo Feature，`--no-default-features` 可零 `gpui` 纯无头编译）。任何 `engine-*` 或 `render-*` 严禁反向依赖 `scene-*`。 |
+| **Layer 5** | **3** | `scene-afterlight`, `scene-meadow`, `citadel-studio` | 声明式 `ScenePackage` 场景内容包仅依赖 `engine-sim`（+ `engine-render-api`），传递依赖可经渲染 API 到达抽象 RDG 和 RHI，禁止引入 `engine-runtime`、渲染内核、Vulkan、渲染特性和 UI；`citadel-studio` 为唯一瘦身顶层宿主（`ui` 为可选 Cargo Feature，`--no-default-features` 可零 `gpui` 纯无头编译）。任何 `engine-*` 或 `render-*` 严禁反向依赖 `scene-*`。 |
 
 ---
 
@@ -90,12 +90,13 @@ sequenceDiagram
 2. **背压有界单步通道（`bounded(1)`）**：`GT -> PT`、`GT -> RT` 与 `RT -> RHI` 均采用有界深度控制（GPU 端严格限制 `MAX_FRAMES_IN_FLIGHT = 2`），既实现 CPU-GPU 全重叠吞吐，又防止输入到显示的帧延迟失控累积。
 3. Win32 窗口子类过程只收集视口键鼠事件。`engine-input` 使用两个可容纳 128 项事件的数组，短暂加锁交换后在锁外分发。游戏线程采样手柄、处理震动，在切场景重建前后各重置一次输入。控制台与视口共享焦点标志，失焦和溢出会释放持续状态。
 4. 默认画面下无侧栏。GPUI 管理控制台、面板与预览窗口，`UiCommand` 负责工具指令。`TelemetrySections` 按订阅生成分区、环境、控制、GPU 和时间线数据。基本帧统计和工程变更通知保持可用。打开时间线后，下一次异步渲染回执才含资源名称。显式抓图表时不依赖面板。 项目命令绑定签发时的会话，在同一批次和异步文件选择中都校验代次。切换有未保存改动的项目时由用户选择如何处理清单。
+5. 工作台通过 GPUI 前台任务每隔约 16 ms 读取一次遥测和预览。主窗最小化时继续处理消息，Vulkan 提交独立于该任务。关闭时先发 `Shutdown`，等游戏线程释放运行时和交换链、断开遥测桥，再销毁 HWND。RHI 工作线程另有一条独立的退出通知，防止错误退出后仍由队列持有发送端而使等待方卡住。
 
 ---
 
 ## 3. 单帧端到端生命周期（End-to-End Frame Lifecycle）
 
-### 3.1 游戏主线程（`WorldSystemGraph` 28 节点 + `engine_world::Schedule`）
+### 3.1 游戏主线程（[`WorldSystemGraph` 默认节点](../crates/engine-sim/src/graph/builtin.rs) + `engine_world::Schedule`）
 
 1. **异步物理回收（`PhysicsReceive -> PhysicsFeedback / PhysicsWriteback`）**：取回上一帧完成的动态刚体位姿、接触冲量峰值（`StepImpulses`）与触发器事件，更新 `QueryWorld` 动态 `Qbvh` 分区。
 2. **三态空间流式与程序化生态（`WorldStreaming`）**：
@@ -146,6 +147,6 @@ sequenceDiagram
 ## 4. 延伸阅读
 
 - [核心、VFX 和 HUD 的跨语言布局与磁盘格式](data-structures-and-abi.md)
-- [跨模块 Trait、消息与 CI 边界规则](contracts-and-interfaces.md)
+- [跨模块 Trait、消息与本地边界检查](contracts-and-interfaces.md)
 - 架构、数据结构与接口深度重构审计报告：[architecture-audit.md](architecture-audit.md)
 - [36 个模块手册](README.md)、[逐模块审查](module-review.md) 与 [验证数据](validation.md)

@@ -5,7 +5,7 @@
 
 - **所属层级**：Layer 5 — 场景包与宿主应用层（Flagship Urban District, Traffic/Crowd Simulation & Niagara Combat Arena Scene Crate）
 - **Crate 路径**：`scenes/afterlight`
-- **工作区依赖**：只直接引用 `engine-sim`。构建所需的世界、资产、物理、动画和特效类型通过 `engine_sim::authoring` 导入（**CI 传递闭包强制断言零 `engine-runtime`、`engine-render-core`、`engine-rhi-vulkan`、`ash` 及任何 `render-*` 着色器依赖**）。
+- **工作区依赖**：只直接引用 `engine-sim`。构建所需的世界、资产、物理、动画和特效类型通过 `engine_sim::authoring` 导入（**本地测试检查依赖闭包排除 `engine-runtime`、`engine-render-core`、`engine-rhi-vulkan`、`ash` 及任何 `render-*` 着色器依赖**）。
 
 ---
 

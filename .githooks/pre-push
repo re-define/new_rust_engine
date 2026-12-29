@@ -1,0 +1,38 @@
+#!/bin/sh
+# Git for Windows runs this from the working tree root before transferring objects.
+set -eu
+
+tree=$(git rev-parse 'HEAD^{tree}')
+check=false
+while read -r local_ref local_oid remote_ref remote_oid; do
+    if [ "$local_ref" = '(delete)' ]; then
+        continue
+    fi
+    if [ "$(git rev-parse --verify "$local_oid^{tree}")" != "$tree" ]; then
+        echo "Cannot validate $remote_ref against this checkout. Check out and push that revision separately." >&2
+        exit 1
+    fi
+    check=true
+done
+[ "$check" = true ] || exit 0
+
+verify_checkout() {
+    git diff --quiet "$tree" -- || {
+        echo 'Tracked files differ from the push. Commit or set aside those changes before validation.' >&2
+        exit 1
+    }
+    extra=$(git ls-files --others --exclude-standard -- .cargo .githooks scripts apps assets crates docs scenes shaders \
+        Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml rustfmt.toml .rustfmt.toml clippy.toml .clippy.toml README.md AGENTS.md)
+    if [ -n "$extra" ]; then
+        printf 'Untracked build or test inputs would be missing from the push:\n%s\n' "$extra" >&2
+        exit 1
+    fi
+}
+
+verify_checkout
+set -- -NoProfile -NonInteractive -File scripts/check.ps1 -Suite All
+if [ -n "${NGX_SDK_ROOT:-}" ] || [ -d target/ngx-sdk ]; then
+    set -- "$@" -Dlss
+fi
+pwsh "$@" </dev/null
+verify_checkout

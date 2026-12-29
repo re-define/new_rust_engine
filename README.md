@@ -46,11 +46,11 @@ Windows 视口的鼠标、键盘和 XInput 手柄由 [engine-input](docs/modules
 加载器会恢复场景文件已声明的 `placements`。导入和预览只操作资产或预览相机，不能添加场景实例或修改其位置。清单已有实例使用某项资产时，解除引用会返回明确错误。
 
 ### 环境前置要求
-- **Rust** 采用 2024 版语言，Windows x64 MSVC 上使用 Rust 1.92.0 完成本轮验证。
+- **Rust** 使用 2024 版语言、Windows x64 MSVC 和 [rust-toolchain.toml](rust-toolchain.toml) 固定的工具链。GPUI 与平台包已同步到 0.3.0，默认 Rust 1.92 无法编译新版依赖。rustup 在此目录选择项目版本。
 - **Vulkan** 需要 Vulkan 1.3 驱动、SDK 和可执行的 `slangc`。着色器以 SPIR-V 1.6 为目标，设备能力要求见 [Vulkan 后端手册](docs/modules/engine-rhi-vulkan.md)。
 - **可选的 NVIDIA NGX** 在 Win64 MSVC 下启用 `--features dlss`，默认从 `target/ngx-sdk` 或显式指定的 `NGX_SDK_ROOT` 检测 SDK。运行库与设备条件见 [NGX 接入](docs/modules/render-ngx.md)。
 
-### 常用命令（Windows PowerShell）
+### 常用命令（Windows 上的 PowerShell 7）
 
 ```powershell
 # 1. 启动交互式 GPUI Studio 工作台（默认场景 afterlight，可切换 meadow / afterlight-combat / showcase，或从 Assets 面板打开任意场景工程文件夹）
@@ -71,15 +71,18 @@ cargo run --release -p citadel-studio -- --scene meadow --shots target/shots/mea
 cargo run --release -p citadel-studio -- --scene afterlight --system-graphs target/graphs
 cargo run --release -p citadel-studio -- --scene afterlight-combat --record-video target/combat.mp4
 
-# 5. 全工作区静态检查与单元/边界/GPU 集成契约测试
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p engine-runtime --test module_boundaries
-cargo test --workspace
-cargo test --release -p engine-gpu-tests -- --ignored --test-threads=1
-# 有可用的 NGX SDK 和兼容设备时，另跑启用 DLSS 的测试
-cargo test --release -p engine-gpu-tests --features dlss -- --ignored --test-threads=1
-cargo test --release -p engine-render-core optical_shader_contracts -- --ignored --test-threads=1
+# 5. 本地自动化。快速检查架构和文档，完整检查包含 GPUI 和 Vulkan 真机测试
+.\scripts\check.ps1 -Suite Contracts
+.\scripts\check.ps1 -Suite All
+# NGX SDK 和兼容设备可用时加上 DLSS
+.\scripts\check.ps1 -Suite All -Dlss
+
+# 单独复测固定画质路线
+.\target\release\citadel-studio.exe --scene afterlight --quality-gate target/tmp/afterlight
+.\target\release\citadel-studio.exe --scene meadow --quality-gate target/tmp/meadow
 ```
+
+**推送前在本地验收。** 新克隆先核对已有 Git 钩子，再执行 `git config --local core.hooksPath .githooks`。之后推送会自动运行完整检查，失败时中止传输。检查范围、NGX 条件和证据目录见[本地自动化手册](docs/automation.md)。
 
 ---
 
@@ -103,5 +106,5 @@ Windows、Ryzen 7 9700X、RTX 5070、1280×720，Release 版使用场景默认�
 - [**`docs/README.md`**](docs/README.md)：技术文档总目录（索引全部 36 个模块的详细手册）。
 - [**`docs/architecture.md`**](docs/architecture.md)：六层 36-Crate 系统架构、跨线程并发流水线与单帧端到端数据流。
 - [**`docs/data-structures-and-abi.md`**](docs/data-structures-and-abi.md)：内存池布局、二进制归档格式与 25 个核心、4 个特效与 2 个 HUD GPU C-ABI 精确字节字典。
-- [**`docs/contracts-and-interfaces.md`**](docs/contracts-and-interfaces.md)：跨模块接口契约、开放注册表与传递零 GPU CI 模块边界铁律。
+- [**`docs/contracts-and-interfaces.md`**](docs/contracts-and-interfaces.md) 说明跨模块接口、开放注册表与模块依赖边界。
 - [**`docs/architecture-audit.md`**](docs/architecture-audit.md)：全工作区架构、数据结构与接口契约深度重构审计报告及 P0–P3 + Phase A–G 闭环记录。

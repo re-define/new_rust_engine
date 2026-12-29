@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 4A — 纯 CPU 仿真与场景契约层（Pure-CPU Simulation Runtime, Scene Authoring API & World Execution Graph）
 - **Crate 路径**：`crates/engine-sim`
-- **工作区依赖**：`engine-core`、`engine-input`、`engine-hud`、`engine-jobs`、`engine-assets`、`engine-procgen`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-vfx`、`engine-telemetry`（`catalog`）、`engine-render-api`（**CI 传递闭包强制断言零 `engine-runtime`、`engine-render-core`、`engine-rhi-vulkan`、`ash` 与全部 `render-*` 着色器/GPU 依赖**）。
+- **工作区依赖**：`engine-core`、`engine-input`、`engine-hud`、`engine-jobs`、`engine-assets`、`engine-procgen`、`engine-world`、`engine-physics`、`engine-mover`、`engine-uaf`、`engine-vfx`、`engine-telemetry`（`catalog`）、`engine-render-api`（**本地测试检查依赖闭包排除 `engine-runtime`、`engine-render-core`、`engine-rhi-vulkan`、`ash` 与全部 `render-*` 着色器/GPU 依赖**）。
 
 ---
 
@@ -107,4 +107,4 @@ $$\text{span} = \max\!\left(\max_i t_i,\ \frac{\sum_i t_i}{\text{worker\_slots}}
 - 上游 GPU 总装运行时：[engine-runtime.md](engine-runtime.md)
 - 零 Vulkan 渲染配置与快照扩展契约：[engine-render-api.md](engine-render-api.md)
 - 场景包消费端示例：[scene-afterlight.md](scene-afterlight.md)、[scene-meadow.md](scene-meadow.md)
-- 全引擎架构与 CI 传递边界规则：[../architecture.md](../architecture.md)、[../contracts-and-interfaces.md](../contracts-and-interfaces.md)
+- 全引擎架构与依赖闭包检查：[../architecture.md](../architecture.md)、[../contracts-and-interfaces.md](../contracts-and-interfaces.md)

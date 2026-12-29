@@ -13,7 +13,7 @@
 2. **语义槽位去重 `.vtex` v5 稀疏虚拟纹理烘焙**：按归档内容键和材质纹理槽的真实采样语义（BC7_sRGB / BC5 法线 / BC7 线性 / Alpha 截断族 / 1D 调色板）去重压缩并持久化物理瓦片金字塔。
 3. **可复现的成本统计**：输出字典序稳定的网格烘焙成本指标与缓存目录磁盘占用统计。
 
-> **CI 边界红线**（[`module_boundaries.rs`](../../crates/engine-runtime/tests/module_boundaries.rs)）：`engine-baker` 严禁依赖 `engine-ui`、`gpui`、`mp4`、`openh264`、`engine-runtime`、`engine-render-core`、`engine-rhi-vulkan` 或 `ash`。
+> **本地边界检查**（[`module_boundaries.rs`](../../crates/engine-runtime/tests/module_boundaries.rs)）：`engine-baker` 严禁依赖 `engine-ui`、`gpui`、`mp4`、`openh264`、`engine-runtime`、`engine-render-core`、`engine-rhi-vulkan` 或 `ash`。
 
 ---
 

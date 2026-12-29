@@ -9,19 +9,26 @@
 ## 一、全局顶层设计、数据布局、契约与审计文档
 
 1. [**系统架构全景（`architecture.md`）**](architecture.md)
-   - 六层 36-Crate 无环依赖拓扑、5 线程 + 统一 Chase-Lev `WorkerPool` + 后台 `IoPool` 流水线模型，以及从纯 CPU `engine-sim` / ECS / UAF 到四阶段 RDG 编译与 Vulkan 1.3 4-Timeline 提交的单帧完整生命周期。
+   - 六层无环依赖拓扑、五条主线程与共享 `WorkerPool`、后台 `IoPool` 的协作，以及从纯 CPU `engine-sim` 到四阶段 RDG 编译与 Vulkan 1.3 时间线提交的单帧生命周期。
 2. [**核心数据结构、二进制归档与跨语言 GPU ABI（`data-structures-and-abi.md`）**](data-structures-and-abi.md)
    - 代次句柄、64 KiB 空间块、32 KiB ECS 组件页、`FastGeo`、三种磁盘格式和像素布局。列出 25 个核心、4 个 VFX 与 2 个 HUD 的共享结构。
-3. [**跨模块接口契约与 CI 架构边界规范（`contracts-and-interfaces.md`）**](contracts-and-interfaces.md)
-   - ECS 元数据/只读延迟 `HookQueue`/双向关系/多消费者 `MessageCursor`、物理-移动-UAF 零循环三层桥接契约、`RhiDevice`/`RenderEncoder`/`RhiFramePacket`、`BlackboardSlot` + `WorldExtractor`/`SnapshotExtensions`、纯 CPU `SceneHost` 协议、开放扩展注册表与 `module_boundaries.rs` 强制执行的传递零 GPU CI 边界铁律。
+3. [**跨模块接口契约与本地架构检查（`contracts-and-interfaces.md`）**](contracts-and-interfaces.md)
+   - ECS 元数据/只读延迟 `HookQueue`/双向关系/多消费者 `MessageCursor`、物理-移动-UAF 零循环三层桥接契约、`RhiDevice`/`RenderEncoder`/`RhiFramePacket`、`BlackboardSlot` + `WorldExtractor`/`SnapshotExtensions`、纯 CPU `SceneHost` 协议、开放扩展注册表与 `module_boundaries.rs` 强制执行的本地依赖闭包规则。
 4. [**全工作区深度重构与改进审计报告（`architecture-audit.md`）**](architecture-audit.md)
    - 已修正的接口、资源与调度缺陷及历史审计记录。
 5. [逐模块审查与优化建议](module-review.md) 按包区分本轮修改与后续值得验证的假设。
 6. [真机验证与性能对照](validation.md) 记录构建配置、正常吞吐、帧时间、显存和光影检查范围。
+7. [推送前的本地检查](automation.md) 说明 Git 钩子的启用方法、工作区检查、GPU 画质门禁及失败定位。
+
+### 维护手册
+
+运行 `cargo test -p engine-runtime --test documentation`，完整工作区测试也会执行这组[文档检查](../crates/engine-runtime/tests/documentation.rs)。新增或移动包时，按 Cargo 包名维护手册文件名与一级标题，同步更新本页、[根目录概览](../README.md)、[架构表和分层图](architecture.md)、[逐模块审查](module-review.md)及[分层规则](../crates/engine-runtime/tests/module_boundaries/layers.rs)。
+
+本地链接和图片相对于所在文档解析，逐级检查路径大小写。模块手册中的 `src/` 文件路径从对应包目录起算，`shaders/` 路径从仓库根目录起算。标为 `text` 的源码树以包目录或其子目录开头，用四个字符表示一级缩进，同级并列文件用 ` & ` 分隔。历史审计记录中的旧路径可以保留，实际链接仍须有效。检查不访问外部网址，也不校验页面锚点。
 
 ---
 
-## 二、全 36 个 Workspace Crate 逐模块详细技术手册
+## 二、工作区模块手册
 
 ### Layer 0 — 基础原语、输入、HUD、任务调度与构建底座（7 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |
@@ -71,10 +78,10 @@
 | :--- | :--- |
 | [`modules/engine-sim.md`](modules/engine-sim.md) | 纯 CPU 零 GPU 完整仿真与提取运行时：`SimRuntime`（物理/Mover/UAF/流送/提取）、`ExtractionCache`/`RenderWorld`、`SceneHost`/`SceneBuilder`/`CpuSceneContext`、`WorldSystemGraph`、`WorldExtractor` 与 `HiGenRuntime` |
 | [`modules/engine-baker.md`](modules/engine-baker.md) | 纯 CPU 零 GPU 依赖离线资产烘焙库（并行 `.ndag` v13 虚拟几何与 `.vtex` v5 BC5/BC7 虚拟纹理预编译） |
-| [`modules/engine-harness.md`](modules/engine-harness.md) | 无头基准遥测表、`.ndag` 流式像素误差审计、交互式甘特 `systems.html` 生成器与 22 Mbps OpenH264 MP4 录制器（零 UI/UAF/Assets/RenderCore 依赖） |
-| [`modules/engine-runtime.md`](modules/engine-runtime.md) | 组合式四线程 GPU 总装根（`SimRuntime` + `RenderThread` + `StudioState`）、全生命周期 `EnginePlugin`（`build_render` + `build`）与传递闭包 CI 边界测试 |
-| [`modules/engine-ui.md`](modules/engine-ui.md) | 默认视口与控制台，按命令打开资产、分区、控制、环境、GPU 和时间线面板，支持独立资产预览 |
-| [`modules/engine-gpu-tests.md`](modules/engine-gpu-tests.md) | 开发依赖隔离的真机回归，覆盖光学、几何、流送、HUD、内存和可选 NGX |
+| [`modules/engine-harness.md`](modules/engine-harness.md) | 无头基准遥测表、`.ndag` 流式像素误差审计、交互式甘特 `systems.html` 生成器与 22 Mbps OpenH264 MP4 录制器（零 UI/UAF/Assets/RenderCore 依赖）。固定路线画质判定与队列检查 |
+| [`modules/engine-runtime.md`](modules/engine-runtime.md) | 组合式四线程 GPU 总装根（`SimRuntime` + `RenderThread` + `StudioState`）、全生命周期 `EnginePlugin`（`build_render` + `build`）、依赖边界与文档一致性测试 |
+| [`modules/engine-ui.md`](modules/engine-ui.md) | 默认视口与控制台，按命令打开资产、分区、控制、环境、GPU 和时间线面板。GPUI 0.3 异步开窗、独立资产预览和有序停机 |
+| [`modules/engine-gpu-tests.md`](modules/engine-gpu-tests.md) | 开发依赖隔离的真机回归，覆盖光学、几何、流送、HUD、内存和可选 NGX。真实日照阴影的关闭及恢复对照 |
 
 ### Layer 5 — 场景包与宿主应用层（3 Crates）
 | 模块手册 | 核心职责与关键算法摘要 |

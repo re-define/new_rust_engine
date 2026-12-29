@@ -74,4 +74,4 @@ crates/engine-rhi/src/
 
 - Vulkan 1.3 生产级后端实现：[engine-rhi-vulkan.md](engine-rhi-vulkan.md)
 - 纯 CPU 确定性 RDG 图编译器：[engine-rdg.md](engine-rdg.md)
-- 跨模块 RHI 与 CI 边界契约：[../contracts-and-interfaces.md](../contracts-and-interfaces.md)
+- 跨模块 RHI 与模块边界契约：[../contracts-and-interfaces.md](../contracts-and-interfaces.md)

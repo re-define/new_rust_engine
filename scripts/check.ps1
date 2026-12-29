@@ -1,0 +1,69 @@
+#requires -Version 7.0
+[CmdletBinding()]
+param(
+    [ValidateSet('Contracts', 'Workspace', 'Gpu', 'All')]
+    [string]$Suite = 'Workspace',
+    [switch]$Dlss,
+    [ValidatePattern('^[A-Za-z0-9_-]+$')]
+    [string]$ReportName = (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+function Invoke-CargoCheck {
+    param([string]$Label, [string[]]$Arguments, [string[]]$Expected = @())
+    Write-Host "==> cargo $Arguments"
+    $log = Join-Path $reports "$Label.log"
+    & cargo @Arguments 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed (cargo exit $LASTEXITCODE)" }
+    # An empty libtest filter returns zero. Require the intended tests to actually run.
+    foreach ($test in $Expected) {
+        $pattern = '^test (?:.*::)?' + [regex]::Escape($test) + ' \.\.\. ok$'
+        if (-not (Select-String -LiteralPath $log -Pattern $pattern -Quiet)) {
+            throw "$Label did not run $test"
+        }
+    }
+}
+
+function Invoke-ContractChecks {
+    Invoke-CargoCheck 'boundaries' @('test', '--locked', '-p', 'engine-runtime', '--test', 'module_boundaries') @(
+        'feature_packages_do_not_import_their_consumers_or_peers', 'rdg_core_has_zero_vulkan_imports',
+        'render_features_and_reconstruction_have_zero_vulkan_leaks'
+    )
+    Invoke-CargoCheck 'documentation' @('test', '--locked', '-p', 'engine-runtime', '--test', 'documentation') @(
+        'manuals_and_layers_match_workspace', 'local_links_and_source_references_resolve'
+    )
+}
+
+function Invoke-WorkspaceChecks {
+    Invoke-CargoCheck 'fmt' @('fmt', '--all', '--', '--check')
+    Invoke-CargoCheck 'clippy' @('clippy', '--locked', '--workspace', '--all-targets', '--', '-D', 'warnings')
+    Invoke-ContractChecks
+    $headless = @('--locked', '-p', 'citadel-studio', '--no-default-features')
+    Invoke-CargoCheck 'headless-clippy' (@('clippy') + $headless + @('--all-targets', '--', '-D', 'warnings'))
+    Invoke-CargoCheck 'headless-tests' (@('test') + $headless) @('reference_tours_reject_overrides_in_either_order')
+    Invoke-CargoCheck 'native-input' @('test', '--locked', '-p', 'engine-input', '--features', 'native') @(
+        'destroying_hidden_popup_removes_both_hooks_and_releases_shared_state'
+    )
+    Invoke-CargoCheck 'workspace' @('test', '--locked', '--workspace', '--quiet')
+}
+
+Push-Location (Join-Path $PSScriptRoot '..')
+try {
+    $gpu = $Suite -in @('Gpu', 'All')
+    if ($Dlss -and -not $gpu) { throw '-Dlss requires -Suite Gpu or All' }
+    $reports = "target/tmp/checks/$ReportName"
+    # Never let a previous passing report satisfy a new run.
+    New-Item -ItemType Directory -Path $reports | Out-Null
+    Write-Host "PowerShell $($PSVersionTable.PSVersion) | $Suite | $reports"
+    if ($Suite -eq 'Contracts') { Invoke-ContractChecks }
+    if ($Suite -in @('Workspace', 'All')) { Invoke-WorkspaceChecks }
+    if ($gpu) {
+        . (Join-Path $PSScriptRoot 'check-gpu.ps1')
+        Invoke-GpuChecks
+    }
+    Write-Host "Passed $Suite. Reports: $reports"
+} finally {
+    Pop-Location
+}

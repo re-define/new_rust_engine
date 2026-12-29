@@ -2,7 +2,7 @@
 
 - **所属层级**：Layer 2 — 渲染硬件接口与图编译层（Deterministic Multi-Queue Render Dependency Graph Compiler）
 - **Crate 路径**：`crates/engine-rdg`
-- **工作区依赖**：仅 `engine-core`、`engine-rhi`（及 `anyhow`、`bytemuck`、`serde`）；由 CI `module_boundaries.rs` 从 Cargo 依赖与 `src/**/*.rs` 源码文本双重强制保证**零 `engine-rhi-vulkan`、零 `ash::vk` 导入**。
+- **工作区依赖**：仅 `engine-core`、`engine-rhi`（及 `anyhow`、`bytemuck`、`serde`）；由本地测试 `module_boundaries.rs` 从 Cargo 依赖与 `src/**/*.rs` 源码文本双重强制保证**零 `engine-rhi-vulkan`、零 `ash::vk` 导入**。
 
 ---
 
