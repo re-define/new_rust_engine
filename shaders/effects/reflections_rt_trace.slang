@@ -48,12 +48,21 @@ void traceCompacted<let reuse:bool>(uint3 id) {
     }
     uint h = reflHeight();
     float extent = reflExtent(s.width);
-    if ((cam.camera_flags & CAMERA_FLAG_REFLECTION_SSR) != 0) {
-        hit = evalSsrHit(cam, pixel, start, origin, traceDir, s.width);
-    }
-
     const float nearRange = 2.0;
     float farWeight = reflFarWeight(s.width, s.energy, origin.w);
+    if ((cam.camera_flags & CAMERA_FLAG_REFLECTION_SSR) != 0) {
+        hit = evalSsrHit(cam, pixel, start, origin, traceDir, s.width);
+        // A depth crossing can be a silhouette or a back face. Require the same
+        // visible surface and distance budget as a projected hardware hit.
+        if (hit.confidence > 0) {
+            uint2 px;
+            float2 uv;
+            if (!visibleProjection(cam, pc.visibility, reflNormal(), start + hit.distance * traceDir, traceDir, px, uv))
+                hit = (SpecularHit)0;
+            else
+                hit.confidence *= lerp(1.0, farWeight, smoothstep(0.5 * nearRange, nearRange, hit.distance));
+        }
+    }
     if (hit.confidence < 0.94) {
         RayHit ray;
         RcRegion region = (RcRegion)0;

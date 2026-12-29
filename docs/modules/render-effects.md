@@ -87,7 +87,7 @@ $$\text{cdf} = 0.75\,u_y, \qquad r_{\text{slope}} = \frac{\text{cdf}}{1 - \text{
 
 [分类与追踪](../../crates/render-effects/src/reflections.rs)共用 `Push::surface` 绑定相机、可见性、GBuffer、分辨率和 BRDF 查找表。两阶段都用 `loadReflSurface` 计算能量，`luts` 低 16 位必须是当前设备的 BRDF 槽。分类时高 16 位留零，追踪时写入预滤波天空槽。这样分类可与直接光并行，暗色表面也能按真实镜面响应入队。
 
-[混合追踪](../../shaders/effects/reflections_rt_trace.slang)在默认和 `--rays mega` 模式下先用 `evalSsrHit` 查询当前帧可见深度。置信度达到 0.94 时直接使用屏幕光照，其余射线按原有距离预算发起硬件查询。命中投影通过深度、朝向与材质校验时复用屏幕光照，否则进入独立命中着色。严格 `--rays hardware` 跳过屏幕预查。普通与 ReSTIR 反射共用该策略。
+[混合追踪](../../shaders/effects/reflections_rt_trace.slang)在默认和 `--rays mega` 模式下先用 `evalSsrHit` 查询当前帧可见深度。屏幕命中按硬件命中重投影的深度和朝向条件复核，远处命中按相同的粗糙度、能量和距离权重衰减置信度。置信度达到 0.94 时直接使用屏幕光照，其余射线按原有距离预算发起硬件查询。命中投影通过深度、朝向与材质校验时复用屏幕光照，否则进入独立命中着色。严格 `--rays hardware` 跳过屏幕预查。普通与 ReSTIR 反射共用该策略。
 
 #### 粗糙反射的预算与天空高光替换
 
