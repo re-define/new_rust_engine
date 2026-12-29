@@ -32,11 +32,11 @@ pub use program::{
     ChannelType, ChooserSelectionMode, EvaluationFrequency, EvaluationGraph, EvaluationStats,
     EventId, GraphDrive, GraphInputs, GraphResult, InjectionId, InjectionView, InterfaceQuery,
     LayerId, LayerPhase, LayerView, LoopMode, MAX_BLEND_STACK_LAYERS, NodeSet, NotifyKind,
-    NotifyOutput, OpBindings, OpSignature, Parameter, ParameterId,
-    PoseTrait, PoseValues, ProxyTable, SelectionBehavior, SequenceState, SimulationState,
-    SlotSelection, StateChange, StateChangeKind, StateTaskContext, StateTreeTask, StepRig,
-    SyncInputs, TaskTrigger, TraitRegistry, TraitUpdate, TraitView, TransitionPayloadSpec,
-    TransitionTrigger, UpdateStats, Value,
+    NotifyOutput, OpBindings, OpSignature, Parameter, ParameterId, PoseTrait, PoseValues,
+    ProxyTable, SelectionBehavior, SequenceState, SimulationState, SlotSelection, StateChange,
+    StateChangeKind, StateTaskContext, StateTreeTask, StepRig, SyncInputs, TaskTrigger,
+    TraitRegistry, TraitUpdate, TraitView, TransitionPayloadSpec, TransitionTrigger, UpdateStats,
+    Value,
 };
 mod history;
 pub use history::{HistoryScope, PoseHistory, PoseHistoryConfig, PoseStage};
@@ -58,8 +58,8 @@ pub use motion_bank::{
 pub use traits::{
     CompactPose, ContinuingPoseBiasCurve, FootIkTrait, InertializationTrait,
     InteractionAlignTarget, MotionDecision, MotionMatchingTrait, PhysicsAnimFeedback, PoseJob,
-    SearchOutcome, SelectionReason, TraitStack, UafEvalContext, UafInstance,
-    UpperBodyOverlayTrait, bake_skin_matrices_bound, evaluate_pose_jobs,
+    SearchOutcome, SelectionReason, TraitStack, UafEvalContext, UafInstance, UpperBodyOverlayTrait,
+    bake_skin_matrices_bound, evaluate_pose_jobs,
 };
 pub use warping::{
     ActorAlignState, MotionWarpingTrait, OffsetRootBoneConfig, OffsetRootBoneTrait, OffsetRootMode,
@@ -68,6 +68,16 @@ pub use warping::{
 };
 
 pub(crate) use engine_core::smoothstep;
+
+// Shared serde default for rates, weights and normalized phase endpoints.
+fn unit_f32() -> f32 {
+    1.0
+}
+
+#[inline]
+fn wrap_yaw(angle: f32) -> f32 {
+    angle.sin().atan2(angle.cos())
+}
 
 #[inline]
 pub(crate) fn shortest_yaw_delta(from: glam::Quat, to: glam::Quat) -> f32 {

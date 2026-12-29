@@ -662,7 +662,12 @@ fn blend_stack_overflow_collapses_into_dead_blend_and_injection_site_lifecycle()
         "BlendStack must cap live layers at {}, got {live_layers}",
         MAX_BLEND_STACK_LAYERS
     );
-    assert!(inst.current_pose.rotations.iter().all(|q| q.is_normalized()));
+    assert!(
+        inst.current_pose
+            .rotations
+            .iter()
+            .all(|q| q.is_normalized())
+    );
 
     // 2. Named runtime InjectionSite: mount clip -> checkpoint -> eject with DeadBlend -> rollback.
     let inj_id = graph
@@ -680,7 +685,12 @@ fn blend_stack_overflow_collapses_into_dead_blend_and_injection_site_lifecycle()
     assert!(graph.eject_site(&mut inst, "montage_slot", Some(0.12)));
     // During DeadBlend decay after ejection, site remains briefly live and produces valid rotations.
     stack.tick(&ctx, &mut inst);
-    assert!(inst.current_pose.rotations.iter().all(|q| q.is_normalized()));
+    assert!(
+        inst.current_pose
+            .rotations
+            .iter()
+            .all(|q| q.is_normalized())
+    );
     for _ in 0..8 {
         stack.tick(&ctx, &mut inst);
     }
@@ -692,6 +702,34 @@ fn blend_stack_overflow_collapses_into_dead_blend_and_injection_site_lifecycle()
         graph.active_injection(&inst, "montage_slot").unwrap().id,
         inj_id
     );
+}
+
+#[test]
+fn chooser_distinguishes_author_order_from_rank_at_the_angle_seam() {
+    let reg = engine_core::GameplayTagRegistry::new();
+    let tags = engine_core::GameplayTagContainer::new();
+    let mut table = ChooserTable::new();
+    for (name, priority, weight) in [
+        ("low", 1, 10.0),
+        ("first", 2, 1.0),
+        ("a", 2, 2.0),
+        ("b", 2, 2.0),
+    ] {
+        table.add_row(
+            ChooserRow::new(name)
+                .with_column(ChooserColumn::angle_sector(135.0, -135.0))
+                .with_priority(priority)
+                .with_weight(weight),
+        );
+    }
+    for angle in [-180.0, 180.0] {
+        let ctx = ChooserEvalContext::new(&tags, &reg, 2.0, angle);
+        assert_eq!(table.evaluate_first(&ctx), Some(&"first"));
+        assert_eq!(
+            table.evaluate_ranked(&ctx),
+            [(&"a", 2.0), (&"b", 2.0), (&"first", 1.0), (&"low", 10.0)]
+        );
+    }
 }
 
 #[test]
@@ -728,10 +766,7 @@ fn chooser_table_continuing_pose_bias_curve_and_two_actor_interaction_alignment(
     let fwd_ctx = ChooserEvalContext::new(&tags, &reg, 3.0, 15.0);
     assert_eq!(table.evaluate_first(&fwd_ctx), Some(&"combat_forward"));
     let idle_ctx = ChooserEvalContext::new(&tags, &reg, 0.0, 0.0);
-    assert_eq!(
-        table.evaluate_first(&idle_ctx),
-        Some(&"locomotion_default")
-    );
+    assert_eq!(table.evaluate_first(&idle_ctx), Some(&"locomotion_default"));
 
     // 2. JSON Chooser node using new `gameplay_tag`, `speed_range`, and `angle_sector` filter columns.
     let json = format!(

@@ -37,7 +37,7 @@ crates/engine-physics/src/
 ## 3. 核心数据结构与协议布局
 
 - **`QueryWorld` 双分区结构**：
-  - `statics: ProxyPartition`（`BodyKind::Static`，挂接独立 `static_origin: DVec3`，仅偏移 $> 4096\text{ m}$ 时重定基）与 `dynamics: ProxyPartition`（`Kinematic | Dynamic`，挂接三维 128 m 量化 `origin: DVec3`）各自维护 `proxies: Vec<Proxy>`、`tree: Qbvh<u32>`、`workspace: QbvhUpdateWorkspace` 与 `edits_since_rebalance`（满 `64` 次结构编辑才触发重平衡）；`QueryView` 查询前按分区原点平移射线/胶囊体，并在命中后将证人点转换回世界坐标。
+  - `statics: ProxyPartition`（`BodyKind::Static`，挂接独立 `static_origin: DVec3`，仅偏移 $> 4096\text{ m}$ 时重定基）与 `dynamics: ProxyPartition`（`Kinematic | Dynamic`，挂接三维 128 m 量化 `origin: DVec3`）各自维护 `proxies: Vec<Proxy>`、`tree: Qbvh<u32>`、`workspace: QbvhUpdateWorkspace` 与 `edits_since_rebalance`（增删代理后在本轮 `refit` 时重平衡，普通更新累积 `64` 次触发重平衡，整体重定基只刷新边界）；`QueryView` 查询前按分区原点平移射线/胶囊体，并在命中后将证人点转换回世界坐标。
   - `samples: Vec<Isometry<f32>>`：当单帧跨多个固定步（`steps > 1`）时，平铺保存运动学平台插值姿态以及高速 `Dynamic` 刚体（单固定步位移 $> 0.02\text{ m}$ 或角速度 $> 0.01\text{ rad}$）的速度外推子步姿态（`apply_dynamic_extrapolation_for`），`Proxy::aabb` 对所有子步包络求并集，每帧仅需 `refit` 一次即可支持任意子步的精确 `SubstepQuery` 与 `support_delta_at(entity, point, substep)` 支撑面刚体位移/偏航增量查询。
 - **`QueryFilter` 与对称同宿主过滤（`ResolvedFilter` & `OwnerFilterHooks`）**：
   - `QueryWorld` 与 `RapierBackend` 严格执行完全对称的碰撞过滤规则：① 排除自身及同一宿主角色（`owner`）下挂的所有物理骨骼碰撞体，同时完整保留跨角色骨骼与胶囊体交互；② 双向位掩码 `(a.memberships & b.filter) != 0 && (b.memberships & a.filter) != 0`。
@@ -48,10 +48,10 @@ crates/engine-physics/src/
 
 ## 4. 跨线程帧同步契约
 
-1. **帧首回收（`PhysicsReceive`）**：主线程调用 `PhysicsThread::collect_previous_output()` 取得上一帧异步求解完成的 `PhysicsOutputBuffer`（内含按 `EntityId::to_u64()` 升序排列的统一 `bodies: Vec<DynamicBodySample>` 与 `contacts`，取代历史三路平行数组），调用 `QueryWorld::sync_dynamics(&output)` 更新动态查询树。
-2. **同步查询准备（`SceneQuery`）**：流式增删与已知平台轨迹写入 `PhysicsInputBuffer` 后，先调用 `QueryWorld::sync_inputs(&inputs, steps)` 构建本帧静态/运动学子步查询视图 `QueryView<'_>`。
-3. **并发移动与骨骼增量发布**：`Mover` 在 `WorkerPool` 中并发只读查询 `QueryView`；随后角色胶囊体与物理骨骼目标通过 `QueryWorld::sync_edits` 增量更新并写入同一份 `PhysicsInputBuffer`。
-4. **异步提交（`PhysicsSimulation`）**：调用 `PhysicsThread::submit_step(inputs, time)` 将缓冲移交后台物理线程，与主线程后半帧（`AnimationPostPhysics`、`BoneSockets`、`ExtractSnapshot`）完全并行执行。
+1. **帧首回收（`PhysicsReceive`）**。主线程调用 `PhysicsThread::collect_previous_output()` 取得上一帧异步求解完成的 `PhysicsOutputBuffer`。常规帧通过 `QueryWorld::sync_dynamics_staged(&output)` 暂存刚体位置、旋转和速度，查询仍看到上一份完整的姿态及广相包围盒。单步模式通过 `sync_dynamics` 立即发布。
+2. **同步查询准备（`SceneQuery`）**。调用 `QueryWorld::sync_inputs(&inputs, steps)`，在同一轮动态代理遍历中外推动态刚体、清理运动学平台旧样本并重设平台起始姿态，随后应用本帧编辑，统一更新查询树。瞬移恢复权威旋转、清零线速度与角速度、废弃预测样本，避免瞬移后首帧查询使用错误的朝向。
+3. **并发移动与骨骼增量发布**。Mover 在 `WorkerPool` 中并发只读查询 `QueryView`。`CharacterQueries` 在移动后同步角色胶囊体变更。`BoneQueries` 在 `PhysicalPose` 后同步骨骼目标。两者按同一游标调用 `QueryWorld::sync_edits`，仅处理上一次同步后追加的姿态目标、瞬移与形状修改。
+4. **物理提交与单步**。`PhysicsThread::submit_step(inputs, time)` 将缓冲移交物理线程。常规帧允许求解器与 `AnimationPostPhysics`、`BoneSockets` 和快照提取重叠。`FrameInput::SINGLE_STEP` 在同一帧等待结果，立即更新查询、刚体变换和显示姿态。下一帧清空已消费的接触与触发事件，避免重放。
 
 ---
 

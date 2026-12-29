@@ -139,3 +139,47 @@ fn cross_layer_hash_exclusion_and_steepness_density_work() {
         }
     }
 }
+
+#[test]
+fn cross_layer_exclusion_respects_later_radius_even_if_first_is_zero() {
+    let first = BiomeLayerRule {
+        layer_id: 1,
+        min_altitude: 0.0,
+        max_altitude: 10.0,
+        min_normal_y: 0.5,
+        max_normal_y: 1.0,
+        min_shore_dist: 0.0,
+        competition_radius: 0.0,
+        scale_range: [1.0, 1.0],
+        candidates_per_chunk: 4,
+    };
+    let second = BiomeLayerRule {
+        layer_id: 2,
+        competition_radius: 2.0,
+        ..first.clone()
+    };
+    let rules = [first, second];
+    let evaluate = |cross_layer_exclusion| {
+        evaluate_pcg_chunk_ex(
+            &Grid,
+            PcgChunk {
+                origin: [0.0; 2],
+                size: 32.0,
+                seed: 123,
+            },
+            &rules,
+            BiomeEvaluationOptions {
+                cross_layer_exclusion,
+                steepness_falloff: 0.0,
+            },
+            |_, _| 5.0,
+            |_, _| Vec3::Y,
+            |_, _| 10.0,
+            |_, _| false,
+        )
+    };
+    assert_eq!(evaluate(false).len(), 8);
+    let shared = evaluate(true);
+    assert_eq!(shared.len(), 4);
+    assert!(shared.iter().all(|p| p.layer_id == 1));
+}

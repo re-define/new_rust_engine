@@ -6,17 +6,15 @@ mod sweep;
 mod tests;
 use crate::TraversalPath;
 use crate::layered::{LayeredMove, MixMode};
-use crate::modes::{
-    FallingMode, ModeId, MovementMode, SlidingMode, TraversalMode, WalkingMode,
-};
+use crate::modes::{FallingMode, ModeId, MovementMode, SlidingMode, TraversalMode, WalkingMode};
 use crate::modifiers::{
     ActiveModifier, InstantMovementEffect, ModifierHandle, MovementModifier, SimBlackboard,
 };
 use crate::trajectory::TrajectoryHistory;
 use crate::transitions::MovementTransition;
-use engine_core::{EntityId, GameplayTag, GameplayTagRegistry};
 use engine_core::motion::{MotionCommand, MotionProgram};
 pub use engine_core::motion::{RootMotionDelta, TrajectoryPoint, TrajectoryPrediction};
+use engine_core::{EntityId, GameplayTag, GameplayTagRegistry};
 use engine_physics::PhysicsSceneQuery;
 use glam::{DVec3, Quat, Vec3};
 pub use playback::{MoverCheckpoint, StepReport};
@@ -260,20 +258,28 @@ impl MoverComponent {
         }
     }
 
-    fn cancel_modifiers_where(&mut self, mut predicate: impl FnMut(&ActiveModifier) -> bool) -> usize {
-        let mut removed = 0usize;
-        let mut i = 0;
-        while i < self.modifiers.len() {
-            if predicate(&self.modifiers[i]) {
-                let mut active = self.modifiers.remove(i);
-                active
-                    .modifier
-                    .on_end(&mut self.state, &mut self.blackboard);
-                removed += 1;
-            } else {
-                i += 1;
+    fn retire_modifiers(
+        &mut self,
+        mut retire: impl FnMut(&mut ActiveModifier, &MoverSyncState) -> bool,
+    ) -> usize {
+        let before = self.modifiers.len();
+        self.modifiers.retain_mut(|active| {
+            if !retire(active, &self.state) {
+                return true;
             }
-        }
+            active
+                .modifier
+                .on_end(&mut self.state, &mut self.blackboard);
+            false
+        });
+        before - self.modifiers.len()
+    }
+
+    fn cancel_modifiers_where(
+        &mut self,
+        mut predicate: impl FnMut(&ActiveModifier) -> bool,
+    ) -> usize {
+        let removed = self.retire_modifiers(|active, _| predicate(active));
         if removed > 0 {
             self.refresh_modifier_blackboard();
         }
@@ -323,17 +329,7 @@ impl MoverComponent {
     }
 
     fn tick_modifiers(&mut self, dt: f32) {
-        let mut i = 0;
-        while i < self.modifiers.len() {
-            if self.modifiers[i].modifier.tick(&self.state, dt) {
-                let mut active = self.modifiers.remove(i);
-                active
-                    .modifier
-                    .on_end(&mut self.state, &mut self.blackboard);
-            } else {
-                i += 1;
-            }
-        }
+        self.retire_modifiers(|active, state| active.modifier.tick(state, dt));
         self.refresh_modifier_blackboard();
     }
 
@@ -562,4 +558,3 @@ impl MoverComponent {
         };
     }
 }
-

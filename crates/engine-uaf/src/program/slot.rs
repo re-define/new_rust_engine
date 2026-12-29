@@ -135,15 +135,11 @@ impl CompiledFilter {
                 let v_local = (eval.info.ctx.world_rot.inverse() * eval.info.ctx.physics.velocity)
                     .with_y(0.0);
                 let deg = if v_local.length_squared() > 1e-4 {
-                    crate::chooser::wrap_angle_deg(v_local.x.atan2(v_local.z).to_degrees())
+                    v_local.x.atan2(v_local.z).to_degrees()
                 } else {
                     0.0
                 };
-                if min_deg <= max_deg {
-                    deg >= *min_deg && deg <= *max_deg
-                } else {
-                    deg >= *min_deg || deg <= *max_deg
-                }
+                crate::chooser::in_angle_sector(deg, *min_deg, *max_deg)
             }
             Self::Condition(cond) => cond.matches(eval),
         }
@@ -195,10 +191,6 @@ pub(super) struct Slot {
     pub options: BTreeMap<String, usize>,
 }
 
-fn default_row_weight() -> f32 {
-    1.0
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Row {
@@ -207,7 +199,7 @@ pub(super) struct Row {
     pub when: Option<Condition<String>>,
     #[serde(default)]
     pub filters: Vec<ChooserFilterSpec>,
-    #[serde(default = "default_row_weight")]
+    #[serde(default = "crate::unit_f32")]
     pub weight: f32,
     #[serde(default)]
     pub pose_cost_clip: Option<String>,

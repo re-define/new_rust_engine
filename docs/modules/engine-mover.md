@@ -49,7 +49,7 @@ crates/engine-mover/src/
   - `MovementFrame` 维护跨 0 步高刷渲染帧的 3 位按键上升沿锁存器 `pending_buttons`（`jump | vault | slide`，确保高帧率下按键边沿绝不漏触发或重触发）、未消费外部根位移 `pending_root`、稳态 `>= 60 FPS` 零堆内联存储 + 溢出复用的 `ReportStorage`、动作游标 `Player` 以及供渲染插值 `display_pose(alpha)` 使用的上一子步姿态 `previous`。
 - **`SimBlackboard`、`GroundReactionConfig` 与 `MoverCheckpoint`**：
   - `SimBlackboard` 集中存储移动平台锚点 `RelativeBaseAnchor`、聚合标签 `active_tags: GameplayTagContainer`、`speed_scale`、`capsule_half_height_override` 与确定性哈希标量表；
-  - `GroundReactionConfig`（默认关闭，`character_mass_kg = 80.0`、`fractional_ground_reaction = 0.5`、`radial_force_limit = 1200.0 N`）控制向 `BodyKind::Dynamic` 支撑面与顶推刚体发射受限幅的反作用冲量（由 `drain_reactions()` 汇总并经 `engine-runtime` 注入 `PhysicsInputBuffer::impulses`）；
+  - `GroundReactionConfig`（默认关闭，`character_mass_kg = 80.0`、`fractional_ground_reaction = 0.5`、`radial_force_limit = 1200.0 N`）控制向 `BodyKind::Dynamic` 支撑面与顶推刚体发射受限幅的反作用冲量。Mover 按实体合并冲量，`engine-sim` 通过 `drain_reactions()` 收集并写入 `PhysicsInputBuffer::impulses`。
   - `MoverCheckpoint` 深拷贝 `MoverSyncState`、`SimBlackboard`、2.0 s `TrajectoryHistory`、活跃 `LayeredMove`、队列中的 `InstantMovementEffect`、全部 `MovementModifier` 与 `Player` 动画游标（零物理句柄持有），支持本地预测回滚完全重演。
 
 ---
@@ -75,8 +75,8 @@ crates/engine-mover/src/
 ```
 
 2. **只读几何翻越接口 `TraversalMotion`**：`Mover` 独立探测出 `TraversalProbe`，交由 `TraversalMotion::choose` 挑选代价最低且通过 `Mover::admissible` 逐帧胶囊体碰撞校验的翻越轨迹，碰撞权威始终归属 `Mover`。
-3. **有状态固定步双阶段握手 `StepGraph`**：
-   - 扫掠前调用 `propose(GraphStep)`：仅在无翻越、无分层技能、无 `MotionProgram` 抢占时（`can_drive == true`）允许 UAF 图提交 `GraphMove`；
+3. **有状态固定步双阶段握手 `StepGraph`** 由 `engine-sim` 的 `movement/animation.rs` 中的 `Driver` 对接 UAF。
+   - 扫掠前调用 `propose(GraphStep)`。仅在无翻越、无分层技能、无 `MotionProgram` 位移和显式 `warped_root_motion` 时，Mover 才接受 UAF 图返回的 `GraphMove`。在当前子步结束的技能仍参与本次混合，并阻止图接管位移。
    - 扫掠与接地裁决后调用 `resolve(ResolvedStep)`：将经碰撞裁剪后的真实位移 `report.accepted`、单步着地事件与轨迹预测回传 UAF 推进固定步姿态求值与 `PoseHistory` 写入。
 
 ---
@@ -99,8 +99,10 @@ crates/engine-mover/src/
    $$\Delta\mathbf{p} = \mathbf{T}_{\text{anim}}(\phi_{\text{next}}) - (\mathbf{p}_{\text{current}} - \mathbf{p}_{\text{start}})$$
    从数学上消除多子步浮点累加漂移。
 
-### 5.3 步内 `RemainingMs` 时间退还与 2.0 s 过去/未来模式推演轨迹（`mover.rs` & `trajectory.rs`）
-- **步内时间退还（`RemainingMs`）**：单固定步 $\Delta t = 1/60\text{ s}$ 内，若空中角色在 $\text{toi} \in (0.05, 0.95)$ 触地转入 `WalkingMode`，或可插拔 `MovementTransition` 返回 `refund_time = true`，仅消费 $\Delta t_{\text{used}} = \max(\Delta t \cdot \text{toi},\ 10^{-4})$，剩余 $\Delta t_{\text{rem}} = \Delta t - \Delta t_{\text{used}}$ 立即在同一固定步内由新模式继续积分（上限 `MAX_SUBSTEP_REFUNDS = 3`，`StepGraph::propose` 仅在首个子片 `refunds == 0` 触发一次）。
+### 5.3 固定步、时间退还与轨迹推演（`mover/step.rs`、`mover.rs`、`trajectory.rs`）
+- **效果与修饰器**。每个固定步按入队顺序消费一次性效果并复用队列容量。批量取消和计时到期共用有序的原地筛选，每个移除项调用一次 `on_end`，再按保留顺序重建黑板聚合。分层动作也按原顺序混合并原地移除已结束项，避免多项同时结束时反复搬移后续元素。
+- **转换优先级**。每次评估先按注册顺序检查全局转换，再检查当前模式的局部转换。首个指向其他模式的结果触发 `on_trigger` 并切换模式。扫掠后的评估若未命中，才检查模式自身的 `evaluate_transition`。
+- **步内时间退还（`RemainingMs`）**。空中角色在 $\text{toi} \in (0.05, 0.95)$ 触地时可仅消费 $\Delta t_{\text{used}} = \max(\Delta t \cdot \text{toi},\ 10^{-4})$。若转换允许退还，或未发生转换且已接地，且剩余时长大于 $10^{-4}$ 秒，则继续积分。`refund_time = true` 本身不会产生额外时间。每个固定步最多退还 `MAX_SUBSTEP_REFUNDS = 3` 次，`StepGraph::propose` 仅在首个子片调用。
 - **过去 + 未来模式推演与运动意图分类（`predict_with_query`）**：
   - 过去轨：`TrajectoryHistory`（120 帧 = `2.0 s` 环形缓冲）按历史步时回溯线性插值出 `[-0.6, -0.4, -0.2] s` 三个角色局部样本 `past_points`；
   - 未来轨：复制当前 `MoverSyncState`，调用当前活跃 `MovementMode::generate_move` 与 `blackboard.speed_scale` 以 `FIXED_DT` 前向滚动 36 步（`0.6 s`），采样 `[+0.2, +0.4, +0.6] s` 的 `points`；开启 `predict_wall_deflection` 时每 4 步执行一次前向球体扫掠，遇阻时将预测速度切向投影并标记 `wall_deflected = true`；

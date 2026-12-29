@@ -68,9 +68,8 @@ impl Proxy {
 
     #[inline]
     fn needs_dynamic_extrapolation(&self, dt: f32) -> bool {
-        self.kind == BodyKind::Dynamic
-            && (self.linvel.length() * dt > DYNAMIC_EXTRAP_LIN_STEP_M
-                || self.angvel.length() * dt > DYNAMIC_EXTRAP_ANG_STEP_RAD)
+        self.linvel.length() * dt > DYNAMIC_EXTRAP_LIN_STEP_M
+            || self.angvel.length() * dt > DYNAMIC_EXTRAP_ANG_STEP_RAD
     }
 }
 

@@ -185,7 +185,7 @@ impl Variant {
         let up = y[s] + vertical + (y[s + 1] - y[s] - authored_y) * height_progress;
         let side = root.x - from.x - (to.x - from.x) * travel;
         let heading = p.forward.x.atan2(p.forward.z) - p.start_yaw;
-        let yaw = heading.sin().atan2(heading.cos()) * crate::smoothstep(phase / a) + root.w
+        let yaw = crate::wrap_yaw(heading) * crate::smoothstep(phase / a) + root.w
             - from.w
             - (to.w - from.w) * crate::smoothstep(t);
         RootMotionDelta {

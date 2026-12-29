@@ -12,7 +12,6 @@ use crate::modifiers::RelativeBaseAnchor;
 use crate::transitions::{MAX_SUBSTEP_REFUNDS, TransitionEvalResult};
 use engine_physics::PhysicsSceneQuery;
 use glam::{DVec3, Quat, Vec3};
-use std::sync::Arc;
 
 impl MoverComponent {
     fn apply_support_carry(&mut self, query: Option<&dyn PhysicsSceneQuery>, dt: f32) {
@@ -52,11 +51,7 @@ impl MoverComponent {
     }
 
     fn apply_instant_effects(&mut self) {
-        if self.instant_effects.is_empty() {
-            return;
-        }
-        let effects = std::mem::take(&mut self.instant_effects);
-        for effect in effects {
+        for effect in self.instant_effects.drain(..) {
             effect.apply(&mut self.state, &mut self.blackboard);
         }
     }
@@ -66,32 +61,17 @@ impl MoverComponent {
         input: &MoverInputCmd,
         dt: f32,
     ) -> TransitionEvalResult {
-        if let Some((tr, res)) = self.global_transitions.iter().find_map(|tr| {
-            let res = tr.evaluate(input, &self.state, &self.blackboard, dt);
-            res.next_mode
-                .filter(|&next| next != self.state.active_mode)
-                .map(|_| (Arc::clone(tr), res))
-        }) {
-            tr.on_trigger(&mut self.state, &mut self.blackboard);
-            if let Some(next) = res.next_mode {
-                self.enter_mode(next);
-            }
-            return res;
-        }
         let active = self.state.active_mode;
-        if let Some((tr, res)) = self.mode_transitions.get(&active).and_then(|list| {
-            list.iter().find_map(|tr| {
-                let res = tr.evaluate(input, &self.state, &self.blackboard, dt);
-                res.next_mode
-                    .filter(|&next| next != self.state.active_mode)
-                    .map(|_| (Arc::clone(tr), res))
-            })
-        }) {
-            tr.on_trigger(&mut self.state, &mut self.blackboard);
-            if let Some(next) = res.next_mode {
+        let local = self.mode_transitions.get(&active).into_iter().flatten();
+        for tr in self.global_transitions.iter().chain(local) {
+            let res = tr.evaluate(input, &self.state, &self.blackboard, dt);
+            if let Some(next) = res.next_mode
+                && next != active
+            {
+                tr.on_trigger(&mut self.state, &mut self.blackboard);
                 self.enter_mode(next);
+                return res;
             }
-            return res;
         }
         TransitionEvalResult::NONE
     }
@@ -154,8 +134,14 @@ impl MoverComponent {
             let pre_grounded = self.state.grounded;
             let pre_vel = self.state.velocity;
             let pre_rot = self.state.orientation;
-            let (proposed, graph_motion, graph_pred) =
-                self.propose_move(input, sources, remaining_dt, traversing, refunds == 0, query);
+            let (proposed, graph_motion, graph_pred) = self.propose_move(
+                input,
+                sources,
+                remaining_dt,
+                traversing,
+                refunds == 0,
+                query,
+            );
             if refunds == 0 {
                 first_graph_motion = graph_motion;
                 if let Some(pred) = graph_pred {
@@ -214,11 +200,7 @@ impl MoverComponent {
                 landing_toi.is_some() && self.state.grounded
             };
 
-            if !traversing
-                && refunds < MAX_SUBSTEP_REFUNDS
-                && refunded_dt > 1e-4
-                && wants_refund
-            {
+            if !traversing && refunds < MAX_SUBSTEP_REFUNDS && refunded_dt > 1e-4 && wants_refund {
                 refunds += 1;
                 remaining_dt = refunded_dt;
                 was_grounded = self.state.grounded;
@@ -233,8 +215,12 @@ impl MoverComponent {
             self.events.traversal_root.yaw_delta += total_proposed.yaw_delta;
         }
 
-        self.trajectory_history
-            .push(self.state.position, self.state.orientation, self.state.velocity, dt);
+        self.trajectory_history.push(
+            self.state.position,
+            self.state.orientation,
+            self.state.velocity,
+            dt,
+        );
 
         self.record_step_report(
             step_start,
@@ -314,27 +300,25 @@ impl MoverComponent {
             .active_mode_ref()
             .generate_move(input, &self.state, move_ctx);
 
+        // A layer finishing on this slice still owns its motion until the next slice.
+        let layered = !self.layered_moves.is_empty();
         if !traversing {
             for active in &self.modifiers {
                 active.modifier.modify_move(&self.state, &mut proposed);
             }
+            self.layered_moves.retain_mut(|layer| {
+                self.state.dashing |= layer.flags().contains(LayerFlags::DASH);
+                let mix = layer.mix_mode();
+                let (movement, finished) = layer.generate_move(&self.state, dt);
+                proposed.mix(mix, movement);
+                !finished
+            });
         }
 
-        let layered = !self.layered_moves.is_empty();
-        let mut i = 0;
-        while !traversing && i < self.layered_moves.len() {
-            self.state.dashing |= self.layered_moves[i].flags().contains(LayerFlags::DASH);
-            let mix = self.layered_moves[i].mix_mode();
-            let (lm_move, finished) = self.layered_moves[i].generate_move(&self.state, dt);
-            proposed.mix(mix, lm_move);
-            if finished {
-                self.layered_moves.remove(i);
-            } else {
-                i += 1;
-            }
-        }
-
-        if !traversing && allow_graph_drive && let Some(rm) = input.warped_root_motion {
+        if !traversing
+            && allow_graph_drive
+            && let Some(rm) = input.warped_root_motion
+        {
             if rm.translation.length_squared() > 1e-8 {
                 proposed.linear_velocity = rm.translation / dt;
             }

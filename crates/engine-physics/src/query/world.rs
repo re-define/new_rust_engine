@@ -5,7 +5,7 @@ use super::{
 };
 use crate::geometry::{local_pose, next_origin, substep_pose};
 use engine_core::time::FIXED_DT;
-use rapier3d::prelude::{Isometry, Translation};
+use rapier3d::prelude::Isometry;
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -16,7 +16,6 @@ pub struct QueryWorld {
     pub(super) dynamics: ProxyPartition,
     pub(super) by_entity: HashMap<EntityId, ProxySlot>,
     pub(super) samples: Vec<Isometry<f32>>,
-    sampled: Vec<u32>,
     frame_steps: u32,
     pub(super) intermediate_steps: usize,
 }
@@ -86,9 +85,7 @@ impl QueryWorld {
         let steps = self.frame_steps;
         let origin = self.origin;
         let p = &mut self.dynamics.proxies[slot as usize];
-        if p.kind != BodyKind::Dynamic {
-            return;
-        }
+        debug_assert_eq!(p.kind, BodyKind::Dynamic);
         let base_pose = local_pose(origin, p.position, p.rotation);
         p.prev_pose = base_pose;
         if steps == 0 || !p.needs_dynamic_extrapolation(FIXED_DT) {
@@ -120,7 +117,6 @@ impl QueryWorld {
                 )
             }));
             p.samples = Some(start);
-            self.sampled.push(slot);
         } else {
             p.samples = None;
         }
@@ -131,20 +127,9 @@ impl QueryWorld {
     /// Apply streaming, scene edits, and already known platform trajectories before movement.
     /// Works on the very first frame and on frames without a fixed step.
     pub fn sync_inputs(&mut self, input: &PhysicsInputBuffer, steps: u32) {
-        for index in self.sampled.drain(..) {
-            if let Some(p) = self.dynamics.proxies.get_mut(index as usize)
-                && p.samples.take().is_some()
-            {
-                self.dynamics.mark(index);
-            }
-        }
         self.samples.clear();
         self.frame_steps = steps;
         self.intermediate_steps = steps.saturating_sub(1) as usize;
-        // Reset start-of-frame poses so stationary platforms report zero `support_delta`.
-        for p in &mut self.dynamics.proxies {
-            p.prev_pose = p.pose;
-        }
         for &id in &input.remove_bodies {
             self.remove(id);
         }
@@ -220,10 +205,18 @@ impl QueryWorld {
                 self.proxy_mut(loc).surface = Some(impulse);
             }
         }
-        // Build velocity-predicted substep samples for fast-moving dynamic rigid bodies.
+        // Rebuild sample ranges after swap-removal, without a second list of slot IDs.
+        // Dynamic bodies replace their old samples as part of prediction. A stationary
+        // platform drops its old envelope and reports zero support delta.
         for slot in 0..self.dynamics.proxies.len() as u32 {
-            if self.dynamics.proxies[slot as usize].kind == BodyKind::Dynamic {
+            let p = &mut self.dynamics.proxies[slot as usize];
+            if p.kind == BodyKind::Dynamic {
                 self.apply_dynamic_extrapolation_for(slot);
+            } else {
+                p.prev_pose = p.pose;
+                if p.samples.take().is_some() {
+                    self.dynamics.mark(slot);
+                }
             }
         }
         self.apply_edits(
@@ -284,10 +277,9 @@ impl QueryWorld {
                 if sample {
                     p.prev_pose = p.pose;
                 }
-                if sample && p.kind == BodyKind::Kinematic && self.intermediate_steps > 0 {
+                if sample && self.intermediate_steps > 0 {
                     let count = self.intermediate_steps as u32 + 1;
                     p.samples = Some(self.samples.len());
-                    self.sampled.push(loc.slot);
                     self.samples
                         .extend((1..count).map(|step| substep_pose(&p.pose, &pose, step, count)));
                 } else {
@@ -306,10 +298,11 @@ impl QueryWorld {
                 } else {
                     self.origin
                 };
-                let d = (position - part_origin).as_vec3();
                 let p = self.proxy_mut(loc);
                 p.position = position;
-                p.pose.translation = Translation::new(d.x, d.y, d.z);
+                // A positional teleport clears angular velocity in the solver. Discard
+                // the rotation predicted earlier this frame as well as the translation.
+                p.pose = local_pose(part_origin, position, p.rotation);
                 p.prev_pose = p.pose;
                 p.linvel = Vec3::ZERO;
                 p.angvel = Vec3::ZERO;
@@ -327,7 +320,8 @@ impl QueryWorld {
     }
 
     /// Stage completed dynamic rigid body poses and velocities ahead of an imminent `sync_inputs`
-    /// call without performing redundant velocity extrapolation or an extra QBVH refit.
+    /// call. Query views keep the previous coherent snapshot until that call publishes
+    /// the new poses and refits the QBVH together.
     pub fn sync_dynamics_staged(&mut self, output: &PhysicsOutputBuffer) {
         self.sync_dynamics_inner(output, false);
     }
@@ -350,9 +344,6 @@ impl QueryWorld {
             p.angvel = sample.angular_velocity;
             if extrapolate_and_refit {
                 self.apply_dynamic_extrapolation_for(loc.slot);
-            } else {
-                p.pose = local_pose(self.origin, sample.position, sample.rotation);
-                self.dynamics.mark(loc.slot);
             }
         }
         if extrapolate_and_refit {

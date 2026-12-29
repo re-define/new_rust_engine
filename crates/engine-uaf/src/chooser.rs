@@ -75,12 +75,7 @@ impl ChooserColumn {
             }
             Self::SpeedRange { min, max } => ctx.speed >= min && ctx.speed <= max,
             Self::AngleSector { min_deg, max_deg } => {
-                let a = wrap_angle_deg(ctx.move_angle_deg);
-                if min_deg <= max_deg {
-                    a >= min_deg && a <= max_deg
-                } else {
-                    a >= min_deg || a <= max_deg
-                }
+                in_angle_sector(ctx.move_angle_deg, min_deg, max_deg)
             }
             Self::BoolEquals { key, expected } => ctx
                 .bools
@@ -207,8 +202,8 @@ impl<T> ChooserTable<T> {
     pub fn evaluate_first(&self, ctx: &ChooserEvalContext<'_>) -> Option<&T> {
         let mut best: Option<(i32, &T)> = None;
         for row in &self.rows {
-            if row.columns.iter().all(|c| c.matches(ctx))
-                && best.is_none_or(|(p, _)| row.priority > p)
+            if best.is_none_or(|(p, _)| row.priority > p)
+                && row.columns.iter().all(|c| c.matches(ctx))
             {
                 best = Some((row.priority, &row.output));
             }
@@ -218,24 +213,27 @@ impl<T> ChooserTable<T> {
 
     /// Return all matching candidates sorted descending by `(priority, weight)` with author-order tie break.
     pub fn evaluate_ranked(&self, ctx: &ChooserEvalContext<'_>) -> Vec<(&T, f32)> {
-        let mut matched: Vec<(usize, i32, f32, &T)> = self
+        let mut matched: Vec<_> = self
             .rows
             .iter()
             .enumerate()
             .filter(|(_, row)| row.columns.iter().all(|c| c.matches(ctx)))
-            .map(|(i, row)| (i, row.priority, row.weight, &row.output))
             .collect();
-        matched.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| b.2.total_cmp(&a.2))
-                .then_with(|| a.0.cmp(&b.0))
+        matched.sort_unstable_by(|(i, a), (j, b)| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| b.weight.total_cmp(&a.weight))
+                .then_with(|| i.cmp(j))
         });
         if matched.is_empty()
             && let Some(fb) = &self.fallback
         {
             return vec![(fb, 1.0)];
         }
-        matched.into_iter().map(|(_, _, w, out)| (out, w)).collect()
+        matched
+            .into_iter()
+            .map(|(_, row)| (&row.output, row.weight))
+            .collect()
     }
 }
 
@@ -254,6 +252,15 @@ impl ChooserTable<DatabaseSet> {
         } else {
             Ok(false)
         }
+    }
+}
+
+pub(crate) fn in_angle_sector(deg: f32, min: f32, max: f32) -> bool {
+    let deg = wrap_angle_deg(deg);
+    if min <= max {
+        (min..=max).contains(&deg)
+    } else {
+        deg >= min || deg <= max
     }
 }
 

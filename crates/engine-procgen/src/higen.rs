@@ -23,6 +23,10 @@ pub struct HiGenCellKey {
 }
 
 impl HiGenCellKey {
+    fn center(self, size: f32) -> Vec2 {
+        Vec2::new(self.coord[0] as f32 + 0.5, self.coord[1] as f32 + 0.5) * size
+    }
+
     /// Deterministic non-zero `FastGeoPage::page_tag` in the `0x2000_0000..0x3fff_ffff` band
     /// so `HiGen` runtime overlays never collide with `.wcell` primary pages (`0`) or DataLayers (`0x4000_0000+`).
     /// Uses collision-free bit-packing across 16 tiers × `[-2048..2047]` × `[-4096..4095]` cells.
@@ -99,14 +103,21 @@ pub struct HiGenStats {
 pub struct HiGenScheduler {
     config: HiGenConfig,
     resident: HashSet<HiGenCellKey>,
+    candidates: Vec<(f32, HiGenCellKey)>,
     last_stats: HiGenStats,
 }
 
 impl HiGenScheduler {
+    /// The page tag reserves four bits for the tier index.
     pub fn new(config: HiGenConfig) -> Self {
+        assert!(
+            config.tiers.len() <= 16,
+            "HiGen page tags support at most 16 tiers"
+        );
         Self {
             config,
             resident: HashSet::new(),
+            candidates: Vec::new(),
             last_stats: HiGenStats::default(),
         }
     }
@@ -181,46 +192,44 @@ impl HiGenScheduler {
         let cam_xz = Vec2::new(camera_pos.x as f32, camera_pos.z as f32);
         let fwd_xz = Vec2::new(camera_forward.x, camera_forward.z).normalize_or_zero();
         let dir_weight = self.config.direction_weight.clamp(0.0, 0.9);
-        let mut deltas = Vec::new();
-
-        // 1. Cleanup cells outside their tier's hysteresis `cleanup_radius_m`.
-        let mut to_clean = Vec::new();
-        for &key in &self.resident {
-            let Some(tier) = self.config.tiers.get(key.tier as usize) else {
-                to_clean.push(key);
-                continue;
-            };
-            let s = tier.grid_size_m.max(1.0);
-            let center = Vec2::new(
-                (key.coord[0] as f32 + 0.5) * s,
-                (key.coord[1] as f32 + 0.5) * s,
-            );
-            let cleanup_r = tier.cleanup_radius_m.max(tier.generation_radius_m);
-            if center.distance(cam_xz) > cleanup_r + s * 0.75 {
-                to_clean.push(key);
+        // Unmount in key order so hash iteration cannot change the world mutation order.
+        let mut removed = Vec::new();
+        self.resident.retain(|&key| {
+            let tier = &self.config.tiers[key.tier as usize];
+            let size = tier.grid_size_m.max(1.0);
+            let radius = tier.cleanup_radius_m.max(tier.generation_radius_m) + size * 0.75;
+            let keep = key.center(size).distance(cam_xz) <= radius;
+            if !keep {
+                removed.push(key);
             }
-        }
-        for key in to_clean {
-            self.resident.remove(&key);
-            deltas.push(HiGenDelta::Cleaned {
+            keep
+        });
+        removed.sort_unstable();
+        let mut deltas: Vec<_> = removed
+            .into_iter()
+            .map(|key| HiGenDelta::Cleaned {
                 key,
                 page_tag: key.fast_geo_page_tag(),
-            });
-        }
+            })
+            .collect();
         let cleaned_count = deltas.len() as u32;
 
-        // 2. Gather ungenerated candidate cells per tier, prioritize by distance + view alignment,
+        // Gather ungenerated candidate cells per tier, prioritize by distance + view alignment,
         //    and generate within per-tier cell caps and global ms frame budget.
         let mut generated_count = 0u32;
         let mut placements_count = 0u32;
 
-        for (tier_idx, tier) in self.config.tiers.iter().enumerate() {
+        'tiers: for (tier_idx, tier) in self.config.tiers.iter().enumerate() {
+            if tier.max_cells_per_frame == 0 {
+                continue;
+            }
             let s = tier.grid_size_m.max(1.0);
             let r_cells = (tier.generation_radius_m / s).ceil() as i32;
             let cx0 = (cam_xz.x / s).floor() as i32;
             let cz0 = (cam_xz.y / s).floor() as i32;
 
-            let mut candidates: Vec<(f32, HiGenCellKey)> = Vec::new();
+            let candidates = &mut self.candidates;
+            candidates.clear();
             for cz in (cz0 - r_cells)..=(cz0 + r_cells) {
                 for cx in (cx0 - r_cells)..=(cx0 + r_cells) {
                     let key = HiGenCellKey {
@@ -230,8 +239,7 @@ impl HiGenScheduler {
                     if self.resident.contains(&key) {
                         continue;
                     }
-                    let center = Vec2::new((cx as f32 + 0.5) * s, (cz as f32 + 0.5) * s);
-                    let delta = center - cam_xz;
+                    let delta = key.center(s) - cam_xz;
                     let dist = delta.length();
                     if dist > tier.generation_radius_m + s * 0.5 {
                         continue;
@@ -245,25 +253,26 @@ impl HiGenScheduler {
                     candidates.push((score, key));
                 }
             }
-            candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            // A total order makes the capped prefix identical to a full sort, including ties.
+            let compare = |a: &(f32, HiGenCellKey), b: &(f32, HiGenCellKey)| {
+                a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+            };
+            if candidates.len() > tier.max_cells_per_frame {
+                candidates.select_nth_unstable_by(tier.max_cells_per_frame, compare);
+                candidates.truncate(tier.max_cells_per_frame);
+            }
+            candidates.sort_unstable_by(compare);
 
-            for (tier_generated, (_, key)) in candidates.into_iter().enumerate() {
-                if tier_generated >= tier.max_cells_per_frame {
-                    break;
-                }
+            // Adjacent chunks must replay the same halo candidates from a shared tier seed.
+            let tier_seed = self.config.world_seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ ((tier_idx as u64) << 56);
+            for &(_, key) in candidates.iter() {
                 if generated_count > 0
                     && start.elapsed().as_secs_f32() * 1000.0 >= self.config.max_budget_ms
                 {
-                    break;
+                    break 'tiers;
                 }
                 let origin = [key.coord[0] as f32 * s, key.coord[1] as f32 * s];
-                // Keep a tier-shared world seed (WITHOUT mixing `key.coord`) so `evaluate_pcg_chunk_ex`'s
-                // 3x3 halo neighborhood derives identical neighbor candidates via `(ncx, ncz)` across seams!
-                let tier_seed = self
-                    .config
-                    .world_seed
-                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                    ^ ((key.tier as u64) << 56);
                 let placements = evaluate_pcg_chunk_ex(
                     pattern,
                     PcgChunk {
@@ -302,149 +311,4 @@ impl HiGenScheduler {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn higen_prioritizes_forward_cells_respects_budget_and_cleans_up_with_hysteresis() {
-        let rule = BiomeLayerRule {
-            layer_id: 1,
-            min_altitude: -10.0,
-            max_altitude: 100.0,
-            min_normal_y: 0.5,
-            max_normal_y: 1.0,
-            min_shore_dist: 0.0,
-            competition_radius: 4.0,
-            scale_range: [0.9, 1.1],
-            candidates_per_chunk: 36,
-        };
-        let mut sched = HiGenScheduler::new(HiGenConfig {
-            world_seed: 42,
-            tiers: vec![HiGenTier {
-                grid_size_m: 64.0,
-                generation_radius_m: 128.0,
-                cleanup_radius_m: 192.0,
-                max_cells_per_frame: 2,
-                rules: vec![rule],
-                options: BiomeEvaluationOptions::default(),
-            }],
-            direction_weight: 0.7,
-            max_budget_ms: 10.0,
-        });
-
-        // Tick 1 facing +X: generates at most max_cells_per_frame (2) cells, prioritizing +X forward cells.
-        let d1 = sched.tick(
-            DVec3::new(32.0, 0.0, 32.0),
-            Vec3::X,
-            |_, _| 5.0,
-            |_, _| Vec3::Y,
-            |_, _| 20.0,
-            |_, _| false,
-        );
-        assert_eq!(d1.len(), 2);
-        let generated_coords: Vec<[i32; 2]> = d1
-            .iter()
-            .filter_map(|d| match d {
-                HiGenDelta::Generated(b) => Some(b.key.coord),
-                _ => None,
-            })
-            .collect();
-        assert!(generated_coords.contains(&[0, 0]));
-        assert!(
-            generated_coords.contains(&[1, 0]),
-            "forward +X cell [1,0] must outrank backward cell [-1,0]: got {generated_coords:?}"
-        );
-
-        // Move slightly outside generation_radius (150m) but inside cleanup_radius (192m): hysteresis retains cells!
-        let d_hyst = sched.tick(
-            DVec3::new(150.0, 0.0, 32.0),
-            Vec3::X,
-            |_, _| 5.0,
-            |_, _| Vec3::Y,
-            |_, _| 20.0,
-            |_, _| false,
-        );
-        assert!(
-            d_hyst
-                .iter()
-                .all(|d| !matches!(d, HiGenDelta::Cleaned { .. })),
-            "cells within cleanup hysteresis radius must not be cleaned"
-        );
-
-        // Teleport 2 km away: old cells are cleanly removed.
-        let d_far = sched.tick(
-            DVec3::new(2000.0, 0.0, 2000.0),
-            Vec3::X,
-            |_, _| 5.0,
-            |_, _| Vec3::Y,
-            |_, _| 20.0,
-            |_, _| false,
-        );
-        assert!(
-            d_far
-                .iter()
-                .filter(|d| matches!(d, HiGenDelta::Cleaned { .. }))
-                .count()
-                >= 2
-        );
-    }
-
-    #[test]
-    fn adjacent_higen_cells_preserve_cross_seam_poisson_spacing() {
-        let radius = 4.5f32;
-        let rule = BiomeLayerRule {
-            layer_id: 1,
-            min_altitude: 0.0,
-            max_altitude: 100.0,
-            min_normal_y: 0.5,
-            max_normal_y: 1.0,
-            min_shore_dist: 0.0,
-            scale_range: [1.0, 1.0],
-            competition_radius: radius,
-            candidates_per_chunk: 48,
-        };
-        let mut sched = HiGenScheduler::new(HiGenConfig {
-            world_seed: 0x1234_5678,
-            tiers: vec![HiGenTier {
-                grid_size_m: 32.0,
-                generation_radius_m: 64.0,
-                cleanup_radius_m: 96.0,
-                max_cells_per_frame: 16,
-                rules: vec![rule],
-                options: BiomeEvaluationOptions::default(),
-            }],
-            direction_weight: 0.0,
-            max_budget_ms: 100.0,
-        });
-        let deltas = sched.tick(
-            DVec3::new(16.0, 0.0, 16.0),
-            Vec3::X,
-            |_, _| 5.0,
-            |_, _| Vec3::Y,
-            |_, _| 20.0,
-            |_, _| false,
-        );
-        let pts: Vec<Vec3> = deltas
-            .into_iter()
-            .filter_map(|d| match d {
-                HiGenDelta::Generated(b) => Some(b.placements),
-                HiGenDelta::Cleaned { .. } => None,
-            })
-            .flatten()
-            .map(|p| p.position)
-            .collect();
-        assert!(pts.len() >= 20);
-        let min_d2 = (radius - 1e-3).powi(2);
-        for i in 0..pts.len() {
-            for j in (i + 1)..pts.len() {
-                let d2 = (pts[i].x - pts[j].x).powi(2) + (pts[i].z - pts[j].z).powi(2);
-                assert!(
-                    d2 >= min_d2,
-                    "cross-seam Poisson violation: dist={} < {}",
-                    d2.sqrt(),
-                    radius
-                );
-            }
-        }
-    }
-}
+mod tests;

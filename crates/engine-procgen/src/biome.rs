@@ -87,12 +87,12 @@ impl PointPattern for Grid {
 
 /// Flat 2D spatial grid backed by an intrusive singly-linked list (2 contiguous `Vec`s total:
 /// zero `HashMap` SipHash overhead and zero per-cell heap allocations!).
+#[derive(Default)]
 struct PoissonGrid {
     origin_x: f32,
     origin_z: f32,
     inv_cell: f32,
-    dim_x: usize,
-    dim_z: usize,
+    dim: usize,
     max_radius: f32,
     /// Head index into `points` per grid cell (`u32::MAX` = empty).
     heads: Vec<u32>,
@@ -101,36 +101,15 @@ struct PoissonGrid {
 }
 
 impl PoissonGrid {
-    fn new(min_x: f32, min_z: f32, span_x: f32, span_z: f32, cell_size: f32) -> Self {
-        let size = cell_size.max(0.5);
-        let inv_cell = 1.0 / size;
-        let dim_x = ((span_x * inv_cell).ceil() as usize + 2).max(2);
-        let dim_z = ((span_z * inv_cell).ceil() as usize + 2).max(2);
-        Self {
-            origin_x: min_x - size,
-            origin_z: min_z - size,
-            inv_cell,
-            dim_x,
-            dim_z,
-            max_radius: 0.0,
-            heads: vec![u32::MAX; dim_x * dim_z],
-            points: Vec::new(),
-        }
-    }
-
-    fn reset(&mut self, min_x: f32, min_z: f32, span_x: f32, span_z: f32, cell_size: f32) {
-        let size = cell_size.max(0.5);
-        let inv_cell = 1.0 / size;
-        let dim_x = ((span_x * inv_cell).ceil() as usize + 2).max(2);
-        let dim_z = ((span_z * inv_cell).ceil() as usize + 2).max(2);
+    fn reset(&mut self, min_x: f32, min_z: f32, span: f32, radius: f32) {
+        let size = radius.max(1.0);
         self.origin_x = min_x - size;
         self.origin_z = min_z - size;
-        self.inv_cell = inv_cell;
-        self.dim_x = dim_x;
-        self.dim_z = dim_z;
+        self.inv_cell = 1.0 / size;
+        self.dim = (span * self.inv_cell).ceil() as usize + 2;
         self.max_radius = 0.0;
         self.heads.clear();
-        self.heads.resize(dim_x * dim_z, u32::MAX);
+        self.heads.resize(self.dim * self.dim, u32::MAX);
         self.points.clear();
     }
 
@@ -139,8 +118,8 @@ impl PoissonGrid {
         let cx = ((x - self.origin_x) * self.inv_cell).floor() as isize;
         let cz = ((z - self.origin_z) * self.inv_cell).floor() as isize;
         (
-            cx.clamp(0, (self.dim_x - 1) as isize) as usize,
-            cz.clamp(0, (self.dim_z - 1) as isize) as usize,
+            cx.clamp(0, (self.dim - 1) as isize) as usize,
+            cz.clamp(0, (self.dim - 1) as isize) as usize,
         )
     }
 
@@ -154,7 +133,7 @@ impl PoissonGrid {
         let (min_cx, min_cz) = self.cell_coords(x - reach, z - reach);
         let (max_cx, max_cz) = self.cell_coords(x + reach, z + reach);
         for cz in min_cz..=max_cz {
-            let row = cz * self.dim_x;
+            let row = cz * self.dim;
             for cx in min_cx..=max_cx {
                 let mut idx = self.heads[row + cx];
                 while idx != u32::MAX {
@@ -175,7 +154,7 @@ impl PoissonGrid {
     fn insert(&mut self, x: f32, z: f32, radius: f32) {
         self.max_radius = self.max_radius.max(radius);
         let (cx, cz) = self.cell_coords(x, z);
-        let cell = cz * self.dim_x + cx;
+        let cell = cz * self.dim + cx;
         let next = self.heads[cell];
         let idx = self.points.len() as u32;
         self.points.push((x, z, radius, next));
@@ -212,6 +191,38 @@ where
     )
 }
 
+impl PcgChunk {
+    // Exact 3-tier boundary decomposition (`Tier 0 Interiors -> Tier 1 Decoupled Edges -> Tier 2 Corners`):
+    // - Tier 0: `dist_x >= h && dist_z >= h` (separated from other chunks' interiors by >= 2h > r)
+    // - Tier 1: `(dist_x < h && dist_z >= c)` or `(dist_z < h && dist_x >= c)` where `c = 1.75 * h`.
+    //   Any X-edge and Z-edge are separated by >= sqrt(0.75^2 + 0.75^2) * h = 1.0607 * h > h, so every
+    //   edge strip in the infinite 2D plane is 100% mutually independent and depends ONLY on Tier 0!
+    // - Tier 2: corner patches (`dist_x < c && dist_z < c` outside Tier 0), separated by `L - 2c >= h`
+    //   and depending ONLY on the 4 adjacent Tier 0 interiors + 4 adjacent Tier 1 edges inside the 3×3!
+    fn boundary_tier(self, [nx, nz]: [f32; 2], [x, z]: [f32; 2], h: f32) -> Option<usize> {
+        let distance = |d: f32| {
+            let local = d.clamp(0.0, self.size);
+            local.min(self.size - local)
+        };
+        let dx = distance(x - nx);
+        let dz = distance(z - nz);
+        if dx >= h && dz >= h {
+            // All neighbor interiors participate in transitive greedy placement.
+            return Some(0);
+        }
+        let [x0, z0] = self.origin;
+        let near_x = (x - x0).abs().min((x - (x0 + self.size)).abs());
+        let near_z = (z - z0).abs().min((z - (z0 + self.size)).abs());
+        let c = 1.75 * h;
+        // Outside interiors only the four touching corners and seams affect this chunk.
+        if dx < c && dz < c {
+            (near_x < c && near_z < c).then_some(2)
+        } else {
+            ((dx < h && near_x < h) || (dz < h && near_z < h)).then_some(1)
+        }
+    }
+}
+
 /// Extended PCG evaluator with O(1) cross-layer Poisson exclusion, continuous steepness density,
 /// and 3×3 deterministic halo neighbor seeding eliminating chunk-border dead-zone corridors.
 #[allow(clippy::too_many_arguments)]
@@ -243,90 +254,34 @@ where
         .iter()
         .map(|r| r.competition_radius)
         .fold(0.0_f32, f32::max);
-    // Exact 3-tier boundary decomposition (`Tier 0 Interiors -> Tier 1 Decoupled Edges -> Tier 2 Corners`):
-    // - Tier 0: `dist_x >= h && dist_z >= h` (separated from other chunks' interiors by >= 2h > r)
-    // - Tier 1: `(dist_x < h && dist_z >= c)` or `(dist_z < h && dist_x >= c)` where `c = 1.75 * h`.
-    //   Any X-edge and Z-edge are separated by >= sqrt(0.75^2 + 0.75^2) * h = 1.0607 * h > h, so every
-    //   edge strip in the infinite 2D plane is 100% mutually independent and depends ONLY on Tier 0!
-    // - Tier 2: corner patches (`dist_x < c && dist_z < c` outside Tier 0), separated by `L - 2c >= h`
-    //   and depending ONLY on the 4 adjacent Tier 0 interiors + 4 adjacent Tier 1 edges inside the 3×3!
     let use_halo = max_rule_r > 0.1 && chunk_size >= max_rule_r * 4.5;
-    let h = max_rule_r;
-    let c = 1.75 * h;
-    let halo_span = if use_halo { chunk_size * 3.0 } else { chunk_size };
-    let halo_min_x = if use_halo { origin_x - chunk_size } else { origin_x };
-    let halo_min_z = if use_halo { origin_z - chunk_size } else { origin_z };
-
-    let mut shared_grid = if options.cross_layer_exclusion {
-        Some(PoissonGrid::new(
-            halo_min_x,
-            halo_min_z,
-            halo_span,
-            halo_span,
-            max_rule_r.max(1.0),
-        ))
-    } else {
-        None
-    };
-    let mut local_grid: Option<PoissonGrid> = None;
-
-    #[derive(Clone, Copy)]
-    struct Candidate {
-        ncx: i32,
-        ncz: i32,
-        k: usize,
-        x: f32,
-        y: f32,
-        z: f32,
-        yaw: f32,
-        scale: f32,
+    let padding = if use_halo { chunk_size } else { 0.0 };
+    let halo_span = chunk_size + 2.0 * padding;
+    let halo_min_x = origin_x - padding;
+    let halo_min_z = origin_z - padding;
+    let shared = options.cross_layer_exclusion && max_rule_r > 0.1;
+    let mut grid = PoissonGrid::default();
+    if shared {
+        grid.reset(halo_min_x, halo_min_z, halo_span, max_rule_r);
     }
-
-    let x0 = origin_x;
-    let x1 = origin_x + chunk_size;
-    let z0 = origin_z;
-    let z1 = origin_z + chunk_size;
-
+    let mut tiers: [Vec<(bool, PcgPlacement)>; 3] = Default::default();
     let mut out = Vec::new();
-    let offsets: &[(i32, i32)] = if use_halo {
-        &[
-            (-1, -1),
-            (0, -1),
-            (1, -1),
-            (-1, 0),
-            (0, 0),
-            (1, 0),
-            (-1, 1),
-            (0, 1),
-            (1, 1),
-        ]
-    } else {
-        &[(0, 0)]
-    };
-
     for (rule_idx, rule) in rules.iter().enumerate() {
         let grid_side = ((rule.candidates_per_chunk as f32).sqrt().ceil() as usize).max(2);
         let cell_w = chunk_size / grid_side as f32;
         let has_radius = rule.competition_radius > 0.1;
-        let rule_offsets: &[(i32, i32)] = if has_radius || options.cross_layer_exclusion {
-            offsets
+        let neighbors: i32 = if use_halo && (has_radius || shared) {
+            1
         } else {
-            &[(0, 0)]
+            0
         };
-        if !options.cross_layer_exclusion && has_radius {
-            let cell = rule.competition_radius.max(1.0);
-            match &mut local_grid {
-                Some(g) => g.reset(halo_min_x, halo_min_z, halo_span, halo_span, cell),
-                None => {
-                    local_grid = Some(PoissonGrid::new(
-                        halo_min_x, halo_min_z, halo_span, halo_span, cell,
-                    ));
-                }
-            }
+        let rule_offsets =
+            (-neighbors..=neighbors).flat_map(|z| (-neighbors..=neighbors).map(move |x| (x, z)));
+        if !shared && has_radius {
+            grid.reset(halo_min_x, halo_min_z, halo_span, rule.competition_radius);
         }
 
-        let mut tiers: [Vec<Candidate>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for &(ox, oz) in rule_offsets {
+        for (ox, oz) in rule_offsets {
             let ncx = cx + ox;
             let ncz = cz + oz;
             let n_origin_x = origin_x + ox as f32 * chunk_size;
@@ -343,37 +298,14 @@ where
                 let z = n_origin_z + (gz as f32 + dz) * cell_w;
 
                 let tier = if use_halo {
-                    let lx = (x - n_origin_x).clamp(0.0, chunk_size);
-                    let lz = (z - n_origin_z).clamp(0.0, chunk_size);
-                    let dist_x = lx.min(chunk_size - lx);
-                    let dist_z = lz.min(chunk_size - lz);
-                    if dist_x >= h && dist_z >= h {
-                        // Greedy Poisson insertion inside a neighbor chunk's Tier 0 interior has
-                        // transitive dependencies across the whole interior, so every Tier 0
-                        // candidate must be preserved to guarantee bit-exact cross-seam determinism.
-                        0usize
-                    } else if dist_x < c && dist_z < c {
-                        // Only the 4 corners of chunk `(0, 0)` can affect or belong to `(0, 0)`.
-                        let near_x = (x - x0).abs() < c || (x - x1).abs() < c;
-                        let near_z = (z - z0).abs() < c || (z - z1).abs() < c;
-                        if !near_x || !near_z {
-                            continue;
-                        }
-                        2usize
-                    } else {
-                        // Only the 4 seams touching `(0, 0)` (vertical `x0`/`x1` and horizontal `z0`/`z1`)
-                        // can interact with `(0, 0)`'s edges or corners.
-                        let on_x_seam =
-                            dist_x < h && ((x - x0).abs() < h || (x - x1).abs() < h);
-                        let on_z_seam =
-                            dist_z < h && ((z - z0).abs() < h || (z - z1).abs() < h);
-                        if !on_x_seam && !on_z_seam {
-                            continue;
-                        }
-                        1usize
-                    }
+                    let Some(tier) =
+                        chunk.boundary_tier([n_origin_x, n_origin_z], [x, z], max_rule_r)
+                    else {
+                        continue;
+                    };
+                    tier
                 } else {
-                    0usize
+                    0
                 };
 
                 if exclude_fn(x, z) || shore_dist_fn(x, z) < rule.min_shore_dist {
@@ -397,45 +329,29 @@ where
                 }
                 let yaw = rng.range(0.0, std::f32::consts::TAU);
                 let scale = rng.range(rule.scale_range[0], rule.scale_range[1]);
-                tiers[tier].push(Candidate {
-                    ncx,
-                    ncz,
-                    k,
-                    x,
-                    y,
-                    z,
+                let placement = PcgPlacement {
+                    layer_id: rule.layer_id,
+                    position: Vec3::new(x, y, z),
                     yaw,
                     scale,
-                });
+                    variant: k,
+                };
+                tiers[tier].push((ox == 0 && oz == 0, placement));
             }
         }
 
-        for tier_cands in &tiers {
-            for cand in tier_cands {
-                if let Some(ref mut g) = shared_grid {
-                    if g.conflicts(cand.x, cand.z, rule.competition_radius) {
+        for tier in &mut tiers {
+            for (local, placement) in tier.drain(..) {
+                if shared || has_radius {
+                    let Vec3 { x, z, .. } = placement.position;
+                    if grid.conflicts(x, z, rule.competition_radius) {
                         continue;
                     }
-                    if has_radius {
-                        g.insert(cand.x, cand.z, rule.competition_radius);
-                    }
-                } else if let Some(ref mut g) = local_grid {
-                    if has_radius && g.conflicts(cand.x, cand.z, rule.competition_radius) {
-                        continue;
-                    }
-                    if has_radius {
-                        g.insert(cand.x, cand.z, rule.competition_radius);
-                    }
+                    // Later layers can require spacing even from an earlier zero-radius point.
+                    grid.insert(x, z, rule.competition_radius);
                 }
-
-                if cand.ncx == cx && cand.ncz == cz {
-                    out.push(PcgPlacement {
-                        layer_id: rule.layer_id,
-                        position: Vec3::new(cand.x, cand.y, cand.z),
-                        yaw: cand.yaw,
-                        scale: cand.scale,
-                        variant: cand.k,
-                    });
+                if local {
+                    out.push(placement);
                 }
             }
         }

@@ -469,6 +469,47 @@ fn fast_dynamic_bodies_extrapolate_substep_poses_from_velocity() {
 }
 
 #[test]
+fn staged_snapshot_and_teleport_discard_predicted_rotation() {
+    let mut world = QueryWorld::default();
+    let id = EntityId::new(77, 1);
+    let mut input = PhysicsInputBuffer::default();
+    let mut plank = body(id, BodyKind::Dynamic, DVec3::ZERO);
+    plank.shape = PhysicsShape::cuboid([2., 0.2, 0.2]);
+    input.spawn_bodies.push(plank);
+    world.sync_inputs(&input, 1);
+
+    let new_position = DVec3::Z * 8.;
+    let mut output = PhysicsOutputBuffer::default();
+    output.bodies.push(crate::DynamicBodySample {
+        entity: id,
+        position: new_position,
+        rotation: Quat::IDENTITY,
+        linear_velocity: Vec3::ZERO,
+        angular_velocity: Vec3::Y * 45.,
+        prev_position: DVec3::ZERO,
+        prev_rotation: Quat::IDENTITY,
+    });
+    world.sync_dynamics_staged(&output);
+    assert_eq!(down(world.view(), DVec3::X), Some(id));
+    input.clear();
+    world.sync_inputs(&input, 0);
+    assert_eq!(down(world.view(), DVec3::X), None);
+    assert_eq!(down(world.view(), new_position + DVec3::X), Some(id));
+
+    // The plank would turn almost a quarter revolution over two steps. A teleport
+    // cancels that prediction and leaves the long axis pointing along X throughout.
+    let destination = DVec3::X * 12.;
+    input.teleports.push((id, destination));
+    world.sync_inputs(&input, 2);
+    for step in 0..2 {
+        let view = world.view().at_substep(step);
+        assert_eq!(down(view, destination + DVec3::X), Some(id));
+        assert_eq!(down(view, destination + DVec3::Z), None);
+        assert_eq!(view.support_delta(id, destination), Some((DVec3::ZERO, 0.)));
+    }
+}
+
+#[test]
 fn kinematic_support_delta_carries_translation_and_rotation_per_substep() {
     let mut w = QueryWorld::default();
     let plat = EntityId::new(60, 1);
@@ -480,11 +521,9 @@ fn kinematic_support_delta_carries_translation_and_rotation_per_substep() {
 
     // Move platform +2 m in X and rotate +0.4 rad around Y across 2 substeps.
     input.clear();
-    input.pose_targets.push((
-        plat,
-        DVec3::new(2.0, 0.0, 0.0),
-        Quat::from_rotation_y(0.4),
-    ));
+    input
+        .pose_targets
+        .push((plat, DVec3::new(2.0, 0.0, 0.0), Quat::from_rotation_y(0.4)));
     w.sync_inputs(&input, 2);
 
     let (d0, y0) = w

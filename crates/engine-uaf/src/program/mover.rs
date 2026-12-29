@@ -15,20 +15,19 @@ use std::{collections::BTreeMap, ops::Range};
 #[serde(deny_unknown_fields)]
 pub(super) struct Spec {
     clip: String,
-    #[serde(default = "unit")]
+    #[serde(default = "crate::unit_f32")]
     rate: f32,
     #[serde(default)]
     mix: MotionMix,
     #[serde(default)]
     drive_facing: bool,
 }
-fn unit() -> f32 {
-    1.
-}
-
+/// The clip name is resolved at compile time. Playback retains only its range and controls.
 struct Player {
     frames: Range<usize>,
-    spec: Spec,
+    rate: f32,
+    mix: MotionMix,
+    drive_facing: bool,
 }
 pub(super) struct Actions {
     keys: BTreeMap<String, usize>,
@@ -40,7 +39,7 @@ impl Actions {
         clips: &[(Range<usize>, String)],
     ) -> Result<Self> {
         let mut keys = BTreeMap::new();
-        let mut players = Vec::new();
+        let mut players = Vec::with_capacity(specs.len());
         for (key, spec) in specs {
             ensure!(
                 !key.trim().is_empty()
@@ -62,7 +61,12 @@ impl Actions {
                 .0
                 .clone();
             keys.insert(key, players.len());
-            players.push(Player { frames, spec });
+            players.push(Player {
+                frames,
+                rate: spec.rate,
+                mix: spec.mix,
+                drive_facing: spec.drive_facing,
+            });
         }
         Ok(Self { keys, players })
     }
@@ -96,45 +100,42 @@ impl EvaluationGraph {
             index: *self.actions.keys.get(name)?,
         })
     }
-    pub(super) fn motion_pose(&self, sample: MotionSample) -> Option<Sample> {
-        if sample.playback.action.graph != self.id {
+    fn player_at(&self, action: MotionAction, frame: f64) -> Option<&Player> {
+        if action.graph != self.id {
             return None;
         }
-        let player = self.actions.players.get(sample.playback.action.index)?;
-        (0.0..=player.last())
-            .contains(&sample.frame)
-            .then(|| player.sample(sample.frame, sample.playback.mirrored))
+        let player = self.actions.players.get(action.index)?;
+        (0.0..=player.last()).contains(&frame).then_some(player)
+    }
+    pub(super) fn motion_pose(&self, sample: MotionSample) -> Option<Sample> {
+        let player = self.player_at(sample.playback.action, sample.frame)?;
+        Some(player.sample(sample.frame, sample.playback.mirrored))
     }
 }
 
-fn shortest(angle: f32) -> f32 {
-    angle.sin().atan2(angle.cos())
-}
 impl MotionProgram for MotionBank {
     fn graph_id(&self) -> u64 {
         self.graph.evaluation().id
     }
     fn step(&self, step: &MotionStep) -> Option<MotionProposal> {
-        if step.playback.action.graph != self.graph_id() || !step.dt.is_finite() || step.dt <= 0. {
+        if !step.dt.is_finite() || step.dt <= 0. {
             return None;
         }
         let player = self
             .graph
             .evaluation()
-            .actions
-            .players
-            .get(step.playback.action.index)?;
-        if !(0.0..=player.last()).contains(&step.frame) {
-            return None;
-        }
+            .player_at(step.playback.action, step.frame)?;
         let next_frame = (step.frame
-            + f64::from(step.dt) * f64::from(self.fps) * f64::from(player.spec.rate))
+            + f64::from(step.dt) * f64::from(self.fps) * f64::from(player.rate))
         .min(player.last());
         let read = |frame: f64| {
             let Sample { a, b, t, .. } = player.sample(frame, false);
             let position = self.cumulative_root_xz[a].lerp(self.cumulative_root_xz[b], t);
             let yaw = self.poses[a].heading;
-            (position, yaw + shortest(self.poses[b].heading - yaw) * t)
+            (
+                position,
+                yaw + crate::wrap_yaw(self.poses[b].heading - yaw) * t,
+            )
         };
         let (a, yaw_a) = read(step.frame);
         let (b, yaw_b) = read(next_frame);
@@ -142,8 +143,8 @@ impl MotionProgram for MotionBank {
         let sign = if step.playback.mirrored { -1. } else { 1. };
         let delta = RootMotionDelta {
             translation: step.orientation * Vec3::new(sign * travel.x, 0., travel.y),
-            yaw_delta: if player.spec.drive_facing {
-                sign * shortest(yaw_b - yaw_a)
+            yaw_delta: if player.drive_facing {
+                sign * crate::wrap_yaw(yaw_b - yaw_a)
             } else {
                 0.
             },
@@ -152,9 +153,9 @@ impl MotionProgram for MotionBank {
             delta,
             next_frame,
             finished: next_frame >= player.last(),
-            mix: player.spec.mix,
+            mix: player.mix,
             preserve_vertical: true,
-            drive_facing: player.spec.drive_facing,
+            drive_facing: player.drive_facing,
         })
     }
 }

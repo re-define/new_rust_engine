@@ -41,13 +41,16 @@ crates/engine-uaf/src/
 │   ├── library.rs                # 多库命名空间链接与跨骨架旋转通道自动重映射
 │   ├── lod.rs                    # 祖先闭包关节裁剪计划 JointPlan (lod & 深度<=2 distant_lod)
 │   ├── search.rs & validation.rs # 离线 24D->6D PcaKdTree 搜索与正交基/包围盒完整性校验
-│   └── pose_search/              # Welford 共享方差归一化、12 类特征提取、PcaKdTreeIndex 与 VpTreeIndex
+│   └── pose_search.rs & pose_search/ # database.rs 数据库、features.rs 特征与共享方差归一化、index.rs 两类搜索索引
 ├── program.rs                    # 声明式求值图与虚拟机门面
-│   ├── compiler/                 # JSON 图解析、子图内联、遮罩编译、DFS 拓扑排序与共享 DAG 缓存槽分配
+│   ├── compiler.rs & compiler/   # spec.rs 图声明、link.rs 子图链接、node.rs 节点编译
+│   ├── branch.rs                 # 活跃分支与过渡路由
+│   ├── interfaces.rs             # Trait 生命周期、状态和接口查询
+│   ├── operation.rs              # 固定输入数量的姿态操作及类型校验
 │   ├── walk.rs                   # 小图零分配位集 NodeSet 与单趟父先于子相关性边传播器 Walk
 │   ├── update.rs                 # EvaluationGraph::update 单次状态推进、同步组时钟与根运动提取
 │   ├── vm/                       # EvaluationVm 扁平字节码降低与姿态栈/MeshSpace 并行求值 (mod.rs, lower.rs, eval.rs)
-│   ├── machine/                  # 层级 StateTree / StateMachine 与 16 类转移/预检条件
+│   ├── machine.rs & machine/condition.rs # 层级 StateTree / StateMachine 与转移条件
 │   ├── slot.rs                   # Slot, 多列 Chooser (含 gameplay_tag/speed_range/angle_sector) 与 ProxyTable
 │   ├── dynamic.rs                # 有界动态层栈 BlendStack (MAX_BLEND_STACK_LAYERS = 4 + 溢出 DeadBlend 折叠)
 │   ├── injection.rs              # 命名运行时 InjectionSite (inject_subgraph / inject_clip / eject_site + DeadBlend 衰减)
@@ -55,13 +58,14 @@ crates/engine-uaf/src/
 │   ├── timeline.rs               # 公共标记分段线性相位同步组与瞬时/区间 AnimationNotify
 │   ├── values.rs                 # Arc CoW 类型化附加姿态通道 PoseValues (f32/bool/Vec3)
 │   ├── parameters.rs & registry.rs # 图参数/事件句柄与开放式 AnimationTrait/PoseTrait/StateTreeTask/AnimOp 注册表
+│   ├── tests.rs & tests/         # 回放 playback.rs、求值规范 uaf_ue6.rs 与文档示例回归
 │   └── mover.rs & simulation.rs  # MotionProgram 实现、StepGraph SimulationState 与 display_alpha 双端点姿态插值
-├── traits/                       # MotionMatchingTrait (含 ContinuingPoseBiasCurve), 三次 Hermite Inertialization, FootIk 与多线程 PoseWorker (presentation.rs 含 presentation/tests.rs)
+├── traits.rs & traits/           # matching.rs 运动匹配、modifiers.rs 修饰器与 presentation.rs 展示姿态
 ├── warping.rs                    # SkewWarp、OffsetRootBoneTrait、SteeringTrait、StrafeWarpingTrait 与双人 InteractionAlignment 求解器
 ├── traversal.rs                  # 四关键帧三段式翻越轨迹扭曲与 TraversalMotion 实现
 ├── full_body_ik.rs               # 8 次迭代脊柱/骨盆松弛 + 解析双骨余弦定理 FullBodyRig + LWC 脚部锁定
 ├── history.rs & history/         # Evaluated/PostIk/Published 三阶段环形 PoseHistory (含 tests.rs)
-└── graph.rs                      # 开放式全局状态标识 AnimState(u32) 与基础状态播放器
+└── graph.rs & graph/             # state.rs 开放式状态标识 AnimState(u32)，clip.rs 动作片段采样与测试
 ```
 
 ---
@@ -69,7 +73,7 @@ crates/engine-uaf/src/
 ## 3. 声明式求值图规范与核心契约
 
 > [!NOTE]
-> 本节中的 JSON 求值图规范由 `crates/engine-uaf/src/program/tests*.rs` 在编译期通过 `include_str!` 直接加载并执行行为回归测试，确保文档示例与线上求值器 100% 同步。
+> 本节中的 JSON 求值图规范由 `crates/engine-uaf/src/program/tests.rs` 及其 `tests/` 子模块 在编译期通过 `include_str!` 直接加载并执行行为回归测试，确保文档示例与线上求值器 100% 同步。
 
 ### 3.1 分层遮罩与零权重分支剪枝
 
@@ -165,6 +169,12 @@ crates/engine-uaf/src/
   ]
 }
 ```
+
+独立选择表和 JSON `chooser` 都通过 `in_angle_sector` 将运动角归一化到 `(-180°, 180°]` 再判断扇区。边界包含在扇区内，`[135°, -135°]` 可覆盖正后方。`ChooserTable::evaluate_first` 在最高优先级的匹配行中选取最早声明的一行，可跳过后续不可能胜出的行。`evaluate_ranked` 则按优先级、权重依次降序排列，两者都相同时保留声明顺序。
+
+### 固定步动作与展示采样
+
+`MotionBank` 实现 `engine_core::motion::MotionProgram`，`AnimationGraph` 实现同一模块的 `TraversalMotion`。Mover 持有播放游标，按固定步请求根运动提案，并将采纳后的游标交给展示层。编译动作时，`Actions::compile` 把片段名解析为帧区间，播放器只保留区间、播放速率、混合策略和朝向控制。`MotionProgram::step` 与 `EvaluationGraph::motion_pose` 共用 `player_at` 校验图标识、动作索引和帧游标，最后一帧仍可采样。固定步只计算根位移和可选的偏航变化，无需提前求出整套骨骼姿态。
 
 ### 动画 VM 的姿态包与算子
 

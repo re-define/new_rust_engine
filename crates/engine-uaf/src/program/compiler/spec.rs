@@ -175,7 +175,7 @@ pub(super) enum Definition {
         clip: String,
         #[serde(default)]
         loop_mode: timeline::LoopMode,
-        #[serde(default = "unit_rate")]
+        #[serde(default = "crate::unit_f32")]
         rate: f32,
         #[serde(default)]
         timeline: timeline::Timeline,
@@ -271,9 +271,6 @@ pub(super) enum Definition {
     },
 }
 
-fn unit_rate() -> f32 {
-    1.
-}
 fn default_history_poses() -> usize {
     crate::PoseHistory::CAPACITY
 }

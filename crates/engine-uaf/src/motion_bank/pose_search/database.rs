@@ -29,7 +29,7 @@ pub(super) struct BlockWindowSpec {
     clip: String,
     #[serde(default)]
     start_phase: f32,
-    #[serde(default = "one_f32")]
+    #[serde(default = "crate::unit_f32")]
     end_phase: f32,
 }
 
@@ -40,7 +40,7 @@ pub(super) struct CostModifierSpec {
     clip: String,
     #[serde(default)]
     start_phase: f32,
-    #[serde(default = "one_f32")]
+    #[serde(default = "crate::unit_f32")]
     end_phase: f32,
     cost_bias: f32,
 }
@@ -57,10 +57,6 @@ pub(super) struct PoseEventSpec {
     start_phase: Option<f32>,
     #[serde(default)]
     end_phase: Option<f32>,
-}
-
-fn one_f32() -> f32 {
-    1.0
 }
 
 #[derive(Deserialize)]
