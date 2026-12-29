@@ -112,7 +112,7 @@ pub(super) fn rhi_thread_loop(
     last_stats: Arc<std::sync::Mutex<RhiStats>>,
     desired_extent: Arc<AtomicU64>,
     output: GpuProfiler,
-    fault: &std::sync::OnceLock<String>,
+    worker: &mut super::replies::Worker,
 ) -> Result<()> {
     let mut slots = (0..MAX_FRAMES_IN_FLIGHT)
         .map(|_| FrameSlot::new(&device, &output))
@@ -584,20 +584,26 @@ pub(super) fn rhi_thread_loop(
                     Ok(stats)
                 })();
 
-                if let Err(e) = &res {
-                    let _ = fault.set(format!("frame {frame_index}: {e:#}"));
-                    eprintln!("[RHI] frame submission failed: {e:#}");
-                }
-                if let Some(reply) = completion {
-                    let _ = reply.send(res);
-                }
-                if fault.get().is_some() {
+                let reply = |result| {
+                    if let Some(done) = completion {
+                        // The caller may already have abandoned its reply.
+                        let _ = done.send(result);
+                    }
+                };
+                if let Err(error) = res {
+                    worker.fail_with_reply(format!("frame {frame_index}: {error:#}"), || {
+                        eprintln!("[RHI] frame submission failed: {error:#}");
+                        reply(Err(error));
+                    });
                     break;
                 }
+                reply(res);
             }
         }
     }
 
+    // Reject blocked or racing producers as soon as the worker stops reading.
+    drop(rx);
     let idle = device.wait_idle();
     deletion_queue.collect(u64::MAX);
     bindless.reclaim_completed(u64::MAX);

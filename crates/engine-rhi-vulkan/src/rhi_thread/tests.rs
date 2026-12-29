@@ -9,6 +9,92 @@ use crate::{
     ImageUsage, LoadOp, MemoryClass, MemoryLocation, Offset2D, Rect2D, StageFlags, StoreOp,
 };
 
+// Keep the backstop outside the real reply wait. A regression must fail this
+// test without leaving the suite blocked on a sender held by an unread message.
+fn checked_reply<T: Send + 'static>(
+    replies: replies::Replies,
+    reply: crossbeam_channel::Receiver<T>,
+) -> Result<T> {
+    let (done, result) = bounded(1);
+    let waiter = thread::spawn(move || {
+        assert!(done.send(replies.wait(reply, "test request")).is_ok());
+    });
+    let response = result
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("RHI reply wait did not finish after worker exit");
+    waiter.join().expect("RHI reply waiter panicked");
+    response
+}
+
+#[test]
+fn rhi_reply_flush_queued_behind_failed_frame_returns_the_first_failure() {
+    let (replies, mut worker) = replies::channel();
+    let (tx, rx) = bounded(1);
+    let (done, reply) = bounded(1);
+    tx.send(RhiMsg::Flush { done }).unwrap();
+    worker.fail("frame 9: surface lost".into());
+    drop(rx);
+    worker.fail("cleanup failed".into());
+    // Keep the queue producer alive, as RhiThread::flush does in production.
+    let error = checked_reply(replies, reply).unwrap_err();
+    assert!(error.to_string().contains("frame 9: surface lost"));
+    drop(tx);
+}
+
+#[test]
+fn rhi_reply_sync_failure_rejects_retries_before_returning_the_vulkan_error() -> Result<()> {
+    let (replies, mut worker) = replies::channel();
+    let (done, reply) = bounded::<Result<RhiStats>>(1);
+    worker.fail_with_reply("frame 9: surface lost".into(), || {
+        // Observe the enqueue health check at publication, without a scheduler race.
+        let retry = replies.check_failure().unwrap_err();
+        assert!(retry.to_string().contains("frame 9: surface lost"));
+        done.send(Err(vk::Result::ERROR_SURFACE_LOST_KHR.into()))
+            .unwrap();
+    });
+    let error = checked_reply(replies, reply)?.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<vk::Result>(),
+        Some(&vk::Result::ERROR_SURFACE_LOST_KHR)
+    );
+    Ok(())
+}
+
+#[test]
+fn rhi_reply_panic_wakes_waiter_even_when_the_reply_sender_survives() {
+    let (replies, worker) = replies::channel();
+    let (held, reply) = bounded::<Result<RhiStats>>(1);
+    let thread = thread::spawn(move || {
+        let _worker = worker;
+        panic!("simulated RHI worker panic");
+    });
+    assert!(thread.join().is_err());
+    let error = checked_reply(replies, reply).unwrap_err();
+    assert!(error.to_string().contains("panicked"));
+    drop(held);
+}
+
+#[test]
+fn rhi_reply_swapchain_handoff_wins_over_normal_worker_exit() -> Result<()> {
+    let (replies, worker) = replies::channel();
+    let (done, reply) = bounded::<Option<VulkanSwapchain>>(1);
+    done.send(None).unwrap();
+    drop(done);
+    drop(worker);
+    assert!(checked_reply(replies, reply)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn rhi_reply_missing_on_clean_disconnect_is_an_error() {
+    let (replies, worker) = replies::channel();
+    let (held, reply) = bounded::<()>(1);
+    drop(worker);
+    let error = checked_reply(replies, reply).unwrap_err();
+    assert!(error.to_string().contains("stopped before replying"));
+    drop(held);
+}
+
 #[test]
 fn staging_reclaims_only_submitted_ranges_and_aligns_physical_wraps() -> Result<()> {
     let device = VulkanDevice::new(false)?;

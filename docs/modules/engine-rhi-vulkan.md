@@ -35,10 +35,11 @@ crates/engine-rhi-vulkan/src/
 ├── convert.rs & convert/barriers.rs    # RHI <-> ash::vk 映射与 Sync2 全局单 VkMemoryBarrier2 折叠器
 ├── rhi_thread.rs & rhi_thread/ # 独立提交线程与帧生命周期
 │   ├── frame_slot.rs           # FrameSlot、FrameTimelines 与多队列联合等待
+│   ├── replies.rs              # 同步提交、刷新与交换链交接的回执和线程退出通知
 │   ├── submit.rs               # 四条时间线提交与 GPU 排空
 │   ├── record.rs & uploads.rs  # 批次命令录制与纹理上传
 │   ├── present.rs              # 交换链重建、获取、拷贝与呈现
-│   └── tests.rs                # 分配回绕、跨队列提交与在途帧回归
+│   └── tests.rs                # 回执与关停、分配回绕、跨队列提交与在途帧回归
 ├── validation/                 # ResourceValidation 代际资源存活账本、BDA 区间树、audit_pass 预折叠校验、别名与 BC 块边界逐帧审计
 ├── ray_tracing.rs              # VK_KHR_acceleration_structure 设备探测、KhrBlasIndices、KhrBlas 与构建和更新命令
 ├── mega/                       # VK_NV_cluster_acceleration_structure rev 4 全原语 (abi/build) + VK_NV_partitioned_acceleration_structure rev 1 (ptlas.rs) 与 RayTopLevel
@@ -59,6 +60,7 @@ crates/engine-rhi-vulkan/src/
 
 - **帧槽与交换链图像的独立生命周期**。每个 `FrameSlot` 拥有三套命令池、时间戳、图像可用信号量和上次提交的三条时间线目标。复用该槽或同步提交时通过一次 `vkWaitSemaphores` 等待三条时间线，未参与的队列目标为零。刷新时汇总各队列最大目标，待完成后按图形时间线顺序解析时间戳。`VulkanDevice::completed_graphics_timeline` 返回 `Result<u64>`，查询失败时向调用者报告错误，避免回收逻辑把失败解释成已完成帧。
 - **呈现与重建**。每个 `SwapchainImage` 独占一个呈现完成信号量，随该代交换链共同释放。窗口最小化时暂停呈现，单次获取图像最多等 100 ms，遇到 `ERROR_OUT_OF_DATE_KHR` 最多立即重建并重试一次。重建时先等待旧队列空闲，调用 Vulkan 创建函数后统一回收已退役的旧交换链。新图像枚举或信号量创建失败时释放部分构建的资源，设备丢失、表面丢失和分配错误向上返回。
+- **回执与关停**。同步提交、刷新和交换链交接同时等待本次回执与 RHI 线程退出通知。关闭时，队列中尚未执行的请求仍可能持有回执发送端。提交失败时先记录首个错误，让立即重试的调用者在预留时间线之前被拒绝，再向同步调用者返回原始 Vulkan 错误，最后断开退出通知通道，在清理设备前唤醒其他等待者。线程正常退出或 panic 展开也会断开通知通道。已发送的回执优先，正常交接的交换链不会丢失。通知只说明工作线程停止处理请求，资源回收仍须等待 GPU 排空。运行 `cargo test --locked -p engine-rhi-vulkan rhi_reply_` 可在 CPU 上验证排队刷新遇到提交失败、同步错误与重试顺序、线程 panic、正常交接与缺失回执。
 
 ### 3.2 全局唯一 `BindlessHeap` + 64-bit BDA 管线布局
 

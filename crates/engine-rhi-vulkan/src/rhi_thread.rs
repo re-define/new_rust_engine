@@ -1,6 +1,7 @@
 mod frame_slot;
 mod present;
 mod record;
+mod replies;
 mod submit;
 #[cfg(test)]
 mod tests;
@@ -62,7 +63,7 @@ enum RhiMsg {
 /// Dedicated Transfer DMA submission, Swapchain Present, and Timeline-gated Deferred Deletion.
 pub struct RhiThread {
     pub gpu_profiler: GpuProfiler,
-    failure: Arc<std::sync::OnceLock<String>>,
+    replies: replies::Replies,
     device: Arc<VulkanDevice>,
     tx: Sender<RhiMsg>,
     submit_order: std::sync::Mutex<()>,
@@ -92,8 +93,7 @@ impl RhiThread {
         let gpu_profiler = GpuProfiler::default();
         let output = gpu_profiler.clone();
 
-        let failure = Arc::new(std::sync::OnceLock::new());
-        let fault = failure.clone();
+        let (replies, mut worker) = replies::channel();
         let join = thread::Builder::new()
             .name("engine-rhi-thread".into())
             .spawn(move || {
@@ -106,9 +106,9 @@ impl RhiThread {
                     stats_clone,
                     extent_clone,
                     output,
-                    &fault,
+                    &mut worker,
                 ) {
-                    let _ = fault.set(format!("{e:#}"));
+                    worker.fail(format!("{e:#}"));
                     eprintln!("[RHI Thread] fatal error: {e:#}");
                 }
             })?;
@@ -116,7 +116,7 @@ impl RhiThread {
         Ok(Self {
             gpu_profiler,
             submit_order: std::sync::Mutex::new(()),
-            failure,
+            replies,
             device,
             tx,
             last_stats,
@@ -126,9 +126,7 @@ impl RhiThread {
     }
 
     fn check_health(&self) -> Result<()> {
-        if let Some(error) = self.failure.get() {
-            anyhow::bail!("RHI failed: {error}");
-        }
+        self.replies.check_failure()?;
         anyhow::ensure!(
             !self.join.as_ref().is_some_and(JoinHandle::is_finished),
             "RHI thread stopped"
@@ -196,7 +194,7 @@ impl RhiThread {
     pub fn submit_and_wait(&self, packet: RhiFramePacket) -> Result<RhiStats> {
         let (tx, rx) = bounded(1);
         self.enqueue(packet, Some(tx))?;
-        rx.recv()?
+        self.replies.wait(rx, "synchronous frame submission")?
     }
 
     /// Drain all queued async packets and wait until the GPU completes the latest submitted frame.
@@ -204,7 +202,7 @@ impl RhiThread {
         self.check_health()?;
         let (done_tx, done_rx) = bounded(1);
         self.tx.send(RhiMsg::Flush { done: done_tx })?;
-        done_rx.recv()?
+        self.replies.wait(done_rx, "flush")?
     }
 
     /// Latest RHI submission stats (non-blocking snapshot for pipelined telemetry).
@@ -226,14 +224,15 @@ impl RhiThread {
         self.tx
             .send(RhiMsg::ShutdownTakeSwapchain { done: done_tx })
             .map_err(|_| anyhow::anyhow!("RHI thread stopped before swapchain handoff"))?;
-        let sc = done_rx
-            .recv()
-            .map_err(|_| anyhow::anyhow!("RHI thread exited without returning swapchain"))?;
+        let sc = self.replies.wait(done_rx, "swapchain handoff");
         if let Some(j) = self.join.take() {
             j.join()
                 .map_err(|_| anyhow::anyhow!("RHI thread panicked during swapchain handoff"))?;
         }
-        Ok(sc)
+        // A failed device drain can drop the handoff sender just before the
+        // worker publishes its error. Joining makes the original cause visible.
+        self.replies.check_failure()?;
+        sc
     }
 }
 
