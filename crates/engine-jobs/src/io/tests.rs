@@ -8,16 +8,6 @@ fn request(priority: u16) -> IoRequest {
         estimated_bytes: 4,
     }
 }
-fn take<T>(mut t: IoTicket<T>) -> Result<T> {
-    let until = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(value) = t.poll() {
-            return value;
-        }
-        assert!(Instant::now() < until, "IO ticket timed out");
-        std::thread::yield_now();
-    }
-}
 
 #[test]
 fn bounds_promotion_cancellation_and_lane_isolation() -> Result<()> {
@@ -52,8 +42,8 @@ fn bounds_promotion_cancellation_and_lane_isolation() -> Result<()> {
     let cell = cells.try_submit(request(3), task(3))?.unwrap();
     assert!(cells.try_submit(request(2), task(4))?.is_none());
     release.send(())?;
-    take(block)?;
-    assert_eq!((take(slow)?, take(cell)?, take(raised)?), (2, 3, 1));
+    block.wait()?;
+    assert_eq!((slow.wait()?, cell.wait()?, raised.wait()?), (2, 3, 1));
     assert_eq!(order.try_iter().collect::<Vec<_>>(), [1, 3, 2]);
     assert_eq!(pages.stats().cancelled, 1);
     assert_eq!(pages.stats().rejected, 1);
@@ -72,15 +62,14 @@ fn failure_and_worker_panic_are_delivered_without_losing_the_worker() -> Result<
             .unwrap()
             .unwrap()
     };
-    assert!(take(read(1 << 24)).is_err());
+    assert!(read(1 << 24).wait().is_err());
     assert!(
-        take(
-            lane.try_submit::<()>(request(1), |_| panic!("decode failed"))?
-                .unwrap()
-        )
-        .is_err()
+        lane.try_submit::<()>(request(1), |_| panic!("decode failed"))?
+            .unwrap()
+            .wait()
+            .is_err()
     );
-    assert_eq!(take(read(0))?, b"[pac");
+    assert_eq!(read(0).wait()?, b"[pac");
     let stats = lane.stats();
     assert_eq!((stats.failed, stats.completed, stats.bytes_read), (2, 1, 4));
     Ok(())
@@ -130,6 +119,83 @@ fn wait_for(mut done: impl FnMut() -> bool) {
         assert!(Instant::now() < until, "IO worker timed out");
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn polling_releases_lane_reservation_and_consumed_ticket_cannot_be_waited_twice() -> Result<()> {
+    let pool = IoPool::new(1, Trace::default())?;
+    let lane = pool.lane("single", 1, 4);
+    let mut first = lane.try_submit(request(0), |_| Ok(7))?.unwrap();
+    let mut value = None;
+    wait_for(|| {
+        value = first.poll();
+        value.is_some()
+    });
+    assert_eq!(value.unwrap()?, 7);
+    // Retaining the receipt/ticket for later publication must not keep the lane blocked.
+    wait_for(|| lane.stats().outstanding == 0);
+    let next = lane.try_submit(request(1), |_| Ok(9))?.unwrap();
+    assert!(first.poll().is_none());
+    assert!(first.wait().is_err());
+    assert_eq!(next.wait()?, 9);
+    assert_eq!(lane.stats().cancelled, 0);
+    Ok(())
+}
+
+#[test]
+fn io_worker_cannot_block_its_pool_waiting_for_another_ticket() -> Result<()> {
+    // Use two workers so a broken guard fails this assertion instead of wedging the test.
+    let lane = IoPool::new(2, Trace::default())?.lane("nested", 2, 8);
+    let child_lane = lane.clone();
+    let parent = lane
+        .try_submit(request(1), move |_| {
+            child_lane
+                .try_submit(request(1), |_| Ok(42))?
+                .unwrap()
+                .wait()
+        })?
+        .unwrap();
+    assert!(
+        parent
+            .wait()
+            .unwrap_err()
+            .to_string()
+            .contains("blocking wait on IO worker")
+    );
+    wait_for(|| lane.stats().outstanding == 0);
+    Ok(())
+}
+
+#[test]
+fn shutdown_unblocks_queued_wait_without_aborting_the_running_reader() -> Result<()> {
+    let lane = IoPool::new(1, Trace::default())?.lane("shutdown", 2, 8);
+    let (started, enter) = bounded(1);
+    let (release, gate) = bounded(1);
+    let running = lane
+        .try_submit(request(1), move |_| {
+            started.send(())?;
+            gate.recv_timeout(Duration::from_secs(5))?;
+            Ok(1)
+        })?
+        .unwrap();
+    enter.recv_timeout(Duration::from_secs(3))?;
+    let queued = lane.try_submit(request(1), |_| Ok(2))?.unwrap();
+    let quota = lane.quota.clone();
+    let shutdown = std::thread::spawn(move || drop(lane));
+    assert!(
+        queued
+            .wait()
+            .unwrap_err()
+            .to_string()
+            .contains("IO executor stopped")
+    );
+    release.send(())?;
+    assert_eq!(running.wait()?, 1);
+    shutdown.join().unwrap();
+    let stats = *quota.stats.lock();
+    assert_eq!((stats.completed, stats.failed, stats.cancelled), (1, 1, 0));
+    assert_eq!((stats.outstanding, stats.reserved_bytes), (0, 0));
+    Ok(())
 }
 
 #[test]
@@ -210,14 +276,17 @@ fn repeated_read_range_calls_cannot_exceed_cumulative_reserved_bytes() -> Result
                 let first = ctx.read_range(&path, 1, 0, 4)?;
                 assert_eq!(first.len(), 4);
                 let second = ctx.read_range(&path, 1, 4, 4);
-                assert!(second.is_err(), "second read must reject cumulative overflow");
+                assert!(
+                    second.is_err(),
+                    "second read must reject cumulative overflow"
+                );
                 let third = ctx.read_range(&path, 1, 4, 2)?;
                 assert_eq!(third.len(), 2);
                 Ok(())
             },
         )?
         .unwrap();
-    take(ticket)?;
+    ticket.wait()?;
     assert_eq!(lane.stats().bytes_read, 6);
     Ok(())
 }

@@ -67,7 +67,6 @@ struct InFlightEntry<P> {
     ticket: IoTicket<P>,
     priority: u16,
     estimated_bytes: u64,
-    generation: u64,
 }
 
 struct ResidentEntry<P> {
@@ -176,16 +175,17 @@ where
 
     /// Refresh the LRU timestamp for a resident page if present.
     pub fn touch(&mut self, key: &K, tick: u64) -> bool {
-        if let Some(entry) = self.resident.get_mut(key) {
-            entry.last_used_tick = entry.last_used_tick.max(tick);
-            true
-        } else {
-            false
-        }
+        self.get(key, tick).is_some()
     }
 
     /// Insert an already-decoded page directly into the resident cache (e.g., synchronous root pages).
+    /// Supersede any outstanding request so it cannot overwrite the new payload on a later tick.
     pub fn insert_resident(&mut self, key: K, payload: P, byte_size: u64, tick: u64) {
+        self.cancel(&key);
+        self.install(key, payload, byte_size, tick);
+    }
+
+    fn install(&mut self, key: K, payload: P, byte_size: u64, tick: u64) {
         if let Some(old) = self.resident.insert(
             key,
             ResidentEntry {
@@ -257,8 +257,7 @@ where
     where
         F: FnOnce(&mut IoContext<'_>) -> Result<P> + Send + 'static,
     {
-        if let Some(entry) = self.resident.get_mut(&key) {
-            entry.last_used_tick = entry.last_used_tick.max(frame);
+        if self.touch(&key, frame) {
             self.counters.requests_deduped += 1;
             return Ok(false);
         }
@@ -296,7 +295,6 @@ where
                 ticket,
                 priority,
                 estimated_bytes,
-                generation: self.generation,
             },
         );
         self.counters.requests_submitted += 1;
@@ -334,7 +332,7 @@ where
     }
 
     /// Non-blocking poll of all in-flight [`IoTicket`]s; moves completed pages into the ready queue
-    /// and discards stale generations or failed jobs. Returns the number of newly ready pages.
+    /// and counts failed jobs. Returns the number of newly ready pages.
     pub fn poll_ready(&mut self) -> usize {
         self.poll_ready_inner(None)
     }
@@ -348,62 +346,40 @@ where
     }
 
     fn poll_ready_inner(&mut self, mut failed_out: Option<&mut Vec<K>>) -> usize {
-        let mut completed_keys = Vec::new();
-        for (key, entry) in &mut self.in_flight {
-            if let Some(result) = entry.ticket.poll() {
-                completed_keys.push((
-                    key.clone(),
-                    entry.estimated_bytes,
-                    entry.generation,
-                    entry.ticket.receipt().clone(),
-                    result,
-                ));
-            }
-        }
-        let mut newly_ready = 0usize;
-        for (key, estimated_bytes, generation, receipt, result) in completed_keys {
-            self.in_flight.remove(&key);
-            if generation != self.generation {
-                self.counters.stale_dropped += 1;
-                continue;
-            }
+        let before = self.ready.len();
+        // bump_generation clears both queues under exclusive access. A late
+        // completion can only reach its old, disconnected ticket.
+        self.in_flight.retain(|key, entry| {
+            let Some(result) = entry.ticket.poll() else {
+                return true;
+            };
             match result {
                 Ok(payload) => {
                     self.ready.push_back(ReadyPage {
-                        key,
+                        key: key.clone(),
                         payload,
-                        estimated_bytes,
-                        generation,
-                        receipt,
+                        estimated_bytes: entry.estimated_bytes,
+                        generation: self.generation,
+                        receipt: entry.ticket.receipt().clone(),
                     });
-                    newly_ready += 1;
                 }
                 Err(_) => {
                     self.counters.pages_failed += 1;
                     if let Some(out) = failed_out.as_deref_mut() {
-                        out.push(key);
+                        out.push(key.clone());
                     }
                 }
             }
-        }
-        newly_ready
+            false
+        });
+        self.ready.len() - before
     }
 
     /// Drain up to `max_count` ready pages for external GPU-side residency management.
     pub fn drain_ready(&mut self, max_count: usize) -> Vec<ReadyPage<K, P>> {
         let count = max_count.min(self.ready.len());
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            if let Some(page) = self.ready.pop_front() {
-                if page.generation != self.generation {
-                    self.counters.stale_dropped += 1;
-                    continue;
-                }
-                self.counters.pages_installed += 1;
-                out.push(page);
-            }
-        }
-        out
+        self.counters.pages_installed += count as u64;
+        self.ready.drain(..count).collect()
     }
 
     /// Install up to `config.max_installs_per_tick` decoded pages from the ready queue into the
@@ -412,17 +388,11 @@ where
         let budget = self.config.max_installs_per_tick.min(self.ready.len());
         let mut installed = Vec::with_capacity(budget);
         for _ in 0..budget {
-            let Some(page) = self.ready.pop_front() else {
-                break;
-            };
-            if page.generation != self.generation {
-                self.counters.stale_dropped += 1;
-                continue;
-            }
+            let page = self.ready.pop_front().expect("bounded by ready length");
             let bytes = byte_size_of(&page.payload);
             page.receipt.finish("PageInstall", tick);
             let key = page.key.clone();
-            self.insert_resident(page.key, page.payload, bytes, tick);
+            self.install(page.key, page.payload, bytes, tick);
             installed.push(key);
         }
         installed

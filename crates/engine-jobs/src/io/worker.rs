@@ -10,7 +10,13 @@ use std::{
 
 type FileCache = Vec<(PathBuf, u64, File)>;
 
+thread_local! {
+    // A worker cannot service new reads while blocked on another ticket.
+    pub(super) static IS_IO_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) fn run(shared: Arc<Dispatcher>) {
+    IS_IO_WORKER.set(true);
     let mut files = Vec::new();
     loop {
         let job = {

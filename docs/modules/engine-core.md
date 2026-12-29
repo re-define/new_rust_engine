@@ -1,6 +1,6 @@
 # `engine-core` 模块技术文档
 
-> **架构层级**：Layer 0 — 零 I/O、零图形后端核心原语底座  
+> **架构层级**为 Layer 0，提供与平台和图形后端解耦的核心原语。
 > **物理路径**：[`crates/engine-core/`](../../crates/engine-core/)
 
 ---
@@ -9,7 +9,7 @@
 
 `engine-core` 是全工作区最底层的纯计算与类型契约底座（不依赖任何 OS 线程库、文件系统或图形 API），为上层仿真、资产、并发、RDG 与渲染模块提供七项核心基础设施：
 
-1. **确定性 64 KiB 块内存池（`WorldMemoryArena`）**：支撑空间分块（Chunk）SoA 组件列的 $O(1)$ 借出与批量归还，流式加载/卸载期间零 OS 堆分配、零外部碎片。
+1. **确定性 64 KiB 块内存池（`WorldMemoryArena`）**在初始化时预分配。单块借出与归还均为 $O(1)$，归还 $k$ 块为 $O(k)$。这些成本仅描述空间块池，区块的实体通知和组件回收另计。
 2. **跨子系统代次与哈希句柄（`EntityId`、`AssetId`、`AssetHandle<T>`）**：保证实体跨 Chunk 迁移、卸载与槽位复用后外部引用不悬挂。
 3. **双层实体标签体系**：高频热路径 128 位掩码 `EntityTags`（前 40 位引擎保留 + 后 88 位 `TagRegistry` 动态分配）与无上限层级化点分语义标签 `GameplayTag(u32)`（`GameplayTagRegistry` + `GameplayTagContainer`）。
 4. **60 Hz 双精度防漂移固定步长时钟（`EngineClock` / `FrameTime` / `StepPlan`）**：统一协调世界仿真、物理查询戳 `QueryStamp`、异步物理戳 `PhysicsStamp` 与渲染插值因子 `alpha`。
@@ -53,10 +53,10 @@
 
 ## 4. 关键接口契约
 
-1. **`WorldMemoryArena` 版本号与双块可变借用契约**：
+1. **`WorldMemoryArena` 容量与块版本契约**
+   - `with_megabytes` 将容量下限设为 1 MiB，按块大小计算块数。块数超过 `u32` 时返回错误，避免 Release 构建中容量回绕。
    - `alloc_block` 与 `free_block` 均在历史 `header.version` 上 `wrapping_add(1)`，保持跨回收周期单调递增，避免提取缓存 ABA 误命中；`free_block` 依据 `allocated_bitmap` 对越界或双重释放直接 `panic!`。
-   - **渲染脏追踪与块头保护红线**：凡修改行身份、变换、可见性、材质或骨骼数据的写入，必须通过 `block_bytes_mut` / `block_payload_mut`（排除前 64 B `BlockHeader` 的 `[u8; 65472]` 载荷视图）或 `block_bytes_pair_mut`（自动递增 `header.version`）；仅非渲染模拟活动元数据允许调用 `block_metadata_mut`（不触发渲染快照块重提取）。
-   - `block_bytes_pair_mut(a, b)` 强断言 `a != b`，基于两块 64 KiB 地址区间严格不交叠的不变量同时返回双可变切片，实现跨 Chunk 实体零堆拷贝迁移。
+   - 修改行身份、变换或影响渲染的标签时使用 `block_bytes_mut`。只需载荷时，`block_payload_mut` 从同一可变视图截取末尾 65,472 B，保留块头。两个入口每次借用都只递增一次 `header.version`。仅修改模拟活动元数据时可用 `block_metadata_mut` 跳过渲染失效。
 2. **`TraversalMotion` 与 `MotionProgram` 无状态共享契约**：
    - 两者均要求 `Sync`，动画图与运动库作为只读共享资产被多线程并发读取；帧游标 `frame: f64` 与请求序号 `Playback.serial: u64` 完全存放在角色实例上。
    - `TraversalMotion::choose(&self, probe, admissible)` 通过注入的闭包回调让 `Mover` 在不向动画层暴露物理世界的前提下执行胶囊扫掠净空筛选；`sample` 返回自动作起点的**累积世界位移与偏航角**，允许固定步横跨 Warp 区间。
@@ -85,6 +85,8 @@ d_{\min}^2 \le (r_{\text{enter}} + R_{\text{ext}})^2, & \text{was\_active} = \te
 \end{cases}
 $$
 
+实现先判断主观察点，命中即可返回。未命中时依次判断附加观察点，在首个命中处结束，无需遍历剩余观察点。
+
 ### 5.2 `EngineClock` 固定步长累加与单步恢复防倒退规则
 
 常量 `FIXED_HZ = 60`（$\Delta t_{\text{fixed}} = \frac{1}{60}\text{ s}$），交互模式单帧最大推进限幅 `REALTIME_LIMIT = 0.05 s`（超出部分记入 `dropped_s`，暂停态 `game_s = 0` 不欠账但保留 `view_dt` 供自由镜头平滑移动；`Offline` 录屏模式不截断）：
@@ -95,7 +97,7 @@ $$
 \text{fraction}' = \max(0,\; \text{ticks} - \text{count})
 $$
 
-其中 $+10^{-12}$ 边界吸附消除 144 Hz 等刷新率下浮点尾数累积不足 1 步导致的周期性漏步。展示插值系数 $\alpha$ 遵循防回退锁定：当处于 `SingleStep`，或刚从 `prev_alpha == 1.0` 恢复播放且首帧 `count == 0` 时，强制 $\alpha = 1.0$ 防止姿态倒退回上一固定步起点；其余情况 $\alpha = \text{fraction}'$。
+其中 $+10^{-12}$ 边界吸附消除 144 Hz 等刷新率下浮点尾数累积不足 1 步导致的周期性漏步。展示插值系数 $\alpha$ 遵循防回退锁定：当处于 `SingleStep`，或刚从 `self.current.steps.alpha == 1.0` 恢复播放且首帧 `count == 0` 时，强制 $\alpha = 1.0$ 防止姿态倒退回上一固定步起点；其余情况 $\alpha = \text{fraction}'$。
 
 ### 5.3 `SystemGraph<T>` 最小堆 Kahn 拓扑编译、两阶段 Hazard 定向与前缀保护
 

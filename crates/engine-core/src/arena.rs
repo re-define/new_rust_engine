@@ -34,7 +34,11 @@ pub struct BlockHeader {
     pub _reserved: [u64; 5],
 }
 
-const _: () = assert!(std::mem::size_of::<BlockHeader>() == 64);
+const _: () = {
+    assert!(size_of::<BlockHeader>() == CHUNK_BLOCK_HEADER_BYTES);
+    assert!(align_of::<BlockHeader>() == CHUNK_BLOCK_ALIGN);
+    assert!(CHUNK_BLOCK_BYTES.is_multiple_of(CHUNK_BLOCK_ALIGN));
+};
 
 /// Pre-allocated contiguous arena partitioned into uniform 64 KiB SoA blocks.
 /// Chunks borrow blocks in O(1) and return them wholesale on unload with zero
@@ -68,10 +72,7 @@ impl WorldMemoryArena {
             anyhow::anyhow!("Failed to pre-allocate {total_bytes} bytes for WorldMemoryArena")
         })?;
 
-        let mut free_list = Vec::with_capacity(total_blocks as usize);
-        for i in (0..total_blocks).rev() {
-            free_list.push(BlockId(i));
-        }
+        let free_list = (0..total_blocks).rev().map(BlockId).collect();
         let bitmap_words = (total_blocks as usize).div_ceil(64);
 
         Ok(Self {
@@ -85,7 +86,12 @@ impl WorldMemoryArena {
 
     /// Convenience constructor sized in MiB (e.g. `with_megabytes(64)` -> 1024 × 64 KiB blocks).
     pub fn with_megabytes(mib: u32) -> Result<Self> {
-        Self::new(mib.max(1) * 16)
+        const BLOCKS_PER_MIB: u32 = ((1 << 20) / CHUNK_BLOCK_BYTES) as u32;
+        let blocks = mib
+            .max(1)
+            .checked_mul(BLOCKS_PER_MIB)
+            .ok_or_else(|| anyhow::anyhow!("WorldMemoryArena block count overflow: {mib} MiB"))?;
+        Self::new(blocks)
     }
 
     #[inline]
@@ -186,7 +192,11 @@ impl WorldMemoryArena {
 
     #[inline]
     pub fn header(&self, id: BlockId) -> &BlockHeader {
-        debug_assert!(self.is_allocated(id), "reading unallocated BlockId {}", id.0);
+        debug_assert!(
+            self.is_allocated(id),
+            "reading unallocated BlockId {}",
+            id.0
+        );
         // SAFETY: Every block is 64-byte aligned and begins with `BlockHeader`.
         unsafe { &*(self.block_ptr(id) as *const BlockHeader) }
     }
@@ -205,34 +215,22 @@ impl WorldMemoryArena {
     /// Read-only access to the 64 KiB - 64 B SoA payload region (excluding `BlockHeader`).
     #[inline]
     pub fn block_payload(&self, id: BlockId) -> &[u8; CHUNK_BLOCK_PAYLOAD_BYTES] {
-        debug_assert!(self.is_allocated(id), "reading unallocated BlockId {}", id.0);
-        // SAFETY: Payload starts at offset `CHUNK_BLOCK_HEADER_BYTES` inside the 64 KiB block.
-        unsafe {
-            &*(self.block_ptr(id).add(CHUNK_BLOCK_HEADER_BYTES)
-                as *const [u8; CHUNK_BLOCK_PAYLOAD_BYTES])
-        }
+        self.block_bytes(id).last_chunk().unwrap()
     }
 
     /// Mutable access to the SoA payload region (excluding `BlockHeader`) while bumping `version`.
     #[inline]
     pub fn block_payload_mut(&mut self, id: BlockId) -> &mut [u8; CHUNK_BLOCK_PAYLOAD_BYTES] {
-        debug_assert!(
-            self.is_allocated(id),
-            "mutating unallocated BlockId {}",
-            id.0
-        );
-        let ptr = self.block_ptr(id);
-        // SAFETY: Exclusive borrow; block is 64-byte aligned and payload is disjoint from header.
-        unsafe {
-            let header = &mut *(ptr as *mut BlockHeader);
-            header.version = header.version.wrapping_add(1);
-            &mut *(ptr.add(CHUNK_BLOCK_HEADER_BYTES) as *mut [u8; CHUNK_BLOCK_PAYLOAD_BYTES])
-        }
+        self.block_bytes_mut(id).last_chunk_mut().unwrap()
     }
 
     #[inline]
     pub fn block_bytes(&self, id: BlockId) -> &[u8; CHUNK_BLOCK_BYTES] {
-        debug_assert!(self.is_allocated(id), "reading unallocated BlockId {}", id.0);
+        debug_assert!(
+            self.is_allocated(id),
+            "reading unallocated BlockId {}",
+            id.0
+        );
         // SAFETY: Valid initialized memory of size `CHUNK_BLOCK_BYTES`.
         unsafe { &*(self.block_ptr(id) as *const [u8; CHUNK_BLOCK_BYTES]) }
     }
@@ -266,24 +264,6 @@ impl WorldMemoryArena {
         // SAFETY: Exclusive borrow of arena.
         unsafe { &mut *(self.block_ptr(id) as *mut [u8; CHUNK_BLOCK_BYTES]) }
     }
-
-    /// Borrow two distinct 64 KiB blocks mutably at once for zero-allocation
-    /// cross-chunk entity migration (`src` -> `dst`).
-    pub fn block_bytes_pair_mut(
-        &mut self,
-        a: BlockId,
-        b: BlockId,
-    ) -> (&mut [u8; CHUNK_BLOCK_BYTES], &mut [u8; CHUNK_BLOCK_BYTES]) {
-        assert_ne!(a, b, "block_bytes_pair_mut requires distinct BlockIds");
-        for id in [a, b] {
-            let header = self.header_mut(id);
-            header.version = header.version.wrapping_add(1);
-        }
-        let pa = self.block_ptr(a) as *mut [u8; CHUNK_BLOCK_BYTES];
-        let pb = self.block_ptr(b) as *mut [u8; CHUNK_BLOCK_BYTES];
-        // SAFETY: `a != b`, so the two 64 KiB regions are completely disjoint.
-        unsafe { (&mut *pa, &mut *pb) }
-    }
 }
 
 impl Drop for WorldMemoryArena {
@@ -300,27 +280,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arena_alloc_pair_and_free() {
-        let mut arena = WorldMemoryArena::new(8).unwrap();
-        assert_eq!(arena.total_blocks(), 8);
-        assert_eq!(arena.free_blocks_count(), 8);
+    fn arena_rejects_mib_that_would_wrap_to_a_small_pool() {
+        assert!(WorldMemoryArena::with_megabytes((1 << 28) + 1).is_err());
+    }
 
-        let b0 = arena.alloc_block(1, 0, 256).unwrap();
-        let b1 = arena.alloc_block(2, 0, 256).unwrap();
-        assert_eq!(arena.used_blocks_count(), 2);
-
-        let (s0, s1) = arena.block_bytes_pair_mut(b0, b1);
-        s0[64..68].copy_from_slice(&42u32.to_le_bytes());
-        s1[64..68].copy_from_slice(&s0[64..68]);
-        assert_eq!(
-            u32::from_le_bytes(arena.block_bytes(b1)[64..68].try_into().unwrap()),
-            42
-        );
-
-        arena.free_blocks(&[b0, b1]);
-        assert_eq!(arena.free_blocks_count(), 8);
-        assert!(!arena.is_allocated(b0));
-        assert!(!arena.is_allocated(b1));
+    #[test]
+    fn arena_exhaust_and_recycle_across_bitmap_words() {
+        let mut arena = WorldMemoryArena::new(65).unwrap();
+        let ids: Vec<_> = (0..65)
+            .map(|_| arena.alloc_block(1, 0, 256).unwrap())
+            .collect();
+        assert!(arena.alloc_block(1, 0, 256).is_none());
+        arena.free_blocks(&ids[63..]);
+        assert!(arena.is_allocated(ids[0]));
+        assert!(!arena.is_allocated(ids[63]));
+        assert!(!arena.is_allocated(ids[64]));
+        assert_eq!(arena.alloc_block(2, 0, 256), Some(ids[64]));
+        assert_eq!(arena.used_blocks_count(), 64);
     }
 
     #[test]

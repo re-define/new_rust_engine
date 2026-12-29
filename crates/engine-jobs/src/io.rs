@@ -203,10 +203,11 @@ impl IoReceipt {
 }
 pub struct IoTicket<T> {
     shared: Weak<Dispatcher>,
-    permit: Arc<Permit>,
+    // Polling releases the consumer's share. The worker keeps its own share
+    // through completion, including cancellation while the read is in progress.
+    permit: Option<Arc<Permit>>,
     receipt: IoReceipt,
     result: Receiver<Result<T>>,
-    consumed: bool,
 }
 impl<T> IoTicket<T> {
     pub fn receipt(&self) -> &IoReceipt {
@@ -215,17 +216,25 @@ impl<T> IoTicket<T> {
     /// A result can be consumed once. Worker or pool shutdown is an error,
     /// never an eternally pending request.
     pub fn poll(&mut self) -> Option<Result<T>> {
-        if self.consumed {
-            return None;
-        }
+        self.permit.as_ref()?;
         let result = match self.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err(anyhow!("IO executor stopped")),
         };
-        self.consumed = true;
+        self.permit = None;
         Some(result)
     }
+    /// Consume an outstanding request from a synchronous barrier (never an I/O worker).
+    /// Demand-driven frames should keep using poll so that they can defer instead.
+    pub fn wait(mut self) -> Result<T> {
+        ensure!(!worker::IS_IO_WORKER.get(), "blocking wait on IO worker");
+        ensure!(self.permit.take().is_some(), "IO ticket already consumed");
+        self.result
+            .recv()
+            .map_err(|_| anyhow!("IO executor stopped"))?
+    }
+
     pub fn promote(&self, priority: u16) {
         if let Some(shared) = self.shared.upgrade()
             && let Some(job) = shared
@@ -241,14 +250,14 @@ impl<T> IoTicket<T> {
 }
 impl<T> Drop for IoTicket<T> {
     fn drop(&mut self) {
-        if self.consumed {
+        let Some(permit) = &self.permit else {
             return;
-        }
-        if !self.permit.settle() {
+        };
+        if !permit.settle() {
             self.receipt.trace().mark("IO", "Discard", &[]);
             return;
         }
-        self.permit.quota.stats.lock().cancelled += 1;
+        permit.quota.stats.lock().cancelled += 1;
         self.receipt.trace().mark("IO", "Cancel", &[]);
         if let Some(shared) = self.shared.upgrade() {
             let mut q = shared.queue.lock();
@@ -339,10 +348,9 @@ impl IoLane {
         shared.wake.notify_one();
         Ok(Some(IoTicket {
             shared: Arc::downgrade(shared),
-            permit,
+            permit: Some(permit),
             receipt,
             result,
-            consumed: false,
         }))
     }
 }

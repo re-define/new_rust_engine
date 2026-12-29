@@ -98,6 +98,25 @@ fn generation_bump_cancels_in_flight_and_drops_stale_ready() -> Result<()> {
 }
 
 #[test]
+fn synchronous_install_supersedes_unpublished_payload_for_same_key() -> Result<()> {
+    let lane = IoPool::new(1, Trace::default())?.lane("override", 2, 64);
+    let mut streamer = PageStreamer::new(lane, PageStreamerConfig::default());
+    assert!(streamer.request(1, 1, 1, 4, |_| Ok(10))?);
+    wait_ready(&mut streamer, 1);
+    assert!(streamer.request(2, 1, 1, 4, |_| Ok(20))?);
+    streamer.insert_resident(1, 11, 4, 2);
+    streamer.insert_resident(2, 21, 4, 2);
+    assert_eq!(streamer.in_flight_count(), 0);
+    assert!(streamer.install_budgeted(3, |_| 4).is_empty());
+    assert_eq!(
+        (streamer.peek(&1), streamer.peek(&2)),
+        (Some(&11), Some(&21))
+    );
+    assert_eq!(streamer.stats().resident_bytes, 8);
+    Ok(())
+}
+
+#[test]
 fn backpressure_and_worker_failure_are_counted_cleanly() -> Result<()> {
     let pool = IoPool::new(1, Trace::default())?;
     let lane = pool.lane("bp_test", 4, 64 * 1024);

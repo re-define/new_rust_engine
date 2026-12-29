@@ -78,22 +78,18 @@ impl ActivationBand {
         extra: &[glam::DVec3],
         was_active: bool,
     ) -> bool {
-        let dist_sq = |o: glam::DVec3| {
-            let d = pos - o;
-            d.x * d.x + d.z * d.z
-        };
-        let nearest = extra
-            .iter()
-            .copied()
-            .map(dist_sq)
-            .fold(dist_sq(primary), f64::min);
         let base = if was_active {
             self.exit_m
         } else {
             self.enter_m
         };
         let limit = f64::from(base + extent_radius_m.max(0.0));
-        nearest <= limit * limit
+        let limit_sq = limit * limit;
+        let inside = |origin: glam::DVec3| {
+            let d = pos - origin;
+            d.x * d.x + d.z * d.z <= limit_sq
+        };
+        inside(primary) || extra.iter().copied().any(inside)
     }
 
     pub fn validate(self) -> anyhow::Result<()> {
