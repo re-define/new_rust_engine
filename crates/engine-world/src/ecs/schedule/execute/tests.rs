@@ -114,7 +114,10 @@ fn over_64_systems_do_not_alias_contention_bits_and_added_changed_filter_exact_r
             assert!(page.active_system_count() >= 1);
             if i >= 64 {
                 let words = page.contention_words();
-                assert_ne!(words[1], 0, "system {i} must occupy word 1 without aliasing word 0");
+                assert_ne!(
+                    words[1], 0,
+                    "system {i} must occupy word 1 without aliasing word 0"
+                );
                 flag.store(true, Ordering::Relaxed);
             }
         });
@@ -131,12 +134,10 @@ fn over_64_systems_do_not_alias_contention_bits_and_added_changed_filter_exact_r
     let ch = Arc::clone(&changed_hits);
 
     let mut filter_sched = Schedule::default();
-    let s_add = filter_sched.add_page_query(
-        QueryBuilder::new().added::<TagVal>(),
-        move |page, _, _| {
+    let s_add =
+        filter_sched.add_page_query(QueryBuilder::new().added::<TagVal>(), move |page, _, _| {
             ah.fetch_add(page.matching_indices().count(), Ordering::Relaxed);
-        },
-    );
+        });
     filter_sched.set_active_only(s_add, false);
     let s_chg = filter_sched.add_page_query(
         QueryBuilder::new().changed::<TagVal>(),

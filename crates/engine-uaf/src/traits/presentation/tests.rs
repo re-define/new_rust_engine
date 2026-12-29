@@ -65,11 +65,21 @@ fn five_mode_translation_retargeting_is_applied_in_fk_local_matrix() {
     let mut pose = CompactPose::identity(bank.bone_names.len());
     pose.hip = Vec3::new(0.2, 0.3, 0.0);
 
-    let t0 = local_matrix(&skeleton, &binding, &pose, 0).w_axis.truncate();
-    let t1 = local_matrix(&skeleton, &binding, &pose, 1).w_axis.truncate();
-    let t2 = local_matrix(&skeleton, &binding, &pose, 2).w_axis.truncate();
-    let t3 = local_matrix(&skeleton, &binding, &pose, 3).w_axis.truncate();
-    let t4 = local_matrix(&skeleton, &binding, &pose, 4).w_axis.truncate();
+    let t0 = local_matrix(&skeleton, &binding, &pose, 0)
+        .w_axis
+        .truncate();
+    let t1 = local_matrix(&skeleton, &binding, &pose, 1)
+        .w_axis
+        .truncate();
+    let t2 = local_matrix(&skeleton, &binding, &pose, 2)
+        .w_axis
+        .truncate();
+    let t3 = local_matrix(&skeleton, &binding, &pose, 3)
+        .w_axis
+        .truncate();
+    let t4 = local_matrix(&skeleton, &binding, &pose, 4)
+        .w_axis
+        .truncate();
 
     assert!(t0.abs_diff_eq(Vec3::new(0.0, 1.5, 0.0), 1e-5));
     assert!(t1.abs_diff_eq(Vec3::new(0.4, 2.6, 0.0), 1e-5));

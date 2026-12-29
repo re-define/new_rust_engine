@@ -44,8 +44,13 @@ pub fn pack_dag_into_pages(mesh: &MeshAsset, dag: &BakedClusterDag) -> PagedClus
     let mut page_dependencies: Vec<u32> = Vec::new();
 
     for (p_idx, (is_root, glist)) in plan.page_group_lists.iter().enumerate() {
-        let (fixup, payload, state) =
-            emit::emit_page(&inputs, p_idx as u32, *is_root, glist, &mut page_dependencies);
+        let (fixup, payload, state) = emit::emit_page(
+            &inputs,
+            p_idx as u32,
+            *is_root,
+            glist,
+            &mut page_dependencies,
+        );
         page_states.push(state);
         pages_out.push((fixup, payload));
     }

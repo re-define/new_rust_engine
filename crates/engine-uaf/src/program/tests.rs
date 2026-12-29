@@ -598,9 +598,7 @@ fn stack_prunes_covered_layers_and_resolves_named_masks_before_playback() {
     let pose = &bank.poses[range.start];
     let pose_rots = bank.pose_rotations(range.start);
     assert_eq!(a.current_pose.rotations[0], Quat::IDENTITY);
-    assert!(
-        a.current_pose.rotations[3].abs_diff_eq(Quat::IDENTITY.slerp(pose_rots[3], 0.3), 1e-6)
-    );
+    assert!(a.current_pose.rotations[3].abs_diff_eq(Quat::IDENTITY.slerp(pose_rots[3], 0.3), 1e-6));
     assert!(a.current_pose.hip.abs_diff_eq(pose.hip * 0.2, 1e-6));
     json["masks"]["neck"]["bones"]["bad"] = 1.into();
     assert!(

@@ -16,7 +16,7 @@ pub use abi::{
 pub use build::{AccelerationBuild, BuildResources, NvIndirectBuild};
 pub(crate) use ptlas::PtlasFeatures;
 pub use ptlas::{
-    PTLAS_PARTITION_GLOBAL, PtlasConfig, PtlasDevice, PtlasIndirectCommand, PtlasOp,
-    PtlasTopLevel, PtlasWriteInstance,
+    PTLAS_PARTITION_GLOBAL, PtlasConfig, PtlasDevice, PtlasIndirectCommand, PtlasOp, PtlasTopLevel,
+    PtlasWriteInstance,
 };
 pub use tlas::{RayInstance, RayTopLevel};

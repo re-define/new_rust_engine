@@ -1,10 +1,10 @@
 //! Capsule sweep-and-slide, step-up climbing, depenetration, and walkable floor support resolution.
 
-use crate::modes::ModeId;
 use super::{
     CAPSULE_SWEEP_HOVER_M, FLOOR_EDGE_REJECT_M, MoverComponent, SHAPE_CAST_TARGET_DIST_M,
     WALKABLE_FLOOR_NORMAL_Y,
 };
+use crate::modes::ModeId;
 use engine_core::EntityId;
 use engine_physics::{BodyKind, PhysicsSceneQuery};
 use glam::{DVec3, Vec3};
@@ -42,7 +42,8 @@ fn probe_walkable_tread(
     let dir = to_edge
         .try_normalize()
         .or_else(|| fallback_horiz_dir.with_y(0.0).try_normalize())?;
-    let probe_origin = hit.point + DVec3::new(f64::from(dir.x) * 0.015, 0.025, f64::from(dir.z) * 0.015);
+    let probe_origin =
+        hit.point + DVec3::new(f64::from(dir.x) * 0.015, 0.025, f64::from(dir.z) * 0.015);
     let tread = q.raycast_down(probe_origin, 0.06, Some(ignore))?;
     (tread.normal.y >= WALKABLE_FLOOR_NORMAL_Y && (tread.point.y - hit.point.y).abs() <= 0.03)
         .then_some(tread)
@@ -169,55 +170,51 @@ impl MoverComponent {
                         .map_or(max_step, |up| (max_step * up.toi - 0.002).max(0.0));
                     if lift > 0.015 {
                         let lifted_origin = step_origin + DVec3::Y * f64::from(lift);
-                        let mut step_fwd = match q.sweep_capsule(
-                            lifted_origin,
-                            hh,
-                            rad,
-                            horiz,
-                            Some(self.entity),
-                        ) {
-                            None => horiz,
-                            Some(fwd_hit) => {
-                                let first = if fwd_hit.toi > 0.0 {
-                                    horiz * (fwd_hit.toi - 0.001 / horiz.length()).clamp(0.0, 1.0)
-                                } else {
-                                    Vec3::ZERO
-                                };
-                                // Lifted lateral wall-slide (`GroundMovementUtils.cpp:200`) so diagonal
-                                // stair climbing along a handrail or side wall still advances up the stairs.
-                                let rem_fwd = horiz - first;
-                                let wall_n = fwd_hit.normal.with_y(0.0).normalize_or_zero();
-                                let slide_h = if wall_n.length_squared() > 0.25 {
-                                    let inward = rem_fwd.dot(wall_n);
-                                    if inward < 0.0 {
-                                        rem_fwd - wall_n * inward
+                        let mut step_fwd =
+                            match q.sweep_capsule(lifted_origin, hh, rad, horiz, Some(self.entity))
+                            {
+                                None => horiz,
+                                Some(fwd_hit) => {
+                                    let first = if fwd_hit.toi > 0.0 {
+                                        horiz
+                                            * (fwd_hit.toi - 0.001 / horiz.length()).clamp(0.0, 1.0)
                                     } else {
                                         Vec3::ZERO
+                                    };
+                                    // Lifted lateral wall-slide (`GroundMovementUtils.cpp:200`) so diagonal
+                                    // stair climbing along a handrail or side wall still advances up the stairs.
+                                    let rem_fwd = horiz - first;
+                                    let wall_n = fwd_hit.normal.with_y(0.0).normalize_or_zero();
+                                    let slide_h = if wall_n.length_squared() > 0.25 {
+                                        let inward = rem_fwd.dot(wall_n);
+                                        if inward < 0.0 {
+                                            rem_fwd - wall_n * inward
+                                        } else {
+                                            Vec3::ZERO
+                                        }
+                                    } else {
+                                        Vec3::ZERO
+                                    };
+                                    if slide_h.length_squared() > 1e-10 && slide_h.dot(horiz) > 0.0
+                                    {
+                                        let mid = lifted_origin + first.as_dvec3();
+                                        let second = q
+                                            .sweep_capsule(mid, hh, rad, slide_h, Some(self.entity))
+                                            .map_or(slide_h, |h2| {
+                                                if h2.toi > 0.0 {
+                                                    slide_h
+                                                        * (h2.toi - 0.001 / slide_h.length())
+                                                            .clamp(0.0, 1.0)
+                                                } else {
+                                                    Vec3::ZERO
+                                                }
+                                            });
+                                        first + second
+                                    } else {
+                                        first
                                     }
-                                } else {
-                                    Vec3::ZERO
-                                };
-                                if slide_h.length_squared() > 1e-10
-                                    && slide_h.dot(horiz) > 0.0
-                                {
-                                    let mid = lifted_origin + first.as_dvec3();
-                                    let second = q
-                                        .sweep_capsule(mid, hh, rad, slide_h, Some(self.entity))
-                                        .map_or(slide_h, |h2| {
-                                            if h2.toi > 0.0 {
-                                                slide_h
-                                                    * (h2.toi - 0.001 / slide_h.length())
-                                                        .clamp(0.0, 1.0)
-                                            } else {
-                                                Vec3::ZERO
-                                            }
-                                        });
-                                    first + second
-                                } else {
-                                    first
                                 }
-                            }
-                        };
+                            };
                         if step_fwd.length_squared() > 1e-8 {
                             let settled_top = lifted_origin + step_fwd.as_dvec3();
                             let drop_dist = lift + CAPSULE_SWEEP_HOVER_M + 0.02;
@@ -272,10 +269,7 @@ impl MoverComponent {
                 && hit.normal.y > 0.0
                 && hit.normal.y < WALKABLE_FLOOR_NORMAL_Y
             {
-                hit.normal
-                    .with_y(0.0)
-                    .try_normalize()
-                    .unwrap_or(hit.normal)
+                hit.normal.with_y(0.0).try_normalize().unwrap_or(hit.normal)
             } else {
                 hit.normal
             };
@@ -350,10 +344,9 @@ impl MoverComponent {
                     } else if let Some(tread) =
                         probe_walkable_tread(q, origin, &full_hit, Vec3::ZERO, self.entity)
                     {
-                        let center_bot_y = (origin.y - f64::from(hh))
-                            - f64::from(sweep_dist * full_hit.toi);
-                        let floor_y =
-                            center_bot_y - f64::from(rad + SHAPE_CAST_TARGET_DIST_M);
+                        let center_bot_y =
+                            (origin.y - f64::from(hh)) - f64::from(sweep_dist * full_hit.toi);
+                        let floor_y = center_bot_y - f64::from(rad + SHAPE_CAST_TARGET_DIST_M);
                         let horiz_dist_sq = ((full_hit.point.x - origin.x).powi(2)
                             + (full_hit.point.z - origin.z).powi(2))
                             as f32;
@@ -399,8 +392,8 @@ impl MoverComponent {
                             && let Some(tread) =
                                 probe_walkable_tread(q, origin, &inner_hit, Vec3::ZERO, self.entity)
                         {
-                            let inner_bot_y = (origin.y - f64::from(hh))
-                                - f64::from(sweep_dist * inner_hit.toi);
+                            let inner_bot_y =
+                                (origin.y - f64::from(hh)) - f64::from(sweep_dist * inner_hit.toi);
                             let floor_y =
                                 inner_bot_y - f64::from(inner_rad + SHAPE_CAST_TARGET_DIST_M);
                             resolved_floor = Some((
@@ -424,7 +417,10 @@ impl MoverComponent {
                     {
                         let weight = self.ground_reaction.character_mass_kg
                             * self.falling.gravity.abs()
-                            * self.ground_reaction.fractional_ground_reaction.clamp(0.0, 1.0);
+                            * self
+                                .ground_reaction
+                                .fractional_ground_reaction
+                                .clamp(0.0, 1.0);
                         let impulse = (-normal * (weight * dt))
                             .clamp_length_max(self.ground_reaction.radial_force_limit * dt);
                         self.push_reaction(sup, impulse);

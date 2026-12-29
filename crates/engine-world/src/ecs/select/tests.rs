@@ -177,7 +177,11 @@ fn storage_policy_sparse_is_symmetric_across_column_reader_and_select_mut() -> a
     assert_eq!(w.query_changed::<SparseTag>(before).count(), 2);
 
     let before = w.change_tick();
-    for pair in w.select_pair_mut::<i32, SparseTag>(&[e2, e0])?.into_iter().flatten() {
+    for pair in w
+        .select_pair_mut::<i32, SparseTag>(&[e2, e0])?
+        .into_iter()
+        .flatten()
+    {
         *pair.0 += 5;
         pair.1.0 += 5;
     }

@@ -243,7 +243,9 @@ impl<'a> TransientBuffer<'a> {
 
     #[inline]
     pub fn range(&self) -> std::ops::Range<u64> {
-        let start = self.offset.next_multiple_of(self.requirements.alignment.max(1));
+        let start = self
+            .offset
+            .next_multiple_of(self.requirements.alignment.max(1));
         start..start + self.requirements.size
     }
 

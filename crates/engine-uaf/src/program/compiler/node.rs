@@ -552,14 +552,9 @@ impl<'a> GraphBuilder<'a> {
                 layers: items,
                 actions,
                 max_active_layers,
-            } => self.compile_blend_stack(
-                index,
-                &node_id,
-                base,
-                items,
-                actions,
-                max_active_layers,
-            )?,
+            } => {
+                self.compile_blend_stack(index, &node_id, base, items, actions, max_active_layers)?
+            }
         };
         self.nodes.push(Node {
             name: Arc::from(node_id),

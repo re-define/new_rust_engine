@@ -456,28 +456,51 @@ impl World {
                 (
                     gather_sparse_column(sa, ids, Some(&both), tick),
                     gather_sparse_column(sb, ids, Some(&both), tick),
-                    gather_table_column::<C>(&mut self.components, &self.registry, ids, &opt_c, tick),
+                    gather_table_column::<C>(
+                        &mut self.components,
+                        &self.registry,
+                        ids,
+                        &opt_c,
+                        tick,
+                    ),
                 )
             }
             (true, false, true) => {
                 let (sa, sc) = self.sparse.sets_pair_mut::<A, C>();
                 (
                     gather_sparse_column(sa, ids, Some(&both), tick),
-                    gather_table_column::<B>(&mut self.components, &self.registry, ids, &both, tick),
+                    gather_table_column::<B>(
+                        &mut self.components,
+                        &self.registry,
+                        ids,
+                        &both,
+                        tick,
+                    ),
                     gather_sparse_column(sc, ids, Some(&opt_c), tick),
                 )
             }
             (false, true, true) => {
                 let (sb, sc) = self.sparse.sets_pair_mut::<B, C>();
                 (
-                    gather_table_column::<A>(&mut self.components, &self.registry, ids, &both, tick),
+                    gather_table_column::<A>(
+                        &mut self.components,
+                        &self.registry,
+                        ids,
+                        &both,
+                        tick,
+                    ),
                     gather_sparse_column(sb, ids, Some(&both), tick),
                     gather_sparse_column(sc, ids, Some(&opt_c), tick),
                 )
             }
             (false, false, true) => {
-                let (va, vb) =
-                    gather_table_pair::<A, B>(&mut self.components, &self.registry, ids, &both, tick);
+                let (va, vb) = gather_table_pair::<A, B>(
+                    &mut self.components,
+                    &self.registry,
+                    ids,
+                    &both,
+                    tick,
+                );
                 let vc = gather_sparse_column(self.sparse.set_mut::<C>(), ids, Some(&opt_c), tick);
                 (va, vb, vc)
             }

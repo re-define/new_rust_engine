@@ -228,13 +228,9 @@ impl EvaluationGraph {
             || !self.offset_root_nodes.is_empty()
             || !self.steering_nodes.is_empty()
             || !self.strafe_nodes.is_empty()
-            || inst
-                .program
-                .layers
-                .as_ref()
-                .is_some_and(|l| {
-                    !l.entries.is_empty() || l.overflow_blends.iter().any(Option::is_some)
-                })
+            || inst.program.layers.as_ref().is_some_and(|l| {
+                !l.entries.is_empty() || l.overflow_blends.iter().any(Option::is_some)
+            })
             || inst
                 .program
                 .injections

@@ -165,9 +165,10 @@ pub(super) fn shade_pbr(
     let env_diff = rig.sky_bot.lerp(rig.sky_top, hemi);
     let r_dir = (-v).reflect(n);
     let r_hemi = (r_dir.y * 0.5 + 0.5).clamp(0.0, 1.0);
-    let env_spec = rig
-        .sky_bot
-        .lerp(rig.sky_top * 1.45, r_hemi.powf(1.0 + (1.0 - roughness) * 2.5));
+    let env_spec = rig.sky_bot.lerp(
+        rig.sky_top * 1.45,
+        r_hemi.powf(1.0 + (1.0 - roughness) * 2.5),
+    );
     let fresnel_ibl = f0 + (Vec3::splat(1.0 - roughness).max(f0) - f0) * (1.0 - ndotv).powi(5);
     let ibl = ((1.0 - metallic) * albedo * env_diff
         + fresnel_ibl * env_spec * (1.0 - roughness * 0.55))

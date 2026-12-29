@@ -117,7 +117,11 @@ pub(super) fn create_instance<'a>(
     let extra_instance;
     if let Some(req) = request {
         extra_instance = req.instance_extensions()?;
-        append_extensions(&mut instance_exts, &extra_instance, &available_instance_exts)?;
+        append_extensions(
+            &mut instance_exts,
+            &extra_instance,
+            &available_instance_exts,
+        )?;
     }
     let create_info = vk::InstanceCreateInfo::default()
         .flags(instance_flags)
@@ -132,8 +136,8 @@ pub(super) fn create_instance<'a>(
 pub(super) fn select_physical_device(
     instance: &ash::Instance,
 ) -> Result<(vk::PhysicalDevice, String)> {
-    let physical_devices = unsafe { instance.enumerate_physical_devices() }
-        .context("enumerate physical devices")?;
+    let physical_devices =
+        unsafe { instance.enumerate_physical_devices() }.context("enumerate physical devices")?;
     ensure!(
         !physical_devices.is_empty(),
         "No Vulkan physical devices found"
@@ -165,8 +169,7 @@ pub(super) fn probe_queue_families(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
 ) -> Result<(QueueFamilyIndices, Vec<u32>)> {
-    let qf_props =
-        unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
+    let qf_props = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
     let graphics = qf_props
         .iter()
         .position(|p| {

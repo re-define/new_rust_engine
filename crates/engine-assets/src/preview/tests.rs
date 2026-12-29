@@ -13,7 +13,11 @@ fn renders_mesh_material_texture_and_skeleton_previews_with_non_uniform_pixels()
             true,
             (0..16)
                 .flat_map(|i| {
-                    let v = if ((i % 4) + (i / 4)) % 2 == 0 { 240 } else { 40 };
+                    let v = if ((i % 4) + (i / 4)) % 2 == 0 {
+                        240
+                    } else {
+                        40
+                    };
                     [v, 180, 60, 255]
                 })
                 .collect(),

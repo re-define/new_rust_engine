@@ -397,7 +397,8 @@ impl State {
         self.transitions
             .resize(graph.stacks.len(), Transition::Open);
         if self.overflow_blends.len() < graph.stacks.len() {
-            self.overflow_blends.resize_with(graph.stacks.len(), || None);
+            self.overflow_blends
+                .resize_with(graph.stacks.len(), || None);
         }
         let dt = ctx.dt.max(0.0);
         for (slot, ob) in self.overflow_blends.iter_mut().enumerate() {

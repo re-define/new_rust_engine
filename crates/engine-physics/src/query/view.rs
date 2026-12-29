@@ -55,7 +55,8 @@ impl<'a> QueryView<'a> {
         toi: impl Fn(&H) -> f32,
     ) -> Option<(EntityId, ProxySlot, H, DVec3)> {
         let mut best: Option<(EntityId, ProxySlot, H, DVec3)> = None;
-        for (part_idx, (partition, samples, part_origin)) in self.partitions().into_iter().enumerate()
+        for (part_idx, (partition, samples, part_origin)) in
+            self.partitions().into_iter().enumerate()
         {
             if partition.proxies.is_empty() {
                 continue;

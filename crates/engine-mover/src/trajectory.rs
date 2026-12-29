@@ -117,10 +117,7 @@ impl TrajectoryHistory {
             let (local_offset, facing_dir) = if let Some(s) = self.sample_ago(-t_neg) {
                 let off = (s.position - cur_pos).as_vec3();
                 let facing_w = s.orientation * Vec3::Z;
-                (
-                    inv_rot * off,
-                    (inv_rot * facing_w).normalize_or_zero(),
-                )
+                (inv_rot * off, (inv_rot * facing_w).normalize_or_zero())
             } else {
                 (Vec3::ZERO, Vec3::Z)
             };

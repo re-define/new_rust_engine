@@ -86,12 +86,6 @@ mod tests {
         assert!(cfg.query_active(DVec3::X * 180.0, DVec3::ZERO, &[], false));
         assert!(!cfg.query_active(DVec3::X * 230.0, DVec3::ZERO, &[], true));
         // Large static ground slab (640 m half-extent -> ~905 m XZ radius) stays active across city blocks.
-        assert!(cfg.query_active_with_radius(
-            DVec3::ZERO,
-            905.0,
-            DVec3::X * 360.0,
-            &[],
-            false,
-        ));
+        assert!(cfg.query_active_with_radius(DVec3::ZERO, 905.0, DVec3::X * 360.0, &[], false,));
     }
 }

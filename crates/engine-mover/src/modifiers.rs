@@ -193,7 +193,11 @@ impl StanceModifier {
             capsule_half_height,
             speed_scale: speed_scale.clamp(0.05, 2.0),
             remaining_s: None,
-            tags: if tag.is_valid() { vec![tag] } else { Vec::new() },
+            tags: if tag.is_valid() {
+                vec![tag]
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -207,7 +211,11 @@ impl StanceModifier {
             capsule_half_height,
             speed_scale: speed_scale.clamp(0.05, 2.0),
             remaining_s: Some(duration_s.max(0.0)),
-            tags: if tag.is_valid() { vec![tag] } else { Vec::new() },
+            tags: if tag.is_valid() {
+                vec![tag]
+            } else {
+                Vec::new()
+            },
         }
     }
 }

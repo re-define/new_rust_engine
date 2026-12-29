@@ -164,7 +164,9 @@ impl EvaluationVm {
                     crate::StrafeWarpingTrait::apply(&graph.strafe_nodes[idx], ctx, inst);
                 }
                 Task::InjectionSite(site_idx) => {
-                    self.eval_injection_site(graph, stack, ctx, inst, site_idx, depth, bones, &mut stats);
+                    self.eval_injection_site(
+                        graph, stack, ctx, inst, site_idx, depth, bones, &mut stats,
+                    );
                 }
                 Task::Layers(slot) => {
                     self.eval_layers(graph, stack, ctx, inst, slot, depth, bones, &mut stats);

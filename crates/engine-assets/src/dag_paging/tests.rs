@@ -56,8 +56,8 @@ fn generated_vertices_keep_their_skin_and_attributes_in_every_page() {
                     for shift in [0u32, 8, 16] {
                         let s_local = ((src_tri >> shift) & 0xFF) as u32;
                         let d_local = ((dst_tri >> shift) & 0xFF) as u32;
-                        let gi =
-                            dag.meshlet_vertices[(source.vertex_offset + s_local) as usize] as usize;
+                        let gi = dag.meshlet_vertices[(source.vertex_offset + s_local) as usize]
+                            as usize;
                         let dst = (local.vertex_offset() + d_local) as usize;
                         let vertex = item::<GpuVertex>(bytes, h.vertices_off, dst);
                         let skin = item::<GpuSkinVertex>(bytes, h.skin_verts_off, dst);

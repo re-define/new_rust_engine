@@ -440,7 +440,8 @@ pub fn append_page_triangles(payload: &[u8], out: &mut UnpackedPageTriangles) ->
             let i1 = (packed >> 8) & 0xFF;
             let i2 = (packed >> 16) & 0xFF;
             if (i0 as usize) < vc && (i1 as usize) < vc && (i2 as usize) < vc {
-                out.indices.extend_from_slice(&[base_v + i0, base_v + i1, base_v + i2]);
+                out.indices
+                    .extend_from_slice(&[base_v + i0, base_v + i1, base_v + i2]);
             }
         }
         added = true;

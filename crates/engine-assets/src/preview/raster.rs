@@ -42,9 +42,15 @@ impl Framebuffer {
         let count = (w as usize) * (h as usize);
         let mut bgra = vec![0u8; count * 4];
         let (top, bot) = match light {
-            PreviewLightPreset::Studio => (Vec3::new(0.11, 0.14, 0.19), Vec3::new(0.05, 0.06, 0.09)),
-            PreviewLightPreset::Outdoor => (Vec3::new(0.24, 0.36, 0.54), Vec3::new(0.12, 0.14, 0.17)),
-            PreviewLightPreset::WarmKey => (Vec3::new(0.16, 0.13, 0.12), Vec3::new(0.06, 0.05, 0.06)),
+            PreviewLightPreset::Studio => {
+                (Vec3::new(0.11, 0.14, 0.19), Vec3::new(0.05, 0.06, 0.09))
+            }
+            PreviewLightPreset::Outdoor => {
+                (Vec3::new(0.24, 0.36, 0.54), Vec3::new(0.12, 0.14, 0.17))
+            }
+            PreviewLightPreset::WarmKey => {
+                (Vec3::new(0.16, 0.13, 0.12), Vec3::new(0.06, 0.05, 0.06))
+            }
             PreviewLightPreset::Rim => (Vec3::new(0.05, 0.07, 0.11), Vec3::new(0.02, 0.03, 0.05)),
         };
         for y in 0..h {
@@ -204,9 +210,30 @@ pub(super) fn draw_studio_grid(
     }
     let axis_len = half * 0.35;
     let origin = Vec3::new(center.x, y + 1e-4, center.z);
-    draw_line_3d(fb, view_proj, origin, origin + Vec3::X * axis_len, Vec3::new(0.85, 0.22, 0.22), 0.85);
-    draw_line_3d(fb, view_proj, origin, origin + Vec3::Y * axis_len, Vec3::new(0.22, 0.82, 0.30), 0.85);
-    draw_line_3d(fb, view_proj, origin, origin + Vec3::Z * axis_len, Vec3::new(0.25, 0.50, 0.92), 0.85);
+    draw_line_3d(
+        fb,
+        view_proj,
+        origin,
+        origin + Vec3::X * axis_len,
+        Vec3::new(0.85, 0.22, 0.22),
+        0.85,
+    );
+    draw_line_3d(
+        fb,
+        view_proj,
+        origin,
+        origin + Vec3::Y * axis_len,
+        Vec3::new(0.22, 0.82, 0.30),
+        0.85,
+    );
+    draw_line_3d(
+        fb,
+        view_proj,
+        origin,
+        origin + Vec3::Z * axis_len,
+        Vec3::new(0.25, 0.50, 0.92),
+        0.85,
+    );
 }
 
 #[derive(Clone, Copy)]

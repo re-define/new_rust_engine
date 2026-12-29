@@ -27,9 +27,7 @@ pub(crate) use archetype::Components;
 pub use bundle::Bundle;
 pub use changes::ComponentTicks;
 pub(crate) use events::StructuralEventBus;
-pub use events::{
-    KinematicPoseEvent, PhysicsActivityEvent, ResidencyEvent, StructuralEvent,
-};
+pub use events::{KinematicPoseEvent, PhysicsActivityEvent, ResidencyEvent, StructuralEvent};
 pub(crate) use messages::{MessageBus, ObserverRegistry};
 pub use messages::{
     MessageChannel, MessageCursor, ObserverId, OnAdd, OnInsert, OnRemove, OnReplace,
@@ -164,7 +162,10 @@ impl Commands {
             ptr: *mut u8,
             world: &mut World,
         ) -> anyhow::Result<()> {
-            let (boxed, f) = unsafe { ptr.cast::<(Box<P>, fn(P, &mut World) -> anyhow::Result<()>)>().read() };
+            let (boxed, f) = unsafe {
+                ptr.cast::<(Box<P>, fn(P, &mut World) -> anyhow::Result<()>)>()
+                    .read()
+            };
             f(*boxed, world)
         }
         unsafe fn drop_boxed<P: Send + Sync + 'static>(ptr: *mut u8) {
@@ -185,8 +186,10 @@ impl Commands {
             ptr: *mut u8,
             world: &mut World,
         ) -> anyhow::Result<()> {
-            let (value, f) =
-                unsafe { ptr.cast::<(P, fn(P, &mut World) -> anyhow::Result<()>)>().read() };
+            let (value, f) = unsafe {
+                ptr.cast::<(P, fn(P, &mut World) -> anyhow::Result<()>)>()
+                    .read()
+            };
             f(value, world)
         }
         unsafe fn drop_inline<P: Send + Sync + 'static>(ptr: *mut u8) {

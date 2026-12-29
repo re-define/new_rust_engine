@@ -6,7 +6,9 @@
 
 use crate::encoder::{DeviceCapabilities, ImmediateEncoder};
 use crate::handles::{BufferHandle, ImageHandle, ImageViewHandle};
-use crate::types::{BufferUsage, Extent3D, Format, ImageAspect, ImageLayout, ImageUsage, MemoryLocation};
+use crate::types::{
+    BufferUsage, Extent3D, Format, ImageAspect, ImageLayout, ImageUsage, MemoryLocation,
+};
 use anyhow::Result;
 
 /// Backend-agnostic GPU buffer creation descriptor.

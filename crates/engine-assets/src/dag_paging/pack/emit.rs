@@ -328,8 +328,7 @@ pub(super) fn emit_page(
                 let next_gvis: &[u32] = page_tri_cids.get(tri_cursor + 1).map_or(&[], |&ncid| {
                     let nsrc = dag.meshlets[ncid];
                     let nvs = nsrc.vertex_offset as usize;
-                    let nve =
-                        (nvs + nsrc.vertex_count as usize).min(dag.meshlet_vertices.len());
+                    let nve = (nvs + nsrc.vertex_count as usize).min(dag.meshlet_vertices.len());
                     &dag.meshlet_vertices[nvs..nve]
                 });
                 tri_cursor += 1;

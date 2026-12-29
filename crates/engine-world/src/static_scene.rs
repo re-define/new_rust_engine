@@ -8,6 +8,11 @@ pub mod handoff;
 #[cfg(test)]
 mod tests;
 
+use crate::{
+    ChunkBlueprint, ClusterGeometryComponent, EntitySpawnDesc, FastGeoCellTransformer,
+    FastGeoTransformMode, GeometryMode, RepresentationConfig, RepresentationIndex,
+    RepresentationNode, World,
+};
 use anyhow::{Result, ensure};
 use engine_assets::{
     AssetCursor, AssetRegistry, FOLIAGE_BONE_COUNT, MaterialAsset, MeshAsset, MeshFlags,
@@ -18,11 +23,6 @@ pub use engine_assets::{
 };
 use engine_core::{AssetHandle, AssetId, EntityTags as T};
 use engine_gpu_abi::FAR_SHADOW_MIN_RADIUS_M;
-use crate::{
-    ChunkBlueprint, ClusterGeometryComponent, EntitySpawnDesc, FastGeoCellTransformer,
-    FastGeoTransformMode, GeometryMode, RepresentationConfig, RepresentationIndex,
-    RepresentationNode, World,
-};
 use glam::{DVec3, Mat4, Vec3};
 use std::{
     collections::{BTreeMap, HashSet},

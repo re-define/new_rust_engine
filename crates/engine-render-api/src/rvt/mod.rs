@@ -8,9 +8,9 @@
 //!   matching `shaders/core/common.slang` and `shaders/core/rvt.slang`.
 
 mod abi;
-mod world;
 #[cfg(test)]
 mod tests;
+mod world;
 
 pub use abi::*;
 pub use world::*;

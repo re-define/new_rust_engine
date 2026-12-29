@@ -27,7 +27,10 @@ pub enum RvtMaterialType {
 impl RvtMaterialType {
     #[inline]
     pub const fn has_surface(self) -> bool {
-        matches!(self, Self::BaseColorNormalRoughness | Self::SurfaceAndHeight)
+        matches!(
+            self,
+            Self::BaseColorNormalRoughness | Self::SurfaceAndHeight
+        )
     }
 
     #[inline]

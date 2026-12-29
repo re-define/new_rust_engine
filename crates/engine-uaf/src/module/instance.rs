@@ -350,16 +350,15 @@ impl UafModuleInstance {
 
         if compiled.is_first_user_event {
             if compiled.runs_initialize && self.init_state == ModuleInitState::FirstUpdate {
-                let name = INIT_TRACE_NAME
-                    .get_or_init(|| Arc::from(ModuleEventKind::INITIALIZE));
+                let name = INIT_TRACE_NAME.get_or_init(|| Arc::from(ModuleEventKind::INITIALIZE));
                 self.frame_trace.push(Arc::clone(name));
                 let mut ctx = self.make_context(ModuleEventKind::INITIALIZE, tick_group, dt);
                 handler(ModuleEventKind::INITIALIZE, &mut ctx);
             }
             if compiled.runs_wt_bindings {
                 self.variables.apply_staged_bindings();
-                let name = WT_TRACE_NAME
-                    .get_or_init(|| Arc::from(ModuleEventKind::EXECUTE_BINDINGS_WT));
+                let name =
+                    WT_TRACE_NAME.get_or_init(|| Arc::from(ModuleEventKind::EXECUTE_BINDINGS_WT));
                 self.frame_trace.push(Arc::clone(name));
                 let mut ctx =
                     self.make_context(ModuleEventKind::EXECUTE_BINDINGS_WT, tick_group, dt);

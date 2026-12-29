@@ -604,14 +604,11 @@ impl MotionBank {
 
     /// Resolve a bank bone channel index by exact name (case-insensitive fallback).
     pub fn bank_bone_index(&self, name: &str) -> Option<usize> {
-        self.bone_names
-            .iter()
-            .position(|b| b == name)
-            .or_else(|| {
-                self.bone_names
-                    .iter()
-                    .position(|b| b.eq_ignore_ascii_case(name))
-            })
+        self.bone_names.iter().position(|b| b == name).or_else(|| {
+            self.bone_names
+                .iter()
+                .position(|b| b.eq_ignore_ascii_case(name))
+        })
     }
 
     /// Flat slice of local bone rotations for `sample_idx` (`bone_names.len()` quaternions).

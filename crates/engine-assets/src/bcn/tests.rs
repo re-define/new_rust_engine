@@ -182,7 +182,11 @@ fn long_strip_has_a_single_svt_root_and_matching_pool_format() {
         assert_eq!((root.tiles_x, root.tiles_y), (1, 1));
         assert_eq!(root.first_tile_index + 1, pages.total_tiles);
         assert_eq!(pages.tile_byte_size as usize, 34 * 34 * 16);
-        assert!(pages.tile_bytes((pages.mips.len() - 1) as u32, 0, 0).is_some());
+        assert!(
+            pages
+                .tile_bytes((pages.mips.len() - 1) as u32, 0, 0)
+                .is_some()
+        );
         assert!(pages.tile_bytes(0, pages.mips[0].tiles_x, 0).is_none());
         assert_eq!(c.format, CompressedFormat::Bc7Srgb);
     }

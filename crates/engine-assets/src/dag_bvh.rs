@@ -15,15 +15,15 @@ mod surface;
 mod tests;
 mod voxelize;
 
+use crate::types::MeshAsset;
 pub use abi::{
     BakedClusterDag, BakedMeshlet, CutStats, GpuBvhNode, GpuClusterGroup, GpuMeshlet,
     GpuVoxelBrick, GpuVoxelCell, MAX_BRICKS_PER_VOXEL_CLUSTER, MAX_CLUSTER_BONE_INFLUENCES,
     MESHLET_FLAG_VOXEL_BRICKS,
 };
-use crate::types::MeshAsset;
+pub use engine_gpu_abi::dag_limits::{MAX_BVH_FANOUT, MAX_MESHLET_TRIS, MAX_MESHLET_VERTS};
 use glam::Vec3;
 use hierarchy::build_bvh8;
-pub use engine_gpu_abi::dag_limits::{MAX_BVH_FANOUT, MAX_MESHLET_TRIS, MAX_MESHLET_VERTS};
 use partition::{build_meshlets_from_tris, group_tri_clusters};
 use qem::simplification_vertices;
 pub use qem::{SIMPLIFICATION_REVISION, simplify_static_mesh};

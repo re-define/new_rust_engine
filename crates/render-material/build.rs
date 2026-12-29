@@ -10,7 +10,11 @@ fn main() {
         ),
         ShaderTarget::cs("material/material_bin_reserve"),
         ShaderTarget::cs("material/material_bin_scatter"),
-        ShaderTarget::cs_entry("material_resolve_pbr", "material/material_resolve", "cs_pbr"),
+        ShaderTarget::cs_entry(
+            "material_resolve_pbr",
+            "material/material_resolve",
+            "cs_pbr",
+        ),
         ShaderTarget::cs_entry(
             "material_resolve_pbr_extended",
             "material/material_resolve",

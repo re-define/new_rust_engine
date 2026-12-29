@@ -4,7 +4,11 @@ use super::{EvaluationVm, Task, Work};
 use crate::program::*;
 
 impl EvaluationVm {
-    pub(super) fn lower(&mut self, graph: &EvaluationGraph, inst: &mut UafInstance) -> EvaluationStats {
+    pub(super) fn lower(
+        &mut self,
+        graph: &EvaluationGraph,
+        inst: &mut UafInstance,
+    ) -> EvaluationStats {
         let mut stats = EvaluationStats {
             active: std::mem::take(&mut inst.last_evaluation.active),
             newly_relevant: std::mem::take(&mut inst.last_evaluation.newly_relevant),

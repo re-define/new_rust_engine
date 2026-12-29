@@ -259,7 +259,10 @@ impl EvaluationGraph {
         ));
         child.mirrored = actor.mirrored;
         child.playback_speed = actor.playback_speed;
-        let state = actor.program.injections.get_or_insert_with(Default::default);
+        let state = actor
+            .program
+            .injections
+            .get_or_insert_with(Default::default);
         state.ensure_len(self.injection_sites.len());
         state.serial = state
             .serial
@@ -320,7 +323,10 @@ impl EvaluationGraph {
             .iter()
             .find(|(r, name)| name == clip_name && !r.is_empty())
             .with_context(|| format!("unknown clip '{clip_name}' for injection_site '{site}'"))?;
-        let state = actor.program.injections.get_or_insert_with(Default::default);
+        let state = actor
+            .program
+            .injections
+            .get_or_insert_with(Default::default);
         state.ensure_len(self.injection_sites.len());
         state.serial = state
             .serial
@@ -384,9 +390,7 @@ impl EvaluationGraph {
         let Some(Some(slot)) = state.slots.get_mut(site_idx) else {
             return false;
         };
-        let dur = blend_out_s
-            .unwrap_or(def.default_blend_out_s)
-            .max(0.0);
+        let dur = blend_out_s.unwrap_or(def.default_blend_out_s).max(0.0);
         if dur > 1e-4
             && let Some(src) = slot.source.take()
             && let Some(capture) = capture_source_dead_blend(&src, dur)
