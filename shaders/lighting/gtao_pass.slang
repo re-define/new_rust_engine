@@ -1,10 +1,8 @@
 // Half-Resolution HZB Short-Range GTAO + Bent Normal + Depth-Normal Bilateral Blur (`gtao_pass.slang`).
 // Ported from Jimenez et al. 2016 ("Practical Real-Time Strategies for Accurate Indirect Occlusion")
 // & UE5 `GTAOSpatialFilter.usf`:
-// - Reuses canonical `vis64_buf` depth + `HiZPyramidBuf` mip 0/1/2 + slim Octahedral `GBuf_Normal`!
-// - Evaluates 2 horizon slices × 3 steps per side at half resolution (~0.10 ms on RTX 5070),
-//   outputting `.r = ambient_occlusion` and `.gba = world_space_bent_normal`!
-// - Followed by a 3×3 depth-normal edge-stopping bilateral blur eliminating all spatial noise!
+// Two slices with three taps per side at half resolution.
+// Output is ambient occlusion (r) and the world-space bent normal (gba).
 import core.common;
 #include "sampling/sequence.slang"
 
@@ -23,8 +21,7 @@ struct GtaoPush {
 
 [[vk::push_constant]] ConstantBuffer<GtaoPush> pc;
 
-float loadDepthFull(uint2 full_px) {
-    uint2 q = clamp(full_px, uint2(0u), uint2(pc.full_w - 1u, pc.full_h - 1u));
+float loadDepthFull(uint2 q) {
     uint64_t v = ((uint64_t*)pc.vis64_bda)[q.y * pc.full_w + q.x];
     return (v == 0ull) ? 0.0 : asfloat(uint(v >> 32ull));
 }
@@ -182,80 +179,61 @@ void cs_gtao(uint3 tid : SV_DispatchThreadID) {
 
 // =============================================================================
 // Pass 2: Half-Res 3×3 Depth-Normal Edge-Stopping Bilateral Filter (`cs_blur`)
-// 10x10 LDS tile cuts global vis64 + normal + raw-AO texture fetches 5.76x!
+// Read directly from the textures so sky pixels can exit before the 3×3 gather.
 // =============================================================================
-struct GtaoBlurTile {
-    float4 gtao;
-    float3 normal;
-    float  depth; // <= 0 marks sky/invalid
-};
-groupshared GtaoBlurTile sGtaoTile[100];
-
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void cs_blur(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
-    int2 half_max = int2(int(pc.half_w) - 1, int(pc.half_h) - 1);
-    uint2 full_max = uint2(pc.full_w - 1u, pc.full_h - 1u);
-    int2 tile_origin = int2(gid.xy * 8u) - int2(1, 1);
-
-    for (uint i = lane; i < 100u; i += 64u) {
-        uint ly = i / 10u;
-        uint lx = i - ly * 10u;
-        int2 q = clamp(tile_origin + int2(lx, ly), int2(0, 0), half_max);
-        uint2 fq = min(uint2(q) * 2u, full_max);
-        GtaoBlurTile e;
-        e.gtao = float4(1.0, 0.0, 1.0, 0.0);
-        e.normal = float3(0.0, 1.0, 0.0);
-        e.depth = 0.0;
-        float qz = loadDepthFull(fq);
-        if (qz > 1e-6) {
-            float3 qN;
-            float qr, qa;
-            bool qs;
-            if (unpackGbufNormal(gTextures[pc.gbuf_normal_slot].Load(int3(fq, 0)), qN, qr, qs, qa)) {
-                e.gtao = gTextures[pc.in_gtao_slot].Load(int3(q, 0));
-                e.normal = qN;
-                e.depth = qz;
-            }
-        }
-        sGtaoTile[i] = e;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
+void cs_blur(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= pc.half_w || tid.y >= pc.half_h) return;
-
-    uint cIdx = (gtid.y + 1u) * 10u + (gtid.x + 1u);
-    GtaoBlurTile center = sGtaoTile[cIdx];
-    if (center.depth <= 1e-6) {
+    uint2 full_c = min(tid.xy * 2u, uint2(pc.full_w - 1u, pc.full_h - 1u));
+    float cz = loadDepthFull(full_c);
+    if (cz <= 1e-6) {
+        gStorageImages[pc.out_gtao_slot][tid.xy] = float4(1.0, 0.0, 1.0, 0.0);
+        return;
+    }
+    float4 cn_raw = gTextures[pc.gbuf_normal_slot].Load(int3(full_c, 0));
+    float3 cN;
+    float cr, ca;
+    bool cs;
+    if (!unpackGbufNormal(cn_raw, cN, cr, cs, ca)) {
         gStorageImages[pc.out_gtao_slot][tid.xy] = float4(1.0, 0.0, 1.0, 0.0);
         return;
     }
 
     const float KW[3] = { 0.25, 0.5, 0.25 };
-    float ao_acc = 0.0;
-    float3 bn_acc = float3(0.0);
-    float w_sum = 0.0;
-    float inv_z_scale = rcp(max(center.depth * 0.04, 1e-4));
+    // The center has unit depth and normal weights. Seed it once, including at the border.
+    float4 weighted = gTextures[pc.in_gtao_slot].Load(int3(tid.xy, 0)) * 0.25;
+    float w_sum = 0.25;
+    float inv_z_scale = rcp(max(cz * 0.04, 1e-4));
+    int2 half_max = int2(int(pc.half_w) - 1, int(pc.half_h) - 1);
+    uint2 full_max = uint2(pc.full_w - 1u, pc.full_h - 1u);
 
     [unroll]
     for (int dy = -1; dy <= 1; ++dy) {
-        uint row = uint(int(gtid.y) + 1 + dy) * 10u + uint(int(gtid.x) + 1);
         [unroll]
         for (int dx = -1; dx <= 1; ++dx) {
-            GtaoBlurTile nb = sGtaoTile[uint(int(row) + dx)];
-            if (nb.depth <= 1e-6) continue;
-            float dz = abs(nb.depth - center.depth) * inv_z_scale;
+            if (dx == 0 && dy == 0) continue;
+            int2 q = clamp(int2(tid.xy) + int2(dx, dy), int2(0, 0), half_max);
+            uint2 fq = min(uint2(q) * 2u, full_max);
+            float qz = loadDepthFull(fq);
+            if (qz <= 1e-6) continue;
+            float4 qn_raw = gTextures[pc.gbuf_normal_slot].Load(int3(fq, 0));
+            float3 qN;
+            float qr, qa;
+            bool qs;
+            if (!unpackGbufNormal(qn_raw, qN, qr, qs, qa)) continue;
+
+            float dz = abs(qz - cz) * inv_z_scale;
             float w_z = exp(-dz * dz);
-            float w_n = saturate(dot(center.normal, nb.normal));
+            float w_n = saturate(dot(cN, qN));
             w_n *= w_n; w_n *= w_n; w_n *= w_n; // x^8 via 3 squarings
             float w = KW[dx + 1] * KW[dy + 1] * w_z * w_n;
-            ao_acc += nb.gtao.r * w;
-            bn_acc += nb.gtao.gba * w;
+
+            weighted += gTextures[pc.in_gtao_slot].Load(int3(q, 0)) * w;
             w_sum += w;
         }
     }
 
-    float final_ao = (w_sum > 1e-4) ? (ao_acc / w_sum) : center.gtao.r;
-    float3 final_bn = (w_sum > 1e-4) ? normalize(bn_acc + center.normal * 1e-3) : center.normal;
-    gStorageImages[pc.out_gtao_slot][tid.xy] = float4(saturate(final_ao), final_bn);
+    gStorageImages[pc.out_gtao_slot][tid.xy] = float4(
+        saturate(weighted.r / w_sum), normalize(weighted.gba + cN * 1e-3));
 }

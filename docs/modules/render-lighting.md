@@ -12,7 +12,7 @@
 
 1. **全异步环境与空间光源结构（`add_environment_systems`，全部运行于 `AsyncCompute`）**：
    - Bruneton / Hillaire 2020 物理天空 4 张 LUT + L2 球谐辐照度 + 4 段分帧八面体 GGX 预滤波环境图（太阳/大气未变时整组脏跳过）；
-   - 半分辨率 HZB 视界积分环境光遮蔽（GTAO + Bent Normal + 精确 Vulkan Y-flip 与纹素中心对齐 + HZB mip 0/1 宽步深度读取 + `10×10` LDS 双边滤波）；
+   - 半分辨率 HZB 视界积分环境光遮蔽（GTAO + Bent Normal + 精确 Vulkan Y-flip 与纹素中心对齐 + HZB mip 0/1 宽步深度读取 + `3×3` 深度与法线双边滤波）；
    - 两级对数深度 Froxel 局部光源网格（`LightGrid`，含聚光锥/单面区域光剔除与 Wave8 归约）与世界空间发光/遮挡网格（`WorldLightGrid` `any(lo > hi)` 早退 / `WorldOccluders` `waveTotals[8]`）。
 2. **MegaLights 随机多光源直接照明（`add_direct_systems`）**：
    - 在 `AsyncCompute` 上结合历史可见性引导与预曝光 BRDF 重要性构建 4 层分层 CDF（`StratifiedCdf4`，修复 LTC CCW 绕序、`DiskArea` 面积常数、去除 Karis 双重能量归一化与镜面感知 `lightInRange`），合并重复光源抽样后发射屏幕 Hi-Z + 硬件 `RayQuery` 阴影光线，经 `AsyncCompute` `FilterLightVisibility` 解调 YCoCg 时间滤波与带法线一致性门控（`< 0.75`）的视空间圆盘空间滤波支持数百盏动态投影面光源。
@@ -51,7 +51,7 @@ crates/render-lighting/
 ### 3.1 Hillaire 物理大气无穷散射闭合与 Jimenez 余弦加权 GTAO
 - **多重散射各向同性闭合与云影蚀（`shaders/lighting/sky_atmosphere.slang`）**：在 $R_b = 6360\text{ km}, R_t = 6460\text{ km}$ 球壳大气内沿 16 个球面 Fibonacci 方向积分二次内散射 $L_2$ 与散射转移因子 $f_{\text{ms}}$（已消除冗余 `1/(4π)` 衰减并补齐云层地球本影遮挡），按几何级数求和闭合高阶散射：
   $$\Psi_{\text{ms}} = \frac{L_2}{\max(1 - 0.92\,f_{\text{ms}},\ 0.08)}$$
-- **GTAO 解析视界余弦积分（`shaders/lighting/gtao_pass.slang`）**：每像素 2 条 IGN 旋转切片 $\times$ 两侧 3 步二次步进（Vulkan Y-flip `dir_v` 符号对齐、纹素中心吸附、宽步读取 HZB mip 0/1 深度缓存与薄壁厚度衰减），对法线投影倾角 $n$ 与左右最大仰角 $(h_1, h_2)$ 求精确解析积分，并由 `10×10` LDS 双边滤波器降噪：
+- **GTAO 解析视界余弦积分（`shaders/lighting/gtao_pass.slang`）**：每像素 2 条 IGN 旋转切片 $\times$ 两侧 3 步二次步进（Vulkan Y-flip `dir_v` 符号对齐、纹素中心吸附、宽步读取 HZB mip 0/1 深度缓存与薄壁厚度衰减），对法线投影倾角 $n$ 与左右最大仰角 $(h_1, h_2)$ 求精确解析积分，并由 `3×3` 深度与法线双边滤波器降噪。天空直接返回中性遮蔽。有效中心以权重 1/4 初始化，余下 8 个邻点直接采样，无工作组共享内存或同步屏障。
   $$\text{AO}_{\text{slice}} = \frac{1}{4}\Big(-\cos(2h_1 - n) + \cos n + 2h_1\sin n - \cos(2h_2 - n) + \cos n + 2h_2\sin n\Big)$$
 
 ### 3.2 24 级联空间哈希 `WorldCache`（`shaders/lighting/world_cache/world_cache*.slang`）
